@@ -1,0 +1,398 @@
+/**
+ * Interface Contract Tests — Schema creation and verification.
+ * Exercises behavioral contracts: schema creation, FTS5 searchability, vec0 extension.
+ */
+
+import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { applySchema, applyVecSchema, verifySchema } from '../../src/core/schema.js';
+import { loadExtensions } from '../../src/core/database.js';
+import { createTestDb, seedEntries, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
+import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
+
+describe('Schema Creation', () => {
+  let db: Database;
+
+  beforeAll(() => {
+    const result = createTestDb();
+    db = result.db;
+  });
+
+  afterAll(() => {
+    cleanupDb(db);
+  });
+
+  test('all core tables are created', () => {
+    const status = verifySchema(db);
+    expect(status.tables_missing.length).toBe(0);
+    expect(status.tables_present).toContain('state_entries');
+    expect(status.tables_present).toContain('project_meta');
+    expect(status.tables_present).toContain('sessions');
+    expect(status.tables_present).toContain('injection_log');
+    expect(status.tables_present).toContain('write_audit_log');
+    expect(status.tables_present).toContain('state_history');
+    expect(status.tables_present).toContain('state_lineage');
+    expect(status.tables_present).toContain('state_nodes');
+    expect(status.tables_present).toContain('state_edges');
+    expect(status.tables_present).toContain('coactivation_pairs');
+    expect(status.tables_present).toContain('transition_counts');
+    expect(status.tables_present).toContain('session_agents');
+    expect(status.tables_present).toContain('delegation_events');
+    expect(status.tables_present).toContain('retrieval_feedback');
+    expect(status.tables_present).toContain('validation_findings');
+    expect(status.tables_present).toContain('project_files');
+    expect(status.tables_present).toContain('schema_migrations');
+    expect(status.tables_present).toContain('tool_write_log');
+  });
+
+  test('FTS5 virtual tables are created', () => {
+    const status = verifySchema(db);
+    expect(status.fts_tables_present).toContain('state_entries_fts');
+    expect(status.fts_tables_present).toContain('project_files_fts');
+    expect(status.fts_tables_present).toContain('state_entries_fts_vocab');
+  });
+
+  test('views are created', () => {
+    const status = verifySchema(db);
+    expect(status.views_present).toContain('agent_task_affinity');
+    expect(status.views_present).toContain('retrieval_feedback_api');
+    expect(status.views_present).toContain('validation_findings_api');
+  });
+
+  test('triggers are created', () => {
+    const status = verifySchema(db);
+    expect(status.triggers_present).toContain('state_entries_fts_insert');
+    expect(status.triggers_present).toContain('state_entries_fts_delete');
+    expect(status.triggers_present).toContain('state_entries_fts_update');
+    expect(status.triggers_present).toContain('state_entries_update_modified');
+    expect(status.triggers_present).toContain('state_entries_archive_on_supersede');
+    expect(status.triggers_present).toContain('trg_validation_confidence_reduce');
+  });
+
+  test('indexes are created', () => {
+    const status = verifySchema(db);
+    expect(status.indexes_present.length).toBeGreaterThan(20);
+    expect(status.indexes_present).toContain('idx_entries_current_type');
+    expect(status.indexes_present).toContain('idx_entries_content_hash');
+    expect(status.indexes_present).toContain('idx_entries_subject');
+  });
+});
+
+describe('state_entries CHECK constraints', () => {
+  let db: Database;
+
+  beforeAll(() => {
+    const result = createTestDb();
+    db = result.db;
+  });
+
+  afterAll(() => {
+    cleanupDb(db);
+  });
+
+  test('rejects invalid entry type', () => {
+    expect(() => {
+      db.exec(`
+        INSERT INTO state_entries (entry_id, type, content, actor_type)
+        VALUES ('test:1', 'invalid_type', 'content', 'agent')
+      `);
+    }).toThrow();
+  });
+
+  test('accepts all 9 valid entry types', () => {
+    const types = [
+      'project_state', 'working_model', 'decision', 'constraint',
+      'agent_state', 'context_consolidated', 'todo', 'observation', 'guide',
+    ];
+    for (let i = 0; i < types.length; i++) {
+      db.exec(`
+        INSERT INTO state_entries (entry_id, type, content, actor_type)
+        VALUES ('type-test:${i}', '${types[i]}', 'test content', 'agent')
+      `);
+    }
+    const count = db.query<{ cnt: number }, []>(
+      "SELECT COUNT(*) as cnt FROM state_entries"
+    ).get();
+    expect(count!.cnt).toBe(9);
+  });
+
+  test('rejects invalid actor_type', () => {
+    expect(() => {
+      db.exec(`
+        INSERT INTO state_entries (entry_id, type, content, actor_type)
+        VALUES ('test:bad-actor', 'decision', 'content', 'principal')
+      `);
+    }).toThrow(); // 'principal' is ACF role, not actor_type enum
+  });
+
+  test('rejects invalid epistemic_status', () => {
+    expect(() => {
+      db.exec(`
+        INSERT INTO state_entries (entry_id, type, content, actor_type, epistemic_status)
+        VALUES ('test:bad-status', 'decision', 'content', 'agent', 'uncertain')
+      `);
+    }).toThrow();
+  });
+
+  test('injection_log accepts all 8 injection_type values', () => {
+    // First we need a valid state_entry
+    db.exec(`
+      INSERT INTO state_entries (entry_id, type, content, actor_type)
+      VALUES ('inj-test:1', 'observation', 'test', 'agent')
+    `);
+    const entryId = db.query<{ id: number }, []>(
+      "SELECT id FROM state_entries WHERE entry_id = 'inj-test:1'"
+    ).get()!.id;
+
+    const types = [
+      'initial', 'search_result', 'explicit_get', 'refresh',
+      'activation', 'mode3_retrieval', 'critical_monitor', 'reintroduction',
+    ];
+
+    for (const injType of types) {
+      db.exec(`
+        INSERT INTO injection_log (session_id, state_entry_id, content_hash, injection_type)
+        VALUES ('ses_test', ${entryId}, 'hash123', '${injType}')
+      `);
+    }
+
+    const count = db.query<{ cnt: number }, []>(
+      "SELECT COUNT(*) as cnt FROM injection_log"
+    ).get();
+    expect(count!.cnt).toBe(8);
+  });
+
+  test('delegation_events.output_mode defaults to unknown', () => {
+    db.exec(`
+      INSERT INTO sessions (id, started_at) VALUES ('ses_del_test', datetime('now'))
+    `);
+    db.exec(`
+      INSERT INTO delegation_events (delegation_id, session_id, caller_agent_id, outcome_status)
+      VALUES ('del_001', 'ses_del_test', 'Principal-Opus', 'completed')
+    `);
+
+    const row = db.query<{ output_mode: string }, []>(
+      "SELECT output_mode FROM delegation_events WHERE delegation_id = 'del_001'"
+    ).get();
+    expect(row!.output_mode).toBe('unknown');
+  });
+});
+
+describe('FTS5 Searchability', () => {
+  let db: Database;
+
+  beforeAll(() => {
+    const result = createTestDb();
+    db = result.db;
+    seedEntries(db, GOLDEN_ENTRIES);
+  });
+
+  afterAll(() => {
+    cleanupDb(db);
+  });
+
+  test('FTS5 search returns results for keyword match', () => {
+    const results = db.query<{ entry_id: string }, [string]>(
+      `SELECT se.entry_id FROM state_entries_fts fts
+       JOIN state_entries se ON fts.rowid = se.id
+       WHERE state_entries_fts MATCH ?
+       ORDER BY bm25(state_entries_fts, 5.0, 1.0, 2.0, 3.0, 4.0)
+       LIMIT 5`,
+    ).all('depositions');
+
+    expect(results.length).toBeGreaterThan(0);
+    // Entries 3, 6, 8, 11 all mention depositions
+    const entryIds = results.map(r => r.entry_id);
+    expect(entryIds).toContain('test-entry-003');
+    expect(entryIds).toContain('test-entry-006');
+  });
+
+  test('FTS5 vocab table provides document frequency', () => {
+    // Porter stemming: "discovery" → "discoveri"
+    // Check that vocab table has data for the stemmed term in tags column
+    const vocabRow = db.query<{ doc: number }, [string, string]>(
+      "SELECT doc FROM state_entries_fts_vocab WHERE term = ? AND col = ?"
+    ).get('discoveri', 'tags');
+
+    // Multiple entries have "discovery" in tags — porter-stemmed to "discoveri"
+    expect(vocabRow).toBeDefined();
+    expect(vocabRow!.doc).toBeGreaterThan(0);
+  });
+
+  test('FTS5 triggers keep index in sync after INSERT', () => {
+    db.exec(`
+      INSERT INTO state_entries (entry_id, type, content, actor_type, title, tags)
+      VALUES ('fts-sync-test:1', 'observation', 'unique_test_token_xyz', 'agent', 'FTS sync test', '["fts-test"]')
+    `);
+
+    const result = db.query<{ cnt: number }, [string]>(
+      `SELECT COUNT(*) as cnt FROM state_entries_fts WHERE state_entries_fts MATCH ?`
+    ).get('unique_test_token_xyz');
+
+    expect(result!.cnt).toBe(1);
+  });
+});
+
+describe('Trigger Behavior', () => {
+  let db: Database;
+
+  beforeAll(() => {
+    const result = createTestDb();
+    db = result.db;
+  });
+
+  afterAll(() => {
+    cleanupDb(db);
+  });
+
+  test('modified_at auto-updates on UPDATE when not explicitly changed', () => {
+    db.exec(`
+      INSERT INTO state_entries (entry_id, type, content, actor_type, modified_at)
+      VALUES ('trigger-test:1', 'decision', 'original', 'agent', '2026-01-01T00:00:00')
+    `);
+
+    const before = db.query<{ modified_at: string }, []>(
+      "SELECT modified_at FROM state_entries WHERE entry_id = 'trigger-test:1'"
+    ).get()!.modified_at;
+
+    db.exec(`
+      UPDATE state_entries SET content = 'updated' WHERE entry_id = 'trigger-test:1'
+    `);
+
+    const after = db.query<{ modified_at: string }, []>(
+      "SELECT modified_at FROM state_entries WHERE entry_id = 'trigger-test:1'"
+    ).get()!.modified_at;
+
+    expect(after).not.toBe(before);
+  });
+
+  test('auto-demotes to ARCHIVE on supersession (invalid_at set)', () => {
+    db.exec(`
+      INSERT INTO state_entries (entry_id, type, content, actor_type, injection_priority)
+      VALUES ('archive-test:1', 'decision', 'content', 'agent', 'SEARCH_AVAILABLE')
+    `);
+
+    db.exec(`
+      UPDATE state_entries SET invalid_at = datetime('now')
+      WHERE entry_id = 'archive-test:1'
+    `);
+
+    const row = db.query<{ injection_priority: string }, []>(
+      "SELECT injection_priority FROM state_entries WHERE entry_id = 'archive-test:1'"
+    ).get();
+    expect(row!.injection_priority).toBe('ARCHIVE');
+  });
+
+  test('validation trigger halves confidence on critical finding', () => {
+    db.exec(`
+      INSERT INTO state_entries (entry_id, type, content, actor_type, confidence)
+      VALUES ('val-test:1', 'observation', 'content', 'agent', 0.80)
+    `);
+    const entryId = db.query<{ id: number }, []>(
+      "SELECT id FROM state_entries WHERE entry_id = 'val-test:1'"
+    ).get()!.id;
+
+    db.exec(`
+      INSERT INTO validation_findings (finding_id, state_entry_id, finding_type, severity, disposition, detected_by_agent)
+      VALUES ('VF-TEST-001', ${entryId}, 'factual_error', 'critical', 'open', 'test-agent')
+    `);
+
+    const row = db.query<{ confidence: number; confidence_source: string }, []>(
+      "SELECT confidence, confidence_source FROM state_entries WHERE entry_id = 'val-test:1'"
+    ).get();
+    expect(row!.confidence).toBeCloseTo(0.40, 2);
+    expect(row!.confidence_source).toBe('bayesian');
+  });
+});
+
+describe('Vec0 Extension (graceful degradation)', () => {
+  test('vec0 availability is detected without crashing', () => {
+    const db = new Database(':memory:');
+    const result = loadExtensions(db);
+    // Either true or false — should not throw
+    expect(typeof result.vecLoaded).toBe('boolean');
+    db.close();
+  });
+
+  test('vec0 accepts 768-dim float arrays when available', () => {
+    const db = new Database(':memory:');
+    const result = loadExtensions(db);
+
+    if (result.vecLoaded) {
+      applyVecSchema(db);
+
+      // Insert a 768-dim vector
+      const vec = new Float32Array(768);
+      for (let i = 0; i < 768; i++) vec[i] = Math.random();
+
+      db.query(
+        'INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)'
+      ).run(1, vec);
+
+      const count = db.query<{ cnt: number }, []>(
+        'SELECT COUNT(*) as cnt FROM vec_state_entries'
+      ).get();
+      expect(count!.cnt).toBe(1);
+    }
+
+    db.close();
+  });
+});
+
+describe('Golden Dataset Seeding', () => {
+  let db: Database;
+
+  beforeAll(() => {
+    const result = createTestDb();
+    db = result.db;
+    seedProjectMeta(db);
+    seedEntries(db, GOLDEN_ENTRIES);
+  });
+
+  afterAll(() => {
+    cleanupDb(db);
+  });
+
+  test('all 13 golden entries are inserted', () => {
+    const count = db.query<{ cnt: number }, []>(
+      'SELECT COUNT(*) as cnt FROM state_entries'
+    ).get();
+    expect(count!.cnt).toBe(13);
+  });
+
+  test('entry types are correct', () => {
+    const types = db.query<{ type: string; cnt: number }, []>(
+      'SELECT type, COUNT(*) as cnt FROM state_entries GROUP BY type ORDER BY type'
+    ).all();
+
+    const typeMap = Object.fromEntries(types.map(t => [t.type, t.cnt]));
+    expect(typeMap['decision']).toBe(2);
+    expect(typeMap['constraint']).toBe(3);
+    expect(typeMap['observation']).toBe(3);
+    expect(typeMap['working_model']).toBe(2);
+    expect(typeMap['project_state']).toBe(1);
+    expect(typeMap['agent_state']).toBe(1);
+    expect(typeMap['todo']).toBe(1);
+  });
+
+  test('foundational flags are correct', () => {
+    const foundational = db.query<{ entry_id: string }, []>(
+      'SELECT entry_id FROM state_entries WHERE foundational = 1 ORDER BY entry_id'
+    ).all();
+    const ids = foundational.map(r => r.entry_id);
+    expect(ids).toContain('test-entry-002'); // constraint, auto-foundational
+    expect(ids).toContain('test-entry-004'); // working_model, agent-flagged
+    expect(ids).toContain('test-entry-010'); // constraint, auto-foundational
+    expect(ids.length).toBe(3);
+  });
+
+  test('project_meta keys are populated', () => {
+    const meta = db.query<{ key: string; value: string }, []>(
+      'SELECT key, value FROM project_meta ORDER BY key'
+    ).all();
+    const metaMap = Object.fromEntries(meta.map(m => [m.key, m.value]));
+    expect(metaMap['project_id']).toBe('test-project');
+    expect(metaMap['session_counter']).toBe('25');
+    expect(metaMap['embedding_dimensions']).toBe('768');
+  });
+});

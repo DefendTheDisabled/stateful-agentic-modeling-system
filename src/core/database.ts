@@ -1,0 +1,118 @@
+/**
+ * SAMS Database Connection Management
+ * 
+ * Three database connections (HM-01-004):
+ * 1. Read connection — readonly: true, PRAGMA query_only = ON (§5.1 Layer 1-2)
+ * 2. Governed write connection — for sams_sql write mode (Layer 3 validated)
+ * 3. Internal plugin connection — loads sqlite-vec, never for agent SQL
+ * 
+ * PRAGMAs: page_size = 8192 set ONCE before first schema creation.
+ * All other PRAGMAs set on every connection open (§3.1, Appendix A).
+ * 
+ * Uses bun:sqlite, NOT better-sqlite3 (HM-01-001).
+ */
+
+import { Database } from 'bun:sqlite';
+import {
+  BUSY_TIMEOUT,
+  CACHE_SIZE,
+  MMAP_SIZE,
+  JOURNAL_SIZE_LIMIT,
+  PAGE_SIZE,
+} from '../constants.js';
+
+/**
+ * Set PRAGMAs that apply to EVERY connection open (§3.1, Appendix A).
+ * page_size is NOT included — it's set separately before first schema creation.
+ */
+function applyConnectionPragmas(db: Database): void {
+  db.exec('PRAGMA journal_mode = WAL');
+  db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT}`);
+  db.exec('PRAGMA synchronous = NORMAL');
+  db.exec(`PRAGMA cache_size = ${CACHE_SIZE}`);
+  db.exec('PRAGMA temp_store = MEMORY');
+  db.exec('PRAGMA foreign_keys = ON');
+  db.exec(`PRAGMA mmap_size = ${MMAP_SIZE}`);
+  db.exec(`PRAGMA journal_size_limit = ${JOURNAL_SIZE_LIMIT}`);
+  db.exec('PRAGMA recursive_triggers = OFF');
+  db.exec('PRAGMA trusted_schema = OFF');
+  db.exec('PRAGMA optimize = 0x10002');
+}
+
+/**
+ * Set page_size — MUST be set ONCE before first schema creation (before any tables).
+ * Only call this on a fresh database that has no tables yet.
+ */
+export function setPageSize(db: Database): void {
+  db.exec(`PRAGMA page_size = ${PAGE_SIZE}`);
+}
+
+/**
+ * Open the governed write connection for sams_sql write mode and internal tool ops.
+ * This is the primary write connection for sams_write, sams_update, etc.
+ * Layer 3 validation must be applied before executing agent-supplied SQL.
+ */
+export function openDatabase(dbPath: string): Database {
+  const db = new Database(dbPath, { create: true });
+  applyConnectionPragmas(db);
+  return db;
+}
+
+/**
+ * Open a readonly connection for sams_sql read mode.
+ * Uses bun:sqlite {readonly: true} constructor option (Layer 1).
+ * Also sets PRAGMA query_only = ON for defense-in-depth (Layer 2).
+ */
+export function openReadonly(dbPath: string): Database {
+  const db = new Database(dbPath, { readonly: true });
+  applyConnectionPragmas(db);
+  db.exec('PRAGMA query_only = ON');
+  return db;
+}
+
+/**
+ * Open the internal plugin connection.
+ * This connection loads sqlite-vec during startup and is never used for agent SQL.
+ * Extension loading is isolated to this connection only (Layer 4).
+ */
+export function openInternal(dbPath: string): Database {
+  const db = new Database(dbPath, { create: true });
+  applyConnectionPragmas(db);
+  return db;
+}
+
+/**
+ * Attempt to load the sqlite-vec extension on the given connection.
+ * Returns status indicating whether vec0 is available.
+ * 
+ * Per HM-01-003: extension loading in try/catch, separate from core migration.
+ * Only call this on the internal plugin connection (Layer 4).
+ */
+export function loadExtensions(db: Database): { vecLoaded: boolean } {
+  try {
+    // sqlite-vec provides a loadable extension
+    // The exact path depends on the sqlite-vec npm package layout
+    const sqliteVec = require('sqlite-vec');
+    const extPath = sqliteVec.getLoadablePath();
+    db.loadExtension(extPath);
+    return { vecLoaded: true };
+  } catch (err) {
+    // Extension not available — proceed in FTS5-only mode
+    console.warn(
+      `[SAMS] sqlite-vec extension not loaded — operating in FTS5-only mode. ` +
+      `Error: ${err instanceof Error ? err.message : String(err)}`
+    );
+    return { vecLoaded: false };
+  }
+}
+
+/**
+ * Apply federation-specific PRAGMAs (§3.10, Appendix A).
+ * Federation DB uses PRAGMA synchronous = FULL (small, infrequent writes, must not corrupt).
+ */
+export function applyFederationPragmas(db: Database): void {
+  db.exec('PRAGMA journal_mode = WAL');
+  db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT}`);
+  db.exec('PRAGMA synchronous = FULL');
+  db.exec('PRAGMA foreign_keys = ON');
+}

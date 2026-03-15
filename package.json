@@ -1,0 +1,21 @@
+{
+  "name": "sams",
+  "version": "0.1.0",
+  "description": "Stateful Agentic Modeling System — persistent state management for ACF projects",
+  "type": "module",
+  "main": "src/index.ts",
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit",
+    "build": "bun build src/index.ts --outdir dist --target bun",
+    "setup-fixtures": "bun run tests/fixtures/setup-db.ts"
+  },
+  "dependencies": {
+    "sqlite-vec": "^0.1.6",
+    "@huggingface/transformers": "^3.0.0"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.7.0"
+  }
+}

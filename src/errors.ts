@@ -1,0 +1,113 @@
+/**
+ * SAMS Error Types
+ * Custom error classes for distinct failure modes in the SAMS pipeline.
+ */
+
+/** Optimistic concurrency conflict — version mismatch on sams_update (§4.1) */
+export class VersionConflictError extends Error {
+  readonly expected_version: number;
+  readonly actual_version: number;
+
+  constructor(entry_id: string, expected: number, actual: number) {
+    super(
+      `VERSION_CONFLICT: Expected version ${expected}, found version ${actual} for entry ${entry_id}. Re-read entry and retry.`
+    );
+    this.name = 'VersionConflictError';
+    this.expected_version = expected;
+    this.actual_version = actual;
+  }
+}
+
+/** AUDN processing failure — similarity check or dedup logic error (§4.3) */
+export class AudnError extends Error {
+  readonly phase: string;
+
+  constructor(message: string, phase: string) {
+    super(`AUDN error during ${phase}: ${message}`);
+    this.name = 'AudnError';
+    this.phase = phase;
+  }
+}
+
+/** Injection budget overflow — token budget exceeded (§6.4) */
+export class BudgetExceededError extends Error {
+  readonly budget: number;
+  readonly actual: number;
+
+  constructor(budget: number, actual: number) {
+    super(`Budget exceeded: ${actual} tokens used, budget was ${budget}`);
+    this.name = 'BudgetExceededError';
+    this.budget = budget;
+    this.actual = actual;
+  }
+}
+
+/** Input validation failure — malformed tool input or constraint violation */
+export class ValidationError extends Error {
+  readonly field: string;
+
+  constructor(message: string, field: string) {
+    super(`Validation error on field '${field}': ${message}`);
+    this.name = 'ValidationError';
+    this.field = field;
+  }
+}
+
+/** Embedding generation failure — model unavailable, timeout, or inference error (§4.5) */
+export class EmbeddingError extends Error {
+  readonly cause_type: 'timeout' | 'model_unavailable' | 'inference_error';
+
+  constructor(message: string, cause_type: 'timeout' | 'model_unavailable' | 'inference_error') {
+    super(`Embedding error (${cause_type}): ${message}`);
+    this.name = 'EmbeddingError';
+    this.cause_type = cause_type;
+  }
+}
+
+/** Entry has been superseded — cannot update (§4.1) */
+export class EntrySupersededError extends Error {
+  readonly entry_id: string;
+  readonly superseded_by: string | null;
+
+  constructor(entry_id: string, superseded_by: string | null) {
+    super(`Entry ${entry_id} has been superseded. Use sams_get_state to find current version.`);
+    this.name = 'EntrySupersededError';
+    this.entry_id = entry_id;
+    this.superseded_by = superseded_by;
+  }
+}
+
+/** Protected entries cannot be merged (§4.7) */
+export class ProtectedEntryError extends Error {
+  readonly protected_entries: { entry_id: string; preserve_until: string | null }[];
+
+  constructor(entries: { entry_id: string; preserve_until: string | null }[]) {
+    super(`Cannot merge protected entries: ${entries.map(e => e.entry_id).join(', ')}`);
+    this.name = 'ProtectedEntryError';
+    this.protected_entries = entries;
+  }
+}
+
+/** SQL security violation in sams_sql (§5.1) */
+export class SqlSecurityError extends Error {
+  readonly violation: string;
+
+  constructor(message: string, violation: string) {
+    super(`SQL security violation (${violation}): ${message}`);
+    this.name = 'SqlSecurityError';
+    this.violation = violation;
+  }
+}
+
+/** Migration processing failure (§9.4) */
+export class MigrationError extends Error {
+  readonly phase: string;
+  readonly source_file: string | null;
+
+  constructor(message: string, phase: string, source_file?: string) {
+    super(`Migration error during ${phase}: ${message}`);
+    this.name = 'MigrationError';
+    this.phase = phase;
+    this.source_file = source_file ?? null;
+  }
+}

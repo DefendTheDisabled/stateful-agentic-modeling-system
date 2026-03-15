@@ -1,0 +1,371 @@
+/**
+ * Module 6 — Activation Engine (§6.11)
+ *
+ * Main orchestrator for mid-session proactive notification.
+ * Runs on EVERY user message (except first per session).
+ *
+ * Flow:
+ * 1. Role guard: only user messages trigger activation
+ * 2. Short message guard: skip if < 10 characters
+ * 3. Critical entry monitor (§6.11.0) — always runs first
+ * 4. If first message (not session_injected): return critical entries only
+ * 5. Standard activation: detect → score → gate → format → log
+ * 6. Performance guard: abort if > 200ms (§6.11.5)
+ *
+ * ⚠ Post-compaction: reset ALL injection_log still_in_context = 0 for session
+ * ⚠ Per-notification token budget ~300 tokens — NOT a fixed entry count
+ * ⚠ 200ms performance budget — abort and log warning if exceeded
+ */
+
+import { Database } from 'bun:sqlite';
+import type { ActivationResult, ActivationCandidate, SessionContext } from '../types.js';
+import {
+  ACTIVATION_BUDGET_MS,
+  ACTIVATION_NOTIFICATION_TOKEN_BUDGET,
+  ACTIVATION_OBSERVATION_THRESHOLD,
+} from '../constants.js';
+import { detectStimulus, checkCriticalEntries } from './stimulus.js';
+import { scoreActivation, applyGates } from './scoring.js';
+import type { ScoredCandidate } from './scoring.js';
+
+// ─── Main Activation Check ──────────────────────────────────
+
+/**
+ * Check activation for the current message.
+ *
+ * @param db Database connection
+ * @param message Current user message text
+ * @param role Message author role ('user', 'assistant', 'system', etc.)
+ * @param sessionState Current session context (mutated: last_critical_check_at updated)
+ * @param recentMessages Previous user messages in this session (for sliding window)
+ * @returns ActivationResult if activation fires, null otherwise
+ */
+export async function checkActivation(
+  db: Database,
+  message: string,
+  role: string,
+  sessionState: SessionContext,
+  recentMessages?: string[],
+): Promise<ActivationResult | null> {
+  const startTime = performance.now();
+
+  // ─── Guard: only user messages (§6.11.5) ──────────
+  if (role !== 'user') return null;
+
+  // ─── Guard: very short messages (§6.11.5) ─────────
+  if (message.length < 10) return null;
+
+  // ─── Step 1: Critical entry monitor (§6.11.0) ─────
+  // Always runs BEFORE standard activation (HM-06-003)
+  const criticalEntries = checkCriticalEntries(db, sessionState);
+
+  // Update last_critical_check_at
+  sessionState.last_critical_check_at = new Date().toISOString().slice(0, 19);
+
+  // Performance check
+  if (performance.now() - startTime > ACTIVATION_BUDGET_MS) {
+    console.warn(`Activation check exceeded ${ACTIVATION_BUDGET_MS}ms budget, skipped`);
+    return null;
+  }
+
+  // ─── Step 2: First message → critical only ────────
+  // If session hasn't been injected yet, Mode 1 runs this turn.
+  // Only return critical entries (standard activation not needed).
+  if (!sessionState.session_injected) {
+    if (criticalEntries.length === 0) return null;
+
+    // Log critical entries to injection_log
+    logActivations(db, criticalEntries, sessionState.session_id, 'critical_monitor');
+
+    const notificationText = formatActivationNotification(
+      criticalEntries, criticalEntries.length, 'critical_state_change',
+      sessionState.message_count,
+    );
+
+    return {
+      activated: true,
+      entries: criticalEntries,
+      notification_text: notificationText,
+      tokens_used: estimateTokens(notificationText),
+    };
+  }
+
+  // ─── Step 3: Standard activation ──────────────────
+  // Build message array for sliding window
+  const allMessages = recentMessages ? [...recentMessages, message] : [message];
+
+  // Detect stimulus candidates
+  const stimulusCandidates = detectStimulus(db, allMessages, sessionState);
+
+  // Performance check
+  if (performance.now() - startTime > ACTIVATION_BUDGET_MS) {
+    console.warn(`Activation check exceeded ${ACTIVATION_BUDGET_MS}ms budget, skipped`);
+    return null;
+  }
+
+  // Score candidates
+  const scored: ScoredCandidate[] = stimulusCandidates.map(c =>
+    scoreActivation(c, sessionState),
+  );
+
+  // Apply gates (awareness already in SQL, threshold gate here)
+  const surviving = applyGates(db, scored, sessionState);
+
+  // Merge critical entries with standard activation results
+  const allCandidates: ActivationCandidate[] = [
+    ...criticalEntries,
+    ...surviving.map(toActivationCandidate),
+  ];
+
+  if (allCandidates.length === 0) return null;
+
+  // Performance check
+  if (performance.now() - startTime > ACTIVATION_BUDGET_MS) {
+    console.warn(`Activation check exceeded ${ACTIVATION_BUDGET_MS}ms budget, skipped`);
+    return null;
+  }
+
+  // ─── Step 4: Fill notification within token budget ─
+  // Sort by effective_activation descending
+  allCandidates.sort((a, b) => b.effective_activation - a.effective_activation);
+
+  const { included, totalQualifying } = fillTokenBudget(
+    allCandidates, surviving, ACTIVATION_NOTIFICATION_TOKEN_BUDGET,
+  );
+
+  if (included.length === 0) return null;
+
+  // Derive topic from highest-scoring entry
+  const topic = deriveTopic(included[0], allMessages);
+
+  const notificationText = formatActivationNotification(
+    included, totalQualifying, topic,
+    sessionState.message_count,
+  );
+
+  // ─── Step 5: Log to injection_log ─────────────────
+  // FIX-V8: Only log INCLUDED entries (after token budget trimming), not all candidates.
+  // Critical entries logged with 'critical_monitor', standard with 'activation'
+  const includedCritical = included.filter(e =>
+    criticalEntries.some(c => c.entry_id === e.entry_id),
+  );
+  const includedStandard = included.filter(e =>
+    !criticalEntries.some(c => c.entry_id === e.entry_id),
+  );
+  if (includedCritical.length > 0) {
+    logActivations(db, includedCritical, sessionState.session_id, 'critical_monitor');
+  }
+  if (includedStandard.length > 0) {
+    logActivations(db, includedStandard, sessionState.session_id, 'activation');
+  }
+
+  // ─── Step 6: Track activation count ───────────────
+  // Observation-only warning at 10 per session (§6.11.3)
+  sessionState.entries_accessed += included.length;
+  const activationCount = countSessionActivations(db, sessionState.session_id);
+  if (activationCount > ACTIVATION_OBSERVATION_THRESHOLD) {
+    console.warn(
+      `High activation rate: ${activationCount} activations in session ${sessionState.session_id}. ` +
+      `Consider threshold calibration or trigger review.`,
+    );
+  }
+
+  return {
+    activated: true,
+    entries: included,
+    notification_text: notificationText,
+    tokens_used: estimateTokens(notificationText),
+  };
+}
+
+// ─── Compaction Reset ───────────────────────────────────────
+
+/**
+ * Reset all injection_log entries for a session after compaction (§6.11.3).
+ *
+ * Sets still_in_context = 0 for ALL entries in the session.
+ * Called after context compaction to reset awareness gate.
+ * Mode 1 re-injection then re-populates still_in_context for entries
+ * that are actually re-injected.
+ */
+export function resetInjectionLogForCompaction(db: Database, sessionId: string): void {
+  db.prepare(
+    `UPDATE injection_log SET still_in_context = 0 WHERE session_id = ?`,
+  ).run(sessionId);
+}
+
+// ─── Notification Formatting ────────────────────────────────
+
+/**
+ * Format activation notification as XML (§6.11.4).
+ *
+ * Format:
+ * ```xml
+ * <sams:activation topic="[topic]" entries="[count]" of_total="[total]" turn="[turn]">
+ * SAMS: [count] of [total] relevant entries shown. Use sams_get_state(id) or sams_search('[topic]') to retrieve.
+ *   - [entry_id]: [title] ([type], confidence: [conf])
+ *     Preview: "[first ~50 chars]..."
+ * </sams:activation>
+ * ```
+ */
+export function formatActivationNotification(
+  entries: ActivationCandidate[],
+  totalQualifying: number,
+  topic: string,
+  turn?: number,
+): string {
+  const lines: string[] = [];
+
+  const turnAttr = turn != null ? ` turn="${turn}"` : '';
+  lines.push(
+    `<sams:activation topic="${escapeXml(topic)}" entries="${entries.length}" of_total="${totalQualifying}"${turnAttr}>`,
+  );
+  lines.push(
+    `SAMS: ${entries.length} of ${totalQualifying} relevant entries shown. ` +
+    `Use sams_get_state(id) or sams_search('${escapeXml(topic)}') to retrieve.`,
+  );
+
+  for (const entry of entries) {
+    // FIX-V6: Display entry's epistemic confidence, not activation_score
+    const conf = entry.confidence.toFixed(2);
+    // FIX-V7: XML-escape all text content in notification
+    const title = escapeXml(entry.title || '(untitled)');
+    const entryType = escapeXml(entry.type || 'unknown');
+    const entryId = escapeXml(entry.entry_id);
+    lines.push(`  - ${entryId}: ${title} (${entryType}, confidence: ${conf})`);
+
+    // Preview line: compact_summary preferred, else first ~50 chars of content
+    const previewSource = entry.compact_summary || entry.content;
+    if (previewSource) {
+      const preview = previewSource.length > 50
+        ? previewSource.slice(0, 50) + '...'
+        : previewSource;
+      lines.push(`    Preview: "${escapeXml(preview)}"`);
+    }
+  }
+
+  lines.push('</sams:activation>');
+
+  return lines.join('\n');
+}
+
+// ─── Internal Helpers ───────────────────────────────────────
+
+/** Convert ScoredCandidate to ActivationCandidate */
+function toActivationCandidate(scored: ScoredCandidate): ActivationCandidate {
+  return {
+    entry_id: scored.entry_id,
+    title: scored.title,
+    type: scored.type,
+    content: scored.content,
+    compact_summary: scored.compact_summary,
+    confidence: scored.confidence,
+    activation_score: scored.activation_score,
+    effective_activation: scored.effective_activation,
+    match_sources: scored.match_sources,
+  };
+}
+
+/**
+ * Fill notification entries within token budget (~300 tokens).
+ * Add entries in descending effective_activation order until budget exhausted.
+ */
+function fillTokenBudget(
+  candidates: ActivationCandidate[],
+  scoredCandidates: ScoredCandidate[],
+  tokenBudget: number,
+): { included: ActivationCandidate[]; totalQualifying: number } {
+  const totalQualifying = candidates.length;
+  const included: ActivationCandidate[] = [];
+  let tokensUsed = 0;
+
+  // Estimate overhead for XML wrapper
+  const overheadTokens = 30; // ~120 chars for wrapper
+  tokensUsed += overheadTokens;
+
+  for (const candidate of candidates) {
+    // Estimate tokens for this entry line + preview line
+    // FIX-V6: Use entry confidence for display, matching formatActivationNotification
+    const entryType = candidate.type || 'unknown';
+    const entryText = `  - ${candidate.entry_id}: ${candidate.title || '(untitled)'} (${entryType}, confidence: ${candidate.confidence.toFixed(2)})`;
+    let entryTokens = estimateTokens(entryText);
+
+    // Account for preview line
+    const previewSource = candidate.compact_summary || candidate.content;
+    if (previewSource) {
+      const preview = previewSource.length > 50 ? previewSource.slice(0, 50) + '...' : previewSource;
+      entryTokens += estimateTokens(`    Preview: "${preview}"`);
+    }
+
+    if (tokensUsed + entryTokens > tokenBudget && included.length > 0) {
+      break; // Budget would be exceeded, stop (always include at least one)
+    }
+
+    included.push(candidate);
+    tokensUsed += entryTokens;
+  }
+
+  return { included, totalQualifying };
+}
+
+/** Derive a topic string from the highest-scoring entry */
+function deriveTopic(entry: ActivationCandidate, messages: string[]): string {
+  // Use section path if available, else first few words of title
+  if (entry.title) {
+    return entry.title.length > 40 ? entry.title.slice(0, 40) + '...' : entry.title;
+  }
+  // Fallback: first significant term from latest message
+  const lastMsg = messages[messages.length - 1] || '';
+  const words = lastMsg.split(/\s+/).filter(w => w.length > 3).slice(0, 3);
+  return words.join(' ') || 'relevant_state';
+}
+
+/**
+ * Log activation entries to injection_log.
+ *
+ * §6.11.4: Record each notified entry with injection_type and still_in_context = 1.
+ * Do NOT update retrieval_strength or storage_strength — no content was retrieved.
+ */
+function logActivations(
+  db: Database,
+  entries: ActivationCandidate[],
+  sessionId: string,
+  injectionType: 'activation' | 'critical_monitor',
+): void {
+  const stmt = db.prepare(`
+    INSERT INTO injection_log (session_id, state_entry_id, content_hash, injection_type, still_in_context)
+    SELECT ?, se.id, COALESCE(se.content_hash, ''), ?, 1
+    FROM state_entries se WHERE se.entry_id = ?
+  `);
+
+  for (const entry of entries) {
+    try {
+      stmt.run(sessionId, injectionType, entry.entry_id);
+    } catch {
+      // Ignore insertion errors (e.g., entry not found)
+    }
+  }
+}
+
+/** Count total activation entries logged for this session */
+function countSessionActivations(db: Database, sessionId: string): number {
+  const row = db.prepare(
+    `SELECT COUNT(*) as cnt FROM injection_log
+     WHERE session_id = ? AND injection_type IN ('activation', 'critical_monitor')`,
+  ).get(sessionId) as { cnt: number } | null;
+  return row?.cnt ?? 0;
+}
+
+/** Rough token estimation: ~4 chars per token */
+function estimateTokens(text: string): number {
+  return Math.ceil(text.length / 4);
+}
+
+/** Escape XML special characters */
+function escapeXml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}

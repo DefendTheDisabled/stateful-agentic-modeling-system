@@ -1,0 +1,679 @@
+# SAMS v0.21.1 — Implementation Hazard Map
+Author: Principal-Partner 2026-03-13
+
+---
+
+## Purpose
+
+This document catalogs every known implementation trap derived from 7 assessment iterations, 10+ change proposals, and 50+ agent-sessions of specification development. Each entry describes a specific mistake an implementing agent is likely to make based on patterns observed during assessment.
+
+These are not hypothetical warnings — every hazard was either (a) a bug found and fixed during assessment that could be recreated by an agent reading an older pattern, (b) a confusable concept that assessment agents themselves mixed up, or (c) a non-obvious constraint that isn't immediately apparent from a single reading of the spec.
+
+**This is the single highest-ROI pre-implementation artifact.** An agent that reads their module's section before coding avoids the exact class of errors that consumed 6 of 7 assessment iterations to find and fix.
+
+## How to Use
+
+1. **Before coding a module**, read that module's section below
+2. Each entry has a short title, spec reference, what the trap is, what wrong looks like, what right looks like, and why it matters
+3. Entries marked with source CPs trace back to specific assessment findings
+4. Cross-module hazards at the end apply to everyone
+
+---
+
+## Module 0+1: Foundation & Schema
+
+### HM-01-001: bun:sqlite, NOT better-sqlite3
+- **Spec**: §2.1 (L300–306)
+- **Discovered**: CP-004 / Assessment 3
+- **Trap**: Using `better-sqlite3` as the SQLite binding
+- **Wrong**: `import Database from 'better-sqlite3'`
+- **Right**: `import { Database } from 'bun:sqlite'` — use Bun's native binding
+- **Why**: better-sqlite3 has ABI compatibility issues with Bun. bun:sqlite is 3-6× faster, has `loadExtension()`, supports `{readonly: true}` constructor option, and is the only tested binding.
+
+### HM-01-002: SQLite lacks native TANH — implement manually
+- **Spec**: §5.2 (L2229–2233), §7.4
+- **Discovered**: CP-001 / Assessment 1 (v0.11 BM25 sign bug)
+- **Trap**: Calling `TANH()` in SQL or using wrong sign convention
+- **Wrong**: `TANH(raw_bm25)` or `SELECT TANH(x)` — SQLite has no TANH function
+- **Right**: `(EXP(-2.0 * raw_bm25) - 1.0) / (EXP(-2.0 * raw_bm25) + 1.0)` — note the negation of raw_bm25 (FTS5 scores are negative; more negative = better match)
+- **Why**: The v0.10 spec had `tanh(raw_bm25)` which was sign-wrong — GPT 5.4 caught this in Assessment 1. The double negation (`-2.0 * raw_bm25` where `raw_bm25 < 0`) produces positive input to the exponential, giving correct [0,1) output.
+
+### HM-01-003: sqlite-vec DDL must be dynamic and separate
+- **Spec**: §3.9 (L759–771)
+- **Discovered**: CP-005.18 / Assessment 4
+- **Trap**: Including vec0 virtual table creation in the core schema migration
+- **Wrong**: Putting `CREATE VIRTUAL TABLE vec_state_entries USING vec0(...)` in the same migration script as core tables
+- **Right**: Core migration first (always succeeds), then `loadExtension('vec0')` on internal connection in try/catch, then vec0 DDL in a separate try/catch. If either fails: `vec_available = false`, proceed in FTS5-only mode.
+- **Why**: vec0 uses extension-specific DDL syntax. If the extension isn't loaded (missing binary, architecture mismatch), the DDL fails — and if it's in the core migration, SAMS won't start at all.
+
+### HM-01-004: Three database connections, not one
+- **Spec**: §5.1 (sams_sql security model)
+- **Discovered**: CP-005.01 / Assessment 4
+- **Trap**: Using a single database connection for everything
+- **Wrong**: One `Database` instance shared between agent SQL, internal operations, and extension loading
+- **Right**: Three connections: (1) **Read connection** opened with `{readonly: true}` + `PRAGMA query_only = ON` for sams_sql read mode; (2) **Governed write connection** for sams_sql write mode (Layer 3 validated); (3) **Internal plugin connection** that loads sqlite-vec during startup, never used for agent SQL.
+- **Why**: The original spec required `sqlite3_set_authorizer` — a C API function not exposed by any JS binding. The redesigned 5-layer security model uses connection separation as the primary enforcement mechanism.
+
+### HM-01-005: Embedding model is @huggingface/transformers v3, not @xenova
+- **Spec**: §2.7 (Integration Specifications)
+- **Discovered**: CP-004 / Assessment 3
+- **Trap**: Using the outdated `@xenova/transformers` package
+- **Wrong**: `import { pipeline } from '@xenova/transformers'`
+- **Right**: `import { pipeline } from '@huggingface/transformers'` (v3+)
+- **Why**: @xenova/transformers is unmaintained. v3 moved to @huggingface scope with different API surface.
+
+### HM-01-006: Embedding task prefixes are required
+- **Spec**: §4.5 (EmbeddingProvider interface)
+- **Discovered**: CP-004 / Assessment 3
+- **Trap**: Passing raw text to the embedding model without task prefixes
+- **Wrong**: `embed("Case theory for breach of contract")`
+- **Right**: `embedDocument("search_document: Case theory for breach of contract")` for indexing, `embedQuery("search_query: What is the case theory?")` for retrieval
+- **Why**: nomic-embed-text-v1.5 uses task prefixes to distinguish indexing from retrieval. Without them, retrieval quality degrades because the embedding space is misaligned.
+
+### HM-01-007: EmbeddingProvider interface is async
+- **Spec**: §4.5 (L1410–1415)
+- **Discovered**: CP-005.02 / Assessment 4
+- **Trap**: Implementing embedDocument/embedQuery as synchronous functions
+- **Wrong**: `embedDocument(text: string): Float32Array`
+- **Right**: `embedDocument(text: string): Promise<Float32Array>` — Transformers.js inference returns a Promise
+- **Why**: The original spec had synchronous signatures. Transformers.js model.run() is async. All callers must await.
+
+### HM-01-008: session_counter in project_meta is the source of truth for session_index
+- **Spec**: §3.1, §3.16
+- **Discovered**: CP-001.03 / Assessment 1
+- **Trap**: Generating session_index from a different source or forgetting to increment
+- **Wrong**: Deriving session_index from COUNT(*) on sessions table, or from timestamps
+- **Right**: Atomically read+increment `project_meta.session_counter` via `UPDATE project_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'session_counter' RETURNING CAST(value AS INTEGER)`
+- **Why**: Session index must be monotonically increasing per-project. It's the primary distance metric for hybrid decay. A gap or duplicate corrupts scoring for all entries.
+
+### HM-01-009: injection_log CHECK constraint has 8 values
+- **Spec**: Appendix A (injection_log DDL)
+- **Discovered**: CP-009.01 / Assessment 7 (3/3 agent convergence)
+- **Trap**: Using the old 3-value or 5-value CHECK constraint
+- **Wrong**: `CHECK (injection_type IN ('base_injection','activation','reintroduction'))` or any subset
+- **Right**: `CHECK (injection_type IN ('initial','search_result','explicit_get','refresh','activation','mode3_retrieval','critical_monitor','reintroduction'))`
+- **Why**: The strongest convergent finding in R7 — all 3 agents independently flagged this. Any Mode 3 retrieval logging or critical monitor injection would fail at INSERT with the old constraint. The CP-009 description itself was wrong (listed only 3 old values) — Partner discovered the actual DDL had 5 different values and preserved all while adding 3 new ones.
+
+### HM-01-010: actor_type enum — ACF roles map to 'agent'
+- **Spec**: §2.6 (Decision 45, actor_type translation table)
+- **Discovered**: CP-009.02 / Assessment 7
+- **Trap**: Storing ACF role names directly in actor_type columns
+- **Wrong**: `INSERT INTO state_entries (..., actor_type) VALUES (..., 'principal')` — violates CHECK constraint
+- **Right**: Translate at plugin validation layer: principal/associate/partner/assistant/state-manager/acf-explorer → `'agent'`. Specific identity goes in `actor_id` (e.g., `'Principal-Opus'`).
+- **Why**: actor_type is a 4-value category enum (`agent`, `user`, `icm`, `system`). ACF role granularity is preserved in actor_id, not actor_type.
+
+### HM-01-011: delegation_events.output_mode needs DEFAULT
+- **Spec**: §3.18 (Appendix A DDL)
+- **Discovered**: CP-009.03 / Assessment 7
+- **Trap**: Defining output_mode as `TEXT NOT NULL` without a default
+- **Wrong**: `output_mode TEXT NOT NULL` — plugin auto-creates rows from hook data but can't determine output_mode at that point
+- **Right**: `output_mode TEXT DEFAULT 'unknown'` — can be updated later via enrichment
+- **Why**: The `tool.execute.after` hook provides session IDs and agent name but NOT output_mode. Row creation fails without a default.
+
+---
+
+## Module 2: Write Path
+
+### HM-02-001: Async embedding BEFORE transaction — CRITICAL
+- **Spec**: §4.1 (L1033–1042), §4.2
+- **Discovered**: CP-006.01 / Assessment 5 (CRITICAL)
+- **Trap**: Running `await embedDocument()` inside a `BEGIN IMMEDIATE` transaction
+- **Wrong**: `BEGIN IMMEDIATE; const emb = await embedDocument(content); INSERT ...; COMMIT;` — holds write lock for 50-2000ms during model inference
+- **Right**: `const emb = await embedDocument(content); BEGIN IMMEDIATE; INSERT ...; COMMIT;` — async first, then fast synchronous transaction
+- **Why**: SQLite write lock during inference blocks ALL concurrent database writes (background backfill, parallel state-manager writes) and causes SQLITE_BUSY errors. This was the only CRITICAL finding in Assessment 5.
+
+### HM-02-002: AUDN hash check BEFORE embedding
+- **Spec**: §4.1, §4.2, §4.3 Step 0
+- **Discovered**: CP-007.04 / Assessment 6
+- **Trap**: Computing expensive embedding before checking for exact hash match
+- **Wrong**: `const emb = await embedDocument(content); const hash = computeHash(content); /* then check hash */`
+- **Right**: `const hash = computeHash(normalized); /* check hash first */ if (exactMatch) { REINFORCE without embedding; return; } const emb = await embedDocument(normalized); /* then AUDN similarity */`
+- **Why**: SHA-256 hash check is <1ms. Embedding is 50-2000ms. On exact match (REINFORCE), the embedding is unnecessary. The spec had contradictory ordering across §4.1, §4.2, and §4.3 — all were aligned to hash-first in CP-007.04.
+
+### HM-02-003: Embedding circuit breaker returns null
+- **Spec**: §4.5 (after EmbeddingProvider interface)
+- **Discovered**: CP-005.03 / Assessment 4
+- **Trap**: Not handling null returns from the embedding provider
+- **Wrong**: Assuming embedDocument/embedQuery always return Float32Array
+- **Right**: On timeout (200ms for queries, 2000ms for documents), provider returns `null`. Callers handle: content_gate defaults to 1.0, vec0 search omitted from RRF, MMR skipped, activation semantic similarity = 0.0.
+- **Why**: Model inference can hang. Without a circuit breaker, a stalled embedding blocks the entire write or injection pipeline.
+
+### HM-02-004: Write tools must use BEGIN IMMEDIATE
+- **Spec**: §4.1 (transaction requirement)
+- **Discovered**: CP-005.20 / Assessment 4
+- **Trap**: Using `BEGIN` (deferred) instead of `BEGIN IMMEDIATE` for write transactions
+- **Wrong**: `BEGIN; INSERT ...; COMMIT;` — deferred lock acquired mid-transaction
+- **Right**: `BEGIN IMMEDIATE; INSERT ...; COMMIT;` — write lock acquired at transaction start
+- **Why**: Deferred transactions can fail with SQLITE_BUSY mid-transaction when another writer acquires the lock between BEGIN and the first write statement. IMMEDIATE prevents contention-related mid-transaction failures.
+
+### HM-02-005: foundational auto-defaulting is application logic, not SQL
+- **Spec**: §3.2 (state_entries), §4.2 Step 2, §4.4
+- **Discovered**: CP-001.02 / Assessment 1
+- **Trap**: Setting foundational=1 via SQL DEFAULT for certain types
+- **Wrong**: SQL DEFAULT that conditionally sets foundational based on type — can't be done in standard DDL
+- **Right**: SQL DEFAULT is 0. Application code in §4.2 Step 2 sets foundational=1 for types `constraint` and `project_state`. `working_model` defaults to 0 — agents explicitly flag foundational working_model entries.
+- **Why**: Not all working_model entries are foundational. Speculative hypotheses and damages models may not warrant the content_gate floor. Agents make the judgment call.
+
+### HM-02-006: sams_write MERGE_SUGGESTED must include version
+- **Spec**: §4.1 (sams_write returns)
+- **Discovered**: CP-002.08 / Assessment 2
+- **Trap**: Returning similar_entry without the version field
+- **Wrong**: `{ "similar_entry": { "entry_id": "...", "title": "...", "similarity": 0.87 } }`
+- **Right**: `{ "similar_entry": { "entry_id": "...", "title": "...", "similarity": 0.87, "version": 3 } }`
+- **Why**: Without version, the agent can't call sams_update (which requires version for optimistic locking) without a redundant sams_get_state call first. The spec's own design note says responses should include "sufficient context for an immediate merge/supersede decision."
+
+### HM-02-007: TF-IDF auto-tags use fts5vocab in 'col' mode
+- **Spec**: §4.2 Step 5
+- **Discovered**: CP-007.10 + CP-008.2 / Assessments 6-7
+- **Trap**: Using wrong fts5vocab mode or wrong column name
+- **Wrong**: `CREATE VIRTUAL TABLE ... USING fts5vocab(state_entries_fts, 'instance')` or querying `cnt` column
+- **Right**: `CREATE VIRTUAL TABLE state_entries_fts_vocab USING fts5vocab(state_entries_fts, 'col')` then query `doc` column for document frequency: `SELECT doc FROM state_entries_fts_vocab WHERE term = :term AND col = 'content'`
+- **Why**: The IDF formula needs document frequency (how many entries contain the term). Only 'col' mode provides the `doc` column. 'instance' mode has `cnt` (total occurrences across all docs) which is term frequency, not document frequency.
+
+### HM-02-008: compact_summary is system-generated, never agent-provided
+- **Spec**: §4.2 Step 6, §4.3
+- **Discovered**: CP-007.09 / Assessment 6
+- **Trap**: Adding compact_summary as a tool input parameter
+- **Wrong**: Accepting `compact_summary` in sams_write or sams_update inputSchema
+- **Right**: System generates compact_summary via extractive summarization. Regenerated when content is modified via sams_update or sams_merge. Agents don't provide it.
+- **Why**: Three inconsistent descriptions existed in the spec (always regenerate, only on significant change, part of AUDN). Consolidated: regeneration in §4.3 pipeline whenever content changes.
+
+---
+
+## Module 3: Scoring Pipeline
+
+### HM-03-001: Injection uses base_score × content_gate — NOT RRF
+- **Spec**: §6.2 (Design Note, L2301)
+- **Discovered**: CP-005.11, CP-006.04 / Assessments 4-5
+- **Trap**: Applying RRF fusion to the injection path
+- **Wrong**: Computing RRF scores with K-constants for injection candidates
+- **Right**: Injection (Mode 1) uses: `base_score = raw_base_score × content_gate × effective_confidence × status_multiplier × phase_boost`. RRF is for `sams_search` (Mode 3) ONLY.
+- **Why**: GPT 5.4 in Assessment 3 mistakenly applied search-path RRF to injection — this was a confusable concept that even skilled agents got wrong. Two Appendix B references still said "RRF calibration applies to injection" after CP-005.11 and had to be fixed again in CP-006.04.
+
+### HM-03-002: base_score has ONE canonical definition — includes phase_boost
+- **Spec**: §6.2 (Phase-Aware Scoring Boost)
+- **Discovered**: CP-002.06 / Assessment 2
+- **Trap**: Using the incomplete base_score formula that omits phase_boost
+- **Wrong**: `base_score = raw_base_score × content_gate × effective_confidence × status_multiplier` (missing phase_boost)
+- **Right**: `base_score = raw_base_score × content_gate × effective_confidence × status_multiplier × phase_boost` (canonical, at §6.2 Phase-Aware Scoring Boost)
+- **Why**: The spec had two definitions — an early one without phase_boost and the canonical one with it. The early definition was replaced with a forward reference in CP-002.06.
+
+### HM-03-003: Content gate uses sigmoid, not linear cosine
+- **Spec**: §6.2 (Content Gating)
+- **Discovered**: CP-010.01 / Assessment 7 deep design
+- **Trap**: Using raw cosine similarity as a linear multiplicative factor
+- **Wrong**: `content_gate = MAX(cosine_sim, floor)` — linear, over-discriminates in noisy 0.3-0.6 range
+- **Right**: `sigmoid_gate(x) = 1.0 / (1.0 + EXP(-CONTENT_GATE_STEEPNESS * (x - CONTENT_GATE_CENTER)))` then `content_gate = MAX(sigmoid_gate(cosine_sim), floor)` with CENTER=0.35, STEEPNESS=12.0
+- **Why**: Linear content_gate produced a 22% score difference between 0.45 and 0.55 cosine similarity — disproportionate for a signal that noisy. Sigmoid treats it as a relevance gate with smooth transitions.
+
+### HM-03-004: Foundational entries bypass search-path gatekeeper
+- **Spec**: §5.2 Step 5, §6.2
+- **Discovered**: CP-002.04 / Assessment 2
+- **Trap**: Applying the relevance gatekeeper to foundational entries on the search path
+- **Wrong**: `IF semantic_sim < 0.25 AND keyword_match = 0 AND trigger_match = 0: EXCLUDE` — excludes foundational entries
+- **Right**: `IF semantic_sim < 0.25 AND keyword_match = 0 AND trigger_match = 0 AND foundational = 0: EXCLUDE` — foundational entries always pass
+- **Why**: Without this bypass, foundational entries are excluded by the gatekeeper BEFORE reaching the content_gate where their floor (0.40) would apply. The whole point of the foundational flag is defeated.
+
+### HM-03-005: Content gate foundational floor is 0.40, default floor is 0.10
+- **Spec**: §6.2 (Content Gating), Appendix B
+- **Discovered**: CP-001.02 / Assessment 1
+- **Trap**: Applying the same floor to all entries
+- **Wrong**: `content_gate = MAX(sigmoid_gate(cosine_sim), 0.10)` for all entries
+- **Right**: `content_gate = foundational ? MAX(sigmoid, 0.40) : MAX(sigmoid, 0.10)`
+- **Why**: GPT 5.4 proved a case theory (raw_base_score 0.994) dropped to #6 because cosine similarity with "prepare for depositions" was only 0.28. Without the foundational floor, structurally critical entries are crushed by low topical match.
+
+### HM-03-006: Hybrid decay — sessions primary, calendar secondary
+- **Spec**: §7.4 (Accessibility Dynamics)
+- **Discovered**: CP-001.03 / Assessment 1 (unanimous)
+- **Trap**: Using pure calendar-time Ebbinghaus decay
+- **Wrong**: `retrieval_strength = exp(-days_since / stability)` — calendar days only
+- **Right**: `effective_distance = W_SESSION × session_distance + W_CALENDAR × LN(1 + days)` then `retrieval_strength = MAX(0.05, EXP(-effective_distance / stability))` with W_SESSION=1.0, W_CALENDAR=0.3
+- **Why**: Agents don't forget continuously like humans — context loss is discrete at session boundaries. A weekend with no sessions doesn't degrade state. Calendar time matters secondarily (deadlines, project phases).
+
+### HM-03-007: Stability uses avg_session_gap, not avg_useful_spacing_days
+- **Spec**: §7.4 (Stability computation)
+- **Discovered**: CP-001.03 / Assessment 1
+- **Trap**: Using calendar-day spacing for stability computation
+- **Wrong**: `TANH(MIN(avg_useful_spacing_days, 60) / 7)` — old formula
+- **Right**: `TANH(MIN(avg_session_gap, 10) / 3.0)` — session-based spacing with SPACING_NORMALIZATION=3.0
+- **Why**: Stability parameters are in session-distance units, not day units. STABILITY_BASE=8.0 (not 20.0), STABILITY_MIN=3.0 (not 14.0), STABILITY_MAX=100.0 (not 365.0).
+
+### HM-03-008: avg_session_gap intra-session guard
+- **Spec**: §7.4 (spacing maintenance)
+- **Discovered**: CP-001.03 / Assessment 1
+- **Trap**: Updating avg_session_gap on every useful access regardless of session
+- **Wrong**: Always computing session_gap and updating avg_session_gap
+- **Right**: Only update when `current_session_index > last_useful_accessed_session_index`. If same session: update access_utility_sum but NOT spacing/session_index.
+- **Why**: Without this guard, multiple useful accesses within the same session produce session_gap=0, dragging avg_session_gap toward zero and destroying the spacing bonus.
+
+### HM-03-009: Subject Halo uses dynamic RS, dampening at >= 7
+- **Spec**: §6.2 (Subject Halo)
+- **Discovered**: CP-001.05, CP-002.11 / Assessments 1-2
+- **Trap**: Using static Halo blend ratio or wrong threshold
+- **Wrong**: Always using β=0.30, or dampening at `> 8` (misses the 7-entry case)
+- **Right**: `effective_beta = subject_entry_count >= 7 ? 0.15 : 0.30` then `blended_RS = (1-effective_beta) × entry_RS + effective_beta × max_subject_RS`. Subject Halo CTE must include `COUNT(*) AS subject_entry_count`.
+- **Why**: GPT proved Halo leakage with 7 entries sharing `case-main`. The original threshold of `> 8` didn't catch the exact scenario that proved the problem. Changed to `>= 7` in CP-002.11.
+
+### HM-03-010: Laplace-smoothed confidence everywhere — including activation
+- **Spec**: §6.2, §5.2, §6.11.2
+- **Discovered**: CP-002.09 / Assessment 2
+- **Trap**: Using raw confidence instead of Laplace-smoothed effective_confidence
+- **Wrong**: `effective_activation = activation_score × confidence × status_multiplier`
+- **Right**: `effective_confidence = 0.95 × confidence + 0.025` then `effective_activation = activation_score × effective_confidence × status_multiplier`. Bounds: [0.025, 0.975].
+- **Why**: Laplace smoothing prevents zero-confidence entries from having zero activation (floor 0.025) and prevents certainty (cap 0.975). No exemptions anywhere — including activation scoring.
+
+### HM-03-011: Phase matching uses json_each, not LIKE substring
+- **Spec**: §6.2 (phase_boost CTE)
+- **Discovered**: CP-005.12 / Assessment 4
+- **Trap**: Using SQL LIKE for phase matching against tags JSON array
+- **Wrong**: `sc.tags LIKE '%' || :current_phase || '%'` — 'act' matches 'active_context', 'contract', etc.
+- **Right**: `EXISTS (SELECT 1 FROM json_each(sc.tags) jt WHERE jt.value = :current_phase) OR sc.section = :current_phase OR sc.section LIKE :current_phase || '/%'`
+- **Why**: Tags is a JSON array column. Substring matching produces false positives. Must use exact JSON element match via `json_each()`.
+
+### HM-03-012: Deterministic tie-breaking in ALL sort surfaces
+- **Spec**: §6.2
+- **Discovered**: CP-006.06, CP-007.06 / Assessments 5-6
+- **Trap**: Omitting tie-breaking from SQL ORDER BY clauses
+- **Wrong**: `ORDER BY base_score DESC` — non-deterministic when scores are equal
+- **Right**: `ORDER BY base_score DESC, modified_at DESC, entry_id ASC` (add `project_id ASC` between modified_at and entry_id for cross-project)
+- **Why**: CP-006.06 added the rule as prose but CP-007.06 had to propagate it to all SQL and pseudocode surfaces. Must appear in: injection ranking, search ranking, available-state index, activation top-N, cross-project merge.
+
+### HM-03-013: Cross-project merge — score-based, NOT second RRF
+- **Spec**: §5.4 (L2369–2374)
+- **Discovered**: CP-006.07 / Assessment 5
+- **Trap**: Applying a second RRF fusion pass across project result lists
+- **Wrong**: RRF-merging per-project results (re-ranking by position)
+- **Right**: `cross_project_score = local_final_score × project_multiplier` (1.0 for current, 0.75 for others). Order by cross_project_score DESC.
+- **Why**: Second RRF destroys each project's internal ranking fidelity. Score-based merge preserves local ranking quality.
+
+---
+
+## Module 4: Read Tools & Search
+
+### HM-04-001: sams_get_context — three-contract separation
+- **Spec**: §5.1 (three-contract separation)
+- **Discovered**: CP-005.09 / Assessment 4
+- **Trap**: Wrapping tool JSON responses in `<sams:state>` XML markers
+- **Wrong**: `sams_get_context` returns JSON wrapped in `<sams:state>` markers
+- **Right**: Three contracts: (A) Public tool returns clean JSON — no XML. (B) Internal `buildInjectionPayload()` produces same JSON shape. (C) Plugin renderer converts JSON to markdown, wraps in `<sams:state>`, prepends to message array. Only Contract C does XML wrapping.
+- **Why**: Wrapping tool responses in XML makes sams_get_context unusable for MCP Bridge consumers and subagent manual calls.
+
+### HM-04-002: Tool returns are JSON at the API boundary
+- **Spec**: §5.1 (Tool return contracts)
+- **Discovered**: CP-005.17 / Assessment 4
+- **Trap**: Wrapping search/get_state results in `<sams:retrieved>` at the tool level
+- **Wrong**: Tool implementation applies `<sams:retrieved do_not_extract="true">` wrapping
+- **Right**: Tools return clean JSON. `<sams:retrieved>` wrapping is applied by the harness presentation layer when rendering tool results in conversation context — NOT by the tool.
+- **Why**: Anti-feedback loop markers are a conversation-serialization concern, not a tool API concern.
+
+### HM-04-003: FTS5 query sanitization is MUST, not SHOULD
+- **Spec**: §6.11.1, §5.2
+- **Discovered**: CP-005.19, CP-006.08 / Assessments 4-5
+- **Trap**: Passing raw user text to FTS5 queries without sanitization
+- **Wrong**: `WHERE state_entries_fts MATCH :raw_user_query` — mismatched quotes or reserved keywords crash FTS5
+- **Right**: (1) Strip FTS5 control characters: `*`, `"`, `'`, `^`, `(`, `)`, `[`, `]`. (2) Remove standalone operator keywords: AND, OR, NOT, NEAR (case-insensitive, word-boundary). (3) Split on whitespace, remove stop words, join with OR.
+- **Why**: FTS5 parser crashes on mismatched quotes or reserved keywords in user text. Severity elevated from SHOULD to MUST in CP-006.08.
+
+### HM-04-004: HyDE template is simple string concatenation, zero-LLM
+- **Spec**: §5.2/§5.7
+- **Discovered**: CP-005.13 / Assessment 4
+- **Trap**: Implementing HyDE with LLM-generated hypothetical documents
+- **Wrong**: Calling an LLM to generate hypothetical matching content
+- **Right**: `hyde_text = "Relevant project state for query: " + query + ". Include decisions, constraints, working-model entries, observations, and todos that directly answer the request."` — template concatenation, no LLM
+- **Why**: Phase 1 HyDE is template-based. Single template for all query types. Phase 2 adds typed templates after calibration data is available.
+
+### HM-04-005: keyword_match is presence/absence, not a threshold
+- **Spec**: §5.2 Step 5, §6.2
+- **Discovered**: CP-007.11 / Assessment 6
+- **Trap**: Treating keyword_match as a score with a cutoff value
+- **Wrong**: `keyword_match = bm25_score > some_threshold`
+- **Right**: `keyword_match = 1` if the entry appeared in FTS5 MATCH results, `0` otherwise. Presence flag regardless of BM25 magnitude.
+- **Why**: The relevance gatekeeper condition `keyword_match = 0` means "not returned by FTS5 MATCH" — a binary test, not a score threshold.
+
+### HM-04-006: sams_rate_retrieval is state-manager ONLY
+- **Spec**: §2.5 (Tool Access Model), §5.1
+- **Discovered**: CP-008.2 / Assessment 7
+- **Trap**: Registering sams_rate_retrieval for all agents
+- **Wrong**: Including sams_rate_retrieval in the tool set for non-state-manager agents
+- **Right**: sams_rate_retrieval is a write tool, registered ONLY for state-manager. Other agents provide feedback via the `/sams-feedback` sub-skill (A2A message to state-manager with entry ID + rating).
+- **Why**: 10 locations in the spec previously described agents calling sams_rate_retrieval directly, contradicting D34 (write tools = state-manager only) and D37 (holistic score via state-manager).
+
+### HM-04-007: sams_rate_retrieval enum values must match DDL
+- **Spec**: §5.1, §3.19
+- **Discovered**: CP-002.05 / Assessment 2
+- **Trap**: Using tool-side enum values that don't match the database CHECK constraint
+- **Wrong**: `retrieval_mode: "injection"` or `"explicit"` — CHECK constraint violation
+- **Right**: `retrieval_mode: "context" | "search" | "activation" | "direct_get"` — matches the retrieval_feedback table CHECK
+- **Why**: The original tool enum had `injection`/`explicit`, but the table CHECK had `context`/`direct_get`. Any rating with the old values would fail.
+
+---
+
+## Module 5: Injection System
+
+### HM-05-001: Partitioned budget — SQL provides ranking, app code fills budget
+- **Spec**: §6.4, §6.5 Steps 8-9
+- **Discovered**: CP-002.01 / Assessment 2 (CRITICAL — convergent GPT+Gemini)
+- **Trap**: Implementing partitioned budget fill in pure SQL
+- **Wrong**: Single SQL query with `WHERE cumulative_tokens <= :remaining_tokens` — no partitioning
+- **Right**: SQL returns global ranking by relevance_score DESC. Application code: (1) split candidates into phase-matching and non-matching, (2) fill phase partition (40% budget) with MMR, (3) fill general partition (60% + rollover) with remaining candidates and MMR.
+- **Why**: The spec had contradictory SQL vs prose — SQL did single global fill, prose described 2-partition. Fixed: SQL = ranking only, app code = budget fill with partitioning.
+
+### HM-05-002: MMR runs per-partition, NOT globally
+- **Spec**: §6.5 Steps 8-9
+- **Discovered**: CP-002.07 / Assessment 2
+- **Trap**: Running MMR on the full candidate pool before partitioning
+- **Wrong**: Global MMR → then partition into phase/general → fill budget
+- **Right**: Partition first → MMR within each partition during fill
+- **Why**: Global MMR could remove a current_phase entry because it's "similar" to a general entry, defeating the partition's purpose of guaranteeing phase representation.
+
+### HM-05-003: MMR eligibility — ALL candidates must have embeddings
+- **Spec**: §6.4 (MMR eligibility rules)
+- **Discovered**: CP-005.14 / Assessment 4
+- **Trap**: Running MMR when some candidates lack embeddings
+- **Wrong**: Substituting lexical similarity (Jaccard) for missing embeddings, or skipping individual entries
+- **Right**: MMR runs ONLY when ALL candidates AND seeds have non-null embeddings. If any lack an embedding: skip MMR for that partition entirely, use `greedy_fill(candidates, budget)` ordered by relevance_score DESC.
+- **Why**: Cosine and lexical similarity have different quality characteristics — mixing them produces incoherent diversity behavior.
+
+### HM-05-004: Subject-level dampening during budget fill
+- **Spec**: §6.4/§6.5
+- **Discovered**: CP-010.04 / Assessment 7 deep design
+- **Trap**: Allowing one subject to monopolize the injection budget
+- **Wrong**: No per-subject cap during budget fill — 5 entries about "Associate-Opus" with diverse embeddings all get selected
+- **Right**: After MMR, during budget fill: 1st and 2nd entry per subject are unpenalized. 3rd: 0.7× effective_score. 4th: 0.49×. 5th: 0.34×. (`SUBJECT_DAMPENING_FACTOR = 0.7^(count-1)` for count ≥ 3)
+- **Why**: MMR catches embedding-level similarity, but entries about the same subject can have very different embeddings (performance notes vs task history vs quality assessment). Subject dampening catches subject-level clustering.
+
+### HM-05-005: Content gate rule 4 — no additional exclusion stage
+- **Spec**: §6.2 (semantic availability rules)
+- **Discovered**: CP-006.05 / Assessment 5
+- **Trap**: Inventing a content_gate cutoff that excludes Tier 2 entries
+- **Wrong**: `if (content_gate < 0.15) exclude(entry)` — invented threshold
+- **Right**: Rules 1-3 attenuate candidates (floors apply) but NEVER remove them. Implementations MUST NOT invent a content_gate cutoff beyond the defined rules.
+- **Why**: The original rule 4 said "bypass if all excluded" — but with floors (1.0, 0.40, 0.10), no entry ever gets 0.0. The rule was unreachable and invited implementers to invent hidden cutoffs.
+
+### HM-05-006: Post-compaction injection_log cleanup
+- **Spec**: §2.7 (post-compaction), §6.11.3
+- **Discovered**: CP-010.05 / Assessment 7 deep design
+- **Trap**: Not resetting injection_log on compaction, causing stale awareness gate
+- **Wrong**: Compaction occurs but old injection_log entries still have `still_in_context = 1` — awareness gate blocks legitimate re-activations
+- **Right**: When post-compaction re-injection fires: (1) `UPDATE injection_log SET still_in_context = 0 WHERE session_id = :current_session_id`. (2) Re-run Mode 1 pipeline. (3) New injection_log entries get still_in_context = 1. (4) Old Mode 2 entries become re-eligible for activation.
+- **Why**: Without cleanup, the awareness gate becomes progressively stale across compactions — entries marked "in context" that are not.
+
+### HM-05-007: 20-turn still_in_context reset is REMOVED
+- **Spec**: §6.7 (Reintroduction Tracking)
+- **Discovered**: CP-009.08 / Assessment 7
+- **Trap**: Implementing a turn-based countdown for still_in_context
+- **Wrong**: `if (current_turn - injection_turn > 20) still_in_context = 0` — stale from old architecture
+- **Right**: still_in_context is managed by the awareness gate: set to 1 on injection/notification, set to 0 on compaction (CP-010.05) or version change. No arbitrary turn counting.
+- **Why**: Decision 38 replaced ALL rate-limiting parameters with awareness-gated architecture. The 20-turn heuristic was a leftover that directly contradicts D38.
+
+### HM-05-008: Mode 2 is notification, not injection
+- **Spec**: §6.1 (Mode 2 description)
+- **Discovered**: CP-001 / Assessment 1 (M4)
+- **Trap**: Injecting full entries into context on Mode 2 activation
+- **Wrong**: Mode 2 loads full state entries into agent context
+- **Right**: Mode 2 surfaces compact notification (~150 tokens): "SAMS detected 3 entries relevant to [topic]. Use sams_search to retrieve." Agent decides whether/when to retrieve via Mode 3.
+- **Why**: Mid-session injection interrupts active reasoning. Notification gives the agent control over when to pull full entries.
+
+---
+
+## Module 6: Activation Engine
+
+### HM-06-001: Activation runs in messages.transform, not onMessage
+- **Spec**: §6.11 (L2844–2848)
+- **Discovered**: CP-005.07 / Assessment 4
+- **Trap**: Using a `chat.message` hook for activation detection
+- **Wrong**: Running activation in `chat.message` — fires AFTER message processing (one-turn lag)
+- **Right**: Run activation in `experimental.chat.messages.transform` — fires BEFORE the LLM sees messages. Extract latest user message from message array, run stimulus detection, append notification to array.
+- **Why**: Zero-lag activation: agent sees alerts in the same LLM call as the triggering message. `chat.message` would always be one turn behind.
+
+### HM-06-002: Sliding window — last 5 user messages, not just latest
+- **Spec**: §6.11.1 (Stimulus Detection)
+- **Discovered**: CP-010.02 / Assessment 7 deep design
+- **Trap**: Extracting FTS5 terms only from the latest user message
+- **Wrong**: `terms = extractTerms(latestUserMessage)` — only current turn
+- **Right**: Maintain in-memory `Map<turn, terms[]>` of last `ACTIVATION_KEYWORD_WINDOW=5` user messages. Union all terms for FTS5 query. Cap at ~100 retained terms. Only user-authored turns count.
+- **Why**: After 15 turns of deposition discussion, a message like "Go ahead and draft the outline" has zero deposition keywords. Sliding window captures "what the conversation has been about."
+
+### HM-06-003: Critical entry monitor runs BEFORE standard activation
+- **Spec**: §6.11.0 (Critical Entry Monitor)
+- **Discovered**: CP-010.03 / Assessment 7 deep design
+- **Trap**: Not checking for recently-modified foundational entries
+- **Wrong**: Only running FTS5/subject-match activation check
+- **Right**: On each messages.transform, BEFORE standard activation: `SELECT ... FROM state_entries WHERE (foundational = 1 OR injection_priority = 'ALWAYS_LOADED') AND modified_at > :last_critical_check_at AND id NOT IN (:already_in_context_ids) AND invalid_at IS NULL`
+- **Why**: Critical constraint changes in concurrent sessions are invisible unless the other session's message happens to keyword-match. Low frequency, HIGH severity — missing a filing deadline change is catastrophic in legal work.
+
+### HM-06-004: Subject-match can't trigger in trigger mode — by design
+- **Spec**: §6.11 (activation modes), Decision 46
+- **Discovered**: CP-009.07 / Assessment 7 (ChatGPT arithmetic proof)
+- **Trap**: Debugging why subject-only matches never fire in trigger mode
+- **Wrong**: Assuming trigger mode bug when subject-match entries don't activate
+- **Right**: This is by design. Max achievable score for subject-only in trigger mode: 0.35 × 0.65 = 0.2275, far below 0.65 threshold. Trigger mode is keyword-gated. Subject-driven activation requires semantic or hybrid mode.
+- **Why**: ChatGPT proved arithmetically that `subject_weight(0.35) × match_quality(0.65) = 0.2275` — impossible to reach 0.65 threshold without keyword or semantic contribution.
+
+### HM-06-005: Independent ANN search as candidate source
+- **Spec**: §6.11.1 (semantic/hybrid modes)
+- **Discovered**: CP-009.06 / Assessment 7
+- **Trap**: Only using vec_state_entries to RE-SCORE candidates from FTS5
+- **Wrong**: FTS5 → candidates → then cosine similarity only on those candidates
+- **Right**: In semantic/hybrid modes, add Step 2b: ANN query over `vec_state_entries` (SEMANTIC_CANDIDATE_LIMIT=20), union with FTS5 and subject-match candidates before scoring.
+- **Why**: Without independent ANN search, entries semantically relevant but with zero keyword overlap are unreachable — defeating the purpose of semantic/hybrid modes.
+
+### HM-06-006: Activation awareness gate — not turn-based cooldown
+- **Spec**: §6.11.3
+- **Discovered**: CP-009.08 / Assessment 7 (D38 propagation failure)
+- **Trap**: Implementing turn-based cooldowns for activation
+- **Wrong**: `max_activations_per_session = 5`, `min_turns_between_activations = 3` — old architecture
+- **Right**: Awareness gate: entries in injection_log with still_in_context=1 are locked out. Semantic novelty gate at 0.85 cosine threshold suppresses near-duplicates. Per-notification token budget (~300 tokens). Observation-only warning at 10 activations per session.
+- **Why**: Decision 38 replaced ALL 4 parameters (session cap, turn gap, entry cap, cooldown) with awareness-gated architecture. Count-based limiting is arbitrary; information-gain gating is principled.
+
+---
+
+## Module 7: Lifecycle & Maintenance
+
+### HM-07-001: No onSessionStart/onSessionEnd hooks exist
+- **Spec**: §2.6 (Session Lifecycle Hooks)
+- **Discovered**: CP-005.05 / Assessment 4 (CRITICAL — largest single change)
+- **Trap**: Looking for or implementing onSessionStart/onSessionEnd lifecycle hooks
+- **Wrong**: Registering `onSessionStart(session_id, project_path)` or `onSessionEnd(session_id)`
+- **Right**: Register: `event` → `session.created`, `experimental.chat.messages.transform`, `chat.message`, `experimental.session.compacting`. Session end is inferred from new session.created or plugin shutdown.
+- **Why**: The OpenCode Plugin API has entirely different hooks than the spec originally assumed. This was the highest-impact change in CP-005.
+
+### HM-07-002: messages.transform is self-sufficient for session detection
+- **Spec**: §2.7 (Implementation note — event ordering)
+- **Discovered**: CP-006.02 / Assessment 5
+- **Trap**: Relying on `session.created` event to complete before messages.transform fires
+- **Wrong**: Assuming session initialization from event handler is done before messages.transform
+- **Right**: messages.transform extracts session ID from `output.messages[0].info.sessionID`, compares to last known, handles transition inline. Event handler provides CONFIRMATION (idempotency-guarded).
+- **Why**: The event hook is fire-and-forget async — it may not complete before the first messages.transform call.
+
+### HM-07-003: Parallel sessions — per-session context Map
+- **Spec**: §3.16 (Session Lifecycle)
+- **Discovered**: CP-008.2 E-1 / Assessment 7
+- **Trap**: Using a global `current_session_id` singleton variable
+- **Wrong**: `let current_session_id = null` — switching between parallel sessions looks like new session transitions
+- **Right**: `Map<session_id, SessionContext>` — per-session context. Detect new vs. existing by membership, not last-seen comparison.
+- **Why**: D33 established that parallel sessions are real (OpenCode restarts, multiple projects). A singleton would misinterpret re-entering a known session as a new transition.
+
+### HM-07-004: Session activity model — last_activity_at, not ended_at
+- **Spec**: §3.16, Decision 33
+- **Discovered**: CP-008 / User feedback session
+- **Trap**: Finalizing sessions with ended_at and treating it as definitive
+- **Wrong**: Setting ended_at when session "ends" and using it for scoring
+- **Right**: Update `last_activity_at` on every SAMS operation. Sessions are never definitively "ended" — they're active or inactive (threshold: SESSION_INACTIVITY_THRESHOLD=4h). `ended_at` is only set on plugin shutdown (informational).
+- **Why**: Parallel sessions, frequent OpenCode restarts, and resumable sessions make definitive end detection unreliable.
+
+### HM-07-005: Orphan closure uses per-session bounds, not global function
+- **Spec**: §3.16 (Crash recovery)
+- **Discovered**: CP-007.05 / Assessment 6 (reverted CP-006.03)
+- **Trap**: Using resolve_session_boundary() for orphan closure
+- **Wrong**: `ended_at = resolve_session_boundary()` — returns global boundary, could set ended_at BEFORE the orphan's own started_at
+- **Right**: `UPDATE sessions SET ended_at = COALESCE((SELECT MAX(injected_at) FROM injection_log WHERE session_id = sessions.id), datetime(started_at, '+1 hour')) WHERE ended_at IS NULL`
+- **Why**: CP-006.03 changed orphan closure to use the global function. GPT caught this in Assessment 6 — if S1 closed at 09:00 and orphan S2 had activity until 10:43, the function returns 09:00, setting S2's ended_at before its started_at.
+
+### HM-07-006: resolve_session_boundary() must be session-scoped
+- **Spec**: §6.5 (canonical function)
+- **Discovered**: CP-009.05 / Assessment 7
+- **Trap**: Using global MAX(last_activity_at) for delta computation
+- **Wrong**: `SELECT MAX(last_activity_at) FROM sessions` — picks up other active sessions
+- **Right**: `SELECT last_activity_at FROM sessions WHERE session_id = :calling_session_id`. For session-less contexts (maintenance), use MAX with comment explaining global fallback.
+- **Why**: With parallel sessions (D33), global MAX returns another session's timestamp. Session A's delta would miss updates if Session B was more recently active.
+
+### HM-07-007: Maintenance is deterministic modulo, not probabilistic
+- **Spec**: §7.6.1 (Tier 1 Maintenance)
+- **Discovered**: CP-005.15 / Assessment 4
+- **Trap**: Using random probability for maintenance triggers
+- **Wrong**: `if (Math.random() < 0.05) runMaintenance()` — probabilistic
+- **Right**: `if (current_session_index % MAINTENANCE_INTERVAL == 0) runMaintenance()` — deterministic. Same session counter = same decision. MAINTENANCE_INTERVAL=20.
+- **Why**: Determinism enables reproducibility and testing. Budget: 200ms max. Skip remaining tasks if exceeded.
+
+### HM-07-008: Protection window is 48 hours from creation
+- **Spec**: §4.7, Decision 42
+- **Discovered**: CP-008.2 / Assessment 7
+- **Trap**: Using session-boundary language or short time windows for merge protection
+- **Wrong**: "1 session boundary or 4 hours" — old language
+- **Right**: 48 hours from entry creation. No session-boundary language (D33: boundaries not definitively determinable). `preserve_until` handles explicit longer protection.
+- **Why**: 4h too short (overnight gap). 7 days too long (fragmentation). 48h covers next-day continuation.
+
+---
+
+## Module 8: Plugin Integration
+
+### HM-08-001: Plugin hooks are experimental and may change
+- **Spec**: §2.7 (Hook Stability Note)
+- **Discovered**: CP-005.05D / Assessment 4
+- **Trap**: Building Mode 1/2 exclusively on experimental hooks with no fallback
+- **Wrong**: Assuming `experimental.chat.messages.transform` will always exist
+- **Right**: Build fallback: if hooks removed, SAMS falls back to agent-initiated retrieval via AGENTS.md ("call sams_get_context as first action"). Core tools and storage are hook-independent.
+- **Why**: Hooks marked `experimental` may be removed. Mode 3 (agent-directed) is unaffected. SAMS degrades to explicit-retrieval-only, which is still functional.
+
+### HM-08-002: Idempotency — check for existing injection before adding
+- **Spec**: §2.6 (Idempotency requirement)
+- **Discovered**: CP-005.05 / Assessment 4
+- **Trap**: Injecting SAMS state on every messages.transform call
+- **Wrong**: Always prepending injection payload to messages
+- **Right**: Check for existing `<sams:state` markers in message array OR maintain in-memory `session_injected` flag. Only inject on first call per session.
+- **Why**: messages.transform fires on EVERY LLM call. Without idempotency, state is injected repeatedly, consuming context budget.
+
+### HM-08-003: Write attribution — on_behalf_of is primary for writes
+- **Spec**: §2.7 (Session Tree Detection), Decision 45
+- **Discovered**: CP-009.04 / Assessment 7 (ChatGPT)
+- **Trap**: Expecting session tree auto-detection to handle write attribution
+- **Wrong**: Relying on `tool.execute.after` to provide correct write attribution — it fires AFTER task completion, but writes happen DURING execution
+- **Right**: Two domains: (1) Session metadata (delegation_events, paths): auto-detected from hook — primary. (2) Write attribution (actor_type, actor_id, session_id on state_entries): `on_behalf_of_*` parameters — primary. Sub-skills MANDATE inclusion.
+- **Why**: State-manager commits writes DURING execution, before the session tree knows the parent-child relationship. All writes would be attributed to state-manager's own session without on_behalf_of_*.
+
+### HM-08-004: delegation_events — plugin creates, state-manager enriches
+- **Spec**: §3.18, Decisions 39-40
+- **Discovered**: CP-008.2 E-3 / Assessment 7
+- **Trap**: Giving agents INSERT access to delegation_events
+- **Wrong**: Agents INSERT delegation_events rows (self-reporting)
+- **Right**: Plugin auto-creates rows from `tool.execute.after` hook data (D40). State-manager has UPDATE-only access on enrichment columns (quality_score, quality_label, context_package_type, output_mode). No INSERT for any agent.
+- **Why**: System-recorded data from hooks is more reliable than agent self-reporting.
+
+### HM-08-005: Mode 2 default for all non-Fresh subagents
+- **Spec**: §6.1, Decision 36
+- **Discovered**: CP-008.2 E-2 / Assessment 7
+- **Trap**: Only enabling Mode 2 activation for the primary agent
+- **Wrong**: "Mode 2 operates for the primary agent and user-configured subagents"
+- **Right**: Mode 2 operates for the primary agent AND all non-Fresh subagents (D36). Fresh-perspective agents receive Mode 1 only.
+- **Why**: D36 says all subagents except Fresh get injection identical to primary agents. Mode 2 should be default for all.
+
+### HM-08-006: Model download must not block plugin initialization
+- **Spec**: §2.7 (Model download)
+- **Discovered**: CP-005.04 / Assessment 4
+- **Trap**: Blocking session start while downloading the embedding model
+- **Wrong**: `await downloadModel()` in plugin init — blocks for minutes on first use
+- **Right**: Background download, immediately set `embedding_available = false`, log notification "~137MB q8 model downloading", operate in FTS5-only mode until download completes, then set `embedding_available = true`.
+- **Why**: First-use download (~137MB) would block the user's first session for minutes. Cache at `{DTD_ROOT}/.sams/cache/models/`.
+
+---
+
+## Module 9: Bootstrap & Migration
+
+### HM-09-001: Cold start returns JSON, not bare string
+- **Spec**: §6.6 (Cold Start Handling)
+- **Discovered**: CP-005.16 / Assessment 4
+- **Trap**: Returning a bare string message for cold start
+- **Wrong**: `return "New project: [name]. Bootstrapped from [N] artifacts."`
+- **Right**: Return JSON with `metadata.cold_start = true`, `delta_summary = null`, `metadata.bootstrap_message = "New project: [name]. Bootstrapped from [N] artifacts."` — preserve standard JSON contract
+- **Why**: All other sams_get_context paths return structured JSON. A bare string violates the contract and breaks consumers expecting consistent shape.
+
+### HM-09-002: Pre-migration entries use calendar-day fallback for session distance
+- **Spec**: §7.4 (Accessibility Dynamics, fallback path)
+- **Discovered**: CP-001.03 / Assessment 1
+- **Trap**: Crashing on null session tracking columns for pre-migration entries
+- **Wrong**: Assuming last_useful_accessed_session_index and created_session_index are always non-null
+- **Right**: Fallback path: `estimated_sessions_since_access = CEIL(days_since_access / session_estimate_days_per_session)` with default 1 session per day. Apply same hybrid formula with estimated values.
+- **Why**: Entries migrated from markdown state files have no session tracking data. The fallback converts calendar distance to estimated session distance.
+
+---
+
+## Cross-Module Hazards
+
+### HM-XM-001: preserve_until blocks SAMS merge ONLY, not ICM consolidation
+- **Spec**: §4.7, §7.8
+- **Discovered**: CP-008.1, CP-008.2 / Assessment 7
+- **Trap**: Extending preserve_until to block ICM consolidation operations
+- **Wrong**: "Protected entries are excluded from merge and consolidation operations"
+- **Right**: "Protected entries are excluded from SAMS merge operations" — ICM consolidation writes NEW entries; it does not merge existing ones. preserve_until is a SAMS concept.
+- **Why**: This boundary error was found at 3 locations in the spec. Confusing the two operations leads to incorrect blocking behavior.
+
+### HM-XM-002: Naming discipline — consolidation = ICM, merge = SAMS
+- **Spec**: §4.6, §4.7, Decision 30
+- **Discovered**: CP-008.1 / Assessment 7 (35 corrections)
+- **Trap**: Confusing or conflating "consolidation" and "merge"
+- **Wrong**: Using "consolidation" to describe SAMS's internal entry synthesis, or calling ICM's operation "merge"
+- **Right**: **Consolidation** = ICM tool writing context window content to SAMS storage. **Merge** = SAMS-internal entry synthesis (`sams_merge`). The Merge-Eligible Escalation Model (not Consolidation-Eligible).
+- **Why**: CP-008.1 found and corrected 35 instances of this naming collision, including the §4.6/§4.7 section split. The collision caused confusion across 6 spec iterations.
+
+### HM-XM-003: All three SAMS marker types are ICM-protected
+- **Spec**: §6.8 (Anti-Feedback Loop Protection)
+- **Discovered**: CP-008.2 B7 / Assessment 7
+- **Trap**: Only protecting `<sams:state>` markers from ICM management
+- **Wrong**: ICM's prunable-tools list and extraction rules only skip `<sams:state>` content
+- **Right**: All three marker types protected from ALL ICM management tools (distill, compress, prune, consolidation): `<sams:state>`, `<sams:activation>`, `<sams:retrieved do_not_extract="true">`
+- **Why**: Without protecting `<sams:activation>`, ICM would extract-distill activation notifications as if they were agent work products.
+
+### HM-XM-004: sams_sql Layer 3 UPDATE targets — multiple tables
+- **Spec**: §5.1 (sams_sql write governance)
+- **Discovered**: CP-009.09 / Assessment 7
+- **Trap**: Only allowing UPDATE on project_meta.value
+- **Wrong**: "UPDATE is allowed for project_meta.value column only"
+- **Right**: UPDATE allowed for: (1) `project_meta.value` column, (2) `delegation_events` enrichment columns: `agent_name`, `output_mode`, `agent_role_type`. All other UPDATE operations rejected.
+- **Why**: CP-008.2 added delegation_events enrichment authorization but didn't update the Layer 3 restriction. Classic propagation failure.
+
+### HM-XM-005: Co-activation data collected in Phase 1, scoring boost DEFERRED
+- **Spec**: §3.12, §7.5.1
+- **Discovered**: CP-001.07 / Assessment 1
+- **Trap**: Implementing co-activation scoring boost in Phase 1
+- **Wrong**: Adding `coactivation_boost` to the scoring formula or CTE
+- **Right**: `coactivation_pairs` table and data collection remain active. `related_entries` metadata exposed in sams_get_state. But the scoring boost formula is deferred to Phase 2.
+- **Why**: Maximum boost (~0.005) is negligible in the compressed RRF space. The multi-join overhead isn't justified for Phase 1.
+
+### HM-XM-006: Stub files are compilation aids, not interface authority
+- **Spec**: Orchestration plan (contract governance)
+- **Discovered**: Orchestration planning session
+- **Trap**: Treating stub implementations as the definitive interface specification
+- **Wrong**: "The stub says X, so my implementation does X" — even when the spec says something different
+- **Right**: The SPEC is always the authority. Stubs exist to make TypeScript compile across module boundaries. If a stub contradicts the spec, the spec wins.
+- **Why**: With parallel implementation by multiple agents, stubs enable compilation but may drift from spec as understanding deepens.
+
+### HM-XM-007: Don't modify frozen contract files
+- **Spec**: Orchestration plan (freeze policy)
+- **Discovered**: Orchestration planning session
+- **Trap**: Modifying interface contract files without going through the change protocol
+- **Wrong**: Editing a frozen interface file to accommodate your implementation
+- **Right**: If you need a contract change: document what and why → surface to Principal at Integration Checkpoint → Principal approves or redirects → change applied centrally
+- **Why**: Parallel agents depend on stable interfaces. Unilateral changes break other modules' implementations.
+
+### HM-XM-008: Entries created in current session have session_distance = 0
+- **Spec**: §7.4 (Hybrid decay)
+- **Discovered**: CP-001.03 / Assessment 1
+- **Trap**: Not handling the current-session special case
+- **Wrong**: Always computing session distance as `current_index - last_useful_index` — undefined for entries created this session with no prior access
+- **Right**: When `created_session_index == current_session_index`: RS = 1.0 (maximally fresh). When `last_useful_accessed_session_index == current_session_index`: session_distance = 0.
+- **Why**: New entries should be maximally fresh. Without this, they'd use the fallback path and potentially get a non-zero distance.
+
+---
+
+*End of Implementation Hazard Map — SAMS v0.21.1*

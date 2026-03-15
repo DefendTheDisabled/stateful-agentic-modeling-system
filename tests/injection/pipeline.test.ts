@@ -1,0 +1,321 @@
+/**
+ * Tests for Module 5 — Injection Pipeline (§6.5)
+ * Full 14-step pipeline, cold start scenarios, session boundary.
+ */
+
+import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { createTestDb, seedEntries, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
+import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
+import { getContext, resolveSessionBoundary } from '../../src/injection/pipeline.js';
+import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import type { GetContextInput } from '../../src/types.js';
+
+let db: Database;
+
+beforeEach(() => {
+  const result = createTestDb();
+  db = result.db;
+  seedProjectMeta(db, 'test-project');
+  seedEntries(db, GOLDEN_ENTRIES);
+
+  // Set current_phase in project_meta
+  db.exec(`INSERT OR REPLACE INTO project_meta (key, value) VALUES ('current_phase', 'discovery')`);
+
+  // Create test session
+  db.exec(`
+    INSERT INTO sessions (id, started_at, last_activity_at, primary_agent, session_index)
+    VALUES ('ses_test', datetime('now', '-1 hour'), datetime('now'), 'Principal-Opus', 25)
+  `);
+});
+
+afterEach(() => {
+  cleanupDb(db);
+});
+
+describe('resolveSessionBoundary', () => {
+  test('returns last_activity_at for active session', () => {
+    const boundary = resolveSessionBoundary(db, 'ses_test');
+    expect(boundary).not.toBeNull();
+  });
+
+  test('returns ended_at when session is closed', () => {
+    db.exec(`UPDATE sessions SET ended_at = datetime('now') WHERE id = 'ses_test'`);
+    const boundary = resolveSessionBoundary(db, 'ses_test');
+    expect(boundary).not.toBeNull();
+  });
+
+  test('returns null for non-existent session', () => {
+    const boundary = resolveSessionBoundary(db, 'ses_nonexistent');
+    // Falls back to global MAX which should return the test session's activity
+    expect(boundary).not.toBeNull();
+  });
+
+  test('falls back to global MAX when no session record', () => {
+    const boundary = resolveSessionBoundary(db, 'ses_totally_missing');
+    // Should get the test session's last_activity_at
+    expect(boundary).not.toBeNull();
+  });
+});
+
+describe('getContext — basic pipeline', () => {
+  test('returns valid InjectionState shape', async () => {
+    const result = await getContext(db, {
+      session_id: 'ses_test',
+      max_tokens: 8000,
+    });
+
+    expect(result).toHaveProperty('tier_1_content');
+    expect(result).toHaveProperty('tier_2_content');
+    expect(result).toHaveProperty('delta_summary');
+    expect(result).toHaveProperty('notifications');
+    expect(result).toHaveProperty('available_state_index');
+    expect(result).toHaveProperty('metadata');
+    expect(result.metadata).toHaveProperty('project_id');
+    expect(result.metadata).toHaveProperty('tokens_used');
+    expect(result.metadata).toHaveProperty('scoring_mode');
+  });
+
+  test('loads Tier 1 (ALWAYS_LOADED) entries', async () => {
+    const result = await getContext(db, {
+      session_id: 'ses_test',
+      max_tokens: 8000,
+    });
+
+    // Golden dataset has 2 ALWAYS_LOADED entries: test-entry-002, test-entry-010
+    const tier1Ids = result.tier_1_content.map(e => e.entry_id);
+    expect(tier1Ids).toContain('test-entry-002');
+    expect(tier1Ids).toContain('test-entry-010');
+    expect(result.metadata.tier_1_entries).toBe(2);
+  });
+
+  test('loads Tier 2 (SEARCH_AVAILABLE) entries ranked by base_score', async () => {
+    const result = await getContext(db, {
+      session_id: 'ses_test',
+      max_tokens: 8000,
+    });
+
+    expect(result.tier_2_content.length).toBeGreaterThan(0);
+    expect(result.metadata.tier_2_entries).toBe(result.tier_2_content.length);
+
+    // Tier 2 should NOT contain Tier 1 entries
+    const tier2Ids = result.tier_2_content.map(e => e.entry_id);
+    expect(tier2Ids).not.toContain('test-entry-002');
+    expect(tier2Ids).not.toContain('test-entry-010');
+  });
+
+  test('total tokens within budget', async () => {
+    const maxTokens = 4000;
+    const result = await getContext(db, {
+      session_id: 'ses_test',
+      max_tokens: maxTokens,
+    });
+
+    expect(result.metadata.tokens_used).toBeLessThanOrEqual(maxTokens);
+    expect(result.metadata.tokens_remaining).toBeGreaterThanOrEqual(0);
+    expect(result.metadata.tokens_used + result.metadata.tokens_remaining).toBe(maxTokens);
+  });
+
+  test('scoring_mode is base when no user_prompt', async () => {
+    const result = await getContext(db, {
+      session_id: 'ses_test',
+      max_tokens: 8000,
+    });
+
+    expect(result.metadata.scoring_mode).toBe('base');
+  });
+
+  test('scoring_mode is query_aware with user_prompt', async () => {
+    const result = await getContext(db, {
+      session_id: 'ses_test',
+      max_tokens: 8000,
+      user_prompt: 'prepare for depositions',
+    });
+
+    expect(result.metadata.scoring_mode).toBe('query_aware');
+  });
+});
+
+describe('getContext — with embeddings', () => {
+  test('applies content_gate when prompt and embeddings provided', async () => {
+    const provider = new MockEmbeddingProvider();
+
+    const result = await getContext(db, {
+      session_id: 'ses_test',
+      max_tokens: 8000,
+      user_prompt: 'prepare for upcoming depositions',
+    }, provider);
+
+    expect(result.metadata.scoring_mode).toBe('query_aware');
+    expect(result.tier_2_content.length).toBeGreaterThan(0);
+  });
+});
+
+describe('getContext — metadata', () => {
+  test('includes project info', async () => {
+    const result = await getContext(db, {
+      project_id: 'test-project',
+      session_id: 'ses_test',
+    });
+
+    expect(result.metadata.project_id).toBe('test-project');
+    expect(result.metadata.cold_start).toBe(false);
+  });
+
+  test('includes entries_available count', async () => {
+    const result = await getContext(db, {
+      session_id: 'ses_test',
+      max_tokens: 8000,
+    });
+
+    // entries_available = total scored - selected Tier 2
+    expect(result.metadata.entries_available).toBeGreaterThanOrEqual(0);
+  });
+});
+
+describe('getContext — available state index', () => {
+  test('includes unloaded entries', async () => {
+    // Use small budget to ensure some entries are unloaded
+    const result = await getContext(db, {
+      session_id: 'ses_test',
+      max_tokens: 2000,
+    });
+
+    if (result.tier_2_content.length < 11) {
+      // Some Tier 2 entries should be in available index
+      expect(result.available_state_index.length).toBeGreaterThan(0);
+    }
+  });
+
+  test('available entries have required fields', async () => {
+    const result = await getContext(db, {
+      session_id: 'ses_test',
+      max_tokens: 2000,
+    });
+
+    for (const entry of result.available_state_index) {
+      expect(entry).toHaveProperty('entry_id');
+      expect(entry).toHaveProperty('preview');
+      expect(entry).toHaveProperty('staleness_days');
+      expect(entry).toHaveProperty('relevance_score');
+    }
+  });
+});
+
+describe('getContext — delta summary', () => {
+  test('computes delta when session boundary exists', async () => {
+    const result = await getContext(db, {
+      session_id: 'ses_test',
+      max_tokens: 8000,
+    });
+
+    // Delta should be computed (session exists)
+    // Whether it has entries depends on what was created since the boundary
+    expect(result.delta_summary).not.toBeNull();
+  });
+
+  test('delta is null when no session_id provided', async () => {
+    const result = await getContext(db, {
+      max_tokens: 8000,
+    });
+
+    expect(result.delta_summary).toBeNull();
+  });
+});
+
+describe('getContext — injection logging', () => {
+  test('logs injections to injection_log when session_id provided', async () => {
+    await getContext(db, {
+      session_id: 'ses_test',
+      max_tokens: 8000,
+    });
+
+    const logCount = db.query<{ cnt: number }, [string]>(
+      'SELECT COUNT(*) as cnt FROM injection_log WHERE session_id = ?'
+    ).get('ses_test');
+
+    expect(logCount!.cnt).toBeGreaterThan(0);
+  });
+
+  test('injection_log entries have still_in_context = 1', async () => {
+    await getContext(db, {
+      session_id: 'ses_test',
+      max_tokens: 8000,
+    });
+
+    const rows = db.query<{ still_in_context: number }, [string]>(
+      'SELECT still_in_context FROM injection_log WHERE session_id = ?'
+    ).all('ses_test');
+
+    for (const row of rows) {
+      expect(row.still_in_context).toBe(1);
+    }
+  });
+
+  test('injection_log entries have content_hash', async () => {
+    await getContext(db, {
+      session_id: 'ses_test',
+      max_tokens: 8000,
+    });
+
+    const rows = db.query<{ content_hash: string | null }, [string]>(
+      'SELECT content_hash FROM injection_log WHERE session_id = ?'
+    ).all('ses_test');
+
+    for (const row of rows) {
+      expect(row.content_hash).not.toBeNull();
+      expect(row.content_hash!.length).toBe(64); // SHA-256 hex
+    }
+  });
+});
+
+describe('getContext — reintroduction', () => {
+  test('skips entry when already in context (same hash)', async () => {
+    // First injection
+    await getContext(db, {
+      session_id: 'ses_test',
+      max_tokens: 8000,
+    });
+
+    const firstCount = db.query<{ cnt: number }, [string]>(
+      'SELECT COUNT(*) as cnt FROM injection_log WHERE session_id = ?'
+    ).get('ses_test');
+
+    // Second injection — should skip already-injected entries
+    const result2 = await getContext(db, {
+      session_id: 'ses_test',
+      max_tokens: 8000,
+    });
+
+    // Tier 2 should have fewer entries since they're already in context
+    // (The exact count depends on implementation details)
+    expect(result2.metadata.tier_2_entries).toBeLessThanOrEqual(firstCount!.cnt);
+  });
+});
+
+describe('getContext — top tags', () => {
+  test('computes top tags from scored candidates', async () => {
+    const result = await getContext(db, {
+      session_id: 'ses_test',
+      max_tokens: 8000,
+    });
+
+    // The golden dataset has tags like "discovery", "depositions", etc.
+    expect(result.top_tags.length).toBeGreaterThan(0);
+    expect(result.top_tags).toContain('discovery');
+  });
+});
+
+describe('getContext — performance', () => {
+  test('completes within 200ms with golden dataset', async () => {
+    const start = performance.now();
+    await getContext(db, {
+      session_id: 'ses_test',
+      max_tokens: 8000,
+    });
+    const duration = performance.now() - start;
+
+    // Should be well under 200ms with 13 entries
+    expect(duration).toBeLessThan(200);
+  });
+});

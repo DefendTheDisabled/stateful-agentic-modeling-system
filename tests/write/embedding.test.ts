@@ -1,0 +1,132 @@
+/**
+ * Tests — Embedding Provider (§4.5)
+ */
+
+import { describe, test, expect } from 'bun:test';
+import { MockEmbeddingProvider, NomicEmbeddingProvider, createEmbeddingProvider } from '../../src/write/embedding.js';
+import { EMBEDDING_DIMENSIONS } from '../../src/constants.js';
+
+describe('MockEmbeddingProvider', () => {
+  test('embedDocument returns a Float32Array of correct dimensions', async () => {
+    const provider = new MockEmbeddingProvider();
+    const result = await provider.embedDocument('test content');
+    expect(result).not.toBeNull();
+    expect(result).toBeInstanceOf(Float32Array);
+    expect(result!.length).toBe(EMBEDDING_DIMENSIONS);
+  });
+
+  test('embedQuery returns a Float32Array of correct dimensions', async () => {
+    const provider = new MockEmbeddingProvider();
+    const result = await provider.embedQuery('test query');
+    expect(result).not.toBeNull();
+    expect(result).toBeInstanceOf(Float32Array);
+    expect(result!.length).toBe(EMBEDDING_DIMENSIONS);
+  });
+
+  test('embedDocument is deterministic for same input', async () => {
+    const provider = new MockEmbeddingProvider();
+    const r1 = await provider.embedDocument('same content');
+    const r2 = await provider.embedDocument('same content');
+    expect(r1).not.toBeNull();
+    expect(r2).not.toBeNull();
+    for (let i = 0; i < r1!.length; i++) {
+      expect(r1![i]).toBe(r2![i]);
+    }
+  });
+
+  test('different inputs produce different embeddings', async () => {
+    const provider = new MockEmbeddingProvider();
+    const r1 = await provider.embedDocument('first content');
+    const r2 = await provider.embedDocument('second content');
+    expect(r1).not.toBeNull();
+    expect(r2).not.toBeNull();
+    let equal = true;
+    for (let i = 0; i < r1!.length; i++) {
+      if (r1![i] !== r2![i]) { equal = false; break; }
+    }
+    expect(equal).toBe(false);
+  });
+
+  test('tracks embedDocument calls', async () => {
+    const provider = new MockEmbeddingProvider();
+    expect(provider.embedDocumentCalls).toHaveLength(0);
+    await provider.embedDocument('text one');
+    await provider.embedDocument('text two');
+    expect(provider.embedDocumentCalls).toHaveLength(2);
+    expect(provider.embedDocumentCalls[0]).toBe('text one');
+    expect(provider.embedDocumentCalls[1]).toBe('text two');
+  });
+
+  test('tracks embedQuery calls', async () => {
+    const provider = new MockEmbeddingProvider();
+    await provider.embedQuery('query one');
+    expect(provider.embedQueryCalls).toHaveLength(1);
+    expect(provider.embedQueryCalls[0]).toBe('query one');
+  });
+
+  test('shouldReturnNull flag causes null returns', async () => {
+    const provider = new MockEmbeddingProvider();
+    provider.shouldReturnNull = true;
+    const docResult = await provider.embedDocument('text');
+    const queryResult = await provider.embedQuery('text');
+    expect(docResult).toBeNull();
+    expect(queryResult).toBeNull();
+  });
+
+  test('registered embeddings override generated ones', async () => {
+    const provider = new MockEmbeddingProvider();
+    const custom = new Float32Array(EMBEDDING_DIMENSIONS).fill(0.5);
+    provider.registerDocumentEmbedding('special text', custom);
+
+    const result = await provider.embedDocument('special text');
+    expect(result).toBe(custom);
+
+    // Different text still gets generated
+    const other = await provider.embedDocument('other text');
+    expect(other).not.toBe(custom);
+  });
+
+  test('dimensions property returns 768', () => {
+    const provider = new MockEmbeddingProvider();
+    expect(provider.dimensions).toBe(768);
+  });
+
+  test('modelId returns mock identifier', () => {
+    const provider = new MockEmbeddingProvider();
+    expect(provider.modelId).toBe('mock-embed-test');
+  });
+});
+
+describe('NomicEmbeddingProvider', () => {
+  test('has correct dimensions and modelId', () => {
+    const provider = new NomicEmbeddingProvider();
+    expect(provider.dimensions).toBe(EMBEDDING_DIMENSIONS);
+    expect(provider.modelId).toBe('nomic-ai/nomic-embed-text-v1.5');
+  });
+
+  // Note: actual embedding tests require the model to be downloaded
+  // These test the circuit breaker and timeout behavior
+  test('returns null when model unavailable (circuit breaker)', async () => {
+    const provider = new NomicEmbeddingProvider();
+    // The model likely won't be available in test env
+    // After 3 consecutive failures, circuit breaker opens
+    const r1 = await provider.embedDocument('test1');
+    const r2 = await provider.embedDocument('test2');
+    const r3 = await provider.embedDocument('test3');
+    // Circuit breaker should now be open — this one returns immediately
+    const r4 = await provider.embedDocument('test4');
+    // All should be null since model not available
+    // (r4 should be null from circuit breaker without even trying)
+    expect([r1, r2, r3, r4].every(r => r === null)).toBe(true);
+  }, 30000); // 30s timeout — first 3 calls may each take time trying to load model
+});
+
+describe('createEmbeddingProvider', () => {
+  test('returns an EmbeddingProvider', () => {
+    const provider = createEmbeddingProvider();
+    expect(provider).toBeDefined();
+    expect(provider.dimensions).toBe(EMBEDDING_DIMENSIONS);
+    expect(typeof provider.embedDocument).toBe('function');
+    expect(typeof provider.embedQuery).toBe('function');
+  });
+});

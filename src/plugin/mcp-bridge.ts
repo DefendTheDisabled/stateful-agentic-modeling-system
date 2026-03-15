@@ -1,0 +1,173 @@
+/**
+ * Module 8 — MCP Bridge (§2.1, §2.7)
+ * Optional MCP server exposing SAMS Core tools for cross-harness compatibility.
+ *
+ * Transport: stdio (standard I/O pipes). HTTP transport is Phase 2.
+ * Capabilities: All SAMS Core tools. NO Mode 1/2, NO direct ICM coordination.
+ *
+ * This is a secondary interface — plugin hooks are primary.
+ * The bridge wraps SAMS Core functions as MCP tool definitions.
+ */
+
+import { Database } from 'bun:sqlite';
+import type {
+  EmbeddingProvider,
+  WriteInput, WriteOutput,
+  UpdateInput, UpdateOutput,
+  SupersedeInput, SupersedeOutput,
+  MergeInput, MergeOutput,
+  SearchInput, SearchOutput,
+  GetStateInput,
+  GetContextInput, GetContextOutput,
+  QueryInput, DeltaInput, SqlInput,
+  RateRetrievalInput, RateRetrievalOutput,
+  SessionContext,
+} from '../types.js';
+import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
+import { hybridSearch } from '../read/search.js';
+import { getState, queryEntries, getDelta, executeSamsSQL } from '../read/tools.js';
+import { rateRetrieval } from '../read/feedback.js';
+import { getContext } from '../injection/pipeline.js';
+
+// ─── Types ───────────────────────────────────────────────────
+
+/** MCP tool definition shape */
+export interface MCPToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  handler: (params: Record<string, unknown>) => Promise<unknown>;
+}
+
+/** Dependencies for MCP bridge */
+export interface MCPBridgeDeps {
+  db: Database;
+  readDb: Database;
+  embeddingProvider: EmbeddingProvider | null;
+  sessionContext?: SessionContext;
+}
+
+// ─── Tool Registration ──────────────────────────────────────
+
+/**
+ * Create all 11 SAMS tool definitions for MCP registration.
+ * Each tool validates input, calls the underlying module function, and formats output.
+ */
+export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
+  const { db, readDb, embeddingProvider, sessionContext } = deps;
+
+  return [
+    {
+      name: 'sams_write',
+      description: 'Write a new state entry to SAMS storage',
+      inputSchema: { type: 'object', properties: { type: { type: 'string' }, content: { type: 'string' } }, required: ['type', 'content'] },
+      handler: async (params) => {
+        return await writeEntry(db, params as unknown as WriteInput, embeddingProvider, sessionContext);
+      },
+    },
+    {
+      name: 'sams_update',
+      description: 'Update an existing state entry (optimistic locking via version)',
+      inputSchema: { type: 'object', properties: { entry_id: { type: 'string' }, version: { type: 'number' } }, required: ['entry_id', 'version'] },
+      handler: async (params) => {
+        return await updateEntry(db, params as unknown as UpdateInput, embeddingProvider, sessionContext);
+      },
+    },
+    {
+      name: 'sams_supersede',
+      description: 'Supersede an existing entry with new content',
+      inputSchema: { type: 'object', properties: { entry_id: { type: 'string' }, new_content: { type: 'string' }, reason: { type: 'string' } }, required: ['entry_id', 'new_content', 'reason'] },
+      handler: async (params) => {
+        return await supersedeEntry(db, params as unknown as SupersedeInput, embeddingProvider, sessionContext);
+      },
+    },
+    {
+      name: 'sams_merge',
+      description: 'Merge multiple entries into a single synthesized entry',
+      inputSchema: { type: 'object', properties: { content: { type: 'string' }, source_entry_ids: { type: 'array' } }, required: ['content', 'source_entry_ids'] },
+      handler: async (params) => {
+        return await mergeEntries(db, params as unknown as MergeInput, embeddingProvider, sessionContext);
+      },
+    },
+    {
+      name: 'sams_search',
+      description: 'Hybrid search across state entries (FTS5 + vector + importance)',
+      inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+      handler: async (params) => {
+        // Pass session context for phase-aware importance scoring and decay
+        // Read current_phase and project_id from project_meta (same source as injection pipeline)
+        const phaseRow = db.query<{ value: string }, [string]>(
+          'SELECT value FROM project_meta WHERE key = ?'
+        ).get('current_phase');
+        const projectRow = db.query<{ value: string }, [string]>(
+          'SELECT value FROM project_meta WHERE key = ?'
+        ).get('project_id');
+        const searchContext = {
+          session_index: sessionContext?.session_index ?? 1,
+          current_phase: phaseRow?.value ?? null,
+          project_id: projectRow?.value ?? sessionContext?.project_path ?? 'local',
+        };
+        return await hybridSearch(db, params as unknown as SearchInput, embeddingProvider, searchContext);
+      },
+    },
+    {
+      name: 'sams_get_state',
+      description: 'Get full details for specific state entries by ID',
+      inputSchema: { type: 'object', properties: { entry_ids: { type: 'array' } }, required: ['entry_ids'] },
+      handler: async (params) => {
+        return getState(db, params as unknown as GetStateInput);
+      },
+    },
+    {
+      name: 'sams_get_context',
+      description: 'Get injection context (Tier 1 + Tier 2 state for session)',
+      inputSchema: { type: 'object', properties: {} },
+      handler: async (params) => {
+        return await getContext(db, params as unknown as GetContextInput, embeddingProvider ?? undefined, sessionContext);
+      },
+    },
+    {
+      name: 'sams_query',
+      description: 'Query state entries by type, section, and other filters',
+      inputSchema: { type: 'object', properties: {} },
+      handler: async (params) => {
+        return queryEntries(db, params as unknown as QueryInput);
+      },
+    },
+    {
+      name: 'sams_delta',
+      description: 'Get changes since a specified timestamp',
+      inputSchema: { type: 'object', properties: { since: { type: 'string' } }, required: ['since'] },
+      handler: async (params) => {
+        return getDelta(db, params as unknown as DeltaInput);
+      },
+    },
+    {
+      name: 'sams_sql',
+      description: 'Execute governed SQL queries against SAMS database',
+      inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+      handler: async (params) => {
+        const input = params as unknown as SqlInput;
+        return executeSamsSQL(db, readDb, input, sessionContext);
+      },
+    },
+    {
+      name: 'sams_rate_retrieval',
+      description: 'Rate the usefulness of a retrieved state entry (state-manager only)',
+      inputSchema: { type: 'object', properties: { entry_id: { type: 'string' }, useful_score: { type: 'number' }, retrieval_mode: { type: 'string' } }, required: ['entry_id', 'useful_score', 'retrieval_mode'] },
+      handler: async (params) => {
+        return rateRetrieval(db, params as unknown as RateRetrievalInput, sessionContext);
+      },
+    },
+  ];
+}
+
+/**
+ * Start the MCP Bridge server (optional, secondary interface).
+ * Phase 1: Creates tool definitions; actual MCP server transport deferred.
+ */
+export function startMCPBridge(deps: MCPBridgeDeps): MCPToolDefinition[] {
+  const tools = createMCPTools(deps);
+  // Phase 1: Return tool definitions. Actual stdio MCP server implementation deferred.
+  return tools;
+}

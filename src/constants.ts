@@ -1,0 +1,364 @@
+/**
+ * SAMS Tunable Parameters — All defaults from Appendix B of SPEC-SAMS v0.21.1
+ * Grouped by module. Each constant includes JSDoc referencing the spec section.
+ */
+
+// ─── Database / Schema Parameters (Module 0+1, §3.1) ─────────
+
+/** SQLite page size, set ONCE before first schema creation */
+export const PAGE_SIZE = 8192;
+
+/** SQLite busy timeout in milliseconds */
+export const BUSY_TIMEOUT = 5000;
+
+/** SQLite cache size (negative = KB). -64000 = 64MB */
+export const CACHE_SIZE = -64000;
+
+/** Memory-mapped I/O size in bytes (256MB) */
+export const MMAP_SIZE = 268435456;
+
+/** WAL journal size limit in bytes (64MB) */
+export const JOURNAL_SIZE_LIMIT = 67108864;
+
+/** Embedding dimensions for nomic-embed-text-v1.5 (§3.9) */
+export const EMBEDDING_DIMENSIONS = 768;
+
+/** Session considered inactive after this duration (§3.16, Appendix B) */
+export const SESSION_INACTIVITY_THRESHOLD_HOURS = 4;
+
+/** Entries protected from merge after creation — hours (§4.7, Decision 42) */
+export const MERGE_PROTECTION_WINDOW_HOURS = 48;
+
+/** Retrieval event logging sampling rate — 1.0 = log all (§3.4) */
+export const RETRIEVAL_LOG_SAMPLE_RATE = 1.0;
+
+// ─── Write Path Parameters (Module 2, §4) ────────────────────
+
+/** AUDN REINFORCE threshold — cosine similarity (§4.3, Appendix B) */
+export const AUDN_REINFORCE_THRESHOLD = 0.92;
+
+/** AUDN MERGE_SUGGESTED threshold — cosine similarity (§4.3) */
+export const AUDN_MERGE_THRESHOLD = 0.75;
+
+/** FTS5 fallback REINFORCE threshold — Jaccard similarity (§4.3) */
+export const AUDN_FTS5_REINFORCE_THRESHOLD = 0.95;
+
+/** FTS5 fallback MERGE threshold — Jaccard similarity (§4.3) */
+export const AUDN_FTS5_MERGE_THRESHOLD = 0.60;
+
+/** Pre-merge coherence threshold — cosine similarity (§4.1) */
+export const MERGE_COHERENCE_THRESHOLD = 0.70;
+
+/** Merge-eligible timeout in days (§4.7) */
+export const MERGE_ELIGIBLE_TIMEOUT_DAYS = 30;
+
+/** Default confidence for new entries (§4.4) */
+export const DEFAULT_CONFIDENCE = 0.8;
+
+/** Circuit breaker timeout for embedDocument() in ms (§4.5) */
+export const EMBEDDING_DOCUMENT_TIMEOUT_MS = 2000;
+
+/** Circuit breaker timeout for embedQuery() in ms (§4.5) */
+export const EMBEDDING_QUERY_TIMEOUT_MS = 200;
+
+// ─── Read/Search Path Parameters (Module 4, §5) ─────────────
+
+/** RRF K-constant for FTS5 keyword source (§5.2) */
+export const K_FTS = 60;
+
+/** RRF K-constant for vec0 semantic source (§5.2) */
+export const K_VECTOR = 40;
+
+/** RRF K-constant for importance_score source (§5.2) */
+export const K_IMPORTANCE = 120;
+
+/** FTS5 BM25 field weights [title, content, section, tags, triggers] (§5.2) */
+export const FTS5_WEIGHTS = {
+  title: 5.0,
+  content: 1.0,
+  section: 2.0,
+  tags: 3.0,
+  triggers: 4.0,
+} as const;
+
+/** Overfetch multiplier for search queries (§5.2) */
+export const OVERFETCH_MULTIPLIER = 3;
+
+/** Relevance gatekeeper cosine threshold (§5.2, §6.2) */
+export const RELEVANCE_GATEKEEPER_THRESHOLD = 0.25;
+
+/** Token budget for available-state index (§5.5) */
+export const INDEX_TOKEN_BUDGET = 3000;
+
+/** Anti-feedback cosine threshold for re-extraction suppression (§6.8) */
+export const ANTI_FEEDBACK_COSINE_THRESHOLD = 0.95;
+
+/** sams_sql query timeout in ms (§5.1 Layer 5) */
+export const SQL_QUERY_TIMEOUT_MS = 5000;
+
+/** sams_sql max rows returned (§5.1 Layer 5) */
+export const SQL_MAX_ROWS = 1000;
+
+// ─── Scoring & Injection Parameters (Module 3+6, §6.2, §6.4) ─
+
+/** raw_base_score component weights (§6.2) */
+export const BASE_SCORE_WEIGHTS = {
+  retrieval_strength: 0.40,
+  storage_strength: 0.20,
+  access_frequency: 0.25,
+  times_derived: 0.15,
+} as const;
+
+/** Sigmoid content gate center — cosine similarity producing 0.50 gate value (§6.2) */
+export const CONTENT_GATE_CENTER = 0.35;
+
+/** Sigmoid content gate steepness (§6.2) */
+export const CONTENT_GATE_STEEPNESS = 12.0;
+
+/** Content gate floor for foundational entries (§6.2, F2) */
+export const CONTENT_GATE_FOUNDATIONAL_FLOOR = 0.40;
+
+/** Content gate floor for non-foundational entries (§6.2) */
+export const CONTENT_GATE_DEFAULT_FLOOR = 0.10;
+
+/** Phase boost multiplier when entry tags/section match current_phase (§6.2) */
+export const PHASE_BOOST_MULTIPLIER = 1.3;
+
+/** Tier 1 budget ratio — fraction of max_tokens reserved for Tier 1 (§6.4) */
+export const TIER_1_BUDGET_RATIO = 0.40;
+
+/** Tier 1 budget cap in tokens (§6.4) */
+export const TIER_1_BUDGET_CAP = 3000;
+
+/** Phase-reserved ratio — fraction of Tier 2 budget for current-phase entries (§6.4) */
+export const PHASE_RESERVED_RATIO = 0.40;
+
+/** MMR diversity reranking enabled by default (§6.5) */
+export const INJECTION_DIVERSITY_ENABLED = true;
+
+/** MMR lambda: relevance vs diversity balance (§6.5) */
+export const INJECTION_DIVERSITY_LAMBDA = 0.7;
+
+/** Subject dampening factor — 3rd+ entry per subject during budget fill (§6.4) */
+export const SUBJECT_DAMPENING_FACTOR = 0.7;
+
+/** Subject Halo blend ratio — standard, <7 entries (§6.2) */
+export const HALO_BLEND_BETA = 0.30;
+
+/** Subject Halo blend ratio — dampened, >=7 entries (§6.2) */
+export const HALO_BLEND_BETA_DAMPENED = 0.15;
+
+/** Entry count threshold for Halo dampening (>=, §6.2) */
+export const HALO_DAMPENING_THRESHOLD = 7;
+
+/** Subject activation bonus for subject_id match in activation (§6.11.2) */
+export const SUBJECT_ACTIVATION_BONUS = 0.3;
+
+/** Default injection token budget (§5.1) */
+export const DEFAULT_MAX_INJECTION_TOKENS = 8000;
+
+// ─── Activation Engine Parameters (Module 6.11, §6.11) ───────
+
+/** Activation threshold — effective_activation must exceed this (§6.11.3) */
+export const ACTIVATION_THRESHOLD = 0.65;
+
+/** Sliding window: number of recent user messages for activation (§6.11.1, HM-06-002) */
+export const ACTIVATION_KEYWORD_WINDOW = 5;
+
+/** Novelty gate cosine threshold — suppress as redundant when exceeded (§6.11.3) */
+export const NOVELTY_GATE_THRESHOLD = 0.85;
+
+/** Per-notification token budget (§6.11.3) */
+export const ACTIVATION_NOTIFICATION_TOKEN_BUDGET = 300;
+
+/** Diagnostic warning threshold for activations per session (§6.11.3) */
+export const ACTIVATION_OBSERVATION_THRESHOLD = 10;
+
+/** Turns after notification for ignore detection (§6.11.3) */
+export const ACTIVATION_IGNORE_WINDOW = 2;
+
+/** Maximum vec ANN candidates in semantic/hybrid mode (§6.11.1) */
+export const SEMANTIC_CANDIDATE_LIMIT = 20;
+
+/** Activation performance budget in ms (§6.11.5) */
+export const ACTIVATION_BUDGET_MS = 200;
+
+/** Phase 1 activation weights (§6.11.2) */
+export const ACTIVATION_WEIGHTS_PHASE1 = {
+  trigger: 0.6,
+  keyword: 0.4,
+  semantic: 0.0,
+} as const;
+
+/** Phase 2 activation weights (§6.11.2) */
+export const ACTIVATION_WEIGHTS_PHASE2 = {
+  trigger: 0.3,
+  keyword: 0.2,
+  semantic: 0.5,
+} as const;
+
+// ─── Accessibility Dynamics Parameters (Module 7, §7.4) ──────
+
+/** Primary decay weight — session distance (§7.4) */
+export const W_SESSION = 1.0;
+
+/** Secondary decay weight — log calendar days (§7.4) */
+export const W_CALENDAR = 0.3;
+
+/** Stability base multiplier (§7.4, session units) */
+export const STABILITY_BASE = 8.0;
+
+/** Stability spacing bonus factor (§7.4) */
+export const SPACING_BONUS_FACTOR = 0.5;
+
+/** Stability spacing normalization center (§7.4) */
+export const SPACING_NORMALIZATION = 3.0;
+
+/** Minimum stability in session units (§7.4) */
+export const STABILITY_MIN = 3.0;
+
+/** Maximum stability in session units (§7.4) */
+export const STABILITY_MAX = 100.0;
+
+/** Retrieval strength floor — no entry fully disappears (§7.4) */
+export const RS_FLOOR = 0.05;
+
+/** Spacing TANH input clamp (§7.4) — lossless */
+export const SPACING_CLAMP = 10.0;
+
+/** Pre-migration fallback: estimated days per session (§7.4) */
+export const SESSION_ESTIMATE_DAYS_PER_SESSION = 1.0;
+
+/** Storage strength increments (§7.4) */
+export const STORAGE_STRENGTH_INCREMENTS = {
+  retrieval: 0.1,
+  reference: 0.2,
+  confirmed: 0.5,
+} as const;
+
+/** Storage strength cap (§7.4) */
+export const STORAGE_STRENGTH_CAP = 5.0;
+
+// ─── Confidence Dynamics Parameters (§7.4.1) ─────────────────
+
+/** Bayesian REINFORCE rate (§7.4.1) */
+export const CONFIDENCE_REINFORCE_RATE = 0.15;
+
+/** Bayesian contradiction factor (§7.4.1) */
+export const CONFIDENCE_CONTRADICTION_FACTOR = 0.5;
+
+/** Bayesian merge penalty (§7.4.1) */
+export const CONFIDENCE_MERGE_PENALTY = 0.9;
+
+/** Bayesian access boost rate (§7.4.1) */
+export const CONFIDENCE_ACCESS_BOOST_RATE = 0.02;
+
+/** Explicit confirmation floor (§7.4.1) */
+export const CONFIDENCE_EXPLICIT_FLOOR = 0.95;
+
+/** Laplace smoothing alpha — minimum effective confidence (§7.4.1, §6.2) */
+export const LAPLACE_SMOOTHING_ALPHA = 0.025;
+
+/** Laplace smoothing scale (§7.4.1, §6.2) */
+export const LAPLACE_SMOOTHING_SCALE = 0.95;
+
+/** Negative feedback dampening thresholds (§7.4) */
+export const NEGATIVE_DAMPENING_THRESHOLDS = [3, 7] as const;
+
+/** Negative feedback dampening factors (§7.4) */
+export const NEGATIVE_DAMPENING_FACTORS = [0.80, 0.70, 0.60] as const;
+
+/** Minimum useful_score for utility metric updates (§7.4) */
+export const UTILITY_THRESHOLD = 0.1;
+
+/** Negative feedback count threshold (§3.19) */
+export const NEGATIVE_FEEDBACK_THRESHOLD = 0.3;
+
+// ─── Epistemic Status Multipliers (§6.2) ─────────────────────
+
+/** Status multiplier map — used in base_score, final_score, and activation scoring */
+export const STATUS_MULTIPLIERS = {
+  verified: 1.00,
+  asserted: 1.00,
+  hypothesis: 0.75,
+  disputed: 0.60,
+  eliminated: 0.25,
+  superseded: 0.10,
+} as const;
+
+// ─── Type Boost Parameters (Search Path, §5.2) ──────────────
+
+/** Per-entry-type boost for search ranking (§5.2) */
+export const TYPE_BOOSTS = {
+  working_model: 1.20,
+  context_consolidated: 1.20,
+  decision: 1.15,
+  constraint: 1.15,
+  agent_state: 1.00,
+  project_state: 1.00,
+  observation: 1.00,
+  guide: 1.05,
+  todo: 0.90,
+} as const;
+
+// ─── Tier Management Parameters (§6.3, §6.6) ────────────────
+
+/** Promotion frequency threshold — fraction of last 20 sessions (§6.3) */
+export const PROMOTION_FREQUENCY_THRESHOLD = 0.75;
+
+/** Demotion timeout in days (§6.3) */
+export const DEMOTION_TIMEOUT_DAYS = 30;
+
+/** Resume-after-inactivity threshold in days (§6.6) */
+export const INACTIVITY_RESUME_THRESHOLD_DAYS = 14;
+
+/** Inactivity weight adjustments (§6.6) */
+export const INACTIVITY_WEIGHTS = {
+  retrieval_strength: 0.25,
+  storage_strength: 0.35,
+  access_frequency: 0.25,
+  times_derived: 0.15,
+} as const;
+
+// ─── Maintenance Parameters (§7.6) ──────────────────────────
+
+/** Sessions between programmatic maintenance runs (§7.6.1) */
+export const MAINTENANCE_INTERVAL = 20;
+
+/** Maximum time for Tier 1 maintenance in ms (§7.6.1) */
+export const MAINTENANCE_BUDGET_MS = 200;
+
+/** Co-activation pair TTL in days (§3.12, §7.6.1) */
+export const COACTIVATION_TTL_DAYS = 180;
+
+/** Stale entry threshold in sessions (§7.6.2) */
+export const STALE_ENTRY_SESSION_THRESHOLD = 20;
+
+/** Fragment entry count threshold (§7.6.2) */
+export const FRAGMENT_ENTRY_COUNT_THRESHOLD = 5;
+
+/** Fragment average token threshold (§7.6.2) */
+export const FRAGMENT_AVG_TOKEN_THRESHOLD = 150;
+
+/** Defragmentation split threshold in tokens (§7.6) */
+export const DEFRAGMENTATION_SPLIT_THRESHOLD = 2000;
+
+// ─── Co-Activation Parameters (Phase 2, §7.5.1) ─────────────
+
+/** Base co-activation factor — Phase 2 scoring boost (§7.5.1) */
+export const BASE_COACTIVATION_FACTOR = 0.003;
+
+/** Co-activation reference count for normalization (§7.5.1) */
+export const COACTIVATION_REFERENCE_COUNT = 10;
+
+/** Maximum co-activation boost (§7.5.1) */
+export const MAX_COACTIVATION_BOOST = 0.005;
+
+// ─── Utility Feedback (§7.4) ────────────────────────────────
+
+/** Utility boost thresholds and increments */
+export const UTILITY_BOOSTS = {
+  high: { threshold: 0.7, increment: 0.1 },
+  moderate: { threshold: 0.4, increment: 0.05 },
+  marginal: { threshold: 0.1, increment: 0.0 },
+} as const;

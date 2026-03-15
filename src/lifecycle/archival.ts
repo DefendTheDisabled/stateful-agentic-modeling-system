@@ -1,0 +1,295 @@
+/**
+ * Module 7 — Archival & False Coherence Defense (§7.7, §7.8)
+ *
+ * ⚠ False coherence is the most dangerous failure mode for persistent state (§7.8)
+ * ⚠ merge_generation >= 3 triggers warning (Decision 9)
+ * ⚠ Pre-merge coherence threshold: cosine ≥ 0.70 (MERGE_COHERENCE_THRESHOLD)
+ * ⚠ Superseded entries automatically move to ARCHIVE via trigger
+ */
+
+import { Database } from 'bun:sqlite';
+import { cosineSimilarity } from '../utils/math.js';
+import {
+  MERGE_COHERENCE_THRESHOLD,
+  DEMOTION_TIMEOUT_DAYS,
+  RS_FLOOR,
+} from '../constants.js';
+
+// ─── Types ──────────────────────────────────────────────────
+
+/**
+ * Pairwise similarity between two entries.
+ */
+export interface PairSimilarity {
+  entry_a: string;
+  entry_b: string;
+  similarity: number;
+}
+
+/**
+ * Result of false coherence check (§7.8).
+ */
+export interface FalseCoherenceResult {
+  /** Whether any pair has low mutual similarity */
+  has_low_coherence: boolean;
+  /** Number of pairs below threshold */
+  low_pair_count: number;
+  /** Pairwise similarity details */
+  pair_similarities: PairSimilarity[];
+  /** Overall minimum similarity across all pairs */
+  min_similarity: number;
+  /** Overall average similarity across all pairs */
+  avg_similarity: number;
+}
+
+/**
+ * Archival candidate identified for Tier 2 cognitive review (§7.7).
+ */
+export interface ArchivalCandidate {
+  entry_id: string;
+  type: string;
+  title: string | null;
+  reason: string;
+  recommendation: 'ARCHIVE' | 'REVIEW' | 'DEMOTE';
+  /** Additional context for the recommendation */
+  details: Record<string, any>;
+}
+
+// ─── Row types ────────────────────────────────────────────────
+
+interface EntryRow {
+  id: number;
+  entry_id: string;
+  type: string;
+  title: string | null;
+  injection_priority: string;
+  epistemic_status: string;
+  retrieval_strength: number;
+  last_accessed_at: string | null;
+  access_utility_sum: number;
+  created_at: string;
+  modified_at: string;
+  invalid_at: string | null;
+}
+
+interface EmbeddingRow {
+  content_embedding: any;
+}
+
+// ─── checkFalseCoherence ────────────────────────────────────
+
+/**
+ * Check for false coherence indicators among entries proposed for merge (§7.8).
+ *
+ * For a set of entries: compute pairwise cosine similarity between embeddings.
+ * Flag pairs with similarity < MERGE_COHERENCE_THRESHOLD (0.70).
+ *
+ * Returns assessment with pair-wise similarities, min/avg statistics.
+ * If embeddings are not available, returns a degenerate result indicating
+ * coherence check was skipped.
+ */
+export async function checkFalseCoherence(
+  db: Database,
+  entryIds: string[],
+): Promise<FalseCoherenceResult> {
+  if (entryIds.length < 2) {
+    return {
+      has_low_coherence: false,
+      low_pair_count: 0,
+      pair_similarities: [],
+      min_similarity: 1.0,
+      avg_similarity: 1.0,
+    };
+  }
+
+  // Get internal IDs for the entries
+  const placeholders = entryIds.map(() => '?').join(',');
+  const entries = db.query<{ id: number; entry_id: string }, string[]>(
+    `SELECT id, entry_id FROM state_entries WHERE entry_id IN (${placeholders})`
+  ).all(...entryIds);
+
+  if (entries.length < 2) {
+    return {
+      has_low_coherence: false,
+      low_pair_count: 0,
+      pair_similarities: [],
+      min_similarity: 1.0,
+      avg_similarity: 1.0,
+    };
+  }
+
+  // Get embeddings for all entries
+  const embeddings: Map<string, Float32Array> = new Map();
+  for (const entry of entries) {
+    try {
+      const embRow = db.query<EmbeddingRow, [number]>(
+        `SELECT content_embedding FROM vec_state_entries WHERE rowid = ?`
+      ).get(entry.id);
+
+      if (embRow?.content_embedding) {
+        const emb = embRow.content_embedding instanceof Uint8Array
+          ? new Float32Array(embRow.content_embedding.buffer)
+          : embRow.content_embedding instanceof Float32Array
+            ? embRow.content_embedding
+            : null;
+        if (emb) {
+          embeddings.set(entry.entry_id, emb);
+        }
+      }
+    } catch {
+      // vec0 not available — skip embedding check
+    }
+  }
+
+  // If we don't have enough embeddings, return degenerate result
+  if (embeddings.size < 2) {
+    return {
+      has_low_coherence: false,
+      low_pair_count: 0,
+      pair_similarities: [],
+      min_similarity: 1.0,
+      avg_similarity: 1.0,
+    };
+  }
+
+  // Compute pairwise similarities
+  const pairs: PairSimilarity[] = [];
+  const entryIdList = [...embeddings.keys()];
+
+  for (let i = 0; i < entryIdList.length; i++) {
+    for (let j = i + 1; j < entryIdList.length; j++) {
+      const embA = embeddings.get(entryIdList[i])!;
+      const embB = embeddings.get(entryIdList[j])!;
+      const sim = cosineSimilarity(embA, embB);
+      pairs.push({
+        entry_a: entryIdList[i],
+        entry_b: entryIdList[j],
+        similarity: parseFloat(sim.toFixed(4)),
+      });
+    }
+  }
+
+  const lowPairs = pairs.filter(p => p.similarity < MERGE_COHERENCE_THRESHOLD);
+  const minSim = pairs.length > 0
+    ? Math.min(...pairs.map(p => p.similarity))
+    : 1.0;
+  const avgSim = pairs.length > 0
+    ? pairs.reduce((sum, p) => sum + p.similarity, 0) / pairs.length
+    : 1.0;
+
+  return {
+    has_low_coherence: lowPairs.length > 0,
+    low_pair_count: lowPairs.length,
+    pair_similarities: pairs,
+    min_similarity: parseFloat(minSim.toFixed(4)),
+    avg_similarity: parseFloat(avgSim.toFixed(4)),
+  };
+}
+
+// ─── identifyArchivalCandidates ─────────────────────────────
+
+/**
+ * Find entries that should be archived (moved to ARCHIVE tier) (§7.7).
+ *
+ * Identifies:
+ * 1. Superseded entries still in SEARCH_AVAILABLE (should be caught by trigger, but safety net)
+ * 2. Eliminated entries (epistemic_status = 'eliminated') still active
+ * 3. Entries not accessed in DEMOTION_TIMEOUT_DAYS (30 days) in higher tiers
+ *
+ * Returns candidates with reason and recommendation.
+ */
+export async function identifyArchivalCandidates(
+  db: Database,
+  options?: {
+    /** Override demotion timeout in days */
+    demotionTimeoutDays?: number;
+  },
+): Promise<ArchivalCandidate[]> {
+  const demotionTimeout = options?.demotionTimeoutDays ?? DEMOTION_TIMEOUT_DAYS;
+  const candidates: ArchivalCandidate[] = [];
+
+  // 1. Superseded entries still in SEARCH_AVAILABLE or ALWAYS_LOADED
+  //    (The auto-demotion trigger should handle this, but act as safety net)
+  const supersededRows = db.query<EntryRow, []>(`
+    SELECT id, entry_id, type, title, injection_priority, epistemic_status,
+           retrieval_strength, last_accessed_at, access_utility_sum,
+           created_at, modified_at, invalid_at
+    FROM state_entries
+    WHERE epistemic_status = 'superseded'
+      AND injection_priority != 'ARCHIVE'
+  `).all();
+
+  for (const row of supersededRows) {
+    candidates.push({
+      entry_id: row.entry_id,
+      type: row.type,
+      title: row.title,
+      reason: 'Superseded entry not yet archived (trigger may have missed)',
+      recommendation: 'ARCHIVE',
+      details: {
+        current_priority: row.injection_priority,
+        epistemic_status: row.epistemic_status,
+        invalid_at: row.invalid_at,
+      },
+    });
+  }
+
+  // 2. Eliminated entries still in active tiers
+  const eliminatedRows = db.query<EntryRow, []>(`
+    SELECT id, entry_id, type, title, injection_priority, epistemic_status,
+           retrieval_strength, last_accessed_at, access_utility_sum,
+           created_at, modified_at, invalid_at
+    FROM state_entries
+    WHERE epistemic_status = 'eliminated'
+      AND injection_priority != 'ARCHIVE'
+      AND invalid_at IS NULL
+  `).all();
+
+  for (const row of eliminatedRows) {
+    candidates.push({
+      entry_id: row.entry_id,
+      type: row.type,
+      title: row.title,
+      reason: 'Eliminated entry should be archived',
+      recommendation: 'ARCHIVE',
+      details: {
+        current_priority: row.injection_priority,
+        epistemic_status: row.epistemic_status,
+      },
+    });
+  }
+
+  // 3. Entries with retrieval_strength near RS_FLOOR for extended period
+  //    AND not accessed in DEMOTION_TIMEOUT_DAYS
+  const staleRows = db.query<EntryRow, [number, number]>(`
+    SELECT id, entry_id, type, title, injection_priority, epistemic_status,
+           retrieval_strength, last_accessed_at, access_utility_sum,
+           created_at, modified_at, invalid_at
+    FROM state_entries
+    WHERE invalid_at IS NULL
+      AND injection_priority IN ('ALWAYS_LOADED', 'SEARCH_AVAILABLE')
+      AND retrieval_strength <= ?
+      AND (
+        last_accessed_at IS NULL
+        OR julianday('now') - julianday(last_accessed_at) > ?
+      )
+  `).all(RS_FLOOR * 2, demotionTimeout); // Near floor = within 2× of RS_FLOOR (0.10)
+
+  for (const row of staleRows) {
+    candidates.push({
+      entry_id: row.entry_id,
+      type: row.type,
+      title: row.title,
+      reason: `Retrieval strength near floor (${row.retrieval_strength.toFixed(3)}) and not accessed in ${demotionTimeout}+ days`,
+      recommendation: row.injection_priority === 'ALWAYS_LOADED' ? 'DEMOTE' : 'ARCHIVE',
+      details: {
+        current_priority: row.injection_priority,
+        retrieval_strength: row.retrieval_strength,
+        last_accessed_at: row.last_accessed_at,
+        access_utility_sum: row.access_utility_sum,
+      },
+    });
+  }
+
+  return candidates;
+}

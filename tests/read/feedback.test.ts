@@ -1,0 +1,508 @@
+/**
+ * Module 4 — Retrieval Feedback Tests
+ *
+ * Tests: rateRetrieval with utility tiers, storage_strength update,
+ *        negative feedback, co-activation, session spacing
+ */
+
+import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { createTestDb, seedEntries, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
+import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
+import { rateRetrieval } from '../../src/read/feedback.js';
+import type { SessionContext } from '../../src/types.js';
+import {
+  STORAGE_STRENGTH_CAP,
+  UTILITY_BOOSTS,
+  NEGATIVE_FEEDBACK_THRESHOLD,
+  NEGATIVE_DAMPENING_FACTORS,
+} from '../../src/constants.js';
+
+let db: Database;
+
+const mockSession: SessionContext = {
+  session_id: 'test-session-001',
+  project_path: '/test/project',
+  session_index: 25,
+  session_injected: true,
+  entries_created: 0,
+  entries_modified: 0,
+  entries_accessed: 0,
+  queries_executed: 0,
+  entries_loaded: 0,
+  context_peak_pct: null,
+  last_activity_at: '2026-03-06T12:00:00',
+  recent_term_windows: new Map(),
+  last_critical_check_at: null,
+  message_count: 0,
+};
+
+beforeAll(() => {
+  const result = createTestDb();
+  db = result.db;
+  seedProjectMeta(db);
+});
+
+beforeEach(() => {
+  // Clean and reseed entries for each test to avoid cross-contamination
+  db.exec('DELETE FROM state_entries');
+  db.exec('DELETE FROM retrieval_feedback');
+  db.exec('DELETE FROM coactivation_pairs');
+  seedEntries(db, GOLDEN_ENTRIES);
+});
+
+afterAll(() => {
+  cleanupDb(db);
+});
+
+// ─── Utility tier tests ──────────────────────────────────────
+
+describe('Utility tiers', () => {
+  test('high utility (≥0.7) adds +0.1 to storage_strength', () => {
+    const result = rateRetrieval(db, {
+      entry_id: 'test-entry-001',
+      useful_score: 0.8,
+      retrieval_mode: 'search',
+    }, mockSession);
+
+    expect(result.rating_zone).toBe('high_utility');
+    expect(result.storage_strength_after).toBe(
+      Math.min(STORAGE_STRENGTH_CAP, result.storage_strength_before + 0.1)
+    );
+  });
+
+  test('moderate utility (≥0.4, <0.7) adds +0.05 to storage_strength', () => {
+    const result = rateRetrieval(db, {
+      entry_id: 'test-entry-003',
+      useful_score: 0.5,
+      retrieval_mode: 'context',
+    }, mockSession);
+
+    expect(result.rating_zone).toBe('moderate_utility');
+    expect(result.storage_strength_after).toBe(
+      Math.min(STORAGE_STRENGTH_CAP, result.storage_strength_before + 0.05)
+    );
+  });
+
+  test('marginal utility (≥0.1, <0.4) has no storage_strength change', () => {
+    const result = rateRetrieval(db, {
+      entry_id: 'test-entry-005',
+      useful_score: 0.2,
+      retrieval_mode: 'direct_get',
+    }, mockSession);
+
+    expect(result.rating_zone).toBe('marginal_utility');
+    expect(result.storage_strength_after).toBe(result.storage_strength_before);
+  });
+
+  test('critical utility (1.0) gets +0.1 storage_strength', () => {
+    const result = rateRetrieval(db, {
+      entry_id: 'test-entry-006',
+      useful_score: 1.0,
+      retrieval_mode: 'search',
+    }, mockSession);
+
+    expect(result.rating_zone).toBe('high_utility');
+    expect(result.storage_strength_after).toBe(
+      Math.min(STORAGE_STRENGTH_CAP, result.storage_strength_before + 0.1)
+    );
+  });
+});
+
+// ─── access_utility_sum tests ────────────────────────────────
+
+describe('access_utility_sum', () => {
+  test('incremented by useful_score (raw, not tiered) for useful retrieval', () => {
+    const result = rateRetrieval(db, {
+      entry_id: 'test-entry-001',
+      useful_score: 0.75,
+      retrieval_mode: 'search',
+    }, mockSession);
+
+    expect(result.access_utility_sum_after).toBeCloseTo(
+      result.access_utility_sum_before + 0.75, 4
+    );
+  });
+
+  test('NOT incremented for explicitly useless retrieval (<0.1)', () => {
+    const result = rateRetrieval(db, {
+      entry_id: 'test-entry-001',
+      useful_score: 0.0,
+      retrieval_mode: 'search',
+    }, mockSession);
+
+    expect(result.access_utility_sum_after).toBe(result.access_utility_sum_before);
+  });
+});
+
+// ─── storage_strength cap tests ──────────────────────────────
+
+describe('storage_strength cap', () => {
+  test('storage_strength capped at STORAGE_STRENGTH_CAP (5.0)', () => {
+    // test-entry-004 already has storage_strength = 5.0
+    const result = rateRetrieval(db, {
+      entry_id: 'test-entry-004',
+      useful_score: 0.9,
+      retrieval_mode: 'search',
+    }, mockSession);
+
+    expect(result.storage_strength_after).toBeLessThanOrEqual(STORAGE_STRENGTH_CAP);
+  });
+});
+
+// ─── Negative feedback tests ─────────────────────────────────
+
+describe('Negative feedback', () => {
+  test('score < 0.1 triggers negative path', () => {
+    const result = rateRetrieval(db, {
+      entry_id: 'test-entry-001',
+      useful_score: 0.0,
+      retrieval_mode: 'search',
+    }, mockSession);
+
+    expect(result.rating_zone).toBe('negative');
+    // Storage strength should be dampened
+    expect(result.storage_strength_after).toBeLessThan(result.storage_strength_before);
+  });
+
+  test('negative feedback dampens storage_strength by factor 0.80 (count < 3)', () => {
+    // test-entry-001 starts with negative_feedback_count = 0
+    const result = rateRetrieval(db, {
+      entry_id: 'test-entry-001',
+      useful_score: 0.0,
+      retrieval_mode: 'search',
+    }, mockSession);
+
+    // After increment, negative_feedback_count = 1, factor = 0.80
+    expect(result.storage_strength_after).toBeCloseTo(
+      result.storage_strength_before * NEGATIVE_DAMPENING_FACTORS[0], 4
+    );
+  });
+
+  test('score < 0.3 increments negative_feedback_count', () => {
+    rateRetrieval(db, {
+      entry_id: 'test-entry-005',
+      useful_score: 0.2,
+      retrieval_mode: 'search',
+    }, mockSession);
+
+    const entry = db.query<{ negative_feedback_count: number }, [string]>(
+      'SELECT negative_feedback_count FROM state_entries WHERE entry_id = ?'
+    ).get('test-entry-005');
+
+    // Originally 0, should be 1 after marginal rating below 0.3
+    expect(entry!.negative_feedback_count).toBe(1);
+  });
+
+  test('score >= 0.3 does NOT increment negative_feedback_count', () => {
+    const beforeCount = db.query<{ negative_feedback_count: number }, [string]>(
+      'SELECT negative_feedback_count FROM state_entries WHERE entry_id = ?'
+    ).get('test-entry-005')!.negative_feedback_count;
+
+    rateRetrieval(db, {
+      entry_id: 'test-entry-005',
+      useful_score: 0.5,
+      retrieval_mode: 'search',
+    }, mockSession);
+
+    const afterCount = db.query<{ negative_feedback_count: number }, [string]>(
+      'SELECT negative_feedback_count FROM state_entries WHERE entry_id = ?'
+    ).get('test-entry-005')!.negative_feedback_count;
+
+    expect(afterCount).toBe(beforeCount);
+  });
+});
+
+// ─── Retrieval feedback record tests ─────────────────────────
+
+describe('Retrieval feedback record', () => {
+  test('writes to retrieval_feedback table', () => {
+    rateRetrieval(db, {
+      entry_id: 'test-entry-001',
+      useful_score: 0.8,
+      retrieval_mode: 'search',
+      reason: 'Very relevant to task',
+    }, mockSession);
+
+    const feedback = db.query<{
+      useful_score: number;
+      retrieval_mode: string;
+      feedback_reason: string | null;
+      session_id: string;
+    }, [string]>(
+      `SELECT rf.useful_score, rf.retrieval_mode, rf.feedback_reason, rf.session_id
+       FROM retrieval_feedback rf
+       JOIN state_entries se ON rf.state_entry_id = se.id
+       WHERE se.entry_id = ?
+       ORDER BY rf.id DESC LIMIT 1`
+    ).get('test-entry-001');
+
+    expect(feedback).toBeDefined();
+    expect(feedback!.useful_score).toBe(0.8);
+    expect(feedback!.retrieval_mode).toBe('search');
+    expect(feedback!.feedback_reason).toBe('Very relevant to task');
+    expect(feedback!.session_id).toBe('test-session-001');
+  });
+
+  test('reason_logged flag set correctly', () => {
+    const withReason = rateRetrieval(db, {
+      entry_id: 'test-entry-001',
+      useful_score: 0.5,
+      retrieval_mode: 'search',
+      reason: 'Some reason',
+    }, mockSession);
+
+    const withoutReason = rateRetrieval(db, {
+      entry_id: 'test-entry-003',
+      useful_score: 0.5,
+      retrieval_mode: 'search',
+    }, mockSession);
+
+    expect(withReason.reason_logged).toBe(true);
+    expect(withoutReason.reason_logged).toBe(false);
+  });
+
+  test('all retrieval_mode values accepted', () => {
+    const modes = ['search', 'context', 'activation', 'direct_get'] as const;
+
+    for (const mode of modes) {
+      const entryId = `test-entry-00${modes.indexOf(mode) + 1}`;
+      expect(() =>
+        rateRetrieval(db, {
+          entry_id: entryId,
+          useful_score: 0.5,
+          retrieval_mode: mode,
+        }, mockSession)
+      ).not.toThrow();
+    }
+  });
+});
+
+// ─── Session spacing tests ───────────────────────────────────
+
+describe('Session-based spacing', () => {
+  test('first useful access sets last_useful_accessed_session_index', () => {
+    // test-entry-008 has last_useful_accessed_session_index = null
+    const session: SessionContext = { ...mockSession, session_index: 26 };
+
+    rateRetrieval(db, {
+      entry_id: 'test-entry-008',
+      useful_score: 0.8,
+      retrieval_mode: 'search',
+    }, session);
+
+    const entry = db.query<{ last_useful_accessed_session_index: number | null }, [string]>(
+      'SELECT last_useful_accessed_session_index FROM state_entries WHERE entry_id = ?'
+    ).get('test-entry-008');
+
+    expect(entry!.last_useful_accessed_session_index).toBe(26);
+  });
+
+  test('intra-session guard: spacing NOT updated for same session', () => {
+    // test-entry-001 has last_useful_accessed_session_index = 24
+    // Session index = 24 (same session) — should NOT update spacing
+    const session: SessionContext = { ...mockSession, session_index: 24 };
+
+    const avgBefore = db.query<{ avg_session_gap: number | null }, [string]>(
+      'SELECT avg_session_gap FROM state_entries WHERE entry_id = ?'
+    ).get('test-entry-001')!.avg_session_gap;
+
+    rateRetrieval(db, {
+      entry_id: 'test-entry-001',
+      useful_score: 0.8,
+      retrieval_mode: 'search',
+    }, session);
+
+    const avgAfter = db.query<{ avg_session_gap: number | null }, [string]>(
+      'SELECT avg_session_gap FROM state_entries WHERE entry_id = ?'
+    ).get('test-entry-001')!.avg_session_gap;
+
+    // avg_session_gap should not change (intra-session guard, HM-03-008)
+    expect(avgAfter).toBe(avgBefore);
+  });
+
+  test('different session updates avg_session_gap', () => {
+    // test-entry-001: last_useful_accessed_session_index = 24, avg_session_gap = 2.5
+    // New session_index = 27 → gap = 3
+    const session: SessionContext = { ...mockSession, session_index: 27 };
+
+    const before = db.query<{
+      avg_session_gap: number | null;
+      last_useful_accessed_session_index: number | null;
+    }, [string]>(
+      'SELECT avg_session_gap, last_useful_accessed_session_index FROM state_entries WHERE entry_id = ?'
+    ).get('test-entry-001')!;
+
+    rateRetrieval(db, {
+      entry_id: 'test-entry-001',
+      useful_score: 0.8,
+      retrieval_mode: 'search',
+    }, session);
+
+    const after = db.query<{
+      avg_session_gap: number | null;
+      last_useful_accessed_session_index: number | null;
+    }, [string]>(
+      'SELECT avg_session_gap, last_useful_accessed_session_index FROM state_entries WHERE entry_id = ?'
+    ).get('test-entry-001')!;
+
+    expect(after.last_useful_accessed_session_index).toBe(27);
+    expect(after.avg_session_gap).not.toBe(before.avg_session_gap);
+    // New avg should reflect the gap of 3 sessions
+    expect(after.avg_session_gap).toBeDefined();
+  });
+});
+
+// ─── Co-activation tests ────────────────────────────────────
+
+describe('Co-activation', () => {
+  test('co-activation pairs created for entries rated in same session', () => {
+    const session: SessionContext = { ...mockSession, session_id: 'test-coact-session' };
+
+    // Rate two entries in the same session
+    rateRetrieval(db, {
+      entry_id: 'test-entry-001',
+      useful_score: 0.8,
+      retrieval_mode: 'search',
+    }, session);
+
+    rateRetrieval(db, {
+      entry_id: 'test-entry-003',
+      useful_score: 0.7,
+      retrieval_mode: 'search',
+    }, session);
+
+    // Check co-activation pair exists (ordered canonically)
+    const pair = db.query<{ coactivation_count: number }, [string, string]>(
+      `SELECT coactivation_count FROM coactivation_pairs
+       WHERE a_entry_id = ? AND b_entry_id = ?`
+    ).get('test-entry-001', 'test-entry-003');
+
+    expect(pair).toBeDefined();
+    expect(pair!.coactivation_count).toBeGreaterThanOrEqual(1);
+  });
+
+  test('co-activation NOT created for useless ratings', () => {
+    const session: SessionContext = { ...mockSession, session_id: 'test-coact-neg-session' };
+
+    // Rate one useful, one useless
+    rateRetrieval(db, {
+      entry_id: 'test-entry-006',
+      useful_score: 0.8,
+      retrieval_mode: 'search',
+    }, session);
+
+    rateRetrieval(db, {
+      entry_id: 'test-entry-007',
+      useful_score: 0.0,
+      retrieval_mode: 'search',
+    }, session);
+
+    // Should NOT have a co-activation pair for the useless entry
+    const pair = db.query<{ coactivation_count: number }, [string, string]>(
+      `SELECT coactivation_count FROM coactivation_pairs
+       WHERE a_entry_id = ? AND b_entry_id = ?`
+    ).get('test-entry-006', 'test-entry-007');
+
+    expect(pair).toBeNull();
+  });
+});
+
+// ─── Return value tests ─────────────────────────────────────
+
+describe('Return value', () => {
+  test('returns correct before/after values', () => {
+    const beforeEntry = db.query<{
+      storage_strength: number;
+      access_utility_sum: number;
+    }, [string]>(
+      'SELECT storage_strength, access_utility_sum FROM state_entries WHERE entry_id = ?'
+    ).get('test-entry-011')!;
+
+    const result = rateRetrieval(db, {
+      entry_id: 'test-entry-011',
+      useful_score: 0.8,
+      retrieval_mode: 'search',
+    }, mockSession);
+
+    expect(result.storage_strength_before).toBe(beforeEntry.storage_strength);
+    expect(result.access_utility_sum_before).toBe(beforeEntry.access_utility_sum);
+    expect(result.access_utility_sum_after).toBeCloseTo(
+      beforeEntry.access_utility_sum + 0.8, 4
+    );
+  });
+
+  test('returns entry_id and useful_score', () => {
+    const result = rateRetrieval(db, {
+      entry_id: 'test-entry-001',
+      useful_score: 0.6,
+      retrieval_mode: 'context',
+    }, mockSession);
+
+    expect(result.entry_id).toBe('test-entry-001');
+    expect(result.useful_score).toBe(0.6);
+  });
+});
+
+// ─── Delegation attribution tests ────────────────────────────
+
+describe('Delegation attribution', () => {
+  test('on_behalf_of parameters used for attribution', () => {
+    rateRetrieval(db, {
+      entry_id: 'test-entry-001',
+      useful_score: 0.7,
+      retrieval_mode: 'search',
+      on_behalf_of_session_id: 'principal-session-123',
+      on_behalf_of_actor_type: 'principal',
+      on_behalf_of_actor_id: 'Principal-Opus',
+    }, mockSession);
+
+    const feedback = db.query<{
+      session_id: string;
+      feedback_actor_id: string | null;
+    }, [string]>(
+      `SELECT rf.session_id, rf.feedback_actor_id
+       FROM retrieval_feedback rf
+       JOIN state_entries se ON rf.state_entry_id = se.id
+       WHERE se.entry_id = ?
+       ORDER BY rf.id DESC LIMIT 1`
+    ).get('test-entry-001');
+
+    expect(feedback!.session_id).toBe('principal-session-123');
+    expect(feedback!.feedback_actor_id).toBe('Principal-Opus');
+  });
+});
+
+// ─── Input validation tests ──────────────────────────────────
+
+describe('Input validation', () => {
+  test('rejects useful_score > 1.0', () => {
+    expect(() =>
+      rateRetrieval(db, {
+        entry_id: 'test-entry-001',
+        useful_score: 1.5,
+        retrieval_mode: 'search',
+      }, mockSession)
+    ).toThrow();
+  });
+
+  test('rejects useful_score < 0.0', () => {
+    expect(() =>
+      rateRetrieval(db, {
+        entry_id: 'test-entry-001',
+        useful_score: -0.1,
+        retrieval_mode: 'search',
+      }, mockSession)
+    ).toThrow();
+  });
+
+  test('rejects non-existent entry_id', () => {
+    expect(() =>
+      rateRetrieval(db, {
+        entry_id: 'nonexistent-entry-999',
+        useful_score: 0.5,
+        retrieval_mode: 'search',
+      }, mockSession)
+    ).toThrow();
+  });
+});

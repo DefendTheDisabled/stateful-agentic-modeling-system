@@ -1,0 +1,513 @@
+/**
+ * Module 2 — Write Processing Pipeline (§4.2)
+ * 14-step pipeline for sams_write:
+ *   validate → defaults → hash → embed → AUDN → create/reinforce/suggest
+ *
+ * ⚠ embedDocument() MUST complete BEFORE BEGIN IMMEDIATE transaction (HM-02-001)
+ * ⚠ compact_summary is ALWAYS system-generated (HM-02-008)
+ * ⚠ Hash-first AUDN — skip embedding on exact hash match (HM-02-002)
+ * ⚠ foundational auto-default is app logic (constraint, project_state → 1) (HM-02-005)
+ */
+
+import { Database } from 'bun:sqlite';
+import type { WriteInput, WriteOutput, EmbeddingProvider, SessionContext } from '../types.js';
+import { DEFAULT_CONFIDENCE, STORAGE_STRENGTH_CAP, CONFIDENCE_REINFORCE_RATE } from '../constants.js';
+import { ValidationError } from '../errors.js';
+import { normalizeForHashing } from '../injection/anti-feedback.js';
+import { checkAUDN, type AUDNDecision } from './audn.js';
+
+/**
+ * Execute the full write processing pipeline (§4.2).
+ *
+ * Steps:
+ * 1. Validate input (type, content required)
+ * 2. Assign defaults (section, title, tags, confidence, foundational, injection_priority)
+ * 3. Generate entry_id (atomic increment from project_meta.entry_sequence)
+ * 4. Compute estimated_tokens (ceil(char_count / 4))
+ * 5. Tag auto-generation (TF-IDF or frequency-based)
+ * 6. Compact summary generation (extractive: first ~100 words)
+ * 7. Compute content_hash (SHA-256 of normalized content)
+ * 8. Check for exact hash match → REINFORCE without embedding
+ * 9. Generate embedding (ASYNC — BEFORE transaction) if no hash match
+ * 10. AUDN similarity check (if no hash match and no skip)
+ * 11. Handle AUDN decision (CREATE / REINFORCE / MERGE_SUGGESTED)
+ * 12. INSERT in transaction (BEGIN IMMEDIATE)
+ * 13. Record state_history, write_audit_log, vec_state_entries
+ * 14. COMMIT
+ */
+export async function processWritePipeline(
+  db: Database,
+  input: WriteInput,
+  embeddingProvider: EmbeddingProvider | null,
+  sessionContext?: SessionContext,
+): Promise<WriteOutput> {
+  // ─── Step 1: Validate input ───────────────────────────────────
+  if (!input.type) {
+    throw new ValidationError('type is required', 'type');
+  }
+  if (!input.content || input.content.trim().length === 0) {
+    throw new ValidationError('content is required and must be non-empty', 'content');
+  }
+
+  // ─── Step 2: Assign defaults (§4.4) ──────────────────────────
+  const section = input.section ?? deriveSection(input.type);
+  const title = input.title ?? deriveTitle(input.content);
+  const tags = input.tags ?? [];
+  const triggers = input.triggers ?? null;
+  const confidence = input.confidence ?? DEFAULT_CONFIDENCE;
+  const confidenceSource = input.confidence_source ?? 'inferred';
+  const epistemicStatus = input.epistemic_status ?? 'asserted';
+  const validAt = input.valid_at ?? null;
+  const preserveUntil = input.preserve_until ?? null;
+
+  // foundational: auto-set for constraint and project_state (HM-02-005)
+  let foundational: 0 | 1;
+  if (input.foundational !== undefined) {
+    foundational = input.foundational ? 1 : 0;
+  } else {
+    foundational = (input.type === 'constraint' || input.type === 'project_state') ? 1 : 0;
+  }
+
+  // injection_priority: auto-assign by type/section rules (§4.4)
+  const injectionPriority = input.injection_priority ?? deriveInjectionPriority(input.type, section);
+
+  // Actor attribution: on_behalf_of_* → logical attribution (§4.1)
+  const actorType = input.on_behalf_of_actor_type ? 'agent' : (sessionContext ? 'agent' : 'agent');
+  const actorId = input.on_behalf_of_actor_id ?? sessionContext?.agent_name ?? 'unknown';
+  const authoringSessionId = input.on_behalf_of_session_id ?? sessionContext?.session_id ?? null;
+  const sourceSessionId = sessionContext?.session_id ?? null;
+
+  // ─── Step 4: Compute estimated_tokens ─────────────────────────
+  const estimatedTokens = Math.ceil(input.content.length / 4);
+
+  // ─── Step 5: Tag auto-generation (§4.2 Step 5) ───────────────
+  let finalTags = tags;
+  let tagsSource = 'agent';
+  if (tags.length === 0) {
+    const autoTags = generateAutoTags(db, input.content);
+    finalTags = autoTags.tags;
+    tagsSource = autoTags.source;
+  }
+
+  // ─── Step 6: Compact summary generation (§4.2 Step 6) ────────
+  const compactSummary = generateCompactSummary(input.content);
+
+  // ─── Step 7: Compute content_hash (§4.2 Step 7) ──────────────
+  const normalized = normalizeForHashing(input.content);
+  const contentHash = await computeSHA256(normalized);
+
+  // ─── Step 8: Check for exact hash match (hash-first AUDN) ────
+  const hashMatch = db.query<{ id: number; entry_id: string; title: string | null; version: number }, [string]>(
+    `SELECT id, entry_id, title, version FROM state_entries
+     WHERE content_hash = ? AND invalid_at IS NULL LIMIT 1`
+  ).get(contentHash);
+
+  if (hashMatch && !input.skip_audn) {
+    // REINFORCE existing entry without computing embedding (HM-02-002)
+    return reinforceEntry(db, hashMatch.id, hashMatch.entry_id, hashMatch.title,
+      hashMatch.version, 1.0, 'Exact content hash match (SHA-256)',
+      actorType, actorId, authoringSessionId, sessionContext);
+  }
+
+  // ─── Step 9: Generate embedding (BEFORE transaction!) ─────────
+  let embedding: Float32Array | null = null;
+  if (embeddingProvider) {
+    embedding = await embeddingProvider.embedDocument(input.content);
+  }
+
+  // ─── Step 10: AUDN similarity check (§4.3) ───────────────────
+  const audnDecision = checkAUDN(db, input.content, contentHash, embedding, {
+    skipAudn: input.skip_audn,
+    type: input.type,
+    section,
+  });
+
+  // ─── Step 11: Handle AUDN decision ───────────────────────────
+  if (audnDecision.action === 'REINFORCE') {
+    return reinforceEntry(db, audnDecision.matchedEntryId!, audnDecision.matchedEntryEntryId!,
+      audnDecision.matchedEntryTitle, audnDecision.matchedEntryVersion!,
+      audnDecision.similarity ?? 1.0, audnDecision.reason,
+      actorType, actorId, authoringSessionId, sessionContext);
+  }
+
+  if (audnDecision.action === 'MERGE_SUGGESTED') {
+    // Log NO_OP in audit, return suggestion to agent (§4.3 AUDN Action Mapping)
+    logAudit(db, 'NO_OP', null, input.content, null,
+      audnDecision.similarity, audnDecision.reason,
+      actorType, actorId, authoringSessionId);
+
+    return {
+      entry_id: '', // No entry created
+      action: 'MERGE_SUGGESTED',
+      similar_entry: {
+        entry_id: audnDecision.matchedEntryEntryId!,
+        title: audnDecision.matchedEntryTitle,
+        similarity: audnDecision.similarity!,
+        version: audnDecision.matchedEntryVersion!,
+      },
+    };
+  }
+
+  // ─── Step 12-14: CREATE new entry in transaction ──────────────
+  // Build metadata JSON
+  const metadata: Record<string, any> = {
+    tags_source: tagsSource,
+    compact_summary_source: 'extractive',
+  };
+  if (!embedding) {
+    metadata.embedding_status = 'pending';
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    // Step 3: Generate entry_id atomically within transaction (§4.2 Step 3)
+    // Single UPDATE...RETURNING for consistency with supersede/merge (FIX-L-ENTRY-ID)
+    const seqRow = db.query<{ value: string }, []>(
+      `UPDATE project_meta SET value = CAST(value AS INTEGER) + 1, modified_at = datetime('now')
+       WHERE key = 'entry_sequence' RETURNING CAST(value AS INTEGER) as value`
+    ).get();
+
+    if (!seqRow) {
+      throw new Error('Failed to increment entry_sequence in project_meta');
+    }
+    const newSeq = parseInt(seqRow.value, 10);
+
+    // Get project_id
+    const projectRow = db.query<{ value: string }, []>(
+      `SELECT value FROM project_meta WHERE key = 'project_id'`
+    ).get();
+    const projectId = projectRow?.value ?? 'unknown';
+    const entryId = `${projectId}:${newSeq}`;
+
+    // Get session_index from session context or project_meta
+    const sessionIndex = sessionContext?.session_index ?? null;
+
+    // INSERT into state_entries
+    const insertStmt = db.prepare(
+      `INSERT INTO state_entries (
+        entry_id, type, section, title, content, compact_summary, estimated_tokens,
+        valid_at, invalid_at, expired_at,
+        source_session_id, authoring_session_id,
+        actor_type, actor_id,
+        subject_type, subject_id,
+        epistemic_status, foundational, confidence, confidence_source,
+        merge_generation, injection_priority, version,
+        supersedes_id, supersession_reason,
+        times_derived, storage_strength, retrieval_strength,
+        access_count, access_utility_sum, negative_feedback_count,
+        created_session_index,
+        preserve_until, tags, triggers, content_hash, metadata
+      ) VALUES (
+        $entry_id, $type, $section, $title, $content, $compact_summary, $estimated_tokens,
+        $valid_at, NULL, NULL,
+        $source_session_id, $authoring_session_id,
+        $actor_type, $actor_id,
+        $subject_type, $subject_id,
+        $epistemic_status, $foundational, $confidence, $confidence_source,
+        0, $injection_priority, 1,
+        NULL, NULL,
+        1, 0.5, 1.0,
+        0, 0.0, 0,
+        $created_session_index,
+        $preserve_until, $tags, $triggers, $content_hash, $metadata
+      )`
+    );
+    insertStmt.run({
+      $entry_id: entryId,
+      $type: input.type,
+      $section: section,
+      $title: title,
+      $content: input.content,
+      $compact_summary: compactSummary,
+      $estimated_tokens: estimatedTokens,
+      $valid_at: validAt,
+      $source_session_id: sourceSessionId,
+      $authoring_session_id: authoringSessionId,
+      $actor_type: actorType,
+      $actor_id: actorId,
+      $subject_type: input.subject_type ?? null,
+      $subject_id: input.subject_id ?? null,
+      $epistemic_status: epistemicStatus,
+      $foundational: foundational,
+      $confidence: confidence,
+      $confidence_source: confidenceSource,
+      $injection_priority: injectionPriority,
+      $created_session_index: sessionIndex,
+      $preserve_until: preserveUntil,
+      $tags: finalTags.length > 0 ? JSON.stringify(finalTags) : null,
+      $triggers: triggers ? JSON.stringify(triggers) : null,
+      $content_hash: contentHash,
+      $metadata: JSON.stringify(metadata),
+    });
+
+    const idRow = db.query<{ id: number }, []>('SELECT last_insert_rowid() as id').get();
+    if (!idRow) {
+      throw new Error('INSERT into state_entries failed');
+    }
+    const newId = idRow.id;
+
+    // INSERT state_history record (action='WRITE')
+    db.run(
+      `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, new_value, actor_type, actor_id, session_id)
+       VALUES (?, 'WRITE', 1, 'content', ?, ?, ?, ?)`,
+      [newId, input.content, actorType, actorId, authoringSessionId]
+    );
+
+    // INSERT write_audit_log
+    logAudit(db, 'CREATE', newId, input.content, null,
+      null, 'New entry created via sams_write pipeline',
+      actorType, actorId, authoringSessionId);
+
+    // INSERT embedding into vec_state_entries (if available)
+    if (embedding) {
+      try {
+        db.run(
+          `INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`,
+          [newId, embedding]
+        );
+      } catch {
+        // vec0 may not be available — proceed without
+      }
+    }
+
+    db.exec('COMMIT');
+
+    return {
+      entry_id: entryId,
+      action: 'CREATE',
+      similar_entry: null,
+    };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+/**
+ * Handle REINFORCE: update existing entry's counters (§4.2 Step 11).
+ */
+function reinforceEntry(
+  db: Database,
+  matchedId: number,
+  matchedEntryId: string,
+  matchedTitle: string | null,
+  matchedVersion: number,
+  similarity: number,
+  reason: string,
+  actorType: string,
+  actorId: string | null,
+  sessionId: string | null,
+  sessionContext?: SessionContext,
+): WriteOutput {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    // Update existing entry: times_derived +1, storage_strength +0.1 (cap 5.0),
+    // access_count +1, last_accessed_at = now
+    // Also apply confidence REINFORCE: new = old + (1-old) × 0.15
+    db.run(
+      `UPDATE state_entries
+       SET times_derived = times_derived + 1,
+           storage_strength = MIN(storage_strength + 0.1, ?),
+           access_count = access_count + 1,
+           last_accessed_at = datetime('now'),
+           confidence = confidence + (1.0 - confidence) * ?,
+           confidence_source = 'bayesian'
+       WHERE id = ?`,
+      [STORAGE_STRENGTH_CAP, CONFIDENCE_REINFORCE_RATE, matchedId]
+    );
+
+    // Log REINFORCE in write_audit_log
+    logAudit(db, 'REINFORCE', matchedId, null, null,
+      similarity, reason, actorType, actorId, sessionId);
+
+    db.exec('COMMIT');
+
+    return {
+      entry_id: matchedEntryId,
+      action: 'REINFORCE',
+      similar_entry: {
+        entry_id: matchedEntryId,
+        title: matchedTitle,
+        similarity,
+        version: matchedVersion,
+      },
+    };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+/**
+ * Log an entry to write_audit_log (APPEND-ONLY).
+ */
+function logAudit(
+  db: Database,
+  action: string,
+  targetEntryId: number | null,
+  proposedContent: string | null,
+  existingContent: string | null,
+  similarityScore: number | null,
+  decisionReason: string,
+  actorType: string,
+  actorId: string | null,
+  sessionId: string | null,
+): void {
+  db.run(
+    `INSERT INTO write_audit_log (
+      action, target_state_entry_id, proposed_content, existing_content,
+      similarity_score, decision_reason, actor_type, actor_id, session_id,
+      processing_tier
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'rule_based')`,
+    [action, targetEntryId, proposedContent, existingContent,
+     similarityScore, decisionReason, actorType, actorId, sessionId]
+  );
+}
+
+/**
+ * Derive section from type (§4.4).
+ */
+function deriveSection(type: string): string {
+  const map: Record<string, string> = {
+    project_state: 'project-state',
+    working_model: 'working-model',
+    decision: 'decisions',
+    constraint: 'constraints',
+    agent_state: 'agent-state',
+    context_consolidated: 'consolidated',
+    todo: 'todos',
+    observation: 'observations',
+    guide: 'guides',
+  };
+  return map[type] ?? type;
+}
+
+/**
+ * Derive title from first line of content, truncated to 120 chars (§4.4).
+ */
+function deriveTitle(content: string): string {
+  const firstLine = content.split('\n')[0].trim();
+  return firstLine.length > 120 ? firstLine.substring(0, 120) : firstLine;
+}
+
+/**
+ * Auto-assign injection_priority based on type and section (§4.4).
+ */
+function deriveInjectionPriority(type: string, section: string): string {
+  if (type === 'constraint') return 'ALWAYS_LOADED';
+  if (type === 'working_model' && section === 'summary') return 'ALWAYS_LOADED';
+  if (type === 'project_state' && section === 'active_context') return 'ALWAYS_LOADED';
+  return 'SEARCH_AVAILABLE';
+}
+
+/**
+ * Generate auto-tags from content (§4.2 Step 5).
+ * - For projects with ≥20 entries: TF-IDF (fts5vocab 'col' mode)
+ * - For projects with <20 entries: frequency-based top terms
+ */
+function generateAutoTags(db: Database, content: string): { tags: string[]; source: string } {
+  // Count current entries
+  const countRow = db.query<{ cnt: number }, []>(
+    `SELECT COUNT(*) as cnt FROM state_entries WHERE invalid_at IS NULL`
+  ).get();
+  const totalEntries = countRow?.cnt ?? 0;
+
+  // Tokenize content
+  const words = content.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(w => w.length > 2);
+
+  // Remove common stop words
+  const stopWords = new Set([
+    'the', 'and', 'for', 'that', 'this', 'with', 'from', 'are', 'was',
+    'has', 'have', 'had', 'will', 'can', 'not', 'but', 'its', 'been',
+    'would', 'could', 'should', 'which', 'their', 'about', 'into',
+    'more', 'than', 'also', 'each', 'other', 'were', 'they', 'does',
+  ]);
+
+  const terms = words.filter(w => !stopWords.has(w));
+  if (terms.length === 0) return { tags: [], source: 'auto_frequency' };
+
+  // Count term frequencies in this content
+  const termFreqs = new Map<string, number>();
+  for (const term of terms) {
+    termFreqs.set(term, (termFreqs.get(term) || 0) + 1);
+  }
+
+  if (totalEntries >= 20) {
+    // TF-IDF using fts5vocab (HM-02-007)
+    try {
+      const scored: { term: string; score: number }[] = [];
+      for (const [term, freq] of termFreqs) {
+        const tf = freq / terms.length;
+        // Query document frequency from fts5vocab 'col' mode
+        const dfRow = db.query<{ doc: number }, [string]>(
+          `SELECT doc FROM state_entries_fts_vocab WHERE term = ? AND col = 'content'`
+        ).get(term);
+        const df = dfRow?.doc ?? 0;
+        const idf = Math.log(totalEntries / Math.max(df, 1));
+        scored.push({ term, score: tf * idf });
+      }
+      scored.sort((a, b) => b.score - a.score);
+      return {
+        tags: scored.slice(0, 3).map(s => s.term),
+        source: 'auto_tfidf',
+      };
+    } catch {
+      // Fall through to frequency-based
+    }
+  }
+
+  // Frequency-based: top 3 most frequent non-stopword terms
+  const sorted = [...termFreqs.entries()].sort((a, b) => b[1] - a[1]);
+  return {
+    tags: sorted.slice(0, 3).map(([term]) => term),
+    source: 'auto_frequency',
+  };
+}
+
+/**
+ * Generate compact_summary via extractive summarization (§4.2 Step 6).
+ * Extract first N complete sentences, up to ~100 words.
+ * If content ≤ 100 words, return full content.
+ */
+function generateCompactSummary(content: string): string {
+  const words = content.split(/\s+/);
+  if (words.length <= 100) return content;
+
+  // Extract complete sentences up to ~100 words
+  const sentences = content.match(/[^.!?]+[.!?]+/g) || [content];
+  let summary = '';
+  let wordCount = 0;
+
+  for (const sentence of sentences) {
+    const sentenceWords = sentence.trim().split(/\s+/).length;
+    if (wordCount + sentenceWords > 100 && summary.length > 0) break;
+    summary += (summary.length > 0 ? ' ' : '') + sentence.trim();
+    wordCount += sentenceWords;
+  }
+
+  // If no complete sentence found, truncate to ~200 chars
+  if (summary.length === 0) {
+    return content.substring(0, 200).trim();
+  }
+
+  return summary;
+}
+
+/**
+ * Compute SHA-256 hash of a string using the Bun crypto API.
+ */
+async function computeSHA256(text: string): Promise<string> {
+  const hasher = new Bun.CryptoHasher('sha256');
+  hasher.update(text);
+  return hasher.digest('hex');
+}
+
+// Export internals for testing
+export {
+  deriveSection,
+  deriveTitle,
+  deriveInjectionPriority,
+  generateAutoTags,
+  generateCompactSummary,
+  computeSHA256,
+};

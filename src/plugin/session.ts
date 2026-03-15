@@ -1,0 +1,354 @@
+/**
+ * Module 8 — Session Manager (§3.16)
+ * Per-session context Map for parallel session support.
+ *
+ * ⚠ Parallel sessions — per-session context Map, NOT global singleton (HM-07-003)
+ * ⚠ Session activity model — last_activity_at, not ended_at (HM-07-004)
+ * ⚠ Orphan closure uses orphan-specific SQL, NOT resolve_session_boundary() (HM-07-005)
+ * ⚠ session_counter in project_meta is source of truth for session_index (HM-01-008)
+ */
+
+import { Database } from 'bun:sqlite';
+import type { SessionContext, SessionNode } from '../types.js';
+import { SESSION_INACTIVITY_THRESHOLD_HOURS, DEFAULT_MAX_INJECTION_TOKENS } from '../constants.js';
+
+// ─── Row Types ───────────────────────────────────────────────
+
+interface SessionCounterRow {
+  value: number;
+}
+
+interface OrphanSessionRow {
+  id: string;
+}
+
+interface MaxInjectedRow {
+  max_injected: string | null;
+}
+
+// ─── SessionManager ─────────────────────────────────────────
+
+/** Manages in-memory session state for all active sessions (§3.16, HM-07-003) */
+export class SessionManager {
+  /** Per-session context map — supports parallel sessions (Decision 33) */
+  private sessions = new Map<string, SessionContext>();
+
+  /** Session tree for delegation chain tracking (§2.7) */
+  private sessionTree = new Map<string, SessionNode>();
+
+  // activityFlushCounter removed — now per-session (FIX-V9)
+
+  /**
+   * Get or create session context for a session_id.
+   * If session exists, returns existing context.
+   * If new, creates a new SessionContext, increments session_counter in DB,
+   * and writes session record lazily on first SAMS operation.
+   *
+   * Per HM-07-002: messages.transform MUST be self-sufficient for session detection.
+   * This method handles both event-sourced and messages.transform-sourced session creation.
+   */
+  getOrCreateSession(
+    db: Database,
+    sessionId: string,
+    projectPath: string,
+    agentName?: string,
+  ): { context: SessionContext; isNew: boolean } {
+    // Check if session already exists (parallel session support — HM-07-003)
+    const existing = this.sessions.get(sessionId);
+    if (existing) {
+      return { context: existing, isNew: false };
+    }
+
+    // New session — increment session_counter atomically (HM-01-008)
+    const sessionIndex = this.incrementSessionCounter(db);
+
+    const context: SessionContext = {
+      session_id: sessionId,
+      project_path: projectPath,
+      session_index: sessionIndex,
+      session_injected: false,
+      agent_name: agentName ?? 'primary',
+      entries_created: 0,
+      entries_modified: 0,
+      entries_accessed: 0,
+      queries_executed: 0,
+      entries_loaded: 0,
+      context_peak_pct: null,
+      last_activity_at: new Date().toISOString().slice(0, 19),
+      recent_term_windows: new Map(),
+      last_critical_check_at: null,
+      message_count: 0,
+      activityFlushCount: 0,
+    };
+
+    this.sessions.set(sessionId, context);
+
+    // Write session record to DB (§3.16 step 3)
+    this.writeSessionRecord(db, context);
+
+    return { context, isNew: true };
+  }
+
+  /**
+   * Atomically read+increment session_counter in project_meta (HM-01-008).
+   * Uses UPDATE ... RETURNING for atomic operation.
+   */
+  private incrementSessionCounter(db: Database): number {
+    const row = db.query<SessionCounterRow, []>(
+      `UPDATE project_meta
+       SET value = CAST(value AS INTEGER) + 1,
+           modified_at = datetime('now')
+       WHERE key = 'session_counter'
+       RETURNING CAST(value AS INTEGER) as value`
+    ).get();
+
+    if (!row) {
+      // session_counter missing — initialize it
+      db.query(
+        `INSERT OR REPLACE INTO project_meta (key, value, modified_at)
+         VALUES ('session_counter', '1', datetime('now'))`
+      ).run();
+      return 1;
+    }
+
+    return row.value;
+  }
+
+  /**
+   * Write session record to the sessions table (§3.16 step 3).
+   * Uses INSERT OR IGNORE for idempotency.
+   * Includes primary_agent (from context) and injection_budget (from constants).
+   */
+  private writeSessionRecord(db: Database, context: SessionContext): void {
+    db.query(
+      `INSERT OR IGNORE INTO sessions (
+        id, started_at, last_activity_at, session_index, primary_agent, injection_budget
+      ) VALUES (?, datetime('now'), datetime('now'), ?, ?, ?)`
+    ).run(
+      context.session_id,
+      context.session_index,
+      context.agent_name ?? null,
+      DEFAULT_MAX_INJECTION_TOKENS,
+    );
+  }
+
+  /**
+   * Resolve session boundary for delta computation (§6.5).
+   * Returns the last_activity_at for the given session.
+   */
+  resolveSessionBoundary(db: Database, sessionId: string): string | null {
+    const row = db.query<{ last_activity_at: string | null }, [string]>(
+      `SELECT last_activity_at FROM sessions WHERE id = ?`
+    ).get(sessionId);
+    return row?.last_activity_at ?? null;
+  }
+
+  /**
+   * Update session activity timestamp (§3.16 — activity tracking).
+   * When db is provided, periodically flushes last_activity_at to the database
+   * every 10th call to keep DB timestamps fresh for orphan detection.
+   */
+  updateLastActivity(sessionId: string, db?: Database): void {
+    const session = this.sessions.get(sessionId);
+    if (session) {
+      session.last_activity_at = new Date().toISOString().slice(0, 19);
+
+      // Periodic DB flush every 10 updates, per-session counter (FIX-V9)
+      if (db) {
+        session.activityFlushCount = (session.activityFlushCount ?? 0) + 1;
+        if (session.activityFlushCount % 10 === 0) {
+          this.flushActivity(db, sessionId);
+        }
+      }
+    }
+  }
+
+  /**
+   * Flush last_activity_at to the database for a session.
+   * Called periodically during counter flushes and on shutdown.
+   */
+  flushActivity(db: Database, sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+
+    db.query(
+      `UPDATE sessions SET last_activity_at = ? WHERE id = ?`
+    ).run(session.last_activity_at, sessionId);
+  }
+
+  /**
+   * Add a delegation relationship to the session tree (§2.7 Session Tree Detection).
+   * Called from tool.execute.after hook when a Task tool completes.
+   */
+  addToSessionTree(
+    callerSessionId: string,
+    childSessionId: string,
+    agentName: string,
+    model: string,
+  ): void {
+    // Create/update child node
+    const childNode: SessionNode = {
+      sessionId: childSessionId,
+      parentSessionId: callerSessionId,
+      agentName,
+      model,
+      children: [],
+    };
+    this.sessionTree.set(childSessionId, childNode);
+
+    // Update parent's children list
+    const parentNode = this.sessionTree.get(callerSessionId);
+    if (parentNode) {
+      if (!parentNode.children.includes(childSessionId)) {
+        parentNode.children.push(childSessionId);
+      }
+    } else {
+      // Parent not yet in tree — create a placeholder
+      this.sessionTree.set(callerSessionId, {
+        sessionId: callerSessionId,
+        parentSessionId: null,
+        agentName: 'unknown',
+        model: 'unknown',
+        children: [childSessionId],
+      });
+    }
+
+    // Write delegation_event to DB if possible
+    // Plugin auto-creates rows from hook data (HM-08-004)
+    // Note: delegation_events table write deferred to index.ts which has db access
+  }
+
+  /**
+   * Close orphan sessions whose last_activity_at exceeds inactivity threshold.
+   * Uses orphan-specific SQL, NOT resolve_session_boundary() (HM-07-005).
+   *
+   * Per §3.16: Sessions with last_activity_at older than SESSION_INACTIVITY_THRESHOLD
+   * are considered inactive. Sets ended_at based on per-session evidence.
+   */
+  closeOrphanSessions(db: Database): number {
+    const thresholdHours = SESSION_INACTIVITY_THRESHOLD_HOURS;
+
+    // Find orphan sessions: no ended_at AND last_activity_at older than threshold
+    const orphans = db.query<OrphanSessionRow, [number]>(
+      `SELECT id FROM sessions
+       WHERE ended_at IS NULL
+       AND last_activity_at < datetime('now', '-' || ? || ' hours')`
+    ).all(thresholdHours);
+
+    if (orphans.length === 0) return 0;
+
+    // Close each orphan with per-session evidence (HM-07-005)
+    // Use MAX(injected_at) from injection_log as the best estimate of last activity,
+    // falling back to started_at + 1 hour
+    for (const orphan of orphans) {
+      const maxRow = db.query<MaxInjectedRow, [string]>(
+        `SELECT MAX(injected_at) as max_injected
+         FROM injection_log WHERE session_id = ?`
+      ).get(orphan.id);
+
+      if (maxRow?.max_injected) {
+        db.query(
+          `UPDATE sessions SET ended_at = ? WHERE id = ?`
+        ).run(maxRow.max_injected, orphan.id);
+      } else {
+        db.query(
+          `UPDATE sessions SET ended_at = datetime(started_at, '+1 hour') WHERE id = ?`
+        ).run(orphan.id);
+      }
+
+      // Remove from in-memory map
+      this.sessions.delete(orphan.id);
+    }
+
+    return orphans.length;
+  }
+
+  /**
+   * Update the agent name for an existing session (FIX-V4).
+   * Called from tool.execute.after when agent identity becomes available.
+   * Also updates the sessions table in DB if a name was previously unknown.
+   */
+  updateAgentName(sessionId: string, name: string, db?: Database): void {
+    const session = this.sessions.get(sessionId);
+    if (session) {
+      session.agent_name = name;
+      if (db) {
+        try {
+          db.query(
+            `UPDATE sessions SET primary_agent = ? WHERE id = ? AND (primary_agent IS NULL OR primary_agent = 'primary')`,
+          ).run(name, sessionId);
+        } catch {
+          // Non-critical — agent name is informational
+        }
+      }
+    }
+  }
+
+  /** Get session context by ID — returns undefined if not in memory */
+  getSession(sessionId: string): SessionContext | undefined {
+    return this.sessions.get(sessionId);
+  }
+
+  /** Check if a session exists in the map */
+  hasSession(sessionId: string): boolean {
+    return this.sessions.has(sessionId);
+  }
+
+  /** Get all active sessions (for shutdown flushing) */
+  getAllSessions(): Map<string, SessionContext> {
+    return this.sessions;
+  }
+
+  /** Get the session tree */
+  getSessionTree(): Map<string, SessionNode> {
+    return this.sessionTree;
+  }
+
+  /** Build session_id_path by walking parent chain (§2.7) */
+  buildSessionIdPath(sessionId: string): string {
+    const parts: string[] = [];
+    let currentId: string | null = sessionId;
+
+    while (currentId) {
+      parts.unshift(currentId);
+      const node = this.sessionTree.get(currentId);
+      currentId = node?.parentSessionId ?? null;
+    }
+
+    return parts.join('/');
+  }
+
+  /** Build delegation_path by walking parent chain (§2.7) */
+  buildDelegationPath(sessionId: string): string {
+    const parts: string[] = [];
+    let currentId: string | null = sessionId;
+
+    while (currentId) {
+      const node = this.sessionTree.get(currentId);
+      if (node) {
+        parts.unshift(node.agentName);
+      }
+      currentId = node?.parentSessionId ?? null;
+    }
+
+    return parts.join('/');
+  }
+
+  /**
+   * Set ended_at on all active sessions and flush counters (§2.7 Plugin Shutdown).
+   * Called during graceful plugin shutdown.
+   */
+  shutdownSessions(db: Database): void {
+    for (const [sessionId, context] of this.sessions) {
+      // Flush activity
+      this.flushActivity(db, sessionId);
+
+      // Set ended_at = now (informational only, §3.16)
+      db.query(
+        `UPDATE sessions SET ended_at = datetime('now') WHERE id = ?`
+      ).run(sessionId);
+    }
+
+    this.sessions.clear();
+  }
+}

@@ -1,0 +1,270 @@
+/**
+ * Module 4 — Retrieval Feedback (§5.1, §7.4)
+ * sams_rate_retrieval — state-manager only, holistic 0-1.0 useful_score
+ *
+ * ⚠ Utility tiers: high ≥0.7 (+0.1 SS), moderate ≥0.4 (+0.05 SS), marginal ≥0.1 (+0.0 SS)
+ * ⚠ access_utility_sum += useful_score (raw, not tiered) — for useful_score ≥ 0.1
+ * ⚠ storage_strength capped at STORAGE_STRENGTH_CAP (5.0)
+ * ⚠ negative_feedback_count incremented when useful_score < NEGATIVE_FEEDBACK_THRESHOLD (0.3)
+ * ⚠ avg_session_gap rolling average with intra-session guard (HM-03-008)
+ * ⚠ Co-activation pairs updated for entries rated useful in same session within 60s (§7.5.1)
+ * ⚠ sams_rate_retrieval enum values must match DDL CHECK (HM-04-007)
+ */
+
+import { Database } from 'bun:sqlite';
+import type {
+  RateRetrievalInput, RateRetrievalOutput,
+  SessionContext, RetrievalMode,
+} from '../types.js';
+import {
+  STORAGE_STRENGTH_CAP,
+  UTILITY_BOOSTS,
+  NEGATIVE_FEEDBACK_THRESHOLD,
+  NEGATIVE_DAMPENING_THRESHOLDS,
+  NEGATIVE_DAMPENING_FACTORS,
+  UTILITY_THRESHOLD,
+} from '../constants.js';
+import { ValidationError } from '../errors.js';
+
+/** Row shape for entry lookup in feedback */
+interface FeedbackEntryRow {
+  id: number;
+  entry_id: string;
+  access_count: number;
+  access_utility_sum: number;
+  storage_strength: number;
+  negative_feedback_count: number;
+  last_accessed_at: string | null;
+  last_useful_accessed_at: string | null;
+  last_useful_accessed_session_index: number | null;
+  avg_session_gap: number | null;
+  avg_useful_spacing_days: number | null;
+}
+
+/**
+ * Rate retrieval utility — graduated 0-1.0 scoring (§5.1, §7.4).
+ *
+ * When useful_score ≥ 0.1 (useful retrieval):
+ *   1. Increment access_utility_sum by useful_score
+ *   2. Update last_useful_accessed_at
+ *   3. Update session-based spacing (avg_session_gap with intra-session guard)
+ *   4. Apply storage_strength boost per tier (high: +0.1, moderate: +0.05, marginal: +0.0)
+ *   5. Write retrieval_feedback record
+ *
+ * When useful_score < 0.1 (explicitly useless):
+ *   1. Do NOT increment access_utility_sum
+ *   2. Increment negative_feedback_count
+ *   3. Apply graduated dampening to storage_strength
+ *   4. Write retrieval_feedback record
+ *
+ * When useful_score < NEGATIVE_FEEDBACK_THRESHOLD (0.3):
+ *   Increment negative_feedback_count
+ */
+export function rateRetrieval(
+  db: Database,
+  input: RateRetrievalInput,
+  sessionContext?: SessionContext | null,
+): RateRetrievalOutput {
+  // Validate input
+  if (input.useful_score < 0 || input.useful_score > 1) {
+    throw new ValidationError('useful_score must be between 0.0 and 1.0', 'useful_score');
+  }
+
+  // Look up entry
+  const entry = db.query<FeedbackEntryRow, [string]>(
+    `SELECT id, entry_id, access_count, access_utility_sum, storage_strength,
+            negative_feedback_count, last_accessed_at, last_useful_accessed_at,
+            last_useful_accessed_session_index, avg_session_gap, avg_useful_spacing_days
+     FROM state_entries WHERE entry_id = ?`
+  ).get(input.entry_id);
+
+  if (!entry) {
+    throw new ValidationError(`Entry not found: ${input.entry_id}`, 'entry_id');
+  }
+
+  const storageStrengthBefore = entry.storage_strength;
+  const accessUtilitySumBefore = entry.access_utility_sum;
+  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  const currentSessionIndex = sessionContext?.session_index ?? null;
+
+  let storageStrengthAfter = storageStrengthBefore;
+  let accessUtilitySumAfter = accessUtilitySumBefore;
+  let ratingZone: string;
+
+  if (input.useful_score >= UTILITY_THRESHOLD) {
+    // ─── Useful retrieval path (≥0.1) ───
+    // Step 1: Increment access_utility_sum by useful_score (raw, not tiered)
+    accessUtilitySumAfter = accessUtilitySumBefore + input.useful_score;
+
+    // Step 4: Apply storage_strength boost per utility tier
+    if (input.useful_score >= UTILITY_BOOSTS.high.threshold) {
+      storageStrengthAfter = Math.min(STORAGE_STRENGTH_CAP, storageStrengthBefore + UTILITY_BOOSTS.high.increment);
+      ratingZone = 'high_utility';
+    } else if (input.useful_score >= UTILITY_BOOSTS.moderate.threshold) {
+      storageStrengthAfter = Math.min(STORAGE_STRENGTH_CAP, storageStrengthBefore + UTILITY_BOOSTS.moderate.increment);
+      ratingZone = 'moderate_utility';
+    } else {
+      // Marginal (≥0.1 but <0.4) — no storage_strength change
+      ratingZone = 'marginal_utility';
+    }
+
+    // Step 2+3: Update utility metrics and session spacing
+    const updateParts: string[] = [
+      'access_utility_sum = ?',
+      'storage_strength = ?',
+      'access_count = access_count + 1',
+      'last_accessed_at = ?',
+      'last_useful_accessed_at = ?',
+    ];
+    const updateParams: (string | number | null)[] = [
+      accessUtilitySumAfter,
+      storageStrengthAfter,
+      now,
+      now,
+    ];
+
+    // Session-based spacing update with intra-session guard (§7.4, HM-03-008)
+    if (currentSessionIndex !== null) {
+      if (entry.last_useful_accessed_session_index === null) {
+        // First useful access — set session index, no gap yet
+        updateParts.push('last_useful_accessed_session_index = ?');
+        updateParams.push(currentSessionIndex);
+        // avg_session_gap stays NULL (first access)
+      } else if (currentSessionIndex > entry.last_useful_accessed_session_index) {
+        // Different session — update spacing
+        const sessionGap = currentSessionIndex - entry.last_useful_accessed_session_index;
+
+        // Rolling average: avg = ((n-1) × avg + gap) / n
+        // n = approximate number of prior useful accesses (use access_utility_sum as proxy)
+        const n = Math.max(1, Math.round(accessUtilitySumBefore));
+        const newAvg = entry.avg_session_gap !== null
+          ? ((n - 1) * entry.avg_session_gap + sessionGap) / n
+          : sessionGap;
+
+        updateParts.push('avg_session_gap = ?');
+        updateParams.push(newAvg);
+        updateParts.push('last_useful_accessed_session_index = ?');
+        updateParams.push(currentSessionIndex);
+      }
+      // ELSE: same session as last useful access — update access_utility_sum but NOT spacing
+    }
+
+    db.query<null, (string | number | null)[]>(
+      `UPDATE state_entries SET ${updateParts.join(', ')} WHERE id = ?`
+    ).run(...updateParams, entry.id);
+
+  } else {
+    // ─── Explicitly useless path (<0.1) ───
+    ratingZone = 'negative';
+
+    // Step 2: Increment negative_feedback_count
+    const newNegCount = entry.negative_feedback_count + 1;
+
+    // Step 3: Apply graduated dampening to storage_strength
+    let dampeningFactor: number;
+    if (newNegCount < NEGATIVE_DAMPENING_THRESHOLDS[0]) {
+      dampeningFactor = NEGATIVE_DAMPENING_FACTORS[0]; // 0.80
+    } else if (newNegCount < NEGATIVE_DAMPENING_THRESHOLDS[1]) {
+      dampeningFactor = NEGATIVE_DAMPENING_FACTORS[1]; // 0.70
+    } else {
+      dampeningFactor = NEGATIVE_DAMPENING_FACTORS[2]; // 0.60
+    }
+    storageStrengthAfter = storageStrengthBefore * dampeningFactor;
+
+    db.query<null, [number, number, string, number]>(
+      `UPDATE state_entries SET
+         negative_feedback_count = ?,
+         storage_strength = ?,
+         access_count = access_count + 1,
+         last_accessed_at = ?
+       WHERE id = ?`
+    ).run(newNegCount, storageStrengthAfter, now, entry.id);
+  }
+
+  // Also increment negative_feedback_count if useful_score < 0.3 but ≥ 0.1
+  if (input.useful_score >= UTILITY_THRESHOLD && input.useful_score < NEGATIVE_FEEDBACK_THRESHOLD) {
+    db.query<null, [number]>(
+      `UPDATE state_entries SET negative_feedback_count = negative_feedback_count + 1 WHERE id = ?`
+    ).run(entry.id);
+  }
+
+  // Step 5: Write retrieval_feedback record (§3.19)
+  const actorType = input.on_behalf_of_actor_type
+    ? 'agent' // ACF roles map to 'agent' (HM-01-010)
+    : (sessionContext ? 'agent' : 'system');
+  const actorId = input.on_behalf_of_actor_id ?? sessionContext?.agent_name ?? 'unknown';
+  const sessionId = input.on_behalf_of_session_id ?? sessionContext?.session_id ?? 'unknown';
+
+  db.query<null, [number, string, string, number, string | null, string, string | null]>(
+    `INSERT INTO retrieval_feedback (
+       state_entry_id, session_id, retrieval_mode, useful_score,
+       feedback_reason, feedback_actor_type, feedback_actor_id
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    entry.id,
+    sessionId,
+    input.retrieval_mode,
+    input.useful_score,
+    input.reason ?? null,
+    actorType,
+    actorId,
+  );
+
+  // Update co-activation pairs (§7.5.1) — find other entries rated useful in same session within 60s
+  if (input.useful_score >= UTILITY_THRESHOLD) {
+    updateCoactivationPairs(db, entry.entry_id, sessionId, now);
+  }
+
+  return {
+    entry_id: input.entry_id,
+    useful_score: input.useful_score,
+    rating_zone: ratingZone,
+    storage_strength_before: storageStrengthBefore,
+    storage_strength_after: storageStrengthAfter,
+    access_utility_sum_before: accessUtilitySumBefore,
+    access_utility_sum_after: accessUtilitySumAfter,
+    reason_logged: input.reason != null,
+  };
+}
+
+/**
+ * Update co-activation pairs (§7.5.1).
+ * Find all other entries with positive ratings within temporal proximity
+ * (same session, rated within 60 seconds).
+ */
+function updateCoactivationPairs(
+  db: Database,
+  entryId: string,
+  sessionId: string,
+  ratedAt: string,
+): void {
+  try {
+    // Find other entries rated useful in the same session, within 60 seconds
+    const recentRatings = db.query<{ entry_id: string }, [string, number, string, number, string]>(
+      `SELECT DISTINCT se.entry_id
+       FROM retrieval_feedback rf
+       JOIN state_entries se ON rf.state_entry_id = se.id
+       WHERE rf.session_id = ?
+         AND rf.useful_score >= ?
+         AND ABS(julianday(rf.created_at) - julianday(?)) * 86400 <= ?
+         AND se.entry_id != ?`
+    ).all(sessionId, UTILITY_THRESHOLD, ratedAt, 60, entryId);
+
+    for (const other of recentRatings) {
+      // Canonical ordering: min(id1, id2) as a_entry_id, max(id1, id2) as b_entry_id
+      const aId = entryId < other.entry_id ? entryId : other.entry_id;
+      const bId = entryId < other.entry_id ? other.entry_id : entryId;
+
+      db.query<null, [string, string]>(
+        `INSERT INTO coactivation_pairs (a_entry_id, b_entry_id, coactivation_count, last_coactivated_at)
+         VALUES (?, ?, 1, datetime('now'))
+         ON CONFLICT(a_entry_id, b_entry_id) DO UPDATE SET
+           coactivation_count = coactivation_count + 1,
+           last_coactivated_at = datetime('now')`
+      ).run(aId, bId);
+    }
+  } catch (err) {
+    // Co-activation is non-critical — don't fail the rating
+    console.warn(`[SAMS] Co-activation update error: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}

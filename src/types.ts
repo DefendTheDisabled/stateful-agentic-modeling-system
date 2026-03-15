@@ -1,0 +1,692 @@
+/**
+ * SAMS Type Definitions
+ * All types derived from SPEC-SAMS v0.21.1 §1.3, §3.2, §4.1, §5.1, Appendix A
+ */
+
+// ─── Entry Types ───────────────────────────────────────────────
+
+/** The 9 SAMS entry types (§1.3, §3.2, Appendix A CHECK constraint) */
+export type EntryType =
+  | 'project_state'
+  | 'working_model'
+  | 'decision'
+  | 'constraint'
+  | 'agent_state'
+  | 'context_consolidated'
+  | 'todo'
+  | 'observation'
+  | 'guide';
+
+export const ENTRY_TYPES: readonly EntryType[] = [
+  'project_state', 'working_model', 'decision', 'constraint',
+  'agent_state', 'context_consolidated', 'todo', 'observation', 'guide',
+] as const;
+
+// ─── Enums from CHECK constraints (Appendix A DDL) ────────────
+
+/** Actor type enum — ACF roles map to 'agent' (Decision 45, HM-01-010) */
+export type ActorType = 'agent' | 'user' | 'icm' | 'system';
+
+export const ACTOR_TYPES: readonly ActorType[] = ['agent', 'user', 'icm', 'system'] as const;
+
+/** ACF role vocabulary — used at tool boundary, translated to ActorType before storage */
+export type ACFRole =
+  | 'principal'
+  | 'principal-partner'
+  | 'associate'
+  | 'assistant'
+  | 'state-manager'
+  | 'acf-explorer';
+
+/** Subject type for subject tracking (§3.2) */
+export type SubjectType = 'agent' | 'tool' | 'subsystem' | 'concept' | 'external_system';
+
+export const SUBJECT_TYPES: readonly SubjectType[] = [
+  'agent', 'tool', 'subsystem', 'concept', 'external_system',
+] as const;
+
+/** Epistemic status (§3.2, §6.2) */
+export type EpistemicStatus =
+  | 'asserted'
+  | 'hypothesis'
+  | 'verified'
+  | 'disputed'
+  | 'eliminated'
+  | 'superseded';
+
+export const EPISTEMIC_STATUSES: readonly EpistemicStatus[] = [
+  'asserted', 'hypothesis', 'verified', 'disputed', 'eliminated', 'superseded',
+] as const;
+
+/** Confidence source provenance (§3.2) */
+export type ConfidenceSource = 'explicit' | 'inferred' | 'derived' | 'bayesian';
+
+export const CONFIDENCE_SOURCES: readonly ConfidenceSource[] = [
+  'explicit', 'inferred', 'derived', 'bayesian',
+] as const;
+
+/** Injection priority / tier (§1.6, §6.3) */
+export type InjectionPriority = 'ALWAYS_LOADED' | 'SEARCH_AVAILABLE' | 'ARCHIVE';
+
+export const INJECTION_PRIORITIES: readonly InjectionPriority[] = [
+  'ALWAYS_LOADED', 'SEARCH_AVAILABLE', 'ARCHIVE',
+] as const;
+
+/** Injection type for injection_log (§3.11, Appendix A — 8 values, HM-01-009) */
+export type InjectionType =
+  | 'initial'
+  | 'search_result'
+  | 'explicit_get'
+  | 'refresh'
+  | 'activation'
+  | 'mode3_retrieval'
+  | 'critical_monitor'
+  | 'reintroduction';
+
+export const INJECTION_TYPES: readonly InjectionType[] = [
+  'initial', 'search_result', 'explicit_get', 'refresh',
+  'activation', 'mode3_retrieval', 'critical_monitor', 'reintroduction',
+] as const;
+
+/** AUDN audit action (§4.3, Appendix A) */
+export type AUDNAction = 'ADD' | 'UPDATE' | 'DELETE' | 'NO_OP' | 'REINFORCE' | 'MERGE' | 'SUPERSEDE' | 'CREATE';
+
+/** Processing tier for write_audit_log */
+export type ProcessingTier = 'rule_based' | 'llm_assisted' | 'background_synthesis';
+
+/** Edge type for state_edges (§3.7, Appendix A) */
+export type EdgeType =
+  | 'semantic' | 'causal' | 'temporal' | 'entity'
+  | 'references' | 'depends_on' | 'contradicts' | 'supports';
+
+/** State history action */
+export type HistoryAction = 'WRITE' | 'RETRIEVE';
+
+/** Lineage contribution type */
+export type ContributionType = 'primary' | 'supporting' | 'context' | 'migration_source';
+
+/** Retrieval mode for retrieval_feedback (§3.19, §5.1) */
+export type RetrievalMode = 'search' | 'context' | 'activation' | 'direct_get';
+
+export const RETRIEVAL_MODES: readonly RetrievalMode[] = [
+  'search', 'context', 'activation', 'direct_get',
+] as const;
+
+/** Delegation output mode (§3.18) */
+export type OutputMode = 'unknown' | 'a2a' | 'relay_file' | 'direct_edit' | 'direct_tool' | 'none';
+
+/** Delegation outcome status (§3.18) */
+export type OutcomeStatus = 'completed' | 'partial' | 'aborted' | 'rejected' | 'superseded' | 'not_delegated';
+
+/** Validation finding type (§3.20) */
+export type FindingType =
+  | 'factual_error' | 'citation_error' | 'logic_gap'
+  | 'consistency_bug' | 'prompt_misalignment'
+  | 'tool_failure' | 'process_failure' | 'schema_gap' | 'other';
+
+/** Validation severity (§3.20) */
+export type FindingSeverity = 'critical' | 'high' | 'medium' | 'low';
+
+/** Validation disposition (§3.20) */
+export type FindingDisposition = 'open' | 'corrected' | 'accepted' | 'deferred' | 'rejected';
+
+/** Agent role for session_agents (§3.17) */
+export type AgentRole = 'principal' | 'principal-partner' | 'associate' | 'assistant' | 'state-manager' | 'acf-explorer';
+
+/** Quality rating for session_agents (§3.17) */
+export type QualityRating = 'exceptional' | 'excellent' | 'high' | 'good-high' | 'good' | 'medium-high' | 'medium' | 'low';
+
+/** Registry entry type for federation (§3.10) */
+export type RegistryEntryType = 'TODO' | 'OBSERVATION' | 'IDEA';
+
+/** Registry entry status */
+export type RegistryStatus = 'OPEN' | 'IN_PROGRESS' | 'DONE' | 'DEFERRED';
+
+/** Registry priority */
+export type RegistryPriority = 'LOW' | 'NORMAL' | 'HIGH' | 'CRITICAL';
+
+/** Activation mode (§6.11.6) */
+export type ActivationMode = 'trigger' | 'semantic' | 'hybrid' | 'disabled';
+
+/** ICM transformation type for injection_log */
+export type ICMTransformation = 'distilled' | 'compressed' | 'pruned';
+
+// ─── Core Data Interfaces ─────────────────────────────────────
+
+/** A state entry as stored in the database (§3.2) */
+export interface StateEntry {
+  id: number;
+  entry_id: string;
+  type: EntryType;
+  section: string | null;
+  title: string | null;
+  content: string;
+  compact_summary: string | null;
+  estimated_tokens: number | null;
+  valid_at: string | null;
+  invalid_at: string | null;
+  expired_at: string | null;
+  created_at: string;
+  modified_at: string;
+  source_session_id: string | null;
+  authoring_session_id: string | null;
+  actor_type: ActorType;
+  actor_id: string | null;
+  subject_type: SubjectType | null;
+  subject_id: string | null;
+  epistemic_status: EpistemicStatus;
+  foundational: 0 | 1;
+  confidence: number;
+  confidence_source: ConfidenceSource;
+  merge_generation: number;
+  injection_priority: InjectionPriority;
+  version: number;
+  supersedes_id: number | null;
+  supersession_reason: string | null;
+  times_derived: number;
+  storage_strength: number;
+  retrieval_strength: number;
+  last_accessed_at: string | null;
+  access_count: number;
+  avg_access_spacing_days: number | null;
+  access_utility_sum: number;
+  last_useful_accessed_at: string | null;
+  avg_useful_spacing_days: number | null;
+  negative_feedback_count: number;
+  created_session_index: number | null;
+  last_useful_accessed_session_index: number | null;
+  avg_session_gap: number | null;
+  preserve_until: string | null;
+  tags: string | null;      // JSON array stored as TEXT
+  triggers: string | null;  // JSON array stored as TEXT
+  content_hash: string | null;
+  metadata: string | null;  // JSON stored as TEXT
+}
+
+// ─── Embedding Provider Interface (§4.5, HM-01-007) ──────────
+
+/**
+ * Pluggable embedding interface separating document from query embedding.
+ * Implementations MUST prepend task prefixes (e.g., search_document:/search_query:).
+ * All methods are async — model inference returns Promise (HM-01-007).
+ */
+export interface EmbeddingProvider {
+  /** Embed document text for indexing (prefix: search_document:) */
+  embedDocument(text: string): Promise<Float32Array | null>;
+  /** Embed query text for retrieval (prefix: search_query:) */
+  embedQuery(text: string): Promise<Float32Array | null>;
+  /** Output vector dimensions (768 for nomic-embed-text-v1.5) */
+  readonly dimensions: number;
+  /** Model identifier for project_meta */
+  readonly modelId: string;
+}
+
+// ─── Scoring Interfaces (§6.2, §7.4) ─────────────────────────
+
+/** Input parameters for computing base_score (§6.2) */
+export interface ScoringInput {
+  blended_retrieval_strength: number;
+  norm_storage_strength: number;
+  norm_access_frequency: number;
+  norm_times_derived: number;
+  content_gate: number;
+  effective_confidence: number;
+  status_multiplier: number;
+  phase_boost: number;
+}
+
+/** Parameters for raw_base_score computation */
+export interface BaseScoreParams {
+  retrieval_strength_weight: number;  // 0.40
+  storage_strength_weight: number;    // 0.20
+  access_frequency_weight: number;    // 0.25
+  times_derived_weight: number;       // 0.15
+}
+
+/** CTE parameters for scoring SQL (§6.2) */
+export interface CTEParams {
+  current_session_index: number;
+  current_phase: string | null;
+  w_session: number;
+  w_calendar: number;
+  stability_base: number;
+  stability_min: number;
+  stability_max: number;
+  spacing_bonus_factor: number;
+  spacing_normalization: number;
+  spacing_clamp: number;
+  rs_floor: number;
+  halo_blend_beta: number;
+  halo_blend_beta_dampened: number;
+  halo_dampening_threshold: number;
+}
+
+// ─── Session Interfaces (§3.16) ──────────────────────────────
+
+/** In-memory session context (§3.16 — per-session Map, HM-07-003) */
+export interface SessionContext {
+  session_id: string;
+  project_path: string;
+  session_index: number;
+  session_injected: boolean;
+  /** Agent identity name (e.g., 'state-manager', 'Principal-Opus') for actor_id attribution */
+  agent_name?: string;
+  /** Running counters flushed periodically */
+  entries_created: number;
+  entries_modified: number;
+  entries_accessed: number;
+  queries_executed: number;
+  entries_loaded: number;
+  context_peak_pct: number | null;
+  last_activity_at: string;
+  /** Sliding window of recent user message terms for activation (HM-06-002) */
+  recent_term_windows: Map<number, string[]>;
+  /** Last critical entry check timestamp */
+  last_critical_check_at: string | null;
+  /** Running count of messages.transform calls for this session (turn number) */
+  message_count: number;
+  /** Per-session activity flush counter (FIX-V9) */
+  activityFlushCount?: number;
+}
+
+/** Session node in the session tree (§2.7) */
+export interface SessionNode {
+  sessionId: string;
+  parentSessionId: string | null;
+  agentName: string;
+  model: string;
+  children: string[];
+}
+
+// ─── Injection Interfaces (§6.1, §6.4, §6.5) ────────────────
+
+/** Injection tier entry in get_context response */
+export interface InjectionEntry {
+  entry_id: string;
+  type: EntryType;
+  section: string | null;
+  title: string | null;
+  content: string;
+  confidence: number;
+  staleness_days?: number;
+  relevance_score?: number;
+  injection_reason?: string;
+  /** FIX-V2: Hash of canonical entry content (before reintroduction transforms) for injection_log */
+  canonical_hash?: string;
+  /** FIX-V3: 'initial' for first injection, 'reintroduction' for REFERENCE/DELTA re-injections */
+  injection_type?: 'initial' | 'reintroduction';
+}
+
+/** Result of the injection pipeline (§6.5) */
+export interface InjectionState {
+  tier_1_content: InjectionEntry[];
+  tier_2_content: InjectionEntry[];
+  delta_summary: DeltaSummary | null;
+  notifications: CrossProjectNotification[];
+  available_state_index: AvailableStateEntry[];
+  top_tags: string;
+  metadata: InjectionMetadata;
+}
+
+export interface DeltaSummary {
+  since: string;
+  new_entries: number;
+  updated_entries: number;
+  superseded_entries: number;
+  details: DeltaDetail[];
+}
+
+export interface DeltaDetail {
+  entry_id: string;
+  change_type: 'NEW' | 'UPDATED' | 'SUPERSEDED';
+  type: EntryType;
+  title: string | null;
+  fields_changed?: string[];
+  superseded_by?: string;
+}
+
+export interface CrossProjectNotification {
+  from_project: string;
+  type: 'info' | 'action_required' | 'fyi';
+  content: string;
+  created_at: string;
+}
+
+export interface AvailableStateEntry {
+  entry_id: string;
+  section: string | null;
+  title: string | null;
+  preview: string;
+  estimated_tokens: number | null;
+  staleness_days: number;
+  relevance_score: number;
+}
+
+export interface InjectionMetadata {
+  project_id: string;
+  project_name: string;
+  tokens_used: number;
+  tokens_remaining: number;
+  tier_1_entries: number;
+  tier_2_entries: number;
+  entries_available: number;
+  session_boundary: string | null;
+  cold_start: boolean;
+  scoring_mode: 'query_aware' | 'base';
+}
+
+// ─── Tool Input/Output Interfaces (§4.1, §5.1) ──────────────
+
+/** sams_get_context input (§5.1) */
+export interface GetContextInput {
+  project_id?: string;
+  max_tokens?: number;
+  user_prompt?: string;
+  session_id?: string;
+  include_archived?: boolean;
+}
+
+/** sams_get_context output (§5.1) */
+export type GetContextOutput = InjectionState;
+
+/** sams_search input (§5.1) */
+export interface SearchInput {
+  query: string;
+  type?: EntryType;
+  section?: string;
+  subject_type?: SubjectType;
+  subject_id?: string;
+  epistemic_status?: EpistemicStatus[];
+  include_archived?: boolean;
+  since?: string;
+  max_results?: number;
+  cross_project?: boolean;
+  project_group?: string;
+  include_scoring?: boolean;
+}
+
+/** Individual search result */
+export interface SearchResult {
+  entry_id: string;
+  type: EntryType;
+  section: string | null;
+  title: string | null;
+  content: string;
+  score: number;
+  highlight: string;
+  project_id: string;
+  confidence: number;
+  staleness_days: number;
+  scoring_breakdown?: ScoringBreakdown;
+}
+
+export interface ScoringBreakdown {
+  fts_contribution: number;
+  vector_contribution: number;
+  importance_score_contribution: number;
+  confidence_multiplier: number;
+  status_multiplier: number;
+  subject_halo_contribution: number;
+  type_boost: number;
+  phase_boost: number;
+  negative_feedback_count: number;
+  content_gate: number | null;
+  project_multiplier: number;
+  final_score: number;
+}
+
+/** sams_search output */
+export interface SearchOutput {
+  results: SearchResult[];
+  total_matches: number;
+  query_expanded: string;
+}
+
+/** sams_write input (§4.1) */
+export interface WriteInput {
+  type: EntryType;
+  content: string;
+  title?: string;
+  section?: string;
+  tags?: string[];
+  triggers?: string[];
+  confidence?: number;
+  confidence_source?: ConfidenceSource;
+  injection_priority?: InjectionPriority;
+  subject_type?: SubjectType;
+  subject_id?: string;
+  epistemic_status?: EpistemicStatus;
+  valid_at?: string;
+  preserve_until?: string;
+  foundational?: boolean;
+  skip_audn?: boolean;
+  on_behalf_of_session_id?: string;
+  on_behalf_of_actor_type?: ACFRole;
+  on_behalf_of_actor_id?: string;
+}
+
+/** sams_write output (§4.1) */
+export interface WriteOutput {
+  entry_id: string;
+  action: 'CREATE' | 'REINFORCE' | 'MERGE_SUGGESTED';
+  similar_entry: SimilarEntry | null;
+}
+
+export interface SimilarEntry {
+  entry_id: string;
+  title: string | null;
+  similarity: number;
+  version: number;
+}
+
+/** sams_update input (§4.1) */
+export interface UpdateInput {
+  entry_id: string;
+  version: number;
+  content?: string;
+  title?: string;
+  section?: string;
+  tags?: string[];
+  triggers?: string[];
+  subject_type?: SubjectType;
+  subject_id?: string;
+  epistemic_status?: EpistemicStatus;
+  confidence?: number;
+  confidence_source?: ConfidenceSource;
+  foundational?: boolean;
+  injection_priority?: InjectionPriority;
+  preserve_until?: string;
+  reason?: string;
+  on_behalf_of_session_id?: string;
+  on_behalf_of_actor_type?: ACFRole;
+  on_behalf_of_actor_id?: string;
+}
+
+/** sams_update output (§4.1) */
+export interface UpdateOutput {
+  entry_id: string;
+  version: number;
+  fields_changed: string[];
+  history_id: number;
+}
+
+/** sams_supersede input (§4.1) */
+export interface SupersedeInput {
+  entry_id: string;
+  new_content: string;
+  reason: string;
+  title?: string;
+  section?: string;
+  confidence?: number;
+  confidence_source?: ConfidenceSource;
+  epistemic_status?: EpistemicStatus;
+  subject_type?: SubjectType;
+  subject_id?: string;
+  on_behalf_of_session_id?: string;
+  on_behalf_of_actor_type?: ACFRole;
+  on_behalf_of_actor_id?: string;
+}
+
+/** sams_supersede output (§4.1) */
+export interface SupersedeOutput {
+  new_entry_id: string;
+  old_entry_id: string;
+  old_entry_invalidated_at: string;
+}
+
+/** sams_merge input (§4.1) */
+export interface MergeInput {
+  content: string;
+  source_entry_ids: string[];
+  session_id?: string;
+  title?: string;
+  type?: EntryType;
+  section?: string;
+  subject_type?: SubjectType;
+  subject_id?: string;
+  epistemic_status?: EpistemicStatus;
+  on_behalf_of_session_id?: string;
+  on_behalf_of_actor_type?: ACFRole;
+  on_behalf_of_actor_id?: string;
+}
+
+/** sams_merge output (§4.1) */
+export interface MergeOutput {
+  new_entry_id: string;
+  source_entries_invalidated: string[];
+  merge_generation: number;
+  lineage_ids: number[];
+  warning?: { type: string; details: string; low_pairs?: { entry_a: string; entry_b: string; similarity: number }[] };
+}
+
+/** sams_get_state input (§5.1) */
+export interface GetStateInput {
+  entry_ids: string[];
+  include_history?: boolean;
+  include_lineage?: boolean;
+  include_related?: boolean;
+}
+
+/** sams_query input (§5.1) */
+export interface QueryInput {
+  type?: EntryType;
+  section?: string;
+  since?: string;
+  actor_type?: ActorType;
+  actor_id?: string;
+  subject_type?: SubjectType;
+  subject_id?: string;
+  epistemic_status?: EpistemicStatus;
+  confidence_min?: number;
+  include_archived?: boolean;
+  max_results?: number;
+}
+
+/** sams_delta input (§5.1) */
+export interface DeltaInput {
+  since: string;
+  type?: EntryType;
+  section?: string;
+}
+
+/** sams_sql input (§5.1) */
+export interface SqlInput {
+  query: string;
+  params?: (string | number | boolean | null)[];
+  mode?: 'read' | 'write';
+  write_tables?: string[];
+  reason?: string;
+}
+
+/** sams_rate_retrieval input (§5.1) */
+export interface RateRetrievalInput {
+  entry_id: string;
+  useful_score: number;
+  retrieval_mode: RetrievalMode;
+  reason?: string;
+  on_behalf_of_session_id?: string;
+  on_behalf_of_actor_type?: ACFRole;
+  on_behalf_of_actor_id?: string;
+}
+
+/** sams_rate_retrieval output (§5.1) */
+export interface RateRetrievalOutput {
+  entry_id: string;
+  useful_score: number;
+  rating_zone: string;
+  storage_strength_before: number;
+  storage_strength_after: number;
+  access_utility_sum_before: number;
+  access_utility_sum_after: number;
+  reason_logged: boolean;
+}
+
+// ─── Activation Interfaces (§6.11) ──────────────────────────
+
+/** Result of activation check */
+export interface ActivationResult {
+  activated: boolean;
+  entries: ActivationCandidate[];
+  notification_text: string | null;
+  tokens_used: number;
+}
+
+export interface ActivationCandidate {
+  entry_id: string;
+  title: string | null;
+  type?: string;
+  content?: string;
+  compact_summary?: string | null;
+  /** Entry's epistemic confidence (from state_entries.confidence) */
+  confidence: number;
+  activation_score: number;
+  effective_activation: number;
+  match_sources: ('trigger' | 'keyword' | 'semantic' | 'subject')[];
+}
+
+// ─── Maintenance Interfaces (§7.6) ──────────────────────────
+
+/** Maintenance result */
+export interface MaintenanceResult {
+  tasks_run: string[];
+  tasks_skipped: string[];
+  duration_ms: number;
+  budget_exceeded: boolean;
+}
+
+// ─── Federation Interfaces (§3.10, §8) ──────────────────────
+
+/** Project registration in federation DB */
+export interface ProjectRegistration {
+  id: string;
+  name: string;
+  path: string;
+  db_relative: string;
+  git_remote: string | null;
+  schema_version: number;
+  entry_count: number;
+  last_accessed: string | null;
+  active: boolean;
+}
+
+// ─── Schema Status ──────────────────────────────────────────
+
+/** Result of schema verification */
+export interface SchemaStatus {
+  tables_present: string[];
+  tables_missing: string[];
+  fts_tables_present: string[];
+  vec_tables_present: string[];
+  triggers_present: string[];
+  views_present: string[];
+  indexes_present: string[];
+  is_complete: boolean;
+}
+
+/** Result of migration */
+export interface MigrationResult {
+  applied: number[];
+  current_version: number;
+  success: boolean;
+  error?: string;
+}

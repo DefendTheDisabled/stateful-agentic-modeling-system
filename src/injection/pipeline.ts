@@ -1,0 +1,732 @@
+/**
+ * Module 5 — Injection Pipeline (§6.5)
+ * 14-step session-start pipeline: session boundary → Tier 1 → scoring → budget fill → formatting
+ *
+ * ⚠ Injection path uses base_score, NOT RRF (HM-03-001)
+ * ⚠ Content gate applied in application code, not SQL (HM-03-003)
+ * ⚠ Partitioned budget: 40% reserved for current_phase (HM-05-001)
+ * ⚠ MMR runs per-partition NOT globally (HM-05-002)
+ * ⚠ Deterministic tie-breaking on ALL surfaces (HM-03-012)
+ * ⚠ Cold start returns JSON with metadata.cold_start = true (HM-09-001)
+ * ⚠ Three-contract separation: tool returns JSON, no XML wrapping (HM-04-001)
+ */
+
+import type { Database } from 'bun:sqlite';
+import type {
+  GetContextInput,
+  GetContextOutput,
+  InjectionEntry,
+  InjectionState,
+  InjectionMetadata,
+  DeltaSummary,
+  DeltaDetail,
+  CrossProjectNotification,
+  AvailableStateEntry,
+  EmbeddingProvider,
+  SessionContext,
+  EntryType,
+} from '../types.js';
+import {
+  DEFAULT_MAX_INJECTION_TOKENS,
+  TIER_1_BUDGET_RATIO,
+  TIER_1_BUDGET_CAP,
+  INDEX_TOKEN_BUDGET,
+} from '../constants.js';
+import { buildInjectionCTE } from '../scoring/cte.js';
+import { computeContentGate } from '../scoring/relevance.js';
+import { cosineSimilarity } from '../utils/math.js';
+import { fillTier2Budget, type BudgetCandidate } from './budget.js';
+import { checkReintroduction } from './reintroduction.js';
+import { computeContentHash } from './anti-feedback.js';
+
+// ─── Row Types from SQL Queries ────────────────────────────────
+
+interface ScoredRow {
+  entry_id: string;
+  type: string;
+  section: string | null;
+  title: string | null;
+  estimated_tokens: number | null;
+  confidence: number;
+  epistemic_status: string;
+  foundational: number;
+  tags: string | null;
+  modified_at: string;
+  subject_type: string | null;
+  subject_id: string | null;
+  current_retrieval_strength: number;
+  storage_strength: number;
+  access_utility_sum: number;
+  times_derived: number;
+  stability: number;
+  max_subject_rs: number;
+  subject_entry_count: number;
+  raw_base_score: number;
+  base_score: number;
+  // Added by wrapper query:
+  content: string;
+  effective_tokens: number;
+  id: number; // rowid from state_entries
+}
+
+interface Tier1Row {
+  id: number;
+  entry_id: string;
+  type: string;
+  section: string | null;
+  title: string | null;
+  content: string;
+  compact_summary: string | null;
+  confidence: number;
+  estimated_tokens: number | null;
+  foundational: number;
+  epistemic_status: string;
+  modified_at: string;
+  tags: string | null;
+  subject_type: string | null;
+  subject_id: string | null;
+}
+
+interface ProjectMetaRow {
+  key: string;
+  value: string;
+}
+
+interface SessionRow {
+  ended_at: string | null;
+  last_activity_at: string | null;
+}
+
+interface NotificationRow {
+  from_project_id: string;
+  notification_type: string;
+  content: string;
+  created_at: string;
+}
+
+// ─── Main Pipeline ─────────────────────────────────────────────
+
+/**
+ * Execute the 14-step session-start injection pipeline (§6.5).
+ *
+ * This is Contract A (public tool) — returns structured JSON.
+ * No markdown wrapping, no <sams:state> markers.
+ *
+ * @param db Database connection (governed write or read)
+ * @param params sams_get_context input parameters
+ * @param embeddingProvider Optional embedding provider for content_gate and MMR
+ * @param sessionContext Optional in-memory session context
+ */
+export async function getContext(
+  db: Database,
+  params: GetContextInput,
+  embeddingProvider?: EmbeddingProvider,
+  sessionContext?: SessionContext,
+): Promise<GetContextOutput> {
+  const maxTokens = params.max_tokens ?? DEFAULT_MAX_INJECTION_TOKENS;
+
+  // ─── Step 1: IDENTIFY PROJECT ─────────────────────────────
+  const projectId = params.project_id ??
+    sessionContext?.project_path ??
+    resolveProjectId(db);
+  const projectName = getProjectMeta(db, 'project_name') ?? projectId;
+
+  // ─── Step 2: DETERMINE SESSION BOUNDARY ───────────────────
+  const sessionBoundary = params.session_id
+    ? resolveSessionBoundary(db, params.session_id)
+    : null;
+
+  // ─── Step 3: CHECK NOTIFICATIONS ──────────────────────────
+  // Federation notifications — skipped if no federation db connection
+  const notifications: CrossProjectNotification[] = [];
+
+  // ─── Step 4: LOAD TIER 1 ─────────────────────────────────
+  const tier1Rows = loadTier1(db);
+
+  // ─── Step 5: APPLY TIER 1 BUDGET ──────────────────────────
+  const tier1Budget = Math.min(maxTokens * TIER_1_BUDGET_RATIO, TIER_1_BUDGET_CAP);
+  const { entries: tier1Entries, tokensUsed: tier1Tokens } = applyTier1Budget(tier1Rows, tier1Budget);
+
+  // ─── Step 6: COMPUTE TIER 2 BUDGET ────────────────────────
+  const remainingTokens = maxTokens - tier1Tokens;
+
+  // Get current session index and phase for scoring
+  const currentSessionIndex = sessionContext?.session_index ??
+    parseInt(getProjectMeta(db, 'session_counter') ?? '1', 10);
+  const currentPhase = getProjectMeta(db, 'current_phase') ?? null;
+
+  // ─── Step 7: SCORE TIER 2 ────────────────────────────────
+  const scoredCandidates = await scoreTier2(
+    db, currentSessionIndex, currentPhase,
+    params.user_prompt ?? null, embeddingProvider,
+  );
+
+  // ─── Steps 8-9: FILL TIER 2 TO BUDGET ────────────────────
+  const budgetResult = fillTier2Budget(
+    scoredCandidates,
+    remainingTokens,
+    currentPhase,
+  );
+
+  // Apply reintroduction checks to selected entries
+  const tier2Entries = applyReintroduction(
+    db, budgetResult.selected, params.session_id ?? null,
+  );
+
+  const tier2Tokens = budgetResult.tokens_used;
+
+  // ─── Step 10: COMPUTE DELTA ───────────────────────────────
+  const deltaSummary = sessionBoundary
+    ? computeDelta(db, sessionBoundary)
+    : null;
+
+  // ─── Step 11: BUILD AVAILABLE-STATE INDEX ─────────────────
+  const selectedIds = new Set([
+    ...tier1Entries.map(e => e.entry_id),
+    ...tier2Entries.map(e => e.entry_id),
+  ]);
+  const availableIndex = buildAvailableStateIndex(
+    scoredCandidates, selectedIds, INDEX_TOKEN_BUDGET,
+  );
+
+  // ─── Step 12: LOG INJECTION ───────────────────────────────
+  if (params.session_id) {
+    logInjections(db, tier1Entries, tier2Entries, params.session_id);
+  }
+
+  // ─── Steps 13-14: BUILD AND RETURN ────────────────────────
+  // Top tags computation
+  const topTags = computeTopTags(scoredCandidates);
+
+  const metadata: InjectionMetadata = {
+    project_id: projectId,
+    project_name: projectName,
+    tokens_used: tier1Tokens + tier2Tokens,
+    tokens_remaining: maxTokens - tier1Tokens - tier2Tokens,
+    tier_1_entries: tier1Entries.length,
+    tier_2_entries: tier2Entries.length,
+    entries_available: scoredCandidates.length - budgetResult.selected.length,
+    session_boundary: sessionBoundary,
+    cold_start: tier1Entries.length === 0 && scoredCandidates.length === 0,
+    scoring_mode: params.user_prompt ? 'query_aware' : 'base',
+  };
+
+  const result: InjectionState = {
+    tier_1_content: tier1Entries,
+    tier_2_content: tier2Entries,
+    delta_summary: deltaSummary,
+    notifications,
+    available_state_index: availableIndex,
+    top_tags: topTags,
+    metadata,
+  };
+
+  return result;
+}
+
+// ─── Step Implementations ──────────────────────────────────────
+
+/** Resolve project ID from project_meta (Step 1) */
+function resolveProjectId(db: Database): string {
+  return getProjectMeta(db, 'project_id') ?? 'unknown';
+}
+
+/** Get a project_meta value */
+function getProjectMeta(db: Database, key: string): string | null {
+  const row = db.query<ProjectMetaRow, [string]>(
+    'SELECT value FROM project_meta WHERE key = ?'
+  ).get(key);
+  return row?.value ?? null;
+}
+
+/**
+ * Resolve session boundary for delta computation (Step 2, §6.5).
+ *
+ * Canonical resolve_session_boundary(current_session_id):
+ * 1. Check ended_at for this session
+ * 2. If non-null: return ended_at
+ * 3. Check last_activity_at for this session
+ * 4. If non-null: return last_activity_at
+ * 5. Fallback: MAX(last_activity_at) from all sessions
+ */
+export function resolveSessionBoundary(db: Database, sessionId: string): string | null {
+  // Session-scoped path (mandatory for normal injection)
+  const session = db.query<SessionRow, [string]>(`
+    SELECT ended_at, last_activity_at FROM sessions WHERE id = ?
+  `).get(sessionId);
+
+  if (session) {
+    if (session.ended_at) return session.ended_at;
+    if (session.last_activity_at) return session.last_activity_at;
+  }
+
+  // Global fallback (maintenance/session-less context only)
+  const fallback = db.query<{ max_activity: string | null }, []>(`
+    SELECT MAX(last_activity_at) as max_activity FROM sessions
+  `).get();
+
+  return fallback?.max_activity ?? null;
+}
+
+/** Load all Tier 1 (ALWAYS_LOADED) entries (Step 4) */
+function loadTier1(db: Database): Tier1Row[] {
+  return db.query<Tier1Row, []>(`
+    SELECT id, entry_id, type, section, title, content, compact_summary,
+           confidence, estimated_tokens, foundational, epistemic_status,
+           modified_at, tags, subject_type, subject_id
+    FROM state_entries
+    WHERE injection_priority = 'ALWAYS_LOADED'
+      AND invalid_at IS NULL
+    ORDER BY
+      CASE type
+        WHEN 'project_state' THEN 1
+        WHEN 'constraint' THEN 2
+        WHEN 'working_model' THEN 3
+        ELSE 4
+      END,
+      modified_at DESC, entry_id ASC
+  `).all();
+}
+
+/**
+ * Apply Tier 1 budget cap (Step 5, §6.4).
+ * Uses section priority ordering. Falls back to compact_summary if over budget.
+ */
+function applyTier1Budget(
+  rows: Tier1Row[],
+  budget: number,
+): { entries: InjectionEntry[]; tokensUsed: number } {
+  const entries: InjectionEntry[] = [];
+  let tokensUsed = 0;
+
+  for (const row of rows) {
+    const tokens = row.estimated_tokens ?? Math.ceil(row.content.length / 4);
+
+    if (tokensUsed + tokens <= budget) {
+      // Fits within budget — use full content
+      entries.push(rowToInjectionEntry(row, row.content, tokens));
+      tokensUsed += tokens;
+    } else if (row.compact_summary) {
+      // Over budget — use compact_summary
+      const summaryTokens = Math.ceil(row.compact_summary.length / 4);
+      if (tokensUsed + summaryTokens <= budget) {
+        entries.push(rowToInjectionEntry(row, row.compact_summary, summaryTokens));
+        tokensUsed += summaryTokens;
+      }
+      // If even compact_summary doesn't fit, skip this entry
+    }
+    // No compact_summary and over budget: skip
+  }
+
+  return { entries, tokensUsed };
+}
+
+function rowToInjectionEntry(row: Tier1Row, content: string, tokens: number): InjectionEntry {
+  const now = new Date();
+  const modDate = new Date(row.modified_at);
+  const stalenessDays = Math.floor((now.getTime() - modDate.getTime()) / (1000 * 60 * 60 * 24));
+
+  return {
+    entry_id: row.entry_id,
+    type: row.type as EntryType,
+    section: row.section,
+    title: row.title,
+    content,
+    confidence: row.confidence,
+    staleness_days: stalenessDays,
+    // FIX-V2: Tier 1 content is always full/compact — hash the actual content for injection_log
+    canonical_hash: computeContentHash(content),
+    // FIX-V3: Tier 1 entries are always initial injections
+    injection_type: 'initial' as const,
+  };
+}
+
+/**
+ * Score Tier 2 candidates (Step 7).
+ *
+ * Runs the injection CTE, applies content_gate in application code,
+ * and returns BudgetCandidate objects ready for budget fill.
+ */
+async function scoreTier2(
+  db: Database,
+  currentSessionIndex: number,
+  currentPhase: string | null,
+  userPrompt: string | null,
+  embeddingProvider?: EmbeddingProvider,
+): Promise<BudgetCandidate[]> {
+  // Build and execute the injection CTE
+  const cteParams = {
+    current_session_index: currentSessionIndex,
+    current_phase: currentPhase,
+    w_session: 1.0,
+    w_calendar: 0.3,
+    stability_base: 8.0,
+    stability_min: 3.0,
+    stability_max: 100.0,
+    spacing_bonus_factor: 0.5,
+    spacing_normalization: 3.0,
+    spacing_clamp: 10.0,
+    rs_floor: 0.05,
+    halo_blend_beta: 0.30,
+    halo_blend_beta_dampened: 0.15,
+    halo_dampening_threshold: 7,
+  };
+
+  const baseSql = buildInjectionCTE(cteParams);
+
+  // Wrap the CTE in a subquery to add content and compute estimated_tokens
+  const injectionSql = `
+    SELECT ij.*,
+      se.content,
+      se.id,
+      COALESCE(ij.estimated_tokens,
+        CAST(CEIL(CAST(LENGTH(se.content) AS REAL) / 4.0) AS INTEGER)) as effective_tokens
+    FROM (${baseSql}) ij
+    JOIN state_entries se ON ij.entry_id = se.entry_id
+    WHERE ij.epistemic_status NOT IN ('eliminated', 'superseded')
+    ORDER BY ij.base_score DESC, ij.modified_at DESC, ij.entry_id ASC
+  `;
+
+  const rows = db.query<ScoredRow, { $current_session_index: number; $current_phase: string | null }>(
+    injectionSql
+  ).all({
+    $current_session_index: currentSessionIndex,
+    $current_phase: currentPhase,
+  });
+
+  // Compute content_gate if user_prompt is provided
+  let promptEmbedding: Float32Array | null = null;
+  if (userPrompt && embeddingProvider) {
+    promptEmbedding = await embeddingProvider.embedQuery(userPrompt);
+  }
+
+  // Read stored embeddings from vec_state_entries for content_gate and MMR
+  // ⚠ FIX-H2: Read stored embeddings instead of re-embedding every entry (N × 50-2000ms)
+  // vec0 virtual tables: use individual rowid lookups (safe pattern from audn.ts/archival.ts)
+  const entryEmbeddings = new Map<string, Float32Array>();
+  if (rows.length > 0) {
+    for (const row of rows) {
+      try {
+        const embRow = db.query<{ content_embedding: any }, [number]>(
+          `SELECT content_embedding FROM vec_state_entries WHERE rowid = ?`
+        ).get(row.id);
+
+        if (embRow?.content_embedding) {
+          const emb = embRow.content_embedding instanceof Uint8Array
+            ? new Float32Array(embRow.content_embedding.buffer)
+            : embRow.content_embedding instanceof Float32Array
+              ? embRow.content_embedding
+              : null;
+          if (emb) {
+            entryEmbeddings.set(row.entry_id, emb);
+          }
+        }
+      } catch {
+        // vec_state_entries may not exist or entry has no embedding — skip
+      }
+    }
+  }
+
+  // Build BudgetCandidate objects with content_gate applied
+  const candidates: BudgetCandidate[] = rows.map(row => {
+    let contentGate = 1.0; // Default: bypass when no prompt
+
+    if (promptEmbedding) {
+      const entryEmb = entryEmbeddings.get(row.entry_id);
+      if (entryEmb) {
+        const cosSim = cosineSimilarity(entryEmb, promptEmbedding);
+        contentGate = computeContentGate(cosSim, row.foundational === 1);
+      } else {
+        // Entry lacks embedding — use floor value
+        contentGate = row.foundational === 1 ? 0.40 : 0.10;
+      }
+    }
+
+    // relevance_score = base_score × content_gate
+    // Note: base_score from CTE already includes eff_conf × status × phase
+    // but NOT content_gate (applied here in app code)
+    const relevanceScore = row.base_score * contentGate;
+
+    return {
+      entry_id: row.entry_id,
+      type: row.type,
+      section: row.section,
+      title: row.title,
+      content: row.content,
+      estimated_tokens: row.effective_tokens,
+      relevance_score: relevanceScore,
+      tags: row.tags,
+      subject_type: row.subject_type,
+      subject_id: row.subject_id,
+      modified_at: row.modified_at,
+      foundational: row.foundational,
+      confidence: row.confidence,
+      epistemic_status: row.epistemic_status,
+      embedding: entryEmbeddings.get(row.entry_id) ?? null,
+    };
+  });
+
+  // Re-sort by relevance_score after content_gate application
+  candidates.sort((a, b) => {
+    if (a.relevance_score !== b.relevance_score) {
+      return b.relevance_score - a.relevance_score;
+    }
+    if (a.modified_at !== b.modified_at) {
+      return a.modified_at < b.modified_at ? 1 : -1;
+    }
+    return a.entry_id < b.entry_id ? -1 : 1;
+  });
+
+  return candidates;
+}
+
+/**
+ * Apply reintroduction checks to selected Tier 2 entries (Step 10, §6.7).
+ */
+function applyReintroduction(
+  db: Database,
+  selected: BudgetCandidate[],
+  sessionId: string | null,
+): InjectionEntry[] {
+  const entries: InjectionEntry[] = [];
+
+  for (const candidate of selected) {
+    const now = new Date();
+    const modDate = new Date(candidate.modified_at);
+    const stalenessDays = Math.floor((now.getTime() - modDate.getTime()) / (1000 * 60 * 60 * 24));
+
+    // If we have a session, check reintroduction
+    let reintroDecision: 'INJECT_FULL' | 'SKIP' | 'INJECT_REFERENCE' | 'INJECT_DELTA' = 'INJECT_FULL';
+    if (sessionId) {
+      const contentHash = computeContentHash(candidate.content);
+      // Get the rowid for the entry
+      const rowIdResult = db.query<{ id: number }, [string]>(
+        'SELECT id FROM state_entries WHERE entry_id = ?'
+      ).get(candidate.entry_id);
+
+      if (rowIdResult) {
+        const reintro = checkReintroduction(db, rowIdResult.id, sessionId, contentHash);
+        if (reintro.decision === 'SKIP') {
+          continue; // Skip this entry — already in context
+        }
+        reintroDecision = reintro.decision;
+      }
+    }
+
+    // FIX-V2: Compute canonical hash from raw content BEFORE reintroduction transforms
+    const canonicalHash = computeContentHash(candidate.content);
+
+    // FIX-M-REINTRO: Differentiate content based on reintroduction decision
+    let injectedContent: string;
+    let injectionReason: string;
+    // FIX-V3: Track injection_type for injection_log
+    let injectionType: 'initial' | 'reintroduction' = 'initial';
+
+    switch (reintroDecision) {
+      case 'INJECT_REFERENCE':
+        // Brief reference — entry was previously injected, same content, but compacted out
+        injectedContent = `[Previously injected — use sams_get_state ${candidate.entry_id} for current content]${candidate.title ? ` (${candidate.title})` : ''}${candidate.section ? ` [${candidate.section}]` : ''}`;
+        injectionReason = 'reintroduction_reference';
+        injectionType = 'reintroduction';
+        break;
+      case 'INJECT_DELTA':
+        // Content has changed since last injection — flag as update, inject full content
+        injectedContent = `[Updated since last injection]\n${candidate.content}`;
+        injectionReason = 'reintroduction_delta';
+        injectionType = 'reintroduction';
+        break;
+      case 'INJECT_FULL':
+      default:
+        injectedContent = candidate.content;
+        injectionReason = candidate.relevance_score > 0.5 ? 'high_base_score' :
+          candidate.relevance_score > 0.3 ? 'query_match' : 'recent_change';
+        break;
+    }
+
+    entries.push({
+      entry_id: candidate.entry_id,
+      type: candidate.type as EntryType,
+      section: candidate.section,
+      title: candidate.title,
+      content: injectedContent,
+      confidence: candidate.confidence,
+      staleness_days: stalenessDays,
+      relevance_score: candidate.relevance_score,
+      injection_reason: injectionReason,
+      // FIX-V2: canonical hash from raw content for injection_log comparison
+      canonical_hash: canonicalHash,
+      // FIX-V3: track whether this is initial or reintroduction
+      injection_type: injectionType,
+    });
+  }
+
+  return entries;
+}
+
+/**
+ * Compute delta summary — entries changed since last session boundary (Step 10).
+ */
+function computeDelta(db: Database, since: string): DeltaSummary {
+  const details: DeltaDetail[] = [];
+
+  // New entries (created after boundary)
+  const newEntries = db.query<{ entry_id: string; type: string; title: string | null }, [string]>(`
+    SELECT entry_id, type, title
+    FROM state_entries
+    WHERE created_at > ? AND invalid_at IS NULL
+    ORDER BY created_at DESC
+  `).all(since);
+
+  for (const e of newEntries) {
+    details.push({
+      entry_id: e.entry_id,
+      change_type: 'NEW',
+      type: e.type as EntryType,
+      title: e.title,
+    });
+  }
+
+  // Updated entries (modified after boundary, but created before)
+  const updatedEntries = db.query<{ entry_id: string; type: string; title: string | null }, [string, string]>(`
+    SELECT entry_id, type, title
+    FROM state_entries
+    WHERE modified_at > ? AND created_at <= ? AND invalid_at IS NULL
+    ORDER BY modified_at DESC
+  `).all(since, since);
+
+  for (const e of updatedEntries) {
+    details.push({
+      entry_id: e.entry_id,
+      change_type: 'UPDATED',
+      type: e.type as EntryType,
+      title: e.title,
+      fields_changed: ['content'],
+    });
+  }
+
+  // Superseded entries (invalidated after boundary)
+  const supersededEntries = db.query<{
+    entry_id: string; type: string; title: string | null; supersedes_id: number | null
+  }, [string]>(`
+    SELECT entry_id, type, title, supersedes_id
+    FROM state_entries
+    WHERE invalid_at IS NOT NULL AND invalid_at > ?
+    ORDER BY invalid_at DESC
+  `).all(since);
+
+  for (const e of supersededEntries) {
+    details.push({
+      entry_id: e.entry_id,
+      change_type: 'SUPERSEDED',
+      type: e.type as EntryType,
+      title: e.title,
+    });
+  }
+
+  return {
+    since,
+    new_entries: newEntries.length,
+    updated_entries: updatedEntries.length,
+    superseded_entries: supersededEntries.length,
+    details,
+  };
+}
+
+/**
+ * Build the available-state index — unloaded entries for reference (Step 11).
+ */
+function buildAvailableStateIndex(
+  allCandidates: BudgetCandidate[],
+  selectedIds: Set<string>,
+  tokenBudget: number,
+): AvailableStateEntry[] {
+  const index: AvailableStateEntry[] = [];
+  let tokensUsed = 0;
+
+  // Sort candidates by relevance_score DESC
+  const unloaded = allCandidates
+    .filter(c => !selectedIds.has(c.entry_id))
+    .sort((a, b) => b.relevance_score - a.relevance_score);
+
+  for (const candidate of unloaded) {
+    // Estimate index entry tokens (~30 tokens per entry)
+    const entryTokens = 30;
+    if (tokensUsed + entryTokens > tokenBudget) break;
+
+    const now = new Date();
+    const modDate = new Date(candidate.modified_at);
+    const stalenessDays = Math.floor((now.getTime() - modDate.getTime()) / (1000 * 60 * 60 * 24));
+
+    index.push({
+      entry_id: candidate.entry_id,
+      section: candidate.section,
+      title: candidate.title,
+      preview: candidate.content.slice(0, 100),
+      estimated_tokens: candidate.estimated_tokens,
+      staleness_days: stalenessDays,
+      relevance_score: candidate.relevance_score,
+    });
+
+    tokensUsed += entryTokens;
+  }
+
+  return index;
+}
+
+/**
+ * Log injections to injection_log (Step 12, §6.5).
+ */
+function logInjections(
+  db: Database,
+  tier1: InjectionEntry[],
+  tier2: InjectionEntry[],
+  sessionId: string,
+): void {
+  const stmt = db.prepare(`
+    INSERT INTO injection_log (
+      session_id, state_entry_id, injection_type,
+      injected_at, content_hash, still_in_context
+    ) VALUES (?, ?, ?, datetime('now'), ?, 1)
+  `);
+
+  const getRowId = db.prepare<{ id: number }, [string]>(
+    'SELECT id FROM state_entries WHERE entry_id = ?'
+  );
+
+  for (const entry of [...tier1, ...tier2]) {
+    const rowIdResult = getRowId.get(entry.entry_id);
+    if (rowIdResult) {
+      // FIX-V2: Use canonical_hash (hash of raw content) instead of hashing potentially-wrapped content
+      const contentHash = entry.canonical_hash ?? computeContentHash(entry.content);
+      // FIX-V3: Use entry's injection_type instead of hardcoded 'initial'
+      const injectionType = entry.injection_type ?? 'initial';
+      stmt.run(sessionId, rowIdResult.id, injectionType, contentHash);
+    }
+  }
+}
+
+/**
+ * Compute top tags across all scored candidates.
+ */
+function computeTopTags(candidates: BudgetCandidate[]): string {
+  const tagCounts = new Map<string, number>();
+
+  for (const c of candidates) {
+    if (!c.tags) continue;
+    try {
+      const tags: string[] = JSON.parse(c.tags);
+      for (const tag of tags) {
+        tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
+      }
+    } catch {
+      // skip invalid JSON
+    }
+  }
+
+  // Sort by count DESC, take top 20 (SPEC says 15-20)
+  const sorted = [...tagCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 20);
+
+  return sorted.map(([tag, count]) => `${tag}(${count})`).join(' ');
+}

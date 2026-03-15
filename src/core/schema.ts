@@ -1,0 +1,651 @@
+/**
+ * SAMS Schema DDL — VERBATIM from Appendix A of SPEC-SAMS v0.21.1
+ * 
+ * ⚠ DDL from Appendix A is AUTHORITATIVE — do NOT paraphrase or rewrite.
+ * ⚠ vec0 DDL is SEPARATE and DYNAMIC — applied only after extension loading (HM-01-003).
+ */
+
+import { Database } from 'bun:sqlite';
+import type { SchemaStatus } from '../types.js';
+
+/**
+ * Core project-level DDL — everything EXCEPT vec0 virtual tables.
+ * This always succeeds regardless of sqlite-vec availability.
+ * 
+ * Copied VERBATIM from Appendix A (L4271-4822).
+ */
+const CORE_DDL = `
+-- Project metadata
+CREATE TABLE IF NOT EXISTS project_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    modified_at TEXT NOT NULL DEFAULT (datetime('now'))
+) STRICT;
+
+-- Primary state storage
+CREATE TABLE IF NOT EXISTS state_entries (
+    id                      INTEGER PRIMARY KEY,
+    entry_id                TEXT    NOT NULL UNIQUE,
+    type                    TEXT    NOT NULL CHECK (type IN (
+                                'project_state', 'working_model', 'decision',
+                                'constraint', 'agent_state', 'context_consolidated',
+                                'todo', 'observation', 'guide')),
+    section                 TEXT,
+    title                   TEXT,
+    content                 TEXT    NOT NULL,
+    compact_summary         TEXT,
+    estimated_tokens        INTEGER,
+    valid_at                TEXT,
+    invalid_at              TEXT,
+    expired_at              TEXT,
+    created_at              TEXT    NOT NULL DEFAULT (datetime('now')),
+    modified_at             TEXT    NOT NULL DEFAULT (datetime('now')),
+    source_session_id       TEXT,
+    authoring_session_id    TEXT,
+    actor_type              TEXT    NOT NULL CHECK (actor_type IN ('agent','user','icm','system')),
+    actor_id                TEXT,
+    subject_type            TEXT    CHECK (subject_type IN (
+                                'agent','tool','subsystem','concept','external_system')),
+    subject_id              TEXT,
+    epistemic_status        TEXT    NOT NULL DEFAULT 'asserted'
+                            CHECK (epistemic_status IN (
+                                'asserted','hypothesis','verified',
+                                'disputed','eliminated','superseded')),
+    foundational            INTEGER NOT NULL DEFAULT 0 CHECK (foundational IN (0, 1)),
+    confidence              REAL    NOT NULL DEFAULT 0.8 CHECK (confidence BETWEEN 0.0 AND 1.0),
+    confidence_source       TEXT    NOT NULL DEFAULT 'inferred'
+                            CHECK (confidence_source IN ('explicit','inferred','derived','bayesian')),
+    merge_generation INTEGER NOT NULL DEFAULT 0,
+    injection_priority      TEXT    NOT NULL DEFAULT 'SEARCH_AVAILABLE'
+                            CHECK (injection_priority IN ('ALWAYS_LOADED','SEARCH_AVAILABLE','ARCHIVE')),
+    version                 INTEGER NOT NULL DEFAULT 1,
+    supersedes_id           INTEGER REFERENCES state_entries(id),
+    supersession_reason     TEXT,
+    times_derived           INTEGER NOT NULL DEFAULT 1,
+    storage_strength        REAL    NOT NULL DEFAULT 0.5,
+    retrieval_strength      REAL    NOT NULL DEFAULT 1.0,
+    last_accessed_at        TEXT,
+    access_count            INTEGER NOT NULL DEFAULT 0,
+    avg_access_spacing_days REAL,
+    access_utility_sum          REAL    NOT NULL DEFAULT 0.0,
+    last_useful_accessed_at     TEXT,
+    avg_useful_spacing_days     REAL,
+    negative_feedback_count     INTEGER NOT NULL DEFAULT 0,
+    created_session_index               INTEGER,
+    last_useful_accessed_session_index  INTEGER,
+    avg_session_gap                     REAL,
+    preserve_until          TEXT,
+    tags                    TEXT,
+    triggers                TEXT,
+    content_hash            TEXT,
+    metadata                TEXT
+) STRICT;
+
+-- Version history and retrieval event log
+CREATE TABLE IF NOT EXISTS state_history (
+    id              INTEGER PRIMARY KEY,
+    state_entry_id  INTEGER NOT NULL REFERENCES state_entries(id) ON DELETE CASCADE,
+    action          TEXT    NOT NULL DEFAULT 'WRITE'
+                    CHECK (action IN ('WRITE','RETRIEVE')),
+    sequence_number INTEGER NOT NULL,
+    field_changed   TEXT    NOT NULL,
+    old_value       TEXT,
+    new_value       TEXT    NOT NULL,
+    change_reason   TEXT,
+    actor_type      TEXT    NOT NULL CHECK (actor_type IN ('agent','user','icm','system')),
+    actor_id        TEXT,
+    session_id      TEXT,
+    created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(state_entry_id, sequence_number)
+) STRICT;
+
+-- AUDN audit trail (APPEND-ONLY)
+CREATE TABLE IF NOT EXISTS write_audit_log (
+    id                    INTEGER PRIMARY KEY,
+    action                TEXT    NOT NULL CHECK (action IN (
+                              'ADD','UPDATE','DELETE','NO_OP',
+                              'REINFORCE','MERGE','SUPERSEDE','CREATE')),
+    target_state_entry_id INTEGER REFERENCES state_entries(id),
+    proposed_content      TEXT,
+    existing_content      TEXT,
+    similarity_score      REAL,
+    decision_reason       TEXT    NOT NULL,
+    actor_type            TEXT    NOT NULL CHECK (actor_type IN ('agent','user','icm','system')),
+    actor_id              TEXT,
+    session_id            TEXT,
+    processing_tier       TEXT    CHECK (processing_tier IN (
+                              'rule_based','llm_assisted','background_synthesis')),
+    created_at            TEXT    NOT NULL DEFAULT (datetime('now'))
+) STRICT;
+
+-- Provenance chains
+CREATE TABLE IF NOT EXISTS state_lineage (
+    id                        INTEGER PRIMARY KEY,
+    synthesized_state_entry_id INTEGER NOT NULL REFERENCES state_entries(id) ON DELETE CASCADE,
+    source_state_entry_id      INTEGER REFERENCES state_entries(id),
+    source_session_id          TEXT,
+    contribution_type          TEXT    NOT NULL DEFAULT 'primary'
+                               CHECK (contribution_type IN ('primary','supporting','context','migration_source')),
+    created_at                 TEXT    NOT NULL DEFAULT (datetime('now'))
+) STRICT;
+
+-- Sessions
+CREATE TABLE IF NOT EXISTS sessions (
+    id              TEXT PRIMARY KEY,
+    started_at      TEXT NOT NULL,
+    ended_at        TEXT,
+    last_activity_at TEXT,
+    summary         TEXT,
+    primary_agent   TEXT,
+    session_index   INTEGER,
+    agent_count     INTEGER DEFAULT 1,
+    entries_created  INTEGER DEFAULT 0,
+    entries_modified INTEGER DEFAULT 0,
+    entries_accessed INTEGER DEFAULT 0,
+    queries_executed INTEGER DEFAULT 0,
+    context_peak_pct REAL,
+    injection_budget INTEGER,
+    entries_loaded   INTEGER,
+    user_prompt_hash TEXT,
+    session_id_path  TEXT,
+    delegation_path  TEXT,
+    parent_session_id TEXT,
+    metadata        TEXT
+) STRICT;
+
+-- Injection tracking
+CREATE TABLE IF NOT EXISTS injection_log (
+    id                INTEGER PRIMARY KEY,
+    session_id        TEXT    NOT NULL,
+    state_entry_id    INTEGER NOT NULL REFERENCES state_entries(id),
+    content_hash      TEXT    NOT NULL,
+    injected_at       TEXT    NOT NULL DEFAULT (datetime('now')),
+    injection_type    TEXT    NOT NULL CHECK (injection_type IN (
+                           'initial','search_result','explicit_get','refresh',
+                           'activation','mode3_retrieval','critical_monitor',
+                           'reintroduction')),
+    message_position  INTEGER,
+    still_in_context  INTEGER DEFAULT 1,
+    icm_transformation TEXT   CHECK (icm_transformation IN ('distilled','compressed','pruned'))
+) STRICT;
+
+-- Graph layer (schema defined, usage deferred to phase 2)
+CREATE TABLE IF NOT EXISTS state_nodes (
+    id              INTEGER PRIMARY KEY,
+    state_entry_id  INTEGER REFERENCES state_entries(id),
+    name            TEXT    NOT NULL,
+    node_type       TEXT    NOT NULL,
+    content         TEXT,
+    properties      TEXT,
+    created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
+    modified_at     TEXT    NOT NULL DEFAULT (datetime('now'))
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS state_edges (
+    id          INTEGER PRIMARY KEY,
+    source_id   INTEGER NOT NULL REFERENCES state_nodes(id) ON DELETE CASCADE,
+    target_id   INTEGER NOT NULL REFERENCES state_nodes(id) ON DELETE CASCADE,
+    edge_type   TEXT    NOT NULL CHECK (edge_type IN (
+                    'semantic','causal','temporal','entity',
+                    'references','depends_on','contradicts','supports')),
+    label       TEXT,
+    weight      REAL    NOT NULL DEFAULT 1.0,
+    valid_at    TEXT,
+    invalid_at  TEXT,
+    is_dormant       INTEGER NOT NULL DEFAULT 0,
+    last_activated_at TEXT,
+    created_at       TEXT    NOT NULL DEFAULT (datetime('now')),
+    properties       TEXT
+) STRICT;
+
+-- Co-activation tracking (§3.12)
+CREATE TABLE IF NOT EXISTS coactivation_pairs (
+    a_entry_id TEXT NOT NULL,
+    b_entry_id TEXT NOT NULL,
+    coactivation_count INTEGER NOT NULL DEFAULT 0,
+    last_coactivated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (a_entry_id, b_entry_id)
+) STRICT;
+
+-- Transition tracking / PAS-lite (§3.13)
+CREATE TABLE IF NOT EXISTS transition_counts (
+    from_entry_id TEXT NOT NULL,
+    to_entry_id   TEXT NOT NULL,
+    count         INTEGER NOT NULL DEFAULT 0,
+    last_seen_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (from_entry_id, to_entry_id)
+) STRICT;
+
+-- Session-agent activity (§3.17)
+CREATE TABLE IF NOT EXISTS session_agents (
+    id              INTEGER PRIMARY KEY,
+    session_id      TEXT    NOT NULL REFERENCES sessions(id),
+    agent_id        TEXT    NOT NULL,
+    agent_role      TEXT    CHECK (agent_role IN (
+                        'principal','principal-partner','associate',
+                        'assistant','state-manager','acf-explorer')),
+    task_type       TEXT,
+    task_description TEXT,
+    quality_rating  TEXT    CHECK (quality_rating IN (
+                        'exceptional','excellent','high','good-high',
+                        'good','medium-high','medium','low',NULL)),
+    notes           TEXT,
+    created_at      TEXT    NOT NULL DEFAULT (datetime('now'))
+) STRICT;
+
+-- Agent task affinity view (§3.17)
+CREATE VIEW IF NOT EXISTS agent_task_affinity AS
+SELECT
+    agent_id, task_type,
+    COUNT(*) as task_count,
+    COUNT(CASE WHEN quality_rating IN ('exceptional','excellent','high') THEN 1 END) as high_quality_count,
+    ROUND(
+        CAST(COUNT(CASE WHEN quality_rating IN ('exceptional','excellent','high') THEN 1 END) AS REAL) /
+        NULLIF(COUNT(*), 0), 2
+    ) as quality_ratio,
+    MAX(created_at) as last_performed
+FROM session_agents
+WHERE quality_rating IS NOT NULL
+GROUP BY agent_id, task_type
+HAVING COUNT(*) >= 2;
+
+-- Delegation telemetry (§3.18)
+CREATE TABLE IF NOT EXISTS delegation_events (
+    id                      INTEGER PRIMARY KEY,
+    delegation_id           TEXT    NOT NULL UNIQUE,
+    session_id              TEXT    NOT NULL,
+    caller_agent_id         TEXT    NOT NULL,
+    callee_agent_id         TEXT,
+    task_type               TEXT,
+    output_mode             TEXT    DEFAULT 'unknown' CHECK (output_mode IN (
+                                'unknown','a2a','relay_file','direct_edit','direct_tool','none')),
+    used_persistent_session INTEGER NOT NULL DEFAULT 0 CHECK (used_persistent_session IN (0,1)),
+    prompt_tokens           INTEGER,
+    context_package_type    TEXT    CHECK (context_package_type IN (
+                                'full_docs','snippets','relay_file','state_only','mixed')),
+    outcome_status          TEXT    NOT NULL CHECK (outcome_status IN (
+                                'completed','partial','aborted','rejected','superseded','not_delegated')),
+    quality_score           REAL    CHECK (quality_score BETWEEN 0.0 AND 1.0),
+    quality_label           TEXT,
+    failure_cause           TEXT    CHECK (failure_cause IN (
+                                'none','insufficient_context','task_misunderstanding',
+                                'output_truncation','tool_failure','timeout',
+                                'factual_error','reasoning_gap','other')),
+    retry_of_id             INTEGER REFERENCES delegation_events(id),
+    artifact_path           TEXT,
+    created_at              TEXT    NOT NULL DEFAULT (datetime('now'))
+) STRICT;
+
+-- Retrieval feedback (§3.19)
+CREATE TABLE IF NOT EXISTS retrieval_feedback (
+    id                    INTEGER PRIMARY KEY,
+    state_entry_id        INTEGER NOT NULL REFERENCES state_entries(id) ON DELETE CASCADE,
+    session_id            TEXT    NOT NULL,
+    retrieval_mode        TEXT    NOT NULL CHECK (retrieval_mode IN (
+                            'search','context','activation','direct_get')),
+    rank_position         INTEGER,
+    useful_score          REAL    NOT NULL DEFAULT 0.5 CHECK (useful_score BETWEEN 0.0 AND 1.0),
+    feedback_reason       TEXT,
+    feedback_actor_type   TEXT    NOT NULL CHECK (feedback_actor_type IN ('agent','user','system')),
+    feedback_actor_id     TEXT,
+    created_at            TEXT    NOT NULL DEFAULT (datetime('now'))
+) STRICT;
+
+-- Validation findings (§3.20)
+CREATE TABLE IF NOT EXISTS validation_findings (
+    id                  INTEGER PRIMARY KEY,
+    finding_id          TEXT    NOT NULL UNIQUE,
+    state_entry_id      INTEGER REFERENCES state_entries(id) ON DELETE SET NULL,
+    session_id          TEXT,
+    finding_type        TEXT    NOT NULL CHECK (finding_type IN (
+                            'factual_error','citation_error','logic_gap',
+                            'consistency_bug','prompt_misalignment',
+                            'tool_failure','process_failure','schema_gap','other')),
+    severity            TEXT    NOT NULL CHECK (severity IN ('critical','high','medium','low')),
+    disposition         TEXT    NOT NULL CHECK (disposition IN (
+                            'open','corrected','accepted','deferred','rejected')),
+    root_cause_code     TEXT,
+    detected_by_agent   TEXT,
+    corrected_by_agent  TEXT,
+    detected_at         TEXT    NOT NULL DEFAULT (datetime('now')),
+    resolved_at         TEXT,
+    notes               TEXT
+) STRICT;
+
+-- Project file index
+CREATE TABLE IF NOT EXISTS project_files (
+    id              INTEGER PRIMARY KEY,
+    file_path       TEXT    NOT NULL,
+    file_hash       TEXT    NOT NULL,
+    chunk_index     INTEGER NOT NULL,
+    chunk_content   TEXT    NOT NULL,
+    line_start      INTEGER,
+    line_end        INTEGER,
+    section_heading TEXT,
+    last_indexed_at TEXT    NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(file_path, chunk_index)
+) STRICT;
+
+-- Schema migrations
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version    INTEGER PRIMARY KEY,
+    name       TEXT    NOT NULL,
+    applied_at TEXT    NOT NULL DEFAULT (datetime('now')),
+    checksum   TEXT
+) STRICT;
+
+-- FTS5 virtual tables
+CREATE VIRTUAL TABLE IF NOT EXISTS state_entries_fts USING fts5(
+    title, content, section, tags, triggers,
+    content='state_entries', content_rowid='id',
+    tokenize='porter ascii'
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS project_files_fts USING fts5(
+    chunk_content, section_heading, file_path,
+    content='project_files', content_rowid='id',
+    tokenize='porter ascii'
+);
+
+-- FTS5 vocabulary table for TF-IDF tag auto-generation (§4.1 step 5)
+CREATE VIRTUAL TABLE IF NOT EXISTS state_entries_fts_vocab USING fts5vocab(state_entries_fts, col);
+
+-- FTS5 sync triggers (state_entries)
+CREATE TRIGGER IF NOT EXISTS state_entries_fts_insert AFTER INSERT ON state_entries BEGIN
+    INSERT INTO state_entries_fts(rowid, title, content, section, tags, triggers)
+    VALUES (new.id, new.title, new.content, new.section, new.tags, new.triggers);
+END;
+
+CREATE TRIGGER IF NOT EXISTS state_entries_fts_delete AFTER DELETE ON state_entries BEGIN
+    INSERT INTO state_entries_fts(state_entries_fts, rowid, title, content, section, tags, triggers)
+    VALUES ('delete', old.id, old.title, old.content, old.section, old.tags, old.triggers);
+END;
+
+CREATE TRIGGER IF NOT EXISTS state_entries_fts_update AFTER UPDATE ON state_entries BEGIN
+    INSERT INTO state_entries_fts(state_entries_fts, rowid, title, content, section, tags, triggers)
+    VALUES ('delete', old.id, old.title, old.content, old.section, old.tags, old.triggers);
+    INSERT INTO state_entries_fts(rowid, title, content, section, tags, triggers)
+    VALUES (new.id, new.title, new.content, new.section, new.tags, new.triggers);
+END;
+
+-- FTS5 sync triggers (project_files)
+CREATE TRIGGER IF NOT EXISTS project_files_fts_insert AFTER INSERT ON project_files BEGIN
+    INSERT INTO project_files_fts(rowid, chunk_content, section_heading, file_path)
+    VALUES (new.id, new.chunk_content, new.section_heading, new.file_path);
+END;
+
+CREATE TRIGGER IF NOT EXISTS project_files_fts_delete AFTER DELETE ON project_files BEGIN
+    INSERT INTO project_files_fts(project_files_fts, rowid, chunk_content, section_heading, file_path)
+    VALUES ('delete', old.id, old.chunk_content, old.section_heading, old.file_path);
+END;
+
+CREATE TRIGGER IF NOT EXISTS project_files_fts_update AFTER UPDATE ON project_files BEGIN
+    INSERT INTO project_files_fts(project_files_fts, rowid, chunk_content, section_heading, file_path)
+    VALUES ('delete', old.id, old.chunk_content, old.section_heading, old.file_path);
+    INSERT INTO project_files_fts(rowid, chunk_content, section_heading, file_path)
+    VALUES (new.id, new.chunk_content, new.section_heading, new.file_path);
+END;
+
+-- Auto-update modified_at
+CREATE TRIGGER IF NOT EXISTS state_entries_update_modified
+AFTER UPDATE ON state_entries
+FOR EACH ROW
+WHEN NEW.modified_at = OLD.modified_at
+BEGIN
+    UPDATE state_entries SET modified_at = datetime('now') WHERE id = NEW.id;
+END;
+
+-- Auto-demote to ARCHIVE on supersession
+CREATE TRIGGER IF NOT EXISTS state_entries_archive_on_supersede
+AFTER UPDATE OF invalid_at ON state_entries
+WHEN NEW.invalid_at IS NOT NULL
+BEGIN
+    UPDATE state_entries SET injection_priority = 'ARCHIVE'
+    WHERE id = NEW.id AND injection_priority != 'ARCHIVE';
+END;
+
+-- Indexes
+CREATE INDEX IF NOT EXISTS idx_entries_current_type ON state_entries(type, section) WHERE invalid_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_entries_current_section ON state_entries(section) WHERE invalid_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_entries_injection_current ON state_entries(injection_priority, type) WHERE invalid_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_entries_temporal ON state_entries(valid_at, invalid_at);
+CREATE INDEX IF NOT EXISTS idx_entries_source_session ON state_entries(source_session_id) WHERE source_session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_entries_authoring_session ON state_entries(authoring_session_id) WHERE authoring_session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_entries_actor ON state_entries(actor_type, actor_id);
+CREATE INDEX IF NOT EXISTS idx_entries_supersedes ON state_entries(supersedes_id) WHERE supersedes_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_entries_modified ON state_entries(modified_at DESC);
+CREATE INDEX IF NOT EXISTS idx_entries_accessibility ON state_entries(retrieval_strength DESC, storage_strength DESC) WHERE invalid_at IS NULL AND injection_priority = 'SEARCH_AVAILABLE';
+CREATE INDEX IF NOT EXISTS idx_history_entry_seq ON state_history(state_entry_id, sequence_number DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_session ON write_audit_log(session_id) WHERE session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_audit_target ON write_audit_log(target_state_entry_id) WHERE target_state_entry_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_lineage_synthesized ON state_lineage(synthesized_state_entry_id);
+CREATE INDEX IF NOT EXISTS idx_lineage_source ON state_lineage(source_state_entry_id) WHERE source_state_entry_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_injection_session_entry ON injection_log(session_id, state_entry_id);
+CREATE INDEX IF NOT EXISTS idx_nodes_type ON state_nodes(node_type);
+CREATE INDEX IF NOT EXISTS idx_nodes_entry ON state_nodes(state_entry_id) WHERE state_entry_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_edges_source ON state_edges(source_id, edge_type);
+CREATE INDEX IF NOT EXISTS idx_edges_target ON state_edges(target_id, edge_type);
+CREATE INDEX IF NOT EXISTS idx_edges_dormant ON state_edges(source_id) WHERE is_dormant = 1;
+CREATE INDEX IF NOT EXISTS idx_entries_content_hash ON state_entries(content_hash) WHERE content_hash IS NOT NULL AND invalid_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_coactivation_a ON coactivation_pairs(a_entry_id);
+CREATE INDEX IF NOT EXISTS idx_coactivation_b ON coactivation_pairs(b_entry_id);
+CREATE INDEX IF NOT EXISTS idx_transitions_from ON transition_counts(from_entry_id);
+CREATE INDEX IF NOT EXISTS idx_files_path ON project_files(file_path);
+CREATE INDEX IF NOT EXISTS idx_entries_subject ON state_entries(subject_type, subject_id) WHERE subject_type IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_entries_subject_current ON state_entries(subject_type, subject_id, type) WHERE subject_type IS NOT NULL AND invalid_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_session_agents_session ON session_agents(session_id);
+CREATE INDEX IF NOT EXISTS idx_session_agents_agent ON session_agents(agent_id);
+CREATE INDEX IF NOT EXISTS idx_session_agents_task ON session_agents(agent_id, task_type) WHERE task_type IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_delegation_agent_task_mode ON delegation_events(callee_agent_id, task_type, output_mode, outcome_status);
+CREATE INDEX IF NOT EXISTS idx_retrieval_feedback_entry ON retrieval_feedback(state_entry_id);
+CREATE INDEX IF NOT EXISTS idx_retrieval_feedback_session ON retrieval_feedback(session_id);
+CREATE INDEX IF NOT EXISTS idx_validation_entry ON validation_findings(state_entry_id) WHERE state_entry_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_validation_type ON validation_findings(finding_type, severity);
+
+-- Validation confidence trigger (§7.4.1)
+CREATE TRIGGER IF NOT EXISTS trg_validation_confidence_reduce
+AFTER INSERT ON validation_findings
+WHEN NEW.state_entry_id IS NOT NULL
+  AND NEW.severity IN ('critical', 'high')
+BEGIN
+    UPDATE state_entries
+    SET confidence = confidence * 0.5,
+        confidence_source = 'bayesian',
+        modified_at = datetime('now'),
+        version = version + 1
+    WHERE id = NEW.state_entry_id
+      AND invalid_at IS NULL;
+END;
+
+-- Public write views for telemetry (§5.1 sams_sql governed writes)
+CREATE VIEW IF NOT EXISTS retrieval_feedback_api AS
+SELECT rf.*, se.entry_id
+FROM retrieval_feedback rf
+LEFT JOIN state_entries se ON rf.state_entry_id = se.id;
+
+CREATE TRIGGER IF NOT EXISTS trg_retrieval_feedback_api_insert
+INSTEAD OF INSERT ON retrieval_feedback_api
+BEGIN
+    INSERT INTO retrieval_feedback (
+        state_entry_id, session_id, useful_score, retrieval_mode,
+        rank_position, feedback_reason,
+        feedback_actor_type, feedback_actor_id,
+        created_at
+    ) VALUES (
+        (SELECT id FROM state_entries WHERE entry_id = NEW.entry_id),
+        NEW.session_id, NEW.useful_score, NEW.retrieval_mode,
+        NEW.rank_position, NEW.feedback_reason,
+        NEW.feedback_actor_type, NEW.feedback_actor_id,
+        COALESCE(NEW.created_at, datetime('now'))
+    );
+END;
+
+CREATE VIEW IF NOT EXISTS validation_findings_api AS
+SELECT vf.*, se.entry_id
+FROM validation_findings vf
+LEFT JOIN state_entries se ON vf.state_entry_id = se.id;
+
+CREATE TRIGGER IF NOT EXISTS trg_validation_findings_api_insert
+INSTEAD OF INSERT ON validation_findings_api
+BEGIN
+    INSERT INTO validation_findings (
+        finding_id, state_entry_id, session_id, finding_type, severity,
+        disposition, root_cause_code,
+        detected_by_agent, corrected_by_agent,
+        detected_at, resolved_at, notes
+    ) VALUES (
+        NEW.finding_id,
+        (SELECT id FROM state_entries WHERE entry_id = NEW.entry_id),
+        NEW.session_id, NEW.finding_type, NEW.severity,
+        NEW.disposition, NEW.root_cause_code,
+        NEW.detected_by_agent, NEW.corrected_by_agent,
+        COALESCE(NEW.detected_at, datetime('now')),
+        NEW.resolved_at, NEW.notes
+    );
+END;
+
+-- Tool write log for governed SQL audit trail (§5.1 sams_sql)
+CREATE TABLE IF NOT EXISTS tool_write_log (
+    id              INTEGER PRIMARY KEY,
+    tool_name       TEXT NOT NULL DEFAULT 'sams_sql',
+    statement_kind  TEXT NOT NULL CHECK (statement_kind IN ('INSERT', 'UPDATE', 'DELETE')),
+    target_table    TEXT NOT NULL,
+    reason          TEXT,
+    actor_type      TEXT NOT NULL CHECK (actor_type IN ('agent', 'user', 'icm', 'system')),
+    actor_id        TEXT,
+    session_id      TEXT,
+    sql_fingerprint TEXT,
+    params_json     TEXT,
+    rows_affected   INTEGER,
+    side_effects    TEXT,
+    created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_tool_write_log_session ON tool_write_log(session_id) WHERE session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_tool_write_log_table ON tool_write_log(target_table, created_at DESC);
+`;
+
+/**
+ * Apply the core project-level schema (all tables except vec0).
+ * This executes the complete DDL from Appendix A.
+ */
+export function applySchema(db: Database): void {
+  db.exec(CORE_DDL);
+}
+
+/**
+ * Apply vec0 virtual table DDL — MUST be called only after loadExtensions() succeeds.
+ * Wrapped in try/catch per HM-01-003.
+ */
+export function applyVecSchema(db: Database): void {
+  try {
+    db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS vec_state_entries USING vec0(
+          content_embedding float[768]
+      );
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS vec_state_nodes USING vec0(
+          content_embedding float[768]
+      );
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS vec_project_files USING vec0(
+          chunk_embedding float[768]
+      );
+    `);
+  } catch (err) {
+    console.warn(
+      `[SAMS] vec0 DDL failed — vector search unavailable. ` +
+      `Error: ${err instanceof Error ? err.message : String(err)}`
+    );
+    throw err;
+  }
+}
+
+/** Expected tables in a complete schema */
+const EXPECTED_TABLES = [
+  'project_meta', 'state_entries', 'state_history', 'write_audit_log',
+  'state_lineage', 'sessions', 'injection_log', 'state_nodes', 'state_edges',
+  'coactivation_pairs', 'transition_counts', 'session_agents', 'delegation_events',
+  'retrieval_feedback', 'validation_findings', 'project_files', 'schema_migrations',
+  'tool_write_log',
+];
+
+const EXPECTED_FTS_TABLES = [
+  'state_entries_fts', 'project_files_fts', 'state_entries_fts_vocab',
+];
+
+const EXPECTED_VEC_TABLES = [
+  'vec_state_entries', 'vec_state_nodes', 'vec_project_files',
+];
+
+const EXPECTED_VIEWS = [
+  'agent_task_affinity', 'retrieval_feedback_api', 'validation_findings_api',
+];
+
+const EXPECTED_TRIGGERS = [
+  'state_entries_fts_insert', 'state_entries_fts_delete', 'state_entries_fts_update',
+  'project_files_fts_insert', 'project_files_fts_delete', 'project_files_fts_update',
+  'state_entries_update_modified', 'state_entries_archive_on_supersede',
+  'trg_validation_confidence_reduce',
+  'trg_retrieval_feedback_api_insert', 'trg_validation_findings_api_insert',
+];
+
+/**
+ * Verify schema completeness — check all expected tables, FTS, vec0, triggers, views.
+ */
+export function verifySchema(db: Database): SchemaStatus {
+  // Get all table names
+  const tableRows = db.query<{ name: string }, []>(
+    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+  ).all();
+  const tableNames = new Set(tableRows.map(r => r.name));
+
+  // Get all virtual table names
+  const vtableRows = db.query<{ name: string }, []>(
+    "SELECT name FROM sqlite_master WHERE type='table' AND sql LIKE '%VIRTUAL%'"
+  ).all();
+  // FTS5 and vec0 tables might not show sql LIKE VIRTUAL; check differently
+  const allTableLike = db.query<{ name: string }, []>(
+    "SELECT name FROM sqlite_master WHERE type='table'"
+  ).all();
+  const allNames = new Set(allTableLike.map(r => r.name));
+
+  // Get triggers
+  const triggerRows = db.query<{ name: string }, []>(
+    "SELECT name FROM sqlite_master WHERE type='trigger'"
+  ).all();
+  const triggerNames = new Set(triggerRows.map(r => r.name));
+
+  // Get views
+  const viewRows = db.query<{ name: string }, []>(
+    "SELECT name FROM sqlite_master WHERE type='view'"
+  ).all();
+  const viewNames = new Set(viewRows.map(r => r.name));
+
+  // Get indexes
+  const indexRows = db.query<{ name: string }, []>(
+    "SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'"
+  ).all();
+  const indexNames = indexRows.map(r => r.name);
+
+  const tables_present = EXPECTED_TABLES.filter(t => allNames.has(t));
+  const tables_missing = EXPECTED_TABLES.filter(t => !allNames.has(t));
+  const fts_tables_present = EXPECTED_FTS_TABLES.filter(t => allNames.has(t));
+  const vec_tables_present = EXPECTED_VEC_TABLES.filter(t => allNames.has(t));
+  const triggers_present = EXPECTED_TRIGGERS.filter(t => triggerNames.has(t));
+  const views_present = EXPECTED_VIEWS.filter(t => viewNames.has(t));
+
+  return {
+    tables_present,
+    tables_missing,
+    fts_tables_present,
+    vec_tables_present,
+    triggers_present,
+    views_present,
+    indexes_present: indexNames,
+    is_complete: tables_missing.length === 0 &&
+      fts_tables_present.length === EXPECTED_FTS_TABLES.length &&
+      triggers_present.length >= EXPECTED_TRIGGERS.length - 2 && // vec triggers may be missing
+      views_present.length === EXPECTED_VIEWS.length,
+  };
+}

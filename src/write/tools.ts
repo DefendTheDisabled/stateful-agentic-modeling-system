@@ -1,0 +1,921 @@
+/**
+ * Module 2 — Write Path Tools (§4.1)
+ * sams_write, sams_update, sams_supersede, sams_merge
+ *
+ * ⚠ embedDocument() MUST complete BEFORE BEGIN IMMEDIATE transaction (HM-02-001)
+ * ⚠ Supersession halves confidence (§7.2, §7.4.1)
+ * ⚠ sams_merge coherence check — cosine ≥ 0.70 among ALL source pairs (§4.1)
+ * ⚠ 48-hour merge protection window (Decision 42)
+ */
+
+import { Database } from 'bun:sqlite';
+import type {
+  WriteInput, WriteOutput,
+  UpdateInput, UpdateOutput,
+  SupersedeInput, SupersedeOutput,
+  MergeInput, MergeOutput,
+  EmbeddingProvider,
+  SessionContext,
+} from '../types.js';
+import {
+  MERGE_COHERENCE_THRESHOLD,
+  MERGE_PROTECTION_WINDOW_HOURS,
+  CONFIDENCE_CONTRADICTION_FACTOR,
+  CONFIDENCE_MERGE_PENALTY,
+  STORAGE_STRENGTH_CAP,
+} from '../constants.js';
+import {
+  VersionConflictError,
+  ValidationError,
+  EntrySupersededError,
+  ProtectedEntryError,
+} from '../errors.js';
+import { cosineSimilarity } from '../utils/math.js';
+import { normalizeForHashing } from '../injection/anti-feedback.js';
+import { processWritePipeline, computeSHA256, deriveInjectionPriority } from './pipeline.js';
+
+// ─── Row types ────────────────────────────────────────────────
+
+interface EntryRow {
+  id: number;
+  entry_id: string;
+  type: string;
+  section: string | null;
+  title: string | null;
+  content: string;
+  version: number;
+  invalid_at: string | null;
+  supersedes_id: number | null;
+  confidence: number;
+  confidence_source: string;
+  epistemic_status: string;
+  subject_type: string | null;
+  subject_id: string | null;
+  tags: string | null;
+  triggers: string | null;
+  injection_priority: string;
+  foundational: 0 | 1;
+  merge_generation: number;
+  created_at: string;
+  preserve_until: string | null;
+  storage_strength: number;
+  access_count: number;
+}
+
+interface HistorySeqRow {
+  max_seq: number;
+}
+
+// ─── sams_write ─────────────────────────────────────────────
+
+/**
+ * Create a new state entry with AUDN similarity check (§4.1).
+ * Wraps processWritePipeline.
+ */
+export async function writeEntry(
+  db: Database,
+  input: WriteInput,
+  embeddingProvider: EmbeddingProvider | null,
+  sessionContext?: SessionContext,
+): Promise<WriteOutput> {
+  return processWritePipeline(db, input, embeddingProvider, sessionContext);
+}
+
+// ─── sams_update ────────────────────────────────────────────
+
+/**
+ * Update fields on an existing entry with optimistic locking (§4.1).
+ *
+ * - Check version matches (throw VersionConflictError if not)
+ * - Check entry not superseded (invalid_at IS NULL)
+ * - Update specified fields, increment version
+ * - Re-generate content_hash if content changed
+ * - Re-embed if content changed
+ * - Record in state_history
+ */
+export async function updateEntry(
+  db: Database,
+  input: UpdateInput,
+  embeddingProvider: EmbeddingProvider | null,
+  sessionContext?: SessionContext,
+): Promise<UpdateOutput> {
+  // Validate required fields
+  if (!input.entry_id) {
+    throw new ValidationError('entry_id is required', 'entry_id');
+  }
+  if (input.version === undefined || input.version === null) {
+    throw new ValidationError('version is required for optimistic locking', 'version');
+  }
+
+  // Look up entry
+  const entry = db.query<EntryRow, [string]>(
+    `SELECT id, entry_id, type, section, title, content, version, invalid_at,
+            supersedes_id, confidence, confidence_source, epistemic_status,
+            subject_type, subject_id, tags, triggers, injection_priority,
+            foundational, merge_generation, created_at, preserve_until,
+            storage_strength, access_count
+     FROM state_entries WHERE entry_id = ?`
+  ).get(input.entry_id);
+
+  if (!entry) {
+    throw new ValidationError(`Entry not found: ${input.entry_id}`, 'entry_id');
+  }
+
+  // Check for superseded entry
+  if (entry.invalid_at !== null) {
+    // Find what superseded it
+    const supersededBy = db.query<{ entry_id: string }, [number]>(
+      `SELECT entry_id FROM state_entries WHERE supersedes_id = ?`
+    ).get(entry.id);
+    throw new EntrySupersededError(input.entry_id, supersededBy?.entry_id ?? null);
+  }
+
+  // Optimistic locking: version must match
+  if (entry.version !== input.version) {
+    throw new VersionConflictError(input.entry_id, input.version, entry.version);
+  }
+
+  // Determine what fields are being changed
+  const fieldsChanged: string[] = [];
+  const setClauses: string[] = [];
+  const params: any[] = [];
+
+  // Helper to track field changes
+  function trackChange(fieldName: string, newValue: any, oldValue: any, sqlCol?: string) {
+    if (newValue !== undefined && newValue !== oldValue) {
+      fieldsChanged.push(fieldName);
+      setClauses.push(`${sqlCol ?? fieldName} = ?`);
+      params.push(newValue);
+    }
+  }
+
+  // Track all updatable fields
+  trackChange('content', input.content, entry.content);
+  trackChange('title', input.title, entry.title);
+  trackChange('section', input.section, entry.section);
+  if (input.tags !== undefined) {
+    const newTags = JSON.stringify(input.tags);
+    if (newTags !== entry.tags) {
+      fieldsChanged.push('tags');
+      setClauses.push('tags = ?');
+      params.push(newTags);
+    }
+  }
+  if (input.triggers !== undefined) {
+    const newTriggers = JSON.stringify(input.triggers);
+    if (newTriggers !== entry.triggers) {
+      fieldsChanged.push('triggers');
+      setClauses.push('triggers = ?');
+      params.push(newTriggers);
+    }
+  }
+  trackChange('subject_type', input.subject_type, entry.subject_type);
+  trackChange('subject_id', input.subject_id, entry.subject_id);
+  trackChange('epistemic_status', input.epistemic_status, entry.epistemic_status);
+  trackChange('confidence', input.confidence, entry.confidence);
+  trackChange('confidence_source', input.confidence_source, entry.confidence_source);
+  trackChange('injection_priority', input.injection_priority, entry.injection_priority);
+  trackChange('preserve_until', input.preserve_until, entry.preserve_until);
+  if (input.foundational !== undefined) {
+    const newFoundational = input.foundational ? 1 : 0;
+    if (newFoundational !== entry.foundational) {
+      fieldsChanged.push('foundational');
+      setClauses.push('foundational = ?');
+      params.push(newFoundational);
+    }
+  }
+
+  if (fieldsChanged.length === 0) {
+    // Nothing to change — return current state
+    return {
+      entry_id: input.entry_id,
+      version: entry.version,
+      fields_changed: [],
+      history_id: 0,
+    };
+  }
+
+  // If content changed: re-hash, re-embed, regenerate compact_summary
+  let newContentHash: string | null = null;
+  let newEmbedding: Float32Array | null = null;
+
+  if (input.content !== undefined && input.content !== entry.content) {
+    const normalized = normalizeForHashing(input.content);
+    newContentHash = await computeSHA256(normalized);
+    setClauses.push('content_hash = ?');
+    params.push(newContentHash);
+
+    // Regenerate compact_summary (HM-02-008)
+    const compactSummary = generateCompactSummaryForUpdate(input.content);
+    setClauses.push('compact_summary = ?');
+    params.push(compactSummary);
+
+    // Re-compute estimated tokens
+    setClauses.push('estimated_tokens = ?');
+    params.push(Math.ceil(input.content.length / 4));
+
+    // Re-embed BEFORE transaction (HM-02-001)
+    if (embeddingProvider) {
+      newEmbedding = await embeddingProvider.embedDocument(input.content);
+    }
+  }
+
+    // Always increment version and set modified_at explicitly
+    // (explicit modified_at prevents the auto-update trigger from firing recursively
+    // with FTS5 content-sync triggers — see state_entries_update_modified trigger)
+    setClauses.push('version = version + 1');
+    setClauses.push("modified_at = datetime('now')");
+
+    // Actor attribution
+    const actorType = input.on_behalf_of_actor_type ? 'agent' : 'agent';
+    const actorId = input.on_behalf_of_actor_id ?? sessionContext?.agent_name ?? 'unknown';
+    const sessionId = input.on_behalf_of_session_id ?? sessionContext?.session_id ?? null;
+
+  // ─── Transaction ──────────────────────────────────────────────
+  db.exec('PRAGMA recursive_triggers = OFF');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    // Read old FTS values before update (for manual FTS5 sync)
+    const ftsOld = db.query<{ id: number; title: string | null; content: string; section: string | null; tags: string | null; triggers: string | null }, [number]>(
+      `SELECT id, title, content, section, tags, triggers FROM state_entries WHERE id = ?`
+    ).get(entry.id)!;
+
+    // Temporarily disable FTS5 update trigger to avoid SQLITE_CORRUPT_VTAB
+    // (bun:sqlite has known issues with FTS5 content-sync triggers on UPDATE)
+    db.exec('DROP TRIGGER IF EXISTS state_entries_fts_update');
+
+    // UPDATE state_entries
+    const sql = `UPDATE state_entries SET ${setClauses.join(', ')} WHERE id = ?`;
+    params.push(entry.id);
+    db.run(sql, params);
+
+    // Manually sync FTS5: delete old, insert new
+    db.run(
+      `INSERT INTO state_entries_fts(state_entries_fts, rowid, title, content, section, tags, triggers)
+       VALUES ('delete', ?, ?, ?, ?, ?, ?)`,
+      [ftsOld.id, ftsOld.title, ftsOld.content, ftsOld.section, ftsOld.tags, ftsOld.triggers]
+    );
+    const ftsNew = db.query<{ title: string | null; content: string; section: string | null; tags: string | null; triggers: string | null }, [number]>(
+      `SELECT title, content, section, tags, triggers FROM state_entries WHERE id = ?`
+    ).get(entry.id)!;
+    db.run(
+      `INSERT INTO state_entries_fts(rowid, title, content, section, tags, triggers)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [entry.id, ftsNew.title, ftsNew.content, ftsNew.section, ftsNew.tags, ftsNew.triggers]
+    );
+
+    // Recreate the trigger for future operations
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS state_entries_fts_update AFTER UPDATE ON state_entries BEGIN
+        INSERT INTO state_entries_fts(state_entries_fts, rowid, title, content, section, tags, triggers)
+        VALUES ('delete', old.id, old.title, old.content, old.section, old.tags, old.triggers);
+        INSERT INTO state_entries_fts(rowid, title, content, section, tags, triggers)
+        VALUES (new.id, new.title, new.content, new.section, new.tags, new.triggers);
+      END
+    `);
+
+    // Get the new version
+    const updatedRow = db.query<{ version: number }, [number]>(
+      `SELECT version FROM state_entries WHERE id = ?`
+    ).get(entry.id);
+    const newVersion = updatedRow?.version ?? entry.version + 1;
+
+    // Get next sequence number for history
+    const seqRow = db.query<HistorySeqRow, [number]>(
+      `SELECT COALESCE(MAX(sequence_number), 0) as max_seq FROM state_history WHERE state_entry_id = ?`
+    ).get(entry.id);
+    let nextSeq = (seqRow?.max_seq ?? 0) + 1;
+
+    // INSERT state_history records for each changed field
+    let historyId = 0;
+    for (const field of fieldsChanged) {
+      const oldVal = (entry as any)[field];
+      const newVal = (input as any)[field];
+      const result = db.query<{ id: number }, any[]>(
+        `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, old_value, new_value, change_reason, actor_type, actor_id, session_id)
+         VALUES (?, 'WRITE', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
+      ).get(
+        entry.id, nextSeq++, field,
+        typeof oldVal === 'object' ? JSON.stringify(oldVal) : String(oldVal ?? ''),
+        typeof newVal === 'object' ? JSON.stringify(newVal) : String(newVal ?? ''),
+        input.reason ?? null,
+        actorType, actorId, sessionId
+      );
+      if (result && historyId === 0) historyId = result.id;
+    }
+
+    // INSERT write_audit_log
+    db.run(
+      `INSERT INTO write_audit_log (action, target_state_entry_id, decision_reason, actor_type, actor_id, session_id, processing_tier)
+       VALUES ('UPDATE', ?, ?, ?, ?, ?, 'rule_based')`,
+      [entry.id, `Updated fields: ${fieldsChanged.join(', ')}`, actorType, actorId, sessionId]
+    );
+
+    // Update vec_state_entries if content changed and embedding available
+    if (newEmbedding && input.content !== undefined) {
+      try {
+        // Delete old, insert new
+        db.run(`DELETE FROM vec_state_entries WHERE rowid = ?`, [entry.id]);
+        db.run(`INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`, [entry.id, newEmbedding]);
+      } catch {
+        // vec0 may not be available
+      }
+    }
+
+    db.exec('COMMIT');
+
+    return {
+      entry_id: input.entry_id,
+      version: newVersion,
+      fields_changed: fieldsChanged,
+      history_id: historyId,
+    };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+// ─── sams_supersede ─────────────────────────────────────────
+
+/**
+ * Create a new entry that explicitly supersedes an existing one (§4.1).
+ *
+ * - Set old entry's invalid_at, expired_at, injection_priority='ARCHIVE'
+ * - Set old entry's epistemic_status = 'superseded'
+ * - Halve old entry's confidence (× 0.5) (§7.2, §7.4.1)
+ * - Create new entry with supersedes_id pointing to old
+ * - Inherit subject_type/subject_id from old if not provided
+ * - Record lineage and audit
+ */
+export async function supersedeEntry(
+  db: Database,
+  input: SupersedeInput,
+  embeddingProvider: EmbeddingProvider | null,
+  sessionContext?: SessionContext,
+): Promise<SupersedeOutput> {
+  // Validate required fields
+  if (!input.entry_id) throw new ValidationError('entry_id is required', 'entry_id');
+  if (!input.new_content || input.new_content.trim().length === 0) {
+    throw new ValidationError('new_content is required and must be non-empty', 'new_content');
+  }
+  if (!input.reason) throw new ValidationError('reason is required', 'reason');
+
+  // Look up old entry
+  const oldEntry = db.query<EntryRow, [string]>(
+    `SELECT id, entry_id, type, section, title, content, version, invalid_at,
+            supersedes_id, confidence, confidence_source, epistemic_status,
+            subject_type, subject_id, tags, triggers, injection_priority,
+            foundational, merge_generation, created_at, preserve_until,
+            storage_strength, access_count
+     FROM state_entries WHERE entry_id = ?`
+  ).get(input.entry_id);
+
+  if (!oldEntry) {
+    throw new ValidationError(`Entry not found: ${input.entry_id}`, 'entry_id');
+  }
+
+  if (oldEntry.invalid_at !== null) {
+    const supersededBy = db.query<{ entry_id: string }, [number]>(
+      `SELECT entry_id FROM state_entries WHERE supersedes_id = ?`
+    ).get(oldEntry.id);
+    throw new EntrySupersededError(input.entry_id, supersededBy?.entry_id ?? null);
+  }
+
+  // Inherit fields from old entry
+  const section = input.section ?? oldEntry.section;
+  const title = input.title ?? deriveTitle(input.new_content);
+  const confidence = input.confidence ?? oldEntry.confidence;
+  const confidenceSource = input.confidence_source ?? oldEntry.confidence_source;
+  const epistemicStatus = input.epistemic_status ?? 'asserted';
+  const subjectType = input.subject_type ?? oldEntry.subject_type;
+  const subjectId = input.subject_id ?? oldEntry.subject_id;
+
+  // Actor attribution
+  const actorType = input.on_behalf_of_actor_type ? 'agent' : 'agent';
+  const actorId = input.on_behalf_of_actor_id ?? sessionContext?.agent_name ?? 'unknown';
+  const sessionId = input.on_behalf_of_session_id ?? sessionContext?.session_id ?? null;
+  const sourceSessionId = sessionContext?.session_id ?? null;
+  const sessionIndex = sessionContext?.session_index ?? null;
+
+  // Derive injection_priority from old entry's type/section or inherit ALWAYS_LOADED (FIX-M-SUPERSEDE)
+  const newInjectionPriority = (oldEntry.injection_priority === 'ALWAYS_LOADED')
+    ? 'ALWAYS_LOADED'
+    : deriveInjectionPriority(oldEntry.type, section ?? oldEntry.section ?? '');
+
+  // Compute new content hash and embedding BEFORE transaction (HM-02-001)
+  const normalized = normalizeForHashing(input.new_content);
+  const contentHash = await computeSHA256(normalized);
+  const compactSummary = generateCompactSummaryForUpdate(input.new_content);
+  const estimatedTokens = Math.ceil(input.new_content.length / 4);
+
+  let newEmbedding: Float32Array | null = null;
+  if (embeddingProvider) {
+    newEmbedding = await embeddingProvider.embedDocument(input.new_content);
+  }
+
+  const now = new Date().toISOString().replace(/\.\d{3}Z$/, '');
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    // (1) Update old entry: invalidate, archive, supersede, halve confidence
+    db.run(
+      `UPDATE state_entries
+       SET invalid_at = datetime('now'),
+           expired_at = datetime('now'),
+           injection_priority = 'ARCHIVE',
+           epistemic_status = 'superseded',
+           confidence = confidence * ?,
+           confidence_source = 'bayesian'
+       WHERE id = ?`,
+      [CONFIDENCE_CONTRADICTION_FACTOR, oldEntry.id]
+    );
+
+    // (2) Generate new entry_id
+    const seqRow = db.query<{ value: string }, []>(
+      `UPDATE project_meta SET value = CAST(value AS INTEGER) + 1, modified_at = datetime('now')
+       WHERE key = 'entry_sequence' RETURNING CAST(value AS INTEGER) as value`
+    ).get();
+    if (!seqRow) throw new Error('Failed to increment entry_sequence');
+    const newSeq = parseInt(seqRow.value, 10);
+
+    const projectRow = db.query<{ value: string }, []>(
+      `SELECT value FROM project_meta WHERE key = 'project_id'`
+    ).get();
+    const projectId = projectRow?.value ?? 'unknown';
+    const newEntryId = `${projectId}:${newSeq}`;
+
+    // Build metadata
+    const metadata: Record<string, any> = {
+      compact_summary_source: 'extractive',
+      supersession_source: input.entry_id,
+    };
+    if (!newEmbedding) metadata.embedding_status = 'pending';
+
+    // (2) Insert new entry with supersedes_id
+    const insertResult = db.query<{ id: number }, any[]>(
+      `INSERT INTO state_entries (
+        entry_id, type, section, title, content, compact_summary, estimated_tokens,
+        valid_at, source_session_id, authoring_session_id,
+        actor_type, actor_id, subject_type, subject_id,
+        epistemic_status, foundational, confidence, confidence_source,
+        merge_generation, injection_priority, version,
+        supersedes_id, supersession_reason,
+        times_derived, storage_strength, retrieval_strength,
+        access_count, access_utility_sum, negative_feedback_count,
+        created_session_index, preserve_until, tags, triggers,
+        content_hash, metadata
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?,
+        NULL, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        0, ?, 1,
+        ?, ?,
+        1, 0.5, 1.0,
+        0, 0.0, 0,
+        ?, NULL, ?, ?,
+        ?, ?
+      ) RETURNING id`
+    ).get(
+      newEntryId, oldEntry.type, section, title, input.new_content, compactSummary, estimatedTokens,
+      sourceSessionId, sessionId,
+      actorType, actorId, subjectType, subjectId,
+      epistemicStatus, oldEntry.foundational, confidence, confidenceSource,
+      newInjectionPriority,
+      oldEntry.id, input.reason,
+      sessionIndex, oldEntry.tags, oldEntry.triggers,
+      contentHash, JSON.stringify(metadata),
+    );
+    if (!insertResult) throw new Error('INSERT new entry failed');
+    const newId = insertResult.id;
+
+    // (3) Record lineage
+    db.run(
+      `INSERT INTO state_lineage (synthesized_state_entry_id, source_state_entry_id, source_session_id, contribution_type)
+       VALUES (?, ?, ?, 'primary')`,
+      [newId, oldEntry.id, sessionId]
+    );
+
+    // (4) Record state_history for old entry (supersession)
+    const oldSeqRow = db.query<HistorySeqRow, [number]>(
+      `SELECT COALESCE(MAX(sequence_number), 0) as max_seq FROM state_history WHERE state_entry_id = ?`
+    ).get(oldEntry.id);
+    db.run(
+      `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, old_value, new_value, change_reason, actor_type, actor_id, session_id)
+       VALUES (?, 'WRITE', ?, 'epistemic_status', ?, 'superseded', ?, ?, ?, ?)`,
+      [oldEntry.id, (oldSeqRow?.max_seq ?? 0) + 1, oldEntry.epistemic_status, input.reason, actorType, actorId, sessionId]
+    );
+
+    // Record state_history for new entry
+    db.run(
+      `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, new_value, actor_type, actor_id, session_id)
+       VALUES (?, 'WRITE', 1, 'content', ?, ?, ?, ?)`,
+      [newId, input.new_content, actorType, actorId, sessionId]
+    );
+
+    // (4) Audit log entries for both operations
+    db.run(
+      `INSERT INTO write_audit_log (action, target_state_entry_id, decision_reason, actor_type, actor_id, session_id, processing_tier)
+       VALUES ('SUPERSEDE', ?, ?, ?, ?, ?, 'rule_based')`,
+      [oldEntry.id, `Superseded by ${newEntryId}: ${input.reason}`, actorType, actorId, sessionId]
+    );
+    db.run(
+      `INSERT INTO write_audit_log (action, target_state_entry_id, decision_reason, actor_type, actor_id, session_id, processing_tier)
+       VALUES ('CREATE', ?, ?, ?, ?, ?, 'rule_based')`,
+      [newId, `Supersession replacement for ${input.entry_id}`, actorType, actorId, sessionId]
+    );
+
+    // Insert embedding for new entry if available
+    if (newEmbedding) {
+      try {
+        db.run(`INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`, [newId, newEmbedding]);
+      } catch { /* vec0 not available */ }
+    }
+
+    db.exec('COMMIT');
+
+    // Get invalidated_at timestamp
+    const invalidatedRow = db.query<{ invalid_at: string }, [number]>(
+      `SELECT invalid_at FROM state_entries WHERE id = ?`
+    ).get(oldEntry.id);
+
+    return {
+      new_entry_id: newEntryId,
+      old_entry_id: input.entry_id,
+      old_entry_invalidated_at: invalidatedRow?.invalid_at ?? now,
+    };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+// ─── sams_merge ─────────────────────────────────────────────
+
+/**
+ * Synthesize multiple existing SAMS entries into one (§4.1).
+ *
+ * - Pre-merge semantic coherence check (cosine ≥ 0.70 among ALL source pairs)
+ * - 48h protection window check
+ * - preserve_until check
+ * - Create merged entry with merge_generation = max(sources) + 1
+ * - Invalidate source entries
+ * - Create state_lineage records
+ * - Confidence = mean(sources) × 0.9
+ */
+export async function mergeEntries(
+  db: Database,
+  input: MergeInput,
+  embeddingProvider: EmbeddingProvider | null,
+  sessionContext?: SessionContext,
+): Promise<MergeOutput> {
+  // Validate required fields
+  if (!input.content || input.content.trim().length === 0) {
+    throw new ValidationError('content is required and must be non-empty', 'content');
+  }
+  if (!input.source_entry_ids || input.source_entry_ids.length < 2) {
+    throw new ValidationError('source_entry_ids must contain at least 2 entries', 'source_entry_ids');
+  }
+
+  // Look up all source entries
+  const sourceEntries: EntryRow[] = [];
+  for (const eid of input.source_entry_ids) {
+    const entry = db.query<EntryRow, [string]>(
+      `SELECT id, entry_id, type, section, title, content, version, invalid_at,
+              supersedes_id, confidence, confidence_source, epistemic_status,
+              subject_type, subject_id, tags, triggers, injection_priority,
+              foundational, merge_generation, created_at, preserve_until,
+              storage_strength, access_count
+       FROM state_entries WHERE entry_id = ?`
+    ).get(eid);
+    if (!entry) throw new ValidationError(`Entry not found: ${eid}`, 'source_entry_ids');
+    if (entry.invalid_at !== null) {
+      throw new ValidationError(`Entry already invalidated: ${eid}`, 'source_entry_ids');
+    }
+    sourceEntries.push(entry);
+  }
+
+  // ─── Protection checks ────────────────────────────────────────
+  const now = new Date();
+  const protectedEntries: { entry_id: string; preserve_until: string | null }[] = [];
+
+  for (const entry of sourceEntries) {
+    // Check preserve_until
+    if (entry.preserve_until) {
+      const preserveDate = new Date(entry.preserve_until);
+      if (preserveDate > now) {
+        protectedEntries.push({ entry_id: entry.entry_id, preserve_until: entry.preserve_until });
+        continue;
+      }
+    }
+
+    // ALWAYS_LOADED entries are always protected from merging (§4.7)
+    if (entry.injection_priority === 'ALWAYS_LOADED') {
+      protectedEntries.push({ entry_id: entry.entry_id, preserve_until: null });
+      continue;
+    }
+
+    // 48-hour merge protection window (Decision 42, §4.7)
+    const createdAt = new Date(entry.created_at);
+    const hoursAge = (now.getTime() - createdAt.getTime()) / (1000 * 60 * 60);
+    if (hoursAge < MERGE_PROTECTION_WINDOW_HOURS) {
+      protectedEntries.push({ entry_id: entry.entry_id, preserve_until: null });
+    }
+  }
+
+  if (protectedEntries.length > 0) {
+    throw new ProtectedEntryError(protectedEntries);
+  }
+
+  // ─── Pre-merge coherence check (§4.1) ─────────────────────────
+  let warning: MergeOutput['warning'] = undefined;
+  const lowPairs: { entry_a: string; entry_b: string; similarity: number }[] = [];
+
+  // Get embeddings for all source entries
+  const sourceEmbeddings: Map<number, Float32Array> = new Map();
+  let hasAllEmbeddings = true;
+  for (const entry of sourceEntries) {
+    try {
+      const embRow = db.query<{ content_embedding: any }, [number]>(
+        `SELECT content_embedding FROM vec_state_entries WHERE rowid = ?`
+      ).get(entry.id);
+      if (embRow?.content_embedding) {
+        const emb = embRow.content_embedding instanceof Uint8Array
+          ? new Float32Array(embRow.content_embedding.buffer)
+          : embRow.content_embedding instanceof Float32Array
+            ? embRow.content_embedding
+            : null;
+        if (emb) {
+          sourceEmbeddings.set(entry.id, emb);
+        } else {
+          hasAllEmbeddings = false;
+        }
+      } else {
+        hasAllEmbeddings = false;
+      }
+    } catch {
+      hasAllEmbeddings = false;
+    }
+  }
+
+  if (sourceEmbeddings.size >= 2) {
+    // Check pairwise cosine similarity
+    const entries = [...sourceEmbeddings.entries()];
+    for (let i = 0; i < entries.length; i++) {
+      for (let j = i + 1; j < entries.length; j++) {
+        const sim = cosineSimilarity(entries[i][1], entries[j][1]);
+        if (sim < MERGE_COHERENCE_THRESHOLD) {
+          const entryA = sourceEntries.find(e => e.id === entries[i][0])!;
+          const entryB = sourceEntries.find(e => e.id === entries[j][0])!;
+          lowPairs.push({
+            entry_a: entryA.entry_id,
+            entry_b: entryB.entry_id,
+            similarity: parseFloat(sim.toFixed(4)),
+          });
+        }
+      }
+    }
+    if (lowPairs.length > 0) {
+      warning = {
+        type: 'LOW_SOURCE_COHERENCE',
+        details: `${lowPairs.length} pair(s) below coherence threshold ${MERGE_COHERENCE_THRESHOLD}`,
+        low_pairs: lowPairs,
+      };
+    }
+  }
+
+  // ─── Compute new entry properties ─────────────────────────────
+  // Type: inferred from common source type or explicit
+  let type = input.type;
+  if (!type) {
+    const types = new Set(sourceEntries.map(e => e.type));
+    if (types.size === 1) {
+      type = [...types][0] as any;
+    } else {
+      throw new ValidationError(
+        'Sources have mixed types — type must be explicitly specified',
+        'type'
+      );
+    }
+  }
+
+  // Section: inferred from common source section or explicit
+  const section = input.section ?? (new Set(sourceEntries.map(e => e.section)).size === 1
+    ? sourceEntries[0].section : null);
+
+  // Subject: inferred from common source or explicit
+  const subjectType = input.subject_type ?? (new Set(sourceEntries.map(e => e.subject_type)).size === 1
+    ? sourceEntries[0].subject_type : null);
+  const subjectId = input.subject_id ?? (new Set(sourceEntries.map(e => e.subject_id)).size === 1
+    ? sourceEntries[0].subject_id : null);
+
+  // merge_generation = max(sources) + 1 (§4.1 step 4)
+  const maxGen = Math.max(...sourceEntries.map(e => e.merge_generation));
+  const mergeGeneration = maxGen + 1;
+
+  // Confidence = mean(source confidences) × 0.9 (§7.4.1)
+  const meanConfidence = sourceEntries.reduce((sum, e) => sum + e.confidence, 0) / sourceEntries.length;
+  const newConfidence = meanConfidence * CONFIDENCE_MERGE_PENALTY;
+
+  // confidence_source = 'derived' unless all explicit (§4.1 step 5)
+  const allExplicit = sourceEntries.every(e => e.confidence_source === 'explicit');
+  const confidenceSource = allExplicit ? 'explicit' : 'derived';
+
+  const epistemicStatus = input.epistemic_status ?? 'asserted';
+  const title = input.title ?? deriveTitle(input.content);
+
+  // Actor attribution
+  const actorType = input.on_behalf_of_actor_type ? 'agent' : 'agent';
+  const actorId = input.on_behalf_of_actor_id ?? sessionContext?.agent_name ?? 'unknown';
+  const sessionId = input.on_behalf_of_session_id ?? input.session_id ?? sessionContext?.session_id ?? null;
+  const sourceSessionId = sessionContext?.session_id ?? null;
+  const sessionIndex = sessionContext?.session_index ?? null;
+
+  // Compute hash and embedding BEFORE transaction (HM-02-001)
+  const normalized = normalizeForHashing(input.content);
+  const contentHash = await computeSHA256(normalized);
+  const compactSummary = generateCompactSummaryForUpdate(input.content);
+  const estimatedTokens = Math.ceil(input.content.length / 4);
+
+  let newEmbedding: Float32Array | null = null;
+  if (embeddingProvider) {
+    newEmbedding = await embeddingProvider.embedDocument(input.content);
+  }
+
+  // Build metadata
+  const metadata: Record<string, any> = {
+    compact_summary_source: 'extractive',
+    merge_sources: input.source_entry_ids,
+    merge_generation: mergeGeneration,
+  };
+  if (!newEmbedding) metadata.embedding_status = 'pending';
+  if (!hasAllEmbeddings) metadata.coherence_check = 'skipped_no_embeddings';
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    // (1) Generate new entry_id
+    const seqRow = db.query<{ value: string }, []>(
+      `UPDATE project_meta SET value = CAST(value AS INTEGER) + 1, modified_at = datetime('now')
+       WHERE key = 'entry_sequence' RETURNING CAST(value AS INTEGER) as value`
+    ).get();
+    if (!seqRow) throw new Error('Failed to increment entry_sequence');
+    const newSeq = parseInt(seqRow.value, 10);
+
+    const projectRow = db.query<{ value: string }, []>(
+      `SELECT value FROM project_meta WHERE key = 'project_id'`
+    ).get();
+    const projectId = projectRow?.value ?? 'unknown';
+    const newEntryId = `${projectId}:${newSeq}`;
+
+    // Foundational: OR of source foundational flags
+    const foundational = sourceEntries.some(e => e.foundational) ? 1 : 0;
+
+    // Derive injection_priority: if ANY source was ALWAYS_LOADED, preserve it (FIX-V5)
+    const mergedInjectionPriority = sourceEntries.some(e => e.injection_priority === 'ALWAYS_LOADED')
+      ? 'ALWAYS_LOADED'
+      : deriveInjectionPriority(type as string, section ?? '');
+
+    // (1) Create merged entry
+    const insertResult = db.query<{ id: number }, any[]>(
+      `INSERT INTO state_entries (
+        entry_id, type, section, title, content, compact_summary, estimated_tokens,
+        valid_at, source_session_id, authoring_session_id,
+        actor_type, actor_id, subject_type, subject_id,
+        epistemic_status, foundational, confidence, confidence_source,
+        merge_generation, injection_priority, version,
+        times_derived, storage_strength, retrieval_strength,
+        access_count, access_utility_sum, negative_feedback_count,
+        created_session_index, tags, triggers,
+        content_hash, metadata
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?,
+        NULL, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, 1,
+        1, 0.5, 1.0,
+        0, 0.0, 0,
+        ?, ?, ?,
+        ?, ?
+      ) RETURNING id`
+    ).get(
+      newEntryId, type, section, title, input.content, compactSummary, estimatedTokens,
+      sourceSessionId, sessionId,
+      actorType, actorId, subjectType, subjectId,
+      epistemicStatus, foundational, newConfidence, confidenceSource,
+      mergeGeneration, mergedInjectionPriority,
+      sessionIndex,
+      sourceEntries[0].tags, // Use first source's tags as starting point
+      sourceEntries[0].triggers,
+      contentHash, JSON.stringify(metadata),
+    );
+    if (!insertResult) throw new Error('INSERT merged entry failed');
+    const newId = insertResult.id;
+
+    // (2) Invalidate source entries and (3) create lineage records
+    const lineageIds: number[] = [];
+    const invalidatedEntries: string[] = [];
+
+    for (const source of sourceEntries) {
+      // Invalidate source
+      db.run(
+        `UPDATE state_entries
+         SET invalid_at = datetime('now'),
+             expired_at = datetime('now'),
+             injection_priority = 'ARCHIVE',
+             epistemic_status = 'superseded'
+         WHERE id = ?`,
+        [source.id]
+      );
+      invalidatedEntries.push(source.entry_id);
+
+      // Create lineage record
+      const lineageResult = db.query<{ id: number }, any[]>(
+        `INSERT INTO state_lineage (synthesized_state_entry_id, source_state_entry_id, source_session_id, contribution_type)
+         VALUES (?, ?, ?, 'primary') RETURNING id`
+      ).get(newId, source.id, sessionId);
+      if (lineageResult) lineageIds.push(lineageResult.id);
+
+      // Audit log for source invalidation
+      db.run(
+        `INSERT INTO write_audit_log (action, target_state_entry_id, decision_reason, actor_type, actor_id, session_id, processing_tier)
+         VALUES ('DELETE', ?, ?, ?, ?, ?, 'rule_based')`,
+        [source.id, `Merged into ${newEntryId}`, actorType, actorId, sessionId]
+      );
+    }
+
+    // Audit log for new merged entry
+    db.run(
+      `INSERT INTO write_audit_log (action, target_state_entry_id, decision_reason, actor_type, actor_id, session_id, processing_tier)
+       VALUES ('CREATE', ?, ?, ?, ?, ?, 'rule_based')`,
+      [newId, `Merged from ${input.source_entry_ids.join(', ')}`, actorType, actorId, sessionId]
+    );
+
+    // State history for new entry
+    db.run(
+      `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, new_value, actor_type, actor_id, session_id)
+       VALUES (?, 'WRITE', 1, 'content', ?, ?, ?, ?)`,
+      [newId, input.content, actorType, actorId, sessionId]
+    );
+
+    // Insert embedding for new entry if available
+    if (newEmbedding) {
+      try {
+        db.run(`INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`, [newId, newEmbedding]);
+      } catch { /* vec0 not available */ }
+    }
+
+    db.exec('COMMIT');
+
+    const result: MergeOutput = {
+      new_entry_id: newEntryId,
+      source_entries_invalidated: invalidatedEntries,
+      merge_generation: mergeGeneration,
+      lineage_ids: lineageIds,
+    };
+
+    // Attach warning if applicable
+    if (warning) {
+      result.warning = warning;
+    }
+
+    // Emit warning if merge_generation >= 3 (§4.1 step 7)
+    if (mergeGeneration >= 3) {
+      result.warning = result.warning ?? {
+        type: 'HIGH_MERGE_GENERATION',
+        details: `merge_generation = ${mergeGeneration} — consider reviewing merge chain for information loss`,
+      };
+    }
+
+    return result;
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+// ─── Helpers ────────────────────────────────────────────────
+
+function deriveTitle(content: string): string {
+  const firstLine = content.split('\n')[0].trim();
+  return firstLine.length > 120 ? firstLine.substring(0, 120) : firstLine;
+}
+
+function generateCompactSummaryForUpdate(content: string): string {
+  const words = content.split(/\s+/);
+  if (words.length <= 100) return content;
+
+  const sentences = content.match(/[^.!?]+[.!?]+/g) || [content];
+  let summary = '';
+  let wordCount = 0;
+
+  for (const sentence of sentences) {
+    const sentenceWords = sentence.trim().split(/\s+/).length;
+    if (wordCount + sentenceWords > 100 && summary.length > 0) break;
+    summary += (summary.length > 0 ? ' ' : '') + sentence.trim();
+    wordCount += sentenceWords;
+  }
+
+  return summary.length > 0 ? summary : content.substring(0, 200).trim();
+}

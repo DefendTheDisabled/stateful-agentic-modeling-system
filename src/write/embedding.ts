@@ -1,0 +1,247 @@
+/**
+ * Module 2 — Embedding Generation (§4.5)
+ * EmbeddingProvider interface and NomicEmbeddingProvider implementation.
+ *
+ * ⚠ EmbeddingProvider is async — Promise<Float32Array | null> (HM-01-007)
+ * ⚠ Task prefixes required — search_document: for indexing, search_query: for retrieval (HM-01-006)
+ * ⚠ Circuit breaker: 3 consecutive failures → disable for 60s, then retry
+ */
+
+import type { EmbeddingProvider } from '../types.js';
+import { EMBEDDING_DOCUMENT_TIMEOUT_MS, EMBEDDING_QUERY_TIMEOUT_MS, EMBEDDING_DIMENSIONS } from '../constants.js';
+
+// Re-export the interface from types
+export type { EmbeddingProvider };
+
+/**
+ * Nomic-embed-text-v1.5 embedding provider via @huggingface/transformers v3+.
+ * Prepends task prefixes: search_document: for embedDocument, search_query: for embedQuery.
+ * Returns null on timeout or circuit breaker open.
+ */
+export class NomicEmbeddingProvider implements EmbeddingProvider {
+  readonly dimensions = EMBEDDING_DIMENSIONS;
+  readonly modelId = 'nomic-ai/nomic-embed-text-v1.5';
+
+  private pipeline: any = null;
+  private pipelinePromise: Promise<any> | null = null;
+  private consecutiveFailures = 0;
+  private disabledUntil: number = 0;
+  private static readonly MAX_CONSECUTIVE_FAILURES = 3;
+  private static readonly CIRCUIT_BREAKER_COOLDOWN_MS = 60_000;
+
+  /**
+   * Get or create the transformers pipeline (lazy, non-blocking).
+   * Returns null if model download fails or is in progress.
+   */
+  private async getPipeline(): Promise<any> {
+    if (this.pipeline) return this.pipeline;
+    if (this.pipelinePromise) return this.pipelinePromise;
+
+    this.pipelinePromise = (async () => {
+      try {
+        // Dynamic import to avoid blocking startup if model not available
+        const { pipeline } = await import('@huggingface/transformers');
+        this.pipeline = await pipeline('feature-extraction', this.modelId, {
+          dtype: 'q8',  // q8 quantization recommended for CPU (HM note)
+        } as any);
+        return this.pipeline;
+      } catch (err) {
+        console.warn(
+          `[SAMS] Embedding model unavailable — operating in FTS5-only mode. ` +
+          `Error: ${err instanceof Error ? err.message : String(err)}`
+        );
+        this.pipelinePromise = null;
+        return null;
+      }
+    })();
+
+    return this.pipelinePromise;
+  }
+
+  /**
+   * Check if circuit breaker is open (too many consecutive failures).
+   */
+  private isCircuitBreakerOpen(): boolean {
+    if (this.consecutiveFailures < NomicEmbeddingProvider.MAX_CONSECUTIVE_FAILURES) {
+      return false;
+    }
+    // Check cooldown
+    if (Date.now() >= this.disabledUntil) {
+      // Reset and allow retry
+      this.consecutiveFailures = 0;
+      this.disabledUntil = 0;
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Record a failure and potentially trip the circuit breaker.
+   */
+  private recordFailure(): void {
+    this.consecutiveFailures++;
+    if (this.consecutiveFailures >= NomicEmbeddingProvider.MAX_CONSECUTIVE_FAILURES) {
+      this.disabledUntil = Date.now() + NomicEmbeddingProvider.CIRCUIT_BREAKER_COOLDOWN_MS;
+    }
+  }
+
+  /**
+   * Record a success — resets failure counter.
+   */
+  private recordSuccess(): void {
+    this.consecutiveFailures = 0;
+  }
+
+  /**
+   * Core embedding logic with timeout and circuit breaker.
+   */
+  private async embed(text: string, prefix: string, timeoutMs: number): Promise<Float32Array | null> {
+    if (this.isCircuitBreakerOpen()) {
+      return null;
+    }
+
+    try {
+      const pipe = await this.getPipeline();
+      if (!pipe) {
+        this.recordFailure();
+        return null;
+      }
+
+      // Race inference against timeout
+      const result = await Promise.race([
+        pipe(`${prefix}${text}`, { pooling: 'mean', normalize: true }),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+      ]);
+
+      if (result === null) {
+        // Timeout
+        this.recordFailure();
+        return null;
+      }
+
+      // Extract Float32Array from pipeline output
+      const data = result.data ?? result?.tolist?.()[0];
+      if (!data) {
+        this.recordFailure();
+        return null;
+      }
+
+      const vec = data instanceof Float32Array ? data : new Float32Array(data);
+      this.recordSuccess();
+      return vec;
+    } catch (err) {
+      this.recordFailure();
+      return null;
+    }
+  }
+
+  /** Embed document text for indexing (prefix: search_document: ) */
+  async embedDocument(text: string): Promise<Float32Array | null> {
+    return this.embed(text, 'search_document: ', EMBEDDING_DOCUMENT_TIMEOUT_MS);
+  }
+
+  /** Embed query text for retrieval (prefix: search_query: ) */
+  async embedQuery(text: string): Promise<Float32Array | null> {
+    return this.embed(text, 'search_query: ', EMBEDDING_QUERY_TIMEOUT_MS);
+  }
+}
+
+/**
+ * Mock embedding provider for testing.
+ * Uses deterministic vectors from mock-embeddings.ts data or a hash-based generator.
+ */
+export class MockEmbeddingProvider implements EmbeddingProvider {
+  readonly dimensions = EMBEDDING_DIMENSIONS;
+  readonly modelId = 'mock-embed-test';
+
+  private documentEmbeddings: Map<string, Float32Array> = new Map();
+  private queryEmbeddings: Map<string, Float32Array> = new Map();
+
+  /** Track calls for testing */
+  embedDocumentCalls: string[] = [];
+  embedQueryCalls: string[] = [];
+
+  /** Configurable behavior */
+  shouldReturnNull = false;
+  private delayMs = 0;
+
+  /**
+   * Register a known embedding for a content string.
+   */
+  registerDocumentEmbedding(text: string, embedding: Float32Array): void {
+    this.documentEmbeddings.set(text, embedding);
+  }
+
+  /**
+   * Register a known embedding for a query string.
+   */
+  registerQueryEmbedding(text: string, embedding: Float32Array): void {
+    this.queryEmbeddings.set(text, embedding);
+  }
+
+  /**
+   * Set artificial delay (ms) to simulate model latency.
+   */
+  setDelay(ms: number): void {
+    this.delayMs = ms;
+  }
+
+  async embedDocument(text: string): Promise<Float32Array | null> {
+    this.embedDocumentCalls.push(text);
+    if (this.shouldReturnNull) return null;
+    if (this.delayMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, this.delayMs));
+    }
+
+    // Check for registered embedding (text without prefix — callers pass raw text)
+    const registered = this.documentEmbeddings.get(text);
+    if (registered) return registered;
+
+    // Generate a deterministic vector from the text
+    return generateDeterministicVector(`doc:${text}`);
+  }
+
+  async embedQuery(text: string): Promise<Float32Array | null> {
+    this.embedQueryCalls.push(text);
+    if (this.shouldReturnNull) return null;
+    if (this.delayMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, this.delayMs));
+    }
+
+    const registered = this.queryEmbeddings.get(text);
+    if (registered) return registered;
+
+    return generateDeterministicVector(`query:${text}`);
+  }
+}
+
+/**
+ * Generate a deterministic 768-dim vector from a seed string.
+ * Uses a simple hash-based approach for reproducibility.
+ */
+function generateDeterministicVector(seed: string, dimensions: number = EMBEDDING_DIMENSIONS): Float32Array {
+  const vec = new Float32Array(dimensions);
+  let hash = 0;
+  for (let i = 0; i < seed.length; i++) {
+    hash = ((hash << 5) - hash + seed.charCodeAt(i)) | 0;
+  }
+  for (let i = 0; i < dimensions; i++) {
+    hash = ((hash * 1103515245 + 12345) & 0x7fffffff);
+    vec[i] = (hash / 0x7fffffff) * 2 - 1;
+  }
+  // L2 normalize
+  let norm = 0;
+  for (let i = 0; i < dimensions; i++) norm += vec[i] * vec[i];
+  norm = Math.sqrt(norm);
+  if (norm > 0) {
+    for (let i = 0; i < dimensions; i++) vec[i] /= norm;
+  }
+  return vec;
+}
+
+/**
+ * Factory function to create the default embedding provider.
+ */
+export function createEmbeddingProvider(): EmbeddingProvider {
+  return new NomicEmbeddingProvider();
+}
