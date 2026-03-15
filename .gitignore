@@ -1,0 +1,7 @@
+node_modules/
+.test-bootstrap/
+.test-export/
+*.db
+*.db-wal
+*.db-shm
+test-output.txt
