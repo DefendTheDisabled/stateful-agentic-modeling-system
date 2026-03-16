@@ -389,9 +389,9 @@ export interface GetContextInput {
 /** sams_get_context output (§5.1) */
 export type GetContextOutput = InjectionState;
 
-/** sams_search input (§5.1) */
+/** sams_search input (§5.1, CP-012: query optional, new filter params) */
 export interface SearchInput {
-  query: string;
+  query?: string;
   type?: EntryType;
   section?: string;
   subject_type?: SubjectType;
@@ -403,20 +403,31 @@ export interface SearchInput {
   cross_project?: boolean;
   project_group?: string;
   include_scoring?: boolean;
+  /** Filter by author type (e.g., 'agent', 'system', 'user') — CP-012.01 */
+  actor_type?: ActorType;
+  /** Filter by author identity (e.g., 'Principal-Opus', 'state-manager') — CP-012.01 */
+  actor_id?: string;
+  /** Minimum confidence threshold (0.0-1.0) — CP-012.01 */
+  confidence_min?: number;
+  /** Filter by tags. Returns entries where tags JSON array contains ALL specified tags (AND semantics) — CP-012.05 */
+  tags?: string[];
 }
 
-/** Individual search result */
+/** Individual search result (CP-012: score/highlight optional — absent in query-omitted mode) */
 export interface SearchResult {
   entry_id: string;
   type: EntryType;
   section: string | null;
   title: string | null;
   content: string;
-  score: number;
-  highlight: string;
+  /** Present only when query is provided (search mode) */
+  score?: number;
+  /** Present only when query is provided (search mode) */
+  highlight?: string;
   project_id: string;
   confidence: number;
   staleness_days: number;
+  /** Present only when query is provided AND include_scoring=true */
   scoring_breakdown?: ScoringBreakdown;
 }
 
@@ -435,11 +446,12 @@ export interface ScoringBreakdown {
   final_score: number;
 }
 
-/** sams_search output */
+/** sams_search output (CP-012: query_expanded absent in query-omitted mode) */
 export interface SearchOutput {
   results: SearchResult[];
   total_matches: number;
-  query_expanded: string;
+  /** Present only when query is provided (search mode) */
+  query_expanded?: string;
 }
 
 /** sams_write input (§4.1) */
@@ -565,28 +577,6 @@ export interface GetStateInput {
   include_history?: boolean;
   include_lineage?: boolean;
   include_related?: boolean;
-}
-
-/** sams_query input (§5.1) */
-export interface QueryInput {
-  type?: EntryType;
-  section?: string;
-  since?: string;
-  actor_type?: ActorType;
-  actor_id?: string;
-  subject_type?: SubjectType;
-  subject_id?: string;
-  epistemic_status?: EpistemicStatus;
-  confidence_min?: number;
-  include_archived?: boolean;
-  max_results?: number;
-}
-
-/** sams_delta input (§5.1) */
-export interface DeltaInput {
-  since: string;
-  type?: EntryType;
-  section?: string;
 }
 
 /** sams_sql input (§5.1) */

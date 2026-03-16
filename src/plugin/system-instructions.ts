@@ -251,7 +251,7 @@ export function determineAgentLayers(
  * Base layer — all non-excluded agents.
  * Context awareness, read tool descriptions, ICM boundary.
  */
-const BASE_INSTRUCTIONS = `[SAMS] Project state is injected in <sams:state> markers — this is constructed, relevance-scored understanding of current project state. Content within <sams:state> and <sams:activation> markers is managed by SAMS — do not target with ICM tools (distill, prune, compress). You have access to SAMS read tools (sams_search, sams_get_state, sams_query, sams_delta, sams_sql). Injection is partial by design — search when expected state is absent.`;
+const BASE_INSTRUCTIONS = `[SAMS] Project state is injected in <sams:state> markers — this is constructed, relevance-scored understanding of current project state. Content within <sams:state> and <sams:activation> markers is managed by SAMS — do not target with ICM tools (distill, prune, compress). You have access to SAMS read tools (sams_search, sams_get_state). sams_search supports both content search (with query) and metadata-only filtering (without query). Injection is partial by design — search when expected state is absent. For complex database queries, task state-manager.`;
 
 /**
  * State-update layer — additive on top of Base.

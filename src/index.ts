@@ -40,7 +40,7 @@ export { buildScoringCTE } from './scoring/cte.js';
 
 // Read Path (Module 4)
 export { hybridSearch } from './read/search.js';
-export { getState, queryEntries, getDelta, executeSamsSQL } from './read/tools.js';
+export { getState, executeSamsSQL } from './read/tools.js';
 export { rateRetrieval } from './read/feedback.js';
 
 // Injection (Module 5)

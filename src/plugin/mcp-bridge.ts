@@ -19,13 +19,13 @@ import type {
   SearchInput, SearchOutput,
   GetStateInput,
   GetContextInput, GetContextOutput,
-  QueryInput, DeltaInput, SqlInput,
+  SqlInput,
   RateRetrievalInput, RateRetrievalOutput,
   SessionContext,
 } from '../types.js';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
 import { hybridSearch } from '../read/search.js';
-import { getState, queryEntries, getDelta, executeSamsSQL } from '../read/tools.js';
+import { getState, executeSamsSQL } from '../read/tools.js';
 import { rateRetrieval } from '../read/feedback.js';
 import { getContext } from '../injection/pipeline.js';
 
@@ -50,7 +50,7 @@ export interface MCPBridgeDeps {
 // ─── Tool Registration ──────────────────────────────────────
 
 /**
- * Create all 11 SAMS tool definitions for MCP registration.
+ * Create all 9 SAMS tool definitions for MCP registration (CP-012: sams_query and sams_delta removed).
  * Each tool validates input, calls the underlying module function, and formats output.
  */
 export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
@@ -91,8 +91,20 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     },
     {
       name: 'sams_search',
-      description: 'Hybrid search across state entries (FTS5 + vector + importance)',
-      inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+      description: 'Search and filter state entries. When query is provided: hybrid FTS5+vector search with RRF fusion ranking. When query is omitted: structured metadata filter returning entries by modified_at DESC.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Search query (optional — omit for metadata-only filtering)' },
+          type: { type: 'string' },
+          section: { type: 'string' },
+          actor_type: { type: 'string', description: 'Filter by author type' },
+          actor_id: { type: 'string', description: 'Filter by author identity' },
+          confidence_min: { type: 'number', description: 'Minimum confidence threshold (0.0-1.0)' },
+          tags: { type: 'array', items: { type: 'string' }, description: 'Filter by tags (AND semantics)' },
+        },
+        required: [],
+      },
       handler: async (params) => {
         // Pass session context for phase-aware importance scoring and decay
         // Read current_phase and project_id from project_meta (same source as injection pipeline)
@@ -127,22 +139,6 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
       },
     },
     {
-      name: 'sams_query',
-      description: 'Query state entries by type, section, and other filters',
-      inputSchema: { type: 'object', properties: {} },
-      handler: async (params) => {
-        return queryEntries(db, params as unknown as QueryInput);
-      },
-    },
-    {
-      name: 'sams_delta',
-      description: 'Get changes since a specified timestamp',
-      inputSchema: { type: 'object', properties: { since: { type: 'string' } }, required: ['since'] },
-      handler: async (params) => {
-        return getDelta(db, params as unknown as DeltaInput);
-      },
-    },
-    {
       name: 'sams_sql',
       description: 'Execute governed SQL queries against SAMS database',
       inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
@@ -165,9 +161,11 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
 /**
  * Start the MCP Bridge server (optional, secondary interface).
  * Phase 1: Creates tool definitions; actual MCP server transport deferred.
+ * CP-012: MCP Bridge agents get all tools including sams_get_context.
  */
 export function startMCPBridge(deps: MCPBridgeDeps): MCPToolDefinition[] {
   const tools = createMCPTools(deps);
   // Phase 1: Return tool definitions. Actual stdio MCP server implementation deferred.
+  // MCP Bridge mode: all tools available (hooks unavailable, agents need manual access)
   return tools;
 }

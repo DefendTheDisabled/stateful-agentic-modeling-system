@@ -148,7 +148,7 @@ describe('RRF fusion', () => {
     });
 
     for (let i = 1; i < result.results.length; i++) {
-      expect(result.results[i].score).toBeLessThanOrEqual(result.results[i - 1].score);
+      expect(result.results[i].score!).toBeLessThanOrEqual(result.results[i - 1].score!);
     }
   });
 });
@@ -334,7 +334,7 @@ describe('Scoring breakdown', () => {
 
     for (const r of result.results) {
       if (r.scoring_breakdown) {
-        expect(Math.abs(r.score - r.scoring_breakdown.final_score)).toBeLessThan(0.0001);
+        expect(Math.abs(r.score! - r.scoring_breakdown.final_score)).toBeLessThan(0.0001);
       }
     }
   });
@@ -436,7 +436,7 @@ describe('Search result fields', () => {
 
     for (const r of result.results) {
       // Highlight should contain the search term (possibly bolded)
-      const highlightLower = r.highlight.toLowerCase();
+      const highlightLower = r.highlight!.toLowerCase();
       expect(highlightLower.includes('deposition')).toBe(true);
     }
   });
@@ -462,5 +462,436 @@ describe('Performance', () => {
     const elapsed = performance.now() - start;
 
     expect(elapsed).toBeLessThan(50);
+  });
+});
+
+// ─── CP-012: Query-optional mode tests ──────────────────────
+
+describe('Query-optional mode (CP-012)', () => {
+  test('returns entries when query is omitted (undefined)', async () => {
+    const result = await hybridSearch(db, {
+      max_results: 5,
+    });
+
+    expect(result.results.length).toBeGreaterThan(0);
+    expect(result.results.length).toBeLessThanOrEqual(5);
+  });
+
+  test('returns entries when query is empty string', async () => {
+    const result = await hybridSearch(db, {
+      query: '',
+      max_results: 5,
+    });
+
+    expect(result.results.length).toBeGreaterThan(0);
+  });
+
+  test('returns entries when query is whitespace-only', async () => {
+    const result = await hybridSearch(db, {
+      query: '   ',
+      max_results: 5,
+    });
+
+    expect(result.results.length).toBeGreaterThan(0);
+  });
+
+  test('results ordered by modified_at DESC in query-omitted mode', async () => {
+    const result = await hybridSearch(db, {
+      max_results: 13,
+    });
+
+    for (let i = 1; i < result.results.length; i++) {
+      const prev = result.results[i - 1];
+      const curr = result.results[i];
+      // Check entry modified_at via DB (SearchResult doesn't expose modified_at)
+      const prevEntry = db.query<{ modified_at: string; entry_id: string }, [string]>(
+        'SELECT modified_at, entry_id FROM state_entries WHERE entry_id = ?'
+      ).get(prev.entry_id);
+      const currEntry = db.query<{ modified_at: string; entry_id: string }, [string]>(
+        'SELECT modified_at, entry_id FROM state_entries WHERE entry_id = ?'
+      ).get(curr.entry_id);
+
+      if (prevEntry && currEntry) {
+        if (prevEntry.modified_at === currEntry.modified_at) {
+          expect(prevEntry.entry_id <= currEntry.entry_id).toBe(true);
+        } else {
+          expect(prevEntry.modified_at >= currEntry.modified_at).toBe(true);
+        }
+      }
+    }
+  });
+
+  test('score field is ABSENT (undefined) in query-omitted mode', async () => {
+    const result = await hybridSearch(db, {
+      max_results: 3,
+    });
+
+    for (const r of result.results) {
+      expect(r.score).toBeUndefined();
+    }
+  });
+
+  test('highlight field is ABSENT (undefined) in query-omitted mode', async () => {
+    const result = await hybridSearch(db, {
+      max_results: 3,
+    });
+
+    for (const r of result.results) {
+      expect(r.highlight).toBeUndefined();
+    }
+  });
+
+  test('scoring_breakdown field is ABSENT in query-omitted mode even with include_scoring', async () => {
+    const result = await hybridSearch(db, {
+      max_results: 3,
+      include_scoring: true,
+    });
+
+    for (const r of result.results) {
+      expect(r.scoring_breakdown).toBeUndefined();
+    }
+  });
+
+  test('query_expanded field is ABSENT in query-omitted mode', async () => {
+    const result = await hybridSearch(db, {
+      max_results: 3,
+    });
+
+    expect(result.query_expanded).toBeUndefined();
+  });
+
+  test('total_matches reflects filtered count in query-omitted mode', async () => {
+    const allResult = await hybridSearch(db, { max_results: 20 });
+    const typeResult = await hybridSearch(db, { type: 'decision', max_results: 20 });
+
+    expect(allResult.total_matches).toBeGreaterThan(0);
+    expect(typeResult.total_matches).toBeGreaterThan(0);
+    expect(typeResult.total_matches).toBeLessThanOrEqual(allResult.total_matches);
+  });
+
+  test('entry metadata fields are always present in query-omitted mode', async () => {
+    const result = await hybridSearch(db, {
+      max_results: 3,
+    });
+
+    for (const r of result.results) {
+      expect(r.entry_id).toBeDefined();
+      expect(r.type).toBeDefined();
+      expect(r.content).toBeDefined();
+      expect(r.project_id).toBeDefined();
+      expect(typeof r.confidence).toBe('number');
+      expect(typeof r.staleness_days).toBe('number');
+    }
+  });
+
+  test('max_results limits output in query-omitted mode', async () => {
+    const result = await hybridSearch(db, {
+      max_results: 2,
+    });
+
+    expect(result.results.length).toBeLessThanOrEqual(2);
+  });
+
+  test('filter by type in query-omitted mode', async () => {
+    const result = await hybridSearch(db, {
+      type: 'observation',
+      max_results: 10,
+    });
+
+    expect(result.results.length).toBeGreaterThan(0);
+    for (const r of result.results) {
+      expect(r.type).toBe('observation');
+    }
+  });
+
+  test('filter by section in query-omitted mode', async () => {
+    const result = await hybridSearch(db, {
+      section: 'decisions',
+      max_results: 10,
+    });
+
+    expect(result.results.length).toBeGreaterThan(0);
+    for (const r of result.results) {
+      expect(r.section).toBe('decisions');
+    }
+  });
+
+  test('include_archived works in query-omitted mode', async () => {
+    // Invalidate an entry
+    db.query<null, [string, string]>(
+      'UPDATE state_entries SET invalid_at = ? WHERE entry_id = ?'
+    ).run('2026-03-06T12:00:00', 'test-entry-007');
+
+    const withoutArchived = await hybridSearch(db, { include_archived: false, max_results: 20 });
+    const withArchived = await hybridSearch(db, { include_archived: true, max_results: 20 });
+
+    // Restore
+    db.query<null, [string]>(
+      'UPDATE state_entries SET invalid_at = NULL WHERE entry_id = ?'
+    ).run('test-entry-007');
+
+    expect(withArchived.total_matches).toBeGreaterThanOrEqual(withoutArchived.total_matches);
+  });
+
+  test('filter by since in query-omitted mode', async () => {
+    const result = await hybridSearch(db, {
+      since: '2026-03-05T00:00:00',
+      max_results: 20,
+    });
+
+    for (const r of result.results) {
+      const entry = db.query<{ modified_at: string }, [string]>(
+        'SELECT modified_at FROM state_entries WHERE entry_id = ?'
+      ).get(r.entry_id);
+      if (entry) {
+        expect(entry.modified_at >= '2026-03-05T00:00:00').toBe(true);
+      }
+    }
+  });
+});
+
+// ─── CP-012: New filter parameters ──────────────────────────
+
+describe('New filter parameters (CP-012)', () => {
+  // ─── actor_type filter ─────────────────────────
+  test('filter by actor_type in query-omitted mode', async () => {
+    const result = await hybridSearch(db, {
+      actor_type: 'user',
+      max_results: 10,
+    });
+
+    // test-entry-010 has actor_type='user'
+    expect(result.results.length).toBe(1);
+    expect(result.results[0].entry_id).toBe('test-entry-010');
+  });
+
+  test('filter by actor_type=agent in query-omitted mode', async () => {
+    const result = await hybridSearch(db, {
+      actor_type: 'agent',
+      max_results: 20,
+    });
+
+    // 12 of 13 entries are 'agent' (all except test-entry-010)
+    expect(result.results.length).toBe(12);
+  });
+
+  test('filter by actor_type in search mode', async () => {
+    const result = await hybridSearch(db, {
+      query: 'depositions',
+      actor_type: 'agent',
+      max_results: 10,
+    });
+
+    // All results should be from agent actor_type
+    for (const r of result.results) {
+      const entry = db.query<{ actor_type: string }, [string]>(
+        'SELECT actor_type FROM state_entries WHERE entry_id = ?'
+      ).get(r.entry_id);
+      if (entry) {
+        expect(entry.actor_type).toBe('agent');
+      }
+    }
+  });
+
+  // ─── actor_id filter ──────────────────────────
+  test('filter by actor_id in query-omitted mode', async () => {
+    const result = await hybridSearch(db, {
+      actor_id: 'Associate-Gemini',
+      max_results: 10,
+    });
+
+    // test-entry-003 has actor_id='Associate-Gemini'
+    expect(result.results.length).toBe(1);
+    expect(result.results[0].entry_id).toBe('test-entry-003');
+  });
+
+  test('filter by actor_id in search mode', async () => {
+    const result = await hybridSearch(db, {
+      query: 'depositions',
+      actor_id: 'Associate-Gemini',
+      max_results: 10,
+    });
+
+    for (const r of result.results) {
+      const entry = db.query<{ actor_id: string }, [string]>(
+        'SELECT actor_id FROM state_entries WHERE entry_id = ?'
+      ).get(r.entry_id);
+      if (entry) {
+        expect(entry.actor_id).toBe('Associate-Gemini');
+      }
+    }
+  });
+
+  // ─── confidence_min filter ────────────────────
+  test('filter by confidence_min in query-omitted mode', async () => {
+    const result = await hybridSearch(db, {
+      confidence_min: 0.9,
+      max_results: 20,
+    });
+
+    // Entries with confidence >= 0.9: 001(0.9), 002(0.98), 006(0.92), 010(0.95), 012(0.92)
+    expect(result.results.length).toBe(5);
+    for (const r of result.results) {
+      expect(r.confidence).toBeGreaterThanOrEqual(0.9);
+    }
+  });
+
+  test('filter by confidence_min=0.95 in query-omitted mode', async () => {
+    const result = await hybridSearch(db, {
+      confidence_min: 0.95,
+      max_results: 20,
+    });
+
+    // Entries with confidence >= 0.95: 002(0.98), 010(0.95)
+    expect(result.results.length).toBe(2);
+    for (const r of result.results) {
+      expect(r.confidence).toBeGreaterThanOrEqual(0.95);
+    }
+  });
+
+  test('filter by confidence_min in search mode', async () => {
+    const result = await hybridSearch(db, {
+      query: 'depositions',
+      confidence_min: 0.9,
+      max_results: 10,
+    });
+
+    for (const r of result.results) {
+      expect(r.confidence).toBeGreaterThanOrEqual(0.9);
+    }
+  });
+
+  // ─── tags filter ──────────────────────────────
+  test('filter by single tag in query-omitted mode', async () => {
+    const result = await hybridSearch(db, {
+      tags: ['depositions'],
+      max_results: 20,
+    });
+
+    // Entries with 'depositions' tag: 003, 008
+    expect(result.results.length).toBeGreaterThanOrEqual(1);
+    for (const r of result.results) {
+      const entry = db.query<{ tags: string }, [string]>(
+        'SELECT tags FROM state_entries WHERE entry_id = ?'
+      ).get(r.entry_id);
+      if (entry && entry.tags) {
+        const tags: string[] = JSON.parse(entry.tags);
+        expect(tags).toContain('depositions');
+      }
+    }
+  });
+
+  test('filter by multiple tags uses AND semantics', async () => {
+    const result = await hybridSearch(db, {
+      tags: ['discovery', 'depositions'],
+      max_results: 20,
+    });
+
+    // Only entries with BOTH 'discovery' AND 'depositions' in tags
+    for (const r of result.results) {
+      const entry = db.query<{ tags: string }, [string]>(
+        'SELECT tags FROM state_entries WHERE entry_id = ?'
+      ).get(r.entry_id);
+      if (entry && entry.tags) {
+        const tags: string[] = JSON.parse(entry.tags);
+        expect(tags).toContain('discovery');
+        expect(tags).toContain('depositions');
+      }
+    }
+  });
+
+  test('filter by non-existent tag returns empty results', async () => {
+    const result = await hybridSearch(db, {
+      tags: ['nonexistent-tag-xyz'],
+      max_results: 20,
+    });
+
+    expect(result.results.length).toBe(0);
+  });
+
+  test('filter by tags in search mode', async () => {
+    const result = await hybridSearch(db, {
+      query: 'depositions',
+      tags: ['depositions'],
+      max_results: 10,
+    });
+
+    for (const r of result.results) {
+      const entry = db.query<{ tags: string }, [string]>(
+        'SELECT tags FROM state_entries WHERE entry_id = ?'
+      ).get(r.entry_id);
+      if (entry && entry.tags) {
+        const tags: string[] = JSON.parse(entry.tags);
+        expect(tags).toContain('depositions');
+      }
+    }
+  });
+
+  // ─── Combined filters ────────────────────────
+  test('combine actor_type and confidence_min filters', async () => {
+    const result = await hybridSearch(db, {
+      actor_type: 'agent',
+      confidence_min: 0.9,
+      max_results: 20,
+    });
+
+    // agent AND confidence >= 0.9: 001(0.9), 002(0.98), 006(0.92), 012(0.92)
+    // (010 is user, not agent)
+    expect(result.results.length).toBe(4);
+    for (const r of result.results) {
+      expect(r.confidence).toBeGreaterThanOrEqual(0.9);
+    }
+  });
+
+  test('combine type, actor_id, and tags filters', async () => {
+    const result = await hybridSearch(db, {
+      actor_id: 'Principal-Opus',
+      tags: ['strategy'],
+      max_results: 20,
+    });
+
+    // Principal-Opus entries with 'strategy' tag: test-entry-001 (strategy, motion-practice, summary-judgment)
+    expect(result.results.length).toBeGreaterThanOrEqual(1);
+    for (const r of result.results) {
+      const entry = db.query<{ actor_id: string; tags: string }, [string]>(
+        'SELECT actor_id, tags FROM state_entries WHERE entry_id = ?'
+      ).get(r.entry_id);
+      if (entry) {
+        expect(entry.actor_id).toBe('Principal-Opus');
+        const tags: string[] = JSON.parse(entry.tags);
+        expect(tags).toContain('strategy');
+      }
+    }
+  });
+
+  test('combine all new filters together', async () => {
+    const result = await hybridSearch(db, {
+      actor_type: 'agent',
+      actor_id: 'Principal-Opus',
+      confidence_min: 0.85,
+      tags: ['strategy'],
+      max_results: 20,
+    });
+
+    // Principal-Opus, agent, confidence >= 0.85, has 'strategy' tag
+    // test-entry-001: agent, Principal-Opus, 0.90, tags=[strategy, motion-practice, summary-judgment] ✓
+    expect(result.results.length).toBeGreaterThanOrEqual(1);
+    for (const r of result.results) {
+      expect(r.confidence).toBeGreaterThanOrEqual(0.85);
+    }
+  });
+
+  test('new filters work with existing filters', async () => {
+    const result = await hybridSearch(db, {
+      type: 'decision',
+      actor_type: 'agent',
+      confidence_min: 0.85,
+      max_results: 20,
+    });
+
+    for (const r of result.results) {
+      expect(r.type).toBe('decision');
+      expect(r.confidence).toBeGreaterThanOrEqual(0.85);
+    }
   });
 });

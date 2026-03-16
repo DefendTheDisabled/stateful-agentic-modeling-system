@@ -416,6 +416,64 @@ export function registerPlugin(): {
   };
 }
 
+// ─── CP-012: Role-Based Tool Registration ──────────────────
+
+/**
+ * Agent role categories for tool access (CP-012.02, CP-012.03).
+ *
+ * - regular: sams_search + sams_get_state only
+ * - state-manager: full set (all read + write tools)
+ * - mcp-bridge: full set + sams_get_context (hooks unavailable)
+ */
+export type AgentToolRole = 'regular' | 'state-manager' | 'mcp-bridge';
+
+/**
+ * Determine agent tool role based on agent name.
+ * State-manager identified by agent name matching 'state-manager' or 'state_manager'.
+ */
+export function getAgentToolRole(agentName: string): AgentToolRole {
+  const lower = agentName.toLowerCase();
+  if (lower.includes('state-manager') || lower.includes('state_manager')) {
+    return 'state-manager';
+  }
+  return 'regular';
+}
+
+/** Tool names for each role (CP-012) */
+const REGULAR_TOOLS = new Set(['sams_search', 'sams_get_state']);
+const STATE_MANAGER_TOOLS = new Set([
+  'sams_search', 'sams_get_state', 'sams_sql',
+  'sams_write', 'sams_update', 'sams_supersede', 'sams_merge',
+  'sams_rate_retrieval',
+]);
+const MCP_BRIDGE_TOOLS = new Set([
+  ...STATE_MANAGER_TOOLS,
+  'sams_get_context',
+]);
+
+/**
+ * Get the set of tool names available for a given role.
+ */
+export function getToolsForRole(role: AgentToolRole): Set<string> {
+  switch (role) {
+    case 'state-manager': return STATE_MANAGER_TOOLS;
+    case 'mcp-bridge': return MCP_BRIDGE_TOOLS;
+    case 'regular':
+    default: return REGULAR_TOOLS;
+  }
+}
+
+/**
+ * Filter a list of tool definitions to only include tools for the given role.
+ */
+export function filterToolsForRole<T extends { name: string }>(
+  tools: T[],
+  role: AgentToolRole,
+): T[] {
+  const allowed = getToolsForRole(role);
+  return tools.filter(t => allowed.has(t.name));
+}
+
 // ─── Helpers ────────────────────────────────────────────────
 
 /** Generate a project ID from the path */

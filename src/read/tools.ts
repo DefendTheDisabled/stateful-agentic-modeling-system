@@ -1,6 +1,10 @@
 /**
  * Module 4 — Read Tools (§5.1)
- * sams_get_state, sams_query, sams_delta, sams_sql
+ * sams_get_state, sams_sql
+ *
+ * CP-012: sams_query and sams_delta removed. Query functionality absorbed
+ * into sams_search (query-optional mode). Delta functionality available
+ * via sams_sql with change-tracking SQL patterns.
  *
  * ⚠ sams_sql 5-layer security (HM-01-004):
  *   Layer 1: readonly connection for reads
@@ -15,7 +19,7 @@
 import { Database } from 'bun:sqlite';
 import type {
   GetStateInput, StateEntry,
-  QueryInput, DeltaInput, SqlInput,
+  SqlInput,
   SessionContext,
   EpistemicStatus,
   ContributionType,
@@ -97,17 +101,6 @@ interface CoactivationRow {
   coactivation_count: number;
 }
 
-/** Delta change entry */
-interface DeltaChange {
-  entry_id: string;
-  change_type: 'NEW' | 'UPDATED' | 'SUPERSEDED';
-  type: string;
-  title: string | null;
-  created_at?: string;
-  fields_changed?: string[];
-  superseded_by?: string;
-}
-
 /**
  * Retrieve full content of specific state entries by ID (§5.1 sams_get_state).
  * Direct lookup by entry_ids — bypasses tier filtering.
@@ -178,207 +171,6 @@ export function getState(
   });
 
   return { entries: result };
-}
-
-/**
- * Query entries by structured metadata filters (§5.1 sams_query).
- * When no filters: returns up to max_results current entries ordered by modified_at DESC.
- */
-export function queryEntries(
-  db: Database,
-  input: QueryInput,
-): { entries: any[]; count: number } {
-  const maxResults = input.max_results ?? 20;
-  const conditions: string[] = [];
-  const params: (string | number)[] = [];
-
-  // Default: exclude invalidated entries
-  if (!input.include_archived) {
-    conditions.push('invalid_at IS NULL');
-  }
-
-  if (input.type) {
-    conditions.push('type = ?');
-    params.push(input.type);
-  }
-
-  if (input.section) {
-    conditions.push('(section = ? OR section LIKE ? || \'/%\')');
-    params.push(input.section, input.section);
-  }
-
-  if (input.since) {
-    conditions.push('modified_at >= ?');
-    params.push(input.since);
-  }
-
-  if (input.actor_type) {
-    conditions.push('actor_type = ?');
-    params.push(input.actor_type);
-  }
-
-  if (input.actor_id) {
-    conditions.push('actor_id = ?');
-    params.push(input.actor_id);
-  }
-
-  if (input.subject_type) {
-    conditions.push('subject_type = ?');
-    params.push(input.subject_type);
-  }
-
-  if (input.subject_id) {
-    conditions.push('subject_id = ?');
-    params.push(input.subject_id);
-  }
-
-  if (input.epistemic_status) {
-    conditions.push('epistemic_status = ?');
-    params.push(input.epistemic_status);
-  }
-
-  if (input.confidence_min !== undefined && input.confidence_min !== null) {
-    conditions.push('confidence >= ?');
-    params.push(input.confidence_min);
-  }
-
-  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-
-  // Get count
-  const countRow = db.query<{ cnt: number }, (string | number)[]>(
-    `SELECT COUNT(*) as cnt FROM state_entries ${whereClause}`
-  ).get(...params);
-  const count = countRow?.cnt ?? 0;
-
-  // Get entries with deterministic tie-breaking (HM-03-012)
-  const entries = db.query<EntryDBRow, (string | number)[]>(
-    `SELECT * FROM state_entries ${whereClause}
-     ORDER BY modified_at DESC, entry_id ASC
-     LIMIT ?`
-  ).all(...params, maxResults);
-
-  const result = entries.map(entry => {
-    const obj: any = { ...entry };
-    if (obj.tags) { try { obj.tags = JSON.parse(obj.tags); } catch { /* keep raw */ } }
-    if (obj.triggers) { try { obj.triggers = JSON.parse(obj.triggers); } catch { /* keep raw */ } }
-    if (obj.metadata) { try { obj.metadata = JSON.parse(obj.metadata); } catch { /* keep raw */ } }
-    return obj;
-  });
-
-  return { entries: result, count };
-}
-
-/**
- * What changed since a given timestamp (§5.1 sams_delta).
- * Groups changes by NEW / UPDATED / SUPERSEDED.
- */
-export function getDelta(
-  db: Database,
-  input: DeltaInput,
-): {
-  changes: DeltaChange[];
-  period: { since: string; until: string };
-  summary: { new: number; updated: number; superseded: number };
-} {
-  const since = input.since;
-  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-
-  const conditions: string[] = ['modified_at >= ?'];
-  const params: (string | number)[] = [since];
-
-  if (input.type) {
-    conditions.push('type = ?');
-    params.push(input.type);
-  }
-
-  if (input.section) {
-    conditions.push('(section = ? OR section LIKE ? || \'/%\')');
-    params.push(input.section, input.section);
-  }
-
-  const whereClause = conditions.join(' AND ');
-
-  // Get all entries modified since the timestamp
-  const entries = db.query<{
-    entry_id: string;
-    type: string;
-    title: string | null;
-    created_at: string;
-    modified_at: string;
-    invalid_at: string | null;
-    supersedes_id: number | null;
-    version: number;
-  }, (string | number)[]>(
-    `SELECT entry_id, type, title, created_at, modified_at, invalid_at, supersedes_id, version
-     FROM state_entries
-     WHERE ${whereClause}
-     ORDER BY modified_at DESC, entry_id ASC`
-  ).all(...params);
-
-  const changes: DeltaChange[] = [];
-  let newCount = 0, updatedCount = 0, supersededCount = 0;
-
-  for (const entry of entries) {
-    if (entry.invalid_at && entry.invalid_at >= since) {
-      // SUPERSEDED — entry was invalidated during this period
-      // Find what superseded it
-      const supersedingEntry = db.query<{ entry_id: string }, [number]>(
-        `SELECT entry_id FROM state_entries WHERE supersedes_id = (
-           SELECT id FROM state_entries WHERE entry_id = ?
-         )`
-      ).get(entry.entry_id as any); // entry_id in the outer query matches by name
-
-      // Alternative: look up by supersedes_id pointing to this entry's id
-      const superseder = db.query<{ entry_id: string }, [string]>(
-        `SELECT se2.entry_id FROM state_entries se2
-         JOIN state_entries se1 ON se2.supersedes_id = se1.id
-         WHERE se1.entry_id = ?`
-      ).get(entry.entry_id);
-
-      changes.push({
-        entry_id: entry.entry_id,
-        change_type: 'SUPERSEDED',
-        type: entry.type,
-        title: entry.title,
-        superseded_by: superseder?.entry_id,
-      });
-      supersededCount++;
-    } else if (entry.created_at >= since) {
-      // NEW — created during this period
-      changes.push({
-        entry_id: entry.entry_id,
-        change_type: 'NEW',
-        type: entry.type,
-        title: entry.title,
-        created_at: entry.created_at,
-      });
-      newCount++;
-    } else if (entry.version > 1 || entry.modified_at > entry.created_at) {
-      // UPDATED — existed before but modified during this period
-      // Get changed fields from state_history
-      const historyRows = db.query<{ field_changed: string }, [string, string]>(
-        `SELECT DISTINCT sh.field_changed
-         FROM state_history sh
-         JOIN state_entries se ON sh.state_entry_id = se.id
-         WHERE se.entry_id = ? AND sh.created_at >= ?`
-      ).all(entry.entry_id, since);
-
-      changes.push({
-        entry_id: entry.entry_id,
-        change_type: 'UPDATED',
-        type: entry.type,
-        title: entry.title,
-        fields_changed: historyRows.map(r => r.field_changed),
-      });
-      updatedCount++;
-    }
-  }
-
-  return {
-    changes,
-    period: { since, until: now },
-    summary: { new: newCount, updated: updatedCount, superseded: supersededCount },
-  };
 }
 
 // ─── sams_sql Security ──────────────────────────────────────────

@@ -1,7 +1,8 @@
 /**
  * Module 4 — Read Tools Tests
  *
- * Tests: getState, queryEntries, getDelta, executeSamsSQL
+ * Tests: getState, executeSamsSQL
+ * CP-012: queryEntries and getDelta removed (absorbed into sams_search / sams_sql)
  * Includes sams_sql security: readonly success, write rejection, governed write, EXPLAIN
  */
 
@@ -9,7 +10,7 @@ import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { createTestDb, seedEntries, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
-import { getState, queryEntries, getDelta, executeSamsSQL } from '../../src/read/tools.js';
+import { getState, executeSamsSQL } from '../../src/read/tools.js';
 import { openReadonly } from '../../src/core/database.js';
 import { SqlSecurityError } from '../../src/errors.js';
 
@@ -160,208 +161,6 @@ describe('getState', () => {
     });
 
     expect(result.entries.length).toBe(2);
-  });
-});
-
-// ─── queryEntries tests ──────────────────────────────────────
-
-describe('queryEntries', () => {
-  test('query by type', () => {
-    const result = queryEntries(db, { type: 'decision' });
-
-    expect(result.entries.length).toBeGreaterThan(0);
-    for (const e of result.entries) {
-      expect(e.type).toBe('decision');
-    }
-  });
-
-  test('query by section', () => {
-    const result = queryEntries(db, { section: 'observations' });
-
-    expect(result.entries.length).toBeGreaterThan(0);
-    for (const e of result.entries) {
-      expect(e.section).toBe('observations');
-    }
-  });
-
-  test('query by actor_type', () => {
-    const result = queryEntries(db, { actor_type: 'user' });
-
-    expect(result.entries.length).toBeGreaterThan(0);
-    for (const e of result.entries) {
-      expect(e.actor_type).toBe('user');
-    }
-  });
-
-  test('query by subject_type and subject_id', () => {
-    const result = queryEntries(db, {
-      subject_type: 'agent',
-      subject_id: 'opposing-counsel-blake',
-    });
-
-    expect(result.entries.length).toBe(1);
-    expect(result.entries[0].entry_id).toBe('test-entry-003');
-  });
-
-  test('query by epistemic_status', () => {
-    const result = queryEntries(db, { epistemic_status: 'hypothesis' });
-
-    expect(result.entries.length).toBeGreaterThan(0);
-    for (const e of result.entries) {
-      expect(e.epistemic_status).toBe('hypothesis');
-    }
-  });
-
-  test('query by confidence_min', () => {
-    const result = queryEntries(db, { confidence_min: 0.9 });
-
-    expect(result.entries.length).toBeGreaterThan(0);
-    for (const e of result.entries) {
-      expect(e.confidence).toBeGreaterThanOrEqual(0.9);
-    }
-  });
-
-  test('query by since timestamp', () => {
-    const result = queryEntries(db, { since: '2026-03-05T00:00:00' });
-
-    for (const e of result.entries) {
-      expect(e.modified_at >= '2026-03-05T00:00:00').toBe(true);
-    }
-  });
-
-  test('max_results limits output', () => {
-    const result = queryEntries(db, { max_results: 3 });
-
-    expect(result.entries.length).toBeLessThanOrEqual(3);
-  });
-
-  test('default max_results is 20', () => {
-    const result = queryEntries(db, {});
-
-    expect(result.entries.length).toBeLessThanOrEqual(20);
-  });
-
-  test('returns count of total matches', () => {
-    const result = queryEntries(db, { type: 'decision' });
-
-    expect(result.count).toBeGreaterThan(0);
-    expect(result.count).toBeGreaterThanOrEqual(result.entries.length);
-  });
-
-  test('results ordered by modified_at DESC, entry_id ASC', () => {
-    const result = queryEntries(db, { max_results: 13 });
-
-    for (let i = 1; i < result.entries.length; i++) {
-      const prev = result.entries[i - 1];
-      const curr = result.entries[i];
-      if (prev.modified_at === curr.modified_at) {
-        expect(prev.entry_id <= curr.entry_id).toBe(true);
-      } else {
-        expect(prev.modified_at >= curr.modified_at).toBe(true);
-      }
-    }
-  });
-
-  test('include_archived shows invalidated entries', () => {
-    // Invalidate an entry
-    db.query<null, [string, string]>(
-      'UPDATE state_entries SET invalid_at = ? WHERE entry_id = ?'
-    ).run('2026-03-06T12:00:00', 'test-entry-007');
-
-    const withoutArchived = queryEntries(db, { include_archived: false });
-    const withArchived = queryEntries(db, { include_archived: true });
-
-    // Restore
-    db.query<null, [string]>(
-      'UPDATE state_entries SET invalid_at = NULL WHERE entry_id = ?'
-    ).run('test-entry-007');
-
-    expect(withArchived.count).toBeGreaterThanOrEqual(withoutArchived.count);
-  });
-});
-
-// ─── getDelta tests ──────────────────────────────────────────
-
-describe('getDelta', () => {
-  test('returns NEW entries created after since timestamp', () => {
-    const result = getDelta(db, {
-      since: '2026-03-06T00:00:00',
-    });
-
-    // test-entry-008 was created at 2026-03-06T11:42:00
-    const newEntries = result.changes.filter(c => c.change_type === 'NEW');
-    const newIds = newEntries.map(c => c.entry_id);
-    expect(newIds).toContain('test-entry-008');
-  });
-
-  test('returns UPDATED entries modified after since', () => {
-    const result = getDelta(db, {
-      since: '2026-03-05T00:00:00',
-    });
-
-    // Several entries modified after March 5
-    expect(result.changes.length).toBeGreaterThan(0);
-  });
-
-  test('returns period with since and until', () => {
-    const result = getDelta(db, {
-      since: '2026-03-05T00:00:00',
-    });
-
-    expect(result.period.since).toBe('2026-03-05T00:00:00');
-    expect(result.period.until).toBeDefined();
-  });
-
-  test('returns summary counts', () => {
-    const result = getDelta(db, {
-      since: '2026-03-05T00:00:00',
-    });
-
-    expect(typeof result.summary.new).toBe('number');
-    expect(typeof result.summary.updated).toBe('number');
-    expect(typeof result.summary.superseded).toBe('number');
-  });
-
-  test('filter by type', () => {
-    const result = getDelta(db, {
-      since: '2026-03-01T00:00:00',
-      type: 'observation',
-    });
-
-    for (const c of result.changes) {
-      expect(c.type).toBe('observation');
-    }
-  });
-
-  test('filter by section', () => {
-    const result = getDelta(db, {
-      since: '2026-01-01T00:00:00',
-      section: 'decisions',
-    });
-
-    for (const c of result.changes) {
-      expect(c.type).toBeDefined(); // Just verify changes are returned with filter
-    }
-  });
-
-  test('SUPERSEDED changes detected', () => {
-    // Supersede an entry
-    db.query<null, [string, string, string]>(
-      'UPDATE state_entries SET invalid_at = ?, modified_at = ? WHERE entry_id = ?'
-    ).run('2026-03-06T14:00:00', '2026-03-06T14:00:00', 'test-entry-007');
-
-    const result = getDelta(db, {
-      since: '2026-03-06T13:00:00',
-    });
-
-    // Restore
-    db.query<null, [string]>(
-      'UPDATE state_entries SET invalid_at = NULL WHERE entry_id = ?'
-    ).run('test-entry-007');
-
-    const superseded = result.changes.filter(c => c.change_type === 'SUPERSEDED');
-    expect(superseded.length).toBeGreaterThan(0);
-    expect(superseded[0].entry_id).toBe('test-entry-007');
   });
 });
 

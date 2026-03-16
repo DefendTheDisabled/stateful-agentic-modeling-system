@@ -15,7 +15,7 @@
 import { Database } from 'bun:sqlite';
 import type {
   SearchInput, SearchOutput, SearchResult, ScoringBreakdown,
-  EmbeddingProvider, EntryType, EpistemicStatus, CTEParams,
+  EmbeddingProvider, EntryType, EpistemicStatus, CTEParams, ActorType,
 } from '../types.js';
 import {
   K_FTS, K_VECTOR, K_IMPORTANCE,
@@ -113,6 +113,10 @@ interface EntryRow {
   negative_feedback_count: number;
   estimated_tokens: number | null;
   invalid_at: string | null;
+  /** CP-012: Added for actor_type filter in passesFilters */
+  actor_type: string;
+  /** CP-012: Added for actor_id filter in passesFilters */
+  actor_id: string | null;
 }
 
 /**
@@ -136,19 +140,31 @@ export async function hybridSearch(
   sessionContext?: { session_index: number; current_phase: string | null; project_id: string },
 ): Promise<SearchOutput> {
   const maxResults = input.max_results ?? 10;
+  const projectId = sessionContext?.project_id ?? 'local';
+
+  // ─── CP-012: Query-optional mode ─────────────────────────────
+  // When query is omitted, skip FTS5+vector+HyDE+RRF pipeline.
+  // Apply metadata filters only, order by modified_at DESC.
+  if (!input.query || input.query.trim() === '') {
+    return metadataOnlySearch(db, input, maxResults, projectId);
+  }
+
+  // ─── Standard hybrid search pipeline ─────────────────────────
   const overfetch = maxResults * OVERFETCH_MULTIPLIER;
   const currentSessionIndex = sessionContext?.session_index ?? 25;
   const currentPhase = sessionContext?.current_phase ?? null;
-  const projectId = sessionContext?.project_id ?? 'local';
+
+  // At this point, input.query is guaranteed non-empty (query-omitted path returned above)
+  const query = input.query!;
 
   // Step 1: Sanitize query for FTS5 (HM-04-003 — MUST)
-  const sanitizedQuery = sanitizeFTS5Query(input.query);
+  const sanitizedQuery = sanitizeFTS5Query(query);
   if (!sanitizedQuery) {
     return { results: [], total_matches: 0, query_expanded: '' };
   }
 
   // Build HyDE expanded query (HM-04-004 — simple string concat, zero-LLM)
-  const hydeQuery = `Relevant project state for query: ${input.query}. Include decisions, constraints, working-model entries, observations, and todos that directly answer the request.`;
+  const hydeQuery = `Relevant project state for query: ${query}. Include decisions, constraints, working-model entries, observations, and todos that directly answer the request.`;
 
   // Step 2: FTS5 keyword search
   const ftsResults = fts5Search(db, sanitizedQuery, overfetch, input);
@@ -159,7 +175,7 @@ export async function hybridSearch(
   let queryEmbedding: Float32Array | null = null;
   if (embeddingProvider) {
     // Use HyDE text for embedding if it differs from raw query (better retrieval)
-    const embeddingText = (hydeQuery && hydeQuery !== input.query) ? hydeQuery : input.query;
+    const embeddingText = (hydeQuery && hydeQuery !== query) ? hydeQuery : query;
     queryEmbedding = await embeddingProvider.embedQuery(embeddingText);
     if (queryEmbedding) {
       vecResults = vec0Search(db, queryEmbedding, overfetch);
@@ -187,7 +203,8 @@ export async function hybridSearch(
     const rows = db.query<EntryRow, number[]>(
       `SELECT id, entry_id, type, section, title, content, confidence, epistemic_status,
               foundational, tags, triggers, modified_at, subject_type, subject_id,
-              negative_feedback_count, estimated_tokens, invalid_at
+              negative_feedback_count, estimated_tokens, invalid_at,
+              actor_type, actor_id
        FROM state_entries WHERE id IN (${placeholders})`
     ).all(...Array.from(candidateRowids));
     for (const r of rows) {
@@ -206,7 +223,8 @@ export async function hybridSearch(
       const row = db.query<EntryRow, [string]>(
         `SELECT id, entry_id, type, section, title, content, confidence, epistemic_status,
                 foundational, tags, triggers, modified_at, subject_type, subject_id,
-                negative_feedback_count, estimated_tokens, invalid_at
+                negative_feedback_count, estimated_tokens, invalid_at,
+                actor_type, actor_id
          FROM state_entries WHERE entry_id = ?`
       ).get(entryId);
       if (row) {
@@ -305,7 +323,7 @@ export async function hybridSearch(
     const keywordMatch = c.fts_rank !== null ? 1 : 0;
 
     // trigger_match: check if query terms appear in triggers (FIX-H3)
-    const triggerMatch = hasTriggerMatch(c.triggers, input.query) ? 1 : 0;
+    const triggerMatch = hasTriggerMatch(c.triggers, query) ? 1 : 0;
 
     // Gatekeeper: exclude if semantic_sim < 0.25 AND keyword_match = 0 AND trigger_match = 0 AND foundational = 0
     if ((c.cosine_sim === null || c.cosine_sim < RELEVANCE_GATEKEEPER_THRESHOLD) &&
@@ -344,7 +362,7 @@ export async function hybridSearch(
       title: c.title,
       content: c.content,
       score: c.finalScore,
-      highlight: generateHighlight(c.content, input.query),
+      highlight: generateHighlight(c.content, query),
       project_id: projectId,
       confidence: c.confidence,
       staleness_days: computeStaleness(c.modified_at),
@@ -396,6 +414,141 @@ export async function hybridSearch(
   };
 }
 
+// ─── CP-012: Metadata-Only Search (query-omitted mode) ──────────
+
+/** Row shape for metadata-only search */
+interface MetadataRow {
+  entry_id: string;
+  type: string;
+  section: string | null;
+  title: string | null;
+  content: string;
+  confidence: number;
+  epistemic_status: string;
+  foundational: number;
+  tags: string | null;
+  modified_at: string;
+  subject_type: string | null;
+  subject_id: string | null;
+  estimated_tokens: number | null;
+}
+
+/**
+ * Metadata-only search path (CP-012.01).
+ * When query is omitted: skip FTS5, vector, HyDE, RRF.
+ * Apply metadata filters, return entries ordered by modified_at DESC.
+ * Response uses same top-level structure but search-specific fields
+ * (score, highlight, scoring_breakdown, query_expanded) are ABSENT.
+ */
+function metadataOnlySearch(
+  db: Database,
+  input: SearchInput,
+  maxResults: number,
+  projectId: string,
+): SearchOutput {
+  const conditions: string[] = [];
+  const params: (string | number)[] = [];
+
+  // Default: exclude invalidated entries
+  if (!input.include_archived) {
+    conditions.push('se.invalid_at IS NULL');
+  }
+
+  if (input.type) {
+    conditions.push('se.type = ?');
+    params.push(input.type);
+  }
+
+  if (input.section) {
+    conditions.push('(se.section = ? OR se.section LIKE ? || \'/%\')');
+    params.push(input.section, input.section);
+  }
+
+  if (input.since) {
+    conditions.push('se.modified_at >= ?');
+    params.push(input.since);
+  }
+
+  if (input.subject_type) {
+    conditions.push('se.subject_type = ?');
+    params.push(input.subject_type);
+  }
+
+  if (input.subject_id) {
+    conditions.push('se.subject_id = ?');
+    params.push(input.subject_id);
+  }
+
+  if (input.epistemic_status && input.epistemic_status.length > 0) {
+    const placeholders = input.epistemic_status.map(() => '?').join(',');
+    conditions.push(`se.epistemic_status IN (${placeholders})`);
+    params.push(...input.epistemic_status);
+  }
+
+  // CP-012.01: New filter parameters
+  if (input.actor_type) {
+    conditions.push('se.actor_type = ?');
+    params.push(input.actor_type);
+  }
+
+  if (input.actor_id) {
+    conditions.push('se.actor_id = ?');
+    params.push(input.actor_id);
+  }
+
+  if (input.confidence_min !== undefined && input.confidence_min !== null) {
+    conditions.push('se.confidence >= ?');
+    params.push(input.confidence_min);
+  }
+
+  // CP-012.05: Tags filter using json_each — AND semantics
+  if (input.tags && input.tags.length > 0) {
+    const tagPlaceholders = input.tags.map(() => '?').join(',');
+    conditions.push(
+      `(SELECT COUNT(*) FROM json_each(se.tags) WHERE json_each.value IN (${tagPlaceholders})) = ?`
+    );
+    params.push(...input.tags, input.tags.length);
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+  // Count total matches
+  const countRow = db.query<{ cnt: number }, (string | number)[]>(
+    `SELECT COUNT(*) as cnt FROM state_entries se ${whereClause}`
+  ).get(...params);
+  const totalMatches = countRow?.cnt ?? 0;
+
+  // Get entries with deterministic tie-breaking (HM-03-012)
+  const entries = db.query<MetadataRow, (string | number)[]>(
+    `SELECT se.entry_id, se.type, se.section, se.title, se.content,
+            se.confidence, se.epistemic_status, se.foundational,
+            se.tags, se.modified_at, se.subject_type, se.subject_id,
+            se.estimated_tokens
+     FROM state_entries se ${whereClause}
+     ORDER BY se.modified_at DESC, se.entry_id ASC
+     LIMIT ?`
+  ).all(...params, maxResults);
+
+  // Build results — score, highlight, scoring_breakdown ABSENT (not null)
+  const results: SearchResult[] = entries.map(entry => ({
+    entry_id: entry.entry_id,
+    type: entry.type as EntryType,
+    section: entry.section,
+    title: entry.title,
+    content: entry.content,
+    project_id: projectId,
+    confidence: entry.confidence,
+    staleness_days: computeStaleness(entry.modified_at),
+    // score, highlight, scoring_breakdown intentionally absent per CP-012
+  }));
+
+  // query_expanded intentionally absent per CP-012
+  return {
+    results,
+    total_matches: totalMatches,
+  };
+}
+
 /**
  * FTS5 keyword search with field-weighted BM25 (§5.2 step 1).
  */
@@ -439,6 +592,24 @@ function fts5Search(
     if (input.subject_id) {
       filterClause += ' AND se.subject_id = ?';
       filterParams.push(input.subject_id);
+    }
+    // CP-012: New filter parameters in FTS5 pre-filter
+    if (input.actor_type) {
+      filterClause += ' AND se.actor_type = ?';
+      filterParams.push(input.actor_type);
+    }
+    if (input.actor_id) {
+      filterClause += ' AND se.actor_id = ?';
+      filterParams.push(input.actor_id);
+    }
+    if (input.confidence_min !== undefined && input.confidence_min !== null) {
+      filterClause += ' AND se.confidence >= ?';
+      filterParams.push(input.confidence_min);
+    }
+    if (input.tags && input.tags.length > 0) {
+      const tagPlaceholders = input.tags.map(() => '?').join(',');
+      filterClause += ` AND (SELECT COUNT(*) FROM json_each(se.tags) WHERE json_each.value IN (${tagPlaceholders})) = ?`;
+      filterParams.push(...input.tags, input.tags.length);
     }
 
     // FTS5 query with BM25 weights: title:5.0, content:1.0, section:2.0, tags:3.0, triggers:4.0
@@ -541,6 +712,7 @@ function importanceScoreSearch(
 
 /**
  * Check if entry passes the filter criteria from SearchInput.
+ * Updated CP-012: includes actor_type, actor_id, confidence_min, tags filters.
  */
 function passesFilters(entry: EntryRow, input: SearchInput): boolean {
   // Temporal filter (§5.2 step 4)
@@ -566,6 +738,26 @@ function passesFilters(entry: EntryRow, input: SearchInput): boolean {
   }
 
   if (input.since && entry.modified_at < input.since) return false;
+
+  // CP-012.01: New filter parameters — applied in search mode too
+  if (input.actor_type && entry.actor_type !== input.actor_type) return false;
+  if (input.actor_id && entry.actor_id !== input.actor_id) return false;
+
+  if (input.confidence_min !== undefined && input.confidence_min !== null) {
+    if (entry.confidence < input.confidence_min) return false;
+  }
+
+  // CP-012.05: Tags filter — AND semantics
+  if (input.tags && input.tags.length > 0) {
+    try {
+      const entryTags: string[] = entry.tags ? JSON.parse(entry.tags) : [];
+      if (!Array.isArray(entryTags)) return false;
+      const allPresent = input.tags.every(tag => entryTags.includes(tag));
+      if (!allPresent) return false;
+    } catch {
+      return false; // Invalid JSON tags — doesn't match
+    }
+  }
 
   return true;
 }
