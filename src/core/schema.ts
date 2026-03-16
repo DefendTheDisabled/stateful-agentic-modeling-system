@@ -81,12 +81,12 @@ CREATE TABLE IF NOT EXISTS state_entries (
     metadata                TEXT
 ) STRICT;
 
--- Version history and retrieval event log
+-- Version history
 CREATE TABLE IF NOT EXISTS state_history (
     id              INTEGER PRIMARY KEY,
     state_entry_id  INTEGER NOT NULL REFERENCES state_entries(id) ON DELETE CASCADE,
     action          TEXT    NOT NULL DEFAULT 'WRITE'
-                    CHECK (action IN ('WRITE','RETRIEVE')),
+                    CHECK (action IN ('WRITE')),
     sequence_number INTEGER NOT NULL,
     field_changed   TEXT    NOT NULL,
     old_value       TEXT,
@@ -284,7 +284,7 @@ CREATE TABLE IF NOT EXISTS retrieval_feedback (
     retrieval_mode        TEXT    NOT NULL CHECK (retrieval_mode IN (
                             'search','context','activation','direct_get')),
     rank_position         INTEGER,
-    useful_score          REAL    NOT NULL DEFAULT 0.5 CHECK (useful_score BETWEEN 0.0 AND 1.0),
+    useful_score          REAL    NOT NULL CHECK (useful_score BETWEEN 0.0 AND 1.0),
     feedback_reason       TEXT,
     feedback_actor_type   TEXT    NOT NULL CHECK (feedback_actor_type IN ('agent','user','system')),
     feedback_actor_id     TEXT,

@@ -100,7 +100,7 @@ export type EdgeType =
   | 'references' | 'depends_on' | 'contradicts' | 'supports';
 
 /** State history action */
-export type HistoryAction = 'WRITE' | 'RETRIEVE';
+export type HistoryAction = 'WRITE';
 
 /** Lineage contribution type */
 export type ContributionType = 'primary' | 'supporting' | 'context' | 'migration_source';
