@@ -6,7 +6,7 @@
  * - Role guard (only 'user' messages)
  * - Short message guard (< 10 chars)
  * - Critical entry monitor on first message
- * - Token budget compliance (~300 tokens)
+ * - Token budget compliance (~500 tokens)
  * - Compaction reset (injection_log.still_in_context = 0)
  * - Notification XML formatting
  * - Injection logging
@@ -470,7 +470,7 @@ describe('formatActivationNotification', () => {
 // ─── Token Budget ───────────────────────────────────────────
 
 describe('token budget', () => {
-  test('notification stays within ~300 token budget', async () => {
+  test('notification stays within ~500 token budget', async () => {
     // Create many entries that would match
     for (let i = 1; i <= 15; i++) {
       insertActivationEntry(db, {

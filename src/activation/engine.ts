@@ -13,7 +13,7 @@
  * 6. Performance guard: abort if > 200ms (§6.11.5)
  *
  * ⚠ Post-compaction: reset ALL injection_log still_in_context = 0 for session
- * ⚠ Per-notification token budget ~300 tokens — NOT a fixed entry count
+ * ⚠ Per-notification token budget ~500 tokens — NOT a fixed entry count
  * ⚠ 200ms performance budget — abort and log warning if exceeded
  */
 
@@ -267,7 +267,7 @@ function toActivationCandidate(scored: ScoredCandidate): ActivationCandidate {
 }
 
 /**
- * Fill notification entries within token budget (~300 tokens).
+ * Fill notification entries within token budget (~500 tokens).
  * Add entries in descending effective_activation order until budget exhausted.
  */
 function fillTokenBudget(

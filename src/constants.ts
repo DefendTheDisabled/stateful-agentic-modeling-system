@@ -88,7 +88,7 @@ export const OVERFETCH_MULTIPLIER = 3;
 export const RELEVANCE_GATEKEEPER_THRESHOLD = 0.25;
 
 /** Token budget for available-state index (§5.5) */
-export const INDEX_TOKEN_BUDGET = 3000;
+export const INDEX_TOKEN_BUDGET = 5000;
 
 /** Anti-feedback cosine threshold for re-extraction suppression (§6.8) */
 export const ANTI_FEEDBACK_COSINE_THRESHOLD = 0.95;
@@ -125,10 +125,10 @@ export const CONTENT_GATE_DEFAULT_FLOOR = 0.10;
 export const PHASE_BOOST_MULTIPLIER = 1.3;
 
 /** Tier 1 budget ratio — fraction of max_tokens reserved for Tier 1 (§6.4) */
-export const TIER_1_BUDGET_RATIO = 0.40;
+export const TIER_1_BUDGET_RATIO = 0.25;
 
 /** Tier 1 budget cap in tokens (§6.4) */
-export const TIER_1_BUDGET_CAP = 3000;
+export const TIER_1_BUDGET_CAP = 6000;
 
 /** Phase-reserved ratio — fraction of Tier 2 budget for current-phase entries (§6.4) */
 export const PHASE_RESERVED_RATIO = 0.40;
@@ -155,7 +155,7 @@ export const HALO_DAMPENING_THRESHOLD = 7;
 export const SUBJECT_ACTIVATION_BONUS = 0.3;
 
 /** Default injection token budget (§5.1) */
-export const DEFAULT_MAX_INJECTION_TOKENS = 8000;
+export const DEFAULT_MAX_INJECTION_TOKENS = 25000;
 
 // ─── Activation Engine Parameters (Module 6.11, §6.11) ───────
 
@@ -169,7 +169,7 @@ export const ACTIVATION_KEYWORD_WINDOW = 5;
 export const NOVELTY_GATE_THRESHOLD = 0.85;
 
 /** Per-notification token budget (§6.11.3) */
-export const ACTIVATION_NOTIFICATION_TOKEN_BUDGET = 300;
+export const ACTIVATION_NOTIFICATION_TOKEN_BUDGET = 500;
 
 /** Diagnostic warning threshold for activations per session (§6.11.3) */
 export const ACTIVATION_OBSERVATION_THRESHOLD = 10;

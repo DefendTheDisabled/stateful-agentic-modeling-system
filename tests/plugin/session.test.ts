@@ -93,7 +93,7 @@ describe('SessionManager', () => {
       // primary_agent defaults to 'primary' when no agent_name explicitly provided (FIX-V4)
       expect(row!.primary_agent).toBe('primary');
       // injection_budget should be the default constant value
-      expect(row!.injection_budget).toBe(8000);
+      expect(row!.injection_budget).toBe(25000);
     });
 
     test('handles missing session_counter gracefully', () => {

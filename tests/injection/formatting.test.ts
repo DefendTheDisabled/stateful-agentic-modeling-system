@@ -30,7 +30,7 @@ function makeState(overrides: Partial<InjectionState> = {}): InjectionState {
       project_id: 'test-project',
       project_name: 'Test Project',
       tokens_used: 1000,
-      tokens_remaining: 7000,
+      tokens_remaining: 24000,
       tier_1_entries: 0,
       tier_2_entries: 0,
       entries_available: 0,
@@ -175,14 +175,14 @@ describe('formatInjection', () => {
       metadata: {
         ...makeState().metadata,
         tokens_used: 5000,
-        tokens_remaining: 3000,
+        tokens_remaining: 20000,
         entries_available: 15,
       },
     });
 
     const result = formatInjection(state);
     expect(result).toContain('SAMS injection complete');
-    expect(result).toContain('5000/8000 tokens');
+    expect(result).toContain('5000/25000 tokens');
     expect(result).toContain('15 additional entries');
   });
 

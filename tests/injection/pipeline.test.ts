@@ -62,7 +62,7 @@ describe('getContext — basic pipeline', () => {
   test('returns valid InjectionState shape', async () => {
     const result = await getContext(db, {
       session_id: 'ses_test',
-      max_tokens: 8000,
+      max_tokens: 25000,
     });
 
     expect(result).toHaveProperty('tier_1_content');
@@ -79,7 +79,7 @@ describe('getContext — basic pipeline', () => {
   test('loads Tier 1 (ALWAYS_LOADED) entries', async () => {
     const result = await getContext(db, {
       session_id: 'ses_test',
-      max_tokens: 8000,
+      max_tokens: 25000,
     });
 
     // Golden dataset has 2 ALWAYS_LOADED entries: test-entry-002, test-entry-010
@@ -92,7 +92,7 @@ describe('getContext — basic pipeline', () => {
   test('loads Tier 2 (SEARCH_AVAILABLE) entries ranked by base_score', async () => {
     const result = await getContext(db, {
       session_id: 'ses_test',
-      max_tokens: 8000,
+      max_tokens: 25000,
     });
 
     expect(result.tier_2_content.length).toBeGreaterThan(0);
@@ -119,7 +119,7 @@ describe('getContext — basic pipeline', () => {
   test('scoring_mode is base when no user_prompt', async () => {
     const result = await getContext(db, {
       session_id: 'ses_test',
-      max_tokens: 8000,
+      max_tokens: 25000,
     });
 
     expect(result.metadata.scoring_mode).toBe('base');
@@ -128,7 +128,7 @@ describe('getContext — basic pipeline', () => {
   test('scoring_mode is query_aware with user_prompt', async () => {
     const result = await getContext(db, {
       session_id: 'ses_test',
-      max_tokens: 8000,
+      max_tokens: 25000,
       user_prompt: 'prepare for depositions',
     });
 
@@ -142,7 +142,7 @@ describe('getContext — with embeddings', () => {
 
     const result = await getContext(db, {
       session_id: 'ses_test',
-      max_tokens: 8000,
+      max_tokens: 25000,
       user_prompt: 'prepare for upcoming depositions',
     }, provider);
 
@@ -165,7 +165,7 @@ describe('getContext — metadata', () => {
   test('includes entries_available count', async () => {
     const result = await getContext(db, {
       session_id: 'ses_test',
-      max_tokens: 8000,
+      max_tokens: 25000,
     });
 
     // entries_available = total scored - selected Tier 2
@@ -206,7 +206,7 @@ describe('getContext — delta summary', () => {
   test('computes delta when session boundary exists', async () => {
     const result = await getContext(db, {
       session_id: 'ses_test',
-      max_tokens: 8000,
+      max_tokens: 25000,
     });
 
     // Delta should be computed (session exists)
@@ -216,7 +216,7 @@ describe('getContext — delta summary', () => {
 
   test('delta is null when no session_id provided', async () => {
     const result = await getContext(db, {
-      max_tokens: 8000,
+      max_tokens: 25000,
     });
 
     expect(result.delta_summary).toBeNull();
@@ -227,7 +227,7 @@ describe('getContext — injection logging', () => {
   test('logs injections to injection_log when session_id provided', async () => {
     await getContext(db, {
       session_id: 'ses_test',
-      max_tokens: 8000,
+      max_tokens: 25000,
     });
 
     const logCount = db.query<{ cnt: number }, [string]>(
@@ -240,7 +240,7 @@ describe('getContext — injection logging', () => {
   test('injection_log entries have still_in_context = 1', async () => {
     await getContext(db, {
       session_id: 'ses_test',
-      max_tokens: 8000,
+      max_tokens: 25000,
     });
 
     const rows = db.query<{ still_in_context: number }, [string]>(
@@ -255,7 +255,7 @@ describe('getContext — injection logging', () => {
   test('injection_log entries have content_hash', async () => {
     await getContext(db, {
       session_id: 'ses_test',
-      max_tokens: 8000,
+      max_tokens: 25000,
     });
 
     const rows = db.query<{ content_hash: string | null }, [string]>(
@@ -274,7 +274,7 @@ describe('getContext — reintroduction', () => {
     // First injection
     await getContext(db, {
       session_id: 'ses_test',
-      max_tokens: 8000,
+      max_tokens: 25000,
     });
 
     const firstCount = db.query<{ cnt: number }, [string]>(
@@ -284,7 +284,7 @@ describe('getContext — reintroduction', () => {
     // Second injection — should skip already-injected entries
     const result2 = await getContext(db, {
       session_id: 'ses_test',
-      max_tokens: 8000,
+      max_tokens: 25000,
     });
 
     // Tier 2 should have fewer entries since they're already in context
@@ -297,7 +297,7 @@ describe('getContext — top tags', () => {
   test('computes top tags from scored candidates', async () => {
     const result = await getContext(db, {
       session_id: 'ses_test',
-      max_tokens: 8000,
+      max_tokens: 25000,
     });
 
     // The golden dataset has tags like "discovery", "depositions", etc.
@@ -311,7 +311,7 @@ describe('getContext — performance', () => {
     const start = performance.now();
     await getContext(db, {
       session_id: 'ses_test',
-      max_tokens: 8000,
+      max_tokens: 25000,
     });
     const duration = performance.now() - start;
 
