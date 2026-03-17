@@ -429,23 +429,21 @@ export async function processSessionBatch(options: {
     // Step 6: Generate embeddings outside transaction (async, potentially slow)
     // ⚠ Embedding MUST be done outside transaction to avoid holding write lock (HM-02-001 pattern)
     if (embeddingProvider && vecAvailable) {
+      const pendingLimit = batchSize * 5;
       const pendingRows = samsDb.query<{
         id: number;
         session_id: string;
         message_index: number;
         chunk_index: number;
-      }, []>(`
+      }, [number]>(`
         SELECT id, session_id, message_index, chunk_index
         FROM session_message_embeddings
         WHERE embedding_status = 'pending'
         ORDER BY id
         LIMIT ?
-      `).all();
+      `).all(pendingLimit);
 
-      // Limit to the batch we just processed
-      const pendingLimit = Math.min(pendingRows.length, batchSize * 5);
-
-      for (let i = 0; i < pendingLimit; i++) {
+      for (let i = 0; i < pendingRows.length; i++) {
         const row = pendingRows[i];
 
         // Retrieve the chunk text from FTS5 (it stores the content)
@@ -465,9 +463,9 @@ export async function processSessionBatch(options: {
                 `INSERT INTO vec_session_messages (rowid, content_embedding) VALUES (?, ?)`
               ).run(row.id, embedding);
 
-              samsDb.query<void, [string, number]>(
+              samsDb.query<void, [number]>(
                 `UPDATE session_message_embeddings SET embedding_status = 'complete' WHERE id = ?`
-              ).run('complete' as any, row.id);
+              ).run(row.id);
 
               samsDb.exec('COMMIT');
               embedded++;
