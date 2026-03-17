@@ -66,6 +66,14 @@ export { SessionManager } from './plugin/session.js';
 export { MessageHandler } from './plugin/message.js';
 export { startMCPBridge } from './plugin/mcp-bridge.js';
 
+// Session Access Layer (§5.8)
+export {
+  openSessionDb, sessionList, sessionRead, sessionSearch, sessionInfo,
+} from './session/session-access.js';
+export {
+  processSessionBatch, chunkMessage, generateContentPreview, cleanupOrphanedEmbeddings,
+} from './session/session-embeddings.js';
+
 // Migration (Module 9)
 export { bootstrapProject } from './migration/bootstrap.js';
 export { segmentMarkdown, classifySegment, writeMigrationEntry } from './migration/migrator.js';

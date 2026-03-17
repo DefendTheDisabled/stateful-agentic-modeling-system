@@ -11,6 +11,7 @@
 
 import { Database } from 'bun:sqlite';
 import type { MaintenanceResult, EmbeddingProvider } from '../types.js';
+import { processSessionBatch, cleanupOrphanedEmbeddings } from '../session/index.js';
 import {
   MAINTENANCE_INTERVAL,
   MAINTENANCE_BUDGET_MS,
@@ -47,6 +48,10 @@ export interface MaintenanceOptions {
   embeddingProvider?: EmbeddingProvider | null;
   /** Maximum entries to backfill per run */
   maxBackfillEntries?: number;
+  /** Read-only connection to OpenCode session DB (for session indexing) */
+  sessionDb?: Database | null;
+  /** Whether vec0 is available (for session orphan cleanup) */
+  vecAvailable?: boolean;
 }
 
 // ─── Row types ────────────────────────────────────────────────
@@ -141,11 +146,13 @@ export function shouldRunMaintenance(sessionIndex: number): boolean {
  * 2. Emergent edge dormancy cleanup — set is_dormant=1 on old edges
  * 3. WAL checkpoint — PRAGMA wal_checkpoint(PASSIVE)
  * 4. Embedding backfill — queue entries missing embeddings
- * 5. Spacing average recalculation — update avg_access_spacing_days for recently accessed entries
- * 6. Co-activation cleanup — delete pairs older than COACTIVATION_TTL_DAYS
+ * 5. Session indexing backfill — queue pending session messages for FTS5 + vec0 indexing (§5.8)
+ * 6. Session orphan cleanup — delete embeddings for sessions no longer in OpenCode DB (§5.8)
+ * 7. Spacing average recalculation — update avg_access_spacing_days for recently accessed entries
+ * 8. Co-activation cleanup — delete pairs older than COACTIVATION_TTL_DAYS
  *
- * Note: Tasks 1 and 6 overlap as specified in the SPEC. Task 1 is labeled
- * "Co-activation TTL pruning" in the spec table, and task 6 is the explicit
+ * Note: Tasks 1 and 8 overlap as specified in the SPEC. Task 1 is labeled
+ * "Co-activation TTL pruning" in the spec table, and task 8 is the explicit
  * cleanup referenced in the module task description. We implement both as
  * the same operation (idempotent) but track them separately for reporting.
  *
@@ -281,7 +288,74 @@ export async function runProgrammaticMaintenance(
     tasksSkipped.push('embedding_backfill');
   }
 
-  // ─── Task 5: Spacing recalculation ────────────────────────
+  // ─── Task 5: Session indexing backfill (§5.8, §7.6.1) ─────
+  // ⚠ Lower priority than state entry embedding — only process when state queue is empty
+  // ⚠ FTS5 indexing proceeds regardless of embedding model; vec0 requires model
+  // ⚠ Budget: <5ms for queue check; actual processing is async/background
+  if (!checkBudget()) {
+    const sessionDb = options?.sessionDb ?? null;
+    if (sessionDb && db) {
+      try {
+        // Check if state entry embedding queue is empty (higher priority)
+        let stateQueueEmpty = true;
+        try {
+          const stateBacklog = db.query<CountRow, []>(
+            `SELECT COUNT(*) AS cnt FROM state_entries
+             WHERE invalid_at IS NULL
+               AND id NOT IN (SELECT rowid FROM vec_state_entries)`
+          ).get();
+          stateQueueEmpty = (stateBacklog?.cnt ?? 0) === 0;
+        } catch {
+          // vec_state_entries may not exist — treat as empty queue
+        }
+
+        if (stateQueueEmpty) {
+          const embeddingProvider = options?.embeddingProvider ?? null;
+          const vecAvailable = options?.vecAvailable ?? false;
+          const result = await processSessionBatch({
+            sessionDb,
+            samsDb: db,
+            embeddingProvider,
+            batchSize: 10,
+            vecAvailable,
+          });
+          tasksRun.push(`session_indexing_backfill:${result.processed}p/${result.ftsIndexed}f/${result.embedded}e`);
+        } else {
+          tasksRun.push('session_indexing_backfill:deferred_state_queue');
+        }
+      } catch {
+        tasksRun.push('session_indexing_backfill:error');
+      }
+    } else {
+      tasksRun.push('session_indexing_backfill:skipped_no_session_db');
+    }
+  } else {
+    budgetExceeded = true;
+    tasksSkipped.push('session_indexing_backfill');
+  }
+
+  // ─── Task 6: Session orphan cleanup (§5.8, §7.6.1) ───────
+  // ⚠ Detects sessions deleted from OpenCode DB, cleans embeddings/FTS/vec0
+  // ⚠ Budget: <10ms
+  if (!checkBudget()) {
+    const sessionDb = options?.sessionDb ?? null;
+    if (sessionDb && db) {
+      try {
+        const vecAvailable = options?.vecAvailable ?? false;
+        const orphanResult = cleanupOrphanedEmbeddings(sessionDb, db, vecAvailable);
+        tasksRun.push(`session_orphan_cleanup:${orphanResult.deletedRows}d/${orphanResult.deletedSessions.length}s`);
+      } catch {
+        tasksRun.push('session_orphan_cleanup:error');
+      }
+    } else {
+      tasksRun.push('session_orphan_cleanup:skipped_no_session_db');
+    }
+  } else {
+    budgetExceeded = true;
+    tasksSkipped.push('session_orphan_cleanup');
+  }
+
+  // ─── Task 7: Spacing recalculation ────────────────────────
   if (!checkBudget()) {
     try {
       // Check if spacing recalculation is needed via project_meta flag
@@ -334,7 +408,7 @@ export async function runProgrammaticMaintenance(
     tasksSkipped.push('spacing_recalculation');
   }
 
-  // ─── Task 6: Co-activation cleanup (explicit) ─────────────
+  // ─── Task 8: Co-activation cleanup (explicit) ─────────────
   // This is the module-level co-activation cleanup.
   // Typically already handled by Task 1, but we track it explicitly.
   if (!checkBudget()) {

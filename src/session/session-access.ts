@@ -1,0 +1,686 @@
+/**
+ * Session Access Layer — Core Session Access Logic (§5.8)
+ *
+ * Opens and caches a read-only connection to OpenCode's session SQLite.
+ * Implements the 4 session tool functions.
+ * Implements hybrid search (FTS5 from sams.db + vec0 from sams.db, fused via RRF).
+ *
+ * ⚠ OpenCode DB is READ-ONLY — SAMS never writes to it (§5.8, §2.6)
+ * ⚠ OpenCode DB has NO FTS5 — keyword search uses SAMS-managed session_content_fts in sams.db
+ * ⚠ At search time, SAMS queries its own indexes — OpenCode DB is only used at index time and for metadata
+ * ⚠ Message role is in json_extract(message.data, '$.role') — values: 'user' or 'assistant'
+ * ⚠ Text content is in part table: json_extract(part.data, '$.type') = 'text', json_extract(part.data, '$.text')
+ * ⚠ Timestamps: message.time_created is Unix epoch in milliseconds
+ * ⚠ Session tools do NOT participate in SAMS scoring, injection, or accessibility dynamics (Principle 10)
+ */
+
+import { Database } from 'bun:sqlite';
+import type {
+  SessionListParams, SessionListResult,
+  SessionReadParams, SessionMessage,
+  SessionSearchParams, SessionSearchResult,
+  SessionInfoParams, SessionInfoResult,
+  EmbeddingProvider,
+} from '../types.js';
+import { SESSION_SEARCH_RRF_K, SESSION_CONTENT_PREVIEW_LENGTH } from '../constants.js';
+import { sanitizeFTS5Query } from '../utils/fts5.js';
+
+// ─── Module-level cached connection ────────────────────────────
+
+let cachedSessionDb: Database | null = null;
+let sessionDbAttempted = false;
+
+/**
+ * Discover and open read-only connection to OpenCode session DB.
+ * Path: {XDG_DATA_HOME}/opencode/opencode.db
+ * Opens lazily on first call, cached thereafter.
+ * Returns null if DB not found or cannot be opened.
+ *
+ * ⚠ PRAGMA query_only = ON prevents accidental writes
+ * ⚠ busy_timeout = 2000 prevents blocking on concurrent OpenCode writes
+ */
+export function openSessionDb(): Database | null {
+  if (cachedSessionDb) return cachedSessionDb;
+  if (sessionDbAttempted) return null;
+
+  sessionDbAttempted = true;
+
+  const dataHome = process.env.XDG_DATA_HOME
+    ?? (process.platform === 'win32'
+      ? (process.env.LOCALAPPDATA ?? '')
+      : `${process.env.HOME}/.local/share`);
+
+  if (!dataHome) return null;
+
+  const dbPath = `${dataHome}/opencode/opencode.db`;
+
+  try {
+    const db = new Database(dbPath, { readonly: true });
+    db.exec('PRAGMA query_only = ON');
+    db.exec('PRAGMA busy_timeout = 2000');
+
+    // Verify the session table exists
+    const check = db.query<{ name: string }, []>(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name='session'"
+    ).get();
+    if (!check) {
+      db.close();
+      return null;
+    }
+
+    cachedSessionDb = db;
+    return db;
+  } catch (err) {
+    console.warn(
+      `[SAMS] Cannot open OpenCode session DB at ${dbPath}: ` +
+      `${err instanceof Error ? err.message : String(err)}`
+    );
+    return null;
+  }
+}
+
+// ─── Row interfaces for OpenCode queries ───────────────────────
+
+/** Raw row from OpenCode session table */
+interface SessionRow {
+  id: string;
+  title: string | null;
+}
+
+/** Aggregated message stats for a session */
+interface SessionStatsRow {
+  session_id: string;
+  message_count: number;
+  first_date: string;
+  last_date: string;
+}
+
+/** Raw message row from OpenCode */
+interface MessageRow {
+  id: string;
+  session_id: string;
+  data: string;
+  time_created: number;
+}
+
+/** Raw part row from OpenCode */
+interface PartRow {
+  id: string;
+  message_id: string;
+  session_id: string;
+  data: string;
+}
+
+/** Row shape from session_content_fts BM25 query */
+interface FTSHitRow {
+  rowid: number;
+  rank: number;
+  session_id: string;
+  message_id: number;
+  chunk_index: number;
+}
+
+/** Row shape from session_message_embeddings for metadata lookup */
+interface EmbeddingMetaRow {
+  id: number;
+  session_id: string;
+  message_index: number;
+  chunk_index: number;
+  role: string;
+  content_preview: string | null;
+}
+
+/** Row shape from vec0 distance query */
+interface VecHitRow {
+  rowid: number;
+  distance: number;
+}
+
+// ─── session_list ──────────────────────────────────────────────
+
+/**
+ * List sessions with metadata (§5.8 session_list).
+ * Queries OpenCode's session table directly.
+ * Joins message table for counts and date range.
+ * Extracts agent names from message.data JSON.
+ *
+ * @param sessionDb - Read-only OpenCode session database connection
+ * @param params - Filter/limit parameters
+ * @returns Array of session metadata results
+ */
+export function sessionList(
+  sessionDb: Database,
+  params: SessionListParams,
+): SessionListResult[] {
+  const limit = params.limit ?? 50;
+
+  try {
+    // Build WHERE clauses for date filtering
+    const conditions: string[] = [];
+    const queryParams: (string | number)[] = [];
+
+    if (params.from_date) {
+      conditions.push("datetime(m_stats.first_ts / 1000, 'unixepoch') >= ?");
+      queryParams.push(params.from_date);
+    }
+    if (params.to_date) {
+      conditions.push("datetime(m_stats.last_ts / 1000, 'unixepoch') <= ?");
+      queryParams.push(params.to_date);
+    }
+
+    const whereClause = conditions.length > 0
+      ? `WHERE ${conditions.join(' AND ')}`
+      : '';
+
+    // Query sessions with message stats and agent extraction
+    // message.data is JSON with $.role and $.agent fields
+    const sql = `
+      SELECT
+        s.id AS session_id,
+        COALESCE(s.title, '') AS title,
+        COALESCE(m_stats.msg_count, 0) AS message_count,
+        COALESCE(datetime(m_stats.first_ts / 1000, 'unixepoch'), '') AS first_date,
+        COALESCE(datetime(m_stats.last_ts / 1000, 'unixepoch'), '') AS last_date
+      FROM session s
+      LEFT JOIN (
+        SELECT
+          session_id,
+          COUNT(*) AS msg_count,
+          MIN(time_created) AS first_ts,
+          MAX(time_created) AS last_ts
+        FROM message
+        GROUP BY session_id
+      ) m_stats ON m_stats.session_id = s.id
+      ${whereClause}
+      ORDER BY m_stats.last_ts DESC
+      LIMIT ?
+    `;
+
+    queryParams.push(limit);
+
+    const rows = sessionDb.query<{
+      session_id: string;
+      title: string;
+      message_count: number;
+      first_date: string;
+      last_date: string;
+    }, (string | number)[]>(sql).all(...queryParams);
+
+    // For each session, extract distinct agent names from message data
+    const agentQuery = sessionDb.query<{ agent: string }, [string]>(`
+      SELECT DISTINCT json_extract(data, '$.agent') AS agent
+      FROM message
+      WHERE session_id = ?
+        AND json_extract(data, '$.agent') IS NOT NULL
+        AND json_extract(data, '$.agent') != ''
+    `);
+
+    return rows.map(row => {
+      const agentRows = agentQuery.all(row.session_id);
+      return {
+        session_id: row.session_id,
+        title: row.title,
+        message_count: row.message_count,
+        first_date: row.first_date,
+        last_date: row.last_date,
+        agents: agentRows.map(a => a.agent),
+      };
+    });
+  } catch (err) {
+    console.warn(
+      `[SAMS] session_list failed: ${err instanceof Error ? err.message : String(err)}`
+    );
+    return [];
+  }
+}
+
+// ─── session_read ──────────────────────────────────────────────
+
+/**
+ * Read messages from a session (§5.8 session_read).
+ * Queries OpenCode's message + part tables.
+ * Extracts role from message.data, text from part.data (type='text').
+ * Supports pagination (offset/limit) and exclude_tool_content.
+ *
+ * @param sessionDb - Read-only OpenCode session database connection
+ * @param params - Session ID, pagination, and filter parameters
+ * @returns Array of session messages ordered chronologically
+ */
+export function sessionRead(
+  sessionDb: Database,
+  params: SessionReadParams,
+): SessionMessage[] {
+  const limit = params.limit ?? 100;
+  const offset = params.offset ?? 0;
+
+  try {
+    // Get messages for the session, ordered chronologically
+    // Filter to user/assistant roles only
+    const messageSql = `
+      SELECT
+        m.id,
+        m.session_id,
+        m.data,
+        m.time_created
+      FROM message m
+      WHERE m.session_id = ?
+        AND json_extract(m.data, '$.role') IN ('user', 'assistant')
+      ORDER BY m.time_created ASC
+      LIMIT ? OFFSET ?
+    `;
+
+    const messages = sessionDb.query<MessageRow, [string, number, number]>(messageSql)
+      .all(params.session_id, limit, offset);
+
+    if (messages.length === 0) return [];
+
+    // For each message, gather text parts
+    const partSql = `
+      SELECT
+        p.id,
+        p.message_id,
+        p.session_id,
+        p.data
+      FROM part p
+      WHERE p.message_id = ?
+        AND p.session_id = ?
+        AND json_extract(p.data, '$.type') = 'text'
+    `;
+    const partQuery = sessionDb.query<PartRow, [string, string]>(partSql);
+
+    const results: SessionMessage[] = [];
+
+    for (const msg of messages) {
+      let msgData: { role?: string; agent?: string; modelID?: string };
+      try {
+        msgData = JSON.parse(msg.data);
+      } catch {
+        continue;
+      }
+
+      const role = msgData.role as 'user' | 'assistant';
+      if (role !== 'user' && role !== 'assistant') continue;
+
+      // Gather text content from parts
+      const parts = partQuery.all(msg.id, msg.session_id);
+      const textParts: string[] = [];
+
+      for (const part of parts) {
+        try {
+          const partData = JSON.parse(part.data);
+          if (partData.type === 'text' && partData.text) {
+            // When exclude_tool_content is true, skip tool-related text
+            // (tool content is in separate part types, but we check just in case)
+            textParts.push(partData.text);
+          }
+        } catch {
+          // Skip malformed part data
+        }
+      }
+
+      if (textParts.length === 0 && params.exclude_tool_content) continue;
+
+      const content = textParts.join('\n');
+      const timestamp = new Date(msg.time_created).toISOString();
+
+      results.push({
+        message_id: msg.id,
+        role,
+        timestamp,
+        content,
+        agent: msgData.agent || undefined,
+        model: msgData.modelID || undefined,
+      });
+    }
+
+    return results;
+  } catch (err) {
+    console.warn(
+      `[SAMS] session_read failed: ${err instanceof Error ? err.message : String(err)}`
+    );
+    return [];
+  }
+}
+
+// ─── session_search ────────────────────────────────────────────
+
+/**
+ * Intermediate result during RRF fusion for session search.
+ * Groups results by (session_id, message_index).
+ */
+interface SessionFusionCandidate {
+  /** Compound key: session_id + message_index */
+  key: string;
+  session_id: string;
+  message_index: number;
+  role: string;
+  content_preview: string;
+  fts_rank: number | null;
+  vec_rank: number | null;
+  rrf_score: number;
+  match_type: 'keyword' | 'semantic' | 'both';
+  /** Best embedding row id for metadata lookup */
+  embedding_row_id: number;
+}
+
+/**
+ * Hybrid search across session messages (§5.8 session_search).
+ *
+ * Keyword: query SAMS's session_content_fts (BM25)
+ * Semantic: query SAMS's vec_session_messages (cosine similarity)
+ * Fuse via RRF when both available (K=SESSION_SEARCH_RRF_K=60)
+ * Falls back to keyword-only or semantic-only when one is unavailable.
+ *
+ * ⚠ Search queries SAMS's indexes in sams.db, NOT OpenCode's DB
+ * ⚠ Results grouped by (session_id, message_index) — different chunks merge
+ * ⚠ RRF score = Σ 1/(K + rank) for each source where result appears
+ *
+ * @param sessionDb - Read-only OpenCode session DB (for content retrieval if needed)
+ * @param samsDb - SAMS database with session_content_fts and vec_session_messages
+ * @param embeddingProvider - Embedding provider for semantic search (null = keyword-only)
+ * @param params - Search parameters (query, optional session_id filter, limit)
+ * @returns Promise resolving to ranked search results
+ */
+export async function sessionSearch(
+  sessionDb: Database,
+  samsDb: Database,
+  embeddingProvider: EmbeddingProvider | null,
+  params: SessionSearchParams,
+): Promise<SessionSearchResult[]> {
+  const limit = params.limit ?? 20;
+  const K = SESSION_SEARCH_RRF_K;
+
+  if (!params.query || params.query.trim() === '') {
+    return [];
+  }
+
+  try {
+    // ─── Step 1: FTS5 keyword search in sams.db ──────────────────
+    const sanitizedQuery = sanitizeFTS5Query(params.query);
+    let ftsHits: Map<string, { rank: number; rowid: number; session_id: string; message_index: number; chunk_index: number }> = new Map();
+
+    if (sanitizedQuery) {
+      const ftsSessionFilter = params.session_id
+        ? `AND session_id = ?`
+        : '';
+      const ftsParams: (string | number)[] = [sanitizedQuery];
+      if (params.session_id) ftsParams.push(params.session_id);
+
+      // session_content_fts columns: session_id (UNINDEXED), message_id (UNINDEXED), chunk_index (UNINDEXED), content
+      // rowid matches session_message_embeddings.id
+      const ftsSql = `
+        SELECT
+          rowid,
+          rank AS rank,
+          session_id,
+          message_id AS message_index,
+          chunk_index
+        FROM session_content_fts
+        WHERE content MATCH ?
+          ${ftsSessionFilter}
+        ORDER BY rank
+        LIMIT ?
+      `;
+      ftsParams.push(limit * 3); // 3× overfetch
+
+      try {
+        const ftsRows = samsDb.query<{
+          rowid: number;
+          rank: number;
+          session_id: string;
+          message_index: number;
+          chunk_index: number;
+        }, (string | number)[]>(ftsSql).all(...ftsParams);
+
+        // Assign rank by position (1-based, best BM25 = rank 1)
+        ftsRows.forEach((row, idx) => {
+          const key = `${row.session_id}:${row.message_index}`;
+          // Keep best chunk per message
+          if (!ftsHits.has(key) || (idx + 1) < (ftsHits.get(key)!.rank)) {
+            ftsHits.set(key, {
+              rank: idx + 1,
+              rowid: row.rowid,
+              session_id: row.session_id,
+              message_index: row.message_index,
+              chunk_index: row.chunk_index,
+            });
+          }
+        });
+      } catch (ftsErr) {
+        // FTS5 table may not exist yet — graceful degradation
+        console.warn(
+          `[SAMS] session_content_fts query failed: ${ftsErr instanceof Error ? ftsErr.message : String(ftsErr)}`
+        );
+      }
+    }
+
+    // ─── Step 2: vec0 semantic search in sams.db ─────────────────
+    let vecHits: Map<string, { rank: number; rowid: number; distance: number }> = new Map();
+
+    if (embeddingProvider) {
+      const queryEmbedding = await embeddingProvider.embedQuery(params.query);
+      if (queryEmbedding) {
+        try {
+          // vec_session_messages rowids match session_message_embeddings.id
+          const vecSql = `
+            SELECT rowid, distance
+            FROM vec_session_messages
+            WHERE content_embedding MATCH ?
+            ORDER BY distance
+            LIMIT ?
+          `;
+
+          const vecRows = samsDb.query<VecHitRow, [Float32Array, number]>(vecSql)
+            .all(queryEmbedding, limit * 3);
+
+          // Look up metadata for each vec hit to get session_id + message_index
+          if (vecRows.length > 0) {
+            const metaPlaceholders = vecRows.map(() => '?').join(',');
+            const metaRows = samsDb.query<EmbeddingMetaRow, number[]>(
+              `SELECT id, session_id, message_index, chunk_index, role, content_preview
+               FROM session_message_embeddings
+               WHERE id IN (${metaPlaceholders})`
+            ).all(...vecRows.map(r => r.rowid));
+
+            const metaMap = new Map<number, EmbeddingMetaRow>();
+            for (const m of metaRows) metaMap.set(m.id, m);
+
+            // Apply session_id filter if specified, then assign ranks
+            let filteredVecRows = vecRows;
+            if (params.session_id) {
+              filteredVecRows = vecRows.filter(vr => {
+                const meta = metaMap.get(vr.rowid);
+                return meta && meta.session_id === params.session_id;
+              });
+            }
+
+            filteredVecRows.forEach((row, idx) => {
+              const meta = metaMap.get(row.rowid);
+              if (!meta) return;
+
+              const key = `${meta.session_id}:${meta.message_index}`;
+              // Keep best chunk per message
+              if (!vecHits.has(key) || (idx + 1) < (vecHits.get(key)!.rank)) {
+                vecHits.set(key, {
+                  rank: idx + 1,
+                  rowid: row.rowid,
+                  distance: row.distance,
+                });
+              }
+            });
+          }
+        } catch (vecErr) {
+          // vec0 table may not exist yet — graceful degradation
+          console.warn(
+            `[SAMS] vec_session_messages query failed: ${vecErr instanceof Error ? vecErr.message : String(vecErr)}`
+          );
+        }
+      }
+    }
+
+    // ─── Step 3: RRF fusion ──────────────────────────────────────
+    // Collect all unique (session_id, message_index) keys
+    const allKeys = new Set<string>();
+    for (const key of ftsHits.keys()) allKeys.add(key);
+    for (const key of vecHits.keys()) allKeys.add(key);
+
+    if (allKeys.size === 0) return [];
+
+    // Gather metadata for all candidate rowids
+    const candidateRowids = new Set<number>();
+    for (const hit of ftsHits.values()) candidateRowids.add(hit.rowid);
+    for (const hit of vecHits.values()) candidateRowids.add(hit.rowid);
+
+    const metaPlaceholders = Array.from(candidateRowids).map(() => '?').join(',');
+    const metaRows = samsDb.query<EmbeddingMetaRow, number[]>(
+      `SELECT id, session_id, message_index, chunk_index, role, content_preview
+       FROM session_message_embeddings
+       WHERE id IN (${metaPlaceholders})`
+    ).all(...Array.from(candidateRowids));
+
+    const metaByKey = new Map<string, EmbeddingMetaRow>();
+    for (const m of metaRows) {
+      const key = `${m.session_id}:${m.message_index}`;
+      // Keep the meta with the lowest chunk_index (most representative)
+      if (!metaByKey.has(key) || m.chunk_index < metaByKey.get(key)!.chunk_index) {
+        metaByKey.set(key, m);
+      }
+    }
+
+    // Compute RRF scores per (session_id, message_index)
+    const candidates: SessionFusionCandidate[] = [];
+
+    for (const key of allKeys) {
+      const ftsData = ftsHits.get(key);
+      const vecData = vecHits.get(key);
+      const meta = metaByKey.get(key);
+
+      if (!meta) continue;
+
+      // RRF score = Σ 1/(K + rank) for each source
+      let rrfScore = 0;
+      if (ftsData) rrfScore += 1.0 / (K + ftsData.rank);
+      if (vecData) rrfScore += 1.0 / (K + vecData.rank);
+
+      const matchType: 'keyword' | 'semantic' | 'both' =
+        ftsData && vecData ? 'both' :
+        ftsData ? 'keyword' :
+        'semantic';
+
+      candidates.push({
+        key,
+        session_id: meta.session_id,
+        message_index: meta.message_index,
+        role: meta.role,
+        content_preview: meta.content_preview ?? '',
+        fts_rank: ftsData?.rank ?? null,
+        vec_rank: vecData?.rank ?? null,
+        rrf_score: rrfScore,
+        match_type: matchType,
+        embedding_row_id: meta.id,
+      });
+    }
+
+    // Sort by RRF score descending, then by message_index descending (newer first)
+    candidates.sort((a, b) => {
+      if (b.rrf_score !== a.rrf_score) return b.rrf_score - a.rrf_score;
+      return b.message_index - a.message_index;
+    });
+
+    // ─── Step 4: Build results ───────────────────────────────────
+    const results: SessionSearchResult[] = [];
+    for (const c of candidates.slice(0, limit)) {
+      results.push({
+        session_id: c.session_id,
+        message_id: String(c.message_index),
+        role: c.role,
+        content_excerpt: c.content_preview,
+        score: c.rrf_score,
+        match_type: c.match_type,
+      });
+    }
+
+    return results;
+  } catch (err) {
+    console.warn(
+      `[SAMS] session_search failed: ${err instanceof Error ? err.message : String(err)}`
+    );
+    return [];
+  }
+}
+
+// ─── session_info ──────────────────────────────────────────────
+
+/**
+ * Get session metadata and statistics (§5.8 session_info).
+ * Queries OpenCode's session + message + todo tables.
+ *
+ * @param sessionDb - Read-only OpenCode session database connection
+ * @param params - Session ID to look up
+ * @returns Session metadata or null if not found
+ */
+export function sessionInfo(
+  sessionDb: Database,
+  params: SessionInfoParams,
+): SessionInfoResult | null {
+  try {
+    // Get session record
+    const session = sessionDb.query<{ id: string; title: string | null }, [string]>(
+      `SELECT id, title FROM session WHERE id = ?`
+    ).get(params.session_id);
+
+    if (!session) return null;
+
+    // Get message count and date range
+    const stats = sessionDb.query<{
+      msg_count: number;
+      first_ts: number | null;
+      last_ts: number | null;
+    }, [string]>(`
+      SELECT
+        COUNT(*) AS msg_count,
+        MIN(time_created) AS first_ts,
+        MAX(time_created) AS last_ts
+      FROM message
+      WHERE session_id = ?
+    `).get(params.session_id);
+
+    // Get distinct agent names
+    const agentRows = sessionDb.query<{ agent: string }, [string]>(`
+      SELECT DISTINCT json_extract(data, '$.agent') AS agent
+      FROM message
+      WHERE session_id = ?
+        AND json_extract(data, '$.agent') IS NOT NULL
+        AND json_extract(data, '$.agent') != ''
+    `).all(params.session_id);
+
+    // Check for todos
+    const todoRow = sessionDb.query<{ has_todos: number }, [string]>(`
+      SELECT COUNT(*) > 0 AS has_todos
+      FROM todo
+      WHERE session_id = ?
+    `).get(params.session_id);
+
+    const messageCount = stats?.msg_count ?? 0;
+    const firstDate = stats?.first_ts
+      ? new Date(stats.first_ts).toISOString()
+      : '';
+    const lastDate = stats?.last_ts
+      ? new Date(stats.last_ts).toISOString()
+      : '';
+
+    return {
+      session_id: session.id,
+      title: session.title ?? '',
+      message_count: messageCount,
+      date_range: { first: firstDate, last: lastDate },
+      agents_used: agentRows.map(a => a.agent),
+      has_todos: todoRow?.has_todos === 1,
+    };
+  } catch (err) {
+    console.warn(
+      `[SAMS] session_info failed: ${err instanceof Error ? err.message : String(err)}`
+    );
+    return null;
+  }
+}

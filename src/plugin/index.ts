@@ -53,6 +53,10 @@ export interface SAMSPluginState {
   vecAvailable: boolean;
   /** Embedding provider */
   embeddingProvider: EmbeddingProvider | null;
+  /** Path to OpenCode session database */
+  sessionDbPath: string | null;
+  /** Read-only connection to OpenCode session DB (lazy, cached) */
+  sessionDb: Database | null;
   /** Session manager */
   sessionManager: SessionManager;
   /** Message handler */
@@ -197,6 +201,52 @@ export function initializePlugin(options?: {
     ? options.embeddingProvider
     : new MockEmbeddingProvider();
 
+  // ─── Session DB Discovery (§2.7 step 5b) ─────────
+  // ⚠ OpenCode session DB at {XDG_DATA_HOME}/opencode/opencode.db
+  // ⚠ Read-only connection — SAMS never writes to OpenCode's session DB
+  // ⚠ Session tools degrade to "session database not found" if unavailable
+  let sessionDbPath: string | null = null;
+  let sessionDb: Database | null = null;
+  const xdgDataHome = process.env.XDG_DATA_HOME
+    || (process.platform === 'win32'
+      ? (process.env.LOCALAPPDATA ?? join(process.env.HOME ?? '', 'AppData', 'Local'))
+      : join(process.env.HOME ?? '', '.local', 'share'));
+  const candidatePath = join(xdgDataHome, 'opencode', 'opencode.db');
+  if (existsSync(candidatePath)) {
+    try {
+      sessionDb = new Database(candidatePath, { readonly: true });
+      sessionDb.exec('PRAGMA query_only = ON');
+      sessionDb.exec('PRAGMA busy_timeout = 2000');
+      sessionDbPath = candidatePath;
+    } catch (err) {
+      console.warn('[SAMS] Session DB open failed:', err instanceof Error ? err.message : String(err));
+      sessionDb = null;
+      sessionDbPath = null;
+    }
+  } else {
+    console.info('[SAMS] OpenCode session DB not found — session tools will report "session database not found"');
+  }
+
+  // ─── Session Indexing Pipeline Init (§2.7 step 5c) ─
+  // ⚠ Check session_embedding_cursor, queue background processing.
+  // ⚠ Actual processing happens during maintenance cycles — just set the flag here.
+  // ⚠ FTS5 indexing proceeds regardless of embedding model; vec0 requires model.
+  if (sessionDb && db) {
+    try {
+      const cursor = db.query<{ value: string }, []>(
+        "SELECT value FROM project_meta WHERE key = 'session_embedding_cursor'"
+      ).get();
+      if (!cursor) {
+        // First run — seed cursor
+        db.query(
+          "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('session_embedding_cursor', '', datetime('now'))"
+        ).run();
+      }
+    } catch (err) {
+      console.warn('[SAMS] Session indexing cursor init failed:', err instanceof Error ? err.message : String(err));
+    }
+  }
+
   // ─── Session Manager ───────────────────────────
   const sessionManager = new SessionManager();
 
@@ -226,6 +276,8 @@ export function initializePlugin(options?: {
     federationDb,
     vecAvailable: vecLoaded,
     embeddingProvider,
+    sessionDbPath,
+    sessionDb,
     sessionManager,
     messageHandler,
     systemInstructionHandler,
@@ -264,6 +316,7 @@ export function shutdownPlugin(state?: SAMSPluginState): void {
   }
 
   // 3. Close databases
+  try { s.sessionDb?.close(); } catch { /* ignore */ }
   try { s.internalDb?.close(); } catch { /* ignore */ }
   try { s.readDb?.close(); } catch { /* ignore */ }
   try { s.db?.close(); } catch { /* ignore */ }
