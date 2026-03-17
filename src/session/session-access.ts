@@ -79,6 +79,31 @@ export function openSessionDb(): Database | null {
   }
 }
 
+// ─── Project Scoping ───────────────────────────────────────────
+
+/**
+ * Resolve the OpenCode project_id for the current project path.
+ * ⚠ Required for project scoping — without this, session tools would expose
+ *   ALL projects' sessions (audit fix: GPT HIGH #5).
+ * Returns null if project not found in OpenCode's DB.
+ */
+export function resolveOpenCodeProjectId(
+  sessionDb: Database,
+  projectPath: string,
+): string | null {
+  try {
+    // OpenCode stores project worktree paths in the project table
+    // Normalize path separators for cross-platform matching
+    const normalized = projectPath.replace(/\\/g, '/');
+    const row = sessionDb.query<{ id: string }, [string, string]>(
+      `SELECT id FROM project WHERE worktree = ? OR worktree = ?`
+    ).get(normalized, projectPath);
+    return row?.id ?? null;
+  } catch {
+    return null;
+  }
+}
+
 // ─── Row interfaces for OpenCode queries ───────────────────────
 
 /** Raw row from OpenCode session table */
@@ -151,13 +176,20 @@ interface VecHitRow {
 export function sessionList(
   sessionDb: Database,
   params: SessionListParams,
+  projectId?: string | null,
 ): SessionListResult[] {
   const limit = params.limit ?? 50;
 
   try {
-    // Build WHERE clauses for date filtering
+    // Build WHERE clauses for date filtering + project scoping
     const conditions: string[] = [];
     const queryParams: (string | number)[] = [];
+
+    // ⚠ Project scoping — filter to current project only (audit fix: GPT HIGH #5)
+    if (projectId) {
+      conditions.push('s.project_id = ?');
+      queryParams.push(projectId);
+    }
 
     if (params.from_date) {
       conditions.push("datetime(m_stats.first_ts / 1000, 'unixepoch') >= ?");
@@ -275,6 +307,7 @@ export function sessionRead(
     if (messages.length === 0) return [];
 
     // For each message, gather text parts
+    // ⚠ ORDER BY required for deterministic multi-part concatenation (audit fix: GPT MEDIUM #7)
     const partSql = `
       SELECT
         p.id,
@@ -285,6 +318,7 @@ export function sessionRead(
       WHERE p.message_id = ?
         AND p.session_id = ?
         AND json_extract(p.data, '$.type') = 'text'
+      ORDER BY p.time_created ASC, p.id ASC
     `;
     const partQuery = sessionDb.query<PartRow, [string, string]>(partSql);
 

@@ -221,6 +221,8 @@ export async function processSessionBatch(options: {
   embeddingProvider: EmbeddingProvider | null;
   batchSize?: number;
   vecAvailable?: boolean;
+  /** OpenCode project_id to scope indexing to current project (audit fix: GPT HIGH #5) */
+  projectId?: string | null;
 }): Promise<{ processed: number; embedded: number; ftsIndexed: number }> {
   const {
     sessionDb,
@@ -242,8 +244,14 @@ export async function processSessionBatch(options: {
 
     const cursor = cursorRow ? parseInt(cursorRow.value, 10) : 0;
 
-    // Step 2: Query unprocessed messages from OpenCode DB (newest first)
+    // Step 2: Query unprocessed messages from OpenCode DB (oldest unprocessed first)
+    // ⚠ Must be ASC order so cursor advances monotonically — DESC with > cursor
+    //   would skip all older messages after the first batch (audit fix: GPT HIGH #4).
+    // ⚠ Project scoping via session.project_id JOIN (audit fix: GPT HIGH #5).
     // Only user and assistant roles
+    const projectFilter = options.projectId
+      ? 'AND m.session_id IN (SELECT id FROM session WHERE project_id = ?)'
+      : '';
     const messagesSql = `
       SELECT
         m.id AS message_id,
@@ -253,22 +261,29 @@ export async function processSessionBatch(options: {
       FROM message m
       WHERE m.time_created > ?
         AND json_extract(m.data, '$.role') IN ('user', 'assistant')
-      ORDER BY m.time_created DESC
+        ${projectFilter}
+      ORDER BY m.time_created ASC
       LIMIT ?
     `;
 
-    const messages = sessionDb.query<RawMessageRow, [number, number]>(messagesSql)
-      .all(cursor, batchSize);
+    const msgParams: (number | string)[] = [cursor];
+    if (options.projectId) msgParams.push(options.projectId);
+    msgParams.push(batchSize);
+
+    const messages = sessionDb.query<RawMessageRow, (number | string)[]>(messagesSql)
+      .all(...msgParams);
 
     if (messages.length === 0) return { processed: 0, embedded: 0, ftsIndexed: 0 };
 
     // Part query for text extraction
+    // ⚠ ORDER BY required for deterministic multi-part concatenation (audit fix: GPT MEDIUM #7)
     const partSql = `
       SELECT p.data AS part_data
       FROM part p
       WHERE p.message_id = ?
         AND p.session_id = ?
         AND json_extract(p.data, '$.type') = 'text'
+      ORDER BY p.time_created ASC, p.id ASC
     `;
     const partQuery = sessionDb.query<RawPartRow, [string, string]>(partSql);
 

@@ -54,6 +54,10 @@ export interface MessageHandlerDeps {
   embeddingProvider: EmbeddingProvider | null;
   sessionManager: SessionManager;
   projectPath: string;
+  /** Read-only connection to OpenCode session DB (for session indexing maintenance) */
+  sessionDb?: Database | null;
+  /** Whether sqlite-vec extension is available */
+  vecAvailable?: boolean;
 }
 
 // ─── MessageHandler ─────────────────────────────────────────
@@ -170,7 +174,11 @@ export class MessageHandler {
           await runProgrammaticMaintenance(
             this.deps.db,
             context.session_index,
-            { embeddingProvider: this.deps.embeddingProvider },
+            {
+              embeddingProvider: this.deps.embeddingProvider,
+              sessionDb: this.deps.sessionDb,
+              vecAvailable: this.deps.vecAvailable,
+            },
           );
         } catch (err) {
           console.warn('[SAMS] Maintenance error:', err instanceof Error ? err.message : String(err));

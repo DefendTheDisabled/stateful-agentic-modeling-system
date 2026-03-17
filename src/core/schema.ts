@@ -544,6 +544,20 @@ CREATE TABLE IF NOT EXISTS session_message_embeddings (
 CREATE INDEX IF NOT EXISTS idx_session_msg_embed_status ON session_message_embeddings(embedding_status)
     WHERE embedding_status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_session_msg_session ON session_message_embeddings(session_id);
+
+-- Session content FTS5 for keyword search (§5.8)
+-- ⚠ FTS5 is built into SQLite — does NOT require sqlite-vec extension.
+-- ⚠ This MUST be in CORE_DDL (not applyVecSchema) so FTS5-only degradation works.
+-- Populated by session indexing pipeline alongside vec_session_messages.
+-- session_id, message_id, chunk_index are UNINDEXED (stored for joining, not searchable).
+-- Only content is FTS-indexed. Rowids correspond to session_message_embeddings.id.
+CREATE VIRTUAL TABLE IF NOT EXISTS session_content_fts USING fts5(
+    session_id UNINDEXED,
+    message_id UNINDEXED,
+    chunk_index UNINDEXED,
+    content,
+    tokenize='porter unicode61'
+);
 `;
 
 /**
@@ -577,25 +591,6 @@ export function applyVecSchema(db: Database): void {
           content_embedding float[768]
       );
     `);
-
-    // Session content FTS5 — separate try/catch because FTS5 availability
-    // is independent of vec0 extension loading
-    try {
-      db.exec(`
-        CREATE VIRTUAL TABLE IF NOT EXISTS session_content_fts USING fts5(
-            session_id UNINDEXED,
-            message_id UNINDEXED,
-            chunk_index UNINDEXED,
-            content,
-            tokenize='porter unicode61'
-        );
-      `);
-    } catch (ftsErr) {
-      console.warn(
-        `[SAMS] Session FTS5 DDL failed — session keyword search unavailable. ` +
-        `Error: ${ftsErr instanceof Error ? ftsErr.message : String(ftsErr)}`
-      );
-    }
   } catch (err) {
     console.warn(
       `[SAMS] vec0 DDL failed — vector search unavailable. ` +

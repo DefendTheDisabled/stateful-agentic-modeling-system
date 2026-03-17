@@ -239,7 +239,7 @@ export function initializePlugin(options?: {
       if (!cursor) {
         // First run — seed cursor
         db.query(
-          "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('session_embedding_cursor', '', datetime('now'))"
+          "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('session_embedding_cursor', '0', datetime('now'))"
         ).run();
       }
     } catch (err) {
@@ -259,6 +259,8 @@ export function initializePlugin(options?: {
     embeddingProvider,
     sessionManager,
     projectPath,
+    sessionDb,
+    vecAvailable: vecLoaded,
   });
 
   // ─── System Instruction Handler (§2.6) ────────

@@ -320,8 +320,9 @@ describe('processSessionBatch', () => {
     expect(result.processed).toBeLessThanOrEqual(3);
   });
 
-  test('processes messages in newest-first order', async () => {
-    // Process with small batch to see which messages are picked
+  test('processes messages in oldest-first order for monotonic cursor advancement', async () => {
+    // ⚠ Changed from newest-first to oldest-first (audit fix: GPT HIGH #4)
+    // Process with small batch to see which messages are picked first
     await processSessionBatch({
       sessionDb,
       samsDb,
@@ -330,11 +331,11 @@ describe('processSessionBatch', () => {
       vecAvailable: false,
     });
 
-    // The newest messages should be from S3 (Jan 17) — check that S3 messages were processed
-    const s3Rows = samsDb.query<{ cnt: number }, [string]>(
+    // The oldest messages should be from S1 (Jan 15) — check that S1 messages were processed first
+    const s1Rows = samsDb.query<{ cnt: number }, [string]>(
       'SELECT COUNT(*) AS cnt FROM session_message_embeddings WHERE session_id = ?'
-    ).get(SESSION_IDS.S3);
-    expect(s3Rows!.cnt).toBeGreaterThan(0);
+    ).get(SESSION_IDS.S1);
+    expect(s1Rows!.cnt).toBeGreaterThan(0);
   });
 
   test('updates session_embedding_cursor in project_meta', async () => {
