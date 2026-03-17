@@ -523,6 +523,27 @@ CREATE TABLE IF NOT EXISTS tool_write_log (
 
 CREATE INDEX IF NOT EXISTS idx_tool_write_log_session ON tool_write_log(session_id) WHERE session_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tool_write_log_table ON tool_write_log(target_table, created_at DESC);
+
+-- Session message data (for session hybrid search, §3.21)
+-- All messages chunked at SESSION_EMBED_CHUNK_SIZE for retrieval optimization; each chunk is a separate row.
+-- Serves as the metadata/join table for both vec_session_messages (vec0) and session_content_fts (FTS5).
+CREATE TABLE IF NOT EXISTS session_message_embeddings (
+    id              INTEGER PRIMARY KEY,
+    session_id      TEXT    NOT NULL,
+    message_index   INTEGER NOT NULL,
+    chunk_index     INTEGER NOT NULL DEFAULT 0,
+    role            TEXT    NOT NULL CHECK (role IN ('user', 'assistant')),
+    content_hash    TEXT    NOT NULL,
+    content_preview TEXT,
+    embedding_status TEXT   NOT NULL DEFAULT 'pending'
+                           CHECK (embedding_status IN ('pending', 'complete', 'failed', 'skipped')),
+    created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(session_id, message_index, chunk_index)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_session_msg_embed_status ON session_message_embeddings(embedding_status)
+    WHERE embedding_status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_session_msg_session ON session_message_embeddings(session_id);
 `;
 
 /**
@@ -551,7 +572,30 @@ export function applyVecSchema(db: Database): void {
       CREATE VIRTUAL TABLE IF NOT EXISTS vec_project_files USING vec0(
           chunk_embedding float[768]
       );
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS vec_session_messages USING vec0(
+          content_embedding float[768]
+      );
     `);
+
+    // Session content FTS5 — separate try/catch because FTS5 availability
+    // is independent of vec0 extension loading
+    try {
+      db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS session_content_fts USING fts5(
+            session_id UNINDEXED,
+            message_id UNINDEXED,
+            chunk_index UNINDEXED,
+            content,
+            tokenize='porter unicode61'
+        );
+      `);
+    } catch (ftsErr) {
+      console.warn(
+        `[SAMS] Session FTS5 DDL failed — session keyword search unavailable. ` +
+        `Error: ${ftsErr instanceof Error ? ftsErr.message : String(ftsErr)}`
+      );
+    }
   } catch (err) {
     console.warn(
       `[SAMS] vec0 DDL failed — vector search unavailable. ` +
@@ -567,15 +611,17 @@ const EXPECTED_TABLES = [
   'state_lineage', 'sessions', 'injection_log', 'state_nodes', 'state_edges',
   'coactivation_pairs', 'transition_counts', 'session_agents', 'delegation_events',
   'retrieval_feedback', 'validation_findings', 'project_files', 'schema_migrations',
-  'tool_write_log',
+  'tool_write_log', 'session_message_embeddings',
 ];
 
 const EXPECTED_FTS_TABLES = [
   'state_entries_fts', 'project_files_fts', 'state_entries_fts_vocab',
+  'session_content_fts',
 ];
 
 const EXPECTED_VEC_TABLES = [
   'vec_state_entries', 'vec_state_nodes', 'vec_project_files',
+  'vec_session_messages',
 ];
 
 const EXPECTED_VIEWS = [

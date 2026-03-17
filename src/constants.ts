@@ -362,3 +362,25 @@ export const UTILITY_BOOSTS = {
   moderate: { threshold: 0.4, increment: 0.05 },
   marginal: { threshold: 0.1, increment: 0.0 },
 } as const;
+
+// ─── Session Access Layer Parameters (§3.21, §5.8, Appendix B) ─
+
+/** Number of session messages to index per background batch (§3.21) */
+export const SESSION_EMBED_BATCH_SIZE = 32;
+
+/** Target chunk size in tokens for session message indexing (§3.21).
+ *  All messages are chunked at this size for retrieval optimization —
+ *  focused embeddings score higher than diluted whole-message embeddings. */
+export const SESSION_EMBED_CHUNK_SIZE = 512;
+
+/** Token overlap between adjacent chunks (~10% of chunk size) (§3.21) */
+export const SESSION_EMBED_CHUNK_OVERLAP = 50;
+
+/** RRF K parameter for session search fusion (§5.8).
+ *  Same initial value as state entry search. May need independent calibration —
+ *  session content (long, conversational) has different characteristics from
+ *  state entries (short, structured). */
+export const SESSION_SEARCH_RRF_K = 60;
+
+/** Maximum characters for content_preview field (§5.8) */
+export const SESSION_CONTENT_PREVIEW_LENGTH = 200;

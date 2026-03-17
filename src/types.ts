@@ -680,3 +680,86 @@ export interface MigrationResult {
   success: boolean;
   error?: string;
 }
+
+// ─── Session Access Layer Types (§5.8) ──────────────────────
+
+/** Input for session_list tool */
+export interface SessionListParams {
+  limit?: number;
+  from_date?: string;
+  to_date?: string;
+}
+
+/** Single result from session_list */
+export interface SessionListResult {
+  session_id: string;
+  title: string;
+  message_count: number;
+  first_date: string;
+  last_date: string;
+  agents: string[];
+}
+
+/** Input for session_read tool */
+export interface SessionReadParams {
+  session_id: string;
+  limit?: number;
+  offset?: number;
+  exclude_tool_content?: boolean;
+}
+
+/** Single message from session_read */
+export interface SessionMessage {
+  message_id: string;
+  role: 'user' | 'assistant';
+  timestamp: string;
+  content: string;
+  agent?: string;
+  model?: string;
+}
+
+/** Input for session_search tool */
+export interface SessionSearchParams {
+  query: string;
+  session_id?: string;
+  limit?: number;
+  context_window?: number;
+}
+
+/** Single result from session_search */
+export interface SessionSearchResult {
+  session_id: string;
+  message_id?: string;
+  role: string;
+  content_excerpt: string;
+  score: number;
+  match_type: 'keyword' | 'semantic' | 'both';
+}
+
+/** Input for session_info tool */
+export interface SessionInfoParams {
+  session_id: string;
+}
+
+/** Result from session_info */
+export interface SessionInfoResult {
+  session_id: string;
+  title: string;
+  message_count: number;
+  date_range: { first: string; last: string };
+  agents_used: string[];
+  has_todos: boolean;
+}
+
+/** Row shape from session_message_embeddings table */
+export interface SessionEmbeddingRow {
+  id: number;
+  session_id: string;
+  message_index: number;
+  chunk_index: number;
+  role: 'user' | 'assistant';
+  content_hash: string;
+  content_preview: string | null;
+  embedding_status: 'pending' | 'complete' | 'failed' | 'skipped';
+  created_at: string;
+}
