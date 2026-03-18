@@ -186,6 +186,7 @@ export function getNextRegistryId(fed: Database, entryType: RegistryEntryType): 
 
 /**
  * Create a new registry entry with auto-generated type_seq (§8.6.2).
+ * Uses atomic inline subquery to avoid UNIQUE constraint violations under concurrent access.
  * Returns the new entry's rowid and display ID (e.g., 'TODO-025').
  */
 export function createRegistryEntry(
@@ -202,16 +203,20 @@ export function createRegistryEntry(
     created_in_project?: string | null;
   },
 ): { id: number; type_seq: number; display_id: string } {
-  const typeSeq = getNextRegistryId(fed, entry.entry_type);
-
+  // Atomic inline subquery: SELECT MAX(type_seq) + 1 within the INSERT
+  // prevents UNIQUE constraint violations under concurrent access (Fix-4)
   const result = fed.prepare(`
     INSERT INTO registry_entries (
       entry_type, type_seq, title, content, status, priority,
       source_type, created_by_agent, created_in_session, created_in_project
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (
+      ?,
+      (SELECT COALESCE(MAX(type_seq), 0) + 1 FROM registry_entries WHERE entry_type = ?),
+      ?, ?, ?, ?, ?, ?, ?, ?
+    )
   `).run(
     entry.entry_type,
-    typeSeq,
+    entry.entry_type,
     entry.title,
     entry.content,
     entry.status ?? 'open',
@@ -222,6 +227,14 @@ export function createRegistryEntry(
     entry.created_in_project ?? null,
   );
 
+  const newId = Number(result.lastInsertRowid);
+
+  // Fetch the generated type_seq back
+  const seqRow = fed.query<{ type_seq: number }, [number]>(
+    'SELECT type_seq FROM registry_entries WHERE id = ?'
+  ).get(newId);
+  const typeSeq = seqRow?.type_seq ?? 1;
+
   const DISPLAY_PREFIX: Record<string, string> = {
     todo: 'TODO', idea: 'IDEA', observation: 'OBS', plan: 'PLAN',
   };
@@ -229,7 +242,7 @@ export function createRegistryEntry(
   const displayId = `${prefix}-${String(typeSeq).padStart(3, '0')}`;
 
   return {
-    id: Number(result.lastInsertRowid),
+    id: newId,
     type_seq: typeSeq,
     display_id: displayId,
   };
@@ -367,6 +380,8 @@ export function openTargetDb(dbPath: string): Database {
 /**
  * Create a cross-project notification in federation.db (§8.5, CP-017).
  * Notifies the target project's next injection about the new entry.
+ *
+ * @param sourceEntryId Optional source entry ID to store in structured column (Fix-5)
  */
 export function createCrossProjectNotification(
   fed: Database,
@@ -375,14 +390,16 @@ export function createCrossProjectNotification(
   entryTitle: string,
   entryId: string,
   actorId: string,
+  sourceEntryId?: string,
 ): void {
   fed.prepare(`
     INSERT INTO cross_project_notifications
-    (from_project_id, to_project_id, notification_type, content, created_at)
-    VALUES (?, ?, 'info', ?, datetime('now'))
+    (from_project_id, to_project_id, source_entry_id, notification_type, content, created_at)
+    VALUES (?, ?, ?, 'info', ?, datetime('now'))
   `).run(
     sourceProjectId,
     targetProjectId,
+    sourceEntryId ?? entryId,
     `New cross-project entry: ${entryTitle} (${entryId}) from ${actorId}`,
   );
 }

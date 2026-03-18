@@ -122,6 +122,7 @@ export async function writeEntry(
         input.title ?? result.entry_id,
         result.entry_id,
         sessionContext?.agent_name ?? 'unknown',
+        result.entry_id,  // Fix-5: pass source_entry_id for structured column
       );
     } catch {
       // Notification failure should not fail the write

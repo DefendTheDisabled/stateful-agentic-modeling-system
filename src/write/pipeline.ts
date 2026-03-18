@@ -158,6 +158,13 @@ export async function processWritePipeline(
     metadata.embedding_status = 'pending';
   }
 
+  // Merge cross-project provenance metadata if present (CP-017, Fix-2)
+  // writeEntry() stashes _crossProjectMetadata on the input for cross-project writes
+  const crossProjectMeta = (input as any)?._crossProjectMetadata;
+  if (crossProjectMeta && typeof crossProjectMeta === 'object') {
+    Object.assign(metadata, crossProjectMeta);
+  }
+
   db.exec('BEGIN IMMEDIATE');
   try {
     // Step 3: Generate entry_id atomically within transaction (§4.2 Step 3)

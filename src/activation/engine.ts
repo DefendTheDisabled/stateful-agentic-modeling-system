@@ -77,8 +77,9 @@ export async function checkActivation(
   // Always runs BEFORE standard activation (HM-06-003)
   const criticalEntries = checkCriticalEntries(db, sessionState);
 
-  // Update last_critical_check_at
-  sessionState.last_critical_check_at = new Date().toISOString().slice(0, 19);
+  // Update last_critical_check_at — use SQLite-compatible format (space separator)
+  // to match state_entries.modified_at which uses datetime('now') → 'YYYY-MM-DD HH:MM:SS'
+  sessionState.last_critical_check_at = new Date().toISOString().replace('T', ' ').split('.')[0];
 
   // Performance check
   if (performance.now() - startTime > ACTIVATION_BUDGET_MS) {

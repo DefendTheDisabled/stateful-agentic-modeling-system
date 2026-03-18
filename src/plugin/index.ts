@@ -22,8 +22,17 @@ import {
 import { applySchema, applyVecSchema } from '../core/schema.js';
 import { initializeProjectDatabase } from '../core/migrations.js';
 import { openFederation, registerProject } from '../core/federation.js';
-import { DEV_REGISTRY_PROJECT_ID } from '../constants.js';
+import {
+  DEV_REGISTRY_PROJECT_ID,
+  DEFAULT_FILE_INCLUDE_PATTERNS,
+  DEFAULT_FILE_EXCLUDE_PATTERNS,
+  DEFAULT_FILE_CATEGORY_SUFFIXES,
+  DEFAULT_FILE_AUTHORITY_PATTERNS,
+  DEFAULT_FILE_INDEX_CODE_EXTENSIONS,
+} from '../constants.js';
 import { MockEmbeddingProvider } from '../write/embedding.js';
+import { scanFilesystem } from '../files/manifest.js';
+import { FileWatcher } from '../files/watcher.js';
 import type { EmbeddingProvider, SessionContext } from '../types.js';
 import { SessionManager } from './session.js';
 import { MessageHandler } from './message.js';
@@ -66,6 +75,8 @@ export interface SAMSPluginState {
   systemInstructionHandler: SystemInstructionHandler | null;
   /** Parsed state_update_agents configuration */
   stateUpdateAgentsConfig: StateUpdateAgentsConfig;
+  /** File watcher instance (for cleanup on unload) */
+  fileWatcher: FileWatcher | null;
   /** Plugin initialized flag */
   initialized: boolean;
 }
@@ -271,6 +282,53 @@ export function initializePlugin(options?: {
   const systemInstructionHandler = new SystemInstructionHandler(db);
   const stateUpdateAgentsConfig = systemInstructionHandler.getConfig();
 
+  // ─── File Indexing Pipeline Init (§3.22, CP-018, Fix-3) ───
+  // Resolve file config from sams.json or use defaults
+  // TODO: read sams.json overrides when config loading is implemented
+  const fileIncludePatterns = DEFAULT_FILE_INCLUDE_PATTERNS;
+  const fileExcludePatterns = DEFAULT_FILE_EXCLUDE_PATTERNS;
+  const fileCategorySuffixes = DEFAULT_FILE_CATEGORY_SUFFIXES;
+  const fileAuthorityPatterns = DEFAULT_FILE_AUTHORITY_PATTERNS;
+  const fileCodeExtensions = DEFAULT_FILE_INDEX_CODE_EXTENSIONS;
+
+  let fileWatcher: FileWatcher | null = null;
+  try {
+    // Run initial filesystem scan to populate manifest
+    const scanResult = scanFilesystem(
+      db, projectPath, fileIncludePatterns, fileExcludePatterns, fileCodeExtensions,
+    );
+
+    // Create and start file watcher
+    fileWatcher = new FileWatcher({
+      db,
+      projectPath,
+      excludePatterns: fileExcludePatterns,
+      includePatterns: fileIncludePatterns,
+      codeExtensions: fileCodeExtensions,
+      embeddingProvider,
+      categorySuffixes: fileCategorySuffixes,
+      authorityPatterns: fileAuthorityPatterns,
+    });
+
+    // Queue dirty/new files for indexing
+    for (const f of scanResult.newFiles) {
+      fileWatcher.queueFile(f);
+    }
+    for (const f of scanResult.changedFiles) {
+      fileWatcher.queueFile(f);
+    }
+
+    // Start watching for future changes
+    fileWatcher.start();
+  } catch (err) {
+    console.warn(
+      '[SAMS] File indexing pipeline init failed (non-fatal):',
+      err instanceof Error ? err.message : String(err),
+    );
+    // File indexing is supplementary — continue without it
+    fileWatcher = null;
+  }
+
   // ─── Assemble state ────────────────────────────
   const state: SAMSPluginState = {
     dtdRoot,
@@ -288,6 +346,7 @@ export function initializePlugin(options?: {
     messageHandler,
     systemInstructionHandler,
     stateUpdateAgentsConfig,
+    fileWatcher,
     initialized: true,
   };
 
@@ -306,6 +365,11 @@ export function initializePlugin(options?: {
 export function shutdownPlugin(state?: SAMSPluginState): void {
   const s = state ?? pluginState;
   if (!s) return;
+
+  // 0. Stop file watcher
+  if (s.fileWatcher) {
+    try { s.fileWatcher.stop(); } catch { /* ignore */ }
+  }
 
   // 1. Flush active sessions
   if (s.db) {
@@ -507,10 +571,34 @@ export function registerDevRegistryPseudoProject(fed: Database, dtdRoot: string)
     );
   }
 
-  // Ensure the .state directory exists for file indexing
+  // Ensure the .state directory and sams.db exist for file indexing
+  // and resolveTargetProject() which requires the DB file to exist (Fix-6)
   const stateDir = join(devRegistryPath, '.state');
   if (!existsSync(stateDir)) {
     mkdirSync(stateDir, { recursive: true });
+  }
+  const devDbPath = join(stateDir, 'sams.db');
+  if (!existsSync(devDbPath)) {
+    try {
+      const devDb = openDatabase(devDbPath);
+      initializeProjectDatabase(devDb);
+      // Set project_id in project_meta for this pseudo-project
+      devDb.query(
+        "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('project_id', ?, datetime('now'))"
+      ).run(DEV_REGISTRY_PROJECT_ID);
+      devDb.query(
+        "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('project_name', 'DTD Dev Registry', datetime('now'))"
+      ).run();
+      devDb.query(
+        "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('entry_sequence', '0', datetime('now'))"
+      ).run();
+      devDb.close();
+    } catch (err) {
+      console.warn(
+        '[SAMS] Failed to create _dev-registry DB (non-fatal):',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
   }
 }
 
