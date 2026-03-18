@@ -312,18 +312,41 @@ CREATE TABLE IF NOT EXISTS validation_findings (
     notes               TEXT
 ) STRICT;
 
--- Project file index
+-- Project file manifest (§3.22) — one row per tracked file
+CREATE TABLE IF NOT EXISTS project_file_manifest (
+    id              INTEGER PRIMARY KEY,
+    file_path       TEXT    NOT NULL UNIQUE,
+    file_hash       TEXT    NOT NULL,
+    file_mtime      REAL    NOT NULL,
+    file_size       INTEGER NOT NULL,
+    parser_type     TEXT    NOT NULL DEFAULT 'plaintext'
+                    CHECK(parser_type IN ('markdown', 'typescript', 'python', 'plaintext')),
+    file_category   TEXT    NOT NULL DEFAULT 'project_file'
+                    CHECK(file_category IN ('project_file', 'todo_registry', 'roadmap', 'spec', 'config')),
+    write_authority TEXT    NOT NULL DEFAULT 'project'
+                    CHECK(write_authority IN ('user_authored', 'project', 'sams_export')),
+    index_status    TEXT    NOT NULL DEFAULT 'pending'
+                    CHECK(index_status IN ('pending', 'indexed', 'dirty', 'error')),
+    chunk_count     INTEGER NOT NULL DEFAULT 0,
+    last_indexed_at TEXT,
+    error_message   TEXT
+) STRICT;
+
+-- Project file chunks (§3.22) — section-aware chunks with manifest FK
 CREATE TABLE IF NOT EXISTS project_files (
     id              INTEGER PRIMARY KEY,
-    file_path       TEXT    NOT NULL,
-    file_hash       TEXT    NOT NULL,
+    file_id         INTEGER NOT NULL REFERENCES project_file_manifest(id) ON DELETE CASCADE,
+    section_key     TEXT    NOT NULL,
+    section_hash    TEXT    NOT NULL,
     chunk_index     INTEGER NOT NULL,
     chunk_content   TEXT    NOT NULL,
     line_start      INTEGER,
     line_end        INTEGER,
     section_heading TEXT,
+    embedding_status TEXT   NOT NULL DEFAULT 'pending'
+                    CHECK(embedding_status IN ('pending', 'complete', 'failed')),
     last_indexed_at TEXT    NOT NULL DEFAULT (datetime('now')),
-    UNIQUE(file_path, chunk_index)
+    UNIQUE(file_id, section_key, chunk_index)
 ) STRICT;
 
 -- Schema migrations
@@ -342,7 +365,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS state_entries_fts USING fts5(
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS project_files_fts USING fts5(
-    chunk_content, section_heading, file_path,
+    chunk_content, section_heading,
     content='project_files', content_rowid='id',
     tokenize='porter ascii'
 );
@@ -368,22 +391,22 @@ CREATE TRIGGER IF NOT EXISTS state_entries_fts_update AFTER UPDATE ON state_entr
     VALUES (new.id, new.title, new.content, new.section, new.tags, new.triggers);
 END;
 
--- FTS5 sync triggers (project_files)
+-- FTS5 sync triggers (project_files — §3.22)
 CREATE TRIGGER IF NOT EXISTS project_files_fts_insert AFTER INSERT ON project_files BEGIN
-    INSERT INTO project_files_fts(rowid, chunk_content, section_heading, file_path)
-    VALUES (new.id, new.chunk_content, new.section_heading, new.file_path);
+    INSERT INTO project_files_fts(rowid, chunk_content, section_heading)
+    VALUES (new.id, new.chunk_content, new.section_heading);
 END;
 
 CREATE TRIGGER IF NOT EXISTS project_files_fts_delete AFTER DELETE ON project_files BEGIN
-    INSERT INTO project_files_fts(project_files_fts, rowid, chunk_content, section_heading, file_path)
-    VALUES ('delete', old.id, old.chunk_content, old.section_heading, old.file_path);
+    INSERT INTO project_files_fts(project_files_fts, rowid, chunk_content, section_heading)
+    VALUES ('delete', old.id, old.chunk_content, old.section_heading);
 END;
 
 CREATE TRIGGER IF NOT EXISTS project_files_fts_update AFTER UPDATE ON project_files BEGIN
-    INSERT INTO project_files_fts(project_files_fts, rowid, chunk_content, section_heading, file_path)
-    VALUES ('delete', old.id, old.chunk_content, old.section_heading, old.file_path);
-    INSERT INTO project_files_fts(rowid, chunk_content, section_heading, file_path)
-    VALUES (new.id, new.chunk_content, new.section_heading, new.file_path);
+    INSERT INTO project_files_fts(project_files_fts, rowid, chunk_content, section_heading)
+    VALUES ('delete', old.id, old.chunk_content, old.section_heading);
+    INSERT INTO project_files_fts(rowid, chunk_content, section_heading)
+    VALUES (new.id, new.chunk_content, new.section_heading);
 END;
 
 -- Auto-update modified_at
@@ -430,7 +453,13 @@ CREATE INDEX IF NOT EXISTS idx_entries_content_hash ON state_entries(content_has
 CREATE INDEX IF NOT EXISTS idx_coactivation_a ON coactivation_pairs(a_entry_id);
 CREATE INDEX IF NOT EXISTS idx_coactivation_b ON coactivation_pairs(b_entry_id);
 CREATE INDEX IF NOT EXISTS idx_transitions_from ON transition_counts(from_entry_id);
-CREATE INDEX IF NOT EXISTS idx_files_path ON project_files(file_path);
+CREATE INDEX IF NOT EXISTS idx_files_file_id ON project_files(file_id);
+CREATE INDEX IF NOT EXISTS idx_files_section ON project_files(file_id, section_key);
+CREATE INDEX IF NOT EXISTS idx_manifest_status ON project_file_manifest(index_status)
+    WHERE index_status IN ('pending', 'error');
+CREATE INDEX IF NOT EXISTS idx_manifest_category ON project_file_manifest(file_category);
+CREATE INDEX IF NOT EXISTS idx_files_embedding_status ON project_files(embedding_status)
+    WHERE embedding_status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_entries_subject ON state_entries(subject_type, subject_id) WHERE subject_type IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_entries_subject_current ON state_entries(subject_type, subject_id, type) WHERE subject_type IS NOT NULL AND invalid_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_session_agents_session ON session_agents(session_id);
@@ -605,8 +634,8 @@ const EXPECTED_TABLES = [
   'project_meta', 'state_entries', 'state_history', 'write_audit_log',
   'state_lineage', 'sessions', 'injection_log', 'state_nodes', 'state_edges',
   'coactivation_pairs', 'transition_counts', 'session_agents', 'delegation_events',
-  'retrieval_feedback', 'validation_findings', 'project_files', 'schema_migrations',
-  'tool_write_log', 'session_message_embeddings',
+  'retrieval_feedback', 'validation_findings', 'project_file_manifest', 'project_files',
+  'schema_migrations', 'tool_write_log', 'session_message_embeddings',
 ];
 
 const EXPECTED_FTS_TABLES = [

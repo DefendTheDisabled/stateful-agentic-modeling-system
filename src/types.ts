@@ -789,3 +789,129 @@ export interface SessionEmbeddingRow {
   embedding_status: 'pending' | 'complete' | 'failed' | 'skipped';
   created_at: string;
 }
+
+// ─── File Ingestion Types (§3.22, §5.9) ──────────────────────
+
+/** Parser type for file chunking (§3.22 extension→parser mapping) */
+export type ParserType = 'markdown' | 'typescript' | 'python' | 'plaintext';
+
+export const PARSER_TYPES: readonly ParserType[] = [
+  'markdown', 'typescript', 'python', 'plaintext',
+] as const;
+
+/** File category — fixed by DDL CHECK constraint (§3.22, Decision 70) */
+export type FileCategory = 'project_file' | 'todo_registry' | 'roadmap' | 'spec' | 'config';
+
+export const FILE_CATEGORIES: readonly FileCategory[] = [
+  'project_file', 'todo_registry', 'roadmap', 'spec', 'config',
+] as const;
+
+/** Write authority for agent edit jurisdiction (§3.22) */
+export type WriteAuthority = 'user_authored' | 'project' | 'sams_export';
+
+export const WRITE_AUTHORITIES: readonly WriteAuthority[] = [
+  'user_authored', 'project', 'sams_export',
+] as const;
+
+/** File manifest indexing status (§3.22) */
+export type IndexStatus = 'pending' | 'indexed' | 'dirty' | 'error';
+
+export const INDEX_STATUSES: readonly IndexStatus[] = [
+  'pending', 'indexed', 'dirty', 'error',
+] as const;
+
+/** File chunk embedding status — aligned with session_message_embeddings convention.
+ *  3 values for project files (no 'skipped' — file chunks always attempt embedding). */
+export type FileEmbeddingStatus = 'pending' | 'complete' | 'failed';
+
+/** File manifest entry — one row per tracked file (§3.22) */
+export interface FileManifestEntry {
+  id: number;
+  file_path: string;
+  file_hash: string;
+  file_mtime: number;       // REAL — seconds since epoch
+  file_size: number;
+  parser_type: ParserType;
+  file_category: FileCategory;
+  write_authority: WriteAuthority;
+  index_status: IndexStatus;
+  chunk_count: number;
+  last_indexed_at: string | null;
+  error_message: string | null;
+}
+
+/** A parsed section before chunking — output from parseSections() */
+export interface FileSection {
+  sectionKey: string;        // Stable identifier (heading text, declaration name, '__paragraph_N')
+  sectionHeading: string;    // Human-readable heading
+  content: string;           // Raw section content
+  lineStart: number;
+  lineEnd: number;
+}
+
+/** A file chunk — one row in project_files (§3.22) */
+export interface FileChunk {
+  id: number;
+  file_id: number;
+  section_key: string;
+  section_hash: string;
+  chunk_index: number;
+  chunk_content: string;
+  line_start: number | null;
+  line_end: number | null;
+  section_heading: string | null;
+  embedding_status: FileEmbeddingStatus;
+  last_indexed_at: string;
+}
+
+/** file_search result item (§5.9) */
+export interface FileSearchResult {
+  project_id: string;
+  file_path: string;
+  section_heading: string | null;
+  line_start: number | null;
+  line_end: number | null;
+  chunk_content: string;
+  file_category: FileCategory;
+  write_authority: WriteAuthority;
+  score: number;
+  match_type: 'keyword' | 'semantic' | 'hybrid';
+}
+
+/** file_search output (§5.9) */
+export interface FileSearchOutput {
+  results: FileSearchResult[];
+  total_matches: number;
+  truncated: boolean;
+}
+
+/** file_search input parameters (§5.9) */
+export interface FileSearchParams {
+  query: string;
+  file_path_pattern?: string;
+  file_category?: FileCategory;
+  section_heading?: string;
+  max_results?: number;
+  cross_project?: boolean;
+}
+
+/** Dirty file entry for debounce queue (in-memory) */
+export interface DirtyFileEntry {
+  filePath: string;
+  lastChangeAt: number;     // Date.now()
+  timerHandle: ReturnType<typeof setTimeout> | null;
+}
+
+/** FileChunker interface — implemented per parser type */
+export interface FileChunker {
+  parserType: ParserType;
+  /** Parse file content into stable sections */
+  parseSections(content: string): FileSection[];
+  /** Chunk a section into embedding-sized pieces */
+  chunkSection(section: FileSection, targetTokens?: number): Array<{
+    chunkContent: string;
+    lineStart: number;
+    lineEnd: number;
+    chunkIndex: number;
+  }>;
+}

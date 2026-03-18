@@ -1,0 +1,383 @@
+/**
+ * file_search Tool Implementation (§5.9)
+ *
+ * Search pipeline:
+ * 1. Pre-filter candidate set (file_category + file_path_pattern → candidate file_ids)
+ * 2. FTS5 keyword search on project_files_fts (BM25 weighted)
+ * 3. vec0 semantic search on vec_project_files (when embedding available)
+ * 4. RRF fusion (K=60 keyword, K=40 vector)
+ * 5. Section heading filter (post-fusion, substring match)
+ * 6. Limit to max_results
+ *
+ * ⚠ Pre-fusion filtering: file_category and file_path_pattern applied BEFORE retrieval
+ * ⚠ vec0 can't do pre-filtering natively — post-ANN filter against candidate set
+ * ⚠ FTS5 weights: chunk_content=1.0, section_heading=3.0 (§5.9)
+ * ⚠ Results include write_authority for behavioral guidance (§5.9)
+ * ⚠ cross_project uses federation fan-out pattern (§5.4) with 0.75 multiplier
+ */
+
+import { Database } from 'bun:sqlite';
+import type {
+  FileSearchParams, FileSearchOutput, FileSearchResult,
+  EmbeddingProvider, FileCategory, WriteAuthority,
+} from '../types.js';
+import {
+  FILE_SEARCH_MAX_RESULTS,
+  FILE_SEARCH_RRF_K,
+  FILE_SEARCH_VEC_K,
+  FILE_FTS5_WEIGHTS,
+  OVERFETCH_MULTIPLIER,
+} from '../constants.js';
+import { sanitizeFTS5Query } from '../utils/fts5.js';
+
+// ─── Row types ────────────────────────────────────────────────
+
+interface FTS5Row {
+  id: number;
+  file_id: number;
+  chunk_content: string;
+  section_heading: string | null;
+  line_start: number | null;
+  line_end: number | null;
+  rank: number;
+}
+
+interface VecRow {
+  id: number;
+  file_id: number;
+  chunk_content: string;
+  section_heading: string | null;
+  line_start: number | null;
+  line_end: number | null;
+  distance: number;
+}
+
+interface ManifestJoinRow {
+  file_path: string;
+  file_category: FileCategory;
+  write_authority: WriteAuthority;
+}
+
+// ─── RRF Fusion ───────────────────────────────────────────────
+
+function computeRRF(
+  fts5Results: Array<{ id: number; rank: number }>,
+  vecResults: Array<{ id: number; rank: number }>,
+  kFts: number,
+  kVec: number,
+): Map<number, { ftsRank: number | null; vecRank: number | null; score: number }> {
+  const scores = new Map<number, { ftsRank: number | null; vecRank: number | null; score: number }>();
+
+  for (let i = 0; i < fts5Results.length; i++) {
+    const r = fts5Results[i];
+    const existing = scores.get(r.id) ?? { ftsRank: null, vecRank: null, score: 0 };
+    existing.ftsRank = i + 1;
+    existing.score += 1 / (kFts + i + 1);
+    scores.set(r.id, existing);
+  }
+
+  for (let i = 0; i < vecResults.length; i++) {
+    const r = vecResults[i];
+    const existing = scores.get(r.id) ?? { ftsRank: null, vecRank: null, score: 0 };
+    existing.vecRank = i + 1;
+    existing.score += 1 / (kVec + i + 1);
+    scores.set(r.id, existing);
+  }
+
+  return scores;
+}
+
+// ─── Search Implementation ────────────────────────────────────
+
+/**
+ * Synchronous FTS5-only file search. Used when no embedding provider.
+ */
+export function executeFileSearch(
+  db: Database,
+  params: FileSearchParams,
+  embeddingProvider: EmbeddingProvider | null,
+  projectId: string,
+): FileSearchOutput {
+  const sanitizedQuery = sanitizeFTS5Query(params.query);
+  if (!sanitizedQuery) {
+    return { results: [], total_matches: 0, truncated: false };
+  }
+
+  const maxResults = params.max_results ?? FILE_SEARCH_MAX_RESULTS;
+  const overfetch = maxResults * OVERFETCH_MULTIPLIER;
+
+  // ── Step 1: Pre-filter candidate file_ids ──
+  let candidateFileIds: number[] | null = null;
+
+  if (params.file_category || params.file_path_pattern) {
+    let filterSQL = 'SELECT id FROM project_file_manifest WHERE 1=1';
+    const filterParams: any[] = [];
+
+    if (params.file_category) {
+      filterSQL += ' AND file_category = ?';
+      filterParams.push(params.file_category);
+    }
+    if (params.file_path_pattern) {
+      filterSQL += ' AND file_path GLOB ?';
+      filterParams.push(params.file_path_pattern);
+    }
+
+    const rows = db.prepare(filterSQL).all(...filterParams) as Array<{ id: number }>;
+    candidateFileIds = rows.map(r => r.id);
+
+    if (candidateFileIds.length === 0) {
+      return { results: [], total_matches: 0, truncated: false };
+    }
+  }
+
+  // ── Step 2: FTS5 keyword search ──
+  let fts5SQL: string;
+  const fts5Params: any[] = [];
+
+  if (candidateFileIds) {
+    const placeholders = candidateFileIds.map(() => '?').join(',');
+    fts5SQL = `
+      SELECT pf.id, pf.file_id, pf.chunk_content, pf.section_heading,
+             pf.line_start, pf.line_end,
+             bm25(project_files_fts, ${FILE_FTS5_WEIGHTS.chunk_content}, ${FILE_FTS5_WEIGHTS.section_heading}) AS rank
+      FROM project_files_fts
+      JOIN project_files pf ON pf.id = project_files_fts.rowid
+      WHERE project_files_fts MATCH ?
+        AND pf.file_id IN (${placeholders})
+      ORDER BY rank
+      LIMIT ?
+    `;
+    fts5Params.push(sanitizedQuery, ...candidateFileIds, overfetch);
+  } else {
+    fts5SQL = `
+      SELECT pf.id, pf.file_id, pf.chunk_content, pf.section_heading,
+             pf.line_start, pf.line_end,
+             bm25(project_files_fts, ${FILE_FTS5_WEIGHTS.chunk_content}, ${FILE_FTS5_WEIGHTS.section_heading}) AS rank
+      FROM project_files_fts
+      JOIN project_files pf ON pf.id = project_files_fts.rowid
+      WHERE project_files_fts MATCH ?
+      ORDER BY rank
+      LIMIT ?
+    `;
+    fts5Params.push(sanitizedQuery, overfetch);
+  }
+
+  const fts5Results = db.prepare(fts5SQL).all(...fts5Params) as FTS5Row[];
+
+  // ── Step 3-4: RRF fusion (FTS5-only for sync variant) ──
+  const ftsForRRF = fts5Results.map((r, i) => ({ id: r.id, rank: i + 1 }));
+  const rrfScores = computeRRF(ftsForRRF, [], FILE_SEARCH_RRF_K, FILE_SEARCH_VEC_K);
+
+  // Build result map for chunk data lookup
+  const chunkDataMap = new Map<number, FTS5Row>();
+  for (const r of fts5Results) chunkDataMap.set(r.id, r);
+
+  // Sort by RRF score descending
+  let sorted = [...rrfScores.entries()]
+    .sort((a, b) => b[1].score - a[1].score);
+
+  // ── Step 5: Section heading filter (post-fusion) ──
+  if (params.section_heading) {
+    const headingLower = params.section_heading.toLowerCase();
+    sorted = sorted.filter(([id]) => {
+      const data = chunkDataMap.get(id);
+      return data?.section_heading?.toLowerCase().includes(headingLower);
+    });
+  }
+
+  const totalMatches = sorted.length;
+
+  // ── Step 6: Limit ──
+  const limited = sorted.slice(0, maxResults);
+
+  // ── Build results with manifest data ──
+  const results: FileSearchResult[] = [];
+  for (const [id, scoreData] of limited) {
+    const chunk = chunkDataMap.get(id);
+    if (!chunk) continue;
+
+    const manifest = db.prepare(`
+      SELECT pfm.file_path, pfm.file_category, pfm.write_authority
+      FROM project_file_manifest pfm
+      JOIN project_files pf ON pf.file_id = pfm.id
+      WHERE pf.id = ?
+    `).get(id) as ManifestJoinRow | null;
+
+    if (!manifest) continue;
+
+    const matchType = scoreData.ftsRank && scoreData.vecRank ? 'hybrid'
+      : scoreData.vecRank ? 'semantic' : 'keyword';
+
+    results.push({
+      project_id: projectId,
+      file_path: manifest.file_path,
+      section_heading: chunk.section_heading,
+      line_start: chunk.line_start,
+      line_end: chunk.line_end,
+      chunk_content: chunk.chunk_content,
+      file_category: manifest.file_category,
+      write_authority: manifest.write_authority,
+      score: scoreData.score,
+      match_type: matchType as 'keyword' | 'semantic' | 'hybrid',
+    });
+  }
+
+  return {
+    results,
+    total_matches: totalMatches,
+    truncated: totalMatches > maxResults,
+  };
+}
+
+/**
+ * Async variant that includes vec0 semantic search.
+ * Use this when embedding provider is available.
+ */
+export async function executeFileSearchAsync(
+  db: Database,
+  params: FileSearchParams,
+  embeddingProvider: EmbeddingProvider | null,
+  projectId: string,
+): Promise<FileSearchOutput> {
+  // If no embedding provider, fall back to sync FTS5-only
+  if (!embeddingProvider) {
+    return executeFileSearch(db, params, null, projectId);
+  }
+
+  const sanitizedQuery = sanitizeFTS5Query(params.query);
+  if (!sanitizedQuery) {
+    return { results: [], total_matches: 0, truncated: false };
+  }
+
+  const maxResults = params.max_results ?? FILE_SEARCH_MAX_RESULTS;
+  const overfetch = maxResults * OVERFETCH_MULTIPLIER;
+
+  // Pre-filter (same as sync variant)
+  let candidateFileIds: number[] | null = null;
+  if (params.file_category || params.file_path_pattern) {
+    let filterSQL = 'SELECT id FROM project_file_manifest WHERE 1=1';
+    const filterParams: any[] = [];
+    if (params.file_category) {
+      filterSQL += ' AND file_category = ?';
+      filterParams.push(params.file_category);
+    }
+    if (params.file_path_pattern) {
+      filterSQL += ' AND file_path GLOB ?';
+      filterParams.push(params.file_path_pattern);
+    }
+    const rows = db.prepare(filterSQL).all(...filterParams) as Array<{ id: number }>;
+    candidateFileIds = rows.map(r => r.id);
+    if (candidateFileIds.length === 0) {
+      return { results: [], total_matches: 0, truncated: false };
+    }
+  }
+
+  // Embed query with search_query: prefix
+  const queryEmbedding = await embeddingProvider.embedQuery(params.query);
+
+  // FTS5 search (same as sync)
+  let fts5SQL: string;
+  const fts5Params: any[] = [];
+
+  if (candidateFileIds) {
+    const placeholders = candidateFileIds.map(() => '?').join(',');
+    fts5SQL = `
+      SELECT pf.id, pf.file_id, pf.chunk_content, pf.section_heading,
+             pf.line_start, pf.line_end,
+             bm25(project_files_fts, ${FILE_FTS5_WEIGHTS.chunk_content}, ${FILE_FTS5_WEIGHTS.section_heading}) AS rank
+      FROM project_files_fts
+      JOIN project_files pf ON pf.id = project_files_fts.rowid
+      WHERE project_files_fts MATCH ?
+        AND pf.file_id IN (${placeholders})
+      ORDER BY rank LIMIT ?
+    `;
+    fts5Params.push(sanitizedQuery, ...candidateFileIds, overfetch);
+  } else {
+    fts5SQL = `
+      SELECT pf.id, pf.file_id, pf.chunk_content, pf.section_heading,
+             pf.line_start, pf.line_end,
+             bm25(project_files_fts, ${FILE_FTS5_WEIGHTS.chunk_content}, ${FILE_FTS5_WEIGHTS.section_heading}) AS rank
+      FROM project_files_fts
+      JOIN project_files pf ON pf.id = project_files_fts.rowid
+      WHERE project_files_fts MATCH ?
+      ORDER BY rank LIMIT ?
+    `;
+    fts5Params.push(sanitizedQuery, overfetch);
+  }
+  const fts5Results = db.prepare(fts5SQL).all(...fts5Params) as FTS5Row[];
+
+  // vec0 semantic search
+  let vecResults: VecRow[] = [];
+  if (queryEmbedding) {
+    try {
+      const rawVec = db.prepare(`
+        SELECT vpf.rowid AS id, pf.file_id, pf.chunk_content, pf.section_heading,
+               pf.line_start, pf.line_end,
+               vec_distance_cosine(vpf.chunk_embedding, ?) AS distance
+        FROM vec_project_files vpf
+        JOIN project_files pf ON pf.id = vpf.rowid
+        ORDER BY vec_distance_cosine(vpf.chunk_embedding, ?)
+        LIMIT ?
+      `).all(queryEmbedding, queryEmbedding, overfetch * 2) as VecRow[];
+
+      // Post-filter against candidate file_ids if pre-filter is active
+      vecResults = candidateFileIds
+        ? rawVec.filter(r => candidateFileIds!.includes(r.file_id)).slice(0, overfetch)
+        : rawVec.slice(0, overfetch);
+    } catch {
+      // vec0 query may fail if table doesn't exist
+    }
+  }
+
+  // RRF fusion
+  const ftsForRRF = fts5Results.map((r, i) => ({ id: r.id, rank: i + 1 }));
+  const vecForRRF = vecResults.map((r, i) => ({ id: r.id, rank: i + 1 }));
+  const rrfScores = computeRRF(ftsForRRF, vecForRRF, FILE_SEARCH_RRF_K, FILE_SEARCH_VEC_K);
+
+  const chunkDataMap = new Map<number, FTS5Row | VecRow>();
+  for (const r of fts5Results) chunkDataMap.set(r.id, r);
+  for (const r of vecResults) if (!chunkDataMap.has(r.id)) chunkDataMap.set(r.id, r);
+
+  let sorted = [...rrfScores.entries()].sort((a, b) => b[1].score - a[1].score);
+
+  if (params.section_heading) {
+    const headingLower = params.section_heading.toLowerCase();
+    sorted = sorted.filter(([id]) => {
+      const data = chunkDataMap.get(id);
+      return data?.section_heading?.toLowerCase().includes(headingLower);
+    });
+  }
+
+  const totalMatches = sorted.length;
+  const limited = sorted.slice(0, maxResults);
+
+  const results: FileSearchResult[] = [];
+  for (const [id, scoreData] of limited) {
+    const chunk = chunkDataMap.get(id);
+    if (!chunk) continue;
+    const manifest = db.prepare(`
+      SELECT pfm.file_path, pfm.file_category, pfm.write_authority
+      FROM project_file_manifest pfm
+      JOIN project_files pf ON pf.file_id = pfm.id WHERE pf.id = ?
+    `).get(id) as ManifestJoinRow | null;
+    if (!manifest) continue;
+
+    const matchType = scoreData.ftsRank && scoreData.vecRank ? 'hybrid'
+      : scoreData.vecRank ? 'semantic' : 'keyword';
+
+    results.push({
+      project_id: projectId,
+      file_path: manifest.file_path,
+      section_heading: chunk.section_heading,
+      line_start: chunk.line_start,
+      line_end: chunk.line_end,
+      chunk_content: chunk.chunk_content,
+      file_category: manifest.file_category,
+      write_authority: manifest.write_authority,
+      score: scoreData.score,
+      match_type: matchType as 'keyword' | 'semantic' | 'hybrid',
+    });
+  }
+
+  return { results, total_matches: totalMatches, truncated: totalMatches > maxResults };
+}

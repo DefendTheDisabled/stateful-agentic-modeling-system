@@ -402,3 +402,81 @@ export const SESSION_SEARCH_RRF_K = 60;
 
 /** Maximum characters for content_preview field (§5.8) */
 export const SESSION_CONTENT_PREVIEW_LENGTH = 200;
+
+// ─── File Ingestion Pipeline Parameters (§3.22, §5.9, Appendix B) ─
+
+/** Per-file retriggerable debounce interval in ms (§3.22, Appendix B).
+ *  Each subsequent file change resets the timer. After this quiet period,
+ *  processing begins. Range 10000–120000. */
+export const FILE_INDEX_DEBOUNCE_MS = 30000;
+
+/** Default max results for file_search tool (§5.9, Appendix B).
+ *  Overridable per-call via max_results parameter.
+ *  Configurable via sams.json key file_search_max_results. */
+export const FILE_SEARCH_MAX_RESULTS = 8;
+
+/** Target chunk size in tokens for file content (§3.22, Appendix B).
+ *  Oversized sections split at paragraph boundaries.
+ *  Range 256–1024. Same default as SESSION_EMBED_CHUNK_SIZE. */
+export const FILE_CHUNK_TARGET_TOKENS = 512;
+
+/** RRF K parameter for file search FTS5 fusion (§5.9, Appendix B).
+ *  Same default as state entry search. */
+export const FILE_SEARCH_RRF_K = 60;
+
+/** RRF K parameter for file search vec0 fusion (§5.9, Appendix B).
+ *  Same default as state entry search. */
+export const FILE_SEARCH_VEC_K = 40;
+
+/** FTS5 BM25 field weights for project_files_fts (§5.9).
+ *  chunk_content weight 1.0, section_heading weight 3.0. */
+export const FILE_FTS5_WEIGHTS = {
+  chunk_content: 1.0,
+  section_heading: 3.0,
+} as const;
+
+/** Cross-project file search score multiplier (§5.9, follows §5.4 pattern) */
+export const FILE_CROSS_PROJECT_MULTIPLIER = 0.75;
+
+/** File include patterns — default files to index (§3.22, §2.4) */
+export const DEFAULT_FILE_INCLUDE_PATTERNS = ['**/*.md', '**/*.txt'];
+
+/** File exclude patterns — default files to skip (§3.22, §2.4) */
+export const DEFAULT_FILE_EXCLUDE_PATTERNS = [
+  '.git/**', 'node_modules/**', '.state/**', '*.sams-export.md', '.env',
+];
+
+/** Default code file extensions — empty by default, code is opt-in (§3.22) */
+export const DEFAULT_FILE_INDEX_CODE_EXTENSIONS: string[] = [];
+
+/** Default file category suffix mappings (§2.4, §3.22).
+ *  ⚠ Maps suffixes to PREDEFINED categories only — does NOT create new ones.
+ *  ⚠ The 5 file_category values are fixed by DDL CHECK constraint (Decision 70). */
+export const DEFAULT_FILE_CATEGORY_SUFFIXES: Record<string, string> = {
+  todo_registry: '.sams-registry',
+  roadmap: '.sams-roadmap',
+};
+
+/** Default file authority patterns (§2.4, §3.22) */
+export const DEFAULT_FILE_AUTHORITY_PATTERNS: Record<string, string[]> = {
+  user_authored: [
+    '_dev-registry/**', 'sams-roadmap/**',
+    '**/*.sams-registry.*', '*.sams-registry.*',
+    '**/*.sams-roadmap.*', '*.sams-roadmap.*',
+  ],
+  sams_export: ['**/*.sams-export.*', '*.sams-export.*'],
+};
+
+/** Extension → parser_type mapping (§3.22 table) */
+export const EXTENSION_PARSER_MAP: Record<string, string> = {
+  '.md': 'markdown',
+  '.ts': 'typescript',
+  '.tsx': 'typescript',
+  '.js': 'typescript',     // JS/TS family uses same parser
+  '.jsx': 'typescript',
+  '.py': 'python',
+  '.txt': 'plaintext',
+};
+
+/** Watcher check interval in ms — how often to scan the dirty-file map */
+export const FILE_WATCHER_CHECK_INTERVAL_MS = 5000;
