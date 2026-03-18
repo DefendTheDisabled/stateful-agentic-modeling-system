@@ -480,3 +480,11 @@ export const EXTENSION_PARSER_MAP: Record<string, string> = {
 
 /** Watcher check interval in ms — how often to scan the dirty-file map */
 export const FILE_WATCHER_CHECK_INTERVAL_MS = 5000;
+
+// ─── DTD Registry Parameters (§8.6, Appendix B) ────────────
+
+/** Whether OPEN/IN_PROGRESS registry entries are eligible for Mode 2 activation (§8.6.7) */
+export const DEFAULT_ACTIVATION_INCLUDE_REGISTRY = false;
+
+/** Pseudo-project ID for _dev-registry directory (§8.6.6) */
+export const DEV_REGISTRY_PROJECT_ID = 'dtd-dev-registry';

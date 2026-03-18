@@ -136,14 +136,78 @@ export type AgentRole = 'principal' | 'principal-partner' | 'associate' | 'assis
 /** Quality rating for session_agents (§3.17) */
 export type QualityRating = 'exceptional' | 'excellent' | 'high' | 'good-high' | 'good' | 'medium-high' | 'medium' | 'low';
 
-/** Registry entry type for federation (§3.10) */
-export type RegistryEntryType = 'TODO' | 'OBSERVATION' | 'IDEA';
+// ─── Registry Types (§8.6) ──────────────────────────────────
 
-/** Registry entry status */
-export type RegistryStatus = 'OPEN' | 'IN_PROGRESS' | 'DONE' | 'DEFERRED';
+/** Registry entry types (§8.6.2) — 4 types, lowercase per v0.21.13 DDL */
+export type RegistryEntryType = 'todo' | 'idea' | 'observation' | 'plan';
 
-/** Registry priority */
-export type RegistryPriority = 'LOW' | 'NORMAL' | 'HIGH' | 'CRITICAL';
+export const REGISTRY_ENTRY_TYPES: readonly RegistryEntryType[] = [
+  'todo', 'idea', 'observation', 'plan',
+] as const;
+
+/** Registry entry status lifecycle (§8.6.2) */
+export type RegistryStatus = 'open' | 'in_progress' | 'done' | 'deferred' | 'transferred';
+
+export const REGISTRY_STATUSES: readonly RegistryStatus[] = [
+  'open', 'in_progress', 'done', 'deferred', 'transferred',
+] as const;
+
+/** Registry entry priority (nullable — omit when not applicable) */
+export type RegistryPriority = 'critical' | 'high' | 'medium' | 'low';
+
+export const REGISTRY_PRIORITIES: readonly RegistryPriority[] = [
+  'critical', 'high', 'medium', 'low',
+] as const;
+
+/** Registry source type provenance (§8.6.2, §8.6.3) */
+export type RegistrySourceType = 'user_directed' | 'agent_suggested';
+
+/** Cross-reference type between registry entries (§8.6.2) */
+export type RegistryCrossRefType = 'related' | 'depends_on' | 'blocks' | 'spawned_from' | 'supersedes';
+
+/** Display ID prefix mapping (§8.6.2) */
+export const REGISTRY_DISPLAY_PREFIX: Record<RegistryEntryType, string> = {
+  todo: 'TODO',
+  idea: 'IDEA',
+  observation: 'OBS',
+  plan: 'PLAN',
+};
+
+/** Registry entry (§8.6.2, Appendix A) */
+export interface RegistryEntry {
+  id: number;
+  entry_type: RegistryEntryType;
+  type_seq: number;
+  title: string;
+  content: string;
+  status: RegistryStatus;
+  priority: RegistryPriority | null;
+  source_type: RegistrySourceType;
+  created_by_agent: string | null;
+  created_in_session: string | null;
+  created_in_project: string | null;
+  completed_at: string | null;
+  completion_note: string | null;
+  deferred_until: string | null;
+  transferred_to: string | null;
+  created_at: string;
+  modified_at: string;
+}
+
+/** Registry project association (§8.6.2) */
+export interface RegistryProjectAssociation {
+  id: number;
+  registry_id: number;
+  project_id: string;
+}
+
+/** Registry cross-reference (§8.6.2) */
+export interface RegistryCrossRef {
+  id: number;
+  source_id: number;
+  target_id: number;
+  ref_type: RegistryCrossRefType;
+}
 
 /** Activation mode (§6.11.6) */
 export type ActivationMode = 'trigger' | 'semantic' | 'hybrid' | 'disabled';
@@ -605,10 +669,11 @@ export interface GetStateInput {
   include_related?: boolean;
 }
 
-/** sams_sql input (§5.1) */
+/** sams_sql input (§5.1, CP-019: federation target) */
 export interface SqlInput {
   query: string;
   params?: (string | number | boolean | null)[];
+  target?: 'project' | 'federation';
   mode?: 'read' | 'write';
   write_tables?: string[];
   reason?: string;

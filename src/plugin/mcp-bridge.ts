@@ -45,6 +45,7 @@ export interface MCPBridgeDeps {
   readDb: Database;
   embeddingProvider: EmbeddingProvider | null;
   sessionContext?: SessionContext;
+  federationDb?: Database | null;
 }
 
 // ─── Tool Registration ──────────────────────────────────────
@@ -54,7 +55,7 @@ export interface MCPBridgeDeps {
  * Each tool validates input, calls the underlying module function, and formats output.
  */
 export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
-  const { db, readDb, embeddingProvider, sessionContext } = deps;
+  const { db, readDb, embeddingProvider, sessionContext, federationDb } = deps;
 
   return [
     {
@@ -153,7 +154,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
       inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
       handler: async (params) => {
         const input = params as unknown as SqlInput;
-        return executeSamsSQL(db, readDb, input, sessionContext);
+        return executeSamsSQL(db, readDb, input, sessionContext, federationDb);
       },
     },
     {

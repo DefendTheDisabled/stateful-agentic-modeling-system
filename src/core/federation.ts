@@ -13,9 +13,9 @@ import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { applyFederationPragmas } from './database.js';
-import type { ProjectRegistration } from '../types.js';
+import type { ProjectRegistration, RegistryEntryType } from '../types.js';
 
-/** Federation DDL — VERBATIM from Appendix A (L4824-4897) */
+/** Federation DDL — VERBATIM from Appendix A (v0.21.13) */
 const FEDERATION_DDL = `
 CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE,
@@ -37,19 +37,45 @@ CREATE TABLE IF NOT EXISTS project_group_members (
     PRIMARY KEY (group_id, project_id)
 ) STRICT;
 
+-- DTD Registry (§8.6) — global TODO/IDEA/OBS/PLAN coordination
 CREATE TABLE IF NOT EXISTS registry_entries (
-    id INTEGER PRIMARY KEY, entry_id TEXT NOT NULL UNIQUE,
-    type TEXT NOT NULL CHECK (type IN ('TODO','OBSERVATION','IDEA')),
-    content TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN','IN_PROGRESS','DONE','DEFERRED')),
-    priority TEXT NOT NULL DEFAULT 'NORMAL' CHECK (priority IN ('LOW','NORMAL','HIGH','CRITICAL')),
-    source_project_id TEXT REFERENCES projects(id),
-    source_session_id TEXT,
-    actor_type TEXT NOT NULL CHECK (actor_type IN ('agent','user','icm','system')),
-    actor_id TEXT, tags TEXT,
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    modified_at TEXT NOT NULL DEFAULT (datetime('now')),
-    completed_at TEXT
+    id              INTEGER PRIMARY KEY,
+    entry_type      TEXT    NOT NULL CHECK(entry_type IN ('todo', 'idea', 'observation', 'plan')),
+    type_seq        INTEGER NOT NULL,
+    title           TEXT    NOT NULL,
+    content         TEXT    NOT NULL,
+    status          TEXT    NOT NULL DEFAULT 'open'
+                    CHECK(status IN ('open', 'in_progress', 'done', 'deferred', 'transferred')),
+    priority        TEXT    CHECK(priority IN ('critical', 'high', 'medium', 'low')),
+    source_type     TEXT    NOT NULL DEFAULT 'user_directed'
+                    CHECK(source_type IN ('user_directed', 'agent_suggested')),
+    created_by_agent TEXT,
+    created_in_session TEXT,
+    created_in_project TEXT,
+    completed_at    TEXT,
+    completion_note TEXT,
+    deferred_until  TEXT,
+    transferred_to  TEXT,
+    created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
+    modified_at     TEXT    NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(entry_type, type_seq)
+) STRICT;
+
+-- Multi-project association (entries can reference multiple projects)
+CREATE TABLE IF NOT EXISTS registry_project_associations (
+    id              INTEGER PRIMARY KEY,
+    registry_id     INTEGER NOT NULL REFERENCES registry_entries(id) ON DELETE CASCADE,
+    project_id      TEXT    NOT NULL,
+    UNIQUE(registry_id, project_id)
+) STRICT;
+
+-- Cross-references between registry entries
+CREATE TABLE IF NOT EXISTS registry_cross_refs (
+    id              INTEGER PRIMARY KEY,
+    source_id       INTEGER NOT NULL REFERENCES registry_entries(id) ON DELETE CASCADE,
+    target_id       INTEGER NOT NULL REFERENCES registry_entries(id) ON DELETE CASCADE,
+    ref_type        TEXT    NOT NULL CHECK(ref_type IN ('related', 'depends_on', 'blocks', 'spawned_from', 'supersedes')),
+    UNIQUE(source_id, target_id, ref_type)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS cross_project_notifications (
@@ -78,8 +104,15 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_projects_active ON projects(active, last_accessed DESC);
-CREATE INDEX IF NOT EXISTS idx_registry_type_status ON registry_entries(type, status) WHERE status != 'DONE';
-CREATE INDEX IF NOT EXISTS idx_registry_project ON registry_entries(source_project_id) WHERE source_project_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_registry_type_status ON registry_entries(entry_type, status)
+    WHERE status NOT IN ('done', 'transferred');
+CREATE INDEX IF NOT EXISTS idx_registry_project ON registry_entries(created_in_project)
+    WHERE created_in_project IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_registry_modified ON registry_entries(modified_at DESC);
+CREATE INDEX IF NOT EXISTS idx_registry_assoc_registry ON registry_project_associations(registry_id);
+CREATE INDEX IF NOT EXISTS idx_registry_assoc_project ON registry_project_associations(project_id);
+CREATE INDEX IF NOT EXISTS idx_registry_xref_source ON registry_cross_refs(source_id);
+CREATE INDEX IF NOT EXISTS idx_registry_xref_target ON registry_cross_refs(target_id);
 CREATE INDEX IF NOT EXISTS idx_notifications_unread ON cross_project_notifications(to_project_id, read) WHERE read = 0;
 CREATE INDEX IF NOT EXISTS idx_path_history_project ON path_history(project_id);
 `;
@@ -129,6 +162,151 @@ export function getRegisteredProjects(fed: Database): ProjectRegistration[] {
      ORDER BY last_accessed DESC`
   ).all();
   return rows;
+}
+
+/** Registry tables that should exist in federation.db */
+export const FEDERATION_REGISTRY_TABLES = [
+  'registry_entries',
+  'registry_project_associations',
+  'registry_cross_refs',
+] as const;
+
+// ─── Registry Helper Functions (§8.6) ───────────────────────
+
+/**
+ * Get the next sequential type_seq for a registry entry type (§8.6.2).
+ * Returns the next available sequence number (e.g., TODO-001, TODO-002...).
+ */
+export function getNextRegistryId(fed: Database, entryType: RegistryEntryType): number {
+  const row = fed.query<{ max_seq: number | null }, [string]>(
+    'SELECT MAX(type_seq) AS max_seq FROM registry_entries WHERE entry_type = ?'
+  ).get(entryType);
+  return (row?.max_seq ?? 0) + 1;
+}
+
+/**
+ * Create a new registry entry with auto-generated type_seq (§8.6.2).
+ * Returns the new entry's rowid and display ID (e.g., 'TODO-025').
+ */
+export function createRegistryEntry(
+  fed: Database,
+  entry: {
+    entry_type: RegistryEntryType;
+    title: string;
+    content: string;
+    status?: string;
+    priority?: string | null;
+    source_type?: string;
+    created_by_agent?: string | null;
+    created_in_session?: string | null;
+    created_in_project?: string | null;
+  },
+): { id: number; type_seq: number; display_id: string } {
+  const typeSeq = getNextRegistryId(fed, entry.entry_type);
+
+  const result = fed.prepare(`
+    INSERT INTO registry_entries (
+      entry_type, type_seq, title, content, status, priority,
+      source_type, created_by_agent, created_in_session, created_in_project
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    entry.entry_type,
+    typeSeq,
+    entry.title,
+    entry.content,
+    entry.status ?? 'open',
+    entry.priority ?? null,
+    entry.source_type ?? 'user_directed',
+    entry.created_by_agent ?? null,
+    entry.created_in_session ?? null,
+    entry.created_in_project ?? null,
+  );
+
+  const DISPLAY_PREFIX: Record<string, string> = {
+    todo: 'TODO', idea: 'IDEA', observation: 'OBS', plan: 'PLAN',
+  };
+  const prefix = DISPLAY_PREFIX[entry.entry_type] ?? entry.entry_type.toUpperCase();
+  const displayId = `${prefix}-${String(typeSeq).padStart(3, '0')}`;
+
+  return {
+    id: Number(result.lastInsertRowid),
+    type_seq: typeSeq,
+    display_id: displayId,
+  };
+}
+
+/**
+ * Update an existing registry entry (§8.6.4).
+ * Only updates provided fields. Always updates modified_at.
+ */
+export function updateRegistryEntry(
+  fed: Database,
+  id: number,
+  updates: Partial<{
+    title: string;
+    content: string;
+    status: string;
+    priority: string | null;
+    completed_at: string | null;
+    completion_note: string | null;
+    deferred_until: string | null;
+    transferred_to: string | null;
+  }>,
+): number {
+  const setClauses: string[] = ["modified_at = datetime('now')"];
+  const params: any[] = [];
+
+  for (const [key, value] of Object.entries(updates)) {
+    if (value !== undefined) {
+      setClauses.push(`${key} = ?`);
+      params.push(value);
+    }
+  }
+
+  params.push(id);
+  const result = fed.prepare(
+    `UPDATE registry_entries SET ${setClauses.join(', ')} WHERE id = ?`
+  ).run(...params);
+
+  return result.changes;
+}
+
+/**
+ * Get registry entries with optional filters (§8.6.4).
+ */
+export function getRegistryEntries(
+  fed: Database,
+  filters?: {
+    entry_type?: string;
+    status?: string;
+    created_in_project?: string;
+    limit?: number;
+  },
+): any[] {
+  let sql = 'SELECT * FROM registry_entries WHERE 1=1';
+  const params: any[] = [];
+
+  if (filters?.entry_type) {
+    sql += ' AND entry_type = ?';
+    params.push(filters.entry_type);
+  }
+  if (filters?.status) {
+    sql += ' AND status = ?';
+    params.push(filters.status);
+  }
+  if (filters?.created_in_project) {
+    sql += ' AND created_in_project = ?';
+    params.push(filters.created_in_project);
+  }
+
+  sql += ' ORDER BY modified_at DESC';
+
+  if (filters?.limit) {
+    sql += ' LIMIT ?';
+    params.push(filters.limit);
+  }
+
+  return fed.prepare(sql).all(...params);
 }
 
 // ─── Cross-Project Write Support (§8.5, CP-017) ────────────

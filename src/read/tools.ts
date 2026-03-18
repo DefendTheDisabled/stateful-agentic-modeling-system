@@ -175,12 +175,19 @@ export function getState(
 
 // ─── sams_sql Security ──────────────────────────────────────────
 
-/** Tables allowed for write mode — maps table to allowed statement kinds */
+/** Project target: tables allowed for write mode — maps table to allowed statement kinds */
 const WRITE_ALLOWED_TABLES: Record<string, Set<string>> = {
   'session_agents': new Set(['INSERT']),
   'validation_findings_api': new Set(['INSERT']),
   'delegation_events': new Set(['UPDATE']),
   'project_meta': new Set(['UPDATE']),
+};
+
+/** Federation target: tables allowed for write mode — maps table to allowed operation types (§8.6, CP-019) */
+const FEDERATION_WRITE_ALLOWED_TABLES: Record<string, Set<string>> = {
+  'registry_entries': new Set(['INSERT', 'UPDATE', 'DELETE']),
+  'registry_project_associations': new Set(['INSERT', 'DELETE']),
+  'registry_cross_refs': new Set(['INSERT', 'DELETE']),
 };
 
 /** Delegation events enrichment columns that can be updated */
@@ -213,16 +220,17 @@ function extractStatementType(sql: string): string {
 
 /**
  * Extract target table name from INSERT/UPDATE/DELETE statement.
+ * Handles INSERT OR IGNORE INTO, INSERT OR REPLACE INTO, etc.
  */
 function extractTargetTable(sql: string): string | null {
   const upper = sql.trim().toUpperCase();
 
-  // INSERT INTO table_name
-  const insertMatch = upper.match(/INSERT\s+INTO\s+(\w+)/);
+  // INSERT [OR IGNORE|REPLACE|ABORT|ROLLBACK|FAIL] INTO table_name
+  const insertMatch = upper.match(/INSERT\s+(?:OR\s+\w+\s+)?INTO\s+(\w+)/);
   if (insertMatch) return insertMatch[1].toLowerCase();
 
-  // UPDATE table_name SET
-  const updateMatch = upper.match(/UPDATE\s+(\w+)\s+SET/);
+  // UPDATE [OR IGNORE|REPLACE|ABORT|ROLLBACK|FAIL] table_name SET
+  const updateMatch = upper.match(/UPDATE\s+(?:OR\s+\w+\s+)?(\w+)\s+SET/);
   if (updateMatch) return updateMatch[1].toLowerCase();
 
   // DELETE FROM table_name
@@ -235,11 +243,13 @@ function extractTargetTable(sql: string): string | null {
 /**
  * Layer 3: Pre-execution SQL validation.
  * Validates statement type, target table, and forbidden patterns.
+ * Target-aware: federation target has different write governance than project target (CP-019).
  */
 function validateSql(
   sql: string,
   mode: 'read' | 'write',
   writeTables?: string[],
+  target: 'project' | 'federation' = 'project',
 ): void {
   // Multi-statement prevention: reject semicolons
   if (sql.includes(';')) {
@@ -257,7 +267,7 @@ function validateSql(
     );
   }
 
-  // Always reject destructive statements
+  // Always reject destructive DDL statements
   if (FORBIDDEN_KEYWORDS.test(sql)) {
     throw new SqlSecurityError(
       'DROP, ALTER, CREATE, ATTACH, DETACH statements are not allowed.',
@@ -282,11 +292,15 @@ function validateSql(
       );
     }
 
-    // Validate each declared write table
+    const allowedTables = target === 'federation'
+      ? FEDERATION_WRITE_ALLOWED_TABLES
+      : WRITE_ALLOWED_TABLES;
+
+    // Validate each declared write table against target-appropriate allowlist
     for (const table of writeTables) {
-      if (!WRITE_ALLOWED_TABLES[table]) {
+      if (!allowedTables[table]) {
         throw new SqlSecurityError(
-          `Table "${table}" is not in the allowed write tables. Allowed: ${Object.keys(WRITE_ALLOWED_TABLES).join(', ')}`,
+          `Table "${table}" is not in the allowed ${target} write tables. Allowed: ${Object.keys(allowedTables).join(', ')}`,
           'forbidden_table'
         );
       }
@@ -311,21 +325,49 @@ function validateSql(
       );
     }
 
-    // Validate statement type is allowed for this table
-    const allowedStatements = WRITE_ALLOWED_TABLES[targetTable];
-    if (!allowedStatements || !allowedStatements.has(stmtType)) {
+    // Validate statement type is allowed for this table (per-table operation-type validation)
+    const allowedOps = allowedTables[targetTable];
+    if (!allowedOps || !allowedOps.has(stmtType)) {
       throw new SqlSecurityError(
-        `${stmtType} is not allowed on table "${targetTable}". Allowed: ${Array.from(allowedStatements || []).join(', ')}.`,
+        `${stmtType} is not allowed on table "${targetTable}". Allowed: ${Array.from(allowedOps || []).join(', ')}.`,
         'forbidden_operation'
       );
     }
 
-    // DELETE is never allowed via sams_sql
-    if (stmtType === 'DELETE') {
-      throw new SqlSecurityError(
-        'DELETE operations are not allowed via sams_sql.',
-        'forbidden_statement'
-      );
+    // Project-specific column restrictions
+    if (target === 'project') {
+      if (targetTable === 'project_meta' && stmtType === 'UPDATE') {
+        // Only allow UPDATE on `value` column
+        if (!/\bSET\s+value\s*=/i.test(sql)) {
+          throw new SqlSecurityError(
+            'project_meta UPDATE is restricted to the value column only.',
+            'forbidden_column'
+          );
+        }
+      }
+      if (targetTable === 'delegation_events' && stmtType === 'UPDATE') {
+        // Only allow UPDATE on enrichment columns
+        const setClause = sql.match(/SET\s+(.+?)(?:WHERE|$)/is)?.[1] ?? '';
+        const columns = setClause.split(',').map(c => c.trim().split(/\s*=/)[0].trim().toLowerCase());
+        for (const col of columns) {
+          if (col && !DELEGATION_ENRICHMENT_COLUMNS.has(col)) {
+            throw new SqlSecurityError(
+              `Column "${col}" is not an enrichment column on delegation_events.`,
+              'forbidden_column'
+            );
+          }
+        }
+      }
+    }
+
+    // Federation-specific: no UPDATE on junction tables
+    if (target === 'federation') {
+      if (stmtType === 'UPDATE' && (targetTable === 'registry_project_associations' || targetTable === 'registry_cross_refs')) {
+        throw new SqlSecurityError(
+          `UPDATE is not allowed on junction table "${targetTable}". Use DELETE+INSERT to replace rows.`,
+          'forbidden_operation'
+        );
+      }
     }
   }
 }
@@ -336,19 +378,104 @@ function validateSql(
  * Read mode: uses readonly connection (Layer 1+2)
  * Write mode: validates, then executes on governed write connection (Layer 3)
  * Both: timeout + row limits (Layer 5)
+ *
+ * CP-019: target='federation' routes to federation.db with registry write governance.
  */
 export function executeSamsSQL(
-  db: Database,           // Governed write connection (for write mode)
+  db: Database,           // Governed write connection (for write mode, project)
   readonlyDb: Database,   // Readonly connection (for read mode, Layer 1+2)
   input: SqlInput,
   sessionContext?: SessionContext | null,
+  federationDb?: Database | null,  // Federation connection (CP-019)
 ): { rows: any[]; columns: string[]; row_count: number; truncated?: boolean; write_audit_id?: string } {
   const mode = input.mode ?? 'read';
+  const target = input.target ?? 'project';
   const params = input.params ?? [];
 
-  // Layer 3: Pre-execution SQL validation
-  validateSql(input.query, mode, input.write_tables);
+  // Layer 3: Pre-execution SQL validation (now target-aware)
+  validateSql(input.query, mode, input.write_tables, target);
 
+  // ── Federation target (CP-019) ──────────────────────────
+  if (target === 'federation') {
+    if (!federationDb) {
+      throw new SqlSecurityError(
+        'Federation database is not available. Cannot execute federation-target queries.',
+        'federation_unavailable'
+      );
+    }
+
+    if (mode === 'read') {
+      try {
+        const stmt = federationDb.prepare(input.query);
+        const results = stmt.all(...params) as Record<string, any>[];
+        const truncated = results.length > SQL_MAX_ROWS;
+        const limitedResults = results.slice(0, SQL_MAX_ROWS);
+        const columns = limitedResults.length > 0 ? Object.keys(limitedResults[0]) : [];
+        return { rows: limitedResults, columns, row_count: limitedResults.length, truncated: truncated || undefined };
+      } catch (err) {
+        throw new SqlSecurityError(
+          `Federation query execution failed: ${err instanceof Error ? err.message : String(err)}`,
+          'execution_error'
+        );
+      }
+    } else {
+      // Write to federation DB (governed)
+      try {
+        const stmt = federationDb.prepare(input.query);
+        const result = stmt.run(...params);
+
+        // Audit log — log to PROJECT db's tool_write_log (federation doesn't have one)
+        const targetTable = extractTargetTable(input.query) ?? 'unknown';
+        const stmtType = extractStatementType(input.query);
+
+        const logStmt = db.prepare(`
+          INSERT INTO tool_write_log (
+            tool_name, statement_kind, target_table, reason,
+            actor_type, actor_id, session_id,
+            sql_fingerprint, params_json, rows_affected,
+            side_effects
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        const actorType = sessionContext ? 'agent' : 'system';
+        const actorId = sessionContext?.agent_name ?? 'unknown';
+        const sessionId = sessionContext?.session_id ?? null;
+
+        logStmt.run(
+          'sams_sql',
+          stmtType,
+          targetTable,
+          input.reason ?? null,
+          actorType,
+          actorId,
+          sessionId,
+          input.query.substring(0, 500),
+          JSON.stringify(params),
+          result.changes,
+          'target:federation',
+        );
+
+        const lastId = db.query<{ id: number }, []>(
+          'SELECT last_insert_rowid() as id'
+        ).get();
+
+        return {
+          rows: [],
+          columns: [],
+          row_count: result.changes,
+          write_audit_id: `wlog:${lastId?.id}`,
+        };
+      } catch (err) {
+        if (err instanceof SqlSecurityError) throw err;
+        throw new SqlSecurityError(
+          `Federation write query execution failed: ${err instanceof Error ? err.message : String(err)}`,
+          'execution_error'
+        );
+      }
+    }
+  }
+
+  // ── Project target (existing behavior) ──────────────────
   if (mode === 'read') {
     // Layer 1+2: Execute on readonly connection
     try {

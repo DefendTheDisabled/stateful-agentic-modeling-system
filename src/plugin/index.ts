@@ -22,6 +22,7 @@ import {
 import { applySchema, applyVecSchema } from '../core/schema.js';
 import { initializeProjectDatabase } from '../core/migrations.js';
 import { openFederation, registerProject } from '../core/federation.js';
+import { DEV_REGISTRY_PROJECT_ID } from '../constants.js';
 import { MockEmbeddingProvider } from '../write/embedding.js';
 import type { EmbeddingProvider, SessionContext } from '../types.js';
 import { SessionManager } from './session.js';
@@ -189,6 +190,9 @@ export function initializePlugin(options?: {
       const projectId = resolveProjectId(projectPath);
       const projectName = resolveProjectName(db);
       registerProject(federationDb, projectId, projectPath, projectName);
+
+      // ─── _dev-registry Pseudo-Project Registration (§8.6.6, §2.7 step 3) ─
+      registerDevRegistryPseudoProject(federationDb, dtdRoot);
     } catch (err) {
       console.warn('[SAMS] Federation DB error:', err instanceof Error ? err.message : String(err));
     }
@@ -469,6 +473,45 @@ export function registerPlugin(): {
       shutdownPlugin();
     },
   };
+}
+
+// ─── _dev-registry Pseudo-Project (§8.6.6) ─────────────────
+
+/**
+ * Register _dev-registry as a pseudo-project in federation.db (§8.6.6).
+ * - project_id: 'dtd-dev-registry'
+ * - path: {DTD_ROOT}/_dev-registry
+ * - Only registers if the _dev-registry directory exists on disk
+ * - Creates .state directory for file indexing if missing
+ * - Idempotent — safe to call multiple times
+ */
+export function registerDevRegistryPseudoProject(fed: Database, dtdRoot: string): void {
+  const devRegistryPath = join(dtdRoot, '_dev-registry');
+
+  // Only register if the directory actually exists
+  if (!existsSync(devRegistryPath)) {
+    return;
+  }
+
+  // Check if already registered
+  const existing = fed.query<{ id: string }, [string]>(
+    'SELECT id FROM projects WHERE id = ?'
+  ).get(DEV_REGISTRY_PROJECT_ID);
+
+  if (!existing) {
+    registerProject(
+      fed,
+      DEV_REGISTRY_PROJECT_ID,
+      devRegistryPath,
+      'DTD Dev Registry',
+    );
+  }
+
+  // Ensure the .state directory exists for file indexing
+  const stateDir = join(devRegistryPath, '.state');
+  if (!existsSync(stateDir)) {
+    mkdirSync(stateDir, { recursive: true });
+  }
 }
 
 // ─── Helpers ────────────────────────────────────────────────
