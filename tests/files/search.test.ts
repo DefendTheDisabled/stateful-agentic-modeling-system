@@ -1,5 +1,6 @@
 /**
  * Tests for file_search Tool Implementation (§5.9)
+ * Including cross-project federation fan-out (§5.4)
  */
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
@@ -9,7 +10,8 @@ import { join } from 'node:path';
 import { applySchema } from '../../src/core/schema.js';
 import { processFile } from '../../src/files/indexer.js';
 import { executeFileSearch, executeFileSearchAsync } from '../../src/files/search.js';
-import { DEFAULT_FILE_CATEGORY_SUFFIXES, DEFAULT_FILE_AUTHORITY_PATTERNS } from '../../src/constants.js';
+import { openFederation, registerProject } from '../../src/core/federation.js';
+import { DEFAULT_FILE_CATEGORY_SUFFIXES, DEFAULT_FILE_AUTHORITY_PATTERNS, FILE_CROSS_PROJECT_MULTIPLIER } from '../../src/constants.js';
 
 let db: Database;
 let testDir: string;
@@ -20,6 +22,12 @@ const authPat = DEFAULT_FILE_AUTHORITY_PATTERNS;
 function indexFile(name: string, content: string) {
   writeFileSync(join(testDir, name), content);
   processFile(db, testDir, name, catSuffix, authPat, [], null);
+}
+
+/** Helper: index a file into a specific database and directory */
+function indexFileInDb(targetDb: Database, targetDir: string, name: string, content: string) {
+  writeFileSync(join(targetDir, name), content);
+  processFile(targetDb, targetDir, name, catSuffix, authPat, [], null);
 }
 
 beforeEach(() => {
@@ -175,5 +183,198 @@ describe('executeFileSearchAsync', () => {
     const result = await executeFileSearchAsync(db, { query: 'async' }, null, 'test-project');
     expect(result.results.length).toBeGreaterThan(0);
     expect(result.results[0].match_type).toBe('keyword');
+  });
+});
+
+// ─── Cross-Project Federation Fan-Out (§5.4, §5.9) ──────────
+
+describe('cross-project federation fan-out', () => {
+  let fedDir: string;
+  let fedDb: Database;
+  let remoteDir: string;
+  let remoteDb: Database;
+  let remoteDbPath: string;
+
+  beforeEach(() => {
+    // Set up a federation database and remote project
+    fedDir = join(process.cwd(), '.test-fed-' + Date.now());
+    mkdirSync(join(fedDir, '.sams'), { recursive: true });
+    fedDb = openFederation(fedDir);
+
+    // Create remote project directory and sams.db
+    remoteDir = join(process.cwd(), '.test-remote-' + Date.now());
+    const remoteStateDir = join(remoteDir, '.state');
+    mkdirSync(remoteStateDir, { recursive: true });
+    remoteDbPath = join(remoteStateDir, 'sams.db');
+
+    remoteDb = new Database(remoteDbPath, { create: true });
+    remoteDb.exec('PRAGMA journal_mode = WAL');
+    remoteDb.exec('PRAGMA foreign_keys = ON');
+    applySchema(remoteDb);
+
+    // Register both projects in federation
+    registerProject(fedDb, 'local-project', testDir, 'Local Project');
+    registerProject(fedDb, 'remote-project', remoteDir, 'Remote Project');
+  });
+
+  afterEach(() => {
+    // Checkpoint WAL to release file locks before closing (Windows EBUSY fix)
+    try { remoteDb.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* ignore */ }
+    try { fedDb.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* ignore */ }
+    remoteDb.close();
+    fedDb.close();
+    // Small delay for Windows file lock release
+    Bun.sleepSync(50);
+    try { if (existsSync(remoteDir)) rmSync(remoteDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    try { if (existsSync(fedDir)) rmSync(fedDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  });
+
+  test('local-only when cross_project=false', () => {
+    indexFile('docs/local.md', '# Local Data\nImportant local scoring information.');
+    indexFileInDb(remoteDb, remoteDir, 'remote.md', '# Remote Data\nImportant remote scoring information.');
+
+    const result = executeFileSearch(db,
+      { query: 'scoring information', cross_project: false },
+      null, 'local-project', fedDb);
+
+    // Only local results
+    for (const r of result.results) {
+      expect(r.project_id).toBe('local-project');
+    }
+  });
+
+  test('cross_project=true includes remote project results', () => {
+    indexFile('docs/local.md', '# Local Query\nSearchable content about algorithms.');
+    indexFileInDb(remoteDb, remoteDir, 'remote.md', '# Remote Query\nSearchable content about algorithms.');
+
+    const result = executeFileSearch(db,
+      { query: 'algorithms', cross_project: true },
+      null, 'local-project', fedDb);
+
+    // Should have results from both projects
+    const projectIds = new Set(result.results.map(r => r.project_id));
+    expect(projectIds.has('local-project')).toBe(true);
+    expect(projectIds.has('remote-project')).toBe(true);
+  });
+
+  test('cross-project results have 0.75 score multiplier', () => {
+    indexFile('docs/local.md', '# Activation Engine\nActivation engine computes relevance.');
+    indexFileInDb(remoteDb, remoteDir, 'remote.md', '# Activation Engine\nActivation engine computes relevance.');
+
+    // Get local-only result for baseline score
+    const localOnly = executeFileSearch(db,
+      { query: 'activation engine' }, null, 'local-project');
+
+    // Get cross-project results
+    const crossProject = executeFileSearch(db,
+      { query: 'activation engine', cross_project: true },
+      null, 'local-project', fedDb);
+
+    const localResult = crossProject.results.find(r => r.project_id === 'local-project');
+    const remoteResult = crossProject.results.find(r => r.project_id === 'remote-project');
+
+    expect(localResult).toBeDefined();
+    expect(remoteResult).toBeDefined();
+
+    // Local result score unchanged (multiplier 1.0)
+    if (localOnly.results.length > 0 && localResult) {
+      expect(localResult.score).toBeCloseTo(localOnly.results[0].score, 4);
+    }
+
+    // Remote score = local_score × 0.75
+    // Both files have identical content so they should have similar base scores
+    if (localResult && remoteResult) {
+      // Remote should have lower score due to multiplier
+      expect(remoteResult.score).toBeLessThan(localResult.score);
+      // Remote score should be approximately 0.75 × local score
+      expect(remoteResult.score).toBeCloseTo(localResult.score * FILE_CROSS_PROJECT_MULTIPLIER, 2);
+    }
+  });
+
+  test('graceful degradation: cross_project=true without federationDb', () => {
+    indexFile('docs/local.md', '# Test\nSome searchable content.');
+
+    // No federation DB → should return local results only
+    const result = executeFileSearch(db,
+      { query: 'searchable', cross_project: true },
+      null, 'local-project', null);
+
+    // Should still work — returns local results
+    expect(result.results.length).toBeGreaterThan(0);
+    for (const r of result.results) {
+      expect(r.project_id).toBe('local-project');
+    }
+  });
+
+  test('graceful degradation: cross_project=true with undefined federationDb', () => {
+    indexFile('docs/local.md', '# Test\nSome searchable content.');
+
+    // undefined federation DB → should return local results only
+    const result = executeFileSearch(db,
+      { query: 'searchable', cross_project: true },
+      null, 'local-project', undefined);
+
+    expect(result.results.length).toBeGreaterThan(0);
+    for (const r of result.results) {
+      expect(r.project_id).toBe('local-project');
+    }
+  });
+
+  test('skips remote projects with missing databases', () => {
+    indexFile('docs/local.md', '# Content\nSearch content here.');
+
+    // Register a project that doesn't exist on disk
+    registerProject(fedDb, 'ghost-project', '/nonexistent/path', 'Ghost Project');
+
+    const result = executeFileSearch(db,
+      { query: 'search content', cross_project: true },
+      null, 'local-project', fedDb);
+
+    // Should still return local results without error
+    expect(result.results.length).toBeGreaterThan(0);
+    // No ghost-project results
+    const ghostResults = result.results.filter(r => r.project_id === 'ghost-project');
+    expect(ghostResults).toHaveLength(0);
+  });
+
+  test('async variant supports cross-project', async () => {
+    indexFile('docs/local.md', '# Async Cross\nAsync cross-project content.');
+    indexFileInDb(remoteDb, remoteDir, 'remote.md', '# Async Cross\nAsync cross-project content.');
+
+    const result = await executeFileSearchAsync(db,
+      { query: 'async cross-project', cross_project: true },
+      null, 'local-project', fedDb);
+
+    const projectIds = new Set(result.results.map(r => r.project_id));
+    expect(projectIds.has('local-project')).toBe(true);
+    expect(projectIds.has('remote-project')).toBe(true);
+  });
+
+  test('results sorted by score descending across projects', () => {
+    indexFile('docs/local.md', '# Relevance\nHighly relevant content about algorithms.');
+    indexFileInDb(remoteDb, remoteDir, 'remote.md', '# Relevance\nHighly relevant content about algorithms.');
+
+    const result = executeFileSearch(db,
+      { query: 'relevant algorithms', cross_project: true },
+      null, 'local-project', fedDb);
+
+    // Verify results are sorted by score descending
+    for (let i = 1; i < result.results.length; i++) {
+      expect(result.results[i].score).toBeLessThanOrEqual(result.results[i - 1].score);
+    }
+  });
+
+  test('max_results limits total cross-project results', () => {
+    // Create multiple files in both projects
+    for (let i = 0; i < 5; i++) {
+      indexFile(`file${i}.md`, `# File ${i}\nUnique searchable keyword content.`);
+      indexFileInDb(remoteDb, remoteDir, `file${i}.md`, `# File ${i}\nUnique searchable keyword content.`);
+    }
+
+    const result = executeFileSearch(db,
+      { query: 'searchable keyword', cross_project: true, max_results: 3 },
+      null, 'local-project', fedDb);
+
+    expect(result.results.length).toBeLessThanOrEqual(3);
   });
 });

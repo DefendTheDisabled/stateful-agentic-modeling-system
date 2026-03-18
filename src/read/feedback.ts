@@ -5,7 +5,7 @@
  * ⚠ Utility tiers: high ≥0.7 (+0.1 SS), moderate ≥0.4 (+0.05 SS), marginal ≥0.1 (+0.0 SS)
  * ⚠ access_utility_sum += useful_score (raw, not tiered) — for useful_score ≥ 0.1
  * ⚠ storage_strength capped at STORAGE_STRENGTH_CAP (5.0)
- * ⚠ negative_feedback_count incremented when useful_score < NEGATIVE_FEEDBACK_THRESHOLD (0.3)
+ * ⚠ negative_feedback_count incremented when useful_score < NEGATIVE_FEEDBACK_THRESHOLD (0.1)
  * ⚠ avg_session_gap rolling average with intra-session guard (HM-03-008)
  * ⚠ Co-activation pairs updated for entries rated useful in same session within 60s (§7.5.1)
  * ⚠ sams_rate_retrieval enum values must match DDL CHECK (HM-04-007)
@@ -57,7 +57,7 @@ interface FeedbackEntryRow {
  *   3. Apply graduated dampening to storage_strength
  *   4. Write retrieval_feedback record
  *
- * When useful_score < NEGATIVE_FEEDBACK_THRESHOLD (0.3):
+ * When useful_score < NEGATIVE_FEEDBACK_THRESHOLD (0.1):
  *   Increment negative_feedback_count
  */
 export function rateRetrieval(

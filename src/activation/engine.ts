@@ -134,8 +134,8 @@ export async function checkActivation(
     scoreActivation(c, sessionState, mode),
   );
 
-  // Apply gates (awareness already in SQL, threshold gate here)
-  const surviving = applyGates(db, scored, sessionState);
+  // Apply gates (awareness already in SQL, novelty + threshold gates here)
+  const surviving = applyGates(db, scored, sessionState, embeddingProvider, vecAvailable);
 
   // Merge critical entries with standard activation results
   const allCandidates: ActivationCandidate[] = [

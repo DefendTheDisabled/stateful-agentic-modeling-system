@@ -1,0 +1,475 @@
+/**
+ * Module 8 — OpenCode Tool Definitions (§2.5, §2.7)
+ * Converts SAMS tool handlers into OpenCode ToolDefinition objects.
+ *
+ * Per SPEC §2.5 role-based access:
+ *   All agents (except excluded): sams_search, sams_get_state, file_search,
+ *                                 session_list, session_read, session_search, session_info
+ *   State-manager only: sams_write, sams_update, sams_supersede, sams_merge,
+ *                       sams_sql, sams_rate_retrieval
+ *   MCP Bridge only: sams_get_context
+ *
+ * Per Decision 57 / item 9: OpenCode ToolRegistry is global — no per-agent filtering.
+ * All tools registered; role-based enforcement is soft via system instructions.
+ * sams_get_context is NOT registered as a plugin tool (MCP Bridge only).
+ *
+ * ⚠ Tool.execute returns string (JSON) — OpenCode tool contract
+ * ⚠ ToolContext.sessionID provides session identity for SessionContext resolution
+ * ⚠ Zod schemas must match the inputSchema shapes from mcp-bridge.ts
+ */
+
+import { z } from 'zod';
+import { Database } from 'bun:sqlite';
+import type {
+  EmbeddingProvider,
+  SessionContext,
+  WriteInput,
+  UpdateInput,
+  SupersedeInput,
+  MergeInput,
+  SearchInput,
+  GetStateInput,
+  SqlInput,
+  RateRetrievalInput,
+  SessionListParams,
+  SessionReadParams,
+  SessionSearchParams,
+  SessionInfoParams,
+  FileSearchParams,
+} from '../types.js';
+import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
+import { hybridSearch } from '../read/search.js';
+import { getState, executeSamsSQL } from '../read/tools.js';
+import { rateRetrieval } from '../read/feedback.js';
+import { executeFileSearchAsync } from '../files/search.js';
+import {
+  sessionList,
+  sessionRead,
+  sessionSearch,
+  sessionInfo,
+} from '../session/session-access.js';
+import type { SessionManager } from './session.js';
+
+// ─── Types ───────────────────────────────────────────────────
+
+/** Dependencies for creating OpenCode tool definitions */
+export interface ToolRegistrationDeps {
+  db: Database;
+  readDb: Database;
+  embeddingProvider: EmbeddingProvider | null;
+  sessionManager: SessionManager;
+  federationDb: Database | null;
+  projectPath: string;
+  sessionDb: Database | null;
+}
+
+/**
+ * Minimal ToolContext shape matching OpenCode's ToolContext.
+ * Imported types would be ideal but @opencode-ai/plugin may not be available
+ * as a direct dependency — use structural typing instead.
+ */
+interface ToolContext {
+  sessionID: string;
+  messageID: string;
+  agent: string;
+  directory: string;
+  worktree: string;
+  abort: AbortSignal;
+  metadata(input: { title?: string; metadata?: Record<string, unknown> }): void;
+  ask(input: { permission: string; patterns: string[]; always: string[]; metadata: Record<string, unknown> }): Promise<void>;
+}
+
+/** OpenCode ToolDefinition shape — structurally typed to avoid hard dependency */
+interface OpenCodeToolDefinition {
+  description: string;
+  args: Record<string, z.ZodTypeAny>;
+  execute: (args: Record<string, unknown>, context: ToolContext) => Promise<string>;
+}
+
+// ─── Session Context Resolution ─────────────────────────────
+
+/**
+ * Resolve SessionContext from ToolContext.sessionID.
+ * Uses SessionManager to get or create session context.
+ */
+function resolveSessionContext(
+  deps: ToolRegistrationDeps,
+  ctx: ToolContext,
+): SessionContext {
+  const { context } = deps.sessionManager.getOrCreateSession(
+    deps.db,
+    ctx.sessionID,
+    deps.projectPath,
+    ctx.agent,
+  );
+  return context;
+}
+
+/**
+ * Read project_id and current_phase from project_meta.
+ */
+function readProjectMeta(db: Database): { projectId: string; currentPhase: string | null } {
+  const projectRow = db.query<{ value: string }, [string]>(
+    'SELECT value FROM project_meta WHERE key = ?',
+  ).get('project_id');
+  const phaseRow = db.query<{ value: string }, [string]>(
+    'SELECT value FROM project_meta WHERE key = ?',
+  ).get('current_phase');
+  return {
+    projectId: projectRow?.value ?? 'local',
+    currentPhase: phaseRow?.value ?? null,
+  };
+}
+
+// ─── Tool Definitions ───────────────────────────────────────
+
+/**
+ * Create all SAMS OpenCode tool definitions.
+ * Returns a record keyed by tool name — ready for Hooks.tool.
+ *
+ * All 12 tools registered (except sams_get_context which is MCP Bridge only).
+ */
+export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, OpenCodeToolDefinition> {
+  const tools: Record<string, OpenCodeToolDefinition> = {};
+
+  // ─── Write Tools (state-manager only via system instructions) ─
+
+  tools.sams_write = {
+    description: 'Write a new state entry to SAMS storage',
+    args: {
+      type: z.string().describe('Entry type'),
+      content: z.string().describe('Entry content'),
+      title: z.string().optional().describe('Entry title'),
+      section: z.string().optional().describe('Section path'),
+      tags: z.array(z.string()).optional().describe('Tags array'),
+      triggers: z.array(z.string()).optional().describe('Trigger phrases'),
+      confidence: z.number().optional().describe('Confidence (0-1)'),
+      confidence_source: z.string().optional().describe('Confidence source'),
+      injection_priority: z.string().optional().describe('Injection priority tier'),
+      subject_type: z.string().optional().describe('Subject type'),
+      subject_id: z.string().optional().describe('Subject identifier'),
+      epistemic_status: z.string().optional().describe('Epistemic status'),
+      valid_at: z.string().optional().describe('Valid-at timestamp'),
+      preserve_until: z.string().optional().describe('Preserve-until timestamp'),
+      foundational: z.boolean().optional().describe('Foundational flag'),
+      skip_audn: z.boolean().optional().describe('Skip AUDN dedup check'),
+      on_behalf_of_session_id: z.string().optional().describe('Delegation: original session ID'),
+      on_behalf_of_actor_type: z.string().optional().describe('Delegation: original actor type'),
+      on_behalf_of_actor_id: z.string().optional().describe('Delegation: original actor ID'),
+      target_project: z.string().optional().describe('Cross-project target'),
+    },
+    execute: async (args, ctx) => {
+      const sessionContext = resolveSessionContext(deps, ctx);
+      const { projectId } = readProjectMeta(deps.db);
+      const result = await writeEntry(
+        deps.db,
+        args as unknown as WriteInput,
+        deps.embeddingProvider,
+        sessionContext,
+        deps.federationDb,
+        projectId,
+      );
+      return JSON.stringify(result);
+    },
+  };
+
+  tools.sams_update = {
+    description: 'Update an existing state entry (optimistic locking via version)',
+    args: {
+      entry_id: z.string().describe('Entry ID to update'),
+      version: z.number().describe('Current version for optimistic lock'),
+      content: z.string().optional().describe('New content'),
+      title: z.string().optional().describe('New title'),
+      section: z.string().optional().describe('New section'),
+      tags: z.array(z.string()).optional().describe('New tags'),
+      triggers: z.array(z.string()).optional().describe('New triggers'),
+      subject_type: z.string().optional().describe('Subject type'),
+      subject_id: z.string().optional().describe('Subject ID'),
+      epistemic_status: z.string().optional().describe('Epistemic status'),
+      confidence: z.number().optional().describe('Confidence (0-1)'),
+      confidence_source: z.string().optional().describe('Confidence source'),
+      foundational: z.boolean().optional().describe('Foundational flag'),
+      injection_priority: z.string().optional().describe('Injection priority'),
+      preserve_until: z.string().optional().describe('Preserve-until timestamp'),
+      reason: z.string().optional().describe('Update reason'),
+      on_behalf_of_session_id: z.string().optional().describe('Delegation: original session ID'),
+      on_behalf_of_actor_type: z.string().optional().describe('Delegation: original actor type'),
+      on_behalf_of_actor_id: z.string().optional().describe('Delegation: original actor ID'),
+      target_project: z.string().optional().describe('Cross-project target'),
+    },
+    execute: async (args, ctx) => {
+      const sessionContext = resolveSessionContext(deps, ctx);
+      const result = await updateEntry(
+        deps.db,
+        args as unknown as UpdateInput,
+        deps.embeddingProvider,
+        sessionContext,
+        deps.federationDb,
+      );
+      return JSON.stringify(result);
+    },
+  };
+
+  tools.sams_supersede = {
+    description: 'Supersede an existing entry with new content',
+    args: {
+      entry_id: z.string().describe('Entry ID to supersede'),
+      new_content: z.string().describe('Replacement content'),
+      reason: z.string().describe('Supersession reason'),
+      title: z.string().optional().describe('New title'),
+      section: z.string().optional().describe('New section'),
+      confidence: z.number().optional().describe('Confidence (0-1)'),
+      confidence_source: z.string().optional().describe('Confidence source'),
+      epistemic_status: z.string().optional().describe('Epistemic status'),
+      subject_type: z.string().optional().describe('Subject type'),
+      subject_id: z.string().optional().describe('Subject ID'),
+      on_behalf_of_session_id: z.string().optional().describe('Delegation: original session ID'),
+      on_behalf_of_actor_type: z.string().optional().describe('Delegation: original actor type'),
+      on_behalf_of_actor_id: z.string().optional().describe('Delegation: original actor ID'),
+      target_project: z.string().optional().describe('Cross-project target'),
+    },
+    execute: async (args, ctx) => {
+      const sessionContext = resolveSessionContext(deps, ctx);
+      const { projectId } = readProjectMeta(deps.db);
+      const result = await supersedeEntry(
+        deps.db,
+        args as unknown as SupersedeInput,
+        deps.embeddingProvider,
+        sessionContext,
+        deps.federationDb,
+        projectId,
+      );
+      return JSON.stringify(result);
+    },
+  };
+
+  tools.sams_merge = {
+    description: 'Merge multiple entries into a single synthesized entry',
+    args: {
+      content: z.string().describe('Merged content'),
+      source_entry_ids: z.array(z.string()).describe('Entry IDs to merge'),
+      title: z.string().optional().describe('Merged entry title'),
+      type: z.string().optional().describe('Entry type for merged entry'),
+      section: z.string().optional().describe('Section path'),
+      subject_type: z.string().optional().describe('Subject type'),
+      subject_id: z.string().optional().describe('Subject ID'),
+      epistemic_status: z.string().optional().describe('Epistemic status'),
+      on_behalf_of_session_id: z.string().optional().describe('Delegation: original session ID'),
+      on_behalf_of_actor_type: z.string().optional().describe('Delegation: original actor type'),
+      on_behalf_of_actor_id: z.string().optional().describe('Delegation: original actor ID'),
+    },
+    execute: async (args, ctx) => {
+      const sessionContext = resolveSessionContext(deps, ctx);
+      const result = await mergeEntries(
+        deps.db,
+        args as unknown as MergeInput,
+        deps.embeddingProvider,
+        sessionContext,
+      );
+      return JSON.stringify(result);
+    },
+  };
+
+  tools.sams_sql = {
+    description: 'Execute governed SQL queries against SAMS database. Read mode uses a read-only connection; write mode uses the primary connection with table allowlist.',
+    args: {
+      query: z.string().describe('SQL query to execute'),
+      mode: z.enum(['read', 'write']).optional().describe("Query mode: 'read' (default) or 'write'"),
+      target: z.enum(['project', 'federation']).optional().describe("Query target: 'project' (default) or 'federation'"),
+      write_tables: z.array(z.string()).optional().describe('Tables to allow writes (write mode only)'),
+      params: z.array(z.unknown()).optional().describe('Positional bind parameters'),
+      reason: z.string().optional().describe('Audit reason (recommended for write mode)'),
+    },
+    execute: async (args, ctx) => {
+      const sessionContext = resolveSessionContext(deps, ctx);
+      const result = executeSamsSQL(
+        deps.db,
+        deps.readDb,
+        args as unknown as SqlInput,
+        sessionContext,
+        deps.federationDb,
+      );
+      return JSON.stringify(result);
+    },
+  };
+
+  tools.sams_rate_retrieval = {
+    description: 'Rate the usefulness of a retrieved state entry (state-manager only)',
+    args: {
+      entry_id: z.string().describe('Entry ID to rate'),
+      useful_score: z.number().describe('Usefulness score (0.0-1.0)'),
+      retrieval_mode: z.string().describe('How the entry was retrieved'),
+      reason: z.string().optional().describe('Rating reason'),
+      on_behalf_of_session_id: z.string().optional().describe('Delegation: original session ID'),
+      on_behalf_of_actor_type: z.string().optional().describe('Delegation: original actor type'),
+      on_behalf_of_actor_id: z.string().optional().describe('Delegation: original actor ID'),
+    },
+    execute: async (args, ctx) => {
+      const sessionContext = resolveSessionContext(deps, ctx);
+      const result = rateRetrieval(
+        deps.db,
+        args as unknown as RateRetrievalInput,
+        sessionContext,
+      );
+      return JSON.stringify(result);
+    },
+  };
+
+  // ─── Read Tools (all non-excluded agents) ──────────────────
+
+  tools.sams_search = {
+    description: 'Search and filter state entries. With query: hybrid FTS5+vector search with RRF fusion ranking. Without query: structured metadata filter returning entries by modified_at DESC.',
+    args: {
+      query: z.string().optional().describe('Search query (natural language or keywords)'),
+      type: z.string().optional().describe('Filter by entry type'),
+      section: z.string().optional().describe('Filter by section path'),
+      subject_type: z.string().optional().describe('Filter by subject type'),
+      subject_id: z.string().optional().describe('Filter by subject ID'),
+      epistemic_status: z.array(z.string()).optional().describe('Filter by epistemic status'),
+      include_archived: z.boolean().optional().describe('Include archived entries'),
+      since: z.string().optional().describe('ISO 8601 — entries modified after this time'),
+      max_results: z.number().optional().describe('Maximum results (default: 10)'),
+      cross_project: z.boolean().optional().describe('Search across federated projects'),
+      project_group: z.string().optional().describe('Search within project group'),
+      include_scoring: z.boolean().optional().describe('Include scoring breakdown'),
+      actor_type: z.string().optional().describe('Filter by author type'),
+      actor_id: z.string().optional().describe('Filter by author identity'),
+      confidence_min: z.number().optional().describe('Minimum confidence threshold'),
+      tags: z.array(z.string()).optional().describe('Filter by tags (AND semantics)'),
+    },
+    execute: async (args, ctx) => {
+      const sessionContext = resolveSessionContext(deps, ctx);
+      const { projectId, currentPhase } = readProjectMeta(deps.db);
+      const searchContext = {
+        session_index: sessionContext.session_index,
+        current_phase: currentPhase,
+        project_id: projectId,
+      };
+      const result = await hybridSearch(
+        deps.db,
+        args as unknown as SearchInput,
+        deps.embeddingProvider,
+        searchContext,
+      );
+      return JSON.stringify(result);
+    },
+  };
+
+  tools.sams_get_state = {
+    description: 'Get full details for specific state entries by ID',
+    args: {
+      entry_ids: z.array(z.string()).describe('Entry IDs to retrieve'),
+      include_history: z.boolean().optional().describe('Include version history'),
+      include_lineage: z.boolean().optional().describe('Include merge lineage'),
+      include_related: z.boolean().optional().describe('Include related entries'),
+    },
+    execute: async (args) => {
+      const result = getState(deps.db, args as unknown as GetStateInput);
+      return JSON.stringify(result);
+    },
+  };
+
+  tools.file_search = {
+    description: 'Search project file contents (FTS5 keyword + optional vec0 semantic). Returns matching file chunks with file path, section heading, line range, and write authority.',
+    args: {
+      query: z.string().describe('Search query (natural language or keywords)'),
+      file_category: z.string().optional().describe('Filter by file category'),
+      file_path_pattern: z.string().optional().describe('Glob pattern for file path filter'),
+      max_results: z.number().optional().describe('Maximum results (default: 8)'),
+    },
+    execute: async (args) => {
+      const { projectId } = readProjectMeta(deps.db);
+      const result = await executeFileSearchAsync(
+        deps.db,
+        args as unknown as FileSearchParams,
+        deps.embeddingProvider,
+        projectId,
+      );
+      return JSON.stringify(result);
+    },
+  };
+
+  // ─── Session Tools (all non-excluded agents) ──────────────
+
+  tools.session_list = {
+    description: 'List OpenCode sessions with metadata (message count, date range, agents used)',
+    args: {
+      limit: z.number().optional().describe('Maximum sessions to return'),
+      from_date: z.string().optional().describe('Filter sessions from this date (ISO 8601)'),
+      to_date: z.string().optional().describe('Filter sessions until this date (ISO 8601)'),
+    },
+    execute: async (args) => {
+      if (!deps.sessionDb) {
+        return JSON.stringify({ error: 'Session database not found' });
+      }
+      const { projectId } = readProjectMeta(deps.db);
+      const result = sessionList(
+        deps.sessionDb,
+        args as unknown as SessionListParams,
+        projectId,
+      );
+      return JSON.stringify(result);
+    },
+  };
+
+  tools.session_read = {
+    description: 'Read messages and history from an OpenCode session',
+    args: {
+      session_id: z.string().describe('Session ID to read'),
+      limit: z.number().optional().describe('Maximum messages to return'),
+      offset: z.number().optional().describe('Message offset (0-based)'),
+      exclude_tool_content: z.boolean().optional().describe('Skip tool I/O, show text only'),
+    },
+    execute: async (args) => {
+      if (!deps.sessionDb) {
+        return JSON.stringify({ error: 'Session database not found' });
+      }
+      const result = sessionRead(
+        deps.sessionDb,
+        args as unknown as SessionReadParams,
+      );
+      return JSON.stringify(result);
+    },
+  };
+
+  tools.session_search = {
+    description: 'Search for content within OpenCode session messages (hybrid FTS5 + semantic)',
+    args: {
+      query: z.string().describe('Search query string'),
+      session_id: z.string().optional().describe('Search within specific session only'),
+      limit: z.number().optional().describe('Maximum results (default: 20)'),
+      context_window: z.number().optional().describe('Messages before/after each match'),
+    },
+    execute: async (args) => {
+      if (!deps.sessionDb) {
+        return JSON.stringify({ error: 'Session database not found' });
+      }
+      const result = await sessionSearch(
+        deps.sessionDb,
+        deps.db,
+        deps.embeddingProvider,
+        args as unknown as SessionSearchParams,
+      );
+      return JSON.stringify(result);
+    },
+  };
+
+  tools.session_info = {
+    description: 'Get metadata and statistics about an OpenCode session',
+    args: {
+      session_id: z.string().describe('Session ID to inspect'),
+    },
+    execute: async (args) => {
+      if (!deps.sessionDb) {
+        return JSON.stringify({ error: 'Session database not found' });
+      }
+      const result = sessionInfo(
+        deps.sessionDb,
+        args as unknown as SessionInfoParams,
+      );
+      return JSON.stringify(result);
+    },
+  };
+
+  return tools;
+}

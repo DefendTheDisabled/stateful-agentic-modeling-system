@@ -41,6 +41,9 @@ import {
   SystemInstructionHandler,
 } from './system-instructions.js';
 import type { StateUpdateAgentsConfig } from './system-instructions.js';
+import { resolveConfig, seedConfigToProjectMeta } from './config.js';
+import type { SamsConfig } from './config.js';
+import { createOpenCodeTools } from './tools.js';
 
 // ─── Plugin State (Module-Level Singleton) ───────────────────
 
@@ -77,6 +80,8 @@ export interface SAMSPluginState {
   stateUpdateAgentsConfig: StateUpdateAgentsConfig;
   /** File watcher instance (for cleanup on unload) */
   fileWatcher: FileWatcher | null;
+  /** Resolved SAMS configuration (§2.4) */
+  resolvedConfig: SamsConfig;
   /** Plugin initialized flag */
   initialized: boolean;
 }
@@ -265,8 +270,14 @@ export function initializePlugin(options?: {
   // ─── Session Manager ───────────────────────────
   const sessionManager = new SessionManager();
 
+  // ─── Configuration Resolution (§2.4) ───────────
+  const resolvedConfig = resolveConfig(projectPath);
+
   // ─── Ensure project_meta has required keys ─────
   ensureProjectMeta(db, projectPath);
+
+  // ─── Seed resolved config into project_meta ────
+  seedConfigToProjectMeta(db, resolvedConfig);
 
   // ─── Message Handler ───────────────────────────
   const messageHandler = new MessageHandler({
@@ -276,6 +287,8 @@ export function initializePlugin(options?: {
     projectPath,
     sessionDb,
     vecAvailable: vecLoaded,
+    activationMode: resolvedConfig.activation_mode,
+    hookEnabled: resolvedConfig.hook_enabled,
   });
 
   // ─── System Instruction Handler (§2.6) ────────
@@ -283,13 +296,12 @@ export function initializePlugin(options?: {
   const stateUpdateAgentsConfig = systemInstructionHandler.getConfig();
 
   // ─── File Indexing Pipeline Init (§3.22, CP-018, Fix-3) ───
-  // Resolve file config from sams.json or use defaults
-  // TODO: read sams.json overrides when config loading is implemented
-  const fileIncludePatterns = DEFAULT_FILE_INCLUDE_PATTERNS;
-  const fileExcludePatterns = DEFAULT_FILE_EXCLUDE_PATTERNS;
-  const fileCategorySuffixes = DEFAULT_FILE_CATEGORY_SUFFIXES;
-  const fileAuthorityPatterns = DEFAULT_FILE_AUTHORITY_PATTERNS;
-  const fileCodeExtensions = DEFAULT_FILE_INDEX_CODE_EXTENSIONS;
+  // File config resolved from sams.json (§2.4)
+  const fileIncludePatterns = resolvedConfig.file_index_extensions;
+  const fileExcludePatterns = resolvedConfig.file_exclude_patterns;
+  const fileCategorySuffixes = resolvedConfig.file_category_suffixes;
+  const fileAuthorityPatterns = resolvedConfig.file_authority_patterns;
+  const fileCodeExtensions = resolvedConfig.file_index_code_extensions;
 
   let fileWatcher: FileWatcher | null = null;
   try {
@@ -352,6 +364,7 @@ export function initializePlugin(options?: {
     systemInstructionHandler,
     stateUpdateAgentsConfig,
     fileWatcher,
+    resolvedConfig,
     initialized: true,
   };
 
@@ -403,11 +416,194 @@ export function shutdownPlugin(state?: SAMSPluginState): void {
   }
 }
 
-// ─── OpenCode Plugin Object ─────────────────────────────────
+// ─── Hook Registration (shared between plugin formats) ──────
 
 /**
- * The OpenCode plugin export.
- * Register hooks: system.transform, messages.transform, event (session.created), tool.execute.after
+ * Register all SAMS hooks on a context object.
+ * Used by the legacy registerPlugin format.
+ */
+function registerHooks(
+  state: SAMSPluginState,
+  hooks: Record<string, (...args: any[]) => any>,
+): void {
+  if (hooks['experimental.chat.system.transform']) {
+    hooks['experimental.chat.system.transform'](
+      (input: any, output: any) => {
+        if (state.systemInstructionHandler && output?.system != null) {
+          const agentName: string =
+            input?.agentName ?? input?.agent_name ?? input?.metadata?.agentName ?? 'primary';
+          let sessionIsSubagent: boolean | undefined;
+          const sessionID: string | undefined = input?.sessionID;
+          if (sessionID) {
+            const node = state.sessionManager.getSessionTree().get(sessionID);
+            if (node) { sessionIsSubagent = node.parentSessionId != null; }
+          }
+          output.system = state.systemInstructionHandler.transform(
+            String(output.system), agentName, sessionIsSubagent,
+          );
+        }
+        return output;
+      }
+    );
+  }
+
+  if (hooks['experimental.chat.messages.transform']) {
+    hooks['experimental.chat.messages.transform'](
+      async (input: any, output: TransformOutput) => {
+        if (state.messageHandler) {
+          return await state.messageHandler.handleTransform(input, output);
+        }
+        return output;
+      }
+    );
+  }
+
+  if (hooks['event']) {
+    hooks['event'](
+      (event: any) => {
+        if (event?.type === 'session.created' && event?.session_id && state.db) {
+          state.sessionManager.getOrCreateSession(state.db, event.session_id, state.projectPath);
+        }
+      }
+    );
+  }
+
+  if (hooks['tool.execute.after']) {
+    hooks['tool.execute.after'](
+      (result: any) => {
+        if (result?.sessionId && result?.metadata?.subagent_type) {
+          state.sessionManager.updateAgentName(
+            result.sessionId, result.metadata.subagent_type, state.db ?? undefined,
+          );
+        }
+        if (result?.tool?.name === 'task' && result?.metadata) {
+          const callerSessionId = result.sessionId;
+          const childSessionId = result.metadata?.task_id ?? result.metadata?.session_id;
+          const agentName = result.metadata?.subagent_type ?? 'unknown';
+          const model = result.metadata?.model ?? 'unknown';
+          if (callerSessionId && childSessionId) {
+            state.sessionManager.addToSessionTree(callerSessionId, childSessionId, agentName, model);
+            if (state.db) {
+              try {
+                const delegationId = `del_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+                state.db.query(
+                  `INSERT OR IGNORE INTO delegation_events (
+                    delegation_id, session_id, caller_agent_id, callee_agent_id,
+                    output_mode, outcome_status
+                  ) VALUES (?, ?, ?, ?, 'unknown', 'completed')`
+                ).run(delegationId, callerSessionId, agentName, childSessionId);
+              } catch { /* Non-critical */ }
+            }
+          }
+        }
+      }
+    );
+  }
+}
+
+// ─── OpenCode Plugin Function (§2.7) ────────────────────────
+
+/**
+ * The OpenCode Plugin entry point.
+ * Conforms to Plugin type: (input: PluginInput) => Promise<Hooks>
+ *
+ * Returns Hooks including:
+ * - tool: All 13 SAMS tools registered for global ToolRegistry
+ * - Lifecycle hooks: system.transform, messages.transform, event, tool.execute.after
+ *
+ * Per Decision 57 / item 9: All tools registered globally. Role-based access
+ * enforced via system instructions, not per-agent tool filtering.
+ * sams_get_context is MCP Bridge only — not registered here.
+ */
+export async function samsPlugin(input: {
+  directory: string;
+  worktree?: string;
+  [key: string]: unknown;
+}): Promise<Record<string, unknown>> {
+  const state = initializePlugin({
+    projectPath: input.directory ?? process.cwd(),
+  });
+
+  // Create OpenCode tool definitions
+  const tools = createOpenCodeTools({
+    db: state.db!,
+    readDb: state.readDb!,
+    embeddingProvider: state.embeddingProvider,
+    sessionManager: state.sessionManager,
+    federationDb: state.federationDb,
+    projectPath: state.projectPath,
+    sessionDb: state.sessionDb,
+  });
+
+  return {
+    tool: tools,
+
+    'experimental.chat.system.transform': async (input: any, output: any) => {
+      if (state.systemInstructionHandler && output?.system != null) {
+        const agentName: string =
+          input?.agentName ?? input?.agent_name ?? input?.metadata?.agentName ?? 'primary';
+        let sessionIsSubagent: boolean | undefined;
+        const sessionID: string | undefined = input?.sessionID;
+        if (sessionID) {
+          const node = state.sessionManager.getSessionTree().get(sessionID);
+          if (node) { sessionIsSubagent = node.parentSessionId != null; }
+        }
+        output.system = state.systemInstructionHandler.transform(
+          String(output.system), agentName, sessionIsSubagent,
+        );
+      }
+    },
+
+    'experimental.chat.messages.transform': async (input: any, output: TransformOutput) => {
+      if (state.messageHandler) {
+        return await state.messageHandler.handleTransform(input, output);
+      }
+    },
+
+    event: async (input: { event: any }) => {
+      const event = input?.event;
+      if (event?.type === 'session.created' && event?.session_id && state.db) {
+        state.sessionManager.getOrCreateSession(state.db, event.session_id, state.projectPath);
+      }
+    },
+
+    'tool.execute.after': async (input: any, output: any) => {
+      if (input?.sessionID && output?.metadata?.subagent_type) {
+        state.sessionManager.updateAgentName(
+          input.sessionID, output.metadata.subagent_type, state.db ?? undefined,
+        );
+      }
+      if (input?.tool === 'task' && output?.metadata) {
+        const callerSessionId = input.sessionID;
+        const childSessionId = output.metadata?.task_id ?? output.metadata?.session_id;
+        const agentName = output.metadata?.subagent_type ?? 'unknown';
+        const model = output.metadata?.model ?? 'unknown';
+        if (callerSessionId && childSessionId) {
+          state.sessionManager.addToSessionTree(callerSessionId, childSessionId, agentName, model);
+          if (state.db) {
+            try {
+              const delegationId = `del_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+              state.db.query(
+                `INSERT OR IGNORE INTO delegation_events (
+                  delegation_id, session_id, caller_agent_id, callee_agent_id,
+                  output_mode, outcome_status
+                ) VALUES (?, ?, ?, ?, 'unknown', 'completed')`
+              ).run(delegationId, callerSessionId, agentName, childSessionId);
+            } catch { /* Non-critical */ }
+          }
+        }
+      }
+    },
+  };
+}
+
+// ─── Legacy Plugin Object (backward compat / testing) ───────
+
+/**
+ * Legacy plugin registration format.
+ * Returns { name, onLoad, onUnload } for backward compatibility with tests
+ * and any existing integration that uses this format.
+ * New integrations should use samsPlugin() directly.
  */
 export function registerPlugin(): {
   name: string;
@@ -416,128 +612,14 @@ export function registerPlugin(): {
 } {
   return {
     name: 'sams',
-
     onLoad(context: any) {
-      // Initialize SAMS
       const state = initializePlugin({
         projectPath: context?.cwd ?? process.cwd(),
       });
-
-      // Register hooks
       if (context?.hooks) {
-        // system.transform — role-based SAMS instructions (§2.6)
-        if (context.hooks['experimental.chat.system.transform']) {
-          context.hooks['experimental.chat.system.transform'](
-            (input: any, output: any) => {
-              if (state.systemInstructionHandler && output?.system != null) {
-                // Extract agent name from input metadata or default to 'primary'
-                const agentName: string =
-                  input?.agentName ??
-                  input?.agent_name ??
-                  input?.metadata?.agentName ??
-                  'primary';
-
-                // Derive sessionIsSubagent from session context when available.
-                // OpenCode passes { sessionID, model } in the main chat path.
-                // Check session tree for parent relationship (populated by
-                // tool.execute.after hook and session.created event).
-                let sessionIsSubagent: boolean | undefined;
-                const sessionID: string | undefined = input?.sessionID;
-                if (sessionID) {
-                  const node = state.sessionManager.getSessionTree().get(sessionID);
-                  if (node) {
-                    sessionIsSubagent = node.parentSessionId != null;
-                  }
-                  // If node not found in tree, leave undefined → name-based fallback
-                }
-
-                output.system = state.systemInstructionHandler.transform(
-                  String(output.system),
-                  agentName,
-                  sessionIsSubagent,
-                );
-              }
-              return output;
-            }
-          );
-        }
-
-        // messages.transform — injection + activation (§2.6, §2.7)
-        if (context.hooks['experimental.chat.messages.transform']) {
-          context.hooks['experimental.chat.messages.transform'](
-            async (input: any, output: TransformOutput) => {
-              if (state.messageHandler) {
-                return await state.messageHandler.handleTransform(input, output);
-              }
-              return output;
-            }
-          );
-        }
-
-        // event → session.created — confirmation (fire-and-forget async)
-        if (context.hooks['event']) {
-          context.hooks['event'](
-            (event: any) => {
-              if (event?.type === 'session.created' && event?.session_id && state.db) {
-                // Idempotency-guarded — getOrCreateSession checks map membership
-                state.sessionManager.getOrCreateSession(
-                  state.db,
-                  event.session_id,
-                  state.projectPath,
-                );
-              }
-            }
-          );
-        }
-
-        // tool.execute.after — session tree detection + agent name update (§2.7, FIX-V4)
-        if (context.hooks['tool.execute.after']) {
-          context.hooks['tool.execute.after'](
-            (result: any) => {
-              // Update agent name when tool execution provides agent identity (FIX-V4)
-              if (result?.sessionId && result?.metadata?.subagent_type) {
-                state.sessionManager.updateAgentName(
-                  result.sessionId,
-                  result.metadata.subagent_type,
-                  state.db ?? undefined,
-                );
-              }
-
-              if (result?.tool?.name === 'task' && result?.metadata) {
-                const callerSessionId = result.sessionId;
-                const childSessionId = result.metadata?.task_id ?? result.metadata?.session_id;
-                const agentName = result.metadata?.subagent_type ?? 'unknown';
-                const model = result.metadata?.model ?? 'unknown';
-
-                if (callerSessionId && childSessionId) {
-                  state.sessionManager.addToSessionTree(
-                    callerSessionId,
-                    childSessionId,
-                    agentName,
-                    model,
-                  );
-
-                  // Write delegation_event to DB (HM-08-004)
-                  if (state.db) {
-                    try {
-                      state.db.query(
-                        `INSERT OR IGNORE INTO delegation_events (
-                          session_id, child_session_id, agent_name,
-                          output_mode, delegated_at
-                        ) VALUES (?, ?, ?, 'unknown', datetime('now'))`
-                      ).run(callerSessionId, childSessionId, agentName);
-                    } catch {
-                      // Non-critical — delegation tracking is informational
-                    }
-                  }
-                }
-              }
-            }
-          );
-        }
+        registerHooks(state, context.hooks);
       }
     },
-
     onUnload() {
       shutdownPlugin();
     },

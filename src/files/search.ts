@@ -17,15 +17,18 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import type {
   FileSearchParams, FileSearchOutput, FileSearchResult,
-  EmbeddingProvider, FileCategory, WriteAuthority,
+  EmbeddingProvider, FileCategory, WriteAuthority, ProjectRegistration,
 } from '../types.js';
 import {
   FILE_SEARCH_MAX_RESULTS,
   FILE_SEARCH_RRF_K,
   FILE_SEARCH_VEC_K,
   FILE_FTS5_WEIGHTS,
+  FILE_CROSS_PROJECT_MULTIPLIER,
   OVERFETCH_MULTIPLIER,
 } from '../constants.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
@@ -91,13 +94,21 @@ function computeRRF(
 
 /**
  * Synchronous FTS5-only file search. Used when no embedding provider.
+ * When cross_project=true and federationDb is available, fans out to all
+ * active federated projects per §5.4 pattern.
  */
 export function executeFileSearch(
   db: Database,
   params: FileSearchParams,
   embeddingProvider: EmbeddingProvider | null,
   projectId: string,
+  federationDb?: Database | null,
 ): FileSearchOutput {
+  // Cross-project fan-out (§5.4, §5.9)
+  if (params.cross_project && federationDb) {
+    return executeCrossProjectSearch(db, params, embeddingProvider, projectId, federationDb, false);
+  }
+
   const sanitizedQuery = sanitizeFTS5Query(params.query);
   if (!sanitizedQuery) {
     return { results: [], total_matches: 0, truncated: false };
@@ -232,13 +243,21 @@ export function executeFileSearch(
 /**
  * Async variant that includes vec0 semantic search.
  * Use this when embedding provider is available.
+ * When cross_project=true and federationDb is available, fans out to all
+ * active federated projects per §5.4 pattern.
  */
 export async function executeFileSearchAsync(
   db: Database,
   params: FileSearchParams,
   embeddingProvider: EmbeddingProvider | null,
   projectId: string,
+  federationDb?: Database | null,
 ): Promise<FileSearchOutput> {
+  // Cross-project fan-out (§5.4, §5.9)
+  if (params.cross_project && federationDb) {
+    return executeCrossProjectSearch(db, params, embeddingProvider, projectId, federationDb, true);
+  }
+
   // If no embedding provider, fall back to sync FTS5-only
   if (!embeddingProvider) {
     return executeFileSearch(db, params, null, projectId);
@@ -380,4 +399,105 @@ export async function executeFileSearchAsync(
   }
 
   return { results, total_matches: totalMatches, truncated: totalMatches > maxResults };
+}
+
+// ─── Cross-Project Federation Fan-Out (§5.4, §5.9) ──────────
+
+/**
+ * Execute file search across all federated projects.
+ *
+ * §5.4 pattern:
+ * 1. Query federation.db for active projects
+ * 2. For each project: open sams.db, execute search, prefix with project_id
+ * 3. Merge by score (local=1.0, others=0.75) — NO second RRF
+ * 4. Sort by cross_project_score DESC, project_id ASC
+ *
+ * Graceful degradation: if a remote project's DB is missing or corrupt,
+ * skip it silently (don't fail the entire search).
+ */
+function executeCrossProjectSearch(
+  localDb: Database,
+  params: FileSearchParams,
+  embeddingProvider: EmbeddingProvider | null,
+  localProjectId: string,
+  federationDb: Database,
+  useAsync: boolean,
+): FileSearchOutput {
+  const maxResults = params.max_results ?? FILE_SEARCH_MAX_RESULTS;
+
+  // Strip cross_project from params for per-project local queries
+  const localParams: FileSearchParams = { ...params, cross_project: false };
+
+  // Step 1: Get local project results (multiplier = 1.0)
+  const localResults = executeFileSearch(localDb, localParams, embeddingProvider, localProjectId);
+
+  // Step 2: Query federation.db for active projects
+  const projects = federationDb.prepare(
+    'SELECT id, path, db_relative FROM projects WHERE active = 1',
+  ).all() as Array<{ id: string; path: string; db_relative: string }>;
+
+  // Step 3: Fan out to each remote project
+  const allResults: Array<FileSearchResult & { sortScore: number }> = [];
+
+  // Add local results with multiplier 1.0
+  for (const r of localResults.results) {
+    allResults.push({ ...r, sortScore: r.score * 1.0 });
+  }
+
+  // Query each remote project
+  for (const project of projects) {
+    // Skip the local project (already queried)
+    if (project.id === localProjectId) continue;
+
+    try {
+      const dbPath = join(project.path, project.db_relative);
+      if (!existsSync(dbPath)) continue;
+
+      const remoteDb = new Database(dbPath, { readonly: true });
+      try {
+        // Basic pragmas for read-only access
+        remoteDb.exec('PRAGMA busy_timeout = 2000');
+
+        // Execute search against remote project (FTS5-only for sync;
+        // we pass null embeddingProvider since we don't have embeddings for remote projects)
+        const remoteResults = executeFileSearch(
+          remoteDb, localParams, null, project.id,
+        );
+
+        // Apply cross-project multiplier (0.75) per §5.4
+        for (const r of remoteResults.results) {
+          allResults.push({
+            ...r,
+            project_id: project.id,
+            score: r.score * FILE_CROSS_PROJECT_MULTIPLIER,
+            sortScore: r.score * FILE_CROSS_PROJECT_MULTIPLIER,
+          });
+        }
+      } finally {
+        remoteDb.close();
+      }
+    } catch {
+      // Skip projects with inaccessible or corrupt databases
+      continue;
+    }
+  }
+
+  // Step 4: Sort by cross_project_score DESC, project_id ASC (§5.4)
+  allResults.sort((a, b) => {
+    if (b.sortScore !== a.sortScore) return b.sortScore - a.sortScore;
+    return a.project_id < b.project_id ? -1 : a.project_id > b.project_id ? 1 : 0;
+  });
+
+  // Limit to max_results
+  const totalMatches = allResults.length;
+  const limited = allResults.slice(0, maxResults);
+
+  // Strip the internal sortScore field
+  const results: FileSearchResult[] = limited.map(({ sortScore, ...rest }) => rest);
+
+  return {
+    results,
+    total_matches: totalMatches,
+    truncated: totalMatches > maxResults,
+  };
 }

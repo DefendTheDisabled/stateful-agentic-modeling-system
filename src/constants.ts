@@ -291,7 +291,7 @@ export const NEGATIVE_DAMPENING_FACTORS = [0.80, 0.70, 0.60] as const;
 export const UTILITY_THRESHOLD = 0.1;
 
 /** Negative feedback count threshold (§3.19) */
-export const NEGATIVE_FEEDBACK_THRESHOLD = 0.3;
+export const NEGATIVE_FEEDBACK_THRESHOLD = 0.1;
 
 // ─── Epistemic Status Multipliers (§6.2) ─────────────────────
 

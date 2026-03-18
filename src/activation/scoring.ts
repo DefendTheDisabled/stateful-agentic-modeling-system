@@ -17,7 +17,7 @@
  */
 
 import { Database } from 'bun:sqlite';
-import type { SessionContext, EpistemicStatus } from '../types.js';
+import type { SessionContext, EpistemicStatus, EmbeddingProvider } from '../types.js';
 import type { StimulusCandidate } from './stimulus.js';
 import type { ActivationMode } from '../types.js';
 import {
@@ -157,22 +157,23 @@ export function scoreActivation(
  *    are locked out (unless version changed). Already applied in stimulus
  *    detection SQL — this function handles the semantic novelty and threshold gates.
  * 2. **Semantic novelty gate**: entries with cosine ≥ 0.85 to any in-context
- *    entry are suppressed (Phase 2 only; degrades to awareness-only in Phase 1).
+ *    entry are suppressed. Degrades to awareness-only when embeddings unavailable.
  * 3. **Threshold gate**: effective_activation must be ≥ ACTIVATION_THRESHOLD (0.65).
  */
 export function applyGates(
   db: Database,
   candidates: ScoredCandidate[],
   sessionState: SessionContext,
+  embeddingProvider?: EmbeddingProvider | null,
+  vecAvailable?: boolean,
 ): ScoredCandidate[] {
   // Gate 1: Awareness gate is applied in stimulus detection SQL (§6.11.1).
   // No additional filtering needed here for awareness.
 
   // Gate 2: Semantic novelty gate (§6.11.3)
-  // Phase 1: degrades to exact-ID dedup only (awareness gate handles it).
-  // When embeddings are available, check cosine similarity against in-context entries.
-  // For now, this is a no-op in Phase 1 — the function signature supports Phase 2 extension.
-  let surviving = semanticNoveltyGate(db, candidates, sessionState);
+  // When embeddings + vec0 are available, suppress candidates semantically redundant
+  // with in-context entries. Otherwise degrades to awareness gate only (fail-open).
+  let surviving = semanticNoveltyGate(db, candidates, sessionState, embeddingProvider, vecAvailable);
 
   // Gate 3: Threshold gate
   surviving = surviving.filter(c => c.effective_activation >= ACTIVATION_THRESHOLD);
@@ -183,25 +184,89 @@ export function applyGates(
 /**
  * Semantic novelty gate (§6.11.3).
  *
- * In Phase 2 with embeddings: suppresses candidates with cosine ≥ 0.85
- * to any entry already in context.
+ * When embeddings + vec0 are available: suppresses candidates with cosine ≥ 0.85
+ * to any entry already in context (semantically redundant).
  *
- * Phase 1 degradation: exact-ID dedup only (handled by awareness gate in SQL).
- * This function returns all candidates unchanged in Phase 1.
+ * Degradation: when embeddings or vec0 unavailable, returns all candidates
+ * unchanged (fail-open — awareness gate handles exact-ID dedup).
  */
 function semanticNoveltyGate(
-  _db: Database,
+  db: Database,
   candidates: ScoredCandidate[],
-  _sessionState: SessionContext,
+  sessionState: SessionContext,
+  embeddingProvider?: EmbeddingProvider | null,
+  vecAvailable?: boolean,
 ): ScoredCandidate[] {
-  // Phase 1: no embeddings available for novelty computation.
-  // Degrades to awareness gate only (§6.11.3: "fail-open — more notifications
-  // are allowed, but no useful notifications are suppressed").
-  //
-  // Phase 2 implementation would:
-  // 1. Get embeddings for in-context entries from vec_state_entries
-  // 2. Get embeddings for each candidate
-  // 3. Compute max cosine similarity to any in-context entry
-  // 4. Filter candidates with cosine ≥ NOVELTY_GATE_THRESHOLD (0.85)
-  return candidates;
+  // Graceful degradation: no embeddings or no vec0 → return unchanged (§6.11.3)
+  if (!embeddingProvider || !vecAvailable) {
+    return candidates;
+  }
+
+  if (candidates.length === 0) {
+    return candidates;
+  }
+
+  // Step 1: Fetch embeddings for in-context entries
+  // Join injection_log (still_in_context=1) with vec_state_entries to get embeddings
+  let inContextEmbeddings: Float32Array[];
+  try {
+    const rows = db.prepare(`
+      SELECT DISTINCT vse.state_entry_embedding
+      FROM injection_log il
+      JOIN state_entries se ON se.id = il.state_entry_id
+      JOIN vec_state_entries vse ON vse.rowid = se.id
+      WHERE il.session_id = ? AND il.still_in_context = 1
+    `).all(sessionState.session_id) as Array<{ state_entry_embedding: Float32Array }>;
+
+    inContextEmbeddings = rows
+      .map(r => r.state_entry_embedding)
+      .filter((e): e is Float32Array => e != null && e.length > 0);
+  } catch {
+    // vec_state_entries table may not exist or query may fail → degrade gracefully
+    return candidates;
+  }
+
+  // No in-context embeddings → nothing to compare against → pass all through
+  if (inContextEmbeddings.length === 0) {
+    return candidates;
+  }
+
+  // Step 2: For each candidate, get its embedding and check novelty
+  return candidates.filter(candidate => {
+    let candidateEmbedding: Float32Array | null = null;
+    try {
+      const row = db.prepare(`
+        SELECT vse.state_entry_embedding
+        FROM state_entries se
+        JOIN vec_state_entries vse ON vse.rowid = se.id
+        WHERE se.entry_id = ?
+      `).get(candidate.entry_id) as { state_entry_embedding: Float32Array } | null;
+
+      candidateEmbedding = row?.state_entry_embedding ?? null;
+    } catch {
+      // Can't get embedding → pass through (fail-open)
+      return true;
+    }
+
+    if (!candidateEmbedding || candidateEmbedding.length === 0) {
+      // No embedding for this candidate → pass through (fail-open)
+      return true;
+    }
+
+    // Step 3: Compute max cosine similarity against all in-context embeddings
+    let maxSim = 0;
+    for (const inContextEmb of inContextEmbeddings) {
+      try {
+        const sim = cosineSimilarity(candidateEmbedding, inContextEmb);
+        if (sim > maxSim) maxSim = sim;
+      } catch {
+        // Dimension mismatch or other error → skip this comparison
+        continue;
+      }
+    }
+
+    // Step 4: Suppress if maxSim ≥ NOVELTY_GATE_THRESHOLD (0.85)
+    // novelty = 1.0 - maxSim; suppress if novelty < 0.15 (i.e., maxSim ≥ 0.85)
+    return maxSim < NOVELTY_GATE_THRESHOLD;
+  });
 }

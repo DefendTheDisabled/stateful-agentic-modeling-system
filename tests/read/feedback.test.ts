@@ -181,10 +181,10 @@ describe('Negative feedback', () => {
     );
   });
 
-  test('score < 0.3 increments negative_feedback_count', () => {
+  test('score < 0.1 increments negative_feedback_count', () => {
     rateRetrieval(db, {
       entry_id: 'test-entry-005',
-      useful_score: 0.2,
+      useful_score: 0.05,
       retrieval_mode: 'search',
     }, mockSession);
 
@@ -192,11 +192,11 @@ describe('Negative feedback', () => {
       'SELECT negative_feedback_count FROM state_entries WHERE entry_id = ?'
     ).get('test-entry-005');
 
-    // Originally 0, should be 1 after marginal rating below 0.3
+    // Originally 0, should be 1 after rating below NEGATIVE_FEEDBACK_THRESHOLD (0.1)
     expect(entry!.negative_feedback_count).toBe(1);
   });
 
-  test('score >= 0.3 does NOT increment negative_feedback_count', () => {
+  test('score >= 0.1 does NOT increment negative_feedback_count', () => {
     const beforeCount = db.query<{ negative_feedback_count: number }, [string]>(
       'SELECT negative_feedback_count FROM state_entries WHERE entry_id = ?'
     ).get('test-entry-005')!.negative_feedback_count;

@@ -196,7 +196,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           'SELECT value FROM project_meta WHERE key = ?'
         ).get('project_id');
         const pid = projectRow?.value ?? projectId ?? 'local';
-        return await executeFileSearchAsync(db, params as any, embeddingProvider, pid);
+        return await executeFileSearchAsync(db, params as any, embeddingProvider, pid, federationDb);
       },
     },
   ];

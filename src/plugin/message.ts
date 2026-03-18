@@ -76,6 +76,8 @@ export interface MessageHandlerDeps {
   activationMode?: ActivationMode;
   /** Read-type tool whitelist for stimulus extraction (CP-016) */
   readToolWhitelist?: Set<string>;
+  /** Master switch for SAMS hooks (§2.4 hook_enabled config key) */
+  hookEnabled?: boolean;
 }
 
 // ─── MessageHandler ─────────────────────────────────────────
@@ -102,9 +104,12 @@ export class MessageHandler {
   private readonly deps: MessageHandlerDeps;
   private readonly readToolWhitelist: Set<string>;
 
+  private readonly hookEnabled: boolean;
+
   constructor(deps: MessageHandlerDeps) {
     this.deps = deps;
     this.readToolWhitelist = deps.readToolWhitelist ?? new Set(DEFAULT_ACTIVATION_READ_TOOLS);
+    this.hookEnabled = deps.hookEnabled ?? true;
   }
 
   /**
@@ -115,6 +120,11 @@ export class MessageHandler {
     _input: Record<string, unknown>,
     output: TransformOutput,
   ): Promise<TransformOutput> {
+    // ─── Guard: hook_enabled master switch (§2.4) ──
+    if (!this.hookEnabled) {
+      return output;
+    }
+
     const messages = output.messages;
 
     // ─── Guard: empty messages ──────────────────────

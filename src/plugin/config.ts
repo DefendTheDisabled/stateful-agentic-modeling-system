@@ -1,0 +1,258 @@
+/**
+ * Module 8 — Configuration Resolution (§2.4)
+ * Reads sams.json config files and merges: defaults → global → project.
+ *
+ * Config locations:
+ * - Global: {XDG_CONFIG_HOME}/opencode/sams.json
+ * - Project: {projectPath}/sams.json
+ *
+ * ⚠ Missing or malformed JSON files are silently ignored (defaults used)
+ * ⚠ Project config overrides global, global overrides defaults
+ * ⚠ Resolved config is seeded into project_meta for runtime access
+ */
+
+import { readFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { Database } from 'bun:sqlite';
+import type { ActivationMode } from '../types.js';
+import {
+  DEFAULT_MAX_INJECTION_TOKENS,
+  DEFAULT_ACTIVATION_MODE,
+  DEFAULT_FILE_INCLUDE_PATTERNS,
+  DEFAULT_FILE_EXCLUDE_PATTERNS,
+  DEFAULT_FILE_CATEGORY_SUFFIXES,
+  DEFAULT_FILE_AUTHORITY_PATTERNS,
+  DEFAULT_FILE_INDEX_CODE_EXTENSIONS,
+  ACTIVATION_NOTIFICATION_TOKEN_BUDGET,
+} from '../constants.js';
+
+// ─── SamsConfig Interface ────────────────────────────────────
+
+/** Resolved SAMS configuration (§2.4). All fields have defaults. */
+export interface SamsConfig {
+  /** Master switch for SAMS hooks (default: true) */
+  hook_enabled: boolean;
+  /** Activation detection mode (default: 'hybrid') */
+  activation_mode: ActivationMode;
+  /** Max tokens for Mode 1 injection (default: 25000) */
+  injection_max_tokens: number;
+  /** Tier 1 fraction of injection budget (default: 0.25) */
+  tier1_budget_ratio: number;
+  /** Tier 1 hard cap in tokens (default: 6000) */
+  tier1_budget_cap: number;
+  /** Available-state index token budget (default: 5000) */
+  index_token_budget: number;
+  /** Per-notification token budget for Mode 2 (default: 500) */
+  activation_notification_budget: number;
+  /** File index include patterns (default: ['**\/*.md', '**\/*.txt']) */
+  file_index_extensions: string[];
+  /** File exclude patterns */
+  file_exclude_patterns: string[];
+  /** File category suffix mappings */
+  file_category_suffixes: Record<string, string>;
+  /** File authority patterns */
+  file_authority_patterns: Record<string, string[]>;
+  /** Code file extensions to index (default: []) */
+  file_index_code_extensions: string[];
+  /** Agents excluded from all SAMS functionality (default: []) */
+  sams_excluded_agents: string[];
+  /** Agents with state-update write privilege (default: ['state-manager']) */
+  state_update_agents: string[];
+  /** Max results for sams_search (default: 10) */
+  sams_search_max_results: number;
+  /** Max results for file_search (default: 8) */
+  file_search_max_results: number;
+}
+
+// ─── Defaults ────────────────────────────────────────────────
+
+const CONFIG_DEFAULTS: SamsConfig = {
+  hook_enabled: true,
+  activation_mode: DEFAULT_ACTIVATION_MODE,
+  injection_max_tokens: DEFAULT_MAX_INJECTION_TOKENS,
+  tier1_budget_ratio: 0.25,
+  tier1_budget_cap: 6000,
+  index_token_budget: 5000,
+  activation_notification_budget: ACTIVATION_NOTIFICATION_TOKEN_BUDGET,
+  file_index_extensions: [...DEFAULT_FILE_INCLUDE_PATTERNS],
+  file_exclude_patterns: [...DEFAULT_FILE_EXCLUDE_PATTERNS],
+  file_category_suffixes: { ...DEFAULT_FILE_CATEGORY_SUFFIXES },
+  file_authority_patterns: { ...DEFAULT_FILE_AUTHORITY_PATTERNS },
+  file_index_code_extensions: [...DEFAULT_FILE_INDEX_CODE_EXTENSIONS],
+  sams_excluded_agents: [],
+  state_update_agents: ['state-manager'],
+  sams_search_max_results: 10,
+  file_search_max_results: 8,
+};
+
+// ─── JSON Reading ────────────────────────────────────────────
+
+/**
+ * Safely read and parse a JSON file. Returns null on any error.
+ */
+function readJsonFile(filePath: string): Record<string, unknown> | null {
+  if (!existsSync(filePath)) return null;
+  try {
+    const raw = readFileSync(filePath, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// ─── Type-Safe Merging ──────────────────────────────────────
+
+function mergeBoolean(base: boolean, override: unknown): boolean {
+  if (typeof override === 'boolean') return override;
+  if (override === 'true') return true;
+  if (override === 'false') return false;
+  return base;
+}
+
+function mergeNumber(base: number, override: unknown, min?: number, max?: number): number {
+  if (typeof override === 'number' && isFinite(override)) {
+    let val = override;
+    if (min !== undefined) val = Math.max(min, val);
+    if (max !== undefined) val = Math.min(max, val);
+    return val;
+  }
+  return base;
+}
+
+function mergeStringArray(base: string[], override: unknown): string[] {
+  if (Array.isArray(override)) {
+    const filtered = override.filter((v): v is string => typeof v === 'string');
+    if (filtered.length > 0) return filtered;
+  }
+  return base;
+}
+
+function mergeStringRecord(base: Record<string, string>, override: unknown): Record<string, string> {
+  if (override && typeof override === 'object' && !Array.isArray(override)) {
+    const result: Record<string, string> = {};
+    for (const [k, v] of Object.entries(override)) {
+      if (typeof v === 'string') result[k] = v;
+    }
+    if (Object.keys(result).length > 0) return result;
+  }
+  return base;
+}
+
+function mergeStringArrayRecord(
+  base: Record<string, string[]>,
+  override: unknown,
+): Record<string, string[]> {
+  if (override && typeof override === 'object' && !Array.isArray(override)) {
+    const result: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(override)) {
+      if (Array.isArray(v)) {
+        const filtered = v.filter((s): s is string => typeof s === 'string');
+        if (filtered.length > 0) result[k] = filtered;
+      }
+    }
+    if (Object.keys(result).length > 0) return result;
+  }
+  return base;
+}
+
+const VALID_ACTIVATION_MODES: ActivationMode[] = ['trigger', 'semantic', 'hybrid', 'disabled'];
+
+function mergeActivationMode(base: ActivationMode, override: unknown): ActivationMode {
+  if (typeof override === 'string' && VALID_ACTIVATION_MODES.includes(override as ActivationMode)) {
+    return override as ActivationMode;
+  }
+  return base;
+}
+
+// ─── Config Resolution ──────────────────────────────────────
+
+/**
+ * Apply a single JSON override layer onto a config object.
+ */
+function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>): SamsConfig {
+  return {
+    hook_enabled: mergeBoolean(config.hook_enabled, overrides.hook_enabled),
+    activation_mode: mergeActivationMode(config.activation_mode, overrides.activation_mode),
+    injection_max_tokens: mergeNumber(config.injection_max_tokens, overrides.injection_max_tokens, 1000, 200000),
+    tier1_budget_ratio: mergeNumber(config.tier1_budget_ratio, overrides.tier1_budget_ratio, 0.0, 1.0),
+    tier1_budget_cap: mergeNumber(config.tier1_budget_cap, overrides.tier1_budget_cap, 0, 100000),
+    index_token_budget: mergeNumber(config.index_token_budget, overrides.index_token_budget, 0, 50000),
+    activation_notification_budget: mergeNumber(config.activation_notification_budget, overrides.activation_notification_budget, 100, 5000),
+    file_index_extensions: mergeStringArray(config.file_index_extensions, overrides.file_index_extensions),
+    file_exclude_patterns: mergeStringArray(config.file_exclude_patterns, overrides.file_exclude_patterns),
+    file_category_suffixes: mergeStringRecord(config.file_category_suffixes, overrides.file_category_suffixes),
+    file_authority_patterns: mergeStringArrayRecord(config.file_authority_patterns, overrides.file_authority_patterns),
+    file_index_code_extensions: mergeStringArray(config.file_index_code_extensions, overrides.file_index_code_extensions),
+    sams_excluded_agents: mergeStringArray(config.sams_excluded_agents, overrides.sams_excluded_agents),
+    state_update_agents: mergeStringArray(config.state_update_agents, overrides.state_update_agents),
+    sams_search_max_results: mergeNumber(config.sams_search_max_results, overrides.sams_search_max_results, 1, 100),
+    file_search_max_results: mergeNumber(config.file_search_max_results, overrides.file_search_max_results, 1, 100),
+  };
+}
+
+/**
+ * Resolve SAMS configuration by merging: defaults → global sams.json → project sams.json.
+ *
+ * @param projectPath - The project root directory
+ * @returns Fully resolved SamsConfig with all fields populated
+ */
+export function resolveConfig(projectPath: string): SamsConfig {
+  let config: SamsConfig = { ...CONFIG_DEFAULTS };
+
+  // 1. Global config: {XDG_CONFIG_HOME}/opencode/sams.json
+  const xdgConfigHome = process.env.XDG_CONFIG_HOME
+    || (process.platform === 'win32'
+      ? (process.env.APPDATA ?? join(process.env.HOME ?? '', 'AppData', 'Roaming'))
+      : join(process.env.HOME ?? '', '.config'));
+  const globalPath = join(xdgConfigHome, 'opencode', 'sams.json');
+  const globalOverrides = readJsonFile(globalPath);
+  if (globalOverrides) {
+    config = applyOverrides(config, globalOverrides);
+  }
+
+  // 2. Project config: {projectPath}/sams.json
+  const projectJsonPath = join(projectPath, 'sams.json');
+  const projectOverrides = readJsonFile(projectJsonPath);
+  if (projectOverrides) {
+    config = applyOverrides(config, projectOverrides);
+  }
+
+  return config;
+}
+
+/**
+ * Seed resolved config values into project_meta table.
+ * Only seeds keys that affect runtime behavior and aren't already set.
+ */
+export function seedConfigToProjectMeta(db: Database, config: SamsConfig): void {
+  const configEntries: [string, string][] = [
+    ['hook_enabled', String(config.hook_enabled)],
+    ['activation_mode', config.activation_mode],
+    ['injection_max_tokens', String(config.injection_max_tokens)],
+    ['tier1_budget_ratio', String(config.tier1_budget_ratio)],
+    ['tier1_budget_cap', String(config.tier1_budget_cap)],
+    ['index_token_budget', String(config.index_token_budget)],
+    ['activation_notification_budget', String(config.activation_notification_budget)],
+    ['sams_search_max_results', String(config.sams_search_max_results)],
+    ['file_search_max_results', String(config.file_search_max_results)],
+    ['sams_excluded_agents', JSON.stringify(config.sams_excluded_agents)],
+    ['state_update_agents', JSON.stringify(config.state_update_agents)],
+    ['file_index_extensions', JSON.stringify(config.file_index_extensions)],
+    ['file_exclude_patterns', JSON.stringify(config.file_exclude_patterns)],
+  ];
+
+  const stmt = db.prepare(
+    `INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES (?, ?, datetime('now'))`,
+  );
+
+  for (const [key, value] of configEntries) {
+    stmt.run(key, value);
+  }
+}
+
+/** Re-export defaults for testing */
+export { CONFIG_DEFAULTS };
