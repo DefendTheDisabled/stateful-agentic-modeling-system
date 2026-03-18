@@ -183,19 +183,37 @@ export const SEMANTIC_CANDIDATE_LIMIT = 20;
 /** Activation performance budget in ms (§6.11.5) */
 export const ACTIVATION_BUDGET_MS = 200;
 
-/** Phase 1 activation weights (§6.11.2) */
+/** Phase 1 activation weights (§6.11.2) — retained for backward compatibility */
 export const ACTIVATION_WEIGHTS_PHASE1 = {
   trigger: 0.6,
   keyword: 0.4,
   semantic: 0.0,
 } as const;
 
-/** Phase 2 activation weights (§6.11.2) */
+/** Phase 2 activation weights (§6.11.2) — retained for backward compatibility */
 export const ACTIVATION_WEIGHTS_PHASE2 = {
   trigger: 0.3,
   keyword: 0.2,
   semantic: 0.5,
 } as const;
+
+/** Mode-based activation weight profiles (§6.11.2, CP-016) */
+export const ACTIVATION_WEIGHT_PROFILES = {
+  trigger:  { trigger: 0.6, keyword: 0.4, semantic: 0.0 },
+  semantic: { trigger: 0.3, keyword: 0.2, semantic: 0.5 },
+  hybrid:   { trigger: 0.3, keyword: 0.2, semantic: 0.5 },
+} as const;
+
+/** Default activation mode — 'hybrid' when embeddings available (§2.3, CP-016) */
+export const DEFAULT_ACTIVATION_MODE = 'hybrid' as const;
+
+/** Default read-type tool whitelist for stimulus extraction (§6.11.1, CP-016) */
+export const DEFAULT_ACTIVATION_READ_TOOLS = [
+  'read', 'grep', 'glob', 'session_read', 'session_search', 'webfetch',
+] as const;
+
+/** Cosine similarity threshold for semantic detection candidates (§6.11.1) */
+export const SEMANTIC_COSINE_THRESHOLD = 0.40;
 
 // ─── Accessibility Dynamics Parameters (Module 7, §7.4) ──────
 

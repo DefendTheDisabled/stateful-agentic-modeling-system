@@ -29,10 +29,12 @@ import {
   ValidationError,
   EntrySupersededError,
   ProtectedEntryError,
+  SAMSError,
 } from '../errors.js';
 import { cosineSimilarity } from '../utils/math.js';
 import { normalizeForHashing } from '../injection/anti-feedback.js';
 import { processWritePipeline, computeSHA256, deriveInjectionPriority } from './pipeline.js';
+import { resolveTargetProject, openTargetDb, createCrossProjectNotification } from '../core/federation.js';
 
 // ─── Row types ────────────────────────────────────────────────
 
@@ -70,35 +72,93 @@ interface HistorySeqRow {
 
 /**
  * Create a new state entry with AUDN similarity check (§4.1).
+ * CP-017: Supports cross-project writes via target_project parameter.
  * Wraps processWritePipeline.
+ *
+ * @param federationDb Optional federation DB for cross-project resolution
+ * @param currentProjectId Current project ID for provenance metadata
  */
 export async function writeEntry(
   db: Database,
   input: WriteInput,
   embeddingProvider: EmbeddingProvider | null,
   sessionContext?: SessionContext,
+  federationDb?: Database | null,
+  currentProjectId?: string,
 ): Promise<WriteOutput> {
-  return processWritePipeline(db, input, embeddingProvider, sessionContext);
+  let targetDb = db;
+
+  // Cross-project write (§8.5, CP-017)
+  if (input.target_project) {
+    if (!federationDb) {
+      throw new SAMSError('FEDERATION_UNAVAILABLE', 'Federation unavailable — cannot resolve target project');
+    }
+    const target = resolveTargetProject(federationDb, input.target_project);
+    if (!target) {
+      throw new SAMSError('TARGET_NOT_FOUND', `Target project not found: ${input.target_project}`);
+    }
+    targetDb = openTargetDb(target.dbPath);
+
+    // Auto-populate cross-project provenance metadata
+    const existingMetadata = input as any;
+    const metadataObj: Record<string, unknown> = {};
+    if (currentProjectId) metadataObj.source_project_id = currentProjectId;
+    if (sessionContext?.session_id) metadataObj.source_session_id = sessionContext.session_id;
+    metadataObj.cross_project = true;
+
+    // Store metadata as a field the pipeline can use
+    (input as any)._crossProjectMetadata = metadataObj;
+  }
+
+  const result = await processWritePipeline(targetDb, input, embeddingProvider, sessionContext);
+
+  // Auto-notification for cross-project writes
+  if (input.target_project && federationDb && currentProjectId && result.action === 'CREATE') {
+    try {
+      createCrossProjectNotification(
+        federationDb,
+        currentProjectId,
+        input.target_project,
+        input.title ?? result.entry_id,
+        result.entry_id,
+        sessionContext?.agent_name ?? 'unknown',
+      );
+    } catch {
+      // Notification failure should not fail the write
+    }
+  }
+
+  return result;
 }
 
 // ─── sams_update ────────────────────────────────────────────
 
 /**
  * Update fields on an existing entry with optimistic locking (§4.1).
+ * CP-017: Supports cross-project writes via target_project parameter.
  *
- * - Check version matches (throw VersionConflictError if not)
- * - Check entry not superseded (invalid_at IS NULL)
- * - Update specified fields, increment version
- * - Re-generate content_hash if content changed
- * - Re-embed if content changed
- * - Record in state_history
+ * @param federationDb Optional federation DB for cross-project resolution
  */
 export async function updateEntry(
   db: Database,
   input: UpdateInput,
   embeddingProvider: EmbeddingProvider | null,
   sessionContext?: SessionContext,
+  federationDb?: Database | null,
 ): Promise<UpdateOutput> {
+  // Cross-project resolution (§8.5, CP-017)
+  let targetDb = db;
+  if (input.target_project) {
+    if (!federationDb) {
+      throw new SAMSError('FEDERATION_UNAVAILABLE', 'Federation unavailable — cannot resolve target project');
+    }
+    const target = resolveTargetProject(federationDb, input.target_project);
+    if (!target) {
+      throw new SAMSError('TARGET_NOT_FOUND', `Target project not found: ${input.target_project}`);
+    }
+    targetDb = openTargetDb(target.dbPath);
+    db = targetDb;
+  }
   // Validate required fields
   if (!input.entry_id) {
     throw new ValidationError('entry_id is required', 'entry_id');
@@ -340,20 +400,30 @@ export async function updateEntry(
 
 /**
  * Create a new entry that explicitly supersedes an existing one (§4.1).
+ * CP-017: Supports cross-project writes via target_project parameter.
  *
- * - Set old entry's invalid_at, expired_at, injection_priority='ARCHIVE'
- * - Set old entry's epistemic_status = 'superseded'
- * - Halve old entry's confidence (× 0.5) (§7.2, §7.4.1)
- * - Create new entry with supersedes_id pointing to old
- * - Inherit subject_type/subject_id from old if not provided
- * - Record lineage and audit
+ * @param federationDb Optional federation DB for cross-project resolution
+ * @param currentProjectId Current project ID for provenance metadata
  */
 export async function supersedeEntry(
   db: Database,
   input: SupersedeInput,
   embeddingProvider: EmbeddingProvider | null,
   sessionContext?: SessionContext,
+  federationDb?: Database | null,
+  currentProjectId?: string,
 ): Promise<SupersedeOutput> {
+  // Cross-project resolution (§8.5, CP-017)
+  if (input.target_project) {
+    if (!federationDb) {
+      throw new SAMSError('FEDERATION_UNAVAILABLE', 'Federation unavailable — cannot resolve target project');
+    }
+    const target = resolveTargetProject(federationDb, input.target_project);
+    if (!target) {
+      throw new SAMSError('TARGET_NOT_FOUND', `Target project not found: ${input.target_project}`);
+    }
+    db = openTargetDb(target.dbPath);
+  }
   // Validate required fields
   if (!input.entry_id) throw new ValidationError('entry_id is required', 'entry_id');
   if (!input.new_content || input.new_content.trim().length === 0) {

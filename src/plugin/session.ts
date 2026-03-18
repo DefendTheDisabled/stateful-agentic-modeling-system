@@ -76,6 +76,8 @@ export class SessionManager {
       context_peak_pct: null,
       last_activity_at: new Date().toISOString().slice(0, 19),
       recent_term_windows: new Map(),
+      recentTurns: [],
+      lastMessageFingerprint: null,
       last_critical_check_at: null,
       message_count: 0,
       activityFlushCount: 0,

@@ -99,6 +99,17 @@ export class SqlSecurityError extends Error {
   }
 }
 
+/** General SAMS operational error — includes error code for programmatic handling */
+export class SAMSError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(`${code}: ${message}`);
+    this.name = 'SAMSError';
+    this.code = code;
+  }
+}
+
 /** Migration processing failure (§9.4) */
 export class MigrationError extends Error {
   readonly phase: string;

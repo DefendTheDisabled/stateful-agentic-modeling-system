@@ -39,6 +39,8 @@ function makeSessionContext(overrides?: Partial<SessionContext>): SessionContext
     context_peak_pct: null,
     last_activity_at: '2026-03-12T09:00:00',
     recent_term_windows: new Map(),
+    recentTurns: [],
+    lastMessageFingerprint: null,
     last_critical_check_at: null,
     message_count: 5,
     ...overrides,
@@ -64,6 +66,7 @@ function makeCandidate(overrides?: Partial<StimulusCandidate>): StimulusCandidat
     fts_rank: -5.0,
     trigger_match: 0.0,
     subject_match: false,
+    cosine_similarity: 0.0,
     match_sources: ['keyword'],
     ...overrides,
   };

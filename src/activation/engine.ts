@@ -18,13 +18,14 @@
  */
 
 import { Database } from 'bun:sqlite';
-import type { ActivationResult, ActivationCandidate, SessionContext } from '../types.js';
+import type { ActivationResult, ActivationCandidate, SessionContext, EmbeddingProvider, Turn, ActivationMode } from '../types.js';
 import {
   ACTIVATION_BUDGET_MS,
   ACTIVATION_NOTIFICATION_TOKEN_BUDGET,
   ACTIVATION_OBSERVATION_THRESHOLD,
+  DEFAULT_ACTIVATION_MODE,
 } from '../constants.js';
-import { detectStimulus, checkCriticalEntries } from './stimulus.js';
+import { detectStimulus, detectStimulusFromTurns, checkCriticalEntries, resolveActivationMode } from './stimulus.js';
 import { scoreActivation, applyGates } from './scoring.js';
 import type { ScoredCandidate } from './scoring.js';
 
@@ -33,11 +34,18 @@ import type { ScoredCandidate } from './scoring.js';
 /**
  * Check activation for the current message.
  *
+ * CP-016: Now supports Turn-based detection and mode-based scoring.
+ * When turns are provided, uses the new detectStimulusFromTurns path.
+ * Falls back to legacy message-based detection for backward compatibility.
+ *
  * @param db Database connection
  * @param message Current user message text
  * @param role Message author role ('user', 'assistant', 'system', etc.)
  * @param sessionState Current session context (mutated: last_critical_check_at updated)
- * @param recentMessages Previous user messages in this session (for sliding window)
+ * @param recentMessages Previous user messages in this session (legacy sliding window)
+ * @param turns Recent turns for turn-scoped detection (CP-016)
+ * @param embeddingProvider Embedding provider for semantic detection
+ * @param configuredMode Configured activation mode (default: hybrid)
  * @returns ActivationResult if activation fires, null otherwise
  */
 export async function checkActivation(
@@ -46,6 +54,9 @@ export async function checkActivation(
   role: string,
   sessionState: SessionContext,
   recentMessages?: string[],
+  turns?: Turn[],
+  embeddingProvider?: EmbeddingProvider | null,
+  configuredMode?: ActivationMode,
 ): Promise<ActivationResult | null> {
   const startTime = performance.now();
 
@@ -54,6 +65,13 @@ export async function checkActivation(
 
   // ─── Guard: very short messages (§6.11.5) ─────────
   if (message.length < 10) return null;
+
+  // Resolve activation mode (graceful degradation)
+  const mode = resolveActivationMode(
+    configuredMode ?? DEFAULT_ACTIVATION_MODE,
+    embeddingProvider != null,
+  );
+  if (mode === 'disabled') return null;
 
   // ─── Step 1: Critical entry monitor (§6.11.0) ─────
   // Always runs BEFORE standard activation (HM-06-003)
@@ -69,12 +87,9 @@ export async function checkActivation(
   }
 
   // ─── Step 2: First message → critical only ────────
-  // If session hasn't been injected yet, Mode 1 runs this turn.
-  // Only return critical entries (standard activation not needed).
   if (!sessionState.session_injected) {
     if (criticalEntries.length === 0) return null;
 
-    // Log critical entries to injection_log
     logActivations(db, criticalEntries, sessionState.session_id, 'critical_monitor');
 
     const notificationText = formatActivationNotification(
@@ -91,11 +106,18 @@ export async function checkActivation(
   }
 
   // ─── Step 3: Standard activation ──────────────────
-  // Build message array for sliding window
-  const allMessages = recentMessages ? [...recentMessages, message] : [message];
+  let stimulusCandidates;
 
-  // Detect stimulus candidates
-  const stimulusCandidates = detectStimulus(db, allMessages, sessionState);
+  if (turns && turns.length > 0) {
+    // CP-016: Turn-based detection with dual paths
+    stimulusCandidates = await detectStimulusFromTurns(
+      db, turns, sessionState, embeddingProvider ?? null, mode,
+    );
+  } else {
+    // Legacy: message-based detection
+    const allMessages = recentMessages ? [...recentMessages, message] : [message];
+    stimulusCandidates = detectStimulus(db, allMessages, sessionState);
+  }
 
   // Performance check
   if (performance.now() - startTime > ACTIVATION_BUDGET_MS) {
@@ -103,9 +125,9 @@ export async function checkActivation(
     return null;
   }
 
-  // Score candidates
+  // Score candidates (mode-aware)
   const scored: ScoredCandidate[] = stimulusCandidates.map(c =>
-    scoreActivation(c, sessionState),
+    scoreActivation(c, sessionState, mode),
   );
 
   // Apply gates (awareness already in SQL, threshold gate here)
@@ -126,7 +148,6 @@ export async function checkActivation(
   }
 
   // ─── Step 4: Fill notification within token budget ─
-  // Sort by effective_activation descending
   allCandidates.sort((a, b) => b.effective_activation - a.effective_activation);
 
   const { included, totalQualifying } = fillTokenBudget(
@@ -136,7 +157,8 @@ export async function checkActivation(
   if (included.length === 0) return null;
 
   // Derive topic from highest-scoring entry
-  const topic = deriveTopic(included[0], allMessages);
+  const topicMessages = recentMessages ? [...recentMessages, message] : [message];
+  const topic = deriveTopic(included[0], topicMessages);
 
   const notificationText = formatActivationNotification(
     included, totalQualifying, topic,
@@ -144,8 +166,6 @@ export async function checkActivation(
   );
 
   // ─── Step 5: Log to injection_log ─────────────────
-  // FIX-V8: Only log INCLUDED entries (after token budget trimming), not all candidates.
-  // Critical entries logged with 'critical_monitor', standard with 'activation'
   const includedCritical = included.filter(e =>
     criticalEntries.some(c => c.entry_id === e.entry_id),
   );
@@ -160,7 +180,6 @@ export async function checkActivation(
   }
 
   // ─── Step 6: Track activation count ───────────────
-  // Observation-only warning at 10 per session (§6.11.3)
   sessionState.entries_accessed += included.length;
   const activationCount = countSessionActivations(db, sessionState.session_id);
   if (activationCount > ACTIVATION_OBSERVATION_THRESHOLD) {

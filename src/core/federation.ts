@@ -130,3 +130,81 @@ export function getRegisteredProjects(fed: Database): ProjectRegistration[] {
   ).all();
   return rows;
 }
+
+// ─── Cross-Project Write Support (§8.5, CP-017) ────────────
+
+/** Result of resolving a target project for cross-project writes */
+export interface ResolvedTargetProject {
+  dbPath: string;
+  projectName: string;
+  projectId: string;
+}
+
+/** Module-level cache for target project DB connections */
+const targetDbCache = new Map<string, Database>();
+
+/**
+ * Resolve a target project by ID from federation.db (§8.5, CP-017).
+ * Returns the DB path and project name, or null if not found.
+ */
+export function resolveTargetProject(
+  fed: Database,
+  targetProjectId: string,
+): ResolvedTargetProject | null {
+  const row = fed.query<{ id: string; path: string; name: string; db_relative: string }, [string]>(
+    `SELECT id, path, name, db_relative FROM projects WHERE id = ? AND active = 1`
+  ).get(targetProjectId);
+
+  if (!row) return null;
+
+  const dbPath = join(row.path, row.db_relative);
+  if (!existsSync(dbPath)) return null;
+
+  return {
+    dbPath,
+    projectName: row.name,
+    projectId: row.id,
+  };
+}
+
+/**
+ * Open or get cached target project DB for cross-project writes (§8.5, CP-017).
+ * Lazily cached — connections remain open for repeated cross-project writes.
+ */
+export function openTargetDb(dbPath: string): Database {
+  const cached = targetDbCache.get(dbPath);
+  if (cached) return cached;
+
+  // bun:sqlite requires { create: true } to open existing files without error
+  // File existence is already verified by resolveTargetProject()
+  const db = new Database(dbPath);
+  // Apply basic pragmas for write access
+  db.exec('PRAGMA journal_mode = WAL');
+  db.exec('PRAGMA busy_timeout = 5000');
+  db.exec('PRAGMA foreign_keys = ON');
+  targetDbCache.set(dbPath, db);
+  return db;
+}
+
+/**
+ * Create a cross-project notification in federation.db (§8.5, CP-017).
+ * Notifies the target project's next injection about the new entry.
+ */
+export function createCrossProjectNotification(
+  fed: Database,
+  sourceProjectId: string,
+  targetProjectId: string,
+  entryTitle: string,
+  entryId: string,
+  actorId: string,
+): void {
+  fed.prepare(`
+    INSERT INTO cross_project_notifications
+    (from_project_id, to_project_id, notification_type, content, created_at)
+    VALUES (?, ?, 'info', ?, datetime('now'))
+  `).run(
+    sourceProjectId,
+    targetProjectId,
+    `New cross-project entry: ${entryTitle} (${entryId}) from ${actorId}`,
+  );
+}

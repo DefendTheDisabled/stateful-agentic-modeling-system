@@ -19,8 +19,10 @@
 import { Database } from 'bun:sqlite';
 import type { SessionContext, EpistemicStatus } from '../types.js';
 import type { StimulusCandidate } from './stimulus.js';
+import type { ActivationMode } from '../types.js';
 import {
   ACTIVATION_WEIGHTS_PHASE1,
+  ACTIVATION_WEIGHT_PROFILES,
   ACTIVATION_THRESHOLD,
   NOVELTY_GATE_THRESHOLD,
   SUBJECT_ACTIVATION_BONUS,
@@ -46,7 +48,7 @@ export interface ScoredCandidate {
   trigger_match: number;
   keyword_score: number;
   subject_bonus: number;
-  match_sources: ('trigger' | 'keyword' | 'subject')[];
+  match_sources: ('trigger' | 'keyword' | 'semantic' | 'subject')[];
 }
 
 // ─── FTS5 Rank Normalization ────────────────────────────────
@@ -66,23 +68,40 @@ export function normalizeFtsRank(ftsRank: number): number {
 // ─── Activation Scoring ─────────────────────────────────────
 
 /**
+ * Get the weight profile for an activation mode (§6.11.2, CP-016).
+ */
+export function getWeightProfile(activationMode: ActivationMode): { trigger: number; keyword: number; semantic: number } {
+  if (activationMode === 'trigger' || activationMode === 'disabled') {
+    return { ...ACTIVATION_WEIGHT_PROFILES.trigger };
+  }
+  if (activationMode === 'semantic') {
+    return { ...ACTIVATION_WEIGHT_PROFILES.semantic };
+  }
+  // hybrid (default)
+  return { ...ACTIVATION_WEIGHT_PROFILES.hybrid };
+}
+
+/**
  * Score a single activation candidate.
  *
  * §6.11.2 formula:
  *   activation_score = trigger_weight × trigger_match
  *                    + keyword_weight × fts5_rank_normalized
- *                    + semantic_weight × 0.0  (Phase 1)
+ *                    + semantic_weight × cosine_similarity  (hybrid/semantic modes)
  *                    + subject_activation_bonus
  *   effective_activation = activation_score × effectiveConfidence × statusMultiplier
  *
  * For subject-match candidates (no FTS5 hit), keyword_contribution = 0.0
  * regardless of fts_rank normalization (§6.11.2).
+ *
+ * @param activationMode - The resolved activation mode (default: 'trigger' for backward compat)
  */
 export function scoreActivation(
   candidate: StimulusCandidate,
   _sessionState: SessionContext,
+  activationMode: ActivationMode = 'trigger',
 ): ScoredCandidate {
-  const weights = ACTIVATION_WEIGHTS_PHASE1;
+  const weights = getWeightProfile(activationMode);
 
   // Trigger component
   const triggerComponent = weights.trigger * candidate.trigger_match;
@@ -93,8 +112,9 @@ export function scoreActivation(
   const keywordNormalized = normalizeFtsRank(candidate.fts_rank);
   const keywordComponent = isSubjectOnly ? 0.0 : weights.keyword * keywordNormalized;
 
-  // Semantic component (Phase 1: always 0.0)
-  const semanticComponent = weights.semantic * 0.0;
+  // Semantic component (§6.11.2, CP-016)
+  const cosineSim = candidate.cosine_similarity ?? 0.0;
+  const semanticComponent = weights.semantic * cosineSim;
 
   // Subject activation bonus (§6.11.2)
   const subjectBonus = candidate.subject_match ? SUBJECT_ACTIVATION_BONUS : 0.0;

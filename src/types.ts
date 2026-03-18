@@ -148,6 +148,20 @@ export type RegistryPriority = 'LOW' | 'NORMAL' | 'HIGH' | 'CRITICAL';
 /** Activation mode (§6.11.6) */
 export type ActivationMode = 'trigger' | 'semantic' | 'hybrid' | 'disabled';
 
+// ─── Turn Interface (§6.11.1 — Turn-Scoped Stimulus) ─────────
+
+/** A turn is a user message + subsequent assistant/tool messages until next user message (§6.11.1) */
+export interface Turn {
+  turnIndex: number;
+  userMessage: string;
+  /** File paths, queries, patterns from assistant tool_use blocks */
+  toolCallArgs: string[];
+  /** Assistant text content, excluding tool-use blocks */
+  assistantProse: string[];
+  /** Content from whitelisted read-type tools */
+  readToolOutputs: string[];
+}
+
 /** ICM transformation type for injection_log */
 export type ICMTransformation = 'distilled' | 'compressed' | 'pruned';
 
@@ -281,12 +295,18 @@ export interface SessionContext {
   last_activity_at: string;
   /** Sliding window of recent user message terms for activation (HM-06-002) */
   recent_term_windows: Map<number, string[]>;
+  /** Recent turns for turn-scoped stimulus detection (§6.11.1, CP-016) */
+  recentTurns: Turn[];
+  /** Message array fingerprint for undo detection (§6.11.7) */
+  lastMessageFingerprint: { count: number; lastId: string } | null;
   /** Last critical entry check timestamp */
   last_critical_check_at: string | null;
   /** Running count of messages.transform calls for this session (turn number) */
   message_count: number;
   /** Per-session activity flush counter (FIX-V9) */
   activityFlushCount?: number;
+  /** Ignore tracking for undo-affected entries (§6.11.7) */
+  ignoreTracking?: Set<string>;
 }
 
 /** Session node in the session tree (§2.7) */
@@ -475,6 +495,8 @@ export interface WriteInput {
   on_behalf_of_session_id?: string;
   on_behalf_of_actor_type?: ACFRole;
   on_behalf_of_actor_id?: string;
+  /** Target project ID for cross-project writes (§8.5, CP-017) */
+  target_project?: string;
 }
 
 /** sams_write output (§4.1) */
@@ -512,6 +534,8 @@ export interface UpdateInput {
   on_behalf_of_session_id?: string;
   on_behalf_of_actor_type?: ACFRole;
   on_behalf_of_actor_id?: string;
+  /** Target project ID for cross-project writes (§8.5, CP-017) */
+  target_project?: string;
 }
 
 /** sams_update output (§4.1) */
@@ -537,6 +561,8 @@ export interface SupersedeInput {
   on_behalf_of_session_id?: string;
   on_behalf_of_actor_type?: ACFRole;
   on_behalf_of_actor_id?: string;
+  /** Target project ID for cross-project writes (§8.5, CP-017) */
+  target_project?: string;
 }
 
 /** sams_supersede output (§4.1) */

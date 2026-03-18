@@ -33,6 +33,8 @@ const mockSession: SessionContext = {
   context_peak_pct: null,
   last_activity_at: '2026-03-06T12:00:00',
   recent_term_windows: new Map(),
+  recentTurns: [],
+  lastMessageFingerprint: null,
   last_critical_check_at: null,
   message_count: 0,
 };

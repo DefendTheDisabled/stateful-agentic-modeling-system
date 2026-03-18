@@ -16,7 +16,15 @@ import type {
   ActivationResult,
   GetContextOutput,
   InjectionEntry,
+  Turn,
+  ActivationMode,
 } from '../types.js';
+import {
+  ACTIVATION_KEYWORD_WINDOW,
+  DEFAULT_ACTIVATION_MODE,
+  DEFAULT_ACTIVATION_READ_TOOLS,
+} from '../constants.js';
+import { stripSAMSMarkers } from '../activation/stimulus.js';
 import { getContext } from '../injection/pipeline.js';
 import { checkActivation, resetInjectionLogForCompaction } from '../activation/engine.js';
 import { shouldRunMaintenance, runProgrammaticMaintenance } from '../lifecycle/maintenance.js';
@@ -39,6 +47,12 @@ export interface TransformMessage {
 interface TransformContentPart {
   type: string;
   text?: string;
+  /** Tool name for tool_use parts */
+  name?: string;
+  /** Tool input for tool_use parts */
+  input?: Record<string, unknown>;
+  /** Tool use ID for correlation */
+  tool_use_id?: string;
   [key: string]: unknown;
 }
 
@@ -58,6 +72,10 @@ export interface MessageHandlerDeps {
   sessionDb?: Database | null;
   /** Whether sqlite-vec extension is available */
   vecAvailable?: boolean;
+  /** Configured activation mode (default: 'hybrid', CP-016) */
+  activationMode?: ActivationMode;
+  /** Read-type tool whitelist for stimulus extraction (CP-016) */
+  readToolWhitelist?: Set<string>;
 }
 
 // ─── MessageHandler ─────────────────────────────────────────
@@ -82,9 +100,11 @@ export interface MessageHandlerDeps {
  */
 export class MessageHandler {
   private readonly deps: MessageHandlerDeps;
+  private readonly readToolWhitelist: Set<string>;
 
   constructor(deps: MessageHandlerDeps) {
     this.deps = deps;
+    this.readToolWhitelist = deps.readToolWhitelist ?? new Set(DEFAULT_ACTIVATION_READ_TOOLS);
   }
 
   /**
@@ -264,6 +284,7 @@ export class MessageHandler {
 
   /**
    * Handle Mode 2 activation check on subsequent messages.transform calls.
+   * CP-016: Now builds Turn objects and detects undo/redo.
    * Per §6.11: Runs activation check, appends notification if triggered.
    */
   private async handleActivation(
@@ -271,6 +292,12 @@ export class MessageHandler {
     context: SessionContext,
     messages: TransformMessage[],
   ): Promise<TransformOutput> {
+    // ─── Undo detection (§6.11.7) ──────────────────
+    if (this.detectUndo(messages, context)) {
+      this.handleUndo(context);
+      return output;
+    }
+
     // Find the latest user message
     const latestUserMessage = this.findLatestUserMessage(messages);
     if (!latestUserMessage) {
@@ -282,8 +309,14 @@ export class MessageHandler {
       return output;
     }
 
-    // Build recent messages from sliding window
+    // Build recent turns for turn-scoped detection (CP-016)
+    const turns = this.getRecentTurns(messages);
+
+    // Also build legacy recent messages for backward compat
     const recentMessages = this.getRecentUserMessages(messages);
+
+    // Store turns in session context
+    context.recentTurns = turns;
 
     try {
       const result = await checkActivation(
@@ -292,6 +325,9 @@ export class MessageHandler {
         'user',
         context,
         recentMessages,
+        turns,
+        this.deps.embeddingProvider,
+        this.deps.activationMode ?? DEFAULT_ACTIVATION_MODE,
       );
 
       if (result?.activated && result.notification_text) {
@@ -343,7 +379,7 @@ export class MessageHandler {
     return null;
   }
 
-  /** Get recent user messages for activation sliding window */
+  /** Get recent user messages for activation sliding window (legacy) */
   private getRecentUserMessages(messages: TransformMessage[]): string[] {
     const userMessages: string[] = [];
     for (const msg of messages) {
@@ -354,8 +390,143 @@ export class MessageHandler {
         }
       }
     }
-    // Return last N messages (activation engine handles window size)
     return userMessages;
+  }
+
+  /**
+   * Build Turn objects from the message array (§6.11.1, CP-016).
+   * A turn starts with a user message and includes all subsequent messages
+   * until the next user message. Returns the last ACTIVATION_KEYWORD_WINDOW turns.
+   */
+  private getRecentTurns(messages: TransformMessage[]): Turn[] {
+    const turns: Turn[] = [];
+    let currentTurn: Turn | null = null;
+    // Track last tool_use name for correlating tool results
+    let lastToolUseName: string | null = null;
+
+    for (const msg of messages) {
+      if (msg.role === 'user') {
+        if (currentTurn) turns.push(currentTurn);
+        const text = this.getMessageText(msg) ?? '';
+        currentTurn = {
+          turnIndex: turns.length,
+          userMessage: text.length >= 10 ? stripSAMSMarkers(text) : text,
+          toolCallArgs: [],
+          assistantProse: [],
+          readToolOutputs: [],
+        };
+        lastToolUseName = null;
+      } else if (currentTurn) {
+        if (msg.role === 'assistant') {
+          if (Array.isArray(msg.content)) {
+            for (const part of msg.content) {
+              if (part.type === 'text' && part.text) {
+                const stripped = stripSAMSMarkers(part.text);
+                if (stripped.length >= 10) {
+                  currentTurn.assistantProse.push(stripped);
+                }
+              } else if (part.type === 'tool_use') {
+                lastToolUseName = part.name ?? null;
+                const args = this.extractToolArgs(part);
+                if (args) {
+                  currentTurn.toolCallArgs.push(args);
+                }
+              }
+            }
+          } else if (typeof msg.content === 'string') {
+            const stripped = stripSAMSMarkers(msg.content);
+            if (stripped.length >= 10) {
+              currentTurn.assistantProse.push(stripped);
+            }
+          }
+        } else if (msg.role === 'tool') {
+          // Check if preceding tool call was a read-type tool
+          const toolName = (msg as any).tool_name ?? (msg as any).name ?? lastToolUseName ?? '';
+          if (this.isReadTypeTool(toolName)) {
+            const text = this.getMessageText(msg);
+            if (text && text.length >= 10) {
+              currentTurn.readToolOutputs.push(stripSAMSMarkers(text));
+            }
+          }
+        }
+      }
+    }
+    if (currentTurn) turns.push(currentTurn);
+
+    return turns.slice(-ACTIVATION_KEYWORD_WINDOW);
+  }
+
+  /**
+   * Extract relevant text from a tool_use content part (CP-016).
+   * Serializes string input values — file paths, queries, patterns.
+   */
+  private extractToolArgs(part: TransformContentPart): string {
+    const input = part.input;
+    if (!input) return '';
+    return Object.values(input)
+      .filter((v): v is string => typeof v === 'string')
+      .join(' ');
+  }
+
+  /**
+   * Check if a tool name is in the read-type whitelist (CP-016).
+   */
+  private isReadTypeTool(toolName: string): boolean {
+    return this.readToolWhitelist.has(toolName);
+  }
+
+  /**
+   * Detect undo by comparing message array fingerprint (§6.11.7).
+   * If the array shrunk (count decreased) but SAMS markers are still present,
+   * it's an undo (not compaction).
+   */
+  private detectUndo(messages: TransformMessage[], context: SessionContext): boolean {
+    const currentFingerprint = {
+      count: messages.length,
+      lastId: (messages[messages.length - 1] as any)?.id ?? '',
+    };
+
+    const previous = context.lastMessageFingerprint;
+    context.lastMessageFingerprint = currentFingerprint;
+
+    if (previous && currentFingerprint.count < previous.count) {
+      // Array shrunk — check if SAMS markers are still present (distinguishes undo from compaction)
+      const hasStateMarkers = messages.some(m => {
+        const text = this.getMessageText(m);
+        return text?.includes('<sams:state') ?? false;
+      });
+
+      if (hasStateMarkers) {
+        // SAMS state still present but array shorter → undo detected
+        return true;
+      }
+      // No SAMS markers → compaction (handled by existing compaction detection)
+    }
+
+    return false;
+  }
+
+  /**
+   * Handle undo: roll back injection_log and clear stimulus state (§6.11.7).
+   */
+  private handleUndo(context: SessionContext): void {
+    // Roll back injection_log for entries injected during undone turns
+    this.deps.db.prepare(`
+      UPDATE injection_log
+      SET still_in_context = 0
+      WHERE session_id = ?
+        AND injection_type IN ('activation', 'critical_monitor')
+    `).run(context.session_id);
+
+    // Clear recent turns (will be rebuilt on next call)
+    context.recentTurns = [];
+
+    // Clear ignore tracking
+    if (context.ignoreTracking) {
+      context.ignoreTracking.clear();
+    }
+
+    console.warn('[SAMS] Undo detected: injection_log rolled back, stimulus window cleared');
   }
 
   /** Extract text content from a message (handles string and multi-part content) */
