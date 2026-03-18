@@ -127,7 +127,7 @@ function readProjectMeta(db: Database): { projectId: string; currentPhase: strin
  * Create all SAMS OpenCode tool definitions.
  * Returns a record keyed by tool name — ready for Hooks.tool.
  *
- * All 12 tools registered (except sams_get_context which is MCP Bridge only).
+ * All 13 tools registered (except sams_get_context which is MCP Bridge only).
  */
 export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, OpenCodeToolDefinition> {
   const tools: Record<string, OpenCodeToolDefinition> = {};
@@ -159,17 +159,21 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       target_project: z.string().optional().describe('Cross-project target'),
     },
     execute: async (args, ctx) => {
-      const sessionContext = resolveSessionContext(deps, ctx);
-      const { projectId } = readProjectMeta(deps.db);
-      const result = await writeEntry(
-        deps.db,
-        args as unknown as WriteInput,
-        deps.embeddingProvider,
-        sessionContext,
-        deps.federationDb,
-        projectId,
-      );
-      return JSON.stringify(result);
+      try {
+        const sessionContext = resolveSessionContext(deps, ctx);
+        const { projectId } = readProjectMeta(deps.db);
+        const result = await writeEntry(
+          deps.db,
+          args as unknown as WriteInput,
+          deps.embeddingProvider,
+          sessionContext,
+          deps.federationDb,
+          projectId,
+        );
+        return JSON.stringify(result);
+      } catch (e: unknown) {
+        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+      }
     },
   };
 
@@ -198,15 +202,19 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       target_project: z.string().optional().describe('Cross-project target'),
     },
     execute: async (args, ctx) => {
-      const sessionContext = resolveSessionContext(deps, ctx);
-      const result = await updateEntry(
-        deps.db,
-        args as unknown as UpdateInput,
-        deps.embeddingProvider,
-        sessionContext,
-        deps.federationDb,
-      );
-      return JSON.stringify(result);
+      try {
+        const sessionContext = resolveSessionContext(deps, ctx);
+        const result = await updateEntry(
+          deps.db,
+          args as unknown as UpdateInput,
+          deps.embeddingProvider,
+          sessionContext,
+          deps.federationDb,
+        );
+        return JSON.stringify(result);
+      } catch (e: unknown) {
+        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+      }
     },
   };
 
@@ -229,17 +237,21 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       target_project: z.string().optional().describe('Cross-project target'),
     },
     execute: async (args, ctx) => {
-      const sessionContext = resolveSessionContext(deps, ctx);
-      const { projectId } = readProjectMeta(deps.db);
-      const result = await supersedeEntry(
-        deps.db,
-        args as unknown as SupersedeInput,
-        deps.embeddingProvider,
-        sessionContext,
-        deps.federationDb,
-        projectId,
-      );
-      return JSON.stringify(result);
+      try {
+        const sessionContext = resolveSessionContext(deps, ctx);
+        const { projectId } = readProjectMeta(deps.db);
+        const result = await supersedeEntry(
+          deps.db,
+          args as unknown as SupersedeInput,
+          deps.embeddingProvider,
+          sessionContext,
+          deps.federationDb,
+          projectId,
+        );
+        return JSON.stringify(result);
+      } catch (e: unknown) {
+        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+      }
     },
   };
 
@@ -259,14 +271,18 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       on_behalf_of_actor_id: z.string().optional().describe('Delegation: original actor ID'),
     },
     execute: async (args, ctx) => {
-      const sessionContext = resolveSessionContext(deps, ctx);
-      const result = await mergeEntries(
-        deps.db,
-        args as unknown as MergeInput,
-        deps.embeddingProvider,
-        sessionContext,
-      );
-      return JSON.stringify(result);
+      try {
+        const sessionContext = resolveSessionContext(deps, ctx);
+        const result = await mergeEntries(
+          deps.db,
+          args as unknown as MergeInput,
+          deps.embeddingProvider,
+          sessionContext,
+        );
+        return JSON.stringify(result);
+      } catch (e: unknown) {
+        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+      }
     },
   };
 
@@ -281,15 +297,19 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       reason: z.string().optional().describe('Audit reason (recommended for write mode)'),
     },
     execute: async (args, ctx) => {
-      const sessionContext = resolveSessionContext(deps, ctx);
-      const result = executeSamsSQL(
-        deps.db,
-        deps.readDb,
-        args as unknown as SqlInput,
-        sessionContext,
-        deps.federationDb,
-      );
-      return JSON.stringify(result);
+      try {
+        const sessionContext = resolveSessionContext(deps, ctx);
+        const result = executeSamsSQL(
+          deps.db,
+          deps.readDb,
+          args as unknown as SqlInput,
+          sessionContext,
+          deps.federationDb,
+        );
+        return JSON.stringify(result);
+      } catch (e: unknown) {
+        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+      }
     },
   };
 
@@ -305,13 +325,17 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       on_behalf_of_actor_id: z.string().optional().describe('Delegation: original actor ID'),
     },
     execute: async (args, ctx) => {
-      const sessionContext = resolveSessionContext(deps, ctx);
-      const result = rateRetrieval(
-        deps.db,
-        args as unknown as RateRetrievalInput,
-        sessionContext,
-      );
-      return JSON.stringify(result);
+      try {
+        const sessionContext = resolveSessionContext(deps, ctx);
+        const result = rateRetrieval(
+          deps.db,
+          args as unknown as RateRetrievalInput,
+          sessionContext,
+        );
+        return JSON.stringify(result);
+      } catch (e: unknown) {
+        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+      }
     },
   };
 
@@ -338,20 +362,24 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       tags: z.array(z.string()).optional().describe('Filter by tags (AND semantics)'),
     },
     execute: async (args, ctx) => {
-      const sessionContext = resolveSessionContext(deps, ctx);
-      const { projectId, currentPhase } = readProjectMeta(deps.db);
-      const searchContext = {
-        session_index: sessionContext.session_index,
-        current_phase: currentPhase,
-        project_id: projectId,
-      };
-      const result = await hybridSearch(
-        deps.db,
-        args as unknown as SearchInput,
-        deps.embeddingProvider,
-        searchContext,
-      );
-      return JSON.stringify(result);
+      try {
+        const sessionContext = resolveSessionContext(deps, ctx);
+        const { projectId, currentPhase } = readProjectMeta(deps.db);
+        const searchContext = {
+          session_index: sessionContext.session_index,
+          current_phase: currentPhase,
+          project_id: projectId,
+        };
+        const result = await hybridSearch(
+          deps.db,
+          args as unknown as SearchInput,
+          deps.embeddingProvider,
+          searchContext,
+        );
+        return JSON.stringify(result);
+      } catch (e: unknown) {
+        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+      }
     },
   };
 
@@ -364,8 +392,12 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       include_related: z.boolean().optional().describe('Include related entries'),
     },
     execute: async (args) => {
-      const result = getState(deps.db, args as unknown as GetStateInput);
-      return JSON.stringify(result);
+      try {
+        const result = getState(deps.db, args as unknown as GetStateInput);
+        return JSON.stringify(result);
+      } catch (e: unknown) {
+        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+      }
     },
   };
 
@@ -375,17 +407,24 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       query: z.string().describe('Search query (natural language or keywords)'),
       file_category: z.string().optional().describe('Filter by file category'),
       file_path_pattern: z.string().optional().describe('Glob pattern for file path filter'),
+      section_heading: z.string().optional().describe('Filter by section heading (substring match)'),
+      cross_project: z.boolean().optional().describe('Search across federated projects'),
       max_results: z.number().optional().describe('Maximum results (default: 8)'),
     },
     execute: async (args) => {
-      const { projectId } = readProjectMeta(deps.db);
-      const result = await executeFileSearchAsync(
-        deps.db,
-        args as unknown as FileSearchParams,
-        deps.embeddingProvider,
-        projectId,
-      );
-      return JSON.stringify(result);
+      try {
+        const { projectId } = readProjectMeta(deps.db);
+        const result = await executeFileSearchAsync(
+          deps.db,
+          args as unknown as FileSearchParams,
+          deps.embeddingProvider,
+          projectId,
+          deps.federationDb,
+        );
+        return JSON.stringify(result);
+      } catch (e: unknown) {
+        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+      }
     },
   };
 
@@ -399,16 +438,20 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       to_date: z.string().optional().describe('Filter sessions until this date (ISO 8601)'),
     },
     execute: async (args) => {
-      if (!deps.sessionDb) {
-        return JSON.stringify({ error: 'Session database not found' });
+      try {
+        if (!deps.sessionDb) {
+          return JSON.stringify({ error: 'Session database not found' });
+        }
+        const { projectId } = readProjectMeta(deps.db);
+        const result = sessionList(
+          deps.sessionDb,
+          args as unknown as SessionListParams,
+          projectId,
+        );
+        return JSON.stringify(result);
+      } catch (e: unknown) {
+        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
       }
-      const { projectId } = readProjectMeta(deps.db);
-      const result = sessionList(
-        deps.sessionDb,
-        args as unknown as SessionListParams,
-        projectId,
-      );
-      return JSON.stringify(result);
     },
   };
 
@@ -421,14 +464,18 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       exclude_tool_content: z.boolean().optional().describe('Skip tool I/O, show text only'),
     },
     execute: async (args) => {
-      if (!deps.sessionDb) {
-        return JSON.stringify({ error: 'Session database not found' });
+      try {
+        if (!deps.sessionDb) {
+          return JSON.stringify({ error: 'Session database not found' });
+        }
+        const result = sessionRead(
+          deps.sessionDb,
+          args as unknown as SessionReadParams,
+        );
+        return JSON.stringify(result);
+      } catch (e: unknown) {
+        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
       }
-      const result = sessionRead(
-        deps.sessionDb,
-        args as unknown as SessionReadParams,
-      );
-      return JSON.stringify(result);
     },
   };
 
@@ -441,16 +488,20 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       context_window: z.number().optional().describe('Messages before/after each match'),
     },
     execute: async (args) => {
-      if (!deps.sessionDb) {
-        return JSON.stringify({ error: 'Session database not found' });
+      try {
+        if (!deps.sessionDb) {
+          return JSON.stringify({ error: 'Session database not found' });
+        }
+        const result = await sessionSearch(
+          deps.sessionDb,
+          deps.db,
+          deps.embeddingProvider,
+          args as unknown as SessionSearchParams,
+        );
+        return JSON.stringify(result);
+      } catch (e: unknown) {
+        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
       }
-      const result = await sessionSearch(
-        deps.sessionDb,
-        deps.db,
-        deps.embeddingProvider,
-        args as unknown as SessionSearchParams,
-      );
-      return JSON.stringify(result);
     },
   };
 
@@ -460,14 +511,18 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       session_id: z.string().describe('Session ID to inspect'),
     },
     execute: async (args) => {
-      if (!deps.sessionDb) {
-        return JSON.stringify({ error: 'Session database not found' });
+      try {
+        if (!deps.sessionDb) {
+          return JSON.stringify({ error: 'Session database not found' });
+        }
+        const result = sessionInfo(
+          deps.sessionDb,
+          args as unknown as SessionInfoParams,
+        );
+        return JSON.stringify(result);
+      } catch (e: unknown) {
+        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
       }
-      const result = sessionInfo(
-        deps.sessionDb,
-        args as unknown as SessionInfoParams,
-      );
-      return JSON.stringify(result);
     },
   };
 

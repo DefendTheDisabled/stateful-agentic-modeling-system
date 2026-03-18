@@ -44,8 +44,8 @@ export interface SamsConfig {
   index_token_budget: number;
   /** Per-notification token budget for Mode 2 (default: 500) */
   activation_notification_budget: number;
-  /** File index include patterns (default: ['**\/*.md', '**\/*.txt']) */
-  file_index_extensions: string[];
+  /** File include patterns (default: ['**\/*.md', '**\/*.txt']) */
+  file_include_patterns: string[];
   /** File exclude patterns */
   file_exclude_patterns: string[];
   /** File category suffix mappings */
@@ -74,7 +74,7 @@ const CONFIG_DEFAULTS: SamsConfig = {
   tier1_budget_cap: 6000,
   index_token_budget: 5000,
   activation_notification_budget: ACTIVATION_NOTIFICATION_TOKEN_BUDGET,
-  file_index_extensions: [...DEFAULT_FILE_INCLUDE_PATTERNS],
+  file_include_patterns: [...DEFAULT_FILE_INCLUDE_PATTERNS],
   file_exclude_patterns: [...DEFAULT_FILE_EXCLUDE_PATTERNS],
   file_category_suffixes: { ...DEFAULT_FILE_CATEGORY_SUFFIXES },
   file_authority_patterns: { ...DEFAULT_FILE_AUTHORITY_PATTERNS },
@@ -182,7 +182,7 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     tier1_budget_cap: mergeNumber(config.tier1_budget_cap, overrides.tier1_budget_cap, 0, 100000),
     index_token_budget: mergeNumber(config.index_token_budget, overrides.index_token_budget, 0, 50000),
     activation_notification_budget: mergeNumber(config.activation_notification_budget, overrides.activation_notification_budget, 100, 5000),
-    file_index_extensions: mergeStringArray(config.file_index_extensions, overrides.file_index_extensions),
+    file_include_patterns: mergeStringArray(config.file_include_patterns, overrides.file_include_patterns),
     file_exclude_patterns: mergeStringArray(config.file_exclude_patterns, overrides.file_exclude_patterns),
     file_category_suffixes: mergeStringRecord(config.file_category_suffixes, overrides.file_category_suffixes),
     file_authority_patterns: mergeStringArrayRecord(config.file_authority_patterns, overrides.file_authority_patterns),
@@ -241,12 +241,12 @@ export function seedConfigToProjectMeta(db: Database, config: SamsConfig): void 
     ['file_search_max_results', String(config.file_search_max_results)],
     ['sams_excluded_agents', JSON.stringify(config.sams_excluded_agents)],
     ['state_update_agents', JSON.stringify(config.state_update_agents)],
-    ['file_index_extensions', JSON.stringify(config.file_index_extensions)],
+    ['file_include_patterns', JSON.stringify(config.file_include_patterns)],
     ['file_exclude_patterns', JSON.stringify(config.file_exclude_patterns)],
   ];
 
   const stmt = db.prepare(
-    `INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES (?, ?, datetime('now'))`,
+    `INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES (?, ?, datetime('now'))`,
   );
 
   for (const [key, value] of configEntries) {

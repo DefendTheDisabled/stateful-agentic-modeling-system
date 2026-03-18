@@ -250,11 +250,11 @@ describe('seedConfigToProjectMeta', () => {
     expect(getValue('state_update_agents')).toBe('["state-manager"]');
   });
 
-  test('overwrites existing keys with INSERT OR REPLACE', () => {
+  test('preserves existing keys with INSERT OR IGNORE (§2.4)', () => {
     // First seed
     seedConfigToProjectMeta(db, CONFIG_DEFAULTS);
 
-    // Second seed with modified config
+    // Second seed with modified config — should NOT overwrite
     const modified: SamsConfig = {
       ...CONFIG_DEFAULTS,
       hook_enabled: false,
@@ -262,14 +262,15 @@ describe('seedConfigToProjectMeta', () => {
     };
     seedConfigToProjectMeta(db, modified);
 
+    // Values should be preserved from the first seed, not overwritten
     const hookEnabled = db.query<{ value: string }, [string]>(
       'SELECT value FROM project_meta WHERE key = ?',
     ).get('hook_enabled');
-    expect(hookEnabled?.value).toBe('false');
+    expect(hookEnabled?.value).toBe('true');
 
     const maxTokens = db.query<{ value: string }, [string]>(
       'SELECT value FROM project_meta WHERE key = ?',
     ).get('injection_max_tokens');
-    expect(maxTokens?.value).toBe('50000');
+    expect(maxTokens?.value).toBe('25000');
   });
 });

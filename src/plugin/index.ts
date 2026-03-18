@@ -297,7 +297,7 @@ export function initializePlugin(options?: {
 
   // ─── File Indexing Pipeline Init (§3.22, CP-018, Fix-3) ───
   // File config resolved from sams.json (§2.4)
-  const fileIncludePatterns = resolvedConfig.file_index_extensions;
+  const fileIncludePatterns = resolvedConfig.file_include_patterns;
   const fileExcludePatterns = resolvedConfig.file_exclude_patterns;
   const fileCategorySuffixes = resolvedConfig.file_category_suffixes;
   const fileAuthorityPatterns = resolvedConfig.file_authority_patterns;
@@ -429,7 +429,7 @@ function registerHooks(
   if (hooks['experimental.chat.system.transform']) {
     hooks['experimental.chat.system.transform'](
       (input: any, output: any) => {
-        if (state.systemInstructionHandler && output?.system != null) {
+        if (state.resolvedConfig.hook_enabled && state.systemInstructionHandler && output?.system != null) {
           const agentName: string =
             input?.agentName ?? input?.agent_name ?? input?.metadata?.agentName ?? 'primary';
           let sessionIsSubagent: boolean | undefined;
@@ -486,12 +486,16 @@ function registerHooks(
             if (state.db) {
               try {
                 const delegationId = `del_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+                // callee = agentName (subagent_type — the delegated-to agent)
+                // caller = current agent identity from session tree, or 'primary'
+                const callerNode = state.sessionManager.getSessionTree().get(callerSessionId);
+                const callerAgentName = callerNode?.agentName ?? 'primary';
                 state.db.query(
                   `INSERT OR IGNORE INTO delegation_events (
                     delegation_id, session_id, caller_agent_id, callee_agent_id,
                     output_mode, outcome_status
                   ) VALUES (?, ?, ?, ?, 'unknown', 'completed')`
-                ).run(delegationId, callerSessionId, agentName, childSessionId);
+                ).run(delegationId, callerSessionId, callerAgentName, agentName);
               } catch { /* Non-critical */ }
             }
           }
@@ -539,7 +543,7 @@ export async function samsPlugin(input: {
     tool: tools,
 
     'experimental.chat.system.transform': async (input: any, output: any) => {
-      if (state.systemInstructionHandler && output?.system != null) {
+      if (state.resolvedConfig.hook_enabled && state.systemInstructionHandler && output?.system != null) {
         const agentName: string =
           input?.agentName ?? input?.agent_name ?? input?.metadata?.agentName ?? 'primary';
         let sessionIsSubagent: boolean | undefined;
@@ -583,12 +587,16 @@ export async function samsPlugin(input: {
           if (state.db) {
             try {
               const delegationId = `del_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+              // callee = agentName (subagent_type — the delegated-to agent)
+              // caller = current agent identity from session tree, or 'primary'
+              const callerNode = state.sessionManager.getSessionTree().get(callerSessionId);
+              const callerAgentName = callerNode?.agentName ?? 'primary';
               state.db.query(
                 `INSERT OR IGNORE INTO delegation_events (
                   delegation_id, session_id, caller_agent_id, callee_agent_id,
                   output_mode, outcome_status
                 ) VALUES (?, ?, ?, ?, 'unknown', 'completed')`
-              ).run(delegationId, callerSessionId, agentName, childSessionId);
+              ).run(delegationId, callerSessionId, callerAgentName, agentName);
             } catch { /* Non-critical */ }
           }
         }

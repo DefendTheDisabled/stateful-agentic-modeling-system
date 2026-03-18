@@ -211,16 +211,17 @@ function semanticNoveltyGate(
   let inContextEmbeddings: Float32Array[];
   try {
     const rows = db.prepare(`
-      SELECT DISTINCT vse.state_entry_embedding
+      SELECT DISTINCT vse.content_embedding
       FROM injection_log il
       JOIN state_entries se ON se.id = il.state_entry_id
       JOIN vec_state_entries vse ON vse.rowid = se.id
       WHERE il.session_id = ? AND il.still_in_context = 1
-    `).all(sessionState.session_id) as Array<{ state_entry_embedding: Float32Array }>;
+    `).all(sessionState.session_id) as Array<{ content_embedding: Uint8Array }>;
 
     inContextEmbeddings = rows
-      .map(r => r.state_entry_embedding)
-      .filter((e): e is Float32Array => e != null && e.length > 0);
+      .map(r => r.content_embedding)
+      .filter((e): e is Uint8Array => e != null && e.length > 0)
+      .map(blob => new Float32Array(new Uint8Array(blob).buffer));
   } catch {
     // vec_state_entries table may not exist or query may fail → degrade gracefully
     return candidates;
@@ -236,13 +237,15 @@ function semanticNoveltyGate(
     let candidateEmbedding: Float32Array | null = null;
     try {
       const row = db.prepare(`
-        SELECT vse.state_entry_embedding
+        SELECT vse.content_embedding
         FROM state_entries se
         JOIN vec_state_entries vse ON vse.rowid = se.id
         WHERE se.entry_id = ?
-      `).get(candidate.entry_id) as { state_entry_embedding: Float32Array } | null;
+      `).get(candidate.entry_id) as { content_embedding: Uint8Array } | null;
 
-      candidateEmbedding = row?.state_entry_embedding ?? null;
+      candidateEmbedding = row?.content_embedding
+        ? new Float32Array(new Uint8Array(row.content_embedding).buffer)
+        : null;
     } catch {
       // Can't get embedding → pass through (fail-open)
       return true;

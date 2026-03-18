@@ -181,13 +181,6 @@ export function rateRetrieval(
     ).run(newNegCount, storageStrengthAfter, now, entry.id);
   }
 
-  // Also increment negative_feedback_count if useful_score < 0.3 but ≥ 0.1
-  if (input.useful_score >= UTILITY_THRESHOLD && input.useful_score < NEGATIVE_FEEDBACK_THRESHOLD) {
-    db.query<null, [number]>(
-      `UPDATE state_entries SET negative_feedback_count = negative_feedback_count + 1 WHERE id = ?`
-    ).run(entry.id);
-  }
-
   // Step 5: Write retrieval_feedback record (§3.19)
   const actorType = input.on_behalf_of_actor_type
     ? 'agent' // ACF roles map to 'agent' (HM-01-010)
