@@ -12,6 +12,7 @@
 import { Database } from 'bun:sqlite';
 import type { MaintenanceResult, EmbeddingProvider } from '../types.js';
 import { processSessionBatch, cleanupOrphanedEmbeddings } from '../session/index.js';
+import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/indexer.js';
 import {
   MAINTENANCE_INTERVAL,
   MAINTENANCE_BUDGET_MS,
@@ -353,6 +354,40 @@ export async function runProgrammaticMaintenance(
   } else {
     budgetExceeded = true;
     tasksSkipped.push('session_orphan_cleanup');
+  }
+
+  // ─── Task 6b: File embedding backfill (§3.22, Decision 72) ─
+  // ⚠ Lower priority than state entry and session embedding (Decision 72: pipeline priority)
+  // ⚠ Only runs when embedding provider is available
+  if (!checkBudget()) {
+    const embeddingProvider = options?.embeddingProvider ?? null;
+    if (embeddingProvider) {
+      try {
+        const fileEmbedded = await backfillFileEmbeddings(db, embeddingProvider, 16);
+        tasksRun.push(`file_embedding_backfill:${fileEmbedded}`);
+      } catch {
+        tasksRun.push('file_embedding_backfill:error');
+      }
+    } else {
+      tasksRun.push('file_embedding_backfill:skipped_no_provider');
+    }
+  } else {
+    budgetExceeded = true;
+    tasksSkipped.push('file_embedding_backfill');
+  }
+
+  // ─── Task 6c: File embedding orphan cleanup (§3.22) ───────
+  // ⚠ Detects vec_project_files rows whose rowid has no matching project_files.id
+  if (!checkBudget()) {
+    try {
+      const orphansRemoved = cleanupFileEmbeddingOrphans(db);
+      tasksRun.push(`file_embedding_orphan_cleanup:${orphansRemoved}`);
+    } catch {
+      tasksRun.push('file_embedding_orphan_cleanup:error');
+    }
+  } else {
+    budgetExceeded = true;
+    tasksSkipped.push('file_embedding_orphan_cleanup');
   }
 
   // ─── Task 7: Spacing recalculation ────────────────────────

@@ -15,8 +15,13 @@ const STOP_WORDS = new Set([
 /** FTS5 reserved operator keywords (case-insensitive, word-boundary) */
 const RESERVED_OPERATORS = /\b(AND|OR|NOT|NEAR)\b/gi;
 
-/** FTS5 control characters that crash the parser (HM-04-003) */
-const FTS5_CONTROL_CHARS = /[*"'^()\[\]]/g;
+/** FTS5 control characters that crash the parser (HM-04-003)
+ * Includes: * " ' ^ ( ) [ ] : / \ -
+ * Colon (:) prevents "no such column" from column-prefix syntax (e.g., path:src)
+ * Slash/backslash prevent parse errors from file path patterns (e.g., src/app.ts, C:\tmp)
+ * Hyphen (-) prevents FTS5 NOT operator interpretation in compound terms
+ */
+const FTS5_CONTROL_CHARS = /[*"'^()\[\]:\/\\-]/g;
 
 /**
  * Sanitize raw user text for safe FTS5 MATCH queries.
@@ -24,7 +29,8 @@ const FTS5_CONTROL_CHARS = /[*"'^()\[\]]/g;
  * Returns sanitized query string safe for MATCH expressions.
  * 
  * Implementation per HM-04-003:
- * 1. Strip FTS5 control characters: * " ' ^ ( ) [ ]
+ * 1. Strip FTS5 control characters: * " ' ^ ( ) [ ] : / \ -
+ *    (colon prevents column-prefix syntax, slash/backslash prevent path parse errors)
  * 2. Remove standalone operator keywords: AND, OR, NOT, NEAR
  * 3. Split on whitespace, remove stop words, join with OR
  */
@@ -52,7 +58,8 @@ export function sanitizeFTS5Query(raw: string): string {
  */
 export function buildFTS5MatchExpr(terms: string[]): string {
   const safe = terms
-    .map(t => t.replace(FTS5_CONTROL_CHARS, '').trim())
+    .map(t => t.replace(FTS5_CONTROL_CHARS, ' ').trim())
+    .flatMap(t => t.split(/\s+/))
     .filter(t => t.length > 0 && !STOP_WORDS.has(t.toLowerCase()));
 
   if (safe.length === 0) return '';

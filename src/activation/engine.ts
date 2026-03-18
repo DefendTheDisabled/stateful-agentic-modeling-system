@@ -46,6 +46,7 @@ import type { ScoredCandidate } from './scoring.js';
  * @param turns Recent turns for turn-scoped detection (CP-016)
  * @param embeddingProvider Embedding provider for semantic detection
  * @param configuredMode Configured activation mode (default: hybrid)
+ * @param vecAvailable Whether sqlite-vec extension is loaded (required for semantic queries)
  * @returns ActivationResult if activation fires, null otherwise
  */
 export async function checkActivation(
@@ -57,6 +58,7 @@ export async function checkActivation(
   turns?: Turn[],
   embeddingProvider?: EmbeddingProvider | null,
   configuredMode?: ActivationMode,
+  vecAvailable?: boolean,
 ): Promise<ActivationResult | null> {
   const startTime = performance.now();
 
@@ -70,6 +72,7 @@ export async function checkActivation(
   const mode = resolveActivationMode(
     configuredMode ?? DEFAULT_ACTIVATION_MODE,
     embeddingProvider != null,
+    vecAvailable ?? true,
   );
   if (mode === 'disabled') return null;
 

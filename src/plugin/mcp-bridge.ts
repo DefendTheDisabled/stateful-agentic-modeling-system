@@ -28,6 +28,7 @@ import { hybridSearch } from '../read/search.js';
 import { getState, executeSamsSQL } from '../read/tools.js';
 import { rateRetrieval } from '../read/feedback.js';
 import { getContext } from '../injection/pipeline.js';
+import { executeFileSearchAsync } from '../files/search.js';
 
 // ─── Types ───────────────────────────────────────────────────
 
@@ -46,6 +47,7 @@ export interface MCPBridgeDeps {
   embeddingProvider: EmbeddingProvider | null;
   sessionContext?: SessionContext;
   federationDb?: Database | null;
+  projectId?: string;
 }
 
 // ─── Tool Registration ──────────────────────────────────────
@@ -55,7 +57,7 @@ export interface MCPBridgeDeps {
  * Each tool validates input, calls the underlying module function, and formats output.
  */
 export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
-  const { db, readDb, embeddingProvider, sessionContext, federationDb } = deps;
+  const { db, readDb, embeddingProvider, sessionContext, federationDb, projectId } = deps;
 
   return [
     {
@@ -63,7 +65,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
       description: 'Write a new state entry to SAMS storage',
       inputSchema: { type: 'object', properties: { type: { type: 'string' }, content: { type: 'string' } }, required: ['type', 'content'] },
       handler: async (params) => {
-        return await writeEntry(db, params as unknown as WriteInput, embeddingProvider, sessionContext);
+        return await writeEntry(db, params as unknown as WriteInput, embeddingProvider, sessionContext, federationDb, projectId);
       },
     },
     {
@@ -71,7 +73,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
       description: 'Update an existing state entry (optimistic locking via version)',
       inputSchema: { type: 'object', properties: { entry_id: { type: 'string' }, version: { type: 'number' } }, required: ['entry_id', 'version'] },
       handler: async (params) => {
-        return await updateEntry(db, params as unknown as UpdateInput, embeddingProvider, sessionContext);
+        return await updateEntry(db, params as unknown as UpdateInput, embeddingProvider, sessionContext, federationDb);
       },
     },
     {
@@ -79,7 +81,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
       description: 'Supersede an existing entry with new content',
       inputSchema: { type: 'object', properties: { entry_id: { type: 'string' }, new_content: { type: 'string' }, reason: { type: 'string' } }, required: ['entry_id', 'new_content', 'reason'] },
       handler: async (params) => {
-        return await supersedeEntry(db, params as unknown as SupersedeInput, embeddingProvider, sessionContext);
+        return await supersedeEntry(db, params as unknown as SupersedeInput, embeddingProvider, sessionContext, federationDb, projectId);
       },
     },
     {
@@ -150,8 +152,19 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     },
     {
       name: 'sams_sql',
-      description: 'Execute governed SQL queries against SAMS database',
-      inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+      description: 'Execute governed SQL queries against SAMS database. Read mode uses a read-only connection; write mode uses the primary connection with table allowlist. Supports federation target for cross-project queries.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'SQL query to execute.' },
+          mode: { type: 'string', enum: ['read', 'write'], default: 'read', description: "Query mode: 'read' uses read-only connection, 'write' uses primary with table allowlist." },
+          target: { type: 'string', enum: ['project', 'federation'], default: 'project', description: "Query target: 'project' for local DB, 'federation' for cross-project." },
+          write_tables: { type: 'array', items: { type: 'string' }, description: 'Tables to allow writes to (write mode only). Must be in the governed allowlist.' },
+          params: { type: 'array', description: 'Positional bind parameters for the SQL query.' },
+          reason: { type: 'string', description: 'Audit reason for the query (recommended for write mode).' },
+        },
+        required: ['query'],
+      },
       handler: async (params) => {
         const input = params as unknown as SqlInput;
         return executeSamsSQL(db, readDb, input, sessionContext, federationDb);
@@ -163,6 +176,27 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
       inputSchema: { type: 'object', properties: { entry_id: { type: 'string' }, useful_score: { type: 'number' }, retrieval_mode: { type: 'string' } }, required: ['entry_id', 'useful_score', 'retrieval_mode'] },
       handler: async (params) => {
         return rateRetrieval(db, params as unknown as RateRetrievalInput, sessionContext);
+      },
+    },
+    {
+      name: 'file_search',
+      description: 'Search project file contents (FTS5 keyword + optional vec0 semantic). Returns matching file chunks with file path, section heading, line range, and write authority.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Search query (natural language or keywords).' },
+          file_category: { type: 'string', enum: ['project_file', 'config', 'todo_registry', 'roadmap', 'sams_export'], description: 'Filter by file category.' },
+          file_path_pattern: { type: 'string', description: 'Glob pattern to filter by file path.' },
+          max_results: { type: 'integer', default: 8, description: 'Maximum results to return.' },
+        },
+        required: ['query'],
+      },
+      handler: async (params) => {
+        const projectRow = db.query<{ value: string }, [string]>(
+          'SELECT value FROM project_meta WHERE key = ?'
+        ).get('project_id');
+        const pid = projectRow?.value ?? projectId ?? 'local';
+        return await executeFileSearchAsync(db, params as any, embeddingProvider, pid);
       },
     },
   ];

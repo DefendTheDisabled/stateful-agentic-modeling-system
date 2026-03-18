@@ -700,15 +700,18 @@ export function checkCriticalEntries(
 // ─── Activation Mode Resolution ─────────────────────────────
 
 /**
- * Resolve the effective activation mode based on configuration and embedding availability (§6.11.1).
- * Graceful degradation: hybrid/semantic → trigger when embeddings unavailable.
+ * Resolve the effective activation mode based on configuration, embedding availability,
+ * and sqlite-vec availability (§6.11.1).
+ * Graceful degradation: hybrid/semantic → trigger when embeddings OR vec0 unavailable.
+ * Both are required for semantic queries to succeed.
  */
 export function resolveActivationMode(
   configured: ActivationMode,
   embeddingAvailable: boolean,
+  vecAvailable: boolean = true,
 ): ActivationMode {
   if (configured === 'disabled') return 'disabled';
-  if ((configured === 'hybrid' || configured === 'semantic') && !embeddingAvailable) {
+  if ((configured === 'hybrid' || configured === 'semantic') && (!embeddingAvailable || !vecAvailable)) {
     return 'trigger';
   }
   return configured;

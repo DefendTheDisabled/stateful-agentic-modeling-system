@@ -106,11 +106,12 @@ export function scoreActivation(
   // Trigger component
   const triggerComponent = weights.trigger * candidate.trigger_match;
 
-  // Keyword component — 0.0 for subject-match-only candidates (§6.11.2)
-  const isSubjectOnly = candidate.match_sources.includes('subject')
-    && !candidate.match_sources.includes('keyword');
+  // Keyword component — 0.0 when candidate has no keyword match source (§6.11.2)
+  // This covers subject-only AND semantic-only candidates; prevents phantom boost
+  // from fts_rank=0.0 normalizing to 1.0 for non-FTS5 candidates.
+  const hasKeywordSource = candidate.match_sources.includes('keyword');
   const keywordNormalized = normalizeFtsRank(candidate.fts_rank);
-  const keywordComponent = isSubjectOnly ? 0.0 : weights.keyword * keywordNormalized;
+  const keywordComponent = hasKeywordSource ? weights.keyword * keywordNormalized : 0.0;
 
   // Semantic component (§6.11.2, CP-016)
   const cosineSim = candidate.cosine_similarity ?? 0.0;
@@ -140,7 +141,7 @@ export function scoreActivation(
     activation_score: activationScore,
     effective_activation: effectiveAct,
     trigger_match: candidate.trigger_match,
-    keyword_score: isSubjectOnly ? 0.0 : keywordNormalized,
+    keyword_score: hasKeywordSource ? keywordNormalized : 0.0,
     subject_bonus: subjectBonus,
     match_sources: candidate.match_sources,
   };

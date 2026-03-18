@@ -210,6 +210,7 @@ export const DEFAULT_ACTIVATION_MODE = 'hybrid' as const;
 /** Default read-type tool whitelist for stimulus extraction (§6.11.1, CP-016) */
 export const DEFAULT_ACTIVATION_READ_TOOLS = [
   'read', 'grep', 'glob', 'session_read', 'session_search', 'webfetch',
+  'sams_search', 'sams_get_state', 'file_search',
 ] as const;
 
 /** Cosine similarity threshold for semantic detection candidates (§6.11.1) */

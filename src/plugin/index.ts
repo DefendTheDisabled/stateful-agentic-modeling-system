@@ -31,7 +31,7 @@ import {
   DEFAULT_FILE_INDEX_CODE_EXTENSIONS,
 } from '../constants.js';
 import { MockEmbeddingProvider } from '../write/embedding.js';
-import { scanFilesystem } from '../files/manifest.js';
+import { scanFilesystem, deleteFromManifest } from '../files/manifest.js';
 import { FileWatcher } from '../files/watcher.js';
 import type { EmbeddingProvider, SessionContext } from '../types.js';
 import { SessionManager } from './session.js';
@@ -309,6 +309,11 @@ export function initializePlugin(options?: {
       categorySuffixes: fileCategorySuffixes,
       authorityPatterns: fileAuthorityPatterns,
     });
+
+    // Remove deleted files from manifest (stale rows from offline deletions)
+    for (const f of scanResult.deletedFiles) {
+      deleteFromManifest(db, f);
+    }
 
     // Queue dirty/new files for indexing
     for (const f of scanResult.newFiles) {

@@ -153,6 +153,8 @@ describe('scoreActivation (mode-based)', () => {
 
   test('hybrid mode with only semantic match (no FTS5)', () => {
     // Semantic-only candidate: from vec0 path, no FTS5 match
+    // Fix: keyword_contribution = 0.0 when match_sources does NOT contain 'keyword'
+    // (prevents phantom boost from fts_rank=0.0 normalizing to 1.0)
     const candidate = makeCandidate({
       fts_rank: 0.0,
       trigger_match: 0.0,
@@ -163,10 +165,10 @@ describe('scoreActivation (mode-based)', () => {
 
     const scored = scoreActivation(candidate, ctx, 'hybrid');
 
-    const expectedKeyword = 0.2 * normalizeFtsRank(0.0); // 0.2 * 1.0 = 0.2
+    const expectedKeyword = 0.0; // No keyword source → no keyword contribution
     const expectedSemantic = 0.5 * 0.75; // 0.375
-    // Note: keyword gets full normalizeFtsRank(0.0) = 1.0 since it's not subject-only
     expect(scored.activation_score).toBeCloseTo(expectedKeyword + expectedSemantic, 4);
+    expect(scored.keyword_score).toBe(0.0);
   });
 
   test('backward compatibility: default mode is trigger', () => {

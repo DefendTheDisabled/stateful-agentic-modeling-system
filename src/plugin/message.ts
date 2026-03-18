@@ -328,6 +328,7 @@ export class MessageHandler {
         turns,
         this.deps.embeddingProvider,
         this.deps.activationMode ?? DEFAULT_ACTIVATION_MODE,
+        this.deps.vecAvailable ?? false,
       );
 
       if (result?.activated && result.notification_text) {
