@@ -191,6 +191,14 @@ export async function updateEntry(
     throw new EntrySupersededError(input.entry_id, supersededBy?.entry_id ?? null);
   }
 
+  // context_consolidated entries are immutable (§4.7 SPEC protection)
+  if (entry.type === 'context_consolidated') {
+    throw new ValidationError(
+      `context_consolidated entries are immutable — cannot be updated: ${input.entry_id}`,
+      'entry_id'
+    );
+  }
+
   // Optimistic locking: version must match
   if (entry.version !== input.version) {
     throw new VersionConflictError(input.entry_id, input.version, entry.version);
@@ -453,6 +461,14 @@ export async function supersedeEntry(
     throw new EntrySupersededError(input.entry_id, supersededBy?.entry_id ?? null);
   }
 
+  // context_consolidated entries are immutable (§4.7 SPEC protection)
+  if (oldEntry.type === 'context_consolidated') {
+    throw new ValidationError(
+      `context_consolidated entries are immutable — cannot be superseded: ${input.entry_id}`,
+      'entry_id'
+    );
+  }
+
   // Inherit fields from old entry
   const section = input.section ?? oldEntry.section;
   const title = input.title ?? deriveTitle(input.new_content);
@@ -665,6 +681,15 @@ export async function mergeEntries(
       throw new ValidationError(`Entry already invalidated: ${eid}`, 'source_entry_ids');
     }
     sourceEntries.push(entry);
+  }
+
+  // context_consolidated entries are immutable (§4.7 SPEC protection)
+  const consolidatedSources = sourceEntries.filter(e => e.type === 'context_consolidated');
+  if (consolidatedSources.length > 0) {
+    throw new ValidationError(
+      `context_consolidated entries are immutable — cannot be merged: ${consolidatedSources.map(e => e.entry_id).join(', ')}`,
+      'source_entry_ids'
+    );
   }
 
   // ─── Protection checks ────────────────────────────────────────

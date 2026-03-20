@@ -404,6 +404,7 @@ function deriveInjectionPriority(type: string, section: string): string {
   if (type === 'constraint') return 'ALWAYS_LOADED';
   if (type === 'working_model' && section === 'summary') return 'ALWAYS_LOADED';
   if (type === 'project_state' && section === 'active_context') return 'ALWAYS_LOADED';
+  if (type === 'context_consolidated') return 'ARCHIVE';
   return 'SEARCH_AVAILABLE';
 }
 

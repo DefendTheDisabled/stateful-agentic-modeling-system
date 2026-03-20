@@ -24,6 +24,7 @@ import {
   DEFAULT_FILE_AUTHORITY_PATTERNS,
   DEFAULT_FILE_INDEX_CODE_EXTENSIONS,
   ACTIVATION_NOTIFICATION_TOKEN_BUDGET,
+  SESSION_SEARCH_MAX_RESULTS,
 } from '../constants.js';
 
 // ─── SamsConfig Interface ────────────────────────────────────
@@ -62,6 +63,8 @@ export interface SamsConfig {
   sams_search_max_results: number;
   /** Max results for file_search (default: 8) */
   file_search_max_results: number;
+  /** Max results for session_search (default: 20) */
+  session_search_max_results: number;
 }
 
 // ─── Defaults ────────────────────────────────────────────────
@@ -83,6 +86,7 @@ const CONFIG_DEFAULTS: SamsConfig = {
   state_update_agents: ['state-manager'],
   sams_search_max_results: 10,
   file_search_max_results: 8,
+  session_search_max_results: SESSION_SEARCH_MAX_RESULTS,
 };
 
 // ─── JSON Reading ────────────────────────────────────────────
@@ -191,6 +195,7 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     state_update_agents: mergeStringArray(config.state_update_agents, overrides.state_update_agents),
     sams_search_max_results: mergeNumber(config.sams_search_max_results, overrides.sams_search_max_results, 1, 100),
     file_search_max_results: mergeNumber(config.file_search_max_results, overrides.file_search_max_results, 1, 100),
+    session_search_max_results: mergeNumber(config.session_search_max_results, overrides.session_search_max_results, 1, 100),
   };
 }
 
@@ -239,6 +244,7 @@ export function seedConfigToProjectMeta(db: Database, config: SamsConfig): void 
     ['activation_notification_budget', String(config.activation_notification_budget)],
     ['sams_search_max_results', String(config.sams_search_max_results)],
     ['file_search_max_results', String(config.file_search_max_results)],
+    ['session_search_max_results', String(config.session_search_max_results)],
     ['sams_excluded_agents', JSON.stringify(config.sams_excluded_agents)],
     ['state_update_agents', JSON.stringify(config.state_update_agents)],
     ['file_include_patterns', JSON.stringify(config.file_include_patterns)],

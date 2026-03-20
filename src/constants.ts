@@ -401,6 +401,11 @@ export const SESSION_EMBED_CHUNK_OVERLAP = 50;
  *  state entries (short, structured). */
 export const SESSION_SEARCH_RRF_K = 60;
 
+/** Default max results for session_search tool (§5.8, Appendix B).
+ *  Overridable per-call via limit parameter.
+ *  Configurable via sams.json key session_search_max_results. */
+export const SESSION_SEARCH_MAX_RESULTS = 20;
+
 /** Maximum characters for content_preview field (§5.8) */
 export const SESSION_CONTENT_PREVIEW_LENGTH = 200;
 
