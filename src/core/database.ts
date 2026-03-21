@@ -25,7 +25,7 @@ import {
  * Set PRAGMAs that apply to EVERY connection open (§3.1, Appendix A).
  * page_size is NOT included — it's set separately before first schema creation.
  */
-function applyConnectionPragmas(db: Database): void {
+export function applyConnectionPragmas(db: Database): void {
   db.exec('PRAGMA journal_mode = WAL');
   db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT}`);
   db.exec('PRAGMA synchronous = NORMAL');

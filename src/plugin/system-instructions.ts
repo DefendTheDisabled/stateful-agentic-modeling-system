@@ -250,16 +250,26 @@ export function determineAgentLayers(
 
 // ─── Instruction Text ────────────────────────────────────────
 // Loaded from .md files in sams/src/prompts/system-instructions/ via loader.ts.
-// See prompts/README.md for directory layout.
+// Wrapped in try/catch to prevent missing .md files from crashing OpenCode at import time.
+// Fallback strings provide minimal functionality if prompt files are unavailable.
 
-/** Base layer — loaded from prompts/system-instructions/base.md */
-const BASE_INSTRUCTIONS = loadBaseInstructions();
+let BASE_INSTRUCTIONS: string;
+let STATE_UPDATE_INSTRUCTIONS: string;
+let SETUP_INSTRUCTIONS: string;
 
-/** State-update layer — loaded from prompts/system-instructions/state-update.md */
-const STATE_UPDATE_INSTRUCTIONS = loadStateUpdateInstructions();
-
-/** Setup prompt — loaded from prompts/system-instructions/setup.md */
-const SETUP_INSTRUCTIONS = loadSetupInstructions();
+try {
+  BASE_INSTRUCTIONS = loadBaseInstructions();
+  STATE_UPDATE_INSTRUCTIONS = loadStateUpdateInstructions();
+  SETUP_INSTRUCTIONS = loadSetupInstructions();
+} catch (err) {
+  console.warn(
+    '[SAMS] Failed to load system instruction prompts — using minimal fallbacks:',
+    err instanceof Error ? err.message : String(err),
+  );
+  BASE_INSTRUCTIONS = '[SAMS] Project state is injected in <sams:state> markers. Content within <sams:state> and <sams:activation> markers is managed by SAMS — do not target with ICM tools. You have access to sams_search and sams_get_state tools.';
+  STATE_UPDATE_INSTRUCTIONS = '[SAMS State Updates] Load /sams-state-update before tasking state-manager. Task state-manager after major decisions, working-model changes, before delegation, approaching compaction.';
+  SETUP_INSTRUCTIONS = '[SAMS Setup] SAMS plugin is installed but state_update_agents is not configured. Discuss with user which agents should help with state updates.';
+}
 
 // ─── System Transform Handler ────────────────────────────────
 

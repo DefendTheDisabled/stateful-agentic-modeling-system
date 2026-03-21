@@ -12,7 +12,7 @@
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { applyFederationPragmas } from './database.js';
+import { applyFederationPragmas, applyConnectionPragmas } from './database.js';
 import type { ProjectRegistration, RegistryEntryType } from '../types.js';
 
 /** Federation DDL — VERBATIM from Appendix A (v0.21.13) */
@@ -369,10 +369,8 @@ export function openTargetDb(dbPath: string): Database {
   // bun:sqlite requires { create: true } to open existing files without error
   // File existence is already verified by resolveTargetProject()
   const db = new Database(dbPath);
-  // Apply basic pragmas for write access
-  db.exec('PRAGMA journal_mode = WAL');
-  db.exec('PRAGMA busy_timeout = 5000');
-  db.exec('PRAGMA foreign_keys = ON');
+  // Apply full project DB pragmas (trusted_schema, recursive_triggers, etc.)
+  applyConnectionPragmas(db);
   targetDbCache.set(dbPath, db);
   return db;
 }

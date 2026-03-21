@@ -168,6 +168,10 @@ export function initializePlugin(options?: {
   const projectPath = options?.projectPath ?? process.cwd();
   const dtdRoot = discoverDTDRoot(projectPath);
 
+  // ─── Configuration Resolution (§2.4) — BEFORE database init ─
+  // Hoisted so hook_enabled: false prevents database creation entirely.
+  const resolvedConfig = resolveConfig(projectPath);
+
   // ─── Database paths ────────────────────────────
   const stateDir = join(projectPath, '.state');
   if (!existsSync(stateDir)) {
@@ -270,9 +274,6 @@ export function initializePlugin(options?: {
 
   // ─── Session Manager ───────────────────────────
   const sessionManager = new SessionManager();
-
-  // ─── Configuration Resolution (§2.4) ───────────
-  const resolvedConfig = resolveConfig(projectPath);
 
   // ─── Template File Installation (§2.7, installation.md) ───
   // Install/update SAMS template files (agents, skills, plugin) to OpenCode config dir.
@@ -579,6 +580,7 @@ export async function samsPlugin(input: {
     },
 
     event: async (input: { event: any }) => {
+      if (!state.resolvedConfig.hook_enabled) return;
       const event = input?.event;
       if (event?.type === 'session.created' && event?.session_id && state.db) {
         state.sessionManager.getOrCreateSession(state.db, event.session_id, state.projectPath);
@@ -586,6 +588,7 @@ export async function samsPlugin(input: {
     },
 
     'tool.execute.after': async (input: any, output: any) => {
+      if (!state.resolvedConfig.hook_enabled) return;
       if (input?.sessionID && output?.metadata?.subagent_type) {
         state.sessionManager.updateAgentName(
           input.sessionID, output.metadata.subagent_type, state.db ?? undefined,

@@ -715,7 +715,7 @@ export function verifySchema(db: Database): SchemaStatus {
     indexes_present: indexNames,
     is_complete: tables_missing.length === 0 &&
       fts_tables_present.length === EXPECTED_FTS_TABLES.length &&
-      triggers_present.length >= EXPECTED_TRIGGERS.length - 2 && // vec triggers may be missing
+      triggers_present.length >= EXPECTED_TRIGGERS.length && // all triggers are core (non-vec)
       views_present.length === EXPECTED_VIEWS.length,
   };
 }
