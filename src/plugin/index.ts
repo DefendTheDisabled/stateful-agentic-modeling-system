@@ -10,6 +10,7 @@
  * ⚠ Plugin hooks are experimental and may change (HM-08-001)
  */
 
+import type { PluginInput, Hooks } from '@opencode-ai/plugin';
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
@@ -314,56 +315,64 @@ export function initializePlugin(options?: {
   const systemInstructionHandler = new SystemInstructionHandler(db);
   const stateUpdateAgentsConfig = systemInstructionHandler.getConfig();
 
-  // ─── File Indexing Pipeline Init (§3.22, CP-018, Fix-3) ───
-  // File config resolved from sams.json (§2.4)
-  const fileIncludePatterns = resolvedConfig.file_include_patterns;
-  const fileExcludePatterns = resolvedConfig.file_exclude_patterns;
-  const fileCategorySuffixes = resolvedConfig.file_category_suffixes;
-  const fileAuthorityPatterns = resolvedConfig.file_authority_patterns;
-  const fileCodeExtensions = resolvedConfig.file_index_code_extensions;
-
+  // ─── File Indexing Pipeline Init (§3.22, CP-018, Fix-3, CP-022.13) ───
+  // CP-022.13: Defer file scan + watcher to avoid blocking OpenCode startup.
+  // File indexing is supplementary — injection works without it.
+  // The fileWatcher field is set asynchronously after the deferred init completes.
   let fileWatcher: FileWatcher | null = null;
-  try {
-    // Run initial filesystem scan to populate manifest
-    const scanResult = scanFilesystem(
-      db, projectPath, fileIncludePatterns, fileExcludePatterns, fileCodeExtensions,
-    );
 
-    // Create and start file watcher
-    fileWatcher = new FileWatcher({
-      db,
-      projectPath,
-      excludePatterns: fileExcludePatterns,
-      includePatterns: fileIncludePatterns,
-      codeExtensions: fileCodeExtensions,
-      embeddingProvider,
-      categorySuffixes: fileCategorySuffixes,
-      authorityPatterns: fileAuthorityPatterns,
-    });
+  setTimeout(() => {
+    try {
+      // File config resolved from sams.json (§2.4)
+      const fileIncludePatterns = resolvedConfig.file_include_patterns;
+      const fileExcludePatterns = resolvedConfig.file_exclude_patterns;
+      const fileCategorySuffixes = resolvedConfig.file_category_suffixes;
+      const fileAuthorityPatterns = resolvedConfig.file_authority_patterns;
+      const fileCodeExtensions = resolvedConfig.file_index_code_extensions;
 
-    // Remove deleted files from manifest (stale rows from offline deletions)
-    for (const f of scanResult.deletedFiles) {
-      deleteFromManifest(db, f);
+      // Run initial filesystem scan to populate manifest
+      const scanResult = scanFilesystem(
+        db, projectPath, fileIncludePatterns, fileExcludePatterns, fileCodeExtensions,
+      );
+
+      // Create and start file watcher
+      const watcher = new FileWatcher({
+        db,
+        projectPath,
+        excludePatterns: fileExcludePatterns,
+        includePatterns: fileIncludePatterns,
+        codeExtensions: fileCodeExtensions,
+        embeddingProvider,
+        categorySuffixes: fileCategorySuffixes,
+        authorityPatterns: fileAuthorityPatterns,
+      });
+
+      // Remove deleted files from manifest (stale rows from offline deletions)
+      for (const f of scanResult.deletedFiles) {
+        deleteFromManifest(db, f);
+      }
+
+      // Queue dirty/new files for indexing
+      for (const f of scanResult.newFiles) {
+        watcher.queueFile(f);
+      }
+      for (const f of scanResult.changedFiles) {
+        watcher.queueFile(f);
+      }
+
+      // Start watching for future changes
+      watcher.start();
+
+      // Set on state asynchronously (mutable reference — CP-022.13)
+      state.fileWatcher = watcher;
+    } catch (err) {
+      console.warn(
+        '[SAMS] File indexing init failed (non-fatal):',
+        err instanceof Error ? err.message : String(err),
+      );
+      // File indexing is supplementary — continue without it
     }
-
-    // Queue dirty/new files for indexing
-    for (const f of scanResult.newFiles) {
-      fileWatcher.queueFile(f);
-    }
-    for (const f of scanResult.changedFiles) {
-      fileWatcher.queueFile(f);
-    }
-
-    // Start watching for future changes
-    fileWatcher.start();
-  } catch (err) {
-    console.warn(
-      '[SAMS] File indexing pipeline init failed (non-fatal):',
-      err instanceof Error ? err.message : String(err),
-    );
-    // File indexing is supplementary — continue without it
-    fileWatcher = null;
-  }
+  }, 0);
 
   // ─── Assemble state ────────────────────────────
   const state: SAMSPluginState = {
@@ -554,20 +563,26 @@ function registerHooks(
  * enforced via system instructions, not per-agent tool filtering.
  * sams_get_context is MCP Bridge only — not registered here.
  */
-export async function samsPlugin(input: {
-  client: unknown;
-  project: unknown;
-  directory: string;
-  worktree: string;
-  serverUrl: URL;
-  $: unknown;
-}): Promise<Record<string, unknown>> {
+export async function samsPlugin(input: PluginInput): Promise<Hooks> {
   const state = initializePlugin({
     projectPath: input.directory ?? process.cwd(),
   });
 
   // Store client in plugin state (CP-022.08)
   state.client = input.client;
+
+  // CP-022.12: Register shutdown handlers (OpenCode has no shutdown hook).
+  // Use 'beforeExit' for normal exit (allows async), plus SIGINT/SIGTERM for manual termination.
+  // Closes DB connections, stops file watcher, runs WAL checkpoint.
+  process.on('beforeExit', () => {
+    shutdownPlugin(state);
+  });
+  const cleanup = () => {
+    shutdownPlugin(state);
+    process.exit(0);
+  };
+  process.on('SIGINT', cleanup);
+  process.on('SIGTERM', cleanup);
 
   // Create OpenCode tool definitions
   const tools = createOpenCodeTools({
@@ -607,7 +622,9 @@ export async function samsPlugin(input: {
 
     'experimental.chat.messages.transform': async (input: any, output: TransformOutput) => {
       if (state.messageHandler) {
-        return await state.messageHandler.handleTransform(input, output);
+        // CP-022.02/CP-022.15: handleTransform mutates output in-place.
+        // Return value discarded by OpenCode (void hook) — do not return.
+        await state.messageHandler.handleTransform(input, output);
       }
     },
 

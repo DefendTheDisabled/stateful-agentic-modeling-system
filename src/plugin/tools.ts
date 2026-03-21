@@ -18,6 +18,7 @@
  * ⚠ Zod schemas must match the inputSchema shapes from mcp-bridge.ts
  */
 
+import type { ToolDefinition, ToolContext } from '@opencode-ai/plugin';
 import { z } from 'zod';
 import { Database } from 'bun:sqlite';
 import type {
@@ -72,28 +73,8 @@ export interface ToolRegistrationDeps {
   sessionDb: Database | null;
 }
 
-/**
- * Minimal ToolContext shape matching OpenCode's ToolContext.
- * Imported types would be ideal but @opencode-ai/plugin may not be available
- * as a direct dependency — use structural typing instead.
- */
-interface ToolContext {
-  sessionID: string;
-  messageID: string;
-  agent: string;
-  directory: string;
-  worktree: string;
-  abort: AbortSignal;
-  metadata(input: { title?: string; metadata?: Record<string, unknown> }): void;
-  ask(input: { permission: string; patterns: string[]; always: string[]; metadata: Record<string, unknown> }): Promise<void>;
-}
-
-/** OpenCode ToolDefinition shape — structurally typed to avoid hard dependency */
-interface OpenCodeToolDefinition {
-  description: string;
-  args: Record<string, z.ZodTypeAny>;
-  execute: (args: Record<string, unknown>, context: ToolContext) => Promise<string>;
-}
+// CP-022.15: ToolContext and ToolDefinition imported from @opencode-ai/plugin
+// Compile-time API drift detection — no local copies needed.
 
 // ─── Session Context Resolution ─────────────────────────────
 
@@ -212,8 +193,8 @@ function isBusinessError(e: unknown): boolean {
  *
  * All 13 tools registered (except sams_get_context which is MCP Bridge only).
  */
-export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, OpenCodeToolDefinition> {
-  const tools: Record<string, OpenCodeToolDefinition> = {};
+export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, ToolDefinition> {
+  const tools: Record<string, ToolDefinition> = {};
 
   // ─── Write Tools (state-manager only via system instructions) ─
 

@@ -243,10 +243,17 @@ export function resolveConfig(projectPath: string): SamsConfig {
     || (process.platform === 'win32'
       ? (process.env.APPDATA ?? join(process.env.HOME ?? '', 'AppData', 'Roaming'))
       : join(process.env.HOME ?? '', '.config'));
-  const globalPath = join(xdgConfigHome, 'opencode', 'sams.json');
+  const globalConfigDir = join(xdgConfigHome, 'opencode');
+  const globalPath = join(globalConfigDir, 'sams.json');
   let globalOverrides = readJsonFile(globalPath);
-  if (!globalOverrides) {
-    // Auto-create default sams.json (CP-022.01, SPEC §2.7 step 1c)
+
+  // CP-022.14: Use OPENCODE_CONFIG_DIR when available for auto-creation target
+  const opencodeConfigDir = process.env.OPENCODE_CONFIG_DIR;
+  const autoCreateDir = opencodeConfigDir ?? globalConfigDir;
+  const autoCreatePath = join(autoCreateDir, 'sams.json');
+
+  if (!globalOverrides && !opencodeConfigDir) {
+    // No global config and no custom dir — auto-create at XDG location (CP-022.01)
     createDefaultSamsConfig(globalPath);
     globalOverrides = readJsonFile(globalPath);
   }
@@ -254,7 +261,21 @@ export function resolveConfig(projectPath: string): SamsConfig {
     config = applyOverrides(config, globalOverrides);
   }
 
-  // 2. Project config: {projectPath}/sams.json
+  // 2. CP-022.14: OPENCODE_CONFIG_DIR/sams.json (overrides global, below project)
+  if (opencodeConfigDir) {
+    const customPath = join(opencodeConfigDir, 'sams.json');
+    let customOverrides = readJsonFile(customPath);
+    if (!customOverrides) {
+      // Auto-create default sams.json in custom config dir (CP-022.01 + CP-022.14)
+      createDefaultSamsConfig(customPath);
+      customOverrides = readJsonFile(customPath);
+    }
+    if (customOverrides) {
+      config = applyOverrides(config, customOverrides);
+    }
+  }
+
+  // 3. Project config: {projectPath}/sams.json (highest priority)
   const projectJsonPath = join(projectPath, 'sams.json');
   const projectOverrides = readJsonFile(projectJsonPath);
   if (projectOverrides) {
