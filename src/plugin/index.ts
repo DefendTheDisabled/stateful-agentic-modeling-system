@@ -39,6 +39,7 @@ import { MessageHandler } from './message.js';
 import type { TransformOutput } from './message.js';
 import {
   SystemInstructionHandler,
+  getAgentNameForSession,
 } from './system-instructions.js';
 import type { StateUpdateAgentsConfig } from './system-instructions.js';
 import { resolveConfig, seedConfigToProjectMeta } from './config.js';
@@ -449,10 +450,10 @@ function registerHooks(
     hooks['experimental.chat.system.transform'](
       (input: any, output: any) => {
         if (state.resolvedConfig.hook_enabled && state.systemInstructionHandler && output?.system != null) {
-          const agentName: string =
-            input?.agentName ?? input?.agent_name ?? input?.metadata?.agentName ?? 'primary';
-          let sessionIsSubagent: boolean | undefined;
+          // CP-022.04: Resolve agent name from session tree, not input fields
           const sessionID: string | undefined = input?.sessionID;
+          const agentName = getAgentNameForSession(sessionID ?? '', state.sessionManager);
+          let sessionIsSubagent: boolean | undefined;
           if (sessionID) {
             const node = state.sessionManager.getSessionTree().get(sessionID);
             if (node) { sessionIsSubagent = node.parentSessionId != null; }
@@ -504,8 +505,9 @@ function registerHooks(
     hooks['tool.execute.after'](
       (input: any, output: any) => {
         // CP-022.09: subagent_type is in input.args, not output.metadata
+        // Only update for non-Task tools (Task's subagent_type refers to child, not current session)
         const subagentType = input?.args?.subagent_type;
-        if (input?.sessionID && subagentType) {
+        if (input?.sessionID && subagentType && input?.tool !== 'task') {
           state.sessionManager.updateAgentName(
             input.sessionID, subagentType, state.db ?? undefined,
           );
@@ -583,10 +585,11 @@ export async function samsPlugin(input: {
 
     'experimental.chat.system.transform': async (input: any, output: any) => {
       if (state.resolvedConfig.hook_enabled && state.systemInstructionHandler && output?.system != null) {
-        const agentName: string =
-          input?.agentName ?? input?.agent_name ?? input?.metadata?.agentName ?? 'primary';
-        let sessionIsSubagent: boolean | undefined;
+        // CP-022.04: input only has { sessionID?, model } — no agent name field.
+        // Resolve agent name from session tree (populated by messages.transform/tool.execute.after).
         const sessionID: string | undefined = input?.sessionID;
+        const agentName = getAgentNameForSession(sessionID ?? '', state.sessionManager);
+        let sessionIsSubagent: boolean | undefined;
         if (sessionID) {
           const node = state.sessionManager.getSessionTree().get(sessionID);
           if (node) { sessionIsSubagent = node.parentSessionId != null; }
@@ -628,8 +631,10 @@ export async function samsPlugin(input: {
     'tool.execute.after': async (input: any, output: any) => {
       if (!state.resolvedConfig.hook_enabled) return;
       // CP-022.09: subagent_type is in input.args (task arguments), not output.metadata
+      // Only update agent name for non-Task tools. For Task tool, subagent_type refers to
+      // the CHILD agent — updating the parent session's name would be incorrect.
       const subagentType = input?.args?.subagent_type;
-      if (input?.sessionID && subagentType) {
+      if (input?.sessionID && subagentType && input?.tool !== 'task') {
         state.sessionManager.updateAgentName(
           input.sessionID, subagentType, state.db ?? undefined,
         );
