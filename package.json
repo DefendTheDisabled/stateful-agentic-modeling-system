@@ -5,6 +5,7 @@
   "type": "module",
   "main": "src/index.ts",
   "scripts": {
+    "pretest": "bun run tests/cleanup-temp.ts",
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit",
     "build": "bun build src/index.ts --outdir dist --target bun",
