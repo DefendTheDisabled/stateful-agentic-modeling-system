@@ -26,6 +26,7 @@ import {
 } from '../constants.js';
 import { stripSAMSMarkers } from '../activation/stimulus.js';
 import { getContext } from '../injection/pipeline.js';
+import { formatInjection } from '../injection/formatting.js';
 import { checkActivation, resetInjectionLogForCompaction } from '../activation/engine.js';
 import { shouldRunMaintenance, runProgrammaticMaintenance } from '../lifecycle/maintenance.js';
 import { SessionManager } from './session.js';
@@ -68,6 +69,8 @@ export interface MessageHandlerDeps {
   embeddingProvider: EmbeddingProvider | null;
   sessionManager: SessionManager;
   projectPath: string;
+  /** Federation database for cross-project notifications (§6.5 Step 3) */
+  federationDb?: Database | null;
   /** Read-only connection to OpenCode session DB (for session indexing maintenance) */
   sessionDb?: Database | null;
   /** Whether sqlite-vec extension is available */
@@ -226,6 +229,7 @@ export class MessageHandler {
         },
         this.deps.embeddingProvider ?? undefined,
         context,
+        this.deps.federationDb,
       );
 
       // 3. Mark session_injected
@@ -275,6 +279,7 @@ export class MessageHandler {
         },
         this.deps.embeddingProvider ?? undefined,
         context,
+        this.deps.federationDb,
       );
 
       // Step 3: Prepend re-injection
@@ -557,6 +562,10 @@ export class MessageHandler {
   /**
    * Format injection payload as markdown with <sams:state> wrapping (Contract C).
    * Per HM-04-001: Only Contract C does XML wrapping.
+   *
+   * Uses the formal formatter (formatting.ts:formatInjection) for spec-compliant
+   * type grouping, confidence display, and entry truncation. Then wraps in
+   * <sams:state> markers with project/session metadata attributes.
    */
   private formatInjectionPayload(result: GetContextOutput): string | null {
     const entries = [
@@ -568,47 +577,12 @@ export class MessageHandler {
       return null;
     }
 
-    const parts: string[] = [];
-    parts.push(`<sams:state project="${result.metadata.project_name}" session="${result.metadata.session_boundary ?? 'new'}" entries="${entries.length}">`);
+    // Use the formal formatter for spec-compliant markdown rendering
+    const markdownBody = formatInjection(result);
 
-    // Delta summary if available
-    if (result.delta_summary) {
-      parts.push(`## Changes Since Last Session`);
-      parts.push(`New: ${result.delta_summary.new_entries}, Updated: ${result.delta_summary.updated_entries}, Superseded: ${result.delta_summary.superseded_entries}`);
-      for (const d of result.delta_summary.details.slice(0, 5)) {
-        parts.push(`- ${d.change_type}: ${d.title ?? d.entry_id} (${d.type})`);
-      }
-    }
-
-    // Entries
-    for (const entry of entries) {
-      parts.push('');
-      parts.push(`### ${entry.title ?? entry.entry_id} [${entry.type}]`);
-      if (entry.section) parts.push(`Section: ${entry.section}`);
-      parts.push(entry.content);
-    }
-
-    // Available state index
-    if (result.available_state_index && result.available_state_index.length > 0) {
-      parts.push('');
-      parts.push('## Available State (not loaded)');
-      for (const item of result.available_state_index.slice(0, 10)) {
-        parts.push(`- ${item.title ?? item.entry_id}: ${item.preview} (~${item.estimated_tokens ?? '?'} tokens)`);
-      }
-    }
-
-    // Notifications
-    if (result.notifications && result.notifications.length > 0) {
-      parts.push('');
-      parts.push('## Cross-Project Notifications');
-      for (const n of result.notifications) {
-        parts.push(`- [${n.type}] from ${n.from_project}: ${n.content}`);
-      }
-    }
-
-    parts.push('</sams:state>');
-
-    return parts.join('\n');
+    // Wrap in <sams:state> markers with metadata attributes
+    const openTag = `<sams:state project="${result.metadata.project_name}" session="${result.metadata.session_boundary ?? 'new'}" entries="${entries.length}">`;
+    return `${openTag}\n${markdownBody}\n</sams:state>`;
   }
 
   /**

@@ -666,6 +666,13 @@ function vec0Search(
 /**
  * Importance score ranking via the search-path CTE (§5.2 step 3a, §6.2).
  * importance_score = raw_base_score × phase_boost (NO confidence/status/gate)
+ *
+ * Applies the same metadata filters as fts5Search() so that filtered searches
+ * (e.g. type='todo') get proper RRF contribution from the importance path.
+ * The CTE itself is not modified — filters are applied in the wrapper SELECT.
+ *
+ * Note: actor_type/actor_id are not projected by the CTE; those filters are
+ * handled downstream by passesFilters() in the main RRF fusion loop.
  */
 function importanceScoreSearch(
   db: Database,
@@ -694,15 +701,81 @@ function importanceScoreSearch(
 
     const cteSql = buildSearchCTE(cteParams);
 
-    // The CTE does NOT apply filters — we wrap it to apply them
-    // The buildSearchCTE removes the injection_priority filter
-    // FIX-V1: Use named parameter for LIMIT to match CTE's $current_session_index/$current_phase
-    const sql = `${cteSql} LIMIT $limit`;
+    // ── Build metadata filter conditions over the CTE output columns ──────────
+    // Uses the same filter fields as fts5Search(), named with $imp_ prefix to
+    // avoid colliding with the CTE's $current_session_index / $current_phase.
+    const filterConditions: string[] = [];
+    const allParams: Record<string, any> = {
+      $current_session_index: currentSessionIndex,
+      $current_phase: currentPhase,
+      $imp_limit: limit,
+    };
 
-    const rows = db.query<ImportanceRow, Record<string, any>>(
-      sql
-    ).all({ $current_session_index: currentSessionIndex, $current_phase: currentPhase, $limit: limit });
+    // invalid_at is already excluded inside stability_base; skip include_archived here.
 
+    if (input.type) {
+      filterConditions.push('imp.type = $imp_type');
+      allParams['$imp_type'] = input.type;
+    }
+
+    if (input.section) {
+      filterConditions.push("(imp.section = $imp_section OR imp.section LIKE $imp_section || '/%')");
+      allParams['$imp_section'] = input.section;
+    }
+
+    if (input.since) {
+      filterConditions.push('imp.modified_at >= $imp_since');
+      allParams['$imp_since'] = input.since;
+    }
+
+    if (input.epistemic_status && input.epistemic_status.length > 0) {
+      // Named params can't be used in IN() with an array — expand as OR clauses
+      const esClauses = input.epistemic_status
+        .map((_, i) => `imp.epistemic_status = $imp_es_${i}`)
+        .join(' OR ');
+      filterConditions.push(`(${esClauses})`);
+      input.epistemic_status.forEach((s, i) => { allParams[`$imp_es_${i}`] = s; });
+    }
+
+    if (input.subject_type) {
+      filterConditions.push('imp.subject_type = $imp_subject_type');
+      allParams['$imp_subject_type'] = input.subject_type;
+    }
+
+    if (input.subject_id) {
+      filterConditions.push('imp.subject_id = $imp_subject_id');
+      allParams['$imp_subject_id'] = input.subject_id;
+    }
+
+    if (input.confidence_min !== undefined && input.confidence_min !== null) {
+      filterConditions.push('imp.confidence >= $imp_conf_min');
+      allParams['$imp_conf_min'] = input.confidence_min;
+    }
+
+    if (input.tags && input.tags.length > 0) {
+      const tagClauses = input.tags.map((_, i) => `$imp_tag_${i}`).join(', ');
+      filterConditions.push(
+        `(SELECT COUNT(*) FROM json_each(imp.tags) WHERE json_each.value IN (${tagClauses})) = $imp_tag_count`
+      );
+      input.tags.forEach((t, i) => { allParams[`$imp_tag_${i}`] = t; });
+      allParams['$imp_tag_count'] = input.tags.length;
+    }
+
+    const whereClause = filterConditions.length > 0
+      ? `WHERE ${filterConditions.join(' AND ')}`
+      : '';
+
+    // Wrap the CTE in a subquery and apply filters.
+    // SQLite 3.35+ (Bun ships 3.46+) supports CTEs inside subqueries.
+    // Named parameters are statement-wide, so $current_session_index etc. bind correctly.
+    const sql = `
+      SELECT * FROM (${cteSql}) AS imp
+      ${whereClause}
+      ORDER BY imp.importance_score DESC, imp.modified_at DESC, imp.entry_id ASC
+      LIMIT $imp_limit
+    `;
+
+    const rows = db.query<ImportanceRow, Record<string, any>>(sql).all(allParams);
     return rows;
   } catch (err) {
     console.warn(`[SAMS] Importance score search error: ${err instanceof Error ? err.message : String(err)}`);

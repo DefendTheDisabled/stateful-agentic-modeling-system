@@ -34,26 +34,42 @@ afterEach(() => {
 });
 
 describe('resolveSessionBoundary', () => {
-  test('returns last_activity_at for active session', () => {
+  test('returns null when current session is the only session', () => {
+    // New behavior: resolveSessionBoundary excludes the current session.
+    // When 'ses_test' is the only session, there are no previous sessions → null.
+    const boundary = resolveSessionBoundary(db, 'ses_test');
+    expect(boundary).toBeNull();
+  });
+
+  test('returns previous session last_activity_at when a prior session exists', () => {
+    // Add a previous session so a boundary can be resolved
+    db.exec(`
+      INSERT INTO sessions (id, started_at, last_activity_at, primary_agent, session_index)
+      VALUES ('ses_prev', datetime('now', '-3 hour'), datetime('now', '-2 hour'), 'Principal-Opus', 24)
+    `);
     const boundary = resolveSessionBoundary(db, 'ses_test');
     expect(boundary).not.toBeNull();
   });
 
-  test('returns ended_at when session is closed', () => {
-    db.exec(`UPDATE sessions SET ended_at = datetime('now') WHERE id = 'ses_test'`);
+  test('returns previous closed session ended_at over active session', () => {
+    // Add a previous CLOSED session — its ended_at should be preferred
+    db.exec(`
+      INSERT INTO sessions (id, started_at, last_activity_at, ended_at, primary_agent, session_index)
+      VALUES ('ses_prev', datetime('now', '-3 hour'), datetime('now', '-2 hour'), datetime('now', '-2 hour'), 'Principal-Opus', 24)
+    `);
     const boundary = resolveSessionBoundary(db, 'ses_test');
     expect(boundary).not.toBeNull();
   });
 
   test('returns null for non-existent session', () => {
     const boundary = resolveSessionBoundary(db, 'ses_nonexistent');
-    // Falls back to global MAX which should return the test session's activity
+    // ses_test still exists as a "previous" session relative to ses_nonexistent
     expect(boundary).not.toBeNull();
   });
 
   test('falls back to global MAX when no session record', () => {
     const boundary = resolveSessionBoundary(db, 'ses_totally_missing');
-    // Should get the test session's last_activity_at
+    // Should get ses_test's last_activity_at (the only other session)
     expect(boundary).not.toBeNull();
   });
 });
@@ -204,13 +220,20 @@ describe('getContext — available state index', () => {
 
 describe('getContext — delta summary', () => {
   test('computes delta when session boundary exists', async () => {
+    // Add a previous session so resolveSessionBoundary returns a non-null boundary.
+    // (resolveSessionBoundary excludes the current session; with only ses_test it returns null.)
+    db.exec(`
+      INSERT INTO sessions (id, started_at, last_activity_at, primary_agent, session_index)
+      VALUES ('ses_prev', datetime('now', '-3 hour'), datetime('now', '-2 hour'), 'Principal-Opus', 24)
+    `);
+
     const result = await getContext(db, {
       session_id: 'ses_test',
       max_tokens: 25000,
     });
 
-    // Delta should be computed (session exists)
-    // Whether it has entries depends on what was created since the boundary
+    // Delta should be computed now that a boundary exists
+    // (whether it has entries depends on what was created since the boundary)
     expect(result.delta_summary).not.toBeNull();
   });
 

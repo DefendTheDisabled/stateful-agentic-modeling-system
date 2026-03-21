@@ -122,6 +122,7 @@ export async function getContext(
   params: GetContextInput,
   embeddingProvider?: EmbeddingProvider,
   sessionContext?: SessionContext,
+  federationDb?: Database | null,
 ): Promise<GetContextOutput> {
   const maxTokens = params.max_tokens ?? DEFAULT_MAX_INJECTION_TOKENS;
 
@@ -137,8 +138,42 @@ export async function getContext(
     : null;
 
   // ─── Step 3: CHECK NOTIFICATIONS ──────────────────────────
-  // Federation notifications — skipped if no federation db connection
+  // Query unread cross-project notifications from federation.db (§6.5 Step 3).
+  // If federation.db is unavailable: skip notifications silently.
   const notifications: CrossProjectNotification[] = [];
+  if (federationDb) {
+    try {
+      const rows = federationDb.query<NotificationRow, [string]>(
+        `SELECT from_project_id, notification_type, content, created_at
+         FROM cross_project_notifications
+         WHERE to_project_id = ? AND read = 0
+         ORDER BY created_at ASC`,
+      ).all(projectId);
+
+      for (const row of rows) {
+        notifications.push({
+          from_project: row.from_project_id,
+          type: row.notification_type as 'info' | 'action_required' | 'fyi',
+          content: row.content,
+          created_at: row.created_at,
+        });
+      }
+
+      // Mark notifications as read
+      if (rows.length > 0) {
+        federationDb.query(
+          `UPDATE cross_project_notifications
+           SET read = 1, read_at = datetime('now')
+           WHERE to_project_id = ? AND read = 0`,
+        ).run(projectId);
+      }
+    } catch (err) {
+      console.warn(
+        '[SAMS] Federation notification check failed (non-fatal):',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
 
   // ─── Step 4: LOAD TIER 1 ─────────────────────────────────
   const tier1Rows = loadTier1(db);
@@ -242,30 +277,36 @@ function getProjectMeta(db: Database, key: string): string | null {
 /**
  * Resolve session boundary for delta computation (Step 2, §6.5).
  *
- * Canonical resolve_session_boundary(current_session_id):
- * 1. Check ended_at for this session
- * 2. If non-null: return ended_at
- * 3. Check last_activity_at for this session
- * 4. If non-null: return last_activity_at
- * 5. Fallback: MAX(last_activity_at) from all sessions
+ * Canonical resolve_session_boundary(current_session_id) per §6.5:
+ * 1. Find most recent CLOSED previous session (ended_at IS NOT NULL, id != current)
+ * 2. If found: return its ended_at
+ * 3. Find MAX(last_activity_at) from previous sessions (id != current)
+ * 4. If found: return it
+ * 5. First-ever session / no previous sessions: return NULL
+ *
+ * CRITICAL: Excludes the current session at every step. Using the current session's
+ * timestamps would set the boundary to "now", making delta summaries always empty.
  */
 export function resolveSessionBoundary(db: Database, sessionId: string): string | null {
-  // Session-scoped path (mandatory for normal injection)
-  const session = db.query<SessionRow, [string]>(`
-    SELECT ended_at, last_activity_at FROM sessions WHERE id = ?
+  // Step 1: Most recent closed previous session
+  const prevClosed = db.query<{ ended_at: string }, [string]>(`
+    SELECT ended_at FROM sessions
+    WHERE id != ? AND ended_at IS NOT NULL
+    ORDER BY ended_at DESC LIMIT 1
   `).get(sessionId);
 
-  if (session) {
-    if (session.ended_at) return session.ended_at;
-    if (session.last_activity_at) return session.last_activity_at;
-  }
+  if (prevClosed?.ended_at) return prevClosed.ended_at;
 
-  // Global fallback (maintenance/session-less context only)
-  const fallback = db.query<{ max_activity: string | null }, []>(`
+  // Step 2: Most recent activity from any previous session
+  const prevActivity = db.query<{ max_activity: string | null }, [string]>(`
     SELECT MAX(last_activity_at) as max_activity FROM sessions
-  `).get();
+    WHERE id != ?
+  `).get(sessionId);
 
-  return fallback?.max_activity ?? null;
+  if (prevActivity?.max_activity) return prevActivity.max_activity;
+
+  // Step 3: First-ever session — no previous session exists
+  return null;
 }
 
 /** Load all Tier 1 (ALWAYS_LOADED) entries (Step 4) */

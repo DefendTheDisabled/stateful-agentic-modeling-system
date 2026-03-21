@@ -15,6 +15,7 @@ import { DEFAULT_CONFIDENCE, STORAGE_STRENGTH_CAP, CONFIDENCE_REINFORCE_RATE } f
 import { ValidationError } from '../errors.js';
 import { normalizeForHashing } from '../injection/anti-feedback.js';
 import { checkAUDN, type AUDNDecision } from './audn.js';
+import { porterStem } from '../utils/porter.js';
 
 /**
  * Execute the full write processing pipeline (§4.2).
@@ -446,10 +447,13 @@ function generateAutoTags(db: Database, content: string): { tags: string[]; sour
       const scored: { term: string; score: number }[] = [];
       for (const [term, freq] of termFreqs) {
         const tf = freq / terms.length;
+        // Stem the term to match FTS5's porter ascii tokenizer before vocab lookup.
+        // state_entries_fts_vocab stores stemmed forms; unstemmed lookups always miss.
+        const stemmedTerm = porterStem(term);
         // Query document frequency from fts5vocab 'col' mode
         const dfRow = db.query<{ doc: number }, [string]>(
           `SELECT doc FROM state_entries_fts_vocab WHERE term = ? AND col = 'content'`
-        ).get(term);
+        ).get(stemmedTerm);
         const df = dfRow?.doc ?? 0;
         const idf = Math.log(totalEntries / Math.max(df, 1));
         scored.push({ term, score: tf * idf });

@@ -40,6 +40,8 @@ import type {
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
 import { hybridSearch } from '../read/search.js';
 import { getState, executeSamsSQL } from '../read/tools.js';
+import { computeContentHash } from '../injection/anti-feedback.js';
+import { STORAGE_STRENGTH_CAP } from '../constants.js';
 import { rateRetrieval } from '../read/feedback.js';
 import { executeFileSearchAsync } from '../files/search.js';
 import {
@@ -119,6 +121,58 @@ function readProjectMeta(db: Database): { projectId: string; currentPhase: strin
     projectId: projectRow?.value ?? 'local',
     currentPhase: phaseRow?.value ?? null,
   };
+}
+
+// ─── Mode 3 Injection Logging ────────────────────────────────
+
+/**
+ * Log Mode 3 (direct retrieval) entries to injection_log and update accessibility.
+ *
+ * SPEC §5.1 MUST: when sams_search or sams_get_state return entries, SAMS MUST:
+ *   1. Insert injection_log rows with injection_type='mode3_retrieval', still_in_context=1
+ *   2. Update state_entries: access_count+1, last_accessed_at=now, storage_strength+0.1 (cap)
+ *
+ * Non-fatal: wrapped in try/catch — logging failure MUST NOT break search/retrieval.
+ *
+ * @param db       Primary write database connection
+ * @param entries  Entries returned to the agent (must have entry_id + content)
+ * @param sessionId OpenCode session ID from ToolContext
+ */
+function logMode3Retrievals(
+  db: Database,
+  entries: Array<{ entry_id: string; content: string }>,
+  sessionId: string,
+): void {
+  if (!entries.length || !sessionId) return;
+
+  try {
+    const getRowId = db.prepare<{ id: number }, [string]>(
+      'SELECT id FROM state_entries WHERE entry_id = ?',
+    );
+    const insertLog = db.prepare(`
+      INSERT INTO injection_log
+        (session_id, state_entry_id, injection_type, content_hash, still_in_context, injected_at)
+      VALUES (?, ?, 'mode3_retrieval', ?, 1, datetime('now'))
+    `);
+    const updateAccess = db.prepare(`
+      UPDATE state_entries
+      SET
+        access_count      = access_count + 1,
+        last_accessed_at  = datetime('now'),
+        storage_strength  = MIN(storage_strength + 0.1, ?)
+      WHERE id = ?
+    `);
+
+    for (const entry of entries) {
+      const row = getRowId.get(entry.entry_id);
+      if (!row) continue; // Cross-project entry not in local DB — skip silently
+      const contentHash = computeContentHash(entry.content);
+      insertLog.run(sessionId, row.id, contentHash);
+      updateAccess.run(STORAGE_STRENGTH_CAP, row.id);
+    }
+  } catch {
+    // Non-fatal: search/retrieval MUST succeed even if logging fails
+  }
 }
 
 // ─── Tool Definitions ───────────────────────────────────────
@@ -376,6 +430,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           deps.embeddingProvider,
           searchContext,
         );
+        logMode3Retrievals(deps.db, result.results, ctx.sessionID);
         return JSON.stringify(result);
       } catch (e: unknown) {
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
@@ -391,9 +446,10 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       include_lineage: z.boolean().optional().describe('Include merge lineage'),
       include_related: z.boolean().optional().describe('Include related entries'),
     },
-    execute: async (args) => {
+    execute: async (args, ctx) => {
       try {
         const result = getState(deps.db, args as unknown as GetStateInput);
+        logMode3Retrievals(deps.db, result.entries, ctx.sessionID);
         return JSON.stringify(result);
       } catch (e: unknown) {
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });

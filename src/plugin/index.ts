@@ -300,6 +300,7 @@ export function initializePlugin(options?: {
     embeddingProvider,
     sessionManager,
     projectPath,
+    federationDb,
     sessionDb,
     vecAvailable: vecLoaded,
     activationMode: resolvedConfig.activation_mode,
