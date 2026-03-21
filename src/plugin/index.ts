@@ -14,6 +14,7 @@ import type { PluginInput, Hooks } from '@opencode-ai/plugin';
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
+import { samsDebug } from '../core/debug.js';
 import {
   openDatabase,
   openReadonly,
@@ -170,7 +171,10 @@ export function initializePlugin(options?: {
   embeddingProvider?: EmbeddingProvider | null;
 }): SAMSPluginState {
   const projectPath = options?.projectPath ?? process.cwd();
+  samsDebug.info('plugin', 'Initializing SAMS plugin', { projectPath });
+
   const dtdRoot = discoverDTDRoot(projectPath);
+  samsDebug.info('plugin', 'DTD_ROOT discovery', { dtdRoot: dtdRoot ?? 'null (single-project mode)' });
 
   // ─── Configuration Resolution (§2.4) — BEFORE database init ─
   // Hoisted so hook_enabled: false prevents database creation entirely.
@@ -182,6 +186,7 @@ export function initializePlugin(options?: {
     mkdirSync(stateDir, { recursive: true });
   }
   const dbPath = join(stateDir, 'sams.db');
+  samsDebug.info('plugin', 'Database paths resolved', { stateDir, dbPath });
 
   // ─── Open databases (3 connections — HM-01-004) ─
   const db = openDatabase(dbPath);
@@ -190,11 +195,15 @@ export function initializePlugin(options?: {
 
   // ─── Load extensions on internal connection (HM-01-003) ─
   const { vecLoaded } = loadExtensions(internalDb);
+  samsDebug.info('plugin', 'Extensions loaded', { vecAvailable: vecLoaded });
 
   // ─── Run migrations (sets page_size if fresh) ──
   const { migrationResult } = initializeProjectDatabase(db);
   if (!migrationResult.success) {
     console.error('[SAMS] Migration failed:', migrationResult.error);
+    samsDebug.error('plugin', 'Migration failed', { error: migrationResult.error });
+  } else {
+    samsDebug.debug('plugin', 'Migrations applied', { version: migrationResult.current_version, applied: migrationResult.applied });
   }
 
   // ─── Apply vec schema if extension loaded ──────
@@ -297,6 +306,11 @@ export function initializePlugin(options?: {
 
   // ─── Seed resolved config into project_meta ────
   seedConfigToProjectMeta(db, resolvedConfig);
+  samsDebug.info('plugin', 'Config resolved', {
+    hookEnabled: resolvedConfig.hook_enabled,
+    activationMode: resolvedConfig.activation_mode,
+    injectionMaxTokens: resolvedConfig.injection_max_tokens,
+  });
 
   // ─── Message Handler ───────────────────────────
   const messageHandler = new MessageHandler({
@@ -398,6 +412,12 @@ export function initializePlugin(options?: {
   };
 
   pluginState = state;
+  samsDebug.info('plugin', 'Init complete', {
+    dbPath,
+    vecAvailable: vecLoaded,
+    federationAvailable: !!federationDb,
+    sessionDbAvailable: !!sessionDb,
+  });
   return state;
 }
 
@@ -599,11 +619,13 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
     tool: tools,
 
     'experimental.chat.system.transform': async (input: any, output: any) => {
+      samsDebug.debug('plugin', 'system.transform hook fired', { sessionID: input?.sessionID });
       if (state.resolvedConfig.hook_enabled && state.systemInstructionHandler && output?.system != null) {
         // CP-022.04: input only has { sessionID?, model } — no agent name field.
         // Resolve agent name from session tree (populated by messages.transform/tool.execute.after).
         const sessionID: string | undefined = input?.sessionID;
         const agentName = getAgentNameForSession(sessionID ?? '', state.sessionManager);
+        samsDebug.debug('plugin', 'Agent name resolved', { sessionID, agentName });
         let sessionIsSubagent: boolean | undefined;
         if (sessionID) {
           const node = state.sessionManager.getSessionTree().get(sessionID);
@@ -616,11 +638,19 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
         );
         if (instructions) {
           output.system.push(instructions);
+          samsDebug.info('plugin', 'System instructions pushed', {
+            agentName,
+            isSubagent: sessionIsSubagent,
+            bytes: instructions.length,
+          });
+        } else {
+          samsDebug.debug('plugin', 'System instructions excluded', { agentName, isSubagent: sessionIsSubagent });
         }
       }
     },
 
     'experimental.chat.messages.transform': async (input: any, output: TransformOutput) => {
+      samsDebug.debug('plugin', 'messages.transform hook fired', { messageCount: output?.messages?.length });
       if (state.messageHandler) {
         // CP-022.02/CP-022.15: handleTransform mutates output in-place.
         // Return value discarded by OpenCode (void hook) — do not return.
@@ -635,6 +665,7 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
         // CP-022.07: session ID is at event.properties.info.id, not event.session_id
         const sessionId = event?.properties?.info?.id;
         const parentId = event?.properties?.info?.parentID;
+        samsDebug.info('plugin', 'session.created event received', { sessionId, parentId: parentId ?? 'none' });
         if (sessionId && state.db) {
           state.sessionManager.getOrCreateSession(state.db, sessionId, state.projectPath);
           // If parentID exists, this is a subagent session — add to session tree
@@ -647,6 +678,7 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
 
     'tool.execute.after': async (input: any, output: any) => {
       if (!state.resolvedConfig.hook_enabled) return;
+      samsDebug.debug('plugin', 'tool.execute.after fired', { tool: input?.tool, sessionID: input?.sessionID });
       // CP-022.09: subagent_type is in input.args (task arguments), not output.metadata
       // Only update agent name for non-Task tools. For Task tool, subagent_type refers to
       // the CHILD agent — updating the parent session's name would be incorrect.
@@ -664,6 +696,12 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
         const agentName = input?.args?.subagent_type ?? 'unknown';
         const model = output.metadata?.model ?? 'unknown';
         if (callerSessionId && childSessionId) {
+          samsDebug.info('plugin', 'Delegation detected', {
+            callerSessionId,
+            childSessionId,
+            agentName,
+            model,
+          });
           state.sessionManager.addToSessionTree(callerSessionId, childSessionId, agentName, model);
           if (state.db) {
             try {

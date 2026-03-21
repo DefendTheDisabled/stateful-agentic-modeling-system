@@ -20,6 +20,7 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { samsDebug } from '../core/debug.js';
 import type {
   EmbeddingProvider,
   SessionContext,
@@ -169,12 +170,14 @@ export class MessageHandler {
 
     // ─── First call: Mode 1 injection ──────────────
     if (!context.session_injected) {
+      samsDebug.debug('message', 'Routing to handleFirstCall (Mode 1)', { sessionId });
       return await this.handleFirstCall(output, context);
     }
 
     // ─── Subsequent calls ──────────────────────────
     // Check for post-compaction re-injection need
     if (this.needsReInjection(messages)) {
+      samsDebug.info('message', 'Post-compaction detected — re-injecting', { sessionId });
       return await this.handlePostCompaction(output, context);
     }
 
@@ -210,6 +213,11 @@ export class MessageHandler {
     output: TransformOutput,
     context: SessionContext,
   ): Promise<TransformOutput> {
+    samsDebug.info('message', 'First call detected — starting injection pipeline', {
+      sessionId: context.session_id,
+      sessionIndex: context.session_index,
+    });
+
     try {
       // 1. Check/run maintenance BEFORE injection (§3.16 step 1c)
       if (shouldRunMaintenance(context.session_index)) {
@@ -225,6 +233,7 @@ export class MessageHandler {
           );
         } catch (err) {
           console.warn('[SAMS] Maintenance error:', err instanceof Error ? err.message : String(err));
+          samsDebug.warn('message', 'Maintenance error (non-fatal)', { error: err instanceof Error ? err.message : String(err) });
         }
       }
 
@@ -242,21 +251,33 @@ export class MessageHandler {
         this.deps.federationDb,
       );
 
+      const tier1Count = injectionResult.metadata.tier_1_entries;
+      const tier2Count = injectionResult.metadata.tier_2_entries;
+      const tokensUsed = injectionResult.metadata.tokens_used;
+      samsDebug.info('message', 'Entries selected for injection', {
+        tier1: tier1Count,
+        tier2: tier2Count,
+        tokensUsed,
+      });
+
       // 3. Mark session_injected
       context.session_injected = true;
 
       // Update session counters
-      context.entries_loaded = injectionResult.metadata.tier_1_entries +
-        injectionResult.metadata.tier_2_entries;
+      context.entries_loaded = tier1Count + tier2Count;
 
       // 4. Prepend injection content to messages via unshift (CP-022.02)
       const injectionMarkdown = this.formatInjectionPayload(injectionResult);
       if (injectionMarkdown) {
         const samsMsg = this.createInjectionMessage(injectionMarkdown, context.session_id);
         output.messages.unshift(samsMsg);
+        samsDebug.info('message', 'Injection message unshifted', { bytes: injectionMarkdown.length });
+      } else {
+        samsDebug.info('message', 'No injection content produced (empty or cold start)');
       }
     } catch (err) {
       console.error('[SAMS] Injection error:', err instanceof Error ? err.message : String(err));
+      samsDebug.error('message', 'Injection pipeline failed', { error: err instanceof Error ? err.message : String(err) });
       // Even on error, mark injected to prevent repeated failures
       context.session_injected = true;
     }
@@ -298,6 +319,7 @@ export class MessageHandler {
       }
     } catch (err) {
       console.error('[SAMS] Post-compaction re-injection error:', err instanceof Error ? err.message : String(err));
+      samsDebug.error('message', 'Post-compaction re-injection failed', { error: err instanceof Error ? err.message : String(err) });
     }
 
     return output;
@@ -313,6 +335,11 @@ export class MessageHandler {
     context: SessionContext,
     messages: OpenCodeMessage[],
   ): Promise<TransformOutput> {
+    samsDebug.debug('message', 'Activation check (subsequent call)', {
+      sessionId: context.session_id,
+      turnCount: context.message_count,
+    });
+
     // ─── Undo detection (§6.11.7) ──────────────────
     if (this.detectUndo(messages, context)) {
       this.handleUndo(context);
@@ -353,15 +380,25 @@ export class MessageHandler {
       );
 
       if (result?.activated && result.notification_text) {
+        samsDebug.info('message', 'Activation fired — notification pushed', {
+          entryCount: result.entries?.length ?? 0,
+          bytes: result.notification_text.length,
+        });
         // Append activation notification via push (CP-022.02 — Mode 2 notification, HM-05-008)
         const notifMsg = this.createInjectionMessage(
           result.notification_text,
           context.session_id,
         );
         output.messages.push(notifMsg);
+      } else {
+        samsDebug.debug('message', 'Activation check — no notification', {
+          activated: result?.activated ?? false,
+          entryCount: result?.entries?.length ?? 0,
+        });
       }
     } catch (err) {
       console.warn('[SAMS] Activation error:', err instanceof Error ? err.message : String(err));
+      samsDebug.warn('message', 'Activation error', { error: err instanceof Error ? err.message : String(err) });
     }
 
     return output;
