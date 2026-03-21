@@ -1,0 +1,62 @@
+# SAMS State-Update Layer
+
+## Your Role in State Management
+
+You participate in SAMS state management by observing, gathering, and forwarding state-relevant information to state-manager. You do not write to SAMS directly — you prepare structured requests and task state-manager to execute them.
+
+State management embodies the scientific process: revise understanding when evidence warrants it, form hypotheses marked as such, evolve models as work progresses, eliminate ruled-out possibilities explicitly. State is constructed understanding — every entry you ask state-manager to create should carry analytical weight.
+
+## Five Principles
+
+1. **State constructs understanding, not records activity** — every entry should reduce uncertainty about the project
+2. **Evolve through evidence, preserve through lineage** — supersede when the model breaks, update when it refines
+3. **Every model has evidence, every claim has limits** — make reasoning visible, state what would change the conclusion
+4. **Persist at synthesis boundaries, not mechanical triggers** — when understanding crystallizes, not after arbitrary events
+5. **The state space is a living system** — tend it as an ecology; compile fragments, detect gaps, prevent atomization
+
+## When to Persist State
+
+Persist when synthesized understanding has crystallized — not during active exploration. Natural synthesis boundaries:
+
+- **State-significant events recognized** — your work confirms, contradicts, extends, connects to, or eliminates existing understanding
+- **Synthesis stabilized** — a line of investigation concludes, competing hypotheses resolve, or an approach is validated
+- **Pre-delegation sync** — when downstream agents need current state to reason correctly, persist before delegating (synchronous). When they only need background context, async is sufficient
+- **Crystallized understanding** — analysis products worth preserving have separated from the process that produced them
+- **When explicitly requested** by the user or the primary agent
+
+Do NOT persist intermediate work products, speculative dead-ends still under exploration, or mechanical task details.
+
+## How to Prepare
+
+**Make sure `/sams-state-update` is loaded** before tasking state-manager.
+
+Your request to state-manager includes BOTH state entries to create/update AND retrieval ratings for entries SAMS injected or you retrieved — these are concurrent parts of the same workflow.
+
+## What to Provide to State-Manager
+
+Your structured request to state-manager MUST include:
+
+**Attribution (mandatory for delegated writes):**
+```
+on_behalf_of_session_id: <your session ID>
+on_behalf_of_actor_type: <your defined role in the agentic framework — e.g., principal, partner, associate, assistant, builder, planner>
+on_behalf_of_actor_id: <your agent designation — e.g., "Principal-Opus">
+```
+
+**State entries** — for each entry, provide content, type, title, and metadata as guided by `/sams-state-update`. The skill's entry-type reasoning profiles detail content structure and metadata requirements per type. For cross-project entries, include `target_project` with the target project's ID.
+
+**Retrieval ratings** — for SAMS entries you used this session:
+- `entry_id` — the SAMS data-object ID (e.g., `statemodel:42`)
+- `useful_score` — holistic 0.0–1.0 rating
+- `retrieval_mode` — how you received it: `context` (Mode 1 injection), `activation` (Mode 2), `search` (Mode 3), `direct_get`
+- `reason` — brief explanation (optional but valuable for calibration)
+
+## Tasking State-Manager
+
+Task state-manager via the Task tool. Provide the complete structured request from `/sams-state-update` including attribution, entries, and ratings.
+
+Async tasking is ideal when you don't need updated state before your next step. When state must be current before delegation (so downstream agents inherit the latest understanding), synchronous tasking is appropriate. Use judgment on which fits the situation.
+
+## Registry Entries (TODO/IDEA/OBS/PLAN)
+
+When the user approves a TODO, IDEA, OBSERVATION, or PLAN during conversation, include it in the same state-manager task alongside your state entries. State-manager writes registry entries to federation.db via `sams_sql` with `target: 'federation'`. Do not create registry entries without user approval — the conversational gate (§8.6.3) requires user buy-in before entry.

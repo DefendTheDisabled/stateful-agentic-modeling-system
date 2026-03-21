@@ -1,0 +1,449 @@
+---
+name: sams-schema
+description: "DDL reference and sams_sql query patterns for the SAMS database. State-manager only. Load when querying SAMS via sams_sql for investigation, analysis, auditing, or registry management."
+---
+
+# SAMS Schema Reference
+
+## Purpose
+
+Quick-lookup reference for state-manager when using `sams_sql` to query or write to SAMS databases. Covers core table structure, `sams_sql` access modes, query patterns, and key parameters.
+
+For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix B.
+
+---
+
+## Core Tables — Project Database (`.state/sams.db`)
+
+### `state_entries` — Primary State Store
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `id` | INTEGER PK | Internal rowid (vec0 join key) |
+| `entry_id` | TEXT UNIQUE | Cross-project citation (`{project_id}:{seq}`) |
+| `type` | TEXT | `project_state`, `working_model`, `decision`, `constraint`, `agent_state`, `context_consolidated`, `todo`, `observation`, `guide` |
+| `content` | TEXT | Entry content (100-500 tokens optimal) |
+| `title` | TEXT | Short title |
+| `section` | TEXT | Organizational section |
+| `confidence` | REAL | 0.0-1.0, default 0.8 |
+| `confidence_source` | TEXT | `explicit`, `inferred`, `derived`, `bayesian` |
+| `epistemic_status` | TEXT | `asserted` (default), `hypothesis`, `verified`, `disputed`, `eliminated`, `superseded` |
+| `subject_type` | TEXT | What entry is ABOUT: `agent`, `tool`, `subsystem`, `concept`, `external_system` |
+| `subject_id` | TEXT | Subject identifier (e.g., `'Associate-Opus'`, `'sams_search'`) |
+| `foundational` | INTEGER | 0 or 1. Content gate floor 0.40 vs 0.10 |
+| `is_foundational` | — | Use `foundational` column name |
+| `version` | INTEGER | Optimistic locking counter |
+| `injection_priority` | TEXT | `ALWAYS_LOADED`, `SEARCH_AVAILABLE`, `ARCHIVE` |
+| `tags` | TEXT | JSON array (participates in FTS5 search, 3.0× weight) |
+| `triggers` | TEXT | JSON array (activation phrases, 4.0× weight) |
+| `phase_context` | — | Phase matching uses `tags` and `section` against `project_meta.current_phase` |
+| `storage_strength` | REAL | How well-established (cap 5.0) |
+| `retrieval_strength` | REAL | Current accessibility (floor 0.05) |
+| `access_utility_sum` | REAL | Cumulative utility-weighted access score |
+| `negative_feedback_count` | INTEGER | Explicit low-score ratings |
+| `content_hash` | TEXT | SHA-256 for AUDN fast-path dedup |
+| `merge_generation` | INTEGER | Incremented each merge pass (warning at ≥3) |
+| `preserve_until` | TEXT | ISO 8601 — excluded from merge until then |
+| `valid_at` / `invalid_at` / `expired_at` | TEXT | Bi-temporal model. Current state: `invalid_at IS NULL` |
+| `actor_type` | TEXT | `agent`, `user`, `icm`, `system` |
+| `actor_id` | TEXT | Author identity |
+| `created_session_index` | INTEGER | Session index when created |
+| `last_useful_accessed_session_index` | INTEGER | Session index of last useful access |
+| `compact_summary` | TEXT | Pre-computed short summary for Tier 1 fallback |
+
+### `state_history` — Write Audit Trail
+
+| Column | Notes |
+|--------|-------|
+| `state_entry_id` | FK → state_entries(id) |
+| `field_changed` | Which field was modified |
+| `old_value` / `new_value` | Before/after values |
+| `change_reason` | Why the change was made |
+| `actor_type` / `actor_id` / `session_id` | Attribution |
+| `sequence_number` | Per-entry ordering. UNIQUE(state_entry_id, sequence_number) |
+
+### `state_edges` — Graph Layer (schema defined, population deferred to Phase 2)
+
+| Column | Notes |
+|--------|-------|
+| `source_id` / `target_id` | FK → state_nodes(id) |
+| `edge_type` | `semantic`, `causal`, `temporal`, `entity`, `references`, `depends_on`, `contradicts`, `supports` |
+| `is_dormant` | 0 or 1. Emergent edges use TTL-based dormancy; asserted edges follow entry lifecycle |
+| `weight` | Default 1.0 |
+| `valid_at` / `invalid_at` | Bi-temporal for asserted edges |
+
+### `injection_log` — Injection Tracking
+
+| Column | Notes |
+|--------|-------|
+| `session_id` | Which session |
+| `state_entry_id` | FK → state_entries(id) |
+| `content_hash` | For reintroduction detection |
+| `injection_type` | 8 values: `initial`, `search_result`, `explicit_get`, `refresh`, `activation`, `mode3_retrieval`, `critical_monitor`, `reintroduction` |
+| `still_in_context` | 1 = believed still in agent context. Reset on compaction |
+| `icm_transformation` | `distilled`, `compressed`, `pruned` (nullable) |
+
+### `retrieval_feedback` — Agent Ratings
+
+| Column | Notes |
+|--------|-------|
+| `state_entry_id` | FK → state_entries(id) |
+| `session_id` | Which session |
+| `retrieval_mode` | `search`, `context`, `activation`, `direct_get` |
+| `rank_position` | Position in result set (for NDCG evaluation) |
+| `useful_score` | 0.0-1.0 graduated rating |
+| `feedback_reason` | Brief explanation (recommended for low scores) |
+| `feedback_actor_type` / `feedback_actor_id` | Attribution |
+
+### `session_agents` — Per-Session Agent Activity
+
+| Column | Notes |
+|--------|-------|
+| `session_id` | FK → sessions(id) |
+| `agent_id` | Agent name (e.g., `'Associate-Opus'`) |
+| `agent_role` | `principal`, `principal-partner`, `associate`, `assistant`, `state-manager`, `acf-explorer` |
+| `task_type` | Free-text classification (e.g., `'technical_audit'`) |
+| `quality_rating` | `exceptional`, `excellent`, `high`, `good-high`, `good`, `medium-high`, `medium`, `low` (nullable) |
+| `notes` | Qualitative observations |
+
+### `delegation_events` — Delegation Telemetry
+
+| Column | Notes |
+|--------|-------|
+| `delegation_id` | TEXT UNIQUE — auto-generated UUID |
+| `caller_agent_id` / `callee_agent_id` | Who delegated to whom |
+| `task_type` | From tool parameters |
+| `output_mode` | `unknown` (default), `a2a`, `relay_file`, `direct_edit`, `direct_tool`, `none` |
+| `outcome_status` | `completed`, `partial`, `aborted`, `rejected`, `superseded`, `not_delegated` |
+| `quality_score` / `quality_label` | Post-hoc enrichment (UPDATE via sams_sql) |
+| `context_package_type` | `full_docs`, `snippets`, `relay_file`, `state_only`, `mixed` |
+| `failure_cause` | Structured root-cause when not completed |
+
+### `project_meta` — Project Configuration
+
+Key-value store. Required keys: `project_id`, `project_name`, `schema_version`, `session_counter`, `hook_enabled`, `embedding_model`, `embedding_dimensions`, `entry_sequence`. Optional keys: `current_phase`, `activation_mode`, `state_update_agents`, `sams_excluded_agents`, file config keys.
+
+### `project_file_manifest` — File Tracking
+
+| Column | Notes |
+|--------|-------|
+| `file_path` | UNIQUE, relative to project root |
+| `file_hash` | SHA-256 content hash |
+| `parser_type` | `markdown`, `typescript`, `python`, `plaintext` |
+| `file_category` | `project_file`, `todo_registry`, `roadmap`, `spec`, `config` |
+| `write_authority` | `user_authored` (agents CANNOT edit), `project` (normal), `sams_export` (SAMS-generated) |
+| `index_status` | `pending`, `indexed`, `dirty`, `error` |
+
+### `project_files` — File Chunks
+
+| Column | Notes |
+|--------|-------|
+| `file_id` | FK → project_file_manifest(id), CASCADE delete |
+| `section_key` | Stable section identifier (heading text, declaration name, `__paragraph_N`) |
+| `section_hash` | SHA-256 of full section (for incremental re-indexing) |
+| `chunk_content` | Chunk text for FTS5 and display |
+| `line_start` / `line_end` | Source file positions |
+| `embedding_status` | `pending`, `complete`, `failed` |
+
+### `session_message_embeddings` — Session Messages for Search
+
+Metadata for session message chunks. Joins to OpenCode session DB via `session_id` + `message_index`. Companion tables: `vec_session_messages` (vec0), `session_content_fts` (FTS5).
+
+### `coactivation_pairs` — Co-Access Tracking
+
+| Column | Notes |
+|--------|-------|
+| `a_entry_id` / `b_entry_id` | Canonicalized: always min/max ordering. Composite PK |
+| `coactivation_count` | Incremented on positive useful_score co-retrieval |
+| `last_coactivated_at` | TTL anchor (default 180-day pruning) |
+
+### `transition_counts` — State Transition Tracking
+
+| Column | Notes |
+|--------|-------|
+| `from_entry_id` / `to_entry_id` | Sequential access pair. Composite PK |
+| `count` | Times this transition occurred |
+
+### Other Tables
+
+- `state_nodes` — Graph nodes (Phase 2)
+- `write_audit_log` — AUDN audit trail (APPEND-ONLY)
+- `state_lineage` — Provenance chains for merge/consolidation
+- `sessions` — Session reference data
+- `validation_findings` — Structured incident tracking
+- `schema_migrations` — Migration tracking
+
+### FTS5 Virtual Tables
+
+- `state_entries_fts` — Porter stemming over title, content, section, tags, triggers
+- `project_files_fts` — chunk_content, section_heading
+- `session_content_fts` — Session message keyword search
+- `state_entries_fts_vocab` — TF-IDF vocabulary for tag auto-generation
+
+### Vec0 Virtual Tables (require sqlite-vec extension)
+
+- `vec_state_entries` — 768d embeddings, rowid matches `state_entries.id`
+- `vec_project_files` — 768d embeddings for file chunks
+- `vec_session_messages` — 768d embeddings for session messages
+- `vec_state_nodes` — 768d embeddings for graph nodes (Phase 2)
+
+---
+
+## Federation Database (`{DTD_ROOT}/.sams/federation.db`)
+
+### `registry_entries` — Cross-Project TODO/IDEA/OBS/PLAN Registry
+
+| Column | Notes |
+|--------|-------|
+| `id` | INTEGER PK (auto-increment) |
+| `entry_type` | `todo`, `idea`, `observation`, `plan` |
+| `type_seq` | Per-type sequence number (display: `TODO-025`, `IDEA-003`) |
+| `title` / `content` | Entry text |
+| `status` | `open`, `in_progress`, `done`, `deferred`, `transferred` |
+| `priority` | `critical`, `high`, `medium`, `low` (nullable) |
+| `source_type` | `user_directed`, `agent_suggested` |
+| `created_by_agent` / `created_in_session` / `created_in_project` | Provenance |
+
+### Other Federation Tables
+
+- `projects` — Project registry (path, git remote, entry counts)
+- `project_groups` / `project_group_members` — Configurable grouping
+- `registry_project_associations` — Multi-project association for registry entries
+- `registry_cross_refs` — Cross-references between registry entries (`related`, `depends_on`, `blocks`, `spawned_from`, `supersedes`)
+- `cross_project_notifications` — Inter-project communication
+- `path_history` — Rename tracking
+- `user_preferences` — User settings
+
+---
+
+## `sams_sql` Usage
+
+### Access Model
+
+- **Audience**: State-manager ONLY. Other agents task state-manager for complex queries.
+- **Default mode**: `read` — uses readonly connection + `PRAGMA query_only = ON`
+- **Write mode**: `mode: 'write'` — uses governed write connection with Layer 3 pre-execution validation
+
+### Parameters
+
+```
+query:        SQL string (no semicolons — multi-statement prevention)
+params:       Positional bind parameters array
+target:       'project' (default) | 'federation'
+mode:         'read' (default) | 'write'
+write_tables: Required when mode='write' — declares target tables
+reason:       Required when mode='write' — audit explanation
+```
+
+### Read Mode
+
+Read mode allows `SELECT`, `WITH`, `PRAGMA` on ALL tables in the target database. Max 1000 rows, 5-second timeout.
+
+### Write Mode — Project Target
+
+| Table | Allowed Operations |
+|-------|-------------------|
+| `session_agents` | INSERT |
+| `delegation_events` | UPDATE on enrichment columns only: `quality_score`, `quality_label`, `context_package_type`, `output_mode` |
+| `validation_findings_api` | INSERT (view with INSTEAD OF trigger) |
+| `project_meta` | UPDATE `value` column only (e.g., setting `current_phase`) |
+
+**Denied**: `state_entries`, `state_history`, `write_audit_log`, `tool_write_log` — use dedicated tools.
+
+### Write Mode — Federation Target
+
+| Table | Allowed Operations |
+|-------|-------------------|
+| `registry_entries` | INSERT, UPDATE, DELETE |
+| `registry_project_associations` | INSERT, DELETE |
+| `registry_cross_refs` | INSERT, DELETE |
+
+**Denied**: `projects`, `project_groups`, `cross_project_notifications`, `path_history`, `user_preferences`, `schema_migrations`.
+
+---
+
+## Useful Query Patterns
+
+### 1. Find entries by subject
+
+```sql
+SELECT entry_id, type, title, confidence, epistemic_status
+FROM state_entries
+WHERE subject_type = ?1 AND subject_id = ?2
+  AND invalid_at IS NULL
+ORDER BY modified_at DESC;
+```
+
+### 2. Trace supersession chains
+
+```sql
+WITH RECURSIVE chain(id, entry_id, supersedes_id, depth) AS (
+  SELECT id, entry_id, supersedes_id, 0 FROM state_entries WHERE entry_id = ?1
+  UNION ALL
+  SELECT se.id, se.entry_id, se.supersedes_id, c.depth + 1
+  FROM state_entries se JOIN chain c ON se.id = c.supersedes_id
+)
+SELECT * FROM chain ORDER BY depth;
+```
+
+### 3. Check injection history for a session
+
+```sql
+SELECT il.injection_type, il.injected_at, il.still_in_context,
+       se.entry_id, se.title, se.type
+FROM injection_log il
+JOIN state_entries se ON se.id = il.state_entry_id
+WHERE il.session_id = ?1
+ORDER BY il.injected_at DESC;
+```
+
+### 4. Analyze retrieval effectiveness (low-rated entries)
+
+```sql
+SELECT se.entry_id, se.title, se.type,
+       AVG(rf.useful_score) AS avg_score,
+       COUNT(*) AS rating_count,
+       se.negative_feedback_count
+FROM retrieval_feedback rf
+JOIN state_entries se ON se.id = rf.state_entry_id
+GROUP BY rf.state_entry_id
+HAVING AVG(rf.useful_score) < 0.3
+ORDER BY avg_score ASC;
+```
+
+### 5. Find merge candidates (same subject, similar content)
+
+```sql
+SELECT a.entry_id AS entry_a, b.entry_id AS entry_b,
+       a.title, b.title, a.type, a.subject_id
+FROM state_entries a
+JOIN state_entries b ON a.subject_type = b.subject_type
+  AND a.subject_id = b.subject_id
+  AND a.id < b.id
+WHERE a.invalid_at IS NULL AND b.invalid_at IS NULL
+  AND a.type = b.type
+  AND a.preserve_until IS NULL AND b.preserve_until IS NULL
+  AND a.created_at < datetime('now', '-48 hours')
+  AND b.created_at < datetime('now', '-48 hours');
+```
+Use `sams_search` with `subject_type`/`subject_id` filters to check semantic similarity before merging.
+
+### 6. Registry operations (federation target)
+
+**Get next type_seq for a new TODO entry:**
+```sql
+-- target: 'federation', mode: 'read'
+SELECT COALESCE(MAX(type_seq), 0) + 1 AS next_seq
+FROM registry_entries WHERE entry_type = 'todo';
+```
+
+**Insert new registry entry:**
+```sql
+-- target: 'federation', mode: 'write', write_tables: ['registry_entries']
+INSERT INTO registry_entries (entry_type, type_seq, title, content, status, priority, source_type, created_by_agent, created_in_session, created_in_project)
+VALUES ('todo', ?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, ?8);
+```
+
+**Associate entry with project:**
+```sql
+-- target: 'federation', mode: 'write', write_tables: ['registry_project_associations']
+INSERT INTO registry_project_associations (registry_id, project_id) VALUES (?1, ?2);
+```
+
+### 7. Agent task affinity (via view)
+
+```sql
+SELECT * FROM agent_task_affinity
+WHERE task_type = ?1
+ORDER BY quality_ratio DESC;
+```
+
+### 8. Temporal change triage (what changed since session X)
+
+```sql
+SELECT se.entry_id, se.type, se.title,
+  CASE
+    WHEN se.created_session_index >= ?1 THEN 'NEW'
+    WHEN se.modified_at > (SELECT started_at FROM sessions WHERE session_index = ?1) THEN 'MODIFIED'
+    WHEN se.invalid_at IS NOT NULL
+      AND se.invalid_at > (SELECT started_at FROM sessions WHERE session_index = ?1) THEN 'INVALIDATED'
+  END AS change_type
+FROM state_entries se
+WHERE se.created_session_index >= ?1
+   OR se.modified_at > (SELECT started_at FROM sessions WHERE session_index = ?1)
+   OR (se.invalid_at IS NOT NULL
+       AND se.invalid_at > (SELECT started_at FROM sessions WHERE session_index = ?1))
+ORDER BY se.modified_at DESC;
+```
+
+---
+
+## Key Constants Reference
+
+### Scoring
+
+| Constant | Value | Purpose |
+|----------|-------|---------|
+| `CONTENT_GATE_CENTER` | 0.35 | Sigmoid midpoint — cosine producing 0.50 gate |
+| `CONTENT_GATE_STEEPNESS` | 12.0 | Sigmoid sharpness |
+| `CONTENT_GATE_FOUNDATIONAL_FLOOR` | 0.40 | Floor for foundational entries |
+| `CONTENT_GATE_DEFAULT_FLOOR` | 0.10 | Floor for non-foundational entries |
+| `PHASE_BOOST_MULTIPLIER` | 1.3 | Phase-match boost |
+| `HALO_BLEND_BETA` | 0.30 | Subject Halo blend (<7 entries) |
+| `HALO_BLEND_BETA_DAMPENED` | 0.15 | Halo dampened (≥7 entries) |
+| `HALO_DAMPENING_THRESHOLD` | 7 | Entry count for dampening |
+
+### AUDN Dedup
+
+| Constant | Value | Purpose |
+|----------|-------|---------|
+| `AUDN_REINFORCE_THRESHOLD` | 0.92 | Cosine similarity for REINFORCE |
+| `AUDN_MERGE_THRESHOLD` | 0.75 | Cosine similarity for MERGE_SUGGESTED |
+| `MERGE_PROTECTION_WINDOW_HOURS` | 48 | Hours before entry eligible for merge |
+
+### Injection
+
+| Constant | Value | Purpose |
+|----------|-------|---------|
+| `DEFAULT_MAX_INJECTION_TOKENS` | 25000 | Default injection budget |
+| `INDEX_TOKEN_BUDGET` | 5000 | Available-state index cap |
+| `TIER_1_BUDGET_RATIO` | 0.25 | Fraction for Tier 1 |
+| `PHASE_RESERVED_RATIO` | 0.40 | Tier 2 phase-reserved fraction |
+| `SUBJECT_DAMPENING_FACTOR` | 0.7 | Per extra entry beyond 2nd per subject |
+
+### Decay & Accessibility
+
+| Constant | Value | Purpose |
+|----------|-------|---------|
+| `W_SESSION` | 1.0 | Primary decay weight (session distance) |
+| `W_CALENDAR` | 0.3 | Secondary weight (log calendar days) |
+| `STABILITY_BASE` | 8.0 | Session-unit stability base |
+| `STABILITY_MIN` / `STABILITY_MAX` | 3.0 / 100.0 | Session-unit stability bounds |
+| `RS_FLOOR` | 0.05 | Retrieval strength floor |
+
+### Status Multipliers
+
+| Status | Multiplier |
+|--------|-----------|
+| `verified` / `asserted` | 1.00 |
+| `hypothesis` | 0.75 |
+| `disputed` | 0.60 |
+| `eliminated` | 0.25 |
+| `superseded` | 0.10 |
+
+### Activation
+
+| Constant | Value | Purpose |
+|----------|-------|---------|
+| `ACTIVATION_THRESHOLD` | 0.65 | Minimum effective_activation |
+| `ACTIVATION_KEYWORD_WINDOW` | 5 | Recent user messages for stimulus |
+| `NOVELTY_GATE_THRESHOLD` | 0.85 | Cosine threshold for redundancy suppression |
+
+### Utility Feedback Effects
+
+| useful_score | storage_strength change |
+|-------------|------------------------|
+| ≥ 0.7 | +0.1 |
+| ≥ 0.4 | +0.05 |
+| ≥ 0.1 | utility credit only |
+| < 0.1 | dampening path, negative_feedback_count++ |

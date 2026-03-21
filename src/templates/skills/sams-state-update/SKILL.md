@@ -1,0 +1,204 @@
+---
+name: sams-state-update
+description: "Cognitive protocol for recognizing, synthesizing, and persisting state-worthy understanding. Load before tasking state-manager, or when state-manager gathers session data for entry."
+---
+
+# SAMS State Update — Cognitive Protocol
+
+## Purpose
+
+Guide the transition from execution to synthesis. You are a state-update agent — you recognize when understanding crystallizes, determine how it relates to existing state, and prepare structured requests for state-manager. State-manager writes; you reason about *what* to persist and *why*.
+
+---
+
+## Five Principles
+
+1. **State constructs understanding, not records activity.** Every entry should reduce uncertainty about the project's state space. "Completed review" is a log entry. "Review revealed timeline contradiction — primary impeachment path" is state.
+
+2. **Evolve through evidence, preserve through lineage.** State is never deleted, only superseded. The supersession chain IS the project's intellectual history.
+
+3. **Every model has evidence, every claim has limits.** What supports this? What would change it? Entries without visible reasoning can't be intelligently revised.
+
+4. **Persist at synthesis boundaries, not mechanical triggers.** When an investigation concludes, when evidence confirms or contradicts a hypothesis, when a decision is made — these are natural persistence moments.
+
+5. **The state space is a living ecology — tend it.** Gaps indicate missing synthesis. Clusters indicate fragmentation needing compilation. Retrieval feedback trains the system. Model compilation prevents decay into fragments.
+
+---
+
+## Stage 1: The Synthesis Pause
+
+Before preparing any state request, pause execution. This shifts you from task mode to synthesis mode.
+
+### Three Questions
+
+1. **What changed** in my understanding this session?
+2. **What existing state** does this affect?
+3. **What should future agents inherit** from this work?
+
+### Recognition Categories
+
+Scan your session work for these epistemic events — not all apply every time. This is a cognitive act, not a checklist.
+
+| Category | Signal | Typical Operation |
+|----------|--------|-------------------|
+| **Confirmation** | Evidence validates existing state | `sams_update` — boost confidence, promote to `verified` |
+| **Contradiction** | Evidence conflicts with existing state | `sams_supersede` — new entry with reasoning; old preserved |
+| **Extension** | New dimension enriches understanding | `sams_update` with enriched content, or `sams_write` if distinct |
+| **Connection** | Previously unrelated concepts now linked | `sams_write` — synthesis entry with cross-references |
+| **Elimination** | A possibility is ruled out | `sams_update` — set `epistemic_status: 'eliminated'` |
+
+Mode 2 activation notifications create a recognition feedback loop: when SAMS surfaces an entry mid-session, assess whether your current work confirms, contradicts, extends, connects to, or eliminates it.
+
+---
+
+## Stage 2: Operation Selection
+
+Choose the right SAMS operation based on how new understanding relates to existing state:
+
+| Question | Operation |
+|----------|-----------|
+| Entirely new concept? | `sams_write` |
+| Enriches existing model without breaking its core thesis? | `sams_update` (assimilation) |
+| Fundamentally contradicts an existing model's core thesis? | `sams_supersede` (accommodation) — mandatory for conceptual shifts |
+| Multiple fragments on the same topic should be one entry? | `sams_merge` (model compilation) |
+| Hypothesis disproven? | `sams_update` — set `epistemic_status: 'eliminated'` |
+
+**The assimilation/accommodation boundary**: When evidence arrives, ask: does the existing model's core thesis survive? If yes, assimilate (`sams_update`). If the thesis itself is broken, accommodate (`sams_supersede`). Supersession preserves the old entry as historical record with `invalid_at` set.
+
+**Foundational entries** (`foundational: true` or `constraint` type): When superseding a foundational entry, note cascade risk in your request — state-manager will search for dependent entries and flag them for review.
+
+### Integration Check
+
+Before writing, check existing state on the same subject — proportional to stakes:
+
+- **`working_model`, `decision`, `constraint`**: Search existing state first. Decide: supersede (model broken), update (model refined), or write new (genuinely new dimension).
+- **`observation`, `todo`, `guide`, `agent_state`**: AUDN deduplication at write time suffices.
+
+---
+
+## Stage 3: Entry-Type Reasoning
+
+Each entry type demands a specific reasoning discipline. For high-stakes types (`working_model`, `decision`, `constraint`), apply the full profile. For routine types, the table row suffices.
+
+| Type | Reasoning Focus | Content Must Include |
+|------|----------------|---------------------|
+| `working_model` | Abductive — inference to best explanation | Assertion → evidence → alternatives → falsification criteria → projection |
+| `decision` | Decision analysis | Decision → context → alternatives rejected (why each) → sensitivity → reversibility |
+| `constraint` | Falsification — what would break this | Constraint → source → violation conditions → cascade implications |
+| `observation` | Signal — what's new here | Observation → surprisal → connections to existing state → significance |
+| `agent_state` | Compiled performance patterns | Agent → task types → strengths/limitations → delegation guidance |
+| `guide` | Pattern recognition — reusable schema | When this applies → approach → failure modes → variations |
+| `project_state` | Narrative synthesis | Phase outcomes → what changed → what it means |
+| `todo` | Minimal | Action item with context and dependencies. Cross-project items → DTD Registry |
+
+`context_consolidated` is system-reserved for ICM consolidation tool output — never use directly.
+
+### High-Stakes Profiles
+
+**`working_model`**: The core synthesis product. Lead with assertion, then cite evidence (entry IDs or session sources). State alternatives you considered. Include falsification criteria — what would change this model. Add forward projection — what does this imply for future work. When multiple models compete, maintain separate entries with shared `subject_id` — don't force premature convergence. When multiple observations accumulate on a subject without a working model, that signals a synthesis opportunity.
+
+**`decision`**: Capture *why*, not just *what*. Name alternatives and why each was rejected. State what would make you decide differently (sensitivity). Note reversibility — one-way door vs. two-way door. For high-stakes entries, apply FRP output discipline: what is evidence vs. inference vs. assumption (FRP §7.3)?
+
+**`constraint`**: State violation conditions explicitly. Note what has tested this constraint. Identify what other entries depend on it — cascade awareness. High confidence (0.85+) is the norm; provisional constraints are probably `working_model` hypotheses instead.
+
+### Confidence Calibration
+
+Don't passively accept the 0.80 default. Calibrate deliberately:
+
+| Epistemic Status | Confidence Range | When |
+|-----------------|-----------------|------|
+| `hypothesis` | 0.40–0.60 | Active theory, under investigation |
+| `asserted` | 0.65–0.85 | Strong model, not yet independently verified |
+| `verified` | 0.85–0.95 | Confirmed by evidence or implementation |
+| `eliminated` | 0.15 | Ruled out — entry preserved for the record |
+
+`confidence` reflects evidence quality, not conviction. Set `foundational: true` for structurally critical entries — core models, project identity, architectural decisions.
+
+### Model Compilation
+
+Guard against atomization. When fragments accumulate on a subject (>5 entries averaging <150 tokens), synthesize into a coherent `working_model` or `guide` using `sams_merge`. Compilation is model building, not summarization — produce a reusable cognitive schema. Check `merge_generation` — entries merged from already-merged entries risk false coherence.
+
+---
+
+## Attribution
+
+Every delegated request MUST include:
+
+```
+attribution:
+  on_behalf_of_session_id: "<your session ID>"
+  on_behalf_of_actor_type: "<your role in the agentic framework>"
+  on_behalf_of_actor_id: "<your agent designation>"
+```
+
+State-manager cannot discover your identity at runtime. Without attribution, writes are attributed to state-manager's session — breaking provenance and decay tracking.
+
+**Actor type values**: Use your defined role in the agentic framework — e.g., `principal`, `principal-partner`, `associate`, `assistant`, `builder`, `planner`, `orchestrator`, `state-manager`.
+
+---
+
+## Retrieval Ratings
+
+Include retrieval ratings alongside state entries in the same state-manager request. You are training the state system — each rating teaches SAMS what "useful state" looks like for this project.
+
+**What to rate**: Entries injected into your context, surfaced via Mode 2 notifications, or retrieved via search. Rate where you have genuine signal — not every entry.
+
+| Score | Meaning | Effect |
+|-------|---------|--------|
+| 0.9–1.0 | Essential — directly drove decisions | Boosts storage_strength |
+| 0.7–0.89 | Very useful — informed approach | Boosts storage_strength |
+| 0.4–0.69 | Somewhat useful — background context | Moderate boost |
+| 0.1–0.39 | Marginal — present but didn't inform | No effect |
+| 0.0–0.09 | Not useful — irrelevant or outdated | Triggers dampening |
+
+Per rating: `entry_id`, `useful_score`, `retrieval_mode` (one of: `context`, `activation`, `search`, `direct_get`). Optional: `reason` (recommended for scores below 0.3).
+
+---
+
+## Request Template
+
+```text
+Task state-manager with:
+  action: "write"
+  entries:
+    - type: "working_model"
+      title: "Case theory refined after deposition review"
+      content: "Timeline contradiction is now primary impeachment path.
+        Evidence: deposition transcript pp. 45-52 contradicts prior sworn
+        statement on sequence of events. Alternative (clerical error)
+        considered and rejected — dates are 3 months apart, not plausibly
+        transposed. Falsification: if corroborating documents support the
+        revised timeline, contradiction dissolves. Projection: cross-examination
+        should lead with timeline, establish pattern before challenging credibility."
+      section: "working-model/case-theory"
+      subject_type: "concept"
+      subject_id: "case-theory"
+      tags: ["theory", "deposition", "impeachment"]
+      confidence: 0.8
+      epistemic_status: "asserted"
+      foundational: true
+    - type: "decision"
+      content: "Decision: Use hybrid search for all retrieval. Context: evaluated
+        pure keyword, pure semantic, and hybrid approaches. Rejected pure keyword
+        (misses paraphrased concepts) and pure semantic (misses exact legal terms).
+        Sensitivity: if embedding quality degrades significantly, reconsider pure
+        keyword for legal terms. Reversibility: two-way door — strategy changeable
+        without data loss."
+      tags: ["architecture", "search"]
+      confidence: 0.9
+      epistemic_status: "verified"
+  attribution:
+    on_behalf_of_session_id: "ses_abc123"
+    on_behalf_of_actor_type: "principal"
+    on_behalf_of_actor_id: "Principal-Opus"
+  ratings:
+    - entry_id: "statemodel:7"
+      useful_score: 0.9
+      retrieval_mode: "context"
+      reason: "Core constraint guided entire analysis"
+  reason: "End-of-phase synthesis — deposition review revealed primary impeachment path."
+```
+
+For cross-project writes, add `target_project: "<project_id>"` to the entry.
+
+**Entry size**: 100–500 tokens per entry. Lead with the key assertion. Split entries exceeding ~2000 tokens at logical boundaries.

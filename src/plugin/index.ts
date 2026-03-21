@@ -44,6 +44,7 @@ import type { StateUpdateAgentsConfig } from './system-instructions.js';
 import { resolveConfig, seedConfigToProjectMeta } from './config.js';
 import type { SamsConfig } from './config.js';
 import { createOpenCodeTools } from './tools.js';
+import { installTemplates, logInstallResults } from './installer.js';
 
 // ─── Plugin State (Module-Level Singleton) ───────────────────
 
@@ -272,6 +273,19 @@ export function initializePlugin(options?: {
 
   // ─── Configuration Resolution (§2.4) ───────────
   const resolvedConfig = resolveConfig(projectPath);
+
+  // ─── Template File Installation (§2.7, installation.md) ───
+  // Install/update SAMS template files (agents, skills, plugin) to OpenCode config dir.
+  // Runs on every plugin load: compare-and-sync (missing → install, different → update, identical → skip).
+  try {
+    const installResults = installTemplates();
+    logInstallResults(installResults);
+  } catch (err) {
+    console.warn(
+      '[SAMS] Template installation failed (non-fatal):',
+      err instanceof Error ? err.message : String(err),
+    );
+  }
 
   // ─── Ensure project_meta has required keys ─────
   ensureProjectMeta(db, projectPath);

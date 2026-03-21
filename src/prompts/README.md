@@ -1,23 +1,36 @@
-# SAMS System Instruction Templates
+# SAMS Prompt Templates
 
-Modular template files composed at runtime by the system.transform hook.
-Each file contains instruction text for one injection layer.
+Modular .md prompt files loaded at runtime by `loader.ts` via `fs.readFileSync`.
+SAMS is not bundled (runs from source under Bun), so filesystem reads are reliable.
 
-## Files (to be populated during deployment config phase)
-- base.md — Base layer: context awareness, read tools, ICM boundary
-- state-update.md — State-update layer: directives, persistence triggers
-- setup.md — Setup prompt when state_update_agents not configured
+## Directory Layout
+
+```
+prompts/
+  loader.ts             — fs.readFileSync loader with caching
+  README.md             — This file
+  system-instructions/
+    base.md             — Base layer: context awareness, read tools, ICM boundary, write authority
+    state-update.md     — State-update layer: 5 principles, persistence triggers, state-manager tasking
+    setup.md            — Setup prompt when state_update_agents not configured
+  compaction/
+    sams-aware.md       — SAMS-aware 3-block compaction prompt (projects with .state/sams.db)
+    standard-acf.md     — Standard ACF 3-block compaction prompt (markdown-only projects)
+    fresh-perspective.md — Simplified compaction for fresh-perspective agents
+```
 
 ## Architecture
 
-The system.transform hook (`src/plugin/system-instructions.ts`) currently holds
-placeholder instruction text as inline constants (`BASE_INSTRUCTIONS`,
-`STATE_UPDATE_INSTRUCTIONS`, `SETUP_INSTRUCTIONS`). During the deployment
-configuration phase, these constants will be externalized into the template
-files listed above, loaded at plugin initialization, and composed per-agent
-based on the layered injection model:
+The `system.transform` hook (`src/plugin/system-instructions.ts`) loads instruction
+text from the .md files in `system-instructions/` at module initialization. The text
+is cached — prompt files don't change at runtime.
 
+Injection is layered (additive):
 1. **Excluded agents** (via `sams_excluded_agents` config): No injection, no tools
 2. **Base layer**: All non-excluded agents receive context awareness instructions
 3. **State-update layer**: Configured agents (per `state_update_agents` + state-manager) receive additional directives
 4. **Setup prompt**: Shown when `state_update_agents` is not yet configured
+
+Compaction prompts in `compaction/` are extracted from `acf-compaction.ts` for
+maintainability. The standalone compaction hook plugin may reference these files
+or contain its own copies.

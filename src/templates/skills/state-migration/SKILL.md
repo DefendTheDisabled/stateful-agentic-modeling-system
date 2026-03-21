@@ -1,0 +1,234 @@
+---
+name: state-migration
+description: "Migration protocol for ingesting existing state files or bootstrapping from session history into SAMS. Load when performing initial migration, session bootstrap, or reconciliation after fallback episodes."
+---
+
+# SAMS State Migration — Operational Protocol
+
+## Purpose
+
+You (state-manager) load this skill when migrating existing state files into SAMS, bootstrapping a project from session history, or reconciling after a fallback episode. This skill provides segmentation rules, classification heuristics, temporal policy, verification gates, and session-based bootstrap procedure.
+
+Before starting, assess what information you need (source files, user preferences, session count for bootstrap). Request it from the tasking agent upfront so you can execute efficiently. Report results and any ambiguities that need user decision — but don't narrate every step.
+
+---
+
+## Migration Principles
+
+Five invariants govern every migration. Violating any one invalidates the run.
+
+1. **Source preservation**: Verbatim capture + provenance. Segment and classify — do not rewrite, summarize, or editorialize.
+2. **Provenance required**: Every entry stores `migration_source` metadata: file path, heading hierarchy, line range, `migrated_at`, `migration_run_id`.
+3. **No silent deletion**: Ambiguous or unclassifiable content becomes `observation` or `project_state` with confidence 0.40 and a metadata warning. Never drop content.
+4. **LLM-enhanced, not LLM-dependent**: You apply reasoning for classification and temporal extraction. If uncertain, use `sams_write` directly with conservative defaults — manual fallback always works.
+5. **Idempotency**: Content hashes + AUDN dedup prevent duplicate entries on re-runs. A migration can be interrupted and resumed safely.
+
+---
+
+## Preflight
+
+Before any segmentation or writes:
+
+1. **Tool verification**: Confirm `sams_write`, `sams_update`, `sams_search`, `sams_get_state` respond. If any tool is unavailable, STOP — report the failure to the user.
+2. **DB detection**: Check whether `.state/sams.db` already has entries. If a prior migration exists, AUDN handles dedup automatically — proceed with awareness that `MERGE_SUGGESTED` responses will be frequent.
+3. **Migration metadata**: Record a `migration_run_id` (UUID), `start_time`, list of `source_files`, and `model_used` (your model identifier). Store this in `project_meta` via `sams_sql`.
+4. **Input file identification** — determine which scenario applies:
+   - **Existing state files** (any framework): Ask the user which files contain project state. For ACF projects, the primary files are `project-state.md` and `project-state-archive.md`, with optional `working-model.md`, `agent-state.md`, and project-level `AGENTS.md`. For other frameworks, the user specifies which state or memory files to ingest.
+   - **No state files**: Proceed to Session-Based Bootstrap (below). Ask the user first — they may have files in unexpected locations.
+5. **Failure handling**: If a source file cannot be read, log the failure and continue with remaining files. Report all read failures in the verification report.
+
+---
+
+## Segmentation
+
+Split each source file into candidate slices for entry creation.
+
+**Boundary rules:**
+- Segment at heading boundaries (H1, H2, H3). Each heading and its content through the next same-or-higher-level heading forms one slice.
+- A single slice should represent one coherent topic. If a heading contains multiple distinct topics (e.g., a phase summary covering 5 unrelated outcomes), split at logical breaks within the section.
+- Do NOT segment below H3 unless a section is unreasonably large (>2000 tokens).
+
+**Preservation rules:**
+- Preserve tables, code blocks, bullet lists, and markdown formatting verbatim.
+- Do NOT transform, summarize, paraphrase, or edit content during segmentation. The source text is the entry content.
+
+**Provenance per slice:**
+- File path (absolute or project-relative)
+- Heading hierarchy (e.g., `Project History > Phase 2a: SPEC Prep`)
+- `line_start` / `line_end` when feasible
+- Content hash: SHA-256 of whitespace-normalized content (for idempotency)
+
+---
+
+## Classification
+
+For each segmented slice, assign type, injection priority, confidence, temporal data, and tags. Reference `/sams-state-update` for entry type profiles — but use the migration-specific heuristics below for classification and the migration confidence table for scoring.
+
+### Type Assignment Heuristics
+
+Map markdown content patterns to SAMS entry types:
+
+| Markdown Content Pattern | SAMS Type |
+|---|---|
+| "Project History", "Phase N:", milestone summaries, phase outcomes | `project_state` |
+| "Working-Model", "Current Understanding", hypotheses, analytical models | `working_model` |
+| "Major Decisions", "Decision:", "MD-N", alternatives/rationale blocks | `decision` |
+| "Verified Facts", "Constraints", technology limits, invariants, hard rules | `constraint` |
+| "Agent State", "Performance Patterns", delegation guidance per agent | `agent_state` |
+| "Observations", lessons learned, insights, "Key Finding", surprises | `observation` |
+| Procedures, how-to content, operational guidance, protocols, checklists | `guide` |
+| "TODO", action items, "Next Steps", tasks with deadlines or owners | `todo` |
+| Ambiguous or unclassifiable content | `observation` with confidence 0.40 |
+
+**Never create `context_consolidated` entries.** This type is system-reserved for ICM consolidation output — immutable archival snapshots that state-manager does not produce.
+
+When content fits multiple types, prefer the more specific type. A decision that also serves as a constraint is a `decision` (with constraint implications noted in content). A working-model section containing embedded decisions should be split if feasible, or typed as `working_model` if the decisions are subordinate to the model.
+
+### Injection Priority Assignment
+
+| Content Currency | `injection_priority` |
+|---|---|
+| Current phase identity, active constraints, live working model, core project identity | `ALWAYS_LOADED` |
+| Historical decisions with rationale, completed phases, reference material, older working model | `SEARCH_AVAILABLE` |
+| Superseded positions, very old history, eliminated hypotheses, archived content | `ARCHIVE` |
+
+Rule of thumb: Would an agent need this on every session start? → `ALWAYS_LOADED`. Would it answer a specific question? → `SEARCH_AVAILABLE`. Is it mainly historical record? → `ARCHIVE`.
+
+### Migration Confidence Defaults
+
+These differ from the standard creation default of 0.80. Calibrate based on the source context:
+
+| Source Context | Confidence | Rationale |
+|---|---|---|
+| Verified facts / constraints | 0.90 | Explicitly confirmed in source |
+| Decisions with clear rationale | 0.85 | Documented reasoning |
+| Historical phase summaries | 0.75 | Completed, reviewed context |
+| Working-model current snapshot | 0.70 | Active understanding, may evolve |
+| Working-model older sections | 0.50 | May be stale or superseded |
+| Unclassifiable / ambiguous | 0.40 | Low confidence, flagged for review |
+
+### Tags and Triggers
+
+- **Tags**: Extract from heading text, key terms, and subject matter. Be specific — `["scoring-pipeline", "content-gate"]` over `["technical"]`.
+- **Triggers**: Do NOT auto-populate during migration. Store promising trigger phrases as `candidate_triggers` in metadata for later review. The user or future maintenance can promote candidates to active triggers.
+
+---
+
+## Temporal Reasoning
+
+Extract temporal data carefully. Date hallucination is a critical failure mode.
+
+**Extraction hierarchy** (most reliable first):
+1. Explicit dates in headings: `### Phase 2a: SPEC Prep Work (Mar 3, 2026)` → `valid_at: '2026-03-03'`
+2. Dates in metadata lines or table cells: `Last Updated: 2026-03-19` → extract directly
+3. Dates in prose: `"On March 5, the team decided..."` → extract with care
+4. Relative dates: `"last week"`, `"after Phase 1"` → mark `temporal_precision: 'inferred'` in metadata
+
+**Inferred dates**: When you derive a date from context rather than explicit text, mark it with `temporal_precision: 'inferred'` in entry metadata. This signals downstream consumers that the date is an estimate.
+
+**No date signal**: When no temporal information exists — leave `valid_at` NULL. Add a `temporal_uncertainty` note in metadata (e.g., `temporal_uncertainty: 'No date signal in source section'`). NEVER fabricate a date.
+
+**Ordering**: When migrating content that shows evolution (e.g., working-model revised across phases), create entries in chronological order so `valid_at` timestamps form a coherent sequence.
+
+---
+
+## Write Execution
+
+### First Migration (Empty DB)
+
+Create entries via `sams_write` with:
+- All classification fields from above
+- Provenance metadata: `migration_source`, `migration_run_id`, file path, heading hierarchy, line range
+- Content hash for idempotency
+
+Process files in logical order: project identity / overview first, then historical phases (chronological), then current state, then working model, then supporting material.
+
+### Incremental Re-runs
+
+AUDN handles dedup automatically. Expect frequent `MERGE_SUGGESTED` responses. Apply this resolution policy:
+
+| AUDN Response | Action |
+|---|---|
+| `CREATE` | Normal — new entry created |
+| `REINFORCE` | Content hash match — existing entry strengthened. No action needed. |
+| `MERGE_SUGGESTED` — same fact, updated content | `sams_supersede` the old entry. Preserves lineage. |
+| `MERGE_SUGGESTED` — ambiguous similarity | Create new entry (`skip_audn: true`), link via metadata, flag for user review. |
+
+### Supersession Chains
+
+When source material shows evolution of understanding (e.g., working-model sections revised across multiple project phases), create entries in chronological order. Link newer entries to older via `supersedes_id`. The supersession chain IS the project's intellectual history — it shows how understanding evolved.
+
+### Discuss with the User
+
+After each major section (file or heading group), summarize what you classified and wrote. Report any ambiguities or low-confidence assignments. Ask whether the classifications feel right before proceeding to the next section.
+
+---
+
+## Verification Gate
+
+Migration status advances to `'verified'` ONLY after ALL six checks pass. Run these after completing all writes.
+
+| # | Check | Requirement |
+|---|---|---|
+| 1 | **Coverage** | All input files processed, no unresolved read failures |
+| 2 | **Count sanity** | Entry totals within expected ranges. No single mega-entry consuming a file. No file producing zero entries. |
+| 3 | **Spot checks** | Select N entries (minimum 5) at random. Verify each against source — content matches, provenance is accurate, type is reasonable. |
+| 4 | **Temporal check** | Entries from dated sections have `valid_at` populated OR explicit `temporal_uncertainty` note. No orphan dates. |
+| 5 | **Search check** | `sams_search` returns results for 3-5 known terms, decisions, or concepts from the source files. Confirms entries are indexed and searchable. |
+| 6 | **Report** | Produce a migration report: counts by type and injection_priority, list of warnings, entries flagged for review, any failed checks. Present to the user. |
+
+If any check fails, diagnose and fix before advancing. Re-run the failing check after fixes.
+
+---
+
+## Session-Based Bootstrap
+
+For projects without existing state files — or as a supplement to file-based migration when state files are sparse. This is cognitive distillation from session history, not automated extraction.
+
+### Workflow
+
+1. **Interactive dialogue**: Ask the user how many prior sessions to process. Default minimum: 5. Offer to process more for projects with extensive history. Explain what you are doing: *"I'll read your recent session history to create a baseline understanding of your project. SAMS will continue learning over time, but this gives it enough context to be useful immediately."*
+
+2. **Session identification**: Use `session_list` to find sessions for this project. Filter by date range if the user specifies. Note session count and date range for the user.
+
+3. **Session reading**: Process sessions in reverse chronological order (most recent first — freshest context is most valuable). Use `session_read` with `exclude_tool_content: true` to focus on reasoning. For large sessions, use `offset`/`limit` to paginate.
+
+4. **Cognitive distillation**: Apply reasoning to identify state-worthy insights from each session:
+   - Decisions made and their rationale
+   - Constraints discovered or confirmed
+   - Working-model elements — current understanding, hypotheses, analytical frameworks
+   - Project identity and phase information
+   - Agent performance patterns
+   - Observations, surprises, lessons learned
+
+   This requires your judgment. Not everything in a session is state-worthy. Extract the signal — what should future agents inherit?
+
+5. **Entry creation**: Write extracted insights as SAMS entries using the same classification heuristics and confidence table as file-based migration. Provenance metadata:
+   - `migration_source: 'session_history'`
+   - `source_session_id`: the session ID
+   - `source_message_range`: approximate message range (e.g., `'messages 15-28'`)
+
+6. **Review with user**: After processing each session (or batch of sessions), summarize what you extracted. Ask whether the entries capture the right insights. Adjust before proceeding.
+
+---
+
+## Safety Constraints
+
+- **Never read `.env` files.** Do not access any file likely to contain credentials or secrets.
+- **Exclusion lists**: Respect any user-specified file exclusions. Do not ingest files the user marks as off-limits.
+- **State file tracker exclusion**: Do not ingest state tracking files (e.g., `project-state.md` itself as a project file entry — it is a migration SOURCE, not a project file to be indexed). The file ingestion pipeline handles project file indexing separately.
+- **`.sams-export.md` files**: Skip any file with this suffix — these are SAMS-generated exports and must not be re-ingested.
+
+---
+
+## Reconciliation Migration
+
+After a fallback episode (SAMS tools were unavailable; agents operated on markdown state files temporarily), reconcile changes back into SAMS.
+
+This is an abbreviated workflow — not a full migration. The DB already has entries from the original migration; you are ingesting only the changes made during fallback.
+
+1. **Identify changes**: Diff the markdown state files against their pre-fallback state (use git history). Extract only the new or modified sections.
+2. **Segment and classify**: Apply the same segmentation and classification rules, but only for changed content.
+3. **Write with AUDN dedup**: `sams_write` for new content. AUDN handles detection of existing entries. Supersede entries where the markdown version has evolved past the DB version.
+4. **Lighter verification**: Coverage check (all changed sections processed) + search check (new terms findable). Full spot-check verification is optional for reconciliation — the pre-fallback entries were already verified.
+5. **Restore source**: Set `state_source = 'sams'` in `project_meta` after verification. Confirm with the user.

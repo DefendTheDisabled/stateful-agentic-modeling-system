@@ -1,0 +1,93 @@
+/**
+ * Prompt Loader — loads .md prompt files at runtime via fs.readFileSync.
+ *
+ * SAMS is not bundled (runs from source under Bun), so filesystem reads
+ * at module load time are reliable and simple. No codegen needed.
+ *
+ * Pattern matches ICM's `lib/prompts/*.md` → loaded at runtime approach.
+ *
+ * Directory layout:
+ *   sams/src/prompts/
+ *     system-instructions/
+ *       base.md           — Base layer (all non-excluded agents)
+ *       state-update.md   — State-update layer (configured agents)
+ *       setup.md          — Setup prompt (unconfigured projects)
+ *     compaction/
+ *       sams-aware.md     — SAMS-aware compaction prompt
+ *       standard-acf.md   — Standard ACF compaction prompt (no SAMS)
+ *       fresh-perspective.md — Fresh-perspective agent compaction prompt
+ */
+
+import { readFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// ─── Resolve prompts directory relative to this file ────────
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
+const PROMPTS_DIR = __dirname; // This file lives in sams/src/prompts/
+
+// ─── Cached prompt loading ──────────────────────────────────
+
+const promptCache = new Map<string, string>();
+
+/**
+ * Load a prompt file from the prompts directory.
+ * Caches the result — prompt files are static and don't change at runtime.
+ *
+ * @param relativePath - Path relative to the prompts directory (e.g., 'system-instructions/base.md')
+ * @returns The prompt text content
+ * @throws If the file does not exist or cannot be read
+ */
+export function loadPrompt(relativePath: string): string {
+  const cached = promptCache.get(relativePath);
+  if (cached !== undefined) return cached;
+
+  const fullPath = join(PROMPTS_DIR, relativePath);
+  const content = readFileSync(fullPath, 'utf-8');
+  promptCache.set(relativePath, content);
+  return content;
+}
+
+// ─── Named exports for system instruction prompts ───────────
+
+/** Base layer — all non-excluded agents */
+export function loadBaseInstructions(): string {
+  return loadPrompt('system-instructions/base.md');
+}
+
+/** State-update layer — additive on top of Base */
+export function loadStateUpdateInstructions(): string {
+  return loadPrompt('system-instructions/state-update.md');
+}
+
+/** Setup prompt when state_update_agents is not configured */
+export function loadSetupInstructions(): string {
+  return loadPrompt('system-instructions/setup.md');
+}
+
+// ─── Named exports for compaction prompts ───────────────────
+
+/** SAMS-aware compaction prompt (projects with .state/sams.db) */
+export function loadSamsCompactionPrompt(): string {
+  return loadPrompt('compaction/sams-aware.md');
+}
+
+/** Standard ACF compaction prompt (markdown-only projects) */
+export function loadStandardCompactionPrompt(): string {
+  return loadPrompt('compaction/standard-acf.md');
+}
+
+/** Fresh-perspective agent compaction prompt */
+export function loadFreshCompactionPrompt(): string {
+  return loadPrompt('compaction/fresh-perspective.md');
+}
+
+/**
+ * Clear the prompt cache. Useful for testing or when prompt files
+ * have been updated at runtime (unlikely in normal operation).
+ */
+export function clearPromptCache(): void {
+  promptCache.clear();
+}

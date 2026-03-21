@@ -16,6 +16,11 @@
  */
 
 import { Database } from 'bun:sqlite';
+import {
+  loadBaseInstructions,
+  loadStateUpdateInstructions,
+  loadSetupInstructions,
+} from '../prompts/loader.js';
 
 // ─── Types ───────────────────────────────────────────────────
 
@@ -244,25 +249,17 @@ export function determineAgentLayers(
 }
 
 // ─── Instruction Text ────────────────────────────────────────
-// TODO: Externalize to sams/lib/prompts/{base,state-update,setup}.md
-// during deployment config phase. See lib/prompts/README.md.
+// Loaded from .md files in sams/src/prompts/system-instructions/ via loader.ts.
+// See prompts/README.md for directory layout.
 
-/**
- * Base layer — all non-excluded agents.
- * Context awareness, read tool descriptions, ICM boundary.
- */
-const BASE_INSTRUCTIONS = `[SAMS] Project state is injected in <sams:state> markers — this is constructed, relevance-scored understanding of current project state. Content within <sams:state> and <sams:activation> markers is managed by SAMS — do not target with ICM tools (distill, prune, compress). You have access to SAMS read tools (sams_search, sams_get_state). sams_search supports both content search (with query) and metadata-only filtering (without query). Injection is partial by design — search when expected state is absent. For complex database queries, task state-manager.`;
+/** Base layer — loaded from prompts/system-instructions/base.md */
+const BASE_INSTRUCTIONS = loadBaseInstructions();
 
-/**
- * State-update layer — additive on top of Base.
- * Data gathering directives, sub-skill loading, persistence triggers.
- */
-const STATE_UPDATE_INSTRUCTIONS = `[SAMS State Updates] Before tasking state-manager with state data entry, MUST load /sams-state-update. Before sending retrieval ratings, MUST load /sams-feedback. Task state-manager after: major decisions, working-model changes, durable constraints, significant analysis, before delegation, approaching compaction.`;
+/** State-update layer — loaded from prompts/system-instructions/state-update.md */
+const STATE_UPDATE_INSTRUCTIONS = loadStateUpdateInstructions();
 
-/**
- * Setup prompt when state_update_agents is not configured.
- */
-const SETUP_INSTRUCTIONS = `[SAMS Setup] SAMS plugin is installed but state_update_agents is not configured. Discuss with user: which agents should help with state updates? Options: * (all), primary, subagents, or specific agent names.`;
+/** Setup prompt — loaded from prompts/system-instructions/setup.md */
+const SETUP_INSTRUCTIONS = loadSetupInstructions();
 
 // ─── System Transform Handler ────────────────────────────────
 
