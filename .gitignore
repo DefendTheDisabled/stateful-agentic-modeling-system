@@ -8,3 +8,4 @@ test-output.txt
 nul
 .test-files-search-*
 .test-remote-*
+.test-fed-*
