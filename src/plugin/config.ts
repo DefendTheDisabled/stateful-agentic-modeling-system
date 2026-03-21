@@ -11,8 +11,8 @@
  * ⚠ Resolved config is seeded into project_meta for runtime access
  */
 
-import { readFileSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { join, dirname } from 'node:path';
 import { Database } from 'bun:sqlite';
 import type { ActivationMode } from '../types.js';
 import {
@@ -105,6 +105,36 @@ function readJsonFile(filePath: string): Record<string, unknown> | null {
     return null;
   } catch {
     return null;
+  }
+}
+
+// ─── Default Config Auto-Creation (CP-022.01) ──────────────
+
+/** User-facing default sams.json content. Minimal subset of SamsConfig. */
+const DEFAULT_SAMS_JSON = {
+  hook_enabled: true,
+  activation_mode: 'hybrid',
+  state_update_agents: ['state-manager'],
+  sams_excluded_agents: [] as string[],
+  injection_max_tokens: 25000,
+};
+
+/**
+ * Create a default global sams.json if none exists.
+ * Creates parent directories as needed. Silently ignores write failures
+ * (e.g., read-only filesystem).
+ *
+ * @param globalPath - Full path to the global sams.json
+ */
+export function createDefaultSamsConfig(globalPath: string): void {
+  try {
+    const dir = dirname(globalPath);
+    if (!existsSync(dir)) {
+      mkdirSync(dir, { recursive: true });
+    }
+    writeFileSync(globalPath, JSON.stringify(DEFAULT_SAMS_JSON, null, 2) + '\n', 'utf-8');
+  } catch {
+    // Silently ignore — config creation is best-effort
   }
 }
 
@@ -214,7 +244,12 @@ export function resolveConfig(projectPath: string): SamsConfig {
       ? (process.env.APPDATA ?? join(process.env.HOME ?? '', 'AppData', 'Roaming'))
       : join(process.env.HOME ?? '', '.config'));
   const globalPath = join(xdgConfigHome, 'opencode', 'sams.json');
-  const globalOverrides = readJsonFile(globalPath);
+  let globalOverrides = readJsonFile(globalPath);
+  if (!globalOverrides) {
+    // Auto-create default sams.json (CP-022.01, SPEC §2.7 step 1c)
+    createDefaultSamsConfig(globalPath);
+    globalOverrides = readJsonFile(globalPath);
+  }
   if (globalOverrides) {
     config = applyOverrides(config, globalOverrides);
   }

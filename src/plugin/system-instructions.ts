@@ -21,6 +21,7 @@ import {
   loadStateUpdateInstructions,
   loadSetupInstructions,
 } from '../prompts/loader.js';
+import type { SessionManager } from './session.js';
 
 // ─── Types ───────────────────────────────────────────────────
 
@@ -271,23 +272,46 @@ try {
   SETUP_INSTRUCTIONS = '[SAMS Setup] SAMS plugin is installed but state_update_agents is not configured. Discuss with user which agents should help with state updates.';
 }
 
+// ─── Agent Name Resolution ───────────────────────────────────
+
+/**
+ * Resolve agent name from the session tree.
+ * The session tree is populated by messages.transform (which fires before
+ * system.transform on subsequent calls) and by tool.execute.after (delegation tracking).
+ *
+ * Returns the agent name if found in the session tree, or 'primary' as fallback.
+ * Exported for use by the plugin index.ts hook handler.
+ */
+export function getAgentNameForSession(
+  sessionId: string,
+  sessionManager: SessionManager,
+): string {
+  const node = sessionManager.getSessionTree().get(sessionId);
+  return node?.agentName ?? 'primary';
+}
+
 // ─── System Transform Handler ────────────────────────────────
 
 /**
- * Handle the experimental.chat.system.transform hook.
- * Composes and appends SAMS instructions from modular layers.
+ * Build the SAMS instruction string for a given agent.
+ * Returns the complete SAMS instruction block (base + optionally state-update or setup,
+ * joined with newlines), or null if the agent is excluded.
+ *
+ * The caller (hook handler in index.ts) is responsible for pushing the returned string
+ * onto the output.system array — this function does NOT receive or modify existing
+ * system content. This aligns with the OpenCode plugin mutation pattern (CP-022.02)
+ * where output.system is string[] and must be mutated in-place via push().
  */
-export function handleSystemTransform(
-  system: string,
+export function buildInstructions(
   agentName: string,
   config: StateUpdateAgentsConfig,
   excludedAgents: Set<string>,
   sessionIsSubagent?: boolean, // from session.parentID !== undefined
-): string {
+): string | null {
   const layers = determineAgentLayers(agentName, config, excludedAgents, sessionIsSubagent);
 
   if (layers.excluded) {
-    return system; // No injection for excluded agents
+    return null; // No injection for excluded agents
   }
 
   const parts: string[] = [];
@@ -305,7 +329,7 @@ export function handleSystemTransform(
     parts.push(SETUP_INSTRUCTIONS);
   }
 
-  return system + '\n\n' + parts.join('\n\n');
+  return parts.join('\n\n');
 }
 
 // ─── SystemInstructionHandler Class ──────────────────────────
@@ -328,11 +352,12 @@ export class SystemInstructionHandler {
   }
 
   /**
-   * Process the system.transform hook call.
+   * Get the SAMS instruction string for an agent.
+   * Returns the complete instruction block to push onto output.system, or null if excluded.
    * sessionIsSubagent: derived from session.parentID !== undefined when available.
    */
-  transform(system: string, agentName: string, sessionIsSubagent?: boolean): string {
-    return handleSystemTransform(system, agentName, this.config, this.excludedAgents, sessionIsSubagent);
+  getInstructions(agentName: string, sessionIsSubagent?: boolean): string | null {
+    return buildInstructions(agentName, this.config, this.excludedAgents, sessionIsSubagent);
   }
 
   /** Check if an agent is excluded from all SAMS functionality */

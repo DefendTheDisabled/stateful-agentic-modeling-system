@@ -1,6 +1,7 @@
 /**
  * Module 8 — Message Handler Tests
  *
+ * CP-022: Updated for correct OpenCode message format { info, parts }.
  * Tests for MessageHandler: first call injection, subsequent call activation,
  * empty messages, missing sessionId, post-compaction re-injection.
  */
@@ -8,7 +9,7 @@
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { MessageHandler } from '../../src/plugin/message.js';
-import type { TransformOutput, TransformMessage, MessageHandlerDeps } from '../../src/plugin/message.js';
+import type { TransformOutput, OpenCodeMessage, MessageHandlerDeps } from '../../src/plugin/message.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { createTestDb, seedProjectMeta, seedEntries, cleanupDb } from '../fixtures/test-helpers.js';
@@ -28,23 +29,67 @@ describe('MessageHandler', () => {
     });
   }
 
-  function makeOutput(messages: TransformMessage[]): TransformOutput {
+  function makeOutput(messages: OpenCodeMessage[]): TransformOutput {
     return { messages };
   }
 
-  function makeUserMessage(content: string, sessionId?: string): TransformMessage {
+  /**
+   * Create a user message in OpenCode { info, parts } format.
+   */
+  function makeUserMessage(content: string, sessionId?: string): OpenCodeMessage {
     return {
-      role: 'user',
-      content,
-      info: sessionId ? { sessionID: sessionId } : undefined,
+      info: {
+        sessionID: sessionId ?? '',
+        role: 'user',
+        id: `msg-user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        agent: 'build',
+      },
+      parts: [{ type: 'text', text: content }],
     };
   }
 
-  function makeSystemMessage(content: string, sessionId?: string): TransformMessage {
+  /**
+   * Create an assistant message in OpenCode { info, parts } format.
+   */
+  function makeAssistantMessage(content: string, sessionId?: string): OpenCodeMessage {
     return {
-      role: 'system',
-      content,
-      info: sessionId ? { sessionID: sessionId } : undefined,
+      info: {
+        sessionID: sessionId ?? '',
+        role: 'assistant',
+        id: `msg-asst-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        agent: 'build',
+      },
+      parts: [{ type: 'text', text: content }],
+    };
+  }
+
+  /**
+   * Create a SAMS injection message (role: 'user', agent: 'sams').
+   * This is how SAMS injects content — no 'system' role exists.
+   */
+  function makeSamsInjectionMessage(content: string, sessionId?: string): OpenCodeMessage {
+    return {
+      info: {
+        sessionID: sessionId ?? '',
+        role: 'user',
+        id: `sams-injection-${Date.now()}`,
+        agent: 'sams',
+      },
+      parts: [{ type: 'text', text: content }],
+    };
+  }
+
+  /**
+   * Create a message with no sessionID in info (for missing sessionId tests).
+   */
+  function makeMessageNoSession(content: string): OpenCodeMessage {
+    return {
+      info: {
+        sessionID: '',
+        role: 'user',
+        id: `msg-nosess-${Date.now()}`,
+      },
+      parts: [{ type: 'text', text: content }],
     };
   }
 
@@ -81,7 +126,7 @@ describe('MessageHandler', () => {
   describe('missing sessionId', () => {
     test('returns output unchanged when no sessionId in messages', async () => {
       const output = makeOutput([
-        { role: 'user', content: 'Hello' },
+        makeMessageNoSession('Hello'),
       ]);
 
       const result = await handler.handleTransform({}, output);
@@ -114,12 +159,17 @@ describe('MessageHandler', () => {
 
       const result = await handler.handleTransform({}, output);
 
-      // Should have prepended a system message with <sams:state
+      // Should have prepended a message with <sams:state via unshift (CP-022.02)
       expect(result.messages.length).toBeGreaterThan(1);
-      const systemMsg = result.messages[0];
-      expect(systemMsg.role).toBe('system');
-      expect(typeof systemMsg.content).toBe('string');
-      expect((systemMsg.content as string)).toContain('<sams:state');
+      const samsMsg = result.messages[0];
+      // CP-022.03: Message is { info, parts } format
+      expect(samsMsg.info.agent).toBe('sams');
+      expect(samsMsg.info.role).toBe('user'); // No 'system' role in OpenCode
+      const samsText = samsMsg.parts
+        .filter(p => p.type === 'text')
+        .map(p => (p as any).text)
+        .join('');
+      expect(samsText).toContain('<sams:state');
     });
 
     test('marks session_injected = true after injection', async () => {
@@ -139,23 +189,26 @@ describe('MessageHandler', () => {
       const output1 = makeOutput([
         makeUserMessage('First message', 'ses_idem'),
       ]);
-      const result1 = await handler.handleTransform({}, output1);
-      const firstLength = result1.messages.length;
+      await handler.handleTransform({}, output1);
 
       // Second call — create fresh output with sams:state marker
       const output2 = makeOutput([
-        makeSystemMessage('<sams:state project="test">\nState content\n</sams:state>', 'ses_idem'),
+        makeSamsInjectionMessage(
+          '<sams:state project="test">\nState content\n</sams:state>',
+          'ses_idem',
+        ),
         makeUserMessage('Second message', 'ses_idem'),
       ]);
       const result2 = await handler.handleTransform({}, output2);
 
       // Should NOT have added another <sams:state injection
       // (session_injected is true, and markers are present)
-      const systemMessages = result2.messages.filter(
-        m => m.role === 'system' && typeof m.content === 'string' && (m.content as string).includes('<sams:state')
-      );
+      const samsStateMessages = result2.messages.filter(m => {
+        const text = handler.getMessageText(m);
+        return text?.includes('<sams:state') ?? false;
+      });
       // At most the one that was already there
-      expect(systemMessages.length).toBeLessThanOrEqual(1);
+      expect(samsStateMessages.length).toBeLessThanOrEqual(1);
     });
 
     test('runs maintenance check if session_index % 20 === 0', async () => {
@@ -172,6 +225,29 @@ describe('MessageHandler', () => {
 
       const ctx = sessionManager.getSession('ses_maint');
       expect(ctx!.session_index).toBe(20);
+    });
+
+    test('CP-022.02: injection uses unshift (in-place mutation), not array replacement', async () => {
+      seedEntries(db, GOLDEN_ENTRIES.slice(0, 3));
+
+      const originalMessages = [
+        makeUserMessage('What is the case theory?', 'ses_mutation'),
+      ];
+      const output = makeOutput(originalMessages);
+
+      // Keep a reference to the SAME array
+      const messagesRef = output.messages;
+
+      await handler.handleTransform({}, output);
+
+      // The SAME array reference must have been mutated (not replaced)
+      expect(output.messages).toBe(messagesRef);
+
+      // And should have more items now (injection was prepended)
+      if (messagesRef.length > 1) {
+        // Verify it was unshifted (first element is SAMS injection)
+        expect(messagesRef[0].info.agent).toBe('sams');
+      }
     });
   });
 
@@ -191,7 +267,10 @@ describe('MessageHandler', () => {
 
       // Second call with sams:state markers present
       const output2 = makeOutput([
-        makeSystemMessage('<sams:state project="test">content</sams:state>', 'ses_act'),
+        makeSamsInjectionMessage(
+          '<sams:state project="test">content</sams:state>',
+          'ses_act',
+        ),
         makeUserMessage('What about the deposition timeline?', 'ses_act'),
       ]);
 
@@ -208,16 +287,45 @@ describe('MessageHandler', () => {
 
       // Second call with only assistant messages + markers
       const output2 = makeOutput([
-        makeSystemMessage('<sams:state project="test">content</sams:state>', 'ses_nonuser'),
-        { role: 'assistant', content: 'I can help with that', info: { sessionID: 'ses_nonuser' } },
+        makeSamsInjectionMessage(
+          '<sams:state project="test">content</sams:state>',
+          'ses_nonuser',
+        ),
+        makeAssistantMessage('I can help with that', 'ses_nonuser'),
       ]);
 
       const result = await handler.handleTransform({}, output2);
       // No activation notification should be added for non-user messages
-      const activationMsgs = result.messages.filter(
-        m => typeof m.content === 'string' && (m.content as string).includes('<sams:activation')
-      );
+      const activationMsgs = result.messages.filter(m => {
+        const text = handler.getMessageText(m);
+        return text?.includes('<sams:activation') ?? false;
+      });
       expect(activationMsgs.length).toBe(0);
+    });
+
+    test('CP-022.02: activation appends via push (in-place mutation)', async () => {
+      seedEntries(db, GOLDEN_ENTRIES.slice(0, 3));
+
+      // First call — injection
+      await handler.handleTransform({}, makeOutput([
+        makeUserMessage('Hello', 'ses_push'),
+      ]));
+
+      // Second call with markers present
+      const secondMessages = [
+        makeSamsInjectionMessage(
+          '<sams:state project="test">content</sams:state>',
+          'ses_push',
+        ),
+        makeUserMessage('Tell me about the case theory depositions', 'ses_push'),
+      ];
+      const output2 = makeOutput(secondMessages);
+      const messagesRef = output2.messages;
+
+      await handler.handleTransform({}, output2);
+
+      // The SAME array reference must have been used (not replaced)
+      expect(output2.messages).toBe(messagesRef);
     });
   });
 
@@ -238,9 +346,10 @@ describe('MessageHandler', () => {
       expect(ctx!.session_injected).toBe(true);
 
       // Verify first injection had sams:state
-      const firstInjection = result1.messages.find(
-        m => m.role === 'system' && typeof m.content === 'string' && (m.content as string).includes('<sams:state')
-      );
+      const firstInjection = result1.messages.find(m => {
+        const text = handler.getMessageText(m);
+        return text?.includes('<sams:state') ?? false;
+      });
       expect(firstInjection).toBeTruthy();
 
       // Simulate post-compaction: no <sams:state markers in messages
@@ -251,9 +360,7 @@ describe('MessageHandler', () => {
 
       const result2 = await handler.handleTransform({}, output2);
 
-      // After post-compaction re-injection, there should be a system message
-      // (re-injection runs the full pipeline which may or may not produce content
-      // depending on DB state — the key test is that the code path executes without error)
+      // After post-compaction re-injection, there should be a message
       expect(result2).toBeTruthy();
       expect(result2.messages.length).toBeGreaterThanOrEqual(1);
     });
@@ -266,37 +373,136 @@ describe('MessageHandler', () => {
 
       // Second call WITH markers present — should NOT re-inject
       const output2 = makeOutput([
-        makeSystemMessage('<sams:state project="test">existing state</sams:state>', 'ses_noreinj'),
+        makeSamsInjectionMessage(
+          '<sams:state project="test">existing state</sams:state>',
+          'ses_noreinj',
+        ),
         makeUserMessage('Continue', 'ses_noreinj'),
       ]);
 
       const result = await handler.handleTransform({}, output2);
       // Should not have double-injected — at most the original marker message
-      const samsStateCount = result.messages.filter(
-        m => typeof m.content === 'string' && (m.content as string).includes('<sams:state')
-      ).length;
+      const samsStateCount = result.messages.filter(m => {
+        const text = handler.getMessageText(m);
+        return text?.includes('<sams:state') ?? false;
+      }).length;
       expect(samsStateCount).toBeLessThanOrEqual(1);
     });
   });
 
-  // ─── Multi-Part Content ───────────────────────────────
+  // ─── OpenCode Message Format (CP-022.03) ──────────────
 
-  describe('multi-part content', () => {
-    test('handles messages with content array', async () => {
-      const output = makeOutput([
+  describe('OpenCode message format (CP-022.03)', () => {
+    test('getMessageText extracts text from parts array', () => {
+      const msg = makeUserMessage('Hello world', 'ses_fmt');
+      const text = handler.getMessageText(msg);
+      expect(text).toBe('Hello world');
+    });
+
+    test('getMessageText joins multiple text parts', () => {
+      const msg: OpenCodeMessage = {
+        info: { sessionID: 'ses_multi', role: 'user', id: 'msg-multi', agent: 'build' },
+        parts: [
+          { type: 'text', text: 'First part' },
+          { type: 'text', text: 'Second part' },
+        ],
+      };
+      const text = handler.getMessageText(msg);
+      expect(text).toBe('First part\nSecond part');
+    });
+
+    test('getMessageText returns null for messages with no text parts', () => {
+      const msg: OpenCodeMessage = {
+        info: { sessionID: 'ses_notxt', role: 'assistant', id: 'msg-notxt', agent: 'build' },
+        parts: [
+          { type: 'tool', tool: 'read', state: { status: 'completed', output: 'file content' } },
+        ],
+      };
+      const text = handler.getMessageText(msg);
+      expect(text).toBeNull();
+    });
+
+    test('getMessageText returns null for empty parts', () => {
+      const msg: OpenCodeMessage = {
+        info: { sessionID: 'ses_empty', role: 'user', id: 'msg-empty', agent: 'build' },
+        parts: [],
+      };
+      const text = handler.getMessageText(msg);
+      expect(text).toBeNull();
+    });
+
+    test('extractSessionId gets sessionID from info', () => {
+      const messages = [makeUserMessage('Hello', 'ses_extract_001')];
+      const id = handler.extractSessionId(messages);
+      expect(id).toBe('ses_extract_001');
+    });
+
+    test('findLatestUserMessage checks info.role', () => {
+      const messages = [
+        makeUserMessage('First question', 'ses_find'),
+        makeAssistantMessage('Response', 'ses_find'),
+        makeUserMessage('Follow up question', 'ses_find'),
+      ];
+      const latest = handler.findLatestUserMessage(messages);
+      expect(latest).toBeTruthy();
+      const text = handler.getMessageText(latest!);
+      expect(text).toBe('Follow up question');
+    });
+
+    test('createInjectionMessage creates correct OpenCode format', () => {
+      const msg = handler.createInjectionMessage('Test content', 'ses_create');
+      expect(msg.info.role).toBe('user');
+      expect(msg.info.sessionID).toBe('ses_create');
+      expect(msg.info.agent).toBe('sams');
+      expect(msg.info.id).toMatch(/^sams-injection-/);
+      expect(msg.parts).toHaveLength(1);
+      expect(msg.parts[0].type).toBe('text');
+      expect((msg.parts[0] as any).text).toBe('Test content');
+    });
+
+    test('handles messages with tool parts in turn building', () => {
+      const messages: OpenCodeMessage[] = [
+        makeUserMessage('Read the file', 'ses_tool'),
         {
-          role: 'user',
-          content: [
-            { type: 'text', text: 'Hello world' },
-            { type: 'image', data: 'base64...' },
+          info: { sessionID: 'ses_tool', role: 'assistant', id: 'msg-asst-tool', agent: 'build' },
+          parts: [
+            { type: 'text', text: 'Let me read that file for you.' },
+            {
+              type: 'tool',
+              tool: 'read',
+              callID: 'call-001',
+              state: {
+                status: 'completed',
+                input: { path: '/test/file.ts' },
+                output: 'File content here with enough text to pass the length check for extraction',
+              },
+            },
           ],
-          info: { sessionID: 'ses_multipart' },
         },
-      ]);
+      ];
 
-      const result = await handler.handleTransform({}, output);
-      expect(result).toBeTruthy();
-      expect(sessionManager.hasSession('ses_multipart')).toBe(true);
+      const turns = handler.getRecentTurns(messages);
+      expect(turns).toHaveLength(1);
+      expect(turns[0].userMessage).toBe('Read the file');
+      expect(turns[0].assistantProse.length).toBeGreaterThan(0);
+      expect(turns[0].toolCallArgs.length).toBeGreaterThan(0);
+      expect(turns[0].toolCallArgs[0]).toContain('/test/file.ts');
+    });
+
+    test('needsReInjection scans parts for sams:state markers', () => {
+      const withMarkers = [
+        makeSamsInjectionMessage(
+          '<sams:state project="test">content</sams:state>',
+          'ses_markers',
+        ),
+        makeUserMessage('Hello', 'ses_markers'),
+      ];
+      expect(handler.needsReInjection(withMarkers)).toBe(false);
+
+      const withoutMarkers = [
+        makeUserMessage('Hello after compaction', 'ses_nomarkers'),
+      ];
+      expect(handler.needsReInjection(withoutMarkers)).toBe(true);
     });
   });
 

@@ -43,6 +43,13 @@ import { getState, executeSamsSQL } from '../read/tools.js';
 import { computeContentHash } from '../injection/anti-feedback.js';
 import { STORAGE_STRENGTH_CAP } from '../constants.js';
 import { rateRetrieval } from '../read/feedback.js';
+import {
+  VersionConflictError,
+  EntrySupersededError,
+  ProtectedEntryError,
+  ValidationError,
+  SqlSecurityError,
+} from '../errors.js';
 import { executeFileSearchAsync } from '../files/search.js';
 import {
   sessionList,
@@ -175,6 +182,28 @@ function logMode3Retrievals(
   }
 }
 
+// ─── Business Error Detection (CP-022.11) ───────────────────
+
+/**
+ * Check if an error is a known business-logic error that should be returned
+ * as a JSON string to the agent (not thrown to crash the tool).
+ *
+ * Business errors: version conflict, superseded entry, protected entry,
+ * validation failure, SQL security violation.
+ *
+ * Unexpected errors (DB corruption, null pointer, etc.) should propagate
+ * so OpenCode's tool framework handles them correctly.
+ */
+function isBusinessError(e: unknown): boolean {
+  return (
+    e instanceof VersionConflictError ||
+    e instanceof EntrySupersededError ||
+    e instanceof ProtectedEntryError ||
+    e instanceof ValidationError ||
+    e instanceof SqlSecurityError
+  );
+}
+
 // ─── Tool Definitions ───────────────────────────────────────
 
 /**
@@ -226,7 +255,11 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         );
         return JSON.stringify(result);
       } catch (e: unknown) {
-        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+        // CP-022.11: Only catch business errors; let unexpected errors propagate
+        if (isBusinessError(e)) {
+          return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+        }
+        throw e;
       }
     },
   };
@@ -267,7 +300,11 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         );
         return JSON.stringify(result);
       } catch (e: unknown) {
-        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+        // CP-022.11: Only catch business errors; let unexpected errors propagate
+        if (isBusinessError(e)) {
+          return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+        }
+        throw e;
       }
     },
   };
@@ -304,7 +341,11 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         );
         return JSON.stringify(result);
       } catch (e: unknown) {
-        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+        // CP-022.11: Only catch business errors; let unexpected errors propagate
+        if (isBusinessError(e)) {
+          return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+        }
+        throw e;
       }
     },
   };
@@ -335,7 +376,11 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         );
         return JSON.stringify(result);
       } catch (e: unknown) {
-        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+        // CP-022.11: Only catch business errors; let unexpected errors propagate
+        if (isBusinessError(e)) {
+          return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+        }
+        throw e;
       }
     },
   };
@@ -362,7 +407,11 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         );
         return JSON.stringify(result);
       } catch (e: unknown) {
-        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+        // CP-022.11: Only catch business errors (SQL security violations); let unexpected errors propagate
+        if (isBusinessError(e)) {
+          return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+        }
+        throw e;
       }
     },
   };
@@ -388,7 +437,11 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         );
         return JSON.stringify(result);
       } catch (e: unknown) {
-        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+        // CP-022.11: Only catch business errors; let unexpected errors propagate
+        if (isBusinessError(e)) {
+          return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+        }
+        throw e;
       }
     },
   };

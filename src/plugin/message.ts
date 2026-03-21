@@ -2,6 +2,16 @@
  * Module 8 — Message Handler (§2.7)
  * Handles messages.transform hook for Mode 1 injection and Mode 2 activation.
  *
+ * CP-022: Rewritten for correct OpenCode message format:
+ *   Messages are { info: Message; parts: Part[] }[]
+ *   - info has: sessionID, role ('user'|'assistant'), id, agent
+ *   - parts is a discriminated union: TextPart (type:'text'), ToolPart (type:'tool'), etc.
+ *   - NO role:'system', NO role:'tool', NO tool_use/tool_result part types
+ *
+ * ⚠ MUTATION PATTERN (CP-022.02): Only in-place mutations are visible.
+ *   output.messages.unshift(msg) — NOT output.messages = [msg, ...old]
+ *   output.messages.push(msg) — NOT output.messages = [...old, msg]
+ *
  * ⚠ messages.transform is self-sufficient for session detection (HM-07-002)
  * ⚠ Idempotency — check for existing injection before adding (HM-08-002)
  * ⚠ First call → Mode 1 injection. Subsequent → Mode 2 activation.
@@ -31,37 +41,39 @@ import { checkActivation, resetInjectionLogForCompaction } from '../activation/e
 import { shouldRunMaintenance, runProgrammaticMaintenance } from '../lifecycle/maintenance.js';
 import { SessionManager } from './session.js';
 
-// ─── Types ───────────────────────────────────────────────────
+// ─── Types ───────────────────────────────────────────────
 
-/** Minimal message shape expected from messages.transform */
-export interface TransformMessage {
-  role: string;
-  content: string | TransformContentPart[];
-  info?: {
-    sessionID?: string;
+/**
+ * OpenCode message shape from messages.transform hook.
+ * Messages are { info: Message; parts: Part[] }
+ */
+export interface OpenCodeMessage {
+  info: {
+    sessionID: string;
+    role: 'user' | 'assistant';
+    id: string;
+    agent?: string;
     [key: string]: unknown;
   };
-  [key: string]: unknown;
+  parts: OpenCodePart[];
 }
 
-/** Content part shape (for multi-part messages) */
-interface TransformContentPart {
-  type: string;
-  text?: string;
-  /** Tool name for tool_use parts */
-  name?: string;
-  /** Tool input for tool_use parts */
-  input?: Record<string, unknown>;
-  /** Tool use ID for correlation */
-  tool_use_id?: string;
-  [key: string]: unknown;
-}
+/**
+ * Part discriminated union — covers TextPart, ToolPart, and catch-all.
+ */
+export type OpenCodePart =
+  | { type: 'text'; text: string; [key: string]: unknown }
+  | { type: 'tool'; tool: string; callID?: string; state?: { status?: string; input?: Record<string, unknown>; output?: string; [key: string]: unknown }; [key: string]: unknown }
+  | { type: string; [key: string]: unknown };
 
 /** Transform output as passed by the hook system */
 export interface TransformOutput {
-  messages: TransformMessage[];
+  messages: OpenCodeMessage[];
   [key: string]: unknown;
 }
+
+// Keep legacy type alias for any external references
+export type TransformMessage = OpenCodeMessage;
 
 /** Core dependencies injected into the MessageHandler */
 export interface MessageHandlerDeps {
@@ -96,12 +108,12 @@ export interface MessageHandlerDeps {
  *    a. Run injection (Mode 1 — sams_get_context)
  *    b. Check maintenance: shouldRunMaintenance(sessionIndex) → runProgrammaticMaintenance
  *    c. Mark session_injected = true
- *    d. Prepend injection content to system message
+ *    d. Prepend injection content via unshift (CP-022.02)
  * 5. Subsequent calls:
  *    a. Check for post-compaction re-injection need
  *    b. Run activation: checkActivation(db, message, role, sessionContext, recentMessages)
- *    c. If activation fires: append notification to messages
- * 6. Return modified output
+ *    c. If activation fires: append notification via push (CP-022.02)
+ * 6. Return modified output (though callers use the mutated original)
  */
 export class MessageHandler {
   private readonly deps: MessageHandlerDeps;
@@ -117,7 +129,7 @@ export class MessageHandler {
 
   /**
    * Process messages.transform: Mode 1 injection (first call) + Mode 2 activation (subsequent).
-   * Returns modified output with injected/activation content.
+   * Mutates output.messages in-place (CP-022.02).
    */
   async handleTransform(
     _input: Record<string, unknown>,
@@ -173,16 +185,14 @@ export class MessageHandler {
   /**
    * Extract session ID from messages.
    * Per §2.7: `output.messages[0].info.sessionID`
-   * Uses runtime property access since type declarations may not include it.
    */
-  private extractSessionId(messages: TransformMessage[]): string | null {
+  extractSessionId(messages: OpenCodeMessage[]): string | null {
     if (messages.length === 0) return null;
 
     const firstMessage = messages[0];
-    // Runtime property access — may not be in type declarations (§2.7)
-    const info = (firstMessage as any)?.info;
-    if (info?.sessionID) {
-      return String(info.sessionID);
+    const sessionID = firstMessage?.info?.sessionID;
+    if (sessionID) {
+      return String(sessionID);
     }
 
     return null;
@@ -194,7 +204,7 @@ export class MessageHandler {
    * 1. Check/run maintenance (BEFORE injection per SPEC §3.16 step 1c)
    * 2. Run injection pipeline (getContext)
    * 3. Mark session_injected = true
-   * 4. Prepend injection to messages
+   * 4. Prepend injection to messages via unshift (CP-022.02)
    */
   private async handleFirstCall(
     output: TransformOutput,
@@ -239,13 +249,11 @@ export class MessageHandler {
       context.entries_loaded = injectionResult.metadata.tier_1_entries +
         injectionResult.metadata.tier_2_entries;
 
-      // 4. Prepend injection content to messages
+      // 4. Prepend injection content to messages via unshift (CP-022.02)
       const injectionMarkdown = this.formatInjectionPayload(injectionResult);
       if (injectionMarkdown) {
-        output.messages = [
-          this.createSystemMessage(injectionMarkdown),
-          ...output.messages,
-        ];
+        const samsMsg = this.createInjectionMessage(injectionMarkdown, context.session_id);
+        output.messages.unshift(samsMsg);
       }
     } catch (err) {
       console.error('[SAMS] Injection error:', err instanceof Error ? err.message : String(err));
@@ -282,13 +290,11 @@ export class MessageHandler {
         this.deps.federationDb,
       );
 
-      // Step 3: Prepend re-injection
+      // Step 3: Prepend re-injection via unshift (CP-022.02)
       const injectionMarkdown = this.formatInjectionPayload(injectionResult);
       if (injectionMarkdown) {
-        output.messages = [
-          this.createSystemMessage(injectionMarkdown),
-          ...output.messages,
-        ];
+        const samsMsg = this.createInjectionMessage(injectionMarkdown, context.session_id);
+        output.messages.unshift(samsMsg);
       }
     } catch (err) {
       console.error('[SAMS] Post-compaction re-injection error:', err instanceof Error ? err.message : String(err));
@@ -305,7 +311,7 @@ export class MessageHandler {
   private async handleActivation(
     output: TransformOutput,
     context: SessionContext,
-    messages: TransformMessage[],
+    messages: OpenCodeMessage[],
   ): Promise<TransformOutput> {
     // ─── Undo detection (§6.11.7) ──────────────────
     if (this.detectUndo(messages, context)) {
@@ -347,11 +353,12 @@ export class MessageHandler {
       );
 
       if (result?.activated && result.notification_text) {
-        // Append activation notification to messages (Mode 2 — notification, HM-05-008)
-        output.messages = [
-          ...output.messages,
-          this.createSystemMessage(result.notification_text),
-        ];
+        // Append activation notification via push (CP-022.02 — Mode 2 notification, HM-05-008)
+        const notifMsg = this.createInjectionMessage(
+          result.notification_text,
+          context.session_id,
+        );
+        output.messages.push(notifMsg);
       }
     } catch (err) {
       console.warn('[SAMS] Activation error:', err instanceof Error ? err.message : String(err));
@@ -365,7 +372,7 @@ export class MessageHandler {
    * Detects by absence of <sams:state markers in message array.
    * Per §2.7: If session_injected is true but markers are absent, compaction occurred.
    */
-  private needsReInjection(messages: TransformMessage[]): boolean {
+  needsReInjection(messages: OpenCodeMessage[]): boolean {
     for (const msg of messages) {
       const text = this.getMessageText(msg);
       if (text && text.includes('<sams:state')) {
@@ -375,31 +382,34 @@ export class MessageHandler {
     return true; // Markers absent — compaction likely occurred
   }
 
-  /** Extract the latest user prompt from the message array */
-  private extractLatestUserPrompt(messages: TransformMessage[]): string | undefined {
+  /**
+   * Extract the latest user prompt from the message array.
+   * Checks msg.info.role === 'user' and extracts text from parts.
+   */
+  extractLatestUserPrompt(messages: OpenCodeMessage[]): string | undefined {
     for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === 'user') {
+      if (messages[i]?.info?.role === 'user') {
         return this.getMessageText(messages[i]) ?? undefined;
       }
     }
     return undefined;
   }
 
-  /** Find the latest user message */
-  private findLatestUserMessage(messages: TransformMessage[]): TransformMessage | null {
+  /** Find the latest user message (checks msg.info.role) */
+  findLatestUserMessage(messages: OpenCodeMessage[]): OpenCodeMessage | null {
     for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === 'user') {
+      if (messages[i]?.info?.role === 'user') {
         return messages[i];
       }
     }
     return null;
   }
 
-  /** Get recent user messages for activation sliding window (legacy) */
-  private getRecentUserMessages(messages: TransformMessage[]): string[] {
+  /** Get recent user message texts for activation sliding window (legacy) */
+  getRecentUserMessages(messages: OpenCodeMessage[]): string[] {
     const userMessages: string[] = [];
     for (const msg of messages) {
-      if (msg.role === 'user') {
+      if (msg?.info?.role === 'user') {
         const text = this.getMessageText(msg);
         if (text) {
           userMessages.push(text);
@@ -413,15 +423,17 @@ export class MessageHandler {
    * Build Turn objects from the message array (§6.11.1, CP-016).
    * A turn starts with a user message and includes all subsequent messages
    * until the next user message. Returns the last ACTIVATION_KEYWORD_WINDOW turns.
+   *
+   * CP-022.03: Uses msg.info.role, iterates msg.parts for text/tool extraction.
    */
-  private getRecentTurns(messages: TransformMessage[]): Turn[] {
+  getRecentTurns(messages: OpenCodeMessage[]): Turn[] {
     const turns: Turn[] = [];
     let currentTurn: Turn | null = null;
-    // Track last tool_use name for correlating tool results
-    let lastToolUseName: string | null = null;
 
     for (const msg of messages) {
-      if (msg.role === 'user') {
+      const role = msg?.info?.role;
+
+      if (role === 'user') {
         if (currentTurn) turns.push(currentTurn);
         const text = this.getMessageText(msg) ?? '';
         currentTurn = {
@@ -431,37 +443,38 @@ export class MessageHandler {
           assistantProse: [],
           readToolOutputs: [],
         };
-        lastToolUseName = null;
-      } else if (currentTurn) {
-        if (msg.role === 'assistant') {
-          if (Array.isArray(msg.content)) {
-            for (const part of msg.content) {
-              if (part.type === 'text' && part.text) {
-                const stripped = stripSAMSMarkers(part.text);
-                if (stripped.length >= 10) {
-                  currentTurn.assistantProse.push(stripped);
-                }
-              } else if (part.type === 'tool_use') {
-                lastToolUseName = part.name ?? null;
-                const args = this.extractToolArgs(part);
-                if (args) {
-                  currentTurn.toolCallArgs.push(args);
-                }
-              }
-            }
-          } else if (typeof msg.content === 'string') {
-            const stripped = stripSAMSMarkers(msg.content);
+      } else if (role === 'assistant' && currentTurn) {
+        // Extract text and tool info from parts
+        for (const part of (msg.parts ?? [])) {
+          if (part.type === 'text' && 'text' in part && (part as any).text) {
+            const stripped = stripSAMSMarkers((part as any).text);
             if (stripped.length >= 10) {
               currentTurn.assistantProse.push(stripped);
             }
-          }
-        } else if (msg.role === 'tool') {
-          // Check if preceding tool call was a read-type tool
-          const toolName = (msg as any).tool_name ?? (msg as any).name ?? lastToolUseName ?? '';
-          if (this.isReadTypeTool(toolName)) {
-            const text = this.getMessageText(msg);
-            if (text && text.length >= 10) {
-              currentTurn.readToolOutputs.push(stripSAMSMarkers(text));
+          } else if (part.type === 'tool' && 'tool' in part) {
+            const toolPart = part as { type: 'tool'; tool: string; state?: { status?: string; input?: Record<string, unknown>; output?: string } };
+            const toolName = toolPart.tool ?? '';
+
+            // Extract tool call args from input
+            if (toolPart.state?.input) {
+              const args = Object.values(toolPart.state.input)
+                .filter((v): v is string => typeof v === 'string')
+                .join(' ');
+              if (args) {
+                currentTurn.toolCallArgs.push(args);
+              }
+            }
+
+            // Extract read-type tool outputs
+            if (
+              toolPart.state?.status === 'completed' &&
+              toolPart.state?.output &&
+              this.isReadTypeTool(toolName)
+            ) {
+              const output = toolPart.state.output;
+              if (output.length >= 10) {
+                currentTurn.readToolOutputs.push(stripSAMSMarkers(output));
+              }
             }
           }
         }
@@ -470,18 +483,6 @@ export class MessageHandler {
     if (currentTurn) turns.push(currentTurn);
 
     return turns.slice(-ACTIVATION_KEYWORD_WINDOW);
-  }
-
-  /**
-   * Extract relevant text from a tool_use content part (CP-016).
-   * Serializes string input values — file paths, queries, patterns.
-   */
-  private extractToolArgs(part: TransformContentPart): string {
-    const input = part.input;
-    if (!input) return '';
-    return Object.values(input)
-      .filter((v): v is string => typeof v === 'string')
-      .join(' ');
   }
 
   /**
@@ -496,10 +497,10 @@ export class MessageHandler {
    * If the array shrunk (count decreased) but SAMS markers are still present,
    * it's an undo (not compaction).
    */
-  private detectUndo(messages: TransformMessage[], context: SessionContext): boolean {
+  private detectUndo(messages: OpenCodeMessage[], context: SessionContext): boolean {
     const currentFingerprint = {
       count: messages.length,
-      lastId: (messages[messages.length - 1] as any)?.id ?? '',
+      lastId: messages[messages.length - 1]?.info?.id ?? '',
     };
 
     const previous = context.lastMessageFingerprint;
@@ -545,18 +546,21 @@ export class MessageHandler {
     console.warn('[SAMS] Undo detected: injection_log rolled back, stimulus window cleared');
   }
 
-  /** Extract text content from a message (handles string and multi-part content) */
-  private getMessageText(msg: TransformMessage): string | null {
-    if (typeof msg.content === 'string') {
-      return msg.content;
-    }
-    if (Array.isArray(msg.content)) {
-      return msg.content
-        .filter(part => part.type === 'text' && part.text)
-        .map(part => part.text!)
-        .join('\n');
-    }
-    return null;
+  /**
+   * Extract text content from an OpenCode message.
+   * Iterates msg.parts, filters for type === 'text', joins text fields.
+   * CP-022.03: No more msg.content access.
+   */
+  getMessageText(msg: OpenCodeMessage): string | null {
+    const parts = msg?.parts;
+    if (!parts || !Array.isArray(parts)) return null;
+
+    const textParts = parts
+      .filter(part => part.type === 'text' && 'text' in part && (part as any).text)
+      .map(part => (part as any).text as string);
+
+    if (textParts.length === 0) return null;
+    return textParts.join('\n');
   }
 
   /**
@@ -602,11 +606,25 @@ export class MessageHandler {
     return parts[parts.length - 1] ?? 'unknown';
   }
 
-  /** Create a system-role message for injection/notification */
-  private createSystemMessage(content: string): TransformMessage {
+  /**
+   * Create a SAMS injection/notification message in the correct OpenCode format.
+   * CP-022.03: Uses { info, parts } format with role: 'user' (no 'system' role in messages.transform).
+   * Tags with agent: 'sams' for identification.
+   */
+  createInjectionMessage(content: string, sessionId: string = ''): OpenCodeMessage {
     return {
-      role: 'system',
-      content,
+      info: {
+        role: 'user',
+        sessionID: sessionId,
+        id: `sams-injection-${Date.now()}`,
+        agent: 'sams',
+      },
+      parts: [
+        {
+          type: 'text',
+          text: content,
+        },
+      ],
     };
   }
 }

@@ -261,7 +261,14 @@ describe('samsPlugin', () => {
     tempDir = createTempDir('plugin-fn');
     const { samsPlugin } = await import('../../src/plugin/index.js');
 
-    const hooks = await samsPlugin({ directory: tempDir });
+    const hooks = await samsPlugin({
+      client: null as unknown,
+      project: null as unknown,
+      directory: tempDir,
+      worktree: tempDir,
+      serverUrl: new URL('http://localhost:3000'),
+      $: null as unknown,
+    });
 
     expect(hooks.tool).toBeDefined();
     const toolMap = hooks.tool as Record<string, unknown>;
@@ -276,7 +283,14 @@ describe('samsPlugin', () => {
     tempDir = createTempDir('plugin-hooks');
     const { samsPlugin } = await import('../../src/plugin/index.js');
 
-    const hooks = await samsPlugin({ directory: tempDir });
+    const hooks = await samsPlugin({
+      client: null as unknown,
+      project: null as unknown,
+      directory: tempDir,
+      worktree: tempDir,
+      serverUrl: new URL('http://localhost:3000'),
+      $: null as unknown,
+    });
 
     expect(hooks['experimental.chat.system.transform']).toBeDefined();
     expect(hooks['experimental.chat.messages.transform']).toBeDefined();

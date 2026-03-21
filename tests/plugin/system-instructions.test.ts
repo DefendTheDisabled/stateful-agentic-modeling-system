@@ -15,7 +15,8 @@ import {
   parseStateUpdateAgents,
   parseExcludedAgents,
   determineAgentLayers,
-  handleSystemTransform,
+  buildInstructions,
+  getAgentNameForSession,
   readProjectMetaConfig,
   SystemInstructionHandler,
 } from '../../src/plugin/system-instructions.js';
@@ -392,29 +393,28 @@ describe('determineAgentLayers', () => {
   });
 });
 
-// ─── System Transform Handler Tests ─────────────────────────
+// ─── buildInstructions Tests ────────────────────────────────
 
-describe('handleSystemTransform', () => {
-  const baseSystem = 'You are a helpful assistant.';
+describe('buildInstructions', () => {
   const defaultExcluded = new Set(['associate-fresh', 'fresh']);
 
-  test('excluded agent: system unchanged', () => {
+  test('excluded agent: returns null', () => {
     const config: StateUpdateAgentsConfig = { kind: 'all' };
-    const result = handleSystemTransform(baseSystem, 'Associate-Fresh', config, defaultExcluded);
-    expect(result).toBe(baseSystem);
+    const result = buildInstructions('Associate-Fresh', config, defaultExcluded);
+    expect(result).toBeNull();
   });
 
-  test('excluded check is case-insensitive in transform', () => {
+  test('excluded check is case-insensitive', () => {
     const config: StateUpdateAgentsConfig = { kind: 'all' };
-    const result = handleSystemTransform(baseSystem, 'ASSOCIATE-FRESH', config, defaultExcluded);
-    expect(result).toBe(baseSystem);
+    const result = buildInstructions('ASSOCIATE-FRESH', config, defaultExcluded);
+    expect(result).toBeNull();
   });
 
-  test('base-only agent: appends BASE_INSTRUCTIONS only', () => {
+  test('base-only agent: returns SAMS instructions (not null)', () => {
     const config: StateUpdateAgentsConfig = { kind: 'primary' };
-    const result = handleSystemTransform(baseSystem, 'Associate-Gemini', config, defaultExcluded);
+    const result = buildInstructions('Associate-Gemini', config, defaultExcluded);
 
-    expect(result).toContain(baseSystem);
+    expect(result).not.toBeNull();
     expect(result).toContain('Stateful Agentic');
     expect(result).toContain('<sams:state>');
     expect(result).toContain('ICM');
@@ -423,11 +423,19 @@ describe('handleSystemTransform', () => {
     expect(result).not.toContain('SAMS Setup Required');
   });
 
-  test('state-update agent: appends BASE + STATE_UPDATE instructions', () => {
-    const config: StateUpdateAgentsConfig = { kind: 'all' };
-    const result = handleSystemTransform(baseSystem, 'Principal-Opus', config, defaultExcluded);
+  test('base-only agent: returned string does NOT contain caller system content', () => {
+    const config: StateUpdateAgentsConfig = { kind: 'primary' };
+    const result = buildInstructions('Associate-Gemini', config, defaultExcluded);
 
-    expect(result).toContain(baseSystem);
+    // buildInstructions returns ONLY the SAMS portion — no base system prompt
+    expect(result).not.toContain('You are a helpful assistant');
+  });
+
+  test('state-update agent: returns BASE + STATE_UPDATE instructions', () => {
+    const config: StateUpdateAgentsConfig = { kind: 'all' };
+    const result = buildInstructions('Principal-Opus', config, defaultExcluded);
+
+    expect(result).not.toBeNull();
     expect(result).toContain('Stateful Agentic');
     expect(result).toContain('/sams-state-update');
     expect(result).toContain('Five Principles');
@@ -435,30 +443,30 @@ describe('handleSystemTransform', () => {
     expect(result).not.toContain('SAMS Setup Required');
   });
 
-  test('state-manager: appends BASE + STATE_UPDATE instructions (NOT skipped)', () => {
+  test('state-manager: returns BASE + STATE_UPDATE instructions (NOT skipped)', () => {
     const config: StateUpdateAgentsConfig = { kind: 'all' };
-    const result = handleSystemTransform(baseSystem, 'state-manager', config, defaultExcluded);
+    const result = buildInstructions('state-manager', config, defaultExcluded);
 
-    expect(result).not.toBe(baseSystem);
-    expect(result).toContain(baseSystem);
+    expect(result).not.toBeNull();
     expect(result).toContain('Stateful Agentic');
     expect(result).toContain('/sams-state-update');
   });
 
   test('state-manager also injected with unconfigured config', () => {
     const config: StateUpdateAgentsConfig = { kind: 'unconfigured' };
-    const result = handleSystemTransform(baseSystem, 'state-manager', config, defaultExcluded);
+    const result = buildInstructions('state-manager', config, defaultExcluded);
 
+    expect(result).not.toBeNull();
     expect(result).toContain('Stateful Agentic');
     expect(result).toContain('/sams-state-update');
     expect(result).not.toContain('SAMS Setup Required');
   });
 
-  test('unconfigured non-state-manager: appends BASE + SETUP instructions', () => {
+  test('unconfigured non-state-manager: returns BASE + SETUP instructions', () => {
     const config: StateUpdateAgentsConfig = { kind: 'unconfigured' };
-    const result = handleSystemTransform(baseSystem, 'Principal-Opus', config, defaultExcluded);
+    const result = buildInstructions('Principal-Opus', config, defaultExcluded);
 
-    expect(result).toContain(baseSystem);
+    expect(result).not.toBeNull();
     expect(result).toContain('Stateful Agentic');
     expect(result).toContain('state_update_agents');
     expect(result).toContain('discuss');
@@ -466,44 +474,83 @@ describe('handleSystemTransform', () => {
     expect(result).not.toContain('/sams-state-update');
   });
 
-  test('instructions are appended with double newline separator', () => {
+  test('multi-layer instructions are joined with double newline separator', () => {
     const config: StateUpdateAgentsConfig = { kind: 'all' };
-    const result = handleSystemTransform(baseSystem, 'Principal-Opus', config, defaultExcluded);
-    expect(result.startsWith(baseSystem + '\n\n')).toBe(true);
+    const result = buildInstructions('Principal-Opus', config, defaultExcluded);
+    // Result should contain base and state-update joined by \n\n
+    expect(result).not.toBeNull();
+    expect(result!).toContain('\n\n');
   });
 
-  test('custom excluded agent: system unchanged', () => {
+  test('custom excluded agent: returns null', () => {
     const config: StateUpdateAgentsConfig = { kind: 'all' };
     const customExcluded = new Set(['my-excluded-agent']);
-    const result = handleSystemTransform(baseSystem, 'My-Excluded-Agent', config, customExcluded);
-    expect(result).toBe(baseSystem);
+    const result = buildInstructions('My-Excluded-Agent', config, customExcluded);
+    expect(result).toBeNull();
   });
 
   test('state_manager underscore variant is also injected', () => {
     const config: StateUpdateAgentsConfig = { kind: 'primary' };
-    const result = handleSystemTransform(baseSystem, 'state_manager', config, defaultExcluded);
+    const result = buildInstructions('state_manager', config, defaultExcluded);
+    expect(result).not.toBeNull();
     expect(result).toContain('Stateful Agentic');
     expect(result).toContain('/sams-state-update');
   });
 
   test('sessionIsSubagent=true + "subagents" config: gets state-update layer', () => {
     const config: StateUpdateAgentsConfig = { kind: 'subagents' };
-    const result = handleSystemTransform(baseSystem, 'Principal-Opus', config, defaultExcluded, true);
+    const result = buildInstructions('Principal-Opus', config, defaultExcluded, true);
+    expect(result).not.toBeNull();
     expect(result).toContain('/sams-state-update');
   });
 
   test('sessionIsSubagent=false + "subagents" config: no state-update layer', () => {
     const config: StateUpdateAgentsConfig = { kind: 'subagents' };
-    const result = handleSystemTransform(baseSystem, 'Principal-Opus', config, defaultExcluded, false);
+    const result = buildInstructions('Principal-Opus', config, defaultExcluded, false);
+    expect(result).not.toBeNull();
     expect(result).not.toContain('/sams-state-update');
     expect(result).toContain('Stateful Agentic'); // Still gets base
   });
 
-  test('sessionIsSubagent passed through to handler transform', () => {
+  test('sessionIsSubagent passed through to layer determination', () => {
     const config: StateUpdateAgentsConfig = { kind: 'primary' };
     // session says it's a subagent, so "primary" config should NOT match
-    const result = handleSystemTransform(baseSystem, 'Principal-Opus', config, defaultExcluded, true);
+    const result = buildInstructions('Principal-Opus', config, defaultExcluded, true);
+    expect(result).not.toBeNull();
     expect(result).not.toContain('/sams-state-update');
+  });
+});
+
+// ─── getAgentNameForSession Tests ───────────────────────────
+
+describe('getAgentNameForSession', () => {
+  test('returns agent name from session tree when node exists', () => {
+    const mockSessionManager = {
+      getSessionTree: () => new Map([
+        ['ses_abc', { sessionId: 'ses_abc', parentSessionId: null, agentName: 'Principal-Opus', model: 'opus', children: [] }],
+      ]),
+    };
+    const result = getAgentNameForSession('ses_abc', mockSessionManager as any);
+    expect(result).toBe('Principal-Opus');
+  });
+
+  test('returns "primary" when session not in tree', () => {
+    const mockSessionManager = {
+      getSessionTree: () => new Map(),
+    };
+    const result = getAgentNameForSession('ses_unknown', mockSessionManager as any);
+    expect(result).toBe('primary');
+  });
+
+  test('returns agent name for subagent session', () => {
+    const mockSessionManager = {
+      getSessionTree: () => new Map([
+        ['ses_parent', { sessionId: 'ses_parent', parentSessionId: null, agentName: 'Principal-Opus', model: 'opus', children: ['ses_child'] }],
+        ['ses_child', { sessionId: 'ses_child', parentSessionId: 'ses_parent', agentName: 'Associate-Gemini', model: 'gemini', children: [] }],
+      ]),
+    };
+    const result = getAgentNameForSession('ses_child', mockSessionManager as any);
+    expect(result).toBe('Associate-Gemini');
   });
 });
 
@@ -674,16 +721,16 @@ describe('SystemInstructionHandler', () => {
     });
   });
 
-  describe('transform method', () => {
+  describe('getInstructions method', () => {
     test('state-update agent gets base + state-update instructions', () => {
       db.query(
         `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '*')`,
       ).run();
 
       const handler = new SystemInstructionHandler(db);
-      const result = handler.transform('Base system prompt', 'Principal-Opus');
+      const result = handler.getInstructions('Principal-Opus');
 
-      expect(result).toContain('Base system prompt');
+      expect(result).not.toBeNull();
       expect(result).toContain('Stateful Agentic');
       expect(result).toContain('/sams-state-update');
     });
@@ -694,22 +741,22 @@ describe('SystemInstructionHandler', () => {
       ).run();
 
       const handler = new SystemInstructionHandler(db);
-      const result = handler.transform('Base system prompt', 'Associate-Gemini');
+      const result = handler.getInstructions('Associate-Gemini');
 
-      expect(result).toContain('Base system prompt');
+      expect(result).not.toBeNull();
       expect(result).toContain('Stateful Agentic');
       expect(result).not.toContain('/sams-state-update');
     });
 
-    test('excluded agent: transform returns original system unchanged', () => {
+    test('excluded agent: returns null', () => {
       db.query(
         `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '*')`,
       ).run();
 
       const handler = new SystemInstructionHandler(db);
-      const result = handler.transform('Base system prompt', 'Associate-Fresh');
+      const result = handler.getInstructions('Associate-Fresh');
 
-      expect(result).toBe('Base system prompt');
+      expect(result).toBeNull();
     });
 
     test('state-manager gets injection (not skipped)', () => {
@@ -718,20 +765,34 @@ describe('SystemInstructionHandler', () => {
       ).run();
 
       const handler = new SystemInstructionHandler(db);
-      const result = handler.transform('Base system prompt', 'state-manager');
+      const result = handler.getInstructions('state-manager');
 
-      expect(result).not.toBe('Base system prompt');
+      expect(result).not.toBeNull();
       expect(result).toContain('Stateful Agentic');
       expect(result).toContain('/sams-state-update');
     });
 
-    test('unconfigured: transform appends setup prompt', () => {
+    test('unconfigured: returns instructions with setup prompt', () => {
       // No state_update_agents in DB
       const handler = new SystemInstructionHandler(db);
-      const result = handler.transform('Base system prompt', 'Principal-Opus');
+      const result = handler.getInstructions('Principal-Opus');
 
+      expect(result).not.toBeNull();
       expect(result).toContain('state_update_agents');
       expect(result).toContain('discuss');
+    });
+
+    test('returned instructions do not contain caller system content', () => {
+      db.query(
+        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '*')`,
+      ).run();
+
+      const handler = new SystemInstructionHandler(db);
+      const result = handler.getInstructions('Principal-Opus');
+
+      // getInstructions returns ONLY the SAMS portion
+      expect(result).not.toContain('Base system prompt');
+      expect(result).not.toContain('You are a helpful assistant');
     });
 
     test('sessionIsSubagent=true overrides name-based classification', () => {
@@ -741,8 +802,9 @@ describe('SystemInstructionHandler', () => {
 
       const handler = new SystemInstructionHandler(db);
       // Name says Principal (primary), but session says subagent
-      const result = handler.transform('Base system prompt', 'Principal-Opus', true);
+      const result = handler.getInstructions('Principal-Opus', true);
 
+      expect(result).not.toBeNull();
       expect(result).toContain('Stateful Agentic'); // Gets base layer
       expect(result).not.toContain('/sams-state-update'); // NOT state-update (session says subagent)
     });
@@ -754,8 +816,9 @@ describe('SystemInstructionHandler', () => {
 
       const handler = new SystemInstructionHandler(db);
       // Session says primary (not subagent), so "subagents" config should NOT match
-      const result = handler.transform('Base system prompt', 'Associate-Gemini', false);
+      const result = handler.getInstructions('Associate-Gemini', false);
 
+      expect(result).not.toBeNull();
       expect(result).toContain('Stateful Agentic');
       expect(result).not.toContain('/sams-state-update');
     });
@@ -767,8 +830,9 @@ describe('SystemInstructionHandler', () => {
 
       const handler = new SystemInstructionHandler(db);
       // No session context — falls back to name heuristic
-      const result = handler.transform('Base system prompt', 'Principal-Opus', undefined);
+      const result = handler.getInstructions('Principal-Opus', undefined);
 
+      expect(result).not.toBeNull();
       expect(result).toContain('/sams-state-update'); // Name says primary
     });
   });

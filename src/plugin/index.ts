@@ -49,6 +49,8 @@ import { installTemplates, logInstallResults } from './installer.js';
 // ─── Plugin State (Module-Level Singleton) ───────────────────
 
 export interface SAMSPluginState {
+  /** OpenCode client from PluginInput (for session queries, logging) */
+  client: unknown;
   /** DTD root directory */
   dtdRoot: string | null;
   /** Project root (cwd) */
@@ -364,6 +366,7 @@ export function initializePlugin(options?: {
 
   // ─── Assemble state ────────────────────────────
   const state: SAMSPluginState = {
+    client: null, // Set by samsPlugin() after init (CP-022.08)
     dtdRoot,
     projectPath,
     dbPath,
@@ -454,9 +457,13 @@ function registerHooks(
             const node = state.sessionManager.getSessionTree().get(sessionID);
             if (node) { sessionIsSubagent = node.parentSessionId != null; }
           }
-          output.system = state.systemInstructionHandler.transform(
-            String(output.system), agentName, sessionIsSubagent,
+          // CP-022.06: output.system is string[] — push, don't replace
+          const instructions = state.systemInstructionHandler.getInstructions(
+            agentName, sessionIsSubagent,
           );
+          if (instructions) {
+            output.system.push(instructions);
+          }
         }
         return output;
       }
@@ -476,9 +483,18 @@ function registerHooks(
 
   if (hooks['event']) {
     hooks['event'](
-      (event: any) => {
-        if (event?.type === 'session.created' && event?.session_id && state.db) {
-          state.sessionManager.getOrCreateSession(state.db, event.session_id, state.projectPath);
+      (input: { event: any }) => {
+        const event = input?.event;
+        if (event?.type === 'session.created') {
+          // CP-022.07: session ID is at event.properties.info.id
+          const sessionId = event?.properties?.info?.id;
+          const parentId = event?.properties?.info?.parentID;
+          if (sessionId && state.db) {
+            state.sessionManager.getOrCreateSession(state.db, sessionId, state.projectPath);
+            if (parentId) {
+              state.sessionManager.addToSessionTree(parentId, sessionId, 'unknown', 'unknown');
+            }
+          }
         }
       }
     );
@@ -486,24 +502,25 @@ function registerHooks(
 
   if (hooks['tool.execute.after']) {
     hooks['tool.execute.after'](
-      (result: any) => {
-        if (result?.sessionId && result?.metadata?.subagent_type) {
+      (input: any, output: any) => {
+        // CP-022.09: subagent_type is in input.args, not output.metadata
+        const subagentType = input?.args?.subagent_type;
+        if (input?.sessionID && subagentType) {
           state.sessionManager.updateAgentName(
-            result.sessionId, result.metadata.subagent_type, state.db ?? undefined,
+            input.sessionID, subagentType, state.db ?? undefined,
           );
         }
-        if (result?.tool?.name === 'task' && result?.metadata) {
-          const callerSessionId = result.sessionId;
-          const childSessionId = result.metadata?.task_id ?? result.metadata?.session_id;
-          const agentName = result.metadata?.subagent_type ?? 'unknown';
-          const model = result.metadata?.model ?? 'unknown';
+        if (input?.tool === 'task' && output?.metadata) {
+          const callerSessionId = input.sessionID;
+          // CP-022.09: sessionId (camelCase) in output.metadata
+          const childSessionId = output.metadata?.sessionId;
+          const agentName = input?.args?.subagent_type ?? 'unknown';
+          const model = output.metadata?.model ?? 'unknown';
           if (callerSessionId && childSessionId) {
             state.sessionManager.addToSessionTree(callerSessionId, childSessionId, agentName, model);
             if (state.db) {
               try {
                 const delegationId = `del_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-                // callee = agentName (subagent_type — the delegated-to agent)
-                // caller = current agent identity from session tree, or 'primary'
                 const callerNode = state.sessionManager.getSessionTree().get(callerSessionId);
                 const callerAgentName = callerNode?.agentName ?? 'primary';
                 state.db.query(
@@ -536,13 +553,19 @@ function registerHooks(
  * sams_get_context is MCP Bridge only — not registered here.
  */
 export async function samsPlugin(input: {
+  client: unknown;
+  project: unknown;
   directory: string;
-  worktree?: string;
-  [key: string]: unknown;
+  worktree: string;
+  serverUrl: URL;
+  $: unknown;
 }): Promise<Record<string, unknown>> {
   const state = initializePlugin({
     projectPath: input.directory ?? process.cwd(),
   });
+
+  // Store client in plugin state (CP-022.08)
+  state.client = input.client;
 
   // Create OpenCode tool definitions
   const tools = createOpenCodeTools({
@@ -568,9 +591,14 @@ export async function samsPlugin(input: {
           const node = state.sessionManager.getSessionTree().get(sessionID);
           if (node) { sessionIsSubagent = node.parentSessionId != null; }
         }
-        output.system = state.systemInstructionHandler.transform(
-          String(output.system), agentName, sessionIsSubagent,
+        // CP-022.06: output.system is string[] — push, don't replace
+        // Method is getInstructions(), not transform()
+        const instructions = state.systemInstructionHandler.getInstructions(
+          agentName, sessionIsSubagent,
         );
+        if (instructions) {
+          output.system.push(instructions);
+        }
       }
     },
 
@@ -583,22 +611,35 @@ export async function samsPlugin(input: {
     event: async (input: { event: any }) => {
       if (!state.resolvedConfig.hook_enabled) return;
       const event = input?.event;
-      if (event?.type === 'session.created' && event?.session_id && state.db) {
-        state.sessionManager.getOrCreateSession(state.db, event.session_id, state.projectPath);
+      if (event?.type === 'session.created') {
+        // CP-022.07: session ID is at event.properties.info.id, not event.session_id
+        const sessionId = event?.properties?.info?.id;
+        const parentId = event?.properties?.info?.parentID;
+        if (sessionId && state.db) {
+          state.sessionManager.getOrCreateSession(state.db, sessionId, state.projectPath);
+          // If parentID exists, this is a subagent session — add to session tree
+          if (parentId) {
+            state.sessionManager.addToSessionTree(parentId, sessionId, 'unknown', 'unknown');
+          }
+        }
       }
     },
 
     'tool.execute.after': async (input: any, output: any) => {
       if (!state.resolvedConfig.hook_enabled) return;
-      if (input?.sessionID && output?.metadata?.subagent_type) {
+      // CP-022.09: subagent_type is in input.args (task arguments), not output.metadata
+      const subagentType = input?.args?.subagent_type;
+      if (input?.sessionID && subagentType) {
         state.sessionManager.updateAgentName(
-          input.sessionID, output.metadata.subagent_type, state.db ?? undefined,
+          input.sessionID, subagentType, state.db ?? undefined,
         );
       }
       if (input?.tool === 'task' && output?.metadata) {
         const callerSessionId = input.sessionID;
-        const childSessionId = output.metadata?.task_id ?? output.metadata?.session_id;
-        const agentName = output.metadata?.subagent_type ?? 'unknown';
+        // CP-022.09: child session ID is output.metadata.sessionId (camelCase), not task_id/session_id
+        const childSessionId = output.metadata?.sessionId;
+        // CP-022.09: agent name from input.args.subagent_type, not output.metadata
+        const agentName = input?.args?.subagent_type ?? 'unknown';
         const model = output.metadata?.model ?? 'unknown';
         if (callerSessionId && childSessionId) {
           state.sessionManager.addToSessionTree(callerSessionId, childSessionId, agentName, model);
