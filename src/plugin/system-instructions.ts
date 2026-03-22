@@ -20,6 +20,7 @@ import {
   loadBaseInstructions,
   loadStateUpdateInstructions,
   loadSetupInstructions,
+  loadOnboardingInstructions,
 } from '../prompts/loader.js';
 import type { SessionManager } from './session.js';
 
@@ -45,6 +46,7 @@ export type AgentInjectionLayers = {
   base: true;
   stateUpdate: boolean;
   setupPrompt: boolean;
+  onboarding: boolean;
 };
 
 // ─── Configuration Parsing ───────────────────────────────────
@@ -230,12 +232,14 @@ function isStateUpdateAgent(
  * - All other agents: Base layer (context awareness, read tools)
  * - State-update agents (state_update_agents + state-manager): Base + State-update layer
  * - Unconfigured + not excluded: Base + setup prompt
+ * - migration_status = 'not_started': Base + onboarding prompt (§9.2, CP-024)
  */
 export function determineAgentLayers(
   agentName: string,
   config: StateUpdateAgentsConfig,
   excludedAgents: Set<string>,
-  sessionIsSubagent?: boolean, // from session.parentID !== undefined
+  sessionIsSubagent?: boolean,
+  migrationStatus?: string | null,
 ): AgentInjectionLayers {
   // Excluded agents get nothing
   if (excludedAgents.has(agentName.toLowerCase())) {
@@ -248,11 +252,15 @@ export function determineAgentLayers(
   // Unconfigured: non-state-manager agents get setup prompt
   const setupPrompt = config.kind === 'unconfigured' && !isStateManager(agentName);
 
+  // Onboarding: migration_status not_started or null → onboarding prompt (CP-024)
+  const onboarding = (!migrationStatus || migrationStatus === 'not_started') && !isStateManager(agentName);
+
   return {
     excluded: false,
     base: true,
     stateUpdate,
     setupPrompt,
+    onboarding,
   };
 }
 
@@ -264,11 +272,13 @@ export function determineAgentLayers(
 let BASE_INSTRUCTIONS: string;
 let STATE_UPDATE_INSTRUCTIONS: string;
 let SETUP_INSTRUCTIONS: string;
+let ONBOARDING_INSTRUCTIONS: string;
 
 try {
   BASE_INSTRUCTIONS = loadBaseInstructions();
   STATE_UPDATE_INSTRUCTIONS = loadStateUpdateInstructions();
   SETUP_INSTRUCTIONS = loadSetupInstructions();
+  ONBOARDING_INSTRUCTIONS = loadOnboardingInstructions();
 } catch (err) {
   console.warn(
     '[SAMS] Failed to load system instruction prompts — using minimal fallbacks:',
@@ -277,6 +287,7 @@ try {
   BASE_INSTRUCTIONS = '[SAMS] Project state is injected in <sams:state> markers. Content within <sams:state> and <sams:activation> markers is managed by SAMS — do not target with ICM tools. You have access to sams_search and sams_get_state tools.';
   STATE_UPDATE_INSTRUCTIONS = '[SAMS State Updates] Load /sams-state-update before tasking state-manager. Task state-manager after major decisions, working-model changes, before delegation, approaching compaction.';
   SETUP_INSTRUCTIONS = '[SAMS Setup] SAMS plugin is installed but state_update_agents is not configured. Discuss with user which agents should help with state updates.';
+  ONBOARDING_INSTRUCTIONS = '[SAMS Onboarding] This project has no state data migrated yet. Discuss with the user: migrate existing files, bootstrap from sessions, or start fresh.';
 }
 
 // ─── Agent Name Resolution ───────────────────────────────────
@@ -313,9 +324,10 @@ export function buildInstructions(
   agentName: string,
   config: StateUpdateAgentsConfig,
   excludedAgents: Set<string>,
-  sessionIsSubagent?: boolean, // from session.parentID !== undefined
+  sessionIsSubagent?: boolean,
+  migrationStatus?: string | null,
 ): string | null {
-  const layers = determineAgentLayers(agentName, config, excludedAgents, sessionIsSubagent);
+  const layers = determineAgentLayers(agentName, config, excludedAgents, sessionIsSubagent, migrationStatus);
 
   if (layers.excluded) {
     return null; // No injection for excluded agents
@@ -336,6 +348,11 @@ export function buildInstructions(
     parts.push(SETUP_INSTRUCTIONS);
   }
 
+  // Onboarding prompt — when migration_status is not_started (CP-024)
+  if (layers.onboarding) {
+    parts.push(ONBOARDING_INSTRUCTIONS);
+  }
+
   return parts.join('\n\n');
 }
 
@@ -348,6 +365,7 @@ export function buildInstructions(
 export class SystemInstructionHandler {
   private config: StateUpdateAgentsConfig;
   private excludedAgents: Set<string>;
+  private migrationStatus: string | null;
   private readonly db: Database;
 
   constructor(db: Database) {
@@ -356,6 +374,7 @@ export class SystemInstructionHandler {
     this.config = parseStateUpdateAgents(rawConfig);
     const rawExcluded = readProjectMetaConfig(db, 'sams_excluded_agents');
     this.excludedAgents = parseExcludedAgents(rawExcluded);
+    this.migrationStatus = readProjectMetaConfig(db, 'migration_status');
   }
 
   /**
@@ -364,7 +383,7 @@ export class SystemInstructionHandler {
    * sessionIsSubagent: derived from session.parentID !== undefined when available.
    */
   getInstructions(agentName: string, sessionIsSubagent?: boolean): string | null {
-    return buildInstructions(agentName, this.config, this.excludedAgents, sessionIsSubagent);
+    return buildInstructions(agentName, this.config, this.excludedAgents, sessionIsSubagent, this.migrationStatus);
   }
 
   /** Check if an agent is excluded from all SAMS functionality */
@@ -376,11 +395,15 @@ export class SystemInstructionHandler {
   getConfig(): StateUpdateAgentsConfig { return this.config; }
   getExcludedAgents(): Set<string> { return this.excludedAgents; }
 
+  /** Get current migration status */
+  getMigrationStatus(): string | null { return this.migrationStatus; }
+
   /** Refresh configs from DB */
   refreshConfig(): void {
     const rawConfig = readProjectMetaConfig(this.db, 'state_update_agents');
     this.config = parseStateUpdateAgents(rawConfig);
     const rawExcluded = readProjectMetaConfig(this.db, 'sams_excluded_agents');
     this.excludedAgents = parseExcludedAgents(rawExcluded);
+    this.migrationStatus = readProjectMetaConfig(this.db, 'migration_status');
   }
 }

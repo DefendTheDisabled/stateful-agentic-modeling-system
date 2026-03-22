@@ -67,6 +67,11 @@ export function loadSetupInstructions(): string {
   return loadPrompt('system-instructions/setup.md');
 }
 
+/** Onboarding prompt when migration_status is 'not_started' */
+export function loadOnboardingInstructions(): string {
+  return loadPrompt('system-instructions/onboarding.md');
+}
+
 // ─── Named exports for compaction prompts ───────────────────
 
 /** SAMS-aware compaction prompt (projects with .state/sams.db) */
