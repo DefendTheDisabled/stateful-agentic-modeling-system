@@ -12,7 +12,7 @@
 
 import type { PluginInput, Hooks } from '@opencode-ai/plugin';
 import { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, appendFileSync, writeFileSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { samsDebug } from '../core/debug.js';
 import {
@@ -186,6 +186,25 @@ export function initializePlugin(options?: {
     mkdirSync(stateDir, { recursive: true });
   }
   const dbPath = join(stateDir, 'sams.db');
+
+  // ─── Ensure .state/ is in .gitignore ──────────
+  // Standard plugin hygiene: don't commit database files to git.
+  try {
+    const gitignorePath = join(projectPath, '.gitignore');
+    if (existsSync(gitignorePath)) {
+      const content = readFileSync(gitignorePath, 'utf-8');
+      if (!content.includes('.state/') && !content.includes('.state\\')) {
+        appendFileSync(gitignorePath, '\n# SAMS database (auto-added by SAMS plugin)\n.state/\n');
+        samsDebug.info('plugin', '.state/ added to .gitignore');
+      }
+    } else {
+      // No .gitignore exists — create one with .state/
+      writeFileSync(gitignorePath, '# SAMS database (auto-added by SAMS plugin)\n.state/\n');
+      samsDebug.info('plugin', '.gitignore created with .state/');
+    }
+  } catch {
+    // Non-fatal — .gitignore management is best-effort
+  }
   samsDebug.info('plugin', 'Database paths resolved', { stateDir, dbPath });
 
   // ─── Open databases (3 connections — HM-01-004) ─

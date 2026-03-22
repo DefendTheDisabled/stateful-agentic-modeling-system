@@ -149,7 +149,7 @@ for (const e of ENTRIES) {
     e.entry_id, e.type, e.title, e.content, e.section,
     e.injection_priority, e.confidence, e.epistemic_status, e.foundational,
     e.tags,
-    'invalid_at' in e ? e.invalid_at : null,
+    ('invalid_at' in e ? (e as any).invalid_at : null) as string | null,
   );
   inserted++;
 }
