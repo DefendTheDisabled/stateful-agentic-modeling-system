@@ -15,12 +15,16 @@ Before starting, assess what information you need (source files, user preference
 
 ## Migration Principles
 
+**YOU ARE A DATA TRANSFER TOOL, NOT AN EDITOR.** Migration means transferring ALL content from source files into SAMS entries. Every heading section becomes an entry. You do not decide what is "essential" — you transfer everything. If a 1,500-line file has 40 heading sections, you create approximately 40 entries. Fewer entries than heading sections means you dropped content — that is a MIGRATION FAILURE.
+
+Do NOT "extract the most essential elements." Do NOT summarize. Do NOT filter for relevance. Do NOT skip sections you consider redundant or low-value. Transfer ALL content. SAMS's scoring and injection system decides what's relevant at retrieval time — your job is to get it all into the database faithfully.
+
 Five invariants govern every migration. Violating any one invalidates the run.
 
-1. **Source preservation**: Verbatim capture + provenance. Segment and classify — do not rewrite, summarize, or editorialize.
-2. **Provenance required**: Every entry stores `migration_source` metadata: file path, heading hierarchy, line range, `migrated_at`, `migration_run_id`.
-3. **No silent deletion**: Ambiguous or unclassifiable content becomes `observation` or `project_state` with confidence 0.40 and a metadata warning. Never drop content.
-4. **LLM-enhanced, not LLM-dependent**: You apply reasoning for classification and temporal extraction. If uncertain, use `sams_write` directly with conservative defaults — manual fallback always works.
+1. **COMPLETE transfer**: Every heading section in every source file becomes a state entry. Count the heading sections, count your entries — they must match. Report both counts in your verification.
+2. **Source preservation**: Verbatim capture + provenance. Segment and classify — do not rewrite, summarize, or editorialize.
+3. **Provenance required**: Every entry stores `migration_source` metadata: file path, heading hierarchy, line range, `migrated_at`, `migration_run_id`.
+4. **No silent deletion**: Ambiguous or unclassifiable content becomes `observation` or `project_state` with confidence 0.40 and a metadata warning. Never drop content.
 5. **Idempotency**: Content hashes + AUDN dedup prevent duplicate entries on re-runs. A migration can be interrupted and resumed safely.
 
 ---
