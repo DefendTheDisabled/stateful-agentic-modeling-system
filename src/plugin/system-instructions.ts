@@ -92,7 +92,14 @@ export function parseStateUpdateAgents(rawValue: string | null | undefined): Sta
         }
         return { kind: 'mixed', includes: items };
       }
-      // Pure names array
+      // Pure names array — but check if it's ONLY state-manager (the implicit default).
+      // ["state-manager"] alone means "nobody beyond the implicit default" — user hasn't
+      // actually configured which agents participate. Setup prompt should still fire.
+      const onlyStateManager = items.every(name =>
+        name.toLowerCase().includes('state-manager') || name.toLowerCase().includes('state_manager'),
+      );
+      if (onlyStateManager) return { kind: 'unconfigured' };
+
       return { kind: 'named', agents: items };
     }
   } catch {
