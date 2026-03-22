@@ -37,7 +37,7 @@ Other settings (optional, have sensible defaults):
 
 ### State-Manager Model Selection
 
-Ask the user to select an AI model for state-manager. Read the `model:` field in `agents/state-manager.md` YAML frontmatter to see the current/recommended default, and recommend that model to the user. If the user wants a different model, update the `model:` line in `agents/state-manager.md` YAML frontmatter to their chosen model ID. SAMS preserves this selection across plugin updates.
+State-manager's model was set automatically during SAMS installation and may not match the user's preference. Read the `model:` field in `agents/state-manager.md` YAML frontmatter to see the current default, then ask the user: **"State-manager is currently configured to use [model]. Would you like to use a different model?"** If the user wants a different model, update the `model:` line in `agents/state-manager.md` YAML frontmatter to their chosen model ID. SAMS preserves this selection across plugin updates.
 
 ### After Setup — Restart Required
 
