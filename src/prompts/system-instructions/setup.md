@@ -6,17 +6,14 @@ SAMS is installed and active but needs one configuration decision before state-u
 
 This setting controls which agents receive state-update instructions — persistence triggers, data gathering guidance, and SAMS skill loading directives for preparing state data to send to state-manager.
 
-**Important**: State-manager ALWAYS receives state-update instructions regardless of this setting. It is always implicitly included. This setting is about which OTHER agents also participate in gathering and forwarding state-relevant information.
+**Important**: State-manager ALWAYS receives state-update instructions regardless of this setting. It is always implicitly included. You do NOT need to add state-manager to this list. This setting is about which OTHER agents also participate in gathering and forwarding state-relevant information to state-manager.
 
-Present the user with these options:
+Present EXACTLY these options to the user. Do not add, remove, or reword options:
 
-1. **All Agents** (`"*"`) — Every agent (primary + subagents) receives state-update instructions
-2. **Primary Agents Only** (`"primary"`) — Only primary/lead agents. Subagents focus on their tasks without state-gathering overhead
-3. **Subagents Only** (`"subagents"`) — Only subagent sessions receive state-update instructions
-4. **Specific Agents** — User names specific agents (e.g., `["Principal-Opus", "Associate-ChatGPT"]`)
-5. **Custom** — User types their own value
-
-Values are **additive** — `"primary"` enables primary agents without excluding subagents from being added later. Combinations work: `["primary", "Associate-Gemini"]` enables all primary agents plus that specific subagent.
+1. **Primary Agents** (`"primary"`) — Recommended. Primary/lead agents gather state data and task state-manager. Subagents focus on their assigned tasks.
+2. **Specific Agents** — User names specific agents to include (e.g., `["Principal-Opus", "Associate-ChatGPT"]`)
+3. **All Agents** (`"*"`) — Every agent (primary + subagents) receives state-update instructions
+4. **Subagents Only** (`"subagents"`) — Only subagent sessions, not primary agents
 
 ### Configuring
 
@@ -40,11 +37,7 @@ Other settings (optional, have sensible defaults):
 
 ### State-Manager Model Selection
 
-State-manager needs an AI model configured. Read the user's `opencode.json` (or check available providers) to see what models are available, then ask the user which model they want state-manager to use. Common choices:
-- Same model as the primary agent (consistent quality)
-- A faster/cheaper model like Sonnet (state writes are structured, don't need maximum reasoning)
-
-Once the user decides, update the `model:` line in `agents/state-manager.md` YAML frontmatter to the selected model ID. SAMS will preserve this selection across plugin updates.
+Ask the user to select an AI model for state-manager. Read the `model:` field in `agents/state-manager.md` YAML frontmatter to see the current/recommended default, and recommend that model to the user. If the user wants a different model, update the `model:` line in `agents/state-manager.md` YAML frontmatter to their chosen model ID. SAMS preserves this selection across plugin updates.
 
 ### After Setup — Restart Required
 

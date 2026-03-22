@@ -3,7 +3,7 @@
 This project has SAMS installed but no state data has been migrated yet.
 
 **Prerequisites — complete these before proceeding with migration:**
-1. **Setup complete?** If you also see a SAMS Setup prompt above, complete that FIRST — configure `state_update_agents` and select a model for state-manager. Migration cannot proceed until setup is done.
+1. **Setup complete?** If you also see a SAMS Setup prompt above, complete that FIRST — configure `state_update_agents` and ask the user to select a model for state-manager. Migration cannot proceed until setup is done.
 2. **Restart done?** State-manager must be available as a taskable agent. If setup was just completed in this session, the user needs to restart OpenCode before state-manager becomes available.
 3. **State-manager available?** Verify state-manager can be tasked. If not, ask the user to restart.
 
