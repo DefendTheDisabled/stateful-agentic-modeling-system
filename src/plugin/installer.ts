@@ -100,16 +100,47 @@ export function resolveOpenCodeConfigDir(): string {
   return join(xdgConfigHome, 'opencode');
 }
 
+// ─── YAML Frontmatter Preservation ──────────────────────────
+
+/**
+ * Extract a field value from YAML frontmatter (between --- delimiters).
+ * Returns null if the field is not found or no frontmatter exists.
+ */
+export function extractFrontmatterField(content: string, field: string): string | null {
+  const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!fmMatch) return null;
+
+  const fieldMatch = fmMatch[1].match(new RegExp(`^${field}:\\s*(.+)$`, 'm'));
+  return fieldMatch ? fieldMatch[1].trim() : null;
+}
+
+/**
+ * Replace a field value in YAML frontmatter.
+ * Returns the content with the field value replaced, or unchanged if field not found.
+ */
+export function replaceFrontmatterField(content: string, field: string, newValue: string): string {
+  return content.replace(
+    new RegExp(`^(${field}:\\s*).+$`, 'm'),
+    `$1${newValue}`,
+  );
+}
+
 // ─── Installation Logic ─────────────────────────────────────
+
+/** Fields to preserve from existing agent files across template overwrites */
+const PRESERVED_FRONTMATTER_FIELDS = ['model'];
 
 /**
  * Compare a package template against a deployed file and sync if needed.
+ * For agent files: preserves user-configured YAML frontmatter fields (model selection)
+ * across template overwrites.
  *
  * @param sourceContent - The package template content
  * @param targetPath - Absolute path to the deployed file
+ * @param isAgentFile - Whether this is an agent definition file (has preservable frontmatter)
  * @returns The action taken
  */
-export function syncFile(sourceContent: string, targetPath: string): InstallAction {
+export function syncFile(sourceContent: string, targetPath: string, isAgentFile: boolean = false): InstallAction {
   if (!existsSync(targetPath)) {
     // Missing → install
     const dir = dirname(targetPath);
@@ -126,8 +157,18 @@ export function syncFile(sourceContent: string, targetPath: string): InstallActi
     return 'skipped';
   }
 
-  // Different → overwrite
-  writeFileSync(targetPath, sourceContent, 'utf-8');
+  // Different → overwrite, but preserve user settings in agent files
+  let contentToWrite = sourceContent;
+  if (isAgentFile) {
+    for (const field of PRESERVED_FRONTMATTER_FIELDS) {
+      const existingValue = extractFrontmatterField(existingContent, field);
+      if (existingValue) {
+        contentToWrite = replaceFrontmatterField(contentToWrite, field, existingValue);
+      }
+    }
+  }
+
+  writeFileSync(targetPath, contentToWrite, 'utf-8');
   return 'updated';
 }
 
@@ -155,7 +196,9 @@ export function installTemplates(
 
     try {
       const sourceContent = readFileSync(sourcePath, 'utf-8');
-      const action = syncFile(sourceContent, targetPath);
+      // Agent files get frontmatter preservation (model selection survives updates)
+      const isAgentFile = mapping.source.startsWith('agents/');
+      const action = syncFile(sourceContent, targetPath, isAgentFile);
       results.push({ target: mapping.target, action });
     } catch (err) {
       // If source template is missing, skip (shouldn't happen in normal operation)

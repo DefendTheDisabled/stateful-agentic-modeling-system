@@ -38,9 +38,17 @@ Other settings (optional, have sensible defaults):
 | `injection_max_tokens` | `25000` | Total Mode 1 injection budget in tokens |
 | `activation_mode` | `"hybrid"` | Activation engine mode: `hybrid`, `trigger`, `semantic`, or `disabled` |
 
+### State-Manager Model Selection
+
+State-manager needs an AI model configured. Read the user's `opencode.json` (or check available providers) to see what models are available, then ask the user which model they want state-manager to use. Common choices:
+- Same model as the primary agent (consistent quality)
+- A faster/cheaper model like Sonnet (state writes are structured, don't need maximum reasoning)
+
+Once the user decides, update the `model:` line in `agents/state-manager.md` YAML frontmatter to the selected model ID. SAMS will preserve this selection across plugin updates.
+
 ### After Setup — Restart Required
 
-After configuring `state_update_agents`, instruct the user to **restart OpenCode**. Two things happen on first SAMS run that require a restart to take effect:
+After configuring `state_update_agents` and selecting a model for state-manager, instruct the user to **restart OpenCode**. Two things happen on first SAMS run that require a restart to take effect:
 
 1. **State-manager agent**: SAMS installs the `state-manager` agent definition file to the OpenCode agents directory on first plugin load. OpenCode's agent system loads agents at startup — state-manager won't be available for tasking until the next restart.
 2. **State-update instructions**: Agents configured in `state_update_agents` only receive their SAMS state-update directives after restart, when the new config is read.
