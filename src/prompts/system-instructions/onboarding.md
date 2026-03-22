@@ -20,9 +20,10 @@ If the user has existing state, memory, or context files (e.g., `project-state.m
    ```
    This creates a `.migration-batches/` directory with individual batch files (`batch-01.json`, `batch-02.json`, etc.), each containing ~20 segments.
 
-2. **Task state-manager once per batch file**: For each batch file, task state-manager with:
+2. **Task state-manager for ALL batches IN PARALLEL**: For each batch file, task state-manager in a SINGLE message with MULTIPLE Task tool calls — one per batch file. All batches run simultaneously. Each task:
    - "Load /state-migration. Read the batch file at `<path>/.migration-batches/batch-NN.json`. Classify each segment and call `sams_write` for each one. Verbatim content — do not summarize. Report entries written vs segments received."
    - State-manager reads the JSON file directly — no need to paste content into the prompt.
+   - Parallel execution is safe: batches are independent, SQLite WAL handles concurrent writes, AUDN dedup works regardless of ordering.
 
 3. **After all batches**: Task state-manager one final time to run the verification gate and set `migration_status = 'adopted'`.
 
