@@ -114,7 +114,8 @@ function readJsonFile(filePath: string): Record<string, unknown> | null {
 const DEFAULT_SAMS_JSON = {
   hook_enabled: true,
   activation_mode: 'hybrid',
-  state_update_agents: ['state-manager'],
+  // state_update_agents intentionally omitted — triggers setup prompt on first run.
+  // State-manager is always implicitly included regardless of this setting.
   sams_excluded_agents: [] as string[],
   injection_max_tokens: 25000,
 };
