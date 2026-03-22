@@ -447,9 +447,14 @@ export const FILE_CROSS_PROJECT_MULTIPLIER = 0.75;
 /** File include patterns — default files to index (§3.22, §2.4) */
 export const DEFAULT_FILE_INCLUDE_PATTERNS = ['**/*.md', '**/*.txt'];
 
-/** File exclude patterns — default files to skip (§3.22, §2.4) */
+/** File exclude patterns — default files to skip (§3.22, §2.4).
+ *  ACF state files excluded to prevent redundant indexing — their content
+ *  is already in state_entries after migration (§9.8 safety constraint).
+ *  Users can add custom exclusions via file_exclude_patterns in sams.json. */
 export const DEFAULT_FILE_EXCLUDE_PATTERNS = [
   '.git/**', 'node_modules/**', '.state/**', '*.sams-export.md', '.env',
+  'project-state.md', 'project-state-archive.md', 'agent-state.md',
+  'working-model.md', 'state-archive-index.md',
 ];
 
 /** Default code file extensions — empty by default, code is opt-in (§3.22) */
