@@ -14,19 +14,17 @@ If the user has existing state, memory, or context files (e.g., `project-state.m
 
 **YOU (the primary agent) orchestrate migration in batches:**
 
-1. **Segment the file**: Run the segmentation script to split the file into heading-based segments:
+1. **Segment the file**: Run the segmentation script to split the file into batch files:
    ```bash
    bun run tests/integration/segment-file.ts <path-to-state-file>
    ```
-   This creates a `.segments.json` file and prints a batch plan.
+   This creates a `.migration-batches/` directory with individual batch files (`batch-01.json`, `batch-02.json`, etc.), each containing ~20 segments.
 
-2. **Read the batch plan**: The script tells you how many segments exist and suggests batches of ~20.
+2. **Task state-manager once per batch file**: For each batch file, task state-manager with:
+   - "Load /state-migration. Read the batch file at `<path>/.migration-batches/batch-NN.json`. Classify each segment and call `sams_write` for each one. Verbatim content — do not summarize. Report entries written vs segments received."
+   - State-manager reads the JSON file directly — no need to paste content into the prompt.
 
-3. **Task state-manager once per batch**: For each batch, read the relevant segments from the JSON file and task state-manager with:
-   - The segment content for that batch (paste the segments into the task prompt)
-   - "Load /state-migration. Classify each segment and call sams_write for each one. Verbatim content — do not summarize. Report entries written vs segments received."
-
-4. **After all batches**: Task state-manager one final time to run the verification gate and set `migration_status = 'adopted'`.
+3. **After all batches**: Task state-manager one final time to run the verification gate and set `migration_status = 'adopted'`.
 
 This batch approach is necessary because large files have 100+ heading sections, and no model can reliably make 100+ sequential tool calls in a single task without trying to shortcut.
 

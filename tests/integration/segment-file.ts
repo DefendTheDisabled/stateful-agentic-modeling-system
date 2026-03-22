@@ -9,7 +9,7 @@
  * Default output: <source-file>.segments.json
  */
 
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { resolve, basename, dirname, join } from 'node:path';
 import { segmentMarkdown } from '../../src/migration/migrator.js';
 
@@ -38,14 +38,29 @@ const output = meaningful.map((seg, i) => ({
   content: seg.content,
 }));
 
-// Write JSON
-const outputPath = process.argv[3] || join(dirname(resolvedSource), `${basename(resolvedSource, '.md')}.segments.json`);
-writeFileSync(outputPath, JSON.stringify(output, null, 2), 'utf-8');
+// Write individual batch files
+const BATCH_SIZE = 20;
+const numBatches = Math.ceil(output.length / BATCH_SIZE);
+const outputDir = join(dirname(resolvedSource), '.migration-batches');
+if (!existsSync(outputDir)) mkdirSync(outputDir, { recursive: true });
+
+// Also write the full segments file for reference
+const fullOutputPath = join(outputDir, 'all-segments.json');
+writeFileSync(fullOutputPath, JSON.stringify(output, null, 2), 'utf-8');
+
+// Write each batch as its own file
+for (let b = 0; b < numBatches; b++) {
+  const start = b * BATCH_SIZE;
+  const end = Math.min(start + BATCH_SIZE, output.length);
+  const batchSegs = output.slice(start, end);
+  const batchPath = join(outputDir, `batch-${String(b + 1).padStart(2, '0')}.json`);
+  writeFileSync(batchPath, JSON.stringify(batchSegs, null, 2), 'utf-8');
+}
 
 // Summary
 console.log(`Segmented: ${resolvedSource}`);
 console.log(`Total segments: ${segments.length} (${meaningful.length} meaningful, ${segments.length - meaningful.length} too small)`);
-console.log(`Output: ${outputPath}`);
+console.log(`Output directory: ${outputDir}`);
 console.log('');
 console.log('By heading level:');
 const byLevel: Record<number, number> = {};
@@ -54,14 +69,13 @@ Object.entries(byLevel).sort().forEach(([l, c]) => console.log(`  H${l}: ${c}`))
 console.log('');
 console.log(`Total estimated tokens: ${meaningful.reduce((sum, s) => sum + s.estimatedTokens, 0)}`);
 
-// Print batch plan (20 segments per batch)
-const BATCH_SIZE = 20;
-const batches = Math.ceil(meaningful.length / BATCH_SIZE);
-console.log(`\nBatch plan: ${batches} batches of ~${BATCH_SIZE} segments each`);
-for (let b = 0; b < batches; b++) {
+console.log(`\nBatch files written to: ${outputDir}`);
+console.log(`${numBatches} batch files (batch-01.json through batch-${String(numBatches).padStart(2, '0')}.json)`);
+for (let b = 0; b < numBatches; b++) {
   const start = b * BATCH_SIZE;
-  const end = Math.min(start + BATCH_SIZE, meaningful.length);
-  const batchSegs = meaningful.slice(start, end);
+  const end = Math.min(start + BATCH_SIZE, output.length);
+  const batchSegs = output.slice(start, end);
   const tokens = batchSegs.reduce((sum, s) => sum + s.estimatedTokens, 0);
-  console.log(`  Batch ${b + 1}: segments ${start}-${end - 1} (${end - start} segs, ~${tokens} tokens)`);
+  console.log(`  batch-${String(b + 1).padStart(2, '0')}.json: ${end - start} segments, ~${tokens} tokens`);
 }
+console.log(`\nTo migrate: task state-manager with each batch file path. State-manager reads the file and processes each segment.`);
