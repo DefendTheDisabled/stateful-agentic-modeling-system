@@ -41,6 +41,8 @@ Before any segmentation or writes:
 
 ## Segmentation
 
+**CRITICAL: Read the ENTIRE source file before segmenting.** Do NOT use partial reads (offset/limit), do NOT skip sections, do NOT stop early. Every line of every source file must be read and processed into state entries. State files are the project's institutional memory — partial migration creates dangerous gaps where agents think they have complete state but are missing critical context. If a file is too large for a single read, read it in sequential sections (offset 1-500, 501-1000, etc.) and process ALL sections — do not stop at an arbitrary point.
+
 Split each source file into candidate slices for entry creation.
 
 **Boundary rules:**
