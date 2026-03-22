@@ -7,6 +7,7 @@
 
 import { Database } from 'bun:sqlite';
 import type { SchemaStatus } from '../types.js';
+import { samsDebug } from './debug.js';
 
 /**
  * Core project-level DDL — everything EXCEPT vec0 virtual tables.
@@ -621,10 +622,9 @@ export function applyVecSchema(db: Database): void {
       );
     `);
   } catch (err) {
-    console.warn(
-      `[SAMS] vec0 DDL failed — vector search unavailable. ` +
-      `Error: ${err instanceof Error ? err.message : String(err)}`
-    );
+    samsDebug.warn('schema', 'vec0 DDL failed — vector search unavailable', {
+      error: err instanceof Error ? err.message : String(err),
+    });
     throw err;
   }
 }

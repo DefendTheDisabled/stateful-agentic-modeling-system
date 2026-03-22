@@ -232,7 +232,6 @@ export class MessageHandler {
             },
           );
         } catch (err) {
-          console.warn('[SAMS] Maintenance error:', err instanceof Error ? err.message : String(err));
           samsDebug.warn('message', 'Maintenance error (non-fatal)', { error: err instanceof Error ? err.message : String(err) });
         }
       }
@@ -276,7 +275,6 @@ export class MessageHandler {
         samsDebug.info('message', 'No injection content produced (empty or cold start)');
       }
     } catch (err) {
-      console.error('[SAMS] Injection error:', err instanceof Error ? err.message : String(err));
       samsDebug.error('message', 'Injection pipeline failed', { error: err instanceof Error ? err.message : String(err) });
       // Even on error, mark injected to prevent repeated failures
       context.session_injected = true;
@@ -318,7 +316,6 @@ export class MessageHandler {
         output.messages.unshift(samsMsg);
       }
     } catch (err) {
-      console.error('[SAMS] Post-compaction re-injection error:', err instanceof Error ? err.message : String(err));
       samsDebug.error('message', 'Post-compaction re-injection failed', { error: err instanceof Error ? err.message : String(err) });
     }
 
@@ -397,7 +394,6 @@ export class MessageHandler {
         });
       }
     } catch (err) {
-      console.warn('[SAMS] Activation error:', err instanceof Error ? err.message : String(err));
       samsDebug.warn('message', 'Activation error', { error: err instanceof Error ? err.message : String(err) });
     }
 
@@ -580,7 +576,7 @@ export class MessageHandler {
       context.ignoreTracking.clear();
     }
 
-    console.warn('[SAMS] Undo detected: injection_log rolled back, stimulus window cleared');
+    samsDebug.info('message', 'Undo detected: injection_log rolled back, stimulus window cleared');
   }
 
   /**

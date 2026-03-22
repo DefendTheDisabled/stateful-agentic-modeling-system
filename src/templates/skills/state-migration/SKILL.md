@@ -135,7 +135,9 @@ Map markdown content patterns to SAMS entry types:
 
 **Never create `context_consolidated` entries.** This type is system-reserved for ICM consolidation output — immutable archival snapshots that state-manager does not produce.
 
-When content fits multiple types, prefer the more specific type. A decision that also serves as a constraint is a `decision` (with constraint implications noted in content). A working-model section containing embedded decisions should be split if feasible, or typed as `working_model` if the decisions are subordinate to the model.
+**Structural position takes precedence over content keywords.** A section under the "Project History" H2 heading is `project_state` even if it contains decision language. A section under "Major Decisions" is `decision` even if it describes project history. The parent heading determines the primary classification; content keywords are secondary signals for ambiguous cases only.
+
+When content fits multiple types and structural position is ambiguous, prefer the more specific type. A decision that also serves as a constraint is a `decision` (with constraint implications noted in content). A working-model section containing embedded decisions should be split if feasible, or typed as `working_model` if the decisions are subordinate to the model.
 
 ### Injection Priority Assignment
 
@@ -193,6 +195,7 @@ Create entries via `sams_write` with:
 - All classification fields from above
 - Provenance metadata: `migration_source`, `migration_run_id`, file path, heading hierarchy, line range
 - Content hash for idempotency
+- **`compact_summary`**: Generate a 1-2 sentence summary of the entry's content. Do NOT copy-paste the opening lines — write an actual summary that captures the key point. This summary is used when the full entry doesn't fit the injection budget.
 
 Process files in logical order: project identity / overview first, then historical phases (chronological), then current state, then working model, then supporting material.
 

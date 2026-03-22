@@ -24,6 +24,7 @@ import {
   SESSION_EMBED_CHUNK_OVERLAP,
   SESSION_CONTENT_PREVIEW_LENGTH,
 } from '../constants.js';
+import { samsDebug } from '../core/debug.js';
 
 // ─── Row interfaces for OpenCode queries ───────────────────────
 
@@ -413,10 +414,9 @@ export async function processSessionBatch(options: {
             ftsIndexed++;
           } catch (ftsErr) {
             // FTS insert may fail if table doesn't exist — log and continue
-            console.warn(
-              `[SAMS] FTS insert failed for session ${msg.session_id} msg ${messageIndex} chunk ${chunkIdx}: ` +
-              `${ftsErr instanceof Error ? ftsErr.message : String(ftsErr)}`
-            );
+            samsDebug.warn('session-embeddings', `FTS insert failed for session ${msg.session_id} msg ${messageIndex} chunk ${chunkIdx}`, {
+              error: ftsErr instanceof Error ? ftsErr.message : String(ftsErr),
+            });
           }
         }
 
@@ -508,9 +508,9 @@ export async function processSessionBatch(options: {
 
     return { processed, embedded, ftsIndexed };
   } catch (err) {
-    console.warn(
-      `[SAMS] processSessionBatch failed: ${err instanceof Error ? err.message : String(err)}`
-    );
+    samsDebug.warn('session-embeddings', 'processSessionBatch failed', {
+      error: err instanceof Error ? err.message : String(err),
+    });
     return { processed, embedded, ftsIndexed };
   }
 }
@@ -622,9 +622,9 @@ export function cleanupOrphanedEmbeddings(
       deletedSessions: orphanedIds,
     };
   } catch (err) {
-    console.warn(
-      `[SAMS] cleanupOrphanedEmbeddings failed: ${err instanceof Error ? err.message : String(err)}`
-    );
+    samsDebug.warn('session-embeddings', 'cleanupOrphanedEmbeddings failed', {
+      error: err instanceof Error ? err.message : String(err),
+    });
     return { deletedRows: 0, deletedSessions: [] };
   }
 }

@@ -9,6 +9,7 @@
 
 import type { EmbeddingProvider } from '../types.js';
 import { EMBEDDING_DOCUMENT_TIMEOUT_MS, EMBEDDING_QUERY_TIMEOUT_MS, EMBEDDING_DIMENSIONS } from '../constants.js';
+import { samsDebug } from '../core/debug.js';
 
 // Re-export the interface from types
 export type { EmbeddingProvider };
@@ -46,10 +47,9 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
         } as any);
         return this.pipeline;
       } catch (err) {
-        console.warn(
-          `[SAMS] Embedding model unavailable — operating in FTS5-only mode. ` +
-          `Error: ${err instanceof Error ? err.message : String(err)}`
-        );
+        samsDebug.info('embedding', 'Embedding model unavailable — operating in FTS5-only mode', {
+          error: err instanceof Error ? err.message : String(err),
+        });
         this.pipelinePromise = null;
         return null;
       }

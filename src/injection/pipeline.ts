@@ -38,6 +38,7 @@ import { cosineSimilarity } from '../utils/math.js';
 import { fillTier2Budget, type BudgetCandidate } from './budget.js';
 import { checkReintroduction } from './reintroduction.js';
 import { computeContentHash } from './anti-feedback.js';
+import { samsDebug } from '../core/debug.js';
 
 // ─── Row Types from SQL Queries ────────────────────────────────
 
@@ -168,10 +169,9 @@ export async function getContext(
         ).run(projectId);
       }
     } catch (err) {
-      console.warn(
-        '[SAMS] Federation notification check failed (non-fatal):',
-        err instanceof Error ? err.message : String(err),
-      );
+      samsDebug.warn('injection', 'Federation notification check failed (non-fatal)', {
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 

@@ -228,7 +228,6 @@ export function initializePlugin(options?: {
   // ─── Run migrations (sets page_size if fresh) ──
   const { migrationResult } = initializeProjectDatabase(db);
   if (!migrationResult.success) {
-    console.error('[SAMS] Migration failed:', migrationResult.error);
     samsDebug.error('plugin', 'Migration failed', { error: migrationResult.error });
   } else {
     samsDebug.debug('plugin', 'Migrations applied', { version: migrationResult.current_version, applied: migrationResult.applied });
@@ -239,7 +238,7 @@ export function initializePlugin(options?: {
     try {
       applyVecSchema(internalDb);
     } catch (err) {
-      console.warn('[SAMS] Vec schema failed:', err instanceof Error ? err.message : String(err));
+      samsDebug.warn('plugin', 'Vec schema failed', { error: err instanceof Error ? err.message : String(err) });
     }
   }
 
@@ -256,7 +255,7 @@ export function initializePlugin(options?: {
       // ─── _dev-registry Pseudo-Project Registration (§8.6.6, §2.7 step 3) ─
       registerDevRegistryPseudoProject(federationDb, dtdRoot);
     } catch (err) {
-      console.warn('[SAMS] Federation DB error:', err instanceof Error ? err.message : String(err));
+      samsDebug.warn('plugin', 'Federation DB error', { error: err instanceof Error ? err.message : String(err) });
     }
   }
 
@@ -285,12 +284,12 @@ export function initializePlugin(options?: {
       sessionDb.exec('PRAGMA busy_timeout = 2000');
       sessionDbPath = candidatePath;
     } catch (err) {
-      console.warn('[SAMS] Session DB open failed:', err instanceof Error ? err.message : String(err));
+      samsDebug.warn('plugin', 'Session DB open failed', { error: err instanceof Error ? err.message : String(err) });
       sessionDb = null;
       sessionDbPath = null;
     }
   } else {
-    console.info('[SAMS] OpenCode session DB not found — session tools will report "session database not found"');
+    samsDebug.info('plugin', 'OpenCode session DB not found — session tools will report "session database not found"');
   }
 
   // ─── Session Indexing Pipeline Init (§2.7 step 5c) ─
@@ -309,7 +308,7 @@ export function initializePlugin(options?: {
         ).run();
       }
     } catch (err) {
-      console.warn('[SAMS] Session indexing cursor init failed:', err instanceof Error ? err.message : String(err));
+      samsDebug.warn('plugin', 'Session indexing cursor init failed', { error: err instanceof Error ? err.message : String(err) });
     }
   }
 
@@ -323,10 +322,9 @@ export function initializePlugin(options?: {
     const installResults = installTemplates();
     logInstallResults(installResults);
   } catch (err) {
-    console.warn(
-      '[SAMS] Template installation failed (non-fatal):',
-      err instanceof Error ? err.message : String(err),
-    );
+    samsDebug.warn('plugin', 'Template installation failed (non-fatal)', {
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
 
   // ─── Ensure project_meta has required keys ─────
@@ -408,10 +406,9 @@ export function initializePlugin(options?: {
       // Set on state asynchronously (mutable reference — CP-022.13)
       state.fileWatcher = watcher;
     } catch (err) {
-      console.warn(
-        '[SAMS] File indexing init failed (non-fatal):',
-        err instanceof Error ? err.message : String(err),
-      );
+      samsDebug.warn('plugin', 'File indexing init failed (non-fatal)', {
+        error: err instanceof Error ? err.message : String(err),
+      });
       // File indexing is supplementary — continue without it
     }
   }, 0);
@@ -651,6 +648,7 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
     federationDb: state.federationDb,
     projectPath: state.projectPath,
     sessionDb: state.sessionDb,
+    vecAvailable: state.vecAvailable,
   });
 
   return {
@@ -846,10 +844,9 @@ export function registerDevRegistryPseudoProject(fed: Database, dtdRoot: string)
       ).run();
       devDb.close();
     } catch (err) {
-      console.warn(
-        '[SAMS] Failed to create _dev-registry DB (non-fatal):',
-        err instanceof Error ? err.message : String(err),
-      );
+      samsDebug.warn('plugin', 'Failed to create _dev-registry DB (non-fatal)', {
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 }

@@ -24,6 +24,7 @@ import type {
 } from '../types.js';
 import { SESSION_SEARCH_RRF_K, SESSION_CONTENT_PREVIEW_LENGTH } from '../constants.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
+import { samsDebug } from '../core/debug.js';
 
 // ─── Module-level cached connection ────────────────────────────
 
@@ -71,10 +72,9 @@ export function openSessionDb(): Database | null {
     cachedSessionDb = db;
     return db;
   } catch (err) {
-    console.warn(
-      `[SAMS] Cannot open OpenCode session DB at ${dbPath}: ` +
-      `${err instanceof Error ? err.message : String(err)}`
-    );
+    samsDebug.warn('session-access', `Cannot open OpenCode session DB at ${dbPath}`, {
+      error: err instanceof Error ? err.message : String(err),
+    });
     return null;
   }
 }
@@ -259,9 +259,9 @@ export function sessionList(
       };
     });
   } catch (err) {
-    console.warn(
-      `[SAMS] session_list failed: ${err instanceof Error ? err.message : String(err)}`
-    );
+    samsDebug.warn('session-access', 'session_list failed', {
+      error: err instanceof Error ? err.message : String(err),
+    });
     return [];
   }
 }
@@ -369,9 +369,9 @@ export function sessionRead(
 
     return results;
   } catch (err) {
-    console.warn(
-      `[SAMS] session_read failed: ${err instanceof Error ? err.message : String(err)}`
-    );
+    samsDebug.warn('session-access', 'session_read failed', {
+      error: err instanceof Error ? err.message : String(err),
+    });
     return [];
   }
 }
@@ -482,9 +482,9 @@ export async function sessionSearch(
         });
       } catch (ftsErr) {
         // FTS5 table may not exist yet — graceful degradation
-        console.warn(
-          `[SAMS] session_content_fts query failed: ${ftsErr instanceof Error ? ftsErr.message : String(ftsErr)}`
-        );
+        samsDebug.warn('session-access', 'session_content_fts query failed', {
+          error: ftsErr instanceof Error ? ftsErr.message : String(ftsErr),
+        });
       }
     }
 
@@ -545,9 +545,9 @@ export async function sessionSearch(
           }
         } catch (vecErr) {
           // vec0 table may not exist yet — graceful degradation
-          console.warn(
-            `[SAMS] vec_session_messages query failed: ${vecErr instanceof Error ? vecErr.message : String(vecErr)}`
-          );
+          samsDebug.warn('session-access', 'vec_session_messages query failed', {
+            error: vecErr instanceof Error ? vecErr.message : String(vecErr),
+          });
         }
       }
     }
@@ -636,9 +636,9 @@ export async function sessionSearch(
 
     return results;
   } catch (err) {
-    console.warn(
-      `[SAMS] session_search failed: ${err instanceof Error ? err.message : String(err)}`
-    );
+    samsDebug.warn('session-access', 'session_search failed', {
+      error: err instanceof Error ? err.message : String(err),
+    });
     return [];
   }
 }
@@ -712,9 +712,9 @@ export function sessionInfo(
       has_todos: todoRow?.has_todos === 1,
     };
   } catch (err) {
-    console.warn(
-      `[SAMS] session_info failed: ${err instanceof Error ? err.message : String(err)}`
-    );
+    samsDebug.warn('session-access', 'session_info failed', {
+      error: err instanceof Error ? err.message : String(err),
+    });
     return null;
   }
 }

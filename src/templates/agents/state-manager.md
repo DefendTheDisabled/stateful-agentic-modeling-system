@@ -1,7 +1,7 @@
 ---
 description: SAMS state management agent. Receives state data from other agents, reasons about state evolution, and executes writes.
 mode: subagent
-model: anthropic/sonnet-4-6-thinking
+model: openai/gpt-5.4
 temperature: 0.3
 permission:
   edit: allow

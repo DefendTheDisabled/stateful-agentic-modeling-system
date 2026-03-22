@@ -27,6 +27,7 @@ import {
 } from '../constants.js';
 import { detectStimulus, detectStimulusFromTurns, checkCriticalEntries, resolveActivationMode } from './stimulus.js';
 import { scoreActivation, applyGates } from './scoring.js';
+import { samsDebug } from '../core/debug.js';
 import type { ScoredCandidate } from './scoring.js';
 
 // ─── Main Activation Check ──────────────────────────────────
@@ -86,7 +87,7 @@ export async function checkActivation(
 
   // Performance check
   if (performance.now() - startTime > ACTIVATION_BUDGET_MS) {
-    console.warn(`Activation check exceeded ${ACTIVATION_BUDGET_MS}ms budget, skipped`);
+    samsDebug.warn('activation', `Activation check exceeded ${ACTIVATION_BUDGET_MS}ms budget, skipped`);
     return null;
   }
 
@@ -125,7 +126,7 @@ export async function checkActivation(
 
   // Performance check
   if (performance.now() - startTime > ACTIVATION_BUDGET_MS) {
-    console.warn(`Activation check exceeded ${ACTIVATION_BUDGET_MS}ms budget, skipped`);
+    samsDebug.warn('activation', `Activation check exceeded ${ACTIVATION_BUDGET_MS}ms budget, skipped`);
     return null;
   }
 
@@ -147,7 +148,7 @@ export async function checkActivation(
 
   // Performance check
   if (performance.now() - startTime > ACTIVATION_BUDGET_MS) {
-    console.warn(`Activation check exceeded ${ACTIVATION_BUDGET_MS}ms budget, skipped`);
+    samsDebug.warn('activation', `Activation check exceeded ${ACTIVATION_BUDGET_MS}ms budget, skipped`);
     return null;
   }
 
@@ -187,10 +188,10 @@ export async function checkActivation(
   sessionState.entries_accessed += included.length;
   const activationCount = countSessionActivations(db, sessionState.session_id);
   if (activationCount > ACTIVATION_OBSERVATION_THRESHOLD) {
-    console.warn(
-      `High activation rate: ${activationCount} activations in session ${sessionState.session_id}. ` +
-      `Consider threshold calibration or trigger review.`,
-    );
+    samsDebug.warn('activation', 'High activation rate — consider threshold calibration or trigger review', {
+      activationCount,
+      sessionId: sessionState.session_id,
+    });
   }
 
   return {

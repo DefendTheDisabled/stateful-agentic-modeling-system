@@ -16,6 +16,7 @@ import type {
   RateRetrievalInput, RateRetrievalOutput,
   SessionContext, RetrievalMode,
 } from '../types.js';
+import { samsDebug } from '../core/debug.js';
 import {
   STORAGE_STRENGTH_CAP,
   UTILITY_BOOSTS,
@@ -258,6 +259,6 @@ function updateCoactivationPairs(
     }
   } catch (err) {
     // Co-activation is non-critical — don't fail the rating
-    console.warn(`[SAMS] Co-activation update error: ${err instanceof Error ? err.message : String(err)}`);
+    samsDebug.warn('feedback', 'Co-activation update error', { error: err instanceof Error ? err.message : String(err) });
   }
 }

@@ -18,6 +18,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { samsDebug } from '../core/debug.js';
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -202,10 +203,9 @@ export function installTemplates(
       results.push({ target: mapping.target, action });
     } catch (err) {
       // If source template is missing, skip (shouldn't happen in normal operation)
-      console.warn(
-        `[SAMS Installer] Failed to process template ${mapping.source}:`,
-        err instanceof Error ? err.message : String(err),
-      );
+      samsDebug.warn('installer', `Failed to process template ${mapping.source}`, {
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
@@ -225,16 +225,14 @@ export function logInstallResults(results: InstallResult[]): void {
   }
 
   if (installed.length > 0) {
-    console.info(
-      `[SAMS] Installed ${installed.length} template file(s):`,
-      installed.map(r => r.target).join(', '),
-    );
+    samsDebug.info('installer', `Installed ${installed.length} template file(s)`, {
+      files: installed.map(r => r.target),
+    });
   }
 
   if (updated.length > 0) {
-    console.info(
-      `[SAMS] Updated ${updated.length} template file(s):`,
-      updated.map(r => r.target).join(', '),
-    );
+    samsDebug.info('installer', `Updated ${updated.length} template file(s)`, {
+      files: updated.map(r => r.target),
+    });
   }
 }

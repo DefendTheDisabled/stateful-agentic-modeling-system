@@ -13,6 +13,7 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { samsDebug } from './debug.js';
 import {
   BUSY_TIMEOUT,
   CACHE_SIZE,
@@ -105,10 +106,9 @@ export function loadExtensions(db: Database): { vecLoaded: boolean } {
     return { vecLoaded: true };
   } catch (err) {
     // Extension not available — proceed in FTS5-only mode
-    console.warn(
-      `[SAMS] sqlite-vec extension not loaded — operating in FTS5-only mode. ` +
-      `Error: ${err instanceof Error ? err.message : String(err)}`
-    );
+    samsDebug.info('database', 'sqlite-vec extension not loaded — operating in FTS5-only mode', {
+      error: err instanceof Error ? err.message : String(err),
+    });
     return { vecLoaded: false };
   }
 }

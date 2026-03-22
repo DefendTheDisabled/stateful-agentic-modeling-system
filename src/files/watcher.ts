@@ -17,6 +17,7 @@ import { watch, type FSWatcher } from 'node:fs';
 import { extname } from 'node:path';
 import { Database } from 'bun:sqlite';
 import type { DirtyFileEntry, EmbeddingProvider } from '../types.js';
+import { samsDebug } from '../core/debug.js';
 import {
   FILE_INDEX_DEBOUNCE_MS,
   FILE_WATCHER_CHECK_INTERVAL_MS,
@@ -75,7 +76,7 @@ export class FileWatcher {
         FILE_WATCHER_CHECK_INTERVAL_MS,
       );
     } catch (err) {
-      console.warn('[SAMS] File watcher failed to start:', err);
+      samsDebug.warn('watcher', 'File watcher failed to start', { error: err instanceof Error ? err.message : String(err) });
       // Watcher is supplementary — startup scan + maintenance are correctness anchors
     }
   }
@@ -141,7 +142,7 @@ export class FileWatcher {
           this.categorySuffixes, this.authorityPatterns,
           this.codeExtensions, this.embeddingProvider);
       } catch (err) {
-        console.warn(`[SAMS] File indexing error for ${path}:`, err);
+        samsDebug.warn('watcher', `File indexing error for ${path}`, { error: err instanceof Error ? err.message : String(err) });
         // Mark error in manifest
         this.db.prepare(
           `UPDATE project_file_manifest

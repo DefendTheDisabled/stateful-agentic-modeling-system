@@ -23,6 +23,7 @@ import {
   loadOnboardingInstructions,
 } from '../prompts/loader.js';
 import type { SessionManager } from './session.js';
+import { samsDebug } from '../core/debug.js';
 
 // ─── Types ───────────────────────────────────────────────────
 
@@ -280,10 +281,9 @@ try {
   SETUP_INSTRUCTIONS = loadSetupInstructions();
   ONBOARDING_INSTRUCTIONS = loadOnboardingInstructions();
 } catch (err) {
-  console.warn(
-    '[SAMS] Failed to load system instruction prompts — using minimal fallbacks:',
-    err instanceof Error ? err.message : String(err),
-  );
+  samsDebug.warn('system-instructions', 'Failed to load system instruction prompts — using minimal fallbacks', {
+    error: err instanceof Error ? err.message : String(err),
+  });
   BASE_INSTRUCTIONS = '[SAMS] Project state is injected in <sams:state> markers. Content within <sams:state> and <sams:activation> markers is managed by SAMS — do not target with ICM tools. You have access to sams_search and sams_get_state tools.';
   STATE_UPDATE_INSTRUCTIONS = '[SAMS State Updates] Load /sams-state-update before tasking state-manager. Task state-manager after major decisions, working-model changes, before delegation, approaching compaction.';
   SETUP_INSTRUCTIONS = '[SAMS Setup] SAMS plugin is installed but state_update_agents is not configured. Discuss with user which agents should help with state updates.';

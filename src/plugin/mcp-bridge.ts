@@ -48,6 +48,8 @@ export interface MCPBridgeDeps {
   sessionContext?: SessionContext;
   federationDb?: Database | null;
   projectId?: string;
+  /** Whether sqlite-vec extension is available (gates vec0 search) */
+  vecAvailable?: boolean;
 }
 
 // ─── Tool Registration ──────────────────────────────────────
@@ -57,7 +59,7 @@ export interface MCPBridgeDeps {
  * Each tool validates input, calls the underlying module function, and formats output.
  */
 export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
-  const { db, readDb, embeddingProvider, sessionContext, federationDb, projectId } = deps;
+  const { db, readDb, embeddingProvider, sessionContext, federationDb, projectId, vecAvailable } = deps;
 
   return [
     {
@@ -131,7 +133,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           current_phase: phaseRow?.value ?? null,
           project_id: projectRow?.value ?? sessionContext?.project_path ?? 'local',
         };
-        return await hybridSearch(db, params as unknown as SearchInput, embeddingProvider, searchContext);
+        return await hybridSearch(db, params as unknown as SearchInput, embeddingProvider, searchContext, vecAvailable);
       },
     },
     {

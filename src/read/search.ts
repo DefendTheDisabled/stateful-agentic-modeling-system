@@ -35,6 +35,7 @@ import { cosineSimilarity } from '../utils/math.js';
 import { effectiveConfidence, statusMultiplier } from '../utils/scoring-helpers.js';
 import { buildSearchCTE } from '../scoring/cte.js';
 import { applyNegativeDampening } from '../scoring/accessibility.js';
+import { samsDebug } from '../core/debug.js';
 
 /** Row shape from FTS5 BM25 query */
 interface FTSRow {
@@ -138,6 +139,7 @@ export async function hybridSearch(
   input: SearchInput,
   embeddingProvider?: EmbeddingProvider | null,
   sessionContext?: { session_index: number; current_phase: string | null; project_id: string },
+  vecAvailable?: boolean,
 ): Promise<SearchOutput> {
   const maxResults = input.max_results ?? 10;
   const projectId = sessionContext?.project_id ?? 'local';
@@ -169,11 +171,11 @@ export async function hybridSearch(
   // Step 2: FTS5 keyword search
   const ftsResults = fts5Search(db, sanitizedQuery, overfetch, input);
 
-  // Step 3: vec0 semantic search (if embedding available)
+  // Step 3: vec0 semantic search (if embedding available AND vec0 loaded)
   // FIX-M-HYDE: Use HyDE-expanded query for vector search when available
   let vecResults: Map<number, { rank: number; distance: number }> = new Map();
   let queryEmbedding: Float32Array | null = null;
-  if (embeddingProvider) {
+  if (embeddingProvider && vecAvailable !== false) {
     // Use HyDE text for embedding if it differs from raw query (better retrieval)
     const embeddingText = (hydeQuery && hydeQuery !== query) ? hydeQuery : query;
     queryEmbedding = await embeddingProvider.embedQuery(embeddingText);
@@ -628,7 +630,7 @@ function fts5Search(
     return db.query<FTSRow, (string | number)[]>(sql).all(...params);
   } catch (err) {
     // FTS5 can throw on malformed queries despite sanitization — graceful degradation
-    console.warn(`[SAMS] FTS5 search error: ${err instanceof Error ? err.message : String(err)}`);
+    samsDebug.warn('search', 'FTS5 search error', { error: err instanceof Error ? err.message : String(err) });
     return [];
   }
 }
@@ -657,7 +659,7 @@ function vec0Search(
     });
   } catch (err) {
     // vec0 not available — proceed without semantic search
-    console.warn(`[SAMS] vec0 search error: ${err instanceof Error ? err.message : String(err)}`);
+    samsDebug.warn('search', 'vec0 search error', { error: err instanceof Error ? err.message : String(err) });
   }
 
   return results;
@@ -778,7 +780,7 @@ function importanceScoreSearch(
     const rows = db.query<ImportanceRow, Record<string, any>>(sql).all(allParams);
     return rows;
   } catch (err) {
-    console.warn(`[SAMS] Importance score search error: ${err instanceof Error ? err.message : String(err)}`);
+    samsDebug.warn('search', 'Importance score search error', { error: err instanceof Error ? err.message : String(err) });
     return [];
   }
 }

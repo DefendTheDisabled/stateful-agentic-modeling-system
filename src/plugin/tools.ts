@@ -71,6 +71,8 @@ export interface ToolRegistrationDeps {
   federationDb: Database | null;
   projectPath: string;
   sessionDb: Database | null;
+  /** Whether sqlite-vec extension is available (gates vec0 search) */
+  vecAvailable?: boolean;
 }
 
 // CP-022.15: ToolContext and ToolDefinition imported from @opencode-ai/plugin
@@ -463,6 +465,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           args as unknown as SearchInput,
           deps.embeddingProvider,
           searchContext,
+          deps.vecAvailable,
         );
         logMode3Retrievals(deps.db, result.results, ctx.sessionID);
         return JSON.stringify(result);
