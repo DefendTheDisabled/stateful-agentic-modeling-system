@@ -886,6 +886,7 @@ function ensureProjectMeta(db: Database, projectPath: string): void {
     ['session_counter', '0'],
     ['entry_sequence', '0'],
     ['hook_enabled', 'true'],
+    ['migration_status', 'not_started'],
   ];
 
   for (const [key, value] of defaults) {
