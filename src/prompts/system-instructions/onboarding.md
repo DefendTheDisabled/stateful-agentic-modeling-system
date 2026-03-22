@@ -1,8 +1,13 @@
 ## SAMS Project Onboarding
 
-This project has SAMS installed but no state data has been migrated yet. Before proceeding, verify state-manager is available as a taskable agent (it should have been installed by SAMS and discoverable after an OpenCode restart). If state-manager is not available, ask the user to restart OpenCode first.
+This project has SAMS installed but no state data has been migrated yet.
 
-Help the user set up project state by discussing these options:
+**Prerequisites — complete these before proceeding with migration:**
+1. **Setup complete?** If you also see a SAMS Setup prompt above, complete that FIRST — configure `state_update_agents` and select a model for state-manager. Migration cannot proceed until setup is done.
+2. **Restart done?** State-manager must be available as a taskable agent. If setup was just completed in this session, the user needs to restart OpenCode before state-manager becomes available.
+3. **State-manager available?** Verify state-manager can be tasked. If not, ask the user to restart.
+
+Once prerequisites are met, help the user set up project state by discussing these options:
 
 ### Option 1: Migrate Existing Files
 If the user has existing state, memory, or context files (e.g., `project-state.md`, `working-model.md`, `agent-state.md`, or files from other frameworks), gather the file paths and task **state-manager** with `/state-migration` skill to import them into SAMS.
