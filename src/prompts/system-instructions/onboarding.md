@@ -10,7 +10,7 @@ This project has SAMS installed but no state data has been migrated yet.
 Once prerequisites are met, help the user set up project state by discussing these options:
 
 ### Option 1: Migrate Existing Files
-If the user has existing state, memory, or context files (e.g., `project-state.md`, `working-model.md`, `agent-state.md`, or files from other frameworks), gather the file paths and task **state-manager** with `/state-migration` skill to import them into SAMS.
+If the user has existing state, memory, or context files (e.g., `project-state.md`, `working-model.md`, `agent-state.md`, or files from other frameworks), gather the file paths and task **state-manager** with `/state-migration` skill to import them into SAMS. **IMPORTANT: Include this in the task prompt to state-manager: "/state-migration requires verbatim content transfer, not synthesis. One entry per heading section. Do not summarize. Transfer ALL content."**
 
 ### Option 2: Bootstrap from Session History
 If no state files exist but the project has OpenCode session history, offer to bootstrap state entries from recent sessions. Ask the user how many sessions to process (minimum 5 recommended). Task **state-manager** with `/state-migration` skill for session-based distillation.

@@ -47,6 +47,12 @@ Before any segmentation or writes:
 
 **CRITICAL: Read the ENTIRE source file before segmenting.** Do NOT use partial reads (offset/limit), do NOT skip sections, do NOT stop early. Every line of every source file must be read and processed into state entries. State files are the project's institutional memory — partial migration creates dangerous gaps where agents think they have complete state but are missing critical context. If a file is too large for a single read, read it in sequential sections (offset 1-500, 501-1000, etc.) and process ALL sections — do not stop at an arbitrary point.
 
+**PREFLIGHT COUNT (R1 — mandatory before any writes):** After reading the complete file, count all H1/H2/H3 headings. Record this count explicitly before proceeding:
+- Total headings found: N
+- Expected entries: approximately N (± 20% for splits/merges of very large sections)
+
+Do NOT begin writing entries until this count is recorded. You will compare actual entries written against this count at verification.
+
 Split each source file into candidate slices for entry creation.
 
 **Boundary rules:**
@@ -57,6 +63,14 @@ Split each source file into candidate slices for entry creation.
 **Preservation rules:**
 - Preserve tables, code blocks, bullet lists, and markdown formatting verbatim.
 - Do NOT transform, summarize, paraphrase, or edit content during segmentation. The source text is the entry content.
+
+**COMPLIANCE CHECK — run mentally before writing EACH entry:**
+- Does the entry content contain the original sentences from the source? → COMPLIANT
+- Does the entry content contain bullet points I wrote that summarize the source? → VIOLATION — rewrite with source text
+- Did I decide this section was "low value" and skip it? → VIOLATION — go back and create the entry
+- Did I merge two heading sections into one entry to "keep things manageable"? → VIOLATION — split into separate entries
+
+If you are writing a summary of the source instead of the source itself, you are not doing migration. Stop and correct.
 
 **Provenance per slice:**
 - File path (absolute or project-relative)
@@ -166,7 +180,14 @@ When source material shows evolution of understanding (e.g., working-model secti
 
 ### Discuss with the User
 
-After each major section (file or heading group), summarize what you classified and wrote. Report any ambiguities or low-confidence assignments. Ask whether the classifications feel right before proceeding to the next section.
+After completing each major source section (e.g., "Project History", "Major Decisions"), report:
+- Headings in this section: N
+- Entries written: M
+- Any headings skipped or merged: [list or "none"]
+
+If M < N, explain why before proceeding. This creates visible checkpoints that surface compression during execution rather than only at final verification.
+
+Report any ambiguities or low-confidence assignments. Ask whether the classifications feel right before proceeding to the next section.
 
 ---
 
@@ -177,7 +198,7 @@ Migration status advances to `'verified'` ONLY after ALL six checks pass. Run th
 | # | Check | Requirement |
 |---|---|---|
 | 1 | **Coverage** | All input files processed, no unresolved read failures |
-| 2 | **Count sanity** | Entry totals within expected ranges. No single mega-entry consuming a file. No file producing zero entries. |
+| 2 | **Count sanity — HARD FAIL** | Compare actual entry count against preflight heading count. If actual entries < (heading count × 0.8), the migration has **FAILED**. Do NOT report completion. Do NOT advance `migration_status`. Instead: state the discrepancy ("Expected ~N entries, produced M"), list heading sections not individually represented, ask user whether to redo or accept partial results. |
 | 3 | **Spot checks** | Select N entries (minimum 5) at random. Verify each against source — content matches, provenance is accurate, type is reasonable. |
 | 4 | **Temporal check** | Entries from dated sections have `valid_at` populated OR explicit `temporal_uncertainty` note. No orphan dates. |
 | 5 | **Search check** | `sams_search` returns results for 3-5 known terms, decisions, or concepts from the source files. Confirms entries are indexed and searchable. |
