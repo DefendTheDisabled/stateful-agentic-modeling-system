@@ -2,21 +2,21 @@
 
 SAMS is installed and active but needs one configuration decision before state-update features are enabled.
 
-### `state_update_agents` — Who manages state updates?
+### `state_update_agents` — Who helps gather state data?
 
-This setting controls which agents receive state-update instructions — persistence triggers, data gathering guidance, and SAMS skill loading directives for tasking state-manager with state writes.
+This setting controls which agents receive state-update instructions — persistence triggers, data gathering guidance, and SAMS skill loading directives for preparing state data to send to state-manager.
 
-| Value | Effect |
-|-------|--------|
-| `"*"` | All agents (primary + subagents) |
-| `"primary"` | Enable for all primary/lead agents |
-| `"subagents"` | Enable for all subagent sessions |
-| `["name1", "name2"]` | Enable for specific named agents |
-| Mixed | JSON array combining categories, e.g., `["primary", "Associate-Gemini"]` or `["subagents", "Principal-Opus"]` |
+**Important**: State-manager ALWAYS receives state-update instructions regardless of this setting. It is always implicitly included. This setting is about which OTHER agents also participate in gathering and forwarding state-relevant information.
 
-Values are **additive** — `"primary"` enables primary agents without excluding subagents from being added. Combine categories to build the configuration you need. `"*"` is shorthand for enabling all.
+Present the user with these options:
 
-**Note**: `state-manager` always receives the state-update layer implicitly, regardless of this setting.
+1. **All Agents** (`"*"`) — Every agent (primary + subagents) receives state-update instructions
+2. **Primary Agents Only** (`"primary"`) — Only primary/lead agents. Subagents focus on their tasks without state-gathering overhead
+3. **Subagents Only** (`"subagents"`) — Only subagent sessions receive state-update instructions
+4. **Specific Agents** — User names specific agents (e.g., `["Principal-Opus", "Associate-ChatGPT"]`)
+5. **Custom** — User types their own value
+
+Values are **additive** — `"primary"` enables primary agents without excluding subagents from being added later. Combinations work: `["primary", "Associate-Gemini"]` enables all primary agents plus that specific subagent.
 
 ### Configuring
 
