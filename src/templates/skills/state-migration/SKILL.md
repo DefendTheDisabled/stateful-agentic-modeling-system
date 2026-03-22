@@ -43,15 +43,48 @@ Before any segmentation or writes:
 
 ---
 
-## Segmentation
+## Segmentation — Batch Migration Workflow
 
-**CRITICAL: Read the ENTIRE source file before segmenting.** Do NOT use partial reads (offset/limit), do NOT skip sections, do NOT stop early. Every line of every source file must be read and processed into state entries. State files are the project's institutional memory — partial migration creates dangerous gaps where agents think they have complete state but are missing critical context. If a file is too large for a single read, read it in sequential sections (offset 1-500, 501-1000, etc.) and process ALL sections — do not stop at an arbitrary point.
+For files with many heading sections (>30), migration uses a **batch workflow** orchestrated by the primary agent:
 
-**PREFLIGHT COUNT (R1 — mandatory before any writes):** After reading the complete file, count all H1/H2/H3 headings. Record this count explicitly before proceeding:
-- Total headings found: N
+### Step 1: Programmatic Segmentation (Primary Agent runs this)
+
+The primary agent runs the segmentation script BEFORE tasking state-manager:
+
+```bash
+bun run tests/integration/segment-file.ts <source-file>
+```
+
+This produces a `.segments.json` file containing all segments with content, heading hierarchy, and line ranges. The script also prints a batch plan showing how to divide segments into groups of ~20.
+
+### Step 2: Batch Classification + Writing (State-Manager, one batch at a time)
+
+The primary agent tasks state-manager once per batch (~20 segments). Each task includes:
+- The segment data for that batch (from the JSON file)
+- The instruction to classify each segment and call `sams_write` for each one
+- 20 `sams_write` calls per batch is manageable — do NOT try to optimize further
+
+State-manager classifies each segment (type, confidence, tags, section, priority) and calls `sams_write` with verbatim source content. After each batch, state-manager reports entries written vs segments received.
+
+### Step 3: Verification (State-Manager, after all batches)
+
+After all batches are complete, state-manager runs the verification gate (below).
+
+### For small files (<30 heading sections)
+
+State-manager can handle the entire file in a single task. Read the file, segment at headings, classify each, call `sams_write` for each. Follow the rules below.
+
+---
+
+### Segmentation Rules (apply to both batch and single-task modes)
+
+**CRITICAL: ALL segments must become entries.** Do NOT skip, merge, or summarize segments.
+
+**PREFLIGHT COUNT (mandatory before any writes):** Count all segments received (from JSON or from reading the file). Record:
+- Total segments: N
 - Expected entries: approximately N (± 20% for splits/merges of very large sections)
 
-Do NOT begin writing entries until this count is recorded. You will compare actual entries written against this count at verification.
+Do NOT begin writing entries until this count is recorded.
 
 Split each source file into candidate slices for entry creation.
 

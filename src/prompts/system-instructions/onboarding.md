@@ -10,7 +10,25 @@ This project has SAMS installed but no state data has been migrated yet.
 Once prerequisites are met, help the user set up project state by discussing these options:
 
 ### Option 1: Migrate Existing Files
-If the user has existing state, memory, or context files (e.g., `project-state.md`, `working-model.md`, `agent-state.md`, or files from other frameworks), gather the file paths and task **state-manager** with `/state-migration` skill to import them into SAMS. **IMPORTANT: Include this in the task prompt to state-manager: "/state-migration requires verbatim content transfer, not synthesis. One entry per heading section. Do not summarize. Transfer ALL content."**
+If the user has existing state, memory, or context files (e.g., `project-state.md`, `working-model.md`, `agent-state.md`, or files from other frameworks):
+
+**YOU (the primary agent) orchestrate migration in batches:**
+
+1. **Segment the file**: Run the segmentation script to split the file into heading-based segments:
+   ```bash
+   bun run tests/integration/segment-file.ts <path-to-state-file>
+   ```
+   This creates a `.segments.json` file and prints a batch plan.
+
+2. **Read the batch plan**: The script tells you how many segments exist and suggests batches of ~20.
+
+3. **Task state-manager once per batch**: For each batch, read the relevant segments from the JSON file and task state-manager with:
+   - The segment content for that batch (paste the segments into the task prompt)
+   - "Load /state-migration. Classify each segment and call sams_write for each one. Verbatim content — do not summarize. Report entries written vs segments received."
+
+4. **After all batches**: Task state-manager one final time to run the verification gate and set `migration_status = 'adopted'`.
+
+This batch approach is necessary because large files have 100+ heading sections, and no model can reliably make 100+ sequential tool calls in a single task without trying to shortcut.
 
 ### Option 2: Bootstrap from Session History
 If no state files exist but the project has OpenCode session history, offer to bootstrap state entries from recent sessions. Ask the user how many sessions to process (minimum 5 recommended). Task **state-manager** with `/state-migration` skill for session-based distillation.
