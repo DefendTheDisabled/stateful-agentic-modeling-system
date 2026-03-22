@@ -37,13 +37,9 @@ Other settings (optional, have sensible defaults):
 
 ### State-Manager Model Selection
 
-State-manager's model was set automatically during SAMS installation and may not match the user's preference. To help the user choose:
+State-manager's model was set to a default during SAMS installation. Read the `model:` field in `agents/state-manager.md` YAML frontmatter, then ask the user: **"State-manager is currently configured to use [model]. Would you like to configure it to use a different model?"**
 
-1. Read the user's `opencode.json` to see what models they have configured (look under `provider` → `models` sections and the `agent` section for model IDs already in use)
-2. Read the `model:` field in `agents/state-manager.md` YAML frontmatter to see the current default
-3. Ask the user: **"State-manager is currently configured to use [model]. Based on your configured models, would you like to use a different one?"** — mention which models you found in their config so they can choose from what's available
-
-If the user wants a different model, update the `model:` line in `agents/state-manager.md` YAML frontmatter to their chosen model ID. Use the exact model ID as it appears in their `opencode.json` configuration. SAMS preserves this selection across plugin updates.
+If the user wants a different model, update the `model:` line in `agents/state-manager.md` YAML frontmatter to their chosen model ID. SAMS preserves this selection across plugin updates.
 
 ### After Setup — Restart Required
 
