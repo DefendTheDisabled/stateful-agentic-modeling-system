@@ -65,7 +65,14 @@ export function openDatabase(dbPath: string): Database {
  */
 export function openReadonly(dbPath: string): Database {
   const db = new Database(dbPath, { readonly: true });
-  applyConnectionPragmas(db);
+  // Readonly connections cannot execute write PRAGMAs (journal_mode, optimize).
+  // Apply only read-safe PRAGMAs.
+  db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT}`);
+  db.exec(`PRAGMA cache_size = ${CACHE_SIZE}`);
+  db.exec('PRAGMA temp_store = MEMORY');
+  db.exec('PRAGMA foreign_keys = ON');
+  db.exec(`PRAGMA mmap_size = ${MMAP_SIZE}`);
+  db.exec('PRAGMA trusted_schema = OFF');
   db.exec('PRAGMA query_only = ON');
   return db;
 }

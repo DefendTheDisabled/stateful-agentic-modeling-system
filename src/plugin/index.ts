@@ -189,9 +189,18 @@ export function initializePlugin(options?: {
   samsDebug.info('plugin', 'Database paths resolved', { stateDir, dbPath });
 
   // ─── Open databases (3 connections — HM-01-004) ─
-  const db = openDatabase(dbPath);
-  const readDb = openReadonly(dbPath);
-  const internalDb = openInternal(dbPath);
+  let db: Database;
+  let readDb: Database;
+  let internalDb: Database;
+  try {
+    db = openDatabase(dbPath);
+    readDb = openReadonly(dbPath);
+    internalDb = openInternal(dbPath);
+    samsDebug.info('plugin', 'Database connections opened');
+  } catch (err) {
+    samsDebug.error('plugin', 'Failed to open databases', { error: err instanceof Error ? err.message : String(err), dbPath });
+    throw err;
+  }
 
   // ─── Load extensions on internal connection (HM-01-003) ─
   const { vecLoaded } = loadExtensions(internalDb);
@@ -584,9 +593,19 @@ function registerHooks(
  * sams_get_context is MCP Bridge only — not registered here.
  */
 export async function samsPlugin(input: PluginInput): Promise<Hooks> {
-  const state = initializePlugin({
-    projectPath: input.directory ?? process.cwd(),
-  });
+  let state: SAMSPluginState;
+  try {
+    state = initializePlugin({
+      projectPath: input.directory ?? process.cwd(),
+    });
+  } catch (err) {
+    samsDebug.error('plugin', 'Plugin initialization FAILED', {
+      error: err instanceof Error ? err.message : String(err),
+      stack: err instanceof Error ? err.stack?.split('\n').slice(0, 5).join(' | ') : undefined,
+      directory: input.directory,
+    });
+    throw err;
+  }
 
   // Store client in plugin state (CP-022.08)
   state.client = input.client;
