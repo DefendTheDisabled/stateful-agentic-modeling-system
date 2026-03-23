@@ -772,6 +772,36 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
           }
         }
       }
+
+      // ─── Real-time session indexing (message.part.updated) ────
+      // Index completed text parts into FTS5 + vec0 as they're written to OpenCode's DB.
+      // The event payload carries the exact data written to the DB (immutable source of truth).
+      // ICM never modifies the DB — only the in-memory array in messages.transform.
+      // Fire-and-forget: don't block the event hook on indexing.
+      if (event?.type === 'message.part.updated'
+        && state.db && state.sessionDb) {
+        const part = event?.properties?.part;
+        if (part?.type === 'text' && part?.time?.end != null && part?.text) {
+          indexSessionPart({
+            samsDb: state.db,
+            sessionDb: state.sessionDb,
+            part: {
+              id: part.id ?? '',
+              sessionID: part.sessionID ?? '',
+              messageID: part.messageID ?? '',
+              type: part.type,
+              text: part.text,
+              time: part.time,
+            },
+            embeddingProvider: state.embeddingProvider,
+            vecAvailable: state.vecAvailable,
+          }).catch((err: unknown) => {
+            samsDebug.warn('plugin', 'Real-time session indexing error (non-fatal)', {
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
+        }
+      }
     },
 
     'tool.execute.after': async (input: any, output: any) => {

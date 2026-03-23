@@ -565,35 +565,14 @@ export async function indexSessionPart(options: {
 }): Promise<number> {
   const { samsDb, sessionDb, part, embeddingProvider, vecAvailable } = options;
 
-  // Guard: only index completed text parts
+  // Guard: only trigger on completed text parts
   if (part.type !== 'text' || !part.time?.end || !part.text) {
     return 0;
   }
 
-  const text = part.text.trim();
-  if (text.length === 0) return 0;
-
   let ftsIndexed = 0;
 
   try {
-    // Resolve message_index (position within session, 0-based chronological)
-    // Query OpenCode DB for all user/assistant messages in this session
-    const sessionMsgs = sessionDb.query<{ id: string }, [string]>(`
-      SELECT m.id
-      FROM message m
-      WHERE m.session_id = ?
-        AND json_extract(m.data, '$.role') IN ('user', 'assistant')
-      ORDER BY m.time_created ASC
-    `).all(part.sessionID);
-
-    let messageIndex = 0;
-    for (let i = 0; i < sessionMsgs.length; i++) {
-      if (sessionMsgs[i].id === part.messageID) {
-        messageIndex = i;
-        break;
-      }
-    }
-
     // Determine role from OpenCode DB
     const msgRow = sessionDb.query<{ data: string }, [string]>(
       `SELECT data FROM message WHERE id = ?`
@@ -610,13 +589,69 @@ export async function indexSessionPart(options: {
     // Skip non-user/assistant roles
     if (role !== 'user' && role !== 'assistant') return 0;
 
-    // Chunk the text
-    const chunks = chunkMessage(text);
+    // Query ALL completed text parts for this message (not just the triggering part).
+    // A single message can have multiple text parts (e.g., assistant: text → tool → more text).
+    // Each part completion re-indexes the full message — latest version wins.
+    // This mirrors processSessionBatch() which concatenates all text parts per message.
+    const allParts = sessionDb.query<{ data: string }, [string, string]>(`
+      SELECT p.data AS data
+      FROM part p
+      WHERE p.message_id = ? AND p.session_id = ?
+        AND json_extract(p.data, '$.type') = 'text'
+        AND json_extract(p.data, '$.time.end') IS NOT NULL
+      ORDER BY p.time_created ASC, p.id ASC
+    `).all(part.messageID, part.sessionID);
+
+    const textParts: string[] = [];
+    for (const p of allParts) {
+      try {
+        const pd = JSON.parse(p.data);
+        if (pd.text) textParts.push(pd.text);
+      } catch { /* skip malformed */ }
+    }
+    const fullText = textParts.join('\n').trim();
+    if (fullText.length === 0) return 0;
+
+    // Resolve message_index (position within session, 0-based chronological)
+    const sessionMsgs = sessionDb.query<{ id: string }, [string]>(`
+      SELECT m.id
+      FROM message m
+      WHERE m.session_id = ?
+        AND json_extract(m.data, '$.role') IN ('user', 'assistant')
+      ORDER BY m.time_created ASC
+    `).all(part.sessionID);
+
+    let messageIndex = 0;
+    for (let i = 0; i < sessionMsgs.length; i++) {
+      if (sessionMsgs[i].id === part.messageID) {
+        messageIndex = i;
+        break;
+      }
+    }
+
+    // Chunk the full concatenated text
+    const chunks = chunkMessage(fullText);
     if (chunks.length === 0) return 0;
 
-    // Insert FTS5 + metadata rows in a transaction
+    // Insert FTS5 + metadata rows in a transaction.
+    // Uses INSERT OR REPLACE so subsequent text part completions overwrite earlier partial indexes.
+    // This handles multi-text-part messages: each part completion re-indexes the full concatenated
+    // message content. The final text part event produces the complete content.
     samsDb.exec('BEGIN IMMEDIATE');
     try {
+      // First, clear any existing rows for this message to handle re-indexing cleanly.
+      // This ensures chunk count changes (from more text parts) don't leave orphan chunks.
+      const existingRows = samsDb.query<{ id: number }, [string, number]>(
+        `SELECT id FROM session_message_embeddings WHERE session_id = ? AND message_index = ?`
+      ).all(part.sessionID, messageIndex);
+
+      for (const row of existingRows) {
+        try { samsDb.query<void, [number]>(`DELETE FROM session_content_fts WHERE rowid = ?`).run(row.id); } catch { /* ignore */ }
+      }
+      samsDb.query<void, [string, number]>(
+        `DELETE FROM session_message_embeddings WHERE session_id = ? AND message_index = ?`
+      ).run(part.sessionID, messageIndex);
+
       const insertEmbedding = samsDb.query<void, {
         $session_id: string;
         $message_index: number;
@@ -626,7 +661,7 @@ export async function indexSessionPart(options: {
         $content_preview: string;
         $embedding_status: string;
       }>(`
-        INSERT OR IGNORE INTO session_message_embeddings
+        INSERT INTO session_message_embeddings
           (session_id, message_index, chunk_index, role, content_hash, content_preview, embedding_status)
         VALUES ($session_id, $message_index, $chunk_index, $role, $content_hash, $content_preview, $embedding_status)
       `);
@@ -652,7 +687,7 @@ export async function indexSessionPart(options: {
         const contentPreview = generateContentPreview(chunkText);
         const embeddingStatus = embeddingProvider && vecAvailable ? 'pending' : 'skipped';
 
-        // Insert metadata row (INSERT OR IGNORE for idempotency)
+        // Insert metadata row
         insertEmbedding.run({
           $session_id: part.sessionID,
           $message_index: messageIndex,
@@ -667,7 +702,7 @@ export async function indexSessionPart(options: {
         const embRow = getEmbeddingId.get(part.sessionID, messageIndex, chunkIdx);
         if (!embRow) continue;
 
-        // Insert into FTS5 (may already exist if this is a re-index)
+        // Insert into FTS5
         try {
           insertFTS.run({
             $rowid: embRow.id,
@@ -677,8 +712,10 @@ export async function indexSessionPart(options: {
             $content: chunkText,
           });
           ftsIndexed++;
-        } catch {
-          // FTS5 rowid already exists (idempotent — skip)
+        } catch (ftsErr) {
+          samsDebug.warn('session-embeddings', 'FTS5 insert failed in real-time indexing', {
+            error: ftsErr instanceof Error ? ftsErr.message : String(ftsErr),
+          });
         }
       }
 
@@ -686,6 +723,17 @@ export async function indexSessionPart(options: {
     } catch (txErr) {
       samsDb.exec('ROLLBACK');
       throw txErr;
+    }
+
+    // Advance cursor so startup backfill doesn't re-process these messages.
+    // Uses the part's time.end (ms since epoch) as cursor value — same unit as message.time_created.
+    if (ftsIndexed > 0 && part.time?.end) {
+      try {
+        samsDb.query<void, [number, number]>(
+          `UPDATE project_meta SET value = ?, modified_at = datetime('now')
+           WHERE key = 'session_embedding_cursor' AND CAST(value AS INTEGER) < ?`
+        ).run(part.time.end, part.time.end);
+      } catch { /* Non-fatal — cursor advancement is an optimization, not required for correctness */ }
     }
 
     // Async vec0 embedding (fire-and-forget, outside transaction per HM-02-001)
