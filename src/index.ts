@@ -71,8 +71,9 @@ export {
   openSessionDb, sessionList, sessionRead, sessionSearch, sessionInfo,
 } from './session/session-access.js';
 export {
-  processSessionBatch, chunkMessage, generateContentPreview, cleanupOrphanedEmbeddings,
+  processSessionBatch, indexSessionPart, chunkMessage, generateContentPreview, cleanupOrphanedEmbeddings,
 } from './session/session-embeddings.js';
+export type { PartEventPayload } from './session/session-embeddings.js';
 
 // Migration (Module 9)
 export { bootstrapProject } from './migration/bootstrap.js';

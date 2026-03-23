@@ -48,6 +48,7 @@ import { resolveConfig, seedConfigToProjectMeta } from './config.js';
 import type { SamsConfig } from './config.js';
 import { createOpenCodeTools } from './tools.js';
 import { installTemplates, logInstallResults } from './installer.js';
+import { indexSessionPart, processSessionBatch } from '../session/index.js';
 
 // ─── Plugin State (Module-Level Singleton) ───────────────────
 
@@ -293,8 +294,9 @@ export function initializePlugin(options?: {
   }
 
   // ─── Session Indexing Pipeline Init (§2.7 step 5c) ─
-  // ⚠ Check session_embedding_cursor, queue background processing.
-  // ⚠ Actual processing happens during maintenance cycles — just set the flag here.
+  // ⚠ Seed cursor if first run, then run initial backfill to catch up on historical sessions.
+  // ⚠ Real-time indexing handles new messages via event-driven indexSessionPart().
+  // ⚠ This startup backfill catches sessions from before this OpenCode instance started.
   // ⚠ FTS5 indexing proceeds regardless of embedding model; vec0 requires model.
   if (sessionDb && db) {
     try {
@@ -307,6 +309,35 @@ export function initializePlugin(options?: {
           "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('session_embedding_cursor', '0', datetime('now'))"
         ).run();
       }
+
+      // Startup backfill: process pending session messages from before this instance started.
+      // Deferred to avoid blocking plugin init — same pattern as file indexing (CP-022.13).
+      const backfillDb = db;
+      const backfillSessionDb = sessionDb;
+      const backfillEmbedding = embeddingProvider;
+      const backfillVec = vecLoaded;
+      setTimeout(async () => {
+        try {
+          const result = await processSessionBatch({
+            sessionDb: backfillSessionDb,
+            samsDb: backfillDb,
+            embeddingProvider: backfillEmbedding,
+            batchSize: 64, // Larger batch for startup catch-up
+            vecAvailable: backfillVec,
+          });
+          if (result.processed > 0) {
+            samsDebug.info('plugin', 'Startup session backfill complete', {
+              processed: result.processed,
+              ftsIndexed: result.ftsIndexed,
+              embedded: result.embedded,
+            });
+          }
+        } catch (err) {
+          samsDebug.warn('plugin', 'Startup session backfill failed (non-fatal)', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }, 100); // Small delay to let plugin init complete first
     } catch (err) {
       samsDebug.warn('plugin', 'Session indexing cursor init failed', { error: err instanceof Error ? err.message : String(err) });
     }
@@ -549,6 +580,37 @@ function registerHooks(
             if (parentId) {
               state.sessionManager.addToSessionTree(parentId, sessionId, 'unknown', 'unknown');
             }
+          }
+        }
+
+        // ─── Real-time session indexing (message.part.updated) ────
+        // Index completed text parts into FTS5 + vec0 as they're written to OpenCode's DB.
+        // The event payload carries the exact data written to the DB (immutable source of truth).
+        // ICM never modifies the DB — only the in-memory array in messages.transform.
+        // Fire-and-forget: don't block the event hook on indexing.
+        if (event?.type === 'message.part.updated'
+          && state.db && state.sessionDb && state.resolvedConfig.hook_enabled) {
+          const part = event?.properties?.part;
+          if (part?.type === 'text' && part?.time?.end != null && part?.text) {
+            // Fire-and-forget — async indexing must not block the event loop
+            indexSessionPart({
+              samsDb: state.db,
+              sessionDb: state.sessionDb,
+              part: {
+                id: part.id ?? '',
+                sessionID: part.sessionID ?? '',
+                messageID: part.messageID ?? '',
+                type: part.type,
+                text: part.text,
+                time: part.time,
+              },
+              embeddingProvider: state.embeddingProvider,
+              vecAvailable: state.vecAvailable,
+            }).catch((err: unknown) => {
+              samsDebug.warn('plugin', 'Real-time session indexing error (non-fatal)', {
+                error: err instanceof Error ? err.message : String(err),
+              });
+            });
           }
         }
       }

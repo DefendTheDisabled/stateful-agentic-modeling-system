@@ -15,7 +15,9 @@ export {
 
 export {
   processSessionBatch,
+  indexSessionPart,
   chunkMessage,
   generateContentPreview,
   cleanupOrphanedEmbeddings,
 } from './session-embeddings.js';
+export type { PartEventPayload } from './session-embeddings.js';
