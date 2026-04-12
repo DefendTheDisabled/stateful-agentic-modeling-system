@@ -23,6 +23,9 @@ export const JOURNAL_SIZE_LIMIT = 67108864;
 /** Embedding dimensions for nomic-embed-text-v1.5 (§3.9) */
 export const EMBEDDING_DIMENSIONS = 768;
 
+/** Default embedding device — auto-detect best available (CUDA → DML → CPU) */
+export const DEFAULT_EMBEDDING_DEVICE = 'auto' as const;
+
 /** Session considered inactive after this duration (§3.16, Appendix B) */
 export const SESSION_INACTIVITY_THRESHOLD_HOURS = 4;
 

@@ -5,10 +5,11 @@
  * ⚠ EmbeddingProvider is async — Promise<Float32Array | null> (HM-01-007)
  * ⚠ Task prefixes required — search_document: for indexing, search_query: for retrieval (HM-01-006)
  * ⚠ Circuit breaker: 3 consecutive failures → disable for 60s, then retry
+ * ⚠ Device fallback chain: auto → CUDA → DML (Windows) → CPU
  */
 
-import type { EmbeddingProvider } from '../types.js';
-import { EMBEDDING_DOCUMENT_TIMEOUT_MS, EMBEDDING_QUERY_TIMEOUT_MS, EMBEDDING_DIMENSIONS } from '../constants.js';
+import type { EmbeddingProvider, EmbeddingDevice } from '../types.js';
+import { EMBEDDING_DOCUMENT_TIMEOUT_MS, EMBEDDING_QUERY_TIMEOUT_MS, EMBEDDING_DIMENSIONS, DEFAULT_EMBEDDING_DEVICE } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
 
 // Re-export the interface from types
@@ -18,6 +19,12 @@ export type { EmbeddingProvider };
  * Nomic-embed-text-v1.5 embedding provider via @huggingface/transformers v3+.
  * Prepends task prefixes: search_document: for embedDocument, search_query: for embedQuery.
  * Returns null on timeout or circuit breaker open.
+ *
+ * Device selection:
+ * - 'auto': tries CUDA → DML (Windows only) → CPU (cross-platform fallback)
+ * - 'cuda': NVIDIA CUDA (requires CUDA Toolkit + cuDNN)
+ * - 'dml': DirectML (Windows only, works with Game Ready drivers)
+ * - 'cpu': ONNX Runtime CPU (requires AVX2+, graceful null on Sandy Bridge etc.)
  */
 export class NomicEmbeddingProvider implements EmbeddingProvider {
   readonly dimensions = EMBEDDING_DIMENSIONS;
@@ -30,29 +37,86 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
   private static readonly MAX_CONSECUTIVE_FAILURES = 3;
   private static readonly CIRCUIT_BREAKER_COOLDOWN_MS = 60_000;
 
+  /** Configured device preference */
+  private readonly deviceConfig: EmbeddingDevice;
+  /** The device that actually loaded successfully (set after init) */
+  private _activeDevice: string | null = null;
+  get activeDevice(): string | null { return this._activeDevice; }
+
+  constructor(device: EmbeddingDevice = DEFAULT_EMBEDDING_DEVICE) {
+    this.deviceConfig = device;
+  }
+
+  /**
+   * Build the ordered list of devices to try based on config.
+   * 'auto' tries GPU paths first, then falls back to CPU.
+   */
+  private getDeviceChain(): string[] {
+    switch (this.deviceConfig) {
+      case 'auto':
+        // Cross-platform fallback: CUDA (Linux+Windows) → DML (Windows) → CPU
+        return process.platform === 'win32'
+          ? ['cuda', 'dml', 'cpu']
+          : ['cuda', 'cpu'];
+      case 'cuda':
+      case 'dml':
+      case 'cpu':
+        return [this.deviceConfig];
+      default:
+        return ['cpu'];
+    }
+  }
+
   /**
    * Get or create the transformers pipeline (lazy, non-blocking).
-   * Returns null if model download fails or is in progress.
+   * Tries each device in the fallback chain until one succeeds.
+   * Returns null if all devices fail (triggers FTS5-only degradation).
    */
   private async getPipeline(): Promise<any> {
     if (this.pipeline) return this.pipeline;
     if (this.pipelinePromise) return this.pipelinePromise;
 
     this.pipelinePromise = (async () => {
-      try {
-        // Dynamic import to avoid blocking startup if model not available
-        const { pipeline } = await import('@huggingface/transformers');
-        this.pipeline = await pipeline('feature-extraction', this.modelId, {
-          dtype: 'q8',  // q8 quantization recommended for CPU (HM note)
-        } as any);
-        return this.pipeline;
-      } catch (err) {
-        samsDebug.info('embedding', 'Embedding model unavailable — operating in FTS5-only mode', {
-          error: err instanceof Error ? err.message : String(err),
-        });
-        this.pipelinePromise = null;
-        return null;
+      const deviceChain = this.getDeviceChain();
+
+      for (const device of deviceChain) {
+        try {
+          const { pipeline } = await import('@huggingface/transformers');
+          const pipe = await pipeline('feature-extraction', this.modelId, {
+            dtype: 'q8',
+            device,
+          } as any);
+
+          this.pipeline = pipe;
+          this._activeDevice = device;
+          samsDebug.info('embedding', `Embedding model loaded successfully`, {
+            model: this.modelId,
+            device,
+            dtype: 'q8',
+            configuredDevice: this.deviceConfig,
+          });
+          return this.pipeline;
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (deviceChain.indexOf(device) < deviceChain.length - 1) {
+            // More devices to try
+            samsDebug.info('embedding', `Device '${device}' unavailable, trying next in chain`, {
+              error: errMsg,
+              remaining: deviceChain.slice(deviceChain.indexOf(device) + 1),
+            });
+          } else {
+            // Last device in chain also failed
+            samsDebug.info('embedding', 'Embedding model unavailable — operating in FTS5-only mode', {
+              error: errMsg,
+              triedDevices: deviceChain,
+            });
+          }
+        }
       }
+
+      // All devices failed — FTS5-only degradation
+      this.pipelinePromise = null;
+      return null;
     })();
 
     return this.pipelinePromise;
@@ -241,7 +305,8 @@ function generateDeterministicVector(seed: string, dimensions: number = EMBEDDIN
 
 /**
  * Factory function to create the default embedding provider.
+ * Accepts optional device config from sams.json (default: 'auto').
  */
-export function createEmbeddingProvider(): EmbeddingProvider {
-  return new NomicEmbeddingProvider();
+export function createEmbeddingProvider(device?: EmbeddingDevice): EmbeddingProvider {
+  return new NomicEmbeddingProvider(device ?? DEFAULT_EMBEDDING_DEVICE);
 }

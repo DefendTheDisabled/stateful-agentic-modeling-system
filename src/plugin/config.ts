@@ -14,7 +14,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { Database } from 'bun:sqlite';
-import type { ActivationMode } from '../types.js';
+import type { ActivationMode, EmbeddingDevice } from '../types.js';
 import {
   DEFAULT_MAX_INJECTION_TOKENS,
   DEFAULT_ACTIVATION_MODE,
@@ -25,6 +25,7 @@ import {
   DEFAULT_FILE_INDEX_CODE_EXTENSIONS,
   ACTIVATION_NOTIFICATION_TOKEN_BUDGET,
   SESSION_SEARCH_MAX_RESULTS,
+  DEFAULT_EMBEDDING_DEVICE,
 } from '../constants.js';
 
 // ─── SamsConfig Interface ────────────────────────────────────
@@ -65,6 +66,8 @@ export interface SamsConfig {
   file_search_max_results: number;
   /** Max results for session_search (default: 20) */
   session_search_max_results: number;
+  /** Embedding inference device (default: 'auto' → CUDA → DML → CPU) */
+  embedding_device: EmbeddingDevice;
 }
 
 // ─── Defaults ────────────────────────────────────────────────
@@ -87,6 +90,7 @@ const CONFIG_DEFAULTS: SamsConfig = {
   sams_search_max_results: 10,
   file_search_max_results: 8,
   session_search_max_results: SESSION_SEARCH_MAX_RESULTS,
+  embedding_device: DEFAULT_EMBEDDING_DEVICE,
 };
 
 // ─── JSON Reading ────────────────────────────────────────────
@@ -203,6 +207,15 @@ function mergeActivationMode(base: ActivationMode, override: unknown): Activatio
   return base;
 }
 
+const VALID_EMBEDDING_DEVICES: EmbeddingDevice[] = ['auto', 'cuda', 'dml', 'cpu'];
+
+function mergeEmbeddingDevice(base: EmbeddingDevice, override: unknown): EmbeddingDevice {
+  if (typeof override === 'string' && VALID_EMBEDDING_DEVICES.includes(override as EmbeddingDevice)) {
+    return override as EmbeddingDevice;
+  }
+  return base;
+}
+
 // ─── Config Resolution ──────────────────────────────────────
 
 /**
@@ -227,6 +240,7 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     sams_search_max_results: mergeNumber(config.sams_search_max_results, overrides.sams_search_max_results, 1, 100),
     file_search_max_results: mergeNumber(config.file_search_max_results, overrides.file_search_max_results, 1, 100),
     session_search_max_results: mergeNumber(config.session_search_max_results, overrides.session_search_max_results, 1, 100),
+    embedding_device: mergeEmbeddingDevice(config.embedding_device, overrides.embedding_device),
   };
 }
 
@@ -306,6 +320,7 @@ export function seedConfigToProjectMeta(db: Database, config: SamsConfig): void 
     ['state_update_agents', JSON.stringify(config.state_update_agents)],
     ['file_include_patterns', JSON.stringify(config.file_include_patterns)],
     ['file_exclude_patterns', JSON.stringify(config.file_exclude_patterns)],
+    ['embedding_device', config.embedding_device],
   ];
 
   const stmt = db.prepare(

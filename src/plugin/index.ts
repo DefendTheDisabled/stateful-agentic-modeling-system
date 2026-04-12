@@ -32,7 +32,7 @@ import {
   DEFAULT_FILE_AUTHORITY_PATTERNS,
   DEFAULT_FILE_INDEX_CODE_EXTENSIONS,
 } from '../constants.js';
-import { MockEmbeddingProvider } from '../write/embedding.js';
+import { MockEmbeddingProvider, createEmbeddingProvider } from '../write/embedding.js';
 import { scanFilesystem, deleteFromManifest } from '../files/manifest.js';
 import { FileWatcher } from '../files/watcher.js';
 import type { EmbeddingProvider, SessionContext } from '../types.js';
@@ -261,11 +261,12 @@ export function initializePlugin(options?: {
   }
 
   // ─── Embedding Provider ────────────────────────
-  // Use provided provider or default to Mock for now
-  // (NomicEmbeddingProvider requires model download — HM-08-006)
+  // Production: NomicEmbeddingProvider with device auto-detection (CUDA → DML → CPU).
+  // Model downloads automatically on first use; graceful FTS5-only degradation if unavailable.
+  // Tests can pass MockEmbeddingProvider via options.embeddingProvider.
   const embeddingProvider = options?.embeddingProvider !== undefined
     ? options.embeddingProvider
-    : new MockEmbeddingProvider();
+    : createEmbeddingProvider(resolvedConfig.embedding_device);
 
   // ─── Session DB Discovery (§2.7 step 5b) ─────────
   // ⚠ OpenCode session DB at {XDG_DATA_HOME}/opencode/opencode.db
@@ -473,6 +474,7 @@ export function initializePlugin(options?: {
     vecAvailable: vecLoaded,
     federationAvailable: !!federationDb,
     sessionDbAvailable: !!sessionDb,
+    embeddingDevice: resolvedConfig.embedding_device,
   });
   return state;
 }

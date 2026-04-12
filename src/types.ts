@@ -284,6 +284,15 @@ export interface StateEntry {
 // ─── Embedding Provider Interface (§4.5, HM-01-007) ──────────
 
 /**
+ * Device selection for embedding inference.
+ * - 'auto': try CUDA → DML (Windows) → CPU (cross-platform fallback chain)
+ * - 'cuda': NVIDIA CUDA (requires CUDA Toolkit + cuDNN)
+ * - 'dml': DirectML (Windows only, works with Game Ready drivers)
+ * - 'cpu': CPU via ONNX Runtime (always available with AVX2+)
+ */
+export type EmbeddingDevice = 'auto' | 'cuda' | 'dml' | 'cpu';
+
+/**
  * Pluggable embedding interface separating document from query embedding.
  * Implementations MUST prepend task prefixes (e.g., search_document:/search_query:).
  * All methods are async — model inference returns Promise (HM-01-007).
