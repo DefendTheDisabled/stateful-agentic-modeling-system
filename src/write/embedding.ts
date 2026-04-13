@@ -240,7 +240,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
 
       // Race inference against timeout
       const result = await Promise.race([
-        pipe(`${prefix}${text}`, { pooling: 'mean', normalize: true, truncation: true }),
+        pipe(`${prefix}${text}`, { pooling: 'mean', normalize: true, truncation: true, max_length: 512 }),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
       ]);
 
@@ -330,7 +330,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
       );
 
       const result = await Promise.race([
-        pipe(prefixedTexts, { pooling: 'mean', normalize: true, truncation: true }),
+        pipe(prefixedTexts, { pooling: 'mean', normalize: true, truncation: true, max_length: 512 }),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
       ]);
 
