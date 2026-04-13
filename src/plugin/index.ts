@@ -544,10 +544,6 @@ export function initializePlugin(options?: {
       state.fileWatcher = watcher;
 
       // ─── Startup file embedding backfill (Decision 72 priority) ───
-      // Process pending file chunk embeddings in bulk after scan completes.
-      // Runs in background with batch processing to avoid blocking.
-      // Priority: state entries > sessions > files (Decision 72), but at startup
-      // with no competing work, we can process files immediately.
       if (embeddingProvider && vecLoaded) {
         const backfillDb = db;
         const backfillEmbed = embeddingProvider;

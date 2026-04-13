@@ -12,6 +12,18 @@ import type { EmbeddingProvider, EmbeddingDevice } from '../types.js';
 import { EMBEDDING_DOCUMENT_TIMEOUT_MS, EMBEDDING_QUERY_TIMEOUT_MS, EMBEDDING_DIMENSIONS, DEFAULT_EMBEDDING_DEVICE, EMBEDDING_MAX_BATCH_SIZE } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
 
+/**
+ * Maximum characters per text input for embedding.
+ * nomic-embed-text-v1.5 has a 512-token context window for optimal embeddings.
+ * ~4 chars per token average → 2048 chars ≈ 512 tokens.
+ *
+ * The transformers.js v4 pipeline IGNORES max_length for feature-extraction,
+ * so we must pre-truncate texts before passing them to the pipeline.
+ * Without this, long texts create massive attention buffers that exceed
+ * WebGPU's 2GB buffer limit on batch inference.
+ */
+const MAX_CHARS_PER_TEXT = 2048;
+
 // Re-export the interface from types
 export type { EmbeddingProvider };
 
@@ -104,13 +116,19 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
 
       // Configure transformers.js environment BEFORE any pipeline creation.
       try {
-        const { env: hfEnv } = await import('@huggingface/transformers');
+        const hfModule = await import('@huggingface/transformers');
+        const hfEnv = hfModule.env;
         const { join } = await import('node:path');
         const { homedir } = await import('node:os');
 
-        // Suppress console output — transformers.js prints tensor data to stdout
-        // which floods the OpenCode TUI. Level 40 = error-only (default 30 = warn).
+        // Suppress ALL console output from transformers.js and onnxruntime.
+        // transformers.js logLevel 40 = error-only (default 30 = warn).
+        // onnxruntime env.logLevel 'error' suppresses native C++ stdout warnings.
         hfEnv.logLevel = 40;
+        try {
+          const ort = require('onnxruntime-node');
+          ort.env.logLevel = 'error';
+        } catch { /* ort may not be directly importable */ }
 
         // Stable model cache directory outside node_modules/
         const cacheBase = process.env.XDG_CACHE_HOME
@@ -241,9 +259,12 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
         return null;
       }
 
+      // Pre-truncate text — transformers.js v4 ignores max_length for feature-extraction
+      const truncatedText = text.length > MAX_CHARS_PER_TEXT ? text.substring(0, MAX_CHARS_PER_TEXT) : text;
+
       // Race inference against timeout
       const result = await Promise.race([
-        pipe(`${prefix}${text}`, { pooling: 'mean', normalize: true, truncation: true, max_length: 512 }),
+        pipe(`${prefix}${truncatedText}`, { pooling: 'mean', normalize: true }),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
       ]);
 
@@ -322,18 +343,23 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
         return texts.map(() => null);
       }
 
-      // Prepend task prefix to each text
-      const prefixedTexts = effectiveTexts.map(t => `search_document: ${t}`);
+      // Pre-truncate texts and prepend task prefix.
+      // transformers.js v4 IGNORES max_length for feature-extraction pipelines,
+      // so we must truncate before passing to the pipeline. Without this, long
+      // texts in a batch create attention buffers exceeding WebGPU's 2GB limit.
+      const prefixedTexts = effectiveTexts.map(t => {
+        const truncated = t.length > MAX_CHARS_PER_TEXT ? t.substring(0, MAX_CHARS_PER_TEXT) : t;
+        return `search_document: ${truncated}`;
+      });
 
       // Capped affine timeout: base 2s + 500ms per 16 items, max 8s
-      // batch=32 → 3000ms, batch=64 → 4000ms, batch=128 → 6000ms
       const timeoutMs = Math.min(
         2000 + 500 * Math.ceil(effectiveTexts.length / 16),
         8000,
       );
 
       const result = await Promise.race([
-        pipe(prefixedTexts, { pooling: 'mean', normalize: true, truncation: true, max_length: 512 }),
+        pipe(prefixedTexts, { pooling: 'mean', normalize: true }),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
       ]);
 
