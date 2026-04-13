@@ -214,7 +214,7 @@ function mergeActivationMode(base: ActivationMode, override: unknown): Activatio
   return base;
 }
 
-const VALID_EMBEDDING_DEVICES: EmbeddingDevice[] = ['auto', 'cuda', 'dml', 'cpu'];
+const VALID_EMBEDDING_DEVICES: EmbeddingDevice[] = ['auto', 'webgpu', 'cuda', 'dml', 'cpu'];
 
 function mergeEmbeddingDevice(base: EmbeddingDevice, override: unknown): EmbeddingDevice {
   if (typeof override === 'string' && VALID_EMBEDDING_DEVICES.includes(override as EmbeddingDevice)) {

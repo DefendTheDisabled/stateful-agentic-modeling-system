@@ -50,28 +50,31 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
   /**
    * Build the ordered list of devices to try based on config and platform.
    *
-   * onnxruntime-node EP availability by platform (npm package):
-   *   Windows x64: DML, CPU
-   *   Linux x64:   CUDA (requires cuDNN), CPU
-   *   macOS:       CPU (CoreML available but not via transformers.js)
+   * onnxruntime-node 1.24+ EP availability by platform (npm package):
+   *   Windows x64: WebGPU, DML, CPU
+   *   Linux x64:   WebGPU, CUDA (requires cuDNN v12), CPU
+   *   macOS:       WebGPU, CPU (CoreML available but not via transformers.js)
    *
-   * CUDA is NOT available on Windows via the npm package — the onnxruntime.dll
-   * on Windows is built with CPU + DML only. Attempting 'cuda' on Windows
-   * produces "Unsupported device" errors without any possibility of success.
+   * WebGPU is the cross-platform GPU EP (works on all three platforms).
+   * DML is Windows-only. CUDA is Linux-only in the npm package.
+   * CUDA is NOT available on Windows via npm — the onnxruntime.dll on Windows
+   * is built without the CUDA execution provider.
    */
   private getDeviceChain(): string[] {
     switch (this.deviceConfig) {
       case 'auto':
-        // Platform-aware fallback: GPU EP → CPU
-        if (process.platform === 'win32') return ['dml', 'cpu'];
-        if (process.platform === 'linux') return ['cuda', 'cpu'];
-        return ['cpu']; // macOS — no GPU EP in npm package
+        // WebGPU first (cross-platform), then platform-specific GPU, then CPU
+        if (process.platform === 'win32') return ['webgpu', 'dml', 'cpu'];
+        if (process.platform === 'linux') return ['webgpu', 'cuda', 'cpu'];
+        return ['webgpu', 'cpu']; // macOS
+      case 'webgpu':
+        return ['webgpu', 'cpu'];
       case 'cuda':
-        // CUDA only available on Linux — on Windows, fall through to DML
+        // CUDA only available on Linux — on Windows, fall through to WebGPU/DML
         if (process.platform === 'win32') {
           samsDebug.warn('embedding',
-            'CUDA not available on Windows via onnxruntime-node — using DML instead');
-          return ['dml', 'cpu'];
+            'CUDA not available on Windows via onnxruntime-node — using WebGPU/DML instead');
+          return ['webgpu', 'dml', 'cpu'];
         }
         return ['cuda', 'cpu'];
       case 'dml':
