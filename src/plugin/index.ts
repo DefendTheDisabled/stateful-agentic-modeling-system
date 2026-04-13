@@ -605,6 +605,11 @@ export function initializePlugin(options?: {
                   batchesCompleted: batchCount,
                 });
               }
+
+              // Yield event loop between batches — let message handlers and hooks
+              // run without competing with the backfill. Without this, the backfill
+              // monopolizes the event loop and causes noticeable latency on prompts.
+              await new Promise(resolve => setTimeout(resolve, 50));
             }
 
             // Always log final status
