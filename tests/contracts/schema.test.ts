@@ -64,9 +64,40 @@ describe('Schema Creation', () => {
     expect(status.triggers_present).toContain('state_entries_fts_insert');
     expect(status.triggers_present).toContain('state_entries_fts_delete');
     expect(status.triggers_present).toContain('state_entries_fts_update');
+    expect(status.triggers_present).toContain('project_files_fts_update');
     expect(status.triggers_present).toContain('state_entries_update_modified');
     expect(status.triggers_present).toContain('state_entries_archive_on_supersede');
     expect(status.triggers_present).toContain('trg_validation_confidence_reduce');
+  });
+
+  test('project_files FTS update trigger only fires on content fields', () => {
+    const row = db.query<{ sql: string }, []>(
+      "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'project_files_fts_update'"
+    ).get();
+
+    expect(row).toBeDefined();
+    expect(row!.sql).toContain('AFTER UPDATE OF chunk_content, section_heading ON project_files');
+  });
+
+  test('reapplying schema replaces legacy project_files FTS update trigger', () => {
+    db.exec('DROP TRIGGER IF EXISTS project_files_fts_update');
+    db.exec(`
+      CREATE TRIGGER project_files_fts_update AFTER UPDATE ON project_files BEGIN
+        INSERT INTO project_files_fts(project_files_fts, rowid, chunk_content, section_heading)
+        VALUES ('delete', old.id, old.chunk_content, old.section_heading);
+        INSERT INTO project_files_fts(rowid, chunk_content, section_heading)
+        VALUES (new.id, new.chunk_content, new.section_heading);
+      END;
+    `);
+
+    applySchema(db);
+
+    const row = db.query<{ sql: string }, []>(
+      "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'project_files_fts_update'"
+    ).get();
+
+    expect(row).toBeDefined();
+    expect(row!.sql).toContain('AFTER UPDATE OF chunk_content, section_heading ON project_files');
   });
 
   test('indexes are created', () => {

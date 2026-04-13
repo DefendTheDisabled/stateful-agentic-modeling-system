@@ -68,7 +68,8 @@ const MIGRATIONS: Migration[] = [
               INSERT INTO project_files_fts(project_files_fts, rowid, chunk_content, section_heading)
               VALUES ('delete', old.id, old.chunk_content, COALESCE(old.section_heading, ''));
           END;
-          CREATE TRIGGER IF NOT EXISTS project_files_fts_update AFTER UPDATE ON project_files BEGIN
+          DROP TRIGGER IF EXISTS project_files_fts_update;
+          CREATE TRIGGER project_files_fts_update AFTER UPDATE OF chunk_content, section_heading ON project_files BEGIN
               INSERT INTO project_files_fts(project_files_fts, rowid, chunk_content, section_heading)
               VALUES ('delete', old.id, old.chunk_content, COALESCE(old.section_heading, ''));
               INSERT INTO project_files_fts(rowid, chunk_content, section_heading)
@@ -103,6 +104,21 @@ const MIGRATIONS: Migration[] = [
           CREATE INDEX IF NOT EXISTS idx_session_msg_embed_session ON session_message_embeddings(session_id);
         `);
       }
+    },
+  },
+  {
+    version: 3,
+    name: 'project_files_fts_update_content_only',
+    apply: (db: Database) => {
+      db.exec(`
+        DROP TRIGGER IF EXISTS project_files_fts_update;
+        CREATE TRIGGER project_files_fts_update AFTER UPDATE OF chunk_content, section_heading ON project_files BEGIN
+            INSERT INTO project_files_fts(project_files_fts, rowid, chunk_content, section_heading)
+            VALUES ('delete', old.id, old.chunk_content, COALESCE(old.section_heading, ''));
+            INSERT INTO project_files_fts(rowid, chunk_content, section_heading)
+            VALUES (new.id, new.chunk_content, COALESCE(new.section_heading, ''));
+        END;
+      `);
     },
   },
 ];

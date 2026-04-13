@@ -141,6 +141,101 @@ describe('NomicEmbeddingProvider', () => {
       expect(Math.abs(Math.sqrt(norm) - 1.0)).toBeLessThan(0.01);
     }
   }, 60000);
+
+  test('splits long WebGPU batches into safe sub-batches', async () => {
+    const provider = new NomicEmbeddingProvider('webgpu');
+    const calls: string[][] = [];
+
+    const pipe = async (inputs: string[]) => {
+      calls.push([...inputs]);
+      return {
+        dims: [inputs.length, EMBEDDING_DIMENSIONS],
+        data: new Float32Array(inputs.length * EMBEDDING_DIMENSIONS).fill(1),
+      };
+    };
+
+    (provider as any)._activeDevice = 'webgpu';
+    (provider as any).getPipeline = async () => pipe;
+
+    const texts = Array.from({ length: 32 }, (_, i) => `${i}-` + 'x'.repeat(2048));
+    const results = await provider.embedDocumentBatch(texts);
+
+    expect(results).toHaveLength(32);
+    expect(results.every(r => r instanceof Float32Array)).toBe(true);
+    expect(calls.map(batch => batch.length)).toEqual([8, 8, 8, 8]);
+  });
+
+  test('keeps short WebGPU batches intact for throughput', async () => {
+    const provider = new NomicEmbeddingProvider('webgpu');
+    const calls: string[][] = [];
+
+    const pipe = async (inputs: string[]) => {
+      calls.push([...inputs]);
+      return {
+        dims: [inputs.length, EMBEDDING_DIMENSIONS],
+        data: new Float32Array(inputs.length * EMBEDDING_DIMENSIONS).fill(1),
+      };
+    };
+
+    (provider as any)._activeDevice = 'webgpu';
+    (provider as any).getPipeline = async () => pipe;
+
+    const texts = Array.from({ length: 32 }, (_, i) => `${i}-` + 'x'.repeat(400));
+    const results = await provider.embedDocumentBatch(texts);
+
+    expect(results).toHaveLength(32);
+    expect(results.every(r => r instanceof Float32Array)).toBe(true);
+    expect(calls.map(batch => batch.length)).toEqual([32]);
+  });
+
+  test('falls back to smaller WebGPU batches on overflow error', async () => {
+    const provider = new NomicEmbeddingProvider('webgpu');
+    const calls: string[][] = [];
+
+    const pipe = async (inputs: string[]) => {
+      calls.push([...inputs]);
+      if (inputs.length > 8) {
+        throw new Error('WebGPU validation failed. Buffer size (2820134400) exceeds the max buffer size limit (2147483648).');
+      }
+      return {
+        dims: [inputs.length, EMBEDDING_DIMENSIONS],
+        data: new Float32Array(inputs.length * EMBEDDING_DIMENSIONS).fill(1),
+      };
+    };
+
+    (provider as any)._activeDevice = 'webgpu';
+    (provider as any).getPipeline = async () => pipe;
+
+    const texts = Array.from({ length: 16 }, (_, i) => `${i}-` + 'x'.repeat(1000));
+    const results = await provider.embedDocumentBatch(texts);
+
+    expect(results).toHaveLength(16);
+    expect(results.every(r => r instanceof Float32Array)).toBe(true);
+    expect(calls.map(batch => batch.length)).toEqual([16, 8, 8]);
+  });
+
+  test('does not reduce long batches on non-WebGPU devices', async () => {
+    const provider = new NomicEmbeddingProvider('dml');
+    const calls: string[][] = [];
+
+    const pipe = async (inputs: string[]) => {
+      calls.push([...inputs]);
+      return {
+        dims: [inputs.length, EMBEDDING_DIMENSIONS],
+        data: new Float32Array(inputs.length * EMBEDDING_DIMENSIONS).fill(1),
+      };
+    };
+
+    (provider as any)._activeDevice = 'dml';
+    (provider as any).getPipeline = async () => pipe;
+
+    const texts = Array.from({ length: 32 }, (_, i) => `${i}-` + 'x'.repeat(2048));
+    const results = await provider.embedDocumentBatch(texts);
+
+    expect(results).toHaveLength(32);
+    expect(results.every(r => r instanceof Float32Array)).toBe(true);
+    expect(calls.map(batch => batch.length)).toEqual([32]);
+  });
 });
 
 describe('createEmbeddingProvider', () => {

@@ -210,7 +210,7 @@ export async function backfillFileEmbeddings(
     WHERE id IN (
       SELECT id FROM project_files
       WHERE embedding_status = 'pending'
-      ORDER BY last_indexed_at ASC
+      ORDER BY length(chunk_content) ASC, id ASC
       LIMIT ?
     )
     RETURNING id, chunk_content

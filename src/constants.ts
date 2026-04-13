@@ -65,16 +65,16 @@ export const EMBEDDING_DOCUMENT_TIMEOUT_MS = 2000;
 export const EMBEDDING_QUERY_TIMEOUT_MS = 200;
 
 /** Default batch size for bulk embedding operations (§4.5, CP-025) */
-export const EMBEDDING_BATCH_SIZE = 32;
+export const EMBEDDING_BATCH_SIZE = 64;
 
 /**
  * Maximum batch size cap — safety limit regardless of configuration.
- * With nomic-embed-text-v1.5 q8 (137MB) on WebGPU:
- * - Model weights: ~137MB (loaded once, shared across batches)
+ * With nomic-embed-text-v1.5 fp16 (~274MB download, ~274MB model) on WebGPU:
+ * - Model weights: ~274MB (loaded once, shared across batches)
  * - Batch activations: N × seq_len × hidden_dim × 4 bytes
  * - Attention scores: N × heads × seq_len × seq_len × 4 bytes
  * - At batch=128: activations ~48MB + attention ~96MB = ~144MB overhead
- * - Total at batch=128: ~281MB — comfortable even on 8GB cards
+ * - Total at batch=128: ~418MB — comfortable even on 8GB cards
  * - Conservative ceiling at 128 for headroom (driver allocations, fragmentation)
  */
 export const EMBEDDING_MAX_BATCH_SIZE = 128;

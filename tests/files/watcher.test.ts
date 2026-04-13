@@ -88,6 +88,26 @@ describe('queueFile', () => {
     const manifest = db.prepare('SELECT * FROM project_file_manifest WHERE file_path = ?').get('queued.md');
     expect(manifest).toBeTruthy();
   });
+
+  test('flushPendingFiles processes startup queue immediately', () => {
+    const watcher = createWatcher(30000);
+
+    writeFileSync(join(testDir, 'startup-a.md'), '# Startup A\nContent');
+    writeFileSync(join(testDir, 'startup-b.md'), '# Startup B\nContent');
+
+    watcher.queueFile('startup-a.md');
+    watcher.queueFile('startup-b.md');
+
+    const flushed = watcher.flushPendingFiles();
+
+    expect(flushed).toBe(2);
+    expect(watcher.pendingCount).toBe(0);
+
+    const indexed = db.prepare(
+      'SELECT COUNT(*) as c FROM project_file_manifest WHERE file_path IN (?, ?)'
+    ).get('startup-a.md', 'startup-b.md') as { c: number };
+    expect(indexed.c).toBe(2);
+  });
 });
 
 // ─── Debounce ───────────────────────────────────────────────

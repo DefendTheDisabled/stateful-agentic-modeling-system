@@ -10,6 +10,7 @@ import { applySchema } from '../../src/core/schema.js';
 import { processFile, backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../../src/files/indexer.js';
 import { DEFAULT_FILE_CATEGORY_SUFFIXES, DEFAULT_FILE_AUTHORITY_PATTERNS } from '../../src/constants.js';
 import type { EmbeddingProvider } from '../../src/types.js';
+import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 
 let db: Database;
 let testDir: string;
@@ -178,6 +179,30 @@ describe('backfillFileEmbeddings', () => {
     // semantic change: transient failures auto-retry on the next cycle.
     const pending = db.prepare("SELECT embedding_status FROM project_files WHERE embedding_status = 'pending'").all();
     expect(pending.length).toBeGreaterThan(0);
+  });
+
+  test('claims shortest chunks first within a backfill batch', async () => {
+    db.exec('CREATE TABLE vec_project_files (rowid INTEGER PRIMARY KEY, chunk_embedding BLOB)');
+    db.exec(`
+      INSERT INTO project_file_manifest (id, file_path, file_hash, file_mtime, file_size)
+      VALUES (1, 'claim-order.md', 'hash', 1, 1)
+    `);
+    db.exec(`
+      INSERT INTO project_files
+        (id, file_id, section_key, section_hash, chunk_index, chunk_content, embedding_status)
+      VALUES
+        (1, 1, 'a', 'hash-a', 0, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', 'pending'),
+        (2, 1, 'b', 'hash-b', 0, 'tiny', 'pending'),
+        (3, 1, 'c', 'hash-c', 0, 'medium text', 'pending')
+    `);
+
+    const mockProvider = new MockEmbeddingProvider();
+
+    const embedded = await backfillFileEmbeddings(db, mockProvider, 2);
+
+    expect(embedded).toBe(2);
+    expect(mockProvider.embedDocumentBatchCalls).toHaveLength(1);
+    expect(mockProvider.embedDocumentBatchCalls[0]).toEqual(['tiny', 'medium text']);
   });
 });
 

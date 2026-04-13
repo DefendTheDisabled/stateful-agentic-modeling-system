@@ -222,6 +222,28 @@ describe('initializePlugin', () => {
     expect(state.initialized).toBe(true);
     // Federation may or may not be null depending on whether .sams exists above
   });
+
+  test('startup file scan flushes initial chunks before watcher interval', async () => {
+    tempDir = createTempDir('startup-file-flush');
+    writeFileSync(join(tempDir, 'notes.md'), '# Notes\nInitial startup content');
+
+    state = initializePlugin({
+      projectPath: tempDir,
+      embeddingProvider: new MockEmbeddingProvider(),
+    });
+
+    await new Promise(resolve => setTimeout(resolve, 25));
+
+    const manifest = state.db!.query<{ id: number }, [string]>(
+      'SELECT id FROM project_file_manifest WHERE file_path = ?'
+    ).get('notes.md');
+    expect(manifest).toBeTruthy();
+
+    const chunkCount = state.db!.query<{ c: number }, [number]>(
+      'SELECT COUNT(*) as c FROM project_files WHERE file_id = ?'
+    ).get(manifest!.id);
+    expect(chunkCount?.c).toBeGreaterThan(0);
+  });
 });
 
 // ─── Plugin Shutdown Tests ──────────────────────────────────

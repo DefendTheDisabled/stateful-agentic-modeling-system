@@ -12,6 +12,8 @@ import type { EmbeddingProvider, EmbeddingDevice } from '../types.js';
 import { EMBEDDING_DOCUMENT_TIMEOUT_MS, EMBEDDING_QUERY_TIMEOUT_MS, EMBEDDING_DIMENSIONS, DEFAULT_EMBEDDING_DEVICE, EMBEDDING_MAX_BATCH_SIZE } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
 
+const DOCUMENT_EMBED_PREFIX = 'search_document: ';
+
 /**
  * Maximum characters per text input for embedding.
  * nomic-embed-text-v1.5 has a 512-token context window for optimal embeddings.
@@ -23,6 +25,17 @@ import { samsDebug } from '../core/debug.js';
  * WebGPU's 2GB buffer limit on batch inference.
  */
 const MAX_CHARS_PER_TEXT = 2048;
+
+/**
+ * WebGPU has a 2GB single-buffer limit. Batch inference pads each item to the
+ * longest sequence in the sub-batch, so memory pressure tracks roughly with
+ * batch_size × longest_text_length, not just total characters.
+ *
+ * Budgeting against 8 fully-truncated texts keeps worst-case 2048-char inputs
+ * within the known-safe range, while still allowing larger batches for shorter
+ * texts (e.g. 32×512-char texts).
+ */
+const WEBGPU_BATCH_CHAR_BUDGET = 8 * MAX_CHARS_PER_TEXT;
 
 // Re-export the interface from types
 export type { EmbeddingProvider };
@@ -145,7 +158,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
         try {
           const { pipeline } = await import('@huggingface/transformers');
           const pipe = await pipeline('feature-extraction', this.modelId, {
-            dtype: 'q8',
+            dtype: 'fp16',
             device,
           } as any);
 
@@ -177,7 +190,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
           samsDebug.info('embedding', 'Embedding model loaded successfully', {
             model: this.modelId,
             device,
-            dtype: 'q8',
+            dtype: 'fp16',
             configuredDevice: this.deviceConfig,
           });
           return this.pipeline;
@@ -239,6 +252,142 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
     this.consecutiveFailures = 0;
   }
 
+  private truncateDocumentText(text: string): string {
+    return text.length > MAX_CHARS_PER_TEXT ? text.substring(0, MAX_CHARS_PER_TEXT) : text;
+  }
+
+  private getBatchTimeoutMs(batchSize: number): number {
+    return Math.min(2000 + 500 * Math.ceil(batchSize / 16), 8000);
+  }
+
+  private isWebGpuActive(): boolean {
+    return this.activeDevice === 'webgpu';
+  }
+
+  private isWebGpuBufferOverflow(error: unknown): boolean {
+    if (!this.isWebGpuActive()) return false;
+    const message = error instanceof Error ? error.message : String(error);
+    // Match buffer-overflow-specific validation errors only — not all WebGPU validation errors.
+    // A shader compilation or bind group mismatch should NOT trigger batch bisection.
+    return /exceeds the max buffer size limit/i.test(message)
+      || /buffer size \(\d+\) exceeds/i.test(message)
+      || /max buffer size/i.test(message);
+  }
+
+  private planDocumentBatches(truncatedTexts: string[]): Array<{ texts: string[]; lengths: number[] }> {
+    if (truncatedTexts.length === 0) return [];
+
+    if (!this.isWebGpuActive()) {
+      return [{
+        texts: truncatedTexts.map(text => `${DOCUMENT_EMBED_PREFIX}${text}`),
+        lengths: truncatedTexts.map(text => text.length),
+      }];
+    }
+
+    const batches: Array<{ texts: string[]; lengths: number[] }> = [];
+    let currentTexts: string[] = [];
+    let currentLengths: number[] = [];
+    let currentLongest = 0;
+
+    for (const truncated of truncatedTexts) {
+      const textLength = Math.max(truncated.length, 1);
+      const nextSize = currentTexts.length + 1;
+      const nextLongest = Math.max(currentLongest, textLength);
+      const exceedsBudget = nextSize * nextLongest > WEBGPU_BATCH_CHAR_BUDGET;
+      const exceedsMaxBatch = nextSize > EMBEDDING_MAX_BATCH_SIZE;
+
+      if (currentTexts.length > 0 && (exceedsBudget || exceedsMaxBatch)) {
+        batches.push({ texts: currentTexts, lengths: currentLengths });
+        currentTexts = [];
+        currentLengths = [];
+        currentLongest = 0;
+      }
+
+      currentTexts.push(`${DOCUMENT_EMBED_PREFIX}${truncated}`);
+      currentLengths.push(textLength);
+      currentLongest = Math.max(currentLongest, textLength);
+    }
+
+    if (currentTexts.length > 0) {
+      batches.push({ texts: currentTexts, lengths: currentLengths });
+    }
+
+    return batches;
+  }
+
+  private async executeDocumentBatch(
+    pipe: any,
+    prefixedTexts: string[],
+  ): Promise<Float32Array[]> {
+    const timeoutMs = this.getBatchTimeoutMs(prefixedTexts.length);
+
+    const result = await Promise.race([
+      pipe(prefixedTexts, { pooling: 'mean', normalize: true }),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+    ]);
+
+    if (result === null) {
+      throw new Error(`Batch embedding timed out after ${timeoutMs}ms`);
+    }
+
+    const dims = this.dimensions;
+    if (result.dims[0] !== prefixedTexts.length || result.dims[1] !== dims) {
+      throw new Error(
+        `Batch output dimensions mismatch: expected [${prefixedTexts.length}, ${dims}], got [${result.dims.join(', ')}]`
+      );
+    }
+
+    const flatData: Float32Array = result.data instanceof Float32Array
+      ? result.data
+      : new Float32Array(result.data);
+
+    if (flatData.length !== prefixedTexts.length * dims) {
+      throw new Error(
+        `Batch output flat data size mismatch: expected ${prefixedTexts.length * dims}, got ${flatData.length}`
+      );
+    }
+
+    const vectors: Float32Array[] = [];
+    for (let i = 0; i < prefixedTexts.length; i++) {
+      vectors.push(new Float32Array(flatData.buffer, flatData.byteOffset + i * dims * 4, dims));
+    }
+    return vectors;
+  }
+
+  private async executeDocumentBatchWithFallback(
+    pipe: any,
+    prefixedTexts: string[],
+    lengths: number[],
+  ): Promise<Float32Array[]> {
+    try {
+      return await this.executeDocumentBatch(pipe, prefixedTexts);
+    } catch (err) {
+      if (this.isWebGpuBufferOverflow(err) && prefixedTexts.length > 1) {
+        const splitAt = Math.ceil(prefixedTexts.length / 2);
+        samsDebug.warn('embedding', 'WebGPU batch exceeded safe buffer size — splitting batch', {
+          batchSize: prefixedTexts.length,
+          maxTextLength: Math.max(...lengths),
+          nextBatchSizes: [splitAt, prefixedTexts.length - splitAt],
+          error: err instanceof Error ? err.message : String(err),
+        });
+
+        const left = await this.executeDocumentBatchWithFallback(
+          pipe,
+          prefixedTexts.slice(0, splitAt),
+          lengths.slice(0, splitAt),
+        );
+        const right = await this.executeDocumentBatchWithFallback(
+          pipe,
+          prefixedTexts.slice(splitAt),
+          lengths.slice(splitAt),
+        );
+        return [...left, ...right];
+      }
+
+      throw err;
+    }
+  }
+
   /**
    * Core embedding logic with timeout and circuit breaker.
    */
@@ -260,7 +409,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
       }
 
       // Pre-truncate text — transformers.js v4 ignores max_length for feature-extraction
-      const truncatedText = text.length > MAX_CHARS_PER_TEXT ? text.substring(0, MAX_CHARS_PER_TEXT) : text;
+      const truncatedText = this.truncateDocumentText(text);
 
       // Race inference against timeout
       const result = await Promise.race([
@@ -298,7 +447,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
 
   /** Embed document text for indexing (prefix: search_document: ) */
   async embedDocument(text: string): Promise<Float32Array | null> {
-    return this.embed(text, 'search_document: ', EMBEDDING_DOCUMENT_TIMEOUT_MS);
+    return this.embed(text, DOCUMENT_EMBED_PREFIX, EMBEDDING_DOCUMENT_TIMEOUT_MS);
   }
 
   /** Embed query text for retrieval (prefix: search_query: ) */
@@ -343,66 +492,25 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
         return texts.map(() => null);
       }
 
-      // Pre-truncate texts and prepend task prefix.
-      // transformers.js v4 IGNORES max_length for feature-extraction pipelines,
-      // so we must truncate before passing to the pipeline. Without this, long
-      // texts in a batch create attention buffers exceeding WebGPU's 2GB limit.
-      const prefixedTexts = effectiveTexts.map(t => {
-        const truncated = t.length > MAX_CHARS_PER_TEXT ? t.substring(0, MAX_CHARS_PER_TEXT) : t;
-        return `search_document: ${truncated}`;
-      });
-
-      // Capped affine timeout: base 2s + 500ms per 16 items, max 8s
-      const timeoutMs = Math.min(
-        2000 + 500 * Math.ceil(effectiveTexts.length / 16),
-        8000,
-      );
-
-      const result = await Promise.race([
-        pipe(prefixedTexts, { pooling: 'mean', normalize: true }),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
-      ]);
-
-      if (result === null) {
-        samsDebug.warn('embedding', 'Batch embedding timed out', {
-          timeoutMs,
-          batchSize: effectiveTexts.length,
-        });
-        this.recordFailure();
-        return texts.map(() => null);
-      }
-
-      // Validate output dimensions before slicing
-      const dims = this.dimensions;
-      if (result.dims[0] !== effectiveTexts.length || result.dims[1] !== dims) {
-        samsDebug.warn('embedding', 'Batch output dimensions mismatch', {
-          expected: [effectiveTexts.length, dims],
-          actual: result.dims,
-        });
-        this.recordFailure();
-        return texts.map(() => null);
-      }
-
-      // Extract individual vectors from batched output.
-      // Pipeline returns a Tensor-like object with .data (flat Float32Array of N×768)
-      // and .dims ([N, 768]). Slice into individual 768-dim vectors.
-      const flatData: Float32Array = result.data instanceof Float32Array
-        ? result.data
-        : new Float32Array(result.data);
-
-      if (flatData.length !== effectiveTexts.length * dims) {
-        samsDebug.warn('embedding', 'Batch output flat data size mismatch', {
-          expected: effectiveTexts.length * dims,
-          actual: flatData.length,
-          batchSize: effectiveTexts.length,
-        });
-        this.recordFailure();
-        return texts.map(() => null);
-      }
-
       const vectors: (Float32Array | null)[] = [];
-      for (let i = 0; i < effectiveTexts.length; i++) {
-        vectors.push(new Float32Array(flatData.buffer, flatData.byteOffset + i * dims * 4, dims));
+
+      const truncatedTexts = effectiveTexts.map(text => this.truncateDocumentText(text));
+      const plannedBatches = this.planDocumentBatches(truncatedTexts);
+
+      if (this.isWebGpuActive() && plannedBatches.length > 1) {
+        samsDebug.info('embedding', 'WebGPU batch split for safe inference', {
+          requestedBatchSize: effectiveTexts.length,
+          plannedBatchSizes: plannedBatches.map(batch => batch.texts.length),
+          maxTextLength: Math.max(...truncatedTexts.map(text => text.length), 0),
+          charBudget: WEBGPU_BATCH_CHAR_BUDGET,
+        });
+      }
+
+      for (const batch of plannedBatches) {
+        const batchVectors = await this.executeDocumentBatchWithFallback(pipe, batch.texts, batch.lengths);
+        for (const vector of batchVectors) {
+          vectors.push(vector);
+        }
       }
 
       // If we clamped, pad remaining positions with null
@@ -416,6 +524,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
       samsDebug.warn('embedding', 'Batch inference error', {
         error: err instanceof Error ? err.message : String(err),
         batchSize: effectiveTexts.length,
+        activeDevice: this.activeDevice,
       });
       this.recordFailure();
       return texts.map(() => null);

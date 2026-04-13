@@ -403,7 +403,9 @@ CREATE TRIGGER IF NOT EXISTS project_files_fts_delete AFTER DELETE ON project_fi
     VALUES ('delete', old.id, old.chunk_content, old.section_heading);
 END;
 
-CREATE TRIGGER IF NOT EXISTS project_files_fts_update AFTER UPDATE ON project_files BEGIN
+DROP TRIGGER IF EXISTS project_files_fts_update;
+
+CREATE TRIGGER project_files_fts_update AFTER UPDATE OF chunk_content, section_heading ON project_files BEGIN
     INSERT INTO project_files_fts(project_files_fts, rowid, chunk_content, section_heading)
     VALUES ('delete', old.id, old.chunk_content, old.section_heading);
     INSERT INTO project_files_fts(rowid, chunk_content, section_heading)

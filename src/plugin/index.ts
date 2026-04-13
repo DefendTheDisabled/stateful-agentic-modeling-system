@@ -543,6 +543,16 @@ export function initializePlugin(options?: {
       // Set on state asynchronously (mutable reference — CP-022.13)
       state.fileWatcher = watcher;
 
+      // Process the startup scan batch immediately so project_files chunks exist
+      // before the deferred embedding backfill starts. Ongoing filesystem changes
+      // still use the normal watcher debounce/interval pipeline.
+      const initialFlushCount = watcher.flushPendingFiles();
+      if (initialFlushCount > 0) {
+        samsDebug.info('files', 'Initial file indexing flush complete', {
+          processedFiles: initialFlushCount,
+        });
+      }
+
       // ─── Startup file embedding backfill (Decision 72 priority) ───
       if (embeddingProvider && vecLoaded) {
         const backfillDb = db;

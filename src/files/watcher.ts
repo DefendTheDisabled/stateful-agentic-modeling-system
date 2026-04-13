@@ -135,7 +135,27 @@ export class FileWatcher {
       }
     }
 
-    for (const path of toProcess) {
+    this.processPaths(toProcess);
+  }
+
+  /** Manually queue a file for processing (used by startup scan) */
+  queueFile(relPath: string): void {
+    this.dirtyFiles.set(relPath, {
+      filePath: relPath,
+      lastChangeAt: 0,  // Immediately processable
+      timerHandle: null,
+    });
+  }
+
+  /** Process all currently queued files immediately (startup scan bypass). */
+  flushPendingFiles(): number {
+    const toProcess = Array.from(this.dirtyFiles.keys());
+    this.processPaths(toProcess);
+    return toProcess.length;
+  }
+
+  private processPaths(paths: string[]): void {
+    for (const path of paths) {
       this.dirtyFiles.delete(path);
       try {
         processFile(this.db, this.projectPath, path,
@@ -151,15 +171,6 @@ export class FileWatcher {
         ).run(String(err), path);
       }
     }
-  }
-
-  /** Manually queue a file for processing (used by startup scan) */
-  queueFile(relPath: string): void {
-    this.dirtyFiles.set(relPath, {
-      filePath: relPath,
-      lastChangeAt: 0,  // Immediately processable
-      timerHandle: null,
-    });
   }
 
   /** Get count of files waiting for processing */
