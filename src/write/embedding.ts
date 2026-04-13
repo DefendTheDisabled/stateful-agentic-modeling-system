@@ -70,6 +70,10 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
   /**
    * Get or create the transformers pipeline (lazy, non-blocking).
    * Tries each device in the fallback chain until one succeeds.
+   * After loading, performs a warmup inference to trigger device-specific
+   * compilation (DML graph compilation, CUDA kernel loading) before returning.
+   * Without warmup, the first real call would likely timeout because DML
+   * compilation can take 5-30 seconds on a cold start.
    * Returns null if all devices fail (triggers FTS5-only degradation).
    */
   private async getPipeline(): Promise<any> {
@@ -87,9 +91,32 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
             device,
           } as any);
 
+          // Warmup inference: absorbs device-specific compilation cost.
+          // DML graph compilation on first inference can take 5-30s.
+          // Without warmup, the first real embedDocument() call would timeout
+          // at 2s, trip the circuit breaker, and silently fail all subsequent calls.
+          const warmupStart = Date.now();
+          try {
+            await pipe('search_document: warmup', { pooling: 'mean', normalize: true });
+            const warmupMs = Date.now() - warmupStart;
+            samsDebug.info('embedding', 'Warmup inference complete', {
+              device,
+              warmupMs,
+            });
+          } catch (warmupErr) {
+            const warmupMs = Date.now() - warmupStart;
+            samsDebug.warn('embedding', 'Warmup failed — device loads model but cannot run inference', {
+              device,
+              warmupMs,
+              error: warmupErr instanceof Error ? warmupErr.message : String(warmupErr),
+            });
+            // Device can load model but not infer — try next device
+            continue;
+          }
+
           this.pipeline = pipe;
           this._activeDevice = device;
-          samsDebug.info('embedding', `Embedding model loaded successfully`, {
+          samsDebug.info('embedding', 'Embedding model loaded successfully', {
             model: this.modelId,
             device,
             dtype: 'q8',
@@ -99,13 +126,11 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
           if (deviceChain.indexOf(device) < deviceChain.length - 1) {
-            // More devices to try
             samsDebug.info('embedding', `Device '${device}' unavailable, trying next in chain`, {
               error: errMsg,
               remaining: deviceChain.slice(deviceChain.indexOf(device) + 1),
             });
           } else {
-            // Last device in chain also failed
             samsDebug.info('embedding', 'Embedding model unavailable — operating in FTS5-only mode', {
               error: errMsg,
               triedDevices: deviceChain,

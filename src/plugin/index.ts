@@ -173,20 +173,23 @@ export function initializePlugin(options?: {
   embeddingProvider?: EmbeddingProvider | null;
 }): SAMSPluginState {
   const projectPath = options?.projectPath ?? process.cwd();
-  samsDebug.info('plugin', 'Initializing SAMS plugin', { projectPath });
 
-  const dtdRoot = discoverDTDRoot(projectPath);
-  samsDebug.info('plugin', 'DTD_ROOT discovery', { dtdRoot: dtdRoot ?? 'null (single-project mode)' });
-
-  // ─── Configuration Resolution (§2.4) — BEFORE database init ─
-  // Hoisted so hook_enabled: false prevents database creation entirely.
+  // ─── Configuration Resolution (§2.4) — BEFORE database init and logging ─
+  // Hoisted so (1) hook_enabled: false prevents database creation entirely,
+  // and (2) debug config is available before the first log call.
   const resolvedConfig = resolveConfig(projectPath);
 
   // ─── Upgrade debug logger from config (OR with SAMS_DEBUG env var) ─
+  // Must happen before ANY samsDebug calls to avoid losing early messages.
   samsDebug.configure({
     debug: resolvedConfig.debug,
     debug_verbose: resolvedConfig.debug_verbose,
   });
+
+  samsDebug.info('plugin', 'Initializing SAMS plugin', { projectPath });
+
+  const dtdRoot = discoverDTDRoot(projectPath);
+  samsDebug.info('plugin', 'DTD_ROOT discovery', { dtdRoot: dtdRoot ?? 'null (single-project mode)' });
 
   // ─── Database paths ────────────────────────────
   const stateDir = join(projectPath, '.state');

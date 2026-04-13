@@ -22,6 +22,7 @@ import { join } from 'node:path';
 import type { EmbeddingProvider, ParserType } from '../types.js';
 import { computeFileHash, upsertManifest, deleteFromManifest } from './manifest.js';
 import { getChunker } from './chunkers.js';
+import { samsDebug } from '../core/debug.js';
 
 // ─── Section Hash ─────────────────────────────────────────────
 
@@ -205,7 +206,10 @@ export async function backfillFileEmbeddings(
 
   if (pending.length === 0) return 0;
 
+  samsDebug.info('files', 'Embedding backfill batch starting', { pendingCount: pending.length });
+
   let embedded = 0;
+  let failed = 0;
   for (const row of pending) {
     try {
       const embedding = await embeddingProvider.embedDocument(row.chunk_content);
@@ -221,14 +225,21 @@ export async function backfillFileEmbeddings(
         db.prepare(
           "UPDATE project_files SET embedding_status = 'failed' WHERE id = ?"
         ).run(row.id);
+        failed++;
       }
-    } catch {
+    } catch (err) {
       db.prepare(
         "UPDATE project_files SET embedding_status = 'failed' WHERE id = ?"
       ).run(row.id);
+      failed++;
+      samsDebug.warn('files', 'Embedding backfill chunk error', {
+        chunkId: row.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
+  samsDebug.info('files', 'Embedding backfill batch complete', { embedded, failed, total: pending.length });
   return embedded;
 }
 
