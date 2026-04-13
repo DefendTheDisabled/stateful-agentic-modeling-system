@@ -102,13 +102,17 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
     this.pipelinePromise = (async () => {
       const deviceChain = this.getDeviceChain();
 
-      // Set stable model cache directory BEFORE any pipeline creation.
-      // Default cache is inside node_modules/ which gets deleted on reinstall.
-      // Use XDG_CACHE_HOME (set by launcher) or platform default.
+      // Configure transformers.js environment BEFORE any pipeline creation.
       try {
         const { env: hfEnv } = await import('@huggingface/transformers');
         const { join } = await import('node:path');
         const { homedir } = await import('node:os');
+
+        // Suppress console output — transformers.js prints tensor data to stdout
+        // which floods the OpenCode TUI. Level 40 = error-only (default 30 = warn).
+        hfEnv.logLevel = 40;
+
+        // Stable model cache directory outside node_modules/
         const cacheBase = process.env.XDG_CACHE_HOME
           || (process.platform === 'win32'
             ? (process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'))
@@ -116,8 +120,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
         hfEnv.cacheDir = join(cacheBase, 'sams', 'models');
         samsDebug.info('embedding', 'Model cache directory set', { cacheDir: hfEnv.cacheDir });
       } catch {
-        // Non-fatal — will use default cache location
-        samsDebug.warn('embedding', 'Failed to set custom cache dir — using default');
+        samsDebug.warn('embedding', 'Failed to configure transformers.js env');
       }
 
       for (const device of deviceChain) {
