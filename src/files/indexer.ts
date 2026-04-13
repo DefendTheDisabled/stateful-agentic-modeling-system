@@ -22,6 +22,8 @@ import { join } from 'node:path';
 import type { EmbeddingProvider, ParserType } from '../types.js';
 import { computeFileHash, upsertManifest, deleteFromManifest } from './manifest.js';
 import { getChunker } from './chunkers.js';
+import { embedDocumentBatch } from '../write/embedding.js';
+import { EMBEDDING_BATCH_SIZE, EMBEDDING_MAX_BATCH_SIZE } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
 
 // ─── Section Hash ─────────────────────────────────────────────
@@ -184,62 +186,108 @@ export function processFile(
 }
 
 /**
- * Background embedding backfill for file chunks.
- * Processes pending embeddings using the same circuit-breaker pattern as §4.5.
- * Called during Tier 1 maintenance.
+ * Background embedding backfill for file chunks (CP-025 batched version).
+ * Processes pending embeddings using batch GPU dispatch for throughput.
+ * Called during startup backfill and Tier 1 maintenance.
  *
  * ⚠ Lower priority than state entry and session embedding (Decision 72)
  * ⚠ Uses search_document: prefix (consistent with state entry embedding)
  * ⚠ vec_project_files rowids correspond 1:1 with project_files.id
+ * ⚠ Row claiming via UPDATE...RETURNING prevents concurrent double-processing
+ * ⚠ Vector copy required — batch output shares ArrayBuffer (CP-025 §11)
  */
 export async function backfillFileEmbeddings(
   db: Database,
   embeddingProvider: EmbeddingProvider,
-  maxBatch: number = 32,
+  maxBatch: number = EMBEDDING_BATCH_SIZE,
 ): Promise<number> {
-  const pending = db.prepare(`
-    SELECT id, chunk_content FROM project_files
-    WHERE embedding_status = 'pending'
-    ORDER BY last_indexed_at ASC
-    LIMIT ?
-  `).all(maxBatch) as Array<{ id: number; chunk_content: string }>;
+  const batchSize = Math.min(maxBatch, EMBEDDING_MAX_BATCH_SIZE);
 
-  if (pending.length === 0) return 0;
+  // Claim rows atomically — prevents concurrent workers from picking the same rows.
+  // Uses UPDATE...RETURNING to select and claim in one statement.
+  const claimed = db.prepare(`
+    UPDATE project_files SET embedding_status = 'in_progress'
+    WHERE id IN (
+      SELECT id FROM project_files
+      WHERE embedding_status = 'pending'
+      ORDER BY last_indexed_at ASC
+      LIMIT ?
+    )
+    RETURNING id, chunk_content
+  `).all(batchSize) as Array<{ id: number; chunk_content: string }>;
 
-  samsDebug.info('files', 'Embedding backfill batch starting', { pendingCount: pending.length });
+  if (claimed.length === 0) return 0;
 
+  samsDebug.info('files', 'Embedding backfill batch starting', { claimedCount: claimed.length });
+
+  // Batch embed all texts in single GPU dispatch
+  const texts = claimed.map(row => row.chunk_content);
+  const embeddings = await embedDocumentBatch(embeddingProvider, texts);
+
+  // Detect batch-level failure vs per-item failure.
+  // Pipeline either succeeds for all or fails for all — allFailed means transient error.
+  const allFailed = embeddings.every(e => e === null);
+
+  if (allFailed) {
+    // Transient batch failure (timeout, pipeline unavailable, circuit breaker) —
+    // reset to 'pending' so next cycle auto-retries.
+    db.transaction(() => {
+      for (const row of claimed) {
+        db.prepare(
+          "UPDATE project_files SET embedding_status = 'pending' WHERE id = ?"
+        ).run(row.id);
+      }
+    })();
+    samsDebug.warn('files', 'Batch embedding failed — rows reset to pending for retry', {
+      count: claimed.length,
+    });
+    return 0;
+  }
+
+  // Write results in a single transaction
   let embedded = 0;
-  let failed = 0;
-  for (const row of pending) {
-    try {
-      const embedding = await embeddingProvider.embedDocument(row.chunk_content);
+
+  const transaction = db.transaction(() => {
+    for (let i = 0; i < claimed.length; i++) {
+      const row = claimed[i];
+      const embedding = embeddings[i];
+
       if (embedding) {
         db.prepare(
           'INSERT OR REPLACE INTO vec_project_files(rowid, chunk_embedding) VALUES (?, ?)'
-        ).run(row.id, embedding);
+        ).run(row.id, new Float32Array(embedding));  // Copy: batch output shares ArrayBuffer
         db.prepare(
           "UPDATE project_files SET embedding_status = 'complete' WHERE id = ?"
         ).run(row.id);
         embedded++;
       } else {
+        // Per-item failure — provider-confirmed null (deterministic); mark as failed.
         db.prepare(
           "UPDATE project_files SET embedding_status = 'failed' WHERE id = ?"
         ).run(row.id);
-        failed++;
       }
-    } catch (err) {
-      db.prepare(
-        "UPDATE project_files SET embedding_status = 'failed' WHERE id = ?"
-      ).run(row.id);
-      failed++;
-      samsDebug.warn('files', 'Embedding backfill chunk error', {
-        chunkId: row.id,
-        error: err instanceof Error ? err.message : String(err),
-      });
     }
+  });
+
+  try {
+    transaction();
+  } catch (txErr) {
+    // Transaction failed after embeddings succeeded — reset to pending for retry.
+    // The embeddings are lost (GC'd) but rows will be re-embedded next cycle.
+    for (const row of claimed) {
+      try {
+        db.prepare(
+          "UPDATE project_files SET embedding_status = 'pending' WHERE id = ?"
+        ).run(row.id);
+      } catch { /* best effort */ }
+    }
+    samsDebug.warn('files', 'Batch write transaction failed — rows reset to pending', {
+      error: txErr instanceof Error ? txErr.message : String(txErr),
+    });
+    return 0;
   }
 
-  samsDebug.info('files', 'Embedding backfill batch complete', { embedded, failed, total: pending.length });
+  samsDebug.info('files', 'Embedding backfill batch complete', { embedded, total: claimed.length });
   return embedded;
 }
 

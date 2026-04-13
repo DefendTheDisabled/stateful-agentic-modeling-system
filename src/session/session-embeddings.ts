@@ -23,7 +23,10 @@ import {
   SESSION_EMBED_CHUNK_SIZE,
   SESSION_EMBED_CHUNK_OVERLAP,
   SESSION_CONTENT_PREVIEW_LENGTH,
+  EMBEDDING_BATCH_SIZE,
+  EMBEDDING_MAX_BATCH_SIZE,
 } from '../constants.js';
+import { embedDocumentBatch } from '../write/embedding.js';
 import { samsDebug } from '../core/debug.js';
 
 // ─── Row interfaces for OpenCode queries ───────────────────────
@@ -443,79 +446,111 @@ export async function processSessionBatch(options: {
 
     // Step 6: Generate embeddings outside transaction (async, potentially slow)
     // ⚠ Embedding MUST be done outside transaction to avoid holding write lock (HM-02-001 pattern)
+    // CP-025: Batched embedding — claims rows per-chunk to limit crash blast radius
     if (embeddingProvider && vecAvailable) {
       const pendingLimit = batchSize * 5;
-      const pendingRows = samsDb.query<{
-        id: number;
-        session_id: string;
-        message_index: number;
-        chunk_index: number;
-      }, [number]>(`
-        SELECT id, session_id, message_index, chunk_index
-        FROM session_message_embeddings
-        WHERE embedding_status = 'pending'
-        ORDER BY id
-        LIMIT ?
-      `).all(pendingLimit);
 
-      for (let i = 0; i < pendingRows.length; i++) {
-        const row = pendingRows[i];
+      // Process in chunks, claiming one batch at a time to limit blast radius on crash
+      let totalEmbedded = 0;
+      while (totalEmbedded < pendingLimit) {
+        const chunkSize = Math.min(EMBEDDING_BATCH_SIZE, pendingLimit - totalEmbedded);
 
-        // Retrieve the chunk text from FTS5 (it stores the content)
-        const ftsContent = samsDb.query<{ content: string }, [number]>(
-          `SELECT content FROM session_content_fts WHERE rowid = ?`
-        ).get(row.id);
+        // Claim next chunk atomically
+        const claimed = samsDb.prepare(`
+          UPDATE session_message_embeddings SET embedding_status = 'in_progress'
+          WHERE id IN (
+            SELECT id FROM session_message_embeddings
+            WHERE embedding_status = 'pending'
+            ORDER BY id
+            LIMIT ?
+          )
+          RETURNING id
+        `).all(chunkSize) as Array<{ id: number }>;
 
-        if (!ftsContent) continue;
+        if (claimed.length === 0) break;  // No more pending rows
 
+        // Fetch content for claimed rows
+        const rowsWithContent: Array<{ id: number; content: string }> = [];
+        for (const row of claimed) {
+          const ftsContent = samsDb.query<{ content: string }, [number]>(
+            `SELECT content FROM session_content_fts WHERE rowid = ?`
+          ).get(row.id);
+          if (ftsContent) {
+            rowsWithContent.push({ id: row.id, content: ftsContent.content });
+          }
+        }
+
+        // Reset any claimed rows without FTS content
+        const chunkContentIds = new Set(rowsWithContent.map(r => r.id));
+        for (const row of claimed) {
+          if (!chunkContentIds.has(row.id)) {
+            samsDb.query<void, [number]>(
+              `UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE id = ?`
+            ).run(row.id);
+          }
+        }
+
+        if (rowsWithContent.length === 0) break;
+
+        // Batch embed
+        const texts = rowsWithContent.map(r => r.content);
+        const batchEmbeddings = await embedDocumentBatch(embeddingProvider, texts);
+
+        const allFailed = batchEmbeddings.every(e => e === null);
+
+        if (allFailed) {
+          // Transient failure — reset to pending, stop processing more chunks
+          for (const row of claimed) {
+            if (chunkContentIds.has(row.id)) {
+              samsDb.query<void, [number]>(
+                `UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE id = ?`
+              ).run(row.id);
+            }
+          }
+          break;
+        }
+
+        // Write batch results in single transaction
+        samsDb.exec('BEGIN IMMEDIATE');
         try {
-          const embedding = await embeddingProvider.embedDocument(ftsContent.content);
-          if (embedding) {
-            // Insert into vec0
-            samsDb.exec('BEGIN IMMEDIATE');
-            try {
+          for (let i = 0; i < rowsWithContent.length; i++) {
+            const row = rowsWithContent[i];
+            const embedding = batchEmbeddings[i];
+            if (embedding) {
               samsDb.query<void, [number, Float32Array]>(
                 `INSERT INTO vec_session_messages (rowid, content_embedding) VALUES (?, ?)`
-              ).run(row.id, embedding);
-
+              ).run(row.id, new Float32Array(embedding));
               samsDb.query<void, [number]>(
                 `UPDATE session_message_embeddings SET embedding_status = 'complete' WHERE id = ?`
               ).run(row.id);
-
-              samsDb.exec('COMMIT');
-              embedded++;
-            } catch (vecInsertErr) {
-              samsDb.exec('ROLLBACK');
-              samsDebug.warn('session-embeddings', 'vec0 insert failed — marking row as failed', {
-                rowId: row.id,
-                error: vecInsertErr instanceof Error ? vecInsertErr.message : String(vecInsertErr),
-              });
-              // Mark as failed
+              totalEmbedded++;
+            } else {
+              // Per-item failure
               samsDb.query<void, [number]>(
                 `UPDATE session_message_embeddings SET embedding_status = 'failed' WHERE id = ?`
               ).run(row.id);
             }
-          } else {
-            // Embedding returned null (circuit breaker, etc.)
-            samsDebug.warn('session-embeddings', 'embedDocument returned null — marking row as failed', {
-              rowId: row.id,
-              sessionId: row.session_id,
-            });
-            samsDb.query<void, [number]>(
-              `UPDATE session_message_embeddings SET embedding_status = 'failed' WHERE id = ?`
-            ).run(row.id);
           }
-        } catch (embedErr) {
-          samsDebug.warn('session-embeddings', 'Embedding error — marking row as failed', {
-            rowId: row.id,
-            error: embedErr instanceof Error ? embedErr.message : String(embedErr),
+          samsDb.exec('COMMIT');
+        } catch (vecErr) {
+          samsDb.exec('ROLLBACK');
+          samsDebug.warn('session-embeddings', 'Batch vec0 write failed', {
+            batchSize: rowsWithContent.length,
+            error: vecErr instanceof Error ? vecErr.message : String(vecErr),
           });
-          // Mark as failed and continue
-          samsDb.query<void, [number]>(
-            `UPDATE session_message_embeddings SET embedding_status = 'failed' WHERE id = ?`
-          ).run(row.id);
+          // Reset batch to pending for retry
+          for (const row of rowsWithContent) {
+            try {
+              samsDb.query<void, [number]>(
+                `UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE id = ?`
+              ).run(row.id);
+            } catch { /* best effort */ }
+          }
+          break;  // Stop processing more chunks after tx failure
         }
       }
+
+      embedded = totalEmbedded;
     }
 
     return { processed, embedded, ftsIndexed };
@@ -780,71 +815,138 @@ export async function indexSessionPart(options: {
 }
 
 /**
- * Embed pending session message chunks into vec0 (async helper).
+ * Module-level mutex — prevents overlapping concurrent embedPendingChunks calls (CP-025).
+ * Multiple callers (real-time indexing fire-and-forget, maintenance, startup backfill)
+ * can trigger this function concurrently. Without the mutex, they would compete for
+ * the same pending rows and waste GPU cycles on redundant work.
+ */
+let embeddingInProgress = false;
+
+/**
+ * Embed pending session message chunks into vec0 (async helper, batched — CP-025).
  * Processes recently-added rows with embedding_status='pending'.
+ * Uses mutex to prevent concurrent invocations and batch embedding for throughput.
  */
 async function embedPendingChunks(
   samsDb: Database,
   embeddingProvider: EmbeddingProvider,
   limit: number,
 ): Promise<number> {
-  let embedded = 0;
-  const pendingRows = samsDb.query<{
-    id: number;
-  }, [number]>(`
-    SELECT id FROM session_message_embeddings
-    WHERE embedding_status = 'pending'
-    ORDER BY id DESC
-    LIMIT ?
-  `).all(limit);
+  if (embeddingInProgress) {
+    samsDebug.debug('session-embeddings', 'embedPendingChunks already in progress — skipping');
+    return 0;
+  }
 
-  for (const row of pendingRows) {
+  embeddingInProgress = true;
+  try {
+    return await _embedPendingChunksInner(samsDb, embeddingProvider, limit);
+  } finally {
+    embeddingInProgress = false;
+  }
+}
+
+async function _embedPendingChunksInner(
+  samsDb: Database,
+  embeddingProvider: EmbeddingProvider,
+  limit: number,
+): Promise<number> {
+  const batchSize = Math.min(limit, EMBEDDING_MAX_BATCH_SIZE);
+
+  // Claim rows atomically
+  const claimedRows = samsDb.prepare(`
+    UPDATE session_message_embeddings SET embedding_status = 'in_progress'
+    WHERE id IN (
+      SELECT id FROM session_message_embeddings
+      WHERE embedding_status = 'pending'
+      ORDER BY id DESC
+      LIMIT ?
+    )
+    RETURNING id
+  `).all(batchSize) as Array<{ id: number }>;
+
+  if (claimedRows.length === 0) return 0;
+
+  // Fetch content for claimed rows (content lives in FTS5 table)
+  const rowsWithContent: Array<{ id: number; content: string }> = [];
+  for (const row of claimedRows) {
     const ftsContent = samsDb.query<{ content: string }, [number]>(
       `SELECT content FROM session_content_fts WHERE rowid = ?`
     ).get(row.id);
+    if (ftsContent) {
+      rowsWithContent.push({ id: row.id, content: ftsContent.content });
+    }
+  }
 
-    if (!ftsContent) continue;
+  // Reset any claimed rows that had no FTS content
+  const contentIds = new Set(rowsWithContent.map(r => r.id));
+  for (const row of claimedRows) {
+    if (!contentIds.has(row.id)) {
+      samsDb.query<void, [number]>(
+        `UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE id = ?`
+      ).run(row.id);
+    }
+  }
 
-    try {
-      const embedding = await embeddingProvider.embedDocument(ftsContent.content);
+  if (rowsWithContent.length === 0) return 0;
+
+  // Batch embed all texts
+  const texts = rowsWithContent.map(r => r.content);
+  const embeddings = await embedDocumentBatch(embeddingProvider, texts);
+
+  const allFailed = embeddings.every(e => e === null);
+
+  if (allFailed) {
+    // Transient failure — reset to pending for auto-retry
+    for (const row of rowsWithContent) {
+      samsDb.query<void, [number]>(
+        `UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE id = ?`
+      ).run(row.id);
+    }
+    samsDebug.warn('session-embeddings', 'Batch embedding failed — rows reset to pending', {
+      count: rowsWithContent.length,
+    });
+    return 0;
+  }
+
+  // Write results in single transaction
+  let embedded = 0;
+  samsDb.exec('BEGIN IMMEDIATE');
+  try {
+    for (let i = 0; i < rowsWithContent.length; i++) {
+      const row = rowsWithContent[i];
+      const embedding = embeddings[i];
+
       if (embedding) {
-        samsDb.exec('BEGIN IMMEDIATE');
-        try {
-          samsDb.query<void, [number, Float32Array]>(
-            `INSERT INTO vec_session_messages (rowid, content_embedding) VALUES (?, ?)`
-          ).run(row.id, embedding);
-          samsDb.query<void, [number]>(
-            `UPDATE session_message_embeddings SET embedding_status = 'complete' WHERE id = ?`
-          ).run(row.id);
-          samsDb.exec('COMMIT');
-          embedded++;
-        } catch (vecErr) {
-          samsDb.exec('ROLLBACK');
-          samsDebug.warn('session-embeddings', 'vec0 insert failed in embedPendingChunks', {
-            rowId: row.id,
-            error: vecErr instanceof Error ? vecErr.message : String(vecErr),
-          });
-          samsDb.query<void, [number]>(
-            `UPDATE session_message_embeddings SET embedding_status = 'failed' WHERE id = ?`
-          ).run(row.id);
-        }
+        samsDb.query<void, [number, Float32Array]>(
+          `INSERT INTO vec_session_messages (rowid, content_embedding) VALUES (?, ?)`
+        ).run(row.id, new Float32Array(embedding));  // Copy from shared buffer
+        samsDb.query<void, [number]>(
+          `UPDATE session_message_embeddings SET embedding_status = 'complete' WHERE id = ?`
+        ).run(row.id);
+        embedded++;
       } else {
-        // embedDocument returned null — mark as failed so it's not retried indefinitely
-        samsDebug.warn('session-embeddings', 'embedDocument returned null in embedPendingChunks', { rowId: row.id });
+        // Per-item failure (provider-confirmed null) — mark as failed
         samsDb.query<void, [number]>(
           `UPDATE session_message_embeddings SET embedding_status = 'failed' WHERE id = ?`
         ).run(row.id);
       }
-    } catch (embedErr) {
-      samsDebug.warn('session-embeddings', 'Embedding error in embedPendingChunks', {
-        rowId: row.id,
-        error: embedErr instanceof Error ? embedErr.message : String(embedErr),
-      });
-      samsDb.query<void, [number]>(
-        `UPDATE session_message_embeddings SET embedding_status = 'failed' WHERE id = ?`
-      ).run(row.id);
+    }
+    samsDb.exec('COMMIT');
+  } catch (txErr) {
+    samsDb.exec('ROLLBACK');
+    samsDebug.warn('session-embeddings', 'Batch vec0 write failed — rows reset to pending', {
+      error: txErr instanceof Error ? txErr.message : String(txErr),
+    });
+    // Reset all to pending for retry (embeddings lost, will re-embed)
+    for (const row of rowsWithContent) {
+      try {
+        samsDb.query<void, [number]>(
+          `UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE id = ?`
+        ).run(row.id);
+      } catch { /* best effort */ }
     }
   }
+
   return embedded;
 }
 

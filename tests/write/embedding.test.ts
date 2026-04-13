@@ -3,8 +3,9 @@
  */
 
 import { describe, test, expect } from 'bun:test';
-import { MockEmbeddingProvider, NomicEmbeddingProvider, createEmbeddingProvider } from '../../src/write/embedding.js';
+import { MockEmbeddingProvider, NomicEmbeddingProvider, createEmbeddingProvider, embedDocumentBatch } from '../../src/write/embedding.js';
 import { EMBEDDING_DIMENSIONS } from '../../src/constants.js';
+import type { EmbeddingProvider } from '../../src/types.js';
 
 describe('MockEmbeddingProvider', () => {
   test('embedDocument returns a Float32Array of correct dimensions', async () => {
@@ -149,5 +150,97 @@ describe('createEmbeddingProvider', () => {
     expect(provider.dimensions).toBe(EMBEDDING_DIMENSIONS);
     expect(typeof provider.embedDocument).toBe('function');
     expect(typeof provider.embedQuery).toBe('function');
+  });
+});
+
+// ─── CP-025: Batch Embedding Tests ──────────────────────────
+
+describe('MockEmbeddingProvider.embedDocumentBatch (CP-025)', () => {
+  test('returns array of same length as input', async () => {
+    const mock = new MockEmbeddingProvider();
+    const results = await mock.embedDocumentBatch!(['text1', 'text2', 'text3']);
+    expect(results).toHaveLength(3);
+    results.forEach(r => expect(r).toBeInstanceOf(Float32Array));
+  });
+
+  test('returns null array when shouldReturnNull is true', async () => {
+    const mock = new MockEmbeddingProvider();
+    mock.shouldReturnNull = true;
+    const results = await mock.embedDocumentBatch!(['text1', 'text2']);
+    expect(results).toEqual([null, null]);
+  });
+
+  test('tracks batch calls separately from individual calls', async () => {
+    const mock = new MockEmbeddingProvider();
+    await mock.embedDocumentBatch!(['a', 'b']);
+    await mock.embedDocument('c');
+    expect(mock.embedDocumentBatchCalls).toHaveLength(1);
+    expect(mock.embedDocumentBatchCalls[0]).toEqual(['a', 'b']);
+    expect(mock.embedDocumentCalls).toEqual(['c']);
+  });
+
+  test('empty input returns empty array', async () => {
+    const mock = new MockEmbeddingProvider();
+    const results = await mock.embedDocumentBatch!([]);
+    expect(results).toEqual([]);
+  });
+
+  test('single-item batch returns correct result', async () => {
+    const mock = new MockEmbeddingProvider();
+    const results = await mock.embedDocumentBatch!(['single']);
+    expect(results).toHaveLength(1);
+    expect(results[0]).toBeInstanceOf(Float32Array);
+  });
+
+  test('returns deterministic vectors matching embedDocument', async () => {
+    const mock = new MockEmbeddingProvider();
+    const batchResults = await mock.embedDocumentBatch!(['hello', 'world']);
+    const singleResult1 = await mock.embedDocument('hello');
+    const singleResult2 = await mock.embedDocument('world');
+
+    // Batch results should match individual embedDocument results
+    expect(batchResults[0]!.length).toBe(singleResult1!.length);
+    expect(batchResults[1]!.length).toBe(singleResult2!.length);
+    for (let i = 0; i < batchResults[0]!.length; i++) {
+      expect(batchResults[0]![i]).toBe(singleResult1![i]);
+      expect(batchResults[1]![i]).toBe(singleResult2![i]);
+    }
+  });
+});
+
+describe('embedDocumentBatch helper (CP-025)', () => {
+  test('uses batch method when available', async () => {
+    const mock = new MockEmbeddingProvider();
+    const results = await embedDocumentBatch(mock, ['a', 'b', 'c']);
+    expect(mock.embedDocumentBatchCalls).toHaveLength(1);
+    expect(mock.embedDocumentCalls).toHaveLength(0);
+    expect(results).toHaveLength(3);
+  });
+
+  test('falls back to sequential when batch not available', async () => {
+    const calls: string[] = [];
+    const provider: EmbeddingProvider = {
+      dimensions: 768,
+      modelId: 'test',
+      embedDocument: async (text: string) => {
+        calls.push(text);
+        // Generate a simple deterministic vector
+        const vec = new Float32Array(768);
+        for (let i = 0; i < 768; i++) vec[i] = text.charCodeAt(0) / 255;
+        return vec;
+      },
+      embedQuery: async () => new Float32Array(768),
+      // No embedDocumentBatch method
+    };
+    const results = await embedDocumentBatch(provider, ['a', 'b']);
+    expect(results).toHaveLength(2);
+    expect(calls).toEqual(['a', 'b']);
+    results.forEach(r => expect(r).toBeInstanceOf(Float32Array));
+  });
+
+  test('returns empty array for empty input', async () => {
+    const mock = new MockEmbeddingProvider();
+    const results = await embedDocumentBatch(mock, []);
+    expect(results).toEqual([]);
   });
 });

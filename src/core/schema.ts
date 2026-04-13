@@ -345,7 +345,7 @@ CREATE TABLE IF NOT EXISTS project_files (
     line_end        INTEGER,
     section_heading TEXT,
     embedding_status TEXT   NOT NULL DEFAULT 'pending'
-                    CHECK(embedding_status IN ('pending', 'complete', 'failed')),
+                    CHECK(embedding_status IN ('pending', 'in_progress', 'complete', 'failed')),
     last_indexed_at TEXT    NOT NULL DEFAULT (datetime('now')),
     UNIQUE(file_id, section_key, chunk_index)
 ) STRICT;
@@ -566,7 +566,7 @@ CREATE TABLE IF NOT EXISTS session_message_embeddings (
     content_hash    TEXT    NOT NULL,
     content_preview TEXT,
     embedding_status TEXT   NOT NULL DEFAULT 'pending'
-                           CHECK (embedding_status IN ('pending', 'complete', 'failed', 'skipped')),
+                           CHECK (embedding_status IN ('pending', 'in_progress', 'complete', 'failed', 'skipped')),
     created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
     UNIQUE(session_id, message_index, chunk_index)
 ) STRICT;

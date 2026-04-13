@@ -25,6 +25,86 @@ const MIGRATIONS: Migration[] = [
       applySchema(db);
     },
   },
+  {
+    version: 2,
+    name: 'cp025_embedding_in_progress_status',
+    apply: (db: Database) => {
+      // CP-025: Add 'in_progress' to embedding_status CHECK constraints.
+      // SQLite doesn't support ALTER CHECK — must rebuild affected tables.
+      // Tables: project_files, session_message_embeddings
+
+      // 1. project_files — rebuild with updated CHECK
+      const hasProjectFiles = db.query<{ cnt: number }, []>(
+        "SELECT COUNT(*) as cnt FROM sqlite_master WHERE type='table' AND name='project_files'"
+      ).get();
+      if (hasProjectFiles && hasProjectFiles.cnt > 0) {
+        db.exec(`
+          CREATE TABLE project_files_new (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_id         INTEGER NOT NULL REFERENCES project_file_manifest(id) ON DELETE CASCADE,
+            section_key     TEXT    NOT NULL,
+            section_hash    TEXT    NOT NULL,
+            chunk_index     INTEGER NOT NULL DEFAULT 0,
+            chunk_content   TEXT    NOT NULL,
+            line_start      INTEGER,
+            line_end        INTEGER,
+            section_heading TEXT,
+            embedding_status TEXT   NOT NULL DEFAULT 'pending'
+                            CHECK(embedding_status IN ('pending', 'in_progress', 'complete', 'failed')),
+            last_indexed_at TEXT    NOT NULL DEFAULT (datetime('now')),
+            UNIQUE(file_id, section_key, chunk_index)
+          ) STRICT;
+          INSERT INTO project_files_new SELECT * FROM project_files;
+          DROP TABLE project_files;
+          ALTER TABLE project_files_new RENAME TO project_files;
+        `);
+        // Re-create FTS5 triggers (dropped with old table)
+        db.exec(`
+          CREATE TRIGGER IF NOT EXISTS project_files_fts_insert AFTER INSERT ON project_files BEGIN
+              INSERT INTO project_files_fts(rowid, chunk_content, section_heading)
+              VALUES (new.id, new.chunk_content, COALESCE(new.section_heading, ''));
+          END;
+          CREATE TRIGGER IF NOT EXISTS project_files_fts_delete AFTER DELETE ON project_files BEGIN
+              INSERT INTO project_files_fts(project_files_fts, rowid, chunk_content, section_heading)
+              VALUES ('delete', old.id, old.chunk_content, COALESCE(old.section_heading, ''));
+          END;
+          CREATE TRIGGER IF NOT EXISTS project_files_fts_update AFTER UPDATE ON project_files BEGIN
+              INSERT INTO project_files_fts(project_files_fts, rowid, chunk_content, section_heading)
+              VALUES ('delete', old.id, old.chunk_content, COALESCE(old.section_heading, ''));
+              INSERT INTO project_files_fts(rowid, chunk_content, section_heading)
+              VALUES (new.id, new.chunk_content, COALESCE(new.section_heading, ''));
+          END;
+        `);
+      }
+
+      // 2. session_message_embeddings — rebuild with updated CHECK
+      const hasSME = db.query<{ cnt: number }, []>(
+        "SELECT COUNT(*) as cnt FROM sqlite_master WHERE type='table' AND name='session_message_embeddings'"
+      ).get();
+      if (hasSME && hasSME.cnt > 0) {
+        db.exec(`
+          CREATE TABLE session_message_embeddings_new (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id      TEXT    NOT NULL,
+            message_index   INTEGER NOT NULL,
+            chunk_index     INTEGER NOT NULL DEFAULT 0,
+            role            TEXT    NOT NULL CHECK (role IN ('user', 'assistant')),
+            content_hash    TEXT    NOT NULL,
+            content_preview TEXT,
+            embedding_status TEXT   NOT NULL DEFAULT 'pending'
+                                   CHECK (embedding_status IN ('pending', 'in_progress', 'complete', 'failed', 'skipped')),
+            created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
+            UNIQUE(session_id, message_index, chunk_index)
+          ) STRICT;
+          INSERT INTO session_message_embeddings_new SELECT * FROM session_message_embeddings;
+          DROP TABLE session_message_embeddings;
+          ALTER TABLE session_message_embeddings_new RENAME TO session_message_embeddings;
+          CREATE INDEX IF NOT EXISTS idx_session_msg_embed_status ON session_message_embeddings(embedding_status);
+          CREATE INDEX IF NOT EXISTS idx_session_msg_embed_session ON session_message_embeddings(session_id);
+        `);
+      }
+    },
+  },
 ];
 
 /**

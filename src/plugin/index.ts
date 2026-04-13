@@ -31,6 +31,7 @@ import {
   DEFAULT_FILE_CATEGORY_SUFFIXES,
   DEFAULT_FILE_AUTHORITY_PATTERNS,
   DEFAULT_FILE_INDEX_CODE_EXTENSIONS,
+  EMBEDDING_BATCH_SIZE,
 } from '../constants.js';
 import { MockEmbeddingProvider, createEmbeddingProvider } from '../write/embedding.js';
 import { scanFilesystem, deleteFromManifest } from '../files/manifest.js';
@@ -265,6 +266,17 @@ export function initializePlugin(options?: {
     }
   }
 
+  // ─── Reset stuck in_progress rows from crashed prior runs (CP-025 §7.5) ───
+  // Must run AFTER schema migrations (tables may not exist on first run)
+  // and BEFORE any setTimeout backfill timers that would process these rows.
+  try {
+    const resetFiles = db.prepare("UPDATE project_files SET embedding_status = 'pending' WHERE embedding_status = 'in_progress'").run();
+    const resetSessions = db.prepare("UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE embedding_status = 'in_progress'").run();
+    if (resetFiles.changes > 0 || resetSessions.changes > 0) {
+      samsDebug.info('plugin', 'Reset stuck in_progress embeddings', { files: resetFiles.changes, sessions: resetSessions.changes });
+    }
+  } catch { /* tables may not exist on first run */ }
+
   // ─── Federation DB ─────────────────────────────
   let federationDb: Database | null = null;
   if (dtdRoot) {
@@ -474,7 +486,7 @@ export function initializePlugin(options?: {
             let totalEmbedded = 0;
             let batchCount = 0;
             let consecutiveEmpty = 0;
-            const BATCH_SIZE = 64;
+            const BATCH_SIZE = EMBEDDING_BATCH_SIZE;
             const MAX_BATCHES = 500; // Safety cap: 64 × 500 = 32K chunks max
             const MAX_EMPTY_RETRIES = 3; // Stop after 3 consecutive zero-success batches
             const RETRY_DELAY_MS = 5000; // Wait 5s between retries (circuit breaker cooldown)

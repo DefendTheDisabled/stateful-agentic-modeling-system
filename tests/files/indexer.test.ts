@@ -173,9 +173,11 @@ describe('backfillFileEmbeddings', () => {
     // Even with null embeddings, function should complete
     expect(embedded).toBe(0);
 
-    // Chunks should be marked as failed
-    const chunks = db.prepare("SELECT embedding_status FROM project_files WHERE embedding_status = 'failed'").all();
-    expect(chunks.length).toBeGreaterThan(0);
+    // CP-025: When ALL embeddings fail (transient batch failure), rows are reset
+    // to 'pending' for auto-retry — NOT marked 'failed'. This is the key retry
+    // semantic change: transient failures auto-retry on the next cycle.
+    const pending = db.prepare("SELECT embedding_status FROM project_files WHERE embedding_status = 'pending'").all();
+    expect(pending.length).toBeGreaterThan(0);
   });
 });
 

@@ -9,7 +9,7 @@
  */
 
 import type { EmbeddingProvider, EmbeddingDevice } from '../types.js';
-import { EMBEDDING_DOCUMENT_TIMEOUT_MS, EMBEDDING_QUERY_TIMEOUT_MS, EMBEDDING_DIMENSIONS, DEFAULT_EMBEDDING_DEVICE } from '../constants.js';
+import { EMBEDDING_DOCUMENT_TIMEOUT_MS, EMBEDDING_QUERY_TIMEOUT_MS, EMBEDDING_DIMENSIONS, DEFAULT_EMBEDDING_DEVICE, EMBEDDING_MAX_BATCH_SIZE } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
 
 // Re-export the interface from types
@@ -240,7 +240,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
 
       // Race inference against timeout
       const result = await Promise.race([
-        pipe(`${prefix}${text}`, { pooling: 'mean', normalize: true }),
+        pipe(`${prefix}${text}`, { pooling: 'mean', normalize: true, truncation: true }),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
       ]);
 
@@ -281,6 +281,117 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
   async embedQuery(text: string): Promise<Float32Array | null> {
     return this.embed(text, 'search_query: ', EMBEDDING_QUERY_TIMEOUT_MS);
   }
+
+  /**
+   * Batch embed multiple document texts in a single GPU dispatch (CP-025).
+   * The transformers.js pipeline natively accepts string[] — this sends all
+   * texts to the GPU in one call, amortizing CPU↔GPU dispatch overhead.
+   *
+   * Circuit breaker applies per-batch: one failed batch = one failure count.
+   * Timeout: capped affine formula — min(2000 + 500 * ceil(N/16), 8000).
+   *
+   * @param texts - Array of raw text strings (no prefix — method prepends search_document:)
+   * @returns Array of Float32Array | null, same length as input
+   */
+  async embedDocumentBatch(texts: string[]): Promise<(Float32Array | null)[]> {
+    if (texts.length === 0) return [];
+    if (texts.length === 1) return [await this.embedDocument(texts[0])];
+
+    // Safety clamp — callsites should already limit, but enforce ceiling here
+    if (texts.length > EMBEDDING_MAX_BATCH_SIZE) {
+      samsDebug.warn('embedding', 'Batch size clamped', { requested: texts.length, max: EMBEDDING_MAX_BATCH_SIZE });
+    }
+    const effectiveTexts = texts.length > EMBEDDING_MAX_BATCH_SIZE
+      ? texts.slice(0, EMBEDDING_MAX_BATCH_SIZE)
+      : texts;
+
+    if (this.isCircuitBreakerOpen()) {
+      samsDebug.warn('embedding', 'Circuit breaker open — batch embedding skipped', {
+        batchSize: effectiveTexts.length,
+      });
+      return texts.map(() => null);  // Return null for ALL original texts
+    }
+
+    try {
+      const pipe = await this.getPipeline();
+      if (!pipe) {
+        this.recordFailure();
+        return texts.map(() => null);
+      }
+
+      // Prepend task prefix to each text
+      const prefixedTexts = effectiveTexts.map(t => `search_document: ${t}`);
+
+      // Capped affine timeout: base 2s + 500ms per 16 items, max 8s
+      // batch=32 → 3000ms, batch=64 → 4000ms, batch=128 → 6000ms
+      const timeoutMs = Math.min(
+        2000 + 500 * Math.ceil(effectiveTexts.length / 16),
+        8000,
+      );
+
+      const result = await Promise.race([
+        pipe(prefixedTexts, { pooling: 'mean', normalize: true, truncation: true }),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+      ]);
+
+      if (result === null) {
+        samsDebug.warn('embedding', 'Batch embedding timed out', {
+          timeoutMs,
+          batchSize: effectiveTexts.length,
+        });
+        this.recordFailure();
+        return texts.map(() => null);
+      }
+
+      // Validate output dimensions before slicing
+      const dims = this.dimensions;
+      if (result.dims[0] !== effectiveTexts.length || result.dims[1] !== dims) {
+        samsDebug.warn('embedding', 'Batch output dimensions mismatch', {
+          expected: [effectiveTexts.length, dims],
+          actual: result.dims,
+        });
+        this.recordFailure();
+        return texts.map(() => null);
+      }
+
+      // Extract individual vectors from batched output.
+      // Pipeline returns a Tensor-like object with .data (flat Float32Array of N×768)
+      // and .dims ([N, 768]). Slice into individual 768-dim vectors.
+      const flatData: Float32Array = result.data instanceof Float32Array
+        ? result.data
+        : new Float32Array(result.data);
+
+      if (flatData.length !== effectiveTexts.length * dims) {
+        samsDebug.warn('embedding', 'Batch output flat data size mismatch', {
+          expected: effectiveTexts.length * dims,
+          actual: flatData.length,
+          batchSize: effectiveTexts.length,
+        });
+        this.recordFailure();
+        return texts.map(() => null);
+      }
+
+      const vectors: (Float32Array | null)[] = [];
+      for (let i = 0; i < effectiveTexts.length; i++) {
+        vectors.push(new Float32Array(flatData.buffer, flatData.byteOffset + i * dims * 4, dims));
+      }
+
+      // If we clamped, pad remaining positions with null
+      while (vectors.length < texts.length) {
+        vectors.push(null);
+      }
+
+      this.recordSuccess();
+      return vectors;
+    } catch (err) {
+      samsDebug.warn('embedding', 'Batch inference error', {
+        error: err instanceof Error ? err.message : String(err),
+        batchSize: effectiveTexts.length,
+      });
+      this.recordFailure();
+      return texts.map(() => null);
+    }
+  }
 }
 
 /**
@@ -297,6 +408,8 @@ export class MockEmbeddingProvider implements EmbeddingProvider {
   /** Track calls for testing */
   embedDocumentCalls: string[] = [];
   embedQueryCalls: string[] = [];
+  /** Track batch calls for testing (CP-025) */
+  embedDocumentBatchCalls: string[][] = [];
 
   /** Configurable behavior */
   shouldReturnNull = false;
@@ -350,6 +463,22 @@ export class MockEmbeddingProvider implements EmbeddingProvider {
 
     return generateDeterministicVector(`query:${text}`);
   }
+
+  /** Batch embed — processes individually for testing (CP-025) */
+  async embedDocumentBatch(texts: string[]): Promise<(Float32Array | null)[]> {
+    this.embedDocumentBatchCalls.push([...texts]);
+    if (this.shouldReturnNull) return texts.map(() => null);
+    if (this.delayMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, this.delayMs));
+    }
+
+    const results: (Float32Array | null)[] = [];
+    for (const text of texts) {
+      const registered = this.documentEmbeddings.get(text);
+      results.push(registered ?? generateDeterministicVector(`doc:${text}`));
+    }
+    return results;
+  }
 }
 
 /**
@@ -374,6 +503,29 @@ function generateDeterministicVector(seed: string, dimensions: number = EMBEDDIN
     for (let i = 0; i < dimensions; i++) vec[i] /= norm;
   }
   return vec;
+}
+
+/**
+ * Embed multiple texts using batch API if available, sequential fallback otherwise (CP-025 §2.3).
+ * Returns array of same length as input.
+ */
+export async function embedDocumentBatch(
+  provider: EmbeddingProvider,
+  texts: string[],
+): Promise<(Float32Array | null)[]> {
+  if (texts.length === 0) return [];
+
+  // Use native batch if available
+  if (provider.embedDocumentBatch) {
+    return provider.embedDocumentBatch(texts);
+  }
+
+  // Sequential fallback
+  const results: (Float32Array | null)[] = [];
+  for (const text of texts) {
+    results.push(await provider.embedDocument(text));
+  }
+  return results;
 }
 
 /**

@@ -307,6 +307,15 @@ export interface EmbeddingProvider {
   readonly dimensions: number;
   /** Model identifier for project_meta */
   readonly modelId: string;
+
+  /**
+   * Batch embed multiple document texts in a single GPU dispatch (CP-025).
+   * Returns array of same length as input — null entries indicate per-item failure
+   * (though in practice, pipeline calls succeed or fail as a whole batch).
+   * Falls back to sequential embedDocument() if not implemented.
+   * This method handles prefixing internally — callers pass raw text.
+   */
+  embedDocumentBatch?(texts: string[]): Promise<(Float32Array | null)[]>;
 }
 
 // ─── Scoring Interfaces (§6.2, §7.4) ─────────────────────────
@@ -861,7 +870,7 @@ export interface SessionEmbeddingRow {
   role: 'user' | 'assistant';
   content_hash: string;
   content_preview: string | null;
-  embedding_status: 'pending' | 'complete' | 'failed' | 'skipped';
+  embedding_status: 'pending' | 'in_progress' | 'complete' | 'failed' | 'skipped';
   created_at: string;
 }
 
@@ -896,8 +905,8 @@ export const INDEX_STATUSES: readonly IndexStatus[] = [
 ] as const;
 
 /** File chunk embedding status — aligned with session_message_embeddings convention.
- *  3 values for project files (no 'skipped' — file chunks always attempt embedding). */
-export type FileEmbeddingStatus = 'pending' | 'complete' | 'failed';
+ *  4 values for project files: 'in_progress' added by CP-025 for row claiming. */
+export type FileEmbeddingStatus = 'pending' | 'in_progress' | 'complete' | 'failed';
 
 /** File manifest entry — one row per tracked file (§3.22) */
 export interface FileManifestEntry {
