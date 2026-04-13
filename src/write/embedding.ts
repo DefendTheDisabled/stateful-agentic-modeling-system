@@ -48,20 +48,36 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
   }
 
   /**
-   * Build the ordered list of devices to try based on config.
-   * 'auto' tries GPU paths first, then falls back to CPU.
+   * Build the ordered list of devices to try based on config and platform.
+   *
+   * onnxruntime-node EP availability by platform (npm package):
+   *   Windows x64: DML, CPU
+   *   Linux x64:   CUDA (requires cuDNN), CPU
+   *   macOS:       CPU (CoreML available but not via transformers.js)
+   *
+   * CUDA is NOT available on Windows via the npm package — the onnxruntime.dll
+   * on Windows is built with CPU + DML only. Attempting 'cuda' on Windows
+   * produces "Unsupported device" errors without any possibility of success.
    */
   private getDeviceChain(): string[] {
     switch (this.deviceConfig) {
       case 'auto':
-        // Cross-platform fallback: CUDA (Linux+Windows) → DML (Windows) → CPU
-        return process.platform === 'win32'
-          ? ['cuda', 'dml', 'cpu']
-          : ['cuda', 'cpu'];
+        // Platform-aware fallback: GPU EP → CPU
+        if (process.platform === 'win32') return ['dml', 'cpu'];
+        if (process.platform === 'linux') return ['cuda', 'cpu'];
+        return ['cpu']; // macOS — no GPU EP in npm package
       case 'cuda':
+        // CUDA only available on Linux — on Windows, fall through to DML
+        if (process.platform === 'win32') {
+          samsDebug.warn('embedding',
+            'CUDA not available on Windows via onnxruntime-node — using DML instead');
+          return ['dml', 'cpu'];
+        }
+        return ['cuda', 'cpu'];
       case 'dml':
+        return ['dml', 'cpu'];
       case 'cpu':
-        return [this.deviceConfig];
+        return ['cpu'];
       default:
         return ['cpu'];
     }
@@ -82,6 +98,24 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
 
     this.pipelinePromise = (async () => {
       const deviceChain = this.getDeviceChain();
+
+      // Set stable model cache directory BEFORE any pipeline creation.
+      // Default cache is inside node_modules/ which gets deleted on reinstall.
+      // Use XDG_CACHE_HOME (set by launcher) or platform default.
+      try {
+        const { env: hfEnv } = await import('@huggingface/transformers');
+        const { join } = await import('node:path');
+        const { homedir } = await import('node:os');
+        const cacheBase = process.env.XDG_CACHE_HOME
+          || (process.platform === 'win32'
+            ? (process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'))
+            : join(homedir(), '.cache'));
+        hfEnv.cacheDir = join(cacheBase, 'sams', 'models');
+        samsDebug.info('embedding', 'Model cache directory set', { cacheDir: hfEnv.cacheDir });
+      } catch {
+        // Non-fatal — will use default cache location
+        samsDebug.warn('embedding', 'Failed to set custom cache dir — using default');
+      }
 
       for (const device of deviceChain) {
         try {
