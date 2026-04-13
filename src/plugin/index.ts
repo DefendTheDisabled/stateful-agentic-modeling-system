@@ -232,8 +232,17 @@ export function initializePlugin(options?: {
     throw err;
   }
 
-  // ─── Load extensions on internal connection (HM-01-003) ─
+  // ─── Load sqlite-vec on ALL connections that interact with vec0 tables ─
+  // sqlite-vec is per-connection in SQLite — each connection needs the module
+  // loaded to read from or write to vec0 virtual tables.
+  // internalDb: creates vec0 DDL (schema)
+  // db: writes embeddings to vec0 (backfill, write pipeline)
+  // readDb: reads vec0 for search queries (hybrid search, file_search)
   const { vecLoaded } = loadExtensions(internalDb);
+  if (vecLoaded) {
+    loadExtensions(db);
+    loadExtensions(readDb);
+  }
   samsDebug.info('plugin', 'Extensions loaded', { vecAvailable: vecLoaded });
 
   // ─── Run migrations (sets page_size if fresh) ──
