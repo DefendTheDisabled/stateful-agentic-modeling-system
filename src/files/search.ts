@@ -32,6 +32,7 @@ import {
   OVERFETCH_MULTIPLIER,
 } from '../constants.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
+import { samsDebug } from '../core/debug.js';
 
 // ─── Row types ────────────────────────────────────────────────
 
@@ -330,22 +331,26 @@ export async function executeFileSearchAsync(
   let vecResults: VecRow[] = [];
   if (queryEmbedding) {
     try {
+      // ANN MATCH pattern (O(log n) via vec0 index) instead of brute-force ORDER BY vec_distance_cosine (O(n))
       const rawVec = db.prepare(`
-        SELECT vpf.rowid AS id, pf.file_id, pf.chunk_content, pf.section_heading,
-               pf.line_start, pf.line_end,
-               vec_distance_cosine(vpf.chunk_embedding, ?) AS distance
+        SELECT vpf.rowid AS id, vpf.distance,
+               pf.file_id, pf.chunk_content, pf.section_heading,
+               pf.line_start, pf.line_end
         FROM vec_project_files vpf
         JOIN project_files pf ON pf.id = vpf.rowid
-        ORDER BY vec_distance_cosine(vpf.chunk_embedding, ?)
-        LIMIT ?
-      `).all(queryEmbedding, queryEmbedding, overfetch * 2) as VecRow[];
+        WHERE vpf.chunk_embedding MATCH ? AND k = ?
+        ORDER BY vpf.distance
+      `).all(queryEmbedding, overfetch * 2) as VecRow[];
 
       // Post-filter against candidate file_ids if pre-filter is active
       vecResults = candidateFileIds
         ? rawVec.filter(r => candidateFileIds!.includes(r.file_id)).slice(0, overfetch)
         : rawVec.slice(0, overfetch);
-    } catch {
-      // vec0 query may fail if table doesn't exist
+    } catch (err) {
+      // vec0 query may fail if table doesn't exist or extension not loaded
+      samsDebug.warn('files', 'vec0 semantic search failed — FTS5 only', {
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 

@@ -30,6 +30,7 @@ import {
   DEFAULT_ACTIVATION_READ_TOOLS,
 } from '../constants.js';
 import { sanitizeFTS5Query, buildFTS5MatchExpr } from '../utils/fts5.js';
+import { samsDebug } from '../core/debug.js';
 
 // ─── Internal Types ──────────────────────────────────────────
 
@@ -328,7 +329,10 @@ export async function detectStimulusFromTurns(
     let ftsRows: CandidateRow[];
     try {
       ftsRows = db.prepare(ftsSQL).all(ftsQuery, sessionState.session_id) as CandidateRow[];
-    } catch {
+    } catch (err) {
+      samsDebug.warn('activation', 'FTS5 stimulus query failed — skipping keyword candidates', {
+        error: err instanceof Error ? err.message : String(err),
+      });
       ftsRows = [];
     }
 
@@ -389,12 +393,17 @@ export async function detectStimulusFromTurns(
                 }
               }
             }
-          } catch {
-            // vec0 not available — skip semantic path
+          } catch (err) {
+            samsDebug.warn('activation', 'vec0 semantic query failed — skipping semantic candidates', {
+              error: err instanceof Error ? err.message : String(err),
+            });
           }
         }
-      } catch {
+      } catch (err) {
         // Embedding failed — skip semantic path gracefully
+        samsDebug.warn('activation', 'Embedding query failed — skipping semantic candidates', {
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
     }
   }

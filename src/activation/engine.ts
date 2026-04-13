@@ -365,8 +365,12 @@ function logActivations(
   for (const entry of entries) {
     try {
       stmt.run(sessionId, injectionType, entry.entry_id);
-    } catch {
-      // Ignore insertion errors (e.g., entry not found)
+    } catch (err) {
+      samsDebug.warn('activation', 'logActivations insert failed', {
+        error: err instanceof Error ? err.message : String(err),
+        entryId: entry.entry_id,
+        injectionType,
+      });
     }
   }
 }

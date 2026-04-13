@@ -59,6 +59,7 @@ import {
   sessionInfo,
 } from '../session/session-access.js';
 import type { SessionManager } from './session.js';
+import { samsDebug } from '../core/debug.js';
 
 // ─── Types ───────────────────────────────────────────────────
 
@@ -160,8 +161,13 @@ function logMode3Retrievals(
       insertLog.run(sessionId, row.id, contentHash);
       updateAccess.run(STORAGE_STRENGTH_CAP, row.id);
     }
-  } catch {
+  } catch (err) {
     // Non-fatal: search/retrieval MUST succeed even if logging fails
+    samsDebug.warn('tools', 'logMode3Retrievals failed', {
+      error: err instanceof Error ? err.message : String(err),
+      entryCount: entries.length,
+      sessionId,
+    });
   }
 }
 
@@ -470,6 +476,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         logMode3Retrievals(deps.db, result.results, ctx.sessionID);
         return JSON.stringify(result);
       } catch (e: unknown) {
+        samsDebug.warn('tools', 'sams_search failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
       }
     },
@@ -489,6 +496,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         logMode3Retrievals(deps.db, result.entries, ctx.sessionID);
         return JSON.stringify(result);
       } catch (e: unknown) {
+        samsDebug.warn('tools', 'sams_get_state failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
       }
     },
@@ -516,6 +524,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         );
         return JSON.stringify(result);
       } catch (e: unknown) {
+        samsDebug.warn('tools', 'file_search failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
       }
     },
@@ -543,6 +552,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         );
         return JSON.stringify(result);
       } catch (e: unknown) {
+        samsDebug.warn('tools', 'session_list failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
       }
     },
@@ -567,6 +577,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         );
         return JSON.stringify(result);
       } catch (e: unknown) {
+        samsDebug.warn('tools', 'session_read failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
       }
     },
@@ -593,6 +604,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         );
         return JSON.stringify(result);
       } catch (e: unknown) {
+        samsDebug.warn('tools', 'session_search failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
       }
     },
@@ -614,6 +626,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         );
         return JSON.stringify(result);
       } catch (e: unknown) {
+        samsDebug.warn('tools', 'session_info failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
       }
     },

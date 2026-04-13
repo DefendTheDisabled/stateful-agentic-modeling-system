@@ -240,8 +240,11 @@ export function initializePlugin(options?: {
   // readDb: reads vec0 for search queries (hybrid search, file_search)
   const { vecLoaded } = loadExtensions(internalDb);
   if (vecLoaded) {
-    loadExtensions(db);
-    loadExtensions(readDb);
+    const { vecLoaded: dbLoaded } = loadExtensions(db);
+    const { vecLoaded: readLoaded } = loadExtensions(readDb);
+    if (!dbLoaded || !readLoaded) {
+      samsDebug.error('plugin', 'sqlite-vec failed on write/read connections', { dbLoaded, readLoaded });
+    }
   }
   samsDebug.info('plugin', 'Extensions loaded', { vecAvailable: vecLoaded });
 
@@ -713,7 +716,13 @@ function registerHooks(
                     output_mode, outcome_status
                   ) VALUES (?, ?, ?, ?, 'unknown', 'completed')`
                 ).run(delegationId, callerSessionId, callerAgentName, agentName);
-              } catch { /* Non-critical */ }
+              } catch (err) {
+                samsDebug.warn('plugin', 'delegation_events insert failed (legacy hooks)', {
+                  error: err instanceof Error ? err.message : String(err),
+                  callerSessionId,
+                  agentName,
+                });
+              }
             }
           }
         }
@@ -910,7 +919,13 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
                   output_mode, outcome_status
                 ) VALUES (?, ?, ?, ?, 'unknown', 'completed')`
               ).run(delegationId, callerSessionId, callerAgentName, agentName);
-            } catch { /* Non-critical */ }
+            } catch (err) {
+              samsDebug.warn('plugin', 'delegation_events insert failed', {
+                error: err instanceof Error ? err.message : String(err),
+                callerSessionId,
+                agentName,
+              });
+            }
           }
         }
       }

@@ -12,6 +12,7 @@
  */
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { samsDebug } from '../core/debug.js';
 import { join, dirname } from 'node:path';
 import { Database } from 'bun:sqlite';
 import type { ActivationMode, EmbeddingDevice } from '../types.js';
@@ -113,7 +114,11 @@ function readJsonFile(filePath: string): Record<string, unknown> | null {
       return parsed as Record<string, unknown>;
     }
     return null;
-  } catch {
+  } catch (err) {
+    samsDebug.warn('config', 'Malformed sams.json — using defaults', {
+      path: filePath,
+      error: err instanceof Error ? err.message : String(err),
+    });
     return null;
   }
 }

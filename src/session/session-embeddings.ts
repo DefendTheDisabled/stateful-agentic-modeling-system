@@ -486,6 +486,10 @@ export async function processSessionBatch(options: {
               embedded++;
             } catch (vecInsertErr) {
               samsDb.exec('ROLLBACK');
+              samsDebug.warn('session-embeddings', 'vec0 insert failed — marking row as failed', {
+                rowId: row.id,
+                error: vecInsertErr instanceof Error ? vecInsertErr.message : String(vecInsertErr),
+              });
               // Mark as failed
               samsDb.query<void, [number]>(
                 `UPDATE session_message_embeddings SET embedding_status = 'failed' WHERE id = ?`
@@ -493,11 +497,19 @@ export async function processSessionBatch(options: {
             }
           } else {
             // Embedding returned null (circuit breaker, etc.)
+            samsDebug.warn('session-embeddings', 'embedDocument returned null — marking row as failed', {
+              rowId: row.id,
+              sessionId: row.session_id,
+            });
             samsDb.query<void, [number]>(
               `UPDATE session_message_embeddings SET embedding_status = 'failed' WHERE id = ?`
             ).run(row.id);
           }
         } catch (embedErr) {
+          samsDebug.warn('session-embeddings', 'Embedding error — marking row as failed', {
+            rowId: row.id,
+            error: embedErr instanceof Error ? embedErr.message : String(embedErr),
+          });
           // Mark as failed and continue
           samsDb.query<void, [number]>(
             `UPDATE session_message_embeddings SET embedding_status = 'failed' WHERE id = ?`
@@ -806,14 +818,28 @@ async function embedPendingChunks(
           ).run(row.id);
           samsDb.exec('COMMIT');
           embedded++;
-        } catch {
+        } catch (vecErr) {
           samsDb.exec('ROLLBACK');
+          samsDebug.warn('session-embeddings', 'vec0 insert failed in embedPendingChunks', {
+            rowId: row.id,
+            error: vecErr instanceof Error ? vecErr.message : String(vecErr),
+          });
           samsDb.query<void, [number]>(
             `UPDATE session_message_embeddings SET embedding_status = 'failed' WHERE id = ?`
           ).run(row.id);
         }
+      } else {
+        // embedDocument returned null — mark as failed so it's not retried indefinitely
+        samsDebug.warn('session-embeddings', 'embedDocument returned null in embedPendingChunks', { rowId: row.id });
+        samsDb.query<void, [number]>(
+          `UPDATE session_message_embeddings SET embedding_status = 'failed' WHERE id = ?`
+        ).run(row.id);
       }
-    } catch {
+    } catch (embedErr) {
+      samsDebug.warn('session-embeddings', 'Embedding error in embedPendingChunks', {
+        rowId: row.id,
+        error: embedErr instanceof Error ? embedErr.message : String(embedErr),
+      });
       samsDb.query<void, [number]>(
         `UPDATE session_message_embeddings SET embedding_status = 'failed' WHERE id = ?`
       ).run(row.id);

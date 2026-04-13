@@ -223,12 +223,17 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
    */
   private async embed(text: string, prefix: string, timeoutMs: number): Promise<Float32Array | null> {
     if (this.isCircuitBreakerOpen()) {
+      samsDebug.warn('embedding', 'Circuit breaker open — embedding skipped', {
+        disabledUntil: this.disabledUntil,
+        consecutiveFailures: this.consecutiveFailures,
+      });
       return null;
     }
 
     try {
       const pipe = await this.getPipeline();
       if (!pipe) {
+        samsDebug.warn('embedding', 'Pipeline unavailable — embedding skipped');
         this.recordFailure();
         return null;
       }
@@ -241,6 +246,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
 
       if (result === null) {
         // Timeout
+        samsDebug.warn('embedding', 'Embedding timed out', { timeoutMs, textLength: text.length });
         this.recordFailure();
         return null;
       }
@@ -248,6 +254,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
       // Extract Float32Array from pipeline output
       const data = result.data ?? result?.tolist?.()[0];
       if (!data) {
+        samsDebug.warn('embedding', 'Malformed pipeline output — no data extracted');
         this.recordFailure();
         return null;
       }
@@ -256,6 +263,10 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
       this.recordSuccess();
       return vec;
     } catch (err) {
+      samsDebug.warn('embedding', 'Inference error', {
+        error: err instanceof Error ? err.message : String(err),
+        textLength: text.length,
+      });
       this.recordFailure();
       return null;
     }

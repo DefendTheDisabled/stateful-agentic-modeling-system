@@ -35,6 +35,7 @@ import { cosineSimilarity } from '../utils/math.js';
 import { normalizeForHashing } from '../injection/anti-feedback.js';
 import { processWritePipeline, computeSHA256, deriveInjectionPriority } from './pipeline.js';
 import { resolveTargetProject, openTargetDb, createCrossProjectNotification } from '../core/federation.js';
+import { samsDebug } from '../core/debug.js';
 
 // ─── Row types ────────────────────────────────────────────────
 
@@ -381,13 +382,23 @@ export async function updateEntry(
     );
 
     // Update vec_state_entries if content changed and embedding available
-    if (newEmbedding && input.content !== undefined) {
-      try {
-        // Delete old, insert new
-        db.run(`DELETE FROM vec_state_entries WHERE rowid = ?`, [entry.id]);
-        db.run(`INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`, [entry.id, newEmbedding]);
-      } catch {
-        // vec0 may not be available
+    if (input.content !== undefined) {
+      if (newEmbedding) {
+        try {
+          // Delete old, insert new
+          db.run(`DELETE FROM vec_state_entries WHERE rowid = ?`, [entry.id]);
+          db.run(`INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`, [entry.id, newEmbedding]);
+        } catch {
+          // vec0 may not be available
+        }
+      } else {
+        // Re-embedding failed — remove stale vec entry to avoid mismatched search results
+        try {
+          db.run(`DELETE FROM vec_state_entries WHERE rowid = ?`, [entry.id]);
+        } catch {
+          // vec0 may not be available
+        }
+        samsDebug.warn('write', 'Re-embedding failed — removed stale vec entry', { entryId: input.entry_id });
       }
     }
 

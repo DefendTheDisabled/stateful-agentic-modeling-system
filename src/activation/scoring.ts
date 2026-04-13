@@ -28,6 +28,7 @@ import {
   SUBJECT_ACTIVATION_BONUS,
 } from '../constants.js';
 import { effectiveConfidence, statusMultiplier } from '../utils/scoring-helpers.js';
+import { samsDebug } from '../core/debug.js';
 import { cosineSimilarity } from '../utils/math.js';
 
 // ─── Internal Types ──────────────────────────────────────────
@@ -222,8 +223,11 @@ function semanticNoveltyGate(
       .map(r => r.content_embedding)
       .filter((e): e is Uint8Array => e != null && e.length > 0)
       .map(blob => new Float32Array(new Uint8Array(blob).buffer));
-  } catch {
+  } catch (err) {
     // vec_state_entries table may not exist or query may fail → degrade gracefully
+    samsDebug.warn('activation', 'Novelty gate query failed — gate disabled for this cycle', {
+      error: err instanceof Error ? err.message : String(err),
+    });
     return candidates;
   }
 
