@@ -629,6 +629,46 @@ export function applyVecSchema(db: Database): void {
   }
 }
 
+/**
+ * Reset all vec0 virtual tables by DROP + recreate.
+ *
+ * IMPORTANT: `DELETE FROM vec_virtual_table` does NOT properly clean sqlite-vec's
+ * internal backing tables (_chunks, _vector_chunks00). Orphaned chunk metadata
+ * corrupts future inserts with "Error opening vector blob" errors. The ONLY safe
+ * way to fully reset vec0 state is DROP TABLE + CREATE TABLE.
+ *
+ * After calling this, all embedding_status columns should be reset to 'pending'
+ * so the backfill pipeline re-processes everything.
+ *
+ * Requires sqlite-vec extension loaded on the connection.
+ */
+export function resetVec0Tables(db: Database): void {
+  const vecTables = ['vec_project_files', 'vec_session_messages', 'vec_state_entries', 'vec_state_nodes'];
+
+  for (const vt of vecTables) {
+    try {
+      db.exec(`DROP TABLE IF EXISTS "${vt}"`);
+    } catch (err) {
+      samsDebug.warn('schema', `Failed to drop ${vt}`, { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  // Recreate with fresh internal state
+  applyVecSchema(db);
+
+  // Reset embedding statuses so backfill re-processes
+  try {
+    const fileReset = db.prepare("UPDATE project_files SET embedding_status = 'pending' WHERE embedding_status != 'pending'").run();
+    const sessionReset = db.prepare("UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE embedding_status != 'pending'").run();
+    samsDebug.info('schema', 'Vec0 tables reset', {
+      filesReset: fileReset.changes,
+      sessionsReset: sessionReset.changes,
+    });
+  } catch {
+    // Tables may not exist on first run
+  }
+}
+
 /** Expected tables in a complete schema */
 const EXPECTED_TABLES = [
   'project_meta', 'state_entries', 'state_history', 'write_audit_log',
