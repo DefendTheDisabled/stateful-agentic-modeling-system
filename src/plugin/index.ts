@@ -219,6 +219,52 @@ export function initializePlugin(options?: {
   }
   samsDebug.info('plugin', 'Database paths resolved', { stateDir, dbPath });
 
+  // ─── Startup compaction — BEFORE opening persistent connections ─
+  // VACUUM requires exclusive access to truncate the file. The 3 persistent
+  // connections held for SAMS's lifetime prevent runtime VACUUM from shrinking
+  // the file. By running VACUUM on a temporary exclusive connection at startup
+  // (before any persistent connections exist), we reclaim dead space from
+  // prior sessions — deleted vec0 data, migration rebuilds, etc.
+  // Also swaps in compacted copy if one exists from VACUUM INTO.
+  if (existsSync(dbPath)) {
+    try {
+      const compactedPath = join(stateDir, 'sams-compacted.db');
+      if (existsSync(compactedPath)) {
+        // Swap in pre-built compacted copy (from VACUUM INTO)
+        const backupPath = join(stateDir, 'sams-precompact.db');
+        const { renameSync, unlinkSync } = require('node:fs') as typeof import('node:fs');
+        renameSync(dbPath, backupPath);
+        renameSync(compactedPath, dbPath);
+        try { unlinkSync(backupPath); } catch { /* best effort */ }
+        // Clean WAL/SHM from old file
+        try { unlinkSync(dbPath + '-wal'); } catch { /* may not exist */ }
+        try { unlinkSync(dbPath + '-shm'); } catch { /* may not exist */ }
+        samsDebug.info('plugin', 'Swapped in compacted database');
+      } else {
+        // No pre-built compact — run VACUUM with exclusive access
+        const tempDb = new Database(dbPath);
+        const beforePages = (tempDb.query('PRAGMA page_count').get() as any).page_count;
+        const freePages = (tempDb.query('PRAGMA freelist_count').get() as any).freelist_count;
+        if (freePages > 100) {
+          // Only VACUUM if there's meaningful space to reclaim (>100 pages = ~400KB)
+          tempDb.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+          tempDb.exec('VACUUM');
+          const afterPages = (tempDb.query('PRAGMA page_count').get() as any).page_count;
+          samsDebug.info('plugin', 'Startup VACUUM complete', {
+            beforePages,
+            afterPages,
+            freedPages: beforePages - afterPages,
+          });
+        }
+        tempDb.close();
+      }
+    } catch (err) {
+      samsDebug.warn('plugin', 'Startup compaction failed (non-fatal)', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   // ─── Open databases (3 connections — HM-01-004) ─
   let db: Database;
   let readDb: Database;
