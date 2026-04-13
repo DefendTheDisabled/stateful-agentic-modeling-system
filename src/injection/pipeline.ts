@@ -126,6 +126,9 @@ export async function getContext(
   federationDb?: Database | null,
 ): Promise<GetContextOutput> {
   const maxTokens = params.max_tokens ?? DEFAULT_MAX_INJECTION_TOKENS;
+  const injectionStartMs = Date.now();
+
+  samsDebug.info('injection', 'Injection pipeline started', { sessionId: params.session_id, maxTokens });
 
   // ─── Step 1: IDENTIFY PROJECT ─────────────────────────────
   const projectId = params.project_id ??
@@ -196,6 +199,8 @@ export async function getContext(
     params.user_prompt ?? null, embeddingProvider,
   );
 
+  samsDebug.debug('injection', 'Scoring complete', { candidateCount: scoredCandidates.length, contentGateRange: scoredCandidates.length > 0 ? [Math.min(...scoredCandidates.map(c => c.relevance_score)).toFixed(3), Math.max(...scoredCandidates.map(c => c.relevance_score)).toFixed(3)] : [0, 0] });
+
   // ─── Steps 8-9: FILL TIER 2 TO BUDGET ────────────────────
   const budgetResult = fillTier2Budget(
     scoredCandidates,
@@ -209,6 +214,9 @@ export async function getContext(
   );
 
   const tier2Tokens = budgetResult.tokens_used;
+
+  samsDebug.info('injection', 'Budget fill complete', { phaseEntries: budgetResult.phase_selected.length, phaseTokens: budgetResult.phase_tokens, generalEntries: budgetResult.general_selected.length, generalTokens: budgetResult.general_tokens, totalSelected: tier2Entries.length, tokensUsed: tier2Tokens });
+  samsDebug.debug('injection', 'Reintroduction applied', { checked: budgetResult.selected.length, skipped: budgetResult.selected.length - tier2Entries.length, full: tier2Entries.filter(e => e.injection_type === 'initial').length, reference: tier2Entries.filter(e => e.injection_reason === 'reintroduction_reference').length, delta: tier2Entries.filter(e => e.injection_reason === 'reintroduction_delta').length });
 
   // ─── Step 10: COMPUTE DELTA ───────────────────────────────
   const deltaSummary = sessionBoundary
@@ -255,6 +263,8 @@ export async function getContext(
     top_tags: topTags,
     metadata,
   };
+
+  samsDebug.info('injection', 'Injection pipeline complete', { tier1: tier1Entries.length, tier2: tier2Entries.length, tokensUsed: tier1Tokens + tier2Tokens, entriesSelected: tier1Entries.length + tier2Entries.length, durationMs: Date.now() - injectionStartMs });
 
   return result;
 }

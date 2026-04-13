@@ -428,6 +428,7 @@ export function initializePlugin(options?: {
       const scanResult = scanFilesystem(
         db, projectPath, fileIncludePatterns, fileExcludePatterns, fileCodeExtensions,
       );
+      samsDebug.info('files', 'Initial file scan complete', { newFiles: scanResult.newFiles.length, changedFiles: scanResult.changedFiles.length, deletedFiles: scanResult.deletedFiles.length });
 
       // Create and start file watcher
       const watcher = new FileWatcher({
@@ -557,6 +558,8 @@ export function initializePlugin(options?: {
 export function shutdownPlugin(state?: SAMSPluginState): void {
   const s = state ?? pluginState;
   if (!s) return;
+
+  samsDebug.info('plugin', 'Plugin shutdown starting');
 
   // 0. Stop file watcher
   if (s.fileWatcher) {

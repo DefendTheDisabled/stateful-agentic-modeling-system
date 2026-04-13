@@ -112,6 +112,7 @@ export async function writeEntry(
   }
 
   const result = await processWritePipeline(targetDb, input, embeddingProvider, sessionContext);
+  samsDebug.info('write', 'sams_write executed', { entryId: result.entry_id, type: input.type, action: result.action });
 
   // Auto-notification for cross-project writes
   if (input.target_project && federationDb && currentProjectId && result.action === 'CREATE') {
@@ -404,6 +405,8 @@ export async function updateEntry(
 
     db.exec('COMMIT');
 
+    samsDebug.info('write', 'sams_update executed', { entryId: input.entry_id, version: newVersion, fieldsChanged });
+
     return {
       entry_id: input.entry_id,
       version: newVersion,
@@ -632,6 +635,8 @@ export async function supersedeEntry(
     }
 
     db.exec('COMMIT');
+
+    samsDebug.info('write', 'sams_supersede executed', { oldEntryId: input.entry_id, newEntryId, reason: input.reason?.substring(0, 80) });
 
     // Get invalidated_at timestamp
     const invalidatedRow = db.query<{ invalid_at: string }, [number]>(
@@ -974,6 +979,8 @@ export async function mergeEntries(
     }
 
     db.exec('COMMIT');
+
+    samsDebug.info('write', 'sams_merge executed', { newEntryId, sourceCount: input.source_entry_ids.length, mergeGeneration });
 
     const result: MergeOutput = {
       new_entry_id: newEntryId,

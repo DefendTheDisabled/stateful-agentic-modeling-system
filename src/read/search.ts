@@ -143,6 +143,7 @@ export async function hybridSearch(
 ): Promise<SearchOutput> {
   const maxResults = input.max_results ?? 10;
   const projectId = sessionContext?.project_id ?? 'local';
+  const searchStartMs = Date.now();
 
   // ─── CP-012: Query-optional mode ─────────────────────────────
   // When query is omitted, skip FTS5+vector+HyDE+RRF pipeline.
@@ -408,6 +409,8 @@ export async function hybridSearch(
 
     return result;
   });
+
+  samsDebug.info('search', 'Hybrid search executed', { hasQuery: !!input.query, ftsHits: ftsResults.length, vecHits: vecResults.size, importanceHits: importanceResults.length, afterRRF: scored.length, returned: results.length, durationMs: Date.now() - searchStartMs });
 
   return {
     results,

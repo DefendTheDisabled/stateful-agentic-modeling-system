@@ -16,6 +16,8 @@ import { ValidationError } from '../errors.js';
 import { normalizeForHashing } from '../injection/anti-feedback.js';
 import { checkAUDN, type AUDNDecision } from './audn.js';
 import { porterStem } from '../utils/porter.js';
+import { samsDebug } from '../core/debug.js';
+
 
 /**
  * Execute the full write processing pipeline (§4.2).
@@ -105,6 +107,7 @@ export async function processWritePipeline(
 
   if (hashMatch && !input.skip_audn) {
     // REINFORCE existing entry without computing embedding (HM-02-002)
+    samsDebug.info('write', 'Write pipeline result', { action: 'REINFORCE', entryId: hashMatch.entry_id, type: input.type, title: (title ?? '').substring(0, 60) });
     return reinforceEntry(db, hashMatch.id, hashMatch.entry_id, hashMatch.title,
       hashMatch.version, 1.0, 'Exact content hash match (SHA-256)',
       actorType, actorId, authoringSessionId, sessionContext);
@@ -125,6 +128,7 @@ export async function processWritePipeline(
 
   // ─── Step 11: Handle AUDN decision ───────────────────────────
   if (audnDecision.action === 'REINFORCE') {
+    samsDebug.info('write', 'Write pipeline result', { action: 'REINFORCE', entryId: audnDecision.matchedEntryEntryId, type: input.type, title: (title ?? '').substring(0, 60) });
     return reinforceEntry(db, audnDecision.matchedEntryId!, audnDecision.matchedEntryEntryId!,
       audnDecision.matchedEntryTitle, audnDecision.matchedEntryVersion!,
       audnDecision.similarity ?? 1.0, audnDecision.reason,
@@ -132,6 +136,8 @@ export async function processWritePipeline(
   }
 
   if (audnDecision.action === 'MERGE_SUGGESTED') {
+    samsDebug.info('write', 'Write pipeline result', { action: 'MERGE_SUGGESTED', entryId: audnDecision.matchedEntryEntryId, type: input.type, title: (title ?? '').substring(0, 60) });
+    samsDebug.debug('write', 'AUDN merge suggested', { matchedId: audnDecision.matchedEntryEntryId, similarity: audnDecision.similarity });
     // Log NO_OP in audit, return suggestion to agent (§4.3 AUDN Action Mapping)
     logAudit(db, 'NO_OP', null, input.content, null,
       audnDecision.similarity, audnDecision.reason,
@@ -279,6 +285,8 @@ export async function processWritePipeline(
     }
 
     db.exec('COMMIT');
+
+    samsDebug.info('write', 'Write pipeline result', { action: 'CREATE', entryId, type: input.type, title: (title ?? '').substring(0, 60) });
 
     return {
       entry_id: entryId,

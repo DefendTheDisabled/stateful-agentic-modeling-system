@@ -485,6 +485,8 @@ export async function detectStimulusFromTurns(
     });
   }
 
+  samsDebug.debug('activation', 'Stimulus detection complete', { mode: activationMode, ftsTerms: termsArray.length, ftsHits: candidates.filter(c => c.match_sources.includes('keyword')).length, semanticHits: candidates.filter(c => c.match_sources.includes('semantic')).length, subjectHits: detectedSubjects.length, triggerMatches: candidates.filter(c => c.trigger_match > 0).length, totalCandidates: candidates.length });
+
   return candidates;
 }
 

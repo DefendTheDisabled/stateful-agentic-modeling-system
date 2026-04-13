@@ -11,6 +11,7 @@
 import { Database } from 'bun:sqlite';
 import type { SessionContext, SessionNode } from '../types.js';
 import { SESSION_INACTIVITY_THRESHOLD_HOURS, DEFAULT_MAX_INJECTION_TOKENS } from '../constants.js';
+import { samsDebug } from '../core/debug.js';
 
 // ─── Row Types ───────────────────────────────────────────────
 
@@ -87,6 +88,8 @@ export class SessionManager {
 
     // Write session record to DB (§3.16 step 3)
     this.writeSessionRecord(db, context);
+
+    samsDebug.info('session', 'Session created', { sessionId, sessionIndex, source: agentName ? 'event' : 'messages.transform' });
 
     return { context, isNew: true };
   }
