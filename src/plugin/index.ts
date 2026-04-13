@@ -473,13 +473,50 @@ export function initializePlugin(options?: {
           try {
             let totalEmbedded = 0;
             let batchCount = 0;
+            let consecutiveEmpty = 0;
             const BATCH_SIZE = 64;
             const MAX_BATCHES = 500; // Safety cap: 64 × 500 = 32K chunks max
+            const MAX_EMPTY_RETRIES = 3; // Stop after 3 consecutive zero-success batches
+            const RETRY_DELAY_MS = 5000; // Wait 5s between retries (circuit breaker cooldown)
 
             // Process in batches until no more pending or cap reached
             while (batchCount < MAX_BATCHES) {
               const embedded = await backfillFileEmbeddings(backfillDb, backfillEmbed, BATCH_SIZE);
-              if (embedded === 0) break; // No more pending
+
+              if (embedded === 0) {
+                // Check if there are actually pending items left
+                const pendingCount = backfillDb.prepare(
+                  "SELECT COUNT(*) as c FROM project_files WHERE embedding_status = 'pending'"
+                ).get() as { c: number };
+
+                if (pendingCount.c === 0) {
+                  // Genuinely done — no more pending items
+                  break;
+                }
+
+                // Items remain but batch failed (circuit breaker, timeout, etc.)
+                consecutiveEmpty++;
+                if (consecutiveEmpty >= MAX_EMPTY_RETRIES) {
+                  samsDebug.warn('files', 'Startup backfill stopping — too many consecutive failures', {
+                    totalEmbedded,
+                    pendingRemaining: pendingCount.c,
+                    consecutiveEmpty,
+                  });
+                  break;
+                }
+
+                // Wait for circuit breaker cooldown before retrying
+                samsDebug.info('files', 'Batch returned 0 — waiting before retry', {
+                  pendingRemaining: pendingCount.c,
+                  retryIn: RETRY_DELAY_MS,
+                  attempt: consecutiveEmpty,
+                });
+                await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
+                continue;
+              }
+
+              // Successful batch — reset empty counter
+              consecutiveEmpty = 0;
               totalEmbedded += embedded;
               batchCount++;
 
@@ -492,12 +529,15 @@ export function initializePlugin(options?: {
               }
             }
 
-            if (totalEmbedded > 0) {
-              samsDebug.info('files', 'Startup embedding backfill complete', {
-                totalEmbedded,
-                batchesCompleted: batchCount,
-              });
-            }
+            // Always log final status
+            const finalPending = backfillDb.prepare(
+              "SELECT COUNT(*) as c FROM project_files WHERE embedding_status = 'pending'"
+            ).get() as { c: number };
+            samsDebug.info('files', 'Startup embedding backfill complete', {
+              totalEmbedded,
+              batchesCompleted: batchCount,
+              pendingRemaining: finalPending.c,
+            });
           } catch (err) {
             samsDebug.warn('files', 'Startup embedding backfill failed (non-fatal)', {
               error: err instanceof Error ? err.message : String(err),
