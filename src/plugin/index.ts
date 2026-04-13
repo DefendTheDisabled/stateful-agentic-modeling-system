@@ -12,7 +12,7 @@
 
 import type { PluginInput, Hooks } from '@opencode-ai/plugin';
 import { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync, readFileSync, appendFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, appendFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { samsDebug } from '../core/debug.js';
 import {
@@ -225,38 +225,62 @@ export function initializePlugin(options?: {
   // the file. By running VACUUM on a temporary exclusive connection at startup
   // (before any persistent connections exist), we reclaim dead space from
   // prior sessions — deleted vec0 data, migration rebuilds, etc.
-  // Also swaps in compacted copy if one exists from VACUUM INTO.
   if (existsSync(dbPath)) {
+    const backupPath = join(stateDir, 'sams-precompact.db');
+    const compactedPath = join(stateDir, 'sams-compacted.db');
+
+    // Recovery from prior crashed swap: if sams.db is missing but backup exists
+    if (!existsSync(dbPath) && existsSync(backupPath)) {
+      renameSync(backupPath, dbPath);
+      samsDebug.warn('plugin', 'Recovered from crashed compaction swap');
+    }
+
     try {
-      const compactedPath = join(stateDir, 'sams-compacted.db');
       if (existsSync(compactedPath)) {
         // Swap in pre-built compacted copy (from VACUUM INTO)
-        const backupPath = join(stateDir, 'sams-precompact.db');
-        const { renameSync, unlinkSync } = require('node:fs') as typeof import('node:fs');
+        // Crash-safe: if second rename fails, rollback first rename
         renameSync(dbPath, backupPath);
-        renameSync(compactedPath, dbPath);
+        try {
+          renameSync(compactedPath, dbPath);
+        } catch (swapErr) {
+          // Rollback: restore original
+          renameSync(backupPath, dbPath);
+          throw swapErr;
+        }
         try { unlinkSync(backupPath); } catch { /* best effort */ }
-        // Clean WAL/SHM from old file
-        try { unlinkSync(dbPath + '-wal'); } catch { /* may not exist */ }
-        try { unlinkSync(dbPath + '-shm'); } catch { /* may not exist */ }
+        try { unlinkSync(dbPath + '-wal'); } catch { /* stale WAL from old file */ }
+        try { unlinkSync(dbPath + '-shm'); } catch { /* stale SHM from old file */ }
         samsDebug.info('plugin', 'Swapped in compacted database');
       } else {
-        // No pre-built compact — run VACUUM with exclusive access
+        // No pre-built compact — run VACUUM with exclusive temp connection.
+        // Must load sqlite-vec so VACUUM can process vec0 virtual tables.
         const tempDb = new Database(dbPath);
-        const beforePages = (tempDb.query('PRAGMA page_count').get() as any).page_count;
-        const freePages = (tempDb.query('PRAGMA freelist_count').get() as any).freelist_count;
-        if (freePages > 100) {
-          // Only VACUUM if there's meaningful space to reclaim (>100 pages = ~400KB)
+        try {
+          // Load sqlite-vec on temp connection — VACUUM fails without it if vec0 tables exist
+          try {
+            const sqliteVec = require('sqlite-vec');
+            tempDb.loadExtension(sqliteVec.getLoadablePath());
+          } catch { /* vec0 may not be in use — proceed anyway */ }
+
+          // Checkpoint FIRST — merge WAL into main file before measuring freelist
           tempDb.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-          tempDb.exec('VACUUM');
-          const afterPages = (tempDb.query('PRAGMA page_count').get() as any).page_count;
-          samsDebug.info('plugin', 'Startup VACUUM complete', {
-            beforePages,
-            afterPages,
-            freedPages: beforePages - afterPages,
-          });
+
+          const beforePages = (tempDb.query('PRAGMA page_count').get() as any).page_count;
+          const freePages = (tempDb.query('PRAGMA freelist_count').get() as any).freelist_count;
+
+          if (freePages > 100) {
+            // Only VACUUM if meaningful space to reclaim (>100 pages × 8KB = ~800KB)
+            tempDb.exec('VACUUM');
+            const afterPages = (tempDb.query('PRAGMA page_count').get() as any).page_count;
+            samsDebug.info('plugin', 'Startup VACUUM complete', {
+              beforePages,
+              afterPages,
+              freedPages: beforePages - afterPages,
+            });
+          }
+        } finally {
+          tempDb.close();
         }
-        tempDb.close();
       }
     } catch (err) {
       samsDebug.warn('plugin', 'Startup compaction failed (non-fatal)', {
