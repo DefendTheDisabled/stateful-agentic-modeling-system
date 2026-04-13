@@ -32,6 +32,10 @@ import {
 
 /** Resolved SAMS configuration (§2.4). All fields have defaults. */
 export interface SamsConfig {
+  /** Enable debug logging (default: false). Also enabled by SAMS_DEBUG env var. */
+  debug: boolean;
+  /** Enable verbose (DEBUG-level) logging (default: false). Also enabled by SAMS_DEBUG=verbose. */
+  debug_verbose: boolean;
   /** Master switch for SAMS hooks (default: true) */
   hook_enabled: boolean;
   /** Activation detection mode (default: 'hybrid') */
@@ -73,6 +77,8 @@ export interface SamsConfig {
 // ─── Defaults ────────────────────────────────────────────────
 
 const CONFIG_DEFAULTS: SamsConfig = {
+  debug: false,
+  debug_verbose: false,
   hook_enabled: true,
   activation_mode: DEFAULT_ACTIVATION_MODE,
   injection_max_tokens: DEFAULT_MAX_INJECTION_TOKENS,
@@ -116,6 +122,7 @@ function readJsonFile(filePath: string): Record<string, unknown> | null {
 
 /** User-facing default sams.json content. Minimal subset of SamsConfig. */
 const DEFAULT_SAMS_JSON = {
+  debug: false,
   hook_enabled: true,
   activation_mode: 'hybrid',
   // state_update_agents intentionally omitted — triggers setup prompt on first run.
@@ -223,6 +230,8 @@ function mergeEmbeddingDevice(base: EmbeddingDevice, override: unknown): Embeddi
  */
 function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>): SamsConfig {
   return {
+    debug: mergeBoolean(config.debug, overrides.debug),
+    debug_verbose: mergeBoolean(config.debug_verbose, overrides.debug_verbose),
     hook_enabled: mergeBoolean(config.hook_enabled, overrides.hook_enabled),
     activation_mode: mergeActivationMode(config.activation_mode, overrides.activation_mode),
     injection_max_tokens: mergeNumber(config.injection_max_tokens, overrides.injection_max_tokens, 1000, 200000),

@@ -104,11 +104,16 @@ describe('NomicEmbeddingProvider', () => {
     expect(provider.modelId).toBe('nomic-ai/nomic-embed-text-v1.5');
   });
 
-  // Note: actual embedding tests require the model to be downloaded
-  // These test the circuit breaker and timeout behavior
+  // Note: actual embedding tests require the model to be downloaded.
+  // Circuit breaker test uses a non-existent model to force failure.
   test('returns null when model unavailable (circuit breaker)', async () => {
+    // Use a non-existent model to guarantee pipeline failure,
+    // regardless of whether the real model is cached on disk.
     const provider = new NomicEmbeddingProvider();
-    // The model likely won't be available in test env
+    // Override modelId to force pipeline failure
+    (provider as any).modelId = 'nonexistent/model-does-not-exist';
+    (provider as any).pipeline = null;
+    (provider as any).pipelinePromise = null;
     // After 3 consecutive failures, circuit breaker opens
     const r1 = await provider.embedDocument('test1');
     const r2 = await provider.embedDocument('test2');
@@ -119,6 +124,22 @@ describe('NomicEmbeddingProvider', () => {
     // (r4 should be null from circuit breaker without even trying)
     expect([r1, r2, r3, r4].every(r => r === null)).toBe(true);
   }, 30000); // 30s timeout — first 3 calls may each take time trying to load model
+
+  // Test that a working model produces valid embeddings (requires downloaded model)
+  test('produces embeddings when model is available', async () => {
+    const provider = new NomicEmbeddingProvider('cpu');
+    const result = await provider.embedDocument('test embedding text');
+    // On machines with AVX2+ and model cached, this should produce a vector.
+    // On machines without (Sandy Bridge), this returns null — skip assertion.
+    if (result !== null) {
+      expect(result).toBeInstanceOf(Float32Array);
+      expect(result.length).toBe(EMBEDDING_DIMENSIONS);
+      // Verify L2 normalized (magnitude ≈ 1.0)
+      let norm = 0;
+      for (let i = 0; i < result.length; i++) norm += result[i] * result[i];
+      expect(Math.abs(Math.sqrt(norm) - 1.0)).toBeLessThan(0.01);
+    }
+  }, 60000);
 });
 
 describe('createEmbeddingProvider', () => {

@@ -7,7 +7,14 @@
  * and can't await log writes. appendFileSync is atomic for small writes.
  *
  * Outputs to: {XDG_CONFIG_HOME}/opencode/logs/sams/daily/YYYY-MM-DD.log
- * Enabled by: SAMS_DEBUG=true (or SAMS_DEBUG=verbose for DEBUG-level output)
+ *
+ * Enabled by EITHER:
+ * - sams.json config: "debug": true (or "debug_verbose": true)
+ * - Environment variable: SAMS_DEBUG=true (or SAMS_DEBUG=verbose)
+ *
+ * Config and env var are OR'd — either one enables logging. This allows
+ * config-based enabling for normal operation and env var for pre-config
+ * bootstrap/troubleshooting.
  *
  * Log format:
  *   YYYY-MM-DDTHH:mm:ss.sssZ LEVEL component: message | key=value key=value
@@ -20,8 +27,8 @@ import { homedir } from 'node:os';
 // ─── Environment Detection ──────────────────────────────────
 
 const SAMS_DEBUG_ENV = process.env.SAMS_DEBUG ?? '';
-const debugEnabled = SAMS_DEBUG_ENV === 'true' || SAMS_DEBUG_ENV === 'verbose';
-const verboseEnabled = SAMS_DEBUG_ENV === 'verbose';
+let debugEnabled = SAMS_DEBUG_ENV === 'true' || SAMS_DEBUG_ENV === 'verbose';
+let verboseEnabled = SAMS_DEBUG_ENV === 'verbose';
 
 // ─── Log Directory ──────────────────────────────────────────
 
@@ -122,32 +129,45 @@ function writeLog(
  *   samsDebug.error('injection', 'Pipeline failed', { err: e.message });
  */
 export const samsDebug = {
-  /** Whether debug logging is enabled (SAMS_DEBUG=true or verbose) */
+  /** Whether debug logging is enabled (env var OR sams.json config) */
   get enabled(): boolean {
     return debugEnabled;
   },
 
-  /** Whether verbose (DEBUG-level) logging is enabled (SAMS_DEBUG=verbose) */
+  /** Whether verbose (DEBUG-level) logging is enabled */
   get verbose(): boolean {
     return verboseEnabled;
   },
 
-  /** Log at INFO level (visible when SAMS_DEBUG=true or verbose) */
+  /**
+   * Upgrade debug settings from resolved config.
+   * Called by plugin init after resolveConfig() completes.
+   * OR's with env var — either source enables logging.
+   */
+  configure(opts: { debug?: boolean; debug_verbose?: boolean }): void {
+    if (opts.debug) debugEnabled = true;
+    if (opts.debug_verbose) {
+      debugEnabled = true;
+      verboseEnabled = true;
+    }
+  },
+
+  /** Log at INFO level (visible when debug enabled) */
   info(component: string, message: string, data?: Record<string, unknown>): void {
     writeLog('INFO', component, message, data);
   },
 
-  /** Log at DEBUG level (visible only when SAMS_DEBUG=verbose) */
+  /** Log at DEBUG level (visible only when verbose enabled) */
   debug(component: string, message: string, data?: Record<string, unknown>): void {
     writeLog('DEBUG', component, message, data);
   },
 
-  /** Log at WARN level (visible when SAMS_DEBUG=true or verbose) */
+  /** Log at WARN level (visible when debug enabled) */
   warn(component: string, message: string, data?: Record<string, unknown>): void {
     writeLog('WARN', component, message, data);
   },
 
-  /** Log at ERROR level (visible when SAMS_DEBUG=true or verbose) */
+  /** Log at ERROR level (visible when debug enabled) */
   error(component: string, message: string, data?: Record<string, unknown>): void {
     writeLog('ERROR', component, message, data);
   },

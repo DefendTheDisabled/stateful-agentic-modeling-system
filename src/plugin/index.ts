@@ -49,6 +49,7 @@ import type { SamsConfig } from './config.js';
 import { createOpenCodeTools } from './tools.js';
 import { installTemplates, logInstallResults } from './installer.js';
 import { indexSessionPart, processSessionBatch } from '../session/index.js';
+import { backfillFileEmbeddings } from '../files/indexer.js';
 
 // ─── Plugin State (Module-Level Singleton) ───────────────────
 
@@ -180,6 +181,12 @@ export function initializePlugin(options?: {
   // ─── Configuration Resolution (§2.4) — BEFORE database init ─
   // Hoisted so hook_enabled: false prevents database creation entirely.
   const resolvedConfig = resolveConfig(projectPath);
+
+  // ─── Upgrade debug logger from config (OR with SAMS_DEBUG env var) ─
+  samsDebug.configure({
+    debug: resolvedConfig.debug,
+    debug_verbose: resolvedConfig.debug_verbose,
+  });
 
   // ─── Database paths ────────────────────────────
   const stateDir = join(projectPath, '.state');
@@ -437,6 +444,51 @@ export function initializePlugin(options?: {
 
       // Set on state asynchronously (mutable reference — CP-022.13)
       state.fileWatcher = watcher;
+
+      // ─── Startup file embedding backfill (Decision 72 priority) ───
+      // Process pending file chunk embeddings in bulk after scan completes.
+      // Runs in background with batch processing to avoid blocking.
+      // Priority: state entries > sessions > files (Decision 72), but at startup
+      // with no competing work, we can process files immediately.
+      if (embeddingProvider && vecLoaded) {
+        const backfillDb = db;
+        const backfillEmbed = embeddingProvider;
+        setTimeout(async () => {
+          try {
+            let totalEmbedded = 0;
+            let batchCount = 0;
+            const BATCH_SIZE = 64;
+            const MAX_BATCHES = 500; // Safety cap: 64 × 500 = 32K chunks max
+
+            // Process in batches until no more pending or cap reached
+            while (batchCount < MAX_BATCHES) {
+              const embedded = await backfillFileEmbeddings(backfillDb, backfillEmbed, BATCH_SIZE);
+              if (embedded === 0) break; // No more pending
+              totalEmbedded += embedded;
+              batchCount++;
+
+              // Log progress every 5 batches
+              if (batchCount % 5 === 0) {
+                samsDebug.info('files', 'Embedding backfill progress', {
+                  totalEmbedded,
+                  batchesCompleted: batchCount,
+                });
+              }
+            }
+
+            if (totalEmbedded > 0) {
+              samsDebug.info('files', 'Startup embedding backfill complete', {
+                totalEmbedded,
+                batchesCompleted: batchCount,
+              });
+            }
+          } catch (err) {
+            samsDebug.warn('files', 'Startup embedding backfill failed (non-fatal)', {
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }, 500); // Delay: let file scan and session backfill settle first
+      }
     } catch (err) {
       samsDebug.warn('plugin', 'File indexing init failed (non-fatal)', {
         error: err instanceof Error ? err.message : String(err),
