@@ -27,8 +27,17 @@ import { homedir } from 'node:os';
 // ─── Environment Detection ──────────────────────────────────
 
 const SAMS_DEBUG_ENV = process.env.SAMS_DEBUG ?? '';
-let debugEnabled = SAMS_DEBUG_ENV === 'true' || SAMS_DEBUG_ENV === 'verbose';
-let verboseEnabled = SAMS_DEBUG_ENV === 'verbose';
+const initialDebug = SAMS_DEBUG_ENV === 'true' || SAMS_DEBUG_ENV === 'verbose';
+const initialVerbose = SAMS_DEBUG_ENV === 'verbose';
+
+// Use globalThis to ensure a true singleton even if Bun resolves multiple instances
+// of this module due to file:/// URL vs absolute path resolution quirks.
+const globalState = (globalThis as any).__samsDebugState ?? {
+  debugEnabled: initialDebug,
+  verboseEnabled: initialVerbose,
+  logDirCreated: false
+};
+(globalThis as any).__samsDebugState = globalState;
 
 // ─── Log Directory ──────────────────────────────────────────
 
@@ -36,13 +45,12 @@ const configHome = process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
 const LOG_DIR = join(configHome, 'opencode', 'logs', 'sams', 'daily');
 
 /** Ensure the daily log directory exists (created once per process) */
-let logDirCreated = false;
 function ensureLogDir(): void {
-  if (logDirCreated) return;
+  if (globalState.logDirCreated) return;
   if (!existsSync(LOG_DIR)) {
     mkdirSync(LOG_DIR, { recursive: true });
   }
-  logDirCreated = true;
+  globalState.logDirCreated = true;
 }
 
 // ─── Data Formatting ────────────────────────────────────────
@@ -93,10 +101,10 @@ function writeLog(
   message: string,
   data?: Record<string, unknown>,
 ): void {
-  if (!debugEnabled) return;
+  if (!globalState.debugEnabled) return;
 
   // Skip DEBUG-level entries unless verbose mode
-  if (level === 'DEBUG' && !verboseEnabled) return;
+  if (level === 'DEBUG' && !globalState.verboseEnabled) return;
 
   try {
     ensureLogDir();
@@ -131,12 +139,12 @@ function writeLog(
 export const samsDebug = {
   /** Whether debug logging is enabled (env var OR sams.json config) */
   get enabled(): boolean {
-    return debugEnabled;
+    return globalState.debugEnabled;
   },
 
   /** Whether verbose (DEBUG-level) logging is enabled */
   get verbose(): boolean {
-    return verboseEnabled;
+    return globalState.verboseEnabled;
   },
 
   /**
@@ -145,10 +153,10 @@ export const samsDebug = {
    * OR's with env var — either source enables logging.
    */
   configure(opts: { debug?: boolean; debug_verbose?: boolean }): void {
-    if (opts.debug) debugEnabled = true;
+    if (opts.debug) globalState.debugEnabled = true;
     if (opts.debug_verbose) {
-      debugEnabled = true;
-      verboseEnabled = true;
+      globalState.debugEnabled = true;
+      globalState.verboseEnabled = true;
     }
   },
 

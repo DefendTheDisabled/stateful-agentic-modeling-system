@@ -283,8 +283,13 @@ export function resolveConfig(projectPath: string): SamsConfig {
 
   if (!globalOverrides && !opencodeConfigDir) {
     // No global config and no custom dir — auto-create at XDG location (CP-022.01)
-    createDefaultSamsConfig(globalPath);
-    globalOverrides = readJsonFile(globalPath);
+    // CRITICAL: Only create if file genuinely doesn't exist. If readJsonFile returned
+    // null for an EXISTING file (malformed JSON, transient I/O error), never overwrite
+    // the user's config with defaults — that would silently disable debug logging etc.
+    if (!existsSync(globalPath)) {
+      createDefaultSamsConfig(globalPath);
+      globalOverrides = readJsonFile(globalPath);
+    }
   }
   if (globalOverrides) {
     config = applyOverrides(config, globalOverrides);
@@ -294,8 +299,8 @@ export function resolveConfig(projectPath: string): SamsConfig {
   if (opencodeConfigDir) {
     const customPath = join(opencodeConfigDir, 'sams.json');
     let customOverrides = readJsonFile(customPath);
-    if (!customOverrides) {
-      // Auto-create default sams.json in custom config dir (CP-022.01 + CP-022.14)
+    if (!customOverrides && !existsSync(customPath)) {
+      // Auto-create only if file truly doesn't exist (same protection as global path)
       createDefaultSamsConfig(customPath);
       customOverrides = readJsonFile(customPath);
     }

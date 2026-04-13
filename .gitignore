@@ -9,3 +9,6 @@ nul
 .test-files-search-*
 .test-remote-*
 .test-fed-*
+
+# SAMS database (auto-added by SAMS plugin)
+.state/
