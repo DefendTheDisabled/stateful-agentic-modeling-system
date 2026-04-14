@@ -157,8 +157,14 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
       for (const device of deviceChain) {
         try {
           const { pipeline } = await import('@huggingface/transformers');
+
+          // fp16 is GPU-optimized (SimplifiedLayerNormFusion, etc.) and fails on
+          // the CPU execution provider. Use q8 for CPU — full integer quantization
+          // that the CPU EP handles natively. Both produce 768-dim normalized vectors.
+          const dtype = device === 'cpu' ? 'q8' : 'fp16';
+
           const pipe = await pipeline('feature-extraction', this.modelId, {
-            dtype: 'fp16',
+            dtype,
             device,
           } as any);
 
@@ -190,7 +196,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
           samsDebug.info('embedding', 'Embedding model loaded successfully', {
             model: this.modelId,
             device,
-            dtype: 'fp16',
+            dtype,
             configuredDevice: this.deviceConfig,
           });
           return this.pipeline;
