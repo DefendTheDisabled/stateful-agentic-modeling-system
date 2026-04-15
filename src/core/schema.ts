@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS state_entries (
     tags                    TEXT,
     triggers                TEXT,
     content_hash            TEXT,
+    embedding_status        TEXT NOT NULL DEFAULT 'pending',
     metadata                TEXT
 ) STRICT;
 
@@ -465,6 +466,8 @@ CREATE INDEX IF NOT EXISTS idx_files_embedding_status ON project_files(embedding
     WHERE embedding_status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_entries_subject ON state_entries(subject_type, subject_id) WHERE subject_type IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_entries_subject_current ON state_entries(subject_type, subject_id, type) WHERE subject_type IS NOT NULL AND invalid_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_entries_embedding_status ON state_entries(embedding_status)
+    WHERE embedding_status IN ('pending', 'in_progress');
 CREATE INDEX IF NOT EXISTS idx_session_agents_session ON session_agents(session_id);
 CREATE INDEX IF NOT EXISTS idx_session_agents_agent ON session_agents(agent_id);
 CREATE INDEX IF NOT EXISTS idx_session_agents_task ON session_agents(agent_id, task_type) WHERE task_type IS NOT NULL;
@@ -662,9 +665,11 @@ export function resetVec0Tables(db: Database): void {
   try {
     const fileReset = db.prepare("UPDATE project_files SET embedding_status = 'pending' WHERE embedding_status != 'pending'").run();
     const sessionReset = db.prepare("UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE embedding_status != 'pending'").run();
+    const stateReset = db.prepare("UPDATE state_entries SET embedding_status = 'pending' WHERE embedding_status != 'pending' AND invalid_at IS NULL").run();
     samsDebug.info('schema', 'Vec0 tables reset', {
       filesReset: fileReset.changes,
       sessionsReset: sessionReset.changes,
+      stateEntriesReset: stateReset.changes,
     });
   } catch {
     // Tables may not exist on first run

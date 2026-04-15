@@ -51,6 +51,7 @@ import { createOpenCodeTools } from './tools.js';
 import { installTemplates, logInstallResults } from './installer.js';
 import { indexSessionPart, processSessionBatch } from '../session/index.js';
 import { backfillFileEmbeddings } from '../files/indexer.js';
+import { backfillStateEntryEmbeddings } from '../lifecycle/state-entry-backfill.js';
 
 // ─── Plugin State (Module-Level Singleton) ───────────────────
 
@@ -347,6 +348,14 @@ export function initializePlugin(options?: {
     }
   } catch { /* tables may not exist on first run */ }
 
+  // Reset stuck/failed state entry embeddings — every startup is a fresh retry opportunity
+  try {
+    const resetStateEntries = db.prepare("UPDATE state_entries SET embedding_status = 'pending' WHERE embedding_status IN ('in_progress', 'failed')").run();
+    if (resetStateEntries.changes > 0) {
+      samsDebug.info('plugin', 'Reset stuck/failed state entry embeddings', { count: resetStateEntries.changes });
+    }
+  } catch { /* column may not exist on first run before migration */ }
+
   // ─── Federation DB ─────────────────────────────
   let federationDb: Database | null = null;
   if (dtdRoot) {
@@ -446,6 +455,58 @@ export function initializePlugin(options?: {
     } catch (err) {
       samsDebug.warn('plugin', 'Session indexing cursor init failed', { error: err instanceof Error ? err.message : String(err) });
     }
+  }
+
+  // ─── Startup state entry embedding backfill (Decision 72 — highest priority) ───
+  // State entries get priority over sessions and files per Decision 72.
+  // Deferred to avoid blocking plugin init — 200ms delay (after sessions at 100ms, before files at 500ms).
+  if (embeddingProvider && vecLoaded) {
+    const stateBackfillDb = db;
+    const stateBackfillEmbed = embeddingProvider;
+    setTimeout(async () => {
+      try {
+        let totalEmbedded = 0;
+        let batchCount = 0;
+        const BATCH_SIZE = EMBEDDING_BATCH_SIZE;
+        const MAX_BATCHES = 200; // Safety cap
+
+        while (batchCount < MAX_BATCHES) {
+          const embedded = await backfillStateEntryEmbeddings(stateBackfillDb, stateBackfillEmbed, BATCH_SIZE);
+
+          if (embedded === 0) {
+            // Check if genuinely done or transient failure
+            const pendingCount = stateBackfillDb.prepare(
+              "SELECT COUNT(*) as c FROM state_entries WHERE embedding_status = 'pending' AND invalid_at IS NULL"
+            ).get() as { c: number };
+            // No more pending — done
+            if (pendingCount.c === 0) break;
+            // Pending remain but batch failed — stop (circuit breaker)
+            samsDebug.warn('lifecycle', 'State entry backfill stopping — batch returned 0', {
+              totalEmbedded,
+              pendingRemaining: pendingCount.c,
+            });
+            break;
+          }
+
+          totalEmbedded += embedded;
+          batchCount++;
+
+          // Yield event loop between batches
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+
+        if (totalEmbedded > 0) {
+          samsDebug.info('lifecycle', 'Startup state entry embedding backfill complete', {
+            totalEmbedded,
+            batchesCompleted: batchCount,
+          });
+        }
+      } catch (err) {
+        samsDebug.warn('lifecycle', 'Startup state entry embedding backfill failed (non-fatal)', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }, 200);
   }
 
   // ─── Session Manager ───────────────────────────

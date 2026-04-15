@@ -121,6 +121,49 @@ const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 4,
+    name: 'state_entries_embedding_status',
+    apply: (db: Database) => {
+      // Add embedding_status column to state_entries for first-class embedding queue state.
+      // Default 'complete' because existing entries with vec0 rows are already embedded.
+      // SQLite ALTER TABLE ADD COLUMN does NOT support inline CHECK constraints.
+      // Enforce valid values at application level only.
+      //
+      // On fresh databases, CORE_DDL already includes this column (default 'pending').
+      // The migration default is 'complete' because existing entries are assumed embedded.
+      // Wrap in try/catch to handle "duplicate column name" on fresh DBs.
+      try {
+        db.exec(`ALTER TABLE state_entries ADD COLUMN embedding_status TEXT DEFAULT 'complete'`);
+      } catch (err) {
+        // Column already exists (fresh DB with updated CORE_DDL) — this is expected
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!msg.includes('duplicate column')) {
+          throw err; // Re-throw unexpected errors
+        }
+      }
+
+      // Mark entries WITHOUT vec0 rows as 'pending' so backfill picks them up.
+      // Wrapped in try/catch because vec_state_entries may not exist if sqlite-vec is unavailable.
+      try {
+        db.exec(`
+          UPDATE state_entries SET embedding_status = 'pending'
+          WHERE invalid_at IS NULL
+            AND id NOT IN (SELECT rowid FROM vec_state_entries)
+        `);
+      } catch {
+        // vec_state_entries doesn't exist — all entries are effectively pending
+        // but without vec0 there's nothing to backfill into, so leave as 'complete'
+      }
+
+      // Partial index for efficient backfill queries
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_entries_embedding_status
+        ON state_entries(embedding_status)
+        WHERE embedding_status IN ('pending', 'in_progress')
+      `);
+    },
+  },
 ];
 
 /**

@@ -465,12 +465,11 @@ describe('processWritePipeline', () => {
     expect(result.action).toBe('CREATE');
     expect(result.entry_id).toBeTruthy();
 
-    // Verify metadata indicates pending embedding
-    const entry = db.query<{ metadata: string }, []>(
-      `SELECT metadata FROM state_entries ORDER BY id DESC LIMIT 1`
+    // Verify embedding_status column indicates pending (first-class column, not metadata)
+    const entry = db.query<{ embedding_status: string }, []>(
+      `SELECT embedding_status FROM state_entries ORDER BY id DESC LIMIT 1`
     ).get();
-    const meta = JSON.parse(entry!.metadata);
-    expect(meta.embedding_status).toBe('pending');
+    expect(entry!.embedding_status).toBe('pending');
   });
 
   test('null embeddingProvider → write succeeds in FTS5-only mode', async () => {

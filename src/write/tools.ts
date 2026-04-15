@@ -382,7 +382,7 @@ export async function updateEntry(
       [entry.id, `Updated fields: ${fieldsChanged.join(', ')}`, actorType, actorId, sessionId]
     );
 
-    // Update vec_state_entries if content changed and embedding available
+    // Update vec_state_entries and embedding_status if content changed
     if (input.content !== undefined) {
       if (newEmbedding) {
         try {
@@ -392,6 +392,7 @@ export async function updateEntry(
         } catch {
           // vec0 may not be available
         }
+        db.run("UPDATE state_entries SET embedding_status = 'complete' WHERE id = ?", [entry.id]);
       } else {
         // Re-embedding failed — remove stale vec entry to avoid mismatched search results
         try {
@@ -399,7 +400,8 @@ export async function updateEntry(
         } catch {
           // vec0 may not be available
         }
-        samsDebug.warn('write', 'Re-embedding failed — removed stale vec entry', { entryId: input.entry_id });
+        db.run("UPDATE state_entries SET embedding_status = 'pending' WHERE id = ?", [entry.id]);
+        samsDebug.warn('write', 'Re-embedding failed — entry queued for backfill', { entryId: input.entry_id });
       }
     }
 
@@ -551,7 +553,9 @@ export async function supersedeEntry(
       compact_summary_source: 'extractive',
       supersession_source: input.entry_id,
     };
-    if (!newEmbedding) metadata.embedding_status = 'pending';
+
+    // Determine embedding_status for the new entry
+    const newEmbeddingStatus = newEmbedding ? 'complete' : 'pending';
 
     // (2) Insert new entry with supersedes_id
     const insertResult = db.query<{ id: number }, any[]>(
@@ -565,7 +569,7 @@ export async function supersedeEntry(
         times_derived, storage_strength, retrieval_strength,
         access_count, access_utility_sum, negative_feedback_count,
         created_session_index, preserve_until, tags, triggers,
-        content_hash, metadata
+        content_hash, embedding_status, metadata
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?,
         NULL, ?, ?,
@@ -576,7 +580,7 @@ export async function supersedeEntry(
         1, 0.5, 1.0,
         0, 0.0, 0,
         ?, NULL, ?, ?,
-        ?, ?
+        ?, ?, ?
       ) RETURNING id`
     ).get(
       newEntryId, oldEntry.type, section, title, input.new_content, compactSummary, estimatedTokens,
@@ -586,7 +590,7 @@ export async function supersedeEntry(
       newInjectionPriority,
       oldEntry.id, input.reason,
       sessionIndex, oldEntry.tags, oldEntry.triggers,
-      contentHash, JSON.stringify(metadata),
+      contentHash, newEmbeddingStatus, JSON.stringify(metadata),
     );
     if (!insertResult) throw new Error('INSERT new entry failed');
     const newId = insertResult.id;
@@ -861,8 +865,10 @@ export async function mergeEntries(
     merge_sources: input.source_entry_ids,
     merge_generation: mergeGeneration,
   };
-  if (!newEmbedding) metadata.embedding_status = 'pending';
   if (!hasAllEmbeddings) metadata.coherence_check = 'skipped_no_embeddings';
+
+  // Determine embedding_status for the merged entry
+  const mergedEmbeddingStatus = newEmbedding ? 'complete' : 'pending';
 
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -899,7 +905,7 @@ export async function mergeEntries(
         times_derived, storage_strength, retrieval_strength,
         access_count, access_utility_sum, negative_feedback_count,
         created_session_index, tags, triggers,
-        content_hash, metadata
+        content_hash, embedding_status, metadata
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?,
         NULL, ?, ?,
@@ -909,7 +915,7 @@ export async function mergeEntries(
         1, 0.5, 1.0,
         0, 0.0, 0,
         ?, ?, ?,
-        ?, ?
+        ?, ?, ?
       ) RETURNING id`
     ).get(
       newEntryId, type, section, title, input.content, compactSummary, estimatedTokens,
@@ -920,7 +926,7 @@ export async function mergeEntries(
       sessionIndex,
       sourceEntries[0].tags, // Use first source's tags as starting point
       sourceEntries[0].triggers,
-      contentHash, JSON.stringify(metadata),
+      contentHash, mergedEmbeddingStatus, JSON.stringify(metadata),
     );
     if (!insertResult) throw new Error('INSERT merged entry failed');
     const newId = insertResult.id;

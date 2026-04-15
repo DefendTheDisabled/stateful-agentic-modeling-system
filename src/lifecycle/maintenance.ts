@@ -13,6 +13,7 @@ import { Database } from 'bun:sqlite';
 import type { MaintenanceResult, EmbeddingProvider } from '../types.js';
 import { processSessionBatch, cleanupOrphanedEmbeddings } from '../session/index.js';
 import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/indexer.js';
+import { backfillStateEntryEmbeddings } from './state-entry-backfill.js';
 import {
   MAINTENANCE_INTERVAL,
   MAINTENANCE_BUDGET_MS,
@@ -241,46 +242,18 @@ export async function runProgrammaticMaintenance(
     tasksSkipped.push('wal_checkpoint');
   }
 
-  // ─── Task 4: Embedding backfill ───────────────────────────
+  // ─── Task 4: State entry embedding backfill ────────────────
   if (!checkBudget()) {
     try {
-      const maxBackfill = options?.maxBackfillEntries ?? 5;
       const embeddingProvider = options?.embeddingProvider ?? null;
 
-      // Find entries missing embeddings
-      let missingCount = 0;
-      try {
-        const missingRows = db.query<EntryMetaRow, [number]>(`
-          SELECT se.id, se.entry_id, se.type, se.title, se.content
-          FROM state_entries se
-          WHERE se.invalid_at IS NULL
-            AND se.id NOT IN (SELECT rowid FROM vec_state_entries)
-          LIMIT ?
-        `).all(maxBackfill);
-
-        missingCount = missingRows.length;
-
-        // If we have an embedding provider, do the backfill
-        if (embeddingProvider && missingRows.length > 0) {
-          for (const row of missingRows) {
-            if (checkBudget()) break;
-            const embedding = await embeddingProvider.embedDocument(row.content);
-            if (embedding) {
-              try {
-                db.run(
-                  `INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`,
-                  [row.id, embedding]
-                );
-              } catch {
-                // vec0 insertion failed
-              }
-            }
-          }
-        }
-      } catch {
-        // vec_state_entries table may not exist — that's OK
+      if (embeddingProvider) {
+        // Use batched backfill function (lighter batch size for maintenance)
+        const embedded = await backfillStateEntryEmbeddings(db, embeddingProvider, 16);
+        tasksRun.push(`embedding_backfill:${embedded}`);
+      } else {
+        tasksRun.push('embedding_backfill:skipped_no_provider');
       }
-      tasksRun.push(`embedding_backfill:${missingCount}`);
     } catch {
       tasksRun.push('embedding_backfill:error');
     }

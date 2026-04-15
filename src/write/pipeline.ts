@@ -156,14 +156,14 @@ export async function processWritePipeline(
   }
 
   // ─── Step 12-14: CREATE new entry in transaction ──────────────
+  // Determine embedding_status for the new entry
+  const embeddingStatus = embedding ? 'complete' : 'pending';
+
   // Build metadata JSON
   const metadata: Record<string, any> = {
     tags_source: tagsSource,
     compact_summary_source: 'extractive',
   };
-  if (!embedding) {
-    metadata.embedding_status = 'pending';
-  }
 
   // Merge cross-project provenance metadata if present (CP-017, Fix-2)
   // writeEntry() stashes _crossProjectMetadata on the input for cross-project writes
@@ -210,7 +210,7 @@ export async function processWritePipeline(
         times_derived, storage_strength, retrieval_strength,
         access_count, access_utility_sum, negative_feedback_count,
         created_session_index,
-        preserve_until, tags, triggers, content_hash, metadata
+        preserve_until, tags, triggers, content_hash, embedding_status, metadata
       ) VALUES (
         $entry_id, $type, $section, $title, $content, $compact_summary, $estimated_tokens,
         $valid_at, NULL, NULL,
@@ -223,7 +223,7 @@ export async function processWritePipeline(
         1, 0.5, 1.0,
         0, 0.0, 0,
         $created_session_index,
-        $preserve_until, $tags, $triggers, $content_hash, $metadata
+        $preserve_until, $tags, $triggers, $content_hash, $embedding_status, $metadata
       )`
     );
     insertStmt.run({
@@ -251,6 +251,7 @@ export async function processWritePipeline(
       $tags: finalTags.length > 0 ? JSON.stringify(finalTags) : null,
       $triggers: triggers ? JSON.stringify(triggers) : null,
       $content_hash: contentHash,
+      $embedding_status: embeddingStatus,
       $metadata: JSON.stringify(metadata),
     });
 
