@@ -8,7 +8,7 @@
  *   - If identical → skip (no-op)
  *
  * Template files are bundled in sams/src/templates/ and deployed to
- * <opencode-config>/agents/, <opencode-config>/skills/, <opencode-config>/plugin/.
+ * <opencode-config>/agent/, <opencode-config>/skills/, <opencode-config>/plugin/.
  *
  * ⚠ acf-compaction.ts is owned by SAMS (Decision 56) — always synced
  * ⚠ OpenCode config dir resolved via XDG_CONFIG_HOME
@@ -45,8 +45,8 @@ export interface InstallResult {
  */
 export const TEMPLATE_MANIFEST: TemplateMapping[] = [
   {
-    source: 'agents/state-manager.md',
-    target: 'agents/state-manager.md',
+    source: 'agent/state-manager.md',
+    target: 'agent/state-manager.md',
   },
   {
     source: 'skills/sams-state-update/SKILL.md',
@@ -198,7 +198,7 @@ export function installTemplates(
     try {
       const sourceContent = readFileSync(sourcePath, 'utf-8');
       // Agent files get frontmatter preservation (model selection survives updates)
-      const isAgentFile = mapping.source.startsWith('agents/');
+      const isAgentFile = mapping.source.startsWith('agent/');
       const action = syncFile(sourceContent, targetPath, isAgentFile);
       results.push({ target: mapping.target, action });
     } catch (err) {
