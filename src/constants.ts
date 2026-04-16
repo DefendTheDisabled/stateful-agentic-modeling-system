@@ -37,6 +37,15 @@ export const RETRIEVAL_LOG_SAMPLE_RATE = 1.0;
 
 // ─── Write Path Parameters (Module 2, §4) ────────────────────
 
+/** Entries ≤ this token threshold use content as compact_summary (passthrough) (§4.2 Step 6, CP-026) */
+export const COMPACT_SUMMARY_PASSTHROUGH_TOKENS = 50;
+
+/** Maximum characters for agent-provided compact_summary. Truncated at word boundary (§4.1, CP-026) */
+export const COMPACT_SUMMARY_MAX_CHARS = 600;
+
+/** Minimum characters for agent-provided compact_summary. Shorter summaries rejected (§4.1, CP-026) */
+export const COMPACT_SUMMARY_MIN_CHARS = 10;
+
 /** AUDN REINFORCE threshold — cosine similarity (§4.3, Appendix B) */
 export const AUDN_REINFORCE_THRESHOLD = 0.92;
 

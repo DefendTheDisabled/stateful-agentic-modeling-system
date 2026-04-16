@@ -26,6 +26,8 @@ export interface BudgetCandidate {
   section: string | null;
   title: string | null;
   content: string;
+  compact_summary: string | null;
+  compact_summary_source: string | null;
   estimated_tokens: number;
   /** base_score × content_gate — the final injection ranking score */
   relevance_score: number;

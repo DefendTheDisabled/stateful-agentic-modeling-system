@@ -23,6 +23,7 @@ import {
   CONFIDENCE_CONTRADICTION_FACTOR,
   CONFIDENCE_MERGE_PENALTY,
   STORAGE_STRENGTH_CAP,
+  COMPACT_SUMMARY_PASSTHROUGH_TOKENS,
 } from '../constants.js';
 import {
   VersionConflictError,
@@ -33,7 +34,7 @@ import {
 } from '../errors.js';
 import { cosineSimilarity } from '../utils/math.js';
 import { normalizeForHashing } from '../injection/anti-feedback.js';
-import { processWritePipeline, computeSHA256, deriveInjectionPriority } from './pipeline.js';
+import { processWritePipeline, computeSHA256, deriveInjectionPriority, validateCompactSummary } from './pipeline.js';
 import { resolveTargetProject, openTargetDb, createCrossProjectNotification } from '../core/federation.js';
 import { samsDebug } from '../core/debug.js';
 
@@ -63,6 +64,8 @@ interface EntryRow {
   preserve_until: string | null;
   storage_strength: number;
   access_count: number;
+  compact_summary: string | null;
+  metadata: string | null;
 }
 
 interface HistorySeqRow {
@@ -176,7 +179,7 @@ export async function updateEntry(
             supersedes_id, confidence, confidence_source, epistemic_status,
             subject_type, subject_id, tags, triggers, injection_priority,
             foundational, merge_generation, created_at, preserve_until,
-            storage_strength, access_count
+            storage_strength, access_count, compact_summary, metadata
      FROM state_entries WHERE entry_id = ?`
   ).get(input.entry_id);
 
@@ -266,30 +269,71 @@ export async function updateEntry(
     };
   }
 
-  // If content changed: re-hash, re-embed, regenerate compact_summary
+  // If content changed: re-hash, re-embed, handle compact_summary (CP-026)
   let newContentHash: string | null = null;
   let newEmbedding: Float32Array | null = null;
 
-  if (input.content !== undefined && input.content !== entry.content) {
-    const normalized = normalizeForHashing(input.content);
+  const contentChanged = input.content !== undefined && input.content !== entry.content;
+  if (contentChanged) {
+    const normalized = normalizeForHashing(input.content!);
     newContentHash = await computeSHA256(normalized);
     setClauses.push('content_hash = ?');
     params.push(newContentHash);
 
-    // Regenerate compact_summary (HM-02-008)
-    const compactSummary = generateCompactSummaryForUpdate(input.content);
-    setClauses.push('compact_summary = ?');
-    params.push(compactSummary);
-
     // Re-compute estimated tokens
     setClauses.push('estimated_tokens = ?');
-    params.push(Math.ceil(input.content.length / 4));
+    params.push(Math.ceil(input.content!.length / 4));
 
     // Re-embed BEFORE transaction (HM-02-001)
     if (embeddingProvider) {
-      newEmbedding = await embeddingProvider.embedDocument(input.content);
+      newEmbedding = await embeddingProvider.embedDocument(input.content!);
     }
   }
+
+  // ─── compact_summary handling (CP-026: 5-case logic) ──────────
+  const newContentLength = input.content?.length ?? entry.content.length;
+  const newEstTokens = contentChanged ? Math.ceil(input.content!.length / 4) : Math.ceil(entry.content.length / 4);
+  const existingMeta: Record<string, any> = JSON.parse(entry.metadata ?? '{}');
+
+  if (contentChanged && newEstTokens <= COMPACT_SUMMARY_PASSTHROUGH_TOKENS) {
+    // Case 1: Content changed AND new content ≤ 50 tokens → passthrough
+    setClauses.push('compact_summary = ?');
+    params.push(input.content!);
+    existingMeta.compact_summary_source = 'content_passthrough';
+    setClauses.push('metadata = ?');
+    params.push(JSON.stringify(existingMeta));
+  } else if (contentChanged && newEstTokens > COMPACT_SUMMARY_PASSTHROUGH_TOKENS) {
+    const validSummary = validateCompactSummary(input.compact_summary, newContentLength);
+    if (validSummary) {
+      // Case 2: Content changed + >50 tokens + valid agent compact_summary
+      setClauses.push('compact_summary = ?');
+      params.push(validSummary);
+      existingMeta.compact_summary_source = 'agent_generated';
+      setClauses.push('metadata = ?');
+      params.push(JSON.stringify(existingMeta));
+    } else {
+      // Case 3: Content changed + >50 tokens + no valid agent compact_summary → extractive regen
+      const compactSummary = generateCompactSummaryForUpdate(input.content!);
+      setClauses.push('compact_summary = ?');
+      params.push(compactSummary);
+      existingMeta.compact_summary_source = 'extractive';
+      setClauses.push('metadata = ?');
+      params.push(JSON.stringify(existingMeta));
+    }
+  } else if (!contentChanged && input.compact_summary !== undefined) {
+    // Case 4: No content change, agent provides compact_summary
+    const validSummary = validateCompactSummary(input.compact_summary, entry.content.length);
+    if (validSummary) {
+      fieldsChanged.push('compact_summary');
+      setClauses.push('compact_summary = ?');
+      params.push(validSummary);
+      existingMeta.compact_summary_source = 'agent_generated';
+      setClauses.push('metadata = ?');
+      params.push(JSON.stringify(existingMeta));
+    }
+    // If invalid, Case 5 effectively — no action on compact_summary
+  }
+  // Case 5: Neither content nor compact_summary changes → no summary action
 
     // Always increment version and set modified_at explicitly
     // (explicit modified_at prevents the auto-update trigger from firing recursively
@@ -509,8 +553,12 @@ export async function supersedeEntry(
   // Compute new content hash and embedding BEFORE transaction (HM-02-001)
   const normalized = normalizeForHashing(input.new_content);
   const contentHash = await computeSHA256(normalized);
-  const compactSummary = generateCompactSummaryForUpdate(input.new_content);
   const estimatedTokens = Math.ceil(input.new_content.length / 4);
+
+  // CP-026: Re-evaluate passthrough threshold for new content
+  const isPassthrough = estimatedTokens <= COMPACT_SUMMARY_PASSTHROUGH_TOKENS;
+  const compactSummary = isPassthrough ? input.new_content : generateCompactSummaryForUpdate(input.new_content);
+  const summarySource = isPassthrough ? 'content_passthrough' : 'extractive';
 
   let newEmbedding: Float32Array | null = null;
   if (embeddingProvider) {
@@ -550,7 +598,7 @@ export async function supersedeEntry(
 
     // Build metadata
     const metadata: Record<string, any> = {
-      compact_summary_source: 'extractive',
+      compact_summary_source: summarySource,
       supersession_source: input.entry_id,
     };
 
@@ -651,6 +699,7 @@ export async function supersedeEntry(
       new_entry_id: newEntryId,
       old_entry_id: input.entry_id,
       old_entry_invalidated_at: invalidatedRow?.invalid_at ?? now,
+      compact_summary_status: isPassthrough ? 'content_passthrough' as const : 'pending' as const,
     };
   } catch (err) {
     db.exec('ROLLBACK');
@@ -851,8 +900,12 @@ export async function mergeEntries(
   // Compute hash and embedding BEFORE transaction (HM-02-001)
   const normalized = normalizeForHashing(input.content);
   const contentHash = await computeSHA256(normalized);
-  const compactSummary = generateCompactSummaryForUpdate(input.content);
   const estimatedTokens = Math.ceil(input.content.length / 4);
+
+  // CP-026: Re-evaluate passthrough threshold for merged content
+  const isPassthrough = estimatedTokens <= COMPACT_SUMMARY_PASSTHROUGH_TOKENS;
+  const compactSummary = isPassthrough ? input.content : generateCompactSummaryForUpdate(input.content);
+  const summarySource = isPassthrough ? 'content_passthrough' : 'extractive';
 
   let newEmbedding: Float32Array | null = null;
   if (embeddingProvider) {
@@ -861,7 +914,7 @@ export async function mergeEntries(
 
   // Build metadata
   const metadata: Record<string, any> = {
-    compact_summary_source: 'extractive',
+    compact_summary_source: summarySource,
     merge_sources: input.source_entry_ids,
     merge_generation: mergeGeneration,
   };
@@ -993,6 +1046,7 @@ export async function mergeEntries(
       source_entries_invalidated: invalidatedEntries,
       merge_generation: mergeGeneration,
       lineage_ids: lineageIds,
+      compact_summary_status: isPassthrough ? 'content_passthrough' as const : 'pending' as const,
     };
 
     // Attach warning if applicable

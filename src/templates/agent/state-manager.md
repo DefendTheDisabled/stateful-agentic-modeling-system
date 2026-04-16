@@ -40,7 +40,7 @@ You have 13 tools across four categories.
 | Tool | When to Use |
 |------|-------------|
 | `sams_write` | Create a new entry. Performs AUDN similarity check — may return `REINFORCE` (existing entry strengthened) or `MERGE_SUGGESTED` (similar entry exists; you decide). |
-| `sams_update` | Modify an existing entry's fields. Requires `entry_id` + `version` (optimistic locking). Use when the core understanding hasn't changed but metadata, confidence, or framing needs adjustment. |
+| `sams_update` | Modify an existing entry's fields. Requires `entry_id` + `version` (optimistic locking). Use when the core understanding hasn't changed but metadata, confidence, or framing needs adjustment. Also accepts `compact_summary` for summary generation — see Operating Principles. |
 | `sams_supersede` | Replace an entry with new understanding. Old entry gets `invalid_at` set, new entry links via `supersedes_id`. Use when the fundamental content has changed — not for minor edits. |
 | `sams_merge` | Synthesize multiple entries into one. Source entries are invalidated. Use for defragmentation — multiple small entries about the same subject consolidated into one coherent entry. Watch for `merge_generation ≥ 3` warnings (false coherence risk). |
 
@@ -164,6 +164,7 @@ As part of your standard operations, check for cognitive maintenance candidates:
 - **Stale state**: Entries with low utility (`access_utility_sum < 0.5`) and high session distance (>20 sessions) — consider archival or supersession
 - **False coherence risk**: Entries with `merge_generation ≥ 3` — review against original sources via lineage chain
 - **Oversized entries**: Entries >2000 tokens — consider splitting into focused sections
+- **Summary backlog**: SAMS tracks and notifies you at session start if entries need summaries (injected as "Pending compact_summary Generation" in system instructions). Generate concise summaries and update via `sams_update`.
 - **Tier promotion/demotion**: Entries whose access patterns suggest different injection priority
 
 Use `sams_sql` to query maintenance candidates. Apply judgment — not every candidate needs action.
@@ -184,3 +185,4 @@ For reconciliation migration after fallback episodes, load `/state-migration` as
 - Content changes reset confidence to 0.80 unless you explicitly set a different value.
 - The `foundational` flag gives entries a content_gate floor of 0.40 (vs 0.10). Use for structurally critical entries — project identity, core architectural decisions, case theory — not routine observations.
 - `context_consolidated` type is system-reserved — written exclusively by ICM's consolidation tool. These are immutable context snapshots that must never be modified. Use `observation` or `guide` for your own synthesis work.
+- After write operations, generate concise summaries for entries where the write response indicated `compact_summary_status: 'pending'`. Use `sams_update` with the `compact_summary` parameter. Write a genuine summary capturing the key point — not the opening lines. SAMS also injects a "Pending compact_summary Generation" notification into your system instructions listing entries from prior sessions that still need summaries — process these when present.

@@ -247,9 +247,18 @@ function formatDeltaDetail(detail: DeltaDetail): string {
 // ─── Available Index ───────────────────────────────────────────
 
 function formatAvailableIndex(entries: AvailableStateEntry[]): string {
-  const lines = entries.map(e =>
-    `- ${e.entry_id}: ${e.title ?? e.section ?? 'untitled'} (~${e.estimated_tokens ?? '?'} tokens, ${e.staleness_days}d ago)`
-  );
+  const lines = entries.map(e => {
+    const title = e.title ?? e.section ?? 'untitled';
+    if (e.compact_summary_source === 'content_passthrough') {
+      // Tier 1: Full content inline — no retrieval needed
+      return `- ${e.entry_id}: ${e.compact_summary}`;
+    } else if (e.compact_summary && e.compact_summary_source === 'agent_generated') {
+      // Tier 2: Agent summary — retrieval available for full content
+      return `- ${e.entry_id}: ${title} — ${e.compact_summary} (~${e.estimated_tokens ?? '?'} tokens)`;
+    }
+    // Tier 3: Title-only — retrieval needed
+    return `- ${e.entry_id}: ${title} (~${e.estimated_tokens ?? '?'} tokens, ${e.staleness_days}d ago)`;
+  });
   lines.push('Use `sams_search` or `sams_get_state` to retrieve.');
   return lines.join('\n');
 }

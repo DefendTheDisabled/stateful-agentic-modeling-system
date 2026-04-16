@@ -66,6 +66,8 @@ interface ScoredRow {
   base_score: number;
   // Added by wrapper query:
   content: string;
+  compact_summary: string | null;
+  metadata: string | null;
   effective_tokens: number;
   id: number; // rowid from state_entries
 }
@@ -429,6 +431,8 @@ async function scoreTier2(
   const injectionSql = `
     SELECT ij.*,
       se.content,
+      se.compact_summary,
+      se.metadata,
       se.id,
       COALESCE(ij.estimated_tokens,
         CAST(CEIL(CAST(LENGTH(se.content) AS REAL) / 4.0) AS INTEGER)) as effective_tokens
@@ -504,6 +508,8 @@ async function scoreTier2(
       section: row.section,
       title: row.title,
       content: row.content,
+      compact_summary: row.compact_summary ?? null,
+      compact_summary_source: JSON.parse(row.metadata ?? '{}').compact_summary_source ?? null,
       estimated_tokens: row.effective_tokens,
       relevance_score: relevanceScore,
       tags: row.tags,
@@ -700,15 +706,10 @@ function buildAvailableStateIndex(
     .sort((a, b) => b.relevance_score - a.relevance_score);
 
   for (const candidate of unloaded) {
-    // Estimate index entry tokens (~30 tokens per entry)
-    const entryTokens = 30;
-    if (tokensUsed + entryTokens > tokenBudget) break;
-
     const now = new Date();
     const modDate = new Date(candidate.modified_at);
     const stalenessDays = Math.floor((now.getTime() - modDate.getTime()) / (1000 * 60 * 60 * 24));
-
-    index.push({
+    const entryBase = {
       entry_id: candidate.entry_id,
       section: candidate.section,
       title: candidate.title,
@@ -716,9 +717,30 @@ function buildAvailableStateIndex(
       estimated_tokens: candidate.estimated_tokens,
       staleness_days: stalenessDays,
       relevance_score: candidate.relevance_score,
-    });
+    };
 
-    tokensUsed += entryTokens;
+    // Stage 1: Try with compact_summary (passthrough or agent-generated)
+    if (candidate.compact_summary) {
+      const summaryTokens = Math.ceil(candidate.compact_summary.length / 4) + 30;
+      if (tokensUsed + summaryTokens <= tokenBudget) {
+        index.push({
+          ...entryBase,
+          compact_summary: candidate.compact_summary,
+          compact_summary_source: candidate.compact_summary_source,
+        });
+        tokensUsed += summaryTokens;
+        continue;
+      }
+    }
+    // Stage 2: Title-only fallback
+    const titleTokens = 30;
+    if (tokensUsed + titleTokens <= tokenBudget) {
+      index.push({ ...entryBase, compact_summary: null, compact_summary_source: null });
+      tokensUsed += titleTokens;
+      continue;
+    }
+    // Stage 3: Neither fits — stop
+    break;
   }
 
   return index;

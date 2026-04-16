@@ -73,7 +73,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     {
       name: 'sams_update',
       description: 'Update an existing state entry (optimistic locking via version)',
-      inputSchema: { type: 'object', properties: { entry_id: { type: 'string' }, version: { type: 'number' } }, required: ['entry_id', 'version'] },
+      inputSchema: { type: 'object', properties: { entry_id: { type: 'string' }, version: { type: 'number' }, compact_summary: { type: 'string' } }, required: ['entry_id', 'version'] },
       handler: async (params) => {
         return await updateEntry(db, params as unknown as UpdateInput, embeddingProvider, sessionContext, federationDb);
       },

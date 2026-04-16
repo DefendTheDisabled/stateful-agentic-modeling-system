@@ -24,6 +24,8 @@ function makeCandidate(overrides: Partial<BudgetCandidate> & { entry_id: string 
     section: null,
     title: `Entry ${overrides.entry_id}`,
     content: `Content for ${overrides.entry_id}`,
+    compact_summary: null,
+    compact_summary_source: null,
     estimated_tokens: 200,
     relevance_score: 0.5,
     tags: null,

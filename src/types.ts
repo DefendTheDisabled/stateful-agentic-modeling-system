@@ -463,6 +463,8 @@ export interface AvailableStateEntry {
   estimated_tokens: number | null;
   staleness_days: number;
   relevance_score: number;
+  compact_summary: string | null;
+  compact_summary_source: string | null;
 }
 
 export interface InjectionMetadata {
@@ -587,6 +589,8 @@ export interface WriteOutput {
   entry_id: string;
   action: 'CREATE' | 'REINFORCE' | 'MERGE_SUGGESTED';
   similar_entry: SimilarEntry | null;
+  /** Present only when action='CREATE'. Indicates whether agent summary is needed (CP-026). */
+  compact_summary_status?: 'content_passthrough' | 'pending';
 }
 
 export interface SimilarEntry {
@@ -619,6 +623,8 @@ export interface UpdateInput {
   on_behalf_of_actor_id?: string;
   /** Target project ID for cross-project writes (§8.5, CP-017) */
   target_project?: string;
+  /** Agent-generated compact summary. May be provided independently of content changes (CP-026). */
+  compact_summary?: string;
 }
 
 /** sams_update output (§4.1) */
@@ -653,6 +659,8 @@ export interface SupersedeOutput {
   new_entry_id: string;
   old_entry_id: string;
   old_entry_invalidated_at: string;
+  /** Whether the new entry needs an agent-generated summary (CP-026). */
+  compact_summary_status: 'content_passthrough' | 'pending';
 }
 
 /** sams_merge input (§4.1) */
@@ -678,6 +686,8 @@ export interface MergeOutput {
   merge_generation: number;
   lineage_ids: number[];
   warning?: { type: string; details: string; low_pairs?: { entry_a: string; entry_b: string; similarity: number }[] };
+  /** Whether the merged entry needs an agent-generated summary (CP-026). */
+  compact_summary_status: 'content_passthrough' | 'pending';
 }
 
 /** sams_get_state input (§5.1) */

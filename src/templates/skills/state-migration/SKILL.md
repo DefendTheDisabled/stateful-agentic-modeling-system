@@ -195,7 +195,7 @@ Create entries via `sams_write` with:
 - All classification fields from above
 - Provenance metadata: `migration_source`, `migration_run_id`, file path, heading hierarchy, line range
 - Content hash for idempotency
-- **`compact_summary`**: Generate a 1-2 sentence summary of the entry's content. Do NOT copy-paste the opening lines — write an actual summary that captures the key point. This summary is used when the full entry doesn't fit the injection budget.
+- **compact_summary**: Generated automatically by SAMS (content passthrough for entries ≤50 tokens, extractive placeholder for longer entries). After writing all entries in your batch, generate concise summaries for entries where the write response indicated `compact_summary_status: 'pending'`. Use `sams_update` with the `compact_summary` parameter. Write a genuine summary capturing the key point — not the opening lines.
 
 Process files in logical order: project identity / overview first, then historical phases (chronological), then current state, then working model, then supporting material.
 

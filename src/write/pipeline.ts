@@ -11,7 +11,14 @@
 
 import { Database } from 'bun:sqlite';
 import type { WriteInput, WriteOutput, EmbeddingProvider, SessionContext } from '../types.js';
-import { DEFAULT_CONFIDENCE, STORAGE_STRENGTH_CAP, CONFIDENCE_REINFORCE_RATE } from '../constants.js';
+import {
+  DEFAULT_CONFIDENCE,
+  STORAGE_STRENGTH_CAP,
+  CONFIDENCE_REINFORCE_RATE,
+  COMPACT_SUMMARY_PASSTHROUGH_TOKENS,
+  COMPACT_SUMMARY_MAX_CHARS,
+  COMPACT_SUMMARY_MIN_CHARS,
+} from '../constants.js';
 import { ValidationError } from '../errors.js';
 import { normalizeForHashing } from '../injection/anti-feedback.js';
 import { checkAUDN, type AUDNDecision } from './audn.js';
@@ -92,8 +99,10 @@ export async function processWritePipeline(
     tagsSource = autoTags.source;
   }
 
-  // ─── Step 6: Compact summary generation (§4.2 Step 6) ────────
-  const compactSummary = generateCompactSummary(input.content);
+  // ─── Step 6: Compact summary generation (§4.2 Step 6, CP-026) ─
+  const isPassthrough = estimatedTokens <= COMPACT_SUMMARY_PASSTHROUGH_TOKENS;
+  const compactSummary = isPassthrough ? input.content : generateCompactSummary(input.content);
+  const summarySource = isPassthrough ? 'content_passthrough' : 'extractive';
 
   // ─── Step 7: Compute content_hash (§4.2 Step 7) ──────────────
   const normalized = normalizeForHashing(input.content);
@@ -162,7 +171,7 @@ export async function processWritePipeline(
   // Build metadata JSON
   const metadata: Record<string, any> = {
     tags_source: tagsSource,
-    compact_summary_source: 'extractive',
+    compact_summary_source: summarySource,
   };
 
   // Merge cross-project provenance metadata if present (CP-017, Fix-2)
@@ -293,6 +302,7 @@ export async function processWritePipeline(
       entry_id: entryId,
       action: 'CREATE',
       similar_entry: null,
+      compact_summary_status: isPassthrough ? 'content_passthrough' as const : 'pending' as const,
     };
   } catch (err) {
     db.exec('ROLLBACK');
@@ -483,6 +493,23 @@ function generateAutoTags(db: Database, content: string): { tags: string[]; sour
     tags: sorted.slice(0, 3).map(([term]) => term),
     source: 'auto_frequency',
   };
+}
+
+/**
+ * Validate agent-provided compact_summary (CP-026).
+ * Returns cleaned string or null (triggers keep-existing or extractive fallback).
+ * Exported for use by write/tools.ts update path.
+ */
+export function validateCompactSummary(summary: string | undefined, contentLength: number): string | null {
+  if (!summary || summary.trim().length < COMPACT_SUMMARY_MIN_CHARS) return null;
+  const trimmed = summary.trim();
+  // Summary must be shorter than content — otherwise it's not summarizing
+  if (trimmed.length >= contentLength) return null;
+  if (trimmed.length <= COMPACT_SUMMARY_MAX_CHARS) return trimmed;
+  // Truncate at last word boundary before max chars
+  const truncated = trimmed.slice(0, COMPACT_SUMMARY_MAX_CHARS);
+  const lastSpace = truncated.lastIndexOf(' ');
+  return (lastSpace > 400 ? truncated.slice(0, lastSpace) : truncated) + '...';
 }
 
 /**

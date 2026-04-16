@@ -637,13 +637,19 @@ export function applyVecSchema(db: Database): void {
 /**
  * Reset all vec0 virtual tables by DROP + recreate.
  *
- * IMPORTANT: `DELETE FROM vec_virtual_table` does NOT properly clean sqlite-vec's
- * internal backing tables (_chunks, _vector_chunks00). Orphaned chunk metadata
- * corrupts future inserts with "Error opening vector blob" errors. The ONLY safe
- * way to fully reset vec0 state is DROP TABLE + CREATE TABLE.
+ * Repair/migration utility: complete vec0 index rebuild via DROP + CREATE.
  *
- * After calling this, all embedding_status columns should be reset to 'pending'
- * so the backfill pipeline re-processes everything.
+ * Use cases:
+ * - Embedding model change (new model produces different vectors)
+ * - Hardware migration (FTS5-only → GPU with vec0 support)
+ * - Index corruption recovery
+ * - Manual operator-initiated full reindex
+ *
+ * After calling this, all embedding_status columns are reset to 'pending'
+ * so the startup backfill pipeline re-processes everything on next launch.
+ *
+ * Note: Normal DELETE FROM vec0 tables works correctly since sqlite-vec 0.1.9.
+ * This utility is for complete rebuild scenarios, not routine cleanup.
  *
  * Requires sqlite-vec extension loaded on the connection.
  */

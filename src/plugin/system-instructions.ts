@@ -24,6 +24,7 @@ import {
 } from '../prompts/loader.js';
 import type { SessionManager } from './session.js';
 import { samsDebug } from '../core/debug.js';
+import { COMPACT_SUMMARY_PASSTHROUGH_TOKENS } from '../constants.js';
 
 // ─── Types ───────────────────────────────────────────────────
 
@@ -383,7 +384,41 @@ export class SystemInstructionHandler {
    * sessionIsSubagent: derived from session.parentID !== undefined when available.
    */
   getInstructions(agentName: string, sessionIsSubagent?: boolean): string | null {
-    return buildInstructions(agentName, this.config, this.excludedAgents, sessionIsSubagent, this.migrationStatus);
+    const base = buildInstructions(agentName, this.config, this.excludedAgents, sessionIsSubagent, this.migrationStatus);
+    if (base === null) return null; // excluded
+
+    // Pending summary notification — state-manager only
+    if (isStateManager(agentName)) {
+      try {
+        const pending = this.db.query<{ entry_id: string; estimated_tokens: number; title: string | null }, []>(`
+          SELECT entry_id, estimated_tokens, title
+          FROM state_entries
+          WHERE json_extract(metadata, '$.compact_summary_source') = 'extractive'
+            AND estimated_tokens > ${COMPACT_SUMMARY_PASSTHROUGH_TOKENS}
+            AND invalid_at IS NULL
+          ORDER BY estimated_tokens DESC
+          LIMIT 50
+        `).all();
+
+        if (pending.length > 0) {
+          const rows = pending
+            .map(r => `| ${r.entry_id} | ${r.estimated_tokens} | ${r.title ?? '(untitled)'} |`)
+            .join('\n');
+          return base + '\n\n' +
+            `## Pending compact_summary Generation\n\n` +
+            `The following entries need concise summaries. Read each via \`sams_get_state\`, ` +
+            `generate a summary capturing the key point, and write via \`sams_update\` with the \`compact_summary\` parameter.\n\n` +
+            `| entry_id | tokens | title |\n|----------|--------|-------|\n${rows}\n\n` +
+            `If you don't complete all entries, the remaining will be presented to the next state-manager session.`;
+        }
+      } catch (err) {
+        samsDebug.warn('system-instructions', 'Pending summary query failed (non-fatal)', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    return base;
   }
 
   /** Check if an agent is excluded from all SAMS functionality */

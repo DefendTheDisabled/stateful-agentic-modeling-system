@@ -142,6 +142,8 @@ describe('formatInjection', () => {
           estimated_tokens: 350,
           staleness_days: 2,
           relevance_score: 0.42,
+          compact_summary: null,
+          compact_summary_source: null,
         },
       ],
     });
