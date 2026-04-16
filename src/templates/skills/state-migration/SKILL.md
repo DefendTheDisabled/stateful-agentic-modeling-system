@@ -229,16 +229,37 @@ Report any ambiguities or low-confidence assignments. Ask whether the classifica
 
 ## Verification Gate
 
-Migration status advances to `'verified'` ONLY after ALL six checks pass. Run these after completing all writes.
+Migration status advances to `'adopted'` ONLY after ALL ten checks pass. Run these after completing all writes.
+
+### Structural Integrity (input validation)
 
 | # | Check | Requirement |
 |---|---|---|
-| 1 | **Coverage** | All input files processed, no unresolved read failures |
+| 1 | **Coverage** | All input files processed, no unresolved read failures. |
 | 2 | **Count sanity — HARD FAIL** | Compare actual entry count against preflight heading count. If actual entries < (heading count × 0.8), the migration has **FAILED**. Do NOT report completion. Do NOT advance `migration_status`. Instead: state the discrepancy ("Expected ~N entries, produced M"), list heading sections not individually represented, ask user whether to redo or accept partial results. |
-| 3 | **Spot checks** | Select N entries (minimum 5) at random. Verify each against source — content matches, provenance is accurate, type is reasonable. |
-| 4 | **Temporal check** | Entries from dated sections have `valid_at` populated OR explicit `temporal_uncertainty` note. No orphan dates. |
-| 5 | **Search check** | `sams_search` returns results for 3-5 known terms, decisions, or concepts from the source files. Confirms entries are indexed and searchable. |
-| 6 | **Report** | Produce a migration report: counts by type and injection_priority, list of warnings, entries flagged for review, any failed checks. Present to the user. |
+| 3 | **Segment continuity** | For batch migrations: verify segment indexes are contiguous (0 through N-1, no gaps) and line ranges cover the full source file from first line to last. Any gap in indexes or line ranges means silently dropped content — the "COMPLETE transfer" invariant (§1) is violated. Identify and explain any line-range gaps (e.g., empty H2 headers filtered by the segmenter are expected; content-bearing gaps are failures). |
+
+### Output Quality (entry validation)
+
+| # | Check | Requirement |
+|---|---|---|
+| 4 | **Spot checks** | Select N entries (minimum 5) at random. Verify each against source — content matches verbatim, provenance is accurate, type is reasonable. For each entry, quote a distinctive phrase from both the source file and the entry content to confirm exact match. |
+| 5 | **Temporal check** | Entries from dated sections have `valid_at` populated OR explicit `temporal_uncertainty` note. No orphan dates. Report the ratio of entries with `valid_at` vs without. |
+| 6 | **Embedding status** | Query `embedding_status` across all migrated entries. All entries should have `embedding_status = 'complete'`. Entries without embeddings are searchable by FTS5 keywords but invisible to semantic (vec0) queries — silently degrading hybrid search quality. If entries are 'pending' or 'failed', report count and investigate (model unavailable? circuit breaker? write pipeline issue?). |
+
+### Operational Verification (classification + search)
+
+| # | Check | Requirement |
+|---|---|---|
+| 7 | **ALWAYS_LOADED audit** | Query all entries with `injection_priority = 'ALWAYS_LOADED'`. Verify these are the structurally correct entries — project identity, core constraints, current working model, active context. Misclassification here is high-impact: a working model entry marked SEARCH_AVAILABLE won't be injected on session start; a routine history entry marked ALWAYS_LOADED wastes injection budget every session. Random spot-checks have < 3% chance of catching a single misclassification among 100+ entries — this deterministic check is necessary. |
+| 8 | **Section distribution** | Query entry counts grouped by `section`. Verify proportions match the source file structure. A file with 80 decision headings should produce ~80 decision entries, not 40 (compression) or 120 (fragmentation). Flag any section where entry count diverges > 20% from heading count. |
+| 9 | **Search check** | `sams_search` returns results for 3-5 known terms, decisions, or concepts from the source files. Include at least one semantic query (natural language description with zero keyword overlap to test vec0) and one keyword query (exact term from a heading). Confirms entries are indexed and searchable across both modalities. |
+
+### Report
+
+| # | Check | Requirement |
+|---|---|---|
+| 10 | **Migration report** | Produce a migration report covering: total entries by type and injection_priority, ALWAYS_LOADED entry list, embedding status summary, temporal coverage ratio, section distribution table, list of warnings, entries flagged for review, any failed checks. Present to the user. |
 
 If any check fails, diagnose and fix before advancing. Re-run the failing check after fixes.
 
