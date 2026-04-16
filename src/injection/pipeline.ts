@@ -719,9 +719,12 @@ function buildAvailableStateIndex(
       relevance_score: candidate.relevance_score,
     };
 
-    // Stage 1: Try with compact_summary (passthrough or agent-generated)
-    if (candidate.compact_summary) {
-      const summaryTokens = Math.ceil(candidate.compact_summary.length / 4) + 30;
+    // Stage 1: Try with compact_summary (passthrough or agent-generated only — NOT extractive placeholders)
+    // Extractive summaries render as title-only (Tier 3), so budgeting them at summary cost wastes index space
+    const hasQualitySummary = candidate.compact_summary &&
+      (candidate.compact_summary_source === 'content_passthrough' || candidate.compact_summary_source === 'agent_generated');
+    if (hasQualitySummary) {
+      const summaryTokens = Math.ceil(candidate.compact_summary!.length / 4) + 30;
       if (tokensUsed + summaryTokens <= tokenBudget) {
         index.push({
           ...entryBase,

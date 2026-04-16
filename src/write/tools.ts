@@ -259,8 +259,9 @@ export async function updateEntry(
     }
   }
 
-  if (fieldsChanged.length === 0) {
+  if (fieldsChanged.length === 0 && input.compact_summary === undefined) {
     // Nothing to change — return current state
+    // Note: compact_summary-only updates (CP-026 Phase 2) bypass this guard
     return {
       entry_id: input.entry_id,
       version: entry.version,
