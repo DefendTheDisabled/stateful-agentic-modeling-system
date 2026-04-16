@@ -336,6 +336,17 @@ export async function updateEntry(
   }
   // Case 5: Neither content nor compact_summary changes → no summary action
 
+  // Second no-op guard: if compact_summary was provided but invalid (and no other changes), return early
+  // This prevents version bumps on invalid compact_summary-only updates (CP-026 edge case)
+  if (fieldsChanged.length === 0) {
+    return {
+      entry_id: input.entry_id,
+      version: entry.version,
+      fields_changed: [],
+      history_id: 0,
+    };
+  }
+
     // Always increment version and set modified_at explicitly
     // (explicit modified_at prevents the auto-update trigger from firing recursively
     // with FTS5 content-sync triggers — see state_entries_update_modified trigger)
@@ -403,10 +414,14 @@ export async function updateEntry(
     let nextSeq = (seqRow?.max_seq ?? 0) + 1;
 
     // INSERT state_history records for each changed field
+    // For compact_summary: log the validated/stored value, not raw input (CP-026 edge case — truncation)
     let historyId = 0;
     for (const field of fieldsChanged) {
       const oldVal = (entry as any)[field];
-      const newVal = (input as any)[field];
+      // Use the actual stored value for compact_summary (may differ from input due to validation/truncation)
+      const newVal = field === 'compact_summary'
+        ? params[setClauses.findIndex(c => c.startsWith('compact_summary ='))]
+        : (input as any)[field];
       const result = db.query<{ id: number }, any[]>(
         `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, old_value, new_value, change_reason, actor_type, actor_id, session_id)
          VALUES (?, 'WRITE', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
