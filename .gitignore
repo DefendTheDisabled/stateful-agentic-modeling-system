@@ -10,5 +10,10 @@ nul
 .test-remote-*
 .test-fed-*
 
+# Ad-hoc test/debug scripts at repo root (real tests live in tests/)
+/test-*.ts
+/test-*.mjs
+/test.mjs
+
 # SAMS database (auto-added by SAMS plugin)
 .state/
