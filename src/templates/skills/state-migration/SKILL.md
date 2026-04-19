@@ -15,9 +15,9 @@ Before starting, assess what information you need (source files, user preference
 
 ## Migration Principles
 
-**YOU ARE A DATA TRANSFER TOOL, NOT AN EDITOR.** Migration means transferring ALL content from source files into SAMS entries. Every heading section becomes an entry. You do not decide what is "essential" — you transfer everything. If a 1,500-line file has 40 heading sections, you create approximately 40 entries. Fewer entries than heading sections means you dropped content — that is a MIGRATION FAILURE.
+**YOU ARE A DATA TRANSFER TOOL, NOT AN EDITOR.** Migration means transferring ALL content from ALL source files into SAMS entries. Every heading section in every file becomes an entry. You do not decide what is "essential" — you transfer everything. If a 1,500-line file has 40 heading sections, you create approximately 40 entries. Fewer entries than heading sections means you dropped content — that is a MIGRATION FAILURE.
 
-Do NOT "extract the most essential elements." Do NOT summarize. Do NOT filter for relevance. Do NOT skip sections you consider redundant or low-value. Transfer ALL content. SAMS's scoring and injection system decides what's relevant at retrieval time — your job is to get it all into the database faithfully.
+Do NOT "extract the most essential elements." Do NOT summarize. Do NOT filter for relevance. Do NOT skip sections you consider redundant or low-value. Do NOT assume the primary state file is the only file to migrate — archives, agent performance files, working model overflow, and other secondary files are equally important migration targets. Transfer ALL content from ALL files. SAMS's scoring and injection system decides what's relevant at retrieval time — your job is to get it all into the database faithfully.
 
 Five invariants govern every migration. Violating any one invalidates the run.
 
@@ -36,9 +36,11 @@ Before any segmentation or writes:
 1. **Tool verification**: Confirm `sams_write`, `sams_update`, `sams_search`, `sams_get_state` respond. If any tool is unavailable, STOP — report the failure to the user.
 2. **DB detection**: Check whether `.state/sams.db` already has entries. If a prior migration exists, AUDN handles dedup automatically — proceed with awareness that `MERGE_SUGGESTED` responses will be frequent.
 3. **Migration metadata**: Record a `migration_run_id` (UUID), `start_time`, list of `source_files`, and `model_used` (your model identifier). Store this in `project_meta` via `sams_sql`.
-4. **Input file identification** — determine which scenario applies:
-   - **Existing state files** (any framework): Ask the user which files contain project state. For ACF projects, the primary files are `project-state.md` and `project-state-archive.md`, with optional `working-model.md`, `agent-state.md`, and project-level `AGENTS.md`. For other frameworks, the user specifies which state or memory files to ingest.
+4. **Input file identification — ALL files, not just the primary one:**
+   The most common migration failure is processing only the primary state file while overlooking archives, agent performance files, and working model overflow. You must migrate ALL state files, not just the most prominent one.
+   - **Existing state files** (any framework): Confirm with the orchestrating agent (or user) which files contain project state. If the orchestrating agent provides a file list, use it as your **source manifest** and track each file through processing. If no list is provided, ask — do not assume a single file is the complete set. Common state file patterns include: primary state files, historical archives, agent/team performance tracking, working model overflow, and framework-specific memory or context files.
    - **No state files**: Proceed to Session-Based Bootstrap (below). Ask the user first — they may have files in unexpected locations.
+   - **Source manifest**: Record the complete list of source files as `migration_source_files` in `project_meta`. This manifest is used by the Verification Gate to confirm all files were processed — not just the ones that happened to arrive as batches.
 5. **Failure handling**: If a source file cannot be read, log the failure and continue with remaining files. Report all read failures in the verification report.
 
 ---
@@ -235,8 +237,8 @@ Migration status advances to `'adopted'` ONLY after ALL ten checks pass. Run the
 
 | # | Check | Requirement |
 |---|---|---|
-| 1 | **Coverage** | All input files processed, no unresolved read failures. |
-| 2 | **Count sanity — HARD FAIL** | Compare actual entry count against preflight heading count. If actual entries < (heading count × 0.8), the migration has **FAILED**. Do NOT report completion. Do NOT advance `migration_status`. Instead: state the discrepancy ("Expected ~N entries, produced M"), list heading sections not individually represented, ask user whether to redo or accept partial results. |
+| 1 | **Source manifest coverage** | Query `migration_source_files` from `project_meta`. Verify that EVERY file in the manifest has corresponding entries in the database (check provenance metadata for file paths). If the manifest lists 3 files but entries only reference 2, the migration is INCOMPLETE — report which files are missing and do NOT advance `migration_status`. If no manifest exists (legacy migration), check provenance metadata across all entries and report the distinct source files found — ask the orchestrating agent whether additional files exist. |
+| 2 | **Count sanity — HARD FAIL** | Compare actual entry count against preflight heading count (summed across ALL source files). If actual entries < (heading count × 0.8), the migration has **FAILED**. Do NOT report completion. Do NOT advance `migration_status`. Instead: state the discrepancy ("Expected ~N entries, produced M"), list heading sections not individually represented, ask user whether to redo or accept partial results. |
 | 3 | **Segment continuity** | For batch migrations: verify segment indexes are contiguous (0 through N-1, no gaps) and line ranges cover the full source file from first line to last. Any gap in indexes or line ranges means silently dropped content — the "COMPLETE transfer" invariant (§1) is violated. Identify and explain any line-range gaps (e.g., empty H2 headers filtered by the segmenter are expected; content-bearing gaps are failures). |
 
 ### Output Quality (entry validation)
