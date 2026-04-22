@@ -252,7 +252,9 @@ function validateSql(
   target: 'project' | 'federation' = 'project',
 ): void {
   // Multi-statement prevention: reject semicolons
-  if (sql.includes(';')) {
+  // CP-032.05: Strip single-quoted string literals before checking for semicolons
+  const sqlWithoutStrings = sql.replace(/'[^']*'/g, '');
+  if (sqlWithoutStrings.includes(';')) {
     throw new SqlSecurityError(
       'Multi-statement queries are not allowed. Submit one statement at a time.',
       'multi_statement'

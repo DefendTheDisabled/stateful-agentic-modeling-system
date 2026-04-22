@@ -31,6 +31,7 @@ import {
   TIER_1_BUDGET_RATIO,
   TIER_1_BUDGET_CAP,
   INDEX_TOKEN_BUDGET,
+  STORAGE_STRENGTH_CAP,
 } from '../constants.js';
 import { buildInjectionCTE } from '../scoring/cte.js';
 import { computeContentGate } from '../scoring/relevance.js';
@@ -769,6 +770,7 @@ function logInjections(
     'SELECT id FROM state_entries WHERE entry_id = ?'
   );
 
+  const injectedRowIds: number[] = [];
   for (const entry of [...tier1, ...tier2]) {
     const rowIdResult = getRowId.get(entry.entry_id);
     if (rowIdResult) {
@@ -777,7 +779,20 @@ function logInjections(
       // FIX-V3: Use entry's injection_type instead of hardcoded 'initial'
       const injectionType = entry.injection_type ?? 'initial';
       stmt.run(sessionId, rowIdResult.id, injectionType, contentHash);
+      injectedRowIds.push(rowIdResult.id);
     }
+  }
+
+  // CP-030.01: Testing Effect for Mode 1 injection — update accessibility metrics
+  if (injectedRowIds.length > 0) {
+    const placeholders = injectedRowIds.map(() => '?').join(',');
+    db.query<null, number[]>(
+      `UPDATE state_entries
+       SET access_count = access_count + 1,
+           last_accessed_at = datetime('now'),
+           storage_strength = MIN(storage_strength + 0.1, ${STORAGE_STRENGTH_CAP})
+       WHERE id IN (${placeholders})`
+    ).run(...injectedRowIds);
   }
 }
 

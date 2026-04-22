@@ -130,7 +130,7 @@ interface EntryRow {
  * 4. importance_score ranking from scoring CTE (3× overfetch)
  * 5. RRF fusion: score = Σ 1/(K + rank)
  * 6. Post-RRF: type boost, negative feedback dampening
- * 7. Gatekeeper: exclude when semantic_sim < 0.25 AND keyword_match = 0 AND trigger_match = 0 AND foundational = 0
+ * 7. Gatekeeper: exclude when semantic_sim < 0.25 AND keyword_match = 0 AND trigger_match = 0 (CP-030.04: foundational bypass removed)
  * 8. final_score = boosted_score × effective_confidence × status_multiplier
  * 9. Return top N with scoring breakdown
  */
@@ -141,7 +141,15 @@ export async function hybridSearch(
   sessionContext?: { session_index: number; current_phase: string | null; project_id: string },
   vecAvailable?: boolean,
 ): Promise<SearchOutput> {
-  const maxResults = input.max_results ?? 10;
+  // CP-030.05: Read sams_search_max_results from project_meta config when not specified
+  let maxResults = input.max_results ?? null;
+  if (maxResults === null) {
+    const configRow = db.query<{ value: string }, [string]>(
+      'SELECT value FROM project_meta WHERE key = ?'
+    ).get('sams_search_max_results');
+    maxResults = configRow ? parseInt(configRow.value, 10) : 10;
+    if (isNaN(maxResults) || maxResults < 1) maxResults = 10;
+  }
   const projectId = sessionContext?.project_id ?? 'local';
   const searchStartMs = Date.now();
 
@@ -328,9 +336,10 @@ export async function hybridSearch(
     // trigger_match: check if query terms appear in triggers (FIX-H3)
     const triggerMatch = hasTriggerMatch(c.triggers, query) ? 1 : 0;
 
-    // Gatekeeper: exclude if semantic_sim < 0.25 AND keyword_match = 0 AND trigger_match = 0 AND foundational = 0
+    // Gatekeeper: exclude if semantic_sim < 0.25 AND keyword_match = 0 AND trigger_match = 0
+    // CP-030.04: Foundational entries must pass the same relevance gatekeeper in search path
     if ((c.cosine_sim === null || c.cosine_sim < RELEVANCE_GATEKEEPER_THRESHOLD) &&
-        keywordMatch === 0 && triggerMatch === 0 && c.foundational === 0) {
+        keywordMatch === 0 && triggerMatch === 0) {
       return false;
     }
     return true;

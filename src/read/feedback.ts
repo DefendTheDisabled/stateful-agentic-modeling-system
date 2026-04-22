@@ -150,6 +150,17 @@ export function rateRetrieval(
       // ELSE: same session as last useful access — update access_utility_sum but NOT spacing
     }
 
+    // CP-030.06: Calendar-day spacing update (avg_useful_spacing_days)
+    if (entry.last_useful_accessed_at !== null) {
+      const calendarDayGap = (Date.now() - new Date(entry.last_useful_accessed_at).getTime()) / 86_400_000;
+      const n = Math.max(1, Math.round(accessUtilitySumBefore));
+      const newSpacing = entry.avg_useful_spacing_days !== null
+        ? ((n - 1) * entry.avg_useful_spacing_days + calendarDayGap) / n
+        : calendarDayGap;
+      updateParts.push('avg_useful_spacing_days = ?');
+      updateParams.push(newSpacing);
+    }
+
     db.query<null, (string | number | null)[]>(
       `UPDATE state_entries SET ${updateParts.join(', ')} WHERE id = ?`
     ).run(...updateParams, entry.id);

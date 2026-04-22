@@ -27,6 +27,7 @@ import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/
 import { hybridSearch } from '../read/search.js';
 import { getState, executeSamsSQL } from '../read/tools.js';
 import { rateRetrieval } from '../read/feedback.js';
+import { logMode3Retrievals } from './tools.js';
 import { getContext } from '../injection/pipeline.js';
 import { executeFileSearchAsync } from '../files/search.js';
 
@@ -65,7 +66,32 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     {
       name: 'sams_write',
       description: 'Write a new state entry to SAMS storage',
-      inputSchema: { type: 'object', properties: { type: { type: 'string' }, content: { type: 'string' } }, required: ['type', 'content'] },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          type: { type: 'string', enum: ['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'context_consolidated', 'todo', 'observation', 'guide'], description: 'Entry type.' },
+          content: { type: 'string', description: 'Entry content.' },
+          title: { type: 'string', description: 'Entry title.' },
+          section: { type: 'string', description: 'Section path.' },
+          tags: { type: 'array', items: { type: 'string' }, description: 'Tags array.' },
+          triggers: { type: 'array', items: { type: 'string' }, description: 'Trigger phrases.' },
+          confidence: { type: 'number', description: 'Confidence (0-1).' },
+          confidence_source: { type: 'string', enum: ['explicit', 'inferred', 'derived', 'bayesian'], description: 'Confidence source.' },
+          injection_priority: { type: 'string', enum: ['ALWAYS_LOADED', 'SEARCH_AVAILABLE', 'ARCHIVE'], description: 'Injection priority tier.' },
+          subject_type: { type: 'string', enum: ['agent', 'tool', 'subsystem', 'concept', 'external_system'], description: 'Subject type.' },
+          subject_id: { type: 'string', description: 'Subject identifier.' },
+          epistemic_status: { type: 'string', enum: ['asserted', 'hypothesis', 'verified', 'disputed', 'eliminated', 'superseded'], description: 'Epistemic status.' },
+          valid_at: { type: 'string', description: 'Valid-at timestamp.' },
+          preserve_until: { type: 'string', description: 'Preserve-until timestamp.' },
+          foundational: { type: 'boolean', description: 'Foundational flag.' },
+          skip_audn: { type: 'boolean', description: 'Skip AUDN dedup check.' },
+          on_behalf_of_session_id: { type: 'string', description: 'Delegation: original session ID.' },
+          on_behalf_of_actor_type: { type: 'string', description: 'Delegation: original actor type.' },
+          on_behalf_of_actor_id: { type: 'string', description: 'Delegation: original actor ID.' },
+          target_project: { type: 'string', description: 'Cross-project target.' },
+        },
+        required: ['type', 'content'],
+      },
       handler: async (params) => {
         return await writeEntry(db, params as unknown as WriteInput, embeddingProvider, sessionContext, federationDb, projectId);
       },
@@ -73,7 +99,33 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     {
       name: 'sams_update',
       description: 'Update an existing state entry (optimistic locking via version)',
-      inputSchema: { type: 'object', properties: { entry_id: { type: 'string' }, version: { type: 'number' }, compact_summary: { type: 'string' } }, required: ['entry_id', 'version'] },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          entry_id: { type: 'string', description: 'Entry ID to update.' },
+          version: { type: 'number', description: 'Current version for optimistic lock.' },
+          content: { type: 'string', description: 'New content.' },
+          title: { type: 'string', description: 'New title.' },
+          section: { type: 'string', description: 'New section.' },
+          tags: { type: 'array', items: { type: 'string' }, description: 'New tags.' },
+          triggers: { type: 'array', items: { type: 'string' }, description: 'New triggers.' },
+          subject_type: { type: 'string', enum: ['agent', 'tool', 'subsystem', 'concept', 'external_system'], description: 'Subject type.' },
+          subject_id: { type: 'string', description: 'Subject ID.' },
+          epistemic_status: { type: 'string', enum: ['asserted', 'hypothesis', 'verified', 'disputed', 'eliminated', 'superseded'], description: 'Epistemic status.' },
+          confidence: { type: 'number', description: 'Confidence (0-1).' },
+          confidence_source: { type: 'string', enum: ['explicit', 'inferred', 'derived', 'bayesian'], description: 'Confidence source.' },
+          foundational: { type: 'boolean', description: 'Foundational flag.' },
+          injection_priority: { type: 'string', enum: ['ALWAYS_LOADED', 'SEARCH_AVAILABLE', 'ARCHIVE'], description: 'Injection priority.' },
+          preserve_until: { type: 'string', description: 'Preserve-until timestamp.' },
+          reason: { type: 'string', description: 'Update reason.' },
+          on_behalf_of_session_id: { type: 'string', description: 'Delegation: original session ID.' },
+          on_behalf_of_actor_type: { type: 'string', description: 'Delegation: original actor type.' },
+          on_behalf_of_actor_id: { type: 'string', description: 'Delegation: original actor ID.' },
+          target_project: { type: 'string', description: 'Cross-project target.' },
+          compact_summary: { type: 'string', description: 'Agent-generated concise summary (max 600 chars).' },
+        },
+        required: ['entry_id', 'version'],
+      },
       handler: async (params) => {
         return await updateEntry(db, params as unknown as UpdateInput, embeddingProvider, sessionContext, federationDb);
       },
@@ -81,7 +133,26 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     {
       name: 'sams_supersede',
       description: 'Supersede an existing entry with new content',
-      inputSchema: { type: 'object', properties: { entry_id: { type: 'string' }, new_content: { type: 'string' }, reason: { type: 'string' } }, required: ['entry_id', 'new_content', 'reason'] },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          entry_id: { type: 'string', description: 'Entry ID to supersede.' },
+          new_content: { type: 'string', description: 'Replacement content.' },
+          reason: { type: 'string', description: 'Supersession reason.' },
+          section: { type: 'string', description: 'New section.' },
+          title: { type: 'string', description: 'New title.' },
+          subject_type: { type: 'string', enum: ['agent', 'tool', 'subsystem', 'concept', 'external_system'], description: 'Subject type.' },
+          subject_id: { type: 'string', description: 'Subject ID.' },
+          epistemic_status: { type: 'string', enum: ['asserted', 'hypothesis', 'verified', 'disputed', 'eliminated', 'superseded'], description: 'Epistemic status.' },
+          confidence: { type: 'number', description: 'Confidence (0-1).' },
+          confidence_source: { type: 'string', enum: ['explicit', 'inferred', 'derived', 'bayesian'], description: 'Confidence source.' },
+          on_behalf_of_session_id: { type: 'string', description: 'Delegation: original session ID.' },
+          on_behalf_of_actor_type: { type: 'string', description: 'Delegation: original actor type.' },
+          on_behalf_of_actor_id: { type: 'string', description: 'Delegation: original actor ID.' },
+          target_project: { type: 'string', description: 'Cross-project target.' },
+        },
+        required: ['entry_id', 'new_content', 'reason'],
+      },
       handler: async (params) => {
         return await supersedeEntry(db, params as unknown as SupersedeInput, embeddingProvider, sessionContext, federationDb, projectId);
       },
@@ -89,7 +160,23 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     {
       name: 'sams_merge',
       description: 'Merge multiple entries into a single synthesized entry',
-      inputSchema: { type: 'object', properties: { content: { type: 'string' }, source_entry_ids: { type: 'array' } }, required: ['content', 'source_entry_ids'] },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          content: { type: 'string', description: 'Merged content.' },
+          source_entry_ids: { type: 'array', items: { type: 'string' }, minItems: 2, description: 'Entry IDs to merge (minimum 2).' },
+          title: { type: 'string', description: 'Merged entry title.' },
+          type: { type: 'string', enum: ['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'context_consolidated', 'todo', 'observation', 'guide'], description: 'Entry type for merged entry.' },
+          section: { type: 'string', description: 'Section path.' },
+          subject_type: { type: 'string', enum: ['agent', 'tool', 'subsystem', 'concept', 'external_system'], description: 'Subject type.' },
+          subject_id: { type: 'string', description: 'Subject ID.' },
+          epistemic_status: { type: 'string', enum: ['asserted', 'hypothesis', 'verified', 'disputed', 'eliminated', 'superseded'], description: 'Epistemic status.' },
+          on_behalf_of_session_id: { type: 'string', description: 'Delegation: original session ID.' },
+          on_behalf_of_actor_type: { type: 'string', description: 'Delegation: original actor type.' },
+          on_behalf_of_actor_id: { type: 'string', description: 'Delegation: original actor ID.' },
+        },
+        required: ['content', 'source_entry_ids'],
+      },
       handler: async (params) => {
         return await mergeEntries(db, params as unknown as MergeInput, embeddingProvider, sessionContext);
       },
@@ -112,7 +199,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           cross_project: { type: 'boolean', default: false, description: 'Search across all federated projects.' },
           project_group: { type: 'string', description: 'Search within a specific project group.' },
           include_scoring: { type: 'boolean', default: false, description: 'Include per-component scoring breakdown in results.' },
-          actor_type: { type: 'string', description: "Filter by author type (e.g., 'agent', 'system', 'user')." },
+          actor_type: { type: 'string', enum: ['agent', 'user', 'icm', 'system'], description: "Filter by author type (e.g., 'agent', 'system', 'user')." },
           actor_id: { type: 'string', description: "Filter by author identity (e.g., 'Principal-Opus', 'state-manager')." },
           confidence_min: { type: 'number', description: 'Minimum confidence threshold (0.0-1.0). Only entries at or above this confidence returned.' },
           tags: { type: 'array', items: { type: 'string' }, description: 'Filter by tags. Returns entries where tags JSON array contains ALL specified tags.' },
@@ -133,15 +220,34 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           current_phase: phaseRow?.value ?? null,
           project_id: projectRow?.value ?? sessionContext?.project_path ?? 'local',
         };
-        return await hybridSearch(db, params as unknown as SearchInput, embeddingProvider, searchContext, vecAvailable);
+        const result = await hybridSearch(db, params as unknown as SearchInput, embeddingProvider, searchContext, vecAvailable);
+        // CP-030.03: Testing Effect for MCP bridge — log Mode 3 retrievals
+        if (result.results && sessionContext?.session_id) {
+          logMode3Retrievals(db, result.results, sessionContext.session_id);
+        }
+        return result;
       },
     },
     {
       name: 'sams_get_state',
       description: 'Get full details for specific state entries by ID',
-      inputSchema: { type: 'object', properties: { entry_ids: { type: 'array' } }, required: ['entry_ids'] },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          entry_ids: { type: 'array', items: { type: 'string' }, description: 'Entry IDs to retrieve.' },
+          include_history: { type: 'boolean', description: 'Include version history.' },
+          include_lineage: { type: 'boolean', description: 'Include merge lineage.' },
+          include_related: { type: 'boolean', description: 'Include related entries.' },
+        },
+        required: ['entry_ids'],
+      },
       handler: async (params) => {
-        return getState(db, params as unknown as GetStateInput);
+        const result = getState(db, params as unknown as GetStateInput);
+        // CP-030.03: Testing Effect for MCP bridge — log Mode 3 retrievals
+        if (result.entries && sessionContext?.session_id) {
+          logMode3Retrievals(db, result.entries, sessionContext.session_id);
+        }
+        return result;
       },
     },
     {
@@ -175,7 +281,19 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     {
       name: 'sams_rate_retrieval',
       description: 'Rate the usefulness of a retrieved state entry (state-manager only)',
-      inputSchema: { type: 'object', properties: { entry_id: { type: 'string' }, useful_score: { type: 'number' }, retrieval_mode: { type: 'string' } }, required: ['entry_id', 'useful_score', 'retrieval_mode'] },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          entry_id: { type: 'string', description: 'Entry ID to rate.' },
+          useful_score: { type: 'number', description: 'Usefulness score (0.0-1.0).' },
+          retrieval_mode: { type: 'string', enum: ['context', 'activation', 'search', 'direct_get'], description: 'How the entry was retrieved.' },
+          reason: { type: 'string', description: 'Rating reason.' },
+          on_behalf_of_session_id: { type: 'string', description: 'Delegation: original session ID.' },
+          on_behalf_of_actor_type: { type: 'string', description: 'Delegation: original actor type.' },
+          on_behalf_of_actor_id: { type: 'string', description: 'Delegation: original actor ID.' },
+        },
+        required: ['entry_id', 'useful_score', 'retrieval_mode'],
+      },
       handler: async (params) => {
         return rateRetrieval(db, params as unknown as RateRetrievalInput, sessionContext);
       },
@@ -189,6 +307,8 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           query: { type: 'string', description: 'Search query (natural language or keywords).' },
           file_category: { type: 'string', enum: ['project_file', 'config', 'todo_registry', 'roadmap', 'sams_export'], description: 'Filter by file category.' },
           file_path_pattern: { type: 'string', description: 'Glob pattern to filter by file path.' },
+          section_heading: { type: 'string', description: 'Filter by section heading (substring match).' },
+          cross_project: { type: 'boolean', description: 'Search across federated projects.' },
           max_results: { type: 'integer', default: 8, description: 'Maximum results to return.' },
         },
         required: ['query'],
