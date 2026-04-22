@@ -222,13 +222,14 @@ export class MessageHandler {
       // 1. Check/run maintenance BEFORE injection (§3.16 step 1c)
       if (shouldRunMaintenance(context.session_index)) {
         try {
-          await runProgrammaticMaintenance(
+           await runProgrammaticMaintenance(
             this.deps.db,
             context.session_index,
             {
               embeddingProvider: this.deps.embeddingProvider,
               sessionDb: this.deps.sessionDb,
               vecAvailable: this.deps.vecAvailable,
+              federationDb: this.deps.federationDb,
             },
           );
         } catch (err) {

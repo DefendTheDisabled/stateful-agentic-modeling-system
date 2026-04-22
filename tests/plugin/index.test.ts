@@ -1,7 +1,7 @@
 /**
  * Module 8 — Plugin Lifecycle Tests
  *
- * Tests for plugin initialization, DTD_ROOT discovery, shutdown, and hook registration.
+ * Tests for plugin initialization, workspace root discovery, shutdown, and hook registration.
  */
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import {
   initializePlugin,
   shutdownPlugin,
-  discoverDTDRoot,
+  discoverWorkspaceRoot,
   registerPlugin,
   getPluginState,
 } from '../../src/plugin/index.js';
@@ -34,28 +34,55 @@ function removeTempDir(dir: string): void {
   }
 }
 
-// ─── DTD_ROOT Discovery Tests ───────────────────────────────
+// ─── Workspace Root Discovery Tests ─────────────────────────
 
-describe('discoverDTDRoot', () => {
+describe('discoverWorkspaceRoot', () => {
   let tempDir: string;
 
   afterEach(() => {
     if (tempDir) removeTempDir(tempDir);
-    // Clear env var
+    // Clear env vars
+    delete process.env.SAMS_WORKSPACE_ROOT;
     delete process.env.SAMS_DTD_ROOT;
   });
 
-  test('discovers DTD_ROOT from SAMS_DTD_ROOT env var (highest priority)', () => {
-    tempDir = createTempDir('env');
-    process.env.SAMS_DTD_ROOT = tempDir;
+  test('returns config federation_root when provided (highest priority)', () => {
+    tempDir = createTempDir('config-fed');
 
-    const result = discoverDTDRoot('/some/other/path');
+    const result = discoverWorkspaceRoot(tempDir, '/some/other/path');
     expect(result).toBeTruthy();
-    // Should find the env var path
-    expect(result).toContain('sams-test-env');
+    expect(result).toContain('sams-test-config-fed');
   });
 
-  test('discovers DTD_ROOT by walking parent dirs for .sams/federation.db', () => {
+  test('returns null when config federation_root is null (disabled)', () => {
+    const result = discoverWorkspaceRoot(null, '/some/path');
+    expect(result).toBeNull();
+  });
+
+  test('returns null when config federation_root is false (disabled)', () => {
+    const result = discoverWorkspaceRoot(false, '/some/path');
+    expect(result).toBeNull();
+  });
+
+  test('discovers from SAMS_WORKSPACE_ROOT env var', () => {
+    tempDir = createTempDir('env-ws');
+    process.env.SAMS_WORKSPACE_ROOT = tempDir;
+
+    const result = discoverWorkspaceRoot(undefined, '/some/other/path');
+    expect(result).toBeTruthy();
+    expect(result).toContain('sams-test-env-ws');
+  });
+
+  test('discovers from deprecated SAMS_DTD_ROOT env var', () => {
+    tempDir = createTempDir('env-dtd');
+    process.env.SAMS_DTD_ROOT = tempDir;
+
+    const result = discoverWorkspaceRoot(undefined, '/some/other/path');
+    expect(result).toBeTruthy();
+    expect(result).toContain('sams-test-env-dtd');
+  });
+
+  test('discovers by walking parent dirs for .sams/federation.db', () => {
     tempDir = createTempDir('walk-fed');
     const samsDir = join(tempDir, '.sams');
     mkdirSync(samsDir, { recursive: true });
@@ -64,11 +91,11 @@ describe('discoverDTDRoot', () => {
     const childDir = join(tempDir, 'projects', 'my-project');
     mkdirSync(childDir, { recursive: true });
 
-    const result = discoverDTDRoot(childDir);
+    const result = discoverWorkspaceRoot(undefined, childDir);
     expect(result).toBe(tempDir);
   });
 
-  test('discovers DTD_ROOT by walking parent dirs for .sams/ directory', () => {
+  test('discovers by walking parent dirs for .sams/ directory', () => {
     tempDir = createTempDir('walk-dir');
     const samsDir = join(tempDir, '.sams');
     mkdirSync(samsDir, { recursive: true });
@@ -77,7 +104,7 @@ describe('discoverDTDRoot', () => {
     const childDir = join(tempDir, 'projects', 'my-project');
     mkdirSync(childDir, { recursive: true });
 
-    const result = discoverDTDRoot(childDir);
+    const result = discoverWorkspaceRoot(undefined, childDir);
     expect(result).toBe(tempDir);
   });
 
@@ -86,7 +113,7 @@ describe('discoverDTDRoot', () => {
     const childDir = join(tempDir, 'isolated', 'project');
     mkdirSync(childDir, { recursive: true });
 
-    const result = discoverDTDRoot(childDir);
+    const result = discoverWorkspaceRoot(undefined, childDir);
     // May or may not find a .sams/ above tempDir depending on system
     // The key test is that it doesn't crash
     expect(typeof result === 'string' || result === null).toBe(true);
@@ -105,6 +132,7 @@ describe('initializePlugin', () => {
       state = null;
     }
     if (tempDir) removeTempDir(tempDir);
+    delete process.env.SAMS_WORKSPACE_ROOT;
     delete process.env.SAMS_DTD_ROOT;
   });
 
@@ -112,7 +140,7 @@ describe('initializePlugin', () => {
     tempDir = createTempDir('init');
     const samsDir = join(tempDir, '.sams');
     mkdirSync(samsDir, { recursive: true });
-    process.env.SAMS_DTD_ROOT = tempDir;
+    process.env.SAMS_WORKSPACE_ROOT = tempDir;
 
     state = initializePlugin({
       projectPath: tempDir,
@@ -198,7 +226,7 @@ describe('initializePlugin', () => {
     tempDir = createTempDir('federation');
     const samsDir = join(tempDir, '.sams');
     mkdirSync(samsDir, { recursive: true });
-    process.env.SAMS_DTD_ROOT = tempDir;
+    process.env.SAMS_WORKSPACE_ROOT = tempDir;
 
     state = initializePlugin({
       projectPath: tempDir,
@@ -206,7 +234,7 @@ describe('initializePlugin', () => {
     });
 
     expect(state.federationDb).toBeTruthy();
-    expect(state.dtdRoot).toBeTruthy();
+    expect(state.workspaceRoot).toBeTruthy();
   });
 
   test('works without federation DB (single-project mode)', () => {

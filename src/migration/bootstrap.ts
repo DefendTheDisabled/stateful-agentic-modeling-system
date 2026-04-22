@@ -27,8 +27,8 @@ export interface BootstrapOptions {
   projectId?: string;
   projectName?: string;
   embeddingProvider?: EmbeddingProvider | null;
-  /** Override DTD_ROOT for federation registration. If not set, uses env SAMS_DTD_ROOT. */
-  dtdRoot?: string;
+  /** Override workspace root for federation registration. If not set, uses env SAMS_WORKSPACE_ROOT / SAMS_DTD_ROOT. */
+  workspaceRoot?: string;
   /** Skip AGENTS.md scan */
   skipAgentsScan?: boolean;
 }
@@ -53,7 +53,7 @@ export interface BootstrapResult {
  * 1. Create .state/ directory in project root
  * 2. Initialize database: setPageSize, applySchema, applyVecSchema (try/catch)
  * 3. Populate project_meta with required keys
- * 4. Register in federation DB (if SAMS_DTD_ROOT available)
+ * 4. Register in federation DB (if workspace root available)
  * 5. Greenfield scan: if AGENTS.md exists, create initial Tier 1 entries
  */
 export async function bootstrapProject(
@@ -123,10 +123,10 @@ export async function bootstrapProject(
 
   // 4. Register in federation DB
   let federationRegistered = false;
-  const dtdRoot = options?.dtdRoot ?? process.env.SAMS_DTD_ROOT;
-  if (dtdRoot) {
+  const workspaceRoot = options?.workspaceRoot ?? process.env.SAMS_WORKSPACE_ROOT ?? process.env.SAMS_DTD_ROOT;
+  if (workspaceRoot) {
     try {
-      const fedDb = openFederation(dtdRoot);
+      const fedDb = openFederation(workspaceRoot);
       registerProject(fedDb, projectId, absProjectPath, projectName);
       fedDb.close();
       federationRegistered = true;

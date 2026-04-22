@@ -195,12 +195,15 @@ export async function processWritePipeline(
     }
     const newSeq = parseInt(seqRow.value, 10);
 
-    // Get project_id
-    const projectRow = db.query<{ value: string }, []>(
-      `SELECT value FROM project_meta WHERE key = 'project_id'`
+    // Get project UUID for entry ID (CP-028.07 — UUID-based identity)
+    const uuidRow = db.query<{ value: string }, []>(
+      `SELECT value FROM project_meta WHERE key = 'project_uuid'`
     ).get();
-    const projectId = projectRow?.value ?? 'unknown';
-    const entryId = `${projectId}:${newSeq}`;
+    // Fallback to project_id for pre-migration databases
+    const projectIdentity = uuidRow?.value
+      ?? db.query<{ value: string }, []>(`SELECT value FROM project_meta WHERE key = 'project_id'`).get()?.value
+      ?? 'unknown';
+    const entryId = `${projectIdentity}:${newSeq}`;
 
     // Get session_index from session context or project_meta
     const sessionIndex = sessionContext?.session_index ?? null;

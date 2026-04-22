@@ -7,6 +7,20 @@ This project has SAMS installed but no state data has been migrated yet.
 2. **Restart done?** State-manager must be available as a taskable agent. If setup was just completed in this session, the user needs to restart OpenCode before state-manager becomes available.
 3. **State-manager available?** Verify state-manager can be tasked. If not, ask the user to restart.
 
+### Federation Setup (One-Time)
+
+If no `federation_root` is configured in global `sams.json`, set it up BEFORE migration:
+
+> "SAMS can share state across projects in your workspace via a federation database. This enables cross-project state entries, notifications, and a shared registry.
+>
+> I see this project is at `{project_path}`. I suggest setting the workspace federation root to `{parent_directory}` — all projects under that directory will share a federation database.
+>
+> Should I proceed with `{parent_directory}`, or would you prefer a different location?
+>
+> To isolate a project from federation (e.g., test environments), set `federation_root` in that project's sams.json to a separate path, or `null` to disable."
+
+Store the answer in global `sams.json` as `federation_root`. This is a one-time step — subsequent projects inherit the global setting.
+
 Once prerequisites are met, help the user set up project state by discussing these options:
 
 ### Option 1: Migrate Existing Files

@@ -142,7 +142,7 @@ You manage the global TODO/IDEA/OBS/PLAN registry in federation.db via `sams_sql
 
 **Status lifecycle**: `open` → `in_progress` → `done` / `deferred` / `transferred`. Update with `completion_note`, `deferred_until`, or `transferred_to` as appropriate.
 
-**Export**: Generate markdown export to `{DTD_ROOT}/.sams/export/registry-export.sams-export.md` on demand or during Tier 2 maintenance.
+**Export**: Generate markdown export to `{WORKSPACE_ROOT}/.sams/export/registry-export.sams-export.md` on demand or during Tier 2 maintenance.
 
 ## Attribution
 

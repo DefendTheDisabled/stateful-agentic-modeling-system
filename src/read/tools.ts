@@ -102,8 +102,52 @@ interface CoactivationRow {
 }
 
 /**
+ * Resolve a name-prefixed entry ID to UUID-prefixed if needed (CP-028.07).
+ * Agents use human-readable names (e.g., "state-model:42") but after UUID migration
+ * the actual entry_id is "{uuid}:42". This function resolves transparently.
+ * Returns the resolved IDs (may be unchanged if already UUID or pre-migration).
+ */
+export function resolveEntryIds(db: Database, entryIds: string[]): string[] {
+  return entryIds.map(eid => {
+    // Quick check: does the entry exist as-is?
+    const direct = db.query<{ entry_id: string }, [string]>(
+      'SELECT entry_id FROM state_entries WHERE entry_id = ? LIMIT 1'
+    ).get(eid);
+    if (direct) return eid;
+
+    // Not found — try name-to-UUID resolution
+    const parts = eid.split(':');
+    if (parts.length !== 2) return eid; // Can't parse, return as-is
+
+    const prefix = parts[0];
+    const seq = parts[1];
+
+    // Check if prefix looks like a UUID (skip resolution for UUIDs)
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(prefix)) {
+      return eid; // Already UUID-prefixed, just not found
+    }
+
+    // Prefix might be a project name — resolve UUID via project_meta.project_uuid
+    // where project_meta.project_name or project_meta.project_id matches the prefix
+    const uuidRow = db.query<{ value: string }, []>(
+      `SELECT value FROM project_meta WHERE key = 'project_uuid'`
+    ).get();
+    if (uuidRow) {
+      const resolvedId = `${uuidRow.value}:${seq}`;
+      const check = db.query<{ entry_id: string }, [string]>(
+        'SELECT entry_id FROM state_entries WHERE entry_id = ? LIMIT 1'
+      ).get(resolvedId);
+      if (check) return resolvedId;
+    }
+
+    return eid; // Could not resolve — return original
+  });
+}
+
+/**
  * Retrieve full content of specific state entries by ID (§5.1 sams_get_state).
  * Direct lookup by entry_ids — bypasses tier filtering.
+ * Supports both name-prefixed and UUID-prefixed entry IDs (CP-028.07).
  */
 export function getState(
   db: Database,
@@ -113,10 +157,13 @@ export function getState(
     return { entries: [] };
   }
 
-  const placeholders = input.entry_ids.map(() => '?').join(',');
+  // Resolve name-prefixed IDs to UUID-prefixed if needed (CP-028.07)
+  const resolvedIds = resolveEntryIds(db, input.entry_ids);
+
+  const placeholders = resolvedIds.map(() => '?').join(',');
   const entries = db.query<EntryDBRow, string[]>(
     `SELECT * FROM state_entries WHERE entry_id IN (${placeholders})`
-  ).all(...input.entry_ids);
+  ).all(...resolvedIds);
 
   const result = entries.map(entry => {
     const obj: any = { ...entry };

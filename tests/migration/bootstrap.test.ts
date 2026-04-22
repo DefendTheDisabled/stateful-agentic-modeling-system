@@ -285,21 +285,21 @@ describe('bootstrapProject — federation', () => {
     cleanupTestDir();
   });
 
-  test('registers in federation when dtdRoot provided', async () => {
+  test('registers in federation when workspaceRoot provided', async () => {
     const projDir = setupTestDir();
-    const dtdRoot = join(TEST_DIR, 'dtd-root');
-    mkdirSync(dtdRoot, { recursive: true });
+    const wsRoot = join(TEST_DIR, 'ws-root');
+    mkdirSync(wsRoot, { recursive: true });
 
     const result = await bootstrapProject(projDir, {
       projectId: 'fed-test',
-      dtdRoot,
+      workspaceRoot: wsRoot,
       skipAgentsScan: true,
     });
 
     expect(result.federationRegistered).toBe(true);
 
     // Verify federation DB was created
-    expect(existsSync(join(dtdRoot, '.sams', 'federation.db'))).toBe(true);
+    expect(existsSync(join(wsRoot, '.sams', 'federation.db'))).toBe(true);
   });
 
   test('bootstrap succeeds without federation', async () => {
@@ -308,7 +308,7 @@ describe('bootstrapProject — federation', () => {
     const result = await bootstrapProject(projDir, {
       projectId: 'no-fed-test',
       skipAgentsScan: true,
-      // No dtdRoot, no env DTD_ROOT
+      // No workspaceRoot, no env SAMS_WORKSPACE_ROOT
     });
 
     expect(result.federationRegistered).toBe(false);

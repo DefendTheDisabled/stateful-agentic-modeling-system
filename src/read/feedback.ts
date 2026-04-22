@@ -26,6 +26,7 @@ import {
   UTILITY_THRESHOLD,
 } from '../constants.js';
 import { ValidationError } from '../errors.js';
+import { resolveEntryIds } from './tools.js';
 
 /** Row shape for entry lookup in feedback */
 interface FeedbackEntryRow {
@@ -71,13 +72,16 @@ export function rateRetrieval(
     throw new ValidationError('useful_score must be between 0.0 and 1.0', 'useful_score');
   }
 
+  // Resolve name-prefixed entry ID to UUID-prefixed if needed (CP-028.07)
+  const [resolvedEntryId] = resolveEntryIds(db, [input.entry_id]);
+
   // Look up entry
   const entry = db.query<FeedbackEntryRow, [string]>(
     `SELECT id, entry_id, access_count, access_utility_sum, storage_strength,
             negative_feedback_count, last_accessed_at, last_useful_accessed_at,
             last_useful_accessed_session_index, avg_session_gap, avg_useful_spacing_days
      FROM state_entries WHERE entry_id = ?`
-  ).get(input.entry_id);
+  ).get(resolvedEntryId);
 
   if (!entry) {
     throw new ValidationError(`Entry not found: ${input.entry_id}`, 'entry_id');

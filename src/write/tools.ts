@@ -153,6 +153,7 @@ export async function updateEntry(
   federationDb?: Database | null,
 ): Promise<UpdateOutput> {
   // Cross-project resolution (§8.5, CP-017)
+  const sourceDb = db; // Preserve source project DB for notifications (CP-028.11)
   let targetDb = db;
   if (input.target_project) {
     if (!federationDb) {
@@ -469,6 +470,30 @@ export async function updateEntry(
 
     samsDebug.info('write', 'sams_update executed', { entryId: input.entry_id, version: newVersion, fieldsChanged });
 
+    // Cross-project notification parity (CP-028.11)
+    if (input.target_project && federationDb) {
+      try {
+        // Resolve current project ID for provenance (from SOURCE db, not target)
+        const currentProjectRow = sourceDb.query<{ value: string }, []>(
+          `SELECT value FROM project_meta WHERE key = 'project_uuid'`
+        ).get();
+        const currentProjectId = currentProjectRow?.value;
+        if (currentProjectId) {
+          createCrossProjectNotification(
+            federationDb,
+            currentProjectId,
+            input.target_project,
+            input.title ?? input.entry_id,
+            input.entry_id,
+            sessionContext?.agent_name ?? 'unknown',
+            input.entry_id,
+          );
+        }
+      } catch {
+        // Notification failure should not fail the update
+      }
+    }
+
     return {
       entry_id: input.entry_id,
       version: newVersion,
@@ -606,11 +631,14 @@ export async function supersedeEntry(
     if (!seqRow) throw new Error('Failed to increment entry_sequence');
     const newSeq = parseInt(seqRow.value, 10);
 
-    const projectRow = db.query<{ value: string }, []>(
-      `SELECT value FROM project_meta WHERE key = 'project_id'`
+    // Get project UUID for entry ID (CP-028.07)
+    const uuidRow = db.query<{ value: string }, []>(
+      `SELECT value FROM project_meta WHERE key = 'project_uuid'`
     ).get();
-    const projectId = projectRow?.value ?? 'unknown';
-    const newEntryId = `${projectId}:${newSeq}`;
+    const projectIdentity = uuidRow?.value
+      ?? db.query<{ value: string }, []>(`SELECT value FROM project_meta WHERE key = 'project_id'`).get()?.value
+      ?? 'unknown';
+    const newEntryId = `${projectIdentity}:${newSeq}`;
 
     // Build metadata
     const metadata: Record<string, any> = {
@@ -705,6 +733,23 @@ export async function supersedeEntry(
     db.exec('COMMIT');
 
     samsDebug.info('write', 'sams_supersede executed', { oldEntryId: input.entry_id, newEntryId, reason: input.reason?.substring(0, 80) });
+
+    // Cross-project notification parity (CP-028.11)
+    if (input.target_project && federationDb && currentProjectId) {
+      try {
+        createCrossProjectNotification(
+          federationDb,
+          currentProjectId,
+          input.target_project,
+          title ?? newEntryId,
+          newEntryId,
+          sessionContext?.agent_name ?? 'unknown',
+          newEntryId,
+        );
+      } catch {
+        // Notification failure should not fail the supersede
+      }
+    }
 
     // Get invalidated_at timestamp
     const invalidatedRow = db.query<{ invalid_at: string }, [number]>(
@@ -949,11 +994,14 @@ export async function mergeEntries(
     if (!seqRow) throw new Error('Failed to increment entry_sequence');
     const newSeq = parseInt(seqRow.value, 10);
 
-    const projectRow = db.query<{ value: string }, []>(
-      `SELECT value FROM project_meta WHERE key = 'project_id'`
+    // Get project UUID for entry ID (CP-028.07)
+    const uuidRow = db.query<{ value: string }, []>(
+      `SELECT value FROM project_meta WHERE key = 'project_uuid'`
     ).get();
-    const projectId = projectRow?.value ?? 'unknown';
-    const newEntryId = `${projectId}:${newSeq}`;
+    const projectIdentity = uuidRow?.value
+      ?? db.query<{ value: string }, []>(`SELECT value FROM project_meta WHERE key = 'project_id'`).get()?.value
+      ?? 'unknown';
+    const newEntryId = `${projectIdentity}:${newSeq}`;
 
     // Foundational: OR of source foundational flags
     const foundational = sourceEntries.some(e => e.foundational) ? 1 : 0;

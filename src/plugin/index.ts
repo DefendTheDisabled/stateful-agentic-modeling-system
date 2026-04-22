@@ -5,7 +5,7 @@
  * ⚠ No onSessionStart/onSessionEnd hooks exist (HM-07-001)
  * ⚠ Hooks: system.transform, messages.transform, event→session.created, tool.execute.after
  * ⚠ messages.transform is self-sufficient for session detection (HM-07-002)
- * ⚠ DTD_ROOT discovery: SAMS_DTD_ROOT → walk parent dirs for .sams/ → single-project fallback
+ * ⚠ Workspace root discovery: SAMS_WORKSPACE_ROOT → config → walk parent dirs for .sams/ → single-project fallback
  * ⚠ Three database connections (HM-01-004)
  * ⚠ Plugin hooks are experimental and may change (HM-08-001)
  */
@@ -23,7 +23,7 @@ import {
 } from '../core/database.js';
 import { applySchema, applyVecSchema } from '../core/schema.js';
 import { initializeProjectDatabase } from '../core/migrations.js';
-import { openFederation, registerProject } from '../core/federation.js';
+import { openFederation, registerProject, deactivateStaleProjects, closeCachedTargetDbs } from '../core/federation.js';
 import {
   DEV_REGISTRY_PROJECT_ID,
   DEFAULT_FILE_INCLUDE_PATTERNS,
@@ -58,8 +58,8 @@ import { backfillStateEntryEmbeddings } from '../lifecycle/state-entry-backfill.
 export interface SAMSPluginState {
   /** OpenCode client from PluginInput (for session queries, logging) */
   client: unknown;
-  /** DTD root directory */
-  dtdRoot: string | null;
+  /** Workspace root directory (federation parent) */
+  workspaceRoot: string | null;
   /** Project root (cwd) */
   projectPath: string;
   /** Project database path */
@@ -107,36 +107,45 @@ export function getPluginState(): SAMSPluginState | null {
   return pluginState;
 }
 
-// ─── DTD_ROOT Discovery (§2.7) ──────────────────────────────
+// ─── Workspace Root Discovery (§2.7) ────────────────────────
 
 /**
- * Discover DTD root directory.
- * Precedence per §2.7:
- * 1. SAMS_DTD_ROOT env var
- * 2. Walk up from cwd looking for .sams/federation.db
- * 3. Walk up from cwd looking for .sams/ directory
+ * Discover workspace root directory for federation.
+ * Precedence per §2.7 / CP-028:
+ * 1. Config-provided federation_root (already merged: project > global sams.json)
+ * 2. SAMS_WORKSPACE_ROOT env var (+ deprecated SAMS_DTD_ROOT alias)
+ * 3. Walk up from startDir looking for .sams/federation.db or .sams/
  * 4. null (single-project mode, no federation)
  */
-export function discoverDTDRoot(startDir?: string): string | null {
-  // 1. Environment variable (highest priority)
-  const envRoot = process.env.SAMS_DTD_ROOT;
+export function discoverWorkspaceRoot(
+  configFederationRoot?: string | null | false,
+  startDir?: string,
+): string | null {
+  // 1. Config-provided value (already merged: project > global)
+  if (configFederationRoot === null || configFederationRoot === false) return null;
+  if (configFederationRoot && existsSync(configFederationRoot)) {
+    return resolve(configFederationRoot);
+  }
+
+  // 2. Environment variable: SAMS_WORKSPACE_ROOT (+ deprecated SAMS_DTD_ROOT)
+  const envRoot = process.env.SAMS_WORKSPACE_ROOT ?? process.env.SAMS_DTD_ROOT;
   if (envRoot && existsSync(envRoot)) {
     return resolve(envRoot);
   }
 
-  // 2-3. Walk parent directories
+  // 3. Walk parent directories
   let current = resolve(startDir ?? process.cwd());
   const root = dirname(current) === current ? current : undefined; // filesystem root guard
 
   while (true) {
     const samsDir = join(current, '.sams');
 
-    // 2. Look for .sams/federation.db
+    // Look for .sams/federation.db
     if (existsSync(join(samsDir, 'federation.db'))) {
       return current;
     }
 
-    // 3. Look for .sams/ directory
+    // Look for .sams/ directory
     if (existsSync(samsDir)) {
       return current;
     }
@@ -161,7 +170,7 @@ export function discoverDTDRoot(startDir?: string): string | null {
  * Called from plugin.onLoad() or directly for testing.
  *
  * Steps per §2.7:
- * 1. Discover DTD_ROOT
+ * 1. Discover workspace root
  * 2. Open/create federation DB
  * 3. Open 3 project database connections
  * 4. Load sqlite-vec extension
@@ -190,8 +199,8 @@ export function initializePlugin(options?: {
 
   samsDebug.info('plugin', 'Initializing SAMS plugin', { projectPath });
 
-  const dtdRoot = discoverDTDRoot(projectPath);
-  samsDebug.info('plugin', 'DTD_ROOT discovery', { dtdRoot: dtdRoot ?? 'null (single-project mode)' });
+  const workspaceRoot = discoverWorkspaceRoot(resolvedConfig.federation_root, projectPath);
+  samsDebug.info('plugin', 'Workspace root discovery', { workspaceRoot: workspaceRoot ?? 'null (single-project mode)' });
 
   // ─── Database paths ────────────────────────────
   const stateDir = join(projectPath, '.state');
@@ -345,16 +354,22 @@ export function initializePlugin(options?: {
 
   // ─── Federation DB ─────────────────────────────
   let federationDb: Database | null = null;
-  if (dtdRoot) {
+  if (workspaceRoot) {
     try {
-      federationDb = openFederation(dtdRoot);
-      // Register this project
-      const projectId = resolveProjectId(projectPath);
-      const projectName = resolveProjectName(db);
-      registerProject(federationDb, projectId, projectPath, projectName);
+      federationDb = openFederation(workspaceRoot);
+      // Register this project using UUID (CP-028.07)
+      const projectUuid = resolveProjectUuid(db);
+      const projectName = resolveProjectName(db) ?? resolveProjectId(projectPath);
+      registerProject(federationDb, projectUuid, projectPath, projectName);
+
+      // ─── Orphaned project cleanup (CP-028.06) ─
+      const deactivated = deactivateStaleProjects(federationDb);
+      if (deactivated > 0) {
+        samsDebug.info('plugin', 'Deactivated stale federation projects', { count: deactivated });
+      }
 
       // ─── _dev-registry Pseudo-Project Registration (§8.6.6, §2.7 step 3) ─
-      registerDevRegistryPseudoProject(federationDb, dtdRoot);
+      registerDevRegistryPseudoProject(federationDb, workspaceRoot);
     } catch (err) {
       samsDebug.warn('plugin', 'Federation DB error', { error: err instanceof Error ? err.message : String(err) });
     }
@@ -513,6 +528,9 @@ export function initializePlugin(options?: {
 
   // ─── Ensure project_meta has required keys ─────
   ensureProjectMeta(db, projectPath);
+
+  // ─── Ensure project UUID exists (CP-028.07) ─────
+  resolveProjectUuid(db);
 
   // ─── Seed resolved config into project_meta ────
   seedConfigToProjectMeta(db, resolvedConfig);
@@ -697,7 +715,7 @@ export function initializePlugin(options?: {
   // ─── Assemble state ────────────────────────────
   const state: SAMSPluginState = {
     client: null, // Set by samsPlugin() after init (CP-022.08)
-    dtdRoot,
+    workspaceRoot,
     projectPath,
     dbPath,
     db,
@@ -761,7 +779,8 @@ export function shutdownPlugin(state?: SAMSPluginState): void {
     }
   }
 
-  // 3. Close databases
+  // 3. Close databases (including cached target DBs — CP-028.10)
+  closeCachedTargetDbs();
   try { s.sessionDb?.close(); } catch { /* ignore */ }
   try { s.internalDb?.close(); } catch { /* ignore */ }
   try { s.readDb?.close(); } catch { /* ignore */ }
@@ -1151,13 +1170,13 @@ export function registerPlugin(): {
 /**
  * Register _dev-registry as a pseudo-project in federation.db (§8.6.6).
  * - project_id: 'dtd-dev-registry'
- * - path: {DTD_ROOT}/_dev-registry
+ * - path: {WORKSPACE_ROOT}/_dev-registry
  * - Only registers if the _dev-registry directory exists on disk
  * - Creates .state directory for file indexing if missing
  * - Idempotent — safe to call multiple times
  */
-export function registerDevRegistryPseudoProject(fed: Database, dtdRoot: string): void {
-  const devRegistryPath = join(dtdRoot, '_dev-registry');
+export function registerDevRegistryPseudoProject(fed: Database, workspaceRoot: string): void {
+  const devRegistryPath = join(workspaceRoot, '_dev-registry');
 
   // Only register if the directory actually exists
   if (!existsSync(devRegistryPath)) {
@@ -1210,11 +1229,30 @@ export function registerDevRegistryPseudoProject(fed: Database, dtdRoot: string)
 
 // ─── Helpers ────────────────────────────────────────────────
 
-/** Generate a project ID from the path */
+/** Generate a project ID from the path (display name / backward compat) */
 function resolveProjectId(projectPath: string): string {
   // Use the last path component as a simple project ID
   const parts = projectPath.replace(/\\/g, '/').split('/').filter(Boolean);
   return parts[parts.length - 1] ?? 'default';
+}
+
+/**
+ * Resolve or generate the SAMS-owned project UUID (CP-028.07).
+ * On first startup: generate UUID v4, store as project_meta.project_uuid.
+ * On subsequent startups: read UUID from project_meta.
+ * This is the permanent, authoritative project identity.
+ */
+function resolveProjectUuid(db: Database): string {
+  const existing = db.query<{ value: string }, [string]>(
+    'SELECT value FROM project_meta WHERE key = ?'
+  ).get('project_uuid');
+  if (existing) return existing.value;
+
+  const uuid = crypto.randomUUID();
+  db.query(
+    "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('project_uuid', ?, datetime('now'))"
+  ).run(uuid);
+  return uuid;
 }
 
 /** Get project name from project_meta if available */

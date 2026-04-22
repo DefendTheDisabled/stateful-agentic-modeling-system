@@ -73,6 +73,8 @@ export interface SamsConfig {
   session_search_max_results: number;
   /** Embedding inference device (default: 'auto' → CUDA → DML → CPU) */
   embedding_device: EmbeddingDevice;
+  /** Federation root path. String = path, null/false = disabled, undefined = use env/walk-up (CP-028) */
+  federation_root: string | null | false | undefined;
 }
 
 // ─── Defaults ────────────────────────────────────────────────
@@ -98,6 +100,7 @@ const CONFIG_DEFAULTS: SamsConfig = {
   file_search_max_results: 8,
   session_search_max_results: SESSION_SEARCH_MAX_RESULTS,
   embedding_device: DEFAULT_EMBEDDING_DEVICE,
+  federation_root: undefined,
 };
 
 // ─── JSON Reading ────────────────────────────────────────────
@@ -233,6 +236,22 @@ function mergeEmbeddingDevice(base: EmbeddingDevice, override: unknown): Embeddi
 /**
  * Apply a single JSON override layer onto a config object.
  */
+/**
+ * Merge federation_root with special semantics (CP-028):
+ * - null or false = explicitly disabled (not "use default")
+ * - string = the path
+ * - undefined = keep base value (not configured in this layer)
+ */
+function mergeFederationRoot(
+  base: string | null | false | undefined,
+  override: unknown,
+): string | null | false | undefined {
+  if (override === null || override === false) return override;
+  if (typeof override === 'string' && override.length > 0) return override;
+  // undefined or invalid type → keep base
+  return base;
+}
+
 function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>): SamsConfig {
   return {
     debug: mergeBoolean(config.debug, overrides.debug),
@@ -255,6 +274,7 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     file_search_max_results: mergeNumber(config.file_search_max_results, overrides.file_search_max_results, 1, 100),
     session_search_max_results: mergeNumber(config.session_search_max_results, overrides.session_search_max_results, 1, 100),
     embedding_device: mergeEmbeddingDevice(config.embedding_device, overrides.embedding_device),
+    federation_root: mergeFederationRoot(config.federation_root, overrides.federation_root),
   };
 }
 

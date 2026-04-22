@@ -189,7 +189,7 @@ Metadata for session message chunks. Joins to OpenCode session DB via `session_i
 
 ---
 
-## Federation Database (`{DTD_ROOT}/.sams/federation.db`)
+## Federation Database (`{WORKSPACE_ROOT}/.sams/federation.db`)
 
 ### `registry_entries` — Cross-Project TODO/IDEA/OBS/PLAN Registry
 

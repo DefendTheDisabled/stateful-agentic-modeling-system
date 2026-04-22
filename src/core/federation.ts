@@ -1,10 +1,10 @@
 /**
  * SAMS Federation Database Setup (§3.10, §8)
  * 
- * Federation DB at {DTD_ROOT}/.sams/federation.db provides:
+ * Federation DB at {WORKSPACE_ROOT}/.sams/federation.db provides:
  * - Project registry with path, git remote, entry counts
  * - Project grouping for scoped cross-project search
- * - DTD-level TODO/IDEA/OBSERVATION registry
+ * - Workspace-level TODO/IDEA/OBSERVATION registry
  * - Inter-project notifications
  * - Path history tracking
  */
@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { applyFederationPragmas, applyConnectionPragmas } from './database.js';
 import type { ProjectRegistration, RegistryEntryType } from '../types.js';
 
-/** Federation DDL — VERBATIM from Appendix A (v0.21.13) */
+/** Federation DDL — VERBATIM from Appendix A (v0.21.13, CP-028) */
 const FEDERATION_DDL = `
 CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE,
@@ -118,11 +118,11 @@ CREATE INDEX IF NOT EXISTS idx_path_history_project ON path_history(project_id);
 `;
 
 /**
- * Open or create the federation database at {DTD_ROOT}/.sams/federation.db
+ * Open or create the federation database at {WORKSPACE_ROOT}/.sams/federation.db
  * Creates the .sams/ directory if it doesn't exist.
  */
-export function openFederation(dtdRoot: string): Database {
-  const samsDir = join(dtdRoot, '.sams');
+export function openFederation(workspaceRoot: string): Database {
+  const samsDir = join(workspaceRoot, '.sams');
   if (!existsSync(samsDir)) {
     mkdirSync(samsDir, { recursive: true });
   }
@@ -136,7 +136,9 @@ export function openFederation(dtdRoot: string): Database {
 }
 
 /**
- * Register a project in the federation index.
+ * Register a project in the federation index (CP-028.08).
+ * Accepts UUID from project_meta (not path-derived).
+ * On path change: records path_history before updating.
  */
 export function registerProject(
   fed: Database,
@@ -144,10 +146,26 @@ export function registerProject(
   projectPath: string,
   projectName?: string,
 ): void {
+  // Check if path has changed (rename/move detection — CP-028.08)
+  const existing = fed.query<{ path: string }, [string]>(
+    'SELECT path FROM projects WHERE id = ?'
+  ).get(projectId);
+
+  if (existing && existing.path !== projectPath) {
+    // Record path change in history
+    fed.prepare(
+      `INSERT INTO path_history (project_id, old_path, new_path) VALUES (?, ?, ?)`
+    ).run(projectId, existing.path, projectPath);
+  }
+
   fed.query(
-    `INSERT INTO projects (id, name, path, created_at)
-     VALUES (?, ?, ?, datetime('now'))
-     ON CONFLICT(id) DO UPDATE SET name = excluded.name, path = excluded.path`
+    `INSERT INTO projects (id, name, path, created_at, last_accessed)
+     VALUES (?, ?, ?, datetime('now'), datetime('now'))
+     ON CONFLICT(id) DO UPDATE SET
+       name = excluded.name,
+       path = excluded.path,
+       active = 1,
+       last_accessed = datetime('now')`
   ).run(projectId, projectName ?? projectId, projectPath);
 }
 
@@ -335,16 +353,18 @@ export interface ResolvedTargetProject {
 const targetDbCache = new Map<string, Database>();
 
 /**
- * Resolve a target project by ID from federation.db (§8.5, CP-017).
+ * Resolve a target project by UUID OR project name from federation.db (§8.5, CP-017, CP-028.07).
+ * Accepts EITHER UUID (projects.id) or human-readable name (projects.name).
  * Returns the DB path and project name, or null if not found.
  */
 export function resolveTargetProject(
   fed: Database,
   targetProjectId: string,
 ): ResolvedTargetProject | null {
-  const row = fed.query<{ id: string; path: string; name: string; db_relative: string }, [string]>(
-    `SELECT id, path, name, db_relative FROM projects WHERE id = ? AND active = 1`
-  ).get(targetProjectId);
+  // Try exact ID match first, then name match (CP-028.07)
+  const row = fed.query<{ id: string; path: string; name: string; db_relative: string }, [string, string]>(
+    `SELECT id, path, name, db_relative FROM projects WHERE (id = ? OR name = ?) AND active = 1`
+  ).get(targetProjectId, targetProjectId);
 
   if (!row) return null;
 
@@ -356,6 +376,61 @@ export function resolveTargetProject(
     projectName: row.name,
     projectId: row.id,
   };
+}
+
+// ─── Orphaned Project Cleanup (CP-028.06) ──────────────────
+
+/**
+ * Deactivate projects whose sams.db no longer exists on disk.
+ * Called after registerProject() on each plugin init.
+ * Sets active=0 for dead projects (30-day grace period before deletion).
+ */
+export function deactivateStaleProjects(fed: Database): number {
+  const projects = fed.query<{ id: string; path: string; db_relative: string }, []>(
+    'SELECT id, path, db_relative FROM projects WHERE active = 1'
+  ).all();
+  let deactivated = 0;
+  for (const p of projects) {
+    const dbPath = join(p.path, p.db_relative);
+    if (!existsSync(dbPath)) {
+      fed.prepare('UPDATE projects SET active = 0 WHERE id = ?').run(p.id);
+      deactivated++;
+    }
+  }
+  return deactivated;
+}
+
+/**
+ * Delete projects that have been inactive (active=0) for >30 days.
+ * Also cleans up associated notifications and path_history.
+ * Called during Tier 1 maintenance.
+ */
+export function pruneInactiveProjects(fed: Database): number {
+  const result = fed.prepare(`
+    DELETE FROM projects WHERE active = 0 AND last_accessed < datetime('now', '-30 days')
+  `).run();
+  // Clean up orphaned data for deleted projects
+  fed.exec(`
+    DELETE FROM cross_project_notifications
+    WHERE from_project_id NOT IN (SELECT id FROM projects)
+       OR to_project_id NOT IN (SELECT id FROM projects);
+    DELETE FROM path_history
+    WHERE project_id NOT IN (SELECT id FROM projects);
+  `);
+  return result.changes;
+}
+
+// ─── targetDbCache Shutdown Cleanup (CP-028.10) ─────────────
+
+/**
+ * Close all cached target project DB connections.
+ * Called during plugin shutdown to ensure WAL checkpoint and clean close.
+ */
+export function closeCachedTargetDbs(): void {
+  for (const [, db] of targetDbCache) {
+    try { db.close(); } catch { /* ignore */ }
+  }
+  targetDbCache.clear();
 }
 
 /**

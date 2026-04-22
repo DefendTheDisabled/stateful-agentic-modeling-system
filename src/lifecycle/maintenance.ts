@@ -14,6 +14,7 @@ import type { MaintenanceResult, EmbeddingProvider } from '../types.js';
 import { processSessionBatch, cleanupOrphanedEmbeddings } from '../session/index.js';
 import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/indexer.js';
 import { backfillStateEntryEmbeddings } from './state-entry-backfill.js';
+import { pruneInactiveProjects } from '../core/federation.js';
 import {
   MAINTENANCE_INTERVAL,
   MAINTENANCE_BUDGET_MS,
@@ -54,6 +55,8 @@ export interface MaintenanceOptions {
   sessionDb?: Database | null;
   /** Whether vec0 is available (for session orphan cleanup) */
   vecAvailable?: boolean;
+  /** Federation database for orphaned project cleanup (CP-028.06) */
+  federationDb?: Database | null;
 }
 
 // ─── Row types ────────────────────────────────────────────────
@@ -425,6 +428,25 @@ export async function runProgrammaticMaintenance(
   } else {
     budgetExceeded = true;
     tasksSkipped.push('coactivation_cleanup');
+  }
+
+  // ─── Task 9: Federation project pruning (CP-028.06) ────────
+  // Delete projects inactive >30 days and their associated data.
+  if (!checkBudget()) {
+    const fedDb = options?.federationDb ?? null;
+    if (fedDb) {
+      try {
+        const pruned = pruneInactiveProjects(fedDb);
+        tasksRun.push(`federation_project_pruning:${pruned}`);
+      } catch {
+        tasksRun.push('federation_project_pruning:error');
+      }
+    } else {
+      tasksRun.push('federation_project_pruning:skipped_no_federation');
+    }
+  } else {
+    budgetExceeded = true;
+    tasksSkipped.push('federation_project_pruning');
   }
 
   // ─── Finalize ─────────────────────────────────────────────
