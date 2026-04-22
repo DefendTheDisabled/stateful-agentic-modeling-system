@@ -123,16 +123,21 @@ function readProjectMeta(db: Database): { projectId: string; currentPhase: strin
  *   1. Insert injection_log rows with injection_type='mode3_retrieval', still_in_context=1
  *   2. Update state_entries: access_count+1, last_accessed_at=now, storage_strength+0.1 (cap)
  *
+ * CP-029.07: When federationDb is provided, routes accessibility updates to each
+ * entry's home project DB for cross-project entries (not in local DB).
+ *
  * Non-fatal: wrapped in try/catch — logging failure MUST NOT break search/retrieval.
  *
  * @param db       Primary write database connection
  * @param entries  Entries returned to the agent (must have entry_id + content)
  * @param sessionId OpenCode session ID from ToolContext
+ * @param federationDb Federation database for cross-project routing (CP-029.07)
  */
 export function logMode3Retrievals(
   db: Database,
   entries: Array<{ entry_id: string; content: string }>,
   sessionId: string,
+  federationDb?: Database | null,
 ): void {
   if (!entries.length || !sessionId) return;
 
@@ -154,12 +159,32 @@ export function logMode3Retrievals(
       WHERE id = ?
     `);
 
+    // CP-029.07: Group cross-project entries by prefix for batch routing
+    const remoteEntries = new Map<string, Array<{ entry_id: string; content: string }>>();
+
     for (const entry of entries) {
       const row = getRowId.get(entry.entry_id);
-      if (!row) continue; // Cross-project entry not in local DB — skip silently
-      const contentHash = computeContentHash(entry.content);
-      insertLog.run(sessionId, row.id, contentHash);
-      updateAccess.run(STORAGE_STRENGTH_CAP, row.id);
+      if (row) {
+        // Local entry — update in local DB
+        const contentHash = computeContentHash(entry.content);
+        insertLog.run(sessionId, row.id, contentHash);
+        updateAccess.run(STORAGE_STRENGTH_CAP, row.id);
+      } else if (federationDb) {
+        // CP-029.07: Cross-project entry — group by prefix for remote routing
+        const parts = entry.entry_id.split(':');
+        if (parts.length === 2) {
+          const prefix = parts[0];
+          const group = remoteEntries.get(prefix) ?? [];
+          group.push(entry);
+          remoteEntries.set(prefix, group);
+        }
+      }
+      // else: no federationDb and not local — skip silently (original behavior)
+    }
+
+    // CP-029.07: Route accessibility updates to remote project DBs
+    if (federationDb && remoteEntries.size > 0) {
+      logRemoteMode3Retrievals(remoteEntries, sessionId, federationDb);
     }
   } catch (err) {
     // Non-fatal: search/retrieval MUST succeed even if logging fails
@@ -168,6 +193,65 @@ export function logMode3Retrievals(
       entryCount: entries.length,
       sessionId,
     });
+  }
+}
+
+/**
+ * CP-029.07: Route Mode 3 accessibility updates to remote project DBs.
+ * Opens each remote sams.db, updates access_count/storage_strength/last_accessed_at.
+ * Non-fatal: individual project failures are logged, not thrown.
+ */
+function logRemoteMode3Retrievals(
+  remoteEntries: Map<string, Array<{ entry_id: string; content: string }>>,
+  sessionId: string,
+  federationDb: Database,
+): void {
+  const { existsSync } = require('node:fs');
+  const { join } = require('node:path');
+
+  for (const [prefix, entries] of remoteEntries) {
+    try {
+      const projectRow = federationDb.query<{ id: string; path: string; db_relative: string }, [string, string]>(
+        'SELECT id, path, db_relative FROM projects WHERE (id = ? OR name = ?) AND active = 1'
+      ).get(prefix, prefix);
+
+      if (!projectRow) continue;
+
+      const dbPath = join(projectRow.path, projectRow.db_relative);
+      if (!existsSync(dbPath)) continue;
+
+      const remoteDb = new Database(dbPath);
+      try {
+        remoteDb.exec('PRAGMA busy_timeout = 2000');
+        remoteDb.exec('PRAGMA journal_mode = WAL');
+
+        const getRowId = remoteDb.prepare<{ id: number }, [string]>(
+          'SELECT id FROM state_entries WHERE entry_id = ?',
+        );
+        const updateAccess = remoteDb.prepare(`
+          UPDATE state_entries
+          SET
+            access_count      = access_count + 1,
+            last_accessed_at  = datetime('now'),
+            storage_strength  = MIN(storage_strength + 0.1, ?)
+          WHERE id = ?
+        `);
+
+        for (const entry of entries) {
+          const row = getRowId.get(entry.entry_id);
+          if (row) {
+            updateAccess.run(STORAGE_STRENGTH_CAP, row.id);
+          }
+        }
+      } finally {
+        remoteDb.close();
+      }
+    } catch (err) {
+      samsDebug.warn('tools', 'logRemoteMode3Retrievals failed for project', {
+        projectPrefix: prefix,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 }
 
@@ -424,6 +508,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           deps.db,
           args as unknown as RateRetrievalInput,
           sessionContext,
+          deps.federationDb,  // CP-029.06: cross-project rating routing
         );
         return JSON.stringify(result);
       } catch (e: unknown) {
@@ -452,6 +537,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       max_results: z.number().optional().describe('Maximum results (default: 10)'),
       cross_project: z.boolean().optional().describe('Search across federated projects'),
       project_group: z.string().optional().describe('Search within project group'),
+      project_ids: z.array(z.string()).optional().describe('Limit cross-project search to specific projects'),
       include_scoring: z.boolean().optional().describe('Include scoring breakdown'),
       actor_type: z.enum(['agent', 'user', 'icm', 'system']).optional().describe('Filter by author type'),
       actor_id: z.string().optional().describe('Filter by author identity'),
@@ -473,8 +559,9 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           deps.embeddingProvider,
           searchContext,
           deps.vecAvailable,
+          deps.federationDb,  // CP-029.01: federation for cross-project fan-out
         );
-        logMode3Retrievals(deps.db, result.results, ctx.sessionID);
+        logMode3Retrievals(deps.db, result.results, ctx.sessionID, deps.federationDb);  // CP-029.07
         return JSON.stringify(result);
       } catch (e: unknown) {
         samsDebug.warn('tools', 'sams_search failed', { error: e instanceof Error ? e.message : String(e) });
@@ -493,8 +580,8 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     },
     execute: async (args, ctx) => {
       try {
-        const result = getState(deps.db, args as unknown as GetStateInput);
-        logMode3Retrievals(deps.db, result.entries, ctx.sessionID);
+        const result = getState(deps.db, args as unknown as GetStateInput, deps.federationDb);  // CP-029.04
+        logMode3Retrievals(deps.db, result.entries, ctx.sessionID, deps.federationDb);  // CP-029.07
         return JSON.stringify(result);
       } catch (e: unknown) {
         samsDebug.warn('tools', 'sams_get_state failed', { error: e instanceof Error ? e.message : String(e) });
@@ -511,6 +598,8 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       file_path_pattern: z.string().optional().describe('Glob pattern for file path filter'),
       section_heading: z.string().optional().describe('Filter by section heading (substring match)'),
       cross_project: z.boolean().optional().describe('Search across federated projects'),
+      project_ids: z.array(z.string()).optional().describe('Limit cross-project search to specific projects'),
+      project_group: z.string().optional().describe('Search within project group'),
       max_results: z.number().optional().describe('Maximum results (default: 8)'),
     },
     execute: async (args) => {

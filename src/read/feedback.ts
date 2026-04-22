@@ -12,6 +12,8 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import type {
   RateRetrievalInput, RateRetrievalOutput,
   SessionContext, RetrievalMode,
@@ -66,10 +68,36 @@ export function rateRetrieval(
   db: Database,
   input: RateRetrievalInput,
   sessionContext?: SessionContext | null,
+  federationDb?: Database | null,
 ): RateRetrievalOutput {
   // Validate input
   if (input.useful_score < 0 || input.useful_score > 1) {
     throw new ValidationError('useful_score must be between 0.0 and 1.0', 'useful_score');
+  }
+
+  // CP-029.06: Cross-project routing — parse entry ID prefix
+  if (federationDb) {
+    const parts = input.entry_id.split(':');
+    if (parts.length === 2) {
+      const prefix = parts[0];
+      // Check if entry exists locally first
+      const localCheck = db.query<{ entry_id: string }, [string]>(
+        'SELECT entry_id FROM state_entries WHERE entry_id = ? LIMIT 1'
+      ).get(input.entry_id);
+
+      if (!localCheck) {
+        // Try name→UUID local resolution
+        const [resolvedLocal] = resolveEntryIds(db, [input.entry_id]);
+        const localRecheck = db.query<{ entry_id: string }, [string]>(
+          'SELECT entry_id FROM state_entries WHERE entry_id = ? LIMIT 1'
+        ).get(resolvedLocal);
+
+        if (!localRecheck) {
+          // Entry is remote — resolve and route to remote DB
+          return rateRemoteRetrieval(db, input, prefix, sessionContext, federationDb);
+        }
+      }
+    }
   }
 
   // Resolve name-prefixed entry ID to UUID-prefixed if needed (CP-028.07)
@@ -234,6 +262,42 @@ export function rateRetrieval(
     access_utility_sum_after: accessUtilitySumAfter,
     reason_logged: input.reason != null,
   };
+}
+
+/**
+ * CP-029.06: Route rating to a remote project's sams.db.
+ * Opens the remote DB writable, executes rateRetrieval there.
+ * Best-effort — returns error on failure, not crash.
+ */
+function rateRemoteRetrieval(
+  localDb: Database,
+  input: RateRetrievalInput,
+  projectPrefix: string,
+  sessionContext: SessionContext | null | undefined,
+  federationDb: Database,
+): RateRetrievalOutput {
+  const projectRow = federationDb.query<{ id: string; path: string; name: string; db_relative: string }, [string, string]>(
+    'SELECT id, path, name, db_relative FROM projects WHERE (id = ? OR name = ?) AND active = 1'
+  ).get(projectPrefix, projectPrefix);
+
+  if (!projectRow) {
+    throw new ValidationError(`Remote project not found in federation: ${projectPrefix}`, 'entry_id');
+  }
+
+  const dbPath = join(projectRow.path, projectRow.db_relative);
+  if (!existsSync(dbPath)) {
+    throw new ValidationError(`Remote project database not found: ${projectRow.name}`, 'entry_id');
+  }
+
+  const remoteDb = new Database(dbPath);
+  try {
+    remoteDb.exec('PRAGMA busy_timeout = 2000');
+    remoteDb.exec('PRAGMA journal_mode = WAL');
+    // Execute rating on remote DB — no federation routing (prevents recursion)
+    return rateRetrieval(remoteDb, input, sessionContext, null);
+  } finally {
+    remoteDb.close();
+  }
 }
 
 /**

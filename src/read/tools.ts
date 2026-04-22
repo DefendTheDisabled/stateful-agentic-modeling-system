@@ -17,6 +17,8 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import type {
   GetStateInput, StateEntry,
   SqlInput,
@@ -149,76 +151,207 @@ export function resolveEntryIds(db: Database, entryIds: string[]): string[] {
  * Retrieve full content of specific state entries by ID (§5.1 sams_get_state).
  * Direct lookup by entry_ids — bypasses tier filtering.
  * Supports both name-prefixed and UUID-prefixed entry IDs (CP-028.07).
+ * CP-029.04: When federationDb is provided, resolves cross-project entry IDs
+ * by parsing the project prefix and querying remote sams.db files.
  */
 export function getState(
   db: Database,
   input: GetStateInput,
+  federationDb?: Database | null,
 ): { entries: any[] } {
   if (!input.entry_ids || input.entry_ids.length === 0) {
     return { entries: [] };
   }
 
-  // Resolve name-prefixed IDs to UUID-prefixed if needed (CP-028.07)
-  const resolvedIds = resolveEntryIds(db, input.entry_ids);
+  // CP-029.04: Partition entries into local and remote groups
+  const localIds: string[] = [];
+  const remoteGroups = new Map<string, string[]>(); // projectPrefix → entry_ids
 
-  const placeholders = resolvedIds.map(() => '?').join(',');
-  const entries = db.query<EntryDBRow, string[]>(
-    `SELECT * FROM state_entries WHERE entry_id IN (${placeholders})`
-  ).all(...resolvedIds);
+  // Determine local project UUID for comparison
+  const localUuidRow = db.query<{ value: string }, []>(
+    `SELECT value FROM project_meta WHERE key = 'project_uuid'`
+  ).get();
+  const localNameRow = db.query<{ value: string }, []>(
+    `SELECT value FROM project_meta WHERE key = 'project_id'`
+  ).get();
+  const localUuid = localUuidRow?.value;
+  const localName = localNameRow?.value;
 
-  const result = entries.map(entry => {
-    const obj: any = { ...entry };
-
-    // Parse JSON fields
-    if (obj.tags) { try { obj.tags = JSON.parse(obj.tags); } catch { /* keep raw */ } }
-    if (obj.triggers) { try { obj.triggers = JSON.parse(obj.triggers); } catch { /* keep raw */ } }
-    if (obj.metadata) { try { obj.metadata = JSON.parse(obj.metadata); } catch { /* keep raw */ } }
-
-    // Include history if requested (§5.1)
-    if (input.include_history) {
-      const history = db.query<HistoryRow, [number]>(
-        `SELECT sequence_number, field_changed, old_value, new_value,
-                change_reason, actor_type, actor_id, created_at
-         FROM state_history
-         WHERE state_entry_id = ?
-         ORDER BY sequence_number ASC`
-      ).all(entry.id);
-      obj.history = history;
+  for (const eid of input.entry_ids) {
+    const parts = eid.split(':');
+    if (parts.length !== 2) {
+      localIds.push(eid); // Can't parse, try local
+      continue;
     }
-
-    // Include lineage if requested (§5.1)
-    if (input.include_lineage) {
-      const lineage = db.query<LineageRow, [number]>(
-        `SELECT
-           (SELECT entry_id FROM state_entries WHERE id = sl.source_state_entry_id) AS source_entry_id,
-           sl.contribution_type
-         FROM state_lineage sl
-         WHERE sl.synthesized_state_entry_id = ?`
-      ).all(entry.id);
-      obj.lineage = lineage;
+    const prefix = parts[0];
+    // Check if prefix matches local project (by UUID or name)
+    if (prefix === localUuid || prefix === localName) {
+      localIds.push(eid);
+    } else if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(prefix)) {
+      // UUID prefix that doesn't match local — check if entry exists locally first
+      const check = db.query<{ entry_id: string }, [string]>(
+        'SELECT entry_id FROM state_entries WHERE entry_id = ? LIMIT 1'
+      ).get(eid);
+      if (check) {
+        localIds.push(eid);
+      } else if (federationDb) {
+        const group = remoteGroups.get(prefix) ?? [];
+        group.push(eid);
+        remoteGroups.set(prefix, group);
+      } else {
+        localIds.push(eid); // No federation, try local anyway
+      }
+    } else {
+      // Name prefix — try local first (might be resolved by resolveEntryIds)
+      const check = db.query<{ entry_id: string }, [string]>(
+        'SELECT entry_id FROM state_entries WHERE entry_id = ? LIMIT 1'
+      ).get(eid);
+      if (check) {
+        localIds.push(eid);
+      } else if (federationDb) {
+        // Try name-based resolution
+        const group = remoteGroups.get(prefix) ?? [];
+        group.push(eid);
+        remoteGroups.set(prefix, group);
+      } else {
+        localIds.push(eid);
+      }
     }
+  }
 
-    // Include related entries if requested (coactivation pairs, §3.12, §7.5.1)
-    if (input.include_related) {
-      const related = db.query<CoactivationRow, [string, string]>(
-        `SELECT b_entry_id AS related_id, coactivation_count
-         FROM coactivation_pairs WHERE a_entry_id = ?
-         UNION ALL
-         SELECT a_entry_id AS related_id, coactivation_count
-         FROM coactivation_pairs WHERE b_entry_id = ?
-         ORDER BY coactivation_count DESC LIMIT 5`
-      ).all(entry.entry_id, entry.entry_id);
-      obj.related_entries = related.map(r => ({
-        entry_id: r.related_id,
-        relationship_type: 'coactivation' as const,
-        coactivation_count: r.coactivation_count,
-      }));
+  const allEntries: any[] = [];
+
+  // ── Local entries ──
+  if (localIds.length > 0) {
+    const resolvedIds = resolveEntryIds(db, localIds);
+    const placeholders = resolvedIds.map(() => '?').join(',');
+    const entries = db.query<EntryDBRow, string[]>(
+      `SELECT * FROM state_entries WHERE entry_id IN (${placeholders})`
+    ).all(...resolvedIds);
+
+    for (const entry of entries) {
+      const obj = processEntryRow(db, entry, input);
+      // Determine project_id for local entries
+      obj.project_id = localName ?? localUuid ?? 'local';
+      allEntries.push(obj);
     }
+  }
 
-    return obj;
-  });
+  // ── Remote entries (CP-029.04) ──
+  if (federationDb && remoteGroups.size > 0) {
+    for (const [prefix, entryIds] of remoteGroups) {
+      try {
+        // Resolve project by prefix (UUID or name) from federation.db
+        const projectRow = federationDb.query<{ id: string; path: string; name: string; db_relative: string }, [string, string]>(
+          'SELECT id, path, name, db_relative FROM projects WHERE (id = ? OR name = ?) AND active = 1'
+        ).get(prefix, prefix);
 
-  return { entries: result };
+        if (!projectRow) {
+          for (const eid of entryIds) {
+            allEntries.push({ entry_id: eid, error: `Project not found in federation: ${prefix}` });
+          }
+          continue;
+        }
+
+        const dbPath = join(projectRow.path, projectRow.db_relative);
+        if (!existsSync(dbPath)) {
+          for (const eid of entryIds) {
+            allEntries.push({ entry_id: eid, error: `Project database not found: ${projectRow.name}` });
+          }
+          continue;
+        }
+
+        const remoteDb = new Database(dbPath, { readonly: true });
+        try {
+          remoteDb.exec('PRAGMA busy_timeout = 2000');
+          const resolvedIds = resolveEntryIds(remoteDb, entryIds);
+          const placeholders = resolvedIds.map(() => '?').join(',');
+          const entries = remoteDb.query<EntryDBRow, string[]>(
+            `SELECT * FROM state_entries WHERE entry_id IN (${placeholders})`
+          ).all(...resolvedIds);
+
+          const foundIds = new Set(entries.map(e => e.entry_id));
+
+          for (const entry of entries) {
+            const obj = processEntryRow(remoteDb, entry, input);
+            obj.project_id = projectRow.name;
+            allEntries.push(obj);
+          }
+
+          // Report missing entries
+          for (const eid of resolvedIds) {
+            if (!foundIds.has(eid)) {
+              allEntries.push({ entry_id: eid, error: `Entry not found in project: ${projectRow.name}` });
+            }
+          }
+        } finally {
+          remoteDb.close();
+        }
+      } catch (err) {
+        for (const eid of entryIds) {
+          allEntries.push({ entry_id: eid, error: `Federation resolution failed: ${err instanceof Error ? err.message : String(err)}` });
+        }
+      }
+    }
+  }
+
+  return { entries: allEntries };
+}
+
+/**
+ * Process a single EntryDBRow into the output format with optional history/lineage/related.
+ * Extracted from getState to reuse for both local and remote entries.
+ */
+function processEntryRow(db: Database, entry: EntryDBRow, input: GetStateInput): any {
+  const obj: any = { ...entry };
+
+  // Parse JSON fields
+  if (obj.tags) { try { obj.tags = JSON.parse(obj.tags); } catch { /* keep raw */ } }
+  if (obj.triggers) { try { obj.triggers = JSON.parse(obj.triggers); } catch { /* keep raw */ } }
+  if (obj.metadata) { try { obj.metadata = JSON.parse(obj.metadata); } catch { /* keep raw */ } }
+
+  // Include history if requested (§5.1)
+  if (input.include_history) {
+    const history = db.query<HistoryRow, [number]>(
+      `SELECT sequence_number, field_changed, old_value, new_value,
+              change_reason, actor_type, actor_id, created_at
+       FROM state_history
+       WHERE state_entry_id = ?
+       ORDER BY sequence_number ASC`
+    ).all(entry.id);
+    obj.history = history;
+  }
+
+  // Include lineage if requested (§5.1)
+  if (input.include_lineage) {
+    const lineage = db.query<LineageRow, [number]>(
+      `SELECT
+         (SELECT entry_id FROM state_entries WHERE id = sl.source_state_entry_id) AS source_entry_id,
+         sl.contribution_type
+       FROM state_lineage sl
+       WHERE sl.synthesized_state_entry_id = ?`
+    ).all(entry.id);
+    obj.lineage = lineage;
+  }
+
+  // Include related entries if requested (coactivation pairs, §3.12, §7.5.1)
+  if (input.include_related) {
+    const related = db.query<CoactivationRow, [string, string]>(
+      `SELECT b_entry_id AS related_id, coactivation_count
+       FROM coactivation_pairs WHERE a_entry_id = ?
+       UNION ALL
+       SELECT a_entry_id AS related_id, coactivation_count
+       FROM coactivation_pairs WHERE b_entry_id = ?
+       ORDER BY coactivation_count DESC LIMIT 5`
+    ).all(entry.entry_id, entry.entry_id);
+    obj.related_entries = related.map(r => ({
+      entry_id: r.related_id,
+      relationship_type: 'coactivation' as const,
+      coactivation_count: r.coactivation_count,
+    }));
+  }
+
+  return obj;
 }
 
 // ─── sams_sql Security ──────────────────────────────────────────
@@ -231,11 +364,13 @@ const WRITE_ALLOWED_TABLES: Record<string, Set<string>> = {
   'project_meta': new Set(['UPDATE']),
 };
 
-/** Federation target: tables allowed for write mode — maps table to allowed operation types (§8.6, CP-019) */
+/** Federation target: tables allowed for write mode — maps table to allowed operation types (§8.6, CP-019, CP-029.09) */
 const FEDERATION_WRITE_ALLOWED_TABLES: Record<string, Set<string>> = {
   'registry_entries': new Set(['INSERT', 'UPDATE', 'DELETE']),
   'registry_project_associations': new Set(['INSERT', 'DELETE']),
   'registry_cross_refs': new Set(['INSERT', 'DELETE']),
+  'project_groups': new Set(['INSERT', 'UPDATE', 'DELETE']),
+  'project_group_members': new Set(['INSERT', 'DELETE']),
 };
 
 /** Delegation events enrichment columns that can be updated */

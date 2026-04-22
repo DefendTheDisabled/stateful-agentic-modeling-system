@@ -525,6 +525,8 @@ export interface SearchInput {
   confidence_min?: number;
   /** Filter by tags. Returns entries where tags JSON array contains ALL specified tags (AND semantics) — CP-012.05 */
   tags?: string[];
+  /** Limit cross-project fan-out to specific project IDs (CP-029.02) */
+  project_ids?: string[];
 }
 
 /** Individual search result (CP-012: score/highlight optional — absent in query-omitted mode) */
@@ -996,6 +998,10 @@ export interface FileSearchParams {
   section_heading?: string;
   max_results?: number;
   cross_project?: boolean;
+  /** Limit cross-project fan-out to specific project IDs (CP-029.05) */
+  project_ids?: string[];
+  /** Search within a specific project group (CP-029.05) */
+  project_group?: string;
 }
 
 /** Dirty file entry for debounce queue (in-memory) */

@@ -465,6 +465,7 @@ async function executeCrossProjectSearch(
  * Shared helper: merge local results with remote federated project results.
  * Queries each federated project (FTS5-only for remotes, no embeddings),
  * applies cross-project multiplier, sorts by score, and limits.
+ * CP-029.05: Supports project_ids and project_group for scoped fan-out.
  */
 function mergeWithRemoteResults(
   localResults: FileSearchOutput,
@@ -474,10 +475,29 @@ function mergeWithRemoteResults(
   embeddingProvider: EmbeddingProvider | null,
   maxResults: number,
 ): FileSearchOutput {
-  // Query federation.db for active projects
-  const projects = federationDb.prepare(
-    'SELECT id, path, db_relative FROM projects WHERE active = 1',
-  ).all() as Array<{ id: string; path: string; db_relative: string }>;
+  // Query federation.db for active projects (CP-029.05: with optional scoping)
+  let projects: Array<{ id: string; path: string; db_relative: string }>;
+
+  if (localParams.project_ids && localParams.project_ids.length > 0) {
+    // CP-029.05: Targeted search — only named projects
+    const placeholders = localParams.project_ids.map(() => '?').join(',');
+    projects = federationDb.prepare(
+      `SELECT id, path, db_relative FROM projects WHERE active = 1 AND (id IN (${placeholders}) OR name IN (${placeholders}))`
+    ).all(...localParams.project_ids, ...localParams.project_ids) as typeof projects;
+  } else if (localParams.project_group) {
+    // CP-029.05: Group-based search — resolve group members
+    projects = federationDb.prepare(
+      `SELECT p.id, p.path, p.db_relative FROM projects p
+       JOIN project_group_members pgm ON p.id = pgm.project_id
+       JOIN project_groups pg ON pgm.group_id = pg.id
+       WHERE p.active = 1 AND pg.name = ?`
+    ).all(localParams.project_group) as typeof projects;
+  } else {
+    // All active federated projects
+    projects = federationDb.prepare(
+      'SELECT id, path, db_relative FROM projects WHERE active = 1',
+    ).all() as typeof projects;
+  }
 
   const allResults: Array<FileSearchResult & { sortScore: number }> = [];
 

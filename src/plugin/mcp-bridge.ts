@@ -198,6 +198,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           max_results: { type: 'integer', default: 10 },
           cross_project: { type: 'boolean', default: false, description: 'Search across all federated projects.' },
           project_group: { type: 'string', description: 'Search within a specific project group.' },
+          project_ids: { type: 'array', items: { type: 'string' }, description: 'Limit cross-project search to specific projects.' },
           include_scoring: { type: 'boolean', default: false, description: 'Include per-component scoring breakdown in results.' },
           actor_type: { type: 'string', enum: ['agent', 'user', 'icm', 'system'], description: "Filter by author type (e.g., 'agent', 'system', 'user')." },
           actor_id: { type: 'string', description: "Filter by author identity (e.g., 'Principal-Opus', 'state-manager')." },
@@ -220,10 +221,10 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           current_phase: phaseRow?.value ?? null,
           project_id: projectRow?.value ?? sessionContext?.project_path ?? 'local',
         };
-        const result = await hybridSearch(db, params as unknown as SearchInput, embeddingProvider, searchContext, vecAvailable);
+        const result = await hybridSearch(db, params as unknown as SearchInput, embeddingProvider, searchContext, vecAvailable, federationDb);
         // CP-030.03: Testing Effect for MCP bridge — log Mode 3 retrievals
         if (result.results && sessionContext?.session_id) {
-          logMode3Retrievals(db, result.results, sessionContext.session_id);
+          logMode3Retrievals(db, result.results, sessionContext.session_id, federationDb);
         }
         return result;
       },
@@ -242,10 +243,10 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         required: ['entry_ids'],
       },
       handler: async (params) => {
-        const result = getState(db, params as unknown as GetStateInput);
+        const result = getState(db, params as unknown as GetStateInput, federationDb);  // CP-029.04
         // CP-030.03: Testing Effect for MCP bridge — log Mode 3 retrievals
         if (result.entries && sessionContext?.session_id) {
-          logMode3Retrievals(db, result.entries, sessionContext.session_id);
+          logMode3Retrievals(db, result.entries, sessionContext.session_id, federationDb);
         }
         return result;
       },
@@ -295,7 +296,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         required: ['entry_id', 'useful_score', 'retrieval_mode'],
       },
       handler: async (params) => {
-        return rateRetrieval(db, params as unknown as RateRetrievalInput, sessionContext);
+        return rateRetrieval(db, params as unknown as RateRetrievalInput, sessionContext, federationDb);  // CP-029.06
       },
     },
     {
@@ -309,6 +310,8 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           file_path_pattern: { type: 'string', description: 'Glob pattern to filter by file path.' },
           section_heading: { type: 'string', description: 'Filter by section heading (substring match).' },
           cross_project: { type: 'boolean', description: 'Search across federated projects.' },
+          project_ids: { type: 'array', items: { type: 'string' }, description: 'Limit cross-project search to specific projects.' },
+          project_group: { type: 'string', description: 'Search within project group.' },
           max_results: { type: 'integer', default: 8, description: 'Maximum results to return.' },
         },
         required: ['query'],

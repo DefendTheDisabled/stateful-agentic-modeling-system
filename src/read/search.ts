@@ -13,6 +13,8 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import type {
   SearchInput, SearchOutput, SearchResult, ScoringBreakdown,
   EmbeddingProvider, EntryType, EpistemicStatus, CTEParams, ActorType,
@@ -29,6 +31,7 @@ import {
   HALO_BLEND_BETA, HALO_BLEND_BETA_DAMPENED, HALO_DAMPENING_THRESHOLD,
   NEGATIVE_DAMPENING_THRESHOLDS, NEGATIVE_DAMPENING_FACTORS,
   STORAGE_STRENGTH_CAP,
+  STATE_CROSS_PROJECT_MULTIPLIER,
 } from '../constants.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
 import { cosineSimilarity } from '../utils/math.js';
@@ -140,7 +143,13 @@ export async function hybridSearch(
   embeddingProvider?: EmbeddingProvider | null,
   sessionContext?: { session_index: number; current_phase: string | null; project_id: string },
   vecAvailable?: boolean,
+  federationDb?: Database | null,
 ): Promise<SearchOutput> {
+  // CP-029.02: Auto-infer cross_project from project_ids or project_group
+  if (input.cross_project !== false && (input.project_ids?.length || input.project_group)) {
+    input = { ...input, cross_project: true };
+  }
+
   // CP-030.05: Read sams_search_max_results from project_meta config when not specified
   let maxResults = input.max_results ?? null;
   if (maxResults === null) {
@@ -157,7 +166,12 @@ export async function hybridSearch(
   // When query is omitted, skip FTS5+vector+HyDE+RRF pipeline.
   // Apply metadata filters only, order by modified_at DESC.
   if (!input.query || input.query.trim() === '') {
-    return metadataOnlySearch(db, input, maxResults, projectId);
+    const localMeta = metadataOnlySearch(db, input, maxResults, projectId);
+    // CP-029.01: Cross-project fan-out for metadata-only mode
+    if (input.cross_project && federationDb) {
+      return mergeWithRemoteStateResults(localMeta, db, input, maxResults, projectId, federationDb);
+    }
+    return localMeta;
   }
 
   // ─── Standard hybrid search pipeline ─────────────────────────
@@ -421,11 +435,18 @@ export async function hybridSearch(
 
   samsDebug.info('search', 'Hybrid search executed', { hasQuery: !!input.query, ftsHits: ftsResults.length, vecHits: vecResults.size, importanceHits: importanceResults.length, afterRRF: scored.length, returned: results.length, durationMs: Date.now() - searchStartMs });
 
-  return {
+  const localOutput: SearchOutput = {
     results,
     total_matches: totalMatches,
     query_expanded: hydeQuery,
   };
+
+  // CP-029.01: Cross-project fan-out
+  if (input.cross_project && federationDb) {
+    return mergeWithRemoteStateResults(localOutput, db, input, maxResults, projectId, federationDb);
+  }
+
+  return localOutput;
 }
 
 // ─── CP-012: Metadata-Only Search (query-omitted mode) ──────────
@@ -893,6 +914,248 @@ function computeStaleness(modifiedAt: string): number {
   const modified = new Date(modifiedAt).getTime();
   const now = Date.now();
   return Math.max(0, Math.floor((now - modified) / (1000 * 60 * 60 * 24)));
+}
+
+// ─── CP-029.01: Cross-Project State Entry Search Fan-Out ─────
+
+/**
+ * Resolve which project IDs to fan-out to based on search input and federation DB.
+ * Returns filtered list of { id, path, db_relative } for remote projects.
+ *
+ * CP-029.02: project_ids limits to specific projects.
+ * CP-029.03: project_group resolves group membership.
+ * Neither: all active federated projects.
+ */
+function resolveRemoteProjects(
+  federationDb: Database,
+  localProjectId: string,
+  input: SearchInput,
+): Array<{ id: string; path: string; db_relative: string }> {
+  let projects: Array<{ id: string; path: string; db_relative: string }>;
+
+  if (input.project_ids && input.project_ids.length > 0) {
+    // CP-029.02: Targeted search — only named projects
+    const placeholders = input.project_ids.map(() => '?').join(',');
+    projects = federationDb.prepare(
+      `SELECT id, path, db_relative FROM projects WHERE active = 1 AND (id IN (${placeholders}) OR name IN (${placeholders}))`
+    ).all(...input.project_ids, ...input.project_ids) as typeof projects;
+  } else if (input.project_group) {
+    // CP-029.03: Group-based search — resolve group members
+    projects = federationDb.prepare(
+      `SELECT p.id, p.path, p.db_relative FROM projects p
+       JOIN project_group_members pgm ON p.id = pgm.project_id
+       JOIN project_groups pg ON pgm.group_id = pg.id
+       WHERE p.active = 1 AND pg.name = ?`
+    ).all(input.project_group) as typeof projects;
+  } else {
+    // All active federated projects
+    projects = federationDb.prepare(
+      'SELECT id, path, db_relative FROM projects WHERE active = 1'
+    ).all() as typeof projects;
+  }
+
+  // Exclude local project
+  return projects.filter(p => p.id !== localProjectId);
+}
+
+/**
+ * Merge local search results with remote federated project results (CP-029.01).
+ * For remote projects: opens sams.db readonly, runs FTS5-only or metadata-only search,
+ * applies STATE_CROSS_PROJECT_MULTIPLIER (0.75), merges and re-sorts.
+ *
+ * Follows the established file_search fan-out pattern (files/search.ts).
+ */
+function mergeWithRemoteStateResults(
+  localResults: SearchOutput,
+  localDb: Database,
+  input: SearchInput,
+  maxResults: number,
+  localProjectId: string,
+  federationDb: Database,
+): SearchOutput {
+  const remoteProjects = resolveRemoteProjects(federationDb, localProjectId, input);
+
+  // Accumulate all results with a sortScore for merged ranking
+  const allResults: Array<SearchResult & { sortScore: number }> = [];
+
+  // Add local results (multiplier 1.0)
+  for (const r of localResults.results) {
+    allResults.push({ ...r, sortScore: r.score ?? 0 });
+  }
+
+  // Configurable multiplier from project_meta (CP-029 design note)
+  let multiplier = STATE_CROSS_PROJECT_MULTIPLIER;
+  try {
+    const configRow = localDb.query<{ value: string }, [string]>(
+      'SELECT value FROM project_meta WHERE key = ?'
+    ).get('cross_project_score_multiplier');
+    if (configRow) {
+      const parsed = parseFloat(configRow.value);
+      if (!isNaN(parsed) && parsed > 0 && parsed <= 1) multiplier = parsed;
+    }
+  } catch { /* use default */ }
+
+  const localSearchInput: SearchInput = { ...input, cross_project: false, project_ids: undefined, project_group: undefined };
+
+  for (const project of remoteProjects) {
+    try {
+      const dbPath = join(project.path, project.db_relative);
+      if (!existsSync(dbPath)) continue;
+
+      const remoteDb = new Database(dbPath, { readonly: true });
+      try {
+        remoteDb.exec('PRAGMA busy_timeout = 2000');
+
+        // FTS5-only for remote projects (no vec0 semantic) or metadata-only
+        const remoteResults = (!input.query || input.query.trim() === '')
+          ? metadataOnlySearch(remoteDb, localSearchInput, maxResults, project.id)
+          : remoteKeywordSearch(remoteDb, localSearchInput, maxResults, project.id);
+
+        for (const r of remoteResults.results) {
+          const remoteScore = (r.score ?? 0) * multiplier;
+          allResults.push({
+            ...r,
+            project_id: project.id,
+            score: remoteScore || r.score,
+            sortScore: remoteScore,
+          });
+        }
+      } finally {
+        remoteDb.close();
+      }
+    } catch (err) {
+      samsDebug.warn('search', 'Cross-project search failed for remote project', {
+        projectId: project.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      continue;
+    }
+  }
+
+  // Sort by sortScore DESC, project_id ASC (§5.4 — deterministic tie-breaking)
+  allResults.sort((a, b) => {
+    if (b.sortScore !== a.sortScore) return b.sortScore - a.sortScore;
+    return a.project_id < b.project_id ? -1 : a.project_id > b.project_id ? 1 : 0;
+  });
+
+  const totalMatches = allResults.length;
+  const limited = allResults.slice(0, maxResults);
+  const results: SearchResult[] = limited.map(({ sortScore, ...rest }) => rest);
+
+  return {
+    results,
+    total_matches: totalMatches,
+    query_expanded: localResults.query_expanded,
+  };
+}
+
+/**
+ * FTS5-only keyword search for remote projects (CP-029.01).
+ * Simplified version that runs against a remote sams.db opened readonly.
+ * No vec0, no importance_score CTE — just FTS5 + metadata filters + scoring.
+ */
+function remoteKeywordSearch(
+  db: Database,
+  input: SearchInput,
+  maxResults: number,
+  projectId: string,
+): SearchOutput {
+  const query = input.query!;
+  const sanitizedQuery = sanitizeFTS5Query(query);
+  if (!sanitizedQuery) {
+    return { results: [], total_matches: 0 };
+  }
+
+  try {
+    // Build filter clause
+    let filterClause = '';
+    const filterParams: (string | number)[] = [];
+
+    if (!input.include_archived) {
+      filterClause += ' AND se.invalid_at IS NULL';
+    }
+    if (input.type) {
+      filterClause += ' AND se.type = ?';
+      filterParams.push(input.type);
+    }
+    if (input.section) {
+      filterClause += ' AND (se.section = ? OR se.section LIKE ? || \'/%\')';
+      filterParams.push(input.section, input.section);
+    }
+    if (input.since) {
+      filterClause += ' AND se.modified_at >= ?';
+      filterParams.push(input.since);
+    }
+    if (input.epistemic_status && input.epistemic_status.length > 0) {
+      const placeholders = input.epistemic_status.map(() => '?').join(',');
+      filterClause += ` AND se.epistemic_status IN (${placeholders})`;
+      filterParams.push(...input.epistemic_status);
+    }
+    if (input.subject_type) {
+      filterClause += ' AND se.subject_type = ?';
+      filterParams.push(input.subject_type);
+    }
+    if (input.subject_id) {
+      filterClause += ' AND se.subject_id = ?';
+      filterParams.push(input.subject_id);
+    }
+    if (input.confidence_min !== undefined && input.confidence_min !== null) {
+      filterClause += ' AND se.confidence >= ?';
+      filterParams.push(input.confidence_min);
+    }
+    if (input.tags && input.tags.length > 0) {
+      const tagPlaceholders = input.tags.map(() => '?').join(',');
+      filterClause += ` AND (SELECT COUNT(*) FROM json_each(se.tags) WHERE json_each.value IN (${tagPlaceholders})) = ?`;
+      filterParams.push(...input.tags, input.tags.length);
+    }
+
+    const sql = `
+      SELECT se.entry_id, se.type, se.section, se.title, se.content,
+             se.confidence, se.epistemic_status, se.modified_at,
+             bm25(state_entries_fts, ${FTS5_WEIGHTS.title}, ${FTS5_WEIGHTS.content}, ${FTS5_WEIGHTS.section}, ${FTS5_WEIGHTS.tags}, ${FTS5_WEIGHTS.triggers}) AS raw_bm25
+      FROM state_entries_fts fts
+      JOIN state_entries se ON se.id = fts.rowid
+      WHERE state_entries_fts MATCH ?
+        ${filterClause}
+      ORDER BY raw_bm25
+      LIMIT ?
+    `;
+
+    const params: (string | number)[] = [sanitizedQuery, ...filterParams, maxResults];
+    const rows = db.prepare(sql).all(...params) as Array<{
+      entry_id: string; type: string; section: string | null; title: string | null;
+      content: string; confidence: number; epistemic_status: string; modified_at: string;
+      raw_bm25: number;
+    }>;
+
+    const results: SearchResult[] = rows.map((row, idx) => {
+      // Simple score: 1/(K_FTS + rank) for a single-source RRF-like score
+      const score = 1.0 / (K_FTS + idx + 1);
+      return {
+        entry_id: row.entry_id,
+        type: row.type as EntryType,
+        section: row.section,
+        title: row.title,
+        content: row.content,
+        score,
+        highlight: generateHighlight(row.content, query),
+        project_id: projectId,
+        confidence: row.confidence,
+        staleness_days: computeStaleness(row.modified_at),
+      };
+    });
+
+    return {
+      results,
+      total_matches: results.length,
+    };
+  } catch (err) {
+    samsDebug.warn('search', 'Remote keyword search error', {
+      projectId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return { results: [], total_matches: 0 };
+  }
 }
 
 /**
