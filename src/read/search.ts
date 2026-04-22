@@ -141,7 +141,7 @@ export async function hybridSearch(
   db: Database,
   input: SearchInput,
   embeddingProvider?: EmbeddingProvider | null,
-  sessionContext?: { session_index: number; current_phase: string | null; project_id: string },
+  sessionContext?: { session_index: number; current_phase: string | null; project_id: string; project_uuid?: string },
   vecAvailable?: boolean,
   federationDb?: Database | null,
 ): Promise<SearchOutput> {
@@ -160,6 +160,7 @@ export async function hybridSearch(
     if (isNaN(maxResults) || maxResults < 1) maxResults = 10;
   }
   const projectId = sessionContext?.project_id ?? 'local';
+  const projectUuid = sessionContext?.project_uuid ?? projectId;
   const searchStartMs = Date.now();
 
   // ─── CP-012: Query-optional mode ─────────────────────────────
@@ -169,7 +170,7 @@ export async function hybridSearch(
     const localMeta = metadataOnlySearch(db, input, maxResults, projectId);
     // CP-029.01: Cross-project fan-out for metadata-only mode
     if (input.cross_project && federationDb) {
-      return mergeWithRemoteStateResults(localMeta, db, input, maxResults, projectId, federationDb);
+      return mergeWithRemoteStateResults(localMeta, db, input, maxResults, projectUuid, federationDb);
     }
     return localMeta;
   }
@@ -443,7 +444,7 @@ export async function hybridSearch(
 
   // CP-029.01: Cross-project fan-out
   if (input.cross_project && federationDb) {
-    return mergeWithRemoteStateResults(localOutput, db, input, maxResults, projectId, federationDb);
+    return mergeWithRemoteStateResults(localOutput, db, input, maxResults, projectUuid, federationDb);
   }
 
   return localOutput;
@@ -931,6 +932,11 @@ function resolveRemoteProjects(
   localProjectId: string,
   input: SearchInput,
 ): Array<{ id: string; path: string; db_relative: string }> {
+  // Fix 6: Empty array means explicitly no remote projects
+  if (input.project_ids && input.project_ids.length === 0) {
+    return [];
+  }
+
   let projects: Array<{ id: string; path: string; db_relative: string }>;
 
   if (input.project_ids && input.project_ids.length > 0) {

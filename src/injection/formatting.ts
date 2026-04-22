@@ -25,6 +25,20 @@ const CONTENT_TRUNCATION_CHARS = 500; // ~500 chars ≈ 125 tokens
 const DEFAULT_CONFIDENCE = 0.8;
 
 /**
+ * Convert a UUID-prefixed entry_id to a human-readable display form.
+ * After CP-028 UUID migration, entry_ids are stored as `{uuid}:{seq}`.
+ * For display, replace the UUID prefix with the project name: `{project_name}:{seq}`.
+ */
+export function displayEntryId(entryId: string, projectName: string): string {
+  if (!projectName) return entryId;
+  const uuidPrefix = entryId.match(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:/i);
+  if (uuidPrefix) {
+    return `${projectName}:${entryId.substring(uuidPrefix[0].length)}`;
+  }
+  return entryId;
+}
+
+/**
  * Format the injection payload as structured markdown (§6.5.1).
  *
  * Renders InjectionState into the template format defined in the spec.
@@ -32,6 +46,7 @@ const DEFAULT_CONFIDENCE = 0.8;
  */
 export function formatInjection(state: InjectionState): string {
   const sections: string[] = [];
+  const projectName = state.metadata.project_name ?? '';
   const totalEntries = state.metadata.tier_1_entries + state.metadata.tier_2_entries;
   const date = new Date().toISOString().split('T')[0];
 
@@ -91,7 +106,7 @@ export function formatInjection(state: InjectionState): string {
   if (agentState.length > 0) {
     sections.push('\n### Agent State');
     for (const entry of sortByRelevance(agentState)) {
-      sections.push(formatAgentStateEntry(entry));
+      sections.push(formatAgentStateEntry(entry, projectName));
     }
   }
 
@@ -123,13 +138,13 @@ export function formatInjection(state: InjectionState): string {
   // ── Changes Since Last Session ────────────────────────────
   if (state.delta_summary && state.delta_summary.details.length > 0) {
     sections.push('\n### Changes Since Last Session');
-    sections.push(formatDeltaSummary(state.delta_summary));
+    sections.push(formatDeltaSummary(state.delta_summary, projectName));
   }
 
   // ── Available State Index ─────────────────────────────────
   if (state.available_state_index.length > 0) {
     sections.push('\n### Available State Index');
-    sections.push(formatAvailableIndex(state.available_state_index));
+    sections.push(formatAvailableIndex(state.available_state_index, projectName));
   }
 
   // ── Notifications ─────────────────────────────────────────
@@ -216,48 +231,51 @@ function formatObservationEntry(entry: InjectionEntry): string {
   return `- ${content}${statusStr}`;
 }
 
-function formatAgentStateEntry(entry: InjectionEntry): string {
+function formatAgentStateEntry(entry: InjectionEntry, projectName: string): string {
   const content = truncateContent(entry.content);
   // Use entry_id as the agent identifier if no title
-  return `- **${entry.title ?? entry.entry_id}**: ${content}`;
+  return `- **${entry.title ?? displayEntryId(entry.entry_id, projectName)}**: ${content}`;
 }
 
 // ─── Delta Summary ─────────────────────────────────────────────
 
-function formatDeltaSummary(delta: DeltaSummary): string {
+function formatDeltaSummary(delta: DeltaSummary, projectName: string): string {
   const lines: string[] = [];
   for (const detail of delta.details) {
-    lines.push(formatDeltaDetail(detail));
+    lines.push(formatDeltaDetail(detail, projectName));
   }
   return lines.join('\n');
 }
 
-function formatDeltaDetail(detail: DeltaDetail): string {
+function formatDeltaDetail(detail: DeltaDetail, projectName: string): string {
+  const displayId = displayEntryId(detail.entry_id, projectName);
   switch (detail.change_type) {
     case 'NEW':
-      return `- NEW: ${detail.entry_id} ${detail.title ?? ''} (${detail.type})`;
+      return `- NEW: ${displayId} ${detail.title ?? ''} (${detail.type})`;
     case 'UPDATED':
       const fields = detail.fields_changed?.join(', ') ?? 'content';
-      return `- UPDATED: ${detail.entry_id} ${detail.title ?? ''} — fields changed: ${fields}`;
+      return `- UPDATED: ${displayId} ${detail.title ?? ''} — fields changed: ${fields}`;
     case 'SUPERSEDED':
-      return `- SUPERSEDED: ${detail.entry_id} ${detail.title ?? ''} → replaced by ${detail.superseded_by ?? 'unknown'}`;
+      const supersededBy = detail.superseded_by ? displayEntryId(detail.superseded_by, projectName) : 'unknown';
+      return `- SUPERSEDED: ${displayId} ${detail.title ?? ''} → replaced by ${supersededBy}`;
   }
 }
 
 // ─── Available Index ───────────────────────────────────────────
 
-function formatAvailableIndex(entries: AvailableStateEntry[]): string {
+function formatAvailableIndex(entries: AvailableStateEntry[], projectName: string): string {
   const lines = entries.map(e => {
+    const displayId = displayEntryId(e.entry_id, projectName);
     const title = e.title ?? e.section ?? 'untitled';
     if (e.compact_summary_source === 'content_passthrough') {
       // Tier 1: Full content inline — no retrieval needed
-      return `- ${e.entry_id}: ${e.compact_summary}`;
+      return `- ${displayId}: ${e.compact_summary}`;
     } else if (e.compact_summary && e.compact_summary_source === 'agent_generated') {
       // Tier 2: Agent summary — retrieval available for full content
-      return `- ${e.entry_id}: ${title} — ${e.compact_summary} (~${e.estimated_tokens ?? '?'} tokens)`;
+      return `- ${displayId}: ${title} — ${e.compact_summary} (~${e.estimated_tokens ?? '?'} tokens)`;
     }
     // Tier 3: Title-only — retrieval needed
-    return `- ${e.entry_id}: ${title} (~${e.estimated_tokens ?? '?'} tokens, ${e.staleness_days}d ago)`;
+    return `- ${displayId}: ${title} (~${e.estimated_tokens ?? '?'} tokens, ${e.staleness_days}d ago)`;
   });
   lines.push('Use `sams_search` or `sams_get_state` to retrieve.');
   return lines.join('\n');

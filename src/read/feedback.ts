@@ -289,7 +289,15 @@ function rateRemoteRetrieval(
     throw new ValidationError(`Remote project database not found: ${projectRow.name}`, 'entry_id');
   }
 
-  const remoteDb = new Database(dbPath);
+  let remoteDb: Database;
+  try {
+    remoteDb = new Database(dbPath);
+  } catch (err) {
+    throw new ValidationError(
+      `Failed to open remote project database (${projectRow.name}): ${err instanceof Error ? err.message : String(err)}`,
+      'entry_id',
+    );
+  }
   try {
     remoteDb.exec('PRAGMA busy_timeout = 2000');
     remoteDb.exec('PRAGMA journal_mode = WAL');

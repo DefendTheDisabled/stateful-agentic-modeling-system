@@ -41,6 +41,7 @@ import { cosineSimilarity } from '../utils/math.js';
 import { fillTier2Budget, type BudgetCandidate } from './budget.js';
 import { checkReintroduction } from './reintroduction.js';
 import { computeContentHash } from './anti-feedback.js';
+import { displayEntryId } from './formatting.js';
 import { samsDebug } from '../core/debug.js';
 
 // ─── Row Types from SQL Queries ────────────────────────────────
@@ -140,6 +141,7 @@ export async function getContext(
     sessionContext?.project_path ??
     resolveProjectId(db);
   const projectName = getProjectMeta(db, 'project_name') ?? projectId;
+  const projectUuid = getProjectMeta(db, 'project_uuid') ?? projectId;
 
   // ─── Step 2: DETERMINE SESSION BOUNDARY ───────────────────
   const sessionBoundary = params.session_id
@@ -157,7 +159,7 @@ export async function getContext(
          FROM cross_project_notifications
          WHERE to_project_id = ? AND read = 0
          ORDER BY created_at ASC`,
-      ).all(projectId);
+      ).all(projectUuid);
 
       for (const row of rows) {
         notifications.push({
@@ -174,7 +176,7 @@ export async function getContext(
           `UPDATE cross_project_notifications
            SET read = 1, read_at = datetime('now')
            WHERE to_project_id = ? AND read = 0`,
-        ).run(projectId);
+        ).run(projectUuid);
       }
     } catch (err) {
       samsDebug.warn('injection', 'Federation notification check failed (non-fatal)', {
@@ -245,7 +247,7 @@ export async function getContext(
 
   // Apply reintroduction checks to selected entries
   const tier2Entries = applyReintroduction(
-    db, budgetResult.selected, params.session_id ?? null,
+    db, budgetResult.selected, params.session_id ?? null, projectName,
   );
 
   const tier2Tokens = budgetResult.tokens_used;
@@ -586,6 +588,7 @@ function applyReintroduction(
   db: Database,
   selected: BudgetCandidate[],
   sessionId: string | null,
+  projectName: string,
 ): InjectionEntry[] {
   const entries: InjectionEntry[] = [];
 
@@ -624,7 +627,7 @@ function applyReintroduction(
     switch (reintroDecision) {
       case 'INJECT_REFERENCE':
         // Brief reference — entry was previously injected, same content, but compacted out
-        injectedContent = `[Previously injected — use sams_get_state ${candidate.entry_id} for current content]${candidate.title ? ` (${candidate.title})` : ''}${candidate.section ? ` [${candidate.section}]` : ''}`;
+        injectedContent = `[Previously injected — use sams_get_state ${displayEntryId(candidate.entry_id, projectName)} for current content]${candidate.title ? ` (${candidate.title})` : ''}${candidate.section ? ` [${candidate.section}]` : ''}`;
         injectionReason = 'reintroduction_reference';
         injectionType = 'reintroduction';
         break;

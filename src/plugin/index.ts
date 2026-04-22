@@ -121,10 +121,10 @@ export function discoverWorkspaceRoot(
   configFederationRoot?: string | null | false,
   startDir?: string,
 ): string | null {
-  // 1. Config-provided value (already merged: project > global)
+  // 1. Config-provided value (already merged: project > global) — trust explicit config
   if (configFederationRoot === null || configFederationRoot === false) return null;
-  if (configFederationRoot && existsSync(configFederationRoot)) {
-    return resolve(configFederationRoot);
+  if (typeof configFederationRoot === 'string' && configFederationRoot.length > 0) {
+    return resolve(configFederationRoot);  // Trust explicit config, don't require existsSync
   }
 
   // 2. Environment variable: SAMS_WORKSPACE_ROOT (+ deprecated SAMS_DTD_ROOT)

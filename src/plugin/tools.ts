@@ -101,15 +101,19 @@ function resolveSessionContext(
 /**
  * Read project_id and current_phase from project_meta.
  */
-function readProjectMeta(db: Database): { projectId: string; currentPhase: string | null } {
+function readProjectMeta(db: Database): { projectId: string; projectUuid: string; currentPhase: string | null } {
   const projectRow = db.query<{ value: string }, [string]>(
     'SELECT value FROM project_meta WHERE key = ?',
   ).get('project_id');
+  const uuidRow = db.query<{ value: string }, [string]>(
+    'SELECT value FROM project_meta WHERE key = ?',
+  ).get('project_uuid');
   const phaseRow = db.query<{ value: string }, [string]>(
     'SELECT value FROM project_meta WHERE key = ?',
   ).get('current_phase');
   return {
     projectId: projectRow?.value ?? 'local',
+    projectUuid: uuidRow?.value ?? projectRow?.value ?? 'local',
     currentPhase: phaseRow?.value ?? null,
   };
 }
@@ -228,6 +232,11 @@ function logRemoteMode3Retrievals(
         const getRowId = remoteDb.prepare<{ id: number }, [string]>(
           'SELECT id FROM state_entries WHERE entry_id = ?',
         );
+        const insertLog = remoteDb.prepare(`
+          INSERT INTO injection_log
+            (session_id, state_entry_id, injection_type, content_hash, still_in_context, injected_at)
+          VALUES (?, ?, 'mode3_retrieval', ?, 1, datetime('now'))
+        `);
         const updateAccess = remoteDb.prepare(`
           UPDATE state_entries
           SET
@@ -240,6 +249,8 @@ function logRemoteMode3Retrievals(
         for (const entry of entries) {
           const row = getRowId.get(entry.entry_id);
           if (row) {
+            const contentHash = computeContentHash(entry.content);
+            insertLog.run(sessionId, row.id, contentHash);
             updateAccess.run(STORAGE_STRENGTH_CAP, row.id);
           }
         }
@@ -317,14 +328,14 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     execute: async (args, ctx) => {
       try {
         const sessionContext = resolveSessionContext(deps, ctx);
-        const { projectId } = readProjectMeta(deps.db);
+        const { projectUuid } = readProjectMeta(deps.db);
         const result = await writeEntry(
           deps.db,
           args as unknown as WriteInput,
           deps.embeddingProvider,
           sessionContext,
           deps.federationDb,
-          projectId,
+          projectUuid,
         );
         return JSON.stringify(result);
       } catch (e: unknown) {
@@ -404,14 +415,14 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     execute: async (args, ctx) => {
       try {
         const sessionContext = resolveSessionContext(deps, ctx);
-        const { projectId } = readProjectMeta(deps.db);
+        const { projectUuid } = readProjectMeta(deps.db);
         const result = await supersedeEntry(
           deps.db,
           args as unknown as SupersedeInput,
           deps.embeddingProvider,
           sessionContext,
           deps.federationDb,
-          projectId,
+          projectUuid,
         );
         return JSON.stringify(result);
       } catch (e: unknown) {
@@ -547,11 +558,12 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     execute: async (args, ctx) => {
       try {
         const sessionContext = resolveSessionContext(deps, ctx);
-        const { projectId, currentPhase } = readProjectMeta(deps.db);
+        const { projectId, projectUuid, currentPhase } = readProjectMeta(deps.db);
         const searchContext = {
           session_index: sessionContext.session_index,
           current_phase: currentPhase,
           project_id: projectId,
+          project_uuid: projectUuid,
         };
         const result = await hybridSearch(
           deps.db,
