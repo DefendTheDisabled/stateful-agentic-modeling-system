@@ -447,9 +447,15 @@ export async function checkFederationBackup(
 
   // Check age — only back up if no backup exists or age exceeds ceiling
   if (lastBackupAt) {
-    const daysSince = (Date.now() - new Date(lastBackupAt).getTime()) / (1000 * 60 * 60 * 24);
-    if (daysSince <= config.maxAgeDays) {
-      return null;
+    const lastDate = new Date(lastBackupAt);
+    if (isNaN(lastDate.getTime())) {
+      samsDebug.warn('backup', 'Invalid federation last_backup_at — treating as no backup', { lastBackupAt });
+      // Fall through to create backup
+    } else {
+      const daysSince = (Date.now() - lastDate.getTime()) / (1000 * 60 * 60 * 24);
+      if (daysSince <= config.maxAgeDays) {
+        return null;
+      }
     }
   }
 
@@ -484,24 +490,32 @@ export async function checkFederationBackup(
     renameSync(tmpPath, backupPath);
     const stat = statSync(backupPath);
 
-    // Update federation metadata (CP-027 audit F3: parameterized queries)
+    // Update federation metadata (CP-027 audit F3: parameterized queries, transactional)
     try {
-      federationDb.query(
-        `INSERT INTO user_preferences (key, value) VALUES (?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value`
-      ).run('federation_last_backup_at', new Date().toISOString());
-      federationDb.query(
-        `INSERT INTO user_preferences (key, value) VALUES (?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value`
-      ).run('federation_last_backup_change_counter', String(changeCounter));
       const countRow = federationDb.query<{ value: string }, [string]>(
         "SELECT value FROM user_preferences WHERE key = ?"
       ).get('federation_backup_count');
       const newCount = parseInt(countRow?.value ?? '0', 10) + 1;
-      federationDb.query(
-        `INSERT INTO user_preferences (key, value) VALUES (?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value`
-      ).run('federation_backup_count', String(newCount));
+
+      federationDb.exec('BEGIN');
+      try {
+        federationDb.query(
+          `INSERT INTO user_preferences (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+        ).run('federation_last_backup_at', new Date().toISOString());
+        federationDb.query(
+          `INSERT INTO user_preferences (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+        ).run('federation_last_backup_change_counter', String(changeCounter));
+        federationDb.query(
+          `INSERT INTO user_preferences (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+        ).run('federation_backup_count', String(newCount));
+        federationDb.exec('COMMIT');
+      } catch (txErr) {
+        federationDb.exec('ROLLBACK');
+        throw txErr;
+      }
     } catch (err) {
       samsDebug.warn('backup', 'Federation backup metadata update failed (non-fatal)', {
         error: err instanceof Error ? err.message : String(err),

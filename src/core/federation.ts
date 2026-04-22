@@ -315,6 +315,16 @@ export function updateRegistryEntry(
     `UPDATE registry_entries SET ${setClauses.join(', ')} WHERE id = ?`
   ).run(...params);
 
+  // CP-027: Increment federation backup change counter
+  if (result.changes > 0) {
+    try {
+      fed.exec(
+        `INSERT INTO user_preferences (key, value) VALUES ('federation_backup_change_counter', '1')
+         ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`
+      );
+    } catch { /* non-fatal — user_preferences may not exist in test DBs */ }
+  }
+
   return result.changes;
 }
 
@@ -413,6 +423,15 @@ export function deactivateStaleProjects(fed: Database): number {
       deactivated++;
     }
   }
+  // CP-027: Increment federation backup change counter if any projects deactivated
+  if (deactivated > 0) {
+    try {
+      fed.exec(
+        `INSERT INTO user_preferences (key, value) VALUES ('federation_backup_change_counter', '1')
+         ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`
+      );
+    } catch { /* non-fatal */ }
+  }
   return deactivated;
 }
 
@@ -433,6 +452,15 @@ export function pruneInactiveProjects(fed: Database): number {
     DELETE FROM path_history
     WHERE project_id NOT IN (SELECT id FROM projects);
   `);
+  // CP-027: Increment federation backup change counter if any projects pruned
+  if (result.changes > 0) {
+    try {
+      fed.exec(
+        `INSERT INTO user_preferences (key, value) VALUES ('federation_backup_change_counter', '1')
+         ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`
+      );
+    } catch { /* non-fatal */ }
+  }
   return result.changes;
 }
 
