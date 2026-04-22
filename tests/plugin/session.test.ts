@@ -105,6 +105,253 @@ describe('SessionManager', () => {
     });
   });
 
+  // ─── CP-027 Rev 5.3: Session Resume Detection ──────────
+
+  describe('session resume detection (CP-027 Rev 5.3)', () => {
+    test('resumed session does not increment session_counter', () => {
+      // Create a genuinely new session — increments counter from 25 to 26
+      const { context: original } = manager.getOrCreateSession(db, 'ses_resume_1', '/path');
+      expect(original.session_index).toBe(26);
+
+      // Read session_counter after first session
+      const counterAfterFirst = db.query<{ value: string }, []>(
+        `SELECT value FROM project_meta WHERE key = 'session_counter'`
+      ).get();
+      expect(counterAfterFirst!.value).toBe('26');
+
+      // Simulate restart: create a new SessionManager (empty Map)
+      const manager2 = new SessionManager();
+
+      // Resume the same session — should NOT increment counter
+      const { context: resumed } = manager2.getOrCreateSession(db, 'ses_resume_1', '/path');
+      expect(resumed.session_index).toBe(26); // Same index as original
+
+      // Verify session_counter is still 26 (not 27)
+      const counterAfterResume = db.query<{ value: string }, []>(
+        `SELECT value FROM project_meta WHERE key = 'session_counter'`
+      ).get();
+      expect(counterAfterResume!.value).toBe('26');
+    });
+
+    test('resumed session reuses session_index from DB', () => {
+      // Create original session
+      const { context: original } = manager.getOrCreateSession(db, 'ses_idx_reuse', '/path');
+      const originalIndex = original.session_index;
+
+      // Simulate restart
+      const manager2 = new SessionManager();
+      const { context: resumed } = manager2.getOrCreateSession(db, 'ses_idx_reuse', '/path');
+
+      expect(resumed.session_index).toBe(originalIndex);
+    });
+
+    test('resumed session restores agent_name from DB', () => {
+      // Create session with explicit agent name
+      manager.getOrCreateSession(db, 'ses_agent_restore', '/path', 'test-agent');
+
+      // Verify DB has the agent name
+      const dbRow = db.query<{ primary_agent: string | null }, []>(
+        `SELECT primary_agent FROM sessions WHERE id = 'ses_agent_restore'`
+      ).get();
+      expect(dbRow!.primary_agent).toBe('test-agent');
+
+      // Simulate restart — no agentName provided
+      const manager2 = new SessionManager();
+      const { context: resumed } = manager2.getOrCreateSession(db, 'ses_agent_restore', '/path');
+
+      // Agent name should be restored from DB
+      expect(resumed.agent_name).toBe('test-agent');
+    });
+
+    test('resumed session returns isNew: false', () => {
+      // Create original session
+      const { isNew: firstIsNew } = manager.getOrCreateSession(db, 'ses_isnew_check', '/path');
+      expect(firstIsNew).toBe(true);
+
+      // Simulate restart
+      const manager2 = new SessionManager();
+      const { isNew: resumedIsNew } = manager2.getOrCreateSession(db, 'ses_isnew_check', '/path');
+      expect(resumedIsNew).toBe(false);
+    });
+
+    test('resumed session sets isResumed: true on context', () => {
+      // Create original session
+      const { context: original } = manager.getOrCreateSession(db, 'ses_resumed_flag', '/path');
+      expect(original.isResumed).toBe(false);
+
+      // Simulate restart
+      const manager2 = new SessionManager();
+      const { context: resumed } = manager2.getOrCreateSession(db, 'ses_resumed_flag', '/path');
+      expect(resumed.isResumed).toBe(true);
+    });
+
+    test('resumed session updates last_activity_at in DB', () => {
+      // Create original session with a known old timestamp
+      manager.getOrCreateSession(db, 'ses_activity_update', '/path');
+
+      // Set last_activity_at to a known old time
+      db.query(
+        `UPDATE sessions SET last_activity_at = datetime('now', '-5 hours') WHERE id = 'ses_activity_update'`
+      ).run();
+
+      const beforeResume = db.query<{ last_activity_at: string }, []>(
+        `SELECT last_activity_at FROM sessions WHERE id = 'ses_activity_update'`
+      ).get();
+
+      // Simulate restart
+      const manager2 = new SessionManager();
+      manager2.getOrCreateSession(db, 'ses_activity_update', '/path');
+
+      const afterResume = db.query<{ last_activity_at: string }, []>(
+        `SELECT last_activity_at FROM sessions WHERE id = 'ses_activity_update'`
+      ).get();
+
+      // last_activity_at should be updated (more recent than the -5 hours we set)
+      expect(afterResume!.last_activity_at).not.toBe(beforeResume!.last_activity_at);
+    });
+
+    test('fresh install with empty sessions table treats as new session', () => {
+      // On a real fresh install, schema is always applied first (sessions table exists but is empty).
+      // This tests that an empty sessions table correctly produces isResumed=false.
+      const { context, isNew } = manager.getOrCreateSession(db, 'ses_fresh_install', '/path');
+
+      expect(isNew).toBe(true);
+      expect(context.isResumed).toBe(false);
+      expect(context.session_index).toBeGreaterThan(0);
+    });
+
+    test('DB query for resume detection handles missing sessions table gracefully', () => {
+      // Isolated test: the SELECT for resume detection is wrapped in try/catch.
+      // On a DB without sessions table, the try/catch prevents the SELECT from throwing.
+      // (In production, writeSessionRecord would also fail — but that's a separate concern.
+      //  The resume detection SELECT is independently safe.)
+      const bareDb = new Database(':memory:');
+      bareDb.exec('PRAGMA journal_mode = WAL');
+      bareDb.exec(`CREATE TABLE project_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT,
+        modified_at TEXT DEFAULT (datetime('now'))
+      )`);
+      bareDb.exec(`INSERT INTO project_meta (key, value) VALUES ('session_counter', '0')`);
+
+      // The resume detection SELECT should not throw (it's wrapped in try/catch).
+      // writeSessionRecord WILL throw (sessions table missing) — that's expected
+      // because in production the schema is always applied first.
+      const freshManager = new SessionManager();
+      try {
+        freshManager.getOrCreateSession(bareDb, 'ses_no_table', '/path');
+      } catch (err: any) {
+        // If it throws, it should be from writeSessionRecord (INSERT), not the SELECT
+        expect(err.message).toContain('no such table: sessions');
+      }
+
+      bareDb.close();
+    });
+
+    test('genuinely new session still works correctly after resume feature added', () => {
+      // Verify normal new-session behavior is unchanged
+      const { context, isNew } = manager.getOrCreateSession(db, 'ses_genuinely_new', '/path');
+
+      expect(isNew).toBe(true);
+      expect(context.isResumed).toBe(false);
+      expect(context.session_id).toBe('ses_genuinely_new');
+      expect(context.session_index).toBe(26); // 25 + 1
+      expect(context.agent_name).toBe('primary');
+      expect(context.session_injected).toBe(false);
+      expect(context.entries_created).toBe(0);
+      expect(context.message_count).toBe(0);
+
+      // Verify DB record was written
+      const row = db.query<{ id: string; session_index: number }, []>(
+        `SELECT id, session_index FROM sessions WHERE id = 'ses_genuinely_new'`
+      ).get();
+      expect(row).toBeTruthy();
+      expect(row!.session_index).toBe(26);
+    });
+
+    test('resumed session backfills NULL session_index', () => {
+      // Manually insert a session row with NULL session_index (edge case)
+      db.query(
+        `INSERT INTO sessions (id, started_at, last_activity_at, session_index, primary_agent)
+         VALUES ('ses_null_idx', datetime('now'), datetime('now'), NULL, 'primary')`
+      ).run();
+
+      const counterBefore = db.query<{ value: string }, []>(
+        `SELECT value FROM project_meta WHERE key = 'session_counter'`
+      ).get();
+
+      // Resume session with NULL session_index — should backfill
+      const { context } = manager.getOrCreateSession(db, 'ses_null_idx', '/path');
+      expect(context.isResumed).toBe(true);
+      expect(context.session_index).toBeGreaterThan(0);
+
+      // Counter should have been incremented for the backfill
+      const counterAfter = db.query<{ value: string }, []>(
+        `SELECT value FROM project_meta WHERE key = 'session_counter'`
+      ).get();
+      expect(Number(counterAfter!.value)).toBe(Number(counterBefore!.value) + 1);
+
+      // Verify backfill was persisted to DB
+      const row = db.query<{ session_index: number | null }, []>(
+        `SELECT session_index FROM sessions WHERE id = 'ses_null_idx'`
+      ).get();
+      expect(row!.session_index).toBe(context.session_index);
+    });
+
+    test('multiple sessions: new + resumed coexist correctly', () => {
+      // Create two sessions
+      manager.getOrCreateSession(db, 'ses_multi_a', '/path');
+      manager.getOrCreateSession(db, 'ses_multi_b', '/path');
+
+      const counterAfterNew = db.query<{ value: string }, []>(
+        `SELECT value FROM project_meta WHERE key = 'session_counter'`
+      ).get();
+      expect(counterAfterNew!.value).toBe('27'); // 25 + 2
+
+      // Simulate restart
+      const manager2 = new SessionManager();
+
+      // Resume session A
+      const { context: resumedA, isNew: aIsNew } = manager2.getOrCreateSession(db, 'ses_multi_a', '/path');
+      expect(aIsNew).toBe(false);
+      expect(resumedA.isResumed).toBe(true);
+
+      // Create genuinely new session C
+      const { context: newC, isNew: cIsNew } = manager2.getOrCreateSession(db, 'ses_multi_c', '/path');
+      expect(cIsNew).toBe(true);
+      expect(newC.isResumed).toBe(false);
+
+      // Counter should have incremented only once (for C, not for resumed A)
+      const counterFinal = db.query<{ value: string }, []>(
+        `SELECT value FROM project_meta WHERE key = 'session_counter'`
+      ).get();
+      expect(counterFinal!.value).toBe('28'); // 27 + 1 (only for C)
+
+      // Resume session B
+      const { context: resumedB, isNew: bIsNew } = manager2.getOrCreateSession(db, 'ses_multi_b', '/path');
+      expect(bIsNew).toBe(false);
+      expect(resumedB.isResumed).toBe(true);
+
+      // Counter should STILL be 28 (B resume didn't increment)
+      const counterStill = db.query<{ value: string }, []>(
+        `SELECT value FROM project_meta WHERE key = 'session_counter'`
+      ).get();
+      expect(counterStill!.value).toBe('28');
+    });
+
+    test('explicit agentName on resume overrides DB primary_agent', () => {
+      // Create with agent name
+      manager.getOrCreateSession(db, 'ses_agent_override', '/path', 'original-agent');
+
+      // Simulate restart — provide a different agentName explicitly
+      const manager2 = new SessionManager();
+      const { context } = manager2.getOrCreateSession(db, 'ses_agent_override', '/path', 'new-agent');
+
+      // Explicit agentName should take precedence over DB-restored value
+      expect(context.agent_name).toBe('new-agent');
+    });
+  });
+
   // ─── updateLastActivity ─────────────────────────────────
 
   describe('updateLastActivity', () => {

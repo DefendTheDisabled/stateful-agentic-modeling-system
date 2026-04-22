@@ -297,6 +297,8 @@ export class MessageHandler {
     // ─── CP-027: Primary session detection + backup check (fire-and-forget) ─
     // Runs AFTER injection so it doesn't delay session start.
     // Non-blocking — errors caught and logged.
+    // CP-027 Rev 5.3: Resumed sessions skip counter increment and modulo trigger,
+    // but still run calendar ceiling and bootstrap (time-based, not count-based).
     const backupConfig = this.deps.backupConfig;
     if (backupConfig) {
       try {
@@ -305,48 +307,86 @@ export class MessageHandler {
         const isPrimary = !treeNode?.parentSessionId;
 
         if (isPrimary) {
-          const primaryCount = incrementPrimarySessionCounter(this.deps.db);
-          samsDebug.debug('backup', 'Primary session detected', {
-            sessionId: context.session_id,
-            primaryCount,
-            backupEnabled: backupConfig.enabled,
-          });
+          if (!context.isResumed) {
+            // Genuinely new primary session — full backup logic
+            const primaryCount = incrementPrimarySessionCounter(this.deps.db);
+            samsDebug.debug('backup', 'Primary session detected', {
+              sessionId: context.session_id,
+              primaryCount,
+              backupEnabled: backupConfig.enabled,
+            });
 
-          if (backupConfig.enabled) {
-            const projectRoot = this.deps.projectRoot ?? this.deps.projectPath;
-            const vecAvailable = this.deps.vecAvailable ?? false;
+            if (backupConfig.enabled) {
+              const projectRoot = this.deps.projectRoot ?? this.deps.projectPath;
+              const vecAvailable = this.deps.vecAvailable ?? false;
 
-            // Bootstrap check (first backup ever for a DB with entries)
-            if (shouldBootstrapBackup(this.deps.db)) {
-              samsDebug.info('backup', 'Bootstrap backup triggered — first backup for existing DB');
-              await performBackup(
-                this.deps.db, context.session_index, backupConfig,
-                projectRoot, vecAvailable, true,
-              );
-            }
-
-            // Modulo trigger
-            if (primaryCount % backupConfig.sessionInterval === 0) {
-              await checkAndRunBackup(
-                this.deps.db, context.session_index, primaryCount,
-                backupConfig, projectRoot, vecAvailable,
-              );
-            }
-
-            // Calendar ceiling trigger (independent of modulo)
-            await checkCalendarCeiling(
-              this.deps.db, context.session_index, backupConfig,
-              projectRoot, vecAvailable,
-            );
-
-            // Federation piggyback
-            if (this.deps.federationDb && this.deps.projectRoot) {
-              // Walk up from projectRoot to find federation root (.sams/ parent)
-              const fedRoot = this.resolveFederationRoot();
-              if (fedRoot) {
-                await checkFederationBackup(
-                  this.deps.federationDb, backupConfig, fedRoot,
+              // Bootstrap check (first backup ever for a DB with entries)
+              if (shouldBootstrapBackup(this.deps.db)) {
+                samsDebug.info('backup', 'Bootstrap backup triggered — first backup for existing DB');
+                await performBackup(
+                  this.deps.db, context.session_index, backupConfig,
+                  projectRoot, vecAvailable, true,
                 );
+              }
+
+              // Modulo trigger
+              if (primaryCount % backupConfig.sessionInterval === 0) {
+                await checkAndRunBackup(
+                  this.deps.db, context.session_index, primaryCount,
+                  backupConfig, projectRoot, vecAvailable,
+                );
+              }
+
+              // Calendar ceiling trigger (independent of modulo)
+              await checkCalendarCeiling(
+                this.deps.db, context.session_index, backupConfig,
+                projectRoot, vecAvailable,
+              );
+
+              // Federation piggyback
+              if (this.deps.federationDb && this.deps.projectRoot) {
+                const fedRoot = this.resolveFederationRoot();
+                if (fedRoot) {
+                  await checkFederationBackup(
+                    this.deps.federationDb, backupConfig, fedRoot,
+                  );
+                }
+              }
+            }
+          } else {
+            // CP-027 Rev 5.3: Resumed session — skip counter increment and modulo trigger
+            // BUT still run calendar ceiling and bootstrap (time-based, not count-based)
+            samsDebug.debug('backup', 'Resumed primary session — skipping counter increment', {
+              sessionId: context.session_id,
+            });
+
+            if (backupConfig.enabled) {
+              const projectRoot = this.deps.projectRoot ?? this.deps.projectPath;
+              const vecAvailable = this.deps.vecAvailable ?? false;
+
+              // Bootstrap check still runs on resumes
+              if (shouldBootstrapBackup(this.deps.db)) {
+                samsDebug.info('backup', 'Bootstrap backup triggered on resumed session');
+                await performBackup(
+                  this.deps.db, context.session_index, backupConfig,
+                  projectRoot, vecAvailable, true,
+                );
+              }
+
+              // Calendar ceiling trigger still runs (time-based)
+              await checkCalendarCeiling(
+                this.deps.db, context.session_index, backupConfig,
+                projectRoot, vecAvailable,
+              );
+
+              // Federation piggyback still runs
+              if (this.deps.federationDb && this.deps.projectRoot) {
+                const fedRoot = this.resolveFederationRoot();
+                if (fedRoot) {
+                  await checkFederationBackup(
+                    this.deps.federationDb, backupConfig, fedRoot,
+                  );
+                }
               }
             }
           }

@@ -397,6 +397,8 @@ export interface SessionContext {
   activityFlushCount?: number;
   /** Ignore tracking for undo-affected entries (§6.11.7) */
   ignoreTracking?: Set<string>;
+  /** CP-027 Rev 5.3: True if session was resumed after process restart (DB lookup) */
+  isResumed?: boolean;
 }
 
 /** Session node in the session tree (§2.7) */

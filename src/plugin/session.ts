@@ -60,15 +60,41 @@ export class SessionManager {
       return { context: existing, isNew: false };
     }
 
-    // New session — increment session_counter atomically (HM-01-008)
-    const sessionIndex = this.incrementSessionCounter(db);
+    // CP-027 Rev 5.3: Check if session already exists in DB (resumed after restart)
+    let existingInDb: { id: string; session_index: number | null; primary_agent: string | null } | null = null;
+    try {
+      existingInDb = db.query<{ id: string; session_index: number | null; primary_agent: string | null }, [string]>(
+        'SELECT id, session_index, primary_agent FROM sessions WHERE id = ?'
+      ).get(sessionId) ?? null;
+    } catch {
+      // Table may not exist on fresh install — treat as new session
+    }
+    const isResumed = !!existingInDb;
+
+    // Only increment session_counter for genuinely new sessions
+    let sessionIndex: number;
+    if (isResumed) {
+      // Reuse existing session_index from DB; backfill if NULL
+      if (existingInDb!.session_index != null) {
+        sessionIndex = existingInDb!.session_index;
+      } else {
+        sessionIndex = this.incrementSessionCounter(db);
+        // Persist the backfilled session_index
+        try {
+          db.query('UPDATE sessions SET session_index = ? WHERE id = ? AND session_index IS NULL')
+            .run(sessionIndex, sessionId);
+        } catch { /* non-critical */ }
+      }
+    } else {
+      sessionIndex = this.incrementSessionCounter(db);
+    }
 
     const context: SessionContext = {
       session_id: sessionId,
       project_path: projectPath,
       session_index: sessionIndex,
       session_injected: false,
-      agent_name: agentName ?? 'primary',
+      agent_name: agentName ?? (isResumed ? existingInDb!.primary_agent ?? 'primary' : 'primary'),
       entries_created: 0,
       entries_modified: 0,
       entries_accessed: 0,
@@ -82,16 +108,26 @@ export class SessionManager {
       last_critical_check_at: null,
       message_count: 0,
       activityFlushCount: 0,
+      isResumed,
     };
 
     this.sessions.set(sessionId, context);
 
-    // Write session record to DB (§3.16 step 3)
+    // Write session record to DB (§3.16 step 3) — INSERT OR IGNORE is a no-op for resumed sessions
     this.writeSessionRecord(db, context);
 
-    samsDebug.info('session', 'Session created', { sessionId, sessionIndex, source: agentName ? 'event' : 'messages.transform' });
+    // CP-027 Rev 5.3: For resumed sessions, immediately update last_activity_at
+    // to prevent incorrect orphan closure on quick re-crash
+    if (isResumed) {
+      try {
+        db.query('UPDATE sessions SET last_activity_at = datetime("now") WHERE id = ?')
+          .run(sessionId);
+      } catch { /* non-critical */ }
+    }
 
-    return { context, isNew: true };
+    samsDebug.info('session', isResumed ? 'Session resumed' : 'Session created', { sessionId, sessionIndex, isResumed, source: agentName ? 'event' : 'messages.transform' });
+
+    return { context, isNew: !isResumed };
   }
 
   /**
