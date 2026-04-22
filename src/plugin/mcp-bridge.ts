@@ -216,10 +216,14 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         const projectRow = db.query<{ value: string }, [string]>(
           'SELECT value FROM project_meta WHERE key = ?'
         ).get('project_id');
+        const uuidRow = db.query<{ value: string }, [string]>(
+          'SELECT value FROM project_meta WHERE key = ?'
+        ).get('project_uuid');
         const searchContext = {
           session_index: sessionContext?.session_index ?? 1,
           current_phase: phaseRow?.value ?? null,
           project_id: projectRow?.value ?? sessionContext?.project_path ?? 'local',
+          project_uuid: uuidRow?.value ?? undefined,
         };
         const result = await hybridSearch(db, params as unknown as SearchInput, embeddingProvider, searchContext, vecAvailable, federationDb);
         // CP-030.03: Testing Effect for MCP bridge — log Mode 3 retrievals
@@ -254,9 +258,19 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     {
       name: 'sams_get_context',
       description: 'Get injection context (Tier 1 + Tier 2 state for session)',
-      inputSchema: { type: 'object', properties: {} },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          project_id: { type: 'string', description: 'Project identifier' },
+          max_tokens: { type: 'integer', description: 'Maximum injection tokens' },
+          user_prompt: { type: 'string', description: 'Current user prompt for content-gate scoring' },
+          session_id: { type: 'string', description: 'Session ID for boundary detection' },
+          include_archived: { type: 'boolean', description: 'Include archived entries' },
+        },
+        required: [],
+      },
       handler: async (params) => {
-        return await getContext(db, params as unknown as GetContextInput, embeddingProvider ?? undefined, sessionContext);
+        return await getContext(db, params as unknown as GetContextInput, embeddingProvider ?? undefined, sessionContext, federationDb);
       },
     },
     {

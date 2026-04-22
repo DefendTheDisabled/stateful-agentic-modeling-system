@@ -6,7 +6,7 @@ import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { bootstrapProject, resumeAfterInactivity } from '../../src/migration/bootstrap.js';
+import { bootstrapProject } from '../../src/migration/bootstrap.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { applySchema } from '../../src/core/schema.js';
@@ -318,99 +318,4 @@ describe('bootstrapProject — federation', () => {
   });
 });
 
-// ─── resumeAfterInactivity tests ────────────────────────────
 
-describe('resumeAfterInactivity', () => {
-  let db: Database;
-
-  beforeEach(() => {
-    const testDb = createTestDb();
-    db = testDb.db;
-    seedProjectMeta(db, 'resume-test');
-  });
-
-  afterEach(() => {
-    cleanupDb(db);
-  });
-
-  test('does nothing when days < 14', () => {
-    resumeAfterInactivity(db, 10);
-
-    const override = db.query<{ value: string }, []>(
-      `SELECT value FROM project_meta WHERE key = 'scoring_weight_override'`
-    ).get();
-
-    expect(override).toBeFalsy(); // No override set
-  });
-
-  test('sets scoring weight override when days >= 14', () => {
-    resumeAfterInactivity(db, 21);
-
-    const override = db.query<{ value: string }, []>(
-      `SELECT value FROM project_meta WHERE key = 'scoring_weight_override'`
-    ).get();
-
-    expect(override).toBeTruthy();
-    const weights = JSON.parse(override!.value);
-    expect(weights.retrieval_strength).toBe(0.25);
-    expect(weights.storage_strength).toBe(0.35);
-  });
-
-  test('records resume timestamp', () => {
-    resumeAfterInactivity(db, 30);
-
-    const resumeAt = db.query<{ value: string }, []>(
-      `SELECT value FROM project_meta WHERE key = 'last_resume_at'`
-    ).get();
-
-    expect(resumeAt).toBeTruthy();
-    expect(resumeAt!.value).toBeTruthy();
-  });
-
-  test('records inactivity days', () => {
-    resumeAfterInactivity(db, 45);
-
-    const days = db.query<{ value: string }, []>(
-      `SELECT value FROM project_meta WHERE key = 'resume_inactivity_days'`
-    ).get();
-
-    expect(days).toBeTruthy();
-    expect(days!.value).toBe('45');
-  });
-
-  test('flags stale Tier 1 entries older than 30 days', () => {
-    // Insert a stale Tier 1 entry (modified >30 days ago)
-    db.run(
-      `INSERT INTO state_entries (
-        entry_id, type, content, actor_type,
-        injection_priority, modified_at, confidence
-      ) VALUES (
-        'resume-test:99', 'constraint', 'Old constraint',
-        'system', 'ALWAYS_LOADED',
-        datetime('now', '-60 days'), 0.9
-      )`
-    );
-
-    resumeAfterInactivity(db, 20);
-
-    const entry = db.query<{ metadata: string | null }, []>(
-      `SELECT metadata FROM state_entries WHERE entry_id = 'resume-test:99'`
-    ).get();
-
-    expect(entry).toBeTruthy();
-    if (entry!.metadata) {
-      const meta = JSON.parse(entry!.metadata);
-      expect(meta.stale_flag).toBe('true');
-    }
-  });
-
-  test('handles exactly 14 days threshold', () => {
-    resumeAfterInactivity(db, 14);
-
-    const override = db.query<{ value: string }, []>(
-      `SELECT value FROM project_meta WHERE key = 'scoring_weight_override'`
-    ).get();
-
-    expect(override).toBeTruthy(); // Should trigger at exactly 14
-  });
-});

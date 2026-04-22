@@ -16,10 +16,7 @@ import { initializeProjectDatabase } from '../core/migrations.js';
 import { openFederation, registerProject } from '../core/federation.js';
 import { writeEntry } from '../write/tools.js';
 import type { EmbeddingProvider, WriteInput, WriteOutput, MigrationResult } from '../types.js';
-import {
-  INACTIVITY_RESUME_THRESHOLD_DAYS,
-  INACTIVITY_WEIGHTS,
-} from '../constants.js';
+
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -324,70 +321,6 @@ function extractSection(content: string, headingPattern: RegExp): string | null 
 
   const trimmed = section.trim();
   return trimmed.length > 10 ? trimmed : null;
-}
-
-// ─── resumeAfterInactivity ──────────────────────────────────
-
-/**
- * Adjust accessibility weights for resume after inactivity (§6.6 Scenario C).
- *
- * When a project resumes after >14 days of inactivity:
- * 1. Adjust scoring weights: increase storage_strength weight (0.20→0.35),
- *    decrease retrieval_strength weight (0.40→0.25)
- * 2. Suppress entries with storage_strength < 1.5 from Tier 2 auto-load
- * 3. Flag stale Tier 1 entries (last confirmed >30 days ago)
- * 4. Update project_meta with resume timestamp
- *
- * NOTE: Weight adjustment is stored in project_meta for the scoring pipeline
- * to pick up. The actual weight application happens in the scoring CTE at query time.
- */
-export function resumeAfterInactivity(db: Database, daysSinceLastActive: number): void {
-  if (daysSinceLastActive < INACTIVITY_RESUME_THRESHOLD_DAYS) {
-    return; // No adjustment needed
-  }
-
-  const now = new Date().toISOString().replace(/\.\d{3}Z$/, '');
-
-  // Store adjusted weights in project_meta for the scoring pipeline
-  const adjustedWeights = JSON.stringify(INACTIVITY_WEIGHTS);
-
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    // Update or insert weight overrides
-    db.run(
-      `INSERT OR REPLACE INTO project_meta (key, value, modified_at)
-       VALUES ('scoring_weight_override', ?, datetime('now'))`,
-      [adjustedWeights]
-    );
-
-    // Record resume event
-    db.run(
-      `INSERT OR REPLACE INTO project_meta (key, value, modified_at)
-       VALUES ('last_resume_at', ?, datetime('now'))`,
-      [now]
-    );
-
-    // Record days since last active
-    db.run(
-      `INSERT OR REPLACE INTO project_meta (key, value, modified_at)
-       VALUES ('resume_inactivity_days', ?, datetime('now'))`,
-      [String(daysSinceLastActive)]
-    );
-
-    // Flag stale Tier 1 entries (last confirmed >30 days ago)
-    db.run(
-      `UPDATE state_entries
-       SET metadata = json_set(COALESCE(metadata, '{}'), '$.stale_flag', 'true')
-       WHERE injection_priority = 'ALWAYS_LOADED'
-         AND invalid_at IS NULL
-         AND modified_at < datetime('now', '-30 days')`
-    );
-
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
 }
 
 // ─── Helpers ────────────────────────────────────────────────

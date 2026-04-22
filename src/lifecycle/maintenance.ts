@@ -379,8 +379,9 @@ export async function runProgrammaticMaintenance(
             SELECT AVG(session_gap)
             FROM (
               SELECT
-                ABS(rf2.id - rf1.id) AS session_gap
+                ABS(s2.session_index - s1.session_index) AS session_gap
               FROM retrieval_feedback rf1
+              JOIN sessions s1 ON rf1.session_id = s1.id
               JOIN retrieval_feedback rf2
                 ON rf2.state_entry_id = rf1.state_entry_id
                 AND rf2.id = (
@@ -388,10 +389,13 @@ export async function runProgrammaticMaintenance(
                   FROM retrieval_feedback rf3
                   WHERE rf3.state_entry_id = rf1.state_entry_id
                     AND rf3.id > rf1.id
+                    AND rf3.useful_score >= 0.1
                 )
+              JOIN sessions s2 ON rf2.session_id = s2.id
               WHERE rf1.state_entry_id = state_entries.id
                 AND rf1.useful_score >= 0.1
-                AND rf2.useful_score >= 0.1
+                AND s1.session_index IS NOT NULL
+                AND s2.session_index IS NOT NULL
             )
           )
           WHERE invalid_at IS NULL

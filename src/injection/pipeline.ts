@@ -162,8 +162,19 @@ export async function getContext(
       ).all(projectUuid);
 
       for (const row of rows) {
+        // Resolve from_project_id UUID to human-readable name
+        let fromProjectName = row.from_project_id;
+        try {
+          const nameRow = federationDb.query<{ name: string }, [string]>(
+            'SELECT name FROM projects WHERE id = ?'
+          ).get(row.from_project_id);
+          if (nameRow) fromProjectName = nameRow.name;
+        } catch {
+          // Non-fatal — use raw ID as fallback
+        }
+
         notifications.push({
-          from_project: row.from_project_id,
+          from_project: fromProjectName,
           type: row.notification_type as 'info' | 'action_required' | 'fyi',
           content: row.content,
           created_at: row.created_at,
