@@ -155,6 +155,12 @@ const DEFAULT_SAMS_JSON = {
   // State-manager is always implicitly included regardless of this setting.
   sams_excluded_agents: [] as string[],
   injection_max_tokens: 25000,
+  // Backup settings (CP-027)
+  backup_enabled: true,
+  backup_session_interval: 5,
+  backup_max_age_days: 7,
+  backup_max_count: 10,
+  backup_path: null as string | null,
 };
 
 /**
@@ -173,6 +179,38 @@ export function createDefaultSamsConfig(globalPath: string): void {
     writeFileSync(globalPath, JSON.stringify(DEFAULT_SAMS_JSON, null, 2) + '\n', 'utf-8');
   } catch {
     // Silently ignore — config creation is best-effort
+  }
+}
+
+/**
+ * Backfill missing default keys into an existing sams.json file.
+ * Adds keys from DEFAULT_SAMS_JSON that are absent in the file without
+ * overwriting any user-configured values. This ensures new config options
+ * (e.g., backup settings added in CP-027) become visible and adjustable
+ * in existing installations without requiring manual editing.
+ *
+ * Best-effort: silently ignores read/write failures.
+ */
+export function backfillConfigDefaults(configPath: string): void {
+  try {
+    if (!existsSync(configPath)) return;
+    const raw = readFileSync(configPath, 'utf-8');
+    const existing = JSON.parse(raw);
+    if (typeof existing !== 'object' || existing === null) return;
+
+    let changed = false;
+    for (const [key, value] of Object.entries(DEFAULT_SAMS_JSON)) {
+      if (!(key in existing)) {
+        existing[key] = value;
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      writeFileSync(configPath, JSON.stringify(existing, null, 2) + '\n', 'utf-8');
+    }
+  } catch {
+    // Silently ignore — backfill is best-effort
   }
 }
 
@@ -334,6 +372,10 @@ export function resolveConfig(projectPath: string): SamsConfig {
       createDefaultSamsConfig(globalPath);
       globalOverrides = readJsonFile(globalPath);
     }
+  } else if (globalOverrides) {
+    // Existing config — backfill any missing default keys (e.g., backup settings added in CP-027)
+    backfillConfigDefaults(globalPath);
+    globalOverrides = readJsonFile(globalPath); // Re-read after backfill
   }
   if (globalOverrides) {
     config = applyOverrides(config, globalOverrides);
@@ -346,6 +388,10 @@ export function resolveConfig(projectPath: string): SamsConfig {
     if (!customOverrides && !existsSync(customPath)) {
       // Auto-create only if file truly doesn't exist (same protection as global path)
       createDefaultSamsConfig(customPath);
+      customOverrides = readJsonFile(customPath);
+    } else if (customOverrides) {
+      // Existing config — backfill missing default keys
+      backfillConfigDefaults(customPath);
       customOverrides = readJsonFile(customPath);
     }
     if (customOverrides) {
