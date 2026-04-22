@@ -38,10 +38,13 @@ const output = meaningful.map((seg, i) => ({
   content: seg.content,
 }));
 
-// Write individual batch files
+// Write individual batch files to per-file subdirectory
+// Fix: uses source filename as subdirectory to prevent overwrite when
+// segmenting multiple files from the same project directory.
 const BATCH_SIZE = 20;
 const numBatches = Math.ceil(output.length / BATCH_SIZE);
-const outputDir = join(dirname(resolvedSource), '.migration-batches');
+const sourceBasename = basename(resolvedSource, '.md');
+const outputDir = join(dirname(resolvedSource), '.migration-batches', sourceBasename);
 if (!existsSync(outputDir)) mkdirSync(outputDir, { recursive: true });
 
 // Also write the full segments file for reference
