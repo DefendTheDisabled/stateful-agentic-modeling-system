@@ -226,8 +226,11 @@ export class SessionManager {
         db.query(
           'UPDATE sessions SET parent_session_id = ? WHERE id = ?'
         ).run(callerSessionId, childSessionId);
-      } catch {
-        // Non-critical — session row may not exist yet (will be set on next getOrCreateSession)
+      } catch (err) {
+        // Non-critical — session row may not exist yet
+        samsDebug.debug('session', 'parent_session_id persist failed (non-critical)', {
+          error: err instanceof Error ? err.message : String(err), callerSessionId, childSessionId,
+        });
       }
     }
 

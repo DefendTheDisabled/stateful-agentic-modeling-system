@@ -127,7 +127,8 @@ export function shouldBootstrapBackup(db: Database): boolean {
       "SELECT COUNT(*) as c FROM state_entries WHERE invalid_at IS NULL"
     ).get();
     return (row?.c ?? 0) > 0;
-  } catch {
+  } catch (err) {
+    samsDebug.warn('backup', 'Bootstrap check query failed', { error: err instanceof Error ? err.message : String(err) });
     return false;
   }
 }
@@ -167,15 +168,19 @@ export async function performBackup(
   config: BackupConfig,
   projectRoot: string,
   vecAvailable: boolean,
+  force: boolean = false,
 ): Promise<BackupResult | null> {
+  // CP-027 audit F9: Defensive config.enabled check
+  if (!config.enabled) return null;
+
   // Duplicate guard: skip if already backed up this session (uses global session_index)
   if (alreadyBackedUpThisSession(db, sessionIndex)) {
     samsDebug.debug('backup', 'Skipping backup — already backed up this session', { sessionIndex });
     return null;
   }
 
-  // Change detection: skip if no state changes since last backup
-  if (!hasChangesSinceLastBackup(db)) {
+  // Change detection: skip if no state changes since last backup (unless force for bootstrap)
+  if (!force && !hasChangesSinceLastBackup(db)) {
     samsDebug.debug('backup', 'Skipping backup — no changes since last backup', { sessionIndex });
     return null;
   }
@@ -199,6 +204,9 @@ export async function performBackup(
   try { unlinkSync(tmpPath); } catch { /* ignore */ }
 
   try {
+    // CP-027 audit F4: Capture change counter BEFORE snapshot to prevent drift
+    const snapshotChangeCounter = getMetaValue(db, 'backup_change_counter') ?? '0';
+
     // 1. VACUUM INTO to temp file
     const escapedPath = tmpPath.replace(/'/g, "''");
     db.exec(`VACUUM INTO '${escapedPath}'`);
@@ -257,12 +265,19 @@ export async function performBackup(
     const stat = statSync(backupPath);
     const sizeBytes = stat.size;
 
-    // 5. Update metadata in source DB
-    setMetaValue(db, 'last_backup_at', new Date().toISOString());
-    setMetaValue(db, 'last_backup_session_index', String(sessionIndex));
-    setMetaValue(db, 'last_backup_change_counter', getMetaValue(db, 'backup_change_counter') ?? '0');
+    // 5. Update metadata in source DB (transactional — CP-027 audit F4)
     const backupCount = parseInt(getMetaValue(db, 'backup_count') ?? '0', 10) + 1;
-    setMetaValue(db, 'backup_count', String(backupCount));
+    db.exec('BEGIN');
+    try {
+      setMetaValue(db, 'last_backup_at', new Date().toISOString());
+      setMetaValue(db, 'last_backup_session_index', String(sessionIndex));
+      setMetaValue(db, 'last_backup_change_counter', snapshotChangeCounter);
+      setMetaValue(db, 'backup_count', String(backupCount));
+      db.exec('COMMIT');
+    } catch (metaErr) {
+      db.exec('ROLLBACK');
+      throw metaErr;
+    }
 
     // 6. Enforce rotation
     const deleted = await enforceRotation(backupDir, config.maxCount);
@@ -329,6 +344,11 @@ export async function checkCalendarCeiling(
 
   // Check age
   const lastBackupDate = new Date(lastBackupAt);
+  // CP-027 audit F8: Guard against NaN from malformed date strings
+  if (isNaN(lastBackupDate.getTime())) {
+    samsDebug.warn('backup', 'Invalid last_backup_at date — skipping ceiling check', { lastBackupAt });
+    return null;
+  }
   const now = new Date();
   const daysSinceBackup = (now.getTime() - lastBackupDate.getTime()) / (1000 * 60 * 60 * 24);
 
@@ -347,6 +367,8 @@ export async function checkCalendarCeiling(
  * Returns list of deleted filenames.
  */
 export async function enforceRotation(backupDir: string, maxCount: number): Promise<string[]> {
+  // CP-027 audit F10: Clamp invalid maxCount
+  if (maxCount <= 0) return [];
   if (!existsSync(backupDir)) return [];
 
   const files = readdirSync(backupDir);
@@ -396,8 +418,8 @@ export async function checkFederationBackup(
       "SELECT value FROM user_preferences WHERE key = ?"
     ).get('federation_last_backup_at');
     lastBackupAt = row?.value ?? null;
-  } catch {
-    // user_preferences table may not exist or key may not exist
+  } catch (err) {
+    samsDebug.warn('backup', 'Federation backup metadata read failed', { error: err instanceof Error ? err.message : String(err) });
     return null;
   }
 
@@ -414,7 +436,8 @@ export async function checkFederationBackup(
       "SELECT value FROM user_preferences WHERE key = ?"
     ).get('federation_last_backup_change_counter');
     lastCounter = parseInt(lcRow?.value ?? '0', 10);
-  } catch {
+  } catch (err) {
+    samsDebug.warn('backup', 'Federation backup counter read failed', { error: err instanceof Error ? err.message : String(err) });
     return null;
   }
 
@@ -461,24 +484,24 @@ export async function checkFederationBackup(
     renameSync(tmpPath, backupPath);
     const stat = statSync(backupPath);
 
-    // Update federation metadata
+    // Update federation metadata (CP-027 audit F3: parameterized queries)
     try {
-      federationDb.exec(
-        `INSERT INTO user_preferences (key, value) VALUES ('federation_last_backup_at', '${new Date().toISOString()}')
+      federationDb.query(
+        `INSERT INTO user_preferences (key, value) VALUES (?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value`
-      );
-      federationDb.exec(
-        `INSERT INTO user_preferences (key, value) VALUES ('federation_last_backup_change_counter', '${changeCounter}')
+      ).run('federation_last_backup_at', new Date().toISOString());
+      federationDb.query(
+        `INSERT INTO user_preferences (key, value) VALUES (?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value`
-      );
+      ).run('federation_last_backup_change_counter', String(changeCounter));
       const countRow = federationDb.query<{ value: string }, [string]>(
         "SELECT value FROM user_preferences WHERE key = ?"
       ).get('federation_backup_count');
       const newCount = parseInt(countRow?.value ?? '0', 10) + 1;
-      federationDb.exec(
-        `INSERT INTO user_preferences (key, value) VALUES ('federation_backup_count', '${newCount}')
+      federationDb.query(
+        `INSERT INTO user_preferences (key, value) VALUES (?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value`
-      );
+      ).run('federation_backup_count', String(newCount));
     } catch (err) {
       samsDebug.warn('backup', 'Federation backup metadata update failed (non-fatal)', {
         error: err instanceof Error ? err.message : String(err),

@@ -167,6 +167,14 @@ export function registerProject(
        active = 1,
        last_accessed = datetime('now')`
   ).run(projectId, projectName ?? projectId, projectPath);
+
+  // CP-027 audit F1: Increment federation backup change counter
+  try {
+    fed.exec(
+      `INSERT INTO user_preferences (key, value) VALUES ('federation_backup_change_counter', '1')
+       ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`
+    );
+  } catch { /* non-fatal — user_preferences may not exist in test DBs */ }
 }
 
 /**
@@ -244,6 +252,14 @@ export function createRegistryEntry(
     entry.created_in_session ?? null,
     entry.created_in_project ?? null,
   );
+
+  // CP-027 audit F1: Increment federation backup change counter
+  try {
+    fed.exec(
+      `INSERT INTO user_preferences (key, value) VALUES ('federation_backup_change_counter', '1')
+       ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`
+    );
+  } catch { /* non-fatal — user_preferences may not exist in test DBs */ }
 
   const newId = Number(result.lastInsertRowid);
 
@@ -475,4 +491,12 @@ export function createCrossProjectNotification(
     sourceEntryId ?? entryId,
     `New cross-project entry: ${entryTitle} (${entryId}) from ${actorId}`,
   );
+
+  // CP-027 audit F1: Increment federation backup change counter
+  try {
+    fed.exec(
+      `INSERT INTO user_preferences (key, value) VALUES ('federation_backup_change_counter', '1')
+       ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`
+    );
+  } catch { /* non-fatal — user_preferences may not exist in test DBs */ }
 }

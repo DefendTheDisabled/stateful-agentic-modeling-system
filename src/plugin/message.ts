@@ -321,7 +321,7 @@ export class MessageHandler {
               samsDebug.info('backup', 'Bootstrap backup triggered — first backup for existing DB');
               await performBackup(
                 this.deps.db, context.session_index, backupConfig,
-                projectRoot, vecAvailable,
+                projectRoot, vecAvailable, true,
               );
             }
 

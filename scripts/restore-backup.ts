@@ -304,6 +304,11 @@ function restoreBackup(
 
       // Use VACUUM INTO for WAL-safe copy
       const srcDb = new Database(dbPath);
+      // CP-027 audit F6: Load sqlite-vec for vec0-enabled DBs
+      try {
+        const sqliteVec = require('sqlite-vec');
+        srcDb.loadExtension(sqliteVec.getLoadablePath());
+      } catch { /* vec0 may not be in use */ }
       try {
         const escapedPath = safetyPath.replace(/'/g, "''");
         srcDb.exec(`VACUUM INTO '${escapedPath}'`);
@@ -327,6 +332,10 @@ function restoreBackup(
     // Copy backup to temp location
     copyFileSync(backupPath, tmpPath);
 
+    // CP-027 audit F5: Platform-safe replacement (Windows can't rename over existing files)
+    if (existsSync(dbPath)) {
+      unlinkSync(dbPath);
+    }
     // Rename temp to final
     renameSync(tmpPath, dbPath);
     console.log('  ✓ Database restored');

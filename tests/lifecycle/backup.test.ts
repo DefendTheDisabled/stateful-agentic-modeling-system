@@ -426,7 +426,7 @@ describe('checkAndRunBackup', () => {
     expect(result).toBeNull();
   });
 
-  test('skips on modulo 0 (initial)', async () => {
+  test('triggers on modulo 0 (initial counter matches interval)', async () => {
     seedStateEntry(db);
     simulateChange(db);
 
