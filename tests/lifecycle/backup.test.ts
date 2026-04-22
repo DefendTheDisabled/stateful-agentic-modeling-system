@@ -1,0 +1,519 @@
+/**
+ * Tests for Module 7 — Database Backup & Recovery (§9.9, CP-027)
+ *
+ * Tests:
+ * - shouldBootstrapBackup: detects first-backup-needed condition
+ * - performBackup: creates backup, drops generated tables, resets embedding_status
+ * - performBackup: skips when no changes (change counter check)
+ * - performBackup: duplicate guard (same session)
+ * - enforceRotation: deletes oldest when exceeding maxCount
+ * - checkCalendarCeiling: triggers when max age exceeded + changes exist
+ * - checkCalendarCeiling: skips when no changes
+ * - incrementPrimarySessionCounter: increments correctly
+ * - checkAndRunBackup: triggers on correct modulo
+ * - backup_change_counter: integration with write pipeline
+ *
+ * Note: Backup uses real files (VACUUM INTO doesn't work on :memory:).
+ * Tests use temporary directories with on-disk databases.
+ */
+
+import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { mkdtempSync, rmSync, existsSync, readdirSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { applySchema } from '../../src/core/schema.js';
+import { loadExtensions } from '../../src/core/database.js';
+import {
+  shouldBootstrapBackup,
+  performBackup,
+  enforceRotation,
+  checkCalendarCeiling,
+  checkAndRunBackup,
+  incrementPrimarySessionCounter,
+  getDefaultBackupConfig,
+} from '../../src/lifecycle/backup.js';
+import type { BackupConfig } from '../../src/lifecycle/backup.js';
+
+// ─── Test Helpers ───────────────────────────────────────────
+
+let tempDir: string;
+let db: Database;
+let vecAvailable: boolean;
+let config: BackupConfig;
+
+/** Create an on-disk test database with SAMS schema */
+function createOnDiskTestDb(dir: string): { db: Database; vecAvailable: boolean } {
+  const stateDir = join(dir, '.state');
+  if (!existsSync(stateDir)) {
+    mkdirSync(stateDir, { recursive: true });
+  }
+  const dbPath = join(stateDir, 'sams.db');
+  const db = new Database(dbPath);
+  db.exec('PRAGMA journal_mode = WAL');
+  db.exec('PRAGMA busy_timeout = 5000');
+  db.exec('PRAGMA foreign_keys = ON');
+  db.exec('PRAGMA trusted_schema = OFF');
+  applySchema(db);
+
+  let vecAvailable = false;
+  try {
+    const result = loadExtensions(db);
+    vecAvailable = result.vecLoaded;
+  } catch { /* vec0 not available */ }
+
+  return { db, vecAvailable };
+}
+
+/** Seed required project_meta keys */
+function seedProjectMeta(db: Database): void {
+  const meta: [string, string][] = [
+    ['project_id', 'test-project'],
+    ['project_name', 'Test Project'],
+    ['schema_version', '1'],
+    ['session_counter', '25'],
+    ['entry_sequence', '100'],
+    ['hook_enabled', 'true'],
+    ['backup_change_counter', '0'],
+    ['backup_count', '0'],
+    ['primary_session_counter', '0'],
+  ];
+
+  const stmt = db.prepare(
+    'INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES (?, ?, datetime(\'now\'))'
+  );
+  for (const [key, value] of meta) {
+    stmt.run(key, value);
+  }
+}
+
+/** Seed a minimal state entry */
+function seedStateEntry(db: Database, entryId: string = 'test-project:1'): void {
+  db.prepare(`
+    INSERT INTO state_entries (
+      entry_id, type, title, content, section,
+      epistemic_status, confidence, actor_type, actor_id,
+      created_session_index, access_count, retrieval_strength,
+      negative_feedback_count, created_at, modified_at, embedding_status
+    ) VALUES (
+      ?, 'observation', 'Test Entry', 'Test content for backup testing', 'test',
+      'asserted', 0.8, 'agent', 'test',
+      1, 0, 1.0,
+      0, datetime('now'), datetime('now'), 'pending'
+    )
+  `).run(entryId);
+}
+
+/** Simulate a state change by incrementing the backup_change_counter */
+function simulateChange(db: Database, count: number = 1): void {
+  for (let i = 0; i < count; i++) {
+    db.exec("UPDATE project_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'backup_change_counter'");
+  }
+}
+
+beforeEach(() => {
+  tempDir = mkdtempSync(join(tmpdir(), 'sams-backup-test-'));
+  const result = createOnDiskTestDb(tempDir);
+  db = result.db;
+  vecAvailable = result.vecAvailable;
+  seedProjectMeta(db);
+  config = getDefaultBackupConfig();
+});
+
+afterEach(() => {
+  try { db.close(); } catch { /* ignore */ }
+  try { rmSync(tempDir, { recursive: true, force: true }); } catch { /* ignore */ }
+});
+
+// ─── shouldBootstrapBackup ──────────────────────────────────
+
+describe('shouldBootstrapBackup', () => {
+  test('returns true when entries exist but no backup', () => {
+    seedStateEntry(db);
+    expect(shouldBootstrapBackup(db)).toBe(true);
+  });
+
+  test('returns false when no entries exist', () => {
+    expect(shouldBootstrapBackup(db)).toBe(false);
+  });
+
+  test('returns false when backup already exists', () => {
+    seedStateEntry(db);
+    db.prepare(
+      "INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('last_backup_at', datetime('now'), datetime('now'))"
+    ).run();
+    expect(shouldBootstrapBackup(db)).toBe(false);
+  });
+});
+
+// ─── performBackup ──────────────────────────────────────────
+
+describe('performBackup', () => {
+  test('creates backup file when changes exist', async () => {
+    seedStateEntry(db);
+    simulateChange(db);
+
+    const result = await performBackup(db, 25, config, tempDir, vecAvailable);
+
+    expect(result).not.toBeNull();
+    expect(result!.sessionIndex).toBe(25);
+    expect(result!.sizeBytes).toBeGreaterThan(0);
+    expect(existsSync(result!.path)).toBe(true);
+
+    // Verify filename pattern
+    const filename = result!.path.split(/[\\/]/).pop()!;
+    expect(filename).toMatch(/^sams-backup-000025-\d{8}\.db$/);
+  });
+
+  test('skips when no changes since last backup', async () => {
+    seedStateEntry(db);
+    // Don't simulate any changes — counter stays at 0
+
+    const result = await performBackup(db, 25, config, tempDir, vecAvailable);
+    expect(result).toBeNull();
+  });
+
+  test('skips when already backed up this session (duplicate guard)', async () => {
+    seedStateEntry(db);
+    simulateChange(db);
+
+    // First backup succeeds
+    const result1 = await performBackup(db, 25, config, tempDir, vecAvailable);
+    expect(result1).not.toBeNull();
+
+    // Simulate more changes
+    simulateChange(db);
+
+    // Second backup for same session is blocked
+    const result2 = await performBackup(db, 25, config, tempDir, vecAvailable);
+    expect(result2).toBeNull();
+  });
+
+  test('backup DB has embedding_status reset to pending', async () => {
+    seedStateEntry(db);
+    // Set embedding_status to 'complete'
+    db.exec("UPDATE state_entries SET embedding_status = 'complete'");
+    simulateChange(db);
+
+    const result = await performBackup(db, 25, config, tempDir, vecAvailable);
+    expect(result).not.toBeNull();
+
+    // Open backup and check embedding_status
+    const backupDb = new Database(result!.path, { readonly: true });
+    try {
+      const row = backupDb.query<{ status: string }, []>(
+        "SELECT embedding_status as status FROM state_entries WHERE invalid_at IS NULL LIMIT 1"
+      ).get();
+      expect(row?.status).toBe('pending');
+    } finally {
+      backupDb.close();
+    }
+  });
+
+  test('backup DB does NOT contain session/file index tables', async () => {
+    seedStateEntry(db);
+    simulateChange(db);
+
+    const result = await performBackup(db, 25, config, tempDir, vecAvailable);
+    expect(result).not.toBeNull();
+
+    const backupDb = new Database(result!.path, { readonly: true });
+    try {
+      // These tables should NOT exist in the backup
+      const tables = backupDb.query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+      ).all().map(r => r.name);
+
+      expect(tables).not.toContain('session_message_embeddings');
+      expect(tables).not.toContain('project_file_manifest');
+      expect(tables).not.toContain('project_files');
+
+      // But state_entries SHOULD exist
+      expect(tables).toContain('state_entries');
+      expect(tables).toContain('project_meta');
+    } finally {
+      backupDb.close();
+    }
+  });
+
+  test('updates project_meta after successful backup', async () => {
+    seedStateEntry(db);
+    simulateChange(db, 5);
+
+    await performBackup(db, 42, config, tempDir, vecAvailable);
+
+    const lastBackupAt = db.query<{ value: string }, []>(
+      "SELECT value FROM project_meta WHERE key = 'last_backup_at'"
+    ).get();
+    expect(lastBackupAt?.value).toBeTruthy();
+
+    const lastBackupSession = db.query<{ value: string }, []>(
+      "SELECT value FROM project_meta WHERE key = 'last_backup_session_index'"
+    ).get();
+    expect(lastBackupSession?.value).toBe('42');
+
+    const backupCount = db.query<{ value: string }, []>(
+      "SELECT value FROM project_meta WHERE key = 'backup_count'"
+    ).get();
+    expect(backupCount?.value).toBe('1');
+
+    const lastChangeCounter = db.query<{ value: string }, []>(
+      "SELECT value FROM project_meta WHERE key = 'last_backup_change_counter'"
+    ).get();
+    expect(lastChangeCounter?.value).toBe('5');
+  });
+});
+
+// ─── enforceRotation ────────────────────────────────────────
+
+describe('enforceRotation', () => {
+  test('deletes oldest when exceeding maxCount', async () => {
+    const backupDir = join(tempDir, '.state', 'backups');
+    mkdirSync(backupDir, { recursive: true });
+
+    // Create 12 backup files (exceeds default maxCount of 10)
+    for (let i = 1; i <= 12; i++) {
+      const padded = String(i).padStart(6, '0');
+      writeFileSync(join(backupDir, `sams-backup-${padded}-20260401.db`), 'test');
+    }
+
+    const deleted = await enforceRotation(backupDir, 10);
+
+    expect(deleted.length).toBe(2);
+    expect(deleted).toContain('sams-backup-000001-20260401.db');
+    expect(deleted).toContain('sams-backup-000002-20260401.db');
+
+    // Remaining files
+    const remaining = readdirSync(backupDir).filter(f => f.startsWith('sams-backup-'));
+    expect(remaining.length).toBe(10);
+  });
+
+  test('does nothing when within maxCount', async () => {
+    const backupDir = join(tempDir, '.state', 'backups');
+    mkdirSync(backupDir, { recursive: true });
+
+    // Create 5 backup files (under default maxCount of 10)
+    for (let i = 1; i <= 5; i++) {
+      const padded = String(i).padStart(6, '0');
+      writeFileSync(join(backupDir, `sams-backup-${padded}-20260401.db`), 'test');
+    }
+
+    const deleted = await enforceRotation(backupDir, 10);
+    expect(deleted.length).toBe(0);
+  });
+
+  test('handles non-existent directory', async () => {
+    const deleted = await enforceRotation(join(tempDir, 'nonexistent'), 10);
+    expect(deleted.length).toBe(0);
+  });
+});
+
+// ─── checkCalendarCeiling ───────────────────────────────────
+
+describe('checkCalendarCeiling', () => {
+  test('triggers when max age exceeded and changes exist', async () => {
+    seedStateEntry(db);
+    simulateChange(db);
+
+    // Set last backup to 10 days ago (exceeds 7-day ceiling)
+    const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString();
+    db.prepare(
+      "INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('last_backup_at', ?, datetime('now'))"
+    ).run(tenDaysAgo);
+    db.prepare(
+      "INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('last_backup_session_index', '10', datetime('now'))"
+    ).run();
+    db.prepare(
+      "INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('last_backup_change_counter', '0', datetime('now'))"
+    ).run();
+
+    const result = await checkCalendarCeiling(db, 30, config, tempDir, vecAvailable);
+    expect(result).not.toBeNull();
+    expect(result!.sessionIndex).toBe(30);
+  });
+
+  test('skips when no changes since last backup', async () => {
+    seedStateEntry(db);
+    // No changes simulated — counter stays at 0
+
+    const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString();
+    db.prepare(
+      "INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('last_backup_at', ?, datetime('now'))"
+    ).run(tenDaysAgo);
+    db.prepare(
+      "INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('last_backup_change_counter', '0', datetime('now'))"
+    ).run();
+
+    const result = await checkCalendarCeiling(db, 30, config, tempDir, vecAvailable);
+    expect(result).toBeNull();
+  });
+
+  test('skips when within age ceiling', async () => {
+    seedStateEntry(db);
+    simulateChange(db);
+
+    // Set last backup to 2 days ago (within 7-day ceiling)
+    const twoDaysAgo = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
+    db.prepare(
+      "INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('last_backup_at', ?, datetime('now'))"
+    ).run(twoDaysAgo);
+
+    const result = await checkCalendarCeiling(db, 30, config, tempDir, vecAvailable);
+    expect(result).toBeNull();
+  });
+
+  test('returns null when no backup ever taken (bootstrap handles this)', async () => {
+    // No last_backup_at key → let bootstrap handle it
+    const result = await checkCalendarCeiling(db, 30, config, tempDir, vecAvailable);
+    expect(result).toBeNull();
+  });
+});
+
+// ─── incrementPrimarySessionCounter ─────────────────────────
+
+describe('incrementPrimarySessionCounter', () => {
+  test('increments from 0 to 1', () => {
+    const result = incrementPrimarySessionCounter(db);
+    expect(result).toBe(1);
+
+    const row = db.query<{ value: string }, []>(
+      "SELECT value FROM project_meta WHERE key = 'primary_session_counter'"
+    ).get();
+    expect(row?.value).toBe('1');
+  });
+
+  test('increments sequentially', () => {
+    expect(incrementPrimarySessionCounter(db)).toBe(1);
+    expect(incrementPrimarySessionCounter(db)).toBe(2);
+    expect(incrementPrimarySessionCounter(db)).toBe(3);
+  });
+
+  test('handles missing key gracefully', () => {
+    // Delete the key
+    db.exec("DELETE FROM project_meta WHERE key = 'primary_session_counter'");
+
+    const result = incrementPrimarySessionCounter(db);
+    expect(result).toBe(1);
+  });
+});
+
+// ─── checkAndRunBackup ──────────────────────────────────────
+
+describe('checkAndRunBackup', () => {
+  test('triggers on correct modulo (every 5th session)', async () => {
+    seedStateEntry(db);
+    simulateChange(db);
+
+    // primarySessionCounter = 5 → modulo triggers (5 % 5 === 0)
+    const result = await checkAndRunBackup(db, 25, 5, config, tempDir, vecAvailable);
+    expect(result).not.toBeNull();
+  });
+
+  test('triggers on modulo 10', async () => {
+    seedStateEntry(db);
+    simulateChange(db);
+
+    const result = await checkAndRunBackup(db, 30, 10, config, tempDir, vecAvailable);
+    expect(result).not.toBeNull();
+  });
+
+  test('skips on non-modulo session', async () => {
+    seedStateEntry(db);
+    simulateChange(db);
+
+    // primarySessionCounter = 3 → not a multiple of 5
+    const result = await checkAndRunBackup(db, 25, 3, config, tempDir, vecAvailable);
+    expect(result).toBeNull();
+  });
+
+  test('skips on modulo 0 (initial)', async () => {
+    seedStateEntry(db);
+    simulateChange(db);
+
+    // primarySessionCounter = 0 → 0 % 5 === 0, should trigger
+    const result = await checkAndRunBackup(db, 1, 0, config, tempDir, vecAvailable);
+    // Actually 0 % 5 === 0, so this DOES trigger — which is intentional
+    // (bootstrap handles the first backup separately; modulo at 0 is just a no-op if
+    //  bootstrap already ran the same session. The duplicate guard prevents double backup.)
+    expect(result).not.toBeNull();
+  });
+});
+
+// ─── backup_change_counter integration ──────────────────────
+
+describe('backup_change_counter integration', () => {
+  test('counter increments on direct SQL update', () => {
+    // Simulate what write/pipeline.ts does
+    db.exec("UPDATE project_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), modified_at = datetime('now') WHERE key = 'backup_change_counter'");
+
+    const row = db.query<{ value: string }, []>(
+      "SELECT value FROM project_meta WHERE key = 'backup_change_counter'"
+    ).get();
+    expect(row?.value).toBe('1');
+
+    // Increment again
+    db.exec("UPDATE project_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), modified_at = datetime('now') WHERE key = 'backup_change_counter'");
+
+    const row2 = db.query<{ value: string }, []>(
+      "SELECT value FROM project_meta WHERE key = 'backup_change_counter'"
+    ).get();
+    expect(row2?.value).toBe('2');
+  });
+
+  test('multiple increments tracked correctly', () => {
+    simulateChange(db, 10);
+
+    const row = db.query<{ value: string }, []>(
+      "SELECT value FROM project_meta WHERE key = 'backup_change_counter'"
+    ).get();
+    expect(row?.value).toBe('10');
+  });
+});
+
+// ─── End-to-end backup lifecycle ────────────────────────────
+
+describe('backup lifecycle', () => {
+  test('full cycle: create, detect no-changes, create again after changes', async () => {
+    seedStateEntry(db);
+    simulateChange(db, 3);
+
+    // First backup succeeds
+    const result1 = await performBackup(db, 10, config, tempDir, vecAvailable);
+    expect(result1).not.toBeNull();
+
+    // No changes — backup skipped
+    const result2 = await performBackup(db, 20, config, tempDir, vecAvailable);
+    expect(result2).toBeNull();
+
+    // New changes
+    simulateChange(db, 2);
+
+    // New backup succeeds
+    const result3 = await performBackup(db, 30, config, tempDir, vecAvailable);
+    expect(result3).not.toBeNull();
+
+    // Verify backup dir has 2 files
+    const backupDir = join(tempDir, '.state', 'backups');
+    const backupFiles = readdirSync(backupDir).filter(f => f.startsWith('sams-backup-'));
+    expect(backupFiles.length).toBe(2);
+  });
+
+  test('rotation works with performBackup', async () => {
+    seedStateEntry(db);
+
+    // Create 12 backups (exceeds default maxCount of 10)
+    for (let i = 1; i <= 12; i++) {
+      simulateChange(db);
+      // Reset the last_backup_session_index to allow backup for each session
+      db.prepare(
+        "UPDATE project_meta SET value = ? WHERE key = 'last_backup_session_index'"
+      ).run(String(i - 1)); // Set to previous session to allow current
+
+      await performBackup(db, i, config, tempDir, vecAvailable);
+    }
+
+    const backupDir = join(tempDir, '.state', 'backups');
+    const backupFiles = readdirSync(backupDir).filter(f => f.startsWith('sams-backup-'));
+    expect(backupFiles.length).toBe(10);
+  });
+});

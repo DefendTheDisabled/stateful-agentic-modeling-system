@@ -297,6 +297,9 @@ export async function processWritePipeline(
       }
     }
 
+    // CP-027: Increment backup_change_counter for change detection
+    db.exec("UPDATE project_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), modified_at = datetime('now') WHERE key = 'backup_change_counter'");
+
     db.exec('COMMIT');
 
     samsDebug.info('write', 'Write pipeline result', { action: 'CREATE', entryId, type: input.type, title: (title ?? '').substring(0, 60) });
@@ -349,6 +352,9 @@ function reinforceEntry(
     // Log REINFORCE in write_audit_log
     logAudit(db, 'REINFORCE', matchedId, null, null,
       similarity, reason, actorType, actorId, sessionId);
+
+    // CP-027: Increment backup_change_counter for change detection
+    db.exec("UPDATE project_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), modified_at = datetime('now') WHERE key = 'backup_change_counter'");
 
     db.exec('COMMIT');
 

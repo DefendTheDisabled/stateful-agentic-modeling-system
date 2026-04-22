@@ -252,6 +252,9 @@ export function rateRetrieval(
     updateCoactivationPairs(db, entry.entry_id, sessionId, now);
   }
 
+  // CP-027: Increment backup_change_counter for change detection
+  db.exec("UPDATE project_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), modified_at = datetime('now') WHERE key = 'backup_change_counter'");
+
   return {
     entry_id: input.entry_id,
     useful_score: input.useful_score,

@@ -184,12 +184,14 @@ export class SessionManager {
   /**
    * Add a delegation relationship to the session tree (§2.7 Session Tree Detection).
    * Called from tool.execute.after hook when a Task tool completes.
+   * CP-027: Optional db parameter writes parent_session_id to sessions table.
    */
   addToSessionTree(
     callerSessionId: string,
     childSessionId: string,
     agentName: string,
     model: string,
+    db?: Database,
   ): void {
     // Create/update child node
     const childNode: SessionNode = {
@@ -216,6 +218,17 @@ export class SessionManager {
         model: 'unknown',
         children: [childSessionId],
       });
+    }
+
+    // CP-027: Persist parent_session_id to sessions table for the child session
+    if (db) {
+      try {
+        db.query(
+          'UPDATE sessions SET parent_session_id = ? WHERE id = ?'
+        ).run(callerSessionId, childSessionId);
+      } catch {
+        // Non-critical — session row may not exist yet (will be set on next getOrCreateSession)
+      }
     }
 
     // Write delegation_event to DB if possible

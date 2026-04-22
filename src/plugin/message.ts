@@ -35,6 +35,15 @@ import {
   DEFAULT_ACTIVATION_MODE,
   DEFAULT_ACTIVATION_READ_TOOLS,
 } from '../constants.js';
+import type { BackupConfig } from '../lifecycle/backup.js';
+import {
+  incrementPrimarySessionCounter,
+  checkAndRunBackup,
+  checkCalendarCeiling,
+  shouldBootstrapBackup,
+  performBackup,
+  checkFederationBackup,
+} from '../lifecycle/backup.js';
 import { stripSAMSMarkers } from '../activation/stimulus.js';
 import { getContext } from '../injection/pipeline.js';
 import { formatInjection } from '../injection/formatting.js';
@@ -94,6 +103,10 @@ export interface MessageHandlerDeps {
   readToolWhitelist?: Set<string>;
   /** Master switch for SAMS hooks (§2.4 hook_enabled config key) */
   hookEnabled?: boolean;
+  /** CP-027: Backup configuration */
+  backupConfig?: BackupConfig;
+  /** Project root directory (for backup path resolution) */
+  projectRoot?: string;
 }
 
 // ─── MessageHandler ─────────────────────────────────────────
@@ -279,6 +292,70 @@ export class MessageHandler {
       samsDebug.error('message', 'Injection pipeline failed', { error: err instanceof Error ? err.message : String(err) });
       // Even on error, mark injected to prevent repeated failures
       context.session_injected = true;
+    }
+
+    // ─── CP-027: Primary session detection + backup check (fire-and-forget) ─
+    // Runs AFTER injection so it doesn't delay session start.
+    // Non-blocking — errors caught and logged.
+    const backupConfig = this.deps.backupConfig;
+    if (backupConfig) {
+      try {
+        const sessionTree = this.deps.sessionManager.getSessionTree();
+        const treeNode = sessionTree.get(context.session_id);
+        const isPrimary = !treeNode?.parentSessionId;
+
+        if (isPrimary) {
+          const primaryCount = incrementPrimarySessionCounter(this.deps.db);
+          samsDebug.debug('backup', 'Primary session detected', {
+            sessionId: context.session_id,
+            primaryCount,
+            backupEnabled: backupConfig.enabled,
+          });
+
+          if (backupConfig.enabled) {
+            const projectRoot = this.deps.projectRoot ?? this.deps.projectPath;
+            const vecAvailable = this.deps.vecAvailable ?? false;
+
+            // Bootstrap check (first backup ever for a DB with entries)
+            if (shouldBootstrapBackup(this.deps.db)) {
+              samsDebug.info('backup', 'Bootstrap backup triggered — first backup for existing DB');
+              await performBackup(
+                this.deps.db, context.session_index, backupConfig,
+                projectRoot, vecAvailable,
+              );
+            }
+
+            // Modulo trigger
+            if (primaryCount % backupConfig.sessionInterval === 0) {
+              await checkAndRunBackup(
+                this.deps.db, context.session_index, primaryCount,
+                backupConfig, projectRoot, vecAvailable,
+              );
+            }
+
+            // Calendar ceiling trigger (independent of modulo)
+            await checkCalendarCeiling(
+              this.deps.db, context.session_index, backupConfig,
+              projectRoot, vecAvailable,
+            );
+
+            // Federation piggyback
+            if (this.deps.federationDb && this.deps.projectRoot) {
+              // Walk up from projectRoot to find federation root (.sams/ parent)
+              const fedRoot = this.resolveFederationRoot();
+              if (fedRoot) {
+                await checkFederationBackup(
+                  this.deps.federationDb, backupConfig, fedRoot,
+                );
+              }
+            }
+          }
+        }
+      } catch (err) {
+        samsDebug.warn('message', 'Backup check failed (non-fatal)', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
 
     return output;
@@ -621,6 +698,27 @@ export class MessageHandler {
     // Wrap in <sams:state> markers with metadata attributes
     const openTag = `<sams:state project="${result.metadata.project_name}" session="${result.metadata.session_boundary ?? 'new'}" entries="${entries.length}">`;
     return `${openTag}\n${markdownBody}\n</sams:state>`;
+  }
+
+  /**
+   * CP-027: Resolve federation root directory by walking up from project path.
+   * Federation root contains the .sams/ directory.
+   */
+  private resolveFederationRoot(): string | null {
+    const projectRoot = this.deps.projectRoot ?? this.deps.projectPath;
+    // Walk up from project to find .sams/ directory (federation root is its parent)
+    const { dirname, join } = require('node:path');
+    const { existsSync } = require('node:fs');
+    let current = projectRoot;
+    while (true) {
+      const parent = dirname(current);
+      if (parent === current) break; // Filesystem root
+      if (existsSync(join(parent, '.sams'))) {
+        return parent;
+      }
+      current = parent;
+    }
+    return null;
   }
 
   /**

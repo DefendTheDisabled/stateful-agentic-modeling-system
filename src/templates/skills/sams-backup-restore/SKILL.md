@@ -1,0 +1,197 @@
+---
+name: sams-backup-restore
+description: "Backup inspection and recovery guidance for SAMS databases. Load when a user asks about backup status, recovery procedures, or restoring from a backup. Covers backup metadata queries, filename interpretation, restore prerequisites, and common recovery scenarios."
+---
+
+# SAMS Backup & Recovery
+
+## Purpose
+
+On-demand reference for inspecting SAMS backup state and guiding users through database recovery. Agents do not carry recovery procedures in normal context — load this skill when backup or restore help is needed.
+
+---
+
+## Backup Architecture Summary
+
+SAMS creates automated rotating full-snapshot backups of **irreplaceable SAMS-unique data** only:
+- State entries, metadata, scores, lineage, retrieval feedback, co-activation pairs
+- Session and file indexes are **excluded** — SAMS re-indexes these automatically from external sources on startup
+
+Backups are small (typically <1MB per project) and stored at `{project_root}/.state/backups/`.
+
+**Triggers**: Every 5th primary session (when changes exist) + calendar ceiling (7 days max gap).
+**Rotation**: 10 backups retained, oldest deleted.
+
+---
+
+## Inspecting Backup State
+
+### Query backup metadata via `sams_sql`
+
+```sql
+-- Current backup status
+SELECT key, value FROM project_meta
+WHERE key IN (
+  'last_backup_at', 'last_backup_session_index',
+  'last_backup_change_counter', 'backup_change_counter',
+  'backup_count', 'primary_session_counter'
+);
+```
+
+**Key interpretation**:
+| Key | Meaning |
+|-----|---------|
+| `last_backup_at` | ISO timestamp of most recent backup |
+| `last_backup_session_index` | Global session index when last backup ran |
+| `backup_change_counter` | Current change counter (incremented on writes) |
+| `last_backup_change_counter` | Counter snapshot at last backup time |
+| `backup_count` | Lifetime total backups created |
+| `primary_session_counter` | Count of primary (non-subagent) sessions seen |
+
+**Changes pending backup**: If `backup_change_counter > last_backup_change_counter`, state changes exist that haven't been backed up yet.
+
+### List backup files
+
+Use filesystem tools to list `{project_root}/.state/backups/`:
+```
+sams-backup-000142-20260418.db   # session 142, April 18 2026
+sams-backup-000132-20260415.db   # session 132, April 15 2026
+```
+
+### Federation backups
+
+Federation backups are at `{DTD_ROOT}/.sams/backups/`:
+```
+federation-backup-20260418T143022.db
+```
+
+Federation metadata is in `user_preferences` table:
+```sql
+-- Run against federation.db
+SELECT key, value FROM user_preferences
+WHERE key LIKE 'federation_backup%';
+```
+
+---
+
+## Backup Filename Interpretation
+
+Pattern: `sams-backup-{SESSION_INDEX}-{YYYYMMDD}.db`
+
+- **Session index**: 6-digit zero-padded global session counter at backup time. Higher = more recent.
+- **Date**: Human-readable date for quick identification.
+- Files sort lexicographically in chronological order.
+
+---
+
+## What's in a Backup vs. What Gets Re-Indexed
+
+| In Backup (irreplaceable) | Excluded (auto-regenerated on startup) |
+|---------------------------|---------------------------------------|
+| `state_entries` + `state_entries_fts` | `vec_state_entries` (embedding vectors) |
+| `project_meta` | `session_message_embeddings` |
+| `retrieval_feedback` | `session_content_fts` |
+| `coactivation_pairs` | `project_file_manifest` |
+| `injection_log` | `project_files` + `project_files_fts` |
+| `delegation_events` | `vec_project_files` |
+| `state_edges` | `vec_session_messages` |
+| `state_history` | |
+
+**After restore**: State entry keyword search (FTS5) works immediately. Session search, file search, and semantic search become available as re-indexing completes (typically minutes).
+
+---
+
+## Restore Procedure
+
+### Prerequisites
+
+1. **Close ALL OpenCode sessions** using this project
+2. Identify the correct backup to restore
+3. The restore script handles everything else
+
+### Restore Script
+
+```bash
+# List available backups
+bun run sams/scripts/restore-backup.ts --list
+
+# Verify a specific backup
+bun run sams/scripts/restore-backup.ts --verify sams-backup-000142-20260418.db
+
+# Restore from backup
+bun run sams/scripts/restore-backup.ts --backup sams-backup-000142-20260418.db
+
+# Restore with custom project path
+bun run sams/scripts/restore-backup.ts --project /path/to/project --backup sams-backup-000142-20260418.db
+
+# Restore federation.db
+bun run sams/scripts/restore-backup.ts --federation --backup federation-backup-20260418.db
+
+# Skip safety copy (not recommended)
+bun run sams/scripts/restore-backup.ts --backup sams-backup-000142-20260418.db --no-safety-copy
+```
+
+### What the script does
+
+1. Verifies backup integrity (`PRAGMA integrity_check`)
+2. Checks for active database connections (exclusive lock test)
+3. Creates pre-restore safety copy via `VACUUM INTO` (unless `--no-safety-copy`)
+4. Atomic replacement: copy backup → `.tmp` → rename
+5. Removes stale WAL/SHM files
+6. Verifies restored database integrity
+
+### After restore
+
+On next SAMS startup:
+- Schema migrations applied if the backup is from an older version
+- Session indexing pipeline re-indexes all session messages
+- File indexing pipeline re-scans project files
+- Embedding backfill regenerates vec0 vectors for state entries
+- SAMS's graceful degradation (§3.9) ensures all tools work during re-indexing
+
+---
+
+## Common Recovery Scenarios
+
+### Database corruption
+1. List backups: `--list`
+2. Verify the most recent: `--verify <filename>`
+3. Restore: `--backup <filename>`
+4. If most recent is also corrupt, try older backups
+
+### Bad migration
+1. **First**: Revert or fix the SAMS codebase to a compatible version
+2. Then restore from a pre-migration backup
+3. The migration system will re-apply migrations on next startup
+
+### Accidental state deletion
+1. Restore from the most recent backup before the deletion
+2. Entries created after the backup are lost — but the dual-write protocol (project-state.md) preserves content for manual re-entry if needed
+
+### Want to inspect a backup without restoring
+```bash
+# Verify integrity
+bun run sams/scripts/restore-backup.ts --verify sams-backup-000142-20260418.db
+
+# Or open directly in SQLite for inspection (read-only)
+# bun -e "const db = new (require('bun:sqlite').Database)('.state/backups/sams-backup-000142-20260418.db', {readonly:true}); console.log(db.query('SELECT COUNT(*) as c FROM state_entries WHERE invalid_at IS NULL').get())"
+```
+
+---
+
+## Backup Configuration
+
+All settings configurable via `sams.json`:
+
+```json
+{
+  "backup_enabled": true,
+  "backup_session_interval": 5,
+  "backup_max_age_days": 7,
+  "backup_max_count": 10,
+  "backup_path": null
+}
+```
+
+To disable automatic backup: `"backup_enabled": false`
+To change backup directory: `"backup_path": "/path/to/custom/backup/dir"`

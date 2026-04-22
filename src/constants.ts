@@ -529,3 +529,16 @@ export const DEFAULT_ACTIVATION_INCLUDE_REGISTRY = false;
 
 /** Pseudo-project ID for _dev-registry directory (§8.6.6) */
 export const DEV_REGISTRY_PROJECT_ID = 'dtd-dev-registry';
+
+// ─── Backup Parameters (§9.9, CP-027) ──────────────────────
+/** Primary sessions between backups (only when changes exist) (§9.9) */
+export const BACKUP_SESSION_INTERVAL = 5;
+
+/** Calendar ceiling — maximum days between backups (§9.9) */
+export const BACKUP_MAX_AGE_DAYS = 7;
+
+/** Maximum retained backup files — rotation limit (§9.9) */
+export const BACKUP_MAX_COUNT = 10;
+
+/** Maximum time for backup operation before abort — pre-check guard (§9.9) */
+export const BACKUP_TIMEOUT_MS = 5000;

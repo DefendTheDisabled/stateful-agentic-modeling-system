@@ -466,6 +466,9 @@ export async function updateEntry(
       }
     }
 
+    // CP-027: Increment backup_change_counter for change detection
+    db.exec("UPDATE project_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), modified_at = datetime('now') WHERE key = 'backup_change_counter'");
+
     db.exec('COMMIT');
 
     samsDebug.info('write', 'sams_update executed', { entryId: input.entry_id, version: newVersion, fieldsChanged });
@@ -729,6 +732,9 @@ export async function supersedeEntry(
         db.run(`INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`, [newId, newEmbedding]);
       } catch { /* vec0 not available */ }
     }
+
+    // CP-027: Increment backup_change_counter for change detection
+    db.exec("UPDATE project_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), modified_at = datetime('now') WHERE key = 'backup_change_counter'");
 
     db.exec('COMMIT');
 
@@ -1100,6 +1106,9 @@ export async function mergeEntries(
         db.run(`INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`, [newId, newEmbedding]);
       } catch { /* vec0 not available */ }
     }
+
+    // CP-027: Increment backup_change_counter for change detection
+    db.exec("UPDATE project_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), modified_at = datetime('now') WHERE key = 'backup_change_counter'");
 
     db.exec('COMMIT');
 

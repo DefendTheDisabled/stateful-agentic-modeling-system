@@ -27,6 +27,9 @@ import {
   ACTIVATION_NOTIFICATION_TOKEN_BUDGET,
   SESSION_SEARCH_MAX_RESULTS,
   DEFAULT_EMBEDDING_DEVICE,
+  BACKUP_SESSION_INTERVAL,
+  BACKUP_MAX_AGE_DAYS,
+  BACKUP_MAX_COUNT,
 } from '../constants.js';
 
 // ─── SamsConfig Interface ────────────────────────────────────
@@ -75,6 +78,16 @@ export interface SamsConfig {
   embedding_device: EmbeddingDevice;
   /** Federation root path. String = path, null/false = disabled, undefined = use env/walk-up (CP-028) */
   federation_root: string | null | false | undefined;
+  /** CP-027: Enable/disable automated backup (default: true) */
+  backup_enabled: boolean;
+  /** CP-027: Primary sessions between backups (default: 5) */
+  backup_session_interval: number;
+  /** CP-027: Calendar ceiling in days (default: 7) */
+  backup_max_age_days: number;
+  /** CP-027: Maximum retained backup files (default: 10) */
+  backup_max_count: number;
+  /** CP-027: Custom backup directory path (null = default .state/backups/) */
+  backup_path: string | null;
 }
 
 // ─── Defaults ────────────────────────────────────────────────
@@ -101,6 +114,11 @@ const CONFIG_DEFAULTS: SamsConfig = {
   session_search_max_results: SESSION_SEARCH_MAX_RESULTS,
   embedding_device: DEFAULT_EMBEDDING_DEVICE,
   federation_root: undefined,
+  backup_enabled: true,
+  backup_session_interval: BACKUP_SESSION_INTERVAL,
+  backup_max_age_days: BACKUP_MAX_AGE_DAYS,
+  backup_max_count: BACKUP_MAX_COUNT,
+  backup_path: null,
 };
 
 // ─── JSON Reading ────────────────────────────────────────────
@@ -275,6 +293,12 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     session_search_max_results: mergeNumber(config.session_search_max_results, overrides.session_search_max_results, 1, 100),
     embedding_device: mergeEmbeddingDevice(config.embedding_device, overrides.embedding_device),
     federation_root: mergeFederationRoot(config.federation_root, overrides.federation_root),
+    // CP-027: Backup configuration
+    backup_enabled: mergeBoolean(config.backup_enabled, overrides.backup_enabled),
+    backup_session_interval: mergeNumber(config.backup_session_interval, overrides.backup_session_interval, 1, 100),
+    backup_max_age_days: mergeNumber(config.backup_max_age_days, overrides.backup_max_age_days, 1, 365),
+    backup_max_count: mergeNumber(config.backup_max_count, overrides.backup_max_count, 1, 100),
+    backup_path: typeof overrides.backup_path === 'string' ? overrides.backup_path : config.backup_path,
   };
 }
 

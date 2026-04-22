@@ -32,6 +32,10 @@ import {
   DEFAULT_FILE_AUTHORITY_PATTERNS,
   DEFAULT_FILE_INDEX_CODE_EXTENSIONS,
   EMBEDDING_BATCH_SIZE,
+  BACKUP_SESSION_INTERVAL,
+  BACKUP_MAX_AGE_DAYS,
+  BACKUP_MAX_COUNT,
+  BACKUP_TIMEOUT_MS,
 } from '../constants.js';
 import { MockEmbeddingProvider, createEmbeddingProvider } from '../write/embedding.js';
 import { scanFilesystem, deleteFromManifest } from '../files/manifest.js';
@@ -551,6 +555,15 @@ export function initializePlugin(options?: {
     vecAvailable: vecLoaded,
     activationMode: resolvedConfig.activation_mode,
     hookEnabled: resolvedConfig.hook_enabled,
+    backupConfig: {
+      enabled: resolvedConfig.backup_enabled !== false,
+      sessionInterval: resolvedConfig.backup_session_interval ?? BACKUP_SESSION_INTERVAL,
+      maxAgeDays: resolvedConfig.backup_max_age_days ?? BACKUP_MAX_AGE_DAYS,
+      maxCount: resolvedConfig.backup_max_count ?? BACKUP_MAX_COUNT,
+      backupPath: resolvedConfig.backup_path ?? null,
+      timeoutMs: BACKUP_TIMEOUT_MS,
+    },
+    projectRoot: projectPath,
   });
 
   // ─── System Instruction Handler (§2.6) ────────
@@ -849,8 +862,8 @@ function registerHooks(
           const parentId = event?.properties?.info?.parentID;
           if (sessionId && state.db) {
             state.sessionManager.getOrCreateSession(state.db, sessionId, state.projectPath);
-            if (parentId) {
-              state.sessionManager.addToSessionTree(parentId, sessionId, 'unknown', 'unknown');
+          if (parentId) {
+              state.sessionManager.addToSessionTree(parentId, sessionId, 'unknown', 'unknown', state.db ?? undefined);
             }
           }
         }
@@ -906,8 +919,8 @@ function registerHooks(
           const childSessionId = output.metadata?.sessionId;
           const agentName = input?.args?.subagent_type ?? 'unknown';
           const model = output.metadata?.model ?? 'unknown';
-          if (callerSessionId && childSessionId) {
-            state.sessionManager.addToSessionTree(callerSessionId, childSessionId, agentName, model);
+        if (callerSessionId && childSessionId) {
+            state.sessionManager.addToSessionTree(callerSessionId, childSessionId, agentName, model, state.db ?? undefined);
             if (state.db) {
               try {
                 const delegationId = `del_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -1046,7 +1059,7 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
           state.sessionManager.getOrCreateSession(state.db, sessionId, state.projectPath);
           // If parentID exists, this is a subagent session — add to session tree
           if (parentId) {
-            state.sessionManager.addToSessionTree(parentId, sessionId, 'unknown', 'unknown');
+            state.sessionManager.addToSessionTree(parentId, sessionId, 'unknown', 'unknown', state.db);
           }
         }
       }
@@ -1108,7 +1121,7 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
             agentName,
             model,
           });
-          state.sessionManager.addToSessionTree(callerSessionId, childSessionId, agentName, model);
+          state.sessionManager.addToSessionTree(callerSessionId, childSessionId, agentName, model, state.db ?? undefined);
           if (state.db) {
             try {
               const delegationId = `del_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -1279,6 +1292,10 @@ function ensureProjectMeta(db: Database, projectPath: string): void {
     ['entry_sequence', '0'],
     ['hook_enabled', 'true'],
     ['migration_status', 'not_started'],
+    // CP-027: Backup tracking keys
+    ['backup_change_counter', '0'],
+    ['backup_count', '0'],
+    ['primary_session_counter', '0'],
   ];
 
   for (const [key, value] of defaults) {

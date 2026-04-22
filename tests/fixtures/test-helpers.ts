@@ -90,6 +90,10 @@ export function seedProjectMeta(db: Database, projectId: string = 'test-project'
     ['entry_sequence', '100'],
     ['session_counter', '25'],
     ['hook_enabled', 'true'],
+    // CP-027: Backup tracking keys
+    ['backup_change_counter', '0'],
+    ['backup_count', '0'],
+    ['primary_session_counter', '0'],
   ];
 
   const stmt = db.prepare('INSERT INTO project_meta (key, value) VALUES (?, ?)');
