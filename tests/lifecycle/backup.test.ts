@@ -19,9 +19,10 @@
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdtempSync, rmSync, existsSync, readdirSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, readdirSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import * as zlib from 'node:zlib';
 import { applySchema } from '../../src/core/schema.js';
 import { loadExtensions } from '../../src/core/database.js';
 import {
@@ -160,9 +161,9 @@ describe('performBackup', () => {
     expect(result!.sizeBytes).toBeGreaterThan(0);
     expect(existsSync(result!.path)).toBe(true);
 
-    // Verify filename pattern
+    // Verify filename pattern (CP-027 Rev 5: .db.br Brotli compressed)
     const filename = result!.path.split(/[\\/]/).pop()!;
-    expect(filename).toMatch(/^sams-backup-000025-\d{8}\.db$/);
+    expect(filename).toMatch(/^sams-backup-000025-\d{8}\.db\.br$/);
   });
 
   test('skips when no changes since last backup', async () => {
@@ -198,8 +199,13 @@ describe('performBackup', () => {
     const result = await performBackup(db, 25, config, tempDir, vecAvailable);
     expect(result).not.toBeNull();
 
-    // Open backup and check embedding_status
-    const backupDb = new Database(result!.path, { readonly: true });
+    // CP-027 Rev 5: Decompress .db.br before opening as SQLite
+    const compressed = readFileSync(result!.path);
+    const decompressed = zlib.brotliDecompressSync(compressed);
+    const decompPath = join(tempDir, 'verify-embedding-status.db');
+    writeFileSync(decompPath, decompressed);
+
+    const backupDb = new Database(decompPath, { readonly: true });
     try {
       const row = backupDb.query<{ status: string }, []>(
         "SELECT embedding_status as status FROM state_entries WHERE invalid_at IS NULL LIMIT 1"
@@ -217,7 +223,13 @@ describe('performBackup', () => {
     const result = await performBackup(db, 25, config, tempDir, vecAvailable);
     expect(result).not.toBeNull();
 
-    const backupDb = new Database(result!.path, { readonly: true });
+    // CP-027 Rev 5: Decompress .db.br before opening as SQLite
+    const compressed = readFileSync(result!.path);
+    const decompressed = zlib.brotliDecompressSync(compressed);
+    const decompPath = join(tempDir, 'verify-tables.db');
+    writeFileSync(decompPath, decompressed);
+
+    const backupDb = new Database(decompPath, { readonly: true });
     try {
       // These tables should NOT exist in the backup
       const tables = backupDb.query<{ name: string }, []>(
@@ -271,17 +283,17 @@ describe('enforceRotation', () => {
     const backupDir = join(tempDir, '.state', 'backups');
     mkdirSync(backupDir, { recursive: true });
 
-    // Create 12 backup files (exceeds default maxCount of 10)
+    // Create 12 backup files (exceeds default maxCount of 10) — .db.br extension per CP-027 Rev 5
     for (let i = 1; i <= 12; i++) {
       const padded = String(i).padStart(6, '0');
-      writeFileSync(join(backupDir, `sams-backup-${padded}-20260401.db`), 'test');
+      writeFileSync(join(backupDir, `sams-backup-${padded}-20260401.db.br`), 'test');
     }
 
     const deleted = await enforceRotation(backupDir, 10);
 
     expect(deleted.length).toBe(2);
-    expect(deleted).toContain('sams-backup-000001-20260401.db');
-    expect(deleted).toContain('sams-backup-000002-20260401.db');
+    expect(deleted).toContain('sams-backup-000001-20260401.db.br');
+    expect(deleted).toContain('sams-backup-000002-20260401.db.br');
 
     // Remaining files
     const remaining = readdirSync(backupDir).filter(f => f.startsWith('sams-backup-'));
@@ -295,7 +307,7 @@ describe('enforceRotation', () => {
     // Create 5 backup files (under default maxCount of 10)
     for (let i = 1; i <= 5; i++) {
       const padded = String(i).padStart(6, '0');
-      writeFileSync(join(backupDir, `sams-backup-${padded}-20260401.db`), 'test');
+      writeFileSync(join(backupDir, `sams-backup-${padded}-20260401.db.br`), 'test');
     }
 
     const deleted = await enforceRotation(backupDir, 10);
@@ -470,6 +482,128 @@ describe('backup_change_counter integration', () => {
   });
 });
 
+// ─── Brotli compression (CP-027 Rev 5) ─────────────────────
+
+describe('Brotli compression', () => {
+  test('creates .db.br compressed backup (roundtrip)', async () => {
+    seedStateEntry(db);
+    simulateChange(db);
+
+    const result = await performBackup(db, 25, config, tempDir, vecAvailable);
+    expect(result).not.toBeNull();
+
+    // Verify .db.br file exists
+    expect(result!.path.endsWith('.db.br')).toBe(true);
+    expect(existsSync(result!.path)).toBe(true);
+
+    // Decompress and verify roundtrip integrity
+    const compressed = readFileSync(result!.path);
+    const decompressed = zlib.brotliDecompressSync(compressed);
+
+    // Write decompressed to temp file and verify as SQLite
+    const verifyPath = join(tempDir, 'verify-roundtrip.db');
+    writeFileSync(verifyPath, decompressed);
+
+    const verifyDb = new Database(verifyPath, { readonly: true });
+    try {
+      // PRAGMA integrity_check on decompressed DB
+      const check = verifyDb.query<{ integrity_check: string }, []>('PRAGMA integrity_check').get();
+      expect(check?.integrity_check).toBe('ok');
+
+      // Verify state_entries present
+      const entries = verifyDb.query<{ c: number }, []>(
+        'SELECT COUNT(*) as c FROM state_entries'
+      ).get();
+      expect(entries!.c).toBeGreaterThan(0);
+
+      // Verify session_message_embeddings NOT present (excluded from backup)
+      const tables = verifyDb.query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+      ).all().map(r => r.name);
+      expect(tables).not.toContain('session_message_embeddings');
+      expect(tables).toContain('state_entries');
+      expect(tables).toContain('project_meta');
+    } finally {
+      verifyDb.close();
+    }
+  });
+
+  test('falls back to uncompressed .db when exceeding brotliMaxSize', async () => {
+    seedStateEntry(db);
+    simulateChange(db);
+
+    // Override brotliMaxSize to 1 byte to force the size guard
+    const smallMaxConfig = { ...config, brotliMaxSize: 1 };
+
+    const result = await performBackup(db, 25, smallMaxConfig, tempDir, vecAvailable);
+    expect(result).not.toBeNull();
+
+    // Should be uncompressed .db, not .db.br
+    expect(result!.path.endsWith('.db')).toBe(true);
+    expect(result!.path.endsWith('.db.br')).toBe(false);
+    expect(existsSync(result!.path)).toBe(true);
+
+    // Verify it's a valid SQLite database (not Brotli compressed)
+    const backupDb = new Database(result!.path, { readonly: true });
+    try {
+      const check = backupDb.query<{ integrity_check: string }, []>('PRAGMA integrity_check').get();
+      expect(check?.integrity_check).toBe('ok');
+    } finally {
+      backupDb.close();
+    }
+  });
+
+  test('cleans up stale temp files from prior failed attempts', async () => {
+    seedStateEntry(db);
+    simulateChange(db);
+
+    const backupDir = join(tempDir, '.state', 'backups');
+    mkdirSync(backupDir, { recursive: true });
+
+    // Create stale temp files matching what performBackup would create for session 25
+    const paddedIndex = String(25).padStart(6, '0');
+    const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const filename = `sams-backup-${paddedIndex}-${dateStr}.db`;
+    const backupPath = join(backupDir, filename);
+    const staleTmp = `${backupPath}.${process.pid}.tmp`;
+    const staleBrTmp = `${backupPath}.br.${process.pid}.tmp`;
+
+    writeFileSync(staleTmp, 'stale raw temp');
+    writeFileSync(staleBrTmp, 'stale compressed temp');
+
+    expect(existsSync(staleTmp)).toBe(true);
+    expect(existsSync(staleBrTmp)).toBe(true);
+
+    const result = await performBackup(db, 25, config, tempDir, vecAvailable);
+    expect(result).not.toBeNull();
+
+    // Both stale temps should be cleaned up
+    expect(existsSync(staleTmp)).toBe(false);
+    expect(existsSync(staleBrTmp)).toBe(false);
+  });
+
+  test('rotation handles mixed .db.br and legacy .db files', async () => {
+    const backupDir = join(tempDir, '.state', 'backups');
+    mkdirSync(backupDir, { recursive: true });
+
+    // Create a mix of legacy .db and new .db.br files
+    for (let i = 1; i <= 6; i++) {
+      const padded = String(i).padStart(6, '0');
+      writeFileSync(join(backupDir, `sams-backup-${padded}-20260401.db`), 'legacy');
+    }
+    for (let i = 7; i <= 12; i++) {
+      const padded = String(i).padStart(6, '0');
+      writeFileSync(join(backupDir, `sams-backup-${padded}-20260402.db.br`), 'compressed');
+    }
+
+    // 12 total files, maxCount 10 → should delete 2 oldest (both .db)
+    const deleted = await enforceRotation(backupDir, 10);
+    expect(deleted.length).toBe(2);
+    expect(deleted).toContain('sams-backup-000001-20260401.db');
+    expect(deleted).toContain('sams-backup-000002-20260401.db');
+  });
+});
+
 // ─── End-to-end backup lifecycle ────────────────────────────
 
 describe('backup lifecycle', () => {
@@ -492,9 +626,9 @@ describe('backup lifecycle', () => {
     const result3 = await performBackup(db, 30, config, tempDir, vecAvailable);
     expect(result3).not.toBeNull();
 
-    // Verify backup dir has 2 files
+    // Verify backup dir has 2 files (CP-027 Rev 5: .db.br extension)
     const backupDir = join(tempDir, '.state', 'backups');
-    const backupFiles = readdirSync(backupDir).filter(f => f.startsWith('sams-backup-'));
+    const backupFiles = readdirSync(backupDir).filter(f => f.startsWith('sams-backup-') && f.endsWith('.db.br'));
     expect(backupFiles.length).toBe(2);
   });
 
@@ -513,7 +647,7 @@ describe('backup lifecycle', () => {
     }
 
     const backupDir = join(tempDir, '.state', 'backups');
-    const backupFiles = readdirSync(backupDir).filter(f => f.startsWith('sams-backup-'));
+    const backupFiles = readdirSync(backupDir).filter(f => f.startsWith('sams-backup-') && (f.endsWith('.db.br') || f.endsWith('.db')));
     expect(backupFiles.length).toBe(10);
   });
 });

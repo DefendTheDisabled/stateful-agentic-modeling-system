@@ -17,10 +17,10 @@ SAMS creates automated rotating full-snapshot backups of **irreplaceable SAMS-un
 - State entries, metadata, scores, lineage, retrieval feedback, co-activation pairs
 - Session and file indexes are **excluded** — SAMS re-indexes these automatically from external sources on startup
 
-Backups are small (typically <1MB per project) and stored at `{project_root}/.state/backups/`.
+Backup files are **Brotli compressed** (`.db.br` extension) for efficient storage. A typical 24MB uncompressed backup compresses to ~1.3MB (95% reduction). Stored at `{project_root}/.state/backups/`.
 
 **Triggers**: Every 5th primary session (when changes exist) + calendar ceiling (7 days max gap).
-**Rotation**: 10 backups retained, oldest deleted.
+**Rotation**: 10 backups retained, oldest deleted. Legacy uncompressed `.db` backups are also recognized during rotation for backward compatibility.
 
 ---
 
@@ -54,15 +54,16 @@ WHERE key IN (
 
 Use filesystem tools to list `{project_root}/.state/backups/`:
 ```
-sams-backup-000142-20260418.db   # session 142, April 18 2026
-sams-backup-000132-20260415.db   # session 132, April 15 2026
+sams-backup-000142-20260418.db.br   # session 142, April 18 2026 [brotli]
+sams-backup-000132-20260415.db.br   # session 132, April 15 2026 [brotli]
+sams-backup-000086-20260422.db      # session 86, April 22 2026 [legacy uncompressed]
 ```
 
 ### Federation backups
 
 Federation backups are at `{DTD_ROOT}/.sams/backups/`:
 ```
-federation-backup-20260418T143022.db
+federation-backup-20260418T143022.db.br
 ```
 
 Federation metadata is in `user_preferences` table:
@@ -76,10 +77,11 @@ WHERE key LIKE 'federation_backup%';
 
 ## Backup Filename Interpretation
 
-Pattern: `sams-backup-{SESSION_INDEX}-{YYYYMMDD}.db`
+Pattern: `sams-backup-{SESSION_INDEX}-{YYYYMMDD}.db.br`
 
 - **Session index**: 6-digit zero-padded global session counter at backup time. Higher = more recent.
 - **Date**: Human-readable date for quick identification.
+- **`.db.br`**: SQLite database, Brotli compressed. Legacy `.db` files are uncompressed.
 - Files sort lexicographically in chronological order.
 
 ---
@@ -107,38 +109,43 @@ Pattern: `sams-backup-{SESSION_INDEX}-{YYYYMMDD}.db`
 
 1. **Close ALL OpenCode sessions** using this project
 2. Identify the correct backup to restore
-3. The restore script handles everything else
+3. The restore script handles everything else (including decompression of `.db.br` files)
 
 ### Restore Script
 
 ```bash
-# List available backups
+# List available backups (shows both .db.br and legacy .db)
 bun run sams/scripts/restore-backup.ts --list
 
-# Verify a specific backup
-bun run sams/scripts/restore-backup.ts --verify sams-backup-000142-20260418.db
+# Verify a specific backup (decompresses .db.br automatically)
+bun run sams/scripts/restore-backup.ts --verify sams-backup-000142-20260418.db.br
 
 # Restore from backup
-bun run sams/scripts/restore-backup.ts --backup sams-backup-000142-20260418.db
+bun run sams/scripts/restore-backup.ts --backup sams-backup-000142-20260418.db.br
 
 # Restore with custom project path
-bun run sams/scripts/restore-backup.ts --project /path/to/project --backup sams-backup-000142-20260418.db
+bun run sams/scripts/restore-backup.ts --project /path/to/project --backup sams-backup-000142-20260418.db.br
 
 # Restore federation.db
-bun run sams/scripts/restore-backup.ts --federation --backup federation-backup-20260418.db
+bun run sams/scripts/restore-backup.ts --federation --backup federation-backup-20260418.db.br
+
+# Restore legacy uncompressed backup (still supported)
+bun run sams/scripts/restore-backup.ts --backup sams-backup-000086-20260422.db
 
 # Skip safety copy (not recommended)
-bun run sams/scripts/restore-backup.ts --backup sams-backup-000142-20260418.db --no-safety-copy
+bun run sams/scripts/restore-backup.ts --backup sams-backup-000142-20260418.db.br --no-safety-copy
 ```
 
 ### What the script does
 
-1. Verifies backup integrity (`PRAGMA integrity_check`)
-2. Checks for active database connections (exclusive lock test)
-3. Creates pre-restore safety copy via `VACUUM INTO` (unless `--no-safety-copy`)
-4. Atomic replacement: copy backup → `.tmp` → rename
-5. Removes stale WAL/SHM files
-6. Verifies restored database integrity
+1. Decompresses `.db.br` backup to temporary file (if Brotli compressed)
+2. Verifies decompressed backup integrity (`PRAGMA integrity_check`) — **before** replacing live DB
+3. Checks for active database connections (exclusive lock test)
+4. Creates pre-restore safety copy via `VACUUM INTO` (falls back to raw file copy if DB is corrupt)
+5. Atomic replacement: copy decompressed backup → `.tmp` → rename
+6. Removes stale WAL/SHM files
+7. Verifies restored database integrity
+8. Cleans up temporary decompressed file
 
 ### After restore
 
@@ -170,11 +177,14 @@ On next SAMS startup:
 
 ### Want to inspect a backup without restoring
 ```bash
-# Verify integrity
-bun run sams/scripts/restore-backup.ts --verify sams-backup-000142-20260418.db
+# Verify integrity (handles .db.br decompression automatically)
+bun run sams/scripts/restore-backup.ts --verify sams-backup-000142-20260418.db.br
 
-# Or open directly in SQLite for inspection (read-only)
-# bun -e "const db = new (require('bun:sqlite').Database)('.state/backups/sams-backup-000142-20260418.db', {readonly:true}); console.log(db.query('SELECT COUNT(*) as c FROM state_entries WHERE invalid_at IS NULL').get())"
+# For manual decompression without the restore script:
+#   - 7-Zip (v21+): supports .br on all platforms
+#   - brotli CLI: brotli -d sams-backup-000142-20260418.db.br
+#   - Node/Bun: zlib.brotliDecompressSync(readFileSync('file.db.br'))
+# Then open the resulting .db file directly in any SQLite viewer
 ```
 
 ---

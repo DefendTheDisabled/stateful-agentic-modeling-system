@@ -542,3 +542,11 @@ export const BACKUP_MAX_COUNT = 10;
 
 /** Maximum time for backup operation before abort — pre-check guard (§9.9) */
 export const BACKUP_TIMEOUT_MS = 5000;
+
+/** Brotli compression quality for backup files (§9.9, CP-027 Rev 5) */
+export const BACKUP_BROTLI_QUALITY = 6;
+
+/** Maximum uncompressed backup size for in-memory Brotli compression (CP-027 Rev 5.2).
+ *  Files exceeding this threshold skip compression and are stored as uncompressed .db.
+ *  If exceeded routinely, migrate to streaming compression. */
+export const BACKUP_BROTLI_MAX_SIZE = 100 * 1024 * 1024; // 100MB

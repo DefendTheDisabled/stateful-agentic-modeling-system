@@ -15,14 +15,17 @@
  */
 
 import { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync, readdirSync, unlinkSync, statSync, renameSync, copyFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, unlinkSync, statSync, renameSync, copyFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import * as zlib from 'node:zlib';
 import { samsDebug } from '../core/debug.js';
 import {
   BACKUP_SESSION_INTERVAL,
   BACKUP_MAX_AGE_DAYS,
   BACKUP_MAX_COUNT,
   BACKUP_TIMEOUT_MS,
+  BACKUP_BROTLI_QUALITY,
+  BACKUP_BROTLI_MAX_SIZE,
 } from '../constants.js';
 
 // ─── Types ──────────────────────────────────────────────────
@@ -34,6 +37,7 @@ export interface BackupConfig {
   maxCount: number;
   backupPath: string | null;
   timeoutMs: number;
+  brotliMaxSize: number;
 }
 
 export interface BackupResult {
@@ -53,6 +57,7 @@ export function getDefaultBackupConfig(): BackupConfig {
     maxCount: BACKUP_MAX_COUNT,
     backupPath: null,
     timeoutMs: BACKUP_TIMEOUT_MS,
+    brotliMaxSize: BACKUP_BROTLI_MAX_SIZE,
   };
 }
 
@@ -199,9 +204,11 @@ export async function performBackup(
 
   // Use PID in temp name to prevent concurrent-backup races
   const tmpPath = `${backupPath}.${process.pid}.tmp`;
+  const brTmpPath = `${backupPath}.br.${process.pid}.tmp`;
 
-  // Clean up any prior failed attempt
+  // Pre-flight cleanup: clean up BOTH potential temp files from prior failed attempts (CP-027 Rev 5)
   try { unlinkSync(tmpPath); } catch { /* ignore */ }
+  try { unlinkSync(brTmpPath); } catch { /* ignore */ }
 
   try {
     // CP-027 audit F4: Capture change counter BEFORE snapshot to prevent drift
@@ -258,11 +265,28 @@ export async function performBackup(
       backupDb.close();
     }
 
-    // 3. Rename temp → final (atomic on same filesystem)
-    renameSync(tmpPath, backupPath);
+    // 3. CP-027 Rev 5: Brotli compression
+    const rawStats = statSync(tmpPath);
+    let finalPath: string;
+    if (rawStats.size <= config.brotliMaxSize) {
+      const rawData = readFileSync(tmpPath);
+      const compressed = zlib.brotliCompressSync(rawData, {
+        params: { [zlib.constants.BROTLI_PARAM_QUALITY]: BACKUP_BROTLI_QUALITY },
+      });
+      writeFileSync(brTmpPath, compressed);
+      unlinkSync(tmpPath); // Delete raw only after compressed is fully written
+      renameSync(brTmpPath, backupPath + '.br');
+      finalPath = backupPath + '.br';
+    } else {
+      samsDebug.warn('backup', 'Backup exceeds brotliMaxSize — storing uncompressed', {
+        size: rawStats.size, threshold: config.brotliMaxSize,
+      });
+      renameSync(tmpPath, backupPath);
+      finalPath = backupPath;
+    }
 
     // 4. Get backup file size
-    const stat = statSync(backupPath);
+    const stat = statSync(finalPath);
     const sizeBytes = stat.size;
 
     // 5. Update metadata in source DB (transactional — CP-027 audit F4)
@@ -286,16 +310,17 @@ export async function performBackup(
     }
 
     samsDebug.info('backup', 'Backup created successfully', {
-      path: backupPath,
+      path: finalPath,
       sessionIndex,
       sizeBytes,
       backupCount,
     });
 
-    return { path: backupPath, sessionIndex, sizeBytes };
+    return { path: finalPath, sessionIndex, sizeBytes };
   } catch (err) {
-    // Clean up temp file on failure
+    // Clean up both temp files on failure (CP-027 Rev 5)
     try { unlinkSync(tmpPath); } catch { /* ignore */ }
+    try { unlinkSync(brTmpPath); } catch { /* ignore */ }
     throw err;
   }
 }
@@ -373,7 +398,7 @@ export async function enforceRotation(backupDir: string, maxCount: number): Prom
 
   const files = readdirSync(backupDir);
   const backupFiles = files
-    .filter(f => f.startsWith('sams-backup-') && f.endsWith('.db'))
+    .filter(f => f.startsWith('sams-backup-') && (f.endsWith('.db.br') || f.endsWith('.db')))
     .sort(); // Lexicographic = chronological (6-digit zero-padded session index)
 
   if (backupFiles.length <= maxCount) return [];
@@ -468,10 +493,12 @@ export async function checkFederationBackup(
   const filename = `federation-backup-${timestamp}.db`;
   const backupPath = join(backupDir, filename);
   const tmpPath = `${backupPath}.${process.pid}.tmp`;
+  const brTmpPath = `${backupPath}.br.${process.pid}.tmp`;
 
   try {
-    // Clean up any prior failed attempt
+    // Pre-flight cleanup: clean up BOTH potential temp files (CP-027 Rev 5)
     try { unlinkSync(tmpPath); } catch { /* ignore */ }
+    try { unlinkSync(brTmpPath); } catch { /* ignore */ }
 
     const escapedPath = tmpPath.replace(/'/g, "''");
     federationDb.exec(`VACUUM INTO '${escapedPath}'`);
@@ -487,8 +514,27 @@ export async function checkFederationBackup(
       verifyDb.close();
     }
 
-    renameSync(tmpPath, backupPath);
-    const stat = statSync(backupPath);
+    // CP-027 Rev 5: Brotli compression
+    let finalPath: string;
+    const rawStats = statSync(tmpPath);
+    if (rawStats.size <= config.brotliMaxSize) {
+      const rawData = readFileSync(tmpPath);
+      const compressed = zlib.brotliCompressSync(rawData, {
+        params: { [zlib.constants.BROTLI_PARAM_QUALITY]: BACKUP_BROTLI_QUALITY },
+      });
+      writeFileSync(brTmpPath, compressed);
+      unlinkSync(tmpPath);
+      renameSync(brTmpPath, backupPath + '.br');
+      finalPath = backupPath + '.br';
+    } else {
+      samsDebug.warn('backup', 'Federation backup exceeds brotliMaxSize — storing uncompressed', {
+        size: rawStats.size, threshold: config.brotliMaxSize,
+      });
+      renameSync(tmpPath, backupPath);
+      finalPath = backupPath;
+    }
+
+    const stat = statSync(finalPath);
 
     // Update federation metadata (CP-027 audit F3: parameterized queries, transactional)
     try {
@@ -524,7 +570,7 @@ export async function checkFederationBackup(
 
     // Enforce rotation for federation backups
     const files = readdirSync(backupDir)
-      .filter(f => f.startsWith('federation-backup-') && f.endsWith('.db'))
+      .filter(f => f.startsWith('federation-backup-') && (f.endsWith('.db.br') || f.endsWith('.db')))
       .sort();
     if (files.length > config.maxCount) {
       const toDelete = files.slice(0, files.length - config.maxCount);
@@ -533,10 +579,11 @@ export async function checkFederationBackup(
       }
     }
 
-    samsDebug.info('backup', 'Federation backup created', { path: backupPath, sizeBytes: stat.size });
-    return { path: backupPath, sessionIndex: 0, sizeBytes: stat.size };
+    samsDebug.info('backup', 'Federation backup created', { path: finalPath, sizeBytes: stat.size });
+    return { path: finalPath, sessionIndex: 0, sizeBytes: stat.size };
   } catch (err) {
     try { unlinkSync(tmpPath); } catch { /* ignore */ }
+    try { unlinkSync(brTmpPath); } catch { /* ignore */ }
     samsDebug.warn('backup', 'Federation backup failed (non-fatal)', {
       error: err instanceof Error ? err.message : String(err),
     });

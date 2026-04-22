@@ -36,6 +36,7 @@ import {
   BACKUP_MAX_AGE_DAYS,
   BACKUP_MAX_COUNT,
   BACKUP_TIMEOUT_MS,
+  BACKUP_BROTLI_MAX_SIZE,
 } from '../constants.js';
 import { MockEmbeddingProvider, createEmbeddingProvider } from '../write/embedding.js';
 import { scanFilesystem, deleteFromManifest } from '../files/manifest.js';
@@ -562,6 +563,7 @@ export function initializePlugin(options?: {
       maxCount: resolvedConfig.backup_max_count ?? BACKUP_MAX_COUNT,
       backupPath: resolvedConfig.backup_path ?? null,
       timeoutMs: BACKUP_TIMEOUT_MS,
+      brotliMaxSize: BACKUP_BROTLI_MAX_SIZE,
     },
     projectRoot: projectPath,
   });

@@ -21,8 +21,11 @@
 import { Database } from 'bun:sqlite';
 import {
   existsSync, readdirSync, statSync, copyFileSync, renameSync, unlinkSync,
+  readFileSync, writeFileSync,
 } from 'node:fs';
 import { join, resolve, basename } from 'node:path';
+import { tmpdir } from 'node:os';
+import * as zlib from 'node:zlib';
 
 // ─── Argument Parsing ───────────────────────────────────────
 
@@ -98,9 +101,9 @@ Options:
 
 Examples:
   bun run sams/scripts/restore-backup.ts --list
-  bun run sams/scripts/restore-backup.ts --backup sams-backup-000142-20260418.db
-  bun run sams/scripts/restore-backup.ts --verify sams-backup-000142-20260418.db
-  bun run sams/scripts/restore-backup.ts --federation --backup federation-backup-20260418.db
+  bun run sams/scripts/restore-backup.ts --backup sams-backup-000142-20260418.db.br
+  bun run sams/scripts/restore-backup.ts --verify sams-backup-000142-20260418.db.br
+  bun run sams/scripts/restore-backup.ts --federation --backup federation-backup-20260418.db.br
   bun run sams/scripts/restore-backup.ts --federation --list
 `);
 }
@@ -141,6 +144,27 @@ function resolveDbPath(projectPath: string, federation: boolean): string {
   return join(projectPath, '.state', 'sams.db');
 }
 
+// ─── Brotli Decompression Helper ────────────────────────────
+
+/**
+ * Decompress a .db.br file to a temporary .db file for SQLite access.
+ * Returns the path to the decompressed DB and the temp file path (for cleanup).
+ * If the file is not .db.br, returns the original path with no temp.
+ */
+function decompressIfNeeded(filePath: string): { dbPath: string; tempFile: string | null } {
+  if (filePath.endsWith('.db.br')) {
+    const compressed = readFileSync(filePath);
+    const decompressed = zlib.brotliDecompressSync(compressed, {
+      params: { [zlib.constants.BROTLI_PARAM_SIZE_HINT]: compressed.length * 20 },
+      maxOutputLength: 500 * 1024 * 1024, // 500MB decompression bomb guard
+    });
+    const tempPath = join(tmpdir(), `sams-restore-${process.pid}-${Date.now()}.db`);
+    writeFileSync(tempPath, decompressed);
+    return { dbPath: tempPath, tempFile: tempPath };
+  }
+  return { dbPath: filePath, tempFile: null };
+}
+
 // ─── List Backups ───────────────────────────────────────────
 
 function listBackups(backupDir: string, federation: boolean): void {
@@ -151,7 +175,7 @@ function listBackups(backupDir: string, federation: boolean): void {
 
   const prefix = federation ? 'federation-backup-' : 'sams-backup-';
   const files = readdirSync(backupDir)
-    .filter(f => f.startsWith(prefix) && f.endsWith('.db'))
+    .filter(f => f.startsWith(prefix) && (f.endsWith('.db.br') || f.endsWith('.db')))
     .sort();
 
   if (files.length === 0) {
@@ -160,19 +184,24 @@ function listBackups(backupDir: string, federation: boolean): void {
   }
 
   console.log(`\nAvailable backups (${files.length} files):`);
-  console.log('─'.repeat(70));
-  console.log(`${'Filename'.padEnd(45)} ${'Size'.padStart(10)} ${'Modified'.padStart(12)}`);
-  console.log('─'.repeat(70));
+  console.log('─'.repeat(80));
+  console.log(`${'Filename'.padEnd(48)} ${'Format'.padStart(8)} ${'Size'.padStart(10)} ${'Modified'.padStart(12)}`);
+  console.log('─'.repeat(80));
 
   for (const file of files) {
     const fullPath = join(backupDir, file);
-    const stat = statSync(fullPath);
-    const sizeKB = (stat.size / 1024).toFixed(1) + ' KB';
-    const modified = stat.mtime.toISOString().slice(0, 10);
-    console.log(`${file.padEnd(45)} ${sizeKB.padStart(10)} ${modified.padStart(12)}`);
+    try {
+      const stat = statSync(fullPath);
+      const sizeKB = (stat.size / 1024).toFixed(1) + ' KB';
+      const modified = stat.mtime.toISOString().slice(0, 10);
+      const format = file.endsWith('.db.br') ? '[brotli]' : '[raw]';
+      console.log(`${file.padEnd(48)} ${format.padStart(8)} ${sizeKB.padStart(10)} ${modified.padStart(12)}`);
+    } catch {
+      console.log(`${file.padEnd(48)} ${'[error]'.padStart(8)} ${'N/A'.padStart(10)} ${'N/A'.padStart(12)}`);
+    }
   }
 
-  console.log('─'.repeat(70));
+  console.log('─'.repeat(80));
 }
 
 // ─── Verify Backup ──────────────────────────────────────────
@@ -186,8 +215,23 @@ function verifyBackup(backupDir: string, filename: string): boolean {
 
   console.log(`Verifying: ${filename}`);
 
+  // CP-027 Rev 5: Decompress .db.br files before verification
+  let decompTempFile: string | null = null;
   try {
-    const db = new Database(fullPath, { readonly: true });
+    let dbPath = fullPath;
+    if (filename.endsWith('.db.br')) {
+      try {
+        const result = decompressIfNeeded(fullPath);
+        dbPath = result.dbPath;
+        decompTempFile = result.tempFile;
+        console.log('  Decompressed .db.br for verification');
+      } catch (err) {
+        console.error(`  ✗ Decompression failed: ${(err as Error).message}`);
+        return false;
+      }
+    }
+
+    const db = new Database(dbPath, { readonly: true });
     try {
       const check = db.query<{ integrity_check: string }, []>('PRAGMA integrity_check').get();
       if (check?.integrity_check === 'ok') {
@@ -213,7 +257,8 @@ function verifyBackup(backupDir: string, filename: string): boolean {
       } catch { /* table may not exist */ }
 
       const stat = statSync(fullPath);
-      console.log(`  File size: ${(stat.size / 1024).toFixed(1)} KB`);
+      const format = filename.endsWith('.db.br') ? 'Brotli compressed' : 'uncompressed';
+      console.log(`  File size: ${(stat.size / 1024).toFixed(1)} KB (${format})`);
       console.log(`  Last modified: ${stat.mtime.toISOString()}`);
 
       return true;
@@ -223,6 +268,10 @@ function verifyBackup(backupDir: string, filename: string): boolean {
   } catch (err) {
     console.error(`  ✗ Failed to open backup: ${(err as Error).message}`);
     return false;
+  } finally {
+    if (decompTempFile) {
+      try { unlinkSync(decompTempFile); } catch { /* ignore */ }
+    }
   }
 }
 
@@ -236,7 +285,7 @@ function restoreBackup(
 ): boolean {
   const backupPath = join(backupDir, filename);
 
-  // 1. Verify backup exists and is valid
+  // 1. Verify backup exists
   if (!existsSync(backupPath)) {
     console.error(`Backup file not found: ${backupPath}`);
     return false;
@@ -245,150 +294,192 @@ function restoreBackup(
   console.log(`\nRestore plan:`);
   console.log(`  Backup: ${filename}`);
   console.log(`  Target: ${dbPath}`);
+  if (filename.endsWith('.db.br')) {
+    console.log('  Format: Brotli compressed');
+  }
   console.log('');
 
-  // 2. Verify backup integrity
-  console.log('Step 1: Verifying backup integrity...');
+  // CP-027 Rev 5: Decompress .db.br files to temp before restore
+  let sourcePath = backupPath;
+  let decompTempFile: string | null = null;
+
   try {
-    const db = new Database(backupPath, { readonly: true });
-    try {
-      const check = db.query<{ integrity_check: string }, []>('PRAGMA integrity_check').get();
-      if (check?.integrity_check !== 'ok') {
-        console.error(`  ✗ Backup integrity check FAILED: ${check?.integrity_check}`);
-        return false;
-      }
-      console.log('  ✓ Backup integrity verified');
-    } finally {
-      db.close();
-    }
-  } catch (err) {
-    console.error(`  ✗ Cannot open backup: ${(err as Error).message}`);
-    return false;
-  }
-
-  // 3. Check for active connections
-  if (existsSync(dbPath)) {
-    console.log('Step 2: Checking for active connections...');
-    try {
-      // Attempt exclusive lock
-      const testDb = new Database(dbPath);
+    if (filename.endsWith('.db.br')) {
+      console.log('Step 0: Decompressing Brotli backup...');
       try {
-        testDb.exec('BEGIN EXCLUSIVE');
-        testDb.exec('ROLLBACK');
-        console.log('  ✓ No active connections detected');
-      } finally {
-        testDb.close();
-      }
-    } catch (err) {
-      console.error('  ✗ Database is locked — close all OpenCode sessions before restoring.');
-      return false;
-    }
-
-    // Warn about WAL file
-    const walPath = `${dbPath}-wal`;
-    if (existsSync(walPath)) {
-      const walStat = statSync(walPath);
-      if (walStat.size > 0) {
-        console.warn('  ⚠ WAL file exists — may indicate recent activity or unclean shutdown.');
-      }
-    }
-  }
-
-  // 4. Create pre-restore safety copy
-  if (!noSafetyCopy && existsSync(dbPath)) {
-    console.log('Step 3: Creating pre-restore safety copy...');
-    try {
-      const timestamp = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
-      const safetyFilename = `sams-pre-restore-${timestamp}.db`;
-      const safetyPath = join(backupDir, safetyFilename);
-
-      // Use VACUUM INTO for WAL-safe copy
-      const srcDb = new Database(dbPath);
-      // CP-027 audit F6: Load sqlite-vec for vec0-enabled DBs
-      try {
-        const sqliteVec = require('sqlite-vec');
-        srcDb.loadExtension(sqliteVec.getLoadablePath());
-      } catch { /* vec0 may not be in use */ }
-      try {
-        const escapedPath = safetyPath.replace(/'/g, "''");
-        srcDb.exec(`VACUUM INTO '${escapedPath}'`);
-        console.log(`  ✓ Safety copy created: ${safetyFilename}`);
-      } finally {
-        srcDb.close();
-      }
-    } catch (err) {
-      console.error(`  ⚠ Safety copy failed: ${(err as Error).message}`);
-      console.error('  Use --no-safety-copy to skip (not recommended)');
-      return false;
-    }
-  } else if (noSafetyCopy) {
-    console.log('Step 3: Skipping safety copy (--no-safety-copy)');
-  }
-
-  // 5. Atomic replacement: copy → .tmp → rename
-  console.log('Step 4: Restoring database...');
-  const tmpPath = `${dbPath}.restore-tmp`;
-  try {
-    // Copy backup to temp location
-    copyFileSync(backupPath, tmpPath);
-
-    // CP-027 audit F5: Platform-safe replacement (Windows can't rename over existing files)
-    if (existsSync(dbPath)) {
-      unlinkSync(dbPath);
-    }
-    // Rename temp to final
-    renameSync(tmpPath, dbPath);
-    console.log('  ✓ Database restored');
-  } catch (err) {
-    console.error(`  ✗ Restore failed: ${(err as Error).message}`);
-    try { unlinkSync(tmpPath); } catch { /* ignore */ }
-    return false;
-  }
-
-  // 6. Remove stale WAL/SHM files
-  console.log('Step 5: Cleaning up WAL/SHM files...');
-  for (const suffix of ['-wal', '-shm']) {
-    const walPath = `${dbPath}${suffix}`;
-    if (existsSync(walPath)) {
-      try {
-        unlinkSync(walPath);
-        console.log(`  ✓ Removed ${basename(walPath)}`);
+        const result = decompressIfNeeded(backupPath);
+        sourcePath = result.dbPath;
+        decompTempFile = result.tempFile;
+        console.log('  ✓ Decompressed to temporary file');
       } catch (err) {
-        console.warn(`  ⚠ Could not remove ${basename(walPath)}: ${(err as Error).message}`);
-      }
-    }
-  }
-
-  // 7. Verify restored DB
-  console.log('Step 6: Verifying restored database...');
-  try {
-    const db = new Database(dbPath, { readonly: true });
-    try {
-      const check = db.query<{ integrity_check: string }, []>('PRAGMA integrity_check').get();
-      if (check?.integrity_check === 'ok') {
-        console.log('  ✓ Restored database integrity verified');
-      } else {
-        console.error(`  ✗ Restored database integrity FAILED: ${check?.integrity_check}`);
+        console.error(`  ✗ Decompression failed: ${(err as Error).message}`);
         return false;
       }
-    } finally {
-      db.close();
     }
-  } catch (err) {
-    console.error(`  ✗ Cannot verify restored database: ${(err as Error).message}`);
-    return false;
+
+    // 2. Verify backup integrity (on decompressed file if .db.br)
+    console.log('Step 1: Verifying backup integrity...');
+    try {
+      const db = new Database(sourcePath, { readonly: true });
+      try {
+        const check = db.query<{ integrity_check: string }, []>('PRAGMA integrity_check').get();
+        if (check?.integrity_check !== 'ok') {
+          console.error(`  ✗ Backup integrity check FAILED: ${check?.integrity_check}`);
+          return false;
+        }
+        console.log('  ✓ Backup integrity verified');
+      } finally {
+        db.close();
+      }
+    } catch (err) {
+      console.error(`  ✗ Cannot open backup: ${(err as Error).message}`);
+      return false;
+    }
+
+    // 3. Check for active connections
+    if (existsSync(dbPath)) {
+      console.log('Step 2: Checking for active connections...');
+      try {
+        // Attempt exclusive lock
+        const testDb = new Database(dbPath);
+        try {
+          testDb.exec('BEGIN EXCLUSIVE');
+          testDb.exec('ROLLBACK');
+          console.log('  ✓ No active connections detected');
+        } finally {
+          testDb.close();
+        }
+      } catch (err) {
+        console.error('  ✗ Database is locked — close all OpenCode sessions before restoring.');
+        return false;
+      }
+
+      // Warn about WAL file
+      const walPath = `${dbPath}-wal`;
+      if (existsSync(walPath)) {
+        const walStat = statSync(walPath);
+        if (walStat.size > 0) {
+          console.warn('  ⚠ WAL file exists — may indicate recent activity or unclean shutdown.');
+        }
+      }
+    }
+
+    // 4. Create pre-restore safety copy
+    if (!noSafetyCopy && existsSync(dbPath)) {
+      console.log('Step 3: Creating pre-restore safety copy...');
+      try {
+        const ts = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
+        const safetyFilename = `sams-pre-restore-${ts}.db`;
+        const safetyPath = join(backupDir, safetyFilename);
+
+        // Try VACUUM INTO first (WAL-safe compacted copy)
+        try {
+          const srcDb = new Database(dbPath);
+          try {
+            // CP-027 audit F6: Load sqlite-vec for vec0-enabled DBs
+            try {
+              const sqliteVec = require('sqlite-vec');
+              srcDb.loadExtension(sqliteVec.getLoadablePath());
+            } catch { /* vec0 may not be in use */ }
+            const escapedPath = safetyPath.replace(/'/g, "''");
+            srcDb.exec(`VACUUM INTO '${escapedPath}'`);
+            console.log(`  ✓ Safety copy created: ${safetyFilename}`);
+          } finally {
+            srcDb.close();
+          }
+        } catch (vacErr) {
+          // CP-027 Rev 5: Fall back to raw file copy if VACUUM INTO fails (e.g., corrupt DB)
+          console.warn(`  ⚠ VACUUM INTO failed (DB may be corrupt): ${(vacErr as Error).message}`);
+          console.warn('  Falling back to raw file copy for safety...');
+          copyFileSync(dbPath, safetyPath);
+          // Also copy WAL/SHM if present
+          for (const suffix of ['-wal', '-shm']) {
+            const walSrc = `${dbPath}${suffix}`;
+            if (existsSync(walSrc)) {
+              copyFileSync(walSrc, `${safetyPath}${suffix}`);
+            }
+          }
+          console.log(`  ✓ Safety copy created (raw copy): ${safetyFilename}`);
+        }
+      } catch (err) {
+        console.error(`  ⚠ Safety copy failed: ${(err as Error).message}`);
+        console.error('  Use --no-safety-copy to skip (not recommended)');
+        return false;
+      }
+    } else if (noSafetyCopy) {
+      console.log('Step 3: Skipping safety copy (--no-safety-copy)');
+    }
+
+    // 5. Atomic replacement: copy decompressed source → .tmp → rename
+    console.log('Step 4: Restoring database...');
+    const tmpPath = `${dbPath}.restore-tmp`;
+    try {
+      // Copy source (decompressed .db, not original .db.br) to temp location
+      copyFileSync(sourcePath, tmpPath);
+
+      // CP-027 audit F5: Platform-safe replacement (Windows can't rename over existing files)
+      if (existsSync(dbPath)) {
+        unlinkSync(dbPath);
+      }
+      // Rename temp to final
+      renameSync(tmpPath, dbPath);
+      console.log('  ✓ Database restored');
+    } catch (err) {
+      console.error(`  ✗ Restore failed: ${(err as Error).message}`);
+      try { unlinkSync(tmpPath); } catch { /* ignore */ }
+      return false;
+    }
+
+    // 6. Remove stale WAL/SHM files
+    console.log('Step 5: Cleaning up WAL/SHM files...');
+    for (const suffix of ['-wal', '-shm']) {
+      const walPath = `${dbPath}${suffix}`;
+      if (existsSync(walPath)) {
+        try {
+          unlinkSync(walPath);
+          console.log(`  ✓ Removed ${basename(walPath)}`);
+        } catch (err) {
+          console.warn(`  ⚠ Could not remove ${basename(walPath)}: ${(err as Error).message}`);
+        }
+      }
+    }
+
+    // 7. Verify restored DB
+    console.log('Step 6: Verifying restored database...');
+    try {
+      const db = new Database(dbPath, { readonly: true });
+      try {
+        const check = db.query<{ integrity_check: string }, []>('PRAGMA integrity_check').get();
+        if (check?.integrity_check === 'ok') {
+          console.log('  ✓ Restored database integrity verified');
+        } else {
+          console.error(`  ✗ Restored database integrity FAILED: ${check?.integrity_check}`);
+          return false;
+        }
+      } finally {
+        db.close();
+      }
+    } catch (err) {
+      console.error(`  ✗ Cannot verify restored database: ${(err as Error).message}`);
+      return false;
+    }
+
+    // 8. Success
+    console.log('\n✓ Restore complete!');
+    console.log('\nOn next SAMS startup:');
+    console.log('  • Schema migrations will be applied if needed');
+    console.log('  • Session messages will be re-indexed from OpenCode session DB');
+    console.log('  • Project files will be re-scanned and re-indexed');
+    console.log('  • State entry embeddings will be regenerated');
+    console.log('  • State entry keyword search (FTS5) works immediately');
+
+    return true;
+  } finally {
+    // Clean up decompressed temp file
+    if (decompTempFile) {
+      try { unlinkSync(decompTempFile); } catch { /* ignore */ }
+    }
   }
-
-  // 8. Success
-  console.log('\n✓ Restore complete!');
-  console.log('\nOn next SAMS startup:');
-  console.log('  • Schema migrations will be applied if needed');
-  console.log('  • Session messages will be re-indexed from OpenCode session DB');
-  console.log('  • Project files will be re-scanned and re-indexed');
-  console.log('  • State entry embeddings will be regenerated');
-  console.log('  • State entry keyword search (FTS5) works immediately');
-
-  return true;
 }
 
 // ─── Main ───────────────────────────────────────────────────
