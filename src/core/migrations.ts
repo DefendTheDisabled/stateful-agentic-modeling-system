@@ -164,6 +164,184 @@ const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 5,
+    name: 'state_entries_embedding_status_check',
+    apply: (db: Database) => {
+      // CP-031.04: Add CHECK constraint to state_entries.embedding_status.
+      // SQLite ALTER TABLE cannot add CHECK constraints — requires table rebuild.
+
+      // Step 1: Pre-validate — check for invalid values
+      const invalidRows = db.query<{ cnt: number }, []>(
+        `SELECT COUNT(*) AS cnt FROM state_entries
+         WHERE embedding_status NOT IN ('pending', 'in_progress', 'complete', 'failed')`
+      ).get();
+
+      if (invalidRows && invalidRows.cnt > 0) {
+        // Fix invalid values before rebuild — default to 'pending'
+        db.run(
+          `UPDATE state_entries SET embedding_status = 'pending'
+           WHERE embedding_status NOT IN ('pending', 'in_progress', 'complete', 'failed')`
+        );
+      }
+
+      // Step 2: Get pre-migration row count for verification
+      const preCount = db.query<{ cnt: number }, []>(
+        'SELECT COUNT(*) AS cnt FROM state_entries'
+      ).get()?.cnt ?? 0;
+
+      // Step 3: Check if CHECK constraint already exists (fresh DB from updated CORE_DDL)
+      const tableInfo = db.query<{ sql: string }, [string]>(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?"
+      ).get('state_entries');
+
+      if (tableInfo?.sql?.includes("CHECK(embedding_status IN")) {
+        // Already has the CHECK constraint — skip rebuild
+        return;
+      }
+
+      // Step 4: Rebuild table with CHECK constraint.
+      // Get column list from pragma for safe rebuild
+      const columns = db.query<{ name: string }, []>(
+        "SELECT name FROM pragma_table_info('state_entries')"
+      ).all().map(r => r.name);
+
+      const columnList = columns.join(', ');
+
+      // Create new table with CHECK constraint
+      // We need the full DDL — extract from CORE_DDL pattern
+      db.exec(`
+        CREATE TABLE state_entries_new (
+          id                      INTEGER PRIMARY KEY,
+          entry_id                TEXT    NOT NULL UNIQUE,
+          type                    TEXT    NOT NULL CHECK (type IN (
+                                      'project_state', 'working_model', 'decision',
+                                      'constraint', 'agent_state', 'context_consolidated',
+                                      'todo', 'observation', 'guide')),
+          section                 TEXT,
+          title                   TEXT,
+          content                 TEXT    NOT NULL,
+          compact_summary         TEXT,
+          estimated_tokens        INTEGER,
+          valid_at                TEXT,
+          invalid_at              TEXT,
+          expired_at              TEXT,
+          created_at              TEXT    NOT NULL DEFAULT (datetime('now')),
+          modified_at             TEXT    NOT NULL DEFAULT (datetime('now')),
+          source_session_id       TEXT,
+          authoring_session_id    TEXT,
+          actor_type              TEXT    NOT NULL CHECK (actor_type IN ('agent','user','icm','system')),
+          actor_id                TEXT,
+          subject_type            TEXT    CHECK (subject_type IN (
+                                      'agent','tool','subsystem','concept','external_system')),
+          subject_id              TEXT,
+          epistemic_status        TEXT    NOT NULL DEFAULT 'asserted'
+                                  CHECK (epistemic_status IN (
+                                      'asserted','hypothesis','verified',
+                                      'disputed','eliminated','superseded')),
+          foundational            INTEGER NOT NULL DEFAULT 0 CHECK (foundational IN (0, 1)),
+          confidence              REAL    NOT NULL DEFAULT 0.8 CHECK (confidence BETWEEN 0.0 AND 1.0),
+          confidence_source       TEXT    NOT NULL DEFAULT 'inferred'
+                                  CHECK (confidence_source IN ('explicit','inferred','derived','bayesian')),
+          merge_generation INTEGER NOT NULL DEFAULT 0,
+          injection_priority      TEXT    NOT NULL DEFAULT 'SEARCH_AVAILABLE'
+                                  CHECK (injection_priority IN ('ALWAYS_LOADED','SEARCH_AVAILABLE','ARCHIVE')),
+          version                 INTEGER NOT NULL DEFAULT 1,
+          supersedes_id           INTEGER REFERENCES state_entries_new(id),
+          supersession_reason     TEXT,
+          times_derived           INTEGER NOT NULL DEFAULT 1,
+          storage_strength        REAL    NOT NULL DEFAULT 0.5,
+          retrieval_strength      REAL    NOT NULL DEFAULT 1.0,
+          last_accessed_at        TEXT,
+          access_count            INTEGER NOT NULL DEFAULT 0,
+          avg_access_spacing_days REAL,
+          access_utility_sum          REAL    NOT NULL DEFAULT 0.0,
+          last_useful_accessed_at     TEXT,
+          avg_useful_spacing_days     REAL,
+          negative_feedback_count     INTEGER NOT NULL DEFAULT 0,
+          created_session_index               INTEGER,
+          last_useful_accessed_session_index  INTEGER,
+          avg_session_gap                     REAL,
+          preserve_until          TEXT,
+          tags                    TEXT,
+          triggers                TEXT,
+          content_hash            TEXT,
+          embedding_status        TEXT NOT NULL DEFAULT 'pending'
+                                  CHECK(embedding_status IN ('pending', 'in_progress', 'complete', 'failed')),
+          metadata                TEXT
+        ) STRICT
+      `);
+
+      // Step 5: Copy data
+      db.exec(`INSERT INTO state_entries_new (${columnList}) SELECT ${columnList} FROM state_entries`);
+
+      // Step 6: Drop old, rename new
+      db.exec('DROP TABLE state_entries');
+      db.exec('ALTER TABLE state_entries_new RENAME TO state_entries');
+
+      // Step 7: Re-create triggers (dropped with old table)
+      db.exec(`
+        CREATE TRIGGER IF NOT EXISTS state_entries_fts_insert AFTER INSERT ON state_entries BEGIN
+            INSERT INTO state_entries_fts(rowid, title, content, section, tags, triggers)
+            VALUES (new.id, new.title, new.content, new.section, new.tags, new.triggers);
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_entries_fts_delete AFTER DELETE ON state_entries BEGIN
+            INSERT INTO state_entries_fts(state_entries_fts, rowid, title, content, section, tags, triggers)
+            VALUES ('delete', old.id, old.title, old.content, old.section, old.tags, old.triggers);
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_entries_fts_update AFTER UPDATE ON state_entries BEGIN
+            INSERT INTO state_entries_fts(state_entries_fts, rowid, title, content, section, tags, triggers)
+            VALUES ('delete', old.id, old.title, old.content, old.section, old.tags, old.triggers);
+            INSERT INTO state_entries_fts(rowid, title, content, section, tags, triggers)
+            VALUES (new.id, new.title, new.content, new.section, new.tags, new.triggers);
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_entries_update_modified
+        AFTER UPDATE ON state_entries
+        FOR EACH ROW
+        WHEN NEW.modified_at = OLD.modified_at
+        BEGIN
+            UPDATE state_entries SET modified_at = datetime('now') WHERE id = NEW.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_entries_archive_on_supersede
+        AFTER UPDATE OF invalid_at ON state_entries
+        WHEN NEW.invalid_at IS NOT NULL
+        BEGIN
+            UPDATE state_entries SET injection_priority = 'ARCHIVE'
+            WHERE id = NEW.id AND injection_priority != 'ARCHIVE';
+        END;
+      `);
+
+      // Step 8: Re-create indexes
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_entries_current_type ON state_entries(type, section) WHERE invalid_at IS NULL;
+        CREATE INDEX IF NOT EXISTS idx_entries_current_section ON state_entries(section) WHERE invalid_at IS NULL;
+        CREATE INDEX IF NOT EXISTS idx_entries_injection_current ON state_entries(injection_priority, type) WHERE invalid_at IS NULL;
+        CREATE INDEX IF NOT EXISTS idx_entries_temporal ON state_entries(valid_at, invalid_at);
+        CREATE INDEX IF NOT EXISTS idx_entries_source_session ON state_entries(source_session_id) WHERE source_session_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_entries_authoring_session ON state_entries(authoring_session_id) WHERE authoring_session_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_entries_actor ON state_entries(actor_type, actor_id);
+        CREATE INDEX IF NOT EXISTS idx_entries_supersedes ON state_entries(supersedes_id) WHERE supersedes_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_entries_modified ON state_entries(modified_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_entries_accessibility ON state_entries(retrieval_strength DESC, storage_strength DESC) WHERE invalid_at IS NULL AND injection_priority = 'SEARCH_AVAILABLE';
+        CREATE INDEX IF NOT EXISTS idx_entries_content_hash ON state_entries(content_hash) WHERE content_hash IS NOT NULL AND invalid_at IS NULL;
+        CREATE INDEX IF NOT EXISTS idx_entries_subject ON state_entries(subject_type, subject_id) WHERE subject_type IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_entries_subject_current ON state_entries(subject_type, subject_id, type) WHERE subject_type IS NOT NULL AND invalid_at IS NULL;
+        CREATE INDEX IF NOT EXISTS idx_entries_embedding_status ON state_entries(embedding_status) WHERE embedding_status IN ('pending', 'in_progress');
+      `);
+
+      // Step 9: Post-migration verification
+      const postCount = db.query<{ cnt: number }, []>(
+        'SELECT COUNT(*) AS cnt FROM state_entries'
+      ).get()?.cnt ?? 0;
+
+      if (postCount !== preCount) {
+        throw new Error(
+          `Migration 5 row count mismatch: pre=${preCount}, post=${postCount}. ` +
+          `Table rebuild may have lost data.`
+        );
+      }
+    },
+  },
 ];
 
 /**

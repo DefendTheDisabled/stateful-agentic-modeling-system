@@ -5,7 +5,8 @@
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
-import { checkReintroduction, resetInjectionLogForCompaction } from '../../src/injection/reintroduction.js';
+import { checkReintroduction } from '../../src/injection/reintroduction.js';
+import { resetInjectionLogForCompaction } from '../../src/activation/engine.js';
 import { computeContentHash } from '../../src/injection/anti-feedback.js';
 
 let db: Database;

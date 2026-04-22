@@ -32,6 +32,8 @@ import {
   TIER_1_BUDGET_CAP,
   INDEX_TOKEN_BUDGET,
   STORAGE_STRENGTH_CAP,
+  INACTIVITY_RESUME_THRESHOLD_DAYS,
+  INACTIVITY_WEIGHTS,
 } from '../constants.js';
 import { buildInjectionCTE } from '../scoring/cte.js';
 import { computeContentGate } from '../scoring/relevance.js';
@@ -196,10 +198,40 @@ export async function getContext(
     parseInt(getProjectMeta(db, 'session_counter') ?? '1', 10);
   const currentPhase = getProjectMeta(db, 'current_phase') ?? null;
 
+  // ─── CP-031.01: DETECT INACTIVITY (§6.6 Scenario C) ──────
+  let coldStartScenario: 'C' | null = null;
+  let weightOverrides: { retrieval_strength: number; storage_strength: number; access_frequency: number; times_derived: number } | undefined;
+
+  const lastSessionStart = getProjectMeta(db, 'last_session_start');
+  let daysSinceLastActive: number | null = null;
+
+  if (lastSessionStart) {
+    daysSinceLastActive = (Date.now() - new Date(lastSessionStart).getTime()) / (1000 * 60 * 60 * 24);
+  } else {
+    // Derive from injection_log max timestamp
+    const maxInjection = db.query<{ max_at: string | null }, []>(
+      `SELECT MAX(injected_at) AS max_at FROM injection_log`
+    ).get();
+    if (maxInjection?.max_at) {
+      daysSinceLastActive = (Date.now() - new Date(maxInjection.max_at).getTime()) / (1000 * 60 * 60 * 24);
+    }
+  }
+
+  if (daysSinceLastActive !== null && daysSinceLastActive > INACTIVITY_RESUME_THRESHOLD_DAYS) {
+    coldStartScenario = 'C';
+    weightOverrides = { ...INACTIVITY_WEIGHTS };
+    samsDebug.info('injection', 'Cold Start Scenario C detected', {
+      daysSinceLastActive: Math.round(daysSinceLastActive),
+      threshold: INACTIVITY_RESUME_THRESHOLD_DAYS,
+      adjustedWeights: weightOverrides,
+    });
+  }
+
   // ─── Step 7: SCORE TIER 2 ────────────────────────────────
   const scoredCandidates = await scoreTier2(
     db, currentSessionIndex, currentPhase,
     params.user_prompt ?? null, embeddingProvider,
+    weightOverrides, coldStartScenario,
   );
 
   samsDebug.debug('injection', 'Scoring complete', { candidateCount: scoredCandidates.length, contentGateRange: scoredCandidates.length > 0 ? [Math.min(...scoredCandidates.map(c => c.relevance_score)).toFixed(3), Math.max(...scoredCandidates.map(c => c.relevance_score)).toFixed(3)] : [0, 0] });
@@ -255,6 +287,7 @@ export async function getContext(
     session_boundary: sessionBoundary,
     cold_start: tier1Entries.length === 0 && scoredCandidates.length === 0,
     scoring_mode: params.user_prompt ? 'query_aware' : 'base',
+    cold_start_scenario: coldStartScenario,
   };
 
   const result: InjectionState = {
@@ -407,6 +440,8 @@ async function scoreTier2(
   currentPhase: string | null,
   userPrompt: string | null,
   embeddingProvider?: EmbeddingProvider,
+  weightOverrides?: { retrieval_strength: number; storage_strength: number; access_frequency: number; times_derived: number },
+  coldStartScenario?: 'C' | null,
 ): Promise<BudgetCandidate[]> {
   // Build and execute the injection CTE
   const cteParams = {
@@ -424,11 +459,17 @@ async function scoreTier2(
     halo_blend_beta: 0.30,
     halo_blend_beta_dampened: 0.15,
     halo_dampening_threshold: 7,
+    weight_overrides: weightOverrides,
   };
 
   const baseSql = buildInjectionCTE(cteParams);
 
   // Wrap the CTE in a subquery to add content and compute estimated_tokens
+  // CP-031.01: When Scenario C is active, suppress entries with storage_strength < 1.5
+  const scenarioCFilter = coldStartScenario === 'C'
+    ? 'AND ij.storage_strength >= 1.5'
+    : '';
+
   const injectionSql = `
     SELECT ij.*,
       se.content,
@@ -439,7 +480,7 @@ async function scoreTier2(
         CAST(CEIL(CAST(LENGTH(se.content) AS REAL) / 4.0) AS INTEGER)) as effective_tokens
     FROM (${baseSql}) ij
     JOIN state_entries se ON ij.entry_id = se.entry_id
-    WHERE ij.epistemic_status NOT IN ('eliminated', 'superseded')
+    ${scenarioCFilter}
     ORDER BY ij.base_score DESC, ij.modified_at DESC, ij.entry_id ASC
   `;
 

@@ -147,19 +147,14 @@ export function shouldRunMaintenance(sessionIndex: number): boolean {
  * Run Tier 1 programmatic maintenance tasks within 200ms budget (§7.6.1).
  *
  * Tasks executed in order (each independently bounded):
- * 1. Co-activation TTL pruning — delete pairs older than 180 days
+ * 1. Co-activation TTL pruning — delete pairs older than 180 days (also covers co-activation cleanup)
  * 2. Emergent edge dormancy cleanup — set is_dormant=1 on old edges
  * 3. WAL checkpoint — PRAGMA wal_checkpoint(PASSIVE)
  * 4. Embedding backfill — queue entries missing embeddings
  * 5. Session indexing backfill — queue pending session messages for FTS5 + vec0 indexing (§5.8)
  * 6. Session orphan cleanup — delete embeddings for sessions no longer in OpenCode DB (§5.8)
- * 7. Spacing average recalculation — update avg_access_spacing_days for recently accessed entries
- * 8. Co-activation cleanup — delete pairs older than COACTIVATION_TTL_DAYS
- *
- * Note: Tasks 1 and 8 overlap as specified in the SPEC. Task 1 is labeled
- * "Co-activation TTL pruning" in the spec table, and task 8 is the explicit
- * cleanup referenced in the module task description. We implement both as
- * the same operation (idempotent) but track them separately for reporting.
+ * 7. Spacing average recalculation — update avg_session_gap for recently accessed entries
+ * 8. Federation project pruning — deactivate projects inactive >30 days (CP-028.06)
  *
  * Performance: Budget is MAINTENANCE_BUDGET_MS (200ms). If exceeded, skip remaining
  * tasks and log. Budget tracking uses performance.now() for precision.
@@ -375,12 +370,41 @@ export async function runProgrammaticMaintenance(
       ).get('spacing_recalc_needed');
 
       if (flagRow?.value === 'true') {
-        // Recalculate avg_access_spacing_days for entries with recent access
-        // This is a simplified recalculation — update entries that have been accessed
-        // in the last MAINTENANCE_INTERVAL sessions
+        // CP-031.02: Recalculate avg_session_gap (session-index spacing) for entries
+        // with recent access. This is what the scoring CTE actually reads.
+        // Uses exponential moving average pattern matching feedback.ts.
         db.run(`
           UPDATE state_entries
-          SET avg_access_spacing_days = (
+          SET avg_session_gap = (
+            SELECT AVG(session_gap)
+            FROM (
+              SELECT
+                ABS(rf2.id - rf1.id) AS session_gap
+              FROM retrieval_feedback rf1
+              JOIN retrieval_feedback rf2
+                ON rf2.state_entry_id = rf1.state_entry_id
+                AND rf2.id = (
+                  SELECT MIN(rf3.id)
+                  FROM retrieval_feedback rf3
+                  WHERE rf3.state_entry_id = rf1.state_entry_id
+                    AND rf3.id > rf1.id
+                )
+              WHERE rf1.state_entry_id = state_entries.id
+                AND rf1.useful_score >= 0.1
+                AND rf2.useful_score >= 0.1
+            )
+          )
+          WHERE invalid_at IS NULL
+            AND access_count > 1
+            AND last_accessed_at IS NOT NULL
+            AND julianday('now') - julianday(last_accessed_at) < 30
+        `);
+
+        // CP-031.02: Also recalculate avg_useful_spacing_days (calendar-day spacing)
+        // using the original calendar-day computation.
+        db.run(`
+          UPDATE state_entries
+          SET avg_useful_spacing_days = (
             SELECT AVG(gap_days)
             FROM (
               SELECT
@@ -395,6 +419,8 @@ export async function runProgrammaticMaintenance(
                     AND rf3.id > rf1.id
                 )
               WHERE rf1.state_entry_id = state_entries.id
+                AND rf1.useful_score >= 0.1
+                AND rf2.useful_score >= 0.1
             )
           )
           WHERE invalid_at IS NULL
@@ -419,18 +445,7 @@ export async function runProgrammaticMaintenance(
     tasksSkipped.push('spacing_recalculation');
   }
 
-  // ─── Task 8: Co-activation cleanup (explicit) ─────────────
-  // This is the module-level co-activation cleanup.
-  // Typically already handled by Task 1, but we track it explicitly.
-  if (!checkBudget()) {
-    // Already done in Task 1 — mark as completed
-    tasksRun.push('coactivation_cleanup');
-  } else {
-    budgetExceeded = true;
-    tasksSkipped.push('coactivation_cleanup');
-  }
-
-  // ─── Task 9: Federation project pruning (CP-028.06) ────────
+  // ─── Task 8: Federation project pruning (CP-028.06) ────────
   // Delete projects inactive >30 days and their associated data.
   if (!checkBudget()) {
     const fedDb = options?.federationDb ?? null;

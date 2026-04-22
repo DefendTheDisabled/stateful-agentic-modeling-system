@@ -211,11 +211,14 @@ export async function checkActivation(
  * Called after context compaction to reset awareness gate.
  * Mode 1 re-injection then re-populates still_in_context for entries
  * that are actually re-injected.
+ *
+ * Returns the number of rows affected (CP-031.08).
  */
-export function resetInjectionLogForCompaction(db: Database, sessionId: string): void {
-  db.prepare(
+export function resetInjectionLogForCompaction(db: Database, sessionId: string): number {
+  const result = db.prepare(
     `UPDATE injection_log SET still_in_context = 0 WHERE session_id = ?`,
   ).run(sessionId);
+  return result.changes;
 }
 
 // ─── Notification Formatting ────────────────────────────────

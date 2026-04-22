@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { applyFederationPragmas, applyConnectionPragmas } from './database.js';
 import type { ProjectRegistration, RegistryEntryType } from '../types.js';
 
-/** Federation DDL — VERBATIM from Appendix A (v0.21.13, CP-028) */
+/** Federation DDL — Based on Appendix A (CP-028) */
 const FEDERATION_DDL = `
 CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE,

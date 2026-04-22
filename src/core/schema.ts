@@ -1,5 +1,5 @@
 /**
- * SAMS Schema DDL — VERBATIM from Appendix A of SPEC-SAMS v0.21.1
+ * SAMS Schema DDL — Based on Appendix A of SPEC-SAMS
  * 
  * ⚠ DDL from Appendix A is AUTHORITATIVE — do NOT paraphrase or rewrite.
  * ⚠ vec0 DDL is SEPARATE and DYNAMIC — applied only after extension loading (HM-01-003).
@@ -79,7 +79,8 @@ CREATE TABLE IF NOT EXISTS state_entries (
     tags                    TEXT,
     triggers                TEXT,
     content_hash            TEXT,
-    embedding_status        TEXT NOT NULL DEFAULT 'pending',
+    embedding_status        TEXT NOT NULL DEFAULT 'pending'
+                            CHECK(embedding_status IN ('pending', 'in_progress', 'complete', 'failed')),
     metadata                TEXT
 ) STRICT;
 

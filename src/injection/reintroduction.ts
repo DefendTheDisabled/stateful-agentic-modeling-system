@@ -101,22 +101,6 @@ export function checkReintroduction(
   };
 }
 
-/**
- * Reset injection_log entries for post-compaction cleanup (§6.11.3, HM-05-006).
- *
- * When compaction occurs, all injection_log entries for the session
- * should have still_in_context set to 0, allowing re-injection.
- */
-export function resetInjectionLogForCompaction(
-  db: Database,
-  sessionId: string,
-): number {
-  const result = db.query<{ changes: number }, [string]>(`
-    UPDATE injection_log
-    SET still_in_context = 0
-    WHERE session_id = ?
-  `).run(sessionId);
-
-  // bun:sqlite .run() returns { changes: number }
-  return (result as any)?.changes ?? 0;
-}
+// CP-031.08: resetInjectionLogForCompaction was removed from this file.
+// The canonical implementation is in activation/engine.ts (imported by message.ts).
+// This file's version was dead code — never imported by any consumer.

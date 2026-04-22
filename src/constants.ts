@@ -1,5 +1,5 @@
 /**
- * SAMS Tunable Parameters — All defaults from Appendix B of SPEC-SAMS v0.21.1
+ * SAMS Tunable Parameters — All defaults from Appendix B of SPEC-SAMS
  * Grouped by module. Each constant includes JSDoc referencing the spec section.
  */
 

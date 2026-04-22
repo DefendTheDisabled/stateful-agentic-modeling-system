@@ -34,14 +34,19 @@ export async function backfillStateEntryEmbeddings(
 
   // Claim rows atomically — prevents concurrent workers from picking the same rows.
   // Uses UPDATE...RETURNING to select and claim in one statement.
-  // Order by content length ASC for efficient GPU batching (shorter texts first).
+  // Order by injection_priority first (ALWAYS_LOADED before SEARCH_AVAILABLE),
+  // then by created_at DESC (newest first) per SPEC §7.6.1 Task 4 (CP-031.07).
   const claimed = db.prepare(`
     UPDATE state_entries SET embedding_status = 'in_progress'
     WHERE id IN (
       SELECT id FROM state_entries
       WHERE embedding_status = 'pending'
         AND invalid_at IS NULL
-      ORDER BY length(content) ASC, id ASC
+      ORDER BY CASE injection_priority
+        WHEN 'ALWAYS_LOADED' THEN 0
+        WHEN 'SEARCH_AVAILABLE' THEN 1
+        ELSE 2
+      END ASC, created_at DESC
       LIMIT ?
     )
     RETURNING id, content

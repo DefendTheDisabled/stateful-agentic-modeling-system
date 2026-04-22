@@ -27,6 +27,13 @@ import type { CTEParams } from '../types.js';
 export function buildScoringCTE(_params: CTEParams): string {
   // The CTE uses parameter placeholders; the CTEParams are documented for the caller
   // to bind when executing. The SQL itself references $current_session_index and $current_phase.
+  // CP-031.01: Weight overrides for Cold Start Scenario C (§6.6)
+  const w = _params.weight_overrides ?? {
+    retrieval_strength: 0.40,
+    storage_strength: 0.20,
+    access_frequency: 0.25,
+    times_derived: 0.15,
+  };
   return `\
 WITH stability_base AS (
   -- Step 1: compute stability per entry (session-based, STABILITY_BASE=8.0)
@@ -49,6 +56,7 @@ WITH stability_base AS (
   FROM state_entries se
   WHERE se.invalid_at IS NULL
     AND se.injection_priority = 'SEARCH_AVAILABLE'
+    AND se.epistemic_status NOT IN ('eliminated', 'superseded')
 ),
 stability_calc AS (
   -- Step 2: compute dynamic retrieval_strength using hybrid session+calendar distance
@@ -92,7 +100,8 @@ SELECT sc.entry_id, sc.type, sc.section, sc.title, sc.estimated_tokens,
     COALESCE(sh.max_subject_rs, sc.current_retrieval_strength) AS max_subject_rs,
     COALESCE(sh.subject_entry_count, 1) AS subject_entry_count,
     -- Subject Halo: blend entry dynamic RS with subject-level max (dampened for high-population subjects)
-    (0.40 * CASE
+    -- CP-031.01: Weights parameterized for Cold Start Scenario C override (§6.6)
+    (${w.retrieval_strength} * CASE
         WHEN sc.subject_type IS NOT NULL
          AND sc.subject_id IS NOT NULL
          AND sh.max_subject_rs IS NOT NULL THEN
@@ -102,11 +111,11 @@ SELECT sc.entry_id, sc.type, sc.section, sc.title, sc.estimated_tokens,
             * sh.max_subject_rs)
         ELSE sc.current_retrieval_strength
       END
-   + 0.20 * MIN(sc.storage_strength / 5.0, 1.0)
-   + 0.25 * MIN(sc.access_utility_sum / 10.0, 1.0)
-   + 0.15 * MIN(sc.times_derived / 5.0, 1.0)
+   + ${w.storage_strength} * MIN(sc.storage_strength / 5.0, 1.0)
+   + ${w.access_frequency} * MIN(sc.access_utility_sum / 10.0, 1.0)
+   + ${w.times_derived} * MIN(sc.times_derived / 5.0, 1.0)
     ) AS raw_base_score,
-    (0.40 * CASE
+    (${w.retrieval_strength} * CASE
         WHEN sc.subject_type IS NOT NULL
          AND sc.subject_id IS NOT NULL
          AND sh.max_subject_rs IS NOT NULL THEN
@@ -116,9 +125,9 @@ SELECT sc.entry_id, sc.type, sc.section, sc.title, sc.estimated_tokens,
             * sh.max_subject_rs)
         ELSE sc.current_retrieval_strength
       END
-   + 0.20 * MIN(sc.storage_strength / 5.0, 1.0)
-   + 0.25 * MIN(sc.access_utility_sum / 10.0, 1.0)
-   + 0.15 * MIN(sc.times_derived / 5.0, 1.0)
+   + ${w.storage_strength} * MIN(sc.storage_strength / 5.0, 1.0)
+   + ${w.access_frequency} * MIN(sc.access_utility_sum / 10.0, 1.0)
+   + ${w.times_derived} * MIN(sc.times_derived / 5.0, 1.0)
     ) * (0.95 * sc.confidence + 0.025)
       * CASE sc.epistemic_status
           WHEN 'verified'   THEN 1.00

@@ -356,6 +356,13 @@ export interface CTEParams {
   halo_blend_beta: number;
   halo_blend_beta_dampened: number;
   halo_dampening_threshold: number;
+  /** CP-031.01: Optional weight overrides for Cold Start Scenario C (§6.6) */
+  weight_overrides?: {
+    retrieval_strength: number;
+    storage_strength: number;
+    access_frequency: number;
+    times_derived: number;
+  };
 }
 
 // ─── Session Interfaces (§3.16) ──────────────────────────────
@@ -478,6 +485,8 @@ export interface InjectionMetadata {
   session_boundary: string | null;
   cold_start: boolean;
   scoring_mode: 'query_aware' | 'base';
+  /** CP-031.01: Set to 'C' when project resumes after >14 days inactivity (§6.6) */
+  cold_start_scenario?: 'C' | null;
 }
 
 // ─── Tool Input/Output Interfaces (§4.1, §5.1) ──────────────

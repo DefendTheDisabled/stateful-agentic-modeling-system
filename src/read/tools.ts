@@ -26,6 +26,7 @@ import type {
 } from '../types.js';
 import { SQL_QUERY_TIMEOUT_MS, SQL_MAX_ROWS } from '../constants.js';
 import { SqlSecurityError } from '../errors.js';
+import { samsDebug } from '../core/debug.js';
 
 /** Row shape for state entries from DB */
 interface EntryDBRow {
@@ -456,11 +457,28 @@ export function executeSamsSQL(
     if (mode === 'read') {
       try {
         const stmt = federationDb.prepare(input.query);
-        const results = stmt.all(...params) as Record<string, any>[];
-        const truncated = results.length > SQL_MAX_ROWS;
-        const limitedResults = results.slice(0, SQL_MAX_ROWS);
-        const columns = limitedResults.length > 0 ? Object.keys(limitedResults[0]) : [];
-        return { rows: limitedResults, columns, row_count: limitedResults.length, truncated: truncated || undefined };
+        // CP-031.03: Use iterate() with early termination instead of all() + slice
+        const startTime = performance.now();
+        const iter = stmt.iterate(...params) as IterableIterator<Record<string, any>>;
+        const results: Record<string, any>[] = [];
+        let truncated = false;
+        for (const row of iter) {
+          if (results.length >= SQL_MAX_ROWS) {
+            truncated = true;
+            break;
+          }
+          results.push(row);
+        }
+        const elapsed = performance.now() - startTime;
+        if (elapsed > SQL_QUERY_TIMEOUT_MS) {
+          samsDebug.warn('tools', `sams_sql federation query exceeded ${SQL_QUERY_TIMEOUT_MS}ms threshold`, {
+            elapsed_ms: Math.round(elapsed),
+            query_fingerprint: input.query.substring(0, 200),
+            rows_returned: results.length,
+          });
+        }
+        const columns = results.length > 0 ? Object.keys(results[0]) : [];
+        return { rows: results, columns, row_count: results.length, truncated: truncated || undefined };
       } catch (err) {
         throw new SqlSecurityError(
           `Federation query execution failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -529,19 +547,37 @@ export function executeSamsSQL(
     // Layer 1+2: Execute on readonly connection
     try {
       const stmt = readonlyDb.prepare(input.query);
-      const results = stmt.all(...params) as Record<string, any>[];
 
-      // Layer 5: Row limit
-      const truncated = results.length > SQL_MAX_ROWS;
-      const limitedResults = results.slice(0, SQL_MAX_ROWS);
+      // CP-031.03: Use iterate() with early termination instead of all() + slice
+      const startTime = performance.now();
+      const iter = stmt.iterate(...params) as IterableIterator<Record<string, any>>;
+      const results: Record<string, any>[] = [];
+      let truncated = false;
+      for (const row of iter) {
+        if (results.length >= SQL_MAX_ROWS) {
+          truncated = true;
+          break;
+        }
+        results.push(row);
+      }
+
+      // Layer 5: Monitor query execution time
+      const elapsed = performance.now() - startTime;
+      if (elapsed > SQL_QUERY_TIMEOUT_MS) {
+        samsDebug.warn('tools', `sams_sql query exceeded ${SQL_QUERY_TIMEOUT_MS}ms threshold`, {
+          elapsed_ms: Math.round(elapsed),
+          query_fingerprint: input.query.substring(0, 200),
+          rows_returned: results.length,
+        });
+      }
 
       // Extract column names
-      const columns = limitedResults.length > 0 ? Object.keys(limitedResults[0]) : [];
+      const columns = results.length > 0 ? Object.keys(results[0]) : [];
 
       return {
-        rows: limitedResults,
+        rows: results,
         columns,
-        row_count: limitedResults.length,
+        row_count: results.length,
         truncated: truncated || undefined,
       };
     } catch (err) {
