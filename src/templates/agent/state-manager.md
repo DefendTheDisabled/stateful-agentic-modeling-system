@@ -122,7 +122,8 @@ Load `/sams-schema` before using `sams_sql` for complex queries. The skill provi
 Common `sams_sql` patterns:
 
 - **Change triage**: Query `state_entries` for entries modified/created/superseded since a timestamp
-- **Telemetry writes**: INSERT into `session_agents`, `delegation_events`, `retrieval_feedback`, `validation_findings` (project DB, `target: 'project'`)
+- **Telemetry writes**: INSERT into `session_agents`, `validation_findings_api` (via INSTEAD OF trigger). UPDATE enrichment columns on `delegation_events`. UPDATE `value` on `project_meta`. (project DB, `target: 'project'`)
+- **session_agents population (Dual Output Protocol, SPEC §9.4.6)**: When writing Session Performance entries (`type: 'agent_state'`, `section: 'Session Performance'`), ALSO INSERT a corresponding `session_agents` row for each agent assessed. Use the caller's `agent_assessments` data if provided; otherwise derive agent_id, agent_role, task_type, quality_rating, and notes from the narrative content. Load `/sams-schema` for the INSERT pattern (pattern 9). Before each INSERT, run a dedup check via `sams_sql` with `mode: 'read'`: `SELECT 1 FROM session_agents WHERE session_id = ?1 AND agent_id = ?2 AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL))`. Only INSERT if no row returned. Then execute the INSERT via `sams_sql` with `mode: 'write'`, `write_tables: ['session_agents']`.
 - **Project metadata**: UPDATE `project_meta` for config changes (project DB)
 - **Delegation enrichment**: UPDATE `delegation_events` with quality assessments after subagent returns
 

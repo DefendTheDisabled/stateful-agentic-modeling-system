@@ -30,7 +30,7 @@ Do NOT persist intermediate work products, speculative dead-ends still under exp
 
 **Make sure `/sams-state-update` is loaded** before tasking state-manager.
 
-Your request to state-manager includes BOTH state entries to create/update AND retrieval ratings for entries SAMS injected or you retrieved — these are concurrent parts of the same workflow.
+Your request to state-manager includes state entries to create/update, retrieval ratings for entries SAMS injected or you retrieved, and agent assessments when writing Session Performance entries — these are concurrent parts of the same workflow.
 
 ## What to Provide to State-Manager
 
@@ -51,9 +51,11 @@ on_behalf_of_actor_id: <your agent designation — e.g., "Principal-Opus">
 - `retrieval_mode` — how you received it: `context` (Mode 1 injection), `activation` (Mode 2), `search` (Mode 3), `direct_get`
 - `reason` — brief explanation (optional but valuable for calibration)
 
+**Agent assessments** — when your request includes Session Performance entries (`type: 'agent_state'`, `section: 'Session Performance'`), also include structured `agent_assessments` for the `session_agents` table (SPEC §9.4.6 Dual Output Protocol). See `/sams-state-update` for the format and field mapping.
+
 ## Tasking State-Manager
 
-Task state-manager via the Task tool. Provide the complete structured request from `/sams-state-update` including attribution, entries, and ratings.
+Task state-manager via the Task tool. Provide the complete structured request from `/sams-state-update` including attribution, entries, ratings, and agent assessments (when applicable).
 
 Async tasking is ideal when you don't need updated state before your next step. When state must be current before delegation (so downstream agents inherit the latest understanding), synchronous tasking is appropriate. Use judgment on which fits the situation.
 

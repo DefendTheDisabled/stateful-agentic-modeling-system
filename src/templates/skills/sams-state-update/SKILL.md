@@ -155,6 +155,37 @@ Per rating: `entry_id`, `useful_score`, `retrieval_mode` (one of: `context`, `ac
 
 ---
 
+## Agent Performance: Dual Output
+
+When preparing Session Performance entries (`type: 'agent_state'`, `section: 'Session Performance'`), ALSO include `session_agents` assessment data in the same state-manager task. This feeds the structured query layer (§3.17) alongside the narrative entries — the Dual Output Protocol (SPEC §9.4.6).
+
+For each agent assessed in the session, include:
+
+```text
+  agent_assessments:
+    - session_id: "<attribution.on_behalf_of_session_id>"
+      agent_id: "<agent identifier — lowercase slug, e.g., 'associate-opus'>"
+      agent_role: "<ACF role: principal|principal-partner|associate|assistant|state-manager|acf-explorer>"
+      task_type: "<free-text classification, e.g., 'technical_audit', 'structure_review'>"
+      task_description: "<brief description of the task assigned>"
+      quality_rating: "<ordinal: exceptional|excellent|high|good-high|good|medium-high|medium|low — or omit if not assessed>"
+      notes: "<qualitative observations>"
+```
+
+This is caller-side structured data. State-manager translates each `agent_assessments` item into a `sams_sql` INSERT using the pattern in `/sams-schema` (pattern 9). If you are state-manager executing autonomously (e.g., during session extraction), execute the INSERT directly via `sams_sql`.
+
+**Mapping from narrative to structured**: The same quality assessment in the Session Performance entry content maps directly to `session_agents` columns. Derive both outputs from the same assessment — don't duplicate effort.
+
+**Multiple tasks per agent**: If an agent performed distinctly different task types in the same session (e.g., both 'technical_audit' and 'implementation'), include one assessment per task type.
+
+**When to include**: Only for **new** Session Performance entries (`sams_write`). Do NOT re-insert when updating an existing entry (`sams_update`/`sams_supersede`).
+
+**Role derivation**: `associate-opus` → `associate`, `principal-partner` → `principal-partner`, `principal-opus` → `principal`, `assistant-sonnet` → `assistant`, `state-updater` → `assistant` (not in enum — map to nearest role), `state-manager` → `state-manager`, `acf-explorer` → `acf-explorer`.
+
+**Mixed requests**: If a single state-manager task mixes new Session Performance entries (`sams_write`) with updates to existing ones (`sams_update`/`sams_supersede`), only include `agent_assessments` for the newly written agents. If this is difficult to separate, split into two state-manager tasks — one for new writes (with `agent_assessments`) and one for updates (without).
+
+---
+
 ## Request Template
 
 ```text
@@ -196,6 +227,14 @@ Task state-manager with:
       useful_score: 0.9
       retrieval_mode: "context"
       reason: "Core constraint guided entire analysis"
+  agent_assessments:
+    - session_id: "ses_abc123"
+      agent_id: "associate-opus"
+      agent_role: "associate"
+      task_type: "technical_audit"
+      task_description: "Audit deposition transcript for timeline contradictions"
+      quality_rating: "high"
+      notes: "Thorough, caught edge cases in date sequencing"
   reason: "End-of-phase synthesis — deposition review revealed primary impeachment path."
 ```
 
