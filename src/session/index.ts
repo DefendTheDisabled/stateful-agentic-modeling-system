@@ -7,6 +7,7 @@
 
 export {
   openSessionDb,
+  resolveOpenCodeProjectId,
   sessionList,
   sessionRead,
   sessionSearch,

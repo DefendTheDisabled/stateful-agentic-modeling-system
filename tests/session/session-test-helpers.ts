@@ -13,9 +13,14 @@ import { Database } from 'bun:sqlite';
 // ─── OpenCode DB Schema ────────────────────────────────────────
 
 const OPENCODE_SCHEMA = `
+CREATE TABLE project (
+  id TEXT PRIMARY KEY,
+  worktree TEXT NOT NULL
+);
+
 CREATE TABLE session (
   id TEXT PRIMARY KEY,
-  project_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES project(id),
   parent_id TEXT,
   title TEXT NOT NULL,
   time_created INTEGER NOT NULL,
@@ -60,6 +65,18 @@ export const MIN = 60 * 1000;
 export const JAN_15_10AM = new Date('2026-01-15T10:00:00Z').getTime();
 export const JAN_16_14PM = new Date('2026-01-16T14:00:00Z').getTime();
 export const JAN_17_09AM = new Date('2026-01-17T09:00:00Z').getTime();
+
+/** Canonical project IDs (OpenCode internal format) */
+export const PROJECT_IDS = {
+  MAIN: 'proj_test',
+  OTHER: 'proj_other',
+} as const;
+
+/** Project worktree paths for resolveOpenCodeProjectId tests */
+export const PROJECT_PATHS = {
+  MAIN: '/test/project/main',
+  OTHER: '/test/project/other',
+} as const;
 
 /** Canonical session IDs */
 export const SESSION_IDS = {
@@ -107,13 +124,20 @@ export function createOpenCodeTestDb(): Database {
  *   Agents: build, oracle | 2 todos
  */
 export function seedOpenCodeData(db: Database): void {
+  // ─── Projects ─────────────────────────────────────────────
+  const insertProject = db.prepare(
+    'INSERT INTO project (id, worktree) VALUES (?, ?)'
+  );
+  insertProject.run(PROJECT_IDS.MAIN, PROJECT_PATHS.MAIN);
+  insertProject.run(PROJECT_IDS.OTHER, PROJECT_PATHS.OTHER);
+
   // ─── Sessions ──────────────────────────────────────────────
   const insertSession = db.prepare(
     'INSERT INTO session (id, project_id, parent_id, title, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?)'
   );
-  insertSession.run(SESSION_IDS.S1, 'proj_test', null, 'Auth System Exploration', JAN_15_10AM, JAN_15_10AM + 15 * MIN);
-  insertSession.run(SESSION_IDS.S2, 'proj_test', null, 'Fix auth bug', JAN_16_14PM, JAN_16_14PM + 10 * MIN);
-  insertSession.run(SESSION_IDS.S3, 'proj_test', null, 'Session tools redesign', JAN_17_09AM, JAN_17_09AM + 20 * MIN);
+  insertSession.run(SESSION_IDS.S1, PROJECT_IDS.MAIN, null, 'Auth System Exploration', JAN_15_10AM, JAN_15_10AM + 15 * MIN);
+  insertSession.run(SESSION_IDS.S2, PROJECT_IDS.MAIN, null, 'Fix auth bug', JAN_16_14PM, JAN_16_14PM + 10 * MIN);
+  insertSession.run(SESSION_IDS.S3, PROJECT_IDS.MAIN, null, 'Session tools redesign', JAN_17_09AM, JAN_17_09AM + 20 * MIN);
 
   // ─── Messages ──────────────────────────────────────────────
   const insertMsg = db.prepare(

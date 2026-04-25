@@ -53,6 +53,7 @@ import {
 } from '../errors.js';
 import { executeFileSearchAsync } from '../files/search.js';
 import {
+  resolveOpenCodeProjectId,
   sessionList,
   sessionRead,
   sessionSearch,
@@ -646,11 +647,19 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         if (!deps.sessionDb) {
           return JSON.stringify({ error: 'Session database not found' });
         }
-        const { projectId } = readProjectMeta(deps.db);
+        // ⚠ Must use OpenCode's project ID (from its `project` table), NOT SAMS's project_meta.project_id
+        // resolveOpenCodeProjectId maps the filesystem project path to OpenCode's internal project ID
+        // Falls back to unscoped (all sessions) if resolution fails — safe since single-user DB
+        const openCodeProjectId = resolveOpenCodeProjectId(deps.sessionDb, deps.projectPath);
+        if (!openCodeProjectId) {
+          samsDebug.warn('tools', 'session_list: could not resolve OpenCode project ID, listing all sessions', {
+            projectPath: deps.projectPath,
+          });
+        }
         const result = sessionList(
           deps.sessionDb,
           args as unknown as SessionListParams,
-          projectId,
+          openCodeProjectId,
         );
         return JSON.stringify(result);
       } catch (e: unknown) {

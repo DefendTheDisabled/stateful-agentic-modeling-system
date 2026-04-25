@@ -8,13 +8,15 @@
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { sessionList, sessionRead, sessionSearch, sessionInfo } from '../../src/session/session-access.js';
+import { resolveOpenCodeProjectId, sessionList, sessionRead, sessionSearch, sessionInfo } from '../../src/session/session-access.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import {
   createOpenCodeTestDb,
   seedOpenCodeData,
   ensureSessionFTS,
   SESSION_IDS,
+  PROJECT_IDS,
+  PROJECT_PATHS,
   JAN_15_10AM,
   JAN_16_14PM,
   JAN_17_09AM,
@@ -150,6 +152,71 @@ describe('session_list', () => {
     // With only 3 sessions, all should be returned
     const results = sessionList(sessionDb, {});
     expect(results.length).toBe(3);
+  });
+
+  // ─── Project Scoping ─────────────────────────────────────────
+
+  test('project scoping filters to sessions for the specified project', () => {
+    const results = sessionList(sessionDb, {}, PROJECT_IDS.MAIN);
+    // All 3 test sessions belong to proj_test
+    expect(results.length).toBe(3);
+  });
+
+  test('project scoping with non-matching project returns empty', () => {
+    // proj_other has no sessions
+    const results = sessionList(sessionDb, {}, PROJECT_IDS.OTHER);
+    expect(results.length).toBe(0);
+  });
+
+  test('project scoping with wrong project ID returns empty (the original bug)', () => {
+    // Passing a SAMS project name (e.g., 'state-model') instead of OpenCode's project ID
+    // should correctly return empty — this is the symptom of the bug
+    const results = sessionList(sessionDb, {}, 'state-model');
+    expect(results.length).toBe(0);
+  });
+
+  test('null projectId returns all sessions (no scoping)', () => {
+    const results = sessionList(sessionDb, {}, null);
+    expect(results.length).toBe(3);
+  });
+
+  test('undefined projectId returns all sessions (no scoping)', () => {
+    const results = sessionList(sessionDb, {});
+    expect(results.length).toBe(3);
+  });
+
+  test('project scoping combines with date filtering', () => {
+    const results = sessionList(sessionDb, { from_date: '2026-01-16' }, PROJECT_IDS.MAIN);
+    expect(results.length).toBe(2);
+    const ids = results.map(r => r.session_id);
+    expect(ids).toContain(SESSION_IDS.S2);
+    expect(ids).toContain(SESSION_IDS.S3);
+  });
+});
+
+// ─── resolveOpenCodeProjectId ──────────────────────────────────
+
+describe('resolveOpenCodeProjectId', () => {
+  test('resolves project ID from exact worktree path', () => {
+    const id = resolveOpenCodeProjectId(sessionDb, PROJECT_PATHS.MAIN);
+    expect(id).toBe(PROJECT_IDS.MAIN);
+  });
+
+  test('resolves project ID with backslash path (Windows)', () => {
+    // resolveOpenCodeProjectId normalizes backslashes to forward slashes
+    const windowsPath = PROJECT_PATHS.MAIN.replace(/\//g, '\\');
+    const id = resolveOpenCodeProjectId(sessionDb, windowsPath);
+    expect(id).toBe(PROJECT_IDS.MAIN);
+  });
+
+  test('returns null for non-existent project path', () => {
+    const id = resolveOpenCodeProjectId(sessionDb, '/nonexistent/path');
+    expect(id).toBeNull();
+  });
+
+  test('returns correct ID for secondary project', () => {
+    const id = resolveOpenCodeProjectId(sessionDb, PROJECT_PATHS.OTHER);
+    expect(id).toBe(PROJECT_IDS.OTHER);
   });
 });
 
