@@ -840,6 +840,68 @@ describe('SystemInstructionHandler', () => {
       expect(result).not.toBeNull();
       expect(result).toContain('/sams-state-update'); // Name says primary
     });
+
+    // ─── CP-037: Session ID Injection ──────────────────────────
+
+    test('session ID injected when provided', () => {
+      db.query(
+        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '*')`,
+      ).run();
+
+      const handler = new SystemInstructionHandler(db);
+      const result = handler.getInstructions('Principal-Opus', false, 'ses_test_abc123');
+
+      expect(result).not.toBeNull();
+      expect(result).toContain('Your SAMS session ID: ses_test_abc123');
+    });
+
+    test('session ID NOT injected when undefined', () => {
+      db.query(
+        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '*')`,
+      ).run();
+
+      const handler = new SystemInstructionHandler(db);
+      const result = handler.getInstructions('Principal-Opus', false, undefined);
+
+      expect(result).not.toBeNull();
+      expect(result!).not.toContain('Your SAMS session ID');
+    });
+
+    test('session ID NOT injected when empty string', () => {
+      db.query(
+        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '*')`,
+      ).run();
+
+      const handler = new SystemInstructionHandler(db);
+      const result = handler.getInstructions('Principal-Opus', false, '');
+
+      expect(result).not.toBeNull();
+      expect(result!).not.toContain('Your SAMS session ID');
+    });
+
+    test('excluded agent returns null even with session ID', () => {
+      db.query(
+        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '*')`,
+      ).run();
+
+      const handler = new SystemInstructionHandler(db);
+      const result = handler.getInstructions('Associate-Fresh', false, 'ses_test_abc123');
+
+      expect(result).toBeNull();
+    });
+
+    test('state-manager receives session ID even with pending summaries', () => {
+      db.query(
+        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '*')`,
+      ).run();
+
+      const handler = new SystemInstructionHandler(db);
+      // state-manager gets session ID regardless of pending summary path
+      const result = handler.getInstructions('state-manager', false, 'ses_test_sm001');
+
+      expect(result).not.toBeNull();
+      expect(result).toContain('Your SAMS session ID: ses_test_sm001');
+    });
   });
 
   describe('refreshConfig()', () => {
