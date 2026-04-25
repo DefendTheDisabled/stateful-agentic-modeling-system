@@ -1,10 +1,13 @@
 /**
- * Tests for OpenCode tool registration (§2.5).
- * Verifies that createOpenCodeTools returns proper tool definitions
- * matching OpenCode's ToolDefinition shape.
+ * Tests for OpenCode tool registration (§2.5) and execute() handler integration.
+ *
+ * Two test groups:
+ *   1. createOpenCodeTools — registration shape, args presence, null-safety
+ *   2. Tool Execute Integration — exercises actual execute() handlers to catch
+ *      wiring bugs (the session_list bug class: wrong args to underlying functions)
  */
 
-import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
+import { describe, test, expect, beforeEach, afterEach, beforeAll, afterAll } from 'bun:test';
 import { mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -14,6 +17,17 @@ import { initializePlugin, shutdownPlugin } from '../../src/plugin/index.js';
 import type { SAMSPluginState } from '../../src/plugin/index.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { SessionManager } from '../../src/plugin/session.js';
+import { createTestDb, seedProjectMeta, seedEntries, cleanupDb } from '../fixtures/test-helpers.js';
+import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
+import {
+  createOpenCodeTestDb,
+  seedOpenCodeData,
+  ensureSessionFTS,
+  SESSION_IDS,
+  PROJECT_IDS,
+  PROJECT_PATHS,
+} from '../session/session-test-helpers.js';
+import { Database } from 'bun:sqlite';
 
 // ─── Helpers ────────────────────────────────────────────────
 
@@ -296,5 +310,715 @@ describe('samsPlugin', () => {
     expect(hooks['experimental.chat.messages.transform']).toBeDefined();
     expect(hooks['event']).toBeDefined();
     expect(hooks['tool.execute.after']).toBeDefined();
+  });
+});
+
+// ─── Tool Execute Integration Tests ─────────────────────────
+//
+// These tests exercise the execute() handler path for each tool category.
+// The session_list bug (passing SAMS project name instead of OpenCode project ID)
+// would have been caught by these tests — the wrapper passed wrong arguments
+// to the underlying function, but the underlying function itself was well-tested.
+//
+// Setup: direct DB construction (no initializePlugin overhead).
+// - SAMS DB: in-memory with full schema + golden dataset entries
+// - OpenCode session DB: in-memory with 3 sessions, messages, parts
+// - SessionManager: fresh instance
+// - ToolRegistrationDeps: manually assembled from the above
+
+describe('Tool Execute Integration Tests', () => {
+  let samsDb: Database;
+  let sessionDb: Database;
+  let sessionManager: SessionManager;
+  let tools: ReturnType<typeof createOpenCodeTools>;
+
+  /** Standard mock ToolContext — all execute() handlers receive this */
+  const mockCtx = {
+    sessionID: 'ses_integration_test',
+    messageID: 'msg-int-001',
+    agent: 'test-agent',
+    directory: PROJECT_PATHS.MAIN,
+    worktree: PROJECT_PATHS.MAIN,
+    abort: new AbortController().signal,
+    metadata: () => {},
+    ask: async () => {},
+  } as any;
+
+  beforeAll(() => {
+    // ── SAMS Database ──
+    const result = createTestDb();
+    samsDb = result.db;
+    seedProjectMeta(samsDb, 'test-project');
+    // Add project_uuid (needed by writeEntry/supersedeEntry)
+    samsDb.exec("INSERT OR REPLACE INTO project_meta (key, value) VALUES ('project_uuid', 'test-uuid-001')");
+    // Seed golden dataset for read/search tests
+    seedEntries(samsDb, GOLDEN_ENTRIES);
+    // Ensure session FTS table exists (for session_search)
+    ensureSessionFTS(samsDb);
+
+    // ── OpenCode Session Database ──
+    sessionDb = createOpenCodeTestDb();
+    seedOpenCodeData(sessionDb);
+
+    // ── Construct deps and tools ──
+    sessionManager = new SessionManager();
+    const deps: ToolRegistrationDeps = {
+      db: samsDb,
+      readDb: samsDb,  // In-memory: same connection for read (no separate readonly for :memory:)
+      embeddingProvider: new MockEmbeddingProvider(),
+      sessionManager,
+      federationDb: null,
+      projectPath: PROJECT_PATHS.MAIN,  // Must match seedOpenCodeData project worktree
+      sessionDb,
+    };
+    tools = createOpenCodeTools(deps);
+  });
+
+  afterAll(() => {
+    cleanupDb(samsDb);
+    sessionDb.close();
+  });
+
+  // ─── Session Tool Execute Tests (HIGHEST PRIORITY) ────────
+  //
+  // This is where the session_list bug lived: the wrapper called
+  // sessionList() with readProjectMeta().projectId (SAMS name)
+  // instead of resolveOpenCodeProjectId() (OpenCode's internal ID).
+
+  describe('session_list execute', () => {
+    test('returns non-empty session list', async () => {
+      const result = await tools.session_list.execute({}, mockCtx);
+      const parsed = JSON.parse(result);
+
+      expect(Array.isArray(parsed)).toBe(true);
+      expect(parsed.length).toBe(3);
+    });
+
+    test('sessions contain expected metadata fields', async () => {
+      const result = await tools.session_list.execute({}, mockCtx);
+      const sessions = JSON.parse(result);
+      const s1 = sessions.find((s: any) => s.session_id === SESSION_IDS.S1);
+
+      expect(s1).toBeDefined();
+      expect(s1.title).toBe('Auth System Exploration');
+      expect(s1.message_count).toBe(5);
+      expect(s1.agents).toBeDefined();
+      expect(s1.first_date).toBeDefined();
+      expect(s1.last_date).toBeDefined();
+    });
+
+    test('from_date filter narrows results', async () => {
+      const result = await tools.session_list.execute(
+        { from_date: '2026-01-16' },
+        mockCtx,
+      );
+      const sessions = JSON.parse(result);
+      expect(sessions.length).toBe(2);
+      const ids = sessions.map((s: any) => s.session_id);
+      expect(ids).toContain(SESSION_IDS.S2);
+      expect(ids).toContain(SESSION_IDS.S3);
+      expect(ids).not.toContain(SESSION_IDS.S1);
+    });
+
+    test('to_date filter narrows results', async () => {
+      const result = await tools.session_list.execute(
+        { to_date: '2026-01-16 15:00:00' },
+        mockCtx,
+      );
+      const sessions = JSON.parse(result);
+      expect(sessions.length).toBe(2);
+      const ids = sessions.map((s: any) => s.session_id);
+      expect(ids).toContain(SESSION_IDS.S1);
+      expect(ids).toContain(SESSION_IDS.S2);
+    });
+
+    test('limit parameter restricts count', async () => {
+      const result = await tools.session_list.execute({ limit: 1 }, mockCtx);
+      const sessions = JSON.parse(result);
+      expect(sessions.length).toBe(1);
+    });
+  });
+
+  describe('session_read execute', () => {
+    test('returns messages for valid session', async () => {
+      const result = await tools.session_read.execute(
+        { session_id: SESSION_IDS.S1 },
+        mockCtx,
+      );
+      const messages = JSON.parse(result);
+
+      expect(Array.isArray(messages)).toBe(true);
+      // S1 has 5 messages but system is excluded → 4
+      expect(messages.length).toBe(4);
+    });
+
+    test('returns correct message content', async () => {
+      const result = await tools.session_read.execute(
+        { session_id: SESSION_IDS.S1 },
+        mockCtx,
+      );
+      const messages = JSON.parse(result);
+      const userMsg = messages.find((m: any) => m.message_id === 'msg_001');
+
+      expect(userMsg).toBeDefined();
+      expect(userMsg.content).toBe('How do I implement authentication with JWT tokens?');
+      expect(userMsg.role).toBe('user');
+    });
+
+    test('respects limit and offset', async () => {
+      const result = await tools.session_read.execute(
+        { session_id: SESSION_IDS.S2, limit: 1, offset: 1 },
+        mockCtx,
+      );
+      const messages = JSON.parse(result);
+      expect(messages.length).toBe(1);
+      expect(messages[0].message_id).toBe('msg_006');
+    });
+
+    test('returns empty array for non-existent session', async () => {
+      const result = await tools.session_read.execute(
+        { session_id: 'ses_nonexistent' },
+        mockCtx,
+      );
+      const messages = JSON.parse(result);
+      expect(messages).toEqual([]);
+    });
+  });
+
+  describe('session_info execute', () => {
+    test('returns metadata for valid session', async () => {
+      const result = await tools.session_info.execute(
+        { session_id: SESSION_IDS.S3 },
+        mockCtx,
+      );
+      const info = JSON.parse(result);
+
+      expect(info).not.toBeNull();
+      expect(info.session_id).toBe(SESSION_IDS.S3);
+      expect(info.title).toBe('Session tools redesign');
+      expect(info.message_count).toBe(5);
+      expect(info.has_todos).toBe(true);
+      expect(info.agents_used).toBeDefined();
+      expect(info.agents_used.sort()).toEqual(['build', 'oracle']);
+    });
+
+    test('returns null for non-existent session', async () => {
+      const result = await tools.session_info.execute(
+        { session_id: 'ses_nonexistent' },
+        mockCtx,
+      );
+      const info = JSON.parse(result);
+      expect(info).toBeNull();
+    });
+  });
+
+  describe('session_search execute', () => {
+    test('does not throw (may return empty without index data)', async () => {
+      const result = await tools.session_search.execute(
+        { query: 'authentication JWT' },
+        mockCtx,
+      );
+      const parsed = JSON.parse(result);
+      // No FTS data populated → empty results, but must not throw
+      expect(Array.isArray(parsed)).toBe(true);
+    });
+
+    test('handles empty query gracefully', async () => {
+      const result = await tools.session_search.execute(
+        { query: '' },
+        mockCtx,
+      );
+      const parsed = JSON.parse(result);
+      expect(Array.isArray(parsed)).toBe(true);
+      expect(parsed.length).toBe(0);
+    });
+  });
+
+  // ─── Read Tool Execute Tests ──────────────────────────────
+
+  describe('sams_search execute', () => {
+    test('returns results from seeded data', async () => {
+      const result = await tools.sams_search.execute(
+        { query: 'deposition' },
+        mockCtx,
+      );
+      const parsed = JSON.parse(result);
+
+      expect(parsed.results).toBeDefined();
+      expect(Array.isArray(parsed.results)).toBe(true);
+      // Golden entries have multiple entries mentioning depositions
+      expect(parsed.results.length).toBeGreaterThan(0);
+    });
+
+    test('metadata filter by type returns matching entries', async () => {
+      const result = await tools.sams_search.execute(
+        { type: 'decision' },
+        mockCtx,
+      );
+      const parsed = JSON.parse(result);
+
+      expect(parsed.results).toBeDefined();
+      expect(parsed.results.length).toBeGreaterThan(0);
+      for (const entry of parsed.results) {
+        expect(entry.type).toBe('decision');
+      }
+    });
+
+    test('no-query search (metadata filter only) works', async () => {
+      const result = await tools.sams_search.execute(
+        { type: 'constraint' },
+        mockCtx,
+      );
+      const parsed = JSON.parse(result);
+
+      expect(parsed.results).toBeDefined();
+      // Golden entries have 3 constraints
+      expect(parsed.results.length).toBeGreaterThan(0);
+      for (const entry of parsed.results) {
+        expect(entry.type).toBe('constraint');
+      }
+    });
+
+    test('max_results limits output', async () => {
+      const result = await tools.sams_search.execute(
+        { max_results: 2 },
+        mockCtx,
+      );
+      const parsed = JSON.parse(result);
+      expect(parsed.results.length).toBeLessThanOrEqual(2);
+    });
+  });
+
+  describe('sams_get_state execute', () => {
+    test('returns entries for valid IDs', async () => {
+      const result = await tools.sams_get_state.execute(
+        { entry_ids: ['test-entry-001', 'test-entry-002'] },
+        mockCtx,
+      );
+      const parsed = JSON.parse(result);
+
+      expect(parsed.entries).toBeDefined();
+      expect(parsed.entries.length).toBe(2);
+
+      const ids = parsed.entries.map((e: any) => e.entry_id);
+      expect(ids).toContain('test-entry-001');
+      expect(ids).toContain('test-entry-002');
+    });
+
+    test('returns full content for entries', async () => {
+      const result = await tools.sams_get_state.execute(
+        { entry_ids: ['test-entry-003'] },
+        mockCtx,
+      );
+      const parsed = JSON.parse(result);
+
+      expect(parsed.entries.length).toBe(1);
+      const entry = parsed.entries[0];
+      expect(entry.title).toBe('Opposing counsel tends to delay depositions');
+      expect(entry.content).toContain('opposing counsel Blake');
+      expect(entry.type).toBe('observation');
+    });
+
+    test('handles non-existent IDs gracefully (returns empty entries)', async () => {
+      const result = await tools.sams_get_state.execute(
+        { entry_ids: ['nonexistent-id-999'] },
+        mockCtx,
+      );
+      const parsed = JSON.parse(result);
+
+      expect(parsed.entries).toBeDefined();
+      expect(parsed.entries.length).toBe(0);
+    });
+
+    test('mixed valid and invalid IDs returns only valid ones', async () => {
+      const result = await tools.sams_get_state.execute(
+        { entry_ids: ['test-entry-004', 'nonexistent-id', 'test-entry-005'] },
+        mockCtx,
+      );
+      const parsed = JSON.parse(result);
+
+      expect(parsed.entries.length).toBe(2);
+      const ids = parsed.entries.map((e: any) => e.entry_id);
+      expect(ids).toContain('test-entry-004');
+      expect(ids).toContain('test-entry-005');
+    });
+  });
+
+  // ─── Write Tool Execute Tests ─────────────────────────────
+
+  describe('sams_write execute', () => {
+    test('creates entry and returns entry_id', async () => {
+      const result = await tools.sams_write.execute(
+        {
+          type: 'observation',
+          content: 'Integration test observation: write tool works correctly.',
+          title: 'Test write observation',
+          tags: ['test', 'integration'],
+          confidence: 0.85,
+        },
+        mockCtx,
+      );
+      const parsed = JSON.parse(result);
+
+      expect(parsed.entry_id).toBeDefined();
+      expect(typeof parsed.entry_id).toBe('string');
+      expect(parsed.entry_id.length).toBeGreaterThan(0);
+    });
+
+    test('written entry is retrievable via sams_get_state', async () => {
+      // Write
+      const writeResult = await tools.sams_write.execute(
+        {
+          type: 'decision',
+          content: 'Integration test decision: roundtrip verification.',
+          title: 'Roundtrip test decision',
+        },
+        mockCtx,
+      );
+      const { entry_id } = JSON.parse(writeResult);
+
+      // Read back
+      const getResult = await tools.sams_get_state.execute(
+        { entry_ids: [entry_id] },
+        mockCtx,
+      );
+      const parsed = JSON.parse(getResult);
+
+      expect(parsed.entries.length).toBe(1);
+      expect(parsed.entries[0].title).toBe('Roundtrip test decision');
+      expect(parsed.entries[0].content).toContain('roundtrip verification');
+      expect(parsed.entries[0].type).toBe('decision');
+    });
+  });
+
+  describe('sams_update execute', () => {
+    test('updates an entry successfully', async () => {
+      // Write an entry first
+      const writeResult = await tools.sams_write.execute(
+        {
+          type: 'observation',
+          content: 'Original content for update test.',
+          title: 'Update target',
+        },
+        mockCtx,
+      );
+      const { entry_id } = JSON.parse(writeResult);
+
+      // Update it (version 1 → 2)
+      const updateResult = await tools.sams_update.execute(
+        {
+          entry_id,
+          version: 1,
+          title: 'Updated title',
+          confidence: 0.95,
+        },
+        mockCtx,
+      );
+      const parsed = JSON.parse(updateResult);
+      expect(parsed.error).toBeUndefined();
+      expect(parsed.entry_id).toBe(entry_id);
+
+      // Verify update took effect
+      const getResult = await tools.sams_get_state.execute(
+        { entry_ids: [entry_id] },
+        mockCtx,
+      );
+      const entry = JSON.parse(getResult).entries[0];
+      expect(entry.title).toBe('Updated title');
+    });
+
+    test('version conflict returns business error (not throw)', async () => {
+      // Write an entry
+      const writeResult = await tools.sams_write.execute(
+        {
+          type: 'observation',
+          content: 'Version conflict test entry.',
+          title: 'Conflict target',
+        },
+        mockCtx,
+      );
+      const { entry_id } = JSON.parse(writeResult);
+
+      // Try to update with wrong version (99 instead of 1)
+      const updateResult = await tools.sams_update.execute(
+        {
+          entry_id,
+          version: 99,
+          title: 'Should fail',
+        },
+        mockCtx,
+      );
+      const parsed = JSON.parse(updateResult);
+
+      // Business error returned as JSON, not thrown
+      expect(parsed.error).toBeDefined();
+      expect(parsed.error).toContain('VERSION_CONFLICT');
+    });
+  });
+
+  describe('sams_supersede execute', () => {
+    test('supersedes an entry and returns new entry_id', async () => {
+      // Write an entry
+      const writeResult = await tools.sams_write.execute(
+        {
+          type: 'observation',
+          content: 'Supersession target content.',
+          title: 'Will be superseded',
+        },
+        mockCtx,
+      );
+      const { entry_id: oldId } = JSON.parse(writeResult);
+
+      // Supersede it
+      const supersedeResult = await tools.sams_supersede.execute(
+        {
+          entry_id: oldId,
+          new_content: 'Superseding content replaces the original.',
+          reason: 'Integration test supersession',
+        },
+        mockCtx,
+      );
+      const parsed = JSON.parse(supersedeResult);
+
+      expect(parsed.new_entry_id).toBeDefined();
+      expect(parsed.new_entry_id).not.toBe(oldId);
+
+      // Verify new entry exists
+      const getResult = await tools.sams_get_state.execute(
+        { entry_ids: [parsed.new_entry_id] },
+        mockCtx,
+      );
+      const newEntry = JSON.parse(getResult).entries[0];
+      expect(newEntry.content).toContain('Superseding content');
+    });
+
+    test('superseding non-existent entry returns error', async () => {
+      const result = await tools.sams_supersede.execute(
+        {
+          entry_id: 'nonexistent-entry-id',
+          new_content: 'This should fail.',
+          reason: 'Testing error path',
+        },
+        mockCtx,
+      );
+      const parsed = JSON.parse(result);
+      // Should be a business error (EntrySupersededError or validation error)
+      expect(parsed.error).toBeDefined();
+    });
+  });
+
+  describe('sams_sql execute', () => {
+    test('read mode returns data from state_entries', async () => {
+      const result = await tools.sams_sql.execute(
+        {
+          query: "SELECT entry_id, title, type FROM state_entries WHERE type = 'decision' LIMIT 5",
+          mode: 'read',
+        },
+        mockCtx,
+      );
+      const parsed = JSON.parse(result);
+
+      expect(parsed.rows).toBeDefined();
+      expect(Array.isArray(parsed.rows)).toBe(true);
+      expect(parsed.rows.length).toBeGreaterThan(0);
+      expect(parsed.columns).toContain('entry_id');
+      expect(parsed.columns).toContain('title');
+      expect(parsed.columns).toContain('type');
+      expect(parsed.row_count).toBe(parsed.rows.length);
+    });
+
+    test('read mode with bind params', async () => {
+      const result = await tools.sams_sql.execute(
+        {
+          query: 'SELECT COUNT(*) as cnt FROM state_entries WHERE type = ?',
+          mode: 'read',
+          params: ['constraint'],
+        },
+        mockCtx,
+      );
+      const parsed = JSON.parse(result);
+
+      expect(parsed.rows.length).toBe(1);
+      // Golden dataset has 3 constraints
+      expect(parsed.rows[0].cnt).toBeGreaterThanOrEqual(3);
+    });
+
+    test('write mode on disallowed table returns security error', async () => {
+      const result = await tools.sams_sql.execute(
+        {
+          query: 'DELETE FROM state_entries WHERE 1=0',
+          mode: 'write',
+          write_tables: ['state_entries'],
+        },
+        mockCtx,
+      );
+      const parsed = JSON.parse(result);
+      // state_entries is NOT in the allowed write tables for sams_sql
+      expect(parsed.error).toBeDefined();
+    });
+  });
+
+  describe('sams_rate_retrieval execute', () => {
+    test('rates an entry without error', async () => {
+      const result = await tools.sams_rate_retrieval.execute(
+        {
+          entry_id: 'test-entry-001',
+          useful_score: 0.8,
+          retrieval_mode: 'search',
+          reason: 'Integration test rating',
+        },
+        mockCtx,
+      );
+      const parsed = JSON.parse(result);
+      // Should succeed (no error key)
+      expect(parsed.error).toBeUndefined();
+    });
+  });
+
+  describe('sams_merge execute', () => {
+    test('merges two entries into one', async () => {
+      // Create merge candidates directly with old timestamps (bypass 48h protection window)
+      // The merge protection prevents merging entries created within the last 48 hours.
+      const insertMerge = samsDb.prepare(`
+        INSERT INTO state_entries (
+          entry_id, type, title, content, section, epistemic_status, confidence,
+          injection_priority, actor_type, actor_id, storage_strength, access_count,
+          retrieval_strength, created_at, modified_at, content_hash
+        ) VALUES (?, 'observation', ?, ?, 'test', 'asserted', 0.8,
+          'SEARCH_AVAILABLE', 'agent', 'test', 1.0, 0, 1.0,
+          datetime('now', '-5 days'), datetime('now', '-5 days'), ?)
+      `);
+      insertMerge.run('merge-test-a', 'Merge Source A', 'Content of merge source A.', 'hash-merge-a');
+      insertMerge.run('merge-test-b', 'Merge Source B', 'Content of merge source B.', 'hash-merge-b');
+
+      const result = await tools.sams_merge.execute(
+        {
+          content: 'Merged content combining A and B.',
+          source_entry_ids: ['merge-test-a', 'merge-test-b'],
+          title: 'Merged entry',
+        },
+        mockCtx,
+      );
+      const parsed = JSON.parse(result);
+
+      // MergeOutput uses new_entry_id and source_entries_invalidated
+      expect(parsed.new_entry_id).toBeDefined();
+      expect(parsed.source_entries_invalidated).toBeDefined();
+      expect(parsed.source_entries_invalidated.length).toBe(2);
+      expect(parsed.merge_generation).toBeGreaterThanOrEqual(1);
+    });
+
+    test('merge of newly-created entries returns protection error', async () => {
+      // Write two fresh entries (within 48-hour protection window)
+      const w1 = await tools.sams_write.execute(
+        { type: 'observation', content: 'Fresh merge source A.', title: 'Fresh A' },
+        mockCtx,
+      );
+      const w2 = await tools.sams_write.execute(
+        { type: 'observation', content: 'Fresh merge source B.', title: 'Fresh B' },
+        mockCtx,
+      );
+      const id1 = JSON.parse(w1).entry_id;
+      const id2 = JSON.parse(w2).entry_id;
+
+      // Merge should fail — entries are within 48h protection window
+      const result = await tools.sams_merge.execute(
+        {
+          content: 'Should fail due to protection.',
+          source_entry_ids: [id1, id2],
+        },
+        mockCtx,
+      );
+      const parsed = JSON.parse(result);
+      expect(parsed.error).toBeDefined();
+      expect(parsed.error).toContain('protected');
+    });
+  });
+
+  // ─── file_search execute ──────────────────────────────────
+
+  describe('file_search execute', () => {
+    test('returns result structure (may be empty without indexed files)', async () => {
+      const result = await tools.file_search.execute(
+        { query: 'authentication' },
+        mockCtx,
+      );
+      const parsed = JSON.parse(result);
+
+      // No files indexed → empty results, but structure must be valid
+      expect(parsed).toBeDefined();
+      // file_search returns either {results:[]} or {error:...}
+      if (!parsed.error) {
+        expect(parsed.results).toBeDefined();
+        expect(Array.isArray(parsed.results)).toBe(true);
+      }
+    });
+  });
+
+  // ─── Error Handling Tests ─────────────────────────────────
+
+  describe('Error handling', () => {
+    test('sams_update with superseded entry returns business error JSON', async () => {
+      // Write, supersede, then try to update the old entry
+      const w = await tools.sams_write.execute(
+        { type: 'observation', content: 'Will be superseded then updated.', title: 'Supersede+Update' },
+        mockCtx,
+      );
+      const { entry_id } = JSON.parse(w);
+
+      // Supersede
+      await tools.sams_supersede.execute(
+        { entry_id, new_content: 'New version.', reason: 'Test' },
+        mockCtx,
+      );
+
+      // Try to update the old (now superseded) entry
+      const updateResult = await tools.sams_update.execute(
+        { entry_id, version: 1, title: 'Should fail — superseded' },
+        mockCtx,
+      );
+      const parsed = JSON.parse(updateResult);
+      expect(parsed.error).toBeDefined();
+    });
+
+    test('sams_sql with DROP TABLE returns security error', async () => {
+      const result = await tools.sams_sql.execute(
+        { query: 'DROP TABLE state_entries', mode: 'write', write_tables: ['state_entries'] },
+        mockCtx,
+      );
+      const parsed = JSON.parse(result);
+      expect(parsed.error).toBeDefined();
+      expect(parsed.error).toContain('security');
+    });
+
+    test('read tools return JSON on error (not throw)', async () => {
+      // sams_search with invalid params should return error JSON
+      const result = await tools.sams_search.execute(
+        { query: 'test', max_results: -1 },
+        mockCtx,
+      );
+      // Should be valid JSON regardless
+      expect(() => JSON.parse(result)).not.toThrow();
+    });
+
+    test('session tools with null sessionDb return error JSON', async () => {
+      // Create tools with null sessionDb
+      const depsNoSession: ToolRegistrationDeps = {
+        db: samsDb,
+        readDb: samsDb,
+        embeddingProvider: new MockEmbeddingProvider(),
+        sessionManager: new SessionManager(),
+        federationDb: null,
+        projectPath: PROJECT_PATHS.MAIN,
+        sessionDb: null,
+      };
+      const nullTools = createOpenCodeTools(depsNoSession);
+
+      const listResult = await nullTools.session_list.execute({}, mockCtx);
+      expect(JSON.parse(listResult)).toEqual({ error: 'Session database not found' });
+
+      const infoResult = await nullTools.session_info.execute({ session_id: 'x' }, mockCtx);
+      expect(JSON.parse(infoResult)).toEqual({ error: 'Session database not found' });
+    });
   });
 });
