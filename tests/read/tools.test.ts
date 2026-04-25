@@ -360,16 +360,29 @@ describe('executeSamsSQL', () => {
       ).toThrow(SqlSecurityError);
     });
 
-    test('DELETE always rejected in write mode', () => {
+    test('DELETE rejected on INSERT-only tables', () => {
+      // validation_findings_api only allows INSERT — DELETE should be rejected
       expect(() =>
         executeSamsSQL(db, readonlyDb, {
-          query: 'DELETE FROM session_agents WHERE id = ?',
+          query: 'DELETE FROM validation_findings_api WHERE id = ?',
           params: [1],
           mode: 'write',
-          write_tables: ['session_agents'],
-          reason: 'Attempted delete',
+          write_tables: ['validation_findings_api'],
+          reason: 'Attempted delete on INSERT-only table',
         })
       ).toThrow(SqlSecurityError);
+    });
+
+    test('DELETE succeeds on session_agents (CP-037 governance)', () => {
+      // session_agents allows INSERT, UPDATE, DELETE
+      const result = executeSamsSQL(db, readonlyDb, {
+        query: 'DELETE FROM session_agents WHERE id = ?',
+        params: [-1],  // Non-existent row — safe
+        mode: 'write',
+        write_tables: ['session_agents'],
+        reason: 'CP-037 governance test',
+      });
+      expect(result.row_count).toBe(0);
     });
 
     test('write audit log records the operation', () => {

@@ -831,8 +831,9 @@ function registerHooks(
             if (node) { sessionIsSubagent = node.parentSessionId != null; }
           }
           // CP-022.06: output.system is string[] — push, don't replace
+          // CP-037: pass sessionID for injection into agent system instructions
           const instructions = state.systemInstructionHandler.getInstructions(
-            agentName, sessionIsSubagent,
+            agentName, sessionIsSubagent, sessionID,
           );
           if (instructions) {
             output.system.push(instructions);
@@ -1024,8 +1025,9 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
         }
         // CP-022.06: output.system is string[] — push, don't replace
         // Method is getInstructions(), not transform()
+        // CP-037: pass sessionID for injection into agent system instructions
         const instructions = state.systemInstructionHandler.getInstructions(
-          agentName, sessionIsSubagent,
+          agentName, sessionIsSubagent, sessionID,
         );
         if (instructions) {
           output.system.push(instructions);

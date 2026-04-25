@@ -358,7 +358,7 @@ function processEntryRow(db: Database, entry: EntryDBRow, input: GetStateInput):
 
 /** Project target: tables allowed for write mode — maps table to allowed statement kinds */
 const WRITE_ALLOWED_TABLES: Record<string, Set<string>> = {
-  'session_agents': new Set(['INSERT']),
+  'session_agents': new Set(['INSERT', 'UPDATE', 'DELETE']),
   'validation_findings_api': new Set(['INSERT']),
   'delegation_events': new Set(['UPDATE']),
   'project_meta': new Set(['UPDATE']),

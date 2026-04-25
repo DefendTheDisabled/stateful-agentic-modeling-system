@@ -296,13 +296,25 @@ describe('sams_sql default target', () => {
   });
 
   test('project target write still uses project governance', () => {
-    // DELETE should be rejected for project target (no project table allows DELETE)
+    // DELETE should be rejected on INSERT-only tables (validation_findings_api)
     expect(() => executeSamsSQL(db, readonlyDb, {
-      query: "DELETE FROM session_agents WHERE id = 1",
+      query: "DELETE FROM validation_findings_api WHERE id = 1",
+      target: 'project',
+      mode: 'write',
+      write_tables: ['validation_findings_api'],
+      reason: 'Should fail — INSERT-only table',
+    }, mockSessionContext, federationDb)).toThrow(/DELETE is not allowed/);
+  });
+
+  test('project target DELETE succeeds on session_agents (CP-037)', () => {
+    // session_agents allows INSERT, UPDATE, DELETE per CP-037
+    const result = executeSamsSQL(db, readonlyDb, {
+      query: "DELETE FROM session_agents WHERE id = -1",
       target: 'project',
       mode: 'write',
       write_tables: ['session_agents'],
-      reason: 'Should fail',
-    }, mockSessionContext, federationDb)).toThrow(/DELETE is not allowed/);
+      reason: 'CP-037 governance test',
+    }, mockSessionContext, federationDb);
+    expect(result.row_count).toBe(0);
   });
 });

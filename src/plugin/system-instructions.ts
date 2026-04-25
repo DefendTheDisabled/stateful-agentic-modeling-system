@@ -383,9 +383,15 @@ export class SystemInstructionHandler {
    * Returns the complete instruction block to push onto output.system, or null if excluded.
    * sessionIsSubagent: derived from session.parentID !== undefined when available.
    */
-  getInstructions(agentName: string, sessionIsSubagent?: boolean): string | null {
-    const base = buildInstructions(agentName, this.config, this.excludedAgents, sessionIsSubagent, this.migrationStatus);
-    if (base === null) return null; // excluded
+  getInstructions(agentName: string, sessionIsSubagent?: boolean, sessionId?: string): string | null {
+    let instructions = buildInstructions(agentName, this.config, this.excludedAgents, sessionIsSubagent, this.migrationStatus);
+    if (instructions === null) return null; // excluded
+
+    // Session ID injection — all non-excluded agents, BEFORE state-manager blocks
+    // This enables on_behalf_of_session_id attribution without requiring agents to look up their own ID
+    if (sessionId) {
+      instructions += `\n\nYour SAMS session ID: ${sessionId}`;
+    }
 
     // Pending summary notification — state-manager only
     if (isStateManager(agentName)) {
@@ -404,7 +410,7 @@ export class SystemInstructionHandler {
           const rows = pending
             .map(r => `| ${r.entry_id} | ${r.estimated_tokens} | ${r.title ?? '(untitled)'} |`)
             .join('\n');
-          return base + '\n\n' +
+          return instructions + '\n\n' +
             `## Pending compact_summary Generation\n\n` +
             `The following entries need concise summaries. Read each via \`sams_get_state\`, ` +
             `generate a summary capturing the key point, and write via \`sams_update\` with the \`compact_summary\` parameter.\n\n` +
@@ -418,7 +424,7 @@ export class SystemInstructionHandler {
       }
     }
 
-    return base;
+    return instructions;
   }
 
   /** Check if an agent is excluded from all SAMS functionality */
