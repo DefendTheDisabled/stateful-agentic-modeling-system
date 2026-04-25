@@ -419,7 +419,7 @@ describe('buildInstructions', () => {
     expect(result).toContain('<sams:state>');
     expect(result).toContain('ICM');
     // Should NOT contain state-update or setup instructions
-    expect(result).not.toContain('/sams-state-update');
+    expect(result).not.toContain('Five Principles');
     expect(result).not.toContain('SAMS Setup Required');
   });
 
@@ -470,8 +470,8 @@ describe('buildInstructions', () => {
     expect(result).toContain('Stateful Agentic');
     expect(result).toContain('state_update_agents');
     expect(result).toContain('discuss');
-    // Should NOT contain state-update instructions
-    expect(result).not.toContain('/sams-state-update');
+    // Should NOT contain state-update layer content
+    expect(result).not.toContain('Five Principles');
   });
 
   test('multi-layer instructions are joined with double newline separator', () => {
@@ -508,7 +508,8 @@ describe('buildInstructions', () => {
     const config: StateUpdateAgentsConfig = { kind: 'subagents' };
     const result = buildInstructions('Principal-Opus', config, defaultExcluded, false);
     expect(result).not.toBeNull();
-    expect(result).not.toContain('/sams-state-update');
+    // CP-036: base prompt mentions /sams-state-update (self-sufficiency), but state-update LAYER not applied
+    expect(result).not.toContain('Five Principles');  // state-update layer content
     expect(result).toContain('Stateful Agentic'); // Still gets base
   });
 
@@ -517,7 +518,8 @@ describe('buildInstructions', () => {
     // session says it's a subagent, so "primary" config should NOT match
     const result = buildInstructions('Principal-Opus', config, defaultExcluded, true);
     expect(result).not.toBeNull();
-    expect(result).not.toContain('/sams-state-update');
+    // CP-036: base prompt mentions /sams-state-update (self-sufficiency), but state-update LAYER not applied
+    expect(result).not.toContain('Five Principles');  // state-update layer content
   });
 });
 
@@ -745,7 +747,8 @@ describe('SystemInstructionHandler', () => {
 
       expect(result).not.toBeNull();
       expect(result).toContain('Stateful Agentic');
-      expect(result).not.toContain('/sams-state-update');
+      // CP-036: base prompt mentions /sams-state-update (self-sufficiency), but state-update LAYER not applied
+      expect(result).not.toContain('Five Principles');  // state-update layer content
     });
 
     test('excluded agent: returns null', () => {
@@ -806,7 +809,8 @@ describe('SystemInstructionHandler', () => {
 
       expect(result).not.toBeNull();
       expect(result).toContain('Stateful Agentic'); // Gets base layer
-      expect(result).not.toContain('/sams-state-update'); // NOT state-update (session says subagent)
+      // CP-036: base prompt mentions /sams-state-update, but state-update LAYER not applied
+      expect(result).not.toContain('Five Principles');
     });
 
     test('sessionIsSubagent=false with "subagents" config: no state-update', () => {
@@ -820,7 +824,8 @@ describe('SystemInstructionHandler', () => {
 
       expect(result).not.toBeNull();
       expect(result).toContain('Stateful Agentic');
-      expect(result).not.toContain('/sams-state-update');
+      // CP-036: base prompt mentions /sams-state-update, but state-update LAYER not applied
+      expect(result).not.toContain('Five Principles');
     });
 
     test('sessionIsSubagent=undefined: falls back to name-based heuristic', () => {

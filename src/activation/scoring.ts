@@ -55,15 +55,37 @@ export interface ScoredCandidate {
 // ─── FTS5 Rank Normalization ────────────────────────────────
 
 /**
- * Normalize FTS5 BM25 rank to [0, 1] range.
+ * Normalize FTS5 BM25 rank to [0, 1] range (CP-035 Bug C fix).
  *
- * §6.11.2: `1.0 / (1.0 + abs(fts_rank))`
- * BM25 scores are negative in SQLite FTS5; lower = better match.
- * Subject-match candidates have fts_rank = 0.0 → normalized = 1.0 (but
- * their keyword_contribution is forced to 0.0 in scoring).
+ * §6.11.2: `abs(fts_rank) / (1.0 + abs(fts_rank))`
+ * BM25 scores are negative in SQLite FTS5; more negative = better match.
+ * Strong matches (large |rank|) → high normalized score.
+ * Weak matches (small |rank|) → low normalized score.
+ * Subject-match candidates have fts_rank = 0.0 → normalized = 0.0 (but
+ * their keyword_contribution is forced to 0.0 in scoring anyway).
  */
 export function normalizeFtsRank(ftsRank: number): number {
-  return 1.0 / (1.0 + Math.abs(ftsRank));
+  const abs = Math.abs(ftsRank);
+  return abs / (1.0 + abs);
+}
+
+// ─── Trigger Detection ──────────────────────────────────────
+
+/**
+ * Check whether an entry has usable trigger phrases (CP-035 Bug B).
+ * Treats null, empty string, '[]', 'null', and arrays with no valid
+ * string entries as absent.
+ */
+export function candidateHasUsableTriggers(triggersJson: string | null): boolean {
+  if (!triggersJson) return false;
+  try {
+    const parsed = JSON.parse(triggersJson);
+    return Array.isArray(parsed) && parsed.some(
+      (t: unknown) => typeof t === 'string' && t.length > 0,
+    );
+  } catch {
+    return false;
+  }
 }
 
 // ─── Activation Scoring ─────────────────────────────────────
@@ -80,6 +102,32 @@ export function getWeightProfile(activationMode: ActivationMode): { trigger: num
   }
   // hybrid (default)
   return { ...ACTIVATION_WEIGHT_PROFILES.hybrid };
+}
+
+/**
+ * Apply per-entry trigger weight redistribution when triggers are absent (CP-035 Bug B).
+ *
+ * §6.11.2: When a candidate has no usable trigger phrases, the trigger weight
+ * is redistributed proportionally to keyword and semantic weights. This ensures
+ * entries are not penalized for lacking an optional signal while preserving
+ * trigger precision for entries that have it.
+ *
+ * For hybrid mode with empty triggers: keyword ≈ 0.286, semantic ≈ 0.714.
+ */
+export function getEffectiveWeights(
+  baseWeights: { trigger: number; keyword: number; semantic: number },
+  hasTriggers: boolean,
+): { trigger: number; keyword: number; semantic: number } {
+  if (hasTriggers || baseWeights.trigger === 0) {
+    return baseWeights;
+  }
+  const remaining = baseWeights.keyword + baseWeights.semantic;
+  if (remaining === 0) return baseWeights; // degenerate case
+  return {
+    trigger: 0,
+    keyword: baseWeights.keyword / remaining,
+    semantic: baseWeights.semantic / remaining,
+  };
 }
 
 /**
@@ -102,7 +150,11 @@ export function scoreActivation(
   _sessionState: SessionContext,
   activationMode: ActivationMode = 'trigger',
 ): ScoredCandidate {
-  const weights = getWeightProfile(activationMode);
+  const baseWeights = getWeightProfile(activationMode);
+
+  // CP-035 Bug B: Per-entry weight redistribution when triggers absent
+  const hasTriggers = candidateHasUsableTriggers(candidate.triggers);
+  const weights = getEffectiveWeights(baseWeights, hasTriggers);
 
   // Trigger component
   const triggerComponent = weights.trigger * candidate.trigger_match;

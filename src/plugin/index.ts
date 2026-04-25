@@ -1097,6 +1097,19 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
       }
     },
 
+    // CP-035: Compaction detection hook — sets flag for next messages.transform call
+    'experimental.session.compacting': async (input: { sessionID: string }) => {
+      if (!state.resolvedConfig.hook_enabled) return;
+      const sessionId = input?.sessionID;
+      if (sessionId) {
+        const context = state.sessionManager.getSession(sessionId);
+        if (context) {
+          context.compaction_pending = true;
+          samsDebug.info('plugin', 'Compaction detected via hook — flagged for re-injection', { sessionId });
+        }
+      }
+    },
+
     'tool.execute.after': async (input: any, output: any) => {
       if (!state.resolvedConfig.hook_enabled) return;
       samsDebug.debug('plugin', 'tool.execute.after fired', { tool: input?.tool, sessionID: input?.sessionID });

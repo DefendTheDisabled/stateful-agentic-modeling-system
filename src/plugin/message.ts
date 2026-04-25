@@ -182,20 +182,33 @@ export class MessageHandler {
     context.message_count = (context.message_count ?? 0) + 1;
 
     // ─── First call: Mode 1 injection ──────────────
-    if (!context.session_injected) {
+    // CP-035: Also treat as first call if session was resumed but cache is missing
+    if (!context.session_injected || (context.session_injected && !context.cachedInjectionMarkdown)) {
       samsDebug.debug('message', 'Routing to handleFirstCall (Mode 1)', { sessionId });
       return await this.handleFirstCall(output, context);
     }
 
-    // ─── Subsequent calls ──────────────────────────
-    // Check for post-compaction re-injection need
-    if (this.needsReInjection(messages)) {
-      samsDebug.info('message', 'Post-compaction detected — re-injecting', { sessionId });
-      return await this.handlePostCompaction(output, context);
+    // ─── Subsequent calls (CP-035: new routing) ────
+    // CP-035: Compaction detected via hook → full re-injection + activation
+    if (context.compaction_pending) {
+      samsDebug.info('message', 'Compaction detected — re-injecting and activating', { sessionId });
+      return await this.handleCompaction(output, context, messages);
     }
 
-    // Run Mode 2 activation check
-    return await this.handleActivation(output, context, messages);
+    // CP-035: Count-based compaction detection fallback
+    // If message count dropped significantly, compaction likely occurred
+    const currentCount = messages.length;
+    const previousCount = context.previousMessageCount ?? 0;
+    if (previousCount > 10 && currentCount < previousCount * 0.7) {
+      samsDebug.info('message', 'Compaction detected via count heuristic — re-injecting and activating', {
+        sessionId, previousCount, currentCount,
+      });
+      return await this.handleCompaction(output, context, messages);
+    }
+    context.previousMessageCount = currentCount;
+
+    // CP-035: Normal turn — replay cached Mode 1 injection + run Mode 2 activation
+    return await this.handleNormalTurn(output, context, messages);
   }
 
   /**
@@ -282,9 +295,13 @@ export class MessageHandler {
       // 4. Prepend injection content to messages via unshift (CP-022.02)
       const injectionMarkdown = this.formatInjectionPayload(injectionResult);
       if (injectionMarkdown) {
+        // CP-035: Cache the formatted injection for ephemeral replay on normal turns
+        context.cachedInjectionMarkdown = injectionMarkdown;
+        context.previousMessageCount = output.messages.length;
+
         const samsMsg = this.createInjectionMessage(injectionMarkdown, context.session_id);
         output.messages.unshift(samsMsg);
-        samsDebug.info('message', 'Injection message unshifted', { bytes: injectionMarkdown.length });
+        samsDebug.info('message', 'Injection message unshifted and cached', { bytes: injectionMarkdown.length });
       } else {
         samsDebug.info('message', 'No injection content produced (empty or cold start)');
       }
@@ -402,18 +419,20 @@ export class MessageHandler {
   }
 
   /**
-   * Handle post-compaction re-injection (§2.7 Post-compaction re-injection).
-   * Detects compaction by checking if <sams:state markers are missing from messages.
+   * CP-035: Handle real compaction event — reset awareness gate, re-inject, activate.
+   * Only called when compaction_pending is set (by experimental.session.compacting hook)
+   * or when count-based heuristic detects compaction.
    */
-  private async handlePostCompaction(
+  private async handleCompaction(
     output: TransformOutput,
     context: SessionContext,
+    messages: OpenCodeMessage[],
   ): Promise<TransformOutput> {
     try {
-      // Step 1: Reset injection_log (HM-05-006)
+      // Step 1: Reset injection_log — correct here because real compaction wipes context
       resetInjectionLogForCompaction(this.deps.db, context.session_id);
 
-      // Step 2: Re-run Mode 1 injection
+      // Step 2: Re-run Mode 1 injection (fresh getContext)
       const projectId = this.resolveProjectId();
       const injectionResult = await getContext(
         this.deps.db,
@@ -427,17 +446,53 @@ export class MessageHandler {
         this.deps.federationDb,
       );
 
-      // Step 3: Prepend re-injection via unshift (CP-022.02)
+      // Step 3: Update cache and prepend via unshift (CP-022.02)
       const injectionMarkdown = this.formatInjectionPayload(injectionResult);
       if (injectionMarkdown) {
+        context.cachedInjectionMarkdown = injectionMarkdown;
         const samsMsg = this.createInjectionMessage(injectionMarkdown, context.session_id);
         output.messages.unshift(samsMsg);
+        samsDebug.info('message', 'Post-compaction re-injection complete — cache updated', {
+          bytes: injectionMarkdown.length,
+        });
       }
+
+      // Step 4: Clear compaction flag and update count
+      context.compaction_pending = false;
+      context.previousMessageCount = messages.length;
     } catch (err) {
       samsDebug.error('message', 'Post-compaction re-injection failed', { error: err instanceof Error ? err.message : String(err) });
+      context.compaction_pending = false;
     }
 
-    return output;
+    // Step 5: Run Mode 2 activation (on pre-unshift snapshot)
+    return await this.handleActivation(output, context, messages);
+  }
+
+  /**
+   * CP-035: Handle normal turn — replay cached Mode 1 injection + run Mode 2 activation.
+   * No getContext() call, no injection_log reset. The cached injection from first call
+   * (or last compaction) is replayed ephemerally via unshift.
+   */
+  private async handleNormalTurn(
+    output: TransformOutput,
+    context: SessionContext,
+    messages: OpenCodeMessage[],
+  ): Promise<TransformOutput> {
+    // Step 1: Replay cached Mode 1 injection (0ms — no DB interaction)
+    if (context.cachedInjectionMarkdown) {
+      const samsMsg = this.createInjectionMessage(
+        context.cachedInjectionMarkdown,
+        context.session_id,
+      );
+      output.messages.unshift(samsMsg);
+    }
+
+    // Step 2: Update message count for compaction detection
+    context.previousMessageCount = messages.length;
+
+    // Step 3: Run Mode 2 activation (on pre-unshift messages — pass original messages array)
+    return await this.handleActivation(output, context, messages);
   }
 
   /**
@@ -519,19 +574,12 @@ export class MessageHandler {
   }
 
   /**
-   * Check if re-injection is needed after compaction.
-   * Detects by absence of <sams:state markers in message array.
-   * Per §2.7: If session_injected is true but markers are absent, compaction occurred.
+   * @deprecated CP-035: Replaced by event-based compaction detection + count heuristic.
+   * Marker scanning was structurally broken — injections are ephemeral (never persisted
+   * in OpenCode's session store), so markers are always absent, causing every turn to
+   * route to handlePostCompaction and shredding the awareness gate.
    */
-  needsReInjection(messages: OpenCodeMessage[]): boolean {
-    for (const msg of messages) {
-      const text = this.getMessageText(msg);
-      if (text && text.includes('<sams:state')) {
-        return false; // Markers present — no re-injection needed
-      }
-    }
-    return true; // Markers absent — compaction likely occurred
-  }
+  // needsReInjection — REMOVED (CP-035)
 
   /**
    * Extract the latest user prompt from the message array.

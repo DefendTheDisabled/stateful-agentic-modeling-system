@@ -23,6 +23,7 @@ import {
   ACTIVATION_BUDGET_MS,
   ACTIVATION_NOTIFICATION_TOKEN_BUDGET,
   ACTIVATION_OBSERVATION_THRESHOLD,
+  ACTIVATION_THRESHOLD,
   DEFAULT_ACTIVATION_MODE,
 } from '../constants.js';
 import { detectStimulus, detectStimulusFromTurns, checkCriticalEntries, resolveActivationMode } from './stimulus.js';
@@ -135,8 +136,41 @@ export async function checkActivation(
     scoreActivation(c, sessionState, mode),
   );
 
+  // CP-035: Score diagnostic logging — top candidates before and after gating
+  if (scored.length > 0) {
+    const sortedByScore = [...scored].sort((a, b) => b.effective_activation - a.effective_activation);
+    const top5 = sortedByScore.slice(0, 5);
+    samsDebug.debug('activation', 'Score distribution (top 5 pre-gate)', {
+      scores: top5.map(c => ({
+        id: c.entry_id,
+        title: c.title?.slice(0, 50),
+        effective: +c.effective_activation.toFixed(4),
+        raw: +c.activation_score.toFixed(4),
+        kw: +c.keyword_score.toFixed(4),
+        subj: +c.subject_bonus.toFixed(2),
+        trigger: +c.trigger_match.toFixed(1),
+        sources: c.match_sources.join('+'),
+      })),
+      threshold: ACTIVATION_THRESHOLD,
+      aboveThreshold: scored.filter(c => c.effective_activation >= ACTIVATION_THRESHOLD).length,
+      totalScored: scored.length,
+    });
+  }
+
   // Apply gates (awareness already in SQL, novelty + threshold gates here)
   const surviving = applyGates(db, scored, sessionState, embeddingProvider, vecAvailable);
+
+  // CP-035: Log surviving candidates after all gates
+  if (surviving.length > 0) {
+    samsDebug.debug('activation', 'Candidates surviving all gates', {
+      count: surviving.length,
+      entries: surviving.map(c => ({
+        id: c.entry_id,
+        title: c.title?.slice(0, 50),
+        effective: +c.effective_activation.toFixed(4),
+      })),
+    });
+  }
 
   // Merge critical entries with standard activation results
   const allCandidates: ActivationCandidate[] = [

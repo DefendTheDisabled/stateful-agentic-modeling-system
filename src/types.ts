@@ -399,6 +399,12 @@ export interface SessionContext {
   ignoreTracking?: Set<string>;
   /** CP-027 Rev 5.3: True if session was resumed after process restart (DB lookup) */
   isResumed?: boolean;
+  /** CP-035: Cached Mode 1 injection markdown for ephemeral replay on normal turns */
+  cachedInjectionMarkdown?: string | null;
+  /** CP-035: Flag set by experimental.session.compacting hook — triggers full re-injection */
+  compaction_pending?: boolean;
+  /** CP-035: Previous message count for count-based compaction detection fallback */
+  previousMessageCount?: number;
 }
 
 /** Session node in the session tree (§2.7) */

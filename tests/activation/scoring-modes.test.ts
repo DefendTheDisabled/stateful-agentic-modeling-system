@@ -11,7 +11,13 @@
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { scoreActivation, getWeightProfile, normalizeFtsRank, applyGates } from '../../src/activation/scoring.js';
+import {
+  scoreActivation,
+  getWeightProfile,
+  getEffectiveWeights,
+  normalizeFtsRank,
+  applyGates,
+} from '../../src/activation/scoring.js';
 import type { ScoredCandidate } from '../../src/activation/scoring.js';
 import type { StimulusCandidate } from '../../src/activation/stimulus.js';
 import type { SessionContext, EpistemicStatus, EmbeddingProvider } from '../../src/types.js';
@@ -209,6 +215,26 @@ describe('scoreActivation (mode-based)', () => {
     const expectedSemantic = 0.5 * 0.60;
     const expected = expectedTrigger + expectedKeyword + expectedSemantic + SUBJECT_ACTIVATION_BONUS;
     expect(scored.activation_score).toBeCloseTo(expected, 4);
+  });
+
+  test('hybrid mode with triggerless entry redistributes weights (CP-035 Bug B)', () => {
+    const candidate = makeCandidate({
+      triggers: '[]', // Empty triggers → weight redistribution
+      fts_rank: -3.20,
+      trigger_match: 0.0,
+      cosine_similarity: 0.75,
+      match_sources: ['keyword', 'semantic'],
+    });
+
+    const scored = scoreActivation(candidate, ctx, 'hybrid');
+
+    // Hybrid {0.3, 0.2, 0.5} → triggerless → {0, 0.2/0.7, 0.5/0.7}
+    const redistributed = getEffectiveWeights({ trigger: 0.3, keyword: 0.2, semantic: 0.5 }, false);
+    const expectedKeyword = redistributed.keyword * normalizeFtsRank(-3.20);
+    const expectedSemantic = redistributed.semantic * 0.75;
+    expect(scored.activation_score).toBeCloseTo(expectedKeyword + expectedSemantic, 4);
+    // Score should be higher than with original weights (trigger penalty removed)
+    expect(scored.activation_score).toBeGreaterThan(0.2 * normalizeFtsRank(-3.20) + 0.5 * 0.75);
   });
 
   test('effective_activation applies confidence and status multipliers in all modes', () => {

@@ -184,31 +184,35 @@ describe('MessageHandler', () => {
       expect(ctx!.session_injected).toBe(true);
     });
 
-    test('does not inject again on subsequent calls (idempotency — HM-08-002)', async () => {
-      // First call
+    test('subsequent calls replay cached injection, not a new pipeline run (CP-035)', async () => {
+      // First call — runs injection pipeline and caches result
       const output1 = makeOutput([
         makeUserMessage('First message', 'ses_idem'),
       ]);
       await handler.handleTransform({}, output1);
 
-      // Second call — create fresh output with sams:state marker
+      // Capture the cached injection from first call
+      const ctx = sessionManager.getSession('ses_idem');
+      expect(ctx!.cachedInjectionMarkdown).toBeTruthy();
+      const cachedContent = ctx!.cachedInjectionMarkdown!;
+
+      // Second call — CP-035: normal turn replays cached injection via unshift
       const output2 = makeOutput([
-        makeSamsInjectionMessage(
-          '<sams:state project="test">\nState content\n</sams:state>',
-          'ses_idem',
-        ),
         makeUserMessage('Second message', 'ses_idem'),
       ]);
       const result2 = await handler.handleTransform({}, output2);
 
-      // Should NOT have added another <sams:state injection
-      // (session_injected is true, and markers are present)
-      const samsStateMessages = result2.messages.filter(m => {
-        const text = handler.getMessageText(m);
-        return text?.includes('<sams:state') ?? false;
-      });
-      // At most the one that was already there
-      expect(samsStateMessages.length).toBeLessThanOrEqual(1);
+      // Cached injection should have been replayed (unshifted as first message)
+      const samsMsg = result2.messages[0];
+      expect(samsMsg.info.agent).toBe('sams');
+      const replayedText = samsMsg.parts
+        .filter(p => p.type === 'text')
+        .map(p => (p as any).text)
+        .join('');
+      expect(replayedText).toBe(cachedContent);
+
+      // Cache should remain unchanged (no new pipeline run)
+      expect(ctx!.cachedInjectionMarkdown).toBe(cachedContent);
     });
 
     test('runs maintenance check if session_index % 20 === 0', async () => {
@@ -254,8 +258,8 @@ describe('MessageHandler', () => {
   // ─── Subsequent Calls (Mode 2 Activation) ─────────────
 
   describe('subsequent calls (activation)', () => {
-    test('runs activation check on subsequent calls', async () => {
-      // First call — injection
+    test('runs activation check on subsequent calls (CP-035: via handleNormalTurn)', async () => {
+      // First call — injection + cache
       const output1 = makeOutput([
         makeUserMessage('Initial message', 'ses_act'),
       ]);
@@ -265,37 +269,30 @@ describe('MessageHandler', () => {
       const ctx = sessionManager.getSession('ses_act');
       expect(ctx!.session_injected).toBe(true);
 
-      // Second call with sams:state markers present
+      // Second call — CP-035: routes to handleNormalTurn (replays cache + activation)
       const output2 = makeOutput([
-        makeSamsInjectionMessage(
-          '<sams:state project="test">content</sams:state>',
-          'ses_act',
-        ),
         makeUserMessage('What about the deposition timeline?', 'ses_act'),
       ]);
 
-      // Should not throw — activation check runs
+      // Should not throw — activation check runs via handleNormalTurn
       const result = await handler.handleTransform({}, output2);
       expect(result).toBeTruthy();
     });
 
-    test('activation does nothing for non-user messages', async () => {
+    test('activation does not fire when no real user message present', async () => {
       // First call — injection
       await handler.handleTransform({}, makeOutput([
         makeUserMessage('Hello', 'ses_nonuser'),
       ]));
 
-      // Second call with only assistant messages + markers
+      // Second call — CP-035: handleNormalTurn replays cache then runs activation.
+      // Only assistant messages present (no real user stimulus for activation)
       const output2 = makeOutput([
-        makeSamsInjectionMessage(
-          '<sams:state project="test">content</sams:state>',
-          'ses_nonuser',
-        ),
         makeAssistantMessage('I can help with that', 'ses_nonuser'),
       ]);
 
       const result = await handler.handleTransform({}, output2);
-      // No activation notification should be added for non-user messages
+      // No activation notification should be added (no user message to trigger on)
       const activationMsgs = result.messages.filter(m => {
         const text = handler.getMessageText(m);
         return text?.includes('<sams:activation') ?? false;
@@ -303,7 +300,7 @@ describe('MessageHandler', () => {
       expect(activationMsgs.length).toBe(0);
     });
 
-    test('CP-022.02: activation appends via push (in-place mutation)', async () => {
+    test('CP-022.02: in-place mutation preserved on subsequent calls (CP-035)', async () => {
       seedEntries(db, GOLDEN_ENTRIES.slice(0, 3));
 
       // First call — injection
@@ -311,12 +308,8 @@ describe('MessageHandler', () => {
         makeUserMessage('Hello', 'ses_push'),
       ]));
 
-      // Second call with markers present
+      // Second call — CP-035: handleNormalTurn uses unshift (cache replay) + push (activation)
       const secondMessages = [
-        makeSamsInjectionMessage(
-          '<sams:state project="test">content</sams:state>',
-          'ses_push',
-        ),
         makeUserMessage('Tell me about the case theory depositions', 'ses_push'),
       ];
       const output2 = makeOutput(secondMessages);
@@ -329,21 +322,20 @@ describe('MessageHandler', () => {
     });
   });
 
-  // ─── Post-Compaction Re-injection ─────────────────────
+  // ─── Compaction Handling (CP-035) ──────────────────────
 
-  describe('post-compaction re-injection', () => {
-    test('detects compaction when sams:state markers are absent and attempts re-injection', async () => {
-      // Seed entries so there's content to inject
+  describe('compaction handling (CP-035)', () => {
+    test('compaction_pending flag triggers full re-injection', async () => {
       seedEntries(db, GOLDEN_ENTRIES.slice(0, 3));
 
-      // First call — injection
+      // First call — injection + cache
       const result1 = await handler.handleTransform({}, makeOutput([
         makeUserMessage('What is the case theory?', 'ses_compact'),
       ]));
 
-      // Verify injected
       const ctx = sessionManager.getSession('ses_compact');
       expect(ctx!.session_injected).toBe(true);
+      expect(ctx!.cachedInjectionMarkdown).toBeTruthy();
 
       // Verify first injection had sams:state
       const firstInjection = result1.messages.find(m => {
@@ -352,41 +344,107 @@ describe('MessageHandler', () => {
       });
       expect(firstInjection).toBeTruthy();
 
-      // Simulate post-compaction: no <sams:state markers in messages
-      // This should trigger re-injection (needsReInjection returns true)
+      // Simulate compaction event (set by experimental.session.compacting hook)
+      ctx!.compaction_pending = true;
+
       const output2 = makeOutput([
-        makeUserMessage('Continue the analysis about depositions', 'ses_compact'),
+        makeUserMessage('Continue the analysis after compaction', 'ses_compact'),
       ]);
 
       const result2 = await handler.handleTransform({}, output2);
 
-      // After post-compaction re-injection, there should be a message
+      // Should have re-injected via handleCompaction (fresh getContext call)
+      expect(result2).toBeTruthy();
+      expect(result2.messages.length).toBeGreaterThan(1);
+
+      // Compaction flag should be cleared
+      expect(ctx!.compaction_pending).toBe(false);
+
+      // Cache should have been updated with fresh injection
+      expect(ctx!.cachedInjectionMarkdown).toBeTruthy();
+    });
+
+    test('count heuristic detects compaction when messages drop significantly', async () => {
+      // First call — injection
+      await handler.handleTransform({}, makeOutput([
+        makeUserMessage('Initial message', 'ses_count'),
+      ]));
+
+      const ctx = sessionManager.getSession('ses_count');
+      expect(ctx!.session_injected).toBe(true);
+
+      // Simulate long conversation by setting high previous count
+      // (heuristic triggers when previousCount > 10 and currentCount < previousCount * 0.7)
+      ctx!.previousMessageCount = 20;
+
+      const output2 = makeOutput([
+        makeUserMessage('Continue after compaction', 'ses_count'),
+      ]);
+      // output2 has 1 message; 20 > 10 and 1 < 14 → triggers compaction path
+
+      const result2 = await handler.handleTransform({}, output2);
       expect(result2).toBeTruthy();
       expect(result2.messages.length).toBeGreaterThanOrEqual(1);
     });
 
-    test('does not re-inject when sams:state markers are present', async () => {
-      // First call — injection
+    test('normal turn replays cached injection without re-running pipeline', async () => {
+      seedEntries(db, GOLDEN_ENTRIES.slice(0, 3));
+
+      // First call — injection + cache
       await handler.handleTransform({}, makeOutput([
-        makeUserMessage('Hello', 'ses_noreinj'),
+        makeUserMessage('Initial question', 'ses_replay'),
       ]));
 
-      // Second call WITH markers present — should NOT re-inject
+      const ctx = sessionManager.getSession('ses_replay');
+      expect(ctx!.cachedInjectionMarkdown).toBeTruthy();
+      const originalCache = ctx!.cachedInjectionMarkdown!;
+
+      // Normal turn — no compaction flag, no significant count drop
       const output2 = makeOutput([
-        makeSamsInjectionMessage(
-          '<sams:state project="test">existing state</sams:state>',
-          'ses_noreinj',
-        ),
-        makeUserMessage('Continue', 'ses_noreinj'),
+        makeUserMessage('Follow up question', 'ses_replay'),
       ]);
 
-      const result = await handler.handleTransform({}, output2);
-      // Should not have double-injected — at most the original marker message
-      const samsStateCount = result.messages.filter(m => {
-        const text = handler.getMessageText(m);
-        return text?.includes('<sams:state') ?? false;
-      }).length;
-      expect(samsStateCount).toBeLessThanOrEqual(1);
+      const result2 = await handler.handleTransform({}, output2);
+
+      // Cached injection should be replayed (unshifted as first message)
+      const samsMsg = result2.messages[0];
+      expect(samsMsg.info.agent).toBe('sams');
+      const replayedText = samsMsg.parts
+        .filter(p => p.type === 'text')
+        .map(p => (p as any).text)
+        .join('');
+      expect(replayedText).toBe(originalCache);
+
+      // Cache should be unchanged — no new pipeline run occurred
+      expect(ctx!.cachedInjectionMarkdown).toBe(originalCache);
+    });
+
+    test('normal turn does not reset injection_log', async () => {
+      seedEntries(db, GOLDEN_ENTRIES.slice(0, 3));
+
+      // First call — creates injection_log entries
+      await handler.handleTransform({}, makeOutput([
+        makeUserMessage('Hello', 'ses_nolog'),
+      ]));
+
+      const ctx = sessionManager.getSession('ses_nolog');
+      expect(ctx!.session_injected).toBe(true);
+
+      // Check injection_log has entries
+      const before = db.prepare(
+        `SELECT COUNT(*) as cnt FROM injection_log WHERE session_id = ? AND still_in_context = 1`,
+      ).get('ses_nolog') as { cnt: number };
+
+      // Normal turn — should NOT reset injection_log
+      await handler.handleTransform({}, makeOutput([
+        makeUserMessage('Follow up', 'ses_nolog'),
+      ]));
+
+      const after = db.prepare(
+        `SELECT COUNT(*) as cnt FROM injection_log WHERE session_id = ? AND still_in_context = 1`,
+      ).get('ses_nolog') as { cnt: number };
+      // injection_log should NOT have been reset (only compaction resets it)
+      expect(after.cnt).toBe(before.cnt);
     });
   });
 
@@ -489,21 +547,9 @@ describe('MessageHandler', () => {
       expect(turns[0].toolCallArgs[0]).toContain('/test/file.ts');
     });
 
-    test('needsReInjection scans parts for sams:state markers', () => {
-      const withMarkers = [
-        makeSamsInjectionMessage(
-          '<sams:state project="test">content</sams:state>',
-          'ses_markers',
-        ),
-        makeUserMessage('Hello', 'ses_markers'),
-      ];
-      expect(handler.needsReInjection(withMarkers)).toBe(false);
-
-      const withoutMarkers = [
-        makeUserMessage('Hello after compaction', 'ses_nomarkers'),
-      ];
-      expect(handler.needsReInjection(withoutMarkers)).toBe(true);
-    });
+    // CP-035: needsReInjection was removed — compaction detection now uses
+    // event-based (compaction_pending flag) + count heuristic, not marker scanning.
+    // Marker scanning was structurally broken because injections are ephemeral.
   });
 
   // ─── Error Resilience ─────────────────────────────────

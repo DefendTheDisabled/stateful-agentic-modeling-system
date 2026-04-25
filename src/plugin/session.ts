@@ -109,6 +109,9 @@ export class SessionManager {
       message_count: 0,
       activityFlushCount: 0,
       isResumed,
+      cachedInjectionMarkdown: null,
+      compaction_pending: false,
+      previousMessageCount: 0,
     };
 
     this.sessions.set(sessionId, context);

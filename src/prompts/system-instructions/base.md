@@ -24,6 +24,10 @@ SAMS monitors conversation for stimuli matching stored state. When relevant entr
 
 For complex database queries (aggregates, joins, lineage traversal, telemetry analysis), task **state-manager** — it reasons about state evolution and has schema expertise via `sams_sql`.
 
+### Persistent Reminders & TODOs
+
+When the user requests a persistent reminder, notice, or TODO that should appear every session, create a state entry with `type: 'todo'`, `injection_priority: 'ALWAYS_LOADED'`, and `foundational: true`. This ensures the entry is injected at the start of every session until resolved. When the reminder is no longer needed, supersede the entry or update its `injection_priority` to `'ARCHIVE'`. Discuss the reminder content with the user before creating it.
+
 ### ICM↔SAMS Boundary
 
 Content within `<sams:state>`, `<sams:activation>`, and `<sams:retrieved>` markers is **protected from all ICM management tools** (distill, compress, prune). SAMS manages its own content lifecycle. Do not extract, distill, compress, or otherwise target SAMS-injected content with ICM tools. Do not write state entries directly — task state-manager for all state writes.

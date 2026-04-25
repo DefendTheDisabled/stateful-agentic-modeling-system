@@ -94,6 +94,27 @@ function makeSessionContext(overrides?: Partial<SessionContext>): SessionContext
   };
 }
 
+/**
+ * CP-035 Bug C fix: FTS5 BM25 requires multiple documents for meaningful IDF scores.
+ * With only 1 document, every term has IDF ≈ 0 → BM25 ≈ 0. Under the corrected
+ * normalization (|r|/(1+|r|)), near-zero ranks correctly produce near-zero scores,
+ * so trigger-only matches may not cross the 0.65 threshold.
+ *
+ * Seed unrelated "noise" entries so the matching entry's terms become discriminative.
+ */
+function seedFtsBackground(db: Database): void {
+  const backgrounds = [
+    { entry_id: 'bg-001', title: 'Budget review', content: 'Annual budget review for litigation costs and forecasting.' },
+    { entry_id: 'bg-002', title: 'Court schedule', content: 'Upcoming court dates and scheduling conflicts for the quarter.' },
+    { entry_id: 'bg-003', title: 'Research notes', content: 'Notes on case law research for summary judgment motions.' },
+    { entry_id: 'bg-004', title: 'Team roster', content: 'Current team assignments and availability for project work.' },
+    { entry_id: 'bg-005', title: 'Filing requirements', content: 'Document filing requirements and electronic submission procedures.' },
+  ];
+  for (const bg of backgrounds) {
+    insertActivationEntry(db, { ...bg, confidence: 0.70, epistemic_status: 'asserted' });
+  }
+}
+
 // ─── Test Suite ─────────────────────────────────────────────
 
 let db: Database;
@@ -194,6 +215,9 @@ describe('critical entry monitor', () => {
 
 describe('standard activation', () => {
   test('fires when entry trigger matches user message', async () => {
+    // CP-035: Seed FTS5 background so BM25 IDF gives meaningful scores
+    seedFtsBackground(db);
+
     insertActivationEntry(db, {
       entry_id: 'std-001',
       title: 'Deposition preparation guide',
@@ -238,6 +262,9 @@ describe('standard activation', () => {
   });
 
   test('awareness gate prevents re-notification of in-context entries', async () => {
+    // CP-035: Seed FTS5 background for meaningful BM25 scores
+    seedFtsBackground(db);
+
     insertActivationEntry(db, {
       entry_id: 'std-003',
       title: 'Deposition strategy overview',
@@ -273,6 +300,9 @@ describe('standard activation', () => {
   });
 
   test('sliding window: keyword from message 3 of 5 triggers activation on message 5', async () => {
+    // CP-035: Seed FTS5 background for meaningful BM25 scores
+    seedFtsBackground(db);
+
     insertActivationEntry(db, {
       entry_id: 'std-004',
       title: 'Expert witness deposition preparation',
@@ -473,6 +503,9 @@ describe('formatActivationNotification', () => {
 
 describe('token budget', () => {
   test('notification stays within ~500 token budget', async () => {
+    // CP-035: Seed FTS5 background for meaningful BM25 scores
+    seedFtsBackground(db);
+
     // Create many entries that would match
     for (let i = 1; i <= 15; i++) {
       insertActivationEntry(db, {
@@ -580,6 +613,9 @@ describe('resetInjectionLogForCompaction', () => {
 
 describe('injection logging', () => {
   test('activation entries are logged with injection_type=activation', async () => {
+    // CP-035: Seed FTS5 background for meaningful BM25 scores
+    seedFtsBackground(db);
+
     insertActivationEntry(db, {
       entry_id: 'log-001',
       title: 'Deposition preparation logging test',
@@ -649,6 +685,9 @@ describe('injection logging', () => {
 
 describe('performance', () => {
   test('activation check completes within reasonable time', async () => {
+    // CP-035: Seed FTS5 background for meaningful BM25 scores
+    seedFtsBackground(db);
+
     // Insert several entries
     for (let i = 1; i <= 20; i++) {
       insertActivationEntry(db, {
