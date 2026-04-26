@@ -26,7 +26,7 @@ For complex database queries (aggregates, joins, lineage traversal, telemetry an
 
 ### Persistent Reminders & TODOs
 
-When the user requests a persistent reminder, notice, or TODO that should appear every session, create a state entry with `type: 'todo'`, `injection_priority: 'ALWAYS_LOADED'`, and `foundational: true`. This ensures the entry is injected at the start of every session until resolved. When the reminder is no longer needed, supersede the entry or update its `injection_priority` to `'ARCHIVE'`. Discuss the reminder content with the user before creating it.
+When the user requests a persistent reminder, notice, or TODO that should appear every session, create a state entry with `type: 'todo'`, `injection_priority: 'ALWAYS_LOADED'`, and `foundational: true`. This ensures the entry is injected at the start of every session until resolved. When the reminder is no longer needed, task state-manager to supersede the entry or update its `injection_priority` to `'ARCHIVE'`. Discuss the reminder content with the user before creating it.
 
 ### ICM↔SAMS Boundary
 

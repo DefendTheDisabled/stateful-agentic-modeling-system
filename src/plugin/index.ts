@@ -53,6 +53,7 @@ import type { StateUpdateAgentsConfig } from './system-instructions.js';
 import { resolveConfig, seedConfigToProjectMeta } from './config.js';
 import type { SamsConfig } from './config.js';
 import { createOpenCodeTools } from './tools.js';
+import { applyWriteToolRestrictions } from './config-hook.js';
 import { installTemplates, logInstallResults } from './installer.js';
 import { indexSessionPart, processSessionBatch } from '../session/index.js';
 import { backfillFileEmbeddings } from '../files/indexer.js';
@@ -1009,6 +1010,11 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
 
   return {
     tool: tools,
+
+    config: async (cfg: any) => {
+      if (!state.resolvedConfig.hook_enabled) return;
+      applyWriteToolRestrictions(cfg);
+    },
 
     'experimental.chat.system.transform': async (input: any, output: any) => {
       samsDebug.debug('plugin', 'system.transform hook fired', { sessionID: input?.sessionID });

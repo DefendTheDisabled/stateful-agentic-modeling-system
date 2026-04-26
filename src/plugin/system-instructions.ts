@@ -159,7 +159,7 @@ export function readProjectMetaConfig(db: Database, key: string): string | null 
 /**
  * Check if an agent name matches state-manager patterns.
  */
-function isStateManager(agentName: string): boolean {
+export function isStateManager(agentName: string): boolean {
   const lower = agentName.toLowerCase();
   return lower.includes('state-manager') || lower.includes('state_manager');
 }

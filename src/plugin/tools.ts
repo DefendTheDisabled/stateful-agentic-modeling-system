@@ -9,8 +9,10 @@
  *                       sams_sql, sams_rate_retrieval
  *   MCP Bridge only: sams_get_context
  *
- * Per Decision 57 / item 9: OpenCode ToolRegistry is global — no per-agent filtering.
- * All tools registered; role-based enforcement is soft via system instructions.
+ * All tools registered globally via Hooks.tool. Role-based filtering enforced by
+ * the config hook (CP-039) which injects permission denials for write tools on
+ * non-state-manager agents. OpenCode's PermissionNext.disabled() removes denied
+ * tools before the LLM sees them.
  * sams_get_context is NOT registered as a plugin tool (MCP Bridge only).
  *
  * ⚠ Tool.execute returns string (JSON) — OpenCode tool contract

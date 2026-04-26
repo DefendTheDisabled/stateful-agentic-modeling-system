@@ -3,6 +3,20 @@
  * Grouped by module. Each constant includes JSDoc referencing the spec section.
  */
 
+// ─── Tool Access Model (§2.5, CP-039) ────────────────────────
+
+/** Tools restricted to state-manager agent role (§2.5).
+ *  The config hook injects top-level permission denials for these tools,
+ *  then adds allow overrides for state-manager agent(s). */
+export const SAMS_WRITE_TOOLS = [
+  'sams_write',
+  'sams_update',
+  'sams_supersede',
+  'sams_merge',
+  'sams_sql',
+  'sams_rate_retrieval',
+] as const;
+
 // ─── Database / Schema Parameters (Module 0+1, §3.1) ─────────
 
 /** SQLite page size, set ONCE before first schema creation */
