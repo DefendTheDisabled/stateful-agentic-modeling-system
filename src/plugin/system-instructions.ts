@@ -388,9 +388,9 @@ export class SystemInstructionHandler {
     if (instructions === null) return null; // excluded
 
     // Session ID injection — all non-excluded agents, BEFORE state-manager blocks
-    // This enables on_behalf_of_session_id attribution without requiring agents to look up their own ID
+    // This is the OpenCode session ID — the same one stored in SAMS sessions table
     if (sessionId) {
-      instructions += `\n\nYour SAMS session ID: ${sessionId}`;
+      instructions += `\n\nYour session ID: ${sessionId}`;
     }
 
     // Pending summary notification — state-manager only

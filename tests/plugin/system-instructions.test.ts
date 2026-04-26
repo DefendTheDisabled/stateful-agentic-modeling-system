@@ -852,7 +852,7 @@ describe('SystemInstructionHandler', () => {
       const result = handler.getInstructions('Principal-Opus', false, 'ses_test_abc123');
 
       expect(result).not.toBeNull();
-      expect(result).toContain('Your SAMS session ID: ses_test_abc123');
+      expect(result).toContain('Your session ID: ses_test_abc123');
     });
 
     test('session ID NOT injected when undefined', () => {
@@ -864,7 +864,7 @@ describe('SystemInstructionHandler', () => {
       const result = handler.getInstructions('Principal-Opus', false, undefined);
 
       expect(result).not.toBeNull();
-      expect(result!).not.toContain('Your SAMS session ID');
+      expect(result!).not.toContain('Your session ID:');
     });
 
     test('session ID NOT injected when empty string', () => {
@@ -876,7 +876,7 @@ describe('SystemInstructionHandler', () => {
       const result = handler.getInstructions('Principal-Opus', false, '');
 
       expect(result).not.toBeNull();
-      expect(result!).not.toContain('Your SAMS session ID');
+      expect(result!).not.toContain('Your session ID:');
     });
 
     test('excluded agent returns null even with session ID', () => {
@@ -900,7 +900,7 @@ describe('SystemInstructionHandler', () => {
       const result = handler.getInstructions('state-manager', false, 'ses_test_sm001');
 
       expect(result).not.toBeNull();
-      expect(result).toContain('Your SAMS session ID: ses_test_sm001');
+      expect(result).toContain('Your session ID: ses_test_sm001');
     });
   });
 
