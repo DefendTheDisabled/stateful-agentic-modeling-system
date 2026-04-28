@@ -146,8 +146,11 @@ export function resolveProjectFilter(
     };
   }
 
-  // 'all' → fan-out (case-insensitive, trimmed)
-  if (project.trim().toLowerCase() === 'all') {
+  // Normalize once — trim whitespace, prepare path normalization
+  const input = project.trim();
+
+  // 'all' → fan-out (case-insensitive)
+  if (input.toLowerCase() === 'all') {
     return { scope: 'all' };
   }
 
@@ -156,77 +159,71 @@ export function resolveProjectFilter(
     return { error: 'Federation database not available for cross-project resolution' };
   }
 
-  // Try name match (MUST use .all() for ambiguity detection)
-  const nameMatches = federationDb.query<
-    { id: string; name: string; path: string; db_relative: string },
-    [string]
-  >(
-    'SELECT id, name, path, db_relative FROM projects WHERE name = ? AND active = 1'
-  ).all(project);
-
-  if (nameMatches.length > 1) {
-    const names = nameMatches.map(m => m.name).join(', ');
-    return { error: `Ambiguous project name '${project}': ${nameMatches.length} matches found (${names})` };
-  }
-
-  if (nameMatches.length === 1) {
-    const match = nameMatches[0];
-    const samsDbPath = join(match.path, match.db_relative);
-    const opencodeProjectId = sessionDb ? resolveOpenCodeProjectId(sessionDb, match.path) : null;
+  // Helper to build ResolvedProject from a federation row
+  const fromFedRow = (row: { id: string; name: string; path: string; db_relative: string }): ResolvedProject => {
+    const samsDbPath = join(row.path, row.db_relative);
+    const opencodeProjectId = sessionDb ? resolveOpenCodeProjectId(sessionDb, row.path) : null;
     return {
       scope: 'single',
-      projectPath: match.path,
+      projectPath: row.path,
       samsDbPath,
-      samsProjectUuid: match.id,
+      samsProjectUuid: row.id,
       opencodeProjectId,
-      projectName: match.name,
+      projectName: row.name,
     };
+  };
+
+  try {
+    // Try name match (MUST use .all() for ambiguity detection)
+    const nameMatches = federationDb.query<
+      { id: string; name: string; path: string; db_relative: string },
+      [string]
+    >(
+      'SELECT id, name, path, db_relative FROM projects WHERE name = ? AND active = 1'
+    ).all(input);
+
+    if (nameMatches.length > 1) {
+      const details = nameMatches.map(m => `"${m.name}" (path: ${m.path}, uuid: ${m.id})`).join(', ');
+      return { error: `Ambiguous project name '${input}': ${nameMatches.length} matches found: ${details}. Use path or UUID to disambiguate.` };
+    }
+
+    if (nameMatches.length === 1) {
+      return fromFedRow(nameMatches[0]);
+    }
+
+    // Try path match (normalize separators for cross-platform)
+    const normalizedInput = input.replace(/\\/g, '/');
+    const pathMatch = federationDb.query<
+      { id: string; name: string; path: string; db_relative: string },
+      [string, string]
+    >(
+      "SELECT id, name, path, db_relative FROM projects WHERE (path = ? OR REPLACE(path, '\\', '/') = ?) AND active = 1"
+    ).get(input, normalizedInput);
+
+    if (pathMatch) {
+      return fromFedRow(pathMatch);
+    }
+
+    // Try UUID match
+    const uuidMatch = federationDb.query<
+      { id: string; name: string; path: string; db_relative: string },
+      [string]
+    >(
+      'SELECT id, name, path, db_relative FROM projects WHERE id = ? AND active = 1'
+    ).get(input);
+
+    if (uuidMatch) {
+      return fromFedRow(uuidMatch);
+    }
+
+    return { error: `Project '${input}' not found in federation` };
+  } catch (err) {
+    samsDebug.warn('session-access', 'resolveProjectFilter federation query failed', {
+      input,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return { error: `Federation query failed: ${err instanceof Error ? err.message : String(err)}` };
   }
-
-  // Try path match (normalize separators for cross-platform)
-  const normalizedProject = project.replace(/\\/g, '/');
-  const pathMatch = federationDb.query<
-    { id: string; name: string; path: string; db_relative: string },
-    [string, string]
-  >(
-    "SELECT id, name, path, db_relative FROM projects WHERE (path = ? OR REPLACE(path, '\\', '/') = ?) AND active = 1"
-  ).get(project, normalizedProject);
-
-  if (pathMatch) {
-    const samsDbPath = join(pathMatch.path, pathMatch.db_relative);
-    const opencodeProjectId = sessionDb ? resolveOpenCodeProjectId(sessionDb, pathMatch.path) : null;
-    return {
-      scope: 'single',
-      projectPath: pathMatch.path,
-      samsDbPath,
-      samsProjectUuid: pathMatch.id,
-      opencodeProjectId,
-      projectName: pathMatch.name,
-    };
-  }
-
-  // Try UUID match
-  const uuidMatch = federationDb.query<
-    { id: string; name: string; path: string; db_relative: string },
-    [string]
-  >(
-    'SELECT id, name, path, db_relative FROM projects WHERE id = ? AND active = 1'
-  ).get(project);
-
-  if (uuidMatch) {
-    const samsDbPath = join(uuidMatch.path, uuidMatch.db_relative);
-    const opencodeProjectId = sessionDb ? resolveOpenCodeProjectId(sessionDb, uuidMatch.path) : null;
-    return {
-      scope: 'single',
-      projectPath: uuidMatch.path,
-      samsDbPath,
-      samsProjectUuid: uuidMatch.id,
-      opencodeProjectId,
-      projectName: uuidMatch.name,
-    };
-  }
-
-  return { error: `Project '${project}' not found in federation` };
 }
 
 /**
@@ -869,7 +866,9 @@ export async function sessionSearchWithProject(
     try {
       targetSamsDb.exec('PRAGMA busy_timeout = 2000');
       // No embedding provider for remote projects (FTS5-only, like cross-project state search)
-      return await sessionSearch(sessionDb, targetSamsDb, null, params);
+      const results = await sessionSearch(sessionDb, targetSamsDb, null, params);
+      // Annotate with project_name for consistency (audit fix: Opus M-3)
+      return results.map(r => ({ ...r, project_name: resolved.projectName }));
     } finally {
       targetSamsDb.close();
     }
@@ -938,8 +937,12 @@ async function sessionSearchFanOut(
       } finally {
         remoteDb.close();
       }
-    } catch {
-      // Skip projects with DB errors — graceful degradation
+    } catch (err) {
+      // Skip projects with DB errors — graceful degradation with logging
+      samsDebug.warn('session-access', `sessionSearchFanOut skipped project ${project.name}`, {
+        dbPath,
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 

@@ -48,7 +48,7 @@ You have 13 tools across four categories.
 
 | Tool | Purpose |
 |------|---------|
-| `sams_sql` | Direct SQL access. `target: 'project'` for project DB (SELECT on all tables; governed INSERT on telemetry; UPDATE on `project_meta`/`delegation_events`). `target: 'federation'` for federation DB (governed INSERT/UPDATE/DELETE on `registry_entries`, `registry_project_associations`, `registry_cross_refs`). Load `/sams-schema` before complex queries. |
+| `sams_sql` | Direct SQL access. `target: 'project'` for project DB (SELECT on all tables; INSERT/UPDATE/DELETE on `session_agents`; INSERT on other telemetry; UPDATE on `project_meta`/`delegation_events`). `target: 'federation'` for federation DB (governed INSERT/UPDATE/DELETE on `registry_entries`, `registry_project_associations`, `registry_cross_refs`). Load `/sams-schema` before complex queries. |
 | `sams_rate_retrieval` | Rate retrieval utility. Holistic 0.0–1.0 `useful_score` per entry. Process ratings from callers' `/sams-state-update` payloads (retrieval ratings section). Updates accessibility dynamics (storage_strength, access_utility_sum, session spacing). |
 
 ## Write Patterns
