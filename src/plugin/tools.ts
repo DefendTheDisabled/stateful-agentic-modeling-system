@@ -56,9 +56,12 @@ import {
 import { executeFileSearchAsync } from '../files/search.js';
 import {
   resolveOpenCodeProjectId,
+  resolveProjectFilter,
+  buildProjectNameMap,
   sessionList,
   sessionRead,
   sessionSearch,
+  sessionSearchWithProject,
   sessionInfo,
 } from '../session/session-access.js';
 import type { SessionManager } from './session.js';
@@ -102,21 +105,25 @@ function resolveSessionContext(
 }
 
 /**
- * Read project_id and current_phase from project_meta.
+ * Read project_id, project_uuid, project_name, and current_phase from project_meta.
  */
-function readProjectMeta(db: Database): { projectId: string; projectUuid: string; currentPhase: string | null } {
+function readProjectMeta(db: Database): { projectId: string; projectUuid: string; projectName: string; currentPhase: string | null } {
   const projectRow = db.query<{ value: string }, [string]>(
     'SELECT value FROM project_meta WHERE key = ?',
   ).get('project_id');
   const uuidRow = db.query<{ value: string }, [string]>(
     'SELECT value FROM project_meta WHERE key = ?',
   ).get('project_uuid');
+  const nameRow = db.query<{ value: string }, [string]>(
+    'SELECT value FROM project_meta WHERE key = ?',
+  ).get('project_name');
   const phaseRow = db.query<{ value: string }, [string]>(
     'SELECT value FROM project_meta WHERE key = ?',
   ).get('current_phase');
   return {
     projectId: projectRow?.value ?? 'local',
     projectUuid: uuidRow?.value ?? projectRow?.value ?? 'local',
+    projectName: nameRow?.value ?? projectRow?.value ?? 'local',
     currentPhase: phaseRow?.value ?? null,
   };
 }
@@ -643,25 +650,48 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       limit: z.number().optional().describe('Maximum sessions to return'),
       from_date: z.string().optional().describe('Filter sessions from this date (ISO 8601)'),
       to_date: z.string().optional().describe('Filter sessions until this date (ISO 8601)'),
+      project: z.string().optional().describe("Project filter: name, path, UUID, or 'all'. Defaults to current project."),
+      origin: z.enum(['all', 'direct', 'delegated']).optional().describe("Filter by session origin: 'direct' (no parent session), 'delegated' (created via Task tool), 'all' or omit for no filter"),
     },
     execute: async (args) => {
       try {
         if (!deps.sessionDb) {
           return JSON.stringify({ error: 'Session database not found' });
         }
-        // ⚠ Must use OpenCode's project ID (from its `project` table), NOT SAMS's project_meta.project_id
-        // resolveOpenCodeProjectId maps the filesystem project path to OpenCode's internal project ID
-        // Falls back to unscoped (all sessions) if resolution fails — safe since single-user DB
-        const openCodeProjectId = resolveOpenCodeProjectId(deps.sessionDb, deps.projectPath);
-        if (!openCodeProjectId) {
-          samsDebug.warn('tools', 'session_list: could not resolve OpenCode project ID, listing all sessions', {
-            projectPath: deps.projectPath,
+        const params = args as unknown as SessionListParams;
+        const { projectName, projectUuid } = readProjectMeta(deps.db);
+
+        // CP-037: Resolve project filter
+        const resolved = resolveProjectFilter(
+          params.project,
+          { projectPath: deps.projectPath, projectName, samsProjectUuid: projectUuid },
+          deps.federationDb,
+          deps.sessionDb,
+        );
+
+        if ('error' in resolved) {
+          return JSON.stringify({ error: resolved.error });
+        }
+
+        if (resolved.scope === 'all') {
+          // Fan-out: list all sessions across projects, annotate with project names
+          const projectNameMap = buildProjectNameMap(deps.federationDb, deps.sessionDb);
+          const result = sessionList(deps.sessionDb, params, null, { projectNameMap });
+          return JSON.stringify(result);
+        }
+
+        // current or single scope — MUST check for null opencodeProjectId
+        if (resolved.opencodeProjectId === null) {
+          return JSON.stringify({
+            error: `Could not resolve project '${resolved.projectName}' in OpenCode database. The project may not have been opened in OpenCode.`,
           });
         }
+
         const result = sessionList(
           deps.sessionDb,
-          args as unknown as SessionListParams,
-          openCodeProjectId,
+          params,
+          resolved.opencodeProjectId,
+          { projectName: resolved.projectName },
         );
         return JSON.stringify(result);
       } catch (e: unknown) {
@@ -703,19 +733,46 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       session_id: z.string().optional().describe('Search within specific session only'),
       limit: z.number().optional().describe('Maximum results (default: 20)'),
       context_window: z.number().optional().describe('Messages before/after each match'),
+      project: z.string().optional().describe("Project filter: name, path, UUID, or 'all'. Routes to that project's session indexes."),
     },
     execute: async (args) => {
       try {
         if (!deps.sessionDb) {
           return JSON.stringify({ error: 'Session database not found' });
         }
-        const result = await sessionSearch(
+        const params = args as unknown as SessionSearchParams;
+        const { projectName, projectUuid } = readProjectMeta(deps.db);
+
+        // CP-037: Resolve project filter for database routing
+        const resolved = resolveProjectFilter(
+          params.project,
+          { projectPath: deps.projectPath, projectName, samsProjectUuid: projectUuid },
+          deps.federationDb,
+          deps.sessionDb,
+        );
+
+        if ('error' in resolved) {
+          return JSON.stringify({ error: resolved.error });
+        }
+
+        const results = await sessionSearchWithProject(
           deps.sessionDb,
           deps.db,
           deps.embeddingProvider,
-          args as unknown as SessionSearchParams,
+          params,
+          resolved,
+          deps.federationDb,
         );
-        return JSON.stringify(result);
+
+        // CP-037: Notice when session_id given but no indexed content found
+        if (params.session_id && results.length === 0) {
+          return JSON.stringify({
+            results: [],
+            notice: `No indexed content found for session ${params.session_id}. The session may exist but its content has not been indexed yet.`,
+          });
+        }
+
+        return JSON.stringify(results);
       } catch (e: unknown) {
         samsDebug.warn('tools', 'session_search failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
@@ -733,9 +790,11 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         if (!deps.sessionDb) {
           return JSON.stringify({ error: 'Session database not found' });
         }
+        // CP-037 C-14c: Pass federationDb for project metadata enrichment
         const result = sessionInfo(
           deps.sessionDb,
           args as unknown as SessionInfoParams,
+          deps.federationDb,
         );
         return JSON.stringify(result);
       } catch (e: unknown) {

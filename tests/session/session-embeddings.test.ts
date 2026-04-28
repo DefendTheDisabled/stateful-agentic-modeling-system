@@ -481,12 +481,13 @@ describe('processSessionBatch', () => {
     // S1: msg_001, msg_002, msg_003 (msg_004 has no text) = 3
     // S2: msg_005, msg_006, msg_007 = 3
     // S3: msg_008, msg_009, msg_010, msg_011, msg_012 = 5
-    // Total = 11 user/assistant messages with text content
+    // S4: msg_013, msg_014 = 2 (CP-037 delegated session)
+    // Total = 13 user/assistant messages with text content
     // msg_004 has no text parts, so processSessionBatch skips it (textParts.length === 0)
     const embCount = samsDb.query<{ cnt: number }, []>(
       'SELECT COUNT(DISTINCT session_id || ":" || message_index) AS cnt FROM session_message_embeddings'
     ).get();
-    expect(embCount!.cnt).toBe(11);
+    expect(embCount!.cnt).toBe(13);
   });
 });
 
@@ -678,12 +679,12 @@ describe('cleanupOrphanedEmbeddings', () => {
     expect(result.deletedSessions.sort()).toEqual([SESSION_IDS.S1, SESSION_IDS.S3].sort());
     expect(result.deletedRows).toBeGreaterThan(0);
 
-    // Only S2 embeddings should remain
+    // S2 and S4 embeddings should remain (S1 and S3 were deleted)
     const remaining = samsDb.query<{ session_id: string }, []>(
-      'SELECT DISTINCT session_id FROM session_message_embeddings'
+      'SELECT DISTINCT session_id FROM session_message_embeddings ORDER BY session_id'
     ).all();
-    expect(remaining.length).toBe(1);
-    expect(remaining[0].session_id).toBe(SESSION_IDS.S2);
+    expect(remaining.length).toBe(2);
+    expect(remaining.map(r => r.session_id).sort()).toEqual([SESSION_IDS.S2, SESSION_IDS.S4].sort());
   });
 });
 

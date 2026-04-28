@@ -391,7 +391,7 @@ describe('Tool Execute Integration Tests', () => {
       const parsed = JSON.parse(result);
 
       expect(Array.isArray(parsed)).toBe(true);
-      expect(parsed.length).toBe(3);
+      expect(parsed.length).toBe(4); // 3 direct + 1 delegated (CP-037)
     });
 
     test('sessions contain expected metadata fields', async () => {
@@ -413,10 +413,11 @@ describe('Tool Execute Integration Tests', () => {
         mockCtx,
       );
       const sessions = JSON.parse(result);
-      expect(sessions.length).toBe(2);
+      expect(sessions.length).toBe(3); // S2, S3, S4 (excludes S1 before Jan 16)
       const ids = sessions.map((s: any) => s.session_id);
       expect(ids).toContain(SESSION_IDS.S2);
       expect(ids).toContain(SESSION_IDS.S3);
+      expect(ids).toContain(SESSION_IDS.S4);
       expect(ids).not.toContain(SESSION_IDS.S1);
     });
 

@@ -15,12 +15,15 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { join } from 'node:path';
+import { existsSync } from 'node:fs';
 import type {
   SessionListParams, SessionListResult,
   SessionReadParams, SessionMessage,
   SessionSearchParams, SessionSearchResult,
   SessionInfoParams, SessionInfoResult,
   EmbeddingProvider,
+  ResolvedProject,
 } from '../types.js';
 import { SESSION_SEARCH_RRF_K, SESSION_CONTENT_PREVIEW_LENGTH } from '../constants.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
@@ -104,6 +107,157 @@ export function resolveOpenCodeProjectId(
   }
 }
 
+// ─── Project Filter Resolution (CP-037 C-15) ──────────────────
+
+/**
+ * Resolve a project filter parameter to actionable project metadata.
+ * Resolution chain: undefined → current project, 'all' → fan-out,
+ * name → path → UUID → error.
+ *
+ * Name resolution uses .all() (not unique) and returns ambiguity error if >1 match.
+ *
+ * @param project - Project filter: undefined (current), 'all', name, path, or UUID
+ * @param currentProject - Current project metadata
+ * @param federationDb - Federation database for cross-project lookups (null = current-only)
+ * @param sessionDb - OpenCode session database for project ID resolution (null = no OpenCode ID)
+ */
+export function resolveProjectFilter(
+  project: string | undefined,
+  currentProject: {
+    projectPath: string;
+    projectName: string;
+    samsProjectUuid: string;
+  },
+  federationDb: Database | null,
+  sessionDb: Database | null,
+): ResolvedProject {
+  // undefined or empty → current project
+  if (!project || project.trim() === '') {
+    const opencodeProjectId = sessionDb
+      ? resolveOpenCodeProjectId(sessionDb, currentProject.projectPath)
+      : null;
+    return {
+      scope: 'current',
+      projectPath: currentProject.projectPath,
+      samsDbPath: join(currentProject.projectPath, '.state', 'sams.db'),
+      samsProjectUuid: currentProject.samsProjectUuid,
+      opencodeProjectId,
+      projectName: currentProject.projectName,
+    };
+  }
+
+  // 'all' → fan-out (case-insensitive, trimmed)
+  if (project.trim().toLowerCase() === 'all') {
+    return { scope: 'all' };
+  }
+
+  // Named resolution — needs federationDb
+  if (!federationDb) {
+    return { error: 'Federation database not available for cross-project resolution' };
+  }
+
+  // Try name match (MUST use .all() for ambiguity detection)
+  const nameMatches = federationDb.query<
+    { id: string; name: string; path: string; db_relative: string },
+    [string]
+  >(
+    'SELECT id, name, path, db_relative FROM projects WHERE name = ? AND active = 1'
+  ).all(project);
+
+  if (nameMatches.length > 1) {
+    const names = nameMatches.map(m => m.name).join(', ');
+    return { error: `Ambiguous project name '${project}': ${nameMatches.length} matches found (${names})` };
+  }
+
+  if (nameMatches.length === 1) {
+    const match = nameMatches[0];
+    const samsDbPath = join(match.path, match.db_relative);
+    const opencodeProjectId = sessionDb ? resolveOpenCodeProjectId(sessionDb, match.path) : null;
+    return {
+      scope: 'single',
+      projectPath: match.path,
+      samsDbPath,
+      samsProjectUuid: match.id,
+      opencodeProjectId,
+      projectName: match.name,
+    };
+  }
+
+  // Try path match (normalize separators for cross-platform)
+  const normalizedProject = project.replace(/\\/g, '/');
+  const pathMatch = federationDb.query<
+    { id: string; name: string; path: string; db_relative: string },
+    [string, string]
+  >(
+    "SELECT id, name, path, db_relative FROM projects WHERE (path = ? OR REPLACE(path, '\\', '/') = ?) AND active = 1"
+  ).get(project, normalizedProject);
+
+  if (pathMatch) {
+    const samsDbPath = join(pathMatch.path, pathMatch.db_relative);
+    const opencodeProjectId = sessionDb ? resolveOpenCodeProjectId(sessionDb, pathMatch.path) : null;
+    return {
+      scope: 'single',
+      projectPath: pathMatch.path,
+      samsDbPath,
+      samsProjectUuid: pathMatch.id,
+      opencodeProjectId,
+      projectName: pathMatch.name,
+    };
+  }
+
+  // Try UUID match
+  const uuidMatch = federationDb.query<
+    { id: string; name: string; path: string; db_relative: string },
+    [string]
+  >(
+    'SELECT id, name, path, db_relative FROM projects WHERE id = ? AND active = 1'
+  ).get(project);
+
+  if (uuidMatch) {
+    const samsDbPath = join(uuidMatch.path, uuidMatch.db_relative);
+    const opencodeProjectId = sessionDb ? resolveOpenCodeProjectId(sessionDb, uuidMatch.path) : null;
+    return {
+      scope: 'single',
+      projectPath: uuidMatch.path,
+      samsDbPath,
+      samsProjectUuid: uuidMatch.id,
+      opencodeProjectId,
+      projectName: uuidMatch.name,
+    };
+  }
+
+  return { error: `Project '${project}' not found in federation` };
+}
+
+/**
+ * Build a reverse mapping from OpenCode project_id → SAMS project name.
+ * Used for 'all' mode in session_list to annotate each session with its project name.
+ */
+export function buildProjectNameMap(
+  federationDb: Database | null,
+  sessionDb: Database,
+): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!federationDb) return map;
+
+  try {
+    const projects = federationDb.prepare(
+      'SELECT id, name, path FROM projects WHERE active = 1'
+    ).all() as Array<{ id: string; name: string; path: string }>;
+
+    for (const p of projects) {
+      const ocId = resolveOpenCodeProjectId(sessionDb, p.path);
+      if (ocId) {
+        map.set(ocId, p.name);
+      }
+    }
+  } catch {
+    // Federation DB may not be available
+  }
+
+  return map;
+}
+
 // ─── Row interfaces for OpenCode queries ───────────────────────
 
 /** Raw row from OpenCode session table */
@@ -177,11 +331,17 @@ export function sessionList(
   sessionDb: Database,
   params: SessionListParams,
   projectId?: string | null,
+  options?: {
+    /** Uniform project name for all results (current/single scope) */
+    projectName?: string;
+    /** Map from OpenCode project_id → SAMS project name (all scope) */
+    projectNameMap?: Map<string, string>;
+  },
 ): SessionListResult[] {
   const limit = params.limit ?? 50;
 
   try {
-    // Build WHERE clauses for date filtering + project scoping
+    // Build WHERE clauses for date filtering + project scoping + origin filtering
     const conditions: string[] = [];
     const queryParams: (string | number)[] = [];
 
@@ -200,16 +360,25 @@ export function sessionList(
       queryParams.push(params.to_date);
     }
 
+    // CP-037: Origin filter — derived from parent_id
+    if (params.origin === 'direct') {
+      conditions.push('s.parent_id IS NULL');
+    } else if (params.origin === 'delegated') {
+      conditions.push('s.parent_id IS NOT NULL');
+    }
+
     const whereClause = conditions.length > 0
       ? `WHERE ${conditions.join(' AND ')}`
       : '';
 
-    // Query sessions with message stats and agent extraction
+    // Query sessions with message stats, parent_id for origin, and project_id for name mapping
     // message.data is JSON with $.role and $.agent fields
     const sql = `
       SELECT
         s.id AS session_id,
         COALESCE(s.title, '') AS title,
+        s.parent_id,
+        s.project_id AS oc_project_id,
         COALESCE(m_stats.msg_count, 0) AS message_count,
         COALESCE(datetime(m_stats.first_ts / 1000, 'unixepoch'), '') AS first_date,
         COALESCE(datetime(m_stats.last_ts / 1000, 'unixepoch'), '') AS last_date
@@ -233,6 +402,8 @@ export function sessionList(
     const rows = sessionDb.query<{
       session_id: string;
       title: string;
+      parent_id: string | null;
+      oc_project_id: string;
       message_count: number;
       first_date: string;
       last_date: string;
@@ -249,6 +420,10 @@ export function sessionList(
 
     return rows.map(row => {
       const agentRows = agentQuery.all(row.session_id);
+      // CP-037: Resolve project_name from uniform name or lookup map
+      const projectName = options?.projectName
+        ?? options?.projectNameMap?.get(row.oc_project_id)
+        ?? '';
       return {
         session_id: row.session_id,
         title: row.title,
@@ -256,6 +431,9 @@ export function sessionList(
         first_date: row.first_date,
         last_date: row.last_date,
         agents: agentRows.map(a => a.agent),
+        project_name: projectName,
+        origin: (row.parent_id ? 'delegated' : 'direct') as 'direct' | 'delegated',
+        parent_id: row.parent_id ?? undefined,
       };
     });
   } catch (err) {
@@ -643,27 +821,190 @@ export async function sessionSearch(
   }
 }
 
+// ─── session_search with project scoping (CP-037 C-13b) ───────
+
+/**
+ * Session search with project-aware database routing.
+ * Routes search to the correct sams.db based on resolved project.
+ *
+ * - current scope: searches local sams.db
+ * - single scope: opens target project's sams.db (FTS5-only, no semantic)
+ * - all scope: fans out across all federated project sams.db files
+ *
+ * @param sessionDb - Read-only OpenCode session database
+ * @param localSamsDb - Current project's SAMS database
+ * @param embeddingProvider - Embedding provider for semantic search
+ * @param params - Search parameters
+ * @param resolved - Resolved project filter
+ * @param federationDb - Federation database for cross-project fan-out
+ */
+export async function sessionSearchWithProject(
+  sessionDb: Database,
+  localSamsDb: Database,
+  embeddingProvider: EmbeddingProvider | null,
+  params: SessionSearchParams,
+  resolved: ResolvedProject,
+  federationDb: Database | null,
+): Promise<SessionSearchResult[]> {
+  if ('error' in resolved) {
+    return []; // Error should be handled by caller before reaching here
+  }
+
+  if (resolved.scope === 'all') {
+    return sessionSearchFanOut(sessionDb, localSamsDb, embeddingProvider, params, federationDb);
+  }
+
+  if (resolved.scope === 'current') {
+    return sessionSearch(sessionDb, localSamsDb, embeddingProvider, params);
+  }
+
+  // single scope — open target project's sams.db (read-only, FTS5-only)
+  if (!existsSync(resolved.samsDbPath)) {
+    samsDebug.warn('session-access', `Target sams.db not found at ${resolved.samsDbPath}`);
+    return [];
+  }
+
+  try {
+    const targetSamsDb = new Database(resolved.samsDbPath, { readonly: true });
+    try {
+      targetSamsDb.exec('PRAGMA busy_timeout = 2000');
+      // No embedding provider for remote projects (FTS5-only, like cross-project state search)
+      return await sessionSearch(sessionDb, targetSamsDb, null, params);
+    } finally {
+      targetSamsDb.close();
+    }
+  } catch (err) {
+    samsDebug.warn('session-access', `Failed to search target sams.db at ${resolved.samsDbPath}`, {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return [];
+  }
+}
+
+/**
+ * Fan out session search across all federated project databases.
+ * Local results use full hybrid search; remote results are FTS5-only
+ * with a 0.75 score multiplier (matching cross-project state search pattern).
+ */
+async function sessionSearchFanOut(
+  sessionDb: Database,
+  localSamsDb: Database,
+  embeddingProvider: EmbeddingProvider | null,
+  params: SessionSearchParams,
+  federationDb: Database | null,
+): Promise<SessionSearchResult[]> {
+  // Search local project with full hybrid
+  const localResults = await sessionSearch(sessionDb, localSamsDb, embeddingProvider, params);
+
+  if (!federationDb) return localResults;
+
+  // Get current project UUID to exclude from fan-out
+  let currentUuid: string | undefined;
+  try {
+    currentUuid = localSamsDb.query<{ value: string }, [string]>(
+      'SELECT value FROM project_meta WHERE key = ?'
+    ).get('project_uuid')?.value;
+  } catch { /* ignore */ }
+
+  // Get all active federated projects (include name for result annotation)
+  const projects = federationDb.prepare(
+    'SELECT id, name, path, db_relative FROM projects WHERE active = 1'
+  ).all() as Array<{ id: string; name: string; path: string; db_relative: string }>;
+
+  // Get local project name for annotation
+  let localProjectName = '';
+  try {
+    localProjectName = localSamsDb.query<{ value: string }, [string]>(
+      'SELECT value FROM project_meta WHERE key = ?'
+    ).get('project_name')?.value ?? '';
+  } catch { /* ignore */ }
+
+  const allResults = [...localResults.map(r => ({ ...r, project_name: localProjectName }))];
+
+  for (const project of projects) {
+    if (project.id === currentUuid) continue;
+
+    const dbPath = join(project.path, project.db_relative);
+    if (!existsSync(dbPath)) continue;
+
+    try {
+      const remoteDb = new Database(dbPath, { readonly: true });
+      try {
+        remoteDb.exec('PRAGMA busy_timeout = 2000');
+        // FTS5-only for remote projects (no semantic)
+        const remoteResults = await sessionSearch(sessionDb, remoteDb, null, params);
+        // Apply cross-project score multiplier (0.75) + annotate with project name
+        allResults.push(...remoteResults.map(r => ({ ...r, score: r.score * 0.75, project_name: project.name })));
+      } finally {
+        remoteDb.close();
+      }
+    } catch {
+      // Skip projects with DB errors — graceful degradation
+    }
+  }
+
+  // Re-sort by score descending, then by recency
+  allResults.sort((a, b) => b.score - a.score);
+
+  // Trim to limit
+  return allResults.slice(0, params.limit ?? 20);
+}
+
 // ─── session_info ──────────────────────────────────────────────
 
 /**
  * Get session metadata and statistics (§5.8 session_info).
  * Queries OpenCode's session + message + todo tables.
+ * CP-037: Enriched with project metadata from federation DB.
  *
  * @param sessionDb - Read-only OpenCode session database connection
  * @param params - Session ID to look up
+ * @param federationDb - Federation database for project metadata resolution
  * @returns Session metadata or null if not found
  */
 export function sessionInfo(
   sessionDb: Database,
   params: SessionInfoParams,
+  federationDb?: Database | null,
 ): SessionInfoResult | null {
   try {
-    // Get session record
-    const session = sessionDb.query<{ id: string; title: string | null }, [string]>(
-      `SELECT id, title FROM session WHERE id = ?`
+    // Get session record — include parent_id and project_id (CP-037 C-14b)
+    const session = sessionDb.query<{
+      id: string;
+      title: string | null;
+      parent_id: string | null;
+      project_id: string;
+    }, [string]>(
+      `SELECT id, title, parent_id, project_id FROM session WHERE id = ?`
     ).get(params.session_id);
 
     if (!session) return null;
+
+    // CP-037: Resolve project metadata from federation DB
+    let projectName = '';
+    let projectPath = '';
+    let samsProjectUuid = '';
+    const opencodeProjectId = session.project_id;
+
+    if (federationDb) {
+      // Get the worktree from OpenCode's project table
+      const projectRow = sessionDb.query<{ worktree: string }, [string]>(
+        'SELECT worktree FROM project WHERE id = ?'
+      ).get(session.project_id);
+
+      if (projectRow) {
+        projectPath = projectRow.worktree;
+        // Look up in federation DB by path (normalize separators for cross-platform)
+        const normalizedWorktree = projectRow.worktree.replace(/\\/g, '/');
+        const fedRow = federationDb.query<{ id: string; name: string }, [string, string]>(
+          "SELECT id, name FROM projects WHERE (path = ? OR REPLACE(path, '\\', '/') = ?) AND active = 1"
+        ).get(projectRow.worktree, normalizedWorktree);
+        if (fedRow) {
+          projectName = fedRow.name;
+          samsProjectUuid = fedRow.id;
+        }
+      }
+    }
 
     // Get message count and date range
     const stats = sessionDb.query<{
@@ -710,6 +1051,12 @@ export function sessionInfo(
       date_range: { first: firstDate, last: lastDate },
       agents_used: agentRows.map(a => a.agent),
       has_todos: todoRow?.has_todos === 1,
+      project_name: projectName,
+      project_path: projectPath,
+      sams_project_uuid: samsProjectUuid,
+      opencode_project_id: opencodeProjectId,
+      origin: session.parent_id ? 'delegated' : 'direct',
+      parent_id: session.parent_id ?? undefined,
     };
   } catch (err) {
     samsDebug.warn('session-access', 'session_info failed', {

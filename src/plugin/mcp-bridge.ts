@@ -30,6 +30,21 @@ import { rateRetrieval } from '../read/feedback.js';
 import { logMode3Retrievals } from './tools.js';
 import { getContext } from '../injection/pipeline.js';
 import { executeFileSearchAsync } from '../files/search.js';
+import {
+  resolveProjectFilter,
+  buildProjectNameMap,
+  sessionList,
+  sessionRead,
+  sessionSearch,
+  sessionSearchWithProject,
+  sessionInfo,
+} from '../session/session-access.js';
+import type {
+  SessionListParams,
+  SessionReadParams,
+  SessionSearchParams,
+  SessionInfoParams,
+} from '../types.js';
 
 // ─── Types ───────────────────────────────────────────────────
 
@@ -51,12 +66,16 @@ export interface MCPBridgeDeps {
   projectId?: string;
   /** Whether sqlite-vec extension is available (gates vec0 search) */
   vecAvailable?: boolean;
+  /** Read-only OpenCode session database (CP-037 C-11) */
+  sessionDb?: Database | null;
+  /** Filesystem path of the current project (CP-037 C-11) */
+  projectPath?: string;
 }
 
 // ─── Tool Registration ──────────────────────────────────────
 
 /**
- * Create all 9 SAMS tool definitions for MCP registration (CP-012: sams_query and sams_delta removed).
+ * Create SAMS tool definitions for MCP registration (9 state + 4 session tools).
  * Each tool validates input, calls the underlying module function, and formats output.
  */
 export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
@@ -336,6 +355,137 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         ).get('project_id');
         const pid = projectRow?.value ?? projectId ?? 'local';
         return await executeFileSearchAsync(db, params as any, embeddingProvider, pid, federationDb);
+      },
+    },
+
+    // ─── Session Tools (CP-037 C-11) ────────────────────────────
+
+    {
+      name: 'session_list',
+      description: 'List OpenCode sessions with metadata (message count, date range, agents used)',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          limit: { type: 'number', description: 'Maximum sessions to return.' },
+          from_date: { type: 'string', description: 'Filter sessions from this date (ISO 8601).' },
+          to_date: { type: 'string', description: 'Filter sessions until this date (ISO 8601).' },
+          project: { type: 'string', description: "Project filter: name, path, UUID, or 'all'. Defaults to current project." },
+          origin: { type: 'string', enum: ['all', 'direct', 'delegated'], description: "Filter by session origin: 'direct', 'delegated', or 'all' (default)." },
+        },
+        required: [],
+      },
+      handler: async (params) => {
+        const sessionDb = deps.sessionDb;
+        const projectPathVal = deps.projectPath;
+        if (!sessionDb || !projectPathVal) {
+          return { error: 'Session database not available via MCP bridge' };
+        }
+        const listParams = params as unknown as SessionListParams;
+        const nameRow = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get('project_name');
+        const uuidRow = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get('project_uuid');
+        const projectName = nameRow?.value ?? projectId ?? 'local';
+        const projectUuid = uuidRow?.value ?? projectId ?? 'local';
+
+        const resolved = resolveProjectFilter(
+          listParams.project,
+          { projectPath: projectPathVal, projectName, samsProjectUuid: projectUuid },
+          federationDb ?? null,
+          sessionDb,
+        );
+
+        if ('error' in resolved) {
+          return { error: resolved.error };
+        }
+
+        if (resolved.scope === 'all') {
+          const projectNameMap = buildProjectNameMap(federationDb ?? null, sessionDb);
+          return sessionList(sessionDb, listParams, null, { projectNameMap });
+        }
+
+        if (resolved.opencodeProjectId === null) {
+          return { error: `Could not resolve project '${resolved.projectName}' in OpenCode database.` };
+        }
+
+        return sessionList(sessionDb, listParams, resolved.opencodeProjectId, { projectName: resolved.projectName });
+      },
+    },
+    {
+      name: 'session_read',
+      description: 'Read messages and history from an OpenCode session',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          session_id: { type: 'string', description: 'Session ID to read.' },
+          limit: { type: 'number', description: 'Maximum messages to return.' },
+          offset: { type: 'number', description: 'Message offset (0-based).' },
+          exclude_tool_content: { type: 'boolean', description: 'Skip tool I/O, show text only.' },
+        },
+        required: ['session_id'],
+      },
+      handler: async (params) => {
+        const sessionDb = deps.sessionDb;
+        if (!sessionDb) {
+          return { error: 'Session database not available via MCP bridge' };
+        }
+        return sessionRead(sessionDb, params as unknown as SessionReadParams);
+      },
+    },
+    {
+      name: 'session_search',
+      description: 'Search for content within OpenCode session messages (hybrid FTS5 + semantic)',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Search query string.' },
+          session_id: { type: 'string', description: 'Search within specific session only.' },
+          limit: { type: 'number', description: 'Maximum results (default: 20).' },
+          context_window: { type: 'number', description: 'Messages before/after each match.' },
+          project: { type: 'string', description: "Project filter: name, path, UUID, or 'all'. Routes to that project's session indexes." },
+        },
+        required: ['query'],
+      },
+      handler: async (params) => {
+        const sessionDb = deps.sessionDb;
+        const projectPathVal = deps.projectPath;
+        if (!sessionDb || !projectPathVal) {
+          return { error: 'Session database not available via MCP bridge' };
+        }
+        const searchParams = params as unknown as SessionSearchParams;
+        const nameRow = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get('project_name');
+        const uuidRow = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get('project_uuid');
+        const projectName = nameRow?.value ?? projectId ?? 'local';
+        const projectUuid = uuidRow?.value ?? projectId ?? 'local';
+
+        const resolved = resolveProjectFilter(
+          searchParams.project,
+          { projectPath: projectPathVal, projectName, samsProjectUuid: projectUuid },
+          federationDb ?? null,
+          sessionDb,
+        );
+
+        if ('error' in resolved) {
+          return { error: resolved.error };
+        }
+
+        return await sessionSearchWithProject(sessionDb, db, embeddingProvider, searchParams, resolved, federationDb ?? null);
+      },
+    },
+    {
+      name: 'session_info',
+      description: 'Get metadata and statistics about an OpenCode session',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          session_id: { type: 'string', description: 'Session ID to inspect.' },
+        },
+        required: ['session_id'],
+      },
+      handler: async (params) => {
+        const sessionDb = deps.sessionDb;
+        if (!sessionDb) {
+          return { error: 'Session database not available via MCP bridge' };
+        }
+        return sessionInfo(sessionDb, params as unknown as SessionInfoParams, federationDb);
       },
     },
   ];

@@ -244,7 +244,7 @@ Read mode allows `SELECT`, `WITH`, `PRAGMA` on ALL tables in the target database
 
 | Table | Allowed Operations |
 |-------|-------------------|
-| `session_agents` | INSERT |
+| `session_agents` | INSERT, UPDATE, DELETE |
 | `delegation_events` | UPDATE on enrichment columns only: `quality_score`, `quality_label`, `context_package_type`, `output_mode` |
 | `validation_findings_api` | INSERT (view with INSTEAD OF trigger) |
 | `project_meta` | UPDATE `value` column only (e.g., setting `current_phase`) |
@@ -398,6 +398,37 @@ WHERE session_id = ?1 AND agent_id = ?2
 -- params: [session_id, agent_id, task_type]
 ```
 Skip INSERT if row returned. Execute the INSERT via `mode: 'write'`, `write_tables: ['session_agents']`.
+
+### 10. Update session_agents assessment (CP-037)
+
+```sql
+-- Fix quality_rating or notes for an existing row
+-- target: 'project', mode: 'write', write_tables: ['session_agents']
+UPDATE session_agents
+SET quality_rating = ?1, notes = ?2
+WHERE id = ?3;
+```
+
+### 11. Delete incorrect session_agents row (CP-037)
+
+```sql
+-- Remove duplicate or FK-broken rows
+-- target: 'project', mode: 'write', write_tables: ['session_agents']
+DELETE FROM session_agents WHERE id = ?1;
+```
+
+**Recommended pattern** — find then modify:
+```sql
+-- Select to find the row first (mode: 'read')
+SELECT id, session_id, agent_id, task_type, quality_rating, notes
+FROM session_agents WHERE session_id = ?1 AND agent_id = ?2;
+
+-- Delete by id (mode: 'write', write_tables: ['session_agents'])
+DELETE FROM session_agents WHERE id = ?1;
+
+-- Update by id (mode: 'write', write_tables: ['session_agents'])
+UPDATE session_agents SET quality_rating = ?1, notes = ?2 WHERE id = ?3;
+```
 
 ---
 

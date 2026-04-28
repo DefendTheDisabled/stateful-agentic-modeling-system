@@ -827,6 +827,10 @@ export interface SessionListParams {
   limit?: number;
   from_date?: string;
   to_date?: string;
+  /** Project filter: name, path, UUID, or 'all'. Defaults to current project. (CP-037) */
+  project?: string;
+  /** Filter by session origin. 'all' (or omit) = no filter. (CP-037) */
+  origin?: 'all' | 'direct' | 'delegated';
 }
 
 /** Single result from session_list */
@@ -837,6 +841,12 @@ export interface SessionListResult {
   first_date: string;
   last_date: string;
   agents: string[];
+  /** SAMS project name for this session (CP-037) */
+  project_name: string;
+  /** Session origin: direct (top-level) or delegated (via Task tool) (CP-037) */
+  origin: 'direct' | 'delegated';
+  /** Parent session ID when delegated (CP-037) */
+  parent_id?: string;
 }
 
 /** Input for session_read tool */
@@ -863,6 +873,8 @@ export interface SessionSearchParams {
   session_id?: string;
   limit?: number;
   context_window?: number;
+  /** Project filter: name, path, UUID, or 'all'. Defaults to current project. (CP-037) */
+  project?: string;
 }
 
 /** Single result from session_search */
@@ -873,6 +885,8 @@ export interface SessionSearchResult {
   content_excerpt: string;
   score: number;
   match_type: 'keyword' | 'semantic' | 'both';
+  /** Project name for cross-project disambiguation (CP-037) */
+  project_name?: string;
 }
 
 /** Input for session_info tool */
@@ -888,7 +902,25 @@ export interface SessionInfoResult {
   date_range: { first: string; last: string };
   agents_used: string[];
   has_todos: boolean;
+  /** SAMS project name (CP-037) */
+  project_name: string;
+  /** Filesystem path of the project (CP-037) */
+  project_path: string;
+  /** SAMS-owned project UUID (CP-037) */
+  sams_project_uuid: string;
+  /** OpenCode internal project ID (CP-037) */
+  opencode_project_id: string;
+  /** Session origin: direct (top-level) or delegated (via Task tool) (CP-037) */
+  origin: 'direct' | 'delegated';
+  /** Parent session ID when delegated (CP-037) */
+  parent_id?: string;
 }
+
+/** Result of resolving a project filter parameter for session tools (CP-037 C-15) */
+export type ResolvedProject =
+  | { scope: 'current' | 'single'; projectPath: string; samsDbPath: string; samsProjectUuid: string; opencodeProjectId: string | null; projectName: string }
+  | { scope: 'all' }
+  | { error: string };
 
 /** Row shape from session_message_embeddings table */
 export interface SessionEmbeddingRow {

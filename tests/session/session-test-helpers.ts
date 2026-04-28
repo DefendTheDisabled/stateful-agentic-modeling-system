@@ -83,7 +83,12 @@ export const SESSION_IDS = {
   S1: 'ses_test_001',
   S2: 'ses_test_002',
   S3: 'ses_test_003',
+  /** Delegated session (parent_id = S1) — CP-037 */
+  S4: 'ses_test_004',
 } as const;
+
+/** Timestamp for delegated session S4 */
+export const JAN_18_11AM = new Date('2026-01-18T11:00:00Z').getTime();
 
 // ─── Functions ─────────────────────────────────────────────────
 
@@ -138,6 +143,8 @@ export function seedOpenCodeData(db: Database): void {
   insertSession.run(SESSION_IDS.S1, PROJECT_IDS.MAIN, null, 'Auth System Exploration', JAN_15_10AM, JAN_15_10AM + 15 * MIN);
   insertSession.run(SESSION_IDS.S2, PROJECT_IDS.MAIN, null, 'Fix auth bug', JAN_16_14PM, JAN_16_14PM + 10 * MIN);
   insertSession.run(SESSION_IDS.S3, PROJECT_IDS.MAIN, null, 'Session tools redesign', JAN_17_09AM, JAN_17_09AM + 20 * MIN);
+  // CP-037: Delegated session (parent_id = S1)
+  insertSession.run(SESSION_IDS.S4, PROJECT_IDS.MAIN, SESSION_IDS.S1, 'Delegated auth analysis', JAN_18_11AM, JAN_18_11AM + 5 * MIN);
 
   // ─── Messages ──────────────────────────────────────────────
   const insertMsg = db.prepare(
@@ -175,6 +182,12 @@ export function seedOpenCodeData(db: Database): void {
     JSON.stringify({ role: 'assistant', agent: 'oracle', modelID: 'claude-opus-4-20250514' }));
   insertMsg.run('msg_012', SESSION_IDS.S3, JAN_17_09AM + 20 * MIN, JAN_17_09AM + 20 * MIN,
     JSON.stringify({ role: 'assistant', agent: 'build', modelID: 'claude-sonnet-4-20250514' }));
+
+  // Session 4 (delegated): 2 messages
+  insertMsg.run('msg_013', SESSION_IDS.S4, JAN_18_11AM, JAN_18_11AM,
+    JSON.stringify({ role: 'user' }));
+  insertMsg.run('msg_014', SESSION_IDS.S4, JAN_18_11AM + 5 * MIN, JAN_18_11AM + 5 * MIN,
+    JSON.stringify({ role: 'assistant', agent: 'oracle', modelID: 'claude-opus-4-20250514' }));
 
   // ─── Parts ─────────────────────────────────────────────────
   const insertPart = db.prepare(
@@ -229,6 +242,12 @@ export function seedOpenCodeData(db: Database): void {
     JSON.stringify({ type: 'text', text: 'Here is the updated design with hybrid search.' }));
   insertPart.run('part_012b', 'msg_012', SESSION_IDS.S3, JAN_17_09AM + 20 * MIN, JAN_17_09AM + 20 * MIN,
     JSON.stringify({ type: 'text', text: 'The search uses RRF fusion of FTS5 and vec0 results for optimal ranking.' }));
+
+  // Session 4 parts (delegated session)
+  insertPart.run('part_013', 'msg_013', SESSION_IDS.S4, JAN_18_11AM, JAN_18_11AM,
+    JSON.stringify({ type: 'text', text: 'Analyze the JWT implementation for security issues.' }));
+  insertPart.run('part_014', 'msg_014', SESSION_IDS.S4, JAN_18_11AM + 5 * MIN, JAN_18_11AM + 5 * MIN,
+    JSON.stringify({ type: 'text', text: 'The JWT implementation has a timing vulnerability in token comparison.' }));
 
   // ─── Todos (only for session 3) ────────────────────────────
   const insertTodo = db.prepare(

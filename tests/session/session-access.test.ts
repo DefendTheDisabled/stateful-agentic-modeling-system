@@ -50,15 +50,16 @@ afterAll(() => {
 describe('session_list', () => {
   test('lists all sessions with metadata', () => {
     const results = sessionList(sessionDb, {});
-    expect(results.length).toBe(3);
+    expect(results.length).toBe(4); // 3 direct + 1 delegated (CP-037)
   });
 
   test('sessions ordered by last message date descending (newest first)', () => {
     const results = sessionList(sessionDb, {});
-    // S3 (Jan 17) → S2 (Jan 16) → S1 (Jan 15)
-    expect(results[0].session_id).toBe(SESSION_IDS.S3);
-    expect(results[1].session_id).toBe(SESSION_IDS.S2);
-    expect(results[2].session_id).toBe(SESSION_IDS.S1);
+    // S4 (Jan 18) → S3 (Jan 17) → S2 (Jan 16) → S1 (Jan 15)
+    expect(results[0].session_id).toBe(SESSION_IDS.S4);
+    expect(results[1].session_id).toBe(SESSION_IDS.S3);
+    expect(results[2].session_id).toBe(SESSION_IDS.S2);
+    expect(results[3].session_id).toBe(SESSION_IDS.S1);
   });
 
   test('returns correct message counts (includes all roles)', () => {
@@ -93,12 +94,13 @@ describe('session_list', () => {
   });
 
   test('from_date filters sessions by first message date', () => {
-    // from_date = Jan 16 → excludes S1 (first msg Jan 15)
+    // from_date = Jan 16 → excludes S1 (first msg Jan 15), includes S2, S3, S4
     const results = sessionList(sessionDb, { from_date: '2026-01-16' });
-    expect(results.length).toBe(2);
+    expect(results.length).toBe(3);
     const ids = results.map(r => r.session_id);
     expect(ids).toContain(SESSION_IDS.S2);
     expect(ids).toContain(SESSION_IDS.S3);
+    expect(ids).toContain(SESSION_IDS.S4);
     expect(ids).not.toContain(SESSION_IDS.S1);
   });
 
@@ -124,15 +126,15 @@ describe('session_list', () => {
   test('limit parameter restricts result count', () => {
     const results = sessionList(sessionDb, { limit: 2 });
     expect(results.length).toBe(2);
-    // Should return the 2 most recent (S3, S2)
-    expect(results[0].session_id).toBe(SESSION_IDS.S3);
-    expect(results[1].session_id).toBe(SESSION_IDS.S2);
+    // Should return the 2 most recent (S4, S3)
+    expect(results[0].session_id).toBe(SESSION_IDS.S4);
+    expect(results[1].session_id).toBe(SESSION_IDS.S3);
   });
 
   test('limit=1 returns only the most recent session', () => {
     const results = sessionList(sessionDb, { limit: 1 });
     expect(results.length).toBe(1);
-    expect(results[0].session_id).toBe(SESSION_IDS.S3);
+    expect(results[0].session_id).toBe(SESSION_IDS.S4);
   });
 
   test('empty result when no sessions match date filter', () => {
@@ -149,17 +151,17 @@ describe('session_list', () => {
   });
 
   test('default limit is 50', () => {
-    // With only 3 sessions, all should be returned
+    // With only 4 sessions, all should be returned
     const results = sessionList(sessionDb, {});
-    expect(results.length).toBe(3);
+    expect(results.length).toBe(4);
   });
 
   // ─── Project Scoping ─────────────────────────────────────────
 
   test('project scoping filters to sessions for the specified project', () => {
     const results = sessionList(sessionDb, {}, PROJECT_IDS.MAIN);
-    // All 3 test sessions belong to proj_test
-    expect(results.length).toBe(3);
+    // All 4 test sessions belong to proj_test (3 direct + 1 delegated)
+    expect(results.length).toBe(4);
   });
 
   test('project scoping with non-matching project returns empty', () => {
@@ -177,20 +179,21 @@ describe('session_list', () => {
 
   test('null projectId returns all sessions (no scoping)', () => {
     const results = sessionList(sessionDb, {}, null);
-    expect(results.length).toBe(3);
+    expect(results.length).toBe(4);
   });
 
   test('undefined projectId returns all sessions (no scoping)', () => {
     const results = sessionList(sessionDb, {});
-    expect(results.length).toBe(3);
+    expect(results.length).toBe(4);
   });
 
   test('project scoping combines with date filtering', () => {
     const results = sessionList(sessionDb, { from_date: '2026-01-16' }, PROJECT_IDS.MAIN);
-    expect(results.length).toBe(2);
+    expect(results.length).toBe(3); // S2, S3, S4 (excludes S1 before Jan 16)
     const ids = results.map(r => r.session_id);
     expect(ids).toContain(SESSION_IDS.S2);
     expect(ids).toContain(SESSION_IDS.S3);
+    expect(ids).toContain(SESSION_IDS.S4);
   });
 });
 

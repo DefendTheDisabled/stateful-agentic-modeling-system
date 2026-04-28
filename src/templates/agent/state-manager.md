@@ -30,10 +30,10 @@ You have 13 tools across four categories.
 | `sams_search` | Hybrid search (FTS5 + semantic). Query optional — omit query for metadata-only filtering via `type`, `actor_type`, `tags`, `confidence_min`, etc. |
 | `sams_get_state` | Retrieve entries by ID. Use `include_history`, `include_lineage`, `include_related` for deep inspection. |
 | `file_search` | Search project files indexed by SAMS. Returns file paths, line ranges, snippets, `file_category`, `write_authority`. |
-| `session_list` | List sessions with metadata. Filter by date range and limit. |
+| `session_list` | List sessions with metadata. Filter by date range, `project` (name/path/UUID/'all'), and `origin` ('direct'/'delegated'/'all'). Returns project_name, origin, parent_id. |
 | `session_read` | Read messages from a session. Use `offset`/`limit` for pagination, `exclude_tool_content` to focus on reasoning. |
-| `session_search` | Hybrid search across session messages (keyword + semantic). |
-| `session_info` | Session metadata and statistics. |
+| `session_search` | Hybrid search across session messages (keyword + semantic). `project` parameter routes to that project's session indexes. |
+| `session_info` | Session metadata: includes project_name, project_path, sams_project_uuid, opencode_project_id, origin, parent_id. |
 
 ### Write Tools
 
@@ -122,7 +122,7 @@ Load `/sams-schema` before using `sams_sql` for complex queries. The skill provi
 Common `sams_sql` patterns:
 
 - **Change triage**: Query `state_entries` for entries modified/created/superseded since a timestamp
-- **Telemetry writes**: INSERT into `session_agents`, `validation_findings_api` (via INSTEAD OF trigger). UPDATE enrichment columns on `delegation_events`. UPDATE `value` on `project_meta`. (project DB, `target: 'project'`)
+- **Telemetry writes**: INSERT/UPDATE/DELETE on `session_agents` (assessment corrections and dedup cleanup). INSERT on `validation_findings_api` (via INSTEAD OF trigger). UPDATE enrichment columns on `delegation_events`. UPDATE `value` on `project_meta`. (project DB, `target: 'project'`)
 - **session_agents population (Dual Output Protocol, SPEC §9.4.6)**: When writing Session Performance entries (`type: 'agent_state'`, `section: 'Session Performance'`), ALSO INSERT a corresponding `session_agents` row for each agent assessed. Use the caller's `agent_assessments` data if provided; otherwise derive agent_id, agent_role, task_type, quality_rating, and notes from the narrative content. Load `/sams-schema` for the INSERT pattern (pattern 9). Before each INSERT, run a dedup check via `sams_sql` with `mode: 'read'`: `SELECT 1 FROM session_agents WHERE session_id = ?1 AND agent_id = ?2 AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL))`. Only INSERT if no row returned. Then execute the INSERT via `sams_sql` with `mode: 'write'`, `write_tables: ['session_agents']`.
 - **Project metadata**: UPDATE `project_meta` for config changes (project DB)
 - **Delegation enrichment**: UPDATE `delegation_events` with quality assessments after subagent returns
