@@ -241,3 +241,17 @@ Task state-manager with:
 For cross-project writes, add `target_project: "<project_id>"` to the entry.
 
 **Entry size**: 100–500 tokens per entry. Lead with the key assertion. Split entries exceeding ~2000 tokens at logical boundaries.
+
+---
+
+## Dual-Write: State-Updater (Markdown Path)
+
+During SAMS preliminary deployment, **also** task state-updater with the same information for project-state.md maintenance. This is the second half of the dual-write protocol.
+
+**⚠ Use `subagent_type: "state-updater"` — NOT `"assistant-sonnet"`.** They are different agents. State-updater has state-file protocols and commits automatically.
+
+```text
+Task(subagent_type="state-updater", prompt="Update project-state.md with: ...")
+```
+
+State-updater receives a summary of the same entries you gave state-manager, translated into project-state.md section updates (Active Context, Project History, etc.). It reads the file, applies edits, and commits.
