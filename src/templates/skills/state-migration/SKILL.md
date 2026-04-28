@@ -277,7 +277,7 @@ For projects without existing state files — or as a supplement to file-based m
 
 2. **Session identification**: Use `session_list` to find sessions for this project. Filter by date range if the user specifies. Note session count and date range for the user.
 
-3. **Session reading**: Process sessions in reverse chronological order (most recent first — freshest context is most valuable). Use `session_read` with `exclude_tool_content: true` to focus on reasoning. For large sessions, use `offset`/`limit` to paginate.
+3. **Session reading**: Process sessions in reverse chronological order (most recent first — freshest context is most valuable). Use `session_read` with `exclude_textless_messages: true` to focus on reasoning (tool payloads are never included). For large sessions, use `offset`/`limit` to paginate.
 
 4. **Cognitive distillation**: Apply reasoning to identify state-worthy insights from each session:
    - Decisions made and their rationale

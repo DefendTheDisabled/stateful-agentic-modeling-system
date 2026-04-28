@@ -394,7 +394,7 @@ describe('Multi-chunk message grouping', () => {
 
     // Even though chunks 101, 102, 103 all match, they should be grouped as one result
     // because they all share (ses_mc, 0)
-    const keys = results.map(r => `${r.session_id}:${r.message_id}`);
+    const keys = results.map(r => `${r.session_id}:${r.message_index}`);
     const uniqueKeys = new Set(keys);
     expect(uniqueKeys.size).toBe(keys.length); // No duplicates
   });

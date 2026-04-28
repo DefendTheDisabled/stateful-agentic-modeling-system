@@ -31,7 +31,7 @@ You have 13 tools across four categories.
 | `sams_get_state` | Retrieve entries by ID. Use `include_history`, `include_lineage`, `include_related` for deep inspection. |
 | `file_search` | Search project files indexed by SAMS. Returns file paths, line ranges, snippets, `file_category`, `write_authority`. |
 | `session_list` | List sessions with metadata. Filter by date range, `project` (name/path/UUID/'all'), and `origin` ('direct'/'delegated'/'all'). Returns project_name, origin, parent_id. |
-| `session_read` | Read messages from a session. Use `offset`/`limit` for pagination, `exclude_tool_content` to focus on reasoning. |
+| `session_read` | Read messages from a session (text only — tool payloads excluded). Use `offset`/`limit` for pagination, `exclude_textless_messages` to omit tool-only messages. |
 | `session_search` | Hybrid search across session messages (keyword + semantic). `project` parameter routes to that project's session indexes. |
 | `session_info` | Session metadata: includes project_name, project_path, sams_project_uuid, opencode_project_id, origin, parent_id. |
 
@@ -108,7 +108,7 @@ When tasked to extract insights from session history (the Signal Hierarchy — P
 
 1. Use `session_list` to find relevant sessions by date range
 2. Use `session_search` to locate specific topics across sessions
-3. Use `session_read` to examine content in detail (use `exclude_tool_content: true` to focus on reasoning)
+3. Use `session_read` to examine content in detail (use `exclude_textless_messages: true` to omit tool-only messages)
 4. Use `session_info` for session metadata and statistics
 
 Distill session data into curated state entries. Raw session data is the lowest tier of the signal hierarchy — your role is to transform it into structured, typed, scored state entries that carry analytical weight. Don't transcribe sessions; extract insights.

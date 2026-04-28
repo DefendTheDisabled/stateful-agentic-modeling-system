@@ -205,7 +205,7 @@ export function seedOpenCodeData(db: Database): void {
     JSON.stringify({ type: 'text', text: 'Here is how to implement JWT authentication. First, install the jsonwebtoken package. Then create a middleware function that verifies the token on each request.' }));
   insertPart.run('part_003', 'msg_003', SESSION_IDS.S1, JAN_15_10AM + 10 * MIN, JAN_15_10AM + 10 * MIN,
     JSON.stringify({ type: 'text', text: 'Can you add refresh token support?' }));
-  // msg_004: tool-only (no text part) — tests exclude_tool_content
+  // msg_004: tool-only (no text part) — tests exclude_textless_messages
   insertPart.run('part_004', 'msg_004', SESSION_IDS.S1, JAN_15_10AM + 15 * MIN, JAN_15_10AM + 15 * MIN,
     JSON.stringify({
       type: 'tool', tool: 'bash',

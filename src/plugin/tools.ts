@@ -707,7 +707,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       session_id: z.string().describe('Session ID to read'),
       limit: z.number().optional().describe('Maximum messages to return'),
       offset: z.number().optional().describe('Message offset (0-based)'),
-      exclude_tool_content: z.boolean().optional().describe('Skip tool I/O, show text only'),
+      exclude_textless_messages: z.boolean().optional().describe('When true, omit messages with no text parts. session_read always returns text only — tool payloads are never included.'),
     },
     execute: async (args) => {
       try {

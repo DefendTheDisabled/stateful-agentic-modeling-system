@@ -276,10 +276,10 @@ describe('session_read', () => {
     expect(toolMsg.agent).toBe('oracle');
   });
 
-  test('exclude_tool_content=true skips messages with no text parts', () => {
+  test('exclude_textless_messages=true skips messages with no text parts', () => {
     const messages = sessionRead(sessionDb, {
       session_id: SESSION_IDS.S1,
-      exclude_tool_content: true,
+      exclude_textless_messages: true,
     });
     // msg_004 (tool-only, no text parts) should be skipped → 3 messages
     expect(messages.length).toBe(3);

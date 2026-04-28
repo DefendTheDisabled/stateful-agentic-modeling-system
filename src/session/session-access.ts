@@ -447,7 +447,7 @@ export function sessionList(
  * Read messages from a session (§5.8 session_read).
  * Queries OpenCode's message + part tables.
  * Extracts role from message.data, text from part.data (type='text').
- * Supports pagination (offset/limit) and exclude_tool_content.
+ * Supports pagination (offset/limit) and exclude_textless_messages.
  *
  * @param sessionDb - Read-only OpenCode session database connection
  * @param params - Session ID, pagination, and filter parameters
@@ -518,8 +518,6 @@ export function sessionRead(
         try {
           const partData = JSON.parse(part.data);
           if (partData.type === 'text' && partData.text) {
-            // When exclude_tool_content is true, skip tool-related text
-            // (tool content is in separate part types, but we check just in case)
             textParts.push(partData.text);
           }
         } catch {
@@ -527,7 +525,8 @@ export function sessionRead(
         }
       }
 
-      if (textParts.length === 0 && params.exclude_tool_content) continue;
+      // Skip messages with no text parts when exclude_textless_messages is set
+      if (textParts.length === 0 && params.exclude_textless_messages) continue;
 
       const content = textParts.join('\n');
       const timestamp = new Date(msg.time_created).toISOString();
@@ -801,7 +800,7 @@ export async function sessionSearch(
     for (const c of candidates.slice(0, limit)) {
       results.push({
         session_id: c.session_id,
-        message_id: String(c.message_index),
+        message_index: c.message_index,
         role: c.role,
         content_excerpt: c.content_preview,
         score: c.rrf_score,

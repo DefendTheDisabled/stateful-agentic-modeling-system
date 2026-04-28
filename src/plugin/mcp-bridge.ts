@@ -418,7 +418,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           session_id: { type: 'string', description: 'Session ID to read.' },
           limit: { type: 'number', description: 'Maximum messages to return.' },
           offset: { type: 'number', description: 'Message offset (0-based).' },
-          exclude_tool_content: { type: 'boolean', description: 'Skip tool I/O, show text only.' },
+          exclude_textless_messages: { type: 'boolean', description: 'When true, omit messages with no text parts. session_read always returns text only — tool payloads are never included.' },
         },
         required: ['session_id'],
       },

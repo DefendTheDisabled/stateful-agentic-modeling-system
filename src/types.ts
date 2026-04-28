@@ -854,7 +854,10 @@ export interface SessionReadParams {
   session_id: string;
   limit?: number;
   offset?: number;
-  exclude_tool_content?: boolean;
+  /** When true, omit messages that have no text parts (e.g., tool-only messages).
+   *  session_read always returns only text content — tool-call/tool-result payloads
+   *  are never included. Mixed text+tool messages include only their text parts. */
+  exclude_textless_messages?: boolean;
 }
 
 /** Single message from session_read */
@@ -880,7 +883,10 @@ export interface SessionSearchParams {
 /** Single result from session_search */
 export interface SessionSearchResult {
   session_id: string;
-  message_id?: string;
+  /** 0-based chronological position of the message within the session.
+   *  Maps to session_read offset for surrounding context retrieval.
+   *  NOT an OpenCode message UUID. */
+  message_index: number;
   role: string;
   content_excerpt: string;
   score: number;
