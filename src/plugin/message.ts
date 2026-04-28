@@ -101,6 +101,8 @@ export interface MessageHandlerDeps {
   activationMode?: ActivationMode;
   /** Read-type tool whitelist for stimulus extraction (CP-016) */
   readToolWhitelist?: Set<string>;
+  /** OpenCode project ID for session scoping (CP-040) */
+  opencodeProjectId?: string | null;
   /** Master switch for SAMS hooks (§2.4 hook_enabled config key) */
   hookEnabled?: boolean;
   /** CP-027: Backup configuration */
@@ -256,6 +258,7 @@ export class MessageHandler {
               sessionDb: this.deps.sessionDb,
               vecAvailable: this.deps.vecAvailable,
               federationDb: this.deps.federationDb,
+              opencodeProjectId: this.deps.opencodeProjectId,  // CP-040
             },
           );
         } catch (err) {

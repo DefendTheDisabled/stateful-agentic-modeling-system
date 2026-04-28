@@ -57,6 +57,8 @@ export interface MaintenanceOptions {
   vecAvailable?: boolean;
   /** Federation database for orphaned project cleanup (CP-028.06) */
   federationDb?: Database | null;
+  /** OpenCode project ID for session scoping (CP-040) */
+  opencodeProjectId?: string | null;
 }
 
 // ─── Row types ────────────────────────────────────────────────
@@ -284,14 +286,21 @@ export async function runProgrammaticMaintenance(
         if (stateQueueEmpty) {
           const embeddingProvider = options?.embeddingProvider ?? null;
           const vecAvailable = options?.vecAvailable ?? false;
-          const result = await processSessionBatch({
-            sessionDb,
-            samsDb: db,
-            embeddingProvider,
-            batchSize: 10,
-            vecAvailable,
-          });
-          tasksRun.push(`session_indexing_backfill:${result.processed}p/${result.ftsIndexed}f/${result.embedded}e`);
+          // CP-040: Fail-closed — skip session indexing without project ID
+          const opcProjectId = options?.opencodeProjectId;
+          if (!opcProjectId) {
+            tasksRun.push('session_indexing_backfill:skipped_no_project_id');
+          } else {
+            const result = await processSessionBatch({
+              sessionDb,
+              samsDb: db,
+              embeddingProvider,
+              batchSize: 10,
+              vecAvailable,
+              projectId: opcProjectId,
+            });
+            tasksRun.push(`session_indexing_backfill:${result.processed}p/${result.ftsIndexed}f/${result.embedded}e`);
+          }
         } else {
           tasksRun.push('session_indexing_backfill:deferred_state_queue');
         }
@@ -314,7 +323,7 @@ export async function runProgrammaticMaintenance(
     if (sessionDb && db) {
       try {
         const vecAvailable = options?.vecAvailable ?? false;
-        const orphanResult = cleanupOrphanedEmbeddings(sessionDb, db, vecAvailable);
+        const orphanResult = cleanupOrphanedEmbeddings(sessionDb, db, vecAvailable, options?.opencodeProjectId);
         tasksRun.push(`session_orphan_cleanup:${orphanResult.deletedRows}d/${orphanResult.deletedSessions.length}s`);
       } catch {
         tasksRun.push('session_orphan_cleanup:error');

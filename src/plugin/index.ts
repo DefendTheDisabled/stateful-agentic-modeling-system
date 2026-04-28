@@ -55,7 +55,7 @@ import type { SamsConfig } from './config.js';
 import { createOpenCodeTools } from './tools.js';
 import { applyWriteToolRestrictions } from './config-hook.js';
 import { installTemplates, logInstallResults } from './installer.js';
-import { indexSessionPart, processSessionBatch } from '../session/index.js';
+import { indexSessionPart, processSessionBatch, resolveOpenCodeProjectId } from '../session/index.js';
 import { backfillFileEmbeddings } from '../files/indexer.js';
 import { backfillStateEntryEmbeddings } from '../lifecycle/state-entry-backfill.js';
 
@@ -86,6 +86,8 @@ export interface SAMSPluginState {
   sessionDbPath: string | null;
   /** Read-only connection to OpenCode session DB (lazy, cached) */
   sessionDb: Database | null;
+  /** OpenCode project ID for session scoping (CP-040) */
+  opencodeProjectId: string | null;
   /** Session manager */
   sessionManager: SessionManager;
   /** Message handler */
@@ -415,6 +417,17 @@ export function initializePlugin(options?: {
     samsDebug.info('plugin', 'OpenCode session DB not found — session tools will report "session database not found"');
   }
 
+  // ─── CP-040: Resolve OpenCode project ID for session scoping (fail-closed) ─
+  let opencodeProjectId: string | null = null;
+  if (sessionDb) {
+    opencodeProjectId = resolveOpenCodeProjectId(sessionDb, projectPath);
+    if (opencodeProjectId) {
+      samsDebug.info('plugin', 'OpenCode project ID resolved', { opencodeProjectId });
+    } else {
+      samsDebug.warn('plugin', 'Could not resolve OpenCode project ID — session indexing will be skipped');
+    }
+  }
+
   // ─── Session Indexing Pipeline Init (§2.7 step 5c) ─
   // ⚠ Seed cursor if first run, then run initial backfill to catch up on historical sessions.
   // ⚠ Real-time indexing handles new messages via event-driven indexSessionPart().
@@ -432,26 +445,50 @@ export function initializePlugin(options?: {
         ).run();
       }
 
-      // Startup backfill: process pending session messages from before this instance started.
+      // Startup backfill: process ALL pending session messages from before this instance started.
+      // CP-040: Full drain loop (not single-batch) with project scoping and fail-closed guard.
       // Deferred to avoid blocking plugin init — same pattern as file indexing (CP-022.13).
       const backfillDb = db;
       const backfillSessionDb = sessionDb;
       const backfillEmbedding = embeddingProvider;
       const backfillVec = vecLoaded;
       setTimeout(async () => {
+        // CP-040: Fail-closed — no project ID means no session indexing
+        if (!opencodeProjectId) {
+          samsDebug.warn('plugin', 'Session backfill skipped — no OpenCode project ID');
+          return;
+        }
         try {
-          const result = await processSessionBatch({
-            sessionDb: backfillSessionDb,
-            samsDb: backfillDb,
-            embeddingProvider: backfillEmbedding,
-            batchSize: 64, // Larger batch for startup catch-up
-            vecAvailable: backfillVec,
-          });
-          if (result.processed > 0) {
+          const MAX_BATCHES = 200; // Safety cap — mirrors state entry backfill pattern
+          let totalProcessed = 0;
+          let totalFts = 0;
+          let totalEmbedded = 0;
+          let batchCount = 0;
+          let batch;
+          do {
+            batch = await processSessionBatch({
+              sessionDb: backfillSessionDb,
+              samsDb: backfillDb,
+              embeddingProvider: backfillEmbedding,
+              batchSize: 128,
+              vecAvailable: backfillVec,
+              projectId: opencodeProjectId,
+            });
+            totalProcessed += batch.processed;
+            totalFts += batch.ftsIndexed;
+            totalEmbedded += batch.embedded;
+            batchCount++;
+            // Yield between batches to avoid monopolizing DB
+            if (batch.fetched > 0) await new Promise(r => setTimeout(r, 50));
+          } while (batch.fetched > 0 && batchCount < MAX_BATCHES);
+
+          if (totalProcessed > 0) {
             samsDebug.info('plugin', 'Startup session backfill complete', {
-              processed: result.processed,
-              ftsIndexed: result.ftsIndexed,
-              embedded: result.embedded,
+              processed: totalProcessed,
+              ftsIndexed: totalFts,
+              embedded: totalEmbedded,
+              batches: batchCount,
+              hitCap: batchCount >= MAX_BATCHES,
             });
           }
         } catch (err) {
@@ -557,6 +594,7 @@ export function initializePlugin(options?: {
     vecAvailable: vecLoaded,
     activationMode: resolvedConfig.activation_mode,
     hookEnabled: resolvedConfig.hook_enabled,
+    opencodeProjectId,  // CP-040: for session scoping in maintenance
     backupConfig: {
       enabled: resolvedConfig.backup_enabled !== false,
       sessionInterval: resolvedConfig.backup_session_interval ?? BACKUP_SESSION_INTERVAL,
@@ -742,6 +780,7 @@ export function initializePlugin(options?: {
     embeddingProvider,
     sessionDbPath,
     sessionDb,
+    opencodeProjectId,  // CP-040: for session scoping
     sessionManager,
     messageHandler,
     systemInstructionHandler,
@@ -881,6 +920,29 @@ function registerHooks(
           && state.db && state.sessionDb && state.resolvedConfig.hook_enabled) {
           const part = event?.properties?.part;
           if (part?.type === 'text' && part?.time?.end != null && part?.text) {
+            // CP-040: Fail-closed — no project ID means no indexing
+            if (!state.opencodeProjectId) return;
+
+            // CP-040: Defensive — verify session belongs to current project (fail-closed)
+            try {
+              const sessionRow = state.sessionDb.query<{ project_id: string }, [string]>(
+                'SELECT project_id FROM session WHERE id = ?'
+              ).get(part.sessionID);
+              if (!sessionRow || sessionRow.project_id !== state.opencodeProjectId) {
+                samsDebug.debug('plugin', 'Skipping non-current-project session part (legacy hooks)', {
+                  sessionId: part.sessionID,
+                  sessionProject: sessionRow?.project_id,
+                  currentProject: state.opencodeProjectId,
+                });
+                return;
+              }
+            } catch (err) {
+              samsDebug.debug('plugin', 'Session ownership check failed — skipping indexing (legacy hooks)', {
+                error: err instanceof Error ? err.message : String(err),
+              });
+              return;
+            }
+
             // Fire-and-forget — async indexing must not block the event loop
             indexSessionPart({
               samsDb: state.db,
@@ -1083,6 +1145,29 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
         && state.db && state.sessionDb) {
         const part = event?.properties?.part;
         if (part?.type === 'text' && part?.time?.end != null && part?.text) {
+          // CP-040: Fail-closed — no project ID means no indexing
+          if (!state.opencodeProjectId) return;
+
+          // CP-040: Defensive — verify session belongs to current project (fail-closed)
+          try {
+            const sessionRow = state.sessionDb.query<{ project_id: string }, [string]>(
+              'SELECT project_id FROM session WHERE id = ?'
+            ).get(part.sessionID);
+            if (!sessionRow || sessionRow.project_id !== state.opencodeProjectId) {
+              samsDebug.debug('plugin', 'Skipping non-current-project session part', {
+                sessionId: part.sessionID,
+                sessionProject: sessionRow?.project_id,
+                currentProject: state.opencodeProjectId,
+              });
+              return;
+            }
+          } catch (err) {
+            samsDebug.debug('plugin', 'Session ownership check failed — skipping indexing', {
+              error: err instanceof Error ? err.message : String(err),
+            });
+            return;
+          }
+
           indexSessionPart({
             samsDb: state.db,
             sessionDb: state.sessionDb,

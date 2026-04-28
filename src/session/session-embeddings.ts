@@ -227,7 +227,7 @@ export async function processSessionBatch(options: {
   vecAvailable?: boolean;
   /** OpenCode project_id to scope indexing to current project (audit fix: GPT HIGH #5) */
   projectId?: string | null;
-}): Promise<{ processed: number; embedded: number; ftsIndexed: number }> {
+}): Promise<{ processed: number; embedded: number; ftsIndexed: number; fetched: number }> {
   const {
     sessionDb,
     samsDb,
@@ -235,6 +235,14 @@ export async function processSessionBatch(options: {
     batchSize = SESSION_EMBED_BATCH_SIZE,
     vecAvailable = false,
   } = options;
+
+  // CP-040 audit fix: Defense-in-depth — reject explicit null projectId.
+  // Callers should guard before calling, but this prevents silent unscoped indexing
+  // if a future caller forgets the guard.
+  if (options.projectId === null) {
+    samsDebug.warn('session-embeddings', 'processSessionBatch called with null projectId — refusing to index unscoped');
+    return { processed: 0, embedded: 0, ftsIndexed: 0, fetched: 0 };
+  }
 
   let processed = 0;
   let embedded = 0;
@@ -277,7 +285,8 @@ export async function processSessionBatch(options: {
     const messages = sessionDb.query<RawMessageRow, (number | string)[]>(messagesSql)
       .all(...msgParams);
 
-    if (messages.length === 0) return { processed: 0, embedded: 0, ftsIndexed: 0 };
+    const fetched = messages.length;
+    if (messages.length === 0) return { processed: 0, embedded: 0, ftsIndexed: 0, fetched: 0 };
 
     // Part query for text extraction
     // ⚠ ORDER BY required for deterministic multi-part concatenation (audit fix: GPT MEDIUM #7)
@@ -359,6 +368,13 @@ export async function processSessionBatch(options: {
     samsDb.exec('BEGIN IMMEDIATE');
     try {
       for (const msg of messages) {
+        // CP-040 audit fix: Always advance cursor past fetched messages, even textless ones.
+        // Without this, textless user/assistant messages stall the cursor and cause the
+        // full backfill loop to re-fetch the same batch up to MAX_BATCHES times.
+        if (msg.time_created > maxTimestamp) {
+          maxTimestamp = msg.time_created;
+        }
+
         // Extract text from parts
         const parts = partQuery.all(msg.message_id, msg.session_id);
         const textParts: string[] = [];
@@ -424,10 +440,6 @@ export async function processSessionBatch(options: {
         }
 
         processed++;
-
-        if (msg.time_created > maxTimestamp) {
-          maxTimestamp = msg.time_created;
-        }
       }
 
       // Update cursor
@@ -553,12 +565,12 @@ export async function processSessionBatch(options: {
       embedded = totalEmbedded;
     }
 
-    return { processed, embedded, ftsIndexed };
+    return { processed, embedded, ftsIndexed, fetched };
   } catch (err) {
     samsDebug.warn('session-embeddings', 'processSessionBatch failed', {
       error: err instanceof Error ? err.message : String(err),
     });
-    return { processed, embedded, ftsIndexed };
+    return { processed, embedded, ftsIndexed, fetched: 0 };
   }
 }
 
@@ -969,6 +981,7 @@ export function cleanupOrphanedEmbeddings(
   sessionDb: Database,
   samsDb: Database,
   vecAvailable: boolean,
+  projectId?: string | null,
 ): { deletedRows: number; deletedSessions: string[] } {
   try {
     // Get all distinct session_ids from SAMS embeddings
@@ -997,6 +1010,26 @@ export function cleanupOrphanedEmbeddings(
     const orphanedIds = samsSessionIds
       .map(r => r.session_id)
       .filter(id => !existingIds.has(id));
+
+    // CP-040: Also detect cross-project contamination (sessions that exist but belong to other projects)
+    if (projectId) {
+      const orphanedSet = new Set(orphanedIds);
+      const nonOrphanIds = samsSessionIds
+        .map(r => r.session_id)
+        .filter(id => !orphanedSet.has(id)); // not already orphaned
+
+      // Check in batches to avoid SQL parameter limits
+      for (let i = 0; i < nonOrphanIds.length; i += batchSize) {
+        const batch = nonOrphanIds.slice(i, i + batchSize);
+        const placeholders = batch.map(() => '?').join(',');
+        const crossProjectRows = sessionDb.query<{ id: string }, string[]>(
+          `SELECT id FROM session WHERE id IN (${placeholders}) AND project_id != ?`
+        ).all(...batch, projectId);
+        for (const r of crossProjectRows) {
+          orphanedIds.push(r.id);
+        }
+      }
+    }
 
     if (orphanedIds.length === 0) {
       return { deletedRows: 0, deletedSessions: [] };

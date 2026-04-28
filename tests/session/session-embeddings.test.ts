@@ -24,6 +24,7 @@ import {
   seedOpenCodeData,
   ensureSessionFTS,
   SESSION_IDS,
+  PROJECT_IDS,
   JAN_15_10AM,
   JAN_16_14PM,
   JAN_17_09AM,
@@ -683,5 +684,296 @@ describe('cleanupOrphanedEmbeddings', () => {
     ).all();
     expect(remaining.length).toBe(1);
     expect(remaining[0].session_id).toBe(SESSION_IDS.S2);
+  });
+});
+
+// ─── CP-040: Project Scoping Tests ─────────────────────────────
+
+describe('CP-040: processSessionBatch with projectId', () => {
+  let sessionDb: Database;
+  let samsDb: Database;
+  let vecAvailable: boolean;
+
+  beforeEach(() => {
+    sessionDb = createOpenCodeTestDb();
+    seedOpenCodeData(sessionDb);
+
+    // Add a session belonging to OTHER project for cross-project testing
+    sessionDb.prepare(
+      'INSERT INTO session (id, project_id, parent_id, title, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run('ses_other_001', PROJECT_IDS.OTHER, null, 'Other project session', JAN_17_09AM + 30 * MIN, JAN_17_09AM + 40 * MIN);
+    sessionDb.prepare(
+      'INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)'
+    ).run('msg_other_001', 'ses_other_001', JAN_17_09AM + 30 * MIN, JAN_17_09AM + 30 * MIN,
+      JSON.stringify({ role: 'user' }));
+    sessionDb.prepare(
+      'INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run('part_other_001', 'msg_other_001', 'ses_other_001', JAN_17_09AM + 30 * MIN, JAN_17_09AM + 30 * MIN,
+      JSON.stringify({ type: 'text', text: 'This message belongs to the other project and should be excluded.' }));
+
+    const sams = createTestDb();
+    samsDb = sams.db;
+    vecAvailable = sams.vecAvailable;
+    seedProjectMeta(samsDb);
+    ensureSessionFTS(samsDb);
+  });
+
+  afterEach(() => {
+    sessionDb.close();
+    cleanupDb(samsDb);
+  });
+
+  test('with projectId filters to only that project\'s sessions', async () => {
+    const result = await processSessionBatch({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      projectId: PROJECT_IDS.MAIN,
+    });
+
+    expect(result.processed).toBeGreaterThan(0);
+
+    // Only MAIN project sessions should be indexed
+    const sessions = samsDb.query<{ session_id: string }, []>(
+      'SELECT DISTINCT session_id FROM session_message_embeddings'
+    ).all();
+    const sessionIds = sessions.map(r => r.session_id);
+    expect(sessionIds).toContain(SESSION_IDS.S1);
+    expect(sessionIds).toContain(SESSION_IDS.S2);
+    expect(sessionIds).toContain(SESSION_IDS.S3);
+    expect(sessionIds).not.toContain('ses_other_001');
+  });
+
+  test('without projectId indexes all projects (regression baseline)', async () => {
+    const result = await processSessionBatch({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      // No projectId — should index everything
+    });
+
+    expect(result.processed).toBeGreaterThan(0);
+
+    const sessions = samsDb.query<{ session_id: string }, []>(
+      'SELECT DISTINCT session_id FROM session_message_embeddings'
+    ).all();
+    const sessionIds = sessions.map(r => r.session_id);
+    // Without scoping, OTHER project session should also be indexed
+    expect(sessionIds).toContain('ses_other_001');
+  });
+
+  test('returns fetched count in result', async () => {
+    const result = await processSessionBatch({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      projectId: PROJECT_IDS.MAIN,
+    });
+
+    expect(result.fetched).toBeGreaterThan(0);
+    // fetched >= processed (some messages may have no text parts)
+    expect(result.fetched).toBeGreaterThanOrEqual(result.processed);
+  });
+
+  test('fetched is 0 when no messages match project', async () => {
+    const result = await processSessionBatch({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      projectId: 'nonexistent_project_id',
+    });
+
+    expect(result.fetched).toBe(0);
+    expect(result.processed).toBe(0);
+  });
+
+  test('rejects explicit null projectId (defense-in-depth)', async () => {
+    const result = await processSessionBatch({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      projectId: null,
+    });
+
+    expect(result.processed).toBe(0);
+    expect(result.fetched).toBe(0);
+  });
+
+  test('cursor advances past textless messages', async () => {
+    // msg_004 is an assistant message with no text parts (tool-only).
+    // The cursor should advance past it so subsequent batches don't re-fetch it.
+    // Process with batchSize: 4 to get the first 4 user/assistant messages of S1
+    const result1 = await processSessionBatch({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      batchSize: 4,
+      projectId: PROJECT_IDS.MAIN,
+    });
+
+    // Result should show fetched >= 4 (including textless messages)
+    expect(result1.fetched).toBeGreaterThanOrEqual(4);
+
+    // Second batch should NOT re-fetch the same messages
+    const result2 = await processSessionBatch({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      batchSize: 4,
+      projectId: PROJECT_IDS.MAIN,
+    });
+
+    // Second batch should have fetched new messages (from remaining sessions)
+    // If cursor stalled, it would re-fetch the same messages and processed would stay 0
+    // Total across both batches should cover all 11 text-bearing messages
+    const totalProcessed = result1.processed + result2.processed;
+    expect(totalProcessed).toBeGreaterThan(result1.processed); // second batch processed something
+  });
+});
+
+describe('CP-040: cleanupOrphanedEmbeddings with projectId', () => {
+  let sessionDb: Database;
+  let samsDb: Database;
+
+  beforeEach(() => {
+    sessionDb = createOpenCodeTestDb();
+    seedOpenCodeData(sessionDb);
+
+    // Add OTHER project session
+    sessionDb.prepare(
+      'INSERT INTO session (id, project_id, parent_id, title, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run('ses_other_001', PROJECT_IDS.OTHER, null, 'Other project session', JAN_17_09AM + 30 * MIN, JAN_17_09AM + 40 * MIN);
+    sessionDb.prepare(
+      'INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)'
+    ).run('msg_other_001', 'ses_other_001', JAN_17_09AM + 30 * MIN, JAN_17_09AM + 30 * MIN,
+      JSON.stringify({ role: 'user' }));
+    sessionDb.prepare(
+      'INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run('part_other_001', 'msg_other_001', 'ses_other_001', JAN_17_09AM + 30 * MIN, JAN_17_09AM + 30 * MIN,
+      JSON.stringify({ type: 'text', text: 'Other project content for cross-project contamination test.' }));
+
+    const sams = createTestDb();
+    samsDb = sams.db;
+    seedProjectMeta(samsDb);
+    ensureSessionFTS(samsDb);
+  });
+
+  afterEach(() => {
+    sessionDb.close();
+    cleanupDb(samsDb);
+  });
+
+  test('without projectId only cleans deleted sessions (backward-compatible)', async () => {
+    // Index everything (no project scoping — simulates contaminated state)
+    await processSessionBatch({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+    });
+
+    // All sessions including OTHER should be indexed
+    const beforeSessions = samsDb.query<{ session_id: string }, []>(
+      'SELECT DISTINCT session_id FROM session_message_embeddings'
+    ).all().map(r => r.session_id);
+    expect(beforeSessions).toContain('ses_other_001');
+
+    // Cleanup without projectId — should NOT remove cross-project sessions (they still exist)
+    const result = cleanupOrphanedEmbeddings(sessionDb, samsDb, false);
+    expect(result.deletedRows).toBe(0);
+
+    // OTHER project session should still be indexed
+    const afterSessions = samsDb.query<{ session_id: string }, []>(
+      'SELECT DISTINCT session_id FROM session_message_embeddings'
+    ).all().map(r => r.session_id);
+    expect(afterSessions).toContain('ses_other_001');
+  });
+
+  test('with projectId cleans cross-project contamination', async () => {
+    // Index everything (no project scoping — simulates contaminated state)
+    await processSessionBatch({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+    });
+
+    // Verify contamination exists
+    const beforeOtherCount = samsDb.query<{ cnt: number }, [string]>(
+      'SELECT COUNT(*) as cnt FROM session_message_embeddings WHERE session_id = ?'
+    ).get('ses_other_001')!.cnt;
+    expect(beforeOtherCount).toBeGreaterThan(0);
+
+    // Cleanup WITH projectId — should remove OTHER project sessions
+    const result = cleanupOrphanedEmbeddings(sessionDb, samsDb, false, PROJECT_IDS.MAIN);
+    expect(result.deletedRows).toBeGreaterThan(0);
+    expect(result.deletedSessions).toContain('ses_other_001');
+
+    // OTHER project embeddings should be gone
+    const afterOtherCount = samsDb.query<{ cnt: number }, [string]>(
+      'SELECT COUNT(*) as cnt FROM session_message_embeddings WHERE session_id = ?'
+    ).get('ses_other_001')!.cnt;
+    expect(afterOtherCount).toBe(0);
+
+    // MAIN project embeddings should be untouched
+    const mainCount = samsDb.query<{ cnt: number }, [string]>(
+      'SELECT COUNT(*) as cnt FROM session_message_embeddings WHERE session_id = ?'
+    ).get(SESSION_IDS.S1)!.cnt;
+    expect(mainCount).toBeGreaterThan(0);
+  });
+
+  test('with projectId also cleans deleted sessions', async () => {
+    // Index only MAIN project
+    await processSessionBatch({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      projectId: PROJECT_IDS.MAIN,
+    });
+
+    // Delete S2 from OpenCode
+    sessionDb.exec('PRAGMA foreign_keys = OFF');
+    sessionDb.exec(`DELETE FROM part WHERE session_id = '${SESSION_IDS.S2}'`);
+    sessionDb.exec(`DELETE FROM message WHERE session_id = '${SESSION_IDS.S2}'`);
+    sessionDb.exec(`DELETE FROM session WHERE id = '${SESSION_IDS.S2}'`);
+    sessionDb.exec('PRAGMA foreign_keys = ON');
+
+    // Cleanup with projectId — should find both types of orphans
+    const result = cleanupOrphanedEmbeddings(sessionDb, samsDb, false, PROJECT_IDS.MAIN);
+    expect(result.deletedSessions).toContain(SESSION_IDS.S2);
+    expect(result.deletedRows).toBeGreaterThan(0);
+  });
+
+  test('also cleans FTS rows for cross-project sessions', async () => {
+    // Index everything (contaminated)
+    await processSessionBatch({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+    });
+
+    // Verify FTS contamination exists
+    const ftsBefore = samsDb.query<{ cnt: number }, [string]>(
+      'SELECT COUNT(*) as cnt FROM session_content_fts WHERE session_id = ?'
+    ).get('ses_other_001')!.cnt;
+    expect(ftsBefore).toBeGreaterThan(0);
+
+    // Cleanup with projectId
+    cleanupOrphanedEmbeddings(sessionDb, samsDb, false, PROJECT_IDS.MAIN);
+
+    // FTS rows for OTHER should be gone
+    const ftsAfter = samsDb.query<{ cnt: number }, [string]>(
+      'SELECT COUNT(*) as cnt FROM session_content_fts WHERE session_id = ?'
+    ).get('ses_other_001')!.cnt;
+    expect(ftsAfter).toBe(0);
   });
 });
