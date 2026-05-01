@@ -32,6 +32,7 @@ import {
   TIER_1_BUDGET_CAP,
   INDEX_TOKEN_BUDGET,
   STORAGE_STRENGTH_CAP,
+  MODE1_INJECTION_SS_INCREMENT,
   INACTIVITY_RESUME_THRESHOLD_DAYS,
   INACTIVITY_WEIGHTS,
 } from '../constants.js';
@@ -807,6 +808,11 @@ function buildAvailableStateIndex(
 
 /**
  * Log injections to injection_log (Step 12, §6.5).
+ *
+ * CP-041: Split storage_strength updates by injection category:
+ *   - Tier 1 (ALWAYS_LOADED): access_count + last_accessed_at only (no SS change)
+ *   - Tier 2 reintroductions: access_count + last_accessed_at only (no SS change)
+ *   - Tier 2 initial: metered +MODE1_INJECTION_SS_INCREMENT (0.02)
  */
 function logInjections(
   db: Database,
@@ -825,29 +831,58 @@ function logInjections(
     'SELECT id FROM state_entries WHERE entry_id = ?'
   );
 
-  const injectedRowIds: number[] = [];
-  for (const entry of [...tier1, ...tier2]) {
+  // CP-041: Collect row IDs by category for differentiated SS updates
+  const tier1RowIds: number[] = [];
+  const tier2InitialRowIds: number[] = [];
+  const tier2ReintroRowIds: number[] = [];
+
+  for (const entry of tier1) {
     const rowIdResult = getRowId.get(entry.entry_id);
     if (rowIdResult) {
-      // FIX-V2: Use canonical_hash (hash of raw content) instead of hashing potentially-wrapped content
       const contentHash = entry.canonical_hash ?? computeContentHash(entry.content);
-      // FIX-V3: Use entry's injection_type instead of hardcoded 'initial'
       const injectionType = entry.injection_type ?? 'initial';
       stmt.run(sessionId, rowIdResult.id, injectionType, contentHash);
-      injectedRowIds.push(rowIdResult.id);
+      tier1RowIds.push(rowIdResult.id);
     }
   }
 
-  // CP-030.01: Testing Effect for Mode 1 injection — update accessibility metrics
-  if (injectedRowIds.length > 0) {
-    const placeholders = injectedRowIds.map(() => '?').join(',');
+  for (const entry of tier2) {
+    const rowIdResult = getRowId.get(entry.entry_id);
+    if (rowIdResult) {
+      const contentHash = entry.canonical_hash ?? computeContentHash(entry.content);
+      const injectionType = entry.injection_type ?? 'initial';
+      stmt.run(sessionId, rowIdResult.id, injectionType, contentHash);
+      const isInitial = (entry.injection_type ?? 'initial') === 'initial';
+      if (isInitial) {
+        tier2InitialRowIds.push(rowIdResult.id);
+      } else {
+        tier2ReintroRowIds.push(rowIdResult.id);
+      }
+    }
+  }
+
+  // CP-041 4c+4b: Tier 1 + reintroductions — access_count + last_accessed_at only (no SS change)
+  const noSsIds = [...tier1RowIds, ...tier2ReintroRowIds];
+  if (noSsIds.length > 0) {
+    const placeholders = noSsIds.map(() => '?').join(',');
+    db.query<null, number[]>(
+      `UPDATE state_entries
+       SET access_count = access_count + 1,
+           last_accessed_at = datetime('now')
+       WHERE id IN (${placeholders})`
+    ).run(...noSsIds);
+  }
+
+  // CP-041 4a: Tier 2 initial — metered SS increment (+0.02)
+  if (tier2InitialRowIds.length > 0) {
+    const placeholders = tier2InitialRowIds.map(() => '?').join(',');
     db.query<null, number[]>(
       `UPDATE state_entries
        SET access_count = access_count + 1,
            last_accessed_at = datetime('now'),
-           storage_strength = MIN(storage_strength + 0.1, ${STORAGE_STRENGTH_CAP})
+           storage_strength = MIN(storage_strength + ${MODE1_INJECTION_SS_INCREMENT}, ${STORAGE_STRENGTH_CAP})
        WHERE id IN (${placeholders})`
-    ).run(...injectedRowIds);
+    ).run(...tier2InitialRowIds);
   }
 }
 

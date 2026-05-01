@@ -423,6 +423,12 @@ export const UTILITY_BOOSTS = {
   marginal: { threshold: 0.1, increment: 0.0 },
 } as const;
 
+/** Mode 1 injection storage_strength increment for Tier 2 initial injections (CP-041, §7.4) */
+export const MODE1_INJECTION_SS_INCREMENT = 0.02;
+
+/** Marginal rating threshold — ratings below this do not refresh RS timing (CP-041, §7.4) */
+export const MARGINAL_THRESHOLD = 0.4;
+
 // ─── Session Access Layer Parameters (§3.21, §5.8, Appendix B) ─
 
 /** Number of session messages to index per background batch (§3.21) */

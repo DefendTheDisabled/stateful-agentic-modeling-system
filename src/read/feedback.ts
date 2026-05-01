@@ -26,6 +26,7 @@ import {
   NEGATIVE_DAMPENING_THRESHOLDS,
   NEGATIVE_DAMPENING_FACTORS,
   UTILITY_THRESHOLD,
+  MARGINAL_THRESHOLD,
 } from '../constants.js';
 import { ValidationError } from '../errors.js';
 import { resolveEntryIds } from './tools.js';
@@ -142,55 +143,62 @@ export function rateRetrieval(
     }
 
     // Step 2+3: Update utility metrics and session spacing
+    // CP-041: Base updates apply to ALL useful ratings (≥0.1)
     const updateParts: string[] = [
       'access_utility_sum = ?',
       'storage_strength = ?',
       'access_count = access_count + 1',
       'last_accessed_at = ?',
-      'last_useful_accessed_at = ?',
     ];
     const updateParams: (string | number | null)[] = [
       accessUtilitySumAfter,
       storageStrengthAfter,
       now,
-      now,
     ];
 
-    // Session-based spacing update with intra-session guard (§7.4, HM-03-008)
-    if (currentSessionIndex !== null) {
-      if (entry.last_useful_accessed_session_index === null) {
-        // First useful access — set session index, no gap yet
-        updateParts.push('last_useful_accessed_session_index = ?');
-        updateParams.push(currentSessionIndex);
-        // avg_session_gap stays NULL (first access)
-      } else if (currentSessionIndex > entry.last_useful_accessed_session_index) {
-        // Different session — update spacing
-        const sessionGap = currentSessionIndex - entry.last_useful_accessed_session_index;
+    // CP-041: Timing/spacing updates only for ratings >= MARGINAL_THRESHOLD (0.4)
+    // Marginal ratings (0.1-0.39) contribute to access_utility_sum but do NOT
+    // refresh RS timing (last_useful_accessed_at, session_index, spacing)
+    if (input.useful_score >= MARGINAL_THRESHOLD) {
+      updateParts.push('last_useful_accessed_at = ?');
+      updateParams.push(now);
 
-        // Rolling average: avg = ((n-1) × avg + gap) / n
-        // n = approximate number of prior useful accesses (use access_utility_sum as proxy)
-        const n = Math.max(1, Math.round(accessUtilitySumBefore));
-        const newAvg = entry.avg_session_gap !== null
-          ? ((n - 1) * entry.avg_session_gap + sessionGap) / n
-          : sessionGap;
+      // Session-based spacing update with intra-session guard (§7.4, HM-03-008)
+      if (currentSessionIndex !== null) {
+        if (entry.last_useful_accessed_session_index === null) {
+          // First useful access — set session index, no gap yet
+          updateParts.push('last_useful_accessed_session_index = ?');
+          updateParams.push(currentSessionIndex);
+          // avg_session_gap stays NULL (first access)
+        } else if (currentSessionIndex > entry.last_useful_accessed_session_index) {
+          // Different session — update spacing
+          const sessionGap = currentSessionIndex - entry.last_useful_accessed_session_index;
 
-        updateParts.push('avg_session_gap = ?');
-        updateParams.push(newAvg);
-        updateParts.push('last_useful_accessed_session_index = ?');
-        updateParams.push(currentSessionIndex);
+          // Rolling average: avg = ((n-1) × avg + gap) / n
+          // n = approximate number of prior useful accesses (use access_utility_sum as proxy)
+          const n = Math.max(1, Math.round(accessUtilitySumBefore));
+          const newAvg = entry.avg_session_gap !== null
+            ? ((n - 1) * entry.avg_session_gap + sessionGap) / n
+            : sessionGap;
+
+          updateParts.push('avg_session_gap = ?');
+          updateParams.push(newAvg);
+          updateParts.push('last_useful_accessed_session_index = ?');
+          updateParams.push(currentSessionIndex);
+        }
+        // ELSE: same session as last useful access — update access_utility_sum but NOT spacing
       }
-      // ELSE: same session as last useful access — update access_utility_sum but NOT spacing
-    }
 
-    // CP-030.06: Calendar-day spacing update (avg_useful_spacing_days)
-    if (entry.last_useful_accessed_at !== null) {
-      const calendarDayGap = (Date.now() - new Date(entry.last_useful_accessed_at).getTime()) / 86_400_000;
-      const n = Math.max(1, Math.round(accessUtilitySumBefore));
-      const newSpacing = entry.avg_useful_spacing_days !== null
-        ? ((n - 1) * entry.avg_useful_spacing_days + calendarDayGap) / n
-        : calendarDayGap;
-      updateParts.push('avg_useful_spacing_days = ?');
-      updateParams.push(newSpacing);
+      // CP-030.06: Calendar-day spacing update (avg_useful_spacing_days)
+      if (entry.last_useful_accessed_at !== null) {
+        const calendarDayGap = (Date.now() - new Date(entry.last_useful_accessed_at).getTime()) / 86_400_000;
+        const n = Math.max(1, Math.round(accessUtilitySumBefore));
+        const newSpacing = entry.avg_useful_spacing_days !== null
+          ? ((n - 1) * entry.avg_useful_spacing_days + calendarDayGap) / n
+          : calendarDayGap;
+        updateParts.push('avg_useful_spacing_days = ?');
+        updateParams.push(newSpacing);
+      }
     }
 
     db.query<null, (string | number | null)[]>(
@@ -248,7 +256,8 @@ export function rateRetrieval(
   );
 
   // Update co-activation pairs (§7.5.1) — find other entries rated useful in same session within 60s
-  if (input.useful_score >= UTILITY_THRESHOLD) {
+  // CP-041: Only ratings >= MARGINAL_THRESHOLD update co-activation (marginal ≠ utility-confirmed)
+  if (input.useful_score >= MARGINAL_THRESHOLD) {
     updateCoactivationPairs(db, entry.entry_id, sessionId, now);
   }
 
