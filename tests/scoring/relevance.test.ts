@@ -288,7 +288,7 @@ describe('statusMultiplier', () => {
 describe('13-entry golden dataset — full pipeline', () => {
   // Pre-computed expected values from Walkthrough 1
   const EXPECTED = [
-    // [entry_id, stability, entryRS, blendedRS, rawBase, contentGate, effConf, statusMult, phaseBoost, baseScore, importanceScore]
+    // [entry_id, stability, entryRS, retrievalStrength, rawBase, contentGate, effConf, statusMult, phaseBoost, baseScore, importanceScore]
     ['test-entry-001', 24.9157, 0.9502, 0.9577, 0.8411, 0.4110, 0.8800, 1.00, 1.0, 0.3042, 0.8411],
     ['test-entry-002', 12.9888, 0.4353, 0.5200, 0.3805, 0.9578, 0.9560, 1.00, 1.3, 0.4530, 0.4947],
     ['test-entry-003', 17.3269, 0.8718, 0.8718, 0.6177, 0.9990, 0.7660, 1.00, 1.3, 0.6145, 0.8030],
