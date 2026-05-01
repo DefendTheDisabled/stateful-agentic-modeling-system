@@ -463,6 +463,12 @@ export function seedConfigToProjectMeta(db: Database, config: SamsConfig): void 
     ['file_include_patterns', JSON.stringify(config.file_include_patterns)],
     ['file_exclude_patterns', JSON.stringify(config.file_exclude_patterns)],
     ['embedding_device', config.embedding_device],
+    // CP-042: Utility decay configuration — runtime callers read from project_meta
+    ['utility_decay_rate', String(config.utility_decay_rate)],
+    ['stability_decay_rate', String(config.stability_decay_rate)],
+    ['utility_prior_mean', String(config.utility_prior_mean)],
+    ['utility_prior_strength', String(config.utility_prior_strength)],
+    ['passive_decay_interval', String(config.passive_decay_interval)],
   ];
 
   const stmt = db.prepare(
@@ -472,6 +478,44 @@ export function seedConfigToProjectMeta(db: Database, config: SamsConfig): void 
   for (const [key, value] of configEntries) {
     stmt.run(key, value);
   }
+}
+
+// ─── Runtime Decay Config Reader ────────────────────────────
+
+/** Resolved decay configuration from project_meta (CP-042 audit fix). */
+export interface DecayConfig {
+  utility_decay_rate: number;
+  stability_decay_rate: number;
+  utility_prior_mean: number;
+  utility_prior_strength: number;
+  passive_decay_interval: number;
+}
+
+/**
+ * Read CP-042 decay configuration from project_meta at runtime.
+ * Falls back to compiled constants if keys are missing.
+ *
+ * This is the ONLY correct way to read decay config — importing constants
+ * directly bypasses sams.json overrides seeded into project_meta.
+ */
+export function getDecayConfig(db: Database): DecayConfig {
+  const get = (key: string, fallback: number): number => {
+    const row = db.query<{ value: string }, [string]>(
+      'SELECT value FROM project_meta WHERE key = ?'
+    ).get(key);
+    if (row) {
+      const parsed = Number(row.value);
+      if (isFinite(parsed)) return parsed;
+    }
+    return fallback;
+  };
+  return {
+    utility_decay_rate: get('utility_decay_rate', UTILITY_DECAY_RATE),
+    stability_decay_rate: get('stability_decay_rate', STABILITY_DECAY_RATE),
+    utility_prior_mean: get('utility_prior_mean', UTILITY_PRIOR_MEAN),
+    utility_prior_strength: get('utility_prior_strength', UTILITY_PRIOR_STRENGTH),
+    passive_decay_interval: get('passive_decay_interval', PASSIVE_DECAY_INTERVAL),
+  };
 }
 
 /** Re-export defaults for testing */

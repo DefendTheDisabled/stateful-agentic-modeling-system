@@ -370,12 +370,16 @@ const MIGRATIONS: Migration[] = [
       // Step 2: Scope the modified_at trigger BEFORE backfill (Change 5)
       // Must happen first — otherwise the old unscoped trigger fires on the
       // backfill UPDATE, overwriting modified_at on every valid entry.
+      // Substantive columns (bump modified_at): content, metadata, lifecycle, classification
+      // Scoring-only columns (DO NOT bump): twu, twem, storage_strength, access_count, etc.
       db.exec(`DROP TRIGGER IF EXISTS state_entries_update_modified`);
       db.exec(`
         CREATE TRIGGER IF NOT EXISTS state_entries_update_modified
         AFTER UPDATE OF title, content, section, tags, type, epistemic_status,
           confidence, subject_type, subject_id, triggers, injection_priority,
-          foundational, compact_summary ON state_entries
+          foundational, compact_summary,
+          metadata, valid_at, invalid_at, expired_at, supersedes_id, supersession_reason
+          ON state_entries
         FOR EACH ROW
         WHEN NEW.modified_at = OLD.modified_at
         BEGIN
@@ -407,6 +411,31 @@ const MIGRATIONS: Migration[] = [
           last_twu_session_index = ?1
         WHERE invalid_at IS NULL
       `).run(currentSession);
+    },
+  },
+  {
+    version: 7,
+    name: 'cp042_audit_modified_at_trigger_columns',
+    apply: (db: Database) => {
+      // CP-042 audit fix: Expand modified_at trigger to include all substantive
+      // lifecycle columns (metadata, valid_at, invalid_at, expired_at,
+      // supersedes_id, supersession_reason) that were missed in migration 6.
+      // Substantive columns (bump modified_at): content, metadata, lifecycle, classification
+      // Scoring-only columns (DO NOT bump): twu, twem, storage_strength, access_count, etc.
+      db.exec(`DROP TRIGGER IF EXISTS state_entries_update_modified`);
+      db.exec(`
+        CREATE TRIGGER IF NOT EXISTS state_entries_update_modified
+        AFTER UPDATE OF title, content, section, tags, type, epistemic_status,
+          confidence, subject_type, subject_id, triggers, injection_priority,
+          foundational, compact_summary,
+          metadata, valid_at, invalid_at, expired_at, supersedes_id, supersession_reason
+          ON state_entries
+        FOR EACH ROW
+        WHEN NEW.modified_at = OLD.modified_at
+        BEGIN
+            UPDATE state_entries SET modified_at = datetime('now') WHERE id = NEW.id;
+        END
+      `);
     },
   },
 ];

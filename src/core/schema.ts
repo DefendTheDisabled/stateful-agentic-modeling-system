@@ -417,13 +417,15 @@ CREATE TRIGGER project_files_fts_update AFTER UPDATE OF chunk_content, section_h
     VALUES (new.id, new.chunk_content, new.section_heading);
 END;
 
--- Auto-update modified_at (column-specific — CP-042 Change 5)
--- Only fires on substantive content/metadata changes, NOT scoring-only columns
--- (twu, twem, storage_strength, access_count, etc.)
+-- Auto-update modified_at (column-specific — CP-042 Change 5, audit fix)
+-- Substantive columns (bump modified_at): content, metadata, lifecycle, classification
+-- Scoring-only columns (DO NOT bump): twu, twem, storage_strength, access_count, etc.
 CREATE TRIGGER IF NOT EXISTS state_entries_update_modified
 AFTER UPDATE OF title, content, section, tags, type, epistemic_status,
   confidence, subject_type, subject_id, triggers, injection_priority,
-  foundational, compact_summary ON state_entries
+  foundational, compact_summary,
+  metadata, valid_at, invalid_at, expired_at, supersedes_id, supersession_reason
+  ON state_entries
 FOR EACH ROW
 WHEN NEW.modified_at = OLD.modified_at
 BEGIN

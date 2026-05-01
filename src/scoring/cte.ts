@@ -24,11 +24,11 @@ import type { CTEParams } from '../types.js';
  * The injection variant filters for SEARCH_AVAILABLE entries (Tier 2 auto-loading).
  * The search variant computes importance_score instead (no conf/status/gate).
  */
-export function buildScoringCTE(_params: CTEParams): string {
+export function buildScoringCTE(params: CTEParams): string {
   // The CTE uses parameter placeholders; the CTEParams are documented for the caller
   // to bind when executing. The SQL itself references $current_session_index and $current_phase.
   // CP-031.01: Weight overrides for Cold Start Scenario C (§6.6)
-  const w = _params.weight_overrides ?? {
+  const w = params.weight_overrides ?? {
     retrieval_strength: 0.40,
     storage_strength: 0.20,
     access_frequency: 0.25,
@@ -142,8 +142,8 @@ SELECT sc.entry_id, sc.type, sc.section, sc.title, sc.estimated_tokens,
         ELSE sc.current_retrieval_strength
       END
    + ${w.storage_strength} * MIN(sc.storage_strength / 5.0, 1.0)
-   + ${w.access_frequency} * (($utility_prior_strength * $utility_prior_mean + sc.decayed_twu)
-                               / ($utility_prior_strength + sc.decayed_twem))
+   + ${w.access_frequency} * MIN(1.0, ($utility_prior_strength * $utility_prior_mean + sc.decayed_twu)
+                                / ($utility_prior_strength + sc.decayed_twem))
    + ${w.times_derived} * MIN(sc.times_derived / 5.0, 1.0)
     ) * (0.95 * sc.confidence + 0.025)
       * CASE sc.epistemic_status
@@ -173,7 +173,7 @@ ORDER BY base_score DESC, sc.modified_at DESC, sc.entry_id ASC`;
  * Computes importance_score = raw_base_score × phase_boost.
  * NO confidence, status, or content_gate — those are applied post-RRF (§5.2 step 6).
  */
-export function buildSearchCTE(_params: CTEParams): string {
+export function buildSearchCTE(params: CTEParams): string {
   return `\
 WITH utility_decay AS (
   -- CP-042: Compute decayed TWU/TWEM at query time (search path)

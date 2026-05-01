@@ -24,7 +24,7 @@ import {
 /**
  * Compute stability using hybrid session-based formula (§7.4, HM-03-006, HM-03-007).
  *
- * stability = clamp(LN(accessUtilitySum + 1) × STABILITY_BASE × (1 + spacingBonus), MIN, MAX)
+ * stability = clamp(LN(utilityMass + 1) × STABILITY_BASE × (1 + spacingBonus), MIN, MAX)
  *
  * where spacingBonus = SPACING_BONUS_FACTOR × tanh(MIN(avgSessionGap, SPACING_CLAMP) / SPACING_NORMALIZATION)
  * When avgSessionGap is NULL: spacingBonus = 0.
@@ -32,9 +32,12 @@ import {
  * STABILITY_BASE = 8.0, STABILITY_MIN = 3.0, STABILITY_MAX = 100.0
  * SPACING_BONUS_FACTOR = 0.5, SPACING_NORMALIZATION = 3.0, SPACING_CLAMP = 10.0
  *
- * Note: The CTE uses access_utility_sum > 1 as a guard for spacing bonus.
- * We follow the same logic: when accessUtilitySum <= 1 or avgSessionGap is null,
- * no spacing bonus is applied (consistent with spec §6.2 L2648).
+ * Note: The production CTE (cte.ts) uses decayed_twem for the utility mass input
+ * (CP-042 replaced access_utility_sum in the scoring pipeline). This JS function
+ * retains the original parameter name for backward compatibility with tests.
+ * The CTE uses decayed_twem > 1 as a guard for spacing bonus.
+ * When utilityMass <= 1 or avgSessionGap is null, no spacing bonus is applied
+ * (consistent with spec §6.2).
  */
 export function computeStability(
   accessUtilitySum: number,

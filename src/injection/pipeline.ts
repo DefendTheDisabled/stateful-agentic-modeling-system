@@ -35,11 +35,8 @@ import {
   MODE1_INJECTION_SS_INCREMENT,
   INACTIVITY_RESUME_THRESHOLD_DAYS,
   INACTIVITY_WEIGHTS,
-  UTILITY_DECAY_RATE,
-  STABILITY_DECAY_RATE,
-  UTILITY_PRIOR_MEAN,
-  UTILITY_PRIOR_STRENGTH,
 } from '../constants.js';
+import { getDecayConfig } from '../plugin/config.js';
 import { buildInjectionCTE } from '../scoring/cte.js';
 import { computeContentGate } from '../scoring/relevance.js';
 import { cosineSimilarity } from '../utils/math.js';
@@ -461,6 +458,9 @@ async function scoreTier2(
   weightOverrides?: { retrieval_strength: number; storage_strength: number; access_frequency: number; times_derived: number },
   coldStartScenario?: 'C' | null,
 ): Promise<BudgetCandidate[]> {
+  // CP-042 audit fix: read decay config from project_meta (respects sams.json overrides)
+  const decayConfig = getDecayConfig(db);
+
   // Build and execute the injection CTE
   const cteParams = {
     current_session_index: currentSessionIndex,
@@ -477,10 +477,10 @@ async function scoreTier2(
     halo_blend_beta: 0.30,
     halo_blend_beta_dampened: 0.15,
     halo_dampening_threshold: 7,
-    utility_decay_rate: UTILITY_DECAY_RATE,
-    stability_decay_rate: STABILITY_DECAY_RATE,
-    utility_prior_strength: UTILITY_PRIOR_STRENGTH,
-    utility_prior_mean: UTILITY_PRIOR_MEAN,
+    utility_decay_rate: decayConfig.utility_decay_rate,
+    stability_decay_rate: decayConfig.stability_decay_rate,
+    utility_prior_strength: decayConfig.utility_prior_strength,
+    utility_prior_mean: decayConfig.utility_prior_mean,
     weight_overrides: weightOverrides,
   };
 
@@ -511,10 +511,10 @@ async function scoreTier2(
   ).all({
     $current_session_index: currentSessionIndex,
     $current_phase: currentPhase,
-    $utility_decay_rate: UTILITY_DECAY_RATE,
-    $stability_decay_rate: STABILITY_DECAY_RATE,
-    $utility_prior_strength: UTILITY_PRIOR_STRENGTH,
-    $utility_prior_mean: UTILITY_PRIOR_MEAN,
+    $utility_decay_rate: decayConfig.utility_decay_rate,
+    $stability_decay_rate: decayConfig.stability_decay_rate,
+    $utility_prior_strength: decayConfig.utility_prior_strength,
+    $utility_prior_mean: decayConfig.utility_prior_mean,
   });
 
   // Compute content_gate if user_prompt is provided

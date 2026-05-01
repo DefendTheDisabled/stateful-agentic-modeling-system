@@ -196,8 +196,8 @@ describe('CTE hardcoded values match constants', () => {
     expect(rsWeight).toBe(BASE_SCORE_WEIGHTS.retrieval_strength);
     const storageWeight = extractNumber(sql, /\+ ([\d.]+) \* MIN\(sc\.storage_strength/);
     expect(storageWeight).toBe(BASE_SCORE_WEIGHTS.storage_strength);
-    // CP-042: access_frequency now uses Bayesian posterior of TWU/TWEM, not MIN(access_utility_sum/10,1)
-    const accessWeight = extractNumber(sql, /\+ ([\d.]+) \* \(\(\$utility_prior_strength/);
+    // CP-042: access_frequency now uses Bayesian posterior of TWU/TWEM with MIN(1.0, ...) clamp
+    const accessWeight = extractNumber(sql, /\+ ([\d.]+) \* MIN\(1\.0, \(\$utility_prior_strength/);
     expect(accessWeight).toBe(BASE_SCORE_WEIGHTS.access_frequency);
     const derivedWeight = extractNumber(sql, /\+ ([\d.]+) \* MIN\(sc\.times_derived/);
     expect(derivedWeight).toBe(BASE_SCORE_WEIGHTS.times_derived);

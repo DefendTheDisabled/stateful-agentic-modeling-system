@@ -29,9 +29,8 @@ import {
   NEGATIVE_DAMPENING_FACTORS,
   UTILITY_THRESHOLD,
   MARGINAL_THRESHOLD,
-  UTILITY_DECAY_RATE,
-  STABILITY_DECAY_RATE,
 } from '../constants.js';
+import { getDecayConfig } from '../plugin/config.js';
 import { ValidationError } from '../errors.js';
 import { resolveEntryIds } from './tools.js';
 
@@ -123,6 +122,9 @@ export function rateRetrieval(
     throw new ValidationError(`Entry not found: ${input.entry_id}`, 'entry_id');
   }
 
+  // CP-042 audit fix: read decay config from project_meta (respects sams.json overrides)
+  const decayConfig = getDecayConfig(db);
+
   const storageStrengthBefore = entry.storage_strength;
   const accessUtilitySumBefore = entry.access_utility_sum;
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
@@ -149,8 +151,8 @@ export function rateRetrieval(
     const deltaS = effectiveSessionIndex !== null
       ? Math.max(0, effectiveSessionIndex - (entry.last_twu_session_index ?? effectiveSessionIndex))
       : 0;
-    const decayedTwu = entry.twu * Math.exp(-UTILITY_DECAY_RATE * deltaS);
-    const decayedTwem = entry.twem * Math.exp(-STABILITY_DECAY_RATE * deltaS);
+    const decayedTwu = entry.twu * Math.exp(-decayConfig.utility_decay_rate * deltaS);
+    const decayedTwem = entry.twem * Math.exp(-decayConfig.stability_decay_rate * deltaS);
     twuAfter = decayedTwu + input.useful_score;
     twemAfter = decayedTwem + 1.0;
 

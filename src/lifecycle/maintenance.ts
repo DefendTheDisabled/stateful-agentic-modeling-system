@@ -26,10 +26,9 @@ import {
   MERGE_PROTECTION_WINDOW_HOURS,
   PROMOTION_FREQUENCY_THRESHOLD,
   DEMOTION_TIMEOUT_DAYS,
-  UTILITY_DECAY_RATE,
-  STABILITY_DECAY_RATE,
-  PASSIVE_DECAY_INTERVAL,
+  MARGINAL_THRESHOLD,
 } from '../constants.js';
+import { getDecayConfig } from '../plugin/config.js';
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -401,11 +400,11 @@ export async function runProgrammaticMaintenance(
                   FROM retrieval_feedback rf3
                   WHERE rf3.state_entry_id = rf1.state_entry_id
                     AND rf3.id > rf1.id
-                    AND rf3.useful_score >= 0.1
+                    AND rf3.useful_score >= ${MARGINAL_THRESHOLD}
                 )
               JOIN sessions s2 ON rf2.session_id = s2.id
               WHERE rf1.state_entry_id = state_entries.id
-                AND rf1.useful_score >= 0.1
+                AND rf1.useful_score >= ${MARGINAL_THRESHOLD}
                 AND s1.session_index IS NOT NULL
                 AND s2.session_index IS NOT NULL
             )
@@ -435,8 +434,8 @@ export async function runProgrammaticMaintenance(
                     AND rf3.id > rf1.id
                 )
               WHERE rf1.state_entry_id = state_entries.id
-                AND rf1.useful_score >= 0.1
-                AND rf2.useful_score >= 0.1
+                AND rf1.useful_score >= ${MARGINAL_THRESHOLD}
+                AND rf2.useful_score >= ${MARGINAL_THRESHOLD}
             )
           )
           WHERE invalid_at IS NULL
@@ -466,6 +465,8 @@ export async function runProgrammaticMaintenance(
   // Keeps stored values approximately current for cheap query-time computation.
   if (!checkBudget()) {
     try {
+      // CP-042 audit fix: read decay config from project_meta (respects sams.json overrides)
+      const decayConfig = getDecayConfig(db);
       const result = db.run(`
         UPDATE state_entries
         SET twu  = CASE WHEN twu  * EXP(-?1 * (?4 - last_twu_session_index)) < 0.001 THEN 0.0
@@ -477,7 +478,7 @@ export async function runProgrammaticMaintenance(
           AND last_twu_session_index IS NOT NULL
           AND last_twu_session_index < ?4 - ?3
           AND (twu > 0.001 OR twem > 0.001)
-      `, [UTILITY_DECAY_RATE, STABILITY_DECAY_RATE, PASSIVE_DECAY_INTERVAL, sessionIndex]);
+      `, [decayConfig.utility_decay_rate, decayConfig.stability_decay_rate, decayConfig.passive_decay_interval, sessionIndex]);
       tasksRun.push(`passive_decay:${result.changes}`);
     } catch {
       tasksRun.push('passive_decay:error');

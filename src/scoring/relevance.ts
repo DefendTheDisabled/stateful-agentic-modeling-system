@@ -33,8 +33,11 @@ export { statusMultiplier as computeStatusMultiplier } from '../utils/scoring-he
  * All inputs should be pre-normalized to [0, 1]:
  *   - blendedRS: from Subject Halo (dynamic, NOT stored column)
  *   - normStorage: MIN(storage_strength / 5.0, 1.0)
- *   - normAccess: MIN(access_utility_sum / 10.0, 1.0)
+ *   - normAccess: MIN(1.0, Bayesian posterior of TWU/TWEM) — CP-042 replaced access_utility_sum
  *   - normDerived: MIN(times_derived / 5.0, 1.0)
+ *
+ * Note: access_utility_sum is retained as a diagnostic column; scoring uses
+ * the Bayesian posterior MIN(1.0, (κ₀μ₀ + TWU) / (κ₀ + TWEM)) for this component.
  */
 export function computeRawBaseScore(
   blendedRS: number,
