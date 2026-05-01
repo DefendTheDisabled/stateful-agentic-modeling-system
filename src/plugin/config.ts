@@ -366,7 +366,11 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     backup_path: typeof overrides.backup_path === 'string' ? overrides.backup_path : config.backup_path,
     // CP-042: Utility decay configuration
     utility_decay_rate: mergeNumber(config.utility_decay_rate, overrides.utility_decay_rate, 0.01, 0.20),
-    stability_decay_rate: mergeNumber(config.stability_decay_rate, overrides.stability_decay_rate, 0.01, 0.20),
+    // CP-042: stability must decay ≤ utility rate (evidence is more durable than recency)
+    stability_decay_rate: Math.min(
+      mergeNumber(config.stability_decay_rate, overrides.stability_decay_rate, 0.01, 0.20),
+      mergeNumber(config.utility_decay_rate, overrides.utility_decay_rate, 0.01, 0.20),
+    ),
     utility_prior_mean: mergeNumber(config.utility_prior_mean, overrides.utility_prior_mean, 0.10, 0.50),
     utility_prior_strength: mergeNumber(config.utility_prior_strength, overrides.utility_prior_strength, 0.5, 10.0),
     passive_decay_interval: mergeNumber(config.passive_decay_interval, overrides.passive_decay_interval, 1, 20),
