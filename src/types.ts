@@ -325,7 +325,7 @@ export interface EmbeddingProvider {
 
 /** Input parameters for computing base_score (§6.2) */
 export interface ScoringInput {
-  blended_retrieval_strength: number;
+  retrieval_strength: number;
   norm_storage_strength: number;
   norm_access_frequency: number;
   norm_times_derived: number;
@@ -356,9 +356,6 @@ export interface CTEParams {
   spacing_normalization: number;
   spacing_clamp: number;
   rs_floor: number;
-  halo_blend_beta: number;
-  halo_blend_beta_dampened: number;
-  halo_dampening_threshold: number;
   /** CP-042: Utility decay rate λ_u for TWU computation */
   utility_decay_rate: number;
   /** CP-042: Stability decay rate λ_s for TWEM computation */
@@ -572,7 +569,6 @@ export interface ScoringBreakdown {
   importance_score_contribution: number;
   confidence_multiplier: number;
   status_multiplier: number;
-  subject_halo_contribution: number;
   type_boost: number;
   phase_boost: number;
   negative_feedback_count: number;

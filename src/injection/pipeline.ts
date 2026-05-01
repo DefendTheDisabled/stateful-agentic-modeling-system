@@ -66,8 +66,6 @@ interface ScoredRow {
   access_utility_sum: number;
   times_derived: number;
   stability: number;
-  max_subject_rs: number;
-  subject_entry_count: number;
   raw_base_score: number;
   base_score: number;
   // Added by wrapper query:
@@ -474,9 +472,6 @@ async function scoreTier2(
     spacing_normalization: 3.0,
     spacing_clamp: 10.0,
     rs_floor: 0.05,
-    halo_blend_beta: 0.30,
-    halo_blend_beta_dampened: 0.15,
-    halo_dampening_threshold: 7,
     utility_decay_rate: decayConfig.utility_decay_rate,
     stability_decay_rate: decayConfig.stability_decay_rate,
     utility_prior_strength: decayConfig.utility_prior_strength,

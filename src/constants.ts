@@ -183,15 +183,6 @@ export const INJECTION_DIVERSITY_LAMBDA = 0.7;
 /** Subject dampening factor — 3rd+ entry per subject during budget fill (§6.4) */
 export const SUBJECT_DAMPENING_FACTOR = 0.7;
 
-/** Subject Halo blend ratio — standard, <7 entries (§6.2) */
-export const HALO_BLEND_BETA = 0.30;
-
-/** Subject Halo blend ratio — dampened, >=7 entries (§6.2) */
-export const HALO_BLEND_BETA_DAMPENED = 0.15;
-
-/** Entry count threshold for Halo dampening (>=, §6.2) */
-export const HALO_DAMPENING_THRESHOLD = 7;
-
 /** Subject activation bonus for subject_id match in activation (§6.11.2) */
 export const SUBJECT_ACTIVATION_BONUS = 0.05;
 

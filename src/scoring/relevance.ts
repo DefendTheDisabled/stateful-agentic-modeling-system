@@ -16,9 +16,6 @@ import {
   CONTENT_GATE_FOUNDATIONAL_FLOOR,
   CONTENT_GATE_DEFAULT_FLOOR,
   PHASE_BOOST_MULTIPLIER,
-  HALO_BLEND_BETA,
-  HALO_BLEND_BETA_DAMPENED,
-  HALO_DAMPENING_THRESHOLD,
 } from '../constants.js';
 
 // Re-export shared helpers for module API consistency
@@ -28,25 +25,27 @@ export { statusMultiplier as computeStatusMultiplier } from '../utils/scoring-he
 /**
  * Compute raw_base_score: the weighted sum of four normalized components (§6.2).
  *
- * raw_base_score = 0.40 × blendedRS + 0.20 × normStorage + 0.25 × normAccess + 0.15 × normDerived
+ * raw_base_score = 0.40 × retrievalStrength + 0.20 × normStorage + 0.25 × normAccess + 0.15 × normDerived
  *
  * All inputs should be pre-normalized to [0, 1]:
- *   - blendedRS: from Subject Halo (dynamic, NOT stored column)
+ *   - retrievalStrength: dynamic current_retrieval_strength (NOT stored column)
  *   - normStorage: MIN(storage_strength / 5.0, 1.0)
  *   - normAccess: MIN(1.0, Bayesian posterior of TWU/TWEM) — CP-042 replaced access_utility_sum
  *   - normDerived: MIN(times_derived / 5.0, 1.0)
  *
  * Note: access_utility_sum is retained as a diagnostic column; scoring uses
  * the Bayesian posterior MIN(1.0, (κ₀μ₀ + TWU) / (κ₀ + TWEM)) for this component.
+ *
+ * CP-038: Subject Halo blending removed — uses direct current_retrieval_strength.
  */
 export function computeRawBaseScore(
-  blendedRS: number,
+  retrievalStrength: number,
   normStorageStrength: number,
   normAccessFrequency: number,
   normTimesDerived: number,
 ): number {
   return (
-    BASE_SCORE_WEIGHTS.retrieval_strength * blendedRS +
+    BASE_SCORE_WEIGHTS.retrieval_strength * retrievalStrength +
     BASE_SCORE_WEIGHTS.storage_strength * normStorageStrength +
     BASE_SCORE_WEIGHTS.access_frequency * normAccessFrequency +
     BASE_SCORE_WEIGHTS.times_derived * normTimesDerived
@@ -78,31 +77,6 @@ export function computeContentGate(
     1.0 / (1.0 + Math.exp(-CONTENT_GATE_STEEPNESS * (cosineSim - CONTENT_GATE_CENTER)));
 
   return Math.max(sigmoid, floor);
-}
-
-/**
- * Compute Subject Halo blended retrieval strength (§6.2, HM-03-009).
- *
- * effective_beta = count >= 7 ? 0.15 : 0.30
- * blended_RS = (1 - effective_beta) × entryRS + effective_beta × maxSubjectRS
- *
- * ⚠ Uses DYNAMICALLY computed RS, NOT the stored retrieval_strength column.
- * ⚠ Dampening activates at >= 7 entries (HALO_DAMPENING_THRESHOLD).
- *
- * For entries without a subject (subject_type/subject_id IS NULL),
- * the caller should pass entryRS = maxSubjectRS = entryRS, which produces identity.
- */
-export function computeSubjectHalo(
-  entryRS: number,
-  maxSubjectRS: number,
-  subjectEntryCount: number,
-): number {
-  const effectiveBeta =
-    subjectEntryCount >= HALO_DAMPENING_THRESHOLD
-      ? HALO_BLEND_BETA_DAMPENED
-      : HALO_BLEND_BETA;
-
-  return (1.0 - effectiveBeta) * entryRS + effectiveBeta * maxSubjectRS;
 }
 
 /**

@@ -9,7 +9,6 @@ import { describe, test, expect } from 'bun:test';
 import {
   computeRawBaseScore,
   computeContentGate,
-  computeSubjectHalo,
   computePhaseBoost,
   computeBaseScore,
   computeImportanceScore,
@@ -50,21 +49,8 @@ function computeFullPipeline(entry: typeof GOLDEN_ENTRIES[0], allEntries: typeof
   );
   const entryRS = computeRetrievalStrength(effectiveDistance, stability);
 
-  // Step C: Subject Halo
-  const subjectKey = `${entry.subject_type}/${entry.subject_id}`;
-  const subjectGroup = Object.entries(SUBJECT_GROUPS).find(([key]) => key === subjectKey);
-  let blendedRS: number;
-  if (subjectGroup) {
-    const [, group] = subjectGroup;
-    // Compute max RS for this subject group
-    const groupEntries = allEntries.filter(e =>
-      `${e.subject_type}/${e.subject_id}` === subjectKey
-    );
-    // For the golden dataset, we use the fixture's max_rs values
-    blendedRS = computeSubjectHalo(entryRS, group.max_rs, group.entry_count);
-  } else {
-    blendedRS = entryRS;
-  }
+  // Step C: CP-038 — Subject Halo removed, use direct RS
+  const retrievalStrength = entryRS;
 
   // Step D: Normalized components
   const normStorage = Math.min(entry.storage_strength / 5.0, 1.0);
@@ -72,7 +58,7 @@ function computeFullPipeline(entry: typeof GOLDEN_ENTRIES[0], allEntries: typeof
   const normDerived = Math.min(entry.times_derived / 5.0, 1.0);
 
   // Step E: Raw base score
-  const rawBase = computeRawBaseScore(blendedRS, normStorage, normAccess, normDerived);
+  const rawBase = computeRawBaseScore(retrievalStrength, normStorage, normAccess, normDerived);
 
   // Step F: Content gate
   const contentGate = computeContentGate(entry.cosine_to_prompt, entry.foundational === 1);
@@ -88,7 +74,7 @@ function computeFullPipeline(entry: typeof GOLDEN_ENTRIES[0], allEntries: typeof
   const importanceScore = computeImportanceScore(rawBase, phaseBoost);
 
   return {
-    stability, entryRS, blendedRS,
+    stability, entryRS, retrievalStrength,
     normStorage, normAccess, normDerived,
     rawBase, contentGate, effConf, statusMult, phaseBoost,
     baseScore, importanceScore,
@@ -170,44 +156,6 @@ describe('computeContentGate', () => {
   test('cosine 0.15, non-foundational → floor 0.10', () => {
     const gate = computeContentGate(0.15, false);
     expect(gate).toBeCloseTo(0.10, 2);
-  });
-});
-
-// ────────────────────────────────────────────────────────────────
-// computeSubjectHalo
-// ────────────────────────────────────────────────────────────────
-describe('computeSubjectHalo', () => {
-  test('dampened β=0.15 for 9 entries (case-main)', () => {
-    // Entry 1: RS=0.9502, maxSubjectRS=1.0000, count=9
-    const blended = computeSubjectHalo(0.9502, 1.0000, 9);
-    expect(blended).toBeCloseTo(0.9577, 3);
-  });
-
-  test('dampened entry with RS floor (entry 7)', () => {
-    // Entry 7: RS=0.0500, maxSubjectRS=1.0000, count=9
-    const blended = computeSubjectHalo(0.0500, 1.0000, 9);
-    expect(blended).toBeCloseTo(0.1925, 3);
-  });
-
-  test('standard β=0.30 for single entry (opposing-counsel-blake)', () => {
-    // Entry 3: RS=0.8718, maxSubjectRS=0.8718, count=1
-    const blended = computeSubjectHalo(0.8718, 0.8718, 1);
-    expect(blended).toBeCloseTo(0.8718, 3);
-  });
-
-  test('dampening threshold boundary: count=6 → standard β=0.30', () => {
-    const blended = computeSubjectHalo(0.5, 1.0, 6);
-    expect(blended).toBeCloseTo(0.70 * 0.5 + 0.30 * 1.0, 4); // 0.65
-  });
-
-  test('dampening threshold boundary: count=7 → dampened β=0.15', () => {
-    const blended = computeSubjectHalo(0.5, 1.0, 7);
-    expect(blended).toBeCloseTo(0.85 * 0.5 + 0.15 * 1.0, 4); // 0.575
-  });
-
-  test('self-blending (sole entry) is identity', () => {
-    const blended = computeSubjectHalo(0.8736, 0.8736, 1);
-    expect(blended).toBeCloseTo(0.8736, 4);
   });
 });
 

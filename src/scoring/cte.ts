@@ -1,10 +1,10 @@
 /**
  * Module 3 — Scoring CTE Builder (§6.2)
- * Builds the SQL CTE chain: stability_base → stability_calc → subject_halo → final SELECT
+ * Builds the SQL CTE chain: utility_decay → stability_base → stability_calc → final SELECT
  *
- * ⚠ CTE chain SQL must be CHARACTER-IDENTICAL to spec §6.2 (L2636-2729)
+ * ⚠ CTE chain SQL must be CHARACTER-IDENTICAL to spec §6.2
  * ⚠ SQLite lacks native TANH — computed via (EXP(2*x)-1)/(EXP(2*x)+1)
- * ⚠ Subject Halo uses DYNAMIC RS recomputation — do NOT read stored retrieval_strength
+ * ⚠ CP-038: Subject Halo removed — uses direct current_retrieval_strength
  * ⚠ Content gate applied in APPLICATION CODE, not in the CTE
  * ⚠ Deterministic tie-breaking: modified_at DESC, entry_id ASC
  */
@@ -15,7 +15,7 @@ import type { CTEParams } from '../types.js';
  * Build the complete scoring CTE SQL for injection ranking (§6.2, L2636-2729).
  *
  * Returns the SQL string with named parameter placeholders ($current_session_index, $current_phase).
- * The CTE computes: stability → dynamic RS → Subject Halo → raw_base_score × modifiers = base_score.
+ * The CTE computes: utility_decay → stability → dynamic RS → raw_base_score × modifiers = base_score.
  *
  * NOTE: content_gate is NOT included in this SQL — it's applied in application code
  * as a pre-pass multiplier when user_prompt is available (§6.2 L2732).
@@ -94,15 +94,6 @@ stability_calc AS (
       / sb.stability
     )) AS current_retrieval_strength
   FROM stability_base sb
-),
-subject_halo AS (
-  -- Step 3: max dynamic RS per (subject_type, subject_id) + entry count for dampening
-  SELECT subject_type, subject_id,
-         MAX(current_retrieval_strength) AS max_subject_rs,
-         COUNT(*) AS subject_entry_count
-  FROM stability_calc
-  WHERE subject_type IS NOT NULL AND subject_id IS NOT NULL
-  GROUP BY subject_type, subject_id
 )
 SELECT sc.entry_id, sc.type, sc.section, sc.title, sc.estimated_tokens,
     sc.confidence, sc.epistemic_status, sc.foundational, sc.tags, sc.modified_at,
@@ -111,36 +102,16 @@ SELECT sc.entry_id, sc.type, sc.section, sc.title, sc.estimated_tokens,
     sc.storage_strength, sc.access_utility_sum, sc.times_derived,
     sc.decayed_twu, sc.decayed_twem,
     sc.stability,
-    COALESCE(sh.max_subject_rs, sc.current_retrieval_strength) AS max_subject_rs,
-    COALESCE(sh.subject_entry_count, 1) AS subject_entry_count,
-    -- Subject Halo: blend entry dynamic RS with subject-level max (dampened for high-population subjects)
+    -- CP-038: Subject Halo removed — direct current_retrieval_strength
     -- CP-031.01: Weights parameterized for Cold Start Scenario C override (§6.6)
     -- CP-042: access_frequency uses Bayesian posterior of TWU/TWEM instead of access_utility_sum
-    (${w.retrieval_strength} * CASE
-        WHEN sc.subject_type IS NOT NULL
-         AND sc.subject_id IS NOT NULL
-         AND sh.max_subject_rs IS NOT NULL THEN
-          ((1.0 - CASE WHEN sh.subject_entry_count >= 7 THEN 0.15 ELSE 0.30 END)
-            * sc.current_retrieval_strength
-           + (CASE WHEN sh.subject_entry_count >= 7 THEN 0.15 ELSE 0.30 END)
-            * sh.max_subject_rs)
-        ELSE sc.current_retrieval_strength
-      END
+    (${w.retrieval_strength} * sc.current_retrieval_strength
    + ${w.storage_strength} * MIN(sc.storage_strength / 5.0, 1.0)
    + ${w.access_frequency} * MIN(1.0, ($utility_prior_strength * $utility_prior_mean + sc.decayed_twu)
                                 / ($utility_prior_strength + sc.decayed_twem))
    + ${w.times_derived} * MIN(sc.times_derived / 5.0, 1.0)
     ) AS raw_base_score,
-    (${w.retrieval_strength} * CASE
-        WHEN sc.subject_type IS NOT NULL
-         AND sc.subject_id IS NOT NULL
-         AND sh.max_subject_rs IS NOT NULL THEN
-          ((1.0 - CASE WHEN sh.subject_entry_count >= 7 THEN 0.15 ELSE 0.30 END)
-            * sc.current_retrieval_strength
-           + (CASE WHEN sh.subject_entry_count >= 7 THEN 0.15 ELSE 0.30 END)
-            * sh.max_subject_rs)
-        ELSE sc.current_retrieval_strength
-      END
+    (${w.retrieval_strength} * sc.current_retrieval_strength
    + ${w.storage_strength} * MIN(sc.storage_strength / 5.0, 1.0)
    + ${w.access_frequency} * MIN(1.0, ($utility_prior_strength * $utility_prior_mean + sc.decayed_twu)
                                 / ($utility_prior_strength + sc.decayed_twem))
@@ -163,8 +134,6 @@ SELECT sc.entry_id, sc.type, sc.section, sc.title, sc.estimated_tokens,
           ELSE 1.0
         END AS base_score
 FROM stability_calc sc
-LEFT JOIN subject_halo sh
-  ON sc.subject_type = sh.subject_type AND sc.subject_id = sh.subject_id
 ORDER BY base_score DESC, sc.modified_at DESC, sc.entry_id ASC`;
 }
 
@@ -228,34 +197,18 @@ stability_calc AS (
       / sb.stability
     )) AS current_retrieval_strength
   FROM stability_base sb
-),
-subject_halo AS (
-  SELECT subject_type, subject_id,
-         MAX(current_retrieval_strength) AS max_subject_rs,
-         COUNT(*) AS subject_entry_count
-  FROM stability_calc
-  WHERE subject_type IS NOT NULL AND subject_id IS NOT NULL
-  GROUP BY subject_type, subject_id
 )
 SELECT sc.entry_id, sc.type, sc.section, sc.title, sc.estimated_tokens,
     sc.confidence, sc.epistemic_status, sc.foundational, sc.tags, sc.modified_at,
     sc.subject_type, sc.subject_id,
     sc.current_retrieval_strength,
     -- importance_score = raw_base_score × phase_boost (search path — no conf/status/gate)
+    -- CP-038: Subject Halo removed — direct current_retrieval_strength
     -- CP-042: access_frequency uses Bayesian posterior of TWU/TWEM
-    (0.40 * CASE
-        WHEN sc.subject_type IS NOT NULL
-         AND sc.subject_id IS NOT NULL
-         AND sh.max_subject_rs IS NOT NULL THEN
-          ((1.0 - CASE WHEN sh.subject_entry_count >= 7 THEN 0.15 ELSE 0.30 END)
-            * sc.current_retrieval_strength
-           + (CASE WHEN sh.subject_entry_count >= 7 THEN 0.15 ELSE 0.30 END)
-            * sh.max_subject_rs)
-        ELSE sc.current_retrieval_strength
-      END
+    (0.40 * sc.current_retrieval_strength
    + 0.20 * MIN(sc.storage_strength / 5.0, 1.0)
    + 0.25 * MIN(1.0, ($utility_prior_strength * $utility_prior_mean + sc.decayed_twu)
-               / ($utility_prior_strength + sc.decayed_twem))
+                / ($utility_prior_strength + sc.decayed_twem))
    + 0.15 * MIN(sc.times_derived / 5.0, 1.0)
     ) * CASE
           WHEN $current_phase IS NOT NULL AND (
@@ -266,8 +219,6 @@ SELECT sc.entry_id, sc.type, sc.section, sc.title, sc.estimated_tokens,
           ELSE 1.0
         END AS importance_score
 FROM stability_calc sc
-LEFT JOIN subject_halo sh
-  ON sc.subject_type = sh.subject_type AND sc.subject_id = sh.subject_id
 ORDER BY importance_score DESC, sc.modified_at DESC, sc.entry_id ASC`;
 }
 

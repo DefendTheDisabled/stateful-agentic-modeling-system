@@ -30,9 +30,6 @@ import {
   W_SESSION,
   W_CALENDAR,
   BASE_SCORE_WEIGHTS,
-  HALO_BLEND_BETA,
-  HALO_BLEND_BETA_DAMPENED,
-  HALO_DAMPENING_THRESHOLD,
   PHASE_BOOST_MULTIPLIER,
   LAPLACE_SMOOTHING_ALPHA,
   LAPLACE_SMOOTHING_SCALE,
@@ -40,7 +37,7 @@ import {
   SESSION_ESTIMATE_DAYS_PER_SESSION,
 } from '../../src/constants.js';
 import { computeStability, computeRetrievalStrength, computeHybridDecay } from '../../src/scoring/accessibility.js';
-import { computeRawBaseScore, computeSubjectHalo, computePhaseBoost } from '../../src/scoring/relevance.js';
+import { computeRawBaseScore, computePhaseBoost } from '../../src/scoring/relevance.js';
 import { effectiveConfidence, statusMultiplier } from '../../src/utils/scoring-helpers.js';
 import type { CTEParams, EpistemicStatus } from '../../src/types.js';
 
@@ -60,9 +57,6 @@ const DEFAULT_CTE_PARAMS: CTEParams = {
   spacing_normalization: SPACING_NORMALIZATION,
   spacing_clamp: SPACING_CLAMP,
   rs_floor: RS_FLOOR,
-  halo_blend_beta: HALO_BLEND_BETA,
-  halo_blend_beta_dampened: HALO_BLEND_BETA_DAMPENED,
-  halo_dampening_threshold: HALO_DAMPENING_THRESHOLD,
   utility_decay_rate: 0.04,
   stability_decay_rate: 0.02,
   utility_prior_strength: 2.0,
@@ -191,8 +185,8 @@ describe('CTE hardcoded values match constants', () => {
   test('base_score component weights in scoring CTE', () => {
     const sql = buildScoringCTE(DEFAULT_CTE_PARAMS);
     // Extract the four weights from the raw_base_score formula
-    // Pattern: (0.40 * CASE ... + 0.20 * MIN(storage...) + 0.25 * (Bayesian posterior) + 0.15 * MIN(derived...))
-    const rsWeight = extractNumber(sql, /\(([\d.]+) \* CASE\s*\n\s*WHEN sc\.subject_type/);
+    // CP-038: Pattern simplified — (0.40 * sc.current_retrieval_strength + 0.20 * MIN(storage...) + ...)
+    const rsWeight = extractNumber(sql, /\(([\d.]+) \* sc\.current_retrieval_strength/);
     expect(rsWeight).toBe(BASE_SCORE_WEIGHTS.retrieval_strength);
     const storageWeight = extractNumber(sql, /\+ ([\d.]+) \* MIN\(sc\.storage_strength/);
     expect(storageWeight).toBe(BASE_SCORE_WEIGHTS.storage_strength);
@@ -203,17 +197,15 @@ describe('CTE hardcoded values match constants', () => {
     expect(derivedWeight).toBe(BASE_SCORE_WEIGHTS.times_derived);
   });
 
-  test('Subject Halo parameters in scoring CTE', () => {
+  test('CP-038: Subject Halo removed from scoring CTE', () => {
     const sql = buildScoringCTE(DEFAULT_CTE_PARAMS);
-    // HALO_DAMPENING_THRESHOLD = 7 — "subject_entry_count >= 7"
-    const threshold = extractNumber(sql, /subject_entry_count >= ([\d]+)/);
-    expect(threshold).toBe(HALO_DAMPENING_THRESHOLD);
-    // HALO_BLEND_BETA_DAMPENED = 0.15 — "THEN 0.15"
-    const dampened = extractNumber(sql, /subject_entry_count >= \d+ THEN ([\d.]+)/);
-    expect(dampened).toBe(HALO_BLEND_BETA_DAMPENED);
-    // HALO_BLEND_BETA = 0.30 — "ELSE 0.30"
-    const standard = extractNumber(sql, /subject_entry_count >= \d+ THEN [\d.]+ ELSE ([\d.]+)/);
-    expect(standard).toBe(HALO_BLEND_BETA);
+    // Subject Halo CTE and blending should not be present
+    expect(sql).not.toContain('subject_halo AS');
+    expect(sql).not.toContain('subject_entry_count');
+    expect(sql).not.toContain('max_subject_rs');
+    expect(sql).not.toContain('LEFT JOIN subject_halo');
+    // Direct current_retrieval_strength should be used
+    expect(sql).toContain('sc.current_retrieval_strength');
   });
 
   test('phase boost multiplier in scoring CTE', () => {
@@ -338,8 +330,8 @@ describe('CTE numerical cross-validation against TypeScript', () => {
       const subjKey = `${entry.subject_type}/${entry.subject_id}`;
       const subj = subjectEntries.get(subjKey)!;
 
-      // Subject Halo blended RS (TypeScript)
-      const blendedRS = computeSubjectHalo(entryRS, subj.maxRS, subj.entryIds.length);
+      // CP-038: Subject Halo removed — use direct RS
+      const retrievalStrength = entryRS;
 
       // Normalized components
       const normStorage = Math.min(entry.storage_strength / 5.0, 1.0);
@@ -349,7 +341,7 @@ describe('CTE numerical cross-validation against TypeScript', () => {
       const normDerived = Math.min(entry.times_derived / 5.0, 1.0);
 
       // raw_base_score (TypeScript)
-      const tsRawBase = computeRawBaseScore(blendedRS, normStorage, normAccess, normDerived);
+      const tsRawBase = computeRawBaseScore(retrievalStrength, normStorage, normAccess, normDerived);
 
       // Modifiers (TypeScript)
       const tags = entry.tags ? JSON.parse(entry.tags) : null;
@@ -424,13 +416,14 @@ describe('CTE numerical cross-validation against TypeScript', () => {
       const subjKey = `${entry.subject_type}/${entry.subject_id}`;
       const subj = subjectEntries.get(subjKey)!;
 
-      const blendedRS = computeSubjectHalo(entryRS, subj.maxRS, subj.entryIds.length);
+      // CP-038: Subject Halo removed — use direct RS
+      const retrievalStrength = entryRS;
       const normStorage = Math.min(entry.storage_strength / 5.0, 1.0);
       // CP-042: access_frequency uses Bayesian posterior of TWU/TWEM (same as scoring CTE)
       const normAccess = (2.0 * 0.30 + 0.0) / (2.0 + 0.0); // = 0.30 for unrated test data
       const normDerived = Math.min(entry.times_derived / 5.0, 1.0);
 
-      const tsRawBase = computeRawBaseScore(blendedRS, normStorage, normAccess, normDerived);
+      const tsRawBase = computeRawBaseScore(retrievalStrength, normStorage, normAccess, normDerived);
       const tags = entry.tags ? JSON.parse(entry.tags) : null;
       const tsPhaseBoost = computePhaseBoost(tags, entry.section, CURRENT_PHASE);
 
@@ -548,12 +541,13 @@ describe('CTE numerical cross-validation against TypeScript', () => {
       const subjKey = `${entry.subject_type}/${entry.subject_id}`;
       const subj = subjectEntries.get(subjKey)!;
 
-      const blendedRS = computeSubjectHalo(entryRS, subj.maxRS, subj.entryIds.length);
+      // CP-038: Subject Halo removed — use direct RS
+      const retrievalStrength = entryRS;
       const normStorage = Math.min(entry.storage_strength / 5.0, 1.0);
       // CP-042: Bayesian posterior for test data with twu=0, twem=0
       const normAccess = (2.0 * 0.30 + 0.0) / (2.0 + 0.0); // = 0.30
       const normDerived = Math.min(entry.times_derived / 5.0, 1.0);
-      const tsRawBase = computeRawBaseScore(blendedRS, normStorage, normAccess, normDerived);
+      const tsRawBase = computeRawBaseScore(retrievalStrength, normStorage, normAccess, normDerived);
       const tags = entry.tags ? JSON.parse(entry.tags) : null;
       const tsEffConf = effectiveConfidence(entry.confidence);
       const tsStatusMult = statusMultiplier(entry.epistemic_status as EpistemicStatus);

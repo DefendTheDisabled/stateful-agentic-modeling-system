@@ -43,7 +43,7 @@ on_behalf_of_actor_type: <your defined role in the agentic framework — e.g., p
 on_behalf_of_actor_id: <your agent designation — e.g., "Principal-Opus">
 ```
 
-**State entries** — for each entry, provide content, type, title, and metadata as guided by `/sams-state-update`. The skill's entry-type reasoning profiles detail content structure and metadata requirements per type. For cross-project entries, include `target_project` with the target project's ID.
+**State entries** — for each entry, provide content, type, title, and metadata as guided by `/sams-state-update`. The skill's entry-type reasoning profiles detail content structure and metadata requirements per type — including the working-model structural protocol (subject assignment, tier split, content evolution, entry boundaries). For cross-project entries, include `target_project` with the target project's ID.
 
 **Retrieval ratings** — rate entries you found useful during your session. Every positive rating teaches the relevance engine what state matters. Entries you don't rate naturally deprioritize over time through the decay system.
 

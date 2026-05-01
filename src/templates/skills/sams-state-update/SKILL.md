@@ -95,7 +95,21 @@ Each entry type demands a specific reasoning discipline. For high-stakes types (
 
 ### High-Stakes Profiles
 
-**`working_model`**: The core synthesis product. Lead with assertion, then cite evidence (entry IDs or session sources). State alternatives you considered. Include falsification criteria — what would change this model. Add forward projection — what does this imply for future work. When multiple models compete, maintain separate entries with shared `subject_id` — don't force premature convergence. When multiple observations accumulate on a subject without a working model, that signals a synthesis opportunity.
+**`working_model`**: The core synthesis product. Structural protocol and content expectations follow.
+
+**Content requirements**: Lead with assertion, then cite evidence (entry IDs or session sources). State alternatives you considered. Include falsification criteria — what would change this model. Add forward projection — what does this imply for future work. Frame as current-state plus key rationale: "SQLite chosen (PostgreSQL eliminated: local-first constraint)" — not bare assertion, not full deliberation history.
+
+**Semantic coherence boundaries**: Each entry should be bounded by conceptual completeness, not token targets. An entry captures one coherent concept — the scoring pipeline's injection behavior is one entry, its search behavior is another. Inter-system relationships (e.g., how ICM consolidation interacts with SAMS injection) are kept as a single entry if the relationship is the point.
+
+**Subject assignment**: `subject_id` is truthful aboutness — what the entry is actually about. Assign a specific topic (e.g., `"content-gate"`, `"injection-ranking"`). Related entries share `tags` and `section` for umbrella grouping. When multiple models compete on the same topic, they share the same `subject_id` because that's what they're about. Tag them additionally (e.g., `tags: ["competing-hypothesis", "case-theory"]`) for search discoverability. When observations accumulate on a subject without a working model, that signals a synthesis opportunity. `subject_id` has no scoring function — it serves search filtering, Mode 2 activation, cascade review, and future graph construction.
+
+**Tier split**: Core assertions that agents need every session → `ALWAYS_LOADED` (budget: ≤800 tokens per project for working_model entries). Supporting detail, historical context, elaborated rationale → `SEARCH_AVAILABLE`. This split prevents Tier 1 budget saturation — a 2,000-token working model entry would consume a large portion of a 6K Tier 1 cap but may contain only 200 tokens of core assertion.
+
+**Content evolution**: Use `sams_supersede` for any content change to a working_model entry — not `sams_update`. The supersession chain IS the project's intellectual history; it shows how understanding evolved. Reserve `sams_update` for metadata-only changes (confidence, tags, epistemic_status, injection_priority).
+
+**No-accumulator rule**: Entries that grow by appending (decision lists, status logs, "and also X was decided") are a markdown anti-pattern in SAMS. Each discrete unit of understanding is its own entry. If you notice a working_model entry being extended with "Also: ..." or "Update: ...", that's a signal to create a new entry or supersede.
+
+**Size guidance**: 200-700 tokens optimal for working_model. Entries exceeding ~2000 tokens should be reviewed for splitting at logical boundaries. No hard limit — if 1,200 tokens captures one coherent concept, that's fine. But 3,000+ tokens almost always means multiple concepts are conflated.
 
 **`decision`**: Capture *why*, not just *what*. Name alternatives and why each was rejected. State what would make you decide differently (sensitivity). Note reversibility — one-way door vs. two-way door. For high-stakes entries, apply FRP output discipline: what is evidence vs. inference vs. assumption (FRP §7.3)?
 
@@ -117,6 +131,10 @@ Don't passively accept the 0.80 default. Calibrate deliberately:
 ### Model Compilation
 
 Guard against atomization. When fragments accumulate on a subject (>5 entries averaging <150 tokens), synthesize into a coherent `working_model` or `guide` using `sams_merge`. Compilation is model building, not summarization — produce a reusable cognitive schema. Check `merge_generation` — entries merged from already-merged entries risk false coherence.
+
+### State-Manager Extended Protocol
+
+State-manager MUST load `references/working-model-curation.md` when tasked. State-manager's sole focus is state management — the working-model structural protocol (subject assignment, tier split, content evolution) applies to all working_model operations, not just explicit maintenance tasks. The reference contains the decomposition workflow, anti-pattern detection, and quality gate procedures.
 
 ---
 
@@ -258,4 +276,4 @@ Task state-manager with:
 
 For cross-project writes, add `target_project: "<project_id>"` to the entry.
 
-**Entry size**: 100–500 tokens per entry. Lead with the key assertion. Split entries exceeding ~2000 tokens at logical boundaries.
+**Entry size**: 100–700 tokens per entry. Observations and todos tend toward 100–300; working_model and decision entries toward 300–700. Lead with the key assertion. Split entries exceeding ~2000 tokens at logical boundaries.

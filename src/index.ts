@@ -31,7 +31,7 @@ export { NomicEmbeddingProvider, MockEmbeddingProvider, createEmbeddingProvider 
 
 // Scoring (Module 3)
 export {
-  computeRawBaseScore, computeContentGate, computeSubjectHalo,
+  computeRawBaseScore, computeContentGate,
   computeBaseScore, computeImportanceScore, computePhaseBoost, computeStatusMultiplier,
 } from './scoring/relevance.js';
 export { computeStability, computeRetrievalStrength, computeHybridDecay } from './scoring/accessibility.js';

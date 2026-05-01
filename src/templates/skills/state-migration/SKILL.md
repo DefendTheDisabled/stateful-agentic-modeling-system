@@ -227,6 +227,16 @@ If M < N, explain why before proceeding. This creates visible checkpoints that s
 
 Report any ambiguities or low-confidence assignments. Ask whether the classifications feel right before proceeding to the next section.
 
+### Post-Migration Curation
+
+Migration creates verbatim entries — faithful transfer, not structural optimization. After migration completes and the verification gate passes, the migrated working_model entries may need curation:
+
+- **Monolith working-model sections** from markdown files often cover multiple topics in one heading section. Migration correctly transfers them as single entries. Post-migration, apply the Working-Model Curation workflow from `/sams-state-update` to decompose oversized entries at logical boundaries.
+- **Subject_id assignment** during migration uses the heading text or source section name. Post-migration curation may refine subject_ids to follow the subject-per-topic protocol (one subject per concept, tags for grouping).
+- **Tier assignment** during migration follows the injection priority table above. Post-migration review may adjust specific entries — e.g., splitting a 2,000-token ALWAYS_LOADED working_model entry into a 400-token core assertion (ALWAYS_LOADED) and a 1,600-token detail entry (SEARCH_AVAILABLE).
+
+This is NOT part of the migration itself. Migration is complete when the verification gate passes. Curation is a separate, subsequent step — and is ideal, but optional. SAMS's scoring and injection system handles imperfect structure gracefully.
+
 ---
 
 ## Verification Gate

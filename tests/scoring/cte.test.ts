@@ -24,9 +24,6 @@ const DEFAULT_CTE_PARAMS: CTEParams = {
   spacing_normalization: 3.0,
   spacing_clamp: 10.0,
   rs_floor: 0.05,
-  halo_blend_beta: 0.30,
-  halo_blend_beta_dampened: 0.15,
-  halo_dampening_threshold: 7,
   utility_decay_rate: 0.04,
   stability_decay_rate: 0.02,
   utility_prior_strength: 2.0,
@@ -89,7 +86,7 @@ describe('CTE SQL validity', () => {
     expect(sql).toContain('WITH utility_decay AS');
     expect(sql).toContain('stability_base AS');
     expect(sql).toContain('stability_calc AS');
-    expect(sql).toContain('subject_halo AS');
+    expect(sql).not.toContain('subject_halo AS');
     expect(sql).toContain('base_score');
     expect(sql).toContain('ORDER BY base_score DESC');
     expect(sql).toContain('sc.modified_at DESC');
@@ -230,19 +227,17 @@ describe('CTE SQL execution', () => {
     }
   });
 
-  test('CTE includes Subject Halo data', () => {
+  test('CP-038: Subject Halo removed — entries use direct current_retrieval_strength', () => {
     const sql = buildScoringCTE(DEFAULT_CTE_PARAMS);
     const results = db.query(sql).all(CTE_BIND_PARAMS) as any[];
 
-    // Check that subject_entry_count is populated
-    const casemainEntries = results.filter((r: any) =>
-      r.subject_type === 'concept' && r.subject_id === 'case-main'
-    );
-    if (casemainEntries.length > 0) {
-      for (const entry of casemainEntries) {
-        expect(entry.subject_entry_count).toBeGreaterThanOrEqual(1);
-      }
+    // Verify Subject Halo columns are no longer present
+    if (results.length > 0) {
+      expect(results[0]).not.toHaveProperty('max_subject_rs');
+      expect(results[0]).not.toHaveProperty('subject_entry_count');
     }
+    // Verify current_retrieval_strength is still present
+    expect(results[0]).toHaveProperty('current_retrieval_strength');
   });
 });
 

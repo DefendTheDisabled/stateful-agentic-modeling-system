@@ -443,9 +443,6 @@ UPDATE session_agents SET quality_rating = ?1, notes = ?2 WHERE id = ?3;
 | `CONTENT_GATE_FOUNDATIONAL_FLOOR` | 0.40 | Floor for foundational entries |
 | `CONTENT_GATE_DEFAULT_FLOOR` | 0.10 | Floor for non-foundational entries |
 | `PHASE_BOOST_MULTIPLIER` | 1.3 | Phase-match boost |
-| `HALO_BLEND_BETA` | 0.30 | Subject Halo blend (<7 entries) |
-| `HALO_BLEND_BETA_DAMPENED` | 0.15 | Halo dampened (≥7 entries) |
-| `HALO_DAMPENING_THRESHOLD` | 7 | Entry count for dampening |
 
 ### AUDN Dedup
 
