@@ -69,6 +69,9 @@ CREATE TABLE IF NOT EXISTS state_entries (
     access_count            INTEGER NOT NULL DEFAULT 0,
     avg_access_spacing_days REAL,
     access_utility_sum          REAL    NOT NULL DEFAULT 0.0,
+    twu                         REAL    NOT NULL DEFAULT 0.0,
+    twem                        REAL    NOT NULL DEFAULT 0.0,
+    last_twu_session_index      INTEGER,
     last_useful_accessed_at     TEXT,
     avg_useful_spacing_days     REAL,
     negative_feedback_count     INTEGER NOT NULL DEFAULT 0,
@@ -414,9 +417,13 @@ CREATE TRIGGER project_files_fts_update AFTER UPDATE OF chunk_content, section_h
     VALUES (new.id, new.chunk_content, new.section_heading);
 END;
 
--- Auto-update modified_at
+-- Auto-update modified_at (column-specific — CP-042 Change 5)
+-- Only fires on substantive content/metadata changes, NOT scoring-only columns
+-- (twu, twem, storage_strength, access_count, etc.)
 CREATE TRIGGER IF NOT EXISTS state_entries_update_modified
-AFTER UPDATE ON state_entries
+AFTER UPDATE OF title, content, section, tags, type, epistemic_status,
+  confidence, subject_type, subject_id, triggers, injection_priority,
+  foundational, compact_summary ON state_entries
 FOR EACH ROW
 WHEN NEW.modified_at = OLD.modified_at
 BEGIN

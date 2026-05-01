@@ -414,6 +414,23 @@ export const COACTIVATION_REFERENCE_COUNT = 10;
 /** Maximum co-activation boost (§7.5.1) */
 export const MAX_COACTIVATION_BOOST = 0.005;
 
+// ─── Utility Decay (§7.4, CP-042) ───────────────────────────
+
+/** Utility decay rate λ_u — half-life ≈ 17 sessions (CP-042, §7.4) */
+export const UTILITY_DECAY_RATE = 0.04;
+
+/** Stability decay rate λ_s — half-life ≈ 35 sessions (CP-042, §7.4) */
+export const STABILITY_DECAY_RATE = 0.02;
+
+/** Bayesian prior mean μ₀ — conservative baseline for unrated entries (CP-042, §7.4) */
+export const UTILITY_PRIOR_MEAN = 0.30;
+
+/** Bayesian prior strength κ₀ — weight of 2 pseudo-observations (CP-042, §7.4) */
+export const UTILITY_PRIOR_STRENGTH = 2.0;
+
+/** Sessions between passive decay maintenance updates (CP-042, §7.6) */
+export const PASSIVE_DECAY_INTERVAL = 5;
+
 // ─── Utility Feedback (§7.4) ────────────────────────────────
 
 /** Utility boost thresholds and increments */

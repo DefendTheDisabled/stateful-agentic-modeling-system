@@ -32,6 +32,10 @@ import {
   NEGATIVE_DAMPENING_THRESHOLDS, NEGATIVE_DAMPENING_FACTORS,
   STORAGE_STRENGTH_CAP,
   STATE_CROSS_PROJECT_MULTIPLIER,
+  UTILITY_DECAY_RATE,
+  STABILITY_DECAY_RATE,
+  UTILITY_PRIOR_MEAN,
+  UTILITY_PRIOR_STRENGTH,
 } from '../constants.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
 import { cosineSimilarity } from '../utils/math.js';
@@ -733,6 +737,10 @@ function importanceScoreSearch(
       halo_blend_beta: HALO_BLEND_BETA,
       halo_blend_beta_dampened: HALO_BLEND_BETA_DAMPENED,
       halo_dampening_threshold: HALO_DAMPENING_THRESHOLD,
+      utility_decay_rate: UTILITY_DECAY_RATE,
+      stability_decay_rate: STABILITY_DECAY_RATE,
+      utility_prior_strength: UTILITY_PRIOR_STRENGTH,
+      utility_prior_mean: UTILITY_PRIOR_MEAN,
     };
 
     const cteSql = buildSearchCTE(cteParams);
@@ -745,6 +753,11 @@ function importanceScoreSearch(
       $current_session_index: currentSessionIndex,
       $current_phase: currentPhase,
       $imp_limit: limit,
+      // CP-042: Utility decay bind parameters for search CTE
+      $utility_decay_rate: UTILITY_DECAY_RATE,
+      $stability_decay_rate: STABILITY_DECAY_RATE,
+      $utility_prior_strength: UTILITY_PRIOR_STRENGTH,
+      $utility_prior_mean: UTILITY_PRIOR_MEAN,
     };
 
     // invalid_at is already excluded inside stability_base; skip include_archived here.

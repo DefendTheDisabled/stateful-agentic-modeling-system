@@ -67,6 +67,9 @@ interface EntryDBRow {
   access_count: number;
   avg_access_spacing_days: number | null;
   access_utility_sum: number;
+  twu: number;
+  twem: number;
+  last_twu_session_index: number | null;
   last_useful_accessed_at: string | null;
   avg_useful_spacing_days: number | null;
   negative_feedback_count: number;

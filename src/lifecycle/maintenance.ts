@@ -26,6 +26,9 @@ import {
   MERGE_PROTECTION_WINDOW_HOURS,
   PROMOTION_FREQUENCY_THRESHOLD,
   DEMOTION_TIMEOUT_DAYS,
+  UTILITY_DECAY_RATE,
+  STABILITY_DECAY_RATE,
+  PASSIVE_DECAY_INTERVAL,
 } from '../constants.js';
 
 // ─── Types ──────────────────────────────────────────────────
@@ -458,7 +461,33 @@ export async function runProgrammaticMaintenance(
     tasksSkipped.push('spacing_recalculation');
   }
 
-  // ─── Task 8: Federation project pruning (CP-028.06) ────────
+  // ─── Task 8: Passive TWU/TWEM decay (CP-042, §7.6) ────────
+  // Decay TWU/TWEM for entries not rated in PASSIVE_DECAY_INTERVAL sessions.
+  // Keeps stored values approximately current for cheap query-time computation.
+  if (!checkBudget()) {
+    try {
+      const result = db.run(`
+        UPDATE state_entries
+        SET twu  = CASE WHEN twu  * EXP(-?1 * (?4 - last_twu_session_index)) < 0.001 THEN 0.0
+                        ELSE twu  * EXP(-?1 * (?4 - last_twu_session_index)) END,
+            twem = CASE WHEN twem * EXP(-?2 * (?4 - last_twu_session_index)) < 0.001 THEN 0.0
+                        ELSE twem * EXP(-?2 * (?4 - last_twu_session_index)) END,
+            last_twu_session_index = ?4
+        WHERE invalid_at IS NULL
+          AND last_twu_session_index IS NOT NULL
+          AND last_twu_session_index < ?4 - ?3
+          AND (twu > 0.001 OR twem > 0.001)
+      `, [UTILITY_DECAY_RATE, STABILITY_DECAY_RATE, PASSIVE_DECAY_INTERVAL, sessionIndex]);
+      tasksRun.push(`passive_decay:${result.changes}`);
+    } catch {
+      tasksRun.push('passive_decay:error');
+    }
+  } else {
+    budgetExceeded = true;
+    tasksSkipped.push('passive_decay');
+  }
+
+  // ─── Task 9: Federation project pruning (CP-028.06) ────────
   // Delete projects inactive >30 days and their associated data.
   if (!checkBudget()) {
     const fedDb = options?.federationDb ?? null;

@@ -27,6 +27,20 @@ const DEFAULT_CTE_PARAMS: CTEParams = {
   halo_blend_beta: 0.30,
   halo_blend_beta_dampened: 0.15,
   halo_dampening_threshold: 7,
+  utility_decay_rate: 0.04,
+  stability_decay_rate: 0.02,
+  utility_prior_strength: 2.0,
+  utility_prior_mean: 0.30,
+};
+
+/** Standard bind params for CTE queries — includes CP-042 decay parameters */
+const CTE_BIND_PARAMS = {
+  $current_session_index: 25,
+  $current_phase: 'discovery',
+  $utility_decay_rate: 0.04,
+  $stability_decay_rate: 0.02,
+  $utility_prior_strength: 2.0,
+  $utility_prior_mean: 0.30,
 };
 
 let db: Database;
@@ -72,7 +86,8 @@ afterAll(() => {
 describe('CTE SQL validity', () => {
   test('buildScoringCTE produces valid SQL', () => {
     const sql = buildScoringCTE(DEFAULT_CTE_PARAMS);
-    expect(sql).toContain('WITH stability_base AS');
+    expect(sql).toContain('WITH utility_decay AS');
+    expect(sql).toContain('stability_base AS');
     expect(sql).toContain('stability_calc AS');
     expect(sql).toContain('subject_halo AS');
     expect(sql).toContain('base_score');
@@ -133,6 +148,10 @@ describe('CTE SQL execution', () => {
       const results = db.query(sql).all({
         $current_session_index: 25,
         $current_phase: 'discovery',
+        $utility_decay_rate: 0.04,
+        $stability_decay_rate: 0.02,
+        $utility_prior_strength: 2.0,
+        $utility_prior_mean: 0.30,
       });
       expect(results.length).toBeGreaterThan(0);
     }).not.toThrow();
@@ -144,6 +163,10 @@ describe('CTE SQL execution', () => {
       const results = db.query(sql).all({
         $current_session_index: 25,
         $current_phase: 'discovery',
+        $utility_decay_rate: 0.04,
+        $stability_decay_rate: 0.02,
+        $utility_prior_strength: 2.0,
+        $utility_prior_mean: 0.30,
       });
       expect(results.length).toBeGreaterThan(0);
     }).not.toThrow();
@@ -154,6 +177,10 @@ describe('CTE SQL execution', () => {
     const results = db.query(sql).all({
       $current_session_index: 25,
       $current_phase: 'discovery',
+      $utility_decay_rate: 0.04,
+      $stability_decay_rate: 0.02,
+      $utility_prior_strength: 2.0,
+      $utility_prior_mean: 0.30,
     }) as any[];
 
     // Only SEARCH_AVAILABLE entries (not ALWAYS_LOADED)
@@ -163,20 +190,14 @@ describe('CTE SQL execution', () => {
 
   test('search CTE returns all valid entries (including ALWAYS_LOADED)', () => {
     const sql = buildSearchCTE(DEFAULT_CTE_PARAMS);
-    const results = db.query(sql).all({
-      $current_session_index: 25,
-      $current_phase: 'discovery',
-    }) as any[];
+    const results = db.query(sql).all(CTE_BIND_PARAMS) as any[];
 
     expect(results.length).toBe(GOLDEN_ENTRIES.length);
   });
 
   test('scoring CTE produces positive base_score values', () => {
     const sql = buildScoringCTE(DEFAULT_CTE_PARAMS);
-    const results = db.query(sql).all({
-      $current_session_index: 25,
-      $current_phase: 'discovery',
-    }) as any[];
+    const results = db.query(sql).all(CTE_BIND_PARAMS) as any[];
 
     for (const row of results) {
       expect(row.base_score).toBeGreaterThan(0);
@@ -185,10 +206,7 @@ describe('CTE SQL execution', () => {
 
   test('scoring CTE results are ordered by base_score DESC', () => {
     const sql = buildScoringCTE(DEFAULT_CTE_PARAMS);
-    const results = db.query(sql).all({
-      $current_session_index: 25,
-      $current_phase: 'discovery',
-    }) as any[];
+    const results = db.query(sql).all(CTE_BIND_PARAMS) as any[];
 
     for (let i = 1; i < results.length; i++) {
       expect(results[i - 1].base_score).toBeGreaterThanOrEqual(results[i].base_score);
@@ -197,13 +215,10 @@ describe('CTE SQL execution', () => {
 
   test('null current_phase: no phase boost applied', () => {
     const sql = buildScoringCTE(DEFAULT_CTE_PARAMS);
-    const withPhase = db.query(sql).all({
-      $current_session_index: 25,
-      $current_phase: 'discovery',
-    }) as any[];
+    const withPhase = db.query(sql).all(CTE_BIND_PARAMS) as any[];
 
     const withoutPhase = db.query(sql).all({
-      $current_session_index: 25,
+      ...CTE_BIND_PARAMS,
       $current_phase: null,
     }) as any[];
 
@@ -217,10 +232,7 @@ describe('CTE SQL execution', () => {
 
   test('CTE includes Subject Halo data', () => {
     const sql = buildScoringCTE(DEFAULT_CTE_PARAMS);
-    const results = db.query(sql).all({
-      $current_session_index: 25,
-      $current_phase: 'discovery',
-    }) as any[];
+    const results = db.query(sql).all(CTE_BIND_PARAMS) as any[];
 
     // Check that subject_entry_count is populated
     const casemainEntries = results.filter((r: any) =>
@@ -240,10 +252,7 @@ describe('CTE SQL execution', () => {
 describe('CTE output columns', () => {
   test('scoring CTE includes raw_base_score column', () => {
     const sql = buildScoringCTE(DEFAULT_CTE_PARAMS);
-    const results = db.query(sql).all({
-      $current_session_index: 25,
-      $current_phase: 'discovery',
-    }) as any[];
+    const results = db.query(sql).all(CTE_BIND_PARAMS) as any[];
 
     expect(results[0]).toHaveProperty('raw_base_score');
     expect(results[0]).toHaveProperty('base_score');
@@ -253,10 +262,7 @@ describe('CTE output columns', () => {
 
   test('search CTE includes importance_score column', () => {
     const sql = buildSearchCTE(DEFAULT_CTE_PARAMS);
-    const results = db.query(sql).all({
-      $current_session_index: 25,
-      $current_phase: 'discovery',
-    }) as any[];
+    const results = db.query(sql).all(CTE_BIND_PARAMS) as any[];
 
     expect(results[0]).toHaveProperty('importance_score');
   });

@@ -342,6 +342,73 @@ const MIGRATIONS: Migration[] = [
       }
     },
   },
+  {
+    version: 6,
+    name: 'cp042_utility_decay_twu_twem',
+    apply: (db: Database) => {
+      // CP-042: Add TWU/TWEM columns for time-weighted utility decay.
+      // Order matters:
+      // 1. Add columns
+      // 2. Scope the modified_at trigger (BEFORE backfill — old trigger would corrupt modified_at)
+      // 3. Compute max session index
+      // 4. Backfill TWU/TWEM from retrieval_feedback
+
+      // Step 1: Add columns (wrap in try/catch for fresh DBs that already have them)
+      for (const stmt of [
+        `ALTER TABLE state_entries ADD COLUMN twu REAL NOT NULL DEFAULT 0.0`,
+        `ALTER TABLE state_entries ADD COLUMN twem REAL NOT NULL DEFAULT 0.0`,
+        `ALTER TABLE state_entries ADD COLUMN last_twu_session_index INTEGER`,
+      ]) {
+        try {
+          db.exec(stmt);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!msg.includes('duplicate column')) throw err;
+        }
+      }
+
+      // Step 2: Scope the modified_at trigger BEFORE backfill (Change 5)
+      // Must happen first — otherwise the old unscoped trigger fires on the
+      // backfill UPDATE, overwriting modified_at on every valid entry.
+      db.exec(`DROP TRIGGER IF EXISTS state_entries_update_modified`);
+      db.exec(`
+        CREATE TRIGGER IF NOT EXISTS state_entries_update_modified
+        AFTER UPDATE OF title, content, section, tags, type, epistemic_status,
+          confidence, subject_type, subject_id, triggers, injection_priority,
+          foundational, compact_summary ON state_entries
+        FOR EACH ROW
+        WHEN NEW.modified_at = OLD.modified_at
+        BEGIN
+            UPDATE state_entries SET modified_at = datetime('now') WHERE id = NEW.id;
+        END
+      `);
+
+      // Step 3: Compute max session index for decay calculation (no session during startup)
+      const maxRow = db.query<{ max_idx: number | null }, []>(
+        `SELECT MAX(session_index) AS max_idx FROM sessions`
+      ).get();
+      const currentSession = maxRow?.max_idx ?? 1;
+
+      // Step 4: Backfill from retrieval_feedback using joined CTE (avoids correlated subquery)
+      db.query(`
+        WITH rating_ages AS (
+          SELECT rf.state_entry_id, rf.useful_score,
+            CASE
+              WHEN s.session_index IS NOT NULL THEN MAX(0, ?1 - s.session_index)
+              ELSE MAX(0, CAST((julianday('now') - julianday(rf.created_at)) AS INTEGER) + 1)
+            END AS age
+          FROM retrieval_feedback rf
+          LEFT JOIN sessions s ON s.id = rf.session_id
+          WHERE rf.useful_score >= 0.1
+        )
+        UPDATE state_entries SET
+          twu = COALESCE((SELECT SUM(ra.useful_score * EXP(-0.04 * ra.age)) FROM rating_ages ra WHERE ra.state_entry_id = state_entries.id), 0.0),
+          twem = COALESCE((SELECT SUM(EXP(-0.02 * ra.age)) FROM rating_ages ra WHERE ra.state_entry_id = state_entries.id), 0.0),
+          last_twu_session_index = ?1
+        WHERE invalid_at IS NULL
+      `).run(currentSession);
+    },
+  },
 ];
 
 /**

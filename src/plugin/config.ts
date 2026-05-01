@@ -30,6 +30,11 @@ import {
   BACKUP_SESSION_INTERVAL,
   BACKUP_MAX_AGE_DAYS,
   BACKUP_MAX_COUNT,
+  UTILITY_DECAY_RATE,
+  STABILITY_DECAY_RATE,
+  UTILITY_PRIOR_MEAN,
+  UTILITY_PRIOR_STRENGTH,
+  PASSIVE_DECAY_INTERVAL,
 } from '../constants.js';
 
 // ─── SamsConfig Interface ────────────────────────────────────
@@ -88,6 +93,16 @@ export interface SamsConfig {
   backup_max_count: number;
   /** CP-027: Custom backup directory path (null = default .state/backups/) */
   backup_path: string | null;
+  /** CP-042: Utility decay rate λ_u — half-life ≈ 17 sessions (§7.4) */
+  utility_decay_rate: number;
+  /** CP-042: Stability decay rate λ_s — half-life ≈ 35 sessions (§7.4) */
+  stability_decay_rate: number;
+  /** CP-042: Bayesian prior mean μ₀ — conservative baseline for unrated entries (§7.4) */
+  utility_prior_mean: number;
+  /** CP-042: Bayesian prior strength κ₀ — weight of 2 pseudo-observations (§7.4) */
+  utility_prior_strength: number;
+  /** CP-042: Sessions between passive decay maintenance updates (§7.6) */
+  passive_decay_interval: number;
 }
 
 // ─── Defaults ────────────────────────────────────────────────
@@ -119,6 +134,12 @@ const CONFIG_DEFAULTS: SamsConfig = {
   backup_max_age_days: BACKUP_MAX_AGE_DAYS,
   backup_max_count: BACKUP_MAX_COUNT,
   backup_path: null,
+  // CP-042: Utility decay configuration
+  utility_decay_rate: UTILITY_DECAY_RATE,
+  stability_decay_rate: STABILITY_DECAY_RATE,
+  utility_prior_mean: UTILITY_PRIOR_MEAN,
+  utility_prior_strength: UTILITY_PRIOR_STRENGTH,
+  passive_decay_interval: PASSIVE_DECAY_INTERVAL,
 };
 
 // ─── JSON Reading ────────────────────────────────────────────
@@ -161,6 +182,12 @@ const DEFAULT_SAMS_JSON = {
   backup_max_age_days: 7,
   backup_max_count: 10,
   backup_path: null as string | null,
+  // CP-042: Utility decay defaults
+  utility_decay_rate: 0.04,
+  stability_decay_rate: 0.02,
+  utility_prior_mean: 0.30,
+  utility_prior_strength: 2.0,
+  passive_decay_interval: 5,
 };
 
 /**
@@ -337,6 +364,12 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     backup_max_age_days: mergeNumber(config.backup_max_age_days, overrides.backup_max_age_days, 1, 365),
     backup_max_count: mergeNumber(config.backup_max_count, overrides.backup_max_count, 1, 100),
     backup_path: typeof overrides.backup_path === 'string' ? overrides.backup_path : config.backup_path,
+    // CP-042: Utility decay configuration
+    utility_decay_rate: mergeNumber(config.utility_decay_rate, overrides.utility_decay_rate, 0.01, 0.20),
+    stability_decay_rate: mergeNumber(config.stability_decay_rate, overrides.stability_decay_rate, 0.01, 0.20),
+    utility_prior_mean: mergeNumber(config.utility_prior_mean, overrides.utility_prior_mean, 0.10, 0.50),
+    utility_prior_strength: mergeNumber(config.utility_prior_strength, overrides.utility_prior_strength, 0.5, 10.0),
+    passive_decay_interval: mergeNumber(config.passive_decay_interval, overrides.passive_decay_interval, 1, 20),
   };
 }
 

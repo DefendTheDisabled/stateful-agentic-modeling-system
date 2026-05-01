@@ -35,6 +35,10 @@ import {
   MODE1_INJECTION_SS_INCREMENT,
   INACTIVITY_RESUME_THRESHOLD_DAYS,
   INACTIVITY_WEIGHTS,
+  UTILITY_DECAY_RATE,
+  STABILITY_DECAY_RATE,
+  UTILITY_PRIOR_MEAN,
+  UTILITY_PRIOR_STRENGTH,
 } from '../constants.js';
 import { buildInjectionCTE } from '../scoring/cte.js';
 import { computeContentGate } from '../scoring/relevance.js';
@@ -473,6 +477,10 @@ async function scoreTier2(
     halo_blend_beta: 0.30,
     halo_blend_beta_dampened: 0.15,
     halo_dampening_threshold: 7,
+    utility_decay_rate: UTILITY_DECAY_RATE,
+    stability_decay_rate: STABILITY_DECAY_RATE,
+    utility_prior_strength: UTILITY_PRIOR_STRENGTH,
+    utility_prior_mean: UTILITY_PRIOR_MEAN,
     weight_overrides: weightOverrides,
   };
 
@@ -498,11 +506,15 @@ async function scoreTier2(
     ORDER BY ij.base_score DESC, ij.modified_at DESC, ij.entry_id ASC
   `;
 
-  const rows = db.query<ScoredRow, { $current_session_index: number; $current_phase: string | null }>(
+  const rows = db.query<ScoredRow, Record<string, any>>(
     injectionSql
   ).all({
     $current_session_index: currentSessionIndex,
     $current_phase: currentPhase,
+    $utility_decay_rate: UTILITY_DECAY_RATE,
+    $stability_decay_rate: STABILITY_DECAY_RATE,
+    $utility_prior_strength: UTILITY_PRIOR_STRENGTH,
+    $utility_prior_mean: UTILITY_PRIOR_MEAN,
   });
 
   // Compute content_gate if user_prompt is provided

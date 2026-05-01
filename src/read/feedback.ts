@@ -29,6 +29,8 @@ import {
   NEGATIVE_DAMPENING_FACTORS,
   UTILITY_THRESHOLD,
   MARGINAL_THRESHOLD,
+  UTILITY_DECAY_RATE,
+  STABILITY_DECAY_RATE,
 } from '../constants.js';
 import { ValidationError } from '../errors.js';
 import { resolveEntryIds } from './tools.js';
@@ -39,6 +41,9 @@ interface FeedbackEntryRow {
   entry_id: string;
   access_count: number;
   access_utility_sum: number;
+  twu: number;
+  twem: number;
+  last_twu_session_index: number | null;
   storage_strength: number;
   negative_feedback_count: number;
   last_accessed_at: string | null;
@@ -108,8 +113,8 @@ export function rateRetrieval(
 
   // Look up entry
   const entry = db.query<FeedbackEntryRow, [string]>(
-    `SELECT id, entry_id, access_count, access_utility_sum, storage_strength,
-            negative_feedback_count, last_accessed_at, last_useful_accessed_at,
+    `SELECT id, entry_id, access_count, access_utility_sum, twu, twem, last_twu_session_index,
+            storage_strength, negative_feedback_count, last_accessed_at, last_useful_accessed_at,
             last_useful_accessed_session_index, avg_session_gap, avg_useful_spacing_days
      FROM state_entries WHERE entry_id = ?`
   ).get(resolvedEntryId);
@@ -127,10 +132,27 @@ export function rateRetrieval(
   let accessUtilitySumAfter = accessUtilitySumBefore;
   let ratingZone: string;
 
+  // CP-042: Track TWU/TWEM before/after
+  const twuBefore = entry.twu;
+  const twemBefore = entry.twem;
+  let twuAfter = twuBefore;
+  let twemAfter = twemBefore;
+
   if (input.useful_score >= UTILITY_THRESHOLD) {
     // ─── Useful retrieval path (≥0.1) ───
     // Step 1: Increment access_utility_sum by useful_score (raw, not tiered)
     accessUtilitySumAfter = accessUtilitySumBefore + input.useful_score;
+
+    // CP-042: Decay existing TWU/TWEM to current session before adding new rating
+    // Session index fallback: if unavailable, use entry's last_twu_session_index (deltaS=0)
+    const effectiveSessionIndex = currentSessionIndex ?? entry.last_twu_session_index;
+    const deltaS = effectiveSessionIndex !== null
+      ? Math.max(0, effectiveSessionIndex - (entry.last_twu_session_index ?? effectiveSessionIndex))
+      : 0;
+    const decayedTwu = entry.twu * Math.exp(-UTILITY_DECAY_RATE * deltaS);
+    const decayedTwem = entry.twem * Math.exp(-STABILITY_DECAY_RATE * deltaS);
+    twuAfter = decayedTwu + input.useful_score;
+    twemAfter = decayedTwem + 1.0;
 
     // Step 4: Apply storage_strength boost per utility tier
     if (input.useful_score >= UTILITY_BOOSTS.high.threshold) {
@@ -146,14 +168,21 @@ export function rateRetrieval(
 
     // Step 2+3: Update utility metrics and session spacing
     // CP-041: Base updates apply to ALL useful ratings (≥0.1)
+    // CP-042: TWU/TWEM update applies to ALL useful ratings (before marginal split)
     const updateParts: string[] = [
       'access_utility_sum = ?',
+      'twu = ?',
+      'twem = ?',
+      'last_twu_session_index = ?',
       'storage_strength = ?',
       'access_count = access_count + 1',
       'last_accessed_at = ?',
     ];
     const updateParams: (string | number | null)[] = [
       accessUtilitySumAfter,
+      twuAfter,
+      twemAfter,
+      currentSessionIndex ?? entry.last_twu_session_index,
       storageStrengthAfter,
       now,
     ];
@@ -274,6 +303,10 @@ export function rateRetrieval(
     storage_strength_after: storageStrengthAfter,
     access_utility_sum_before: accessUtilitySumBefore,
     access_utility_sum_after: accessUtilitySumAfter,
+    twu_before: twuBefore,
+    twu_after: twuAfter,
+    twem_before: twemBefore,
+    twem_after: twemAfter,
     reason_logged: input.reason != null,
   };
 }

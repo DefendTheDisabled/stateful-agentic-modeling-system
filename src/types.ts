@@ -268,6 +268,9 @@ export interface StateEntry {
   access_count: number;
   avg_access_spacing_days: number | null;
   access_utility_sum: number;
+  twu: number;
+  twem: number;
+  last_twu_session_index: number | null;
   last_useful_accessed_at: string | null;
   avg_useful_spacing_days: number | null;
   negative_feedback_count: number;
@@ -356,6 +359,14 @@ export interface CTEParams {
   halo_blend_beta: number;
   halo_blend_beta_dampened: number;
   halo_dampening_threshold: number;
+  /** CP-042: Utility decay rate λ_u for TWU computation */
+  utility_decay_rate: number;
+  /** CP-042: Stability decay rate λ_s for TWEM computation */
+  stability_decay_rate: number;
+  /** CP-042: Bayesian prior strength κ₀ */
+  utility_prior_strength: number;
+  /** CP-042: Bayesian prior mean μ₀ */
+  utility_prior_mean: number;
   /** CP-031.01: Optional weight overrides for Cold Start Scenario C (§6.6) */
   weight_overrides?: {
     retrieval_strength: number;
@@ -747,6 +758,10 @@ export interface RateRetrievalOutput {
   storage_strength_after: number;
   access_utility_sum_before: number;
   access_utility_sum_after: number;
+  twu_before: number;
+  twu_after: number;
+  twem_before: number;
+  twem_after: number;
   reason_logged: boolean;
 }
 
