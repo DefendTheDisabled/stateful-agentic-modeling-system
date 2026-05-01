@@ -6,7 +6,7 @@
  * - Semantic component (cosine_similarity) in hybrid/semantic modes
  * - Backward compatibility with trigger mode
  * - getWeightProfile
- * - Semantic novelty gate: pass-through without embeddings, suppression at ≥0.85, pass-through below
+ * - Semantic novelty gate: pass-through without embeddings, suppression at ≥0.90, pass-through below
  */
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
@@ -21,7 +21,6 @@ import {
 import type { ScoredCandidate } from '../../src/activation/scoring.js';
 import type { StimulusCandidate } from '../../src/activation/stimulus.js';
 import type { SessionContext, EpistemicStatus, EmbeddingProvider } from '../../src/types.js';
-import { effectiveConfidence, statusMultiplier } from '../../src/utils/scoring-helpers.js';
 import { applySchema } from '../../src/core/schema.js';
 import { generateDeterministicVector } from '../fixtures/mock-embeddings.js';
 import {
@@ -237,7 +236,7 @@ describe('scoreActivation (mode-based)', () => {
     expect(scored.activation_score).toBeGreaterThan(0.2 * normalizeFtsRank(-3.20) + 0.5 * 0.75);
   });
 
-  test('effective_activation applies confidence and status multipliers in all modes', () => {
+  test('effective_activation equals activation_score in all modes (CP-043)', () => {
     const candidate = makeCandidate({
       fts_rank: -2.10,
       trigger_match: 1.0,
@@ -249,9 +248,8 @@ describe('scoreActivation (mode-based)', () => {
 
     const scored = scoreActivation(candidate, ctx, 'hybrid');
 
-    const effConf = effectiveConfidence(0.92);
-    const statusMult = statusMultiplier('verified');
-    expect(scored.effective_activation).toBeCloseTo(scored.activation_score * effConf * statusMult, 4);
+    // CP-043: Mode 2 uses raw activation_score — no confidence/status multipliers
+    expect(scored.effective_activation).toBe(scored.activation_score);
   });
 });
 
@@ -355,13 +353,13 @@ describe('semanticNoveltyGate via applyGates', () => {
   test('threshold gate still applies after novelty gate', () => {
     const candidates = [
       makeScoredCandidate({ entry_id: 'entry-A', effective_activation: 0.80 }),
-      makeScoredCandidate({ entry_id: 'entry-B', effective_activation: 0.50 }), // Below threshold
-      makeScoredCandidate({ entry_id: 'entry-C', effective_activation: 0.65 }), // At threshold
+      makeScoredCandidate({ entry_id: 'entry-B', effective_activation: 0.30 }), // Below threshold (0.30 < 0.45)
+      makeScoredCandidate({ entry_id: 'entry-C', effective_activation: 0.45 }), // At threshold
     ];
 
     const surviving = applyGates(db, candidates, ctx, null, false);
 
-    // entry-B should be filtered by threshold gate (0.50 < 0.65)
+    // entry-B should be filtered by threshold gate (0.30 < 0.45)
     expect(surviving.length).toBe(2);
     expect(surviving.map(c => c.entry_id)).toContain('entry-A');
     expect(surviving.map(c => c.entry_id)).toContain('entry-C');

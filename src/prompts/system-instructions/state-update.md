@@ -45,11 +45,16 @@ on_behalf_of_actor_id: <your agent designation — e.g., "Principal-Opus">
 
 **State entries** — for each entry, provide content, type, title, and metadata as guided by `/sams-state-update`. The skill's entry-type reasoning profiles detail content structure and metadata requirements per type. For cross-project entries, include `target_project` with the target project's ID.
 
-**Retrieval ratings** — for SAMS entries you used this session:
-- `entry_id` — the SAMS data-object ID (e.g., `statemodel:42`)
-- `useful_score` — holistic 0.0–1.0 rating
-- `retrieval_mode` — how you received it: `context` (Mode 1 injection), `activation` (Mode 2), `search` (Mode 3), `direct_get`
-- `reason` — brief explanation (optional but valuable for calibration)
+**Retrieval ratings** — rate entries you found useful during your session. Every positive rating teaches the relevance engine what state matters. Entries you don't rate naturally deprioritize over time through the decay system.
+
+Rate these events:
+- **Mode 2 activations you retrieve** — when `<sams:activation>` surfaces an entry and you retrieve it
+- **Mode 3 deliberate retrievals** — when you proactively use `sams_search` or `sams_get_state`
+- **Mode 1 entries you actively used** — injected entries that directly informed decisions (0.7-1.0) or provided useful background (0.4-0.69)
+
+Per rating: `entry_id`, `useful_score` (0.0–1.0), `retrieval_mode` (`context`, `activation`, `search`, `direct_get`). Optional: `reason`.
+
+No volume floor — rate where you have genuine signal. Skip entries you didn't notice or engage with.
 
 **Agent assessments** — when your request includes Session Performance entries (`type: 'agent_state'`, `section: 'Session Performance'`), also include structured `agent_assessments` for the `session_agents` table (SPEC §9.4.6 Dual Output Protocol). See `/sams-state-update` for the format and field mapping.
 

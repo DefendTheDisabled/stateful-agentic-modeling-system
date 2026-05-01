@@ -15,8 +15,8 @@ import { LAPLACE_SMOOTHING_ALPHA, LAPLACE_SMOOTHING_SCALE, STATUS_MULTIPLIERS } 
  * Formula: effective_confidence = 0.95 × stored + 0.025
  * Bounds: [0.025, 0.975]
  * 
- * Used in: base_score (§6.2), final_score (§5.2 step 6), effective_activation (§6.11.2)
- * No exemptions — including activation scoring (HM-03-010).
+ * Used in: base_score (§6.2), final_score (§5.2 step 6)
+ * Activation scoring (§6.11.2) uses raw activation_score directly, without these multipliers.
  */
 export function effectiveConfidence(stored: number): number {
   return LAPLACE_SMOOTHING_SCALE * stored + LAPLACE_SMOOTHING_ALPHA;

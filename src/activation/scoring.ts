@@ -7,12 +7,15 @@
  * Formula (§6.11.2):
  *   activation_score = w_trigger × trigger_match
  *                    + w_keyword × fts5_rank_normalized
- *                    + w_semantic × cosine_similarity     (Phase 2 only)
+ *                    + w_semantic × cosine_similarity     (hybrid/semantic modes)
  *                    + subject_activation_bonus
- *   effective_activation = activation_score × effectiveConfidence × statusMultiplier
+ *   effective_activation = activation_score  (raw match quality — no confidence/status multipliers)
  *
- * ⚠ Use effectiveConfidence() and statusMultiplier() from scoring-helpers — do NOT duplicate
- * ⚠ Subject-match alone CANNOT cross 0.65 in trigger mode (Decision 46, HM-06-004)
+ * Mode 2 is discovery, not curation. Asymmetric cost: missing a relevant entry is worse
+ * than surfacing a low-confidence one. Confidence/status multipliers remain in Mode 1
+ * injection scoring (§6.2) and Mode 3 search scoring (§5.2).
+ *
+ * ⚠ Subject-match alone CANNOT cross 0.45 in trigger mode (Decision 46, HM-06-004)
  * ⚠ Awareness gate: injection_log.still_in_context = 1 entries locked out (HM-06-006)
  */
 
@@ -27,7 +30,6 @@ import {
   NOVELTY_GATE_THRESHOLD,
   SUBJECT_ACTIVATION_BONUS,
 } from '../constants.js';
-import { effectiveConfidence, statusMultiplier } from '../utils/scoring-helpers.js';
 import { samsDebug } from '../core/debug.js';
 import { cosineSimilarity } from '../utils/math.js';
 
@@ -138,7 +140,7 @@ export function getEffectiveWeights(
  *                    + keyword_weight × fts5_rank_normalized
  *                    + semantic_weight × cosine_similarity  (hybrid/semantic modes)
  *                    + subject_activation_bonus
- *   effective_activation = activation_score × effectiveConfidence × statusMultiplier
+ *   effective_activation = activation_score  (raw match quality, no multipliers — CP-043)
  *
  * For subject-match candidates (no FTS5 hit), keyword_contribution = 0.0
  * regardless of fts_rank normalization (§6.11.2).
@@ -176,10 +178,8 @@ export function scoreActivation(
   // Activation score
   const activationScore = triggerComponent + keywordComponent + semanticComponent + subjectBonus;
 
-  // Effective activation (§6.11.2)
-  const effConf = effectiveConfidence(candidate.confidence);
-  const statusMult = statusMultiplier(candidate.epistemic_status);
-  const effectiveAct = activationScore * effConf * statusMult;
+  // Effective activation (§6.11.2, CP-043: raw match quality, no multipliers)
+  const effectiveAct = activationScore;
 
   return {
     id: candidate.id,
@@ -209,9 +209,9 @@ export function scoreActivation(
  * 1. **Awareness gate**: entries with injection_log.still_in_context = 1
  *    are locked out (unless version changed). Already applied in stimulus
  *    detection SQL — this function handles the semantic novelty and threshold gates.
- * 2. **Semantic novelty gate**: entries with cosine ≥ 0.85 to any in-context
+ * 2. **Semantic novelty gate**: entries with cosine ≥ 0.90 to any in-context
  *    entry are suppressed. Degrades to awareness-only when embeddings unavailable.
- * 3. **Threshold gate**: effective_activation must be ≥ ACTIVATION_THRESHOLD (0.65).
+ * 3. **Threshold gate**: effective_activation must be ≥ ACTIVATION_THRESHOLD (0.45).
  */
 export function applyGates(
   db: Database,
@@ -237,7 +237,7 @@ export function applyGates(
 /**
  * Semantic novelty gate (§6.11.3).
  *
- * When embeddings + vec0 are available: suppresses candidates with cosine ≥ 0.85
+ * When embeddings + vec0 are available: suppresses candidates with cosine ≥ 0.90
  * to any entry already in context (semantically redundant).
  *
  * Degradation: when embeddings or vec0 unavailable, returns all candidates
@@ -324,8 +324,8 @@ function semanticNoveltyGate(
       }
     }
 
-    // Step 4: Suppress if maxSim ≥ NOVELTY_GATE_THRESHOLD (0.85)
-    // novelty = 1.0 - maxSim; suppress if novelty < 0.15 (i.e., maxSim ≥ 0.85)
+    // Step 4: Suppress if maxSim ≥ NOVELTY_GATE_THRESHOLD (0.90)
+    // novelty = 1.0 - maxSim; suppress if novelty < 0.10 (i.e., maxSim ≥ 0.90)
     return maxSim < NOVELTY_GATE_THRESHOLD;
   });
 }

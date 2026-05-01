@@ -139,17 +139,35 @@ State-manager cannot discover your identity at runtime. Without attribution, wri
 
 ## Retrieval Ratings
 
-Include retrieval ratings alongside state entries in the same state-manager request. You are training the state system — each rating teaches SAMS what "useful state" looks like for this project.
+Include retrieval ratings alongside state entries in the same state-manager request. Each rating teaches the relevance engine what state is useful for this project.
 
-**What to rate**: Entries injected into your context, surfaced via Mode 2 notifications, or retrieved via search. Rate where you have genuine signal — not every entry.
+**What to rate**: Rate entries you found useful during your session. Every positive
+rating teaches the relevance engine what state matters. Entries you don't rate
+naturally deprioritize over time through the decay system.
 
-| Score | Meaning | Effect |
-|-------|---------|--------|
-| 0.9–1.0 | Essential — directly drove decisions | Boosts storage_strength |
-| 0.7–0.89 | Very useful — informed approach | Boosts storage_strength |
-| 0.4–0.69 | Somewhat useful — background context | Moderate boost |
-| 0.1–0.39 | Marginal — present but didn't inform | No effect |
-| 0.0–0.09 | Not useful — irrelevant or outdated | Triggers dampening |
+1. **Mode 2 activations you retrieve** — when a `<sams:activation>` notification
+   surfaces an entry and you retrieve it, rate its utility.
+
+2. **Mode 3 deliberate retrievals** — when you proactively use `sams_search` or
+   `sams_get_state`, rate what you retrieved.
+
+3. **Mode 1 entries you actively used** — injected entries that directly informed
+   decisions, grounded analysis, or shaped your approach (score 0.7-1.0). Entries
+   that provided useful background context (score 0.4-0.69).
+
+| Score | When to use | Ranking Effect |
+|-------|-------------|----------------|
+| 0.7–1.0 | Directly informed decisions or analysis | Strongly boosts entry ranking |
+| 0.4–0.69 | Provided useful background context | Moderately boosts ranking |
+| 0.1–0.39 | Marginally relevant — noticed but barely used | Minimal effect — signals awareness without strong endorsement |
+
+Entries not receiving positive ratings naturally deprioritize over time through
+the decay system — no negative ratings needed.
+
+**No volume floor** — rate where you have genuine signal. Volume targets create
+padding pressure; event-driven rating produces higher-quality signal.
+
+**What to skip**: Entries you genuinely didn't notice or engage with.
 
 Per rating: `entry_id`, `useful_score`, `retrieval_mode` (one of: `context`, `activation`, `search`, `direct_get`). Optional: `reason` (recommended for scores below 0.3).
 

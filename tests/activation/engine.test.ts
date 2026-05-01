@@ -98,7 +98,7 @@ function makeSessionContext(overrides?: Partial<SessionContext>): SessionContext
  * CP-035 Bug C fix: FTS5 BM25 requires multiple documents for meaningful IDF scores.
  * With only 1 document, every term has IDF ≈ 0 → BM25 ≈ 0. Under the corrected
  * normalization (|r|/(1+|r|)), near-zero ranks correctly produce near-zero scores,
- * so trigger-only matches may not cross the 0.65 threshold.
+ * so trigger-only matches may not cross the 0.45 threshold.
  *
  * Seed unrelated "noise" entries so the matching entry's terms become discriminative.
  */
@@ -358,12 +358,12 @@ describe('standard activation', () => {
       ctx,
     );
 
-    // Subject-match alone should not cross 0.65 threshold in trigger mode
+    // Subject-match alone should not cross 0.45 threshold in trigger mode
     if (result) {
       const subjectEntry = result.entries.find(e => e.entry_id === 'std-005');
-      // Either entry not present, or its effective_activation < 0.65
+      // Either entry not present, or its effective_activation < 0.45
       if (subjectEntry) {
-        expect(subjectEntry.effective_activation).toBeGreaterThanOrEqual(0.65);
+        expect(subjectEntry.effective_activation).toBeGreaterThanOrEqual(0.45);
         // If it somehow appears, verify it had more than just subject match
         expect(subjectEntry.match_sources).not.toEqual(['subject']);
       }
@@ -419,7 +419,7 @@ describe('formatActivationNotification', () => {
     ];
 
     const notification = formatActivationNotification(entries, 5, 'test_topic', 3);
-    expect(notification).toContain('1 of 5 relevant entries shown');
+    expect(notification).toContain('1 of 5 entries relevant to your current topic');
     expect(notification).toContain('of_total="5"');
   });
 

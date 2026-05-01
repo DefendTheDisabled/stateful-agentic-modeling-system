@@ -70,7 +70,9 @@ function formatData(data?: Record<string, unknown>): string {
 
     if (Array.isArray(value)) {
       if (value.length === 0) continue;
-      const preview = value.slice(0, 3).join(',');
+      const preview = value.slice(0, 3).map(v =>
+        typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v),
+      ).join(',');
       const suffix = value.length > 3 ? `...+${value.length - 3}` : '';
       parts.push(`${key}=[${preview}${suffix}]`);
     } else if (typeof value === 'object') {

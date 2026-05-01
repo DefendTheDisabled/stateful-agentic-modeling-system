@@ -193,7 +193,7 @@ export const HALO_BLEND_BETA_DAMPENED = 0.15;
 export const HALO_DAMPENING_THRESHOLD = 7;
 
 /** Subject activation bonus for subject_id match in activation (§6.11.2) */
-export const SUBJECT_ACTIVATION_BONUS = 0.3;
+export const SUBJECT_ACTIVATION_BONUS = 0.05;
 
 /** Default injection token budget (§5.1) */
 export const DEFAULT_MAX_INJECTION_TOKENS = 25000;
@@ -201,13 +201,13 @@ export const DEFAULT_MAX_INJECTION_TOKENS = 25000;
 // ─── Activation Engine Parameters (Module 6.11, §6.11) ───────
 
 /** Activation threshold — effective_activation must exceed this (§6.11.3) */
-export const ACTIVATION_THRESHOLD = 0.65;
+export const ACTIVATION_THRESHOLD = 0.45;
 
 /** Sliding window: number of recent user messages for activation (§6.11.1, HM-06-002) */
 export const ACTIVATION_KEYWORD_WINDOW = 5;
 
 /** Novelty gate cosine threshold — suppress as redundant when exceeded (§6.11.3) */
-export const NOVELTY_GATE_THRESHOLD = 0.85;
+export const NOVELTY_GATE_THRESHOLD = 0.90;
 
 /** Per-notification token budget (§6.11.3) */
 export const ACTIVATION_NOTIFICATION_TOKEN_BUDGET = 500;

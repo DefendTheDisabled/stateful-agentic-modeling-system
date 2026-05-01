@@ -28,6 +28,7 @@ import {
   SEMANTIC_CANDIDATE_LIMIT,
   SEMANTIC_COSINE_THRESHOLD,
   DEFAULT_ACTIVATION_READ_TOOLS,
+  FTS5_WEIGHTS,
 } from '../constants.js';
 import { sanitizeFTS5Query, buildFTS5MatchExpr } from '../utils/fts5.js';
 import { samsDebug } from '../core/debug.js';
@@ -308,7 +309,7 @@ export async function detectStimulusFromTurns(
              se.triggers, se.tags, se.section,
              se.confidence, se.epistemic_status, se.injection_priority,
              se.subject_type, se.subject_id,
-             bm25(state_entries_fts, 5.0, 0.5, 2.0, 3.0, 4.0) AS fts_rank
+             bm25(state_entries_fts, ${FTS5_WEIGHTS.title}, ${FTS5_WEIGHTS.content}, ${FTS5_WEIGHTS.section}, ${FTS5_WEIGHTS.tags}, ${FTS5_WEIGHTS.triggers}) AS fts_rank
       FROM state_entries_fts
       JOIN state_entries se ON se.id = state_entries_fts.rowid
       WHERE state_entries_fts MATCH ?
@@ -512,7 +513,7 @@ export function detectStimulus(
            se.triggers, se.tags, se.section,
            se.confidence, se.epistemic_status, se.injection_priority,
            se.subject_type, se.subject_id,
-           bm25(state_entries_fts, 5.0, 0.5, 2.0, 3.0, 4.0) AS fts_rank
+           bm25(state_entries_fts, ${FTS5_WEIGHTS.title}, ${FTS5_WEIGHTS.content}, ${FTS5_WEIGHTS.section}, ${FTS5_WEIGHTS.tags}, ${FTS5_WEIGHTS.triggers}) AS fts_rank
     FROM state_entries_fts
     JOIN state_entries se ON se.id = state_entries_fts.rowid
     WHERE state_entries_fts MATCH ?

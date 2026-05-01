@@ -39,3 +39,11 @@ Files in `_dev-registry/` and files matching `*.sams-registry.*` or `*.sams-road
 ### Cross-Project State & Registry
 
 When you identify state-worthy findings about another project, include `target_project` in your state-manager task payload. A global TODO/IDEA/OBS/PLAN registry exists in the federation database — discuss TODO-worthy items with the user before requesting entry. State-manager handles both cross-project writes and registry entries.
+
+### State Retrieval
+
+The Available State Index at the bottom of injected state shows entries not included
+in the injection budget. When your current task involves a topic where these entries
+appear relevant — or when a `<sams:activation>` notification surfaces a specific
+entry — retrieve it via `sams_get_state(id)` or `sams_search`. If what you retrieve
+shapes your work, record that by rating its utility.

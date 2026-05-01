@@ -263,7 +263,7 @@ export function resetInjectionLogForCompaction(db: Database, sessionId: string):
  * Format:
  * ```xml
  * <sams:activation topic="[topic]" entries="[count]" of_total="[total]" turn="[turn]">
- * SAMS: [count] of [total] relevant entries shown. Use sams_get_state(id) or sams_search('[topic]') to retrieve.
+ * SAMS: [count] of [total] entries relevant to your current topic. Retrieve with sams_get_state(id) or sams_search('[topic]').
  *   - [entry_id]: [title] ([type], confidence: [conf])
  *     Preview: "[first ~50 chars]..."
  * </sams:activation>
@@ -282,8 +282,8 @@ export function formatActivationNotification(
     `<sams:activation topic="${escapeXml(topic)}" entries="${entries.length}" of_total="${totalQualifying}"${turnAttr}>`,
   );
   lines.push(
-    `SAMS: ${entries.length} of ${totalQualifying} relevant entries shown. ` +
-    `Use sams_get_state(id) or sams_search('${escapeXml(topic)}') to retrieve.`,
+    `SAMS: ${entries.length} of ${totalQualifying} entries relevant to your current topic. ` +
+    `Retrieve with sams_get_state(id) or sams_search('${escapeXml(topic)}').`,
   );
 
   for (const entry of entries) {
