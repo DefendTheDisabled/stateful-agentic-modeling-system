@@ -88,6 +88,12 @@ export function clearAllSessions(): void {
  *    name-prefixed IDs (e.g., "opencode-pr:42").
  * 5. Track recorded canonical IDs to prevent duplicate transitions between passes.
  *
+ * Known limitation: mixed local+remote requests where a remote entry precedes a
+ * local entry in request order (e.g., ["opencode-pr:42", "state-model:1"]) will
+ * record the local first (pass 1) then remote (pass 2), inverting the intended
+ * transition direction. Fixing requires federation-aware ID resolution. Rare in
+ * practice — most multi-entry requests target a single project.
+ *
  * Non-fatal: any error is caught and logged. Transition tracking
  * failure MUST NOT break retrieval.
  *
