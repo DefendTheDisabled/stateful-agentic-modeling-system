@@ -264,6 +264,46 @@ describe('runProgrammaticMaintenance', () => {
     expect(typeof result.duration_ms).toBe('number');
     expect(typeof result.budget_exceeded).toBe('boolean');
   });
+
+  test('runs stale session closure when sessionOrphanCloser provided (CP-044)', async () => {
+    // Create a stale session in the DB (older than inactivity threshold)
+    db.run(
+      `INSERT INTO sessions (id, started_at, last_activity_at, session_index)
+       VALUES ('ses_stale_maint', datetime('now', '-10 hours'), datetime('now', '-10 hours'), 1)`
+    );
+
+    // Provide a mock SessionOrphanCloser that tracks calls
+    let closeCallCount = 0;
+    const mockCloser = {
+      closeOrphanSessions(_db: Database): number {
+        closeCallCount++;
+        // Simulate closing the stale session
+        _db.run(`UPDATE sessions SET ended_at = datetime('now') WHERE id = 'ses_stale_maint' AND ended_at IS NULL`);
+        return 1;
+      },
+    };
+
+    const result = await runProgrammaticMaintenance(db, 20, {
+      sessionOrphanCloser: mockCloser,
+    });
+
+    expect(closeCallCount).toBe(1);
+    const staleTask = result.tasks_run.find(t => t.startsWith('stale_session_closure'));
+    expect(staleTask).toBe('stale_session_closure:1');
+
+    // Verify the session was actually closed
+    const row = db.query<{ ended_at: string | null }, []>(
+      `SELECT ended_at FROM sessions WHERE id = 'ses_stale_maint'`
+    ).get();
+    expect(row?.ended_at).toBeTruthy();
+  });
+
+  test('skips stale session closure when no sessionOrphanCloser (CP-044)', async () => {
+    const result = await runProgrammaticMaintenance(db, 20);
+
+    const staleTask = result.tasks_run.find(t => t.startsWith('stale_session_closure'));
+    expect(staleTask).toBe('stale_session_closure:skipped_no_manager');
+  });
 });
 
 // ─── getMaintenanceCandidates ───────────────────────────────

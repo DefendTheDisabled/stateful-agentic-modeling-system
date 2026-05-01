@@ -73,17 +73,20 @@ export function clearAllSessions(): void {
 // ─── Convenience: Wire Into sams_get_state ───────────────────
 
 /**
- * Record transitions for a sams_get_state request in input order.
+ * Record transitions for a sams_get_state request.
  *
- * Resolves the requested IDs to canonical form, then iterates in
- * request order and records transitions only for entries that were
- * actually returned by getState. This ensures:
- *   - Transitions follow agent intent (request order), not SQL order
- *   - Non-existent entries are skipped
- *   - Cross-project entries with UUID-prefixed IDs are tracked locally
- *   - NOTE: Name-prefixed cross-project IDs (e.g., "opencode-pr:42") silently
- *     fail resolution — resolveEntryIds only checks local DB. Phase 2 fix needed
- *     for federation-aware resolution.
+ * Uses a two-pass approach to handle both local and cross-project entries:
+ *
+ * 1. Filter returned entries to only successful retrievals (no error field).
+ * 2. Build returnedSet from successful entries' canonical entry_id values.
+ * 3. First pass: iterate resolved requested IDs in request order, recording
+ *    transitions for locally-resolved matches. This preserves agent intent
+ *    ordering for local entries.
+ * 4. Second pass: iterate successful returned entries, recording any that
+ *    weren't matched in pass 1. This catches remote entries whose canonical
+ *    IDs (e.g., "{remote-uuid}:42") didn't match the local resolution of
+ *    name-prefixed IDs (e.g., "opencode-pr:42").
+ * 5. Track recorded canonical IDs to prevent duplicate transitions between passes.
  *
  * Non-fatal: any error is caught and logged. Transition tracking
  * failure MUST NOT break retrieval.
@@ -91,23 +94,47 @@ export function clearAllSessions(): void {
  * @param db              Write database connection
  * @param sessionId       Session identifier
  * @param requestedIds    Entry IDs as requested by the agent (may be name-prefixed)
- * @param returnedEntries Entries actually returned by getState (canonical entry_id)
+ * @param returnedEntries Entries returned by getState (may include error objects)
  */
 export function recordTransitionsForGetState(
   db: Database,
   sessionId: string,
   requestedIds: string[],
-  returnedEntries: Array<{ entry_id: string }>,
+  returnedEntries: Array<{ entry_id: string; error?: string; [key: string]: unknown }>,
 ): void {
   if (!sessionId || !requestedIds.length || !returnedEntries.length) return;
 
   try {
-    const returnedSet = new Set(returnedEntries.map(e => e.entry_id));
+    // Step 1: Filter to successful entries only (no error field)
+    const successfulEntries = returnedEntries.filter(e => !('error' in e));
+    if (successfulEntries.length === 0) return;
+
+    // Step 2: Build set of canonical entry_ids from successful returns
+    const returnedSet = new Set(successfulEntries.map(e => e.entry_id));
+
+    // Step 3: Resolve requested IDs locally (catches local name-prefixed IDs)
     const resolvedIds = resolveEntryIds(db, requestedIds);
 
+    // Track which canonical IDs have been recorded to prevent duplicates
+    const recordedIds = new Set<string>();
+
+    // Step 4: First pass — iterate resolved requested IDs in request order.
+    // Records transitions for locally-resolved matches, preserving agent intent ordering.
     for (const eid of resolvedIds) {
-      if (returnedSet.has(eid)) {
+      if (returnedSet.has(eid) && !recordedIds.has(eid)) {
         recordTransition(db, sessionId, eid);
+        recordedIds.add(eid);
+      }
+    }
+
+    // Step 5: Second pass — iterate successful returned entries.
+    // Catches remote entries whose canonical IDs didn't match local resolution
+    // (e.g., name-prefixed "opencode-pr:42" resolved locally as-is but returned
+    // with canonical UUID-prefixed entry_id "{remote-uuid}:42").
+    for (const entry of successfulEntries) {
+      if (!recordedIds.has(entry.entry_id)) {
+        recordTransition(db, sessionId, entry.entry_id);
+        recordedIds.add(entry.entry_id);
       }
     }
   } catch (err) {

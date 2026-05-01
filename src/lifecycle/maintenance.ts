@@ -44,6 +44,15 @@ export interface MaintenanceCandidate {
 }
 
 /**
+ * Minimal interface for SAMS session lifecycle operations needed by maintenance (CP-044).
+ * Uses an interface instead of importing SessionManager directly to avoid
+ * coupling lifecycle/ to the full plugin/session.ts class.
+ */
+export interface SessionOrphanCloser {
+  closeOrphanSessions(db: Database): number;
+}
+
+/**
  * Options for runProgrammaticMaintenance.
  */
 export interface MaintenanceOptions {
@@ -61,6 +70,8 @@ export interface MaintenanceOptions {
   federationDb?: Database | null;
   /** OpenCode project ID for session scoping (CP-040) */
   opencodeProjectId?: string | null;
+  /** Session manager for stale session closure (CP-044) */
+  sessionOrphanCloser?: SessionOrphanCloser | null;
 }
 
 // ─── Row types ────────────────────────────────────────────────
@@ -336,6 +347,27 @@ export async function runProgrammaticMaintenance(
   } else {
     budgetExceeded = true;
     tasksSkipped.push('session_orphan_cleanup');
+  }
+
+  // ─── Task 6a: Stale session closure (§3.16, CP-044) ────────
+  // ⚠ Closes sessions with stale last_activity_at (exceeds inactivity threshold)
+  // ⚠ Also clears transition tracking state for each closed session
+  // ⚠ Budget: <5ms — simple SQL query + map cleanup
+  if (!checkBudget()) {
+    const sessionOrphanCloser = options?.sessionOrphanCloser ?? null;
+    if (sessionOrphanCloser) {
+      try {
+        const closed = sessionOrphanCloser.closeOrphanSessions(db);
+        tasksRun.push(`stale_session_closure:${closed}`);
+      } catch {
+        tasksRun.push('stale_session_closure:error');
+      }
+    } else {
+      tasksRun.push('stale_session_closure:skipped_no_manager');
+    }
+  } else {
+    budgetExceeded = true;
+    tasksSkipped.push('stale_session_closure');
   }
 
   // ─── Task 6b: File embedding backfill (§3.22, Decision 72) ─

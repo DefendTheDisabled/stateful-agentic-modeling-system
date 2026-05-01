@@ -259,6 +259,7 @@ export class MessageHandler {
               vecAvailable: this.deps.vecAvailable,
               federationDb: this.deps.federationDb,
               opencodeProjectId: this.deps.opencodeProjectId,  // CP-040
+              sessionOrphanCloser: this.deps.sessionManager,  // CP-044
             },
           );
         } catch (err) {

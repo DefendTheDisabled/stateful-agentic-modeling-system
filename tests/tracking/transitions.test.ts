@@ -357,6 +357,91 @@ describe('recordTransitionsForGetState', () => {
     expect(transitions[0].from_entry_id).toBe('test-uuid:1');
     expect(transitions[0].to_entry_id).toBe('test-uuid:2');
   });
+
+  test('error entries from getState do NOT produce transitions', () => {
+    // Simulate a previous access
+    recordTransition(db, 'session-1', 'test-uuid:5');
+
+    // Simulate getState returning a mix of successful and error entries
+    const requestedIds = ['test-uuid:1', 'nonexistent:99', 'test-uuid:3'];
+    const returnedEntries = [
+      { entry_id: 'test-uuid:1' },
+      { entry_id: 'nonexistent:99', error: 'Entry not found in project: other-project' },
+      { entry_id: 'test-uuid:3' },
+    ];
+
+    recordTransitionsForGetState(db, 'session-1', requestedIds, returnedEntries);
+
+    const transitions = getTransitions(db);
+    // Should have: 5→1, 1→3 (error entry skipped entirely)
+    expect(transitions).toHaveLength(2);
+
+    const fiveToOne = transitions.find(t => t.from_entry_id === 'test-uuid:5' && t.to_entry_id === 'test-uuid:1');
+    const oneToThree = transitions.find(t => t.from_entry_id === 'test-uuid:1' && t.to_entry_id === 'test-uuid:3');
+
+    expect(fiveToOne).toBeDefined();
+    expect(oneToThree).toBeDefined();
+
+    // Verify no transition involves the error entry
+    const errorTransition = transitions.find(
+      t => t.from_entry_id === 'nonexistent:99' || t.to_entry_id === 'nonexistent:99'
+    );
+    expect(errorTransition).toBeUndefined();
+  });
+
+  test('all-error entries produce no transitions', () => {
+    recordTransition(db, 'session-1', 'test-uuid:5');
+
+    const requestedIds = ['bad:1', 'bad:2'];
+    const returnedEntries = [
+      { entry_id: 'bad:1', error: 'Project not found in federation: bad' },
+      { entry_id: 'bad:2', error: 'Project not found in federation: bad' },
+    ];
+
+    recordTransitionsForGetState(db, 'session-1', requestedIds, returnedEntries);
+
+    // No transitions should be recorded (all entries are errors)
+    expect(getTransitionCount(db)).toBe(0);
+  });
+
+  test('cross-project entries matched via second pass (canonical ID mismatch)', () => {
+    // Simulate: agent requests "other-project:42", resolveEntryIds can't resolve
+    // locally (returns "other-project:42" unchanged), but getState returns the
+    // entry with canonical UUID-prefixed entry_id "remote-uuid:42".
+    // The second pass should pick up the remote entry.
+    recordTransition(db, 'session-1', 'test-uuid:1');
+
+    const requestedIds = ['other-project:42'];
+    const returnedEntries = [{ entry_id: 'remote-uuid:42' }];
+
+    recordTransitionsForGetState(db, 'session-1', requestedIds, returnedEntries);
+
+    const transitions = getTransitions(db);
+    // Should have: test-uuid:1 → remote-uuid:42 (picked up by second pass)
+    expect(transitions).toHaveLength(1);
+    expect(transitions[0].from_entry_id).toBe('test-uuid:1');
+    expect(transitions[0].to_entry_id).toBe('remote-uuid:42');
+  });
+
+  test('no duplicate transitions when local resolution matches returned canonical ID', () => {
+    // Simulate: agent requests "test-uuid:1" which resolves locally to "test-uuid:1"
+    // and getState returns { entry_id: "test-uuid:1" }. Both passes would match,
+    // but the recordedIds set prevents double-recording.
+    const requestedIds = ['test-uuid:1', 'test-uuid:2'];
+    const returnedEntries = [
+      { entry_id: 'test-uuid:1' },
+      { entry_id: 'test-uuid:2' },
+    ];
+
+    recordTransitionsForGetState(db, 'session-1', requestedIds, returnedEntries);
+
+    // Should have exactly 1 transition: 1→2 (no duplicates)
+    const transitions = getTransitions(db);
+    expect(transitions).toHaveLength(1);
+    expect(transitions[0].from_entry_id).toBe('test-uuid:1');
+    expect(transitions[0].to_entry_id).toBe('test-uuid:2');
+    expect(transitions[0].count).toBe(1); // Not 2 — no double counting
+  });
 });
 
 // ─── Guardrail Tests ─────────────────────────────────────────
