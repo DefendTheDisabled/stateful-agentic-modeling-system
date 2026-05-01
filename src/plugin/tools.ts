@@ -66,6 +66,7 @@ import {
 } from '../session/session-access.js';
 import type { SessionManager } from './session.js';
 import { samsDebug } from '../core/debug.js';
+import { recordTransitionsForGetState } from '../tracking/transitions.js';
 
 // ─── Types ───────────────────────────────────────────────────
 
@@ -604,6 +605,8 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       try {
         const result = getState(deps.db, args as unknown as GetStateInput, deps.federationDb);  // CP-029.04
         logMode3Retrievals(deps.db, result.entries, ctx.sessionID, deps.federationDb);  // CP-029.07
+        // CP-044: Record transitions in request order (agent-directed access only)
+        recordTransitionsForGetState(deps.db, ctx.sessionID, (args as any).entry_ids ?? [], result.entries);
         return JSON.stringify(result);
       } catch (e: unknown) {
         samsDebug.warn('tools', 'sams_get_state failed', { error: e instanceof Error ? e.message : String(e) });

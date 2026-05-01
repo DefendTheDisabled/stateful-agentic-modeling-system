@@ -12,6 +12,7 @@ import { Database } from 'bun:sqlite';
 import type { SessionContext, SessionNode } from '../types.js';
 import { SESSION_INACTIVITY_THRESHOLD_HOURS, DEFAULT_MAX_INJECTION_TOKENS } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
+import { clearSession as clearTransitionSession } from '../tracking/transitions.js';
 
 // ─── Row Types ───────────────────────────────────────────────
 
@@ -316,7 +317,8 @@ export class SessionManager {
         ).run(orphan.id);
       }
 
-      // Remove from in-memory map
+      // Remove from in-memory maps
+      clearTransitionSession(orphan.id); // CP-044: clear transition tracking state
       this.sessions.delete(orphan.id);
     }
 
@@ -402,6 +404,9 @@ export class SessionManager {
     for (const [sessionId, context] of this.sessions) {
       // Flush activity
       this.flushActivity(db, sessionId);
+
+      // CP-044: Clear transition tracking state for this session
+      clearTransitionSession(sessionId);
 
       // Set ended_at = now (informational only, §3.16)
       db.query(

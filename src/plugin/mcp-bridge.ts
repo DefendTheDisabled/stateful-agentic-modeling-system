@@ -28,6 +28,7 @@ import { hybridSearch } from '../read/search.js';
 import { getState, executeSamsSQL } from '../read/tools.js';
 import { rateRetrieval } from '../read/feedback.js';
 import { logMode3Retrievals } from './tools.js';
+import { recordTransitionsForGetState } from '../tracking/transitions.js';
 import { getContext } from '../injection/pipeline.js';
 import { executeFileSearchAsync } from '../files/search.js';
 import {
@@ -270,6 +271,8 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         // CP-030.03: Testing Effect for MCP bridge — log Mode 3 retrievals
         if (result.entries && sessionContext?.session_id) {
           logMode3Retrievals(db, result.entries, sessionContext.session_id, federationDb);
+          // CP-044: Record transitions in request order (agent-directed access only)
+          recordTransitionsForGetState(db, sessionContext.session_id, (params as any).entry_ids ?? [], result.entries);
         }
         return result;
       },
