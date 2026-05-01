@@ -80,7 +80,10 @@ export function clearAllSessions(): void {
  * actually returned by getState. This ensures:
  *   - Transitions follow agent intent (request order), not SQL order
  *   - Non-existent entries are skipped
- *   - Cross-project entries are tracked (transitions stored locally)
+ *   - Cross-project entries with UUID-prefixed IDs are tracked locally
+ *   - NOTE: Name-prefixed cross-project IDs (e.g., "opencode-pr:42") silently
+ *     fail resolution — resolveEntryIds only checks local DB. Phase 2 fix needed
+ *     for federation-aware resolution.
  *
  * Non-fatal: any error is caught and logged. Transition tracking
  * failure MUST NOT break retrieval.
