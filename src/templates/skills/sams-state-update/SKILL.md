@@ -157,21 +157,21 @@ State-manager cannot discover your identity at runtime. Without attribution, wri
 
 ## Retrieval Ratings
 
-Include retrieval ratings alongside state entries in the same state-manager request. Each rating teaches the relevance engine what state is useful for this project.
+Include retrieval ratings alongside state entries in the same state-manager request.
 
-**What to rate**: Rate entries you found useful during your session. Every positive
-rating teaches the relevance engine what state matters. Entries you don't rate
-naturally deprioritize over time through the decay system.
+**What to rate**: Before composing your state-manager request, scan the entries you
+received this session entry by entry. Rate each one whose contribution you can
+identify, whether referenced directly or as operating context that shaped your
+approach. Entries not rated naturally deprioritize through decay.
 
-1. **Mode 2 activations you retrieve** — when a `<sams:activation>` notification
+1. **Mode 2 activations you retrieved** — when a `<sams:activation>` notification
    surfaces an entry and you retrieve it, rate its utility.
 
 2. **Mode 3 deliberate retrievals** — when you proactively use `sams_search` or
    `sams_get_state`, rate what you retrieved.
 
-3. **Mode 1 entries you actively used** — injected entries that directly informed
-   decisions, grounded analysis, or shaped your approach (score 0.7-1.0). Entries
-   that provided useful background context (score 0.4-0.69).
+3. **Mode 1 injected entries** — entries that informed decisions, grounded analysis,
+   shaped your approach, or served as operating context for your reasoning.
 
 | Score | When to use | Ranking Effect |
 |-------|-------------|----------------|
@@ -179,13 +179,9 @@ naturally deprioritize over time through the decay system.
 | 0.4–0.69 | Provided useful background context | Moderately boosts ranking |
 | 0.1–0.39 | Marginally relevant — noticed but barely used | Minimal effect — signals awareness without strong endorsement |
 
-Entries not receiving positive ratings naturally deprioritize over time through
-the decay system — no negative ratings needed.
-
-**No volume floor** — rate where you have genuine signal. Volume targets create
-padding pressure; event-driven rating produces higher-quality signal.
-
-**What to skip**: Entries you genuinely didn't notice or engage with.
+Skip entries you merely recognize but cannot connect to a concrete contribution.
+Entries not receiving positive ratings naturally deprioritize over time — no
+negative ratings needed.
 
 Per rating: `entry_id`, `useful_score`, `retrieval_mode` (one of: `context`, `activation`, `search`, `direct_get`). Optional: `reason` (recommended for scores below 0.3).
 
