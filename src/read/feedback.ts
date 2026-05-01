@@ -6,8 +6,10 @@
  * ⚠ access_utility_sum += useful_score (raw, not tiered) — for useful_score ≥ 0.1
  * ⚠ storage_strength capped at STORAGE_STRENGTH_CAP (5.0)
  * ⚠ negative_feedback_count incremented when useful_score < NEGATIVE_FEEDBACK_THRESHOLD (0.1)
+ * ⚠ CP-041: Marginal ratings [0.1, 0.4) — AUS + access metrics only, NO RS timing refresh
+ * ⚠ CP-041: Ratings ≥ MARGINAL_THRESHOLD (0.4) — full RS timing, spacing, co-activation updates
  * ⚠ avg_session_gap rolling average with intra-session guard (HM-03-008)
- * ⚠ Co-activation pairs updated for entries rated useful in same session within 60s (§7.5.1)
+ * ⚠ Co-activation pairs updated for entries rated ≥ MARGINAL_THRESHOLD in same session within 60s (§7.5.1)
  * ⚠ sams_rate_retrieval enum values must match DDL CHECK (HM-04-007)
  */
 
@@ -322,8 +324,9 @@ function rateRemoteRetrieval(
 
 /**
  * Update co-activation pairs (§7.5.1).
- * Find all other entries with positive ratings within temporal proximity
- * (same session, rated within 60 seconds).
+ * Find all other entries with utility-confirmed ratings (≥ MARGINAL_THRESHOLD)
+ * within temporal proximity (same session, rated within 60 seconds).
+ * CP-041: Marginal ratings [0.1, 0.4) excluded from co-activation on both sides.
  */
 function updateCoactivationPairs(
   db: Database,
@@ -341,7 +344,7 @@ function updateCoactivationPairs(
          AND rf.useful_score >= ?
          AND ABS(julianday(rf.created_at) - julianday(?)) * 86400 <= ?
          AND se.entry_id != ?`
-    ).all(sessionId, UTILITY_THRESHOLD, ratedAt, 60, entryId);
+    ).all(sessionId, MARGINAL_THRESHOLD, ratedAt, 60, entryId);
 
     for (const other of recentRatings) {
       // Canonical ordering: min(id1, id2) as a_entry_id, max(id1, id2) as b_entry_id
