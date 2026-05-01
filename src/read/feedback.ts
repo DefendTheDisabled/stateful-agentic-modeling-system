@@ -182,7 +182,7 @@ export function rateRetrieval(
       accessUtilitySumAfter,
       twuAfter,
       twemAfter,
-      currentSessionIndex ?? entry.last_twu_session_index,
+      currentSessionIndex ?? entry.last_twu_session_index ?? 1,
       storageStrengthAfter,
       now,
     ];

@@ -127,8 +127,8 @@ SELECT sc.entry_id, sc.type, sc.section, sc.title, sc.estimated_tokens,
         ELSE sc.current_retrieval_strength
       END
    + ${w.storage_strength} * MIN(sc.storage_strength / 5.0, 1.0)
-   + ${w.access_frequency} * (($utility_prior_strength * $utility_prior_mean + sc.decayed_twu)
-                               / ($utility_prior_strength + sc.decayed_twem))
+   + ${w.access_frequency} * MIN(1.0, ($utility_prior_strength * $utility_prior_mean + sc.decayed_twu)
+                                / ($utility_prior_strength + sc.decayed_twem))
    + ${w.times_derived} * MIN(sc.times_derived / 5.0, 1.0)
     ) AS raw_base_score,
     (${w.retrieval_strength} * CASE
@@ -254,8 +254,8 @@ SELECT sc.entry_id, sc.type, sc.section, sc.title, sc.estimated_tokens,
         ELSE sc.current_retrieval_strength
       END
    + 0.20 * MIN(sc.storage_strength / 5.0, 1.0)
-   + 0.25 * (($utility_prior_strength * $utility_prior_mean + sc.decayed_twu)
-              / ($utility_prior_strength + sc.decayed_twem))
+   + 0.25 * MIN(1.0, ($utility_prior_strength * $utility_prior_mean + sc.decayed_twu)
+               / ($utility_prior_strength + sc.decayed_twem))
    + 0.15 * MIN(sc.times_derived / 5.0, 1.0)
     ) * CASE
           WHEN $current_phase IS NOT NULL AND (
