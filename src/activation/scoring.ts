@@ -24,7 +24,6 @@ import type { SessionContext, EpistemicStatus, EmbeddingProvider } from '../type
 import type { StimulusCandidate } from './stimulus.js';
 import type { ActivationMode } from '../types.js';
 import {
-  ACTIVATION_WEIGHTS_PHASE1,
   ACTIVATION_WEIGHT_PROFILES,
   ACTIVATION_THRESHOLD,
   NOVELTY_GATE_THRESHOLD,

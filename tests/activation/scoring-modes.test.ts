@@ -26,7 +26,6 @@ import { generateDeterministicVector } from '../fixtures/mock-embeddings.js';
 import {
   ACTIVATION_WEIGHT_PROFILES,
   ACTIVATION_THRESHOLD,
-  NOVELTY_GATE_THRESHOLD,
   SUBJECT_ACTIVATION_BONUS,
 } from '../../src/constants.js';
 
@@ -271,7 +270,7 @@ describe('semanticNoveltyGate via applyGates', () => {
       confidence: 0.90,
       epistemic_status: 'asserted' as EpistemicStatus,
       activation_score: 0.85,
-      effective_activation: 0.80, // Above ACTIVATION_THRESHOLD (0.65)
+      effective_activation: 0.80, // Above ACTIVATION_THRESHOLD (0.45)
       trigger_match: 1.0,
       keyword_score: 0.5,
       subject_bonus: 0.0,

@@ -200,7 +200,7 @@ export const DEFAULT_MAX_INJECTION_TOKENS = 25000;
 
 // ─── Activation Engine Parameters (Module 6.11, §6.11) ───────
 
-/** Activation threshold — effective_activation must exceed this (§6.11.3) */
+/** Activation threshold — effective_activation must meet or exceed this (§6.11.3) */
 export const ACTIVATION_THRESHOLD = 0.45;
 
 /** Sliding window: number of recent user messages for activation (§6.11.1, HM-06-002) */

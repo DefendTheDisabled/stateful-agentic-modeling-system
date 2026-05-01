@@ -312,8 +312,8 @@ describe('applyGates', () => {
 
     const surviving = applyGates(db, scored, ctx);
 
-    // First should pass (high trigger + high confidence)
-    // Second should be filtered (low score + hypothesis)
+    // First should pass (high trigger + keyword score)
+    // Second should be filtered (low raw activation score)
     for (const s of surviving) {
       expect(s.effective_activation).toBeGreaterThanOrEqual(ACTIVATION_THRESHOLD);
     }
