@@ -281,9 +281,43 @@ const MIGRATIONS: Migration[] = [
       // Step 5: Copy data
       db.exec(`INSERT INTO state_entries_new (${columnList}) SELECT ${columnList} FROM state_entries`);
 
+      // Step 5b: Save and drop external objects that reference state_entries.
+      // SQLite 3.25+ validates ALL triggers AND views during ALTER TABLE RENAME.
+      // Objects on other tables/views that reference state_entries in their body
+      // cause "no such table: main.state_entries" errors if not temporarily removed.
+      // Drop order: triggers first (may be on views), then views.
+      const externalTriggers = db.query<{ name: string; sql: string }, []>(
+        `SELECT name, sql FROM sqlite_master
+         WHERE type = 'trigger'
+           AND tbl_name != 'state_entries'
+           AND sql LIKE '%state_entries%'`
+      ).all();
+
+      const externalViews = db.query<{ name: string; sql: string }, []>(
+        `SELECT name, sql FROM sqlite_master
+         WHERE type = 'view'
+           AND sql LIKE '%state_entries%'`
+      ).all();
+
+      // Drop triggers on views first, then views
+      for (const trigger of externalTriggers) {
+        db.exec(`DROP TRIGGER IF EXISTS ${trigger.name}`);
+      }
+      for (const view of externalViews) {
+        db.exec(`DROP VIEW IF EXISTS ${view.name}`);
+      }
+
       // Step 6: Drop old, rename new
       db.exec('DROP TABLE state_entries');
       db.exec('ALTER TABLE state_entries_new RENAME TO state_entries');
+
+      // Step 6b: Restore external views and triggers (views first — triggers may be on views)
+      for (const view of externalViews) {
+        db.exec(view.sql);
+      }
+      for (const trigger of externalTriggers) {
+        db.exec(trigger.sql);
+      }
 
       // Step 7: Re-create triggers (dropped with old table)
       db.exec(`
