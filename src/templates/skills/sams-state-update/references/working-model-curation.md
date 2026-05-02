@@ -6,6 +6,41 @@ This reference is loaded by state-manager for all working_model operations. It p
 
 ---
 
+## Pre-Decomposition Triage
+
+Before applying the 6-Step Decomposition Protocol to an existing entry, triage its content against the current state ecosystem. This prevents creating entries that duplicate existing focused coverage.
+
+### Step A: Coverage Inventory
+
+Search existing entries by type and section to understand what focused entries already exist on the monolith's topics. The question is: "If I split this monolith into atoms, which atoms already exist as newer entries?"
+
+Use `sams_search` with topic keywords, type, section, tags, and `subject_id` filters. Migration-era monoliths often have weak or null `subject_id` — search by topic content, not just metadata. Many monolith sections may have been superseded by newer entries written during organic session work — writing atoms for already-covered content creates duplicates.
+
+### Step B: Fact Verification
+
+Verify factual claims in the entry against authoritative sources before deciding disposition:
+- Codebase state: version numbers, test counts, file counts, dependency versions
+- Git history: when changes were made, what commits represent
+- Session history: what was actually decided vs. what the entry claims
+- Other entries: whether assertions are contradicted by newer state
+
+Be exacting — verify. Migration-era entries may contain facts that were accurate at migration time but have since been superseded by development.
+
+### Step C: Four-Way Classification
+
+Classify each conceptual unit within the monolith:
+
+| Classification | Meaning | Disposition |
+|---------------|---------|-------------|
+| **Factually stale** | Claims that are now wrong (version numbers, removed features, old status) | Do not preserve — corrected facts belong in the project status entry or newer focused entries |
+| **Historical record** | Accurate account of where the project was at a point in time | Evaluate: if the historical context informs future work, preserve as `SEARCH_AVAILABLE` observation or project_state. If purely archival, let die in supersession lineage. |
+| **Duplicated** | Content already captured by newer focused entries | Do not create new atom — the content is already in the system |
+| **Current and unique** | Still accurate, not covered elsewhere | Create focused entry via decomposition protocol |
+
+### Step D: Proceed to Decomposition
+
+Apply the 6-Step Decomposition Protocol (below) only to content classified as "current and unique." The triage results inform Step 2 (Relationship Extraction) and Step 3 (Historical Triage) of the decomposition protocol.
+
 ## 6-Step Decomposition Protocol
 
 When encountering oversized working_model entries (>2000 tokens) or accumulator anti-patterns, apply this workflow:
@@ -27,11 +62,14 @@ Map how the identified topics relate to each other and to existing state:
 
 ### Step 3: Historical Triage
 
-Determine what is current understanding vs. historical record:
-- Current assertions → `working_model` with appropriate confidence
-- Historical context that supports current assertions → keep as supporting detail within the entry
-- Superseded understanding → create as `working_model` with `epistemic_status: 'eliminated'` or supersede chain
-- Session-specific implementation details → `observation` or `project_state`, not `working_model`
+Determine what is current understanding vs. historical record. Not all old content is stale — some records preserve how understanding evolved, which informs future work:
+
+- **Current assertions** → `working_model` with appropriate confidence
+- **Historical context that supports current assertions** → keep as supporting detail within the entry
+- **Superseded understanding** → create as `working_model` with `epistemic_status: 'eliminated'` or supersede chain
+- **Session-specific implementation details** → `observation` or `project_state`, not `working_model`
+- **Methodology lessons** → patterns learned from the work itself (e.g., "integration testing catches what spec review cannot"). These are durable `guide` entries, not working_model — they don't evolve with the project's state, they encode reusable practice.
+- **Content that dies in lineage** → content already covered by newer focused entries, or factually stale status that has no historical value. This content is preserved in the superseded entry's lineage chain and does not need a new entry.
 
 ### Step 4: Subject Assignment
 
@@ -54,11 +92,12 @@ This order ensures no content is lost if the process is interrupted.
 
 After decomposition, verify:
 - [ ] Each new entry captures one coherent concept
-- [ ] No content was dropped from the original
+- [ ] No current-and-unique content was dropped (stale, duplicated, and lineage-only content is accounted for by triage disposition, not preserved as new entries)
 - [ ] Subject assignments are truthful (aboutness, not strategy)
 - [ ] Tier assignments reflect actual need (core assertions ALWAYS_LOADED, detail SEARCH_AVAILABLE)
 - [ ] The superseded monolith entry has a clear reason linking to the new entries
 - [ ] Search queries that found the monolith also find relevant decomposed entries
+- [ ] Post-supersede metadata audit: inherited tags, subject_type/subject_id, injection_priority, and compact_summary are appropriate for the successor (not carried over blindly from the monolith)
 
 ---
 

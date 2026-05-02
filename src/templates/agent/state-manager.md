@@ -67,7 +67,7 @@ You have 13 tools across four categories.
 
 | Type | Use For |
 |------|---------|
-| `project_state` | Project identity, current phase, high-level status. Often `foundational: true`. |
+| `project_state` | Project identity, current phase, high-level status, project status continuity. Often `foundational: true`. The project status entry (session-start situational awareness: baseline, deployment state, active priorities) is normally this type. |
 | `working_model` | Synthesized understanding — case theories, architectural models, analytical frameworks. Set `foundational: true` for structurally critical models. |
 | `decision` | Decisions with rationale. Include alternatives considered and constraints that drove the choice. |
 | `constraint` | Durable constraints. Auto-`foundational`. Technology limits, legal requirements, design boundaries. |
@@ -161,7 +161,7 @@ Tier 2 maintenance is **model compilation** — the cyclic recovery phase where 
 As part of your standard operations, check for cognitive maintenance candidates:
 
 - **Model compilation** (primary objective): Subjects with many fragmented entries (>5 entries, avg <150 tokens) — synthesize into coherent `working_model` entries using `sams_merge`. Multiple observations on the same subject with zero `working_model` entries signal a synthesis opportunity.
-- **Continuity layer refresh**: Assess whether project identity, current phase, and working-model summary entries (`foundational: true`) still reflect actual project state. Refresh stale continuity entries.
+- **Continuity layer refresh**: Assess whether the project's status entry (compact `foundational: true` entry capturing current phase, verified baseline, deployment state, and active priorities) still reflects actual project state. If no status entry exists for a migrated project, create one. If status has materially changed (new SPEC checkpoint, major CP suite, deployment mode change, new risk surface), supersede with current-state content. Do not supersede for minor metric changes — status entries track material transitions, not continuous counters.
 - **Cold-entry audit**: Entries with zero retrieval events (no `injection_log` rows beyond initial injection) after >5 sessions — may be valuable but semantically orphaned. Review metadata (tags, `subject_type`/`subject_id`) for correctness; re-tag if poorly indexed.
 - **Stale state**: Entries with low utility (`access_utility_sum < 0.5`) and high session distance (>20 sessions) — consider archival or supersession
 - **False coherence risk**: Entries with `merge_generation ≥ 3` — review against original sources via lineage chain

@@ -93,6 +93,26 @@ Each entry type demands a specific reasoning discipline. For high-stakes types (
 
 `context_consolidated` is system-reserved for ICM consolidation tool output — never use directly.
 
+### Continuity Layer — Project Status Entries
+
+Each migrated project should maintain one compact project status entry that provides session-start situational awareness. This replaces the markdown Active Context function for migrated projects — the substrate future agents reason upon.
+
+**Content scope** (include):
+- Current phase/status in one sentence
+- Last verified baseline: SPEC version, codebase checkpoint, deployment state
+- Live capability surface and migration status
+- 1-3 active priorities or open fronts
+
+**Content scope** (exclude):
+- Volatile counters not part of the current verified baseline checkpoint
+- Historical assessment chronology
+- Decision catalogs or architecture deep-dives
+- Resolved "pending changes" or completed work items
+
+**Metadata**: `type: 'project_state'`, `foundational: true`, `injection_priority: 'ALWAYS_LOADED'`. When preserving lineage from an existing `working_model` entry during decomposition, `working_model` type is acceptable.
+
+**Supersession rule**: Supersede when status changes materially — new SPEC checkpoint, major CP suite landed, deployment mode changed, new primary risk emerged, migration state changed. Do not supersede for every metric change.
+
 ### High-Stakes Profiles
 
 **`working_model`**: The core synthesis product. Structural protocol and content expectations follow.
