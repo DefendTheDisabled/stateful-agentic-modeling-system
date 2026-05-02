@@ -9,6 +9,7 @@ import { Database } from 'bun:sqlite';
 import type { MigrationResult } from '../types.js';
 import { applySchema, applyVecSchema } from './schema.js';
 import { setPageSize, loadExtensions } from './database.js';
+import { samsDebug } from './debug.js';
 
 interface Migration {
   version: number;
@@ -171,6 +172,11 @@ const MIGRATIONS: Migration[] = [
       // CP-031.04: Add CHECK constraint to state_entries.embedding_status.
       // SQLite ALTER TABLE cannot add CHECK constraints — requires table rebuild.
 
+      // Step 0: Clean up orphaned temp table from any prior failed attempt.
+      // If a previous run partially executed (DDL auto-commit on older SQLite),
+      // state_entries_new may exist and block CREATE TABLE below.
+      db.exec('DROP TABLE IF EXISTS state_entries_new');
+
       // Step 1: Pre-validate — check for invalid values
       const invalidRows = db.query<{ cnt: number }, []>(
         `SELECT COUNT(*) AS cnt FROM state_entries
@@ -247,7 +253,7 @@ const MIGRATIONS: Migration[] = [
           injection_priority      TEXT    NOT NULL DEFAULT 'SEARCH_AVAILABLE'
                                   CHECK (injection_priority IN ('ALWAYS_LOADED','SEARCH_AVAILABLE','ARCHIVE')),
           version                 INTEGER NOT NULL DEFAULT 1,
-          supersedes_id           INTEGER REFERENCES state_entries_new(id),
+          supersedes_id           INTEGER REFERENCES state_entries(id),
           supersession_reason     TEXT,
           times_derived           INTEGER NOT NULL DEFAULT 1,
           storage_strength        REAL    NOT NULL DEFAULT 0.5,
@@ -483,16 +489,41 @@ export function runMigrations(db: Database): MigrationResult {
   const pendingMigrations = MIGRATIONS.filter(m => m.version > currentVersion);
 
   for (const migration of pendingMigrations) {
+    let inTransaction = false;
     try {
-      db.exec('BEGIN');
+      // CP-046: FK constraints must be OFF before transaction for table-rebuild
+      // migrations. SQLite silently ignores PRAGMA foreign_keys changes inside
+      // transactions — the pragma must be set before BEGIN.
+      db.exec('PRAGMA foreign_keys = OFF');
+      db.exec('BEGIN IMMEDIATE');
+      inTransaction = true;
+
       migration.apply(db);
+
       db.query(
         'INSERT INTO schema_migrations (version, name) VALUES (?, ?)'
       ).run(migration.version, migration.name);
       db.exec('COMMIT');
+      inTransaction = false;
       applied.push(migration.version);
+
+      // Re-enable FK enforcement and verify no violations were introduced
+      db.exec('PRAGMA foreign_keys = ON');
+      const fkViolations = db.query<
+        { table: string; rowid: number; parent: string; fkid: number },
+        []
+      >('PRAGMA foreign_key_check').all();
+      if (fkViolations.length > 0) {
+        samsDebug.warn('migrations', `FK violations detected after migration ${migration.version}`, {
+          count: fkViolations.length,
+          tables: Array.from(new Set(fkViolations.map(v => v.table))),
+        });
+      }
     } catch (err) {
-      db.exec('ROLLBACK');
+      if (inTransaction) {
+        try { db.exec('ROLLBACK'); } catch { /* secondary rollback failure — connection state is indeterminate */ }
+      }
+      db.exec('PRAGMA foreign_keys = ON');
       return {
         applied,
         current_version: currentVersion + applied.length,
