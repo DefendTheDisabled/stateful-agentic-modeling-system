@@ -109,9 +109,11 @@ Each migrated project should maintain one compact project status entry that prov
 - Decision catalogs or architecture deep-dives
 - Resolved "pending changes" or completed work items
 
-**Metadata**: `type: 'project_state'`, `foundational: true`, `injection_priority: 'ALWAYS_LOADED'`. When preserving lineage from an existing `working_model` entry during decomposition, `working_model` type is acceptable.
+**Metadata**: `type: 'project_state'`, `foundational: true`, `injection_priority: 'ALWAYS_LOADED'`. Use `section: "project-status"`, `subject_type: "project"`, `subject_id` equal to the SAMS project ID or stable project slug. Title format: `Project status: <project-name>`. Use `epistemic_status: 'verified'` when the baseline was checked against authoritative sources; otherwise use `asserted` and note what remains unverified. When preserving lineage from an existing `working_model` entry during decomposition, `working_model` type is acceptable.
 
-**Supersession rule**: Supersede when status changes materially — new SPEC checkpoint, major CP suite landed, deployment mode changed, new primary risk emerged, migration state changed. Do not supersede for every metric change.
+**Boundary with working_model**: The project status entry states the operational baseline — it does not explain architecture or rationale. If a sentence needs "because," "therefore," or alternatives considered, that content belongs in a `working_model`, `decision`, or `guide` entry linked by subject/tag.
+
+**Supersession rule**: Supersede when status content changes materially — new SPEC checkpoint, major CP suite landed, deployment mode changed, new primary risk emerged, migration state changed. Do not supersede for every metric change. Use `sams_update` for metadata-only corrections: tags, subject assignment, section, compact_summary, confidence calibration, or title cleanup.
 
 ### High-Stakes Profiles
 
@@ -172,6 +174,67 @@ attribution:
 State-manager cannot discover your identity at runtime. Without attribution, writes are attributed to state-manager's session — breaking provenance and decay tracking.
 
 **Actor type values**: Use your defined role in the agentic framework — e.g., `principal`, `principal-partner`, `associate`, `assistant`, `builder`, `planner`, `orchestrator`, `state-manager`.
+
+---
+
+## Multi-Agent State Update Protocol
+
+When Principal orchestrates complex sessions with multiple Partner/subagent sessions, state-worthy data may exist in subagent sessions that A2A returns don't fully capture: agent performance data from direct orchestration, methodology observations, retrieval utility ratings, and design insights that emerged from the process but weren't the "answer."
+
+Two methodologies support multi-agent state updates, selected based on session structure.
+
+> **Note on markdown file steps**: Steps involving project-state.md and agent-state.md updates via state-updater are part of the **dual-write protocol** (SAMS preliminary deployment). These steps should be removed when SAMS is mature enough for publication and dual-write is retired. The SAMS entry steps are the permanent protocol.
+
+### Methodology A: Principal-First (Recommended)
+
+Use when Principal has comprehensive session context and can establish a baseline that subagents evaluate against.
+
+**Ordering:**
+
+1. **Principal → SAMS entries**: Create all project-state, decision, working-model, observation, guide, and agent-state entries. Establish the session's baseline state coverage.
+2. **Principal → markdown files** *(dual-write only)*: Update project-state.md and agent-state.md via state-updater. Commit.
+3. **Principal identifies subagent sessions** for state updates based on the selection criteria below.
+4. **Subagents → SAMS entries**: Each subagent loads `/sams-state-update`, reads Principal's entries, and asks: *"What do I know from my direct work that isn't already captured?"* Focus areas:
+   - Agent performance detail from direct orchestration (how agents engaged with each other, quality patterns invisible in A2A returns)
+   - Methodology observations specific to the orchestration approach used
+   - Retrieval utility ratings for SAMS entries consumed during the session
+   - Insights that emerged from the process but weren't in the A2A return
+5. **State-manager → maintenance pass**: Review all entries for consistency, supersession, metadata quality.
+6. **Subagents → markdown files** *(dual-write only, if needed)*: Sequential via state-updater. Each reads current files before writing — only add what's genuinely not there. In practice, when Principal establishes a comprehensive baseline, most subagents find nothing to add to markdown.
+
+**Why Principal-first**: Subagents evaluate their contributions against what Principal already captured. This prevents duplication at source (~60% of proposed subagent entries are deduplicated by this ordering). Subagents produce fewer, higher-quality entries because they target gaps rather than covering ground Principal already holds.
+
+### Methodology B: A2A-Filtered (Alternative)
+
+Use when Principal-first ordering isn't practical — e.g., Principal tasks subagents to perform state updates before Principal has completed its own synthesis (collecting state data mid-session while work is ongoing), or when the session structure makes sequential ordering impractical.
+
+Subagents limit entries to insights **not directly covered in their A2A returns to Principal**. Principal already has the A2A content in context; subagents add what's missing from it. This is a structural efficiency gate — the A2A return IS the deduplication reference, without requiring Principal to write entries first.
+
+For dual-write, markdown updates follow the same "A2A-filtered" principle: subagents write only what their A2A returns didn't cover.
+
+### Selection Criteria: Which Subagent Sessions to Task
+
+Principal assesses which sessions are worth tasking based on potential merit:
+
+| Criterion | Signal | Likely Value |
+|-----------|--------|-------------|
+| Multi-agent orchestration (correspondences, deep-reasoning) | Partner orchestrated 2+ Associates | HIGH — inter-agent dynamics, methodology observations |
+| Complex task with deep reasoning | Partner spent significant effort on non-trivial design/analysis | MEDIUM — process insights, design reasoning |
+| SPEC/CP construction or audit | Partner read many source documents, synthesized across them | MEDIUM — cross-document synthesis observations |
+| Research/investigation | Partner investigated codebase or documents | LOW — output (the report) captures the value |
+| Mechanical tasks (terminology updates, file edits) | Partner applied known changes | LOW — output IS the contribution |
+
+**Diminishing returns**: Not every subagent session warrants state updates. The selection is a judgment call — task sessions where the PROCESS produced insights the PRODUCT doesn't fully capture.
+
+### Observations from First Execution
+
+These findings should inform agent behavior but may evolve with more data:
+
+- **Different orchestration methodologies produce different state-update value**: Correspondence orchestrators produce richer inter-agent interaction data. Deep-reasoning orchestrators produce richer methodology observations.
+- **The synthesis pause + SAMS search is the most effective deduplication mechanism**: Partners consistently reported that checking existing entries before writing prevented ~60% of proposed entries from being noise.
+- **Markdown dual-write for subagents is mostly "verify and confirm"** when Principal establishes the baseline first. The SAMS entries carry the unique subagent contributions; markdown captures the consolidated session view.
+- **More retrieval ratings from more agents**: Multi-agent state updates collected ~6× more ratings than Principal-only. This calibrates the relevance engine significantly faster.
+- **Long-term value uncertain**: Whether subagent state entries remain useful as the relevance engine and agent-state guidance mature is an empirical question. Apply the protocol when merit warrants it, not as a mechanical requirement.
 
 ---
 

@@ -240,3 +240,16 @@ When SAMS becomes available again after a fallback episode:
 4. **Verify**: Confirm SAMS tools are responsive and injection works at next session start
 
 The markdown state files are retained as historical record — they are NOT deleted after migration back to SAMS.
+
+---
+
+## Multi-Agent Markdown Updates
+
+When multiple agents need to update project-state.md or agent-state.md in the same session:
+
+1. **Sequential, not parallel**: Only one agent writes to markdown files at a time. SQLite (SAMS) handles concurrent writes; markdown files do not.
+2. **Principal writes first**: Establishes the baseline. Subagents read the current file before writing and add only what's genuinely not there.
+3. **Each agent writes about its OWN contributions**: Not the whole session. Principal's consolidation pass handles the holistic view.
+4. **Git commit after each agent's updates**: Preserves the audit trail and ensures subsequent agents see prior additions.
+
+For the full multi-agent state update protocol including SAMS entry coordination, see `/sams-state-update`.
