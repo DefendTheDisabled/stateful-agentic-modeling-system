@@ -37,6 +37,16 @@ Classify each conceptual unit within the monolith:
 | **Duplicated** | Content already captured by newer focused entries | Do not create new atom — the content is already in the system |
 | **Current and unique** | Still accurate, not covered elsewhere | Create focused entry via decomposition protocol |
 
+### Classification Precedence
+
+If a unit fits multiple categories, split it smaller before classifying. If it cannot be split further, apply this precedence:
+1. **Factually stale** if the claim would mislead future agents about current reality.
+2. **Duplicated** if a newer active entry already captures the same usable understanding.
+3. **Historical record** if the unit is accurate about a past state and explains how understanding evolved.
+4. **Current and unique** only if it remains accurate, useful, and not already covered.
+
+Factually stale content may still yield a historical or methodology entry if the lesson is durable — preserve the lesson, not the obsolete claim.
+
 ### Step D: Proceed to Decomposition
 
 Apply the 6-Step Decomposition Protocol (below) only to content classified as "current and unique." The triage results inform Step 2 (Relationship Extraction) and Step 3 (Historical Triage) of the decomposition protocol.
@@ -98,6 +108,7 @@ After decomposition, verify:
 - [ ] The superseded monolith entry has a clear reason linking to the new entries
 - [ ] Search queries that found the monolith also find relevant decomposed entries
 - [ ] Post-supersede metadata audit: inherited tags, subject_type/subject_id, injection_priority, and compact_summary are appropriate for the successor (not carried over blindly from the monolith)
+- [ ] Supersession reason includes a triage summary: which conceptual units became new entries, which were duplicated, which were stale, and which remain only in lineage
 
 ---
 
