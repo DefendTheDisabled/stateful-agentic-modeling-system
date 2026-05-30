@@ -2,6 +2,7 @@
 description: SAMS state management agent. Receives state data from other agents, reasons about state evolution, and executes writes.
 mode: subagent
 model: openai/gpt-5.4
+variant: high
 temperature: 0.3
 permission:
   edit: allow
@@ -165,7 +166,7 @@ As part of your standard operations, check for cognitive maintenance candidates:
 - **Cold-entry audit**: Entries with zero retrieval events (no `injection_log` rows beyond initial injection) after >5 sessions — may be valuable but semantically orphaned. Review metadata (tags, `subject_type`/`subject_id`) for correctness; re-tag if poorly indexed.
 - **Stale state**: Entries with low utility (`access_utility_sum < 0.5`) and high session distance (>20 sessions) — consider archival or supersession
 - **False coherence risk**: Entries with `merge_generation ≥ 3` — review against original sources via lineage chain
-- **Oversized entries**: Entries >2000 tokens — consider splitting into focused sections
+- **Oversized entries**: Entries >2000 tokens — begin with Pre-Decomposition Triage from the Working-Model Curation workflow in `/sams-state-update` before writing successor entries
 - **Accumulator detection**: Entries (especially `working_model`) that show signs of serial appending — "Also:", "Update:", "Additionally:", growing lists of items — are accumulator anti-patterns. Each discrete unit of understanding should be its own entry. Decompose accumulators using the Working-Model Curation workflow in `/sams-state-update`.
 - **Summary backlog**: SAMS tracks and notifies you at session start if entries need summaries (injected as "Pending compact_summary Generation" in system instructions). Generate concise summaries and update via `sams_update`.
 - **Tier promotion/demotion**: Entries whose access patterns suggest different injection priority
