@@ -50,6 +50,7 @@ import { formatInjection } from '../injection/formatting.js';
 import { checkActivation, resetInjectionLogForCompaction } from '../activation/engine.js';
 import { shouldRunMaintenance, runProgrammaticMaintenance } from '../lifecycle/maintenance.js';
 import { SessionManager } from './session.js';
+import { parseExcludedAgents } from './system-instructions.js';
 import type { SamsConfig } from './config.js';
 
 // ─── Types ───────────────────────────────────────────────
@@ -147,10 +148,19 @@ export class MessageHandler {
 
   private readonly hookEnabled: boolean;
 
+  /**
+   * CP-051 C1.1: lowercase set of agents excluded from ALL SAMS injection/activation
+   * (Defect A fix). Mirrors SystemInstructionHandler's exclusion source — both bridge the
+   * resolved string[] config through parseExcludedAgents via JSON.stringify. Default set
+   * ({associate-fresh, fresh}) applies when sams_excluded_agents is empty.
+   */
+  private readonly excludedAgents: Set<string>;
+
   constructor(deps: MessageHandlerDeps) {
     this.deps = deps;
     this.readToolWhitelist = deps.readToolWhitelist ?? new Set(DEFAULT_ACTIVATION_READ_TOOLS);
     this.hookEnabled = deps.hookEnabled ?? true;
+    this.excludedAgents = parseExcludedAgents(JSON.stringify(this.deps.resolvedConfig.sams_excluded_agents));
   }
 
   /**
@@ -187,6 +197,35 @@ export class MessageHandler {
       this.deps.projectPath,
     );
 
+    // ─── CP-051: Identity resolution + exclusion / fail-closed gate ──────────
+    // Defect A fix: the inject/activate path previously had NO exclusion gate, so excluded
+    // agents (e.g. Associate-Fresh) received full Mode 1 + Mode 2. Resolve the real agent
+    // identity from the messages (C1.2), label the session for EVERY identified agent (C2.1,
+    // including excluded ones — fixes the primary_agent forensic mislabel and preserves
+    // CP-034 join integrity), then gate BEFORE updateLastActivity + routing. One gate covers
+    // Mode 1 + Mode 2 + compaction.
+    const agentName = this.resolveAgentName(messages);                                   // C1.2
+    if (agentName) {
+      this.deps.sessionManager.setResolvedAgentName(sessionId, agentName, this.deps.db);  // C2.1
+      if (this.excludedAgents.has(agentName.toLowerCase())) {
+        // identified + excluded → withhold injection AND activation (no injection_log rows)
+        samsDebug.info('message', 'Excluded agent — skipping Mode 1 + Mode 2', { sessionId, agentName });
+        return output;
+      }
+      // identified + not excluded → fall through to routing.
+    } else {
+      // Identity unresolved (should never happen in production — DD-1). isSubagentSession (C1.4)
+      // is computed lazily here only, so the common identified path skips its DB fallback query.
+      if (this.deps.sessionManager.isSubagentSession(sessionId, this.deps.db)) {
+        // DD-2: fail-closed for an UNIDENTIFIED subagent — a loud warning beats silently
+        // re-contaminating an excluded subagent under message-shape drift.
+        samsDebug.warn('message', 'UNRESOLVED subagent identity — failing CLOSED (no injection). Likely OpenCode message-shape drift; investigate resolveAgentName.', { sessionId });
+        return output;
+      }
+      // unidentified + no subagent evidence → treat as primary (inject) + warn.
+      samsDebug.warn('message', 'UNRESOLVED identity, no subagent evidence — treating as primary (injecting).', { sessionId });
+    }
+
     // Update last_activity_at (with periodic DB flush)
     this.deps.sessionManager.updateLastActivity(sessionId, this.deps.db);
 
@@ -194,8 +233,14 @@ export class MessageHandler {
     context.message_count = (context.message_count ?? 0) + 1;
 
     // ─── First call: Mode 1 injection ──────────────
-    // CP-035: Also treat as first call if session was resumed but cache is missing
-    if (!context.session_injected || (context.session_injected && !context.cachedInjectionMarkdown)) {
+    // CP-035: Also treat as first call if session was resumed but cache is missing.
+    // CP-051 C5.1: STRICT null check (not falsy). handleFirstCall now always assigns
+    // cachedInjectionMarkdown a string — possibly '' when injection produces no content
+    // (empty/degenerate DB) or on injection failure. An empty-string sentinel must NOT
+    // re-route here every turn: doing so would re-run the pipeline + maintenance + the
+    // CP-027 backup block, inflating primary_session_counter and corrupting backup
+    // telemetry. Only a genuinely-absent cache (null) re-routes.
+    if (!context.session_injected || (context.session_injected && context.cachedInjectionMarkdown == null)) {
       samsDebug.debug('message', 'Routing to handleFirstCall (Mode 1)', { sessionId });
       return await this.handleFirstCall(output, context);
     }
@@ -236,6 +281,27 @@ export class MessageHandler {
       return String(sessionID);
     }
 
+    return null;
+  }
+
+  /**
+   * CP-051 C1.2: Resolve the real agent identity for the current transform from the
+   * messages array — the last user message's `info.agent`. This is OpenCode's own
+   * lastUser mechanism (prompt.ts:326-332): the Task tool persists the child's first user
+   * message carrying `agent = <agent name>` before the prompt loop, so the real subagent
+   * name is present on output.messages at the FIRST transform (fixing Defect B at the
+   * inject/activate path). Iterates from the end; skips SAMS's own injected blocks
+   * (agent = 'sams', createInjectionMessage). Returns null when no qualifying user message
+   * exists — a should-never-happen tripwire in production (DD-1) that drives the
+   * fail-closed-for-subagents gate (DD-2).
+   */
+  private resolveAgentName(messages: OpenCodeMessage[]): string | null {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const info = messages[i]?.info;
+      if (info?.role === 'user' && info.agent && info.agent !== 'sams') {
+        return info.agent;
+      }
+    }
     return null;
   }
 
@@ -319,12 +385,24 @@ export class MessageHandler {
         output.messages.unshift(samsMsg);
         samsDebug.info('message', 'Injection message unshifted and cached', { bytes: injectionMarkdown.length });
       } else {
-        samsDebug.info('message', 'No injection content produced (empty or cold start)');
+        // CP-051 C5.1: empty-injection cold-start. Cache the empty-string sentinel so the
+        // routing condition (strict null check) does NOT re-route every subsequent turn back
+        // to handleFirstCall (re-running the pipeline + maintenance + the CP-027 backup block).
+        context.cachedInjectionMarkdown = '';
+        context.previousMessageCount = output.messages.length;
+        samsDebug.info('message', 'No injection content produced (empty or cold start) — caching empty sentinel');
       }
     } catch (err) {
       samsDebug.error('message', 'Injection pipeline failed', { error: err instanceof Error ? err.message : String(err) });
       // Even on error, mark injected to prevent repeated failures
       context.session_injected = true;
+      // CP-051 C5.1: also set the empty-string sentinel here. Without it, an exception thrown
+      // after session_injected=true but before the cache assignment leaves cachedInjectionMarkdown
+      // null, perpetuating the cold-start re-route loop on every later turn (Kimi). Conditional
+      // so a cache successfully set before a later throw is preserved.
+      if (context.cachedInjectionMarkdown == null) {
+        context.cachedInjectionMarkdown = '';
+      }
     }
 
     // ─── CP-027: Primary session detection + backup check (fire-and-forget) ─

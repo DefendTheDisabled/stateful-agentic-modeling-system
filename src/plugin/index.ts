@@ -55,7 +55,7 @@ import type { SamsConfig } from './config.js';
 import { createOpenCodeTools } from './tools.js';
 import { applyWriteToolRestrictions } from './config-hook.js';
 import { installTemplates, logInstallResults } from './installer.js';
-import { indexSessionPart, processSessionBatch, resolveOpenCodeProjectId } from '../session/index.js';
+import { indexSessionPart, processSessionBatch, resolveOpenCodeProjectId, getLatestUserAgent } from '../session/index.js';
 import { backfillFileEmbeddings } from '../files/indexer.js';
 import { backfillStateEntryEmbeddings } from '../lifecycle/state-entry-backfill.js';
 
@@ -868,6 +868,60 @@ export function shutdownPlugin(state?: SAMSPluginState): void {
   }
 }
 
+// ─── system.transform identity resolution (CP-051 C3.2 / DD-2) ──────
+
+/**
+ * Shared system.transform identity-resolution + exclusion/fail-closed gating.
+ *
+ * Single source of truth for BOTH the legacy registerHooks and the modern samsPlugin
+ * system.transform handlers (CP-051 requires C3.2 on both registrations — sharing this
+ * function guarantees they behave identically and makes the gating unit-testable).
+ *
+ * Returns the instruction string to push onto output.system, or null to push NOTHING —
+ * which covers two distinct cases:
+ *   1. identified + excluded  → getInstructions() returns null (excluded agent),
+ *   2. unidentified + subagent → fail-closed (DD-2): withhold rather than risk
+ *      re-injecting an excluded subagent under an identity-resolution failure.
+ *
+ * Identity (C3.2): the session-tree node holds the 'unknown'/'primary' placeholder until
+ * tool.execute.after labels it (Defect B). When the tree only has the placeholder, recover
+ * the real identity from the most recent persisted user message (getLatestUserAgent), making
+ * the gate independent of messages.transform ↔ system.transform hook ordering.
+ */
+export function resolveSystemInstructions(
+  state: SAMSPluginState,
+  sessionID: string | undefined,
+): string | null {
+  if (!state.systemInstructionHandler) return null;
+
+  // CP-022.04: input carries no agent name — resolve from the session tree first.
+  let agentName = getAgentNameForSession(sessionID ?? '', state.sessionManager);
+  let identified = agentName !== 'unknown' && agentName !== 'primary';
+
+  // CP-051 C3.2: placeholder → recover the real identity from the persisted user message.
+  if (!identified && sessionID && state.sessionDb) {
+    const latest = getLatestUserAgent(state.sessionDb, sessionID);
+    if (latest) { agentName = latest; identified = true; }
+  }
+
+  // Tree-node subagent signal for layer classification (unchanged from prior behavior).
+  let sessionIsSubagent: boolean | undefined;
+  if (sessionID) {
+    const node = state.sessionManager.getSessionTree().get(sessionID);
+    if (node) { sessionIsSubagent = node.parentSessionId != null; }
+  }
+
+  // CP-051 DD-2: fail-closed for an UNIDENTIFIED subagent (tree + sessions.parent_session_id
+  // DB fallback). An identified-but-excluded agent is withheld below by getInstructions()→null.
+  if (!identified && state.sessionManager.isSubagentSession(sessionID ?? '', state.db ?? undefined)) {
+    samsDebug.warn('plugin', 'system.transform: unresolved subagent identity — failing closed (no instructions)', { sessionID });
+    return null;
+  }
+
+  // CP-037: pass sessionID for session-ID injection into agent system instructions.
+  return state.systemInstructionHandler.getInstructions(agentName, sessionIsSubagent, sessionID);
+}
+
 // ─── Hook Registration (shared between plugin formats) ──────
 
 /**
@@ -882,19 +936,9 @@ function registerHooks(
     hooks['experimental.chat.system.transform'](
       (input: any, output: any) => {
         if (state.resolvedConfig.hook_enabled && state.systemInstructionHandler && output?.system != null) {
-          // CP-022.04: Resolve agent name from session tree, not input fields
-          const sessionID: string | undefined = input?.sessionID;
-          const agentName = getAgentNameForSession(sessionID ?? '', state.sessionManager);
-          let sessionIsSubagent: boolean | undefined;
-          if (sessionID) {
-            const node = state.sessionManager.getSessionTree().get(sessionID);
-            if (node) { sessionIsSubagent = node.parentSessionId != null; }
-          }
-          // CP-022.06: output.system is string[] — push, don't replace
-          // CP-037: pass sessionID for injection into agent system instructions
-          const instructions = state.systemInstructionHandler.getInstructions(
-            agentName, sessionIsSubagent, sessionID,
-          );
+          // CP-051: shared identity-resolution + exclusion/fail-closed gating (C3.2 / DD-2).
+          // CP-022.06: output.system is string[] — push, don't replace.
+          const instructions = resolveSystemInstructions(state, input?.sessionID);
           if (instructions) {
             output.system.push(instructions);
           }
@@ -1102,31 +1146,14 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
     'experimental.chat.system.transform': async (input: any, output: any) => {
       samsDebug.debug('plugin', 'system.transform hook fired', { sessionID: input?.sessionID });
       if (state.resolvedConfig.hook_enabled && state.systemInstructionHandler && output?.system != null) {
-        // CP-022.04: input only has { sessionID?, model } — no agent name field.
-        // Resolve agent name from session tree (populated by messages.transform/tool.execute.after).
-        const sessionID: string | undefined = input?.sessionID;
-        const agentName = getAgentNameForSession(sessionID ?? '', state.sessionManager);
-        samsDebug.debug('plugin', 'Agent name resolved', { sessionID, agentName });
-        let sessionIsSubagent: boolean | undefined;
-        if (sessionID) {
-          const node = state.sessionManager.getSessionTree().get(sessionID);
-          if (node) { sessionIsSubagent = node.parentSessionId != null; }
-        }
-        // CP-022.06: output.system is string[] — push, don't replace
-        // Method is getInstructions(), not transform()
-        // CP-037: pass sessionID for injection into agent system instructions
-        const instructions = state.systemInstructionHandler.getInstructions(
-          agentName, sessionIsSubagent, sessionID,
-        );
+        // CP-051: shared identity-resolution + exclusion/fail-closed gating (C3.2 / DD-2).
+        // CP-022.06: output.system is string[] — push, don't replace.
+        const instructions = resolveSystemInstructions(state, input?.sessionID);
         if (instructions) {
           output.system.push(instructions);
-          samsDebug.info('plugin', 'System instructions pushed', {
-            agentName,
-            isSubagent: sessionIsSubagent,
-            bytes: instructions.length,
-          });
+          samsDebug.info('plugin', 'System instructions pushed', { bytes: instructions.length });
         } else {
-          samsDebug.debug('plugin', 'System instructions excluded', { agentName, isSubagent: sessionIsSubagent });
+          samsDebug.debug('plugin', 'System instructions excluded or withheld', { sessionID: input?.sessionID });
         }
       }
     },

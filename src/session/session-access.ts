@@ -108,6 +108,47 @@ export function resolveOpenCodeProjectId(
   }
 }
 
+// ─── Latest user-message agent (CP-051 C3.2) ──────────────────
+
+/**
+ * Resolve a session's real agent identity from its most recent user message in the
+ * OpenCode session DB (CP-051 C3.2 — ordering-independent fallback for system.transform).
+ *
+ * The Task tool persists the child's first user message carrying `info.agent = <agent name>`
+ * BEFORE the prompt loop runs (prompt.ts createUserMessage), so by the time any transform
+ * fires the agent name is queryable here even when the in-memory session tree still holds
+ * the 'unknown'/'primary' placeholder (Defect B). Mirrors the json_extract pattern used by
+ * sessionList/sessionInfo. Skips SAMS's own injected blocks (agent = 'sams').
+ *
+ * @param sessionDb - Read-only OpenCode session database connection
+ * @param sessionId - OpenCode session id
+ * @returns the real agent name, or null when no qualifying user message exists
+ */
+export function getLatestUserAgent(
+  sessionDb: Database,
+  sessionId: string,
+): string | null {
+  try {
+    const row = sessionDb.query<{ agent: string | null }, [string]>(`
+      SELECT json_extract(data, '$.agent') AS agent
+      FROM message
+      WHERE session_id = ?
+        AND json_extract(data, '$.role') = 'user'
+        AND json_extract(data, '$.agent') IS NOT NULL
+        AND json_extract(data, '$.agent') != ''
+        AND json_extract(data, '$.agent') != 'sams'
+      ORDER BY time_created DESC, id DESC
+      LIMIT 1
+    `).get(sessionId);
+    return row?.agent ?? null;
+  } catch (err) {
+    samsDebug.warn('session-access', 'getLatestUserAgent query failed', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
+}
+
 // ─── Project Filter Resolution (CP-037 C-15) ──────────────────
 
 /**

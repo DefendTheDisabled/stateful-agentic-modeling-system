@@ -639,4 +639,137 @@ describe('SessionManager', () => {
       expect(boundary).toBeNull();
     });
   });
+
+  // ─── CP-051 C2.2: setResolvedAgentName ─────────────────
+
+  describe('setResolvedAgentName (CP-051 C2.2)', () => {
+    test('sets in-memory context.agent_name and DB primary_agent', () => {
+      manager.getOrCreateSession(db, 'ses_sran_1', '/path'); // primary_agent defaults to 'primary'
+      manager.setResolvedAgentName('ses_sran_1', 'associate-opus', db);
+
+      expect(manager.getSession('ses_sran_1')!.agent_name).toBe('associate-opus');
+      const row = db.query<{ primary_agent: string | null }, []>(
+        `SELECT primary_agent FROM sessions WHERE id = 'ses_sran_1'`
+      ).get();
+      expect(row!.primary_agent).toBe('associate-opus');
+    });
+
+    test('guarded DB update does NOT clobber an already-resolved real name (first write wins)', () => {
+      manager.getOrCreateSession(db, 'ses_sran_2', '/path');
+      manager.setResolvedAgentName('ses_sran_2', 'associate-fresh', db); // primary → fresh
+      manager.setResolvedAgentName('ses_sran_2', 'associate-opus', db);  // guard blocks overwrite
+
+      const row = db.query<{ primary_agent: string | null }, []>(
+        `SELECT primary_agent FROM sessions WHERE id = 'ses_sran_2'`
+      ).get();
+      expect(row!.primary_agent).toBe('associate-fresh'); // unchanged
+    });
+
+    test('updates the tree node agentName, preserving parentSessionId / model / children', () => {
+      // Node seeded as 'unknown' (session.created) with a non-empty children array.
+      manager.addToSessionTree('ses_parent', 'ses_sran_3', 'unknown', 'model-x', db);
+      manager.addToSessionTree('ses_sran_3', 'ses_grandchild', 'gc', 'gc-model', db);
+
+      manager.setResolvedAgentName('ses_sran_3', 'associate-opus', db);
+
+      const node = manager.getSessionTree().get('ses_sran_3')!;
+      expect(node.agentName).toBe('associate-opus'); // labeled
+      expect(node.parentSessionId).toBe('ses_parent'); // preserved
+      expect(node.model).toBe('model-x'); // preserved
+      expect(node.children).toContain('ses_grandchild'); // preserved
+    });
+
+    test('does NOT create a parentless tree node when none exists (Opus SHOULD-FIX-2)', () => {
+      manager.getOrCreateSession(db, 'ses_sran_4', '/path'); // context + DB row, NO tree node
+      manager.setResolvedAgentName('ses_sran_4', 'associate-opus', db);
+
+      expect(manager.getSessionTree().has('ses_sran_4')).toBe(false); // no parentless node
+      // DB row still labeled
+      const row = db.query<{ primary_agent: string | null }, []>(
+        `SELECT primary_agent FROM sessions WHERE id = 'ses_sran_4'`
+      ).get();
+      expect(row!.primary_agent).toBe('associate-opus');
+    });
+
+    test('is idempotent (repeat calls do not throw or diverge)', () => {
+      manager.getOrCreateSession(db, 'ses_sran_5', '/path');
+      manager.setResolvedAgentName('ses_sran_5', 'associate-opus', db);
+      manager.setResolvedAgentName('ses_sran_5', 'associate-opus', db);
+      expect(manager.getSession('ses_sran_5')!.agent_name).toBe('associate-opus');
+    });
+  });
+
+  // ─── CP-051 C2.3: addToSessionTree non-clobbering ──────
+
+  describe('addToSessionTree non-clobbering (CP-051 C2.3)', () => {
+    test('preserves a real agentName/model when re-called with the "unknown" placeholder', () => {
+      manager.addToSessionTree('ses_p', 'ses_c', 'associate-opus', 'opus-model');
+      // A late/duplicate session.created seed must not overwrite the real identity.
+      manager.addToSessionTree('ses_p', 'ses_c', 'unknown', 'unknown');
+
+      const node = manager.getSessionTree().get('ses_c')!;
+      expect(node.agentName).toBe('associate-opus');
+      expect(node.model).toBe('opus-model');
+    });
+
+    test('preserves a non-empty children array on re-add', () => {
+      manager.addToSessionTree('ses_p2', 'ses_c2', 'opus', 'm');
+      manager.addToSessionTree('ses_c2', 'ses_gc2', 'gc', 'm'); // ses_c2.children = [ses_gc2]
+      manager.addToSessionTree('ses_p2', 'ses_c2', 'unknown', 'unknown'); // re-add must not wipe children
+
+      const node = manager.getSessionTree().get('ses_c2')!;
+      expect(node.children).toContain('ses_gc2');
+      expect(node.agentName).toBe('opus'); // also preserved
+    });
+
+    test('a real name set by setResolvedAgentName survives a later "unknown" addToSessionTree', () => {
+      // Production ordering: session.created seeds 'unknown' → messages.transform labels real
+      // name via setResolvedAgentName → a late addToSessionTree('unknown') must not clobber.
+      manager.addToSessionTree('ses_p3', 'ses_c3', 'unknown', 'unknown', db);
+      manager.setResolvedAgentName('ses_c3', 'associate-fresh', db);
+      manager.addToSessionTree('ses_p3', 'ses_c3', 'unknown', 'unknown', db);
+
+      expect(manager.getSessionTree().get('ses_c3')!.agentName).toBe('associate-fresh');
+    });
+
+    test('still applies the passed agentName/model for a brand-new node', () => {
+      manager.addToSessionTree('ses_p4', 'ses_c4', 'associate-gemini', 'gemini-model');
+      const node = manager.getSessionTree().get('ses_c4')!;
+      expect(node.agentName).toBe('associate-gemini');
+      expect(node.model).toBe('gemini-model');
+    });
+  });
+
+  // ─── CP-051 C1.4: isSubagentSession ────────────────────
+
+  describe('isSubagentSession (CP-051 C1.4)', () => {
+    test('true when the tree node has a non-null parentSessionId', () => {
+      manager.addToSessionTree('ses_parent_x', 'ses_child_x', 'opus', 'm');
+      expect(manager.isSubagentSession('ses_child_x', db)).toBe(true);
+    });
+
+    test('false for a placeholder parent node (parentSessionId null, no DB parent)', () => {
+      manager.addToSessionTree('ses_parent_y', 'ses_child_y', 'opus', 'm');
+      // ses_parent_y is a placeholder with parentSessionId null and no sessions row.
+      expect(manager.isSubagentSession('ses_parent_y', db)).toBe(false);
+    });
+
+    test('true via DB fallback (sessions.parent_session_id) when no tree node exists', () => {
+      db.query(
+        `INSERT INTO sessions (id, started_at, last_activity_at, session_index, parent_session_id)
+         VALUES ('ses_db_sub', datetime('now'), datetime('now'), 1, 'ses_db_parent')`
+      ).run();
+      expect(manager.getSessionTree().has('ses_db_sub')).toBe(false); // no tree node
+      expect(manager.isSubagentSession('ses_db_sub', db)).toBe(true);
+    });
+
+    test('false for a primary session (DB row with NULL parent_session_id, no tree node)', () => {
+      manager.getOrCreateSession(db, 'ses_primary_z', '/path'); // parent_session_id NULL
+      expect(manager.isSubagentSession('ses_primary_z', db)).toBe(false);
+    });
+
+    test('false when neither a tree node nor a db argument is available', () => {
+      expect(manager.isSubagentSession('ses_nothing')).toBe(false);
+    });
+  });
 });

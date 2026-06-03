@@ -626,3 +626,226 @@ describe('MessageHandler — CP-050 injection budget threading', () => {
     expect(tinyText.length).toBeLessThan(bigText.length);
   });
 });
+
+// ─── CP-051: exclusion gate + identity + cold-start sentinel ───────────────
+
+describe('MessageHandler — CP-051 exclusion gate + identity (Change 1/2)', () => {
+  let db: Database;
+  let sessionManager: SessionManager;
+  let handler: MessageHandler;
+
+  function makeHandler(): MessageHandler {
+    return new MessageHandler({
+      db,
+      embeddingProvider: new MockEmbeddingProvider(),
+      sessionManager,
+      projectPath: '/test/project',
+      resolvedConfig: CONFIG_DEFAULTS, // default excluded set = {associate-fresh, fresh}
+    });
+  }
+
+  /** User message with an optional agent (agent omitted entirely when undefined). */
+  function userMsg(content: string, sessionId: string, agent?: string): OpenCodeMessage {
+    return {
+      info: {
+        sessionID: sessionId,
+        role: 'user',
+        id: `m-${Math.random().toString(36).slice(2, 8)}`,
+        ...(agent !== undefined ? { agent } : {}),
+      },
+      parts: [{ type: 'text', text: content }],
+    };
+  }
+
+  function injectionCount(sessionId: string, types: string[]): number {
+    const placeholders = types.map(() => '?').join(',');
+    const row = db.prepare(
+      `SELECT COUNT(*) AS c FROM injection_log WHERE session_id = ? AND injection_type IN (${placeholders})`,
+    ).get(sessionId, ...types) as { c: number };
+    return row.c;
+  }
+
+  function primaryAgentOf(sessionId: string): string | null {
+    const row = db.query<{ primary_agent: string | null }, [string]>(
+      `SELECT primary_agent FROM sessions WHERE id = ?`,
+    ).get(sessionId);
+    return row?.primary_agent ?? null;
+  }
+
+  beforeEach(() => {
+    db = createTestDb().db;
+    seedProjectMeta(db, 'test-project');
+    seedEntries(db, GOLDEN_ENTRIES.slice(0, 3)); // ensure injection WOULD produce rows if not gated
+    sessionManager = new SessionManager();
+    handler = makeHandler();
+  });
+
+  afterEach(() => { cleanupDb(db); });
+
+  test('excluded agent (associate-fresh): no injection, zero initial/activation rows, output unmutated', async () => {
+    const output = makeOutputMsgs([userMsg('audit this', 'ses_fresh', 'associate-fresh')]);
+    const result = await handler.handleTransform({}, output);
+
+    // No SAMS message unshifted — output is byte-for-byte the original single message.
+    expect(result.messages).toHaveLength(1);
+    expect(result.messages[0].info.agent).toBe('associate-fresh');
+    // Zero automatic injection_log rows for the excluded session.
+    expect(injectionCount('ses_fresh', ['initial', 'activation'])).toBe(0);
+    // Gate returned before handleFirstCall → never marked injected.
+    expect(sessionManager.getSession('ses_fresh')!.session_injected).toBe(false);
+  });
+
+  test("'fresh' alias is excluded", async () => {
+    const output = makeOutputMsgs([userMsg('hi', 'ses_fresh_alias', 'fresh')]);
+    await handler.handleTransform({}, output);
+    expect(injectionCount('ses_fresh_alias', ['initial', 'activation'])).toBe(0);
+    expect(output.messages).toHaveLength(1);
+  });
+
+  test('C2.1: an excluded session is still correctly labeled primary_agent (CP-034 join integrity)', async () => {
+    await handler.handleTransform({}, makeOutputMsgs([userMsg('x', 'ses_label', 'associate-fresh')]));
+    // setResolvedAgentName runs for excluded agents too → row labeled, not left at 'primary'.
+    expect(primaryAgentOf('ses_label')).toBe('associate-fresh');
+  });
+
+  test("info.agent='sams' is skipped during identity resolution", async () => {
+    // Newest user message is a SAMS block; the real identity is the earlier 'associate-fresh'.
+    // If 'sams' were NOT skipped it would resolve as identity, be non-excluded, and inject.
+    const output = makeOutputMsgs([
+      userMsg('real turn', 'ses_sams_skip', 'associate-fresh'),
+      userMsg('<sams:state>...</sams:state>', 'ses_sams_skip', 'sams'),
+    ]);
+    await handler.handleTransform({}, output);
+    // Resolved past 'sams' to 'associate-fresh' → excluded → zero rows.
+    expect(injectionCount('ses_sams_skip', ['initial', 'activation'])).toBe(0);
+    expect(primaryAgentOf('ses_sams_skip')).toBe('associate-fresh');
+  });
+
+  test('unidentified + subagent → fail-closed (DD-2): no injection', async () => {
+    // Make the session a subagent (tree node with a parent), then send a user message with NO agent.
+    sessionManager.addToSessionTree('ses_parent', 'ses_unident_sub', 'unknown', 'unknown', db);
+    const output = makeOutputMsgs([userMsg('no agent here', 'ses_unident_sub')]); // agent omitted
+
+    const result = await handler.handleTransform({}, output);
+
+    expect(result.messages).toHaveLength(1); // nothing unshifted
+    expect(injectionCount('ses_unident_sub', ['initial', 'activation'])).toBe(0);
+    expect(sessionManager.getSession('ses_unident_sub')!.session_injected).toBe(false);
+  });
+
+  test('unidentified + primary → injects (treated as primary)', async () => {
+    const output = makeOutputMsgs([userMsg('no agent, primary session', 'ses_unident_primary')]);
+    const result = await handler.handleTransform({}, output);
+
+    // Primary path falls through to handleFirstCall → injection happens.
+    const ctx = sessionManager.getSession('ses_unident_primary')!;
+    expect(ctx.session_injected).toBe(true);
+    expect(result.messages.length).toBeGreaterThan(1);
+    expect(result.messages[0].info.agent).toBe('sams');
+  });
+
+  test('non-excluded subagent (associate-opus) still receives full Mode 1 injection (Decision 36)', async () => {
+    sessionManager.addToSessionTree('ses_parent2', 'ses_opus_sub', 'unknown', 'unknown', db);
+    const output = makeOutputMsgs([userMsg('do the analysis', 'ses_opus_sub', 'associate-opus')]);
+    const result = await handler.handleTransform({}, output);
+
+    expect(sessionManager.getSession('ses_opus_sub')!.session_injected).toBe(true);
+    expect(injectionCount('ses_opus_sub', ['initial'])).toBeGreaterThan(0);
+    expect(result.messages[0].info.agent).toBe('sams');
+    expect(primaryAgentOf('ses_opus_sub')).toBe('associate-opus');
+  });
+});
+
+describe('MessageHandler — CP-051 cold-start sentinel (Change 5 / C5.1)', () => {
+  let db: Database;
+  let sessionManager: SessionManager;
+
+  function makeHandler(): MessageHandler {
+    return new MessageHandler({
+      db,
+      embeddingProvider: new MockEmbeddingProvider(),
+      sessionManager,
+      projectPath: '/test/project',
+      resolvedConfig: CONFIG_DEFAULTS,
+    });
+  }
+
+  function userMsg(content: string, sessionId: string, agent = 'build'): OpenCodeMessage {
+    return {
+      info: { sessionID: sessionId, role: 'user', id: `m-${Math.random().toString(36).slice(2, 8)}`, agent },
+      parts: [{ type: 'text', text: content }],
+    };
+  }
+
+  function initialCount(sessionId: string): number {
+    const row = db.prepare(
+      `SELECT COUNT(*) AS c FROM injection_log WHERE session_id = ? AND injection_type = 'initial'`,
+    ).get(sessionId) as { c: number };
+    return row.c;
+  }
+
+  beforeEach(() => {
+    db = createTestDb().db;
+    seedProjectMeta(db, 'test-project');
+    sessionManager = new SessionManager();
+  });
+
+  afterEach(() => { cleanupDb(db); });
+
+  test("empty-cache sentinel ('') does NOT re-route to handleFirstCall (routing fix, decisive)", async () => {
+    seedEntries(db, GOLDEN_ENTRIES.slice(0, 3)); // a real first call WOULD write 'initial' rows
+    const handler = makeHandler();
+
+    // Simulate a session whose first call produced no cacheable content: the sentinel state.
+    const { context } = sessionManager.getOrCreateSession(db, 'ses_sentinel', '/test/project');
+    context.session_injected = true;
+    context.cachedInjectionMarkdown = '';
+    expect(initialCount('ses_sentinel')).toBe(0);
+
+    const output = makeOutputMsgs([userMsg('turn 2', 'ses_sentinel')]);
+    const result = await handler.handleTransform({}, output);
+
+    // Routed to handleNormalTurn — NOT handleFirstCall. No second 'initial' batch, no pipeline run.
+    // (Under the pre-fix falsy check, '' would have re-routed to handleFirstCall and written rows.)
+    expect(initialCount('ses_sentinel')).toBe(0);
+    expect(context.cachedInjectionMarkdown).toBe(''); // sentinel preserved
+    expect(result.messages.find(m => m.info.agent === 'sams')).toBeUndefined(); // nothing replayed
+  });
+
+  test("catch-path sets the '' sentinel when the injection pipeline throws (no perpetual loop)", async () => {
+    // Force getContext to throw: drop state_entries (loadTier1 queries it). getOrCreateSession
+    // (sessions + project_meta) still succeeds, so handleFirstCall's catch is reached.
+    db.exec('PRAGMA foreign_keys = OFF');
+    db.exec('DROP TABLE state_entries');
+    const handler = makeHandler();
+
+    const output = makeOutputMsgs([userMsg('turn 1', 'ses_catch')]);
+    await handler.handleTransform({}, output);
+
+    const ctx = sessionManager.getSession('ses_catch')!;
+    expect(ctx.session_injected).toBe(true);
+    expect(ctx.cachedInjectionMarkdown).toBe(''); // sentinel set in catch (would be null without the fix)
+  });
+
+  test("after a failed first call, turn 2 routes to handleNormalTurn (sentinel breaks the loop)", async () => {
+    db.exec('PRAGMA foreign_keys = OFF');
+    db.exec('DROP TABLE state_entries');
+    const handler = makeHandler();
+
+    // Turn 1 — injection throws → catch → cachedInjectionMarkdown = ''
+    await handler.handleTransform({}, makeOutputMsgs([userMsg('turn 1', 'ses_loop')]));
+    const ctx = sessionManager.getSession('ses_loop')!;
+    expect(ctx.cachedInjectionMarkdown).toBe('');
+
+    // Turn 2 — strict null routing keeps us out of handleFirstCall; no throw escapes.
+    const result = await handler.handleTransform({}, makeOutputMsgs([userMsg('turn 2', 'ses_loop')]));
+    expect(result).toBeTruthy();
+    expect(ctx.session_injected).toBe(true);
+    expect(ctx.cachedInjectionMarkdown).toBe(''); // still the sentinel — not reset to null
+  });
+});
+
+/** Local makeOutput helper (the top-level describe's makeOutput is not in scope here). */
+function makeOutputMsgs(messages: OpenCodeMessage[]): TransformOutput {
+  return { messages };
+}

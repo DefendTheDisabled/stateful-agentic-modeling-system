@@ -8,7 +8,7 @@
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { resolveOpenCodeProjectId, sessionList, sessionRead, sessionSearch, sessionInfo } from '../../src/session/session-access.js';
+import { resolveOpenCodeProjectId, getLatestUserAgent, sessionList, sessionRead, sessionSearch, sessionInfo } from '../../src/session/session-access.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import {
   createOpenCodeTestDb,
@@ -493,5 +493,89 @@ describe('session_search (basic)', () => {
     });
     expect(results.length).toBeLessThanOrEqual(2);
     testSamsDb.close();
+  });
+});
+
+// ─── getLatestUserAgent (CP-051 C3.2) ──────────────────────────
+
+describe('getLatestUserAgent (CP-051 C3.2)', () => {
+  /**
+   * Build a minimal OpenCode session DB and seed user/assistant messages for one session.
+   * `rows` are inserted in array order; time_created increments so ORDER BY time_created
+   * DESC reflects array order (last row = most recent).
+   */
+  function makeDb(
+    sessionId: string,
+    rows: Array<{ role: string; agent?: string | null }>,
+  ): Database {
+    const db = createOpenCodeTestDb();
+    db.prepare('INSERT INTO project (id, worktree) VALUES (?, ?)').run('proj_glua', '/glua');
+    db.prepare(
+      'INSERT INTO session (id, project_id, parent_id, title, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(sessionId, 'proj_glua', null, 'glua', 1000, 1000);
+    const ins = db.prepare(
+      'INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)'
+    );
+    rows.forEach((r, i) => {
+      const data: Record<string, unknown> = { role: r.role };
+      if (r.agent !== undefined && r.agent !== null) data.agent = r.agent;
+      ins.run(`m${i}`, sessionId, 1000 + i, 1000 + i, JSON.stringify(data));
+    });
+    return db;
+  }
+
+  test('returns agent from the most recent qualifying user message', () => {
+    const db = makeDb('ses_glua_1', [
+      { role: 'user', agent: 'principal-opus' },
+      { role: 'assistant', agent: 'principal-opus' },
+      { role: 'user', agent: 'associate-fresh' }, // latest user → wins
+    ]);
+    expect(getLatestUserAgent(db, 'ses_glua_1')).toBe('associate-fresh');
+    db.close();
+  });
+
+  test('ignores assistant-message agents (only user messages)', () => {
+    const db = makeDb('ses_glua_2', [
+      { role: 'user', agent: 'associate-opus' },
+      { role: 'assistant', agent: 'some-other-agent' }, // newer, but assistant → ignored
+    ]);
+    expect(getLatestUserAgent(db, 'ses_glua_2')).toBe('associate-opus');
+    db.close();
+  });
+
+  test("skips SAMS's own injected blocks (agent = 'sams')", () => {
+    const db = makeDb('ses_glua_3', [
+      { role: 'user', agent: 'associate-opus' },
+      { role: 'user', agent: 'sams' }, // newer SAMS block must be skipped
+    ]);
+    expect(getLatestUserAgent(db, 'ses_glua_3')).toBe('associate-opus');
+    db.close();
+  });
+
+  test('returns null when user messages carry no agent', () => {
+    const db = makeDb('ses_glua_4', [
+      { role: 'user' },                          // no agent
+      { role: 'user', agent: '' },               // empty agent
+      { role: 'assistant', agent: 'principal-opus' },
+    ]);
+    expect(getLatestUserAgent(db, 'ses_glua_4')).toBeNull();
+    db.close();
+  });
+
+  test('returns null when the session has no messages', () => {
+    const db = makeDb('ses_glua_5', []);
+    expect(getLatestUserAgent(db, 'ses_glua_5')).toBeNull();
+    db.close();
+  });
+
+  test('resolves the real subagent name even when an assistant turn is newest', () => {
+    // Mirrors the production shape: child user message (real agent) precedes assistant turns.
+    const db = makeDb('ses_glua_6', [
+      { role: 'user', agent: 'associate-fresh' },
+      { role: 'assistant', agent: 'associate-fresh' },
+      { role: 'assistant', agent: 'associate-fresh' },
+    ]);
+    expect(getLatestUserAgent(db, 'ses_glua_6')).toBe('associate-fresh');
+    db.close();
   });
 });

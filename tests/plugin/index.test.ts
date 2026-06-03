@@ -14,12 +14,20 @@ import {
   discoverWorkspaceRoot,
   registerPlugin,
   getPluginState,
+  resolveSystemInstructions,
 } from '../../src/plugin/index.js';
 import type { SAMSPluginState } from '../../src/plugin/index.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { Database } from 'bun:sqlite';
 import { initializeProjectDatabase } from '../../src/core/migrations.js';
-import { CONFIG_PROJECT_META_KEYS } from '../../src/plugin/config.js';
+import { CONFIG_PROJECT_META_KEYS, CONFIG_DEFAULTS } from '../../src/plugin/config.js';
+import { SessionManager } from '../../src/plugin/session.js';
+import { MessageHandler } from '../../src/plugin/message.js';
+import { SystemInstructionHandler } from '../../src/plugin/system-instructions.js';
+import type { OpenCodeMessage, TransformOutput } from '../../src/plugin/message.js';
+import { createTestDb, seedProjectMeta, seedEntries, cleanupDb } from '../fixtures/test-helpers.js';
+import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
+import { createOpenCodeTestDb } from '../session/session-test-helpers.js';
 
 // ─── Test Helpers ────────────────────────────────────────────
 
@@ -430,5 +438,188 @@ describe('getPluginState', () => {
     const state = getPluginState();
     expect(state).toBeTruthy();
     expect(state!.initialized).toBe(true);
+  });
+});
+
+// ─── CP-051: production-order injection gating (Change 1 + 2 + 3) ────────────
+
+/**
+ * Drives the three production hooks in order — session.created → messages.transform →
+ * system.transform — over shared in-memory state (one SessionManager + sams.db), with a
+ * fake read-only OpenCode sessionDb. The system.transform leg is exercised via the exported
+ * resolveSystemInstructions(), which is the SAME function both real handlers (legacy + modern)
+ * call. This is the decisive automated proxy for the §6a empirical proof-of-fix.
+ */
+describe('CP-051 — production-order injection gating', () => {
+  const PROJECT_PATH = '/it/project';
+
+  function childUserMsg(content: string, sessionId: string, agent: string): OpenCodeMessage {
+    return {
+      info: { sessionID: sessionId, role: 'user', id: `m-${Math.random().toString(36).slice(2, 8)}`, agent },
+      parts: [{ type: 'text', text: content }],
+    };
+  }
+
+  /**
+   * Fake read-only OpenCode session DB. Each entry creates a session row; entries with a
+   * non-null `agent` also get one user message carrying that agent (so getLatestUserAgent
+   * can resolve it). `agent: null` → session row with no user-agent message.
+   */
+  function makeSessionDb(entries: Array<{ id: string; parentId?: string | null; agent?: string | null }>): Database {
+    const db = createOpenCodeTestDb();
+    db.prepare('INSERT INTO project (id, worktree) VALUES (?, ?)').run('proj_it', PROJECT_PATH);
+    const insSession = db.prepare(
+      'INSERT OR IGNORE INTO session (id, project_id, parent_id, title, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?)'
+    );
+    const insMsg = db.prepare('INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)');
+    let i = 0;
+    for (const e of entries) {
+      insSession.run(e.id, 'proj_it', e.parentId ?? null, 'title', 1000, 1000);
+      if (e.agent) {
+        insMsg.run(`mm${i++}`, e.id, 1000 + i, 1000 + i, JSON.stringify({ role: 'user', agent: e.agent }));
+      }
+    }
+    return db;
+  }
+
+  interface Rig {
+    samsDb: Database;
+    sessionManager: SessionManager;
+    messageHandler: MessageHandler;
+    state: SAMSPluginState;
+  }
+
+  function makeRig(sessionDb: Database): Rig {
+    const { db: samsDb } = createTestDb();
+    seedProjectMeta(samsDb, 'it-project');
+    seedEntries(samsDb, GOLDEN_ENTRIES.slice(0, 3));
+    const sessionManager = new SessionManager();
+    const messageHandler = new MessageHandler({
+      db: samsDb,
+      embeddingProvider: new MockEmbeddingProvider(),
+      sessionManager,
+      projectPath: PROJECT_PATH,
+      resolvedConfig: CONFIG_DEFAULTS,
+    });
+    const systemInstructionHandler = new SystemInstructionHandler(samsDb, CONFIG_DEFAULTS);
+    const state = {
+      resolvedConfig: CONFIG_DEFAULTS,
+      systemInstructionHandler,
+      sessionManager,
+      sessionDb,
+      db: samsDb,
+      projectPath: PROJECT_PATH,
+    } as unknown as SAMSPluginState;
+    return { samsDb, sessionManager, messageHandler, state };
+  }
+
+  function countInjection(db: Database, sessionId: string, types: string[]): number {
+    const ph = types.map(() => '?').join(',');
+    return (db.prepare(
+      `SELECT COUNT(*) AS c FROM injection_log WHERE session_id = ? AND injection_type IN (${ph})`,
+    ).get(sessionId, ...types) as { c: number }).c;
+  }
+  function primaryAgent(db: Database, sessionId: string): string | null {
+    return db.query<{ primary_agent: string | null }, [string]>(
+      `SELECT primary_agent FROM sessions WHERE id = ?`,
+    ).get(sessionId)?.primary_agent ?? null;
+  }
+
+  test('excluded Associate-Fresh subagent: zero injection rows, output unmutated, NO system instructions, labeled primary_agent', async () => {
+    const parent = 'ses_it_parent', child = 'ses_it_fresh';
+    const sessionDb = makeSessionDb([{ id: parent }, { id: child, parentId: parent, agent: 'associate-fresh' }]);
+    const rig = makeRig(sessionDb);
+
+    // 1) session.created(parentID)
+    rig.sessionManager.getOrCreateSession(rig.samsDb, child, PROJECT_PATH);
+    rig.sessionManager.addToSessionTree(parent, child, 'unknown', 'unknown', rig.samsDb);
+
+    // 2) messages.transform (excluded agent)
+    const out: TransformOutput = { messages: [childUserMsg('audit this', child, 'associate-fresh')] };
+    await rig.messageHandler.handleTransform({}, out);
+
+    expect(out.messages).toHaveLength(1);                          // output unmutated (nothing unshifted)
+    expect(out.messages[0].info.agent).toBe('associate-fresh');
+    expect(countInjection(rig.samsDb, child, ['initial', 'activation'])).toBe(0); // ZERO automatic rows
+    expect(primaryAgent(rig.samsDb, child)).toBe('associate-fresh');             // correctly labeled (C2.1)
+
+    // 3) system.transform
+    expect(resolveSystemInstructions(rig.state, child)).toBeNull(); // no SAMS system instructions
+
+    cleanupDb(rig.samsDb); sessionDb.close();
+  });
+
+  test('non-excluded Associate-Opus subagent (mirror): initial rows present, output injected, system instructions pushed', async () => {
+    const parent = 'ses_it_parent2', child = 'ses_it_opus';
+    const sessionDb = makeSessionDb([{ id: parent }, { id: child, parentId: parent, agent: 'associate-opus' }]);
+    const rig = makeRig(sessionDb);
+
+    rig.sessionManager.getOrCreateSession(rig.samsDb, child, PROJECT_PATH);
+    rig.sessionManager.addToSessionTree(parent, child, 'unknown', 'unknown', rig.samsDb);
+
+    const out: TransformOutput = { messages: [childUserMsg('do the analysis', child, 'associate-opus')] };
+    await rig.messageHandler.handleTransform({}, out);
+
+    expect(out.messages[0].info.agent).toBe('sams');               // injection unshifted
+    expect(countInjection(rig.samsDb, child, ['initial'])).toBeGreaterThan(0);
+    expect(primaryAgent(rig.samsDb, child)).toBe('associate-opus');
+
+    expect(resolveSystemInstructions(rig.state, child)).not.toBeNull(); // instructions pushed
+
+    cleanupDb(rig.samsDb); sessionDb.close();
+  });
+
+  test('C3.2 ordering-independent: system.transform resolves real identity from sessionDb when tree node is still the placeholder', () => {
+    const parent = 'ses_it_parent3', child = 'ses_it_fresh_early';
+    const sessionDb = makeSessionDb([{ id: parent }, { id: child, parentId: parent, agent: 'associate-fresh' }]);
+    const rig = makeRig(sessionDb);
+
+    // Only session.created ran — tree node is 'unknown'; messages.transform has NOT labeled it yet.
+    rig.sessionManager.getOrCreateSession(rig.samsDb, child, PROJECT_PATH);
+    rig.sessionManager.addToSessionTree(parent, child, 'unknown', 'unknown', rig.samsDb);
+
+    // getAgentNameForSession='unknown' → getLatestUserAgent(sessionDb) → 'associate-fresh' → excluded → null
+    expect(resolveSystemInstructions(rig.state, child)).toBeNull();
+
+    cleanupDb(rig.samsDb); sessionDb.close();
+  });
+
+  test('C3.2 fallback (mirror): non-excluded identity recovered from sessionDb yields instructions', () => {
+    const parent = 'ses_it_parent4', child = 'ses_it_opus_early';
+    const sessionDb = makeSessionDb([{ id: parent }, { id: child, parentId: parent, agent: 'associate-opus' }]);
+    const rig = makeRig(sessionDb);
+
+    rig.sessionManager.getOrCreateSession(rig.samsDb, child, PROJECT_PATH);
+    rig.sessionManager.addToSessionTree(parent, child, 'unknown', 'unknown', rig.samsDb);
+
+    expect(resolveSystemInstructions(rig.state, child)).not.toBeNull();
+
+    cleanupDb(rig.samsDb); sessionDb.close();
+  });
+
+  test('DD-2 fail-closed: unidentified subagent (no resolvable identity) receives NO system instructions', () => {
+    const parent = 'ses_it_parent5', child = 'ses_it_unident';
+    // child session exists but has NO user-agent message → getLatestUserAgent returns null.
+    const sessionDb = makeSessionDb([{ id: parent }, { id: child, parentId: parent, agent: null }]);
+    const rig = makeRig(sessionDb);
+
+    rig.sessionManager.getOrCreateSession(rig.samsDb, child, PROJECT_PATH);
+    rig.sessionManager.addToSessionTree(parent, child, 'unknown', 'unknown', rig.samsDb); // subagent, tree 'unknown'
+
+    expect(resolveSystemInstructions(rig.state, child)).toBeNull(); // unidentified + subagent → fail-closed
+
+    cleanupDb(rig.samsDb); sessionDb.close();
+  });
+
+  test('DD-2: unidentified PRIMARY session still receives instructions (not failed-closed)', () => {
+    const primary = 'ses_it_primary';
+    const sessionDb = makeSessionDb([{ id: primary, agent: null }]); // no agent message, no parent
+    const rig = makeRig(sessionDb);
+
+    rig.sessionManager.getOrCreateSession(rig.samsDb, primary, PROJECT_PATH); // primary: parent_session_id NULL, no tree node
+
+    expect(resolveSystemInstructions(rig.state, primary)).not.toBeNull(); // unidentified + primary → inject
+
+    cleanupDb(rig.samsDb); sessionDb.close();
   });
 });

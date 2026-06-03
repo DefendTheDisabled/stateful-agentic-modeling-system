@@ -233,13 +233,20 @@ export class SessionManager {
     model: string,
     db?: Database,
   ): void {
-    // Create/update child node
+    // Create/update child node.
+    // CP-051 C2.3: non-clobbering. The child node may already exist — seeded as 'unknown'
+    // by session.created, or already labeled with the REAL agent name by
+    // setResolvedAgentName at the child's first messages.transform. Do NOT overwrite a
+    // real agentName/model with the 'unknown' placeholder, and preserve a non-empty
+    // children array (the child may already have spawned grandchildren). This decouples
+    // Change 2's identity from the async session.created ↔ tool.execute.after ordering.
+    const existingChild = this.sessionTree.get(childSessionId);
     const childNode: SessionNode = {
       sessionId: childSessionId,
       parentSessionId: callerSessionId,
-      agentName,
-      model,
-      children: [],
+      agentName: existingChild && existingChild.agentName !== 'unknown' ? existingChild.agentName : agentName,
+      model: existingChild && existingChild.model !== 'unknown' ? existingChild.model : model,
+      children: existingChild && existingChild.children.length > 0 ? existingChild.children : [],
     };
     this.sessionTree.set(childSessionId, childNode);
 
@@ -344,6 +351,72 @@ export class SessionManager {
         }
       }
     }
+  }
+
+  /**
+   * CP-051 C2.2: Resolve a session's real agent identity at injection time and propagate
+   * it to all three locations consistently. Called from MessageHandler.handleTransform for
+   * EVERY identified agent (including excluded ones — so e.g. an Associate-Fresh session's
+   * sessions.primary_agent is correctly labeled 'associate-fresh', not the 'primary' default).
+   *
+   * Superset of updateAgentName (which is kept untouched for its tool.execute.after callers):
+   *   (1) in-memory SessionContext.agent_name (if context exists),
+   *   (2) sessions.primary_agent in DB under the SAME guard as updateAgentName
+   *       (only overwrite NULL or the 'primary' default — first real name wins, idempotent),
+   *   (3) the in-memory session-tree node's agentName, PRESERVING parentSessionId / children /
+   *       model. If no tree node exists yet, do NOT create a parentless node (Opus SHOULD-FIX-2)
+   *       — the ordering-independent system.transform fallback (C3.2 getLatestUserAgent) covers
+   *       the same-turn case.
+   *
+   * Idempotent; safe before or after addToSessionTree (which is non-clobbering, C2.3).
+   */
+  setResolvedAgentName(sessionId: string, name: string, db?: Database): void {
+    // (1) in-memory context
+    const session = this.sessions.get(sessionId);
+    if (session) {
+      session.agent_name = name;
+    }
+
+    // (2) DB sessions.primary_agent — guarded (do not clobber an already-resolved real name)
+    if (db) {
+      try {
+        db.query(
+          `UPDATE sessions SET primary_agent = ? WHERE id = ? AND (primary_agent IS NULL OR primary_agent = 'primary')`,
+        ).run(name, sessionId);
+      } catch {
+        // Non-critical — sessions row may not exist yet
+      }
+    }
+
+    // (3) tree node — label in place, preserving structural fields; never create a parentless node
+    const node = this.sessionTree.get(sessionId);
+    if (node) {
+      node.agentName = name;
+    }
+  }
+
+  /**
+   * CP-051 C1.4: Determine whether a session is a subagent (delegated) session.
+   * True when the in-memory tree node has a non-null parentSessionId; otherwise falls back
+   * to the persisted sessions.parent_session_id (robust against the async
+   * session.created ↔ messages.transform ordering). False when neither indicates a parent.
+   */
+  isSubagentSession(sessionId: string, db?: Database): boolean {
+    const node = this.sessionTree.get(sessionId);
+    if (node && node.parentSessionId != null) {
+      return true;
+    }
+    if (db) {
+      try {
+        const row = db.query<{ parent_session_id: string | null }, [string]>(
+          'SELECT parent_session_id FROM sessions WHERE id = ?',
+        ).get(sessionId);
+        return row?.parent_session_id != null;
+      } catch {
+        // sessions table may be unavailable — fall through to false
+      }
+    }
+    return false;
   }
 
   /** Get session context by ID — returns undefined if not in memory */
