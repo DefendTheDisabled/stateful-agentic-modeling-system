@@ -33,6 +33,7 @@ import {
   STATE_CROSS_PROJECT_MULTIPLIER,
 } from '../constants.js';
 import { getDecayConfig } from '../plugin/config.js';
+import type { SamsConfig } from '../plugin/config.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
 import { cosineSimilarity } from '../utils/math.js';
 import { effectiveConfidence, statusMultiplier } from '../utils/scoring-helpers.js';
@@ -144,21 +145,17 @@ export async function hybridSearch(
   sessionContext?: { session_index: number; current_phase: string | null; project_id: string; project_uuid?: string },
   vecAvailable?: boolean,
   federationDb?: Database | null,
+  config?: SamsConfig, // CP-050: trailing optional config authority (sams_search_max_results + decay)
 ): Promise<SearchOutput> {
   // CP-029.02: Auto-infer cross_project from project_ids or project_group
   if (input.cross_project !== false && (input.project_ids?.length || input.project_group)) {
     input = { ...input, cross_project: true };
   }
 
-  // CP-030.05: Read sams_search_max_results from project_meta config when not specified
-  let maxResults = input.max_results ?? null;
-  if (maxResults === null) {
-    const configRow = db.query<{ value: string }, [string]>(
-      'SELECT value FROM project_meta WHERE key = ?'
-    ).get('sams_search_max_results');
-    maxResults = configRow ? parseInt(configRow.value, 10) : 10;
-    if (isNaN(maxResults) || maxResults < 1) maxResults = 10;
-  }
+  // CP-050 (1d): per-call input.max_results overrides; otherwise config; otherwise the
+  // constant default. No longer read from project_meta (config authority is in-memory).
+  let maxResults = input.max_results ?? config?.sams_search_max_results ?? 10;
+  if (isNaN(maxResults) || maxResults < 1) maxResults = 10;
   const projectId = sessionContext?.project_id ?? 'local';
   const projectUuid = sessionContext?.project_uuid ?? projectId;
   const searchStartMs = Date.now();
@@ -209,7 +206,7 @@ export async function hybridSearch(
   }
 
   // Step 4: importance_score ranking via scoring CTE
-  const importanceResults = importanceScoreSearch(db, overfetch, currentSessionIndex, currentPhase, input);
+  const importanceResults = importanceScoreSearch(db, overfetch, currentSessionIndex, currentPhase, input, config);
 
   // Collect all candidate rowids
   const candidateRowids = new Set<number>();
@@ -715,10 +712,12 @@ function importanceScoreSearch(
   currentSessionIndex: number,
   currentPhase: string | null,
   input: SearchInput,
+  config?: SamsConfig, // CP-050: in-memory decay authority (local path)
 ): ImportanceRow[] {
   try {
-    // CP-042 audit fix: read decay config from project_meta (respects sams.json overrides)
-    const decayConfig = getDecayConfig(db);
+    // CP-050: local decay authority is the threaded in-memory config (DD-L3). Absent config
+    // (legacy/test) falls back to snapshot → legacy project_meta → constants.
+    const decayConfig = getDecayConfig(db, config);
 
     const cteParams: CTEParams = {
       current_session_index: currentSessionIndex,
@@ -981,7 +980,7 @@ function resolveRemoteProjects(
  */
 function mergeWithRemoteStateResults(
   localResults: SearchOutput,
-  localDb: Database,
+  _localDb: Database, // CP-050 (DD-L8): no longer reads a project_meta override — kept for call-site stability
   input: SearchInput,
   maxResults: number,
   localProjectId: string,
@@ -997,17 +996,12 @@ function mergeWithRemoteStateResults(
     allResults.push({ ...r, sortScore: r.score ?? 0 });
   }
 
-  // Configurable multiplier from project_meta (CP-029 design note)
-  let multiplier = STATE_CROSS_PROJECT_MULTIPLIER;
-  try {
-    const configRow = localDb.query<{ value: string }, [string]>(
-      'SELECT value FROM project_meta WHERE key = ?'
-    ).get('cross_project_score_multiplier');
-    if (configRow) {
-      const parsed = parseFloat(configRow.value);
-      if (!isNaN(parsed) && parsed > 0 && parsed <= 1) multiplier = parsed;
-    }
-  } catch { /* use default */ }
+  // CP-050 (DD-L8): use the STATE_CROSS_PROJECT_MULTIPLIER constant directly. The former
+  // project_meta `cross_project_score_multiplier` override was an unused, untested seam
+  // (never set → always 0.75), absent from SamsConfig and the SPEC. Removing it restores
+  // symmetry with the file sibling (FILE_CROSS_PROJECT_MULTIPLIER, constant-only). Any
+  // orphan row is swept by the Change-3 cleanup DELETE.
+  const multiplier = STATE_CROSS_PROJECT_MULTIPLIER;
 
   const localSearchInput: SearchInput = { ...input, cross_project: false, project_ids: undefined, project_group: undefined };
 

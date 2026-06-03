@@ -14,6 +14,7 @@ import { SessionManager } from '../../src/plugin/session.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { createTestDb, seedProjectMeta, seedEntries, cleanupDb } from '../fixtures/test-helpers.js';
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
+import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 
 describe('MessageHandler', () => {
   let db: Database;
@@ -578,5 +579,48 @@ describe('MessageHandler', () => {
 
       badDb.close();
     });
+  });
+});
+
+// ─── CP-050: injection budget threading (F-02) ──────────────
+
+describe('MessageHandler — CP-050 injection budget threading', () => {
+  let db: Database;
+
+  beforeEach(() => {
+    db = createTestDb().db;
+    seedProjectMeta(db, 'test-project');
+    seedEntries(db, GOLDEN_ENTRIES); // enough content to exceed a tiny token budget
+  });
+  afterEach(() => { cleanupDb(db); });
+
+  test('resolvedConfig.injection_max_tokens threads to the first-call getContext injection', async () => {
+    const makeBudgetHandler = (maxTokens: number): MessageHandler => new MessageHandler({
+      db,
+      embeddingProvider: new MockEmbeddingProvider(),
+      sessionManager: new SessionManager(), // fresh manager → every session is first-call
+      projectPath: '/test/project',
+      resolvedConfig: { ...CONFIG_DEFAULTS, injection_max_tokens: maxTokens },
+    });
+
+    const injectionTextFor = async (handler: MessageHandler, sessionId: string): Promise<string> => {
+      const output: TransformOutput = { messages: [{
+        info: { sessionID: sessionId, role: 'user', id: `m-${sessionId}`, agent: 'build' },
+        parts: [{ type: 'text', text: 'case theory and discovery schedule' }],
+      }] };
+      await handler.handleTransform({}, output);
+      const msg = output.messages[0];
+      if (!msg || msg.info.agent !== 'sams') return '';
+      return msg.parts.filter(p => p.type === 'text').map(p => (p as any).text).join('');
+    };
+
+    const bigText = await injectionTextFor(makeBudgetHandler(25000), 'ses-budget-big');
+    const tinyText = await injectionTextFor(makeBudgetHandler(400), 'ses-budget-tiny');
+
+    // A tiny token budget injects strictly less content than a large one — proving
+    // config.injection_max_tokens reached getContext via the handler (not the 25000
+    // constant for both, which is what an unthreaded handler would produce).
+    expect(bigText.length).toBeGreaterThan(0);
+    expect(tinyText.length).toBeLessThan(bigText.length);
   });
 });

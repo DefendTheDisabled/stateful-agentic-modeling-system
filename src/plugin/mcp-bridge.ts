@@ -46,6 +46,7 @@ import type {
   SessionSearchParams,
   SessionInfoParams,
 } from '../types.js';
+import type { SamsConfig } from './config.js';
 
 // ─── Types ───────────────────────────────────────────────────
 
@@ -71,6 +72,12 @@ export interface MCPBridgeDeps {
   sessionDb?: Database | null;
   /** Filesystem path of the current project (CP-037 C-11) */
   projectPath?: string;
+  /**
+   * CP-050: Resolved in-memory config — runtime authority for search/file/session limits
+   * and decay. Optional (forward-consistency only): the MCP bridge has no live construction
+   * site in sams/src today. Whatever future caller constructs the bridge should pass it.
+   */
+  resolvedConfig?: SamsConfig;
 }
 
 // ─── Tool Registration ──────────────────────────────────────
@@ -80,7 +87,7 @@ export interface MCPBridgeDeps {
  * Each tool validates input, calls the underlying module function, and formats output.
  */
 export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
-  const { db, readDb, embeddingProvider, sessionContext, federationDb, projectId, vecAvailable } = deps;
+  const { db, readDb, embeddingProvider, sessionContext, federationDb, projectId, vecAvailable, resolvedConfig } = deps;
 
   return [
     {
@@ -215,7 +222,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           epistemic_status: { type: 'array', items: { type: 'string', enum: ['asserted', 'hypothesis', 'verified', 'disputed', 'eliminated', 'superseded'] }, description: 'Filter by epistemic status. Default: all statuses included.' },
           include_archived: { type: 'boolean', default: false },
           since: { type: 'string', description: 'ISO 8601 — only entries modified after this time.' },
-          max_results: { type: 'integer', default: 10 },
+          max_results: { type: 'integer', default: 10, description: 'Maximum results (default from sams.json sams_search_max_results; 10 if unset).' },
           cross_project: { type: 'boolean', default: false, description: 'Search across all federated projects.' },
           project_group: { type: 'string', description: 'Search within a specific project group.' },
           project_ids: { type: 'array', items: { type: 'string' }, description: 'Limit cross-project search to specific projects.' },
@@ -245,7 +252,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           project_id: projectRow?.value ?? sessionContext?.project_path ?? 'local',
           project_uuid: uuidRow?.value ?? undefined,
         };
-        const result = await hybridSearch(db, params as unknown as SearchInput, embeddingProvider, searchContext, vecAvailable, federationDb);
+        const result = await hybridSearch(db, params as unknown as SearchInput, embeddingProvider, searchContext, vecAvailable, federationDb, resolvedConfig);
         // CP-030.03: Testing Effect for MCP bridge — log Mode 3 retrievals
         if (result.results && sessionContext?.session_id) {
           logMode3Retrievals(db, result.results, sessionContext.session_id, federationDb);
@@ -292,7 +299,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         required: [],
       },
       handler: async (params) => {
-        return await getContext(db, params as unknown as GetContextInput, embeddingProvider ?? undefined, sessionContext, federationDb);
+        return await getContext(db, params as unknown as GetContextInput, embeddingProvider ?? undefined, sessionContext, federationDb, resolvedConfig);
       },
     },
     {
@@ -332,7 +339,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         required: ['entry_id', 'useful_score', 'retrieval_mode'],
       },
       handler: async (params) => {
-        return rateRetrieval(db, params as unknown as RateRetrievalInput, sessionContext, federationDb);  // CP-029.06
+        return rateRetrieval(db, params as unknown as RateRetrievalInput, sessionContext, federationDb, resolvedConfig);  // CP-029.06
       },
     },
     {
@@ -348,7 +355,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           cross_project: { type: 'boolean', description: 'Search across federated projects.' },
           project_ids: { type: 'array', items: { type: 'string' }, description: 'Limit cross-project search to specific projects.' },
           project_group: { type: 'string', description: 'Search within project group.' },
-          max_results: { type: 'integer', default: 8, description: 'Maximum results to return.' },
+          max_results: { type: 'integer', default: 8, description: 'Maximum results (default from sams.json file_search_max_results; 8 if unset).' },
         },
         required: ['query'],
       },
@@ -357,7 +364,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           'SELECT value FROM project_meta WHERE key = ?'
         ).get('project_id');
         const pid = projectRow?.value ?? projectId ?? 'local';
-        return await executeFileSearchAsync(db, params as any, embeddingProvider, pid, federationDb);
+        return await executeFileSearchAsync(db, params as any, embeddingProvider, pid, federationDb, resolvedConfig);
       },
     },
 
@@ -441,7 +448,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         properties: {
           query: { type: 'string', description: 'Search query string.' },
           session_id: { type: 'string', description: 'Search within specific session only.' },
-          limit: { type: 'number', description: 'Maximum results (default: 20).' },
+          limit: { type: 'number', description: 'Maximum results (default from sams.json session_search_max_results; 20 if unset).' },
           context_window: { type: 'number', description: 'Messages before/after each match.' },
           project: { type: 'string', description: "Project filter: name, path, UUID, or 'all'. Routes to that project's session indexes." },
         },
@@ -470,7 +477,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           return { error: resolved.error };
         }
 
-        return await sessionSearchWithProject(sessionDb, db, embeddingProvider, searchParams, resolved, federationDb ?? null);
+        return await sessionSearchWithProject(sessionDb, db, embeddingProvider, searchParams, resolved, federationDb ?? null, resolvedConfig);
       },
     },
     {

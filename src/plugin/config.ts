@@ -8,7 +8,11 @@
  *
  * ⚠ Missing or malformed JSON files are silently ignored (defaults used)
  * ⚠ Project config overrides global, global overrides defaults
- * ⚠ Resolved config is seeded into project_meta for runtime access
+ * ⚠ CP-050: The resolved config is the runtime authority (the in-memory SamsConfig,
+ *   threaded to consumers). project_meta holds NO authoritative config — only runtime
+ *   STATE. A full, portable mirror of the effective config is written to
+ *   effective_config_snapshot each startup, used ONLY for cross-project/federated reads
+ *   against a remote DB (and for portability if sams.json is lost).
  */
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
@@ -447,46 +451,110 @@ export function resolveConfig(projectPath: string): SamsConfig {
 }
 
 /**
- * Seed resolved config values into project_meta table.
- * Only seeds keys that affect runtime behavior and aren't already set.
+ * CONFIG keys that were formerly seeded into project_meta (CP-050 Change 3).
+ *
+ * These are the 20 Category-A "CONFIG-MIRROR" keys (the user authors them by editing
+ * sams.json — the Authorship Test, SPEC §2.4). Under CP-050 they are NO LONGER stored
+ * in project_meta; runtime authority is the in-memory resolvedConfig threaded to
+ * consumers (DD-L1/DD-L3). A portable mirror lives in effective_config_snapshot.
+ *
+ * Single source of truth so the cleanup-DELETE list, the (removed) seed list, and the
+ * verification gate cannot drift (DD-N4 / Opus F8).
  */
-export function seedConfigToProjectMeta(db: Database, config: SamsConfig): void {
-  const configEntries: [string, string][] = [
-    ['hook_enabled', String(config.hook_enabled)],
-    ['activation_mode', config.activation_mode],
-    ['injection_max_tokens', String(config.injection_max_tokens)],
-    ['tier1_budget_ratio', String(config.tier1_budget_ratio)],
-    ['tier1_budget_cap', String(config.tier1_budget_cap)],
-    ['index_token_budget', String(config.index_token_budget)],
-    ['activation_notification_budget', String(config.activation_notification_budget)],
-    ['sams_search_max_results', String(config.sams_search_max_results)],
-    ['file_search_max_results', String(config.file_search_max_results)],
-    ['session_search_max_results', String(config.session_search_max_results)],
-    ['sams_excluded_agents', JSON.stringify(config.sams_excluded_agents)],
-    ['state_update_agents', JSON.stringify(config.state_update_agents)],
-    ['file_include_patterns', JSON.stringify(config.file_include_patterns)],
-    ['file_exclude_patterns', JSON.stringify(config.file_exclude_patterns)],
-    ['embedding_device', config.embedding_device],
-    // CP-042: Utility decay configuration — runtime callers read from project_meta
-    ['utility_decay_rate', String(config.utility_decay_rate)],
-    ['stability_decay_rate', String(config.stability_decay_rate)],
-    ['utility_prior_mean', String(config.utility_prior_mean)],
-    ['utility_prior_strength', String(config.utility_prior_strength)],
-    ['passive_decay_interval', String(config.passive_decay_interval)],
-  ];
+export const CONFIG_PROJECT_META_KEYS: readonly string[] = [
+  'hook_enabled',
+  'activation_mode',
+  'injection_max_tokens',
+  'tier1_budget_ratio',
+  'tier1_budget_cap',
+  'index_token_budget',
+  'activation_notification_budget',
+  'sams_search_max_results',
+  'file_search_max_results',
+  'session_search_max_results',
+  'sams_excluded_agents',
+  'state_update_agents',
+  'file_include_patterns',
+  'file_exclude_patterns',
+  'embedding_device',
+  'utility_decay_rate',
+  'stability_decay_rate',
+  'utility_prior_mean',
+  'utility_prior_strength',
+  'passive_decay_interval',
+] as const;
 
-  const stmt = db.prepare(
-    `INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES (?, ?, datetime('now'))`,
+/**
+ * Non-config keys also swept from project_meta by the CP-050 cleanup:
+ * - `cross_project_score_multiplier`: unused override seam; now constant-only (DD-L8).
+ * - `schema_version`: vestigial — real version authority is the schema_migrations table
+ *   via getCurrentVersion(); project_meta.schema_version has zero readers (Change 5).
+ */
+const CLEANUP_EXTRA_PROJECT_META_KEYS: readonly string[] = [
+  'cross_project_score_multiplier',
+  'schema_version',
+];
+
+/**
+ * Write the full effective config to the effective_config_snapshot table (CP-050 Change 2).
+ *
+ * This is a DIAGNOSTIC / PORTABILITY MIRROR — regenerated every startup. It is
+ * authoritative ONLY for cross-project reads against a remote DB (getDecayConfig's
+ * no-config path); it is NEVER read by the local decision path (local reads the
+ * in-memory resolvedConfig). Carrying the whole config makes sams.db self-contained and
+ * federatable even if sams.json is lost (SPEC §8.2 portability).
+ *
+ * FULL-REPLACE semantics (DD-N2): the table is cleared and rewritten in one transaction,
+ * so a key removed from a future SamsConfig leaves no stale row. Keys are iterated
+ * programmatically from the resolved config (NOT a manual list) so a new SamsConfig field
+ * cannot be silently omitted. Non-scalar values (arrays/records) are JSON-encoded;
+ * `undefined` fields (e.g. an unset federation_root) and functions are skipped.
+ */
+export function writeEffectiveConfigSnapshot(db: Database, config: SamsConfig): void {
+  const insert = db.prepare(
+    `INSERT INTO effective_config_snapshot (key, value, regenerated_at) VALUES (?, ?, datetime('now'))`,
   );
+  const replaceAll = db.transaction(() => {
+    db.exec('DELETE FROM effective_config_snapshot');
+    for (const [key, value] of Object.entries(config)) {
+      if (value === undefined || typeof value === 'function') continue; // non-serializable
+      const serialized = value !== null && typeof value === 'object'
+        ? JSON.stringify(value) // arrays + records
+        : String(value);        // scalars (string/number/boolean) and null → "null"
+      insert.run(key, serialized);
+    }
+  });
+  replaceAll();
+}
 
-  for (const [key, value] of configEntries) {
-    stmt.run(key, value);
-  }
+/**
+ * Remove CONFIG keys (and swept extras) from project_meta (CP-050 Change 3 cleanup-DELETE).
+ *
+ * After Change 1 threads resolvedConfig to all local consumers, these keys are no longer
+ * read from project_meta, so the rows are dead. This removes them from existing databases.
+ *
+ * CRITICAL sequencing (DD-N4): in initializePlugin this MUST run AFTER
+ * writeEffectiveConfigSnapshot (the portable snapshot must exist before the legacy rows
+ * are removed — closes the crash window) and AFTER the seed-strip (so the deleted rows are
+ * not re-INSERT-OR-IGNORE'd on the same startup). It is NOT part of the additive migration.
+ * Idempotent (explicit IN(...) list, never LIKE/prefix) — safe to run every startup.
+ * Identity / counter / cursor / lifecycle (migration_status) keys are never touched.
+ *
+ * @returns number of rows deleted
+ */
+export function pruneConfigFromProjectMeta(db: Database): number {
+  const keys = [...CONFIG_PROJECT_META_KEYS, ...CLEANUP_EXTRA_PROJECT_META_KEYS];
+  const placeholders = keys.map(() => '?').join(', ');
+  const result = db.prepare(
+    `DELETE FROM project_meta WHERE key IN (${placeholders})`,
+  ).run(...keys);
+  return result.changes;
 }
 
 // ─── Runtime Decay Config Reader ────────────────────────────
 
-/** Resolved decay configuration from project_meta (CP-042 audit fix). */
+/** Resolved decay configuration (CP-042). Sourced from the in-memory resolvedConfig
+ *  locally; from effective_config_snapshot / legacy project_meta for remote reads (CP-050). */
 export interface DecayConfig {
   utility_decay_rate: number;
   stability_decay_rate: number;
@@ -496,30 +564,87 @@ export interface DecayConfig {
 }
 
 /**
- * Read CP-042 decay configuration from project_meta at runtime.
- * Falls back to compiled constants if keys are missing.
+ * Read CP-042 decay configuration — dual-mode (CP-050 DD-N3).
  *
- * This is the ONLY correct way to read decay config — importing constants
- * directly bypasses sams.json overrides seeded into project_meta.
+ * LOCAL authority (config provided): return the decay fields directly from the in-memory
+ * resolvedConfig — NO DB read. This is the true sams.json-authoritative path; all four
+ * local consumers MUST pass `config` (pipeline.ts, read/search.ts, read/feedback.ts,
+ * lifecycle/maintenance.ts).
+ *
+ * REMOTE / legacy (config absent — only the cross-project rating recursion at
+ * feedback.ts and test paths): resolve per key through the fallback chain
+ *   effective_config_snapshot → project_meta (legacy pre-CP-050 rows) → compiled constants.
+ * The snapshot read is wrapped in try/catch because a pre-CP-050 / fresh remote DB has no
+ * such table (SQLite throws "no such table", it does not return null — Kimi FM-2.2). The
+ * project_meta legacy layer preserves a non-migrated remote project's real decay config
+ * (Rev 3 fix #2). A samsDebug.warn fires whenever the chain reaches the constants fallback
+ * so the silent-wrong-decay window is observable (Kimi FM-2.1).
+ *
+ * NOTE (CP-050): config is NEVER sourced from project_meta on the local decision path.
  */
-export function getDecayConfig(db: Database): DecayConfig {
-  const get = (key: string, fallback: number): number => {
+export function getDecayConfig(db: Database, config?: SamsConfig): DecayConfig {
+  // LOCAL authority path — in-memory config, no DB read (DD-L3).
+  if (config) {
+    return {
+      utility_decay_rate: config.utility_decay_rate,
+      stability_decay_rate: config.stability_decay_rate,
+      utility_prior_mean: config.utility_prior_mean,
+      utility_prior_strength: config.utility_prior_strength,
+      passive_decay_interval: config.passive_decay_interval,
+    };
+  }
+
+  // REMOTE / legacy path — snapshot → project_meta (legacy) → constants.
+  const readKey = (table: string, key: string): number | null => {
     const row = db.query<{ value: string }, [string]>(
-      'SELECT value FROM project_meta WHERE key = ?'
+      `SELECT value FROM ${table} WHERE key = ?`,
     ).get(key);
     if (row) {
       const parsed = Number(row.value);
       if (isFinite(parsed)) return parsed;
     }
+    return null;
+  };
+
+  // Layer 1: effective_config_snapshot (the portable CP-050 carrier). A pre-CP-050 /
+  // fresh remote DB lacks the table → SQLite throws; treat as "snapshot unavailable".
+  let snapshotAvailable = true;
+  const fromSnapshot = (key: string): number | null => {
+    if (!snapshotAvailable) return null;
+    try {
+      return readKey('effective_config_snapshot', key);
+    } catch {
+      snapshotAvailable = false; // "no such table" — stop probing the snapshot
+      return null;
+    }
+  };
+
+  let reachedConstants = false;
+  const resolve = (key: string, fallback: number): number => {
+    const fromSnap = fromSnapshot(key);
+    if (fromSnap !== null) return fromSnap;
+    const fromLegacy = readKey('project_meta', key); // legacy pre-CP-050 config rows
+    if (fromLegacy !== null) return fromLegacy;
+    reachedConstants = true;
     return fallback;
   };
-  return {
-    utility_decay_rate: get('utility_decay_rate', UTILITY_DECAY_RATE),
-    stability_decay_rate: get('stability_decay_rate', STABILITY_DECAY_RATE),
-    utility_prior_mean: get('utility_prior_mean', UTILITY_PRIOR_MEAN),
-    utility_prior_strength: get('utility_prior_strength', UTILITY_PRIOR_STRENGTH),
-    passive_decay_interval: get('passive_decay_interval', PASSIVE_DECAY_INTERVAL),
+
+  const decay: DecayConfig = {
+    utility_decay_rate: resolve('utility_decay_rate', UTILITY_DECAY_RATE),
+    stability_decay_rate: resolve('stability_decay_rate', STABILITY_DECAY_RATE),
+    utility_prior_mean: resolve('utility_prior_mean', UTILITY_PRIOR_MEAN),
+    utility_prior_strength: resolve('utility_prior_strength', UTILITY_PRIOR_STRENGTH),
+    passive_decay_interval: resolve('passive_decay_interval', PASSIVE_DECAY_INTERVAL),
   };
+
+  if (reachedConstants) {
+    samsDebug.warn('config', 'getDecayConfig fell back to compiled constants (no snapshot/legacy decay config) — silent-wrong-decay window for this DB', {
+      dbFilename: (db as { filename?: string }).filename ?? 'unknown',
+      snapshotAvailable,
+    });
+  }
+
+  return decay;
 }
 
 /** Re-export defaults for testing */

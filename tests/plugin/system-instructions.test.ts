@@ -25,6 +25,8 @@ import type {
   AgentInjectionLayers,
 } from '../../src/plugin/system-instructions.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
+import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
+import type { SamsConfig } from '../../src/plugin/config.js';
 
 // Suppress unused-import warning — AgentInjectionLayers is the return type of
 // determineAgentLayers and is imported for documentation / type-narrowing clarity.
@@ -904,22 +906,24 @@ describe('SystemInstructionHandler', () => {
     });
   });
 
-  describe('refreshConfig()', () => {
-    test('picks up new state_update_agents value', () => {
-      const handler = new SystemInstructionHandler(db);
+  describe('refreshConfig() (CP-050: governance config no longer re-read)', () => {
+    test('does NOT re-read state_update_agents from project_meta (config authority)', () => {
+      const handler = new SystemInstructionHandler(db); // legacy path: reads project_meta at construction
       expect(handler.getConfig().kind).toBe('unconfigured');
 
       db.query(
         `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '*')`,
       ).run();
 
+      // CP-050 1b: refreshConfig drops the governance config re-reads. Re-reading them would
+      // re-introduce a project_meta config read and flip to 'unconfigured' once Change 3
+      // deletes those keys (Kimi FM-3.3). Config is authoritative from construction.
       handler.refreshConfig();
-      expect(handler.getConfig().kind).toBe('all');
+      expect(handler.getConfig().kind).toBe('unconfigured'); // UNCHANGED — not re-read
     });
 
-    test('picks up new sams_excluded_agents value', () => {
+    test('does NOT re-read sams_excluded_agents from project_meta', () => {
       const handler = new SystemInstructionHandler(db);
-      // Before: default excluded set
       expect(handler.isExcluded('Associate-Fresh')).toBe(true);
 
       db.query(
@@ -927,25 +931,21 @@ describe('SystemInstructionHandler', () => {
       ).run();
 
       handler.refreshConfig();
-      expect(handler.getExcludedAgents().has('custom-bot')).toBe(true);
-      // Associate-Fresh no longer excluded after custom config
-      expect(handler.isExcluded('Associate-Fresh')).toBe(false);
+      // Excluded set unchanged from construction-time default — not re-read from project_meta.
+      expect(handler.getExcludedAgents().has('custom-bot')).toBe(false);
+      expect(handler.isExcluded('Associate-Fresh')).toBe(true);
     });
 
-    test('picks up changes to both configs simultaneously', () => {
+    test('DOES refresh migration_status (STATE) from project_meta', () => {
+      db.query(
+        `INSERT OR REPLACE INTO project_meta (key, value) VALUES ('migration_status', 'not_started')`,
+      ).run();
       const handler = new SystemInstructionHandler(db);
-      expect(handler.getConfig().kind).toBe('unconfigured');
+      expect(handler.getMigrationStatus()).toBe('not_started');
 
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', 'primary')`,
-      ).run();
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('sams_excluded_agents', '["Special-Fresh"]')`,
-      ).run();
-
+      db.query(`UPDATE project_meta SET value = 'adopted' WHERE key = 'migration_status'`).run();
       handler.refreshConfig();
-      expect(handler.getConfig().kind).toBe('primary');
-      expect(handler.isExcluded('Special-Fresh')).toBe(true);
+      expect(handler.getMigrationStatus()).toBe('adopted'); // STATE is still refreshed
     });
 
     test('refreshConfig is idempotent when nothing changes', () => {
@@ -960,5 +960,65 @@ describe('SystemInstructionHandler', () => {
       expect(handler.getConfig().kind).toBe('all');
       expect(handler.getExcludedAgents().has('associate-fresh')).toBe(true);
     });
+  });
+});
+
+// ─── CP-050: SystemInstructionHandler config authority (DD-N5, 1b) ──────────
+
+describe('SystemInstructionHandler — CP-050 config authority', () => {
+  let db: Database;
+  const cfg = (over: Partial<SamsConfig>): SamsConfig => ({ ...CONFIG_DEFAULTS, ...over });
+
+  beforeEach(() => {
+    db = createTestDb().db;
+    seedProjectMeta(db, 'test-project');
+  });
+  afterEach(() => { cleanupDb(db); });
+
+  test('reads state_update_agents from config, NOT project_meta (divergence proof)', () => {
+    // project_meta '*' would resolve to 'all' on the legacy path. Config ['primary'] → 'primary'.
+    db.query(`INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '*')`).run();
+    const handler = new SystemInstructionHandler(db, cfg({ state_update_agents: ['primary'] }));
+    expect(handler.getConfig().kind).toBe('primary'); // config wins — project_meta NOT consulted
+  });
+
+  test('reads sams_excluded_agents from config, NOT project_meta', () => {
+    db.query(`INSERT INTO project_meta (key, value) VALUES ('sams_excluded_agents', '["from-db"]')`).run();
+    const handler = new SystemInstructionHandler(db, cfg({ sams_excluded_agents: ['from-config'] }));
+    expect(handler.getExcludedAgents().has('from-config')).toBe(true);
+    expect(handler.getExcludedAgents().has('from-db')).toBe(false);
+  });
+
+  test('JSON.stringify bridge: config ["state-manager"] → unconfigured (setup gate preserved, DD-N5)', () => {
+    const handler = new SystemInstructionHandler(db, cfg({ state_update_agents: ['state-manager'] }));
+    expect(handler.getConfig().kind).toBe('unconfigured');
+    // A non-state-manager agent still receives a (base + setup) instruction block.
+    expect(handler.getInstructions('Principal-Opus', false)).not.toBeNull();
+  });
+
+  test('migration_status still read from project_meta (STATE) when config provided', () => {
+    db.query(`INSERT OR REPLACE INTO project_meta (key, value) VALUES ('migration_status', 'adopted')`).run();
+    const handler = new SystemInstructionHandler(db, cfg({}));
+    expect(handler.getMigrationStatus()).toBe('adopted');
+  });
+
+  test('state_update_agents staleness self-heals (the live CP-050 bug)', () => {
+    // Live bug: project_meta holds the stale write-once ['primary']; sams.json resolves
+    // ['primary','principal-partner']. Pre-CP-050 the handler read the stale project_meta
+    // value and Principal-Partner did NOT receive the state-update layer after restart.
+    db.query(`INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '["primary"]')`).run();
+    const handler = new SystemInstructionHandler(db, cfg({ state_update_agents: ['primary', 'principal-partner'] }));
+
+    const config = handler.getConfig();
+    expect(config.kind).toBe('mixed'); // 'primary' keyword + 'principal-partner' name
+    if (config.kind === 'mixed') {
+      expect(config.includes).toContain('principal-partner');
+    }
+
+    // Behavior: Principal-Partner now receives the state-update layer (base + state-update),
+    // which is strictly longer than an unlisted subagent's base-only instructions.
+    const partner = handler.getInstructions('principal-partner', true) ?? '';
+    const unlisted = handler.getInstructions('unlisted-subagent', true) ?? '';
+    expect(partner.length).toBeGreaterThan(unlisted.length);
   });
 });

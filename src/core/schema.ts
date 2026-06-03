@@ -16,11 +16,22 @@ import { samsDebug } from './debug.js';
  * Copied VERBATIM from Appendix A (L4271-4822).
  */
 const CORE_DDL = `
--- Project metadata
+-- Project metadata (runtime STATE only — CP-050: holds NO authoritative config)
 CREATE TABLE IF NOT EXISTS project_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL,
     modified_at TEXT NOT NULL DEFAULT (datetime('now'))
+) STRICT;
+
+-- Effective config snapshot (§2.4, CP-050) — DIAGNOSTIC / PORTABILITY MIRROR.
+-- Regenerated (full-replace) every startup with the complete effective SamsConfig.
+-- Authoritative ONLY for cross-project reads against a remote DB (getDecayConfig's
+-- no-config path) and for portability if sams.json is lost; NEVER read by the local
+-- decision path. Non-scalar values (arrays/records) are JSON-encoded.
+CREATE TABLE IF NOT EXISTS effective_config_snapshot (
+    key            TEXT PRIMARY KEY,
+    value          TEXT NOT NULL,
+    regenerated_at TEXT NOT NULL DEFAULT (datetime('now'))
 ) STRICT;
 
 -- Primary state storage
@@ -694,7 +705,7 @@ export function resetVec0Tables(db: Database): void {
 
 /** Expected tables in a complete schema */
 const EXPECTED_TABLES = [
-  'project_meta', 'state_entries', 'state_history', 'write_audit_log',
+  'project_meta', 'effective_config_snapshot', 'state_entries', 'state_history', 'write_audit_log',
   'state_lineage', 'sessions', 'injection_log', 'state_nodes', 'state_edges',
   'coactivation_pairs', 'transition_counts', 'session_agents', 'delegation_events',
   'retrieval_feedback', 'validation_findings', 'project_file_manifest', 'project_files',

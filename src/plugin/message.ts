@@ -50,6 +50,7 @@ import { formatInjection } from '../injection/formatting.js';
 import { checkActivation, resetInjectionLogForCompaction } from '../activation/engine.js';
 import { shouldRunMaintenance, runProgrammaticMaintenance } from '../lifecycle/maintenance.js';
 import { SessionManager } from './session.js';
+import type { SamsConfig } from './config.js';
 
 // ─── Types ───────────────────────────────────────────────
 
@@ -109,6 +110,14 @@ export interface MessageHandlerDeps {
   backupConfig?: BackupConfig;
   /** Project root directory (for backup path resolution) */
   projectRoot?: string;
+  /**
+   * CP-050: Resolved in-memory config — the runtime authority for newly-threaded
+   * Class B/C reads (injection budgets, decay, activation notification budget). Optional
+   * with fallback (snapshot → legacy project_meta → constants) to minimize test churn; the
+   * live plugin always supplies it (index.ts). The pre-extracted activationMode/hookEnabled
+   * above remain the live read sites for their existing uses (Opus F10).
+   */
+  resolvedConfig?: SamsConfig;
 }
 
 // ─── MessageHandler ─────────────────────────────────────────
@@ -260,6 +269,7 @@ export class MessageHandler {
               federationDb: this.deps.federationDb,
               opencodeProjectId: this.deps.opencodeProjectId,  // CP-040
               sessionOrphanCloser: this.deps.sessionManager,  // CP-044
+              config: this.deps.resolvedConfig,  // CP-050: passive decay authority
             },
           );
         } catch (err) {
@@ -279,6 +289,7 @@ export class MessageHandler {
         this.deps.embeddingProvider ?? undefined,
         context,
         this.deps.federationDb,
+        this.deps.resolvedConfig,  // CP-050: injection budgets + decay authority
       );
 
       const tier1Count = injectionResult.metadata.tier_1_entries;
@@ -448,6 +459,7 @@ export class MessageHandler {
         this.deps.embeddingProvider ?? undefined,
         context,
         this.deps.federationDb,
+        this.deps.resolvedConfig,  // CP-050: injection budgets + decay authority
       );
 
       // Step 3: Update cache and prepend via unshift (CP-022.02)
@@ -551,6 +563,7 @@ export class MessageHandler {
         this.deps.embeddingProvider,
         this.deps.activationMode ?? DEFAULT_ACTIVATION_MODE,
         this.deps.vecAvailable ?? false,
+        this.deps.resolvedConfig?.activation_notification_budget,  // CP-050 (1e): constant fallback in engine
       );
 
       if (result?.activated && result.notification_text) {

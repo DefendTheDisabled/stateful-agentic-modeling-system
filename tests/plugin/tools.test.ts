@@ -19,6 +19,7 @@ import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { createTestDb, seedProjectMeta, seedEntries, cleanupDb } from '../fixtures/test-helpers.js';
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
+import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import {
   createOpenCodeTestDb,
   seedOpenCodeData,
@@ -587,6 +588,26 @@ describe('Tool Execute Integration Tests', () => {
       );
       const parsed = JSON.parse(result);
       expect(parsed.results.length).toBeLessThanOrEqual(2);
+    });
+
+    test('CP-050: sams_search_max_results from config caps output when per-call limit omitted (F-01)', async () => {
+      // Wrapper-behavior: a config-bearing tools instance with limit 2 (and NO per-call
+      // max_results) must cap at 2 — proving the sams_search handler threads
+      // deps.resolvedConfig to hybridSearch (not the constant default 10 or a project_meta read).
+      const cfgTools = createOpenCodeTools({
+        db: samsDb,
+        readDb: samsDb,
+        embeddingProvider: new MockEmbeddingProvider(),
+        sessionManager,
+        federationDb: null,
+        projectPath: PROJECT_PATHS.MAIN,
+        sessionDb,
+        resolvedConfig: { ...CONFIG_DEFAULTS, sams_search_max_results: 2 },
+      });
+      const result = await cfgTools.sams_search.execute({ query: 'deposition' }, mockCtx);
+      const parsed = JSON.parse(result);
+      expect(parsed.results.length).toBeLessThanOrEqual(2);
+      expect(parsed.total_matches).toBeGreaterThan(2); // more matched than returned → config cap applied
     });
   });
 

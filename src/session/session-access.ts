@@ -25,7 +25,8 @@ import type {
   EmbeddingProvider,
   ResolvedProject,
 } from '../types.js';
-import { SESSION_SEARCH_RRF_K, SESSION_CONTENT_PREVIEW_LENGTH } from '../constants.js';
+import { SESSION_SEARCH_RRF_K, SESSION_CONTENT_PREVIEW_LENGTH, SESSION_SEARCH_MAX_RESULTS } from '../constants.js';
+import type { SamsConfig } from '../plugin/config.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
 import { samsDebug } from '../core/debug.js';
 
@@ -594,8 +595,9 @@ export async function sessionSearch(
   samsDb: Database,
   embeddingProvider: EmbeddingProvider | null,
   params: SessionSearchParams,
+  config?: SamsConfig, // CP-050 (1e): session_search_max_results authority (constant fallback)
 ): Promise<SessionSearchResult[]> {
-  const limit = params.limit ?? 20;
+  const limit = params.limit ?? config?.session_search_max_results ?? SESSION_SEARCH_MAX_RESULTS;
   const K = SESSION_SEARCH_RRF_K;
 
   if (!params.query || params.query.trim() === '') {
@@ -841,17 +843,18 @@ export async function sessionSearchWithProject(
   params: SessionSearchParams,
   resolved: ResolvedProject,
   federationDb: Database | null,
+  config?: SamsConfig, // CP-050 (1e): session_search_max_results authority
 ): Promise<SessionSearchResult[]> {
   if ('error' in resolved) {
     return []; // Error should be handled by caller before reaching here
   }
 
   if (resolved.scope === 'all') {
-    return sessionSearchFanOut(sessionDb, localSamsDb, embeddingProvider, params, federationDb);
+    return sessionSearchFanOut(sessionDb, localSamsDb, embeddingProvider, params, federationDb, config);
   }
 
   if (resolved.scope === 'current') {
-    return sessionSearch(sessionDb, localSamsDb, embeddingProvider, params);
+    return sessionSearch(sessionDb, localSamsDb, embeddingProvider, params, config);
   }
 
   // single scope — open target project's sams.db (read-only, FTS5-only)
@@ -864,8 +867,9 @@ export async function sessionSearchWithProject(
     const targetSamsDb = new Database(resolved.samsDbPath, { readonly: true });
     try {
       targetSamsDb.exec('PRAGMA busy_timeout = 2000');
-      // No embedding provider for remote projects (FTS5-only, like cross-project state search)
-      const results = await sessionSearch(sessionDb, targetSamsDb, null, params);
+      // No embedding provider for remote projects (FTS5-only, like cross-project state search).
+      // CP-050: pass config so the result limit honors the local sams.json (local-UX concern).
+      const results = await sessionSearch(sessionDb, targetSamsDb, null, params, config);
       // Annotate with project_name for consistency (audit fix: Opus M-3)
       return results.map(r => ({ ...r, project_name: resolved.projectName }));
     } finally {
@@ -890,9 +894,10 @@ async function sessionSearchFanOut(
   embeddingProvider: EmbeddingProvider | null,
   params: SessionSearchParams,
   federationDb: Database | null,
+  config?: SamsConfig, // CP-050 (1e): session_search_max_results authority
 ): Promise<SessionSearchResult[]> {
   // Search local project with full hybrid
-  const localResults = await sessionSearch(sessionDb, localSamsDb, embeddingProvider, params);
+  const localResults = await sessionSearch(sessionDb, localSamsDb, embeddingProvider, params, config);
 
   if (!federationDb) return localResults;
 
@@ -948,8 +953,9 @@ async function sessionSearchFanOut(
   // Re-sort by score descending, then by recency
   allResults.sort((a, b) => b.score - a.score);
 
-  // Trim to limit
-  return allResults.slice(0, params.limit ?? 20);
+  // Trim to limit (CP-050: config-resolved; per-project remote searches above use the
+  // default — this merge limit governs the final result count).
+  return allResults.slice(0, params.limit ?? config?.session_search_max_results ?? SESSION_SEARCH_MAX_RESULTS);
 }
 
 // ─── session_info ──────────────────────────────────────────────

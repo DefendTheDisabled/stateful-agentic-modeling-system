@@ -66,7 +66,10 @@ describe('bootstrapProject', () => {
     expect(meta.get('project_name')).toBe('Test Project');
     expect(meta.get('state_source')).toBe('sams');
     expect(meta.get('migration_status')).toBe('adopted');
-    expect(meta.get('schema_version')).toBe('1');
+    // CP-050: schema_version (Change 5, vestigial) and hook_enabled (Change 3, CONFIG) are
+    // no longer seeded into project_meta.
+    expect(meta.has('schema_version')).toBe(false);
+    expect(meta.has('hook_enabled')).toBe(false);
     expect(meta.get('entry_sequence')).toBe('0');
     expect(meta.get('session_counter')).toBe('0');
     expect(meta.has('created_at')).toBe(true);

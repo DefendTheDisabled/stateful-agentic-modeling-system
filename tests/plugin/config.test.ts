@@ -3,15 +3,19 @@
  */
 
 import { describe, test, expect, afterEach, beforeEach } from 'bun:test';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
   resolveConfig,
-  seedConfigToProjectMeta,
+  writeEffectiveConfigSnapshot,
+  getDecayConfig,
+  pruneConfigFromProjectMeta,
+  CONFIG_PROJECT_META_KEYS,
   CONFIG_DEFAULTS,
 } from '../../src/plugin/config.js';
 import type { SamsConfig } from '../../src/plugin/config.js';
+import { UTILITY_DECAY_RATE, STABILITY_DECAY_RATE } from '../../src/constants.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { Database } from 'bun:sqlite';
 
@@ -214,63 +218,219 @@ describe('resolveConfig', () => {
   });
 });
 
-// ─── seedConfigToProjectMeta Tests ──────────────────────────
+// ─── CP-050: writeEffectiveConfigSnapshot ───────────────────
 
-describe('seedConfigToProjectMeta', () => {
+describe('writeEffectiveConfigSnapshot (CP-050)', () => {
   let db: Database;
 
   beforeEach(() => {
-    const result = createTestDb();
-    db = result.db;
-    seedProjectMeta(db);
+    db = createTestDb().db; // applies CORE_DDL incl. effective_config_snapshot
+  });
+  afterEach(() => { cleanupDb(db); });
+
+  test('writes the full effective config (programmatic key-set), excluding undefined fields', () => {
+    writeEffectiveConfigSnapshot(db, CONFIG_DEFAULTS);
+
+    const snapKeys = db.query<{ key: string }, []>(
+      'SELECT key FROM effective_config_snapshot',
+    ).all().map(r => r.key).sort();
+    // Programmatic iteration: every serializable SamsConfig key (federation_root is
+    // undefined by default → skipped). Asserts no field is silently omitted.
+    const expectedKeys = Object.entries(CONFIG_DEFAULTS)
+      .filter(([, v]) => v !== undefined && typeof v !== 'function')
+      .map(([k]) => k).sort();
+    expect(snapKeys).toEqual(expectedKeys);
   });
 
-  afterEach(() => {
-    cleanupDb(db);
+  test('full-replace: a key removed from the config leaves no stale snapshot row', () => {
+    // Pre-insert an obsolete row not present in any SamsConfig.
+    db.prepare(
+      "INSERT INTO effective_config_snapshot (key, value) VALUES ('obsolete_removed_key', 'stale')",
+    ).run();
+    writeEffectiveConfigSnapshot(db, CONFIG_DEFAULTS);
+    const obsolete = db.query("SELECT value FROM effective_config_snapshot WHERE key = 'obsolete_removed_key'").get();
+    expect(obsolete).toBeNull(); // full-replace, not UPSERT-only
   });
 
-  test('seeds all config keys into project_meta', () => {
-    seedConfigToProjectMeta(db, CONFIG_DEFAULTS);
+  test('array/record fields round-trip as JSON; scalars as strings', () => {
+    writeEffectiveConfigSnapshot(db, { ...CONFIG_DEFAULTS, state_update_agents: ['primary', 'principal-partner'] });
+    const arr = db.query<{ value: string }, [string]>(
+      'SELECT value FROM effective_config_snapshot WHERE key = ?',
+    ).get('state_update_agents');
+    expect(JSON.parse(arr!.value)).toEqual(['primary', 'principal-partner']);
 
-    const getValue = (key: string): string | null => {
-      const row = db.query<{ value: string }, [string]>(
-        'SELECT value FROM project_meta WHERE key = ?',
-      ).get(key);
-      return row?.value ?? null;
-    };
+    const scalar = db.query<{ value: string }, [string]>(
+      'SELECT value FROM effective_config_snapshot WHERE key = ?',
+    ).get('utility_decay_rate');
+    expect(scalar!.value).toBe(String(CONFIG_DEFAULTS.utility_decay_rate));
+  });
+});
 
-    expect(getValue('hook_enabled')).toBe('true');
-    expect(getValue('activation_mode')).toBe('hybrid');
-    expect(getValue('injection_max_tokens')).toBe('25000');
-    expect(getValue('tier1_budget_ratio')).toBe('0.25');
-    expect(getValue('tier1_budget_cap')).toBe('6000');
-    expect(getValue('sams_search_max_results')).toBe('10');
-    expect(getValue('file_search_max_results')).toBe('8');
-    expect(getValue('sams_excluded_agents')).toBe('[]');
-    expect(getValue('state_update_agents')).toBe('["state-manager"]');
+// ─── CP-050: getDecayConfig dual-mode ───────────────────────
+
+describe('getDecayConfig dual-mode (CP-050 DD-N3)', () => {
+  let db: Database;
+
+  beforeEach(() => {
+    db = createTestDb().db;
+  });
+  afterEach(() => { cleanupDb(db); });
+
+  test('config provided → returns config decay fields (no DB read)', () => {
+    const cfg: SamsConfig = { ...CONFIG_DEFAULTS, utility_decay_rate: 0.123, stability_decay_rate: 0.077 };
+    const decay = getDecayConfig(db, cfg);
+    expect(decay.utility_decay_rate).toBe(0.123);
+    expect(decay.stability_decay_rate).toBe(0.077);
   });
 
-  test('preserves existing keys with INSERT OR IGNORE (§2.4)', () => {
-    // First seed
-    seedConfigToProjectMeta(db, CONFIG_DEFAULTS);
+  // THE invisible-fallback catch test (Opus F2 / Kimi FM-4.1). The local snapshot holds
+  // the SAME values as resolvedConfig in production, so a forgotten config thread silently
+  // falls through to the snapshot with "correct" values. This test makes the snapshot
+  // DIVERGE from the passed config and asserts the local path returns the CONFIG value —
+  // proving it did NOT read the snapshot.
+  test('snapshot-divergence: LOCAL path returns config value, NOT the snapshot value', () => {
+    writeEffectiveConfigSnapshot(db, { ...CONFIG_DEFAULTS, utility_decay_rate: 0.19 });
+    const snapRow = db.query<{ value: string }, [string]>(
+      'SELECT value FROM effective_config_snapshot WHERE key = ?',
+    ).get('utility_decay_rate');
+    expect(snapRow?.value).toBe('0.19'); // snapshot diverges
 
-    // Second seed with modified config — should NOT overwrite
-    const modified: SamsConfig = {
-      ...CONFIG_DEFAULTS,
-      hook_enabled: false,
-      injection_max_tokens: 50000,
-    };
-    seedConfigToProjectMeta(db, modified);
+    // LOCAL (config provided 0.04) must win over the divergent snapshot (0.19).
+    const local = getDecayConfig(db, { ...CONFIG_DEFAULTS, utility_decay_rate: 0.04 });
+    expect(local.utility_decay_rate).toBe(0.04);
 
-    // Values should be preserved from the first seed, not overwritten
-    const hookEnabled = db.query<{ value: string }, [string]>(
-      'SELECT value FROM project_meta WHERE key = ?',
-    ).get('hook_enabled');
-    expect(hookEnabled?.value).toBe('true');
+    // REMOTE/no-config path reads the snapshot → 0.19 (confirms the snapshot IS the carrier).
+    const remote = getDecayConfig(db);
+    expect(remote.utility_decay_rate).toBe(0.19);
+  });
 
-    const maxTokens = db.query<{ value: string }, [string]>(
-      'SELECT value FROM project_meta WHERE key = ?',
-    ).get('injection_max_tokens');
-    expect(maxTokens?.value).toBe('25000');
+  test('no-config fallback chain: snapshot → legacy project_meta → constants', () => {
+    // (a) No snapshot rows, no legacy rows → constants.
+    expect(getDecayConfig(db).utility_decay_rate).toBe(UTILITY_DECAY_RATE);
+
+    // (b) Legacy project_meta row present (pre-CP-050), no snapshot row → legacy value.
+    db.prepare("INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('utility_decay_rate', '0.11', datetime('now'))").run();
+    expect(getDecayConfig(db).utility_decay_rate).toBe(0.11);
+
+    // (c) Snapshot row present → snapshot wins over legacy.
+    writeEffectiveConfigSnapshot(db, { ...CONFIG_DEFAULTS, utility_decay_rate: 0.07 });
+    expect(getDecayConfig(db).utility_decay_rate).toBe(0.07);
+  });
+
+  test('tolerates a missing effective_config_snapshot table (pre-CP-050 remote DB) — no throw', () => {
+    const bare = new Database(':memory:');
+    bare.exec("CREATE TABLE project_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, modified_at TEXT)");
+    // No effective_config_snapshot table — SQLite throws "no such table" on SELECT;
+    // getDecayConfig must catch and fall through, not propagate (Kimi FM-2.2).
+    expect(() => getDecayConfig(bare)).not.toThrow();
+    expect(getDecayConfig(bare).stability_decay_rate).toBe(STABILITY_DECAY_RATE); // constants
+
+    // Legacy project_meta decay row is still honored for a non-migrated remote project.
+    bare.exec("INSERT INTO project_meta (key, value) VALUES ('stability_decay_rate', '0.05')");
+    expect(getDecayConfig(bare).stability_decay_rate).toBe(0.05);
+    bare.close();
+  });
+});
+
+// ─── CP-050: pruneConfigFromProjectMeta ─────────────────────
+
+describe('pruneConfigFromProjectMeta (CP-050 Change 3)', () => {
+  let db: Database;
+
+  beforeEach(() => {
+    db = createTestDb().db;
+  });
+  afterEach(() => { cleanupDb(db); });
+
+  test('non-vacuous: removes the 20 config keys + multiplier + schema_version; keeps STATE', () => {
+    db.exec('DELETE FROM project_meta'); // clean slate (deterministic count)
+    const ins = db.prepare("INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES (?, ?, datetime('now'))");
+    for (const k of CONFIG_PROJECT_META_KEYS) ins.run(k, 'cfg');
+    ins.run('cross_project_score_multiplier', '0.5');
+    ins.run('schema_version', '1');
+    const stateKeys = ['migration_status', 'current_phase', 'session_counter', 'entry_sequence', 'backup_change_counter', 'project_uuid'];
+    for (const k of stateKeys) ins.run(k, 'state');
+
+    const deleted = pruneConfigFromProjectMeta(db);
+    expect(deleted).toBe(CONFIG_PROJECT_META_KEYS.length + 2); // 20 config + multiplier + schema_version
+
+    // Every config key gone.
+    for (const k of CONFIG_PROJECT_META_KEYS) {
+      expect(db.query('SELECT value FROM project_meta WHERE key = ?').get(k)).toBeNull();
+    }
+    expect(db.query("SELECT value FROM project_meta WHERE key = 'cross_project_score_multiplier'").get()).toBeNull();
+    expect(db.query("SELECT value FROM project_meta WHERE key = 'schema_version'").get()).toBeNull();
+
+    // Every STATE key survives (zero collateral damage).
+    for (const k of stateKeys) {
+      expect(db.query('SELECT value FROM project_meta WHERE key = ?').get(k)).not.toBeNull();
+    }
+  });
+
+  test('idempotent — second run deletes nothing', () => {
+    db.exec('DELETE FROM project_meta');
+    const ins = db.prepare("INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES (?, ?, datetime('now'))");
+    for (const k of CONFIG_PROJECT_META_KEYS) ins.run(k, 'cfg');
+    expect(pruneConfigFromProjectMeta(db)).toBe(CONFIG_PROJECT_META_KEYS.length);
+    expect(pruneConfigFromProjectMeta(db)).toBe(0);
+  });
+
+  test('CONFIG_PROJECT_META_KEYS contains exactly the 20 Category-A keys', () => {
+    expect(CONFIG_PROJECT_META_KEYS.length).toBe(20);
+    // Cross-check zero overlap with STATE/lifecycle keys never to be deleted.
+    const stateKeys = ['migration_status', 'current_phase', 'session_counter', 'entry_sequence', 'project_uuid', 'project_id', 'project_name', 'primary_session_counter', 'backup_change_counter', 'backup_count'];
+    for (const s of stateKeys) expect(CONFIG_PROJECT_META_KEYS).not.toContain(s);
+  });
+});
+
+// ─── CP-050: threading static-check (invisible-fallback gate) ──
+// The optional-with-fallback strategy means a forgotten config thread silently falls
+// through to the snapshot/constants. These source-level assertions make a regression
+// visible: removing a config arg from any local site fails the build's test run.
+
+describe('CP-050 threading static-check', () => {
+  const srcDir = join(import.meta.dir, '..', '..', 'src');
+  const read = (rel: string): string => readFileSync(join(srcDir, ...rel.split('/')), 'utf-8');
+
+  test('all 4 local getDecayConfig call sites pass a config arg', () => {
+    expect(read('injection/pipeline.ts')).toMatch(/getDecayConfig\(db,\s*config\)/);
+    expect(read('read/search.ts')).toMatch(/getDecayConfig\(db,\s*config\)/);
+    expect(read('read/feedback.ts')).toMatch(/getDecayConfig\(db,\s*config\)/);
+    expect(read('lifecycle/maintenance.ts')).toMatch(/getDecayConfig\(db,\s*options\?\.config\)/);
+  });
+
+  test('no bare single-arg getDecayConfig(db) remains in the 4 local consumers', () => {
+    for (const f of ['injection/pipeline.ts', 'read/search.ts', 'read/feedback.ts', 'lifecycle/maintenance.ts']) {
+      expect(read(f)).not.toMatch(/getDecayConfig\(db\)/);
+    }
+  });
+
+  test('message.ts threads resolvedConfig to getContext + checkActivation + maintenance', () => {
+    const m = read('plugin/message.ts');
+    // ≥4: two getContext calls, checkActivation budget, maintenance options.
+    expect((m.match(/this\.deps\.resolvedConfig/g) ?? []).length).toBeGreaterThanOrEqual(4);
+  });
+
+  test('tools.ts threads deps.resolvedConfig to search/file/session/rate handlers', () => {
+    const t = read('plugin/tools.ts');
+    expect((t.match(/deps\.resolvedConfig/g) ?? []).length).toBeGreaterThanOrEqual(4);
+  });
+
+  test('feedback.ts remote recursion stays config-free (FROZEN federation boundary)', () => {
+    expect(read('read/feedback.ts')).toMatch(/rateRetrieval\(remoteDb,\s*input,\s*sessionContext,\s*null\)/);
+  });
+
+  test('DD-L8: search.ts no longer reads the cross_project_score_multiplier override', () => {
+    // The unused project_meta override read was removed; the constant is used directly.
+    // Match the actual single-quoted string-literal read (the explanatory comment uses
+    // backticks, so this regex targets code, not prose).
+    expect(read('read/search.ts')).not.toMatch(/\.get\('cross_project_score_multiplier'\)/);
+    expect(read('read/search.ts')).toMatch(/const multiplier = STATE_CROSS_PROJECT_MULTIPLIER;/);
+  });
+
+  test('config.ts no longer exports seedConfigToProjectMeta (retired in Change 3)', () => {
+    expect(read('plugin/config.ts')).not.toMatch(/export function seedConfigToProjectMeta/);
+    expect(read('plugin/config.ts')).toMatch(/export function writeEffectiveConfigSnapshot/);
+    expect(read('plugin/config.ts')).toMatch(/export function pruneConfigFromProjectMeta/);
   });
 });

@@ -50,7 +50,7 @@ import {
   getAgentNameForSession,
 } from './system-instructions.js';
 import type { StateUpdateAgentsConfig } from './system-instructions.js';
-import { resolveConfig, seedConfigToProjectMeta } from './config.js';
+import { resolveConfig, writeEffectiveConfigSnapshot, pruneConfigFromProjectMeta } from './config.js';
 import type { SamsConfig } from './config.js';
 import { createOpenCodeTools } from './tools.js';
 import { applyWriteToolRestrictions } from './config-hook.js';
@@ -575,8 +575,21 @@ export function initializePlugin(options?: {
   // ─── Ensure project UUID exists (CP-028.07) ─────
   resolveProjectUuid(db);
 
-  // ─── Seed resolved config into project_meta ────
-  seedConfigToProjectMeta(db, resolvedConfig);
+  // ─── Write effective config snapshot (CP-050 Change 2) ────
+  // Portable, full-config mirror for cross-project/federated reads — NOT the local
+  // authority (local consumers read the in-memory resolvedConfig threaded to them).
+  writeEffectiveConfigSnapshot(db, resolvedConfig);
+
+  // ─── Cleanup: remove dead CONFIG rows from project_meta (CP-050 Change 3) ────
+  // MUST run AFTER writeEffectiveConfigSnapshot (the snapshot exists before the legacy
+  // config rows are removed — closes the crash window, DD-N4) and AFTER ensureProjectMeta's
+  // seed-strip above (so the deleted rows are not re-INSERT-OR-IGNORE'd this same startup).
+  // Idempotent (explicit IN(...) list) — safe to run every startup.
+  const prunedConfigRows = pruneConfigFromProjectMeta(db);
+  if (prunedConfigRows > 0) {
+    samsDebug.info('plugin', 'Pruned dead CONFIG rows from project_meta (CP-050)', { count: prunedConfigRows });
+  }
+
   samsDebug.info('plugin', 'Config resolved', {
     hookEnabled: resolvedConfig.hook_enabled,
     activationMode: resolvedConfig.activation_mode,
@@ -592,6 +605,10 @@ export function initializePlugin(options?: {
     federationDb,
     sessionDb,
     vecAvailable: vecLoaded,
+    // CP-050: resolvedConfig is the runtime authority for newly-threaded Class B/C reads
+    // (injection budgets, decay, search limits). The pre-extracted activationMode/hookEnabled
+    // below remain the live read sites for their existing uses (Opus F10).
+    resolvedConfig,
     activationMode: resolvedConfig.activation_mode,
     hookEnabled: resolvedConfig.hook_enabled,
     opencodeProjectId,  // CP-040: for session scoping in maintenance
@@ -608,7 +625,10 @@ export function initializePlugin(options?: {
   });
 
   // ─── System Instruction Handler (§2.6) ────────
-  const systemInstructionHandler = new SystemInstructionHandler(db);
+  // CP-050: pass resolvedConfig so governance keys (state_update_agents/sams_excluded_agents)
+  // are read from the in-memory config, not the (now config-free) project_meta. This is the
+  // fix for the live state_update_agents staleness bug (DD-N5, 1b).
+  const systemInstructionHandler = new SystemInstructionHandler(db, resolvedConfig);
   const stateUpdateAgentsConfig = systemInstructionHandler.getConfig();
 
   // ─── File Indexing Pipeline Init (§3.22, CP-018, Fix-3, CP-022.13) ───
@@ -1068,6 +1088,7 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
     projectPath: state.projectPath,
     sessionDb: state.sessionDb,
     vecAvailable: state.vecAvailable,
+    resolvedConfig: state.resolvedConfig,  // CP-050: config authority for search/file/session limits + decay
   });
 
   return {
@@ -1395,10 +1416,10 @@ function ensureProjectMeta(db: Database, projectPath: string): void {
   const defaults: [string, string][] = [
     ['project_id', projectId],
     ['project_name', projectId],
-    ['schema_version', '1'],
+    // CP-050: hook_enabled (CONFIG, Change 3) and schema_version (vestigial — real
+    // authority is the schema_migrations table, Change 5) are no longer seeded here.
     ['session_counter', '0'],
     ['entry_sequence', '0'],
-    ['hook_enabled', 'true'],
     ['migration_status', 'not_started'],
     // CP-027: Backup tracking keys
     ['backup_change_counter', '0'],

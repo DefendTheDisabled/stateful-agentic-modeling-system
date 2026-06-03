@@ -12,6 +12,7 @@ import { processFile } from '../../src/files/indexer.js';
 import { executeFileSearch, executeFileSearchAsync } from '../../src/files/search.js';
 import { openFederation, registerProject } from '../../src/core/federation.js';
 import { DEFAULT_FILE_CATEGORY_SUFFIXES, DEFAULT_FILE_AUTHORITY_PATTERNS, FILE_CROSS_PROJECT_MULTIPLIER } from '../../src/constants.js';
+import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 
 let db: Database;
 let testDir: string;
@@ -68,6 +69,35 @@ describe('FTS5-only search (no embedding provider)', () => {
     for (const r of result.results) {
       expect(r.match_type).toBe('keyword');
     }
+  });
+});
+
+// ─── CP-050: file_search_max_results from config (1e) ───────
+
+describe('CP-050: file_search_max_results from config', () => {
+  test('config cap applies when per-call max_results is omitted', () => {
+    for (let i = 0; i < 5; i++) {
+      indexFile(`docs/match${i}.md`, `# Doc ${i}\nThe scoring pipeline relevance content number ${i}.`);
+    }
+    // config limit 2, no per-call max_results → capped at 2 (not the constant default 8).
+    const limited = executeFileSearch(
+      db, { query: 'scoring pipeline relevance' }, null, 'test-project', undefined,
+      { ...CONFIG_DEFAULTS, file_search_max_results: 2 },
+    );
+    expect(limited.results.length).toBeLessThanOrEqual(2);
+    expect(limited.total_matches).toBeGreaterThan(2); // more matched than returned → cap applied
+    expect(limited.truncated).toBe(true);
+  });
+
+  test('per-call max_results overrides the config cap', () => {
+    for (let i = 0; i < 5; i++) {
+      indexFile(`docs/m${i}.md`, `# D ${i}\nThe scoring pipeline relevance content ${i}.`);
+    }
+    const r = executeFileSearch(
+      db, { query: 'scoring pipeline relevance', max_results: 1 }, null, 'test-project', undefined,
+      { ...CONFIG_DEFAULTS, file_search_max_results: 5 },
+    );
+    expect(r.results.length).toBeLessThanOrEqual(1);
   });
 });
 

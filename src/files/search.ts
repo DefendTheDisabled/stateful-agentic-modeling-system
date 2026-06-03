@@ -31,6 +31,7 @@ import {
   FILE_CROSS_PROJECT_MULTIPLIER,
   OVERFETCH_MULTIPLIER,
 } from '../constants.js';
+import type { SamsConfig } from '../plugin/config.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
 import { samsDebug } from '../core/debug.js';
 
@@ -104,10 +105,11 @@ export function executeFileSearch(
   embeddingProvider: EmbeddingProvider | null,
   projectId: string,
   federationDb?: Database | null,
+  config?: SamsConfig, // CP-050 (1e): file_search_max_results authority (constant fallback)
 ): FileSearchOutput {
   // Cross-project fan-out (§5.4, §5.9) — sync variant uses dedicated sync helper
   if (params.cross_project && federationDb) {
-    return executeCrossProjectSearchSync(db, params, embeddingProvider, projectId, federationDb);
+    return executeCrossProjectSearchSync(db, params, embeddingProvider, projectId, federationDb, config);
   }
 
   const sanitizedQuery = sanitizeFTS5Query(params.query);
@@ -115,7 +117,7 @@ export function executeFileSearch(
     return { results: [], total_matches: 0, truncated: false };
   }
 
-  const maxResults = params.max_results ?? FILE_SEARCH_MAX_RESULTS;
+  const maxResults = params.max_results ?? config?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS;
   const overfetch = maxResults * OVERFETCH_MULTIPLIER;
 
   // ── Step 1: Pre-filter candidate file_ids ──
@@ -253,16 +255,17 @@ export async function executeFileSearchAsync(
   embeddingProvider: EmbeddingProvider | null,
   projectId: string,
   federationDb?: Database | null,
+  config?: SamsConfig, // CP-050 (1e): file_search_max_results authority (constant fallback)
 ): Promise<FileSearchOutput> {
   // Cross-project fan-out (§5.4, §5.9)
   if (params.cross_project && federationDb) {
-    return executeCrossProjectSearch(db, params, embeddingProvider, projectId, federationDb, true);
+    return executeCrossProjectSearch(db, params, embeddingProvider, projectId, federationDb, true, config);
   }
 
 
   // If no embedding provider, fall back to sync FTS5-only
   if (!embeddingProvider) {
-    return executeFileSearch(db, params, null, projectId);
+    return executeFileSearch(db, params, null, projectId, undefined, config);
   }
 
   const sanitizedQuery = sanitizeFTS5Query(params.query);
@@ -270,7 +273,7 @@ export async function executeFileSearchAsync(
     return { results: [], total_matches: 0, truncated: false };
   }
 
-  const maxResults = params.max_results ?? FILE_SEARCH_MAX_RESULTS;
+  const maxResults = params.max_results ?? config?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS;
   const overfetch = maxResults * OVERFETCH_MULTIPLIER;
 
   // Pre-filter (same as sync variant)
@@ -419,12 +422,13 @@ function executeCrossProjectSearchSync(
   embeddingProvider: EmbeddingProvider | null,
   localProjectId: string,
   federationDb: Database,
+  config?: SamsConfig, // CP-050 (1e)
 ): FileSearchOutput {
-  const maxResults = params.max_results ?? FILE_SEARCH_MAX_RESULTS;
+  const maxResults = params.max_results ?? config?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS;
   const localParams: FileSearchParams = { ...params, cross_project: false };
 
-  // Local search — sync (FTS5-only)
-  const localResults = executeFileSearch(localDb, localParams, embeddingProvider, localProjectId);
+  // Local search — sync (FTS5-only). Remote searches use the merge maxResults below.
+  const localResults = executeFileSearch(localDb, localParams, embeddingProvider, localProjectId, undefined, config);
 
   return mergeWithRemoteResults(localResults, localParams, localProjectId, federationDb, embeddingProvider, maxResults);
 }
@@ -452,13 +456,14 @@ async function executeCrossProjectSearch(
   localProjectId: string,
   federationDb: Database,
   _useAsync: boolean,
+  config?: SamsConfig, // CP-050 (1e)
 ): Promise<FileSearchOutput> {
   const localParams: FileSearchParams = { ...params, cross_project: false };
 
   // Use async search for local project (includes semantic search when available)
-  const localResults = await executeFileSearchAsync(localDb, localParams, embeddingProvider, localProjectId);
+  const localResults = await executeFileSearchAsync(localDb, localParams, embeddingProvider, localProjectId, undefined, config);
 
-  return mergeWithRemoteResults(localResults, localParams, localProjectId, federationDb, embeddingProvider, params.max_results ?? FILE_SEARCH_MAX_RESULTS);
+  return mergeWithRemoteResults(localResults, localParams, localProjectId, federationDb, embeddingProvider, params.max_results ?? config?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS);
 }
 
 /**

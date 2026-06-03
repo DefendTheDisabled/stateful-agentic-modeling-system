@@ -65,6 +65,7 @@ import {
   sessionInfo,
 } from '../session/session-access.js';
 import type { SessionManager } from './session.js';
+import type { SamsConfig } from './config.js';
 import { samsDebug } from '../core/debug.js';
 import { recordTransitionsForGetState } from '../tracking/transitions.js';
 
@@ -81,6 +82,12 @@ export interface ToolRegistrationDeps {
   sessionDb: Database | null;
   /** Whether sqlite-vec extension is available (gates vec0 search) */
   vecAvailable?: boolean;
+  /**
+   * CP-050: Resolved in-memory config — runtime authority for search/file/session result
+   * limits and decay. Optional with fallback (snapshot → legacy project_meta → constants);
+   * the live plugin always supplies it (index.ts createOpenCodeTools call).
+   */
+  resolvedConfig?: SamsConfig;
 }
 
 // CP-022.15: ToolContext and ToolDefinition imported from @opencode-ai/plugin
@@ -531,6 +538,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           args as unknown as RateRetrievalInput,
           sessionContext,
           deps.federationDb,  // CP-029.06: cross-project rating routing
+          deps.resolvedConfig,  // CP-050: local decay authority (remote recursion stays config-free)
         );
         return JSON.stringify(result);
       } catch (e: unknown) {
@@ -556,7 +564,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       epistemic_status: z.array(z.string()).optional().describe('Filter by epistemic status'),
       include_archived: z.boolean().optional().describe('Include archived entries'),
       since: z.string().optional().describe('ISO 8601 — entries modified after this time'),
-      max_results: z.number().optional().describe('Maximum results (default: 10)'),
+      max_results: z.number().optional().describe('Maximum results (default from sams.json sams_search_max_results; 10 if unset)'),
       cross_project: z.boolean().optional().describe('Search across federated projects'),
       project_group: z.string().optional().describe('Search within project group'),
       project_ids: z.array(z.string()).optional().describe('Limit cross-project search to specific projects'),
@@ -583,6 +591,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           searchContext,
           deps.vecAvailable,
           deps.federationDb,  // CP-029.01: federation for cross-project fan-out
+          deps.resolvedConfig,  // CP-050 (1d): sams_search_max_results + decay authority
         );
         logMode3Retrievals(deps.db, result.results, ctx.sessionID, deps.federationDb);  // CP-029.07
         return JSON.stringify(result);
@@ -625,7 +634,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       cross_project: z.boolean().optional().describe('Search across federated projects'),
       project_ids: z.array(z.string()).optional().describe('Limit cross-project search to specific projects'),
       project_group: z.string().optional().describe('Search within project group'),
-      max_results: z.number().optional().describe('Maximum results (default: 8)'),
+      max_results: z.number().optional().describe('Maximum results (default from sams.json file_search_max_results; 8 if unset)'),
     },
     execute: async (args) => {
       try {
@@ -636,6 +645,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           deps.embeddingProvider,
           projectId,
           deps.federationDb,
+          deps.resolvedConfig,  // CP-050 (1e): file_search_max_results authority
         );
         return JSON.stringify(result);
       } catch (e: unknown) {
@@ -734,7 +744,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     args: {
       query: z.string().describe('Search query string'),
       session_id: z.string().optional().describe('Search within specific session only'),
-      limit: z.number().optional().describe('Maximum results (default: 20)'),
+      limit: z.number().optional().describe('Maximum results (default from sams.json session_search_max_results; 20 if unset)'),
       context_window: z.number().optional().describe('Messages before/after each match'),
       project: z.string().optional().describe("Project filter: name, path, UUID, or 'all'. Routes to that project's session indexes."),
     },
@@ -765,6 +775,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           params,
           resolved,
           deps.federationDb,
+          deps.resolvedConfig,  // CP-050 (1e): session_search_max_results authority
         );
 
         // CP-037: Notice when session_id given but no indexed content found

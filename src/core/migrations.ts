@@ -478,6 +478,30 @@ const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 8,
+    name: 'cp050_effective_config_snapshot',
+    apply: (db: Database) => {
+      // CP-050 Change 2: Create the effective_config_snapshot table for existing DBs.
+      // ADDITIVE / CREATE-only — safe to run ahead of the rest of CP-050.
+      //
+      // The cleanup-DELETE of dead CONFIG rows from project_meta is NOT here. It is a
+      // step in initializePlugin that runs AFTER writeEffectiveConfigSnapshot (so the
+      // snapshot exists before legacy rows are removed) and AFTER the seed-strip (so the
+      // deleted rows are not re-seeded the same startup) — DD-N4 sequencing. Putting the
+      // DELETE here would run it at migration time (before the snapshot write and the
+      // seed-strip), reopening the crash window and the same-startup re-seed.
+      //
+      // On fresh DBs CORE_DDL already includes this table; IF NOT EXISTS is idempotent.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS effective_config_snapshot (
+            key            TEXT PRIMARY KEY,
+            value          TEXT NOT NULL,
+            regenerated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        ) STRICT;
+      `);
+    },
+  },
 ];
 
 /**

@@ -23,13 +23,15 @@ import {
   loadOnboardingInstructions,
 } from '../prompts/loader.js';
 import type { SessionManager } from './session.js';
+import type { SamsConfig } from './config.js';
 import { samsDebug } from '../core/debug.js';
 import { COMPACT_SUMMARY_PASSTHROUGH_TOKENS } from '../constants.js';
 
 // ─── Types ───────────────────────────────────────────────────
 
 /**
- * Parsed state_update_agents configuration from project_meta.
+ * Parsed state_update_agents configuration.
+ * Source: the in-memory resolvedConfig (CP-050); legacy/test path reads project_meta.
  * Determines which agents receive the State-update instruction layer.
  */
 export type StateUpdateAgentsConfig =
@@ -54,7 +56,9 @@ export type AgentInjectionLayers = {
 // ─── Configuration Parsing ───────────────────────────────────
 
 /**
- * Parse the state_update_agents value from project_meta.
+ * Parse the state_update_agents raw value (a JSON string or keyword).
+ * Source under CP-050 is the in-memory resolvedConfig (via JSON.stringify); legacy/test
+ * path passes the raw project_meta value. The parser is agnostic to the source.
  * Per SPEC §2.6: "*" (all), "primary", "subagents", or a JSON array of names.
  * Combinations are JSON arrays containing both keywords and names.
  */
@@ -114,7 +118,9 @@ export function parseStateUpdateAgents(rawValue: string | null | undefined): Sta
 }
 
 /**
- * Parse the sams_excluded_agents value from project_meta.
+ * Parse the sams_excluded_agents raw value (a JSON string).
+ * Source under CP-050 is the in-memory resolvedConfig (via JSON.stringify); legacy/test
+ * path passes the raw project_meta value.
  * Returns a Set of lowercase agent names that are fully excluded from SAMS.
  * Default: Associate-Fresh is excluded.
  */
@@ -361,7 +367,12 @@ export function buildInstructions(
 
 /**
  * Stateful handler for the system.transform hook.
- * Reads both state_update_agents and sams_excluded_agents from project_meta.
+ *
+ * CP-050 (DD-N5): governance config keys (state_update_agents, sams_excluded_agents) are
+ * read from the in-memory resolvedConfig when it is provided (the authoritative path used
+ * by the live plugin). migration_status is STATE and is always read from project_meta.
+ * When no config is provided (legacy/test construction), the governance keys fall back to
+ * project_meta — the pre-CP-050 behavior — preserving existing direct-construction tests.
  */
 export class SystemInstructionHandler {
   private config: StateUpdateAgentsConfig;
@@ -369,12 +380,21 @@ export class SystemInstructionHandler {
   private migrationStatus: string | null;
   private readonly db: Database;
 
-  constructor(db: Database) {
+  constructor(db: Database, config?: SamsConfig) {
     this.db = db;
-    const rawConfig = readProjectMetaConfig(db, 'state_update_agents');
-    this.config = parseStateUpdateAgents(rawConfig);
-    const rawExcluded = readProjectMetaConfig(db, 'sams_excluded_agents');
-    this.excludedAgents = parseExcludedAgents(rawExcluded);
+    if (config) {
+      // CP-050: config is authoritative — bridge the resolved string arrays through the
+      // EXISTING raw-string parsers via JSON.stringify. The default ['state-manager']
+      // stringifies to '["state-manager"]', which parseStateUpdateAgents maps to
+      // 'unconfigured', so the setup-prompt gate fires exactly as before (DD-N5).
+      this.config = parseStateUpdateAgents(JSON.stringify(config.state_update_agents));
+      this.excludedAgents = parseExcludedAgents(JSON.stringify(config.sams_excluded_agents));
+    } else {
+      // Legacy/test path — read governance keys from project_meta (pre-CP-050 behavior).
+      this.config = parseStateUpdateAgents(readProjectMetaConfig(db, 'state_update_agents'));
+      this.excludedAgents = parseExcludedAgents(readProjectMetaConfig(db, 'sams_excluded_agents'));
+    }
+    // migration_status is STATE — always from project_meta (gates onboarding, §9.2).
     this.migrationStatus = readProjectMetaConfig(db, 'migration_status');
   }
 
@@ -439,12 +459,15 @@ export class SystemInstructionHandler {
   /** Get current migration status */
   getMigrationStatus(): string | null { return this.migrationStatus; }
 
-  /** Refresh configs from DB */
+  /**
+   * Refresh STATE from DB. CP-050: config governance keys (state_update_agents,
+   * sams_excluded_agents) are sourced from the in-memory resolvedConfig at construction
+   * (DD-L3) and are NOT re-read from project_meta — re-reading them would re-introduce a
+   * project_meta config read after Change 3 deletes those keys, flipping the handler to
+   * 'unconfigured' (Kimi FM-3.3). Only migration_status (STATE) is refreshed. This method
+   * currently has zero call sites.
+   */
   refreshConfig(): void {
-    const rawConfig = readProjectMetaConfig(this.db, 'state_update_agents');
-    this.config = parseStateUpdateAgents(rawConfig);
-    const rawExcluded = readProjectMetaConfig(this.db, 'sams_excluded_agents');
-    this.excludedAgents = parseExcludedAgents(rawExcluded);
     this.migrationStatus = readProjectMetaConfig(this.db, 'migration_status');
   }
 }

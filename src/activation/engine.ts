@@ -49,6 +49,7 @@ import type { ScoredCandidate } from './scoring.js';
  * @param embeddingProvider Embedding provider for semantic detection
  * @param configuredMode Configured activation mode (default: hybrid)
  * @param vecAvailable Whether sqlite-vec extension is loaded (required for semantic queries)
+ * @param notificationBudget Per-notification token budget (CP-050: from config.activation_notification_budget; constant fallback)
  * @returns ActivationResult if activation fires, null otherwise
  */
 export async function checkActivation(
@@ -61,6 +62,7 @@ export async function checkActivation(
   embeddingProvider?: EmbeddingProvider | null,
   configuredMode?: ActivationMode,
   vecAvailable?: boolean,
+  notificationBudget?: number,
 ): Promise<ActivationResult | null> {
   const startTime = performance.now();
 
@@ -190,7 +192,7 @@ export async function checkActivation(
   allCandidates.sort((a, b) => b.effective_activation - a.effective_activation);
 
   const { included, totalQualifying } = fillTokenBudget(
-    allCandidates, surviving, ACTIVATION_NOTIFICATION_TOKEN_BUDGET,
+    allCandidates, surviving, notificationBudget ?? ACTIVATION_NOTIFICATION_TOKEN_BUDGET,
   );
 
   if (included.length === 0) return null;

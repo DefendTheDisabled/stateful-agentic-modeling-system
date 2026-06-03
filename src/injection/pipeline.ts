@@ -37,6 +37,7 @@ import {
   INACTIVITY_WEIGHTS,
 } from '../constants.js';
 import { getDecayConfig } from '../plugin/config.js';
+import type { SamsConfig } from '../plugin/config.js';
 import { buildInjectionCTE } from '../scoring/cte.js';
 import { computeContentGate } from '../scoring/relevance.js';
 import { cosineSimilarity } from '../utils/math.js';
@@ -130,8 +131,10 @@ export async function getContext(
   embeddingProvider?: EmbeddingProvider,
   sessionContext?: SessionContext,
   federationDb?: Database | null,
+  config?: SamsConfig, // CP-050: trailing optional config authority (Class C wiring + decay)
 ): Promise<GetContextOutput> {
-  const maxTokens = params.max_tokens ?? DEFAULT_MAX_INJECTION_TOKENS;
+  // CP-050: per-call params.max_tokens overrides; otherwise config; otherwise constant.
+  const maxTokens = params.max_tokens ?? config?.injection_max_tokens ?? DEFAULT_MAX_INJECTION_TOKENS;
   const injectionStartMs = Date.now();
 
   samsDebug.info('injection', 'Injection pipeline started', { sessionId: params.session_id, maxTokens });
@@ -200,7 +203,11 @@ export async function getContext(
   const tier1Rows = loadTier1(db);
 
   // ─── Step 5: APPLY TIER 1 BUDGET ──────────────────────────
-  const tier1Budget = Math.min(maxTokens * TIER_1_BUDGET_RATIO, TIER_1_BUDGET_CAP);
+  // CP-050 (1e): tier1_budget_ratio / tier1_budget_cap wired to config (constant fallback).
+  const tier1Budget = Math.min(
+    maxTokens * (config?.tier1_budget_ratio ?? TIER_1_BUDGET_RATIO),
+    config?.tier1_budget_cap ?? TIER_1_BUDGET_CAP,
+  );
   const { entries: tier1Entries, tokensUsed: tier1Tokens } = applyTier1Budget(tier1Rows, tier1Budget);
 
   // ─── Step 6: COMPUTE TIER 2 BUDGET ────────────────────────
@@ -244,7 +251,7 @@ export async function getContext(
   const scoredCandidates = await scoreTier2(
     db, currentSessionIndex, currentPhase,
     params.user_prompt ?? null, embeddingProvider,
-    weightOverrides, coldStartScenario,
+    weightOverrides, coldStartScenario, config,
   );
 
   samsDebug.debug('injection', 'Scoring complete', { candidateCount: scoredCandidates.length, contentGateRange: scoredCandidates.length > 0 ? [Math.min(...scoredCandidates.map(c => c.relevance_score)).toFixed(3), Math.max(...scoredCandidates.map(c => c.relevance_score)).toFixed(3)] : [0, 0] });
@@ -277,7 +284,7 @@ export async function getContext(
     ...tier2Entries.map(e => e.entry_id),
   ]);
   const availableIndex = buildAvailableStateIndex(
-    scoredCandidates, selectedIds, INDEX_TOKEN_BUDGET,
+    scoredCandidates, selectedIds, config?.index_token_budget ?? INDEX_TOKEN_BUDGET,
   );
 
   // ─── Step 12: LOG INJECTION ───────────────────────────────
@@ -455,9 +462,11 @@ async function scoreTier2(
   embeddingProvider?: EmbeddingProvider,
   weightOverrides?: { retrieval_strength: number; storage_strength: number; access_frequency: number; times_derived: number },
   coldStartScenario?: 'C' | null,
+  config?: SamsConfig, // CP-050: in-memory decay authority (local path)
 ): Promise<BudgetCandidate[]> {
-  // CP-042 audit fix: read decay config from project_meta (respects sams.json overrides)
-  const decayConfig = getDecayConfig(db);
+  // CP-050: local decay authority is the threaded in-memory config (DD-L3). Absent config
+  // (legacy/test) falls back to snapshot → legacy project_meta → constants.
+  const decayConfig = getDecayConfig(db, config);
 
   // Build and execute the injection CTE
   const cteParams = {

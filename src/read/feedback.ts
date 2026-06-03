@@ -31,6 +31,7 @@ import {
   MARGINAL_THRESHOLD,
 } from '../constants.js';
 import { getDecayConfig } from '../plugin/config.js';
+import type { SamsConfig } from '../plugin/config.js';
 import { ValidationError } from '../errors.js';
 import { resolveEntryIds } from './tools.js';
 
@@ -76,6 +77,9 @@ export function rateRetrieval(
   input: RateRetrievalInput,
   sessionContext?: SessionContext | null,
   federationDb?: Database | null,
+  config?: SamsConfig, // CP-050: trailing optional decay authority. MUST stay LAST — the
+  // remote recursion rateRemoteRetrieval → rateRetrieval(remoteDb, input, sessionContext,
+  // null) passes 4 args (no config), the federation carve-out boundary (FROZEN).
 ): RateRetrievalOutput {
   // Validate input
   if (input.useful_score < 0 || input.useful_score > 1) {
@@ -122,8 +126,10 @@ export function rateRetrieval(
     throw new ValidationError(`Entry not found: ${input.entry_id}`, 'entry_id');
   }
 
-  // CP-042 audit fix: read decay config from project_meta (respects sams.json overrides)
-  const decayConfig = getDecayConfig(db);
+  // CP-050: local rating uses the threaded in-memory config (DD-L3). The remote recursion
+  // (rateRemoteRetrieval → rateRetrieval(remoteDb, …, null)) passes no config, so a remote
+  // rating reads the remote DB's snapshot → legacy project_meta → constants.
+  const decayConfig = getDecayConfig(db, config);
 
   const storageStrengthBefore = entry.storage_strength;
   const accessUtilitySumBefore = entry.access_utility_sum;

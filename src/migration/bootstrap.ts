@@ -101,13 +101,13 @@ export async function bootstrapProject(
     ['project_path', absProjectPath],
     ['state_source', 'sams'],
     ['migration_status', 'adopted'],
-    ['schema_version', '1'],
+    // CP-050: hook_enabled (CONFIG, Change 3) and schema_version (vestigial, Change 5)
+    // are no longer seeded — config authority is the in-memory resolvedConfig.
     ['created_at', now],
     ['embedding_model', 'nomic-embed-text-v1.5'],
     ['embedding_dimensions', '768'],
     ['entry_sequence', '0'],
     ['session_counter', '0'],
-    ['hook_enabled', 'true'],
   ];
 
   // Use INSERT OR IGNORE to not overwrite existing keys (idempotent)

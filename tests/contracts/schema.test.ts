@@ -6,6 +6,7 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { applySchema, applyVecSchema, verifySchema } from '../../src/core/schema.js';
+import { runMigrations } from '../../src/core/migrations.js';
 import { loadExtensions } from '../../src/core/database.js';
 import { createTestDb, seedEntries, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
@@ -43,6 +44,44 @@ describe('Schema Creation', () => {
     expect(status.tables_present).toContain('project_files');
     expect(status.tables_present).toContain('schema_migrations');
     expect(status.tables_present).toContain('tool_write_log');
+    // CP-050: effective_config_snapshot registered in EXPECTED_TABLES (Opus F4).
+    expect(status.tables_present).toContain('effective_config_snapshot');
+  });
+
+  test('CP-050: effective_config_snapshot has the expected KV shape', () => {
+    const cols = db.query<{ name: string }, []>(
+      "SELECT name FROM pragma_table_info('effective_config_snapshot')",
+    ).all().map(c => c.name).sort();
+    expect(cols).toEqual(['key', 'regenerated_at', 'value']);
+  });
+
+  test('CP-050: migration v8 creates effective_config_snapshot on a pre-v8 DB (idempotent/additive)', () => {
+    const m = new Database(':memory:');
+    applySchema(m); // fresh DB: CORE_DDL already includes the table
+    // Simulate a pre-CP-050 (v7) DB: drop the table and mark migrations through v7.
+    m.exec('DROP TABLE IF EXISTS effective_config_snapshot');
+    for (let v = 1; v <= 7; v++) {
+      m.exec(`INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (${v}, 'pre-cp050')`);
+    }
+    const before = m.query(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name='effective_config_snapshot'",
+    ).get();
+    expect(before).toBeNull();
+
+    const result = runMigrations(m);
+    expect(result.success).toBe(true);
+    expect(result.current_version).toBeGreaterThanOrEqual(8);
+
+    const after = m.query(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name='effective_config_snapshot'",
+    ).get();
+    expect(after).not.toBeNull();
+
+    // Re-running migrations is a no-op (idempotent CREATE IF NOT EXISTS).
+    const again = runMigrations(m);
+    expect(again.success).toBe(true);
+    expect(again.applied).not.toContain(8);
+    m.close();
   });
 
   test('FTS5 virtual tables are created', () => {

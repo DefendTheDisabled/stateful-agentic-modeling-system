@@ -29,6 +29,7 @@ import {
   MARGINAL_THRESHOLD,
 } from '../constants.js';
 import { getDecayConfig } from '../plugin/config.js';
+import type { SamsConfig } from '../plugin/config.js';
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -72,6 +73,8 @@ export interface MaintenanceOptions {
   opencodeProjectId?: string | null;
   /** Session manager for stale session closure (CP-044) */
   sessionOrphanCloser?: SessionOrphanCloser | null;
+  /** CP-050: in-memory resolved config — decay authority for passive decay (local path) */
+  config?: SamsConfig;
 }
 
 // ─── Row types ────────────────────────────────────────────────
@@ -497,8 +500,9 @@ export async function runProgrammaticMaintenance(
   // Keeps stored values approximately current for cheap query-time computation.
   if (!checkBudget()) {
     try {
-      // CP-042 audit fix: read decay config from project_meta (respects sams.json overrides)
-      const decayConfig = getDecayConfig(db);
+      // CP-050: passive decay uses the threaded in-memory config (DD-L3); absent config
+      // (legacy/test) falls back to snapshot → legacy project_meta → constants.
+      const decayConfig = getDecayConfig(db, options?.config);
       const result = db.run(`
         UPDATE state_entries
         SET twu  = CASE WHEN twu  * EXP(-?1 * (?4 - last_twu_session_index)) < 0.001 THEN 0.0

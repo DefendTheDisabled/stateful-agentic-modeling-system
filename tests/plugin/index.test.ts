@@ -204,7 +204,7 @@ describe('initializePlugin', () => {
     expect(tableNames).toContain('injection_log');
   });
 
-  test('ensures project_meta has required keys', () => {
+  test('seeds STATE keys but NOT config keys; populates effective_config_snapshot (CP-050)', () => {
     tempDir = createTempDir('meta');
 
     state = initializePlugin({
@@ -216,10 +216,29 @@ describe('initializePlugin', () => {
       `SELECT key FROM project_meta ORDER BY key`
     ).all().map(r => r.key);
 
+    // STATE/lifecycle keys present.
     expect(keys).toContain('project_id');
     expect(keys).toContain('session_counter');
-    expect(keys).toContain('hook_enabled');
-    expect(keys).toContain('schema_version');
+    expect(keys).toContain('migration_status');
+
+    // CP-050: config keys are NOT seeded into project_meta (authority is the in-memory
+    // resolvedConfig); the cleanup-DELETE removes any that existed. schema_version is
+    // vestigial (Change 5 — real authority is schema_migrations).
+    expect(keys).not.toContain('hook_enabled');
+    expect(keys).not.toContain('schema_version');
+    expect(keys).not.toContain('activation_mode');
+    expect(keys).not.toContain('state_update_agents');
+    expect(keys).not.toContain('utility_decay_rate');
+
+    // CP-050: the full effective config lives in effective_config_snapshot instead.
+    const snapCount = state.db!.query<{ c: number }, []>(
+      `SELECT COUNT(*) AS c FROM effective_config_snapshot`
+    ).get();
+    expect(snapCount!.c).toBeGreaterThan(0);
+    const hookSnap = state.db!.query<{ value: string }, [string]>(
+      `SELECT value FROM effective_config_snapshot WHERE key = ?`
+    ).get('hook_enabled');
+    expect(hookSnap?.value).toBe('true');
   });
 
   test('opens federation DB when DTD_ROOT is available', () => {

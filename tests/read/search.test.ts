@@ -11,6 +11,8 @@ import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { hybridSearch, normalizeBM25 } from '../../src/read/search.js';
 import type { SearchInput } from '../../src/types.js';
+import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
+import type { SamsConfig } from '../../src/plugin/config.js';
 import {
   K_FTS, K_VECTOR, K_IMPORTANCE,
   TYPE_BOOSTS,
@@ -81,6 +83,31 @@ describe('FTS5 keyword search', () => {
       const topEntryIds = result.results.slice(0, 3).map(r => r.entry_id);
       expect(topEntryIds).toContain('test-entry-013');
     }
+  });
+});
+
+describe('CP-050: sams_search_max_results from config (1d)', () => {
+  const cfg = (over: Partial<SamsConfig>): SamsConfig => ({ ...CONFIG_DEFAULTS, ...over });
+
+  test('config cap applies when per-call max_results is omitted', async () => {
+    // 'depositions' matches multiple GOLDEN entries. With config limit 2 and NO per-call
+    // override, results are capped at 2 — proving the threaded config governs, not the
+    // constant default (10) or a project_meta read (removed).
+    const limited = await hybridSearch(
+      db, { query: 'depositions' }, undefined, undefined, vecAvailable, undefined,
+      cfg({ sams_search_max_results: 2 }),
+    );
+    expect(limited.results.length).toBeLessThanOrEqual(2);
+    // total_matches is the pre-limit count — proves the cap actually truncated.
+    expect(limited.total_matches).toBeGreaterThan(2);
+  });
+
+  test('per-call max_results overrides the config cap', async () => {
+    const r = await hybridSearch(
+      db, { query: 'depositions', max_results: 1 }, undefined, undefined, vecAvailable, undefined,
+      cfg({ sams_search_max_results: 5 }),
+    );
+    expect(r.results.length).toBeLessThanOrEqual(1);
   });
 });
 
