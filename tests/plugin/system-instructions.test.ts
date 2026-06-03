@@ -92,6 +92,16 @@ describe('parseStateUpdateAgents', () => {
     expect(result.kind).toBe('primary');
   });
 
+  test('parses ["*"] array form as all (the sams.json all-agents form)', () => {
+    const result = parseStateUpdateAgents('["*"]');
+    expect(result.kind).toBe('all');
+  });
+
+  test('"*" supersedes other entries in the array', () => {
+    const result = parseStateUpdateAgents('["*", "primary", "Some-Agent"]');
+    expect(result.kind).toBe('all');
+  });
+
   test('handles trimming of whitespace', () => {
     const result = parseStateUpdateAgents('  *  ');
     expect(result.kind).toBe('all');
@@ -630,9 +640,9 @@ describe('SystemInstructionHandler', () => {
   });
 
   // CP-050 (F1): governance config comes from the required in-memory config, NOT project_meta.
-  // mk() builds the handler from CONFIG_DEFAULTS + overrides. ('all' is intentionally not
-  // expressible via the array config + JSON.stringify bridge — the bare-'*'→all path was the
-  // sacrificed DD-L7 manual-project_meta-edit path; parser-level '*'→all is tested above.)
+  // mk() builds the handler from CONFIG_DEFAULTS + overrides. "All agents" is expressed via
+  // sams.json as the array form ['*'] (parallel to ['primary']/['subagents']); the bridge
+  // JSON.stringify(['*']) -> '["*"]' -> parseStateUpdateAgents -> kind:'all'.
   const mk = (over: Partial<SamsConfig> = {}): SystemInstructionHandler =>
     new SystemInstructionHandler(db, { ...CONFIG_DEFAULTS, ...over });
 
@@ -666,6 +676,11 @@ describe('SystemInstructionHandler', () => {
         expect(config.agents).toContain('Principal-Opus');
         expect(config.agents).toContain('Associate-Gemini');
       }
+    });
+
+    test('reads ["*"] config as all-agents (sams.json all form, CP-050)', () => {
+      const handler = mk({ state_update_agents: ['*'] });
+      expect(handler.getConfig().kind).toBe('all');
     });
 
     test('reads custom excluded agents from config', () => {

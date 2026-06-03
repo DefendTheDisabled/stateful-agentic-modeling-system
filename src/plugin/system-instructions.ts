@@ -81,6 +81,13 @@ export function parseStateUpdateAgents(rawValue: string | null | undefined): Sta
       const items = parsed.filter((item): item is string => typeof item === 'string');
       if (items.length === 0) return { kind: 'unconfigured' };
 
+      // "*" anywhere in the array → all agents. This is the array form of the "*" keyword
+      // (consistent with ["primary"] → primary and ["subagents"] → subagents) and is the
+      // canonical way sams.json expresses "all agents": state_update_agents is a string[],
+      // bridged to this parser via JSON.stringify (CP-050), so the bare "*" keyword is only
+      // reachable as ["*"]. "*" supersedes any other entries.
+      if (items.includes('*')) return { kind: 'all' };
+
       // Check for keyword/name mixture
       const hasKeywords = items.some(item =>
         item === 'primary' || item === 'subagents',

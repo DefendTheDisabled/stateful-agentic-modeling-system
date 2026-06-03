@@ -120,9 +120,13 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | `context_package_type` | `full_docs`, `snippets`, `relay_file`, `state_only`, `mixed` |
 | `failure_cause` | Structured root-cause when not completed |
 
-### `project_meta` — Project Configuration
+### `project_meta` — Project Identity and Runtime State
 
-Key-value store. Required keys: `project_id`, `project_name`, `schema_version`, `session_counter`, `hook_enabled`, `embedding_model`, `embedding_dimensions`, `entry_sequence`. Optional keys: `current_phase`, `activation_mode`, `state_update_agents`, `sams_excluded_agents`, file config keys.
+Key-value store for runtime **STATE only** — identity, counters, cursors, lifecycle, backup trackers. Required keys: `project_id`, `project_name`, `session_counter`, `entry_sequence`, `migration_status`, `embedding_model`, `embedding_dimensions`. Optional keys: `current_phase`, `wm_compact_summary_stale`, session/embedding cursors, backup trackers. **Config is NOT stored here (CP-050).** User-authored sams.json config (`hook_enabled`, `activation_mode`, `state_update_agents`, `sams_excluded_agents`, file patterns, search limits, decay params, …) is the in-memory `resolvedConfig`, mirrored to `effective_config_snapshot` for portability. `schema_version` is vestigial (real authority: the `schema_migrations` table). State-manager may UPDATE `value` on STATE keys (e.g., `current_phase`); it does **not** edit config via `project_meta`.
+
+### `effective_config_snapshot` — Portable Config Mirror (CP-050)
+
+Key-value mirror of the complete resolved `SamsConfig`, regenerated (full-replace) every startup. **Diagnostic/portability only** — the local decision path reads the in-memory `resolvedConfig`, never this table. Read only for cross-project/federated reads against a remote DB (e.g., remote decay config when rating another project's entry) and to keep `sams.db` interpretable if `sams.json` is lost. Columns: `key` (TEXT PK), `value` (TEXT; arrays/records JSON-encoded), `regenerated_at` (TEXT).
 
 ### `project_file_manifest` — File Tracking
 

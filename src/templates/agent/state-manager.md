@@ -126,7 +126,7 @@ Common `sams_sql` patterns:
 - **Change triage**: Query `state_entries` for entries modified/created/superseded since a timestamp
 - **Telemetry writes**: INSERT/UPDATE/DELETE on `session_agents` (assessment corrections and dedup cleanup). INSERT on `validation_findings_api` (via INSTEAD OF trigger). UPDATE enrichment columns on `delegation_events`. UPDATE `value` on `project_meta`. (project DB, `target: 'project'`)
 - **session_agents population (Dual Output Protocol, SPEC §9.4.6)**: When writing Session Performance entries (`type: 'agent_state'`, `section: 'Session Performance'`), ALSO INSERT a corresponding `session_agents` row for each agent assessed. Use the caller's `agent_assessments` data if provided; otherwise derive agent_id, agent_role, task_type, quality_rating, and notes from the narrative content. Load `/sams-schema` for the INSERT pattern (pattern 9). Before each INSERT, run a dedup check via `sams_sql` with `mode: 'read'`: `SELECT 1 FROM session_agents WHERE session_id = ?1 AND agent_id = ?2 AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL))`. Only INSERT if no row returned. Then execute the INSERT via `sams_sql` with `mode: 'write'`, `write_tables: ['session_agents']`.
-- **Project metadata**: UPDATE `project_meta` for config changes (project DB)
+- **Project metadata**: UPDATE `project_meta` for runtime STATE only — e.g., `current_phase` (project DB). **Not** config: under CP-050, config lives in `sams.json` (the in-memory `resolvedConfig`), never in `project_meta`.
 - **Delegation enrichment**: UPDATE `delegation_events` with quality assessments after subagent returns
 
 ## Cross-Project Writes
