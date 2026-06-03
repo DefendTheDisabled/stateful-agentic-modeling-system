@@ -15,6 +15,7 @@ import {
   CONFIG_DEFAULTS,
 } from '../../src/plugin/config.js';
 import type { SamsConfig } from '../../src/plugin/config.js';
+import { SystemInstructionHandler } from '../../src/plugin/system-instructions.js';
 import { UTILITY_DECAY_RATE, STABILITY_DECAY_RATE } from '../../src/constants.js';
 import { samsDebug } from '../../src/core/debug.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
@@ -216,6 +217,85 @@ describe('resolveConfig', () => {
     const config = resolveConfig(tempDir);
     expect(config.file_category_suffixes.todo_registry).toBe('.custom-registry');
     expect(config.file_category_suffixes.roadmap).toBe('.custom-roadmap');
+  });
+});
+
+// ─── CP-050 audit (T1): bare-keyword state_update_agents from sams.json ──────
+// The documented bare keyword forms ("*"/"primary"/"subagents"/bare name) must reach the
+// behavior. Previously mergeStringArray dropped a bare string → default → unconfigured →
+// unescapable setup loop. mergeAgentList normalizes a bare string to a single-element array.
+
+describe('resolveConfig — bare-keyword state_update_agents', () => {
+  let tempDir: string;
+  const savedEnv: Record<string, string | undefined> = {};
+
+  beforeEach(() => { savedEnv.XDG_CONFIG_HOME = process.env.XDG_CONFIG_HOME; });
+  afterEach(() => {
+    if (tempDir) removeTempDir(tempDir);
+    if (savedEnv.XDG_CONFIG_HOME !== undefined) process.env.XDG_CONFIG_HOME = savedEnv.XDG_CONFIG_HOME;
+    else delete process.env.XDG_CONFIG_HOME;
+  });
+
+  function resolveWithProjectSamsJson(json: Record<string, unknown>): SamsConfig {
+    tempDir = createTempDir('bare-keyword');
+    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config'); // isolate from global config
+    writeFileSync(join(tempDir, 'sams.json'), JSON.stringify(json));
+    return resolveConfig(tempDir);
+  }
+
+  test('bare "*" normalizes to ["*"]', () => {
+    expect(resolveWithProjectSamsJson({ state_update_agents: '*' }).state_update_agents).toEqual(['*']);
+  });
+
+  test('bare "primary" normalizes to ["primary"]', () => {
+    expect(resolveWithProjectSamsJson({ state_update_agents: 'primary' }).state_update_agents).toEqual(['primary']);
+  });
+
+  test('bare "subagents" normalizes to ["subagents"]', () => {
+    expect(resolveWithProjectSamsJson({ state_update_agents: 'subagents' }).state_update_agents).toEqual(['subagents']);
+  });
+
+  test('bare agent name normalizes to a single-element named array', () => {
+    expect(resolveWithProjectSamsJson({ state_update_agents: 'Principal-Opus' }).state_update_agents).toEqual(['Principal-Opus']);
+  });
+
+  test('array forms still work (regression)', () => {
+    expect(resolveWithProjectSamsJson({ state_update_agents: ['*'] }).state_update_agents).toEqual(['*']);
+    expect(resolveWithProjectSamsJson({ state_update_agents: ['primary', 'Associate-Gemini'] }).state_update_agents)
+      .toEqual(['primary', 'Associate-Gemini']);
+  });
+
+  test('empty / whitespace-only bare string falls back to the default', () => {
+    expect(resolveWithProjectSamsJson({ state_update_agents: '' }).state_update_agents).toEqual(['state-manager']);
+    expect(resolveWithProjectSamsJson({ state_update_agents: '   ' }).state_update_agents).toEqual(['state-manager']);
+  });
+
+  test('sams_excluded_agents keeps REPLACE semantics — a bare string falls back to default []', () => {
+    // sams_excluded_agents has no keyword scalars; a bare string is invalid input (NOT normalized).
+    expect(resolveWithProjectSamsJson({ sams_excluded_agents: 'Associate-Fresh' }).sams_excluded_agents).toEqual([]);
+  });
+
+  // End-to-end: sams.json bare keyword → resolveConfig → SystemInstructionHandler kind.
+  test('end-to-end: bare "*" in sams.json → handler kind:all (no setup loop)', () => {
+    const resolved = resolveWithProjectSamsJson({ state_update_agents: '*' });
+    expect(resolved.state_update_agents).toEqual(['*']);
+    const { db } = createTestDb();
+    try {
+      const handler = new SystemInstructionHandler(db, resolved);
+      expect(handler.getConfig().kind).toBe('all');
+    } finally {
+      cleanupDb(db);
+    }
+  });
+
+  test('end-to-end: bare "primary"/"subagents" → handler primary/subagents', () => {
+    const { db } = createTestDb();
+    try {
+      expect(new SystemInstructionHandler(db, resolveWithProjectSamsJson({ state_update_agents: 'primary' })).getConfig().kind).toBe('primary');
+      expect(new SystemInstructionHandler(db, resolveWithProjectSamsJson({ state_update_agents: 'subagents' })).getConfig().kind).toBe('subagents');
+    } finally {
+      cleanupDb(db);
+    }
   });
 });
 

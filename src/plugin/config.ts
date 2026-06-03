@@ -178,6 +178,9 @@ const DEFAULT_SAMS_JSON = {
   activation_mode: 'hybrid',
   // state_update_agents intentionally omitted — triggers setup prompt on first run.
   // State-manager is always implicitly included regardless of this setting.
+  // NOTE: `[]` (and absence) means "apply the DEFAULT exclusions" — Associate-Fresh plus the
+  // internal `fresh` shorthand alias (parseExcludedAgents). It does NOT mean "exclude nobody".
+  // A non-empty array fully REPLACES the default set.
   sams_excluded_agents: [] as string[],
   injection_max_tokens: 25000,
   // Backup settings (CP-027)
@@ -272,6 +275,27 @@ function mergeStringArray(base: string[], override: unknown): string[] {
   return base;
 }
 
+/**
+ * Merge the state_update_agents config field (bare keyword OR array form).
+ * Unlike mergeStringArray, this ALSO accepts a bare string and normalizes it to a
+ * single-element array, so the documented scalar keyword forms work from sams.json:
+ * "state_update_agents": "*" / "primary" / "subagents" (and bare agent names) are
+ * equivalent to ["*"] / ["primary"] / ["subagents"]. SPEC §2.6 and the setup prompt
+ * document these bare keyword values; without this normalization mergeStringArray
+ * silently dropped a bare string (non-array → base), reverting to the default and causing
+ * an unescapable setup loop when the user followed the setup prompt's own example (CP-050 audit).
+ * Applied ONLY to state_update_agents (which has documented keyword scalars); sams_excluded_agents
+ * keeps mergeStringArray REPLACE semantics — it has no keyword values, so a bare string there is
+ * genuinely invalid input that should fall back to the default.
+ */
+function mergeAgentList(base: string[], override: unknown): string[] {
+  if (typeof override === 'string') {
+    const trimmed = override.trim();
+    return trimmed.length > 0 ? [trimmed] : base;
+  }
+  return mergeStringArray(base, override);
+}
+
 function mergeStringRecord(base: Record<string, string>, override: unknown): Record<string, string> {
   if (override && typeof override === 'object' && !Array.isArray(override)) {
     const result: Record<string, string> = {};
@@ -356,7 +380,7 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     file_authority_patterns: mergeStringArrayRecord(config.file_authority_patterns, overrides.file_authority_patterns),
     file_index_code_extensions: mergeStringArray(config.file_index_code_extensions, overrides.file_index_code_extensions),
     sams_excluded_agents: mergeStringArray(config.sams_excluded_agents, overrides.sams_excluded_agents),
-    state_update_agents: mergeStringArray(config.state_update_agents, overrides.state_update_agents),
+    state_update_agents: mergeAgentList(config.state_update_agents, overrides.state_update_agents),
     sams_search_max_results: mergeNumber(config.sams_search_max_results, overrides.sams_search_max_results, 1, 100),
     file_search_max_results: mergeNumber(config.file_search_max_results, overrides.file_search_max_results, 1, 100),
     session_search_max_results: mergeNumber(config.session_search_max_results, overrides.session_search_max_results, 1, 100),

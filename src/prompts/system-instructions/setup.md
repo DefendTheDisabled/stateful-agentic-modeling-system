@@ -27,6 +27,8 @@ A global `sams.json` is created automatically during plugin installation. To set
 }
 ```
 
+The keyword forms (`"primary"`, `"*"`, `"subagents"`) may be written bare as shown above, or as single-element arrays (`["primary"]`, `["*"]`, `["subagents"]`) — both are accepted. To name multiple specific agents, use an array (option 2). `"*"` anywhere in an array means all agents.
+
 Other settings (optional, have sensible defaults):
 
 | Key | Default | Purpose |

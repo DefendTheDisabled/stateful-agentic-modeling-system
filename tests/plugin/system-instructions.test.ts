@@ -668,6 +668,13 @@ describe('SystemInstructionHandler', () => {
       expect(handler.getConfig().kind).toBe('subagents');
     });
 
+    test('reads ["*"] (the array form of the "*" keyword) → all', () => {
+      // CP-050 audit T1: the canonical sams.json "all agents" form. Bare "*" resolves to
+      // ['*'] (mergeAgentList), then parseStateUpdateAgents maps items.includes('*') → all.
+      const handler = mk({ state_update_agents: ['*'] });
+      expect(handler.getConfig().kind).toBe('all');
+    });
+
     test('reads named-array config', () => {
       const handler = mk({ state_update_agents: ['Principal-Opus', 'Associate-Gemini'] });
       const config = handler.getConfig();
