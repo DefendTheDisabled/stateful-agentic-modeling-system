@@ -2,7 +2,7 @@
  * Tests for sams.json config resolution (§2.4).
  */
 
-import { describe, test, expect, afterEach, beforeEach } from 'bun:test';
+import { describe, test, expect, afterEach, beforeEach, spyOn } from 'bun:test';
 import { existsSync, mkdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -16,6 +16,7 @@ import {
 } from '../../src/plugin/config.js';
 import type { SamsConfig } from '../../src/plugin/config.js';
 import { UTILITY_DECAY_RATE, STABILITY_DECAY_RATE } from '../../src/constants.js';
+import { samsDebug } from '../../src/core/debug.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { Database } from 'bun:sqlite';
 
@@ -330,6 +331,39 @@ describe('getDecayConfig dual-mode (CP-050 DD-N3)', () => {
     expect(getDecayConfig(bare).stability_decay_rate).toBe(0.05);
     bare.close();
   });
+
+  // L-01: the silent-wrong-decay window must be observable.
+  test('warns when falling back to constants; does NOT warn when snapshot supplies decay', () => {
+    const warnSpy = spyOn(samsDebug, 'warn');
+    try {
+      // (a) empty snapshot + no legacy decay rows → constants → warn fires.
+      warnSpy.mockClear();
+      getDecayConfig(db);
+      const warnedOnConstants = warnSpy.mock.calls.some(
+        c => String(c[1] ?? '').includes('fell back to compiled constants'),
+      );
+      expect(warnedOnConstants).toBe(true);
+
+      // (b) snapshot supplies all decay keys → no constants warn.
+      writeEffectiveConfigSnapshot(db, CONFIG_DEFAULTS);
+      warnSpy.mockClear();
+      getDecayConfig(db);
+      const warnedWithSnapshot = warnSpy.mock.calls.some(
+        c => String(c[1] ?? '').includes('fell back to compiled constants'),
+      );
+      expect(warnedWithSnapshot).toBe(false);
+
+      // (c) config provided (local authority) → no DB read, no warn.
+      warnSpy.mockClear();
+      getDecayConfig(db, CONFIG_DEFAULTS);
+      const warnedWithConfig = warnSpy.mock.calls.some(
+        c => String(c[1] ?? '').includes('fell back to compiled constants'),
+      );
+      expect(warnedWithConfig).toBe(false);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
 });
 
 // ─── CP-050: pruneConfigFromProjectMeta ─────────────────────
@@ -405,15 +439,31 @@ describe('CP-050 threading static-check', () => {
     }
   });
 
-  test('message.ts threads resolvedConfig to getContext + checkActivation + maintenance', () => {
+  test('message.ts threads resolvedConfig to each specific call site (precise, not count)', () => {
     const m = read('plugin/message.ts');
-    // ≥4: two getContext calls, checkActivation budget, maintenance options.
-    expect((m.match(/this\.deps\.resolvedConfig/g) ?? []).length).toBeGreaterThanOrEqual(4);
+    // getContext ×2: config is the trailing arg right after federationDb (handleFirstCall + handleCompaction).
+    const getContextThreads = m.match(/this\.deps\.federationDb,\s*\n\s*this\.deps\.resolvedConfig,/g) ?? [];
+    expect(getContextThreads.length).toBe(2);
+    // checkActivation: activation_notification_budget threaded.
+    expect(m).toMatch(/this\.deps\.resolvedConfig\?\.activation_notification_budget/);
+    // maintenance options: passive-decay config threaded.
+    expect(m).toMatch(/config:\s*this\.deps\.resolvedConfig/);
   });
 
-  test('tools.ts threads deps.resolvedConfig to search/file/session/rate handlers', () => {
+  test('tools.ts threads deps.resolvedConfig to each of the 4 handlers (precise, not count)', () => {
     const t = read('plugin/tools.ts');
-    expect((t.match(/deps\.resolvedConfig/g) ?? []).length).toBeGreaterThanOrEqual(4);
+    // hybridSearch / rateRetrieval / executeFileSearchAsync / sessionSearchWithProject each
+    // pass deps.resolvedConfig as the trailing arg immediately after deps.federationDb.
+    const handlerThreads = t.match(/deps\.federationDb,[^\n]*\n\s*deps\.resolvedConfig,/g) ?? [];
+    expect(handlerThreads.length).toBe(4);
+  });
+
+  test('mcp-bridge.ts threads resolvedConfig to its 5 handlers (forward-consistency)', () => {
+    const b = read('plugin/mcp-bridge.ts');
+    // 5 handler calls (hybridSearch, getContext, rateRetrieval, executeFileSearchAsync,
+    // sessionSearchWithProject) each pass resolvedConfig as the trailing arg + the destructure
+    // + the deps field ⇒ ≥7 occurrences. Assert ≥6 to allow for harmless drift.
+    expect((b.match(/resolvedConfig/g) ?? []).length).toBeGreaterThanOrEqual(6);
   });
 
   test('feedback.ts remote recursion stays config-free (FROZEN federation boundary)', () => {

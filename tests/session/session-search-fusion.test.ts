@@ -6,10 +6,15 @@
  * and verifies fusion behavior: score computation, match types, ordering, grouping.
  */
 
-import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { sessionSearch } from '../../src/session/session-access.js';
+import { mkdirSync, rmSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { sessionSearch, sessionSearchWithProject } from '../../src/session/session-access.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
+import { applySchema } from '../../src/core/schema.js';
+import { openFederation, registerProject } from '../../src/core/federation.js';
+import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import {
   SESSION_SEARCH_RRF_K,
@@ -482,5 +487,86 @@ describe('Edge cases', () => {
     for (const r of results) {
       expect(r.score).toBeGreaterThan(0);
     }
+  });
+});
+
+// ─── CP-050: session_search_max_results fan-out (F7 / audit H-02) ───────────
+
+describe('session_search_max_results fan-out honors config across remote projects', () => {
+  let fedDir: string;
+  let fedDb: Database;
+  let remoteDir: string;
+  let remoteDb: Database;
+  let localSamsDb: Database;
+  let fanoutSessionDb: Database;
+
+  beforeEach(() => {
+    fedDir = join(process.cwd(), '.test-fed-sess-' + Date.now());
+    mkdirSync(join(fedDir, '.sams'), { recursive: true });
+    fedDb = openFederation(fedDir);
+
+    // Remote project with its own sams.db containing > 20 matching session messages.
+    remoteDir = join(process.cwd(), '.test-remote-sess-' + Date.now());
+    mkdirSync(join(remoteDir, '.state'), { recursive: true });
+    remoteDb = new Database(join(remoteDir, '.state', 'sams.db'), { create: true });
+    remoteDb.exec('PRAGMA journal_mode = WAL');
+    applySchema(remoteDb); // creates session_content_fts + session_message_embeddings
+    for (let i = 0; i < 25; i++) {
+      remoteDb.exec(`
+        INSERT INTO session_message_embeddings (id, session_id, message_index, chunk_index, role, content_hash, content_preview, embedding_status)
+        VALUES (${i + 1}, 'ses_remote', ${i}, 0, 'user', 'h_${i}', 'widget catalog message ${i}', 'skipped')
+      `);
+      remoteDb.exec(`
+        INSERT INTO session_content_fts (rowid, session_id, message_id, chunk_index, content)
+        VALUES (${i + 1}, 'ses_remote', ${i}, 0, 'widget catalog entry number ${i} about widget catalog logistics')
+      `);
+    }
+
+    // Register ONLY the remote project so fan-out targets it (local search runs on localSamsDb).
+    registerProject(fedDb, 'remote-project', remoteDir, 'Remote Project');
+
+    // Minimal local SAMS DB (no matching content) — exercises the fan-out's local leg.
+    localSamsDb = new Database(':memory:');
+    localSamsDb.exec('PRAGMA journal_mode = WAL');
+    applySchema(localSamsDb);
+
+    fanoutSessionDb = createOpenCodeTestDb();
+    seedOpenCodeData(fanoutSessionDb);
+  });
+
+  afterEach(() => {
+    try { remoteDb.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* ignore */ }
+    try { fedDb.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* ignore */ }
+    remoteDb.close();
+    localSamsDb.close();
+    fedDb.close();
+    fanoutSessionDb.close();
+    Bun.sleepSync(50);
+    try { if (existsSync(remoteDir)) rmSync(remoteDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    try { if (existsSync(fedDir)) rmSync(fedDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  });
+
+  test('config session_search_max_results > 20 lets a remote project contribute > 20 results', async () => {
+    // No per-call limit → config governs. Before the F4 fix the remote per-project search
+    // was capped at the constant (20); this test fails-before / passes-after.
+    const results = await sessionSearchWithProject(
+      fanoutSessionDb, localSamsDb, null,
+      { query: 'widget catalog' }, // NO per-call limit
+      { scope: 'all' },
+      fedDb,
+      { ...CONFIG_DEFAULTS, session_search_max_results: 25 },
+    );
+    expect(results.length).toBeGreaterThan(20);
+  });
+
+  test('per-call limit overrides the config cap in fan-out', async () => {
+    const results = await sessionSearchWithProject(
+      fanoutSessionDb, localSamsDb, null,
+      { query: 'widget catalog', limit: 5 },
+      { scope: 'all' },
+      fedDb,
+      { ...CONFIG_DEFAULTS, session_search_max_results: 25 },
+    );
+    expect(results.length).toBeLessThanOrEqual(5);
   });
 });

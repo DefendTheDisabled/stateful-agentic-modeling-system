@@ -425,9 +425,12 @@ function executeCrossProjectSearchSync(
   config?: SamsConfig, // CP-050 (1e)
 ): FileSearchOutput {
   const maxResults = params.max_results ?? config?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS;
-  const localParams: FileSearchParams = { ...params, cross_project: false };
+  // H-01 fix (CP-050 audit): localParams carries the resolved cap so the per-project REMOTE
+  // searches inside mergeWithRemoteResults (which receive localParams, NOT config) also honor
+  // file_search_max_results > 8 — otherwise each remote silently capped at the constant.
+  const localParams: FileSearchParams = { ...params, cross_project: false, max_results: maxResults };
 
-  // Local search — sync (FTS5-only). Remote searches use the merge maxResults below.
+  // Local search — sync (FTS5-only).
   const localResults = executeFileSearch(localDb, localParams, embeddingProvider, localProjectId, undefined, config);
 
   return mergeWithRemoteResults(localResults, localParams, localProjectId, federationDb, embeddingProvider, maxResults);
@@ -458,12 +461,16 @@ async function executeCrossProjectSearch(
   _useAsync: boolean,
   config?: SamsConfig, // CP-050 (1e)
 ): Promise<FileSearchOutput> {
-  const localParams: FileSearchParams = { ...params, cross_project: false };
+  const maxResults = params.max_results ?? config?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS;
+  // H-01 fix (CP-050 audit): localParams carries the resolved cap so the per-project REMOTE
+  // searches inside mergeWithRemoteResults honor file_search_max_results > 8 (the remote
+  // calls receive localParams, not config).
+  const localParams: FileSearchParams = { ...params, cross_project: false, max_results: maxResults };
 
   // Use async search for local project (includes semantic search when available)
   const localResults = await executeFileSearchAsync(localDb, localParams, embeddingProvider, localProjectId, undefined, config);
 
-  return mergeWithRemoteResults(localResults, localParams, localProjectId, federationDb, embeddingProvider, params.max_results ?? config?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS);
+  return mergeWithRemoteResults(localResults, localParams, localProjectId, federationDb, embeddingProvider, maxResults);
 }
 
 /**

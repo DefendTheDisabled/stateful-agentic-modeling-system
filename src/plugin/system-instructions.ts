@@ -368,11 +368,12 @@ export function buildInstructions(
 /**
  * Stateful handler for the system.transform hook.
  *
- * CP-050 (DD-N5): governance config keys (state_update_agents, sams_excluded_agents) are
- * read from the in-memory resolvedConfig when it is provided (the authoritative path used
- * by the live plugin). migration_status is STATE and is always read from project_meta.
- * When no config is provided (legacy/test construction), the governance keys fall back to
- * project_meta — the pre-CP-050 behavior — preserving existing direct-construction tests.
+ * CP-050 (DD-L3, DD-N5; required by audit F1): governance config keys
+ * (state_update_agents, sams_excluded_agents) come ONLY from the in-memory resolvedConfig.
+ * They are NEVER read from project_meta — Change 3 deletes those keys, so any project_meta
+ * fallback would silently re-arm the state_update_agents staleness bug this CP fixes. The
+ * `config` parameter is therefore REQUIRED (compile-time DD-L3 enforcement). migration_status
+ * is STATE and is always read from project_meta (gates onboarding, §9.2).
  */
 export class SystemInstructionHandler {
   private config: StateUpdateAgentsConfig;
@@ -380,20 +381,14 @@ export class SystemInstructionHandler {
   private migrationStatus: string | null;
   private readonly db: Database;
 
-  constructor(db: Database, config?: SamsConfig) {
+  constructor(db: Database, config: SamsConfig) {
     this.db = db;
-    if (config) {
-      // CP-050: config is authoritative — bridge the resolved string arrays through the
-      // EXISTING raw-string parsers via JSON.stringify. The default ['state-manager']
-      // stringifies to '["state-manager"]', which parseStateUpdateAgents maps to
-      // 'unconfigured', so the setup-prompt gate fires exactly as before (DD-N5).
-      this.config = parseStateUpdateAgents(JSON.stringify(config.state_update_agents));
-      this.excludedAgents = parseExcludedAgents(JSON.stringify(config.sams_excluded_agents));
-    } else {
-      // Legacy/test path — read governance keys from project_meta (pre-CP-050 behavior).
-      this.config = parseStateUpdateAgents(readProjectMetaConfig(db, 'state_update_agents'));
-      this.excludedAgents = parseExcludedAgents(readProjectMetaConfig(db, 'sams_excluded_agents'));
-    }
+    // Bridge the resolved string arrays through the EXISTING raw-string parsers via
+    // JSON.stringify. The default ['state-manager'] stringifies to '["state-manager"]',
+    // which parseStateUpdateAgents maps to 'unconfigured', so the setup-prompt gate fires
+    // exactly as before (DD-N5).
+    this.config = parseStateUpdateAgents(JSON.stringify(config.state_update_agents));
+    this.excludedAgents = parseExcludedAgents(JSON.stringify(config.sams_excluded_agents));
     // migration_status is STATE — always from project_meta (gates onboarding, §9.2).
     this.migrationStatus = readProjectMetaConfig(db, 'migration_status');
   }

@@ -27,6 +27,7 @@ describe('MessageHandler', () => {
       embeddingProvider: new MockEmbeddingProvider(),
       sessionManager,
       projectPath: '/test/project',
+      resolvedConfig: CONFIG_DEFAULTS, // CP-050 F1: resolvedConfig required
     });
   }
 
@@ -564,6 +565,7 @@ describe('MessageHandler', () => {
         embeddingProvider: new MockEmbeddingProvider(),
         sessionManager: new SessionManager(),
         projectPath: '/test',
+        resolvedConfig: CONFIG_DEFAULTS, // CP-050 F1: resolvedConfig required
       });
 
       // This should handle errors gracefully

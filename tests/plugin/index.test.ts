@@ -17,6 +17,9 @@ import {
 } from '../../src/plugin/index.js';
 import type { SAMSPluginState } from '../../src/plugin/index.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { Database } from 'bun:sqlite';
+import { initializeProjectDatabase } from '../../src/core/migrations.js';
+import { CONFIG_PROJECT_META_KEYS } from '../../src/plugin/config.js';
 
 // ─── Test Helpers ────────────────────────────────────────────
 
@@ -239,6 +242,50 @@ describe('initializePlugin', () => {
       `SELECT value FROM effective_config_snapshot WHERE key = ?`
     ).get('hook_enabled');
     expect(hookSnap?.value).toBe('true');
+  });
+
+  // F5 (audit H-05): a fresh-DB absence test is vacuous — the rows never existed. This proves
+  // EXISTING installations self-heal: pre-create a DB with stale config rows, then assert
+  // initializePlugin prunes them while preserving STATE and populating the snapshot.
+  test('prunes pre-existing stale config rows from project_meta on startup (existing-DB self-heal)', () => {
+    tempDir = createTempDir('stale-cleanup');
+    const stateDir = join(tempDir, '.state');
+    mkdirSync(stateDir, { recursive: true });
+    const dbPath = join(stateDir, 'sams.db');
+
+    // Pre-create the DB exactly as a pre-CP-050 installation would look: schema present,
+    // stale CONFIG rows + vestigial schema_version + cross_project_score_multiplier, plus STATE.
+    const pre = new Database(dbPath);
+    initializeProjectDatabase(pre); // applies schema incl. effective_config_snapshot
+    const ins = pre.prepare("INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES (?, ?, datetime('now'))");
+    for (const k of CONFIG_PROJECT_META_KEYS) ins.run(k, 'stale-value');
+    ins.run('schema_version', '1');
+    ins.run('cross_project_score_multiplier', '0.9');
+    // STATE rows that MUST survive.
+    ins.run('migration_status', 'adopted');
+    ins.run('current_phase', 'discovery');
+    ins.run('session_counter', '42');
+    ins.run('entry_sequence', '17');
+    pre.close();
+
+    state = initializePlugin({ projectPath: tempDir, embeddingProvider: new MockEmbeddingProvider() });
+
+    const has = (key: string): boolean =>
+      state!.db!.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get(key) != null;
+
+    // Every stale CONFIG key pruned.
+    for (const k of CONFIG_PROJECT_META_KEYS) expect(has(k)).toBe(false);
+    expect(has('cross_project_score_multiplier')).toBe(false);
+    expect(has('schema_version')).toBe(false);
+
+    // STATE rows preserved (migration_status keeps its existing value — not reset).
+    expect(state.db!.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get('migration_status')?.value).toBe('adopted');
+    expect(has('current_phase')).toBe(true);
+    expect(state.db!.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get('session_counter')?.value).toBe('42');
+
+    // Snapshot populated with the full effective config (the portable carrier).
+    const snapCount = state.db!.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM effective_config_snapshot').get();
+    expect(snapCount!.c).toBeGreaterThan(0);
   });
 
   test('opens federation DB when DTD_ROOT is available', () => {

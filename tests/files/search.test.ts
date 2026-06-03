@@ -407,4 +407,24 @@ describe('cross-project federation fan-out', () => {
 
     expect(result.results.length).toBeLessThanOrEqual(3);
   });
+
+  // F8 (audit H-01): with file_search_max_results > 8 and NO per-call max_results, a remote
+  // project must be able to contribute > 8 results. Before the F3 fix the remote per-project
+  // search was capped at the constant (8); this test fails-before / passes-after.
+  test('config file_search_max_results > 8 lets a remote project contribute > 8 results', () => {
+    // 12 distinct matching files in the REMOTE project; local has none.
+    for (let i = 0; i < 12; i++) {
+      indexFileInDb(remoteDb, remoteDir, `widget${i}.md`, `# Widget ${i}\nThe widget catalog entry number ${i} with searchable widget catalog content.`);
+    }
+    const result = executeFileSearch(
+      db,
+      { query: 'widget catalog', cross_project: true }, // NO per-call max_results → config governs
+      null, 'local-project', fedDb,
+      { ...CONFIG_DEFAULTS, file_search_max_results: 12 },
+    );
+    // All results come from the remote project; > 8 proves the remote search honored the
+    // config cap (12) rather than the old constant (8).
+    expect(result.results.length).toBeGreaterThan(8);
+    expect(result.results.every(r => r.project_id === 'remote-project')).toBe(true);
+  });
 });

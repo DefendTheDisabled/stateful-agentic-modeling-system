@@ -934,8 +934,10 @@ async function sessionSearchFanOut(
       const remoteDb = new Database(dbPath, { readonly: true });
       try {
         remoteDb.exec('PRAGMA busy_timeout = 2000');
-        // FTS5-only for remote projects (no semantic)
-        const remoteResults = await sessionSearch(sessionDb, remoteDb, null, params);
+        // FTS5-only for remote projects (no semantic). H-02 fix (CP-050 audit): pass config
+        // so each remote honors session_search_max_results > 20 — otherwise the per-remote
+        // search truncated at the constant (20) before the final merge could recover them.
+        const remoteResults = await sessionSearch(sessionDb, remoteDb, null, params, config);
         // Apply cross-project score multiplier (0.75) + annotate with project name
         allResults.push(...remoteResults.map(r => ({ ...r, score: r.score * 0.75, project_name: project.name })));
       } finally {
@@ -953,8 +955,8 @@ async function sessionSearchFanOut(
   // Re-sort by score descending, then by recency
   allResults.sort((a, b) => b.score - a.score);
 
-  // Trim to limit (CP-050: config-resolved; per-project remote searches above use the
-  // default — this merge limit governs the final result count).
+  // Trim to the config-resolved limit. Per-project remote searches above now also receive
+  // `config` (H-02 fix), so each remote honors the configured cap before this final merge.
   return allResults.slice(0, params.limit ?? config?.session_search_max_results ?? SESSION_SEARCH_MAX_RESULTS);
 }
 

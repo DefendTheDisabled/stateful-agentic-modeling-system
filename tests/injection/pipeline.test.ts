@@ -60,16 +60,50 @@ describe('CP-050: injection budgets from config (1e)', () => {
     expect(r.metadata.tokens_used + r.metadata.tokens_remaining).toBe(3000);
   });
 
-  test('tier1_budget_cap from config caps the Tier 1 allocation', async () => {
-    // tier1Budget = min(maxTokens * ratio, cap). With a tiny cap, Tier 1 tokens ≤ cap.
-    const r = await getContext(
-      db, { project_id: 'test-project', session_id: 'ses_test' },
-      undefined, undefined, undefined,
-      { ...CONFIG_DEFAULTS, injection_max_tokens: 25000, tier1_budget_ratio: 1.0, tier1_budget_cap: 300 },
-    );
-    // Tier 1 selection respects the 300-token cap (entries that don't fit are dropped/summarized).
-    // We assert the budget math reached the pipeline by checking the overall budget invariant.
-    expect(r.metadata.tokens_used + r.metadata.tokens_remaining).toBe(25000);
+  // M-01: real Tier-1 / index-budget behavior (not just the tokens invariant).
+  test('tier1_budget_cap from config caps the number of Tier 1 entries injected', async () => {
+    db.exec('DELETE FROM state_entries'); // clean slate — control Tier 1 precisely
+    // 6 ALWAYS_LOADED entries, ~200 tokens each (estimated_tokens explicit).
+    for (let i = 0; i < 6; i++) {
+      db.prepare(`
+        INSERT INTO state_entries
+          (entry_id, type, title, content, injection_priority, actor_type, actor_id,
+           confidence, epistemic_status, foundational, estimated_tokens, created_at, modified_at)
+        VALUES (?, 'project_state', ?, ?, 'ALWAYS_LOADED', 'agent', 'test', 0.9, 'asserted', 1, 200, datetime('now'), datetime('now'))
+      `).run(`al-${i}`, `Always ${i}`, 'x'.repeat(800));
+    }
+    const params = { project_id: 'test-project', session_id: 'ses_test' };
+    // ratio 1.0 → tier1Budget = min(maxTokens, cap) = cap.
+    const big = await getContext(db, params, undefined, undefined, undefined,
+      { ...CONFIG_DEFAULTS, injection_max_tokens: 25000, tier1_budget_ratio: 1.0, tier1_budget_cap: 6000 });
+    const tiny = await getContext(db, params, undefined, undefined, undefined,
+      { ...CONFIG_DEFAULTS, injection_max_tokens: 25000, tier1_budget_ratio: 1.0, tier1_budget_cap: 250 });
+
+    expect(big.tier_1_content.length).toBe(6);          // all fit under a 6000 cap
+    expect(tiny.tier_1_content.length).toBeLessThan(big.tier_1_content.length); // ~1 fits under 250
+    expect(tiny.tier_1_content.length).toBeLessThanOrEqual(2);
+  });
+
+  test('index_token_budget from config caps the available-state index size', async () => {
+    db.exec('DELETE FROM state_entries'); // clean slate
+    // 15 SEARCH_AVAILABLE entries, ~400 tokens each → most spill past a small Tier 2 budget.
+    for (let i = 0; i < 15; i++) {
+      db.prepare(`
+        INSERT INTO state_entries
+          (entry_id, type, title, content, injection_priority, actor_type, actor_id,
+           confidence, epistemic_status, foundational, estimated_tokens, created_at, modified_at)
+        VALUES (?, 'observation', ?, ?, 'SEARCH_AVAILABLE', 'agent', 'test', 0.8, 'asserted', 0, 400, datetime('now'), datetime('now'))
+      `).run(`sa-${i}`, `Avail ${i}`, 'y'.repeat(1600));
+    }
+    // Small injection budget so Tier 2 fills fast and the rest spill to the available index.
+    const params = { project_id: 'test-project', session_id: 'ses_test' };
+    const big = await getContext(db, params, undefined, undefined, undefined,
+      { ...CONFIG_DEFAULTS, injection_max_tokens: 1200, index_token_budget: 5000 });
+    const tiny = await getContext(db, params, undefined, undefined, undefined,
+      { ...CONFIG_DEFAULTS, injection_max_tokens: 1200, index_token_budget: 90 });
+
+    // Only index_token_budget differs → a larger budget lists strictly more unselected entries.
+    expect(big.available_state_index.length).toBeGreaterThan(tiny.available_state_index.length);
   });
 });
 

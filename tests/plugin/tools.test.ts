@@ -71,6 +71,7 @@ describe('createOpenCodeTools', () => {
       federationDb: state!.federationDb,
       projectPath: state!.projectPath,
       sessionDb: state!.sessionDb,
+      resolvedConfig: state!.resolvedConfig, // CP-050 F1: resolvedConfig required
     };
   }
 
@@ -371,6 +372,7 @@ describe('Tool Execute Integration Tests', () => {
       federationDb: null,
       projectPath: PROJECT_PATHS.MAIN,  // Must match seedOpenCodeData project worktree
       sessionDb,
+      resolvedConfig: CONFIG_DEFAULTS, // CP-050 F1: resolvedConfig required
     };
     tools = createOpenCodeTools(deps);
   });
@@ -1030,6 +1032,7 @@ describe('Tool Execute Integration Tests', () => {
         readDb: samsDb,
         embeddingProvider: new MockEmbeddingProvider(),
         sessionManager: new SessionManager(),
+        resolvedConfig: CONFIG_DEFAULTS, // CP-050 F1: resolvedConfig required
         federationDb: null,
         projectPath: PROJECT_PATHS.MAIN,
         sessionDb: null,

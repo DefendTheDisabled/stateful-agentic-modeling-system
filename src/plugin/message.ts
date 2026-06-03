@@ -111,13 +111,14 @@ export interface MessageHandlerDeps {
   /** Project root directory (for backup path resolution) */
   projectRoot?: string;
   /**
-   * CP-050: Resolved in-memory config — the runtime authority for newly-threaded
-   * Class B/C reads (injection budgets, decay, activation notification budget). Optional
-   * with fallback (snapshot → legacy project_meta → constants) to minimize test churn; the
-   * live plugin always supplies it (index.ts). The pre-extracted activationMode/hookEnabled
-   * above remain the live read sites for their existing uses (Opus F10).
+   * CP-050 (REQUIRED — audit F1): Resolved in-memory config — the runtime authority for
+   * newly-threaded Class B/C reads (injection budgets, decay, activation notification
+   * budget). Required (not optional) for a compile-time guarantee that the live decision
+   * path never silently falls through to snapshot/legacy/constants. The pre-extracted
+   * activationMode/hookEnabled above remain the live read sites for their existing uses
+   * (Opus F10).
    */
-  resolvedConfig?: SamsConfig;
+  resolvedConfig: SamsConfig;
 }
 
 // ─── MessageHandler ─────────────────────────────────────────

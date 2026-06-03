@@ -509,8 +509,29 @@ const CLEANUP_EXTRA_PROJECT_META_KEYS: readonly string[] = [
  * programmatically from the resolved config (NOT a manual list) so a new SamsConfig field
  * cannot be silently omitted. Non-scalar values (arrays/records) are JSON-encoded;
  * `undefined` fields (e.g. an unset federation_root) and functions are skipped.
+ *
+ * Serialization note (CP-050 audit F13/Kimi): `null` scalars serialize to the string
+ * `"null"`. Today's only remote reader (getDecayConfig) reads numeric decay fields —
+ * `Number("null")` is NaN, so it correctly falls through. A FUTURE remote reader of a
+ * nullable string field (e.g. `backup_path`) would receive the string `"null"`, not the
+ * value `null`, and must handle that.
+ *
+ * The transaction wrapper is LOAD-BEARING for concurrent-remote-read safety (INFO-1): a
+ * cross-project rater opening this DB while it is being rewritten sees the last committed
+ * (complete) snapshot under WAL, never an empty/torn table. Do NOT unwrap.
  */
 export function writeEffectiveConfigSnapshot(db: Database, config: SamsConfig): void {
+  // M-1 (CP-050 audit): make the writer self-sufficient. A failed migration v8 is non-fatal
+  // (index.ts logs and continues), but the DELETE below would then throw "no such table"
+  // and kill plugin init. CREATE IF NOT EXISTS decouples the writer from migration
+  // ordering/success. Same DDL as core/schema.ts CORE_DDL.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS effective_config_snapshot (
+        key            TEXT PRIMARY KEY,
+        value          TEXT NOT NULL,
+        regenerated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    ) STRICT;
+  `);
   const insert = db.prepare(
     `INSERT INTO effective_config_snapshot (key, value, regenerated_at) VALUES (?, ?, datetime('now'))`,
   );
@@ -520,7 +541,7 @@ export function writeEffectiveConfigSnapshot(db: Database, config: SamsConfig): 
       if (value === undefined || typeof value === 'function') continue; // non-serializable
       const serialized = value !== null && typeof value === 'object'
         ? JSON.stringify(value) // arrays + records
-        : String(value);        // scalars (string/number/boolean) and null → "null"
+        : String(value);        // scalars (string/number/boolean); null → "null" (see note above)
       insert.run(key, serialized);
     }
   });

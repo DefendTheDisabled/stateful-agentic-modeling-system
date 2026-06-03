@@ -15,6 +15,7 @@ import { openFederation, registerProject } from '../../src/core/federation.js';
 import { hybridSearch } from '../../src/read/search.js';
 import { getState, executeSamsSQL } from '../../src/read/tools.js';
 import { rateRetrieval } from '../../src/read/feedback.js';
+import { writeEffectiveConfigSnapshot, CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { logMode3Retrievals } from '../../src/plugin/tools.js';
 import { computeContentHash } from '../../src/injection/anti-feedback.js';
 import { SqlSecurityError } from '../../src/errors.js';
@@ -461,6 +462,86 @@ describe('CP-029.06: sams_rate_retrieval cross-project', () => {
     }, mockSession, fedDb);
 
     expect(result.rating_zone).toBe('high_utility');
+  });
+});
+
+// ─── CP-050 (F9 / audit H-03): remote rating uses the REMOTE DB's decay, not local config ──
+//
+// The single legitimate DB-sourced config path. A local rateRetrieval on a remote entry must
+// decay TWU/TWEM using the REMOTE project's effective_config_snapshot (or legacy project_meta),
+// NOT the local caller's resolvedConfig — and must write retrieval_feedback in the REMOTE DB.
+
+describe('CP-050: remote rating decays with remote DB config (not local)', () => {
+  // session_index 25; entry last_twu_session_index 15 → deltaS = 10.
+  const mockSession: SessionContext = {
+    session_id: 'test-session', project_path: '/test',
+    session_index: 25, session_injected: true,
+    entries_created: 0, entries_modified: 0, entries_accessed: 0,
+    queries_executed: 0, entries_loaded: 0, context_peak_pct: null,
+    last_activity_at: '2026-06-02T12:00:00', recent_term_windows: new Map(),
+    recentTurns: [], lastMessageFingerprint: null,
+    last_critical_check_at: null, message_count: 0,
+  };
+
+  // Seed a remote entry with prior TWU and a session index 10 sessions back.
+  function seedRemoteEntryWithTwu(entryId: string): void {
+    seedEntry(remoteDb, entryId, { content: 'Remote entry with prior utility' });
+    remoteDb.prepare(
+      'UPDATE state_entries SET twu = 10.0, twem = 10.0, last_twu_session_index = 15 WHERE entry_id = ?',
+    ).run(entryId);
+  }
+
+  test('uses REMOTE effective_config_snapshot decay (0.19), not local config (0.04)', () => {
+    const entryId = `${REMOTE_PROJECT_ID}:50`;
+    seedRemoteEntryWithTwu(entryId);
+    // Remote snapshot diverges sharply from local config.
+    writeEffectiveConfigSnapshot(remoteDb, { ...CONFIG_DEFAULTS, utility_decay_rate: 0.19, stability_decay_rate: 0.18 });
+
+    const result = rateRetrieval(
+      localDb,
+      { entry_id: 'remote-project:50', useful_score: 0.8, retrieval_mode: 'search' }, // name-prefixed
+      mockSession,
+      fedDb,
+      { ...CONFIG_DEFAULTS, utility_decay_rate: 0.04, stability_decay_rate: 0.02 }, // LOCAL config (divergent)
+    );
+
+    // decayedTwu = 10 * exp(-0.19 * 10) ≈ 1.496 → twu_after ≈ 1.496 + 0.8 = 2.296 (REMOTE decay).
+    // If local 0.04 were wrongly used: 10 * exp(-0.4) + 0.8 ≈ 7.50. Assert remote math.
+    expect(result.twu_after).toBeCloseTo(2.296, 1);
+    expect(result.twu_after).toBeLessThan(4); // rules out the local-decay value (~7.5)
+
+    // retrieval_feedback lands in the REMOTE DB, not local.
+    const remoteFb = remoteDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM retrieval_feedback').get();
+    expect(remoteFb!.c).toBe(1);
+    const localFb = localDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM retrieval_feedback').get();
+    expect(localFb!.c).toBe(0);
+
+    // And the TWU update persisted in the REMOTE entry.
+    const remoteTwu = remoteDb.query<{ twu: number }, [string]>(
+      'SELECT twu FROM state_entries WHERE entry_id = ?',
+    ).get(entryId)!.twu;
+    expect(remoteTwu).toBeCloseTo(2.296, 1);
+  });
+
+  test('falls back to REMOTE legacy project_meta decay (0.15) when snapshot absent', () => {
+    const entryId = `${REMOTE_PROJECT_ID}:51`;
+    seedRemoteEntryWithTwu(entryId);
+    // No snapshot rows; legacy project_meta supplies the remote decay (pre-CP-050 remote DB).
+    remoteDb.prepare(
+      "INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('utility_decay_rate', '0.15', datetime('now'))",
+    ).run();
+
+    const result = rateRetrieval(
+      localDb,
+      { entry_id: entryId, useful_score: 0.8, retrieval_mode: 'search' },
+      mockSession,
+      fedDb,
+      { ...CONFIG_DEFAULTS, utility_decay_rate: 0.04 },
+    );
+
+    // decayedTwu = 10 * exp(-0.15 * 10) ≈ 2.231 → twu_after ≈ 3.031 (REMOTE legacy decay).
+    expect(result.twu_after).toBeCloseTo(3.031, 1);
+    expect(result.twu_after).toBeLessThan(4); // not the local-decay value (~7.5)
   });
 });
 

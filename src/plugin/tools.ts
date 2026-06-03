@@ -83,11 +83,13 @@ export interface ToolRegistrationDeps {
   /** Whether sqlite-vec extension is available (gates vec0 search) */
   vecAvailable?: boolean;
   /**
-   * CP-050: Resolved in-memory config — runtime authority for search/file/session result
-   * limits and decay. Optional with fallback (snapshot → legacy project_meta → constants);
-   * the live plugin always supplies it (index.ts createOpenCodeTools call).
+   * CP-050 (REQUIRED — audit F1): Resolved in-memory config — runtime authority for
+   * search/file/session result limits and decay. Required (not optional) for a compile-time
+   * guarantee that the live decision path never silently falls through to
+   * snapshot/legacy/constants. The live plugin supplies it at the createOpenCodeTools call
+   * (index.ts, via state.resolvedConfig).
    */
-  resolvedConfig?: SamsConfig;
+  resolvedConfig: SamsConfig;
 }
 
 // CP-022.15: ToolContext and ToolDefinition imported from @opencode-ai/plugin

@@ -717,3 +717,51 @@ describe('performance', () => {
     expect(elapsed).toBeLessThan(500);
   });
 });
+
+// ─── CP-050: activation_notification_budget behavior (F6 / audit H-04) ──────
+
+describe('activation_notification_budget governs notification fill', () => {
+  function seedSharedTriggerCandidates(): void {
+    seedFtsBackground(db); // meaningful BM25 IDF
+    for (let i = 0; i < 6; i++) {
+      insertActivationEntry(db, {
+        entry_id: `notif-${i}`,
+        title: `Deposition preparation playbook section ${i} — scheduling, exhibits, and witness logistics`,
+        content: `Detailed deposition preparation guidance number ${i}: scheduling, exhibit handling, witness prep, and logistics for the matter.`,
+        triggers: '["deposition preparation"]',
+        confidence: 0.95,
+        epistemic_status: 'verified',
+      });
+    }
+  }
+
+  const ofTotal = (text: string | null | undefined): number => Number(String(text ?? '').match(/of_total="(\d+)"/)?.[1] ?? -1);
+
+  test('a smaller notificationBudget includes fewer entries while of_total stays constant', async () => {
+    seedSharedTriggerCandidates();
+    const msg = 'We must begin deposition preparation for the upcoming hearings right away';
+
+    // Large budget (separate session IDs avoid the awareness gate across the two calls).
+    const large = await checkActivation(
+      db, msg, 'user', makeSessionContext({ session_id: 'ses-budget-large' }),
+      undefined, undefined, null, 'trigger', false, 8000,
+    );
+    // Small budget.
+    const small = await checkActivation(
+      db, msg, 'user', makeSessionContext({ session_id: 'ses-budget-small' }),
+      undefined, undefined, null, 'trigger', false, 90,
+    );
+
+    expect(large).not.toBeNull();
+    expect(small).not.toBeNull();
+    expect(large!.activated).toBe(true);
+    expect(small!.activated).toBe(true);
+
+    // Budget caps inclusion: the small budget includes strictly fewer entries.
+    expect(small!.entries.length).toBeLessThan(large!.entries.length);
+
+    // of_total (total qualifying) is independent of the budget — same for both.
+    expect(ofTotal(large!.notification_text)).toBeGreaterThan(0);
+    expect(ofTotal(small!.notification_text)).toBe(ofTotal(large!.notification_text));
+  });
+});

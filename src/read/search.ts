@@ -747,7 +747,8 @@ function importanceScoreSearch(
       $current_session_index: currentSessionIndex,
       $current_phase: currentPhase,
       $imp_limit: limit,
-      // CP-042: Utility decay bind parameters for search CTE (from project_meta config)
+      // CP-050: Utility decay bind parameters for the search CTE — sourced from the threaded
+      // in-memory resolvedConfig on the local path (snapshot/legacy only when config absent).
       $utility_decay_rate: decayConfig.utility_decay_rate,
       $stability_decay_rate: decayConfig.stability_decay_rate,
       $utility_prior_strength: decayConfig.utility_prior_strength,

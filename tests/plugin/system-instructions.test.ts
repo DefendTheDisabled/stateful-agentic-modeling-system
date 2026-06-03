@@ -629,33 +629,37 @@ describe('SystemInstructionHandler', () => {
     cleanupDb(db);
   });
 
-  describe('constructor reads both configs', () => {
-    test('reads unconfigured when state_update_agents not in DB', () => {
-      const handler = new SystemInstructionHandler(db);
+  // CP-050 (F1): governance config comes from the required in-memory config, NOT project_meta.
+  // mk() builds the handler from CONFIG_DEFAULTS + overrides. ('all' is intentionally not
+  // expressible via the array config + JSON.stringify bridge — the bare-'*'→all path was the
+  // sacrificed DD-L7 manual-project_meta-edit path; parser-level '*'→all is tested above.)
+  const mk = (over: Partial<SamsConfig> = {}): SystemInstructionHandler =>
+    new SystemInstructionHandler(db, { ...CONFIG_DEFAULTS, ...over });
+
+  describe('constructor reads governance from config', () => {
+    test('reads unconfigured for the default ["state-manager"] config', () => {
+      const handler = mk(); // default state_update_agents: ['state-manager']
       expect(handler.getConfig().kind).toBe('unconfigured');
     });
 
-    test('reads default excluded agents when sams_excluded_agents not in DB', () => {
-      const handler = new SystemInstructionHandler(db);
+    test('reads default excluded agents when sams_excluded_agents is default ([])', () => {
+      const handler = mk();
       expect(handler.getExcludedAgents().has('associate-fresh')).toBe(true);
       expect(handler.getExcludedAgents().has('fresh')).toBe(true);
     });
 
-    test('reads "*" config from DB', () => {
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '*')`,
-      ).run();
-
-      const handler = new SystemInstructionHandler(db);
-      expect(handler.getConfig().kind).toBe('all');
+    test('reads "primary" keyword config', () => {
+      const handler = mk({ state_update_agents: ['primary'] });
+      expect(handler.getConfig().kind).toBe('primary');
     });
 
-    test('reads JSON array config from DB', () => {
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '["Principal-Opus", "Associate-Gemini"]')`,
-      ).run();
+    test('reads "subagents" keyword config', () => {
+      const handler = mk({ state_update_agents: ['subagents'] });
+      expect(handler.getConfig().kind).toBe('subagents');
+    });
 
-      const handler = new SystemInstructionHandler(db);
+    test('reads named-array config', () => {
+      const handler = mk({ state_update_agents: ['Principal-Opus', 'Associate-Gemini'] });
       const config = handler.getConfig();
       expect(config.kind).toBe('named');
       if (config.kind === 'named') {
@@ -664,24 +668,13 @@ describe('SystemInstructionHandler', () => {
       }
     });
 
-    test('reads custom excluded agents from DB', () => {
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('sams_excluded_agents', '["Custom-Excluded"]')`,
-      ).run();
-
-      const handler = new SystemInstructionHandler(db);
+    test('reads custom excluded agents from config', () => {
+      const handler = mk({ sams_excluded_agents: ['Custom-Excluded'] });
       expect(handler.getExcludedAgents().has('custom-excluded')).toBe(true);
     });
 
-    test('reads both configs independently on construction', () => {
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', 'primary')`,
-      ).run();
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('sams_excluded_agents', '["Blocked-Agent"]')`,
-      ).run();
-
-      const handler = new SystemInstructionHandler(db);
+    test('reads both governance keys independently on construction', () => {
+      const handler = mk({ state_update_agents: ['primary'], sams_excluded_agents: ['Blocked-Agent'] });
       expect(handler.getConfig().kind).toBe('primary');
       expect(handler.getExcludedAgents().has('blocked-agent')).toBe(true);
     });
@@ -689,49 +682,42 @@ describe('SystemInstructionHandler', () => {
 
   describe('isExcluded()', () => {
     test('default: associate-fresh is excluded', () => {
-      const handler = new SystemInstructionHandler(db);
+      const handler = mk();
       expect(handler.isExcluded('Associate-Fresh')).toBe(true);
     });
 
     test('default: exclusion check is case-insensitive', () => {
-      const handler = new SystemInstructionHandler(db);
+      const handler = mk();
       expect(handler.isExcluded('ASSOCIATE-FRESH')).toBe(true);
     });
 
     test('default: "fresh" shorthand is excluded', () => {
-      const handler = new SystemInstructionHandler(db);
+      const handler = mk();
       expect(handler.isExcluded('fresh')).toBe(true);
     });
 
     test('default: non-excluded agent returns false', () => {
-      const handler = new SystemInstructionHandler(db);
+      const handler = mk();
       expect(handler.isExcluded('Principal-Opus')).toBe(false);
     });
 
     test('custom excluded set: custom agent is excluded', () => {
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('sams_excluded_agents', '["My-Bot"]')`,
-      ).run();
-
-      const handler = new SystemInstructionHandler(db);
+      const handler = mk({ sams_excluded_agents: ['My-Bot'] });
       expect(handler.isExcluded('My-Bot')).toBe(true);
       // associate-fresh not in custom list — not excluded
       expect(handler.isExcluded('Associate-Fresh')).toBe(false);
     });
 
     test('state-manager is not in default excluded set', () => {
-      const handler = new SystemInstructionHandler(db);
+      const handler = mk();
       expect(handler.isExcluded('state-manager')).toBe(false);
     });
   });
 
   describe('getInstructions method', () => {
     test('state-update agent gets base + state-update instructions', () => {
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '*')`,
-      ).run();
-
-      const handler = new SystemInstructionHandler(db);
+      // Named config including Principal-Opus → it is a state-update agent.
+      const handler = mk({ state_update_agents: ['Principal-Opus'] });
       const result = handler.getInstructions('Principal-Opus');
 
       expect(result).not.toBeNull();
@@ -740,11 +726,7 @@ describe('SystemInstructionHandler', () => {
     });
 
     test('non-state-update agent gets base instructions only', () => {
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', 'primary')`,
-      ).run();
-
-      const handler = new SystemInstructionHandler(db);
+      const handler = mk({ state_update_agents: ['primary'] });
       const result = handler.getInstructions('Associate-Gemini');
 
       expect(result).not.toBeNull();
@@ -754,22 +736,15 @@ describe('SystemInstructionHandler', () => {
     });
 
     test('excluded agent: returns null', () => {
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '*')`,
-      ).run();
-
-      const handler = new SystemInstructionHandler(db);
+      const handler = mk({ state_update_agents: ['Principal-Opus'] });
       const result = handler.getInstructions('Associate-Fresh');
 
       expect(result).toBeNull();
     });
 
     test('state-manager gets injection (not skipped)', () => {
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '*')`,
-      ).run();
-
-      const handler = new SystemInstructionHandler(db);
+      // state-manager is ALWAYS a state-update agent regardless of config.
+      const handler = mk({ state_update_agents: ['Principal-Opus'] });
       const result = handler.getInstructions('state-manager');
 
       expect(result).not.toBeNull();
@@ -778,8 +753,8 @@ describe('SystemInstructionHandler', () => {
     });
 
     test('unconfigured: returns instructions with setup prompt', () => {
-      // No state_update_agents in DB
-      const handler = new SystemInstructionHandler(db);
+      // Default ['state-manager'] → unconfigured (setup gate fires for non-state-manager).
+      const handler = mk();
       const result = handler.getInstructions('Principal-Opus');
 
       expect(result).not.toBeNull();
@@ -788,11 +763,7 @@ describe('SystemInstructionHandler', () => {
     });
 
     test('returned instructions do not contain caller system content', () => {
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '*')`,
-      ).run();
-
-      const handler = new SystemInstructionHandler(db);
+      const handler = mk({ state_update_agents: ['Principal-Opus'] });
       const result = handler.getInstructions('Principal-Opus');
 
       // getInstructions returns ONLY the SAMS portion
@@ -801,11 +772,7 @@ describe('SystemInstructionHandler', () => {
     });
 
     test('sessionIsSubagent=true overrides name-based classification', () => {
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', 'primary')`,
-      ).run();
-
-      const handler = new SystemInstructionHandler(db);
+      const handler = mk({ state_update_agents: ['primary'] });
       // Name says Principal (primary), but session says subagent
       const result = handler.getInstructions('Principal-Opus', true);
 
@@ -816,11 +783,7 @@ describe('SystemInstructionHandler', () => {
     });
 
     test('sessionIsSubagent=false with "subagents" config: no state-update', () => {
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', 'subagents')`,
-      ).run();
-
-      const handler = new SystemInstructionHandler(db);
+      const handler = mk({ state_update_agents: ['subagents'] });
       // Session says primary (not subagent), so "subagents" config should NOT match
       const result = handler.getInstructions('Associate-Gemini', false);
 
@@ -831,11 +794,7 @@ describe('SystemInstructionHandler', () => {
     });
 
     test('sessionIsSubagent=undefined: falls back to name-based heuristic', () => {
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', 'primary')`,
-      ).run();
-
-      const handler = new SystemInstructionHandler(db);
+      const handler = mk({ state_update_agents: ['primary'] });
       // No session context — falls back to name heuristic
       const result = handler.getInstructions('Principal-Opus', undefined);
 
@@ -846,11 +805,7 @@ describe('SystemInstructionHandler', () => {
     // ─── CP-037: Session ID Injection ──────────────────────────
 
     test('session ID injected when provided', () => {
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '*')`,
-      ).run();
-
-      const handler = new SystemInstructionHandler(db);
+      const handler = mk({ state_update_agents: ['Principal-Opus'] });
       const result = handler.getInstructions('Principal-Opus', false, 'ses_test_abc123');
 
       expect(result).not.toBeNull();
@@ -858,11 +813,7 @@ describe('SystemInstructionHandler', () => {
     });
 
     test('session ID NOT injected when undefined', () => {
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '*')`,
-      ).run();
-
-      const handler = new SystemInstructionHandler(db);
+      const handler = mk({ state_update_agents: ['Principal-Opus'] });
       const result = handler.getInstructions('Principal-Opus', false, undefined);
 
       expect(result).not.toBeNull();
@@ -870,11 +821,7 @@ describe('SystemInstructionHandler', () => {
     });
 
     test('session ID NOT injected when empty string', () => {
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '*')`,
-      ).run();
-
-      const handler = new SystemInstructionHandler(db);
+      const handler = mk({ state_update_agents: ['Principal-Opus'] });
       const result = handler.getInstructions('Principal-Opus', false, '');
 
       expect(result).not.toBeNull();
@@ -882,22 +829,14 @@ describe('SystemInstructionHandler', () => {
     });
 
     test('excluded agent returns null even with session ID', () => {
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '*')`,
-      ).run();
-
-      const handler = new SystemInstructionHandler(db);
+      const handler = mk({ state_update_agents: ['Principal-Opus'] });
       const result = handler.getInstructions('Associate-Fresh', false, 'ses_test_abc123');
 
       expect(result).toBeNull();
     });
 
     test('state-manager receives session ID even with pending summaries', () => {
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '*')`,
-      ).run();
-
-      const handler = new SystemInstructionHandler(db);
+      const handler = mk({ state_update_agents: ['Principal-Opus'] });
       // state-manager gets session ID regardless of pending summary path
       const result = handler.getInstructions('state-manager', false, 'ses_test_sm001');
 
@@ -908,7 +847,7 @@ describe('SystemInstructionHandler', () => {
 
   describe('refreshConfig() (CP-050: governance config no longer re-read)', () => {
     test('does NOT re-read state_update_agents from project_meta (config authority)', () => {
-      const handler = new SystemInstructionHandler(db); // legacy path: reads project_meta at construction
+      const handler = mk(); // default ['state-manager'] → unconfigured
       expect(handler.getConfig().kind).toBe('unconfigured');
 
       db.query(
@@ -923,7 +862,7 @@ describe('SystemInstructionHandler', () => {
     });
 
     test('does NOT re-read sams_excluded_agents from project_meta', () => {
-      const handler = new SystemInstructionHandler(db);
+      const handler = mk();
       expect(handler.isExcluded('Associate-Fresh')).toBe(true);
 
       db.query(
@@ -940,7 +879,7 @@ describe('SystemInstructionHandler', () => {
       db.query(
         `INSERT OR REPLACE INTO project_meta (key, value) VALUES ('migration_status', 'not_started')`,
       ).run();
-      const handler = new SystemInstructionHandler(db);
+      const handler = mk();
       expect(handler.getMigrationStatus()).toBe('not_started');
 
       db.query(`UPDATE project_meta SET value = 'adopted' WHERE key = 'migration_status'`).run();
@@ -949,15 +888,11 @@ describe('SystemInstructionHandler', () => {
     });
 
     test('refreshConfig is idempotent when nothing changes', () => {
-      db.query(
-        `INSERT INTO project_meta (key, value) VALUES ('state_update_agents', '*')`,
-      ).run();
-
-      const handler = new SystemInstructionHandler(db);
-      expect(handler.getConfig().kind).toBe('all');
+      const handler = mk({ state_update_agents: ['primary'] });
+      expect(handler.getConfig().kind).toBe('primary');
 
       handler.refreshConfig();
-      expect(handler.getConfig().kind).toBe('all');
+      expect(handler.getConfig().kind).toBe('primary'); // governance unchanged (not re-read)
       expect(handler.getExcludedAgents().has('associate-fresh')).toBe(true);
     });
   });
