@@ -412,8 +412,12 @@ export class SessionManager {
           'SELECT parent_session_id FROM sessions WHERE id = ?',
         ).get(sessionId);
         return row?.parent_session_id != null;
-      } catch {
-        // sessions table may be unavailable — fall through to false
+      } catch (err) {
+        // sessions table unavailable — fall through to false. This is a DD-2-relevant flip to
+        // fail-OPEN (an unidentified subagent would be treated as primary), so it must be visible.
+        samsDebug.warn('session', 'isSubagentSession DB fallback failed (treating as non-subagent)', {
+          sessionId, error: err instanceof Error ? err.message : String(err),
+        });
       }
     }
     return false;

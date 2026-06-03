@@ -887,6 +887,15 @@ export function shutdownPlugin(state?: SAMSPluginState): void {
  * tool.execute.after labels it (Defect B). When the tree only has the placeholder, recover
  * the real identity from the most recent persisted user message (getLatestUserAgent), making
  * the gate independent of messages.transform ↔ system.transform hook ordering.
+ *
+ * @degradation
+ *   (a) state.sessionDb null (e.g. MCP-bridge path): getLatestUserAgent is skipped, so identity
+ *       falls back to the session tree only — an unlabeled subagent stays 'unknown'/'primary'
+ *       (unidentified) and is gated by the fail-closed branch below.
+ *   (b) state.sessionDb AND state.db both null: isSubagentSession cannot use its
+ *       sessions.parent_session_id DB fallback, so an unidentified session with no tree-node
+ *       parent is treated as PRIMARY (fail-OPEN — consistent with DD-2 "unidentified+primary →
+ *       inject"). Only the tree-node parentSessionId signal remains available.
  */
 export function resolveSystemInstructions(
   state: SAMSPluginState,
@@ -914,12 +923,25 @@ export function resolveSystemInstructions(
   // CP-051 DD-2: fail-closed for an UNIDENTIFIED subagent (tree + sessions.parent_session_id
   // DB fallback). An identified-but-excluded agent is withheld below by getInstructions()→null.
   if (!identified && state.sessionManager.isSubagentSession(sessionID ?? '', state.db ?? undefined)) {
-    samsDebug.warn('plugin', 'system.transform: unresolved subagent identity — failing closed (no instructions)', { sessionID });
+    // CP-051 FIX-L3: retain agent/subagent context — the §6a empirical proof inspects exactly
+    // "which agent got what" at each decision point.
+    samsDebug.warn('plugin', 'system.transform: unresolved subagent identity — failing closed (no instructions)', {
+      sessionID, agentName, sessionIsSubagent, identified,
+    });
     return null;
   }
 
   // CP-037: pass sessionID for session-ID injection into agent system instructions.
-  return state.systemInstructionHandler.getInstructions(agentName, sessionIsSubagent, sessionID);
+  const instructions = state.systemInstructionHandler.getInstructions(agentName, sessionIsSubagent, sessionID);
+  // CP-051 FIX-L3: observability at the push/exclude decision (debug-level, cheap).
+  if (instructions === null) {
+    samsDebug.debug('plugin', 'system.transform: instructions excluded for agent', { sessionID, agentName, sessionIsSubagent });
+  } else {
+    samsDebug.debug('plugin', 'system.transform: instructions resolved', {
+      sessionID, agentName, sessionIsSubagent, identified, bytes: instructions.length,
+    });
+  }
+  return instructions;
 }
 
 // ─── Hook Registration (shared between plugin formats) ──────

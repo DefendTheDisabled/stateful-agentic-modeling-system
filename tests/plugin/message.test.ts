@@ -754,6 +754,21 @@ describe('MessageHandler — CP-051 exclusion gate + identity (Change 1/2)', () 
     expect(result.messages[0].info.agent).toBe('sams');
     expect(primaryAgentOf('ses_opus_sub')).toBe('associate-opus');
   });
+
+  test('FIX-M1: an excluded session has last_activity_at advanced on each transform (not orphan-frozen)', async () => {
+    // Pre-create the session and back-date its in-memory activity to a clearly-stale value.
+    const { context } = sessionManager.getOrCreateSession(db, 'ses_excl_activity', '/test/project');
+    context.last_activity_at = '2020-01-01T00:00:00';
+
+    await handler.handleTransform({}, makeOutputMsgs([userMsg('x', 'ses_excl_activity', 'associate-fresh')]));
+
+    // updateLastActivity now runs BEFORE the exclusion gate → activity advanced despite the early return,
+    // so closeOrphanSessions cannot prematurely close this still-active excluded session.
+    expect(context.last_activity_at).not.toBe('2020-01-01T00:00:00');
+    // The hoist did NOT reintroduce injection/activation — the session stays excluded.
+    expect(injectionCount('ses_excl_activity', ['initial', 'activation'])).toBe(0);
+    expect(context.session_injected).toBe(false);
+  });
 });
 
 describe('MessageHandler — CP-051 cold-start sentinel (Change 5 / C5.1)', () => {
@@ -842,6 +857,35 @@ describe('MessageHandler — CP-051 cold-start sentinel (Change 5 / C5.1)', () =
     expect(result).toBeTruthy();
     expect(ctx.session_injected).toBe(true);
     expect(ctx.cachedInjectionMarkdown).toBe(''); // still the sentinel — not reset to null
+  });
+
+  test("real empty-result first call caches the '' sentinel; turn 2 adds no 'initial' rows (else-branch :391, non-throwing)", async () => {
+    // Non-foundational entries → scored candidates exist (cold_start = false), but a 1-token
+    // budget selects NONE → formatInjectionPayload returns null → handleFirstCall's else-branch
+    // caches '' (the :391 sentinel the manual-state test above bypasses by seeding '' directly).
+    seedEntries(db, GOLDEN_ENTRIES.filter(e => e.foundational === 0).slice(0, 3));
+    const handler = new MessageHandler({
+      db,
+      embeddingProvider: new MockEmbeddingProvider(),
+      sessionManager,
+      projectPath: '/test/project',
+      resolvedConfig: { ...CONFIG_DEFAULTS, injection_max_tokens: 1 }, // too small for any entry to fit
+    });
+
+    // Turn 1 — a REAL pipeline run that produces an empty (non-cold-start) injection.
+    const out1 = makeOutputMsgs([userMsg('turn 1', 'ses_empty_real')]);
+    await handler.handleTransform({}, out1);
+
+    const ctx = sessionManager.getSession('ses_empty_real')!;
+    expect(ctx.session_injected).toBe(true);
+    expect(ctx.cachedInjectionMarkdown).toBe('');                              // else-branch sentinel set
+    expect(out1.messages.find(m => m.info.agent === 'sams')).toBeUndefined();  // nothing injected
+    const afterTurn1 = initialCount('ses_empty_real');
+
+    // Turn 2 — strict-null routing → handleNormalTurn → no second pipeline run, no new 'initial' rows.
+    await handler.handleTransform({}, makeOutputMsgs([userMsg('turn 2', 'ses_empty_real')]));
+    expect(initialCount('ses_empty_real')).toBe(afterTurn1);
+    expect(ctx.cachedInjectionMarkdown).toBe('');
   });
 });
 

@@ -622,4 +622,49 @@ describe('CP-051 — production-order injection gating', () => {
 
     cleanupDb(rig.samsDb); sessionDb.close();
   });
+
+  test('M2: identified primary real-name (resolved via C3.2 fallback) drives layer selection vs the "primary" placeholder', () => {
+    // The C3.2 fallback resolves a primary's REAL name (e.g. 'principal-opus') from its user
+    // message instead of the literal 'primary' placeholder. That matters because the layer
+    // heuristic (isPrimaryAgent → includes('principal')) matches the real name but NOT the
+    // 'primary' placeholder — so the placeholder never received the state-update layer. This
+    // pins the (more-correct) behavior delta as intentional rather than incidental.
+    const primary = 'ses_it_primary_layer';
+    const sessionDb = makeSessionDb([{ id: primary, agent: 'principal-opus' }]); // real primary name, no parent
+
+    const build = (stateUpdateAgents: string[]) => {
+      const { db: samsDb } = createTestDb();
+      seedProjectMeta(samsDb, 'it-project');
+      const sm = new SessionManager();
+      sm.getOrCreateSession(samsDb, primary, PROJECT_PATH); // primary: no tree node, parent_session_id NULL
+      const sih = new SystemInstructionHandler(samsDb, { ...CONFIG_DEFAULTS, state_update_agents: stateUpdateAgents });
+      const state = {
+        resolvedConfig: CONFIG_DEFAULTS, systemInstructionHandler: sih,
+        sessionManager: sm, sessionDb, db: samsDb, projectPath: PROJECT_PATH,
+      } as unknown as SAMSPluginState;
+      return { state, samsDb, sih };
+    };
+
+    // 'primary' config: real name resolved via fallback → isPrimaryAgent → state-update LAYER present.
+    const a = build(['primary']);
+    const realNameInstr = resolveSystemInstructions(a.state, primary);
+    expect(realNameInstr).not.toBeNull();
+    expect(realNameInstr!).toContain('Five Principles'); // state-update layer marker
+
+    // Same config, the literal 'primary' placeholder → no name-heuristic match → base only.
+    const placeholderInstr = a.sih.getInstructions('primary', undefined, primary);
+    expect(placeholderInstr).not.toBeNull();
+    expect(placeholderInstr!).not.toContain('Five Principles');
+    expect(realNameInstr!.length).toBeGreaterThan(placeholderInstr!.length); // the delta
+    cleanupDb(a.samsDb);
+
+    // 'named' config listing the real name: also gets the state-update layer.
+    const b = build(['principal-opus']);
+    const namedInstr = resolveSystemInstructions(b.state, primary);
+    expect(namedInstr).not.toBeNull();
+    expect(namedInstr!).toContain('Five Principles');
+    cleanupDb(b.samsDb);
+
+    sessionDb.close();
+  });
 });

@@ -197,6 +197,15 @@ export class MessageHandler {
       this.deps.projectPath,
     );
 
+    // Update last_activity_at (with periodic DB flush).
+    // CP-051 FIX-M1: this MUST run BEFORE the exclusion / fail-closed gate. The excluded and
+    // unidentified-subagent branches early-return below, but their transforms are still firing —
+    // freezing last_activity_at would let a co-running closeOrphanSessions (4h inactivity
+    // threshold) prematurely close the still-active session and mislabel its duration
+    // (ended_at = started_at + 1h, since excluded sessions have zero injection_log evidence).
+    // Advancing activity is correct (the session IS active) and reintroduces NO injection/activation.
+    this.deps.sessionManager.updateLastActivity(sessionId, this.deps.db);
+
     // ─── CP-051: Identity resolution + exclusion / fail-closed gate ──────────
     // Defect A fix: the inject/activate path previously had NO exclusion gate, so excluded
     // agents (e.g. Associate-Fresh) received full Mode 1 + Mode 2. Resolve the real agent
@@ -225,9 +234,6 @@ export class MessageHandler {
       // unidentified + no subagent evidence → treat as primary (inject) + warn.
       samsDebug.warn('message', 'UNRESOLVED identity, no subagent evidence — treating as primary (injecting).', { sessionId });
     }
-
-    // Update last_activity_at (with periodic DB flush)
-    this.deps.sessionManager.updateLastActivity(sessionId, this.deps.db);
 
     // Increment message count (turn number)
     context.message_count = (context.message_count ?? 0) + 1;
