@@ -115,6 +115,21 @@ function seedFtsBackground(db: Database): void {
   }
 }
 
+/**
+ * CP-047: DEFAULT_ACTIVATION_MODE is now 'disabled' (Mode 2 hibernated — deactivated, not
+ * removed). The tests below verify activation MECHANICS, which CP-047 preserves, so they
+ * enable an active mode explicitly. 'trigger' reproduces the prior effective behavior: these
+ * tests pass no embedding provider, so the old 'hybrid' default already degraded to 'trigger'
+ * (resolveActivationMode → 'trigger' when embeddings/vec are unavailable). Forcing the mode
+ * here decouples the mechanic tests from the (now disabled) default.
+ */
+function checkActivationEnabled(
+  ...args: Parameters<typeof checkActivation>
+): ReturnType<typeof checkActivation> {
+  const mode = args[7] ?? 'trigger';
+  return checkActivation(args[0], args[1], args[2], args[3], args[4], args[5], args[6], mode, args[8], args[9]);
+}
+
 // ─── Test Suite ─────────────────────────────────────────────
 
 let db: Database;
@@ -176,7 +191,7 @@ describe('critical entry monitor', () => {
       last_activity_at: '2026-03-12T09:00:00',
     });
 
-    const result = await checkActivation(
+    const result = await checkActivationEnabled(
       db, 'What is our current status?', 'user', ctx,
     );
 
@@ -192,7 +207,7 @@ describe('critical entry monitor', () => {
       last_activity_at: '2026-03-12T15:00:00', // After all entries
     });
 
-    const result = await checkActivation(
+    const result = await checkActivationEnabled(
       db, 'Let us begin our work today', 'user', ctx,
     );
 
@@ -205,7 +220,7 @@ describe('critical entry monitor', () => {
     });
 
     const before = ctx.last_critical_check_at;
-    await checkActivation(db, 'Check for any updates please', 'user', ctx);
+    await checkActivationEnabled(db, 'Check for any updates please', 'user', ctx);
 
     expect(ctx.last_critical_check_at).not.toBe(before);
   });
@@ -229,7 +244,7 @@ describe('standard activation', () => {
     });
 
     const ctx = makeSessionContext();
-    const result = await checkActivation(
+    const result = await checkActivationEnabled(
       db,
       'We need to start deposition preparation for the upcoming hearings',
       'user',
@@ -251,7 +266,7 @@ describe('standard activation', () => {
     });
 
     const ctx = makeSessionContext();
-    const result = await checkActivation(
+    const result = await checkActivationEnabled(
       db,
       'The weather is nice today and we should go outside',
       'user',
@@ -276,7 +291,7 @@ describe('standard activation', () => {
 
     // First activation fires
     const ctx = makeSessionContext();
-    const result1 = await checkActivation(
+    const result1 = await checkActivationEnabled(
       db,
       'Let us review our deposition strategy for the case',
       'user',
@@ -286,7 +301,7 @@ describe('standard activation', () => {
     // If activation fired, entry should be logged
     if (result1 && result1.activated) {
       // Second check with same trigger should not fire (awareness gate)
-      const result2 = await checkActivation(
+      const result2 = await checkActivationEnabled(
         db,
         'Tell me more about the deposition strategy details',
         'user',
@@ -322,7 +337,7 @@ describe('standard activation', () => {
     ];
     const currentMessage = 'Let us finalize the deposition preparation plan'; // Message 5: "deposition"
 
-    const result = await checkActivation(
+    const result = await checkActivationEnabled(
       db,
       currentMessage,
       'user',
@@ -351,7 +366,7 @@ describe('standard activation', () => {
     });
 
     const ctx = makeSessionContext();
-    const result = await checkActivation(
+    const result = await checkActivationEnabled(
       db,
       'What tasks should we assign to associate-opus for the next review cycle?',
       'user',
@@ -519,7 +534,7 @@ describe('token budget', () => {
     }
 
     const ctx = makeSessionContext();
-    const result = await checkActivation(
+    const result = await checkActivationEnabled(
       db,
       'We need to begin deposition preparation for all witnesses immediately',
       'user',
@@ -626,7 +641,7 @@ describe('injection logging', () => {
     });
 
     const ctx = makeSessionContext();
-    const result = await checkActivation(
+    const result = await checkActivationEnabled(
       db,
       'We need to focus on deposition preparation for the upcoming hearings',
       'user',
@@ -660,7 +675,7 @@ describe('injection logging', () => {
       last_activity_at: '2026-03-12T09:00:00',
     });
 
-    const result = await checkActivation(
+    const result = await checkActivationEnabled(
       db,
       'What are we working on today for the case?',
       'user',
@@ -703,7 +718,7 @@ describe('performance', () => {
     const ctx = makeSessionContext();
     const start = performance.now();
 
-    await checkActivation(
+    await checkActivationEnabled(
       db,
       'We need to start deposition preparation for the performance review',
       'user',
@@ -763,5 +778,90 @@ describe('activation_notification_budget governs notification fill', () => {
     // of_total (total qualifying) is independent of the budget — same for both.
     expect(ofTotal(large!.notification_text)).toBeGreaterThan(0);
     expect(ofTotal(small!.notification_text)).toBe(ofTotal(large!.notification_text));
+  });
+});
+
+// ─── CP-047: Mode 2 Hibernation — 'disabled' short-circuit (Test Spec 1) ────
+
+describe("CP-047: activation_mode 'disabled' short-circuits the engine", () => {
+  test("disabled → checkActivation returns null with 0 activation injection_log rows", async () => {
+    // Seed entries that WOULD fire under an active mode (trigger match + FTS background),
+    // so a null result proves the 'disabled' short-circuit (engine.ts §6.11 line-81 guard),
+    // not an absence of candidates. checkActivation is the exact engine entry message.ts
+    // invokes from handleActivation; here we pass mode 'disabled' as the production config would.
+    seedFtsBackground(db);
+    insertActivationEntry(db, {
+      entry_id: 'disabled-std-001',
+      title: 'Deposition preparation guide',
+      content: 'Comprehensive guide for deposition preparation steps.',
+      triggers: '["deposition preparation"]',
+      confidence: 0.95,
+      epistemic_status: 'verified',
+    });
+
+    const ctx = makeSessionContext({ session_id: 'ses-disabled-std' });
+    const result = await checkActivation(
+      db,
+      'We need to start deposition preparation for the upcoming hearings',
+      'user',
+      ctx,
+      undefined, undefined, null, 'disabled',
+    );
+
+    // Control: the SAME inputs fire under an active mode (proves the entry is a real match).
+    const control = await checkActivation(
+      db,
+      'We need to start deposition preparation for the upcoming hearings',
+      'user',
+      makeSessionContext({ session_id: 'ses-disabled-control' }),
+      undefined, undefined, null, 'trigger',
+    );
+
+    expect(result).toBeNull();
+    expect(control).not.toBeNull();
+    expect(control!.activated).toBe(true);
+
+    // The line-81 guard returns BEFORE any logActivations() call → zero activation rows.
+    const disabledRows = db.prepare(
+      `SELECT COUNT(*) AS cnt FROM injection_log
+       WHERE session_id = ? AND injection_type IN ('activation', 'critical_monitor')`,
+    ).get('ses-disabled-std') as { cnt: number };
+    expect(disabledRows.cnt).toBe(0);
+  });
+
+  test("disabled suppresses even the critical-entry monitor (returns before §6.11.0)", async () => {
+    // A changed foundational entry normally fires the critical monitor on the first message;
+    // the line-81 guard precedes the critical monitor AND the last_critical_check_at update,
+    // so 'disabled' suppresses both.
+    insertActivationEntry(db, {
+      entry_id: 'disabled-crit-001',
+      title: 'Filing deadline extended',
+      content: 'Discovery deadline extended to April 1, 2026.',
+      foundational: 1,
+      modified_at: '2026-03-12T11:00:00',
+    });
+
+    const ctx = makeSessionContext({
+      session_id: 'ses-disabled-crit',
+      session_injected: false, // first-message critical-monitor path
+      last_activity_at: '2026-03-12T09:00:00',
+      last_critical_check_at: '2026-03-12T09:00:00',
+    });
+    const before = ctx.last_critical_check_at;
+
+    const result = await checkActivation(
+      db, 'What is our current status?', 'user', ctx,
+      undefined, undefined, null, 'disabled',
+    );
+
+    expect(result).toBeNull();
+    // Short-circuit precedes the last_critical_check_at write → unchanged.
+    expect(ctx.last_critical_check_at).toBe(before);
+
+    const rows = db.prepare(
+      `SELECT COUNT(*) AS cnt FROM injection_log
+       WHERE session_id = ? AND injection_type IN ('activation', 'critical_monitor')`,
+    ).get('ses-disabled-crit') as { cnt: number };
+    expect(rows.cnt).toBe(0);
   });
 });

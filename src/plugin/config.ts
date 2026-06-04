@@ -175,7 +175,9 @@ function readJsonFile(filePath: string): Record<string, unknown> | null {
 const DEFAULT_SAMS_JSON = {
   debug: false,
   hook_enabled: true,
-  activation_mode: 'hybrid',
+  // activation_mode intentionally omitted (CP-047) — rely on the source default
+  // (DEFAULT_ACTIVATION_MODE = 'disabled'; Mode 2 hibernated). Single source of truth =
+  // the constant. Set explicitly here or in a user sams.json to re-enable Mode 2.
   // state_update_agents intentionally omitted — triggers setup prompt on first run.
   // State-manager is always implicitly included regardless of this setting.
   // NOTE: `[]` (and absence) means "apply the DEFAULT exclusions" — Associate-Fresh plus the

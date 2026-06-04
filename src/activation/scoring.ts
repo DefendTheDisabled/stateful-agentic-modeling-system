@@ -95,6 +95,10 @@ export function candidateHasUsableTriggers(triggersJson: string | null): boolean
  * Get the weight profile for an activation mode (§6.11.2, CP-016).
  */
 export function getWeightProfile(activationMode: ActivationMode): { trigger: number; keyword: number; semantic: number } {
+  // CP-047: `'disabled'` is grouped with `'trigger'` for type-completeness only — it is
+  // UNREACHABLE from production. checkActivation() returns at the `if (mode === 'disabled')
+  // return null` guard (engine.ts) before scoreActivation() — the sole caller of
+  // getWeightProfile — is ever reached. A disabled session produces zero activations.
   if (activationMode === 'trigger' || activationMode === 'disabled') {
     return { ...ACTIVATION_WEIGHT_PROFILES.trigger };
   }

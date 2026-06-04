@@ -61,7 +61,7 @@ describe('resolveConfig', () => {
     const config = resolveConfig(tempDir);
 
     expect(config.hook_enabled).toBe(true);
-    expect(config.activation_mode).toBe('hybrid');
+    expect(config.activation_mode).toBe('disabled'); // CP-047: default hibernates Mode 2
     expect(config.injection_max_tokens).toBe(25000);
     expect(config.tier1_budget_ratio).toBe(0.25);
     expect(config.tier1_budget_cap).toBe(6000);
@@ -70,6 +70,18 @@ describe('resolveConfig', () => {
     expect(config.state_update_agents).toEqual(['state-manager']);
     expect(config.sams_search_max_results).toBe(10);
     expect(config.file_search_max_results).toBe(8);
+  });
+
+  test("accepts and round-trips activation_mode 'disabled' (CP-047, Test Spec 4)", () => {
+    tempDir = createTempDir('disabled-mode');
+    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
+
+    writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({
+      activation_mode: 'disabled',
+    }));
+
+    const config = resolveConfig(tempDir);
+    expect(config.activation_mode).toBe('disabled');
   });
 
   test('reads project sams.json overrides', () => {
@@ -151,7 +163,7 @@ describe('resolveConfig', () => {
 
     // Should get defaults
     expect(config.hook_enabled).toBe(true);
-    expect(config.activation_mode).toBe('hybrid');
+    expect(config.activation_mode).toBe('disabled'); // CP-047
   });
 
   test('handles partial/invalid types gracefully', () => {
@@ -169,7 +181,7 @@ describe('resolveConfig', () => {
 
     // All should fall back to defaults
     expect(config.hook_enabled).toBe(true);
-    expect(config.activation_mode).toBe('hybrid');
+    expect(config.activation_mode).toBe('disabled'); // CP-047
     expect(config.injection_max_tokens).toBe(25000);
     expect(config.sams_excluded_agents).toEqual([]);
   });

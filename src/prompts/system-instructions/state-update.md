@@ -48,8 +48,7 @@ on_behalf_of_actor_id: <your agent designation — e.g., "Principal-Opus">
 **Retrieval ratings** — rate entries you found useful during your session. Every positive rating teaches the relevance engine what state matters. Entries you don't rate naturally deprioritize over time through the decay system.
 
 Rate these events:
-- **Mode 2 activations you retrieve** — when `<sams:activation>` surfaces an entry and you retrieve it
-- **Mode 3 deliberate retrievals** — when you proactively use `sams_search` or `sams_get_state`
+- **Mode 3 deliberate retrievals** — rate entries that **actually informed your work**; if a search or direct-get returned entries you didn't use, leave them unrated
 - **Mode 1 entries you actively used** — injected entries that directly informed decisions (0.7-1.0) or provided useful background (0.4-0.69)
 
 Per rating: `entry_id`, `useful_score` (0.0–1.0), `retrieval_mode` (`context`, `activation`, `search`, `direct_get`). Optional: `reason`.

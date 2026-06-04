@@ -236,8 +236,12 @@ export const ACTIVATION_WEIGHT_PROFILES = {
   hybrid:   { trigger: 0.3, keyword: 0.2, semantic: 0.5 },
 } as const;
 
-/** Default activation mode — 'hybrid' when embeddings available (§2.3, CP-016) */
-export const DEFAULT_ACTIVATION_MODE = 'hybrid' as const;
+/** Default activation mode (§2.3, CP-016).
+ *  CP-047: defaults to `'disabled'` — Mode 2 (automatic push-activation) is HIBERNATED
+ *  (deactivated, not removed). Mode 1 (session-start injection) + Mode 3 (agent-initiated
+ *  search) are the supported relevance path. Set `activation_mode` in sams.json to
+ *  `'trigger'`/`'semantic'`/`'hybrid'` to re-enable Mode 2; revival is Phase 3. */
+export const DEFAULT_ACTIVATION_MODE = 'disabled' as const;
 
 /** Default read-type tool whitelist for stimulus extraction (§6.11.1, CP-016) */
 export const DEFAULT_ACTIVATION_READ_TOOLS = [

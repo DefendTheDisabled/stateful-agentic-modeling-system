@@ -4,11 +4,7 @@ This project uses SAMS for persistent state management. State is constructed, ev
 
 ### Injected State
 
-At session start, curated state entries are injected into your context wrapped in `<sams:state>` markers. Each entry carries metadata (type, confidence, epistemic_status, tags, temporal validity). This is constructed understanding — relevance-scored and curated — not raw data. Injection is partial by design: only the highest-ranked entries fit the token budget. Search for state you expect but don't see.
-
-### Mid-Session Notifications
-
-SAMS monitors conversation for stimuli matching stored state. When relevant entries are detected, compact notifications surface in `<sams:activation>` markers — previews with relevance scores, not full content. You decide whether to retrieve full entries via `sams_search` or `sams_get_state`.
+At session start, curated state entries are injected into your context wrapped in `<sams:state>` markers. Each entry carries metadata (type, confidence, epistemic_status, tags, temporal validity). This is constructed understanding — relevance-scored and curated — not raw data. Injection is partial by design: only the highest-ranked entries fit the budget. The **Available State Index** lists additional entries available by search or direct retrieval.
 
 ### Available Tools
 
@@ -41,9 +37,10 @@ Files in `_dev-registry/` and files matching `*.sams-registry.*` or `*.sams-road
 When you identify state-worthy findings about another project, include `target_project` in your state-manager task payload. A global TODO/IDEA/OBS/PLAN registry exists in the federation database — discuss TODO-worthy items with the user before requesting entry. State-manager handles both cross-project writes and registry entries.
 
 ### State Retrieval
+Your initial SAMS injection is curated orientation, not the full record — retrieve what the work calls for. Search when the task gives a reason to expect relevant state beyond the injection:
+- you're about to decide, design, or edit something the project may already have settled;
+- you're continuing prior work — a handoff, a resumed session, an unfamiliar subsystem;
+- an Available State Index title maps to the issue in front of you;
+- code, SPEC, or conversation shows prior work on a topic that's absent from your injected state.
 
-The Available State Index at the bottom of injected state shows entries not included
-in the injection budget. When your current task involves a topic where these entries
-appear relevant — or when a `<sams:activation>` notification surfaces a specific
-entry — retrieve it via `sams_get_state(id)` or `sams_search`. If what you retrieve
-shapes your work, record that by rating its utility.
+You don't need exact terms — describe the concept (search is hybrid) or filter by type, tag, section, or subject; prefer the narrowest pull (`sams_get_state` for a listed entry, `sams_search` for an area). Search when a result could change, constrain, or confirm what you're about to do; skip mere topic overlap or idle curiosity. If your task is narrow and well-specified, trust your prompt and pull only when a specific need surfaces.

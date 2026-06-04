@@ -47,7 +47,7 @@ Scan your session work for these epistemic events — not all apply every time. 
 | **Connection** | Previously unrelated concepts now linked | `sams_write` — synthesis entry with cross-references |
 | **Elimination** | A possibility is ruled out | `sams_update` — set `epistemic_status: 'eliminated'` |
 
-Mode 2 activation notifications create a recognition feedback loop: when SAMS surfaces an entry mid-session, assess whether your current work confirms, contradicts, extends, connects to, or eliminates it.
+Retrieval creates a recognition feedback loop: when you pull an entry (Mode 1 injection, or a Mode 3 `sams_search`/`sams_get_state`) and engage it, assess whether your current work confirms, contradicts, extends, connects to, or eliminates it.
 
 ---
 
@@ -247,24 +247,28 @@ received this session entry by entry. Rate each one whose contribution you can
 identify, whether referenced directly or as operating context that shaped your
 approach. Entries not rated naturally deprioritize through decay.
 
-1. **Mode 2 activations you retrieved** — when a `<sams:activation>` notification
-   surfaces an entry and you retrieve it, rate its utility.
+1. **Mode 3 deliberate retrievals** — when you proactively use `sams_search` or
+   `sams_get_state`, rate entries that **actually informed your work**; if a search or
+   direct-get returned entries you didn't use, leave them unrated.
 
-2. **Mode 3 deliberate retrievals** — when you proactively use `sams_search` or
-   `sams_get_state`, rate what you retrieved.
-
-3. **Mode 1 injected entries** — entries that informed decisions, grounded analysis,
+2. **Mode 1 injected entries** — entries that informed decisions, grounded analysis,
    shaped your approach, or served as operating context for your reasoning.
 
 | Score | When to use | Ranking Effect |
 |-------|-------------|----------------|
 | 0.7–1.0 | Directly informed decisions or analysis | Strongly boosts entry ranking |
 | 0.4–0.69 | Provided useful background context | Moderately boosts ranking |
-| 0.1–0.39 | Marginally relevant — noticed but barely used | Minimal effect — signals awareness without strong endorsement |
+| 0.1–0.39 | Marginally useful in a concrete way — not mere recognition | Updates TWU/TWEM only; no RS refresh, storage-strength boost, or co-activation |
+
+For **deliberate pulls** (Mode 3), reserve ratings for entries that changed the work
+(≥0.7 typical); don't apply the 0.4–0.69 "background" band to a pull that only gave
+background — that weak signal pollutes the TWU/RS/co-activation evidence.
 
 Skip entries you merely recognize but cannot connect to a concrete contribution.
-Entries not receiving positive ratings naturally deprioritize over time — no
-negative ratings needed.
+Entries left unrated receive no new utility credit; existing utility evidence decays
+over time — use ratings for genuine contribution, not mere visibility. Reserve
+`useful_score < 0.1` (dampening) for entries that were actively wrong or misleading;
+ordinary failed pulls simply stay unrated.
 
 Per rating: `entry_id`, `useful_score`, `retrieval_mode` (one of: `context`, `activation`, `search`, `direct_get`). Optional: `reason` (recommended for scores below 0.3).
 
