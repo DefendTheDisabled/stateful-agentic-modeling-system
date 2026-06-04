@@ -14,6 +14,7 @@ import {
   DEFAULT_FILE_CATEGORY_SUFFIXES,
   DEFAULT_FILE_AUTHORITY_PATTERNS,
 } from '../../src/constants.js';
+import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 
 let db: Database;
 let testDir: string;
@@ -167,5 +168,113 @@ describe('processQuietFiles', () => {
 
     // Should not crash; file gets deleted from manifest if it existed
     expect(watcher.pendingCount).toBe(0);
+  });
+});
+
+// ─── CP-049 C-05: watcher embed-drain + pending-count pump ───
+
+function createEmbeddingWatcher(provider: MockEmbeddingProvider, vecAvailable: boolean, debounceMs = 0): FileWatcher {
+  return new FileWatcher({
+    db,
+    projectPath: testDir,
+    excludePatterns: DEFAULT_FILE_EXCLUDE_PATTERNS,
+    includePatterns: DEFAULT_FILE_INCLUDE_PATTERNS,
+    codeExtensions: [],
+    debounceMs,
+    embeddingProvider: provider,
+    categorySuffixes: DEFAULT_FILE_CATEGORY_SUFFIXES,
+    authorityPatterns: DEFAULT_FILE_AUTHORITY_PATTERNS,
+    vecAvailable,
+  });
+}
+
+describe('CP-049 C-05 — watcher embed-drain + pending-count pump', () => {
+  test('drain after a batch embeds pending chunks to complete with vec rows', async () => {
+    db.exec('CREATE TABLE vec_project_files (rowid INTEGER PRIMARY KEY, chunk_embedding BLOB)');
+    const provider = new MockEmbeddingProvider();
+    const watcher = createEmbeddingWatcher(provider, true, 0);
+    writeFileSync(join(testDir, 'embed.md'), '# Heading\nSearchable content for embedding.');
+    watcher.queueFile('embed.md');
+
+    watcher.processQuietFiles(); // index file → pending chunks → triggers async drain
+    await new Promise(r => setTimeout(r, 200));
+
+    const pending = db.prepare("SELECT COUNT(*) AS c FROM project_files WHERE embedding_status='pending'").get() as { c: number };
+    const complete = db.prepare("SELECT COUNT(*) AS c FROM project_files WHERE embedding_status='complete'").get() as { c: number };
+    const vec = db.prepare('SELECT COUNT(*) AS c FROM vec_project_files').get() as { c: number };
+    expect(pending.c).toBe(0);
+    expect(complete.c).toBeGreaterThan(0);
+    expect(vec.c).toBe(complete.c);
+    watcher.stop();
+  });
+
+  test('pending-count pump: leftover pending chunks drain on a QUIET tick (no dirty files)', async () => {
+    db.exec('CREATE TABLE vec_project_files (rowid INTEGER PRIMARY KEY, chunk_embedding BLOB)');
+    const provider = new MockEmbeddingProvider();
+    const watcher = createEmbeddingWatcher(provider, true, 0);
+    // Simulate leftovers from a prior capped drain — NO dirty files queued.
+    db.exec(`INSERT INTO project_file_manifest (id, file_path, file_hash, file_mtime, file_size) VALUES (1,'left.md','h',1,1)`);
+    db.exec(`INSERT INTO project_files (id, file_id, section_key, section_hash, chunk_index, chunk_content, embedding_status) VALUES (1,1,'a','ha',0,'leftover chunk','pending')`);
+    expect(watcher.pendingCount).toBe(0); // no dirty files queued
+
+    watcher.processQuietFiles(); // toProcess=0, but pendingFileEmbeddings()>0 → drain fires
+    await new Promise(r => setTimeout(r, 200));
+
+    const status = db.prepare('SELECT embedding_status FROM project_files WHERE id=1').get() as { embedding_status: string };
+    expect(status.embedding_status).toBe('complete'); // leftover drained on a quiet tick
+    watcher.stop();
+  });
+
+  test('vecAvailable=false → no drain (FTS5-only); chunks stay pending', async () => {
+    db.exec('CREATE TABLE vec_project_files (rowid INTEGER PRIMARY KEY, chunk_embedding BLOB)');
+    const provider = new MockEmbeddingProvider();
+    const watcher = createEmbeddingWatcher(provider, false, 0); // vec NOT available
+    db.exec(`INSERT INTO project_file_manifest (id, file_path, file_hash, file_mtime, file_size) VALUES (1,'x.md','h',1,1)`);
+    db.exec(`INSERT INTO project_files (id, file_id, section_key, section_hash, chunk_index, chunk_content, embedding_status) VALUES (1,1,'a','ha',0,'c','pending')`);
+
+    watcher.processQuietFiles();
+    await new Promise(r => setTimeout(r, 150));
+
+    const status = db.prepare('SELECT embedding_status FROM project_files WHERE id=1').get() as { embedding_status: string };
+    expect(status.embedding_status).toBe('pending'); // not drained
+    expect(provider.embedDocumentBatchCalls.length).toBe(0);
+    watcher.stop();
+  });
+
+  test('flushPendingFiles (startup path) does NOT trigger the watcher drain', async () => {
+    db.exec('CREATE TABLE vec_project_files (rowid INTEGER PRIMARY KEY, chunk_embedding BLOB)');
+    const provider = new MockEmbeddingProvider();
+    const watcher = createEmbeddingWatcher(provider, true, 30000);
+    writeFileSync(join(testDir, 'flush.md'), '# H\nContent');
+    watcher.queueFile('flush.md');
+
+    const flushed = watcher.flushPendingFiles(); // startup path — indexes but must NOT drain
+    expect(flushed).toBe(1);
+    await new Promise(r => setTimeout(r, 150));
+
+    const pending = db.prepare("SELECT COUNT(*) AS c FROM project_files WHERE embedding_status='pending'").get() as { c: number };
+    expect(pending.c).toBeGreaterThan(0);            // left for the startup backfill loop, not the watcher drain
+    expect(provider.embedDocumentBatchCalls.length).toBe(0);
+    watcher.stop();
+  });
+
+  test('re-entrancy + atomic claim: overlapping triggers embed each chunk exactly once', async () => {
+    db.exec('CREATE TABLE vec_project_files (rowid INTEGER PRIMARY KEY, chunk_embedding BLOB)');
+    const provider = new MockEmbeddingProvider();
+    const watcher = createEmbeddingWatcher(provider, true, 0);
+    db.exec(`INSERT INTO project_file_manifest (id, file_path, file_hash, file_mtime, file_size) VALUES (1,'r.md','h',1,1)`);
+    const ins = db.prepare(`INSERT INTO project_files (id, file_id, section_key, section_hash, chunk_index, chunk_content, embedding_status) VALUES (?,1,?,?,0,?,'pending')`);
+    for (let i = 1; i <= 3; i++) ins.run(i, 'k' + i, 'h' + i, 'chunk ' + i);
+
+    // Two synchronous triggers — guard + atomic claim must prevent double-embed.
+    watcher.processQuietFiles();
+    watcher.processQuietFiles();
+    await new Promise(r => setTimeout(r, 250));
+
+    const complete = db.prepare("SELECT COUNT(*) AS c FROM project_files WHERE embedding_status='complete'").get() as { c: number };
+    const vec = db.prepare('SELECT COUNT(*) AS c FROM vec_project_files').get() as { c: number };
+    expect(complete.c).toBe(3);
+    expect(vec.c).toBe(3); // exactly 3 — no duplicate vec rows
+    watcher.stop();
   });
 });

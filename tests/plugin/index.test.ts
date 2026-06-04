@@ -346,6 +346,26 @@ describe('initializePlugin', () => {
     ).get(manifest!.id);
     expect(chunkCount?.c).toBeGreaterThan(0);
   });
+
+  test('CP-049 C-06: startup runs the unconditional vec0 orphan drain without breaking init (vec absent → no-op)', async () => {
+    tempDir = createTempDir('cp049-orphan-drain');
+    writeFileSync(join(tempDir, 'doc.md'), '# Doc\nStartup content');
+
+    state = initializePlugin({
+      projectPath: tempDir,
+      embeddingProvider: new MockEmbeddingProvider(),
+    });
+
+    await new Promise(resolve => setTimeout(resolve, 25));
+
+    // The post-flush unconditional cleanupFileEmbeddingOrphans(db) runs in the same startup
+    // setTimeout body; with no sqlite-vec table it returns 0 and must not break init.
+    expect(state.initialized).toBe(true);
+    const manifest = state.db!.query<{ id: number }, [string]>(
+      'SELECT id FROM project_file_manifest WHERE file_path = ?'
+    ).get('doc.md');
+    expect(manifest).toBeTruthy();
+  });
 });
 
 // ─── Plugin Shutdown Tests ──────────────────────────────────

@@ -276,6 +276,22 @@ function mergeStringArray(base: string[], override: unknown): string[] {
 }
 
 /**
+ * Additive merge for the exclude safety-set (CP-049, DD-1).
+ * Unlike mergeStringArray (REPLACE), this UNIONS the override onto the base so
+ * built-in DEFAULT_FILE_EXCLUDE_PATTERNS always apply. Because applyOverrides is
+ * called per layer (defaults → global → custom → project) with the accumulated
+ * config as base, a union here accumulates exclusions across all layers.
+ * De-duplicates; preserves order (defaults first, then added patterns).
+ */
+function mergeExcludePatterns(base: string[], override: unknown): string[] {
+  if (Array.isArray(override)) {
+    const filtered = override.filter((v): v is string => typeof v === 'string');
+    if (filtered.length > 0) return [...new Set([...base, ...filtered])];
+  }
+  return base;
+}
+
+/**
  * Merge the state_update_agents config field (bare keyword OR array form).
  * Unlike mergeStringArray, this ALSO accepts a bare string and normalizes it to a
  * single-element array, so the documented scalar keyword forms work from sams.json:
@@ -375,7 +391,7 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     index_token_budget: mergeNumber(config.index_token_budget, overrides.index_token_budget, 0, 50000),
     activation_notification_budget: mergeNumber(config.activation_notification_budget, overrides.activation_notification_budget, 100, 5000),
     file_include_patterns: mergeStringArray(config.file_include_patterns, overrides.file_include_patterns),
-    file_exclude_patterns: mergeStringArray(config.file_exclude_patterns, overrides.file_exclude_patterns),
+    file_exclude_patterns: mergeExcludePatterns(config.file_exclude_patterns, overrides.file_exclude_patterns),
     file_category_suffixes: mergeStringRecord(config.file_category_suffixes, overrides.file_category_suffixes),
     file_authority_patterns: mergeStringArrayRecord(config.file_authority_patterns, overrides.file_authority_patterns),
     file_index_code_extensions: mergeStringArray(config.file_index_code_extensions, overrides.file_index_code_extensions),

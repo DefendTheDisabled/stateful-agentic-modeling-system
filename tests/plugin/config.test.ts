@@ -16,7 +16,7 @@ import {
 } from '../../src/plugin/config.js';
 import type { SamsConfig } from '../../src/plugin/config.js';
 import { SystemInstructionHandler } from '../../src/plugin/system-instructions.js';
-import { UTILITY_DECAY_RATE, STABILITY_DECAY_RATE } from '../../src/constants.js';
+import { UTILITY_DECAY_RATE, STABILITY_DECAY_RATE, DEFAULT_FILE_EXCLUDE_PATTERNS, DEFAULT_FILE_INCLUDE_PATTERNS } from '../../src/constants.js';
 import { samsDebug } from '../../src/core/debug.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { Database } from 'bun:sqlite';
@@ -562,5 +562,123 @@ describe('CP-050 threading static-check', () => {
     expect(read('plugin/config.ts')).not.toMatch(/export function seedConfigToProjectMeta/);
     expect(read('plugin/config.ts')).toMatch(/export function writeEffectiveConfigSnapshot/);
     expect(read('plugin/config.ts')).toMatch(/export function pruneConfigFromProjectMeta/);
+  });
+});
+
+// ─── CP-049: additive file_exclude_patterns merge (DD-1) ─────
+
+describe('CP-049 — file_exclude_patterns additive merge (DD-1)', () => {
+  let tempDir: string;
+  const savedEnv: Record<string, string | undefined> = {};
+
+  beforeEach(() => { savedEnv.XDG_CONFIG_HOME = process.env.XDG_CONFIG_HOME; });
+  afterEach(() => {
+    if (tempDir) removeTempDir(tempDir);
+    if (savedEnv.XDG_CONFIG_HOME !== undefined) process.env.XDG_CONFIG_HOME = savedEnv.XDG_CONFIG_HOME;
+    else delete process.env.XDG_CONFIG_HOME;
+  });
+
+  test('no override → resolved excludes equal the built-in defaults', () => {
+    tempDir = createTempDir('excl-default');
+    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
+    expect(resolveConfig(tempDir).file_exclude_patterns).toEqual([...DEFAULT_FILE_EXCLUDE_PATTERNS]);
+  });
+
+  test('override UNIONS onto the defaults — every safety default still present (DD-1)', () => {
+    tempDir = createTempDir('excl-additive');
+    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
+    writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({
+      file_exclude_patterns: ['**/sams-spec-archive/**'],
+    }));
+    const config = resolveConfig(tempDir);
+    for (const def of DEFAULT_FILE_EXCLUDE_PATTERNS) {
+      expect(config.file_exclude_patterns).toContain(def); // safety rails preserved
+    }
+    expect(config.file_exclude_patterns).toContain('**/sams-spec-archive/**'); // custom added
+  });
+
+  test('file_include_patterns keeps REPLACE semantics (DD-2 regression guard)', () => {
+    tempDir = createTempDir('incl-replace');
+    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
+    writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({
+      file_include_patterns: ['**/*.md'], // drops the default '**/*.txt'
+    }));
+    expect(resolveConfig(tempDir).file_include_patterns).toEqual(['**/*.md']); // REPLACE, not union
+  });
+
+  test('de-duplicates: an override repeating a default adds no duplicate', () => {
+    tempDir = createTempDir('excl-dedup');
+    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
+    writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({
+      file_exclude_patterns: ['**/node_modules/**', '**/custom/**'], // node_modules already a default
+    }));
+    const config = resolveConfig(tempDir);
+    expect(config.file_exclude_patterns.filter(p => p === '**/node_modules/**')).toHaveLength(1);
+    expect(config.file_exclude_patterns).toContain('**/custom/**');
+  });
+
+  test('multi-layer union: resolved = defaults ∪ global ∪ project', () => {
+    tempDir = createTempDir('excl-layers');
+    const configDir = join(tempDir, 'config', 'opencode');
+    mkdirSync(configDir, { recursive: true });
+    process.env.XDG_CONFIG_HOME = join(tempDir, 'config');
+    writeFileSync(join(configDir, 'sams.json'), JSON.stringify({ file_exclude_patterns: ['**/global-only/**'] }));
+    const projectDir = join(tempDir, 'project');
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(join(projectDir, 'sams.json'), JSON.stringify({ file_exclude_patterns: ['**/project-only/**'] }));
+
+    const config = resolveConfig(projectDir);
+    for (const def of DEFAULT_FILE_EXCLUDE_PATTERNS) expect(config.file_exclude_patterns).toContain(def);
+    expect(config.file_exclude_patterns).toContain('**/global-only/**');
+    expect(config.file_exclude_patterns).toContain('**/project-only/**');
+  });
+
+  test('empty / invalid override → defaults unchanged', () => {
+    tempDir = createTempDir('excl-empty');
+    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
+    writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({ file_exclude_patterns: [] }));
+    expect(resolveConfig(tempDir).file_exclude_patterns).toEqual([...DEFAULT_FILE_EXCLUDE_PATTERNS]);
+    removeTempDir(tempDir);
+
+    tempDir = createTempDir('excl-invalid');
+    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
+    writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({ file_exclude_patterns: 'not-an-array' }));
+    expect(resolveConfig(tempDir).file_exclude_patterns).toEqual([...DEFAULT_FILE_EXCLUDE_PATTERNS]);
+  });
+});
+
+// ─── CP-049: collection configs keep REPLACE semantics (DD-10 / Fresh F3) ──
+
+describe('CP-049 — collection configs keep REPLACE semantics (DD-10)', () => {
+  let tempDir: string;
+  const savedEnv: Record<string, string | undefined> = {};
+  beforeEach(() => { savedEnv.XDG_CONFIG_HOME = process.env.XDG_CONFIG_HOME; });
+  afterEach(() => {
+    if (tempDir) removeTempDir(tempDir);
+    if (savedEnv.XDG_CONFIG_HOME !== undefined) process.env.XDG_CONFIG_HOME = savedEnv.XDG_CONFIG_HOME;
+    else delete process.env.XDG_CONFIG_HOME;
+  });
+
+  test('file_category_suffixes REPLACES the default map (a different key drops defaults)', () => {
+    tempDir = createTempDir('cat-replace');
+    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
+    writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({
+      file_category_suffixes: { spec: '.myspec' }, // does NOT include the default keys
+    }));
+    const config = resolveConfig(tempDir);
+    expect(config.file_category_suffixes).toEqual({ spec: '.myspec' });
+    expect(config.file_category_suffixes.todo_registry).toBeUndefined(); // default dropped (REPLACE)
+    expect(config.file_category_suffixes.roadmap).toBeUndefined();
+  });
+
+  test('file_authority_patterns REPLACES the default map', () => {
+    tempDir = createTempDir('auth-replace');
+    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
+    writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({
+      file_authority_patterns: { user_authored: ['custom/**'] }, // omits the default sams_export key
+    }));
+    const config = resolveConfig(tempDir);
+    expect(config.file_authority_patterns).toEqual({ user_authored: ['custom/**'] });
+    expect(config.file_authority_patterns.sams_export).toBeUndefined(); // default dropped (REPLACE)
   });
 });

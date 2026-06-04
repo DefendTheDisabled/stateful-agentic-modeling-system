@@ -510,7 +510,7 @@ export const DEFAULT_FILE_INCLUDE_PATTERNS = ['**/*.md', '**/*.txt'];
  *  is already in state_entries after migration (§9.8 safety constraint).
  *  Users can add custom exclusions via file_exclude_patterns in sams.json. */
 export const DEFAULT_FILE_EXCLUDE_PATTERNS = [
-  '.git/**', 'node_modules/**', '.state/**', '*.sams-export.md', '.env',
+  '**/.git/**', '**/node_modules/**', '**/.state/**', '**/*.sams-export.md', '**/.env',
   'project-state.md', 'project-state-archive.md', 'agent-state.md',
   'working-model.md', 'state-archive-index.md',
 ];
@@ -549,6 +549,9 @@ export const EXTENSION_PARSER_MAP: Record<string, string> = {
 
 /** Watcher check interval in ms — how often to scan the dirty-file map */
 export const FILE_WATCHER_CHECK_INTERVAL_MS = 5000;
+
+/** Max embedding batches the live watcher drains per check cycle (CP-049 §3.22). */
+export const FILE_WATCHER_EMBED_DRAIN_MAX_BATCHES = 8;
 
 // ─── DTD Registry Parameters (§8.6, Appendix B) ────────────
 

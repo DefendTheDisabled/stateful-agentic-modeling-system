@@ -56,7 +56,7 @@ import { createOpenCodeTools } from './tools.js';
 import { applyWriteToolRestrictions } from './config-hook.js';
 import { installTemplates, logInstallResults } from './installer.js';
 import { indexSessionPart, processSessionBatch, resolveOpenCodeProjectId, getLatestUserAgent } from '../session/index.js';
-import { backfillFileEmbeddings } from '../files/indexer.js';
+import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/indexer.js';
 import { backfillStateEntryEmbeddings } from '../lifecycle/state-entry-backfill.js';
 
 // ─── Plugin State (Module-Level Singleton) ───────────────────
@@ -662,6 +662,7 @@ export function initializePlugin(options?: {
         embeddingProvider,
         categorySuffixes: fileCategorySuffixes,
         authorityPatterns: fileAuthorityPatterns,
+        vecAvailable: vecLoaded,           // CP-049 C-05 — gate the embed drain
       });
 
       // Remove deleted files from manifest (stale rows from offline deletions)
@@ -691,6 +692,15 @@ export function initializePlugin(options?: {
         samsDebug.info('files', 'Initial file indexing flush complete', {
           processedFiles: initialFlushCount,
         });
+      }
+
+      // CP-049 C-06: drain ALL startup vec0 orphans in one pass — offline deletions
+      // (purged above), section re-chunks/removals from edited files, and re-chunks from
+      // the startup flushPendingFiles() itself all orphan virtual vec_project_files rows
+      // (no FK cascade). Unconditional: one cheap SELECT…NOT IN, returns 0 when clean.
+      const removedOrphans = cleanupFileEmbeddingOrphans(db);
+      if (removedOrphans > 0) {
+        samsDebug.info('files', 'Startup vec0 orphan drain', { removed: removedOrphans });
       }
 
       // ─── Startup file embedding backfill (Decision 72 priority) ───

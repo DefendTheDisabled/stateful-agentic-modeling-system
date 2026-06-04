@@ -306,3 +306,63 @@ describe('deleteFromManifest', () => {
     expect((db.prepare('SELECT COUNT(*) as cnt FROM project_files').get() as any).cnt).toBe(0);
   });
 });
+
+// ─── CP-049 C-04: nested-covering exclude globs + DD-7 bare state-file globs ──
+
+describe('CP-049 C-04 — nested-covering exclude globs', () => {
+  test('**/node_modules/** matches root AND nested files; old node_modules/** misses nested', () => {
+    expect(matchesGlob('node_modules/foo/README.md', '**/node_modules/**')).toBe(true);
+    expect(matchesGlob('sams/node_modules/x/README.md', '**/node_modules/**')).toBe(true);
+    // Documents the bug C-04 fixes: the root-anchored form misses nested dirs.
+    expect(matchesGlob('sams/node_modules/x/README.md', 'node_modules/**')).toBe(false);
+  });
+
+  test('**/.git/** and **/.state/** cover nested paths', () => {
+    expect(matchesGlob('a/b/.git/HEAD', '**/.git/**')).toBe(true);
+    expect(matchesGlob('pkg/.state/sams.db', '**/.state/**')).toBe(true);
+  });
+
+  test('DD-7: bare state-file pattern matches root only, not nested', () => {
+    expect(matchesGlob('project-state.md', 'project-state.md')).toBe(true);
+    expect(matchesGlob('subproj/project-state.md', 'project-state.md')).toBe(false);
+  });
+
+  test('DEFAULT_FILE_EXCLUDE_PATTERNS uses nested dependency/VCS forms but bare state-file forms (C-04 + DD-7)', () => {
+    for (const p of ['**/.git/**', '**/node_modules/**', '**/.state/**', '**/*.sams-export.md', '**/.env']) {
+      expect(DEFAULT_FILE_EXCLUDE_PATTERNS).toContain(p);
+    }
+    for (const p of ['project-state.md', 'project-state-archive.md', 'agent-state.md', 'working-model.md', 'state-archive-index.md']) {
+      expect(DEFAULT_FILE_EXCLUDE_PATTERNS).toContain(p); // bare (DD-7)
+    }
+    expect(DEFAULT_FILE_EXCLUDE_PATTERNS).not.toContain('**/project-state.md');
+  });
+});
+
+describe('CP-049 C-04 — scanFilesystem excludes nested dependency/VCS dirs (the 96-file bug)', () => {
+  test('nested node_modules/.git markdown files are NOT indexed; root project files are', () => {
+    mkdirSync(join(testDir, 'sams', 'node_modules', 'pkg'), { recursive: true });
+    writeFileSync(join(testDir, 'sams', 'node_modules', 'pkg', 'README.md'), 'dependency doc');
+    mkdirSync(join(testDir, 'sub', '.git'), { recursive: true });
+    writeFileSync(join(testDir, 'sub', '.git', 'notes.md'), 'vcs note');
+    writeFileSync(join(testDir, 'valid.md'), '# Valid');
+
+    const result = scanFilesystem(db, testDir,
+      DEFAULT_FILE_INCLUDE_PATTERNS, DEFAULT_FILE_EXCLUDE_PATTERNS, []);
+    expect(result.newFiles).toContain('valid.md');
+    expect(result.newFiles).not.toContain('sams/node_modules/pkg/README.md');
+    expect(result.newFiles).not.toContain('sub/.git/notes.md');
+  });
+
+  test('DD-7: root state file excluded; nested sub-project state file retained', () => {
+    writeFileSync(join(testDir, 'project-state.md'), 'root state (redundant with state_entries)');
+    mkdirSync(join(testDir, 'subproj'), { recursive: true });
+    writeFileSync(join(testDir, 'subproj', 'project-state.md'), 'nested sub-project state');
+    writeFileSync(join(testDir, 'keep.md'), '# Keep');
+
+    const result = scanFilesystem(db, testDir,
+      DEFAULT_FILE_INCLUDE_PATTERNS, DEFAULT_FILE_EXCLUDE_PATTERNS, []);
+    expect(result.newFiles).toContain('keep.md');
+    expect(result.newFiles).not.toContain('project-state.md');         // root excluded
+    expect(result.newFiles).toContain('subproj/project-state.md');     // nested retained (DD-7)
+  });
+});

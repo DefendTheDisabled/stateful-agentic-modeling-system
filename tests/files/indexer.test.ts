@@ -215,3 +215,79 @@ describe('cleanupFileEmbeddingOrphans', () => {
     expect(result).toBe(0);
   });
 });
+
+// ─── CP-049 C-05: concurrent backfill claim is idempotent ──────
+
+describe('CP-049 C-05 — backfillFileEmbeddings concurrent claim is idempotent', () => {
+  test('two concurrent backfill calls embed each pending chunk exactly once', async () => {
+    db.exec('CREATE TABLE vec_project_files (rowid INTEGER PRIMARY KEY, chunk_embedding BLOB)');
+    db.exec(`INSERT INTO project_file_manifest (id, file_path, file_hash, file_mtime, file_size) VALUES (1,'c.md','h',1,1)`);
+    const ins = db.prepare(`INSERT INTO project_files (id, file_id, section_key, section_hash, chunk_index, chunk_content, embedding_status) VALUES (?,1,?,?,0,?,'pending')`);
+    for (let i = 1; i <= 4; i++) ins.run(i, 'k' + i, 'h' + i, 'chunk ' + i);
+
+    const provider = new MockEmbeddingProvider();
+    const [a, b] = await Promise.all([
+      backfillFileEmbeddings(db, provider, 64),
+      backfillFileEmbeddings(db, provider, 64),
+    ]);
+
+    expect(a + b).toBe(4);                 // each chunk embedded once across both calls (atomic claim)
+    const complete = db.prepare("SELECT COUNT(*) AS c FROM project_files WHERE embedding_status='complete'").get() as { c: number };
+    const vec = db.prepare('SELECT COUNT(*) AS c FROM vec_project_files').get() as { c: number };
+    expect(complete.c).toBe(4);
+    expect(vec.c).toBe(4);                 // no duplicate vec rows
+  });
+});
+
+// ─── CP-049 C-06: cleanupFileEmbeddingOrphans removes orphaned vec rows ──
+
+describe('CP-049 C-06 — cleanupFileEmbeddingOrphans removes orphaned vec rows', () => {
+  const emb = new Float32Array([0.1, 0.2, 0.3]);
+
+  test('removes vec rows with no matching project_files.id; keeps live rows', () => {
+    db.exec('CREATE TABLE vec_project_files (rowid INTEGER PRIMARY KEY, chunk_embedding BLOB)');
+    db.exec(`INSERT INTO project_file_manifest (id, file_path, file_hash, file_mtime, file_size) VALUES (1,'f.md','h',1,1)`);
+    db.exec(`INSERT INTO project_files (id, file_id, section_key, section_hash, chunk_index, chunk_content, embedding_status) VALUES (10,1,'a','ha',0,'live','complete')`);
+    db.prepare('INSERT INTO vec_project_files (rowid, chunk_embedding) VALUES (?, ?)').run(10, emb);   // live
+    db.prepare('INSERT INTO vec_project_files (rowid, chunk_embedding) VALUES (?, ?)').run(999, emb);  // orphan
+    db.prepare('INSERT INTO vec_project_files (rowid, chunk_embedding) VALUES (?, ?)').run(1000, emb); // orphan
+
+    const removed = cleanupFileEmbeddingOrphans(db);
+    expect(removed).toBe(2);
+    expect((db.prepare('SELECT COUNT(*) AS c FROM vec_project_files').get() as any).c).toBe(1);
+    expect((db.prepare('SELECT COUNT(*) AS c FROM vec_project_files WHERE rowid=10').get() as any).c).toBe(1); // live kept
+  });
+
+  test('drains edit-generated orphans (section removed → project_files row deleted → vec orphan)', () => {
+    db.exec('CREATE TABLE vec_project_files (rowid INTEGER PRIMARY KEY, chunk_embedding BLOB)');
+    writeFileSync(join(testDir, 'edit.md'), '# Keep\nContent\n\n# Drop\nTemp');
+    processFile(db, testDir, 'edit.md', catSuffix, authPat, [], null);
+    // Simulate embeddings for every current chunk.
+    for (const c of db.prepare('SELECT id FROM project_files').all() as Array<{ id: number }>) {
+      db.prepare('INSERT INTO vec_project_files (rowid, chunk_embedding) VALUES (?, ?)').run(c.id, emb);
+    }
+    // Edit: drop the "Drop" section → its project_files row is deleted → vec row orphaned.
+    writeFileSync(join(testDir, 'edit.md'), '# Keep\nContent');
+    processFile(db, testDir, 'edit.md', catSuffix, authPat, [], null);
+
+    const liveIds = (db.prepare('SELECT id FROM project_files').all() as Array<{ id: number }>).map(r => r.id);
+    const vecBefore = (db.prepare('SELECT COUNT(*) AS c FROM vec_project_files').get() as any).c;
+    expect(vecBefore).toBeGreaterThan(liveIds.length); // at least one orphan now exists
+
+    const removed = cleanupFileEmbeddingOrphans(db);
+    expect(removed).toBeGreaterThanOrEqual(1);
+    // Every remaining vec row maps to a live project_files row.
+    for (const r of db.prepare('SELECT rowid FROM vec_project_files').all() as Array<{ rowid: number }>) {
+      expect(liveIds).toContain(r.rowid);
+    }
+  });
+
+  test('safe when there are no orphans (returns 0)', () => {
+    db.exec('CREATE TABLE vec_project_files (rowid INTEGER PRIMARY KEY, chunk_embedding BLOB)');
+    db.exec(`INSERT INTO project_file_manifest (id, file_path, file_hash, file_mtime, file_size) VALUES (1,'f.md','h',1,1)`);
+    db.exec(`INSERT INTO project_files (id, file_id, section_key, section_hash, chunk_index, chunk_content, embedding_status) VALUES (5,1,'a','ha',0,'c','complete')`);
+    db.prepare('INSERT INTO vec_project_files (rowid, chunk_embedding) VALUES (?, ?)').run(5, emb);
+    expect(cleanupFileEmbeddingOrphans(db)).toBe(0);
+    expect((db.prepare('SELECT COUNT(*) AS c FROM vec_project_files').get() as any).c).toBe(1);
+  });
+});
