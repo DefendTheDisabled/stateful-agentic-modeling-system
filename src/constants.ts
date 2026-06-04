@@ -553,6 +553,12 @@ export const FILE_WATCHER_CHECK_INTERVAL_MS = 5000;
 /** Max embedding batches the live watcher drains per check cycle (CP-049 §3.22). */
 export const FILE_WATCHER_EMBED_DRAIN_MAX_BATCHES = 8;
 
+/** Consecutive zero-progress watcher embed-drain cycles before backing off (CP-049 Phase 5;
+ *  mirrors the startup backfill MAX_EMPTY_RETRIES breaker). On sustained embedding failure the
+ *  pump stops auto-triggering; backed-off chunks recover via the next real edit, maintenance
+ *  Task 6b, or restart. */
+export const FILE_WATCHER_EMBED_DRAIN_MAX_FAILURES = 3;
+
 // ─── DTD Registry Parameters (§8.6, Appendix B) ────────────
 
 /** Whether OPEN/IN_PROGRESS registry entries are eligible for Mode 2 activation (§8.6.7) */

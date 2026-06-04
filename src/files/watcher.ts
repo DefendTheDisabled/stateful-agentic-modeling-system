@@ -22,6 +22,7 @@ import {
   FILE_INDEX_DEBOUNCE_MS,
   FILE_WATCHER_CHECK_INTERVAL_MS,
   FILE_WATCHER_EMBED_DRAIN_MAX_BATCHES,
+  FILE_WATCHER_EMBED_DRAIN_MAX_FAILURES,
 } from '../constants.js';
 import { matchesAny } from './manifest.js';
 import { processFile, backfillFileEmbeddings } from './indexer.js';
@@ -31,6 +32,8 @@ export class FileWatcher {
   private dirtyFiles: Map<string, DirtyFileEntry> = new Map();
   private checkInterval: ReturnType<typeof setInterval> | null = null;
   private draining = false;   // CP-049 C-05 — re-entrancy guard for the embed drain
+  private drainFailureStreak = 0;  // CP-049 Phase 5 — consecutive zero-progress drain cycles (backoff breaker)
+  private stopped = false;    // CP-049 Phase 5 — set in stop(); suppresses post-shutdown drains
   private readonly db: Database;
   private readonly projectPath: string;
   private readonly excludePatterns: string[];
@@ -88,6 +91,7 @@ export class FileWatcher {
 
   /** Stop the watcher and clear timers */
   stop(): void {
+    this.stopped = true;   // CP-049 Phase 5 — block any in-flight/future drain from touching the DB
     if (this.watcher) {
       this.watcher.close();
       this.watcher = null;
@@ -142,11 +146,19 @@ export class FileWatcher {
 
     this.processPaths(toProcess);
 
-    // CP-049 C-05 (DD-6): drain after a batch AND keep draining on quiet ticks while any
-    // chunk is still pending — a capped drain's leftovers, or chunks stranded by the
-    // re-entrancy guard, are otherwise never picked up until the next edit/maintenance.
-    if (toProcess.length > 0 || this.pendingFileEmbeddings() > 0) {
-      void this.drainPendingEmbeddings(); // fire-and-forget; re-entrancy guarded
+    // CP-049 C-05 (DD-6) + Phase 5: embed freshly-indexed content. Gate the WHOLE block on
+    // embedding availability (Fix 2) so FTS5-only mode / shutdown does no COUNT and no drain.
+    if (this.embeddingProvider && this.vecAvailable && !this.stopped) {
+      // A real edit deserves a fresh attempt — clear any prior failure backoff (Fix 1).
+      if (toProcess.length > 0) this.drainFailureStreak = 0;
+      // Pending-count pump: keep draining leftovers on quiet ticks while work remains, BUT
+      // stop auto-triggering once the failure streak hits the breaker — backed-off chunks
+      // recover via the next real edit, maintenance Task 6b, or restart (mirrors the startup
+      // backfill's give-up-and-recover-later breaker; the 5s tick cadence is its cooldown).
+      if (this.drainFailureStreak < FILE_WATCHER_EMBED_DRAIN_MAX_FAILURES
+          && (toProcess.length > 0 || this.pendingFileEmbeddings() > 0)) {
+        void this.drainPendingEmbeddings(); // fire-and-forget; re-entrancy guarded
+      }
     }
   }
 
@@ -197,19 +209,43 @@ export class FileWatcher {
    * Embed chunks the live watcher just indexed (CP-049 C-05, DD-5/DD-6).
    * Reuses backfillFileEmbeddings (atomic row-claiming, circuit breaker, vec copy).
    * Bounded loop with yields; leftover drains on a later tick via the pending-count
-   * trigger in processQuietFiles. Re-entrancy guarded.
+   * trigger in processQuietFiles. Re-entrancy guarded; skipped after stop().
+   *
+   * Failure backoff (CP-049 Phase 5, mirrors the startup backfill MAX_EMPTY_RETRIES breaker):
+   * a cycle that embeds nothing while chunks remain pending (sustained embedding failure —
+   * backfillFileEmbeddings resets failed rows to 'pending' and returns 0) increments
+   * drainFailureStreak; any progress, or a clean drain (nothing left), resets it. The
+   * processQuietFiles pump stops auto-triggering once the streak reaches
+   * FILE_WATCHER_EMBED_DRAIN_MAX_FAILURES, so a failing provider cannot spin the 5s pump
+   * in a perpetual claim→fail→reset→warn loop.
    */
   private async drainPendingEmbeddings(): Promise<void> {
-    if (this.draining) return;
+    if (this.draining || this.stopped) return;
     const provider = this.embeddingProvider;
     if (!provider || !this.vecAvailable) return;
     this.draining = true;
     try {
       const MAX_DRAIN_BATCHES = FILE_WATCHER_EMBED_DRAIN_MAX_BATCHES;
+      let progressed = false;
       for (let i = 0; i < MAX_DRAIN_BATCHES; i++) {
+        if (this.stopped) break;
         const embedded = await backfillFileEmbeddings(this.db, provider);
-        if (embedded === 0) break;            // nothing pending (or batch failed → next cycle retries)
-        await new Promise(r => setTimeout(r, 50)); // yield between GPU batches
+        if (embedded > 0) {
+          progressed = true;
+          await new Promise(r => setTimeout(r, 50)); // yield between GPU batches
+          continue;
+        }
+        break; // embedded === 0 → genuinely done OR batch failed; settle the streak below
+      }
+      if (!this.stopped) {
+        // Healthy if we embedded anything this cycle, or nothing remains to do. A failure
+        // streak accrues ONLY when zero progress was made AND work still remains (the spin
+        // condition: claim → all-fail → reset-to-pending → return 0).
+        if (progressed || this.pendingFileEmbeddings() === 0) {
+          this.drainFailureStreak = 0;
+        } else {
+          this.drainFailureStreak++;
+        }
       }
     } catch (err) {
       samsDebug.warn('watcher', 'Pending embedding drain failed (non-fatal)', {

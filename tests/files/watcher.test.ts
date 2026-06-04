@@ -15,6 +15,7 @@ import {
   DEFAULT_FILE_AUTHORITY_PATTERNS,
 } from '../../src/constants.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import type { EmbeddingProvider } from '../../src/types.js';
 
 let db: Database;
 let testDir: string;
@@ -276,5 +277,70 @@ describe('CP-049 C-05 — watcher embed-drain + pending-count pump', () => {
     expect(complete.c).toBe(3);
     expect(vec.c).toBe(3); // exactly 3 — no duplicate vec rows
     watcher.stop();
+  });
+
+  test('backoff: pump stops auto-triggering after MAX consecutive failed drains; a real edit resets the streak', async () => {
+    db.exec('CREATE TABLE vec_project_files (rowid INTEGER PRIMARY KEY, chunk_embedding BLOB)');
+    // Failing provider: embedDocumentBatch returns all-null → backfill resets rows to 'pending'
+    // and returns 0 (sustained failure). Without the breaker, the 5s pump would spin forever.
+    let batchCalls = 0;
+    const failing: EmbeddingProvider = {
+      embedDocument: async () => null,
+      embedQuery: async () => null,
+      embedDocumentBatch: async (texts: string[]) => { batchCalls++; return texts.map(() => null); },
+      dimensions: 768,
+      modelId: 'failing',
+    };
+    const watcher = new FileWatcher({
+      db, projectPath: testDir,
+      excludePatterns: DEFAULT_FILE_EXCLUDE_PATTERNS,
+      includePatterns: DEFAULT_FILE_INCLUDE_PATTERNS,
+      codeExtensions: [],
+      debounceMs: 0,
+      embeddingProvider: failing,
+      categorySuffixes: DEFAULT_FILE_CATEGORY_SUFFIXES,
+      authorityPatterns: DEFAULT_FILE_AUTHORITY_PATTERNS,
+      vecAvailable: true,
+    });
+    db.exec(`INSERT INTO project_file_manifest (id, file_path, file_hash, file_mtime, file_size) VALUES (1,'fail.md','h',1,1)`);
+    db.exec(`INSERT INTO project_files (id, file_id, section_key, section_hash, chunk_index, chunk_content, embedding_status) VALUES (1,1,'a','ha',0,'c','pending')`);
+
+    // Each quiet tick triggers a drain that fails; the streak increments and the pump backs off.
+    for (let i = 0; i < 6; i++) {
+      watcher.processQuietFiles();
+      await new Promise(r => setTimeout(r, 40)); // let the async drain settle the streak
+    }
+    const callsAtBackoff = batchCalls;
+    expect(callsAtBackoff).toBe(3); // FILE_WATCHER_EMBED_DRAIN_MAX_FAILURES — no attempts after backoff
+    // The chunk is still pending (never embedded) but the pump no longer spins.
+    expect((db.prepare("SELECT COUNT(*) AS c FROM project_files WHERE embedding_status='pending'").get() as { c: number }).c).toBe(1);
+
+    // Further quiet ticks: backed off → no new attempts.
+    watcher.processQuietFiles();
+    await new Promise(r => setTimeout(r, 40));
+    expect(batchCalls).toBe(callsAtBackoff);
+
+    // A real edit (toProcess > 0) clears the streak → the drain re-attempts.
+    writeFileSync(join(testDir, 'real.md'), '# Real\nnew content');
+    watcher.queueFile('real.md');
+    watcher.processQuietFiles();
+    await new Promise(r => setTimeout(r, 40));
+    expect(batchCalls).toBeGreaterThan(callsAtBackoff);
+    watcher.stop();
+  });
+
+  test('shutdown guard: stop() blocks subsequent drains (no embed, no throw)', async () => {
+    db.exec('CREATE TABLE vec_project_files (rowid INTEGER PRIMARY KEY, chunk_embedding BLOB)');
+    const provider = new MockEmbeddingProvider();
+    const watcher = createEmbeddingWatcher(provider, true, 0);
+    db.exec(`INSERT INTO project_file_manifest (id, file_path, file_hash, file_mtime, file_size) VALUES (1,'s.md','h',1,1)`);
+    db.exec(`INSERT INTO project_files (id, file_id, section_key, section_hash, chunk_index, chunk_content, embedding_status) VALUES (1,1,'a','ha',0,'c','pending')`);
+
+    watcher.stop(); // sets stopped = true
+    expect(() => watcher.processQuietFiles()).not.toThrow(); // post-stop tick is inert (no COUNT, no drain)
+    await new Promise(r => setTimeout(r, 40));
+
+    expect(provider.embedDocumentBatchCalls.length).toBe(0); // no drain ran
+    expect((db.prepare("SELECT embedding_status FROM project_files WHERE id=1").get() as { embedding_status: string }).embedding_status).toBe('pending');
   });
 });
