@@ -7,11 +7,15 @@
  * Flow:
  * 1. Role guard: only user messages trigger activation
  * 2. Short message guard: skip if < 10 characters
- * 3. Critical entry monitor (§6.11.0) — always runs first
- * 4. If first message (not session_injected): return critical entries only
- * 5. Standard activation: detect → score → gate → format → log
- * 6. Performance guard: abort if > 200ms (§6.11.5)
+ * 3. Step 1 — Critical entry monitor (§6.11.0): runs when critical_monitor_enabled (default ON)
+ * 4. Step 2 — If first message (not session_injected): return critical entries only
+ * 5. Step 3a — Semantic activation (detect → score → gate): runs ONLY when activation_mode !== 'disabled'
+ * 6. Step 3b — Assembly (always runs): merge critical + surviving → budget → format → log
+ * 7. Performance guard: abort if > 200ms (§6.11.5)
  *
+ * ⚠ CP-047 Rev 3: the critical monitor and semantic Mode 2 are decoupled. The whole engine
+ *   returns early ONLY in the all-off quadrant (activation_mode 'disabled' AND
+ *   critical_monitor_enabled false). Default posture = semantic off, monitor on.
  * ⚠ Post-compaction: reset ALL injection_log still_in_context = 0 for session
  * ⚠ Per-notification token budget ~500 tokens — NOT a fixed entry count
  * ⚠ 200ms performance budget — abort and log warning if exceeded
@@ -50,6 +54,10 @@ import type { ScoredCandidate } from './scoring.js';
  * @param configuredMode Configured activation mode (default: hybrid)
  * @param vecAvailable Whether sqlite-vec extension is loaded (required for semantic queries)
  * @param notificationBudget Per-notification token budget (CP-050: from config.activation_notification_budget; constant fallback)
+ * @param criticalMonitorEnabled CP-047 Rev 3: critical-entry monitor enable flag (from
+ *        config.critical_monitor_enabled; default true). Orthogonal to configuredMode —
+ *        when true, the structural mid-session foundational-change monitor runs even while
+ *        semantic activation (configuredMode) is 'disabled'.
  * @returns ActivationResult if activation fires, null otherwise
  */
 export async function checkActivation(
@@ -63,6 +71,7 @@ export async function checkActivation(
   configuredMode?: ActivationMode,
   vecAvailable?: boolean,
   notificationBudget?: number,
+  criticalMonitorEnabled?: boolean,
 ): Promise<ActivationResult | null> {
   const startTime = performance.now();
 
@@ -78,15 +87,28 @@ export async function checkActivation(
     embeddingProvider != null,
     vecAvailable ?? true,
   );
-  if (mode === 'disabled') return null;
+
+  // CP-047 Rev 3: the critical-entry monitor is ORTHOGONAL to semantic activation_mode.
+  // Default ON (structural mid-session freshness); semantic Mode 2 is governed by `mode`.
+  const monitorEnabled = criticalMonitorEnabled ?? true;
+
+  // Truly off only when BOTH the semantic mode is 'disabled' AND the monitor is off
+  // (the all-off quadrant). Otherwise the monitor (Step 1/3b) still runs.
+  if (mode === 'disabled' && !monitorEnabled) return null;
 
   // ─── Step 1: Critical entry monitor (§6.11.0) ─────
-  // Always runs BEFORE standard activation (HM-06-003)
-  const criticalEntries = checkCriticalEntries(db, sessionState);
+  // Runs BEFORE standard activation (HM-06-003). CP-047 Rev 3: gated by
+  // critical_monitor_enabled (default ON) — skipped only when the monitor is off.
+  const criticalEntries = monitorEnabled ? checkCriticalEntries(db, sessionState) : [];
 
-  // Update last_critical_check_at — use SQLite-compatible format (space separator)
-  // to match state_entries.modified_at which uses datetime('now') → 'YYYY-MM-DD HH:MM:SS'
-  sessionState.last_critical_check_at = new Date().toISOString().replace('T', ' ').split('.')[0];
+  // CP-047 Rev 3 (R3): advance last_critical_check_at ONLY when the monitor drained
+  // (zero pending criticals). Holding the cursor while entries are pending lets the
+  // still_in_context dedup re-surface a >LIMIT 5 / >token-budget overflow across
+  // subsequent turns — no silent permanent drop. SQLite-compatible format (space
+  // separator) matches state_entries.modified_at ('YYYY-MM-DD HH:MM:SS').
+  if (criticalEntries.length === 0) {
+    sessionState.last_critical_check_at = new Date().toISOString().replace('T', ' ').split('.')[0];
+  }
 
   // Performance check
   if (performance.now() - startTime > ACTIVATION_BUDGET_MS) {
@@ -113,68 +135,80 @@ export async function checkActivation(
     };
   }
 
-  // ─── Step 3: Standard activation ──────────────────
-  let stimulusCandidates;
+  // ─── Step 3a: Semantic activation (detect → score → gate) ──
+  // CP-047 Rev 3: gated on semantic mode. When activation_mode is 'disabled' (default —
+  // semantic Mode 2 hibernated), this entire block is skipped and `surviving` stays empty;
+  // Step 3b below still assembles any critical-monitor entries (so mid-session foundational
+  // changes surface even with semantic activation off).
+  let surviving: ScoredCandidate[] = [];
 
-  if (turns && turns.length > 0) {
-    // CP-016: Turn-based detection with dual paths
-    stimulusCandidates = await detectStimulusFromTurns(
-      db, turns, sessionState, embeddingProvider ?? null, mode,
+  if (mode !== 'disabled') {
+    let stimulusCandidates;
+
+    if (turns && turns.length > 0) {
+      // CP-016: Turn-based detection with dual paths
+      stimulusCandidates = await detectStimulusFromTurns(
+        db, turns, sessionState, embeddingProvider ?? null, mode,
+      );
+    } else {
+      // Legacy: message-based detection
+      const allMessages = recentMessages ? [...recentMessages, message] : [message];
+      stimulusCandidates = detectStimulus(db, allMessages, sessionState);
+    }
+
+    // Performance check
+    if (performance.now() - startTime > ACTIVATION_BUDGET_MS) {
+      samsDebug.warn('activation', `Activation check exceeded ${ACTIVATION_BUDGET_MS}ms budget, skipped`);
+      return null;
+    }
+
+    // Score candidates (mode-aware)
+    const scored: ScoredCandidate[] = stimulusCandidates.map(c =>
+      scoreActivation(c, sessionState, mode),
     );
-  } else {
-    // Legacy: message-based detection
-    const allMessages = recentMessages ? [...recentMessages, message] : [message];
-    stimulusCandidates = detectStimulus(db, allMessages, sessionState);
+
+    // CP-035: Score diagnostic logging — top candidates before and after gating
+    if (scored.length > 0) {
+      const sortedByScore = [...scored].sort((a, b) => b.effective_activation - a.effective_activation);
+      const top5 = sortedByScore.slice(0, 5);
+      samsDebug.debug('activation', 'Score distribution (top 5 pre-gate)', {
+        scores: top5.map(c => ({
+          id: c.entry_id,
+          title: c.title?.slice(0, 50),
+          effective: +c.effective_activation.toFixed(4),
+          raw: +c.activation_score.toFixed(4),
+          kw: +c.keyword_score.toFixed(4),
+          subj: +c.subject_bonus.toFixed(2),
+          trigger: +c.trigger_match.toFixed(1),
+          sources: c.match_sources.join('+'),
+        })),
+        threshold: ACTIVATION_THRESHOLD,
+        aboveThreshold: scored.filter(c => c.effective_activation >= ACTIVATION_THRESHOLD).length,
+        totalScored: scored.length,
+      });
+    }
+
+    // Apply gates (awareness already in SQL, novelty + threshold gates here)
+    surviving = applyGates(db, scored, sessionState, embeddingProvider, vecAvailable);
+
+    // CP-035: Log surviving candidates after all gates
+    if (surviving.length > 0) {
+      samsDebug.debug('activation', 'Candidates surviving all gates', {
+        count: surviving.length,
+        entries: surviving.map(c => ({
+          id: c.entry_id,
+          title: c.title?.slice(0, 50),
+          effective: +c.effective_activation.toFixed(4),
+        })),
+      });
+    }
   }
 
-  // Performance check
-  if (performance.now() - startTime > ACTIVATION_BUDGET_MS) {
-    samsDebug.warn('activation', `Activation check exceeded ${ACTIVATION_BUDGET_MS}ms budget, skipped`);
-    return null;
-  }
-
-  // Score candidates (mode-aware)
-  const scored: ScoredCandidate[] = stimulusCandidates.map(c =>
-    scoreActivation(c, sessionState, mode),
-  );
-
-  // CP-035: Score diagnostic logging — top candidates before and after gating
-  if (scored.length > 0) {
-    const sortedByScore = [...scored].sort((a, b) => b.effective_activation - a.effective_activation);
-    const top5 = sortedByScore.slice(0, 5);
-    samsDebug.debug('activation', 'Score distribution (top 5 pre-gate)', {
-      scores: top5.map(c => ({
-        id: c.entry_id,
-        title: c.title?.slice(0, 50),
-        effective: +c.effective_activation.toFixed(4),
-        raw: +c.activation_score.toFixed(4),
-        kw: +c.keyword_score.toFixed(4),
-        subj: +c.subject_bonus.toFixed(2),
-        trigger: +c.trigger_match.toFixed(1),
-        sources: c.match_sources.join('+'),
-      })),
-      threshold: ACTIVATION_THRESHOLD,
-      aboveThreshold: scored.filter(c => c.effective_activation >= ACTIVATION_THRESHOLD).length,
-      totalScored: scored.length,
-    });
-  }
-
-  // Apply gates (awareness already in SQL, novelty + threshold gates here)
-  const surviving = applyGates(db, scored, sessionState, embeddingProvider, vecAvailable);
-
-  // CP-035: Log surviving candidates after all gates
-  if (surviving.length > 0) {
-    samsDebug.debug('activation', 'Candidates surviving all gates', {
-      count: surviving.length,
-      entries: surviving.map(c => ({
-        id: c.entry_id,
-        title: c.title?.slice(0, 50),
-        effective: +c.effective_activation.toFixed(4),
-      })),
-    });
-  }
-
-  // Merge critical entries with standard activation results
+  // ─── Step 3b: Assembly (ALWAYS runs) ──────────────
+  // CP-047 Rev 3: merge critical-monitor entries with any surviving semantic candidates.
+  // NOT gated on mode — mid-session foundational changes must surface via the critical
+  // monitor even when semantic Mode 2 is disabled. With surviving=[] (semantic off / no
+  // hits), this assembles critical-only; the length check handles "nothing changed".
   const allCandidates: ActivationCandidate[] = [
     ...criticalEntries,
     ...surviving.map(toActivationCandidate),
@@ -197,9 +231,14 @@ export async function checkActivation(
 
   if (included.length === 0) return null;
 
-  // Derive topic from highest-scoring entry
+  // Derive topic from highest-scoring entry.
+  // CP-047 Rev 3 (D-R3): a monitor-only notice (no surviving semantic candidates) is a
+  // structural state-change alert, not topic-relevance — frame it as 'critical_state_change',
+  // matching the first-message critical path (Step 2).
   const topicMessages = recentMessages ? [...recentMessages, message] : [message];
-  const topic = deriveTopic(included[0], topicMessages);
+  const topic = (surviving.length === 0 && criticalEntries.length > 0)
+    ? 'critical_state_change'
+    : deriveTopic(included[0], topicMessages);
 
   const notificationText = formatActivationNotification(
     included, totalQualifying, topic,

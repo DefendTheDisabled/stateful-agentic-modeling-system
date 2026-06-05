@@ -23,6 +23,7 @@ import type { ActivationMode, EmbeddingDevice } from '../types.js';
 import {
   DEFAULT_MAX_INJECTION_TOKENS,
   DEFAULT_ACTIVATION_MODE,
+  DEFAULT_CRITICAL_MONITOR_ENABLED,
   DEFAULT_FILE_INCLUDE_PATTERNS,
   DEFAULT_FILE_EXCLUDE_PATTERNS,
   DEFAULT_FILE_CATEGORY_SUFFIXES,
@@ -51,8 +52,12 @@ export interface SamsConfig {
   debug_verbose: boolean;
   /** Master switch for SAMS hooks (default: true) */
   hook_enabled: boolean;
-  /** Activation detection mode (default: 'hybrid') */
+  /** Activation detection mode (default: 'disabled' — Mode 2 hibernated, CP-047) */
   activation_mode: ActivationMode;
+  /** CP-047 Rev 3: critical-entry monitor enable flag (default: true). Orthogonal to
+   *  activation_mode — keeps the structural mid-session foundational-change notice ON even
+   *  while semantic Mode 2 (activation_mode) is hibernated ('disabled'). */
+  critical_monitor_enabled: boolean;
   /** Max tokens for Mode 1 injection (default: 25000) */
   injection_max_tokens: number;
   /** Tier 1 fraction of injection budget (default: 0.25) */
@@ -116,6 +121,7 @@ const CONFIG_DEFAULTS: SamsConfig = {
   debug_verbose: false,
   hook_enabled: true,
   activation_mode: DEFAULT_ACTIVATION_MODE,
+  critical_monitor_enabled: DEFAULT_CRITICAL_MONITOR_ENABLED,
   injection_max_tokens: DEFAULT_MAX_INJECTION_TOKENS,
   tier1_budget_ratio: 0.25,
   tier1_budget_cap: 6000,
@@ -387,6 +393,7 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     debug_verbose: mergeBoolean(config.debug_verbose, overrides.debug_verbose),
     hook_enabled: mergeBoolean(config.hook_enabled, overrides.hook_enabled),
     activation_mode: mergeActivationMode(config.activation_mode, overrides.activation_mode),
+    critical_monitor_enabled: mergeBoolean(config.critical_monitor_enabled, overrides.critical_monitor_enabled),
     injection_max_tokens: mergeNumber(config.injection_max_tokens, overrides.injection_max_tokens, 1000, 200000),
     tier1_budget_ratio: mergeNumber(config.tier1_budget_ratio, overrides.tier1_budget_ratio, 0.0, 1.0),
     tier1_budget_cap: mergeNumber(config.tier1_budget_cap, overrides.tier1_budget_cap, 0, 100000),

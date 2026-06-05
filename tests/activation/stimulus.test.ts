@@ -420,13 +420,20 @@ describe('detectStimulus', () => {
 // ─── checkCriticalEntries ───────────────────────────────────
 
 describe('checkCriticalEntries', () => {
+  // Fixtures use production-realistic `modified_at`: SQLite space-format ('YYYY-MM-DD HH:MM:SS'),
+  // as written by the schema DEFAULT/trigger and every write path (datetime('now')) — production
+  // never stores ISO-'T' modified_at. Cursors (last_critical_check_at / last_activity_at) are left
+  // ISO-'T' on purpose, to exercise the CP-047 Rev 3 audit-fix normalization: the engine's
+  // null→last_activity_at fallback is ISO-'T' (session.ts toISOString), so checkCriticalEntries
+  // must normalize the cursor to space-format before the lexical `modified_at > :cursor` compare.
+  // (Pre-fix, these fixtures used ISO-'T' modified_at too, which masked the cross-format defect.)
   test('detects foundational entries modified since last check', () => {
     insertActivationEntry(db, {
       entry_id: 'crit-001',
       title: 'Discovery deadline: March 15, 2026',
       content: 'All discovery must be completed by March 15, 2026.',
       foundational: 1,
-      modified_at: '2026-03-12T12:00:00',
+      modified_at: '2026-03-12 12:00:00',
     });
 
     const ctx = makeSessionContext({
@@ -445,7 +452,7 @@ describe('checkCriticalEntries', () => {
       title: 'Core constraint',
       content: 'Budget cap for expert witnesses.',
       injection_priority: 'ALWAYS_LOADED',
-      modified_at: '2026-03-12T12:00:00',
+      modified_at: '2026-03-12 12:00:00',
     });
 
     const ctx = makeSessionContext({
@@ -463,7 +470,7 @@ describe('checkCriticalEntries', () => {
       title: 'Old constraint',
       content: 'This was modified before the check.',
       foundational: 1,
-      modified_at: '2026-03-12T08:00:00',
+      modified_at: '2026-03-12 08:00:00',
     });
 
     const ctx = makeSessionContext({
@@ -480,7 +487,7 @@ describe('checkCriticalEntries', () => {
       title: 'New foundational entry',
       content: 'Just created in another session.',
       foundational: 1,
-      modified_at: '2026-03-12T10:30:00',
+      modified_at: '2026-03-12 10:30:00',
     });
 
     const ctx = makeSessionContext({
@@ -500,7 +507,7 @@ describe('checkCriticalEntries', () => {
       content: 'No longer valid.',
       foundational: 1,
       epistemic_status: 'eliminated',
-      modified_at: '2026-03-12T12:00:00',
+      modified_at: '2026-03-12 12:00:00',
     });
 
     const ctx = makeSessionContext({
@@ -519,7 +526,7 @@ describe('checkCriticalEntries', () => {
         title: `Foundational entry ${i}`,
         content: `Content for foundational entry ${i}.`,
         foundational: 1,
-        modified_at: `2026-03-12T12:0${i}:00`,
+        modified_at: `2026-03-12 12:0${i}:00`,
       });
     }
 

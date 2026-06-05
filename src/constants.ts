@@ -243,6 +243,16 @@ export const ACTIVATION_WEIGHT_PROFILES = {
  *  `'trigger'`/`'semantic'`/`'hybrid'` to re-enable Mode 2; revival is Phase 3. */
 export const DEFAULT_ACTIVATION_MODE = 'disabled' as const;
 
+/** Default for the critical-entry monitor (§6.11.0, CP-047 Rev 3).
+ *  ORTHOGONAL to `activation_mode`: the critical-entry monitor is a structural mid-session
+ *  freshness mechanism (it surfaces a `foundational`/`ALWAYS_LOADED` entry that CHANGES
+ *  mid-session and isn't already in context) — NOT semantic/FTS5 relevance matching. It
+ *  stays ON by default even though semantic Mode 2 (`activation_mode`) is hibernated
+ *  (`'disabled'`). Set `critical_monitor_enabled` to `false` in sams.json to silence
+ *  mid-session critical notices entirely (the all-off quadrant requires both
+ *  `activation_mode:'disabled'` AND `critical_monitor_enabled:false`). */
+export const DEFAULT_CRITICAL_MONITOR_ENABLED = true;
+
 /** Default read-type tool whitelist for stimulus extraction (§6.11.1, CP-016) */
 export const DEFAULT_ACTIVATION_READ_TOOLS = [
   'read', 'grep', 'glob', 'session_read', 'session_search', 'webfetch',

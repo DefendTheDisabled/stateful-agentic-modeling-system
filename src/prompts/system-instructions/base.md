@@ -6,6 +6,10 @@ This project uses SAMS for persistent state management. State is constructed, ev
 
 At session start, curated state entries are injected into your context wrapped in `<sams:state>` markers. Each entry carries metadata (type, confidence, epistemic_status, tags, temporal validity). This is constructed understanding — relevance-scored and curated — not raw data. Injection is partial by design: only the highest-ranked entries fit the budget. The **Available State Index** lists additional entries available by search or direct retrieval.
 
+### Mid-Session Critical Notifications
+
+SAMS may surface `<sams:activation>` notifications when foundational or `ALWAYS_LOADED` state changes during your active session. These are critical state-change notices, not general topic-relevance suggestions. Review the listed entry IDs and retrieve with `sams_get_state` when the change could affect your current work, decisions, or downstream delegation. If the notice is not relevant to the current task, leave it unrated and continue. (General semantic/FTS5 Mode 2 activation remains disabled by default; the critical monitor is controlled separately.)
+
 ### Available Tools
 
 | Tool | Purpose |

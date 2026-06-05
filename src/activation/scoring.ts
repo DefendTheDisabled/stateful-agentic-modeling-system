@@ -95,10 +95,13 @@ export function candidateHasUsableTriggers(triggersJson: string | null): boolean
  * Get the weight profile for an activation mode (§6.11.2, CP-016).
  */
 export function getWeightProfile(activationMode: ActivationMode): { trigger: number; keyword: number; semantic: number } {
-  // CP-047: `'disabled'` is grouped with `'trigger'` for type-completeness only — it is
-  // UNREACHABLE from production. checkActivation() returns at the `if (mode === 'disabled')
-  // return null` guard (engine.ts) before scoreActivation() — the sole caller of
-  // getWeightProfile — is ever reached. A disabled session produces zero activations.
+  // CP-047 Rev 3: `'disabled'` is grouped with `'trigger'` for type-completeness only — it is
+  // UNREACHABLE from production. scoreActivation (the sole caller of getWeightProfile) runs only
+  // inside the engine's Step 3a, which is gated on `mode !== 'disabled'` (engine.ts), so
+  // getWeightProfile is never invoked with `'disabled'`. Under Rev 3 the engine no longer returns
+  // unconditionally on `'disabled'` (it still runs the critical-entry monitor, §6.11.0, when
+  // mode === 'disabled'), but the semantic scoring path stays gated off → this branch remains
+  // dead. A disabled session produces zero semantic activations.
   if (activationMode === 'trigger' || activationMode === 'disabled') {
     return { ...ACTIVATION_WEIGHT_PROFILES.trigger };
   }

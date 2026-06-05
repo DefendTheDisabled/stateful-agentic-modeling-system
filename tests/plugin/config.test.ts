@@ -62,6 +62,7 @@ describe('resolveConfig', () => {
 
     expect(config.hook_enabled).toBe(true);
     expect(config.activation_mode).toBe('disabled'); // CP-047: default hibernates Mode 2
+    expect(config.critical_monitor_enabled).toBe(true); // CP-047 Rev 3: monitor default-ON (orthogonal)
     expect(config.injection_max_tokens).toBe(25000);
     expect(config.tier1_budget_ratio).toBe(0.25);
     expect(config.tier1_budget_cap).toBe(6000);
@@ -229,6 +230,66 @@ describe('resolveConfig', () => {
     const config = resolveConfig(tempDir);
     expect(config.file_category_suffixes.todo_registry).toBe('.custom-registry');
     expect(config.file_category_suffixes.roadmap).toBe('.custom-roadmap');
+  });
+});
+
+// ─── CP-047 Rev 3: critical_monitor_enabled config (Test Spec 6) ─────────────
+
+describe('CP-047 Rev 3 — critical_monitor_enabled config', () => {
+  let tempDir: string;
+  const savedEnv: Record<string, string | undefined> = {};
+  beforeEach(() => { savedEnv.XDG_CONFIG_HOME = process.env.XDG_CONFIG_HOME; });
+  afterEach(() => {
+    if (tempDir) removeTempDir(tempDir);
+    if (savedEnv.XDG_CONFIG_HOME !== undefined) process.env.XDG_CONFIG_HOME = savedEnv.XDG_CONFIG_HOME;
+    else delete process.env.XDG_CONFIG_HOME;
+  });
+
+  function resolveWith(json: Record<string, unknown> | null): SamsConfig {
+    tempDir = createTempDir('crit-monitor');
+    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config'); // isolate from any global config
+    if (json) writeFileSync(join(tempDir, 'sams.json'), JSON.stringify(json));
+    return resolveConfig(tempDir);
+  }
+
+  test('defaults to true when unset; activation_mode default stays disabled (orthogonal)', () => {
+    const config = resolveWith(null);
+    expect(config.critical_monitor_enabled).toBe(true);
+    expect(config.activation_mode).toBe('disabled'); // semantic stays hibernated independently
+  });
+
+  test('explicit false from sams.json is honored', () => {
+    expect(resolveWith({ critical_monitor_enabled: false }).critical_monitor_enabled).toBe(false);
+  });
+
+  test('string-boolean "false" coerces to false (mergeBoolean)', () => {
+    expect(resolveWith({ critical_monitor_enabled: 'false' }).critical_monitor_enabled).toBe(false);
+  });
+
+  test('string-boolean "true" coerces to true (mergeBoolean)', () => {
+    expect(resolveWith({ critical_monitor_enabled: 'true' }).critical_monitor_enabled).toBe(true);
+  });
+
+  test('invalid type falls back to the default (true)', () => {
+    expect(resolveWith({ critical_monitor_enabled: 'not-a-bool' }).critical_monitor_enabled).toBe(true);
+  });
+
+  test('appears in the effective_config_snapshot (auto-carried via Object.entries)', () => {
+    const { db } = createTestDb();
+    try {
+      writeEffectiveConfigSnapshot(db, { ...CONFIG_DEFAULTS, critical_monitor_enabled: false });
+      const row = db.query<{ value: string }, [string]>(
+        'SELECT value FROM effective_config_snapshot WHERE key = ?',
+      ).get('critical_monitor_enabled');
+      expect(row?.value).toBe('false'); // boolean serialized via String() → "false"
+    } finally {
+      cleanupDb(db);
+    }
+  });
+
+  test('NOT added to CONFIG_PROJECT_META_KEYS (brand-new field was never seeded — count stays 20)', () => {
+    expect(CONFIG_PROJECT_META_KEYS).not.toContain('critical_monitor_enabled');
+    expect(CONFIG_PROJECT_META_KEYS.length).toBe(20);
   });
 });
 
@@ -538,6 +599,8 @@ describe('CP-050 threading static-check', () => {
     expect(getContextThreads.length).toBe(2);
     // checkActivation: activation_notification_budget threaded.
     expect(m).toMatch(/this\.deps\.resolvedConfig\?\.activation_notification_budget/);
+    // CP-047 Rev 3: checkActivation also threads critical_monitor_enabled (the 11th arg).
+    expect(m).toMatch(/this\.deps\.resolvedConfig\?\.critical_monitor_enabled/);
     // maintenance options: passive-decay config threaded.
     expect(m).toMatch(/config:\s*this\.deps\.resolvedConfig/);
   });

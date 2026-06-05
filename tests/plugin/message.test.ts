@@ -769,6 +769,47 @@ describe('MessageHandler — CP-051 exclusion gate + identity (Change 1/2)', () 
     expect(injectionCount('ses_excl_activity', ['initial', 'activation'])).toBe(0);
     expect(context.session_injected).toBe(false);
   });
+
+  // ─── CP-047 Rev 3 (R5): the default-ON critical monitor must respect the exclusion gate ──
+  test('R5 invariant: the default-ON critical monitor does NOT bypass the CP-051 exclusion gate', async () => {
+    // A changed foundational/ALWAYS_LOADED entry the monitor WOULD surface mid-session
+    // (proven fireable by the non-excluded mirror below). CP-047 Rev 3 keeps the critical
+    // monitor ON by default (CONFIG_DEFAULTS.critical_monitor_enabled === true), so this
+    // guards that the new switch is NOT routed around the CP-051 gate (message.ts:209-223).
+    db.prepare(`
+      INSERT INTO state_entries (
+        entry_id, type, title, content, triggers, tags, section,
+        subject_type, subject_id, confidence, epistemic_status,
+        injection_priority, foundational, actor_type, actor_id,
+        modified_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'agent', 'test', ?, ?)
+    `).run(
+      'r5-crit', 'decision', 'Foundational change', 'A foundational entry changed mid-session.',
+      null, null, null, null, null, 0.9, 'asserted',
+      'ALWAYS_LOADED', 1, '2026-01-01T00:00:00', '2026-01-01T00:00:00',
+    );
+
+    // Mirror (control): a NON-excluded agent on a mid-session turn DOES get a critical_monitor
+    // row — proves the monitor is live and the entry is fireable in this exact setup.
+    const live = sessionManager.getOrCreateSession(db, 'ses_r5_live', '/test/project').context;
+    live.session_injected = true;
+    live.cachedInjectionMarkdown = '';                  // non-null → routes to handleNormalTurn (activation)
+    live.last_critical_check_at = '2020-01-01T00:00:00'; // cursor behind the entry's modified_at
+    await handler.handleTransform({}, makeOutputMsgs([userMsg('a normal mid-session turn here', 'ses_r5_live', 'build')]));
+    expect(injectionCount('ses_r5_live', ['critical_monitor'])).toBeGreaterThan(0);
+
+    // Excluded agent (associate-fresh), identical setup → the gate returns before checkActivation
+    // → ZERO rows of EVERY activation type, regardless of critical_monitor_enabled.
+    const excl = sessionManager.getOrCreateSession(db, 'ses_r5_excl', '/test/project').context;
+    excl.session_injected = true;
+    excl.cachedInjectionMarkdown = '';
+    excl.last_critical_check_at = '2020-01-01T00:00:00';
+    const out = makeOutputMsgs([userMsg('a normal mid-session turn here', 'ses_r5_excl', 'associate-fresh')]);
+    const result = await handler.handleTransform({}, out);
+
+    expect(injectionCount('ses_r5_excl', ['initial', 'activation', 'critical_monitor'])).toBe(0);
+    expect(result.messages).toHaveLength(1); // nothing unshifted/pushed for the excluded agent
+  });
 });
 
 describe('MessageHandler — CP-051 cold-start sentinel (Change 5 / C5.1)', () => {

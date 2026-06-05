@@ -99,7 +99,7 @@ export interface MessageHandlerDeps {
   sessionDb?: Database | null;
   /** Whether sqlite-vec extension is available */
   vecAvailable?: boolean;
-  /** Configured activation mode (default: 'hybrid', CP-016) */
+  /** Configured activation mode (default: 'disabled' — Mode 2 hibernated, CP-047; CP-016) */
   activationMode?: ActivationMode;
   /** Read-type tool whitelist for stimulus extraction (CP-016) */
   readToolWhitelist?: Set<string>;
@@ -649,6 +649,7 @@ export class MessageHandler {
         this.deps.activationMode ?? DEFAULT_ACTIVATION_MODE,
         this.deps.vecAvailable ?? false,
         this.deps.resolvedConfig?.activation_notification_budget,  // CP-050 (1e): constant fallback in engine
+        this.deps.resolvedConfig?.critical_monitor_enabled ?? true,  // CP-047 Rev 3: critical monitor (default ON)
       );
 
       if (result?.activated && result.notification_text) {

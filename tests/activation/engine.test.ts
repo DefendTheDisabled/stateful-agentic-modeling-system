@@ -122,12 +122,15 @@ function seedFtsBackground(db: Database): void {
  * tests pass no embedding provider, so the old 'hybrid' default already degraded to 'trigger'
  * (resolveActivationMode → 'trigger' when embeddings/vec are unavailable). Forcing the mode
  * here decouples the mechanic tests from the (now disabled) default.
+ *
+ * CP-047 Rev 3: forwards args[10] (criticalMonitorEnabled) so callers can exercise the new
+ * 11th param; when unset it stays undefined → the engine defaults the monitor ON.
  */
 function checkActivationEnabled(
   ...args: Parameters<typeof checkActivation>
 ): ReturnType<typeof checkActivation> {
   const mode = args[7] ?? 'trigger';
-  return checkActivation(args[0], args[1], args[2], args[3], args[4], args[5], args[6], mode, args[8], args[9]);
+  return checkActivation(args[0], args[1], args[2], args[3], args[4], args[5], args[6], mode, args[8], args[9], args[10]);
 }
 
 // ─── Test Suite ─────────────────────────────────────────────
@@ -781,14 +784,19 @@ describe('activation_notification_budget governs notification fill', () => {
   });
 });
 
-// ─── CP-047: Mode 2 Hibernation — 'disabled' short-circuit (Test Spec 1) ────
+// ─── CP-047 Rev 3: component-level Mode 2 hibernation (semantic off, monitor orthogonal) ──
+// 'disabled' hibernates ONLY semantic Mode 2 (Step 3a). The critical-entry monitor is
+// governed by the orthogonal critical_monitor_enabled flag (default ON). The engine returns
+// early at the top ONLY in the all-off quadrant (mode 'disabled' AND criticalMonitorEnabled
+// false). Committed Test Spec 1's monitor-suppression test is migrated here (Test Spec 3).
 
-describe("CP-047: activation_mode 'disabled' short-circuits the engine", () => {
-  test("disabled → checkActivation returns null with 0 activation injection_log rows", async () => {
-    // Seed entries that WOULD fire under an active mode (trigger match + FTS background),
-    // so a null result proves the 'disabled' short-circuit (engine.ts §6.11 line-81 guard),
-    // not an absence of candidates. checkActivation is the exact engine entry message.ts
-    // invokes from handleActivation; here we pass mode 'disabled' as the production config would.
+describe("CP-047 Rev 3: 'disabled' hibernates semantic Mode 2; critical monitor is orthogonal", () => {
+  test("disabled (monitor default-ON) → a trigger-match STANDARD entry does NOT fire; 0 rows", async () => {
+    // Seed a NON-foundational entry that WOULD fire under an active mode (trigger + FTS bg).
+    // Under Rev 3, mode 'disabled' skips Step 3a (semantic), so it cannot fire. The monitor
+    // is default-ON, but this entry is not foundational/ALWAYS_LOADED → checkCriticalEntries
+    // returns [] → Step 3b assembles nothing → null. (Proves semantic-off WITHOUT disabling
+    // the monitor; the null comes from an empty 3b assembly, NOT a top-level short-circuit.)
     seedFtsBackground(db);
     insertActivationEntry(db, {
       entry_id: 'disabled-std-001',
@@ -821,7 +829,8 @@ describe("CP-047: activation_mode 'disabled' short-circuits the engine", () => {
     expect(control).not.toBeNull();
     expect(control!.activated).toBe(true);
 
-    // The line-81 guard returns BEFORE any logActivations() call → zero activation rows.
+    // Semantic Step 3a skipped → no standard candidate logged; monitor found nothing
+    // foundational → zero activation AND zero critical_monitor rows.
     const disabledRows = db.prepare(
       `SELECT COUNT(*) AS cnt FROM injection_log
        WHERE session_id = ? AND injection_type IN ('activation', 'critical_monitor')`,
@@ -829,10 +838,12 @@ describe("CP-047: activation_mode 'disabled' short-circuits the engine", () => {
     expect(disabledRows.cnt).toBe(0);
   });
 
-  test("disabled suppresses even the critical-entry monitor (returns before §6.11.0)", async () => {
-    // A changed foundational entry normally fires the critical monitor on the first message;
-    // the line-81 guard precedes the critical monitor AND the last_critical_check_at update,
-    // so 'disabled' suppresses both.
+  test("all-off quadrant (disabled + criticalMonitorEnabled=false) → null, 0 rows, cursor unchanged (Test Spec 3)", async () => {
+    // CP-047 Rev 3 migration of the committed Test Spec 1 monitor-suppression test. Under
+    // Rev 3 the monitor defaults ON, so 'disabled' ALONE no longer suppresses a changed
+    // foundational entry. Passing the new 11th arg criticalMonitorEnabled=false reaches the
+    // all-off quadrant — the top guard (mode==='disabled' && !monitorEnabled) returns BEFORE
+    // Step 1, so the monitor never runs and last_critical_check_at is never written.
     insertActivationEntry(db, {
       entry_id: 'disabled-crit-001',
       title: 'Filing deadline extended',
@@ -842,7 +853,7 @@ describe("CP-047: activation_mode 'disabled' short-circuits the engine", () => {
     });
 
     const ctx = makeSessionContext({
-      session_id: 'ses-disabled-crit',
+      session_id: 'ses-alloff-crit',
       session_injected: false, // first-message critical-monitor path
       last_activity_at: '2026-03-12T09:00:00',
       last_critical_check_at: '2026-03-12T09:00:00',
@@ -851,17 +862,305 @@ describe("CP-047: activation_mode 'disabled' short-circuits the engine", () => {
 
     const result = await checkActivation(
       db, 'What is our current status?', 'user', ctx,
-      undefined, undefined, null, 'disabled',
+      undefined, undefined, null, 'disabled', undefined, undefined, false,
     );
 
     expect(result).toBeNull();
-    // Short-circuit precedes the last_critical_check_at write → unchanged.
+    // All-off top guard precedes the last_critical_check_at write → unchanged.
     expect(ctx.last_critical_check_at).toBe(before);
 
     const rows = db.prepare(
       `SELECT COUNT(*) AS cnt FROM injection_log
        WHERE session_id = ? AND injection_type IN ('activation', 'critical_monitor')`,
-    ).get('ses-disabled-crit') as { cnt: number };
+    ).get('ses-alloff-crit') as { cnt: number };
     expect(rows.cnt).toBe(0);
+  });
+});
+
+// ─── CP-047 Rev 3: critical monitor decoupled from semantic Mode 2 ──────────
+// The decisive behaviors: (a) mid-session foundational changes still surface via the
+// monitor while semantic Mode 2 is 'disabled' (Step 3b always runs); (b) the R3
+// advance-iff-drained cursor drains a >LIMIT 5 / >budget overflow across turns with no loss.
+
+describe('CP-047 Rev 3: critical monitor decoupled from semantic Mode 2', () => {
+  function rowCount(sessionId: string, type: 'activation' | 'critical_monitor'): number {
+    return (db.prepare(
+      `SELECT COUNT(*) AS cnt FROM injection_log WHERE session_id = ? AND injection_type = ?`,
+    ).get(sessionId, type) as { cnt: number }).cnt;
+  }
+  function loggedEntryIds(sessionId: string, type: 'activation' | 'critical_monitor'): Set<string> {
+    const rows = db.prepare(
+      `SELECT DISTINCT se.entry_id AS eid
+       FROM injection_log il JOIN state_entries se ON se.id = il.state_entry_id
+       WHERE il.session_id = ? AND il.injection_type = ?`,
+    ).all(sessionId, type) as { eid: string }[];
+    return new Set(rows.map(r => r.eid));
+  }
+
+  // ── Test Spec 1 (THE key guard): mid-session critical fires with semantic disabled ──
+  test('non-first-message: changed foundational fires critical_monitor with ZERO activation rows (default config)', async () => {
+    insertActivationEntry(db, {
+      entry_id: 'r3-crit-key',
+      title: 'Filing deadline extended',
+      content: 'Discovery deadline extended to April 1, 2026.',
+      foundational: 1,
+      modified_at: '2026-03-12T11:00:00',
+    });
+
+    // Default production posture: session already injected (mid-session), semantic 'disabled',
+    // critical monitor default-ON (11th arg omitted → engine default true). This guards the
+    // 3b-assembly regression: gating ALL of Step 3 would kill the monitor from message 2 on.
+    const ctx = makeSessionContext({
+      session_id: 'ses-r3-key',
+      session_injected: true,
+      last_critical_check_at: '2026-03-12T09:00:00',
+    });
+
+    const result = await checkActivation(
+      db, 'Continue the analysis where we left off', 'user', ctx,
+      undefined, undefined, null, 'disabled',
+    );
+
+    expect(result).not.toBeNull();
+    expect(result!.activated).toBe(true);
+    expect(result!.entries.map(e => e.entry_id)).toContain('r3-crit-key');
+    expect(rowCount('ses-r3-key', 'critical_monitor')).toBe(1);
+    expect(rowCount('ses-r3-key', 'activation')).toBe(0);
+    // D-R3: monitor-only notice framed as a structural change, not topic-relevance.
+    expect(result!.notification_text).toContain('topic="critical_state_change"');
+  });
+
+  // ── Audit FIX 1 (timestamp-format guard): null cursor + space-format modified_at ──
+  // Regression for the cross-format lexical compare in checkCriticalEntries: when
+  // last_critical_check_at is null the fallback is last_activity_at (ISO 'T' format), but
+  // state_entries.modified_at is SQLite space-format. Without the .replace('T',' ') normalize, a
+  // same-day changed foundational entry sorts as "older" (space 0x20 < 'T' 0x54) and is silently
+  // missed on the first/fallback check. (Existing Spec-1 used a non-null ISO cursor + ISO
+  // modified_at, so it never exercised this fallback path.)
+  test('null cursor falls back to last_activity_at; space-format modified_at still fires (FIX 1)', async () => {
+    insertActivationEntry(db, {
+      entry_id: 'r3-tsfmt-key',
+      title: 'Foundational changed same-day',
+      content: 'A foundational entry changed earlier today, space-format modified_at.',
+      foundational: 1,
+      modified_at: '2026-03-12 11:00:00', // SQLite space-format (as datetime('now') writes)
+    });
+
+    // Cursor null → engine falls back to last_activity_at (stored ISO 'T' per session.ts).
+    const ctx = makeSessionContext({
+      session_id: 'ses-r3-tsfmt',
+      session_injected: true,
+      last_critical_check_at: null,
+      last_activity_at: '2026-03-12T09:00:00',
+    });
+
+    const result = await checkActivation(
+      db, 'Continue our work from earlier', 'user', ctx,
+      undefined, undefined, null, 'disabled',
+    );
+
+    expect(result).not.toBeNull();
+    expect(result!.activated).toBe(true);
+    expect(result!.entries.map(e => e.entry_id)).toContain('r3-tsfmt-key');
+    expect(rowCount('ses-r3-tsfmt', 'critical_monitor')).toBe(1);
+  });
+
+  // ── Test Spec 2: default = monitor-on, semantic-off ──
+  test('default config: foundational change fires (monitor); a trigger entry that WOULD fire under trigger-mode does NOT', async () => {
+    seedFtsBackground(db); // meaningful BM25 for the trigger entry
+    insertActivationEntry(db, {
+      entry_id: 'r3-foundational',
+      title: 'Case caption corrected',
+      content: 'The case caption was corrected in the master docket.',
+      foundational: 1,
+      modified_at: '2026-03-12T11:00:00',
+    });
+    insertActivationEntry(db, {
+      entry_id: 'r3-trigger-std',
+      title: 'Deposition preparation guide',
+      content: 'Comprehensive guide for deposition preparation steps.',
+      triggers: '["deposition preparation"]',
+      confidence: 0.95,
+      epistemic_status: 'verified',
+    });
+
+    const msg = 'We must begin deposition preparation right away today';
+
+    // Semantic disabled (default), monitor default-on.
+    const ctx = makeSessionContext({
+      session_id: 'ses-r3-default',
+      session_injected: true,
+      last_critical_check_at: '2026-03-12T09:00:00',
+    });
+    const result = await checkActivation(db, msg, 'user', ctx, undefined, undefined, null, 'disabled');
+
+    expect(result).not.toBeNull();
+    const ids = result!.entries.map(e => e.entry_id);
+    expect(ids).toContain('r3-foundational');     // monitor fires
+    expect(ids).not.toContain('r3-trigger-std');  // semantic suppressed
+    expect(rowCount('ses-r3-default', 'activation')).toBe(0);
+
+    // Control: under 'trigger' mode the SAME standard entry DOES fire (proves it is fireable).
+    const control = await checkActivation(
+      db, msg, 'user',
+      makeSessionContext({ session_id: 'ses-r3-default-ctrl', session_injected: true, last_critical_check_at: '2026-03-12T09:00:00' }),
+      undefined, undefined, null, 'trigger',
+    );
+    expect(control!.entries.map(e => e.entry_id)).toContain('r3-trigger-std');
+  });
+
+  // ── Test Spec 5: active mode still works (semantic + critical can co-fire) ──
+  test('active mode: semantic fires (activation rows) and co-fires with the critical monitor', async () => {
+    seedFtsBackground(db);
+    insertActivationEntry(db, {
+      entry_id: 'r3-co-foundational',
+      title: 'Protective order entered',
+      content: 'A protective order governing confidential exhibits was entered.',
+      foundational: 1,
+      modified_at: '2026-03-12T11:00:00',
+    });
+    insertActivationEntry(db, {
+      entry_id: 'r3-co-trigger',
+      title: 'Deposition preparation guide',
+      content: 'Comprehensive guide for deposition preparation steps.',
+      triggers: '["deposition preparation"]',
+      confidence: 0.95,
+      epistemic_status: 'verified',
+    });
+
+    const ctx = makeSessionContext({
+      session_id: 'ses-r3-active',
+      session_injected: true,
+      last_critical_check_at: '2026-03-12T09:00:00',
+    });
+
+    const result = await checkActivation(
+      db, 'Time to start deposition preparation for the hearings', 'user', ctx,
+      undefined, undefined, null, 'trigger',
+    );
+
+    expect(result).not.toBeNull();
+    const ids = result!.entries.map(e => e.entry_id);
+    expect(ids).toContain('r3-co-foundational'); // monitor
+    expect(ids).toContain('r3-co-trigger');      // semantic
+    expect(rowCount('ses-r3-active', 'critical_monitor')).toBeGreaterThan(0);
+    expect(rowCount('ses-r3-active', 'activation')).toBeGreaterThan(0);
+  });
+
+  // ── Test Spec 4a: cursor advances when monitor drains (no pending) ──
+  test('cursor: advances when the monitor drains (no pending criticals)', async () => {
+    const ctx = makeSessionContext({
+      session_id: 'ses-r3-drain-empty',
+      session_injected: true,
+      last_critical_check_at: '2026-03-12T09:00:00',
+    });
+    const before = ctx.last_critical_check_at;
+
+    const result = await checkActivation(
+      db, 'Just a normal message with no critical changes', 'user', ctx,
+      undefined, undefined, null, 'disabled',
+    );
+
+    expect(result).toBeNull();                            // nothing to surface
+    expect(ctx.last_critical_check_at).not.toBe(before);  // drained → cursor advanced
+  });
+
+  // ── Test Spec 4b: cursor held while pending; >5 drains across turns with no loss ──
+  test('cursor: >5 changed foundational entries drain across turns with no loss (LIMIT 5 held)', async () => {
+    for (let i = 1; i <= 7; i++) {
+      insertActivationEntry(db, {
+        entry_id: `r3-drain-${i}`,
+        title: `Foundational change ${i}`,
+        content: `Foundational entry ${i} changed mid-session.`,
+        foundational: 1,
+        modified_at: `2026-03-12T11:00:0${i}`, // 11:00:01 .. 11:00:07 (distinct, deterministic)
+      });
+    }
+
+    const ctx = makeSessionContext({
+      session_id: 'ses-r3-drain5',
+      session_injected: true,
+      last_critical_check_at: '2026-03-12T09:00:00',
+    });
+
+    // Turn 1: LIMIT 5 caps the monitor at 5 of 7; cursor HELD (pending remain → R3).
+    const t1 = await checkActivation(db, 'turn one mid-session message', 'user', ctx, undefined, undefined, null, 'disabled');
+    expect(t1).not.toBeNull();
+    expect(ctx.last_critical_check_at).toBe('2026-03-12T09:00:00'); // held while pending
+    expect(loggedEntryIds('ses-r3-drain5', 'critical_monitor').size).toBe(5);
+
+    // Turn 2: the remaining 2 surface (the 5 already logged are excluded by the dedup).
+    const t2 = await checkActivation(db, 'turn two mid-session message', 'user', ctx, undefined, undefined, null, 'disabled');
+    expect(t2).not.toBeNull();
+    expect(loggedEntryIds('ses-r3-drain5', 'critical_monitor').size).toBe(7); // all 7 — no loss
+
+    // Turn 3: fully drained → null and cursor advances.
+    const t3 = await checkActivation(db, 'turn three mid-session message', 'user', ctx, undefined, undefined, null, 'disabled');
+    expect(t3).toBeNull();
+    expect(ctx.last_critical_check_at).not.toBe('2026-03-12T09:00:00'); // drained → advanced
+  });
+
+  // ── Test Spec 4c: token-budget drain — un-included criticals re-surface next turn ──
+  test('cursor: a tiny notification budget drains criticals across turns with no loss', async () => {
+    for (let i = 1; i <= 3; i++) {
+      insertActivationEntry(db, {
+        entry_id: `r3-tb-${i}`,
+        title: `Foundational budget change ${i}`,
+        content: `Foundational entry ${i} changed; needs surfacing now.`,
+        foundational: 1,
+        modified_at: `2026-03-12T11:00:0${i}`,
+      });
+    }
+
+    const ctx = makeSessionContext({
+      session_id: 'ses-r3-tb',
+      session_injected: true,
+      last_critical_check_at: '2026-03-12T09:00:00',
+    });
+
+    // Tiny budget (90 tokens) caps how many fit per turn; un-included criticals are NOT logged
+    // (cursor held) → re-surface next turn. fillTokenBudget always includes ≥1, so ≤3 turns drain.
+    const seen = new Set<string>();
+    for (let turn = 0; turn < 5; turn++) {
+      const r = await checkActivation(
+        db, `budget turn ${turn} mid-session message`, 'user', ctx,
+        undefined, undefined, null, 'disabled', undefined, 90,
+      );
+      if (r === null) break;
+      for (const e of r.entries) seen.add(e.entry_id);
+    }
+    expect(seen).toEqual(new Set(['r3-tb-1', 'r3-tb-2', 'r3-tb-3'])); // all surfaced, none lost
+  });
+
+  // ── Test Spec 4d: compaction-reset interaction — reset re-opens the dedup gate ──
+  test('cursor/compaction: resetInjectionLogForCompaction lets a held critical re-surface', async () => {
+    insertActivationEntry(db, {
+      entry_id: 'r3-compact',
+      title: 'Foundational change pre-compaction',
+      content: 'A foundational entry changed before compaction.',
+      foundational: 1,
+      modified_at: '2026-03-12T11:00:00',
+    });
+
+    const ctx = makeSessionContext({
+      session_id: 'ses-r3-compact',
+      session_injected: true,
+      last_critical_check_at: '2026-03-12T09:00:00',
+    });
+
+    // Turn 1: critical fires and is logged still_in_context=1; cursor HELD at 09:00 (R3 —
+    // pending non-empty). Under the OLD unconditional advance this would jump past 11:00.
+    const t1 = await checkActivation(db, 'pre-compaction message here', 'user', ctx, undefined, undefined, null, 'disabled');
+    expect(t1!.entries.map(e => e.entry_id)).toContain('r3-compact');
+    expect(ctx.last_critical_check_at).toBe('2026-03-12T09:00:00');
+
+    // Compaction wipes context → still_in_context=0 for the session (cursor still held at 09:00).
+    resetInjectionLogForCompaction(db, 'ses-r3-compact');
+
+    // Turn 2 (post-reset): dedup gate re-opened + cursor still behind modified_at → re-surfaces.
+    // (Fails under the old unconditional-advance cursor, which would have moved past 11:00.)
+    const t2 = await checkActivation(db, 'post-compaction message here', 'user', ctx, undefined, undefined, null, 'disabled');
+    expect(t2).not.toBeNull();
+    expect(t2!.entries.map(e => e.entry_id)).toContain('r3-compact');
   });
 });

@@ -50,6 +50,7 @@ on_behalf_of_actor_id: <your agent designation — e.g., "Principal-Opus">
 Rate these events:
 - **Mode 3 deliberate retrievals** — rate entries that **actually informed your work**; if a search or direct-get returned entries you didn't use, leave them unrated
 - **Mode 1 entries you actively used** — injected entries that directly informed decisions (0.7-1.0) or provided useful background (0.4-0.69)
+- **Critical `<sams:activation>` notices** — when a critical state-change notice causes you to retrieve or materially use an entry, rate the entry according to its actual contribution; if you only observed or ignored the notice, leave it unrated.
 
 Per rating: `entry_id`, `useful_score` (0.0–1.0), `retrieval_mode` (`context`, `activation`, `search`, `direct_get`). Optional: `reason`.
 

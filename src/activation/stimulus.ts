@@ -672,7 +672,11 @@ export function checkCriticalEntries(
   db: Database,
   sessionState: SessionContext,
 ): ActivationCandidate[] {
-  const lastCheck = sessionState.last_critical_check_at || sessionState.last_activity_at;
+  // CP-047 Rev 3 (audit fix): normalize to SQLite space-format before the lexical `modified_at > ?`.
+  // last_activity_at is stored ISO-'T' (session.ts) while state_entries.modified_at is space-format
+  // (datetime('now')); a cross-format compare (space 0x20 < 'T' 0x54) mis-sorts same-day entries on
+  // the first/fallback check (before the engine writes a space-format cursor), silently missing them.
+  const lastCheck = (sessionState.last_critical_check_at || sessionState.last_activity_at).replace('T', ' ');
 
   const sql = `
     SELECT se.id, se.entry_id, se.title, se.type, se.compact_summary,

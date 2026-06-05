@@ -47,7 +47,7 @@ Scan your session work for these epistemic events — not all apply every time. 
 | **Connection** | Previously unrelated concepts now linked | `sams_write` — synthesis entry with cross-references |
 | **Elimination** | A possibility is ruled out | `sams_update` — set `epistemic_status: 'eliminated'` |
 
-Retrieval creates a recognition feedback loop: when you pull an entry (Mode 1 injection, or a Mode 3 `sams_search`/`sams_get_state`) and engage it, assess whether your current work confirms, contradicts, extends, connects to, or eliminates it.
+Retrieval and critical notices create a recognition feedback loop: when you engage an entry from Mode 1 injection, a Mode 3 `sams_search`/`sams_get_state` pull, or a critical `<sams:activation>` notice, assess whether your current work confirms, contradicts, extends, connects to, or eliminates it.
 
 ---
 
