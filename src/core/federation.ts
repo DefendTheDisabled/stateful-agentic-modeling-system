@@ -13,6 +13,7 @@ import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { applyFederationPragmas, applyConnectionPragmas } from './database.js';
+import { runMigrations } from './migrations.js';
 import type { ProjectRegistration, RegistryEntryType } from '../types.js';
 
 /** Federation DDL — Based on Appendix A (CP-028) */
@@ -490,6 +491,10 @@ export function openTargetDb(dbPath: string): Database {
   const db = new Database(dbPath);
   // Apply full project DB pragmas (trusted_schema, recursive_triggers, etc.)
   applyConnectionPragmas(db);
+  // CP-053 C-07: bring the target DB to the current schema BEFORE any cross-project
+  // write, so a migrated local project can never write against a not-yet-migrated
+  // remote schema (closes the staged-rollout window). Migrations are idempotent/guarded.
+  runMigrations(db);
   targetDbCache.set(dbPath, db);
   return db;
 }

@@ -466,3 +466,128 @@ describe('Golden Dataset Seeding', () => {
     expect(metaMap['embedding_dimensions']).toBe('768');
   });
 });
+
+describe('CP-052/CP-053: FTS trigger column-scoping (v9) + executor/director rename (v10)', () => {
+  test('CP-052 v9: state_entries_fts_update is column-scoped after migrations', () => {
+    const m = new Database(':memory:');
+    applySchema(m);
+    runMigrations(m);
+    const sql = m.query<{ sql: string }, []>(
+      "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='state_entries_fts_update'",
+    ).get()?.sql ?? '';
+    expect(sql).toContain('AFTER UPDATE OF');
+    expect(sql).toContain('title, content, section, tags, triggers');
+    m.close();
+  });
+
+  test('CP-052 v9: migration column-scopes a pre-existing unqualified FTS trigger', () => {
+    const m = new Database(':memory:');
+    applySchema(m);
+    // Simulate the pre-v9 unqualified trigger on a DB stamped through v8.
+    m.exec('DROP TRIGGER IF EXISTS state_entries_fts_update');
+    m.exec(`CREATE TRIGGER state_entries_fts_update AFTER UPDATE ON state_entries BEGIN
+              INSERT INTO state_entries_fts(state_entries_fts, rowid, title, content, section, tags, triggers)
+              VALUES ('delete', old.id, old.title, old.content, old.section, old.tags, old.triggers);
+              INSERT INTO state_entries_fts(rowid, title, content, section, tags, triggers)
+              VALUES (new.id, new.title, new.content, new.section, new.tags, new.triggers);
+            END`);
+    for (let v = 1; v <= 8; v++) {
+      m.exec(`INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (${v}, 'pre-v9')`);
+    }
+    const before = m.query<{ sql: string }, []>(
+      "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='state_entries_fts_update'",
+    ).get()?.sql ?? '';
+    expect(before).toContain('AFTER UPDATE ON state_entries'); // unqualified
+
+    const r = runMigrations(m);
+    expect(r.success).toBe(true);
+
+    const after = m.query<{ sql: string }, []>(
+      "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='state_entries_fts_update'",
+    ).get()?.sql ?? '';
+    expect(after).toContain('AFTER UPDATE OF title, content, section, tags, triggers');
+    m.close();
+  });
+
+  test('CP-052 v9: a non-FTS-column UPDATE does not fire the FTS trigger (no crash, no churn)', () => {
+    const m = new Database(':memory:');
+    applySchema(m);
+    runMigrations(m);
+    m.exec(
+      `INSERT INTO state_entries (entry_id, type, content, actor_type, executor_session_id)
+       VALUES ('e-fts', 'decision', 'alpha findings', 'agent', 'ses_x')`,
+    );
+    // Provenance-only (non-FTS) update must NOT fire the column-scoped FTS trigger → no SQLITE_CORRUPT_VTAB.
+    expect(() => {
+      m.exec(`UPDATE state_entries SET director_session_id='ses_dir' WHERE entry_id='e-fts'`);
+    }).not.toThrow();
+    const hits = m.query<{ c: number }, []>(
+      "SELECT count(*) AS c FROM state_entries_fts WHERE state_entries_fts MATCH 'alpha'",
+    ).get()!.c;
+    expect(hits).toBe(1); // content still indexed, unchanged
+    m.close();
+  });
+
+  test('CP-053 v10: renames columns + indexes on an existing DB, preserving data', () => {
+    const m = new Database(':memory:');
+    applySchema(m);
+    // Simulate a pre-v10 DB: roll columns/indexes back to the old names, stamp through v9.
+    m.exec('DROP INDEX IF EXISTS idx_entries_executor_session');
+    m.exec('DROP INDEX IF EXISTS idx_entries_director_session');
+    m.exec('ALTER TABLE state_entries RENAME COLUMN executor_session_id TO source_session_id');
+    m.exec('ALTER TABLE state_entries RENAME COLUMN director_session_id TO authoring_session_id');
+    m.exec('CREATE INDEX idx_entries_source_session ON state_entries(source_session_id) WHERE source_session_id IS NOT NULL');
+    m.exec('CREATE INDEX idx_entries_authoring_session ON state_entries(authoring_session_id) WHERE authoring_session_id IS NOT NULL');
+    for (let v = 1; v <= 9; v++) {
+      m.exec(`INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (${v}, 'pre-v10')`);
+    }
+    m.exec(
+      `INSERT INTO state_entries (entry_id, type, content, actor_type, source_session_id, authoring_session_id)
+       VALUES ('e-ren', 'decision', 'x', 'agent', 'ses_exec', 'ses_dir')`,
+    );
+
+    const r = runMigrations(m);
+    expect(r.success).toBe(true);
+    expect(r.current_version).toBeGreaterThanOrEqual(10);
+
+    const cols = new Set(
+      m.query<{ name: string }, []>("SELECT name FROM pragma_table_info('state_entries')").all().map(c => c.name),
+    );
+    expect(cols.has('executor_session_id')).toBe(true);
+    expect(cols.has('director_session_id')).toBe(true);
+    expect(cols.has('source_session_id')).toBe(false);
+    expect(cols.has('authoring_session_id')).toBe(false);
+
+    const row = m.query<{ executor_session_id: string | null; director_session_id: string | null }, []>(
+      "SELECT executor_session_id, director_session_id FROM state_entries WHERE entry_id='e-ren'",
+    ).get();
+    expect(row?.executor_session_id).toBe('ses_exec'); // data preserved through rename
+    expect(row?.director_session_id).toBe('ses_dir');
+
+    const idx = m.query<{ name: string }, []>(
+      `SELECT name FROM sqlite_master WHERE type='index' AND name IN
+       ('idx_entries_executor_session','idx_entries_director_session','idx_entries_source_session','idx_entries_authoring_session')`,
+    ).all().map(i => i.name).sort();
+    expect(idx).toEqual(['idx_entries_director_session', 'idx_entries_executor_session']);
+    m.close();
+  });
+
+  test('CP-053 v10: guarded migration is a clean no-op on a fresh DB; state_lineage left untouched (DD-9)', () => {
+    const m = new Database(':memory:');
+    applySchema(m); // CORE_DDL already has the executor/director columns
+    const r = runMigrations(m); // v10 guard must skip the RENAME (old columns absent) without error
+    expect(r.success).toBe(true);
+    expect(r.current_version).toBeGreaterThanOrEqual(10);
+    const cols = new Set(
+      m.query<{ name: string }, []>("SELECT name FROM pragma_table_info('state_entries')").all().map(c => c.name),
+    );
+    expect(cols.has('executor_session_id')).toBe(true);
+    expect(cols.has('director_session_id')).toBe(true);
+    // CP-053 DD-9: state_lineage.source_session_id is deliberately NOT renamed.
+    const lineageCols = new Set(
+      m.query<{ name: string }, []>("SELECT name FROM pragma_table_info('state_lineage')").all().map(c => c.name),
+    );
+    expect(lineageCols.has('source_session_id')).toBe(true);
+    m.close();
+  });
+});

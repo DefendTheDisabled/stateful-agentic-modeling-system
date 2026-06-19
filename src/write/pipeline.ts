@@ -84,8 +84,8 @@ export async function processWritePipeline(
   // Actor attribution: on_behalf_of_* → logical attribution (§4.1)
   const actorType = input.on_behalf_of_actor_type ? 'agent' : (sessionContext ? 'agent' : 'agent');
   const actorId = input.on_behalf_of_actor_id ?? sessionContext?.agent_name ?? 'unknown';
-  const authoringSessionId = input.on_behalf_of_session_id ?? sessionContext?.session_id ?? null;
-  const sourceSessionId = sessionContext?.session_id ?? null;
+  const directorSessionId = input.on_behalf_of_session_id ?? sessionContext?.session_id ?? null;
+  const executorSessionId = sessionContext?.session_id ?? null;
 
   // ─── Step 4: Compute estimated_tokens ─────────────────────────
   const estimatedTokens = Math.ceil(input.content.length / 4);
@@ -119,7 +119,7 @@ export async function processWritePipeline(
     samsDebug.info('write', 'Write pipeline result', { action: 'REINFORCE', entryId: hashMatch.entry_id, type: input.type, title: (title ?? '').substring(0, 60) });
     return reinforceEntry(db, hashMatch.id, hashMatch.entry_id, hashMatch.title,
       hashMatch.version, 1.0, 'Exact content hash match (SHA-256)',
-      actorType, actorId, authoringSessionId, sessionContext);
+      actorType, actorId, directorSessionId, sessionContext);
   }
 
   // ─── Step 9: Generate embedding (BEFORE transaction!) ─────────
@@ -141,7 +141,7 @@ export async function processWritePipeline(
     return reinforceEntry(db, audnDecision.matchedEntryId!, audnDecision.matchedEntryEntryId!,
       audnDecision.matchedEntryTitle, audnDecision.matchedEntryVersion!,
       audnDecision.similarity ?? 1.0, audnDecision.reason,
-      actorType, actorId, authoringSessionId, sessionContext);
+      actorType, actorId, directorSessionId, sessionContext);
   }
 
   if (audnDecision.action === 'MERGE_SUGGESTED') {
@@ -150,7 +150,7 @@ export async function processWritePipeline(
     // Log NO_OP in audit, return suggestion to agent (§4.3 AUDN Action Mapping)
     logAudit(db, 'NO_OP', null, input.content, null,
       audnDecision.similarity, audnDecision.reason,
-      actorType, actorId, authoringSessionId);
+      actorType, actorId, directorSessionId);
 
     return {
       entry_id: '', // No entry created
@@ -213,7 +213,7 @@ export async function processWritePipeline(
       `INSERT INTO state_entries (
         entry_id, type, section, title, content, compact_summary, estimated_tokens,
         valid_at, invalid_at, expired_at,
-        source_session_id, authoring_session_id,
+        executor_session_id, director_session_id,
         actor_type, actor_id,
         subject_type, subject_id,
         epistemic_status, foundational, confidence, confidence_source,
@@ -226,7 +226,7 @@ export async function processWritePipeline(
       ) VALUES (
         $entry_id, $type, $section, $title, $content, $compact_summary, $estimated_tokens,
         $valid_at, NULL, NULL,
-        $source_session_id, $authoring_session_id,
+        $executor_session_id, $director_session_id,
         $actor_type, $actor_id,
         $subject_type, $subject_id,
         $epistemic_status, $foundational, $confidence, $confidence_source,
@@ -247,8 +247,8 @@ export async function processWritePipeline(
       $compact_summary: compactSummary,
       $estimated_tokens: estimatedTokens,
       $valid_at: validAt,
-      $source_session_id: sourceSessionId,
-      $authoring_session_id: authoringSessionId,
+      $executor_session_id: executorSessionId,
+      $director_session_id: directorSessionId,
       $actor_type: actorType,
       $actor_id: actorId,
       $subject_type: input.subject_type ?? null,
@@ -277,13 +277,13 @@ export async function processWritePipeline(
     db.run(
       `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, new_value, actor_type, actor_id, session_id)
        VALUES (?, 'WRITE', 1, 'content', ?, ?, ?, ?)`,
-      [newId, input.content, actorType, actorId, authoringSessionId]
+      [newId, input.content, actorType, actorId, directorSessionId]
     );
 
     // INSERT write_audit_log
     logAudit(db, 'CREATE', newId, input.content, null,
       null, 'New entry created via sams_write pipeline',
-      actorType, actorId, authoringSessionId);
+      actorType, actorId, directorSessionId);
 
     // INSERT embedding into vec_state_entries (if available)
     if (embedding) {

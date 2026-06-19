@@ -714,3 +714,34 @@ describe('mergeEntries', () => {
     expect(['HIGH_MERGE_GENERATION', 'LOW_SOURCE_COHERENCE']).toContain(r3.warning!.type);
   });
 });
+
+// ─── CP-052 C-04: updateEntry recreates the FTS trigger column-scoped ──────────
+
+describe('CP-052: updateEntry keeps the FTS trigger column-scoped (C-04 must-fix)', () => {
+  test('after a content update, state_entries_fts_update is recreated column-scoped (not unqualified)', async () => {
+    const w = await writeEntry(db, {
+      type: 'observation',
+      content: 'Original content for trigger check.',
+      title: 'T',
+    }, provider);
+
+    const upd = await updateEntry(db, {
+      entry_id: w.entry_id,
+      version: 1,
+      content: 'Revised content for trigger check.',
+    }, provider);
+    expect(upd.fields_changed).toContain('content');
+
+    const sql = db.query<{ sql: string }, []>(
+      "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='state_entries_fts_update'",
+    ).get()?.sql ?? '';
+    // The recreate must be the column-scoped form, NOT the unqualified `AFTER UPDATE ON`.
+    expect(sql).toContain('AFTER UPDATE OF title, content, section, tags, triggers');
+    expect(sql).not.toContain('AFTER UPDATE ON state_entries');
+
+    // A subsequent provenance-only (non-FTS) raw UPDATE must not fire the trigger → no crash.
+    expect(() => {
+      db.exec(`UPDATE state_entries SET director_session_id='ses_dir' WHERE entry_id='${w.entry_id}'`);
+    }).not.toThrow();
+  });
+});

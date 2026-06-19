@@ -52,8 +52,8 @@ CREATE TABLE IF NOT EXISTS state_entries (
     expired_at              TEXT,
     created_at              TEXT    NOT NULL DEFAULT (datetime('now')),
     modified_at             TEXT    NOT NULL DEFAULT (datetime('now')),
-    source_session_id       TEXT,
-    authoring_session_id    TEXT,
+    executor_session_id     TEXT,
+    director_session_id     TEXT,
     actor_type              TEXT    NOT NULL CHECK (actor_type IN ('agent','user','icm','system')),
     actor_id                TEXT,
     subject_type            TEXT    CHECK (subject_type IN (
@@ -401,7 +401,8 @@ CREATE TRIGGER IF NOT EXISTS state_entries_fts_delete AFTER DELETE ON state_entr
     VALUES ('delete', old.id, old.title, old.content, old.section, old.tags, old.triggers);
 END;
 
-CREATE TRIGGER IF NOT EXISTS state_entries_fts_update AFTER UPDATE ON state_entries BEGIN
+CREATE TRIGGER IF NOT EXISTS state_entries_fts_update
+AFTER UPDATE OF title, content, section, tags, triggers ON state_entries BEGIN
     INSERT INTO state_entries_fts(state_entries_fts, rowid, title, content, section, tags, triggers)
     VALUES ('delete', old.id, old.title, old.content, old.section, old.tags, old.triggers);
     INSERT INTO state_entries_fts(rowid, title, content, section, tags, triggers)
@@ -457,8 +458,8 @@ CREATE INDEX IF NOT EXISTS idx_entries_current_type ON state_entries(type, secti
 CREATE INDEX IF NOT EXISTS idx_entries_current_section ON state_entries(section) WHERE invalid_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_entries_injection_current ON state_entries(injection_priority, type) WHERE invalid_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_entries_temporal ON state_entries(valid_at, invalid_at);
-CREATE INDEX IF NOT EXISTS idx_entries_source_session ON state_entries(source_session_id) WHERE source_session_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_entries_authoring_session ON state_entries(authoring_session_id) WHERE authoring_session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_entries_executor_session ON state_entries(executor_session_id) WHERE executor_session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_entries_director_session ON state_entries(director_session_id) WHERE director_session_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_entries_actor ON state_entries(actor_type, actor_id);
 CREATE INDEX IF NOT EXISTS idx_entries_supersedes ON state_entries(supersedes_id) WHERE supersedes_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_entries_modified ON state_entries(modified_at DESC);

@@ -107,7 +107,7 @@ export async function writeEntry(
     const existingMetadata = input as any;
     const metadataObj: Record<string, unknown> = {};
     if (currentProjectId) metadataObj.source_project_id = currentProjectId;
-    if (sessionContext?.session_id) metadataObj.source_session_id = sessionContext.session_id;
+    if (sessionContext?.session_id) metadataObj.source_executor_session_id = sessionContext.session_id;
     metadataObj.cross_project = true;
 
     // Store metadata as a field the pipeline can use
@@ -394,7 +394,8 @@ export async function updateEntry(
 
     // Recreate the trigger for future operations
     db.exec(`
-      CREATE TRIGGER IF NOT EXISTS state_entries_fts_update AFTER UPDATE ON state_entries BEGIN
+      CREATE TRIGGER IF NOT EXISTS state_entries_fts_update
+      AFTER UPDATE OF title, content, section, tags, triggers ON state_entries BEGIN
         INSERT INTO state_entries_fts(state_entries_fts, rowid, title, content, section, tags, triggers)
         VALUES ('delete', old.id, old.title, old.content, old.section, old.tags, old.triggers);
         INSERT INTO state_entries_fts(rowid, title, content, section, tags, triggers)
@@ -586,7 +587,7 @@ export async function supersedeEntry(
   const actorType = input.on_behalf_of_actor_type ? 'agent' : 'agent';
   const actorId = input.on_behalf_of_actor_id ?? sessionContext?.agent_name ?? 'unknown';
   const sessionId = input.on_behalf_of_session_id ?? sessionContext?.session_id ?? null;
-  const sourceSessionId = sessionContext?.session_id ?? null;
+  const executorSessionId = sessionContext?.session_id ?? null;
   const sessionIndex = sessionContext?.session_index ?? null;
 
   // Derive injection_priority from old entry's type/section or inherit ALWAYS_LOADED (FIX-M-SUPERSEDE)
@@ -656,7 +657,7 @@ export async function supersedeEntry(
     const insertResult = db.query<{ id: number }, any[]>(
       `INSERT INTO state_entries (
         entry_id, type, section, title, content, compact_summary, estimated_tokens,
-        valid_at, source_session_id, authoring_session_id,
+        valid_at, executor_session_id, director_session_id,
         actor_type, actor_id, subject_type, subject_id,
         epistemic_status, foundational, confidence, confidence_source,
         merge_generation, injection_priority, version,
@@ -679,7 +680,7 @@ export async function supersedeEntry(
       ) RETURNING id`
     ).get(
       newEntryId, oldEntry.type, section, title, input.new_content, compactSummary, estimatedTokens,
-      sourceSessionId, sessionId,
+      executorSessionId, sessionId,
       actorType, actorId, subjectType, subjectId,
       epistemicStatus, oldEntry.foundational, confidence, confidenceSource,
       newInjectionPriority,
@@ -961,7 +962,7 @@ export async function mergeEntries(
   const actorType = input.on_behalf_of_actor_type ? 'agent' : 'agent';
   const actorId = input.on_behalf_of_actor_id ?? sessionContext?.agent_name ?? 'unknown';
   const sessionId = input.on_behalf_of_session_id ?? input.session_id ?? sessionContext?.session_id ?? null;
-  const sourceSessionId = sessionContext?.session_id ?? null;
+  const executorSessionId = sessionContext?.session_id ?? null;
   const sessionIndex = sessionContext?.session_index ?? null;
 
   // Compute hash and embedding BEFORE transaction (HM-02-001)
@@ -1021,7 +1022,7 @@ export async function mergeEntries(
     const insertResult = db.query<{ id: number }, any[]>(
       `INSERT INTO state_entries (
         entry_id, type, section, title, content, compact_summary, estimated_tokens,
-        valid_at, source_session_id, authoring_session_id,
+        valid_at, executor_session_id, director_session_id,
         actor_type, actor_id, subject_type, subject_id,
         epistemic_status, foundational, confidence, confidence_source,
         merge_generation, injection_priority, version,
@@ -1042,7 +1043,7 @@ export async function mergeEntries(
       ) RETURNING id`
     ).get(
       newEntryId, type, section, title, input.content, compactSummary, estimatedTokens,
-      sourceSessionId, sessionId,
+      executorSessionId, sessionId,
       actorType, actorId, subjectType, subjectId,
       epistemicStatus, foundational, newConfidence, confidenceSource,
       mergeGeneration, mergedInjectionPriority,

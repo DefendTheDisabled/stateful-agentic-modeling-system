@@ -502,6 +502,54 @@ const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 9,
+    name: 'cp052_fts_update_trigger_column_scope',
+    apply: (db: Database) => {
+      // CP-052 C-04: column-scope state_entries_fts_update so it fires ONLY on the
+      // FTS-indexed columns. The unqualified `AFTER UPDATE ON state_entries` trigger
+      // fires on every column change (incl. provenance/scoring), and bun:sqlite throws
+      // SQLITE_CORRUPT_VTAB when an FTS content-sync trigger fires on UPDATE. Mirrors
+      // the already-column-scoped project_files_fts_update and the migration-7 pattern.
+      db.exec(`DROP TRIGGER IF EXISTS state_entries_fts_update`);
+      db.exec(`
+        CREATE TRIGGER IF NOT EXISTS state_entries_fts_update
+        AFTER UPDATE OF title, content, section, tags, triggers ON state_entries BEGIN
+            INSERT INTO state_entries_fts(state_entries_fts, rowid, title, content, section, tags, triggers)
+            VALUES ('delete', old.id, old.title, old.content, old.section, old.tags, old.triggers);
+            INSERT INTO state_entries_fts(rowid, title, content, section, tags, triggers)
+            VALUES (new.id, new.title, new.content, new.section, new.tags, new.triggers);
+        END
+      `);
+    },
+  },
+  {
+    version: 10,
+    name: 'cp053_rename_executor_director_session',
+    apply: (db: Database) => {
+      // CP-053 C-02: rename state_entries provenance columns to self-documenting names —
+      //   source_session_id    -> executor_session_id  (session that RAN the write)
+      //   authoring_session_id -> director_session_id  (session ON WHOSE BEHALF authored)
+      // Guarded via PRAGMA table_info so it is safe on BOTH fresh DBs (CORE_DDL already has
+      // the new names) and existing DBs (old names present). Data-preserving.
+      // state_lineage.source_session_id is deliberately LEFT untouched (CP-053 DD-9).
+      const cols = new Set(
+        db.query<{ name: string }, []>(`PRAGMA table_info(state_entries)`).all().map(c => c.name)
+      );
+      // Drop the old partial indexes first to avoid any RENAME-COLUMN interaction.
+      db.exec(`DROP INDEX IF EXISTS idx_entries_source_session`);
+      db.exec(`DROP INDEX IF EXISTS idx_entries_authoring_session`);
+      if (cols.has('source_session_id')) {
+        db.exec(`ALTER TABLE state_entries RENAME COLUMN source_session_id TO executor_session_id`);
+      }
+      if (cols.has('authoring_session_id')) {
+        db.exec(`ALTER TABLE state_entries RENAME COLUMN authoring_session_id TO director_session_id`);
+      }
+      // Recreate the partial indexes under the new names/columns.
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_entries_executor_session ON state_entries(executor_session_id) WHERE executor_session_id IS NOT NULL`);
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_entries_director_session ON state_entries(director_session_id) WHERE director_session_id IS NOT NULL`);
+    },
+  },
 ];
 
 /**

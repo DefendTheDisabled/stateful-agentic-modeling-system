@@ -45,8 +45,8 @@ interface EntryDBRow {
   expired_at: string | null;
   created_at: string;
   modified_at: string;
-  source_session_id: string | null;
-  authoring_session_id: string | null;
+  executor_session_id: string | null;
+  director_session_id: string | null;
   actor_type: string;
   actor_id: string | null;
   subject_type: string | null;
