@@ -710,10 +710,19 @@ function validateMaintenancePolicy(input: MaintenanceSqlInput): MaintenancePolic
   if (!input.reason || input.reason.trim().length === 0) {
     throw new SqlSecurityError('reason is required for sams_maintenance_sql.', 'missing_reason');
   }
-  if (/\b(RETURNING|ORDER\s+BY|LIMIT)\b/i.test(stripSingleQuotedStrings(input.query))) {
+  const queryWithoutStrings = stripSingleQuotedStrings(input.query);
+  if (/\b(RETURNING|ORDER\s+BY|LIMIT)\b/i.test(queryWithoutStrings)) {
     throw new SqlSecurityError(
       'RETURNING, ORDER BY, and LIMIT are not accepted by sams_maintenance_sql; use a simple bounded DML statement plus max_rows.',
       'parse_error',
+    );
+  }
+  if (/\bOR\s+REPLACE\b/i.test(queryWithoutStrings)
+      || /\bON\s+CONFLICT\b/i.test(queryWithoutStrings)
+      || /\bDO\s+UPDATE\b/i.test(queryWithoutStrings)) {
+    throw new SqlSecurityError(
+      'Conflict-resolution DML forms (OR REPLACE, ON CONFLICT, DO UPDATE) are not accepted by sams_maintenance_sql because they can bypass the before-image and reversibility model.',
+      'conflict_dml_refused',
     );
   }
 
@@ -943,12 +952,13 @@ export function executeMaintenanceSQL(
 ): { rows: any[]; columns: string[]; row_count: number; write_audit_id?: string; maintenance_notice: string } {
   const params = input.params ?? [];
   const policy = validateMaintenancePolicy(input);
-  const beforeRows = captureBeforeImage(db, input, policy);
+  let beforeRows: Record<string, any>[] = [];
 
   let inTransaction = false;
   try {
     db.exec('BEGIN IMMEDIATE');
     inTransaction = true;
+    beforeRows = captureBeforeImage(db, input, policy);
     const result = db.prepare(input.query).run(...params);
     if (result.changes > policy.maxRows) {
       db.exec('ROLLBACK');
@@ -956,7 +966,15 @@ export function executeMaintenanceSQL(
       const sideEffects = buildMaintenanceSideEffects(input, policy, beforeRows, 'rolled_back', {
         rollback_reason: `rows_affected ${result.changes} exceeded max_rows ${policy.maxRows}`,
       });
-      insertToolWriteLog(db, input, policy, sessionContext, 0, sideEffects);
+      try {
+        insertToolWriteLog(db, input, policy, sessionContext, 0, sideEffects);
+      } catch (auditErr) {
+        samsDebug.warn('tools', 'Failed to audit rolled-back maintenance edit', {
+          error: auditErr instanceof Error ? auditErr.message : String(auditErr),
+          reason: input.reason,
+          target_table: policy.targetTable,
+        });
+      }
       throw new SqlSecurityError(
         `Maintenance statement affected ${result.changes} rows, exceeding max_rows ${policy.maxRows}; rolled back.`,
         'row_cap_exceeded',

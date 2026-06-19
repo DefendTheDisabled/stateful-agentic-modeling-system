@@ -11,6 +11,25 @@ import { loadExtensions } from '../../src/core/database.js';
 import { createTestDb, seedEntries, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
 
+function stampMigrations(db: Database, throughVersion: number): void {
+  for (let v = 1; v <= throughVersion; v++) {
+    db.exec(`INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (${v}, 'test-stamp')`);
+  }
+}
+
+function stateEntryColumns(db: Database): string[] {
+  return db.query<{ name: string }, []>(
+    "SELECT name FROM pragma_table_info('state_entries')",
+  ).all().map(c => c.name);
+}
+
+function convertFreshStateEntriesToOldAttributionSchema(db: Database): void {
+  db.exec('DROP INDEX IF EXISTS idx_entries_executor_session');
+  db.exec('DROP INDEX IF EXISTS idx_entries_director_session');
+  db.exec('ALTER TABLE state_entries RENAME COLUMN executor_session_id TO source_session_id');
+  db.exec('ALTER TABLE state_entries RENAME COLUMN director_session_id TO authoring_session_id');
+}
+
 describe('Schema Creation', () => {
   let db: Database;
 
@@ -81,6 +100,53 @@ describe('Schema Creation', () => {
     const again = runMigrations(m);
     expect(again.success).toBe(true);
     expect(again.applied).not.toContain(8);
+    m.close();
+  });
+
+  test('CP-053: migration v10 renames old attribution columns and removes old names', () => {
+    const m = new Database(':memory:');
+    applySchema(m);
+    convertFreshStateEntriesToOldAttributionSchema(m);
+    stampMigrations(m, 9);
+
+    const result = runMigrations(m);
+    expect(result.success).toBe(true);
+    expect(result.current_version).toBeGreaterThanOrEqual(10);
+
+    const cols = stateEntryColumns(m);
+    expect(cols).toContain('executor_session_id');
+    expect(cols).toContain('director_session_id');
+    expect(cols).not.toContain('source_session_id');
+    expect(cols).not.toContain('authoring_session_id');
+    m.close();
+  });
+
+  test('CP-053: stamped v10 database with old attribution columns fails invariant check', () => {
+    const m = new Database(':memory:');
+    applySchema(m);
+    convertFreshStateEntriesToOldAttributionSchema(m);
+    stampMigrations(m, 10);
+
+    const result = runMigrations(m);
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('Post-v10 state_entries schema invariant failed');
+    expect(result.error).toContain('executor_session_id');
+    expect(result.error).toContain('source_session_id');
+    m.close();
+  });
+
+  test('CP-053: mixed v10 database with both old and new attribution columns fails invariant check', () => {
+    const m = new Database(':memory:');
+    applySchema(m);
+    m.exec('ALTER TABLE state_entries ADD COLUMN source_session_id TEXT');
+    m.exec('ALTER TABLE state_entries ADD COLUMN authoring_session_id TEXT');
+    stampMigrations(m, 10);
+
+    const result = runMigrations(m);
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('Post-v10 state_entries schema invariant failed');
+    expect(result.error).toContain('source_session_id');
+    expect(result.error).toContain('authoring_session_id');
     m.close();
   });
 

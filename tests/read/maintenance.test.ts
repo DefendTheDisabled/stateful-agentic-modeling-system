@@ -226,4 +226,37 @@ describe('executeMaintenanceSQL (CP-052)', () => {
       reason: 'Explicit but Class A content insert',
     }, ctx)).toThrow(/sams_update or sams_supersede/);
   });
+
+  test('conflict-resolution DML forms are refused before execution', () => {
+    const cases = [
+      `INSERT OR REPLACE INTO retrieval_feedback (id, useful_score) VALUES (1, 0.9)`,
+      `INSERT INTO project_meta (key, value) VALUES ('x', 'y') ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      `INSERT INTO project_meta (key, value) VALUES ('x', 'y') ON CONFLICT(key) DO NOTHING`,
+    ];
+
+    for (const query of cases) {
+      expect(() => executeMaintenanceSQL(db, {
+        query,
+        write_tables: ['retrieval_feedback', 'project_meta'],
+        reason: 'Conflict DML refusal test',
+      }, ctx)).toThrow(/conflict-resolution DML/i);
+    }
+  });
+
+  test('row-cap rollback preserves the primary error when rollback audit insert fails', () => {
+    db.exec('DROP TABLE tool_write_log');
+
+    expect(() => executeMaintenanceSQL(db, {
+      query: `UPDATE state_entries SET director_session_id = ? WHERE entry_id IN (?, ?)`,
+      params: ['ses-too-wide', 'test-entry-001', 'test-entry-002'],
+      write_tables: ['state_entries'],
+      reason: 'Accidental broad update with broken audit table',
+      max_rows: 1,
+    }, ctx)).toThrow(/row_cap_exceeded|rolled back/);
+
+    const after = db.query<{ c: number }, []>(
+      `SELECT count(*) AS c FROM state_entries WHERE director_session_id = 'ses-too-wide'`,
+    ).get()!.c;
+    expect(after).toBe(0);
+  });
 });

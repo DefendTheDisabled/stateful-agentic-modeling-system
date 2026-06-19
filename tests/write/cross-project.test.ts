@@ -18,7 +18,7 @@ import { tmpdir } from 'node:os';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { writeEntry, mergeEntries } from '../../src/write/tools.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
-import { openFederation, registerProject, resolveTargetProject, createCrossProjectNotification } from '../../src/core/federation.js';
+import { openFederation, registerProject, resolveTargetProject, createCrossProjectNotification, openTargetDb } from '../../src/core/federation.js';
 import { applySchema } from '../../src/core/schema.js';
 import type { SessionContext } from '../../src/types.js';
 
@@ -112,6 +112,24 @@ describe('resolveTargetProject', () => {
     registerProject(federationDb, 'no-db-project', join(tmpDir, 'no-db-project'), 'No DB');
     const result = resolveTargetProject(federationDb, 'no-db-project');
     expect(result).toBeNull();
+  });
+
+  test('openTargetDb fails closed when target migrations report an invalid post-v10 schema', () => {
+    const badProjectDir = join(tmpDir, 'bad-target-project');
+    mkdirSync(join(badProjectDir, '.state'), { recursive: true });
+    const badDbPath = join(badProjectDir, '.state', 'sams.db');
+    const badDb = new Database(badDbPath, { create: true });
+    applySchema(badDb);
+    badDb.exec('DROP INDEX IF EXISTS idx_entries_executor_session');
+    badDb.exec('DROP INDEX IF EXISTS idx_entries_director_session');
+    badDb.exec('ALTER TABLE state_entries RENAME COLUMN executor_session_id TO source_session_id');
+    badDb.exec('ALTER TABLE state_entries RENAME COLUMN director_session_id TO authoring_session_id');
+    for (let v = 1; v <= 10; v++) {
+      badDb.exec(`INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (${v}, 'test-stamp')`);
+    }
+    badDb.close();
+
+    expect(() => openTargetDb(badDbPath)).toThrow(/TARGET_MIGRATION_FAILED/);
   });
 });
 

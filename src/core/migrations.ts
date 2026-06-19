@@ -577,6 +577,31 @@ function getCurrentVersion(db: Database): number {
 }
 
 /**
+ * Verify schema invariants that application code relies on after migration v10.
+ * This catches stamped or mixed schemas where schema_migrations says v10+ but
+ * state_entries still has the pre-CP-053 attribution columns.
+ */
+export function assertPostV10SchemaInvariants(db: Database, version: number): void {
+  if (version < 10) return;
+
+  const hasStateEntries = db.query<{ cnt: number }, []>(
+    "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type='table' AND name='state_entries'"
+  ).get()?.cnt ?? 0;
+  if (hasStateEntries === 0) return;
+
+  const cols = new Set(
+    db.query<{ name: string }, []>(`PRAGMA table_info(state_entries)`).all().map(c => c.name)
+  );
+  const missing = ['executor_session_id', 'director_session_id'].filter(col => !cols.has(col));
+  const forbidden = ['source_session_id', 'authoring_session_id'].filter(col => cols.has(col));
+  if (missing.length > 0 || forbidden.length > 0) {
+    throw new Error(
+      `Post-v10 state_entries schema invariant failed: missing [${missing.join(', ') || 'none'}], forbidden present [${forbidden.join(', ') || 'none'}]`
+    );
+  }
+}
+
+/**
  * Run all pending migrations (§3.15).
  * 
  * Application logic:
@@ -641,9 +666,21 @@ export function runMigrations(db: Database): MigrationResult {
     }
   }
 
+  const finalVersion = currentVersion + applied.length;
+  try {
+    assertPostV10SchemaInvariants(db, finalVersion);
+  } catch (err) {
+    return {
+      applied,
+      current_version: finalVersion,
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
   return {
     applied,
-    current_version: currentVersion + applied.length,
+    current_version: finalVersion,
     success: true,
   };
 }

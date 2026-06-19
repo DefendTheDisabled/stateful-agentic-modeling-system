@@ -19,12 +19,15 @@
 import { Database } from 'bun:sqlite';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { requireLiveDbConfirmation } from './live-db-guard.js';
 
 const dbPath = process.argv[2];
 if (!dbPath) {
-  console.error('Usage: bun run tests/integration/migrate-project-ids.ts <path-to-sams.db>');
+  console.error('Usage: bun run tests/integration/migrate-project-ids.ts <path-to-sams.db> --i-understand-this-modifies-live-db');
   process.exit(1);
 }
+
+requireLiveDbConfirmation('migrate-project-ids.ts');
 
 const absPath = resolve(dbPath);
 if (!existsSync(absPath)) {

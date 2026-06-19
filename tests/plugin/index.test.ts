@@ -215,6 +215,30 @@ describe('initializePlugin', () => {
     expect(tableNames).toContain('injection_log');
   });
 
+  test('fails closed when startup migrations report an invalid post-v10 schema', () => {
+    tempDir = createTempDir('migration-fail');
+    const stateDir = join(tempDir, '.state');
+    mkdirSync(stateDir, { recursive: true });
+    const dbPath = join(stateDir, 'sams.db');
+
+    const pre = new Database(dbPath);
+    initializeProjectDatabase(pre);
+    pre.exec('DROP INDEX IF EXISTS idx_entries_executor_session');
+    pre.exec('DROP INDEX IF EXISTS idx_entries_director_session');
+    pre.exec('ALTER TABLE state_entries RENAME COLUMN executor_session_id TO source_session_id');
+    pre.exec('ALTER TABLE state_entries RENAME COLUMN director_session_id TO authoring_session_id');
+    for (let v = 1; v <= 10; v++) {
+      pre.exec(`INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (${v}, 'test-stamp')`);
+    }
+    pre.close();
+
+    expect(() => initializePlugin({
+      projectPath: tempDir,
+      embeddingProvider: new MockEmbeddingProvider(),
+    })).toThrow(/MIGRATION_FAILED/);
+    expect(getPluginState()).toBeNull();
+  });
+
   test('seeds STATE keys but NOT config keys; populates effective_config_snapshot (CP-050)', () => {
     tempDir = createTempDir('meta');
 

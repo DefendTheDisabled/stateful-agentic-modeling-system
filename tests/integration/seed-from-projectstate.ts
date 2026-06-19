@@ -17,12 +17,15 @@ import { applySchema } from '../../src/core/schema.js';
 import { runMigrations } from '../../src/core/migrations.js';
 import { segmentMarkdown, classifySegment, writeMigrationEntry } from '../../src/migration/migrator.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { requireLiveDbConfirmation } from './live-db-guard.js';
 
 const projectPath = process.argv[2];
 if (!projectPath) {
-  console.error('Usage: bun run tests/integration/seed-from-projectstate.ts <project-path>');
+  console.error('Usage: bun run tests/integration/seed-from-projectstate.ts <project-path> --i-understand-this-modifies-live-db');
   process.exit(1);
 }
+
+requireLiveDbConfirmation('seed-from-projectstate.ts');
 
 const resolvedPath = resolve(projectPath);
 const projectStatePath = join(resolvedPath, 'project-state.md');

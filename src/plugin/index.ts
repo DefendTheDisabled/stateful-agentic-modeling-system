@@ -24,6 +24,7 @@ import {
 import { applySchema, applyVecSchema } from '../core/schema.js';
 import { initializeProjectDatabase } from '../core/migrations.js';
 import { openFederation, registerProject, deactivateStaleProjects, closeCachedTargetDbs } from '../core/federation.js';
+import { SAMSError } from '../errors.js';
 import {
   DEV_REGISTRY_PROJECT_ID,
   DEFAULT_FILE_INCLUDE_PATTERNS,
@@ -328,6 +329,13 @@ export function initializePlugin(options?: {
   const { migrationResult } = initializeProjectDatabase(db);
   if (!migrationResult.success) {
     samsDebug.error('plugin', 'Migration failed', { error: migrationResult.error });
+    try { db.close(); } catch { /* ignore close failure during abort */ }
+    try { readDb.close(); } catch { /* ignore close failure during abort */ }
+    try { internalDb.close(); } catch { /* ignore close failure during abort */ }
+    throw new SAMSError(
+      'MIGRATION_FAILED',
+      `SAMS database migration failed for ${dbPath}: ${migrationResult.error}`,
+    );
   } else {
     samsDebug.debug('plugin', 'Migrations applied', { version: migrationResult.current_version, applied: migrationResult.applied });
   }

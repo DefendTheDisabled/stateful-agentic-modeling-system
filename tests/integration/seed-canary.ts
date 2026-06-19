@@ -21,14 +21,17 @@ import { Database } from 'bun:sqlite';
 import { applyConnectionPragmas, setPageSize } from '../../src/core/database.js';
 import { applySchema } from '../../src/core/schema.js';
 import { runMigrations } from '../../src/core/migrations.js';
+import { requireLiveDbConfirmation } from './live-db-guard.js';
 
 // ─── CLI argument parsing ───────────────────────────────────
 
 const projectPath = process.argv[2];
 if (!projectPath) {
-  console.error('Usage: bun run tests/integration/seed-canary.ts <project-path>');
+  console.error('Usage: bun run tests/integration/seed-canary.ts <project-path> --i-understand-this-modifies-live-db');
   process.exit(1);
 }
+
+requireLiveDbConfirmation('seed-canary.ts');
 
 const resolvedPath = resolve(projectPath);
 if (!existsSync(resolvedPath)) {
