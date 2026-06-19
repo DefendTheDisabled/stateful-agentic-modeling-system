@@ -734,6 +734,16 @@ export interface SqlInput {
   reason?: string;
 }
 
+/** sams_maintenance_sql input (§5.1, CP-052 break-glass gate) */
+export interface MaintenanceSqlInput {
+  query: string;
+  params?: (string | number | boolean | null)[];
+  write_tables: string[];
+  reason: string;
+  max_rows?: number;
+  affected_entry_ids?: string[];
+}
+
 /** sams_rate_retrieval input (§5.1) */
 export interface RateRetrievalInput {
   entry_id: string;

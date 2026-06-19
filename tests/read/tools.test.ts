@@ -307,6 +307,17 @@ describe('executeSamsSQL', () => {
       expect(result.write_audit_id).toMatch(/^wlog:/);
     });
 
+    test('session_agents FK failure returns specific diagnostic', () => {
+      expect(() => executeSamsSQL(db, readonlyDb, {
+        query: `INSERT INTO session_agents (session_id, agent_id, agent_role, task_type)
+                VALUES (?, ?, ?, ?)`,
+        params: ['missing-session-for-fk', 'Associate-Opus', 'associate', 'review'],
+        mode: 'write',
+        write_tables: ['session_agents'],
+        reason: 'Testing FK diagnostic',
+      })).toThrow(/session_id does not exist in sessions/);
+    });
+
     test('INSERT into validation_findings_api succeeds', () => {
       const result = executeSamsSQL(db, readonlyDb, {
         query: `INSERT INTO validation_findings_api (

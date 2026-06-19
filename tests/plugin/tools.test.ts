@@ -75,7 +75,7 @@ describe('createOpenCodeTools', () => {
     };
   }
 
-  test('returns all 13 expected tools', () => {
+  test('returns default tools with maintenance gate absent while disabled', () => {
     const tools = createOpenCodeTools(getDeps());
     const toolNames = Object.keys(tools).sort();
 
@@ -94,6 +94,24 @@ describe('createOpenCodeTools', () => {
       'session_read',
       'session_search',
     ]);
+    expect(tools.sams_maintenance_sql).toBeUndefined();
+  });
+
+  test('registers sams_maintenance_sql only when maintenance_gate.enabled is true', () => {
+    const deps = getDeps();
+    const toolsOff = createOpenCodeTools({
+      ...deps,
+      resolvedConfig: { ...deps.resolvedConfig, maintenance_gate: { enabled: false } },
+    });
+    expect(toolsOff.sams_maintenance_sql).toBeUndefined();
+
+    const toolsOn = createOpenCodeTools({
+      ...deps,
+      resolvedConfig: { ...deps.resolvedConfig, maintenance_gate: { enabled: true } },
+    });
+    expect(toolsOn.sams_maintenance_sql).toBeDefined();
+    expect(toolsOn.sams_maintenance_sql.args.reason).toBeDefined();
+    expect(toolsOn.sams_maintenance_sql.args.max_rows).toBeDefined();
   });
 
   test('does NOT include sams_get_context (MCP Bridge only)', () => {
@@ -136,6 +154,97 @@ describe('createOpenCodeTools', () => {
     expect(typeof result).toBe('string');
     const parsed = JSON.parse(result);
     expect(parsed).toBeDefined();
+  });
+
+  test('sams_maintenance_sql calls ctx.ask with formatted gate metadata before execution', async () => {
+    const deps = getDeps();
+    const tools = createOpenCodeTools({
+      ...deps,
+      resolvedConfig: { ...deps.resolvedConfig, maintenance_gate: { enabled: true } },
+    });
+    const askCalls: any[] = [];
+    const mockCtx = {
+      sessionID: 'test-maintenance-session',
+      messageID: 'msg-maintenance',
+      agent: 'state-manager',
+      directory: tempDir,
+      worktree: tempDir,
+      abort: new AbortController().signal,
+      metadata: () => {},
+      ask: async (input: any) => { askCalls.push(input); },
+    };
+
+    const result = await tools.sams_maintenance_sql.execute({
+      query: 'UPDATE sessions SET summary = ? WHERE id = ?',
+      params: ['maintenance summary', 'test-maintenance-session'],
+      write_tables: ['sessions'],
+      reason: 'Verify interactive maintenance gate payload',
+      max_rows: 1,
+    }, mockCtx as any);
+
+    expect(askCalls).toHaveLength(1);
+    expect(askCalls[0].permission).toBe('sams_maintenance_sql');
+    expect(askCalls[0].metadata['**TARGET_TABLE**']).toBe('**sessions**');
+    expect(askCalls[0].metadata['**OPERATION**']).toBe('**UPDATE**');
+    expect(askCalls[0].metadata['**EXPECTED_ROWS**']).toBe('**1**');
+    expect(JSON.parse(result).row_count).toBe(1);
+  });
+
+  test('sams_maintenance_sql rejection from ctx.ask prevents execution', async () => {
+    const deps = getDeps();
+    const tools = createOpenCodeTools({
+      ...deps,
+      resolvedConfig: { ...deps.resolvedConfig, maintenance_gate: { enabled: true } },
+    });
+    const mockCtx = {
+      sessionID: 'test-maintenance-reject',
+      messageID: 'msg-maintenance-reject',
+      agent: 'state-manager',
+      directory: tempDir,
+      worktree: tempDir,
+      abort: new AbortController().signal,
+      metadata: () => {},
+      ask: async () => { throw new Error('permission rejected'); },
+    };
+
+    await expect(tools.sams_maintenance_sql.execute({
+      query: 'UPDATE sessions SET summary = ? WHERE id = ?',
+      params: ['should not write', 'test-maintenance-reject'],
+      write_tables: ['sessions'],
+      reason: 'Reject maintenance gate',
+      max_rows: 1,
+    }, mockCtx as any)).rejects.toThrow('permission rejected');
+
+    const auditRows = deps.db.query<{ c: number }, []>(
+      `SELECT count(*) AS c FROM tool_write_log WHERE tool_name = 'sams_maintenance_sql'`,
+    ).get()!.c;
+    expect(auditRows).toBe(0);
+  });
+
+  test('sams_maintenance_sql missing reason returns an error before asking', async () => {
+    const deps = getDeps();
+    const tools = createOpenCodeTools({
+      ...deps,
+      resolvedConfig: { ...deps.resolvedConfig, maintenance_gate: { enabled: true } },
+    });
+    let askCalled = false;
+    const mockCtx = {
+      sessionID: 'test-maintenance-missing-reason',
+      messageID: 'msg-maintenance-missing-reason',
+      agent: 'state-manager',
+      directory: tempDir,
+      worktree: tempDir,
+      abort: new AbortController().signal,
+      metadata: () => {},
+      ask: async () => { askCalled = true; },
+    };
+    const result = await tools.sams_maintenance_sql.execute({
+      query: 'UPDATE sessions SET summary = ? WHERE id = ?',
+      params: ['x', 'test-maintenance-missing-reason'],
+      write_tables: ['sessions'],
+    }, mockCtx as any);
+    expect(askCalled).toBe(false);
+    expect(JSON.parse(result).error).toContain('reason is required');
   });
 
   // ─── Write Tool Args ──────────────────────────────────────

@@ -14,8 +14,62 @@ export const SAMS_WRITE_TOOLS = [
   'sams_supersede',
   'sams_merge',
   'sams_sql',
+  'sams_maintenance_sql',
   'sams_rate_retrieval',
 ] as const;
+
+/** Class-B state_entries columns allowed through sams_maintenance_sql (§5.1, CP-052). */
+export const STATE_ENTRIES_MAINTENANCE_SAFE_COLUMNS = new Set([
+  'director_session_id',
+  'actor_type',
+  'actor_id',
+  'valid_at',
+  'invalid_at',
+  'expired_at',
+  'epistemic_status',
+  'confidence',
+  'confidence_source',
+  'injection_priority',
+  'foundational',
+  'subject_type',
+  'subject_id',
+  'preserve_until',
+  'storage_strength',
+  'retrieval_strength',
+  'access_count',
+  'access_utility_sum',
+  'times_derived',
+  'twu',
+  'twem',
+  'last_twu_session_index',
+  'last_accessed_at',
+  'last_useful_accessed_at',
+  'avg_access_spacing_days',
+  'avg_useful_spacing_days',
+  'negative_feedback_count',
+  'created_session_index',
+  'last_useful_accessed_session_index',
+  'avg_session_gap',
+] as const);
+
+/** Tables sams_maintenance_sql must never raw-edit (§5.1 Class C, CP-052). */
+export const MAINTENANCE_HARD_FLOOR_TABLES = new Set([
+  'write_audit_log',
+  'tool_write_log',
+  'schema_migrations',
+  'state_history',
+  'state_entries_fts',
+  'state_entries_fts_vocab',
+  'session_content_fts',
+  'project_files_fts',
+  'vec_state_entries',
+  'vec_state_nodes',
+  'vec_project_files',
+  'vec_session_messages',
+] as const);
+
+/** Hard row ceiling for sams_maintenance_sql ad-hoc edits (§5.1 Class B, CP-052). */
+export const MAX_MAINTENANCE_ROWS = 50;
 
 // ─── Database / Schema Parameters (Module 0+1, §3.1) ─────────
 

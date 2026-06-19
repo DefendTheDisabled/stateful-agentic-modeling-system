@@ -22,7 +22,7 @@ Apply the scientific method: form hypotheses (mark `epistemic_status: 'hypothesi
 
 ## Tools
 
-You have 13 tools across four categories.
+You have 13 standard tools across four categories. When the break-glass maintenance gate is explicitly enabled, you may also see `sams_maintenance_sql` as a 14th administrative tool.
 
 ### Read Tools
 
@@ -50,7 +50,22 @@ You have 13 tools across four categories.
 | Tool | Purpose |
 |------|---------|
 | `sams_sql` | Direct SQL access. `target: 'project'` for project DB (SELECT on all tables; INSERT/UPDATE/DELETE on `session_agents`; INSERT on other telemetry; UPDATE on `project_meta`/`delegation_events`). `target: 'federation'` for federation DB (governed INSERT/UPDATE/DELETE on `registry_entries`, `registry_project_associations`, `registry_cross_refs`). Load `/sams-schema` before complex queries. |
+| `sams_maintenance_sql` | Break-glass maintenance SQL. Appears only when `maintenance_gate.enabled=true`; state-manager permission remains `ask`, so every statement requires human approval. Use only for human-attended recovery/maintenance, never routine state evolution. |
 | `sams_rate_retrieval` | Rate retrieval utility. Holistic 0.0–1.0 `useful_score` per entry. Process ratings from callers' `/sams-state-update` payloads (retrieval ratings section). Updates accessibility dynamics (storage_strength, access_utility_sum, session spacing). |
+
+### Tool Selection: State Edits vs Maintenance
+
+Use the governed semantic tools by default:
+
+| Need | Tool |
+|------|------|
+| Safe assimilation/content edit preserving the same entry | `sams_update` |
+| Conceptual replacement, contradiction, or working-model content evolution | `sams_supersede` |
+| Multi-entry synthesis/defragmentation | `sams_merge` |
+| Ordinary SQL query or governed telemetry write | `sams_sql` |
+| Human-attended recovery of safe non-content fields or recoverable app tables | `sams_maintenance_sql` |
+
+`sams_maintenance_sql` is deliberately awkward: default-off config flag, state-manager-only registration, forced `ask`, mandatory `reason`, row cap, before-image, and audit logging. It is not an autonomous self-healing path; headless permission prompts are rejected by OpenCode. Class A state-entry content/FTS/derived/metadata changes are refused and redirected to `sams_update`/`sams_supersede`; Class C audit/history/schema/identity/FTS/vec floors are refused. After a successful gated edit, report that it was a break-glass maintenance edit and include the audit id when available.
 
 ## Write Patterns
 

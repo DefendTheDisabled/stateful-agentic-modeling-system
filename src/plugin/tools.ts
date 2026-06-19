@@ -22,6 +22,7 @@
 
 import type { ToolDefinition, ToolContext } from '@opencode-ai/plugin';
 import { z } from 'zod';
+import { createHash } from 'node:crypto';
 import { Database } from 'bun:sqlite';
 import type {
   EmbeddingProvider,
@@ -33,6 +34,7 @@ import type {
   SearchInput,
   GetStateInput,
   SqlInput,
+  MaintenanceSqlInput,
   RateRetrievalInput,
   SessionListParams,
   SessionReadParams,
@@ -42,7 +44,7 @@ import type {
 } from '../types.js';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
 import { hybridSearch } from '../read/search.js';
-import { getState, executeSamsSQL } from '../read/tools.js';
+import { getState, executeSamsSQL, executeMaintenanceSQL } from '../read/tools.js';
 import { computeContentHash } from '../injection/anti-feedback.js';
 import { STORAGE_STRENGTH_CAP } from '../constants.js';
 import { rateRetrieval } from '../read/feedback.js';
@@ -308,6 +310,40 @@ function isBusinessError(e: unknown): boolean {
   );
 }
 
+function maintenanceStatementType(sql: string): string {
+  const trimmed = sql.trim().toUpperCase();
+  if (trimmed.startsWith('WITH')) {
+    return trimmed.match(/\b(INSERT|UPDATE|DELETE|SELECT)\b/)?.[1] ?? 'WITH';
+  }
+  return trimmed.split(/\s+/)[0] ?? 'UNKNOWN';
+}
+
+function maintenanceTargetTable(sql: string): string {
+  const upper = sql.trim().toUpperCase();
+  const insertMatch = upper.match(/INSERT\s+(?:OR\s+\w+\s+)?INTO\s+(\w+)/);
+  if (insertMatch) return insertMatch[1].toLowerCase();
+  const updateMatch = upper.match(/UPDATE\s+(?:OR\s+\w+\s+)?(\w+)\s+SET/);
+  if (updateMatch) return updateMatch[1].toLowerCase();
+  const deleteMatch = upper.match(/DELETE\s+FROM\s+(\w+)/);
+  if (deleteMatch) return deleteMatch[1].toLowerCase();
+  return 'unknown';
+}
+
+function maintenancePermissionPattern(input: MaintenanceSqlInput): string {
+  const hash = createHash('sha256')
+    .update(JSON.stringify({
+      query: input.query,
+      params: input.params ?? [],
+      write_tables: input.write_tables,
+      reason: input.reason,
+      max_rows: input.max_rows ?? 1,
+      affected_entry_ids: input.affected_entry_ids ?? [],
+    }))
+    .digest('hex')
+    .slice(0, 16);
+  return `sams_maintenance_sql:${hash}`;
+}
+
 // ─── Tool Definitions ───────────────────────────────────────
 
 /**
@@ -520,6 +556,55 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       }
     },
   };
+
+  if (deps.resolvedConfig.maintenance_gate?.enabled) {
+    tools.sams_maintenance_sql = {
+      description: 'Break-glass maintenance SQL for human-attended state-manager recovery only. Class A content/derived edits are refused and redirected to sams_update/sams_supersede; Class C audit/identity/schema floors are refused.',
+      args: {
+        query: z.string().describe('Single INSERT/UPDATE/DELETE maintenance statement'),
+        params: z.array(z.union([z.string(), z.number(), z.boolean(), z.null()])).optional().describe('Positional bind parameters'),
+        write_tables: z.array(z.string()).describe('Target tables the statement may write'),
+        reason: z.string().describe('Mandatory human-readable maintenance reason'),
+        max_rows: z.number().optional().describe('Maximum direct rows allowed; defaults to 1 and is hard-capped at 50'),
+        affected_entry_ids: z.array(z.string()).optional().describe('Entry IDs believed to be affected; stored in audit context'),
+      },
+      execute: async (args, ctx) => {
+        const input = args as unknown as MaintenanceSqlInput;
+        if (!input.reason || input.reason.trim().length === 0) {
+          return JSON.stringify({ error: 'reason is required for sams_maintenance_sql' });
+        }
+        const targetTable = maintenanceTargetTable(input.query);
+        const operation = maintenanceStatementType(input.query);
+        const expectedRows = String(input.max_rows ?? 1);
+        const pattern = maintenancePermissionPattern(input);
+        await ctx.ask({
+          permission: 'sams_maintenance_sql',
+          patterns: [pattern],
+          always: [pattern],
+          metadata: {
+            '**TARGET_TABLE**': `**${targetTable}**`,
+            '**OPERATION**': `**${operation}**`,
+            '**EXPECTED_ROWS**': `**${expectedRows}**`,
+            reason: input.reason,
+            query: input.query,
+            params: JSON.stringify(input.params ?? []),
+            write_tables: JSON.stringify(input.write_tables ?? []),
+            affected_entry_ids: JSON.stringify(input.affected_entry_ids ?? []),
+          },
+        });
+        try {
+          const sessionContext = resolveSessionContext(deps, ctx);
+          const result = executeMaintenanceSQL(deps.db, input, sessionContext);
+          return JSON.stringify(result);
+        } catch (e: unknown) {
+          if (isBusinessError(e)) {
+            return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+          }
+          throw e;
+        }
+      },
+    };
+  }
 
   tools.sams_rate_retrieval = {
     description: 'Rate the usefulness of a retrieved state entry (state-manager only)',

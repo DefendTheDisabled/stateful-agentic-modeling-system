@@ -63,6 +63,19 @@ Choose the right SAMS operation based on how new understanding relates to existi
 | Multiple fragments on the same topic should be one entry? | `sams_merge` (model compilation) |
 | Hypothesis disproven? | `sams_update` — set `epistemic_status: 'eliminated'` |
 
+### Break-Glass Maintenance Is Not State Evolution
+
+If `sams_maintenance_sql` exists in state-manager's tool list, it is a human-attended maintenance gate, not an alternative state-writing path. Do not request it for ordinary state evolution.
+
+| Need | Correct Path |
+|------|--------------|
+| Safe assimilation/content edit preserving the same entry | `sams_update` |
+| Conceptual replacement, contradiction, or working-model content evolution | `sams_supersede` |
+| Multi-entry synthesis/defragmentation | `sams_merge` |
+| Safe non-content field repair or recoverable app-table maintenance with user present | `sams_maintenance_sql` |
+
+The gate is default-off (`maintenance_gate.enabled=false`), state-manager-only, forced to OpenCode `ask`, requires a `reason`, and is rejected in unattended/headless runs. It refuses Class A content/FTS/derived/metadata edits and redirects those to `sams_update`/`sams_supersede`; it refuses Class C audit/history/schema/identity/FTS/vec floors. Treat any gated edit as exceptional recovery context and preserve the reason/audit id in your session synthesis when it matters.
+
 **The assimilation/accommodation boundary**: When evidence arrives, ask: does the existing model's core thesis survive? If yes, assimilate (`sams_update`). If the thesis itself is broken, accommodate (`sams_supersede`). Supersession preserves the old entry as historical record with `invalid_at` set.
 
 **Foundational entries** (`foundational: true` or `constraint` type): When superseding a foundational entry, note cascade risk in your request — state-manager will search for dependent entries and flag them for review.

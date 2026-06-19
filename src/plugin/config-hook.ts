@@ -17,6 +17,8 @@ import { SAMS_WRITE_TOOLS } from '../constants.js';
 import { isStateManager } from './system-instructions.js';
 import { samsDebug } from '../core/debug.js';
 
+const MAINTENANCE_TOOL = 'sams_maintenance_sql';
+
 /**
  * Find all agent keys in cfg.agent whose names match state-manager patterns.
  * Returns an array of matching keys (may be empty).
@@ -55,7 +57,7 @@ export function applyWriteToolRestrictions(cfg: any): void {
     cfg.agent[smKey].permission = cfg.agent[smKey].permission ?? {};
     for (const tool of SAMS_WRITE_TOOLS) {
       delete cfg.agent[smKey].permission[tool];
-      cfg.agent[smKey].permission[tool] = 'allow';
+      cfg.agent[smKey].permission[tool] = tool === MAINTENANCE_TOOL ? 'ask' : 'allow';
     }
   }
 

@@ -69,6 +69,7 @@ describe('resolveConfig', () => {
     expect(config.index_token_budget).toBe(5000);
     expect(config.sams_excluded_agents).toEqual([]);
     expect(config.state_update_agents).toEqual(['state-manager']);
+    expect(config.maintenance_gate).toEqual({ enabled: false });
     expect(config.sams_search_max_results).toBe(10);
     expect(config.file_search_max_results).toBe(8);
   });
@@ -216,6 +217,17 @@ describe('resolveConfig', () => {
     expect(config.hook_enabled).toBe(false);
   });
 
+  test('merges maintenance_gate.enabled from sams.json (default false)', () => {
+    tempDir = createTempDir('maintenance-gate');
+    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
+
+    expect(resolveConfig(tempDir).maintenance_gate.enabled).toBe(false);
+    writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({
+      maintenance_gate: { enabled: true },
+    }));
+    expect(resolveConfig(tempDir).maintenance_gate.enabled).toBe(true);
+  });
+
   test('merges file_category_suffixes as record', () => {
     tempDir = createTempDir('record-merge');
     process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
@@ -289,6 +301,7 @@ describe('CP-047 Rev 3 — critical_monitor_enabled config', () => {
 
   test('NOT added to CONFIG_PROJECT_META_KEYS (brand-new field was never seeded — count stays 20)', () => {
     expect(CONFIG_PROJECT_META_KEYS).not.toContain('critical_monitor_enabled');
+    expect(CONFIG_PROJECT_META_KEYS).not.toContain('maintenance_gate');
     expect(CONFIG_PROJECT_META_KEYS.length).toBe(20);
   });
 });

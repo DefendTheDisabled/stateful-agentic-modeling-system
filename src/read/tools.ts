@@ -22,11 +22,18 @@ import { join } from 'node:path';
 import type {
   GetStateInput, StateEntry,
   SqlInput,
+  MaintenanceSqlInput,
   SessionContext,
   EpistemicStatus,
   ContributionType,
 } from '../types.js';
-import { SQL_QUERY_TIMEOUT_MS, SQL_MAX_ROWS } from '../constants.js';
+import {
+  SQL_QUERY_TIMEOUT_MS,
+  SQL_MAX_ROWS,
+  STATE_ENTRIES_MAINTENANCE_SAFE_COLUMNS,
+  MAINTENANCE_HARD_FLOOR_TABLES,
+  MAX_MAINTENANCE_ROWS,
+} from '../constants.js';
 import { SqlSecurityError } from '../errors.js';
 import { samsDebug } from '../core/debug.js';
 
@@ -381,6 +388,36 @@ const DELEGATION_ENRICHMENT_COLUMNS = new Set([
   'quality_score', 'quality_label', 'context_package_type', 'output_mode',
 ]);
 
+/** Recoverable application tables allowed through sams_maintenance_sql Class B (CP-052). */
+const MAINTENANCE_ALLOWED_TABLES: Record<string, Set<string>> = {
+  'state_entries': new Set(['INSERT', 'UPDATE', 'DELETE']),
+  'session_agents': new Set(['INSERT', 'UPDATE', 'DELETE']),
+  'delegation_events': new Set(['INSERT', 'UPDATE', 'DELETE']),
+  'validation_findings': new Set(['INSERT', 'UPDATE', 'DELETE']),
+  'retrieval_feedback': new Set(['INSERT', 'UPDATE', 'DELETE']),
+  'coactivation_pairs': new Set(['INSERT', 'UPDATE', 'DELETE']),
+  'transition_counts': new Set(['INSERT', 'UPDATE', 'DELETE']),
+  'sessions': new Set(['INSERT', 'UPDATE', 'DELETE']),
+  'injection_log': new Set(['INSERT', 'UPDATE', 'DELETE']),
+  'state_lineage': new Set(['INSERT', 'UPDATE', 'DELETE']),
+  'project_meta': new Set(['INSERT', 'UPDATE', 'DELETE']),
+  'state_nodes': new Set(['INSERT', 'UPDATE', 'DELETE']),
+  'state_edges': new Set(['INSERT', 'UPDATE', 'DELETE']),
+};
+
+const STATE_ENTRY_CLASS_A_COLUMNS = new Set([
+  'content',
+  'title',
+  'section',
+  'tags',
+  'triggers',
+  'content_hash',
+  'estimated_tokens',
+  'compact_summary',
+  'embedding_status',
+  'metadata',
+] as const);
+
 /** Dangerous SQL keywords that are ALWAYS rejected */
 const FORBIDDEN_KEYWORDS = /\b(DROP|ALTER|CREATE|ATTACH|DETACH)\b/i;
 
@@ -436,6 +473,10 @@ function validateSql(
   mode: 'read' | 'write',
   writeTables?: string[],
   target: 'project' | 'federation' = 'project',
+  options?: {
+    allowedTables?: Record<string, Set<string>>;
+    skipProjectColumnRestrictions?: boolean;
+  },
 ): void {
   // Multi-statement prevention: reject semicolons
   // CP-032.05: Strip single-quoted string literals before checking for semicolons
@@ -480,9 +521,9 @@ function validateSql(
       );
     }
 
-    const allowedTables = target === 'federation'
+    const allowedTables = options?.allowedTables ?? (target === 'federation'
       ? FEDERATION_WRITE_ALLOWED_TABLES
-      : WRITE_ALLOWED_TABLES;
+      : WRITE_ALLOWED_TABLES);
 
     // Validate each declared write table against target-appropriate allowlist
     for (const table of writeTables) {
@@ -523,7 +564,7 @@ function validateSql(
     }
 
     // Project-specific column restrictions
-    if (target === 'project') {
+    if (target === 'project' && !options?.skipProjectColumnRestrictions) {
       if (targetTable === 'project_meta' && stmtType === 'UPDATE') {
         // Only allow UPDATE on `value` column
         if (!/\bSET\s+value\s*=/i.test(sql)) {
@@ -557,6 +598,395 @@ function validateSql(
         );
       }
     }
+  }
+}
+
+type SqlParam = string | number | boolean | null;
+
+interface MaintenancePolicy {
+  stmtType: string;
+  targetTable: string;
+  writtenColumns: string[];
+  maxRows: number;
+}
+
+function normalizeSqlIdentifier(raw: string): string | null {
+  const trimmed = raw.trim();
+  const unquoted = trimmed.startsWith('"') && trimmed.endsWith('"')
+    ? trimmed.slice(1, -1)
+    : trimmed;
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(unquoted)) return null;
+  return unquoted.toLowerCase();
+}
+
+function stripSingleQuotedStrings(sql: string): string {
+  return sql.replace(/'([^']|'')*'/g, "''");
+}
+
+function countPlaceholders(sql: string): number {
+  return (stripSingleQuotedStrings(sql).match(/\?(?:\d+)?/g) ?? []).length;
+}
+
+function extractUpdateSetClause(sql: string): string {
+  const match = sql.match(/\bSET\b\s+(.+?)(?:\bWHERE\b|$)/is);
+  if (!match) {
+    throw new SqlSecurityError(
+      'Could not parse UPDATE SET clause for maintenance column classification.',
+      'parse_error',
+    );
+  }
+  const setClause = match[1].trim();
+  if (!setClause || /[()]/.test(stripSingleQuotedStrings(setClause))) {
+    throw new SqlSecurityError(
+      'Ambiguous UPDATE SET clause. Use simple column assignments for sams_maintenance_sql.',
+      'parse_error',
+    );
+  }
+  return setClause;
+}
+
+function extractUpdateColumns(sql: string): string[] {
+  const setClause = extractUpdateSetClause(sql);
+  const columns = setClause.split(',').map(part => {
+    const lhs = part.split('=')[0]?.trim() ?? '';
+    const col = normalizeSqlIdentifier(lhs);
+    if (!col) {
+      throw new SqlSecurityError(
+        `Could not parse maintenance UPDATE column from assignment "${part.trim()}".`,
+        'parse_error',
+      );
+    }
+    return col;
+  });
+  if (columns.length === 0) {
+    throw new SqlSecurityError('No UPDATE columns found.', 'parse_error');
+  }
+  return columns;
+}
+
+function extractInsertColumns(sql: string, targetTable: string): string[] {
+  const escaped = targetTable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = sql.match(new RegExp(`INSERT\\s+(?:OR\\s+\\w+\\s+)?INTO\\s+${escaped}\\s*\\(([^)]+)\\)`, 'i'));
+  if (!match) {
+    throw new SqlSecurityError(
+      `INSERT INTO ${targetTable} requires an explicit column list for sams_maintenance_sql.`,
+      'missing_column_list',
+    );
+  }
+  const columns = match[1].split(',').map(part => {
+    const col = normalizeSqlIdentifier(part);
+    if (!col) {
+      throw new SqlSecurityError(
+        `Could not parse maintenance INSERT column "${part.trim()}".`,
+        'parse_error',
+      );
+    }
+    return col;
+  });
+  if (columns.length === 0) {
+    throw new SqlSecurityError('No INSERT columns found.', 'parse_error');
+  }
+  return columns;
+}
+
+function extractWrittenColumns(sql: string, stmtType: string, targetTable: string): string[] {
+  if (stmtType === 'UPDATE') return extractUpdateColumns(sql);
+  if (stmtType === 'INSERT') return extractInsertColumns(sql, targetTable);
+  return [];
+}
+
+function validateMaintenancePolicy(input: MaintenanceSqlInput): MaintenancePolicy {
+  const params = input.params ?? [];
+  const maxRows = input.max_rows ?? 1;
+  if (!Number.isInteger(maxRows) || maxRows < 1) {
+    throw new SqlSecurityError('max_rows must be an integer >= 1.', 'invalid_max_rows');
+  }
+  if (maxRows > MAX_MAINTENANCE_ROWS) {
+    throw new SqlSecurityError(
+      `max_rows ${maxRows} exceeds the hard maintenance cap ${MAX_MAINTENANCE_ROWS}. Use a migration for larger changes.`,
+      'max_rows_exceeds_cap',
+    );
+  }
+  if (!input.reason || input.reason.trim().length === 0) {
+    throw new SqlSecurityError('reason is required for sams_maintenance_sql.', 'missing_reason');
+  }
+  if (/\b(RETURNING|ORDER\s+BY|LIMIT)\b/i.test(stripSingleQuotedStrings(input.query))) {
+    throw new SqlSecurityError(
+      'RETURNING, ORDER BY, and LIMIT are not accepted by sams_maintenance_sql; use a simple bounded DML statement plus max_rows.',
+      'parse_error',
+    );
+  }
+
+  validateSql(input.query, 'write', input.write_tables, 'project', {
+    allowedTables: MAINTENANCE_ALLOWED_TABLES,
+    skipProjectColumnRestrictions: true,
+  });
+
+  const stmtType = extractStatementType(input.query);
+  const targetTable = extractTargetTable(input.query);
+  if (!targetTable) {
+    throw new SqlSecurityError('Could not determine target table from maintenance SQL.', 'parse_error');
+  }
+  if (MAINTENANCE_HARD_FLOOR_TABLES.has(targetTable as any) || targetTable.startsWith('sqlite_')) {
+    throw new SqlSecurityError(
+      `Table "${targetTable}" is a Class-C maintenance hard floor and cannot be raw-edited.`,
+      'hard_floor_table',
+    );
+  }
+  if (params.length > 999) {
+    throw new SqlSecurityError('Too many SQL parameters.', 'too_many_params');
+  }
+
+  const writtenColumns = extractWrittenColumns(input.query, stmtType, targetTable);
+  if (targetTable === 'state_entries') {
+    if (stmtType === 'DELETE') {
+      throw new SqlSecurityError(
+        'Hard DELETE FROM state_entries is refused. Use lifecycle fields (invalid_at / epistemic_status) or governed supersession.',
+        'hard_delete_state_entries',
+      );
+    }
+    for (const col of writtenColumns) {
+      if (STATE_ENTRY_CLASS_A_COLUMNS.has(col as any)) {
+        throw new SqlSecurityError(
+          `Column "${col}" is part of the content/FTS/derived nexus. Use sams_update or sams_supersede so SAMS re-hashes, re-embeds, re-tokenizes, and syncs FTS inline; sams_maintenance_sql offers no raw content path.`,
+          'class_a_redirect',
+        );
+      }
+    }
+    for (const col of writtenColumns) {
+      if (col === 'id' || col === 'entry_id') {
+        throw new SqlSecurityError(
+          `Mutation of state_entries identity column "${col}" is a Class-C hard floor.`,
+          'identity_column',
+        );
+      }
+      if (!STATE_ENTRIES_MAINTENANCE_SAFE_COLUMNS.has(col as any)) {
+        throw new SqlSecurityError(
+          `Column "${col}" is not in the state_entries maintenance safe-column allowlist.`,
+          'forbidden_column',
+        );
+      }
+    }
+  }
+
+  return { stmtType, targetTable, writtenColumns, maxRows };
+}
+
+function extractWhereClause(sql: string): string | null {
+  const match = sql.match(/\bWHERE\b\s+(.+)$/is);
+  if (!match) return null;
+  const where = match[1].trim();
+  return where.length > 0 ? where : null;
+}
+
+function whereParamsForUpdate(sql: string, params: SqlParam[]): SqlParam[] {
+  if (/\?\d+/.test(stripSingleQuotedStrings(sql))) return params;
+  const setClause = extractUpdateSetClause(sql);
+  return params.slice(countPlaceholders(setClause));
+}
+
+function captureBeforeImage(
+  db: Database,
+  input: MaintenanceSqlInput,
+  policy: MaintenancePolicy,
+): Record<string, any>[] {
+  if (policy.stmtType === 'INSERT') return [];
+  const where = extractWhereClause(input.query);
+  const whereParams = policy.stmtType === 'UPDATE'
+    ? whereParamsForUpdate(input.query, input.params ?? [])
+    : (input.params ?? []);
+  const sql = `SELECT * FROM "${policy.targetTable}"${where ? ` WHERE ${where}` : ''} LIMIT ?`;
+  return db.query<Record<string, any>, any[]>(sql).all(...whereParams, policy.maxRows + 1);
+}
+
+function stringifyFieldValue(value: unknown): string {
+  if (value === null || value === undefined) return 'null';
+  if (typeof value === 'object') return JSON.stringify(value);
+  return String(value);
+}
+
+function insertToolWriteLog(
+  db: Database,
+  input: MaintenanceSqlInput,
+  policy: MaintenancePolicy,
+  sessionContext: SessionContext | null | undefined,
+  rowsAffected: number,
+  sideEffects: Record<string, unknown>,
+): string | undefined {
+  const actorType = sessionContext ? 'agent' : 'system';
+  const actorId = sessionContext?.agent_name ?? 'unknown';
+  const sessionId = sessionContext?.session_id ?? null;
+  db.prepare(`
+    INSERT INTO tool_write_log (
+      tool_name, statement_kind, target_table, reason,
+      actor_type, actor_id, session_id,
+      sql_fingerprint, params_json, rows_affected, side_effects
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    'sams_maintenance_sql',
+    policy.stmtType,
+    policy.targetTable,
+    input.reason,
+    actorType,
+    actorId,
+    sessionId,
+    input.query.substring(0, 500),
+    JSON.stringify(input.params ?? []),
+    rowsAffected,
+    JSON.stringify(sideEffects),
+  );
+  const row = db.query<{ id: number }, []>('SELECT last_insert_rowid() as id').get();
+  return row ? `wlog:${row.id}` : undefined;
+}
+
+function incrementBackupChangeCounter(db: Database): void {
+  db.exec("INSERT OR IGNORE INTO project_meta (key, value) VALUES ('backup_change_counter', '0')");
+  db.exec("UPDATE project_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), modified_at = datetime('now') WHERE key = 'backup_change_counter'");
+}
+
+function appendStateEntryMaintenanceAudit(
+  db: Database,
+  input: MaintenanceSqlInput,
+  policy: MaintenancePolicy,
+  sessionContext: SessionContext | null | undefined,
+  beforeRows: Record<string, any>[],
+): number {
+  if (policy.targetTable !== 'state_entries' || policy.stmtType !== 'UPDATE' || beforeRows.length === 0) {
+    return 0;
+  }
+
+  const ids = beforeRows.map(row => Number(row.id)).filter(id => Number.isInteger(id));
+  if (ids.length === 0) return 0;
+  const placeholders = ids.map(() => '?').join(',');
+  db.prepare(`UPDATE state_entries SET version = version + 1, modified_at = datetime('now') WHERE id IN (${placeholders})`).run(...ids);
+  const afterRows = db.query<Record<string, any>, any[]>(`SELECT * FROM state_entries WHERE id IN (${placeholders})`).all(...ids);
+  const afterById = new Map(afterRows.map(row => [Number(row.id), row]));
+  const actorType = sessionContext ? 'agent' : 'system';
+  const actorId = sessionContext?.agent_name ?? 'unknown';
+  const sessionId = sessionContext?.session_id ?? null;
+  const historyInsert = db.prepare(`
+    INSERT INTO state_history (
+      state_entry_id, sequence_number, field_changed, old_value, new_value,
+      change_reason, actor_type, actor_id, session_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const auditInsert = db.prepare(`
+    INSERT INTO write_audit_log (
+      action, target_state_entry_id, decision_reason,
+      actor_type, actor_id, session_id, processing_tier
+    ) VALUES ('UPDATE', ?, ?, ?, ?, ?, 'rule_based')
+  `);
+  let historyRows = 0;
+  for (const before of beforeRows) {
+    const id = Number(before.id);
+    const after = afterById.get(id);
+    if (!after) continue;
+    let seq = db.query<{ seq: number | null }, [number]>(
+      'SELECT MAX(sequence_number) AS seq FROM state_history WHERE state_entry_id = ?',
+    ).get(id)?.seq ?? 0;
+    for (const col of policy.writtenColumns) {
+      const oldValue = before[col] ?? null;
+      const newValue = after[col] ?? null;
+      if (String(oldValue) === String(newValue)) continue;
+      seq += 1;
+      historyInsert.run(
+        id,
+        seq,
+        col,
+        oldValue === null ? null : stringifyFieldValue(oldValue),
+        stringifyFieldValue(newValue),
+        `[MAINTENANCE_EDIT] ${input.reason}`,
+        actorType,
+        actorId,
+        sessionId,
+      );
+      historyRows += 1;
+    }
+    auditInsert.run(id, `[MAINTENANCE_EDIT] ${input.reason}`, actorType, actorId, sessionId);
+  }
+  return historyRows;
+}
+
+function buildMaintenanceSideEffects(
+  input: MaintenanceSqlInput,
+  policy: MaintenancePolicy,
+  beforeRows: Record<string, any>[],
+  status: 'committed' | 'rolled_back',
+  extra: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    gate: 'sams_maintenance_sql',
+    status,
+    reason: input.reason,
+    target_table: policy.targetTable,
+    operation: policy.stmtType,
+    max_rows: policy.maxRows,
+    affected_entry_ids: input.affected_entry_ids ?? [],
+    written_columns: policy.writtenColumns,
+    before_image: {
+      table: policy.targetTable,
+      truncated: beforeRows.length > policy.maxRows,
+      rows: beforeRows.slice(0, policy.maxRows),
+    },
+    ...extra,
+  };
+}
+
+/**
+ * Execute a human-approved CP-052 maintenance SQL statement.
+ * Shares sams_sql validation primitives, then applies the break-glass A/B/C policy.
+ */
+export function executeMaintenanceSQL(
+  db: Database,
+  input: MaintenanceSqlInput,
+  sessionContext?: SessionContext | null,
+): { rows: any[]; columns: string[]; row_count: number; write_audit_id?: string; maintenance_notice: string } {
+  const params = input.params ?? [];
+  const policy = validateMaintenancePolicy(input);
+  const beforeRows = captureBeforeImage(db, input, policy);
+
+  let inTransaction = false;
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    inTransaction = true;
+    const result = db.prepare(input.query).run(...params);
+    if (result.changes > policy.maxRows) {
+      db.exec('ROLLBACK');
+      inTransaction = false;
+      const sideEffects = buildMaintenanceSideEffects(input, policy, beforeRows, 'rolled_back', {
+        rollback_reason: `rows_affected ${result.changes} exceeded max_rows ${policy.maxRows}`,
+      });
+      insertToolWriteLog(db, input, policy, sessionContext, 0, sideEffects);
+      throw new SqlSecurityError(
+        `Maintenance statement affected ${result.changes} rows, exceeding max_rows ${policy.maxRows}; rolled back.`,
+        'row_cap_exceeded',
+      );
+    }
+
+    const historyRows = appendStateEntryMaintenanceAudit(db, input, policy, sessionContext, beforeRows);
+    if (result.changes > 0) incrementBackupChangeCounter(db);
+    const sideEffects = buildMaintenanceSideEffects(input, policy, beforeRows, 'committed', {
+      state_history_rows: historyRows,
+    });
+    const auditId = insertToolWriteLog(db, input, policy, sessionContext, result.changes, sideEffects);
+    db.exec('COMMIT');
+    inTransaction = false;
+    return {
+      rows: [],
+      columns: [],
+      row_count: result.changes,
+      write_audit_id: auditId,
+      maintenance_notice: 'Break-glass maintenance edit executed. Ordinary semantic state changes must use sams_update or sams_supersede.',
+    };
+  } catch (err) {
+    if (inTransaction) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore rollback failure */ }
+    }
+    if (err instanceof SqlSecurityError) throw err;
+    throw new SqlSecurityError(
+      `Maintenance query execution failed: ${err instanceof Error ? err.message : String(err)}`,
+      'execution_error',
+    );
   }
 }
 
@@ -772,8 +1202,16 @@ export function executeSamsSQL(
       };
     } catch (err) {
       if (err instanceof SqlSecurityError) throw err;
+      const targetTable = extractTargetTable(input.query);
+      const message = err instanceof Error ? err.message : String(err);
+      if (targetTable === 'session_agents' && /FOREIGN KEY constraint failed/i.test(message)) {
+        throw new SqlSecurityError(
+          'session_agents write failed because session_id does not exist in sessions. Insert or verify the sessions row first, then retry the session_agents write.',
+          'session_agents_fk_constraint',
+        );
+      }
       throw new SqlSecurityError(
-        `Write query execution failed: ${err instanceof Error ? err.message : String(err)}`,
+        `Write query execution failed: ${message}`,
         'execution_error'
       );
     }

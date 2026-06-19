@@ -75,7 +75,7 @@ describe('applyWriteToolRestrictions', () => {
 
     applyWriteToolRestrictions(cfg);
 
-    // Top-level denials present for all 6 write tools
+    // Top-level denials present for all write tools
     for (const tool of SAMS_WRITE_TOOLS) {
       expect(cfg.permission[tool]).toBe('deny');
     }
@@ -96,9 +96,10 @@ describe('applyWriteToolRestrictions', () => {
       expect(cfg.permission[tool]).toBe('deny');
     }
 
-    // State-manager overrides present
+    // State-manager overrides present; maintenance gate is forced to ask
     for (const tool of SAMS_WRITE_TOOLS) {
-      expect(cfg.agent['state-manager'].permission[tool]).toBe('allow');
+      const expected = tool === 'sams_maintenance_sql' ? 'ask' : 'allow';
+      expect(cfg.agent['state-manager'].permission[tool]).toBe(expected);
     }
 
     // Non-state-manager agents do NOT get permission overrides
@@ -116,8 +117,9 @@ describe('applyWriteToolRestrictions', () => {
     applyWriteToolRestrictions(cfg);
 
     for (const tool of SAMS_WRITE_TOOLS) {
-      expect(cfg.agent['state_manager'].permission[tool]).toBe('allow');
-      expect(cfg.agent['State-Manager'].permission[tool]).toBe('allow');
+      const expected = tool === 'sams_maintenance_sql' ? 'ask' : 'allow';
+      expect(cfg.agent['state_manager'].permission[tool]).toBe(expected);
+      expect(cfg.agent['State-Manager'].permission[tool]).toBe(expected);
     }
   });
 
@@ -134,8 +136,9 @@ describe('applyWriteToolRestrictions', () => {
 
     // Both state-manager agents get allow overrides
     for (const tool of SAMS_WRITE_TOOLS) {
-      expect(cfg.agent['state-manager'].permission[tool]).toBe('allow');
-      expect(cfg.agent['State_Manager'].permission[tool]).toBe('allow');
+      const expected = tool === 'sams_maintenance_sql' ? 'ask' : 'allow';
+      expect(cfg.agent['state-manager'].permission[tool]).toBe(expected);
+      expect(cfg.agent['State_Manager'].permission[tool]).toBe(expected);
     }
   });
 
@@ -196,8 +199,17 @@ describe('applyWriteToolRestrictions', () => {
 
     // Write tool overrides added to state-manager
     for (const tool of SAMS_WRITE_TOOLS) {
-      expect(cfg.agent['state-manager'].permission[tool]).toBe('allow');
+      const expected = tool === 'sams_maintenance_sql' ? 'ask' : 'allow';
+      expect(cfg.agent['state-manager'].permission[tool]).toBe(expected);
     }
+  });
+
+  test('forces sams_maintenance_sql to ask for state-manager (never bulk allow)', () => {
+    const cfg: any = { agent: { 'state-manager': {} } };
+    applyWriteToolRestrictions(cfg);
+    expect(cfg.permission.sams_maintenance_sql).toBe('deny');
+    expect(cfg.agent['state-manager'].permission.sams_maintenance_sql).toBe('ask');
+    expect(cfg.agent['state-manager'].permission.sams_sql).toBe('allow');
   });
 
   test('handles empty config object gracefully', () => {
