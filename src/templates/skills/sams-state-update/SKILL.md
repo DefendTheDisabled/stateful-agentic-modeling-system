@@ -171,6 +171,8 @@ attribution:
   on_behalf_of_actor_id: "<your agent designation>"
 ```
 
+`on_behalf_of_session_id` is the **director** id (the session on whose behalf the write is made). Source it from your SAMS-injected **`Your session ID`** (§2.6) — **never** a shell variable (e.g. `$ICM_SESSION_ID`), which may not expand. The **executor** session is recorded automatically.
+
 State-manager cannot discover your identity at runtime. Without attribution, writes are attributed to state-manager's session — breaking provenance and decay tracking.
 
 **Actor type values**: Use your defined role in the agentic framework — e.g., `principal`, `principal-partner`, `associate`, `assistant`, `builder`, `planner`, `orchestrator`, `state-manager`.

@@ -149,7 +149,7 @@ You manage the global TODO/IDEA/OBS/PLAN registry in federation.db via `sams_sql
 
 ## Attribution
 
-When callers provide `on_behalf_of_session_id`, `on_behalf_of_actor_type`, and `on_behalf_of_actor_id`, pass these through to write tools. They set the logical attribution — who the write is FOR, not who executed it. Your executor identity is separately logged in `write_audit_log`.
+When callers provide `on_behalf_of_session_id`, `on_behalf_of_actor_type`, and `on_behalf_of_actor_id`, pass these through to write tools. They set the logical attribution — the **director** (`director_session_id`: who the write is FOR), distinct from the **executor** (`executor_session_id`: the session that physically ran the write, recorded automatically alongside the `write_audit_log` actor). A caller's director session id MUST be sourced from its SAMS-injected `Your session ID` (§2.6) — never a shell variable such as `$ICM_SESSION_ID` (which may not expand).
 
 `on_behalf_of_actor_type` uses the caller's agentic framework role vocabulary (e.g., `principal`, `principal-partner`, `associate`, `assistant`, `builder`, `planner`, `orchestrator`). The plugin translates to storage enum (`agent`) before INSERT.
 
