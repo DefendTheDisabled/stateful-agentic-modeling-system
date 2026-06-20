@@ -388,7 +388,7 @@ const DELEGATION_ENRICHMENT_COLUMNS = new Set([
   'quality_score', 'quality_label', 'context_package_type', 'output_mode',
 ]);
 
-/** Recoverable application tables allowed through sams_maintenance_sql Class B (CP-052). */
+/** Recoverable application tables allowed through sams_sql maintenance mode Class B (CP-052). */
 const MAINTENANCE_ALLOWED_TABLES: Record<string, Set<string>> = {
   'state_entries': new Set(['INSERT', 'UPDATE', 'DELETE']),
   'session_agents': new Set(['INSERT', 'UPDATE', 'DELETE']),
@@ -638,7 +638,7 @@ function extractUpdateSetClause(sql: string): string {
   const setClause = match[1].trim();
   if (!setClause || /[()]/.test(stripSingleQuotedStrings(setClause))) {
     throw new SqlSecurityError(
-      'Ambiguous UPDATE SET clause. Use simple column assignments for sams_maintenance_sql.',
+      'Ambiguous UPDATE SET clause. Use simple column assignments for sams_sql maintenance mode.',
       'parse_error',
     );
   }
@@ -669,7 +669,7 @@ function extractInsertColumns(sql: string, targetTable: string): string[] {
   const match = sql.match(new RegExp(`INSERT\\s+(?:OR\\s+\\w+\\s+)?INTO\\s+${escaped}\\s*\\(([^)]+)\\)`, 'i'));
   if (!match) {
     throw new SqlSecurityError(
-      `INSERT INTO ${targetTable} requires an explicit column list for sams_maintenance_sql.`,
+      `INSERT INTO ${targetTable} requires an explicit column list for sams_sql maintenance mode.`,
       'missing_column_list',
     );
   }
@@ -695,6 +695,70 @@ function extractWrittenColumns(sql: string, stmtType: string, targetTable: strin
   return [];
 }
 
+/** Volatile / nondeterministic SQL functions refused in a maintenance WHERE clause (DD-5/DD-13):
+ *  they can desync the before-image SELECT from the row(s) the DML actually mutates. Tested against
+ *  the RAW WHERE text because the date/time forms key off the `'now'`/`'localtime'` string modifiers.
+ *  Also refuses the NO-ARGUMENT date/time forms (`datetime()`, `date()`, `time()`, `julianday()`,
+ *  `unixepoch()`) — SQLite evaluates these as the current time (verified in bun:sqlite), so they are
+ *  volatile despite having no `'now'` literal. `random()`/`randomblob()` are volatile regardless of
+ *  args. Deterministic constant/column forms like `datetime('2020-01-01')` or `datetime(<column>)`
+ *  are allowed (they have content inside the parens). */
+const VOLATILE_PREDICATE = /\brandom\s*\(|\brandomblob\s*\(|\bcurrent_(?:timestamp|time|date)\b|\b(?:datetime|date|time|julianday|unixepoch)\s*\(\s*\)|'now'|'localtime'/i;
+
+/**
+ * Fail-closed parameter-alignment + volatile-predicate guard for maintenance UPDATE/DELETE
+ * (DD-13 / DD-5). The logical-row cap and the before-image depend on whereParamsForUpdate slicing the
+ * WHERE params correctly and on the before-image SELECT matching the same rowset the DML mutates.
+ * Refuse anything whose alignment cannot be reliably reconstructed rather than risk a silent
+ * under-block:
+ *  - numbered/mixed placeholders (?N): cannot be positionally sliced, and the LIMIT ? appended by
+ *    captureBeforeImage would collide with the explicit numbering.
+ *  - a literal "?" inside a string literal: raw vs string-stripped placeholder counts diverge, so the
+ *    SET/WHERE param split would be miscounted — bind the value instead.
+ *  - volatile/nondeterministic predicate functions: the before-image SELECT and the DML can match
+ *    different rows across the two evaluations.
+ * INSERT has no WHERE / before-image slicing, so it is exempt.
+ */
+function assertMaintenanceParamSafety(query: string, stmtType: string): void {
+  if (stmtType !== 'UPDATE' && stmtType !== 'DELETE') return;
+  const stripped = stripSingleQuotedStrings(query);
+  // (1) Numbered / mixed placeholder styles.
+  if (/\?\d/.test(stripped)) {
+    throw new SqlSecurityError(
+      'Numbered placeholders (?N) are not supported in sams_sql maintenance mode; use positional "?" placeholders so the before-image row cap aligns with the statement.',
+      'param_alignment',
+    );
+  }
+  // (1b) Named / bound parameter markers (:name, @name, $name). bun:sqlite silently binds positional
+  //      args to a named-parameter statement (verified — it does NOT throw), and the before-image
+  //      slicing (countPlaceholders) counts only "?", so a named-param statement would misalign the
+  //      before-image rowset from the DML — a silent under-block. Refuse fail-closed; maintenance
+  //      statements must use positional "?".
+  if (/[:@$]\w/.test(stripped)) {
+    throw new SqlSecurityError(
+      'Named/bound parameters (:name, @name, $name) are not supported in sams_sql maintenance mode; use positional "?" placeholders so the before-image row cap aligns with the statement.',
+      'param_alignment',
+    );
+  }
+  // (2) "?" inside a string literal — raw vs string-stripped placeholder counts diverge.
+  const rawPlaceholders = (query.match(/\?/g) ?? []).length;
+  const realPlaceholders = (stripped.match(/\?/g) ?? []).length;
+  if (rawPlaceholders !== realPlaceholders) {
+    throw new SqlSecurityError(
+      'A "?" appears inside a string literal in this maintenance statement; the before-image row cap cannot reliably align parameters. Bind the value with a positional placeholder instead.',
+      'param_alignment',
+    );
+  }
+  // (3) Volatile / nondeterministic predicate in the WHERE clause.
+  const where = extractWhereClause(query);
+  if (where && VOLATILE_PREDICATE.test(where)) {
+    throw new SqlSecurityError(
+      "Volatile/nondeterministic functions (random(), datetime('now'), CURRENT_TIMESTAMP, ...) are not allowed in a sams_sql maintenance WHERE clause; they can desync the before-image row cap from the rows actually affected.",
+      'volatile_predicate',
+    );
+  }
+}
+
 function validateMaintenancePolicy(input: MaintenanceSqlInput): MaintenancePolicy {
   const params = input.params ?? [];
   const maxRows = input.max_rows ?? 1;
@@ -708,12 +772,12 @@ function validateMaintenancePolicy(input: MaintenanceSqlInput): MaintenancePolic
     );
   }
   if (!input.reason || input.reason.trim().length === 0) {
-    throw new SqlSecurityError('reason is required for sams_maintenance_sql.', 'missing_reason');
+    throw new SqlSecurityError('reason is required for sams_sql maintenance mode.', 'missing_reason');
   }
   const queryWithoutStrings = stripSingleQuotedStrings(input.query);
   if (/\b(RETURNING|ORDER\s+BY|LIMIT)\b/i.test(queryWithoutStrings)) {
     throw new SqlSecurityError(
-      'RETURNING, ORDER BY, and LIMIT are not accepted by sams_maintenance_sql; use a simple bounded DML statement plus max_rows.',
+      'RETURNING, ORDER BY, and LIMIT are not accepted by sams_sql maintenance mode; use a simple bounded DML statement plus max_rows.',
       'parse_error',
     );
   }
@@ -721,7 +785,7 @@ function validateMaintenancePolicy(input: MaintenanceSqlInput): MaintenancePolic
       || /\bON\s+CONFLICT\b/i.test(queryWithoutStrings)
       || /\bDO\s+UPDATE\b/i.test(queryWithoutStrings)) {
     throw new SqlSecurityError(
-      'Conflict-resolution DML forms (OR REPLACE, ON CONFLICT, DO UPDATE) are not accepted by sams_maintenance_sql because they can bypass the before-image and reversibility model.',
+      'Conflict-resolution DML forms (OR REPLACE, ON CONFLICT, DO UPDATE) are not accepted by sams_sql maintenance mode because they can bypass the before-image and reversibility model.',
       'conflict_dml_refused',
     );
   }
@@ -746,6 +810,9 @@ function validateMaintenancePolicy(input: MaintenanceSqlInput): MaintenancePolic
     throw new SqlSecurityError('Too many SQL parameters.', 'too_many_params');
   }
 
+  // DD-13 / DD-5: fail-closed param-alignment + volatile-predicate guard (UPDATE/DELETE only).
+  assertMaintenanceParamSafety(input.query, stmtType);
+
   const writtenColumns = extractWrittenColumns(input.query, stmtType, targetTable);
   if (targetTable === 'state_entries') {
     if (stmtType === 'DELETE') {
@@ -757,7 +824,7 @@ function validateMaintenancePolicy(input: MaintenanceSqlInput): MaintenancePolic
     for (const col of writtenColumns) {
       if (STATE_ENTRY_CLASS_A_COLUMNS.has(col as any)) {
         throw new SqlSecurityError(
-          `Column "${col}" is part of the content/FTS/derived nexus. Use sams_update or sams_supersede so SAMS re-hashes, re-embeds, re-tokenizes, and syncs FTS inline; sams_maintenance_sql offers no raw content path.`,
+          `Column "${col}" is part of the content/FTS/derived nexus. Use sams_update or sams_supersede so SAMS re-hashes, re-embeds, re-tokenizes, and syncs FTS inline; sams_sql maintenance mode offers no raw content path.`,
           'class_a_redirect',
         );
       }
@@ -832,7 +899,7 @@ function insertToolWriteLog(
       sql_fingerprint, params_json, rows_affected, side_effects
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
-    'sams_maintenance_sql',
+    'sams_sql',
     policy.stmtType,
     policy.targetTable,
     input.reason,
@@ -924,7 +991,7 @@ function buildMaintenanceSideEffects(
   extra: Record<string, unknown> = {},
 ): Record<string, unknown> {
   return {
-    gate: 'sams_maintenance_sql',
+    gate: 'sams_sql:maintenance',
     status,
     reason: input.reason,
     target_table: policy.targetTable,
@@ -942,8 +1009,8 @@ function buildMaintenanceSideEffects(
 }
 
 /**
- * Execute a human-approved CP-052 maintenance SQL statement.
- * Shares sams_sql validation primitives, then applies the break-glass A/B/C policy.
+ * Execute a human-approved CP-052 maintenance SQL statement (sams_sql mode:'maintenance').
+ * Shares sams_sql validation primitives, then applies the maintenance-mode A/B/C policy.
  */
 export function executeMaintenanceSQL(
   db: Database,
@@ -959,12 +1026,35 @@ export function executeMaintenanceSQL(
     db.exec('BEGIN IMMEDIATE');
     inTransaction = true;
     beforeRows = captureBeforeImage(db, input, policy);
+    // DD-13 (Finding E): for INSERT the logical-row count is the target-table COUNT delta, captured
+    // inside BEGIN IMMEDIATE immediately before the INSERT. policy.targetTable is already validated
+    // against MAINTENANCE_ALLOWED_TABLES (safe to interpolate). Trigger-immune: the only AFTER-INSERT
+    // trigger in scope (trg_validation_confidence_reduce on validation_findings) writes to
+    // state_entries — a DIFFERENT table — so it cannot inflate the target's own count. (Invariant:
+    // this holds as long as no AFTER-INSERT trigger on a maintenance-allowed target reduces that
+    // target's own row count; a trigger that inserts into the target would only over-block, never under.)
+    const insertCountBefore = policy.stmtType === 'INSERT'
+      ? (db.query<{ c: number }, []>(`SELECT COUNT(*) AS c FROM "${policy.targetTable}"`).get()?.c ?? 0)
+      : 0;
     const result = db.prepare(input.query).run(...params);
-    if (result.changes > policy.maxRows) {
+    // Finding E fix (CP-052 redesign): the blast cap counts LOGICAL rows, not driver `.changes`.
+    // bun:sqlite's `.run().changes` includes trigger side-effects, so a single logical edit can report
+    // >1 and was falsely blocked at max_rows:1 — e.g. state_entries_update_modified's nested same-row
+    // modified_at write on UPDATE, and trg_validation_confidence_reduce's state_entries write on an
+    // INSERT INTO validation_findings. Logical counts are trigger-immune:
+    //  - UPDATE/DELETE → beforeRows.length: the WHERE-matched set captured by the before-image (a SELECT,
+    //    bounded by LIMIT maxRows+1 so it detects "> maxRows" via the +1 sentinel).
+    //  - INSERT → target-table COUNT delta (no before-image; the AFTER-INSERT trigger writes elsewhere).
+    // The guard only ever over-blocks relative to logical intent, never under-blocks.
+    const logicalRowCount = policy.stmtType === 'INSERT'
+      ? ((db.query<{ c: number }, []>(`SELECT COUNT(*) AS c FROM "${policy.targetTable}"`).get()?.c ?? 0) - insertCountBefore)
+      : beforeRows.length;
+    if (logicalRowCount > policy.maxRows) {
       db.exec('ROLLBACK');
       inTransaction = false;
       const sideEffects = buildMaintenanceSideEffects(input, policy, beforeRows, 'rolled_back', {
-        rollback_reason: `rows_affected ${result.changes} exceeded max_rows ${policy.maxRows}`,
+        rollback_reason: `logical_rows ${logicalRowCount} exceeded max_rows ${policy.maxRows}`,
+        driver_changes: result.changes,
       });
       try {
         insertToolWriteLog(db, input, policy, sessionContext, 0, sideEffects);
@@ -976,7 +1066,7 @@ export function executeMaintenanceSQL(
         });
       }
       throw new SqlSecurityError(
-        `Maintenance statement affected ${result.changes} rows, exceeding max_rows ${policy.maxRows}; rolled back.`,
+        `Maintenance statement would affect ${logicalRowCount} rows, exceeding max_rows ${policy.maxRows}; rolled back.`,
         'row_cap_exceeded',
       );
     }
@@ -985,16 +1075,17 @@ export function executeMaintenanceSQL(
     if (result.changes > 0) incrementBackupChangeCounter(db);
     const sideEffects = buildMaintenanceSideEffects(input, policy, beforeRows, 'committed', {
       state_history_rows: historyRows,
+      driver_changes: result.changes,
     });
-    const auditId = insertToolWriteLog(db, input, policy, sessionContext, result.changes, sideEffects);
+    const auditId = insertToolWriteLog(db, input, policy, sessionContext, logicalRowCount, sideEffects);
     db.exec('COMMIT');
     inTransaction = false;
     return {
       rows: [],
       columns: [],
-      row_count: result.changes,
+      row_count: logicalRowCount,
       write_audit_id: auditId,
-      maintenance_notice: 'Break-glass maintenance edit executed. Ordinary semantic state changes must use sams_update or sams_supersede.',
+      maintenance_notice: 'Maintenance edit executed (sams_sql mode:\'maintenance\'). Ordinary semantic state changes must use sams_update or sams_supersede.',
     };
   } catch (err) {
     if (inTransaction) {
@@ -1027,6 +1118,18 @@ export function executeSamsSQL(
   const mode = input.mode ?? 'read';
   const target = input.target ?? 'project';
   const params = input.params ?? [];
+
+  // CP-052 (C-02): maintenance mode must NEVER reach executeSamsSQL. It routes only through the
+  // sams_sql plugin handler (mode:'maintenance' → ctx.ask → executeMaintenanceSQL). This fail-closed
+  // guard is both a type necessity (mode is now 3-valued) and defense-in-depth: it also protects the
+  // MCP-bridge sams_sql surface (plugin/mcp-bridge.ts), whose handler calls executeSamsSQL directly
+  // with NO ctx.ask. MCP sams_sql stays intentionally read/write-only.
+  if (mode === 'maintenance') {
+    throw new SqlSecurityError(
+      'maintenance mode must route through the sams_sql plugin handler',
+      'mode_routing_error',
+    );
+  }
 
   // Layer 3: Pre-execution SQL validation (now target-aware)
   validateSql(input.query, mode, input.write_tables, target);

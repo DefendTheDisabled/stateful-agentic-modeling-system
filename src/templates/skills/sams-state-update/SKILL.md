@@ -63,18 +63,18 @@ Choose the right SAMS operation based on how new understanding relates to existi
 | Multiple fragments on the same topic should be one entry? | `sams_merge` (model compilation) |
 | Hypothesis disproven? | `sams_update` — set `epistemic_status: 'eliminated'` |
 
-### Break-Glass Maintenance Is Not State Evolution
+### Maintenance Mode Is Not State Evolution
 
-If `sams_maintenance_sql` exists in state-manager's tool list, it is a human-attended maintenance gate, not an alternative state-writing path. Do not request it for ordinary state evolution.
+State-manager's `sams_sql` `mode:'maintenance'` is a human-attended recovery/correction path, not an alternative state-writing path — and **only state-manager runs it** (it alone has `sams_sql`). As a directing or state-update agent you do **not** execute maintenance yourself: when you detect a state error (wrong provenance, a stuck/corrupt field, a bad app-table row), **surface it to the user and task state-manager to correct it**. State-manager makes the edit and must supply a `reason`; its `ctx.ask` shows the user that `reason` and the target entry/table to review and approve or reject. (State-manager may also catch and correct an error directly. If it cannot justify the edit with a clear `reason` — or the user rejects — it surfaces the issue back to you to relay to the user, who decides, after which state-manager is re-tasked.) Ordinary state evolution always uses the governed tools below.
 
 | Need | Correct Path |
 |------|--------------|
 | Safe assimilation/content edit preserving the same entry | `sams_update` |
 | Conceptual replacement, contradiction, or working-model content evolution | `sams_supersede` |
 | Multi-entry synthesis/defragmentation | `sams_merge` |
-| Safe non-content field repair or recoverable app-table maintenance with user present | `sams_maintenance_sql` |
+| Recovery/correction of safe non-content fields or recoverable app-table rows (request via state-manager, user present) | `sams_sql` `mode:'maintenance'` |
 
-The gate is default-off (`maintenance_gate.enabled=false`), state-manager-only, forced to OpenCode `ask`, requires a `reason`, and is rejected in unattended/headless runs. It refuses Class A content/FTS/derived/metadata edits and redirects those to `sams_update`/`sams_supersede`; it refuses Class C audit/history/schema/identity/FTS/vec floors. Treat any gated edit as exceptional recovery context and preserve the reason/audit id in your session synthesis when it matters.
+Maintenance mode is always available to state-manager (no config flag), state-manager-only, and per-op human-approved via `ctx.ask` (requires a `reason`; auto-rejected in unattended/headless runs). **What it corrects (Class B — the recovery surface)**: safe non-content `state_entries` fields — provenance (`director_session_id`, actor), scoring, and lifecycle/classification (`epistemic_status`, `confidence`, `foundational`, `subject`, `valid_at`/`invalid_at`, …) — plus recoverable app-table rows (`session_agents`, `validation_findings`, `delegation_events`, `retrieval_feedback`, `coactivation_pairs`, `sessions`, `injection_log`, `state_lineage`, `project_meta`, …). **What it does not touch is not a dead end**: Class A content/title/tags/derived/`metadata` — correct an entry's *meaning* via `sams_update`/`sams_supersede` (they keep FTS/embeddings in sync, which raw SQL would silently break); Class C audit/history/identity/schema/FTS-vec internals are immutable by design (recover those from backup/git). Treat any maintenance edit as exceptional recovery context and preserve the reason/audit id in your session synthesis when it matters.
 
 **The assimilation/accommodation boundary**: When evidence arrives, ask: does the existing model's core thesis survive? If yes, assimilate (`sams_update`). If the thesis itself is broken, accommodate (`sams_supersede`). Supersession preserves the old entry as historical record with `invalid_at` set.
 

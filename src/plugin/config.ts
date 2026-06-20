@@ -82,8 +82,6 @@ export interface SamsConfig {
   sams_excluded_agents: string[];
   /** Agents with state-update write privilege (default: ['state-manager']) */
   state_update_agents: string[];
-  /** Break-glass maintenance gate registration (default: disabled). */
-  maintenance_gate: { enabled: boolean };
   /** Max results for sams_search (default: 10) */
   sams_search_max_results: number;
   /** Max results for file_search (default: 8) */
@@ -136,7 +134,6 @@ const CONFIG_DEFAULTS: SamsConfig = {
   file_index_code_extensions: [...DEFAULT_FILE_INDEX_CODE_EXTENSIONS],
   sams_excluded_agents: [],
   state_update_agents: ['state-manager'],
-  maintenance_gate: { enabled: false },
   sams_search_max_results: 10,
   file_search_max_results: 8,
   session_search_max_results: SESSION_SEARCH_MAX_RESULTS,
@@ -193,7 +190,6 @@ const DEFAULT_SAMS_JSON = {
   // internal `fresh` shorthand alias (parseExcludedAgents). It does NOT mean "exclude nobody".
   // A non-empty array fully REPLACES the default set.
   sams_excluded_agents: [] as string[],
-  maintenance_gate: { enabled: false },
   injection_max_tokens: 25000,
   // Backup settings (CP-027)
   backup_enabled: true,
@@ -324,17 +320,6 @@ function mergeAgentList(base: string[], override: unknown): string[] {
   return mergeStringArray(base, override);
 }
 
-function mergeMaintenanceGate(
-  base: { enabled: boolean },
-  override: unknown,
-): { enabled: boolean } {
-  if (override && typeof override === 'object' && !Array.isArray(override)) {
-    const enabled = (override as Record<string, unknown>).enabled;
-    return { enabled: mergeBoolean(base.enabled, enabled) };
-  }
-  return base;
-}
-
 function mergeStringRecord(base: Record<string, string>, override: unknown): Record<string, string> {
   if (override && typeof override === 'object' && !Array.isArray(override)) {
     const result: Record<string, string> = {};
@@ -421,7 +406,6 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     file_index_code_extensions: mergeStringArray(config.file_index_code_extensions, overrides.file_index_code_extensions),
     sams_excluded_agents: mergeStringArray(config.sams_excluded_agents, overrides.sams_excluded_agents),
     state_update_agents: mergeAgentList(config.state_update_agents, overrides.state_update_agents),
-    maintenance_gate: mergeMaintenanceGate(config.maintenance_gate, overrides.maintenance_gate),
     sams_search_max_results: mergeNumber(config.sams_search_max_results, overrides.sams_search_max_results, 1, 100),
     file_search_max_results: mergeNumber(config.file_search_max_results, overrides.file_search_max_results, 1, 100),
     session_search_max_results: mergeNumber(config.session_search_max_results, overrides.session_search_max_results, 1, 100),

@@ -60,9 +60,9 @@ No volume floor — rate where you have genuine signal. Skip entries you didn't 
 
 **Agent assessments** — when your request includes Session Performance entries (`type: 'agent_state'`, `section: 'Session Performance'`), also include structured `agent_assessments` for the `session_agents` table (SPEC §9.4.6 Dual Output Protocol). See `/sams-state-update` for the format and field mapping.
 
-## Break-Glass Maintenance Boundary
+## Maintenance Edit Boundary
 
-Ordinary state changes go through state-manager's governed tools: `sams_update` for assimilation/content edits preserving an entry, `sams_supersede` for conceptual replacement or working-model content evolution, and `sams_merge` for synthesis. `sams_maintenance_sql`, when present, is not a routine state-evolution path. It is a default-off, state-manager-only, forced-ask, human-attended recovery tool for safe non-content field repair or recoverable app-table maintenance. It refuses raw state-entry content/FTS/derived/metadata edits and redirects them to `sams_update`/`sams_supersede`; it refuses audit/history/schema/identity/FTS/vec hard floors. Do not ask state-manager to use it unless the user is present and the task is genuinely maintenance/recovery.
+Ordinary state changes go through state-manager's governed tools: `sams_update` for assimilation/content edits preserving an entry, `sams_supersede` for conceptual replacement or working-model content evolution, and `sams_merge` for synthesis. State-manager's `sams_sql` `mode:'maintenance'` is not a routine state-evolution path: it is the state-manager-only, per-op human-approved (`ctx.ask`) recovery/correction path for safe non-content field repair or recoverable app-table rows. It is always available to state-manager but auto-rejected in unattended/headless runs. It refuses raw state-entry content/FTS/derived/metadata edits and redirects them to `sams_update`/`sams_supersede`; it refuses audit/history/schema/identity/FTS/vec hard floors. Surface state errors you detect and request correction when warranted, but do not ask state-manager to use maintenance mode unless the user is present and the task is genuinely recovery/correction.
 
 ## Tasking State-Manager
 

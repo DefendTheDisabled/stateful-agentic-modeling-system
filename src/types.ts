@@ -724,17 +724,25 @@ export interface GetStateInput {
   include_related?: boolean;
 }
 
-/** sams_sql input (§5.1, CP-019: federation target) */
+/** sams_sql input (§5.1, CP-019: federation target; CP-052: maintenance mode).
+ *  mode='maintenance' is the privileged maintenance sub-function folded into sams_sql (CP-052
+ *  redesign): the handler raises a per-op ctx.ask (permission key 'sams_sql:maintenance', session-
+ *  scoped pattern) and routes to executeMaintenanceSQL with the Class A/B/C policy.
+ *  max_rows/affected_entry_ids apply only to maintenance mode. */
 export interface SqlInput {
   query: string;
   params?: (string | number | boolean | null)[];
   target?: 'project' | 'federation';
-  mode?: 'read' | 'write';
+  mode?: 'read' | 'write' | 'maintenance';
   write_tables?: string[];
   reason?: string;
+  max_rows?: number;
+  affected_entry_ids?: string[];
 }
 
-/** sams_maintenance_sql input (§5.1, CP-052 break-glass gate) */
+/** Internal maintenance input (§5.1, CP-052). Constructed by the sams_sql handler from a
+ *  mode='maintenance' SqlInput and passed to executeMaintenanceSQL. No longer a distinct tool
+ *  (CP-052 redesign folds the capability into sams_sql). */
 export interface MaintenanceSqlInput {
   query: string;
   params?: (string | number | boolean | null)[];

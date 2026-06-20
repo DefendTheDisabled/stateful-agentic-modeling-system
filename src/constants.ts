@@ -14,11 +14,25 @@ export const SAMS_WRITE_TOOLS = [
   'sams_supersede',
   'sams_merge',
   'sams_sql',
-  'sams_maintenance_sql',
   'sams_rate_retrieval',
 ] as const;
 
-/** Class-B state_entries columns allowed through sams_maintenance_sql (§5.1, CP-052). */
+/** Permission key for the sams_sql maintenance sub-mode (§5.1, CP-052 redesign, DD-2b).
+ *  NOT a tool — maintenance is folded into sams_sql (mode='maintenance'). The handler raises
+ *  ctx.ask under this key, and the config hook forces it to 'ask' for state-manager (unless the user
+ *  has set an explicit rule) so the per-op human approval is never bypassed (sams_sql itself stays
+ *  'allow' for ordinary writes). The colon form ('sams_sql:maintenance') reads as a sub-function of
+ *  sams_sql and is a plain literal in OpenCode's Wildcard matcher (':' is neither escaped nor a regex
+ *  metacharacter), so it matches cleanly and stays distinct from the 'sams_sql' tool key.
+ *
+ *  This is the permission KEY only. The handler builds a SESSION-SCOPED ctx.ask PATTERN —
+ *  `sams_sql:maintenance:${ctx.sessionID}` (DD-2b) — for both `patterns` and `always`, so a TUI
+ *  "Always allow" grant is scoped to the calling state-manager session: subsequent maintenance ops in
+ *  that session are auto-allowed, while any other session re-prompts (fixes field-test Finding F). A
+ *  fixed pattern equal to this key would be project/process-scoped, not session-scoped. */
+export const SAMS_SQL_MAINTENANCE_PERMISSION = 'sams_sql:maintenance';
+
+/** Class-B state_entries columns allowed through sams_sql maintenance mode (§5.1, CP-052). */
 export const STATE_ENTRIES_MAINTENANCE_SAFE_COLUMNS = new Set([
   'director_session_id',
   'actor_type',
@@ -52,7 +66,7 @@ export const STATE_ENTRIES_MAINTENANCE_SAFE_COLUMNS = new Set([
   'avg_session_gap',
 ] as const);
 
-/** Tables sams_maintenance_sql must never raw-edit (§5.1 Class C, CP-052). */
+/** Tables sams_sql maintenance mode must never raw-edit (§5.1 Class C, CP-052). */
 export const MAINTENANCE_HARD_FLOOR_TABLES = new Set([
   'write_audit_log',
   'tool_write_log',
@@ -68,7 +82,7 @@ export const MAINTENANCE_HARD_FLOOR_TABLES = new Set([
   'vec_session_messages',
 ] as const);
 
-/** Hard row ceiling for sams_maintenance_sql ad-hoc edits (§5.1 Class B, CP-052). */
+/** Hard row ceiling for sams_sql maintenance-mode ad-hoc edits (§5.1 Class B, CP-052). */
 export const MAX_MAINTENANCE_ROWS = 50;
 
 // ─── Database / Schema Parameters (Module 0+1, §3.1) ─────────

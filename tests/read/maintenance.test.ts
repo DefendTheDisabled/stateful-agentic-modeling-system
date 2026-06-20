@@ -1,12 +1,12 @@
 /**
- * CP-052 — break-glass sams_maintenance_sql executor tests.
+ * CP-052 — sams_sql maintenance-mode executor tests (executeMaintenanceSQL).
  */
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { createTestDb, seedEntries, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
-import { executeMaintenanceSQL } from '../../src/read/tools.js';
+import { executeMaintenanceSQL, executeSamsSQL } from '../../src/read/tools.js';
 import { MAX_MAINTENANCE_ROWS } from '../../src/constants.js';
 import { SqlSecurityError } from '../../src/errors.js';
 import type { SessionContext } from '../../src/types.js';
@@ -106,9 +106,10 @@ describe('executeMaintenanceSQL (CP-052)', () => {
     const wlog = db.query<{ tool_name: string; rows_affected: number; side_effects: string }, []>(
       `SELECT tool_name, rows_affected, side_effects FROM tool_write_log ORDER BY id DESC LIMIT 1`,
     ).get()!;
-    expect(wlog.tool_name).toBe('sams_maintenance_sql');
+    expect(wlog.tool_name).toBe('sams_sql');
     expect(wlog.rows_affected).toBe(1);
     const side = JSON.parse(wlog.side_effects);
+    expect(side.gate).toBe('sams_sql:maintenance');
     expect(side.before_image.rows[0].entry_id).toBe('test-entry-001');
     expect(side.before_image.rows[0].director_session_id).toBeNull();
     expect(side.affected_entry_ids).toEqual(['test-entry-001']);
@@ -258,5 +259,133 @@ describe('executeMaintenanceSQL (CP-052)', () => {
       `SELECT count(*) AS c FROM state_entries WHERE director_session_id = 'ses-too-wide'`,
     ).get()!.c;
     expect(after).toBe(0);
+  });
+
+  test('T-08: single-row UPDATE on a trigger-covered column (confidence) commits at max_rows:1 (logical cap)', () => {
+    // confidence is covered by state_entries_update_modified → bun:sqlite .changes can report 2 for a
+    // single logical row. The logical cap (beforeRows.length) must still commit at max_rows:1 (Finding E).
+    const before = db.query<{ id: number }, []>(
+      `SELECT id FROM state_entries WHERE entry_id = 'test-entry-001'`,
+    ).get()!;
+
+    const result = executeMaintenanceSQL(db, {
+      query: 'UPDATE state_entries SET confidence = ? WHERE entry_id = ?',
+      params: [0.42, 'test-entry-001'],
+      write_tables: ['state_entries'],
+      reason: 'Correct mis-scored confidence',
+      max_rows: 1,
+    }, ctx);
+
+    expect(result.row_count).toBe(1);
+    expect(db.query<{ confidence: number }, []>(`SELECT confidence FROM state_entries WHERE entry_id = 'test-entry-001'`).get()!.confidence).toBe(0.42);
+
+    const wlog = db.query<{ rows_affected: number; side_effects: string }, []>(
+      `SELECT rows_affected, side_effects FROM tool_write_log ORDER BY id DESC LIMIT 1`,
+    ).get()!;
+    expect(wlog.rows_affected).toBe(1);
+    const side = JSON.parse(wlog.side_effects);
+    expect(side.driver_changes).toBeGreaterThanOrEqual(1); // trigger may inflate to 2; logical stays 1
+    const histCount = db.query<{ c: number }, [number]>(
+      `SELECT count(*) AS c FROM state_history WHERE state_entry_id = ? AND field_changed = 'confidence'`,
+    ).get(before.id)!.c;
+    expect(histCount).toBe(1);
+
+    // multi-row WHERE over the cap still rolls back
+    expect(() => executeMaintenanceSQL(db, {
+      query: 'UPDATE state_entries SET confidence = ? WHERE entry_id IN (?, ?)',
+      params: [0.1, 'test-entry-001', 'test-entry-002'],
+      write_tables: ['state_entries'],
+      reason: 'Over-cap confidence edit',
+      max_rows: 1,
+    }, ctx)).toThrow(/rolled back/);
+  });
+
+  test('T-08b: single-row INSERT into validation_findings (fires AFTER-INSERT trigger) commits at max_rows:1 via COUNT-delta', () => {
+    const before = db.query<{ id: number; confidence: number; version: number }, []>(
+      `SELECT id, confidence, version FROM state_entries WHERE entry_id = 'test-entry-001'`,
+    ).get()!;
+
+    const result = executeMaintenanceSQL(db, {
+      query: 'INSERT INTO validation_findings (finding_id, state_entry_id, finding_type, severity, disposition) VALUES (?, ?, ?, ?, ?)',
+      params: ['find-t08b-1', before.id, 'factual_error', 'high', 'open'],
+      write_tables: ['validation_findings'],
+      reason: 'Record a high-severity finding (trigger writes to state_entries)',
+      max_rows: 1,
+    }, ctx);
+
+    // Target COUNT delta = 1 even though trg_validation_confidence_reduce's state_entries write
+    // inflates the driver .changes for an INSERT INTO validation_findings.
+    expect(result.row_count).toBe(1);
+    const wlog = db.query<{ rows_affected: number; side_effects: string }, []>(
+      `SELECT rows_affected, side_effects FROM tool_write_log ORDER BY id DESC LIMIT 1`,
+    ).get()!;
+    expect(wlog.rows_affected).toBe(1);
+    expect(JSON.parse(wlog.side_effects).driver_changes).toBeGreaterThanOrEqual(1);
+    expect(db.query<{ c: number }, []>(`SELECT count(*) AS c FROM validation_findings`).get()!.c).toBe(1);
+    // Prove the AFTER-INSERT trigger actually fired — so the COUNT-delta genuinely excluded a REAL
+    // state_entries side-effect, not a no-op. trg_validation_confidence_reduce halves confidence and
+    // bumps version on the linked entry for a high-severity finding (schema.ts:503).
+    const after = db.query<{ confidence: number; version: number }, []>(
+      `SELECT confidence, version FROM state_entries WHERE entry_id = 'test-entry-001'`,
+    ).get()!;
+    expect(after.confidence).toBeCloseTo(before.confidence * 0.5, 6);
+    expect(after.version).toBe(before.version + 1);
+  });
+
+  test('T-14: param-alignment fail-closed — numbered placeholders and a literal "?" in SET are refused', () => {
+    // (a) numbered placeholders (?N)
+    expect(() => executeMaintenanceSQL(db, {
+      query: 'UPDATE retrieval_feedback SET useful_score = ?1 WHERE id = ?2',
+      params: [0.5, 1],
+      write_tables: ['retrieval_feedback'],
+      reason: 'numbered placeholders',
+      max_rows: 1,
+    }, ctx)).toThrow(/positional|param/i);
+
+    // (b) literal "?" inside a string literal in the SET clause
+    expect(() => executeMaintenanceSQL(db, {
+      query: "UPDATE sessions SET summary = 'has ? mark' WHERE id = ?",
+      params: ['ses-maintenance-test'],
+      write_tables: ['sessions'],
+      reason: 'literal question mark in SET',
+      max_rows: 1,
+    }, ctx)).toThrow(/string literal|param/i);
+
+    // (c) named/bound parameters (:name) — bun:sqlite silently binds positional args to named markers,
+    // so the before-image would misalign; refused fail-closed.
+    expect(() => executeMaintenanceSQL(db, {
+      query: 'UPDATE retrieval_feedback SET useful_score = :score WHERE id = :id',
+      params: [0.5, 1],
+      write_tables: ['retrieval_feedback'],
+      reason: 'named parameters',
+      max_rows: 1,
+    }, ctx)).toThrow(/named|param/i);
+  });
+
+  test('T-14/DD-5: a volatile/nondeterministic predicate in a maintenance WHERE clause is refused', () => {
+    // 'now'-style argument form
+    expect(() => executeMaintenanceSQL(db, {
+      query: "DELETE FROM coactivation_pairs WHERE a_entry_id = 'x' AND coactivation_count > random()",
+      write_tables: ['coactivation_pairs'],
+      reason: 'volatile predicate',
+      max_rows: 1,
+    }, ctx)).toThrow(/volatile|nondeterministic/i);
+
+    // No-argument date/time form — SQLite evaluates datetime() as current time (verified in bun:sqlite),
+    // so it is volatile despite having no 'now' literal.
+    expect(() => executeMaintenanceSQL(db, {
+      query: "DELETE FROM coactivation_pairs WHERE a_entry_id = 'x' AND created_at < datetime()",
+      write_tables: ['coactivation_pairs'],
+      reason: 'no-arg datetime volatile predicate',
+      max_rows: 1,
+    }, ctx)).toThrow(/volatile|nondeterministic/i);
+  });
+
+  test('T-04: executeSamsSQL refuses a stray mode:maintenance (routing guard; also protects the MCP bridge)', () => {
+    expect(() => executeSamsSQL(db, db, {
+      query: 'UPDATE retrieval_feedback SET useful_score = 0.5 WHERE id = 1',
+      mode: 'maintenance' as any,
+      write_tables: ['retrieval_feedback'],
+    }, ctx)).toThrow(/must route through the sams_sql plugin handler/);
   });
 });

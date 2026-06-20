@@ -13,11 +13,9 @@
  * ⚠ PermissionNext.merge() concatenates; findLast() means later rules win.
  */
 
-import { SAMS_WRITE_TOOLS } from '../constants.js';
+import { SAMS_WRITE_TOOLS, SAMS_SQL_MAINTENANCE_PERMISSION } from '../constants.js';
 import { isStateManager } from './system-instructions.js';
 import { samsDebug } from '../core/debug.js';
-
-const MAINTENANCE_TOOL = 'sams_maintenance_sql';
 
 /**
  * Find all agent keys in cfg.agent whose names match state-manager patterns.
@@ -54,10 +52,25 @@ export function applyWriteToolRestrictions(cfg: any): void {
   cfg.agent = cfg.agent ?? {};
   const smKeys = findStateManagerKeys(cfg.agent);
   for (const smKey of smKeys) {
-    cfg.agent[smKey].permission = cfg.agent[smKey].permission ?? {};
+    const perm = cfg.agent[smKey].permission = cfg.agent[smKey].permission ?? {};
+    // All write tools (including sams_sql) → allow for state-manager.
     for (const tool of SAMS_WRITE_TOOLS) {
-      delete cfg.agent[smKey].permission[tool];
-      cfg.agent[smKey].permission[tool] = tool === MAINTENANCE_TOOL ? 'ask' : 'allow';
+      delete perm[tool];
+      perm[tool] = 'allow';
+    }
+    // CP-052 (C-03): the sams_sql maintenance sub-mode is gated per-op by ctx.ask under the permission
+    // key 'sams_sql:maintenance' (a distinct key from the 'sams_sql' tool). Force it to 'ask' — set
+    // LAST via delete-then-assign so it wins over a user global '*' rule under PermissionNext.findLast —
+    // so the per-op human approval is never bypassed (sams_sql itself stays 'allow' for ordinary writes).
+    // EXCEPTION: respect an explicit user rule for this exact key (agent-level OR top-level): 'deny'
+    // disables maintenance for the project; 'allow' is the user's deliberate pre-approval. This restores
+    // the user-control path the removed maintenance_gate config flag provided.
+    const userSetMaintenance =
+      Object.prototype.hasOwnProperty.call(perm, SAMS_SQL_MAINTENANCE_PERMISSION) ||
+      Object.prototype.hasOwnProperty.call(cfg.permission, SAMS_SQL_MAINTENANCE_PERMISSION);
+    if (!userSetMaintenance) {
+      delete perm[SAMS_SQL_MAINTENANCE_PERMISSION];
+      perm[SAMS_SQL_MAINTENANCE_PERMISSION] = 'ask';
     }
   }
 

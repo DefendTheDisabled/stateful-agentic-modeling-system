@@ -255,9 +255,9 @@ Read mode allows `SELECT`, `WITH`, `PRAGMA` on ALL tables in the target database
 
 **Denied**: `state_entries`, `state_history`, `write_audit_log`, `tool_write_log` — use dedicated tools.
 
-### Break-Glass Maintenance SQL (`sams_maintenance_sql`)
+### Maintenance Mode (`sams_sql` `mode:'maintenance'`)
 
-`sams_maintenance_sql` is a separate state-manager-only administrative tool for human-attended recovery. It is registered only when `maintenance_gate.enabled=true`, and its permission is forced to `ask` so OpenCode prompts on every statement. It requires `reason`, `write_tables`, and a single `INSERT`/`UPDATE`/`DELETE`; default `max_rows` is 1 and the hard cap is 50. Headless permission prompts are rejected, so this is not an autonomous repair path.
+`sams_sql` `mode:'maintenance'` is the state-manager-only privileged path for human-attended recovery/correction — folded into `sams_sql` (no separate tool, no config flag). `sams_sql` itself stays `allow`, so ordinary read/write never prompt; the handler raises `ctx.ask` for the maintenance branch only, under the distinct permission key `sams_sql:maintenance`, which the config hook forces to `ask` (unless the user set an explicit `deny`/`allow`). Approval uses a **session-scoped** pattern (`sams_sql:maintenance:${sessionID}`), so a TUI "Always allow" covers only the calling session; another session re-prompts. It requires `reason`, `write_tables`, and a single `INSERT`/`UPDATE`/`DELETE`; default `max_rows` is 1 (logical rows) and the hard cap is 50. Headless permission prompts are auto-rejected, so this is not an autonomous repair path.
 
 Use governed tools first:
 
@@ -266,7 +266,7 @@ Use governed tools first:
 | State-entry content/framing assimilation | `sams_update` |
 | Conceptual replacement or working-model content evolution | `sams_supersede` |
 | Ordinary governed telemetry writes | `sams_sql` |
-| Safe non-content maintenance or recoverable app-table repair | `sams_maintenance_sql` |
+| Safe non-content recovery/correction or recoverable app-table repair | `sams_sql` `mode:'maintenance'` |
 
 Maintenance policy:
 
@@ -276,7 +276,7 @@ Maintenance policy:
 | B — recoverable maintenance | Raw `INSERT`/`UPDATE`/`DELETE` may operate on safe `state_entries` columns (`director_session_id`, actor/lifecycle/classification/scoring fields; not `executor_session_id`) and recoverable app tables such as `session_agents`, `delegation_events`, `validation_findings`, `retrieval_feedback`, `coactivation_pairs`, `transition_counts`, `sessions`, `injection_log`, `state_lineage`, `project_meta`, `state_nodes`, and `state_edges`. |
 | C — hard floor | DDL, `load_extension`, multi-statement SQL, audit/history/schema tables, FTS/vec internals, `state_entries.id`/`entry_id` mutation, and hard `DELETE FROM state_entries` are always refused. |
 
-Every successful statement stores a before-image and gate context in `tool_write_log.side_effects`; `state_entries` updates also bump `version`/`modified_at`, append `state_history` with `[MAINTENANCE_EDIT]`, write `write_audit_log`, and increment `backup_change_counter`.
+Every successful statement is logged to `tool_write_log` with `tool_name='sams_sql'`, `side_effects.gate='sams_sql:maintenance'`, a before-image, and `driver_changes` (raw `.changes`, for forensics). The blast cap counts **logical** rows — UPDATE/DELETE by the before-image WHERE-matched set, INSERT by the target-table COUNT delta — so it is trigger-immune (bun:sqlite `.changes` includes trigger side-effects, e.g. the `AFTER INSERT ON validation_findings` trigger that writes to `state_entries`). `state_entries` updates also bump `version`/`modified_at`, append `state_history` with `[MAINTENANCE_EDIT]`, write `write_audit_log`, and increment `backup_change_counter`. Fail-closed guards refuse numbered/mixed `?N` placeholders, a literal `?` inside a string literal, and volatile predicates (`random()`, `datetime('now')`, `CURRENT_TIMESTAMP`) in a maintenance WHERE clause.
 
 ### Write Mode — Federation Target
 

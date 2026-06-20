@@ -17,12 +17,14 @@
  *
  * ⚠ Tool.execute returns string (JSON) — OpenCode tool contract
  * ⚠ ToolContext.sessionID provides session identity for SessionContext resolution
- * ⚠ Zod schemas must match the inputSchema shapes from mcp-bridge.ts
+ * ⚠ Zod schemas must match the inputSchema shapes from mcp-bridge.ts, EXCEPT sams_sql's maintenance-
+ *   only fields (mode:'maintenance', max_rows, affected_entry_ids), which are plugin-only: the MCP
+ *   sams_sql stays read/write and executeSamsSQL fail-closes any maintenance attempt there (CP-052).
  */
 
 import type { ToolDefinition, ToolContext } from '@opencode-ai/plugin';
 import { z } from 'zod';
-import { createHash } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { Database } from 'bun:sqlite';
 import type {
   EmbeddingProvider,
@@ -46,7 +48,7 @@ import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/
 import { hybridSearch } from '../read/search.js';
 import { getState, executeSamsSQL, executeMaintenanceSQL } from '../read/tools.js';
 import { computeContentHash } from '../injection/anti-feedback.js';
-import { STORAGE_STRENGTH_CAP } from '../constants.js';
+import { STORAGE_STRENGTH_CAP, SAMS_SQL_MAINTENANCE_PERMISSION } from '../constants.js';
 import { rateRetrieval } from '../read/feedback.js';
 import {
   VersionConflictError,
@@ -329,21 +331,6 @@ function maintenanceTargetTable(sql: string): string {
   return 'unknown';
 }
 
-function maintenancePermissionPattern(input: MaintenanceSqlInput): string {
-  const hash = createHash('sha256')
-    .update(JSON.stringify({
-      query: input.query,
-      params: input.params ?? [],
-      write_tables: input.write_tables,
-      reason: input.reason,
-      max_rows: input.max_rows ?? 1,
-      affected_entry_ids: input.affected_entry_ids ?? [],
-    }))
-    .digest('hex')
-    .slice(0, 16);
-  return `sams_maintenance_sql:${hash}`;
-}
-
 // ─── Tool Definitions ───────────────────────────────────────
 
 /**
@@ -527,22 +514,85 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.sams_sql = {
-    description: 'Execute governed SQL queries against SAMS database. Read mode uses a read-only connection; write mode uses the primary connection with table allowlist.',
+    description: "Execute governed SQL against the SAMS database. mode:'read' (default) uses a read-only connection; mode:'write' uses the primary connection with a table allowlist. mode:'maintenance' is the state-manager-only privileged recovery/correction path: Class A content/derived/metadata edits are refused and redirected to sams_update/sams_supersede; Class B safe columns + recoverable tables are permitted (audited, before-image captured, single-row by default and hard-capped at 50 logical rows); Class C audit/identity/schema/FTS floors are refused. Maintenance edits REQUIRE reason + write_tables and are human-approved once per state-manager session via ctx.ask.",
     args: {
       query: z.string().describe('SQL query to execute'),
-      mode: z.enum(['read', 'write']).optional().describe("Query mode: 'read' (default) or 'write'"),
-      target: z.enum(['project', 'federation']).optional().describe("Query target: 'project' (default) or 'federation'"),
-      write_tables: z.array(z.string()).optional().describe('Tables to allow writes (write mode only)'),
+      mode: z.enum(['read', 'write', 'maintenance']).optional().describe("Query mode: 'read' (default), 'write', or 'maintenance' (privileged recovery/correction — requires reason + write_tables; human-approved per session)"),
+      target: z.enum(['project', 'federation']).optional().describe("Query target: 'project' (default) or 'federation' (maintenance mode is project-only)"),
+      write_tables: z.array(z.string()).optional().describe('Tables to allow writes (required for write AND maintenance modes)'),
       params: z.array(z.unknown()).optional().describe('Positional bind parameters'),
-      reason: z.string().optional().describe('Audit reason (recommended for write mode)'),
+      reason: z.string().optional().describe('Audit reason (recommended for write mode; REQUIRED for maintenance mode)'),
+      max_rows: z.number().optional().describe("Maintenance mode only: maximum logical rows allowed; defaults to 1, hard-capped at 50"),
+      affected_entry_ids: z.array(z.string()).optional().describe('Maintenance mode only: entry IDs believed affected; stored in audit context'),
     },
     execute: async (args, ctx) => {
       try {
         const sessionContext = resolveSessionContext(deps, ctx);
+        const input = args as unknown as SqlInput;
+
+        // CP-052: maintenance-mode dispatch folded into sams_sql. The flat Zod schema keeps reason /
+        // write_tables optional at the schema level (MCP-bridge parity + better LLM rendering), so the
+        // handler enforces them fail-closed here. DD-9: federation maintenance is refused. DD-2b: the
+        // per-op ctx.ask uses a SESSION-SCOPED pattern so "Always allow" is scoped to this state-manager
+        // session. Then executeMaintenanceSQL applies the preserved Class A/B/C edit-safety policy.
+        if (input.mode === 'maintenance') {
+          if (!input.reason || input.reason.trim().length === 0) {
+            return JSON.stringify({ error: "reason is required for sams_sql mode:'maintenance'" });
+          }
+          if (!input.write_tables || input.write_tables.length === 0) {
+            return JSON.stringify({ error: "write_tables is required for sams_sql mode:'maintenance'" });
+          }
+          if (input.target === 'federation') {
+            return JSON.stringify({ error: "sams_sql mode:'maintenance' does not support target:'federation' (local DB only; DD-9)" });
+          }
+
+          const maintenanceInput: MaintenanceSqlInput = {
+            query: input.query,
+            params: input.params,
+            write_tables: input.write_tables,
+            reason: input.reason,
+            max_rows: input.max_rows,
+            affected_entry_ids: input.affected_entry_ids,
+          };
+          const targetTable = maintenanceTargetTable(maintenanceInput.query);
+          const operation = maintenanceStatementType(maintenanceInput.query);
+          const expectedRows = String(maintenanceInput.max_rows ?? 1);
+
+          // DD-2b: session-scoped "Always allow" via the auto-detected ctx.sessionID. SAMS submits the
+          // pattern; the agent submits nothing. Empty-sessionID fallback → a per-op unique pattern so
+          // "Always allow" can never over-grant across sessions when no session id is available.
+          const sid = ctx.sessionID;
+          const pattern = sid
+            ? `${SAMS_SQL_MAINTENANCE_PERMISSION}:${sid}`
+            // Empty-sessionID fallback (should not occur for an interactive tool call): a genuinely
+            // per-op unique pattern (randomUUID) so a TUI "Always allow" can never over-grant across
+            // operations when no session id is available — it degrades to allow-once.
+            : `${SAMS_SQL_MAINTENANCE_PERMISSION}:nosession:${randomUUID()}`;
+
+          await ctx.ask({
+            permission: SAMS_SQL_MAINTENANCE_PERMISSION,
+            patterns: [pattern],
+            always: [pattern],
+            metadata: {
+              '**TARGET_TABLE**': `**${targetTable}**`,
+              '**OPERATION**': `**${operation}**`,
+              '**EXPECTED_ROWS**': `**${expectedRows}**`,
+              reason: maintenanceInput.reason,
+              query: maintenanceInput.query,
+              params: JSON.stringify(maintenanceInput.params ?? []),
+              write_tables: JSON.stringify(maintenanceInput.write_tables ?? []),
+              affected_entry_ids: JSON.stringify(maintenanceInput.affected_entry_ids ?? []),
+            },
+          });
+
+          const result = executeMaintenanceSQL(deps.db, maintenanceInput, sessionContext);
+          return JSON.stringify(result);
+        }
+
         const result = executeSamsSQL(
           deps.db,
           deps.readDb,
-          args as unknown as SqlInput,
+          input,
           sessionContext,
           deps.federationDb,
         );
@@ -556,55 +606,6 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       }
     },
   };
-
-  if (deps.resolvedConfig.maintenance_gate?.enabled) {
-    tools.sams_maintenance_sql = {
-      description: 'Break-glass maintenance SQL for human-attended state-manager recovery only. Class A content/derived edits are refused and redirected to sams_update/sams_supersede; Class C audit/identity/schema floors are refused.',
-      args: {
-        query: z.string().describe('Single INSERT/UPDATE/DELETE maintenance statement'),
-        params: z.array(z.union([z.string(), z.number(), z.boolean(), z.null()])).optional().describe('Positional bind parameters'),
-        write_tables: z.array(z.string()).describe('Target tables the statement may write'),
-        reason: z.string().describe('Mandatory human-readable maintenance reason'),
-        max_rows: z.number().optional().describe('Maximum direct rows allowed; defaults to 1 and is hard-capped at 50'),
-        affected_entry_ids: z.array(z.string()).optional().describe('Entry IDs believed to be affected; stored in audit context'),
-      },
-      execute: async (args, ctx) => {
-        const input = args as unknown as MaintenanceSqlInput;
-        if (!input.reason || input.reason.trim().length === 0) {
-          return JSON.stringify({ error: 'reason is required for sams_maintenance_sql' });
-        }
-        const targetTable = maintenanceTargetTable(input.query);
-        const operation = maintenanceStatementType(input.query);
-        const expectedRows = String(input.max_rows ?? 1);
-        const pattern = maintenancePermissionPattern(input);
-        await ctx.ask({
-          permission: 'sams_maintenance_sql',
-          patterns: [pattern],
-          always: [pattern],
-          metadata: {
-            '**TARGET_TABLE**': `**${targetTable}**`,
-            '**OPERATION**': `**${operation}**`,
-            '**EXPECTED_ROWS**': `**${expectedRows}**`,
-            reason: input.reason,
-            query: input.query,
-            params: JSON.stringify(input.params ?? []),
-            write_tables: JSON.stringify(input.write_tables ?? []),
-            affected_entry_ids: JSON.stringify(input.affected_entry_ids ?? []),
-          },
-        });
-        try {
-          const sessionContext = resolveSessionContext(deps, ctx);
-          const result = executeMaintenanceSQL(deps.db, input, sessionContext);
-          return JSON.stringify(result);
-        } catch (e: unknown) {
-          if (isBusinessError(e)) {
-            return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
-          }
-          throw e;
-        }
-      },
-    };
-  }
 
   tools.sams_rate_retrieval = {
     description: 'Rate the usefulness of a retrieved state entry (state-manager only)',

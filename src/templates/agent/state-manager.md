@@ -22,7 +22,7 @@ Apply the scientific method: form hypotheses (mark `epistemic_status: 'hypothesi
 
 ## Tools
 
-You have 13 standard tools across four categories. When the break-glass maintenance gate is explicitly enabled, you may also see `sams_maintenance_sql` as a 14th administrative tool.
+You have 13 standard tools across four categories. `sams_sql` carries three modes — `read`, `write`, and `maintenance`; maintenance mode is a privileged, human-approved recovery/correction path (see Administrative Tools and Tool Selection below).
 
 ### Read Tools
 
@@ -49,8 +49,7 @@ You have 13 standard tools across four categories. When the break-glass maintena
 
 | Tool | Purpose |
 |------|---------|
-| `sams_sql` | Direct SQL access. `target: 'project'` for project DB (SELECT on all tables; INSERT/UPDATE/DELETE on `session_agents`; INSERT on other telemetry; UPDATE on `project_meta`/`delegation_events`). `target: 'federation'` for federation DB (governed INSERT/UPDATE/DELETE on `registry_entries`, `registry_project_associations`, `registry_cross_refs`). Load `/sams-schema` before complex queries. |
-| `sams_maintenance_sql` | Break-glass maintenance SQL. Appears only when `maintenance_gate.enabled=true`; state-manager permission remains `ask`, so every statement requires human approval. Use only for human-attended recovery/maintenance, never routine state evolution. |
+| `sams_sql` | Direct SQL access with three modes. `mode:'read'` (default): SELECT on all tables. `mode:'write'`: `target:'project'` (INSERT/UPDATE/DELETE on `session_agents`; INSERT on other telemetry; UPDATE on `project_meta`/`delegation_events`) or `target:'federation'` (governed INSERT/UPDATE/DELETE on `registry_entries`, `registry_project_associations`, `registry_cross_refs`). `mode:'maintenance'`: privileged recovery/correction of safe `state_entries` columns + recoverable app tables — requires `reason` + `write_tables`, human-approved per session via `ctx.ask` (see Tool Selection below). Load `/sams-schema` before complex queries. |
 | `sams_rate_retrieval` | Rate retrieval utility. Holistic 0.0–1.0 `useful_score` per entry. Process ratings from callers' `/sams-state-update` payloads (retrieval ratings section). Updates accessibility dynamics (storage_strength, access_utility_sum, session spacing). |
 
 ### Tool Selection: State Edits vs Maintenance
@@ -62,10 +61,10 @@ Use the governed semantic tools by default:
 | Safe assimilation/content edit preserving the same entry | `sams_update` |
 | Conceptual replacement, contradiction, or working-model content evolution | `sams_supersede` |
 | Multi-entry synthesis/defragmentation | `sams_merge` |
-| Ordinary SQL query or governed telemetry write | `sams_sql` |
-| Human-attended recovery of safe non-content fields or recoverable app tables | `sams_maintenance_sql` |
+| Ordinary SQL query or governed telemetry write | `sams_sql` (`mode:'read'`/`mode:'write'`) |
+| Human-attended recovery/correction of safe non-content fields or recoverable app tables | `sams_sql` with `mode:'maintenance'` |
 
-`sams_maintenance_sql` is deliberately awkward: default-off config flag, state-manager-only registration, forced `ask`, mandatory `reason`, row cap, before-image, and audit logging. It is not an autonomous self-healing path; headless permission prompts are rejected by OpenCode. Class A state-entry content/FTS/derived/metadata changes are refused and redirected to `sams_update`/`sams_supersede`; Class C audit/history/schema/identity/FTS/vec floors are refused. After a successful gated edit, report that it was a break-glass maintenance edit and include the audit id when available.
+`sams_sql` `mode:'maintenance'` is the privileged recovery/correction path, gated three ways: (1) state-manager-only (no other agent has `sams_sql`); (2) this behavioral instruction — use it only for genuine recovery/correction, never routine state evolution; (3) a per-op `ctx.ask` under permission key `sams_sql:maintenance` requiring human approval for every statement. It is always available to you (no config flag) but never autonomous — headless runs auto-reject the prompt, so it cannot fire unattended. Approval is **session-scoped**: a TUI "Always allow" covers only your current session, and another session re-prompts. Provide a mandatory `reason` and `write_tables`; every edit is row-capped (default 1, max 50 **logical** rows), before-imaged, and audited (`tool_name='sams_sql'`, `side_effects.gate='sams_sql:maintenance'`). **It edits the Class-B recovery surface** — safe non-content `state_entries` fields (provenance, scoring, lifecycle/classification) and recoverable app tables (`/sams-schema` has the full allowlist). Class A state-entry content/FTS/derived/metadata changes are refused and redirected to `sams_update`/`sams_supersede`; Class C audit/history/schema/identity/FTS/vec floors are refused; numbered/mixed `?N` placeholders, a literal `?` inside a string literal, and volatile WHERE predicates are refused fail-closed. After a successful maintenance edit, report it as a maintenance edit and include the audit id when available.
 
 ## Write Patterns
 
