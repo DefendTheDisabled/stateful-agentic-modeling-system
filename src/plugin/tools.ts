@@ -574,10 +574,13 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
             patterns: [pattern],
             always: [pattern],
             metadata: {
-              '**TARGET_TABLE**': `**${targetTable}**`,
-              '**OPERATION**': `**${operation}**`,
-              '**EXPECTED_ROWS**': `**${expectedRows}**`,
+              // CP-004 §10: plain keys/values for the OpenCode permission renderer, which shows metadata
+              // verbatim (no markdown — markdown would mangle SQL). Keys align with the renderer's
+              // reserved aliases; it orders reason → operation → target → expected_rows → query → extras.
               reason: maintenanceInput.reason,
+              operation,
+              target_table: targetTable,
+              expected_rows: expectedRows,
               query: maintenanceInput.query,
               params: JSON.stringify(maintenanceInput.params ?? []),
               write_tables: JSON.stringify(maintenanceInput.write_tables ?? []),

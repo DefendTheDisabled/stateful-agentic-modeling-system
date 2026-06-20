@@ -178,9 +178,9 @@ describe('createOpenCodeTools', () => {
     const expectedPattern = 'sams_sql:maintenance:test-maintenance-session';
     expect(askCalls[0].patterns).toEqual([expectedPattern]);
     expect(askCalls[0].always).toEqual([expectedPattern]);
-    expect(askCalls[0].metadata['**TARGET_TABLE**']).toBe('**sessions**');
-    expect(askCalls[0].metadata['**OPERATION**']).toBe('**UPDATE**');
-    expect(askCalls[0].metadata['**EXPECTED_ROWS**']).toBe('**1**');
+    expect(askCalls[0].metadata.target_table).toBe('sessions');
+    expect(askCalls[0].metadata.operation).toBe('UPDATE');
+    expect(askCalls[0].metadata.expected_rows).toBe('1');
     expect(askCalls[0].metadata.reason).toBe('Verify interactive maintenance gate payload');
     expect(JSON.parse(result).row_count).toBe(1);
   });
