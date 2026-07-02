@@ -146,6 +146,8 @@ export function rateRetrieval(
   let twuAfter = twuBefore;
   let twemAfter = twemBefore;
 
+  db.exec('BEGIN IMMEDIATE');
+  try {
   if (input.useful_score >= UTILITY_THRESHOLD) {
     // ─── Useful retrieval path (≥0.1) ───
     // Step 1: Increment access_utility_sum by useful_score (raw, not tiered)
@@ -302,6 +304,12 @@ export function rateRetrieval(
 
   // CP-027: Increment backup_change_counter for change detection
   db.exec("UPDATE project_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), modified_at = datetime('now') WHERE key = 'backup_change_counter'");
+
+  db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 
   return {
     entry_id: input.entry_id,

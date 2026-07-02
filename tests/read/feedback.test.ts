@@ -46,6 +46,8 @@ beforeAll(() => {
 });
 
 beforeEach(() => {
+  db.exec('DROP TRIGGER IF EXISTS fail_retrieval_feedback_insert');
+  db.exec('DROP TRIGGER IF EXISTS fail_coactivation_insert');
   // Clean and reseed entries for each test to avoid cross-contamination
   db.exec('DELETE FROM state_entries');
   db.exec('DELETE FROM retrieval_feedback');
@@ -277,6 +279,140 @@ describe('Retrieval feedback record', () => {
         }, mockSession)
       ).not.toThrow();
     }
+  });
+});
+
+// ─── Atomicity tests ─────────────────────────────────────────
+
+describe('rateRetrieval atomicity', () => {
+  function entrySnapshot(entryId: string) {
+    return db.query<{
+      storage_strength: number;
+      twu: number;
+      twem: number;
+      access_count: number;
+      access_utility_sum: number;
+      last_accessed_at: string | null;
+      last_useful_accessed_at: string | null;
+      last_useful_accessed_session_index: number | null;
+      avg_session_gap: number | null;
+      avg_useful_spacing_days: number | null;
+      negative_feedback_count: number;
+      last_twu_session_index: number | null;
+    }, [string]>(
+      `SELECT storage_strength, twu, twem, access_count, access_utility_sum,
+              last_accessed_at, last_useful_accessed_at, last_useful_accessed_session_index,
+              avg_session_gap, avg_useful_spacing_days, negative_feedback_count,
+              last_twu_session_index
+       FROM state_entries WHERE entry_id = ?`
+    ).get(entryId)!;
+  }
+
+  function feedbackCount(entryId: string): number {
+    return db.query<{ cnt: number }, [string]>(
+      `SELECT COUNT(*) AS cnt
+       FROM retrieval_feedback rf
+       JOIN state_entries se ON se.id = rf.state_entry_id
+       WHERE se.entry_id = ?`
+    ).get(entryId)!.cnt;
+  }
+
+  function backupCounter(): number {
+    const row = db.query<{ value: string }, []>(
+      `SELECT value FROM project_meta WHERE key = 'backup_change_counter'`
+    ).get()!;
+    return Number.parseInt(row.value, 10);
+  }
+
+  test('rolls back scoring and backup counter when feedback insert fails', () => {
+    const entryId = 'test-entry-001';
+    const beforeEntry = entrySnapshot(entryId);
+    const beforeFeedback = feedbackCount(entryId);
+    const beforeCounter = backupCounter();
+
+    db.exec(`
+      CREATE TRIGGER fail_retrieval_feedback_insert
+      BEFORE INSERT ON retrieval_feedback
+      BEGIN
+        SELECT RAISE(ABORT, 'fail feedback insert');
+      END;
+    `);
+
+    expect(() => rateRetrieval(db, {
+      entry_id: entryId,
+      useful_score: 0.8,
+      retrieval_mode: 'search',
+    }, mockSession)).toThrow(/fail feedback insert/);
+
+    expect(entrySnapshot(entryId)).toEqual(beforeEntry);
+    expect(feedbackCount(entryId)).toBe(beforeFeedback);
+    expect(backupCounter()).toBe(beforeCounter);
+  });
+
+  test('commits scoring feedback row and backup counter together on success', () => {
+    const entryId = 'test-entry-001';
+    const beforeEntry = entrySnapshot(entryId);
+    const beforeFeedback = feedbackCount(entryId);
+    const beforeCounter = backupCounter();
+
+    rateRetrieval(db, {
+      entry_id: entryId,
+      useful_score: 0.8,
+      retrieval_mode: 'search',
+      reason: 'atomicity success path',
+    }, mockSession);
+
+    const afterEntry = entrySnapshot(entryId);
+    expect(afterEntry.access_count).toBe(beforeEntry.access_count + 1);
+    expect(afterEntry.access_utility_sum).toBeCloseTo(beforeEntry.access_utility_sum + 0.8, 6);
+    expect(afterEntry.storage_strength).toBeCloseTo(
+      Math.min(STORAGE_STRENGTH_CAP, beforeEntry.storage_strength + UTILITY_BOOSTS.high.increment),
+      6,
+    );
+    expect(feedbackCount(entryId)).toBe(beforeFeedback + 1);
+    expect(backupCounter()).toBe(beforeCounter + 1);
+
+    const feedback = db.query<{ useful_score: number; feedback_reason: string | null }, [string]>(
+      `SELECT rf.useful_score, rf.feedback_reason
+       FROM retrieval_feedback rf
+       JOIN state_entries se ON se.id = rf.state_entry_id
+       WHERE se.entry_id = ?
+       ORDER BY rf.id DESC LIMIT 1`
+    ).get(entryId)!;
+    expect(feedback.useful_score).toBe(0.8);
+    expect(feedback.feedback_reason).toBe('atomicity success path');
+  });
+
+  test('co-activation statement errors remain best-effort inside transaction', () => {
+    const session: SessionContext = { ...mockSession, session_id: 'test-coact-best-effort' };
+    rateRetrieval(db, {
+      entry_id: 'test-entry-003',
+      useful_score: 0.8,
+      retrieval_mode: 'search',
+    }, session);
+
+    db.exec(`
+      CREATE TRIGGER fail_coactivation_insert
+      BEFORE INSERT ON coactivation_pairs
+      BEGIN
+        SELECT RAISE(ABORT, 'fail coactivation insert');
+      END;
+    `);
+
+    const beforeEntry = entrySnapshot('test-entry-001');
+    const beforeFeedback = feedbackCount('test-entry-001');
+    const beforeCounter = backupCounter();
+
+    expect(() => rateRetrieval(db, {
+      entry_id: 'test-entry-001',
+      useful_score: 0.8,
+      retrieval_mode: 'search',
+    }, session)).not.toThrow();
+
+    const afterEntry = entrySnapshot('test-entry-001');
+    expect(afterEntry.access_count).toBe(beforeEntry.access_count + 1);
+    expect(feedbackCount('test-entry-001')).toBe(beforeFeedback + 1);
+    expect(backupCounter()).toBe(beforeCounter + 1);
   });
 });
 
