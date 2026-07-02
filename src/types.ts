@@ -608,6 +608,13 @@ export interface WriteInput {
   on_behalf_of_actor_id?: string;
   /** Target project ID for cross-project writes (§8.5, CP-017) */
   target_project?: string;
+  /**
+   * Optional. When set, records a state_lineage edge from this new entry
+   * (synthesized) back to the named source entry — the lineage-preserving
+   * Defragmentation-Split workflow (§7.6.2). Accepts name- or UUID-prefixed
+   * entry IDs. Intra-project only.
+   */
+  source_entry_id?: string;
 }
 
 /** sams_write output (§4.1) */

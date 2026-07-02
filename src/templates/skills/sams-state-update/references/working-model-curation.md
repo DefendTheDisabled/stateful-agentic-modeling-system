@@ -98,6 +98,8 @@ When decomposing a monolith entry into multiple entries:
 
 This order ensures no content is lost if the process is interrupted.
 
+When creating atoms from an existing monolith state entry, pass `source_entry_id=<monolith entry_id>` on each `sams_write`. This records a `state_lineage` edge from every atom back to the monolith, preserving provenance for false-coherence and cold-entry audits. Also pass `skip_audn: true`: atoms are intentionally similar to subsets of the monolith, so AUDN may otherwise return `REINFORCE` or `MERGE_SUGGESTED`; if no entry is created, no lineage edge can be recorded. Retire the monolith separately after atom creation and verification, either by archiving it or by superseding it with a clear decomposition/triage summary.
+
 ### Step 6: Quality Gate
 
 After decomposition, verify:
@@ -106,6 +108,7 @@ After decomposition, verify:
 - [ ] Subject assignments are truthful (aboutness, not strategy)
 - [ ] Tier assignments reflect actual need (core assertions ALWAYS_LOADED, detail SEARCH_AVAILABLE)
 - [ ] The superseded monolith entry has a clear reason linking to the new entries
+- [ ] Each atom created from an existing monolith includes `source_entry_id=<monolith entry_id>` and records lineage back to the monolith
 - [ ] Search queries that found the monolith also find relevant decomposed entries
 - [ ] Post-supersede metadata audit: inherited tags, subject_type/subject_id, injection_priority, and compact_summary are appropriate for the successor (not carried over blindly from the monolith)
 - [ ] Supersession reason includes a triage summary: which conceptual units became new entries, which were duplicated, which were stale, and which remain only in lineage

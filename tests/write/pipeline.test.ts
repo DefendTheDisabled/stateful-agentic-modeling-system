@@ -6,6 +6,7 @@ import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { processWritePipeline, deriveSection, deriveTitle, deriveInjectionPriority, generateCompactSummary, computeSHA256 } from '../../src/write/pipeline.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { getState } from '../../src/read/tools.js';
 import { createTestDb, seedProjectMeta } from '../fixtures/test-helpers.js';
 import { normalizeForHashing } from '../../src/injection/anti-feedback.js';
 
@@ -341,6 +342,182 @@ describe('processWritePipeline', () => {
       `SELECT COUNT(*) as cnt FROM state_entries WHERE type = 'observation'`
     ).get();
     expect(count?.cnt).toBe(2);
+  });
+
+  test('source_entry_id records lineage and provenance walk', async () => {
+    const source = await processWritePipeline(db, {
+      type: 'working_model',
+      content: 'Monolith source with several distinct concepts to split.',
+    }, provider);
+
+    const fragment = await processWritePipeline(db, {
+      type: 'working_model',
+      content: 'Focused fragment from the monolith source.',
+      source_entry_id: source.entry_id,
+      skip_audn: true,
+    }, provider);
+
+    const lineage = db.query<{ contribution_type: string; source_entry_id: string; synthesized_entry_id: string }, [string]>(
+      `SELECT sl.contribution_type, src.entry_id AS source_entry_id, synth.entry_id AS synthesized_entry_id
+       FROM state_lineage sl
+       JOIN state_entries src ON src.id = sl.source_state_entry_id
+       JOIN state_entries synth ON synth.id = sl.synthesized_state_entry_id
+       WHERE synth.entry_id = ?`
+    ).get(fragment.entry_id);
+
+    expect(lineage).toBeDefined();
+    expect(lineage!.source_entry_id).toBe(source.entry_id);
+    expect(lineage!.synthesized_entry_id).toBe(fragment.entry_id);
+    expect(lineage!.contribution_type).toBe('primary');
+
+    const state = getState(db, { entry_ids: [fragment.entry_id], include_lineage: true });
+    expect(state.entries[0].lineage).toEqual([{ source_entry_id: source.entry_id, contribution_type: 'primary' }]);
+  });
+
+  test('omitting source_entry_id creates no lineage', async () => {
+    const result = await processWritePipeline(db, {
+      type: 'observation',
+      content: 'Standalone entry without split provenance.',
+    }, provider);
+
+    const count = db.query<{ cnt: number }, [string]>(
+      `SELECT COUNT(*) AS cnt
+       FROM state_lineage sl
+       JOIN state_entries se ON se.id = sl.synthesized_state_entry_id
+       WHERE se.entry_id = ?`
+    ).get(result.entry_id);
+    expect(count!.cnt).toBe(0);
+  });
+
+  test('source_entry_id supports one-to-many active split fan-out', async () => {
+    const source = await processWritePipeline(db, {
+      type: 'working_model',
+      content: 'Active monolith source that remains queryable during split.',
+    }, provider);
+
+    const fragments = [];
+    for (const content of ['First focused atom.', 'Second focused atom.', 'Third focused atom.']) {
+      fragments.push(await processWritePipeline(db, {
+        type: 'working_model',
+        content,
+        source_entry_id: source.entry_id,
+        skip_audn: true,
+      }, provider));
+    }
+
+    const sourceRow = db.query<{ id: number; invalid_at: string | null }, [string]>(
+      `SELECT id, invalid_at FROM state_entries WHERE entry_id = ?`
+    ).get(source.entry_id)!;
+    const rows = db.query<{ synthesized_entry_id: string; contribution_type: string }, [number]>(
+      `SELECT se.entry_id AS synthesized_entry_id, sl.contribution_type
+       FROM state_lineage sl
+       JOIN state_entries se ON se.id = sl.synthesized_state_entry_id
+       WHERE sl.source_state_entry_id = ?
+       ORDER BY se.entry_id`
+    ).all(sourceRow.id);
+
+    expect(sourceRow.invalid_at).toBeNull();
+    expect(rows.map(r => r.synthesized_entry_id).sort()).toEqual(fragments.map(f => f.entry_id).sort());
+    expect(rows.every(r => r.contribution_type === 'primary')).toBe(true);
+
+    for (const fragment of fragments.slice(0, 2)) {
+      const state = getState(db, { entry_ids: [fragment.entry_id], include_lineage: true });
+      expect(state.entries[0].lineage[0].source_entry_id).toBe(source.entry_id);
+    }
+
+    const supersessionCount = db.query<{ cnt: number }, [number]>(
+      `SELECT COUNT(*) AS cnt FROM state_entries WHERE supersedes_id = ?`
+    ).get(sourceRow.id)!.cnt;
+    expect(supersessionCount).toBe(0);
+  });
+
+  test('invalid source_entry_id fails without partial state', async () => {
+    const entriesBefore = db.query<{ cnt: number }, []>(`SELECT COUNT(*) AS cnt FROM state_entries`).get()!.cnt;
+    const lineageBefore = db.query<{ cnt: number }, []>(`SELECT COUNT(*) AS cnt FROM state_lineage`).get()!.cnt;
+
+    try {
+      await processWritePipeline(db, {
+        type: 'observation',
+        content: 'Should not be created when source is missing.',
+        source_entry_id: 'missing-project:999',
+        skip_audn: true,
+      }, provider);
+      expect(true).toBe(false);
+    } catch (err: any) {
+      expect(err.name).toBe('ValidationError');
+      expect(err.field).toBe('source_entry_id');
+    }
+
+    expect(db.query<{ cnt: number }, []>(`SELECT COUNT(*) AS cnt FROM state_entries`).get()!.cnt).toBe(entriesBefore);
+    expect(db.query<{ cnt: number }, []>(`SELECT COUNT(*) AS cnt FROM state_lineage`).get()!.cnt).toBe(lineageBefore);
+  });
+
+  test('source_entry_id accepts name-prefixed display id for UUID-stored entries', async () => {
+    const uuid = '11111111-1111-4111-8111-111111111111';
+    db.run(`INSERT INTO project_meta (key, value) VALUES ('project_uuid', ?)`, [uuid]);
+
+    const source = await processWritePipeline(db, {
+      type: 'working_model',
+      content: 'UUID-backed monolith source.',
+    }, provider);
+    expect(source.entry_id.startsWith(`${uuid}:`)).toBe(true);
+
+    const seq = source.entry_id.split(':')[1];
+    const fragment = await processWritePipeline(db, {
+      type: 'working_model',
+      content: 'Fragment using displayed project-name prefix.',
+      source_entry_id: `test-project:${seq}`,
+      skip_audn: true,
+    }, provider);
+
+    const lineage = db.query<{ source_entry_id: string }, [string]>(
+      `SELECT src.entry_id AS source_entry_id
+       FROM state_lineage sl
+       JOIN state_entries src ON src.id = sl.source_state_entry_id
+       JOIN state_entries synth ON synth.id = sl.synthesized_state_entry_id
+       WHERE synth.entry_id = ?`
+    ).get(fragment.entry_id);
+    expect(lineage!.source_entry_id).toBe(source.entry_id);
+  });
+
+  test('lineage insert failure rolls back the created entry', async () => {
+    const source = await processWritePipeline(db, {
+      type: 'working_model',
+      content: 'Source for rollback test.',
+    }, provider);
+    const entriesBefore = db.query<{ cnt: number }, []>(`SELECT COUNT(*) AS cnt FROM state_entries`).get()!.cnt;
+    const lineageBefore = db.query<{ cnt: number }, []>(`SELECT COUNT(*) AS cnt FROM state_lineage`).get()!.cnt;
+
+    db.exec(`CREATE TRIGGER fail_lineage_insert AFTER INSERT ON state_lineage BEGIN SELECT RAISE(ABORT, 'fail lineage'); END;`);
+
+    await expect(processWritePipeline(db, {
+      type: 'working_model',
+      content: 'Fragment whose lineage insert fails.',
+      source_entry_id: source.entry_id,
+      skip_audn: true,
+    }, provider)).rejects.toThrow(/fail lineage/);
+
+    expect(db.query<{ cnt: number }, []>(`SELECT COUNT(*) AS cnt FROM state_entries`).get()!.cnt).toBe(entriesBefore);
+    expect(db.query<{ cnt: number }, []>(`SELECT COUNT(*) AS cnt FROM state_lineage`).get()!.cnt).toBe(lineageBefore);
+  });
+
+  test('source_entry_id records no lineage when AUDN returns REINFORCE', async () => {
+    const source = await processWritePipeline(db, {
+      type: 'observation',
+      content: 'Exact duplicate source content for reinforce with lineage input.',
+    }, provider);
+
+    const result = await processWritePipeline(db, {
+      type: 'observation',
+      content: 'Exact duplicate source content for reinforce with lineage input.',
+      source_entry_id: source.entry_id,
+    }, provider);
+
+    expect(result.action).toBe('REINFORCE');
+    const lineageCount = db.query<{ cnt: number }, []>(`SELECT COUNT(*) AS cnt FROM state_lineage`).get()!.cnt;
+    const entryCount = db.query<{ cnt: number }, []>(`SELECT COUNT(*) AS cnt FROM state_entries`).get()!.cnt;
+    expect(lineageCount).toBe(0);
+    expect(entryCount).toBe(1);
   });
 
   test('entry_id format is project_id:seq', async () => {

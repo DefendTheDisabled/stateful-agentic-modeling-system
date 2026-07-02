@@ -21,6 +21,7 @@ import {
 } from '../constants.js';
 import { ValidationError } from '../errors.js';
 import { normalizeForHashing } from '../injection/anti-feedback.js';
+import { resolveEntryIds } from '../read/tools.js';
 import { checkAUDN, type AUDNDecision } from './audn.js';
 import { porterStem } from '../utils/porter.js';
 import { samsDebug } from '../core/debug.js';
@@ -58,6 +59,18 @@ export async function processWritePipeline(
   assertAssignableType(input.type);
   if (!input.content || input.content.trim().length === 0) {
     throw new ValidationError('content is required and must be non-empty', 'content');
+  }
+
+  let sourceId: number | null = null;
+  if (input.source_entry_id) {
+    const [resolved] = resolveEntryIds(db, [input.source_entry_id]);
+    const sourceRow = db.query<{ id: number }, [string]>(
+      `SELECT id FROM state_entries WHERE entry_id = ?`
+    ).get(resolved);
+    if (!sourceRow) {
+      throw new ValidationError(`source_entry_id not found: ${input.source_entry_id}`, 'source_entry_id');
+    }
+    sourceId = sourceRow.id;
   }
 
   // ─── Step 2: Assign defaults (§4.4) ──────────────────────────
@@ -277,6 +290,14 @@ export async function processWritePipeline(
        VALUES (?, 'WRITE', 1, 'content', ?, ?, ?, ?)`,
       [newId, input.content, actorType, actorId, directorSessionId]
     );
+
+    if (sourceId !== null) {
+      db.run(
+        `INSERT INTO state_lineage (synthesized_state_entry_id, source_state_entry_id, source_session_id, contribution_type)
+         VALUES (?, ?, ?, 'primary')`,
+        [newId, sourceId, directorSessionId]
+      );
+    }
 
     // INSERT write_audit_log
     logAudit(db, 'CREATE', newId, input.content, null,

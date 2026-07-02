@@ -648,6 +648,17 @@ describe('CP-050 threading static-check', () => {
     }
   });
 
+  test('CP-058: sams_write Zod and MCP schemas expose source_entry_id', () => {
+    const zod = read('plugin/tools.ts');
+    const mcp = read('plugin/mcp-bridge.ts');
+    const zodWrite = zod.match(/tools\.sams_write =[\s\S]*?tools\.sams_update =/)?.[0] ?? '';
+    const mcpWrite = mcp.match(/name: 'sams_write',[\s\S]*?name: 'sams_update',/)?.[0] ?? '';
+
+    expect(zodWrite).toContain('source_entry_id');
+    expect(mcpWrite).toContain('source_entry_id');
+    expect(mcpWrite).toContain("required: ['type', 'content']");
+  });
+
   test('DD-L8: search.ts no longer reads the cross_project_score_multiplier override', () => {
     // The unused project_meta override read was removed; the constant is used directly.
     // Match the actual single-quoted string-literal read (the explanatory comment uses

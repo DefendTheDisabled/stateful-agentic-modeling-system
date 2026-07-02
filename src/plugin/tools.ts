@@ -367,6 +367,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       on_behalf_of_actor_type: z.string().optional().describe('Delegation: original actor type'),
       on_behalf_of_actor_id: z.string().optional().describe('Delegation: original actor ID'),
       target_project: z.string().optional().describe('Cross-project target'),
+      source_entry_id: z.string().optional().describe('Optional. Records provenance lineage from this new entry back to the named source entry (lineage-preserving split, §7.6.2). Accepts name- or UUID-prefixed entry IDs.'),
     },
     execute: async (args, ctx) => {
       try {

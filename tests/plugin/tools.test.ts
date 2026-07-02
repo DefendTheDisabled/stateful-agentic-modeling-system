@@ -334,6 +334,7 @@ describe('createOpenCodeTools', () => {
     expect(args.tags).toBeDefined();
     expect(args.confidence).toBeDefined();
     expect(args.on_behalf_of_session_id).toBeDefined();
+    expect(args.source_entry_id).toBeDefined();
   });
 
   test('sams_update has required entry_id and version args', () => {
