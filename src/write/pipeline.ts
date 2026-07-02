@@ -612,15 +612,28 @@ function generateAutoTags(db: Database, content: string): { tags: string[]; sour
 }
 
 /**
+ * Explain why an agent-provided compact_summary would be rejected (CP-057).
+ * Keep in sync with validateCompactSummary.
+ */
+export function compactSummaryRejectionReason(summary: string | undefined, contentLength: number): string | null {
+  if (!summary || summary.trim().length < COMPACT_SUMMARY_MIN_CHARS) {
+    return `compact_summary too short (min ${COMPACT_SUMMARY_MIN_CHARS} chars)`;
+  }
+  const trimmed = summary.trim();
+  if (trimmed.length >= contentLength) {
+    return `compact_summary must be shorter than the entry content (${contentLength} chars)`;
+  }
+  return null;
+}
+
+/**
  * Validate agent-provided compact_summary (CP-026).
  * Returns cleaned string or null (triggers keep-existing or extractive fallback).
  * Exported for use by write/tools.ts update path.
  */
 export function validateCompactSummary(summary: string | undefined, contentLength: number): string | null {
-  if (!summary || summary.trim().length < COMPACT_SUMMARY_MIN_CHARS) return null;
-  const trimmed = summary.trim();
-  // Summary must be shorter than content — otherwise it's not summarizing
-  if (trimmed.length >= contentLength) return null;
+  if (compactSummaryRejectionReason(summary, contentLength)) return null;
+  const trimmed = summary!.trim();
   if (trimmed.length <= COMPACT_SUMMARY_MAX_CHARS) return trimmed;
   // Truncate at last word boundary before max chars
   const truncated = trimmed.slice(0, COMPACT_SUMMARY_MAX_CHARS);

@@ -210,6 +210,86 @@ describe('updateEntry', () => {
     expect(entry?.compact_summary).toContain('Updated content');
   });
 
+  test('warns and keeps version when compact_summary is too short', async () => {
+    const before = db.query<{ compact_summary: string | null; version: number }, [string]>(
+      `SELECT compact_summary, version FROM state_entries WHERE entry_id = ?`
+    ).get(testEntryId)!;
+
+    const result = await updateEntry(db, {
+      entry_id: testEntryId,
+      version: testVersion,
+      compact_summary: 'short',
+    }, provider);
+
+    const after = db.query<{ compact_summary: string | null; version: number }, [string]>(
+      `SELECT compact_summary, version FROM state_entries WHERE entry_id = ?`
+    ).get(testEntryId)!;
+
+    expect(result.fields_changed).toEqual([]);
+    expect(result.version).toBe(before.version);
+    expect(result.warnings?.[0]).toContain('compact_summary too short');
+    expect(after.version).toBe(before.version);
+    expect(after.compact_summary).toBe(before.compact_summary);
+  });
+
+  test('warns and keeps version when compact_summary is not shorter than content', async () => {
+    const before = db.query<{ compact_summary: string | null; version: number }, [string]>(
+      `SELECT compact_summary, version FROM state_entries WHERE entry_id = ?`
+    ).get(testEntryId)!;
+
+    const result = await updateEntry(db, {
+      entry_id: testEntryId,
+      version: testVersion,
+      compact_summary: 'This summary is longer than the original content.',
+    }, provider);
+
+    const after = db.query<{ compact_summary: string | null; version: number }, [string]>(
+      `SELECT compact_summary, version FROM state_entries WHERE entry_id = ?`
+    ).get(testEntryId)!;
+
+    expect(result.fields_changed).toEqual([]);
+    expect(result.version).toBe(before.version);
+    expect(result.warnings?.[0]).toContain('must be shorter than the entry content');
+    expect(after.version).toBe(before.version);
+    expect(after.compact_summary).toBe(before.compact_summary);
+  });
+
+  test('invalid compact_summary warning does not abort valid co-change', async () => {
+    const result = await updateEntry(db, {
+      entry_id: testEntryId,
+      version: testVersion,
+      compact_summary: 'short',
+      confidence: 0.42,
+    }, provider);
+
+    const after = db.query<{ confidence: number; version: number }, [string]>(
+      `SELECT confidence, version FROM state_entries WHERE entry_id = ?`
+    ).get(testEntryId)!;
+
+    expect(result.fields_changed).toContain('confidence');
+    expect(result.fields_changed).not.toContain('compact_summary');
+    expect(result.warnings?.[0]).toContain('compact_summary too short');
+    expect(after.confidence).toBe(0.42);
+    expect(after.version).toBe(testVersion + 1);
+  });
+
+  test('valid compact_summary-only update applies without warnings', async () => {
+    const result = await updateEntry(db, {
+      entry_id: testEntryId,
+      version: testVersion,
+      compact_summary: 'Valid sum.',
+    }, provider);
+
+    const after = db.query<{ compact_summary: string | null; version: number }, [string]>(
+      `SELECT compact_summary, version FROM state_entries WHERE entry_id = ?`
+    ).get(testEntryId)!;
+
+    expect(result.fields_changed).toEqual(['compact_summary']);
+    expect(result.warnings).toBeUndefined();
+    expect(after.compact_summary).toBe('Valid sum.');
+    expect(after.version).toBe(testVersion + 1);
+  });
+
   test('no-op update returns empty fields_changed', async () => {
     const result = await updateEntry(db, {
       entry_id: testEntryId,

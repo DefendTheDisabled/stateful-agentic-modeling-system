@@ -36,7 +36,7 @@ import {
 } from '../errors.js';
 import { cosineSimilarity } from '../utils/math.js';
 import { normalizeForHashing } from '../injection/anti-feedback.js';
-import { processWritePipeline, computeSHA256, deriveInjectionPriority, validateCompactSummary, assertAssignableType, rederiveTier } from './pipeline.js';
+import { processWritePipeline, computeSHA256, deriveInjectionPriority, validateCompactSummary, compactSummaryRejectionReason, assertAssignableType, rederiveTier } from './pipeline.js';
 import { resolveTargetProject, openTargetDb, createCrossProjectNotification } from '../core/federation.js';
 import { samsDebug } from '../core/debug.js';
 
@@ -225,6 +225,7 @@ export async function updateEntry(
 
   // Determine what fields are being changed
   const fieldsChanged: string[] = [];
+  const warnings: string[] = [];
   const setClauses: string[] = [];
   const params: any[] = [];
   const historyNewValues: Record<string, any> = {};
@@ -358,8 +359,10 @@ export async function updateEntry(
       existingMeta.compact_summary_source = 'agent_generated';
       setClauses.push('metadata = ?');
       params.push(JSON.stringify(existingMeta));
+    } else {
+      const reason = compactSummaryRejectionReason(input.compact_summary, entry.content.length);
+      warnings.push(`compact_summary rejected: ${reason} — entry's compact_summary unchanged.`);
     }
-    // If invalid, Case 5 effectively — no action on compact_summary
   }
   // Case 5: Neither content nor compact_summary changes → no summary action
 
@@ -371,6 +374,7 @@ export async function updateEntry(
       version: entry.version,
       fields_changed: [],
       history_id: 0,
+      warnings: warnings.length > 0 ? warnings : undefined,
     };
   }
 
@@ -531,6 +535,7 @@ export async function updateEntry(
       version: newVersion,
       fields_changed: fieldsChanged,
       history_id: historyId,
+      warnings: warnings.length > 0 ? warnings : undefined,
     };
   } catch (err) {
     db.exec('ROLLBACK');

@@ -418,6 +418,14 @@ const STATE_ENTRY_CLASS_A_COLUMNS = new Set([
   'metadata',
 ] as const);
 
+const FROZEN_COLUMN_MESSAGES: Record<string, string> = {
+  created_at: '`created_at` is the immutable creation-audit timestamp; it is not editable.',
+  modified_at: '`modified_at` is maintained automatically by the update path; it is not independently editable.',
+  executor_session_id: '`executor_session_id` is auto-recorded by SAMS; use `director_session_id` for attribution corrections (CP-053).',
+  merge_generation: '`merge_generation` is a derived lineage counter set by `sams_merge`; it is not independently editable.',
+  version: '`version` is the optimistic-lock counter managed by `sams_update`; it is not independently editable.',
+};
+
 /** Dangerous SQL keywords that are ALWAYS rejected */
 const FORBIDDEN_KEYWORDS = /\b(DROP|ALTER|CREATE|ATTACH|DETACH)\b/i;
 
@@ -841,6 +849,9 @@ function validateMaintenancePolicy(input: MaintenanceSqlInput): MaintenancePolic
           'Reclassification changes type-derived fields; use sams_update or sams_supersede with the type parameter so injection_priority and foundational are re-derived. sams_sql maintenance mode does not re-derive.',
           'type_reclassify_redirect',
         );
+      }
+      if (FROZEN_COLUMN_MESSAGES[col]) {
+        throw new SqlSecurityError(FROZEN_COLUMN_MESSAGES[col], 'frozen_column');
       }
       if (!STATE_ENTRIES_MAINTENANCE_SAFE_COLUMNS.has(col as any)) {
         throw new SqlSecurityError(

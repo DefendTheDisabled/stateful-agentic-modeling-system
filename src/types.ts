@@ -667,6 +667,7 @@ export interface UpdateOutput {
   version: number;
   fields_changed: string[];
   history_id: number;
+  warnings?: string[];
 }
 
 /** sams_supersede input (§4.1) */
@@ -794,6 +795,7 @@ export interface RateRetrievalOutput {
   twem_before: number;
   twem_after: number;
   reason_logged: boolean;
+  feedback_id: number;
 }
 
 // ─── Activation Interfaces (§6.11) ──────────────────────────

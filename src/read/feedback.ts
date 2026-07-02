@@ -145,6 +145,7 @@ export function rateRetrieval(
   const twemBefore = entry.twem;
   let twuAfter = twuBefore;
   let twemAfter = twemBefore;
+  let feedbackId = 0;
 
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -281,12 +282,13 @@ export function rateRetrieval(
   const actorId = input.on_behalf_of_actor_id ?? sessionContext?.agent_name ?? 'unknown';
   const sessionId = input.on_behalf_of_session_id ?? sessionContext?.session_id ?? 'unknown';
 
-  db.query<null, [number, string, string, number, string | null, string, string | null]>(
+  const feedbackRow = db.query<{ id: number }, [number, string, string, number, string | null, string, string | null]>(
     `INSERT INTO retrieval_feedback (
        state_entry_id, session_id, retrieval_mode, useful_score,
        feedback_reason, feedback_actor_type, feedback_actor_id
-     ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)
+     RETURNING id`
+  ).get(
     entry.id,
     sessionId,
     input.retrieval_mode,
@@ -295,6 +297,7 @@ export function rateRetrieval(
     actorType,
     actorId,
   );
+  feedbackId = feedbackRow!.id;
 
   // Update co-activation pairs (§7.5.1) — find other entries rated useful in same session within 60s
   // CP-041: Only ratings >= MARGINAL_THRESHOLD update co-activation (marginal ≠ utility-confirmed)
@@ -324,6 +327,7 @@ export function rateRetrieval(
     twem_before: twemBefore,
     twem_after: twemAfter,
     reason_logged: input.reason != null,
+    feedback_id: feedbackId,
   };
 }
 

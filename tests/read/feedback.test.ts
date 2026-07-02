@@ -248,6 +248,33 @@ describe('Retrieval feedback record', () => {
     expect(feedback!.session_id).toBe('test-session-001');
   });
 
+  test('returns feedback_id for the inserted retrieval_feedback row', () => {
+    const result = rateRetrieval(db, {
+      entry_id: 'test-entry-001',
+      useful_score: 0.8,
+      retrieval_mode: 'search',
+      reason: 'Round-trip feedback id',
+    }, mockSession);
+
+    const feedback = db.query<{
+      entry_id: string;
+      useful_score: number;
+      feedback_reason: string | null;
+    }, [number]>(
+      `SELECT se.entry_id, rf.useful_score, rf.feedback_reason
+       FROM retrieval_feedback rf
+       JOIN state_entries se ON rf.state_entry_id = se.id
+       WHERE rf.id = ?`
+    ).get(result.feedback_id);
+
+    expect(result.feedback_id).toBeGreaterThan(0);
+    expect(feedback).toEqual({
+      entry_id: 'test-entry-001',
+      useful_score: 0.8,
+      feedback_reason: 'Round-trip feedback id',
+    });
+  });
+
   test('reason_logged flag set correctly', () => {
     const withReason = rateRetrieval(db, {
       entry_id: 'test-entry-001',
@@ -381,6 +408,35 @@ describe('rateRetrieval atomicity', () => {
     ).get(entryId)!;
     expect(feedback.useful_score).toBe(0.8);
     expect(feedback.feedback_reason).toBe('atomicity success path');
+  });
+
+  test('preserves scoring behavior across utility zones', () => {
+    const cases = [
+      { entryId: 'test-entry-001', score: 0.8, zone: 'high_utility', storageDelta: UTILITY_BOOSTS.high.increment, ausDelta: 0.8, feedbackDelta: 0 },
+      { entryId: 'test-entry-003', score: 0.5, zone: 'moderate_utility', storageDelta: UTILITY_BOOSTS.moderate.increment, ausDelta: 0.5, feedbackDelta: 0 },
+      { entryId: 'test-entry-005', score: 0.2, zone: 'marginal_utility', storageDelta: 0, ausDelta: 0.2, feedbackDelta: 0 },
+      { entryId: 'test-entry-006', score: 0.0, zone: 'negative', storageDelta: null, ausDelta: 0, feedbackDelta: 1 },
+    ] as const;
+
+    for (const c of cases) {
+      const before = entrySnapshot(c.entryId);
+      const result = rateRetrieval(db, {
+        entry_id: c.entryId,
+        useful_score: c.score,
+        retrieval_mode: 'search',
+      }, mockSession);
+      const after = entrySnapshot(c.entryId);
+
+      expect(result.rating_zone).toBe(c.zone);
+      expect(after.access_count).toBe(before.access_count + 1);
+      expect(after.access_utility_sum).toBeCloseTo(before.access_utility_sum + c.ausDelta, 6);
+      expect(after.negative_feedback_count).toBe(before.negative_feedback_count + c.feedbackDelta);
+      if (c.storageDelta !== null) {
+        expect(after.storage_strength).toBeCloseTo(Math.min(STORAGE_STRENGTH_CAP, before.storage_strength + c.storageDelta), 6);
+      } else {
+        expect(after.storage_strength).toBeCloseTo(before.storage_strength * NEGATIVE_DAMPENING_FACTORS[0], 6);
+      }
+    }
   });
 
   test('co-activation statement errors remain best-effort inside transaction', () => {

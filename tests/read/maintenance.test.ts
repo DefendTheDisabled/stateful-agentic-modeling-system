@@ -149,14 +149,71 @@ describe('executeMaintenanceSQL (CP-052)', () => {
     expect(side.affected_entry_ids).toEqual(['test-entry-001']);
   });
 
-  test('state_entries executor_session_id and identity columns are refused', () => {
-    for (const col of ['executor_session_id', 'id', 'entry_id']) {
-      expect(() => executeMaintenanceSQL(db, {
-        query: `UPDATE state_entries SET ${col} = ? WHERE entry_id = ?`,
-        params: [col === 'id' ? 999 : 'changed', 'test-entry-001'],
+  test('state_entries identity columns are refused as Class-C hard floors', () => {
+    for (const col of ['id', 'entry_id']) {
+      try {
+        executeMaintenanceSQL(db, {
+          query: `UPDATE state_entries SET ${col} = ? WHERE entry_id = ?`,
+          params: [col === 'id' ? 999 : 'changed', 'test-entry-001'],
+          write_tables: ['state_entries'],
+          reason: `try ${col}`,
+        }, ctx);
+        expect(true).toBe(false);
+      } catch (err: any) {
+        expect(err).toBeInstanceOf(SqlSecurityError);
+        expect(err.violation).toBe('identity_column');
+      }
+    }
+  });
+
+  test('CP-057: frozen state_entries columns get tailored refusal messages', () => {
+    const cases = [
+      { col: 'created_at', value: '2026-01-01 00:00:00', message: 'immutable creation-audit timestamp' },
+      { col: 'modified_at', value: '2026-01-01 00:00:00', message: 'maintained automatically by the update path' },
+      { col: 'executor_session_id', value: 'ses-changed', message: 'use `director_session_id` for attribution corrections' },
+      { col: 'merge_generation', value: 3, message: 'derived lineage counter set by `sams_merge`' },
+      { col: 'version', value: 99, message: 'optimistic-lock counter managed by `sams_update`' },
+    ];
+
+    for (const c of cases) {
+      try {
+        executeMaintenanceSQL(db, {
+          query: `UPDATE state_entries SET ${c.col} = ? WHERE entry_id = ?`,
+          params: [c.value, 'test-entry-001'],
+          write_tables: ['state_entries'],
+          reason: `try ${c.col}`,
+        }, ctx);
+        expect(true).toBe(false);
+      } catch (err: any) {
+        expect(err).toBeInstanceOf(SqlSecurityError);
+        expect(err.violation).toBe('frozen_column');
+        expect(err.message).toContain(c.message);
+      }
+    }
+  });
+
+  test('CP-057: safe tier edit still succeeds and unmapped fall-through remains generic', () => {
+    const priority = executeMaintenanceSQL(db, {
+      query: `UPDATE state_entries SET injection_priority = ? WHERE entry_id = ?`,
+      params: ['SEARCH_AVAILABLE', 'test-entry-001'],
+      write_tables: ['state_entries'],
+      reason: 'Explicitly adjust safe tier override',
+      max_rows: 1,
+    }, ctx);
+    expect(priority.row_count).toBe(1);
+
+    try {
+      executeMaintenanceSQL(db, {
+        query: `UPDATE state_entries SET supersedes_id = ? WHERE entry_id = ?`,
+        params: [1, 'test-entry-001'],
         write_tables: ['state_entries'],
-        reason: `try ${col}`,
-      }, ctx)).toThrow(SqlSecurityError);
+        reason: 'try unmapped forbidden column',
+      }, ctx);
+      expect(true).toBe(false);
+    } catch (err: any) {
+      expect(err).toBeInstanceOf(SqlSecurityError);
+      expect(err.violation).toBe('forbidden_column');
+      expect(err.message).toContain('not in the state_entries maintenance safe-column allowlist');
     }
   });
 
