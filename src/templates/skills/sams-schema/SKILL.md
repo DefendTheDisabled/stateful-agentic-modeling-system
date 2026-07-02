@@ -264,7 +264,9 @@ Use governed tools first:
 | Need | Tool |
 |------|------|
 | State-entry content/framing assimilation | `sams_update` |
+| Label-only type reclassification preserving the same entry | `sams_update` with `type` and mandatory `reason` |
 | Conceptual replacement or working-model content evolution | `sams_supersede` |
+| Type change coupled to reconceptualized content | `sams_supersede` with successor `type` |
 | Ordinary governed telemetry writes | `sams_sql` |
 | Safe non-content recovery/correction or recoverable app-table repair | `sams_sql` `mode:'maintenance'` |
 
@@ -272,8 +274,8 @@ Maintenance policy:
 
 | Class | Rule |
 |-------|------|
-| A — content/FTS/derived nexus | Raw edits to `state_entries.content`, `title`, `section`, `tags`, `triggers`, `content_hash`, `estimated_tokens`, `compact_summary`, `embedding_status`, or `metadata` are refused and redirected to `sams_update`/`sams_supersede`. |
-| B — recoverable maintenance | Raw `INSERT`/`UPDATE`/`DELETE` may operate on safe `state_entries` columns (`director_session_id`, actor/lifecycle/classification/scoring fields; not `executor_session_id`) and recoverable app tables such as `session_agents`, `delegation_events`, `validation_findings`, `retrieval_feedback`, `coactivation_pairs`, `transition_counts`, `sessions`, `injection_log`, `state_lineage`, `project_meta`, `state_nodes`, and `state_edges`. |
+| A — governed state-evolution surface | Raw edits to `state_entries.type`, `content`, `title`, `section`, `tags`, `triggers`, `content_hash`, `estimated_tokens`, `compact_summary`, `embedding_status`, or `metadata` are refused and redirected to `sams_update`/`sams_supersede`. Raw `type` edits use violation `type_reclassify_redirect` because reclassification must re-derive `injection_priority`/`foundational`. |
+| B — recoverable maintenance | Raw `INSERT`/`UPDATE`/`DELETE` may operate on safe `state_entries` columns (`director_session_id`, actor/lifecycle/classification/scoring fields except `type`; not `executor_session_id`) and recoverable app tables such as `session_agents`, `delegation_events`, `validation_findings`, `retrieval_feedback`, `coactivation_pairs`, `transition_counts`, `sessions`, `injection_log`, `state_lineage`, `project_meta`, `state_nodes`, and `state_edges`. |
 | C — hard floor | DDL, `load_extension`, multi-statement SQL, audit/history/schema tables, FTS/vec internals, `state_entries.id`/`entry_id` mutation, and hard `DELETE FROM state_entries` are always refused. |
 
 Every successful statement is logged to `tool_write_log` with `tool_name='sams_sql'`, `side_effects.gate='sams_sql:maintenance'`, a before-image, and `driver_changes` (raw `.changes`, for forensics). The blast cap counts **logical** rows — UPDATE/DELETE by the before-image WHERE-matched set, INSERT by the target-table COUNT delta — so it is trigger-immune (bun:sqlite `.changes` includes trigger side-effects, e.g. the `AFTER INSERT ON validation_findings` trigger that writes to `state_entries`). `state_entries` updates also bump `version`/`modified_at`, append `state_history` with `[MAINTENANCE_EDIT]`, write `write_audit_log`, and increment `backup_change_counter`. Fail-closed guards refuse numbered/mixed `?N` placeholders, a literal `?` inside a string literal, and volatile predicates (`random()`, `datetime('now')`, `CURRENT_TIMESTAMP`) in a maintenance WHERE clause.

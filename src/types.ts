@@ -630,6 +630,7 @@ export interface SimilarEntry {
 export interface UpdateInput {
   entry_id: string;
   version: number;
+  type?: EntryType;
   content?: string;
   title?: string;
   section?: string;
@@ -666,8 +667,11 @@ export interface SupersedeInput {
   entry_id: string;
   new_content: string;
   reason: string;
+  type?: EntryType;
   title?: string;
   section?: string;
+  injection_priority?: InjectionPriority;
+  preserve_until?: string;
   confidence?: number;
   confidence_source?: ConfidenceSource;
   epistemic_status?: EpistemicStatus;
@@ -685,6 +689,12 @@ export interface SupersedeOutput {
   new_entry_id: string;
   old_entry_id: string;
   old_entry_invalidated_at: string;
+  successor_metadata?: {
+    type: { value: EntryType; source: 'explicit' | 'inherited' | 'preserved' | 're-derived' };
+    injection_priority: { value: InjectionPriority; source: 'explicit' | 'inherited' | 'preserved' | 're-derived' };
+    foundational: { value: boolean; source: 'explicit' | 'inherited' | 'preserved' | 're-derived' };
+    preserve_until: { value: string | null; source: 'explicit' | 'inherited' | 'preserved' | 're-derived' };
+  };
   /** Whether the new entry needs an agent-generated summary (CP-026). */
   compact_summary_status: 'content_passthrough' | 'pending';
 }

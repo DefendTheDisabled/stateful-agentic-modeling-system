@@ -16,6 +16,8 @@ import type {
   MergeInput, MergeOutput,
   EmbeddingProvider,
   SessionContext,
+  EntryType,
+  InjectionPriority,
 } from '../types.js';
 import {
   MERGE_COHERENCE_THRESHOLD,
@@ -34,7 +36,7 @@ import {
 } from '../errors.js';
 import { cosineSimilarity } from '../utils/math.js';
 import { normalizeForHashing } from '../injection/anti-feedback.js';
-import { processWritePipeline, computeSHA256, deriveInjectionPriority, validateCompactSummary } from './pipeline.js';
+import { processWritePipeline, computeSHA256, deriveInjectionPriority, validateCompactSummary, assertAssignableType, rederiveTier } from './pipeline.js';
 import { resolveTargetProject, openTargetDb, createCrossProjectNotification } from '../core/federation.js';
 import { samsDebug } from '../core/debug.js';
 
@@ -43,7 +45,7 @@ import { samsDebug } from '../core/debug.js';
 interface EntryRow {
   id: number;
   entry_id: string;
-  type: string;
+  type: EntryType;
   section: string | null;
   title: string | null;
   content: string;
@@ -57,7 +59,7 @@ interface EntryRow {
   subject_id: string | null;
   tags: string | null;
   triggers: string | null;
-  injection_priority: string;
+  injection_priority: InjectionPriority;
   foundational: 0 | 1;
   merge_generation: number;
   created_at: string;
@@ -210,10 +212,22 @@ export async function updateEntry(
     throw new VersionConflictError(input.entry_id, input.version, entry.version);
   }
 
+  const typeChanged = input.type !== undefined && input.type !== entry.type;
+  const sectionChanged = input.section !== undefined && input.section !== entry.section;
+  const newType = input.type ?? entry.type;
+  const newSection = input.section ?? entry.section;
+  if (input.type !== undefined) {
+    assertAssignableType(input.type);
+  }
+  if (typeChanged && !input.reason) {
+    throw new ValidationError('reason is required when changing type', 'reason');
+  }
+
   // Determine what fields are being changed
   const fieldsChanged: string[] = [];
   const setClauses: string[] = [];
   const params: any[] = [];
+  const historyNewValues: Record<string, any> = {};
 
   // Helper to track field changes
   function trackChange(fieldName: string, newValue: any, oldValue: any, sqlCol?: string) {
@@ -221,10 +235,12 @@ export async function updateEntry(
       fieldsChanged.push(fieldName);
       setClauses.push(`${sqlCol ?? fieldName} = ?`);
       params.push(newValue);
+      historyNewValues[fieldName] = newValue;
     }
   }
 
   // Track all updatable fields
+  trackChange('type', input.type, entry.type);
   trackChange('content', input.content, entry.content);
   trackChange('title', input.title, entry.title);
   trackChange('section', input.section, entry.section);
@@ -234,6 +250,7 @@ export async function updateEntry(
       fieldsChanged.push('tags');
       setClauses.push('tags = ?');
       params.push(newTags);
+      historyNewValues.tags = newTags;
     }
   }
   if (input.triggers !== undefined) {
@@ -242,6 +259,7 @@ export async function updateEntry(
       fieldsChanged.push('triggers');
       setClauses.push('triggers = ?');
       params.push(newTriggers);
+      historyNewValues.triggers = newTriggers;
     }
   }
   trackChange('subject_type', input.subject_type, entry.subject_type);
@@ -249,15 +267,23 @@ export async function updateEntry(
   trackChange('epistemic_status', input.epistemic_status, entry.epistemic_status);
   trackChange('confidence', input.confidence, entry.confidence);
   trackChange('confidence_source', input.confidence_source, entry.confidence_source);
-  trackChange('injection_priority', input.injection_priority, entry.injection_priority);
+  const tier = rederiveTier({
+    oldType: entry.type,
+    oldSection: entry.section,
+    newType,
+    newSection,
+    storedInjectionPriority: entry.injection_priority,
+    storedFoundational: entry.foundational,
+    explicitInjectionPriority: input.injection_priority,
+    explicitFoundational: input.foundational,
+  });
+
+  if (input.injection_priority !== undefined || typeChanged || sectionChanged) {
+    trackChange('injection_priority', tier.injection_priority, entry.injection_priority);
+  }
   trackChange('preserve_until', input.preserve_until, entry.preserve_until);
-  if (input.foundational !== undefined) {
-    const newFoundational = input.foundational ? 1 : 0;
-    if (newFoundational !== entry.foundational) {
-      fieldsChanged.push('foundational');
-      setClauses.push('foundational = ?');
-      params.push(newFoundational);
-    }
+  if (input.foundational !== undefined || typeChanged) {
+    trackChange('foundational', tier.foundational, entry.foundational);
   }
 
   if (fieldsChanged.length === 0 && input.compact_summary === undefined) {
@@ -423,7 +449,9 @@ export async function updateEntry(
       // Use the actual stored value for compact_summary (may differ from input due to validation/truncation)
       const newVal = field === 'compact_summary'
         ? params[setClauses.findIndex(c => c.startsWith('compact_summary ='))]
-        : (input as any)[field];
+        : Object.prototype.hasOwnProperty.call(historyNewValues, field)
+          ? historyNewValues[field]
+          : (input as any)[field];
       const result = db.query<{ id: number }, any[]>(
         `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, old_value, new_value, change_reason, actor_type, actor_id, session_id)
          VALUES (?, 'WRITE', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
@@ -575,6 +603,8 @@ export async function supersedeEntry(
   }
 
   // Inherit fields from old entry
+  const newType = input.type ?? oldEntry.type;
+  assertAssignableType(newType);
   const section = input.section ?? oldEntry.section;
   const title = input.title ?? deriveTitle(input.new_content);
   const confidence = input.confidence ?? oldEntry.confidence;
@@ -582,6 +612,16 @@ export async function supersedeEntry(
   const epistemicStatus = input.epistemic_status ?? 'asserted';
   const subjectType = input.subject_type ?? oldEntry.subject_type;
   const subjectId = input.subject_id ?? oldEntry.subject_id;
+  const tier = rederiveTier({
+    oldType: oldEntry.type,
+    oldSection: oldEntry.section,
+    newType,
+    newSection: section,
+    storedInjectionPriority: oldEntry.injection_priority,
+    storedFoundational: oldEntry.foundational,
+    explicitInjectionPriority: input.injection_priority,
+  });
+  const preserveUntil = input.preserve_until ?? oldEntry.preserve_until;
 
   // Actor attribution
   const actorType = input.on_behalf_of_actor_type ? 'agent' : 'agent';
@@ -589,11 +629,6 @@ export async function supersedeEntry(
   const sessionId = input.on_behalf_of_session_id ?? sessionContext?.session_id ?? null;
   const executorSessionId = sessionContext?.session_id ?? null;
   const sessionIndex = sessionContext?.session_index ?? null;
-
-  // Derive injection_priority from old entry's type/section or inherit ALWAYS_LOADED (FIX-M-SUPERSEDE)
-  const newInjectionPriority = (oldEntry.injection_priority === 'ALWAYS_LOADED')
-    ? 'ALWAYS_LOADED'
-    : deriveInjectionPriority(oldEntry.type, section ?? oldEntry.section ?? '');
 
   // Compute new content hash and embedding BEFORE transaction (HM-02-001)
   const normalized = normalizeForHashing(input.new_content);
@@ -675,17 +710,17 @@ export async function supersedeEntry(
         ?, ?,
         1, 0.5, 1.0,
         0, 0.0, 0,
-        ?, NULL, ?, ?,
+        ?, ?, ?, ?,
         ?, ?, ?
       ) RETURNING id`
     ).get(
-      newEntryId, oldEntry.type, section, title, input.new_content, compactSummary, estimatedTokens,
+      newEntryId, newType, section, title, input.new_content, compactSummary, estimatedTokens,
       executorSessionId, sessionId,
       actorType, actorId, subjectType, subjectId,
-      epistemicStatus, oldEntry.foundational, confidence, confidenceSource,
-      newInjectionPriority,
+      epistemicStatus, tier.foundational, confidence, confidenceSource,
+      tier.injection_priority,
       oldEntry.id, input.reason,
-      sessionIndex, oldEntry.tags, oldEntry.triggers,
+      sessionIndex, preserveUntil, oldEntry.tags, oldEntry.triggers,
       contentHash, newEmbeddingStatus, JSON.stringify(metadata),
     );
     if (!insertResult) throw new Error('INSERT new entry failed');
@@ -767,6 +802,12 @@ export async function supersedeEntry(
       new_entry_id: newEntryId,
       old_entry_id: input.entry_id,
       old_entry_invalidated_at: invalidatedRow?.invalid_at ?? now,
+      successor_metadata: {
+        type: { value: newType, source: input.type !== undefined ? 'explicit' : 'inherited' },
+        injection_priority: { value: tier.injection_priority, source: tier.injection_priority_source },
+        foundational: { value: tier.foundational === 1, source: tier.foundational_source },
+        preserve_until: { value: preserveUntil, source: input.preserve_until !== undefined ? 'explicit' : 'inherited' },
+      },
       compact_summary_status: isPassthrough ? 'content_passthrough' as const : 'pending' as const,
     };
   } catch (err) {
@@ -932,6 +973,8 @@ export async function mergeEntries(
       );
     }
   }
+  const resolvedType = type as EntryType;
+  assertAssignableType(resolvedType);
 
   // Section: inferred from common source section or explicit
   const section = input.section ?? (new Set(sourceEntries.map(e => e.section)).size === 1

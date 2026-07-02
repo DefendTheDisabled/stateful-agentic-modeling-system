@@ -64,6 +64,40 @@ describe('executeMaintenanceSQL (CP-052)', () => {
     }
   });
 
+  test('CP-056: state_entries type edit refuses with reclassification redirect while tier overrides remain safe', () => {
+    try {
+      executeMaintenanceSQL(db, {
+        query: `UPDATE state_entries SET type = ? WHERE entry_id = ?`,
+        params: ['constraint', 'test-entry-001'],
+        write_tables: ['state_entries'],
+        reason: 'Attempt raw type reclassification',
+      }, ctx);
+      expect(true).toBe(false);
+    } catch (err: any) {
+      expect(err).toBeInstanceOf(SqlSecurityError);
+      expect(err.violation).toBe('type_reclassify_redirect');
+      expect(err.message).toContain('sams_update or sams_supersede');
+    }
+
+    const priority = executeMaintenanceSQL(db, {
+      query: `UPDATE state_entries SET injection_priority = ? WHERE entry_id = ?`,
+      params: ['SEARCH_AVAILABLE', 'test-entry-002'],
+      write_tables: ['state_entries'],
+      reason: 'Explicitly adjust safe tier override',
+      max_rows: 1,
+    }, ctx);
+    expect(priority.row_count).toBe(1);
+
+    const foundational = executeMaintenanceSQL(db, {
+      query: `UPDATE state_entries SET foundational = ? WHERE entry_id = ?`,
+      params: [0, 'test-entry-002'],
+      write_tables: ['state_entries'],
+      reason: 'Explicitly adjust safe foundational override',
+      max_rows: 1,
+    }, ctx);
+    expect(foundational.row_count).toBe(1);
+  });
+
   test('Class B state_entries director_session_id edit succeeds with audit/history/before-image', () => {
     const before = db.query<{ id: number; version: number; modified_at: string | null; director_session_id: string | null }, []>(
       `SELECT id, version, modified_at, director_session_id FROM state_entries WHERE entry_id = 'test-entry-001'`,

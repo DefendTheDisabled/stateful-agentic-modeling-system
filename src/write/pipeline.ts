@@ -10,7 +10,7 @@
  */
 
 import { Database } from 'bun:sqlite';
-import type { WriteInput, WriteOutput, EmbeddingProvider, SessionContext } from '../types.js';
+import type { WriteInput, WriteOutput, EmbeddingProvider, SessionContext, EntryType, InjectionPriority } from '../types.js';
 import {
   DEFAULT_CONFIDENCE,
   STORAGE_STRENGTH_CAP,
@@ -55,6 +55,7 @@ export async function processWritePipeline(
   if (!input.type) {
     throw new ValidationError('type is required', 'type');
   }
+  assertAssignableType(input.type);
   if (!input.content || input.content.trim().length === 0) {
     throw new ValidationError('content is required and must be non-empty', 'content');
   }
@@ -71,12 +72,9 @@ export async function processWritePipeline(
   const preserveUntil = input.preserve_until ?? null;
 
   // foundational: auto-set for constraint and project_state (HM-02-005)
-  let foundational: 0 | 1;
-  if (input.foundational !== undefined) {
-    foundational = input.foundational ? 1 : 0;
-  } else {
-    foundational = (input.type === 'constraint' || input.type === 'project_state') ? 1 : 0;
-  }
+  const foundational = input.foundational !== undefined
+    ? (input.foundational ? 1 : 0)
+    : deriveFoundational(input.type);
 
   // injection_priority: auto-assign by type/section rules (§4.4)
   const injectionPriority = input.injection_priority ?? deriveInjectionPriority(input.type, section);
@@ -401,6 +399,94 @@ function logAudit(
 }
 
 /**
+ * Reject agent-assigned output types that are system-reserved.
+ */
+function assertAssignableType(type: EntryType | string): void {
+  if (type === 'context_consolidated') {
+    throw new ValidationError(
+      'context_consolidated is system-reserved and cannot be assigned through governed write tools',
+      'type',
+    );
+  }
+}
+
+/**
+ * Derive foundational flag from type (§4.4).
+ */
+function deriveFoundational(type: EntryType | string): 0 | 1 {
+  return (type === 'constraint' || type === 'project_state') ? 1 : 0;
+}
+
+type ReDeriveSource = 'explicit' | 'preserved' | 're-derived';
+
+function normalizeFoundational(value: boolean | 0 | 1): 0 | 1 {
+  return value ? 1 : 0;
+}
+
+/**
+ * Resolve tier/foundational across type/section evolution.
+ *
+ * Precedence: explicit override > stored value differs from old derivation
+ * (deliberate pin, preserve) > re-derive from new type/section.
+ */
+function rederiveTier(input: {
+  oldType: EntryType | string;
+  oldSection: string | null;
+  newType: EntryType | string;
+  newSection: string | null;
+  storedInjectionPriority: InjectionPriority | string;
+  storedFoundational: boolean | 0 | 1;
+  explicitInjectionPriority?: InjectionPriority;
+  explicitFoundational?: boolean | 0 | 1;
+}): {
+  injection_priority: InjectionPriority;
+  injection_priority_source: ReDeriveSource;
+  foundational: 0 | 1;
+  foundational_source: ReDeriveSource;
+} {
+  const oldDerivedPriority = deriveInjectionPriority(input.oldType, input.oldSection ?? '');
+  const newDerivedPriority = deriveInjectionPriority(input.newType, input.newSection ?? '');
+  const storedPriority = input.storedInjectionPriority as InjectionPriority;
+
+  let injectionPriority: InjectionPriority;
+  let injectionPrioritySource: ReDeriveSource;
+  if (input.explicitInjectionPriority !== undefined) {
+    injectionPriority = input.explicitInjectionPriority;
+    injectionPrioritySource = 'explicit';
+  } else if (storedPriority !== oldDerivedPriority) {
+    injectionPriority = storedPriority;
+    injectionPrioritySource = 'preserved';
+  } else {
+    injectionPriority = newDerivedPriority;
+    injectionPrioritySource = 're-derived';
+  }
+
+  const oldDerivedFoundational = deriveFoundational(input.oldType);
+  const newDerivedFoundational = deriveFoundational(input.newType);
+  const storedFoundational = normalizeFoundational(input.storedFoundational);
+
+  let foundational: 0 | 1;
+  let foundationalSource: ReDeriveSource;
+  if (input.explicitFoundational !== undefined) {
+    foundational = normalizeFoundational(input.explicitFoundational);
+    foundationalSource = 'explicit';
+  } else if (storedFoundational !== oldDerivedFoundational) {
+    foundational = storedFoundational;
+    foundationalSource = 'preserved';
+  } else {
+    foundational = newDerivedFoundational;
+    foundationalSource = 're-derived';
+  }
+
+  return {
+    injection_priority: injectionPriority,
+    injection_priority_source: injectionPrioritySource,
+    foundational,
+    foundational_source: foundationalSource,
+  };
+}
+
+/**
  * Derive section from type (§4.4).
  */
 function deriveSection(type: string): string {
@@ -429,7 +515,7 @@ function deriveTitle(content: string): string {
 /**
  * Auto-assign injection_priority based on type and section (§4.4).
  */
-function deriveInjectionPriority(type: string, section: string): string {
+function deriveInjectionPriority(type: EntryType | string, section: string): InjectionPriority {
   if (type === 'constraint') return 'ALWAYS_LOADED';
   if (type === 'working_model' && section === 'summary') return 'ALWAYS_LOADED';
   if (type === 'project_state' && section === 'active_context') return 'ALWAYS_LOADED';
@@ -561,9 +647,12 @@ async function computeSHA256(text: string): Promise<string> {
 
 // Export internals for testing
 export {
+  assertAssignableType,
   deriveSection,
   deriveTitle,
+  deriveFoundational,
   deriveInjectionPriority,
+  rederiveTier,
   generateAutoTags,
   generateCompactSummary,
   computeSHA256,

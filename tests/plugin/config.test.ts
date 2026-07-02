@@ -625,6 +625,29 @@ describe('CP-050 threading static-check', () => {
     expect(read('read/feedback.ts')).toMatch(/rateRetrieval\(remoteDb,\s*input,\s*sessionContext,\s*null\)/);
   });
 
+  test('CP-056: update/supersede Zod and MCP schemas expose the same reclassification params', () => {
+    const zod = read('plugin/tools.ts');
+    const mcp = read('plugin/mcp-bridge.ts');
+    const zodUpdate = zod.match(/tools\.sams_update =[\s\S]*?tools\.sams_supersede =/)?.[0] ?? '';
+    const zodSupersede = zod.match(/tools\.sams_supersede =[\s\S]*?tools\.sams_merge =/)?.[0] ?? '';
+    const mcpUpdate = mcp.match(/name: 'sams_update',[\s\S]*?name: 'sams_supersede',/)?.[0] ?? '';
+    const mcpSupersede = mcp.match(/name: 'sams_supersede',[\s\S]*?name: 'sams_merge',/)?.[0] ?? '';
+
+    for (const block of [zodUpdate, mcpUpdate]) {
+      expect(block).toContain('type');
+    }
+
+    for (const block of [zodSupersede, mcpSupersede]) {
+      expect(block).toContain('type');
+      expect(block).toContain('injection_priority');
+      expect(block).toContain('preserve_until');
+      expect(block).not.toContain('valid_at');
+      expect(block).not.toContain('tags:');
+      expect(block).not.toContain('triggers:');
+      expect(block).not.toContain('foundational:');
+    }
+  });
+
   test('DD-L8: search.ts no longer reads the cross_project_score_multiplier override', () => {
     // The unused project_meta override read was removed; the constant is used directly.
     // Match the actual single-quoted string-literal read (the explanatory comment uses

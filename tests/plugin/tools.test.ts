@@ -342,6 +342,7 @@ describe('createOpenCodeTools', () => {
 
     expect(args.entry_id).toBeDefined();
     expect(args.version).toBeDefined();
+    expect(args.type).toBeDefined();
   });
 
   test('sams_supersede has required entry_id, new_content, reason args', () => {
@@ -351,6 +352,9 @@ describe('createOpenCodeTools', () => {
     expect(args.entry_id).toBeDefined();
     expect(args.new_content).toBeDefined();
     expect(args.reason).toBeDefined();
+    expect(args.type).toBeDefined();
+    expect(args.injection_priority).toBeDefined();
+    expect(args.preserve_until).toBeDefined();
   });
 
   // ─── Read Tool Args ───────────────────────────────────────

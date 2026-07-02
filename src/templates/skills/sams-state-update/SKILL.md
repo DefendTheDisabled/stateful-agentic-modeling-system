@@ -70,13 +70,17 @@ State-manager's `sams_sql` `mode:'maintenance'` is a human-attended recovery/cor
 | Need | Correct Path |
 |------|--------------|
 | Safe assimilation/content edit preserving the same entry | `sams_update` |
+| Label-only type correction where the entry's core thesis survives | `sams_update` with `type` and mandatory `reason` |
 | Conceptual replacement, contradiction, or working-model content evolution | `sams_supersede` |
+| Type change coupled to reconceptualized content | `sams_supersede` with successor `type` |
 | Multi-entry synthesis/defragmentation | `sams_merge` |
 | Recovery/correction of safe non-content fields or recoverable app-table rows (request via state-manager, user present) | `sams_sql` `mode:'maintenance'` |
 
-Maintenance mode is always available to state-manager (no config flag), state-manager-only, and per-op human-approved via `ctx.ask` (requires a `reason`; auto-rejected in unattended/headless runs). **What it corrects (Class B — the recovery surface)**: safe non-content `state_entries` fields — provenance (`director_session_id`, actor), scoring, and lifecycle/classification (`epistemic_status`, `confidence`, `foundational`, `subject`, `valid_at`/`invalid_at`, …) — plus recoverable app-table rows (`session_agents`, `validation_findings`, `delegation_events`, `retrieval_feedback`, `coactivation_pairs`, `sessions`, `injection_log`, `state_lineage`, `project_meta`, …). **What it does not touch is not a dead end**: Class A content/title/tags/derived/`metadata` — correct an entry's *meaning* via `sams_update`/`sams_supersede` (they keep FTS/embeddings in sync, which raw SQL would silently break); Class C audit/history/identity/schema/FTS-vec internals are immutable by design (recover those from backup/git). Treat any maintenance edit as exceptional recovery context and preserve the reason/audit id in your session synthesis when it matters.
+Maintenance mode is always available to state-manager (no config flag), state-manager-only, and per-op human-approved via `ctx.ask` (requires a `reason`; auto-rejected in unattended/headless runs). **What it corrects (Class B — the recovery surface)**: safe non-content `state_entries` fields — provenance (`director_session_id`, actor), scoring, and lifecycle/classification except `type` (`epistemic_status`, `confidence`, `foundational`, `subject`, `valid_at`/`invalid_at`, …) — plus recoverable app-table rows (`session_agents`, `validation_findings`, `delegation_events`, `retrieval_feedback`, `coactivation_pairs`, `sessions`, `injection_log`, `state_lineage`, `project_meta`, …). **What it does not touch is not a dead end**: Class A content/title/tags/derived/`metadata`, and raw `type` edits — correct an entry's *meaning* or reclassification via `sams_update`/`sams_supersede` (they keep FTS/embeddings in sync and re-derive type-sensitive fields; raw SQL would silently break invariants). Raw `type` maintenance attempts redirect with `type_reclassify_redirect`. Class C audit/history/identity/schema/FTS-vec internals are immutable by design (recover those from backup/git). Treat any maintenance edit as exceptional recovery context and preserve the reason/audit id in your session synthesis when it matters.
 
 **The assimilation/accommodation boundary**: When evidence arrives, ask: does the existing model's core thesis survive? If yes, assimilate (`sams_update`). If the thesis itself is broken, accommodate (`sams_supersede`). Supersession preserves the old entry as historical record with `invalid_at` set.
+
+**Type/section re-derivation**: Type changes always require a reason. Section changes and type changes may change default `injection_priority` and `foundational`; SAMS preserves deliberate pins but re-derives values that were merely inherited defaults. If you want a non-default tier, pass it explicitly.
 
 **Foundational entries** (`foundational: true` or `constraint` type): When superseding a foundational entry, note cascade risk in your request — state-manager will search for dependent entries and flag them for review.
 
@@ -126,7 +130,7 @@ Each migrated project should maintain one compact project status entry that prov
 
 **Boundary with working_model**: The project status entry states the operational baseline — it does not explain architecture or rationale. If a sentence needs "because," "therefore," or alternatives considered, that content belongs in a `working_model`, `decision`, or `guide` entry linked by subject/tag.
 
-**Supersession rule**: Supersede when status content changes materially — new SPEC checkpoint, major CP suite landed, deployment mode changed, new primary risk emerged, migration state changed. Do not supersede for every metric change. Use `sams_update` for metadata-only corrections: tags, subject assignment, section, compact_summary, confidence calibration, or title cleanup.
+**Supersession rule**: Supersede when status content changes materially — new SPEC checkpoint, major CP suite landed, deployment mode changed, new primary risk emerged, migration state changed. Do not supersede for every metric change. Use `sams_update` for metadata-only corrections: tags, subject assignment, section, compact_summary, confidence calibration, title cleanup, or label-only type correction. Section/type changes may re-derive default tier/foundational values; pass explicit `injection_priority` if the status entry must remain pinned.
 
 ### High-Stakes Profiles
 
@@ -140,7 +144,7 @@ Each migrated project should maintain one compact project status entry that prov
 
 **Tier split**: Core assertions that agents need every session → `ALWAYS_LOADED` (budget: ≤800 tokens per project for working_model entries). Supporting detail, historical context, elaborated rationale → `SEARCH_AVAILABLE`. This split prevents Tier 1 budget saturation — a 2,000-token working model entry would consume a large portion of a 6K Tier 1 cap but may contain only 200 tokens of core assertion.
 
-**Content evolution**: Use `sams_supersede` for any content change to a working_model entry — not `sams_update`. The supersession chain IS the project's intellectual history; it shows how understanding evolved. Reserve `sams_update` for metadata-only changes (confidence, tags, epistemic_status, injection_priority).
+**Content evolution**: Use `sams_supersede` for any content change to a working_model entry — not `sams_update`. The supersession chain IS the project's intellectual history; it shows how understanding evolved. Reserve `sams_update` for metadata-only changes (confidence, tags, epistemic_status, injection_priority, section, or label-only type correction). Section/type changes may re-derive default tier/foundational values; pass explicit `injection_priority` when preserving a deliberate tier split.
 
 **No-accumulator rule**: Entries that grow by appending (decision lists, status logs, "and also X was decided") are a markdown anti-pattern in SAMS. Each discrete unit of understanding is its own entry. If you notice a working_model entry being extended with "Also: ..." or "Update: ...", that's a signal to create a new entry or supersede.
 

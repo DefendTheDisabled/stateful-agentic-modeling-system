@@ -8,6 +8,8 @@ import { Database } from 'bun:sqlite';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../../src/write/tools.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { createTestDb, seedProjectMeta } from '../fixtures/test-helpers.js';
+import { formatInjection } from '../../src/injection/formatting.js';
+import type { EntryType, InjectionState } from '../../src/types.js';
 
 let db: Database;
 let vecAvailable: boolean;
@@ -712,6 +714,399 @@ describe('mergeEntries', () => {
     // (coherence check happens first, so if sources are semantically distant
     // that warning may take precedence)
     expect(['HIGH_MERGE_GENERATION', 'LOW_SOURCE_COHERENCE']).toContain(r3.warning!.type);
+  });
+});
+
+// ─── CP-056: write-evolution re-derivation correctness ───────
+
+describe('CP-056: type/section re-derivation and reclassification guardrails', () => {
+  type Row = {
+    id: number;
+    entry_id: string;
+    type: EntryType;
+    section: string | null;
+    title: string | null;
+    content: string;
+    injection_priority: string;
+    foundational: number;
+    preserve_until: string | null;
+    valid_at: string | null;
+    tags: string | null;
+    triggers: string | null;
+    supersedes_id: number | null;
+    invalid_at: string | null;
+  };
+
+  function getRow(entryId: string): Row {
+    return db.query<Row, [string]>(
+      `SELECT id, entry_id, type, section, title, content, injection_priority,
+              foundational, preserve_until, valid_at, tags, triggers,
+              supersedes_id, invalid_at
+       FROM state_entries WHERE entry_id = ?`,
+    ).get(entryId)!;
+  }
+
+  function formatSingle(row: Row): string {
+    const state: InjectionState = {
+      tier_1_content: [{
+        entry_id: row.entry_id,
+        type: row.type,
+        section: row.section,
+        title: row.title,
+        content: row.content,
+        confidence: 0.8,
+        relevance_score: 1,
+      }],
+      tier_2_content: [],
+      delta_summary: null,
+      notifications: [],
+      available_state_index: [],
+      top_tags: '',
+      metadata: {
+        project_id: 'test-project',
+        project_name: 'Test Project',
+        tokens_used: 0,
+        tokens_remaining: 0,
+        tier_1_entries: 1,
+        tier_2_entries: 0,
+        entries_available: 1,
+        session_boundary: null,
+        cold_start: false,
+        scoring_mode: 'base',
+      },
+    };
+    return formatInjection(state);
+  }
+
+  async function makeEntry(type: EntryType, content: string, section?: string) {
+    return await writeEntry(db, { type, content, section, title: `${type} title ${content}` }, provider);
+  }
+
+  test('supersede type change creates correctly typed successor and Working Model formatting', async () => {
+    const old = await makeEntry('observation', 'Wrongly typed working model content.', 'observations');
+
+    const result = await supersedeEntry(db, {
+      entry_id: old.entry_id,
+      new_content: 'Corrected working model content.',
+      reason: 'Reconceptualize as working model.',
+      type: 'working_model',
+      section: 'summary',
+    }, provider);
+
+    const successor = getRow(result.new_entry_id);
+    const predecessor = getRow(old.entry_id);
+    expect(successor.type).toBe('working_model');
+    expect(successor.injection_priority).toBe('ALWAYS_LOADED');
+    expect(successor.foundational).toBe(0);
+    expect(successor.supersedes_id).toBe(predecessor.id);
+    expect(predecessor.invalid_at).not.toBeNull();
+    expect(result.successor_metadata?.type.source).toBe('explicit');
+    expect(result.successor_metadata?.injection_priority.source).toBe('re-derived');
+
+    const rendered = formatSingle(successor);
+    expect(rendered).toContain('### Working Model');
+    expect(rendered).not.toContain('### Recent Observations');
+  });
+
+  test('derived-default update reclassifications re-derive tier in both directions', async () => {
+    const constraint = await makeEntry('constraint', 'Constraint default that should drop.');
+    const observation = await makeEntry('observation', 'Observation default that should rise.');
+
+    await updateEntry(db, {
+      entry_id: constraint.entry_id,
+      version: 1,
+      type: 'observation',
+      reason: 'Correct type label.',
+    }, provider);
+    await updateEntry(db, {
+      entry_id: observation.entry_id,
+      version: 1,
+      type: 'constraint',
+      reason: 'Correct type label.',
+    }, provider);
+
+    expect(getRow(constraint.entry_id).injection_priority).toBe('SEARCH_AVAILABLE');
+    expect(getRow(constraint.entry_id).foundational).toBe(0);
+    expect(getRow(observation.entry_id).injection_priority).toBe('ALWAYS_LOADED');
+    expect(getRow(observation.entry_id).foundational).toBe(1);
+  });
+
+  test('derived-default supersede reclassifications re-derive tier in both directions', async () => {
+    const constraint = await makeEntry('constraint', 'Constraint successor should drop.');
+    const observation = await makeEntry('observation', 'Observation successor should rise.');
+
+    const drop = await supersedeEntry(db, {
+      entry_id: constraint.entry_id,
+      new_content: 'Reclassified observation successor.',
+      reason: 'Correct successor type.',
+      type: 'observation',
+    }, provider);
+    const rise = await supersedeEntry(db, {
+      entry_id: observation.entry_id,
+      new_content: 'Reclassified constraint successor.',
+      reason: 'Correct successor type.',
+      type: 'constraint',
+    }, provider);
+
+    expect(getRow(drop.new_entry_id).injection_priority).toBe('SEARCH_AVAILABLE');
+    expect(getRow(drop.new_entry_id).foundational).toBe(0);
+    expect(getRow(rise.new_entry_id).injection_priority).toBe('ALWAYS_LOADED');
+    expect(getRow(rise.new_entry_id).foundational).toBe(1);
+  });
+
+  test('deliberate tier pins survive update and supersede reclassification', async () => {
+    const demoted = await makeEntry('constraint', 'Constraint deliberately demoted.');
+    db.run(`UPDATE state_entries SET injection_priority = 'SEARCH_AVAILABLE' WHERE entry_id = ?`, [demoted.entry_id]);
+
+    await updateEntry(db, {
+      entry_id: demoted.entry_id,
+      version: 1,
+      type: 'observation',
+      reason: 'Correct type while preserving demotion.',
+    }, provider);
+
+    const promoted = await makeEntry('working_model', 'Working model deliberately promoted.', 'working-model');
+    db.run(`UPDATE state_entries SET injection_priority = 'ALWAYS_LOADED' WHERE entry_id = ?`, [promoted.entry_id]);
+    const result = await supersedeEntry(db, {
+      entry_id: promoted.entry_id,
+      new_content: 'Successor preserves promotion.',
+      reason: 'Reclassify while preserving promotion.',
+      type: 'observation',
+    }, provider);
+
+    expect(getRow(demoted.entry_id).injection_priority).toBe('SEARCH_AVAILABLE');
+    expect(getRow(result.new_entry_id).injection_priority).toBe('ALWAYS_LOADED');
+    expect(result.successor_metadata?.injection_priority.source).toBe('preserved');
+  });
+
+  test('explicit injection_priority wins for update and supersede', async () => {
+    const updateTarget = await makeEntry('observation', 'Explicit update tier.');
+    const supersedeTarget = await makeEntry('observation', 'Explicit supersede tier.');
+
+    await updateEntry(db, {
+      entry_id: updateTarget.entry_id,
+      version: 1,
+      type: 'constraint',
+      injection_priority: 'SEARCH_AVAILABLE',
+      reason: 'Explicitly keep searchable.',
+    }, provider);
+    const supersede = await supersedeEntry(db, {
+      entry_id: supersedeTarget.entry_id,
+      new_content: 'Explicit tier successor.',
+      reason: 'Explicitly keep searchable.',
+      type: 'constraint',
+      injection_priority: 'SEARCH_AVAILABLE',
+    }, provider);
+
+    expect(getRow(updateTarget.entry_id).injection_priority).toBe('SEARCH_AVAILABLE');
+    expect(getRow(supersede.new_entry_id).injection_priority).toBe('SEARCH_AVAILABLE');
+    expect(supersede.successor_metadata?.injection_priority.source).toBe('explicit');
+  });
+
+  test('section update re-derives default tier but preserves a deliberate tier pin', async () => {
+    const defaultTier = await makeEntry('working_model', 'Summary default tier.', 'summary');
+    await updateEntry(db, {
+      entry_id: defaultTier.entry_id,
+      version: 1,
+      section: 'working-model',
+    }, provider);
+
+    const pinned = await makeEntry('working_model', 'Pinned non-summary working model.', 'working-model');
+    db.run(`UPDATE state_entries SET injection_priority = 'ALWAYS_LOADED' WHERE entry_id = ?`, [pinned.entry_id]);
+    await updateEntry(db, {
+      entry_id: pinned.entry_id,
+      version: 1,
+      section: 'analysis',
+    }, provider);
+
+    expect(getRow(defaultTier.entry_id).injection_priority).toBe('SEARCH_AVAILABLE');
+    expect(getRow(pinned.entry_id).injection_priority).toBe('ALWAYS_LOADED');
+  });
+
+  test('foundational differs-from-old re-derives defaults, preserves pins, and honors explicit update', async () => {
+    const updateDefault = await makeEntry('constraint', 'Default foundational should drop.');
+    await updateEntry(db, {
+      entry_id: updateDefault.entry_id,
+      version: 1,
+      type: 'observation',
+      reason: 'Correct type label.',
+    }, provider);
+
+    const supersedeDefault = await makeEntry('observation', 'Default foundational should rise.');
+    const supersedeResult = await supersedeEntry(db, {
+      entry_id: supersedeDefault.entry_id,
+      new_content: 'Constraint successor should be foundational.',
+      reason: 'Correct successor type.',
+      type: 'constraint',
+    }, provider);
+
+    const pinned = await makeEntry('constraint', 'Pinned foundational demotion.');
+    db.run(`UPDATE state_entries SET foundational = 0 WHERE entry_id = ?`, [pinned.entry_id]);
+    const pinnedResult = await supersedeEntry(db, {
+      entry_id: pinned.entry_id,
+      new_content: 'Pinned foundational demotion successor.',
+      reason: 'Preserve foundational pin.',
+      type: 'observation',
+    }, provider);
+
+    const explicit = await makeEntry('observation', 'Explicit foundational promotion.');
+    await updateEntry(db, {
+      entry_id: explicit.entry_id,
+      version: 1,
+      type: 'observation',
+      foundational: true,
+      reason: 'Explicit foundational pin.',
+    }, provider);
+
+    expect(getRow(updateDefault.entry_id).foundational).toBe(0);
+    expect(getRow(supersedeResult.new_entry_id).foundational).toBe(1);
+    expect(getRow(pinnedResult.new_entry_id).foundational).toBe(0);
+    expect(pinnedResult.successor_metadata?.foundational.source).toBe('preserved');
+    expect(getRow(explicit.entry_id).foundational).toBe(1);
+  });
+
+  test('supersede inherits preserve_until by default, honors explicit override, and leaves valid_at NULL', async () => {
+    const inherited = await makeEntry('observation', 'Preserve window inherited.');
+    db.run(
+      `UPDATE state_entries SET preserve_until = '2099-01-01T00:00:00', valid_at = '2020-01-01T00:00:00' WHERE entry_id = ?`,
+      [inherited.entry_id],
+    );
+    const inheritedResult = await supersedeEntry(db, {
+      entry_id: inherited.entry_id,
+      new_content: 'Successor inherits preserve window.',
+      reason: 'Preserve inheritance test.',
+    }, provider);
+
+    const overridden = await makeEntry('observation', 'Preserve window overridden.');
+    db.run(`UPDATE state_entries SET preserve_until = '2099-01-01T00:00:00' WHERE entry_id = ?`, [overridden.entry_id]);
+    const overrideResult = await supersedeEntry(db, {
+      entry_id: overridden.entry_id,
+      new_content: 'Successor overrides preserve window.',
+      reason: 'Preserve override test.',
+      preserve_until: '2100-01-01T00:00:00',
+    }, provider);
+
+    const inheritedRow = getRow(inheritedResult.new_entry_id);
+    const overrideRow = getRow(overrideResult.new_entry_id);
+    expect(inheritedRow.preserve_until).toBe('2099-01-01T00:00:00');
+    expect(inheritedRow.valid_at).toBeNull();
+    expect(inheritedResult.successor_metadata?.preserve_until.source).toBe('inherited');
+    expect(overrideRow.preserve_until).toBe('2100-01-01T00:00:00');
+    expect(overrideResult.successor_metadata?.preserve_until.source).toBe('explicit');
+  });
+
+  test('type-changing update requires reason and records type history when reason is supplied', async () => {
+    const entry = await makeEntry('decision', 'Type history update.');
+
+    await expect(updateEntry(db, {
+      entry_id: entry.entry_id,
+      version: 1,
+      type: 'constraint',
+    }, provider)).rejects.toThrow(/reason is required/);
+
+    const titleOnly = await updateEntry(db, {
+      entry_id: entry.entry_id,
+      version: 1,
+      title: 'No reason still allowed for non-type update.',
+    }, provider);
+    expect(titleOnly.fields_changed).toContain('title');
+
+    const changed = await updateEntry(db, {
+      entry_id: entry.entry_id,
+      version: 2,
+      type: 'constraint',
+      reason: 'Correct type for audit.',
+    }, provider);
+    expect(changed.version).toBe(3);
+    expect(changed.fields_changed).toContain('type');
+    expect(changed.fields_changed).toContain('injection_priority');
+    expect(changed.fields_changed).toContain('foundational');
+
+    const row = getRow(entry.entry_id);
+    const history = db.query<{ field_changed: string; old_value: string | null; new_value: string }, [number]>(
+      `SELECT field_changed, old_value, new_value FROM state_history
+       WHERE state_entry_id = ? AND field_changed = 'type' ORDER BY sequence_number DESC LIMIT 1`,
+    ).get(row.id)!;
+    expect(history.old_value).toBe('decision');
+    expect(history.new_value).toBe('constraint');
+  });
+
+  test('legacy supersede preserves prior behavior except preserve_until inheritance', async () => {
+    const entry = await makeEntry('observation', 'Legacy supersede defaults.');
+    db.run(
+      `UPDATE state_entries
+       SET tags = ?, triggers = ?, preserve_until = '2099-01-01T00:00:00', valid_at = '2020-01-01T00:00:00'
+       WHERE entry_id = ?`,
+      [JSON.stringify(['tag-a']), JSON.stringify(['trigger-a']), entry.entry_id],
+    );
+
+    const result = await supersedeEntry(db, {
+      entry_id: entry.entry_id,
+      new_content: 'Legacy successor.',
+      reason: 'Legacy compatibility.',
+    }, provider);
+
+    const successor = getRow(result.new_entry_id);
+    expect(successor.type).toBe('observation');
+    expect(successor.valid_at).toBeNull();
+    expect(successor.tags).toBe(JSON.stringify(['tag-a']));
+    expect(successor.triggers).toBe(JSON.stringify(['trigger-a']));
+    expect(successor.preserve_until).toBe('2099-01-01T00:00:00');
+  });
+
+  test('context_consolidated cannot be assigned by write/update/supersede/merge and source guards remain', async () => {
+    await expect(writeEntry(db, {
+      type: 'context_consolidated',
+      content: 'Agent cannot create consolidation snapshots.',
+    }, provider)).rejects.toThrow(/system-reserved/);
+
+    const updateTarget = await makeEntry('observation', 'Update target.');
+    await expect(updateEntry(db, {
+      entry_id: updateTarget.entry_id,
+      version: 1,
+      type: 'context_consolidated',
+      reason: 'Should be rejected.',
+    }, provider)).rejects.toThrow(/system-reserved/);
+
+    const supersedeTarget = await makeEntry('observation', 'Supersede target.');
+    await expect(supersedeEntry(db, {
+      entry_id: supersedeTarget.entry_id,
+      new_content: 'Should be rejected.',
+      reason: 'Should be rejected.',
+      type: 'context_consolidated',
+    }, provider)).rejects.toThrow(/system-reserved/);
+
+    const mergeA = await makeEntry('observation', 'Merge A.');
+    const mergeB = await makeEntry('observation', 'Merge B.');
+    db.run(
+      `UPDATE state_entries SET created_at = datetime('now', '-3 days'), modified_at = datetime('now', '-3 days') WHERE entry_id IN (?, ?)`,
+      [mergeA.entry_id, mergeB.entry_id],
+    );
+    await expect(mergeEntries(db, {
+      content: 'Merged context should fail.',
+      source_entry_ids: [mergeA.entry_id, mergeB.entry_id],
+      type: 'context_consolidated',
+    }, provider)).rejects.toThrow(/system-reserved/);
+
+    db.run(
+      `INSERT INTO state_entries (entry_id, type, section, title, content, actor_type, actor_id, injection_priority)
+       VALUES ('ctx:1', 'context_consolidated', 'consolidated', 'Context', 'Context snapshot.', 'system', 'icm', 'ARCHIVE')`,
+    );
+    await expect(updateEntry(db, {
+      entry_id: 'ctx:1',
+      version: 1,
+      title: 'No update.',
+    }, provider)).rejects.toThrow(/immutable/);
+    await expect(supersedeEntry(db, {
+      entry_id: 'ctx:1',
+      new_content: 'No supersede.',
+      reason: 'Immutable.',
+    }, provider)).rejects.toThrow(/immutable/);
+    await expect(mergeEntries(db, {
+      content: 'No merge.',
+      source_entry_ids: ['ctx:1', mergeA.entry_id],
+      type: 'observation',
+    }, provider)).rejects.toThrow(/immutable/);
   });
 });
 

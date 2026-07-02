@@ -836,6 +836,12 @@ function validateMaintenancePolicy(input: MaintenanceSqlInput): MaintenancePolic
           'identity_column',
         );
       }
+      if (col === 'type') {
+        throw new SqlSecurityError(
+          'Reclassification changes type-derived fields; use sams_update or sams_supersede with the type parameter so injection_priority and foundational are re-derived. sams_sql maintenance mode does not re-derive.',
+          'type_reclassify_redirect',
+        );
+      }
       if (!STATE_ENTRIES_MAINTENANCE_SAFE_COLUMNS.has(col as any)) {
         throw new SqlSecurityError(
           `Column "${col}" is not in the state_entries maintenance safe-column allowlist.`,
