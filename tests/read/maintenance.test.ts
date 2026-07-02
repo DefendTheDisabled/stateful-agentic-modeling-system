@@ -217,6 +217,29 @@ describe('executeMaintenanceSQL (CP-052)', () => {
     }
   });
 
+  test('CP-057: prototype-chain column names fall through to generic forbidden_column', () => {
+    // Regression guard: the FROZEN_COLUMN_MESSAGES lookup must use an own-property check,
+    // not a prototype-chain-traversing bracket access. `constructor`/`__proto__` are valid
+    // lowercased identifiers that resolve to Object.prototype members on a plain object
+    // literal — they must NOT be misclassified as frozen columns (which would throw a
+    // non-string message under the wrong violation code).
+    for (const col of ['constructor', '__proto__']) {
+      try {
+        executeMaintenanceSQL(db, {
+          query: `UPDATE state_entries SET ${col} = ? WHERE entry_id = ?`,
+          params: ['x', 'test-entry-001'],
+          write_tables: ['state_entries'],
+          reason: `try ${col}`,
+        }, ctx);
+        expect(true).toBe(false);
+      } catch (err: any) {
+        expect(err).toBeInstanceOf(SqlSecurityError);
+        expect(err.violation).toBe('forbidden_column');
+        expect(typeof err.message).toBe('string');
+      }
+    }
+  });
+
   test('Class B non-state_entries table edits succeed under cap and are audited', () => {
     db.prepare(`INSERT INTO coactivation_pairs (a_entry_id, b_entry_id, coactivation_count) VALUES (?, ?, ?)`).run('test-entry-001', 'test-entry-002', 1);
     db.prepare(

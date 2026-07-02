@@ -850,7 +850,7 @@ function validateMaintenancePolicy(input: MaintenanceSqlInput): MaintenancePolic
           'type_reclassify_redirect',
         );
       }
-      if (FROZEN_COLUMN_MESSAGES[col]) {
+      if (Object.hasOwn(FROZEN_COLUMN_MESSAGES, col)) {
         throw new SqlSecurityError(FROZEN_COLUMN_MESSAGES[col], 'frozen_column');
       }
       if (!STATE_ENTRIES_MAINTENANCE_SAFE_COLUMNS.has(col as any)) {
