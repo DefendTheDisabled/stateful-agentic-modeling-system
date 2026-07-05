@@ -70,6 +70,8 @@ import {
 } from '../session/session-access.js';
 import type { SessionManager } from './session.js';
 import type { SamsConfig } from './config.js';
+import { annotateStale } from './liveness.js';
+import type { SessionPipelineState } from './liveness.js';
 import { samsDebug } from '../core/debug.js';
 import { recordTransitionsForGetState } from '../tracking/transitions.js';
 
@@ -94,6 +96,12 @@ export interface ToolRegistrationDeps {
    * (index.ts, via state.resolvedConfig).
    */
   resolvedConfig: SamsConfig;
+  /**
+   * S3 (OPTIONAL — by-reference): V1/V2 liveness signal for session_* degradation
+   * annotation. Omitted by test builders → annotateStale() is a no-op (v1-live).
+   * The live plugin threads state.sessionPipeline so mutations are visible here.
+   */
+  sessionPipeline?: SessionPipelineState;
 }
 
 // CP-022.15: ToolContext and ToolDefinition imported from @opencode-ai/plugin
@@ -786,7 +794,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           // Fan-out: list all sessions across projects, annotate with project names
           const projectNameMap = buildProjectNameMap(deps.federationDb, deps.sessionDb);
           const result = sessionList(deps.sessionDb, params, null, { projectNameMap });
-          return JSON.stringify(result);
+          return JSON.stringify(annotateStale(deps.sessionPipeline, result));
         }
 
         // current or single scope — MUST check for null opencodeProjectId
@@ -802,7 +810,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           resolved.opencodeProjectId,
           { projectName: resolved.projectName },
         );
-        return JSON.stringify(result);
+        return JSON.stringify(annotateStale(deps.sessionPipeline, result));
       } catch (e: unknown) {
         samsDebug.warn('tools', 'session_list failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
@@ -827,7 +835,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           deps.sessionDb,
           args as unknown as SessionReadParams,
         );
-        return JSON.stringify(result);
+        return JSON.stringify(annotateStale(deps.sessionPipeline, result));
       } catch (e: unknown) {
         samsDebug.warn('tools', 'session_read failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
@@ -876,13 +884,13 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
 
         // CP-037: Notice when session_id given but no indexed content found
         if (params.session_id && results.length === 0) {
-          return JSON.stringify({
+          return JSON.stringify(annotateStale(deps.sessionPipeline, {
             results: [],
             notice: `No indexed content found for session ${params.session_id}. The session may exist but its content has not been indexed yet.`,
-          });
+          }));
         }
 
-        return JSON.stringify(results);
+        return JSON.stringify(annotateStale(deps.sessionPipeline, results));
       } catch (e: unknown) {
         samsDebug.warn('tools', 'session_search failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
@@ -906,7 +914,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           args as unknown as SessionInfoParams,
           deps.federationDb,
         );
-        return JSON.stringify(result);
+        return JSON.stringify(annotateStale(deps.sessionPipeline, result));
       } catch (e: unknown) {
         samsDebug.warn('tools', 'session_info failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });

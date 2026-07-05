@@ -47,6 +47,8 @@ import type {
   SessionInfoParams,
 } from '../types.js';
 import type { SamsConfig } from './config.js';
+import { annotateStale } from './liveness.js';
+import type { SessionPipelineState } from './liveness.js';
 
 // ─── Types ───────────────────────────────────────────────────
 
@@ -78,6 +80,12 @@ export interface MCPBridgeDeps {
    * site in sams/src today. Whatever future caller constructs the bridge should pass it.
    */
   resolvedConfig?: SamsConfig;
+  /**
+   * S3 (OPTIONAL — by-reference): V1/V2 liveness signal for session_* degradation
+   * annotation. Forward-consistency only — the bridge has no live construction site
+   * in sams/src today. annotateStale() is a no-op when omitted.
+   */
+  sessionPipeline?: SessionPipelineState | null;
 }
 
 // ─── Tool Registration ──────────────────────────────────────
@@ -414,14 +422,14 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
 
         if (resolved.scope === 'all') {
           const projectNameMap = buildProjectNameMap(federationDb ?? null, sessionDb);
-          return sessionList(sessionDb, listParams, null, { projectNameMap });
+          return annotateStale(deps.sessionPipeline, sessionList(sessionDb, listParams, null, { projectNameMap }));
         }
 
         if (resolved.opencodeProjectId === null) {
           return { error: `Could not resolve project '${resolved.projectName}' in OpenCode database.` };
         }
 
-        return sessionList(sessionDb, listParams, resolved.opencodeProjectId, { projectName: resolved.projectName });
+        return annotateStale(deps.sessionPipeline, sessionList(sessionDb, listParams, resolved.opencodeProjectId, { projectName: resolved.projectName }));
       },
     },
     {
@@ -442,7 +450,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         if (!sessionDb) {
           return { error: 'Session database not available via MCP bridge' };
         }
-        return sessionRead(sessionDb, params as unknown as SessionReadParams);
+        return annotateStale(deps.sessionPipeline, sessionRead(sessionDb, params as unknown as SessionReadParams));
       },
     },
     {
@@ -482,7 +490,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           return { error: resolved.error };
         }
 
-        return await sessionSearchWithProject(sessionDb, db, embeddingProvider, searchParams, resolved, federationDb ?? null, resolvedConfig);
+        return annotateStale(deps.sessionPipeline, await sessionSearchWithProject(sessionDb, db, embeddingProvider, searchParams, resolved, federationDb ?? null, resolvedConfig));
       },
     },
     {
@@ -500,7 +508,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         if (!sessionDb) {
           return { error: 'Session database not available via MCP bridge' };
         }
-        return sessionInfo(sessionDb, params as unknown as SessionInfoParams, federationDb);
+        return annotateStale(deps.sessionPipeline, sessionInfo(sessionDb, params as unknown as SessionInfoParams, federationDb));
       },
     },
   ];

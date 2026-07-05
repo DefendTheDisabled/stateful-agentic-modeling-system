@@ -30,6 +30,7 @@ import {
 } from '../constants.js';
 import { getDecayConfig } from '../plugin/config.js';
 import type { SamsConfig } from '../plugin/config.js';
+import type { SessionPipelineStatus } from '../plugin/liveness.js';
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -75,6 +76,11 @@ export interface MaintenanceOptions {
   sessionOrphanCloser?: SessionOrphanCloser | null;
   /** CP-050: in-memory resolved config — decay authority for passive decay (local path) */
   config?: SamsConfig;
+  /**
+   * S3: V1/V2 session-pipeline status snapshot. When 'v2-suspected', the session-indexing
+   * task (Task 5) is skipped (V1 reads are stale) — all other maintenance tasks are unaffected.
+   */
+  sessionPipelineStatus?: SessionPipelineStatus;
 }
 
 // ─── Row types ────────────────────────────────────────────────
@@ -284,7 +290,10 @@ export async function runProgrammaticMaintenance(
   // ⚠ Budget: <5ms for queue check; actual processing is async/background
   if (!checkBudget()) {
     const sessionDb = options?.sessionDb ?? null;
-    if (sessionDb && db) {
+    if (options?.sessionPipelineStatus === 'v2-suspected') {
+      // S3: V1/V2 pipeline divergence — skip ONLY session indexing (V1 reads are stale).
+      tasksRun.push('session_indexing_backfill:skipped_v2_suspected');
+    } else if (sessionDb && db) {
       try {
         // Check if state entry embedding queue is empty (higher priority)
         let stateQueueEmpty = true;

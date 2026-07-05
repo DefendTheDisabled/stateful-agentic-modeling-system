@@ -59,6 +59,8 @@ import { installTemplates, logInstallResults } from './installer.js';
 import { indexSessionPart, processSessionBatch, resolveOpenCodeProjectId, getLatestUserAgent } from '../session/index.js';
 import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/indexer.js';
 import { backfillStateEntryEmbeddings } from '../lifecycle/state-entry-backfill.js';
+import { createLivenessState, probeSessionPipeline } from './liveness.js';
+import type { SessionPipelineState } from './liveness.js';
 
 // ─── Plugin State (Module-Level Singleton) ───────────────────
 
@@ -101,6 +103,8 @@ export interface SAMSPluginState {
   fileWatcher: FileWatcher | null;
   /** Resolved SAMS configuration (§2.4) */
   resolvedConfig: SamsConfig;
+  /** S3: V1/V2 session-pipeline liveness tripwire signal (plugin/liveness.ts) */
+  sessionPipeline: SessionPipelineState;
   /** Plugin initialized flag */
   initialized: boolean;
 }
@@ -436,6 +440,18 @@ export function initializePlugin(options?: {
     }
   }
 
+  // ─── S3: V1/V2 liveness tripwire init + boot probe (best-effort) ─
+  // Message-layer divergence detector. Fail-safe default 'v1-live'; dormant at
+  // the v1.17.11 pin. The boot probe can never break init (fully swallowed).
+  const sessionPipeline = createLivenessState();
+  if (sessionDb) {
+    try {
+      probeSessionPipeline(sessionPipeline, sessionDb);
+    } catch {
+      // Best-effort — the boot probe can never break init (matches I4's isolation).
+    }
+  }
+
   // ─── Session Indexing Pipeline Init (§2.7 step 5c) ─
   // ⚠ Seed cursor if first run, then run initial backfill to catch up on historical sessions.
   // ⚠ Real-time indexing handles new messages via event-driven indexSessionPart().
@@ -464,6 +480,14 @@ export function initializePlugin(options?: {
         // CP-040: Fail-closed — no project ID means no session indexing
         if (!opencodeProjectId) {
           samsDebug.warn('plugin', 'Session backfill skipped — no OpenCode project ID');
+          return;
+        }
+        // S3: skip startup session backfill when the V1/V2 pipeline has diverged (log once).
+        if (sessionPipeline.status === 'v2-suspected') {
+          if (!sessionPipeline.indexingSkipLogged) {
+            sessionPipeline.indexingSkipLogged = true;
+            samsDebug.warn('liveness', 'Skipping startup session backfill — V1/V2 pipeline divergence (v2-suspected)');
+          }
           return;
         }
         try {
@@ -612,6 +636,7 @@ export function initializePlugin(options?: {
     projectPath,
     federationDb,
     sessionDb,
+    sessionPipeline,  // S3: liveness status for maintenance session-indexing skip
     vecAvailable: vecLoaded,
     // CP-050: resolvedConfig is the runtime authority for newly-threaded Class B/C reads
     // (injection budgets, decay, search limits). The pre-extracted activationMode/hookEnabled
@@ -825,6 +850,7 @@ export function initializePlugin(options?: {
     stateUpdateAgentsConfig,
     fileWatcher,
     resolvedConfig,
+    sessionPipeline,
     initialized: true,
   };
 
@@ -916,6 +942,27 @@ export function shutdownPlugin(state?: SAMSPluginState): void {
  *       inject"). Only the tree-node parentSessionId signal remains available.
  */
 export function resolveSystemInstructions(
+  state: SAMSPluginState,
+  sessionID: string | undefined,
+): string | null {
+  // Compute the instructions FIRST (unchanged CP-051 identity/exclusion logic), then run
+  // the S3 first-live-session pipeline reconfirm (I4) in an isolated try/catch that can
+  // NEVER alter the returned instructions. Throttled to once per process, then latched.
+  const instructions = computeSystemInstructions(state, sessionID);
+  try {
+    if (state.sessionPipeline && state.sessionDb && !state.sessionPipeline.firstSessionChecked) {
+      // Set-before-probe is intentional: the reconfirm runs exactly once per process,
+      // even if the probe below throws (the outer try/catch swallows it).
+      state.sessionPipeline.firstSessionChecked = true;
+      probeSessionPipeline(state.sessionPipeline, state.sessionDb);
+    }
+  } catch {
+    // S3 observation must never affect system.transform output.
+  }
+  return instructions;
+}
+
+function computeSystemInstructions(
   state: SAMSPluginState,
   sessionID: string | undefined,
 ): string | null {
@@ -1024,6 +1071,17 @@ function registerHooks(
           && state.db && state.sessionDb && state.resolvedConfig.hook_enabled) {
           const part = event?.properties?.part;
           if (part?.type === 'text' && part?.time?.end != null && part?.text) {
+            // S3: pipeline flip — stop feeding stale V1 parts into the index (log once).
+            if (state.sessionPipeline.status === 'v2-suspected') {
+              if (!state.sessionPipeline.indexingSkipLogged) {
+                state.sessionPipeline.indexingSkipLogged = true;
+                samsDebug.warn('liveness', 'Skipping real-time session indexing — V1/V2 pipeline divergence (v2-suspected)', {
+                  sessionId: part.sessionID,
+                });
+              }
+              return;
+            }
+
             // CP-040: Fail-closed — no project ID means no indexing
             if (!state.opencodeProjectId) return;
 
@@ -1173,6 +1231,7 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
     sessionDb: state.sessionDb,
     vecAvailable: state.vecAvailable,
     resolvedConfig: state.resolvedConfig,  // CP-050: config authority for search/file/session limits + decay
+    sessionPipeline: state.sessionPipeline,  // S3: liveness annotation on session_* tools
   });
 
   return {
@@ -1233,6 +1292,17 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
         && state.db && state.sessionDb) {
         const part = event?.properties?.part;
         if (part?.type === 'text' && part?.time?.end != null && part?.text) {
+          // S3: pipeline flip — stop feeding stale V1 parts into the index (log once).
+          if (state.sessionPipeline.status === 'v2-suspected') {
+            if (!state.sessionPipeline.indexingSkipLogged) {
+              state.sessionPipeline.indexingSkipLogged = true;
+              samsDebug.warn('liveness', 'Skipping real-time session indexing — V1/V2 pipeline divergence (v2-suspected)', {
+                sessionId: part.sessionID,
+              });
+            }
+            return;
+          }
+
           // CP-040: Fail-closed — no project ID means no indexing
           if (!state.opencodeProjectId) return;
 

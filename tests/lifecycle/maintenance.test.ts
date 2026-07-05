@@ -104,6 +104,29 @@ describe('runProgrammaticMaintenance', () => {
     expect(Array.isArray(result.tasks_skipped)).toBe(true);
   });
 
+  // ─── S3: V1/V2 session-pipeline divergence (FIX 2b) ───────
+  test('S3: v2-suspected skips ONLY the session-indexing task', async () => {
+    const result = await runProgrammaticMaintenance(db, 20, {
+      sessionPipelineStatus: 'v2-suspected',
+    });
+    // Session-indexing task recorded as skipped due to V1/V2 divergence.
+    expect(result.tasks_run).toContain('session_indexing_backfill:skipped_v2_suspected');
+    // The normal no-session-db marker must NOT appear (the v2 guard short-circuits first).
+    expect(result.tasks_run).not.toContain('session_indexing_backfill:skipped_no_session_db');
+    // Other Tier-1 tasks are unaffected by the pipeline status.
+    expect(result.tasks_run).toContain('wal_checkpoint');
+    expect(result.tasks_run).toContain('coactivation_ttl_pruning');
+  });
+
+  test('S3: v1-live does NOT emit the divergence skip marker', async () => {
+    const result = await runProgrammaticMaintenance(db, 20, {
+      sessionPipelineStatus: 'v1-live',
+    });
+    expect(result.tasks_run).not.toContain('session_indexing_backfill:skipped_v2_suspected');
+    // With no sessionDb provided, the task records the normal no-session-db skip.
+    expect(result.tasks_run).toContain('session_indexing_backfill:skipped_no_session_db');
+  });
+
   test('runs co-activation TTL pruning', async () => {
     // Insert an old co-activation pair
     const oldDate = new Date();

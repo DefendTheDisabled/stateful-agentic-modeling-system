@@ -52,6 +52,7 @@ import { shouldRunMaintenance, runProgrammaticMaintenance } from '../lifecycle/m
 import { SessionManager } from './session.js';
 import { parseExcludedAgents } from './system-instructions.js';
 import type { SamsConfig } from './config.js';
+import type { SessionPipelineState } from './liveness.js';
 
 // ─── Types ───────────────────────────────────────────────
 
@@ -120,6 +121,13 @@ export interface MessageHandlerDeps {
    * (Opus F10).
    */
   resolvedConfig: SamsConfig;
+  /**
+   * S3 (OPTIONAL — by-reference): V1/V2 liveness signal. Its `.status` is read when
+   * building MaintenanceOptions to gate ONLY the maintenance session-indexing task when
+   * the pipeline has diverged (v2-suspected). By-reference so the status is live at
+   * maintenance time.
+   */
+  sessionPipeline?: SessionPipelineState;
 }
 
 // ─── MessageHandler ─────────────────────────────────────────
@@ -343,6 +351,7 @@ export class MessageHandler {
               opencodeProjectId: this.deps.opencodeProjectId,  // CP-040
               sessionOrphanCloser: this.deps.sessionManager,  // CP-044
               config: this.deps.resolvedConfig,  // CP-050: passive decay authority
+              sessionPipelineStatus: this.deps.sessionPipeline?.status,  // S3: skip session indexing if v2-suspected
             },
           );
         } catch (err) {

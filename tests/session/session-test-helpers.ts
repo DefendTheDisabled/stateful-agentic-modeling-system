@@ -287,3 +287,48 @@ export function ensureSessionFTS(db: Database): boolean {
     return false;
   }
 }
+
+// ─── V2 session_message table (S3 liveness tests) ──────────────
+
+/**
+ * Add the V2 `session_message` table to a test opencode.db. DDL mirrors the
+ * migration generated schema (`database/schema.gen.ts:170`). No FK constraint is
+ * declared so tests can seed rows for arbitrary session ids — the S3 detector
+ * compares a table-global MAX(time_created), so session identity is irrelevant.
+ */
+export function addV2MessageTable(db: Database): void {
+  db.exec(`
+    CREATE TABLE session_message (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      type TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      time_created INTEGER NOT NULL,
+      time_updated INTEGER NOT NULL,
+      data TEXT NOT NULL
+    );
+  `);
+}
+
+/**
+ * Insert one V2 `session_message` row with an explicit `time_created` (Unix ms).
+ * Tests only compare MAX(time_created), so id/type/seq default sensibly.
+ */
+export function seedV2Message(
+  db: Database,
+  sessionId: string,
+  timeCreated: number,
+  opts?: { id?: string; type?: string; seq?: number },
+): void {
+  db.prepare(
+    'INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)'
+  ).run(
+    opts?.id ?? `smsg_${sessionId}_${timeCreated}`,
+    sessionId,
+    opts?.type ?? 'assistant',
+    opts?.seq ?? 1,
+    timeCreated,
+    timeCreated,
+    JSON.stringify({ text: 'v2 message' }),
+  );
+}
