@@ -11,6 +11,8 @@
  *   3. injection_log rows (count + last 5)
  *   4. project_meta contents (key/value pairs)
  *   5. Template installation status (sams.json at config path)
+ *   6. Session indexing: session_message_embeddings + FTS5 + vec0 (real-time indexing signal)
+ *   7. delegation_events (count + last-row shape)
  *
  * Usage:
  *   bun run tests/integration/verify-db.ts <project-path>
@@ -23,6 +25,7 @@ import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { Database } from 'bun:sqlite';
+import { loadExtensions } from '../../src/core/database.js';
 
 // ─── CLI argument parsing ───────────────────────────────────
 
@@ -185,6 +188,92 @@ try {
   console.log(`  .state/ directory: ${hasStateDir ? '✓ present' : '✗ not found'}`);
 } catch (err) {
   console.log(`  Error checking templates: ${err instanceof Error ? err.message : String(err)}`);
+}
+
+// ─── 6. Session Indexing (real-time indexing signal) ────────
+
+console.log('\n─── 6. Session Indexing (real-time) ──────────────────────');
+try {
+  const embCount = db.query<{ cnt: number }, []>(
+    'SELECT COUNT(*) as cnt FROM session_message_embeddings'
+  ).get();
+  console.log(`  session_message_embeddings: ${embCount?.cnt ?? 0} rows`);
+
+  const statusBreakdown = db.query<{ embedding_status: string; cnt: number }, []>(
+    'SELECT embedding_status, COUNT(*) as cnt FROM session_message_embeddings GROUP BY embedding_status ORDER BY cnt DESC'
+  ).all();
+  for (const row of statusBreakdown) {
+    console.log(`    ${row.embedding_status}: ${row.cnt}`);
+  }
+
+  const lastEmb = db.query<{ id: number; session_id: string; message_index: number; role: string; embedding_status: string; created_at: string }, []>(
+    'SELECT id, session_id, message_index, role, embedding_status, created_at FROM session_message_embeddings ORDER BY id DESC LIMIT 3'
+  ).all();
+  if (lastEmb.length > 0) {
+    console.log('  Last 3 embedding rows:');
+    for (const r of lastEmb) {
+      console.log(`    #${r.id} | session=${r.session_id.slice(0, 12)}... | msg=${r.message_index} | ${r.role} | ${r.embedding_status} | ${r.created_at}`);
+    }
+  }
+} catch (err) {
+  console.log(`  Error querying session_message_embeddings: ${err instanceof Error ? err.message : String(err)}`);
+}
+
+// session_content_fts (FTS5 — built into SQLite, no extension required)
+try {
+  const ftsCount = db.query<{ cnt: number }, []>(
+    'SELECT COUNT(*) as cnt FROM session_content_fts'
+  ).get();
+  console.log(`  session_content_fts (FTS5): ${ftsCount?.cnt ?? 0} rows`);
+} catch (err) {
+  console.log(`  Error querying session_content_fts: ${err instanceof Error ? err.message : String(err)}`);
+}
+
+// vec_session_messages (vec0 — requires sqlite-vec; rows lag until embeddings complete)
+try {
+  const { vecLoaded } = loadExtensions(db);
+  if (vecLoaded) {
+    const vecCount = db.query<{ cnt: number }, []>(
+      'SELECT COUNT(*) as cnt FROM vec_session_messages'
+    ).get();
+    console.log(`  vec_session_messages (vec0): ${vecCount?.cnt ?? 0} rows`);
+  } else {
+    console.log('  vec_session_messages (vec0): sqlite-vec not loaded — skipped (session_message_embeddings + FTS5 are the authoritative indexing signals; vec rows lag until embeddings finish)');
+  }
+} catch (err) {
+  console.log(`  vec_session_messages (vec0): unavailable (${err instanceof Error ? err.message : String(err)})`);
+}
+
+// ─── 7. Delegation Events (joint concern-② row shape) ───────
+
+console.log('\n─── 7. Delegation Events ─────────────────────────────────');
+try {
+  const delCount = db.query<{ cnt: number }, []>(
+    'SELECT COUNT(*) as cnt FROM delegation_events'
+  ).get();
+  console.log(`  Total delegation_events rows: ${delCount?.cnt ?? 0}`);
+
+  const lastDel = db.query<{
+    id: number; delegation_id: string; session_id: string; caller_agent_id: string;
+    callee_agent_id: string | null; task_type: string | null; output_mode: string;
+    used_persistent_session: number; outcome_status: string; created_at: string;
+  }, []>(
+    `SELECT id, delegation_id, session_id, caller_agent_id, callee_agent_id, task_type,
+            output_mode, used_persistent_session, outcome_status, created_at
+     FROM delegation_events ORDER BY id DESC LIMIT 3`
+  ).all();
+  if (lastDel.length > 0) {
+    console.log('  Last 3 delegation_events (row shape):');
+    for (const r of lastDel) {
+      console.log(`    #${r.id} | delegation_id=${r.delegation_id}`);
+      console.log(`         session=${r.session_id.slice(0, 16)}... | caller=${r.caller_agent_id} | callee=${r.callee_agent_id ?? 'null'}`);
+      console.log(`         task_type=${r.task_type ?? 'null'} | output_mode=${r.output_mode} | persistent=${r.used_persistent_session} | outcome=${r.outcome_status} | ${r.created_at}`);
+    }
+  } else {
+    console.log('  (no delegation_events rows — drive one Task delegation to populate)');
+  }
+} catch (err) {
+  console.log(`  Error querying delegation_events: ${err instanceof Error ? err.message : String(err)}`);
 }
 
 // ─── Summary ────────────────────────────────────────────────
