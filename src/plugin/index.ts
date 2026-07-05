@@ -56,7 +56,7 @@ import type { SamsConfig } from './config.js';
 import { createOpenCodeTools } from './tools.js';
 import { applyWriteToolRestrictions } from './config-hook.js';
 import { installTemplates, logInstallResults } from './installer.js';
-import { indexSessionPart, processSessionBatch, resolveOpenCodeProjectId, getLatestUserAgent } from '../session/index.js';
+import { indexSessionPart, processSessionBatch, resolveOpenCodeProjectId, resolveOpenCodeDbPath, getLatestUserAgent } from '../session/index.js';
 import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/indexer.js';
 import { backfillStateEntryEmbeddings } from '../lifecycle/state-entry-backfill.js';
 import { createLivenessState, probeSessionPipeline } from './liveness.js';
@@ -409,17 +409,17 @@ export function initializePlugin(options?: {
   // ⚠ Session tools degrade to "session database not found" if unavailable
   let sessionDbPath: string | null = null;
   let sessionDb: Database | null = null;
-  const xdgDataHome = process.env.XDG_DATA_HOME
-    || (process.platform === 'win32'
-      ? (process.env.LOCALAPPDATA ?? join(process.env.HOME ?? '', 'AppData', 'Local'))
-      : join(process.env.HOME ?? '', '.local', 'share'));
-  const candidatePath = join(xdgDataHome, 'opencode', 'opencode.db');
-  if (existsSync(candidatePath)) {
+  // Align-B: honor OPENCODE_DB (via resolveOpenCodeDbPath) so SAMS reads the SAME
+  // session DB the host writes — critical for the isolated v1.17.11 staging build
+  // (OPENCODE_DB → opencode-migration.db) and correct at cutover (canonical opencode.db).
+  const candidatePath = resolveOpenCodeDbPath();
+  if (candidatePath && existsSync(candidatePath)) {
     try {
       sessionDb = new Database(candidatePath, { readonly: true });
       sessionDb.exec('PRAGMA query_only = ON');
       sessionDb.exec('PRAGMA busy_timeout = 2000');
       sessionDbPath = candidatePath;
+      samsDebug.info('plugin', 'OpenCode session DB opened', { sessionDbPath, opencodeDbOverride: process.env.OPENCODE_DB ? true : false });
     } catch (err) {
       samsDebug.warn('plugin', 'Session DB open failed', { error: err instanceof Error ? err.message : String(err) });
       sessionDb = null;

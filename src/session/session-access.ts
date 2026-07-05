@@ -36,8 +36,34 @@ let cachedSessionDb: Database | null = null;
 let sessionDbAttempted = false;
 
 /**
+ * Resolve the filesystem path to OpenCode's session DB.
+ *
+ * Honors the OPENCODE_DB environment override (absolute path) when set — the same
+ * override OpenCode itself uses to relocate/rename its session DB. This keeps SAMS
+ * reading the SAME DB the host writes, which matters for isolated builds (e.g. the
+ * v1.17.11 staging build that points OPENCODE_DB at opencode-migration.db). When the
+ * override is unset (default installs, and at cutover once the override is dropped),
+ * falls back to {XDG_DATA_HOME}/opencode/opencode.db.
+ *
+ * Returns null when neither an override nor a usable data home is available.
+ */
+export function resolveOpenCodeDbPath(): string | null {
+  const override = process.env.OPENCODE_DB;
+  if (override && override.trim().length > 0) return override;
+
+  const dataHome = process.env.XDG_DATA_HOME
+    ?? (process.platform === 'win32'
+      ? (process.env.LOCALAPPDATA ?? '')
+      : `${process.env.HOME}/.local/share`);
+
+  if (!dataHome) return null;
+
+  return join(dataHome, 'opencode', 'opencode.db');
+}
+
+/**
  * Discover and open read-only connection to OpenCode session DB.
- * Path: {XDG_DATA_HOME}/opencode/opencode.db
+ * Path: OPENCODE_DB override, else {XDG_DATA_HOME}/opencode/opencode.db
  * Opens lazily on first call, cached thereafter.
  * Returns null if DB not found or cannot be opened.
  *
@@ -50,14 +76,8 @@ export function openSessionDb(): Database | null {
 
   sessionDbAttempted = true;
 
-  const dataHome = process.env.XDG_DATA_HOME
-    ?? (process.platform === 'win32'
-      ? (process.env.LOCALAPPDATA ?? '')
-      : `${process.env.HOME}/.local/share`);
-
-  if (!dataHome) return null;
-
-  const dbPath = `${dataHome}/opencode/opencode.db`;
+  const dbPath = resolveOpenCodeDbPath();
+  if (!dbPath) return null;
 
   try {
     const db = new Database(dbPath, { readonly: true });
