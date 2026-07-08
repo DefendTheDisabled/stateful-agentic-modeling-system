@@ -80,6 +80,16 @@ function ftsContents(db: Database, sessionId: string, messageIndex: number): str
   ).all(sessionId, messageIndex).map(r => r.content);
 }
 
+function countVecRows(db: Database, rowids: number[]): number {
+  let total = 0;
+  for (const rowid of rowids) {
+    total += db.query<{ cnt: number }, [number]>(
+      'SELECT COUNT(*) AS cnt FROM vec_session_messages WHERE rowid = ?'
+    ).get(rowid)?.cnt ?? 0;
+  }
+  return total;
+}
+
 // ─── chunkMessage ──────────────────────────────────────────────
 
 describe('chunkMessage', () => {
@@ -563,6 +573,39 @@ describe('CP-059: realtime user indexing and reconciliation', () => {
     cleanupDb(samsDb);
   });
 
+  test('indexSessionPart event predicate skips non-text and empty text payloads', async () => {
+    const nonText = await indexSessionPart({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      part: {
+        id: 'part_001',
+        sessionID: SESSION_IDS.S1,
+        messageID: 'msg_001',
+        type: 'tool',
+        text: 'This text should not be indexed from a non-text event.',
+      },
+    });
+    const emptyText = await indexSessionPart({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      part: {
+        id: 'part_001',
+        sessionID: SESSION_IDS.S1,
+        messageID: 'msg_001',
+        type: 'text',
+        text: '   ',
+      },
+    });
+
+    expect(nonText).toBe(0);
+    expect(emptyText).toBe(0);
+    expect(countEmbeddings(samsDb, SESSION_IDS.S1)).toBe(0);
+  });
+
   test('indexSessionPart indexes user text without time.end', async () => {
     const indexed = await indexSessionPart({
       sessionDb,
@@ -764,6 +807,106 @@ describe('CP-059: realtime user indexing and reconciliation', () => {
     expect(repaired.scanned).toBeGreaterThan(1);
     expect(repaired.indexed).toBe(1);
     expect(countEmbeddings(samsDb, SESSION_IDS.S1)).toBeGreaterThan(1);
+  });
+
+  test('non-targeted reconciliation cursor resumes across runs and resets after exhausting candidates', async () => {
+    samsDb.prepare(
+      "INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('session_embedding_cursor', '777', datetime('now'))"
+    ).run();
+
+    const sessionId = 'ses_cp059_cursor_progress';
+    const baseTime = JAN_17_09AM + 120 * MIN;
+    insertSession(sessionDb, sessionId, PROJECT_IDS.OTHER, 'CP059 cursor progress', baseTime);
+
+    const oldCount = 4;
+    for (let i = 0; i < oldCount; i++) {
+      insertMessage(sessionDb, `msg_cp059_cursor_old_${i}`, sessionId, 'user', baseTime + i * MIN);
+      insertPart(sessionDb, `part_cp059_cursor_old_${i}`, `msg_cp059_cursor_old_${i}`, sessionId, baseTime + i * MIN, {
+        type: 'text',
+        text: `CP059 cursor old indexed ${i}`,
+      });
+      await indexSessionPart({
+        sessionDb,
+        samsDb,
+        embeddingProvider: null,
+        vecAvailable: false,
+        part: {
+          id: `part_cp059_cursor_old_${i}`,
+          sessionID: sessionId,
+          messageID: `msg_cp059_cursor_old_${i}`,
+          type: 'text',
+          text: 'trigger',
+        },
+      });
+    }
+
+    insertMessage(sessionDb, 'msg_cp059_cursor_later_missing', sessionId, 'user', baseTime + oldCount * MIN);
+    insertPart(sessionDb, 'part_cp059_cursor_later_missing', 'msg_cp059_cursor_later_missing', sessionId, baseTime + oldCount * MIN, {
+      type: 'text',
+      text: 'CP059 cursor later missing should repair on resumed scan',
+    });
+
+    const first = await reconcileMissingSessionMessages({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      projectId: PROJECT_IDS.OTHER,
+      batchSize: 1,
+      scanLimit: 3,
+    });
+
+    expect(first.scanned).toBe(3);
+    expect(first.indexed).toBe(0);
+    expect(ftsContents(samsDb, sessionId, oldCount).length).toBe(0);
+    const cursorAfterFirst = samsDb.query<{ value: string }, [string]>(
+      'SELECT value FROM project_meta WHERE key = ?'
+    ).get('session_reconciliation_cursor');
+    expect(cursorAfterFirst).toBeTruthy();
+    expect(cursorAfterFirst!.value).toContain('msg_cp059_cursor_old_2');
+
+    const second = await reconcileMissingSessionMessages({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      projectId: PROJECT_IDS.OTHER,
+      batchSize: 1,
+      scanLimit: 3,
+    });
+
+    expect(second.scanned).toBe(2);
+    expect(second.indexed).toBe(1);
+    expect(ftsContents(samsDb, sessionId, oldCount).join('\n')).toContain('resumed scan');
+    expect(samsDb.query<{ value: string }, [string]>(
+      'SELECT value FROM project_meta WHERE key = ?'
+    ).get('session_reconciliation_cursor')).toBeNull();
+    expect(samsDb.query<{ value: string }, [string]>(
+      'SELECT value FROM project_meta WHERE key = ?'
+    ).get('session_embedding_cursor')!.value).toBe('777');
+  });
+
+  test('targeted reconciliation ignores and preserves the global reconciliation cursor', async () => {
+    const sentinelCursor = JSON.stringify({ time_created: JAN_17_09AM, message_id: 'msg_cursor_sentinel' });
+    samsDb.prepare(
+      "INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('session_reconciliation_cursor', ?, datetime('now'))"
+    ).run(sentinelCursor);
+
+    const repaired = await reconcileMissingSessionMessages({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      projectId: PROJECT_IDS.MAIN,
+      sessionId: SESSION_IDS.S1,
+      batchSize: 1,
+      scanLimit: 2,
+    });
+
+    expect(repaired.indexed).toBe(1);
+    expect(samsDb.query<{ value: string }, [string]>(
+      'SELECT value FROM project_meta WHERE key = ?'
+    ).get('session_reconciliation_cursor')!.value).toBe(sentinelCursor);
   });
 
   test('reconciliation repairs CP-040 textless-fetched-message cursor skip', async () => {
@@ -1098,6 +1241,12 @@ describe('cleanupOrphanedEmbeddings', () => {
       vecAvailable: true,
     });
 
+    const s2Rowids = samsDb.query<{ id: number }, [string]>(
+      'SELECT id FROM session_message_embeddings WHERE session_id = ?'
+    ).all(SESSION_IDS.S2).map(r => r.id);
+    expect(s2Rowids.length).toBeGreaterThan(0);
+    expect(countVecRows(samsDb, s2Rowids)).toBe(s2Rowids.length);
+
     // Delete S2 from OpenCode
     sessionDb.exec('PRAGMA foreign_keys = OFF');
     sessionDb.exec(`DELETE FROM part WHERE session_id = '${SESSION_IDS.S2}'`);
@@ -1108,6 +1257,7 @@ describe('cleanupOrphanedEmbeddings', () => {
     const result = cleanupOrphanedEmbeddings(sessionDb, samsDb, true);
     expect(result.deletedRows).toBeGreaterThan(0);
     expect(result.deletedSessions).toContain(SESSION_IDS.S2);
+    expect(countVecRows(samsDb, s2Rowids)).toBe(0);
   });
 
   test('handles multiple orphaned sessions at once', async () => {

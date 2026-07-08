@@ -3,7 +3,8 @@
  *
  * Reads messages from OpenCode's session DB, chunks text content,
  * populates BOTH session_content_fts (FTS5) AND vec_session_messages (vec0) in sams.db.
- * Tracks progress via `session_embedding_cursor` in project_meta.
+ * Tracks batch progress via `session_embedding_cursor` in project_meta and
+ * bounded reconciliation scan progress via `session_reconciliation_cursor`.
  * Handles orphan cleanup (sessions deleted from OpenCode).
  *
  * ⚠ FTS5 population works without embedding model — always index keywords
@@ -89,6 +90,13 @@ interface ReconcileCandidateRow {
   time_created: number;
   message_index: number;
 }
+
+interface SessionReconciliationCursor {
+  time_created: number;
+  message_id: string;
+}
+
+const SESSION_RECONCILIATION_CURSOR_KEY = 'session_reconciliation_cursor';
 
 // ─── Content Hashing ───────────────────────────────────────────
 
@@ -350,6 +358,46 @@ function buildDesiredChunks(fullText: string): DesiredChunk[] {
     contentHash: computeChunkHash(text),
     contentPreview: generateContentPreview(text),
   }));
+}
+
+function readSessionReconciliationCursor(samsDb: Database): SessionReconciliationCursor | null {
+  const row = samsDb.query<{ value: string }, [string]>(
+    `SELECT value FROM project_meta WHERE key = ?`
+  ).get(SESSION_RECONCILIATION_CURSOR_KEY);
+  if (!row) return null;
+
+  try {
+    const parsed = JSON.parse(row.value) as Partial<SessionReconciliationCursor>;
+    if (
+      typeof parsed.time_created === 'number'
+      && Number.isFinite(parsed.time_created)
+      && typeof parsed.message_id === 'string'
+      && parsed.message_id.length > 0
+    ) {
+      return { time_created: parsed.time_created, message_id: parsed.message_id };
+    }
+  } catch {
+    // Invalid cursor values are treated as absent. A successful reconciliation
+    // pass will overwrite or clear the key.
+  }
+
+  return null;
+}
+
+function writeSessionReconciliationCursor(samsDb: Database, cursor: SessionReconciliationCursor): void {
+  samsDb.query<void, [string, string]>(`
+    INSERT INTO project_meta (key, value, modified_at)
+    VALUES (?, ?, datetime('now'))
+    ON CONFLICT(key) DO UPDATE SET
+      value = excluded.value,
+      modified_at = excluded.modified_at
+  `).run(SESSION_RECONCILIATION_CURSOR_KEY, JSON.stringify(cursor));
+}
+
+function clearSessionReconciliationCursor(samsDb: Database): void {
+  samsDb.query<void, [string]>(
+    `DELETE FROM project_meta WHERE key = ?`
+  ).run(SESSION_RECONCILIATION_CURSOR_KEY);
 }
 
 function analyzeIndexState(
@@ -1061,40 +1109,12 @@ export async function reconcileMissingSessionMessages(options: {
     const scopedWhere = options.sessionId
       ? 'm.session_id = ?'
       : 'm.session_id IN (SELECT id FROM session WHERE project_id = ?)';
-    const candidateSql = `
-      WITH ordered AS (
-        SELECT
-          m.id AS message_id,
-          m.session_id,
-          json_extract(m.data, '$.role') AS role,
-          m.time_created,
-          ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY m.time_created ASC, m.id ASC) - 1 AS message_index
-        FROM message m
-        WHERE json_extract(m.data, '$.role') IN ('user', 'assistant')
-          AND ${scopedWhere}
-      ), candidates AS (
-        SELECT o.*
-        FROM ordered o
-        WHERE EXISTS (
-          SELECT 1
-          FROM part p
-          WHERE p.message_id = o.message_id
-            AND p.session_id = o.session_id
-            AND json_extract(p.data, '$.type') = 'text'
-            AND COALESCE(json_extract(p.data, '$.text'), '') <> ''
-            AND (
-              o.role = 'user'
-              OR json_extract(p.data, '$.time.end') IS NOT NULL
-            )
-        )
-      )
-      SELECT message_id, session_id, role, time_created, message_index
-      FROM candidates
-      ORDER BY time_created ASC, message_id ASC
-      LIMIT ? OFFSET ?
-    `;
-
-    let offset = 0;
+    const useGlobalCursor = !options.sessionId;
+    let scanCursor = useGlobalCursor
+      ? readSessionReconciliationCursor(options.samsDb)
+      : null;
+    let lastScannedCursor: SessionReconciliationCursor | null = null;
+    let exhaustedCandidateCycle = false;
     const indexCache: MessageIndexCache = { sessionMessageIndices: new Map() };
 
     while (result.indexed < repairBudget && result.scanned < scanCap) {
@@ -1102,15 +1122,70 @@ export async function reconcileMissingSessionMessages(options: {
       const limit = Math.min(windowSize, remainingScan);
       if (limit <= 0) break;
 
-      const scopeParam = options.sessionId ?? projectId;
-      const candidates = options.sessionDb.query<ReconcileCandidateRow, (string | number)[]>(candidateSql)
-        .all(scopeParam, limit, offset);
-      if (candidates.length === 0) break;
+      const cursorWhere = scanCursor
+        ? `WHERE (time_created > ? OR (time_created = ? AND message_id > ?))`
+        : '';
+      const candidateSql = `
+        WITH ordered AS (
+          SELECT
+            m.id AS message_id,
+            m.session_id,
+            json_extract(m.data, '$.role') AS role,
+            m.time_created,
+            ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY m.time_created ASC, m.id ASC) - 1 AS message_index
+          FROM message m
+          WHERE json_extract(m.data, '$.role') IN ('user', 'assistant')
+            AND ${scopedWhere}
+        ), candidates AS (
+          SELECT o.*
+          FROM ordered o
+          WHERE EXISTS (
+            SELECT 1
+            FROM part p
+            WHERE p.message_id = o.message_id
+              AND p.session_id = o.session_id
+              AND json_extract(p.data, '$.type') = 'text'
+              AND COALESCE(json_extract(p.data, '$.text'), '') <> ''
+              AND (
+                o.role = 'user'
+                OR json_extract(p.data, '$.time.end') IS NOT NULL
+              )
+          )
+        )
+        SELECT message_id, session_id, role, time_created, message_index
+        FROM candidates
+        ${cursorWhere}
+        ORDER BY time_created ASC, message_id ASC
+        LIMIT ?
+      `;
 
-      result.scanned += candidates.length;
+      const scopeParam = options.sessionId ?? projectId;
+      const candidateParams: (string | number)[] = [scopeParam];
+      if (scanCursor) {
+        candidateParams.push(scanCursor.time_created, scanCursor.time_created, scanCursor.message_id);
+      }
+      candidateParams.push(limit);
+
+      const candidates = options.sessionDb.query<ReconcileCandidateRow, (string | number)[]>(candidateSql)
+        .all(...candidateParams);
+      if (candidates.length === 0) {
+        exhaustedCandidateCycle = true;
+        break;
+      }
+
+      let processedWindow = 0;
 
       for (const candidate of candidates) {
-        if (result.indexed >= repairBudget) break;
+        if (result.indexed >= repairBudget || result.scanned >= scanCap) break;
+        result.scanned++;
+        processedWindow++;
+
+        lastScannedCursor = {
+          time_created: candidate.time_created,
+          message_id: candidate.message_id,
+        };
+        scanCursor = lastScannedCursor;
+
         const role = toIndexableRole(candidate.role);
         if (!role) continue;
 
@@ -1158,8 +1233,24 @@ export async function reconcileMissingSessionMessages(options: {
         }
       }
 
-      offset += candidates.length;
-      if (candidates.length < limit) break;
+      const processedEntireWindow = processedWindow === candidates.length;
+      if (processedEntireWindow && candidates.length < limit) {
+        exhaustedCandidateCycle = true;
+        break;
+      }
+      if (!processedEntireWindow) break;
+    }
+
+    // Rolling progress for non-targeted reconciliation only. Targeted session repairs
+    // are ad hoc and must not move the global scan position. Exhaustion clears the
+    // cursor so the next maintenance/startup pass wraps to the beginning of the
+    // project-scoped candidate order.
+    if (useGlobalCursor) {
+      if (exhaustedCandidateCycle) {
+        clearSessionReconciliationCursor(options.samsDb);
+      } else if (lastScannedCursor) {
+        writeSessionReconciliationCursor(options.samsDb, lastScannedCursor);
+      }
     }
 
     if (options.embeddingProvider && vecAvailable && result.ftsIndexed > 0) {
