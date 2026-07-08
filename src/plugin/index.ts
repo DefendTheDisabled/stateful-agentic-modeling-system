@@ -56,7 +56,7 @@ import type { SamsConfig } from './config.js';
 import { createOpenCodeTools } from './tools.js';
 import { applyWriteToolRestrictions } from './config-hook.js';
 import { installTemplates, logInstallResults } from './installer.js';
-import { indexSessionPart, processSessionBatch, resolveOpenCodeProjectId, resolveOpenCodeDbPath, getLatestUserAgent } from '../session/index.js';
+import { indexSessionPart, processSessionBatch, reconcileMissingSessionMessages, resolveOpenCodeProjectId, resolveOpenCodeDbPath, getLatestUserAgent } from '../session/index.js';
 import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/indexer.js';
 import { backfillStateEntryEmbeddings } from '../lifecycle/state-entry-backfill.js';
 import { createLivenessState, probeSessionPipeline } from './liveness.js';
@@ -514,13 +514,29 @@ export function initializePlugin(options?: {
             if (batch.fetched > 0) await new Promise(r => setTimeout(r, 50));
           } while (batch.fetched > 0 && batchCount < MAX_BATCHES);
 
-          if (totalProcessed > 0) {
+          // CP-059: cursor-independent bounded repair for messages that may have
+          // been skipped behind session_embedding_cursor (e.g. user text without
+          // time.end or text parts that appeared after a cursor-advancing batch).
+          const repaired = await reconcileMissingSessionMessages({
+            sessionDb: backfillSessionDb,
+            samsDb: backfillDb,
+            embeddingProvider: backfillEmbedding,
+            batchSize: 128,
+            scanLimit: 2000,
+            vecAvailable: backfillVec,
+            projectId: opencodeProjectId,
+          });
+
+          if (totalProcessed > 0 || repaired.indexed > 0) {
             samsDebug.info('plugin', 'Startup session backfill complete', {
               processed: totalProcessed,
               ftsIndexed: totalFts,
-              embedded: totalEmbedded,
+              embedded: totalEmbedded + repaired.embedded,
               batches: batchCount,
               hitCap: batchCount >= MAX_BATCHES,
+              repaired: repaired.indexed,
+              repairScanned: repaired.scanned,
+              repairFtsIndexed: repaired.ftsIndexed,
             });
           }
         } catch (err) {
@@ -1063,14 +1079,15 @@ function registerHooks(
         }
 
         // ─── Real-time session indexing (message.part.updated) ────
-        // Index completed text parts into FTS5 + vec0 as they're written to OpenCode's DB.
-        // The event payload carries the exact data written to the DB (immutable source of truth).
+        // Index non-empty text parts into FTS5 + vec0 as they're written to OpenCode's DB.
+        // Role-specific completion logic lives in indexSessionPart(): user text may lack
+        // time.end, while assistant text must be complete before indexing.
         // ICM never modifies the DB — only the in-memory array in messages.transform.
         // Fire-and-forget: don't block the event hook on indexing.
         if (event?.type === 'message.part.updated'
           && state.db && state.sessionDb && state.resolvedConfig.hook_enabled) {
           const part = event?.properties?.part;
-          if (part?.type === 'text' && part?.time?.end != null && part?.text) {
+          if (part?.type === 'text' && part?.text) {
             // S3: pipeline flip — stop feeding stale V1 parts into the index (log once).
             if (state.sessionPipeline.status === 'v2-suspected') {
               if (!state.sessionPipeline.indexingSkipLogged) {
@@ -1284,14 +1301,15 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
       }
 
       // ─── Real-time session indexing (message.part.updated) ────
-      // Index completed text parts into FTS5 + vec0 as they're written to OpenCode's DB.
-      // The event payload carries the exact data written to the DB (immutable source of truth).
+      // Index non-empty text parts into FTS5 + vec0 as they're written to OpenCode's DB.
+      // Role-specific completion logic lives in indexSessionPart(): user text may lack
+      // time.end, while assistant text must be complete before indexing.
       // ICM never modifies the DB — only the in-memory array in messages.transform.
       // Fire-and-forget: don't block the event hook on indexing.
       if (event?.type === 'message.part.updated'
         && state.db && state.sessionDb) {
         const part = event?.properties?.part;
-        if (part?.type === 'text' && part?.time?.end != null && part?.text) {
+        if (part?.type === 'text' && part?.text) {
           // S3: pipeline flip — stop feeding stale V1 parts into the index (log once).
           if (state.sessionPipeline.status === 'v2-suspected') {
             if (!state.sessionPipeline.indexingSkipLogged) {

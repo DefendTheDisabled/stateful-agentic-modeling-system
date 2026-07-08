@@ -10,8 +10,11 @@ import {
   chunkMessage,
   generateContentPreview,
   processSessionBatch,
+  indexSessionPart,
+  reconcileMissingSessionMessages,
   cleanupOrphanedEmbeddings,
 } from '../../src/session/session-embeddings.js';
+import { sessionSearch } from '../../src/session/session-access.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import {
@@ -30,6 +33,52 @@ import {
   JAN_17_09AM,
   MIN,
 } from './session-test-helpers.js';
+
+function setPartData(db: Database, partId: string, data: Record<string, unknown>): void {
+  db.prepare('UPDATE part SET data = ? WHERE id = ?').run(JSON.stringify(data), partId);
+}
+
+function insertSession(db: Database, id: string, projectId: string, title: string, time: number): void {
+  db.prepare(
+    'INSERT INTO session (id, project_id, parent_id, title, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run(id, projectId, null, title, time, time);
+}
+
+function insertMessage(db: Database, id: string, sessionId: string, role: string, time: number): void {
+  db.prepare(
+    'INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)'
+  ).run(id, sessionId, time, time, JSON.stringify({ role }));
+}
+
+function insertPart(
+  db: Database,
+  id: string,
+  messageId: string,
+  sessionId: string,
+  time: number,
+  data: Record<string, unknown>,
+): void {
+  db.prepare(
+    'INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run(id, messageId, sessionId, time, time, JSON.stringify(data));
+}
+
+function countEmbeddings(db: Database, sessionId?: string): number {
+  if (sessionId) {
+    return db.query<{ cnt: number }, [string]>(
+      'SELECT COUNT(*) AS cnt FROM session_message_embeddings WHERE session_id = ?'
+    ).get(sessionId)!.cnt;
+  }
+  return db.query<{ cnt: number }, []>(
+    'SELECT COUNT(*) AS cnt FROM session_message_embeddings'
+  ).get()!.cnt;
+}
+
+function ftsContents(db: Database, sessionId: string, messageIndex: number): string[] {
+  return db.query<{ content: string }, [string, number]>(
+    'SELECT content FROM session_content_fts WHERE session_id = ? AND message_id = ? ORDER BY chunk_index ASC'
+  ).all(sessionId, messageIndex).map(r => r.content);
+}
 
 // ─── chunkMessage ──────────────────────────────────────────────
 
@@ -488,6 +537,409 @@ describe('processSessionBatch', () => {
       'SELECT COUNT(DISTINCT session_id || ":" || message_index) AS cnt FROM session_message_embeddings'
     ).get();
     expect(embCount!.cnt).toBe(13);
+  });
+});
+
+// ─── CP-059: Role-aware real-time indexing + reconciliation ─────
+
+describe('CP-059: realtime user indexing and reconciliation', () => {
+  let sessionDb: Database;
+  let samsDb: Database;
+  let vecAvailable: boolean;
+
+  beforeEach(() => {
+    sessionDb = createOpenCodeTestDb();
+    seedOpenCodeData(sessionDb);
+
+    const sams = createTestDb();
+    samsDb = sams.db;
+    vecAvailable = sams.vecAvailable;
+    seedProjectMeta(samsDb);
+    ensureSessionFTS(samsDb);
+  });
+
+  afterEach(() => {
+    sessionDb.close();
+    cleanupDb(samsDb);
+  });
+
+  test('indexSessionPart indexes user text without time.end', async () => {
+    const indexed = await indexSessionPart({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      part: {
+        id: 'part_001',
+        sessionID: SESSION_IDS.S1,
+        messageID: 'msg_001',
+        type: 'text',
+        text: 'How do I implement authentication with JWT tokens?',
+      },
+    });
+
+    expect(indexed).toBeGreaterThan(0);
+    const row = samsDb.query<{ role: string; content_preview: string }, [string, number]>(
+      'SELECT role, content_preview FROM session_message_embeddings WHERE session_id = ? AND message_index = ?'
+    ).get(SESSION_IDS.S1, 0);
+    expect(row?.role).toBe('user');
+    expect(row?.content_preview).toContain('JWT tokens');
+    expect(ftsContents(samsDb, SESSION_IDS.S1, 0).join('\n')).toContain('JWT tokens');
+  });
+
+  test('indexSessionPart skips assistant text without time.end and indexes completed assistant text', async () => {
+    const skipped = await indexSessionPart({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      part: {
+        id: 'part_002',
+        sessionID: SESSION_IDS.S1,
+        messageID: 'msg_002',
+        type: 'text',
+        text: 'Here is how to implement JWT authentication.',
+      },
+    });
+    expect(skipped).toBe(0);
+    expect(countEmbeddings(samsDb, SESSION_IDS.S1)).toBe(0);
+
+    setPartData(sessionDb, 'part_002', {
+      type: 'text',
+      text: 'Here is how to implement JWT authentication. First, install the jsonwebtoken package.',
+      time: { end: JAN_15_10AM + 5 * MIN + 1 },
+    });
+    const indexed = await indexSessionPart({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      part: {
+        id: 'part_002',
+        sessionID: SESSION_IDS.S1,
+        messageID: 'msg_002',
+        type: 'text',
+        text: 'event payload text is only a trigger',
+        time: { end: JAN_15_10AM + 5 * MIN + 1 },
+      },
+    });
+
+    expect(indexed).toBeGreaterThan(0);
+    expect(ftsContents(samsDb, SESSION_IDS.S1, 1).join('\n')).toContain('jsonwebtoken package');
+  });
+
+  test('role-aware all-parts query includes user parts without time.end but excludes incomplete assistant parts', async () => {
+    insertMessage(sessionDb, 'msg_cp059_user_multi', SESSION_IDS.S1, 'user', JAN_15_10AM + 20 * MIN);
+    insertPart(sessionDb, 'part_cp059_user_multi_a', 'msg_cp059_user_multi', SESSION_IDS.S1, JAN_15_10AM + 20 * MIN, {
+      type: 'text',
+      text: 'CP059 user multi part alpha',
+    });
+    insertPart(sessionDb, 'part_cp059_user_multi_b', 'msg_cp059_user_multi', SESSION_IDS.S1, JAN_15_10AM + 20 * MIN + 1, {
+      type: 'text',
+      text: 'CP059 user multi part beta',
+    });
+
+    await indexSessionPart({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      part: { id: 'part_cp059_user_multi_a', sessionID: SESSION_IDS.S1, messageID: 'msg_cp059_user_multi', type: 'text', text: 'trigger' },
+    });
+    const userIndex = 4; // msg_001, msg_002, msg_003, msg_004, then new user message
+    const userText = ftsContents(samsDb, SESSION_IDS.S1, userIndex).join('\n');
+    expect(userText).toContain('alpha');
+    expect(userText).toContain('beta');
+
+    insertMessage(sessionDb, 'msg_cp059_assistant_multi', SESSION_IDS.S1, 'assistant', JAN_15_10AM + 25 * MIN);
+    insertPart(sessionDb, 'part_cp059_assistant_done', 'msg_cp059_assistant_multi', SESSION_IDS.S1, JAN_15_10AM + 25 * MIN, {
+      type: 'text',
+      text: 'CP059 assistant completed text',
+      time: { end: JAN_15_10AM + 25 * MIN + 1 },
+    });
+    insertPart(sessionDb, 'part_cp059_assistant_incomplete', 'msg_cp059_assistant_multi', SESSION_IDS.S1, JAN_15_10AM + 25 * MIN + 2, {
+      type: 'text',
+      text: 'CP059 assistant incomplete text should not index',
+    });
+
+    await indexSessionPart({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      part: {
+        id: 'part_cp059_assistant_done',
+        sessionID: SESSION_IDS.S1,
+        messageID: 'msg_cp059_assistant_multi',
+        type: 'text',
+        text: 'trigger',
+        time: { end: JAN_15_10AM + 25 * MIN + 1 },
+      },
+    });
+    const assistantIndex = 5;
+    const assistantText = ftsContents(samsDb, SESSION_IDS.S1, assistantIndex).join('\n');
+    expect(assistantText).toContain('completed text');
+    expect(assistantText).not.toContain('incomplete text should not index');
+  });
+
+  test('real-time indexing reads DB source-of-truth and does not advance session_embedding_cursor', async () => {
+    samsDb.prepare(
+      "INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('session_embedding_cursor', '12345', datetime('now'))"
+    ).run();
+
+    insertMessage(sessionDb, 'msg_cp059_source_truth', SESSION_IDS.S2, 'user', JAN_16_14PM + 20 * MIN);
+    insertPart(sessionDb, 'part_cp059_source_truth_a', 'msg_cp059_source_truth', SESSION_IDS.S2, JAN_16_14PM + 20 * MIN, {
+      type: 'text',
+      text: 'DB source of truth alpha',
+    });
+    insertPart(sessionDb, 'part_cp059_source_truth_b', 'msg_cp059_source_truth', SESSION_IDS.S2, JAN_16_14PM + 20 * MIN + 1, {
+      type: 'text',
+      text: 'DB source of truth beta',
+    });
+
+    await indexSessionPart({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      part: {
+        id: 'part_cp059_source_truth_a',
+        sessionID: SESSION_IDS.S2,
+        messageID: 'msg_cp059_source_truth',
+        type: 'text',
+        text: 'EVENT PAYLOAD SHOULD NOT BE INDEXED',
+      },
+    });
+
+    const cursor = samsDb.query<{ value: string }, [string]>(
+      'SELECT value FROM project_meta WHERE key = ?'
+    ).get('session_embedding_cursor')!.value;
+    expect(cursor).toBe('12345');
+
+    const messageIndex = 3; // S2 originally has 3 user/assistant messages
+    const indexedText = ftsContents(samsDb, SESSION_IDS.S2, messageIndex).join('\n');
+    expect(indexedText).toContain('DB source of truth alpha');
+    expect(indexedText).toContain('DB source of truth beta');
+    expect(indexedText).not.toContain('EVENT PAYLOAD SHOULD NOT BE INDEXED');
+  });
+
+  test('reconciliation repairs user message skipped behind cursor', async () => {
+    samsDb.prepare(
+      "INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('session_embedding_cursor', ?, datetime('now'))"
+    ).run(String(JAN_15_10AM + 30 * MIN));
+
+    const repaired = await reconcileMissingSessionMessages({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      projectId: PROJECT_IDS.MAIN,
+      batchSize: 1,
+    });
+
+    expect(repaired.scanned).toBeGreaterThan(0);
+    expect(repaired.indexed).toBe(1);
+    expect(ftsContents(samsDb, SESSION_IDS.S1, 0).join('\n')).toContain('JWT tokens');
+  });
+
+  test('reconciliation treats batchSize as repair budget and scans past already-indexed candidates', async () => {
+    await indexSessionPart({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      part: { id: 'part_001', sessionID: SESSION_IDS.S1, messageID: 'msg_001', type: 'text', text: 'trigger' },
+    });
+
+    const repaired = await reconcileMissingSessionMessages({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      projectId: PROJECT_IDS.MAIN,
+      batchSize: 1,
+      scanLimit: 20,
+    });
+
+    expect(repaired.scanned).toBeGreaterThan(1);
+    expect(repaired.indexed).toBe(1);
+    expect(countEmbeddings(samsDb, SESSION_IDS.S1)).toBeGreaterThan(1);
+  });
+
+  test('reconciliation repairs CP-040 textless-fetched-message cursor skip', async () => {
+    await processSessionBatch({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      batchSize: 4,
+      projectId: PROJECT_IDS.MAIN,
+    });
+
+    expect(ftsContents(samsDb, SESSION_IDS.S1, 3).length).toBe(0);
+    insertPart(sessionDb, 'part_004_late_text', 'msg_004', SESSION_IDS.S1, JAN_15_10AM + 15 * MIN + 1, {
+      type: 'text',
+      text: 'Late text after cursor skip for CP059 repair',
+      time: { end: JAN_15_10AM + 15 * MIN + 2 },
+    });
+
+    const repaired = await reconcileMissingSessionMessages({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      projectId: PROJECT_IDS.MAIN,
+      batchSize: 10,
+    });
+
+    expect(repaired.indexed).toBeGreaterThan(0);
+    expect(ftsContents(samsDb, SESSION_IDS.S1, 3).join('\n')).toContain('Late text after cursor skip');
+  });
+
+  test('reconciliation fails closed on missing/empty projectId and verifies targeted session ownership', async () => {
+    const omitted = await reconcileMissingSessionMessages({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false });
+    const explicitNull = await reconcileMissingSessionMessages({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: null });
+    const empty = await reconcileMissingSessionMessages({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: '   ' });
+    expect(omitted.indexed).toBe(0);
+    expect(explicitNull.indexed).toBe(0);
+    expect(empty.indexed).toBe(0);
+
+    insertSession(sessionDb, 'ses_cp059_other', PROJECT_IDS.OTHER, 'Other CP059', JAN_17_09AM + 60 * MIN);
+    insertMessage(sessionDb, 'msg_cp059_other', 'ses_cp059_other', 'user', JAN_17_09AM + 60 * MIN);
+    insertPart(sessionDb, 'part_cp059_other', 'msg_cp059_other', 'ses_cp059_other', JAN_17_09AM + 60 * MIN, {
+      type: 'text',
+      text: 'Other project CP059 should not index',
+    });
+    const wrongProjectTarget = await reconcileMissingSessionMessages({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      projectId: PROJECT_IDS.MAIN,
+      sessionId: 'ses_cp059_other',
+    });
+    expect(wrongProjectTarget.indexed).toBe(0);
+    expect(countEmbeddings(samsDb, 'ses_cp059_other')).toBe(0);
+  });
+
+  test('same-timestamp messages resolve deterministic message_index via id tie-breaker', async () => {
+    const sessionId = 'ses_cp059_same_time';
+    const sameTime = JAN_17_09AM + 90 * MIN;
+    insertSession(sessionDb, sessionId, PROJECT_IDS.MAIN, 'Same time ordering', sameTime);
+    insertMessage(sessionDb, 'msg_cp059_b', sessionId, 'user', sameTime);
+    insertMessage(sessionDb, 'msg_cp059_a', sessionId, 'user', sameTime);
+    insertPart(sessionDb, 'part_cp059_b', 'msg_cp059_b', sessionId, sameTime, { type: 'text', text: 'same timestamp B' });
+    insertPart(sessionDb, 'part_cp059_a', 'msg_cp059_a', sessionId, sameTime, { type: 'text', text: 'same timestamp A' });
+
+    await indexSessionPart({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      part: { id: 'part_cp059_b', sessionID: sessionId, messageID: 'msg_cp059_b', type: 'text', text: 'trigger' },
+    });
+    expect(ftsContents(samsDb, sessionId, 1).join('\n')).toContain('same timestamp B');
+
+    const repaired = await reconcileMissingSessionMessages({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      projectId: PROJECT_IDS.MAIN,
+      sessionId,
+      batchSize: 10,
+    });
+    expect(repaired.indexed).toBeGreaterThan(0);
+    expect(ftsContents(samsDb, sessionId, 0).join('\n')).toContain('same timestamp A');
+  });
+
+  test('replace path preserves FTS/metadata parity and removes stale chunks', async () => {
+    await indexSessionPart({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      part: { id: 'part_001', sessionID: SESSION_IDS.S1, messageID: 'msg_001', type: 'text', text: 'trigger' },
+    });
+    const originalId = samsDb.query<{ id: number }, [string, number]>(
+      'SELECT id FROM session_message_embeddings WHERE session_id = ? AND message_index = ?'
+    ).get(SESSION_IDS.S1, 0)!.id;
+    samsDb.query<void, [number, string, number, number, string]>(
+      'INSERT INTO session_content_fts (rowid, session_id, message_id, chunk_index, content) VALUES (?, ?, ?, ?, ?)'
+    ).run(9999, SESSION_IDS.S1, 0, 99, 'stale orphan FTS content for CP059');
+
+    setPartData(sessionDb, 'part_001', { type: 'text', text: 'CP059 changed replacement content' });
+    await indexSessionPart({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      part: { id: 'part_001', sessionID: SESSION_IDS.S1, messageID: 'msg_001', type: 'text', text: 'trigger' },
+    });
+
+    const rows = samsDb.query<{ id: number }, [string, number]>(
+      'SELECT id FROM session_message_embeddings WHERE session_id = ? AND message_index = ?'
+    ).all(SESSION_IDS.S1, 0);
+    expect(rows.length).toBe(1);
+    const originalRowContent = samsDb.query<{ content: string }, [number]>(
+      'SELECT content FROM session_content_fts WHERE rowid = ?'
+    ).get(originalId)?.content ?? '';
+    expect(originalRowContent).not.toContain('JWT tokens');
+    expect(samsDb.query<{ cnt: number }, [number]>(
+      'SELECT COUNT(*) AS cnt FROM session_content_fts WHERE rowid = ?'
+    ).get(9999)!.cnt).toBe(0);
+    expect(ftsContents(samsDb, SESSION_IDS.S1, 0).join('\n')).toContain('changed replacement content');
+    expect(samsDb.query<{ cnt: number }, []>(
+      'SELECT COUNT(*) AS cnt FROM session_message_embeddings'
+    ).get()!.cnt).toBe(samsDb.query<{ cnt: number }, []>(
+      'SELECT COUNT(*) AS cnt FROM session_content_fts'
+    ).get()!.cnt);
+  });
+
+  test('real-time, batch, reconciliation, and session_search remain idempotent on identical content', async () => {
+    insertMessage(sessionDb, 'msg_cp059_unique_search', SESSION_IDS.S2, 'user', JAN_16_14PM + 30 * MIN);
+    insertPart(sessionDb, 'part_cp059_unique_search', 'msg_cp059_unique_search', SESSION_IDS.S2, JAN_16_14PM + 30 * MIN, {
+      type: 'text',
+      text: 'SAMS USER INDEX CP059 UNIQUE PHRASE',
+    });
+
+    await indexSessionPart({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      part: { id: 'part_cp059_unique_search', sessionID: SESSION_IDS.S2, messageID: 'msg_cp059_unique_search', type: 'text', text: 'trigger' },
+    });
+    const countAfterRealtime = countEmbeddings(samsDb);
+
+    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN });
+    await reconcileMissingSessionMessages({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN, batchSize: 50 });
+
+    const rowsForMessage = samsDb.query<{ cnt: number }, [string, number]>(
+      'SELECT COUNT(*) AS cnt FROM session_message_embeddings WHERE session_id = ? AND message_index = ?'
+    ).get(SESSION_IDS.S2, 3)!.cnt;
+    expect(rowsForMessage).toBe(1);
+    expect(countEmbeddings(samsDb)).toBeGreaterThanOrEqual(countAfterRealtime);
+
+    const results = await sessionSearch(sessionDb, samsDb, null, {
+      query: 'SAMS USER INDEX CP059 UNIQUE PHRASE',
+      session_id: SESSION_IDS.S2,
+      limit: 5,
+    });
+    expect(results.some(r => r.role === 'user' && r.message_index === 3)).toBe(true);
+  });
+
+  test('processSessionBatch keeps historical assistant text without time.end indexable', async () => {
+    await processSessionBatch({
+      sessionDb,
+      samsDb,
+      embeddingProvider: null,
+      vecAvailable: false,
+      projectId: PROJECT_IDS.MAIN,
+    });
+
+    const assistantText = ftsContents(samsDb, SESSION_IDS.S1, 1).join('\n');
+    expect(assistantText).toContain('jsonwebtoken package');
   });
 });
 

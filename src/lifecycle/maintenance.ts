@@ -11,7 +11,7 @@
 
 import { Database } from 'bun:sqlite';
 import type { MaintenanceResult, EmbeddingProvider } from '../types.js';
-import { processSessionBatch, cleanupOrphanedEmbeddings } from '../session/index.js';
+import { processSessionBatch, reconcileMissingSessionMessages, cleanupOrphanedEmbeddings } from '../session/index.js';
 import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/indexer.js';
 import { backfillStateEntryEmbeddings } from './state-entry-backfill.js';
 import { pruneInactiveProjects } from '../core/federation.js';
@@ -324,7 +324,19 @@ export async function runProgrammaticMaintenance(
               vecAvailable,
               projectId: opcProjectId,
             });
-            tasksRun.push(`session_indexing_backfill:${result.processed}p/${result.ftsIndexed}f/${result.embedded}e`);
+            const repaired = await reconcileMissingSessionMessages({
+              sessionDb,
+              samsDb: db,
+              embeddingProvider,
+              batchSize: 10,
+              scanLimit: 200,
+              vecAvailable,
+              projectId: opcProjectId,
+            });
+            tasksRun.push(
+              `session_indexing_backfill:${result.processed}p/${result.ftsIndexed}f/${result.embedded + repaired.embedded}e` +
+              `/repair:${repaired.indexed}r/${repaired.scanned}s/${repaired.ftsIndexed}f`
+            );
           }
         } else {
           tasksRun.push('session_indexing_backfill:deferred_state_queue');
