@@ -192,7 +192,7 @@ attribution:
 
 State-manager cannot discover your identity at runtime. Without attribution, writes are attributed to state-manager's session — breaking provenance and decay tracking.
 
-**Actor type values**: Use your defined role in the agentic framework — e.g., `principal`, `principal-partner`, `associate`, `assistant`, `builder`, `planner`, `orchestrator`, `state-manager`.
+**Actor type values**: Use your defined role in the agentic framework — e.g., `principal`, `associate`, `assistant`, `builder`, `planner`, `orchestrator`, `state-manager`. Partner-Opus and Partner-GPT use the temporary legacy SAMS role token `principal-partner` until the schema adds `partner`.
 
 ---
 
@@ -318,7 +318,7 @@ This is caller-side structured data. State-manager translates each `agent_assess
 
 **When to include**: Only for **new** Session Performance entries (`sams_write`). Do NOT re-insert when updating an existing entry (`sams_update`/`sams_supersede`).
 
-**Role derivation**: `associate-opus` → `associate`, `principal-partner` → `principal-partner`, `principal-opus` → `principal`, `assistant-sonnet` → `assistant`, `state-updater` → `assistant` (not in enum — map to nearest role), `state-manager` → `state-manager`, `acf-explorer` → `acf-explorer`.
+**Role derivation**: `associate-opus` → `associate`; `partner-opus` / `partner-gpt` → `principal-partner` (temporary legacy SAMS role token); historical `principal-partner` → `principal-partner`; `principal-opus` → `principal`; `assistant-sonnet` → `assistant`; `state-updater` → `assistant` (not in enum — map to nearest role); `state-manager` → `state-manager`; `acf-explorer` → `acf-explorer`.
 
 **Mixed requests**: If a single state-manager task mixes new Session Performance entries (`sams_write`) with updates to existing ones (`sams_update`/`sams_supersede`), only include `agent_assessments` for the newly written agents. If this is difficult to separate, split into two state-manager tasks — one for new writes (with `agent_assessments`) and one for updates (without).
 

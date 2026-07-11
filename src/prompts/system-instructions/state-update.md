@@ -39,7 +39,7 @@ Your structured request to state-manager MUST include:
 **Attribution (mandatory for delegated writes):**
 ```
 on_behalf_of_session_id: <your session ID>
-on_behalf_of_actor_type: <your defined role in the agentic framework — e.g., principal, partner, associate, assistant, builder, planner>
+on_behalf_of_actor_type: <your defined role in the agentic framework — e.g., principal, associate, assistant, builder, planner; Partner-Opus/Partner-GPT currently use legacy SAMS token principal-partner>
 on_behalf_of_actor_id: <your agent designation — e.g., "Principal-Opus">
 ```
 

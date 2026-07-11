@@ -100,7 +100,7 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | Column | Notes |
 |--------|-------|
 | `session_id` | FK → sessions(id) |
-| `agent_id` | Agent identifier — lowercase slug (e.g., `'associate-opus'`, `'principal-partner'`) |
+| `agent_id` | Agent identifier — lowercase slug (e.g., `'associate-opus'`, `'partner-opus'`, `'partner-gpt'`) |
 | `agent_role` | `principal`, `principal-partner`, `associate`, `assistant`, `state-manager`, `acf-explorer` |
 | `task_type` | Free-text classification (e.g., `'technical_audit'`, `'structure_review'`) |
 | `task_description` | Brief description of the assigned task |
@@ -416,7 +416,7 @@ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);
 
 Accompanies Session Performance narrative entries per SPEC §9.4.6. One row per agent per task type per session. `quality_rating` uses the ordinal scale: `exceptional`, `excellent`, `high`, `good-high`, `good`, `medium-high`, `medium`, `low`, or NULL if not assessed.
 
-**Role derivation**: `associate-opus` → `associate`, `principal-partner` → `principal-partner`, `principal-opus` → `principal`, `assistant-sonnet` → `assistant`, `state-updater` → `assistant` (nearest enum match), `state-manager` → `state-manager`, `acf-explorer` → `acf-explorer`.
+**Role derivation**: `associate-opus` → `associate`; `partner-opus` / `partner-gpt` → `principal-partner` (temporary legacy SAMS role token); historical `principal-partner` → `principal-partner`; `principal-opus` → `principal`; `assistant-sonnet` → `assistant`; `state-updater` → `assistant` (nearest enum match); `state-manager` → `state-manager`; `acf-explorer` → `acf-explorer`.
 
 **Dedup check** (separate `mode: 'read'` call — SELECT is NOT allowed in write mode):
 ```sql
