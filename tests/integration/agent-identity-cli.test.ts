@@ -1,0 +1,1931 @@
+/**
+ * CP-060 Phase 2C/3 CLI, rehearsal, and semantic-contract integration tests.
+ * Every database and path is disposable and created under this test directory.
+ */
+
+import { afterEach, describe, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { openFederation } from '../../src/core/federation.js';
+import { applySchema } from '../../src/core/schema.js';
+import { computeContentHash } from '../../src/injection/anti-feedback.js';
+import { supersedeEntry, updateEntry, writeEntry } from '../../src/write/tools.js';
+import type { SessionContext } from '../../src/types.js';
+import {
+  AGENT_IDENTITY_MIGRATION_ID,
+  AGENT_IDENTITY_SOURCE,
+  AGENT_IDENTITY_TARGET,
+  finalizeSemanticPlan,
+  parseSemanticPlan,
+  preflightSemanticPlanDatabases,
+  serializeDeterministicJson,
+  serializeSemanticResults,
+  sha256ExactBytes,
+  validateSemanticPlanAgainstTargets,
+  verifyFullStageDocumentEvidence,
+  verifySemanticDatabase,
+  type FullStageDocumentEvidence,
+  type SemanticAction,
+  type SemanticActionResult,
+  type SemanticEntryExpectation,
+  type SemanticEntryTemplate,
+  type SemanticPlan,
+  type SemanticResults,
+  type TargetsManifest,
+} from '../../src/migration/agent-identity.js';
+import {
+  closeExactSnapshotConnection,
+  openExistingDatabaseReadOnlyForVerification,
+} from '../../src/migration/exact-snapshot.js';
+import {
+  parseAgentIdentityCliArgs,
+  runAgentIdentityCli,
+} from '../../src/cli/agent-identity-migration.js';
+
+const TEST_PARENT = resolve(import.meta.dir);
+const PROJECT_NAMES = ['state-model', 'opencode-pr', 'context-management', 'agentic-design'] as const;
+type ProjectName = typeof PROJECT_NAMES[number];
+const DIRECTOR_SESSION_ID = 'fixture-principal-session';
+const DIRECTOR_ACTOR_ID = 'Principal-GPT';
+const EXECUTOR_SESSION_ID = 'fixture-state-manager-session';
+
+function stateManagerSessionContext(projectPath: string): SessionContext {
+  return {
+    session_id: EXECUTOR_SESSION_ID,
+    project_path: projectPath,
+    session_index: 100,
+    session_injected: true,
+    agent_name: 'state-manager',
+    entries_created: 0,
+    entries_modified: 0,
+    entries_accessed: 0,
+    queries_executed: 0,
+    entries_loaded: 0,
+    context_peak_pct: null,
+    last_activity_at: '2026-07-11T12:00:00Z',
+    recent_term_windows: new Map(),
+    recentTurns: [],
+    lastMessageFingerprint: null,
+    last_critical_check_at: null,
+    message_count: 0,
+  };
+}
+
+interface ProjectFixture {
+  name: ProjectName;
+  root: string;
+  dbPath: string;
+  uuid: string;
+}
+
+interface CliFixture {
+  root: string;
+  projects: ProjectFixture[];
+  federationPath: string;
+  targetsPath: string;
+  semanticPlanPath: string;
+  semanticPlan: SemanticPlan;
+  semanticPlanSha256: string;
+  runDir: string;
+}
+
+const roots: string[] = [];
+
+afterEach(() => {
+  while (roots.length > 0) {
+    rmSync(roots.pop()!, {
+      recursive: true,
+      force: true,
+      maxRetries: 10,
+      retryDelay: 100,
+    });
+  }
+});
+
+function stampSchemaVersion(db: Database, version = 10): void {
+  for (let current = 1; current <= version; current++) {
+    db.query('INSERT INTO schema_migrations (version, name) VALUES (?, ?)')
+      .run(current, `fixture-v${current}`);
+  }
+}
+
+function insertStateEntry(input: {
+  db: Database;
+  entryId: string;
+  content: string;
+  section: string;
+  subjectId?: string;
+  tags?: string[];
+  priority?: 'ALWAYS_LOADED' | 'SEARCH_AVAILABLE' | 'ARCHIVE';
+  foundational?: boolean;
+  metadataJson?: string | null;
+  supersedesId?: number | null;
+  actorId?: string;
+  executorSessionId?: string | null;
+  directorSessionId?: string | null;
+}): SemanticEntryExpectation {
+  const hash = computeContentHash(input.content);
+  input.db.query(
+    `INSERT INTO state_entries (
+       entry_id, type, section, title, content, content_hash,
+       executor_session_id, director_session_id, actor_type, actor_id,
+       epistemic_status, foundational, confidence,
+       injection_priority, subject_type, subject_id, tags, metadata,
+       supersedes_id, embedding_status
+      ) VALUES (?, 'agent_state', ?, ?, ?, ?, ?, ?, 'agent', ?,
+       'verified', ?, 0.8, ?, 'agent', ?, ?, ?, ?, 'pending')`,
+  ).run(
+    input.entryId,
+    input.section,
+    `Title ${input.entryId}`,
+    input.content,
+    hash,
+    input.executorSessionId ?? null,
+    input.directorSessionId ?? null,
+    input.actorId ?? 'principal-partner',
+    input.foundational ? 1 : 0,
+    input.priority ?? 'SEARCH_AVAILABLE',
+    input.subjectId ?? AGENT_IDENTITY_SOURCE,
+    JSON.stringify(input.tags ?? [AGENT_IDENTITY_SOURCE]),
+    input.metadataJson ?? '{}',
+    input.supersedesId ?? null,
+  );
+  return {
+    entry_id: input.entryId,
+    version: 1,
+    type: 'agent_state',
+    section: input.section,
+    title: `Title ${input.entryId}`,
+    content: input.content,
+    content_hash: hash,
+    normalized_content_hash: hash,
+    invalid_at: null,
+    epistemic_status: 'verified',
+    subject_type: 'agent',
+    subject_id: input.subjectId ?? AGENT_IDENTITY_SOURCE,
+    tags: input.tags ?? [AGENT_IDENTITY_SOURCE],
+    confidence: 0.8,
+    injection_priority: input.priority ?? 'SEARCH_AVAILABLE',
+    foundational: input.foundational ?? false,
+    metadata_json: input.metadataJson ?? '{}',
+    supersedes_entry_id: null,
+    actor_type: 'agent',
+    actor_id: input.actorId ?? 'principal-partner',
+    executor_session_id: input.executorSessionId ?? null,
+    director_session_id: input.directorSessionId ?? null,
+  };
+}
+
+function createProject(root: string, name: ProjectName, index: number): ProjectFixture {
+  const projectRoot = join(root, 'projects', name);
+  const stateDir = join(projectRoot, '.state');
+  mkdirSync(stateDir, { recursive: true });
+  const dbPath = join(stateDir, 'sams.db');
+  const uuid = `${String(index + 1).padStart(8, '0')}-2222-4222-8222-${String(index + 1).padStart(12, '0')}`;
+  const db = new Database(dbPath, { create: true });
+  try {
+    db.exec('PRAGMA foreign_keys = ON');
+    applySchema(db);
+    stampSchemaVersion(db);
+    db.query('INSERT INTO project_meta (key, value) VALUES (?, ?)').run('project_uuid', uuid);
+    db.query('INSERT INTO project_meta (key, value) VALUES (?, ?)').run('project_name', name);
+    db.query('INSERT INTO project_meta (key, value) VALUES (?, ?)').run('entry_sequence', '100');
+    db.query('INSERT INTO project_meta (key, value) VALUES (?, ?)').run('backup_change_counter', '0');
+    for (let index = 1; index <= 4; index++) {
+      db.query('INSERT INTO sessions (id, started_at, primary_agent) VALUES (?, ?, ?)')
+        .run(`session-${name}-${index}`, `2026-07-${String(index).padStart(2, '0')}T00:00:00Z`, AGENT_IDENTITY_SOURCE);
+    }
+    db.query(
+      `INSERT INTO session_agents
+         (session_id, agent_id, agent_role, task_type, task_description,
+          quality_rating, notes, created_at)
+       VALUES
+         (?, ?, 'principal-partner', 'implementation', 'Implement', 'high', 'source-1', '2026-07-01T00:00:00Z'),
+         (?, ?, 'principal-partner', 'review', 'Review', 'excellent', 'source-2', '2026-07-02T00:00:00Z'),
+         (?, 'associate-gpt', 'associate', 'review', 'Other', 'good', 'unrelated', '2026-07-03T00:00:00Z')`,
+    ).run(`session-${name}-1`, AGENT_IDENTITY_SOURCE, `session-${name}-2`, AGENT_IDENTITY_SOURCE, `session-${name}-3`);
+    if (name === 'context-management') {
+      db.query(
+        `INSERT INTO session_agents
+           (session_id, agent_id, agent_role, task_type, task_description,
+            quality_rating, notes, created_at)
+         VALUES (?, 'principal-partner-fresh', 'principal-partner', 'review',
+           'Fresh', 'good', 'protected', '2026-07-04T00:00:00Z')`,
+      ).run(`session-${name}-4`);
+    }
+  } finally {
+    db.close();
+  }
+  return { name, root: projectRoot, dbPath, uuid };
+}
+
+function semanticTemplate(input: {
+  content: string;
+  section: string;
+  version: number;
+  supersedesEntryId: string | null;
+  tags?: string[];
+  metadataJson?: string | null;
+}): SemanticEntryTemplate {
+  const hash = computeContentHash(input.content);
+  return {
+    version: input.version,
+    type: 'agent_state',
+    section: input.section,
+    title: `Partner-Opus ${input.section}`,
+    content: input.content,
+    content_hash: hash,
+    normalized_content_hash: hash,
+    epistemic_status: 'verified',
+    subject_type: 'agent',
+    subject_id: AGENT_IDENTITY_TARGET,
+    tags: input.tags ?? [AGENT_IDENTITY_TARGET],
+    confidence: 0.8,
+    injection_priority: 'ALWAYS_LOADED',
+    foundational: true,
+    metadata_json: input.metadataJson ?? '{}',
+    actor_type: 'agent',
+    actor_id: DIRECTOR_ACTOR_ID,
+    executor_session_id: EXECUTOR_SESSION_ID,
+    director_session_id: DIRECTOR_SESSION_ID,
+    supersedes_entry_id: input.supersedesEntryId,
+  };
+}
+
+function buildSemanticPlan(projects: ProjectFixture[]): SemanticPlan {
+  const stateModel = projects.find(project => project.name === 'state-model')!;
+  const context = projects.find(project => project.name === 'context-management')!;
+  const opencode = projects.find(project => project.name === 'opencode-pr')!;
+  const agentic = projects.find(project => project.name === 'agentic-design')!;
+  const databases = new Map(projects.map(project => [
+    project.name,
+    new Database(project.dbPath, { readwrite: true }),
+  ]));
+  const stateDb = databases.get('state-model')!;
+  const contextDb = databases.get('context-management')!;
+  const actions: SemanticAction[] = [];
+  const sessionIds: string[] = [];
+  const profileIds: string[] = [];
+  try {
+    let ordinal = 0;
+    const distribution: Array<[ProjectFixture, number]> = [
+      [stateModel, 7],
+      [opencode, 4],
+      [context, 11],
+    ];
+    for (const [project, count] of distribution) {
+      const db = databases.get(project.name)!;
+      for (let projectIndex = 1; projectIndex <= count; projectIndex++) {
+        ordinal++;
+        const entryId = `${project.name}:sp-${projectIndex}`;
+        const before = insertStateEntry({
+          db,
+          entryId,
+          content: `Session Performance evidence ${ordinal}`,
+          section: 'Session Performance',
+        });
+        const actionId = `session-performance-${String(ordinal).padStart(2, '0')}`;
+        sessionIds.push(actionId);
+        actions.push({
+          action_id: actionId,
+          candidate_class: 'session_performance',
+          project_name: project.name,
+          project_uuid: project.uuid,
+          db_path: project.dbPath,
+          candidate_key: entryId,
+          reason: 'Approved assessment identity correction',
+          evidence_basis: ['CP-060 exact candidate census'],
+          disposition: 'UPDATE',
+          expected_before: before,
+          expected_after: {
+            ...before,
+            version: before.version + 1,
+            subject_id: AGENT_IDENTITY_TARGET,
+            tags: [AGENT_IDENTITY_TARGET],
+          },
+          history_min_rows: 2,
+          audit_min_rows: 1,
+        });
+      }
+    }
+
+    for (const [index, project, db] of [
+      [1, stateModel, stateDb],
+      [2, context, contextDb],
+    ] as const) {
+      const entryId = `${project.name}:profile-old`;
+      const before = insertStateEntry({
+        db,
+        entryId,
+        content: `Legacy profile ${index}`,
+        section: 'Performance Patterns',
+        priority: 'ALWAYS_LOADED',
+        foundational: true,
+      });
+      const actionId = `active-profile-${index}`;
+      profileIds.push(actionId);
+      const synthesizedAt = `2026-07-1${index}T12:00:00-06:00`;
+      const metadataJson = JSON.stringify({
+        compact_summary_source: 'content_passthrough',
+        supersession_source: entryId,
+      });
+      actions.push({
+        action_id: actionId,
+        candidate_class: 'active_profile',
+        project_name: project.name,
+        project_uuid: project.uuid,
+        db_path: project.dbPath,
+        candidate_key: entryId,
+        reason: 'Approved Partner-Opus profile successor',
+        evidence_basis: ['CP-060 profile census'],
+        disposition: 'SUPERSEDE',
+        expected_before: before,
+        approved_predecessor_after: {
+          confidence: 0.4,
+          epistemic_status: 'superseded',
+          injection_priority: 'ARCHIVE',
+        },
+        inherited_tags: before.tags,
+        approved_successor: semanticTemplate({
+          content: `Partner-Opus profile ${index}`,
+          section: 'Performance Patterns',
+          version: 2,
+          supersedesEntryId: entryId,
+          tags: [AGENT_IDENTITY_TARGET, `last_synthesized_at:${synthesizedAt}`],
+          metadataJson,
+        }),
+        follow_up: {
+          tags: [AGENT_IDENTITY_TARGET, `last_synthesized_at:${synthesizedAt}`],
+          last_synthesized_at: synthesizedAt,
+          injection_priority: 'ALWAYS_LOADED',
+          foundational: true,
+          metadata_json: metadataJson,
+        },
+        recovery: 'REUSE_SUCCESSOR_NEVER_RESUPERSEDE',
+        history_min_rows: 3,
+        audit_min_rows: 3,
+      });
+    }
+  } finally {
+    for (const db of databases.values()) db.close();
+  }
+
+  actions.push(
+    {
+      action_id: 'opencode-profile-decision',
+      candidate_class: 'opencode_profile',
+      project_name: opencode.name,
+      project_uuid: opencode.uuid,
+      db_path: opencode.dbPath,
+      candidate_key: 'opencode-pr:partner-opus-profile',
+      reason: 'Evidence gate does not authorize bootstrap in fixture',
+      evidence_basis: ['fixture census'],
+      disposition: 'NO_ACTION',
+      expected_before: null,
+      absence_entry_id: 'opencode-pr:partner-opus-profile',
+      absence_guard: {
+        type: 'agent_state',
+        section: 'Performance Patterns',
+        subject_type: 'agent',
+        subject_id: AGENT_IDENTITY_TARGET,
+        expected_before_count: 0,
+      },
+    },
+    {
+      action_id: 'agentic-design-no-action',
+      candidate_class: 'agentic_design',
+      project_name: agentic.name,
+      project_uuid: agentic.uuid,
+      db_path: agentic.dbPath,
+      candidate_key: 'agentic-design:already-current',
+      reason: 'Already has current profiles',
+      evidence_basis: ['fixture census'],
+      disposition: 'NO_ACTION',
+      expected_before: null,
+      absence_entry_id: 'agentic-design:already-current',
+      absence_guard: {
+        type: 'agent_state',
+        section: 'Performance Patterns',
+        subject_type: 'agent',
+        subject_id: AGENT_IDENTITY_SOURCE,
+        expected_before_count: 0,
+      },
+    },
+    {
+      action_id: 'partner-gpt-no-action',
+      candidate_class: 'partner_gpt',
+      project_name: stateModel.name,
+      project_uuid: stateModel.uuid,
+      db_path: stateModel.dbPath,
+      candidate_key: 'state-model:partner-gpt-transfer',
+      reason: 'Partner-GPT starts fresh',
+      evidence_basis: ['CP-060 DD-02'],
+      disposition: 'NO_ACTION',
+      expected_before: null,
+      absence_entry_id: 'state-model:partner-gpt-transfer',
+      absence_guard: {
+        type: 'agent_state',
+        section: 'Performance Patterns',
+        subject_type: 'agent',
+        subject_id: 'partner-gpt',
+        expected_before_count: 0,
+      },
+    },
+  );
+
+  const barriers = projects.map(project => {
+    const db = new Database(project.dbPath, { readonly: true });
+    try {
+      const max = (table: string): number => Number(
+        db.query<{ value: number }, []>(`SELECT COALESCE(MAX(id), 0) AS value FROM "${table}"`).get()!.value,
+      );
+      return {
+        project_name: project.name,
+        project_uuid: project.uuid,
+        db_path: project.dbPath,
+        state_entries_max_id: max('state_entries'),
+        state_history_max_id: max('state_history'),
+        write_audit_log_max_id: max('write_audit_log'),
+        state_lineage_max_id: max('state_lineage'),
+      };
+    } finally {
+      db.close();
+    }
+  });
+
+  return {
+    format_version: 1,
+    migration_id: AGENT_IDENTITY_MIGRATION_ID,
+    source_agent_id: AGENT_IDENTITY_SOURCE,
+    target_agent_id: AGENT_IDENTITY_TARGET,
+    director_attribution: {
+      on_behalf_of_session_id: DIRECTOR_SESSION_ID,
+      on_behalf_of_actor_type: 'principal-partner',
+      on_behalf_of_actor_id: DIRECTOR_ACTOR_ID,
+    },
+    executor_authority: {
+      executor_session_id: EXECUTOR_SESSION_ID,
+      executor_agent_id: 'state-manager',
+      expected_audit_actor_type: 'agent',
+      expected_audit_actor_id: DIRECTOR_ACTOR_ID,
+      expected_audit_session_id: DIRECTOR_SESSION_ID,
+      expected_reason_prefix: 'fixture',
+    },
+    semantic_barriers: barriers,
+    actions,
+    completeness: {
+      session_performance_action_ids: sessionIds,
+      active_profile_action_ids: profileIds,
+      opencode_profile_action_id: 'opencode-profile-decision',
+      agentic_design_action_id: 'agentic-design-no-action',
+      partner_gpt_action_id: 'partner-gpt-no-action',
+      additional_no_action_ids: [],
+    },
+    approval: {
+      approved_by: 'fixture-user',
+      approved_at: '2026-07-11T12:00:00-06:00',
+      decision_ref: 'CP-060 semantic-plan exact digest approval',
+    },
+  };
+}
+
+async function createFixture(): Promise<CliFixture> {
+  const root = mkdtempSync(join(TEST_PARENT, '.agent-identity-cli-'));
+  roots.push(root);
+  const projects = PROJECT_NAMES.map((name, index) => createProject(root, name, index));
+  const federationRoot = join(root, 'federation-root');
+  const federation = openFederation(federationRoot);
+  const federationPath = join(federationRoot, '.sams', 'federation.db');
+  try {
+    federation.query('INSERT INTO schema_migrations (version, name) VALUES (1, ?)').run('fixture');
+  } finally {
+    federation.close();
+  }
+  const targets: TargetsManifest = {
+    format_version: 2,
+    migration_id: AGENT_IDENTITY_MIGRATION_ID,
+    source_agent_id: AGENT_IDENTITY_SOURCE,
+    target_agent_id: AGENT_IDENTITY_TARGET,
+    federation_db_path: federationPath,
+    representative_rehearsal_project: 'context-management',
+    projects: projects.map(project => {
+      const protectedIds: Record<string, number> = project.name === 'context-management'
+        ? { 'principal-partner-fresh': 1 }
+        : {};
+      return {
+        project_name: project.name,
+        project_root: project.root,
+        db_path: project.dbPath,
+        project_uuid: project.uuid,
+        expected_schema_version: 10,
+        expected_source_count: 2,
+        expected_preexisting_target_count: 0,
+        protected_exact_agent_ids: protectedIds,
+        must_be_absent_agent_ids: { 'partner-gpt': 0 },
+      };
+    }),
+    approval: {
+      approved_by: 'fixture-user',
+      approved_at: '2026-07-11T12:00:00-06:00',
+      decision_ref: 'CP-060 DD-01 through DD-06',
+    },
+  };
+  const targetsPath = join(root, 'approved-targets.json');
+  writeFileSync(targetsPath, serializeDeterministicJson(targets));
+  const semanticPlan = buildSemanticPlan(projects);
+  const semanticArtifact = finalizeSemanticPlan(semanticPlan);
+  const semanticPlanPath = join(root, 'approved-semantic-plan.json');
+  writeFileSync(semanticPlanPath, semanticArtifact.bytes);
+  writeFileSync(join(root, 'approved-semantic-plan.md'), semanticArtifact.markdownBytes);
+  return {
+    root,
+    projects,
+    federationPath,
+    targetsPath,
+    semanticPlanPath,
+    semanticPlan: semanticArtifact.plan,
+    semanticPlanSha256: semanticArtifact.sha256,
+    runDir: join(root, 'run'),
+  };
+}
+
+function authorizeBootstrapDecision(fixture: CliFixture): void {
+  const opencodeAction = fixture.semanticPlan.actions.find(action => action.candidate_class === 'opencode_profile')!;
+  const approvedEntry = semanticTemplate({
+    content: 'Approved evidence-gated Partner-Opus profile',
+    section: 'Performance Patterns',
+    version: 1,
+    supersedesEntryId: null,
+    tags: [AGENT_IDENTITY_TARGET, 'last_synthesized_at:2026-07-11T12:00:00-06:00'],
+    metadataJson: JSON.stringify({ tags_source: 'agent', compact_summary_source: 'content_passthrough' }),
+  });
+  const replacement: SemanticAction = {
+    action_id: opencodeAction.action_id,
+    candidate_class: 'opencode_profile',
+    project_name: opencodeAction.project_name,
+    project_uuid: opencodeAction.project_uuid,
+    db_path: opencodeAction.db_path,
+    candidate_key: opencodeAction.candidate_key,
+    reason: 'Evidence gate authorizes exact profile bootstrap',
+    evidence_basis: ['approved fixture evidence gate'],
+    disposition: 'BOOTSTRAP',
+    expected_before: null,
+    absence_guard: {
+      type: approvedEntry.type,
+      section: approvedEntry.section,
+      subject_type: approvedEntry.subject_type,
+      subject_id: approvedEntry.subject_id,
+      expected_before_count: 0,
+    },
+    approved_entry: approvedEntry,
+    skip_audn: true,
+    evidence_gate: {
+      status: 'approved',
+      basis: ['approved fixture evidence gate'],
+    },
+    history_min_rows: 1,
+    audit_min_rows: 1,
+  };
+  const artifact = finalizeSemanticPlan({
+    ...fixture.semanticPlan,
+    actions: fixture.semanticPlan.actions.map(action => action.action_id === replacement.action_id ? replacement : action),
+  });
+  fixture.semanticPlan = artifact.plan;
+  fixture.semanticPlanSha256 = artifact.sha256;
+  writeFileSync(fixture.semanticPlanPath, artifact.bytes);
+  writeFileSync(join(fixture.root, 'approved-semantic-plan.md'), artifact.markdownBytes);
+}
+
+function prepareArgs(fixture: CliFixture): ReturnType<typeof parseAgentIdentityCliArgs> {
+  return parseAgentIdentityCliArgs([
+    'prepare',
+    '--targets', fixture.targetsPath,
+    '--semantic-plan', fixture.semanticPlanPath,
+    '--approve-semantic-plan-sha256', fixture.semanticPlanSha256,
+    '--run-dir', fixture.runDir,
+  ]);
+}
+
+async function prepareFixture(fixture: CliFixture): Promise<string> {
+  const result = await runAgentIdentityCli(prepareArgs(fixture));
+  expect(result.status).toBe('PASS');
+  return String((result.details as { plan_sha256: string }).plan_sha256);
+}
+
+function insertHistoryEvidence(input: {
+  db: Database;
+  entryId: string;
+  sequence: number;
+  field: string;
+  oldValue: string | null;
+  newValue: string | null;
+  reason: string | null;
+}): number {
+  const stateId = Number(input.db.query<{ id: number }, [string]>(
+    'SELECT id FROM state_entries WHERE entry_id = ?',
+  ).get(input.entryId)!.id);
+  const result = input.db.query(
+    `INSERT INTO state_history
+       (state_entry_id, action, sequence_number, field_changed, old_value, new_value,
+        change_reason, actor_type, actor_id, session_id)
+     VALUES (?, 'WRITE', ?, ?, ?, ?, ?, 'agent', ?, ?) RETURNING id`,
+  ).get(
+    stateId,
+    input.sequence,
+    input.field,
+    input.oldValue,
+    input.newValue,
+    input.reason,
+    DIRECTOR_ACTOR_ID,
+    DIRECTOR_SESSION_ID,
+  ) as { id: number };
+  return Number(result.id);
+}
+
+function insertAuditEvidence(input: {
+  db: Database;
+  entryId: string;
+  action: 'UPDATE' | 'CREATE' | 'SUPERSEDE';
+  reason: string;
+}): number {
+  const stateId = Number(input.db.query<{ id: number }, [string]>(
+    'SELECT id FROM state_entries WHERE entry_id = ?',
+  ).get(input.entryId)!.id);
+  const result = input.db.query(
+    `INSERT INTO write_audit_log
+       (action, target_state_entry_id, decision_reason, actor_type, actor_id,
+        session_id, processing_tier)
+     VALUES (?, ?, ?, 'agent', ?, ?, 'rule_based') RETURNING id`,
+  ).get(input.action, stateId, input.reason, DIRECTOR_ACTOR_ID, DIRECTOR_SESSION_ID) as { id: number };
+  return Number(result.id);
+}
+
+function updateEvidenceRows(
+  db: Database,
+  action: Extract<SemanticAction, { disposition: 'UPDATE' }>,
+): { historyIds: number[]; auditIds: number[] } {
+  return {
+    historyIds: [
+      insertHistoryEvidence({
+        db,
+        entryId: action.expected_before.entry_id,
+        sequence: 1,
+        field: 'tags',
+        oldValue: JSON.stringify(action.expected_before.tags),
+        newValue: JSON.stringify(action.expected_after.tags),
+        reason: action.reason,
+      }),
+      insertHistoryEvidence({
+        db,
+        entryId: action.expected_before.entry_id,
+        sequence: 2,
+        field: 'subject_id',
+        oldValue: action.expected_before.subject_id,
+        newValue: action.expected_after.subject_id,
+        reason: action.reason,
+      }),
+    ],
+    auditIds: [insertAuditEvidence({
+      db,
+      entryId: action.expected_before.entry_id,
+      action: 'UPDATE',
+      reason: 'Updated fields: tags, subject_id',
+    })],
+  };
+}
+
+function supersedeEvidenceRows(
+  db: Database,
+  action: Extract<SemanticAction, { disposition: 'SUPERSEDE' }>,
+  successorEntryId: string,
+): { historyIds: number[]; auditIds: number[] } {
+  return {
+    historyIds: [
+      insertHistoryEvidence({
+        db,
+        entryId: action.expected_before.entry_id,
+        sequence: 1,
+        field: 'epistemic_status',
+        oldValue: action.expected_before.epistemic_status,
+        newValue: 'superseded',
+        reason: action.reason,
+      }),
+      insertHistoryEvidence({
+        db,
+        entryId: successorEntryId,
+        sequence: 1,
+        field: 'content',
+        oldValue: null,
+        newValue: action.approved_successor.content,
+        reason: null,
+      }),
+      insertHistoryEvidence({
+        db,
+        entryId: successorEntryId,
+        sequence: 2,
+        field: 'tags',
+        oldValue: JSON.stringify(action.inherited_tags),
+        newValue: JSON.stringify(action.follow_up.tags),
+        reason: action.reason,
+      }),
+    ],
+    auditIds: [
+      insertAuditEvidence({
+        db,
+        entryId: action.expected_before.entry_id,
+        action: 'SUPERSEDE',
+        reason: `Superseded by ${successorEntryId}: ${action.reason}`,
+      }),
+      insertAuditEvidence({
+        db,
+        entryId: successorEntryId,
+        action: 'CREATE',
+        reason: `Supersession replacement for ${action.expected_before.entry_id}`,
+      }),
+      insertAuditEvidence({
+        db,
+        entryId: successorEntryId,
+        action: 'UPDATE',
+        reason: 'Updated fields: tags',
+      }),
+    ],
+  };
+}
+
+function bootstrapEvidenceRows(
+  db: Database,
+  action: Extract<SemanticAction, { disposition: 'BOOTSTRAP' }>,
+): { historyIds: number[]; auditIds: number[] } {
+  return {
+    historyIds: [insertHistoryEvidence({
+      db,
+      entryId: action.candidate_key,
+      sequence: 1,
+      field: 'content',
+      oldValue: null,
+      newValue: action.approved_entry.content,
+      reason: null,
+    })],
+    auditIds: [insertAuditEvidence({
+      db,
+      entryId: action.candidate_key,
+      action: 'CREATE',
+      reason: 'New entry created via sams_write pipeline',
+    })],
+  };
+}
+
+function applySemanticFixture(fixture: CliFixture): SemanticResults {
+  const results: SemanticActionResult[] = [];
+  const connections = new Map<string, Database>();
+  const getDb = (path: string): Database => {
+    let db = connections.get(path);
+    if (!db) {
+      db = new Database(path, { readwrite: true });
+      db.exec('PRAGMA foreign_keys = ON');
+      connections.set(path, db);
+    }
+    return db;
+  };
+  try {
+    for (const action of fixture.semanticPlan.actions) {
+      const db = getDb(action.db_path);
+      if (action.disposition === 'UPDATE') {
+        db.query(
+          `UPDATE state_entries
+              SET version = ?, subject_type = ?, subject_id = ?, tags = ?
+            WHERE entry_id = ?`,
+        ).run(
+          action.expected_after.version,
+          action.expected_after.subject_type,
+          action.expected_after.subject_id,
+          JSON.stringify(action.expected_after.tags),
+          action.expected_after.entry_id,
+        );
+        const evidence = updateEvidenceRows(db, action);
+        results.push({
+          action_id: action.action_id,
+          project_name: action.project_name,
+          disposition: 'UPDATE',
+          status: 'COMPLETE',
+          tool_action: 'sams_update',
+          before: action.expected_before,
+          after: action.expected_after,
+          history_ids: evidence.historyIds,
+          audit_ids: evidence.auditIds,
+        });
+      } else if (action.disposition === 'SUPERSEDE') {
+        const predecessorId = Number(db.query<{ id: number }, [string]>(
+          'SELECT id FROM state_entries WHERE entry_id = ?',
+        ).get(action.expected_before.entry_id)!.id);
+        db.query(
+          `UPDATE state_entries
+              SET invalid_at = '2026-07-11T18:00:00Z', epistemic_status = 'superseded',
+                  injection_priority = 'ARCHIVE', confidence = 0.4
+            WHERE id = ?`,
+        ).run(predecessorId);
+        const successorId = `${action.project_name}:profile-successor`;
+        const successor = insertStateEntry({
+          db,
+          entryId: successorId,
+          content: action.approved_successor.content,
+          section: action.approved_successor.section!,
+          subjectId: action.approved_successor.subject_id!,
+          tags: action.approved_successor.tags,
+          priority: action.approved_successor.injection_priority,
+          foundational: action.approved_successor.foundational,
+          metadataJson: action.approved_successor.metadata_json,
+          supersedesId: predecessorId,
+          actorId: action.approved_successor.actor_id,
+          executorSessionId: action.approved_successor.executor_session_id,
+          directorSessionId: action.approved_successor.director_session_id,
+        });
+        db.query('UPDATE state_entries SET title = ?, version = ? WHERE entry_id = ?')
+          .run(action.approved_successor.title, action.approved_successor.version, successorId);
+        successor.title = action.approved_successor.title;
+        successor.version = action.approved_successor.version;
+        successor.supersedes_entry_id = action.expected_before.entry_id;
+        const lineage = db.query(
+          `INSERT INTO state_lineage
+             (synthesized_state_entry_id, source_state_entry_id, contribution_type)
+           VALUES ((SELECT id FROM state_entries WHERE entry_id = ?), ?, 'primary')
+           RETURNING id`,
+        ).get(successorId, predecessorId) as { id: number };
+        db.query('UPDATE state_lineage SET source_session_id = ? WHERE id = ?')
+          .run(fixture.semanticPlan.executor_authority.expected_audit_session_id, lineage.id);
+        const evidence = supersedeEvidenceRows(db, action, successorId);
+        const predecessorAfter: SemanticEntryExpectation = {
+          ...action.expected_before,
+          invalid_at: '2026-07-11T18:00:00Z',
+          epistemic_status: 'superseded',
+          injection_priority: 'ARCHIVE',
+          confidence: action.approved_predecessor_after.confidence,
+        };
+        results.push({
+          action_id: action.action_id,
+          project_name: action.project_name,
+          disposition: 'SUPERSEDE',
+          status: 'COMPLETE',
+          tool_action: 'sams_supersede+sams_update',
+          before: action.expected_before,
+          predecessor_after: predecessorAfter,
+          successor_entry_id: successorId,
+          successor_after: successor,
+          lineage: {
+            id: Number(lineage.id),
+            predecessor_entry_id: action.expected_before.entry_id,
+            successor_entry_id: successorId,
+            exists: true,
+          },
+          follow_up_complete: true,
+          history_ids: evidence.historyIds,
+          audit_ids: evidence.auditIds,
+        });
+      } else if (action.disposition === 'BOOTSTRAP') {
+        const after = insertStateEntry({
+          db,
+          entryId: action.candidate_key,
+          content: action.approved_entry.content,
+          section: action.approved_entry.section!,
+          subjectId: action.approved_entry.subject_id!,
+          tags: action.approved_entry.tags,
+          priority: action.approved_entry.injection_priority,
+          foundational: action.approved_entry.foundational,
+          metadataJson: action.approved_entry.metadata_json,
+          actorId: action.approved_entry.actor_id,
+          executorSessionId: action.approved_entry.executor_session_id,
+          directorSessionId: action.approved_entry.director_session_id,
+        });
+        db.query(
+          `UPDATE state_entries
+              SET type = ?, title = ?, epistemic_status = ?, confidence = ?, content_hash = ?
+            WHERE entry_id = ?`,
+        ).run(
+          action.approved_entry.type,
+          action.approved_entry.title,
+          action.approved_entry.epistemic_status,
+          action.approved_entry.confidence,
+          action.approved_entry.content_hash,
+          action.candidate_key,
+        );
+        const exactAfter: SemanticEntryExpectation = {
+          ...after,
+          type: action.approved_entry.type,
+          title: action.approved_entry.title,
+          epistemic_status: action.approved_entry.epistemic_status,
+          confidence: action.approved_entry.confidence,
+          content_hash: action.approved_entry.content_hash,
+          normalized_content_hash: action.approved_entry.normalized_content_hash,
+        };
+        const evidence = bootstrapEvidenceRows(db, action);
+        results.push({
+          action_id: action.action_id,
+          project_name: action.project_name,
+          disposition: 'BOOTSTRAP',
+          status: 'COMPLETE',
+          tool_action: 'sams_write',
+          before: null,
+          created_entry_id: action.candidate_key,
+          after: exactAfter,
+          history_ids: evidence.historyIds,
+          audit_ids: evidence.auditIds,
+        });
+      } else if (action.disposition === 'NO_ACTION') {
+        results.push({
+          action_id: action.action_id,
+          project_name: action.project_name,
+          disposition: 'NO_ACTION',
+          status: 'CONFIRMED',
+          tool_action: 'none',
+          before: action.expected_before,
+          after: action.expected_before,
+          history_ids: [],
+          audit_ids: [],
+        });
+      }
+    }
+  } finally {
+    for (const db of connections.values()) db.close();
+  }
+  const barrierAfter = fixture.semanticPlan.semantic_barriers.map(barrier => {
+    const db = new Database(barrier.db_path, { readonly: true });
+    try {
+      const max = (table: string): number => Number(
+        db.query<{ value: number }, []>(`SELECT COALESCE(MAX(id), 0) AS value FROM "${table}"`).get()!.value,
+      );
+      return {
+        project_name: barrier.project_name,
+        project_uuid: barrier.project_uuid,
+        db_path: barrier.db_path,
+        state_entries_max_id: max('state_entries'),
+        state_history_max_id: max('state_history'),
+        write_audit_log_max_id: max('write_audit_log'),
+        state_lineage_max_id: max('state_lineage'),
+      };
+    } finally {
+      db.close();
+    }
+  });
+  return {
+    format_version: 1,
+    migration_id: AGENT_IDENTITY_MIGRATION_ID,
+    semantic_plan_sha256: fixture.semanticPlanSha256,
+    generated_at: '2026-07-11T18:30:00Z',
+    executor_session_id: fixture.semanticPlan.executor_authority.executor_session_id,
+    director_attribution: fixture.semanticPlan.director_attribution,
+    barrier_after: barrierAfter,
+    results,
+  };
+}
+
+function writeFullStageDocumentEvidence(fixture: CliFixture): FullStageDocumentEvidence {
+  const stateModelRoot = fixture.projects.find(project => project.name === 'state-model')!.root;
+  const paths = {
+    semantic_markdown: join(fixture.runDir, 'semantic-plan.md'),
+    agent_state_current_guidance: join(stateModelRoot, 'agent-state.md'),
+    project_state_current_summary: join(stateModelRoot, 'project-state.md'),
+    sams_project_status: join(stateModelRoot, 'project-state.md'),
+    installation_documentation: join(stateModelRoot, 'sams-opencode-config', 'installation.md'),
+    initial_migration_documentation: join(stateModelRoot, 'sams-opencode-config', 'initial-migration.md'),
+    canonical_specification: join(stateModelRoot, 'Artifacts_Agents', 'SPEC-SAMS.md'),
+    specification_changelog: join(stateModelRoot, 'Artifacts_Agents', 'SPEC-SAMS-changelog.md'),
+  } as const;
+  for (const [key, path] of Object.entries(paths)) {
+    if (key === 'semantic_markdown' || existsSync(path)) continue;
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `# Fixture ${key}\n`);
+  }
+  const evidence: FullStageDocumentEvidence = {
+    format_version: 1,
+    migration_id: AGENT_IDENTITY_MIGRATION_ID,
+    semantic_plan_sha256: fixture.semanticPlanSha256,
+    evidence: Object.entries(paths).map(([key, path]) => ({
+      key: key as keyof typeof paths,
+      path,
+      sha256: sha256ExactBytes(readFileSync(path)),
+      status: 'PASS' as const,
+    })),
+  };
+  writeFileSync(join(fixture.runDir, 'document-evidence.json'), serializeDeterministicJson(evidence));
+  return evidence;
+}
+
+describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
+  test('strict command parsing requires exact flags, live acknowledgement, and no representative override', () => {
+    const digest = 'a'.repeat(64);
+    expect(() => parseAgentIdentityCliArgs(['apply', '--plan', 'p', '--approve-plan-sha256', digest, '--project', 'state-model']))
+      .toThrow('--live');
+    expect(() => parseAgentIdentityCliArgs(['rollback', '--plan', 'p', '--approve-plan-sha256', digest, '--project', 'state-model', '--live', '--representative', 'x']))
+      .toThrow('Unknown flag');
+    expect(() => parseAgentIdentityCliArgs(['prepare', '--targets', 't', '--semantic-plan', 's', '--approve-semantic-plan-sha256', digest, '--run-dir', 'r', '--live']))
+      .toThrow('Unknown flag');
+    expect(() => parseAgentIdentityCliArgs(['verify', '--plan', 'p', '--approve-plan-sha256', digest, '--stage', 'semantic']))
+      .toThrow('requires both semantic-plan flags');
+    expect(() => parseAgentIdentityCliArgs(['verify', '--plan', 'p', '--approve-plan-sha256', digest, '--stage', 'full']))
+      .toThrow('requires both semantic-plan flags');
+    const structured = parseAgentIdentityCliArgs([
+      'verify', '--plan', 'p', '--approve-plan-sha256', digest, '--stage', 'structured',
+    ]);
+    expect(structured.command).toBe('verify');
+    if (structured.command !== 'verify') throw new Error('unexpected command');
+    expect(structured.stage).toBe('structured');
+    expect(() => parseAgentIdentityCliArgs(['verify', '--plan', 'p', '--approve-plan-sha256', digest, '--stage', 'structured', '--semantic-plan', 's', '--approve-semantic-plan-sha256', digest]))
+      .toThrow('semantic-plan-independent');
+  });
+
+  test('CLI module import does not execute main', async () => {
+    const modulePath = resolve(import.meta.dir, '../../src/cli/agent-identity-migration.ts').replaceAll('\\', '/');
+    const process = Bun.spawn(['bun', '--eval', `await import(${JSON.stringify(modulePath)})`], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    expect(await process.exited).toBe(0);
+    expect(await new Response(process.stdout).text()).toBe('');
+    expect(await new Response(process.stderr).text()).toBe('');
+  });
+
+  test('semantic plan JSON/digest/Markdown are deterministic and exact-byte authoritative', async () => {
+    const fixture = await createFixture();
+    const first = finalizeSemanticPlan(fixture.semanticPlan);
+    const second = finalizeSemanticPlan({ ...fixture.semanticPlan, actions: [...fixture.semanticPlan.actions].reverse() });
+    expect(first.bytes).toEqual(second.bytes);
+    expect(first.sha256).toBe(second.sha256);
+    expect(first.markdownBytes).toEqual(second.markdownBytes);
+    expect(parseSemanticPlan(first.bytes).sha256).toBe(first.sha256);
+    const edited = Buffer.from(first.bytes);
+    edited[20] = edited[20]! === 97 ? 98 : 97;
+    expect(() => parseSemanticPlan(edited)).toThrow();
+    expect(() => parseSemanticPlan(Buffer.concat([Buffer.from(first.bytes), Buffer.from('\n')]))).toThrow();
+  });
+
+  test('prepare creates five snapshots and runs the manifest-only full rehearsal lifecycle', async () => {
+    const fixture = await createFixture();
+    const planSha = await prepareFixture(fixture);
+    expect(existsSync(join(fixture.runDir, 'snapshots', 'federation.db'))).toBe(true);
+    for (const name of PROJECT_NAMES) {
+      expect(existsSync(join(fixture.runDir, 'snapshots', `${name}.sams.db`))).toBe(true);
+    }
+    const report = JSON.parse(readFileSync(join(fixture.runDir, 'rehearsal', 'rehearsal-report.json'), 'utf8')) as {
+      status: string;
+      plan_sha256: string;
+      protected_fresh_unchanged: boolean;
+      lifecycle: string[];
+    };
+    expect(report.status).toBe('PASS');
+    expect(report.plan_sha256).toBe(planSha);
+    expect(report.protected_fresh_unchanged).toBe(true);
+    expect(report.lifecycle).toEqual([
+      'APPLIED', 'VERIFY_PASS', 'ALREADY_APPLIED', 'ROLLED_BACK',
+      'ALREADY_ROLLED_BACK', 'APPLIED', 'VERIFY_PASS',
+    ]);
+  });
+
+  test('prepare refuses stale run directories, wrong digest, and reviewed Markdown mismatch without snapshots', async () => {
+    const stale = await createFixture();
+    mkdirSync(stale.runDir);
+    await expect(runAgentIdentityCli(prepareArgs(stale))).rejects.toThrow('absent run directory');
+
+    const digest = await createFixture();
+    const wrong = prepareArgs(digest);
+    if (wrong.command !== 'prepare') throw new Error('unexpected command');
+    wrong.approvedSemanticPlanSha256 = '0'.repeat(64);
+    await expect(runAgentIdentityCli(wrong)).rejects.toThrow('approved digest');
+    expect(existsSync(digest.runDir)).toBe(false);
+
+    const markdown = await createFixture();
+    writeFileSync(join(markdown.root, 'approved-semantic-plan.md'), '# altered\n');
+    await expect(runAgentIdentityCli(prepareArgs(markdown))).rejects.toThrow('Markdown');
+    expect(existsSync(markdown.runDir)).toBe(false);
+  }, 20_000);
+
+  test('apply/verify/rollback require plan-bound PASS rehearsal and preserve Fresh', async () => {
+    const fixture = await createFixture();
+    const planSha = await prepareFixture(fixture);
+    const planPath = join(fixture.runDir, 'plan.json');
+    for (const project of PROJECT_NAMES) {
+      const result = await runAgentIdentityCli(parseAgentIdentityCliArgs([
+        'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
+        '--project', project, '--live',
+      ]));
+      expect(result.status).toBe('PASS');
+    }
+    const verifyResult = await runAgentIdentityCli(parseAgentIdentityCliArgs([
+      'verify', '--plan', planPath, '--approve-plan-sha256', planSha, '--stage', 'structured',
+    ]));
+    expect(verifyResult.status).toBe('PASS');
+    const context = fixture.projects.find(project => project.name === 'context-management')!;
+    const db = new Database(context.dbPath, { readonly: true });
+    try {
+      expect(db.query<{ cnt: number }, []>(
+        "SELECT COUNT(*) AS cnt FROM session_agents WHERE agent_id = 'principal-partner-fresh' COLLATE BINARY",
+      ).get()!.cnt).toBe(1);
+    } finally {
+      db.close();
+    }
+    const rollback = await runAgentIdentityCli(parseAgentIdentityCliArgs([
+      'rollback', '--plan', planPath, '--approve-plan-sha256', planSha,
+      '--project', 'state-model', '--live',
+    ]));
+    expect((rollback.details as { result: { outcome: string } }).result.outcome).toBe('ROLLED_BACK');
+    const noOp = await runAgentIdentityCli(parseAgentIdentityCliArgs([
+      'rollback', '--plan', planPath, '--approve-plan-sha256', planSha,
+      '--project', 'state-model', '--live',
+    ]));
+    expect((noOp.details as { result: { outcome: string } }).result.outcome).toBe('ALREADY_ROLLED_BACK');
+  });
+
+  test('apply rejects semantic edits, plan edits, and stale/mismatched rehearsal authority', async () => {
+    const fixture = await createFixture();
+    const planSha = await prepareFixture(fixture);
+    const planPath = join(fixture.runDir, 'plan.json');
+    const alteredPlan = Buffer.from(readFileSync(planPath));
+    alteredPlan[10] = alteredPlan[10]! === 97 ? 98 : 97;
+    writeFileSync(planPath, alteredPlan);
+    await expect(runAgentIdentityCli(parseAgentIdentityCliArgs([
+      'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
+      '--project', 'state-model', '--live',
+    ]))).rejects.toThrow('approved digest');
+
+    const rehearsal = await createFixture();
+    const rehearsalPlanSha = await prepareFixture(rehearsal);
+    const reportPath = join(rehearsal.runDir, 'rehearsal', 'rehearsal-report.json');
+    const report = JSON.parse(readFileSync(reportPath, 'utf8')) as Record<string, unknown>;
+    report.plan_sha256 = 'f'.repeat(64);
+    writeFileSync(reportPath, serializeDeterministicJson(report));
+    await expect(runAgentIdentityCli(parseAgentIdentityCliArgs([
+      'apply', '--plan', join(rehearsal.runDir, 'plan.json'),
+      '--approve-plan-sha256', rehearsalPlanSha, '--project', 'state-model', '--live',
+    ]))).rejects.toThrow('rehearsal PASS report');
+  }, 20_000);
+
+  test('read-only semantic verifier detects live/result/hash/lineage/follow-up mismatches', async () => {
+    const fixture = await createFixture();
+    const results = applySemanticFixture(fixture);
+    const planBytes = finalizeSemanticPlan(fixture.semanticPlan).bytes;
+    const resultBytes = serializeSemanticResults(results);
+    const targetsBytes = readFileSync(fixture.targetsPath);
+    const clean = verifySemanticDatabase({
+      semanticPlanBytes: planBytes,
+      approvedSemanticPlanSha256: fixture.semanticPlanSha256,
+      semanticResultsBytes: resultBytes,
+      targetsBytes,
+    });
+    expect(clean.passed).toBe(true);
+
+    const provenanceAction = fixture.semanticPlan.actions.find(action => action.disposition === 'SUPERSEDE')!;
+    const provenanceResult = results.results.find(
+      result => result.action_id === provenanceAction.action_id && result.disposition === 'SUPERSEDE',
+    )!;
+    if (provenanceAction.disposition !== 'SUPERSEDE' || provenanceResult.disposition !== 'SUPERSEDE') {
+      throw new Error('expected supersession provenance fixture');
+    }
+    const provenanceDb = new Database(provenanceAction.db_path, { readwrite: true });
+    try {
+      const mutations: Array<[string, string, string]> = [
+        ['actor_type', 'system', provenanceAction.approved_successor.actor_type],
+        ['actor_id', 'wrong-director', provenanceAction.approved_successor.actor_id],
+        ['executor_session_id', 'wrong-executor', provenanceAction.approved_successor.executor_session_id],
+        ['director_session_id', 'wrong-director-session', provenanceAction.approved_successor.director_session_id],
+      ];
+      for (const [field, wrongValue, approvedValue] of mutations) {
+        provenanceDb.query(`UPDATE state_entries SET "${field}" = ? WHERE entry_id = ?`)
+          .run(wrongValue, provenanceResult.successor_entry_id);
+        const mismatch = verifySemanticDatabase({
+          semanticPlanBytes: planBytes,
+          approvedSemanticPlanSha256: fixture.semanticPlanSha256,
+          semanticResultsBytes: resultBytes,
+          targetsBytes,
+        });
+        expect(mismatch.passed).toBe(false);
+        provenanceDb.query(`UPDATE state_entries SET "${field}" = ? WHERE entry_id = ?`)
+          .run(approvedValue, provenanceResult.successor_entry_id);
+      }
+      provenanceDb.query('UPDATE state_entries SET version = 1 WHERE entry_id = ?')
+        .run(provenanceResult.successor_entry_id);
+      const impossibleCompletedVersion = verifySemanticDatabase({
+        semanticPlanBytes: planBytes,
+        approvedSemanticPlanSha256: fixture.semanticPlanSha256,
+        semanticResultsBytes: resultBytes,
+        targetsBytes,
+      });
+      expect(impossibleCompletedVersion.passed).toBe(false);
+      provenanceDb.query('UPDATE state_entries SET version = 2 WHERE entry_id = ?')
+        .run(provenanceResult.successor_entry_id);
+    } finally {
+      provenanceDb.close();
+    }
+
+    const firstUpdate = fixture.semanticPlan.actions.find(action => action.disposition === 'UPDATE')!;
+    const firstUpdateResult = results.results.find(
+      result => result.action_id === firstUpdate.action_id && result.disposition === 'UPDATE',
+    )!;
+    if (firstUpdate.disposition !== 'UPDATE' || firstUpdateResult.disposition !== 'UPDATE') {
+      throw new Error('expected update evidence fixture');
+    }
+    const evidenceDb = new Database(firstUpdate.db_path, { readwrite: true });
+    try {
+      evidenceDb.query("UPDATE write_audit_log SET action = 'CREATE' WHERE id = ?")
+        .run(firstUpdateResult.audit_ids[0]!);
+    } finally {
+      evidenceDb.close();
+    }
+    const footprintMismatch = verifySemanticDatabase({
+      semanticPlanBytes: planBytes,
+      approvedSemanticPlanSha256: fixture.semanticPlanSha256,
+      semanticResultsBytes: resultBytes,
+      targetsBytes,
+    });
+    expect(footprintMismatch.passed).toBe(false);
+    expect(footprintMismatch.violations.some(value => value.includes('evidence footprint mismatch'))).toBe(true);
+    const evidenceRestore = new Database(firstUpdate.db_path, { readwrite: true });
+    try {
+      evidenceRestore.query("UPDATE write_audit_log SET action = 'UPDATE' WHERE id = ?")
+        .run(firstUpdateResult.audit_ids[0]!);
+    } finally {
+      evidenceRestore.close();
+    }
+
+    const db = new Database(firstUpdate.db_path, { readwrite: true });
+    try {
+      db.query("UPDATE state_entries SET tags = '[\"wrong\"]' WHERE entry_id = ?")
+        .run(firstUpdate.expected_after.entry_id);
+    } finally {
+      db.close();
+    }
+    const liveMismatch = verifySemanticDatabase({
+      semanticPlanBytes: planBytes,
+      approvedSemanticPlanSha256: fixture.semanticPlanSha256,
+      semanticResultsBytes: resultBytes,
+      targetsBytes,
+    });
+    expect(liveMismatch.passed).toBe(false);
+    expect(liveMismatch.violations.some(value => value.includes('UPDATE state mismatch'))).toBe(true);
+
+    const restore = new Database(firstUpdate.db_path, { readwrite: true });
+    try {
+      restore.query('UPDATE state_entries SET tags = ? WHERE entry_id = ?')
+        .run(JSON.stringify(firstUpdate.expected_after.tags), firstUpdate.expected_after.entry_id);
+    } finally {
+      restore.close();
+    }
+
+    const resultMismatch: SemanticResults = {
+      ...results,
+      results: results.results.map(result => result.action_id === firstUpdate.action_id && result.disposition === 'UPDATE'
+        ? { ...result, after: { ...result.after, title: 'wrong result title' } }
+        : result),
+    };
+    const resultMismatchCheck = verifySemanticDatabase({
+      semanticPlanBytes: planBytes,
+      approvedSemanticPlanSha256: fixture.semanticPlanSha256,
+      semanticResultsBytes: serializeSemanticResults(resultMismatch),
+      targetsBytes,
+    });
+    expect(resultMismatchCheck.passed).toBe(false);
+    expect(resultMismatchCheck.violations.some(value => value.includes('UPDATE state mismatch'))).toBe(true);
+    expect(() => verifySemanticDatabase({
+      semanticPlanBytes: planBytes,
+      approvedSemanticPlanSha256: fixture.semanticPlanSha256,
+      semanticResultsBytes: Buffer.concat([Buffer.from(resultBytes), Buffer.from('\n')]),
+      targetsBytes,
+    })).toThrow();
+
+    const contentDb = new Database(firstUpdate.db_path, { readwrite: true });
+    try {
+      contentDb.query('UPDATE state_entries SET content = ? WHERE entry_id = ?')
+        .run('tampered content without matching hash', firstUpdate.expected_after.entry_id);
+    } finally {
+      contentDb.close();
+    }
+    const contentMismatch = verifySemanticDatabase({
+      semanticPlanBytes: planBytes,
+      approvedSemanticPlanSha256: fixture.semanticPlanSha256,
+      semanticResultsBytes: resultBytes,
+      targetsBytes,
+    });
+    expect(contentMismatch.passed).toBe(false);
+    expect(contentMismatch.violations.some(value => value.includes('UPDATE state mismatch'))).toBe(true);
+    const contentRestore = new Database(firstUpdate.db_path, { readwrite: true });
+    try {
+      contentRestore.query('UPDATE state_entries SET content = ? WHERE entry_id = ?')
+        .run(firstUpdate.expected_after.content, firstUpdate.expected_after.entry_id);
+    } finally {
+      contentRestore.close();
+    }
+
+    const supersedeAction = fixture.semanticPlan.actions.find(action => action.disposition === 'SUPERSEDE')!;
+    const lineageDb = new Database(supersedeAction.db_path, { readwrite: true });
+    try {
+      lineageDb.query(
+        `DELETE FROM state_lineage
+          WHERE synthesized_state_entry_id = (
+            SELECT id FROM state_entries WHERE entry_id = ?
+          )`,
+      ).run(`${supersedeAction.project_name}:profile-successor`);
+    } finally {
+      lineageDb.close();
+    }
+    const lineageMismatch = verifySemanticDatabase({
+      semanticPlanBytes: planBytes,
+      approvedSemanticPlanSha256: fixture.semanticPlanSha256,
+      semanticResultsBytes: resultBytes,
+      targetsBytes,
+    });
+    expect(lineageMismatch.passed).toBe(false);
+    expect(lineageMismatch.violations.some(value => value.includes('lineage mismatch'))).toBe(true);
+    expect(lineageMismatch.recoveryRequiredActionIds).not.toContain(supersedeAction.action_id);
+
+    const supersedeResult = results.results.find(result => result.disposition === 'SUPERSEDE')!;
+    let incompleteHistoryMax = 0;
+    let incompleteAuditMax = 0;
+    const recoveryDb = new Database(supersedeAction.db_path, { readwrite: true });
+    try {
+      recoveryDb.query(
+        `INSERT INTO state_lineage
+           (id, synthesized_state_entry_id, source_state_entry_id, source_session_id, contribution_type)
+         VALUES (?,
+           (SELECT id FROM state_entries WHERE entry_id = ?),
+           (SELECT id FROM state_entries WHERE entry_id = ?),
+           ?, 'primary')`,
+      ).run(
+        supersedeResult.lineage.id,
+        supersedeResult.successor_entry_id,
+        supersedeAction.expected_before.entry_id,
+        fixture.semanticPlan.executor_authority.expected_audit_session_id,
+      );
+      recoveryDb.query(
+        `UPDATE state_entries
+            SET version = 1, tags = ?
+          WHERE entry_id = ?`,
+      ).run(JSON.stringify(supersedeAction.inherited_tags), supersedeResult.successor_entry_id);
+      recoveryDb.query('DELETE FROM state_history WHERE id = ?').run(supersedeResult.history_ids[2]!);
+      recoveryDb.query('DELETE FROM write_audit_log WHERE id = ?').run(supersedeResult.audit_ids[2]!);
+      incompleteHistoryMax = Number(recoveryDb.query<{ value: number }, []>(
+        'SELECT COALESCE(MAX(id), 0) AS value FROM state_history',
+      ).get()!.value);
+      incompleteAuditMax = Number(recoveryDb.query<{ value: number }, []>(
+        'SELECT COALESCE(MAX(id), 0) AS value FROM write_audit_log',
+      ).get()!.value);
+    } finally {
+      recoveryDb.close();
+    }
+    const incompleteSuccessor = {
+      ...supersedeResult.successor_after,
+      version: 1,
+      tags: supersedeAction.inherited_tags,
+    };
+    const incomplete: SemanticResults = {
+      ...results,
+      barrier_after: results.barrier_after.map(barrier => barrier.project_name === supersedeAction.project_name
+        ? {
+            ...barrier,
+            state_history_max_id: incompleteHistoryMax,
+            write_audit_log_max_id: incompleteAuditMax,
+          }
+        : barrier),
+      results: results.results.map(result => result.action_id === supersedeResult.action_id && result.disposition === 'SUPERSEDE'
+        ? {
+            ...result,
+            status: 'SUPERSEDED_METADATA_INCOMPLETE',
+            follow_up_complete: false,
+            successor_after: incompleteSuccessor,
+            history_ids: result.history_ids.slice(0, 2),
+            audit_ids: result.audit_ids.slice(0, 2),
+          }
+        : result),
+    };
+    const baseGuardDb = new Database(supersedeAction.db_path, { readwrite: true });
+    try {
+      const nonRecoverableMutations: Array<[string, string | number, string | number]> = [
+        ['tags', JSON.stringify(['wrong-base-tags']), JSON.stringify(supersedeAction.inherited_tags)],
+        ['injection_priority', 'SEARCH_AVAILABLE', supersedeAction.approved_successor.injection_priority],
+        ['foundational', 0, supersedeAction.approved_successor.foundational ? 1 : 0],
+        ['metadata', JSON.stringify({ wrong: true }), supersedeAction.approved_successor.metadata_json ?? 'null'],
+      ];
+      for (const [field, wrongValue, approvedValue] of nonRecoverableMutations) {
+        baseGuardDb.query(`UPDATE state_entries SET "${field}" = ? WHERE entry_id = ?`)
+          .run(wrongValue, supersedeResult.successor_entry_id);
+        const rejectedRecovery = verifySemanticDatabase({
+          semanticPlanBytes: planBytes,
+          approvedSemanticPlanSha256: fixture.semanticPlanSha256,
+          semanticResultsBytes: serializeSemanticResults(incomplete),
+          targetsBytes,
+        });
+        expect(rejectedRecovery.recoveryRequiredActionIds).not.toContain(supersedeResult.action_id);
+        baseGuardDb.query(`UPDATE state_entries SET "${field}" = ? WHERE entry_id = ?`)
+          .run(approvedValue, supersedeResult.successor_entry_id);
+      }
+    } finally {
+      baseGuardDb.close();
+    }
+    const incompleteCheck = verifySemanticDatabase({
+      semanticPlanBytes: planBytes,
+      approvedSemanticPlanSha256: fixture.semanticPlanSha256,
+      semanticResultsBytes: serializeSemanticResults(incomplete),
+      targetsBytes,
+    });
+    expect(incompleteCheck.passed).toBe(false);
+    expect(incompleteCheck.recoveryRequiredActionIds).toContain(supersedeResult.action_id);
+
+    let recoveredHistoryId = 0;
+    let recoveredAuditId = 0;
+    let recoveredHistoryMax = 0;
+    let recoveredAuditMax = 0;
+    const recoveredDb = new Database(supersedeAction.db_path, { readwrite: true });
+    try {
+      recoveredDb.query(
+        `UPDATE state_entries
+            SET version = 2, tags = ?
+          WHERE entry_id = ?`,
+      ).run(
+        JSON.stringify(supersedeAction.follow_up.tags),
+        supersedeResult.successor_entry_id,
+      );
+      recoveredHistoryId = insertHistoryEvidence({
+        db: recoveredDb,
+        entryId: supersedeResult.successor_entry_id,
+        sequence: 2,
+        field: 'tags',
+        oldValue: JSON.stringify(supersedeAction.inherited_tags),
+        newValue: JSON.stringify(supersedeAction.follow_up.tags),
+        reason: supersedeAction.reason,
+      });
+      recoveredAuditId = insertAuditEvidence({
+        db: recoveredDb,
+        entryId: supersedeResult.successor_entry_id,
+        action: 'UPDATE',
+        reason: 'Updated fields: tags',
+      });
+      recoveredHistoryMax = Number(recoveredDb.query<{ value: number }, []>(
+        'SELECT COALESCE(MAX(id), 0) AS value FROM state_history',
+      ).get()!.value);
+      recoveredAuditMax = Number(recoveredDb.query<{ value: number }, []>(
+        'SELECT COALESCE(MAX(id), 0) AS value FROM write_audit_log',
+      ).get()!.value);
+    } finally {
+      recoveredDb.close();
+    }
+    const recovered: SemanticResults = {
+      ...results,
+      barrier_after: results.barrier_after.map(barrier => barrier.project_name === supersedeAction.project_name
+        ? {
+            ...barrier,
+            state_history_max_id: recoveredHistoryMax,
+            write_audit_log_max_id: recoveredAuditMax,
+          }
+        : barrier),
+      results: results.results.map(result => result.action_id === supersedeResult.action_id && result.disposition === 'SUPERSEDE'
+        ? {
+            ...result,
+            status: 'RECOVERED',
+            follow_up_complete: true,
+            history_ids: [...result.history_ids.slice(0, 2), recoveredHistoryId],
+            audit_ids: [...result.audit_ids.slice(0, 2), recoveredAuditId],
+          }
+        : result),
+    };
+    const recoveredCheck = verifySemanticDatabase({
+      semanticPlanBytes: planBytes,
+      approvedSemanticPlanSha256: fixture.semanticPlanSha256,
+      semanticResultsBytes: serializeSemanticResults(recovered),
+      targetsBytes,
+    });
+    expect(recoveredCheck.passed).toBe(true);
+    expect(recoveredCheck.recoveryRequiredActionIds).toEqual([]);
+  });
+
+  test('supersede recovery is never recommended across duplicate successor/profile structure', async () => {
+    const fixture = await createFixture();
+    const results = applySemanticFixture(fixture);
+    const action = fixture.semanticPlan.actions.find(action => action.disposition === 'SUPERSEDE')!;
+    const result = results.results.find(
+      result => result.action_id === action.action_id && result.disposition === 'SUPERSEDE',
+    )!;
+    if (action.disposition !== 'SUPERSEDE' || result.disposition !== 'SUPERSEDE') {
+      throw new Error('expected supersede fixture');
+    }
+    const db = new Database(action.db_path, { readwrite: true });
+    try {
+      db.query(
+        `UPDATE state_entries
+            SET tags = ?, injection_priority = 'SEARCH_AVAILABLE', foundational = 0
+          WHERE entry_id = ?`,
+      ).run(JSON.stringify(action.inherited_tags), result.successor_entry_id);
+      insertStateEntry({
+        db,
+        entryId: `${action.project_name}:duplicate-current-profile`,
+        content: 'Structurally conflicting current profile',
+        section: 'Performance Patterns',
+        subjectId: AGENT_IDENTITY_TARGET,
+        tags: [AGENT_IDENTITY_TARGET],
+        priority: 'ALWAYS_LOADED',
+        foundational: true,
+        actorId: DIRECTOR_ACTOR_ID,
+        executorSessionId: EXECUTOR_SESSION_ID,
+        directorSessionId: DIRECTOR_SESSION_ID,
+      });
+    } finally {
+      db.close();
+    }
+    const check = verifySemanticDatabase({
+      semanticPlanBytes: finalizeSemanticPlan(fixture.semanticPlan).bytes,
+      approvedSemanticPlanSha256: fixture.semanticPlanSha256,
+      semanticResultsBytes: serializeSemanticResults(results),
+      targetsBytes: readFileSync(fixture.targetsPath),
+    });
+    expect(check.passed).toBe(false);
+    expect(check.recoveryRequiredActionIds).not.toContain(action.action_id);
+  });
+
+  test('semantic authority rejects unknown fields, duplicate candidates, wrong targets, bad watermark, and valid byte edits under an old digest', async () => {
+    const fixture = await createFixture();
+    const artifact = finalizeSemanticPlan(fixture.semanticPlan);
+    const unknown = JSON.parse(new TextDecoder().decode(artifact.bytes)) as Record<string, unknown>;
+    unknown.unapproved = true;
+    expect(() => parseSemanticPlan(serializeDeterministicJson(unknown))).toThrow();
+
+    const duplicate = structuredClone(fixture.semanticPlan);
+    duplicate.actions[1]!.candidate_key = duplicate.actions[0]!.candidate_key;
+    expect(() => finalizeSemanticPlan(duplicate)).toThrow('duplicate project/candidate keys');
+
+    const inconsistentAttribution = structuredClone(fixture.semanticPlan);
+    inconsistentAttribution.executor_authority.expected_audit_session_id = 'not-the-approved-director-session';
+    expect(() => finalizeSemanticPlan(inconsistentAttribution)).toThrow('audit authority must match director attribution');
+
+    const missingWatermark = structuredClone(fixture.semanticPlan);
+    const profile = missingWatermark.actions.find(action => action.disposition === 'SUPERSEDE')!;
+    if (profile.disposition !== 'SUPERSEDE') throw new Error('expected SUPERSEDE');
+    profile.follow_up.tags = [AGENT_IDENTITY_TARGET];
+    profile.approved_successor.tags = [AGENT_IDENTITY_TARGET];
+    expect(() => finalizeSemanticPlan(missingWatermark)).toThrow('synthesis watermark');
+
+    const offTarget = structuredClone(fixture.semanticPlan);
+    const stateBarrier = offTarget.semantic_barriers.find(barrier => barrier.project_name === 'state-model')!;
+    const roguePath = join(fixture.root, 'rogue', 'sams.db');
+    stateBarrier.db_path = roguePath;
+    for (const action of offTarget.actions) {
+      if (action.project_name === 'state-model') action.db_path = roguePath;
+    }
+    const offTargetArtifact = finalizeSemanticPlan(offTarget);
+    const targets = JSON.parse(readFileSync(fixture.targetsPath, 'utf8')) as TargetsManifest;
+    expect(() => validateSemanticPlanAgainstTargets(offTargetArtifact.plan, targets)).toThrow('approved target');
+
+    const validEdit = structuredClone(fixture.semanticPlan);
+    validEdit.actions[0]!.reason = 'A different but schema-valid approved reason';
+    const editedArtifact = finalizeSemanticPlan(validEdit);
+    expect(parseSemanticPlan(editedArtifact.bytes).sha256).toBe(editedArtifact.sha256);
+    expect(editedArtifact.sha256).not.toBe(fixture.semanticPlanSha256);
+    writeFileSync(fixture.semanticPlanPath, editedArtifact.bytes);
+    writeFileSync(join(fixture.root, 'approved-semantic-plan.md'), editedArtifact.markdownBytes);
+    await expect(runAgentIdentityCli(prepareArgs(fixture))).rejects.toThrow('approved digest');
+    expect(existsSync(fixture.runDir)).toBe(false);
+  });
+
+  test('semantic preflight binds expected-before rows, barriers, and scoped NO_ACTION absence guards', async () => {
+    const cleanFixture = await createFixture();
+    const paths = Object.fromEntries(cleanFixture.projects.map(project => [project.name, project.dbPath])) as Record<ProjectName, string>;
+    const clean = preflightSemanticPlanDatabases({
+      semanticPlanBytes: finalizeSemanticPlan(cleanFixture.semanticPlan).bytes,
+      approvedSemanticPlanSha256: cleanFixture.semanticPlanSha256,
+      targetsBytes: readFileSync(cleanFixture.targetsPath),
+      databasePaths: paths,
+    });
+    expect(clean.passed).toBe(true);
+
+    const opencode = cleanFixture.projects.find(project => project.name === 'opencode-pr')!;
+    const rogueProfileDb = new Database(opencode.dbPath, { readwrite: true });
+    try {
+      insertStateEntry({
+        db: rogueProfileDb,
+        entryId: 'opencode-pr:different-id-same-prohibited-profile',
+        content: 'A differently-IDed profile prohibited by the NO_ACTION scope',
+        section: 'Performance Patterns',
+        subjectId: AGENT_IDENTITY_TARGET,
+        tags: [AGENT_IDENTITY_TARGET],
+      });
+    } finally {
+      rogueProfileDb.close();
+    }
+    const guardMismatch = preflightSemanticPlanDatabases({
+      semanticPlanBytes: finalizeSemanticPlan(cleanFixture.semanticPlan).bytes,
+      approvedSemanticPlanSha256: cleanFixture.semanticPlanSha256,
+      targetsBytes: readFileSync(cleanFixture.targetsPath),
+      databasePaths: paths,
+    });
+    expect(guardMismatch.passed).toBe(false);
+    expect(guardMismatch.violations.some(value => value.includes('scoped absence guard mismatch'))).toBe(true);
+
+    const staleFixture = await createFixture();
+    const stalePaths = Object.fromEntries(staleFixture.projects.map(project => [project.name, project.dbPath])) as Record<ProjectName, string>;
+    const firstUpdate = staleFixture.semanticPlan.actions.find(action => action.disposition === 'UPDATE')!;
+    const staleDb = new Database(firstUpdate.db_path, { readwrite: true });
+    try {
+      const changedContent = 'Changed after semantic plan approval';
+      staleDb.query('UPDATE state_entries SET content = ?, content_hash = ? WHERE entry_id = ?')
+        .run(changedContent, computeContentHash(changedContent), firstUpdate.expected_before.entry_id);
+    } finally {
+      staleDb.close();
+    }
+    const expectedBeforeMismatch = preflightSemanticPlanDatabases({
+      semanticPlanBytes: finalizeSemanticPlan(staleFixture.semanticPlan).bytes,
+      approvedSemanticPlanSha256: staleFixture.semanticPlanSha256,
+      targetsBytes: readFileSync(staleFixture.targetsPath),
+      databasePaths: stalePaths,
+    });
+    expect(expectedBeforeMismatch.passed).toBe(false);
+    expect(expectedBeforeMismatch.violations.some(value => value.includes('expected-before mismatch'))).toBe(true);
+  }, 15_000);
+
+  test('verification opener is engine-readonly and leaves disposable source state unchanged', async () => {
+    const fixture = await createFixture();
+    const project = fixture.projects[0]!;
+    const connection = openExistingDatabaseReadOnlyForVerification({ path: project.dbPath, kind: 'project' });
+    try {
+      const before = connection.db.query<{ value: string }, []>(
+        "SELECT value FROM project_meta WHERE key = 'project_uuid'",
+      ).get()!.value;
+      expect(() => connection.db.exec("UPDATE project_meta SET value = 'mutated' WHERE key = 'project_uuid'"))
+        .toThrow();
+      const after = connection.db.query<{ value: string }, []>(
+        "SELECT value FROM project_meta WHERE key = 'project_uuid'",
+      ).get()!.value;
+      expect(after).toBe(before);
+    } finally {
+      closeExactSnapshotConnection(connection);
+    }
+  });
+
+  test('governed state tools emit the provenance and evidence footprints required by semantic verification', async () => {
+    const fixture = await createFixture();
+    const project = fixture.projects.find(item => item.name === 'state-model')!;
+    const db = new Database(project.dbPath, { readwrite: true });
+    const context = stateManagerSessionContext(project.root);
+    try {
+      const updateAction = fixture.semanticPlan.actions.find(
+        action => action.disposition === 'UPDATE' && action.project_name === project.name,
+      )!;
+      if (updateAction.disposition !== 'UPDATE') throw new Error('expected UPDATE');
+      await updateEntry(db, {
+        entry_id: updateAction.expected_before.entry_id,
+        version: updateAction.expected_before.version,
+        tags: updateAction.expected_after.tags,
+        subject_type: 'agent',
+        subject_id: AGENT_IDENTITY_TARGET,
+        reason: updateAction.reason,
+        on_behalf_of_session_id: DIRECTOR_SESSION_ID,
+        on_behalf_of_actor_type: 'principal-partner',
+        on_behalf_of_actor_id: DIRECTOR_ACTOR_ID,
+      }, null, context);
+      const updateHistory = db.query<{ field_changed: string }, [string]>(
+        `SELECT sh.field_changed FROM state_history sh
+          JOIN state_entries se ON se.id = sh.state_entry_id
+         WHERE se.entry_id = ? ORDER BY sh.id`,
+      ).all(updateAction.expected_before.entry_id).map(row => row.field_changed);
+      expect(updateHistory).toEqual(['tags', 'subject_id']);
+      const updateAudit = db.query<{ action: string; decision_reason: string; actor_id: string; session_id: string }, [string]>(
+        `SELECT wal.action, wal.decision_reason, wal.actor_id, wal.session_id
+           FROM write_audit_log wal JOIN state_entries se ON se.id = wal.target_state_entry_id
+          WHERE se.entry_id = ? ORDER BY wal.id`,
+      ).all(updateAction.expected_before.entry_id);
+      expect(updateAudit).toEqual([{
+        action: 'UPDATE',
+        decision_reason: 'Updated fields: tags, subject_id',
+        actor_id: DIRECTOR_ACTOR_ID,
+        session_id: DIRECTOR_SESSION_ID,
+      }]);
+
+      const supersedeAction = fixture.semanticPlan.actions.find(
+        action => action.disposition === 'SUPERSEDE' && action.project_name === project.name,
+      )!;
+      if (supersedeAction.disposition !== 'SUPERSEDE') throw new Error('expected SUPERSEDE');
+      const superseded = await supersedeEntry(db, {
+        entry_id: supersedeAction.expected_before.entry_id,
+        new_content: supersedeAction.approved_successor.content,
+        reason: supersedeAction.reason,
+        type: 'agent_state',
+        title: supersedeAction.approved_successor.title ?? undefined,
+        section: supersedeAction.approved_successor.section ?? undefined,
+        injection_priority: 'ALWAYS_LOADED',
+        confidence: supersedeAction.approved_successor.confidence,
+        epistemic_status: 'verified',
+        subject_type: 'agent',
+        subject_id: AGENT_IDENTITY_TARGET,
+        on_behalf_of_session_id: DIRECTOR_SESSION_ID,
+        on_behalf_of_actor_type: 'principal-partner',
+        on_behalf_of_actor_id: DIRECTOR_ACTOR_ID,
+      }, null, context);
+      await updateEntry(db, {
+        entry_id: superseded.new_entry_id,
+        version: 1,
+        tags: supersedeAction.follow_up.tags,
+        injection_priority: 'ALWAYS_LOADED',
+        foundational: true,
+        reason: supersedeAction.reason,
+        on_behalf_of_session_id: DIRECTOR_SESSION_ID,
+        on_behalf_of_actor_type: 'principal-partner',
+        on_behalf_of_actor_id: DIRECTOR_ACTOR_ID,
+      }, null, context);
+      const supersedeAudit = db.query<{ entry_id: string; action: string }, [string, string]>(
+        `SELECT se.entry_id, wal.action FROM write_audit_log wal
+          JOIN state_entries se ON se.id = wal.target_state_entry_id
+         WHERE se.entry_id IN (?, ?) ORDER BY wal.id`,
+      ).all(supersedeAction.expected_before.entry_id, superseded.new_entry_id);
+      expect(supersedeAudit).toEqual([
+        { entry_id: supersedeAction.expected_before.entry_id, action: 'SUPERSEDE' },
+        { entry_id: superseded.new_entry_id, action: 'CREATE' },
+        { entry_id: superseded.new_entry_id, action: 'UPDATE' },
+      ]);
+      const successorProvenance = db.query<{
+        actor_id: string;
+        executor_session_id: string;
+        director_session_id: string;
+      }, [string]>(
+        'SELECT actor_id, executor_session_id, director_session_id FROM state_entries WHERE entry_id = ?',
+      ).get(superseded.new_entry_id)!;
+      expect(successorProvenance).toEqual({
+        actor_id: DIRECTOR_ACTOR_ID,
+        executor_session_id: EXECUTOR_SESSION_ID,
+        director_session_id: DIRECTOR_SESSION_ID,
+      });
+
+      const created = await writeEntry(db, {
+        type: 'agent_state',
+        title: 'Governed Partner-Opus profile',
+        content: 'Governed bootstrap profile content',
+        section: 'Performance Patterns',
+        tags: [AGENT_IDENTITY_TARGET, 'last_synthesized_at:2026-07-11T12:00:00-06:00'],
+        subject_type: 'agent',
+        subject_id: AGENT_IDENTITY_TARGET,
+        epistemic_status: 'verified',
+        confidence: 0.8,
+        foundational: true,
+        injection_priority: 'ALWAYS_LOADED',
+        skip_audn: true,
+        on_behalf_of_session_id: DIRECTOR_SESSION_ID,
+        on_behalf_of_actor_type: 'principal-partner',
+        on_behalf_of_actor_id: DIRECTOR_ACTOR_ID,
+      }, null, context);
+      const bootstrapAudit = db.query<{ action: string; decision_reason: string }, [string]>(
+        `SELECT wal.action, wal.decision_reason FROM write_audit_log wal
+          JOIN state_entries se ON se.id = wal.target_state_entry_id
+         WHERE se.entry_id = ?`,
+      ).get(created.entry_id)!;
+      expect(bootstrapAudit).toEqual({
+        action: 'CREATE',
+        decision_reason: 'New entry created via sams_write pipeline',
+      });
+      const bootstrapProvenance = db.query<{
+        actor_id: string;
+        executor_session_id: string;
+        director_session_id: string;
+      }, [string]>(
+        'SELECT actor_id, executor_session_id, director_session_id FROM state_entries WHERE entry_id = ?',
+      ).get(created.entry_id)!;
+      expect(bootstrapProvenance).toEqual({
+        actor_id: DIRECTOR_ACTOR_ID,
+        executor_session_id: EXECUTOR_SESSION_ID,
+        director_session_id: DIRECTOR_SESSION_ID,
+      });
+    } finally {
+      expect(db.inTransaction).toBe(false);
+      // bun:sqlite can defer releasing Windows handles held by cached query
+      // statements. Request a graceful close, collect statement wrappers, and
+      // let the native close complete before the fixture tree is removed.
+      db.close(false);
+      Bun.gc(true);
+      await Bun.sleep(1_000);
+    }
+  }, 15_000);
+
+  test('BOOTSTRAP is candidate-bound and closed-world semantic barriers reject extra writes', async () => {
+    const fixture = await createFixture();
+    authorizeBootstrapDecision(fixture);
+    const results = applySemanticFixture(fixture);
+    const planBytes = finalizeSemanticPlan(fixture.semanticPlan).bytes;
+    const targetsBytes = readFileSync(fixture.targetsPath);
+    const clean = verifySemanticDatabase({
+      semanticPlanBytes: planBytes,
+      approvedSemanticPlanSha256: fixture.semanticPlanSha256,
+      semanticResultsBytes: serializeSemanticResults(results),
+      targetsBytes,
+    });
+    expect(clean.passed).toBe(true);
+
+    const bootstrap = results.results.find(result => result.disposition === 'BOOTSTRAP')!;
+    const wrongCreated: SemanticResults = {
+      ...results,
+      results: results.results.map(result => result.disposition === 'BOOTSTRAP'
+        ? { ...result, created_entry_id: `${result.created_entry_id}-wrong` }
+        : result),
+    };
+    const wrongCreatedCheck = verifySemanticDatabase({
+      semanticPlanBytes: planBytes,
+      approvedSemanticPlanSha256: fixture.semanticPlanSha256,
+      semanticResultsBytes: serializeSemanticResults(wrongCreated),
+      targetsBytes,
+    });
+    expect(wrongCreatedCheck.passed).toBe(false);
+    expect(wrongCreatedCheck.violations.some(value => value.includes('BOOTSTRAP state mismatch'))).toBe(true);
+
+    const project = fixture.projects.find(item => item.name === bootstrap.project_name)!;
+    const db = new Database(project.dbPath, { readwrite: true });
+    let extraAuditId = 0;
+    try {
+      const targetId = db.query<{ id: number }, [string]>('SELECT id FROM state_entries WHERE entry_id = ?')
+        .get(bootstrap.created_entry_id)!.id;
+      const extra = db.query(
+        `INSERT INTO write_audit_log
+           (action, target_state_entry_id, decision_reason, actor_type, actor_id, session_id, processing_tier)
+         VALUES ('UPDATE', ?, 'unapproved extra write', 'agent', 'Principal-GPT', 'fixture-session', 'rule_based')
+         RETURNING id`,
+      ).get(targetId) as { id: number };
+      extraAuditId = Number(extra.id);
+    } finally {
+      db.close();
+    }
+    const extraWrite: SemanticResults = {
+      ...results,
+      barrier_after: results.barrier_after.map(barrier => barrier.project_name === project.name
+        ? { ...barrier, write_audit_log_max_id: extraAuditId }
+        : barrier),
+    };
+    const extraWriteCheck = verifySemanticDatabase({
+      semanticPlanBytes: planBytes,
+      approvedSemanticPlanSha256: fixture.semanticPlanSha256,
+      semanticResultsBytes: serializeSemanticResults(extraWrite),
+      targetsBytes,
+    });
+    expect(extraWriteCheck.passed).toBe(false);
+    expect(extraWriteCheck.violations.some(value => value.includes('unapproved rows'))).toBe(true);
+  });
+
+  test('semantic and full CLI stages verify exact results and canonical document evidence', async () => {
+    const fixture = await createFixture();
+    const planSha = await prepareFixture(fixture);
+    const planPath = join(fixture.runDir, 'plan.json');
+    for (const project of PROJECT_NAMES) {
+      await runAgentIdentityCli(parseAgentIdentityCliArgs([
+        'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
+        '--project', project, '--live',
+      ]));
+    }
+    const results = applySemanticFixture(fixture);
+    writeFileSync(join(fixture.runDir, 'semantic-results.json'), serializeSemanticResults(results));
+
+    const semantic = await runAgentIdentityCli(parseAgentIdentityCliArgs([
+      'verify', '--plan', planPath, '--approve-plan-sha256', planSha,
+      '--stage', 'semantic', '--semantic-plan', fixture.semanticPlanPath,
+      '--approve-semantic-plan-sha256', fixture.semanticPlanSha256,
+    ]));
+    expect(semantic.status).toBe('PASS');
+
+    const evidence = writeFullStageDocumentEvidence(fixture);
+    const falseEvidence: FullStageDocumentEvidence = {
+      ...evidence,
+      evidence: evidence.evidence.map(item => ({
+        ...item,
+        path: fixture.semanticPlanPath,
+        sha256: sha256ExactBytes(readFileSync(fixture.semanticPlanPath)),
+      })),
+    };
+    const stateModelRoot = fixture.projects.find(project => project.name === 'state-model')!.root;
+    const falseViolations = verifyFullStageDocumentEvidence(falseEvidence, {
+      runDir: fixture.runDir,
+      stateModelRoot,
+      semanticPlanMarkdownBytes: finalizeSemanticPlan(fixture.semanticPlan).markdownBytes,
+    });
+    expect(falseViolations.some(value => value.includes('canonical approved path'))).toBe(true);
+
+    const evidencePath = join(fixture.runDir, 'document-evidence.json');
+    const canonicalEvidenceBytes = readFileSync(evidencePath);
+    writeFileSync(evidencePath, Buffer.concat([canonicalEvidenceBytes, Buffer.from('\n')]));
+    await expect(runAgentIdentityCli(parseAgentIdentityCliArgs([
+      'verify', '--plan', planPath, '--approve-plan-sha256', planSha,
+      '--stage', 'full', '--semantic-plan', fixture.semanticPlanPath,
+      '--approve-semantic-plan-sha256', fixture.semanticPlanSha256,
+    ]))).rejects.toThrow('deterministic byte form');
+    writeFileSync(evidencePath, canonicalEvidenceBytes);
+
+    const full = await runAgentIdentityCli(parseAgentIdentityCliArgs([
+      'verify', '--plan', planPath, '--approve-plan-sha256', planSha,
+      '--stage', 'full', '--semantic-plan', fixture.semanticPlanPath,
+      '--approve-semantic-plan-sha256', fixture.semanticPlanSha256,
+    ]));
+    expect(full.status).toBe('PASS');
+    const persisted = JSON.parse(readFileSync(join(fixture.runDir, 'verify', 'verify-full.json'), 'utf8')) as {
+      document_evidence: { sha256: string };
+    };
+    expect(persisted.document_evidence.sha256).toBe(
+      sha256ExactBytes(readFileSync(evidencePath)),
+    );
+  }, 30_000);
+});
