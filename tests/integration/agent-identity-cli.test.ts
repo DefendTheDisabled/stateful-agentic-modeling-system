@@ -11,6 +11,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -49,6 +50,8 @@ import {
 } from '../../src/migration/agent-identity.js';
 import {
   closeExactSnapshotConnection,
+  inspectOpenDatabaseForExactSnapshot,
+  openExistingDatabaseForExactSnapshot,
   openExistingDatabaseReadOnlyForVerification,
 } from '../../src/migration/exact-snapshot.js';
 import {
@@ -2139,6 +2142,275 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       Bun.gc(true);
       await Bun.sleep(1_000);
     }
+  }, 15_000);
+
+  test('direct governed core preserves exact-existing migration footprints without plugin initialization', async () => {
+    const fixture = await createFixture();
+    const project = fixture.projects.find(item => item.name === 'state-model')!;
+    const runnerAgentId = 'cp060-deterministic-migration-runner';
+    const runnerAttemptSessionId = 'cp060-deterministic-migration-runner:fixture-attempt-001';
+    const runnerContext: SessionContext = {
+      ...stateManagerSessionContext(project.root),
+      session_id: runnerAttemptSessionId,
+      agent_name: runnerAgentId,
+    };
+    const directorAttribution = {
+      on_behalf_of_session_id: DIRECTOR_SESSION_ID,
+      on_behalf_of_actor_type: 'principal-partner' as const,
+      on_behalf_of_actor_id: DIRECTOR_ACTOR_ID,
+    };
+    const connection = openExistingDatabaseForExactSnapshot({
+      path: project.dbPath,
+      kind: 'project',
+    });
+    const db = connection.db;
+    const metaValue = (key: string): string | null => db.query<{ value: string }, [string]>(
+      'SELECT value FROM project_meta WHERE key = ?',
+    ).get(key)?.value ?? null;
+    const maxId = (table: 'state_history' | 'write_audit_log' | 'state_lineage'): number => Number(
+      db.query<{ value: number }, []>(`SELECT COALESCE(MAX(id), 0) AS value FROM "${table}"`).get()!.value,
+    );
+
+    try {
+      const beforeInspection = inspectOpenDatabaseForExactSnapshot(connection, {
+        expectedProjectUuid: project.uuid,
+        expectedSchemaVersion: 10,
+      });
+      const beforeSequence = Number(metaValue('entry_sequence'));
+      const beforeBackupCounter = Number(metaValue('backup_change_counter'));
+      const beforeSessionCounter = metaValue('session_counter');
+      const beforeHistoryId = maxId('state_history');
+      const beforeAuditId = maxId('write_audit_log');
+      const beforeLineageId = maxId('state_lineage');
+
+      const updateAction = fixture.semanticPlan.actions.find(
+        action => action.disposition === 'UPDATE' && action.project_name === project.name,
+      )!;
+      if (updateAction.disposition !== 'UPDATE') throw new Error('expected UPDATE');
+      const updated = await updateEntry(db, {
+        entry_id: updateAction.expected_before.entry_id,
+        version: updateAction.expected_before.version,
+        tags: updateAction.expected_after.tags,
+        subject_type: 'agent',
+        subject_id: AGENT_IDENTITY_TARGET,
+        reason: updateAction.reason,
+        ...directorAttribution,
+      }, null, runnerContext);
+      expect(updated.fields_changed).toEqual(['tags', 'subject_id']);
+      expect(updated.version).toBe(updateAction.expected_after.version);
+
+      const supersedeAction = fixture.semanticPlan.actions.find(
+        action => action.disposition === 'SUPERSEDE' && action.project_name === project.name,
+      )!;
+      if (supersedeAction.disposition !== 'SUPERSEDE') throw new Error('expected SUPERSEDE');
+      const superseded = await supersedeEntry(db, {
+        entry_id: supersedeAction.expected_before.entry_id,
+        new_content: supersedeAction.approved_successor.content,
+        reason: supersedeAction.reason,
+        type: 'agent_state',
+        title: supersedeAction.approved_successor.title ?? undefined,
+        section: supersedeAction.approved_successor.section ?? undefined,
+        injection_priority: 'ALWAYS_LOADED',
+        confidence: supersedeAction.approved_successor.confidence,
+        confidence_source: 'explicit',
+        epistemic_status: 'verified',
+        subject_type: 'agent',
+        subject_id: AGENT_IDENTITY_TARGET,
+        ...directorAttribution,
+      }, null, runnerContext);
+      expect(superseded.new_entry_id).toBe(supersedeAction.expected_successor_entry_id);
+      const followUp = await updateEntry(db, {
+        entry_id: superseded.new_entry_id,
+        version: 1,
+        tags: supersedeAction.follow_up.tags,
+        injection_priority: 'ALWAYS_LOADED',
+        foundational: true,
+        reason: supersedeAction.reason,
+        ...directorAttribution,
+      }, null, runnerContext);
+      expect(followUp.fields_changed).toEqual(['tags']);
+      expect(followUp.version).toBe(2);
+
+      const bootstrapTag = 'cp060bootstrapmarker';
+      const bootstrapTags = [AGENT_IDENTITY_TARGET, bootstrapTag];
+      const bootstrapped = await writeEntry(db, {
+        type: 'agent_state',
+        title: 'Deterministic migration runner bootstrap fixture',
+        content: 'CP060 deterministic governed bootstrap fixture content.',
+        section: 'Performance Patterns',
+        tags: bootstrapTags,
+        subject_type: 'agent',
+        subject_id: AGENT_IDENTITY_TARGET,
+        epistemic_status: 'verified',
+        confidence: 0.8,
+        confidence_source: 'explicit',
+        foundational: true,
+        injection_priority: 'ALWAYS_LOADED',
+        skip_audn: true,
+        ...directorAttribution,
+      }, null, runnerContext);
+      expect(bootstrapped.action).toBe('CREATE');
+      expect(bootstrapped.entry_id).toBe(`${project.uuid}:${beforeSequence + 2}`);
+
+      const afterInspection = inspectOpenDatabaseForExactSnapshot(connection, {
+        expectedProjectUuid: project.uuid,
+        expectedSchemaVersion: 10,
+      });
+      expect(afterInspection.integrityCheck).toEqual(['ok']);
+      expect(afterInspection.foreignKeyViolations).toEqual([]);
+      expect(afterInspection.schemaVersion).toBe(beforeInspection.schemaVersion);
+      expect(afterInspection.projectUuid).toBe(beforeInspection.projectUuid);
+      expect(afterInspection.schemaInventory).toEqual(beforeInspection.schemaInventory);
+      expect(afterInspection.ftsObjects).toEqual(beforeInspection.ftsObjects);
+      expect(afterInspection.vecObjects).toEqual(beforeInspection.vecObjects);
+      expect(afterInspection.rowCounts.state_entries - beforeInspection.rowCounts.state_entries).toBe(2);
+      expect(afterInspection.rowCounts.state_history - beforeInspection.rowCounts.state_history).toBe(6);
+      expect(afterInspection.rowCounts.write_audit_log - beforeInspection.rowCounts.write_audit_log).toBe(5);
+      expect(afterInspection.rowCounts.state_lineage - beforeInspection.rowCounts.state_lineage).toBe(1);
+      expect(afterInspection.rowCounts.sessions).toBe(beforeInspection.rowCounts.sessions);
+      expect(afterInspection.rowCounts.project_meta).toBe(beforeInspection.rowCounts.project_meta);
+      expect(Number(metaValue('entry_sequence'))).toBe(beforeSequence + 2);
+      expect(Number(metaValue('backup_change_counter'))).toBe(beforeBackupCounter + 4);
+      expect(metaValue('session_counter')).toBe(beforeSessionCounter);
+      expect(db.query<{ count: number }, [string]>(
+        'SELECT COUNT(*) AS count FROM sessions WHERE id = ?',
+      ).get(runnerAttemptSessionId)!.count).toBe(0);
+
+      const history = db.query<{
+        entry_id: string;
+        field_changed: string;
+        actor_type: string;
+        actor_id: string | null;
+        session_id: string | null;
+      }, [number]>(
+        `SELECT se.entry_id, sh.field_changed, sh.actor_type, sh.actor_id, sh.session_id
+           FROM state_history sh JOIN state_entries se ON se.id = sh.state_entry_id
+          WHERE sh.id > ? ORDER BY sh.id`,
+      ).all(beforeHistoryId);
+      expect(history.map(row => [row.entry_id, row.field_changed])).toEqual([
+        [updateAction.expected_before.entry_id, 'tags'],
+        [updateAction.expected_before.entry_id, 'subject_id'],
+        [supersedeAction.expected_before.entry_id, 'epistemic_status'],
+        [superseded.new_entry_id, 'content'],
+        [superseded.new_entry_id, 'tags'],
+        [bootstrapped.entry_id, 'content'],
+      ]);
+      expect(history.every(row =>
+        row.actor_type === 'agent' &&
+        row.actor_id === DIRECTOR_ACTOR_ID &&
+        row.session_id === DIRECTOR_SESSION_ID
+      )).toBe(true);
+
+      const audit = db.query<{
+        entry_id: string;
+        action: string;
+        decision_reason: string;
+        actor_type: string;
+        actor_id: string | null;
+        session_id: string | null;
+      }, [number]>(
+        `SELECT se.entry_id, wal.action, wal.decision_reason,
+                wal.actor_type, wal.actor_id, wal.session_id
+           FROM write_audit_log wal JOIN state_entries se ON se.id = wal.target_state_entry_id
+          WHERE wal.id > ? ORDER BY wal.id`,
+      ).all(beforeAuditId);
+      expect(audit.map(row => [row.entry_id, row.action])).toEqual([
+        [updateAction.expected_before.entry_id, 'UPDATE'],
+        [supersedeAction.expected_before.entry_id, 'SUPERSEDE'],
+        [superseded.new_entry_id, 'CREATE'],
+        [superseded.new_entry_id, 'UPDATE'],
+        [bootstrapped.entry_id, 'CREATE'],
+      ]);
+      expect(audit[0]!.decision_reason).toBe('Updated fields: tags, subject_id');
+      expect(audit.every(row =>
+        row.actor_type === 'agent' &&
+        row.actor_id === DIRECTOR_ACTOR_ID &&
+        row.session_id === DIRECTOR_SESSION_ID
+      )).toBe(true);
+
+      const lineage = db.query<{
+        successor_entry_id: string;
+        predecessor_entry_id: string;
+        source_session_id: string | null;
+        contribution_type: string;
+      }, [number]>(
+        `SELECT successor.entry_id AS successor_entry_id,
+                predecessor.entry_id AS predecessor_entry_id,
+                sl.source_session_id, sl.contribution_type
+           FROM state_lineage sl
+           JOIN state_entries successor ON successor.id = sl.synthesized_state_entry_id
+           JOIN state_entries predecessor ON predecessor.id = sl.source_state_entry_id
+          WHERE sl.id > ? ORDER BY sl.id`,
+      ).all(beforeLineageId);
+      expect(lineage).toEqual([{
+        successor_entry_id: superseded.new_entry_id,
+        predecessor_entry_id: supersedeAction.expected_before.entry_id,
+        source_session_id: DIRECTOR_SESSION_ID,
+        contribution_type: 'primary',
+      }]);
+
+      const createdRows = db.query<{
+        entry_id: string;
+        actor_type: string;
+        actor_id: string | null;
+        executor_session_id: string | null;
+        director_session_id: string | null;
+        embedding_status: string;
+      }, [string, string]>(
+        `SELECT entry_id, actor_type, actor_id, executor_session_id,
+                director_session_id, embedding_status
+           FROM state_entries WHERE entry_id IN (?, ?) ORDER BY entry_id`,
+      ).all(superseded.new_entry_id, bootstrapped.entry_id);
+      expect(createdRows).toEqual([
+        {
+          entry_id: superseded.new_entry_id,
+          actor_type: 'agent',
+          actor_id: DIRECTOR_ACTOR_ID,
+          executor_session_id: runnerAttemptSessionId,
+          director_session_id: DIRECTOR_SESSION_ID,
+          embedding_status: 'pending',
+        },
+        {
+          entry_id: bootstrapped.entry_id,
+          actor_type: 'agent',
+          actor_id: DIRECTOR_ACTOR_ID,
+          executor_session_id: runnerAttemptSessionId,
+          director_session_id: DIRECTOR_SESSION_ID,
+          embedding_status: 'pending',
+        },
+      ]);
+
+      const assertFtsTags = (entryId: string, match: string, tags: readonly string[]): void => {
+        const internalId = db.query<{ id: number }, [string]>(
+          'SELECT id FROM state_entries WHERE entry_id = ?',
+        ).get(entryId)!.id;
+        const ftsRow = db.query<{ rowid: number; tags: string | null }, [number, string]>(
+          `SELECT rowid, tags FROM state_entries_fts
+            WHERE rowid = ? AND state_entries_fts MATCH ?`,
+        ).get(internalId, match);
+        expect(ftsRow).toEqual({ rowid: internalId, tags: JSON.stringify(tags) });
+      };
+      assertFtsTags(updateAction.expected_before.entry_id, 'opus', updateAction.expected_after.tags);
+      assertFtsTags(superseded.new_entry_id, 'opus', supersedeAction.follow_up.tags);
+      assertFtsTags(bootstrapped.entry_id, bootstrapTag, bootstrapTags);
+
+      expect(db.inTransaction).toBe(false);
+    } finally {
+      (db as Database & { clearQueryCache(): void }).clearQueryCache();
+      Bun.gc(true);
+      await Bun.sleep(0);
+      closeExactSnapshotConnection(connection);
+    }
+
+    const renamedPath = `${project.dbPath}.closed-handle-check`;
+    renameSync(project.dbPath, renamedPath);
+    try {
+      expect(existsSync(project.dbPath)).toBe(false);
+      expect(existsSync(renamedPath)).toBe(true);
+    } finally {
+      renameSync(renamedPath, project.dbPath);
+    }
+    expect(existsSync(project.dbPath)).toBe(true);
   }, 15_000);
 
   test('BOOTSTRAP is candidate-bound and closed-world semantic barriers reject extra writes', async () => {
