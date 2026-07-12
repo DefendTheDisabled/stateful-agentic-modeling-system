@@ -27,7 +27,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { computeContentHash } from '../injection/anti-feedback.js';
 import {
@@ -54,6 +54,20 @@ export const APPROVED_AGENT_IDENTITY_PROJECTS = [
   'opencode-pr',
   'state-model',
 ] as const;
+
+export const APPROVED_SEMANTIC_SESSION_PERFORMANCE_SUFFIXES = {
+  'state-model': [43, 190, 299, 319, 374, 471, 486],
+  'opencode-pr': [150, 206, 242, 402],
+  'context-management': [211, 261, 327, 331, 347, 423, 441, 525, 635, 665, 728],
+  'agentic-design': [],
+} as const satisfies Record<ApprovedAgentIdentityProject, readonly number[]>;
+
+export const APPROVED_SEMANTIC_ACTIVE_PROFILE_SUFFIXES = {
+  'state-model': 247,
+  'context-management': 121,
+} as const;
+
+export const APPROVED_SEMANTIC_INVALIDATED_OPENCODE_SUFFIXES = [236, 239] as const;
 
 export type ApprovedAgentIdentityProject = typeof APPROVED_AGENT_IDENTITY_PROJECTS[number];
 
@@ -394,7 +408,7 @@ function compareText(a: string, b: string): number {
 }
 
 function comparablePath(path: string): string {
-  const normalized = resolve(path).replaceAll('/', '\\');
+  const normalized = resolve(path).replaceAll('/', sep);
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
@@ -874,6 +888,18 @@ const RAW_PROVENANCE_SPECS: readonly RawProjectionSpec[] = [
     name: 'tool_write_log.actor_session',
     table: 'tool_write_log',
     columns: ['id', 'actor_type', 'actor_id', 'session_id'],
+  },
+  {
+    name: 'state_lineage.complete',
+    table: 'state_lineage',
+    columns: [
+      'id',
+      'synthesized_state_entry_id',
+      'source_state_entry_id',
+      'source_session_id',
+      'contribution_type',
+      'created_at',
+    ],
   },
 ] as const;
 
@@ -1698,6 +1724,10 @@ export interface FullStageDocumentAuthority {
   semanticPlanMarkdownBytes: Uint8Array;
 }
 
+// TODO(CP-061/F-01): Replace this provisional markdown-oriented evidence map
+// with the SAMS current-summary + frozen-markdown documentary contract after
+// the shared-surface handoff. Do not treat this self-attested hook as the final
+// production documentary verifier.
 function expectedFullStageDocumentPaths(authority: FullStageDocumentAuthority): Record<typeof FULL_STAGE_DOCUMENT_EVIDENCE_KEYS[number], string> {
   return {
     semantic_markdown: resolve(authority.runDir, 'semantic-plan.md'),
@@ -1746,10 +1776,10 @@ export function verifyFullStageDocumentEvidence(
 const semanticCandidateClassSchema = z.enum([
   'session_performance',
   'active_profile',
+  'invalidated_opencode',
   'opencode_profile',
   'agentic_design',
   'partner_gpt',
-  'additional',
 ]);
 
 const semanticBarrierSchema = z.object({
@@ -1760,6 +1790,7 @@ const semanticBarrierSchema = z.object({
   state_history_max_id: z.number().int().nonnegative(),
   write_audit_log_max_id: z.number().int().nonnegative(),
   state_lineage_max_id: z.number().int().nonnegative(),
+  project_entry_sequence: z.number().int().nonnegative(),
 }).strict();
 
 const semanticEntryExpectationSchema = z.object({
@@ -1805,7 +1836,6 @@ const semanticEntryTemplateSchema = z.object({
   metadata_json: z.string().nullable(),
   actor_type: z.literal('agent'),
   actor_id: z.string().min(1),
-  executor_session_id: z.string().min(1),
   director_session_id: z.string().min(1),
   supersedes_entry_id: z.string().nullable(),
 }).strict();
@@ -1840,6 +1870,7 @@ const semanticSupersedeActionSchema = z.object({
     injection_priority: z.literal('ARCHIVE'),
   }).strict(),
   inherited_tags: z.array(z.string()),
+  expected_successor_entry_id: z.string().min(1),
   approved_successor: semanticEntryTemplateSchema,
   follow_up: z.object({
     tags: z.array(z.string()),
@@ -1912,7 +1943,6 @@ export const SemanticPlanSchema = z.object({
     on_behalf_of_actor_id: z.string().min(1),
   }).strict(),
   executor_authority: z.object({
-    executor_session_id: z.string().min(1),
     executor_agent_id: z.literal('state-manager'),
     expected_audit_actor_type: z.literal('agent'),
     expected_audit_actor_id: z.string().min(1),
@@ -1920,19 +1950,18 @@ export const SemanticPlanSchema = z.object({
     expected_reason_prefix: z.string().min(1),
   }).strict(),
   semantic_barriers: z.array(semanticBarrierSchema).length(4),
-  actions: z.array(SemanticActionSchema).min(27),
+  actions: z.array(SemanticActionSchema).length(32),
   completeness: z.object({
     session_performance_action_ids: z.array(z.string().min(1)).length(22),
     active_profile_action_ids: z.array(z.string().min(1)).length(2),
+    invalidated_opencode_no_action_ids: z.array(z.string().min(1)).length(2),
     opencode_profile_action_id: z.string().min(1),
     agentic_design_action_id: z.string().min(1),
-    partner_gpt_action_id: z.string().min(1),
-    additional_no_action_ids: z.array(z.string().min(1)),
+    partner_gpt_action_ids: z.array(z.string().min(1)).length(4),
   }).strict(),
-  approval: z.object({
-    approved_by: z.string().min(1),
-    approved_at: z.string().min(1),
+  approval_request: z.object({
     decision_ref: z.literal('CP-060 semantic-plan exact digest approval'),
+    requires_external_digest_approval: z.literal(true),
   }).strict(),
 }).strict();
 
@@ -2042,22 +2071,60 @@ function dispositionRank(disposition: SemanticAction['disposition']): number {
 }
 
 function expectedMigratedTags(before: readonly string[]): string[] {
-  let replaced = false;
-  const migrated = before.map(tag => {
-    if (tag === AGENT_IDENTITY_SOURCE) {
-      replaced = true;
-      return AGENT_IDENTITY_TARGET;
+  const migrated: string[] = [];
+  let targetAdded = false;
+  for (const tag of before) {
+    if (tag === AGENT_IDENTITY_SOURCE || tag === `agent:${AGENT_IDENTITY_SOURCE}`) {
+      const targetTag = tag.startsWith('agent:') ? `agent:${AGENT_IDENTITY_TARGET}` : AGENT_IDENTITY_TARGET;
+      if (!targetAdded) migrated.push(targetTag);
+      targetAdded = true;
+      continue;
     }
-    if (tag === `agent:${AGENT_IDENTITY_SOURCE}`) {
-      replaced = true;
-      return `agent:${AGENT_IDENTITY_TARGET}`;
+    if (tag === AGENT_IDENTITY_TARGET || tag === `agent:${AGENT_IDENTITY_TARGET}`) {
+      if (!targetAdded) migrated.push(tag);
+      targetAdded = true;
+      continue;
     }
-    return tag;
-  });
-  if (!replaced) {
-    throw new AgentIdentityValidationError('approved identity update requires an exact source identity tag');
+    migrated.push(tag);
   }
+  if (!targetAdded) migrated.push(AGENT_IDENTITY_TARGET);
   return migrated;
+}
+
+function asciiNoCaseIdentityEquals(value: string | null, expected: string): boolean {
+  return value !== null && /^[\x00-\x7f]+$/.test(value) && value.toLowerCase() === expected;
+}
+
+function approvedEntryId(projectUuid: string, suffix: number): string {
+  return `${projectUuid}:${suffix}`;
+}
+
+function expectedProfileFollowUpTags(inherited: readonly string[], watermark: string): string[] {
+  const result: string[] = [];
+  let targetAdded = false;
+  for (const tag of inherited) {
+    if (tag.startsWith('last_synthesized_at:')) continue;
+    if (tag === AGENT_IDENTITY_SOURCE || tag === `agent:${AGENT_IDENTITY_SOURCE}`) {
+      const targetTag = tag.startsWith('agent:') ? `agent:${AGENT_IDENTITY_TARGET}` : AGENT_IDENTITY_TARGET;
+      if (!targetAdded) {
+        result.push(targetTag);
+        targetAdded = true;
+      }
+      continue;
+    }
+    if (tag === AGENT_IDENTITY_TARGET || tag === `agent:${AGENT_IDENTITY_TARGET}`) {
+      if (targetAdded) continue;
+      targetAdded = true;
+    }
+    result.push(tag);
+  }
+  if (!targetAdded) result.push(AGENT_IDENTITY_TARGET);
+  result.push(`last_synthesized_at:${watermark}`);
+  return result;
+}
+
+function sameSortedStrings(actual: readonly string[], expected: readonly string[]): boolean {
+  return JSON.stringify([...actual].sort(compareText)) === JSON.stringify([...expected].sort(compareText));
 }
 
 function validateSemanticPlanSemantics(plan: SemanticPlan): void {
@@ -2071,9 +2138,8 @@ function validateSemanticPlanSemantics(plan: SemanticPlan): void {
   if (new Set(ids).size !== ids.length) {
     throw new AgentIdentityValidationError('semantic plan contains duplicate action IDs');
   }
-  const expectedActionCount = 27 + plan.completeness.additional_no_action_ids.length;
-  if (plan.actions.length !== expectedActionCount) {
-    throw new AgentIdentityValidationError(`semantic plan requires exactly ${expectedActionCount} enumerated actions`);
+  if (plan.actions.length !== 32) {
+    throw new AgentIdentityValidationError('semantic plan requires exactly 32 approved actions');
   }
   const byId = new Map(plan.actions.map(action => [action.action_id, action]));
   const requireIds = (
@@ -2095,27 +2161,24 @@ function validateSemanticPlanSemantics(plan: SemanticPlan): void {
   };
   requireIds(plan.completeness.session_performance_action_ids, 'session_performance', 'UPDATE', 'session performance completeness');
   requireIds(plan.completeness.active_profile_action_ids, 'active_profile', 'SUPERSEDE', 'active profile completeness');
+  requireIds(plan.completeness.invalidated_opencode_no_action_ids, 'invalidated_opencode', 'NO_ACTION', 'invalidated opencode completeness');
   requireIds([plan.completeness.opencode_profile_action_id], 'opencode_profile', ['BOOTSTRAP', 'NO_ACTION'], 'opencode profile completeness');
   requireIds([plan.completeness.agentic_design_action_id], 'agentic_design', 'NO_ACTION', 'agentic-design completeness');
-  requireIds([plan.completeness.partner_gpt_action_id], 'partner_gpt', 'NO_ACTION', 'Partner-GPT completeness');
-  requireIds(plan.completeness.additional_no_action_ids, 'additional', 'NO_ACTION', 'additional candidate completeness');
+  requireIds(plan.completeness.partner_gpt_action_ids, 'partner_gpt', 'NO_ACTION', 'Partner-GPT completeness');
 
   const expectedCounts: Array<[SemanticAction['candidate_class'], number]> = [
     ['session_performance', 22],
     ['active_profile', 2],
+    ['invalidated_opencode', 2],
     ['opencode_profile', 1],
     ['agentic_design', 1],
-    ['partner_gpt', 1],
+    ['partner_gpt', 4],
   ];
   for (const [candidateClass, expected] of expectedCounts) {
     if (plan.actions.filter(action => action.candidate_class === candidateClass).length !== expected) {
       throw new AgentIdentityValidationError(`semantic plan requires exactly ${expected} ${candidateClass} action(s)`);
     }
   }
-  if (plan.actions.filter(action => action.candidate_class === 'additional').length !== plan.completeness.additional_no_action_ids.length) {
-    throw new AgentIdentityValidationError('every additional candidate must be exactly enumerated as NO_ACTION');
-  }
-
   const candidateKeys = plan.actions.map(action => `${action.project_uuid}\0${action.candidate_key}`);
   if (new Set(candidateKeys).size !== candidateKeys.length) {
     throw new AgentIdentityValidationError('semantic plan contains duplicate project/candidate keys');
@@ -2127,21 +2190,6 @@ function validateSemanticPlanSemantics(plan: SemanticPlan): void {
   });
   if (new Set(affectedEntries).size !== affectedEntries.length) {
     throw new AgentIdentityValidationError('semantic plan contains duplicate affected candidates');
-  }
-
-  const distribution: Record<string, number> = {
-    'state-model': 7,
-    'opencode-pr': 4,
-    'context-management': 11,
-    'agentic-design': 0,
-  };
-  for (const [projectName, expected] of Object.entries(distribution)) {
-    const count = plan.actions.filter(action =>
-      action.candidate_class === 'session_performance' && action.project_name === projectName,
-    ).length;
-    if (count !== expected) {
-      throw new AgentIdentityValidationError(`Session Performance distribution mismatch for ${projectName}: ${count} != ${expected}`);
-    }
   }
 
   const barriers = new Map(plan.semantic_barriers.map(barrier => [barrier.project_name, barrier]));
@@ -2163,11 +2211,103 @@ function validateSemanticPlanSemantics(plan: SemanticPlan): void {
     }
   }
 
+  const requireExactCandidate = (
+    projectName: ApprovedAgentIdentityProject,
+    candidateClass: SemanticAction['candidate_class'],
+    candidateKey: string,
+    dispositions: readonly SemanticAction['disposition'][],
+  ): SemanticAction => {
+    const matches = plan.actions.filter(action =>
+      action.project_name === projectName &&
+      action.candidate_class === candidateClass &&
+      action.candidate_key === candidateKey &&
+      dispositions.includes(action.disposition),
+    );
+    if (matches.length !== 1) {
+      throw new AgentIdentityValidationError(`semantic plan must contain exactly one ${candidateClass} candidate ${candidateKey}`);
+    }
+    return matches[0]!;
+  };
+
+  const expectedSessionActionIds: string[] = [];
+  for (const projectName of APPROVED_AGENT_IDENTITY_PROJECTS) {
+    const barrier = barriers.get(projectName)!;
+    for (const suffix of APPROVED_SEMANTIC_SESSION_PERFORMANCE_SUFFIXES[projectName]) {
+      expectedSessionActionIds.push(requireExactCandidate(
+        projectName,
+        'session_performance',
+        approvedEntryId(barrier.project_uuid, suffix),
+        ['UPDATE'],
+      ).action_id);
+    }
+  }
+  const expectedProfileActionIds = (Object.entries(APPROVED_SEMANTIC_ACTIVE_PROFILE_SUFFIXES) as Array<[
+    keyof typeof APPROVED_SEMANTIC_ACTIVE_PROFILE_SUFFIXES,
+    number,
+  ]>).map(([projectName, suffix]) => {
+    const barrier = barriers.get(projectName)!;
+    return requireExactCandidate(projectName, 'active_profile', approvedEntryId(barrier.project_uuid, suffix), ['SUPERSEDE']).action_id;
+  });
+  const opencodeBarrier = barriers.get('opencode-pr')!;
+  const expectedInvalidatedActionIds = APPROVED_SEMANTIC_INVALIDATED_OPENCODE_SUFFIXES.map(suffix =>
+    requireExactCandidate('opencode-pr', 'invalidated_opencode', approvedEntryId(opencodeBarrier.project_uuid, suffix), ['NO_ACTION']).action_id
+  );
+  const opencodeCandidate = approvedEntryId(opencodeBarrier.project_uuid, opencodeBarrier.project_entry_sequence + 1);
+  const opencodeAction = requireExactCandidate('opencode-pr', 'opencode_profile', opencodeCandidate, ['BOOTSTRAP', 'NO_ACTION']);
+  const agenticBarrier = barriers.get('agentic-design')!;
+  const agenticAction = requireExactCandidate(
+    'agentic-design',
+    'agentic_design',
+    approvedEntryId(agenticBarrier.project_uuid, agenticBarrier.project_entry_sequence + 1),
+    ['NO_ACTION'],
+  );
+  const expectedGptActionIds = APPROVED_AGENT_IDENTITY_PROJECTS.map(projectName => {
+    const barrier = barriers.get(projectName)!;
+    return requireExactCandidate(
+      projectName,
+      'partner_gpt',
+      `${barrier.project_uuid}:partner-gpt-profile`,
+      ['NO_ACTION'],
+    ).action_id;
+  });
+  if (
+    !sameSortedStrings(plan.completeness.session_performance_action_ids, expectedSessionActionIds) ||
+    !sameSortedStrings(plan.completeness.active_profile_action_ids, expectedProfileActionIds) ||
+    !sameSortedStrings(plan.completeness.invalidated_opencode_no_action_ids, expectedInvalidatedActionIds) ||
+    plan.completeness.opencode_profile_action_id !== opencodeAction.action_id ||
+    plan.completeness.agentic_design_action_id !== agenticAction.action_id ||
+    !sameSortedStrings(plan.completeness.partner_gpt_action_ids, expectedGptActionIds)
+  ) {
+    throw new AgentIdentityValidationError('semantic plan completeness does not equal the exact approved candidate universe');
+  }
+
+  for (const projectName of APPROVED_AGENT_IDENTITY_PROJECTS) {
+    const barrier = barriers.get(projectName)!;
+    let nextSequence = barrier.project_entry_sequence;
+    for (const action of plan.actions.filter(candidate => candidate.project_name === projectName)) {
+      if (action.disposition === 'SUPERSEDE') {
+        nextSequence++;
+        if (action.expected_successor_entry_id !== approvedEntryId(barrier.project_uuid, nextSequence)) {
+          throw new AgentIdentityValidationError(`${action.action_id} successor ID is not feasible from the approved entry sequence`);
+        }
+      } else if (action.disposition === 'BOOTSTRAP') {
+        nextSequence++;
+        if (action.candidate_key !== approvedEntryId(barrier.project_uuid, nextSequence)) {
+          throw new AgentIdentityValidationError(`${action.action_id} BOOTSTRAP ID is not feasible from the approved entry sequence`);
+        }
+      }
+    }
+  }
+
   for (const action of plan.actions) {
     if (action.disposition === 'UPDATE') {
       validateEntryHash(action.expected_before, `${action.action_id}.expected_before`);
       validateEntryHash(action.expected_after, `${action.action_id}.expected_after`);
       if (
+        action.candidate_class !== 'session_performance' ||
+        action.expected_before.type !== 'agent_state' ||
+        action.expected_before.section !== 'Session Performance' ||
+        action.expected_before.invalid_at !== null ||
         action.expected_after.version !== action.expected_before.version + 1 ||
         action.expected_after.entry_id !== action.expected_before.entry_id ||
         action.expected_after.type !== action.expected_before.type ||
@@ -2189,7 +2329,7 @@ function validateSemanticPlanSemantics(plan: SemanticPlan): void {
         action.expected_after.subject_type !== 'agent' ||
         action.expected_after.subject_id !== AGENT_IDENTITY_TARGET ||
         action.expected_before.subject_type !== 'agent' ||
-        action.expected_before.subject_id !== AGENT_IDENTITY_SOURCE ||
+        !asciiNoCaseIdentityEquals(action.expected_before.subject_id, AGENT_IDENTITY_SOURCE) ||
         JSON.stringify(action.expected_after.tags) !== JSON.stringify(expectedMigratedTags(action.expected_before.tags))
       ) {
         throw new AgentIdentityValidationError(`${action.action_id} UPDATE changes a non-approved field`);
@@ -2198,6 +2338,14 @@ function validateSemanticPlanSemantics(plan: SemanticPlan): void {
       validateEntryHash(action.expected_before, `${action.action_id}.expected_before`);
       validateEntryHash(action.approved_successor, `${action.action_id}.approved_successor`);
       if (
+        action.candidate_class !== 'active_profile' ||
+        action.expected_before.type !== 'agent_state' ||
+        action.expected_before.section !== 'Performance Patterns' ||
+        action.expected_before.invalid_at !== null ||
+        action.expected_before.subject_type !== 'agent' ||
+        !asciiNoCaseIdentityEquals(action.expected_before.subject_id, AGENT_IDENTITY_SOURCE) ||
+        action.approved_successor.type !== 'agent_state' ||
+        action.approved_successor.section !== 'Performance Patterns' ||
         action.approved_successor.subject_type !== 'agent' ||
         action.approved_successor.subject_id !== AGENT_IDENTITY_TARGET ||
         action.approved_successor.injection_priority !== 'ALWAYS_LOADED' ||
@@ -2207,7 +2355,6 @@ function validateSemanticPlanSemantics(plan: SemanticPlan): void {
         action.approved_successor.metadata_json !== action.follow_up.metadata_json ||
         action.approved_successor.actor_type !== plan.executor_authority.expected_audit_actor_type ||
         action.approved_successor.actor_id !== plan.director_attribution.on_behalf_of_actor_id ||
-        action.approved_successor.executor_session_id !== plan.executor_authority.executor_session_id ||
         action.approved_successor.director_session_id !== plan.director_attribution.on_behalf_of_session_id ||
         action.approved_successor.version !== 2 ||
         action.approved_successor.supersedes_entry_id !== action.expected_before.entry_id ||
@@ -2217,27 +2364,76 @@ function validateSemanticPlanSemantics(plan: SemanticPlan): void {
         throw new AgentIdentityValidationError(`${action.action_id} SUPERSEDE lacks explicit Partner-Opus Tier-1 metadata`);
       }
       const watermark = `last_synthesized_at:${action.follow_up.last_synthesized_at}`;
-      if (action.follow_up.tags.filter(tag => tag.startsWith('last_synthesized_at:')).length !== 1 || !action.follow_up.tags.includes(watermark)) {
+      const expectedTags = expectedProfileFollowUpTags(action.inherited_tags, action.follow_up.last_synthesized_at);
+      if (
+        action.follow_up.tags.filter(tag => tag.startsWith('last_synthesized_at:')).length !== 1 ||
+        !action.follow_up.tags.includes(watermark) ||
+        JSON.stringify(action.follow_up.tags) !== JSON.stringify(expectedTags)
+      ) {
         throw new AgentIdentityValidationError(`${action.action_id} SUPERSEDE lacks its exact synthesis watermark tag`);
       }
     } else if (action.disposition === 'BOOTSTRAP') {
       validateEntryHash(action.approved_entry, `${action.action_id}.approved_entry`);
       if (
+        action.candidate_class !== 'opencode_profile' ||
+        action.project_name !== 'opencode-pr' ||
+        action.approved_entry.type !== 'agent_state' ||
+        action.approved_entry.section !== 'Performance Patterns' ||
         action.approved_entry.subject_type !== 'agent' ||
         action.approved_entry.subject_id !== AGENT_IDENTITY_TARGET ||
         action.approved_entry.injection_priority !== 'ALWAYS_LOADED' ||
         !action.approved_entry.foundational ||
         action.approved_entry.actor_type !== plan.executor_authority.expected_audit_actor_type ||
         action.approved_entry.actor_id !== plan.director_attribution.on_behalf_of_actor_id ||
-        action.approved_entry.executor_session_id !== plan.executor_authority.executor_session_id ||
         action.approved_entry.director_session_id !== plan.director_attribution.on_behalf_of_session_id
         || action.approved_entry.version !== 1
         || action.approved_entry.supersedes_entry_id !== null
+        || action.absence_guard.type !== 'agent_state'
+        || action.absence_guard.section !== 'Performance Patterns'
+        || action.absence_guard.subject_type !== 'agent'
+        || action.absence_guard.subject_id !== AGENT_IDENTITY_TARGET
+        || action.approved_entry.tags.includes(AGENT_IDENTITY_SOURCE)
+        || action.approved_entry.tags.includes(`agent:${AGENT_IDENTITY_SOURCE}`)
+        || !action.approved_entry.tags.some(tag => tag === AGENT_IDENTITY_TARGET || tag === `agent:${AGENT_IDENTITY_TARGET}`)
+        || action.approved_entry.tags.filter(tag => tag.startsWith('last_synthesized_at:')).length !== 1
       ) {
         throw new AgentIdentityValidationError(`${action.action_id} BOOTSTRAP lacks explicit Partner-Opus Tier-1 metadata`);
       }
-    } else if (action.expected_before !== null) {
-      validateEntryHash(action.expected_before, `${action.action_id}.expected_before`);
+    } else {
+      if (action.expected_before !== null) {
+        validateEntryHash(action.expected_before, `${action.action_id}.expected_before`);
+      }
+      if (action.candidate_class === 'invalidated_opencode') {
+        if (
+          action.project_name !== 'opencode-pr' ||
+          action.expected_before === null ||
+          action.expected_before.type !== 'agent_state' ||
+          action.expected_before.section !== 'Session Performance' ||
+          action.expected_before.invalid_at === null
+        ) {
+          throw new AgentIdentityValidationError(`${action.action_id} invalidated opencode candidate is not the approved historical row`);
+        }
+      } else if (action.candidate_class === 'partner_gpt') {
+        if (
+          action.expected_before !== null ||
+          action.absence_guard?.type !== 'agent_state' ||
+          action.absence_guard.section !== 'Performance Patterns' ||
+          action.absence_guard.subject_type !== 'agent' ||
+          action.absence_guard.subject_id !== 'partner-gpt'
+        ) {
+          throw new AgentIdentityValidationError(`${action.action_id} does not prove Partner-GPT fresh state`);
+        }
+      } else if (action.candidate_class === 'agentic_design' || action.candidate_class === 'opencode_profile') {
+        if (
+          action.expected_before !== null ||
+          action.absence_guard?.type !== 'agent_state' ||
+          action.absence_guard.section !== 'Performance Patterns' ||
+          action.absence_guard.subject_type !== 'agent' ||
+          action.absence_guard.subject_id !== AGENT_IDENTITY_TARGET
+        ) {
+          throw new AgentIdentityValidationError(`${action.action_id} profile NO_ACTION guard is not class-bound`);
+        }
+      }
     }
   }
 }
@@ -2261,12 +2457,12 @@ export function normalizeSemanticPlan(input: SemanticPlan): SemanticPlan {
     completeness: {
       session_performance_action_ids: [...parsed.completeness.session_performance_action_ids].sort(compareText),
       active_profile_action_ids: [...parsed.completeness.active_profile_action_ids].sort(compareText),
+      invalidated_opencode_no_action_ids: [...parsed.completeness.invalidated_opencode_no_action_ids].sort(compareText),
       opencode_profile_action_id: parsed.completeness.opencode_profile_action_id,
       agentic_design_action_id: parsed.completeness.agentic_design_action_id,
-      partner_gpt_action_id: parsed.completeness.partner_gpt_action_id,
-      additional_no_action_ids: [...parsed.completeness.additional_no_action_ids].sort(compareText),
+      partner_gpt_action_ids: [...parsed.completeness.partner_gpt_action_ids].sort(compareText),
     },
-    approval: { ...parsed.approval },
+    approval_request: { ...parsed.approval_request },
   };
   validateSemanticPlanSemantics(normalized);
   return normalized;
@@ -2334,9 +2530,8 @@ export function renderSemanticPlanMarkdown(plan: SemanticPlan): Uint8Array {
     `- Source: \`${normalized.source_agent_id}\``,
     `- Target: \`${normalized.target_agent_id}\``,
     `- Actions: ${normalized.actions.length}`,
-    `- Approved by: ${normalized.approval.approved_by}`,
-    `- Approved at: ${normalized.approval.approved_at}`,
-    `- Decision reference: ${normalized.approval.decision_ref}`,
+    `- Approval request: external exact-digest approval required`,
+    `- Decision reference: ${normalized.approval_request.decision_ref}`,
     '',
     '> Review rendering only. The exact JSON bytes and approved SHA-256 are the sole machine authority.',
     '',
@@ -2395,10 +2590,10 @@ export function renderSemanticPlanMarkdown(plan: SemanticPlan): Uint8Array {
   lines.push('', '## Completeness', '');
   lines.push(`- Session Performance: ${normalized.completeness.session_performance_action_ids.length}`);
   lines.push(`- Active profiles: ${normalized.completeness.active_profile_action_ids.length}`);
+  lines.push(`- Invalidated opencode-pr rows: ${normalized.completeness.invalidated_opencode_no_action_ids.length}`);
   lines.push(`- opencode-pr profile: \`${normalized.completeness.opencode_profile_action_id}\``);
   lines.push(`- agentic-design: \`${normalized.completeness.agentic_design_action_id}\``);
-  lines.push(`- Partner-GPT: \`${normalized.completeness.partner_gpt_action_id}\``);
-  lines.push(`- Additional explicit NO_ACTION candidates: ${normalized.completeness.additional_no_action_ids.length}`, '');
+  lines.push(`- Partner-GPT projects: ${normalized.completeness.partner_gpt_action_ids.length}`, '');
   lines.push(...jsonBlock(normalized.completeness), '');
   return new TextEncoder().encode(`${lines.join('\n')}\n`);
 }
@@ -2525,7 +2720,24 @@ function readSemanticEntry(db: Database, entryId: string): SemanticEntryExpectat
   };
 }
 
-function entryMatchesTemplate(entry: SemanticEntryExpectation, template: SemanticEntryTemplate): boolean {
+function currentSingleAgentSessionPerformanceIds(db: Database, subjectId: string): string[] {
+  return queryAll<{ entry_id: string }>(db,
+    `SELECT entry_id FROM state_entries
+      WHERE type = 'agent_state' COLLATE BINARY
+        AND section IS 'Session Performance'
+        AND subject_type IS 'agent'
+        AND subject_id = ? COLLATE NOCASE
+        AND invalid_at IS NULL
+      ORDER BY entry_id`,
+    subjectId,
+  ).map(row => row.entry_id);
+}
+
+function entryMatchesTemplate(
+  entry: SemanticEntryExpectation,
+  template: SemanticEntryTemplate,
+  executorSessionId: string,
+): boolean {
   return (
     entry.version === template.version &&
     entry.type === template.type &&
@@ -2544,7 +2756,7 @@ function entryMatchesTemplate(entry: SemanticEntryExpectation, template: Semanti
     entry.metadata_json === template.metadata_json &&
     entry.actor_type === template.actor_type &&
     entry.actor_id === template.actor_id &&
-    entry.executor_session_id === template.executor_session_id &&
+    entry.executor_session_id === executorSessionId &&
     entry.director_session_id === template.director_session_id &&
     entry.supersedes_entry_id === template.supersedes_entry_id
   );
@@ -2603,12 +2815,20 @@ function readSemanticBarrier(db: Database, project: Pick<z.infer<typeof semantic
     db,
     `SELECT COALESCE(MAX(id), 0) AS value FROM ${quoteIdentifier(table)}`,
   )?.value ?? 0;
+  const rawSequence = queryGet<{ value: string }>(db,
+    "SELECT value FROM project_meta WHERE key = 'entry_sequence'",
+  )?.value;
+  const projectEntrySequence = Number(rawSequence);
+  if (!Number.isSafeInteger(projectEntrySequence) || projectEntrySequence < 0) {
+    throw new AgentIdentityValidationError(`${project.project_name}: invalid project_meta.entry_sequence`);
+  }
   return {
     ...project,
     state_entries_max_id: max('state_entries'),
     state_history_max_id: max('state_history'),
     write_audit_log_max_id: max('write_audit_log'),
     state_lineage_max_id: max('state_lineage'),
+    project_entry_sequence: projectEntrySequence,
   };
 }
 
@@ -2674,11 +2894,74 @@ export function preflightSemanticPlanDatabases(input: {
       if (JSON.stringify(observedBarrier) !== JSON.stringify(barrier)) {
         violations.push(`${projectName}: semantic preflight barrier mismatch`);
       }
-      for (const action of actionsByProject.get(projectName) ?? []) {
+      const projectActions = actionsByProject.get(projectName) ?? [];
+      const profileInventory = (subjectId: string): Array<{ entry_id: string; subject_id: string }> =>
+        queryAll<{ entry_id: string; subject_id: string }>(connection.db,
+          `SELECT entry_id, subject_id FROM state_entries
+          WHERE type = 'agent_state' COLLATE BINARY
+            AND section IS 'Performance Patterns'
+            AND subject_type IS 'agent' AND subject_id = ? COLLATE NOCASE
+            AND invalid_at IS NULL ORDER BY entry_id`,
+          subjectId,
+        );
+      const sourceProfiles = profileInventory(AGENT_IDENTITY_SOURCE);
+      const targetProfiles = profileInventory(AGENT_IDENTITY_TARGET);
+      const gptProfiles = profileInventory('partner-gpt');
+      const expectedSourceActions = projectActions.filter(
+        (action): action is Extract<SemanticAction, { disposition: 'SUPERSEDE' }> =>
+          action.disposition === 'SUPERSEDE' && action.candidate_class === 'active_profile',
+      );
+      const sourceProfileSetMatches = sourceProfiles.length === expectedSourceActions.length &&
+        sourceProfiles.every(row => expectedSourceActions.some(action =>
+          action.expected_before.entry_id === row.entry_id &&
+          action.expected_before.subject_id === row.subject_id
+        ));
+      if (!sourceProfileSetMatches) {
+        violations.push(`${projectName}: current source profile set mismatch`);
+      }
+      if (targetProfiles.length !== 0) {
+        violations.push(`${projectName}: current target profile must be absent before execution`);
+      }
+      if (gptProfiles.length !== 0) {
+        violations.push(`${projectName}: Partner-GPT profile must be absent before execution`);
+      }
+      const approvedSessionPerformanceIds = projectActions
+        .filter((action): action is Extract<SemanticAction, { disposition: 'UPDATE' }> =>
+          action.disposition === 'UPDATE' && action.candidate_class === 'session_performance'
+        )
+        .map(action => action.expected_before.entry_id);
+      const sourceSessionPerformanceIds = currentSingleAgentSessionPerformanceIds(
+        connection.db,
+        AGENT_IDENTITY_SOURCE,
+      );
+      const targetSessionPerformanceIds = currentSingleAgentSessionPerformanceIds(
+        connection.db,
+        AGENT_IDENTITY_TARGET,
+      );
+      if (!sameSortedStrings(sourceSessionPerformanceIds, approvedSessionPerformanceIds)) {
+        violations.push(`${projectName}: current source Session Performance census mismatch`);
+      }
+      if (targetSessionPerformanceIds.length !== 0) {
+        violations.push(`${projectName}: target Session Performance baseline must be empty`);
+      }
+      for (const action of projectActions) {
         if (action.disposition === 'UPDATE' || action.disposition === 'SUPERSEDE') {
           const live = readSemanticEntry(connection.db, action.expected_before.entry_id);
           if (JSON.stringify(live) !== JSON.stringify(action.expected_before)) {
             violations.push(`${action.action_id}: semantic preflight expected-before mismatch`);
+          }
+          if (action.disposition === 'SUPERSEDE') {
+            if (readSemanticEntry(connection.db, action.expected_successor_entry_id) !== null) {
+              violations.push(`${action.action_id}: planned successor already exists`);
+            }
+            const successorCount = queryGet<{ cnt: number }>(connection.db,
+              `SELECT COUNT(*) AS cnt FROM state_entries
+                WHERE supersedes_id = (SELECT id FROM state_entries WHERE entry_id = ?)`,
+              action.expected_before.entry_id,
+            )?.cnt ?? 0;
+            if (successorCount !== 0) {
+              violations.push(`${action.action_id}: predecessor already has a successor`);
+            }
           }
         } else if (action.disposition === 'BOOTSTRAP') {
           if (readSemanticEntry(connection.db, action.candidate_key) !== null) {
@@ -2824,7 +3107,7 @@ function validateUpdateEvidenceFootprint(
 function validateSupersedeEvidenceFootprint(
   db: Database,
   action: Extract<SemanticAction, { disposition: 'SUPERSEDE' }>,
-  result: Extract<SemanticActionResult, { disposition: 'SUPERSEDE' }>,
+  result: Pick<Extract<SemanticActionResult, { disposition: 'SUPERSEDE' }>, 'successor_entry_id' | 'history_ids' | 'audit_ids'>,
   plan: SemanticPlan,
 ): boolean {
   const authority = evidenceAuthority(plan);
@@ -2887,7 +3170,7 @@ function validateSupersedeEvidenceFootprint(
 function validateSupersedeBaseEvidenceFootprint(
   db: Database,
   action: Extract<SemanticAction, { disposition: 'SUPERSEDE' }>,
-  result: Extract<SemanticActionResult, { disposition: 'SUPERSEDE' }>,
+  result: Pick<Extract<SemanticActionResult, { disposition: 'SUPERSEDE' }>, 'successor_entry_id' | 'history_ids' | 'audit_ids'>,
   plan: SemanticPlan,
 ): boolean {
   const authority = evidenceAuthority(plan);
@@ -2990,6 +3273,7 @@ function predecessorMatchesApprovedTransition(
 function successorCoreMatchesApproved(
   live: SemanticEntryExpectation,
   action: Extract<SemanticAction, { disposition: 'SUPERSEDE' }>,
+  executorSessionId: string,
 ): boolean {
   const approved = action.approved_successor;
   return live.invalid_at === null &&
@@ -3006,7 +3290,7 @@ function successorCoreMatchesApproved(
     live.confidence === approved.confidence &&
     live.actor_type === approved.actor_type &&
     live.actor_id === approved.actor_id &&
-    live.executor_session_id === approved.executor_session_id &&
+    live.executor_session_id === executorSessionId &&
     live.director_session_id === approved.director_session_id;
 }
 
@@ -3019,6 +3303,131 @@ function successorMatchesRecoverableBase(
     live.injection_priority === action.approved_successor.injection_priority &&
     live.foundational === action.approved_successor.foundational &&
     live.metadata_json === action.approved_successor.metadata_json;
+}
+
+export interface SupersedeRecoveryInspection {
+  action_id: string;
+  state: 'COMPLETE' | 'RECOVERABLE' | 'NOT_RECOVERABLE';
+  violations: string[];
+  executor_session_id: string | null;
+}
+
+function inspectSupersedeRecoveryState(
+  db: Database,
+  plan: SemanticPlan,
+  action: Extract<SemanticAction, { disposition: 'SUPERSEDE' }>,
+  barrier: z.infer<typeof semanticBarrierSchema>,
+): SupersedeRecoveryInspection {
+  const predecessor = readSemanticEntry(db, action.expected_before.entry_id);
+  const successor = readSemanticEntry(db, action.expected_successor_entry_id);
+  const violations: string[] = [];
+  const executorSessionId = successor?.executor_session_id ?? null;
+  const lineageRows = queryAll<{ id: number; contribution_type: string; source_session_id: string | null }>(db,
+    `SELECT sl.id, sl.contribution_type, sl.source_session_id
+       FROM state_lineage sl
+       JOIN state_entries successor ON successor.id = sl.synthesized_state_entry_id
+       JOIN state_entries predecessor ON predecessor.id = sl.source_state_entry_id
+      WHERE successor.entry_id = ? AND predecessor.entry_id = ?
+      ORDER BY sl.id`,
+    action.expected_successor_entry_id,
+    action.expected_before.entry_id,
+  );
+  const predecessorValid = predecessor !== null && predecessorMatchesApprovedTransition(
+    action.expected_before,
+    predecessor,
+    action.approved_predecessor_after,
+  );
+  const successorCoreValid = successor !== null && executorSessionId !== null && successorCoreMatchesApproved(
+    successor,
+    action,
+    executorSessionId,
+  );
+  const lineageValid = lineageRows.length === 1 &&
+    lineageRows[0]!.id > barrier.state_lineage_max_id &&
+    lineageRows[0]!.contribution_type === 'primary' &&
+    lineageRows[0]!.source_session_id === plan.executor_authority.expected_audit_session_id;
+  const successorCount = queryGet<{ cnt: number }>(db,
+    `SELECT COUNT(*) AS cnt FROM state_entries
+      WHERE supersedes_id = (SELECT id FROM state_entries WHERE entry_id = ?)`,
+    action.expected_before.entry_id,
+  )?.cnt ?? 0;
+  const currentProfileCount = queryGet<{ cnt: number }>(db,
+    `SELECT COUNT(*) AS cnt FROM state_entries
+      WHERE type = 'agent_state' COLLATE BINARY AND section IS 'Performance Patterns'
+        AND subject_type IS 'agent' AND subject_id IS ? AND invalid_at IS NULL`,
+    AGENT_IDENTITY_TARGET,
+  )?.cnt ?? 0;
+  const evidenceIds = (table: 'state_history' | 'write_audit_log', foreignKey: 'state_entry_id' | 'target_state_entry_id'): number[] =>
+    queryAll<{ id: number }>(db,
+      `SELECT evidence.id FROM ${quoteIdentifier(table)} evidence
+        JOIN state_entries entry ON entry.id = evidence.${quoteIdentifier(foreignKey)}
+       WHERE evidence.id > ? AND entry.entry_id IN (?, ?)
+       ORDER BY evidence.id`,
+      table === 'state_history' ? barrier.state_history_max_id : barrier.write_audit_log_max_id,
+      action.expected_before.entry_id,
+      action.expected_successor_entry_id,
+    ).map(row => row.id);
+  const evidence = {
+    successor_entry_id: action.expected_successor_entry_id,
+    history_ids: evidenceIds('state_history', 'state_entry_id'),
+    audit_ids: evidenceIds('write_audit_log', 'target_state_entry_id'),
+  };
+  const baseEvidenceValid = validateSupersedeBaseEvidenceFootprint(db, action, evidence, plan);
+  const completeEvidenceValid = validateSupersedeEvidenceFootprint(db, action, evidence, plan);
+  if (!predecessorValid) violations.push('predecessor transition mismatch');
+  if (!successorCoreValid) violations.push('successor core/provenance mismatch');
+  if (!lineageValid) violations.push('primary lineage mismatch');
+  if (successorCount !== 1) violations.push('successor count mismatch');
+  if (currentProfileCount !== 1) violations.push('current target profile count mismatch');
+
+  const complete = successor !== null && executorSessionId !== null && entryMatchesTemplate(
+    successor,
+    action.approved_successor,
+    executorSessionId,
+  );
+  if (complete && !completeEvidenceValid) {
+    violations.push('complete supersession evidence mismatch');
+  } else if (!complete && !baseEvidenceValid) {
+    violations.push('base supersession evidence mismatch');
+  }
+  const recoverable = violations.length === 0 && successor !== null &&
+    successorMatchesRecoverableBase(successor, action) && !complete && baseEvidenceValid;
+  return {
+    action_id: action.action_id,
+    state: complete && violations.length === 0 ? 'COMPLETE' : recoverable ? 'RECOVERABLE' : 'NOT_RECOVERABLE',
+    violations,
+    executor_session_id: executorSessionId,
+  };
+}
+
+export function inspectSupersedeRecovery(input: {
+  semanticPlanBytes: Uint8Array;
+  approvedSemanticPlanSha256: string;
+  targetsBytes: Uint8Array;
+  actionId: string;
+}): SupersedeRecoveryInspection {
+  const planArtifact = parseSemanticPlan(input.semanticPlanBytes);
+  if (planArtifact.sha256 !== input.approvedSemanticPlanSha256) {
+    throw new AgentIdentityValidationError('approved semantic-plan digest mismatch');
+  }
+  const targetsArtifact = parseTargetsManifest(input.targetsBytes);
+  validateSemanticPlanAgainstTargets(planArtifact.value, targetsArtifact.value);
+  const action = planArtifact.value.actions.find(candidate => candidate.action_id === input.actionId);
+  if (!action || action.disposition !== 'SUPERSEDE') {
+    throw new AgentIdentityValidationError('recovery inspection requires an approved SUPERSEDE action');
+  }
+  const target = targetsArtifact.value.projects.find(project => project.project_name === action.project_name)!;
+  const barrier = planArtifact.value.semantic_barriers.find(candidate => candidate.project_name === action.project_name)!;
+  const connection = openExistingDatabaseReadOnlyForVerification({ path: action.db_path, kind: 'project' });
+  try {
+    inspectOpenDatabaseForExactSnapshot(connection, {
+      expectedProjectUuid: action.project_uuid,
+      expectedSchemaVersion: target.expected_schema_version,
+    });
+    return inspectSupersedeRecoveryState(connection.db, planArtifact.value, action, barrier);
+  } finally {
+    closeExactSnapshotConnection(connection);
+  }
 }
 
 export function verifySemanticDatabase(input: {
@@ -3037,12 +3446,10 @@ export function verifySemanticDatabase(input: {
   if (resultsArtifact.value.semantic_plan_sha256 !== planArtifact.sha256) {
     throw new AgentIdentityValidationError('semantic results bind a different plan digest');
   }
-  if (
-    resultsArtifact.value.executor_session_id !== planArtifact.value.executor_authority.executor_session_id ||
-    JSON.stringify(resultsArtifact.value.director_attribution) !== JSON.stringify(planArtifact.value.director_attribution)
-  ) {
+  if (JSON.stringify(resultsArtifact.value.director_attribution) !== JSON.stringify(planArtifact.value.director_attribution)) {
     throw new AgentIdentityValidationError('semantic results attribution does not match approved authority');
   }
+  const targetsByName = new Map(targetsArtifact.value.projects.map(project => [project.project_name, project]));
   const resultById = new Map(resultsArtifact.value.results.map(result => [result.action_id, result]));
   if (resultById.size !== planArtifact.value.actions.length || resultsArtifact.value.results.length !== planArtifact.value.actions.length) {
     throw new AgentIdentityValidationError('semantic results must contain exactly one result per approved action');
@@ -3078,7 +3485,11 @@ export function verifySemanticDatabase(input: {
       let connection = connections.get(action.db_path);
       if (!connection) {
         connection = openExistingDatabaseReadOnlyForVerification({ path: action.db_path, kind: 'project' });
-        inspectOpenDatabaseForExactSnapshot(connection, { expectedProjectUuid: action.project_uuid });
+        const target = targetsByName.get(action.project_name)!;
+        inspectOpenDatabaseForExactSnapshot(connection, {
+          expectedProjectUuid: action.project_uuid,
+          expectedSchemaVersion: target.expected_schema_version,
+        });
         connections.set(action.db_path, connection);
       }
       const db = connection.db;
@@ -3110,8 +3521,11 @@ export function verifySemanticDatabase(input: {
           violations.push(`${action.action_id}: governed UPDATE evidence footprint mismatch`);
         }
       } else if (action.disposition === 'SUPERSEDE' && result.disposition === 'SUPERSEDE') {
+        if (result.successor_entry_id !== action.expected_successor_entry_id) {
+          violations.push(`${action.action_id}: result successor does not match approved successor ID`);
+        }
         const predecessor = readSemanticEntry(db, action.expected_before.entry_id);
-        const successor = readSemanticEntry(db, result.successor_entry_id);
+        const successor = readSemanticEntry(db, action.expected_successor_entry_id);
         const lineageRows = successor === null ? [] : queryAll<{ id: number; contribution_type: string; source_session_id: string | null }>(db,
           `SELECT sl.id, sl.contribution_type, sl.source_session_id
              FROM state_lineage sl
@@ -3119,7 +3533,7 @@ export function verifySemanticDatabase(input: {
              JOIN state_entries predecessor ON predecessor.id = sl.source_state_entry_id
             WHERE successor.entry_id = ? AND predecessor.entry_id = ?
             ORDER BY sl.id`,
-          result.successor_entry_id,
+          action.expected_successor_entry_id,
           action.expected_before.entry_id,
         );
         const lineageValid = lineageRows.length === 1 &&
@@ -3131,8 +3545,16 @@ export function verifySemanticDatabase(input: {
           predecessor,
           action.approved_predecessor_after,
         );
-        const successorCoreValid = successor !== null && successorCoreMatchesApproved(successor, action);
-        const successorComplete = successor !== null && successor.invalid_at === null && entryMatchesTemplate(successor, action.approved_successor);
+        const successorCoreValid = successor !== null && successorCoreMatchesApproved(
+          successor,
+          action,
+          resultsArtifact.value.executor_session_id,
+        );
+        const successorComplete = successor !== null && successor.invalid_at === null && entryMatchesTemplate(
+          successor,
+          action.approved_successor,
+          resultsArtifact.value.executor_session_id,
+        );
         const successorCount = queryGet<{ cnt: number }>(db,
           `SELECT COUNT(*) AS cnt FROM state_entries
             WHERE supersedes_id = (SELECT id FROM state_entries WHERE entry_id = ?)`,
@@ -3152,12 +3574,8 @@ export function verifySemanticDatabase(input: {
         }
         const baseEvidenceValid = validateSupersedeBaseEvidenceFootprint(db, action, result, planArtifact.value);
         const completeEvidenceValid = validateSupersedeEvidenceFootprint(db, action, result, planArtifact.value);
-        const narrowlyRecoverable =
-          successorCoreValid && lineageValid && predecessorValid &&
-          successorCount === 1 && currentProfileCount === 1 &&
-          successor !== null && successorMatchesRecoverableBase(successor, action) && !successorComplete &&
-          result.status === 'SUPERSEDED_METADATA_INCOMPLETE' && !result.follow_up_complete &&
-          baseEvidenceValid;
+        const liveRecovery = inspectSupersedeRecoveryState(db, planArtifact.value, action, beforeBarrier);
+        const narrowlyRecoverable = liveRecovery.state === 'RECOVERABLE';
         if (
           narrowlyRecoverable
         ) {
@@ -3173,7 +3591,7 @@ export function verifySemanticDatabase(input: {
           JSON.stringify(result.predecessor_after) !== JSON.stringify(predecessor) ||
           JSON.stringify(result.successor_after) !== JSON.stringify(successor) ||
           result.lineage.predecessor_entry_id !== action.expected_before.entry_id ||
-          result.lineage.successor_entry_id !== result.successor_entry_id ||
+          result.lineage.successor_entry_id !== action.expected_successor_entry_id ||
           !result.lineage.exists
         ) {
           violations.push(`${action.action_id}: semantic result does not match live supersession`);
@@ -3183,7 +3601,7 @@ export function verifySemanticDatabase(input: {
           violations.push(`${action.action_id}: lineage evidence is stale or reused`);
         }
         lineageSet.add(result.lineage.id);
-        setFor(expectedCreatedEntries, action.project_name).add(result.successor_entry_id);
+        setFor(expectedCreatedEntries, action.project_name).add(action.expected_successor_entry_id);
         const expectedEvidenceValid = result.status === 'SUPERSEDED_METADATA_INCOMPLETE'
           ? baseEvidenceValid
           : completeEvidenceValid;
@@ -3197,7 +3615,7 @@ export function verifySemanticDatabase(input: {
           result.before !== null ||
           !live ||
           live.invalid_at !== null ||
-          !entryMatchesTemplate(live, action.approved_entry) ||
+          !entryMatchesTemplate(live, action.approved_entry, resultsArtifact.value.executor_session_id) ||
           JSON.stringify(result.after) !== JSON.stringify(live)
         ) {
           violations.push(`${action.action_id}: live/result BOOTSTRAP state mismatch`);
@@ -3242,6 +3660,16 @@ export function verifySemanticDatabase(input: {
       if (!after || JSON.stringify(after) !== JSON.stringify(liveBarrier)) {
         violations.push(`${projectName}: semantic after-barrier does not match live database`);
       }
+      const approvedCreateCount = planArtifact.value.actions.filter(action =>
+        action.project_name === projectName &&
+        (action.disposition === 'SUPERSEDE' || action.disposition === 'BOOTSTRAP')
+      ).length;
+      if (
+        after &&
+        after.project_entry_sequence !== before.project_entry_sequence + approvedCreateCount
+      ) {
+        violations.push(`${projectName}: semantic entry sequence does not match approved creates`);
+      }
       if (!sameNumberSet(idsAboveBarrier(connection.db, 'state_history', before.state_history_max_id), expectedHistory.get(projectName) ?? [])) {
         violations.push(`${projectName}: semantic state_history delta contains missing or unapproved rows`);
       }
@@ -3259,6 +3687,23 @@ export function verifySemanticDatabase(input: {
       }
       if (!sameNumberSet(idsAboveBarrier(connection.db, 'state_entries', before.state_entries_max_id), expectedInternalIds)) {
         violations.push(`${projectName}: semantic state_entries delta contains missing or unapproved rows`);
+      }
+      const approvedUpdatedIds = planArtifact.value.actions
+        .filter((action): action is Extract<SemanticAction, { disposition: 'UPDATE' }> =>
+          action.project_name === projectName &&
+          action.disposition === 'UPDATE' &&
+          action.candidate_class === 'session_performance'
+        )
+        .map(action => action.expected_after.entry_id);
+      if (currentSingleAgentSessionPerformanceIds(connection.db, AGENT_IDENTITY_SOURCE).length !== 0) {
+        violations.push(`${projectName}: source Session Performance variants remain after execution`);
+      }
+      const targetSessionPerformanceIds = currentSingleAgentSessionPerformanceIds(
+        connection.db,
+        AGENT_IDENTITY_TARGET,
+      );
+      if (!sameSortedStrings(targetSessionPerformanceIds, approvedUpdatedIds)) {
+        violations.push(`${projectName}: target Session Performance census mismatch after execution`);
       }
     }
   } finally {

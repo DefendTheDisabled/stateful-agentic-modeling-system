@@ -14,6 +14,7 @@ import {
   rmSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { z } from 'zod';
 import {
   AGENT_IDENTITY_MIGRATION_ID,
   AGENT_IDENTITY_REPRESENTATIVE,
@@ -78,6 +79,44 @@ type RollbackCommand = {
   project: string;
   live: true;
 };
+
+const verificationHashSchema = z.string().regex(/^[0-9a-f]{64}$/);
+const priorSemanticPassArtifactSchema = z.object({
+  format_version: z.literal(1),
+  migration_id: z.literal(AGENT_IDENTITY_MIGRATION_ID),
+  stage: z.literal('semantic'),
+  plan_sha256: verificationHashSchema,
+  semantic_plan_sha256: verificationHashSchema,
+  passed: z.literal(true),
+  structured: z.array(z.object({
+    passed: z.literal(true),
+    projectName: z.enum(APPROVED_AGENT_IDENTITY_PROJECTS),
+    identityState: z.literal('APPLIED'),
+    violations: z.array(z.string()).length(0),
+    classification: z.unknown(),
+    affinity: z.array(z.unknown()),
+    rawProvenance: z.array(z.unknown()),
+  }).strict()).length(APPROVED_AGENT_IDENTITY_PROJECTS.length),
+  semantic: z.object({
+    passed: z.literal(true),
+    semanticPlanSha256: verificationHashSchema,
+    violations: z.array(z.string()).length(0),
+    recoveryRequiredActionIds: z.array(z.string()).length(0),
+  }).strict(),
+  document_evidence_requirements: z.array(z.string()).length(0),
+  document_evidence: z.null(),
+}).strict().superRefine((artifact, context) => {
+  const projectNames = artifact.structured.map(result => result.projectName);
+  if (
+    new Set(projectNames).size !== APPROVED_AGENT_IDENTITY_PROJECTS.length ||
+    APPROVED_AGENT_IDENTITY_PROJECTS.some(projectName => !projectNames.includes(projectName))
+  ) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'prior semantic PASS must contain one structured result for every approved project',
+    });
+  }
+});
 
 export type AgentIdentityCliCommand = PrepareCommand | ApplyCommand | VerifyCommand | RollbackCommand;
 
@@ -437,9 +476,9 @@ async function verify(command: VerifyCommand): Promise<AgentIdentityCliResult> {
   const authority = loadRunAuthority(command.plan, command.approvedPlanSha256);
   const plan = parseStructuredPlan(authority.planBytes).value;
   const structured: StructuredVerificationResult[] = [];
-  if (command.stage === 'structured' || command.stage === 'full') {
+  if (command.stage === 'structured' || command.stage === 'semantic' || command.stage === 'full') {
     for (const project of plan.projects) {
-      const verifier = command.stage === 'full' ? verifyFullStructuredProject : verifyStructuredProject;
+      const verifier = command.stage === 'structured' ? verifyStructuredProject : verifyFullStructuredProject;
       structured.push(await verifier({
         planBytes: authority.planBytes,
         approvedPlanSha256: command.approvedPlanSha256,
@@ -464,6 +503,25 @@ async function verify(command: VerifyCommand): Promise<AgentIdentityCliResult> {
     const runSemanticBytes = readBytes(join(authority.runDir, 'semantic-plan.json'), 'run semantic-plan.json');
     if (!Buffer.from(runSemanticBytes).equals(Buffer.from(semanticPlanBytes))) {
       throw new AgentIdentityValidationError('semantic-plan bytes differ from the immutable run copy');
+    }
+    if (command.stage === 'full') {
+      const semanticPassBytes = readBytes(
+        join(authority.runDir, 'verify', 'verify-semantic.json'),
+        'prior verify-semantic PASS artifact',
+      );
+      const decoded = priorSemanticPassArtifactSchema.parse(
+        JSON.parse(new TextDecoder().decode(semanticPassBytes)),
+      );
+      if (!Buffer.from(serializeDeterministicJson(decoded)).equals(Buffer.from(semanticPassBytes))) {
+        throw new AgentIdentityValidationError('prior verify-semantic artifact is not canonical');
+      }
+      if (
+        decoded.plan_sha256 !== command.approvedPlanSha256 ||
+        decoded.semantic_plan_sha256 !== command.approvedSemanticPlanSha256 ||
+        decoded.semantic.semanticPlanSha256 !== command.approvedSemanticPlanSha256
+      ) {
+        throw new AgentIdentityValidationError('prior verify-semantic PASS does not bind both approved plan digests');
+      }
     }
     semantic = verifySemanticDatabase({
       semanticPlanBytes,
@@ -511,6 +569,7 @@ async function verify(command: VerifyCommand): Promise<AgentIdentityCliResult> {
     migration_id: AGENT_IDENTITY_MIGRATION_ID,
     stage: command.stage,
     plan_sha256: command.approvedPlanSha256,
+    semantic_plan_sha256: command.stage === 'structured' ? null : command.approvedSemanticPlanSha256,
     passed: true,
     structured,
     semantic: semantic ?? null,
