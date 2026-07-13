@@ -99,9 +99,9 @@ const APPROVED_TARGET_BASELINES: Record<ProjectFixture['name'], number> = {
   'context-management': 0,
   'agentic-design': 0,
 };
-const APPROVED_GPT_BASELINES: Record<ProjectFixture['name'], number> = {
+const CURRENT_PLAN_BOUND_GPT_BASELINES: Record<ProjectFixture['name'], number> = {
   'state-model': 2,
-  'opencode-pr': 5,
+  'opencode-pr': 9,
   'context-management': 0,
   'agentic-design': 1,
 };
@@ -172,7 +172,7 @@ function createProjectFixture(root: string, name: ProjectFixture['name'], index:
   const dbPath = join(stateDir, 'sams.db');
   const uuid = `${String(index + 1).padStart(8, '0')}-1111-4111-8111-${String(index + 1).padStart(12, '0')}`;
   const targetBaseline = APPROVED_TARGET_BASELINES[name];
-  const gptBaseline = APPROVED_GPT_BASELINES[name];
+  const gptBaseline = CURRENT_PLAN_BOUND_GPT_BASELINES[name];
   const sourceCount = APPROVED_STRUCTURED_SOURCE_COUNTS[name];
   const db = new Database(dbPath, { create: true });
   try {

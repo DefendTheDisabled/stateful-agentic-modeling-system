@@ -1947,6 +1947,9 @@ export const AGENT_IDENTITY_RUNNER_SOURCE_FORMAT_VERSION = 2;
 export const AGENT_IDENTITY_FROZEN_MARKDOWN_FORMAT_VERSION = 2;
 export const AGENT_IDENTITY_VERIFY_FORMAT_VERSION = 3;
 export const AGENT_IDENTITY_REHEARSAL_REPORT_FORMAT_VERSION = 3;
+export const CP060_DIRECTOR_ACTOR_TYPE = 'principal' as const;
+export const CP060_DIRECTOR_ACTOR_ID = 'Principal-GPT' as const;
+export const CP060_DIRECTOR_ACF_ROLE = 'Principal-GPT' as const;
 
 export const SEMANTIC_DISPOSITION_ORDER = [
   'UPDATE',
@@ -2123,9 +2126,9 @@ export const SemanticPlanSchema = z.object({
   target_agent_id: z.literal(AGENT_IDENTITY_TARGET),
   director_attribution: z.object({
     on_behalf_of_session_id: z.string().min(1),
-    on_behalf_of_actor_type: z.literal('principal-partner'),
-    on_behalf_of_actor_id: z.string().min(1),
-    acf_role: z.string().min(1),
+    on_behalf_of_actor_type: z.literal(CP060_DIRECTOR_ACTOR_TYPE),
+    on_behalf_of_actor_id: z.literal(CP060_DIRECTOR_ACTOR_ID),
+    acf_role: z.literal(CP060_DIRECTOR_ACF_ROLE),
   }).strict(),
   semantic_barriers: z.array(semanticBarrierSchema).length(4),
   actions: z.array(SemanticActionSchema).length(32),
@@ -2356,9 +2359,9 @@ export const SemanticResultsSchema = z.object({
   }).strict(),
   director_attribution: z.object({
     on_behalf_of_session_id: z.string().min(1),
-    on_behalf_of_actor_type: z.literal('principal-partner'),
-    on_behalf_of_actor_id: z.string().min(1),
-    acf_role: z.string().min(1),
+    on_behalf_of_actor_type: z.literal(CP060_DIRECTOR_ACTOR_TYPE),
+    on_behalf_of_actor_id: z.literal(CP060_DIRECTOR_ACTOR_ID),
+    acf_role: z.literal(CP060_DIRECTOR_ACF_ROLE),
   }).strict(),
   attempts: z.array(SemanticAttemptSchema).min(32),
   attempt_manifest: z.array(semanticAttemptManifestEntrySchema).min(32),
@@ -2427,9 +2430,9 @@ export type Cp060LogicalInventory = z.infer<typeof Cp060LogicalInventorySchema>;
 
 const directorAttributionSchema = z.object({
   on_behalf_of_session_id: z.string().min(1),
-  on_behalf_of_actor_type: z.literal('principal-partner'),
-  on_behalf_of_actor_id: z.string().min(1),
-  acf_role: z.string().min(1),
+  on_behalf_of_actor_type: z.literal(CP060_DIRECTOR_ACTOR_TYPE),
+  on_behalf_of_actor_id: z.literal(CP060_DIRECTOR_ACTOR_ID),
+  acf_role: z.literal(CP060_DIRECTOR_ACF_ROLE),
 }).strict();
 
 const updateCoreInputSchema = z.object({
@@ -2442,8 +2445,8 @@ const updateCoreInputSchema = z.object({
   foundational: z.literal(true).optional(),
   reason: z.string().min(1),
   on_behalf_of_session_id: z.string().min(1),
-  on_behalf_of_actor_type: z.literal('principal-partner'),
-  on_behalf_of_actor_id: z.string().min(1),
+  on_behalf_of_actor_type: z.literal(CP060_DIRECTOR_ACTOR_TYPE),
+  on_behalf_of_actor_id: z.literal(CP060_DIRECTOR_ACTOR_ID),
 }).strict();
 
 const supersedeCoreInputSchema = z.object({
@@ -2460,8 +2463,8 @@ const supersedeCoreInputSchema = z.object({
   subject_type: z.literal('agent'),
   subject_id: z.literal(AGENT_IDENTITY_TARGET),
   on_behalf_of_session_id: z.string().min(1),
-  on_behalf_of_actor_type: z.literal('principal-partner'),
-  on_behalf_of_actor_id: z.string().min(1),
+  on_behalf_of_actor_type: z.literal(CP060_DIRECTOR_ACTOR_TYPE),
+  on_behalf_of_actor_id: z.literal(CP060_DIRECTOR_ACTOR_ID),
 }).strict();
 
 const writeCoreInputSchema = z.object({
@@ -2479,8 +2482,8 @@ const writeCoreInputSchema = z.object({
   injection_priority: z.literal('ALWAYS_LOADED'),
   skip_audn: z.literal(true),
   on_behalf_of_session_id: z.string().min(1),
-  on_behalf_of_actor_type: z.literal('principal-partner'),
-  on_behalf_of_actor_id: z.string().min(1),
+  on_behalf_of_actor_type: z.literal(CP060_DIRECTOR_ACTOR_TYPE),
+  on_behalf_of_actor_id: z.literal(CP060_DIRECTOR_ACTOR_ID),
 }).strict();
 
 const compiledCoreCallSchema = z.union([
@@ -3619,7 +3622,7 @@ export function captureCp060LogicalInventory(input: {
 function coreAttribution(plan: SemanticPlan): Omit<SemanticPlan['director_attribution'], 'acf_role'> {
   return {
     on_behalf_of_session_id: plan.director_attribution.on_behalf_of_session_id,
-    on_behalf_of_actor_type: 'principal-partner',
+    on_behalf_of_actor_type: plan.director_attribution.on_behalf_of_actor_type,
     on_behalf_of_actor_id: plan.director_attribution.on_behalf_of_actor_id,
   };
 }
@@ -5794,6 +5797,15 @@ const LEGACY_STORED_HASH_CLAUSES = [
   ['legacy-stored-hash-update', 'The sole bounded legacy stored-hash semantic preimage is `state-model:486`: CP-060 requires stored `content_hash=7d8336a19d548dec8d32ab86194dbc3a0472fe3b284628eb14cf9e7dd7a0f05d` and recomputed `normalized_content_hash=790968a6857156f85246af7cc55b5ba54cbe55b1c707629223d9e65b3d72047a` only for that exact UPDATE before/after authority, preserves raw content and both hash strings unchanged, and grants no content-hash repair or general mismatch authority.'],
 ] as const;
 
+const REV9_ATTRIBUTION_CLAUSES = [
+  ['rev9-principal-director', 'CP-060 format-2 authority directed by Principal-GPT requires `on_behalf_of_actor_type=principal`, `on_behalf_of_actor_id=Principal-GPT`, and `acf_role=Principal-GPT`; `principal-partner` is not valid for that director tuple.'],
+  ['rev9-plan-to-core', 'The compiler carries `on_behalf_of_actor_type` from the validated semantic plan into every governed core call; it never hard-codes `principal-partner`.'],
+  ['rev9-storage-normalization', "Governed core storage continues to normalize the boundary role to `actor_type='agent'`; CP-060 does not rewrite historical stored actor fields."],
+  ['rev9-rejected-digest', 'The proposed semantic-plan digest `5b3b65a3785f9ae12d0e01b0d49473e54bff0cd17354e2475034cc2f0e64f5df` was audit-rejected before approval and must not be prepared, rehearsed, executed, or reused as authority.'],
+  ['rev9-current-gpt-baseline', 'The final Rev8 read-only census found twelve plan-bound protected Partner-GPT structured rows: nine in opencode-pr, two in state-model, one in agentic-design, and zero in context-management; future execution remains targets/snapshot-bound and stops on drift.'],
+  ['rev9-opencode-evidence-appendix', 'Before requesting approval of a regenerated semantic-plan digest, freeze an immutable, hash-identified, explicitly non-authoritative appendix containing the evidence and reasoning for the opencode-pr Partner-Opus profile disposition and content; the appendix supports human review but is not semantic-plan authority.'],
+] as const;
+
 const STALE_MIGRATION_COMPLETION_CLAUSES = [
   ['stale-six-check', 'Six-check procedure'],
   ['stale-six-checks', 'Six checks'],
@@ -5854,10 +5866,10 @@ export function compileCp060DocumentaryContractManifest(input: {
   };
 
   const skillSpecs = [
-    ['identity_migration_skill', 'sams-agent-identity-migration', 'identity-skill', [...common, ...clauses(PROTECTED_STRUCTURED_BASELINE_CLAUSES), ...clauses(LEGACY_NULL_SUBJECT_CLAUSES), ...clauses(LEGACY_STORED_HASH_CLAUSES)],
+    ['identity_migration_skill', 'sams-agent-identity-migration', 'identity-skill', [...common, ...clauses(PROTECTED_STRUCTURED_BASELINE_CLAUSES), ...clauses(LEGACY_NULL_SUBJECT_CLAUSES), ...clauses(LEGACY_STORED_HASH_CLAUSES), ...clauses(REV9_ATTRIBUTION_CLAUSES)],
       ['CP-060', 'migration', 'private deterministic executor'],
       ['SAMS Agent Identity Migration', 'Authority Boundary', 'Two Digest Approvals', 'Deterministic Workflow', 'Stop and Reapproval Rules', 'Provenance', 'Prohibitions', 'Completion']],
-    ['state_migration_skill', 'state-migration', 'state-migration-skill', [...annex, ...clauses(CP060_RUNTIME_FENCE_CLAUSES), ...clauses(PROTECTED_STRUCTURED_BASELINE_CLAUSES), ...clauses(LEGACY_NULL_SUBJECT_CLAUSES), ...clauses(LEGACY_STORED_HASH_CLAUSES)],
+    ['state_migration_skill', 'state-migration', 'state-migration-skill', [...annex, ...clauses(CP060_RUNTIME_FENCE_CLAUSES), ...clauses(PROTECTED_STRUCTURED_BASELINE_CLAUSES), ...clauses(LEGACY_NULL_SUBJECT_CLAUSES), ...clauses(LEGACY_STORED_HASH_CLAUSES), ...clauses(REV9_ATTRIBUTION_CLAUSES)],
       ['migration', 'SAMS', 'Load when'],
       ['SAMS State Migration — Operational Protocol', 'Purpose', 'Migration Principles', 'Preflight', 'Verification Gate', 'Safety Constraints', 'First-Time Legacy-Markdown Agent-State Annex (CP-060)', 'CP-060 runtime fence']],
     ['schema_skill', 'sams-schema', 'schema-skill', common.slice(1),
@@ -5925,7 +5937,7 @@ export function compileCp060DocumentaryContractManifest(input: {
     { id: 'initial-adopted-status', exact_text: "`migration_status='adopted'`" },
   ], { forbidden_clauses: clauses(STALE_MIGRATION_COMPLETION_CLAUSES) });
   add('canonical_specification', 'specification', resolve(root, 'Artifacts_Agents', 'SPEC-SAMS.md'), null, 'line_endings_only', 500, clauses([
-    ['spec-version', 'v0.21.59'],
+    ['spec-version', 'v0.21.60'],
     ['spec-private-runner', 'cp060-deterministic-migration-runner'],
     ['spec-2.6', '§2.6'], ['spec-3.15', '§3.15'], ['spec-3.17', '§3.17'],
     ['spec-7.6.3', '§7.6.3'], ['spec-9.4.6', '§9.4.6'], ['spec-9.8', '§9.8'], ['spec-9.9', '§9.9'],
@@ -5937,9 +5949,10 @@ export function compileCp060DocumentaryContractManifest(input: {
     ...PROTECTED_STRUCTURED_BASELINE_CLAUSES,
     ...LEGACY_NULL_SUBJECT_CLAUSES,
     ...LEGACY_STORED_HASH_CLAUSES,
+    ...REV9_ATTRIBUTION_CLAUSES,
   ]), { forbidden_clauses: clauses(STALE_MIGRATION_COMPLETION_CLAUSES) });
   add('specification_changelog', 'changelog', resolve(root, 'Artifacts_Agents', 'SPEC-SAMS-changelog.md'), null, 'line_endings_only', 300, clauses([
-    ['changelog-entry', '## v0.21.59'],
+    ['changelog-entry', '## v0.21.60'],
     ['changelog-cp060', 'CP-060'],
     ['changelog-no-schema', 'No schema change'],
     ['changelog-surfaces', 'identity migration skill, private deterministic executor, recovery, and Full verifier'],
@@ -5949,6 +5962,7 @@ export function compileCp060DocumentaryContractManifest(input: {
     ...PROTECTED_STRUCTURED_BASELINE_CLAUSES,
     ...LEGACY_NULL_SUBJECT_CLAUSES,
     ...LEGACY_STORED_HASH_CLAUSES,
+    ...REV9_ATTRIBUTION_CLAUSES,
   ]));
 
   const equalityGroups = [...new Set(files.map(file => file.equality_group).filter((value): value is string => value !== null))]

@@ -165,6 +165,25 @@ describe('CP-060 documentary instruction authority', () => {
     for (const file of files) expect(readFileSync(file.path, 'utf8')).toContain(clause);
   });
 
+  test('all identity and state-migration skill copies bind the Rev9 principal director and rejected-plan gates', () => {
+    const clauses = [
+      'CP-060 format-2 authority directed by Principal-GPT requires `on_behalf_of_actor_type=principal`, `on_behalf_of_actor_id=Principal-GPT`, and `acf_role=Principal-GPT`; `principal-partner` is not valid for that director tuple.',
+      'The compiler carries `on_behalf_of_actor_type` from the validated semantic plan into every governed core call; it never hard-codes `principal-partner`.',
+      "Governed core storage continues to normalize the boundary role to `actor_type='agent'`; CP-060 does not rewrite historical stored actor fields.",
+      'The proposed semantic-plan digest `5b3b65a3785f9ae12d0e01b0d49473e54bff0cd17354e2475034cc2f0e64f5df` was audit-rejected before approval and must not be prepared, rehearsed, executed, or reused as authority.',
+      'The final Rev8 read-only census found twelve plan-bound protected Partner-GPT structured rows: nine in opencode-pr, two in state-model, one in agentic-design, and zero in context-management; future execution remains targets/snapshot-bound and stops on drift.',
+      'Before requesting approval of a regenerated semantic-plan digest, freeze an immutable, hash-identified, explicitly non-authoritative appendix containing the evidence and reasoning for the opencode-pr Partner-Opus profile disposition and content; the appendix supports human review but is not semantic-plan authority.',
+    ];
+    const files = authority().value.files.filter(file =>
+      file.surface_key === 'identity_migration_skill' || file.surface_key === 'state_migration_skill'
+    );
+    expect(files).toHaveLength(6);
+    for (const file of files) {
+      const content = readFileSync(file.path, 'utf8');
+      for (const clause of clauses) expect(content).toContain(clause);
+    }
+  });
+
   test('managed instruction surfaces contain no quiet-worker or broad direct-core grant', () => {
     const manifest = authority().value;
     const instructionFiles = manifest.files.filter(file =>

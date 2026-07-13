@@ -38,15 +38,15 @@ describe('CP-060 documentary and SPEC acceptance', () => {
     ]);
   });
 
-  test('canonical SPEC and changelog are exactly advanced to v0.21.59', () => {
+  test('canonical SPEC and changelog are exactly advanced to v0.21.60', () => {
     verifiedManifest();
     const spec = readFileSync(join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS.md'), 'utf8');
     const changelog = readFileSync(join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS-changelog.md'), 'utf8');
-    expect(spec.startsWith('# SPEC-SAMS v0.21.59 — Stateful Agentic Modeling System')).toBe(true);
-    expect(spec).toContain('**Version**: 0.21.59');
+    expect(spec.startsWith('# SPEC-SAMS v0.21.60 — Stateful Agentic Modeling System')).toBe(true);
+    expect(spec).toContain('**Version**: 0.21.60');
     expect(spec).toContain('cp060-deterministic-migration-runner');
     expect(spec).toContain('no general direct-write authority');
-    expect(changelog).toContain('## v0.21.59');
+    expect(changelog).toContain('## v0.21.60');
     expect(changelog).toContain('No schema change');
     expect(changelog).toContain('CP-061 Gate A documentary reconciliation');
     expect(changelog).toContain('no CP-061 implementation dependency');
@@ -56,6 +56,9 @@ describe('CP-060 documentary and SPEC acceptance', () => {
       expect(text).toContain('Partner-GPT fresh means no inherited Principal-Partner or Partner-Opus profile/history and no CP-060 action; legitimate later Partner-GPT `session_agents` assessments remain protected evidence.');
       expect(text).toContain("The sole bounded legacy-tag-only semantic preimage is `state-model:374`: both subject fields are NULL and its exact ordered tags contain one `principal-partner`; CP-060 replaces that tag in place, sets `subject_type='agent'` and `subject_id='partner-opus'`, and requires the exact governed UPDATE field order `tags, subject_type, subject_id`.");
       expect(text).toContain('The sole bounded legacy stored-hash semantic preimage is `state-model:486`: CP-060 requires stored `content_hash=7d8336a19d548dec8d32ab86194dbc3a0472fe3b284628eb14cf9e7dd7a0f05d` and recomputed `normalized_content_hash=790968a6857156f85246af7cc55b5ba54cbe55b1c707629223d9e65b3d72047a` only for that exact UPDATE before/after authority, preserves raw content and both hash strings unchanged, and grants no content-hash repair or general mismatch authority.');
+      expect(text).toContain('CP-060 format-2 authority directed by Principal-GPT requires `on_behalf_of_actor_type=principal`, `on_behalf_of_actor_id=Principal-GPT`, and `acf_role=Principal-GPT`; `principal-partner` is not valid for that director tuple.');
+      expect(text).toContain('The final Rev8 read-only census found twelve plan-bound protected Partner-GPT structured rows: nine in opencode-pr, two in state-model, one in agentic-design, and zero in context-management; future execution remains targets/snapshot-bound and stops on drift.');
+      expect(text).toContain('Before requesting approval of a regenerated semantic-plan digest, freeze an immutable, hash-identified, explicitly non-authoritative appendix containing the evidence and reasoning for the opencode-pr Partner-Opus profile disposition and content; the appendix supports human review but is not semantic-plan authority.');
     }
   });
 
@@ -117,7 +120,7 @@ describe('CP-060 documentary and SPEC acceptance', () => {
       join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'proposal', 'pending', 'CP-060-agent-identity-migration.md'),
       'utf8',
     );
-    expect(proposal).toContain('**Status**: Rev 8');
+    expect(proposal).toContain('**Status**: Rev 9');
     expect(proposal).toContain('nested SAMS `ad5ffeb`');
     expect(proposal).toContain('nested SAMS `597c644`');
     expect(proposal).toContain('Rev6 protected baselines');
@@ -126,7 +129,8 @@ describe('CP-060 documentary and SPEC acceptance', () => {
     expect(proposal).toContain('4892ae72e4cee14f27a75dbe9676cc546460dfed39f579fd96bd383dd81ffa9d');
     expect(proposal).toContain('8813856c28a40faa5f3299271ae4c136fb3aee6e0732b8614ab4cb09141cec4d');
     expect(proposal).toContain('cda4655a930e77c6f0ac15ea56cb3c2d79b7007ab1d7cddef59bae694453b9c3');
-    expect(proposal).toContain('No structured/semantic production plan, prepare, snapshot/run directory, production rehearsal, write-capable production DB/state access, hash repair, or execution occurred; all production DB access was the documented read-only census/no-write verification path.');
+    expect(proposal).toContain('5b3b65a3785f9ae12d0e01b0d49473e54bff0cd17354e2475034cc2f0e64f5df');
+    expect(proposal).toContain('One unapproved semantic plan and digest were generated, then audit-rejected before approval; there is no approved semantic plan or digest, no prepare, snapshots/run directory, representative rehearsal, structured plan, write-capable production DB/state access, repair, execution, or mutation.');
   });
 
   test('all three read-only census reports remain byte-identical evidence', () => {

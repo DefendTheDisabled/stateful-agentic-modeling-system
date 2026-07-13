@@ -8,8 +8,9 @@ Author: Partner-GPT 2026-07-12T19:05-06:00
 Edited by: Partner-GPT 2026-07-12T22:16-06:00 — CP-060 Rev6 protected structured-assessment baseline correction
 Edited by: Partner-GPT 2026-07-13T00:05-06:00 — CP-060 Rev7 bounded legacy-null-subject preimage correction
 Edited by: Partner-GPT 2026-07-13T11:58-06:00 — CP-060 Rev8 bounded legacy stored-hash preimage preservation
+Edited by: Partner-GPT 2026-07-13T15:48-06:00 — CP-060 Rev9 Principal-GPT director attribution and rejected-plan authority correction
 
-Use this skill only for the one-time CP-060 Rev8 migration that corrects the exact structured assessment key `session_agents.agent_id='principal-partner'` to `partner-opus` in the approved four-project cohort: `state-model`, `opencode-pr`, `context-management`, and `agentic-design`. It is not a generic identity migration framework and does not authorize any other identity or role rewrite.
+Use this skill only for the one-time CP-060 Rev9 migration that corrects the exact structured assessment key `session_agents.agent_id='principal-partner'` to `partner-opus` in the approved four-project cohort: `state-model`, `opencode-pr`, `context-management`, and `agentic-design`. It is not a generic identity migration framework and does not authorize any other identity or role rewrite.
 
 ## Authority Boundary
 
@@ -37,6 +38,18 @@ The `state-model:486` operation remains an ordinary two-field identity UPDATE (`
 
 The other 21 Session Performance UPDATEs retain their normal `subject_type='agent'` plus source-subject contract and exact governed field order `tags, subject_id`. Half-null subjects; missing, duplicate, prefixed, target-preexisting, or case-variant source tags; a non-NULL legacy subject; or the legacy shape on any other candidate stop before execution.
 
+CP-060 format-2 authority directed by Principal-GPT requires `on_behalf_of_actor_type=principal`, `on_behalf_of_actor_id=Principal-GPT`, and `acf_role=Principal-GPT`; `principal-partner` is not valid for that director tuple.
+
+The compiler carries `on_behalf_of_actor_type` from the validated semantic plan into every governed core call; it never hard-codes `principal-partner`.
+
+Governed core storage continues to normalize the boundary role to `actor_type='agent'`; CP-060 does not rewrite historical stored actor fields.
+
+The proposed semantic-plan digest `5b3b65a3785f9ae12d0e01b0d49473e54bff0cd17354e2475034cc2f0e64f5df` was audit-rejected before approval and must not be prepared, rehearsed, executed, or reused as authority.
+
+The final Rev8 read-only census found twelve plan-bound protected Partner-GPT structured rows: nine in opencode-pr, two in state-model, one in agentic-design, and zero in context-management; future execution remains targets/snapshot-bound and stops on drift.
+
+Before requesting approval of a regenerated semantic-plan digest, freeze an immutable, hash-identified, explicitly non-authoritative appendix containing the evidence and reasoning for the opencode-pr Partner-Opus profile disposition and content; the appendix supports human review but is not semantic-plan authority.
+
 ## Two Digest Approvals
 
 Production requires exactly two explicit user approvals:
@@ -45,6 +58,8 @@ Production requires exactly two explicit user approvals:
 2. After `prepare` creates exact snapshots and completes the representative clone rehearsal, approve the exact SHA-256 of the final `plan.json`. This freezes targets, snapshots, file identities, source revision, execution packet, rehearsal evidence, frozen-document evidence, and documentary contract.
 
 Approval of prose, a filename, a prior revision, or a caller-supplied PASS label is not approval of either digest. Any byte change invalidates the relevant approval.
+
+The audit-rejected Rev8 digest is unusable. The required non-authoritative opencode profile-evidence appendix must be frozen and hash-identified before requesting approval of any regenerated semantic digest; only the regenerated canonical JSON bytes and their explicit user-approved SHA-256 can become semantic authority.
 
 ## Deterministic Workflow
 
@@ -66,7 +81,7 @@ If semantic meaning, action content, disposition, attribution, target, or recove
 
 ## Provenance
 
-The approved logical director is recorded through non-empty `on_behalf_of_session_id`, `on_behalf_of_actor_type`, and `on_behalf_of_actor_id`. Core normalization may store `actor_type='agent'`. Because the private runner has no OpenCode executor session, successor and bootstrap `executor_session_id` remain NULL. Do not invent a state-manager session or synthetic executor identity.
+The approved Principal-GPT logical director is recorded through non-empty `on_behalf_of_session_id`, boundary actor type `principal`, actor ID `Principal-GPT`, and ACF role `Principal-GPT`. Governed core normalization stores `actor_type='agent'` while preserving the director actor ID/session; it does not change historical stored actor fields. Because the private runner has no OpenCode executor session, successor and bootstrap `executor_session_id` remain NULL. Do not invent a state-manager session or synthetic executor identity.
 
 Runner provenance belongs in immutable format-2 attempt artifacts: runner kind `cp060-deterministic-migration-runner`, process identity, source commit/tree/file hashes, plan and packet digests, target UUID/path/file identity, action order, exact core calls/outputs/effects, timings, body errors, lifecycle errors, and recovery classification.
 

@@ -28,6 +28,7 @@ import {
   AGENT_IDENTITY_MIGRATION_ID,
   AGENT_IDENTITY_SOURCE,
   AGENT_IDENTITY_TARGET,
+  CP060_DIRECTOR_ACTOR_TYPE,
   CP060_DOCUMENTARY_SURFACE_KEYS,
   APPROVED_SEMANTIC_ACTIVE_PROFILE_SUFFIXES,
   APPROVED_SEMANTIC_INVALIDATED_OPENCODE_SUFFIXES,
@@ -97,6 +98,13 @@ const PROJECT_ENTRY_SEQUENCE: Record<ProjectName, number> = {
 };
 const DIRECTOR_SESSION_ID = 'fixture-principal-session';
 const DIRECTOR_ACTOR_ID = 'Principal-GPT';
+const EXPECTED_DIRECTOR_ATTRIBUTION = {
+  on_behalf_of_session_id: DIRECTOR_SESSION_ID,
+  on_behalf_of_actor_type: CP060_DIRECTOR_ACTOR_TYPE,
+  on_behalf_of_actor_id: DIRECTOR_ACTOR_ID,
+  acf_role: DIRECTOR_ACTOR_ID,
+} as const;
+const REJECTED_REV8_SEMANTIC_PLAN_SHA256 = '5b3b65a3785f9ae12d0e01b0d49473e54bff0cd17354e2475034cc2f0e64f5df';
 const LEGACY_STORED_HASH_TEST_CONTENT = 'CP060_TEST_ONLY_STATE_MODEL_486_NORMALIZED_PREIMAGE';
 const APPROVED_TARGET_BASELINES: Record<ProjectName, number> = {
   'state-model': 0,
@@ -104,9 +112,9 @@ const APPROVED_TARGET_BASELINES: Record<ProjectName, number> = {
   'context-management': 0,
   'agentic-design': 0,
 };
-const APPROVED_GPT_BASELINES: Record<ProjectName, number> = {
+const CURRENT_PLAN_BOUND_GPT_BASELINES: Record<ProjectName, number> = {
   'state-model': 2,
-  'opencode-pr': 5,
+  'opencode-pr': 9,
   'context-management': 0,
   'agentic-design': 1,
 };
@@ -291,7 +299,7 @@ function createProject(root: string, name: ProjectName, index: number, options: 
            'Existing target', 'excellent', 'baseline-target', '2026-07-04T00:00:00Z')`,
       ).run(`session-${name}-4`);
     }
-    for (let row = 0; row < APPROVED_GPT_BASELINES[name]; row++) {
+    for (let row = 0; row < CURRENT_PLAN_BOUND_GPT_BASELINES[name]; row++) {
       db.query(
         `INSERT INTO session_agents
            (session_id, agent_id, agent_role, task_type, task_description,
@@ -345,7 +353,7 @@ function createProject(root: string, name: ProjectName, index: number, options: 
     dbPath,
     uuid,
     targetBaseline: APPROVED_TARGET_BASELINES[name],
-    gptBaseline: APPROVED_GPT_BASELINES[name],
+    gptBaseline: CURRENT_PLAN_BOUND_GPT_BASELINES[name],
   };
 }
 
@@ -618,12 +626,7 @@ function buildSemanticPlan(projects: ProjectFixture[], options: FixtureOptions =
     migration_id: AGENT_IDENTITY_MIGRATION_ID,
     source_agent_id: AGENT_IDENTITY_SOURCE,
     target_agent_id: AGENT_IDENTITY_TARGET,
-    director_attribution: {
-      on_behalf_of_session_id: DIRECTOR_SESSION_ID,
-      on_behalf_of_actor_type: 'principal-partner',
-      on_behalf_of_actor_id: DIRECTOR_ACTOR_ID,
-      acf_role: 'Partner-GPT',
-    },
+    director_attribution: { ...EXPECTED_DIRECTOR_ATTRIBUTION },
     semantic_barriers: barriers,
     actions,
     completeness: {
@@ -1496,6 +1499,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     expect(proposedJson).not.toContain('approved_at');
     expect(proposedJson).toContain('requires_external_digest_approval');
     expect(first.plan.format_version).toBe(2);
+    expect(first.plan.director_attribution).toEqual(EXPECTED_DIRECTOR_ATTRIBUTION);
     expect(first.plan.actions).toHaveLength(32);
     const updates = first.plan.actions.filter(
       (action): action is Extract<SemanticAction, { disposition: 'UPDATE' }> => action.disposition === 'UPDATE',
@@ -1512,6 +1516,15 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     expect(normalUpdates).toHaveLength(21);
     expect(normalUpdates.every(action => action.history_min_rows === 2)).toBe(true);
     expect(normalUpdates.every(action => JSON.stringify(cp060UpdateChangedFields(action)) === JSON.stringify(['tags', 'subject_id']))).toBe(true);
+    const rejectedOldTuple = structuredClone(fixture.semanticPlan);
+    (rejectedOldTuple.director_attribution as { on_behalf_of_actor_type: string }).on_behalf_of_actor_type = 'principal-partner';
+    expect(() => finalizeSemanticPlan(rejectedOldTuple)).toThrow();
+    const rejectedWrongActorId = structuredClone(fixture.semanticPlan);
+    (rejectedWrongActorId.director_attribution as { on_behalf_of_actor_id: string }).on_behalf_of_actor_id = 'Other-Principal';
+    expect(() => finalizeSemanticPlan(rejectedWrongActorId)).toThrow();
+    const rejectedWrongAcfRole = structuredClone(fixture.semanticPlan);
+    (rejectedWrongAcfRole.director_attribution as { acf_role: string }).acf_role = 'Principal-Other';
+    expect(() => finalizeSemanticPlan(rejectedWrongAcfRole)).toThrow();
     // Recording the external approval decision does not mutate the proposed bytes.
     const externalApproval = { sha256: first.sha256, approvedBy: 'fixture-user' };
     expect(externalApproval.sha256).toBe(finalizeSemanticPlan(fixture.semanticPlan).sha256);
@@ -1741,6 +1754,15 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     const packet = parseSemanticExecutionInput(
       readFileSync(join(fixture.runDir, 'semantic-execution-input.json')),
     ).value;
+    expect(packet.ordered_actions.every(action =>
+      JSON.stringify(action.director_attribution) === JSON.stringify(EXPECTED_DIRECTOR_ATTRIBUTION)
+    )).toBe(true);
+    expect(packet.ordered_actions.flatMap(action => action.core_calls).every(call =>
+      call.input.on_behalf_of_actor_type === CP060_DIRECTOR_ACTOR_TYPE &&
+      call.input.on_behalf_of_actor_id === DIRECTOR_ACTOR_ID &&
+      call.input.on_behalf_of_session_id === DIRECTOR_SESSION_ID &&
+      !('acf_role' in call.input)
+    )).toBe(true);
     const legacyAuthority = legacyNullSubjectUpdate(fixture.semanticPlan);
     const legacyCompiled = packet.ordered_actions.find(action => action.action_id === legacyAuthority.action_id)!;
     expect(legacyCompiled.core_calls).toHaveLength(1);
@@ -2320,6 +2342,10 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     const inconsistentAttribution = structuredClone(fixture.semanticPlan);
     inconsistentAttribution.director_attribution.on_behalf_of_session_id = 'placeholder';
     expect(() => finalizeSemanticPlan(inconsistentAttribution)).toThrow('blank or a placeholder');
+    const oldTuple = structuredClone(fixture.semanticPlan);
+    (oldTuple.director_attribution as { on_behalf_of_actor_type: string }).on_behalf_of_actor_type = 'principal-partner';
+    const oldTupleBytes = serializeDeterministicJson(oldTuple);
+    expect(() => parseSemanticPlan(oldTupleBytes)).toThrow();
     expect('executor_authority' in fixture.semanticPlan).toBe(false);
 
     const missingWatermark = structuredClone(fixture.semanticPlan);
@@ -2356,6 +2382,24 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     writeFileSync(join(fixture.root, 'approved-semantic-plan.md'), editedArtifact.markdownBytes);
     await expect(runAgentIdentityCli(prepareArgs(fixture))).rejects.toThrow('approved digest');
     expect(existsSync(fixture.runDir)).toBe(false);
+
+    const rejectedDigest = await createFixture();
+    const rejectedDigestArgs = prepareArgs(rejectedDigest);
+    if (rejectedDigestArgs.command !== 'prepare') throw new Error('unexpected command');
+    rejectedDigestArgs.approvedSemanticPlanSha256 = REJECTED_REV8_SEMANTIC_PLAN_SHA256;
+    await expect(runAgentIdentityCli(rejectedDigestArgs)).rejects.toThrow('approved digest');
+    expect(existsSync(rejectedDigest.runDir)).toBe(false);
+
+    const rejectedSource = await createFixture();
+    const rejectedSourcePlan = structuredClone(rejectedSource.semanticPlan);
+    (rejectedSourcePlan.director_attribution as { on_behalf_of_actor_type: string }).on_behalf_of_actor_type = 'principal-partner';
+    const rejectedSourceBytes = serializeDeterministicJson(rejectedSourcePlan);
+    writeFileSync(rejectedSource.semanticPlanPath, rejectedSourceBytes);
+    const rejectedSourceArgs = prepareArgs(rejectedSource);
+    if (rejectedSourceArgs.command !== 'prepare') throw new Error('unexpected command');
+    rejectedSourceArgs.approvedSemanticPlanSha256 = sha256ExactBytes(rejectedSourceBytes);
+    await expect(runAgentIdentityCli(rejectedSourceArgs)).rejects.toThrow();
+    expect(existsSync(rejectedSource.runDir)).toBe(false);
   });
 
   test('semantic preflight binds expected-before rows, barriers, and scoped NO_ACTION absence guards', async () => {
@@ -2384,7 +2428,8 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
         db.close();
       }
     }
-    expect(cleanFixture.projects.reduce((sum, project) => sum + project.gptBaseline, 0)).toBe(8);
+    expect(Object.fromEntries(cleanFixture.projects.map(project => [project.name, project.gptBaseline]))).toEqual(CURRENT_PLAN_BOUND_GPT_BASELINES);
+    expect(cleanFixture.projects.reduce((sum, project) => sum + project.gptBaseline, 0)).toBe(12);
     const clean = preflightSemanticPlanDatabases({
       semanticPlanBytes: finalizeSemanticPlan(cleanFixture.semanticPlan).bytes,
       approvedSemanticPlanSha256: cleanFixture.semanticPlanSha256,
@@ -2627,7 +2672,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
         subject_id: AGENT_IDENTITY_TARGET,
         reason: updateAction.reason,
         on_behalf_of_session_id: DIRECTOR_SESSION_ID,
-        on_behalf_of_actor_type: 'principal-partner',
+        on_behalf_of_actor_type: CP060_DIRECTOR_ACTOR_TYPE,
         on_behalf_of_actor_id: DIRECTOR_ACTOR_ID,
       }, null, undefined);
       const updateHistory = db.query<{ field_changed: string }, [string]>(
@@ -2665,7 +2710,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
         subject_type: 'agent',
         subject_id: AGENT_IDENTITY_TARGET,
         on_behalf_of_session_id: DIRECTOR_SESSION_ID,
-        on_behalf_of_actor_type: 'principal-partner',
+        on_behalf_of_actor_type: CP060_DIRECTOR_ACTOR_TYPE,
         on_behalf_of_actor_id: DIRECTOR_ACTOR_ID,
       }, null, undefined);
       await updateEntry(db, {
@@ -2676,7 +2721,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
         foundational: true,
         reason: supersedeAction.reason,
         on_behalf_of_session_id: DIRECTOR_SESSION_ID,
-        on_behalf_of_actor_type: 'principal-partner',
+        on_behalf_of_actor_type: CP060_DIRECTOR_ACTOR_TYPE,
         on_behalf_of_actor_id: DIRECTOR_ACTOR_ID,
       }, null, undefined);
       const supersedeAudit = db.query<{ entry_id: string; action: string }, [string, string]>(
@@ -2716,7 +2761,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
         injection_priority: 'ALWAYS_LOADED',
         skip_audn: true,
         on_behalf_of_session_id: DIRECTOR_SESSION_ID,
-        on_behalf_of_actor_type: 'principal-partner',
+        on_behalf_of_actor_type: CP060_DIRECTOR_ACTOR_TYPE,
         on_behalf_of_actor_id: DIRECTOR_ACTOR_ID,
       }, null, undefined);
       const bootstrapAudit = db.query<{ action: string; decision_reason: string }, [string]>(
@@ -2757,7 +2802,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     const runnerAttemptSessionId = 'cp060-deterministic-migration-runner:fixture-attempt-001';
     const directorAttribution = {
       on_behalf_of_session_id: DIRECTOR_SESSION_ID,
-      on_behalf_of_actor_type: 'principal-partner' as const,
+      on_behalf_of_actor_type: CP060_DIRECTOR_ACTOR_TYPE,
       on_behalf_of_actor_id: DIRECTOR_ACTOR_ID,
     };
     const connection = openExistingDatabaseForExactSnapshot({
@@ -3228,6 +3273,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live',
     ]));
     const semantic = applied.details as SemanticResults;
+    expect(semantic.director_attribution).toEqual(EXPECTED_DIRECTOR_ATTRIBUTION);
     const runtimeVerifyAuthority = {
       structuredPlanBytes: readFileSync(planPath),
       semanticPlanBytes: readFileSync(join(fixture.runDir, 'semantic-plan.json')),
@@ -3343,6 +3389,28 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       stateModelRoot: stateModel.root,
       attemptDirectory: join(fixture.runDir, 'results', 'semantic'),
     };
+    {
+      const forgedResults = structuredClone(semantic);
+      (forgedResults.director_attribution as { on_behalf_of_actor_type: string }).on_behalf_of_actor_type = 'principal-partner';
+      expect(() => runtime.migration.verifySemanticDatabase({
+        ...runtimeVerifyAuthority,
+        semanticResultsBytes: runtime.migration.serializeDeterministicJson(forgedResults),
+      })).toThrow();
+      await expect(runtime.migration.verifyCp060Full({
+        ...fullInput,
+        semanticResultsBytes: runtime.migration.serializeDeterministicJson(forgedResults),
+      })).rejects.toThrow();
+    }
+    {
+      const forgedPacket = JSON.parse(readFileSync(join(fixture.runDir, 'semantic-execution-input.json'), 'utf8')) as {
+        ordered_actions: Array<{ director_attribution: { on_behalf_of_actor_type: string } }>;
+      };
+      forgedPacket.ordered_actions[0]!.director_attribution.on_behalf_of_actor_type = 'principal-partner';
+      await expect(runtime.migration.verifyCp060Full({
+        ...fullInput,
+        semanticExecutionInputBytes: runtime.migration.serializeDeterministicJson(forgedPacket),
+      })).rejects.toThrow();
+    }
     const rejectsFull = async (): Promise<void> => {
       await expect(runtime.migration.verifyCp060Full(fullInput)).rejects.toThrow();
     };
@@ -3665,6 +3733,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       readFileSync(join(fixture.runDir, 'semantic-execution-input.json')),
     ).value;
     const compiled = packet.ordered_actions.find(action => action.action_id === legacy.action_id)!;
+    expect(compiled.director_attribution).toEqual(EXPECTED_DIRECTOR_ATTRIBUTION);
     expect(compiled.disposition).toBe('UPDATE');
     expect(compiled.expected_stable_effects.state_history_delta).toBe(2);
     expect(compiled.expected_stable_effects.backup_change_counter_delta).toBe(1);
@@ -3674,6 +3743,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     expect(compiled.core_calls[0]!.input).not.toHaveProperty('content_hash');
     expect(compiled.core_calls[0]!.input).not.toHaveProperty('normalized_content_hash');
     expect(compiled.core_calls[0]!.input).not.toHaveProperty('target_project');
+    expect(compiled.core_calls[0]!.input.on_behalf_of_actor_type).toBe(CP060_DIRECTOR_ACTOR_TYPE);
 
     for (const project of PROJECT_NAMES) {
       await runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
@@ -3702,6 +3772,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live',
     ]));
     const semantic = applied.details as SemanticResults;
+    expect(semantic.director_attribution).toEqual(EXPECTED_DIRECTOR_ATTRIBUTION);
     const result = semantic.results.find(item => item.action_id === legacy.action_id)!;
     expect(result.terminal_outcome).toBe('COMPLETED');
     expect(result.history_ids).toHaveLength(2);
@@ -3754,6 +3825,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live',
     ]));
     const recoveredSemantic = recovered.details as SemanticResults;
+    expect(recoveredSemantic.director_attribution).toEqual(EXPECTED_DIRECTOR_ATTRIBUTION);
     const recoveredResult = recoveredSemantic.results.find(item => item.action_id === legacy.action_id)!;
     expect(recoveredResult.terminal_outcome).toBe('RECOVERED_COMMIT');
     expect(recoveredResult.core_calls).toHaveLength(0);
