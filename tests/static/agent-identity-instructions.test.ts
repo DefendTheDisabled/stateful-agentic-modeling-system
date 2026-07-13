@@ -147,6 +147,15 @@ describe('CP-060 documentary instruction authority', () => {
     }
   });
 
+  test('all identity and state-migration skill copies bind the sole legacy null-subject preimage', () => {
+    const clause = "The sole bounded legacy-tag-only semantic preimage is `state-model:374`: both subject fields are NULL and its exact ordered tags contain one `principal-partner`; CP-060 replaces that tag in place, sets `subject_type='agent'` and `subject_id='partner-opus'`, and requires the exact governed UPDATE field order `tags, subject_type, subject_id`.";
+    const files = authority().value.files.filter(file =>
+      file.surface_key === 'identity_migration_skill' || file.surface_key === 'state_migration_skill'
+    );
+    expect(files).toHaveLength(6);
+    for (const file of files) expect(readFileSync(file.path, 'utf8')).toContain(clause);
+  });
+
   test('managed instruction surfaces contain no quiet-worker or broad direct-core grant', () => {
     const manifest = authority().value;
     const instructionFiles = manifest.files.filter(file =>

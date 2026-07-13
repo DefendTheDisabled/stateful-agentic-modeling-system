@@ -6,8 +6,9 @@ description: "Use ONLY for the one-time CP-060 four-project agent identity migra
 # SAMS Agent Identity Migration
 Author: Partner-GPT 2026-07-12T19:05-06:00
 Edited by: Partner-GPT 2026-07-12T22:16-06:00 — CP-060 Rev6 protected structured-assessment baseline correction
+Edited by: Partner-GPT 2026-07-13T00:05-06:00 — CP-060 Rev7 bounded legacy-null-subject preimage correction
 
-Use this skill only for the one-time CP-060 Rev6 migration that corrects the exact structured assessment key `session_agents.agent_id='principal-partner'` to `partner-opus` in the approved four-project cohort: `state-model`, `opencode-pr`, `context-management`, and `agentic-design`. It is not a generic identity migration framework and does not authorize any other identity or role rewrite.
+Use this skill only for the one-time CP-060 Rev7 migration that corrects the exact structured assessment key `session_agents.agent_id='principal-partner'` to `partner-opus` in the approved four-project cohort: `state-model`, `opencode-pr`, `context-management`, and `agentic-design`. It is not a generic identity migration framework and does not authorize any other identity or role rewrite.
 
 ## Authority Boundary
 
@@ -26,6 +27,10 @@ The protected structured baseline includes every pre-existing exact `partner-opu
 Partner-GPT fresh means no inherited Principal-Partner or Partner-Opus profile/history and no CP-060 action; legitimate later Partner-GPT `session_agents` assessments remain protected evidence.
 
 `targets.json` records exact project-specific protected identity counts; `prepare` derives the corresponding exact row preimages from each read-only snapshot. Missing, extra, duplicated, case-variant, overlapping, or field-drifted protected rows stop the migration before any later action.
+
+The sole bounded legacy-tag-only semantic preimage is `state-model:374`: both subject fields are NULL and its exact ordered tags contain one `principal-partner`; CP-060 replaces that tag in place, sets `subject_type='agent'` and `subject_id='partner-opus'`, and requires the exact governed UPDATE field order `tags, subject_type, subject_id`.
+
+The other 21 Session Performance UPDATEs retain their normal `subject_type='agent'` plus source-subject contract and exact governed field order `tags, subject_id`. Half-null subjects; missing, duplicate, prefixed, target-preexisting, or case-variant source tags; a non-NULL legacy subject; or the legacy shape on any other candidate stop before execution.
 
 ## Two Digest Approvals
 

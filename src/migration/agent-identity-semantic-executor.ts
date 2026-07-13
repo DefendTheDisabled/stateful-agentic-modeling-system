@@ -24,6 +24,7 @@ import {
   captureCp060LogicalInventory,
   captureCp060StableFileIdentity,
   captureRunnerSourceManifest,
+  cp060UpdateChangedFields,
   cp060AttemptEvidenceBasename,
   compileSemanticExecutionInput,
   cp060ExecutingSourceRoot,
@@ -623,6 +624,7 @@ async function executeAction(input: {
   let recovered = false;
 
   if (action.disposition === 'UPDATE') {
+    const changedFields = cp060UpdateChangedFields(action);
     const current = readCp060SemanticEntry(db, action.expected_before.entry_id);
     if (exactEntry(current, action.expected_after)) {
       recovered = true;
@@ -634,7 +636,7 @@ async function executeAction(input: {
       assertImmediateGuard({ db, compiled, plan, before: guard, expected: compiled.expected_stable_effects, federationPath: input.federationPath });
       if (evidence.output.entry_id !== action.expected_before.entry_id ||
           evidence.output.version !== action.expected_after.version ||
-          JSON.stringify(evidence.output.fields_changed) !== JSON.stringify(['tags', 'subject_id'])) {
+          JSON.stringify(evidence.output.fields_changed) !== JSON.stringify(changedFields)) {
         throw new AgentIdentityValidationError(`${action.action_id}: updateEntry core output mismatch`);
       }
     } else {

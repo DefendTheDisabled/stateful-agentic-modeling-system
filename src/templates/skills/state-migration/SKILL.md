@@ -6,6 +6,7 @@ description: "Migration protocol for ingesting existing state files or bootstrap
 # SAMS State Migration — Operational Protocol
 Edited by: Partner-GPT 2026-07-12T19:05-06:00 — CP-060 Rev5 legacy Agent-State annex
 Edited by: Partner-GPT 2026-07-12T22:16-06:00 — CP-060 Rev6 protected structured-assessment baseline distinction
+Edited by: Partner-GPT 2026-07-13T00:05-06:00 — CP-060 Rev7 bounded legacy-null-subject preimage correction
 
 ## Purpose
 
@@ -385,6 +386,10 @@ Verify migrated structured assessment keys, all-nine-field protected structured 
 After verified SAMS adoption, freeze legacy markdown as historical source evidence. Later state evolution proceeds through governed SAMS tools; do not keep two editable sources of truth.
 
 ### CP-060 runtime fence
+
+The sole bounded legacy-tag-only semantic preimage is `state-model:374`: both subject fields are NULL and its exact ordered tags contain one `principal-partner`; CP-060 replaces that tag in place, sets `subject_type='agent'` and `subject_id='partner-opus'`, and requires the exact governed UPDATE field order `tags, subject_type, subject_id`.
+
+This one pre-production exception is exact-candidate authority, not a general permission to normalize missing subjects or tags. The other 21 Session Performance UPDATE preimages keep the normal format-2 contract.
 
 The exact CP-060 138-row `session_agents` rekey is performed only by `/sams-agent-identity-migration` through its private deterministic runner; never execute it inline through ordinary `sams_sql`.
 

@@ -31,9 +31,11 @@ import {
   CP060_DOCUMENTARY_SURFACE_KEYS,
   APPROVED_SEMANTIC_ACTIVE_PROFILE_SUFFIXES,
   APPROVED_SEMANTIC_INVALIDATED_OPENCODE_SUFFIXES,
+  APPROVED_SEMANTIC_LEGACY_NULL_SUBJECT_UPDATE,
   APPROVED_SEMANTIC_SESSION_PERFORMANCE_SUFFIXES,
   APPROVED_STRUCTURED_SOURCE_COUNTS,
   captureRunnerSourceManifest,
+  cp060UpdateChangedFields,
   compileCp060DocumentaryContractManifest,
   finalizeSemanticPlan,
   FullVerificationArtifactSchema,
@@ -162,7 +164,8 @@ function insertStateEntry(input: {
   entryId: string;
   content: string;
   section: string;
-  subjectId?: string;
+  subjectType?: string | null;
+  subjectId?: string | null;
   tags?: string[];
   priority?: 'ALWAYS_LOADED' | 'SEARCH_AVAILABLE' | 'ARCHIVE';
   foundational?: boolean;
@@ -178,10 +181,10 @@ function insertStateEntry(input: {
        entry_id, type, section, title, content, content_hash,
        executor_session_id, director_session_id, actor_type, actor_id,
        epistemic_status, foundational, confidence,
-       injection_priority, subject_type, subject_id, tags, metadata,
-       supersedes_id, embedding_status
-      ) VALUES (?, 'agent_state', ?, ?, ?, ?, ?, ?, 'agent', ?,
-       'verified', ?, 0.8, ?, 'agent', ?, ?, ?, ?, 'pending')`,
+        injection_priority, subject_type, subject_id, tags, metadata,
+        supersedes_id, embedding_status
+       ) VALUES (?, 'agent_state', ?, ?, ?, ?, ?, ?, 'agent', ?,
+        'verified', ?, 0.8, ?, ?, ?, ?, ?, ?, 'pending')`,
   ).run(
     input.entryId,
     input.section,
@@ -193,7 +196,8 @@ function insertStateEntry(input: {
     input.actorId ?? 'principal-partner',
     input.foundational ? 1 : 0,
     input.priority ?? 'SEARCH_AVAILABLE',
-    input.subjectId ?? AGENT_IDENTITY_SOURCE,
+    input.subjectType === undefined ? 'agent' : input.subjectType,
+    input.subjectId === undefined ? AGENT_IDENTITY_SOURCE : input.subjectId,
     JSON.stringify(input.tags ?? [AGENT_IDENTITY_SOURCE]),
     input.metadataJson ?? '{}',
     input.supersedesId ?? null,
@@ -209,8 +213,8 @@ function insertStateEntry(input: {
     normalized_content_hash: hash,
     invalid_at: null,
     epistemic_status: 'verified',
-    subject_type: 'agent',
-    subject_id: input.subjectId ?? AGENT_IDENTITY_SOURCE,
+    subject_type: input.subjectType === undefined ? 'agent' : input.subjectType,
+    subject_id: input.subjectId === undefined ? AGENT_IDENTITY_SOURCE : input.subjectId,
     tags: input.tags ?? [AGENT_IDENTITY_SOURCE],
     confidence: 0.8,
     injection_priority: input.priority ?? 'SEARCH_AVAILABLE',
@@ -382,12 +386,19 @@ function buildSemanticPlan(projects: ProjectFixture[]): SemanticPlan {
       for (const suffix of APPROVED_SEMANTIC_SESSION_PERFORMANCE_SUFFIXES[projectName]) {
         ordinal++;
         const entryId = `${project.uuid}:${suffix}`;
+        const legacyNullSubject = projectName === APPROVED_SEMANTIC_LEGACY_NULL_SUBJECT_UPDATE.project_name &&
+          suffix === APPROVED_SEMANTIC_LEGACY_NULL_SUBJECT_UPDATE.suffix;
+        const beforeTags = legacyNullSubject
+          ? [AGENT_IDENTITY_SOURCE, 'audit', 'cp-implementation']
+          : [AGENT_IDENTITY_SOURCE, `evidence:${ordinal}`];
         const before = insertStateEntry({
           db,
           entryId,
           content: `Session Performance evidence ${ordinal}`,
           section: 'Session Performance',
-          tags: [AGENT_IDENTITY_SOURCE, `evidence:${ordinal}`],
+          subjectType: legacyNullSubject ? null : undefined,
+          subjectId: legacyNullSubject ? null : undefined,
+          tags: beforeTags,
         });
         const actionId = `session-performance-${String(ordinal).padStart(2, '0')}`;
         sessionIds.push(actionId);
@@ -405,10 +416,13 @@ function buildSemanticPlan(projects: ProjectFixture[]): SemanticPlan {
           expected_after: {
             ...before,
             version: before.version + 1,
+            subject_type: 'agent',
             subject_id: AGENT_IDENTITY_TARGET,
-            tags: [AGENT_IDENTITY_TARGET, `evidence:${ordinal}`],
+            tags: legacyNullSubject
+              ? [AGENT_IDENTITY_TARGET, 'audit', 'cp-implementation']
+              : [AGENT_IDENTITY_TARGET, `evidence:${ordinal}`],
           },
-          history_min_rows: 2,
+          history_min_rows: legacyNullSubject ? 3 : 2,
           audit_min_rows: 1,
         });
       }
@@ -597,6 +611,18 @@ function buildSemanticPlan(projects: ProjectFixture[]): SemanticPlan {
       requires_external_digest_approval: true,
     },
   };
+}
+
+function legacyNullSubjectUpdate(
+  plan: SemanticPlan,
+): Extract<SemanticAction, { disposition: 'UPDATE' }> {
+  const action = plan.actions.find(candidate =>
+    candidate.disposition === 'UPDATE' &&
+    candidate.project_name === APPROVED_SEMANTIC_LEGACY_NULL_SUBJECT_UPDATE.project_name &&
+    candidate.candidate_key.endsWith(`:${APPROVED_SEMANTIC_LEGACY_NULL_SUBJECT_UPDATE.suffix}`)
+  );
+  if (!action || action.disposition !== 'UPDATE') throw new Error('missing legacy null-subject UPDATE');
+  return action;
 }
 
 async function createFixture(): Promise<CliFixture> {
@@ -878,32 +904,29 @@ function updateEvidenceRows(
   db: Database,
   action: Extract<SemanticAction, { disposition: 'UPDATE' }>,
 ): { historyIds: number[]; auditIds: number[] } {
+  const fields = cp060UpdateChangedFields(action);
+  const value = (
+    entry: SemanticEntryExpectation,
+    field: 'tags' | 'subject_type' | 'subject_id',
+  ): string => {
+    const raw = entry[field];
+    return typeof raw === 'object' ? JSON.stringify(raw) : String(raw ?? '');
+  };
   return {
-    historyIds: [
-      insertHistoryEvidence({
+    historyIds: fields.map((field, index) => insertHistoryEvidence({
         db,
         entryId: action.expected_before.entry_id,
-        sequence: 1,
-        field: 'tags',
-        oldValue: JSON.stringify(action.expected_before.tags),
-        newValue: JSON.stringify(action.expected_after.tags),
+        sequence: index + 1,
+        field,
+        oldValue: value(action.expected_before, field),
+        newValue: value(action.expected_after, field),
         reason: action.reason,
-      }),
-      insertHistoryEvidence({
-        db,
-        entryId: action.expected_before.entry_id,
-        sequence: 2,
-        field: 'subject_id',
-        oldValue: action.expected_before.subject_id,
-        newValue: action.expected_after.subject_id,
-        reason: action.reason,
-      }),
-    ],
+      })),
     auditIds: [insertAuditEvidence({
       db,
       entryId: action.expected_before.entry_id,
       action: 'UPDATE',
-      reason: 'Updated fields: tags, subject_id',
+      reason: `Updated fields: ${fields.join(', ')}`,
     })],
   };
 }
@@ -1013,7 +1036,9 @@ function applySemanticFixture(fixture: CliFixture): SemanticResults {
                     : action.disposition === 'UPDATE' ? action.expected_before.entry_id : '',
                   version: action.disposition === 'SUPERSEDE' ? action.approved_successor.version
                     : action.disposition === 'UPDATE' ? action.expected_after.version : 0,
-                  fields_changed: action.disposition === 'SUPERSEDE' ? ['tags'] : ['tags', 'subject_id'],
+                  fields_changed: action.disposition === 'SUPERSEDE'
+                    ? ['tags']
+                    : action.disposition === 'UPDATE' ? cp060UpdateChangedFields(action) : [],
                 }
               : {},
         error: null,
@@ -1407,17 +1432,36 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     expect(proposedJson).not.toContain('approved_by');
     expect(proposedJson).not.toContain('approved_at');
     expect(proposedJson).toContain('requires_external_digest_approval');
+    expect(first.plan.format_version).toBe(2);
+    expect(first.plan.actions).toHaveLength(32);
+    const updates = first.plan.actions.filter(
+      (action): action is Extract<SemanticAction, { disposition: 'UPDATE' }> => action.disposition === 'UPDATE',
+    );
+    expect(updates).toHaveLength(22);
+    const legacy = legacyNullSubjectUpdate(first.plan);
+    expect(legacy.expected_before.subject_type).toBeNull();
+    expect(legacy.expected_before.subject_id).toBeNull();
+    expect(legacy.expected_before.tags).toEqual([AGENT_IDENTITY_SOURCE, 'audit', 'cp-implementation']);
+    expect(legacy.expected_after.tags).toEqual([AGENT_IDENTITY_TARGET, 'audit', 'cp-implementation']);
+    expect(legacy.history_min_rows).toBe(3);
+    expect(cp060UpdateChangedFields(legacy)).toEqual(['tags', 'subject_type', 'subject_id']);
+    const normalUpdates = updates.filter(action => action.action_id !== legacy.action_id);
+    expect(normalUpdates).toHaveLength(21);
+    expect(normalUpdates.every(action => action.history_min_rows === 2)).toBe(true);
+    expect(normalUpdates.every(action => JSON.stringify(cp060UpdateChangedFields(action)) === JSON.stringify(['tags', 'subject_id']))).toBe(true);
     // Recording the external approval decision does not mutate the proposed bytes.
     const externalApproval = { sha256: first.sha256, approvedBy: 'fixture-user' };
     expect(externalApproval.sha256).toBe(finalizeSemanticPlan(fixture.semanticPlan).sha256);
 
-    const legacyUpdatePlan = structuredClone(fixture.semanticPlan);
-    const legacyUpdate = legacyUpdatePlan.actions.find(action => action.disposition === 'UPDATE')!;
-    if (legacyUpdate.disposition !== 'UPDATE') throw new Error('expected UPDATE');
-    legacyUpdate.expected_before.subject_id = 'Principal-Partner';
-    legacyUpdate.expected_before.tags = ['unrelated-tag'];
-    legacyUpdate.expected_after.tags = ['unrelated-tag', AGENT_IDENTITY_TARGET];
-    expect(() => finalizeSemanticPlan(legacyUpdatePlan)).not.toThrow();
+    const normalCompatibilityPlan = structuredClone(fixture.semanticPlan);
+    const normalCompatibilityUpdate = normalCompatibilityPlan.actions.find(action =>
+      action.disposition === 'UPDATE' && action.action_id !== legacy.action_id
+    )!;
+    if (normalCompatibilityUpdate.disposition !== 'UPDATE') throw new Error('expected UPDATE');
+    normalCompatibilityUpdate.expected_before.subject_id = 'Principal-Partner';
+    normalCompatibilityUpdate.expected_before.tags = ['unrelated-tag'];
+    normalCompatibilityUpdate.expected_after.tags = ['unrelated-tag', AGENT_IDENTITY_TARGET];
+    expect(() => finalizeSemanticPlan(normalCompatibilityPlan)).not.toThrow();
 
     const taglessProfilePlan = structuredClone(fixture.semanticPlan);
     const taglessProfile = taglessProfilePlan.actions.find(action => action.disposition === 'SUPERSEDE')!;
@@ -1435,6 +1479,67 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     edited[20] = edited[20]! === 97 ? 98 : 97;
     expect(() => parseSemanticPlan(edited)).toThrow();
     expect(() => parseSemanticPlan(Buffer.concat([Buffer.from(first.bytes), Buffer.from('\n')]))).toThrow();
+  });
+
+  test('legacy null-subject UPDATE authority is exact, bounded, and rejects malformed variants', async () => {
+    const fixture = await createFixture();
+    const rejectLegacyMutation = (
+      mutate: (action: Extract<SemanticAction, { disposition: 'UPDATE' }>) => void,
+    ): void => {
+      const plan = structuredClone(fixture.semanticPlan);
+      mutate(legacyNullSubjectUpdate(plan));
+      expect(() => finalizeSemanticPlan(plan)).toThrow('non-approved field');
+    };
+
+    rejectLegacyMutation(action => { action.expected_before.subject_type = 'agent'; });
+    rejectLegacyMutation(action => { action.expected_before.subject_id = AGENT_IDENTITY_SOURCE; });
+    rejectLegacyMutation(action => {
+      action.expected_before.subject_type = 'agent';
+      action.expected_before.subject_id = 'Principal-Partner';
+    });
+    rejectLegacyMutation(action => {
+      action.expected_before.subject_type = 'agent';
+      action.expected_before.subject_id = 'other-agent';
+    });
+
+    for (const tags of [
+      ['audit', 'cp-implementation'],
+      [AGENT_IDENTITY_SOURCE, AGENT_IDENTITY_SOURCE, 'audit', 'cp-implementation'],
+      ['Principal-Partner', 'audit', 'cp-implementation'],
+      [`agent:${AGENT_IDENTITY_SOURCE}`, 'audit', 'cp-implementation'],
+      [AGENT_IDENTITY_TARGET, 'audit', 'cp-implementation'],
+    ]) {
+      rejectLegacyMutation(action => {
+        action.expected_before.tags = tags;
+        action.expected_after.tags = [AGENT_IDENTITY_TARGET, 'audit', 'cp-implementation'];
+      });
+    }
+
+    rejectLegacyMutation(action => { action.history_min_rows = 2; });
+
+    const wrongCandidate = structuredClone(fixture.semanticPlan);
+    const normal = wrongCandidate.actions.find(action =>
+      action.disposition === 'UPDATE' &&
+      action.action_id !== legacyNullSubjectUpdate(wrongCandidate).action_id
+    )!;
+    if (normal.disposition !== 'UPDATE') throw new Error('expected normal UPDATE');
+    normal.expected_before.subject_type = null;
+    normal.expected_before.subject_id = null;
+    normal.expected_before.tags = [AGENT_IDENTITY_SOURCE, 'audit', 'cp-implementation'];
+    normal.expected_after.subject_type = 'agent';
+    normal.expected_after.subject_id = AGENT_IDENTITY_TARGET;
+    normal.expected_after.tags = [AGENT_IDENTITY_TARGET, 'audit', 'cp-implementation'];
+    normal.history_min_rows = 3;
+    expect(() => finalizeSemanticPlan(wrongCandidate)).toThrow('non-approved field');
+
+    const normalWrongCardinality = structuredClone(fixture.semanticPlan);
+    const normalCardinalityAction = normalWrongCardinality.actions.find(action =>
+      action.disposition === 'UPDATE' &&
+      action.action_id !== legacyNullSubjectUpdate(normalWrongCardinality).action_id
+    )!;
+    if (normalCardinalityAction.disposition !== 'UPDATE') throw new Error('expected normal UPDATE');
+    normalCardinalityAction.history_min_rows = 3;
+    expect(() => finalizeSemanticPlan(normalWrongCardinality)).toThrow('non-approved field');
   });
 
   test('prepare creates five snapshots and runs the manifest-only full rehearsal lifecycle', async () => {
@@ -1461,6 +1566,29 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       'APPLIED', 'VERIFY_PASS', 'ALREADY_APPLIED', 'ROLLED_BACK',
       'ALREADY_ROLLED_BACK', 'APPLIED', 'VERIFY_PASS',
     ]);
+    const packet = parseSemanticExecutionInput(
+      readFileSync(join(fixture.runDir, 'semantic-execution-input.json')),
+    ).value;
+    const legacyAuthority = legacyNullSubjectUpdate(fixture.semanticPlan);
+    const legacyCompiled = packet.ordered_actions.find(action => action.action_id === legacyAuthority.action_id)!;
+    expect(legacyCompiled.core_calls).toHaveLength(1);
+    expect(legacyCompiled.core_calls[0]!.symbol).toBe('updateEntry');
+    expect('target_project' in legacyCompiled.core_calls[0]!.input).toBe(false);
+    expect(legacyCompiled.expected_stable_effects).toEqual({
+      state_entries_delta: 0,
+      state_history_delta: 3,
+      write_audit_log_delta: 1,
+      state_lineage_delta: 0,
+      entry_sequence_delta: 0,
+      backup_change_counter_delta: 1,
+      fts_logical_change: true,
+      new_vec_rows: 0,
+    });
+    const normalCompiled = packet.ordered_actions.filter(action =>
+      action.disposition === 'UPDATE' && action.action_id !== legacyAuthority.action_id
+    );
+    expect(normalCompiled).toHaveLength(21);
+    expect(normalCompiled.every(action => action.expected_stable_effects.state_history_delta === 2)).toBe(true);
   });
 
   test('prepare refuses stale run directories, wrong digest, and reviewed Markdown mismatch without snapshots', async () => {
@@ -2314,9 +2442,11 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     const db = new Database(project.dbPath, { readwrite: true });
     try {
       const updateAction = fixture.semanticPlan.actions.find(
-        action => action.disposition === 'UPDATE' && action.project_name === project.name,
+        action => action.disposition === 'UPDATE' &&
+          action.project_name === project.name &&
+          !action.candidate_key.endsWith(`:${APPROVED_SEMANTIC_LEGACY_NULL_SUBJECT_UPDATE.suffix}`),
       )!;
-      if (updateAction.disposition !== 'UPDATE') throw new Error('expected UPDATE');
+      if (updateAction.disposition !== 'UPDATE') throw new Error('expected normal UPDATE');
       await updateEntry(db, {
         entry_id: updateAction.expected_before.entry_id,
         version: updateAction.expected_before.version,
@@ -2482,10 +2612,13 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       const beforeAuditId = maxId('write_audit_log');
       const beforeLineageId = maxId('state_lineage');
 
-      const updateAction = fixture.semanticPlan.actions.find(
-        action => action.disposition === 'UPDATE' && action.project_name === project.name,
-      )!;
-      if (updateAction.disposition !== 'UPDATE') throw new Error('expected UPDATE');
+      const updateAction = legacyNullSubjectUpdate(fixture.semanticPlan);
+      const updateNonIdentityBefore = db.query<Record<string, unknown>, [string]>(
+        `SELECT type, section, title, content, content_hash, triggers, epistemic_status,
+                confidence, injection_priority, foundational, metadata,
+                embedding_status
+           FROM state_entries WHERE entry_id = ?`,
+      ).get(updateAction.expected_before.entry_id)!;
       const updated = await updateEntry(db, {
         entry_id: updateAction.expected_before.entry_id,
         version: updateAction.expected_before.version,
@@ -2495,8 +2628,14 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
         reason: updateAction.reason,
         ...directorAttribution,
       }, null, undefined);
-      expect(updated.fields_changed).toEqual(['tags', 'subject_id']);
+      expect(updated.fields_changed).toEqual(['tags', 'subject_type', 'subject_id']);
       expect(updated.version).toBe(updateAction.expected_after.version);
+      expect(db.query<Record<string, unknown>, [string]>(
+        `SELECT type, section, title, content, content_hash, triggers, epistemic_status,
+                confidence, injection_priority, foundational, metadata,
+                embedding_status
+           FROM state_entries WHERE entry_id = ?`,
+      ).get(updateAction.expected_before.entry_id)).toEqual(updateNonIdentityBefore);
 
       const supersedeAction = fixture.semanticPlan.actions.find(
         action => action.disposition === 'SUPERSEDE' && action.project_name === project.name,
@@ -2563,7 +2702,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       expect(afterInspection.ftsObjects).toEqual(beforeInspection.ftsObjects);
       expect(afterInspection.vecObjects).toEqual(beforeInspection.vecObjects);
       expect(afterInspection.rowCounts.state_entries - beforeInspection.rowCounts.state_entries).toBe(2);
-      expect(afterInspection.rowCounts.state_history - beforeInspection.rowCounts.state_history).toBe(6);
+      expect(afterInspection.rowCounts.state_history - beforeInspection.rowCounts.state_history).toBe(7);
       expect(afterInspection.rowCounts.write_audit_log - beforeInspection.rowCounts.write_audit_log).toBe(5);
       expect(afterInspection.rowCounts.state_lineage - beforeInspection.rowCounts.state_lineage).toBe(1);
       expect(afterInspection.rowCounts.sessions).toBe(beforeInspection.rowCounts.sessions);
@@ -2578,21 +2717,30 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       const history = db.query<{
         entry_id: string;
         field_changed: string;
+        old_value: string | null;
+        new_value: string | null;
         actor_type: string;
         actor_id: string | null;
         session_id: string | null;
       }, [number]>(
-        `SELECT se.entry_id, sh.field_changed, sh.actor_type, sh.actor_id, sh.session_id
+        `SELECT se.entry_id, sh.field_changed, sh.old_value, sh.new_value,
+                sh.actor_type, sh.actor_id, sh.session_id
            FROM state_history sh JOIN state_entries se ON se.id = sh.state_entry_id
           WHERE sh.id > ? ORDER BY sh.id`,
       ).all(beforeHistoryId);
       expect(history.map(row => [row.entry_id, row.field_changed])).toEqual([
         [updateAction.expected_before.entry_id, 'tags'],
+        [updateAction.expected_before.entry_id, 'subject_type'],
         [updateAction.expected_before.entry_id, 'subject_id'],
         [supersedeAction.expected_before.entry_id, 'epistemic_status'],
         [superseded.new_entry_id, 'content'],
         [superseded.new_entry_id, 'tags'],
         [bootstrapped.entry_id, 'content'],
+      ]);
+      expect(history.slice(0, 3).map(row => [row.field_changed, row.old_value, row.new_value])).toEqual([
+        ['tags', JSON.stringify(updateAction.expected_before.tags), JSON.stringify(updateAction.expected_after.tags)],
+        ['subject_type', 'null', 'agent'],
+        ['subject_id', 'null', AGENT_IDENTITY_TARGET],
       ]);
       expect(history.every(row =>
         row.actor_type === 'agent' &&
@@ -2620,7 +2768,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
         [superseded.new_entry_id, 'UPDATE'],
         [bootstrapped.entry_id, 'CREATE'],
       ]);
-      expect(audit[0]!.decision_reason).toBe('Updated fields: tags, subject_id');
+      expect(audit[0]!.decision_reason).toBe('Updated fields: tags, subject_type, subject_id');
       expect(audit.every(row =>
         row.actor_type === 'agent' &&
         row.actor_id === DIRECTOR_ACTOR_ID &&
@@ -2925,6 +3073,19 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     expect(semantic.attempts.map(attempt => attempt.action_id)).toEqual(fixture.semanticPlan.actions.map(action => action.action_id));
     expect(semantic.attempts.every(attempt => attempt.body_error === null && attempt.lifecycle_error === null)).toBe(true);
     expect(semantic.results.flatMap(result => result.core_calls).every(call => call.error === null)).toBe(true);
+    const legacyAuthority = legacyNullSubjectUpdate(fixture.semanticPlan);
+    const legacyResult = semantic.results.find(result => result.action_id === legacyAuthority.action_id)!;
+    expect(legacyResult.disposition).toBe('UPDATE');
+    expect(legacyResult.history_ids).toHaveLength(3);
+    expect(legacyResult.audit_ids).toHaveLength(1);
+    expect(legacyResult.core_calls[0]!.output.fields_changed).toEqual(['tags', 'subject_type', 'subject_id']);
+    const normalUpdateResults = semantic.results.filter(result =>
+      result.disposition === 'UPDATE' && result.action_id !== legacyAuthority.action_id
+    );
+    expect(normalUpdateResults).toHaveLength(21);
+    expect(normalUpdateResults.every(result =>
+      JSON.stringify(result.core_calls[0]!.output.fields_changed) === JSON.stringify(['tags', 'subject_id'])
+    )).toBe(true);
     {
       const forged = structuredClone(semantic);
       const forgedResult = forged.results.find(result => result.core_calls.length > 0)!;
@@ -3013,6 +3174,20 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     const rejectsFull = async (): Promise<void> => {
       await expect(runtime.migration.verifyCp060Full(fullInput)).rejects.toThrow();
     };
+
+    {
+      const legacyDb = new Database(stateModel.dbPath, { readwrite: true });
+      const legacyHistoryId = legacyResult.history_ids[1]!;
+      const original = legacyDb.query<{ field_changed: string }, [number]>(
+        'SELECT field_changed FROM state_history WHERE id = ?',
+      ).get(legacyHistoryId)!.field_changed;
+      legacyDb.query("UPDATE state_history SET field_changed='subject_id' WHERE id=?").run(legacyHistoryId);
+      legacyDb.close();
+      await rejectsFull();
+      const restore = new Database(stateModel.dbPath, { readwrite: true });
+      restore.query('UPDATE state_history SET field_changed=? WHERE id=?').run(original, legacyHistoryId);
+      restore.close();
+    }
 
     const attemptDirectory = join(fixture.runDir, 'results', 'semantic');
     const firstAttemptPath = join(attemptDirectory, semantic.attempt_manifest[0]!.basename);
@@ -3375,6 +3550,12 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       expect(result.terminal_outcome).toBe('RECOVERED_COMMIT');
       expect(result.core_calls).toHaveLength(0);
     }
+    const legacyAuthority = legacyNullSubjectUpdate(fixture.semanticPlan);
+    const legacyRecovered = semantic.results.find(result => result.action_id === legacyAuthority.action_id)!;
+    expect(legacyRecovered.terminal_outcome).toBe('RECOVERED_COMMIT');
+    expect(legacyRecovered.core_calls).toHaveLength(0);
+    expect(legacyRecovered.history_ids).toHaveLength(3);
+    expect(legacyRecovered.audit_ids).toHaveLength(1);
     const supersedeAction = prefix.at(-1)!;
     const supersedeResult = semantic.results.find(item => item.action_id === supersedeAction.action_id)!;
     expect(supersedeResult.terminal_outcome).toBe('RECOVERED_COMMIT');
@@ -3387,6 +3568,12 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
         `SELECT COUNT(*) AS count FROM state_entries
          WHERE supersedes_id=(SELECT id FROM state_entries WHERE entry_id=?)`,
       ).get(approved.expected_before.entry_id)!.count).toBe(1);
+      const placeholders = legacyRecovered.history_ids.map(() => '?').join(', ');
+      expect(check.query<{ field_changed: string }, number[]>(
+        `SELECT field_changed FROM state_history WHERE id IN (${placeholders}) ORDER BY id`,
+      ).all(...legacyRecovered.history_ids).map(row => row.field_changed)).toEqual([
+        'tags', 'subject_type', 'subject_id',
+      ]);
     } finally { check.close(); }
     rmSync(join(fixture.runDir, 'semantic-results.json'));
     const rerun = await runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
