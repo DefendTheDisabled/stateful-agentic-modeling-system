@@ -32,10 +32,12 @@ import {
   APPROVED_SEMANTIC_ACTIVE_PROFILE_SUFFIXES,
   APPROVED_SEMANTIC_INVALIDATED_OPENCODE_SUFFIXES,
   APPROVED_SEMANTIC_SESSION_PERFORMANCE_SUFFIXES,
+  APPROVED_STRUCTURED_SOURCE_COUNTS,
   captureRunnerSourceManifest,
   compileCp060DocumentaryContractManifest,
   finalizeSemanticPlan,
   FullVerificationArtifactSchema,
+  RehearsalReportSchema,
   SemanticAttemptEvidenceArtifactSchema,
   SemanticAttemptSchema,
   SemanticActionResultSchema,
@@ -92,6 +94,18 @@ const PROJECT_ENTRY_SEQUENCE: Record<ProjectName, number> = {
 };
 const DIRECTOR_SESSION_ID = 'fixture-principal-session';
 const DIRECTOR_ACTOR_ID = 'Principal-GPT';
+const APPROVED_TARGET_BASELINES: Record<ProjectName, number> = {
+  'state-model': 0,
+  'opencode-pr': 1,
+  'context-management': 0,
+  'agentic-design': 0,
+};
+const APPROVED_GPT_BASELINES: Record<ProjectName, number> = {
+  'state-model': 2,
+  'opencode-pr': 5,
+  'context-management': 0,
+  'agentic-design': 1,
+};
 
 setDefaultTimeout(60_000);
 
@@ -100,6 +114,8 @@ interface ProjectFixture {
   root: string;
   dbPath: string;
   uuid: string;
+  targetBaseline: number;
+  gptBaseline: number;
 }
 
 interface CliFixture {
@@ -228,15 +244,52 @@ function createProject(root: string, name: ProjectName, index: number): ProjectF
       db.query('INSERT INTO sessions (id, started_at, primary_agent) VALUES (?, ?, ?)')
         .run(`session-${name}-${index}`, `2026-07-${String(index).padStart(2, '0')}T00:00:00Z`, AGENT_IDENTITY_SOURCE);
     }
+    for (let row = 0; row < APPROVED_STRUCTURED_SOURCE_COUNTS[name]; row++) {
+      db.query(
+        `INSERT INTO session_agents
+           (session_id, agent_id, agent_role, task_type, task_description,
+            quality_rating, notes, created_at)
+         VALUES (?, ?, 'principal-partner', ?, ?, ?, ?, ?)`,
+      ).run(
+        `session-${name}-${(row % 2) + 1}`,
+        AGENT_IDENTITY_SOURCE,
+        row % 2 === 0 ? 'implementation' : 'review',
+        `Source assessment ${row + 1}`,
+        row % 2 === 0 ? 'high' : 'excellent',
+        `source-${row + 1}`,
+        `2026-07-${String((row % 20) + 1).padStart(2, '0')}T00:00:00Z`,
+      );
+    }
     db.query(
       `INSERT INTO session_agents
          (session_id, agent_id, agent_role, task_type, task_description,
           quality_rating, notes, created_at)
-       VALUES
-         (?, ?, 'principal-partner', 'implementation', 'Implement', 'high', 'source-1', '2026-07-01T00:00:00Z'),
-         (?, ?, 'principal-partner', 'review', 'Review', 'excellent', 'source-2', '2026-07-02T00:00:00Z'),
-         (?, 'associate-gpt', 'associate', 'review', 'Other', 'good', 'unrelated', '2026-07-03T00:00:00Z')`,
-    ).run(`session-${name}-1`, AGENT_IDENTITY_SOURCE, `session-${name}-2`, AGENT_IDENTITY_SOURCE, `session-${name}-3`);
+       VALUES (?, 'associate-gpt', 'associate', 'review', 'Other', 'good',
+         'unrelated', '2026-07-03T00:00:00Z')`,
+    ).run(`session-${name}-3`);
+    if (APPROVED_TARGET_BASELINES[name] > 0) {
+      db.query(
+        `INSERT INTO session_agents
+           (session_id, agent_id, agent_role, task_type, task_description,
+            quality_rating, notes, created_at)
+         VALUES (?, 'partner-opus', 'principal-partner', 'implementation',
+           'Existing target', 'excellent', 'baseline-target', '2026-07-04T00:00:00Z')`,
+      ).run(`session-${name}-4`);
+    }
+    for (let row = 0; row < APPROVED_GPT_BASELINES[name]; row++) {
+      db.query(
+        `INSERT INTO session_agents
+           (session_id, agent_id, agent_role, task_type, task_description,
+            quality_rating, notes, created_at)
+         VALUES (?, 'partner-gpt', 'principal-partner', 'implementation',
+           ?, 'good', ?, ?)`,
+      ).run(
+        `session-${name}-4`,
+        `Partner-GPT assessment ${row + 1}`,
+        `baseline-gpt-${row + 1}`,
+        `2026-07-${String(5 + row).padStart(2, '0')}T00:00:00Z`,
+      );
+    }
     if (name === 'context-management') {
       db.query(
         `INSERT INTO session_agents
@@ -271,7 +324,14 @@ function createProject(root: string, name: ProjectName, index: number): ProjectF
   } finally {
     db.close();
   }
-  return { name, root: projectRoot, dbPath, uuid };
+  return {
+    name,
+    root: projectRoot,
+    dbPath,
+    uuid,
+    targetBaseline: APPROVED_TARGET_BASELINES[name],
+    gptBaseline: APPROVED_GPT_BASELINES[name],
+  };
 }
 
 function semanticTemplate(input: {
@@ -552,26 +612,27 @@ async function createFixture(): Promise<CliFixture> {
     federation.close();
   }
   const targets: TargetsManifest = {
-    format_version: 2,
+    format_version: 3,
     migration_id: AGENT_IDENTITY_MIGRATION_ID,
     source_agent_id: AGENT_IDENTITY_SOURCE,
     target_agent_id: AGENT_IDENTITY_TARGET,
     federation_db_path: federationPath,
     representative_rehearsal_project: 'context-management',
     projects: projects.map(project => {
-      const protectedIds: Record<string, number> = project.name === 'context-management'
-        ? { 'principal-partner-fresh': 1 }
-        : {};
+      const protectedCounts: Record<string, number> = {
+        'partner-opus': project.targetBaseline,
+        'partner-gpt': project.gptBaseline,
+        ...(project.name === 'context-management' ? { 'principal-partner-fresh': 1 } : {}),
+      };
       return {
         project_name: project.name,
         project_root: project.root,
         db_path: project.dbPath,
         project_uuid: project.uuid,
         expected_schema_version: 10,
-        expected_source_count: 2,
-        expected_preexisting_target_count: 0,
-        protected_exact_agent_ids: protectedIds,
-        must_be_absent_agent_ids: { 'partner-gpt': 0 },
+        expected_source_count: APPROVED_STRUCTURED_SOURCE_COUNTS[project.name],
+        expected_preexisting_target_count: project.targetBaseline,
+        protected_agent_id_counts: protectedCounts,
       };
     }),
     approval: {
@@ -1384,14 +1445,18 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       expect(existsSync(join(fixture.runDir, 'snapshots', `${name}.sams.db`))).toBe(true);
     }
     const report = JSON.parse(readFileSync(join(fixture.runDir, 'rehearsal', 'rehearsal-report.json'), 'utf8')) as {
+      format_version: number;
       status: string;
       plan_sha256: string;
-      protected_fresh_unchanged: boolean;
+      protected_session_agent_baseline_unchanged: boolean;
       lifecycle: string[];
     };
+    expect(report.format_version).toBe(3);
+    expect(RehearsalReportSchema.safeParse(report).success).toBe(true);
+    expect(RehearsalReportSchema.safeParse({ ...report, format_version: 2 }).success).toBe(false);
     expect(report.status).toBe('PASS');
     expect(report.plan_sha256).toBe(JSON.parse(readFileSync(join(fixture.runDir, 'plan.json'), 'utf8')).rehearsal_authority_sha256);
-    expect(report.protected_fresh_unchanged).toBe(true);
+    expect(report.protected_session_agent_baseline_unchanged).toBe(true);
     expect(report.lifecycle).toEqual([
       'APPLIED', 'VERIFY_PASS', 'ALREADY_APPLIED', 'ROLLED_BACK',
       'ALREADY_ROLLED_BACK', 'APPLIED', 'VERIFY_PASS',
@@ -1996,6 +2061,30 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
   test('semantic preflight binds expected-before rows, barriers, and scoped NO_ACTION absence guards', async () => {
     const cleanFixture = await createFixture();
     const paths = Object.fromEntries(cleanFixture.projects.map(project => [project.name, project.dbPath])) as Record<ProjectName, string>;
+    // Structured Partner-GPT assessments are legitimate protected evidence. The
+    // semantic NO_ACTION guard is deliberately narrower: it proves only that no
+    // Partner-GPT Performance Pattern profile exists for CP-060 to migrate.
+    for (const project of cleanFixture.projects) {
+      const db = new Database(project.dbPath, { readonly: true });
+      try {
+        const structuredCount = Number(db.query<{ cnt: number }, []>(
+          "SELECT COUNT(*) AS cnt FROM session_agents WHERE agent_id = 'partner-gpt' COLLATE BINARY",
+        ).get()!.cnt);
+        const profileCount = Number(db.query<{ cnt: number }, []>(
+          `SELECT COUNT(*) AS cnt FROM state_entries
+            WHERE type = 'agent_state'
+              AND section = 'Performance Patterns'
+              AND subject_type = 'agent'
+              AND subject_id = 'partner-gpt' COLLATE BINARY
+              AND invalid_at IS NULL`,
+        ).get()!.cnt);
+        expect(structuredCount).toBe(project.gptBaseline);
+        expect(profileCount).toBe(0);
+      } finally {
+        db.close();
+      }
+    }
+    expect(cleanFixture.projects.reduce((sum, project) => sum + project.gptBaseline, 0)).toBe(8);
     const clean = preflightSemanticPlanDatabases({
       semanticPlanBytes: finalizeSemanticPlan(cleanFixture.semanticPlan).bytes,
       approvedSemanticPlanSha256: cleanFixture.semanticPlanSha256,
@@ -2888,10 +2977,10 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     expect(full.status).toBe('PASS');
     expect(existsSync(join(fixture.runDir, 'verify', 'verify-full.json'))).toBe(true);
     const fullArtifact = JSON.parse(readFileSync(join(fixture.runDir, 'verify', 'verify-full.json'), 'utf8')) as { format_version: number; status: string; checks: Record<string, boolean> };
-    expect(fullArtifact.format_version).toBe(2);
+    expect(fullArtifact.format_version).toBe(3);
     expect(fullArtifact.status).toBe('PASS');
     expect(Object.values(fullArtifact.checks).every(Boolean)).toBe(true);
-    expect(FullVerificationArtifactSchema.safeParse({ ...fullArtifact, format_version: 1 }).success).toBe(false);
+    expect(FullVerificationArtifactSchema.safeParse({ ...fullArtifact, format_version: 2 }).success).toBe(false);
     expect(FullVerificationArtifactSchema.safeParse({
       ...fullArtifact,
       status: 'PASS',

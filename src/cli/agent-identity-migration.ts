@@ -39,6 +39,7 @@ import {
   parseStructuredPlan,
   parseTargetsManifest,
   preflightSemanticPlanDatabases,
+  readProtectedSessionAgentPreimages,
   renderSemanticPlanMarkdown,
   rollbackProjectIdentity,
   runRepresentativeRehearsal,
@@ -369,6 +370,19 @@ async function prepare(
         expectedSchemaVersion: project.expected_schema_version,
         forbiddenLiveDirectories,
       });
+      const snapshotConnection = openExistingDatabaseReadOnlyForVerification({
+        path: result.destinationPath,
+        kind: 'project',
+      });
+      let protectedPreimages;
+      try {
+        protectedPreimages = readProtectedSessionAgentPreimages(
+          snapshotConnection,
+          project.protected_agent_id_counts,
+        );
+      } finally {
+        closeExactSnapshotConnection(snapshotConnection);
+      }
       projectSnapshots.push({
         project_name: project.project_name,
         project_uuid: project.project_uuid,
@@ -379,6 +393,7 @@ async function prepare(
         schema_version: result.snapshotInspection.schemaVersion,
         source_exact_count: result.snapshotInspection.identityCounts?.exact ?? -1,
         source_case_insensitive_count: result.snapshotInspection.identityCounts?.caseInsensitive ?? -1,
+        protected_session_agent_preimages: protectedPreimages,
       });
       if (JSON.stringify(captureCp060StableFileIdentity(project.db_path)) !== JSON.stringify(sourceFileIdentity)) {
         throw new AgentIdentityValidationError(`${project.project_name}: source database file identity changed during snapshot capture`);

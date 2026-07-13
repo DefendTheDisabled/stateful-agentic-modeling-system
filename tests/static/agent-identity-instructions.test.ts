@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   compileCp060DocumentaryContractManifest,
+  parseDocumentaryContractManifest,
   parseCp060SkillForOpenCodeDiscovery,
   verifyCp060DocumentaryContract,
   verifyCp060SkillForDocumentaryContract,
@@ -25,9 +26,16 @@ function authority() {
 describe('CP-060 documentary instruction authority', () => {
   test('production manifest verifies all 24 actual surfaces and seven equality groups', () => {
     const manifest = authority();
+    expect(manifest.value.format_version).toBe(3);
     expect(manifest.value.files).toHaveLength(24);
     expect(manifest.value.equality_groups).toHaveLength(7);
     expect(manifest.value.installer_mappings).toHaveLength(5);
+
+    const oldFormat = structuredClone(manifest.value) as unknown as Record<string, unknown>;
+    oldFormat.format_version = 2;
+    expect(() => parseDocumentaryContractManifest(
+      new TextEncoder().encode(`${JSON.stringify(oldFormat, null, 2)}\n`),
+    )).toThrow(/strict validation/i);
 
     const observations = verifyCp060DocumentaryContract(manifest.value);
     expect(observations).toHaveLength(24);

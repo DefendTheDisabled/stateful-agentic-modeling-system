@@ -37,19 +37,23 @@ describe('CP-060 documentary and SPEC acceptance', () => {
     ]);
   });
 
-  test('canonical SPEC and changelog are exactly advanced to v0.21.56', () => {
+  test('canonical SPEC and changelog are exactly advanced to v0.21.57', () => {
     verifiedManifest();
     const spec = readFileSync(join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS.md'), 'utf8');
     const changelog = readFileSync(join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS-changelog.md'), 'utf8');
-    expect(spec.startsWith('# SPEC-SAMS v0.21.56 — Stateful Agentic Modeling System')).toBe(true);
-    expect(spec).toContain('**Version**: 0.21.56');
+    expect(spec.startsWith('# SPEC-SAMS v0.21.57 — Stateful Agentic Modeling System')).toBe(true);
+    expect(spec).toContain('**Version**: 0.21.57');
     expect(spec).toContain('cp060-deterministic-migration-runner');
     expect(spec).toContain('no general direct-write authority');
-    expect(changelog).toContain('## v0.21.56');
+    expect(changelog).toContain('## v0.21.57');
     expect(changelog).toContain('No schema change');
     expect(changelog).toContain('CP-061 Gate A documentary reconciliation');
     expect(changelog).toContain('no CP-061 implementation dependency');
     expect(changelog).toContain("Corrects migration invariants and adoption verification to COMPLETE transfer, all ten checks, and `migration_status='adopted'`.");
+    for (const text of [spec, changelog]) {
+      expect(text).toContain('The protected structured baseline includes every pre-existing exact `partner-opus` and exact `partner-gpt` `session_agents` row, each bound by all nine stored fields.');
+      expect(text).toContain('Partner-GPT fresh means no inherited Principal-Partner or Partner-Opus profile/history and no CP-060 action; legitimate later Partner-GPT `session_agents` assessments remain protected evidence.');
+    }
   });
 
   test('SPEC and initial-migration guide use the five invariants, ten checks, and direct adopted completion', () => {
@@ -110,10 +114,11 @@ describe('CP-060 documentary and SPEC acceptance', () => {
       join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'proposal', 'pending', 'CP-060-agent-identity-migration.md'),
       'utf8',
     );
+    expect(proposal).toContain('**Status**: Rev 6');
     expect(proposal).toContain('nested SAMS `ad5ffeb`');
-    expect(proposal).toContain('1,981-test baseline');
-    expect(proposal).toContain('1,994 tests PASS');
-    expect(proposal).toContain('Gate-A CP-061 Rev8 reconciliation committed at `ee87ba8`');
-    expect(proposal).toContain('no structured/semantic production plans, production rehearsal, or production execution performed');
+    expect(proposal).toContain('nested SAMS `597c644`');
+    expect(proposal).toContain('snapshot-derived all-nine-field protected baselines');
+    expect(proposal).toContain('Gate-A CP-061 Rev8 documentary reconciliation committed separately at `ee87ba8`');
+    expect(proposal).toContain('no structured/semantic production plans, production rehearsal, production DB access, or production execution performed');
   });
 });

@@ -5,6 +5,7 @@ description: "Migration protocol for ingesting existing state files or bootstrap
 
 # SAMS State Migration — Operational Protocol
 Edited by: Partner-GPT 2026-07-12T19:05-06:00 — CP-060 Rev5 legacy Agent-State annex
+Edited by: Partner-GPT 2026-07-12T22:16-06:00 — CP-060 Rev6 protected structured-assessment baseline distinction
 
 ## Purpose
 
@@ -353,7 +354,7 @@ Classify legacy evidence explicitly as historical evidence, current Session Perf
 
 ### Full-inventory barrier
 
-Inventory every relevant structured row, current entry, historical entry, and source file before changing identity attribution. Resolve duplicates, exclusions, and absences against the complete inventory.
+Inventory every relevant structured row, current entry, historical entry, and source file before changing identity attribution. Resolve duplicates, exclusions, protected baselines, and absences against the complete inventory.
 
 ### Claim-level transfer review
 
@@ -365,7 +366,11 @@ Only current, verified synthesis receives current activation priority. Historica
 
 ### Partner-GPT fresh
 
-Partner-GPT fresh means Partner-GPT begins without inherited Opus performance history. Create future evidence from Partner-GPT's own observed work.
+The protected structured baseline includes every pre-existing exact `partner-opus` and exact `partner-gpt` `session_agents` row, each bound by all nine stored fields.
+
+Partner-GPT fresh means no inherited Principal-Partner or Partner-Opus profile/history and no CP-060 action; legitimate later Partner-GPT `session_agents` assessments remain protected evidence.
+
+Create future Partner-GPT evidence only from Partner-GPT's own observed work. Do not confuse profile absence with the absence of legitimate structured assessments.
 
 ### No fabricated structured evidence
 
@@ -373,7 +378,7 @@ Do not invent `session_agents` rows, quality ratings, sessions, actor attributio
 
 ### Separate verification
 
-Verify structured assessment keys, narrative entry subjects, current profiles, raw provenance, and source-file preservation as separate acceptance surfaces.
+Verify migrated structured assessment keys, all-nine-field protected structured preimages, narrative entry subjects, current profiles, raw provenance, and source-file preservation as separate acceptance surfaces.
 
 ### Freeze source after adoption
 

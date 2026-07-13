@@ -42,10 +42,10 @@ import {
 import type { ExactSnapshotConnection } from './exact-snapshot.js';
 
 export const AGENT_IDENTITY_MIGRATION_ID = 'cp-060-principal-partner-to-partner-opus';
-export const AGENT_IDENTITY_TARGETS_FORMAT_VERSION = 2;
-export const AGENT_IDENTITY_SNAPSHOTS_FORMAT_VERSION = 1;
-export const AGENT_IDENTITY_PLAN_FORMAT_VERSION = 2;
-export const AGENT_IDENTITY_RESULT_FORMAT_VERSION = 1;
+export const AGENT_IDENTITY_TARGETS_FORMAT_VERSION = 3;
+export const AGENT_IDENTITY_SNAPSHOTS_FORMAT_VERSION = 2;
+export const AGENT_IDENTITY_PLAN_FORMAT_VERSION = 3;
+export const AGENT_IDENTITY_RESULT_FORMAT_VERSION = 2;
 export const AGENT_IDENTITY_SOURCE = 'principal-partner';
 export const AGENT_IDENTITY_TARGET = 'partner-opus';
 export const AGENT_IDENTITY_REPRESENTATIVE = 'context-management';
@@ -56,6 +56,13 @@ export const APPROVED_AGENT_IDENTITY_PROJECTS = [
   'opencode-pr',
   'state-model',
 ] as const;
+
+export const APPROVED_STRUCTURED_SOURCE_COUNTS = {
+  'state-model': 35,
+  'opencode-pr': 22,
+  'context-management': 78,
+  'agentic-design': 3,
+} as const satisfies Record<ApprovedAgentIdentityProject, number>;
 
 export const APPROVED_SEMANTIC_SESSION_PERFORMANCE_SUFFIXES = {
   'state-model': [43, 190, 299, 319, 374, 471, 486],
@@ -106,6 +113,17 @@ const stableFileIdentitySchema = z.object({
   dev: z.string().regex(/^\d+$/u),
   ino: z.string().regex(/^[1-9]\d*$/u),
 }).strict();
+export const ProtectedSessionAgentPreimageSchema = z.object({
+  id: z.number().int().positive(),
+  session_id: z.string().min(1),
+  agent_id: z.enum([AGENT_IDENTITY_TARGET, 'partner-gpt', 'principal-partner-fresh']),
+  agent_role: z.string().nullable(),
+  task_type: z.string().nullable(),
+  task_description: z.string().nullable(),
+  quality_rating: z.string().nullable(),
+  notes: z.string().nullable(),
+  created_at: z.string().min(1),
+}).strict();
 
 const targetProjectSchema = z.object({
   project_name: z.string().min(1),
@@ -115,8 +133,7 @@ const targetProjectSchema = z.object({
   expected_schema_version: z.number().int().positive(),
   expected_source_count: z.number().int().positive(),
   expected_preexisting_target_count: z.number().int().nonnegative(),
-  protected_exact_agent_ids: countRecordSchema,
-  must_be_absent_agent_ids: countRecordSchema,
+  protected_agent_id_counts: countRecordSchema,
 }).strict();
 
 export const TargetsManifestSchema = z.object({
@@ -144,6 +161,7 @@ const projectSnapshotSchema = z.object({
   schema_version: z.number().int().positive(),
   source_exact_count: z.number().int().nonnegative(),
   source_case_insensitive_count: z.number().int().nonnegative(),
+  protected_session_agent_preimages: z.array(ProtectedSessionAgentPreimageSchema),
 }).strict();
 
 const federationSnapshotSchema = z.object({
@@ -202,8 +220,8 @@ const structuredProjectPlanSchema = z.object({
   expected_source_count: z.number().int().positive(),
   expected_source_case_insensitive_count: z.number().int().positive(),
   expected_preexisting_target_count: z.number().int().nonnegative(),
-  protected_exact_agent_ids: countRecordSchema,
-  must_be_absent_agent_ids: countRecordSchema,
+  protected_agent_id_counts: countRecordSchema,
+  protected_session_agent_preimages: z.array(ProtectedSessionAgentPreimageSchema),
   snapshot_path: absolutePathSchema,
   snapshot_sha256: hashSchema,
   rows: z.array(SessionAgentPreimageSchema).min(1),
@@ -246,6 +264,7 @@ const attemptResultBase = {
   project_uuid: z.string().uuid(),
   plan_sha256: hashSchema,
   snapshot_sha256: hashSchema,
+  protected_session_agent_rows_verified: z.literal(true),
 } as const;
 
 const appliedAttemptSchema = z.object({
@@ -318,6 +337,7 @@ export type TargetProject = z.infer<typeof targetProjectSchema>;
 export type SnapshotsManifest = z.infer<typeof SnapshotsManifestSchema>;
 export type ProjectSnapshot = z.infer<typeof projectSnapshotSchema>;
 export type SessionAgentPreimage = z.infer<typeof SessionAgentPreimageSchema>;
+export type ProtectedSessionAgentPreimage = z.infer<typeof ProtectedSessionAgentPreimageSchema>;
 export type AgentTaskAffinityProjection = z.infer<typeof AgentTaskAffinityProjectionSchema>;
 export type RawProvenanceProjection = z.infer<typeof RawProvenanceProjectionSchema>;
 export type StructuredProjectPlan = z.infer<typeof structuredProjectPlanSchema>;
@@ -348,6 +368,7 @@ export interface ProjectClassification {
   targetExactCount: number;
   targetCaseInsensitiveCount: number;
   plannedRowCount: number;
+  protectedRowsVerified: boolean;
   reasons: string[];
 }
 
@@ -363,6 +384,7 @@ export interface RollbackClassification {
   sourceCaseInsensitiveCount: number;
   targetExactCount: number;
   targetCaseInsensitiveCount: number;
+  protectedRowsVerified: boolean;
   reasons: string[];
 }
 
@@ -404,6 +426,7 @@ export interface StructuredVerificationResult {
   classification: ProjectClassification;
   affinity: AgentTaskAffinityProjection[];
   rawProvenance: RawProvenanceProjection[];
+  protectedSessionAgentRowsVerified: boolean;
 }
 
 export class AgentIdentityValidationError extends Error {
@@ -523,9 +546,26 @@ function parseExactJson<T>(bytes: Uint8Array, schema: z.ZodType<T>, label: strin
   return { bytes, sha256: sha256ExactBytes(bytes), value: parsed.data };
 }
 
-function assertExactKeySet(record: Record<string, number>, expected: Record<string, number>, label: string): void {
-  if (JSON.stringify(sortCountRecord(record)) !== JSON.stringify(sortCountRecord(expected))) {
-    throw new AgentIdentityValidationError(`${label} does not match the approved exact guard set`);
+function expectedProtectedAgentIds(projectName: string): string[] {
+  return [
+    AGENT_IDENTITY_TARGET,
+    'partner-gpt',
+    ...(projectName === AGENT_IDENTITY_REPRESENTATIVE ? ['principal-partner-fresh'] : []),
+  ].sort(compareText);
+}
+
+function validateProtectedAgentIdCounts(
+  record: Record<string, number>,
+  projectName: string,
+  expectedPreexistingTargetCount: number,
+  label: string,
+): void {
+  const keys = Object.keys(record).sort(compareText);
+  if (JSON.stringify(keys) !== JSON.stringify(expectedProtectedAgentIds(projectName))) {
+    throw new AgentIdentityValidationError(`${label} does not name the exact approved protected identities`);
+  }
+  if (record[AGENT_IDENTITY_TARGET] !== expectedPreexistingTargetCount) {
+    throw new AgentIdentityValidationError(`${label}.${AGENT_IDENTITY_TARGET} contradicts expected_preexisting_target_count`);
   }
 }
 
@@ -559,18 +599,19 @@ function validateTargetsSemantics(manifest: TargetsManifest): void {
         `${project.project_name} db_path is not the approved project-root .state/sams.db path`,
       );
     }
-    assertExactKeySet(
-      project.must_be_absent_agent_ids,
-      { 'partner-gpt': 0 },
-      `${project.project_name}.must_be_absent_agent_ids`,
-    );
-    const expectedProtected: Record<string, number> = project.project_name === AGENT_IDENTITY_REPRESENTATIVE
-      ? { 'principal-partner-fresh': 1 }
-      : {};
-    assertExactKeySet(
-      project.protected_exact_agent_ids,
-      expectedProtected,
-      `${project.project_name}.protected_exact_agent_ids`,
+    const approvedSourceCount = APPROVED_STRUCTURED_SOURCE_COUNTS[
+      project.project_name as ApprovedAgentIdentityProject
+    ];
+    if (project.expected_source_count !== approvedSourceCount) {
+      throw new AgentIdentityValidationError(
+        `${project.project_name}.expected_source_count does not match the approved 138-row cohort`,
+      );
+    }
+    validateProtectedAgentIdCounts(
+      project.protected_agent_id_counts,
+      project.project_name,
+      project.expected_preexisting_target_count,
+      `${project.project_name}.protected_agent_id_counts`,
     );
   }
 }
@@ -600,6 +641,12 @@ function validateSnapshotsSemantics(manifest: SnapshotsManifest): void {
   if (new Set(paths).size !== paths.length) {
     throw new AgentIdentityValidationError('snapshots.json contains duplicate source/snapshot paths');
   }
+  for (const project of manifest.projects) {
+    const ids = project.protected_session_agent_preimages.map(row => row.id);
+    if (new Set(ids).size !== ids.length) {
+      throw new AgentIdentityValidationError(`${project.project_name} snapshot contains duplicate protected row IDs`);
+    }
+  }
 }
 
 export function parseSnapshotsManifest(bytes: Uint8Array): ExactJsonArtifact<SnapshotsManifest> {
@@ -620,6 +667,49 @@ function normalizePreimage(row: SessionAgentPreimage): SessionAgentPreimage {
     notes: row.notes,
     created_at: row.created_at,
   };
+}
+
+function normalizeProtectedPreimage(row: ProtectedSessionAgentPreimage): ProtectedSessionAgentPreimage {
+  return {
+    id: row.id,
+    session_id: row.session_id,
+    agent_id: row.agent_id,
+    agent_role: row.agent_role,
+    task_type: row.task_type,
+    task_description: row.task_description,
+    quality_rating: row.quality_rating,
+    notes: row.notes,
+    created_at: row.created_at,
+  };
+}
+
+function protectedPreimageCounts(rows: readonly ProtectedSessionAgentPreimage[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const row of rows) counts[row.agent_id] = (counts[row.agent_id] ?? 0) + 1;
+  return sortCountRecord(counts);
+}
+
+function validateProtectedPreimages(
+  projectName: string,
+  expectedCounts: Record<string, number>,
+  rows: readonly ProtectedSessionAgentPreimage[],
+  plannedIds: readonly number[] = [],
+): void {
+  const rowIds = rows.map(row => row.id);
+  if (new Set(rowIds).size !== rowIds.length) {
+    throw new AgentIdentityValidationError(`${projectName} contains duplicate protected row IDs`);
+  }
+  const planned = new Set(plannedIds);
+  if (rowIds.some(id => planned.has(id))) {
+    throw new AgentIdentityValidationError(`${projectName} protected rows overlap planned source rows`);
+  }
+  const actualCounts = protectedPreimageCounts(rows);
+  const expectedNonzero = sortCountRecord(Object.fromEntries(
+    Object.entries(expectedCounts).filter(([, count]) => count > 0),
+  ));
+  if (JSON.stringify(actualCounts) !== JSON.stringify(expectedNonzero)) {
+    throw new AgentIdentityValidationError(`${projectName} protected row preimages do not match protected identity counts`);
+  }
 }
 
 function normalizeAffinity(row: AgentTaskAffinityProjection): AgentTaskAffinityProjection {
@@ -656,8 +746,10 @@ export function normalizeStructuredPlan(input: StructuredPlan): StructuredPlan {
     expected_source_count: project.expected_source_count,
     expected_source_case_insensitive_count: project.expected_source_case_insensitive_count,
     expected_preexisting_target_count: project.expected_preexisting_target_count,
-    protected_exact_agent_ids: sortCountRecord(project.protected_exact_agent_ids),
-    must_be_absent_agent_ids: sortCountRecord(project.must_be_absent_agent_ids),
+    protected_agent_id_counts: sortCountRecord(project.protected_agent_id_counts),
+    protected_session_agent_preimages: project.protected_session_agent_preimages
+      .map(normalizeProtectedPreimage)
+      .sort((a, b) => a.id - b.id),
     snapshot_path: project.snapshot_path,
     snapshot_sha256: project.snapshot_sha256,
     rows: project.rows.map(normalizePreimage).sort((a, b) => a.id - b.id),
@@ -725,18 +817,17 @@ function validateStructuredPlanSemantics(plan: StructuredPlan): void {
     if (new Set(project.rows.map(row => row.id)).size !== project.rows.length) {
       throw new AgentIdentityValidationError(`${project.project_name} contains duplicate planned row IDs`);
     }
-    assertExactKeySet(
-      project.must_be_absent_agent_ids,
-      { 'partner-gpt': 0 },
-      `${project.project_name}.must_be_absent_agent_ids`,
+    validateProtectedAgentIdCounts(
+      project.protected_agent_id_counts,
+      project.project_name,
+      project.expected_preexisting_target_count,
+      `${project.project_name}.protected_agent_id_counts`,
     );
-    const protectedIds: Record<string, number> = project.project_name === AGENT_IDENTITY_REPRESENTATIVE
-      ? { 'principal-partner-fresh': 1 }
-      : {};
-    assertExactKeySet(
-      project.protected_exact_agent_ids,
-      protectedIds,
-      `${project.project_name}.protected_exact_agent_ids`,
+    validateProtectedPreimages(
+      project.project_name,
+      project.protected_agent_id_counts,
+      project.protected_session_agent_preimages,
+      project.rows.map(row => row.id),
     );
   }
 }
@@ -805,6 +896,46 @@ function loadPlannedRows(db: Database, ids: readonly number[]): Array<Omit<Sessi
   );
 }
 
+function readProtectedRowsByIds(
+  db: Database,
+  ids: readonly number[],
+): Array<Omit<ProtectedSessionAgentPreimage, 'agent_id'> & { agent_id: string }> {
+  return loadPlannedRows(db, ids);
+}
+
+/**
+ * Read the exact protected structured-assessment baseline from a pinned
+ * snapshot. Counts are targets authority; all nine row fields become snapshot
+ * and structured-plan authority. This helper never opens a database itself.
+ */
+export function readProtectedSessionAgentPreimages(
+  connection: ExactSnapshotConnection,
+  protectedAgentIdCounts: Record<string, number>,
+): ProtectedSessionAgentPreimage[] {
+  const agentIds = Object.keys(protectedAgentIdCounts).sort(compareText);
+  const predicates = agentIds.map(() => 'agent_id = ? COLLATE BINARY').join(' OR ');
+  const rows = agentIds.length === 0 ? [] : queryAll<ProtectedSessionAgentPreimage>(
+    connection.db,
+    `SELECT id, session_id, agent_id, agent_role, task_type, task_description,
+            quality_rating, notes, created_at
+       FROM session_agents
+      WHERE ${predicates}
+      ORDER BY id`,
+    ...agentIds,
+  ).map(row => ProtectedSessionAgentPreimageSchema.parse(row));
+  for (const [agentId, expected] of Object.entries(protectedAgentIdCounts)) {
+    const exact = countExactAgent(connection.db, agentId);
+    const noCase = countNoCaseAgent(connection.db, agentId);
+    if (exact !== expected || noCase !== expected) {
+      throw new AgentIdentityValidationError(
+        `protected baseline mismatch for ${agentId}: expected ${expected}, exact=${exact}, NOCASE=${noCase}`,
+      );
+    }
+  }
+  validateProtectedPreimages('snapshot', protectedAgentIdCounts, rows);
+  return rows.sort((a, b) => a.id - b.id);
+}
+
 function fieldEquals(
   actual: Record<string, unknown>,
   expected: Record<string, unknown>,
@@ -813,23 +944,31 @@ function fieldEquals(
   return fields.every(field => actual[field] === expected[field]);
 }
 
-function readGuardReasons(db: Database, project: StructuredProjectPlan): string[] {
+function readProtectedBaselineReasons(db: Database, project: StructuredProjectPlan): string[] {
   const reasons: string[] = [];
-  for (const [agentId, expected] of Object.entries(project.protected_exact_agent_ids)) {
+  const expectedRows = project.protected_session_agent_preimages;
+  const observed = readProtectedRowsByIds(db, expectedRows.map(row => row.id));
+  const expectedById = new Map(expectedRows.map(row => [row.id, row]));
+  if (observed.length !== expectedRows.length) reasons.push('one or more protected rows are missing');
+  for (const row of observed) {
+    const expected = expectedById.get(row.id);
+    if (!expected) {
+      reasons.push(`unexpected protected row ${row.id}`);
+      continue;
+    }
+    for (const field of SESSION_AGENTS_PREIMAGE_FIELDS) {
+      if (row[field] !== expected[field]) reasons.push(`protected row ${row.id} drifted field ${field}`);
+    }
+  }
+  for (const [agentId, expected] of Object.entries(project.protected_agent_id_counts)) {
+    if (agentId === AGENT_IDENTITY_TARGET) continue;
     const exact = countExactAgent(db, agentId);
     const noCase = countNoCaseAgent(db, agentId);
     if (exact !== expected || noCase !== expected) {
       reasons.push(`protected identity ${agentId}: expected ${expected}, exact=${exact}, NOCASE=${noCase}`);
     }
   }
-  for (const [agentId, expected] of Object.entries(project.must_be_absent_agent_ids)) {
-    const exact = countExactAgent(db, agentId);
-    const noCase = countNoCaseAgent(db, agentId);
-    if (exact !== expected || noCase !== expected) {
-      reasons.push(`absent identity ${agentId}: expected ${expected}, exact=${exact}, NOCASE=${noCase}`);
-    }
-  }
-  return reasons;
+  return [...new Set(reasons)];
 }
 
 export function classifyProjectState(
@@ -842,7 +981,8 @@ export function classifyProjectState(
   const targetExactCount = countExactAgent(db, AGENT_IDENTITY_TARGET);
   const targetCaseInsensitiveCount = countNoCaseAgent(db, AGENT_IDENTITY_TARGET);
   const rows = loadPlannedRows(db, project.rows.map(row => row.id));
-  const reasons = readGuardReasons(db, project);
+  const protectedReasons = readProtectedBaselineReasons(db, project);
+  const reasons = [...protectedReasons];
 
   if (sourceExactCount !== sourceCaseInsensitiveCount) reasons.push('source identity has case variants');
   if (targetExactCount !== targetCaseInsensitiveCount) reasons.push('target identity has case variants');
@@ -881,6 +1021,7 @@ export function classifyProjectState(
     targetExactCount,
     targetCaseInsensitiveCount,
     plannedRowCount: rows.length,
+    protectedRowsVerified: protectedReasons.length === 0,
     reasons: [...new Set(reasons)],
   };
 }
@@ -1053,6 +1194,11 @@ function validateProjectSnapshotAgainstTarget(
   ) {
     throw new AgentIdentityValidationError(`snapshot source count mismatch for ${target.project_name}`);
   }
+  validateProtectedPreimages(
+    target.project_name,
+    target.protected_agent_id_counts,
+    snapshot.protected_session_agent_preimages,
+  );
 }
 
 function loadSourcePreimages(connection: ExactSnapshotConnection): SessionAgentPreimage[] {
@@ -1067,21 +1213,19 @@ function loadSourcePreimages(connection: ExactSnapshotConnection): SessionAgentP
   ).map(row => SessionAgentPreimageSchema.parse(row));
 }
 
-function assertSnapshotGuards(connection: ExactSnapshotConnection, target: TargetProject): void {
-  for (const [agentId, expected] of Object.entries(target.protected_exact_agent_ids)) {
-    const exact = countExactAgent(connection.db, agentId);
-    const noCase = countNoCaseAgent(connection.db, agentId);
-    if (exact !== expected || noCase !== expected) {
-      throw new AgentIdentityValidationError(`snapshot protected guard mismatch for ${target.project_name}/${agentId}`);
-    }
+function assertSnapshotProtectedBaseline(
+  connection: ExactSnapshotConnection,
+  target: TargetProject,
+  snapshot: ProjectSnapshot,
+): ProtectedSessionAgentPreimage[] {
+  const observed = readProtectedSessionAgentPreimages(connection, target.protected_agent_id_counts);
+  const expected = snapshot.protected_session_agent_preimages
+    .map(normalizeProtectedPreimage)
+    .sort((a, b) => a.id - b.id);
+  if (JSON.stringify(observed) !== JSON.stringify(expected)) {
+    throw new AgentIdentityValidationError(`snapshot protected row preimages mismatch for ${target.project_name}`);
   }
-  for (const [agentId, expected] of Object.entries(target.must_be_absent_agent_ids)) {
-    const exact = countExactAgent(connection.db, agentId);
-    const noCase = countNoCaseAgent(connection.db, agentId);
-    if (exact !== expected || noCase !== expected) {
-      throw new AgentIdentityValidationError(`snapshot absent guard mismatch for ${target.project_name}/${agentId}`);
-    }
-  }
+  return observed;
 }
 
 export async function buildStructuredPlan(input: {
@@ -1140,11 +1284,17 @@ export async function buildStructuredPlan(input: {
       ) {
         throw new AgentIdentityValidationError(`target baseline mismatch for ${target.project_name}`);
       }
-      assertSnapshotGuards(connection, target);
+      const protectedPreimages = assertSnapshotProtectedBaseline(connection, target, snapshot);
       const rows = loadSourcePreimages(connection);
       if (rows.length !== target.expected_source_count) {
         throw new AgentIdentityValidationError(`preimage row count mismatch for ${target.project_name}`);
       }
+      validateProtectedPreimages(
+        target.project_name,
+        target.protected_agent_id_counts,
+        protectedPreimages,
+        rows.map(row => row.id),
+      );
       projects.push({
         project_name: target.project_name,
         project_root: target.project_root,
@@ -1155,8 +1305,8 @@ export async function buildStructuredPlan(input: {
         expected_source_count: target.expected_source_count,
         expected_source_case_insensitive_count: target.expected_source_count,
         expected_preexisting_target_count: target.expected_preexisting_target_count,
-        protected_exact_agent_ids: sortCountRecord(target.protected_exact_agent_ids),
-        must_be_absent_agent_ids: sortCountRecord(target.must_be_absent_agent_ids),
+        protected_agent_id_counts: sortCountRecord(target.protected_agent_id_counts),
+        protected_session_agent_preimages: protectedPreimages,
         snapshot_path: snapshot.snapshot_path,
         snapshot_sha256: snapshot.snapshot_sha256,
         rows,
@@ -1250,8 +1400,9 @@ async function validatePlanAuthority(input: AuthorityArtifacts): Promise<Structu
       project.expected_source_count !== target.expected_source_count ||
       project.expected_source_case_insensitive_count !== target.expected_source_count ||
       project.expected_preexisting_target_count !== target.expected_preexisting_target_count ||
-      JSON.stringify(project.protected_exact_agent_ids) !== JSON.stringify(sortCountRecord(target.protected_exact_agent_ids)) ||
-      JSON.stringify(project.must_be_absent_agent_ids) !== JSON.stringify(sortCountRecord(target.must_be_absent_agent_ids)) ||
+      JSON.stringify(project.protected_agent_id_counts) !== JSON.stringify(sortCountRecord(target.protected_agent_id_counts)) ||
+      JSON.stringify(project.protected_session_agent_preimages) !==
+        JSON.stringify(snapshot.protected_session_agent_preimages.map(normalizeProtectedPreimage).sort((a, b) => a.id - b.id)) ||
       project.snapshot_path !== snapshot.snapshot_path ||
       project.snapshot_sha256 !== snapshot.snapshot_sha256
     ) {
@@ -1386,7 +1537,8 @@ function classifyRollbackState(
   const targetExactCount = countExactAgent(connection.db, AGENT_IDENTITY_TARGET);
   const targetCaseInsensitiveCount = countNoCaseAgent(connection.db, AGENT_IDENTITY_TARGET);
   const rows = loadPlannedRows(connection.db, project.rows.map(row => row.id));
-  const reasons = readGuardReasons(connection.db, project);
+  const protectedReasons = readProtectedBaselineReasons(connection.db, project);
+  const reasons = [...protectedReasons];
   if (sourceExactCount !== sourceCaseInsensitiveCount) reasons.push('source identity has case variants');
   if (targetExactCount !== targetCaseInsensitiveCount) reasons.push('target identity has case variants');
   if (rows.length !== project.rows.length) reasons.push('one or more planned rows are missing');
@@ -1416,6 +1568,7 @@ function classifyRollbackState(
     sourceCaseInsensitiveCount,
     targetExactCount,
     targetCaseInsensitiveCount,
+    protectedRowsVerified: protectedReasons.length === 0,
     reasons: [...new Set(reasons)],
   };
 }
@@ -1616,6 +1769,7 @@ function createAttemptResult(input: NewAttemptResultInput): StructuredAttemptRes
     migration_id: AGENT_IDENTITY_MIGRATION_ID,
     attempt_id: newAttemptId(),
     recorded_at: new Date().toISOString(),
+    protected_session_agent_rows_verified: true,
     ...input,
   });
 }
@@ -1738,6 +1892,7 @@ export async function verifyStructuredProject(
       classification,
       affinity,
       rawProvenance,
+      protectedSessionAgentRowsVerified: classification.protectedRowsVerified,
     };
   } finally {
     closeExactSnapshotConnection(connection);
@@ -1753,8 +1908,8 @@ export const AGENT_IDENTITY_SEMANTIC_EXECUTION_INPUT_FORMAT_VERSION = 2;
 export const AGENT_IDENTITY_SEMANTIC_RESULTS_FORMAT_VERSION = 2;
 export const AGENT_IDENTITY_RUNNER_SOURCE_FORMAT_VERSION = 2;
 export const AGENT_IDENTITY_FROZEN_MARKDOWN_FORMAT_VERSION = 2;
-export const AGENT_IDENTITY_VERIFY_FORMAT_VERSION = 2;
-export const AGENT_IDENTITY_REHEARSAL_REPORT_FORMAT_VERSION = 2;
+export const AGENT_IDENTITY_VERIFY_FORMAT_VERSION = 3;
+export const AGENT_IDENTITY_REHEARSAL_REPORT_FORMAT_VERSION = 3;
 
 export const SEMANTIC_DISPOSITION_ORDER = [
   'UPDATE',
@@ -3179,6 +3334,19 @@ function readInventoryRows(input: {
     rows.sort((a, b) => compareText(canonicalInventoryRow(a, columnNames), canonicalInventoryRow(b, columnNames)));
     ordering = 'canonical-row';
   }
+  if (input.structuredProject && input.tableName === 'agent_task_affinity') {
+    // A pre-existing target row causes the structured rekey to merge the source
+    // and target affinity groups. Row-wise identity renaming would leave two
+    // pre-apply rows where the post-apply table correctly has one aggregate.
+    // Replace only those two identities with the exact plan-derived projection
+    // so pre/post inventories remain comparable while unrelated groups stay raw.
+    rows = [
+      ...rows.filter(row => row.agent_id !== AGENT_IDENTITY_SOURCE && row.agent_id !== AGENT_IDENTITY_TARGET),
+      ...input.structuredProject.expected_agent_task_affinity.map(row => ({ ...row })),
+    ];
+    rows.sort((a, b) => compareText(canonicalInventoryRow(a, columnNames), canonicalInventoryRow(b, columnNames)));
+    ordering = 'canonical-row';
+  }
   const plannedIds = input.structuredProject && input.tableName === 'session_agents'
     ? new Set(input.structuredProject.rows.map(row => row.id))
     : null;
@@ -3188,11 +3356,6 @@ function readInventoryRows(input: {
     let normalizedRow = row;
     if (
       plannedIds?.has(Number(row.id)) &&
-      (row.agent_id === AGENT_IDENTITY_SOURCE || row.agent_id === AGENT_IDENTITY_TARGET)
-    ) {
-      normalizedRow = { ...row, agent_id: AGENT_IDENTITY_TARGET };
-    } else if (
-      input.tableName === 'agent_task_affinity' &&
       (row.agent_id === AGENT_IDENTITY_SOURCE || row.agent_id === AGENT_IDENTITY_TARGET)
     ) {
       normalizedRow = { ...row, agent_id: AGENT_IDENTITY_TARGET };
@@ -5383,7 +5546,7 @@ const documentaryInstallerMappingSchema = z.object({
 }).strict();
 
 export const DocumentaryContractManifestSchema = z.object({
-  format_version: z.literal(2),
+  format_version: z.literal(3),
   migration_id: z.literal(AGENT_IDENTITY_MIGRATION_ID),
   state_model_root: absolutePathSchema,
   deployed_config_root: absolutePathSchema,
@@ -5418,6 +5581,11 @@ const ANNEX_CLAUSES = [
 const CP060_RUNTIME_FENCE_CLAUSES = [
   ['cp060-runner-only-rekey', 'The exact CP-060 138-row `session_agents` rekey is performed only by `/sams-agent-identity-migration` through its private deterministic runner; never execute it inline through ordinary `sams_sql`.'],
   ['cp060-annex-interpretive-only', 'The `/state-migration` Agent-State annex governs interpretive legacy preservation and activation only; it does not execute the CP-060 assessment-key rekey.'],
+] as const;
+
+const PROTECTED_STRUCTURED_BASELINE_CLAUSES = [
+  ['protected-baseline-nine-fields', 'The protected structured baseline includes every pre-existing exact `partner-opus` and exact `partner-gpt` `session_agents` row, each bound by all nine stored fields.'],
+  ['partner-gpt-fresh-semantics', 'Partner-GPT fresh means no inherited Principal-Partner or Partner-Opus profile/history and no CP-060 action; legitimate later Partner-GPT `session_agents` assessments remain protected evidence.'],
 ] as const;
 
 const STALE_MIGRATION_COMPLETION_CLAUSES = [
@@ -5480,10 +5648,10 @@ export function compileCp060DocumentaryContractManifest(input: {
   };
 
   const skillSpecs = [
-    ['identity_migration_skill', 'sams-agent-identity-migration', 'identity-skill', common,
+    ['identity_migration_skill', 'sams-agent-identity-migration', 'identity-skill', [...common, ...clauses(PROTECTED_STRUCTURED_BASELINE_CLAUSES)],
       ['CP-060', 'migration', 'private deterministic executor'],
       ['SAMS Agent Identity Migration', 'Authority Boundary', 'Two Digest Approvals', 'Deterministic Workflow', 'Stop and Reapproval Rules', 'Provenance', 'Prohibitions', 'Completion']],
-    ['state_migration_skill', 'state-migration', 'state-migration-skill', [...annex, ...clauses(CP060_RUNTIME_FENCE_CLAUSES)],
+    ['state_migration_skill', 'state-migration', 'state-migration-skill', [...annex, ...clauses(CP060_RUNTIME_FENCE_CLAUSES), ...clauses(PROTECTED_STRUCTURED_BASELINE_CLAUSES)],
       ['migration', 'SAMS', 'Load when'],
       ['SAMS State Migration — Operational Protocol', 'Purpose', 'Migration Principles', 'Preflight', 'Verification Gate', 'Safety Constraints', 'First-Time Legacy-Markdown Agent-State Annex (CP-060)', 'CP-060 runtime fence']],
     ['schema_skill', 'sams-schema', 'schema-skill', common.slice(1),
@@ -5536,16 +5704,18 @@ export function compileCp060DocumentaryContractManifest(input: {
     ['install-prepare', 'prepare'],
     ['install-semantic', 'apply --stage semantic'],
     ['install-full', 'verify --stage full'],
+    ...PROTECTED_STRUCTURED_BASELINE_CLAUSES,
   ]));
   add('initial_migration_documentation', 'documentation', staging('initial-migration.md'), null, 'line_endings_only', 300, [
     ...annex,
+    ...clauses(PROTECTED_STRUCTURED_BASELINE_CLAUSES),
     { id: 'initial-ordinary-manager', exact_text: 'State-manager ordinarily performs the interpretive migration.' },
     { id: 'initial-complete-transfer', exact_text: 'COMPLETE transfer' },
     { id: 'initial-ten-checks', exact_text: 'All ten checks' },
     { id: 'initial-adopted-status', exact_text: "`migration_status='adopted'`" },
   ], { forbidden_clauses: clauses(STALE_MIGRATION_COMPLETION_CLAUSES) });
   add('canonical_specification', 'specification', resolve(root, 'Artifacts_Agents', 'SPEC-SAMS.md'), null, 'line_endings_only', 500, clauses([
-    ['spec-version', 'v0.21.56'],
+    ['spec-version', 'v0.21.57'],
     ['spec-private-runner', 'cp060-deterministic-migration-runner'],
     ['spec-2.6', '§2.6'], ['spec-3.15', '§3.15'], ['spec-3.17', '§3.17'],
     ['spec-7.6.3', '§7.6.3'], ['spec-9.4.6', '§9.4.6'], ['spec-9.8', '§9.8'], ['spec-9.9', '§9.9'],
@@ -5554,15 +5724,17 @@ export function compileCp060DocumentaryContractManifest(input: {
     ['spec-complete-transfer', 'COMPLETE transfer'],
     ['spec-ten-checks', 'all ten checks'],
     ['spec-adopted-status', "`migration_status='adopted'`"],
+    ...PROTECTED_STRUCTURED_BASELINE_CLAUSES,
   ]), { forbidden_clauses: clauses(STALE_MIGRATION_COMPLETION_CLAUSES) });
   add('specification_changelog', 'changelog', resolve(root, 'Artifacts_Agents', 'SPEC-SAMS-changelog.md'), null, 'line_endings_only', 300, clauses([
-    ['changelog-entry', '## v0.21.56'],
+    ['changelog-entry', '## v0.21.57'],
     ['changelog-cp060', 'CP-060'],
     ['changelog-no-schema', 'No schema change'],
     ['changelog-surfaces', 'identity migration skill, private deterministic executor, recovery, and Full verifier'],
     ['changelog-gate-a', 'CP-061 Gate A documentary reconciliation'],
     ['changelog-independent', 'no CP-061 implementation dependency'],
     ['changelog-adoption-correction', "Corrects migration invariants and adoption verification to COMPLETE transfer, all ten checks, and `migration_status='adopted'`."],
+    ...PROTECTED_STRUCTURED_BASELINE_CLAUSES,
   ]));
 
   const equalityGroups = [...new Set(files.map(file => file.equality_group).filter((value): value is string => value !== null))]
@@ -5576,7 +5748,7 @@ export function compileCp060DocumentaryContractManifest(input: {
       };
     });
   const value = DocumentaryContractManifestSchema.parse({
-    format_version: 2,
+    format_version: 3,
     migration_id: AGENT_IDENTITY_MIGRATION_ID,
     state_model_root: root,
     deployed_config_root: deployed,
@@ -5627,6 +5799,7 @@ export const FullVerificationArtifactSchema = z.object({
     federation_unchanged: z.literal(true),
     fts_integrity: z.literal(true),
     pending_without_new_vec: z.literal(true),
+    protected_session_agent_rows_unchanged: z.literal(true),
     frozen_markdown_no_net_change: z.literal(true),
     documentary_contract: z.literal(true),
   }).strict(),
@@ -5892,6 +6065,10 @@ export function verifyCp060ExactProjectDelta(input: {
   }
 
   // Structured approved mutation: normalize only the exact planned agent_id cells.
+  const protectedBaselineReasons = readProtectedBaselineReasons(liveDb, project);
+  for (const reason of protectedBaselineReasons) {
+    violations.push(`protected session-agent baseline: ${reason}`);
+  }
   const plannedSessionAgentIds = new Set(project.rows.map(row => row.id));
   const snapshotSessionAgents = rawRows(snapshotDb, 'session_agents');
   const normalizedLiveSessionAgents = rawRows(liveDb, 'session_agents').map(row =>
@@ -6255,6 +6432,7 @@ export async function verifyCp060Full(input: {
       federation_unchanged: federationInventorySha256.length === 64,
       fts_integrity: ftsIntegrity,
       pending_without_new_vec: true,
+      protected_session_agent_rows_unchanged: true,
       frozen_markdown_no_net_change: true,
       documentary_contract: true,
     },
@@ -6278,7 +6456,7 @@ const StructuredRehearsalReportSchema = z.object({
     z.literal('APPLIED'),
     z.literal('VERIFY_PASS'),
   ]),
-  protected_fresh_unchanged: z.literal(true),
+  protected_session_agent_baseline_unchanged: z.literal(true),
   status: z.literal('PASS'),
 }).strict();
 
@@ -6388,6 +6566,7 @@ function verifyStructuredProjectAgainst(
       classification,
       affinity,
       rawProvenance,
+      protectedSessionAgentRowsVerified: classification.protectedRowsVerified,
     };
   } finally {
     closeExactSnapshotConnection(connection);
@@ -6475,6 +6654,7 @@ export async function verifyFullStructuredProject(
       classification,
       affinity,
       rawProvenance: computeRawProvenanceProjections(live),
+      protectedSessionAgentRowsVerified: classification.protectedRowsVerified,
     };
   } finally {
     closeExactSnapshotConnection(snapshot);
@@ -6535,12 +6715,11 @@ export async function runRepresentativeRehearsal(input: AuthorityArtifacts & {
 
   const finalConnection = openExistingDatabaseReadOnlyForVerification({ path: rehearsalPath, kind: 'project' });
   try {
-    const freshExpected = sourceProject.protected_exact_agent_ids['principal-partner-fresh'] ?? 0;
-    if (
-      countExactAgent(finalConnection.db, 'principal-partner-fresh') !== freshExpected ||
-      countNoCaseAgent(finalConnection.db, 'principal-partner-fresh') !== freshExpected
-    ) {
-      throw new AgentIdentityValidationError('representative Fresh row changed during rehearsal');
+    const protectedReasons = readProtectedBaselineReasons(finalConnection.db, project);
+    if (protectedReasons.length > 0) {
+      throw new AgentIdentityValidationError(
+        `representative protected baseline changed during rehearsal: ${protectedReasons.join('; ')}`,
+      );
     }
   } finally {
     closeExactSnapshotConnection(finalConnection);
@@ -6554,7 +6733,7 @@ export async function runRepresentativeRehearsal(input: AuthorityArtifacts & {
     rehearsal_database_path: rehearsalPath,
     initial_snapshot_sha256: sourceProject.snapshot_sha256,
     lifecycle,
-    protected_fresh_unchanged: true,
+    protected_session_agent_baseline_unchanged: true,
     status: 'PASS',
   });
 }

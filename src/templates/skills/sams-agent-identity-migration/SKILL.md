@@ -5,8 +5,9 @@ description: "Use ONLY for the one-time CP-060 four-project agent identity migra
 
 # SAMS Agent Identity Migration
 Author: Partner-GPT 2026-07-12T19:05-06:00
+Edited by: Partner-GPT 2026-07-12T22:16-06:00 — CP-060 Rev6 protected structured-assessment baseline correction
 
-Use this skill only for the one-time CP-060 Rev5 migration that corrects the exact structured assessment key `session_agents.agent_id='principal-partner'` to `partner-opus` in the approved four-project cohort: `state-model`, `opencode-pr`, `context-management`, and `agentic-design`. It is not a generic identity migration framework and does not authorize any other identity or role rewrite.
+Use this skill only for the one-time CP-060 Rev6 migration that corrects the exact structured assessment key `session_agents.agent_id='principal-partner'` to `partner-opus` in the approved four-project cohort: `state-model`, `opencode-pr`, `context-management`, and `agentic-design`. It is not a generic identity migration framework and does not authorize any other identity or role rewrite.
 
 ## Authority Boundary
 
@@ -20,6 +21,12 @@ This narrow exception does not grant general direct-write authority.
 
 Director agents and state-manager may inspect evidence, resolve meaning, and prepare exact proposed semantic content before approval. Once approved, interpretation ends: the private runner mechanically applies only the approved bytes through the existing governed `writeEntry`, `updateEntry`, and `supersedeEntry` core. No agent receives general direct-core access, and the runner is not a plugin tool, public API, model worker, or reusable migration service.
 
+The protected structured baseline includes every pre-existing exact `partner-opus` and exact `partner-gpt` `session_agents` row, each bound by all nine stored fields.
+
+Partner-GPT fresh means no inherited Principal-Partner or Partner-Opus profile/history and no CP-060 action; legitimate later Partner-GPT `session_agents` assessments remain protected evidence.
+
+`targets.json` records exact project-specific protected identity counts; `prepare` derives the corresponding exact row preimages from each read-only snapshot. Missing, extra, duplicated, case-variant, overlapping, or field-drifted protected rows stop the migration before any later action.
+
 ## Two Digest Approvals
 
 Production requires exactly two explicit user approvals:
@@ -32,7 +39,7 @@ Approval of prose, a filename, a prior revision, or a caller-supplied PASS label
 ## Deterministic Workflow
 
 1. Establish manual sole-writer exclusivity for all four project databases and federation authority.
-2. Run `prepare` against the approved semantic digest. It must open existing databases only, create five exact snapshots, compile the format-2 packet, and execute the representative clone rehearsal.
+2. Run `prepare` against the approved semantic digest. It must open existing databases only, create five exact snapshots, bind the protected structured preimages, compile the format-2 semantic packet, and execute the representative clone rehearsal.
 3. Review all authority and rehearsal artifacts. Obtain the second explicit approval for the final plan digest.
 4. Run structured apply for each plan-bound project.
 5. Run `apply --stage semantic` once for the whole packet. No free `--project`, path, SQL, content, action, or recovery input is permitted.
@@ -41,7 +48,7 @@ Approval of prose, a filename, a prior revision, or a caller-supplied PASS label
 
 ## Stop and Reapproval Rules
 
-Stop before any later action when a digest, source revision, clean-worktree state, target path, project UUID, stable file identity, snapshot, precondition, counter, barrier, packet order, governed-core effect, attempt artifact, frozen file, or documentary surface differs from approved authority.
+Stop before any later action when a digest, source revision, clean-worktree state, target path, project UUID, stable file identity, snapshot, protected structured row, precondition, counter, barrier, packet order, governed-core effect, attempt artifact, frozen file, or documentary surface differs from approved authority.
 
 Recovery accepts only an exact completed packet prefix and at most one exact narrow `SUPERSEDED_METADATA_INCOMPLETE` frontier. It may perform only the original approved follow-up `updateEntry`; it must never issue a second supersede or improvise a correction. Unknown or non-prefix deltas are `NOT_RECOVERABLE` and require investigation.
 
@@ -56,11 +63,11 @@ Runner provenance belongs in immutable format-2 attempt artifacts: runner kind `
 ## Prohibitions
 
 - Do not alter raw runtime telemetry, sessions, delegation events, transcripts, historical actor attribution, or the strict legacy role vocabulary.
-- Do not map any Opus evidence to Partner-GPT; Partner-GPT fresh means it starts without inherited Opus performance history.
+- Do not map any Principal-Partner or Partner-Opus evidence to Partner-GPT and do not treat legitimate Partner-GPT assessments as migration candidates.
 - Do not start the migration automatically during SAMS startup.
 - Do not bypass the existing-only/no-create/no-migrate opener, strict close, independent Full verifier, frozen-document checks, or documentary contract.
 - Do not treat this skill as authority to call governed core functions in ordinary work.
 
 ## Completion
 
-The migration is complete only after canonical format-2 Full verification passes against live plan-bound databases and all documentary/static acceptance surfaces, with no unapproved delta. Release sole-writer exclusivity only after artifacts are preserved and the result is reported. Then return to ordinary state-manager-mediated operation.
+The migration is complete only after canonical format-3 Full verification passes against live plan-bound databases and all documentary/static acceptance surfaces, including unchanged all-nine-field protected structured preimages, with no unapproved delta. Release sole-writer exclusivity only after artifacts are preserved and the result is reported. Then return to ordinary state-manager-mediated operation.

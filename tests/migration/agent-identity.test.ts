@@ -25,6 +25,8 @@ import {
   AGENT_IDENTITY_MIGRATION_ID,
   AGENT_IDENTITY_SOURCE,
   AGENT_IDENTITY_TARGET,
+  APPROVED_STRUCTURED_SOURCE_COUNTS,
+  StructuredAttemptResultSchema,
   applyProjectIdentity,
   buildStructuredPlan,
   captureCp060StableFileIdentity,
@@ -32,6 +34,7 @@ import {
   classifyProjectState,
   parseStructuredPlan,
   parseTargetsManifest,
+  readProtectedSessionAgentPreimages,
   rollbackProjectIdentity,
   serializeDeterministicJson,
   serializeStructuredPlan,
@@ -71,6 +74,7 @@ interface ProjectFixture {
   uuid: string;
   sourceCount: number;
   targetBaseline: number;
+  gptBaseline: number;
 }
 
 interface CohortFixture {
@@ -88,6 +92,19 @@ interface CohortFixture {
 }
 
 let fixture: CohortFixture;
+
+const APPROVED_TARGET_BASELINES: Record<ProjectFixture['name'], number> = {
+  'state-model': 0,
+  'opencode-pr': 1,
+  'context-management': 0,
+  'agentic-design': 0,
+};
+const APPROVED_GPT_BASELINES: Record<ProjectFixture['name'], number> = {
+  'state-model': 2,
+  'opencode-pr': 5,
+  'context-management': 0,
+  'agentic-design': 1,
+};
 
 function stampSchemaVersion(db: Database, version = 10): void {
   for (let current = 1; current <= version; current++) {
@@ -154,7 +171,9 @@ function createProjectFixture(root: string, name: ProjectFixture['name'], index:
   mkdirSync(stateDir, { recursive: true });
   const dbPath = join(stateDir, 'sams.db');
   const uuid = `${String(index + 1).padStart(8, '0')}-1111-4111-8111-${String(index + 1).padStart(12, '0')}`;
-  const targetBaseline = name === 'state-model' ? 1 : 0;
+  const targetBaseline = APPROVED_TARGET_BASELINES[name];
+  const gptBaseline = APPROVED_GPT_BASELINES[name];
+  const sourceCount = APPROVED_STRUCTURED_SOURCE_COUNTS[name];
   const db = new Database(dbPath, { create: true });
   try {
     db.exec('PRAGMA foreign_keys = ON');
@@ -171,21 +190,28 @@ function createProjectFixture(root: string, name: ProjectFixture['name'], index:
          VALUES (?, ?, 'principal-partner')`,
       ).run(`session-${name}-${session}`, `2026-07-1${session}T00:00:00Z`);
     }
+    for (let row = 0; row < sourceCount; row++) {
+      db.query(
+        `INSERT INTO session_agents
+           (session_id, agent_id, agent_role, task_type, task_description,
+            quality_rating, notes, created_at)
+         VALUES (?, 'principal-partner', 'principal-partner', ?, ?, ?, ?, ?)`,
+      ).run(
+        `session-${name}-${(row % 3) + 1}`,
+        row % 3 === 2 ? 'review' : 'implementation',
+        `Source assessment ${row + 1}`,
+        row % 3 === 0 ? 'high' : row % 3 === 1 ? 'good' : 'excellent',
+        `source-${row + 1}`,
+        `2026-07-${String((row % 20) + 1).padStart(2, '0')}T00:00:00Z`,
+      );
+    }
     db.query(
       `INSERT INTO session_agents
          (session_id, agent_id, agent_role, task_type, task_description,
           quality_rating, notes, created_at)
-       VALUES
-         (?, 'principal-partner', 'principal-partner', 'implementation', 'Implement', 'high', 'source-1', '2026-07-11T00:00:00Z'),
-         (?, 'principal-partner', 'principal-partner', 'implementation', 'Verify', 'good', 'source-2', '2026-07-12T00:00:00Z'),
-         (?, 'principal-partner', 'principal-partner', 'review', 'Audit', 'excellent', 'source-3', '2026-07-13T00:00:00Z'),
-         (?, 'associate-gpt', 'associate', 'review', 'Unrelated', 'good', 'unrelated', '2026-07-14T00:00:00Z')`,
-    ).run(
-      `session-${name}-1`,
-      `session-${name}-2`,
-      `session-${name}-3`,
-      `session-${name}-4`,
-    );
+       VALUES (?, 'associate-gpt', 'associate', 'review', 'Unrelated', 'good',
+         'unrelated', '2026-07-14T00:00:00Z')`,
+    ).run(`session-${name}-4`);
     if (targetBaseline === 1) {
       db.query(
         `INSERT INTO session_agents
@@ -194,6 +220,20 @@ function createProjectFixture(root: string, name: ProjectFixture['name'], index:
          VALUES (?, 'partner-opus', 'principal-partner', 'implementation',
            'Existing target', 'excellent', 'baseline-target', '2026-07-15T00:00:00Z')`,
       ).run(`session-${name}-5`);
+    }
+    for (let row = 0; row < gptBaseline; row++) {
+      db.query(
+        `INSERT INTO session_agents
+           (session_id, agent_id, agent_role, task_type, task_description,
+            quality_rating, notes, created_at)
+         VALUES (?, 'partner-gpt', 'principal-partner', 'implementation',
+           ?, 'good', ?, ?)`,
+      ).run(
+        `session-${name}-5`,
+        `Partner-GPT assessment ${row + 1}`,
+        `baseline-gpt-${row + 1}`,
+        `2026-07-${String(16 + row).padStart(2, '0')}T00:00:00Z`,
+      );
     }
     if (name === 'context-management') {
       db.query(
@@ -217,8 +257,9 @@ function createProjectFixture(root: string, name: ProjectFixture['name'], index:
     pristinePath,
     snapshotPath: join(root, 'snapshots', `${name}.db`),
     uuid,
-    sourceCount: 3,
+    sourceCount,
     targetBaseline,
+    gptBaseline,
   };
 }
 
@@ -261,9 +302,11 @@ async function createCohortFixture(): Promise<CohortFixture> {
   }
 
   const targetProjects: TargetsManifest['projects'] = projects.map(project => {
-    const protectedIds: Record<string, number> = project.name === 'context-management'
-      ? { 'principal-partner-fresh': 1 }
-      : {};
+    const protectedCounts: Record<string, number> = {
+      'partner-opus': project.targetBaseline,
+      'partner-gpt': project.gptBaseline,
+      ...(project.name === 'context-management' ? { 'principal-partner-fresh': 1 } : {}),
+    };
     return {
       project_name: project.name,
       project_root: project.root,
@@ -272,12 +315,11 @@ async function createCohortFixture(): Promise<CohortFixture> {
       expected_schema_version: 10,
       expected_source_count: project.sourceCount,
       expected_preexisting_target_count: project.targetBaseline,
-      protected_exact_agent_ids: protectedIds,
-      must_be_absent_agent_ids: { 'partner-gpt': 0 },
+      protected_agent_id_counts: protectedCounts,
     };
   });
   const targets: TargetsManifest = {
-    format_version: 2,
+    format_version: 3,
     migration_id: AGENT_IDENTITY_MIGRATION_ID,
     source_agent_id: AGENT_IDENTITY_SOURCE,
     target_agent_id: AGENT_IDENTITY_TARGET,
@@ -300,6 +342,20 @@ async function createCohortFixture(): Promise<CohortFixture> {
       expectedProjectUuid: project.uuid,
       expectedSchemaVersion: 10,
     });
+    const snapshotConnection = openExistingDatabaseForExactSnapshot({
+      path: project.snapshotPath,
+      kind: 'project',
+    });
+    let protectedPreimages;
+    try {
+      const target = targetProjects.find(candidate => candidate.project_name === project.name)!;
+      protectedPreimages = readProtectedSessionAgentPreimages(
+        snapshotConnection,
+        target.protected_agent_id_counts,
+      );
+    } finally {
+      closeExactSnapshotConnection(snapshotConnection);
+    }
     projectSnapshots.push({
       project_name: project.name,
       project_uuid: project.uuid,
@@ -310,6 +366,7 @@ async function createCohortFixture(): Promise<CohortFixture> {
       schema_version: 10,
       source_exact_count: project.sourceCount,
       source_case_insensitive_count: project.sourceCount,
+      protected_session_agent_preimages: protectedPreimages,
     });
   }
   const federationSnapshotPath = join(root, 'snapshots', 'federation.db');
@@ -320,7 +377,7 @@ async function createCohortFixture(): Promise<CohortFixture> {
     expectedSchemaVersion: 1,
   });
   const snapshots: SnapshotsManifest = {
-    format_version: 1,
+    format_version: 2,
     migration_id: AGENT_IDENTITY_MIGRATION_ID,
     targets_sha256: sha256ExactBytes(targetsBytes),
     projects: projectSnapshots,
@@ -399,7 +456,7 @@ afterAll(() => {
 });
 
 describe('strict authority artifacts and deterministic plan (A-02/A-03/A-13)', () => {
-  test('rejects unknown fields and non-approved source/target/project/guard shapes', () => {
+  test('rejects unknown fields and non-approved source/target/project/protected-baseline shapes', () => {
     const unknown = structuredClone(fixture.targets) as TargetsManifest & { extra?: string };
     unknown.extra = 'reject';
     expect(() => parseTargetsManifest(serializeDeterministicJson(unknown))).toThrow(/strict validation/i);
@@ -412,10 +469,15 @@ describe('strict authority artifacts and deterministic plan (A-02/A-03/A-13)', (
     added.projects[0]!.project_name = 'unapproved-project';
     expect(() => parseTargetsManifest(serializeDeterministicJson(added))).toThrow(/four approved projects/i);
 
-    const guard = structuredClone(fixture.targets) as TargetsManifest;
-    guard.projects.find(project => project.project_name === 'state-model')!
-      .must_be_absent_agent_ids = { 'partner-gpt': 0, unexpected: 0 };
-    expect(() => parseTargetsManifest(serializeDeterministicJson(guard))).toThrow(/approved exact guard/i);
+    const protectedBaseline = structuredClone(fixture.targets) as TargetsManifest;
+    protectedBaseline.projects.find(project => project.project_name === 'state-model')!
+      .protected_agent_id_counts.unexpected = 0;
+    expect(() => parseTargetsManifest(serializeDeterministicJson(protectedBaseline))).toThrow(/protected identities/i);
+
+    const targetContradiction = structuredClone(fixture.targets) as TargetsManifest;
+    targetContradiction.projects.find(project => project.project_name === 'opencode-pr')!
+      .protected_agent_id_counts['partner-opus'] = 0;
+    expect(() => parseTargetsManifest(serializeDeterministicJson(targetContradiction))).toThrow(/contradicts/i);
 
     const nestedUnknown = structuredClone(fixture.targets) as TargetsManifest;
     (nestedUnknown.projects[0] as TargetsManifest['projects'][number] & { extra?: boolean }).extra = true;
@@ -429,6 +491,22 @@ describe('strict authority artifacts and deterministic plan (A-02/A-03/A-13)', (
     duplicatePath.projects[1]!.project_root = duplicatePath.projects[0]!.project_root;
     duplicatePath.projects[1]!.db_path = duplicatePath.projects[0]!.db_path;
     expect(() => parseTargetsManifest(serializeDeterministicJson(duplicatePath))).toThrow(/duplicate project roots/i);
+
+    const oldTargets = structuredClone(fixture.targets) as unknown as Record<string, unknown>;
+    oldTargets.format_version = 2;
+    oldTargets.projects = (oldTargets.projects as Array<Record<string, unknown>>).map(project => {
+      const protectedCounts = project.protected_agent_id_counts as Record<string, number>;
+      const { protected_agent_id_counts: _removed, ...legacyProject } = project;
+      return {
+        ...legacyProject,
+        protected_exact_agent_ids: project.project_name === 'context-management'
+          ? ['principal-partner-fresh']
+          : [],
+        must_be_absent_agent_ids: { 'partner-gpt': 0 },
+        expected_preexisting_target_count: protectedCounts['partner-opus'],
+      };
+    });
+    expect(() => parseTargetsManifest(serializeDeterministicJson(oldTargets))).toThrow(/strict validation/i);
   });
 
   test('produces byte-identical sorted plans and exact digests', async () => {
@@ -482,6 +560,18 @@ describe('strict authority artifacts and deterministic plan (A-02/A-03/A-13)', (
 
     const nonCanonical = new TextEncoder().encode(` ${new TextDecoder().decode(first.bytes)}`);
     expect(() => parseStructuredPlan(nonCanonical)).toThrow(/deterministic byte representation/i);
+
+    const oldSnapshots = structuredClone(fixture.snapshots) as unknown as Record<string, unknown>;
+    oldSnapshots.format_version = 1;
+    expect(() => buildStructuredPlan({
+      targetsBytes: fixture.targetsBytes,
+      snapshotsBytes: serializeDeterministicJson(oldSnapshots),
+      ...FORMAT2_BINDINGS,
+    })).toThrow(/strict validation/i);
+
+    const oldPlan = structuredClone(first.plan) as unknown as Record<string, unknown>;
+    oldPlan.format_version = 2;
+    expect(() => parseStructuredPlan(serializeDeterministicJson(oldPlan))).toThrow(/strict validation/i);
   });
 
   test('rejects wrong plan, targets, snapshots, and snapshot-file authority', async () => {
@@ -493,7 +583,7 @@ describe('strict authority artifacts and deterministic plan (A-02/A-03/A-13)', (
     })).rejects.toThrow(/plan digest/i);
 
     const wrongTargets = structuredClone(fixture.targets) as TargetsManifest;
-    wrongTargets.projects[0]!.expected_source_count++;
+    wrongTargets.approval.approved_by = `${wrongTargets.approval.approved_by}-edited`;
     await expect(applyProjectIdentity({
       ...authorityOptions(),
       projectName: 'state-model',
@@ -572,6 +662,18 @@ describe('strict authority artifacts and deterministic plan (A-02/A-03/A-13)', (
     wrongNPlan.projects[0]!.rows.pop();
     expect(() => serializeStructuredPlan(wrongNPlan)).toThrow(/planned row count/i);
 
+    const duplicateProtectedPlan = structuredClone(fixture.planArtifact.plan);
+    const duplicateProtectedProject = duplicateProtectedPlan.projects.find(project => project.project_name === 'state-model')!;
+    duplicateProtectedProject.protected_session_agent_preimages.push(
+      structuredClone(duplicateProtectedProject.protected_session_agent_preimages[0]!),
+    );
+    expect(() => serializeStructuredPlan(duplicateProtectedPlan)).toThrow(/duplicate protected row IDs/i);
+
+    const overlappingPlan = structuredClone(fixture.planArtifact.plan);
+    const overlappingProject = overlappingPlan.projects.find(project => project.project_name === 'state-model')!;
+    overlappingProject.protected_session_agent_preimages[0]!.id = overlappingProject.rows[0]!.id;
+    expect(() => serializeStructuredPlan(overlappingPlan)).toThrow(/overlap planned source rows/i);
+
     const federationSchemaPlan = structuredClone(fixture.planArtifact.plan);
     federationSchemaPlan.federation_snapshot.schema_version++;
     const federationSchemaBytes = serializeStructuredPlan(federationSchemaPlan);
@@ -601,7 +703,7 @@ describe('project and cohort classification (A-04/A-05)', () => {
       resultDirectory: fixture.resultsDir,
     });
     expect(applied.result.outcome).toBe('APPLIED');
-    expect(applied.result.database_changes).toBe(3);
+    expect(applied.result.database_changes).toBe(project.expected_source_count);
     const after = classify(project);
     expect(after.state).toBe('APPLIED');
     expect(after.sourceCaseInsensitiveCount).toBe(0);
@@ -641,6 +743,30 @@ describe('project and cohort classification (A-04/A-05)', () => {
     }
   });
 
+  test('rejects independent drift in each of all nine protected-row preimage fields', () => {
+    const project = stateModelProject();
+    const first = project.protected_session_agent_preimages[0]!;
+    const cases: Array<{ field: string; sql: string }> = [
+      { field: 'id', sql: 'UPDATE session_agents SET id = 999 WHERE id = ?' },
+      { field: 'session_id', sql: "UPDATE session_agents SET session_id = 'session-state-model-4' WHERE id = ?" },
+      { field: 'agent_id', sql: "UPDATE session_agents SET agent_id = 'other-agent' WHERE id = ?" },
+      { field: 'agent_role', sql: "UPDATE session_agents SET agent_role = 'assistant' WHERE id = ?" },
+      { field: 'task_type', sql: "UPDATE session_agents SET task_type = 'changed' WHERE id = ?" },
+      { field: 'task_description', sql: "UPDATE session_agents SET task_description = 'changed' WHERE id = ?" },
+      { field: 'quality_rating', sql: "UPDATE session_agents SET quality_rating = 'medium' WHERE id = ?" },
+      { field: 'notes', sql: "UPDATE session_agents SET notes = 'changed' WHERE id = ?" },
+      { field: 'created_at', sql: "UPDATE session_agents SET created_at = '2099-01-01T00:00:00Z' WHERE id = ?" },
+    ];
+    for (const drift of cases) {
+      restoreLiveDatabases();
+      const db = liveDb();
+      try { db.query(drift.sql).run(first.id); } finally { db.close(); }
+      const result = classify(project);
+      expect(result.state, drift.field).toBe('CONFLICT');
+      expect(result.protectedRowsVerified, drift.field).toBe(false);
+    }
+  });
+
   test('fails closed on an exact-vs-NOCASE source variant', () => {
     const db = liveDb();
     try {
@@ -661,11 +787,19 @@ describe('project and cohort classification (A-04/A-05)', () => {
     expect(classify(project).state).toBe('CONFLICT');
 
     restoreLiveDatabases();
-    db = liveDb();
+    const targetProject = fixture.planArtifact.plan.projects.find(
+      candidate => candidate.project_name === 'opencode-pr',
+    )!;
+    db = new Database(targetProject.db_path, { create: false, readwrite: true });
     try {
       db.query("UPDATE session_agents SET agent_id='Partner-Opus' WHERE agent_id='partner-opus'").run();
     } finally { db.close(); }
-    expect(classify(project).state).toBe('CONFLICT');
+    const targetConnection = openProject(targetProject);
+    try {
+      expect(classifyProjectState(targetConnection, targetProject).state).toBe('CONFLICT');
+    } finally {
+      closeExactSnapshotConnection(targetConnection);
+    }
 
     restoreLiveDatabases();
     const contextProject = fixture.planArtifact.plan.projects.find(
@@ -681,6 +815,32 @@ describe('project and cohort classification (A-04/A-05)', () => {
     } finally {
       closeExactSnapshotConnection(connection);
     }
+  });
+
+  test('fails closed on missing, extra, and case-variant protected assessment rows', () => {
+    const project = stateModelProject();
+    const protectedRow = project.protected_session_agent_preimages[0]!;
+    let db = liveDb();
+    try { db.query('DELETE FROM session_agents WHERE id = ?').run(protectedRow.id); } finally { db.close(); }
+    expect(classify(project).state).toBe('CONFLICT');
+
+    restoreLiveDatabases();
+    db = liveDb();
+    try {
+      db.query(
+        `INSERT INTO session_agents
+           (session_id, agent_id, agent_role, task_type, quality_rating, created_at)
+         VALUES ('session-state-model-5', 'partner-gpt', 'principal-partner', 'extra', 'good', '2026-07-30')`,
+      ).run();
+    } finally { db.close(); }
+    expect(classify(project).state).toBe('CONFLICT');
+
+    restoreLiveDatabases();
+    db = liveDb();
+    try { db.query("UPDATE session_agents SET agent_id='Partner-GPT' WHERE id=?").run(protectedRow.id); } finally { db.close(); }
+    const variant = classify(project);
+    expect(variant.state).toBe('CONFLICT');
+    expect(variant.reasons.join(' ')).toMatch(/protected/i);
   });
 
   test('covers every cohort state', () => {
@@ -704,7 +864,7 @@ describe('exact apply, evidence, and recovery (A-01/A-06/A-07)', () => {
       resultDirectory: fixture.resultsDir,
     });
     expect(attempt.result.outcome).toBe('APPLIED');
-    expect(attempt.result.database_changes).toBe(3);
+    expect(attempt.result.database_changes).toBe(stateModelProject().expected_source_count);
 
     const dbAfter = liveDb();
     const after = dbAfter.query<Record<string, unknown>, []>('SELECT * FROM session_agents ORDER BY id').all();
@@ -722,7 +882,7 @@ describe('exact apply, evidence, and recovery (A-01/A-06/A-07)', () => {
         }
       }
     }
-    expect(after.some(row => row.agent_id === 'partner-gpt')).toBe(false);
+    expect(after.filter(row => row.agent_id === 'partner-gpt')).toHaveLength(2);
     expect(after.some(row => row.agent_id === 'associate-gpt')).toBe(true);
   });
 
@@ -768,7 +928,7 @@ describe('exact apply, evidence, and recovery (A-01/A-06/A-07)', () => {
     })).rejects.toThrow(/injected failure/i);
     const state = classify(project);
     expect(state.state).toBe('PENDING');
-    expect(state.sourceExactCount).toBe(3);
+    expect(state.sourceExactCount).toBe(project.expected_source_count);
   });
 
   test('second apply is zero-write ALREADY_APPLIED and preserves immutable attempt history', async () => {
@@ -784,6 +944,9 @@ describe('exact apply, evidence, and recovery (A-01/A-06/A-07)', () => {
       resultDirectory: fixture.resultsDir,
     });
     expect(second.result.outcome).toBe('ALREADY_APPLIED');
+    expect(second.result.format_version).toBe(2);
+    expect(StructuredAttemptResultSchema.safeParse(second.result).success).toBe(true);
+    expect(StructuredAttemptResultSchema.safeParse({ ...second.result, format_version: 1 }).success).toBe(false);
     expect(second.result.database_changes).toBe(0);
     expect(second.path).not.toBe(first.path);
     expect(readFileSync(first.path)).toEqual(firstBytes);
@@ -813,6 +976,13 @@ describe('exact apply, evidence, and recovery (A-01/A-06/A-07)', () => {
 
 describe('identity-only rollback and reapply eligibility (A-08)', () => {
   test('TARGET_APPLIED rolls back to SOURCE_PREIMAGE, retries no-op, and permits reapply', async () => {
+    const project = stateModelProject();
+    const protectedIds = project.protected_session_agent_preimages.map(row => row.id);
+    const beforeDb = liveDb();
+    const protectedBefore = beforeDb.query<Record<string, unknown>, [number, number]>(
+      'SELECT * FROM session_agents WHERE id IN (?, ?) ORDER BY id',
+    ).all(protectedIds[0]!, protectedIds[1]!);
+    beforeDb.close();
     await applyProjectIdentity({
       ...authorityOptions(),
       projectName: 'state-model',
@@ -825,7 +995,7 @@ describe('identity-only rollback and reapply eligibility (A-08)', () => {
     });
     expect(rolledBack.result.before_state).toBe('TARGET_APPLIED');
     expect(rolledBack.result.after_state).toBe('SOURCE_PREIMAGE');
-    expect(rolledBack.result.database_changes).toBe(3);
+    expect(rolledBack.result.database_changes).toBe(project.expected_source_count);
     expect(rolledBack.result.reapply_eligible).toBe(true);
     const retry = await rollbackProjectIdentity({
       ...authorityOptions(),
@@ -841,6 +1011,12 @@ describe('identity-only rollback and reapply eligibility (A-08)', () => {
       resultDirectory: fixture.resultsDir,
     });
     expect(reapplied.result.outcome).toBe('APPLIED');
+    const afterDb = liveDb();
+    const protectedAfter = afterDb.query<Record<string, unknown>, [number, number]>(
+      'SELECT * FROM session_agents WHERE id IN (?, ?) ORDER BY id',
+    ).all(protectedIds[0]!, protectedIds[1]!);
+    afterDb.close();
+    expect(protectedAfter).toEqual(protectedBefore);
   });
 
   test('preserves later nonidentity drift and blocks old-plan reapply', async () => {
