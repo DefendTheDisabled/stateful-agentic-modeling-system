@@ -9,6 +9,9 @@ nul
 .test-files-search-*
 .test-remote-*
 .test-fed-*
+tests/integration/.agent-identity-cli-*/
+tests/migration/.agent-identity-test-*/
+tests/migration/.exact-snapshot-test-*/
 
 # Ad-hoc test/debug scripts at repo root (real tests live in tests/)
 /test-*.ts

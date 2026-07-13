@@ -14,20 +14,27 @@ import {
   rmSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { z } from 'zod';
 import {
   AGENT_IDENTITY_MIGRATION_ID,
   AGENT_IDENTITY_REPRESENTATIVE,
   AGENT_IDENTITY_SNAPSHOTS_FORMAT_VERSION,
+  AGENT_IDENTITY_VERIFY_FORMAT_VERSION,
   APPROVED_AGENT_IDENTITY_PROJECTS,
-  FULL_STAGE_DOCUMENT_EVIDENCE_KEYS,
-  FullStageDocumentEvidenceSchema,
   RehearsalReportSchema,
   SnapshotsManifestSchema,
   AgentIdentityValidationError,
   applyProjectIdentity,
   buildStructuredPlan,
+  captureCp060LogicalInventory,
+  captureCp060StableFileIdentity,
+  captureFrozenMarkdownBaseline,
+  captureRunnerSourceManifest,
+  compileCp060DocumentaryContractManifest,
+  cp060ExecutingSourceRoot,
+  compileSemanticExecutionInput,
   parseRehearsalReport,
+  parseDocumentaryContractManifest,
+  parseRunnerSourceManifest,
   parseSemanticPlan,
   parseStructuredPlan,
   parseTargetsManifest,
@@ -36,10 +43,11 @@ import {
   rollbackProjectIdentity,
   runRepresentativeRehearsal,
   serializeDeterministicJson,
+  serializeFrozenMarkdownBaseline,
   sha256ExactBytes,
   verifySemanticDatabase,
   validateSemanticPlanAgainstTargets,
-  verifyFullStageDocumentEvidence,
+  verifyCp060Full,
   verifyFullStructuredProject,
   verifyStructuredProject,
   writeExactArtifactAtomically,
@@ -48,7 +56,11 @@ import {
   type SnapshotsManifest,
   type StructuredVerificationResult,
 } from '../migration/agent-identity.js';
-import { createExactSnapshot } from '../migration/exact-snapshot.js';
+import {
+  closeExactSnapshotConnection,
+  createExactSnapshot,
+  openExistingDatabaseReadOnlyForVerification,
+} from '../migration/exact-snapshot.js';
 
 type PrepareCommand = {
   command: 'prepare';
@@ -61,7 +73,10 @@ type ApplyCommand = {
   command: 'apply';
   plan: string;
   approvedPlanSha256: string;
-  project: string;
+  stage: 'structured' | 'semantic';
+  project?: string;
+  semanticPlan?: string;
+  approvedSemanticPlanSha256?: string;
   live: true;
 };
 type VerifyCommand = {
@@ -80,44 +95,6 @@ type RollbackCommand = {
   live: true;
 };
 
-const verificationHashSchema = z.string().regex(/^[0-9a-f]{64}$/);
-const priorSemanticPassArtifactSchema = z.object({
-  format_version: z.literal(1),
-  migration_id: z.literal(AGENT_IDENTITY_MIGRATION_ID),
-  stage: z.literal('semantic'),
-  plan_sha256: verificationHashSchema,
-  semantic_plan_sha256: verificationHashSchema,
-  passed: z.literal(true),
-  structured: z.array(z.object({
-    passed: z.literal(true),
-    projectName: z.enum(APPROVED_AGENT_IDENTITY_PROJECTS),
-    identityState: z.literal('APPLIED'),
-    violations: z.array(z.string()).length(0),
-    classification: z.unknown(),
-    affinity: z.array(z.unknown()),
-    rawProvenance: z.array(z.unknown()),
-  }).strict()).length(APPROVED_AGENT_IDENTITY_PROJECTS.length),
-  semantic: z.object({
-    passed: z.literal(true),
-    semanticPlanSha256: verificationHashSchema,
-    violations: z.array(z.string()).length(0),
-    recoveryRequiredActionIds: z.array(z.string()).length(0),
-  }).strict(),
-  document_evidence_requirements: z.array(z.string()).length(0),
-  document_evidence: z.null(),
-}).strict().superRefine((artifact, context) => {
-  const projectNames = artifact.structured.map(result => result.projectName);
-  if (
-    new Set(projectNames).size !== APPROVED_AGENT_IDENTITY_PROJECTS.length ||
-    APPROVED_AGENT_IDENTITY_PROJECTS.some(projectName => !projectNames.includes(projectName))
-  ) {
-    context.addIssue({
-      code: z.ZodIssueCode.custom,
-      message: 'prior semantic PASS must contain one structured result for every approved project',
-    });
-  }
-});
-
 export type AgentIdentityCliCommand = PrepareCommand | ApplyCommand | VerifyCommand | RollbackCommand;
 
 export interface AgentIdentityCliResult {
@@ -126,7 +103,15 @@ export interface AgentIdentityCliResult {
   details: unknown;
 }
 
+export interface AgentIdentityCliInternalOptions {
+  /** Test/prepare-only candidate source authority; never accepted by apply. */
+  allowCandidateSourceForPrepare?: boolean;
+  /** Disposable-test-only deployed config root; no public CLI flag exists. */
+  documentaryDeployedConfigRootForPrepare?: string;
+}
+
 const HASH_RE = /^[a-f0-9]{64}$/u;
+const ZERO_HASH = '0'.repeat(64);
 
 function requireHash(value: string, flag: string): string {
   if (!HASH_RE.test(value)) throw new AgentIdentityValidationError(`${flag} must be a lowercase SHA-256 digest`);
@@ -185,13 +170,51 @@ export function parseAgentIdentityCliArgs(argv: readonly string[]): AgentIdentit
     };
   }
 
-  if (command === 'apply' || command === 'rollback') {
-    assertAllowed(flags, new Set(['--plan', '--approve-plan-sha256', '--project', '--live']));
+  if (command === 'apply') {
+    assertAllowed(flags, new Set([
+      '--plan', '--approve-plan-sha256', '--stage', '--project', '--live',
+      '--semantic-plan', '--approve-semantic-plan-sha256',
+    ]));
     if (flags.get('--live') !== true) {
-      throw new AgentIdentityValidationError(`${command} requires explicit --live`);
+      throw new AgentIdentityValidationError('apply requires explicit --live');
+    }
+    const stage = requiredString(flags, '--stage');
+    if (stage !== 'structured' && stage !== 'semantic') {
+      throw new AgentIdentityValidationError('apply --stage must be structured or semantic');
+    }
+    const project = flags.get('--project');
+    const semanticPlan = flags.get('--semantic-plan');
+    const semanticDigest = flags.get('--approve-semantic-plan-sha256');
+    if (stage === 'structured') {
+      if (typeof project !== 'string') throw new AgentIdentityValidationError('structured apply requires --project');
+      if (semanticPlan !== undefined || semanticDigest !== undefined) {
+        throw new AgentIdentityValidationError('structured apply rejects semantic-plan flags');
+      }
+    } else {
+      if (project !== undefined) throw new AgentIdentityValidationError('semantic apply rejects --project');
+      if (typeof semanticPlan !== 'string' || typeof semanticDigest !== 'string') {
+        throw new AgentIdentityValidationError('semantic apply requires both semantic-plan flags');
+      }
     }
     return {
-      command,
+      command: 'apply',
+      plan: resolve(requiredString(flags, '--plan')),
+      approvedPlanSha256: requireHash(requiredString(flags, '--approve-plan-sha256'), '--approve-plan-sha256'),
+      stage,
+      project: typeof project === 'string' ? project : undefined,
+      semanticPlan: typeof semanticPlan === 'string' ? resolve(semanticPlan) : undefined,
+      approvedSemanticPlanSha256: typeof semanticDigest === 'string'
+        ? requireHash(semanticDigest, '--approve-semantic-plan-sha256')
+        : undefined,
+      live: true,
+    };
+  }
+
+  if (command === 'rollback') {
+    assertAllowed(flags, new Set(['--plan', '--approve-plan-sha256', '--project', '--live']));
+    if (flags.get('--live') !== true) throw new AgentIdentityValidationError('rollback requires explicit --live');
+    return {
+      command: 'rollback',
       plan: resolve(requiredString(flags, '--plan')),
       approvedPlanSha256: requireHash(requiredString(flags, '--approve-plan-sha256'), '--approve-plan-sha256'),
       project: requiredString(flags, '--project'),
@@ -240,8 +263,9 @@ function markdownPathForSemanticPlan(path: string): string {
 function makeRunDirectories(runDir: string): void {
   mkdirSync(runDir);
   for (const relative of [
-    'snapshots', 'results', 'rollback-results', 'rehearsal',
-    'rehearsal/results', 'rehearsal/rollback-results', 'verify',
+    'snapshots', 'results', 'results/structured', 'results/semantic', 'rollback-results', 'rehearsal',
+    'rehearsal/results', 'rehearsal/rollback-results', 'rehearsal/semantic-authority',
+    'rehearsal/semantic-authority/results', 'rehearsal/semantic-authority/results/semantic', 'verify',
   ]) {
     mkdirSync(join(runDir, relative));
   }
@@ -276,9 +300,26 @@ function digestSidecarBytes(digest: string): Uint8Array {
   return new TextEncoder().encode(`${digest}\n`);
 }
 
-async function prepare(command: PrepareCommand): Promise<AgentIdentityCliResult> {
+function defaultDeployedConfigRoot(): string {
+  const xdg = process.env.XDG_CONFIG_HOME;
+  if (xdg) return resolve(xdg, 'opencode');
+  if (process.platform === 'win32') {
+    return resolve(process.env.APPDATA ?? join(process.env.HOME ?? '', 'AppData', 'Roaming'), 'opencode');
+  }
+  return resolve(process.env.HOME ?? '', '.config', 'opencode');
+}
+
+async function prepare(
+  command: PrepareCommand,
+  internal: AgentIdentityCliInternalOptions,
+): Promise<AgentIdentityCliResult> {
   const targetsBytes = readBytes(command.targets, 'targets.json');
   const targetsArtifact = parseTargetsManifest(targetsBytes);
+  const stateModelRoot = targetsArtifact.value.projects.find(project => project.project_name === 'state-model')!.project_root;
+  const documentaryContract = compileCp060DocumentaryContractManifest({
+    stateModelRoot,
+    deployedConfigRoot: internal.documentaryDeployedConfigRootForPrepare ?? defaultDeployedConfigRoot(),
+  });
   validateAbsentRunDirectory(command.runDir, targetsArtifact.value.projects.map(project => project.project_root));
   const semanticBytes = readBytes(command.semanticPlan, 'semantic-plan.json');
   const semanticArtifact = parseSemanticPlan(semanticBytes);
@@ -303,10 +344,21 @@ async function prepare(command: PrepareCommand): Promise<AgentIdentityCliResult>
       digestSidecarBytes(command.approvedSemanticPlanSha256),
     );
     writeExactArtifactAtomically(join(command.runDir, 'semantic-plan.md'), renderedMarkdown);
+    writeExactArtifactAtomically(join(command.runDir, 'documentary-contract.json'), documentaryContract.bytes);
+
+    const runnerSource = captureRunnerSourceManifest({
+      sourceRoot: resolve(import.meta.dir, '..', '..'),
+      allowCandidate: internal.allowCandidateSourceForPrepare === true,
+    });
+    writeExactArtifactAtomically(join(command.runDir, 'runner-source.json'), runnerSource.bytes);
+    const frozenBaseline = captureFrozenMarkdownBaseline(targetsArtifact.value);
+    const frozenBytes = serializeFrozenMarkdownBaseline(frozenBaseline);
+    writeExactArtifactAtomically(join(command.runDir, 'frozen-markdown-baseline.json'), frozenBytes);
 
     const forbiddenLiveDirectories = targetsArtifact.value.projects.map(project => project.project_root);
     const projectSnapshots: SnapshotsManifest['projects'] = [];
     for (const project of targetsArtifact.value.projects) {
+      const sourceFileIdentity = captureCp060StableFileIdentity(project.db_path);
       const snapshotPath = join(command.runDir, 'snapshots', `${project.project_name}.sams.db`);
       const result = await createExactSnapshot({
         sourcePath: project.db_path,
@@ -321,14 +373,19 @@ async function prepare(command: PrepareCommand): Promise<AgentIdentityCliResult>
         project_name: project.project_name,
         project_uuid: project.project_uuid,
         source_path: result.sourcePath,
+        source_file_identity: sourceFileIdentity,
         snapshot_path: result.destinationPath,
         snapshot_sha256: result.snapshotSha256,
         schema_version: result.snapshotInspection.schemaVersion,
         source_exact_count: result.snapshotInspection.identityCounts?.exact ?? -1,
         source_case_insensitive_count: result.snapshotInspection.identityCounts?.caseInsensitive ?? -1,
       });
+      if (JSON.stringify(captureCp060StableFileIdentity(project.db_path)) !== JSON.stringify(sourceFileIdentity)) {
+        throw new AgentIdentityValidationError(`${project.project_name}: source database file identity changed during snapshot capture`);
+      }
     }
     const federationPath = join(command.runDir, 'snapshots', 'federation.db');
+    const federationSourceFileIdentity = captureCp060StableFileIdentity(targetsArtifact.value.federation_db_path);
     const federationResult = await createExactSnapshot({
       sourcePath: targetsArtifact.value.federation_db_path,
       destinationPath: federationPath,
@@ -342,11 +399,15 @@ async function prepare(command: PrepareCommand): Promise<AgentIdentityCliResult>
       projects: projectSnapshots,
       federation: {
         source_path: federationResult.sourcePath,
+        source_file_identity: federationSourceFileIdentity,
         snapshot_path: federationResult.destinationPath,
         snapshot_sha256: federationResult.snapshotSha256,
         schema_version: federationResult.snapshotInspection.schemaVersion,
       },
     });
+    if (JSON.stringify(captureCp060StableFileIdentity(targetsArtifact.value.federation_db_path)) !== JSON.stringify(federationSourceFileIdentity)) {
+      throw new AgentIdentityValidationError('federation source database file identity changed during snapshot capture');
+    }
     const snapshotsBytes = serializeDeterministicJson(snapshots);
     const semanticPreflight = preflightSemanticPlanDatabases({
       semanticPlanBytes: semanticBytes,
@@ -367,29 +428,120 @@ async function prepare(command: PrepareCommand): Promise<AgentIdentityCliResult>
       serializeDeterministicJson(semanticPreflight),
     );
 
-    const planArtifact = await buildStructuredPlan({ targetsBytes, snapshotsBytes });
-    writeExactArtifactAtomically(join(command.runDir, 'plan.json'), planArtifact.bytes);
-    writeExactArtifactAtomically(join(command.runDir, 'plan.sha256'), digestSidecarBytes(planArtifact.sha256));
+    const draftPlan = await buildStructuredPlan({
+      targetsBytes,
+      snapshotsBytes,
+      semanticPlanSha256: semanticArtifact.sha256,
+      semanticExecutionInputSha256: ZERO_HASH,
+      runnerSourceSha256: runnerSource.sha256,
+      frozenMarkdownBaselineSha256: sha256ExactBytes(frozenBytes),
+      documentaryContractSha256: documentaryContract.sha256,
+      rehearsalAuthoritySha256: ZERO_HASH,
+      rehearsalReportSha256: ZERO_HASH,
+    });
+    const preSemanticInventories = [];
+    for (const project of draftPlan.plan.projects) {
+      const connection = openExistingDatabaseReadOnlyForVerification({ path: project.snapshot_path, kind: 'project' });
+      try {
+        preSemanticInventories.push(captureCp060LogicalInventory({
+          db: connection.db,
+          databaseKind: 'project',
+          projectName: project.project_name as ApprovedAgentIdentityProject,
+          projectUuid: project.project_uuid,
+          structuredProject: project,
+        }));
+      } finally {
+        closeExactSnapshotConnection(connection);
+      }
+    }
 
-    const representative = planArtifact.plan.projects.find(
+    const representative = draftPlan.plan.projects.find(
       project => project.project_name === AGENT_IDENTITY_REPRESENTATIVE,
     );
     if (!representative) throw new AgentIdentityValidationError('representative project missing from plan');
     const clonePath = join(command.runDir, 'rehearsal', `${AGENT_IDENTITY_REPRESENTATIVE}.sams.db`);
     copyFileSync(representative.snapshot_path, clonePath, 1 /* COPYFILE_EXCL */);
-    const rehearsal = await runRepresentativeRehearsal({
-      planBytes: planArtifact.bytes,
-      approvedPlanSha256: planArtifact.sha256,
+    const cloneFileIdentity = captureCp060StableFileIdentity(clonePath);
+
+    const semanticExecutionInput = compileSemanticExecutionInput({
+      semanticPlanBytes: semanticBytes,
+      approvedSemanticPlanSha256: semanticArtifact.sha256,
+      targetsBytes,
+      snapshotsBytes,
+      runnerSourceBytes: runnerSource.bytes,
+      preSemanticInventories,
+      representativeClonePath: clonePath,
+      representativeCloneFileIdentity: cloneFileIdentity,
+    });
+    writeExactArtifactAtomically(
+      join(command.runDir, 'semantic-execution-input.json'),
+      semanticExecutionInput.bytes,
+    );
+
+    const rehearsalAuthorityPlan = await buildStructuredPlan({
+      targetsBytes,
+      snapshotsBytes,
+      semanticPlanSha256: semanticArtifact.sha256,
+      semanticExecutionInputSha256: semanticExecutionInput.sha256,
+      runnerSourceSha256: runnerSource.sha256,
+      frozenMarkdownBaselineSha256: sha256ExactBytes(frozenBytes),
+      documentaryContractSha256: documentaryContract.sha256,
+      rehearsalAuthoritySha256: ZERO_HASH,
+      rehearsalReportSha256: ZERO_HASH,
+    });
+    const structuredRehearsal = await runRepresentativeRehearsal({
+      planBytes: rehearsalAuthorityPlan.bytes,
+      approvedPlanSha256: rehearsalAuthorityPlan.sha256,
       targetsBytes,
       snapshotsBytes,
       rehearsalDatabasePath: clonePath,
       resultDirectory: join(command.runDir, 'rehearsal', 'results'),
       rollbackResultDirectory: join(command.runDir, 'rehearsal', 'rollback-results'),
     });
-    writeExactArtifactAtomically(
-      join(command.runDir, 'rehearsal', 'rehearsal-report.json'),
-      serializeDeterministicJson(rehearsal),
+    const semanticAuthorityDir = join(command.runDir, 'rehearsal', 'semantic-authority');
+    const semanticAuthorityFiles: Array<[string, Uint8Array]> = [
+      ['plan.json', rehearsalAuthorityPlan.bytes],
+      ['targets.json', targetsBytes],
+      ['snapshots.json', snapshotsBytes],
+      ['semantic-plan.json', semanticBytes],
+      ['semantic-execution-input.json', semanticExecutionInput.bytes],
+      ['runner-source.json', runnerSource.bytes],
+      ['frozen-markdown-baseline.json', frozenBytes],
+      ['documentary-contract.json', documentaryContract.bytes],
+    ];
+    for (const [name, bytes] of semanticAuthorityFiles) {
+      writeExactArtifactAtomically(join(semanticAuthorityDir, name), bytes);
+    }
+    const { executeCp060RepresentativeSemanticRehearsal } = await import(
+      '../migration/agent-identity-semantic-executor.js'
     );
+    const semanticRehearsal = await executeCp060RepresentativeSemanticRehearsal({
+      runDir: semanticAuthorityDir,
+      approvedStructuredPlanSha256: rehearsalAuthorityPlan.sha256,
+      approvedSemanticPlanSha256: semanticArtifact.sha256,
+    });
+    const rehearsal = RehearsalReportSchema.parse({
+      ...structuredRehearsal,
+      semantic_rehearsal: semanticRehearsal,
+    });
+    const rehearsalBytes = serializeDeterministicJson(rehearsal);
+    writeExactArtifactAtomically(join(command.runDir, 'rehearsal', 'rehearsal-report.json'), rehearsalBytes);
+
+    const planArtifact = await buildStructuredPlan({
+      targetsBytes,
+      snapshotsBytes,
+      semanticPlanSha256: semanticArtifact.sha256,
+      semanticExecutionInputSha256: semanticExecutionInput.sha256,
+      runnerSourceSha256: runnerSource.sha256,
+      frozenMarkdownBaselineSha256: sha256ExactBytes(frozenBytes),
+      documentaryContractSha256: documentaryContract.sha256,
+      rehearsalAuthoritySha256: rehearsalAuthorityPlan.sha256,
+      rehearsalReportSha256: sha256ExactBytes(rehearsalBytes),
+    });
+    // The final structured plan is the last prepare artifact written. This
+    // avoids self-hash cycles while binding the rehearsal authority projection.
+    writeExactArtifactAtomically(join(command.runDir, 'plan.json'), planArtifact.bytes);
+    writeExactArtifactAtomically(join(command.runDir, 'plan.sha256'), digestSidecarBytes(planArtifact.sha256));
     complete = true;
     return {
       command: 'prepare',
@@ -398,6 +550,8 @@ async function prepare(command: PrepareCommand): Promise<AgentIdentityCliResult>
         run_dir: command.runDir,
         plan_sha256: planArtifact.sha256,
         semantic_plan_sha256: semanticArtifact.sha256,
+        semantic_execution_input_sha256: semanticExecutionInput.sha256,
+        runner_source_sha256: runnerSource.sha256,
         snapshots: 5,
         semantic_preflight: 'PASS',
         rehearsal: 'PASS',
@@ -413,6 +567,7 @@ async function prepare(command: PrepareCommand): Promise<AgentIdentityCliResult>
 interface RunAuthority {
   runDir: string;
   planBytes: Uint8Array;
+  plan: ReturnType<typeof parseStructuredPlan>;
   targetsBytes: Uint8Array;
   snapshotsBytes: Uint8Array;
   report: RehearsalReport;
@@ -427,7 +582,7 @@ function loadRunAuthority(planPath: string, approvedPlanSha256: string): RunAuth
   if (sha256ExactBytes(planBytes) !== approvedPlanSha256) {
     throw new AgentIdentityValidationError('plan bytes do not match the approved digest');
   }
-  parseStructuredPlan(planBytes);
+  const plan = parseStructuredPlan(planBytes);
   const targetsBytes = readBytes(join(runDir, 'targets.json'), 'run targets.json');
   const snapshotsBytes = readBytes(join(runDir, 'snapshots.json'), 'run snapshots.json');
   const reportBytes = readBytes(
@@ -439,21 +594,82 @@ function loadRunAuthority(planPath: string, approvedPlanSha256: string): RunAuth
   if (!Buffer.from(canonicalReport).equals(Buffer.from(reportBytes))) {
     throw new AgentIdentityValidationError('rehearsal report is not canonical');
   }
-  if (reportArtifact.value.plan_sha256 !== approvedPlanSha256 || reportArtifact.value.status !== 'PASS') {
-    throw new AgentIdentityValidationError('rehearsal PASS report does not bind the approved plan');
+  if (
+    reportArtifact.value.plan_sha256 !== plan.value.rehearsal_authority_sha256 ||
+    sha256ExactBytes(reportBytes) !== plan.value.rehearsal_report_sha256 ||
+    reportArtifact.value.status !== 'PASS'
+  ) {
+    throw new AgentIdentityValidationError('rehearsal PASS report does not bind the approved rehearsal authority projection');
   }
-  return { runDir, planBytes, targetsBytes, snapshotsBytes, report: reportArtifact.value };
+  const boundArtifacts: Array<[string, string, string]> = [
+    [plan.value.targets_sha256, sha256ExactBytes(targetsBytes), 'targets'],
+    [plan.value.snapshots_sha256, sha256ExactBytes(snapshotsBytes), 'snapshots'],
+    [plan.value.semantic_plan_sha256, sha256ExactBytes(readBytes(join(runDir, 'semantic-plan.json'), 'semantic-plan.json')), 'semantic plan'],
+    [plan.value.semantic_execution_input_sha256, sha256ExactBytes(readBytes(join(runDir, 'semantic-execution-input.json'), 'semantic-execution-input.json')), 'semantic packet'],
+    [plan.value.runner_source_sha256, sha256ExactBytes(readBytes(join(runDir, 'runner-source.json'), 'runner-source.json')), 'runner source'],
+    [plan.value.frozen_markdown_baseline_sha256, sha256ExactBytes(readBytes(join(runDir, 'frozen-markdown-baseline.json'), 'frozen baseline')), 'frozen baseline'],
+  ];
+  for (const [expected, actual, label] of boundArtifacts) {
+    if (expected !== actual) throw new AgentIdentityValidationError(`run ${label} differs from final plan binding`);
+  }
+  const runnerSource = parseRunnerSourceManifest(readBytes(join(runDir, 'runner-source.json'), 'runner-source.json'));
+  const documentaryContract = parseDocumentaryContractManifest(
+    readBytes(join(runDir, 'documentary-contract.json'), 'documentary-contract.json'),
+  );
+  if (documentaryContract.sha256 !== plan.value.documentary_contract_sha256) {
+    throw new AgentIdentityValidationError('documentary contract does not match approved plan');
+  }
+  if (runnerSource.value.authority_kind === 'committed') {
+    const currentSource = captureRunnerSourceManifest({
+      sourceRoot: cp060ExecutingSourceRoot(),
+      allowCandidate: false,
+    });
+    if (currentSource.sha256 !== runnerSource.sha256) {
+      throw new AgentIdentityValidationError('current executing repository differs from committed clean runner source authority');
+    }
+  }
+  for (const project of plan.value.projects) {
+    if (JSON.stringify(captureCp060StableFileIdentity(project.db_path)) !== JSON.stringify(project.source_file_identity)) {
+      throw new AgentIdentityValidationError(`${project.project_name}: live database file identity differs from approved plan`);
+    }
+  }
+  if (
+    JSON.stringify(captureCp060StableFileIdentity(plan.value.federation_snapshot.source_path)) !==
+    JSON.stringify(plan.value.federation_snapshot.source_file_identity)
+  ) {
+    throw new AgentIdentityValidationError('federation database file identity differs from approved plan');
+  }
+  return { runDir, planBytes, plan, targetsBytes, snapshotsBytes, report: reportArtifact.value };
 }
 
 async function apply(command: ApplyCommand): Promise<AgentIdentityCliResult> {
   const authority = loadRunAuthority(command.plan, command.approvedPlanSha256);
+  if (command.stage === 'semantic') {
+    if ((process.env.SAMS_DEBUG ?? '').length > 0) {
+      throw new AgentIdentityValidationError('semantic apply requires SAMS_DEBUG to be empty');
+    }
+    const suppliedSemantic = readBytes(command.semanticPlan!, 'semantic-plan.json');
+    if (
+      sha256ExactBytes(suppliedSemantic) !== command.approvedSemanticPlanSha256 ||
+      !Buffer.from(suppliedSemantic).equals(Buffer.from(readBytes(join(authority.runDir, 'semantic-plan.json'), 'run semantic plan')))
+    ) {
+      throw new AgentIdentityValidationError('semantic apply authority differs from the exact immutable run copy');
+    }
+    const { executeCp060SemanticMigration } = await import('../migration/agent-identity-semantic-executor.js');
+    const results = await executeCp060SemanticMigration({
+      runDir: authority.runDir,
+      approvedStructuredPlanSha256: command.approvedPlanSha256,
+      approvedSemanticPlanSha256: command.approvedSemanticPlanSha256!,
+    });
+    return { command: 'apply', status: 'PASS', details: results };
+  }
   const recorded = await applyProjectIdentity({
     planBytes: authority.planBytes,
     approvedPlanSha256: command.approvedPlanSha256,
     targetsBytes: authority.targetsBytes,
     snapshotsBytes: authority.snapshotsBytes,
-    projectName: command.project,
-    resultDirectory: join(authority.runDir, 'results'),
+    projectName: command.project!,
+    resultDirectory: join(authority.runDir, 'results', 'structured'),
     rollbackResultDirectory: join(authority.runDir, 'rollback-results'),
   });
   return { command: 'apply', status: 'PASS', details: recorded };
@@ -474,107 +690,103 @@ async function rollback(command: RollbackCommand): Promise<AgentIdentityCliResul
 
 async function verify(command: VerifyCommand): Promise<AgentIdentityCliResult> {
   const authority = loadRunAuthority(command.plan, command.approvedPlanSha256);
-  const plan = parseStructuredPlan(authority.planBytes).value;
-  const structured: StructuredVerificationResult[] = [];
-  if (command.stage === 'structured' || command.stage === 'semantic' || command.stage === 'full') {
-    for (const project of plan.projects) {
-      const verifier = command.stage === 'structured' ? verifyStructuredProject : verifyFullStructuredProject;
-      structured.push(await verifier({
-        planBytes: authority.planBytes,
-        approvedPlanSha256: command.approvedPlanSha256,
-        targetsBytes: authority.targetsBytes,
-        snapshotsBytes: authority.snapshotsBytes,
-        projectName: project.project_name,
-        resultDirectory: join(authority.runDir, 'results'),
-        rollbackResultDirectory: join(authority.runDir, 'rollback-results'),
-      }));
-    }
-    if (structured.some(result => !result.passed)) {
-      throw new AgentIdentityValidationError('structured verification failed for one or more projects');
-    }
-  }
-
-  let semantic: ReturnType<typeof verifySemanticDatabase> | undefined;
-  if (command.stage === 'semantic' || command.stage === 'full') {
-    const semanticPlanBytes = readBytes(command.semanticPlan!, 'semantic-plan.json');
-    if (sha256ExactBytes(semanticPlanBytes) !== command.approvedSemanticPlanSha256) {
-      throw new AgentIdentityValidationError('semantic-plan bytes do not match the approved digest');
-    }
-    const runSemanticBytes = readBytes(join(authority.runDir, 'semantic-plan.json'), 'run semantic-plan.json');
-    if (!Buffer.from(runSemanticBytes).equals(Buffer.from(semanticPlanBytes))) {
-      throw new AgentIdentityValidationError('semantic-plan bytes differ from the immutable run copy');
-    }
-    if (command.stage === 'full') {
-      const semanticPassBytes = readBytes(
-        join(authority.runDir, 'verify', 'verify-semantic.json'),
-        'prior verify-semantic PASS artifact',
-      );
-      const decoded = priorSemanticPassArtifactSchema.parse(
-        JSON.parse(new TextDecoder().decode(semanticPassBytes)),
-      );
-      if (!Buffer.from(serializeDeterministicJson(decoded)).equals(Buffer.from(semanticPassBytes))) {
-        throw new AgentIdentityValidationError('prior verify-semantic artifact is not canonical');
-      }
-      if (
-        decoded.plan_sha256 !== command.approvedPlanSha256 ||
-        decoded.semantic_plan_sha256 !== command.approvedSemanticPlanSha256 ||
-        decoded.semantic.semanticPlanSha256 !== command.approvedSemanticPlanSha256
-      ) {
-        throw new AgentIdentityValidationError('prior verify-semantic PASS does not bind both approved plan digests');
-      }
-    }
-    semantic = verifySemanticDatabase({
-      semanticPlanBytes,
-      approvedSemanticPlanSha256: command.approvedSemanticPlanSha256!,
-      semanticResultsBytes: readBytes(join(authority.runDir, 'semantic-results.json'), 'semantic-results.json'),
-      targetsBytes: authority.targetsBytes,
-    });
-    if (!semantic.passed) {
-      throw new AgentIdentityValidationError(`semantic verification failed: ${semantic.violations.join('; ')}`);
-    }
-  }
-
-  let documentEvidence: { sha256: string; evidence: unknown } | null = null;
+  const plan = authority.plan.value;
   if (command.stage === 'full') {
-    const evidenceBytes = readBytes(join(authority.runDir, 'document-evidence.json'), 'document-evidence.json');
-    const evidence = FullStageDocumentEvidenceSchema.parse(JSON.parse(new TextDecoder().decode(evidenceBytes)));
-    const canonicalEvidenceBytes = serializeDeterministicJson(evidence);
-    if (!Buffer.from(canonicalEvidenceBytes).equals(Buffer.from(evidenceBytes))) {
-      throw new AgentIdentityValidationError('document-evidence.json is not in deterministic byte form');
-    }
-    if (evidence.semantic_plan_sha256 !== command.approvedSemanticPlanSha256) {
-      throw new AgentIdentityValidationError('document evidence binds a different semantic-plan digest');
+    const semanticPlanBytes = readBytes(command.semanticPlan!, 'semantic-plan.json');
+    if (
+      sha256ExactBytes(semanticPlanBytes) !== command.approvedSemanticPlanSha256 ||
+      !Buffer.from(semanticPlanBytes).equals(Buffer.from(readBytes(join(authority.runDir, 'semantic-plan.json'), 'run semantic plan')))
+    ) {
+      throw new AgentIdentityValidationError('Full semantic-plan authority mismatch');
     }
     const stateModelRoot = parseTargetsManifest(authority.targetsBytes).value.projects.find(
       project => project.project_name === 'state-model',
     )!.project_root;
-    const documentViolations = verifyFullStageDocumentEvidence(evidence, {
-      runDir: authority.runDir,
+    const verification = await verifyCp060Full({
+      planBytes: authority.planBytes,
+      approvedPlanSha256: command.approvedPlanSha256,
+      targetsBytes: authority.targetsBytes,
+      snapshotsBytes: authority.snapshotsBytes,
+      semanticPlanBytes,
+      approvedSemanticPlanSha256: command.approvedSemanticPlanSha256!,
+      semanticExecutionInputBytes: readBytes(join(authority.runDir, 'semantic-execution-input.json'), 'semantic execution input'),
+      runnerSourceBytes: readBytes(join(authority.runDir, 'runner-source.json'), 'runner source'),
+      documentaryContractBytes: readBytes(join(authority.runDir, 'documentary-contract.json'), 'documentary contract'),
+      semanticResultsBytes: readBytes(join(authority.runDir, 'semantic-results.json'), 'semantic results'),
+      frozenMarkdownBaselineBytes: readBytes(join(authority.runDir, 'frozen-markdown-baseline.json'), 'frozen baseline'),
+      resultDirectory: join(authority.runDir, 'results', 'structured'),
+      rollbackResultDirectory: join(authority.runDir, 'rollback-results'),
       stateModelRoot,
-      semanticPlanMarkdownBytes: renderSemanticPlanMarkdown(parseSemanticPlan(readBytes(
-        command.semanticPlan!,
-        'semantic-plan.json',
-      )).value),
+      attemptDirectory: join(authority.runDir, 'results', 'semantic'),
     });
-    if (documentViolations.length > 0) {
-      throw new AgentIdentityValidationError(`full-stage document evidence failed: ${documentViolations.join('; ')}`);
-    }
-    documentEvidence = {
-      sha256: sha256ExactBytes(evidenceBytes),
-      evidence,
-    };
+    writeExactArtifactAtomically(
+      join(authority.runDir, 'verify', 'verify-full.json'),
+      serializeDeterministicJson(verification),
+    );
+    return { command: 'verify', status: 'PASS', details: verification };
   }
+
+  const structured: StructuredVerificationResult[] = [];
+  for (const project of plan.projects) {
+    const verifier = command.stage === 'structured' ? verifyStructuredProject : verifyFullStructuredProject;
+    structured.push(await verifier({
+      planBytes: authority.planBytes,
+      approvedPlanSha256: command.approvedPlanSha256,
+      targetsBytes: authority.targetsBytes,
+      snapshotsBytes: authority.snapshotsBytes,
+      projectName: project.project_name,
+      resultDirectory: join(authority.runDir, 'results', 'structured'),
+      rollbackResultDirectory: join(authority.runDir, 'rollback-results'),
+    }));
+  }
+  if (structured.some(result => !result.passed)) {
+    throw new AgentIdentityValidationError('structured verification failed for one or more projects');
+  }
+
+  let semantic: ReturnType<typeof verifySemanticDatabase> | null = null;
+  let semanticPlanSha256: string | null = null;
+  let semanticResultsSha256: string | null = null;
+  if (command.stage === 'semantic') {
+    const semanticPlanBytes = readBytes(command.semanticPlan!, 'semantic-plan.json');
+    const runSemanticBytes = readBytes(join(authority.runDir, 'semantic-plan.json'), 'run semantic-plan.json');
+    if (
+      sha256ExactBytes(semanticPlanBytes) !== command.approvedSemanticPlanSha256 ||
+      !Buffer.from(runSemanticBytes).equals(Buffer.from(semanticPlanBytes))
+    ) {
+      throw new AgentIdentityValidationError('semantic-plan authority differs from immutable run copy');
+    }
+    const semanticResultsBytes = readBytes(join(authority.runDir, 'semantic-results.json'), 'semantic-results.json');
+    semantic = verifySemanticDatabase({
+      structuredPlanBytes: authority.planBytes,
+      semanticPlanBytes,
+      approvedSemanticPlanSha256: command.approvedSemanticPlanSha256!,
+      semanticResultsBytes,
+      targetsBytes: authority.targetsBytes,
+      snapshotsBytes: authority.snapshotsBytes,
+      semanticExecutionInputBytes: readBytes(join(authority.runDir, 'semantic-execution-input.json'), 'semantic execution input'),
+      runnerSourceBytes: readBytes(join(authority.runDir, 'runner-source.json'), 'runner source'),
+      documentaryContractBytes: readBytes(join(authority.runDir, 'documentary-contract.json'), 'documentary contract'),
+      frozenMarkdownBaselineBytes: readBytes(join(authority.runDir, 'frozen-markdown-baseline.json'), 'frozen baseline'),
+      attemptDirectory: join(authority.runDir, 'results', 'semantic'),
+    });
+    if (!semantic.passed) {
+      throw new AgentIdentityValidationError(`semantic verification failed: ${semantic.violations.join('; ')}`);
+    }
+    semanticPlanSha256 = sha256ExactBytes(semanticPlanBytes);
+    semanticResultsSha256 = sha256ExactBytes(semanticResultsBytes);
+  }
+
   const verification = {
-    format_version: 1,
+    format_version: AGENT_IDENTITY_VERIFY_FORMAT_VERSION,
     migration_id: AGENT_IDENTITY_MIGRATION_ID,
     stage: command.stage,
-    plan_sha256: command.approvedPlanSha256,
-    semantic_plan_sha256: command.stage === 'structured' ? null : command.approvedSemanticPlanSha256,
-    passed: true,
+    generated_at: new Date().toISOString(),
+    structured_plan_sha256: command.approvedPlanSha256,
+    semantic_plan_sha256: semanticPlanSha256,
+    semantic_results_sha256: semanticResultsSha256,
     structured,
-    semantic: semantic ?? null,
-    document_evidence_requirements: command.stage === 'full' ? FULL_STAGE_DOCUMENT_EVIDENCE_KEYS : [],
-    document_evidence: documentEvidence,
+    semantic,
+    status: 'PASS' as const,
   };
   writeExactArtifactAtomically(
     join(authority.runDir, 'verify', `verify-${command.stage}.json`),
@@ -583,8 +795,11 @@ async function verify(command: VerifyCommand): Promise<AgentIdentityCliResult> {
   return { command: 'verify', status: 'PASS', details: verification };
 }
 
-export async function runAgentIdentityCli(command: AgentIdentityCliCommand): Promise<AgentIdentityCliResult> {
-  if (command.command === 'prepare') return prepare(command);
+export async function runAgentIdentityCli(
+  command: AgentIdentityCliCommand,
+  internal: AgentIdentityCliInternalOptions = {},
+): Promise<AgentIdentityCliResult> {
+  if (command.command === 'prepare') return prepare(command, internal);
   if (command.command === 'apply') return apply(command);
   if (command.command === 'rollback') return rollback(command);
   return verify(command);

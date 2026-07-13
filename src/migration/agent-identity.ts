@@ -27,8 +27,9 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
+import { COMPACT_SUMMARY_PASSTHROUGH_TOKENS } from '../constants.js';
 import { computeContentHash } from '../injection/anti-feedback.js';
 import {
   closeExactSnapshotConnection,
@@ -42,7 +43,7 @@ import type { ExactSnapshotConnection } from './exact-snapshot.js';
 export const AGENT_IDENTITY_MIGRATION_ID = 'cp-060-principal-partner-to-partner-opus';
 export const AGENT_IDENTITY_TARGETS_FORMAT_VERSION = 2;
 export const AGENT_IDENTITY_SNAPSHOTS_FORMAT_VERSION = 1;
-export const AGENT_IDENTITY_PLAN_FORMAT_VERSION = 1;
+export const AGENT_IDENTITY_PLAN_FORMAT_VERSION = 2;
 export const AGENT_IDENTITY_RESULT_FORMAT_VERSION = 1;
 export const AGENT_IDENTITY_SOURCE = 'principal-partner';
 export const AGENT_IDENTITY_TARGET = 'partner-opus';
@@ -100,6 +101,10 @@ const HIGH_QUALITY_RATINGS = new Set(['exceptional', 'excellent', 'high']);
 const absolutePathSchema = z.string().min(1).refine(isAbsolute, 'path must be absolute');
 const hashSchema = z.string().regex(SHA256_PATTERN, 'must be a lowercase SHA-256 digest');
 const countRecordSchema = z.record(z.string().min(1), z.number().int().nonnegative());
+const stableFileIdentitySchema = z.object({
+  dev: z.string().regex(/^\d+$/u),
+  ino: z.string().regex(/^[1-9]\d*$/u),
+}).strict();
 
 const targetProjectSchema = z.object({
   project_name: z.string().min(1),
@@ -132,6 +137,7 @@ const projectSnapshotSchema = z.object({
   project_name: z.string().min(1),
   project_uuid: z.string().uuid(),
   source_path: absolutePathSchema,
+  source_file_identity: stableFileIdentitySchema,
   snapshot_path: absolutePathSchema,
   snapshot_sha256: hashSchema,
   schema_version: z.number().int().positive(),
@@ -141,6 +147,7 @@ const projectSnapshotSchema = z.object({
 
 const federationSnapshotSchema = z.object({
   source_path: absolutePathSchema,
+  source_file_identity: stableFileIdentitySchema,
   snapshot_path: absolutePathSchema,
   snapshot_sha256: hashSchema,
   schema_version: z.number().int().nonnegative(),
@@ -188,6 +195,7 @@ const structuredProjectPlanSchema = z.object({
   project_name: z.string().min(1),
   project_root: absolutePathSchema,
   db_path: absolutePathSchema,
+  source_file_identity: stableFileIdentitySchema,
   project_uuid: z.string().uuid(),
   expected_schema_version: z.number().int().positive(),
   expected_source_count: z.number().int().positive(),
@@ -209,6 +217,13 @@ export const StructuredPlanSchema = z.object({
   target_agent_id: z.literal(AGENT_IDENTITY_TARGET),
   targets_sha256: hashSchema,
   snapshots_sha256: hashSchema,
+  semantic_plan_sha256: hashSchema,
+  semantic_execution_input_sha256: hashSchema,
+  runner_source_sha256: hashSchema,
+  frozen_markdown_baseline_sha256: hashSchema,
+  documentary_contract_sha256: hashSchema,
+  rehearsal_authority_sha256: hashSchema,
+  rehearsal_report_sha256: hashSchema,
   representative_rehearsal_project: z.literal(AGENT_IDENTITY_REPRESENTATIVE),
   federation_snapshot: federationSnapshotSchema,
   projects: z.array(structuredProjectPlanSchema).length(4),
@@ -306,6 +321,7 @@ export type AgentTaskAffinityProjection = z.infer<typeof AgentTaskAffinityProjec
 export type RawProvenanceProjection = z.infer<typeof RawProvenanceProjectionSchema>;
 export type StructuredProjectPlan = z.infer<typeof structuredProjectPlanSchema>;
 export type StructuredPlan = z.infer<typeof StructuredPlanSchema>;
+export type StableFileIdentity = z.infer<typeof stableFileIdentitySchema>;
 export type ProjectIdentityState = z.infer<typeof projectStateSchema>;
 export type RollbackIdentityState = z.infer<typeof rollbackStateSchema>;
 export type StructuredAttemptResult = z.infer<typeof StructuredAttemptResultSchema>;
@@ -410,6 +426,31 @@ function compareText(a: string, b: string): number {
 function comparablePath(path: string): string {
   const normalized = resolve(path).replaceAll('/', sep);
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+/** Stable, plan-bound identity of an existing regular database file. */
+export function captureCp060StableFileIdentity(path: string): StableFileIdentity {
+  const expected = resolve(path);
+  const actual = validateExistingRegularFileRealpath(expected);
+  if (comparablePath(actual) !== comparablePath(expected)) {
+    throw new AgentIdentityValidationError(`CP-060 file identity path is not exact realpath: ${path}`);
+  }
+  const stat = lstatSync(actual, { bigint: true });
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.ino <= 0n || stat.dev < 0n) {
+    throw new AgentIdentityValidationError(`CP-060 stable file identity is unavailable: ${path}`);
+  }
+  return stableFileIdentitySchema.parse({ dev: stat.dev.toString(), ino: stat.ino.toString() });
+}
+
+function isPathWithin(root: string, candidate: string): boolean {
+  const rel = relative(resolve(root), resolve(candidate));
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+function assertApprovedDigest(actual: string, approved: string, label: string): void {
+  if (!/^[0-9a-f]{64}$/u.test(approved) || actual !== approved) {
+    throw new AgentIdentityValidationError(`${label} digest mismatch`);
+  }
 }
 
 function sortCountRecord(record: Record<string, number>): Record<string, number> {
@@ -608,6 +649,7 @@ export function normalizeStructuredPlan(input: StructuredPlan): StructuredPlan {
     project_name: project.project_name,
     project_root: project.project_root,
     db_path: project.db_path,
+    source_file_identity: { ...project.source_file_identity },
     project_uuid: project.project_uuid,
     expected_schema_version: project.expected_schema_version,
     expected_source_count: project.expected_source_count,
@@ -633,9 +675,17 @@ export function normalizeStructuredPlan(input: StructuredPlan): StructuredPlan {
     target_agent_id: AGENT_IDENTITY_TARGET,
     targets_sha256: parsed.targets_sha256,
     snapshots_sha256: parsed.snapshots_sha256,
+    semantic_plan_sha256: parsed.semantic_plan_sha256,
+    semantic_execution_input_sha256: parsed.semantic_execution_input_sha256,
+    runner_source_sha256: parsed.runner_source_sha256,
+    frozen_markdown_baseline_sha256: parsed.frozen_markdown_baseline_sha256,
+    documentary_contract_sha256: parsed.documentary_contract_sha256,
+    rehearsal_authority_sha256: parsed.rehearsal_authority_sha256,
+    rehearsal_report_sha256: parsed.rehearsal_report_sha256,
     representative_rehearsal_project: AGENT_IDENTITY_REPRESENTATIVE,
     federation_snapshot: {
       source_path: parsed.federation_snapshot.source_path,
+      source_file_identity: { ...parsed.federation_snapshot.source_file_identity },
       snapshot_path: parsed.federation_snapshot.snapshot_path,
       snapshot_sha256: parsed.federation_snapshot.snapshot_sha256,
       schema_version: parsed.federation_snapshot.schema_version,
@@ -1036,6 +1086,13 @@ function assertSnapshotGuards(connection: ExactSnapshotConnection, target: Targe
 export async function buildStructuredPlan(input: {
   targetsBytes: Uint8Array;
   snapshotsBytes: Uint8Array;
+  semanticPlanSha256: string;
+  semanticExecutionInputSha256: string;
+  runnerSourceSha256: string;
+  frozenMarkdownBaselineSha256: string;
+  documentaryContractSha256: string;
+  rehearsalAuthoritySha256: string;
+  rehearsalReportSha256: string;
 }): Promise<StructuredPlanArtifact> {
   const targetsArtifact = parseTargetsManifest(input.targetsBytes);
   const snapshotsArtifact = parseSnapshotsManifest(input.snapshotsBytes);
@@ -1091,6 +1148,7 @@ export async function buildStructuredPlan(input: {
         project_name: target.project_name,
         project_root: target.project_root,
         db_path: target.db_path,
+        source_file_identity: { ...snapshot.source_file_identity },
         project_uuid: target.project_uuid,
         expected_schema_version: target.expected_schema_version,
         expected_source_count: target.expected_source_count,
@@ -1139,6 +1197,13 @@ export async function buildStructuredPlan(input: {
     target_agent_id: AGENT_IDENTITY_TARGET,
     targets_sha256: targetsArtifact.sha256,
     snapshots_sha256: snapshotsArtifact.sha256,
+    semantic_plan_sha256: input.semanticPlanSha256,
+    semantic_execution_input_sha256: input.semanticExecutionInputSha256,
+    runner_source_sha256: input.runnerSourceSha256,
+    frozen_markdown_baseline_sha256: input.frozenMarkdownBaselineSha256,
+    documentary_contract_sha256: input.documentaryContractSha256,
+    rehearsal_authority_sha256: input.rehearsalAuthoritySha256,
+    rehearsal_report_sha256: input.rehearsalReportSha256,
     representative_rehearsal_project: AGENT_IDENTITY_REPRESENTATIVE,
     federation_snapshot: { ...snapshots.federation },
     projects,
@@ -1682,9 +1747,13 @@ export async function verifyStructuredProject(
 // Phase 2C/3 semantic authority and read-only verification contracts
 // ---------------------------------------------------------------------------
 
-export const AGENT_IDENTITY_SEMANTIC_PLAN_FORMAT_VERSION = 1;
-export const AGENT_IDENTITY_SEMANTIC_RESULTS_FORMAT_VERSION = 1;
-export const AGENT_IDENTITY_REHEARSAL_REPORT_FORMAT_VERSION = 1;
+export const AGENT_IDENTITY_SEMANTIC_PLAN_FORMAT_VERSION = 2;
+export const AGENT_IDENTITY_SEMANTIC_EXECUTION_INPUT_FORMAT_VERSION = 2;
+export const AGENT_IDENTITY_SEMANTIC_RESULTS_FORMAT_VERSION = 2;
+export const AGENT_IDENTITY_RUNNER_SOURCE_FORMAT_VERSION = 2;
+export const AGENT_IDENTITY_FROZEN_MARKDOWN_FORMAT_VERSION = 2;
+export const AGENT_IDENTITY_VERIFY_FORMAT_VERSION = 2;
+export const AGENT_IDENTITY_REHEARSAL_REPORT_FORMAT_VERSION = 2;
 
 export const SEMANTIC_DISPOSITION_ORDER = [
   'UPDATE',
@@ -1692,86 +1761,6 @@ export const SEMANTIC_DISPOSITION_ORDER = [
   'BOOTSTRAP',
   'NO_ACTION',
 ] as const;
-
-export const FULL_STAGE_DOCUMENT_EVIDENCE_KEYS = [
-  'semantic_markdown',
-  'agent_state_current_guidance',
-  'project_state_current_summary',
-  'sams_project_status',
-  'installation_documentation',
-  'initial_migration_documentation',
-  'canonical_specification',
-  'specification_changelog',
-] as const;
-
-export const FullStageDocumentEvidenceSchema = z.object({
-  format_version: z.literal(1),
-  migration_id: z.literal(AGENT_IDENTITY_MIGRATION_ID),
-  semantic_plan_sha256: hashSchema,
-  evidence: z.array(z.object({
-    key: z.enum(FULL_STAGE_DOCUMENT_EVIDENCE_KEYS),
-    path: absolutePathSchema,
-    sha256: hashSchema,
-    status: z.literal('PASS'),
-  }).strict()).length(FULL_STAGE_DOCUMENT_EVIDENCE_KEYS.length),
-}).strict();
-
-export type FullStageDocumentEvidence = z.infer<typeof FullStageDocumentEvidenceSchema>;
-
-export interface FullStageDocumentAuthority {
-  runDir: string;
-  stateModelRoot: string;
-  semanticPlanMarkdownBytes: Uint8Array;
-}
-
-// TODO(CP-061/F-01): Replace this provisional markdown-oriented evidence map
-// with the SAMS current-summary + frozen-markdown documentary contract after
-// the shared-surface handoff. Do not treat this self-attested hook as the final
-// production documentary verifier.
-function expectedFullStageDocumentPaths(authority: FullStageDocumentAuthority): Record<typeof FULL_STAGE_DOCUMENT_EVIDENCE_KEYS[number], string> {
-  return {
-    semantic_markdown: resolve(authority.runDir, 'semantic-plan.md'),
-    agent_state_current_guidance: resolve(authority.stateModelRoot, 'agent-state.md'),
-    project_state_current_summary: resolve(authority.stateModelRoot, 'project-state.md'),
-    sams_project_status: resolve(authority.stateModelRoot, 'project-state.md'),
-    installation_documentation: resolve(authority.stateModelRoot, 'sams-opencode-config', 'installation.md'),
-    initial_migration_documentation: resolve(authority.stateModelRoot, 'sams-opencode-config', 'initial-migration.md'),
-    canonical_specification: resolve(authority.stateModelRoot, 'Artifacts_Agents', 'SPEC-SAMS.md'),
-    specification_changelog: resolve(authority.stateModelRoot, 'Artifacts_Agents', 'SPEC-SAMS-changelog.md'),
-  };
-}
-
-export function verifyFullStageDocumentEvidence(
-  input: FullStageDocumentEvidence,
-  authority: FullStageDocumentAuthority,
-): string[] {
-  const evidence = FullStageDocumentEvidenceSchema.parse(input);
-  const violations: string[] = [];
-  const keys = evidence.evidence.map(item => item.key);
-  const expectedPaths = expectedFullStageDocumentPaths(authority);
-  if (new Set(keys).size !== keys.length) violations.push('document evidence contains duplicate keys');
-  for (const required of FULL_STAGE_DOCUMENT_EVIDENCE_KEYS) {
-    if (!keys.includes(required)) violations.push(`document evidence missing ${required}`);
-  }
-  for (const item of evidence.evidence) {
-    try {
-      const real = validateExistingRegularFileRealpath(item.path);
-      if (comparablePath(real) !== comparablePath(expectedPaths[item.key])) {
-        violations.push(`${item.key} does not use its canonical approved path`);
-      }
-      if (sha256ExactFile(real) !== item.sha256) violations.push(`${item.key} digest mismatch`);
-      if (
-        item.key === 'semantic_markdown' &&
-        !Buffer.from(readFileSync(real)).equals(Buffer.from(authority.semanticPlanMarkdownBytes))
-      ) {
-        violations.push('semantic_markdown differs from deterministic semantic-plan rendering');
-      }
-    } catch (error) {
-      violations.push(`${item.key}: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-  return violations;
-}
 
 const semanticCandidateClassSchema = z.enum([
   'session_performance',
@@ -1791,6 +1780,7 @@ const semanticBarrierSchema = z.object({
   write_audit_log_max_id: z.number().int().nonnegative(),
   state_lineage_max_id: z.number().int().nonnegative(),
   project_entry_sequence: z.number().int().nonnegative(),
+  project_backup_change_counter: z.number().int().nonnegative(),
 }).strict();
 
 const semanticEntryExpectationSchema = z.object({
@@ -1822,7 +1812,7 @@ const semanticEntryTemplateSchema = z.object({
   version: z.number().int().positive(),
   type: z.string().min(1),
   section: z.string().nullable(),
-  title: z.string().nullable(),
+  title: z.string().min(1),
   content: z.string(),
   content_hash: hashSchema,
   normalized_content_hash: hashSchema,
@@ -1836,6 +1826,7 @@ const semanticEntryTemplateSchema = z.object({
   metadata_json: z.string().nullable(),
   actor_type: z.literal('agent'),
   actor_id: z.string().min(1),
+  executor_session_id: z.null(),
   director_session_id: z.string().min(1),
   supersedes_entry_id: z.string().nullable(),
 }).strict();
@@ -1941,13 +1932,7 @@ export const SemanticPlanSchema = z.object({
     on_behalf_of_session_id: z.string().min(1),
     on_behalf_of_actor_type: z.literal('principal-partner'),
     on_behalf_of_actor_id: z.string().min(1),
-  }).strict(),
-  executor_authority: z.object({
-    executor_agent_id: z.literal('state-manager'),
-    expected_audit_actor_type: z.literal('agent'),
-    expected_audit_actor_id: z.string().min(1),
-    expected_audit_session_id: z.string().min(1),
-    expected_reason_prefix: z.string().min(1),
+    acf_role: z.string().min(1),
   }).strict(),
   semantic_barriers: z.array(semanticBarrierSchema).length(4),
   actions: z.array(SemanticActionSchema).length(32),
@@ -1970,27 +1955,49 @@ export type SemanticEntryTemplate = z.infer<typeof semanticEntryTemplateSchema>;
 export type SemanticAction = z.infer<typeof SemanticActionSchema>;
 export type SemanticPlan = z.infer<typeof SemanticPlanSchema>;
 
+const semanticTerminalOutcomeSchema = z.enum([
+  'COMPLETED',
+  'RECOVERED_COMMIT',
+  'SUPERSEDED_METADATA_INCOMPLETE',
+  'STOPPED_MISMATCH',
+]);
+
+const semanticCoreCallResultSchema = z.object({
+  ordinal: z.number().int().nonnegative(),
+  symbol: z.enum(['updateEntry', 'supersedeEntry', 'writeEntry']),
+  started_at: z.string().datetime({ offset: true }),
+  completed_at: z.string().datetime({ offset: true }),
+  monotonic_duration_ms: z.number().nonnegative(),
+  output: z.record(z.string(), z.unknown()),
+  error: z.string().nullable(),
+}).strict();
+
 const semanticObservedResultBase = {
   action_id: z.string().min(1),
   project_name: z.enum(APPROVED_AGENT_IDENTITY_PROJECTS),
+  project_uuid: z.string().uuid(),
+  target_db_path: absolutePathSchema,
   before: semanticEntryExpectationSchema.nullable(),
   history_ids: z.array(z.number().int().positive()),
   audit_ids: z.array(z.number().int().positive()),
+  core_calls: z.array(semanticCoreCallResultSchema),
+  started_at: z.string().datetime({ offset: true }),
+  completed_at: z.string().datetime({ offset: true }),
+  monotonic_duration_ms: z.number().nonnegative(),
+  terminal_outcome: semanticTerminalOutcomeSchema,
 } as const;
 
 const semanticUpdateResultSchema = z.object({
   ...semanticObservedResultBase,
   disposition: z.literal('UPDATE'),
-  status: z.literal('COMPLETE'),
-  tool_action: z.literal('sams_update'),
+  terminal_outcome: z.enum(['COMPLETED', 'RECOVERED_COMMIT', 'STOPPED_MISMATCH']),
   after: semanticEntryExpectationSchema,
 }).strict();
 
 const semanticSupersedeResultSchema = z.object({
   ...semanticObservedResultBase,
   disposition: z.literal('SUPERSEDE'),
-  status: z.enum(['COMPLETE', 'SUPERSEDED_METADATA_INCOMPLETE', 'RECOVERED']),
-  tool_action: z.literal('sams_supersede+sams_update'),
+  terminal_outcome: semanticTerminalOutcomeSchema,
   successor_entry_id: z.string().min(1),
   predecessor_after: semanticEntryExpectationSchema,
   successor_after: semanticEntryExpectationSchema,
@@ -2006,8 +2013,7 @@ const semanticSupersedeResultSchema = z.object({
 const semanticBootstrapResultSchema = z.object({
   ...semanticObservedResultBase,
   disposition: z.literal('BOOTSTRAP'),
-  status: z.literal('COMPLETE'),
-  tool_action: z.literal('sams_write'),
+  terminal_outcome: z.enum(['COMPLETED', 'RECOVERED_COMMIT', 'STOPPED_MISMATCH']),
   created_entry_id: z.string().min(1),
   after: semanticEntryExpectationSchema,
 }).strict();
@@ -2015,8 +2021,7 @@ const semanticBootstrapResultSchema = z.object({
 const semanticNoActionResultSchema = z.object({
   ...semanticObservedResultBase,
   disposition: z.literal('NO_ACTION'),
-  status: z.literal('CONFIRMED'),
-  tool_action: z.literal('none'),
+  terminal_outcome: z.enum(['COMPLETED', 'STOPPED_MISMATCH']),
   after: semanticEntryExpectationSchema.nullable(),
 }).strict();
 
@@ -2027,23 +2032,340 @@ export const SemanticActionResultSchema = z.discriminatedUnion('disposition', [
   semanticNoActionResultSchema,
 ]);
 
+const semanticStableEffectsSchema = z.object({
+  state_entries_delta: z.number().int(),
+  state_history_delta: z.number().int().nonnegative(),
+  write_audit_log_delta: z.number().int().nonnegative(),
+  state_lineage_delta: z.number().int().nonnegative(),
+  entry_sequence_delta: z.number().int().nonnegative(),
+  backup_change_counter_delta: z.number().int().nonnegative(),
+  fts_logical_change: z.boolean(),
+  new_vec_rows: z.literal(0),
+}).strict();
+
+const semanticAttemptBase = {
+  attempt_id: z.string().uuid(),
+  attempt_order: z.number().int().nonnegative(),
+  run_id: z.string().uuid(),
+  execution_id: z.string().uuid(),
+  process: z.object({
+    pid: z.number().int().positive(),
+    process_started_at: z.string().datetime({ offset: true }),
+  }).strict(),
+  semantic_plan_sha256: hashSchema,
+  structured_plan_sha256: hashSchema,
+  targets_sha256: hashSchema,
+  snapshots_sha256: hashSchema,
+  semantic_execution_input_sha256: hashSchema,
+  runner_source_sha256: hashSchema,
+  frozen_markdown_baseline_sha256: hashSchema,
+  documentary_contract_sha256: hashSchema,
+  project_name: z.enum(APPROVED_AGENT_IDENTITY_PROJECTS),
+  project_uuid: z.string().uuid(),
+  target_db_path: absolutePathSchema,
+  target_file_identity: stableFileIdentitySchema,
+  action_id: z.string().min(1),
+  disposition: z.enum(SEMANTIC_DISPOSITION_ORDER),
+  packet_action_sha256: hashSchema,
+  expected_effects: semanticStableEffectsSchema,
+  core_calls: z.array(semanticCoreCallResultSchema),
+  post_call_classification: z.enum(['PENDING', 'COMPLETE', 'METADATA_INCOMPLETE', 'NOT_RECOVERABLE']),
+  started_at: z.string().datetime({ offset: true }),
+  completed_at: z.string().datetime({ offset: true }),
+  monotonic_duration_ms: z.number().nonnegative(),
+  action_ids: z.array(z.string().min(1)).length(1),
+} as const;
+
+const semanticAttemptSuccessSchema = z.object({
+  ...semanticAttemptBase,
+  artifact_status: z.literal('SUCCESS'),
+  terminal_outcome: z.enum(['COMPLETED', 'RECOVERED_COMMIT']),
+  body_error: z.null(),
+  lifecycle_error: z.null(),
+  action_result_sha256: hashSchema,
+  action_result: SemanticActionResultSchema,
+}).strict();
+
+const semanticAttemptFailureObjectSchema = z.object({
+  ...semanticAttemptBase,
+  artifact_status: z.literal('FAILURE'),
+  terminal_outcome: z.enum(['SUPERSEDED_METADATA_INCOMPLETE', 'STOPPED_MISMATCH']),
+  body_error: z.string().min(1).nullable(),
+  lifecycle_error: z.string().min(1).nullable(),
+  action_result_sha256: hashSchema.nullable(),
+  action_result: SemanticActionResultSchema.nullable(),
+}).strict();
+
+export const SemanticAttemptSchema = z.discriminatedUnion('artifact_status', [
+  semanticAttemptSuccessSchema,
+  semanticAttemptFailureObjectSchema,
+]).superRefine((value, context) => {
+  if (value.artifact_status === 'FAILURE' && value.body_error === null && value.lifecycle_error === null) {
+    context.addIssue({ code: 'custom', message: 'failed attempt requires body_error or lifecycle_error' });
+  }
+  if (value.artifact_status === 'FAILURE' && ((value.action_result === null) !== (value.action_result_sha256 === null))) {
+    context.addIssue({ code: 'custom', message: 'failed attempt result/digest nullability mismatch' });
+  }
+});
+
+const semanticAttemptArtifactHeader = {
+  format_version: z.literal(AGENT_IDENTITY_SEMANTIC_RESULTS_FORMAT_VERSION),
+  migration_id: z.literal(AGENT_IDENTITY_MIGRATION_ID),
+  executor_kind: z.literal('cp060-deterministic-migration-runner'),
+} as const;
+
+export const SemanticAttemptEvidenceArtifactSchema = z.discriminatedUnion('artifact_status', [
+  z.object({ ...semanticAttemptArtifactHeader, ...semanticAttemptSuccessSchema.shape }).strict(),
+  z.object({ ...semanticAttemptArtifactHeader, ...semanticAttemptFailureObjectSchema.shape }).strict(),
+]).superRefine((value, context) => {
+  if (value.artifact_status === 'FAILURE' && value.body_error === null && value.lifecycle_error === null) {
+    context.addIssue({ code: 'custom', message: 'failed attempt requires body_error or lifecycle_error' });
+  }
+  if (value.artifact_status === 'FAILURE' && ((value.action_result === null) !== (value.action_result_sha256 === null))) {
+    context.addIssue({ code: 'custom', message: 'failed attempt result/digest nullability mismatch' });
+  }
+});
+
+const semanticAttemptManifestEntrySchema = z.object({
+  order: z.number().int().nonnegative(),
+  basename: z.string().regex(/^\d{4}-[A-Za-z0-9._:-]+-[0-9a-f-]{36}\.json$/u),
+  sha256: hashSchema,
+  attempt_id: z.string().uuid(),
+  run_id: z.string().uuid(),
+  execution_id: z.string().uuid(),
+  action_id: z.string().min(1),
+  disposition: z.enum(SEMANTIC_DISPOSITION_ORDER),
+  outcome: z.enum(['COMPLETED', 'RECOVERED_COMMIT', 'SUPERSEDED_METADATA_INCOMPLETE', 'STOPPED_MISMATCH']),
+}).strict();
+
 export const SemanticResultsSchema = z.object({
   format_version: z.literal(AGENT_IDENTITY_SEMANTIC_RESULTS_FORMAT_VERSION),
   migration_id: z.literal(AGENT_IDENTITY_MIGRATION_ID),
+  executor_kind: z.literal('cp060-deterministic-migration-runner'),
+  run_id: z.string().uuid(),
+  execution_id: z.string().uuid(),
   semantic_plan_sha256: hashSchema,
+  structured_plan_sha256: hashSchema,
+  targets_sha256: hashSchema,
+  snapshots_sha256: hashSchema,
+  semantic_execution_input_sha256: hashSchema,
+  runner_source_sha256: hashSchema,
   generated_at: z.string().datetime({ offset: true }),
-  executor_session_id: z.string().min(1),
+  process: z.object({
+    pid: z.number().int().positive(),
+    process_started_at: z.string().datetime({ offset: true }),
+  }).strict(),
+  runner_source: z.object({
+    git_revision: z.string().regex(/^[0-9a-f]{40}$/u),
+    git_tree_id: z.string().regex(/^[0-9a-f]{40}$/u),
+    tracked_files_index_sha256: hashSchema,
+    files: z.array(z.object({ path: z.string().min(1), sha256: hashSchema }).strict()).min(1),
+  }).strict(),
   director_attribution: z.object({
     on_behalf_of_session_id: z.string().min(1),
     on_behalf_of_actor_type: z.literal('principal-partner'),
     on_behalf_of_actor_id: z.string().min(1),
+    acf_role: z.string().min(1),
   }).strict(),
+  attempts: z.array(SemanticAttemptSchema).min(32),
+  attempt_manifest: z.array(semanticAttemptManifestEntrySchema).min(32),
   barrier_after: z.array(semanticBarrierSchema).length(4),
-  results: z.array(SemanticActionResultSchema).min(27),
-}).strict();
+  results: z.array(SemanticActionResultSchema).length(32),
+}).strict().superRefine((value, context) => {
+  if (value.attempts.length !== value.attempt_manifest.length) {
+    context.addIssue({ code: 'custom', message: 'semantic attempts and manifest cardinality differ' });
+  }
+});
 
 export type SemanticActionResult = z.infer<typeof SemanticActionResultSchema>;
 export type SemanticResults = z.infer<typeof SemanticResultsSchema>;
+
+export const CP060_RUNNER_SOURCE_FILES = [
+  'src/migration/agent-identity-semantic-executor.ts',
+  'src/migration/agent-identity.ts',
+  'src/cli/agent-identity-migration.ts',
+  'src/migration/exact-snapshot.ts',
+  'src/write/tools.ts',
+  'src/write/pipeline.ts',
+  'src/write/audn.ts',
+  'src/core/schema.ts',
+  'src/constants.ts',
+  'src/types.ts',
+] as const;
+
+export const RunnerSourceManifestSchema = z.object({
+  format_version: z.literal(AGENT_IDENTITY_RUNNER_SOURCE_FORMAT_VERSION),
+  migration_id: z.literal(AGENT_IDENTITY_MIGRATION_ID),
+  authority_kind: z.enum(['committed', 'candidate']),
+  source_root: absolutePathSchema,
+  git_revision: z.string().regex(/^[0-9a-f]{40}$/u),
+  git_tree_id: z.string().regex(/^[0-9a-f]{40}$/u),
+  tracked_files_index_sha256: hashSchema,
+  dirty: z.boolean(),
+  files: z.array(z.object({
+    path: z.enum(CP060_RUNNER_SOURCE_FILES),
+    sha256: hashSchema,
+  }).strict()).length(CP060_RUNNER_SOURCE_FILES.length),
+}).strict();
+
+export type RunnerSourceManifest = z.infer<typeof RunnerSourceManifestSchema>;
+
+const logicalInventoryTableSchema = z.object({
+  name: z.string().min(1),
+  schema_type: z.enum(['table', 'view', 'index', 'trigger']),
+  sql_sha256: hashSchema,
+  row_count: z.number().int().nonnegative().nullable(),
+  rows_sha256: hashSchema.nullable(),
+  ordering: z.enum(['binary-name', 'declared-pk', 'rowid', 'canonical-row']).nullable(),
+}).strict();
+
+export const Cp060LogicalInventorySchema = z.object({
+  format_version: z.literal(2),
+  migration_id: z.literal(AGENT_IDENTITY_MIGRATION_ID),
+  database_kind: z.enum(['project', 'federation']),
+  project_name: z.enum(APPROVED_AGENT_IDENTITY_PROJECTS).nullable(),
+  project_uuid: z.string().uuid().nullable(),
+  schema_sha256: hashSchema,
+  tables: z.array(logicalInventoryTableSchema),
+  fts_logical_sha256: hashSchema.nullable(),
+}).strict();
+
+export type Cp060LogicalInventory = z.infer<typeof Cp060LogicalInventorySchema>;
+
+const directorAttributionSchema = z.object({
+  on_behalf_of_session_id: z.string().min(1),
+  on_behalf_of_actor_type: z.literal('principal-partner'),
+  on_behalf_of_actor_id: z.string().min(1),
+  acf_role: z.string().min(1),
+}).strict();
+
+const updateCoreInputSchema = z.object({
+  entry_id: z.string().min(1),
+  version: z.number().int().positive(),
+  tags: z.array(z.string()),
+  subject_type: z.literal('agent').optional(),
+  subject_id: z.literal(AGENT_IDENTITY_TARGET).optional(),
+  injection_priority: z.literal('ALWAYS_LOADED').optional(),
+  foundational: z.literal(true).optional(),
+  reason: z.string().min(1),
+  on_behalf_of_session_id: z.string().min(1),
+  on_behalf_of_actor_type: z.literal('principal-partner'),
+  on_behalf_of_actor_id: z.string().min(1),
+}).strict();
+
+const supersedeCoreInputSchema = z.object({
+  entry_id: z.string().min(1),
+  new_content: z.string(),
+  reason: z.string().min(1),
+  type: z.literal('agent_state'),
+  title: z.string().min(1),
+  section: z.literal('Performance Patterns'),
+  injection_priority: z.literal('ALWAYS_LOADED'),
+  confidence: z.number().min(0).max(1),
+  confidence_source: z.literal('explicit'),
+  epistemic_status: z.literal('verified'),
+  subject_type: z.literal('agent'),
+  subject_id: z.literal(AGENT_IDENTITY_TARGET),
+  on_behalf_of_session_id: z.string().min(1),
+  on_behalf_of_actor_type: z.literal('principal-partner'),
+  on_behalf_of_actor_id: z.string().min(1),
+}).strict();
+
+const writeCoreInputSchema = z.object({
+  type: z.literal('agent_state'),
+  title: z.string().min(1),
+  content: z.string(),
+  section: z.literal('Performance Patterns'),
+  tags: z.array(z.string()).min(1),
+  subject_type: z.literal('agent'),
+  subject_id: z.literal(AGENT_IDENTITY_TARGET),
+  epistemic_status: z.literal('verified'),
+  confidence: z.number().min(0).max(1),
+  confidence_source: z.literal('explicit'),
+  foundational: z.literal(true),
+  injection_priority: z.literal('ALWAYS_LOADED'),
+  skip_audn: z.literal(true),
+  on_behalf_of_session_id: z.string().min(1),
+  on_behalf_of_actor_type: z.literal('principal-partner'),
+  on_behalf_of_actor_id: z.string().min(1),
+}).strict();
+
+const compiledCoreCallSchema = z.union([
+  z.object({ ordinal: z.literal(0), symbol: z.literal('updateEntry'), purpose: z.literal('UPDATE'), input: updateCoreInputSchema }).strict(),
+  z.object({ ordinal: z.literal(0), symbol: z.literal('supersedeEntry'), purpose: z.literal('SUPERSEDE'), input: supersedeCoreInputSchema }).strict(),
+  z.object({ ordinal: z.literal(1), symbol: z.literal('updateEntry'), purpose: z.literal('SUPERSEDE_FOLLOW_UP'), input: updateCoreInputSchema }).strict(),
+  z.object({ ordinal: z.literal(0), symbol: z.literal('writeEntry'), purpose: z.literal('BOOTSTRAP'), input: writeCoreInputSchema }).strict(),
+]);
+
+const compiledStableEffectsSchema = semanticStableEffectsSchema;
+
+const compiledSemanticActionSchema = z.object({
+  action_id: z.string().min(1),
+  project_name: z.enum(APPROVED_AGENT_IDENTITY_PROJECTS),
+  project_uuid: z.string().uuid(),
+  canonical_db_path: absolutePathSchema,
+  snapshot_sha256: hashSchema,
+  disposition: z.enum(SEMANTIC_DISPOSITION_ORDER),
+  authority: SemanticActionSchema,
+  director_attribution: directorAttributionSchema,
+  core_calls: z.array(compiledCoreCallSchema).max(2),
+  expected_stable_effects: compiledStableEffectsSchema,
+  dynamic_observation_rules: z.object({
+    generated_ids_strictly_above_barriers: z.literal(true),
+    timestamps_within_attempt_bounds: z.literal(true),
+    preserve_call_order: z.literal(true),
+  }).strict(),
+  recovery_classifier: z.enum([
+    'UPDATE_EXACT_POSTSTATE',
+    'SUPERSEDE_THREE_WAY_EXACT',
+    'BOOTSTRAP_EXACT_POSTSTATE',
+    'NO_ACTION_EXACT_UNCHANGED',
+  ]),
+  execution_scope: z.object({
+    production_db_path: absolutePathSchema,
+    representative_clone_path: absolutePathSchema.nullable(),
+  }).strict(),
+}).strict();
+
+export const SemanticExecutionInputSchema = z.object({
+  format_version: z.literal(AGENT_IDENTITY_SEMANTIC_EXECUTION_INPUT_FORMAT_VERSION),
+  migration_id: z.literal(AGENT_IDENTITY_MIGRATION_ID),
+  semantic_plan_sha256: hashSchema,
+  targets_sha256: hashSchema,
+  snapshots_sha256: hashSchema,
+  runner_source_sha256: hashSchema,
+  representative_clone_authority: z.object({
+    path: absolutePathSchema,
+    file_identity: stableFileIdentitySchema,
+  }).strict(),
+  pre_semantic_inventories: z.array(Cp060LogicalInventorySchema).length(4),
+  ordered_actions: z.array(compiledSemanticActionSchema).length(32),
+}).strict();
+
+export type CompiledCoreCall = z.infer<typeof compiledCoreCallSchema>;
+export type CompiledSemanticAction = z.infer<typeof compiledSemanticActionSchema>;
+export type SemanticExecutionInput = z.infer<typeof SemanticExecutionInputSchema>;
+
+const frozenMarkdownObservationSchema = z.object({
+  project_name: z.enum(APPROVED_AGENT_IDENTITY_PROJECTS),
+  project_root: absolutePathSchema,
+  file_name: z.enum(['project-state.md', 'project-state-archive.md', 'agent-state.md', 'working-model.md']),
+  path: absolutePathSchema,
+  exists: z.boolean(),
+  kind: z.enum(['absent', 'file']),
+  realpath: absolutePathSchema.nullable(),
+  file_identity: z.object({ dev: z.number().finite(), ino: z.number().finite() }).strict().nullable(),
+  size: z.number().int().nonnegative().nullable(),
+  sha256: hashSchema.nullable(),
+}).strict();
+
+export const FrozenMarkdownBaselineSchema = z.object({
+  format_version: z.literal(AGENT_IDENTITY_FROZEN_MARKDOWN_FORMAT_VERSION),
+  migration_id: z.literal(AGENT_IDENTITY_MIGRATION_ID),
+  observations: z.array(frozenMarkdownObservationSchema).length(16),
+}).strict();
+
+export type FrozenMarkdownBaseline = z.infer<typeof FrozenMarkdownBaselineSchema>;
 
 export interface SemanticPlanArtifact {
   plan: SemanticPlan;
@@ -2127,12 +2449,28 @@ function sameSortedStrings(actual: readonly string[], expected: readonly string[
   return JSON.stringify([...actual].sort(compareText)) === JSON.stringify([...expected].sort(compareText));
 }
 
+function cp060SummarySource(content: string): 'content_passthrough' | 'extractive' {
+  return Math.ceil(content.length / 4) <= COMPACT_SUMMARY_PASSTHROUGH_TOKENS
+    ? 'content_passthrough'
+    : 'extractive';
+}
+
+function cp060SupersedeMetadata(content: string, predecessorEntryId: string): string {
+  return JSON.stringify({
+    compact_summary_source: cp060SummarySource(content),
+    supersession_source: predecessorEntryId,
+  });
+}
+
+function cp060BootstrapMetadata(content: string): string {
+  return JSON.stringify({ tags_source: 'agent', compact_summary_source: cp060SummarySource(content) });
+}
+
 function validateSemanticPlanSemantics(plan: SemanticPlan): void {
-  if (
-    plan.executor_authority.expected_audit_actor_id !== plan.director_attribution.on_behalf_of_actor_id ||
-    plan.executor_authority.expected_audit_session_id !== plan.director_attribution.on_behalf_of_session_id
-  ) {
-    throw new AgentIdentityValidationError('semantic executor audit authority must match director attribution');
+  for (const [key, value] of Object.entries(plan.director_attribution)) {
+    if (value.trim().length === 0 || /^(?:unknown|placeholder|todo|null)$/iu.test(value.trim())) {
+      throw new AgentIdentityValidationError(`semantic director attribution ${key} is blank or a placeholder`);
+    }
   }
   const ids = plan.actions.map(action => action.action_id);
   if (new Set(ids).size !== ids.length) {
@@ -2353,11 +2691,17 @@ function validateSemanticPlanSemantics(plan: SemanticPlan): void {
         JSON.stringify(action.inherited_tags) !== JSON.stringify(action.expected_before.tags) ||
         JSON.stringify(action.approved_successor.tags) !== JSON.stringify(action.follow_up.tags) ||
         action.approved_successor.metadata_json !== action.follow_up.metadata_json ||
-        action.approved_successor.actor_type !== plan.executor_authority.expected_audit_actor_type ||
+        action.approved_successor.actor_type !== 'agent' ||
         action.approved_successor.actor_id !== plan.director_attribution.on_behalf_of_actor_id ||
+        action.approved_successor.executor_session_id !== null ||
         action.approved_successor.director_session_id !== plan.director_attribution.on_behalf_of_session_id ||
         action.approved_successor.version !== 2 ||
         action.approved_successor.supersedes_entry_id !== action.expected_before.entry_id ||
+        action.approved_successor.title.length === 0 ||
+        action.approved_successor.metadata_json !== cp060SupersedeMetadata(
+          action.approved_successor.content,
+          action.expected_before.entry_id,
+        ) ||
         action.follow_up.injection_priority !== 'ALWAYS_LOADED' ||
         !action.follow_up.foundational
       ) {
@@ -2383,11 +2727,14 @@ function validateSemanticPlanSemantics(plan: SemanticPlan): void {
         action.approved_entry.subject_id !== AGENT_IDENTITY_TARGET ||
         action.approved_entry.injection_priority !== 'ALWAYS_LOADED' ||
         !action.approved_entry.foundational ||
-        action.approved_entry.actor_type !== plan.executor_authority.expected_audit_actor_type ||
+        action.approved_entry.actor_type !== 'agent' ||
         action.approved_entry.actor_id !== plan.director_attribution.on_behalf_of_actor_id ||
+        action.approved_entry.executor_session_id !== null ||
         action.approved_entry.director_session_id !== plan.director_attribution.on_behalf_of_session_id
         || action.approved_entry.version !== 1
         || action.approved_entry.supersedes_entry_id !== null
+        || action.approved_entry.title.length === 0
+        || action.approved_entry.metadata_json !== cp060BootstrapMetadata(action.approved_entry.content)
         || action.absence_guard.type !== 'agent_state'
         || action.absence_guard.section !== 'Performance Patterns'
         || action.absence_guard.subject_type !== 'agent'
@@ -2451,7 +2798,6 @@ export function normalizeSemanticPlan(input: SemanticPlan): SemanticPlan {
     source_agent_id: AGENT_IDENTITY_SOURCE,
     target_agent_id: AGENT_IDENTITY_TARGET,
     director_attribution: { ...parsed.director_attribution },
-    executor_authority: { ...parsed.executor_authority },
     semantic_barriers: [...parsed.semantic_barriers].sort((a, b) => compareText(a.project_uuid, b.project_uuid)),
     actions,
     completeness: {
@@ -2535,11 +2881,14 @@ export function renderSemanticPlanMarkdown(plan: SemanticPlan): Uint8Array {
     '',
     '> Review rendering only. The exact JSON bytes and approved SHA-256 are the sole machine authority.',
     '',
-    '## Director and Executor Authority',
+    '## Director and Deterministic Runner Contract',
     '',
     ...jsonBlock({
       director_attribution: normalized.director_attribution,
-      executor_authority: normalized.executor_authority,
+      executor_kind: 'cp060-deterministic-migration-runner',
+      session_context: null,
+      embedding_provider: null,
+      federation_context: null,
     }),
     '',
     '## Pre-Execution Semantic Barriers',
@@ -2618,17 +2967,553 @@ export function parseSemanticPlan(bytes: Uint8Array): ExactJsonArtifact<Semantic
   return { bytes, sha256: artifact.sha256, value: normalized };
 }
 
+function runGitForCp060(sourceRoot: string, args: readonly string[]): string {
+  const result = Bun.spawnSync({
+    cmd: ['git', '-C', sourceRoot, ...args],
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  if (result.exitCode !== 0) {
+    const error = new TextDecoder().decode(result.stderr).trim();
+    throw new AgentIdentityValidationError(`CP-060 source authority git command failed: ${error || args.join(' ')}`);
+  }
+  return new TextDecoder().decode(result.stdout).trim();
+}
+
+/** The source root whose module graph is actually executing this migration. */
+export function cp060ExecutingSourceRoot(): string {
+  return realpathSync(resolve(import.meta.dir, '..', '..'));
+}
+
+export function captureRunnerSourceManifest(input: {
+  sourceRoot?: string;
+  allowCandidate?: boolean;
+} = {}): ExactJsonArtifact<RunnerSourceManifest> {
+  const sourceRoot = cp060ExecutingSourceRoot();
+  if (input.sourceRoot && comparablePath(realpathSync(resolve(input.sourceRoot))) !== comparablePath(sourceRoot)) {
+    throw new AgentIdentityValidationError('CP-060 runner source root differs from the actually executing module root');
+  }
+  const gitRevision = runGitForCp060(sourceRoot, ['rev-parse', 'HEAD']);
+  if (!/^[0-9a-f]{40}$/u.test(gitRevision)) {
+    throw new AgentIdentityValidationError('CP-060 runner source revision is not a full Git commit ID');
+  }
+  const gitTreeId = runGitForCp060(sourceRoot, ['rev-parse', 'HEAD^{tree}']);
+  if (!/^[0-9a-f]{40}$/u.test(gitTreeId)) {
+    throw new AgentIdentityValidationError('CP-060 runner source tree is not a full Git tree ID');
+  }
+  const trackedIndex = runGitForCp060(sourceRoot, ['ls-files', '-s']);
+  const trackedFilesIndexSha256 = sha256ExactBytes(new TextEncoder().encode(`${trackedIndex}\n`));
+  // Whole-repository status is intentional: a dirty transitive dependency or
+  // an untracked migration module invalidates committed production authority.
+  const dirtyOutput = runGitForCp060(sourceRoot, ['status', '--porcelain=v1', '--untracked-files=all']);
+  const dirty = dirtyOutput.length > 0;
+  if (dirty && !input.allowCandidate) {
+    throw new AgentIdentityValidationError('CP-060 runner source is dirty');
+  }
+  const files = CP060_RUNNER_SOURCE_FILES.map(path => {
+    const expected = resolve(sourceRoot, path);
+    const actual = validateExistingRegularFileRealpath(expected);
+    if (comparablePath(actual) !== comparablePath(expected) || !isPathWithin(sourceRoot, actual)) {
+      throw new AgentIdentityValidationError(`CP-060 runner source path is not canonical: ${path}`);
+    }
+    return { path, sha256: sha256ExactFile(actual) };
+  }).sort((a, b) => compareText(a.path, b.path));
+  const value = RunnerSourceManifestSchema.parse({
+    format_version: AGENT_IDENTITY_RUNNER_SOURCE_FORMAT_VERSION,
+    migration_id: AGENT_IDENTITY_MIGRATION_ID,
+    authority_kind: dirty ? 'candidate' : 'committed',
+    source_root: sourceRoot,
+    git_revision: gitRevision,
+    git_tree_id: gitTreeId,
+    tracked_files_index_sha256: trackedFilesIndexSha256,
+    dirty,
+    files,
+  });
+  const bytes = serializeDeterministicJson(value);
+  return { value, bytes, sha256: sha256ExactBytes(bytes) };
+}
+
+export function parseRunnerSourceManifest(bytes: Uint8Array): ExactJsonArtifact<RunnerSourceManifest> {
+  const artifact = parseExactJson(bytes, RunnerSourceManifestSchema, 'runner-source.json');
+  const canonical = serializeDeterministicJson(artifact.value);
+  if (!Buffer.from(canonical).equals(Buffer.from(bytes))) {
+    throw new AgentIdentityValidationError('runner-source.json is not in deterministic byte form');
+  }
+  return artifact;
+}
+
+const FROZEN_MARKDOWN_FILE_NAMES = [
+  'project-state.md',
+  'project-state-archive.md',
+  'agent-state.md',
+  'working-model.md',
+] as const;
+
+export function captureFrozenMarkdownBaseline(targetsInput: TargetsManifest): FrozenMarkdownBaseline {
+  const targets = TargetsManifestSchema.parse(targetsInput);
+  validateTargetsSemantics(targets);
+  const observations: FrozenMarkdownBaseline['observations'] = [];
+  for (const project of targets.projects) {
+    for (const fileName of FROZEN_MARKDOWN_FILE_NAMES) {
+      const path = resolve(project.project_root, fileName);
+      if (!existsSync(path)) {
+        observations.push({
+          project_name: project.project_name as ApprovedAgentIdentityProject,
+          project_root: project.project_root,
+          file_name: fileName,
+          path,
+          exists: false,
+          kind: 'absent',
+          realpath: null,
+          file_identity: null,
+          size: null,
+          sha256: null,
+        });
+        continue;
+      }
+      const lstat = lstatSync(path, { bigint: false });
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        throw new AgentIdentityValidationError(`frozen markdown path is not a regular non-link file: ${path}`);
+      }
+      const real = realpathSync(path);
+      if (comparablePath(real) !== comparablePath(path) || !isPathWithin(project.project_root, real)) {
+        throw new AgentIdentityValidationError(`frozen markdown path escapes or redirects from its approved root: ${path}`);
+      }
+      observations.push({
+        project_name: project.project_name as ApprovedAgentIdentityProject,
+        project_root: project.project_root,
+        file_name: fileName,
+        path,
+        exists: true,
+        kind: 'file',
+        realpath: real,
+        file_identity: { dev: Number(lstat.dev), ino: Number(lstat.ino) },
+        size: Number(lstat.size),
+        sha256: sha256ExactFile(real),
+      });
+    }
+  }
+  return FrozenMarkdownBaselineSchema.parse({
+    format_version: AGENT_IDENTITY_FROZEN_MARKDOWN_FORMAT_VERSION,
+    migration_id: AGENT_IDENTITY_MIGRATION_ID,
+    observations: observations.sort((a, b) =>
+      compareText(a.project_name, b.project_name) || compareText(a.file_name, b.file_name)
+    ),
+  });
+}
+
+export function serializeFrozenMarkdownBaseline(baseline: FrozenMarkdownBaseline): Uint8Array {
+  return serializeDeterministicJson(FrozenMarkdownBaselineSchema.parse(baseline));
+}
+
+export function parseFrozenMarkdownBaseline(bytes: Uint8Array): ExactJsonArtifact<FrozenMarkdownBaseline> {
+  const artifact = parseExactJson(bytes, FrozenMarkdownBaselineSchema, 'frozen-markdown-baseline.json');
+  if (!Buffer.from(serializeFrozenMarkdownBaseline(artifact.value)).equals(Buffer.from(bytes))) {
+    throw new AgentIdentityValidationError('frozen-markdown-baseline.json is not in deterministic byte form');
+  }
+  return artifact;
+}
+
+export function verifyFrozenMarkdownBaseline(
+  baselineInput: FrozenMarkdownBaseline,
+  targetsInput: TargetsManifest,
+): string[] {
+  const baseline = FrozenMarkdownBaselineSchema.parse(baselineInput);
+  try {
+    const observed = captureFrozenMarkdownBaseline(targetsInput);
+    return Buffer.from(serializeFrozenMarkdownBaseline(observed)).equals(
+      Buffer.from(serializeFrozenMarkdownBaseline(baseline)),
+    ) ? [] : ['frozen markdown baseline differs from the live no-net-change observation'];
+  } catch (error) {
+    return [error instanceof Error ? error.message : String(error)];
+  }
+}
+
+function quoteSqlIdentifier(value: string): string {
+  return `"${value.replaceAll('"', '""')}"`;
+}
+
+function encodeInventoryValue(value: unknown): string {
+  if (value === null || value === undefined) return 'n;';
+  if (typeof value === 'string') return `s${Buffer.byteLength(value, 'utf8')}:${value};`;
+  if (typeof value === 'bigint') return `i:${value.toString()};`;
+  if (typeof value === 'number') {
+    if (Number.isNaN(value)) return 'f:nan;';
+    if (value === Infinity) return 'f:+inf;';
+    if (value === -Infinity) return 'f:-inf;';
+    return `${Number.isInteger(value) ? 'i' : 'f'}:${Object.is(value, -0) ? '-0' : String(value)};`;
+  }
+  if (value instanceof Uint8Array) return `b${value.byteLength}:${Buffer.from(value).toString('hex')};`;
+  throw new AgentIdentityValidationError(`unsupported SQLite inventory value type: ${typeof value}`);
+}
+
+function canonicalInventoryRow(row: Record<string, unknown>, columns: readonly string[]): string {
+  return columns.map(column => `${column.length}:${column}=${encodeInventoryValue(row[column])}`).join('|');
+}
+
+function readInventoryRows(input: {
+  db: Database;
+  tableName: string;
+  structuredProject?: StructuredProjectPlan;
+}): { rowCount: number; sha256: string; ordering: 'declared-pk' | 'rowid' | 'canonical-row' } {
+  const escaped = quoteSqlIdentifier(input.tableName);
+  const columns = queryAll<{ name: string; pk: number }>(input.db, `PRAGMA table_info(${escaped})`);
+  const columnNames = columns.map(column => column.name);
+  const pkColumns = columns.filter(column => column.pk > 0).sort((a, b) => a.pk - b.pk).map(column => column.name);
+  let rows: Record<string, unknown>[];
+  let ordering: 'declared-pk' | 'rowid' | 'canonical-row';
+  try {
+    if (pkColumns.length > 0) {
+      rows = queryAll<Record<string, unknown>>(
+        input.db,
+        `SELECT * FROM ${escaped} ORDER BY ${pkColumns.map(quoteSqlIdentifier).join(', ')}`,
+      );
+      ordering = 'declared-pk';
+    } else {
+      rows = queryAll<Record<string, unknown>>(input.db, `SELECT * FROM ${escaped} ORDER BY rowid`);
+      ordering = 'rowid';
+    }
+  } catch {
+    rows = queryAll<Record<string, unknown>>(input.db, `SELECT * FROM ${escaped}`);
+    rows.sort((a, b) => compareText(canonicalInventoryRow(a, columnNames), canonicalInventoryRow(b, columnNames)));
+    ordering = 'canonical-row';
+  }
+  const plannedIds = input.structuredProject && input.tableName === 'session_agents'
+    ? new Set(input.structuredProject.rows.map(row => row.id))
+    : null;
+  const hash = createHash('sha256');
+  hash.update(`${input.tableName}\n${columnNames.join('\0')}\n`, 'utf8');
+  for (const row of rows) {
+    let normalizedRow = row;
+    if (
+      plannedIds?.has(Number(row.id)) &&
+      (row.agent_id === AGENT_IDENTITY_SOURCE || row.agent_id === AGENT_IDENTITY_TARGET)
+    ) {
+      normalizedRow = { ...row, agent_id: AGENT_IDENTITY_TARGET };
+    } else if (
+      input.tableName === 'agent_task_affinity' &&
+      (row.agent_id === AGENT_IDENTITY_SOURCE || row.agent_id === AGENT_IDENTITY_TARGET)
+    ) {
+      normalizedRow = { ...row, agent_id: AGENT_IDENTITY_TARGET };
+    }
+    hash.update(canonicalInventoryRow(normalizedRow, columnNames), 'utf8');
+    hash.update('\n', 'utf8');
+  }
+  return { rowCount: rows.length, sha256: hash.digest('hex'), ordering };
+}
+
+export function captureCp060LogicalInventory(input: {
+  db: Database;
+  databaseKind: 'project' | 'federation';
+  projectName?: ApprovedAgentIdentityProject;
+  projectUuid?: string;
+  structuredProject?: StructuredProjectPlan;
+}): Cp060LogicalInventory {
+  const schemaRows = queryAll<{ type: string; name: string; sql: string | null }>(
+    input.db,
+    `SELECT type, name, sql FROM sqlite_schema
+      WHERE name NOT LIKE 'sqlite_autoindex_%'
+      ORDER BY name COLLATE BINARY, type COLLATE BINARY`,
+  );
+  const tables: Cp060LogicalInventory['tables'] = [];
+  for (const row of schemaRows) {
+    if (!['table', 'view', 'index', 'trigger'].includes(row.type)) continue;
+    const schemaType = row.type as 'table' | 'view' | 'index' | 'trigger';
+    let rowCount: number | null = null;
+    let rowsSha256: string | null = null;
+    let ordering: 'binary-name' | 'declared-pk' | 'rowid' | 'canonical-row' | null = null;
+    if (schemaType === 'table' || schemaType === 'view') {
+      const inventory = readInventoryRows({
+        db: input.db,
+        tableName: row.name,
+        structuredProject: input.structuredProject,
+      });
+      rowCount = inventory.rowCount;
+      rowsSha256 = inventory.sha256;
+      ordering = inventory.ordering;
+    } else {
+      ordering = 'binary-name';
+    }
+    tables.push({
+      name: row.name,
+      schema_type: schemaType,
+      sql_sha256: sha256ExactBytes(new TextEncoder().encode(row.sql ?? '')),
+      row_count: rowCount,
+      rows_sha256: rowsSha256,
+      ordering,
+    });
+  }
+  const schemaSha256 = sha256ExactBytes(serializeDeterministicJson(tables.map(table => ({
+    name: table.name,
+    schema_type: table.schema_type,
+    sql_sha256: table.sql_sha256,
+  }))));
+  let ftsLogicalSha256: string | null = null;
+  if (input.databaseKind === 'project' && tables.some(table => table.name === 'state_entries_fts')) {
+    const sourceRows = queryAll<Record<string, unknown>>(
+      input.db,
+      'SELECT id AS rowid, title, content, section, tags, triggers FROM state_entries ORDER BY id',
+    );
+    const ftsRows = queryAll<Record<string, unknown>>(
+      input.db,
+      'SELECT rowid, title, content, section, tags, triggers FROM state_entries_fts ORDER BY rowid',
+    );
+    const columns = ['rowid', 'title', 'content', 'section', 'tags', 'triggers'];
+    const source = sourceRows.map(row => canonicalInventoryRow(row, columns)).join('\n');
+    const fts = ftsRows.map(row => canonicalInventoryRow(row, columns)).join('\n');
+    if (source !== fts) {
+      throw new AgentIdentityValidationError('state_entries_fts logical rows do not equal state_entries source rows');
+    }
+    ftsLogicalSha256 = sha256ExactBytes(new TextEncoder().encode(source));
+  }
+  return Cp060LogicalInventorySchema.parse({
+    format_version: 2,
+    migration_id: AGENT_IDENTITY_MIGRATION_ID,
+    database_kind: input.databaseKind,
+    project_name: input.projectName ?? null,
+    project_uuid: input.projectUuid ?? null,
+    schema_sha256: schemaSha256,
+    tables,
+    fts_logical_sha256: ftsLogicalSha256,
+  });
+}
+
+function coreAttribution(plan: SemanticPlan): Omit<SemanticPlan['director_attribution'], 'acf_role'> {
+  return {
+    on_behalf_of_session_id: plan.director_attribution.on_behalf_of_session_id,
+    on_behalf_of_actor_type: 'principal-partner',
+    on_behalf_of_actor_id: plan.director_attribution.on_behalf_of_actor_id,
+  };
+}
+
+function compileCoreCalls(plan: SemanticPlan, action: SemanticAction): CompiledCoreCall[] {
+  const attribution = coreAttribution(plan);
+  if (action.disposition === 'UPDATE') {
+    return [{
+      ordinal: 0,
+      symbol: 'updateEntry',
+      purpose: 'UPDATE',
+      input: {
+        entry_id: action.expected_before.entry_id,
+        version: action.expected_before.version,
+        tags: action.expected_after.tags,
+        subject_type: 'agent',
+        subject_id: AGENT_IDENTITY_TARGET,
+        reason: action.reason,
+        ...attribution,
+      },
+    }];
+  }
+  if (action.disposition === 'SUPERSEDE') {
+    return [{
+      ordinal: 0,
+      symbol: 'supersedeEntry',
+      purpose: 'SUPERSEDE',
+      input: {
+        entry_id: action.expected_before.entry_id,
+        new_content: action.approved_successor.content,
+        reason: action.reason,
+        type: 'agent_state',
+        title: action.approved_successor.title,
+        section: 'Performance Patterns',
+        injection_priority: 'ALWAYS_LOADED',
+        confidence: action.approved_successor.confidence,
+        confidence_source: 'explicit',
+        epistemic_status: 'verified',
+        subject_type: 'agent',
+        subject_id: AGENT_IDENTITY_TARGET,
+        ...attribution,
+      },
+    }, {
+      ordinal: 1,
+      symbol: 'updateEntry',
+      purpose: 'SUPERSEDE_FOLLOW_UP',
+      input: {
+        entry_id: action.expected_successor_entry_id,
+        version: 1,
+        tags: action.follow_up.tags,
+        injection_priority: 'ALWAYS_LOADED',
+        foundational: true,
+        reason: action.reason,
+        ...attribution,
+      },
+    }];
+  }
+  if (action.disposition === 'BOOTSTRAP') {
+    return [{
+      ordinal: 0,
+      symbol: 'writeEntry',
+      purpose: 'BOOTSTRAP',
+      input: {
+        type: 'agent_state',
+        title: action.approved_entry.title,
+        content: action.approved_entry.content,
+        section: 'Performance Patterns',
+        tags: action.approved_entry.tags,
+        subject_type: 'agent',
+        subject_id: AGENT_IDENTITY_TARGET,
+        epistemic_status: 'verified',
+        confidence: action.approved_entry.confidence,
+        confidence_source: 'explicit',
+        foundational: true,
+        injection_priority: 'ALWAYS_LOADED',
+        skip_audn: true,
+        ...attribution,
+      },
+    }];
+  }
+  return [];
+}
+
+function stableEffectsForDisposition(disposition: SemanticAction['disposition']): z.infer<typeof compiledStableEffectsSchema> {
+  if (disposition === 'UPDATE') return {
+    state_entries_delta: 0, state_history_delta: 2, write_audit_log_delta: 1,
+    state_lineage_delta: 0, entry_sequence_delta: 0, backup_change_counter_delta: 1,
+    fts_logical_change: true, new_vec_rows: 0,
+  };
+  if (disposition === 'SUPERSEDE') return {
+    state_entries_delta: 1, state_history_delta: 3, write_audit_log_delta: 3,
+    state_lineage_delta: 1, entry_sequence_delta: 1, backup_change_counter_delta: 2,
+    fts_logical_change: true, new_vec_rows: 0,
+  };
+  if (disposition === 'BOOTSTRAP') return {
+    state_entries_delta: 1, state_history_delta: 1, write_audit_log_delta: 1,
+    state_lineage_delta: 0, entry_sequence_delta: 1, backup_change_counter_delta: 1,
+    fts_logical_change: true, new_vec_rows: 0,
+  };
+  return {
+    state_entries_delta: 0, state_history_delta: 0, write_audit_log_delta: 0,
+    state_lineage_delta: 0, entry_sequence_delta: 0, backup_change_counter_delta: 0,
+    fts_logical_change: false, new_vec_rows: 0,
+  };
+}
+
+export function compileSemanticExecutionInput(input: {
+  semanticPlanBytes: Uint8Array;
+  approvedSemanticPlanSha256: string;
+  targetsBytes: Uint8Array;
+  snapshotsBytes: Uint8Array;
+  runnerSourceBytes: Uint8Array;
+  preSemanticInventories: readonly Cp060LogicalInventory[];
+  representativeClonePath: string;
+  representativeCloneFileIdentity: z.infer<typeof stableFileIdentitySchema>;
+}): ExactJsonArtifact<SemanticExecutionInput> {
+  const semantic = parseSemanticPlan(input.semanticPlanBytes);
+  assertApprovedDigest(semantic.sha256, input.approvedSemanticPlanSha256, 'semantic plan');
+  const targets = parseTargetsManifest(input.targetsBytes);
+  const snapshots = parseSnapshotsManifest(input.snapshotsBytes);
+  const runner = parseRunnerSourceManifest(input.runnerSourceBytes);
+  if (JSON.stringify(captureCp060StableFileIdentity(input.representativeClonePath)) !== JSON.stringify(input.representativeCloneFileIdentity)) {
+    throw new AgentIdentityValidationError('semantic compiler representative clone identity mismatch');
+  }
+  validateSemanticPlanAgainstTargets(semantic.value, targets.value);
+  if (snapshots.value.targets_sha256 !== targets.sha256) {
+    throw new AgentIdentityValidationError('semantic compiler targets/snapshots authority mismatch');
+  }
+  const inventoryByName = new Map(input.preSemanticInventories.map(inventory => [inventory.project_name, inventory]));
+  if (inventoryByName.size !== 4 || inventoryByName.has(null)) {
+    throw new AgentIdentityValidationError('semantic compiler requires one project pre-inventory per approved project');
+  }
+  const snapshotByName = new Map(snapshots.value.projects.map(snapshot => [snapshot.project_name, snapshot]));
+  const targetByName = new Map(targets.value.projects.map(target => [target.project_name, target]));
+  const orderedActions = semantic.value.actions.map(action => {
+    const snapshot = snapshotByName.get(action.project_name);
+    const target = targetByName.get(action.project_name);
+    if (!snapshot || !target || snapshot.project_uuid !== action.project_uuid || target.project_uuid !== action.project_uuid) {
+      throw new AgentIdentityValidationError(`${action.action_id} compiler target/snapshot binding mismatch`);
+    }
+    const coreCalls = compileCoreCalls(semantic.value, action);
+    const expectedCallCount = action.disposition === 'SUPERSEDE' ? 2 : action.disposition === 'NO_ACTION' ? 0 : 1;
+    if (coreCalls.length !== expectedCallCount || coreCalls.some(call => 'target_project' in call.input)) {
+      throw new AgentIdentityValidationError(`${action.action_id} compiled an invalid core call universe`);
+    }
+    return compiledSemanticActionSchema.parse({
+      action_id: action.action_id,
+      project_name: action.project_name,
+      project_uuid: action.project_uuid,
+      canonical_db_path: target.db_path,
+      snapshot_sha256: snapshot.snapshot_sha256,
+      disposition: action.disposition,
+      authority: action,
+      director_attribution: semantic.value.director_attribution,
+      core_calls: coreCalls,
+      expected_stable_effects: stableEffectsForDisposition(action.disposition),
+      dynamic_observation_rules: {
+        generated_ids_strictly_above_barriers: true,
+        timestamps_within_attempt_bounds: true,
+        preserve_call_order: true,
+      },
+      recovery_classifier: action.disposition === 'UPDATE'
+        ? 'UPDATE_EXACT_POSTSTATE'
+        : action.disposition === 'SUPERSEDE'
+          ? 'SUPERSEDE_THREE_WAY_EXACT'
+          : action.disposition === 'BOOTSTRAP'
+            ? 'BOOTSTRAP_EXACT_POSTSTATE'
+            : 'NO_ACTION_EXACT_UNCHANGED',
+      execution_scope: {
+        production_db_path: target.db_path,
+        representative_clone_path: action.project_name === AGENT_IDENTITY_REPRESENTATIVE
+          ? input.representativeClonePath
+          : null,
+      },
+    });
+  });
+  const value = SemanticExecutionInputSchema.parse({
+    format_version: AGENT_IDENTITY_SEMANTIC_EXECUTION_INPUT_FORMAT_VERSION,
+    migration_id: AGENT_IDENTITY_MIGRATION_ID,
+    semantic_plan_sha256: semantic.sha256,
+    targets_sha256: targets.sha256,
+    snapshots_sha256: snapshots.sha256,
+    runner_source_sha256: runner.sha256,
+    representative_clone_authority: {
+      path: input.representativeClonePath,
+      file_identity: input.representativeCloneFileIdentity,
+    },
+    pre_semantic_inventories: [...input.preSemanticInventories].sort((a, b) =>
+      compareText(a.project_uuid ?? '', b.project_uuid ?? '')
+    ),
+    ordered_actions: orderedActions,
+  });
+  const bytes = serializeDeterministicJson(value);
+  return { value, bytes, sha256: sha256ExactBytes(bytes) };
+}
+
+export function parseSemanticExecutionInput(bytes: Uint8Array): ExactJsonArtifact<SemanticExecutionInput> {
+  const artifact = parseExactJson(bytes, SemanticExecutionInputSchema, 'semantic-execution-input.json');
+  const canonical = serializeDeterministicJson(artifact.value);
+  if (!Buffer.from(canonical).equals(Buffer.from(bytes))) {
+    throw new AgentIdentityValidationError('semantic-execution-input.json is not in deterministic byte form');
+  }
+  return artifact;
+}
+
 function normalizeSemanticResults(input: SemanticResults): SemanticResults {
   const parsed = SemanticResultsSchema.parse(input);
   return {
     format_version: AGENT_IDENTITY_SEMANTIC_RESULTS_FORMAT_VERSION,
     migration_id: AGENT_IDENTITY_MIGRATION_ID,
+    executor_kind: 'cp060-deterministic-migration-runner',
+    run_id: parsed.run_id,
+    execution_id: parsed.execution_id,
     semantic_plan_sha256: parsed.semantic_plan_sha256,
+    structured_plan_sha256: parsed.structured_plan_sha256,
+    targets_sha256: parsed.targets_sha256,
+    snapshots_sha256: parsed.snapshots_sha256,
+    semantic_execution_input_sha256: parsed.semantic_execution_input_sha256,
+    runner_source_sha256: parsed.runner_source_sha256,
     generated_at: parsed.generated_at,
-    executor_session_id: parsed.executor_session_id,
+    process: { ...parsed.process },
+    runner_source: {
+      git_revision: parsed.runner_source.git_revision,
+      git_tree_id: parsed.runner_source.git_tree_id,
+      tracked_files_index_sha256: parsed.runner_source.tracked_files_index_sha256,
+      files: [...parsed.runner_source.files].sort((a, b) => compareText(a.path, b.path)),
+    },
     director_attribution: { ...parsed.director_attribution },
+    attempts: [...parsed.attempts],
+    attempt_manifest: [...parsed.attempt_manifest],
     barrier_after: [...parsed.barrier_after].sort((a, b) => compareText(a.project_uuid, b.project_uuid)),
-    results: [...parsed.results].sort((a, b) => compareText(a.action_id, b.action_id)),
+    results: [...parsed.results],
   };
 }
 
@@ -2645,6 +3530,83 @@ export function parseSemanticResults(bytes: Uint8Array): ExactJsonArtifact<Seman
   return { bytes, sha256: artifact.sha256, value: normalized };
 }
 
+export type SemanticAttempt = z.infer<typeof SemanticAttemptSchema>;
+export type SemanticAttemptEvidenceArtifact = z.infer<typeof SemanticAttemptEvidenceArtifactSchema>;
+export type SemanticAttemptManifestEntry = z.infer<typeof semanticAttemptManifestEntrySchema>;
+
+export function cp060AttemptEvidenceBasename(attempt: Pick<SemanticAttempt, 'attempt_order' | 'action_id' | 'attempt_id'>): string {
+  if (!/^[A-Za-z0-9._:-]+$/u.test(attempt.action_id)) {
+    throw new AgentIdentityValidationError(`unsafe attempt action_id for filename: ${attempt.action_id}`);
+  }
+  return `${String(attempt.attempt_order).padStart(4, '0')}-${attempt.action_id}-${attempt.attempt_id}.json`;
+}
+
+export function readCp060AttemptEvidenceDirectory(input: {
+  directory: string;
+  allowEmpty?: boolean;
+}): {
+  artifacts: SemanticAttemptEvidenceArtifact[];
+  attempts: SemanticAttempt[];
+  manifest: SemanticAttemptManifestEntry[];
+} {
+  const directory = realpathSync(resolve(input.directory));
+  const entries = readdirSync(directory, { withFileTypes: true });
+  if (entries.some(entry => !entry.isFile() || !entry.name.endsWith('.json'))) {
+    throw new AgentIdentityValidationError('semantic attempt directory contains an additional non-artifact entry');
+  }
+  const loaded = entries.map(entry => {
+    const path = validateExistingRegularFileRealpath(join(directory, entry.name));
+    if (comparablePath(resolve(path, '..')) !== comparablePath(directory)) {
+      throw new AgentIdentityValidationError(`semantic attempt artifact escapes plan-bound directory: ${entry.name}`);
+    }
+    const bytes = readFileSync(path);
+    let parsed: unknown;
+    try { parsed = JSON.parse(Buffer.from(bytes).toString('utf8')); }
+    catch { throw new AgentIdentityValidationError(`semantic attempt artifact is truncated or invalid JSON: ${entry.name}`); }
+    const artifact = SemanticAttemptEvidenceArtifactSchema.parse(parsed);
+    if (!Buffer.from(serializeDeterministicJson(artifact)).equals(Buffer.from(bytes))) {
+      throw new AgentIdentityValidationError(`semantic attempt artifact is not canonical exact bytes: ${entry.name}`);
+    }
+    const { format_version: _format, migration_id: _migration, executor_kind: _executor, ...body } = artifact;
+    const attempt = SemanticAttemptSchema.parse(body);
+    const expectedName = cp060AttemptEvidenceBasename(attempt);
+    if (entry.name !== expectedName) {
+      throw new AgentIdentityValidationError(`semantic attempt artifact filename/body mismatch: ${entry.name}`);
+    }
+    const manifest = semanticAttemptManifestEntrySchema.parse({
+      order: attempt.attempt_order,
+      basename: entry.name,
+      sha256: sha256ExactBytes(bytes),
+      attempt_id: attempt.attempt_id,
+      run_id: attempt.run_id,
+      execution_id: attempt.execution_id,
+      action_id: attempt.action_id,
+      disposition: attempt.disposition,
+      outcome: attempt.terminal_outcome,
+    });
+    return { artifact, attempt, manifest };
+  }).sort((a, b) => a.attempt.attempt_order - b.attempt.attempt_order);
+  if (!input.allowEmpty && loaded.length === 0) {
+    throw new AgentIdentityValidationError('semantic attempt directory is empty');
+  }
+  const ids = new Set<string>();
+  for (let index = 0; index < loaded.length; index++) {
+    const item = loaded[index]!;
+    if (item.attempt.attempt_order !== index) {
+      throw new AgentIdentityValidationError('semantic attempt order is not contiguous from zero');
+    }
+    if (ids.has(item.attempt.attempt_id)) {
+      throw new AgentIdentityValidationError(`duplicate semantic attempt ID: ${item.attempt.attempt_id}`);
+    }
+    ids.add(item.attempt.attempt_id);
+  }
+  return {
+    artifacts: loaded.map(item => item.artifact),
+    attempts: loaded.map(item => item.attempt),
+    manifest: loaded.map(item => item.manifest),
+  };
+}
+
 function parseJsonArray(value: string | null, label: string): string[] {
   if (value === null) return [];
   try {
@@ -2656,7 +3618,7 @@ function parseJsonArray(value: string | null, label: string): string[] {
   }
 }
 
-function readSemanticEntry(db: Database, entryId: string): SemanticEntryExpectation | null {
+export function readCp060SemanticEntry(db: Database, entryId: string): SemanticEntryExpectation | null {
   const row = queryGet<{
     entry_id: string;
     version: number;
@@ -2736,7 +3698,6 @@ function currentSingleAgentSessionPerformanceIds(db: Database, subjectId: string
 function entryMatchesTemplate(
   entry: SemanticEntryExpectation,
   template: SemanticEntryTemplate,
-  executorSessionId: string,
 ): boolean {
   return (
     entry.version === template.version &&
@@ -2756,7 +3717,8 @@ function entryMatchesTemplate(
     entry.metadata_json === template.metadata_json &&
     entry.actor_type === template.actor_type &&
     entry.actor_id === template.actor_id &&
-    entry.executor_session_id === executorSessionId &&
+    entry.executor_session_id === null &&
+    template.executor_session_id === null &&
     entry.director_session_id === template.director_session_id &&
     entry.supersedes_entry_id === template.supersedes_entry_id
   );
@@ -2792,7 +3754,7 @@ function evidenceIdsMatchEntry(
   return count === ids.length;
 }
 
-function semanticAbsenceGuardCount(
+export function cp060SemanticAbsenceGuardCount(
   db: Database,
   guard: z.infer<typeof semanticAbsenceGuardSchema>,
 ): number {
@@ -2810,7 +3772,7 @@ function semanticAbsenceGuardCount(
   )?.cnt ?? 0;
 }
 
-function readSemanticBarrier(db: Database, project: Pick<z.infer<typeof semanticBarrierSchema>, 'project_name' | 'project_uuid' | 'db_path'>): z.infer<typeof semanticBarrierSchema> {
+export function readCp060SemanticBarrier(db: Database, project: Pick<z.infer<typeof semanticBarrierSchema>, 'project_name' | 'project_uuid' | 'db_path'>): z.infer<typeof semanticBarrierSchema> {
   const max = (table: string): number => queryGet<{ value: number }>(
     db,
     `SELECT COALESCE(MAX(id), 0) AS value FROM ${quoteIdentifier(table)}`,
@@ -2818,9 +3780,16 @@ function readSemanticBarrier(db: Database, project: Pick<z.infer<typeof semantic
   const rawSequence = queryGet<{ value: string }>(db,
     "SELECT value FROM project_meta WHERE key = 'entry_sequence'",
   )?.value;
+  const rawBackupCounter = queryGet<{ value: string }>(db,
+    "SELECT value FROM project_meta WHERE key = 'backup_change_counter'",
+  )?.value;
   const projectEntrySequence = Number(rawSequence);
+  const projectBackupChangeCounter = Number(rawBackupCounter);
   if (!Number.isSafeInteger(projectEntrySequence) || projectEntrySequence < 0) {
     throw new AgentIdentityValidationError(`${project.project_name}: invalid project_meta.entry_sequence`);
+  }
+  if (!Number.isSafeInteger(projectBackupChangeCounter) || projectBackupChangeCounter < 0) {
+    throw new AgentIdentityValidationError(`${project.project_name}: invalid project_meta.backup_change_counter`);
   }
   return {
     ...project,
@@ -2829,6 +3798,7 @@ function readSemanticBarrier(db: Database, project: Pick<z.infer<typeof semantic
     write_audit_log_max_id: max('write_audit_log'),
     state_lineage_max_id: max('state_lineage'),
     project_entry_sequence: projectEntrySequence,
+    project_backup_change_counter: projectBackupChangeCounter,
   };
 }
 
@@ -2889,7 +3859,7 @@ export function preflightSemanticPlanDatabases(input: {
         expectedProjectUuid: target.project_uuid,
         expectedSchemaVersion: target.expected_schema_version,
       });
-      const observedBarrier = readSemanticBarrier(connection.db, barrier);
+      const observedBarrier = readCp060SemanticBarrier(connection.db, barrier);
       observedBarriers.push(observedBarrier);
       if (JSON.stringify(observedBarrier) !== JSON.stringify(barrier)) {
         violations.push(`${projectName}: semantic preflight barrier mismatch`);
@@ -2946,12 +3916,12 @@ export function preflightSemanticPlanDatabases(input: {
       }
       for (const action of projectActions) {
         if (action.disposition === 'UPDATE' || action.disposition === 'SUPERSEDE') {
-          const live = readSemanticEntry(connection.db, action.expected_before.entry_id);
+          const live = readCp060SemanticEntry(connection.db, action.expected_before.entry_id);
           if (JSON.stringify(live) !== JSON.stringify(action.expected_before)) {
             violations.push(`${action.action_id}: semantic preflight expected-before mismatch`);
           }
           if (action.disposition === 'SUPERSEDE') {
-            if (readSemanticEntry(connection.db, action.expected_successor_entry_id) !== null) {
+            if (readCp060SemanticEntry(connection.db, action.expected_successor_entry_id) !== null) {
               violations.push(`${action.action_id}: planned successor already exists`);
             }
             const successorCount = queryGet<{ cnt: number }>(connection.db,
@@ -2964,22 +3934,22 @@ export function preflightSemanticPlanDatabases(input: {
             }
           }
         } else if (action.disposition === 'BOOTSTRAP') {
-          if (readSemanticEntry(connection.db, action.candidate_key) !== null) {
+          if (readCp060SemanticEntry(connection.db, action.candidate_key) !== null) {
             violations.push(`${action.action_id}: bootstrap candidate already exists`);
           }
-          if (semanticAbsenceGuardCount(connection.db, action.absence_guard) !== action.absence_guard.expected_before_count) {
+          if (cp060SemanticAbsenceGuardCount(connection.db, action.absence_guard) !== action.absence_guard.expected_before_count) {
             violations.push(`${action.action_id}: bootstrap absence guard mismatch`);
           }
         } else if (action.expected_before !== null) {
-          const live = readSemanticEntry(connection.db, action.expected_before.entry_id);
+          const live = readCp060SemanticEntry(connection.db, action.expected_before.entry_id);
           if (JSON.stringify(live) !== JSON.stringify(action.expected_before)) {
             violations.push(`${action.action_id}: NO_ACTION expected-before mismatch`);
           }
         } else {
-          if (readSemanticEntry(connection.db, action.absence_entry_id!) !== null) {
+          if (readCp060SemanticEntry(connection.db, action.absence_entry_id!) !== null) {
             violations.push(`${action.action_id}: NO_ACTION bound entry unexpectedly exists`);
           }
-          if (semanticAbsenceGuardCount(connection.db, action.absence_guard!) !== action.absence_guard!.expected_before_count) {
+          if (cp060SemanticAbsenceGuardCount(connection.db, action.absence_guard!) !== action.absence_guard!.expected_before_count) {
             violations.push(`${action.action_id}: NO_ACTION scoped absence guard mismatch`);
           }
         }
@@ -3058,11 +4028,22 @@ function sameEvidenceFootprint<T>(actual: readonly T[], expected: readonly T[]):
   return JSON.stringify(canonical(actual)) === JSON.stringify(canonical(expected));
 }
 
+function sameCanonicalJson(actual: unknown, expected: unknown): boolean {
+  const canonical = (value: unknown): unknown => Array.isArray(value)
+    ? value.map(canonical)
+    : value && typeof value === 'object'
+      ? Object.fromEntries(Object.entries(value as Record<string, unknown>)
+          .sort(([a], [b]) => compareText(a, b))
+          .map(([key, child]) => [key, canonical(child)]))
+      : value;
+  return JSON.stringify(canonical(actual)) === JSON.stringify(canonical(expected));
+}
+
 function evidenceAuthority(plan: SemanticPlan): Pick<SemanticHistoryFootprintRow, 'actor_type' | 'actor_id' | 'session_id'> {
   return {
-    actor_type: plan.executor_authority.expected_audit_actor_type,
-    actor_id: plan.executor_authority.expected_audit_actor_id,
-    session_id: plan.executor_authority.expected_audit_session_id,
+    actor_type: 'agent',
+    actor_id: plan.director_attribution.on_behalf_of_actor_id,
+    session_id: plan.director_attribution.on_behalf_of_session_id,
   };
 }
 
@@ -3241,6 +4222,239 @@ function validateBootstrapEvidenceFootprint(
     sameEvidenceFootprint(readAuditFootprint(db, result.audit_ids), audit);
 }
 
+function expectedCoreCompactSummary(content: string): string {
+  if (Math.ceil(content.length / 4) <= COMPACT_SUMMARY_PASSTHROUGH_TOKENS) return content;
+  const words = content.split(/\s+/u);
+  if (words.length <= 100) return content;
+  const sentences = content.match(/[^.!?]+[.!?]+/gu) ?? [content];
+  let summary = '';
+  let wordCount = 0;
+  for (const sentence of sentences) {
+    const sentenceWords = sentence.trim().split(/\s+/u).length;
+    if (wordCount + sentenceWords > 100 && summary.length > 0) break;
+    summary += `${summary.length > 0 ? ' ' : ''}${sentence.trim()}`;
+    wordCount += sentenceWords;
+  }
+  return summary.length > 0 ? summary : content.substring(0, 200).trim();
+}
+
+function validSqliteUtcTimestamp(value: unknown): boolean {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/u.test(value)) return false;
+  return Number.isFinite(Date.parse(`${value.replace(' ', 'T')}Z`));
+}
+
+function sqliteTimestampWithinAction(value: unknown, result: SemanticActionResult): boolean {
+  if (!validSqliteUtcTimestamp(value)) return false;
+  const observed = Date.parse(`${String(value).replace(' ', 'T')}Z`);
+  if (result.core_calls.length === 0 || result.terminal_outcome === 'RECOVERED_COMMIT') {
+    // A recovered action's original start time is unknowable, but a claimed
+    // governed timestamp still cannot post-date the recovery observation.
+    return observed <= Date.parse(result.completed_at) + 1000;
+  }
+  return observed >= Date.parse(result.started_at) - 1000 && observed <= Date.parse(result.completed_at) + 1000;
+}
+
+function validateCompleteSupersedePredecessorRow(
+  db: Database,
+  action: Extract<SemanticAction, { disposition: 'SUPERSEDE' }>,
+  result: SemanticActionResult,
+): string[] {
+  const row = queryGet<Record<string, unknown>>(db, 'SELECT * FROM state_entries WHERE entry_id = ?', action.expected_before.entry_id);
+  if (!row) return [`${action.action_id}: superseded predecessor row is missing`];
+  const violations: string[] = [];
+  const invalidTime = Date.parse(`${String(row.invalid_at).replace(' ', 'T')}Z`);
+  const modifiedTime = Date.parse(`${String(row.modified_at).replace(' ', 'T')}Z`);
+  if (row.invalid_at !== row.expired_at || !sqliteTimestampWithinAction(row.invalid_at, result) ||
+      !sqliteTimestampWithinAction(row.modified_at, result) || modifiedTime < invalidTime) {
+    violations.push(`${action.action_id}: predecessor invalid/expired/modified timestamp footprint mismatch`);
+  }
+  if (row.confidence_source !== 'bayesian') {
+    violations.push(`${action.action_id}: predecessor confidence_source is not governed-core bayesian`);
+  }
+  return violations;
+}
+
+function validateCompleteNewStateEntryRow(
+  db: Database,
+  plan: SemanticPlan,
+  action: SemanticAction,
+  result: SemanticActionResult,
+): string[] {
+  if (action.disposition !== 'SUPERSEDE' && action.disposition !== 'BOOTSTRAP') return [];
+  const entryId = action.disposition === 'SUPERSEDE' ? action.expected_successor_entry_id : action.candidate_key;
+  const approved = action.disposition === 'SUPERSEDE' ? action.approved_successor : action.approved_entry;
+  const row = queryGet<Record<string, unknown>>(db, 'SELECT * FROM state_entries WHERE entry_id = ?', entryId);
+  if (!row) return [`${action.action_id}: complete governed-core state row is missing`];
+  const barrier = plan.semantic_barriers.find(item => item.project_name === action.project_name)!;
+  const predecessor = action.disposition === 'SUPERSEDE'
+    ? queryGet<Record<string, unknown>>(db, 'SELECT * FROM state_entries WHERE entry_id = ?', action.expected_before.entry_id)
+    : null;
+  const metadataIncomplete = action.disposition === 'SUPERSEDE' && result.terminal_outcome === 'SUPERSEDED_METADATA_INCOMPLETE';
+  const tags = metadataIncomplete && action.disposition === 'SUPERSEDE' ? action.inherited_tags : approved.tags;
+  const expected: Record<string, unknown> = {
+    entry_id: entryId,
+    type: approved.type,
+    section: approved.section,
+    title: approved.title,
+    content: approved.content,
+    compact_summary: expectedCoreCompactSummary(approved.content),
+    estimated_tokens: Math.ceil(approved.content.length / 4),
+    valid_at: null,
+    invalid_at: null,
+    expired_at: null,
+    executor_session_id: null,
+    director_session_id: plan.director_attribution.on_behalf_of_session_id,
+    actor_type: 'agent',
+    actor_id: plan.director_attribution.on_behalf_of_actor_id,
+    subject_type: approved.subject_type,
+    subject_id: approved.subject_id,
+    epistemic_status: approved.epistemic_status,
+    foundational: approved.foundational ? 1 : 0,
+    confidence: approved.confidence,
+    confidence_source: 'explicit',
+    merge_generation: 0,
+    injection_priority: approved.injection_priority,
+    version: metadataIncomplete ? 1 : approved.version,
+    supersedes_id: predecessor?.id ?? null,
+    supersession_reason: action.disposition === 'SUPERSEDE' ? action.reason : null,
+    times_derived: 1,
+    storage_strength: 0.5,
+    retrieval_strength: 1,
+    last_accessed_at: null,
+    access_count: 0,
+    avg_access_spacing_days: null,
+    access_utility_sum: 0,
+    twu: 0,
+    twem: 0,
+    last_twu_session_index: null,
+    last_useful_accessed_at: null,
+    avg_useful_spacing_days: null,
+    negative_feedback_count: 0,
+    created_session_index: null,
+    last_useful_accessed_session_index: null,
+    avg_session_gap: null,
+    preserve_until: predecessor?.preserve_until ?? null,
+    tags: tags.length > 0 ? JSON.stringify(tags) : null,
+    triggers: predecessor?.triggers ?? null,
+    content_hash: approved.content_hash,
+    embedding_status: 'pending',
+    metadata: approved.metadata_json,
+  };
+  const observed = { ...row };
+  const internalId = Number(observed.id);
+  const createdAt = observed.created_at;
+  const modifiedAt = observed.modified_at;
+  delete observed.id;
+  delete observed.created_at;
+  delete observed.modified_at;
+  const violations: string[] = [];
+  if (!Number.isSafeInteger(internalId) || internalId <= barrier.state_entries_max_id) {
+    violations.push(`${action.action_id}: governed-core state row internal ID is outside the approved append range`);
+  }
+  if (!sqliteTimestampWithinAction(createdAt, result) || !sqliteTimestampWithinAction(modifiedAt, result) ||
+      Date.parse(`${String(modifiedAt).replace(' ', 'T')}Z`) < Date.parse(`${String(createdAt).replace(' ', 'T')}Z`)) {
+    violations.push(`${action.action_id}: governed-core state row timestamp contract mismatch`);
+  }
+  if (!sameCanonicalJson(observed, expected)) {
+    violations.push(`${action.action_id}: governed-core state row contains an unapproved column value`);
+  }
+  return violations;
+}
+
+function validateCompleteEvidenceRows(
+  db: Database,
+  action: SemanticAction,
+  result: SemanticActionResult,
+): string[] {
+  const violations: string[] = [];
+  const validateCreatedAt = (value: unknown, label: string): void => {
+    if (!sqliteTimestampWithinAction(value, result)) violations.push(`${action.action_id}: ${label} created_at is outside the governed action bounds`);
+  };
+  if (result.history_ids.length > 0) {
+    const placeholders = result.history_ids.map(() => '?').join(', ');
+    const rows = queryAll<Record<string, unknown>>(db,
+      `SELECT h.* FROM state_history h WHERE h.id IN (${placeholders}) ORDER BY h.id`, ...result.history_ids);
+    if (rows.length !== result.history_ids.length) violations.push(`${action.action_id}: history evidence row set is incomplete`);
+    const ids = rows.map(row => Number(row.id));
+    if (!sameNumberSet(ids, result.history_ids)) violations.push(`${action.action_id}: history evidence IDs differ from result`);
+    const byEntry = new Map<number, Record<string, unknown>[]>();
+    for (const row of rows) {
+      validateCreatedAt(row.created_at, 'history');
+      const expectedKeys = ['id','state_entry_id','action','sequence_number','field_changed','old_value','new_value','change_reason','actor_type','actor_id','session_id','created_at'];
+      if (JSON.stringify(Object.keys(row).sort(compareText)) !== JSON.stringify(expectedKeys.sort(compareText))) {
+        violations.push(`${action.action_id}: history evidence schema/column set mismatch`);
+      }
+      const key = Number(row.state_entry_id);
+      const list = byEntry.get(key) ?? [];
+      list.push(row);
+      byEntry.set(key, list);
+    }
+    for (const [entryInternalId, entryRows] of byEntry) {
+      const excluded = result.history_ids.map(() => '?').join(', ');
+      const prior = queryGet<{ value: number }>(db,
+        `SELECT COALESCE(MAX(sequence_number),0) AS value FROM state_history WHERE state_entry_id=? AND id NOT IN (${excluded})`,
+        entryInternalId, ...result.history_ids,
+      )?.value ?? 0;
+      entryRows.sort((a, b) => Number(a.id) - Number(b.id));
+      entryRows.forEach((row, index) => {
+        if (Number(row.sequence_number) !== prior + index + 1) {
+          violations.push(`${action.action_id}: history sequence_number is not the exact governed append sequence`);
+        }
+      });
+    }
+  }
+  if (result.audit_ids.length > 0) {
+    const placeholders = result.audit_ids.map(() => '?').join(', ');
+    const rows = queryAll<Record<string, unknown>>(db,
+      `SELECT a.* FROM write_audit_log a WHERE a.id IN (${placeholders}) ORDER BY a.id`, ...result.audit_ids);
+    if (rows.length !== result.audit_ids.length || !sameNumberSet(rows.map(row => Number(row.id)), result.audit_ids)) {
+      violations.push(`${action.action_id}: audit evidence row set differs from result`);
+    }
+    for (const row of rows) {
+      validateCreatedAt(row.created_at, 'audit');
+      const expectedProposed = action.disposition === 'BOOTSTRAP' && row.action === 'CREATE'
+        ? action.approved_entry.content
+        : null;
+      if (row.proposed_content !== expectedProposed || row.existing_content !== null || row.similarity_score !== null) {
+        violations.push(`${action.action_id}: audit evidence contains non-core proposal/similarity values`);
+      }
+      const expectedKeys = ['id','action','target_state_entry_id','proposed_content','existing_content','similarity_score','decision_reason','actor_type','actor_id','session_id','processing_tier','created_at'];
+      if (JSON.stringify(Object.keys(row).sort(compareText)) !== JSON.stringify(expectedKeys.sort(compareText))) {
+        violations.push(`${action.action_id}: audit evidence schema/column set mismatch`);
+      }
+    }
+  }
+  if (action.disposition === 'SUPERSEDE' && result.disposition === 'SUPERSEDE') {
+    const row = queryGet<Record<string, unknown>>(db, 'SELECT * FROM state_lineage WHERE id = ?', result.lineage.id);
+    const predecessorId = queryGet<{ id: number }>(db, 'SELECT id FROM state_entries WHERE entry_id = ?', action.expected_before.entry_id)?.id;
+    const successorId = queryGet<{ id: number }>(db, 'SELECT id FROM state_entries WHERE entry_id = ?', action.expected_successor_entry_id)?.id;
+    if (!row || Number(row.synthesized_state_entry_id) !== successorId || Number(row.source_state_entry_id) !== predecessorId ||
+        row.source_session_id !== action.approved_successor.director_session_id || row.contribution_type !== 'primary') {
+      violations.push(`${action.action_id}: complete lineage row footprint mismatch`);
+    } else {
+      validateCreatedAt(row.created_at, 'lineage');
+      const expectedKeys = ['id','synthesized_state_entry_id','source_state_entry_id','source_session_id','contribution_type','created_at'];
+      if (JSON.stringify(Object.keys(row).sort(compareText)) !== JSON.stringify(expectedKeys.sort(compareText))) {
+        violations.push(`${action.action_id}: lineage evidence schema/column set mismatch`);
+      }
+    }
+  }
+  return violations;
+}
+
+function validateCp060CompleteCoreFootprint(
+  db: Database,
+  plan: SemanticPlan,
+  action: SemanticAction,
+  result: SemanticActionResult,
+): string[] {
+  return [
+    ...(action.disposition === 'SUPERSEDE' ? validateCompleteSupersedePredecessorRow(db, action, result) : []),
+    ...validateCompleteNewStateEntryRow(db, plan, action, result),
+    ...validateCompleteEvidenceRows(db, action, result),
+  ];
+}
+
 function idsAboveBarrier(db: Database, table: 'state_entries' | 'state_history' | 'write_audit_log' | 'state_lineage', barrier: number): number[] {
   return queryAll<{ id: number }>(
     db,
@@ -3251,6 +4465,112 @@ function idsAboveBarrier(db: Database, table: 'state_entries' | 'state_history' 
 
 function sameNumberSet(actual: readonly number[], expected: Iterable<number>): boolean {
   return JSON.stringify(sortedNumbers(actual)) === JSON.stringify(sortedNumbers(expected));
+}
+
+/**
+ * Action-scoped, read-only validation used by the private executor immediately
+ * after each governed core call and when reconstructing a committed prefix.
+ * This is deliberately narrower than the aggregate semantic verifier.
+ */
+export function verifyCp060ActionLiveEffect(input: {
+  db: Database;
+  plan: SemanticPlan;
+  compiled: CompiledSemanticAction;
+  result: SemanticActionResult;
+}): string[] {
+  const { db, plan, compiled, result } = input;
+  const action = compiled.authority;
+  const barrier = plan.semantic_barriers.find(item => item.project_name === action.project_name);
+  const violations: string[] = [];
+  if (!barrier) return [`${action.action_id}: missing semantic barrier`];
+  if (
+    result.action_id !== action.action_id || result.disposition !== action.disposition ||
+    result.project_name !== action.project_name || result.project_uuid !== action.project_uuid ||
+    comparablePath(result.target_db_path) !== comparablePath(compiled.canonical_db_path)
+  ) violations.push(`${action.action_id}: result identity differs from compiled action`);
+  const started = Date.parse(result.started_at);
+  const completed = Date.parse(result.completed_at);
+  if (!Number.isFinite(started) || !Number.isFinite(completed) || completed < started) {
+    violations.push(`${action.action_id}: invalid action timing bounds`);
+  }
+  for (let index = 0; index < result.core_calls.length; index++) {
+    const call = result.core_calls[index]!;
+    if (call.ordinal !== index && !(action.disposition === 'SUPERSEDE' && call.ordinal === 1 && result.core_calls.length === 1)) {
+      violations.push(`${action.action_id}: core call ordinal/order mismatch`);
+    }
+    const callStart = Date.parse(call.started_at);
+    const callEnd = Date.parse(call.completed_at);
+    if (callEnd < callStart || callStart < started || callEnd > completed) {
+      violations.push(`${action.action_id}: core call timing escapes action bounds`);
+    }
+  }
+  for (const id of result.history_ids) if (id <= barrier.state_history_max_id) violations.push(`${action.action_id}: stale history evidence ID`);
+  for (const id of result.audit_ids) if (id <= barrier.write_audit_log_max_id) violations.push(`${action.action_id}: stale audit evidence ID`);
+
+  if (action.disposition === 'UPDATE' && result.disposition === 'UPDATE') {
+    const live = readCp060SemanticEntry(db, action.expected_after.entry_id);
+    if (!sameCanonicalJson(live, action.expected_after) ||
+        !sameCanonicalJson(result.before, action.expected_before) ||
+        !sameCanonicalJson(result.after, action.expected_after)) {
+      violations.push(`${action.action_id}: UPDATE exact state mismatch`);
+    }
+    if (!validateUpdateEvidenceFootprint(db, action, result, plan)) violations.push(`${action.action_id}: UPDATE evidence mismatch`);
+    if (result.history_ids.length !== 2 || result.audit_ids.length !== 1) violations.push(`${action.action_id}: UPDATE evidence cardinality mismatch`);
+  } else if (action.disposition === 'SUPERSEDE' && result.disposition === 'SUPERSEDE') {
+    const inspection = inspectCp060SupersedeRecoveryState(db, plan, action, barrier);
+    const expectedState = result.terminal_outcome === 'SUPERSEDED_METADATA_INCOMPLETE' ? 'METADATA_INCOMPLETE' : 'COMPLETE';
+    if (inspection.state !== expectedState) violations.push(`${action.action_id}: SUPERSEDE recovery state mismatch`);
+    const evidenceValid = expectedState === 'COMPLETE'
+      ? validateSupersedeEvidenceFootprint(db, action, result, plan)
+      : validateSupersedeBaseEvidenceFootprint(db, action, result, plan);
+    if (!evidenceValid) violations.push(`${action.action_id}: SUPERSEDE evidence mismatch`);
+    const expectedHistory = expectedState === 'COMPLETE' ? 3 : 2;
+    const expectedAudit = expectedState === 'COMPLETE' ? 3 : 2;
+    if (result.history_ids.length !== expectedHistory || result.audit_ids.length !== expectedAudit) {
+      violations.push(`${action.action_id}: SUPERSEDE evidence cardinality mismatch`);
+    }
+    if (result.lineage.id <= barrier.state_lineage_max_id || !result.lineage.exists) {
+      violations.push(`${action.action_id}: SUPERSEDE lineage evidence mismatch`);
+    }
+  } else if (action.disposition === 'BOOTSTRAP' && result.disposition === 'BOOTSTRAP') {
+    const live = readCp060SemanticEntry(db, action.candidate_key);
+    const expected = { ...action.approved_entry, entry_id: action.candidate_key, invalid_at: null };
+    if (!sameCanonicalJson(live, expected) || !sameCanonicalJson(result.after, expected)) {
+      violations.push(`${action.action_id}: BOOTSTRAP exact state mismatch`);
+    }
+    if (!validateBootstrapEvidenceFootprint(db, action, result, plan)) violations.push(`${action.action_id}: BOOTSTRAP evidence mismatch`);
+    if (result.history_ids.length !== 1 || result.audit_ids.length !== 1) violations.push(`${action.action_id}: BOOTSTRAP evidence cardinality mismatch`);
+  } else if (action.disposition === 'NO_ACTION' && result.disposition === 'NO_ACTION') {
+    const live = action.expected_before
+      ? readCp060SemanticEntry(db, action.expected_before.entry_id)
+      : readCp060SemanticEntry(db, action.absence_entry_id!);
+    if (JSON.stringify(live) !== JSON.stringify(action.expected_before) || result.history_ids.length || result.audit_ids.length || result.core_calls.length) {
+      violations.push(`${action.action_id}: NO_ACTION is not exact zero-call state`);
+    }
+  } else {
+    violations.push(`${action.action_id}: result disposition mismatch`);
+  }
+
+  const affectedEntryIds = action.disposition === 'SUPERSEDE'
+    ? [action.expected_before.entry_id, action.expected_successor_entry_id]
+    : action.disposition === 'BOOTSTRAP'
+      ? [action.candidate_key]
+      : action.expected_before ? [action.expected_before.entry_id] : [];
+  for (const entryId of affectedEntryIds) {
+    const row = queryGet<{ id: number; embedding_status: string }>(db, 'SELECT id, embedding_status FROM state_entries WHERE entry_id = ?', entryId);
+    if (!row) continue;
+    const fts = queryGet<{ cnt: number }>(db, 'SELECT COUNT(*) AS cnt FROM state_entries_fts WHERE rowid = ?', row.id)?.cnt ?? 0;
+    if (fts !== 1) violations.push(`${action.action_id}: FTS logical row missing for ${entryId}`);
+    if ((action.disposition === 'SUPERSEDE' && entryId === action.expected_successor_entry_id) || action.disposition === 'BOOTSTRAP') {
+      if (row.embedding_status !== 'pending') violations.push(`${action.action_id}: new entry is not pending embedding`);
+      try {
+        const vec = queryGet<{ cnt: number }>(db, 'SELECT COUNT(*) AS cnt FROM vec_state_entries WHERE rowid = ?', row.id)?.cnt ?? 0;
+        if (vec !== 0) violations.push(`${action.action_id}: new entry unexpectedly has vec row`);
+      } catch { /* no vec table means no new vec row */ }
+    }
+  }
+  violations.push(...validateCp060CompleteCoreFootprint(db, plan, action, result));
+  return [...new Set(violations)];
 }
 
 function predecessorMatchesApprovedTransition(
@@ -3273,7 +4593,6 @@ function predecessorMatchesApprovedTransition(
 function successorCoreMatchesApproved(
   live: SemanticEntryExpectation,
   action: Extract<SemanticAction, { disposition: 'SUPERSEDE' }>,
-  executorSessionId: string,
 ): boolean {
   const approved = action.approved_successor;
   return live.invalid_at === null &&
@@ -3290,7 +4609,8 @@ function successorCoreMatchesApproved(
     live.confidence === approved.confidence &&
     live.actor_type === approved.actor_type &&
     live.actor_id === approved.actor_id &&
-    live.executor_session_id === executorSessionId &&
+    live.executor_session_id === null &&
+    approved.executor_session_id === null &&
     live.director_session_id === approved.director_session_id;
 }
 
@@ -3307,21 +4627,19 @@ function successorMatchesRecoverableBase(
 
 export interface SupersedeRecoveryInspection {
   action_id: string;
-  state: 'COMPLETE' | 'RECOVERABLE' | 'NOT_RECOVERABLE';
+  state: 'COMPLETE' | 'METADATA_INCOMPLETE' | 'NOT_RECOVERABLE';
   violations: string[];
-  executor_session_id: string | null;
 }
 
-function inspectSupersedeRecoveryState(
+export function inspectCp060SupersedeRecoveryState(
   db: Database,
   plan: SemanticPlan,
   action: Extract<SemanticAction, { disposition: 'SUPERSEDE' }>,
   barrier: z.infer<typeof semanticBarrierSchema>,
 ): SupersedeRecoveryInspection {
-  const predecessor = readSemanticEntry(db, action.expected_before.entry_id);
-  const successor = readSemanticEntry(db, action.expected_successor_entry_id);
+  const predecessor = readCp060SemanticEntry(db, action.expected_before.entry_id);
+  const successor = readCp060SemanticEntry(db, action.expected_successor_entry_id);
   const violations: string[] = [];
-  const executorSessionId = successor?.executor_session_id ?? null;
   const lineageRows = queryAll<{ id: number; contribution_type: string; source_session_id: string | null }>(db,
     `SELECT sl.id, sl.contribution_type, sl.source_session_id
        FROM state_lineage sl
@@ -3337,15 +4655,11 @@ function inspectSupersedeRecoveryState(
     predecessor,
     action.approved_predecessor_after,
   );
-  const successorCoreValid = successor !== null && executorSessionId !== null && successorCoreMatchesApproved(
-    successor,
-    action,
-    executorSessionId,
-  );
+  const successorCoreValid = successor !== null && successorCoreMatchesApproved(successor, action);
   const lineageValid = lineageRows.length === 1 &&
     lineageRows[0]!.id > barrier.state_lineage_max_id &&
     lineageRows[0]!.contribution_type === 'primary' &&
-    lineageRows[0]!.source_session_id === plan.executor_authority.expected_audit_session_id;
+    lineageRows[0]!.source_session_id === plan.director_attribution.on_behalf_of_session_id;
   const successorCount = queryGet<{ cnt: number }>(db,
     `SELECT COUNT(*) AS cnt FROM state_entries
       WHERE supersedes_id = (SELECT id FROM state_entries WHERE entry_id = ?)`,
@@ -3380,11 +4694,7 @@ function inspectSupersedeRecoveryState(
   if (successorCount !== 1) violations.push('successor count mismatch');
   if (currentProfileCount !== 1) violations.push('current target profile count mismatch');
 
-  const complete = successor !== null && executorSessionId !== null && entryMatchesTemplate(
-    successor,
-    action.approved_successor,
-    executorSessionId,
-  );
+  const complete = successor !== null && entryMatchesTemplate(successor, action.approved_successor);
   if (complete && !completeEvidenceValid) {
     violations.push('complete supersession evidence mismatch');
   } else if (!complete && !baseEvidenceValid) {
@@ -3394,9 +4704,8 @@ function inspectSupersedeRecoveryState(
     successorMatchesRecoverableBase(successor, action) && !complete && baseEvidenceValid;
   return {
     action_id: action.action_id,
-    state: complete && violations.length === 0 ? 'COMPLETE' : recoverable ? 'RECOVERABLE' : 'NOT_RECOVERABLE',
+    state: complete && violations.length === 0 ? 'COMPLETE' : recoverable ? 'METADATA_INCOMPLETE' : 'NOT_RECOVERABLE',
     violations,
-    executor_session_id: executorSessionId,
   };
 }
 
@@ -3424,27 +4733,121 @@ export function inspectSupersedeRecovery(input: {
       expectedProjectUuid: action.project_uuid,
       expectedSchemaVersion: target.expected_schema_version,
     });
-    return inspectSupersedeRecoveryState(connection.db, planArtifact.value, action, barrier);
+    return inspectCp060SupersedeRecoveryState(connection.db, planArtifact.value, action, barrier);
   } finally {
     closeExactSnapshotConnection(connection);
   }
 }
 
+// performance.now() and wall-clock timestamps are sampled independently around
+// async SQLite calls. Permit only a small accounting tolerance for that sampling
+// skew; it is not authority to overlap or reorder calls.
+const CP060_ATTEMPT_TIMER_TOLERANCE_MS = 250;
+
+function verifyCp060AttemptExecutionRelationships(input: {
+  attempts: readonly SemanticAttempt[];
+  orderedActionIds: readonly string[];
+  finalExecutionId: string;
+}): string[] {
+  const violations: string[] = [];
+  const byExecution = new Map<string, SemanticAttempt[]>();
+  for (const attempt of input.attempts) {
+    const group = byExecution.get(attempt.execution_id) ?? [];
+    group.push(attempt);
+    byExecution.set(attempt.execution_id, group);
+  }
+
+  for (const [executionId, unsorted] of byExecution) {
+    const attempts = [...unsorted].sort((a, b) => a.attempt_order - b.attempt_order);
+    const actionIds = attempts.map(attempt => attempt.action_id);
+    const expectedPrefix = input.orderedActionIds.slice(0, attempts.length);
+    const isFinal = executionId === input.finalExecutionId;
+    if (JSON.stringify(actionIds) !== JSON.stringify(expectedPrefix) ||
+        (isFinal && actionIds.length !== input.orderedActionIds.length)) {
+      violations.push(`${executionId}: execution action sequence is not the exact ${isFinal ? 'full packet' : 'packet prefix'}`);
+    }
+
+    const process = attempts[0]?.process;
+    if (!process) continue;
+    if (Date.parse(process.process_started_at) > Date.parse(attempts[0]!.started_at)) {
+      violations.push(`${executionId}: process starts after its first attempt`);
+    }
+
+    let priorAttemptEnd = Number.NEGATIVE_INFINITY;
+    for (const attempt of attempts) {
+      const attemptStart = Date.parse(attempt.started_at);
+      const attemptEnd = Date.parse(attempt.completed_at);
+      if (attemptStart < priorAttemptEnd) {
+        violations.push(`${attempt.action_id}: attempts within execution overlap or are not chronological`);
+      }
+      priorAttemptEnd = attemptEnd;
+
+      let priorOrdinal = -1;
+      let priorCallEnd = Number.NEGATIVE_INFINITY;
+      let callDurationSum = 0;
+      for (const call of attempt.core_calls) {
+        const callStart = Date.parse(call.started_at);
+        const callEnd = Date.parse(call.completed_at);
+        if (call.ordinal <= priorOrdinal || callStart < priorCallEnd || callStart < attemptStart || callEnd > attemptEnd ||
+            callEnd < callStart || call.monotonic_duration_ms > attempt.monotonic_duration_ms + CP060_ATTEMPT_TIMER_TOLERANCE_MS) {
+          violations.push(`${attempt.action_id}: core calls violate ordinal/temporal/duration relations`);
+        }
+        priorOrdinal = call.ordinal;
+        priorCallEnd = callEnd;
+        callDurationSum += call.monotonic_duration_ms;
+      }
+      if (callDurationSum > attempt.monotonic_duration_ms + CP060_ATTEMPT_TIMER_TOLERANCE_MS) {
+        violations.push(`${attempt.action_id}: sequential core-call durations exceed attempt duration tolerance`);
+      }
+    }
+  }
+  return violations;
+}
+
 export function verifySemanticDatabase(input: {
+  structuredPlanBytes: Uint8Array;
   semanticPlanBytes: Uint8Array;
   approvedSemanticPlanSha256: string;
   semanticResultsBytes: Uint8Array;
   targetsBytes: Uint8Array;
+  snapshotsBytes: Uint8Array;
+  semanticExecutionInputBytes: Uint8Array;
+  runnerSourceBytes: Uint8Array;
+  documentaryContractBytes: Uint8Array;
+  frozenMarkdownBaselineBytes: Uint8Array;
+  attemptDirectory: string;
 }): SemanticVerificationResult {
+  const structured = parseStructuredPlan(input.structuredPlanBytes);
   const planArtifact = parseSemanticPlan(input.semanticPlanBytes);
   if (planArtifact.sha256 !== input.approvedSemanticPlanSha256) {
     throw new AgentIdentityValidationError('approved semantic-plan digest mismatch');
   }
   const resultsArtifact = parseSemanticResults(input.semanticResultsBytes);
   const targetsArtifact = parseTargetsManifest(input.targetsBytes);
+  const snapshotsArtifact = parseSnapshotsManifest(input.snapshotsBytes);
+  const packetArtifact = parseSemanticExecutionInput(input.semanticExecutionInputBytes);
+  const runnerArtifact = parseRunnerSourceManifest(input.runnerSourceBytes);
+  const documentaryArtifact = parseDocumentaryContractManifest(input.documentaryContractBytes);
+  const frozenArtifact = parseFrozenMarkdownBaseline(input.frozenMarkdownBaselineBytes);
   validateSemanticPlanAgainstTargets(planArtifact.value, targetsArtifact.value);
-  if (resultsArtifact.value.semantic_plan_sha256 !== planArtifact.sha256) {
-    throw new AgentIdentityValidationError('semantic results bind a different plan digest');
+  for (const [actual, expected, label] of [
+    [resultsArtifact.value.structured_plan_sha256, structured.sha256, 'results/structured plan'],
+    [resultsArtifact.value.semantic_plan_sha256, planArtifact.sha256, 'results/semantic plan'],
+    [resultsArtifact.value.targets_sha256, targetsArtifact.sha256, 'results/targets'],
+    [resultsArtifact.value.snapshots_sha256, snapshotsArtifact.sha256, 'results/snapshots'],
+    [resultsArtifact.value.semantic_execution_input_sha256, packetArtifact.sha256, 'results/packet'],
+    [resultsArtifact.value.runner_source_sha256, runnerArtifact.sha256, 'results/runner'],
+    [structured.value.semantic_plan_sha256, planArtifact.sha256, 'structured/semantic plan'],
+    [structured.value.semantic_execution_input_sha256, packetArtifact.sha256, 'structured/packet'],
+    [structured.value.runner_source_sha256, runnerArtifact.sha256, 'structured/runner'],
+    [structured.value.documentary_contract_sha256, documentaryArtifact.sha256, 'structured/documentary'],
+    [structured.value.frozen_markdown_baseline_sha256, frozenArtifact.sha256, 'structured/frozen'],
+    [packetArtifact.value.semantic_plan_sha256, planArtifact.sha256, 'packet/semantic plan'],
+    [packetArtifact.value.targets_sha256, targetsArtifact.sha256, 'packet/targets'],
+    [packetArtifact.value.snapshots_sha256, snapshotsArtifact.sha256, 'packet/snapshots'],
+    [packetArtifact.value.runner_source_sha256, runnerArtifact.sha256, 'packet/runner'],
+  ] as const) {
+    if (actual !== expected) throw new AgentIdentityValidationError(`${label} digest mismatch`);
   }
   if (JSON.stringify(resultsArtifact.value.director_attribution) !== JSON.stringify(planArtifact.value.director_attribution)) {
     throw new AgentIdentityValidationError('semantic results attribution does not match approved authority');
@@ -3456,6 +4859,181 @@ export function verifySemanticDatabase(input: {
   }
 
   const violations: string[] = [];
+  const approvedOrder = packetArtifact.value.ordered_actions.map(action => action.action_id);
+  const resultOrder = resultsArtifact.value.results.map(result => result.action_id);
+  if (JSON.stringify(resultOrder) !== JSON.stringify(approvedOrder)) {
+    violations.push('semantic results do not preserve exact packet/action total order');
+  }
+  const evidence = readCp060AttemptEvidenceDirectory({ directory: input.attemptDirectory });
+  if (!sameCanonicalJson(evidence.attempts, resultsArtifact.value.attempts)) {
+    violations.push('semantic aggregate attempts are not the exact plan-bound attempt-directory artifacts');
+  }
+  if (!sameCanonicalJson(evidence.manifest, resultsArtifact.value.attempt_manifest)) {
+    violations.push('semantic aggregate attempt manifest does not exactly enumerate the attempt directory');
+  }
+  violations.push(...verifyCp060AttemptExecutionRelationships({
+    attempts: evidence.attempts,
+    orderedActionIds: approvedOrder,
+    finalExecutionId: resultsArtifact.value.execution_id,
+  }));
+  const compiledById = new Map(packetArtifact.value.ordered_actions.map(action => [action.action_id, action]));
+  const projectsByName = new Map(structured.value.projects.map(project => [project.project_name, project]));
+  const latestSuccessByAction = new Map<string, SemanticAttempt>();
+  const processByExecutionId = new Map<string, SemanticAttempt['process']>();
+  for (const attempt of evidence.attempts) {
+    const executionProcess = processByExecutionId.get(attempt.execution_id);
+    if (executionProcess && !sameCanonicalJson(executionProcess, attempt.process)) {
+      violations.push(`${attempt.action_id}: attempts sharing execution_id disagree on process identity`);
+    } else if (!executionProcess) {
+      processByExecutionId.set(attempt.execution_id, attempt.process);
+    }
+    const compiled = compiledById.get(attempt.action_id);
+    const project = projectsByName.get(attempt.project_name);
+    if (!compiled || !project) {
+      violations.push(`${attempt.action_id}: attempt does not identify an approved packet action/project`);
+      continue;
+    }
+    if (attempt.action_ids.length !== 1 || attempt.action_ids[0] !== compiled.action_id) {
+      violations.push(`${attempt.action_id}: attempt action-id evidence mismatch`);
+    }
+    for (const [field, expected] of [
+      ['run_id', resultsArtifact.value.run_id],
+      ['semantic_plan_sha256', resultsArtifact.value.semantic_plan_sha256],
+      ['structured_plan_sha256', resultsArtifact.value.structured_plan_sha256],
+      ['targets_sha256', resultsArtifact.value.targets_sha256],
+      ['snapshots_sha256', resultsArtifact.value.snapshots_sha256],
+      ['semantic_execution_input_sha256', resultsArtifact.value.semantic_execution_input_sha256],
+      ['runner_source_sha256', resultsArtifact.value.runner_source_sha256],
+      ['frozen_markdown_baseline_sha256', frozenArtifact.sha256],
+      ['documentary_contract_sha256', documentaryArtifact.sha256],
+    ] as const) {
+      if (attempt[field] !== expected) violations.push(`${attempt.action_id}: attempt ${field} authority mismatch`);
+    }
+    if (attempt.disposition !== compiled.disposition || attempt.project_uuid !== compiled.project_uuid ||
+        comparablePath(attempt.target_db_path) !== comparablePath(compiled.canonical_db_path) ||
+        !sameCanonicalJson(attempt.target_file_identity, project.source_file_identity) ||
+        attempt.packet_action_sha256 !== sha256ExactBytes(serializeDeterministicJson(compiled)) ||
+        !sameCanonicalJson(attempt.expected_effects, compiled.expected_stable_effects)) {
+      violations.push(`${attempt.action_id}: attempt target/action/effect authority mismatch`);
+    }
+    const attemptStart = Date.parse(attempt.started_at);
+    const attemptEnd = Date.parse(attempt.completed_at);
+    if (!Number.isFinite(attemptStart) || !Number.isFinite(attemptEnd) || attemptEnd < attemptStart) {
+      violations.push(`${attempt.action_id}: attempt timing is invalid`);
+    }
+    const seenOrdinals = new Set<number>();
+    for (const call of attempt.core_calls) {
+      const expected = compiled.core_calls.find(candidate => candidate.ordinal === call.ordinal);
+      if (!expected || expected.symbol !== call.symbol || seenOrdinals.has(call.ordinal) ||
+          Date.parse(call.started_at) < attemptStart || Date.parse(call.completed_at) > attemptEnd ||
+          Date.parse(call.completed_at) < Date.parse(call.started_at)) {
+        violations.push(`${attempt.action_id}: attempt core-call order/symbol/timing evidence mismatch`);
+      }
+      seenOrdinals.add(call.ordinal);
+    }
+    if (attempt.action_result === null) {
+      if (attempt.action_result_sha256 !== null || attempt.artifact_status !== 'FAILURE') {
+        violations.push(`${attempt.action_id}: null attempt result is not a typed failure`);
+      }
+    } else {
+      if (attempt.action_result_sha256 !== sha256ExactBytes(serializeDeterministicJson(attempt.action_result)))
+        violations.push(`${attempt.action_id}: attempt embedded result digest mismatch`);
+      if (attempt.action_result.action_id !== attempt.action_id || attempt.action_result.disposition !== attempt.disposition ||
+          attempt.action_result.project_name !== compiled.project_name ||
+          attempt.action_result.project_uuid !== compiled.project_uuid ||
+          comparablePath(attempt.action_result.target_db_path) !== comparablePath(compiled.canonical_db_path))
+        violations.push(`${attempt.action_id}: attempt embedded result identity mismatch`);
+      if (!sameCanonicalJson(attempt.action_result.core_calls, attempt.core_calls))
+        violations.push(`${attempt.action_id}: attempt embedded core-call evidence mismatch`);
+      if (Date.parse(attempt.action_result.started_at) < attemptStart || Date.parse(attempt.action_result.completed_at) > attemptEnd)
+        violations.push(`${attempt.action_id}: attempt embedded result timing mismatch`);
+    }
+    if (attempt.artifact_status === 'SUCCESS') {
+      if (attempt.post_call_classification !== 'COMPLETE' ||
+          attempt.action_result.terminal_outcome !== attempt.terminal_outcome) {
+        violations.push(`${attempt.action_id}: successful attempt does not prove exact COMPLETE state`);
+      }
+      latestSuccessByAction.set(attempt.action_id, attempt);
+    } else if (
+      (attempt.terminal_outcome === 'SUPERSEDED_METADATA_INCOMPLETE') !==
+      (attempt.post_call_classification === 'METADATA_INCOMPLETE')
+    ) {
+      violations.push(`${attempt.action_id}: failure outcome/post-call classification mismatch`);
+    }
+  }
+  for (const compiled of packetArtifact.value.ordered_actions) {
+    const attempt = latestSuccessByAction.get(compiled.action_id);
+    const result = resultsArtifact.value.results.find(item => item.action_id === compiled.action_id);
+    if (!attempt || !attempt.action_result || !result) {
+      violations.push(`${compiled.action_id}: no successful attempt proves the final result`);
+      continue;
+    }
+    if (!sameCanonicalJson(attempt.action_result, result)) {
+      violations.push(`${compiled.action_id}: final result is not derived from the latest successful attempt artifact`);
+    }
+    if (attempt.execution_id !== resultsArtifact.value.execution_id ||
+        !sameCanonicalJson(attempt.process, resultsArtifact.value.process)) {
+      violations.push(`${compiled.action_id}: final-result success is not bound to aggregate execution/process identity`);
+    }
+    const action = compiled.authority;
+    const compiledCalls = compileCoreCalls(planArtifact.value, action);
+    const expectedCalls = result.terminal_outcome === 'RECOVERED_COMMIT'
+      ? result.core_calls.length === 0 ? [] : compiledCalls.slice(-result.core_calls.length)
+      : result.terminal_outcome === 'SUPERSEDED_METADATA_INCOMPLETE'
+        ? compiledCalls.slice(0, result.core_calls.length)
+        : compiledCalls;
+    if (result.core_calls.length !== expectedCalls.length) {
+      violations.push(`${action.action_id}: governed core-call cardinality mismatch`);
+    }
+    for (let index = 0; index < result.core_calls.length; index++) {
+      const actual = result.core_calls[index]!;
+      const expected = expectedCalls[index];
+      if (!expected || actual.symbol !== expected.symbol || actual.ordinal !== expected.ordinal) {
+        violations.push(`${action.action_id}: governed core-call symbol/order mismatch`);
+      }
+      if (actual.error !== null && result.terminal_outcome !== 'SUPERSEDED_METADATA_INCOMPLETE') {
+        violations.push(`${action.action_id}: completed result claims a governed core-call error`);
+      }
+      if (expected && actual.error === null) {
+        if (expected.symbol === 'updateEntry') {
+          const expectedEntryId = String(expected.input.entry_id);
+          const expectedVersion = result.disposition === 'SUPERSEDE'
+            ? result.successor_after.version
+            : result.disposition === 'UPDATE' ? result.after.version : null;
+          const expectedFields = result.disposition === 'SUPERSEDE' ? ['tags'] : ['tags', 'subject_id'];
+          const expectedHistoryId = result.disposition === 'SUPERSEDE'
+            ? result.history_ids.at(-1)
+            : result.history_ids[0];
+          if (!sameCanonicalJson(Object.keys(actual.output).sort(compareText), ['entry_id', 'fields_changed', 'history_id', 'version'].sort(compareText)) ||
+              actual.output.entry_id !== expectedEntryId || actual.output.version !== expectedVersion ||
+              !sameCanonicalJson(actual.output.fields_changed, expectedFields) ||
+              typeof actual.output.history_id !== 'number' || !Number.isSafeInteger(actual.output.history_id) ||
+              actual.output.history_id !== expectedHistoryId ||
+              'warnings' in actual.output) {
+            violations.push(`${action.action_id}: updateEntry core-output evidence mismatch`);
+          }
+        } else if (expected.symbol === 'supersedeEntry') {
+          if (!sameCanonicalJson(Object.keys(actual.output).sort(compareText), ['new_entry_id', 'old_entry_id', 'old_entry_invalidated_at', 'successor_metadata', 'compact_summary_status'].sort(compareText)) ||
+              actual.output.new_entry_id !== (action.disposition === 'SUPERSEDE' ? action.expected_successor_entry_id : null) ||
+              actual.output.old_entry_id !== String(expected.input.entry_id) ||
+              (result.disposition === 'SUPERSEDE' && actual.output.old_entry_invalidated_at !== result.predecessor_after.invalid_at) ||
+              actual.output.compact_summary_status !== (Math.ceil(String(expected.input.new_content).length / 4) <= COMPACT_SUMMARY_PASSTHROUGH_TOKENS ? 'content_passthrough' : 'pending')) {
+            violations.push(`${action.action_id}: supersedeEntry core-output evidence mismatch`);
+          }
+        } else if (!sameCanonicalJson(Object.keys(actual.output).sort(compareText), ['entry_id', 'action', 'similar_entry', 'compact_summary_status'].sort(compareText)) ||
+                   actual.output.entry_id !== (action.disposition === 'BOOTSTRAP' ? action.candidate_key : null) || actual.output.action !== 'CREATE' ||
+                   actual.output.similar_entry !== null ||
+                   actual.output.compact_summary_status !== (Math.ceil(String(expected.input.content).length / 4) <= COMPACT_SUMMARY_PASSTHROUGH_TOKENS ? 'content_passthrough' : 'pending')) {
+          violations.push(`${action.action_id}: writeEntry core-output evidence mismatch`);
+        }
+      }
+    }
+  }
+  const lastAttempt = evidence.attempts.at(-1);
+  if (!lastAttempt || lastAttempt.execution_id !== resultsArtifact.value.execution_id ||
+      !sameCanonicalJson(lastAttempt.process, resultsArtifact.value.process)) {
+    violations.push('semantic aggregate execution/process does not match the final persisted attempt');
+  }
   const recoveryRequiredActionIds: string[] = [];
   const beforeBarrierByProject = new Map(planArtifact.value.semantic_barriers.map(barrier => [barrier.project_name, barrier]));
   const afterBarrierByProject = new Map(resultsArtifact.value.barrier_after.map(barrier => [barrier.project_name, barrier]));
@@ -3478,7 +5056,13 @@ export function verifySemanticDatabase(input: {
   try {
     for (const action of planArtifact.value.actions) {
       const result = resultById.get(action.action_id);
-      if (!result || result.disposition !== action.disposition || result.project_name !== action.project_name) {
+      if (
+        !result ||
+        result.disposition !== action.disposition ||
+        result.project_name !== action.project_name ||
+        result.project_uuid !== action.project_uuid ||
+        comparablePath(result.target_db_path) !== comparablePath(action.db_path)
+      ) {
         violations.push(`${action.action_id}: missing or mismatched result`);
         continue;
       }
@@ -3493,6 +5077,25 @@ export function verifySemanticDatabase(input: {
         connections.set(action.db_path, connection);
       }
       const db = connection.db;
+      if (action.disposition === 'SUPERSEDE' && result.disposition === 'SUPERSEDE') {
+        const call = result.core_calls.find(item => item.symbol === 'supersedeEntry');
+        if (call) {
+          const predecessor = queryGet<{ preserve_until: string | null }>(db,
+            'SELECT preserve_until FROM state_entries WHERE entry_id = ?', action.expected_before.entry_id);
+          const expectedMetadata = {
+            type: { value: 'agent_state', source: 'explicit' },
+            injection_priority: { value: 'ALWAYS_LOADED', source: 'explicit' },
+            foundational: {
+              value: action.expected_before.foundational,
+              source: action.expected_before.foundational ? 'preserved' : 're-derived',
+            },
+            preserve_until: { value: predecessor?.preserve_until ?? null, source: 'inherited' },
+          };
+          if (!sameCanonicalJson(call.output.successor_metadata, expectedMetadata)) {
+            violations.push(`${action.action_id}: supersedeEntry successor_metadata evidence mismatch`);
+          }
+        }
+      }
       const beforeBarrier = beforeBarrierByProject.get(action.project_name)!;
       const projectHistory = setFor(expectedHistory, action.project_name);
       const projectAudit = setFor(expectedAudit, action.project_name);
@@ -3510,7 +5113,7 @@ export function verifySemanticDatabase(input: {
       }
 
       if (action.disposition === 'UPDATE' && result.disposition === 'UPDATE') {
-        const live = readSemanticEntry(db, action.expected_after.entry_id);
+        const live = readCp060SemanticEntry(db, action.expected_after.entry_id);
         if (JSON.stringify(result.before) !== JSON.stringify(action.expected_before)) {
           violations.push(`${action.action_id}: result before-state mismatch`);
         }
@@ -3524,8 +5127,8 @@ export function verifySemanticDatabase(input: {
         if (result.successor_entry_id !== action.expected_successor_entry_id) {
           violations.push(`${action.action_id}: result successor does not match approved successor ID`);
         }
-        const predecessor = readSemanticEntry(db, action.expected_before.entry_id);
-        const successor = readSemanticEntry(db, action.expected_successor_entry_id);
+        const predecessor = readCp060SemanticEntry(db, action.expected_before.entry_id);
+        const successor = readCp060SemanticEntry(db, action.expected_successor_entry_id);
         const lineageRows = successor === null ? [] : queryAll<{ id: number; contribution_type: string; source_session_id: string | null }>(db,
           `SELECT sl.id, sl.contribution_type, sl.source_session_id
              FROM state_lineage sl
@@ -3539,21 +5142,16 @@ export function verifySemanticDatabase(input: {
         const lineageValid = lineageRows.length === 1 &&
           lineageRows[0]!.id === result.lineage.id &&
           lineageRows[0]!.contribution_type === 'primary' &&
-          lineageRows[0]!.source_session_id === planArtifact.value.executor_authority.expected_audit_session_id;
+          lineageRows[0]!.source_session_id === planArtifact.value.director_attribution.on_behalf_of_session_id;
         const predecessorValid = predecessor !== null && predecessorMatchesApprovedTransition(
           action.expected_before,
           predecessor,
           action.approved_predecessor_after,
         );
-        const successorCoreValid = successor !== null && successorCoreMatchesApproved(
-          successor,
-          action,
-          resultsArtifact.value.executor_session_id,
-        );
+        const successorCoreValid = successor !== null && successorCoreMatchesApproved(successor, action);
         const successorComplete = successor !== null && successor.invalid_at === null && entryMatchesTemplate(
           successor,
           action.approved_successor,
-          resultsArtifact.value.executor_session_id,
         );
         const successorCount = queryGet<{ cnt: number }>(db,
           `SELECT COUNT(*) AS cnt FROM state_entries
@@ -3574,14 +5172,14 @@ export function verifySemanticDatabase(input: {
         }
         const baseEvidenceValid = validateSupersedeBaseEvidenceFootprint(db, action, result, planArtifact.value);
         const completeEvidenceValid = validateSupersedeEvidenceFootprint(db, action, result, planArtifact.value);
-        const liveRecovery = inspectSupersedeRecoveryState(db, planArtifact.value, action, beforeBarrier);
-        const narrowlyRecoverable = liveRecovery.state === 'RECOVERABLE';
+        const liveRecovery = inspectCp060SupersedeRecoveryState(db, planArtifact.value, action, beforeBarrier);
+        const narrowlyRecoverable = liveRecovery.state === 'METADATA_INCOMPLETE';
         if (
           narrowlyRecoverable
         ) {
           violations.push(`${action.action_id}: supersede follow-up metadata incomplete`);
           recoveryRequiredActionIds.push(action.action_id);
-        } else if (successorComplete && (!result.follow_up_complete || result.status === 'SUPERSEDED_METADATA_INCOMPLETE')) {
+        } else if (successorComplete && (!result.follow_up_complete || result.terminal_outcome === 'SUPERSEDED_METADATA_INCOMPLETE')) {
           violations.push(`${action.action_id}: supersede result incorrectly reports incomplete follow-up`);
         } else if (!successorComplete && !narrowlyRecoverable) {
           violations.push(`${action.action_id}: supersession is neither complete nor narrowly recoverable`);
@@ -3602,25 +5200,25 @@ export function verifySemanticDatabase(input: {
         }
         lineageSet.add(result.lineage.id);
         setFor(expectedCreatedEntries, action.project_name).add(action.expected_successor_entry_id);
-        const expectedEvidenceValid = result.status === 'SUPERSEDED_METADATA_INCOMPLETE'
+        const expectedEvidenceValid = result.terminal_outcome === 'SUPERSEDED_METADATA_INCOMPLETE'
           ? baseEvidenceValid
           : completeEvidenceValid;
         if (!expectedEvidenceValid) {
           violations.push(`${action.action_id}: governed SUPERSEDE evidence footprint mismatch`);
         }
       } else if (action.disposition === 'BOOTSTRAP' && result.disposition === 'BOOTSTRAP') {
-        const live = readSemanticEntry(db, result.created_entry_id);
+        const live = readCp060SemanticEntry(db, result.created_entry_id);
         if (
           result.created_entry_id !== action.candidate_key ||
           result.before !== null ||
           !live ||
           live.invalid_at !== null ||
-          !entryMatchesTemplate(live, action.approved_entry, resultsArtifact.value.executor_session_id) ||
+          !entryMatchesTemplate(live, action.approved_entry) ||
           JSON.stringify(result.after) !== JSON.stringify(live)
         ) {
           violations.push(`${action.action_id}: live/result BOOTSTRAP state mismatch`);
         }
-        if (semanticAbsenceGuardCount(db, action.absence_guard) !== 1) {
+        if (cp060SemanticAbsenceGuardCount(db, action.absence_guard) !== 1) {
           violations.push(`${action.action_id}: bootstrap guard does not resolve to exactly the approved created entry`);
         }
         if (!validateBootstrapEvidenceFootprint(db, action, result, planArtifact.value)) {
@@ -3630,10 +5228,10 @@ export function verifySemanticDatabase(input: {
       } else if (action.disposition === 'NO_ACTION' && result.disposition === 'NO_ACTION') {
         const expected = action.expected_before;
         const live = expected
-          ? readSemanticEntry(db, expected.entry_id)
-          : readSemanticEntry(db, action.absence_entry_id!);
+          ? readCp060SemanticEntry(db, expected.entry_id)
+          : readCp060SemanticEntry(db, action.absence_entry_id!);
         const absenceGuardCount = action.absence_guard
-          ? semanticAbsenceGuardCount(db, action.absence_guard)
+          ? cp060SemanticAbsenceGuardCount(db, action.absence_guard)
           : null;
         if (
           (expected !== null && JSON.stringify(live) !== JSON.stringify(expected)) ||
@@ -3656,7 +5254,7 @@ export function verifySemanticDatabase(input: {
       const connection = [...connections.values()].find(item => comparablePath(item.path) === comparablePath(before.db_path)) ??
         openExistingDatabaseReadOnlyForVerification({ path: before.db_path, kind: 'project' });
       if (!connections.has(before.db_path)) connections.set(before.db_path, connection);
-      const liveBarrier = readSemanticBarrier(connection.db, before);
+      const liveBarrier = readCp060SemanticBarrier(connection.db, before);
       if (!after || JSON.stringify(after) !== JSON.stringify(liveBarrier)) {
         violations.push(`${projectName}: semantic after-barrier does not match live database`);
       }
@@ -3669,6 +5267,15 @@ export function verifySemanticDatabase(input: {
         after.project_entry_sequence !== before.project_entry_sequence + approvedCreateCount
       ) {
         violations.push(`${projectName}: semantic entry sequence does not match approved creates`);
+      }
+      const approvedBackupDelta = planArtifact.value.actions
+        .filter(action => action.project_name === projectName)
+        .reduce((total, action) => total + stableEffectsForDisposition(action.disposition).backup_change_counter_delta, 0);
+      if (
+        after &&
+        after.project_backup_change_counter !== before.project_backup_change_counter + approvedBackupDelta
+      ) {
+        violations.push(`${projectName}: semantic backup change counter does not match approved calls`);
       }
       if (!sameNumberSet(idsAboveBarrier(connection.db, 'state_history', before.state_history_max_id), expectedHistory.get(projectName) ?? [])) {
         violations.push(`${projectName}: semantic state_history delta contains missing or unapproved rows`);
@@ -3717,7 +5324,772 @@ export function verifySemanticDatabase(input: {
   };
 }
 
-export const RehearsalReportSchema = z.object({
+export const CP060_DOCUMENTARY_SURFACE_KEYS = [
+  'identity_migration_skill',
+  'state_migration_skill',
+  'schema_skill',
+  'state_update_skill',
+  'state_manager_prompt',
+  'base_system_instruction',
+  'state_update_system_instruction',
+  'installer_manifest',
+  'installation_documentation',
+  'initial_migration_documentation',
+  'canonical_specification',
+  'specification_changelog',
+] as const;
+
+const documentarySurfaceKeySchema = z.enum(CP060_DOCUMENTARY_SURFACE_KEYS);
+const documentaryRoleSchema = z.enum(['canonical', 'staging', 'deployed', 'installer', 'documentation', 'specification', 'changelog']);
+const documentaryNormalizationSchema = z.enum(['line_endings_only', 'model_frontmatter']);
+const documentaryFileAuthoritySchema = z.object({
+  surface_key: documentarySurfaceKeySchema,
+  role: documentaryRoleSchema,
+  path: absolutePathSchema,
+  equality_group: z.string().min(1).nullable(),
+  normalization: documentaryNormalizationSchema,
+  minimum_bytes: z.number().int().positive(),
+  minimum_nonempty_lines: z.number().int().min(3),
+  required_clauses: z.array(z.object({
+    id: z.string().min(1),
+    exact_text: z.string().min(1),
+  }).strict()).min(1),
+}).strict();
+
+const documentaryEqualityGroupSchema = z.object({
+  id: z.string().min(1),
+  normalization: documentaryNormalizationSchema,
+  member_paths: z.array(absolutePathSchema).min(2),
+}).strict();
+
+const documentaryInstallerMappingSchema = z.object({
+  id: z.string().min(1),
+  source: z.string().min(1),
+  target: z.string().min(1),
+}).strict();
+
+export const DocumentaryContractManifestSchema = z.object({
+  format_version: z.literal(2),
+  migration_id: z.literal(AGENT_IDENTITY_MIGRATION_ID),
+  state_model_root: absolutePathSchema,
+  deployed_config_root: absolutePathSchema,
+  files: z.array(documentaryFileAuthoritySchema).length(24),
+  equality_groups: z.array(documentaryEqualityGroupSchema).length(7),
+  installer_manifest_path: absolutePathSchema,
+  installer_mappings: z.array(documentaryInstallerMappingSchema).length(5),
+}).strict();
+
+export type DocumentaryContractManifest = z.infer<typeof DocumentaryContractManifestSchema>;
+
+const COMMON_AUTHORITY_CLAUSES = [
+  ['director-judgment', 'The user/director determines the persistence objective.'],
+  ['ordinary-state-manager', 'State-manager ordinarily performs interpretive state application through governed SAMS tools.'],
+  ['narrow-cp060-exception', 'The CP-060 private deterministic executor applies only the exact approved migration packet.'],
+  ['no-broad-direct-write', 'This narrow exception does not grant general direct-write authority.'],
+] as const;
+
+const ANNEX_CLAUSES = [
+  ['annex-director-scope', 'Director-governed scope'],
+  ['annex-preservation', 'Preservation is not activation'],
+  ['annex-legacy-tier', 'Explicit legacy tier'],
+  ['annex-inventory-barrier', 'Full-inventory barrier'],
+  ['annex-transfer-review', 'Claim-level transfer review'],
+  ['annex-current-activation', 'Current activation'],
+  ['annex-partner-gpt', 'Partner-GPT fresh'],
+  ['annex-no-fabrication', 'No fabricated structured evidence'],
+  ['annex-separate-verification', 'Separate verification'],
+  ['annex-freeze-source', 'Freeze source after adoption'],
+] as const;
+
+function clauses(values: readonly (readonly [string, string])[]): Array<{ id: string; exact_text: string }> {
+  return values.map(([id, exact_text]) => ({ id, exact_text }));
+}
+
+/**
+ * Compiles the sole CP-060 documentary authority. Paths and requirements are
+ * code-fixed; the CLI supplies no documentary path flags. The deployed root is
+ * resolved by prepare (or a private disposable-test override) and then bound by
+ * the approved structured-plan digest.
+ */
+export function compileCp060DocumentaryContractManifest(input: {
+  stateModelRoot: string;
+  deployedConfigRoot: string;
+}): ExactJsonArtifact<DocumentaryContractManifest> {
+  const root = realpathSync(resolve(input.stateModelRoot));
+  const deployed = resolve(input.deployedConfigRoot);
+  if (!isAbsolute(deployed)) throw new AgentIdentityValidationError('documentary deployed-config root must be absolute');
+  const source = (...parts: string[]): string => resolve(root, 'sams', ...parts);
+  const staging = (...parts: string[]): string => resolve(root, 'sams-opencode-config', ...parts);
+  const deployedPath = (...parts: string[]): string => resolve(deployed, ...parts);
+  const common = clauses(COMMON_AUTHORITY_CLAUSES);
+  const annex = clauses(ANNEX_CLAUSES);
+  const files: DocumentaryContractManifest['files'] = [];
+  const add = (
+    surface_key: typeof CP060_DOCUMENTARY_SURFACE_KEYS[number],
+    role: z.infer<typeof documentaryRoleSchema>,
+    path: string,
+    equality_group: string | null,
+    normalization: z.infer<typeof documentaryNormalizationSchema>,
+    minimum_bytes: number,
+    required_clauses: Array<{ id: string; exact_text: string }>,
+  ): void => {
+    const minimum_nonempty_lines = role === 'specification' ? 12
+      : role === 'installer' || role === 'documentation' || role === 'changelog' ? 8 : 6;
+    files.push({ surface_key, role, path, equality_group, normalization, minimum_bytes, minimum_nonempty_lines, required_clauses });
+  };
+
+  const skillSpecs = [
+    ['identity_migration_skill', 'sams-agent-identity-migration', 'identity-skill', common],
+    ['state_migration_skill', 'state-migration', 'state-migration-skill', annex],
+    ['schema_skill', 'sams-schema', 'schema-skill', common.slice(1)],
+    ['state_update_skill', 'sams-state-update', 'state-update-skill', common.slice(1)],
+  ] as const;
+  for (const [key, directory, group, required] of skillSpecs) {
+    add(key, 'canonical', source('src', 'templates', 'skills', directory, 'SKILL.md'), group, 'line_endings_only', 240, [...required]);
+    add(key, 'staging', staging('skills', directory, 'SKILL.md'), group, 'line_endings_only', 240, [...required]);
+    add(key, 'deployed', deployedPath('skills', directory, 'SKILL.md'), group, 'line_endings_only', 240, [...required]);
+  }
+  add('state_manager_prompt', 'canonical', source('src', 'templates', 'agent', 'state-manager.md'), 'state-manager-prompt', 'model_frontmatter', 240, common);
+  add('state_manager_prompt', 'staging', staging('agents', 'state-manager.md'), 'state-manager-prompt', 'model_frontmatter', 240, common);
+  add('state_manager_prompt', 'deployed', deployedPath('agent', 'state-manager.md'), 'state-manager-prompt', 'model_frontmatter', 240, common);
+  for (const [key, filename, group] of [
+    ['base_system_instruction', 'base.md', 'base-system-instruction'],
+    ['state_update_system_instruction', 'state-update.md', 'state-update-system-instruction'],
+  ] as const) {
+    add(key, 'canonical', source('src', 'prompts', 'system-instructions', filename), group, 'line_endings_only', 240, common);
+    add(key, 'staging', staging('system-instructions', filename), group, 'line_endings_only', 240, common);
+  }
+  const installerPath = source('src', 'plugin', 'installer.ts');
+  const mappings = [
+    ['identity-skill', 'skills/sams-agent-identity-migration/SKILL.md', 'skills/sams-agent-identity-migration/SKILL.md'],
+    ['state-migration-skill', 'skills/state-migration/SKILL.md', 'skills/state-migration/SKILL.md'],
+    ['schema-skill', 'skills/sams-schema/SKILL.md', 'skills/sams-schema/SKILL.md'],
+    ['state-update-skill', 'skills/sams-state-update/SKILL.md', 'skills/sams-state-update/SKILL.md'],
+    ['state-manager-prompt', 'agent/state-manager.md', 'agent/state-manager.md'],
+  ].map(([id, mappingSource, target]) => ({ id, source: mappingSource, target }));
+  add('installer_manifest', 'installer', installerPath, null, 'line_endings_only', 240, [
+    { id: 'installer-manifest', exact_text: 'TEMPLATE_MANIFEST' },
+    ...mappings.map(mapping => ({ id: `installer-${mapping.id}`, exact_text: mapping.source })),
+  ]);
+  add('installation_documentation', 'documentation', staging('installation.md'), null, 'line_endings_only', 300, clauses([
+    ['install-cp060', 'CP-060'],
+    ['install-skill', 'sams-agent-identity-migration'],
+    ['install-no-startup', 'The identity migration does not run during SAMS startup.'],
+    ['install-prepare', 'prepare'],
+    ['install-semantic', 'apply --stage semantic'],
+    ['install-full', 'verify --stage full'],
+  ]));
+  add('initial_migration_documentation', 'documentation', staging('initial-migration.md'), null, 'line_endings_only', 300, [
+    ...annex,
+    { id: 'initial-ordinary-manager', exact_text: 'State-manager ordinarily performs the interpretive migration.' },
+  ]);
+  add('canonical_specification', 'specification', resolve(root, 'Artifacts_Agents', 'SPEC-SAMS.md'), null, 'line_endings_only', 500, clauses([
+    ['spec-version', 'v0.21.56'],
+    ['spec-private-runner', 'cp060-deterministic-migration-runner'],
+    ['spec-2.6', '§2.6'], ['spec-3.15', '§3.15'], ['spec-3.17', '§3.17'],
+    ['spec-7.6.3', '§7.6.3'], ['spec-9.4.6', '§9.4.6'], ['spec-9.8', '§9.8'], ['spec-9.9', '§9.9'],
+    ['spec-partner-gpt-fresh', 'Partner-GPT fresh'],
+    ['spec-no-broad-write', 'no general direct-write authority'],
+  ]));
+  add('specification_changelog', 'changelog', resolve(root, 'Artifacts_Agents', 'SPEC-SAMS-changelog.md'), null, 'line_endings_only', 300, clauses([
+    ['changelog-entry', '## v0.21.56'],
+    ['changelog-cp060', 'CP-060'],
+    ['changelog-no-schema', 'No schema change'],
+    ['changelog-surfaces', 'identity migration skill, private deterministic executor, recovery, and Full verifier'],
+    ['changelog-gate-a', 'CP-061 Gate A documentary reconciliation'],
+    ['changelog-independent', 'no CP-061 implementation dependency'],
+  ]));
+
+  const equalityGroups = [...new Set(files.map(file => file.equality_group).filter((value): value is string => value !== null))]
+    .sort(compareText)
+    .map(id => {
+      const members = files.filter(file => file.equality_group === id);
+      return {
+        id,
+        normalization: members[0]!.normalization,
+        member_paths: members.map(file => file.path),
+      };
+    });
+  const value = DocumentaryContractManifestSchema.parse({
+    format_version: 2,
+    migration_id: AGENT_IDENTITY_MIGRATION_ID,
+    state_model_root: root,
+    deployed_config_root: deployed,
+    files,
+    equality_groups: equalityGroups,
+    installer_manifest_path: installerPath,
+    installer_mappings: mappings,
+  });
+  const bytes = serializeDeterministicJson(value);
+  return { value, bytes, sha256: sha256ExactBytes(bytes) };
+}
+
+export function parseDocumentaryContractManifest(bytes: Uint8Array): ExactJsonArtifact<DocumentaryContractManifest> {
+  return parseExactJson(bytes, DocumentaryContractManifestSchema, 'documentary-contract.json');
+}
+
+const fullDocumentObservationSchema = z.object({
+  surface_key: documentarySurfaceKeySchema,
+  role: documentaryRoleSchema,
+  path: absolutePathSchema,
+  sha256: hashSchema,
+  normalized_sha256: hashSchema,
+  equality_group: z.string().min(1).nullable(),
+  matched_clause_ids: z.array(z.string().min(1)).min(1),
+}).strict();
+
+export const FullVerificationArtifactSchema = z.object({
+  format_version: z.literal(AGENT_IDENTITY_VERIFY_FORMAT_VERSION),
+  migration_id: z.literal(AGENT_IDENTITY_MIGRATION_ID),
+  stage: z.literal('full'),
+  generated_at: z.string().datetime({ offset: true }),
+  structured_plan_sha256: hashSchema,
+  semantic_plan_sha256: hashSchema,
+  semantic_execution_input_sha256: hashSchema,
+  semantic_results_sha256: hashSchema,
+  runner_source_sha256: hashSchema,
+  frozen_markdown_baseline_sha256: hashSchema,
+  project_inventory_sha256: z.record(z.enum(APPROVED_AGENT_IDENTITY_PROJECTS), hashSchema),
+  federation_inventory_sha256: hashSchema,
+  documentary_contract_sha256: hashSchema,
+  documentary_observations: z.array(fullDocumentObservationSchema).length(24),
+  checks: z.object({
+    structured: z.literal(true),
+    semantic: z.literal(true),
+    logical_inventories: z.literal(true),
+    sessions_unchanged: z.literal(true),
+    session_counter_unchanged: z.literal(true),
+    federation_unchanged: z.literal(true),
+    fts_integrity: z.literal(true),
+    pending_without_new_vec: z.literal(true),
+    frozen_markdown_no_net_change: z.literal(true),
+    documentary_contract: z.literal(true),
+  }).strict(),
+  status: z.literal('PASS'),
+}).strict();
+
+export type FullVerificationArtifact = z.infer<typeof FullVerificationArtifactSchema>;
+
+function normalizeDocumentaryText(content: string, mode: z.infer<typeof documentaryNormalizationSchema>): string {
+  let normalized = content.replaceAll('\r\n', '\n');
+  if (mode === 'model_frontmatter') {
+    const match = normalized.match(/^---\n[\s\S]*?\n---(?:\n|$)/u);
+    if (match) {
+      const frontmatter = match[0].replace(/^model:[^\n]*$/mu, 'model: <normalized>');
+      normalized = `${frontmatter}${normalized.slice(match[0].length)}`;
+    }
+  }
+  return normalized;
+}
+
+function installerMappingExists(content: string, source: string, target: string): boolean {
+  const escaped = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+  return new RegExp(
+    `\\{\\s*source:\\s*['\"]${escaped(source)}['\"]\\s*,\\s*target:\\s*['\"]${escaped(target)}['\"]\\s*,?\\s*\\}`,
+    'u',
+  ).test(content);
+}
+
+function verifyCp060DocumentContract(
+  manifest: DocumentaryContractManifest,
+): z.infer<typeof fullDocumentObservationSchema>[] {
+  const observations: z.infer<typeof fullDocumentObservationSchema>[] = [];
+  const normalizedByPath = new Map<string, string>();
+  for (const authority of manifest.files) {
+    const real = validateExistingRegularFileRealpath(authority.path);
+    if (comparablePath(real) !== comparablePath(authority.path)) {
+      throw new AgentIdentityValidationError(`${authority.surface_key}/${authority.role} does not resolve to its plan-bound exact path`);
+    }
+    const bytes = readFileSync(real);
+    if (bytes.byteLength < authority.minimum_bytes) {
+      throw new AgentIdentityValidationError(`${authority.surface_key}/${authority.role} is a documentary stub (${bytes.byteLength} bytes)`);
+    }
+    const content = Buffer.from(bytes).toString('utf8');
+    const nonemptyLines = content.replaceAll('\r\n', '\n').split('\n').filter(line => line.trim().length > 0).length;
+    if (nonemptyLines < authority.minimum_nonempty_lines) {
+      throw new AgentIdentityValidationError(
+        `${authority.surface_key}/${authority.role} is a one-line or structurally incomplete documentary stub`,
+      );
+    }
+    for (const clause of authority.required_clauses) {
+      if (!content.includes(clause.exact_text)) {
+        throw new AgentIdentityValidationError(`${authority.surface_key}/${authority.role} is missing required clause ${clause.id}`);
+      }
+    }
+    const normalized = normalizeDocumentaryText(content, authority.normalization);
+    normalizedByPath.set(comparablePath(real), normalized);
+    observations.push(fullDocumentObservationSchema.parse({
+      surface_key: authority.surface_key,
+      role: authority.role,
+      path: real,
+      sha256: sha256ExactBytes(bytes),
+      normalized_sha256: sha256ExactBytes(new TextEncoder().encode(normalized)),
+      equality_group: authority.equality_group,
+      matched_clause_ids: authority.required_clauses.map(clause => clause.id),
+    }));
+  }
+  for (const group of manifest.equality_groups) {
+    const normalized = group.member_paths.map(path => normalizedByPath.get(comparablePath(path)));
+    if (normalized.some(value => value === undefined) || new Set(normalized).size !== 1) {
+      throw new AgentIdentityValidationError(`${group.id}: source/staging/deployed documentary equality mismatch`);
+    }
+  }
+  const installer = readFileSync(validateExistingRegularFileRealpath(manifest.installer_manifest_path), 'utf8');
+  for (const mapping of manifest.installer_mappings) {
+    if (!installerMappingExists(installer, mapping.source, mapping.target)) {
+      throw new AgentIdentityValidationError(`installer mapping missing or altered: ${mapping.id}`);
+    }
+  }
+  return observations;
+}
+
+function inventoryTableMap(inventory: Cp060LogicalInventory): Map<string, Cp060LogicalInventory['tables'][number]> {
+  return new Map(inventory.tables.map(table => [table.name, table]));
+}
+
+const CP060_FTS_OPAQUE_INTERNALS = new Set([
+  'state_entries_fts_data', 'state_entries_fts_idx', 'state_entries_fts_docsize', 'state_entries_fts_config',
+]);
+
+function rawCanonicalRows(db: Database, table: string): string[] {
+  const columns = queryAll<{ name: string }>(db, `PRAGMA table_info(${quoteSqlIdentifier(table)})`).map(row => row.name);
+  const rows = queryAll<Record<string, unknown>>(db, `SELECT * FROM ${quoteSqlIdentifier(table)}`);
+  return rows.map(row => canonicalInventoryRow(row, columns)).sort(compareText);
+}
+
+function rawRows(db: Database, table: string): Record<string, unknown>[] {
+  return queryAll<Record<string, unknown>>(db, `SELECT * FROM ${quoteSqlIdentifier(table)}`);
+}
+
+function sameCanonicalRows(a: readonly Record<string, unknown>[], b: readonly Record<string, unknown>[]): boolean {
+  const columns = [...new Set([...a.flatMap(row => Object.keys(row)), ...b.flatMap(row => Object.keys(row))])].sort(compareText);
+  const normalize = (rows: readonly Record<string, unknown>[]) => rows
+    .map(row => canonicalInventoryRow(row, columns)).sort(compareText);
+  return JSON.stringify(normalize(a)) === JSON.stringify(normalize(b));
+}
+
+interface ExactDeltaChecks {
+  sessionsUnchanged: boolean;
+  sessionCounterUnchanged: boolean;
+  ftsIntegrity: boolean;
+}
+
+/**
+ * Reconstructs the immutable pre-semantic database by normalizing only the
+ * exact approved deltas. There are no whole-table exemptions: every other
+ * pre-existing row/column/key must compare byte-logically to the snapshot.
+ */
+export function verifyCp060ExactProjectDelta(input: {
+  snapshotDb: Database;
+  liveDb: Database;
+  project: StructuredProjectPlan;
+  semanticPlan: SemanticPlan;
+  semanticResults: readonly SemanticActionResult[];
+}): ExactDeltaChecks {
+  const { snapshotDb, liveDb, project, semanticPlan, semanticResults } = input;
+  const projectName = project.project_name as ApprovedAgentIdentityProject;
+  const actions = semanticPlan.actions.filter(action => action.project_name === projectName);
+  const resultsById = new Map(semanticResults.map(result => [result.action_id, result]));
+  const violations: string[] = [];
+  for (const action of actions) {
+    const result = resultsById.get(action.action_id);
+    if (result && result.terminal_outcome !== 'STOPPED_MISMATCH') {
+      violations.push(...validateCp060CompleteCoreFootprint(liveDb, semanticPlan, action, result));
+    }
+  }
+
+  const snapshotSchema = queryAll<{ type: string; name: string; sql: string | null }>(snapshotDb,
+    "SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_autoindex_%' ORDER BY type,name");
+  const liveSchema = queryAll<{ type: string; name: string; sql: string | null }>(liveDb,
+    "SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_autoindex_%' ORDER BY type,name");
+  const derivedSchemaNames = new Set([...CP060_FTS_OPAQUE_INTERNALS, 'state_entries_fts_update', 'state_entries_fts_vocab']);
+  const stableSchema = (rows: typeof snapshotSchema) => rows.filter(row => !derivedSchemaNames.has(row.name));
+  if (JSON.stringify(stableSchema(snapshotSchema)) !== JSON.stringify(stableSchema(liveSchema))) violations.push('schema universe changed');
+  const ftsUpdateTrigger = liveSchema.find(row => row.name === 'state_entries_fts_update' && row.type === 'trigger');
+  const normalizeTriggerSql = (sql: string): string => sql.replace(/\s+/gu, ' ').trim().replace(/;\s*$/u, '');
+  const governedFtsUpdateSql = normalizeTriggerSql(`CREATE TRIGGER state_entries_fts_update
+    AFTER UPDATE OF title, content, section, tags, triggers ON state_entries BEGIN
+      INSERT INTO state_entries_fts(state_entries_fts, rowid, title, content, section, tags, triggers)
+      VALUES ('delete', old.id, old.title, old.content, old.section, old.tags, old.triggers);
+      INSERT INTO state_entries_fts(rowid, title, content, section, tags, triggers)
+      VALUES (new.id, new.title, new.content, new.section, new.tags, new.triggers);
+    END`);
+  if (!ftsUpdateTrigger?.sql || normalizeTriggerSql(ftsUpdateTrigger.sql) !== governedFtsUpdateSql) {
+    violations.push('state_entries_fts_update trigger is absent or not the governed-core definition');
+  }
+
+  // Structured approved mutation: normalize only the exact planned agent_id cells.
+  const plannedSessionAgentIds = new Set(project.rows.map(row => row.id));
+  const snapshotSessionAgents = rawRows(snapshotDb, 'session_agents');
+  const normalizedLiveSessionAgents = rawRows(liveDb, 'session_agents').map(row =>
+    plannedSessionAgentIds.has(Number(row.id)) && row.agent_id === AGENT_IDENTITY_TARGET
+      ? { ...row, agent_id: AGENT_IDENTITY_SOURCE }
+      : row
+  );
+  if (!sameCanonicalRows(snapshotSessionAgents, normalizedLiveSessionAgents)) {
+    violations.push('session_agents contains a non-approved row/column delta');
+  }
+
+  const snapshotEntries = rawRows(snapshotDb, 'state_entries');
+  let normalizedLiveEntries = rawRows(liveDb, 'state_entries').map(row => ({ ...row }));
+  const snapshotEntryById = new Map(snapshotEntries.map(row => [String(row.entry_id), row]));
+  for (const action of actions) {
+    const result = resultsById.get(action.action_id);
+    if (!result || result.terminal_outcome === 'STOPPED_MISMATCH') continue;
+    if (action.disposition === 'UPDATE') {
+      const row = normalizedLiveEntries.find(candidate => candidate.entry_id === action.expected_before.entry_id);
+      const before = snapshotEntryById.get(action.expected_before.entry_id);
+      if (!row || !before) { violations.push(`${action.action_id}: approved UPDATE row missing`); continue; }
+      if (!sqliteTimestampWithinAction(row.modified_at, result)) {
+        violations.push(`${action.action_id}: approved UPDATE modified_at escapes governed action bounds`);
+      }
+      for (const column of ['version', 'tags', 'subject_type', 'subject_id', 'modified_at']) row[column] = before[column];
+    } else if (action.disposition === 'SUPERSEDE') {
+      const row = normalizedLiveEntries.find(candidate => candidate.entry_id === action.expected_before.entry_id);
+      const before = snapshotEntryById.get(action.expected_before.entry_id);
+      if (!row || !before) { violations.push(`${action.action_id}: approved predecessor missing`); continue; }
+      for (const column of [
+        'invalid_at', 'expired_at', 'injection_priority', 'epistemic_status', 'confidence',
+        'confidence_source', 'modified_at',
+      ]) row[column] = before[column];
+      normalizedLiveEntries = normalizedLiveEntries.filter(candidate => candidate.entry_id !== action.expected_successor_entry_id);
+    } else if (action.disposition === 'BOOTSTRAP') {
+      normalizedLiveEntries = normalizedLiveEntries.filter(candidate => candidate.entry_id !== action.candidate_key);
+    }
+  }
+  if (!sameCanonicalRows(snapshotEntries, normalizedLiveEntries)) {
+    violations.push('state_entries contains a non-approved existing/new row or column delta');
+  }
+
+  const approvedHistory = new Set(semanticResults.flatMap(result => result.history_ids));
+  const approvedAudit = new Set(semanticResults.flatMap(result => result.audit_ids));
+  const approvedLineage = new Set(semanticResults.flatMap(result =>
+    result.disposition === 'SUPERSEDE' ? [result.lineage.id] : []
+  ));
+  const compareAppendOnly = (table: string, approvedIds: Set<number>): void => {
+    const snapshot = rawRows(snapshotDb, table);
+    const live = rawRows(liveDb, table);
+    const approved = live.filter(row => approvedIds.has(Number(row.id)));
+    const remainder = live.filter(row => !approvedIds.has(Number(row.id)));
+    if (approved.length !== approvedIds.size || !sameCanonicalRows(snapshot, remainder)) {
+      violations.push(`${table} contains missing, altered, or unapproved rows`);
+    }
+  };
+  compareAppendOnly('state_history', approvedHistory);
+  compareAppendOnly('write_audit_log', approvedAudit);
+  compareAppendOnly('state_lineage', approvedLineage);
+
+  let snapshotSequence: Record<string, unknown>[] = [];
+  let normalizedLiveSequence: Record<string, unknown>[] = [];
+  try {
+    snapshotSequence = rawRows(snapshotDb, 'sqlite_sequence');
+    normalizedLiveSequence = rawRows(liveDb, 'sqlite_sequence').map(row => ({ ...row }));
+  } catch {
+    // sqlite_sequence is absent when the schema has no AUTOINCREMENT table.
+  }
+  const approvedSequenceTables = new Map<string, number>([
+    ['state_entries', semanticResults.filter(result => result.disposition === 'SUPERSEDE' || result.disposition === 'BOOTSTRAP').length],
+    ['state_history', approvedHistory.size],
+    ['write_audit_log', approvedAudit.size],
+    ['state_lineage', approvedLineage.size],
+  ]);
+  const sequenceBefore = new Map(snapshotSequence.map(row => [String(row.name), Number(row.seq)]));
+  for (const [name, delta] of approvedSequenceTables) {
+    const row = normalizedLiveSequence.find(candidate => candidate.name === name);
+    const before = sequenceBefore.get(name) ?? 0;
+    if (snapshotSequence.length > 0 && delta > 0 && (!row || Number(row.seq) !== before + delta)) violations.push(`sqlite_sequence.${name} delta mismatch`);
+    if (row) row.seq = before;
+  }
+  if (!sameCanonicalRows(snapshotSequence, normalizedLiveSequence)) violations.push('sqlite_sequence contains an unapproved delta');
+
+  const expectedEntrySequenceDelta = actions.reduce((sum, action) => {
+    const result = resultsById.get(action.action_id);
+    return result && result.terminal_outcome !== 'STOPPED_MISMATCH' &&
+      (action.disposition === 'SUPERSEDE' || action.disposition === 'BOOTSTRAP') ? sum + 1 : sum;
+  }, 0);
+  const expectedBackupDelta = actions.reduce((sum, action) => {
+    const result = resultsById.get(action.action_id);
+    if (!result || result.terminal_outcome === 'STOPPED_MISMATCH') return sum;
+    if (result.terminal_outcome === 'SUPERSEDED_METADATA_INCOMPLETE') return sum + 1;
+    return sum + stableEffectsForDisposition(action.disposition).backup_change_counter_delta;
+  }, 0);
+  const snapshotMeta = rawRows(snapshotDb, 'project_meta');
+  const normalizedLiveMeta = rawRows(liveDb, 'project_meta').map(row => ({ ...row }));
+  const metaByKey = new Map(snapshotMeta.map(row => [String(row.key), row]));
+  const entrySequence = normalizedLiveMeta.find(row => row.key === 'entry_sequence');
+  const backupCounter = normalizedLiveMeta.find(row => row.key === 'backup_change_counter');
+  const expectedEntry = Number(metaByKey.get('entry_sequence')?.value) + expectedEntrySequenceDelta;
+  const expectedBackup = Number(metaByKey.get('backup_change_counter')?.value) + expectedBackupDelta;
+  if (!entrySequence || Number(entrySequence.value) !== expectedEntry) violations.push('project_meta.entry_sequence delta mismatch');
+  if (!backupCounter || Number(backupCounter.value) !== expectedBackup) violations.push('project_meta.backup_change_counter delta mismatch');
+  for (const row of [entrySequence, backupCounter]) {
+    if (!row) continue;
+    const baseline = metaByKey.get(String(row.key));
+    if (baseline) { row.value = baseline.value; row.modified_at = baseline.modified_at; }
+  }
+  if (!sameCanonicalRows(snapshotMeta, normalizedLiveMeta)) violations.push('project_meta contains a non-approved key/column delta');
+
+  const affinity = queryActualAffinity({ db: liveDb } as ExactSnapshotConnection);
+  if (JSON.stringify(affinity) !== JSON.stringify(project.expected_agent_task_affinity)) {
+    violations.push('agent_task_affinity exact derived projection mismatch');
+  }
+
+  const handled = new Set([
+    'session_agents', 'agent_task_affinity', 'state_entries', 'state_entries_fts',
+    'state_entries_fts_vocab', 'state_entries_fts_update', 'state_history', 'write_audit_log',
+    'state_lineage', 'project_meta', 'sqlite_sequence', ...CP060_FTS_OPAQUE_INTERNALS,
+  ]);
+  const schemaObjects = snapshotSchema.filter(row => row.type === 'table' || row.type === 'view');
+  for (const object of schemaObjects) {
+    if (handled.has(object.name)) continue;
+    if (JSON.stringify(rawCanonicalRows(snapshotDb, object.name)) !== JSON.stringify(rawCanonicalRows(liveDb, object.name))) {
+      violations.push(`${object.name} contains an ambient mutation`);
+    }
+  }
+
+  let ftsIntegrity = true;
+  try {
+    const integrity = queryGet<{ integrity_check: string }>(liveDb, 'PRAGMA integrity_check')?.integrity_check;
+    if (integrity !== 'ok') ftsIntegrity = false;
+    captureCp060LogicalInventory({ db: liveDb, databaseKind: 'project', projectName, projectUuid: project.project_uuid });
+  } catch { ftsIntegrity = false; }
+  if (!ftsIntegrity) violations.push('FTS/source or SQLite integrity check failed');
+
+  const sessionsUnchanged = JSON.stringify(rawCanonicalRows(snapshotDb, 'sessions')) === JSON.stringify(rawCanonicalRows(liveDb, 'sessions'));
+  const sessionCounterBefore = metaByKey.get('session_counter')?.value ?? null;
+  const sessionCounterAfter = normalizedLiveMeta.find(row => row.key === 'session_counter')?.value ?? null;
+  const sessionCounterUnchanged = sessionCounterBefore === sessionCounterAfter;
+  if (!sessionsUnchanged) violations.push('sessions changed');
+  if (!sessionCounterUnchanged) violations.push('project_meta.session_counter changed');
+  if (violations.length) throw new AgentIdentityValidationError(`${projectName}: ${violations.join('; ')}`);
+  return { sessionsUnchanged, sessionCounterUnchanged, ftsIntegrity };
+}
+
+function assertPendingWithoutNewVec(
+  db: Database,
+  plan: SemanticPlan,
+  projectName: ApprovedAgentIdentityProject,
+): void {
+  const created = plan.actions.filter(action =>
+    action.project_name === projectName &&
+    (action.disposition === 'SUPERSEDE' || action.disposition === 'BOOTSTRAP')
+  ).map(action => action.disposition === 'SUPERSEDE' ? action.expected_successor_entry_id : action.candidate_key);
+  for (const entryId of created) {
+    const row = queryGet<{ id: number; embedding_status: string }>(
+      db,
+      'SELECT id, embedding_status FROM state_entries WHERE entry_id = ?',
+      entryId,
+    );
+    if (!row || row.embedding_status !== 'pending') {
+      throw new AgentIdentityValidationError(`${projectName}: ${entryId} is not pending embedding after null-provider execution`);
+    }
+    try {
+      const vecCount = queryGet<{ cnt: number }>(db, 'SELECT COUNT(*) AS cnt FROM vec_state_entries WHERE rowid = ?', row.id)?.cnt ?? 0;
+      if (vecCount !== 0) throw new AgentIdentityValidationError(`${projectName}: ${entryId} unexpectedly has a vec row`);
+    } catch (error) {
+      if (error instanceof AgentIdentityValidationError) throw error;
+      // Projects without a vec table satisfy the no-new-vec invariant.
+    }
+  }
+}
+
+export async function verifyCp060Full(input: {
+  planBytes: Uint8Array;
+  approvedPlanSha256: string;
+  targetsBytes: Uint8Array;
+  snapshotsBytes: Uint8Array;
+  semanticPlanBytes: Uint8Array;
+  approvedSemanticPlanSha256: string;
+  semanticExecutionInputBytes: Uint8Array;
+  runnerSourceBytes: Uint8Array;
+  documentaryContractBytes: Uint8Array;
+  semanticResultsBytes: Uint8Array;
+  frozenMarkdownBaselineBytes: Uint8Array;
+  resultDirectory: string;
+  rollbackResultDirectory: string;
+  stateModelRoot: string;
+  attemptDirectory: string;
+}): Promise<FullVerificationArtifact> {
+  const plan = parseStructuredPlan(input.planBytes);
+  assertApprovedDigest(plan.sha256, input.approvedPlanSha256, 'Full structured plan');
+  const targets = parseTargetsManifest(input.targetsBytes);
+  const snapshots = parseSnapshotsManifest(input.snapshotsBytes);
+  const semantic = parseSemanticPlan(input.semanticPlanBytes);
+  assertApprovedDigest(semantic.sha256, input.approvedSemanticPlanSha256, 'Full semantic plan');
+  const packet = parseSemanticExecutionInput(input.semanticExecutionInputBytes);
+  const runner = parseRunnerSourceManifest(input.runnerSourceBytes);
+  const documentary = parseDocumentaryContractManifest(input.documentaryContractBytes);
+  const results = parseSemanticResults(input.semanticResultsBytes);
+  const frozen = parseFrozenMarkdownBaseline(input.frozenMarkdownBaselineBytes);
+  const bindings: Array<[string, string, string]> = [
+    [plan.value.targets_sha256, targets.sha256, 'plan/targets'],
+    [plan.value.snapshots_sha256, snapshots.sha256, 'plan/snapshots'],
+    [plan.value.semantic_plan_sha256, semantic.sha256, 'plan/semantic'],
+    [plan.value.semantic_execution_input_sha256, packet.sha256, 'plan/packet'],
+    [plan.value.runner_source_sha256, runner.sha256, 'plan/runner'],
+    [plan.value.frozen_markdown_baseline_sha256, frozen.sha256, 'plan/frozen baseline'],
+    [plan.value.documentary_contract_sha256, documentary.sha256, 'plan/documentary contract'],
+    [results.value.structured_plan_sha256, plan.sha256, 'results/plan'],
+    [results.value.semantic_plan_sha256, semantic.sha256, 'results/semantic'],
+    [results.value.semantic_execution_input_sha256, packet.sha256, 'results/packet'],
+    [results.value.runner_source_sha256, runner.sha256, 'results/runner'],
+  ];
+  for (const [actual, expected, label] of bindings) assertApprovedDigest(actual, expected, label);
+  const recompiledDocumentary = compileCp060DocumentaryContractManifest({
+    stateModelRoot: input.stateModelRoot,
+    deployedConfigRoot: documentary.value.deployed_config_root,
+  });
+  if (!Buffer.from(recompiledDocumentary.bytes).equals(Buffer.from(documentary.bytes))) {
+    throw new AgentIdentityValidationError('Full documentary contract is not the exact plan-bound compilation');
+  }
+  if (
+    results.value.runner_source.git_revision !== runner.value.git_revision ||
+    results.value.runner_source.git_tree_id !== runner.value.git_tree_id ||
+    results.value.runner_source.tracked_files_index_sha256 !== runner.value.tracked_files_index_sha256 ||
+    JSON.stringify(results.value.runner_source.files) !== JSON.stringify(runner.value.files)
+  ) throw new AgentIdentityValidationError('Full semantic results runner-source evidence mismatch');
+  if (runner.value.authority_kind !== 'committed' || runner.value.dirty) {
+    throw new AgentIdentityValidationError('Full requires committed clean runner source authority');
+  }
+  if (comparablePath(runner.value.source_root) !== comparablePath(cp060ExecutingSourceRoot())) {
+    throw new AgentIdentityValidationError('Full runner source root differs from the actually executing module root');
+  }
+  const observedSource = captureRunnerSourceManifest();
+  if (JSON.stringify(observedSource.value) !== JSON.stringify(runner.value)) {
+    throw new AgentIdentityValidationError('Full runner source no longer matches immutable authority');
+  }
+
+  for (const project of plan.value.projects) {
+    const structured = await verifyFullStructuredProject({
+      planBytes: input.planBytes,
+      approvedPlanSha256: input.approvedPlanSha256,
+      targetsBytes: input.targetsBytes,
+      snapshotsBytes: input.snapshotsBytes,
+      projectName: project.project_name,
+      resultDirectory: input.resultDirectory,
+      rollbackResultDirectory: input.rollbackResultDirectory,
+    });
+    if (!structured.passed) {
+      throw new AgentIdentityValidationError(`${project.project_name}: Full structured verification failed: ${structured.violations.join('; ')}`);
+    }
+  }
+  const semanticCheck = verifySemanticDatabase({
+    structuredPlanBytes: input.planBytes,
+    semanticPlanBytes: input.semanticPlanBytes,
+    approvedSemanticPlanSha256: input.approvedSemanticPlanSha256,
+    semanticResultsBytes: input.semanticResultsBytes,
+    targetsBytes: input.targetsBytes,
+    snapshotsBytes: input.snapshotsBytes,
+    semanticExecutionInputBytes: input.semanticExecutionInputBytes,
+    runnerSourceBytes: input.runnerSourceBytes,
+    documentaryContractBytes: input.documentaryContractBytes,
+    frozenMarkdownBaselineBytes: input.frozenMarkdownBaselineBytes,
+    attemptDirectory: input.attemptDirectory,
+  });
+  if (!semanticCheck.passed) {
+    throw new AgentIdentityValidationError(`Full semantic verification failed: ${semanticCheck.violations.join('; ')}`);
+  }
+  // Documentary acceptance is direct: caller-supplied PASS labels or frozen
+  // file hashes cannot authorize missing, unequal, or substantively incomplete
+  // Phase-3 surfaces.
+  const documentaryObservations = verifyCp060DocumentContract(documentary.value);
+  const frozenViolations = verifyFrozenMarkdownBaseline(frozen.value, targets.value);
+  if (frozenViolations.length > 0) {
+    throw new AgentIdentityValidationError(`Full frozen-markdown verification failed: ${frozenViolations.join('; ')}`);
+  }
+
+  const projectInventorySha256: Record<ApprovedAgentIdentityProject, string> = {} as Record<ApprovedAgentIdentityProject, string>;
+  let sessionsUnchanged = true;
+  let sessionCounterUnchanged = true;
+  let ftsIntegrity = true;
+  for (const project of plan.value.projects) {
+    if (JSON.stringify(captureCp060StableFileIdentity(project.db_path)) !== JSON.stringify(project.source_file_identity)) {
+      throw new AgentIdentityValidationError(`${project.project_name}: Full target file identity differs from plan authority`);
+    }
+    const connection = openExistingDatabaseReadOnlyForVerification({ path: project.db_path, kind: 'project' });
+    const snapshot = openExistingDatabaseReadOnlyForVerification({ path: project.snapshot_path, kind: 'project' });
+    try {
+      inspectOpenDatabaseForExactSnapshot(connection, {
+        expectedProjectUuid: project.project_uuid,
+        expectedSchemaVersion: project.expected_schema_version,
+      });
+      const observed = captureCp060LogicalInventory({
+        db: connection.db,
+        databaseKind: 'project',
+        projectName: project.project_name as ApprovedAgentIdentityProject,
+        projectUuid: project.project_uuid,
+        structuredProject: project,
+      });
+      const exact = verifyCp060ExactProjectDelta({
+        snapshotDb: snapshot.db,
+        liveDb: connection.db,
+        project,
+        semanticPlan: semantic.value,
+        semanticResults: results.value.results.filter(result => result.project_name === project.project_name),
+      });
+      sessionsUnchanged = sessionsUnchanged && exact.sessionsUnchanged;
+      sessionCounterUnchanged = sessionCounterUnchanged && exact.sessionCounterUnchanged;
+      ftsIntegrity = ftsIntegrity && exact.ftsIntegrity;
+      assertPendingWithoutNewVec(connection.db, semantic.value, project.project_name as ApprovedAgentIdentityProject);
+      projectInventorySha256[project.project_name as ApprovedAgentIdentityProject] = sha256ExactBytes(
+        serializeDeterministicJson(observed),
+      );
+    } finally {
+      closeExactSnapshotConnection(snapshot);
+      closeExactSnapshotConnection(connection);
+    }
+  }
+
+  if (
+    JSON.stringify(captureCp060StableFileIdentity(targets.value.federation_db_path)) !==
+    JSON.stringify(plan.value.federation_snapshot.source_file_identity)
+  ) throw new AgentIdentityValidationError('Full federation file identity differs from plan authority');
+  const federationLive = openExistingDatabaseReadOnlyForVerification({ path: targets.value.federation_db_path, kind: 'federation' });
+  const federationSnapshot = openExistingDatabaseReadOnlyForVerification({ path: snapshots.value.federation.snapshot_path, kind: 'federation' });
+  let federationInventorySha256: string;
+  try {
+    const liveInventory = captureCp060LogicalInventory({ db: federationLive.db, databaseKind: 'federation' });
+    const snapshotInventory = captureCp060LogicalInventory({ db: federationSnapshot.db, databaseKind: 'federation' });
+    if (JSON.stringify(liveInventory) !== JSON.stringify(snapshotInventory)) {
+      throw new AgentIdentityValidationError('Full federation inventory changed');
+    }
+    federationInventorySha256 = sha256ExactBytes(serializeDeterministicJson(liveInventory));
+  } finally {
+    closeExactSnapshotConnection(federationSnapshot);
+    closeExactSnapshotConnection(federationLive);
+  }
+  return FullVerificationArtifactSchema.parse({
+    format_version: AGENT_IDENTITY_VERIFY_FORMAT_VERSION,
+    migration_id: AGENT_IDENTITY_MIGRATION_ID,
+    stage: 'full',
+    generated_at: new Date().toISOString(),
+    structured_plan_sha256: plan.sha256,
+    semantic_plan_sha256: semantic.sha256,
+    semantic_execution_input_sha256: packet.sha256,
+    semantic_results_sha256: results.sha256,
+    runner_source_sha256: runner.sha256,
+    frozen_markdown_baseline_sha256: frozen.sha256,
+    documentary_contract_sha256: documentary.sha256,
+    project_inventory_sha256: projectInventorySha256,
+    federation_inventory_sha256: federationInventorySha256,
+    documentary_observations: documentaryObservations,
+    checks: {
+      structured: true,
+      semantic: true,
+      logical_inventories: true,
+      sessions_unchanged: sessionsUnchanged,
+      session_counter_unchanged: sessionCounterUnchanged,
+      federation_unchanged: federationInventorySha256.length === 64,
+      fts_integrity: ftsIntegrity,
+      pending_without_new_vec: true,
+      frozen_markdown_no_net_change: true,
+      documentary_contract: true,
+    },
+    status: 'PASS',
+  });
+}
+
+const StructuredRehearsalReportSchema = z.object({
   format_version: z.literal(AGENT_IDENTITY_REHEARSAL_REPORT_FORMAT_VERSION),
   migration_id: z.literal(AGENT_IDENTITY_MIGRATION_ID),
   plan_sha256: hashSchema,
@@ -3737,7 +6109,27 @@ export const RehearsalReportSchema = z.object({
   status: z.literal('PASS'),
 }).strict();
 
+export const RehearsalReportSchema = StructuredRehearsalReportSchema.extend({
+  semantic_rehearsal: z.object({
+    migration_id: z.literal(AGENT_IDENTITY_MIGRATION_ID),
+    executor_kind: z.literal('cp060-deterministic-migration-runner'),
+    project_name: z.literal(AGENT_IDENTITY_REPRESENTATIVE),
+    candidate_source_sha256: hashSchema,
+    semantic_plan_sha256: hashSchema,
+    semantic_execution_input_sha256: hashSchema,
+    structured_plan_sha256: hashSchema,
+    target_file_identity: stableFileIdentitySchema,
+    started_at: z.string().datetime({ offset: true }),
+    completed_at: z.string().datetime({ offset: true }),
+    strict_close_verified: z.literal(true),
+    action_results_sha256: hashSchema,
+    action_results: z.array(SemanticActionResultSchema).min(1),
+    status: z.literal('PASS'),
+  }).strict(),
+}).strict();
+
 export type RehearsalReport = z.infer<typeof RehearsalReportSchema>;
+export type StructuredRehearsalReport = z.infer<typeof StructuredRehearsalReportSchema>;
 
 function ensureSafeRehearsalPath(path: string, plan: StructuredPlan): string {
   const real = validateExistingRegularFileRealpath(path);
@@ -3921,7 +6313,7 @@ export async function runRepresentativeRehearsal(input: AuthorityArtifacts & {
   rehearsalDatabasePath: string;
   resultDirectory: string;
   rollbackResultDirectory: string;
-}): Promise<RehearsalReport> {
+}): Promise<StructuredRehearsalReport> {
   const plan = await validatePlanAuthority(input);
   const sourceProject = findProject(plan, AGENT_IDENTITY_REPRESENTATIVE);
   const rehearsalPath = ensureSafeRehearsalPath(input.rehearsalDatabasePath, plan);
@@ -3929,7 +6321,7 @@ export async function runRepresentativeRehearsal(input: AuthorityArtifacts & {
     throw new AgentIdentityValidationError('representative clone does not exactly match the pinned snapshot');
   }
   const project: StructuredProjectPlan = { ...sourceProject, db_path: rehearsalPath };
-  const lifecycle: RehearsalReport['lifecycle'][number][] = [];
+  const lifecycle: StructuredRehearsalReport['lifecycle'][number][] = [];
 
   const firstApply = applyProjectIdentityTransaction(project);
   recordTransactionAttempt('apply', firstApply, project, input.approvedPlanSha256, input.resultDirectory);
@@ -3981,7 +6373,7 @@ export async function runRepresentativeRehearsal(input: AuthorityArtifacts & {
     closeExactSnapshotConnection(finalConnection);
   }
 
-  return RehearsalReportSchema.parse({
+  return StructuredRehearsalReportSchema.parse({
     format_version: AGENT_IDENTITY_REHEARSAL_REPORT_FORMAT_VERSION,
     migration_id: AGENT_IDENTITY_MIGRATION_ID,
     plan_sha256: input.approvedPlanSha256,

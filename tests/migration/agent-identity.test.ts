@@ -27,6 +27,7 @@ import {
   AGENT_IDENTITY_TARGET,
   applyProjectIdentity,
   buildStructuredPlan,
+  captureCp060StableFileIdentity,
   classifyCohortState,
   classifyProjectState,
   parseStructuredPlan,
@@ -51,6 +52,15 @@ import {
 
 const TEST_PARENT = resolve(import.meta.dir);
 const PROJECT_NAMES = ['state-model', 'opencode-pr', 'context-management', 'agentic-design'] as const;
+const FORMAT2_BINDINGS = {
+  semanticPlanSha256: '1'.repeat(64),
+  semanticExecutionInputSha256: '2'.repeat(64),
+  runnerSourceSha256: '3'.repeat(64),
+  frozenMarkdownBaselineSha256: '4'.repeat(64),
+  documentaryContractSha256: '5'.repeat(64),
+  rehearsalAuthoritySha256: '6'.repeat(64),
+  rehearsalReportSha256: '7'.repeat(64),
+};
 
 interface ProjectFixture {
   name: typeof PROJECT_NAMES[number];
@@ -294,6 +304,7 @@ async function createCohortFixture(): Promise<CohortFixture> {
       project_name: project.name,
       project_uuid: project.uuid,
       source_path: project.dbPath,
+      source_file_identity: captureCp060StableFileIdentity(project.dbPath),
       snapshot_path: project.snapshotPath,
       snapshot_sha256: snapshot.snapshotSha256,
       schema_version: 10,
@@ -315,13 +326,14 @@ async function createCohortFixture(): Promise<CohortFixture> {
     projects: projectSnapshots,
     federation: {
       source_path: federationPath,
+      source_file_identity: captureCp060StableFileIdentity(federationPath),
       snapshot_path: federationSnapshotPath,
       snapshot_sha256: federationSnapshot.snapshotSha256,
       schema_version: 1,
     },
   };
   const snapshotsBytes = serializeDeterministicJson(snapshots);
-  const planArtifact = await buildStructuredPlan({ targetsBytes, snapshotsBytes });
+  const planArtifact = await buildStructuredPlan({ targetsBytes, snapshotsBytes, ...FORMAT2_BINDINGS });
   const resultsDir = join(root, 'results');
   const rollbackResultsDir = join(root, 'rollback-results');
   mkdirSync(resultsDir);
@@ -423,10 +435,12 @@ describe('strict authority artifacts and deterministic plan (A-02/A-03/A-13)', (
     const first = await buildStructuredPlan({
       targetsBytes: fixture.targetsBytes,
       snapshotsBytes: fixture.snapshotsBytes,
+      ...FORMAT2_BINDINGS,
     });
     const identical = await buildStructuredPlan({
       targetsBytes: fixture.targetsBytes,
       snapshotsBytes: fixture.snapshotsBytes,
+      ...FORMAT2_BINDINGS,
     });
     expect(identical.bytes).toEqual(first.bytes);
     expect(identical.sha256).toBe(first.sha256);
@@ -439,6 +453,7 @@ describe('strict authority artifacts and deterministic plan (A-02/A-03/A-13)', (
     const reversed = await buildStructuredPlan({
       targetsBytes: reversedTargetsBytes,
       snapshotsBytes: serializeDeterministicJson(reversedSnapshots),
+      ...FORMAT2_BINDINGS,
     });
 
     expect(first.plan.projects.map(project => project.project_uuid)).toEqual(
@@ -463,7 +478,7 @@ describe('strict authority artifacts and deterministic plan (A-02/A-03/A-13)', (
     const edited = first.bytes.slice();
     edited[20] = edited[20] === 32 ? 33 : 32;
     expect(sha256ExactBytes(edited)).not.toBe(first.sha256);
-    expect(new TextDecoder().decode(first.bytes)).not.toContain('plan_sha256');
+    expect(new TextDecoder().decode(first.bytes)).toContain('semantic_plan_sha256');
 
     const nonCanonical = new TextEncoder().encode(` ${new TextDecoder().decode(first.bytes)}`);
     expect(() => parseStructuredPlan(nonCanonical)).toThrow(/deterministic byte representation/i);
