@@ -725,10 +725,24 @@ function writeDocumentContractFixture(fixture: CliFixture): void {
   for (const group of manifest.equality_groups) {
     const authorities = manifest.files.filter(file => file.equality_group === group.id);
     const clauseText = [...new Set(authorities.flatMap(file => file.required_clauses.map(clause => clause.exact_text)))];
-    const frontmatter = group.normalization === 'model_frontmatter'
-      ? '---\ndescription: CP-060 governed state manager\nmodel: openai/gpt-5.6\n---\n\n'
-      : '';
-    groupContent.set(group.id, `${frontmatter}# CP-060 ${group.id}\n\n${clauseText.map(text => `${text}\n\nThis clause is operationally binding for the exact approved migration and ordinary governed state work.`).join('\n\n')}\n`);
+    const skill = authorities[0]!.skill_contract;
+    if (skill) {
+      let description = `Operational ${skill.description_required_terms.join(', ')} guidance for deterministic and governed SAMS work.`;
+      while (description.length < skill.minimum_description_chars) description += ' Exact authority and verification boundaries apply.';
+      const headings = skill.required_headings.map((heading, index) =>
+        `${index === 0 ? '#' : '##'} ${heading}\n\n` +
+        `Operational section ${index + 1} defines concrete inputs, stop conditions, evidence, and verification for ${heading}.`
+      ).join('\n\n');
+      const clauses = clauseText.map((text, index) =>
+        `${text}\n\nBinding clause ${index + 1} is applied through a distinct operational check and cannot be replaced by padding.`
+      ).join('\n\n');
+      groupContent.set(group.id, `---\nname: ${skill.expected_name}\ndescription: ${description}\n---\n\n${headings}\n\n${clauses}\n`);
+    } else {
+      const frontmatter = group.normalization === 'model_frontmatter'
+        ? '---\ndescription: CP-060 governed state manager\nmodel: openai/gpt-5.6\n---\n\n'
+        : '';
+      groupContent.set(group.id, `${frontmatter}# CP-060 ${group.id}\n\n${clauseText.map(text => `${text}\n\nThis clause is operationally binding for the exact approved migration and ordinary governed state work.`).join('\n\n')}\n`);
+    }
   }
   for (const authority of manifest.files) {
     let content: string;

@@ -4,6 +4,7 @@ description: "Migration protocol for ingesting existing state files or bootstrap
 ---
 
 # SAMS State Migration — Operational Protocol
+Edited by: Partner-GPT 2026-07-12T19:05-06:00 — CP-060 Rev5 legacy Agent-State annex
 
 ## Purpose
 
@@ -331,3 +332,55 @@ This is an abbreviated workflow — not a full migration. The DB already has ent
 3. **Write with AUDN dedup**: `sams_write` for new content. AUDN handles detection of existing entries. Supersede entries where the markdown version has evolved past the DB version.
 4. **Lighter verification**: Coverage check (all changed sections processed) + search check (new terms findable). Full spot-check verification is optional for reconciliation — the pre-fallback entries were already verified.
 5. **Restore source**: Set `state_source = 'sams'` in `project_meta` after verification. Confirm with the user.
+
+---
+
+## First-Time Legacy-Markdown Agent-State Annex (CP-060)
+
+This annex applies when first migrating legacy Agent-State material whose identity vocabulary predates the current agents. It preserves historical evidence without misassigning it.
+
+### Director-governed scope
+
+The user or authorized director determines the migration objective and identity mapping. State-manager executes the interpretive migration; it does not unilaterally redefine who historical evidence is about.
+
+### Preservation is not activation
+
+Preserving historical wording, prior identifiers, and provenance does not make those identifiers current. Keep factual historical narrative intact unless exact approved authority requires a structured assessment-key correction.
+
+### Explicit legacy tier
+
+Classify legacy evidence explicitly as historical evidence, current Session Performance evidence, or current Performance Pattern synthesis. Do not collapse those tiers into one profile.
+
+### Full-inventory barrier
+
+Inventory every relevant structured row, current entry, historical entry, and source file before changing identity attribution. Resolve duplicates, exclusions, and absences against the complete inventory.
+
+### Claim-level transfer review
+
+Review each transferred claim for its actual subject. Opus-derived performance evidence may transfer to `partner-opus`; it must not transfer to a different agent merely because the agents share a role.
+
+### Current activation
+
+Only current, verified synthesis receives current activation priority. Historical evidence remains searchable and attributable but is not promoted merely by migration.
+
+### Partner-GPT fresh
+
+Partner-GPT fresh means Partner-GPT begins without inherited Opus performance history. Create future evidence from Partner-GPT's own observed work.
+
+### No fabricated structured evidence
+
+Do not invent `session_agents` rows, quality ratings, sessions, actor attribution, or migration proof to fill gaps. Unknown structured evidence remains unknown.
+
+### Separate verification
+
+Verify structured assessment keys, narrative entry subjects, current profiles, raw provenance, and source-file preservation as separate acceptance surfaces.
+
+### Freeze source after adoption
+
+After verified SAMS adoption, freeze legacy markdown as historical source evidence. Later state evolution proceeds through governed SAMS tools; do not keep two editable sources of truth.
+
+### CP-060 runtime fence
+
+The exact CP-060 138-row `session_agents` rekey is performed only by `/sams-agent-identity-migration` through its private deterministic runner; never execute it inline through ordinary `sams_sql`.
+
+The `/state-migration` Agent-State annex governs interpretive legacy preservation and activation only; it does not execute the CP-060 assessment-key rekey.

@@ -1,3 +1,4 @@
+<!-- Edited by: Partner-GPT 2026-07-12T19:05-06:00 — CP-060 Rev5 authority boundary -->
 ## SAMS — Stateful Agentic Modeling System
 
 This project uses SAMS for persistent state management. State is constructed, evolving understanding — relevance-scored and curated by agents through the scientific process of revision, hypothesis, and elimination.
@@ -48,3 +49,13 @@ Your initial SAMS injection is curated orientation, not the full record — retr
 - code, SPEC, or conversation shows prior work on a topic that's absent from your injected state.
 
 You don't need exact terms — describe the concept (search is hybrid) or filter by type, tag, section, or subject; prefer the narrowest pull (`sams_get_state` for a listed entry, `sams_search` for an area). Search when a result could change, constrain, or confirm what you're about to do; skip mere topic overlap or idle curiosity. If your task is narrow and well-specified, trust your prompt and pull only when a specific need surfaces.
+
+### CP-060 Identity-Migration Boundary
+
+The user/director determines the persistence objective.
+
+State-manager ordinarily performs interpretive state application through governed SAMS tools.
+
+The CP-060 private deterministic executor applies only the exact approved migration packet.
+
+This narrow exception does not grant general direct-write authority.

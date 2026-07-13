@@ -27,7 +27,8 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import matter from 'gray-matter';
 import { z } from 'zod';
 import { COMPACT_SUMMARY_PASSTHROUGH_TOKENS } from '../constants.js';
 import { computeContentHash } from '../injection/anti-feedback.js';
@@ -5342,6 +5343,14 @@ export const CP060_DOCUMENTARY_SURFACE_KEYS = [
 const documentarySurfaceKeySchema = z.enum(CP060_DOCUMENTARY_SURFACE_KEYS);
 const documentaryRoleSchema = z.enum(['canonical', 'staging', 'deployed', 'installer', 'documentation', 'specification', 'changelog']);
 const documentaryNormalizationSchema = z.enum(['line_endings_only', 'model_frontmatter']);
+const documentarySkillContractSchema = z.object({
+  expected_name: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/u).max(64),
+  minimum_description_chars: z.number().int().min(40),
+  description_required_terms: z.array(z.string().min(2)).min(2),
+  required_headings: z.array(z.string().min(2)).min(3),
+  minimum_body_prose_chars: z.number().int().min(200),
+  minimum_body_prose_lines: z.number().int().min(4),
+}).strict();
 const documentaryFileAuthoritySchema = z.object({
   surface_key: documentarySurfaceKeySchema,
   role: documentaryRoleSchema,
@@ -5354,6 +5363,11 @@ const documentaryFileAuthoritySchema = z.object({
     id: z.string().min(1),
     exact_text: z.string().min(1),
   }).strict()).min(1),
+  forbidden_clauses: z.array(z.object({
+    id: z.string().min(1),
+    exact_text: z.string().min(1),
+  }).strict()),
+  skill_contract: documentarySkillContractSchema.nullable(),
 }).strict();
 
 const documentaryEqualityGroupSchema = z.object({
@@ -5401,6 +5415,18 @@ const ANNEX_CLAUSES = [
   ['annex-freeze-source', 'Freeze source after adoption'],
 ] as const;
 
+const CP060_RUNTIME_FENCE_CLAUSES = [
+  ['cp060-runner-only-rekey', 'The exact CP-060 138-row `session_agents` rekey is performed only by `/sams-agent-identity-migration` through its private deterministic runner; never execute it inline through ordinary `sams_sql`.'],
+  ['cp060-annex-interpretive-only', 'The `/state-migration` Agent-State annex governs interpretive legacy preservation and activation only; it does not execute the CP-060 assessment-key rekey.'],
+] as const;
+
+const STALE_MIGRATION_COMPLETION_CLAUSES = [
+  ['stale-six-check', 'Six-check procedure'],
+  ['stale-six-checks', 'Six checks'],
+  ['stale-verified-advance', "advances to `'verified'`"],
+  ['stale-verified-status', "migration status to `'verified'`"],
+] as const;
+
 function clauses(values: readonly (readonly [string, string])[]): Array<{ id: string; exact_text: string }> {
   return values.map(([id, exact_text]) => ({ id, exact_text }));
 }
@@ -5432,26 +5458,58 @@ export function compileCp060DocumentaryContractManifest(input: {
     normalization: z.infer<typeof documentaryNormalizationSchema>,
     minimum_bytes: number,
     required_clauses: Array<{ id: string; exact_text: string }>,
+    options?: {
+      forbidden_clauses?: Array<{ id: string; exact_text: string }>;
+      skill_contract?: z.infer<typeof documentarySkillContractSchema>;
+    },
   ): void => {
     const minimum_nonempty_lines = role === 'specification' ? 12
       : role === 'installer' || role === 'documentation' || role === 'changelog' ? 8 : 6;
-    files.push({ surface_key, role, path, equality_group, normalization, minimum_bytes, minimum_nonempty_lines, required_clauses });
+    files.push({
+      surface_key,
+      role,
+      path,
+      equality_group,
+      normalization,
+      minimum_bytes,
+      minimum_nonempty_lines,
+      required_clauses,
+      forbidden_clauses: options?.forbidden_clauses ?? [],
+      skill_contract: options?.skill_contract ?? null,
+    });
   };
 
   const skillSpecs = [
-    ['identity_migration_skill', 'sams-agent-identity-migration', 'identity-skill', common],
-    ['state_migration_skill', 'state-migration', 'state-migration-skill', annex],
-    ['schema_skill', 'sams-schema', 'schema-skill', common.slice(1)],
-    ['state_update_skill', 'sams-state-update', 'state-update-skill', common.slice(1)],
+    ['identity_migration_skill', 'sams-agent-identity-migration', 'identity-skill', common,
+      ['CP-060', 'migration', 'private deterministic executor'],
+      ['SAMS Agent Identity Migration', 'Authority Boundary', 'Two Digest Approvals', 'Deterministic Workflow', 'Stop and Reapproval Rules', 'Provenance', 'Prohibitions', 'Completion']],
+    ['state_migration_skill', 'state-migration', 'state-migration-skill', [...annex, ...clauses(CP060_RUNTIME_FENCE_CLAUSES)],
+      ['migration', 'SAMS', 'Load when'],
+      ['SAMS State Migration — Operational Protocol', 'Purpose', 'Migration Principles', 'Preflight', 'Verification Gate', 'Safety Constraints', 'First-Time Legacy-Markdown Agent-State Annex (CP-060)', 'CP-060 runtime fence']],
+    ['schema_skill', 'sams-schema', 'schema-skill', common.slice(1),
+      ['DDL', 'sams_sql', 'Load when'],
+      ['SAMS Schema Reference', 'Purpose', 'Core Tables — Project Database (`.state/sams.db`)', 'Federation Database (`{WORKSPACE_ROOT}/.sams/federation.db`)', '`sams_sql` Usage', 'Useful Query Patterns', 'CP-060 Identity-Migration Boundary']],
+    ['state_update_skill', 'sams-state-update', 'state-update-skill', common.slice(1),
+      ['Cognitive protocol', 'state-manager', 'state'],
+      ['SAMS State Update — Cognitive Protocol', 'Purpose', 'Five Principles', 'Stage 1: The Synthesis Pause', 'Stage 2: Operation Selection', 'Stage 3: Entry-Type Reasoning', 'Attribution', 'CP-060 Identity-Migration Boundary']],
   ] as const;
-  for (const [key, directory, group, required] of skillSpecs) {
-    add(key, 'canonical', source('src', 'templates', 'skills', directory, 'SKILL.md'), group, 'line_endings_only', 240, [...required]);
-    add(key, 'staging', staging('skills', directory, 'SKILL.md'), group, 'line_endings_only', 240, [...required]);
-    add(key, 'deployed', deployedPath('skills', directory, 'SKILL.md'), group, 'line_endings_only', 240, [...required]);
+  for (const [key, directory, group, required, descriptionTerms, headings] of skillSpecs) {
+    const skill_contract = {
+      expected_name: directory,
+      minimum_description_chars: 80,
+      description_required_terms: [...descriptionTerms],
+      required_headings: [...headings],
+      minimum_body_prose_chars: 400,
+      minimum_body_prose_lines: 8,
+    };
+    add(key, 'canonical', source('src', 'templates', 'skills', directory, 'SKILL.md'), group, 'line_endings_only', 240, [...required], { skill_contract });
+    add(key, 'staging', staging('skills', directory, 'SKILL.md'), group, 'line_endings_only', 240, [...required], { skill_contract });
+    add(key, 'deployed', deployedPath('skills', directory, 'SKILL.md'), group, 'line_endings_only', 240, [...required], { skill_contract });
   }
-  add('state_manager_prompt', 'canonical', source('src', 'templates', 'agent', 'state-manager.md'), 'state-manager-prompt', 'model_frontmatter', 240, common);
-  add('state_manager_prompt', 'staging', staging('agents', 'state-manager.md'), 'state-manager-prompt', 'model_frontmatter', 240, common);
-  add('state_manager_prompt', 'deployed', deployedPath('agent', 'state-manager.md'), 'state-manager-prompt', 'model_frontmatter', 240, common);
+  const managerClauses = [...common, ...clauses(CP060_RUNTIME_FENCE_CLAUSES)];
+  add('state_manager_prompt', 'canonical', source('src', 'templates', 'agent', 'state-manager.md'), 'state-manager-prompt', 'model_frontmatter', 240, managerClauses);
+  add('state_manager_prompt', 'staging', staging('agents', 'state-manager.md'), 'state-manager-prompt', 'model_frontmatter', 240, managerClauses);
+  add('state_manager_prompt', 'deployed', deployedPath('agent', 'state-manager.md'), 'state-manager-prompt', 'model_frontmatter', 240, managerClauses);
   for (const [key, filename, group] of [
     ['base_system_instruction', 'base.md', 'base-system-instruction'],
     ['state_update_system_instruction', 'state-update.md', 'state-update-system-instruction'],
@@ -5482,7 +5540,10 @@ export function compileCp060DocumentaryContractManifest(input: {
   add('initial_migration_documentation', 'documentation', staging('initial-migration.md'), null, 'line_endings_only', 300, [
     ...annex,
     { id: 'initial-ordinary-manager', exact_text: 'State-manager ordinarily performs the interpretive migration.' },
-  ]);
+    { id: 'initial-complete-transfer', exact_text: 'COMPLETE transfer' },
+    { id: 'initial-ten-checks', exact_text: 'All ten checks' },
+    { id: 'initial-adopted-status', exact_text: "`migration_status='adopted'`" },
+  ], { forbidden_clauses: clauses(STALE_MIGRATION_COMPLETION_CLAUSES) });
   add('canonical_specification', 'specification', resolve(root, 'Artifacts_Agents', 'SPEC-SAMS.md'), null, 'line_endings_only', 500, clauses([
     ['spec-version', 'v0.21.56'],
     ['spec-private-runner', 'cp060-deterministic-migration-runner'],
@@ -5490,7 +5551,10 @@ export function compileCp060DocumentaryContractManifest(input: {
     ['spec-7.6.3', '§7.6.3'], ['spec-9.4.6', '§9.4.6'], ['spec-9.8', '§9.8'], ['spec-9.9', '§9.9'],
     ['spec-partner-gpt-fresh', 'Partner-GPT fresh'],
     ['spec-no-broad-write', 'no general direct-write authority'],
-  ]));
+    ['spec-complete-transfer', 'COMPLETE transfer'],
+    ['spec-ten-checks', 'all ten checks'],
+    ['spec-adopted-status', "`migration_status='adopted'`"],
+  ]), { forbidden_clauses: clauses(STALE_MIGRATION_COMPLETION_CLAUSES) });
   add('specification_changelog', 'changelog', resolve(root, 'Artifacts_Agents', 'SPEC-SAMS-changelog.md'), null, 'line_endings_only', 300, clauses([
     ['changelog-entry', '## v0.21.56'],
     ['changelog-cp060', 'CP-060'],
@@ -5498,6 +5562,7 @@ export function compileCp060DocumentaryContractManifest(input: {
     ['changelog-surfaces', 'identity migration skill, private deterministic executor, recovery, and Full verifier'],
     ['changelog-gate-a', 'CP-061 Gate A documentary reconciliation'],
     ['changelog-independent', 'no CP-061 implementation dependency'],
+    ['changelog-adoption-correction', "Corrects migration invariants and adoption verification to COMPLETE transfer, all ten checks, and `migration_status='adopted'`."],
   ]));
 
   const equalityGroups = [...new Set(files.map(file => file.equality_group).filter((value): value is string => value !== null))]
@@ -5590,7 +5655,109 @@ function installerMappingExists(content: string, source: string, target: string)
   ).test(content);
 }
 
-function verifyCp060DocumentContract(
+export interface Cp060DiscoveredSkill {
+  name: string;
+  description?: string;
+  body: string;
+  headings: string[];
+}
+
+/** Current OpenCode ConfigMarkdown sanitizer, kept byte-semantically aligned. */
+function sanitizeCp060OpenCodeMarkdown(content: string): string {
+  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---/u);
+  if (!match) return content;
+  const frontmatter = match[1]!;
+  const result = frontmatter.split(/\r?\n/u).flatMap(line => {
+    if (line.trim().startsWith('#') || line.trim() === '' || /^\s+/u.test(line)) return [line];
+    const entry = line.match(/^([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*(.*)$/u);
+    if (!entry) return [line];
+    const value = entry[2]!.trim();
+    if (value === '' || value === '>' || value === '|' || value.startsWith('"') || value.startsWith("'")) return [line];
+    if (!value.includes(':')) return [line];
+    return [`${entry[1]}: |-`, `  ${value}`];
+  });
+  return content.replace(frontmatter, () => result.join('\n'));
+}
+
+/**
+ * Exact current OpenCode discovery parse/schema path: gray-matter with the
+ * ConfigMarkdown sanitize retry, followed by Skill's string `name` and optional
+ * string `description` predicate. CP-060 adds directory/name and substantive
+ * structure requirements separately in the documentary contract verifier.
+ */
+export function parseCp060SkillForOpenCodeDiscovery(content: string, path: string): Cp060DiscoveredSkill {
+  let parsed: ReturnType<typeof matter>;
+  try {
+    parsed = matter(content);
+  } catch {
+    try {
+      parsed = matter(sanitizeCp060OpenCodeMarkdown(content));
+    } catch {
+      throw new AgentIdentityValidationError(`${path}: skill frontmatter is not valid YAML`);
+    }
+  }
+  const data: unknown = parsed.data;
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+    throw new AgentIdentityValidationError(`${path}: skill frontmatter is not an object`);
+  }
+  const record = data as Record<string, unknown>;
+  if (typeof record.name !== 'string' || (record.description !== undefined && typeof record.description !== 'string')) {
+    throw new AgentIdentityValidationError(`${path}: skill frontmatter does not match OpenCode name/description schema`);
+  }
+  const name = record.name;
+  const description = record.description as string | undefined;
+  const body = parsed.content.replaceAll('\r\n', '\n');
+  const headings = [...body.matchAll(/^#{1,6}\s+(.+?)\s*$/gmu)].map(match => match[1]!);
+  return { name, description, body, headings };
+}
+
+export function verifyCp060SkillForDocumentaryContract(
+  content: string,
+  path: string,
+  contract: z.infer<typeof documentarySkillContractSchema>,
+): void {
+  const skill = parseCp060SkillForOpenCodeDiscovery(content, path);
+  if (skill.name !== contract.expected_name) {
+    throw new AgentIdentityValidationError(`${path}: skill name does not match documentary authority`);
+  }
+  const expectedDirectoryName = basename(dirname(path));
+  if (skill.name !== expectedDirectoryName) {
+    throw new AgentIdentityValidationError(`${path}: skill name ${skill.name} does not match directory ${expectedDirectoryName}`);
+  }
+  if (skill.description === undefined || skill.description.trim().length === 0) {
+    throw new AgentIdentityValidationError(`${path}: skill description is required for the documentary contract`);
+  }
+  if (skill.description.trim().length < contract.minimum_description_chars) {
+    throw new AgentIdentityValidationError(`${path}: skill description is not substantive`);
+  }
+  const description = skill.description.toLowerCase();
+  for (const term of contract.description_required_terms) {
+    if (!description.includes(term.toLowerCase())) {
+      throw new AgentIdentityValidationError(`${path}: skill description does not describe ${term}`);
+    }
+  }
+  for (const heading of contract.required_headings) {
+    if (!skill.headings.includes(heading)) {
+      throw new AgentIdentityValidationError(`${path}: skill is missing required operational heading ${heading}`);
+    }
+  }
+  const proseLines = skill.body.split('\n').filter(line => {
+    const trimmed = line.trim();
+    return trimmed.length > 0 && trimmed !== '---' && !trimmed.startsWith('#') &&
+      !/^(Author|Edited by):/u.test(trimmed);
+  });
+  const proseChars = proseLines.join('\n').length;
+  const uniqueProseLines = new Set(proseLines.map(line => line.trim().replace(/\s+/gu, ' ')));
+  if (
+    proseLines.length < contract.minimum_body_prose_lines ||
+    uniqueProseLines.size < contract.minimum_body_prose_lines ||
+    proseChars < contract.minimum_body_prose_chars
+  ) {
+    throw new AgentIdentityValidationError(`${path}: skill body is heading-only or clause-padded rather than operational`);
+  }
+}
+
+export function verifyCp060DocumentaryContract(
   manifest: DocumentaryContractManifest,
 ): z.infer<typeof fullDocumentObservationSchema>[] {
   const observations: z.infer<typeof fullDocumentObservationSchema>[] = [];
@@ -5616,6 +5783,12 @@ function verifyCp060DocumentContract(
         throw new AgentIdentityValidationError(`${authority.surface_key}/${authority.role} is missing required clause ${clause.id}`);
       }
     }
+    for (const clause of authority.forbidden_clauses) {
+      if (content.includes(clause.exact_text)) {
+        throw new AgentIdentityValidationError(`${authority.surface_key}/${authority.role} contains forbidden stale clause ${clause.id}`);
+      }
+    }
+    if (authority.skill_contract) verifyCp060SkillForDocumentaryContract(content, real, authority.skill_contract);
     const normalized = normalizeDocumentaryText(content, authority.normalization);
     normalizedByPath.set(comparablePath(real), normalized);
     observations.push(fullDocumentObservationSchema.parse({
@@ -5992,7 +6165,7 @@ export async function verifyCp060Full(input: {
   // Documentary acceptance is direct: caller-supplied PASS labels or frozen
   // file hashes cannot authorize missing, unequal, or substantively incomplete
   // Phase-3 surfaces.
-  const documentaryObservations = verifyCp060DocumentContract(documentary.value);
+  const documentaryObservations = verifyCp060DocumentaryContract(documentary.value);
   const frozenViolations = verifyFrozenMarkdownBaseline(frozen.value, targets.value);
   if (frozenViolations.length > 0) {
     throw new AgentIdentityValidationError(`Full frozen-markdown verification failed: ${frozenViolations.join('; ')}`);

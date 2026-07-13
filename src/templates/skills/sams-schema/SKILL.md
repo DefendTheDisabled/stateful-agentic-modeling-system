@@ -4,6 +4,7 @@ description: "DDL reference and sams_sql query patterns for the SAMS database. S
 ---
 
 # SAMS Schema Reference
+Edited by: Partner-GPT 2026-07-12T19:05-06:00 — CP-060 Rev5 narrow deterministic-executor boundary
 
 ## Purpose
 
@@ -527,3 +528,15 @@ UPDATE session_agents SET quality_rating = ?1, notes = ?2 WHERE id = ?3;
 | ≥ 0.4 | +0.05 |
 | ≥ 0.1 | utility credit only |
 | < 0.1 | dampening path, negative_feedback_count++ |
+
+---
+
+## CP-060 Identity-Migration Boundary
+
+State-manager ordinarily performs interpretive state application through governed SAMS tools.
+
+The CP-060 private deterministic executor applies only the exact approved migration packet.
+
+This narrow exception does not grant general direct-write authority.
+
+These clauses describe one approved, closed-world migration. They do not change ordinary `sams_sql` governance, maintenance restrictions, schema ownership, or tool access.

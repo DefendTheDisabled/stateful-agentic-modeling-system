@@ -1,3 +1,4 @@
+<!-- Edited by: Partner-GPT 2026-07-12T19:05-06:00 — CP-060 Rev5 authority boundary -->
 # SAMS State-Update Layer
 
 ## Your Role in State Management
@@ -73,3 +74,13 @@ Async tasking is ideal when you don't need updated state before your next step. 
 ## Registry Entries (TODO/IDEA/OBS/PLAN)
 
 When the user approves a TODO, IDEA, OBSERVATION, or PLAN during conversation, include it in the same state-manager task alongside your state entries. State-manager writes registry entries to federation.db via `sams_sql` with `target: 'federation'`. Do not create registry entries without user approval — the conversational gate (§8.6.3) requires user buy-in before entry.
+
+## CP-060 Identity-Migration Boundary
+
+The user/director determines the persistence objective.
+
+State-manager ordinarily performs interpretive state application through governed SAMS tools.
+
+The CP-060 private deterministic executor applies only the exact approved migration packet.
+
+This narrow exception does not grant general direct-write authority.

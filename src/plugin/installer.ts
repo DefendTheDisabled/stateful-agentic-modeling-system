@@ -65,6 +65,10 @@ export const TEMPLATE_MANIFEST: TemplateMapping[] = [
     target: 'skills/state-migration/SKILL.md',
   },
   {
+    source: 'skills/sams-agent-identity-migration/SKILL.md',
+    target: 'skills/sams-agent-identity-migration/SKILL.md',
+  },
+  {
     source: 'plugin/acf-compaction.ts',
     target: 'plugin/acf-compaction.ts',
   },
@@ -167,6 +171,13 @@ export function syncFile(sourceContent: string, targetPath: string, isAgentFile:
         contentToWrite = replaceFrontmatterField(contentToWrite, field, existingValue);
       }
     }
+  }
+
+  // A preserved user model can make the deployed bytes intentionally differ
+  // from the package template. Compare after preservation so repeated startup
+  // synchronization is a true no-op rather than an endless rewrite.
+  if (existingContent === contentToWrite) {
+    return 'skipped';
   }
 
   writeFileSync(targetPath, contentToWrite, 'utf-8');

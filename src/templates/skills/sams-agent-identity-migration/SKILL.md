@@ -1,0 +1,66 @@
+---
+name: sams-agent-identity-migration
+description: "Use ONLY for the one-time CP-060 four-project agent identity migration: prepare and verify the two approved digests, run the private deterministic executor, apply exact-prefix recovery, and complete independent Full verification."
+---
+
+# SAMS Agent Identity Migration
+Author: Partner-GPT 2026-07-12T19:05-06:00
+
+Use this skill only for the one-time CP-060 Rev5 migration that corrects the exact structured assessment key `session_agents.agent_id='principal-partner'` to `partner-opus` in the approved four-project cohort: `state-model`, `opencode-pr`, `context-management`, and `agentic-design`. It is not a generic identity migration framework and does not authorize any other identity or role rewrite.
+
+## Authority Boundary
+
+The user/director determines the persistence objective.
+
+State-manager ordinarily performs interpretive state application through governed SAMS tools.
+
+The CP-060 private deterministic executor applies only the exact approved migration packet.
+
+This narrow exception does not grant general direct-write authority.
+
+Director agents and state-manager may inspect evidence, resolve meaning, and prepare exact proposed semantic content before approval. Once approved, interpretation ends: the private runner mechanically applies only the approved bytes through the existing governed `writeEntry`, `updateEntry`, and `supersedeEntry` core. No agent receives general direct-core access, and the runner is not a plugin tool, public API, model worker, or reusable migration service.
+
+## Two Digest Approvals
+
+Production requires exactly two explicit user approvals:
+
+1. Approve the exact SHA-256 of `semantic-plan.json`. This freezes semantic actions, dispositions, content, metadata, logical director attribution, recovery rules, and project order.
+2. After `prepare` creates exact snapshots and completes the representative clone rehearsal, approve the exact SHA-256 of the final `plan.json`. This freezes targets, snapshots, file identities, source revision, execution packet, rehearsal evidence, frozen-document evidence, and documentary contract.
+
+Approval of prose, a filename, a prior revision, or a caller-supplied PASS label is not approval of either digest. Any byte change invalidates the relevant approval.
+
+## Deterministic Workflow
+
+1. Establish manual sole-writer exclusivity for all four project databases and federation authority.
+2. Run `prepare` against the approved semantic digest. It must open existing databases only, create five exact snapshots, compile the format-2 packet, and execute the representative clone rehearsal.
+3. Review all authority and rehearsal artifacts. Obtain the second explicit approval for the final plan digest.
+4. Run structured apply for each plan-bound project.
+5. Run `apply --stage semantic` once for the whole packet. No free `--project`, path, SQL, content, action, or recovery input is permitted.
+6. Run structured and semantic verification, then `verify --stage full`.
+7. Perform ordinary post-Full project-status closeout through state-manager only after Full passes. Post-Full closeout is not part of the migration packet and must not be used to manufacture a Full PASS.
+
+## Stop and Reapproval Rules
+
+Stop before any later action when a digest, source revision, clean-worktree state, target path, project UUID, stable file identity, snapshot, precondition, counter, barrier, packet order, governed-core effect, attempt artifact, frozen file, or documentary surface differs from approved authority.
+
+Recovery accepts only an exact completed packet prefix and at most one exact narrow `SUPERSEDED_METADATA_INCOMPLETE` frontier. It may perform only the original approved follow-up `updateEntry`; it must never issue a second supersede or improvise a correction. Unknown or non-prefix deltas are `NOT_RECOVERABLE` and require investigation.
+
+If semantic meaning, action content, disposition, attribution, target, or recovery changes, prepare a new semantic plan and obtain both digest approvals again. If only the final plan-bound authority changes after semantic approval, rerun `prepare` and obtain a new final-plan approval. Never reuse stale approvals.
+
+## Provenance
+
+The approved logical director is recorded through non-empty `on_behalf_of_session_id`, `on_behalf_of_actor_type`, and `on_behalf_of_actor_id`. Core normalization may store `actor_type='agent'`. Because the private runner has no OpenCode executor session, successor and bootstrap `executor_session_id` remain NULL. Do not invent a state-manager session or synthetic executor identity.
+
+Runner provenance belongs in immutable format-2 attempt artifacts: runner kind `cp060-deterministic-migration-runner`, process identity, source commit/tree/file hashes, plan and packet digests, target UUID/path/file identity, action order, exact core calls/outputs/effects, timings, body errors, lifecycle errors, and recovery classification.
+
+## Prohibitions
+
+- Do not alter raw runtime telemetry, sessions, delegation events, transcripts, historical actor attribution, or the strict legacy role vocabulary.
+- Do not map any Opus evidence to Partner-GPT; Partner-GPT fresh means it starts without inherited Opus performance history.
+- Do not start the migration automatically during SAMS startup.
+- Do not bypass the existing-only/no-create/no-migrate opener, strict close, independent Full verifier, frozen-document checks, or documentary contract.
+- Do not treat this skill as authority to call governed core functions in ordinary work.
+
+## Completion
+
+The migration is complete only after canonical format-2 Full verification passes against live plan-bound databases and all documentary/static acceptance surfaces, with no unapproved delta. Release sole-writer exclusivity only after artifacts are preserved and the result is reported. Then return to ordinary state-manager-mediated operation.

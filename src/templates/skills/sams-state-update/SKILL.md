@@ -4,6 +4,7 @@ description: "Cognitive protocol for recognizing, synthesizing, and persisting s
 ---
 
 # SAMS State Update — Cognitive Protocol
+Edited by: Partner-GPT 2026-07-12T19:05-06:00 — CP-060 Rev5 cognitive/mechanical boundary
 
 ## Purpose
 
@@ -379,3 +380,15 @@ Task state-manager with:
 For cross-project writes, add `target_project: "<project_id>"` to the entry.
 
 **Entry size**: 100–700 tokens per entry. Observations and todos tend toward 100–300; working_model and decision entries toward 300–700. Lead with the key assertion. Split entries exceeding ~2000 tokens at logical boundaries.
+
+---
+
+## CP-060 Identity-Migration Boundary
+
+State-manager ordinarily performs interpretive state application through governed SAMS tools.
+
+The CP-060 private deterministic executor applies only the exact approved migration packet.
+
+This narrow exception does not grant general direct-write authority.
+
+Normal synthesis, operation selection, attribution, and state-entry reasoning remain unchanged. The exception begins only after exact semantic authority is user-approved and ends when the one-time packet and independent Full verification finish.

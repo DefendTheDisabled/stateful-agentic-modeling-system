@@ -1,0 +1,158 @@
+import { describe, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import {
+  compileCp060DocumentaryContractManifest,
+  parseCp060SkillForOpenCodeDiscovery,
+  verifyCp060DocumentaryContract,
+  verifyCp060SkillForDocumentaryContract,
+} from '../../src/migration/agent-identity.js';
+
+const STATE_MODEL_ROOT = resolve(import.meta.dir, '../../..');
+const DEPLOYED_CONFIG_ROOT = resolve(
+  process.env.XDG_CONFIG_HOME ?? 'C:\\ai-work\\DTD\\test-home\\config',
+  'opencode',
+);
+
+function authority() {
+  return compileCp060DocumentaryContractManifest({
+    stateModelRoot: STATE_MODEL_ROOT,
+    deployedConfigRoot: DEPLOYED_CONFIG_ROOT,
+  });
+}
+
+describe('CP-060 documentary instruction authority', () => {
+  test('production manifest verifies all 24 actual surfaces and seven equality groups', () => {
+    const manifest = authority();
+    expect(manifest.value.files).toHaveLength(24);
+    expect(manifest.value.equality_groups).toHaveLength(7);
+    expect(manifest.value.installer_mappings).toHaveLength(5);
+
+    const observations = verifyCp060DocumentaryContract(manifest.value);
+    expect(observations).toHaveLength(24);
+
+    for (const group of manifest.value.equality_groups) {
+      const members = observations.filter(observation => observation.equality_group === group.id);
+      expect(members.map(member => member.path).sort()).toEqual([...group.member_paths].sort());
+      expect(new Set(members.map(member => member.normalized_sha256)).size).toBe(1);
+    }
+  });
+
+  test('state-manager equality permits only the production model-frontmatter normalization', () => {
+    const manifest = authority();
+    const group = manifest.value.equality_groups.find(candidate => candidate.id === 'state-manager-prompt');
+    expect(group?.normalization).toBe('model_frontmatter');
+    expect(group?.member_paths).toHaveLength(3);
+
+    const observations = verifyCp060DocumentaryContract(manifest.value)
+      .filter(observation => observation.equality_group === 'state-manager-prompt');
+    expect(new Set(observations.map(observation => observation.normalized_sha256)).size).toBe(1);
+  });
+
+  test('every managed skill is discoverable through the production OpenCode-equivalent parser', () => {
+    const manifest = authority().value;
+    const skills = manifest.files.filter(file => file.skill_contract !== null);
+    expect(skills).toHaveLength(12);
+    for (const file of skills) {
+      const discovered = parseCp060SkillForOpenCodeDiscovery(readFileSync(file.path, 'utf8'), file.path);
+      expect(discovered.name).toBe(file.skill_contract!.expected_name);
+      expect(typeof discovered.description).toBe('string');
+      expect(discovered.description!.length).toBeGreaterThanOrEqual(file.skill_contract!.minimum_description_chars);
+      for (const heading of file.skill_contract!.required_headings) expect(discovered.headings).toContain(heading);
+    }
+  });
+
+  test('production skill structure rejects absent/wrong frontmatter, heading-only, and clause padding', () => {
+    const file = authority().value.files.find(candidate =>
+      candidate.surface_key === 'identity_migration_skill' && candidate.role === 'canonical'
+    )!;
+    const contract = file.skill_contract!;
+    const root = mkdtempSync(join(tmpdir(), 'cp060-skill-structure-'));
+    const directory = join(root, contract.expected_name);
+    mkdirSync(directory, { recursive: true });
+    const path = join(directory, 'SKILL.md');
+    const description = 'One-time CP-060 migration guidance with two approvals and a private deterministic executor for exact recovery.';
+    const headings = contract.required_headings.map((heading, index) => `${index === 0 ? '#' : '##'} ${heading}`).join('\n\n');
+    try {
+      expect(() => parseCp060SkillForOpenCodeDiscovery(`# Missing frontmatter\n${headings}`, path)).toThrow();
+
+      const wrongName = `---\nname: wrong-name\ndescription: ${description}\n---\n${headings}`;
+      // OpenCode's loader accepts a string name independent of directory; the
+      // CP-060 documentary contract adds the exact directory/name requirement.
+      expect(parseCp060SkillForOpenCodeDiscovery(wrongName, path).name).toBe('wrong-name');
+      expect(() => verifyCp060SkillForDocumentaryContract(wrongName, path, contract))
+        .toThrow('does not match documentary authority');
+
+      const missingDescription = `---\nname: ${contract.expected_name}\n---\n${headings}`;
+      expect(parseCp060SkillForOpenCodeDiscovery(missingDescription, path).description).toBeUndefined();
+      expect(() => verifyCp060SkillForDocumentaryContract(missingDescription, path, contract))
+        .toThrow('description is required');
+
+      const blockDescription = `---\nname: ${contract.expected_name}\ndescription: |\n  One-time CP-060 migration with two approvals, a private deterministic executor,\n  exact-prefix recovery, and independent Full verification.\n---\n${headings}`;
+      expect(parseCp060SkillForOpenCodeDiscovery(blockDescription, path).description)
+        .toContain('private deterministic executor');
+
+      const frontmatter = `---\nname: ${contract.expected_name}\ndescription: ${description}\n---\n\n`;
+      expect(() => verifyCp060SkillForDocumentaryContract(`${frontmatter}${headings}\n`, path, contract))
+        .toThrow('heading-only or clause-padded');
+      const clauses = file.required_clauses.map(clause => clause.exact_text);
+      const padded = `${frontmatter}${headings}\n\n${Array.from({ length: 20 }, (_, index) => clauses[index % clauses.length]).join('\n\n')}`;
+      expect(() => verifyCp060SkillForDocumentaryContract(padded, path, contract))
+        .toThrow('heading-only or clause-padded');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('synchronized but structurally invalid identity skills fail the production verifier', () => {
+    const compiled = authority();
+    const manifest = structuredClone(compiled.value);
+    const root = mkdtempSync(join(tmpdir(), 'cp060-synchronized-invalid-'));
+    const paths: string[] = [];
+    try {
+      for (const file of manifest.files.filter(candidate => candidate.surface_key === 'identity_migration_skill')) {
+        const directory = join(root, file.role, 'sams-agent-identity-migration');
+        mkdirSync(directory, { recursive: true });
+        const path = join(directory, 'SKILL.md');
+        const clauses = file.required_clauses.map(clause => clause.exact_text).join('\n\n');
+        writeFileSync(path, `# Synchronized invalid skill\n\n${clauses}\n\n${'Operational padding without discoverable frontmatter.\n'.repeat(12)}`);
+        file.path = path;
+        paths.push(path);
+      }
+      manifest.equality_groups.find(group => group.id === 'identity-skill')!.member_paths = paths;
+      expect(() => verifyCp060DocumentaryContract(manifest)).toThrow('OpenCode name/description schema');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('Fresh MEDIUM runtime fence is present on every state-manager and state-migration surface', () => {
+    const files = authority().value.files.filter(file =>
+      file.surface_key === 'state_manager_prompt' || file.surface_key === 'state_migration_skill'
+    );
+    expect(files).toHaveLength(6);
+    for (const file of files) {
+      const content = readFileSync(file.path, 'utf8');
+      expect(content).toContain('The exact CP-060 138-row `session_agents` rekey is performed only by `/sams-agent-identity-migration` through its private deterministic runner; never execute it inline through ordinary `sams_sql`.');
+      expect(content).toContain('The `/state-migration` Agent-State annex governs interpretive legacy preservation and activation only; it does not execute the CP-060 assessment-key rekey.');
+    }
+  });
+
+  test('managed instruction surfaces contain no quiet-worker or broad direct-core grant', () => {
+    const manifest = authority().value;
+    const instructionFiles = manifest.files.filter(file =>
+      file.role === 'canonical' || file.role === 'staging' || file.role === 'deployed'
+    );
+    const forbidden = [
+      /\bquiet worker\b/iu,
+      /\b(?:agents|state-manager)\s+(?:may|can|must)\s+call\s+(?:writeEntry|updateEntry|supersedeEntry)\s+directly\b/iu,
+      /\bgeneral direct-core access (?:is|remains) (?:allowed|authorized|available)\b/iu,
+      /\bstate-manager (?:alone|solely) determines the persistence objective\b/iu,
+    ];
+    for (const file of instructionFiles) {
+      const content = readFileSync(file.path, 'utf8');
+      for (const pattern of forbidden) expect(content).not.toMatch(pattern);
+    }
+  });
+});
