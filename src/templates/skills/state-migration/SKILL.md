@@ -7,6 +7,7 @@ description: "Migration protocol for ingesting existing state files or bootstrap
 Edited by: Partner-GPT 2026-07-12T19:05-06:00 — CP-060 Rev5 legacy Agent-State annex
 Edited by: Partner-GPT 2026-07-12T22:16-06:00 — CP-060 Rev6 protected structured-assessment baseline distinction
 Edited by: Partner-GPT 2026-07-13T00:05-06:00 — CP-060 Rev7 bounded legacy-null-subject preimage correction
+Edited by: Partner-GPT 2026-07-13T11:58-06:00 — CP-060 Rev8 bounded legacy stored-hash preimage preservation
 
 ## Purpose
 
@@ -388,6 +389,10 @@ After verified SAMS adoption, freeze legacy markdown as historical source eviden
 ### CP-060 runtime fence
 
 The sole bounded legacy-tag-only semantic preimage is `state-model:374`: both subject fields are NULL and its exact ordered tags contain one `principal-partner`; CP-060 replaces that tag in place, sets `subject_type='agent'` and `subject_id='partner-opus'`, and requires the exact governed UPDATE field order `tags, subject_type, subject_id`.
+
+The sole bounded legacy stored-hash semantic preimage is `state-model:486`: CP-060 requires stored `content_hash=7d8336a19d548dec8d32ab86194dbc3a0472fe3b284628eb14cf9e7dd7a0f05d` and recomputed `normalized_content_hash=790968a6857156f85246af7cc55b5ba54cbe55b1c707629223d9e65b3d72047a` only for that exact UPDATE before/after authority, preserves raw content and both hash strings unchanged, and grants no content-hash repair or general mismatch authority.
+
+This is preimage preservation, not content-hash repair. It does not change the format-2 plan, the 32-disposition universe, the two-field `state-model:486` governed footprint, or the strict equality rule for any other entry, action, or template.
 
 This one pre-production exception is exact-candidate authority, not a general permission to normalize missing subjects or tags. The other 21 Session Performance UPDATE preimages keep the normal format-2 contract.
 

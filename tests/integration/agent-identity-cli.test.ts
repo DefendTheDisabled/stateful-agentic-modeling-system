@@ -32,6 +32,7 @@ import {
   APPROVED_SEMANTIC_ACTIVE_PROFILE_SUFFIXES,
   APPROVED_SEMANTIC_INVALIDATED_OPENCODE_SUFFIXES,
   APPROVED_SEMANTIC_LEGACY_NULL_SUBJECT_UPDATE,
+  APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE,
   APPROVED_SEMANTIC_SESSION_PERFORMANCE_SUFFIXES,
   APPROVED_STRUCTURED_SOURCE_COUNTS,
   captureRunnerSourceManifest,
@@ -96,6 +97,7 @@ const PROJECT_ENTRY_SEQUENCE: Record<ProjectName, number> = {
 };
 const DIRECTOR_SESSION_ID = 'fixture-principal-session';
 const DIRECTOR_ACTOR_ID = 'Principal-GPT';
+const LEGACY_STORED_HASH_TEST_CONTENT = 'CP060_TEST_ONLY_STATE_MODEL_486_NORMALIZED_PREIMAGE';
 const APPROVED_TARGET_BASELINES: Record<ProjectName, number> = {
   'state-model': 0,
   'opencode-pr': 1,
@@ -130,6 +132,10 @@ interface CliFixture {
   semanticPlanSha256: string;
   runDir: string;
   deployedConfigRoot: string;
+}
+
+interface FixtureOptions {
+  legacyStoredHash?: boolean;
 }
 
 const roots: string[] = [];
@@ -174,8 +180,11 @@ function insertStateEntry(input: {
   actorId?: string;
   executorSessionId?: string | null;
   directorSessionId?: string | null;
+  storedContentHash?: string;
+  normalizedContentHash?: string;
 }): SemanticEntryExpectation {
-  const hash = computeContentHash(input.content);
+  const normalizedHash = input.normalizedContentHash ?? computeContentHash(input.content);
+  const storedHash = input.storedContentHash ?? normalizedHash;
   input.db.query(
     `INSERT INTO state_entries (
        entry_id, type, section, title, content, content_hash,
@@ -190,7 +199,7 @@ function insertStateEntry(input: {
     input.section,
     `Title ${input.entryId}`,
     input.content,
-    hash,
+    storedHash,
     input.executorSessionId ?? null,
     input.directorSessionId ?? null,
     input.actorId ?? 'principal-partner',
@@ -209,8 +218,8 @@ function insertStateEntry(input: {
     section: input.section,
     title: `Title ${input.entryId}`,
     content: input.content,
-    content_hash: hash,
-    normalized_content_hash: hash,
+    content_hash: storedHash,
+    normalized_content_hash: normalizedHash,
     invalid_at: null,
     epistemic_status: 'verified',
     subject_type: input.subjectType === undefined ? 'agent' : input.subjectType,
@@ -228,12 +237,14 @@ function insertStateEntry(input: {
   };
 }
 
-function createProject(root: string, name: ProjectName, index: number): ProjectFixture {
+function createProject(root: string, name: ProjectName, index: number, options: FixtureOptions = {}): ProjectFixture {
   const projectRoot = join(root, 'projects', name);
   const stateDir = join(projectRoot, '.state');
   mkdirSync(stateDir, { recursive: true });
   const dbPath = join(stateDir, 'sams.db');
-  const uuid = `${String(index + 1).padStart(8, '0')}-2222-4222-8222-${String(index + 1).padStart(12, '0')}`;
+  const uuid = options.legacyStoredHash && name === 'state-model'
+    ? APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.project_uuid
+    : `${String(index + 1).padStart(8, '0')}-2222-4222-8222-${String(index + 1).padStart(12, '0')}`;
   const db = new Database(dbPath, { create: true });
   try {
     db.exec('PRAGMA foreign_keys = ON');
@@ -371,7 +382,7 @@ function semanticTemplate(input: {
   };
 }
 
-function buildSemanticPlan(projects: ProjectFixture[]): SemanticPlan {
+function buildSemanticPlan(projects: ProjectFixture[], options: FixtureOptions = {}): SemanticPlan {
   const byName = new Map(projects.map(project => [project.name, project]));
   const databases = new Map(projects.map(project => [project.name, new Database(project.dbPath, { readwrite: true })]));
   const actions: SemanticAction[] = [];
@@ -388,17 +399,32 @@ function buildSemanticPlan(projects: ProjectFixture[]): SemanticPlan {
         const entryId = `${project.uuid}:${suffix}`;
         const legacyNullSubject = projectName === APPROVED_SEMANTIC_LEGACY_NULL_SUBJECT_UPDATE.project_name &&
           suffix === APPROVED_SEMANTIC_LEGACY_NULL_SUBJECT_UPDATE.suffix;
+        const legacyStoredHash = options.legacyStoredHash &&
+          projectName === APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.project_name &&
+          suffix === APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.suffix;
         const beforeTags = legacyNullSubject
           ? [AGENT_IDENTITY_SOURCE, 'audit', 'cp-implementation']
+          : legacyStoredHash
+            ? [...APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.before_tags]
           : [AGENT_IDENTITY_SOURCE, `evidence:${ordinal}`];
         const before = insertStateEntry({
           db,
           entryId,
-          content: `Session Performance evidence ${ordinal}`,
+          content: legacyStoredHash ? LEGACY_STORED_HASH_TEST_CONTENT : `Session Performance evidence ${ordinal}`,
           section: 'Session Performance',
           subjectType: legacyNullSubject ? null : undefined,
-          subjectId: legacyNullSubject ? null : undefined,
+          subjectId: legacyNullSubject
+            ? null
+            : legacyStoredHash
+              ? APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.before_subject_id
+              : undefined,
           tags: beforeTags,
+          storedContentHash: legacyStoredHash
+            ? APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.stored_content_hash
+            : undefined,
+          normalizedContentHash: legacyStoredHash
+            ? APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.normalized_content_hash
+            : undefined,
         });
         const actionId = `session-performance-${String(ordinal).padStart(2, '0')}`;
         sessionIds.push(actionId);
@@ -420,6 +446,8 @@ function buildSemanticPlan(projects: ProjectFixture[]): SemanticPlan {
             subject_id: AGENT_IDENTITY_TARGET,
             tags: legacyNullSubject
               ? [AGENT_IDENTITY_TARGET, 'audit', 'cp-implementation']
+              : legacyStoredHash
+                ? [...APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.after_tags]
               : [AGENT_IDENTITY_TARGET, `evidence:${ordinal}`],
           },
           history_min_rows: legacyNullSubject ? 3 : 2,
@@ -625,10 +653,22 @@ function legacyNullSubjectUpdate(
   return action;
 }
 
-async function createFixture(): Promise<CliFixture> {
+function legacyStoredHashUpdate(
+  plan: SemanticPlan,
+): Extract<SemanticAction, { disposition: 'UPDATE' }> {
+  const action = plan.actions.find(candidate =>
+    candidate.disposition === 'UPDATE' &&
+    candidate.project_name === APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.project_name &&
+    candidate.candidate_key === APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.entry_id
+  );
+  if (!action || action.disposition !== 'UPDATE') throw new Error('missing legacy stored-hash UPDATE');
+  return action;
+}
+
+async function createFixture(options: FixtureOptions = {}): Promise<CliFixture> {
   const root = mkdtempSync(join(TEST_PARENT, '.agent-identity-cli-'));
   roots.push(root);
-  const projects = PROJECT_NAMES.map((name, index) => createProject(root, name, index));
+  const projects = PROJECT_NAMES.map((name, index) => createProject(root, name, index, options));
   const federationRoot = join(root, 'federation-root');
   const federation = openFederation(federationRoot);
   const federationPath = join(federationRoot, '.sams', 'federation.db');
@@ -669,19 +709,21 @@ async function createFixture(): Promise<CliFixture> {
   };
   const targetsPath = join(root, 'approved-targets.json');
   writeFileSync(targetsPath, serializeDeterministicJson(targets));
-  const semanticPlan = buildSemanticPlan(projects);
-  const semanticArtifact = finalizeSemanticPlan(semanticPlan);
+  const semanticPlan = buildSemanticPlan(projects, options);
   const semanticPlanPath = join(root, 'approved-semantic-plan.json');
-  writeFileSync(semanticPlanPath, semanticArtifact.bytes);
-  writeFileSync(join(root, 'approved-semantic-plan.md'), semanticArtifact.markdownBytes);
+  const semanticArtifact = options.legacyStoredHash ? null : finalizeSemanticPlan(semanticPlan);
+  if (semanticArtifact) {
+    writeFileSync(semanticPlanPath, semanticArtifact.bytes);
+    writeFileSync(join(root, 'approved-semantic-plan.md'), semanticArtifact.markdownBytes);
+  }
   return {
     root,
     projects,
     federationPath,
     targetsPath,
     semanticPlanPath,
-    semanticPlan: semanticArtifact.plan,
-    semanticPlanSha256: semanticArtifact.sha256,
+    semanticPlan: semanticArtifact?.plan ?? semanticPlan,
+    semanticPlanSha256: semanticArtifact?.sha256 ?? '',
     runDir: join(root, 'run'),
     deployedConfigRoot: join(root, 'deployed-opencode'),
   };
@@ -785,6 +827,27 @@ async function createCleanCommittedRuntime(
   const migration = await import(`${pathToFileURL(join(runtimeRoot, 'src', 'migration', 'agent-identity.ts')).href}?${nonce}`);
   const write = await import(`${pathToFileURL(join(runtimeRoot, 'src', 'write', 'tools.ts')).href}?${nonce}`);
   return { root: runtimeRoot, cli, migration, write };
+}
+
+function installLegacyStoredHashNormalizationProbe(runtimeRoot: string): void {
+  const path = join(runtimeRoot, 'src', 'injection', 'anti-feedback.ts');
+  const source = readFileSync(path, 'utf8');
+  const marker = 'export function computeContentHash(content: string): string {';
+  if (!source.includes(marker)) throw new Error('computeContentHash probe marker not found');
+  const probe = `${marker}\n  if (content === ${JSON.stringify(LEGACY_STORED_HASH_TEST_CONTENT)}) return ${JSON.stringify(APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.normalized_content_hash)};`;
+  writeFileSync(path, source.replace(marker, probe));
+}
+
+function finalizeLegacyStoredHashFixture(
+  fixture: CliFixture,
+  runtime: Awaited<ReturnType<typeof createCleanCommittedRuntime>>,
+): ReturnType<typeof runtime.migration.finalizeSemanticPlan> {
+  const artifact = runtime.migration.finalizeSemanticPlan(fixture.semanticPlan);
+  fixture.semanticPlan = artifact.plan;
+  fixture.semanticPlanSha256 = artifact.sha256;
+  writeFileSync(fixture.semanticPlanPath, artifact.bytes);
+  writeFileSync(join(fixture.root, 'approved-semantic-plan.md'), artifact.markdownBytes);
+  return artifact;
 }
 
 function installCp060UpdateFailureProbe(runtimeRoot: string): void {
@@ -1541,6 +1604,115 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     normalCardinalityAction.history_min_rows = 3;
     expect(() => finalizeSemanticPlan(normalWrongCardinality)).toThrow('non-approved field');
   });
+
+  test('legacy stored-hash UPDATE authority is exact, mandatory, and slot-bound', async () => {
+    const fixture = await createFixture({ legacyStoredHash: true });
+    const runtime = await createCleanCommittedRuntime(fixture, installLegacyStoredHashNormalizationProbe);
+    const artifact = finalizeLegacyStoredHashFixture(fixture, runtime);
+    expect(runtime.migration.parseSemanticPlan(artifact.bytes).sha256).toBe(artifact.sha256);
+    expect(artifact.plan.format_version).toBe(2);
+    expect(artifact.plan.actions).toHaveLength(32);
+    const updates = artifact.plan.actions.filter(
+      (action): action is Extract<SemanticAction, { disposition: 'UPDATE' }> => action.disposition === 'UPDATE',
+    );
+    expect(updates).toHaveLength(22);
+    const legacyHash = legacyStoredHashUpdate(artifact.plan);
+    expect(legacyHash.expected_before.content_hash).toBe(APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.stored_content_hash);
+    expect(legacyHash.expected_before.normalized_content_hash).toBe(APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.normalized_content_hash);
+    expect(legacyHash.expected_after.content_hash).toBe(legacyHash.expected_before.content_hash);
+    expect(legacyHash.expected_after.normalized_content_hash).toBe(legacyHash.expected_before.normalized_content_hash);
+    expect(legacyHash.expected_after.content).toBe(legacyHash.expected_before.content);
+    expect(cp060UpdateChangedFields(legacyHash)).toEqual(['tags', 'subject_id']);
+    expect(legacyHash.history_min_rows).toBe(2);
+    const legacyNull = legacyNullSubjectUpdate(artifact.plan);
+    expect(cp060UpdateChangedFields(legacyNull)).toEqual(['tags', 'subject_type', 'subject_id']);
+
+    const reject = (mutate: (plan: SemanticPlan) => void): void => {
+      const plan = structuredClone(artifact.plan);
+      mutate(plan);
+      expect(() => runtime.migration.finalizeSemanticPlan(plan)).toThrow();
+    };
+    reject(plan => {
+      const action = legacyStoredHashUpdate(plan);
+      action.expected_before.content_hash = APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.normalized_content_hash;
+      action.expected_after.content_hash = APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.normalized_content_hash;
+    });
+    reject(plan => { legacyStoredHashUpdate(plan).expected_before.content_hash = '1'.repeat(64); });
+    reject(plan => { legacyStoredHashUpdate(plan).expected_after.content_hash = '2'.repeat(64); });
+    reject(plan => { legacyStoredHashUpdate(plan).expected_before.normalized_content_hash = '3'.repeat(64); });
+    reject(plan => { legacyStoredHashUpdate(plan).expected_after.normalized_content_hash = '4'.repeat(64); });
+    reject(plan => { legacyStoredHashUpdate(plan).expected_before.content += ' before drift'; });
+    reject(plan => { legacyStoredHashUpdate(plan).expected_after.content += ' after drift'; });
+    reject(plan => { legacyStoredHashUpdate(plan).project_name = 'opencode-pr'; });
+    reject(plan => { legacyStoredHashUpdate(plan).project_uuid = plan.semantic_barriers.find(item => item.project_name === 'opencode-pr')!.project_uuid; });
+    reject(plan => {
+      const action = legacyStoredHashUpdate(plan);
+      action.candidate_key = `${action.project_uuid}:485`;
+      action.expected_before.entry_id = action.candidate_key;
+      action.expected_after.entry_id = action.candidate_key;
+    });
+    reject(plan => { legacyStoredHashUpdate(plan).candidate_class = 'active_profile'; });
+    reject(plan => {
+      const second = plan.actions.find(action =>
+        action.disposition === 'UPDATE' && action.action_id !== legacyStoredHashUpdate(plan).action_id
+      )!;
+      if (second.disposition !== 'UPDATE') throw new Error('expected second UPDATE');
+      second.expected_before.content = LEGACY_STORED_HASH_TEST_CONTENT;
+      second.expected_after.content = LEGACY_STORED_HASH_TEST_CONTENT;
+      second.expected_before.content_hash = APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.stored_content_hash;
+      second.expected_after.content_hash = APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.stored_content_hash;
+      second.expected_before.normalized_content_hash = APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.normalized_content_hash;
+      second.expected_after.normalized_content_hash = APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.normalized_content_hash;
+    });
+    reject(plan => {
+      const supersede = plan.actions.find(action => action.disposition === 'SUPERSEDE')!;
+      if (supersede.disposition !== 'SUPERSEDE') throw new Error('expected SUPERSEDE');
+      supersede.expected_before.content = LEGACY_STORED_HASH_TEST_CONTENT;
+      supersede.expected_before.content_hash = APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.stored_content_hash;
+      supersede.expected_before.normalized_content_hash = APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.normalized_content_hash;
+    });
+    reject(plan => {
+      const noAction = plan.actions.find(action =>
+        action.disposition === 'NO_ACTION' && action.expected_before !== null
+      )!;
+      if (noAction.disposition !== 'NO_ACTION' || noAction.expected_before === null) throw new Error('expected historical NO_ACTION');
+      noAction.expected_before.content = LEGACY_STORED_HASH_TEST_CONTENT;
+      noAction.expected_before.content_hash = APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.stored_content_hash;
+      noAction.expected_before.normalized_content_hash = APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.normalized_content_hash;
+    });
+    reject(plan => {
+      const current = plan.actions.find(action => action.candidate_class === 'opencode_profile')!;
+      const template = semanticTemplate({
+        content: LEGACY_STORED_HASH_TEST_CONTENT,
+        section: 'Performance Patterns',
+        version: 1,
+        supersedesEntryId: null,
+        tags: [AGENT_IDENTITY_TARGET, 'last_synthesized_at:2026-07-11T12:00:00-06:00'],
+        metadataJson: JSON.stringify({ tags_source: 'agent', compact_summary_source: 'content_passthrough' }),
+      });
+      template.content_hash = APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.stored_content_hash;
+      template.normalized_content_hash = APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.normalized_content_hash;
+      const replacement: SemanticAction = {
+        action_id: current.action_id,
+        candidate_class: 'opencode_profile',
+        project_name: current.project_name,
+        project_uuid: current.project_uuid,
+        db_path: current.db_path,
+        candidate_key: current.candidate_key,
+        reason: 'Fixture bootstrap must remain strict',
+        evidence_basis: ['fixture'],
+        disposition: 'BOOTSTRAP',
+        expected_before: null,
+        absence_guard: { type: 'agent_state', section: 'Performance Patterns', subject_type: 'agent', subject_id: AGENT_IDENTITY_TARGET, expected_before_count: 0 },
+        approved_entry: template,
+        skip_audn: true,
+        evidence_gate: { status: 'approved', basis: ['fixture'] },
+        history_min_rows: 1,
+        audit_min_rows: 1,
+      };
+      plan.actions = plan.actions.map(action => action.action_id === replacement.action_id ? replacement : action);
+    });
+  }, 30_000);
 
   test('prepare creates five snapshots and runs the manifest-only full rehearsal lifecycle', async () => {
     const fixture = await createFixture();
@@ -3476,6 +3648,176 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       restore.close();
     }
   }, 60_000);
+
+  test('legacy stored-hash authority survives execution, recovery, strict verification, and Full without repair', async () => {
+    const fixture = await createFixture({ legacyStoredHash: true });
+    writeDocumentContractFixture(fixture);
+    const runtime = await createCleanCommittedRuntime(fixture, installLegacyStoredHashNormalizationProbe);
+    finalizeLegacyStoredHashFixture(fixture, runtime);
+    const legacy = legacyStoredHashUpdate(fixture.semanticPlan);
+    const prepared = await runtime.cli.runAgentIdentityCli(prepareArgs(fixture), {
+      documentaryDeployedConfigRootForPrepare: fixture.deployedConfigRoot,
+    });
+    expect(prepared.status).toBe('PASS');
+    const planSha = String((prepared.details as { plan_sha256: string }).plan_sha256);
+    const planPath = join(fixture.runDir, 'plan.json');
+    const packet = runtime.migration.parseSemanticExecutionInput(
+      readFileSync(join(fixture.runDir, 'semantic-execution-input.json')),
+    ).value;
+    const compiled = packet.ordered_actions.find(action => action.action_id === legacy.action_id)!;
+    expect(compiled.disposition).toBe('UPDATE');
+    expect(compiled.expected_stable_effects.state_history_delta).toBe(2);
+    expect(compiled.expected_stable_effects.backup_change_counter_delta).toBe(1);
+    expect(compiled.core_calls).toHaveLength(1);
+    expect(compiled.core_calls[0]!.symbol).toBe('updateEntry');
+    expect(compiled.core_calls[0]!.input).not.toHaveProperty('content');
+    expect(compiled.core_calls[0]!.input).not.toHaveProperty('content_hash');
+    expect(compiled.core_calls[0]!.input).not.toHaveProperty('normalized_content_hash');
+    expect(compiled.core_calls[0]!.input).not.toHaveProperty('target_project');
+
+    for (const project of PROJECT_NAMES) {
+      await runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
+        'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
+        '--stage', 'structured', '--project', project, '--live',
+      ]));
+    }
+    const stateModel = fixture.projects.find(project => project.name === 'state-model')!;
+    const beforeDb = new Database(stateModel.dbPath, { readonly: true });
+    const before = beforeDb.query<{
+      content: string;
+      content_hash: string;
+      embedding_status: string;
+      modified_at: string;
+    }, [string]>(
+      'SELECT content,content_hash,embedding_status,modified_at FROM state_entries WHERE entry_id=?',
+    ).get(legacy.expected_before.entry_id)!;
+    const beforeVecObjects = Number(beforeDb.query<{ cnt: number }, []>(
+      "SELECT COUNT(*) AS cnt FROM sqlite_schema WHERE name='vec_state_entries'",
+    ).get()!.cnt);
+    beforeDb.close();
+
+    const applied = await runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
+      'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
+      '--stage', 'semantic', '--semantic-plan', fixture.semanticPlanPath,
+      '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live',
+    ]));
+    const semantic = applied.details as SemanticResults;
+    const result = semantic.results.find(item => item.action_id === legacy.action_id)!;
+    expect(result.terminal_outcome).toBe('COMPLETED');
+    expect(result.history_ids).toHaveLength(2);
+    expect(result.audit_ids).toHaveLength(1);
+    expect(result.core_calls).toHaveLength(1);
+    expect(result.core_calls[0]!.output.fields_changed).toEqual(['tags', 'subject_id']);
+
+    const checkDb = new Database(stateModel.dbPath, { readonly: true });
+    const live = runtime.migration.readCp060SemanticEntry(checkDb, legacy.expected_before.entry_id)!;
+    expect(live.content).toBe(before.content);
+    expect(live.content_hash).toBe(APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.stored_content_hash);
+    expect(live.normalized_content_hash).toBe(APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.normalized_content_hash);
+    const physical = checkDb.query<{ embedding_status: string }, [string]>(
+      'SELECT embedding_status FROM state_entries WHERE entry_id=?',
+    ).get(legacy.expected_before.entry_id)!;
+    expect(physical.embedding_status).toBe(before.embedding_status);
+    expect(Number(checkDb.query<{ cnt: number }, []>(
+      "SELECT COUNT(*) AS cnt FROM sqlite_schema WHERE name='vec_state_entries'",
+    ).get()!.cnt)).toBe(beforeVecObjects);
+    const history = checkDb.query<{ field_changed: string }, number[]>(
+      `SELECT field_changed FROM state_history WHERE id IN (${result.history_ids.map(() => '?').join(',')}) ORDER BY id`,
+    ).all(...result.history_ids).map(row => row.field_changed);
+    expect(history).toEqual(['tags', 'subject_id']);
+    expect(history).not.toContain('content');
+    expect(history).not.toContain('content_hash');
+    expect(checkDb.query<{ decision_reason: string }, [number]>(
+      'SELECT decision_reason FROM write_audit_log WHERE id=?',
+    ).get(result.audit_ids[0]!)!.decision_reason).toBe('Updated fields: tags, subject_id');
+    checkDb.close();
+
+    const verifyAuthority = {
+      structuredPlanBytes: readFileSync(planPath),
+      semanticPlanBytes: readFileSync(join(fixture.runDir, 'semantic-plan.json')),
+      approvedSemanticPlanSha256: fixture.semanticPlanSha256,
+      semanticResultsBytes: readFileSync(join(fixture.runDir, 'semantic-results.json')),
+      targetsBytes: readFileSync(join(fixture.runDir, 'targets.json')),
+      snapshotsBytes: readFileSync(join(fixture.runDir, 'snapshots.json')),
+      semanticExecutionInputBytes: readFileSync(join(fixture.runDir, 'semantic-execution-input.json')),
+      runnerSourceBytes: readFileSync(join(fixture.runDir, 'runner-source.json')),
+      documentaryContractBytes: readFileSync(join(fixture.runDir, 'documentary-contract.json')),
+      frozenMarkdownBaselineBytes: readFileSync(join(fixture.runDir, 'frozen-markdown-baseline.json')),
+      attemptDirectory: join(fixture.runDir, 'results', 'semantic'),
+    };
+    expect(runtime.migration.verifySemanticDatabase(verifyAuthority).passed).toBe(true);
+
+    rmSync(join(fixture.runDir, 'semantic-results.json'));
+    const recovered = await runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
+      'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
+      '--stage', 'semantic', '--semantic-plan', fixture.semanticPlanPath,
+      '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live',
+    ]));
+    const recoveredSemantic = recovered.details as SemanticResults;
+    const recoveredResult = recoveredSemantic.results.find(item => item.action_id === legacy.action_id)!;
+    expect(recoveredResult.terminal_outcome).toBe('RECOVERED_COMMIT');
+    expect(recoveredResult.core_calls).toHaveLength(0);
+    expect(recoveredResult.history_ids).toEqual(result.history_ids);
+    expect(recoveredResult.audit_ids).toEqual(result.audit_ids);
+    expect(runtime.migration.verifySemanticDatabase({
+      ...verifyAuthority,
+      semanticResultsBytes: readFileSync(join(fixture.runDir, 'semantic-results.json')),
+    }).passed).toBe(true);
+
+    const full = await runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
+      'verify', '--plan', planPath, '--approve-plan-sha256', planSha,
+      '--stage', 'full', '--semantic-plan', fixture.semanticPlanPath,
+      '--approve-semantic-plan-sha256', fixture.semanticPlanSha256,
+    ]));
+    expect(full.status).toBe('PASS');
+
+    const fullInput = {
+      planBytes: readFileSync(planPath),
+      approvedPlanSha256: planSha,
+      targetsBytes: readFileSync(join(fixture.runDir, 'targets.json')),
+      snapshotsBytes: readFileSync(join(fixture.runDir, 'snapshots.json')),
+      semanticPlanBytes: readFileSync(join(fixture.runDir, 'semantic-plan.json')),
+      approvedSemanticPlanSha256: fixture.semanticPlanSha256,
+      semanticExecutionInputBytes: readFileSync(join(fixture.runDir, 'semantic-execution-input.json')),
+      runnerSourceBytes: readFileSync(join(fixture.runDir, 'runner-source.json')),
+      documentaryContractBytes: readFileSync(join(fixture.runDir, 'documentary-contract.json')),
+      semanticResultsBytes: readFileSync(join(fixture.runDir, 'semantic-results.json')),
+      frozenMarkdownBaselineBytes: readFileSync(join(fixture.runDir, 'frozen-markdown-baseline.json')),
+      resultDirectory: join(fixture.runDir, 'results', 'structured'),
+      rollbackResultDirectory: join(fixture.runDir, 'rollback-results'),
+      stateModelRoot: stateModel.root,
+      attemptDirectory: join(fixture.runDir, 'results', 'semantic'),
+    };
+    const expectStrictAndFullFailure = async (): Promise<void> => {
+      expect(runtime.migration.verifySemanticDatabase({
+        ...verifyAuthority,
+        semanticResultsBytes: readFileSync(join(fixture.runDir, 'semantic-results.json')),
+      }).passed).toBe(false);
+      await expect(runtime.migration.verifyCp060Full(fullInput)).rejects.toThrow();
+    };
+    {
+      const db = new Database(stateModel.dbPath, { readwrite: true });
+      db.query('UPDATE state_entries SET content_hash=? WHERE entry_id=?')
+        .run(APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.normalized_content_hash, legacy.expected_before.entry_id);
+      db.close();
+      await expectStrictAndFullFailure();
+      const restore = new Database(stateModel.dbPath, { readwrite: true });
+      restore.query('UPDATE state_entries SET content_hash=?,modified_at=? WHERE entry_id=?')
+        .run(before.content_hash, before.modified_at, legacy.expected_before.entry_id);
+      restore.close();
+    }
+    {
+      const db = new Database(stateModel.dbPath, { readwrite: true });
+      db.query('UPDATE state_entries SET content=? WHERE entry_id=?')
+        .run(`${before.content} drift`, legacy.expected_before.entry_id);
+      db.close();
+      await expectStrictAndFullFailure();
+      const restore = new Database(stateModel.dbPath, { readwrite: true });
+      restore.query('UPDATE state_entries SET content=?,modified_at=? WHERE entry_id=?')
+        .run(before.content, before.modified_at, legacy.expected_before.entry_id);
+      restore.close();
+    }
+  }, 120_000);
 
   test('production executor recovers exact UPDATE prefix and narrow SUPERSEDE follow-up without duplicate calls', async () => {
     const fixture = await createFixture();

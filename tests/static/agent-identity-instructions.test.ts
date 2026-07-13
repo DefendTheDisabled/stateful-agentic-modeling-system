@@ -105,7 +105,7 @@ describe('CP-060 documentary instruction authority', () => {
       expect(() => verifyCp060SkillForDocumentaryContract(`${frontmatter}${headings}\n`, path, contract))
         .toThrow('heading-only or clause-padded');
       const clauses = file.required_clauses.map(clause => clause.exact_text);
-      const padded = `${frontmatter}${headings}\n\n${Array.from({ length: 20 }, (_, index) => clauses[index % clauses.length]).join('\n\n')}`;
+      const padded = `${frontmatter}${headings}\n\n${Array.from({ length: 20 }, () => clauses[0]).join('\n\n')}`;
       expect(() => verifyCp060SkillForDocumentaryContract(padded, path, contract))
         .toThrow('heading-only or clause-padded');
     } finally {
@@ -149,6 +149,15 @@ describe('CP-060 documentary instruction authority', () => {
 
   test('all identity and state-migration skill copies bind the sole legacy null-subject preimage', () => {
     const clause = "The sole bounded legacy-tag-only semantic preimage is `state-model:374`: both subject fields are NULL and its exact ordered tags contain one `principal-partner`; CP-060 replaces that tag in place, sets `subject_type='agent'` and `subject_id='partner-opus'`, and requires the exact governed UPDATE field order `tags, subject_type, subject_id`.";
+    const files = authority().value.files.filter(file =>
+      file.surface_key === 'identity_migration_skill' || file.surface_key === 'state_migration_skill'
+    );
+    expect(files).toHaveLength(6);
+    for (const file of files) expect(readFileSync(file.path, 'utf8')).toContain(clause);
+  });
+
+  test('all identity and state-migration skill copies bind the sole legacy stored-hash preimage', () => {
+    const clause = 'The sole bounded legacy stored-hash semantic preimage is `state-model:486`: CP-060 requires stored `content_hash=7d8336a19d548dec8d32ab86194dbc3a0472fe3b284628eb14cf9e7dd7a0f05d` and recomputed `normalized_content_hash=790968a6857156f85246af7cc55b5ba54cbe55b1c707629223d9e65b3d72047a` only for that exact UPDATE before/after authority, preserves raw content and both hash strings unchanged, and grants no content-hash repair or general mismatch authority.';
     const files = authority().value.files.filter(file =>
       file.surface_key === 'identity_migration_skill' || file.surface_key === 'state_migration_skill'
     );

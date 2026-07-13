@@ -38,15 +38,15 @@ describe('CP-060 documentary and SPEC acceptance', () => {
     ]);
   });
 
-  test('canonical SPEC and changelog are exactly advanced to v0.21.58', () => {
+  test('canonical SPEC and changelog are exactly advanced to v0.21.59', () => {
     verifiedManifest();
     const spec = readFileSync(join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS.md'), 'utf8');
     const changelog = readFileSync(join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS-changelog.md'), 'utf8');
-    expect(spec.startsWith('# SPEC-SAMS v0.21.58 — Stateful Agentic Modeling System')).toBe(true);
-    expect(spec).toContain('**Version**: 0.21.58');
+    expect(spec.startsWith('# SPEC-SAMS v0.21.59 — Stateful Agentic Modeling System')).toBe(true);
+    expect(spec).toContain('**Version**: 0.21.59');
     expect(spec).toContain('cp060-deterministic-migration-runner');
     expect(spec).toContain('no general direct-write authority');
-    expect(changelog).toContain('## v0.21.58');
+    expect(changelog).toContain('## v0.21.59');
     expect(changelog).toContain('No schema change');
     expect(changelog).toContain('CP-061 Gate A documentary reconciliation');
     expect(changelog).toContain('no CP-061 implementation dependency');
@@ -55,6 +55,7 @@ describe('CP-060 documentary and SPEC acceptance', () => {
       expect(text).toContain('The protected structured baseline includes every pre-existing exact `partner-opus` and exact `partner-gpt` `session_agents` row, each bound by all nine stored fields.');
       expect(text).toContain('Partner-GPT fresh means no inherited Principal-Partner or Partner-Opus profile/history and no CP-060 action; legitimate later Partner-GPT `session_agents` assessments remain protected evidence.');
       expect(text).toContain("The sole bounded legacy-tag-only semantic preimage is `state-model:374`: both subject fields are NULL and its exact ordered tags contain one `principal-partner`; CP-060 replaces that tag in place, sets `subject_type='agent'` and `subject_id='partner-opus'`, and requires the exact governed UPDATE field order `tags, subject_type, subject_id`.");
+      expect(text).toContain('The sole bounded legacy stored-hash semantic preimage is `state-model:486`: CP-060 requires stored `content_hash=7d8336a19d548dec8d32ab86194dbc3a0472fe3b284628eb14cf9e7dd7a0f05d` and recomputed `normalized_content_hash=790968a6857156f85246af7cc55b5ba54cbe55b1c707629223d9e65b3d72047a` only for that exact UPDATE before/after authority, preserves raw content and both hash strings unchanged, and grants no content-hash repair or general mismatch authority.');
     }
   });
 
@@ -116,27 +117,34 @@ describe('CP-060 documentary and SPEC acceptance', () => {
       join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'proposal', 'pending', 'CP-060-agent-identity-migration.md'),
       'utf8',
     );
-    expect(proposal).toContain('**Status**: Rev 7');
+    expect(proposal).toContain('**Status**: Rev 8');
     expect(proposal).toContain('nested SAMS `ad5ffeb`');
     expect(proposal).toContain('nested SAMS `597c644`');
     expect(proposal).toContain('Rev6 protected baselines');
     expect(proposal).toContain('Gate-A CP-061 Rev8 documentary reconciliation committed separately at `ee87ba8`');
     expect(proposal).toContain('semantic format 2, 32 dispositions');
     expect(proposal).toContain('4892ae72e4cee14f27a75dbe9676cc546460dfed39f579fd96bd383dd81ffa9d');
-    expect(proposal).toContain('No structured/semantic production plan, prepare, snapshot/run directory, production rehearsal, production DB access, or production execution occurred.');
+    expect(proposal).toContain('8813856c28a40faa5f3299271ae4c136fb3aee6e0732b8614ab4cb09141cec4d');
+    expect(proposal).toContain('cda4655a930e77c6f0ac15ea56cb3c2d79b7007ab1d7cddef59bae694453b9c3');
+    expect(proposal).toContain('No structured/semantic production plan, prepare, snapshot/run directory, production rehearsal, write-capable production DB/state access, hash repair, or execution occurred; all production DB access was the documented read-only census/no-write verification path.');
   });
 
-  test('the read-only census failure report remains byte-identical evidence', () => {
-    const bytes = readFileSync(join(
-      STATE_MODEL_ROOT,
-      'Artifacts_Agents',
-      'migration',
-      'cp-060',
-      'semantic-plan-proposed',
-      'semantic-census-failure.md',
-    ));
-    expect(bytes.byteLength).toBe(5_764);
-    expect(createHash('sha256').update(bytes).digest('hex'))
-      .toBe('4892ae72e4cee14f27a75dbe9676cc546460dfed39f579fd96bd383dd81ffa9d');
+  test('all three read-only census reports remain byte-identical evidence', () => {
+    for (const [name, expectedBytes, expectedHash] of [
+      ['semantic-census-failure.md', 5_764, '4892ae72e4cee14f27a75dbe9676cc546460dfed39f579fd96bd383dd81ffa9d'],
+      ['semantic-census-failure-rev7.md', 10_769, '8813856c28a40faa5f3299271ae4c136fb3aee6e0732b8614ab4cb09141cec4d'],
+      ['semantic-hash-census.md', 15_546, 'cda4655a930e77c6f0ac15ea56cb3c2d79b7007ab1d7cddef59bae694453b9c3'],
+    ] as const) {
+      const bytes = readFileSync(join(
+        STATE_MODEL_ROOT,
+        'Artifacts_Agents',
+        'migration',
+        'cp-060',
+        'semantic-plan-proposed',
+        name,
+      ));
+      expect(bytes.byteLength).toBe(expectedBytes);
+      expect(createHash('sha256').update(bytes).digest('hex')).toBe(expectedHash);
+    }
   });
 });

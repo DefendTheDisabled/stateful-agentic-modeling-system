@@ -85,6 +85,36 @@ export const APPROVED_SEMANTIC_LEGACY_NULL_SUBJECT_UPDATE = {
   source_tag: AGENT_IDENTITY_SOURCE,
 } as const;
 
+/** The sole approved identity-only UPDATE whose stored hash predates current normalization. */
+export const APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE = {
+  project_name: 'state-model',
+  project_uuid: 'ce0182a2-5f0f-46a0-b1e6-f595542ca501',
+  suffix: 486,
+  entry_id: 'ce0182a2-5f0f-46a0-b1e6-f595542ca501:486',
+  stored_content_hash: '7d8336a19d548dec8d32ab86194dbc3a0472fe3b284628eb14cf9e7dd7a0f05d',
+  normalized_content_hash: '790968a6857156f85246af7cc55b5ba54cbe55b1c707629223d9e65b3d72047a',
+  before_subject_type: 'agent',
+  before_subject_id: 'Principal-Partner',
+  before_tags: [
+    'agent-performance',
+    'session-performance',
+    AGENT_IDENTITY_SOURCE,
+    'associate-chatgpt',
+    'cp-052',
+    'cp-053',
+    'verification-discipline',
+  ],
+  after_tags: [
+    'agent-performance',
+    'session-performance',
+    AGENT_IDENTITY_TARGET,
+    'associate-chatgpt',
+    'cp-052',
+    'cp-053',
+    'verification-discipline',
+  ],
+} as const;
+
 export type ApprovedAgentIdentityProject = typeof APPROVED_AGENT_IDENTITY_PROJECTS[number];
 
 export const SESSION_AGENTS_PREIMAGE_FIELDS = [
@@ -2544,8 +2574,81 @@ export interface SemanticVerificationResult {
   recoveryRequiredActionIds: string[];
 }
 
-function validateEntryHash(entry: { content: string; content_hash: string; normalized_content_hash: string }, label: string): void {
+type SemanticEntryHashContext =
+  | { action: Extract<SemanticAction, { disposition: 'UPDATE' }>; slot: 'expected_before' | 'expected_after' }
+  | { action: Extract<SemanticAction, { disposition: 'SUPERSEDE' }>; slot: 'expected_before' | 'approved_successor' }
+  | { action: Extract<SemanticAction, { disposition: 'BOOTSTRAP' }>; slot: 'approved_entry' }
+  | { action: Extract<SemanticAction, { disposition: 'NO_ACTION' }>; slot: 'expected_before' };
+
+function entryForHashContext(context: SemanticEntryHashContext): {
+  content: string;
+  content_hash: string;
+  normalized_content_hash: string;
+} {
+  const { action, slot } = context;
+  if (action.disposition === 'UPDATE') {
+    return slot === 'expected_before' ? action.expected_before : action.expected_after;
+  }
+  if (action.disposition === 'SUPERSEDE') {
+    return slot === 'expected_before' ? action.expected_before : action.approved_successor;
+  }
+  if (action.disposition === 'BOOTSTRAP') return action.approved_entry;
+  if (action.expected_before === null) {
+    throw new AgentIdentityValidationError(`${action.action_id}.expected_before is absent`);
+  }
+  return action.expected_before;
+}
+
+function isApprovedLegacyStoredHashUpdateContext(
+  context: SemanticEntryHashContext,
+): context is { action: Extract<SemanticAction, { disposition: 'UPDATE' }>; slot: 'expected_before' | 'expected_after' } {
+  if (context.action.disposition !== 'UPDATE') return false;
+  const { action } = context;
+  return action.candidate_class === 'session_performance' &&
+    action.project_name === APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.project_name &&
+    action.project_uuid === APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.project_uuid &&
+    action.candidate_key === APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.entry_id &&
+    action.expected_before.entry_id === APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.entry_id &&
+    action.expected_after.entry_id === APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.entry_id;
+}
+
+function validateEntryHash(context: SemanticEntryHashContext): void {
+  const entry = entryForHashContext(context);
+  const label = `${context.action.action_id}.${context.slot}`;
   const computed = computeContentHash(entry.content);
+  if (isApprovedLegacyStoredHashUpdateContext(context)) {
+    const { action } = context;
+    const before = action.expected_before;
+    const after = action.expected_after;
+    const exactAuthority =
+      before.version === 1 &&
+      after.version === 2 &&
+      before.type === 'agent_state' &&
+      after.type === 'agent_state' &&
+      before.section === 'Session Performance' &&
+      after.section === 'Session Performance' &&
+      before.invalid_at === null &&
+      after.invalid_at === null &&
+      before.subject_type === APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.before_subject_type &&
+      before.subject_id === APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.before_subject_id &&
+      after.subject_type === 'agent' &&
+      after.subject_id === AGENT_IDENTITY_TARGET &&
+      JSON.stringify(before.tags) === JSON.stringify(APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.before_tags) &&
+      JSON.stringify(after.tags) === JSON.stringify(APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.after_tags) &&
+      before.content === after.content &&
+      before.title === after.title &&
+      before.content_hash === APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.stored_content_hash &&
+      after.content_hash === APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.stored_content_hash &&
+      before.normalized_content_hash === APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.normalized_content_hash &&
+      after.normalized_content_hash === APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.normalized_content_hash &&
+      computed === APPROVED_SEMANTIC_LEGACY_STORED_HASH_UPDATE.normalized_content_hash &&
+      JSON.stringify(cp060UpdateChangedFields(action)) === JSON.stringify(['tags', 'subject_id']) &&
+      action.history_min_rows === 2;
+    if (!exactAuthority) {
+      throw new AgentIdentityValidationError(`${label} does not match the exact state-model:486 legacy stored-hash authority`);
+    }
+    return;
+  }
   if (entry.content_hash !== computed || entry.normalized_content_hash !== computed) {
     throw new AgentIdentityValidationError(`${label} content hashes do not match SAMS normalization`);
   }
@@ -2852,8 +2955,8 @@ function validateSemanticPlanSemantics(plan: SemanticPlan): void {
 
   for (const action of plan.actions) {
     if (action.disposition === 'UPDATE') {
-      validateEntryHash(action.expected_before, `${action.action_id}.expected_before`);
-      validateEntryHash(action.expected_after, `${action.action_id}.expected_after`);
+      validateEntryHash({ action, slot: 'expected_before' });
+      validateEntryHash({ action, slot: 'expected_after' });
       const legacyNullSubject = isApprovedLegacyNullSubjectUpdate(action);
       const expectedTags = legacyNullSubject
         ? expectedLegacyNullSubjectTags(action.expected_before.tags)
@@ -2873,6 +2976,7 @@ function validateSemanticPlanSemantics(plan: SemanticPlan): void {
         action.expected_after.type !== action.expected_before.type ||
         action.expected_after.content !== action.expected_before.content ||
         action.expected_after.content_hash !== action.expected_before.content_hash ||
+        action.expected_after.normalized_content_hash !== action.expected_before.normalized_content_hash ||
         action.expected_after.title !== action.expected_before.title ||
         action.expected_after.section !== action.expected_before.section ||
         action.expected_after.invalid_at !== action.expected_before.invalid_at ||
@@ -2899,8 +3003,8 @@ function validateSemanticPlanSemantics(plan: SemanticPlan): void {
         throw new AgentIdentityValidationError(`${action.action_id} UPDATE changes a non-approved field`);
       }
     } else if (action.disposition === 'SUPERSEDE') {
-      validateEntryHash(action.expected_before, `${action.action_id}.expected_before`);
-      validateEntryHash(action.approved_successor, `${action.action_id}.approved_successor`);
+      validateEntryHash({ action, slot: 'expected_before' });
+      validateEntryHash({ action, slot: 'approved_successor' });
       if (
         action.candidate_class !== 'active_profile' ||
         action.expected_before.type !== 'agent_state' ||
@@ -2943,7 +3047,7 @@ function validateSemanticPlanSemantics(plan: SemanticPlan): void {
         throw new AgentIdentityValidationError(`${action.action_id} SUPERSEDE lacks its exact synthesis watermark tag`);
       }
     } else if (action.disposition === 'BOOTSTRAP') {
-      validateEntryHash(action.approved_entry, `${action.action_id}.approved_entry`);
+      validateEntryHash({ action, slot: 'approved_entry' });
       if (
         action.candidate_class !== 'opencode_profile' ||
         action.project_name !== 'opencode-pr' ||
@@ -2974,7 +3078,7 @@ function validateSemanticPlanSemantics(plan: SemanticPlan): void {
       }
     } else {
       if (action.expected_before !== null) {
-        validateEntryHash(action.expected_before, `${action.action_id}.expected_before`);
+        validateEntryHash({ action, slot: 'expected_before' });
       }
       if (action.candidate_class === 'invalidated_opencode') {
         if (
@@ -5686,6 +5790,10 @@ const LEGACY_NULL_SUBJECT_CLAUSES = [
   ['legacy-null-subject-update', "The sole bounded legacy-tag-only semantic preimage is `state-model:374`: both subject fields are NULL and its exact ordered tags contain one `principal-partner`; CP-060 replaces that tag in place, sets `subject_type='agent'` and `subject_id='partner-opus'`, and requires the exact governed UPDATE field order `tags, subject_type, subject_id`."],
 ] as const;
 
+const LEGACY_STORED_HASH_CLAUSES = [
+  ['legacy-stored-hash-update', 'The sole bounded legacy stored-hash semantic preimage is `state-model:486`: CP-060 requires stored `content_hash=7d8336a19d548dec8d32ab86194dbc3a0472fe3b284628eb14cf9e7dd7a0f05d` and recomputed `normalized_content_hash=790968a6857156f85246af7cc55b5ba54cbe55b1c707629223d9e65b3d72047a` only for that exact UPDATE before/after authority, preserves raw content and both hash strings unchanged, and grants no content-hash repair or general mismatch authority.'],
+] as const;
+
 const STALE_MIGRATION_COMPLETION_CLAUSES = [
   ['stale-six-check', 'Six-check procedure'],
   ['stale-six-checks', 'Six checks'],
@@ -5746,10 +5854,10 @@ export function compileCp060DocumentaryContractManifest(input: {
   };
 
   const skillSpecs = [
-    ['identity_migration_skill', 'sams-agent-identity-migration', 'identity-skill', [...common, ...clauses(PROTECTED_STRUCTURED_BASELINE_CLAUSES), ...clauses(LEGACY_NULL_SUBJECT_CLAUSES)],
+    ['identity_migration_skill', 'sams-agent-identity-migration', 'identity-skill', [...common, ...clauses(PROTECTED_STRUCTURED_BASELINE_CLAUSES), ...clauses(LEGACY_NULL_SUBJECT_CLAUSES), ...clauses(LEGACY_STORED_HASH_CLAUSES)],
       ['CP-060', 'migration', 'private deterministic executor'],
       ['SAMS Agent Identity Migration', 'Authority Boundary', 'Two Digest Approvals', 'Deterministic Workflow', 'Stop and Reapproval Rules', 'Provenance', 'Prohibitions', 'Completion']],
-    ['state_migration_skill', 'state-migration', 'state-migration-skill', [...annex, ...clauses(CP060_RUNTIME_FENCE_CLAUSES), ...clauses(PROTECTED_STRUCTURED_BASELINE_CLAUSES), ...clauses(LEGACY_NULL_SUBJECT_CLAUSES)],
+    ['state_migration_skill', 'state-migration', 'state-migration-skill', [...annex, ...clauses(CP060_RUNTIME_FENCE_CLAUSES), ...clauses(PROTECTED_STRUCTURED_BASELINE_CLAUSES), ...clauses(LEGACY_NULL_SUBJECT_CLAUSES), ...clauses(LEGACY_STORED_HASH_CLAUSES)],
       ['migration', 'SAMS', 'Load when'],
       ['SAMS State Migration — Operational Protocol', 'Purpose', 'Migration Principles', 'Preflight', 'Verification Gate', 'Safety Constraints', 'First-Time Legacy-Markdown Agent-State Annex (CP-060)', 'CP-060 runtime fence']],
     ['schema_skill', 'sams-schema', 'schema-skill', common.slice(1),
@@ -5804,18 +5912,20 @@ export function compileCp060DocumentaryContractManifest(input: {
     ['install-full', 'verify --stage full'],
     ...PROTECTED_STRUCTURED_BASELINE_CLAUSES,
     ...LEGACY_NULL_SUBJECT_CLAUSES,
+    ...LEGACY_STORED_HASH_CLAUSES,
   ]));
   add('initial_migration_documentation', 'documentation', staging('initial-migration.md'), null, 'line_endings_only', 300, [
     ...annex,
     ...clauses(PROTECTED_STRUCTURED_BASELINE_CLAUSES),
     ...clauses(LEGACY_NULL_SUBJECT_CLAUSES),
+    ...clauses(LEGACY_STORED_HASH_CLAUSES),
     { id: 'initial-ordinary-manager', exact_text: 'State-manager ordinarily performs the interpretive migration.' },
     { id: 'initial-complete-transfer', exact_text: 'COMPLETE transfer' },
     { id: 'initial-ten-checks', exact_text: 'All ten checks' },
     { id: 'initial-adopted-status', exact_text: "`migration_status='adopted'`" },
   ], { forbidden_clauses: clauses(STALE_MIGRATION_COMPLETION_CLAUSES) });
   add('canonical_specification', 'specification', resolve(root, 'Artifacts_Agents', 'SPEC-SAMS.md'), null, 'line_endings_only', 500, clauses([
-    ['spec-version', 'v0.21.58'],
+    ['spec-version', 'v0.21.59'],
     ['spec-private-runner', 'cp060-deterministic-migration-runner'],
     ['spec-2.6', '§2.6'], ['spec-3.15', '§3.15'], ['spec-3.17', '§3.17'],
     ['spec-7.6.3', '§7.6.3'], ['spec-9.4.6', '§9.4.6'], ['spec-9.8', '§9.8'], ['spec-9.9', '§9.9'],
@@ -5826,9 +5936,10 @@ export function compileCp060DocumentaryContractManifest(input: {
     ['spec-adopted-status', "`migration_status='adopted'`"],
     ...PROTECTED_STRUCTURED_BASELINE_CLAUSES,
     ...LEGACY_NULL_SUBJECT_CLAUSES,
+    ...LEGACY_STORED_HASH_CLAUSES,
   ]), { forbidden_clauses: clauses(STALE_MIGRATION_COMPLETION_CLAUSES) });
   add('specification_changelog', 'changelog', resolve(root, 'Artifacts_Agents', 'SPEC-SAMS-changelog.md'), null, 'line_endings_only', 300, clauses([
-    ['changelog-entry', '## v0.21.58'],
+    ['changelog-entry', '## v0.21.59'],
     ['changelog-cp060', 'CP-060'],
     ['changelog-no-schema', 'No schema change'],
     ['changelog-surfaces', 'identity migration skill, private deterministic executor, recovery, and Full verifier'],
@@ -5837,6 +5948,7 @@ export function compileCp060DocumentaryContractManifest(input: {
     ['changelog-adoption-correction', "Corrects migration invariants and adoption verification to COMPLETE transfer, all ten checks, and `migration_status='adopted'`."],
     ...PROTECTED_STRUCTURED_BASELINE_CLAUSES,
     ...LEGACY_NULL_SUBJECT_CLAUSES,
+    ...LEGACY_STORED_HASH_CLAUSES,
   ]));
 
   const equalityGroups = [...new Set(files.map(file => file.equality_group).filter((value): value is string => value !== null))]
