@@ -155,7 +155,7 @@ const TEST_EXTERNAL_ARTIFACT = finalizeCp060CanonicalArtifact(Cp060ExternalAutho
   nested_source_root: String.raw`C:\ai-work\DTD\state-model\sams`,
   nested_source_commit: 'c'.repeat(40),
   deployed_config_root: String.raw`C:\ai-work\DTD\test-home\config\opencode`,
-  deployed_config_commit: 'f87856fc1f57aaf198c3df80b095349293c62991',
+  deployed_config_commit: 'c7f128804e81e85eb45af2f0992300b83bee52de',
   runtime_manifest_path: String.raw`C:\ai-work\DTD\state-model\Artifacts_Agents\migration\cp-060\prepare-package\runtime-manifest.json`,
   runtime_manifest_sha256: 'd'.repeat(64),
   bun_executable_path: TEST_APPROVED_BUN_EXECUTABLE_PATH,
