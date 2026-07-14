@@ -69,6 +69,8 @@ import {
   CP060_PRODUCTION_ARTIFACT_PATHS,
   CP060_PRODUCTION_CONTRACT_FORMAT_VERSION,
   CP060_PRODUCTION_RESPONSE_PREFIX,
+  CP060_EXPECTED_BUN_EXECUTABLE_PATH,
+  CP060_EXPECTED_GIT_EXECUTABLE_PATH,
   CP060_TRUSTED_LOCAL_OPERATOR_LIMIT,
   Cp060PackageAuthoritySchema,
   Cp060ExternalAuthorityArtifactSchema,
@@ -438,6 +440,120 @@ export function parseAgentIdentityCliArgs(argv: readonly string[]): AgentIdentit
   };
 }
 
+function requiredCanonicalSourceArgument(value: string | undefined, flag: string): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new AgentIdentityValidationError(`parsed source-authority command lacks canonical ${flag}`);
+  }
+  return value;
+}
+
+function requiredExactCanonicalSourceArgument(
+  value: string | undefined,
+  flag: string,
+  expected: string,
+): string {
+  const parsed = requiredCanonicalSourceArgument(value, flag);
+  if (parsed !== expected) {
+    throw new AgentIdentityValidationError(
+      `parsed ${flag} must equal the exact source-owned executable path: ${expected}`,
+    );
+  }
+  return expected;
+}
+
+/**
+ * Reconstructs the one accepted script-argument vector for each source-owned
+ * external-authority stage. The public parser may accept flags in another
+ * order for disposable fixtures, but a real prepare/production invocation is
+ * accepted only when its post-entrypoint argv equals this canonical vector.
+ */
+export function canonicalAgentIdentitySourceAuthorityArgs(
+  command: AgentIdentityCliCommand,
+): string[] {
+  if (command.command === 'prepare') {
+    return [
+      'prepare',
+      '--targets', command.targets,
+      '--semantic-plan', command.semanticPlan,
+      '--approve-semantic-plan-sha256', command.approvedSemanticPlanSha256,
+      '--run-dir', command.runDir,
+      '--package-manifest', command.packageManifest,
+      '--approve-package-manifest-sha256', command.approvedPackageManifestSha256,
+      '--approved-package-commit', command.approvedPackageCommit,
+      '--package-trust-tag', command.packageTrustTag,
+      '--runtime-manifest', command.runtimeManifest,
+      '--approve-runtime-manifest-sha256', command.approvedRuntimeManifestSha256,
+      '--bun-executable', requiredExactCanonicalSourceArgument(
+        command.bunExecutable,
+        '--bun-executable',
+        CP060_EXPECTED_BUN_EXECUTABLE_PATH,
+      ),
+      '--approve-bun-executable-sha256', command.approvedBunExecutableSha256,
+      '--git-executable', requiredExactCanonicalSourceArgument(
+        command.gitExecutable,
+        '--git-executable',
+        CP060_EXPECTED_GIT_EXECUTABLE_PATH,
+      ),
+      '--approve-git-executable-sha256', command.approvedGitExecutableSha256,
+    ];
+  }
+  if (command.command !== 'apply' || command.stage !== 'production' || command.fixtureTestOnly) {
+    throw new AgentIdentityValidationError(
+      'canonical source-authority argv exists only for real prepare or non-fixture production apply',
+    );
+  }
+  return [
+    'apply',
+    '--plan', command.plan,
+    '--approve-plan-sha256', command.approvedPlanSha256,
+    '--stage', 'production',
+    '--semantic-plan', requiredCanonicalSourceArgument(command.semanticPlan, '--semantic-plan'),
+    '--approve-semantic-plan-sha256', requiredCanonicalSourceArgument(
+      command.approvedSemanticPlanSha256,
+      '--approve-semantic-plan-sha256',
+    ),
+    '--prepared-review', requiredCanonicalSourceArgument(command.preparedReview, '--prepared-review'),
+    '--approve-prepared-review-sha256', requiredCanonicalSourceArgument(
+      command.approvedPreparedReviewSha256,
+      '--approve-prepared-review-sha256',
+    ),
+    '--approved-package-commit', requiredCanonicalSourceArgument(
+      command.approvedPackageCommit,
+      '--approved-package-commit',
+    ),
+    '--approved-package-manifest-sha256', requiredCanonicalSourceArgument(
+      command.approvedPackageManifestSha256,
+      '--approved-package-manifest-sha256',
+    ),
+    '--package-trust-tag', requiredCanonicalSourceArgument(command.packageTrustTag, '--package-trust-tag'),
+    '--package-manifest', requiredCanonicalSourceArgument(command.packageManifest, '--package-manifest'),
+    '--runtime-manifest', requiredCanonicalSourceArgument(command.runtimeManifest, '--runtime-manifest'),
+    '--approve-runtime-manifest-sha256', requiredCanonicalSourceArgument(
+      command.approvedRuntimeManifestSha256,
+      '--approve-runtime-manifest-sha256',
+    ),
+    '--bun-executable', requiredExactCanonicalSourceArgument(
+      command.bunExecutable,
+      '--bun-executable',
+      CP060_EXPECTED_BUN_EXECUTABLE_PATH,
+    ),
+    '--approve-bun-executable-sha256', requiredCanonicalSourceArgument(
+      command.approvedBunExecutableSha256,
+      '--approve-bun-executable-sha256',
+    ),
+    '--git-executable', requiredExactCanonicalSourceArgument(
+      command.gitExecutable,
+      '--git-executable',
+      CP060_EXPECTED_GIT_EXECUTABLE_PATH,
+    ),
+    '--approve-git-executable-sha256', requiredCanonicalSourceArgument(
+      command.approvedGitExecutableSha256,
+      '--approve-git-executable-sha256',
+    ),
+    '--live',
+  ];
+}
+
 function readBytes(path: string, label: string): Uint8Array {
   if (!existsSync(path)) throw new AgentIdentityValidationError(`${label} does not exist: ${path}`);
   return readFileSync(path);
@@ -530,6 +646,7 @@ function commandExternalAuthority(
     gitExecutablePath: command.gitExecutable!,
     approvedGitExecutableSha256: command.approvedGitExecutableSha256!,
     approvedSemanticPlanSha256,
+    expectedScriptArgs: canonicalAgentIdentitySourceAuthorityArgs(command),
   });
 }
 

@@ -5912,6 +5912,13 @@ const REV10_PRODUCTION_STAGE_CLAUSES = [
   ['rev10-preproduction-status', 'Rev10 is an uncommitted pre-production candidate with three distinct authorities: semantic digest `485c38840d0471688534c8ae5c2689a7a5da7ecda5ee32d3cbd52b769a479883` is approved only for prepare/rehearsal; later exact structured-plan production approval remains absent; and external package commit + canonical manifest digest + annotated trust-tag approval remains absent. Deployed cleanliness/synchronization, prepare, and all production database access or mutation also remain absent.'],
 ] as const;
 
+/** Exact Rev11 runtime-authority clauses for SPEC/changelog/installation only. */
+export const CP060_REV11_BUN_FILE_MODE_CLAUSES = [
+  ['rev11-bun-file-mode-vector', 'Bun file-mode runtime authority requires `process.execArgv` to equal exactly `["--no-env-file","--no-install","--cwd","C:\\\\ai-work\\\\DTD\\\\state-model\\\\sams"]`; requires `process.argv` and `Bun.argv` to be exactly equal with the pinned Bun executable at `argv[0]` and absolute nested `src/cli/agent-identity-migration.ts` at `argv[1]`; and requires `argv.slice(2)` to equal, in length, order, and exact string values, the deterministic canonical argument vector regenerated from the already strictly parsed CP-060 command, for only `prepare` or non-fixture `apply --stage production --live`. Pinned Bun 1.3.5 stops runtime-option parsing after the script entrypoint, so every later token is script passthrough and any omission, reordering, alternate lexical spelling, extra token, or apparent runtime-option smuggling fails the exact vector comparison.'],
+  ['rev11-first-attempt-truth', 'The first external `run-prepare.ps1` attempt exited 3 during source external-authority validation because Rev10 incorrectly expected the TypeScript entrypoint in `process.execArgv`; source created no run directory, opened no production database, consumed no run path, and performed no prepare or mutation.'],
+  ['rev11-bounded-status', 'Rev11 is a bounded Bun argv/runtime-authority correction only: semantic-plan bytes and approved digest, database schemas, deployed config, databases, and state are unchanged; regenerated runtime/package manifests are provisional until future clean commits and final authority pins; no `prepare` or production operation has run.'],
+] as const;
+
 /** Exact B-1R clauses shared by source, parent, staging, and deployed surfaces. */
 export const CP060_B1R_SOURCE_AUTHORIZATION_CLAUSES = [
   ['b1r-runner-source-format', 'Runtime authority uses runner-source format 5, including the source-owned production console module, and retains the exact external package/runtime, executable, dependency-tree, environment, and invocation bindings.'],
@@ -6050,6 +6057,7 @@ export function compileCp060DocumentaryContractManifest(input: {
     ...LEGACY_STORED_HASH_CLAUSES,
     ...REV10_PRODUCTION_STAGE_CLAUSES,
     ...CP060_B1R_SOURCE_AUTHORIZATION_CLAUSES,
+    ...CP060_REV11_BUN_FILE_MODE_CLAUSES,
   ]));
   add('initial_migration_documentation', 'documentation', staging('initial-migration.md'), null, 'line_endings_only', 300, [
     ...annex,
@@ -6062,7 +6070,7 @@ export function compileCp060DocumentaryContractManifest(input: {
     { id: 'initial-adopted-status', exact_text: "`migration_status='adopted'`" },
   ], { forbidden_clauses: clauses(STALE_MIGRATION_COMPLETION_CLAUSES) });
   add('canonical_specification', 'specification', resolve(root, 'Artifacts_Agents', 'SPEC-SAMS.md'), null, 'line_endings_only', 500, clauses([
-    ['spec-version', 'v0.21.61'],
+    ['spec-version', 'v0.21.62'],
     ['spec-private-runner', 'cp060-deterministic-migration-runner'],
     ['spec-2.6', '§2.6'], ['spec-3.15', '§3.15'], ['spec-3.17', '§3.17'],
     ['spec-7.6.3', '§7.6.3'], ['spec-9.4.6', '§9.4.6'], ['spec-9.8', '§9.8'], ['spec-9.9', '§9.9'],
@@ -6077,9 +6085,10 @@ export function compileCp060DocumentaryContractManifest(input: {
     ...REV9_ATTRIBUTION_CLAUSES,
     ...REV10_PRODUCTION_STAGE_CLAUSES,
     ...CP060_B1R_SOURCE_AUTHORIZATION_CLAUSES,
+    ...CP060_REV11_BUN_FILE_MODE_CLAUSES,
   ]), { forbidden_clauses: clauses(STALE_MIGRATION_COMPLETION_CLAUSES) });
   add('specification_changelog', 'changelog', resolve(root, 'Artifacts_Agents', 'SPEC-SAMS-changelog.md'), null, 'line_endings_only', 300, clauses([
-    ['changelog-entry', '## v0.21.61'],
+    ['changelog-entry', '## v0.21.62'],
     ['changelog-cp060', 'CP-060'],
     ['changelog-no-schema', 'No schema change'],
     ['changelog-surfaces', 'identity migration skill, private deterministic executor, recovery, and Full verifier'],
@@ -6092,6 +6101,7 @@ export function compileCp060DocumentaryContractManifest(input: {
     ...REV9_ATTRIBUTION_CLAUSES,
     ...REV10_PRODUCTION_STAGE_CLAUSES,
     ...CP060_B1R_SOURCE_AUTHORIZATION_CLAUSES,
+    ...CP060_REV11_BUN_FILE_MODE_CLAUSES,
   ]));
 
   const equalityGroups = [...new Set(files.map(file => file.equality_group).filter((value): value is string => value !== null))]

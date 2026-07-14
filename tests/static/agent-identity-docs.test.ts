@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import {
   CP060_B1R_SOURCE_AUTHORIZATION_CLAUSES,
+  CP060_REV11_BUN_FILE_MODE_CLAUSES,
   compileCp060DocumentaryContractManifest,
   verifyCp060DocumentaryContract,
 } from '../../src/migration/agent-identity.js';
@@ -39,15 +40,16 @@ describe('CP-060 documentary and SPEC acceptance', () => {
     ]);
   });
 
-  test('v0.21.61 preserves Rev10 and reconciles exact B-1R clauses across documentary and identity surfaces', () => {
+  test('v0.21.62 preserves Rev10 and binds exact Rev11 Bun file-mode clauses only to documentary surfaces', () => {
     const { manifest } = verifiedManifest();
     const spec = readFileSync(join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS.md'), 'utf8');
     const changelog = readFileSync(join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS-changelog.md'), 'utf8');
     const installation = readFileSync(join(STATE_MODEL_ROOT, 'sams-opencode-config', 'installation.md'), 'utf8');
-    expect(spec.startsWith('# SPEC-SAMS v0.21.61 — Stateful Agentic Modeling System')).toBe(true);
-    expect(spec).toContain('**Version**: 0.21.61');
+    expect(spec.startsWith('# SPEC-SAMS v0.21.62 — Stateful Agentic Modeling System')).toBe(true);
+    expect(spec).toContain('**Version**: 0.21.62');
     expect(spec).toContain('cp060-deterministic-migration-runner');
     expect(spec).toContain('no general direct-write authority');
+    expect(changelog).toContain('## v0.21.62');
     expect(changelog).toContain('## v0.21.61');
     expect(changelog).toContain('## v0.21.60');
     expect(changelog).toContain('No schema change');
@@ -126,6 +128,29 @@ describe('CP-060 documentary and SPEC acceptance', () => {
       const content = readFileSync(file.path, 'utf8');
       expect(CP060_B1R_SOURCE_AUTHORIZATION_CLAUSES.every(([, clause]) => content.includes(clause))).toBe(true);
     }
+
+    const rev11Ids = new Set<string>(CP060_REV11_BUN_FILE_MODE_CLAUSES.map(([id]) => id));
+    const rev11Surfaces = manifest.value.files
+      .filter(file => file.required_clauses.some(clause => rev11Ids.has(clause.id)))
+      .map(file => `${file.surface_key}:${file.role}`)
+      .sort();
+    expect(rev11Surfaces).toEqual([
+      'canonical_specification:specification',
+      'installation_documentation:documentation',
+      'specification_changelog:changelog',
+    ]);
+    for (const file of manifest.value.files.filter(file =>
+      file.required_clauses.some(clause => rev11Ids.has(clause.id))
+    )) {
+      const content = readFileSync(file.path, 'utf8');
+      expect(CP060_REV11_BUN_FILE_MODE_CLAUSES.every(([, clause]) => content.includes(clause))).toBe(true);
+    }
+    expect(manifest.value.files.filter(file => file.skill_contract !== null).every(file =>
+      file.required_clauses.every(clause => !rev11Ids.has(clause.id))
+    )).toBe(true);
+    for (const clause of CP060_REV11_BUN_FILE_MODE_CLAUSES.map(([, text]) => text)) {
+      expect([spec, changelog, installation].every(text => text.includes(clause))).toBe(true);
+    }
   });
 
   test('SPEC and initial-migration guide use the five invariants, ten checks, and direct adopted completion', () => {
@@ -186,9 +211,10 @@ describe('CP-060 documentary and SPEC acceptance', () => {
       join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'proposal', 'pending', 'CP-060-agent-identity-migration.md'),
       'utf8',
     );
-    expect(proposal).toContain('**Status**: Rev 10');
+    expect(proposal).toContain('**Status**: Rev 11');
     expect(proposal).toContain('| Rev 9 |');
     expect(proposal).toContain('| Rev 10 |');
+    expect(proposal).toContain('| Rev 11 |');
     expect(proposal).not.toContain('Rev10 deliberately does not change those six skill copies');
     expect(proposal).not.toContain('`agent-identity-instructions.test.ts` remains a Rev9 equality/topology test and is not modified');
     expect(proposal).toContain('nested SAMS `ad5ffeb`');
@@ -214,6 +240,11 @@ describe('CP-060 documentary and SPEC acceptance', () => {
       proposal.indexOf('## 18. Relationship to Prior Work and CP-061'),
     );
     const rev10Checkpoint = proposal.slice(proposal.indexOf('### 19.1 Rev10 current checkpoint'));
+    const rev11Gates = proposal.slice(
+      proposal.indexOf('### 17.2 Rev11 bounded correction gates and blockers'),
+      proposal.indexOf('## 18. Relationship to Prior Work and CP-061'),
+    );
+    const rev11Checkpoint = proposal.slice(proposal.indexOf('### 19.2 Rev11 current checkpoint'));
     expect(
       manualAcceptance.includes('semantic prepare/rehearsal approval is distinct') &&
       !manualAcceptance.includes('exactly two future digest approvals')
@@ -232,6 +263,16 @@ describe('CP-060 documentary and SPEC acceptance', () => {
       rev10Checkpoint.includes('2,016/0 with 8,688 assertions') &&
       rev10Checkpoint.includes('focused CLI integration 41/0 with 728 assertions') &&
       !rev10Checkpoint.includes('2,011/0 with 8,493 assertions')
+    ).toBe(true);
+    expect(
+      rev11Gates.includes('Exact pure vector helper') &&
+      rev11Gates.includes('No-DB prepare-path proof') &&
+      rev11Gates.includes('PROHIBITED in this pass')
+    ).toBe(true);
+    expect(
+      rev11Checkpoint.includes('exited 3 at source external-authority validation') &&
+      rev11Checkpoint.includes('before run-directory creation or any production DB open') &&
+      rev11Checkpoint.includes('semantic-plan bytes and approved digest remain exact and untouched')
     ).toBe(true);
     expect([
       'package static precommit PASS',

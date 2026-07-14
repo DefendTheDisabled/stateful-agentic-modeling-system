@@ -90,6 +90,7 @@ import {
   parseCp060ExternalAuthorityArtifact,
   parsePrepareFailureArtifact,
   finalizeCp060CanonicalArtifact,
+  validateCp060BunFileModeVectors,
   writeCp060CanonicalArtifactWithSidecar,
   type Cp060PackageAuthority,
   type Cp060ValidatedExternalAuthority,
@@ -101,6 +102,7 @@ import {
   openExistingDatabaseReadOnlyForVerification,
 } from '../../src/migration/exact-snapshot.js';
 import {
+  canonicalAgentIdentitySourceAuthorityArgs,
   parseAgentIdentityCliArgs,
   runAgentIdentityCli,
 } from '../../src/cli/agent-identity-migration.js';
@@ -111,6 +113,16 @@ const TEST_APPROVED_BUN_EXECUTABLE_PATH = String.raw`C:\Users\Sean\AppData\Roami
 const TEST_APPROVED_BUN_EXECUTABLE_SHA256 = '648b29d72198fabde1300863f9ea0511f186d3a7996db12aa5a33ecddb3a9b0d' as const;
 const TEST_APPROVED_GIT_EXECUTABLE_PATH = String.raw`C:\Program Files\Git\cmd\git.exe`;
 const TEST_APPROVED_GIT_EXECUTABLE_SHA256 = '34a408843194be320d8a87a3c12cd5c7d2e08d03b24567a41db32e21d12569d2' as const;
+const TEST_NESTED_ROOT = resolve(import.meta.dir, '..', '..');
+const TEST_STATE_MODEL_ROOT = resolve(TEST_NESTED_ROOT, '..');
+const TEST_CLI_ENTRYPOINT = resolve(TEST_NESTED_ROOT, 'src', 'cli', 'agent-identity-migration.ts');
+const TEST_PREPARE_PACKAGE_ROOT = resolve(
+  TEST_STATE_MODEL_ROOT,
+  'Artifacts_Agents',
+  'migration',
+  'cp-060',
+  'prepare-package',
+);
 const PROJECT_NAMES = ['state-model', 'opencode-pr', 'context-management', 'agentic-design'] as const;
 type ProjectName = typeof PROJECT_NAMES[number];
 const PROJECT_ENTRY_SEQUENCE: Record<ProjectName, number> = {
@@ -1660,6 +1672,260 @@ function verifySemanticFixture(
 }
 
 describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
+  const exactFileModeVectors = (
+    scriptArgs: readonly string[] = ['prepare', '--run-dir', 'fixture-run'],
+    expectedScriptArgs: readonly string[] = scriptArgs,
+  ) => ({
+    execArgv: ['--no-env-file', '--no-install', '--cwd', TEST_NESTED_ROOT],
+    processArgv: [TEST_APPROVED_BUN_EXECUTABLE_PATH, TEST_CLI_ENTRYPOINT, ...scriptArgs],
+    bunArgv: [TEST_APPROVED_BUN_EXECUTABLE_PATH, TEST_CLI_ENTRYPOINT, ...scriptArgs],
+    nestedRoot: TEST_NESTED_ROOT,
+    bunExecutablePath: TEST_APPROVED_BUN_EXECUTABLE_PATH,
+    expectedScriptArgs,
+  });
+
+  const canonicalPrepareArgs = () => [
+    'prepare',
+    '--targets', resolve(TEST_PARENT, 'canonical-targets.json'),
+    '--semantic-plan', resolve(TEST_PARENT, 'canonical-semantic-plan.json'),
+    '--approve-semantic-plan-sha256', '1'.repeat(64),
+    '--run-dir', resolve(TEST_PARENT, 'canonical-run'),
+    '--package-manifest', resolve(TEST_PREPARE_PACKAGE_ROOT, 'package-manifest.json'),
+    '--approve-package-manifest-sha256', '2'.repeat(64),
+    '--approved-package-commit', '3'.repeat(40),
+    '--package-trust-tag', 'cp060-prepared-authority-485c3884-r2',
+    '--runtime-manifest', resolve(TEST_PREPARE_PACKAGE_ROOT, 'runtime-manifest.json'),
+    '--approve-runtime-manifest-sha256', '4'.repeat(64),
+    '--bun-executable', TEST_APPROVED_BUN_EXECUTABLE_PATH,
+    '--approve-bun-executable-sha256', TEST_APPROVED_BUN_EXECUTABLE_SHA256,
+    '--git-executable', TEST_APPROVED_GIT_EXECUTABLE_PATH,
+    '--approve-git-executable-sha256', TEST_APPROVED_GIT_EXECUTABLE_SHA256,
+  ];
+
+  const canonicalProductionArgs = () => [
+    'apply',
+    '--plan', resolve(TEST_PARENT, 'canonical-run', 'plan.json'),
+    '--approve-plan-sha256', '5'.repeat(64),
+    '--stage', 'production',
+    '--semantic-plan', resolve(TEST_PARENT, 'canonical-run', 'semantic-plan.json'),
+    '--approve-semantic-plan-sha256', '1'.repeat(64),
+    '--prepared-review', resolve(TEST_PARENT, 'canonical-run', 'prepared-review.json'),
+    '--approve-prepared-review-sha256', '6'.repeat(64),
+    '--approved-package-commit', '3'.repeat(40),
+    '--approved-package-manifest-sha256', '2'.repeat(64),
+    '--package-trust-tag', 'cp060-prepared-authority-485c3884-r2',
+    '--package-manifest', resolve(TEST_PREPARE_PACKAGE_ROOT, 'package-manifest.json'),
+    '--runtime-manifest', resolve(TEST_PREPARE_PACKAGE_ROOT, 'runtime-manifest.json'),
+    '--approve-runtime-manifest-sha256', '4'.repeat(64),
+    '--bun-executable', TEST_APPROVED_BUN_EXECUTABLE_PATH,
+    '--approve-bun-executable-sha256', TEST_APPROVED_BUN_EXECUTABLE_SHA256,
+    '--git-executable', TEST_APPROVED_GIT_EXECUTABLE_PATH,
+    '--approve-git-executable-sha256', TEST_APPROVED_GIT_EXECUTABLE_SHA256,
+    '--live',
+  ];
+
+  test('exact Bun file-mode execArgv/process.argv/Bun.argv vector is accepted and returns only script arguments', () => {
+    const scriptArgs = ['prepare', '--targets', 'targets.json', '--run-dir', 'fixture-run'];
+    expect(validateCp060BunFileModeVectors(exactFileModeVectors(scriptArgs))).toEqual(scriptArgs);
+  });
+
+  test('parsed prepare and production commands reconstruct the exact canonical launcher script vectors', () => {
+    for (const args of [canonicalPrepareArgs(), canonicalProductionArgs()]) {
+      expect(canonicalAgentIdentitySourceAuthorityArgs(parseAgentIdentityCliArgs(args))).toEqual(args);
+    }
+  });
+
+  test('canonical source-authority argv rejects non-exact executable lexical aliases', () => {
+    const executableAliases = [
+      ['--bun-executable', String.raw`C:\Users\Sean\AppData\Roaming\npm\node_modules\bun\bin\.\bun.exe`],
+      ['--bun-executable', 'C:/Users/Sean/AppData/Roaming/npm/node_modules/bun/bin/bun.exe'],
+      ['--git-executable', String.raw`C:\Program Files\Git\cmd\..\cmd\git.exe`],
+      ['--git-executable', 'C:/Program Files/Git/cmd/git.exe'],
+    ] as const;
+    for (const canonical of [canonicalPrepareArgs(), canonicalProductionArgs()]) {
+      for (const [flag, alias] of executableAliases) {
+        const variant = [...canonical];
+        const valueIndex = variant.indexOf(flag) + 1;
+        expect(valueIndex).toBeGreaterThan(0);
+        variant[valueIndex] = alias;
+        const parsed = parseAgentIdentityCliArgs(variant);
+        expect(() => canonicalAgentIdentitySourceAuthorityArgs(parsed))
+          .toThrow(`parsed ${flag} must equal the exact source-owned executable path`);
+      }
+    }
+  });
+
+  test('pinned Bun file mode exposes pre-script runtime options in execArgv and every post-script token in the argv suffix', () => {
+    const probePath = resolve(TEST_PARENT, 'bun-file-mode-vector-probe.ts');
+    writeFileSync(probePath, [
+      'console.log(JSON.stringify({',
+      '  execArgv: process.execArgv,',
+      '  processArgv: process.argv,',
+      '  bunArgv: Bun.argv,',
+      '}));',
+      '',
+    ].join('\n'));
+    const observe = (tail: readonly string[]) => {
+      const result = Bun.spawnSync({
+        cmd: [
+          TEST_APPROVED_BUN_EXECUTABLE_PATH,
+          '--no-env-file', '--no-install', '--cwd', TEST_NESTED_ROOT,
+          ...tail,
+        ],
+        cwd: TEST_NESTED_ROOT,
+        env: {
+          ...process.env,
+          XDG_CONFIG_HOME: String.raw`C:\ai-work\DTD\test-home\config`,
+          SAMS_DEBUG: '',
+        },
+        stdout: 'pipe',
+        stderr: 'pipe',
+        timeout: 10_000,
+      });
+      expect(result.exitCode).toBe(0);
+      expect(new TextDecoder().decode(result.stderr)).toBe('');
+      return JSON.parse(new TextDecoder().decode(result.stdout)) as {
+        execArgv: string[];
+        processArgv: string[];
+        bunArgv: string[];
+      };
+    };
+
+    const beforeScript = observe(['--smol', probePath, 'sentinel']);
+    expect(beforeScript.execArgv).toEqual([
+      '--no-env-file', '--no-install', '--cwd', TEST_NESTED_ROOT, '--smol',
+    ]);
+    expect(beforeScript.processArgv).toEqual([
+      TEST_APPROVED_BUN_EXECUTABLE_PATH, probePath, 'sentinel',
+    ]);
+    expect(beforeScript.bunArgv).toEqual(beforeScript.processArgv);
+
+    const afterScript = observe([probePath, '--smol']);
+    expect(afterScript.execArgv).toEqual([
+      '--no-env-file', '--no-install', '--cwd', TEST_NESTED_ROOT,
+    ]);
+    expect(afterScript.processArgv).toEqual([
+      TEST_APPROVED_BUN_EXECUTABLE_PATH, probePath, '--smol',
+    ]);
+    expect(afterScript.bunArgv).toEqual(afterScript.processArgv);
+  });
+
+  test.each([
+    ['missing entry', ['--no-env-file', '--cwd', TEST_NESTED_ROOT]],
+    ['reordered entries', ['--no-install', '--no-env-file', '--cwd', TEST_NESTED_ROOT]],
+    ['extra entry', ['--no-env-file', '--no-install', '--cwd', TEST_NESTED_ROOT, '--smol']],
+    ['non-exact cwd', ['--no-env-file', '--no-install', '--cwd', `${TEST_NESTED_ROOT}${sep}.`]],
+  ] as const)('Bun file-mode authority rejects %s in process.execArgv', (_name, execArgv) => {
+    expect(() => validateCp060BunFileModeVectors({
+      ...exactFileModeVectors(),
+      execArgv,
+    })).toThrow('process.execArgv differs');
+  });
+
+  test('Bun file-mode authority rejects process.argv/Bun.argv disagreement', () => {
+    expect(() => validateCp060BunFileModeVectors({
+      ...exactFileModeVectors(),
+      bunArgv: [TEST_APPROVED_BUN_EXECUTABLE_PATH, TEST_CLI_ENTRYPOINT, 'verify'],
+    })).toThrow('process.argv and Bun.argv differ');
+  });
+
+  test('Bun file-mode authority rejects a wrong argv[0] Bun executable', () => {
+    const vectors = exactFileModeVectors();
+    expect(() => validateCp060BunFileModeVectors({
+      ...vectors,
+      processArgv: [resolve(TEST_NESTED_ROOT, 'wrong-bun.exe'), ...vectors.processArgv.slice(1)],
+      bunArgv: [resolve(TEST_NESTED_ROOT, 'wrong-bun.exe'), ...vectors.bunArgv.slice(1)],
+    })).toThrow('argv[0] differs');
+  });
+
+  test('Bun file-mode authority rejects a wrong argv[1] source entrypoint', () => {
+    const vectors = exactFileModeVectors();
+    const wrongEntrypoint = resolve(TEST_NESTED_ROOT, 'src', 'cli', 'wrong-entrypoint.ts');
+    expect(() => validateCp060BunFileModeVectors({
+      ...vectors,
+      processArgv: [vectors.processArgv[0]!, wrongEntrypoint, ...vectors.processArgv.slice(2)],
+      bunArgv: [vectors.bunArgv[0]!, wrongEntrypoint, ...vectors.bunArgv.slice(2)],
+    })).toThrow('argv[1] differs');
+  });
+
+  test('Bun file-mode authority rejects missing or reordered canonical script arguments', () => {
+    const canonical = canonicalPrepareArgs();
+    const missing = canonical.slice(0, -2);
+    const reordered = [canonical[0]!, ...canonical.slice(3, 5), ...canonical.slice(1, 3), ...canonical.slice(5)];
+    expect(() => validateCp060BunFileModeVectors(exactFileModeVectors(missing, canonical)))
+      .toThrow('exact canonical parsed CP-060');
+    expect(() => validateCp060BunFileModeVectors(exactFileModeVectors(reordered, canonical)))
+      .toThrow('exact canonical parsed CP-060');
+    expect(canonicalAgentIdentitySourceAuthorityArgs(parseAgentIdentityCliArgs(reordered))).toEqual(canonical);
+  });
+
+  test.each([
+    '--no-env-file', '--no-env-file=true', '--env-file', '--env-file=.env',
+    '--no-install', '--install', '--install=fallback', '-i',
+    '--prefer-offline', '--prefer-latest', '--cwd', `--cwd=${TEST_NESTED_ROOT}`,
+    '--preload=probe.ts', '-rprobe.ts', '--config=bunfig.toml', '--watch',
+    '--redis-preconnect', '--sql-preconnect', '--max-http-header-size=32768',
+    '--version', '--version=true', '--revision', '-v', '-vattached',
+    '--max-http-requests=1', '-dprocess.env.CP060:true', '-l.ts:ts',
+  ])('Bun file-mode authority rejects extra/smuggled script argument %s by exact positive vector', extraArgument => {
+    const canonical = canonicalPrepareArgs();
+    expect(() => parseAgentIdentityCliArgs([...canonical, extraArgument])).toThrow();
+    expect(() => validateCp060BunFileModeVectors(exactFileModeVectors([
+      ...canonical, extraArgument,
+    ], canonical))).toThrow('exact canonical parsed CP-060');
+  });
+
+  test('exact pinned Bun prepare vector passes the runtime gate to later parent authority without creating a run path or opening targets', () => {
+    const packageManifest = resolve(TEST_PREPARE_PACKAGE_ROOT, 'package-manifest.json');
+    const runtimeManifest = resolve(TEST_PREPARE_PACKAGE_ROOT, 'runtime-manifest.json');
+    const runDir = resolve(TEST_PARENT, 'argv-authority-prepare-run-must-remain-absent');
+    const missingTargets = resolve(TEST_PARENT, 'argv-authority-missing-targets.json');
+    const missingSemantic = resolve(TEST_PARENT, 'argv-authority-missing-semantic.json');
+    expect(existsSync(runDir)).toBe(false);
+    expect(existsSync(missingTargets)).toBe(false);
+    expect(existsSync(missingSemantic)).toBe(false);
+    const result = Bun.spawnSync({
+      cmd: [
+        TEST_APPROVED_BUN_EXECUTABLE_PATH,
+        '--no-env-file', '--no-install', '--cwd', TEST_NESTED_ROOT,
+        TEST_CLI_ENTRYPOINT,
+        'prepare',
+        '--targets', missingTargets,
+        '--semantic-plan', missingSemantic,
+        '--approve-semantic-plan-sha256', '485c38840d0471688534c8ae5c2689a7a5da7ecda5ee32d3cbd52b769a479883',
+        '--run-dir', runDir,
+        '--package-manifest', packageManifest,
+        '--approve-package-manifest-sha256', sha256ExactFile(packageManifest),
+        '--approved-package-commit', '0'.repeat(40),
+        '--package-trust-tag', 'cp060-prepared-authority-485c3884-r2',
+        '--runtime-manifest', runtimeManifest,
+        '--approve-runtime-manifest-sha256', sha256ExactFile(runtimeManifest),
+        '--bun-executable', TEST_APPROVED_BUN_EXECUTABLE_PATH,
+        '--approve-bun-executable-sha256', TEST_APPROVED_BUN_EXECUTABLE_SHA256,
+        '--git-executable', TEST_APPROVED_GIT_EXECUTABLE_PATH,
+        '--approve-git-executable-sha256', TEST_APPROVED_GIT_EXECUTABLE_SHA256,
+      ],
+      cwd: TEST_NESTED_ROOT,
+      env: {
+        ...process.env,
+        XDG_CONFIG_HOME: String.raw`C:\ai-work\DTD\test-home\config`,
+        SAMS_DEBUG: '',
+      },
+      stdout: 'pipe',
+      stderr: 'pipe',
+      timeout: 60_000,
+    });
+    const stderr = new TextDecoder().decode(result.stderr);
+    expect(result.exitCode).toBe(3);
+    expect(stderr).toContain('parent HEAD differs from externally approved package commit');
+    expect(stderr).not.toContain('file-mode runtime vector');
+    expect(stderr).not.toContain('argv[0]');
+    expect(stderr).not.toContain('argv[1]');
+    expect(existsSync(runDir)).toBe(false);
+    expect(existsSync(missingTargets)).toBe(false);
+    expect(existsSync(missingSemantic)).toBe(false);
+  }, 60_000);
+
   test('strict command parsing requires exact flags, live acknowledgement, and no representative override', () => {
     const digest = 'a'.repeat(64);
     expect(() => parseAgentIdentityCliArgs(['apply', '--plan', 'p', '--approve-plan-sha256', digest, '--project', 'state-model']))
@@ -4705,7 +4971,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
 
     // A direct caller can copy every prepared/package tuple string but cannot
     // substitute for source-owned external package/runtime validation.
-    await expect(runtime.cli.runAgentIdentityCli(base)).rejects.toThrow(/package[- ]manifest|source-owned|package authority/u);
+    await expect(runtime.cli.runAgentIdentityCli(base)).rejects.toThrow(/package[- ]manifest|source-owned|source-authority|package authority/u);
     expect(existsSync(join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.attemptMarker))).toBe(false);
 
     const nonFixtureOverride = structuredClone(base);
@@ -4720,25 +4986,28 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.operatorProductionInvocation,
     ))).toBe(false);
 
-    const wrongCommit = structuredClone(base);
+    // These substitutions exercise distinct real package/runtime authority
+    // branches, so use the non-fixture production command for which a
+    // canonical source-authority argv exists.
+    const wrongCommit = structuredClone(nonFixtureOverride);
     wrongCommit.approvedPackageCommit = 'e'.repeat(40);
     await expect(runtime.cli.runAgentIdentityCli(wrongCommit)).rejects.toThrow(/package[- ]manifest|package authority/u);
-    const wrongManifest = structuredClone(base);
+    const wrongManifest = structuredClone(nonFixtureOverride);
     wrongManifest.approvedPackageManifestSha256 = 'f'.repeat(64);
     await expect(runtime.cli.runAgentIdentityCli(wrongManifest)).rejects.toThrow(/package[- ]manifest|package authority/u);
-    const wrongTag = structuredClone(base);
+    const wrongTag = structuredClone(nonFixtureOverride);
     wrongTag.approvedPackageManifestSha256 = sha256ExactFile(wrongTag.packageManifest!);
     wrongTag.packageTrustTag = 'cp060-wrong-authority-tag';
     await expect(runtime.cli.runAgentIdentityCli(wrongTag)).rejects.toThrow(/trust tag|package[- ]manifest/u);
-    const wrongRuntime = structuredClone(base);
+    const wrongRuntime = structuredClone(nonFixtureOverride);
     wrongRuntime.approvedPackageManifestSha256 = sha256ExactFile(wrongRuntime.packageManifest!);
-    wrongRuntime.packageTrustTag = 'cp060-prepared-authority-485c3884';
+    wrongRuntime.packageTrustTag = 'cp060-prepared-authority-485c3884-r2';
     wrongRuntime.approvedRuntimeManifestSha256 = 'f'.repeat(64);
     await expect(runtime.cli.runAgentIdentityCli(wrongRuntime)).rejects.toThrow(/runtime-manifest|runtime authority/u);
-    const wrongBun = structuredClone(base);
+    const wrongBun = structuredClone(nonFixtureOverride);
     wrongBun.approvedBunExecutableSha256 = 'f'.repeat(64);
     await expect(runtime.cli.runAgentIdentityCli(wrongBun)).rejects.toThrow(/Bun digest|Bun executable/u);
-    const wrongGit = structuredClone(base);
+    const wrongGit = structuredClone(nonFixtureOverride);
     wrongGit.approvedGitExecutableSha256 = 'f'.repeat(64);
     await expect(runtime.cli.runAgentIdentityCli(wrongGit)).rejects.toThrow(/Git digest|Git executable/u);
 

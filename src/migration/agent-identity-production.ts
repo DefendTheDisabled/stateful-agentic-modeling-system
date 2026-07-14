@@ -52,9 +52,9 @@ const CP060_NESTED_SOURCE_ROOT = String.raw`C:\ai-work\DTD\state-model\sams`;
 const CP060_DEPLOYED_CONFIG_ROOT = String.raw`C:\ai-work\DTD\test-home\config\opencode`;
 const CP060_EXPECTED_XDG_CONFIG_HOME = String.raw`C:\ai-work\DTD\test-home\config`;
 const CP060_EXPECTED_DEPLOYED_REVISION = 'c7f128804e81e85eb45af2f0992300b83bee52de';
-const CP060_EXPECTED_BUN_EXECUTABLE_PATH = String.raw`C:\Users\Sean\AppData\Roaming\npm\node_modules\bun\bin\bun.exe`;
+export const CP060_EXPECTED_BUN_EXECUTABLE_PATH = String.raw`C:\Users\Sean\AppData\Roaming\npm\node_modules\bun\bin\bun.exe`;
 const CP060_EXPECTED_BUN_EXECUTABLE_SHA256 = '648b29d72198fabde1300863f9ea0511f186d3a7996db12aa5a33ecddb3a9b0d';
-const CP060_EXPECTED_GIT_EXECUTABLE_PATH = String.raw`C:\Program Files\Git\cmd\git.exe`;
+export const CP060_EXPECTED_GIT_EXECUTABLE_PATH = String.raw`C:\Program Files\Git\cmd\git.exe`;
 const CP060_EXPECTED_GIT_EXECUTABLE_SHA256 = '34a408843194be320d8a87a3c12cd5c7d2e08d03b24567a41db32e21d12569d2';
 const CP060_SPEC_TAG = 'spec-v0.21.60';
 const CP060_SPEC_COMMIT = '6f948f1c85deedf03b9bd211ee8f366df30304d8';
@@ -714,6 +714,51 @@ function exactPathEqual(actual: string, expected: string, label: string): void {
   }
 }
 
+/**
+ * Validates Bun's exact file-mode process vectors without reading globals.
+ * Production capture supplies the real process/Bun arrays; the pure boundary
+ * exists only so each authority drift can be tested independently.
+ */
+export function validateCp060BunFileModeVectors(input: {
+  execArgv: readonly string[];
+  processArgv: readonly string[];
+  bunArgv: readonly string[];
+  nestedRoot: string;
+  bunExecutablePath: string;
+  expectedScriptArgs: readonly string[];
+}): string[] {
+  const expectedExecArgv = ['--no-env-file', '--no-install', '--cwd', input.nestedRoot];
+  if (
+    input.execArgv.length !== expectedExecArgv.length ||
+    input.execArgv.some((argument, index) => argument !== expectedExecArgv[index])
+  ) {
+    throw new AgentIdentityValidationError('current Bun process.execArgv differs from the exact source-owned file-mode runtime vector');
+  }
+  if (
+    input.processArgv.length !== input.bunArgv.length ||
+    input.processArgv.some((argument, index) => argument !== input.bunArgv[index])
+  ) {
+    throw new AgentIdentityValidationError('process.argv and Bun.argv differ from each other');
+  }
+  if (input.processArgv[0] !== input.bunExecutablePath) {
+    throw new AgentIdentityValidationError('current Bun argv[0] differs from the exact pinned Bun executable');
+  }
+  const expectedEntrypoint = resolve(input.nestedRoot, 'src', 'cli', 'agent-identity-migration.ts');
+  if (input.processArgv[1] !== expectedEntrypoint) {
+    throw new AgentIdentityValidationError('current Bun argv[1] differs from the exact nested source entrypoint');
+  }
+  const scriptArgs = input.processArgv.slice(2);
+  if (
+    scriptArgs.length !== input.expectedScriptArgs.length ||
+    scriptArgs.some((argument, index) => argument !== input.expectedScriptArgs[index])
+  ) {
+    throw new AgentIdentityValidationError(
+      'current Bun script argv differs from the exact canonical parsed CP-060 source-authority command vector',
+    );
+  }
+  return scriptArgs;
+}
+
 function runCp060ExternalGit(input: {
   gitExecutable: string;
   approvedGitSha256: string;
@@ -880,6 +925,7 @@ function captureSourceOwnedRuntimeManifest(input: {
   bunExecutableSha256: string;
   gitExecutablePath: string;
   gitExecutableSha256: string;
+  expectedScriptArgs: readonly string[];
 }): Cp060RuntimeManifest {
   const nestedRoot = exactDirectory(input.nestedRoot, 'runtime nested SAMS root');
   exactPathEqual(nestedRoot, CP060_NESTED_SOURCE_ROOT, 'runtime nested SAMS root');
@@ -899,23 +945,15 @@ function captureSourceOwnedRuntimeManifest(input: {
   if ((process.env.SAMS_DEBUG ?? '') !== '') {
     throw new AgentIdentityValidationError('SAMS_DEBUG must be empty for CP-060 runtime authority');
   }
-  const invocationPrefix = process.execArgv.slice(0, 4);
-  const expectedEntrypoint = resolve(nestedRoot, 'src', 'cli', 'agent-identity-migration.ts');
-  if (
-    invocationPrefix[0] !== '--no-env-file' ||
-    invocationPrefix[1] !== '--no-install' ||
-    invocationPrefix[2] !== '--cwd' ||
-    invocationPrefix[3] === undefined ||
-    comparablePath(invocationPrefix[3]) !== comparablePath(nestedRoot) ||
-    process.execArgv[4] === undefined ||
-    comparablePath(process.execArgv[4]) !== comparablePath(expectedEntrypoint) ||
-    process.execArgv.slice(4).some(argument =>
-      argument === '--no-env-file' || argument === '--no-install' || argument === '--cwd' ||
-      argument === '--install' || argument.startsWith('--install=') ||
-      argument.startsWith('--env-file') || argument.startsWith('--cwd='))
-  ) {
-    throw new AgentIdentityValidationError('current Bun invocation lacks the exact leading flags and nested source entrypoint authority');
-  }
+  if (typeof Bun === 'undefined') throw new AgentIdentityValidationError('CP-060 runtime authority requires Bun');
+  validateCp060BunFileModeVectors({
+    execArgv: process.execArgv,
+    processArgv: process.argv,
+    bunArgv: Bun.argv,
+    nestedRoot: CP060_NESTED_SOURCE_ROOT,
+    bunExecutablePath: CP060_EXPECTED_BUN_EXECUTABLE_PATH,
+    expectedScriptArgs: input.expectedScriptArgs,
+  });
 
   const records = new Map<string, RuntimePackageRecord>();
   const queue: string[] = [...CP060_DIRECT_RUNTIME_PACKAGES];
@@ -965,7 +1003,6 @@ function captureSourceOwnedRuntimeManifest(input: {
   const nativePackage = records.get('sqlite-vec-windows-x64')!;
   const nativePath = exactRegularFile(join(nativePackage.root, 'vec0.dll'), 'sqlite-vec native binary');
   const nativeTree = runtimeTreeAuthority(nativePackage.root);
-  if (typeof Bun === 'undefined') throw new AgentIdentityValidationError('CP-060 runtime authority requires Bun');
   const captured = Cp060RuntimeManifestSchema.parse({
     format_version: CP060_RUNTIME_MANIFEST_FORMAT_VERSION,
     authority: 'cp-060-runtime-manifest',
@@ -1026,6 +1063,7 @@ export interface Cp060ExternalAuthorityInput {
   gitExecutablePath: string;
   approvedGitExecutableSha256: string;
   approvedSemanticPlanSha256: string;
+  expectedScriptArgs: readonly string[];
 }
 
 export interface Cp060ValidatedExternalAuthority {
@@ -1135,6 +1173,7 @@ export function validateCp060ExternalAuthority(input: Cp060ExternalAuthorityInpu
     bunExecutableSha256: input.approvedBunExecutableSha256,
     gitExecutablePath: git,
     gitExecutableSha256: input.approvedGitExecutableSha256,
+    expectedScriptArgs: input.expectedScriptArgs,
   });
   if (!Buffer.from(serializeDeterministicJson(currentRuntime)).equals(Buffer.from(runtimeBytes))) {
     throw new AgentIdentityValidationError('current source-validated runtime differs from runtime-manifest.json');
