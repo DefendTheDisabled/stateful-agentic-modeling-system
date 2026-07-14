@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import {
+  CP060_B1R_SOURCE_AUTHORIZATION_CLAUSES,
   compileCp060DocumentaryContractManifest,
   verifyCp060DocumentaryContract,
 } from '../../src/migration/agent-identity.js';
@@ -38,14 +39,16 @@ describe('CP-060 documentary and SPEC acceptance', () => {
     ]);
   });
 
-  test('canonical SPEC and changelog are exactly advanced to v0.21.60', () => {
-    verifiedManifest();
+  test('v0.21.61 preserves Rev10 and reconciles exact B-1R clauses across documentary and identity surfaces', () => {
+    const { manifest } = verifiedManifest();
     const spec = readFileSync(join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS.md'), 'utf8');
     const changelog = readFileSync(join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS-changelog.md'), 'utf8');
-    expect(spec.startsWith('# SPEC-SAMS v0.21.60 — Stateful Agentic Modeling System')).toBe(true);
-    expect(spec).toContain('**Version**: 0.21.60');
+    const installation = readFileSync(join(STATE_MODEL_ROOT, 'sams-opencode-config', 'installation.md'), 'utf8');
+    expect(spec.startsWith('# SPEC-SAMS v0.21.61 — Stateful Agentic Modeling System')).toBe(true);
+    expect(spec).toContain('**Version**: 0.21.61');
     expect(spec).toContain('cp060-deterministic-migration-runner');
     expect(spec).toContain('no general direct-write authority');
+    expect(changelog).toContain('## v0.21.61');
     expect(changelog).toContain('## v0.21.60');
     expect(changelog).toContain('No schema change');
     expect(changelog).toContain('CP-061 Gate A documentary reconciliation');
@@ -59,6 +62,69 @@ describe('CP-060 documentary and SPEC acceptance', () => {
       expect(text).toContain('CP-060 format-2 authority directed by Principal-GPT requires `on_behalf_of_actor_type=principal`, `on_behalf_of_actor_id=Principal-GPT`, and `acf_role=Principal-GPT`; `principal-partner` is not valid for that director tuple.');
       expect(text).toContain('The final Rev8 read-only census found twelve plan-bound protected Partner-GPT structured rows: nine in opencode-pr, two in state-model, one in agentic-design, and zero in context-management; future execution remains targets/snapshot-bound and stops on drift.');
       expect(text).toContain('Before requesting approval of a regenerated semantic-plan digest, freeze an immutable, hash-identified, explicitly non-authoritative appendix containing the evidence and reasoning for the opencode-pr Partner-Opus profile disposition and content; the appendix supports human review but is not semantic-plan authority.');
+    }
+
+    const rev10Clauses = [
+      '`apply --stage production --live` is the sole approved-root production writer; it internally performs the four canonical structured applies in plan order, all-project structured verification, one fresh semantic apply, semantic verification, source-integrated Full verification, and immutable Full/stage evidence.',
+      'Direct live structured apply, direct live semantic apply, and rollback require `--fixture-test-only` plus proof that every target and run path is canonical, disjoint, non-linked, and outside all approved production roots; fixture authority cannot become production authority.',
+      '`prepare` and production require absolute canonical package/runtime manifests with external digests, external parent package commit and annotated trust-tag authority, and exact Bun/Git executable paths and externally approved hashes; source independently validates parent HEAD/tag/spec ancestry, canonical bytes and tracked blobs, the exact parent allowlist, active semantic files, nested/deployed Git authority, and current runtime before any production read or mutation.',
+      'After run-directory creation, every source `prepare` failure preserves all completed artifacts and snapshots and publishes immutable `prepare-failure.json` by create-only two-phase publication: sidecar first, JSON last as the commit marker. If source prepare PASSes but a later package-authority, prepared-review, or receipt step fails, the package similarly publishes `operator-prepare-failure.json` plus sidecar without modifying source evidence. Either failure permanently consumes the run path.',
+      'A manual continuous sole-writer freeze begins before `prepare` and continues through Full; the local operator and operating system are trusted, and the package blocks accidental, agent, and procedural bypass—not malicious local-administrator deletion—so no ACL or external ledger can strengthen this trust model.',
+      'Rev10 is an uncommitted pre-production candidate with three distinct authorities: semantic digest `485c38840d0471688534c8ae5c2689a7a5da7ecda5ee32d3cbd52b769a479883` is approved only for prepare/rehearsal; later exact structured-plan production approval remains absent; and external package commit + canonical manifest digest + annotated trust-tag approval remains absent. Deployed cleanliness/synchronization, prepare, and all production database access or mutation also remain absent.',
+    ];
+    for (const text of [spec, changelog, installation]) {
+      for (const clause of rev10Clauses) expect(text).toContain(clause);
+    }
+    const currentRev10Sections = [
+      spec.slice(spec.indexOf('The exact Rev10 production-stage and B-1R clauses are:'), spec.indexOf('Tool interfaces are designed')),
+      changelog.slice(changelog.indexOf('## v0.21.61'), changelog.indexOf('## v0.21.60')),
+      installation.slice(installation.indexOf('### Rev10 exact production-stage contract')),
+    ];
+    for (const currentRev10 of currentRev10Sections) {
+      expect(currentRev10).not.toContain('independent Full verification');
+      expect(currentRev10).not.toContain('independent Full');
+      expect(currentRev10).not.toContain('Runtime authority uses runner-source format 3');
+      expect(currentRev10).not.toContain('Runtime authority uses runner-source format 4');
+      expect(currentRev10).not.toContain('exactly two digest approvals');
+      expect(currentRev10).not.toContain('atomically creates immutable `prepare-failure.json`');
+      expect(currentRev10).not.toContain('safe follow-up recovery');
+      expect(currentRev10).not.toMatch(/After exact typed approval|the package publishes create-once `operator-production-authorization\.json`/u);
+    }
+    const rev10Ids = new Set([
+      'rev10-sole-production-stage', 'rev10-fixture-only-direct-routes', 'rev10-package-authority',
+      'rev10-prepare-failure-evidence', 'rev10-trust-boundary', 'rev10-preproduction-status',
+    ]);
+    const rev10Surfaces = manifest.value.files
+      .filter(file => file.required_clauses.some(clause => rev10Ids.has(clause.id)))
+      .map(file => file.surface_key)
+      .sort();
+    expect(rev10Surfaces).toEqual([
+      'canonical_specification',
+      'installation_documentation',
+      'specification_changelog',
+    ]);
+    expect(manifest.value.files.filter(file => file.skill_contract !== null).every(file =>
+      file.required_clauses.every(clause => !rev10Ids.has(clause.id))
+    )).toBe(true);
+
+    const b1rIds = new Set<string>(CP060_B1R_SOURCE_AUTHORIZATION_CLAUSES.map(([id]) => id));
+    const b1rSurfaces = manifest.value.files
+      .filter(file => file.required_clauses.some(clause => b1rIds.has(clause.id)))
+      .map(file => `${file.surface_key}:${file.role}`)
+      .sort();
+    expect(b1rSurfaces).toEqual([
+      'canonical_specification:specification',
+      'identity_migration_skill:canonical',
+      'identity_migration_skill:deployed',
+      'identity_migration_skill:staging',
+      'installation_documentation:documentation',
+      'specification_changelog:changelog',
+    ]);
+    for (const file of manifest.value.files.filter(file =>
+      file.required_clauses.some(clause => b1rIds.has(clause.id))
+    )) {
+      const content = readFileSync(file.path, 'utf8');
+      expect(CP060_B1R_SOURCE_AUTHORIZATION_CLAUSES.every(([, clause]) => content.includes(clause))).toBe(true);
     }
   });
 
@@ -120,7 +186,11 @@ describe('CP-060 documentary and SPEC acceptance', () => {
       join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'proposal', 'pending', 'CP-060-agent-identity-migration.md'),
       'utf8',
     );
-    expect(proposal).toContain('**Status**: Rev 9');
+    expect(proposal).toContain('**Status**: Rev 10');
+    expect(proposal).toContain('| Rev 9 |');
+    expect(proposal).toContain('| Rev 10 |');
+    expect(proposal).not.toContain('Rev10 deliberately does not change those six skill copies');
+    expect(proposal).not.toContain('`agent-identity-instructions.test.ts` remains a Rev9 equality/topology test and is not modified');
     expect(proposal).toContain('nested SAMS `ad5ffeb`');
     expect(proposal).toContain('nested SAMS `597c644`');
     expect(proposal).toContain('Rev6 protected baselines');
@@ -131,6 +201,48 @@ describe('CP-060 documentary and SPEC acceptance', () => {
     expect(proposal).toContain('cda4655a930e77c6f0ac15ea56cb3c2d79b7007ab1d7cddef59bae694453b9c3');
     expect(proposal).toContain('5b3b65a3785f9ae12d0e01b0d49473e54bff0cd17354e2475034cc2f0e64f5df');
     expect(proposal).toContain('One unapproved semantic plan and digest were generated, then audit-rejected before approval; there is no approved semantic plan or digest, no prepare, snapshots/run directory, representative rehearsal, structured plan, write-capable production DB/state access, repair, execution, or mutation.');
+    const manualAcceptance = proposal.slice(
+      proposal.indexOf('### 14.3 Manual acceptance'),
+      proposal.indexOf('### 14.4 Commands'),
+    );
+    const traceability = proposal.slice(
+      proposal.indexOf('## 15. Requirements Traceability'),
+      proposal.indexOf('## 16. Implementation and Production Order'),
+    );
+    const rev10Gates = proposal.slice(
+      proposal.indexOf('### 17.1 Rev10 controlling gates and blockers'),
+      proposal.indexOf('## 18. Relationship to Prior Work and CP-061'),
+    );
+    const rev10Checkpoint = proposal.slice(proposal.indexOf('### 19.1 Rev10 current checkpoint'));
+    expect(
+      manualAcceptance.includes('semantic prepare/rehearsal approval is distinct') &&
+      !manualAcceptance.includes('exactly two future digest approvals')
+    ).toBe(true);
+    expect(
+      traceability.includes('three non-interchangeable authorities') &&
+      !traceability.includes('two approvals only')
+    ).toBe(true);
+    expect(
+      rev10Gates.includes('Git/runner format 5') &&
+      rev10Gates.includes('2,016/0, 8,688 assertions') &&
+      !rev10Gates.includes('Git/runner format 3') &&
+      !rev10Gates.includes('2,011/0, 8,493 assertions')
+    ).toBe(true);
+    expect(
+      rev10Checkpoint.includes('2,016/0 with 8,688 assertions') &&
+      rev10Checkpoint.includes('focused CLI integration 41/0 with 728 assertions') &&
+      !rev10Checkpoint.includes('2,011/0 with 8,493 assertions')
+    ).toBe(true);
+    expect([
+      'package static precommit PASS',
+      'Deployed baseline is clean at unrelated commit `50b7868209753b0c777d47f6ab11f9080dd5731a`',
+      'Canonical, staging, and deployed `sams-agent-identity-migration` skill copies are byte-equal Rev10 B-1R candidates',
+      'All three state-migration skill copies remain unchanged and byte-equal',
+    ].every(text => proposal.includes(text))).toBe(true);
+    expect(
+      proposal.includes('485c38840d0471688534c8ae5c2689a7a5da7ecda5ee32d3cbd52b769a479883') &&
+      proposal.includes('No production access or mutation has occurred.')
+    ).toBe(true);
   });
 
   test('all three read-only census reports remain byte-identical evidence', () => {

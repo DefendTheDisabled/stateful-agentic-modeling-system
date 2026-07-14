@@ -8,7 +8,7 @@
 
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import {
   AGENT_IDENTITY_MIGRATION_ID,
@@ -104,6 +104,10 @@ export interface ExecuteCp060SemanticOptions {
   runDir: string;
   approvedStructuredPlanSha256: string;
   approvedSemanticPlanSha256: string;
+}
+
+export interface ExecuteCp060FreshSemanticOptions extends ExecuteCp060SemanticOptions {
+  beforeAction: (actionId: string) => void | Promise<void>;
 }
 
 export interface Cp060RepresentativeSemanticReport {
@@ -233,7 +237,12 @@ function validateCurrentRunnerSource(authority: LoadedAuthority, allowCandidate:
   if (comparablePath(manifest.source_root) !== comparablePath(cp060ExecutingSourceRoot())) {
     throw new AgentIdentityValidationError('runner source manifest root differs from the actually executing module root');
   }
-  const observed = captureRunnerSourceManifest({ allowCandidate });
+  const observed = captureRunnerSourceManifest({
+    gitExecutable: manifest.git_executable_path,
+    expectedGitExecutableSha256: manifest.git_executable_sha256,
+    externalAuthoritySha256: manifest.external_authority_sha256,
+    allowCandidate,
+  });
   if (JSON.stringify(observed.value) !== JSON.stringify(manifest)) {
     throw new AgentIdentityValidationError('runner source revision or exact file hashes changed after prepare');
   }
@@ -1172,7 +1181,13 @@ function classifyPostCallState(input: {
   return { classification: classified.state, failureResult };
 }
 
-async function executeProduction(authority: LoadedAuthority): Promise<SemanticResults> {
+async function executeProduction(
+  authority: LoadedAuthority,
+  policy: {
+    freshOnly: boolean;
+    beforeAction?: (actionId: string) => void | Promise<void>;
+  },
+): Promise<SemanticResults> {
   const databasePaths = Object.fromEntries(
     authority.targets.value.projects.map(project => [project.project_name, project.db_path]),
   ) as Record<ApprovedAgentIdentityProject, string>;
@@ -1199,6 +1214,13 @@ async function executeProduction(authority: LoadedAuthority): Promise<SemanticRe
   // Recovery classification is deliberately before initial-only preflight and
   // before importing any governed-write module.
   const prefix = classifyExactExecutionPrefix(authority);
+  if (policy.freshOnly && (
+    !prefix.initialRun ||
+    prefix.recoveredByActionId.size !== 0 ||
+    prefix.metadataIncompleteActionId !== null
+  )) {
+    throw new AgentIdentityValidationError('production semantic stage requires a fresh exact pre-semantic state; replay/recovery is forbidden');
+  }
   if (prefix.initialRun) {
     const preflight = preflightSemanticPlanDatabases({
       semanticPlanBytes: authority.semanticPlan.bytes,
@@ -1216,6 +1238,14 @@ async function executeProduction(authority: LoadedAuthority): Promise<SemanticRe
 
   const attemptDirectory = join(authority.runDir, 'results', 'semantic');
   mkdirSync(attemptDirectory, { recursive: true });
+  if (policy.freshOnly) {
+    if (existsSync(join(authority.runDir, 'semantic-results.json'))) {
+      throw new AgentIdentityValidationError('production semantic stage rejects an existing semantic-results.json');
+    }
+    if (readdirSync(attemptDirectory).length !== 0) {
+      throw new AgentIdentityValidationError('production semantic stage rejects prior semantic attempt evidence');
+    }
+  }
   const priorEvidence = readCp060AttemptEvidenceDirectory({ directory: attemptDirectory, allowEmpty: true });
   assertAttemptAuthority(authority, priorEvidence.attempts);
   const priorRunIds = new Set(priorEvidence.attempts.map(attempt => attempt.run_id));
@@ -1225,7 +1255,7 @@ async function executeProduction(authority: LoadedAuthority): Promise<SemanticRe
   // environment, source, digest, target, prior-evidence, and structured gate
   // above has passed.
   const core = await import('../write/tools.js');
-  const runId = priorEvidence.attempts[0]?.run_id ?? crypto.randomUUID();
+  const runId = policy.freshOnly ? crypto.randomUUID() : priorEvidence.attempts[0]?.run_id ?? crypto.randomUUID();
   const executionId = crypto.randomUUID();
   const processEvidence = { pid: process.pid, process_started_at: processStartTimestamp() };
   const afterBarriers: SemanticResults['barrier_after'] = [];
@@ -1234,6 +1264,7 @@ async function executeProduction(authority: LoadedAuthority): Promise<SemanticRe
   let attemptOrder = priorEvidence.attempts.length;
 
   for (const compiled of authority.packet.value.ordered_actions) {
+    await policy.beforeAction?.(compiled.action_id);
     const projectName = compiled.project_name;
     const target = targetsByName.get(projectName)!;
     const project = projectsByName.get(projectName)!;
@@ -1435,13 +1466,25 @@ async function executeProduction(authority: LoadedAuthority): Promise<SemanticRe
   return assembled;
 }
 
-/** Production entry point used only by the CP-060 CLI. */
+/** Recovery-capable entry retained only behind the CLI's fixture-only guard. */
 export async function executeCp060SemanticMigration(
   options: ExecuteCp060SemanticOptions,
 ): Promise<SemanticResults> {
   const authority = loadAuthority(options);
   validateCurrentRunnerSource(authority, false);
-  return executeProduction(authority);
+  return executeProduction(authority, { freshOnly: false });
+}
+
+/** Fresh-only production entry used by the one-shot CLI production stage. */
+export async function executeCp060FreshSemanticMigration(
+  options: ExecuteCp060FreshSemanticOptions,
+): Promise<SemanticResults> {
+  const authority = loadAuthority(options);
+  validateCurrentRunnerSource(authority, false);
+  return executeProduction(authority, {
+    freshOnly: true,
+    beforeAction: options.beforeAction,
+  });
 }
 
 /**

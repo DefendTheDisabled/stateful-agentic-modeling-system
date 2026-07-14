@@ -1,24 +1,28 @@
 /**
  * CP-060 Phase 2C/3 CLI, rehearsal, and semantic-contract integration tests.
- * Every database and path is disposable and created under this test directory.
+ * Every database and path is disposable and created under a unique system-temp root.
  */
 
-import { describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { afterAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import {
   copyFileSync,
   cpSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
+import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { openFederation } from '../../src/core/federation.js';
 import { applySchema } from '../../src/core/schema.js';
@@ -59,6 +63,7 @@ import {
   serializeDeterministicJson,
   serializeSemanticResults,
   sha256ExactBytes,
+  sha256ExactFile,
   validateSemanticPlanAgainstTargets,
   verifyFullStructuredProject,
   verifySemanticDatabase,
@@ -77,6 +82,19 @@ import {
   executeCp060SemanticMigration,
 } from '../../src/migration/agent-identity-semantic-executor.js';
 import {
+  CP060_PRODUCTION_ARTIFACT_PATHS,
+  CP060_PRODUCTION_PROJECT_ROOTS,
+  Cp060ExternalAuthorityArtifactSchema,
+  PrepareFailureArtifactSchema,
+  assertCp060FixtureOnlyAuthority,
+  parseCp060ExternalAuthorityArtifact,
+  parsePrepareFailureArtifact,
+  finalizeCp060CanonicalArtifact,
+  writeCp060CanonicalArtifactWithSidecar,
+  type Cp060PackageAuthority,
+  type Cp060ValidatedExternalAuthority,
+} from '../../src/migration/agent-identity-production.js';
+import {
   closeExactSnapshotConnection,
   inspectOpenDatabaseForExactSnapshot,
   openExistingDatabaseForExactSnapshot,
@@ -87,7 +105,12 @@ import {
   runAgentIdentityCli,
 } from '../../src/cli/agent-identity-migration.js';
 
-const TEST_PARENT = resolve(import.meta.dir);
+const TEST_PARENT = mkdtempSync(join(tmpdir(), 'sams-cp060-suite-'));
+const GIT_EXECUTABLE = realpathSync(Bun.which('git') ?? (() => { throw new Error('Git executable not found'); })());
+const TEST_APPROVED_BUN_EXECUTABLE_PATH = String.raw`C:\Users\Sean\AppData\Roaming\npm\node_modules\bun\bin\bun.exe`;
+const TEST_APPROVED_BUN_EXECUTABLE_SHA256 = '648b29d72198fabde1300863f9ea0511f186d3a7996db12aa5a33ecddb3a9b0d' as const;
+const TEST_APPROVED_GIT_EXECUTABLE_PATH = String.raw`C:\Program Files\Git\cmd\git.exe`;
+const TEST_APPROVED_GIT_EXECUTABLE_SHA256 = '34a408843194be320d8a87a3c12cd5c7d2e08d03b24567a41db32e21d12569d2' as const;
 const PROJECT_NAMES = ['state-model', 'opencode-pr', 'context-management', 'agentic-design'] as const;
 type ProjectName = typeof PROJECT_NAMES[number];
 const PROJECT_ENTRY_SEQUENCE: Record<ProjectName, number> = {
@@ -117,6 +140,55 @@ const CURRENT_PLAN_BOUND_GPT_BASELINES: Record<ProjectName, number> = {
   'opencode-pr': 9,
   'context-management': 0,
   'agentic-design': 1,
+};
+const TEST_EXTERNAL_ARTIFACT = finalizeCp060CanonicalArtifact(Cp060ExternalAuthorityArtifactSchema.parse({
+  format_version: 1,
+  migration_id: AGENT_IDENTITY_MIGRATION_ID,
+  artifact_type: 'external-authority',
+  parent_root: String.raw`C:\ai-work\DTD\state-model`,
+  approved_package_commit: 'a'.repeat(40),
+  package_manifest_path: String.raw`C:\ai-work\DTD\state-model\Artifacts_Agents\migration\cp-060\prepare-package\package-manifest.json`,
+  package_manifest_sha256: 'b'.repeat(64),
+  package_trust_tag: 'cp060-fixture-trust-v1',
+  spec_tag: 'spec-v0.21.60',
+  spec_commit: '6f948f1c85deedf03b9bd211ee8f366df30304d8',
+  nested_source_root: String.raw`C:\ai-work\DTD\state-model\sams`,
+  nested_source_commit: 'c'.repeat(40),
+  deployed_config_root: String.raw`C:\ai-work\DTD\test-home\config\opencode`,
+  deployed_config_commit: 'f87856fc1f57aaf198c3df80b095349293c62991',
+  runtime_manifest_path: String.raw`C:\ai-work\DTD\state-model\Artifacts_Agents\migration\cp-060\prepare-package\runtime-manifest.json`,
+  runtime_manifest_sha256: 'd'.repeat(64),
+  bun_executable_path: TEST_APPROVED_BUN_EXECUTABLE_PATH,
+  bun_executable_sha256: TEST_APPROVED_BUN_EXECUTABLE_SHA256,
+  git_executable_path: TEST_APPROVED_GIT_EXECUTABLE_PATH,
+  git_executable_sha256: TEST_APPROVED_GIT_EXECUTABLE_SHA256,
+  xdg_config_home: String.raw`C:\ai-work\DTD\test-home\config`,
+  sams_debug: '',
+  runtime_flags_verified: true,
+  package_files_verified: true,
+  tracked_blob_equality_verified: true,
+  repository_cleanliness_verified: true,
+}), Cp060ExternalAuthorityArtifactSchema);
+const TEST_PACKAGE_AUTHORITY: Cp060PackageAuthority = {
+  approved_package_commit: 'a'.repeat(40),
+  package_manifest_path: TEST_EXTERNAL_ARTIFACT.value.package_manifest_path,
+  package_manifest_sha256: 'b'.repeat(64),
+  package_trust_tag: 'cp060-fixture-trust-v1',
+  runtime_manifest_path: TEST_EXTERNAL_ARTIFACT.value.runtime_manifest_path,
+  runtime_manifest_sha256: 'd'.repeat(64),
+  bun_executable_path: TEST_APPROVED_BUN_EXECUTABLE_PATH,
+  bun_executable_sha256: TEST_APPROVED_BUN_EXECUTABLE_SHA256,
+  git_executable_path: TEST_APPROVED_GIT_EXECUTABLE_PATH,
+  git_executable_sha256: TEST_APPROVED_GIT_EXECUTABLE_SHA256,
+  nested_source_root: TEST_EXTERNAL_ARTIFACT.value.nested_source_root,
+  nested_source_commit: TEST_EXTERNAL_ARTIFACT.value.nested_source_commit,
+  deployed_config_root: TEST_EXTERNAL_ARTIFACT.value.deployed_config_root,
+  deployed_config_commit: TEST_EXTERNAL_ARTIFACT.value.deployed_config_commit,
+  external_authority_sha256: TEST_EXTERNAL_ARTIFACT.sha256,
+};
+const TEST_EXTERNAL_AUTHORITY: Cp060ValidatedExternalAuthority = {
+  artifact: TEST_EXTERNAL_ARTIFACT,
+  packageAuthority: TEST_PACKAGE_AUTHORITY,
 };
 
 setDefaultTimeout(60_000);
@@ -164,7 +236,10 @@ function removeAgentIdentityFixtureRoots(): void {
       if ((error as NodeJS.ErrnoException).code !== 'EBUSY') throw error;
     }
   }
+  rmSync(TEST_PARENT, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
+
+afterAll(removeAgentIdentityFixtureRoots);
 
 function stampSchemaVersion(db: Database, version = 10): void {
   for (let current = 1; current <= version; current++) {
@@ -786,6 +861,16 @@ function prepareArgs(fixture: CliFixture): ReturnType<typeof parseAgentIdentityC
     '--semantic-plan', fixture.semanticPlanPath,
     '--approve-semantic-plan-sha256', fixture.semanticPlanSha256,
     '--run-dir', fixture.runDir,
+    '--package-manifest', TEST_PACKAGE_AUTHORITY.package_manifest_path,
+    '--approve-package-manifest-sha256', TEST_PACKAGE_AUTHORITY.package_manifest_sha256,
+    '--approved-package-commit', TEST_PACKAGE_AUTHORITY.approved_package_commit,
+    '--package-trust-tag', TEST_PACKAGE_AUTHORITY.package_trust_tag,
+    '--runtime-manifest', TEST_PACKAGE_AUTHORITY.runtime_manifest_path,
+    '--approve-runtime-manifest-sha256', TEST_PACKAGE_AUTHORITY.runtime_manifest_sha256,
+    '--bun-executable', TEST_PACKAGE_AUTHORITY.bun_executable_path,
+    '--approve-bun-executable-sha256', TEST_PACKAGE_AUTHORITY.bun_executable_sha256,
+    '--git-executable', GIT_EXECUTABLE,
+    '--approve-git-executable-sha256', TEST_PACKAGE_AUTHORITY.git_executable_sha256,
   ]);
 }
 
@@ -793,6 +878,7 @@ async function prepareFixture(fixture: CliFixture): Promise<string> {
   const result = await runAgentIdentityCli(prepareArgs(fixture), {
     allowCandidateSourceForPrepare: true,
     documentaryDeployedConfigRootForPrepare: fixture.deployedConfigRoot,
+    externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
   });
   expect(result.status).toBe('PASS');
   return String((result.details as { plan_sha256: string }).plan_sha256);
@@ -804,7 +890,9 @@ async function createCleanCommittedRuntime(
 ): Promise<{
   root: string;
   cli: typeof import('../../src/cli/agent-identity-migration.js');
+  productionConsole: typeof import('../../src/cli/internal/agent-identity-production-console.js');
   migration: typeof import('../../src/migration/agent-identity.js');
+  production: typeof import('../../src/migration/agent-identity-production.js');
   write: typeof import('../../src/write/tools.js');
 }> {
   const sourceRoot = resolve(import.meta.dir, '..', '..');
@@ -814,22 +902,141 @@ async function createCleanCommittedRuntime(
   for (const name of ['package.json', 'tsconfig.json']) {
     if (existsSync(join(sourceRoot, name))) copyFileSync(join(sourceRoot, name), join(runtimeRoot, name));
   }
+  // The runtime imports through a Windows junction. Git treats the junction
+  // itself as a file-like entry, so the slash-suffixed directory pattern did
+  // not ignore it and the whole-repository source-authority check correctly
+  // rejected the fixture as dirty. Ignore the junction entry itself and place
+  // it before the fixture commit so cleanliness is established deliberately.
+  writeFileSync(join(runtimeRoot, '.gitignore'), 'node_modules\n');
   transformSource?.(runtimeRoot);
+  symlinkSync(join(sourceRoot, 'node_modules'), join(runtimeRoot, 'node_modules'), 'junction');
   const git = (...args: string[]): void => {
     const result = Bun.spawnSync({
-      cmd: ['git', ...args], cwd: runtimeRoot, stdout: 'pipe', stderr: 'pipe',
+      cmd: [GIT_EXECUTABLE, ...args], cwd: runtimeRoot, stdout: 'pipe', stderr: 'pipe',
       env: { ...process.env, GIT_AUTHOR_NAME: 'CP060 Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'CP060 Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' },
     });
     if (result.exitCode !== 0) throw new Error(new TextDecoder().decode(result.stderr));
   };
   git('init', '--quiet');
-  git('add', 'src', 'package.json', 'tsconfig.json');
+  // The governed runner-source capture disables system and global Git config.
+  // Pin the fixture repository's conversion/platform settings locally before
+  // staging so the authority check observes the same bytes and semantics that
+  // created the commit, independent of the test runner's ambient Git config.
+  git('config', 'core.autocrlf', 'false');
+  git('config', 'core.safecrlf', 'false');
+  git('config', 'core.filemode', 'false');
+  git('config', 'core.symlinks', 'false');
+  git('add', 'src', 'package.json', 'tsconfig.json', '.gitignore');
   git('commit', '--quiet', '-m', 'fixture runtime');
+  const status = Bun.spawnSync({
+    cmd: [GIT_EXECUTABLE, 'status', '--porcelain=v1', '--untracked-files=all'], cwd: runtimeRoot,
+    stdout: 'pipe', stderr: 'pipe',
+  });
+  if (status.exitCode !== 0) throw new Error(new TextDecoder().decode(status.stderr));
+  if (new TextDecoder().decode(status.stdout).trim().length > 0) {
+    throw new Error('clean-runtime fixture is dirty after its authority commit');
+  }
   const nonce = crypto.randomUUID();
   const cli = await import(`${pathToFileURL(join(runtimeRoot, 'src', 'cli', 'agent-identity-migration.ts')).href}?${nonce}`);
+  const productionConsole = await import(`${pathToFileURL(join(runtimeRoot, 'src', 'cli', 'internal', 'agent-identity-production-console.ts')).href}?${nonce}`);
   const migration = await import(`${pathToFileURL(join(runtimeRoot, 'src', 'migration', 'agent-identity.ts')).href}?${nonce}`);
+  const production = await import(`${pathToFileURL(join(runtimeRoot, 'src', 'migration', 'agent-identity-production.ts')).href}?${nonce}`);
   const write = await import(`${pathToFileURL(join(runtimeRoot, 'src', 'write', 'tools.ts')).href}?${nonce}`);
-  return { root: runtimeRoot, cli, migration, write };
+  const postImportStatus = Bun.spawnSync({
+    cmd: [GIT_EXECUTABLE, 'status', '--porcelain=v1', '--untracked-files=all'], cwd: runtimeRoot,
+    stdout: 'pipe', stderr: 'pipe',
+  });
+  if (postImportStatus.exitCode !== 0) throw new Error(new TextDecoder().decode(postImportStatus.stderr));
+  const postImportDirty = new TextDecoder().decode(postImportStatus.stdout).trim();
+  if (postImportDirty.length > 0) {
+    throw new Error(`clean-runtime fixture became dirty after module import: ${postImportDirty}`);
+  }
+  return { root: runtimeRoot, cli, productionConsole, migration, production, write };
+}
+
+function writePreparedReviewForRuntime(
+  fixture: CliFixture,
+  runtime: Awaited<ReturnType<typeof createCleanCommittedRuntime>>,
+  packageAuthority: Cp060PackageAuthority = TEST_PACKAGE_AUTHORITY,
+): ReturnType<typeof runtime.production.writeCp060CanonicalArtifactWithSidecar> {
+  const compiled = runtime.production.compileCp060PreparedReviewArtifact({
+    runDir: fixture.runDir,
+    reviewedAt: '2026-07-13T12:00:00-06:00',
+    packageAuthority,
+  });
+  return runtime.production.writeCp060CanonicalArtifactWithSidecar({
+    path: join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.preparedReview),
+    sidecarPath: join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.preparedReviewSidecar),
+    value: compiled.value,
+    schema: runtime.production.PreparedReviewArtifactSchema,
+  });
+}
+
+function productionArgsForRuntime(
+  fixture: CliFixture,
+  runtime: Awaited<ReturnType<typeof createCleanCommittedRuntime>>,
+  planSha256: string,
+  preparedReviewSha256: string,
+  packageAuthority: Cp060PackageAuthority = TEST_PACKAGE_AUTHORITY,
+): ReturnType<typeof runtime.cli.parseAgentIdentityCliArgs> {
+  return runtime.cli.parseAgentIdentityCliArgs([
+    'apply',
+    '--plan', join(fixture.runDir, 'plan.json'),
+    '--approve-plan-sha256', planSha256,
+    '--stage', 'production',
+    '--semantic-plan', fixture.semanticPlanPath,
+    '--approve-semantic-plan-sha256', fixture.semanticPlanSha256,
+    '--prepared-review', join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.preparedReview),
+    '--approve-prepared-review-sha256', preparedReviewSha256,
+    '--approved-package-commit', packageAuthority.approved_package_commit,
+    '--approved-package-manifest-sha256', packageAuthority.package_manifest_sha256,
+    '--package-trust-tag', packageAuthority.package_trust_tag,
+    '--package-manifest', packageAuthority.package_manifest_path,
+    '--runtime-manifest', packageAuthority.runtime_manifest_path,
+    '--approve-runtime-manifest-sha256', packageAuthority.runtime_manifest_sha256,
+    '--bun-executable', packageAuthority.bun_executable_path,
+    '--approve-bun-executable-sha256', packageAuthority.bun_executable_sha256,
+    '--git-executable', packageAuthority.git_executable_path,
+    '--approve-git-executable-sha256', packageAuthority.git_executable_sha256,
+    '--live',
+    '--fixture-test-only',
+  ]);
+}
+
+interface ProductionFixtureConsoleOptions {
+  terminal?: Partial<import('../../src/cli/internal/agent-identity-production-console.js').Cp060ProductionTerminalState>;
+  respond?: (
+    prompt: import('../../src/cli/internal/agent-identity-production-console.js').Cp060ProductionChallengePrompt,
+  ) => string | Promise<string>;
+  events?: Array<import('../../src/cli/internal/agent-identity-production-console.js').Cp060FixtureProductionEvent>;
+  prompts?: Array<import('../../src/cli/internal/agent-identity-production-console.js').Cp060ProductionChallengePrompt>;
+}
+
+async function runProductionFixture(
+  runtime: Awaited<ReturnType<typeof createCleanCommittedRuntime>>,
+  command: ReturnType<typeof runtime.cli.parseAgentIdentityCliArgs>,
+  internal: Parameters<typeof runtime.cli.runAgentIdentityCli>[1] = {},
+  options: ProductionFixtureConsoleOptions = {},
+): Promise<Awaited<ReturnType<typeof runtime.cli.runAgentIdentityCli>>> {
+  const terminal = {
+    stdinAttached: true,
+    stdoutAttached: true,
+    stdinIsTty: true,
+    stdoutIsTty: true,
+    stdinIsCharacterDevice: true,
+    stdoutIsCharacterDevice: true,
+    ...options.terminal,
+  };
+  return runtime.productionConsole.withCp060FixtureProductionConsoleForTest({
+    console: {
+      terminal,
+      async displayAndReadExactResponse(prompt) {
+        options.prompts?.push(prompt);
+        return await (options.respond?.(prompt) ?? prompt.expectedResponse);
+      },
+    },
+    onEvent: event => { options.events?.push(event); },
+  }, () => runtime.cli.runAgentIdentityCli(command, internal));
 }
 
 function installLegacyStoredHashNormalizationProbe(runtimeRoot: string): void {
@@ -1730,6 +1937,18 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
   test('prepare creates five snapshots and runs the manifest-only full rehearsal lifecycle', async () => {
     const fixture = await createFixture();
     const planSha = await prepareFixture(fixture);
+    const externalPath = join(fixture.runDir, CP060_PRODUCTION_ARTIFACT_PATHS.externalAuthority);
+    const externalBytes = readFileSync(externalPath);
+    const external = parseCp060ExternalAuthorityArtifact(externalBytes);
+    expect(external.sha256).toBe(TEST_EXTERNAL_ARTIFACT.sha256);
+    expect(external.bytes).toEqual(TEST_EXTERNAL_ARTIFACT.bytes);
+    expect(readFileSync(join(fixture.runDir, CP060_PRODUCTION_ARTIFACT_PATHS.externalAuthoritySidecar), 'utf8'))
+      .toBe(`${external.sha256}\n`);
+    const preparedRunner = parseRunnerSourceManifest(readFileSync(join(fixture.runDir, 'runner-source.json')));
+    expect(preparedRunner.value.format_version).toBe(5);
+    expect(preparedRunner.value.external_authority_sha256).toBe(external.sha256);
+    const preparedPlan = parseStructuredPlan(readFileSync(join(fixture.runDir, 'plan.json')));
+    expect(preparedPlan.value.runner_source_sha256).toBe(preparedRunner.sha256);
     expect(existsSync(join(fixture.runDir, 'snapshots', 'federation.db'))).toBe(true);
     for (const name of PROJECT_NAMES) {
       expect(existsSync(join(fixture.runDir, 'snapshots', `${name}.sams.db`))).toBe(true);
@@ -1788,18 +2007,24 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
   test('prepare refuses stale run directories, wrong digest, and reviewed Markdown mismatch without snapshots', async () => {
     const stale = await createFixture();
     mkdirSync(stale.runDir);
-    await expect(runAgentIdentityCli(prepareArgs(stale))).rejects.toThrow('absent run directory');
+    await expect(runAgentIdentityCli(prepareArgs(stale), {
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    })).rejects.toThrow('absent run directory');
 
     const digest = await createFixture();
     const wrong = prepareArgs(digest);
     if (wrong.command !== 'prepare') throw new Error('unexpected command');
     wrong.approvedSemanticPlanSha256 = '0'.repeat(64);
-    await expect(runAgentIdentityCli(wrong)).rejects.toThrow('approved digest');
+    await expect(runAgentIdentityCli(wrong, {
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    })).rejects.toThrow('approved digest');
     expect(existsSync(digest.runDir)).toBe(false);
 
     const markdown = await createFixture();
     writeFileSync(join(markdown.root, 'approved-semantic-plan.md'), '# altered\n');
-    await expect(runAgentIdentityCli(prepareArgs(markdown))).rejects.toThrow('Markdown');
+    await expect(runAgentIdentityCli(prepareArgs(markdown), {
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    })).rejects.toThrow('Markdown');
     expect(existsSync(markdown.runDir)).toBe(false);
   }, 20_000);
 
@@ -1810,7 +2035,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     for (const project of PROJECT_NAMES) {
       const result = await runAgentIdentityCli(parseAgentIdentityCliArgs([
         'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
-        '--stage', 'structured', '--project', project, '--live',
+        '--stage', 'structured', '--project', project, '--live', '--fixture-test-only',
       ]));
       expect(result.status).toBe('PASS');
     }
@@ -1829,12 +2054,12 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     }
     const rollback = await runAgentIdentityCli(parseAgentIdentityCliArgs([
       'rollback', '--plan', planPath, '--approve-plan-sha256', planSha,
-      '--project', 'state-model', '--live',
+      '--project', 'state-model', '--live', '--fixture-test-only',
     ]));
     expect((rollback.details as { result: { outcome: string } }).result.outcome).toBe('ROLLED_BACK');
     const noOp = await runAgentIdentityCli(parseAgentIdentityCliArgs([
       'rollback', '--plan', planPath, '--approve-plan-sha256', planSha,
-      '--project', 'state-model', '--live',
+      '--project', 'state-model', '--live', '--fixture-test-only',
     ]));
     expect((noOp.details as { result: { outcome: string } }).result.outcome).toBe('ALREADY_ROLLED_BACK');
   });
@@ -1848,7 +2073,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     writeFileSync(planPath, alteredPlan);
     await expect(runAgentIdentityCli(parseAgentIdentityCliArgs([
       'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
-      '--stage', 'structured', '--project', 'state-model', '--live',
+      '--stage', 'structured', '--project', 'state-model', '--live', '--fixture-test-only',
     ]))).rejects.toThrow('approved digest');
 
     const rehearsal = await createFixture();
@@ -1859,7 +2084,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     writeFileSync(reportPath, serializeDeterministicJson(report));
     await expect(runAgentIdentityCli(parseAgentIdentityCliArgs([
       'apply', '--plan', join(rehearsal.runDir, 'plan.json'),
-      '--approve-plan-sha256', rehearsalPlanSha, '--stage', 'structured', '--project', 'state-model', '--live',
+      '--approve-plan-sha256', rehearsalPlanSha, '--stage', 'structured', '--project', 'state-model', '--live', '--fixture-test-only',
     ]))).rejects.toThrow('rehearsal PASS report');
   }, 20_000);
 
@@ -2380,14 +2605,18 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     expect(editedArtifact.sha256).not.toBe(fixture.semanticPlanSha256);
     writeFileSync(fixture.semanticPlanPath, editedArtifact.bytes);
     writeFileSync(join(fixture.root, 'approved-semantic-plan.md'), editedArtifact.markdownBytes);
-    await expect(runAgentIdentityCli(prepareArgs(fixture))).rejects.toThrow('approved digest');
+    await expect(runAgentIdentityCli(prepareArgs(fixture), {
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    })).rejects.toThrow('approved digest');
     expect(existsSync(fixture.runDir)).toBe(false);
 
     const rejectedDigest = await createFixture();
     const rejectedDigestArgs = prepareArgs(rejectedDigest);
     if (rejectedDigestArgs.command !== 'prepare') throw new Error('unexpected command');
     rejectedDigestArgs.approvedSemanticPlanSha256 = REJECTED_REV8_SEMANTIC_PLAN_SHA256;
-    await expect(runAgentIdentityCli(rejectedDigestArgs)).rejects.toThrow('approved digest');
+    await expect(runAgentIdentityCli(rejectedDigestArgs, {
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    })).rejects.toThrow('approved digest');
     expect(existsSync(rejectedDigest.runDir)).toBe(false);
 
     const rejectedSource = await createFixture();
@@ -2398,7 +2627,9 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     const rejectedSourceArgs = prepareArgs(rejectedSource);
     if (rejectedSourceArgs.command !== 'prepare') throw new Error('unexpected command');
     rejectedSourceArgs.approvedSemanticPlanSha256 = sha256ExactBytes(rejectedSourceBytes);
-    await expect(runAgentIdentityCli(rejectedSourceArgs)).rejects.toThrow();
+    await expect(runAgentIdentityCli(rejectedSourceArgs, {
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    })).rejects.toThrow();
     expect(existsSync(rejectedSource.runDir)).toBe(false);
   });
 
@@ -3157,7 +3388,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     const planPath = join(fixture.runDir, 'plan.json');
     await runAgentIdentityCli(parseAgentIdentityCliArgs([
       'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
-      '--stage', 'structured', '--project', project.name, '--live',
+      '--stage', 'structured', '--project', project.name, '--live', '--fixture-test-only',
     ]));
     const verify = () => verifyFullStructuredProject({
       planBytes: readFileSync(planPath),
@@ -3219,7 +3450,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     for (const project of PROJECT_NAMES) {
       await runAgentIdentityCli(parseAgentIdentityCliArgs([
         'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
-        '--stage', 'structured', '--project', project, '--live',
+        '--stage', 'structured', '--project', project, '--live', '--fixture-test-only',
       ]));
     }
     const results = applySemanticFixture(fixture);
@@ -3250,13 +3481,14 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     }
   });
 
-  test('real committed-source CLI executes semantic packet in total order and independent Full passes', async () => {
+  test('real committed-source CLI executes semantic packet in total order and source-integrated Full passes', async () => {
     const fixture = await createFixture();
     authorizeBootstrapDecision(fixture);
     writeDocumentContractFixture(fixture);
     const runtime = await createCleanCommittedRuntime(fixture);
     const prepared = await runtime.cli.runAgentIdentityCli(prepareArgs(fixture), {
       documentaryDeployedConfigRootForPrepare: fixture.deployedConfigRoot,
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
     });
     expect(prepared.status).toBe('PASS');
     const planSha = String((prepared.details as { plan_sha256: string }).plan_sha256);
@@ -3264,13 +3496,13 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     for (const project of PROJECT_NAMES) {
       await runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
         'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
-        '--stage', 'structured', '--project', project, '--live',
+        '--stage', 'structured', '--project', project, '--live', '--fixture-test-only',
       ]));
     }
     const applied = await runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
       'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
       '--stage', 'semantic', '--semantic-plan', fixture.semanticPlanPath,
-      '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live',
+      '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live', '--fixture-test-only',
     ]));
     const semantic = applied.details as SemanticResults;
     expect(semantic.director_attribution).toEqual(EXPECTED_DIRECTOR_ATTRIBUTION);
@@ -3725,6 +3957,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     const legacy = legacyStoredHashUpdate(fixture.semanticPlan);
     const prepared = await runtime.cli.runAgentIdentityCli(prepareArgs(fixture), {
       documentaryDeployedConfigRootForPrepare: fixture.deployedConfigRoot,
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
     });
     expect(prepared.status).toBe('PASS');
     const planSha = String((prepared.details as { plan_sha256: string }).plan_sha256);
@@ -3748,7 +3981,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     for (const project of PROJECT_NAMES) {
       await runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
         'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
-        '--stage', 'structured', '--project', project, '--live',
+        '--stage', 'structured', '--project', project, '--live', '--fixture-test-only',
       ]));
     }
     const stateModel = fixture.projects.find(project => project.name === 'state-model')!;
@@ -3769,7 +4002,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     const applied = await runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
       'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
       '--stage', 'semantic', '--semantic-plan', fixture.semanticPlanPath,
-      '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live',
+      '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live', '--fixture-test-only',
     ]));
     const semantic = applied.details as SemanticResults;
     expect(semantic.director_attribution).toEqual(EXPECTED_DIRECTOR_ATTRIBUTION);
@@ -3822,7 +4055,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     const recovered = await runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
       'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
       '--stage', 'semantic', '--semantic-plan', fixture.semanticPlanPath,
-      '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live',
+      '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live', '--fixture-test-only',
     ]));
     const recoveredSemantic = recovered.details as SemanticResults;
     expect(recoveredSemantic.director_attribution).toEqual(EXPECTED_DIRECTOR_ATTRIBUTION);
@@ -3891,19 +4124,20 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     }
   }, 120_000);
 
-  test('production executor recovers exact UPDATE prefix and narrow SUPERSEDE follow-up without duplicate calls', async () => {
+  test('fixture-only direct semantic executor preserves exact UPDATE and narrow SUPERSEDE recovery without duplicate calls', async () => {
     const fixture = await createFixture();
     writeDocumentContractFixture(fixture);
     const runtime = await createCleanCommittedRuntime(fixture);
     const prepared = await runtime.cli.runAgentIdentityCli(prepareArgs(fixture), {
       documentaryDeployedConfigRootForPrepare: fixture.deployedConfigRoot,
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
     });
     const planSha = String((prepared.details as { plan_sha256: string }).plan_sha256);
     const planPath = join(fixture.runDir, 'plan.json');
     for (const project of PROJECT_NAMES) {
       await runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
         'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
-        '--stage', 'structured', '--project', project, '--live',
+        '--stage', 'structured', '--project', project, '--live', '--fixture-test-only',
       ]));
     }
     const packet = JSON.parse(readFileSync(join(fixture.runDir, 'semantic-execution-input.json'), 'utf8')) as {
@@ -3944,7 +4178,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     await expect(runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
       'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
       '--stage', 'semantic', '--semantic-plan', fixture.semanticPlanPath,
-      '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live',
+      '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live', '--fixture-test-only',
     ]))).rejects.toThrow('predecessor invalid/expired/modified timestamp footprint mismatch');
     const stillBase = new Database(project.dbPath, { readwrite: true });
     expect(stillBase.query<{ version: number }, [string]>('SELECT version FROM state_entries WHERE entry_id=?')
@@ -3956,7 +4190,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     const applied = await runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
       'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
       '--stage', 'semantic', '--semantic-plan', fixture.semanticPlanPath,
-      '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live',
+      '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live', '--fixture-test-only',
     ]));
     const semantic = applied.details as SemanticResults;
     for (const action of prefix.slice(0, -1)) {
@@ -3993,7 +4227,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     const rerun = await runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
       'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
       '--stage', 'semantic', '--semantic-plan', fixture.semanticPlanPath,
-      '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live',
+      '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live', '--fixture-test-only',
     ]));
     const rerunResults = (rerun.details as SemanticResults).results.filter(result =>
       result.disposition === 'SUPERSEDE' || result.disposition === 'BOOTSTRAP'
@@ -4009,13 +4243,14 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       const runtime = await createCleanCommittedRuntime(fixture, installCp060UpdateFailureProbe);
       const prepared = await runtime.cli.runAgentIdentityCli(prepareArgs(fixture), {
         documentaryDeployedConfigRootForPrepare: fixture.deployedConfigRoot,
+        externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
       });
       const planSha = String((prepared.details as { plan_sha256: string }).plan_sha256);
       const planPath = join(fixture.runDir, 'plan.json');
       for (const project of PROJECT_NAMES) {
         await runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
           'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
-          '--stage', 'structured', '--project', project, '--live',
+          '--stage', 'structured', '--project', project, '--live', '--fixture-test-only',
         ]));
       }
       process.env.CP060_TEST_UPDATE_FAILURE = mode;
@@ -4023,7 +4258,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
         await expect(runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
           'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
           '--stage', 'semantic', '--semantic-plan', fixture.semanticPlanPath,
-          '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live',
+          '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live', '--fixture-test-only',
         ]))).rejects.toThrow();
         if (mode === 'before') {
           // The second failure is the actual recovery-follow-up path: the base
@@ -4031,13 +4266,13 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
           await expect(runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
             'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
             '--stage', 'semantic', '--semantic-plan', fixture.semanticPlanPath,
-            '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live',
+            '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live', '--fixture-test-only',
           ]))).rejects.toThrow();
           process.env.CP060_TEST_UPDATE_FAILURE = 'after';
           await expect(runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
             'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
             '--stage', 'semantic', '--semantic-plan', fixture.semanticPlanPath,
-            '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live',
+            '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live', '--fixture-test-only',
           ]))).rejects.toThrow();
         }
       } finally {
@@ -4075,7 +4310,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       const recovered = await runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
         'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
         '--stage', 'semantic', '--semantic-plan', fixture.semanticPlanPath,
-        '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live',
+        '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live', '--fixture-test-only',
       ]));
       const results = recovered.details as SemanticResults;
       expect(results.attempts.length).toBeGreaterThan(32);
@@ -4128,7 +4363,11 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
   test('source root, candidate source, packet cross-binding, and live file identity gates fail before writes', async () => {
     const fixture = await createFixture();
     const planSha = await prepareFixture(fixture);
-    expect(() => captureRunnerSourceManifest({ sourceRoot: fixture.root, allowCandidate: true }))
+    expect(() => captureRunnerSourceManifest({
+      gitExecutable: GIT_EXECUTABLE,
+      sourceRoot: fixture.root,
+      allowCandidate: true,
+    }))
       .toThrow('actually executing module root');
     await expect(executeCp060SemanticMigration({
       runDir: fixture.runDir,
@@ -4180,7 +4419,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     copyFileSync(replacement, liveProject.dbPath);
     await expect(runAgentIdentityCli(parseAgentIdentityCliArgs([
       'apply', '--plan', join(fixture.runDir, 'plan.json'), '--approve-plan-sha256', planSha,
-      '--stage', 'structured', '--project', liveProject.name, '--live',
+      '--stage', 'structured', '--project', liveProject.name, '--live', '--fixture-test-only',
     ]))).rejects.toThrow('file identity');
   }, 30_000);
 
@@ -4189,15 +4428,748 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     const runtime = await createCleanCommittedRuntime(fixture);
     const prepared = await runtime.cli.runAgentIdentityCli(prepareArgs(fixture), {
       documentaryDeployedConfigRootForPrepare: fixture.deployedConfigRoot,
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
     });
     const planSha = String((prepared.details as { plan_sha256: string }).plan_sha256);
     const transitive = join(runtime.root, 'src', 'utils', 'math.ts');
     writeFileSync(transitive, `${readFileSync(transitive, 'utf8')}\n// dirty transitive fixture\n`);
     await expect(runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
       'apply', '--plan', join(fixture.runDir, 'plan.json'), '--approve-plan-sha256', planSha,
-      '--stage', 'structured', '--project', PROJECT_NAMES[0], '--live',
+      '--stage', 'structured', '--project', PROJECT_NAMES[0], '--live', '--fixture-test-only',
     ]))).rejects.toThrow('runner source is dirty');
   }, 30_000);
+
+  test('production/direct CLI vectors require the one-shot gate and fixture authority cannot overlap production roots', async () => {
+    const digest = 'c'.repeat(64);
+    const publicIndex = readFileSync(resolve(import.meta.dir, '..', '..', 'src', 'index.ts'), 'utf8');
+    expect(publicIndex).not.toContain('agent-identity-production-console');
+    expect(publicIndex).not.toContain('withCp060FixtureProductionConsoleForTest');
+    expect(() => parseAgentIdentityCliArgs([
+      'apply', '--plan', 'p', '--approve-plan-sha256', digest,
+      '--stage', 'production', '--operator-production-authorization', 'forged.json', '--live',
+    ])).toThrow('Unknown flag: --operator-production-authorization');
+    expect(() => parseAgentIdentityCliArgs([
+      'apply', '--plan', 'p', '--approve-plan-sha256', digest,
+      '--stage', 'production', '--approve-operator-production-authorization-sha256', digest, '--live',
+    ])).toThrow('Unknown flag: --approve-operator-production-authorization-sha256');
+    expect(() => parseAgentIdentityCliArgs([
+      'apply', '--plan', 'p', '--approve-plan-sha256', digest,
+      '--stage', 'structured', '--project', 'state-model', '--live',
+    ])).toThrow('--fixture-test-only');
+    expect(() => parseAgentIdentityCliArgs([
+      'apply', '--plan', 'p', '--approve-plan-sha256', digest,
+      '--stage', 'semantic', '--semantic-plan', 's', '--approve-semantic-plan-sha256', digest, '--live',
+    ])).toThrow('--fixture-test-only');
+    expect(() => parseAgentIdentityCliArgs([
+      'rollback', '--plan', 'p', '--approve-plan-sha256', digest,
+      '--project', 'state-model', '--live',
+    ])).toThrow('--fixture-test-only');
+    expect(() => parseAgentIdentityCliArgs([
+      'apply', '--plan', 'p', '--approve-plan-sha256', digest,
+      '--stage', 'production', '--semantic-plan', 's', '--approve-semantic-plan-sha256', digest,
+      '--live',
+    ])).toThrow('Required flag missing');
+
+    const fixture = await createFixture();
+    const planSha = await prepareFixture(fixture);
+    const plan = parseStructuredPlan(readFileSync(join(fixture.runDir, 'plan.json'))).value;
+    const targets = JSON.parse(readFileSync(fixture.targetsPath, 'utf8')) as TargetsManifest;
+    const forgedPlan = structuredClone(plan);
+    const forgedTargets = structuredClone(targets);
+    const firstName = forgedPlan.projects[0]!.project_name as ProjectName;
+    forgedPlan.projects[0]!.project_root = CP060_PRODUCTION_PROJECT_ROOTS[firstName];
+    forgedPlan.projects[0]!.db_path = join(CP060_PRODUCTION_PROJECT_ROOTS[firstName], '.state', 'sams.db');
+    const target = forgedTargets.projects.find(project => project.project_name === firstName)!;
+    target.project_root = forgedPlan.projects[0]!.project_root;
+    target.db_path = forgedPlan.projects[0]!.db_path;
+    expect(() => assertCp060FixtureOnlyAuthority({
+      plan: forgedPlan,
+      targets: forgedTargets,
+      runDir: fixture.runDir,
+    })).toThrow('overlaps an approved production root');
+    const forgedDbPlan = structuredClone(plan);
+    const forgedDbTargets = structuredClone(targets);
+    const dbName = forgedDbPlan.projects[0]!.project_name as ProjectName;
+    forgedDbPlan.projects[0]!.db_path = join(CP060_PRODUCTION_PROJECT_ROOTS[dbName], '.state', 'sams.db');
+    forgedDbTargets.projects.find(project => project.project_name === dbName)!.db_path = forgedDbPlan.projects[0]!.db_path;
+    expect(() => assertCp060FixtureOnlyAuthority({
+      plan: forgedDbPlan,
+      targets: forgedDbTargets,
+      runDir: fixture.runDir,
+    })).toThrow('overlaps an approved production root');
+    const forgedFederationPlan = structuredClone(plan);
+    const forgedFederationTargets = structuredClone(targets);
+    forgedFederationPlan.federation_snapshot.source_path = String.raw`C:\ai-work\DTD\state-model\.state\sams.db`;
+    forgedFederationTargets.federation_db_path = forgedFederationPlan.federation_snapshot.source_path;
+    expect(() => assertCp060FixtureOnlyAuthority({
+      plan: forgedFederationPlan,
+      targets: forgedFederationTargets,
+      runDir: fixture.runDir,
+    })).toThrow('federation authority reaches an approved production root');
+
+    expect(() => assertCp060FixtureOnlyAuthority({
+      plan,
+      targets,
+      runDir: plan.projects[0]!.project_root,
+    })).toThrow('fixture run directory overlaps a fixture project root');
+
+    const overlappingPlan = structuredClone(plan);
+    const overlappingTargets = structuredClone(targets);
+    overlappingPlan.projects[1]!.project_root = overlappingPlan.projects[0]!.project_root;
+    overlappingPlan.projects[1]!.db_path = overlappingPlan.projects[0]!.db_path;
+    const overlappingTarget = overlappingTargets.projects.find(
+      project => project.project_name === overlappingPlan.projects[1]!.project_name,
+    )!;
+    overlappingTarget.project_root = overlappingPlan.projects[0]!.project_root;
+    overlappingTarget.db_path = overlappingPlan.projects[0]!.db_path;
+    expect(() => assertCp060FixtureOnlyAuthority({
+      plan: overlappingPlan,
+      targets: overlappingTargets,
+      runDir: fixture.runDir,
+    })).toThrow('fixture project roots overlap');
+
+    const overlappingFederationPlan = structuredClone(plan);
+    const overlappingFederationTargets = structuredClone(targets);
+    overlappingFederationPlan.federation_snapshot.source_path = plan.projects[0]!.db_path;
+    overlappingFederationTargets.federation_db_path = plan.projects[0]!.db_path;
+    expect(() => assertCp060FixtureOnlyAuthority({
+      plan: overlappingFederationPlan,
+      targets: overlappingFederationTargets,
+      runDir: fixture.runDir,
+    })).toThrow('fixture federation database overlaps');
+
+    const hardLink = join(fixture.root, 'forbidden-hardlink.db');
+    linkSync(plan.projects[0]!.db_path, hardLink);
+    expect(() => assertCp060FixtureOnlyAuthority({
+      plan,
+      targets,
+      runDir: fixture.runDir,
+    })).toThrow('must be a single-link fixture file');
+    rmSync(hardLink);
+    expect(planSha).toMatch(/^[0-9a-f]{64}$/u);
+  }, 20_000);
+
+  test('Git authority is absolute/exact, pre-exec pinned, bounded, and prepare failures preserve immutable evidence', async () => {
+    const digest = 'd'.repeat(64);
+    expect(() => parseAgentIdentityCliArgs([
+      'prepare', '--targets', 't', '--semantic-plan', 's',
+      '--approve-semantic-plan-sha256', digest, '--run-dir', 'r',
+    ])).toThrow('--git-executable');
+    expect(() => parseAgentIdentityCliArgs([
+      'prepare', '--targets', 't', '--semantic-plan', 's',
+      '--approve-semantic-plan-sha256', digest, '--run-dir', 'r', '--git-executable', 'git',
+      '--approve-git-executable-sha256', TEST_PACKAGE_AUTHORITY.git_executable_sha256,
+      '--bun-executable', TEST_PACKAGE_AUTHORITY.bun_executable_path,
+      '--approve-bun-executable-sha256', TEST_PACKAGE_AUTHORITY.bun_executable_sha256,
+      '--package-manifest', TEST_PACKAGE_AUTHORITY.package_manifest_path,
+      '--approve-package-manifest-sha256', TEST_PACKAGE_AUTHORITY.package_manifest_sha256,
+      '--approved-package-commit', TEST_PACKAGE_AUTHORITY.approved_package_commit,
+      '--package-trust-tag', TEST_PACKAGE_AUTHORITY.package_trust_tag,
+      '--runtime-manifest', TEST_PACKAGE_AUTHORITY.runtime_manifest_path,
+      '--approve-runtime-manifest-sha256', TEST_PACKAGE_AUTHORITY.runtime_manifest_sha256,
+    ])).toThrow('absolute');
+    expect(() => captureRunnerSourceManifest({
+      gitExecutable: TEST_PARENT,
+      allowCandidate: true,
+    })).toThrow('regular non-link file');
+    const gitDirectory = dirname(GIT_EXECUTABLE);
+    const nonExactGitPath = `${gitDirectory}${sep}..${sep}${basename(gitDirectory)}${sep}${basename(GIT_EXECUTABLE)}`;
+    expect(() => captureRunnerSourceManifest({
+      gitExecutable: nonExactGitPath,
+      allowCandidate: true,
+    })).toThrow('lexically exact');
+    const runner = captureRunnerSourceManifest({
+      gitExecutable: GIT_EXECUTABLE,
+      allowCandidate: true,
+    });
+    expect(runner.value.git_executable_path).toBe(GIT_EXECUTABLE);
+    expect(runner.value.git_executable_sha256).toMatch(/^[0-9a-f]{64}$/u);
+    expect(() => captureRunnerSourceManifest({
+      gitExecutable: GIT_EXECUTABLE,
+      expectedGitExecutableSha256: '0'.repeat(64),
+      allowCandidate: true,
+    })).toThrow('pre-execution digest');
+    expect(() => captureRunnerSourceManifest({
+      gitExecutable: GIT_EXECUTABLE,
+      allowCandidate: true,
+      gitTimeoutMs: 1,
+    })).toThrow('bounded timeout');
+
+    const fixture = await createFixture();
+    const command = prepareArgs(fixture);
+    if (command.command !== 'prepare') throw new Error('unexpected command');
+    command.gitExecutable = join(fixture.root, 'missing-git.exe');
+    await expect(runAgentIdentityCli(command, {
+      allowCandidateSourceForPrepare: true,
+      documentaryDeployedConfigRootForPrepare: fixture.deployedConfigRoot,
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    })).rejects.toThrow('Git executable');
+    expect(existsSync(fixture.runDir)).toBe(true);
+    expect(existsSync(join(fixture.runDir, 'targets.json'))).toBe(true);
+    expect(existsSync(join(fixture.runDir, 'semantic-plan.json'))).toBe(true);
+    const failurePath = join(fixture.runDir, CP060_PRODUCTION_ARTIFACT_PATHS.prepareFailure);
+    const failureBytes = readFileSync(failurePath);
+    const failure = parsePrepareFailureArtifact(failureBytes).value;
+    expect(PrepareFailureArtifactSchema.parse(failure).failed_stage).toBe('runner-source');
+    expect(failure.known_authority.documentary_contract_sha256)
+      .toBe(sha256ExactFile(join(fixture.runDir, 'documentary-contract.json')));
+    expect(failure.known_authority.frozen_markdown_baseline_sha256).toBeNull();
+    expect(failure.error.safe_message).not.toContain(fixture.root);
+    expect(failure.completed_artifacts.map(item => item.relative_path)).toContain('targets.json');
+    expect(failure.completed_artifacts.map(item => item.relative_path)).not.toContain('prepare-failure.json');
+    expect(readFileSync(join(fixture.runDir, CP060_PRODUCTION_ARTIFACT_PATHS.prepareFailureSidecar), 'utf8'))
+      .toBe(`${sha256ExactBytes(failureBytes)}\n`);
+    await expect(runAgentIdentityCli(command, {
+      allowCandidateSourceForPrepare: true,
+      documentaryDeployedConfigRootForPrepare: fixture.deployedConfigRoot,
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    })).rejects.toThrow('absent run directory');
+    expect(readFileSync(failurePath)).toEqual(failureBytes);
+  }, 30_000);
+
+  test('canonical source artifact publication is sidecar-first and interruption permanently consumes the pair', () => {
+    const root = mkdtempSync(join(TEST_PARENT, 'two-phase-publication-'));
+    const path = join(root, 'external-authority.json');
+    const sidecarPath = join(root, 'external-authority.sha256');
+    expect(() => writeCp060CanonicalArtifactWithSidecar({
+      path,
+      sidecarPath,
+      value: TEST_EXTERNAL_ARTIFACT.value,
+      schema: Cp060ExternalAuthorityArtifactSchema,
+      afterSidecarWriteForTest: () => { throw new Error('simulated interruption after durable sidecar'); },
+    })).toThrow('simulated interruption');
+    expect(existsSync(sidecarPath)).toBe(true);
+    expect(existsSync(path)).toBe(false);
+    expect(readFileSync(sidecarPath, 'utf8')).toBe(`${TEST_EXTERNAL_ARTIFACT.sha256}\n`);
+    expect(() => writeCp060CanonicalArtifactWithSidecar({
+      path,
+      sidecarPath,
+      value: TEST_EXTERNAL_ARTIFACT.value,
+      schema: Cp060ExternalAuthorityArtifactSchema,
+    })).toThrow('replace or repair');
+    expect(existsSync(path)).toBe(false);
+  });
+
+  test('post-snapshot prepare failure preserves every completed snapshot and permanently consumes the run path', async () => {
+    const fixture = await createFixture();
+    const altered = structuredClone(fixture.semanticPlan);
+    const update = altered.actions.find(action => action.disposition === 'UPDATE');
+    if (!update || update.disposition !== 'UPDATE') throw new Error('missing UPDATE fixture action');
+    const wrongTitle = `${update.expected_before.title ?? ''} preflight-mismatch`;
+    update.expected_before.title = wrongTitle;
+    update.expected_after.title = wrongTitle;
+    const artifact = finalizeSemanticPlan(altered);
+    fixture.semanticPlan = artifact.plan;
+    fixture.semanticPlanSha256 = artifact.sha256;
+    writeFileSync(fixture.semanticPlanPath, artifact.bytes);
+    writeFileSync(join(fixture.root, 'approved-semantic-plan.md'), artifact.markdownBytes);
+
+    const command = prepareArgs(fixture);
+    await expect(runAgentIdentityCli(command, {
+      allowCandidateSourceForPrepare: true,
+      documentaryDeployedConfigRootForPrepare: fixture.deployedConfigRoot,
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    })).rejects.toThrow('semantic preflight failed');
+    const failureBytes = readFileSync(join(fixture.runDir, CP060_PRODUCTION_ARTIFACT_PATHS.prepareFailure));
+    const failure = parsePrepareFailureArtifact(failureBytes).value;
+    expect(failure.failed_stage).toBe('semantic-preflight');
+    expect(failure.known_authority.documentary_contract_sha256)
+      .toBe(sha256ExactFile(join(fixture.runDir, 'documentary-contract.json')));
+    expect(failure.known_authority.frozen_markdown_baseline_sha256)
+      .toBe(sha256ExactFile(join(fixture.runDir, 'frozen-markdown-baseline.json')));
+    const snapshotPaths = [
+      ...PROJECT_NAMES.map(name => join(fixture.runDir, 'snapshots', `${name}.sams.db`)),
+      join(fixture.runDir, 'snapshots', 'federation.db'),
+    ];
+    expect(snapshotPaths.every(path => existsSync(path))).toBe(true);
+    const completed = new Set(failure.completed_artifacts.map(item => item.relative_path));
+    for (const path of [
+      ...PROJECT_NAMES.map(name => `snapshots/${name}.sams.db`),
+      'snapshots/federation.db',
+    ]) expect(completed.has(path)).toBe(true);
+    const originalFailureBytes = Buffer.from(failureBytes);
+    await expect(runAgentIdentityCli(command, {
+      allowCandidateSourceForPrepare: true,
+      documentaryDeployedConfigRootForPrepare: fixture.deployedConfigRoot,
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    })).rejects.toThrow('absent run directory');
+    expect(readFileSync(join(fixture.runDir, CP060_PRODUCTION_ARTIFACT_PATHS.prepareFailure)))
+      .toEqual(originalFailureBytes);
+  }, 40_000);
+
+  test('production package/prepared-review substitutions reject before marker creation or writes', async () => {
+    const fixture = await createFixture();
+    const runtime = await createCleanCommittedRuntime(fixture);
+    const preparedResult = await runtime.cli.runAgentIdentityCli(prepareArgs(fixture), {
+      documentaryDeployedConfigRootForPrepare: fixture.deployedConfigRoot,
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    });
+    const planSha = String((preparedResult.details as { plan_sha256: string }).plan_sha256);
+    const review = writePreparedReviewForRuntime(fixture, runtime);
+    const base = productionArgsForRuntime(fixture, runtime, planSha, review.sha256);
+    if (base.command !== 'apply') throw new Error('unexpected command');
+
+    // A direct caller can copy every prepared/package tuple string but cannot
+    // substitute for source-owned external package/runtime validation.
+    await expect(runtime.cli.runAgentIdentityCli(base)).rejects.toThrow(/package[- ]manifest|source-owned|package authority/u);
+    expect(existsSync(join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.attemptMarker))).toBe(false);
+
+    const nonFixtureOverride = structuredClone(base);
+    if (nonFixtureOverride.command !== 'apply') throw new Error('unexpected command');
+    nonFixtureOverride.fixtureTestOnly = false;
+    await expect(runtime.cli.runAgentIdentityCli(nonFixtureOverride, {
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+      beforeProductionGuardForTest: () => { throw new Error('must remain unreachable'); },
+    })).rejects.toThrow('fixture-only and cannot replace source validation');
+    expect(existsSync(join(
+      fixture.runDir,
+      runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.operatorProductionInvocation,
+    ))).toBe(false);
+
+    const wrongCommit = structuredClone(base);
+    wrongCommit.approvedPackageCommit = 'e'.repeat(40);
+    await expect(runtime.cli.runAgentIdentityCli(wrongCommit)).rejects.toThrow(/package[- ]manifest|package authority/u);
+    const wrongManifest = structuredClone(base);
+    wrongManifest.approvedPackageManifestSha256 = 'f'.repeat(64);
+    await expect(runtime.cli.runAgentIdentityCli(wrongManifest)).rejects.toThrow(/package[- ]manifest|package authority/u);
+    const wrongTag = structuredClone(base);
+    wrongTag.approvedPackageManifestSha256 = sha256ExactFile(wrongTag.packageManifest!);
+    wrongTag.packageTrustTag = 'cp060-wrong-authority-tag';
+    await expect(runtime.cli.runAgentIdentityCli(wrongTag)).rejects.toThrow(/trust tag|package[- ]manifest/u);
+    const wrongRuntime = structuredClone(base);
+    wrongRuntime.approvedPackageManifestSha256 = sha256ExactFile(wrongRuntime.packageManifest!);
+    wrongRuntime.packageTrustTag = 'cp060-prepared-authority-485c3884';
+    wrongRuntime.approvedRuntimeManifestSha256 = 'f'.repeat(64);
+    await expect(runtime.cli.runAgentIdentityCli(wrongRuntime)).rejects.toThrow(/runtime-manifest|runtime authority/u);
+    const wrongBun = structuredClone(base);
+    wrongBun.approvedBunExecutableSha256 = 'f'.repeat(64);
+    await expect(runtime.cli.runAgentIdentityCli(wrongBun)).rejects.toThrow(/Bun digest|Bun executable/u);
+    const wrongGit = structuredClone(base);
+    wrongGit.approvedGitExecutableSha256 = 'f'.repeat(64);
+    await expect(runtime.cli.runAgentIdentityCli(wrongGit)).rejects.toThrow(/Git digest|Git executable/u);
+
+    const reviewPath = join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.preparedReview);
+    const reviewBytes = readFileSync(reviewPath);
+    const substituted = JSON.parse(reviewBytes.toString('utf8')) as Record<string, unknown>;
+    substituted.reviewed_at = '2026-07-13T12:01:00-06:00';
+    const substitutedReviewBytes = runtime.migration.serializeDeterministicJson(substituted);
+    writeFileSync(reviewPath, substitutedReviewBytes);
+    const reviewSidecarPath = join(
+      fixture.runDir,
+      runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.preparedReviewSidecar,
+    );
+    writeFileSync(reviewSidecarPath, `${runtime.migration.sha256ExactBytes(substitutedReviewBytes)}\n`);
+    await expect(runtime.cli.runAgentIdentityCli(base, {
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    })).rejects.toThrow(/approved digest|sidecar/u);
+    writeFileSync(reviewPath, reviewBytes);
+    writeFileSync(reviewSidecarPath, `${review.sha256}\n`);
+
+    expect(existsSync(join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.attemptMarker))).toBe(false);
+    expect(readdirSync(join(fixture.runDir, 'results', 'structured'))).toHaveLength(0);
+    for (const project of fixture.projects) {
+      const db = new Database(project.dbPath, { readonly: true });
+      try {
+        expect(db.query<{ cnt: number }, []>(
+          "SELECT COUNT(*) AS cnt FROM session_agents WHERE agent_id='principal-partner' COLLATE BINARY",
+        ).get()!.cnt).toBe(APPROVED_STRUCTURED_SOURCE_COUNTS[project.name]);
+      } finally { db.close(); }
+    }
+  }, 60_000);
+
+  test('production requires attached non-redirected TTY stdin and stdout before authorization or live reads', async () => {
+    for (const terminal of [
+      { stdinAttached: false, stdoutAttached: false },
+      { stdinIsTty: false, stdoutIsTty: false, stdinIsCharacterDevice: false, stdoutIsCharacterDevice: false },
+    ]) {
+      const fixture = await createFixture();
+      const runtime = await createCleanCommittedRuntime(fixture);
+      const preparedResult = await runtime.cli.runAgentIdentityCli(prepareArgs(fixture), {
+        documentaryDeployedConfigRootForPrepare: fixture.deployedConfigRoot,
+        externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+      });
+      const planSha = String((preparedResult.details as { plan_sha256: string }).plan_sha256);
+      const review = writePreparedReviewForRuntime(fixture, runtime);
+      const command = productionArgsForRuntime(fixture, runtime, planSha, review.sha256);
+      const events: Array<import('../../src/cli/internal/agent-identity-production-console.js').Cp060FixtureProductionEvent> = [];
+      await expect(runProductionFixture(runtime, command, {
+        externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+      }, { terminal, events })).rejects.toThrow(/attached, non-redirected interactive TTY.*not cryptographic personhood/u);
+      expect(events).toEqual(['invocation-created']);
+      expect(existsSync(join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.operatorProductionInvocation))).toBe(true);
+      expect(existsSync(join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.operatorProductionAuthorization))).toBe(false);
+      expect(existsSync(join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.livePrestate))).toBe(false);
+      expect(existsSync(join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.attemptMarker))).toBe(false);
+    }
+  }, 120_000);
+
+  test('wrong, old, and replayed one-time challenge responses fail closed without authorization or live reads', async () => {
+    const first = await createFixture();
+    const firstRuntime = await createCleanCommittedRuntime(first);
+    const firstPrepared = await firstRuntime.cli.runAgentIdentityCli(prepareArgs(first), {
+      documentaryDeployedConfigRootForPrepare: first.deployedConfigRoot,
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    });
+    const firstPlanSha = String((firstPrepared.details as { plan_sha256: string }).plan_sha256);
+    const firstReview = writePreparedReviewForRuntime(first, firstRuntime);
+    const firstCommand = productionArgsForRuntime(first, firstRuntime, firstPlanSha, firstReview.sha256);
+    const firstPrompts: Array<import('../../src/cli/internal/agent-identity-production-console.js').Cp060ProductionChallengePrompt> = [];
+    const firstEvents: Array<import('../../src/cli/internal/agent-identity-production-console.js').Cp060FixtureProductionEvent> = [];
+    await expect(runProductionFixture(firstRuntime, firstCommand, {
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    }, { respond: () => 'wrong response', prompts: firstPrompts, events: firstEvents }))
+      .rejects.toThrow(/did not exactly match.*no authorization or live database\/path read.*not cryptographic personhood/u);
+    expect(firstPrompts).toHaveLength(1);
+    expect(firstEvents).toEqual([
+      'invocation-created', 'tty-validated', 'challenge-displayed', 'response-read',
+    ]);
+    for (const artifact of [
+      firstRuntime.production.CP060_PRODUCTION_ARTIFACT_PATHS.operatorProductionAuthorization,
+      firstRuntime.production.CP060_PRODUCTION_ARTIFACT_PATHS.livePrestate,
+      firstRuntime.production.CP060_PRODUCTION_ARTIFACT_PATHS.attemptMarker,
+    ]) expect(existsSync(join(first.runDir, artifact))).toBe(false);
+
+    // The invocation marker consumes the run. Even replaying the exact prior
+    // response cannot retry the challenge or reach a live read.
+    const replayEvents: Array<import('../../src/cli/internal/agent-identity-production-console.js').Cp060FixtureProductionEvent> = [];
+    await expect(runProductionFixture(firstRuntime, firstCommand, {
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    }, { respond: () => firstPrompts[0]!.expectedResponse, events: replayEvents }))
+      .rejects.toThrow(/one-shot artifact|operator-production-invocation/u);
+    expect(replayEvents).toHaveLength(0);
+
+    // An exact response to an old invocation is not valid for a fresh random
+    // challenge, even though the response format and operator phrase are valid.
+    const second = await createFixture();
+    const secondRuntime = await createCleanCommittedRuntime(second);
+    const secondPrepared = await secondRuntime.cli.runAgentIdentityCli(prepareArgs(second), {
+      documentaryDeployedConfigRootForPrepare: second.deployedConfigRoot,
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    });
+    const secondPlanSha = String((secondPrepared.details as { plan_sha256: string }).plan_sha256);
+    const secondReview = writePreparedReviewForRuntime(second, secondRuntime);
+    const secondCommand = productionArgsForRuntime(second, secondRuntime, secondPlanSha, secondReview.sha256);
+    const secondPrompts: Array<import('../../src/cli/internal/agent-identity-production-console.js').Cp060ProductionChallengePrompt> = [];
+    const secondEvents: Array<import('../../src/cli/internal/agent-identity-production-console.js').Cp060FixtureProductionEvent> = [];
+    await expect(runProductionFixture(secondRuntime, secondCommand, {
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    }, {
+      respond: () => firstPrompts[0]!.expectedResponse,
+      prompts: secondPrompts,
+      events: secondEvents,
+    })).rejects.toThrow('did not exactly match');
+    expect(secondPrompts).toHaveLength(1);
+    expect(secondPrompts[0]!.challenge).not.toBe(firstPrompts[0]!.challenge);
+    expect(secondEvents).not.toContain('authorization-created');
+    expect(secondEvents).not.toContain('post-approval-live-prestate-validated');
+    expect(existsSync(join(second.runDir, secondRuntime.production.CP060_PRODUCTION_ARTIFACT_PATHS.operatorProductionAuthorization))).toBe(false);
+    expect(existsSync(join(second.runDir, secondRuntime.production.CP060_PRODUCTION_ARTIFACT_PATHS.attemptMarker))).toBe(false);
+
+    const unreadable = await createFixture();
+    const unreadableRuntime = await createCleanCommittedRuntime(unreadable);
+    const unreadablePrepared = await unreadableRuntime.cli.runAgentIdentityCli(prepareArgs(unreadable), {
+      documentaryDeployedConfigRootForPrepare: unreadable.deployedConfigRoot,
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    });
+    const unreadablePlanSha = String((unreadablePrepared.details as { plan_sha256: string }).plan_sha256);
+    const unreadableReview = writePreparedReviewForRuntime(unreadable, unreadableRuntime);
+    const unreadableCommand = productionArgsForRuntime(
+      unreadable,
+      unreadableRuntime,
+      unreadablePlanSha,
+      unreadableReview.sha256,
+    );
+    const unreadableEvents: Array<import('../../src/cli/internal/agent-identity-production-console.js').Cp060FixtureProductionEvent> = [];
+    await expect(runProductionFixture(unreadableRuntime, unreadableCommand, {
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    }, {
+      respond: () => { throw new Error('simulated terminal read failure'); },
+      events: unreadableEvents,
+    })).rejects.toThrow(/could not be read.*no authorization or live database\/path read.*not cryptographic personhood/u);
+    expect(unreadableEvents).toEqual(['invocation-created', 'tty-validated', 'challenge-displayed']);
+    expect(existsSync(join(
+      unreadable.runDir,
+      unreadableRuntime.production.CP060_PRODUCTION_ARTIFACT_PATHS.operatorProductionAuthorization,
+    ))).toBe(false);
+  }, 180_000);
+
+  test('production live-prestate rejects ambient post-prepare database drift before the first structured write', async () => {
+    const fixture = await createFixture();
+    const runtime = await createCleanCommittedRuntime(fixture);
+    const preparedResult = await runtime.cli.runAgentIdentityCli(prepareArgs(fixture), {
+      documentaryDeployedConfigRootForPrepare: fixture.deployedConfigRoot,
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    });
+    const planSha = String((preparedResult.details as { plan_sha256: string }).plan_sha256);
+    const review = writePreparedReviewForRuntime(fixture, runtime);
+    const drifted = fixture.projects[0]!;
+    const db = new Database(drifted.dbPath, { readwrite: true });
+    try {
+      db.query("INSERT INTO project_meta (key,value) VALUES ('cp060_ambient_drift','1')").run();
+    } finally { db.close(); }
+    const command = productionArgsForRuntime(fixture, runtime, planSha, review.sha256);
+    const events: Array<import('../../src/cli/internal/agent-identity-production-console.js').Cp060FixtureProductionEvent> = [];
+    await expect(runProductionFixture(runtime, command, {
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    }, { events })).rejects.toThrow('fresh live prestate differs');
+    expect(readdirSync(join(fixture.runDir, 'results', 'structured'))).toHaveLength(0);
+    expect(events).toContain('authorization-created');
+    expect(events).toContain('post-approval-authority-validated');
+    expect(events).not.toContain('post-approval-live-prestate-validated');
+    expect(existsSync(join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.operatorProductionAuthorization))).toBe(true);
+    expect(existsSync(join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.attemptMarker))).toBe(false);
+    expect(existsSync(join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.livePrestate))).toBe(false);
+    for (const project of fixture.projects) {
+      const check = new Database(project.dbPath, { readonly: true });
+      try {
+        expect(check.query<{ cnt: number }, []>(
+          "SELECT COUNT(*) AS cnt FROM session_agents WHERE agent_id='principal-partner' COLLATE BINARY",
+        ).get()!.cnt).toBe(APPROVED_STRUCTURED_SOURCE_COUNTS[project.name]);
+      } finally { check.close(); }
+    }
+  }, 60_000);
+
+  test('one production command enforces exact plan order, all guards, fresh semantic execution, and immutable Full/stage evidence', async () => {
+    const fixture = await createFixture();
+    authorizeBootstrapDecision(fixture);
+    writeDocumentContractFixture(fixture);
+    const runtime = await createCleanCommittedRuntime(fixture);
+    const preparedResult = await runtime.cli.runAgentIdentityCli(prepareArgs(fixture), {
+      documentaryDeployedConfigRootForPrepare: fixture.deployedConfigRoot,
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    });
+    const planSha = String((preparedResult.details as { plan_sha256: string }).plan_sha256);
+    const review = writePreparedReviewForRuntime(fixture, runtime);
+    const command = productionArgsForRuntime(fixture, runtime, planSha, review.sha256);
+    const guards: string[] = [];
+    const events: Array<import('../../src/cli/internal/agent-identity-production-console.js').Cp060FixtureProductionEvent> = [];
+    const prompts: Array<import('../../src/cli/internal/agent-identity-production-console.js').Cp060ProductionChallengePrompt> = [];
+    const result = await runProductionFixture(runtime, command, {
+      beforeProductionGuardForTest: action => { guards.push(action); },
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    }, { events, prompts });
+    expect(result.status).toBe('PASS');
+    expect((result.details as { stage: string }).stage).toBe('production');
+
+    const plan = runtime.migration.parseStructuredPlan(readFileSync(join(fixture.runDir, 'plan.json'))).value;
+    const projectOrder = plan.projects.map(project => project.project_name as ProjectName);
+    expect(guards.filter(action => action.startsWith('structured:')))
+      .toEqual(projectOrder.map(project => `structured:${project}`));
+    const packet = runtime.migration.parseSemanticExecutionInput(
+      readFileSync(join(fixture.runDir, 'semantic-execution-input.json')),
+    ).value;
+    expect(guards.filter(action => action.startsWith('semantic:')))
+      .toEqual(packet.ordered_actions.map(action => `semantic:${action.action_id}`));
+    expect(guards.filter(action => action === 'semantic-start')).toHaveLength(1);
+    expect(guards).toContain('structured-verify');
+    expect(guards).toContain('semantic-verify');
+    expect(guards).toContain('full');
+    expect(guards).toContain('write-full-evidence');
+    expect(guards).toContain('write-production-stage');
+
+    expect(events.slice(0, 9)).toEqual([
+      'invocation-created',
+      'tty-validated',
+      'challenge-displayed',
+      'response-read',
+      'authorization-created',
+      'post-approval-authority-validated',
+      'post-approval-live-prestate-validated',
+      'live-prestate-created',
+      'production-attempt-created',
+    ]);
+    expect(events.slice(9)).toEqual(guards.map(action => `guard:${action}` as const));
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]!.expectedResponse).toBe(`AUTHORIZE CP-060 PRODUCTION ${prompts[0]!.challenge}`);
+    expect(prompts[0]!.challenge).toMatch(/^CP060-[0-9a-f]{64}-[0-9a-f]{64}$/u);
+
+    const invocation = runtime.production.readCp060CanonicalArtifactWithSidecar({
+      path: join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.operatorProductionInvocation),
+      sidecarPath: join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.operatorProductionInvocationSidecar),
+      schema: runtime.production.OperatorProductionInvocationSchema,
+      label: 'operator-production-invocation.json',
+    });
+    const authorization = runtime.production.readCp060CanonicalArtifactWithSidecar({
+      path: join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.operatorProductionAuthorization),
+      sidecarPath: join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.operatorProductionAuthorizationSidecar),
+      schema: runtime.production.OperatorProductionAuthorizationSchema,
+      label: 'operator-production-authorization.json',
+    });
+    expect(authorization.value.execution_id).toBe(invocation.value.execution_id);
+    expect(authorization.value.operator_invocation_sha256).toBe(invocation.sha256);
+    expect(authorization.value.structured_plan_sha256).toBe(planSha);
+    expect(authorization.value.semantic_plan_sha256).toBe(fixture.semanticPlanSha256);
+    expect(authorization.value.prepared_review_sha256).toBe(review.sha256);
+    expect(authorization.value.challenge_evidence.challenge_sha256)
+      .toBe(runtime.migration.sha256ExactBytes(new TextEncoder().encode(prompts[0]!.challenge)));
+    expect(authorization.value.challenge_evidence.exact_response_sha256)
+      .toBe(runtime.migration.sha256ExactBytes(new TextEncoder().encode(prompts[0]!.expectedResponse)));
+    expect(authorization.value.challenge_evidence.binding_sha256).toBe(
+      runtime.production.cp060ProductionChallengeBindingSha256({
+        executionId: invocation.value.execution_id,
+        runDir: fixture.runDir,
+        structuredPlanSha256: planSha,
+        semanticPlanSha256: fixture.semanticPlanSha256,
+        preparedReviewSha256: review.sha256,
+        operatorInvocationSha256: invocation.sha256,
+        packageAuthority: TEST_PACKAGE_AUTHORITY,
+        nonceSha256: authorization.value.challenge_evidence.nonce_sha256,
+      }),
+    );
+    const authorizationText = Buffer.from(authorization.bytes).toString('utf8');
+    expect(authorizationText).not.toContain(prompts[0]!.challenge);
+    expect(authorizationText).not.toContain(prompts[0]!.expectedResponse);
+    expect(authorization.value.operator_presence_limit).toContain('not cryptographic personhood');
+
+    const marker = runtime.production.readCp060CanonicalArtifactWithSidecar({
+      path: join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.attemptMarker),
+      sidecarPath: join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.attemptMarkerSidecar),
+      schema: runtime.production.ProductionAttemptMarkerSchema,
+      label: 'production-attempt.json',
+    });
+    expect(marker.value.status).toBe('STARTED');
+    const live = runtime.production.readCp060CanonicalArtifactWithSidecar({
+      path: join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.livePrestate),
+      sidecarPath: join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.livePrestateSidecar),
+      schema: runtime.production.LivePrestateEvidenceSchema,
+      label: 'live-prestate.json',
+    });
+    expect(live.value.projects.map(project => project.project_name)).toEqual(projectOrder);
+    expect(live.value.projects.every(project => project.identity_state === 'PENDING')).toBe(true);
+    const full = runtime.production.readCp060CanonicalArtifactWithSidecar({
+      path: join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.fullEvidence),
+      sidecarPath: join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.fullEvidenceSidecar),
+      schema: runtime.production.ProductionFullEvidenceSchema,
+      label: 'production-full.json',
+    });
+    expect(full.value.status).toBe('PASS');
+    const stage = runtime.production.readCp060CanonicalArtifactWithSidecar({
+      path: join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.productionStage),
+      sidecarPath: join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.productionStageSidecar),
+      schema: runtime.production.ProductionStageEvidenceSchema,
+      label: 'production-stage.json',
+    });
+    expect(stage.value.project_order).toEqual(projectOrder);
+    expect(stage.value.structured_results.map(item => item.project_name)).toEqual(projectOrder);
+    expect(stage.value.full_verification_sha256).toBe(full.sha256);
+    expect(stage.value.production_attempt_sha256).toBe(marker.sha256);
+    expect(stage.value.live_prestate_sha256).toBe(live.sha256);
+    expect(marker.value.live_prestate_sha256).toBe(live.sha256);
+    expect(marker.value.operator_invocation_sha256).toBe(invocation.sha256);
+    expect(live.value.operator_invocation_sha256).toBe(invocation.sha256);
+    expect(full.value.operator_invocation_sha256).toBe(invocation.sha256);
+    expect(stage.value.operator_invocation_sha256).toBe(invocation.sha256);
+    const attempts = runtime.migration.readCp060AttemptEvidenceDirectory({
+      directory: join(fixture.runDir, 'results', 'semantic'),
+    }).attempts;
+    expect(attempts).toHaveLength(32);
+    expect(attempts.every(attempt => attempt.artifact_status === 'SUCCESS')).toBe(true);
+    expect(attempts.every(attempt => attempt.action_result?.terminal_outcome !== 'RECOVERED_COMMIT')).toBe(true);
+    expect(readdirSync(join(fixture.runDir, 'rollback-results'))).toHaveLength(0);
+
+    await expect(runtime.cli.runAgentIdentityCli(command, {
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    })).rejects.toThrow(/one-shot artifact|empty structured result directory/u);
+  }, 300_000);
+
+  test('source-created authorization deletion and tamper are caught before the first live action', async () => {
+    for (const substitution of ['authorization-delete', 'authorization-tamper'] as const) {
+      const fixture = await createFixture();
+      const runtime = await createCleanCommittedRuntime(fixture);
+      const preparedResult = await runtime.cli.runAgentIdentityCli(prepareArgs(fixture), {
+        documentaryDeployedConfigRootForPrepare: fixture.deployedConfigRoot,
+        externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+      });
+      const planSha = String((preparedResult.details as { plan_sha256: string }).plan_sha256);
+      const review = writePreparedReviewForRuntime(fixture, runtime);
+      const command = productionArgsForRuntime(fixture, runtime, planSha, review.sha256);
+      let substituted = false;
+      await expect(runProductionFixture(runtime, command, {
+        externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+        beforeProductionGuardForTest: action => {
+          if (substituted || !action.startsWith('structured:')) return;
+          substituted = true;
+          const authorizationPath = join(
+            fixture.runDir,
+            runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.operatorProductionAuthorization,
+          );
+          if (substitution === 'authorization-delete') {
+            rmSync(authorizationPath);
+          } else {
+            const value = JSON.parse(readFileSync(authorizationPath, 'utf8')) as Record<string, unknown>;
+            value.authorized_at_cst = '2026-07-13T12:02:00-06:00';
+            const bytes = runtime.migration.serializeDeterministicJson(value);
+            writeFileSync(authorizationPath, bytes);
+            writeFileSync(
+              join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.operatorProductionAuthorizationSidecar),
+              `${runtime.migration.sha256ExactBytes(bytes)}\n`,
+            );
+          }
+        },
+      })).rejects.toThrow(/authorization|approved digest|existing regular/u);
+      expect(substituted).toBe(true);
+      expect(readdirSync(join(fixture.runDir, 'results', 'structured'))).toHaveLength(0);
+      for (const project of fixture.projects) {
+        const db = new Database(project.dbPath, { readonly: true });
+        try {
+          expect(db.query<{ cnt: number }, []>(
+            "SELECT COUNT(*) AS cnt FROM session_agents WHERE agent_id='principal-partner' COLLATE BINARY",
+          ).get()!.cnt).toBe(APPROVED_STRUCTURED_SOURCE_COUNTS[project.name]);
+        } finally { db.close(); }
+      }
+    }
+  }, 120_000);
+
+  test('production fail-stop detects authorization tamper before the next plan-ordered action and never rolls back, resumes, or reaches semantic', async () => {
+    const fixture = await createFixture();
+    const runtime = await createCleanCommittedRuntime(fixture);
+    const preparedResult = await runtime.cli.runAgentIdentityCli(prepareArgs(fixture), {
+      documentaryDeployedConfigRootForPrepare: fixture.deployedConfigRoot,
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    });
+    const planSha = String((preparedResult.details as { plan_sha256: string }).plan_sha256);
+    const review = writePreparedReviewForRuntime(fixture, runtime);
+    const command = productionArgsForRuntime(fixture, runtime, planSha, review.sha256);
+    const plan = runtime.migration.parseStructuredPlan(readFileSync(join(fixture.runDir, 'plan.json'))).value;
+    const order = plan.projects.map(project => project.project_name as ProjectName);
+    const seen: string[] = [];
+    await expect(runProductionFixture(runtime, command, {
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+      beforeProductionGuardForTest: action => {
+        seen.push(action);
+        if (action !== `structured:${order[1]}`) return;
+        const authorizationPath = join(
+          fixture.runDir,
+          runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.operatorProductionAuthorization,
+        );
+        const authorization = JSON.parse(readFileSync(authorizationPath, 'utf8')) as Record<string, unknown>;
+        authorization.authorized_at_cst = '2026-07-13T12:03:00-06:00';
+        const bytes = runtime.migration.serializeDeterministicJson(authorization);
+        writeFileSync(authorizationPath, bytes);
+        writeFileSync(
+          join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.operatorProductionAuthorizationSidecar),
+          `${runtime.migration.sha256ExactBytes(bytes)}\n`,
+        );
+      },
+    })).rejects.toThrow(/approved digest|sidecar/u);
+    expect(seen).toEqual([`structured:${order[0]}`, `structured:${order[1]}`]);
+    expect(readdirSync(join(fixture.runDir, 'results', 'structured'))).toHaveLength(1);
+    expect(readdirSync(join(fixture.runDir, 'results', 'semantic'))).toHaveLength(0);
+    expect(readdirSync(join(fixture.runDir, 'rollback-results'))).toHaveLength(0);
+    for (let index = 0; index < order.length; index++) {
+      const project = fixture.projects.find(item => item.name === order[index])!;
+      const db = new Database(project.dbPath, { readonly: true });
+      try {
+        const sourceCount = db.query<{ cnt: number }, []>(
+          "SELECT COUNT(*) AS cnt FROM session_agents WHERE agent_id='principal-partner' COLLATE BINARY",
+        ).get()!.cnt;
+        expect(sourceCount).toBe(index === 0 ? 0 : APPROVED_STRUCTURED_SOURCE_COUNTS[project.name]);
+      } finally { db.close(); }
+    }
+    await expect(runtime.cli.runAgentIdentityCli(command, {
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    })).rejects.toThrow();
+  }, 90_000);
 
   test('semantic compiler rejects core-unproducible nullable titles and metadata', async () => {
     const fixture = await createFixture();

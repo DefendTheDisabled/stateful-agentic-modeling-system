@@ -10,6 +10,7 @@
 import { Database } from 'bun:sqlite';
 import type { SQLQueryBindings } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import {
   closeSync,
   copyFileSync,
@@ -1943,7 +1944,7 @@ export async function verifyStructuredProject(
 export const AGENT_IDENTITY_SEMANTIC_PLAN_FORMAT_VERSION = 2;
 export const AGENT_IDENTITY_SEMANTIC_EXECUTION_INPUT_FORMAT_VERSION = 2;
 export const AGENT_IDENTITY_SEMANTIC_RESULTS_FORMAT_VERSION = 2;
-export const AGENT_IDENTITY_RUNNER_SOURCE_FORMAT_VERSION = 2;
+export const AGENT_IDENTITY_RUNNER_SOURCE_FORMAT_VERSION = 5;
 export const AGENT_IDENTITY_FROZEN_MARKDOWN_FORMAT_VERSION = 2;
 export const AGENT_IDENTITY_VERIFY_FORMAT_VERSION = 3;
 export const AGENT_IDENTITY_REHEARSAL_REPORT_FORMAT_VERSION = 3;
@@ -2378,8 +2379,10 @@ export type SemanticResults = z.infer<typeof SemanticResultsSchema>;
 
 export const CP060_RUNNER_SOURCE_FILES = [
   'src/migration/agent-identity-semantic-executor.ts',
+  'src/migration/agent-identity-production.ts',
   'src/migration/agent-identity.ts',
   'src/cli/agent-identity-migration.ts',
+  'src/cli/internal/agent-identity-production-console.ts',
   'src/migration/exact-snapshot.ts',
   'src/write/tools.ts',
   'src/write/pipeline.ts',
@@ -2394,6 +2397,9 @@ export const RunnerSourceManifestSchema = z.object({
   migration_id: z.literal(AGENT_IDENTITY_MIGRATION_ID),
   authority_kind: z.enum(['committed', 'candidate']),
   source_root: absolutePathSchema,
+  git_executable_path: absolutePathSchema,
+  git_executable_sha256: hashSchema,
+  external_authority_sha256: hashSchema,
   git_revision: z.string().regex(/^[0-9a-f]{40}$/u),
   git_tree_id: z.string().regex(/^[0-9a-f]{40}$/u),
   tracked_files_index_sha256: hashSchema,
@@ -3300,17 +3306,70 @@ export function parseSemanticPlan(bytes: Uint8Array): ExactJsonArtifact<Semantic
   return { bytes, sha256: artifact.sha256, value: normalized };
 }
 
-function runGitForCp060(sourceRoot: string, args: readonly string[]): string {
-  const result = Bun.spawnSync({
-    cmd: ['git', '-C', sourceRoot, ...args],
-    stdout: 'pipe',
-    stderr: 'pipe',
-  });
-  if (result.exitCode !== 0) {
-    const error = new TextDecoder().decode(result.stderr).trim();
-    throw new AgentIdentityValidationError(`CP-060 source authority git command failed: ${error || args.join(' ')}`);
+export const CP060_GIT_TIMEOUT_MS = 10_000;
+
+function validateCp060GitExecutable(path: string): { path: string; sha256: string } {
+  if (!isAbsolute(path)) {
+    throw new AgentIdentityValidationError('CP-060 Git executable path must be absolute');
   }
-  return new TextDecoder().decode(result.stdout).trim();
+  const lexical = path.replaceAll('/', sep);
+  const resolved = resolve(path).replaceAll('/', sep);
+  const normalizeCase = (value: string): string => process.platform === 'win32' ? value.toLowerCase() : value;
+  if (normalizeCase(lexical) !== normalizeCase(resolved)) {
+    throw new AgentIdentityValidationError('CP-060 Git executable path must be lexically exact and normalized');
+  }
+  let actual: string;
+  try {
+    actual = validateExistingRegularFileRealpath(path);
+  } catch (error) {
+    throw new AgentIdentityValidationError('CP-060 Git executable must be an existing regular non-link file', {
+      cause: error,
+    });
+  }
+  if (comparablePath(actual) !== comparablePath(path)) {
+    throw new AgentIdentityValidationError('CP-060 Git executable path must be supplied by exact realpath');
+  }
+  return { path: actual, sha256: sha256ExactFile(actual) };
+}
+
+function runGitForCp060(
+  gitExecutable: string,
+  sourceRoot: string,
+  args: readonly string[],
+  timeoutMs: number,
+): string {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!key.toUpperCase().startsWith('GIT_') && value !== undefined) env[key] = value;
+  }
+  env.GIT_CONFIG_NOSYSTEM = '1';
+  env.GIT_CONFIG_GLOBAL = process.platform === 'win32' ? 'NUL' : '/dev/null';
+  env.GIT_TERMINAL_PROMPT = '0';
+  env.GCM_INTERACTIVE = 'Never';
+  const result = spawnSync(gitExecutable, ['-C', sourceRoot, ...args], {
+    encoding: 'utf8',
+    shell: false,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: timeoutMs,
+    maxBuffer: 1024 * 1024,
+    env,
+  });
+  if (result.error) {
+    const code = (result.error as NodeJS.ErrnoException).code;
+    if (code === 'ETIMEDOUT') {
+      throw new AgentIdentityValidationError('CP-060 source authority Git command exceeded the bounded timeout');
+    }
+    throw new AgentIdentityValidationError('CP-060 source authority Git command could not be started');
+  }
+  if (result.signal !== null) {
+    throw new AgentIdentityValidationError('CP-060 source authority Git command terminated unexpectedly');
+  }
+  if (result.status !== 0) {
+    const code = Number.isInteger(result.status) ? String(result.status) : 'unknown';
+    throw new AgentIdentityValidationError(`CP-060 source authority Git command failed with exit code ${code}`);
+  }
+  return (result.stdout ?? '').trim();
 }
 
 /** The source root whose module graph is actually executing this migration. */
@@ -3319,26 +3378,57 @@ export function cp060ExecutingSourceRoot(): string {
 }
 
 export function captureRunnerSourceManifest(input: {
+  gitExecutable: string;
+  expectedGitExecutableSha256?: string;
+  externalAuthoritySha256?: string;
   sourceRoot?: string;
   allowCandidate?: boolean;
-} = {}): ExactJsonArtifact<RunnerSourceManifest> {
+  /** Test-only lowering is allowed, but the timeout can never exceed the production bound. */
+  gitTimeoutMs?: number;
+}): ExactJsonArtifact<RunnerSourceManifest> {
+  const externalAuthoritySha256 = input.externalAuthoritySha256 ?? '0'.repeat(64);
+  if (!SHA256_PATTERN.test(externalAuthoritySha256)) {
+    throw new AgentIdentityValidationError('CP-060 external authority digest must be lowercase SHA-256');
+  }
   const sourceRoot = cp060ExecutingSourceRoot();
   if (input.sourceRoot && comparablePath(realpathSync(resolve(input.sourceRoot))) !== comparablePath(sourceRoot)) {
     throw new AgentIdentityValidationError('CP-060 runner source root differs from the actually executing module root');
   }
-  const gitRevision = runGitForCp060(sourceRoot, ['rev-parse', 'HEAD']);
+  const timeoutMs = input.gitTimeoutMs ?? CP060_GIT_TIMEOUT_MS;
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > CP060_GIT_TIMEOUT_MS) {
+    throw new AgentIdentityValidationError(`CP-060 Git timeout must be an integer from 1 through ${CP060_GIT_TIMEOUT_MS}`);
+  }
+  const git = validateCp060GitExecutable(input.gitExecutable);
+  if (
+    input.expectedGitExecutableSha256 !== undefined &&
+    (!SHA256_PATTERN.test(input.expectedGitExecutableSha256) ||
+      git.sha256 !== input.expectedGitExecutableSha256)
+  ) {
+    throw new AgentIdentityValidationError('CP-060 Git executable differs from the approved pre-execution digest');
+  }
+  const runBoundGit = (args: readonly string[]): string => {
+    if (sha256ExactFile(git.path) !== git.sha256) {
+      throw new AgentIdentityValidationError('CP-060 Git executable changed before governed execution');
+    }
+    const output = runGitForCp060(git.path, sourceRoot, args, timeoutMs);
+    if (sha256ExactFile(git.path) !== git.sha256) {
+      throw new AgentIdentityValidationError('CP-060 Git executable changed during governed execution');
+    }
+    return output;
+  };
+  const gitRevision = runBoundGit(['rev-parse', 'HEAD']);
   if (!/^[0-9a-f]{40}$/u.test(gitRevision)) {
     throw new AgentIdentityValidationError('CP-060 runner source revision is not a full Git commit ID');
   }
-  const gitTreeId = runGitForCp060(sourceRoot, ['rev-parse', 'HEAD^{tree}']);
+  const gitTreeId = runBoundGit(['rev-parse', 'HEAD^{tree}']);
   if (!/^[0-9a-f]{40}$/u.test(gitTreeId)) {
     throw new AgentIdentityValidationError('CP-060 runner source tree is not a full Git tree ID');
   }
-  const trackedIndex = runGitForCp060(sourceRoot, ['ls-files', '-s']);
+  const trackedIndex = runBoundGit(['ls-files', '-s']);
   const trackedFilesIndexSha256 = sha256ExactBytes(new TextEncoder().encode(`${trackedIndex}\n`));
   // Whole-repository status is intentional: a dirty transitive dependency or
   // an untracked migration module invalidates committed production authority.
-  const dirtyOutput = runGitForCp060(sourceRoot, ['status', '--porcelain=v1', '--untracked-files=all']);
+  const dirtyOutput = runBoundGit(['status', '--porcelain=v1', '--untracked-files=all']);
   const dirty = dirtyOutput.length > 0;
   if (dirty && !input.allowCandidate) {
     throw new AgentIdentityValidationError('CP-060 runner source is dirty');
@@ -3351,11 +3441,18 @@ export function captureRunnerSourceManifest(input: {
     }
     return { path, sha256: sha256ExactFile(actual) };
   }).sort((a, b) => compareText(a.path, b.path));
+  const gitAfter = validateCp060GitExecutable(git.path);
+  if (gitAfter.sha256 !== git.sha256) {
+    throw new AgentIdentityValidationError('CP-060 Git executable changed while source authority was captured');
+  }
   const value = RunnerSourceManifestSchema.parse({
     format_version: AGENT_IDENTITY_RUNNER_SOURCE_FORMAT_VERSION,
     migration_id: AGENT_IDENTITY_MIGRATION_ID,
     authority_kind: dirty ? 'candidate' : 'committed',
     source_root: sourceRoot,
+    git_executable_path: git.path,
+    git_executable_sha256: git.sha256,
+    external_authority_sha256: externalAuthoritySha256,
     git_revision: gitRevision,
     git_tree_id: gitTreeId,
     tracked_files_index_sha256: trackedFilesIndexSha256,
@@ -5806,6 +5903,33 @@ const REV9_ATTRIBUTION_CLAUSES = [
   ['rev9-opencode-evidence-appendix', 'Before requesting approval of a regenerated semantic-plan digest, freeze an immutable, hash-identified, explicitly non-authoritative appendix containing the evidence and reasoning for the opencode-pr Partner-Opus profile disposition and content; the appendix supports human review but is not semantic-plan authority.'],
 ] as const;
 
+const REV10_PRODUCTION_STAGE_CLAUSES = [
+  ['rev10-sole-production-stage', '`apply --stage production --live` is the sole approved-root production writer; it internally performs the four canonical structured applies in plan order, all-project structured verification, one fresh semantic apply, semantic verification, source-integrated Full verification, and immutable Full/stage evidence.'],
+  ['rev10-fixture-only-direct-routes', 'Direct live structured apply, direct live semantic apply, and rollback require `--fixture-test-only` plus proof that every target and run path is canonical, disjoint, non-linked, and outside all approved production roots; fixture authority cannot become production authority.'],
+  ['rev10-package-authority', '`prepare` and production require absolute canonical package/runtime manifests with external digests, external parent package commit and annotated trust-tag authority, and exact Bun/Git executable paths and externally approved hashes; source independently validates parent HEAD/tag/spec ancestry, canonical bytes and tracked blobs, the exact parent allowlist, active semantic files, nested/deployed Git authority, and current runtime before any production read or mutation.'],
+  ['rev10-prepare-failure-evidence', 'After run-directory creation, every source `prepare` failure preserves all completed artifacts and snapshots and publishes immutable `prepare-failure.json` by create-only two-phase publication: sidecar first, JSON last as the commit marker. If source prepare PASSes but a later package-authority, prepared-review, or receipt step fails, the package similarly publishes `operator-prepare-failure.json` plus sidecar without modifying source evidence. Either failure permanently consumes the run path.'],
+  ['rev10-trust-boundary', 'A manual continuous sole-writer freeze begins before `prepare` and continues through Full; the local operator and operating system are trusted, and the package blocks accidental, agent, and procedural bypass—not malicious local-administrator deletion—so no ACL or external ledger can strengthen this trust model.'],
+  ['rev10-preproduction-status', 'Rev10 is an uncommitted pre-production candidate with three distinct authorities: semantic digest `485c38840d0471688534c8ae5c2689a7a5da7ecda5ee32d3cbd52b769a479883` is approved only for prepare/rehearsal; later exact structured-plan production approval remains absent; and external package commit + canonical manifest digest + annotated trust-tag approval remains absent. Deployed cleanliness/synchronization, prepare, and all production database access or mutation also remain absent.'],
+] as const;
+
+/** Exact B-1R clauses shared by source, parent, staging, and deployed surfaces. */
+export const CP060_B1R_SOURCE_AUTHORIZATION_CLAUSES = [
+  ['b1r-runner-source-format', 'Runtime authority uses runner-source format 5, including the source-owned production console module, and retains the exact external package/runtime, executable, dependency-tree, environment, and invocation bindings.'],
+  ['b1r-source-interactive-authorization', 'Source production creates the non-authorizing invocation marker, requires attached non-redirected interactive stdin and stdout before any approved-root live database/path read, generates a cryptographically random one-time challenge canonically bound to the exact run and package authorities, reads the exact case-sensitive response through its own console reader, and only then creates the fixed-path authorization artifact internally by sidecar-first, JSON-last publication. No caller supplies an authorization path, digest, capability, secret, or noninteractive bypass.'],
+  ['b1r-post-approval-order', 'After interactive approval, source revalidates package/runtime/prepared authority, reruns complete live prestate validation, publishes live-prestate evidence, creates the production-attempt marker, and enters the one-pass stage with authorization and authority guards before every governed action.'],
+  ['b1r-honest-tty-limit', 'Interactive TTY confirmation proves operator presence only within the trusted-local-operator model; it is not cryptographic personhood and cannot exclude a malicious local administrator.'],
+] as const;
+
+const REV10_IDENTITY_SKILL_CLAUSES = [
+  ['rev10-skill-sole-production-command', 'Approved-root production uses exactly one source-owned command: `apply --stage production --live`; operators never assemble direct live stages.'],
+  ['rev10-skill-internal-sequence', 'The source production command internally performs the four canonical structured applies in plan order, all-project structured verification, one fresh semantic apply, semantic verification, and source-integrated Full verification.'],
+  ['rev10-skill-fixture-only-routes', 'Direct live structured apply, direct live semantic apply, and rollback are fixture-test-only; every fixture target and run path must be canonical, disjoint, non-linked, and outside all approved production roots, and fixture authority can never become production authority.'],
+  ['rev10-skill-fail-stop', 'Production permits no automatic rollback, recovery, retry, resume, or second attempt; any failure preserves evidence and requires separately approved future authority.'],
+  ['rev10-skill-package-freeze', 'Production requires external approval of the exact package commit, canonical package-manifest digest, and annotated trust tag, plus a continuous manual sole-writer freeze from before prepare through source-integrated Full PASS.'],
+  ['rev10-skill-distinct-authorities', 'The semantic-plan digest remains prepare/rehearsal authority and the later structured-plan digest remains production-plan authority; neither substitutes for external package commit/manifest/tag approval.'],
+  ['rev10-skill-post-full-closeout', 'Ordinary post-Full project-status closeout is performed through state-manager after migration PASS and remains outside the migration packet and Full acceptance boundary.'],
+] as const;
+
 const STALE_MIGRATION_COMPLETION_CLAUSES = [
   ['stale-six-check', 'Six-check procedure'],
   ['stale-six-checks', 'Six checks'],
@@ -5866,9 +5990,9 @@ export function compileCp060DocumentaryContractManifest(input: {
   };
 
   const skillSpecs = [
-    ['identity_migration_skill', 'sams-agent-identity-migration', 'identity-skill', [...common, ...clauses(PROTECTED_STRUCTURED_BASELINE_CLAUSES), ...clauses(LEGACY_NULL_SUBJECT_CLAUSES), ...clauses(LEGACY_STORED_HASH_CLAUSES), ...clauses(REV9_ATTRIBUTION_CLAUSES)],
+    ['identity_migration_skill', 'sams-agent-identity-migration', 'identity-skill', [...common, ...clauses(PROTECTED_STRUCTURED_BASELINE_CLAUSES), ...clauses(LEGACY_NULL_SUBJECT_CLAUSES), ...clauses(LEGACY_STORED_HASH_CLAUSES), ...clauses(REV9_ATTRIBUTION_CLAUSES), ...clauses(REV10_IDENTITY_SKILL_CLAUSES), ...clauses(CP060_B1R_SOURCE_AUTHORIZATION_CLAUSES)],
       ['CP-060', 'migration', 'private deterministic executor'],
-      ['SAMS Agent Identity Migration', 'Authority Boundary', 'Two Digest Approvals', 'Deterministic Workflow', 'Stop and Reapproval Rules', 'Provenance', 'Prohibitions', 'Completion']],
+      ['SAMS Agent Identity Migration', 'Authority Boundary', 'Two Digest Approvals', 'Rev10 Production Boundary', 'Deterministic Workflow', 'Stop and Reapproval Rules', 'Provenance', 'Prohibitions', 'Completion']],
     ['state_migration_skill', 'state-migration', 'state-migration-skill', [...annex, ...clauses(CP060_RUNTIME_FENCE_CLAUSES), ...clauses(PROTECTED_STRUCTURED_BASELINE_CLAUSES), ...clauses(LEGACY_NULL_SUBJECT_CLAUSES), ...clauses(LEGACY_STORED_HASH_CLAUSES), ...clauses(REV9_ATTRIBUTION_CLAUSES)],
       ['migration', 'SAMS', 'Load when'],
       ['SAMS State Migration — Operational Protocol', 'Purpose', 'Migration Principles', 'Preflight', 'Verification Gate', 'Safety Constraints', 'First-Time Legacy-Markdown Agent-State Annex (CP-060)', 'CP-060 runtime fence']],
@@ -5920,11 +6044,12 @@ export function compileCp060DocumentaryContractManifest(input: {
     ['install-skill', 'sams-agent-identity-migration'],
     ['install-no-startup', 'The identity migration does not run during SAMS startup.'],
     ['install-prepare', 'prepare'],
-    ['install-semantic', 'apply --stage semantic'],
-    ['install-full', 'verify --stage full'],
+    ['install-production', 'apply --stage production --live'],
     ...PROTECTED_STRUCTURED_BASELINE_CLAUSES,
     ...LEGACY_NULL_SUBJECT_CLAUSES,
     ...LEGACY_STORED_HASH_CLAUSES,
+    ...REV10_PRODUCTION_STAGE_CLAUSES,
+    ...CP060_B1R_SOURCE_AUTHORIZATION_CLAUSES,
   ]));
   add('initial_migration_documentation', 'documentation', staging('initial-migration.md'), null, 'line_endings_only', 300, [
     ...annex,
@@ -5937,7 +6062,7 @@ export function compileCp060DocumentaryContractManifest(input: {
     { id: 'initial-adopted-status', exact_text: "`migration_status='adopted'`" },
   ], { forbidden_clauses: clauses(STALE_MIGRATION_COMPLETION_CLAUSES) });
   add('canonical_specification', 'specification', resolve(root, 'Artifacts_Agents', 'SPEC-SAMS.md'), null, 'line_endings_only', 500, clauses([
-    ['spec-version', 'v0.21.60'],
+    ['spec-version', 'v0.21.61'],
     ['spec-private-runner', 'cp060-deterministic-migration-runner'],
     ['spec-2.6', '§2.6'], ['spec-3.15', '§3.15'], ['spec-3.17', '§3.17'],
     ['spec-7.6.3', '§7.6.3'], ['spec-9.4.6', '§9.4.6'], ['spec-9.8', '§9.8'], ['spec-9.9', '§9.9'],
@@ -5950,9 +6075,11 @@ export function compileCp060DocumentaryContractManifest(input: {
     ...LEGACY_NULL_SUBJECT_CLAUSES,
     ...LEGACY_STORED_HASH_CLAUSES,
     ...REV9_ATTRIBUTION_CLAUSES,
+    ...REV10_PRODUCTION_STAGE_CLAUSES,
+    ...CP060_B1R_SOURCE_AUTHORIZATION_CLAUSES,
   ]), { forbidden_clauses: clauses(STALE_MIGRATION_COMPLETION_CLAUSES) });
   add('specification_changelog', 'changelog', resolve(root, 'Artifacts_Agents', 'SPEC-SAMS-changelog.md'), null, 'line_endings_only', 300, clauses([
-    ['changelog-entry', '## v0.21.60'],
+    ['changelog-entry', '## v0.21.61'],
     ['changelog-cp060', 'CP-060'],
     ['changelog-no-schema', 'No schema change'],
     ['changelog-surfaces', 'identity migration skill, private deterministic executor, recovery, and Full verifier'],
@@ -5963,6 +6090,8 @@ export function compileCp060DocumentaryContractManifest(input: {
     ...LEGACY_NULL_SUBJECT_CLAUSES,
     ...LEGACY_STORED_HASH_CLAUSES,
     ...REV9_ATTRIBUTION_CLAUSES,
+    ...REV10_PRODUCTION_STAGE_CLAUSES,
+    ...CP060_B1R_SOURCE_AUTHORIZATION_CLAUSES,
   ]));
 
   const equalityGroups = [...new Set(files.map(file => file.equality_group).filter((value): value is string => value !== null))]
@@ -6532,7 +6661,11 @@ export async function verifyCp060Full(input: {
   if (comparablePath(runner.value.source_root) !== comparablePath(cp060ExecutingSourceRoot())) {
     throw new AgentIdentityValidationError('Full runner source root differs from the actually executing module root');
   }
-  const observedSource = captureRunnerSourceManifest();
+  const observedSource = captureRunnerSourceManifest({
+    gitExecutable: runner.value.git_executable_path,
+    expectedGitExecutableSha256: runner.value.git_executable_sha256,
+    externalAuthoritySha256: runner.value.external_authority_sha256,
+  });
   if (JSON.stringify(observedSource.value) !== JSON.stringify(runner.value)) {
     throw new AgentIdentityValidationError('Full runner source no longer matches immutable authority');
   }

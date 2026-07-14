@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
+  CP060_B1R_SOURCE_AUTHORIZATION_CLAUSES,
   compileCp060DocumentaryContractManifest,
   parseDocumentaryContractManifest,
   parseCp060SkillForOpenCodeDiscovery,
@@ -181,6 +182,48 @@ describe('CP-060 documentary instruction authority', () => {
     for (const file of files) {
       const content = readFileSync(file.path, 'utf8');
       for (const clause of clauses) expect(content).toContain(clause);
+    }
+  });
+
+  test('all identity migration skill copies bind the substantive Rev10 production boundary', () => {
+    const clauses = [
+      'Approved-root production uses exactly one source-owned command: `apply --stage production --live`; operators never assemble direct live stages.',
+      'The source production command internally performs the four canonical structured applies in plan order, all-project structured verification, one fresh semantic apply, semantic verification, and source-integrated Full verification.',
+      'Direct live structured apply, direct live semantic apply, and rollback are fixture-test-only; every fixture target and run path must be canonical, disjoint, non-linked, and outside all approved production roots, and fixture authority can never become production authority.',
+      'Production permits no automatic rollback, recovery, retry, resume, or second attempt; any failure preserves evidence and requires separately approved future authority.',
+      'Production requires external approval of the exact package commit, canonical package-manifest digest, and annotated trust tag, plus a continuous manual sole-writer freeze from before prepare through source-integrated Full PASS.',
+      'The semantic-plan digest remains prepare/rehearsal authority and the later structured-plan digest remains production-plan authority; neither substitutes for external package commit/manifest/tag approval.',
+      'Ordinary post-Full project-status closeout is performed through state-manager after migration PASS and remains outside the migration packet and Full acceptance boundary.',
+    ];
+    const files = authority().value.files.filter(file => file.surface_key === 'identity_migration_skill');
+    expect(files).toHaveLength(3);
+    for (const file of files) {
+      const content = readFileSync(file.path, 'utf8');
+      for (const clause of clauses) expect(content).toContain(clause);
+      expect(CP060_B1R_SOURCE_AUTHORIZATION_CLAUSES.every(([, clause]) => content.includes(clause))).toBe(true);
+      expect(content).toContain('Production requires exactly two plan-digest approvals, plus separate package-authority approval:');
+      expect(content).toContain('Separately approve the exact parent package commit, canonical package-manifest SHA-256, and annotated trust tag.');
+      expect(content).not.toContain('Production requires exactly two explicit user approvals:');
+      expect(content).not.toContain('Run `apply --stage semantic` once for the whole packet.');
+      expect(content).not.toContain('complete independent Full verification');
+      expect(
+        !content.includes('runner-source format-4') &&
+        !content.includes('provide the exact typed production approval') &&
+        !content.includes('--operator-production-authorization') &&
+        content.includes('PowerShell inherits the attached console, performs no prompt or stdout parsing')
+      ).toBe(true);
+    }
+  });
+
+  test('state-migration skill copies remain byte-equal and contain no stale production commands', () => {
+    const files = authority().value.files.filter(file => file.surface_key === 'state_migration_skill');
+    expect(files).toHaveLength(3);
+    const contents = files.map(file => readFileSync(file.path, 'utf8').replaceAll('\r\n', '\n'));
+    expect(new Set(contents).size).toBe(1);
+    for (const content of contents) {
+      expect(content).not.toContain('apply --stage semantic');
+      expect(content).not.toContain('apply --stage production');
+      expect(content).not.toContain('independent Full');
     }
   });
 
