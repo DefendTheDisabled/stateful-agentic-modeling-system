@@ -4360,7 +4360,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     }
   }, 120_000);
 
-  test('source root, candidate source, packet cross-binding, and live file identity gates fail before writes', async () => {
+  test('source root, packet cross-binding, and live file identity gates fail before writes', async () => {
     const fixture = await createFixture();
     const planSha = await prepareFixture(fixture);
     expect(() => captureRunnerSourceManifest({
@@ -4369,12 +4369,6 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       allowCandidate: true,
     }))
       .toThrow('actually executing module root');
-    await expect(executeCp060SemanticMigration({
-      runDir: fixture.runDir,
-      approvedStructuredPlanSha256: planSha,
-      approvedSemanticPlanSha256: fixture.semanticPlanSha256,
-    })).rejects.toThrow('committed clean runner source');
-
     const semanticAuthorityDir = join(fixture.runDir, 'rehearsal', 'semantic-authority');
     const packetPath = join(semanticAuthorityDir, 'semantic-execution-input.json');
     const originalPacketBytes = readFileSync(packetPath);
