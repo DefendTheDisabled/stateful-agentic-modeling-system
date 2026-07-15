@@ -211,7 +211,8 @@ describe('CP-060 documentary and SPEC acceptance', () => {
       join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'proposal', 'pending', 'CP-060-agent-identity-migration.md'),
       'utf8',
     );
-    expect(proposal).toContain('**Status**: Rev 11');
+    expect(proposal).toContain('**Status**: Rev 12');
+    expect(proposal).toContain('Nested structured-only source commit `4b9d2c55e5eba015a0f887931bb52f648f2151a7`');
     expect(proposal).toContain('| Rev 9 |');
     expect(proposal).toContain('| Rev 10 |');
     expect(proposal).toContain('| Rev 11 |');
