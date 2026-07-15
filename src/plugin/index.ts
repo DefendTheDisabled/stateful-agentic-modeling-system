@@ -61,6 +61,7 @@ import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/in
 import { backfillStateEntryEmbeddings } from '../lifecycle/state-entry-backfill.js';
 import { createLivenessState, probeSessionPipeline } from './liveness.js';
 import type { SessionPipelineState } from './liveness.js';
+import { clearSamsRuntimeReadiness } from './runtime-readiness.js';
 
 // ─── Plugin State (Module-Level Singleton) ───────────────────
 
@@ -894,6 +895,11 @@ export function shutdownPlugin(state?: SAMSPluginState): void {
   if (!s) return;
 
   samsDebug.info('plugin', 'Plugin shutdown starting');
+
+  // CP-061 Partition C: readiness is process-local and root-scoped. A project
+  // shutdown removes only its marker so other roots in the same process remain
+  // isolated. Publication from successful hooks is intentionally a later phase.
+  clearSamsRuntimeReadiness(s.projectPath);
 
   // 0. Stop file watcher
   if (s.fileWatcher) {

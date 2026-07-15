@@ -32,6 +32,60 @@ import type { Plugin } from "@opencode-ai/plugin";
 import { existsSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 
+// CP-061 Partition C: the installed compaction plugin is loaded independently
+// from the SAMS source tree. Consume the narrow process-global contract directly
+// rather than importing a path that does not exist in deployed OpenCode config.
+const SAMS_RUNTIME_READINESS_SYMBOL_KEY = 'dtd.sams.runtime-readiness.v1';
+const SAMS_RUNTIME_READINESS_SYMBOL = Symbol.for(SAMS_RUNTIME_READINESS_SYMBOL_KEY);
+
+interface SamsRuntimeReadinessConsumerContract {
+  readonly contract: 'sams-runtime-readiness';
+  readonly version: 1;
+  isReady(projectRoot: string): boolean;
+}
+
+function getSamsRuntimeReadinessContract(): SamsRuntimeReadinessConsumerContract | undefined {
+  const candidate = (globalThis as typeof globalThis & { [key: symbol]: unknown })[
+    SAMS_RUNTIME_READINESS_SYMBOL
+  ];
+  if (typeof candidate !== 'object' || candidate === null) return undefined;
+
+  const contract = candidate as Partial<SamsRuntimeReadinessConsumerContract>;
+  if (contract.contract !== 'sams-runtime-readiness'
+      || contract.version !== 1
+      || typeof contract.isReady !== 'function') {
+    return undefined;
+  }
+  return contract as SamsRuntimeReadinessConsumerContract;
+}
+
+/**
+ * Minimal readiness consumer for the CP-061 spike.
+ *
+ * This intentionally does not change compaction prompt selection yet. Partition
+ * D will combine this evidence with exact adopted status while preserving the
+ * existing broad ACF applicability and default OpenCode behavior.
+ */
+function hasSamsRuntimeReadiness(
+  directory: string | undefined,
+  worktree: string | undefined,
+): boolean {
+  const contract = getSamsRuntimeReadinessContract();
+  if (!contract) return false;
+
+  const roots = [directory, worktree].filter(
+    (root): root is string => typeof root === 'string' && root.length > 0 && root !== '/',
+  );
+  for (const root of roots) {
+    try {
+      if (contract.isReady(root)) return true;
+    } catch {
+      // An incompatible or damaged producer must fail closed for compaction.
+    }
+  }
+  return false;
+}
+
 /** Debug mode: set ACF_DEBUG=true environment variable to enable file logging */
 const ACF_DEBUG = process.env.ACF_DEBUG === 'true';
 const ACF_DEBUG_FILE = "C:/ai-work/DTD/test-home/acf-debug.log";
