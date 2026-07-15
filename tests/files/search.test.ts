@@ -13,6 +13,7 @@ import { executeFileSearch, executeFileSearchAsync } from '../../src/files/searc
 import { openFederation, registerProject } from '../../src/core/federation.js';
 import { DEFAULT_FILE_CATEGORY_SUFFIXES, DEFAULT_FILE_AUTHORITY_PATTERNS, FILE_CROSS_PROJECT_MULTIPLIER } from '../../src/constants.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
+import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 let db: Database;
 let testDir: string;
@@ -37,8 +38,7 @@ beforeEach(() => {
   db.exec('PRAGMA foreign_keys = ON');
   applySchema(db);
 
-  testDir = join(process.cwd(), '.test-files-search-' + Date.now());
-  mkdirSync(testDir, { recursive: true });
+  testDir = createIsolatedTestDir('files-search-');
   mkdirSync(join(testDir, 'docs'), { recursive: true });
 });
 
@@ -227,12 +227,12 @@ describe('cross-project federation fan-out', () => {
 
   beforeEach(() => {
     // Set up a federation database and remote project
-    fedDir = join(process.cwd(), '.test-fed-' + Date.now());
+    fedDir = createIsolatedTestDir('files-fed-');
     mkdirSync(join(fedDir, '.sams'), { recursive: true });
     fedDb = openFederation(fedDir);
 
     // Create remote project directory and sams.db
-    remoteDir = join(process.cwd(), '.test-remote-' + Date.now());
+    remoteDir = createIsolatedTestDir('files-remote-');
     const remoteStateDir = join(remoteDir, '.state');
     mkdirSync(remoteStateDir, { recursive: true });
     remoteDbPath = join(remoteStateDir, 'sams.db');

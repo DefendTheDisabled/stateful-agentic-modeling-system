@@ -105,11 +105,11 @@ export function getTemplatesDir(): string {
  *   - Windows fallback: APPDATA or ~/AppData/Roaming
  *   - Unix fallback: ~/.config
  */
-export function resolveOpenCodeConfigDir(): string {
-  const xdgConfigHome = process.env.XDG_CONFIG_HOME
+export function resolveOpenCodeConfigDir(environment: NodeJS.ProcessEnv = process.env): string {
+  const xdgConfigHome = environment.XDG_CONFIG_HOME
     || (process.platform === 'win32'
-      ? (process.env.APPDATA ?? join(process.env.HOME ?? '', 'AppData', 'Roaming'))
-      : join(process.env.HOME ?? '', '.config'));
+      ? (environment.APPDATA ?? join(environment.HOME ?? '', 'AppData', 'Roaming'))
+      : join(environment.HOME ?? '', '.config'));
   return join(xdgConfigHome, 'opencode');
 }
 

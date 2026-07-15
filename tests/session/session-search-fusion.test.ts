@@ -15,6 +15,7 @@ import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpe
 import { applySchema } from '../../src/core/schema.js';
 import { openFederation, registerProject } from '../../src/core/federation.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
+import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import {
   SESSION_SEARCH_RRF_K,
@@ -501,12 +502,12 @@ describe('session_search_max_results fan-out honors config across remote project
   let fanoutSessionDb: Database;
 
   beforeEach(() => {
-    fedDir = join(process.cwd(), '.test-fed-sess-' + Date.now());
+    fedDir = createIsolatedTestDir('session-fed-');
     mkdirSync(join(fedDir, '.sams'), { recursive: true });
     fedDb = openFederation(fedDir);
 
     // Remote project with its own sams.db containing > 20 matching session messages.
-    remoteDir = join(process.cwd(), '.test-remote-sess-' + Date.now());
+    remoteDir = createIsolatedTestDir('session-remote-');
     mkdirSync(join(remoteDir, '.state'), { recursive: true });
     remoteDb = new Database(join(remoteDir, '.state', 'sams.db'), { create: true });
     remoteDb.exec('PRAGMA journal_mode = WAL');

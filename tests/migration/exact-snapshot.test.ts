@@ -9,7 +9,6 @@ import { Database } from 'bun:sqlite';
 import {
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -29,14 +28,13 @@ import {
   openExistingDatabaseForExactSnapshot,
 } from '../../src/migration/exact-snapshot.js';
 import type { DatabaseInspection } from '../../src/migration/exact-snapshot.js';
+import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 const PROJECT_UUID = '11111111-2222-4333-8444-555555555555';
-const TEST_PARENT = resolve(import.meta.dir);
-
 let tempRoot: string;
 
 beforeEach(() => {
-  tempRoot = mkdtempSync(join(TEST_PARENT, '.exact-snapshot-test-'));
+  tempRoot = createIsolatedTestDir('exact-snapshot-');
 });
 
 afterEach(() => {

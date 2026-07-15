@@ -436,20 +436,23 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
  * @param projectPath - The project root directory
  * @returns Fully resolved SamsConfig with all fields populated
  */
-export function resolveConfig(projectPath: string): SamsConfig {
+export function resolveConfig(
+  projectPath: string,
+  environment: NodeJS.ProcessEnv = process.env,
+): SamsConfig {
   let config: SamsConfig = { ...CONFIG_DEFAULTS };
 
   // 1. Global config: {XDG_CONFIG_HOME}/opencode/sams.json
-  const xdgConfigHome = process.env.XDG_CONFIG_HOME
+  const xdgConfigHome = environment.XDG_CONFIG_HOME
     || (process.platform === 'win32'
-      ? (process.env.APPDATA ?? join(process.env.HOME ?? '', 'AppData', 'Roaming'))
-      : join(process.env.HOME ?? '', '.config'));
+      ? (environment.APPDATA ?? join(environment.HOME ?? '', 'AppData', 'Roaming'))
+      : join(environment.HOME ?? '', '.config'));
   const globalConfigDir = join(xdgConfigHome, 'opencode');
   const globalPath = join(globalConfigDir, 'sams.json');
   let globalOverrides = readJsonFile(globalPath);
 
   // CP-022.14: Use OPENCODE_CONFIG_DIR when available for auto-creation target
-  const opencodeConfigDir = process.env.OPENCODE_CONFIG_DIR;
+  const opencodeConfigDir = environment.OPENCODE_CONFIG_DIR;
   const autoCreateDir = opencodeConfigDir ?? globalConfigDir;
   const autoCreatePath = join(autoCreateDir, 'sams.json');
 

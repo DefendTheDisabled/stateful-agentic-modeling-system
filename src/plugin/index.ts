@@ -55,7 +55,7 @@ import { resolveConfig, writeEffectiveConfigSnapshot, pruneConfigFromProjectMeta
 import type { SamsConfig } from './config.js';
 import { createOpenCodeTools } from './tools.js';
 import { createWriteToolConfigHook } from './config-hook.js';
-import { installTemplates, logInstallResults } from './installer.js';
+import { installTemplates, logInstallResults, resolveOpenCodeConfigDir } from './installer.js';
 import { indexSessionPart, processSessionBatch, reconcileMissingSessionMessages, resolveOpenCodeProjectId, resolveOpenCodeDbPath, getLatestUserAgent } from '../session/index.js';
 import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/indexer.js';
 import { backfillStateEntryEmbeddings } from '../lifecycle/state-entry-backfill.js';
@@ -138,6 +138,7 @@ export function getPluginState(): SAMSPluginState | null {
 export function discoverWorkspaceRoot(
   configFederationRoot?: string | null | false,
   startDir?: string,
+  environment: NodeJS.ProcessEnv = process.env,
 ): string | null {
   // 1. Config-provided value (already merged: project > global) — trust explicit config
   if (configFederationRoot === null || configFederationRoot === false) return null;
@@ -146,7 +147,7 @@ export function discoverWorkspaceRoot(
   }
 
   // 2. Environment variable: SAMS_WORKSPACE_ROOT (+ deprecated SAMS_DTD_ROOT)
-  const envRoot = process.env.SAMS_WORKSPACE_ROOT ?? process.env.SAMS_DTD_ROOT;
+  const envRoot = environment.SAMS_WORKSPACE_ROOT ?? environment.SAMS_DTD_ROOT;
   if (envRoot && existsSync(envRoot)) {
     return resolve(envRoot);
   }
@@ -197,16 +198,21 @@ export function discoverWorkspaceRoot(
  * 7. Register project in federation
  * 8. Create message handler
  */
-export function initializePlugin(options?: {
+export interface InitializePluginOptions {
   projectPath?: string;
   embeddingProvider?: EmbeddingProvider | null;
-}): SAMSPluginState {
+  /** Explicit environment snapshot for deterministic tests/diagnostics. */
+  environment?: NodeJS.ProcessEnv;
+}
+
+export function initializePlugin(options?: InitializePluginOptions): SAMSPluginState {
   const projectPath = options?.projectPath ?? process.cwd();
+  const environment = options?.environment ?? process.env;
 
   // ─── Configuration Resolution (§2.4) — BEFORE database init and logging ─
   // Hoisted so (1) hook_enabled: false prevents database creation entirely,
   // and (2) debug config is available before the first log call.
-  const resolvedConfig = resolveConfig(projectPath);
+  const resolvedConfig = resolveConfig(projectPath, environment);
 
   // ─── Upgrade debug logger from config (OR with SAMS_DEBUG env var) ─
   // Must happen before ANY samsDebug calls to avoid losing early messages.
@@ -217,7 +223,7 @@ export function initializePlugin(options?: {
 
   samsDebug.info('plugin', 'Initializing SAMS plugin', { projectPath });
 
-  const workspaceRoot = discoverWorkspaceRoot(resolvedConfig.federation_root, projectPath);
+  const workspaceRoot = discoverWorkspaceRoot(resolvedConfig.federation_root, projectPath, environment);
   samsDebug.info('plugin', 'Workspace root discovery', { workspaceRoot: workspaceRoot ?? 'null (single-project mode)' });
 
   // ─── Database paths ────────────────────────────
@@ -417,14 +423,14 @@ export function initializePlugin(options?: {
   // Align-B: honor OPENCODE_DB (via resolveOpenCodeDbPath) so SAMS reads the SAME
   // session DB the host writes — critical for the isolated v1.17.11 staging build
   // (OPENCODE_DB → opencode-migration.db) and correct at cutover (canonical opencode.db).
-  const candidatePath = resolveOpenCodeDbPath();
+  const candidatePath = resolveOpenCodeDbPath(environment);
   if (candidatePath && existsSync(candidatePath)) {
     try {
       sessionDb = new Database(candidatePath, { readonly: true });
       sessionDb.exec('PRAGMA query_only = ON');
       sessionDb.exec('PRAGMA busy_timeout = 2000');
       sessionDbPath = candidatePath;
-      samsDebug.info('plugin', 'OpenCode session DB opened', { sessionDbPath, opencodeDbOverride: process.env.OPENCODE_DB ? true : false });
+      samsDebug.info('plugin', 'OpenCode session DB opened', { sessionDbPath, opencodeDbOverride: Boolean(environment.OPENCODE_DB) });
     } catch (err) {
       samsDebug.warn('plugin', 'Session DB open failed', { error: err instanceof Error ? err.message : String(err) });
       sessionDb = null;
@@ -614,7 +620,7 @@ export function initializePlugin(options?: {
   // Install/update SAMS template files (agents, skills, plugin) to OpenCode config dir.
   // Runs on every plugin load: compare-and-sync (missing → install, different → update, identical → skip).
   try {
-    const installResults = installTemplates();
+    const installResults = installTemplates(resolveOpenCodeConfigDir(environment));
     logInstallResults(installResults);
   } catch (err) {
     samsDebug.warn('plugin', 'Template installation failed (non-fatal)', {

@@ -4,11 +4,6 @@ import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 
 const STATE_MODEL_ROOT = resolve(import.meta.dir, '../../..');
-const DEPLOYED_CONFIG_ROOT = resolve(
-  process.env.XDG_CONFIG_HOME ?? 'C:\\ai-work\\DTD\\test-home\\config',
-  'opencode',
-);
-
 interface Surface {
   name: string;
   content: string;
@@ -43,7 +38,6 @@ function skillPaths(name: string): string[] {
   return [
     parentPath('sams', 'src', 'templates', 'skills', name, 'SKILL.md'),
     parentPath('sams-opencode-config', 'skills', name, 'SKILL.md'),
-    join(DEPLOYED_CONFIG_ROOT, 'skills', name, 'SKILL.md'),
   ];
 }
 
@@ -56,14 +50,13 @@ const INSTRUCTION_PATHS: Array<[string, string]> = [
   ['staging state-update system instruction', parentPath('sams-opencode-config', 'system-instructions', 'state-update.md')],
   ['source state-manager prompt', parentPath('sams', 'src', 'templates', 'agent', 'state-manager.md')],
   ['staging state-manager prompt', parentPath('sams-opencode-config', 'agents', 'state-manager.md')],
-  ['deployed state-manager prompt', join(DEPLOYED_CONFIG_ROOT, 'agent', 'state-manager.md')],
   ...[
     'state-migration',
     'sams-state-update',
     'sams-schema',
     'sams-calibrated-sqlite-migration',
   ].flatMap(name => skillPaths(name).map((path, index) => [
-    `${['source', 'staging', 'deployed'][index]} ${name} skill`,
+    `${['source', 'staging'][index]} ${name} skill`,
     path,
   ] as [string, string])),
   ['initial migration guide', parentPath('sams-opencode-config', 'initial-migration.md')],
@@ -144,7 +137,7 @@ describe('CP-060 active-surface retirement inventory', () => {
       ...OPERATOR_DOC_PATHS.map(([name, path]) => ({ name, content: readText(path) })),
       ...currentDocumentSurfaces(),
     ];
-    expect(surfaces).toHaveLength(29);
+    expect(surfaces).toHaveLength(24);
     expect(new Set(surfaces.map(surface => surface.name)).size).toBe(surfaces.length);
 
     for (const surface of surfaces) {
@@ -163,7 +156,7 @@ describe('CP-060 active-surface retirement inventory', () => {
     }
   });
 
-  test('all source/staging/deployed copies independently preserve retirement while CP-061 sync is pending', () => {
+  test('source and staging copies independently preserve retirement while deployed sync stays an external gate', () => {
     for (const name of [
       'state-migration',
       'sams-state-update',
@@ -201,7 +194,7 @@ describe('CP-060 active-surface retirement inventory', () => {
     }
   });
 
-  test('one-time skill is absent from active paths and installer while calibrated skill remains synchronized', () => {
+  test('one-time skill is absent from source/staging paths and installer while deployed sync remains external', () => {
     expect(REMOVED_IDENTITY_SKILL_PATHS.every(path => !existsSync(path))).toBe(true);
 
     const installer = readText(parentPath('sams', 'src', 'plugin', 'installer.ts'));

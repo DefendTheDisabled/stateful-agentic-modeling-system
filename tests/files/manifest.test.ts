@@ -24,6 +24,7 @@ import {
   DEFAULT_FILE_INCLUDE_PATTERNS,
   DEFAULT_FILE_EXCLUDE_PATTERNS,
 } from '../../src/constants.js';
+import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 let db: Database;
 let testDir: string;
@@ -35,8 +36,7 @@ beforeEach(() => {
   applySchema(db);
 
   // Create a temp directory for filesystem tests
-  testDir = join(process.cwd(), '.test-files-manifest-' + Date.now());
-  mkdirSync(testDir, { recursive: true });
+  testDir = createIsolatedTestDir('files-manifest-');
 });
 
 afterEach(() => {

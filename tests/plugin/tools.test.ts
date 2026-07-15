@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
 import type { ToolRegistrationDeps } from '../../src/plugin/tools.js';
-import { initializePlugin, shutdownPlugin } from '../../src/plugin/index.js';
+import { shutdownPlugin } from '../../src/plugin/index.js';
 import type { SAMSPluginState } from '../../src/plugin/index.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { SessionManager } from '../../src/plugin/session.js';
@@ -29,6 +29,7 @@ import {
   PROJECT_PATHS,
 } from '../session/session-test-helpers.js';
 import { Database } from 'bun:sqlite';
+import { initializeTestPlugin, invokeTestSamsPlugin } from '../fixtures/plugin-test-helpers.js';
 
 // ─── Helpers ────────────────────────────────────────────────
 
@@ -50,7 +51,7 @@ describe('createOpenCodeTools', () => {
 
   beforeEach(() => {
     tempDir = createTempDir('tools');
-    state = initializePlugin({
+    state = initializeTestPlugin({
       projectPath: tempDir,
       embeddingProvider: new MockEmbeddingProvider(),
     });
@@ -463,9 +464,7 @@ describe('samsPlugin', () => {
 
   test('samsPlugin returns hooks with tool map', async () => {
     tempDir = createTempDir('plugin-fn');
-    const { samsPlugin } = await import('../../src/plugin/index.js');
-
-    const hooks = await samsPlugin({
+    const hooks = await invokeTestSamsPlugin({
       client: null as unknown,
       project: null as unknown,
       directory: tempDir,
@@ -485,9 +484,7 @@ describe('samsPlugin', () => {
 
   test('samsPlugin returns lifecycle hooks', async () => {
     tempDir = createTempDir('plugin-hooks');
-    const { samsPlugin } = await import('../../src/plugin/index.js');
-
-    const hooks = await samsPlugin({
+    const hooks = await invokeTestSamsPlugin({
       client: null as unknown,
       project: null as unknown,
       directory: tempDir,

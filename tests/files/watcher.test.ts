@@ -16,6 +16,7 @@ import {
 } from '../../src/constants.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import type { EmbeddingProvider } from '../../src/types.js';
+import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 let db: Database;
 let testDir: string;
@@ -26,8 +27,7 @@ beforeEach(() => {
   db.exec('PRAGMA foreign_keys = ON');
   applySchema(db);
 
-  testDir = join(process.cwd(), '.test-files-watcher-' + Date.now());
-  mkdirSync(testDir, { recursive: true });
+  testDir = createIsolatedTestDir('files-watcher-');
 });
 
 afterEach(() => {

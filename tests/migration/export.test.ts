@@ -8,10 +8,11 @@ import { existsSync, rmSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { exportToMarkdown, exportToFile } from '../../src/migration/export.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
+import { getIsolatedFixturePath } from '../fixtures/isolation-paths.js';
 
 // ─── Test fixtures ──────────────────────────────────────────
 
-const TEST_EXPORT_DIR = join(import.meta.dir, '..', '..', '.test-export');
+const TEST_EXPORT_DIR = getIsolatedFixturePath('export');
 
 function cleanupExportDir(): void {
   try {

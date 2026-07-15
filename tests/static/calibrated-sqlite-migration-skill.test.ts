@@ -5,14 +5,9 @@ import { describe, expect, test } from 'bun:test';
 import { parseCp060SkillForOpenCodeDiscovery } from '../../src/migration/agent-identity.js';
 
 const STATE_MODEL_ROOT = resolve(import.meta.dir, '../../..');
-const DEPLOYED_CONFIG_ROOT = resolve(
-  process.env.XDG_CONFIG_HOME ?? 'C:\\ai-work\\DTD\\test-home\\config',
-  'opencode',
-);
 const SKILL_PATHS = [
   join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', 'sams-calibrated-sqlite-migration', 'SKILL.md'),
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'skills', 'sams-calibrated-sqlite-migration', 'SKILL.md'),
-  join(DEPLOYED_CONFIG_ROOT, 'skills', 'sams-calibrated-sqlite-migration', 'SKILL.md'),
 ];
 
 function sha256(bytes: Buffer): string {
@@ -35,7 +30,7 @@ describe('calibrated SQLite migration skill', () => {
       'identity correction',
       'multi-database data change',
     ]) expect(discovered.description).toContain(trigger);
-    expect(SKILL_PATHS.slice(1)).toHaveLength(2);
+    expect(SKILL_PATHS.slice(1)).toHaveLength(1);
   });
 
   test('skill contains every substantive calibration boundary', () => {

@@ -33,32 +33,26 @@ function removeTempDir(dir: string): void {
   try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
 }
 
+function resolveTestConfig(projectPath: string, xdgConfigHome = join(projectPath, 'fake-config')): SamsConfig {
+  return resolveConfig(projectPath, {
+    XDG_CONFIG_HOME: xdgConfigHome,
+    HOME: join(xdgConfigHome, 'home'),
+  });
+}
+
 // ─── resolveConfig Tests ────────────────────────────────────
 
 describe('resolveConfig', () => {
   let tempDir: string;
-  const savedEnv: Record<string, string | undefined> = {};
-
-  beforeEach(() => {
-    savedEnv.XDG_CONFIG_HOME = process.env.XDG_CONFIG_HOME;
-  });
 
   afterEach(() => {
     if (tempDir) removeTempDir(tempDir);
-    // Restore env
-    if (savedEnv.XDG_CONFIG_HOME !== undefined) {
-      process.env.XDG_CONFIG_HOME = savedEnv.XDG_CONFIG_HOME;
-    } else {
-      delete process.env.XDG_CONFIG_HOME;
-    }
   });
 
   test('returns defaults when no config files exist', () => {
     tempDir = createTempDir('no-config');
     // Point XDG_CONFIG_HOME to a non-existent path to prevent global file interference
-    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
-
-    const config = resolveConfig(tempDir);
+    const config = resolveTestConfig(tempDir);
 
     expect(config.hook_enabled).toBe(true);
     expect(config.activation_mode).toBe('disabled'); // CP-047: default hibernates Mode 2
@@ -75,20 +69,16 @@ describe('resolveConfig', () => {
 
   test("accepts and round-trips activation_mode 'disabled' (CP-047, Test Spec 4)", () => {
     tempDir = createTempDir('disabled-mode');
-    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
-
     writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({
       activation_mode: 'disabled',
     }));
 
-    const config = resolveConfig(tempDir);
+    const config = resolveTestConfig(tempDir);
     expect(config.activation_mode).toBe('disabled');
   });
 
   test('reads project sams.json overrides', () => {
     tempDir = createTempDir('project-config');
-    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
-
     writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({
       hook_enabled: false,
       activation_mode: 'trigger',
@@ -96,7 +86,7 @@ describe('resolveConfig', () => {
       sams_excluded_agents: ['associate-fresh', 'associate-kimi'],
     }));
 
-    const config = resolveConfig(tempDir);
+    const config = resolveTestConfig(tempDir);
 
     expect(config.hook_enabled).toBe(false);
     expect(config.activation_mode).toBe('trigger');
@@ -111,7 +101,6 @@ describe('resolveConfig', () => {
     tempDir = createTempDir('global-config');
     const configDir = join(tempDir, 'config', 'opencode');
     mkdirSync(configDir, { recursive: true });
-    process.env.XDG_CONFIG_HOME = join(tempDir, 'config');
 
     writeFileSync(join(configDir, 'sams.json'), JSON.stringify({
       activation_mode: 'semantic',
@@ -121,7 +110,7 @@ describe('resolveConfig', () => {
     const projectDir = join(tempDir, 'project');
     mkdirSync(projectDir, { recursive: true });
 
-    const config = resolveConfig(projectDir);
+    const config = resolveTestConfig(projectDir, join(tempDir, 'config'));
 
     expect(config.activation_mode).toBe('semantic');
     expect(config.sams_search_max_results).toBe(20);
@@ -132,7 +121,6 @@ describe('resolveConfig', () => {
     tempDir = createTempDir('merge-order');
     const configDir = join(tempDir, 'config', 'opencode');
     mkdirSync(configDir, { recursive: true });
-    process.env.XDG_CONFIG_HOME = join(tempDir, 'config');
 
     // Global: set activation_mode to 'semantic'
     writeFileSync(join(configDir, 'sams.json'), JSON.stringify({
@@ -147,7 +135,7 @@ describe('resolveConfig', () => {
       activation_mode: 'trigger',
     }));
 
-    const config = resolveConfig(projectDir);
+    const config = resolveTestConfig(projectDir, join(tempDir, 'config'));
 
     expect(config.activation_mode).toBe('trigger');     // project wins
     expect(config.injection_max_tokens).toBe(30000);    // global applies
@@ -156,11 +144,9 @@ describe('resolveConfig', () => {
 
   test('handles malformed JSON gracefully', () => {
     tempDir = createTempDir('malformed');
-    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
-
     writeFileSync(join(tempDir, 'sams.json'), 'this is not json {{{');
 
-    const config = resolveConfig(tempDir);
+    const config = resolveTestConfig(tempDir);
 
     // Should get defaults
     expect(config.hook_enabled).toBe(true);
@@ -169,8 +155,6 @@ describe('resolveConfig', () => {
 
   test('handles partial/invalid types gracefully', () => {
     tempDir = createTempDir('bad-types');
-    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
-
     writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({
       hook_enabled: 'not-a-bool',          // invalid: not boolean or 'true'/'false'
       activation_mode: 'invalid_mode',     // invalid enum
@@ -178,7 +162,7 @@ describe('resolveConfig', () => {
       sams_excluded_agents: 'not-an-array', // invalid type
     }));
 
-    const config = resolveConfig(tempDir);
+    const config = resolveTestConfig(tempDir);
 
     // All should fall back to defaults
     expect(config.hook_enabled).toBe(true);
@@ -189,15 +173,13 @@ describe('resolveConfig', () => {
 
   test('clamps numeric values to valid ranges', () => {
     tempDir = createTempDir('clamp');
-    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
-
     writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({
       injection_max_tokens: 999999,  // above max 200000
       tier1_budget_ratio: 5.0,       // above max 1.0
       sams_search_max_results: 0,    // below min 1
     }));
 
-    const config = resolveConfig(tempDir);
+    const config = resolveTestConfig(tempDir);
 
     expect(config.injection_max_tokens).toBe(200000);
     expect(config.tier1_budget_ratio).toBe(1.0);
@@ -206,20 +188,16 @@ describe('resolveConfig', () => {
 
   test('accepts string booleans "true"/"false"', () => {
     tempDir = createTempDir('string-bool');
-    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
-
     writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({
       hook_enabled: 'false',
     }));
 
-    const config = resolveConfig(tempDir);
+    const config = resolveTestConfig(tempDir);
     expect(config.hook_enabled).toBe(false);
   });
 
   test('merges file_category_suffixes as record', () => {
     tempDir = createTempDir('record-merge');
-    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
-
     writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({
       file_category_suffixes: {
         todo_registry: '.custom-registry',
@@ -227,7 +205,7 @@ describe('resolveConfig', () => {
       },
     }));
 
-    const config = resolveConfig(tempDir);
+    const config = resolveTestConfig(tempDir);
     expect(config.file_category_suffixes.todo_registry).toBe('.custom-registry');
     expect(config.file_category_suffixes.roadmap).toBe('.custom-roadmap');
   });
@@ -237,19 +215,14 @@ describe('resolveConfig', () => {
 
 describe('CP-047 Rev 3 — critical_monitor_enabled config', () => {
   let tempDir: string;
-  const savedEnv: Record<string, string | undefined> = {};
-  beforeEach(() => { savedEnv.XDG_CONFIG_HOME = process.env.XDG_CONFIG_HOME; });
   afterEach(() => {
     if (tempDir) removeTempDir(tempDir);
-    if (savedEnv.XDG_CONFIG_HOME !== undefined) process.env.XDG_CONFIG_HOME = savedEnv.XDG_CONFIG_HOME;
-    else delete process.env.XDG_CONFIG_HOME;
   });
 
   function resolveWith(json: Record<string, unknown> | null): SamsConfig {
     tempDir = createTempDir('crit-monitor');
-    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config'); // isolate from any global config
     if (json) writeFileSync(join(tempDir, 'sams.json'), JSON.stringify(json));
-    return resolveConfig(tempDir);
+    return resolveTestConfig(tempDir);
   }
 
   test('defaults to true when unset; activation_mode default stays disabled (orthogonal)', () => {
@@ -300,20 +273,14 @@ describe('CP-047 Rev 3 — critical_monitor_enabled config', () => {
 
 describe('resolveConfig — bare-keyword state_update_agents', () => {
   let tempDir: string;
-  const savedEnv: Record<string, string | undefined> = {};
-
-  beforeEach(() => { savedEnv.XDG_CONFIG_HOME = process.env.XDG_CONFIG_HOME; });
   afterEach(() => {
     if (tempDir) removeTempDir(tempDir);
-    if (savedEnv.XDG_CONFIG_HOME !== undefined) process.env.XDG_CONFIG_HOME = savedEnv.XDG_CONFIG_HOME;
-    else delete process.env.XDG_CONFIG_HOME;
   });
 
   function resolveWithProjectSamsJson(json: Record<string, unknown>): SamsConfig {
     tempDir = createTempDir('bare-keyword');
-    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config'); // isolate from global config
     writeFileSync(join(tempDir, 'sams.json'), JSON.stringify(json));
-    return resolveConfig(tempDir);
+    return resolveTestConfig(tempDir);
   }
 
   test('bare "*" normalizes to ["*"]', () => {
@@ -678,28 +645,21 @@ describe('CP-050 threading static-check', () => {
 
 describe('CP-049 — file_exclude_patterns additive merge (DD-1)', () => {
   let tempDir: string;
-  const savedEnv: Record<string, string | undefined> = {};
-
-  beforeEach(() => { savedEnv.XDG_CONFIG_HOME = process.env.XDG_CONFIG_HOME; });
   afterEach(() => {
     if (tempDir) removeTempDir(tempDir);
-    if (savedEnv.XDG_CONFIG_HOME !== undefined) process.env.XDG_CONFIG_HOME = savedEnv.XDG_CONFIG_HOME;
-    else delete process.env.XDG_CONFIG_HOME;
   });
 
   test('no override → resolved excludes equal the built-in defaults', () => {
     tempDir = createTempDir('excl-default');
-    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
-    expect(resolveConfig(tempDir).file_exclude_patterns).toEqual([...DEFAULT_FILE_EXCLUDE_PATTERNS]);
+    expect(resolveTestConfig(tempDir).file_exclude_patterns).toEqual([...DEFAULT_FILE_EXCLUDE_PATTERNS]);
   });
 
   test('override UNIONS onto the defaults — every safety default still present (DD-1)', () => {
     tempDir = createTempDir('excl-additive');
-    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
     writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({
       file_exclude_patterns: ['**/sams-spec-archive/**'],
     }));
-    const config = resolveConfig(tempDir);
+    const config = resolveTestConfig(tempDir);
     for (const def of DEFAULT_FILE_EXCLUDE_PATTERNS) {
       expect(config.file_exclude_patterns).toContain(def); // safety rails preserved
     }
@@ -708,20 +668,18 @@ describe('CP-049 — file_exclude_patterns additive merge (DD-1)', () => {
 
   test('file_include_patterns keeps REPLACE semantics (DD-2 regression guard)', () => {
     tempDir = createTempDir('incl-replace');
-    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
     writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({
       file_include_patterns: ['**/*.md'], // drops the default '**/*.txt'
     }));
-    expect(resolveConfig(tempDir).file_include_patterns).toEqual(['**/*.md']); // REPLACE, not union
+    expect(resolveTestConfig(tempDir).file_include_patterns).toEqual(['**/*.md']); // REPLACE, not union
   });
 
   test('de-duplicates: an override repeating a default adds no duplicate', () => {
     tempDir = createTempDir('excl-dedup');
-    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
     writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({
       file_exclude_patterns: ['**/node_modules/**', '**/custom/**'], // node_modules already a default
     }));
-    const config = resolveConfig(tempDir);
+    const config = resolveTestConfig(tempDir);
     expect(config.file_exclude_patterns.filter(p => p === '**/node_modules/**')).toHaveLength(1);
     expect(config.file_exclude_patterns).toContain('**/custom/**');
   });
@@ -730,13 +688,12 @@ describe('CP-049 — file_exclude_patterns additive merge (DD-1)', () => {
     tempDir = createTempDir('excl-layers');
     const configDir = join(tempDir, 'config', 'opencode');
     mkdirSync(configDir, { recursive: true });
-    process.env.XDG_CONFIG_HOME = join(tempDir, 'config');
     writeFileSync(join(configDir, 'sams.json'), JSON.stringify({ file_exclude_patterns: ['**/global-only/**'] }));
     const projectDir = join(tempDir, 'project');
     mkdirSync(projectDir, { recursive: true });
     writeFileSync(join(projectDir, 'sams.json'), JSON.stringify({ file_exclude_patterns: ['**/project-only/**'] }));
 
-    const config = resolveConfig(projectDir);
+    const config = resolveTestConfig(projectDir, join(tempDir, 'config'));
     for (const def of DEFAULT_FILE_EXCLUDE_PATTERNS) expect(config.file_exclude_patterns).toContain(def);
     expect(config.file_exclude_patterns).toContain('**/global-only/**');
     expect(config.file_exclude_patterns).toContain('**/project-only/**');
@@ -744,15 +701,13 @@ describe('CP-049 — file_exclude_patterns additive merge (DD-1)', () => {
 
   test('empty / invalid override → defaults unchanged', () => {
     tempDir = createTempDir('excl-empty');
-    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
     writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({ file_exclude_patterns: [] }));
-    expect(resolveConfig(tempDir).file_exclude_patterns).toEqual([...DEFAULT_FILE_EXCLUDE_PATTERNS]);
+    expect(resolveTestConfig(tempDir).file_exclude_patterns).toEqual([...DEFAULT_FILE_EXCLUDE_PATTERNS]);
     removeTempDir(tempDir);
 
     tempDir = createTempDir('excl-invalid');
-    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
     writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({ file_exclude_patterns: 'not-an-array' }));
-    expect(resolveConfig(tempDir).file_exclude_patterns).toEqual([...DEFAULT_FILE_EXCLUDE_PATTERNS]);
+    expect(resolveTestConfig(tempDir).file_exclude_patterns).toEqual([...DEFAULT_FILE_EXCLUDE_PATTERNS]);
   });
 });
 
@@ -760,21 +715,16 @@ describe('CP-049 — file_exclude_patterns additive merge (DD-1)', () => {
 
 describe('CP-049 — collection configs keep REPLACE semantics (DD-10)', () => {
   let tempDir: string;
-  const savedEnv: Record<string, string | undefined> = {};
-  beforeEach(() => { savedEnv.XDG_CONFIG_HOME = process.env.XDG_CONFIG_HOME; });
   afterEach(() => {
     if (tempDir) removeTempDir(tempDir);
-    if (savedEnv.XDG_CONFIG_HOME !== undefined) process.env.XDG_CONFIG_HOME = savedEnv.XDG_CONFIG_HOME;
-    else delete process.env.XDG_CONFIG_HOME;
   });
 
   test('file_category_suffixes REPLACES the default map (a different key drops defaults)', () => {
     tempDir = createTempDir('cat-replace');
-    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
     writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({
       file_category_suffixes: { spec: '.myspec' }, // does NOT include the default keys
     }));
-    const config = resolveConfig(tempDir);
+    const config = resolveTestConfig(tempDir);
     expect(config.file_category_suffixes).toEqual({ spec: '.myspec' });
     expect(config.file_category_suffixes.todo_registry).toBeUndefined(); // default dropped (REPLACE)
     expect(config.file_category_suffixes.roadmap).toBeUndefined();
@@ -782,11 +732,10 @@ describe('CP-049 — collection configs keep REPLACE semantics (DD-10)', () => {
 
   test('file_authority_patterns REPLACES the default map', () => {
     tempDir = createTempDir('auth-replace');
-    process.env.XDG_CONFIG_HOME = join(tempDir, 'fake-config');
     writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({
       file_authority_patterns: { user_authored: ['custom/**'] }, // omits the default sams_export key
     }));
-    const config = resolveConfig(tempDir);
+    const config = resolveTestConfig(tempDir);
     expect(config.file_authority_patterns).toEqual({ user_authored: ['custom/**'] });
     expect(config.file_authority_patterns.sams_export).toBeUndefined(); // default dropped (REPLACE)
   });

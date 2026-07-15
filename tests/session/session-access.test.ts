@@ -6,7 +6,7 @@
  * Detailed RRF fusion tests are in session-search-fusion.test.ts.
  */
 
-import { describe, test, expect, beforeAll, afterAll, afterEach } from 'bun:test';
+import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { resolveOpenCodeDbPath, resolveOpenCodeProjectId, getLatestUserAgent, sessionList, sessionRead, sessionSearch, sessionInfo } from '../../src/session/session-access.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
@@ -26,38 +26,28 @@ import { join } from 'node:path';
 
 // ─── Align-B: resolveOpenCodeDbPath honors OPENCODE_DB ─────────
 describe('resolveOpenCodeDbPath (Align-B: OPENCODE_DB override)', () => {
-  const savedOpencodeDb = process.env.OPENCODE_DB;
-  const savedXdg = process.env.XDG_DATA_HOME;
-
-  afterEach(() => {
-    if (savedOpencodeDb === undefined) delete process.env.OPENCODE_DB;
-    else process.env.OPENCODE_DB = savedOpencodeDb;
-    if (savedXdg === undefined) delete process.env.XDG_DATA_HOME;
-    else process.env.XDG_DATA_HOME = savedXdg;
-  });
-
   test('returns OPENCODE_DB verbatim when set (absolute override)', () => {
-    process.env.OPENCODE_DB = 'C:/staging/opencode-migration.db';
-    process.env.XDG_DATA_HOME = 'C:/data-home';
-    expect(resolveOpenCodeDbPath()).toBe('C:/staging/opencode-migration.db');
+    expect(resolveOpenCodeDbPath({
+      OPENCODE_DB: 'C:/staging/opencode-migration.db',
+      XDG_DATA_HOME: 'C:/data-home',
+    })).toBe('C:/staging/opencode-migration.db');
   });
 
   test('OPENCODE_DB takes precedence over XDG_DATA_HOME', () => {
-    process.env.OPENCODE_DB = '/abs/migration.db';
-    process.env.XDG_DATA_HOME = '/xdg';
-    expect(resolveOpenCodeDbPath()).toBe('/abs/migration.db');
+    expect(resolveOpenCodeDbPath({
+      OPENCODE_DB: '/abs/migration.db',
+      XDG_DATA_HOME: '/xdg',
+    })).toBe('/abs/migration.db');
   });
 
   test('falls back to {XDG_DATA_HOME}/opencode/opencode.db when OPENCODE_DB unset', () => {
-    delete process.env.OPENCODE_DB;
-    process.env.XDG_DATA_HOME = '/xdg-root';
-    expect(resolveOpenCodeDbPath()).toBe(join('/xdg-root', 'opencode', 'opencode.db'));
+    expect(resolveOpenCodeDbPath({ XDG_DATA_HOME: '/xdg-root' }))
+      .toBe(join('/xdg-root', 'opencode', 'opencode.db'));
   });
 
   test('ignores whitespace-only OPENCODE_DB and falls back to XDG', () => {
-    process.env.OPENCODE_DB = '   ';
-    process.env.XDG_DATA_HOME = '/xdg-root';
-    expect(resolveOpenCodeDbPath()).toBe(join('/xdg-root', 'opencode', 'opencode.db'));
+    expect(resolveOpenCodeDbPath({ OPENCODE_DB: '   ', XDG_DATA_HOME: '/xdg-root' }))
+      .toBe(join('/xdg-root', 'opencode', 'opencode.db'));
   });
 });
 

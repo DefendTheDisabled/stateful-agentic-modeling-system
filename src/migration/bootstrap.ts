@@ -28,6 +28,8 @@ export interface BootstrapOptions {
   embeddingProvider?: EmbeddingProvider | null;
   /** Override workspace root for federation registration. If not set, uses env SAMS_WORKSPACE_ROOT / SAMS_DTD_ROOT. */
   workspaceRoot?: string;
+  /** Explicit environment for deterministic tests; production defaults to process.env. */
+  environment?: NodeJS.ProcessEnv;
   /** Skip AGENTS.md scan */
   skipAgentsScan?: boolean;
 }
@@ -129,7 +131,8 @@ export async function bootstrapProject(
 
   // 4. Register in federation DB
   let federationRegistered = false;
-  const workspaceRoot = options.workspaceRoot ?? process.env.SAMS_WORKSPACE_ROOT ?? process.env.SAMS_DTD_ROOT;
+  const environment = options.environment ?? process.env;
+  const workspaceRoot = options.workspaceRoot ?? environment.SAMS_WORKSPACE_ROOT ?? environment.SAMS_DTD_ROOT;
   if (workspaceRoot) {
     try {
       const fedDb = openFederation(workspaceRoot);

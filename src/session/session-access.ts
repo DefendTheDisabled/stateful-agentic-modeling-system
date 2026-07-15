@@ -47,14 +47,14 @@ let sessionDbAttempted = false;
  *
  * Returns null when neither an override nor a usable data home is available.
  */
-export function resolveOpenCodeDbPath(): string | null {
-  const override = process.env.OPENCODE_DB;
+export function resolveOpenCodeDbPath(environment: NodeJS.ProcessEnv = process.env): string | null {
+  const override = environment.OPENCODE_DB;
   if (override && override.trim().length > 0) return override;
 
-  const dataHome = process.env.XDG_DATA_HOME
+  const dataHome = environment.XDG_DATA_HOME
     ?? (process.platform === 'win32'
-      ? (process.env.LOCALAPPDATA ?? '')
-      : `${process.env.HOME}/.local/share`);
+      ? (environment.LOCALAPPDATA ?? '')
+      : `${environment.HOME}/.local/share`);
 
   if (!dataHome) return null;
 

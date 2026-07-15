@@ -109,6 +109,7 @@ import {
   type AgentIdentityCliInternalOptions,
   type AgentIdentityCliResult,
 } from '../../src/cli/agent-identity-migration.js';
+import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 
 async function runAgentIdentityCli(
   command: AgentIdentityCliCommand,
@@ -948,7 +949,12 @@ async function createCleanCommittedRuntime(
   const git = (...args: string[]): void => {
     const result = Bun.spawnSync({
       cmd: [GIT_EXECUTABLE, ...args], cwd: runtimeRoot, stdout: 'pipe', stderr: 'pipe',
-      env: { ...process.env, GIT_AUTHOR_NAME: 'CP060 Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'CP060 Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' },
+      env: buildCurrentIsolatedChildEnvironment({
+        GIT_AUTHOR_NAME: 'CP060 Fixture',
+        GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+        GIT_COMMITTER_NAME: 'CP060 Fixture',
+        GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+      }),
     });
     if (result.exitCode !== 0) throw new Error(new TextDecoder().decode(result.stderr));
   };
@@ -1805,11 +1811,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
           ...tail,
         ],
         cwd: TEST_NESTED_ROOT,
-        env: {
-          ...process.env,
-          XDG_CONFIG_HOME: String.raw`C:\ai-work\DTD\test-home\config`,
-          SAMS_DEBUG: '',
-        },
+        env: buildCurrentIsolatedChildEnvironment({ SAMS_DEBUG: '' }),
         stdout: 'pipe',
         stderr: 'pipe',
         timeout: 10_000,
@@ -1938,11 +1940,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
         '--approve-git-executable-sha256', TEST_APPROVED_GIT_EXECUTABLE_SHA256,
       ],
       cwd: TEST_NESTED_ROOT,
-      env: {
-        ...process.env,
-        XDG_CONFIG_HOME: String.raw`C:\ai-work\DTD\test-home\config`,
-        SAMS_DEBUG: '',
-      },
+      env: buildCurrentIsolatedChildEnvironment({ SAMS_DEBUG: '' }),
       stdout: 'pipe',
       stderr: 'pipe',
       timeout: 60_000,

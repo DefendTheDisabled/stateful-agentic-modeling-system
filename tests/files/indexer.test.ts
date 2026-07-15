@@ -11,6 +11,7 @@ import { processFile, backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from
 import { DEFAULT_FILE_CATEGORY_SUFFIXES, DEFAULT_FILE_AUTHORITY_PATTERNS } from '../../src/constants.js';
 import type { EmbeddingProvider } from '../../src/types.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 let db: Database;
 let testDir: string;
@@ -24,8 +25,7 @@ beforeEach(() => {
   db.exec('PRAGMA foreign_keys = ON');
   applySchema(db);
 
-  testDir = join(process.cwd(), '.test-files-indexer-' + Date.now());
-  mkdirSync(testDir, { recursive: true });
+  testDir = createIsolatedTestDir('files-indexer-');
 });
 
 afterEach(() => {

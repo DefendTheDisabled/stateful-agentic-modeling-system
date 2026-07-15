@@ -20,6 +20,7 @@ import { logMode3Retrievals } from '../../src/plugin/tools.js';
 import { computeContentHash } from '../../src/injection/anti-feedback.js';
 import { SqlSecurityError } from '../../src/errors.js';
 import type { SessionContext, SearchInput } from '../../src/types.js';
+import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 // ─── Test infrastructure ─────────────────────────────────────
 
@@ -75,10 +76,9 @@ function seedEntry(db: Database, entryId: string, opts: {
 }
 
 beforeEach(() => {
-  const ts = Date.now();
-  localDir = join(process.cwd(), `.test-local-${ts}`);
-  remoteDir = join(process.cwd(), `.test-remote-${ts}`);
-  fedDir = join(process.cwd(), `.test-fed-${ts}`);
+  localDir = createIsolatedTestDir('read-local-');
+  remoteDir = createIsolatedTestDir('read-remote-');
+  fedDir = createIsolatedTestDir('read-fed-');
 
   mkdirSync(join(localDir, '.state'), { recursive: true });
   mkdirSync(join(remoteDir, '.state'), { recursive: true });

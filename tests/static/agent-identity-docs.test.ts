@@ -83,7 +83,6 @@ describe('CP-060 post-success documentary and SPEC acceptance', () => {
     for (const path of [
       join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', 'sams-agent-identity-migration', 'SKILL.md'),
       join(STATE_MODEL_ROOT, 'sams-opencode-config', 'skills', 'sams-agent-identity-migration', 'SKILL.md'),
-      join(resolve(process.env.XDG_CONFIG_HOME ?? 'C:\\ai-work\\DTD\\test-home\\config', 'opencode'), 'skills', 'sams-agent-identity-migration', 'SKILL.md'),
     ]) expect(existsSync(path)).toBe(false);
 
     const current = installation.slice(

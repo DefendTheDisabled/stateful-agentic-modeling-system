@@ -1,45 +1,31 @@
-import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { parseCp060SkillForOpenCodeDiscovery } from '../../src/migration/agent-identity.js';
 
 const STATE_MODEL_ROOT = resolve(import.meta.dir, '../../..');
-const DEPLOYED_CONFIG_ROOT = resolve(
-  process.env.XDG_CONFIG_HOME ?? 'C:\\ai-work\\DTD\\test-home\\config',
-  'opencode',
-);
-
 const REMOVED_IDENTITY_SKILL_PATHS = [
   join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', 'sams-agent-identity-migration', 'SKILL.md'),
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'skills', 'sams-agent-identity-migration', 'SKILL.md'),
-  join(DEPLOYED_CONFIG_ROOT, 'skills', 'sams-agent-identity-migration', 'SKILL.md'),
 ];
 
 const CALIBRATED_SKILL_PATHS = [
   join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', 'sams-calibrated-sqlite-migration', 'SKILL.md'),
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'skills', 'sams-calibrated-sqlite-migration', 'SKILL.md'),
-  join(DEPLOYED_CONFIG_ROOT, 'skills', 'sams-calibrated-sqlite-migration', 'SKILL.md'),
 ];
 
 const STATE_MIGRATION_PATHS = [
   join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', 'state-migration', 'SKILL.md'),
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'skills', 'state-migration', 'SKILL.md'),
-  join(DEPLOYED_CONFIG_ROOT, 'skills', 'state-migration', 'SKILL.md'),
 ];
 
 const STATE_MANAGER_PATHS = [
   join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'agent', 'state-manager.md'),
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'agents', 'state-manager.md'),
-  join(DEPLOYED_CONFIG_ROOT, 'agent', 'state-manager.md'),
 ];
 
-function sha256(bytes: Buffer): string {
-  return createHash('sha256').update(bytes).digest('hex');
-}
-
 describe('CP-060 post-success active-skill cleanup', () => {
-  test('one-time identity skill is absent while every calibrated copy stays discoverable', () => {
+  test('one-time identity skill is absent while source and staging calibrated copies stay discoverable', () => {
     expect(REMOVED_IDENTITY_SKILL_PATHS.every(path => !existsSync(path))).toBe(true);
 
     const copies = CALIBRATED_SKILL_PATHS.map(path => readFileSync(path));
@@ -53,7 +39,7 @@ describe('CP-060 post-success active-skill cleanup', () => {
     }
   });
 
-  test('state-migration skill copies retain normal migration while making CP-060 history non-operational', () => {
+  test('source and staging state-migration copies retain normal migration while making CP-060 history non-operational', () => {
     const copies = STATE_MIGRATION_PATHS.map(path => readFileSync(path));
     for (const bytes of copies) {
       const content = bytes.toString('utf8');
@@ -74,7 +60,7 @@ describe('CP-060 post-success active-skill cleanup', () => {
     }
   });
 
-  test('state-manager prompts route new work through calibrated guidance without expecting the removed skill', () => {
+  test('source and staging state-manager prompts route new work through calibrated guidance without expecting the removed skill', () => {
     const copies = STATE_MANAGER_PATHS.map(path => readFileSync(path, 'utf8'));
     for (const content of copies) {
       expect(content).toContain('CP-060 completed and retired');

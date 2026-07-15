@@ -9,7 +9,6 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
-  initializePlugin,
   shutdownPlugin,
   discoverWorkspaceRoot,
   registerPlugin,
@@ -33,6 +32,7 @@ import {
   clearAllSamsRuntimeReadiness,
   isSamsRuntimeReady,
 } from '../../src/plugin/runtime-readiness.js';
+import { initializeTestPlugin } from '../fixtures/plugin-test-helpers.js';
 
 // ─── Test Helpers ────────────────────────────────────────────
 
@@ -57,9 +57,6 @@ describe('discoverWorkspaceRoot', () => {
 
   afterEach(() => {
     if (tempDir) removeTempDir(tempDir);
-    // Clear env vars
-    delete process.env.SAMS_WORKSPACE_ROOT;
-    delete process.env.SAMS_DTD_ROOT;
   });
 
   test('returns config federation_root when provided (highest priority)', () => {
@@ -82,18 +79,18 @@ describe('discoverWorkspaceRoot', () => {
 
   test('discovers from SAMS_WORKSPACE_ROOT env var', () => {
     tempDir = createTempDir('env-ws');
-    process.env.SAMS_WORKSPACE_ROOT = tempDir;
-
-    const result = discoverWorkspaceRoot(undefined, '/some/other/path');
+    const result = discoverWorkspaceRoot(undefined, '/some/other/path', {
+      SAMS_WORKSPACE_ROOT: tempDir,
+    });
     expect(result).toBeTruthy();
     expect(result).toContain('sams-test-env-ws');
   });
 
   test('discovers from deprecated SAMS_DTD_ROOT env var', () => {
     tempDir = createTempDir('env-dtd');
-    process.env.SAMS_DTD_ROOT = tempDir;
-
-    const result = discoverWorkspaceRoot(undefined, '/some/other/path');
+    const result = discoverWorkspaceRoot(undefined, '/some/other/path', {
+      SAMS_DTD_ROOT: tempDir,
+    });
     expect(result).toBeTruthy();
     expect(result).toContain('sams-test-env-dtd');
   });
@@ -107,7 +104,7 @@ describe('discoverWorkspaceRoot', () => {
     const childDir = join(tempDir, 'projects', 'my-project');
     mkdirSync(childDir, { recursive: true });
 
-    const result = discoverWorkspaceRoot(undefined, childDir);
+    const result = discoverWorkspaceRoot(undefined, childDir, {});
     expect(result).toBe(tempDir);
   });
 
@@ -120,7 +117,7 @@ describe('discoverWorkspaceRoot', () => {
     const childDir = join(tempDir, 'projects', 'my-project');
     mkdirSync(childDir, { recursive: true });
 
-    const result = discoverWorkspaceRoot(undefined, childDir);
+    const result = discoverWorkspaceRoot(undefined, childDir, {});
     expect(result).toBe(tempDir);
   });
 
@@ -129,7 +126,7 @@ describe('discoverWorkspaceRoot', () => {
     const childDir = join(tempDir, 'isolated', 'project');
     mkdirSync(childDir, { recursive: true });
 
-    const result = discoverWorkspaceRoot(undefined, childDir);
+    const result = discoverWorkspaceRoot(undefined, childDir, {});
     // May or may not find a .sams/ above tempDir depending on system
     // The key test is that it doesn't crash
     expect(typeof result === 'string' || result === null).toBe(true);
@@ -148,17 +145,14 @@ describe('initializePlugin', () => {
       state = null;
     }
     if (tempDir) removeTempDir(tempDir);
-    delete process.env.SAMS_WORKSPACE_ROOT;
-    delete process.env.SAMS_DTD_ROOT;
   });
 
   test('initializes with all required components', () => {
     tempDir = createTempDir('init');
     const samsDir = join(tempDir, '.sams');
     mkdirSync(samsDir, { recursive: true });
-    process.env.SAMS_WORKSPACE_ROOT = tempDir;
 
-    state = initializePlugin({
+    state = initializeTestPlugin({
       projectPath: tempDir,
       embeddingProvider: new MockEmbeddingProvider(),
     });
@@ -175,7 +169,7 @@ describe('initializePlugin', () => {
   test('creates .state directory if missing', () => {
     tempDir = createTempDir('statedir');
 
-    state = initializePlugin({
+    state = initializeTestPlugin({
       projectPath: tempDir,
       embeddingProvider: new MockEmbeddingProvider(),
     });
@@ -187,7 +181,7 @@ describe('initializePlugin', () => {
   test('opens three database connections (HM-01-004)', () => {
     tempDir = createTempDir('3conn');
 
-    state = initializePlugin({
+    state = initializeTestPlugin({
       projectPath: tempDir,
       embeddingProvider: new MockEmbeddingProvider(),
     });
@@ -203,7 +197,7 @@ describe('initializePlugin', () => {
   test('runs migrations successfully', () => {
     tempDir = createTempDir('migrate');
 
-    state = initializePlugin({
+    state = initializeTestPlugin({
       projectPath: tempDir,
       embeddingProvider: new MockEmbeddingProvider(),
     });
@@ -237,7 +231,7 @@ describe('initializePlugin', () => {
     }
     pre.close();
 
-    expect(() => initializePlugin({
+    expect(() => initializeTestPlugin({
       projectPath: tempDir,
       embeddingProvider: new MockEmbeddingProvider(),
     })).toThrow(/MIGRATION_FAILED/);
@@ -247,7 +241,7 @@ describe('initializePlugin', () => {
   test('seeds STATE keys but NOT config keys; populates effective_config_snapshot (CP-050)', () => {
     tempDir = createTempDir('meta');
 
-    state = initializePlugin({
+    state = initializeTestPlugin({
       projectPath: tempDir,
       embeddingProvider: new MockEmbeddingProvider(),
     });
@@ -305,7 +299,7 @@ describe('initializePlugin', () => {
     ins.run('entry_sequence', '17');
     pre.close();
 
-    state = initializePlugin({ projectPath: tempDir, embeddingProvider: new MockEmbeddingProvider() });
+    state = initializeTestPlugin({ projectPath: tempDir, embeddingProvider: new MockEmbeddingProvider() });
 
     const has = (key: string): boolean =>
       state!.db!.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get(key) != null;
@@ -325,13 +319,12 @@ describe('initializePlugin', () => {
     expect(snapCount!.c).toBeGreaterThan(0);
   });
 
-  test('opens federation DB when DTD_ROOT is available', () => {
+  test('opens federation DB when a workspace .sams marker is available', () => {
     tempDir = createTempDir('federation');
     const samsDir = join(tempDir, '.sams');
     mkdirSync(samsDir, { recursive: true });
-    process.env.SAMS_WORKSPACE_ROOT = tempDir;
 
-    state = initializePlugin({
+    state = initializeTestPlugin({
       projectPath: tempDir,
       embeddingProvider: new MockEmbeddingProvider(),
     });
@@ -344,7 +337,7 @@ describe('initializePlugin', () => {
     tempDir = createTempDir('no-fed');
     // Don't create .sams/ dir and don't set env var
 
-    state = initializePlugin({
+    state = initializeTestPlugin({
       projectPath: tempDir,
       embeddingProvider: new MockEmbeddingProvider(),
     });
@@ -358,7 +351,7 @@ describe('initializePlugin', () => {
     tempDir = createTempDir('startup-file-flush');
     writeFileSync(join(tempDir, 'notes.md'), '# Notes\nInitial startup content');
 
-    state = initializePlugin({
+    state = initializeTestPlugin({
       projectPath: tempDir,
       embeddingProvider: new MockEmbeddingProvider(),
     });
@@ -380,7 +373,7 @@ describe('initializePlugin', () => {
     tempDir = createTempDir('cp049-orphan-drain');
     writeFileSync(join(tempDir, 'doc.md'), '# Doc\nStartup content');
 
-    state = initializePlugin({
+    state = initializeTestPlugin({
       projectPath: tempDir,
       embeddingProvider: new MockEmbeddingProvider(),
     });
@@ -408,7 +401,7 @@ describe('shutdownPlugin', () => {
 
   test('closes all database connections', () => {
     tempDir = createTempDir('shutdown');
-    const state = initializePlugin({
+    const state = initializeTestPlugin({
       projectPath: tempDir,
       embeddingProvider: new MockEmbeddingProvider(),
     });
@@ -422,7 +415,7 @@ describe('shutdownPlugin', () => {
 
   test('flushes session data before closing', () => {
     tempDir = createTempDir('flush');
-    const state = initializePlugin({
+    const state = initializeTestPlugin({
       projectPath: tempDir,
       embeddingProvider: new MockEmbeddingProvider(),
     });
@@ -438,7 +431,7 @@ describe('shutdownPlugin', () => {
 
   test('handles double shutdown gracefully', () => {
     tempDir = createTempDir('double');
-    const state = initializePlugin({
+    const state = initializeTestPlugin({
       projectPath: tempDir,
       embeddingProvider: new MockEmbeddingProvider(),
     });
@@ -479,7 +472,7 @@ describe('getPluginState', () => {
 
   test('returns state after initialization', () => {
     tempDir = createTempDir('getstate');
-    initializePlugin({
+    initializeTestPlugin({
       projectPath: tempDir,
       embeddingProvider: new MockEmbeddingProvider(),
     });

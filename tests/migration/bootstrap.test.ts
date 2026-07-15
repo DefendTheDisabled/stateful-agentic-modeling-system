@@ -10,10 +10,11 @@ import { bootstrapProject as bootstrapProjectRaw } from '../../src/migration/boo
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { applySchema } from '../../src/core/schema.js';
+import { getIsolatedFixturePath } from '../fixtures/isolation-paths.js';
 
 // ─── Test fixtures ──────────────────────────────────────────
 
-const TEST_DIR = join(import.meta.dir, '..', '..', '.test-bootstrap');
+const TEST_DIR = getIsolatedFixturePath('bootstrap');
 
 const bootstrapProject = (
   projectPath: string,
@@ -343,6 +344,7 @@ describe('bootstrapProject — federation', () => {
       projectId: 'no-fed-test',
       skipAgentsScan: true,
       // No workspaceRoot, no env SAMS_WORKSPACE_ROOT
+      environment: {},
     });
 
     expect(result.federationRegistered).toBe(false);

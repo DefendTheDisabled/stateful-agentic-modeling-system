@@ -11,14 +11,13 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { openFederation } from '../../src/core/federation.js';
 import { applySchema } from '../../src/core/schema.js';
 import {
@@ -47,13 +46,13 @@ import type {
   StructuredProjectPlan,
   TargetsManifest,
 } from '../../src/migration/agent-identity.js';
+import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import {
   closeExactSnapshotConnection,
   createExactSnapshot,
   openExistingDatabaseForExactSnapshot,
 } from '../../src/migration/exact-snapshot.js';
 
-const TEST_PARENT = resolve(import.meta.dir);
 const PROJECT_NAMES = ['state-model', 'opencode-pr', 'context-management', 'agentic-design'] as const;
 const FORMAT2_BINDINGS = {
   semanticPlanSha256: '1'.repeat(64),
@@ -282,7 +281,7 @@ function restoreLiveDatabases(): void {
 }
 
 async function createCohortFixture(): Promise<CohortFixture> {
-  const root = mkdtempSync(join(TEST_PARENT, '.agent-identity-test-'));
+  const root = createIsolatedTestDir('agent-identity-');
   mkdirSync(join(root, 'snapshots'), { recursive: true });
   const projects = PROJECT_NAMES.map((name, index) => createProjectFixture(root, name, index));
 
