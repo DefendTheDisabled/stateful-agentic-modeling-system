@@ -391,7 +391,7 @@ After verified SAMS adoption, freeze legacy markdown as historical source eviden
 
 ### CP-060 historical runtime fence (retired)
 
-**CP-060 Rev12 is complete and `APPLIED`. DO NOT rerun or roll back CP-060.** Rev11 and Rev12 executable authorities are consumed; retained plans, CLIs, launchers, packages, and records are evidence only. `/sams-agent-identity-migration` is an evidence/no-rerun guide. This skill's initial ingestion, session bootstrap, and fallback-reconciliation behavior remains unchanged.
+**CP-060 Rev12 is complete and `APPLIED`. DO NOT rerun or roll back CP-060.** Rev11 and Rev12 executable authorities are consumed; retained plans, CLIs, launchers, packages, and records are evidence only. The archived CP-060 proposal and committed production evidence preserve the no-rerun record; no CP-060-specific migration skill remains active. This skill's initial ingestion, session bootstrap, and fallback-reconciliation behavior remains unchanged.
 
 Rev11's unexecuted semantic design had identified `state-model:374` as a bounded legacy-tag-only preimage and `state-model:486` as a bounded unequal stored/normalized-hash preimage. It had proposed exact field guards, Principal-GPT director attribution, and a 32-disposition semantic universe. The proposed semantic digest `5b3b65a3785f9ae12d0e01b0d49473e54bff0cd17354e2475034cc2f0e64f5df` was audit-rejected, and **none of those semantic actions ran**. They confer no present authority to change tags, subjects, hashes, profiles, attribution, or state entries.
 

@@ -13,7 +13,7 @@ Use this skill for **data-changing** work in SAMS or SQLite: bounded corrections
 
 This skill teaches reasoning and assurance. It grants no production-write authority, no direct SAMS state-write authority, and no approval to bypass project-specific governance. Obtain the human, repository, writer-pause, and production authorities required by the actual task.
 
-Do not confuse this skill with `/state-migration`, which governs initial ingestion/bootstrap of state into SAMS, or `/sams-agent-identity-migration`, which now exists only to retire and document completed CP-060.
+Do not confuse this skill with `/state-migration`, which governs initial ingestion/bootstrap of state into SAMS. CP-060's one-time identity migration is complete; its history and no-rerun boundary are preserved in the archived CP and committed evidence, not in an active skill.
 
 ## 2. Model the Data Before the Migration
 

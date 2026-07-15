@@ -29,6 +29,7 @@ describe('calibrated SQLite migration skill', () => {
       const discovered = parseCp060SkillForOpenCodeDiscovery(content, SKILL_PATHS[index]!);
       expect(discovered.name).toBe('sams-calibrated-sqlite-migration');
       expect(discovered.description).toContain('MUST load BEFORE');
+      expect(content).not.toContain('/sams-agent-identity-migration');
       for (const trigger of [
         'SAMS or SQLite data migration',
         'rekey',

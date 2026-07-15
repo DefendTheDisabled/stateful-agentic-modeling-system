@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 
@@ -13,12 +13,14 @@ function readParent(...parts: string[]): string {
 }
 
 describe('CP-060 post-success documentary and SPEC acceptance', () => {
-  test('SPEC v0.21.63 and changelog record exact structured success', () => {
+  test('SPEC v0.21.64 preserves exact structured success and records active-skill cleanup', () => {
     const spec = readParent('Artifacts_Agents', 'SPEC-SAMS.md');
     const changelog = readParent('Artifacts_Agents', 'SPEC-SAMS-changelog.md');
 
-    expect(spec.startsWith('# SPEC-SAMS v0.21.63 — Stateful Agentic Modeling System')).toBe(true);
-    expect(spec).toContain('**Version**: 0.21.63');
+    expect(spec.startsWith('# SPEC-SAMS v0.21.64 — Stateful Agentic Modeling System')).toBe(true);
+    expect(spec).toContain('**Version**: 0.21.64');
+    expect(changelog).toContain('## v0.21.64');
+    expect(changelog).toContain('| 0.21.64 | 2026-07-15 |');
     expect(changelog).toContain('## v0.21.63');
     expect(changelog).toContain('| 0.21.63 | 2026-07-14 |');
     expect(changelog).toContain('## v0.21.62');
@@ -67,7 +69,7 @@ describe('CP-060 post-success documentary and SPEC acceptance', () => {
     }
   });
 
-  test('current installation guidance discovers both migration skills and retires CP-060 operation', () => {
+  test('current installation guidance removes one-time skill and preserves calibrated migration guidance', () => {
     const installation = readParent('sams-opencode-config', 'installation.md');
     expect(installation).toContain('skills/sams-calibrated-sqlite-migration/SKILL.md');
     expect(installation).toContain('CP-060 Rev12 completed');
@@ -78,6 +80,12 @@ describe('CP-060 post-success documentary and SPEC acceptance', () => {
     expect(installation).toContain('Mandatory restart acceptance');
     expect(installation).toContain('restart OpenCode and begin a fresh session');
 
+    for (const path of [
+      join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', 'sams-agent-identity-migration', 'SKILL.md'),
+      join(STATE_MODEL_ROOT, 'sams-opencode-config', 'skills', 'sams-agent-identity-migration', 'SKILL.md'),
+      join(resolve(process.env.XDG_CONFIG_HOME ?? 'C:\\ai-work\\DTD\\test-home\\config', 'opencode'), 'skills', 'sams-agent-identity-migration', 'SKILL.md'),
+    ]) expect(existsSync(path)).toBe(false);
+
     const current = installation.slice(
       installation.indexOf('## 8. CP-060'),
       installation.indexOf('## 9. Historical CP-060'),
@@ -85,6 +93,8 @@ describe('CP-060 post-success documentary and SPEC acceptance', () => {
     expect(current).not.toContain('apply --stage production --live');
     expect(current).not.toContain('continuous manual sole-writer freeze');
     expect(current).not.toContain('source-integrated Full');
+    expect(current).not.toContain('/sams-agent-identity-migration');
+    expect(current).toContain('absent from the active registry');
     expect(current).toContain('Both CLI entrypoints');
     expect(current).toContain('reject before database or result-artifact access');
   });

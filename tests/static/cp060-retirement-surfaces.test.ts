@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 
@@ -46,6 +46,8 @@ function skillPaths(name: string): string[] {
   ];
 }
 
+const REMOVED_IDENTITY_SKILL_PATHS = skillPaths('sams-agent-identity-migration');
+
 const INSTRUCTION_PATHS: Array<[string, string]> = [
   ['runtime base system instruction', parentPath('sams', 'src', 'prompts', 'system-instructions', 'base.md')],
   ['staging base system instruction', parentPath('sams-opencode-config', 'system-instructions', 'base.md')],
@@ -55,7 +57,6 @@ const INSTRUCTION_PATHS: Array<[string, string]> = [
   ['staging state-manager prompt', parentPath('sams-opencode-config', 'agents', 'state-manager.md')],
   ['deployed state-manager prompt', join(DEPLOYED_CONFIG_ROOT, 'agent', 'state-manager.md')],
   ...[
-    'sams-agent-identity-migration',
     'state-migration',
     'sams-state-update',
     'sams-schema',
@@ -108,6 +109,7 @@ function currentDocumentSurfaces(): Surface[] {
 
   const specCurrent = [
     paragraphContaining(spec, '**v0.21.63 post-success status (controlling)**'),
+    paragraphContaining(spec, '**v0.21.64 active-surface cleanup:**'),
     paragraphContaining(spec, '**CP-060 completed identity correction boundary'),
     paragraphContaining(spec, '**CP-060 completed data correction'),
     paragraphContaining(spec, '**CP-060 completed cognitive/mechanical boundary'),
@@ -126,10 +128,10 @@ function currentDocumentSurfaces(): Surface[] {
         between(proposal, '## 0. Rev12 Controlling Structured-Only Completion', '## Revision History'),
       ].join('\n\n'),
     },
-    { name: 'SPEC v0.21.63 active CP-060 clauses', content: specCurrent },
+    { name: 'SPEC v0.21.64 active CP-060 clauses', content: specCurrent },
     {
-      name: 'changelog v0.21.63 entry',
-      content: between(changelog, '## v0.21.63', '## v0.21.62'),
+      name: 'changelog v0.21.64 entry',
+      content: between(changelog, '## v0.21.64', '## v0.21.63'),
     },
   ];
 }
@@ -141,7 +143,7 @@ describe('CP-060 active-surface retirement inventory', () => {
       ...OPERATOR_DOC_PATHS.map(([name, path]) => ({ name, content: readText(path) })),
       ...currentDocumentSurfaces(),
     ];
-    expect(surfaces).toHaveLength(32);
+    expect(surfaces).toHaveLength(29);
     expect(new Set(surfaces.map(surface => surface.name)).size).toBe(surfaces.length);
 
     for (const surface of surfaces) {
@@ -162,7 +164,6 @@ describe('CP-060 active-surface retirement inventory', () => {
 
   test('three-location skills and runtime/staging system instructions are synchronized', () => {
     for (const name of [
-      'sams-agent-identity-migration',
       'state-migration',
       'sams-state-update',
       'sams-schema',
@@ -174,6 +175,23 @@ describe('CP-060 active-surface retirement inventory', () => {
 
     expect(readText(INSTRUCTION_PATHS[0]![1])).toBe(readText(INSTRUCTION_PATHS[1]![1]));
     expect(readText(INSTRUCTION_PATHS[2]![1])).toBe(readText(INSTRUCTION_PATHS[3]![1]));
+  });
+
+  test('one-time skill is absent from active paths and installer while calibrated skill remains synchronized', () => {
+    expect(REMOVED_IDENTITY_SKILL_PATHS.every(path => !existsSync(path))).toBe(true);
+
+    const installer = readText(parentPath('sams', 'src', 'plugin', 'installer.ts'));
+    expect(installer).not.toContain('skills/sams-agent-identity-migration/SKILL.md');
+    expect(installer).toContain('skills/sams-calibrated-sqlite-migration/SKILL.md');
+
+    const activeText = [
+      ...INSTRUCTION_PATHS.map(([, path]) => readText(path)),
+      ...OPERATOR_DOC_PATHS.map(([, path]) => readText(path)),
+      ...currentDocumentSurfaces()
+        .filter(surface => surface.name !== 'archived proposal controlling status and section zero')
+        .map(surface => surface.content),
+    ].join('\n');
+    expect(activeText).not.toContain('/sams-agent-identity-migration');
   });
 
   test('public CLIs are retired while internal authority stays callback-only and fixture-bounded', () => {
@@ -232,15 +250,17 @@ describe('CP-060 active-surface retirement inventory', () => {
     const installationCurrent = currentDocumentSurfaces().find(
       surface => surface.name === 'installation controlling CP-060 section',
     )!.content;
-    const identity = readText(skillPaths('sams-agent-identity-migration')[0]!);
+    const calibrated = readText(skillPaths('sams-calibrated-sqlite-migration')[0]!);
     const manager = readText(parentPath('sams', 'src', 'templates', 'agent', 'state-manager.md'));
     const evidenceIndex = readText(OPERATOR_DOC_PATHS[0]![1]);
 
-    for (const content of [installationCurrent, identity, manager, evidenceIndex]) {
+    for (const content of [installationCurrent, manager, evidenceIndex]) {
       expect(content).toMatch(/restart OpenCode|OpenCode (?:restart|must be restarted)/iu);
       expect(content).toContain('fresh session');
       expect(content).toContain('sams-calibrated-sqlite-migration');
     }
+    expect(calibrated).toContain('CP-060 is a lesson in calibration');
+    expect(installationCurrent).toContain('absent from the active registry');
     expect(installationCurrent).toContain('injected system instructions state that CP-060 is complete');
   });
 });

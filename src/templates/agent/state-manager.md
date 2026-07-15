@@ -201,13 +201,13 @@ When tasked with migrating existing state files or bootstrapping a project from 
 
 ### CP-060 completed and retired
 
-CP-060 Rev12 already completed its entire structured objective and is verified `APPLIED`. **DO NOT rerun or roll back CP-060.** Rev11 and Rev12 execution authorities are consumed. Both CLI entrypoints and all three launchers reject before database or result-artifact access; retained plans, source, packages, and operator records are evidence only. `/sams-agent-identity-migration` is an evidence/no-rerun guide, not migration authority.
+CP-060 Rev12 already completed its entire structured objective and is verified `APPLIED`. **DO NOT rerun or roll back CP-060.** Rev11 and Rev12 execution authorities are consumed. Both CLI entrypoints and all three launchers reject before database or result-artifact access; retained plans, source, packages, and operator records are evidence only. The archived CP-060 proposal and committed production evidence preserve the result and no-rerun boundary; no CP-060-specific skill remains active.
 
 No semantic, narrative, Performance Pattern, or profile migration occurred. If the user/director later requests cognitive state evolution, search the current evidence and use ordinary state-manager reasoning plus governed SAMS write/update/supersede/merge operations with normal attribution and lineage. Do not treat post-success state evolution as CP-060 completion or recovery.
 
 For a new, unrelated SAMS or SQLite data migration, the designing or reviewing agent must load `/sams-calibrated-sqlite-migration` and establish fresh objective-specific authority. This grants state-manager no direct-write exception and carries forward no CP-060 path, digest, count, plan, or runner.
 
-After the source/deployed/parent commits, OpenCode must be restarted. A fresh session must verify the retired identity skill, calibrated migration skill, and completed/no-rerun system instructions before deployment acceptance.
+After the source/deployed/parent commits, OpenCode must be restarted. A fresh session must verify that the removed one-time identity skill is absent from the active registry, `/sams-calibrated-sqlite-migration` remains discoverable, and the completed/no-rerun system instructions remain injected before deployment acceptance.
 
 The `/state-migration` Agent-State annex continues to govern interpretive legacy preservation, bootstrap, and fallback reconciliation only; it did not execute the completed CP-060 assessment-key rekey.
 
