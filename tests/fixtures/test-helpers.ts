@@ -89,6 +89,10 @@ export function seedProjectMeta(db: Database, projectId: string = 'test-project'
     ['embedding_dimensions', '768'],
     ['entry_sequence', '100'],
     ['session_counter', '25'],
+    // CP-061: positive fixtures are exact-adopted by default. Lifecycle-negative
+    // tests override or delete this row explicitly so suppression tests cannot
+    // pass merely because the positive path was never enabled.
+    ['migration_status', 'adopted'],
     ['hook_enabled', 'true'],
     // CP-027: Backup tracking keys
     ['backup_change_counter', '0'],

@@ -21,6 +21,8 @@ import type { EmbeddingProvider, WriteInput, WriteOutput, MigrationResult } from
 // ─── Types ──────────────────────────────────────────────────
 
 export interface BootstrapOptions {
+  /** Explicit caller-confirmed classification; never inferred from file absence. */
+  stateClassification: 'fresh-no-legacy';
   projectId?: string;
   projectName?: string;
   embeddingProvider?: EmbeddingProvider | null;
@@ -55,8 +57,15 @@ export interface BootstrapResult {
  */
 export async function bootstrapProject(
   projectPath: string,
-  options?: BootstrapOptions,
+  options: BootstrapOptions,
 ): Promise<BootstrapResult> {
+  // CP-061: this guard precedes every filesystem/database write. AGENTS.md
+  // presence or the absence of any one legacy file is never a freshness test.
+  if (options?.stateClassification !== 'fresh-no-legacy') {
+    throw new Error(
+      "bootstrapProject requires explicit stateClassification='fresh-no-legacy'; use the migration path when legacy/session state may exist",
+    );
+  }
   const absProjectPath = resolve(projectPath);
 
   // 1. Create .state/ directory (matches plugin path — FIX-H4)
@@ -91,8 +100,8 @@ export async function bootstrapProject(
   internalDb.close();
 
   // 3. Populate project_meta
-  const projectId = options?.projectId ?? deriveProjectId(absProjectPath);
-  const projectName = options?.projectName ?? basename(absProjectPath);
+  const projectId = options.projectId ?? deriveProjectId(absProjectPath);
+  const projectName = options.projectName ?? basename(absProjectPath);
   const now = new Date().toISOString().replace(/\.\d{3}Z$/, '');
 
   const metaEntries: [string, string][] = [
@@ -120,7 +129,7 @@ export async function bootstrapProject(
 
   // 4. Register in federation DB
   let federationRegistered = false;
-  const workspaceRoot = options?.workspaceRoot ?? process.env.SAMS_WORKSPACE_ROOT ?? process.env.SAMS_DTD_ROOT;
+  const workspaceRoot = options.workspaceRoot ?? process.env.SAMS_WORKSPACE_ROOT ?? process.env.SAMS_DTD_ROOT;
   if (workspaceRoot) {
     try {
       const fedDb = openFederation(workspaceRoot);
@@ -136,7 +145,7 @@ export async function bootstrapProject(
   const scannedEntryIds: string[] = [];
   let entriesCreated = 0;
 
-  if (!options?.skipAgentsScan) {
+  if (!options.skipAgentsScan) {
     const agentsPath = join(absProjectPath, 'AGENTS.md');
     if (existsSync(agentsPath)) {
       try {
@@ -144,7 +153,7 @@ export async function bootstrapProject(
         const scanned = await scanAgentsFile(
           db,
           agentsContent,
-          options?.embeddingProvider ?? null,
+          options.embeddingProvider ?? null,
         );
         entriesCreated = scanned.entriesCreated;
         scannedEntryIds.push(...scanned.entryIds);

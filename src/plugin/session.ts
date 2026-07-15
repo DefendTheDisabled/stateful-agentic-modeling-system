@@ -113,6 +113,11 @@ export class SessionManager {
       cachedInjectionMarkdown: null,
       compaction_pending: false,
       previousMessageCount: 0,
+      samsLifecycleAdopted: undefined,
+      samsSessionStartupCompleted: false,
+      // A resumed process has no ephemeral payload cache, so its durable
+      // still_in_context rows must be cleared before the first adopted Mode 1.
+      samsAwarenessResetCompleted: !isResumed,
     };
 
     this.sessions.set(sessionId, context);

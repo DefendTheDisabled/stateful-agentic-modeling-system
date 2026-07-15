@@ -53,6 +53,10 @@ import { SessionManager } from './session.js';
 import { parseExcludedAgents } from './system-instructions.js';
 import type { SamsConfig } from './config.js';
 import type { SessionPipelineState } from './liveness.js';
+import {
+  hasAdoptedLifecycleAuthority,
+  readMigrationStatus,
+} from './lifecycle-authority.js';
 
 // ─── Types ───────────────────────────────────────────────
 
@@ -128,6 +132,8 @@ export interface MessageHandlerDeps {
    * maintenance time.
    */
   sessionPipeline?: SessionPipelineState;
+  /** Publish process-local readiness only after a successful adopted hook. */
+  onRuntimeReady?: () => void;
 }
 
 // ─── MessageHandler ─────────────────────────────────────────
@@ -199,11 +205,21 @@ export class MessageHandler {
     }
 
     // ─── Get or create session context ─────────────
-    const { context, isNew } = this.deps.sessionManager.getOrCreateSession(
-      this.deps.db,
-      sessionId,
-      this.deps.projectPath,
-    );
+    let context: SessionContext;
+    try {
+      ({ context } = this.deps.sessionManager.getOrCreateSession(
+        this.deps.db,
+        sessionId,
+        this.deps.projectPath,
+      ));
+    } catch (err) {
+      // A missing/corrupt lifecycle store cannot establish SAMS authority.
+      samsDebug.warn('message', 'Session/lifecycle lookup failed — failing closed', {
+        sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return output;
+    }
 
     // Update last_activity_at (with periodic DB flush).
     // CP-051 FIX-M1: this MUST run BEFORE the exclusion / fail-closed gate. The excluded and
@@ -243,8 +259,33 @@ export class MessageHandler {
       samsDebug.warn('message', 'UNRESOLVED identity, no subagent evidence — treating as primary (injecting).', { sessionId });
     }
 
-    // Increment message count (turn number)
+    // Increment message count (turn telemetry survives lifecycle suppression).
     context.message_count = (context.message_count ?? 0) + 1;
+
+    // ─── CP-061: dynamic lifecycle authority gate ─────────────
+    // Read on every transform after identity/session telemetry but before every
+    // Mode 1/replay/compaction/Mode 2/critical path.
+    const migrationStatus = readMigrationStatus(this.deps.db);
+    if (!hasAdoptedLifecycleAuthority(migrationStatus)) {
+      this.clearAuthoritativePayloadState(context);
+      samsDebug.debug('message', 'Non-adopted lifecycle — authoritative SAMS payloads withheld', {
+        sessionId,
+        migrationStatus,
+      });
+      return output;
+    }
+    if (!this.ensureLifecycleAwarenessReset(context)) {
+      // Exact lifecycle status cannot safely authorize a partial Mode 1 while
+      // durable awareness still describes context from a prior process or a
+      // withdrawn-authority interval. Retry on the next transform.
+      context.samsLifecycleAdopted = false;
+      this.clearAuthoritativePayloadMemory(context);
+      samsDebug.warn('message', 'Adopted lifecycle blocked until awareness reset succeeds', {
+        sessionId,
+      });
+      return output;
+    }
+    context.samsLifecycleAdopted = true;
 
     // ─── First call: Mode 1 injection ──────────────
     // CP-035: Also treat as first call if session was resumed but cache is missing.
@@ -280,6 +321,70 @@ export class MessageHandler {
 
     // CP-035: Normal turn — replay cached Mode 1 injection + run Mode 2 activation
     return await this.handleNormalTurn(output, context, messages);
+  }
+
+  /** Clear all state that could replay or suppress an authoritative payload later. */
+  private clearAuthoritativePayloadState(context: SessionContext): void {
+    // Each adopted→non-adopted boundary invalidates persistent awareness. A
+    // freshly resumed process also needs this reset because its ephemeral Mode 1
+    // cache no longer exists even when lifecycle status remains adopted.
+    if (context.samsLifecycleAdopted === true
+        || (context.samsLifecycleAdopted == null && context.isResumed)) {
+      context.samsAwarenessResetCompleted = false;
+    }
+    this.ensureLifecycleAwarenessReset(context);
+    context.samsLifecycleAdopted = false;
+    this.clearAuthoritativePayloadMemory(context);
+  }
+
+  /**
+   * Reset stale durable awareness once per lifecycle/process boundary.
+   *
+   * Failure is deliberately not latched: non-adopted turns retry, and an exact
+   * adopted turn fails closed until this prerequisite succeeds.
+   */
+  private ensureLifecycleAwarenessReset(context: SessionContext): boolean {
+    if (context.samsAwarenessResetCompleted == null) {
+      context.samsAwarenessResetCompleted = !context.isResumed;
+    }
+    if (context.samsAwarenessResetCompleted) return true;
+
+    try {
+      resetInjectionLogForCompaction(this.deps.db, context.session_id);
+      context.samsAwarenessResetCompleted = true;
+      return true;
+    } catch (err) {
+      samsDebug.warn('message', 'Lifecycle awareness reset failed; authoritative payload remains blocked', {
+        sessionId: context.session_id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  }
+
+  /** Clear only ephemeral payload/activation state; preserve reset retry state. */
+  private clearAuthoritativePayloadMemory(context: SessionContext): void {
+    context.session_injected = false;
+    context.cachedInjectionMarkdown = null;
+    context.compaction_pending = false;
+    context.previousMessageCount = 0;
+    context.entries_loaded = 0;
+    context.recentTurns = [];
+    context.recent_term_windows.clear();
+    context.lastMessageFingerprint = null;
+    context.last_critical_check_at = null;
+    context.ignoreTracking?.clear();
+  }
+
+  /** Readiness publication is best-effort and must never break the host hook. */
+  private signalRuntimeReady(): void {
+    try {
+      this.deps.onRuntimeReady?.();
+    } catch (err) {
+      samsDebug.warn('message', 'Runtime readiness publication failed (non-fatal)', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   /**
@@ -336,9 +441,12 @@ export class MessageHandler {
       sessionIndex: context.session_index,
     });
 
+    let runtimeSucceeded = false;
     try {
-      // 1. Check/run maintenance BEFORE injection (§3.16 step 1c)
-      if (shouldRunMaintenance(context.session_index)) {
+      // 1. Check/run maintenance BEFORE injection (§3.16 step 1c), but only
+      // once per session. Lifecycle re-adoption rehydrates context; it is not a
+      // second session start and must not duplicate maintenance/backup counters.
+      if (!context.samsSessionStartupCompleted && shouldRunMaintenance(context.session_index)) {
         try {
            await runProgrammaticMaintenance(
             this.deps.db,
@@ -407,6 +515,7 @@ export class MessageHandler {
         context.previousMessageCount = output.messages.length;
         samsDebug.info('message', 'No injection content produced (empty or cold start) — caching empty sentinel');
       }
+      runtimeSucceeded = true;
     } catch (err) {
       samsDebug.error('message', 'Injection pipeline failed', { error: err instanceof Error ? err.message : String(err) });
       // Even on error, mark injected to prevent repeated failures
@@ -426,7 +535,7 @@ export class MessageHandler {
     // CP-027 Rev 5.3: Resumed sessions skip counter increment and modulo trigger,
     // but still run calendar ceiling and bootstrap (time-based, not count-based).
     const backupConfig = this.deps.backupConfig;
-    if (backupConfig) {
+    if (backupConfig && !context.samsSessionStartupCompleted) {
       try {
         const sessionTree = this.deps.sessionManager.getSessionTree();
         const treeNode = sessionTree.get(context.session_id);
@@ -524,6 +633,10 @@ export class MessageHandler {
       }
     }
 
+    context.samsSessionStartupCompleted = true;
+    if (runtimeSucceeded) {
+      this.signalRuntimeReady();
+    }
     return output;
   }
 
@@ -537,6 +650,7 @@ export class MessageHandler {
     context: SessionContext,
     messages: OpenCodeMessage[],
   ): Promise<TransformOutput> {
+    let runtimeSucceeded = false;
     try {
       // Step 1: Reset injection_log — correct here because real compaction wipes context
       resetInjectionLogForCompaction(this.deps.db, context.session_id);
@@ -570,13 +684,18 @@ export class MessageHandler {
       // Step 4: Clear compaction flag and update count
       context.compaction_pending = false;
       context.previousMessageCount = messages.length;
+      runtimeSucceeded = true;
     } catch (err) {
       samsDebug.error('message', 'Post-compaction re-injection failed', { error: err instanceof Error ? err.message : String(err) });
       context.compaction_pending = false;
     }
 
     // Step 5: Run Mode 2 activation (on pre-unshift snapshot)
-    return await this.handleActivation(output, context, messages);
+    const activation = await this.handleActivation(output, context, messages);
+    if (runtimeSucceeded) {
+      this.signalRuntimeReady();
+    }
+    return activation.output;
   }
 
   /**
@@ -590,6 +709,7 @@ export class MessageHandler {
     messages: OpenCodeMessage[],
   ): Promise<TransformOutput> {
     // Step 1: Replay cached Mode 1 injection (0ms — no DB interaction)
+    const replayedAuthoritativePayload = Boolean(context.cachedInjectionMarkdown);
     if (context.cachedInjectionMarkdown) {
       const samsMsg = this.createInjectionMessage(
         context.cachedInjectionMarkdown,
@@ -602,7 +722,11 @@ export class MessageHandler {
     context.previousMessageCount = messages.length;
 
     // Step 3: Run Mode 2 activation (on pre-unshift messages — pass original messages array)
-    return await this.handleActivation(output, context, messages);
+    const activation = await this.handleActivation(output, context, messages);
+    if (replayedAuthoritativePayload || activation.succeeded) {
+      this.signalRuntimeReady();
+    }
+    return activation.output;
   }
 
   /**
@@ -614,7 +738,7 @@ export class MessageHandler {
     output: TransformOutput,
     context: SessionContext,
     messages: OpenCodeMessage[],
-  ): Promise<TransformOutput> {
+  ): Promise<{ output: TransformOutput; succeeded: boolean }> {
     samsDebug.debug('message', 'Activation check (subsequent call)', {
       sessionId: context.session_id,
       turnCount: context.message_count,
@@ -623,18 +747,18 @@ export class MessageHandler {
     // ─── Undo detection (§6.11.7) ──────────────────
     if (this.detectUndo(messages, context)) {
       this.handleUndo(context);
-      return output;
+      return { output, succeeded: false };
     }
 
     // Find the latest user message
     const latestUserMessage = this.findLatestUserMessage(messages);
     if (!latestUserMessage) {
-      return output;
+      return { output, succeeded: false };
     }
 
     const messageText = this.getMessageText(latestUserMessage);
     if (!messageText) {
-      return output;
+      return { output, succeeded: false };
     }
 
     // Build recent turns for turn-scoped detection (CP-016)
@@ -678,11 +802,11 @@ export class MessageHandler {
           entryCount: result?.entries?.length ?? 0,
         });
       }
+      return { output, succeeded: true };
     } catch (err) {
       samsDebug.warn('message', 'Activation error', { error: err instanceof Error ? err.message : String(err) });
+      return { output, succeeded: false };
     }
-
-    return output;
   }
 
   /**

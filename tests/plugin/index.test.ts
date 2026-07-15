@@ -14,6 +14,7 @@ import {
   discoverWorkspaceRoot,
   registerPlugin,
   getPluginState,
+  handleSystemTransform,
   resolveSystemInstructions,
 } from '../../src/plugin/index.js';
 import type { SAMSPluginState } from '../../src/plugin/index.js';
@@ -28,6 +29,10 @@ import type { OpenCodeMessage, TransformOutput } from '../../src/plugin/message.
 import { createTestDb, seedProjectMeta, seedEntries, cleanupDb } from '../fixtures/test-helpers.js';
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
 import { createOpenCodeTestDb } from '../session/session-test-helpers.js';
+import {
+  clearAllSamsRuntimeReadiness,
+  isSamsRuntimeReady,
+} from '../../src/plugin/runtime-readiness.js';
 
 // ─── Test Helpers ────────────────────────────────────────────
 
@@ -486,6 +491,65 @@ describe('getPluginState', () => {
 });
 
 // ─── CP-051: production-order injection gating (Change 1 + 2 + 3) ────────────
+
+describe('CP-061 — source-proven readiness publication', () => {
+  let db: Database;
+
+  const makeState = (hookEnabled = true, projectPath = '/runtime/project'): SAMSPluginState => {
+    db = createTestDb().db;
+    seedProjectMeta(db, 'runtime-project');
+    const sessionManager = new SessionManager();
+    return {
+      resolvedConfig: { ...CONFIG_DEFAULTS, hook_enabled: hookEnabled },
+      systemInstructionHandler: new SystemInstructionHandler(db, CONFIG_DEFAULTS),
+      sessionManager,
+      sessionDb: null,
+      db,
+      projectPath,
+    } as unknown as SAMSPluginState;
+  };
+
+  beforeEach(() => clearAllSamsRuntimeReadiness());
+  afterEach(() => {
+    clearAllSamsRuntimeReadiness();
+    if (db) cleanupDb(db);
+  });
+
+  test('successful enabled exact-adopted system hook publishes only its canonical project root', () => {
+    const state = makeState(true, '/runtime/project-a');
+    const output = { system: [] as string[] };
+
+    expect(handleSystemTransform(state, { sessionID: 'ses_ready' }, output)).toBe(true);
+    expect(output.system).toHaveLength(1);
+    expect(isSamsRuntimeReady('/runtime/project-a')).toBe(true);
+    expect(isSamsRuntimeReady('/runtime/project-b')).toBe(false);
+  });
+
+  test('disabled, non-adopted, excluded, and no-output hooks do not publish readiness', () => {
+    const disabled = makeState(false, '/runtime/disabled');
+    expect(handleSystemTransform(disabled, { sessionID: 'ses_disabled' }, { system: [] })).toBe(false);
+    expect(isSamsRuntimeReady('/runtime/disabled')).toBe(false);
+    cleanupDb(db);
+
+    const nonAdopted = makeState(true, '/runtime/non-adopted');
+    nonAdopted.db!.query(`UPDATE project_meta SET value = 'not_started' WHERE key = 'migration_status'`).run();
+    const safeOutput = { system: [] as string[] };
+    expect(handleSystemTransform(nonAdopted, { sessionID: 'ses_onboarding' }, safeOutput)).toBe(true);
+    expect(safeOutput.system[0]).toContain('SAMS Lifecycle Setup / Onboarding');
+    expect(isSamsRuntimeReady('/runtime/non-adopted')).toBe(false);
+    cleanupDb(db);
+
+    const excluded = makeState(true, '/runtime/excluded');
+    excluded.sessionManager.addToSessionTree('ses_parent', 'ses_fresh', 'associate-fresh', 'test', excluded.db!);
+    expect(handleSystemTransform(excluded, { sessionID: 'ses_fresh' }, { system: [] })).toBe(false);
+    expect(isSamsRuntimeReady('/runtime/excluded')).toBe(false);
+    cleanupDb(db);
+
+    const noOutput = makeState(true, '/runtime/no-output');
+    expect(handleSystemTransform(noOutput, { sessionID: 'ses_missing_output' }, {})).toBe(false);
+    expect(isSamsRuntimeReady('/runtime/no-output')).toBe(false);
+  });
+});
 
 /**
  * Drives the three production hooks in order — session.created → messages.transform →

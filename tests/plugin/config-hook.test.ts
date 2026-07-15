@@ -16,6 +16,7 @@ import { describe, test, expect } from 'bun:test';
 import { SAMS_WRITE_TOOLS, SAMS_SQL_MAINTENANCE_PERMISSION } from '../../src/constants.js';
 import {
   applyWriteToolRestrictions,
+  createWriteToolConfigHook,
   findStateManagerKeys,
 } from '../../src/plugin/config-hook.js';
 
@@ -344,5 +345,47 @@ describe('Permission chain integration', () => {
 
     // Zero tools disabled for state-manager
     expect(smDisabled.size).toBe(0);
+  });
+
+  test('actual config hook enforces CP-039 for enabled/disabled × manager present/absent', async () => {
+    const hook = createWriteToolConfigHook();
+
+    for (const hookEnabled of [true, false]) {
+      for (const managerPresent of [true, false]) {
+        const cfg: any = {
+          // This field is deliberately irrelevant to authority: hook_enabled controls
+          // behavioral hooks, not write-tool registration/permissions.
+          hook_enabled: hookEnabled,
+          agent: managerPresent
+            ? { 'state-manager': {}, 'principal-opus': {} }
+            : { 'principal-opus': {} },
+        };
+        await hook(cfg);
+
+        for (const tool of SAMS_WRITE_TOOLS) {
+          expect(cfg.permission[tool]).toBe('deny');
+          if (managerPresent) {
+            expect(cfg.agent['state-manager'].permission[tool]).toBe('allow');
+          }
+        }
+        if (!managerPresent) {
+          expect(cfg.agent['state-manager']).toBeUndefined();
+        }
+      }
+    }
+  });
+
+  test('actual config hook preserves explicit maintenance override semantics while hooks are disabled', async () => {
+    const hook = createWriteToolConfigHook();
+    const cfg: any = {
+      hook_enabled: false,
+      permission: { [SAMS_SQL_MAINTENANCE_PERMISSION]: 'deny' },
+      agent: { 'state-manager': {} },
+    };
+
+    await hook(cfg);
+    expect(cfg.agent['state-manager'].permission.sams_sql).toBe('allow');
+    expect(cfg.permission[SAMS_SQL_MAINTENANCE_PERMISSION]).toBe('deny');
+    expect(cfg.agent['state-manager'].permission[SAMS_SQL_MAINTENANCE_PERMISSION]).toBeUndefined();
   });
 });

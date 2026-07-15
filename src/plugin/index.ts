@@ -54,14 +54,18 @@ import type { StateUpdateAgentsConfig } from './system-instructions.js';
 import { resolveConfig, writeEffectiveConfigSnapshot, pruneConfigFromProjectMeta } from './config.js';
 import type { SamsConfig } from './config.js';
 import { createOpenCodeTools } from './tools.js';
-import { applyWriteToolRestrictions } from './config-hook.js';
+import { createWriteToolConfigHook } from './config-hook.js';
 import { installTemplates, logInstallResults } from './installer.js';
 import { indexSessionPart, processSessionBatch, reconcileMissingSessionMessages, resolveOpenCodeProjectId, resolveOpenCodeDbPath, getLatestUserAgent } from '../session/index.js';
 import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/indexer.js';
 import { backfillStateEntryEmbeddings } from '../lifecycle/state-entry-backfill.js';
 import { createLivenessState, probeSessionPipeline } from './liveness.js';
 import type { SessionPipelineState } from './liveness.js';
-import { clearSamsRuntimeReadiness } from './runtime-readiness.js';
+import {
+  clearSamsRuntimeReadiness,
+  publishSamsRuntimeReadiness,
+} from './runtime-readiness.js';
+import { hasAdoptedLifecycleAuthority } from './lifecycle-authority.js';
 
 // ─── Plugin State (Module-Level Singleton) ───────────────────
 
@@ -672,6 +676,7 @@ export function initializePlugin(options?: {
       brotliMaxSize: BACKUP_BROTLI_MAX_SIZE,
     },
     projectRoot: projectPath,
+    onRuntimeReady: () => publishSamsRuntimeReadiness(projectPath),
   });
 
   // ─── System Instruction Handler (§2.6) ────────
@@ -984,6 +989,41 @@ export function resolveSystemInstructions(
   return instructions;
 }
 
+/**
+ * Run the production system.transform behavior shared by modern and legacy
+ * registrations. Returns true only when an instruction block was pushed.
+ *
+ * Readiness is published after that successful push and only when the same
+ * dynamic evaluation observed exact adopted lifecycle authority. Safe
+ * onboarding instructions may still be pushed pre-adoption without readiness.
+ */
+export function handleSystemTransform(
+  state: SAMSPluginState,
+  input: { sessionID?: string } | undefined,
+  output: { system?: string[] } | undefined,
+): boolean {
+  if (!state.resolvedConfig.hook_enabled
+      || !state.systemInstructionHandler
+      || !Array.isArray(output?.system)) {
+    return false;
+  }
+
+  const instructions = resolveSystemInstructions(state, input?.sessionID);
+  if (!instructions) return false;
+
+  output.system.push(instructions);
+  if (hasAdoptedLifecycleAuthority(state.systemInstructionHandler.getMigrationStatus())) {
+    try {
+      publishSamsRuntimeReadiness(state.projectPath);
+    } catch (err) {
+      samsDebug.warn('plugin', 'Runtime readiness publication failed (non-fatal)', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  return true;
+}
+
 function computeSystemInstructions(
   state: SAMSPluginState,
   sessionID: string | undefined,
@@ -1044,14 +1084,7 @@ function registerHooks(
   if (hooks['experimental.chat.system.transform']) {
     hooks['experimental.chat.system.transform'](
       (input: any, output: any) => {
-        if (state.resolvedConfig.hook_enabled && state.systemInstructionHandler && output?.system != null) {
-          // CP-051: shared identity-resolution + exclusion/fail-closed gating (C3.2 / DD-2).
-          // CP-022.06: output.system is string[] — push, don't replace.
-          const instructions = resolveSystemInstructions(state, input?.sessionID);
-          if (instructions) {
-            output.system.push(instructions);
-          }
-        }
+        handleSystemTransform(state, input, output);
         return output;
       }
     );
@@ -1260,23 +1293,16 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
   return {
     tool: tools,
 
-    config: async (cfg: any) => {
-      if (!state.resolvedConfig.hook_enabled) return;
-      applyWriteToolRestrictions(cfg);
-    },
+    config: createWriteToolConfigHook(),
 
     'experimental.chat.system.transform': async (input: any, output: any) => {
       samsDebug.debug('plugin', 'system.transform hook fired', { sessionID: input?.sessionID });
-      if (state.resolvedConfig.hook_enabled && state.systemInstructionHandler && output?.system != null) {
-        // CP-051: shared identity-resolution + exclusion/fail-closed gating (C3.2 / DD-2).
-        // CP-022.06: output.system is string[] — push, don't replace.
-        const instructions = resolveSystemInstructions(state, input?.sessionID);
-        if (instructions) {
-          output.system.push(instructions);
-          samsDebug.info('plugin', 'System instructions pushed', { bytes: instructions.length });
-        } else {
-          samsDebug.debug('plugin', 'System instructions excluded or withheld', { sessionID: input?.sessionID });
-        }
+      if (handleSystemTransform(state, input, output)) {
+        samsDebug.info('plugin', 'System instructions pushed', {
+          bytes: output.system[output.system.length - 1]?.length ?? 0,
+        });
+      } else {
+        samsDebug.debug('plugin', 'System instructions excluded or withheld', { sessionID: input?.sessionID });
       }
     },
 

@@ -29,7 +29,8 @@
  */
 
 import type { Plugin } from "@opencode-ai/plugin";
-import { existsSync, appendFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { existsSync, appendFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 // CP-061 Partition C: the installed compaction plugin is loaded independently
@@ -62,9 +63,8 @@ function getSamsRuntimeReadinessContract(): SamsRuntimeReadinessConsumerContract
 /**
  * Minimal readiness consumer for the CP-061 spike.
  *
- * This intentionally does not change compaction prompt selection yet. Partition
- * D will combine this evidence with exact adopted status while preserving the
- * existing broad ACF applicability and default OpenCode behavior.
+ * Combined with an independently read exact lifecycle status by the local
+ * resolver below. Readiness alone is never adoption authority.
  */
 function hasSamsRuntimeReadiness(
   directory: string | undefined,
@@ -107,7 +107,7 @@ function debugLog(message: string): void {
 function shouldApplyACFCompactionHook(directory: string | undefined, worktree: string | undefined): boolean {
   const dirs = [directory, worktree].filter(d => d && d !== "/") as string[];
   for (const dir of dirs) {
-    if (existsSync(join(dir, "project-state.md")) ||
+    if (hasLegacyStateFiles(dir) ||
         existsSync(join(dir, ".state", "sams.db")) ||
         existsSync(join(dir, "sams.json"))) {
       return true;
@@ -117,17 +117,128 @@ function shouldApplyACFCompactionHook(directory: string | undefined, worktree: s
 }
 
 /**
- * Determines if SAMS is the active state management system.
- * SAMS is active if .state/sams.db exists in the project directory.
+ * Explicit legacy authority evidence. Adopted projects may retain these files
+ * frozen, so lifecycle status still takes precedence in the resolver.
  */
-function isSAMSActive(directory: string | undefined, worktree: string | undefined): boolean {
-  const dirs = [directory, worktree].filter(d => d && d !== "/") as string[];
-  for (const dir of dirs) {
-    if (existsSync(join(dir, ".state", "sams.db"))) {
-      return true;
+function hasLegacyStateFiles(root: string): boolean {
+  return [
+    'project-state.md',
+    'project-state-archive.md',
+    'agent-state.md',
+    'working-model.md',
+  ].some(file => existsSync(join(root, file)));
+}
+
+type CompactionBackend = 'sams' | 'legacy' | 'diagnostic' | 'neutral';
+
+type MigrationStatusProbe =
+  | { kind: 'absent-db' }
+  | { kind: 'unreadable' }
+  | { kind: 'status'; value: string | null };
+
+/** Select the first applicable root, preserving directory-before-worktree priority. */
+function resolveCompactionProjectRoot(
+  directory: string | undefined,
+  worktree: string | undefined,
+): string | undefined {
+  const roots = [directory, worktree].filter(
+    (root): root is string => typeof root === 'string' && root.length > 0 && root !== '/',
+  );
+  return roots.find(root =>
+    hasLegacyStateFiles(root)
+    || existsSync(join(root, '.state', 'sams.db'))
+    || existsSync(join(root, 'sams.json')),
+  );
+}
+
+/**
+ * Read lifecycle authority without creating SQLite sidecars.
+ *
+ * A closed/checkpointed database is deserialized into memory, which performs
+ * no filesystem SQLite open at all. A live WAL database can only be observed
+ * when both WAL coordination files already exist; the read-only connection then
+ * consumes those existing files so status committed in WAL is not missed.
+ */
+function readMigrationStatusReadonly(root: string): MigrationStatusProbe {
+  const dbPath = join(root, '.state', 'sams.db');
+  if (!existsSync(dbPath)) return { kind: 'absent-db' };
+
+  let db: Database | undefined;
+  try {
+    // A rollback journal means the main image may require recovery. Never infer
+    // lifecycle authority from it, and never open it in a way that performs that
+    // recovery as a side effect of compaction selection.
+    if (existsSync(`${dbPath}-journal`)) {
+      return { kind: 'unreadable' };
     }
+    const walExists = existsSync(`${dbPath}-wal`);
+    const shmExists = existsSync(`${dbPath}-shm`);
+    if (walExists && !shmExists) {
+      // Reading a live WAL without its coordination file could create a sidecar.
+      return { kind: 'unreadable' };
+    }
+    if (walExists) {
+      db = new Database(dbPath, { readonly: true, create: false });
+    } else {
+      const image = readFileSync(dbPath);
+      if (image.length < 20
+          || image.toString('utf8', 0, 16) !== 'SQLite format 3\u0000'
+          || (image[18] !== 1 && image[18] !== 2)
+          || (image[19] !== 1 && image[19] !== 2)) {
+        return { kind: 'unreadable' };
+      }
+      // A checkpointed WAL database can retain WAL read/write version bytes in
+      // its main-file header after the sidecars are gone.  Deserializing that
+      // image directly makes SQLite look for a WAL file.  Flip only the in-memory
+      // copy to rollback-journal format; the original database bytes are never
+      // opened or modified, and no WAL frames exist to apply in this branch.
+      image[18] = 1;
+      image[19] = 1;
+      db = Database.deserialize(image);
+    }
+    db.exec('PRAGMA query_only = ON');
+    const row = db.query<{ value: string }, []>(
+      `SELECT value FROM project_meta WHERE key = 'migration_status'`,
+    ).get();
+    return { kind: 'status', value: row?.value ?? null };
+  } catch {
+    return { kind: 'unreadable' };
+  } finally {
+    try { db?.close(); } catch { /* fail closed */ }
   }
-  return false;
+}
+
+/**
+ * Resolve only the continuation backend. The broad applicability gate remains
+ * separate so ordinary projects retain OpenCode's default compaction prompt.
+ */
+function resolveCompactionBackend(
+  directory: string | undefined,
+  worktree: string | undefined,
+): CompactionBackend {
+  const root = resolveCompactionProjectRoot(directory, worktree);
+  if (!root) return 'neutral';
+
+  const legacy = hasLegacyStateFiles(root);
+  const probe = readMigrationStatusReadonly(root);
+  if (probe.kind === 'absent-db') {
+    return legacy ? 'legacy' : 'neutral';
+  }
+  if (probe.kind === 'unreadable') {
+    return legacy ? 'diagnostic' : 'neutral';
+  }
+
+  if (probe.value === 'adopted') {
+    return hasSamsRuntimeReadiness(root, undefined) ? 'sams' : 'neutral';
+  }
+  if (probe.value === 'not_started'
+      || probe.value === 'in_progress'
+      || probe.value === 'verified') {
+    return legacy ? 'legacy' : 'neutral';
+  }
+  // Opt-out, missing, quoted/malformed, empty, and unknown values require
+  // diagnosis. Frozen markdown is evidence, not ordinary legacy authority.
+  return legacy ? 'diagnostic' : 'neutral';
 }
 
 /**
@@ -327,7 +438,7 @@ Produce THREE BLOCKS in order. Use the [TAG] markers exactly as shown — the re
 
 ## BLOCK 1: PROJECT STATE UPDATE
 
-Capture what should be persisted to project-state.md (and working-model.md if separate).
+Capture what should be routed to state-manager using markdown_legacy. Do not edit markdown state directly.
 
 Prioritize by value — if output space is limited, Decisions and Working-Model Updates matter most:
 
@@ -383,11 +494,10 @@ This is not a form to fill — it is a cognitive scaffold to construct. The sect
 
 [CONTINUATION_PROMPT]
 FIRST ACTIONS UPON RESUMPTION:
-1. Read project-state.md — apply the PROJECT_STATE_UPDATE from compaction summary
-2. Read agent-state.md — apply the AGENT_STATE_UPDATE from compaction summary
-3. Commit any uncommitted state file changes
-4. Reload skills listed below if needed
-5. Then proceed with the work below
+1. Read the project's active legacy state sources
+2. Task state-manager with PROJECT_STATE_UPDATE and AGENT_STATE_UPDATE using markdown_legacy
+3. Reload skills listed below if needed
+4. Then proceed with the work below
 
 THE USER'S PROBLEM AND INTENT:
 <What the user is trying to accomplish — the actual problem, not just the current task. Preserve the user's original request verbatim where possible. If the user's direction evolved during the session, capture that evolution. Note strong preferences, frustrations, or boundaries the user expressed.>
@@ -408,6 +518,28 @@ WHAT MUST NOT HAPPEN:
 ---
 
 Begin with Block 1.`;
+
+/**
+ * Fail-safe continuation when neither adopted+ready SAMS nor explicit legacy
+ * authority is established. It preserves task continuity without inventing a
+ * state backend or creating markdown.
+ */
+const NEUTRAL_ACF_COMPACTION_PROMPT = `You are building continuation context during OpenCode compaction.
+
+CRITICAL: Tools are DISABLED. State authority is not established for this process. Do not create markdown state files, do not infer adoption from a database/config file, and do not claim SAMS state will be re-injected.
+
+[CONTINUATION_PROMPT]
+Capture the user's problem and intent, completed work, verified findings, files in play, constraints, and exact next steps. On resumption, diagnose or complete SAMS onboarding through the approved state-manager path before any persistent state write. Preserve work continuity without choosing a state backend here.
+[/CONTINUATION_PROMPT]`;
+
+/** Legacy files exist, but lifecycle evidence is corrupt/ambiguous/opted out. */
+const DIAGNOSTIC_ACF_COMPACTION_PROMPT = `You are building continuation context during OpenCode compaction.
+
+CRITICAL: Tools are DISABLED. Legacy state files exist, but current SAMS lifecycle authority is unavailable, malformed, or opted out. Treat those files as diagnostic evidence only. Do not create or edit markdown state and do not infer SAMS adoption.
+
+[CONTINUATION_PROMPT]
+Capture the user's problem, progress, verified findings, files, constraints, and next steps. On resumption, task state-manager to diagnose lifecycle authority. Use markdown_emergency only after confirmed failure and explicit authority; otherwise make no persistent state write.
+[/CONTINUATION_PROMPT]`;
 
 // ============================================================================
 // PLUGIN EXPORT
@@ -452,10 +584,16 @@ export const ACFCompactionPlugin: Plugin = async ({ directory, worktree, client 
         return;
       }
 
-      const samsActive = isSAMSActive(directory, worktree);
-      output.prompt = samsActive ? SAMS_ACF_COMPACTION_PROMPT : STANDARD_ACF_COMPACTION_PROMPT;
-      log("info", "ACF compaction prompt set", { agent: agentName || "unknown", samsActive });
-      debugLog(`${samsActive ? 'SAMS' : 'Standard'} ACF prompt set for agent=${agentName || "unknown"}`);
+      const backend = resolveCompactionBackend(directory, worktree);
+      output.prompt = backend === 'sams'
+        ? SAMS_ACF_COMPACTION_PROMPT
+        : backend === 'legacy'
+          ? STANDARD_ACF_COMPACTION_PROMPT
+          : backend === 'diagnostic'
+            ? DIAGNOSTIC_ACF_COMPACTION_PROMPT
+            : NEUTRAL_ACF_COMPACTION_PROMPT;
+      log("info", "ACF compaction prompt set", { agent: agentName || "unknown", backend });
+      debugLog(`${backend} ACF prompt set for agent=${agentName || "unknown"}`);
     },
 
     // PHASE 2 REMOVED: State file injection caused chat clutter.

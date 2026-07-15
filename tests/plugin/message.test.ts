@@ -934,3 +934,361 @@ describe('MessageHandler — CP-051 cold-start sentinel (Change 5 / C5.1)', () =
 function makeOutputMsgs(messages: OpenCodeMessage[]): TransformOutput {
   return { messages };
 }
+
+// ─── CP-061: dynamic lifecycle authority ─────────────────────
+
+describe('MessageHandler — CP-061 dynamic lifecycle authority', () => {
+  let db: Database;
+  let sessionManager: SessionManager;
+
+  const userMsg = (content: string, sessionId: string, agent = 'build'): OpenCodeMessage => ({
+    info: { sessionID: sessionId, role: 'user', id: `m-${sessionId}-${Math.random()}`, agent },
+    parts: [{ type: 'text', text: content }],
+  });
+  const output = (messages: OpenCodeMessage[]): TransformOutput => ({ messages });
+  const setStatus = (status: string | null): void => {
+    if (status === null) {
+      db.query(`DELETE FROM project_meta WHERE key = 'migration_status'`).run();
+    } else {
+      db.query(`INSERT OR REPLACE INTO project_meta (key, value) VALUES ('migration_status', ?)`).run(status);
+    }
+  };
+  const injectionCount = (sessionId: string, types = ['initial', 'activation', 'critical_monitor']): number => {
+    const placeholders = types.map(() => '?').join(',');
+    return (db.prepare(
+      `SELECT COUNT(*) AS c FROM injection_log WHERE session_id = ? AND injection_type IN (${placeholders})`,
+    ).get(sessionId, ...types) as { c: number }).c;
+  };
+  const makeHandler = (overrides: Partial<MessageHandlerDeps> = {}): MessageHandler => new MessageHandler({
+    db,
+    embeddingProvider: new MockEmbeddingProvider(),
+    sessionManager,
+    projectPath: '/test/project',
+    resolvedConfig: CONFIG_DEFAULTS,
+    ...overrides,
+  });
+
+  beforeEach(() => {
+    db = createTestDb().db;
+    seedProjectMeta(db, 'test-project');
+    seedEntries(db, GOLDEN_ENTRIES.slice(0, 3));
+    sessionManager = new SessionManager();
+  });
+  afterEach(() => cleanupDb(db));
+
+  test('positive control: exact adopted runs genuine first-call Mode 1 and publishes runtime readiness', async () => {
+    let ready = 0;
+    const handler = makeHandler({ onRuntimeReady: () => { ready++; } });
+    const result = await handler.handleTransform({}, output([userMsg('case theory status', 'ses_cp061_mode1')]));
+
+    expect(result.messages[0].info.agent).toBe('sams');
+    expect(injectionCount('ses_cp061_mode1', ['initial'])).toBeGreaterThan(0);
+    expect(ready).toBeGreaterThan(0);
+  });
+
+  test('positive control: explicitly enabled trigger Mode 2 fires before lifecycle suppression cases', async () => {
+    const insert = db.prepare(`
+      INSERT INTO state_entries (
+        entry_id, type, title, content, triggers, tags, section,
+        subject_type, subject_id, confidence, epistemic_status,
+        injection_priority, foundational, actor_type, actor_id,
+        modified_at, created_at
+      ) VALUES (?, 'observation', ?, ?, ?, NULL, NULL, NULL, NULL, ?, 'verified',
+        'SEARCH_AVAILABLE', 0, 'agent', 'test', ?, ?)
+    `);
+    const now = '2026-03-12T10:00:00';
+    for (let i = 0; i < 5; i++) {
+      insert.run(`cp061-bg-${i}`, `Background ${i}`, `Unrelated budgeting scheduling research material ${i}.`, null, 0.7, now, now);
+    }
+    insert.run(
+      'cp061-mode2', 'Deposition preparation guide',
+      'Comprehensive deposition preparation steps for the hearing.',
+      '["deposition preparation"]', 0.95, now, now,
+    );
+
+    const handler = makeHandler({
+      activationMode: 'trigger',
+      resolvedConfig: { ...CONFIG_DEFAULTS, activation_mode: 'trigger' },
+    });
+    const ctx = sessionManager.getOrCreateSession(db, 'ses_cp061_mode2', '/test/project').context;
+    ctx.session_injected = true;
+    ctx.cachedInjectionMarkdown = '';
+    ctx.last_critical_check_at = '2100-01-01T00:00:00';
+
+    const result = await handler.handleTransform({}, output([
+      userMsg('We need deposition preparation for the upcoming hearing', 'ses_cp061_mode2'),
+    ]));
+    expect(injectionCount('ses_cp061_mode2', ['activation'])).toBeGreaterThan(0);
+    expect(result.messages.some(m => handler.getMessageText(m)?.includes('<sams:activation'))).toBe(true);
+  });
+
+  test('positive control: critical monitor fires independently while semantic Mode 2 remains disabled', async () => {
+    db.prepare(`
+      INSERT INTO state_entries (
+        entry_id, type, title, content, injection_priority, foundational,
+        confidence, epistemic_status, actor_type, actor_id, modified_at, created_at
+      ) VALUES ('cp061-critical', 'decision', 'Critical change', 'A foundational change.',
+        'ALWAYS_LOADED', 1, 0.9, 'asserted', 'agent', 'test', ?, ?)
+    `).run('2026-03-12T12:00:00', '2026-03-12T12:00:00');
+    const handler = makeHandler();
+    const ctx = sessionManager.getOrCreateSession(db, 'ses_cp061_critical', '/test/project').context;
+    ctx.session_injected = true;
+    ctx.cachedInjectionMarkdown = '';
+    ctx.last_critical_check_at = '2020-01-01T00:00:00';
+
+    await handler.handleTransform({}, output([
+      userMsg('Check whether any critical project state changed', 'ses_cp061_critical'),
+    ]));
+    expect(injectionCount('ses_cp061_critical', ['critical_monitor'])).toBeGreaterThan(0);
+    expect(injectionCount('ses_cp061_critical', ['activation'])).toBe(0);
+  });
+
+  test('all non-exact statuses suppress first-call injection/activation and do not publish readiness', async () => {
+    const statuses: Array<string | null> = [
+      'not_started', 'in_progress', 'opted_out', 'verified',
+      '"adopted"', "'adopted'", ' adopted ', 'unknown', '', null,
+    ];
+    for (const [i, status] of statuses.entries()) {
+      setStatus(status);
+      let ready = 0;
+      const handler = makeHandler({ onRuntimeReady: () => { ready++; } });
+      const sessionId = `ses_cp061_negative_${i}`;
+      const result = await handler.handleTransform({}, output([userMsg('state should stay gated', sessionId)]));
+      const ctx = sessionManager.getSession(sessionId)!;
+
+      expect(result.messages).toHaveLength(1);
+      expect(injectionCount(sessionId)).toBe(0);
+      expect(ctx.session_injected).toBe(false);
+      expect(ctx.cachedInjectionMarkdown).toBeNull();
+      expect(ready).toBe(0);
+    }
+  });
+
+  test('non-adopted first turn leaves no cache, so a live transition to adopted runs the genuine first-call path', async () => {
+    const handler = makeHandler();
+    setStatus('in_progress');
+    const first = await handler.handleTransform({}, output([userMsg('migration turn', 'ses_cp061_transition')]));
+    expect(first.messages).toHaveLength(1);
+    expect(sessionManager.getSession('ses_cp061_transition')!.session_injected).toBe(false);
+
+    setStatus('adopted');
+    const second = await handler.handleTransform({}, output([userMsg('first adopted turn', 'ses_cp061_transition')]));
+    expect(second.messages[0].info.agent).toBe('sams');
+    expect(injectionCount('ses_cp061_transition', ['initial'])).toBeGreaterThan(0);
+  });
+
+  test('adopted to non-adopted clears authoritative replay/compaction state; re-adoption re-enters first call', async () => {
+    const handler = makeHandler({
+      backupConfig: {
+        enabled: false,
+        sessionInterval: 10,
+        maxAgeDays: 7,
+        maxCount: 3,
+        backupPath: null,
+        timeoutMs: 1_000,
+        brotliMaxSize: 1_000_000,
+      },
+    });
+    await handler.handleTransform({}, output([userMsg('adopted turn', 'ses_cp061_revoke')]));
+    const ctx = sessionManager.getSession('ses_cp061_revoke')!;
+    expect(ctx.cachedInjectionMarkdown).toBeTruthy();
+    const awareBefore = (db.prepare(
+      `SELECT COUNT(DISTINCT state_entry_id) AS c FROM injection_log
+       WHERE session_id = ? AND still_in_context = 1`,
+    ).get('ses_cp061_revoke') as { c: number }).c;
+    const primaryCounterBefore = Number((db.prepare(
+      `SELECT value FROM project_meta WHERE key = 'primary_session_counter'`,
+    ).get() as { value: string }).value);
+    expect(awareBefore).toBeGreaterThan(1);
+
+    ctx.compaction_pending = true;
+    setStatus('opted_out');
+    const blocked = await handler.handleTransform({}, output([userMsg('blocked replay', 'ses_cp061_revoke')]));
+    expect(blocked.messages).toHaveLength(1);
+    expect(ctx.session_injected).toBe(false);
+    expect(ctx.cachedInjectionMarkdown).toBeNull();
+    expect(ctx.compaction_pending).toBe(false);
+    expect((db.prepare(
+      `SELECT COUNT(*) AS c FROM injection_log WHERE session_id = ? AND still_in_context = 1`,
+    ).get('ses_cp061_revoke') as { c: number }).c).toBe(0);
+
+    setStatus('adopted');
+    const readopted = await handler.handleTransform({}, output([userMsg('readopted first call', 'ses_cp061_revoke')]));
+    expect(readopted.messages[0].info.agent).toBe('sams');
+    expect((db.prepare(
+      `SELECT COUNT(DISTINCT state_entry_id) AS c FROM injection_log
+       WHERE session_id = ? AND still_in_context = 1`,
+    ).get('ses_cp061_revoke') as { c: number }).c).toBe(awareBefore);
+    expect(Number((db.prepare(
+      `SELECT value FROM project_meta WHERE key = 'primary_session_counter'`,
+    ).get() as { value: string }).value)).toBe(primaryCounterBefore);
+  });
+
+  test('resume-shaped cached context cannot replay while lifecycle status is non-adopted', async () => {
+    const handler = makeHandler();
+    const ctx = sessionManager.getOrCreateSession(db, 'ses_cp061_resume', '/test/project').context;
+    ctx.isResumed = true;
+    ctx.session_injected = true;
+    ctx.cachedInjectionMarkdown = '<sams:state>stale authoritative cache</sams:state>';
+    setStatus('verified');
+
+    const result = await handler.handleTransform({}, output([userMsg('resume turn', 'ses_cp061_resume')]));
+    expect(result.messages).toHaveLength(1);
+    expect(result.messages.some(m => handler.getMessageText(m)?.includes('stale authoritative cache'))).toBe(false);
+    expect(ctx.session_injected).toBe(false);
+    expect(ctx.cachedInjectionMarkdown).toBeNull();
+  });
+
+  test('exact-adopted process resume clears stale persistent awareness before genuine Mode 1', async () => {
+    const backupConfig = {
+      enabled: false,
+      sessionInterval: 10,
+      maxAgeDays: 7,
+      maxCount: 3,
+      backupPath: null,
+      timeoutMs: 1_000,
+      brotliMaxSize: 1_000_000,
+    };
+    const sessionId = 'ses_cp061_adopted_resume';
+    const firstProcess = makeHandler({ backupConfig });
+    const firstOutput = await firstProcess.handleTransform({}, output([
+      userMsg('initial process turn', sessionId),
+    ]));
+    const firstPayload = firstProcess.getMessageText(firstOutput.messages[0]) ?? '';
+    const initiallyInjectedTitles = GOLDEN_ENTRIES.slice(0, 3)
+      .map(entry => entry.title)
+      .filter(title => firstPayload.includes(title));
+
+    const awareBefore = (db.prepare(
+      `SELECT COUNT(DISTINCT state_entry_id) AS c FROM injection_log
+       WHERE session_id = ? AND still_in_context = 1`,
+    ).get(sessionId) as { c: number }).c;
+    const primaryCounterBefore = Number((db.prepare(
+      `SELECT value FROM project_meta WHERE key = 'primary_session_counter'`,
+    ).get() as { value: string }).value);
+    const lastInjectionIdBeforeResume = Number((db.prepare(
+      `SELECT COALESCE(MAX(id), 0) AS id FROM injection_log WHERE session_id = ?`,
+    ).get(sessionId) as { id: number }).id);
+    expect(awareBefore).toBeGreaterThan(1);
+    expect(initiallyInjectedTitles.length).toBeGreaterThan(1);
+
+    // A new SessionManager models a new plugin process: no ephemeral cache, but
+    // the same durable session and injection_log rows remain.
+    const resumedManager = new SessionManager();
+    const resumedProcess = makeHandler({ sessionManager: resumedManager, backupConfig });
+    const resumedOutput = await resumedProcess.handleTransform({}, output([
+      userMsg('first turn after process resume', sessionId),
+    ]));
+    const resumedContext = resumedManager.getSession(sessionId)!;
+
+    expect(resumedContext.isResumed).toBe(true);
+    expect(resumedOutput.messages[0].info.agent).toBe('sams');
+    const resumedPayload = resumedProcess.getMessageText(resumedOutput.messages[0]) ?? '';
+    for (const title of initiallyInjectedTitles) {
+      expect(resumedPayload).toContain(title);
+    }
+    expect((db.prepare(
+      `SELECT COUNT(DISTINCT state_entry_id) AS c FROM injection_log
+       WHERE session_id = ? AND id > ?`,
+    ).get(sessionId, lastInjectionIdBeforeResume) as { c: number }).c).toBe(awareBefore);
+    expect((db.prepare(
+      `SELECT COUNT(DISTINCT state_entry_id) AS c FROM injection_log
+       WHERE session_id = ? AND still_in_context = 1`,
+    ).get(sessionId) as { c: number }).c).toBe(awareBefore);
+    expect(Number((db.prepare(
+      `SELECT value FROM project_meta WHERE key = 'primary_session_counter'`,
+    ).get() as { value: string }).value)).toBe(primaryCounterBefore);
+  });
+
+  test('failed lifecycle-awareness reset retries and blocks re-adopted payloads until successful', async () => {
+    const sessionId = 'ses_cp061_reset_retry';
+    let ready = 0;
+    const handler = makeHandler({ onRuntimeReady: () => { ready++; } });
+    await handler.handleTransform({}, output([userMsg('initial adopted turn', sessionId)]));
+    const ctx = sessionManager.getSession(sessionId)!;
+    const awareBefore = (db.prepare(
+      `SELECT COUNT(DISTINCT state_entry_id) AS c FROM injection_log
+       WHERE session_id = ? AND still_in_context = 1`,
+    ).get(sessionId) as { c: number }).c;
+    expect(awareBefore).toBeGreaterThan(1);
+    const readyBeforeFailure = ready;
+
+    db.exec(`
+      CREATE TRIGGER cp061_fail_awareness_reset
+      BEFORE UPDATE OF still_in_context ON injection_log
+      WHEN OLD.session_id = '${sessionId}' AND NEW.still_in_context = 0
+      BEGIN
+        SELECT RAISE(ABORT, 'forced lifecycle awareness reset failure');
+      END
+    `);
+
+    setStatus('opted_out');
+    await handler.handleTransform({}, output([userMsg('revocation with reset failure', sessionId)]));
+    expect((db.prepare(
+      `SELECT COUNT(*) AS c FROM injection_log WHERE session_id = ? AND still_in_context = 1`,
+    ).get(sessionId) as { c: number }).c).toBeGreaterThan(0);
+    expect(ctx.session_injected).toBe(false);
+
+    // Exact adopted is not enough while stale awareness cannot be cleared.
+    setStatus('adopted');
+    const blocked = await handler.handleTransform({}, output([userMsg('blocked re-adoption', sessionId)]));
+    expect(blocked.messages).toHaveLength(1);
+    expect(ctx.session_injected).toBe(false);
+    expect(ready).toBe(readyBeforeFailure);
+
+    // Once the transient failure clears, a later non-adopted turn retries.
+    db.exec('DROP TRIGGER cp061_fail_awareness_reset');
+    setStatus('opted_out');
+    await handler.handleTransform({}, output([userMsg('retry reset', sessionId)]));
+    expect((db.prepare(
+      `SELECT COUNT(*) AS c FROM injection_log WHERE session_id = ? AND still_in_context = 1`,
+    ).get(sessionId) as { c: number }).c).toBe(0);
+
+    setStatus('adopted');
+    const recovered = await handler.handleTransform({}, output([userMsg('safe re-adoption', sessionId)]));
+    expect(recovered.messages[0].info.agent).toBe('sams');
+    expect((db.prepare(
+      `SELECT COUNT(DISTINCT state_entry_id) AS c FROM injection_log
+       WHERE session_id = ? AND still_in_context = 1`,
+    ).get(sessionId) as { c: number }).c).toBe(awareBefore);
+    expect(ready).toBeGreaterThan(readyBeforeFailure);
+  });
+
+  test('excluded and failed hooks never publish readiness', async () => {
+    let ready = 0;
+    const excluded = makeHandler({ onRuntimeReady: () => { ready++; } });
+    await excluded.handleTransform({}, output([userMsg('fresh audit', 'ses_cp061_excluded', 'associate-fresh')]));
+    expect(ready).toBe(0);
+
+    const badDb = new Database(':memory:');
+    const failed = new MessageHandler({
+      db: badDb,
+      embeddingProvider: new MockEmbeddingProvider(),
+      sessionManager: new SessionManager(),
+      projectPath: '/test/project',
+      resolvedConfig: CONFIG_DEFAULTS,
+      onRuntimeReady: () => { ready++; },
+    });
+    await failed.handleTransform({}, output([userMsg('failed hook', 'ses_cp061_failed')]));
+    expect(ready).toBe(0);
+    badDb.close();
+
+    // A first-call pipeline failure leaves the historical empty-cache sentinel.
+    // Its next normal routing turn must not publish readiness either.
+    const pipelineFailureDb = createTestDb().db;
+    seedProjectMeta(pipelineFailureDb, 'pipeline-failure');
+    pipelineFailureDb.exec('DROP TABLE state_entries');
+    const pipelineFailure = new MessageHandler({
+      db: pipelineFailureDb,
+      embeddingProvider: new MockEmbeddingProvider(),
+      sessionManager: new SessionManager(),
+      projectPath: '/test/project',
+      resolvedConfig: CONFIG_DEFAULTS,
+      onRuntimeReady: () => { ready++; },
+    });
+    await pipelineFailure.handleTransform({}, output([userMsg('failed first turn', 'ses_cp061_pipeline_failure')]));
+    await pipelineFailure.handleTransform({}, output([userMsg('failed second turn', 'ses_cp061_pipeline_failure')]));
+    expect(ready).toBe(0);
+    cleanupDb(pipelineFailureDb);
+  });
+});

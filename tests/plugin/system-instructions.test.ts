@@ -14,8 +14,8 @@ import { Database } from 'bun:sqlite';
 import {
   parseStateUpdateAgents,
   parseExcludedAgents,
-  determineAgentLayers,
-  buildInstructions,
+  determineAgentLayers as determineAgentLayersRaw,
+  buildInstructions as buildInstructionsRaw,
   getAgentNameForSession,
   readProjectMetaConfig,
   SystemInstructionHandler,
@@ -183,6 +183,12 @@ describe('parseExcludedAgents', () => {
 describe('determineAgentLayers', () => {
   const defaultExcluded = new Set(['associate-fresh', 'fresh']);
   const emptyExcluded = new Set<string>();
+  const determineAgentLayers = (
+    agentName: string,
+    config: StateUpdateAgentsConfig,
+    excludedAgents: Set<string>,
+    sessionIsSubagent?: boolean,
+  ) => determineAgentLayersRaw(agentName, config, excludedAgents, sessionIsSubagent, 'adopted');
 
   describe('excluded agents → { excluded: true }', () => {
     test('associate-fresh is excluded by default set', () => {
@@ -241,19 +247,19 @@ describe('determineAgentLayers', () => {
     test('"all" config: any agent gets stateUpdate', () => {
       const config: StateUpdateAgentsConfig = { kind: 'all' };
       const result = determineAgentLayers('Principal-Opus', config, defaultExcluded);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: true });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: false });
     });
 
     test('"primary" config: primary agent gets stateUpdate', () => {
       const config: StateUpdateAgentsConfig = { kind: 'primary' };
       const result = determineAgentLayers('Principal-Opus', config, defaultExcluded);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: true });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: false });
     });
 
     test('"subagents" config: subagent gets stateUpdate', () => {
       const config: StateUpdateAgentsConfig = { kind: 'subagents' };
       const result = determineAgentLayers('Associate-Gemini', config, defaultExcluded);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: true });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: false });
     });
 
     test('"named" config: listed agent gets stateUpdate', () => {
@@ -262,7 +268,7 @@ describe('determineAgentLayers', () => {
         agents: ['Principal-Opus', 'Associate-Gemini'],
       };
       const result = determineAgentLayers('Associate-Gemini', config, defaultExcluded);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: true });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: false });
     });
 
     test('"mixed" config: primary keyword matches primary agent', () => {
@@ -271,7 +277,7 @@ describe('determineAgentLayers', () => {
         includes: ['primary', 'Associate-Gemini'],
       };
       const result = determineAgentLayers('Principal-Opus', config, defaultExcluded);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: true });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: false });
     });
   });
 
@@ -279,13 +285,13 @@ describe('determineAgentLayers', () => {
     test('"primary" config: subagent gets base only', () => {
       const config: StateUpdateAgentsConfig = { kind: 'primary' };
       const result = determineAgentLayers('Associate-Gemini', config, defaultExcluded);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: false, onboarding: true });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: false, onboarding: false });
     });
 
     test('"subagents" config: principal gets base only', () => {
       const config: StateUpdateAgentsConfig = { kind: 'subagents' };
       const result = determineAgentLayers('Principal-Opus', config, defaultExcluded);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: false, onboarding: true });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: false, onboarding: false });
     });
 
     test('"named" config: unlisted agent gets base only', () => {
@@ -294,13 +300,13 @@ describe('determineAgentLayers', () => {
         agents: ['Principal-Opus'],
       };
       const result = determineAgentLayers('Associate-ChatGPT', config, defaultExcluded);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: false, onboarding: true });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: false, onboarding: false });
     });
 
     test('"all" config: associate-gemini gets stateUpdate (not base only)', () => {
       const config: StateUpdateAgentsConfig = { kind: 'all' };
       const result = determineAgentLayers('Associate-Gemini', config, defaultExcluded);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: true });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: false });
     });
   });
 
@@ -308,19 +314,19 @@ describe('determineAgentLayers', () => {
     test('unconfigured principal gets setupPrompt', () => {
       const config: StateUpdateAgentsConfig = { kind: 'unconfigured' };
       const result = determineAgentLayers('Principal-Opus', config, defaultExcluded);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: true, onboarding: true });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: true, onboarding: false });
     });
 
     test('unconfigured subagent gets setupPrompt', () => {
       const config: StateUpdateAgentsConfig = { kind: 'unconfigured' };
       const result = determineAgentLayers('Associate-Gemini', config, defaultExcluded);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: true, onboarding: true });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: true, onboarding: false });
     });
 
     test('unconfigured assistant gets setupPrompt', () => {
       const config: StateUpdateAgentsConfig = { kind: 'unconfigured' };
       const result = determineAgentLayers('Assistant-Sonnet', config, defaultExcluded);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: true, onboarding: true });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: true, onboarding: false });
     });
   });
 
@@ -337,33 +343,33 @@ describe('determineAgentLayers', () => {
       const config: StateUpdateAgentsConfig = { kind: 'primary' };
       // Agent name looks like a subagent, but session context says primary
       const result = determineAgentLayers('Associate-Gemini', config, defaultExcluded, false);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: true });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: false });
     });
 
     test('"primary" config + sessionIsSubagent=true → no stateUpdate (session says subagent)', () => {
       const config: StateUpdateAgentsConfig = { kind: 'primary' };
       // Agent name looks like primary, but session context says subagent
       const result = determineAgentLayers('Principal-Opus', config, defaultExcluded, true);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: false, onboarding: true });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: false, onboarding: false });
     });
 
     test('"subagents" config + sessionIsSubagent=true → stateUpdate', () => {
       const config: StateUpdateAgentsConfig = { kind: 'subagents' };
       const result = determineAgentLayers('Principal-Opus', config, defaultExcluded, true);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: true });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: false });
     });
 
     test('"subagents" config + sessionIsSubagent=false → no stateUpdate', () => {
       const config: StateUpdateAgentsConfig = { kind: 'subagents' };
       const result = determineAgentLayers('Associate-Gemini', config, defaultExcluded, false);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: false, onboarding: true });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: false, onboarding: false });
     });
 
     test('sessionIsSubagent=undefined → falls back to name-based heuristic', () => {
       const config: StateUpdateAgentsConfig = { kind: 'primary' };
       // Without session context, uses name heuristic: Principal-Opus is primary
       const result = determineAgentLayers('Principal-Opus', config, defaultExcluded, undefined);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: true });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: false });
     });
 
     test('state-manager always gets stateUpdate regardless of sessionIsSubagent', () => {
@@ -379,7 +385,7 @@ describe('determineAgentLayers', () => {
       };
       // Name says Principal, but session says subagent → "subagents" keyword should match
       const result = determineAgentLayers('Principal-Partner', config, defaultExcluded, true);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: true });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: false });
     });
 
     test('excluded agent remains excluded regardless of sessionIsSubagent', () => {
@@ -392,15 +398,15 @@ describe('determineAgentLayers', () => {
       const config: StateUpdateAgentsConfig = { kind: 'all' };
       const result1 = determineAgentLayers('SomeAgent', config, defaultExcluded, true);
       const result2 = determineAgentLayers('SomeAgent', config, defaultExcluded, false);
-      expect(result1).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: true });
-      expect(result2).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: true });
+      expect(result1).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: false });
+      expect(result2).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: false });
     });
 
     test('"named" config: sessionIsSubagent does not affect named matching', () => {
       const config: StateUpdateAgentsConfig = { kind: 'named', agents: ['Principal-Opus'] };
       // Named matching is by name, not by session context
       const result = determineAgentLayers('Principal-Opus', config, defaultExcluded, true);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: true });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: false });
     });
   });
 });
@@ -409,6 +415,12 @@ describe('determineAgentLayers', () => {
 
 describe('buildInstructions', () => {
   const defaultExcluded = new Set(['associate-fresh', 'fresh']);
+  const buildInstructions = (
+    agentName: string,
+    config: StateUpdateAgentsConfig,
+    excludedAgents: Set<string>,
+    sessionIsSubagent?: boolean,
+  ) => buildInstructionsRaw(agentName, config, excludedAgents, sessionIsSubagent, 'adopted');
 
   test('excluded agent: returns null', () => {
     const config: StateUpdateAgentsConfig = { kind: 'all' };
@@ -864,6 +876,62 @@ describe('SystemInstructionHandler', () => {
 
       expect(result).not.toBeNull();
       expect(result).toContain('Your session ID: ses_test_sm001');
+    });
+
+    test('re-reads migration_status on every call and exposes normal layers only for exact adopted', () => {
+      const handler = mk({ state_update_agents: ['Principal-Opus'] });
+
+      const adopted = handler.getInstructions('Principal-Opus');
+      expect(adopted).toContain('Stateful Agentic');
+      expect(adopted).toContain('Five Principles');
+
+      db.query(`UPDATE project_meta SET value = 'in_progress' WHERE key = 'migration_status'`).run();
+      const migrating = handler.getInstructions('Principal-Opus');
+      expect(migrating).toContain('SAMS Lifecycle Setup / Onboarding');
+      expect(migrating).not.toContain('Stateful Agentic');
+      expect(migrating).not.toContain('Five Principles');
+
+      db.query(`UPDATE project_meta SET value = 'adopted' WHERE key = 'migration_status'`).run();
+      const readopted = handler.getInstructions('Principal-Opus');
+      expect(readopted).toContain('Stateful Agentic');
+      expect(readopted).toContain('Five Principles');
+    });
+
+    test('treats every non-exact lifecycle value as non-adopted', () => {
+      const handler = mk({ state_update_agents: ['Principal-Opus'] });
+      const negativeStatuses: Array<string | null> = [
+        'not_started', 'in_progress', 'opted_out', 'verified',
+        '"adopted"', "'adopted'", ' adopted ', 'unknown', '', null,
+      ];
+
+      for (const status of negativeStatuses) {
+        if (status === null) {
+          db.query(`DELETE FROM project_meta WHERE key = 'migration_status'`).run();
+        } else {
+          db.query(`INSERT OR REPLACE INTO project_meta (key, value) VALUES ('migration_status', ?)`).run(status);
+        }
+        const instructions = handler.getInstructions('Principal-Opus') ?? '';
+        expect(instructions).not.toContain('Stateful Agentic');
+        expect(instructions).not.toContain('Five Principles');
+        expect(instructions).toContain('SAMS Lifecycle Setup / Onboarding');
+        expect(instructions).not.toContain('This project has SAMS installed but no state data has been migrated yet');
+      }
+
+      db.query(`INSERT OR REPLACE INTO project_meta (key, value) VALUES ('migration_status', 'opted_out')`).run();
+      const optedOut = handler.getInstructions('Principal-Opus') ?? '';
+      expect(optedOut).toContain('This project is opted out');
+      expect(optedOut).not.toContain('Start fresh');
+    });
+
+    test('withholds state-manager Base/State-update and pending-state payload pre-adoption while preserving session telemetry', () => {
+      db.query(`UPDATE project_meta SET value = 'not_started' WHERE key = 'migration_status'`).run();
+      const handler = mk({ state_update_agents: ['Principal-Opus'] });
+      const result = handler.getInstructions('state-manager', false, 'ses_pre_adoption') ?? '';
+
+      expect(result).not.toContain('Stateful Agentic');
+      expect(result).not.toContain('Five Principles');
+      expect(result).not.toContain('Pending compact_summary Generation');
+      expect(result).toContain('Your session ID: ses_pre_adoption');
     });
   });
 

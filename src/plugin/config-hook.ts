@@ -79,3 +79,14 @@ export function applyWriteToolRestrictions(cfg: any): void {
     stateManagerAgents: smKeys.length > 0 ? smKeys : ['none found — fail-closed'],
   });
 }
+
+/**
+ * The real OpenCode config-hook shape. CP-061 deliberately makes this hook
+ * independent of `hook_enabled`: that flag disables behavioral hooks, never
+ * write-tool authority.
+ */
+export function createWriteToolConfigHook(): (cfg: any) => Promise<void> {
+  return async (cfg: any): Promise<void> => {
+    applyWriteToolRestrictions(cfg);
+  };
+}

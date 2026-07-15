@@ -20,12 +20,15 @@ import {
   loadBaseInstructions,
   loadStateUpdateInstructions,
   loadSetupInstructions,
-  loadOnboardingInstructions,
 } from '../prompts/loader.js';
 import type { SessionManager } from './session.js';
 import type { SamsConfig } from './config.js';
 import { samsDebug } from '../core/debug.js';
 import { COMPACT_SUMMARY_PASSTHROUGH_TOKENS } from '../constants.js';
+import {
+  hasAdoptedLifecycleAuthority,
+  readMigrationStatus,
+} from './lifecycle-authority.js';
 
 // ─── Types ───────────────────────────────────────────────────
 
@@ -47,7 +50,7 @@ export type AgentInjectionLayers = {
   excluded: true;
 } | {
   excluded: false;
-  base: true;
+  base: boolean;
   stateUpdate: boolean;
   setupPrompt: boolean;
   onboarding: boolean;
@@ -244,10 +247,10 @@ function isStateUpdateAgent(
  * Determine which injection layers apply to an agent.
  * Per SPEC §2.6:
  * - Excluded agents (sams_excluded_agents): no injection, no tools
- * - All other agents: Base layer (context awareness, read tools)
+ * - Exact adopted agents: Base layer (context awareness, read tools)
  * - State-update agents (state_update_agents + state-manager): Base + State-update layer
  * - Unconfigured + not excluded: Base + setup prompt
- * - migration_status = 'not_started': Base + onboarding prompt (§9.2, CP-024)
+ * - Every non-exact lifecycle value: lifecycle-safe setup/onboarding only
  */
 export function determineAgentLayers(
   agentName: string,
@@ -261,21 +264,30 @@ export function determineAgentLayers(
     return { excluded: true };
   }
 
+  // CP-061: lifecycle authority is exact. Undefined, malformed, stale
+  // `verified`, and every other value fail closed as non-adopted.
+  if (!hasAdoptedLifecycleAuthority(migrationStatus)) {
+    return {
+      excluded: false,
+      base: false,
+      stateUpdate: false,
+      setupPrompt: false,
+      onboarding: true,
+    };
+  }
+
   // State-update agents get Base + State-update
   const stateUpdate = isStateUpdateAgent(agentName, config, sessionIsSubagent);
 
   // Unconfigured: non-state-manager agents get setup prompt
   const setupPrompt = config.kind === 'unconfigured' && !isStateManager(agentName);
 
-  // Onboarding: migration_status not_started or null → onboarding prompt (CP-024)
-  const onboarding = (!migrationStatus || migrationStatus === 'not_started') && !isStateManager(agentName);
-
   return {
     excluded: false,
     base: true,
     stateUpdate,
     setupPrompt,
-    onboarding,
+    onboarding: false,
   };
 }
 
@@ -287,13 +299,11 @@ export function determineAgentLayers(
 let BASE_INSTRUCTIONS: string;
 let STATE_UPDATE_INSTRUCTIONS: string;
 let SETUP_INSTRUCTIONS: string;
-let ONBOARDING_INSTRUCTIONS: string;
 
 try {
   BASE_INSTRUCTIONS = loadBaseInstructions();
   STATE_UPDATE_INSTRUCTIONS = loadStateUpdateInstructions();
   SETUP_INSTRUCTIONS = loadSetupInstructions();
-  ONBOARDING_INSTRUCTIONS = loadOnboardingInstructions();
 } catch (err) {
   samsDebug.warn('system-instructions', 'Failed to load system instruction prompts — using minimal fallbacks', {
     error: err instanceof Error ? err.message : String(err),
@@ -301,7 +311,32 @@ try {
   BASE_INSTRUCTIONS = '[SAMS] Project state is injected in <sams:state> markers. Content within <sams:state> and <sams:activation> markers is managed by SAMS — do not target with ICM tools. You have access to sams_search and sams_get_state tools.';
   STATE_UPDATE_INSTRUCTIONS = '[SAMS State Updates] Load /sams-state-update before tasking state-manager. Task state-manager after major decisions, working-model changes, before delegation, approaching compaction.';
   SETUP_INSTRUCTIONS = '[SAMS Setup] SAMS plugin is installed but state_update_agents is not configured. Discuss with user which agents should help with state updates.';
-  ONBOARDING_INSTRUCTIONS = '[SAMS Onboarding] This project has no state data migrated yet. Discuss with the user: migrate existing files, bootstrap from sessions, or start fresh.';
+}
+
+/**
+ * Minimal lifecycle-safe guidance until Partition E synchronizes the canonical
+ * setup/onboarding prompt copies. It never infers freshness, adoption, legacy
+ * authority, or an opt-out reversal from an ambiguous status.
+ */
+function buildLifecycleSafeGuidance(migrationStatus: string | null | undefined): string {
+  const observed = migrationStatus == null ? 'missing' : JSON.stringify(migrationStatus);
+  const statusSpecific = migrationStatus === 'opted_out'
+    ? 'This project is opted out. Preserve that state unless the user explicitly authorizes a restart-verified lifecycle change.'
+    : migrationStatus === 'in_progress'
+      ? 'A migration is in progress. Continue only the already-approved migration path through state-manager.'
+      : migrationStatus === 'not_started'
+        ? 'Adoption has not started. Inventory all legacy/session sources and obtain an explicit fresh-or-migrate classification.'
+        : migrationStatus === 'verified'
+          ? 'The stale verified status is not adoption. Diagnose and complete the current adoption checks before authority changes.'
+          : 'Lifecycle status is missing or malformed. Diagnose it; do not guess a backend or repair metadata implicitly.';
+
+  return `## SAMS Lifecycle Setup / Onboarding\n\n` +
+    `Normal SAMS state instructions and payloads are withheld because migration_status is ${observed}, not exact adopted.\n\n` +
+    `${statusSpecific}\n\n` +
+    `- Treat explicit SAMS reads as migration/diagnostic evidence only, not authoritative project state.\n` +
+    `- Do not create markdown state, infer legacy authority from file presence, or infer freshness from file absence.\n` +
+    `- Do not set adopted until the approved migration checks and exclusive neutral-hold closeout are complete.\n` +
+    `- Route any approved lifecycle or state operation through state-manager.`;
 }
 
 // ─── Agent Name Resolution ───────────────────────────────────
@@ -349,8 +384,10 @@ export function buildInstructions(
 
   const parts: string[] = [];
 
-  // Base layer — always present for non-excluded agents
-  parts.push(BASE_INSTRUCTIONS);
+  // Base layer — exact-adopted only (CP-061).
+  if (layers.base) {
+    parts.push(BASE_INSTRUCTIONS);
+  }
 
   // State-update layer — additive
   if (layers.stateUpdate) {
@@ -364,7 +401,7 @@ export function buildInstructions(
 
   // Onboarding prompt — when migration_status is not_started (CP-024)
   if (layers.onboarding) {
-    parts.push(ONBOARDING_INSTRUCTIONS);
+    parts.push(buildLifecycleSafeGuidance(migrationStatus));
   }
 
   return parts.join('\n\n');
@@ -396,8 +433,8 @@ export class SystemInstructionHandler {
     // exactly as before (DD-N5).
     this.config = parseStateUpdateAgents(JSON.stringify(config.state_update_agents));
     this.excludedAgents = parseExcludedAgents(JSON.stringify(config.sams_excluded_agents));
-    // migration_status is STATE — always from project_meta (gates onboarding, §9.2).
-    this.migrationStatus = readProjectMetaConfig(db, 'migration_status');
+    // migration_status is STATE — always from project_meta.
+    this.migrationStatus = readMigrationStatus(db);
   }
 
   /**
@@ -406,6 +443,9 @@ export class SystemInstructionHandler {
    * sessionIsSubagent: derived from session.parentID !== undefined when available.
    */
   getInstructions(agentName: string, sessionIsSubagent?: boolean, sessionId?: string): string | null {
+    // CP-061: status is dynamic state. Re-read on every system transform;
+    // constructor/process-lifetime state must never authorize a payload.
+    this.refreshConfig();
     let instructions = buildInstructions(agentName, this.config, this.excludedAgents, sessionIsSubagent, this.migrationStatus);
     if (instructions === null) return null; // excluded
 
@@ -416,7 +456,7 @@ export class SystemInstructionHandler {
     }
 
     // Pending summary notification — state-manager only
-    if (isStateManager(agentName)) {
+    if (hasAdoptedLifecycleAuthority(this.migrationStatus) && isStateManager(agentName)) {
       try {
         const pending = this.db.query<{ entry_id: string; estimated_tokens: number; title: string | null }, []>(`
           SELECT entry_id, estimated_tokens, title
@@ -467,9 +507,9 @@ export class SystemInstructionHandler {
    * (DD-L3) and are NOT re-read from project_meta — re-reading them would re-introduce a
    * project_meta config read after Change 3 deletes those keys, flipping the handler to
    * 'unconfigured' (Kimi FM-3.3). Only migration_status (STATE) is refreshed. This method
-   * currently has zero call sites.
+   * Called by every getInstructions() evaluation under CP-061.
    */
   refreshConfig(): void {
-    this.migrationStatus = readProjectMetaConfig(this.db, 'migration_status');
+    this.migrationStatus = readMigrationStatus(this.db);
   }
 }

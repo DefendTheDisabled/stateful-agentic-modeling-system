@@ -413,6 +413,12 @@ export interface SessionContext {
   compaction_pending?: boolean;
   /** CP-035: Previous message count for count-based compaction detection fallback */
   previousMessageCount?: number;
+  /** CP-061: last dynamically observed lifecycle-authority state */
+  samsLifecycleAdopted?: boolean;
+  /** CP-061: session-once maintenance/backup orchestration already ran */
+  samsSessionStartupCompleted?: boolean;
+  /** CP-061: stale persistent injection awareness was cleared for the current lifecycle boundary */
+  samsAwarenessResetCompleted?: boolean;
 }
 
 /** Session node in the session tree (§2.7) */

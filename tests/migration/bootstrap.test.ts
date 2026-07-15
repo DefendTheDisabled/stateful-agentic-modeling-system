@@ -6,7 +6,7 @@ import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { bootstrapProject } from '../../src/migration/bootstrap.js';
+import { bootstrapProject as bootstrapProjectRaw } from '../../src/migration/bootstrap.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { applySchema } from '../../src/core/schema.js';
@@ -14,6 +14,14 @@ import { applySchema } from '../../src/core/schema.js';
 // ─── Test fixtures ──────────────────────────────────────────
 
 const TEST_DIR = join(import.meta.dir, '..', '..', '.test-bootstrap');
+
+const bootstrapProject = (
+  projectPath: string,
+  options: Omit<NonNullable<Parameters<typeof bootstrapProjectRaw>[1]>, 'stateClassification'> = {},
+) => bootstrapProjectRaw(projectPath, {
+  stateClassification: 'fresh-no-legacy',
+  ...options,
+});
 
 function setupTestDir(): string {
   const dir = join(TEST_DIR, `proj-${Date.now()}`);
@@ -140,6 +148,29 @@ describe('bootstrapProject', () => {
     expect(tableNames).toContain('write_audit_log');
     expect(tableNames).toContain('injection_log');
     expect(tableNames).toContain('schema_migrations');
+  });
+
+  test('refuses to infer freshness when explicit fresh/no-legacy classification is absent', async () => {
+    const projDir = setupTestDir();
+
+    await expect(bootstrapProjectRaw(projDir, { skipAgentsScan: true } as any))
+      .rejects.toThrow(/fresh-no-legacy/i);
+    expect(existsSync(join(projDir, '.state'))).toBe(false);
+  });
+
+  test('AGENTS.md presence is never the freshness classifier and bootstrap creates no markdown state', async () => {
+    const projDir = setupTestDir();
+    writeFileSync(join(projDir, 'AGENTS.md'), '# Test Project\n\n## Overview\n\nExisting instructions.\n');
+
+    await expect(bootstrapProjectRaw(projDir, { skipAgentsScan: true } as any))
+      .rejects.toThrow(/fresh-no-legacy/i);
+    expect(existsSync(join(projDir, '.state'))).toBe(false);
+
+    await bootstrapProject(projDir, { skipAgentsScan: true });
+    expect(existsSync(join(projDir, 'project-state.md'))).toBe(false);
+    expect(existsSync(join(projDir, 'project-state-archive.md'))).toBe(false);
+    expect(existsSync(join(projDir, 'agent-state.md'))).toBe(false);
+    expect(existsSync(join(projDir, 'working-model.md'))).toBe(false);
   });
 });
 
@@ -320,5 +351,4 @@ describe('bootstrapProject — federation', () => {
     expect(result.migrationResult.success).toBe(true);
   });
 });
-
 
