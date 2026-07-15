@@ -66,9 +66,9 @@ bun run tests/integration/segment-file.ts <source-file>
 
 This produces a `.segments.json` file containing all segments with content, heading hierarchy, and line ranges. The script also prints a batch plan showing how to divide segments into groups of ~20.
 
-### Step 2: Batch Classification + Writing (State-Manager, one batch at a time)
+### Step 2: Batch Classification + Writing (one batch per state-manager task, tasks parallel)
 
-The primary agent tasks state-manager once per batch (~20 segments). Each task includes:
+The primary agent launches all independent batch tasks in one parallel delegation message, one state-manager task per batch (~20 segments). Each task includes:
 - The segment data for that batch (from the JSON file)
 - The instruction to classify each segment and call `sams_write` for each one
 - 20 `sams_write` calls per batch is manageable — do NOT try to optimize further
@@ -253,6 +253,22 @@ This is NOT part of the migration itself. Migration is complete when the verific
 
 Migration status advances to `'adopted'` ONLY after ALL ten checks pass. Run these after completing all writes.
 
+### Exclusive State Transition Hold
+
+After all ten checks pass, the Principal/director acquires an exclusive closeout window: quiesce every other project model turn/session and state writer; record the prior non-adopted status, exact legacy directive, and commit; replace legacy authority with the exact neutral hold below while status remains non-adopted; then verify a subsequent instruction load sees hold/no legacy authority. Only then may state-manager set and verify exact adopted. The hold is not a new persisted lifecycle status.
+
+```markdown
+## State Transition Hold
+
+State authority transition is in progress under an exclusive closeout window. Do not perform ordinary project task work or ordinary state reads/writes. Do not read legacy markdown as authority and do not treat SAMS as ordinary authority. Only the designated state-manager closeout and designated fresh validation session are authorized until this hold is removed or the prior legacy directive is restored.
+```
+
+- **PASS**: End the migration session, run designated fresh validation under hold/exclusivity, positively verify Mode 1, explicitly enabled-and-eligible Mode 2, critical notification, and deliberate known-entry retrieval without markdown; remove the hold, verify ordinary adopted instructions, freeze legacy sources, and release exclusivity.
+- **Governed FAIL**: Keep hold/exclusivity, restore and verify prior non-adopted status, restore the exact legacy directive, then start a fresh negative session and verify no Mode 1/Mode 2/critical payload plus correct legacy guidance before release.
+- **Unavailable-write FAIL**: Keep the hold, stop all project OpenCode processes, set hooks disabled, restart-verify loaded config/no payload/CP-039, and only then install emergency markdown authority. Correct status while disabled; re-enable only through another restart and fresh negative validation.
+
+Editing config is never immediate disablement or re-enablement.
+
 ### Structural Integrity (input validation)
 
 | # | Check | Requirement |
@@ -336,8 +352,8 @@ This is an abbreviated workflow — not a full migration. The DB already has ent
 1. **Identify changes**: Diff the markdown state files against their pre-fallback state (use git history). Extract only the new or modified sections.
 2. **Segment and classify**: Apply the same segmentation and classification rules, but only for changed content.
 3. **Write with AUDN dedup**: `sams_write` for new content. AUDN handles detection of existing entries. Supersede entries where the markdown version has evolved past the DB version.
-4. **Lighter verification**: Coverage check (all changed sections processed) + search check (new terms findable). Full spot-check verification is optional for reconciliation — the pre-fallback entries were already verified.
-5. **Restore source**: Set `state_source = 'sams'` in `project_meta` after verification. Confirm with the user.
+4. **Reconciliation verification**: Coverage and search checks prove changed sections were processed. Before adoption closeout, still run the full ten-check gate; reuse prior evidence where unchanged, but do not waive any check.
+5. **Restore authority**: Complete the ten checks and exclusive State Transition Hold closeout above. `state_source` remains compatibility metadata and is never the behavioral authority switch.
 
 ---
 

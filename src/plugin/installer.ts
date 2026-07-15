@@ -69,6 +69,14 @@ export const TEMPLATE_MANIFEST: TemplateMapping[] = [
     target: 'skills/sams-calibrated-sqlite-migration/SKILL.md',
   },
   {
+    source: 'skills/sams-backup-restore/SKILL.md',
+    target: 'skills/sams-backup-restore/SKILL.md',
+  },
+  {
+    source: 'skills/sams-state-update/references/working-model-curation.md',
+    target: 'skills/sams-state-update/references/working-model-curation.md',
+  },
+  {
     source: 'plugin/acf-compaction.ts',
     target: 'plugin/acf-compaction.ts',
   },

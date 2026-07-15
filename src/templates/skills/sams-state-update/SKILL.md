@@ -9,7 +9,7 @@ Edited by: Partner-GPT 2026-07-14T22:21:36-06:00 — CP-060 completed/no-rerun e
 
 ## Purpose
 
-Guide the transition from execution to synthesis. You are a state-update agent — you recognize when understanding crystallizes, determine how it relates to existing state, and prepare structured requests for state-manager. State-manager writes; you reason about *what* to persist and *why*.
+Guide the transition from execution to synthesis. Directors decide what understanding should be persisted. A state-update agent recognizes when understanding crystallizes, determines how it relates to existing state, and prepares structured requests. State-manager is the normal manager/executor and sole markdown-state writer; it is not the sole cognitive authority.
 
 ---
 
@@ -128,7 +128,7 @@ Each migrated project should maintain one compact project status entry that prov
 - Decision catalogs or architecture deep-dives
 - Resolved "pending changes" or completed work items
 
-**Metadata**: `type: 'project_state'`, `foundational: true`, `injection_priority: 'ALWAYS_LOADED'`. Use `section: "project-status"`, `subject_type: "project"`, `subject_id` equal to the SAMS project ID or stable project slug. Title format: `Project status: <project-name>`. Use `epistemic_status: 'verified'` when the baseline was checked against authoritative sources; otherwise use `asserted` and note what remains unverified. When preserving lineage from an existing `working_model` entry during decomposition, `working_model` type is acceptable.
+**Metadata**: `type: 'project_state'`, `foundational: true`, `injection_priority: 'ALWAYS_LOADED'`. Use `section: "project-status"`, `subject_type: "concept"`, and `subject_id` equal to the authoritative SAMS project ID/UUID or an established stable slug for that project. Preserve an existing schema-valid subject pair unless correcting a diagnosed defect. Do not mutate existing rows merely to normalize this guidance. Title format: `Project status: <project-name>`. Use `epistemic_status: 'verified'` when the baseline was checked against authoritative sources; otherwise use `asserted` and note what remains unverified. When preserving lineage from an existing `working_model` entry during decomposition, `working_model` type is acceptable.
 
 **Boundary with working_model**: The project status entry states the operational baseline — it does not explain architecture or rationale. If a sentence needs "because," "therefore," or alternatives considered, that content belongs in a `working_model`, `decision`, or `guide` entry linked by subject/tag.
 
@@ -202,9 +202,7 @@ State-manager cannot discover your identity at runtime. Without attribution, wri
 
 When Principal orchestrates complex sessions with multiple Partner/subagent sessions, state-worthy data may exist in subagent sessions that A2A returns don't fully capture: agent performance data from direct orchestration, methodology observations, retrieval utility ratings, and design insights that emerged from the process but weren't the "answer."
 
-Two methodologies support multi-agent state updates, selected based on session structure.
-
-> **Note on markdown file steps**: Steps involving project-state.md and agent-state.md updates via state-updater are part of the **dual-write protocol** (SAMS preliminary deployment). These steps should be removed when SAMS is mature enough for publication and dual-write is retired. The SAMS entry steps are the permanent protocol.
+Two methodologies support multi-agent SAMS updates, selected based on session structure. Ambient backend dual-write is retired. Markdown is used only when the caller explicitly establishes `markdown_legacy`, `markdown_emergency`, or `explicit_dual_write`, and state-manager remains the sole writer.
 
 ### Methodology A: Principal-First (Recommended)
 
@@ -212,16 +210,14 @@ Use when Principal has comprehensive session context and can establish a baselin
 
 **Ordering:**
 
-1. **Principal → SAMS entries**: Create all project-state, decision, working-model, observation, guide, and agent-state entries. Establish the session's baseline state coverage.
-2. **Principal → markdown files** *(dual-write only)*: Update project-state.md and agent-state.md via state-updater. Commit.
-3. **Principal identifies subagent sessions** for state updates based on the selection criteria below.
-4. **Subagents → SAMS entries**: Each subagent loads `/sams-state-update`, reads Principal's entries, and asks: *"What do I know from my direct work that isn't already captured?"* Focus areas:
+1. **Principal → state-manager → SAMS entries**: Prepare all project-state, decision, working-model, observation, guide, and agent-state requests; state-manager executes them and establishes the session's baseline coverage.
+2. **Principal identifies subagent sessions** for state updates based on the selection criteria below.
+3. **Subagents → caller/state-manager → SAMS entries**: Each subagent loads `/sams-state-update`, reads Principal's entries, and asks: *"What do I know from my direct work that isn't already captured?"* It returns the gap to its caller or state-manager; it does not write directly. Focus areas:
    - Agent performance detail from direct orchestration (how agents engaged with each other, quality patterns invisible in A2A returns)
    - Methodology observations specific to the orchestration approach used
    - Retrieval utility ratings for SAMS entries consumed during the session
    - Insights that emerged from the process but weren't in the A2A return
-5. **State-manager → maintenance pass**: Review all entries for consistency, supersession, metadata quality.
-6. **Subagents → markdown files** *(dual-write only, if needed)*: Sequential via state-updater. Each reads current files before writing — only add what's genuinely not there. In practice, when Principal establishes a comprehensive baseline, most subagents find nothing to add to markdown.
+4. **State-manager → maintenance pass**: Review all entries for consistency, supersession, metadata quality.
 
 **Why Principal-first**: Subagents evaluate their contributions against what Principal already captured. This prevents duplication at source (~60% of proposed subagent entries are deduplicated by this ordering). Subagents produce fewer, higher-quality entries because they target gaps rather than covering ground Principal already holds.
 
@@ -231,7 +227,7 @@ Use when Principal-first ordering isn't practical — e.g., Principal tasks suba
 
 Subagents limit entries to insights **not directly covered in their A2A returns to Principal**. Principal already has the A2A content in context; subagents add what's missing from it. This is a structural efficiency gate — the A2A return IS the deduplication reference, without requiring Principal to write entries first.
 
-For dual-write, markdown updates follow the same "A2A-filtered" principle: subagents write only what their A2A returns didn't cover.
+If a caller explicitly requests an exceptional markdown mode, route one consolidated request to state-manager; subagents never become markdown writers.
 
 ### Selection Criteria: Which Subagent Sessions to Task
 
@@ -253,7 +249,7 @@ These findings should inform agent behavior but may evolve with more data:
 
 - **Different orchestration methodologies produce different state-update value**: Correspondence orchestrators produce richer inter-agent interaction data. Deep-reasoning orchestrators produce richer methodology observations.
 - **The synthesis pause + SAMS search is the most effective deduplication mechanism**: Partners consistently reported that checking existing entries before writing prevented ~60% of proposed entries from being noise.
-- **Markdown dual-write for subagents is mostly "verify and confirm"** when Principal establishes the baseline first. The SAMS entries carry the unique subagent contributions; markdown captures the consolidated session view.
+- **Backend duplication is not a quality signal**: Agent contributions belong in governed SAMS state unless a caller explicitly authorizes an exceptional markdown mode.
 - **More retrieval ratings from more agents**: Multi-agent state updates collected ~6× more ratings than Principal-only. This calibrates the relevance engine significantly faster.
 - **Long-term value uncertain**: Whether subagent state entries remain useful as the relevance engine and agent-state guidance mature is an empirical question. Apply the protocol when merit warrants it, not as a mechanical requirement.
 
@@ -297,7 +293,7 @@ Per rating: `entry_id`, `useful_score`, `retrieval_mode` (one of: `context`, `ac
 
 ## Agent Performance: Dual Output
 
-When preparing Session Performance entries (`type: 'agent_state'`, `section: 'Session Performance'`), ALSO include `session_agents` assessment data in the same state-manager task. This feeds the structured query layer (§3.17) alongside the narrative entries — the Dual Output Protocol (SPEC §9.4.6).
+When preparing Session Performance entries (`type: 'agent_state'`, `section: 'Session Performance'`), ALSO include `session_agents` assessment data in the same state-manager task. This is Agent Performance Dual Output: one narrative `agent_state` entry and structured `session_agents` rows derived from the same assessment. It feeds two SAMS representations and is not backend dual-write.
 
 For each agent assessed in the session, include:
 
@@ -320,7 +316,9 @@ This is caller-side structured data. State-manager translates each `agent_assess
 
 **When to include**: Only for **new** Session Performance entries (`sams_write`). Do NOT re-insert when updating an existing entry (`sams_update`/`sams_supersede`).
 
-**Role derivation**: `associate-opus` → `associate`; `partner-opus` / `partner-gpt` → `principal-partner` (temporary legacy SAMS role token); historical `principal-partner` → `principal-partner`; `principal-opus` → `principal`; `assistant-sonnet` → `assistant`; `state-updater` → `assistant` (not in enum — map to nearest role); `state-manager` → `state-manager`; `acf-explorer` → `acf-explorer`.
+**Role derivation**: `associate-opus` → `associate`; `partner-opus` / `partner-gpt` → `principal-partner` (temporary legacy SAMS role token); historical `principal-partner` → `principal-partner`; `principal-opus` → `principal`; `assistant-sonnet` → `assistant`; `state-manager` → `state-manager`; `acf-explorer` → `acf-explorer`.
+
+Historical-only mapping: a preserved assessment whose `agent_id='state-updater'` maps to role `assistant` (nearest legacy enum value). This records historical evidence only and grants no current tasking, discovery, or write authority.
 
 **Mixed requests**: If a single state-manager task mixes new Session Performance entries (`sams_write`) with updates to existing ones (`sams_update`/`sams_supersede`), only include `agent_assessments` for the newly written agents. If this is difficult to separate, split into two state-manager tasks — one for new writes (with `agent_assessments`) and one for updates (without).
 

@@ -38,14 +38,14 @@ Write the objective before choosing tools:
 
 Specify:
 
-1. exact databases, canonical paths, project UUIDs, and expected schema versions;
+1. exact databases, canonical paths, stable database identity, expected schema versions, and project UUID only where applicable;
 2. exact tables, row locators, source and target values, case semantics, and counts;
 3. the allowlisted columns that may change;
 4. affected-row invariants and cross-database order;
 5. protected rows and fields that must remain exact;
 6. trigger, cascade, foreign-key, index, and WAL consequences;
 7. acceptable intermediate states and maximum interruption window;
-8. completion, rollback, and abort conditions.
+8. completion, precommit transaction-abort, postcommit compensation, and stop conditions.
 
 If the objective cannot be stated this precisely, do not compensate with a larger backup package. Investigate until the mutation is bounded, split it into smaller migrations, or choose a governed higher-level mechanism.
 
@@ -78,7 +78,7 @@ Fail closed on:
 
 - exact-case or NOCASE source/target count drift;
 - duplicate, missing, extra, overlapping, or partially matching rows;
-- canonical-path, link, project UUID, schema, table, column, index, or trigger drift;
+- canonical-path, link, stable database identity (including project UUID where applicable), schema, table, column, index, or trigger drift;
 - unexpected foreign-key/cascade behavior;
 - any non-allowlisted field change;
 - a plan digest or artifact path that is not the approved one;
@@ -111,12 +111,14 @@ For production or irreplaceable data, full rehearsal is the baseline and must ex
 1. Create disposable copies or fixtures that cannot resolve to production paths.
 2. Bind rehearsal to the exact plan digest and expected source version.
 3. Prove the normal transition and preservation invariants.
-4. Prove rollback from the exact afterimage.
+4. Prove precommit transaction rollback and separately authorized postcommit compensation from captured preimages.
 5. Prove idempotent re-entry and interruption behavior.
 6. Inject representative drift and confirm it becomes `CONFLICT` before writes.
 7. Confirm evidence publication does not turn a failed transaction into a false PASS.
 
 For resumable multi-database work, exercise `PENDING → APPLIED → PENDING → APPLIED`, including interruption after each database boundary. Use a representative real copy when fixtures cannot reproduce triggers, collation, WAL, extensions, or schema behavior.
+
+After a physical restore, install compatible or fixed application code before opening the restored older database. Built-in versioned schema migrations may then run normally at startup. Physical restore proves restored prestate and integrity only; it does not establish custom/manual/calibrated migration PASS or retry authority. Any new forward attempt requires fresh objective-specific preflight and authority.
 
 ## 8. Execute as a Resumable State Machine
 
@@ -158,7 +160,7 @@ Start with the claims needed for acceptance, then choose the lightest checks tha
 Minimum bounded poststate evidence normally includes:
 
 - approved plan digest and exact source revision;
-- canonical paths, UUIDs, and schema authority;
+- canonical paths, stable database identity, schema authority, and project UUID only where applicable;
 - prestate classification;
 - transaction/result record and exact affected-row counts;
 - poststate classification with exact preimage/afterimage comparison;
@@ -193,7 +195,7 @@ Escalate beyond row-level plans and bounded checks when one or more of these hol
 - DDL, page-level repair, VACUUM/file replacement, bulk delete, or broad transformation can affect unrelated data;
 - triggers, cascades, collations, extensions, or generated content cannot be fully bounded;
 - exact row identity/preimages cannot be captured;
-- rollback cannot reconstruct all unique state;
+- postcommit compensation or restore cannot reconstruct all unique state;
 - a database contains substantial unique data and the tool’s failure mode could corrupt the file;
 - multiple databases require a logically consistent point-in-time restore, not just resumable ordered application;
 - the authoritative rebuild sources are unavailable or unversioned;
@@ -206,7 +208,7 @@ Escalation may mean a verified full SQLite backup, WAL-consistent snapshot set, 
 
 CP-060 is a lesson in calibration, **not a rigid template**.
 
-The final objective was only 138 `session_agents.agent_id` cells: `principal-partner` → `partner-opus` across four databases (`22/3/78/35`). Rev12 removed the earlier semantic/profile package from migration acceptance. Its create-only row plan captured target preimages and all-nine-field protected Partner-Opus/Partner-GPT/Fresh rows; guarded case, count, path, UUID, schema, trigger, and topology; rehearsed on disposable copies; used per-project transactions and `PENDING/APPLIED/CONFLICT`; allowed exact-prefix resume and reverse rollback; and paused target writers only for live precheck/apply/postcheck.
+The final objective was only 138 `session_agents.agent_id` cells: `principal-partner` → `partner-opus` across four databases (`22/3/78/35`). Rev12 removed the earlier semantic/profile package from migration acceptance. Its create-only row plan captured target preimages and all-nine-field protected Partner-Opus/Partner-GPT/Fresh rows; guarded case, count, path, UUID, schema, trigger, and topology; rehearsed on disposable copies; used per-project transactions and `PENDING/APPLIED/CONFLICT`; allowed exact-prefix resume and a separately authorized compensating migration; and paused target writers only for live precheck/apply/postcheck.
 
 Production plan `358bfe53ab77c58a9cf057fe351f91947893f54441346919ccafa6b793b80a29` passed preapply `PENDING`, changed exactly `22/3/78/35`, and passed postapply `APPLIED`. Bounded read-only checks then recorded `quick_check=ok`, zero foreign-key violations, exact UUIDs/counts, migrated eight-field preservation, and protected all-nine-field preservation. Evidence is committed at parent `1389457` under `Artifacts_Agents/migration/cp-060/structured-only/production-evidence/cp060-rev12-20260714-215646-8fb42390`. No rollback was indicated.
 
@@ -218,9 +220,9 @@ What generalizes is the reasoning: smallest objective, exact preimages, protecte
 - [ ] Objective and unchanged invariants are smaller than the proposed machinery.
 - [ ] Mechanical and cognitive work are separated.
 - [ ] Plan captures exact target and protected preimages and has an approved digest.
-- [ ] Path/UUID/schema/case/count/trigger/FK guards are defined.
+- [ ] Stable database identity/path/schema/case/count/trigger/FK guards are defined; project UUID is required only where applicable.
 - [ ] Recovery substrate matches unique-data exposure.
-- [ ] Disposable rehearsal proves apply, rollback, idempotence, and conflict rejection.
+- [ ] Disposable rehearsal proves apply, precommit rollback, separately authorized postcommit compensation, idempotence, and conflict rejection.
 - [ ] Writer pause is limited to the final live boundary unless stronger need is proven.
 - [ ] Transactions, affected-row checks, and `PENDING/APPLIED/CONFLICT` resume are exact.
 - [ ] Poststate and bounded SQLite checks produce create-only evidence.

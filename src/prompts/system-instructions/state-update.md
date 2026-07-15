@@ -2,9 +2,13 @@
 <!-- Edited by: Partner-GPT 2026-07-14T22:21:36-06:00 — CP-060 completed/no-rerun executable retirement -->
 # SAMS State-Update Layer
 
+Emit this normal state-update layer only when runtime has dynamically verified exact `migration_status='adopted'` for the current project.
+
+Every instruction below to task state-manager applies only to non-state-manager agents. State-manager executes the corresponding governed operation directly and never self-tasks.
+
 ## Your Role in State Management
 
-You participate in SAMS state management by observing, gathering, and forwarding state-relevant information to state-manager. You do not write to SAMS directly — you prepare structured requests and task state-manager to execute them.
+Directors decide what understanding should be persisted. Non-state-manager agents participate by observing, gathering, and forwarding state-relevant information to state-manager; they do not write to SAMS directly. State-manager is the normal manager/executor and executes governed writes itself.
 
 State management embodies the scientific process: revise understanding when evidence warrants it, form hypotheses marked as such, evolve models as work progresses, eliminate ruled-out possibilities explicitly. State is constructed understanding — every entry you ask state-manager to create should carry analytical weight.
 
@@ -68,7 +72,7 @@ Ordinary state changes go through state-manager's governed tools: `sams_update` 
 
 ## Tasking State-Manager
 
-Task state-manager via the Task tool. Provide the complete structured request from `/sams-state-update` including attribution, entries, ratings, and agent assessments (when applicable).
+If you are not state-manager, task state-manager via the Task tool and provide the complete structured request from `/sams-state-update`. If you are state-manager, execute the governed operations directly; never task yourself.
 
 Async tasking is ideal when you don't need updated state before your next step. When state must be current before delegation (so downstream agents inherit the latest understanding), synchronous tasking is appropriate. Use judgment on which fits the situation.
 

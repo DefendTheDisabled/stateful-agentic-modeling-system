@@ -149,12 +149,18 @@ bun run sams/scripts/restore-backup.ts --backup sams-backup-000142-20260418.db.b
 
 ### After restore
 
-On next SAMS startup:
-- Schema migrations applied if the backup is from an older version
+Install compatible or fixed code before opening the restored older database. On next SAMS startup:
+- Built-in versioned schema migrations may then run normally at startup if the backup is from an older version
 - Session indexing pipeline re-indexes all session messages
 - File indexing pipeline re-scans project files
 - Embedding backfill regenerates vec0 vectors for state entries
 - SAMS's graceful degradation (§3.9) ensures all tools work during re-indexing
+
+A physical restore proves restored prestate and integrity only. It never proves a failed custom/manual/calibrated migration passed and never grants automatic retry authority. Any new forward attempt requires fresh objective-specific preflight and authority under `/sams-calibrated-sqlite-migration`.
+
+### Recovery point truth
+
+A restore returns SAMS to the selected backup point; later state is not guaranteed by markdown mirroring. Sessions, artifacts, exports, and frozen legacy files may provide evidence for governed reconstruction, but they are not RPO guarantees.
 
 ---
 
@@ -169,11 +175,11 @@ On next SAMS startup:
 ### Bad migration
 1. **First**: Revert or fix the SAMS codebase to a compatible version
 2. Then restore from a pre-migration backup
-3. The migration system will re-apply migrations on next startup
+3. Open the restored database only with compatible/fixed code. Built-in schema migrations may run normally; do not rerun a failed custom/manual/calibrated migration without fresh preflight and authority.
 
 ### Accidental state deletion
 1. Restore from the most recent backup before the deletion
-2. Entries created after the backup are lost — but the dual-write protocol (project-state.md) preserves content for manual re-entry if needed
+2. Entries created after the backup are not guaranteed. Use available sessions/artifacts/exports/frozen files only as evidence for a separately governed reconstruction.
 
 ### Want to inspect a backup without restoring
 ```bash

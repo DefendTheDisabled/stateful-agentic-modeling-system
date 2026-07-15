@@ -13,14 +13,9 @@ When SAMS is unavailable, agents revert to markdown-based state management using
 
 ## Assessing Your Situation
 
-You loaded this skill because SAMS may be unavailable. Confirm by checking:
+Activate this skill only with confirmed `markdown_legacy`, `markdown_emergency`, or caller-explicit `explicit_dual_write` authority. Missing SAMS injection alone is not fallback authority. Database/config/file presence also does not choose a backend. For `explicit_dual_write`, preserve the declared primary authority, exact paths, ordered sides, and independent partial-result reporting from state-manager's mode contract.
 
-- **No `<sams:state>` block** was injected at session start — you have no SAMS-provided project context
-- **SAMS tools fail** — `sams_search` or `sams_get_state` return errors, "tool unavailable," or "plugin not loaded"
-- **User told you** to use markdown state management
-- **You inferred** from AGENTS.md that SAMS should be active but nothing was injected
-
-If any of these are true, you are in fallback mode. Announce to the user that SAMS is unavailable and proceed with the markdown protocols below. Your ONLY source of project context is `project-state.md` — read it now.
+State-manager is the sole markdown-state writer. Other agents identify state-worthy understanding and task state-manager with the exact mode, sources, authority, and approved paths. If authority, source freshness, or conflict disposition is ambiguous, ask rather than guess.
 
 ---
 
@@ -28,12 +23,12 @@ If any of these are true, you are in fallback mode. Announce to the user that SA
 
 | File | Purpose | Owner |
 |------|---------|-------|
-| `project-state.md` | Situational awareness, decisions, project history, working-model | Principal |
-| `agent-state.md` | Subagent performance tracking (strengths, limitations, best-for patterns) | Principal |
-| `project-state-archive.md` | Historical detail archive (created when needed) | Principal |
-| `working-model.md` | Overflow for working-model section if >8K tokens | Principal |
+| `project-state.md` | Situational awareness, decisions, project history, working-model | State-manager |
+| `agent-state.md` | Subagent performance tracking (strengths, limitations, best-for patterns) | State-manager |
+| `project-state-archive.md` | Historical detail archive (created when needed) | State-manager |
+| `working-model.md` | Overflow for working-model section if >8K tokens | State-manager |
 
-**All agents MUST read `project-state.md` at session start** (except Associate-Fresh). This is your ONLY source of project context in fallback mode — there is no SAMS injection.
+Except Associate-Fresh, agents read `project-state.md` first for orientation and then every additional legacy source named by the project directive, including archive, agent-state, and working-model files when present. No single file proves the source inventory is complete.
 
 ---
 
@@ -131,9 +126,7 @@ Update `project-state.md` when:
 
 **YOU MUST commit state files immediately after ANY update.** This is non-negotiable.
 
-```bash
-git add project-state.md project-state-archive.md agent-state.md && git commit -m "State update: [description]"
-```
+Stage only the exact state paths changed — including `working-model.md` when applicable — then commit immediately with `State update: [description]`. Never stage optional or untouched files merely because they are conventional names.
 
 Without commits:
 - State updates can be lost to compaction, errors, or session termination
@@ -189,6 +182,22 @@ When detailed history becomes reference material rather than active context:
 
 **Archive is append-only** — never edit old sections.
 
+### Narrative Continuity
+
+Preserve how the project reached its current state: phase transitions, decisions with rationale, eliminated approaches, and the evidence that changed the working model. A current snapshot without its load-bearing evolution is incomplete.
+
+### Archive Integrity
+
+Each archived section must be self-contained and carry a unique stable identifier, descriptive title, source/time range, and return pointer from `project-state.md`. Maintain the archive table of contents/index when present. Verify that no referenced section is missing, duplicated, or orphaned before committing.
+
+### Evidence Freshness and Reconciliation
+
+Read every named source and its relevant git history before editing. Prefer the newest authoritative evidence, but preserve contradictions rather than silently choosing one. Re-read source files and `git status` immediately before writing; if either changed unexpectedly, stop and reconcile with the caller.
+
+### Concurrent Drift and Long Operations
+
+One state-manager owns the markdown paths. Do not run parallel writers. Before and after a long command or wait, verify file mtimes, status, and current bytes; OpenCode snapshot restoration can replace files with stale content. On unexplained drift, preserve both versions, make no overwrite, and escalate.
+
 ---
 
 ## State File Safety
@@ -236,20 +245,13 @@ When SAMS becomes available again after a fallback episode:
 
 1. **State-manager reconciliation**: State-manager reads the markdown changes made during fallback and creates corresponding SAMS entries
 2. **AUDN dedup**: Uses AUDN to merge without creating duplicates of entries that already exist in the database
-3. **Restore source**: Set `state_source = 'sams'` in `project_meta` after verification
-4. **Verify**: Confirm SAMS tools are responsive and injection works at next session start
+3. **Lifecycle closeout**: Follow `/state-migration` ten-check, exclusive neutral-hold, exact-adopted, and fresh-validation protocol. `state_source` is compatibility metadata, never authority.
+4. **Verify**: Confirm exact adopted authority, responsive tools, and normal injection in a fresh session before freezing markdown again.
 
 The markdown state files are retained as historical record — they are NOT deleted after migration back to SAMS.
 
 ---
 
-## Multi-Agent Markdown Updates
+## Exact Result Contract
 
-When multiple agents need to update project-state.md or agent-state.md in the same session:
-
-1. **Sequential, not parallel**: Only one agent writes to markdown files at a time. SQLite (SAMS) handles concurrent writes; markdown files do not.
-2. **Principal writes first**: Establishes the baseline. Subagents read the current file before writing and add only what's genuinely not there.
-3. **Each agent writes about its OWN contributions**: Not the whole session. Principal's consolidation pass handles the holistic view.
-4. **Git commit after each agent's updates**: Preserves the audit trail and ensures subsequent agents see prior additions.
-
-For the full multi-agent state update protocol including SAMS entry coordination, see `/sams-state-update`.
+After each operation, report: selected mode and authority; sources read and freshness evidence; exact files changed; concise diff summary; commit hash and exact staged paths; unresolved conflicts; partial results; and reconciliation/recovery needs. Report failure as plainly as success. Never claim both backends succeeded when only one did.

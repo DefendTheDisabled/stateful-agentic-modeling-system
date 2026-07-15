@@ -1,6 +1,6 @@
 ## SAMS Setup Required
 
-SAMS is installed and active but needs one configuration decision before state-update features are enabled.
+SAMS is installed, but this setup layer does not establish project adoption or authorize normal state payloads. Complete configuration without inferring lifecycle authority from database, config, or file presence.
 
 ### `state_update_agents` — Who helps gather state data?
 
@@ -40,11 +40,11 @@ Other settings (optional, have sensible defaults):
 
 ### State-Manager Model Selection
 
-State-manager's model was set to a default during SAMS installation. Read the `model:` field in `agents/state-manager.md` YAML frontmatter, then ask the user: **"State-manager is currently configured to use [model]. Would you like to configure it to use a different model?"**
+State-manager's model was set to a default during SAMS installation. Read the `model:` field in `agent/state-manager.md` YAML frontmatter, then ask the user: **"State-manager is currently configured to use [model]. Would you like to configure it to use a different model?"**
 
 To help the user choose: check the user's `opencode.json` for custom model configurations — users often define their preferred models there with specific context windows, reasoning settings, and variants. If `opencode.json` has custom models defined, mention the relevant ones. If not, the user may be using default models from `/connect` providers, which is also fine — the user can specify any model ID their providers support.
 
-If the user wants a different model, update the `model:` line in `agents/state-manager.md` YAML frontmatter to their chosen model ID. SAMS preserves this selection across plugin updates.
+If the user wants a different model, update the `model:` line in `agent/state-manager.md` YAML frontmatter to their chosen model ID. SAMS preserves this selection across plugin updates.
 
 ### After Setup — Restart Required
 

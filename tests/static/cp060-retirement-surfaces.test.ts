@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
@@ -162,7 +163,7 @@ describe('CP-060 active-surface retirement inventory', () => {
     }
   });
 
-  test('three-location skills and runtime/staging system instructions are synchronized', () => {
+  test('all source/staging/deployed copies independently preserve retirement while CP-061 sync is pending', () => {
     for (const name of [
       'state-migration',
       'sams-state-update',
@@ -170,11 +171,34 @@ describe('CP-060 active-surface retirement inventory', () => {
       'sams-calibrated-sqlite-migration',
     ]) {
       const copies = skillPaths(name).map(readText);
-      expect(new Set(copies)).toHaveLength(1);
+      for (const content of copies) {
+        expect(content).toMatch(/CP-060.*(?:complete|completed)/isu);
+        expect(content).toMatch(/(?:MUST NOT|DO NOT|do not).*rerun/isu);
+        expect(content).not.toContain('/sams-agent-identity-migration');
+      }
     }
 
-    expect(readText(INSTRUCTION_PATHS[0]![1])).toBe(readText(INSTRUCTION_PATHS[1]![1]));
-    expect(readText(INSTRUCTION_PATHS[2]![1])).toBe(readText(INSTRUCTION_PATHS[3]![1]));
+    for (const path of [INSTRUCTION_PATHS[0]![1], INSTRUCTION_PATHS[1]![1], INSTRUCTION_PATHS[2]![1], INSTRUCTION_PATHS[3]![1]]) {
+      const content = readText(path);
+      expect(content).toContain('CP-060 Rev12');
+      expect(content).toContain('APPLIED');
+    }
+  });
+
+  test('accepted CP-060 evidence bytes remain pinned and non-operational', () => {
+    const evidence = [
+      [
+        parentPath('Artifacts_Agents', 'migration', 'cp-060', 'structured-only', 'live-plan.json'),
+        '358bfe53ab77c58a9cf057fe351f91947893f54441346919ccafa6b793b80a29',
+      ],
+      [
+        parentPath('Artifacts_Agents', 'migration', 'cp-060', 'structured-only', 'production-evidence', 'cp060-rev12-20260714-215646-8fb42390', 'post-production-integrity.md'),
+        '4ac21ee05bd08c46e01813a20ed7fe5056d15b2f967e94510f36b4b3df81737d',
+      ],
+    ] as const;
+    for (const [path, expected] of evidence) {
+      expect(createHash('sha256').update(readFileSync(path)).digest('hex')).toBe(expected);
+    }
   });
 
   test('one-time skill is absent from active paths and installer while calibrated skill remains synchronized', () => {

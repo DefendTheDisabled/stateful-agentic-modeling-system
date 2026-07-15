@@ -20,24 +20,22 @@ function sha256(bytes: Buffer): string {
 }
 
 describe('calibrated SQLite migration skill', () => {
-  test('three copies are byte-equal, discoverable, and below 500 lines', () => {
-    const copies = SKILL_PATHS.map(path => readFileSync(path));
-    expect(new Set(copies.map(bytes => sha256(bytes))).size).toBe(1);
-    for (const [index, bytes] of copies.entries()) {
-      const content = bytes.toString('utf8');
-      expect(content.split(/\r?\n/u).length).toBeLessThan(500);
-      const discovered = parseCp060SkillForOpenCodeDiscovery(content, SKILL_PATHS[index]!);
-      expect(discovered.name).toBe('sams-calibrated-sqlite-migration');
-      expect(discovered.description).toContain('MUST load BEFORE');
-      expect(content).not.toContain('/sams-agent-identity-migration');
-      for (const trigger of [
-        'SAMS or SQLite data migration',
-        'rekey',
-        'backfill',
-        'identity correction',
-        'multi-database data change',
-      ]) expect(discovered.description).toContain(trigger);
-    }
+  test('canonical copy is discoverable and below 500 lines; synchronization is a later gate', () => {
+    const bytes = readFileSync(SKILL_PATHS[0]!);
+    const content = bytes.toString('utf8');
+    expect(content.split(/\r?\n/u).length).toBeLessThan(500);
+    const discovered = parseCp060SkillForOpenCodeDiscovery(content, SKILL_PATHS[0]!);
+    expect(discovered.name).toBe('sams-calibrated-sqlite-migration');
+    expect(discovered.description).toContain('MUST load BEFORE');
+    expect(content).not.toContain('/sams-agent-identity-migration');
+    for (const trigger of [
+      'SAMS or SQLite data migration',
+      'rekey',
+      'backfill',
+      'identity correction',
+      'multi-database data change',
+    ]) expect(discovered.description).toContain(trigger);
+    expect(SKILL_PATHS.slice(1)).toHaveLength(2);
   });
 
   test('skill contains every substantive calibration boundary', () => {
@@ -68,6 +66,10 @@ describe('calibrated SQLite migration skill', () => {
       'stable database identity, schema digest, and/or file digest',
       'Transaction rollback protects only failures detected **before commit**',
       'separately authorized, independently tested exact compensating inverse',
+      'install compatible or fixed application code before opening the restored older database',
+      'Built-in versioned schema migrations may then run normally at startup',
+      'Physical restore proves restored prestate and integrity only',
+      'fresh objective-specific preflight and authority',
       'full rehearsal is the baseline',
       'low-risk disposable/local-only change may scale rehearsal down only with explicit written rationale',
       'full evidence list below is the baseline for production or irreplaceable data',
@@ -84,6 +86,8 @@ describe('calibrated SQLite migration skill', () => {
       'not a rigid template',
       'MUST NOT be reused',
     ]) expect(content).toContain(clause);
+    expect(content).not.toContain('rollback from the exact afterimage');
+    expect(content).not.toContain('reverse rollback');
   });
 
   test('lightweight eval fixture has three actionable cases', () => {

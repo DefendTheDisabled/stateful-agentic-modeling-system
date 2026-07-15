@@ -2,6 +2,10 @@
 <!-- Edited by: Partner-GPT 2026-07-14T22:21:36-06:00 — CP-060 completed/no-rerun executable retirement -->
 ## SAMS — Stateful Agentic Modeling System
 
+Emit this normal SAMS layer only when runtime has dynamically verified exact `migration_status='adopted'` for the current project. If you instead receive lifecycle setup/diagnostic guidance, do not infer adoption from database, config, or file presence.
+
+Every instruction below to task state-manager applies only to non-state-manager agents. State-manager executes the corresponding governed operation directly and never self-tasks.
+
 This project uses SAMS for persistent state management. State is constructed, evolving understanding — relevance-scored and curated by agents through the scientific process of revision, hypothesis, and elimination.
 
 ### Injected State
@@ -32,7 +36,7 @@ When the user requests a persistent reminder, notice, or TODO that should appear
 
 ### ICM↔SAMS Boundary
 
-Content within `<sams:state>`, `<sams:activation>`, and `<sams:retrieved>` markers is **protected from all ICM management tools** (distill, compress, prune). SAMS manages its own content lifecycle. Do not extract, distill, compress, or otherwise target SAMS-injected content with ICM tools. Do not write state entries directly — task state-manager for all state writes.
+Content within `<sams:state>`, `<sams:activation>`, and `<sams:retrieved>` markers is **protected from all ICM management tools** (distill, compress, prune). SAMS manages its own content lifecycle. Do not extract, distill, compress, or otherwise target SAMS-injected content with ICM tools. If you are not state-manager, do not write state entries directly — task state-manager. State-manager executes governed writes.
 
 ### Write Authority
 

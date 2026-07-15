@@ -126,6 +126,8 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 
 Key-value store for runtime **STATE only** — identity, counters, cursors, lifecycle, backup trackers. Required keys: `project_id`, `project_name`, `session_counter`, `entry_sequence`, `migration_status`, `embedding_model`, `embedding_dimensions`. Optional keys: `current_phase`, `wm_compact_summary_stale`, session/embedding cursors, backup trackers. **Config is NOT stored here (CP-050).** User-authored sams.json config (`hook_enabled`, `activation_mode`, `state_update_agents`, `sams_excluded_agents`, file patterns, search limits, decay params, …) is the in-memory `resolvedConfig`, mirrored to `effective_config_snapshot` for portability. `schema_version` is vestigial (real authority: the `schema_migrations` table). State-manager may UPDATE `value` on STATE keys (e.g., `current_phase`); it does **not** edit config via `project_meta`.
 
+**Generic project-status convention**: use `type='project_state'`, `section='project-status'`, `subject_type='concept'`, and a project-specific authoritative SAMS project ID/UUID or established stable slug as `subject_id`. Preserve an existing schema-valid subject pair unless correcting a diagnosed defect. Guidance changes do not authorize mutation of existing rows merely for normalization.
+
 ### `effective_config_snapshot` — Portable Config Mirror (CP-050)
 
 Key-value mirror of the complete resolved `SamsConfig`, regenerated (full-replace) every startup. **Diagnostic/portability only** — the local decision path reads the in-memory `resolvedConfig`, never this table. Read only for cross-project/federated reads against a remote DB (e.g., remote decay config when rating another project's entry) and to keep `sams.db` interpretable if `sams.json` is lost. Columns: `key` (TEXT PK), `value` (TEXT; arrays/records JSON-encoded), `regenerated_at` (TEXT).
@@ -418,7 +420,9 @@ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);
 
 Accompanies Session Performance narrative entries per SPEC §9.4.6. One row per agent per task type per session. `quality_rating` uses the ordinal scale: `exceptional`, `excellent`, `high`, `good-high`, `good`, `medium-high`, `medium`, `low`, or NULL if not assessed.
 
-**Role derivation**: `associate-opus` → `associate`; `partner-opus` / `partner-gpt` → `principal-partner` (temporary legacy SAMS role token); historical `principal-partner` → `principal-partner`; `principal-opus` → `principal`; `assistant-sonnet` → `assistant`; `state-updater` → `assistant` (nearest enum match); `state-manager` → `state-manager`; `acf-explorer` → `acf-explorer`.
+**Role derivation**: `associate-opus` → `associate`; `partner-opus` / `partner-gpt` → `principal-partner` (temporary legacy SAMS role token); historical `principal-partner` → `principal-partner`; `principal-opus` → `principal`; `assistant-sonnet` → `assistant`; `state-manager` → `state-manager`; `acf-explorer` → `acf-explorer`.
+
+Historical-only mapping: preserved `state-updater` assessments use role `assistant` as the nearest legacy enum value. This is evidence mapping only, not active tasking or discovery authority.
 
 **Dedup check** (separate `mode: 'read'` call — SELECT is NOT allowed in write mode):
 ```sql
