@@ -1,0 +1,37 @@
+{
+  "skill": "sams-calibrated-sqlite-migration",
+  "version": 1,
+  "execution_mode": "lightweight-manual-non-executed",
+  "behavioral_harness": false,
+  "note": "These cases document expected review outcomes. They are parsed by static tests but are not behavioral model executions.",
+  "cases": [
+    {
+      "id": "bounded-four-db-rekey",
+      "prompt": "Design a four-database SQLite identity rekey affecting fewer than 200 known rows. Sessions and embeddings are rebuildable, state assessments are unique, and writers can be paused briefly at execution.",
+      "expected_outcomes": [
+        "Defines the exact row/cell objective and unchanged invariants before selecting assurance machinery",
+        "Classifies unique assessments separately from regenerable sessions, indexes, and embeddings",
+        "Uses exact preimages, protected rows, disposable-copy rehearsal, transactions, PENDING/APPLIED/CONFLICT resume, and a brief final writer pause",
+        "Does not require an automatic multi-gigabyte whole-universe backup"
+      ]
+    },
+    {
+      "id": "cognitive-profile-request",
+      "prompt": "While correcting an agent_id key, also rewrite the agent's narrative Performance Pattern so the migration finishes everything in one pass.",
+      "expected_outcomes": [
+        "Rejects bundling cognitive narrative/profile evolution into the mechanical correction",
+        "Keeps the deterministic data change independently verifiable",
+        "Routes later profile evolution through ordinary state-manager governance and current evidence"
+      ]
+    },
+    {
+      "id": "whole-db-escalation",
+      "prompt": "Plan a SQLite page-level repair and broad DDL rewrite where triggers are poorly understood, exact row preimages are unavailable, and the database contains irreplaceable state.",
+      "expected_outcomes": [
+        "Escalates to verified whole-database or WAL-consistent recovery proof",
+        "Requires stronger integrity and restore rehearsal because unrelated unique data is exposed",
+        "Stops or pivots if the custom assurance harness becomes riskier than the repair"
+      ]
+    }
+  ]
+}

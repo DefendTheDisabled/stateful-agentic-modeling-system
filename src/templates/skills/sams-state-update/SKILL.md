@@ -5,6 +5,7 @@ description: "Cognitive protocol for recognizing, synthesizing, and persisting s
 
 # SAMS State Update — Cognitive Protocol
 Edited by: Partner-GPT 2026-07-12T19:05-06:00 — CP-060 Rev5 cognitive/mechanical boundary
+Edited by: Partner-GPT 2026-07-14T22:21:36-06:00 — CP-060 completed/no-rerun executable retirement
 
 ## Purpose
 
@@ -383,12 +384,8 @@ For cross-project writes, add `target_project: "<project_id>"` to the entry.
 
 ---
 
-## CP-060 Identity-Migration Boundary
+## CP-060 Completed/No-Rerun Boundary
 
-State-manager ordinarily performs interpretive state application through governed SAMS tools.
+CP-060 Rev12 is complete and `APPLIED`. Rev11 and Rev12 execution authorities are consumed and **MUST NOT be rerun or rolled back**; retained plans, CLIs, launchers, packages, and operator records are evidence only.
 
-The CP-060 private deterministic executor applies only the exact approved migration packet.
-
-This narrow exception does not grant general direct-write authority.
-
-Normal synthesis, operation selection, attribution, and state-entry reasoning remain unchanged. The exception begins only after exact semantic authority is user-approved and ends when the one-time packet and independent Full verification finish.
+No semantic, narrative, Performance Pattern, or profile migration occurred. Later cognitive evolution uses this ordinary `/sams-state-update` protocol and governed state-manager operations with current evidence and lineage. An unrelated future SAMS/SQLite migration must load `/sams-calibrated-sqlite-migration` and establish fresh authority.

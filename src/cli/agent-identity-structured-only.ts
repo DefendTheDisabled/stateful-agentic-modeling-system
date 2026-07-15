@@ -1,10 +1,10 @@
 #!/usr/bin/env bun
 /**
- * Private CP-060 Rev12 candidate structured-only CLI.
+ * Retired CP-060 Rev12 structured-only CLI.
  *
- * It intentionally exposes no semantic, snapshot, federation, documentary,
- * runtime-package, or Full command. The retired 485c3884... semantic digest is
- * historical evidence and is neither accepted nor read by this runner.
+ * Production is APPLIED. Every executable route fails before parsing, reads,
+ * database access, or artifact creation. A module-only callback retains only
+ * disposable rehearsal regression coverage; it has no live route.
  */
 
 import {
@@ -23,35 +23,17 @@ import {
 } from '../migration/agent-identity-structured-only.js';
 
 export const STRUCTURED_ONLY_CLI_HELP = `
-CP-060 structured-only assessment-key migration
+CP-060 Rev12 structured-only CLI — COMPLETED AND RETIRED
 
-Commands:
-  inspect  --live
-  plan     --live --output <absolute-new-plan.json>
-  rehearse --plan <plan.json> --approved-plan-sha256 <sha256>
-            --fixture-dir <absolute-dir-with-project-name.db-files>
-            --result <absolute-new-result.json>
-  apply    --live --writers-paused --plan <plan.json>
-            --approved-plan-sha256 <sha256> --result <absolute-new-result.json>
-  verify   --live --writers-paused --plan <plan.json> --approved-plan-sha256 <sha256>
-            --expected <PENDING|APPLIED> --result <absolute-new-result.json>
-  rollback --live --writers-paused --plan <plan.json>
-            --approved-plan-sha256 <sha256> --result <absolute-new-result.json>
-
-Production apply order is exactly:
-  opencode-pr -> agentic-design -> context-management -> state-model
-state-model is deliberately last. Pause only writers targeting the four project
-databases during apply/verify (or rollback/verify); no continuous freeze is
-required. Apply is idempotent by per-project PENDING/APPLIED/CONFLICT
-classification: verified APPLIED projects are skipped, PENDING projects are
-applied, and any CONFLICT stops. A stopped invocation may be rerun with a new
-result path after the conflict is resolved; there is no one-shot prohibition.
-
-The plan is the create-only row-level JSON recovery preimage for all 138 target
-rows plus every captured Partner-Opus, Partner-GPT, and Fresh protected row.
-No semantic digest, federation write, whole-DB hash, or Rev11 package authority
-is part of this runner.
+Production is APPLIED. Rev11 and Rev12 execution authorities are consumed.
+Every inspect, plan, rehearsal, apply, verify, rollback, and production route is
+permanently disabled. DO NOT rerun or roll back CP-060. Retained source and
+artifacts are evidence or disposable module-level regression support only.
 `.trim();
+
+export const CP060_STRUCTURED_ONLY_RETIRED_MESSAGE =
+  'CP-060 Rev12 is complete and APPLIED; structured-only execution authority is consumed. ' +
+  'DO NOT rerun or roll back CP-060. Retained source and artifacts are evidence only.';
 
 type CliCommand = 'inspect' | 'plan' | 'rehearse' | 'apply' | 'verify' | 'rollback';
 
@@ -148,13 +130,12 @@ export interface StructuredOnlyCliIo {
 
 const DEFAULT_IO: StructuredOnlyCliIo = { write: line => console.log(line) };
 
-export function runStructuredOnlyCli(
+function executeStructuredOnlyCliForInternalTest(
   argv: readonly string[],
   io: StructuredOnlyCliIo = DEFAULT_IO,
 ): unknown {
-  if (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) {
-    io.write(STRUCTURED_ONLY_CLI_HELP);
-    return { command: 'help' };
+  if (argv[0] !== 'rehearse') {
+    throw new Error('CP-060 internal test authority is limited to disposable rehearsal fixtures');
   }
   const parsed = parseCli(argv);
 
@@ -234,6 +215,29 @@ export function runStructuredOnlyCli(
   });
   io.write(JSON.stringify({ command: 'rollback', result_path: result.path, result_sha256: result.sha256 }));
   return result;
+}
+
+type StructuredOnlyInternalTestExecutor = (
+  argv: readonly string[],
+  io?: StructuredOnlyCliIo,
+) => unknown;
+
+/**
+ * Module-only disposable-fixture authority. No argv or environment switch can
+ * reach this callback, and it rejects every command except fixture rehearsal.
+ */
+export function withCp060StructuredOnlyInternalTestAuthority<T>(
+  operation: (execute: StructuredOnlyInternalTestExecutor) => T,
+): T {
+  return operation(executeStructuredOnlyCliForInternalTest);
+}
+
+/** Permanently retired public execution surface. */
+export function runStructuredOnlyCli(
+  _argv: readonly string[],
+  _io: StructuredOnlyCliIo = DEFAULT_IO,
+): never {
+  throw new Error(CP060_STRUCTURED_ONLY_RETIRED_MESSAGE);
 }
 
 function main(): void {

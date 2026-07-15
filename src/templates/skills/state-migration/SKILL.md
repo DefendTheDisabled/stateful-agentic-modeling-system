@@ -9,6 +9,8 @@ Edited by: Partner-GPT 2026-07-12T22:16-06:00 — CP-060 Rev6 protected structur
 Edited by: Partner-GPT 2026-07-13T00:05-06:00 — CP-060 Rev7 bounded legacy-null-subject preimage correction
 Edited by: Partner-GPT 2026-07-13T11:58-06:00 — CP-060 Rev8 bounded legacy stored-hash preimage preservation
 Edited by: Partner-GPT 2026-07-13T15:48-06:00 — CP-060 Rev9 Principal-GPT director attribution and rejected-plan authority correction
+Edited by: Partner-GPT 2026-07-14T21:21:20-06:00 — CP-060 Rev12 completed/no-rerun fence; initial migration behavior unchanged
+Edited by: Partner-GPT 2026-07-14T22:21:36-06:00 — rewrite retained CP-060 clauses as non-operational historical evidence
 
 ## Purpose
 
@@ -339,7 +341,7 @@ This is an abbreviated workflow — not a full migration. The DB already has ent
 
 ---
 
-## First-Time Legacy-Markdown Agent-State Annex (CP-060)
+## First-Time Legacy-Markdown Agent-State Annex and Historical CP-060 Evidence
 
 This annex applies when first migrating legacy Agent-State material whose identity vocabulary predates the current agents. It preserves historical evidence without misassigning it.
 
@@ -349,7 +351,7 @@ The user or authorized director determines the migration objective and identity 
 
 ### Preservation is not activation
 
-Preserving historical wording, prior identifiers, and provenance does not make those identifiers current. Keep factual historical narrative intact unless exact approved authority requires a structured assessment-key correction.
+Preserving historical wording, prior identifiers, and provenance does not make those identifiers current. Keep factual historical narrative intact. Any new structured correction is a separate migration that must load `/sams-calibrated-sqlite-migration` and obtain fresh authority.
 
 ### Explicit legacy tier
 
@@ -387,28 +389,12 @@ Verify migrated structured assessment keys, all-nine-field protected structured 
 
 After verified SAMS adoption, freeze legacy markdown as historical source evidence. Later state evolution proceeds through governed SAMS tools; do not keep two editable sources of truth.
 
-### CP-060 runtime fence
+### CP-060 historical runtime fence (retired)
 
-The sole bounded legacy-tag-only semantic preimage is `state-model:374`: both subject fields are NULL and its exact ordered tags contain one `principal-partner`; CP-060 replaces that tag in place, sets `subject_type='agent'` and `subject_id='partner-opus'`, and requires the exact governed UPDATE field order `tags, subject_type, subject_id`.
+**CP-060 Rev12 is complete and `APPLIED`. DO NOT rerun or roll back CP-060.** Rev11 and Rev12 executable authorities are consumed; retained plans, CLIs, launchers, packages, and records are evidence only. `/sams-agent-identity-migration` is an evidence/no-rerun guide. This skill's initial ingestion, session bootstrap, and fallback-reconciliation behavior remains unchanged.
 
-The sole bounded legacy stored-hash semantic preimage is `state-model:486`: CP-060 requires stored `content_hash=7d8336a19d548dec8d32ab86194dbc3a0472fe3b284628eb14cf9e7dd7a0f05d` and recomputed `normalized_content_hash=790968a6857156f85246af7cc55b5ba54cbe55b1c707629223d9e65b3d72047a` only for that exact UPDATE before/after authority, preserves raw content and both hash strings unchanged, and grants no content-hash repair or general mismatch authority.
+Rev11's unexecuted semantic design had identified `state-model:374` as a bounded legacy-tag-only preimage and `state-model:486` as a bounded unequal stored/normalized-hash preimage. It had proposed exact field guards, Principal-GPT director attribution, and a 32-disposition semantic universe. The proposed semantic digest `5b3b65a3785f9ae12d0e01b0d49473e54bff0cd17354e2475034cc2f0e64f5df` was audit-rejected, and **none of those semantic actions ran**. They confer no present authority to change tags, subjects, hashes, profiles, attribution, or state entries.
 
-This is preimage preservation, not content-hash repair. It does not change the format-2 plan, the 32-disposition universe, the two-field `state-model:486` governed footprint, or the strict equality rule for any other entry, action, or template.
+The historical Rev8 census had found twelve protected Partner-GPT structured rows, and a separate non-authoritative appendix had preserved profile evidence for review. Those artifacts remain evidence only.
 
-CP-060 format-2 authority directed by Principal-GPT requires `on_behalf_of_actor_type=principal`, `on_behalf_of_actor_id=Principal-GPT`, and `acf_role=Principal-GPT`; `principal-partner` is not valid for that director tuple.
-
-The compiler carries `on_behalf_of_actor_type` from the validated semantic plan into every governed core call; it never hard-codes `principal-partner`.
-
-Governed core storage continues to normalize the boundary role to `actor_type='agent'`; CP-060 does not rewrite historical stored actor fields.
-
-The proposed semantic-plan digest `5b3b65a3785f9ae12d0e01b0d49473e54bff0cd17354e2475034cc2f0e64f5df` was audit-rejected before approval and must not be prepared, rehearsed, executed, or reused as authority.
-
-The final Rev8 read-only census found twelve plan-bound protected Partner-GPT structured rows: nine in opencode-pr, two in state-model, one in agentic-design, and zero in context-management; future execution remains targets/snapshot-bound and stops on drift.
-
-Before requesting approval of a regenerated semantic-plan digest, freeze an immutable, hash-identified, explicitly non-authoritative appendix containing the evidence and reasoning for the opencode-pr Partner-Opus profile disposition and content; the appendix supports human review but is not semantic-plan authority.
-
-This one pre-production exception is exact-candidate authority, not a general permission to normalize missing subjects or tags. The other 21 Session Performance UPDATE preimages keep the normal format-2 contract.
-
-The exact CP-060 138-row `session_agents` rekey is performed only by `/sams-agent-identity-migration` through its private deterministic runner; never execute it inline through ordinary `sams_sql`.
-
-The `/state-migration` Agent-State annex governs interpretive legacy preservation and activation only; it does not execute the CP-060 assessment-key rekey.
+Rev12 ultimately changed only 138 plan-bound `session_agents.agent_id` cells through the structured-only route; it performed no semantic, narrative, Performance Pattern, or profile migration. Both CP-060 CLI entrypoints and all three launchers are now hard-retired before database or result access. Later cognitive evolution uses ordinary state-manager governance. An unrelated future data migration loads `/sams-calibrated-sqlite-migration` and establishes fresh authority.

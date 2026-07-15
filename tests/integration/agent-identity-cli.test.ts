@@ -104,8 +104,31 @@ import {
 import {
   canonicalAgentIdentitySourceAuthorityArgs,
   parseAgentIdentityCliArgs,
-  runAgentIdentityCli,
+  withCp060AgentIdentityInternalTestAuthority,
+  type AgentIdentityCliCommand,
+  type AgentIdentityCliInternalOptions,
+  type AgentIdentityCliResult,
 } from '../../src/cli/agent-identity-migration.js';
+
+async function runAgentIdentityCli(
+  command: AgentIdentityCliCommand,
+  internal: AgentIdentityCliInternalOptions = {},
+): Promise<AgentIdentityCliResult> {
+  return withCp060AgentIdentityInternalTestAuthority(
+    { fixtureRoot: TEST_PARENT },
+    execute => execute(command, internal),
+  );
+}
+
+type InternalTestCliModule = Omit<
+  typeof import('../../src/cli/agent-identity-migration.js'),
+  'runAgentIdentityCli'
+> & {
+  runAgentIdentityCli: (
+    command: AgentIdentityCliCommand,
+    internal?: AgentIdentityCliInternalOptions,
+  ) => Promise<AgentIdentityCliResult>;
+};
 
 const TEST_PARENT = mkdtempSync(join(tmpdir(), 'sams-cp060-suite-'));
 const GIT_EXECUTABLE = realpathSync(Bun.which('git') ?? (() => { throw new Error('Git executable not found'); })());
@@ -901,7 +924,7 @@ async function createCleanCommittedRuntime(
   transformSource?: (runtimeRoot: string) => void,
 ): Promise<{
   root: string;
-  cli: typeof import('../../src/cli/agent-identity-migration.js');
+  cli: InternalTestCliModule;
   productionConsole: typeof import('../../src/cli/internal/agent-identity-production-console.js');
   migration: typeof import('../../src/migration/agent-identity.js');
   production: typeof import('../../src/migration/agent-identity-production.js');
@@ -949,7 +972,16 @@ async function createCleanCommittedRuntime(
     throw new Error('clean-runtime fixture is dirty after its authority commit');
   }
   const nonce = crypto.randomUUID();
-  const cli = await import(`${pathToFileURL(join(runtimeRoot, 'src', 'cli', 'agent-identity-migration.ts')).href}?${nonce}`);
+  const importedCli = await import(`${pathToFileURL(join(runtimeRoot, 'src', 'cli', 'agent-identity-migration.ts')).href}?${nonce}`) as typeof import('../../src/cli/agent-identity-migration.js');
+  const cli = {
+    ...importedCli,
+    runAgentIdentityCli(command: AgentIdentityCliCommand, internal: AgentIdentityCliInternalOptions = {}) {
+      return importedCli.withCp060AgentIdentityInternalTestAuthority(
+        { fixtureRoot: fixture.root },
+        execute => execute(command, internal),
+      );
+    },
+  } as InternalTestCliModule;
   const productionConsole = await import(`${pathToFileURL(join(runtimeRoot, 'src', 'cli', 'internal', 'agent-identity-production-console.ts')).href}?${nonce}`);
   const migration = await import(`${pathToFileURL(join(runtimeRoot, 'src', 'migration', 'agent-identity.ts')).href}?${nonce}`);
   const production = await import(`${pathToFileURL(join(runtimeRoot, 'src', 'migration', 'agent-identity-production.ts')).href}?${nonce}`);
@@ -1875,7 +1907,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     ], canonical))).toThrow('exact canonical parsed CP-060');
   });
 
-  test('exact pinned Bun prepare vector passes the runtime gate to later parent authority without creating a run path or opening targets', () => {
+  test('exact pinned Bun prepare vector is stopped by the retired public CLI before run-path or target access', () => {
     const packageManifest = resolve(TEST_PREPARE_PACKAGE_ROOT, 'package-manifest.json');
     const runtimeManifest = resolve(TEST_PREPARE_PACKAGE_ROOT, 'runtime-manifest.json');
     const runDir = resolve(TEST_PARENT, 'argv-authority-prepare-run-must-remain-absent');
@@ -1917,7 +1949,8 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     });
     const stderr = new TextDecoder().decode(result.stderr);
     expect(result.exitCode).toBe(3);
-    expect(stderr).toContain('parent HEAD differs from externally approved package commit');
+    expect(stderr).toContain('CP-060 Rev12 is complete and APPLIED');
+    expect(stderr).toContain('DO NOT rerun or roll back CP-060');
     expect(stderr).not.toContain('file-mode runtime vector');
     expect(stderr).not.toContain('argv[0]');
     expect(stderr).not.toContain('argv[1]');
@@ -4957,7 +4990,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       .toEqual(originalFailureBytes);
   }, 40_000);
 
-  test('production package/prepared-review substitutions reject before marker creation or writes', async () => {
+  test('internal authority blocks non-fixture production and substitutions before marker creation or writes', async () => {
     const fixture = await createFixture();
     const runtime = await createCleanCommittedRuntime(fixture);
     const preparedResult = await runtime.cli.runAgentIdentityCli(prepareArgs(fixture), {
@@ -4980,36 +5013,40 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     await expect(runtime.cli.runAgentIdentityCli(nonFixtureOverride, {
       externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
       beforeProductionGuardForTest: () => { throw new Error('must remain unreachable'); },
-    })).rejects.toThrow('fixture-only and cannot replace source validation');
+    })).rejects.toThrow('internal test authority rejects non-fixture production apply');
     expect(existsSync(join(
       fixture.runDir,
       runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.operatorProductionInvocation,
     ))).toBe(false);
 
-    // These substitutions exercise distinct real package/runtime authority
-    // branches, so use the non-fixture production command for which a
-    // canonical source-authority argv exists.
+    // Once execution is restricted to disposable module-level tests, copied
+    // or substituted production tuples cannot reopen a non-fixture route.
     const wrongCommit = structuredClone(nonFixtureOverride);
     wrongCommit.approvedPackageCommit = 'e'.repeat(40);
-    await expect(runtime.cli.runAgentIdentityCli(wrongCommit)).rejects.toThrow(/package[- ]manifest|package authority/u);
     const wrongManifest = structuredClone(nonFixtureOverride);
     wrongManifest.approvedPackageManifestSha256 = 'f'.repeat(64);
-    await expect(runtime.cli.runAgentIdentityCli(wrongManifest)).rejects.toThrow(/package[- ]manifest|package authority/u);
     const wrongTag = structuredClone(nonFixtureOverride);
     wrongTag.approvedPackageManifestSha256 = sha256ExactFile(wrongTag.packageManifest!);
     wrongTag.packageTrustTag = 'cp060-wrong-authority-tag';
-    await expect(runtime.cli.runAgentIdentityCli(wrongTag)).rejects.toThrow(/trust tag|package[- ]manifest/u);
     const wrongRuntime = structuredClone(nonFixtureOverride);
     wrongRuntime.approvedPackageManifestSha256 = sha256ExactFile(wrongRuntime.packageManifest!);
     wrongRuntime.packageTrustTag = 'cp060-prepared-authority-485c3884-r2';
     wrongRuntime.approvedRuntimeManifestSha256 = 'f'.repeat(64);
-    await expect(runtime.cli.runAgentIdentityCli(wrongRuntime)).rejects.toThrow(/runtime-manifest|runtime authority/u);
     const wrongBun = structuredClone(nonFixtureOverride);
     wrongBun.approvedBunExecutableSha256 = 'f'.repeat(64);
-    await expect(runtime.cli.runAgentIdentityCli(wrongBun)).rejects.toThrow(/Bun digest|Bun executable/u);
     const wrongGit = structuredClone(nonFixtureOverride);
     wrongGit.approvedGitExecutableSha256 = 'f'.repeat(64);
-    await expect(runtime.cli.runAgentIdentityCli(wrongGit)).rejects.toThrow(/Git digest|Git executable/u);
+    for (const substitutedProductionCommand of [
+      wrongCommit,
+      wrongManifest,
+      wrongTag,
+      wrongRuntime,
+      wrongBun,
+      wrongGit,
+    ]) {
+      await expect(runtime.cli.runAgentIdentityCli(substitutedProductionCommand))
+        .rejects.toThrow('internal test authority rejects non-fixture production apply');
+    }
 
     const reviewPath = join(fixture.runDir, runtime.production.CP060_PRODUCTION_ARTIFACT_PATHS.preparedReview);
     const reviewBytes = readFileSync(reviewPath);

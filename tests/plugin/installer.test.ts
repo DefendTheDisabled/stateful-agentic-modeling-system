@@ -10,9 +10,9 @@ import {
 } from '../../src/plugin/installer.js';
 import { parseCp060SkillForOpenCodeDiscovery } from '../../src/migration/agent-identity.js';
 
-describe('SAMS template installer CP-060 acceptance', () => {
-  test('actual installer deploys and discovers identity skill, preserves model, and becomes idempotent', () => {
-    const root = mkdtempSync(join(tmpdir(), 'cp060-installer-'));
+describe('SAMS template installer migration-skill acceptance', () => {
+  test('installer deploys and discovers migration skills, preserves model, and becomes idempotent', () => {
+    const root = mkdtempSync(join(tmpdir(), 'sams-migration-skill-installer-'));
     const configRoot = join(root, 'opencode');
     const managerPath = join(configRoot, 'agent', 'state-manager.md');
     mkdirSync(join(configRoot, 'agent'), { recursive: true });
@@ -28,14 +28,15 @@ describe('SAMS template installer CP-060 acceptance', () => {
     ].join('\n'));
 
     try {
-      const cp060Mappings = [
+      const requiredMappings = [
         'agent/state-manager.md',
         'skills/sams-state-update/SKILL.md',
         'skills/sams-schema/SKILL.md',
         'skills/state-migration/SKILL.md',
         'skills/sams-agent-identity-migration/SKILL.md',
+        'skills/sams-calibrated-sqlite-migration/SKILL.md',
       ];
-      expect(cp060Mappings.every(source => TEMPLATE_MANIFEST.some(mapping => mapping.source === source && mapping.target === source))).toBe(true);
+      expect(requiredMappings.every(source => TEMPLATE_MANIFEST.some(mapping => mapping.source === source && mapping.target === source))).toBe(true);
       expect(TEMPLATE_MANIFEST.some(mapping => mapping.source === 'skills/fallback-state-update/SKILL.md')).toBe(true);
       expect(TEMPLATE_MANIFEST.some(mapping => mapping.source === 'plugin/acf-compaction.ts')).toBe(true);
 
@@ -52,6 +53,18 @@ describe('SAMS template installer CP-060 acceptance', () => {
       expect(typeof identity.description).toBe('string');
       expect(identity.description!.length).toBeGreaterThan(80);
       expect(identity.description).toContain('CP-060');
+      const identityContent = readFileSync(identityPath, 'utf8');
+      expect(identityContent).toContain('DO NOT rerun or roll back CP-060');
+      expect(identityContent).toContain('ordinary state-manager governance');
+      expect(identityContent).toContain('OpenCode restart and fresh session are mandatory');
+
+      const calibratedPath = join(configRoot, 'skills', 'sams-calibrated-sqlite-migration', 'SKILL.md');
+      const calibrated = parseCp060SkillForOpenCodeDiscovery(readFileSync(calibratedPath, 'utf8'), calibratedPath);
+      expect(calibrated.name).toBe('sams-calibrated-sqlite-migration');
+      expect(typeof calibrated.description).toBe('string');
+      expect(calibrated.description!.length).toBeGreaterThan(160);
+      expect(calibrated.description).toContain('MUST load BEFORE');
+      expect(calibrated.description).toContain('SQLite data migration');
       expect(extractFrontmatterField(readFileSync(managerPath, 'utf8'), 'model')).toBe('user/custom-state-manager');
 
       const second = installTemplates(configRoot, getTemplatesDir());

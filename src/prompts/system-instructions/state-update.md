@@ -1,4 +1,5 @@
 <!-- Edited by: Partner-GPT 2026-07-12T19:05-06:00 — CP-060 Rev5 authority boundary -->
+<!-- Edited by: Partner-GPT 2026-07-14T22:21:36-06:00 — CP-060 completed/no-rerun executable retirement -->
 # SAMS State-Update Layer
 
 ## Your Role in State Management
@@ -75,12 +76,8 @@ Async tasking is ideal when you don't need updated state before your next step. 
 
 When the user approves a TODO, IDEA, OBSERVATION, or PLAN during conversation, include it in the same state-manager task alongside your state entries. State-manager writes registry entries to federation.db via `sams_sql` with `target: 'federation'`. Do not create registry entries without user approval — the conversational gate (§8.6.3) requires user buy-in before entry.
 
-## CP-060 Identity-Migration Boundary
+## CP-060 Completed/No-Rerun Boundary
 
-The user/director determines the persistence objective.
+CP-060 Rev12 is complete and `APPLIED`. Rev11 and Rev12 execution authorities are consumed and **MUST NOT be rerun or rolled back**. Retained plans, CLIs, launchers, packages, and operator records are evidence only.
 
-State-manager ordinarily performs interpretive state application through governed SAMS tools.
-
-The CP-060 private deterministic executor applies only the exact approved migration packet.
-
-This narrow exception does not grant general direct-write authority.
+No semantic, narrative, Performance Pattern, or profile migration occurred. Any later cognitive evolution is ordinary state-manager work under governed SAMS tools and `/sams-state-update`, using current evidence and lineage. A new, unrelated SAMS/SQLite migration must load `/sams-calibrated-sqlite-migration` and establish fresh authority.

@@ -1,7 +1,10 @@
 /**
- * CP-060 one-time agent identity migration CLI.
+ * CP-060 legacy agent identity migration implementation.
  *
- * This module is deliberately import-safe and is never registered with SAMS startup.
+ * Production completed under Rev12. Every executable CLI route is permanently
+ * retired before argument parsing, database access, or artifact creation. The
+ * retained implementation is reachable only through the explicit module-level
+ * internal-test callback used by disposable regression fixtures.
  */
 
 import {
@@ -67,6 +70,7 @@ import {
 } from '../migration/agent-identity.js';
 import {
   CP060_PRODUCTION_ARTIFACT_PATHS,
+  CP060_PRODUCTION_PROJECT_ROOTS,
   CP060_PRODUCTION_CONTRACT_FORMAT_VERSION,
   CP060_PRODUCTION_RESPONSE_PREFIX,
   CP060_EXPECTED_BUN_EXECUTABLE_PATH,
@@ -191,6 +195,10 @@ export interface AgentIdentityCliInternalOptions {
   /** Test-only immutable substitute; rejected by approved-root production. */
   externalAuthorityForTest?: Cp060ValidatedExternalAuthority;
 }
+
+export const CP060_CLI_RETIRED_MESSAGE =
+  'CP-060 Rev12 is complete and APPLIED; Rev11/Rev12 execution authority is consumed. ' +
+  'DO NOT rerun or roll back CP-060. Retained CLI code and artifacts are evidence and disposable-test support only.';
 
 const HASH_RE = /^[a-f0-9]{64}$/u;
 const ZERO_HASH = '0'.repeat(64);
@@ -2268,20 +2276,135 @@ async function verify(command: VerifyCommand): Promise<AgentIdentityCliResult> {
   return { command: 'verify', status: 'PASS', details: verification };
 }
 
-export async function runAgentIdentityCli(
+export interface Cp060AgentIdentityInternalTestAuthority {
+  /** Existing exact-realpath root containing every disposable target/run artifact. */
+  fixtureRoot: string;
+}
+
+function pathIsWithinInternalFixtureRoot(fixtureRoot: string, candidatePath: string): boolean {
+  const relativePath = relative(comparablePath(fixtureRoot), comparablePath(candidatePath));
+  return relativePath === '' || (!relativePath.startsWith('..') && !isAbsolute(relativePath));
+}
+
+function assertInternalFixturePath(fixtureRoot: string, candidatePath: string, label: string): void {
+  if (!pathIsWithinInternalFixtureRoot(fixtureRoot, candidatePath)) {
+    throw new AgentIdentityValidationError(`${label} must remain inside the authorized disposable fixture root`);
+  }
+}
+
+function resolveInternalFixtureRoot(input: Cp060AgentIdentityInternalTestAuthority): string {
+  if (!isAbsolute(input.fixtureRoot)) {
+    throw new AgentIdentityValidationError('internal test fixture root must be absolute');
+  }
+  const supplied = comparablePath(input.fixtureRoot);
+  const actual = comparablePath(realpathSync.native(input.fixtureRoot));
+  if (supplied !== actual || !lstatSync(actual).isDirectory()) {
+    throw new AgentIdentityValidationError('internal test fixture root must be an existing exact-realpath directory');
+  }
+  for (const productionRoot of Object.values(CP060_PRODUCTION_PROJECT_ROOTS)) {
+    if (
+      pathIsWithinInternalFixtureRoot(actual, productionRoot) ||
+      pathIsWithinInternalFixtureRoot(comparablePath(productionRoot), actual)
+    ) {
+      throw new AgentIdentityValidationError('internal test fixture root overlaps an approved production root');
+    }
+  }
+  return actual;
+}
+
+function assertAgentIdentityInternalTestCommand(
+  fixtureRoot: string,
+  command: AgentIdentityCliCommand,
+  internal: AgentIdentityCliInternalOptions,
+): void {
+  if (command.command === 'prepare') {
+    assertInternalFixturePath(fixtureRoot, command.targets, 'internal prepare targets');
+    assertInternalFixturePath(fixtureRoot, command.semanticPlan, 'internal prepare semantic plan');
+    assertInternalFixturePath(fixtureRoot, command.runDir, 'internal prepare run directory');
+    if (internal.documentaryDeployedConfigRootForPrepare) {
+      assertInternalFixturePath(
+        fixtureRoot,
+        internal.documentaryDeployedConfigRootForPrepare,
+        'internal prepare deployed-config root',
+      );
+    }
+    if (existsSync(command.targets)) {
+      const targets = parseTargetsManifest(readBytes(command.targets, 'internal test targets')).value;
+      for (const project of targets.projects) {
+        assertInternalFixturePath(fixtureRoot, project.project_root, `${project.project_name} fixture project root`);
+        assertInternalFixturePath(fixtureRoot, project.db_path, `${project.project_name} fixture database`);
+      }
+      assertInternalFixturePath(fixtureRoot, targets.federation_db_path, 'fixture federation database');
+    }
+    return;
+  }
+
+  assertInternalFixturePath(fixtureRoot, command.plan, 'internal test plan');
+  if (command.command === 'apply' && command.stage === 'production' && !command.fixtureTestOnly) {
+    throw new AgentIdentityValidationError('internal test authority rejects non-fixture production apply');
+  }
+  if ('semanticPlan' in command && command.semanticPlan) {
+    assertInternalFixturePath(fixtureRoot, command.semanticPlan, 'internal test semantic plan');
+  }
+  if (command.command === 'apply' && command.preparedReview) {
+    assertInternalFixturePath(fixtureRoot, command.preparedReview, 'internal test prepared review');
+  }
+  if (!existsSync(command.plan)) return;
+
+  const authority = loadRunAuthority(command.plan, command.approvedPlanSha256, {
+    validateLiveFileIdentities: false,
+  });
+  assertInternalFixturePath(fixtureRoot, authority.runDir, 'internal test run directory');
+  assertCp060FixtureOnlyAuthority({
+    plan: authority.plan.value,
+    targets: authority.targets.value,
+    runDir: authority.runDir,
+  });
+}
+
+async function executeAgentIdentityCliForInternalTest(
+  fixtureRoot: string,
   command: AgentIdentityCliCommand,
   internal: AgentIdentityCliInternalOptions = {},
 ): Promise<AgentIdentityCliResult> {
+  assertAgentIdentityInternalTestCommand(fixtureRoot, command, internal);
   if (command.command === 'prepare') return prepare(command, internal);
   if (command.command === 'apply') return apply(command, internal);
   if (command.command === 'rollback') return rollback(command);
   return verify(command);
 }
 
-export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<AgentIdentityCliResult> {
-  const result = await runAgentIdentityCli(parseAgentIdentityCliArgs(argv));
-  process.stdout.write(`${JSON.stringify(result)}\n`);
-  return result;
+type AgentIdentityInternalTestExecutor = (
+  command: AgentIdentityCliCommand,
+  internal?: AgentIdentityCliInternalOptions,
+) => Promise<AgentIdentityCliResult>;
+
+/**
+ * Explicit module-only authority for disposable regression fixtures.
+ *
+ * This callback is intentionally not exposed through argv, environment, or a
+ * user-selectable mode. Production/live CLI entrypoints never call it.
+ */
+export async function withCp060AgentIdentityInternalTestAuthority<T>(
+  authority: Cp060AgentIdentityInternalTestAuthority,
+  operation: (execute: AgentIdentityInternalTestExecutor) => Promise<T>,
+): Promise<T> {
+  const fixtureRoot = resolveInternalFixtureRoot(authority);
+  return operation((command, internal = {}) =>
+    executeAgentIdentityCliForInternalTest(fixtureRoot, command, internal));
+}
+
+/** Permanently retired public execution surface. */
+export async function runAgentIdentityCli(
+  _command?: AgentIdentityCliCommand,
+  _internal: AgentIdentityCliInternalOptions = {},
+): Promise<never> {
+  throw new AgentIdentityValidationError(CP060_CLI_RETIRED_MESSAGE);
+}
+
+export async function main(_argv: readonly string[] = process.argv.slice(2)): Promise<never> {
+  // This guard intentionally precedes parsing, reads, DB opens, and writes.
+  return runAgentIdentityCli();
 }
 
 if (import.meta.main) {

@@ -47,6 +47,7 @@ import {
 import {
   STRUCTURED_ONLY_CLI_HELP,
   runStructuredOnlyCli,
+  withCp060StructuredOnlyInternalTestAuthority,
 } from '../../src/cli/agent-identity-structured-only.js';
 
 const PROTECTED_COUNTS: Record<
@@ -1058,43 +1059,21 @@ describe('transaction failure, result immutability, and handle release', () => {
   });
 });
 
-describe('private CLI boundary', () => {
-  test('documents state-model-last, targeted pause, retry, and retired semantic authority', () => {
-    expect(STRUCTURED_ONLY_CLI_HELP).toContain(
-      'opencode-pr -> agentic-design -> context-management -> state-model',
-    );
-    expect(STRUCTURED_ONLY_CLI_HELP).toContain('state-model is deliberately last');
-    expect(STRUCTURED_ONLY_CLI_HELP).toContain('Pause only writers');
-    expect(STRUCTURED_ONLY_CLI_HELP).toContain('there is no one-shot prohibition');
-    expect(STRUCTURED_ONLY_CLI_HELP).toContain('No semantic digest');
+describe('retired CLI boundary', () => {
+  test('publishes completed/no-rerun status without operational commands', () => {
+    expect(STRUCTURED_ONLY_CLI_HELP).toContain('COMPLETED AND RETIRED');
+    expect(STRUCTURED_ONLY_CLI_HELP).toContain('Production is APPLIED');
+    expect(STRUCTURED_ONLY_CLI_HELP).toContain('DO NOT rerun or roll back CP-060');
+    expect(STRUCTURED_ONLY_CLI_HELP).not.toContain('no one-shot prohibition');
+    expect(STRUCTURED_ONLY_CLI_HELP).not.toContain('Commands:');
   });
 
-  test('rejects production apply/rollback without exact live and writer-pause gates before plan read', () => {
-    const nonexistentPlan = join(tmpdir(), 'must-not-be-read-structured-only-plan.json');
-    expect(() => runStructuredOnlyCli([
-      'apply',
-      '--writers-paused',
-      '--plan', nonexistentPlan,
-      '--approved-plan-sha256', '0'.repeat(64),
-      '--result', join(tmpdir(), 'never.json'),
-    ], { write: () => {} })).toThrow(/--live/i);
-    expect(() => runStructuredOnlyCli([
-      'rollback',
-      '--live',
-      '--plan', nonexistentPlan,
-      '--approved-plan-sha256', '0'.repeat(64),
-      '--result', join(tmpdir(), 'never.json'),
-    ], { write: () => {} })).toThrow(/--writers-paused/i);
-    expect(() => runStructuredOnlyCli([
-      'verify',
-      '--live',
-      '--plan', nonexistentPlan,
-      '--approved-plan-sha256', '0'.repeat(64),
-      '--expected', 'APPLIED',
-      '--result', join(tmpdir(), 'never.json'),
-    ], { write: () => {} })).toThrow(/--writers-paused/i);
-    expect(() => runStructuredOnlyCli(['semantic', '--live'], { write: () => {} }))
-      .toThrow(/Expected one structured-only command/i);
+  test('public execution rejects every former route before argv or output use', () => {
+    for (const command of ['inspect', 'plan', 'rehearse', 'apply', 'verify', 'rollback']) {
+      expect(() => runStructuredOnlyCli([command, '--sentinel'], {
+        write: () => { throw new Error('output callback must not run'); },
+      })).toThrow(/complete and APPLIED.*DO NOT rerun or roll back/iu);
+    }
   });
 
   test('runs the rehearsal command only against disposable project-name fixtures', () => {
@@ -1107,13 +1086,13 @@ describe('private CLI boundary', () => {
       copyFileSync(fixture.paths[name], join(fixtureDir, `${name}.db`));
     }
     const output: string[] = [];
-    const result = runStructuredOnlyCli([
-      'rehearse',
-      '--plan', planPath,
-      '--approved-plan-sha256', fixture.plan.sha256,
-      '--fixture-dir', fixtureDir,
-      '--result', resultPath(fixture, 'cli-rehearsal.json'),
-    ], { write: line => output.push(line) }) as { sha256: string };
+    const result = withCp060StructuredOnlyInternalTestAuthority(execute => execute([
+        'rehearse',
+        '--plan', planPath,
+        '--approved-plan-sha256', fixture.plan.sha256,
+        '--fixture-dir', fixtureDir,
+        '--result', resultPath(fixture, 'cli-rehearsal.json'),
+      ], { write: line => output.push(line) })) as { sha256: string };
     expect(result.sha256).toMatch(/^[0-9a-f]{64}$/);
     expect(output.join('\n')).toContain('rehearse');
   });

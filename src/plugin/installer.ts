@@ -69,6 +69,10 @@ export const TEMPLATE_MANIFEST: TemplateMapping[] = [
     target: 'skills/sams-agent-identity-migration/SKILL.md',
   },
   {
+    source: 'skills/sams-calibrated-sqlite-migration/SKILL.md',
+    target: 'skills/sams-calibrated-sqlite-migration/SKILL.md',
+  },
+  {
     source: 'plugin/acf-compaction.ts',
     target: 'plugin/acf-compaction.ts',
   },

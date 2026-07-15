@@ -5,6 +5,7 @@ description: "DDL reference and sams_sql query patterns for the SAMS database. S
 
 # SAMS Schema Reference
 Edited by: Partner-GPT 2026-07-12T19:05-06:00 — CP-060 Rev5 narrow deterministic-executor boundary
+Edited by: Partner-GPT 2026-07-14T22:21:36-06:00 — CP-060 completed/no-rerun executable retirement
 
 ## Purpose
 
@@ -531,12 +532,8 @@ UPDATE session_agents SET quality_rating = ?1, notes = ?2 WHERE id = ?3;
 
 ---
 
-## CP-060 Identity-Migration Boundary
+## CP-060 Completed/No-Rerun Boundary
 
-State-manager ordinarily performs interpretive state application through governed SAMS tools.
+CP-060 Rev12 is complete and `APPLIED`. Rev11 and Rev12 execution authorities are consumed and **MUST NOT be rerun or rolled back**. Retained migration artifacts are evidence only and provide no `sams_sql`, direct-write, maintenance, schema, or recovery exception.
 
-The CP-060 private deterministic executor applies only the exact approved migration packet.
-
-This narrow exception does not grant general direct-write authority.
-
-These clauses describe one approved, closed-world migration. They do not change ordinary `sams_sql` governance, maintenance restrictions, schema ownership, or tool access.
+Later cognitive evolution uses ordinary governed state-manager tools. A new SAMS/SQLite data migration must load `/sams-calibrated-sqlite-migration`, define a fresh objective, and obtain fresh authority.

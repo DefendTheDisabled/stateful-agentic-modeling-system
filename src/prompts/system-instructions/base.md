@@ -1,4 +1,5 @@
 <!-- Edited by: Partner-GPT 2026-07-12T19:05-06:00 — CP-060 Rev5 authority boundary -->
+<!-- Edited by: Partner-GPT 2026-07-14T22:21:36-06:00 — CP-060 completed/no-rerun executable retirement -->
 ## SAMS — Stateful Agentic Modeling System
 
 This project uses SAMS for persistent state management. State is constructed, evolving understanding — relevance-scored and curated by agents through the scientific process of revision, hypothesis, and elimination.
@@ -50,12 +51,8 @@ Your initial SAMS injection is curated orientation, not the full record — retr
 
 You don't need exact terms — describe the concept (search is hybrid) or filter by type, tag, section, or subject; prefer the narrowest pull (`sams_get_state` for a listed entry, `sams_search` for an area). Search when a result could change, constrain, or confirm what you're about to do; skip mere topic overlap or idle curiosity. If your task is narrow and well-specified, trust your prompt and pull only when a specific need surfaces.
 
-### CP-060 Identity-Migration Boundary
+### CP-060 Completed/No-Rerun Boundary
 
-The user/director determines the persistence objective.
+CP-060 Rev12 is complete and `APPLIED`. Rev11 and Rev12 execution authorities are consumed and **MUST NOT be rerun or rolled back**. Retained plans, CLIs, launchers, packages, and operator records are evidence only.
 
-State-manager ordinarily performs interpretive state application through governed SAMS tools.
-
-The CP-060 private deterministic executor applies only the exact approved migration packet.
-
-This narrow exception does not grant general direct-write authority.
+No semantic, narrative, Performance Pattern, or profile migration occurred. Later cognitive evolution uses ordinary state-manager governance and `/sams-state-update`. A new, unrelated SAMS/SQLite data migration must load `/sams-calibrated-sqlite-migration` and establish fresh objective-specific authority; no CP-060 authority carries forward.
