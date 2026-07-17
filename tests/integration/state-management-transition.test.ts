@@ -10,15 +10,172 @@ import {
 } from '../isolation/harness.js';
 
 const ROOT = resolve(import.meta.dir, '../..');
-const EXTERNAL_LIVE_GATE = {
-  repository: 'testing',
-  commit: '49e84df',
-  path: 'sams-test-env/v2',
+const TRACEABILITY = JSON.parse(
+  readFileSync(join(ROOT, 'tests/fixtures/cp061-traceability.json'), 'utf8'),
+) as {
+  authoritative: { partition1StartHeads: { testing: string } };
+  immutableStage2B: {
+    owner: string;
+    head: string;
+    root: string;
+    compositeSha256: string;
+  };
+};
+const ACCEPTED_STAGE2B = {
+  repository: TRACEABILITY.immutableStage2B.owner,
+  commit: TRACEABILITY.immutableStage2B.head,
+  path: TRACEABILITY.immutableStage2B.root.split(':', 2)[1]!.split('/artifacts/', 1)[0]!,
+  artifact: TRACEABILITY.immutableStage2B.root.split(':', 2)[1]!,
+  compositeSha256: TRACEABILITY.immutableStage2B.compositeSha256,
 } as const;
 
 function isWithin(root: string, candidate: string): boolean {
   const rel = relative(root, candidate);
   return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
+}
+
+function environmentGuardViolations(file: string, sourceText: string): number[] {
+  const source = ts.createSourceFile(file, sourceText, ts.ScriptTarget.Latest, true);
+  const violations: number[] = [];
+  const envAliases = new Set<string>();
+  const indirectEnvObjects = new Set<string>();
+  const childProcessNamespaces = new Set<string>();
+  const childProcessCalls = new Set<string>();
+  const spawnNames = new Set(['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']);
+
+  const isProcessEnv = (node: ts.Expression): boolean => ts.isPropertyAccessExpression(node)
+    && ts.isIdentifier(node.expression)
+    && node.expression.text === 'process'
+    && node.name.text === 'env';
+
+  const referencesEnv = (node: ts.Node): boolean => {
+    if (ts.isExpression(node)
+      && (isProcessEnv(node) || (ts.isIdentifier(node) && envAliases.has(node.text)))) return true;
+    let found = false;
+    ts.forEachChild(node, (child) => { if (!found && referencesEnv(child)) found = true; });
+    return found;
+  };
+
+  const containsProductionConfigLiteral = (node: ts.Node): boolean => {
+    if ((ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node))
+      && /[cC]:[\\/]ai-work[\\/]DTD[\\/]test-home[\\/]config/i.test(node.text)) return true;
+    let found = false;
+    ts.forEachChild(node, (child) => { if (!found && containsProductionConfigLiteral(child)) found = true; });
+    return found;
+  };
+
+  const collect = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node)
+      && ts.isStringLiteral(node.moduleSpecifier)
+      && /^(?:node:)?child_process$/u.test(node.moduleSpecifier.text)
+      && node.importClause) {
+      const bindings = node.importClause.namedBindings;
+      if (bindings && ts.isNamespaceImport(bindings)) childProcessNamespaces.add(bindings.name.text);
+      if (bindings && ts.isNamedImports(bindings)) {
+        for (const element of bindings.elements) {
+          const imported = element.propertyName?.text ?? element.name.text;
+          if (spawnNames.has(imported)) childProcessCalls.add(element.name.text);
+        }
+      }
+    }
+    if (ts.isVariableDeclaration(node) && node.initializer) {
+      if (ts.isIdentifier(node.name)) {
+        if (isProcessEnv(node.initializer)
+          || (ts.isIdentifier(node.initializer) && envAliases.has(node.initializer.text))) {
+          envAliases.add(node.name.text);
+        }
+        if (referencesEnv(node.initializer) || containsProductionConfigLiteral(node.initializer)) {
+          indirectEnvObjects.add(node.name.text);
+        }
+      } else if (ts.isObjectBindingPattern(node.name)
+        && ts.isIdentifier(node.initializer)
+        && node.initializer.text === 'process') {
+        for (const element of node.name.elements) {
+          const sourceName = element.propertyName && ts.isIdentifier(element.propertyName)
+            ? element.propertyName.text
+            : ts.isIdentifier(element.name) ? element.name.text : '';
+          if (sourceName === 'env' && ts.isIdentifier(element.name)) envAliases.add(element.name.text);
+        }
+      }
+    }
+    ts.forEachChild(node, collect);
+  };
+  collect(source);
+
+  const protectedNames = new Set<string>(PROTECTED_ENV_KEYS);
+  const protectedEnvTarget = (node: ts.Expression): string | null => {
+    if (ts.isPropertyAccessExpression(node)
+      && (isProcessEnv(node.expression)
+        || (ts.isIdentifier(node.expression) && envAliases.has(node.expression.text)))) return node.name.text;
+    if (ts.isElementAccessExpression(node)) {
+      const owner = node.expression;
+      const argument = node.argumentExpression;
+      if ((isProcessEnv(owner) || (ts.isIdentifier(owner) && envAliases.has(owner.text)))
+        && argument && (ts.isStringLiteral(argument) || ts.isNoSubstitutionTemplateLiteral(argument))) {
+        return argument.text;
+      }
+    }
+    return null;
+  };
+
+  const envPropertyRisk = (node: ts.Expression): boolean => containsProductionConfigLiteral(node)
+    || isProcessEnv(node)
+    || (ts.isIdentifier(node) && (envAliases.has(node.text) || indirectEnvObjects.has(node.text)));
+
+  const isChildProcessCall = (node: ts.LeftHandSideExpression): boolean => {
+    if (ts.isIdentifier(node)) return childProcessCalls.has(node.text);
+    return ts.isPropertyAccessExpression(node)
+      && ts.isIdentifier(node.expression)
+      && childProcessNamespaces.has(node.expression.text)
+      && spawnNames.has(node.name.text);
+  };
+
+  const inspectSpawnOptions = (call: ts.CallExpression): void => {
+    for (const argument of call.arguments) {
+      if (!ts.isObjectLiteralExpression(argument)) continue;
+      const envProperty = argument.properties.find(property => ts.isPropertyAssignment(property)
+        && ((ts.isIdentifier(property.name) && property.name.text === 'env')
+          || (ts.isStringLiteral(property.name) && property.name.text === 'env')));
+      if (envProperty && ts.isPropertyAssignment(envProperty)
+        && envPropertyRisk(envProperty.initializer)) violations.push(call.getStart(source));
+    }
+  };
+
+  const visit = (node: ts.Node): void => {
+    if (ts.isBinaryExpression(node)
+      && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
+      && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+      if (isProcessEnv(node.left)) violations.push(node.getStart(source));
+      const property = protectedEnvTarget(node.left);
+      if (property && protectedNames.has(property)) violations.push(node.getStart(source));
+    }
+    if (ts.isDeleteExpression(node) || ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) {
+      const operand = ts.isDeleteExpression(node) ? node.expression : node.operand;
+      const property = protectedEnvTarget(operand);
+      if (property && protectedNames.has(property)) violations.push(node.getStart(source));
+    }
+    if (ts.isCallExpression(node)) {
+      if (ts.isPropertyAccessExpression(node.expression)) {
+        const owner = node.expression.expression;
+        const method = node.expression.name.text;
+        const directEnv = node.arguments[0]
+          && (isProcessEnv(node.arguments[0] as ts.Expression)
+            || (ts.isIdentifier(node.arguments[0]) && envAliases.has(node.arguments[0].text)));
+        if (directEnv && ((ts.isIdentifier(owner) && owner.text === 'Object'
+          && (method === 'assign' || method === 'defineProperty'))
+          || (ts.isIdentifier(owner) && owner.text === 'Reflect' && method === 'set'))) {
+          violations.push(node.getStart(source));
+        }
+        if (ts.isIdentifier(owner) && owner.text === 'Bun' && (method === 'spawn' || method === 'spawnSync')) {
+          inspectSpawnOptions(node);
+        }
+      }
+      if (isChildProcessCall(node.expression)) inspectSpawnOptions(node);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return [...new Set(violations)];
 }
 
 describe('CP-061 T-30 nested test-environment boundary', () => {
@@ -46,7 +203,7 @@ describe('CP-061 T-30 nested test-environment boundary', () => {
     })).toThrow(/Protected test environment override/);
   });
 
-  test('supported command disables env files and external live gate is v2-owned', () => {
+  test('supported command disables env files and Stage 2B fixture anchors are schema-consistent', () => {
     const packageJson = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as {
       scripts?: Record<string, string>;
     };
@@ -54,14 +211,33 @@ describe('CP-061 T-30 nested test-environment boundary', () => {
     expect(packageJson.scripts?.test).toBe('bun --no-env-file test');
     expect(bunfig).toContain('env = false');
     expect(bunfig).toContain('tests/test-isolation-preload.ts');
-    expect(EXTERNAL_LIVE_GATE).toEqual({
-      repository: 'testing',
-      commit: '49e84df',
-      path: 'sams-test-env/v2',
-    });
+    expect(ACCEPTED_STAGE2B.repository).toBe('testing');
+    expect(ACCEPTED_STAGE2B.commit).toMatch(/^[0-9a-f]{40}$/u);
+    expect(ACCEPTED_STAGE2B.commit).toBe(TRACEABILITY.authoritative.partition1StartHeads.testing);
+    expect(ACCEPTED_STAGE2B.path).toBe('sams-test-env/v2');
+    expect(ACCEPTED_STAGE2B.artifact).toMatch(/^sams-test-env\/v2\/artifacts\/[a-z0-9-]+$/iu);
+    expect(ACCEPTED_STAGE2B.compositeSha256).toMatch(/^[0-9a-f]{64}$/u);
   });
 
-  test('tests use DI rather than mutating protected process.env values', () => {
+  test('environment guard detects wholesale, destructured, child-process, and indirect mutations', () => {
+    const fixtures = [
+      'process.env = {};',
+      'const { env } = process; env.XDG_CONFIG_HOME = "C:/forbidden";',
+      'import { spawn } from "node:child_process"; spawn("bun", [], { env: process.env });',
+      'import * as cp from "child_process"; const childEnv = { ...process.env, XDG_CONFIG_HOME: "C:/ai-work/DTD/test-home/config" }; cp.spawn("bun", [], { env: childEnv });',
+      'const childEnv = { ...process.env, OPENCODE_CONFIG_DIR: "C:/ai-work/DTD/test-home/config/opencode" }; Bun.spawn({ cmd: ["bun"], env: childEnv });',
+    ];
+    for (const [index, source] of fixtures.entries()) {
+      expect(environmentGuardViolations(`guard-fixture-${index}.ts`, source).length).toBeGreaterThan(0);
+    }
+    expect(environmentGuardViolations('safe-fixture.ts', [
+      'import { spawn } from "node:child_process";',
+      'const isolated = { XDG_CONFIG_HOME: "C:/tmp/isolated-config" };',
+      'spawn("bun", [], { env: isolated });',
+    ].join('\n'))).toEqual([]);
+  });
+
+  test('tests use DI rather than mutating protected process.env values or leaking production config to children', () => {
     const files: string[] = [];
     const walk = (directory: string) => {
       for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -71,96 +247,10 @@ describe('CP-061 T-30 nested test-environment boundary', () => {
       }
     };
     walk(resolve(ROOT, 'tests'));
-    const protectedNames = new Set<string>(PROTECTED_ENV_KEYS);
     for (const file of files) {
       if (file === resolve(ROOT, 'tests/test-isolation-preload.ts')) continue;
       const sourceText = readFileSync(file, 'utf8');
-      const source = ts.createSourceFile(file, sourceText, ts.ScriptTarget.Latest, true);
-      const violations: number[] = [];
-      const envAliases = new Set<string>();
-
-      const isProcessEnv = (node: ts.Expression): boolean => ts.isPropertyAccessExpression(node)
-        && ts.isIdentifier(node.expression)
-        && node.expression.text === 'process'
-        && node.name.text === 'env';
-
-      const protectedEnvTarget = (node: ts.Expression): string | null => {
-        if (ts.isPropertyAccessExpression(node)) {
-          if (isProcessEnv(node.expression) || (ts.isIdentifier(node.expression) && envAliases.has(node.expression.text))) {
-            return node.name.text;
-          }
-        }
-        if (ts.isElementAccessExpression(node)) {
-          const owner = node.expression;
-          const argument = node.argumentExpression;
-          if ((isProcessEnv(owner) || (ts.isIdentifier(owner) && envAliases.has(owner.text)))
-            && argument && (ts.isStringLiteral(argument) || ts.isNoSubstitutionTemplateLiteral(argument))) {
-            return argument.text;
-          }
-        }
-        return null;
-      };
-
-      const collectAliases = (node: ts.Node): void => {
-        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
-          if (isProcessEnv(node.initializer)
-            || (ts.isIdentifier(node.initializer) && envAliases.has(node.initializer.text))) {
-            envAliases.add(node.name.text);
-          }
-        }
-        ts.forEachChild(node, collectAliases);
-      };
-      collectAliases(source);
-
-      const containsProductionConfigLiteral = (node: ts.Node): boolean => {
-        if ((ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node))
-          && /[cC]:[\\/]ai-work[\\/]DTD[\\/]test-home[\\/]config/i.test(node.text)) return true;
-        let found = false;
-        ts.forEachChild(node, (child) => { if (!found && containsProductionConfigLiteral(child)) found = true; });
-        return found;
-      };
-
-      const visit = (node: ts.Node): void => {
-        if (ts.isBinaryExpression(node)
-          && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
-          && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
-          const property = protectedEnvTarget(node.left);
-          if (property && protectedNames.has(property)) violations.push(node.getStart(source));
-        }
-        if ((ts.isDeleteExpression(node) || ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))) {
-          const operand = ts.isDeleteExpression(node) ? node.expression : node.operand;
-          const property = protectedEnvTarget(operand);
-          if (property && protectedNames.has(property)) violations.push(node.getStart(source));
-        }
-        if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
-          const owner = node.expression.expression;
-          const method = node.expression.name.text;
-          const directEnv = node.arguments[0]
-            && (isProcessEnv(node.arguments[0] as ts.Expression)
-              || (ts.isIdentifier(node.arguments[0]) && envAliases.has(node.arguments[0].text)));
-          if (directEnv && ((ts.isIdentifier(owner) && owner.text === 'Object'
-            && (method === 'assign' || method === 'defineProperty'))
-            || (ts.isIdentifier(owner) && owner.text === 'Reflect' && method === 'set'))) {
-            violations.push(node.getStart(source));
-          }
-
-          if (ts.isIdentifier(owner) && owner.text === 'Bun' && (method === 'spawn' || method === 'spawnSync')) {
-            const options = node.arguments.length > 1 ? node.arguments[1] : node.arguments[0];
-            if (options && ts.isObjectLiteralExpression(options)) {
-              const envProperty = options.properties.find((property) => ts.isPropertyAssignment(property)
-                && ((ts.isIdentifier(property.name) && property.name.text === 'env')
-                  || (ts.isStringLiteral(property.name) && property.name.text === 'env')));
-              if (envProperty && ts.isPropertyAssignment(envProperty)
-                && containsProductionConfigLiteral(envProperty.initializer)) {
-                violations.push(node.getStart(source));
-              }
-            }
-          }
-        }
-        ts.forEachChild(node, visit);
-      };
-      visit(source);
-      expect(violations).toEqual([]);
+      expect(environmentGuardViolations(file, sourceText)).toEqual([]);
     }
   });
 });

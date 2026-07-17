@@ -1,213 +1,1505 @@
-import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 
 const ROOT = resolve(import.meta.dir, '../..');
+const FIXTURE_PATH = resolve(ROOT, 'tests/fixtures/cp061-traceability.json');
 
-const changedArtifacts = [
-  'src/plugin/installer.ts',
-  'src/prompts/system-instructions/base.md',
-  'src/prompts/system-instructions/onboarding.md',
-  'src/prompts/system-instructions/setup.md',
-  'src/prompts/system-instructions/state-update.md',
-  'src/templates/agent/state-manager.md',
-  'src/templates/skills/fallback-state-update/SKILL.md',
-  'src/templates/skills/sams-backup-restore/SKILL.md',
-  'src/templates/skills/sams-calibrated-sqlite-migration/SKILL.md',
-  'src/templates/skills/sams-schema/SKILL.md',
-  'src/templates/skills/sams-state-update/SKILL.md',
-  'src/templates/skills/state-migration/SKILL.md',
-  'tests/plugin/installer.test.ts',
-  'tests/static/agent-identity-instructions.test.ts',
-  'tests/static/calibrated-sqlite-migration-skill.test.ts',
-  'tests/static/cp060-retirement-surfaces.test.ts',
-  'tests/static/sams-backup-restore-skill.test.ts',
-  'tests/static/sams-state-update-project-status.test.ts',
-  'tests/static/state-management-traceability.test.ts',
-  'tests/static/state-management-transition.test.ts',
-] as const;
+type Status = 'implemented' | 'inherited-reverified' | 'split-live-gate' | 'deferred-pre-sync';
+type OwnerLane = 'N' | 'V' | 'AUD' | 'closeout';
+type RowKind = 'change' | 'test' | 'audit' | 'invariant';
 
-// CP-061 T-30 is split deliberately: nested SAMS retains dependency injection,
-// disposable preload/fixture hygiene, and structural tests; the live A/B server,
-// process ownership, and production-protection gate is owned by testing commit
-// 49e84df under sams-test-env/v2.
-const t30RetainedArtifacts = [
-  { path: 'bunfig.toml', state: 'present' },
-  { path: 'package.json', state: 'present' },
-  { path: 'src/migration/bootstrap.ts', state: 'present' },
-  { path: 'src/plugin/config.ts', state: 'present' },
-  { path: 'src/plugin/index.ts', state: 'present' },
-  { path: 'src/plugin/installer.ts', state: 'present' },
-  { path: 'src/session/session-access.ts', state: 'present' },
-  { path: 'tests/cleanup-temp.ts', state: 'deleted' },
-  { path: 'tests/files/indexer.test.ts', state: 'present' },
-  { path: 'tests/files/manifest.test.ts', state: 'present' },
-  { path: 'tests/files/search.test.ts', state: 'present' },
-  { path: 'tests/files/watcher.test.ts', state: 'present' },
-  { path: 'tests/fixtures/isolation-paths.ts', state: 'present' },
-  { path: 'tests/fixtures/plugin-test-helpers.ts', state: 'present' },
-  { path: 'tests/integration/agent-identity-cli.test.ts', state: 'present' },
-  { path: 'tests/integration/state-management-transition.test.ts', state: 'present' },
-  { path: 'tests/isolation/harness.ts', state: 'present' },
-  { path: 'tests/migration/agent-identity.test.ts', state: 'present' },
-  { path: 'tests/migration/bootstrap.test.ts', state: 'present' },
-  { path: 'tests/migration/exact-snapshot.test.ts', state: 'present' },
-  { path: 'tests/migration/export.test.ts', state: 'present' },
-  { path: 'tests/plugin/config.test.ts', state: 'present' },
-  { path: 'tests/plugin/index.test.ts', state: 'present' },
-  { path: 'tests/plugin/tools.test.ts', state: 'present' },
-  { path: 'tests/read/cross-project-read.test.ts', state: 'present' },
-  { path: 'tests/session/session-access.test.ts', state: 'present' },
-  { path: 'tests/session/session-search-fusion.test.ts', state: 'present' },
-  { path: 'tests/static/agent-identity-docs.test.ts', state: 'present' },
-  { path: 'tests/static/agent-identity-instructions.test.ts', state: 'present' },
-  { path: 'tests/static/calibrated-sqlite-migration-skill.test.ts', state: 'present' },
-  { path: 'tests/static/cp060-retirement-surfaces.test.ts', state: 'present' },
-  { path: 'tests/static/state-management-traceability.test.ts', state: 'present' },
-  { path: 'tests/test-isolation-preload.ts', state: 'present' },
-] as const;
+interface TraceRow {
+  id: string;
+  kind: RowKind;
+  exactSummary: string;
+  status: Status;
+  ownerLane: OwnerLane;
+  closure: { partition: string; gate: string };
+  mechanism: string;
+  implementationFiles: string[];
+  validationEvidence: string[];
+  reverseGovernedFiles: string[];
+  hfTags: string[];
+}
 
-const implementedEdges = [
-  { id: 'C-01', artifacts: ['src/templates/agent/state-manager.md', 'src/prompts/system-instructions/base.md', 'src/prompts/system-instructions/state-update.md', 'tests/static/state-management-transition.test.ts'] },
-  { id: 'C-02', artifacts: ['src/templates/skills/sams-state-update/SKILL.md', 'tests/static/sams-state-update-project-status.test.ts'] },
-  { id: 'C-07', artifacts: ['src/templates/skills/fallback-state-update/SKILL.md', 'tests/static/state-management-transition.test.ts'] },
-  { id: 'C-08', artifacts: ['src/prompts/system-instructions/onboarding.md', 'src/templates/skills/state-migration/SKILL.md', 'tests/static/state-management-transition.test.ts'] },
-  { id: 'C-13', artifacts: ['src/templates/skills/sams-backup-restore/SKILL.md', 'src/plugin/installer.ts', 'tests/static/sams-backup-restore-skill.test.ts', 'tests/plugin/installer.test.ts'] },
-  { id: 'C-15', artifacts: ['src/templates/skills/sams-state-update/SKILL.md', 'src/templates/skills/sams-schema/SKILL.md', 'tests/static/sams-state-update-project-status.test.ts'] },
-  { id: 'C-17', artifacts: ['src/templates/agent/state-manager.md', 'tests/static/agent-identity-instructions.test.ts', 'tests/static/cp060-retirement-surfaces.test.ts'] },
-  { id: 'C-18', artifacts: ['src/templates/skills/sams-calibrated-sqlite-migration/SKILL.md', 'tests/static/calibrated-sqlite-migration-skill.test.ts'] },
-  { id: 'C-19', artifacts: ['tests/static/cp060-retirement-surfaces.test.ts'] },
-  { id: 'C-20', artifacts: ['src/templates/skills/sams-state-update/SKILL.md', 'src/templates/skills/sams-schema/SKILL.md', 'tests/static/sams-state-update-project-status.test.ts'] },
-  { id: 'T-03', artifacts: ['src/prompts/system-instructions/base.md', 'src/prompts/system-instructions/state-update.md', 'src/prompts/system-instructions/setup.md', 'tests/static/state-management-transition.test.ts'] },
-  { id: 'T-17', artifacts: ['tests/static/state-management-transition.test.ts'] },
-  { id: 'T-19', artifacts: ['src/plugin/installer.ts', 'tests/plugin/installer.test.ts', 'tests/static/agent-identity-instructions.test.ts'] },
-  { id: 'T-20', artifacts: ['tests/static/sams-state-update-project-status.test.ts'] },
-  { id: 'T-21', artifacts: ['tests/static/sams-backup-restore-skill.test.ts'] },
-  { id: 'T-26', artifacts: ['tests/static/calibrated-sqlite-migration-skill.test.ts', 'tests/static/sams-backup-restore-skill.test.ts'] },
-  { id: 'T-27', artifacts: ['tests/static/cp060-retirement-surfaces.test.ts'] },
-  { id: 'T-32', artifacts: ['tests/static/state-management-traceability.test.ts'] },
-] as const;
+interface ValidationContract {
+  repo: string;
+  path: string;
+  testName: string;
+  assertionContract: string;
+}
 
-const inheritedEvidence: Record<string, string[]> = {
-  'C-03': ['tests/plugin/system-instructions.test.ts', 'tests/plugin/message.test.ts'],
-  'C-04': ['tests/plugin/system-instructions.test.ts', 'tests/plugin/message.test.ts'],
-  'C-05': ['tests/plugin/config-hook.test.ts', 'tests/plugin/index.test.ts'],
-  'C-06': ['tests/plugin/compaction-backend.test.ts'],
-  'C-09': ['tests/migration/bootstrap.test.ts'],
-  'T-01': ['tests/plugin/system-instructions.test.ts'],
-  'T-02': ['tests/plugin/system-instructions.test.ts', 'tests/plugin/message.test.ts'],
-  'T-04': ['tests/plugin/message.test.ts'],
-  'T-05': ['tests/plugin/message.test.ts'],
-  'T-06': ['tests/plugin/message.test.ts'],
-  'T-07': ['tests/plugin/system-instructions.test.ts'],
-  'T-08': ['tests/plugin/message.test.ts'],
-  'T-09': ['tests/plugin/runtime-readiness.test.ts'],
-  'T-10': ['tests/plugin/compaction-backend.test.ts'],
-  'T-11': ['tests/plugin/compaction-backend.test.ts', 'tests/static/state-management-transition.test.ts'],
-  'T-12': ['tests/plugin/config-hook.test.ts', 'tests/plugin/index.test.ts'],
-  'T-13': ['tests/migration/bootstrap.test.ts'],
-  'T-29': ['tests/static/agent-identity-instructions.test.ts', 'tests/static/cp060-retirement-surfaces.test.ts', 'tests/integration/agent-identity-retirement.test.ts'],
-};
-const inherited = new Set<string>(Object.keys(inheritedEvidence));
-const implemented = new Set<string>(implementedEdges.map(edge => edge.id));
-const splitRequirements = {
-  'T-30': {
-    evidence: [
-      'tests/integration/state-management-transition.test.ts',
-      'tests/test-isolation-preload.ts',
-      'tests/fixtures/isolation-paths.ts',
-      'testing@49e84df:sams-test-env/v2',
-    ],
-    owner: 'nested SAMS local safety + testing v2 live gate',
-    gate: 'local DI/preload/fixture checks implemented; real candidate A/B launch remains v2-owned',
-  },
+interface ScopeContract {
+  canonicalRepoRoot: string;
+  baselineHead: string;
+  finalHeadResolution: string;
+  baselineMustBeAncestorOfRuntimeHead: boolean;
+  commitRequired: boolean;
+  requireScopedIndexClean: boolean;
+  requireScopedWorktreeClean: boolean;
+  baselineToFinalPaths: string[];
+}
+
+interface FinalizationEvidenceRecord {
+  requirementId: string;
+  evidenceId: string;
+  evidencePath: string;
+  evidenceSha256: string;
+  payload: EvidencePayload | null;
+}
+
+interface EvidencePayload {
+  version: number;
+  kind: string;
+  requirementId: string;
+  evidenceType: string;
+  verdict: string;
+  executedChecks?: string[];
+  commands?: string[];
+  reviewedArtifacts?: string[];
+  reviewScope?: string[];
+  artifactHashes: Array<{ artifactId: string; artifactPath: string; sha256: string }>;
+  assertionResults: Array<{ assertionId: string; passed: boolean; detail: string; artifactIds: string[] }>;
+  timestamp: string;
+  auditor: { actorType: string; actorId: string };
+}
+
+interface EvidenceArtifact {
+  artifactId: string;
+  requirementId: string;
+  path: string;
+  kind: string;
+  bytes: string;
+  parsed: Record<string, unknown>;
+  symlink: boolean;
+}
+
+interface ProjectTipScope {
+  project: string;
+  canonicalRepoRoot: string;
+  originalOwnerBaseline: string;
+  tipPaths: string[];
+}
+
+interface Fixture {
+  schemaVersion: number;
+  authoritative: {
+    cpLifecycle: {
+      logicalId: string;
+      pendingPath: string;
+      archivedAppliedPath: string;
+      phaseSourceSelection: { PreSync: string; Readiness: string };
+    };
+    preflightManifest: string;
+    controllingContractCommit: string;
+    nestedImplementationCommits: string[];
+    preContractBaselines: Record<string, string>;
+    partition1StartHeads: Record<string, string>;
+  };
+  immutableStage2B: Record<string, string>;
+  managedAssetThreeLocationMap: Array<{ id: string; canonical: string; staging: string; deployed: string }>;
+  modelLineException: {
+    assetId: string;
+    allowedDifferentLinePrefixes: string[];
+    canonicalLine: string;
+    stagingLine: string;
+    deployedLine: string;
+    bodyEqualityRequiredAfterSync: boolean;
+  };
+  openGapExpectations: Record<string, {
+    stateManagerStagingBodyEqual: boolean;
+    stagingAbsentManagedAssets: string[];
+  }>;
+  reviewedHistoricalAllowlist: Array<{ path: string; allowed: string[]; reason: string }>;
+  projectManifest: {
+    expectedExtantImmediateChildren: number;
+    expectedAdmitted: number;
+    expectedExcluded: number;
+    admitted: Array<{
+      name: string;
+      canonicalRoot: string;
+      classification: string;
+      action: string;
+      editScope: string[];
+    }>;
+    excluded: Array<{ name: string; reason: string }>;
+    absentFormerRoots: Array<{ name: string; canonicalRoot: string; reason: string }>;
+    scopeRecords: Array<{
+      name: string;
+      activeTargets: string[];
+      gitOwnership: string;
+      lifecycle: string;
+      action: string;
+      dirtyDisposition: string;
+      commitScope: string[];
+    }>;
+  };
+  projectTargetBaselines: Array<{
+    project: string;
+    canonicalRepoRoot: string;
+    ownerHead: string;
+    targetPath: string;
+    expectedSha256OrState: string;
+    commitScopeMember: boolean;
+    approvedFinalSha256: string | null;
+    normalizedTextPreservation?: {
+      heading: string;
+      exactNormalizedLineCount: number;
+      normalization: string;
+      bomAndLineEndingByteIdentityRequired: boolean;
+      required: boolean;
+    };
+  }>;
+  preSyncProjection: Record<string, unknown>;
+  preSyncProjectionContract: {
+    projectionField: string;
+    canonicalization: string;
+    digestAlgorithm: string;
+    receiptPath: string;
+    receiptDigestField: string;
+    preSyncStoresDigestOnce: boolean;
+    projectionImmutableAfterPreSyncPass: boolean;
+    readinessRecomputesCurrentProjectionDigest: boolean;
+    readinessRequiresStoredDigestEquality: boolean;
+    sourceAgreementRequired: boolean;
+    cpLifecycleSelectionDoesNotMutateProjection: boolean;
+    continuityRule: string;
+    excludedMutableFields: string[];
+  };
+  preSyncEvidenceContract: {
+    path: string;
+    phase: string;
+    role: string;
+    immutableAfterPreSyncPass: boolean;
+    readinessAccess: string;
+    readinessMayRewrite: boolean;
+    terminalReceipt: boolean;
+    projectionField: string;
+    projectionDigestField: string;
+    projectionCanonicalization: string;
+    readinessMustMatchStoredProjectionDigest: boolean;
+    successfulReceiptNonOverwritable: boolean;
+    replacementAuthority: string;
+    replacementForbiddenRegardlessOfScriptOrFixtureHashes: boolean;
+  };
+  finalizationEvidenceContract: {
+    path: string;
+    currentState: string;
+    createdBeforeFinalParentCommit: boolean;
+    immutableAfterFinalParentCommit: boolean;
+    readinessRequiresCompleteEvidence: boolean;
+    statusPromotionInsufficient: boolean;
+    hashBasis: string;
+    schema: {
+      schemaVersion: number;
+      requiredRecordFields: string[];
+      uniqueRequirementIds: boolean;
+      uniqueEvidenceIds: boolean;
+      uniqueEvidencePaths: boolean;
+      evidenceIdPattern: string;
+      evidenceSha256Pattern: string;
+      exactRequiredSet: boolean;
+    };
+    payloadSchema: {
+      version: number;
+      allowedKinds: string[];
+      requiredCommonFields: string[];
+      executionRequiredFields: string[];
+      auditRequiredFields: string[];
+      verdict: string;
+      timestampPattern: string;
+      auditorRequiredFields: string[];
+      artifactHashRequiredFields: string[];
+      assertionResultRequiredFields: string[];
+      minimumSourceLength: number;
+      minimumDetailLength: number;
+      rejectNull: boolean;
+      rejectEmptyRequiredValues: boolean;
+      rejectPlaceholderText: boolean;
+      placeholderPattern: string;
+    };
+    safeArtifactResolution: {
+      root: string;
+      exactUniverseOnly: boolean;
+      symlinksForbidden: boolean;
+      pathEscapeForbidden: boolean;
+      forbiddenPathPattern: string;
+      actualByteSha256Required: boolean;
+      jsonParseRequired: boolean;
+      crossCheckArtifactIdRequirementKindVerdict: boolean;
+    };
+    artifactSchemas: Record<string, {
+      version: number;
+      requiredFields: string[];
+      verdict: string;
+      minimumSourceLength: number;
+      minimumDetailLength: number;
+    }>;
+    evidenceArtifactUniverse: Array<{ artifactId: string; requirementId: string; path: string; kind: string }>;
+    requiredEvidence: Array<Omit<FinalizationEvidenceRecord, 'evidenceSha256' | 'payload'> & {
+      kind: string;
+      evidenceType: string;
+      requiredPayloadFields: string[];
+      requiredArtifactIds: string[];
+      requiredAssertionIds: string[];
+    }>;
+  };
+  futureDiffScope: {
+    readinessMode: string;
+    readinessExecution: {
+      readOnly: boolean;
+      stdoutOnly: boolean;
+      writesTrackedReceipt: boolean;
+      finalParentHeadResolution: string;
+      fixtureEmbeddedFinalParentHash: boolean;
+    };
+    nullPostimageDisposition: string;
+    baselineField: string;
+    postimageField: string;
+    projectRepoScopesSource: string;
+    parentOwnsStateModelTarget: boolean;
+    requireExactScopedDiffOnly: boolean;
+    requireAllFinalPostimages: boolean;
+    scopeGateRequirements: Omit<ScopeContract, 'canonicalRepoRoot' | 'baselineHead' | 'baselineToFinalPaths'>;
+    projectTipCommitRequirements: {
+      runtimeHeadResolution: string;
+      runtimeHeadRole: string;
+      tipParentRelation: string;
+      tipCommitRequired: boolean;
+      tipDiffCommand: string;
+      tipDiffMustExactlyEqualManifestCommitScope: boolean;
+      targetPostimageRequired: boolean;
+      requireScopedIndexClean: boolean;
+      requireScopedWorktreeClean: boolean;
+    };
+    targetTagToFinalParent: {
+      tag: string;
+      peeledTargetResolution: string;
+      compareTo: string;
+      requirePeeledCommitEquality: boolean;
+    };
+    externalOwnerUniverse: string[];
+    externalOwnerScopes: Array<ScopeContract & { owner: string }>;
+    projectRepoScopes: ProjectTipScope[];
+  };
+  primaryLitigationPreservation: {
+    canonicalRoot: string;
+    disposition: string;
+    populationOwner: string;
+    safeBaselineInventory: unknown[] | null;
+    nestedDereferenceAllowed: boolean;
+  };
+  expectedFindingOwnership: Record<string, { expectedFinding: string; ownerGapIds: string[] }>;
+  activeSurfaceOwnershipContract: {
+    linksImmutableAcrossModes: boolean;
+    preSync: { gapLedger: string; ownerRequirement: string };
+    readiness: { gapLedgerMustBeEmpty: boolean; ownerRequirement: string; greenStatuses: Status[]; concreteEvidenceRequiredForEvidenceGatedOwners: boolean };
+  };
+  activeSurfaceInventory: Array<{
+    ref: string;
+    surfaceKind: string;
+    scannerRules: string[];
+    owningGapIds: string[];
+  }>;
+  rowValidationContracts: Record<string, ValidationContract[]>;
+  currentExpectedPreSyncGapIds: string[];
+  coreRequirementGapIds: string[];
+  closeoutContract: {
+    status: Status;
+    finalGreen: boolean;
+    authorizedLiveStateUpdates: number;
+    executor: string;
+    backend: string;
+    markdownAuthorized: boolean;
+    precondition: string;
+    terminalImmutability: string;
+  };
+  terminalContract: {
+    gateScript: string;
+    preSyncEvidence: string;
+    preSyncEvidenceImmutable: boolean;
+    finalizationEvidence: string;
+    readinessMode: string;
+    readinessSignal: string;
+    readinessReadOnly: boolean;
+    readinessStdoutOnly: boolean;
+    readinessWritesReceipt: boolean;
+    runtimeFinalParentHead: string;
+    peeledTag: string;
+    requireRuntimeHeadEqualsPeeledTag: boolean;
+    fixtureEmbedsFinalParentHash: boolean;
+    stateManagerReturnIsTerminalEvidence: boolean;
+    fixtureFrozenBeforeFinalUpdate: boolean;
+    postTerminalProhibited: string[];
+  };
+  identitySkillAbsence: string[];
+  partition1: {
+    diffBaselines: { nested: string; parent: string };
+    auditDerivesDiffs: boolean;
+    deletedPaths: { nested: string[]; parent: string[] };
+    changedFileRequirements: {
+      nested: Record<string, string[]>;
+      parent: Record<string, string[]>;
+    };
+    fullImplementationChangedFileRequirements: {
+      nested: Record<string, string[]>;
+      parent: Record<string, string[]>;
+    };
+  };
+  hardFailures: Array<{ id: string; exactSummary: string }>;
+  rows: TraceRow[];
+}
+
+const normalize = (value: string): string => value.replace(/\r\n/gu, '\n');
+const read = (path: string): string => normalize(readFileSync(path, 'utf8'));
+const fixture = JSON.parse(read(FIXTURE_PATH)) as Fixture;
+
+const expectedIds = {
+  change: Array.from({ length: 20 }, (_, i) => `C-${String(i + 1).padStart(2, '0')}`),
+  test: Array.from({ length: 33 }, (_, i) => `T-${String(i + 1).padStart(2, '0')}`),
+  audit: Array.from({ length: 7 }, (_, i) => `A-${String(i + 1).padStart(2, '0')}`),
+  invariant: Array.from({ length: 26 }, (_, i) => `INV-${String(i + 1).padStart(2, '0')}`),
 } as const;
-const requirementUniverse = [
-  ...Array.from({ length: 20 }, (_, i) => `C-${String(i + 1).padStart(2, '0')}`),
-  ...Array.from({ length: 33 }, (_, i) => `T-${String(i + 1).padStart(2, '0')}`),
+const exactUniverse = [
+  ...expectedIds.change,
+  ...expectedIds.test,
+  ...expectedIds.audit,
+  ...expectedIds.invariant,
 ];
+const expectedHfIds = Array.from({ length: 34 }, (_, i) => `HF-${String(i + 1).padStart(2, '0')}`);
+const rowsById = new Map(fixture.rows.map(row => [row.id, row]));
+const statuses = new Set<Status>(['implemented', 'inherited-reverified', 'split-live-gate', 'deferred-pre-sync']);
+const lanes = new Set<OwnerLane>(['N', 'V', 'AUD', 'closeout']);
+const repoQualifiers = new Set(['nested', 'parent', 'deployed', 'testing', 'mirror', 'cohort']);
 
-const deferredPlans: Record<string, { evidence: string[]; owner: string; gate: string }> = {
-  'C-10': { evidence: ['planned global/prompt active-reference scan'], owner: 'Partition G', gate: 'global/deployed prompt cleanup' },
-  'C-11': { evidence: ['planned /project-state-evolve router tests'], owner: 'Partition E/G', gate: 'deprecated router implementation' },
-  'C-12': { evidence: ['planned updater discovery/restart fixtures'], owner: 'Partition I', gate: 'two restart gates' },
-  'C-14': { evidence: ['planned tests/static/state-management-transition.test.ts manifest extension'], owner: 'Partition H', gate: 'approved project-root census' },
-  'C-16': { evidence: ['planned source/staging/deployed equality checks'], owner: 'Partition G/J', gate: 'synchronization and SPEC commit' },
-  'T-14': { evidence: ['planned tests/integration/state-management-transition.test.ts'], owner: 'Partition K', gate: 'isolated PASS/FAIL closeout rehearsal' },
-  'T-15': { evidence: ['planned tests/integration/state-management-transition.test.ts'], owner: 'Partition K', gate: 'interleaving proof' },
-  'T-16': { evidence: ['planned tests/integration/state-management-transition.test.ts'], owner: 'Partition K', gate: 'restart-verified config proof' },
-  'T-18': { evidence: ['planned updater discovery/restart fixtures'], owner: 'Partition I/K', gate: 'soft/hard removal restarts' },
-  'T-22': { evidence: ['planned source/staging/deployed equality and forbidden scan'], owner: 'Partition G/J', gate: 'all managed copies synchronized' },
-  'T-23': { evidence: ['planned project-root manifest/sentinels'], owner: 'Partition H/K', gate: 'read-only census and no-content-mutation proof' },
-  'T-24': { evidence: ['full bun test; bunx tsc --noEmit'], owner: 'This partition closeout / Partition K', gate: 'full suite after final audit fixes' },
-  'T-25': { evidence: ['tests/static/calibrated-sqlite-migration-skill.test.ts plus future copy equality'], owner: 'Partition G/J', gate: 'canonical/staging/deployed synchronized' },
-  'T-28': { evidence: ['tests/static/sams-state-update-project-status.test.ts plus future SPEC/copy equality'], owner: 'Partition G/J', gate: 'canonical/staging/deployed/SPEC synchronized' },
-  'T-31': { evidence: ['planned tests/static/state-management-transition.test.ts manifest extension'], owner: 'Partition H', gate: 'authoritative immediate-child manifest' },
-  'T-33': { evidence: ['planned tests/static/state-management-transition.test.ts closeout contract'], owner: 'Partition J/closeout', gate: 'C-11 and exactly-once final-result contract' },
-};
+function parseQualifiedRef(ref: string): { repo: string; path: string } {
+  const delimiter = ref.indexOf(':');
+  if (delimiter < 1) throw new Error(`Unqualified traceability ref: ${ref}`);
+  const repo = ref.slice(0, delimiter);
+  const path = ref.slice(delimiter + 1);
+  if (!repoQualifiers.has(repo) || !path || path.includes('*')) {
+    throw new Error(`Invalid traceability ref: ${ref}`);
+  }
+  return { repo, path };
+}
 
-describe('CP-061 canonical partition traceability', () => {
-  test('every changed source and test artifact has a governing implemented edge', () => {
-    const mapped = new Set(implementedEdges.flatMap(edge => edge.artifacts));
-    expect(changedArtifacts.filter(path => !mapped.has(path))).toEqual([]);
-    expect([...mapped].filter(path => !changedArtifacts.includes(path as typeof changedArtifacts[number]))).toEqual([]);
-    for (const path of changedArtifacts) expect(existsSync(resolve(ROOT, path))).toBe(true);
+function nestedPath(ref: string): string | null {
+  const parsed = parseQualifiedRef(ref);
+  if (parsed.repo !== 'nested') return null;
+  const candidate = resolve(ROOT, parsed.path);
+  const local = relative(ROOT, candidate);
+  if (local === '..' || local.startsWith(`..${sep}`) || isAbsolute(local)) {
+    throw new Error(`Nested ref escapes repository: ${ref}`);
+  }
+  return candidate;
+}
+
+function rowIdsForRef(ref: string): string[] {
+  return fixture.rows
+    .filter(row => row.implementationFiles.includes(ref) || row.reverseGovernedFiles.includes(ref))
+    .map(row => row.id);
+}
+
+function canonicalize(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalize).join(',')}]`;
+  const object = value as Record<string, unknown>;
+  return `{${Object.keys(object).sort().map(key => `${JSON.stringify(key)}:${canonicalize(object[key])}`).join(',')}}`;
+}
+
+function canonicalSha256(value: unknown): string {
+  return createHash('sha256').update(canonicalize(value), 'utf8').digest('hex');
+}
+
+function buildActiveSurfaceScannerBinding(source: Fixture): Record<string, unknown> {
+  const surfaces = source.activeSurfaceInventory
+    .map(item => [item.ref, item.surfaceKind, [...item.scannerRules].sort(), [...item.owningGapIds].sort()])
+    .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+  const findings = Object.entries(source.expectedFindingOwnership)
+    .map(([id, value]) => [id, value.expectedFinding, [...value.ownerGapIds].sort()])
+    .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+  const bindingSource = {
+    tupleFormat: ['ref', 'surfaceKind', 'sortedScannerRules', 'sortedOwningGapIds'],
+    surfaceCount: surfaces.length,
+    surfaces,
+    expectedFindingOwnership: findings,
+    ownershipContract: source.activeSurfaceOwnershipContract,
+  };
+  return {
+    tupleFormat: bindingSource.tupleFormat,
+    tupleSort: 'ref-ascending',
+    surfaceCount: surfaces.length,
+    surfaceTuplesCanonicalSha256: canonicalSha256(surfaces),
+    expectedFindingOwnershipCanonicalSha256: canonicalSha256(findings),
+    ownershipContractCanonicalSha256: canonicalSha256(source.activeSurfaceOwnershipContract),
+    canonicalSha256: canonicalSha256(bindingSource),
+  };
+}
+
+function buildPreSyncProjection(source: Fixture): Record<string, unknown> {
+  const targetPreimages = source.projectTargetBaselines.map(({ approvedFinalSha256: _postimage, ...preimage }) => preimage);
+  const scopePathSource = {
+    partition1DiffBaselines: source.partition1.diffBaselines,
+    currentPartition1Paths: {
+      nested: Object.keys(source.partition1.changedFileRequirements.nested),
+      parent: Object.keys(source.partition1.changedFileRequirements.parent),
+    },
+    externalOwners: source.futureDiffScope.externalOwnerScopes.map(({ owner, canonicalRepoRoot, baselineHead, baselineToFinalPaths }) => ({ owner, canonicalRepoRoot, baselineHead, baselineToFinalPaths })),
+    projectRepos: source.futureDiffScope.projectRepoScopes.map(({ project, canonicalRepoRoot, originalOwnerBaseline, tipPaths }) => ({ project, canonicalRepoRoot, originalOwnerBaseline, tipPaths })),
+  };
+  const preservation = {
+    primaryLitigation: {
+      canonicalRoot: source.primaryLitigationPreservation.canonicalRoot,
+      disposition: source.primaryLitigationPreservation.disposition,
+      nestedDereferenceAllowed: source.primaryLitigationPreservation.nestedDereferenceAllowed,
+    },
+    identitySkillAbsence: source.identitySkillAbsence,
+    contextNormalizedText: targetPreimages.find(item => item.project === 'context-management')!.normalizedTextPreservation,
+  };
+  const evidenceContractSource = {
+    manifestPath: source.finalizationEvidenceContract.path,
+    artifactRoot: source.finalizationEvidenceContract.safeArtifactResolution.root,
+    artifacts: source.finalizationEvidenceContract.evidenceArtifactUniverse,
+    requiredEvidence: source.finalizationEvidenceContract.requiredEvidence.map(({
+      requirementId, evidenceId, evidencePath, kind, evidenceType, requiredArtifactIds, requiredAssertionIds,
+    }) => ({ requirementId, evidenceId, evidencePath, kind, evidenceType, requiredArtifactIds, requiredAssertionIds })),
+  };
+  return {
+    projectionVersion: 2,
+    authority: {
+      cpLifecycle: source.authoritative.cpLifecycle,
+      preflightManifest: source.authoritative.preflightManifest,
+      controllingContractCommit: source.authoritative.controllingContractCommit,
+      nestedImplementationCommits: source.authoritative.nestedImplementationCommits,
+      preContractBaselines: source.authoritative.preContractBaselines,
+      partition1StartHeads: source.authoritative.partition1StartHeads,
+      immutableStage2B: source.immutableStage2B,
+    },
+    baselineBinding: {
+      partition1DiffBaselines: source.partition1.diffBaselines,
+      externalOwnerBaselines: source.futureDiffScope.externalOwnerScopes.map(item => ({ owner: item.owner, head: item.baselineHead })),
+    },
+    cohortBinding: {
+      admittedNames: source.projectManifest.admitted.map(item => item.name),
+      excludedNames: source.projectManifest.excluded.map(item => item.name),
+      absentFormerRootNames: source.projectManifest.absentFormerRoots.map(item => item.name),
+      canonicalSha256: canonicalSha256(source.projectManifest),
+    },
+    targetPreimageBinding: {
+      count: targetPreimages.length,
+      keys: targetPreimages.map(item => `${item.project}/${item.targetPath}`),
+      canonicalSha256: canonicalSha256(targetPreimages),
+    },
+    scopePathBinding: {
+      currentPartition1PathCounts: {
+        nested: scopePathSource.currentPartition1Paths.nested.length,
+        parent: scopePathSource.currentPartition1Paths.parent.length,
+      },
+      externalOwnerPathCounts: Object.fromEntries(scopePathSource.externalOwners.map(item => [item.owner, item.baselineToFinalPaths.length])),
+      projectRepoScopeCount: scopePathSource.projectRepos.length,
+      canonicalSha256: canonicalSha256(scopePathSource),
+    },
+    preservationBinding: { ...preservation, canonicalSha256: canonicalSha256(preservation) },
+    managedAssetBinding: {
+      ids: source.managedAssetThreeLocationMap.map(item => item.id),
+      canonicalSha256: canonicalSha256(source.managedAssetThreeLocationMap),
+    },
+    modelExceptionBinding: { ...source.modelLineException, canonicalSha256: canonicalSha256(source.modelLineException) },
+    allowlistBinding: {
+      paths: source.reviewedHistoricalAllowlist.map(item => item.path),
+      canonicalSha256: canonicalSha256(source.reviewedHistoricalAllowlist),
+    },
+    evidenceArtifactBinding: {
+      manifestPath: evidenceContractSource.manifestPath,
+      artifactRoot: evidenceContractSource.artifactRoot,
+      artifactCount: evidenceContractSource.artifacts.length,
+      artifactKeys: evidenceContractSource.artifacts.map(item => `${item.artifactId}|${item.requirementId}|${item.kind}|${item.path}`),
+      requiredRequirementIds: evidenceContractSource.requiredEvidence.map(item => item.requirementId),
+      canonicalSha256: canonicalSha256(evidenceContractSource),
+    },
+    activeSurfaceScannerBinding: buildActiveSurfaceScannerBinding(source),
+    fullImplementationMapBinding: {
+      nestedCount: Object.keys(source.partition1.fullImplementationChangedFileRequirements.nested).length,
+      canonicalSha256: canonicalSha256(source.partition1.fullImplementationChangedFileRequirements.nested),
+    },
+  };
+}
+
+function deriveNestedWorktreeDelta(): string[] {
+  const commands = [
+    ['git', 'diff', '--name-only'],
+    ['git', 'diff', '--cached', '--name-only'],
+    ['git', 'ls-files', '--others', '--exclude-standard'],
+  ];
+  const paths = new Set<string>();
+  for (const command of commands) {
+    const result = Bun.spawnSync(command, { cwd: ROOT, stdout: 'pipe', stderr: 'pipe' });
+    if (result.exitCode !== 0) throw new Error(new TextDecoder().decode(result.stderr));
+    for (const path of new TextDecoder().decode(result.stdout).split(/\r?\n/u).filter(Boolean)) paths.add(path.replace(/\\/gu, '/'));
+  }
+  return [...paths].sort();
+}
+
+function deriveNestedPartition1Delta(): string[] {
+  const worktree = deriveNestedWorktreeDelta();
+  if (worktree.length > 0) return worktree;
+  const result = Bun.spawnSync(['git', 'show', '--format=', '--no-renames', '--name-only', 'HEAD'], {
+    cwd: ROOT,
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  if (result.exitCode !== 0) throw new Error(new TextDecoder().decode(result.stderr));
+  return new TextDecoder().decode(result.stdout).split(/\r?\n/u).filter(Boolean).map(path => path.replace(/\\/gu, '/')).sort();
+}
+
+function selectCpLifecycleSource(projection: Record<string, unknown>, phase: 'PreSync' | 'Readiness'): string {
+  const authority = projection.authority as { cpLifecycle: Fixture['authoritative']['cpLifecycle'] };
+  const lifecycle = authority.cpLifecycle;
+  const selectedField = lifecycle.phaseSourceSelection[phase];
+  if (selectedField !== 'pendingPath' && selectedField !== 'archivedAppliedPath') throw new Error(`Invalid CP lifecycle selector: ${selectedField}`);
+  return lifecycle[selectedField];
+}
+
+interface ProjectTipRuntimeState {
+  baselineAncestorOfTipParent: boolean;
+  tipParentIsOriginalBaseline: boolean;
+  tipPaths: string[];
+  targetPostimagesPresent: boolean;
+  scopedIndexClean: boolean;
+  scopedWorktreeClean: boolean;
+}
+
+function validateProjectTip(scope: ProjectTipScope, state: ProjectTipRuntimeState): string[] {
+  const errors: string[] = [];
+  if (!/^[0-9a-f]{40}$/u.test(scope.originalOwnerBaseline)) errors.push(`invalid-original-baseline:${scope.project}`);
+  if (!state.baselineAncestorOfTipParent) errors.push(`tip-parent-not-descendant:${scope.project}`);
+  if (JSON.stringify([...state.tipPaths].sort()) !== JSON.stringify([...scope.tipPaths].sort())) errors.push(`wrong-tip-paths:${scope.project}`);
+  if (!state.targetPostimagesPresent) errors.push(`missing-target-postimage:${scope.project}`);
+  if (!state.scopedIndexClean) errors.push(`dirty-project-index:${scope.project}`);
+  if (!state.scopedWorktreeClean) errors.push(`dirty-project-worktree:${scope.project}`);
+  return errors;
+}
+
+interface RuntimeScopeState {
+  owner: string;
+  committed: boolean;
+  baselineAncestorOfHead: boolean;
+  scopedIndexClean: boolean;
+  scopedWorktreeClean: boolean;
+}
+
+function validateExternalScopeSchema(scopes: Array<ScopeContract & { owner: string }>): string[] {
+  const errors: string[] = [];
+  const owners = scopes.map(scope => scope.owner);
+  if (new Set(owners).size !== owners.length) errors.push('duplicate-external-owner');
+  for (const owner of fixture.futureDiffScope.externalOwnerUniverse) {
+    if (!owners.includes(owner)) errors.push(`missing-external-owner:${owner}`);
+  }
+  for (const owner of owners) {
+    if (!fixture.futureDiffScope.externalOwnerUniverse.includes(owner)) errors.push(`unexpected-external-owner:${owner}`);
+  }
+  for (const scope of scopes) {
+    if (!/^[0-9a-f]{40}$/u.test(scope.baselineHead)) errors.push(`invalid-baseline:${scope.owner}`);
+    if (scope.finalHeadResolution !== 'runtime-current-head') errors.push(`non-runtime-head:${scope.owner}`);
+    if (!scope.baselineMustBeAncestorOfRuntimeHead) errors.push(`ancestor-contract-disabled:${scope.owner}`);
+    if (!scope.commitRequired) errors.push(`commit-contract-disabled:${scope.owner}`);
+    if (!scope.requireScopedIndexClean) errors.push(`index-contract-disabled:${scope.owner}`);
+    if (!scope.requireScopedWorktreeClean) errors.push(`worktree-contract-disabled:${scope.owner}`);
+    if (scope.baselineToFinalPaths.length === 0 || new Set(scope.baselineToFinalPaths).size !== scope.baselineToFinalPaths.length) {
+      errors.push(`invalid-path-set:${scope.owner}`);
+    }
+    if (scope.baselineToFinalPaths.some(path => !path || path.includes('*') || /(?:^|\/)\.\.(?:\/|$)/u.test(path))) {
+      errors.push(`non-exact-path:${scope.owner}`);
+    }
+  }
+  return errors;
+}
+
+function validateRuntimeScopes(states: RuntimeScopeState[]): string[] {
+  const errors: string[] = [];
+  const owners = states.map(state => state.owner);
+  if (new Set(owners).size !== owners.length) errors.push('duplicate-runtime-owner');
+  for (const owner of fixture.futureDiffScope.externalOwnerUniverse) {
+    const state = states.find(candidate => candidate.owner === owner);
+    if (!state) {
+      errors.push(`missing-runtime-owner:${owner}`);
+      continue;
+    }
+    if (!state.committed) errors.push(`uncommitted-scope:${owner}`);
+    if (!state.baselineAncestorOfHead) errors.push(`non-ancestor:${owner}`);
+    if (!state.scopedIndexClean) errors.push(`dirty-index:${owner}`);
+    if (!state.scopedWorktreeClean) errors.push(`dirty-worktree:${owner}`);
+  }
+  return errors;
+}
+
+function validateFinalizationEvidence(records: FinalizationEvidenceRecord[], rows: TraceRow[], artifacts: EvidenceArtifact[]): string[] {
+  const errors: string[] = [];
+  const contract = fixture.finalizationEvidenceContract;
+  const schema = contract.schema;
+  const payloadSchema = contract.payloadSchema;
+  const required = contract.requiredEvidence;
+  const universe = contract.evidenceArtifactUniverse;
+  const placeholder = new RegExp(payloadSchema.placeholderPattern, 'iu');
+  const hasNull = (value: unknown): boolean => value === null || (typeof value === 'object' && value !== null && Object.values(value).some(hasNull));
+  const hasPlaceholder = (value: unknown): boolean => typeof value === 'string'
+    ? placeholder.test(value)
+    : typeof value === 'object' && value !== null && Object.values(value).some(hasPlaceholder);
+  if (new Set(records.map(record => record.requirementId)).size !== records.length) errors.push('duplicate-evidence-requirement');
+  if (new Set(records.map(record => record.evidenceId)).size !== records.length) errors.push('duplicate-evidence-id');
+  if (new Set(records.map(record => record.evidencePath)).size !== records.length) errors.push('duplicate-evidence-path');
+  if (new Set(artifacts.map(artifact => artifact.artifactId)).size !== artifacts.length) errors.push('duplicate-concrete-artifact-id');
+  if (new Set(artifacts.map(artifact => artifact.path)).size !== artifacts.length) errors.push('duplicate-concrete-artifact-path');
+  for (const artifact of artifacts) {
+    if (!universe.some(item => item.artifactId === artifact.artifactId)) errors.push(`artifact-outside-universe:${artifact.artifactId}`);
+  }
+  for (const expectedArtifact of universe) {
+    const artifact = artifacts.find(candidate => candidate.artifactId === expectedArtifact.artifactId);
+    if (!artifact) {
+      errors.push(`missing-concrete-artifact:${expectedArtifact.artifactId}`);
+      continue;
+    }
+    if (artifact.path !== expectedArtifact.path) errors.push(`wrong-concrete-artifact-path:${expectedArtifact.artifactId}`);
+    if (artifact.symlink) errors.push(`symlink-artifact:${expectedArtifact.artifactId}`);
+    if (!artifact.path.startsWith(`${contract.safeArtifactResolution.root}/`) || /(?:^|\/)\.\.(?:\/|$)/u.test(artifact.path)
+      || new RegExp(contract.safeArtifactResolution.forbiddenPathPattern, 'iu').test(artifact.path)) {
+      errors.push(`unsafe-artifact-path:${expectedArtifact.artifactId}`);
+    }
+    const schemaForKind = contract.artifactSchemas[expectedArtifact.kind];
+    if (!schemaForKind) {
+      errors.push(`unknown-artifact-kind:${expectedArtifact.artifactId}`);
+      continue;
+    }
+    const parsed = artifact.parsed;
+    if (JSON.stringify(Object.keys(parsed).sort()) !== JSON.stringify([...schemaForKind.requiredFields].sort())) errors.push(`wrong-artifact-fields:${expectedArtifact.artifactId}`);
+    if (parsed.version !== schemaForKind.version || parsed.kind !== expectedArtifact.kind || parsed.artifactId !== expectedArtifact.artifactId
+      || parsed.requirementId !== expectedArtifact.requirementId || parsed.verdict !== schemaForKind.verdict) {
+      errors.push(`artifact-content-mismatch:${expectedArtifact.artifactId}`);
+    }
+    const sourceFields = expectedArtifact.kind === 'execution' ? ['commands', 'executedChecks'] : ['reviewedArtifacts', 'reviewScope', 'findings'];
+    for (const field of sourceFields) {
+      const values = parsed[field];
+      if (!Array.isArray(values) || values.length === 0 || values.some(value => typeof value !== 'string' || value.trim().length < schemaForKind.minimumSourceLength)) {
+        errors.push(`vacuous-artifact-source:${expectedArtifact.artifactId}:${field}`);
+      }
+    }
+    const assertions = parsed.assertions;
+    if (!Array.isArray(assertions) || assertions.length === 0 || assertions.some(value => typeof value !== 'object' || value === null
+      || typeof (value as Record<string, unknown>).assertionId !== 'string'
+      || (value as Record<string, unknown>).passed !== true
+      || typeof (value as Record<string, unknown>).detail !== 'string'
+      || ((value as Record<string, unknown>).detail as string).trim().length < schemaForKind.minimumDetailLength)) {
+      errors.push(`vacuous-artifact-assertions:${expectedArtifact.artifactId}`);
+    }
+    if (!new RegExp(payloadSchema.timestampPattern, 'u').test(String(parsed.timestamp))) errors.push(`invalid-artifact-timestamp:${expectedArtifact.artifactId}`);
+    const producer = parsed.producer as Record<string, unknown> | undefined;
+    if (!producer || typeof producer.actorType !== 'string' || !producer.actorType.trim() || typeof producer.actorId !== 'string' || !producer.actorId.trim()) {
+      errors.push(`missing-artifact-producer:${expectedArtifact.artifactId}`);
+    }
+    if (artifact.bytes !== canonicalize(parsed)) errors.push(`artifact-bytes-content-mismatch:${expectedArtifact.artifactId}`);
+    try {
+      if (canonicalize(JSON.parse(artifact.bytes)) !== canonicalize(parsed)) errors.push(`artifact-json-content-mismatch:${expectedArtifact.artifactId}`);
+    } catch {
+      errors.push(`invalid-artifact-json:${expectedArtifact.artifactId}`);
+    }
+  }
+  for (const expected of required) {
+    const record = records.find(candidate => candidate.requirementId === expected.requirementId);
+    if (!record) {
+      errors.push(`missing-concrete-evidence:${expected.requirementId}`);
+      continue;
+    }
+    if (record.evidenceId !== expected.evidenceId) errors.push(`wrong-evidence-id:${expected.requirementId}`);
+    if (record.evidencePath !== expected.evidencePath) errors.push(`wrong-evidence-path:${expected.requirementId}`);
+    if (!new RegExp(schema.evidenceSha256Pattern, 'u').test(record.evidenceSha256)) {
+      errors.push(`invalid-evidence-hash:${expected.requirementId}`);
+    }
+    const payload = record.payload;
+    if (!payload || typeof payload !== 'object' || Object.keys(payload).length === 0) {
+      errors.push(`missing-substantive-payload:${expected.requirementId}`);
+      continue;
+    }
+    if (hasNull(payload)) errors.push(`null-payload-value:${expected.requirementId}`);
+    if (hasPlaceholder(payload)) errors.push(`placeholder-payload-value:${expected.requirementId}`);
+    if (payload.version !== payloadSchema.version) errors.push(`wrong-payload-version:${expected.requirementId}`);
+    if (payload.kind !== expected.kind || !payloadSchema.allowedKinds.includes(payload.kind)) errors.push(`wrong-payload-kind:${expected.requirementId}`);
+    if (payload.requirementId !== expected.requirementId) errors.push(`wrong-payload-requirement:${expected.requirementId}`);
+    if (payload.evidenceType !== expected.evidenceType) errors.push(`wrong-evidence-type:${expected.requirementId}`);
+    if (payload.verdict !== payloadSchema.verdict) errors.push(`wrong-verdict:${expected.requirementId}`);
+    if (!new RegExp(payloadSchema.timestampPattern, 'u').test(payload.timestamp)) errors.push(`invalid-timestamp:${expected.requirementId}`);
+    if (!payload.auditor || !payload.auditor.actorType?.trim() || !payload.auditor.actorId?.trim()) errors.push(`missing-auditor:${expected.requirementId}`);
+
+    const payloadRecord = payload as unknown as Record<string, unknown>;
+    const exactFields = [
+      ...payloadSchema.requiredCommonFields,
+      ...(expected.kind === 'execution' ? payloadSchema.executionRequiredFields : payloadSchema.auditRequiredFields),
+    ].sort();
+    if (JSON.stringify(Object.keys(payloadRecord).sort()) !== JSON.stringify(exactFields)) errors.push(`wrong-payload-fields:${expected.requirementId}`);
+    for (const field of expected.requiredPayloadFields) {
+      const value = payloadRecord[field];
+      if (!Array.isArray(value) || value.length === 0 || value.some(item => typeof item !== 'string' || item.trim().length < payloadSchema.minimumSourceLength)) {
+        errors.push(`missing-source-field:${expected.requirementId}:${field}`);
+      } else if (new Set(value).size !== value.length) {
+        errors.push(`duplicate-source-id:${expected.requirementId}:${field}`);
+      }
+      const artifactValues = expected.requiredArtifactIds.flatMap(artifactId => {
+        const concrete = artifacts.find(artifact => artifact.artifactId === artifactId);
+        const source = concrete?.parsed[field];
+        return Array.isArray(source) ? source : [];
+      });
+      if (JSON.stringify(value) !== JSON.stringify(artifactValues)) errors.push(`artifact-source-mismatch:${expected.requirementId}:${field}`);
+    }
+    if (!Array.isArray(payload.artifactHashes) || payload.artifactHashes.length === 0) {
+      errors.push(`missing-artifact-hashes:${expected.requirementId}`);
+    } else {
+      if (new Set(payload.artifactHashes.map(item => item.artifactId)).size !== payload.artifactHashes.length) errors.push(`duplicate-artifact-id:${expected.requirementId}`);
+      if (JSON.stringify([...payload.artifactHashes.map(item => item.artifactId)].sort()) !== JSON.stringify([...expected.requiredArtifactIds].sort())) {
+        errors.push(`wrong-artifact-set:${expected.requirementId}`);
+      }
+      for (const artifact of payload.artifactHashes) {
+        const universeItem = universe.find(item => item.artifactId === artifact.artifactId);
+        const concrete = artifacts.find(item => item.artifactId === artifact.artifactId);
+        if (!universeItem || artifact.artifactPath !== universeItem.path) errors.push(`fabricated-artifact-path:${expected.requirementId}:${artifact.artifactId}`);
+        if (!/^[0-9a-f]{64}$/u.test(artifact.sha256) || !concrete || artifact.sha256 !== createHash('sha256').update(concrete.bytes, 'utf8').digest('hex')) {
+          errors.push(`fabricated-artifact-hash:${expected.requirementId}:${artifact.artifactId}`);
+        }
+      }
+    }
+    if (!Array.isArray(payload.assertionResults) || payload.assertionResults.length === 0) {
+      errors.push(`missing-assertions:${expected.requirementId}`);
+    } else {
+      const assertionIds = payload.assertionResults.map(item => item.assertionId);
+      if (new Set(assertionIds).size !== assertionIds.length) errors.push(`duplicate-assertion-id:${expected.requirementId}`);
+      if (JSON.stringify([...assertionIds].sort()) !== JSON.stringify([...expected.requiredAssertionIds].sort())) errors.push(`wrong-assertion-set:${expected.requirementId}`);
+      for (const assertion of payload.assertionResults) {
+        if (assertion.passed !== true || assertion.detail?.trim().length < payloadSchema.minimumDetailLength) errors.push(`failed-or-empty-assertion:${expected.requirementId}:${assertion.assertionId}`);
+        if (!Array.isArray(assertion.artifactIds) || assertion.artifactIds.length === 0
+          || assertion.artifactIds.some(id => !expected.requiredArtifactIds.includes(id) || !artifacts.some(artifact => artifact.artifactId === id))) {
+          errors.push(`assertion-missing-verified-artifact:${expected.requirementId}:${assertion.assertionId}`);
+        }
+        const linkedAssertions = assertion.artifactIds.flatMap(id => {
+          const linked = artifacts.find(artifact => artifact.artifactId === id)?.parsed.assertions;
+          return Array.isArray(linked) ? linked : [];
+        });
+        if (!linkedAssertions.some(item => typeof item === 'object' && item !== null
+          && (item as Record<string, unknown>).assertionId === assertion.assertionId
+          && (item as Record<string, unknown>).passed === true)) {
+          errors.push(`assertion-not-grounded-in-artifact:${expected.requirementId}:${assertion.assertionId}`);
+        }
+      }
+    }
+    if (record.evidenceSha256 !== canonicalSha256(payload)) errors.push(`payload-hash-mismatch:${expected.requirementId}`);
+    if (!rows.some(row => row.id === expected.requirementId)) errors.push(`unknown-evidence-row:${expected.requirementId}`);
+  }
+  for (const record of records) {
+    if (!required.some(expected => expected.requirementId === record.requirementId)) errors.push(`unexpected-evidence:${record.requirementId}`);
+  }
+  return errors;
+}
+
+function validateActiveOwnership(mode: 'PreSync' | 'Readiness', rows: TraceRow[], gapIds: string[], evidence: Array<{ requirementId: string; evidenceSha256: string }>): string[] {
+  const errors: string[] = [];
+  const rowMap = new Map(rows.map(row => [row.id, row]));
+  const gaps = new Set(gapIds);
+  const evidenced = new Set(evidence.filter(item => /^[0-9a-f]{64}$/u.test(item.evidenceSha256)).map(item => item.requirementId));
+  const evidenceRequired = new Set(fixture.finalizationEvidenceContract.requiredEvidence.map(item => item.requirementId));
+  if (mode === 'Readiness' && gaps.size > 0) errors.push('readiness-gap-ledger-not-empty');
+  for (const owner of new Set(fixture.activeSurfaceInventory.flatMap(item => item.owningGapIds))) {
+    const row = rowMap.get(owner);
+    if (!row) { errors.push(`unknown-owner:${owner}`); continue; }
+    if (mode === 'PreSync' && !gaps.has(owner)) errors.push(`presync-owner-not-gap:${owner}`);
+    if (mode === 'Readiness') {
+      if (!fixture.activeSurfaceOwnershipContract.readiness.greenStatuses.includes(row.status)) errors.push(`readiness-owner-not-green:${owner}`);
+      if (evidenceRequired.has(owner) && !evidenced.has(owner)) errors.push(`readiness-owner-missing-evidence:${owner}`);
+    }
+  }
+  return errors;
+}
+
+describe('CP-061 hermetic machine-readable traceability contract', () => {
+  test('holds the exact 86-row and 34-hard-failure universes without reading parent authority files', () => {
+    expect(fixture.schemaVersion).toBe(5);
+    expect(fixture.rows).toHaveLength(86);
+    expect(fixture.rows.map(row => row.id)).toEqual(exactUniverse);
+    expect(new Set(fixture.rows.map(row => row.id)).size).toBe(86);
+    expect(fixture.hardFailures.map(item => item.id)).toEqual(expectedHfIds);
+    expect(fixture.hardFailures.every(item => item.exactSummary.trim().length > 0)).toBe(true);
+    expect(new Set(fixture.rows.flatMap(row => row.hfTags))).toEqual(new Set(expectedHfIds));
   });
 
-  test('every C/T requirement is individually implemented, inherited, or deferred with ownership', () => {
-    const rows = requirementUniverse.map(id => ({
-      id,
-      status: implemented.has(id)
-        ? 'implemented-this-partition'
-        : inherited.has(id)
-          ? 'inherited-and-reverified'
-          : id in splitRequirements
-            ? 'split-local-implemented-live-gate-pending'
-            : 'deferred',
-      evidence: implemented.has(id)
-        ? implementedEdges.find(edge => edge.id === id)!.artifacts
-        : inherited.has(id)
-          ? inheritedEvidence[id]!
-          : id in splitRequirements
-            ? splitRequirements[id as keyof typeof splitRequirements].evidence
-            : deferredPlans[id]!.evidence,
-      owner: implemented.has(id)
-        ? 'canonical partition'
-        : inherited.has(id)
-          ? 'runtime partitions C/D'
-          : id in splitRequirements
-            ? splitRequirements[id as keyof typeof splitRequirements].owner
-            : deferredPlans[id]!.owner,
-      gate: implemented.has(id)
-        ? 'focused static/installer tests'
-        : inherited.has(id)
-          ? 'existing runtime tests plus final full suite'
-          : id in splitRequirements
-            ? splitRequirements[id as keyof typeof splitRequirements].gate
-            : deferredPlans[id]!.gate,
+  test('requires complete row fields and exact structured validation contracts', () => {
+    expect(Object.keys(fixture.rowValidationContracts)).toEqual(exactUniverse);
+    const allHf = new Set(expectedHfIds);
+
+    for (const row of fixture.rows) {
+      expect(statuses.has(row.status)).toBe(true);
+      expect(lanes.has(row.ownerLane)).toBe(true);
+      expect(row.exactSummary.trim().length).toBeGreaterThan(0);
+      expect(row.closure.partition.trim().length).toBeGreaterThan(0);
+      expect(row.closure.gate.trim().length).toBeGreaterThan(0);
+      expect(row.mechanism.trim().length).toBeGreaterThan(0);
+      expect(row.implementationFiles.length).toBeGreaterThan(0);
+      expect(row.validationEvidence.length).toBeGreaterThan(0);
+      expect(row.reverseGovernedFiles.length).toBeGreaterThan(0);
+      expect(row.hfTags.length).toBeGreaterThan(0);
+
+      for (const ref of [...row.implementationFiles, ...row.validationEvidence, ...row.reverseGovernedFiles]) {
+        const local = nestedPath(ref);
+        if (local && (row.status === 'implemented' || row.status === 'inherited-reverified')) {
+          const relativePath = parseQualifiedRef(ref).path;
+          const deleted = fixture.partition1.deletedPaths.nested.includes(relativePath);
+          expect(existsSync(local)).toBe(!deleted);
+        }
+      }
+      for (const hf of row.hfTags) expect(allHf.has(hf)).toBe(true);
+
+      const contracts = fixture.rowValidationContracts[row.id]!;
+      expect(contracts.length).toBeGreaterThan(0);
+      for (const contract of contracts) {
+        const ref = `${contract.repo}:${contract.path}`;
+        parseQualifiedRef(ref);
+        expect(contract.testName.trim().length).toBeGreaterThan(8);
+        expect(contract.assertionContract.trim().length).toBeGreaterThan(16);
+        expect(`${contract.testName} ${contract.assertionContract}`).not.toMatch(/\b(?:TODO|TBD|placeholder|generic prose)\b/iu);
+        expect(row.validationEvidence).toContain(ref);
+        if (row.status !== 'implemented' && row.status !== 'inherited-reverified') {
+          expect([fixture.terminalContract.gateScript, fixture.finalizationEvidenceContract.path]).toContain(ref);
+          if (ref === fixture.finalizationEvidenceContract.path) {
+            expect([
+              ...fixture.finalizationEvidenceContract.requiredEvidence.map(item => item.requirementId),
+              'T-33',
+              'INV-26',
+            ]).toContain(row.id);
+            expect(contract.testName).toMatch(/^Finalization evidence/u);
+          } else {
+            expect(contract.testName).toMatch(/^(?:Readiness|Independent audit)/u);
+          }
+        }
+      }
+    }
+  });
+
+  test('enforces true bidirectionality for separate nested and parent changed-file maps', () => {
+    expect(fixture.partition1.auditDerivesDiffs).toBe(true);
+    expect(fixture.partition1.diffBaselines.nested).toMatch(/^[0-9a-f]{40}$/u);
+    expect(fixture.partition1.diffBaselines.parent).toMatch(/^[0-9a-f]{40}$/u);
+
+    for (const repo of ['nested', 'parent'] as const) {
+      const map = fixture.partition1.changedFileRequirements[repo];
+      const deleted = new Set(fixture.partition1.deletedPaths[repo]);
+      for (const [path, declaredIds] of Object.entries(map)) {
+        expect(path.length).toBeGreaterThan(0);
+        expect(path).not.toMatch(/(?:^|\/)\.\.(?:\/|$)|\*/u);
+        expect(new Set(declaredIds).size).toBe(declaredIds.length);
+        expect(declaredIds).toEqual(rowIdsForRef(`${repo}:${path}`));
+        for (const id of declaredIds) expect(rowsById.has(id)).toBe(true);
+        if (repo === 'nested') {
+          expect(existsSync(resolve(ROOT, path))).toBe(!deleted.has(path));
+        }
+      }
+    }
+    const fullNested = fixture.partition1.fullImplementationChangedFileRequirements.nested;
+    expect(Object.keys(fullNested)).toHaveLength(63);
+    for (const [path, declaredIds] of Object.entries(fullNested)) {
+      expect(declaredIds).toEqual(rowIdsForRef(`nested:${path}`));
+    }
+
+    const nestedPartitionFiles = [
+      'tests/fixtures/cp061-traceability.json',
+      'tests/integration/state-management-transition.test.ts',
+      'tests/static/state-management-traceability.test.ts',
+    ];
+    const parentPartitionFiles = [
+      'Artifacts_Agents/tests/cp061/Invoke-Cp061PreSyncAudit.ps1',
+      'Artifacts_Agents/tests/cp061/pre-sync-baseline.json',
+      'Artifacts_Agents/relay-files/2026-07-16T16-53_report_cp-061-deployment-preflight-manifest.md',
+      'Artifacts_Agents/relay-files/2026-07-16T19-55_report_cp-061-partition-1-traceability.md',
+    ];
+    for (const path of nestedPartitionFiles) {
+      expect(fixture.partition1.changedFileRequirements.nested[path]).toBeDefined();
+    }
+    expect(Object.keys(fixture.partition1.changedFileRequirements.nested)).toEqual(nestedPartitionFiles);
+    expect(deriveNestedPartition1Delta()).toEqual([...nestedPartitionFiles].sort());
+    expect([...deriveNestedPartition1Delta(), 'src/plugin/message.ts'].sort()).not.toEqual([...nestedPartitionFiles].sort());
+    expect(Object.keys(fixture.partition1.changedFileRequirements.parent)).toEqual(parentPartitionFiles);
+    expect(rowsById.get('T-32')!.status).toBe('implemented');
+    expect(rowsById.get('INV-25')!.status).toBe('implemented');
+  });
+
+  test('treats heads and Stage2B locks as data while binding the local T-30 test to fixture anchors', () => {
+    expect(fixture.authoritative.controllingContractCommit).toMatch(/^[0-9a-f]{40}$/u);
+    for (const commit of fixture.authoritative.nestedImplementationCommits) expect(commit).toMatch(/^[0-9a-f]{40}$/u);
+    for (const key of ['parent', 'nested', 'deployed', 'testing', 'mirror']) {
+      expect(fixture.authoritative.partition1StartHeads[key]).toMatch(/^[0-9a-f]{40}$/u);
+    }
+    expect(fixture.immutableStage2B.head).toMatch(/^[0-9a-f]{40}$/u);
+    expect(fixture.immutableStage2B.compositeSha256).toMatch(/^[0-9a-f]{64}$/u);
+    expect(fixture.immutableStage2B.head).toBe(fixture.authoritative.partition1StartHeads.testing);
+    expect(rowsById.get('T-30')!.status).toBe('inherited-reverified');
+    expect(rowsById.get('INV-23')!.status).toBe('inherited-reverified');
+
+    const integration = read(resolve(ROOT, 'tests/integration/state-management-transition.test.ts'));
+    expect(integration).toContain('cp061-traceability.json');
+    expect(integration).not.toContain(fixture.immutableStage2B.head);
+    expect(integration).not.toContain(fixture.immutableStage2B.compositeSha256);
+    expect(`${JSON.stringify(fixture)}\n${integration}`).not.toContain('49e84df');
+  });
+
+  test('validates managed-asset and historical/absence refs without dereferencing parent or external roots', () => {
+    expect(fixture.managedAssetThreeLocationMap.map(item => item.id)).toEqual([
+      'state-manager',
+      'sams-state-update',
+      'sams-schema',
+      'fallback-state-update',
+      'state-migration',
+      'sams-calibrated-sqlite-migration',
+      'sams-backup-restore',
+      'working-model-curation',
+      'acf-compaction',
+    ]);
+    for (const asset of fixture.managedAssetThreeLocationMap) {
+      const canonical = nestedPath(asset.canonical);
+      expect(canonical).not.toBeNull();
+      expect(existsSync(canonical!)).toBe(true);
+      expect(parseQualifiedRef(asset.staging).repo).toBe('parent');
+      expect(parseQualifiedRef(asset.deployed).repo).toBe('deployed');
+    }
+    expect(fixture.modelLineException.allowedDifferentLinePrefixes).toEqual(['model:']);
+    expect(fixture.openGapExpectations['C-16']!.stagingAbsentManagedAssets).toEqual(['sams-backup-restore']);
+
+    for (const item of fixture.reviewedHistoricalAllowlist) {
+      expect(item.allowed.length).toBeGreaterThan(0);
+      expect(item.reason.trim().length).toBeGreaterThan(0);
+      const local = nestedPath(item.path);
+      if (local) expect(existsSync(local)).toBe(true);
+    }
+    for (const ref of fixture.identitySkillAbsence) {
+      const local = nestedPath(ref);
+      if (local) expect(existsSync(local)).toBe(false);
+    }
+    expect(read(resolve(ROOT, 'src/plugin/installer.ts'))).not.toContain('sams-agent-identity-migration');
+  });
+
+  test('schema-validates the project manifest, target locks, null postimages, and future exact scopes', () => {
+    const manifest = fixture.projectManifest;
+    expect(manifest.expectedExtantImmediateChildren).toBe(30);
+    expect(manifest.admitted).toHaveLength(manifest.expectedAdmitted);
+    expect(manifest.excluded).toHaveLength(manifest.expectedExcluded);
+    expect(manifest.scopeRecords.map(row => row.name)).toEqual(manifest.admitted.map(row => row.name));
+
+    const scopeByProject = new Map(manifest.scopeRecords.map(row => [row.name, row]));
+    const admittedByProject = new Map(manifest.admitted.map(row => [row.name, row]));
+    const keys = fixture.projectTargetBaselines.map(record => `${record.project}/${record.targetPath}`);
+    expect(fixture.projectTargetBaselines).toHaveLength(26);
+    expect(new Set(keys).size).toBe(26);
+    for (const record of fixture.projectTargetBaselines) {
+      const admitted = admittedByProject.get(record.project)!;
+      const scope = scopeByProject.get(record.project)!;
+      expect(admitted).toBeDefined();
+      expect(scope).toBeDefined();
+      expect(admitted.action).not.toBe('preserve-no-cp061-edit-separate-onboarding');
+      expect(record.canonicalRepoRoot).toBe(admitted.canonicalRoot);
+      expect(record.ownerHead).toMatch(/^[0-9a-f]{40}$/u);
+      expect(record.expectedSha256OrState).toMatch(/^(?:[0-9a-f]{64}|ABSENT_EXPECTED)$/u);
+      expect(record.commitScopeMember).toBe(true);
+      expect(scope.commitScope).toContain(record.targetPath);
+      expect(record.approvedFinalSha256).toBeNull();
+      expect(record.targetPath).not.toMatch(/(?:^|\/)(?:(?:project-state|project-state-archive|agent-state|working-model|state-archive-index)\.md|\.state|\.sams)(?:\/|$)|\.(?:db|sqlite|sqlite3)(?:-(?:wal|shm))?$/iu);
+    }
+    const scopedTargets = manifest.scopeRecords.flatMap(row => row.commitScope.map(path => `${row.name}/${path}`)).sort();
+    expect([...keys].sort()).toEqual(scopedTargets);
+    expect(fixture.futureDiffScope).toMatchObject({
+      readinessMode: 'Readiness',
+      readinessExecution: {
+        readOnly: true,
+        stdoutOnly: true,
+        writesTrackedReceipt: false,
+        finalParentHeadResolution: 'runtime-current-head',
+        fixtureEmbeddedFinalParentHash: false,
+      },
+      nullPostimageDisposition: 'BLOCKED_UNTIL_APPROVED_FINAL_POSTIMAGES',
+      parentOwnsStateModelTarget: true,
+      requireExactScopedDiffOnly: true,
+      requireAllFinalPostimages: true,
+      targetTagToFinalParent: {
+        tag: 'spec-v0.21.65',
+        peeledTargetResolution: 'runtime-git-rev-parse-tag-caret-braces',
+        compareTo: 'runtime-current-parent-head',
+        requirePeeledCommitEquality: true,
+      },
+    });
+    expect(fixture.futureDiffScope.externalOwnerUniverse).toEqual(['parent', 'nested', 'deployed', 'mirror']);
+    expect(validateExternalScopeSchema(fixture.futureDiffScope.externalOwnerScopes)).toEqual([]);
+    expect(fixture.futureDiffScope.externalOwnerScopes.map(scope => scope.owner)).toEqual(fixture.futureDiffScope.externalOwnerUniverse);
+    const ownerScopes = new Map(fixture.futureDiffScope.externalOwnerScopes.map(scope => [scope.owner, scope]));
+    expect(ownerScopes.get('parent')!.baselineHead).toBe('f7e9f1a186bd3466c0332bc3b7752a4788ae1b39');
+    expect(ownerScopes.get('parent')!.baselineToFinalPaths).toHaveLength(38);
+    expect(ownerScopes.get('parent')!.baselineToFinalPaths).toContain('AGENTS.md');
+    expect(ownerScopes.get('parent')!.baselineToFinalPaths).toContain('Artifacts_Agents/proposal/pending/CP-061-sams-only-state-management-transition.md');
+    expect(ownerScopes.get('parent')!.baselineToFinalPaths).toContain('Artifacts_Agents/proposal/archived/CP-061-sams-only-state-management-transition.md');
+    expect(ownerScopes.get('parent')!.baselineToFinalPaths).toContain('Artifacts_Agents/tests/cp061/finalization-evidence.json');
+    for (const artifact of fixture.finalizationEvidenceContract.evidenceArtifactUniverse) {
+      expect(ownerScopes.get('parent')!.baselineToFinalPaths).toContain(parseQualifiedRef(artifact.path).path);
+    }
+    expect(ownerScopes.get('nested')!.baselineHead).toBe(fixture.partition1.diffBaselines.nested);
+    expect(ownerScopes.get('nested')!.baselineToFinalPaths).toEqual(Object.keys(fixture.partition1.fullImplementationChangedFileRequirements.nested));
+    const deployedInventoryPaths = fixture.activeSurfaceInventory
+      .filter(item => item.ref.startsWith('deployed:') && !item.surfaceKind.includes('expected-absent'))
+      .map(item => parseQualifiedRef(item.ref).path);
+    expect(ownerScopes.get('deployed')!.baselineToFinalPaths).toEqual(deployedInventoryPaths);
+    expect(ownerScopes.get('mirror')!.baselineToFinalPaths).toHaveLength(64);
+    expect(ownerScopes.get('mirror')!.baselineToFinalPaths).toContain('refresh-from-production.ps1');
+    expect(ownerScopes.get('mirror')!.baselineToFinalPaths).toContain('config/AGENTS.md');
+
+    const expectedProjectScopes = manifest.scopeRecords
+      .filter(scope => scope.commitScope.length > 0 && scope.name !== 'state-model')
+      .map(scope => scope.name);
+    expect(fixture.futureDiffScope.projectRepoScopes).toHaveLength(19);
+    expect(fixture.futureDiffScope.projectRepoScopes.map(scope => scope.project)).toEqual(expectedProjectScopes);
+    expect(fixture.futureDiffScope.projectRepoScopes.some(scope => scope.project === 'state-model')).toBe(false);
+    for (const repoScope of fixture.futureDiffScope.projectRepoScopes) {
+      const manifestScope = scopeByProject.get(repoScope.project)!;
+      const targets = fixture.projectTargetBaselines.filter(record => record.project === repoScope.project);
+      expect(repoScope.canonicalRepoRoot).toBe(admittedByProject.get(repoScope.project)!.canonicalRoot);
+      expect(repoScope.originalOwnerBaseline).toMatch(/^[0-9a-f]{40}$/u);
+      expect(new Set(targets.map(record => record.ownerHead))).toEqual(new Set([repoScope.originalOwnerBaseline]));
+      expect(repoScope.tipPaths).toEqual(manifestScope.commitScope);
+      expect([...targets.map(record => record.targetPath)].sort()).toEqual([...repoScope.tipPaths].sort());
+    }
+    const contextTarget = fixture.projectTargetBaselines.find(record => record.project === 'context-management')!;
+    const contextScope = scopeByProject.get('context-management')!;
+    const contextFutureScope = fixture.futureDiffScope.projectRepoScopes.find(scope => scope.project === 'context-management')!;
+    expect(contextScope.gitOwnership).toBe(`self@${contextTarget.ownerHead}`);
+    expect(contextFutureScope.originalOwnerBaseline).toBe(contextTarget.ownerHead);
+    expect(contextTarget.normalizedTextPreservation).toEqual({
+      heading: '## ICM Change Proposal Naming',
+      exactNormalizedLineCount: 4,
+      normalization: 'UTF-8 text normalized to LF before comparison',
+      bomAndLineEndingByteIdentityRequired: false,
+      required: true,
+    });
+    expect(contextScope.dirtyDisposition).toContain(contextTarget.normalizedTextPreservation!.heading);
+    expect(contextScope.dirtyDisposition).toContain('BOM and line-ending byte identity are not required');
+    expect(fixture.projectTargetBaselines.filter(record => record.normalizedTextPreservation)).toEqual([contextTarget]);
+    expect(JSON.stringify(fixture)).not.toContain('approvedFinalCommit');
+    expect(fixture.primaryLitigationPreservation).toEqual({
+      canonicalRoot: 'C:/ai-work/DTD/primary-litigation',
+      disposition: 'preserve-no-cp061-edit-separate-onboarding',
+      populationOwner: 'parent-audit',
+      safeBaselineInventory: null,
+      nestedDereferenceAllowed: false,
+    });
+    expect(fixture.projectTargetBaselines.some(record => record.project === 'primary-litigation')).toBe(false);
+  });
+
+  test('makes PreSync immutable and requires concrete pre-final-commit evidence independently of row status', () => {
+    expect(fixture.preSyncEvidenceContract).toEqual({
+      path: 'parent:Artifacts_Agents/tests/cp061/pre-sync-baseline.json',
+      phase: 'PreSync',
+      role: 'immutable-pre-sync-evidence-only',
+      immutableAfterPreSyncPass: true,
+      readinessAccess: 'read-only',
+      readinessMayRewrite: false,
+      terminalReceipt: false,
+      projectionField: 'preSyncProjection',
+      projectionDigestField: 'immutableProjectionSha256',
+      projectionCanonicalization: 'RFC8785',
+      readinessMustMatchStoredProjectionDigest: true,
+      successfulReceiptNonOverwritable: true,
+      replacementAuthority: 'none',
+      replacementForbiddenRegardlessOfScriptOrFixtureHashes: true,
+    });
+    const contract = fixture.finalizationEvidenceContract;
+    expect(contract.path).toBe('parent:Artifacts_Agents/tests/cp061/finalization-evidence.json');
+    expect(contract.currentState).toBe('ABSENT_EXPECTED');
+    expect(contract.createdBeforeFinalParentCommit).toBe(true);
+    expect(contract.immutableAfterFinalParentCommit).toBe(true);
+    expect(contract.statusPromotionInsufficient).toBe(true);
+    expect(contract.schema.requiredRecordFields).toEqual(['requirementId', 'evidenceId', 'evidencePath', 'payload', 'evidenceSha256']);
+    expect(contract.requiredEvidence.map(item => item.requirementId)).toEqual([
+      'T-14', 'T-15', 'T-16', 'T-18', 'A-01', 'A-02', 'A-03', 'A-04', 'A-05', 'A-06', 'A-07',
+    ]);
+    expect(new Set(contract.requiredEvidence.map(item => item.evidenceId)).size).toBe(11);
+    expect(new Set(contract.requiredEvidence.map(item => item.evidencePath)).size).toBe(11);
+    expect(contract.evidenceArtifactUniverse).toHaveLength(11);
+    expect(new Set(contract.evidenceArtifactUniverse.map(item => item.artifactId)).size).toBe(11);
+    expect(new Set(contract.evidenceArtifactUniverse.map(item => item.path)).size).toBe(11);
+    for (const item of contract.requiredEvidence) {
+      expect(item.evidenceId).toMatch(new RegExp(contract.schema.evidenceIdPattern, 'u'));
+      expect(item.evidencePath).toStartWith(`${contract.path}#/evidence/${item.requirementId}/payload`);
+      expect(rowsById.get(item.requirementId)!.implementationFiles).toContain(contract.path);
+      expect(rowsById.get(item.requirementId)!.validationEvidence).toContain(contract.path);
+      expect(item.requiredAssertionIds.length).toBeGreaterThan(1);
+      expect(item.requiredArtifactIds).toHaveLength(1);
+      expect(contract.evidenceArtifactUniverse.find(artifact => artifact.artifactId === item.requiredArtifactIds[0])?.requirementId).toBe(item.requirementId);
+      expect(item.requiredPayloadFields).toEqual(item.kind === 'execution' ? ['executedChecks', 'commands'] : ['reviewedArtifacts', 'reviewScope']);
+    }
+    const artifacts: EvidenceArtifact[] = contract.evidenceArtifactUniverse.map((item, index) => {
+      const evidence = contract.requiredEvidence.find(required => required.requirementId === item.requirementId)!;
+      const groundedAssertions = evidence.requiredAssertionIds.map(assertionId => ({
+        assertionId,
+        passed: true,
+        detail: `${assertionId} is grounded in actual artifact content`,
+      }));
+      const parsed: Record<string, unknown> = item.kind === 'execution'
+        ? {
+            version: 1, kind: item.kind, artifactId: item.artifactId, requirementId: item.requirementId, verdict: 'PASS',
+            commands: [`bun test cp061 evidence ${index + 1}`], executedChecks: [`executed required check ${index + 1}`],
+            assertions: groundedAssertions,
+            timestamp: '2026-07-17T12:00:00Z', producer: { actorType: 'agent', actorId: `producer-${index + 1}` },
+          }
+        : {
+            version: 1, kind: item.kind, artifactId: item.artifactId, requirementId: item.requirementId, verdict: 'PASS',
+            reviewedArtifacts: [`reviewed exact artifact ${index + 1}`], reviewScope: [`independent audit scope ${index + 1}`],
+            findings: [`Substantive independent audit finding ${index + 1}`],
+            assertions: groundedAssertions,
+            timestamp: '2026-07-17T12:00:00Z', producer: { actorType: 'agent', actorId: `producer-${index + 1}` },
+          };
+      return { ...item, bytes: canonicalize(parsed), parsed, symlink: false };
+    });
+    const concrete: FinalizationEvidenceRecord[] = contract.requiredEvidence.map((item, index) => {
+      const requiredArtifacts = item.requiredArtifactIds.map(artifactId => artifacts.find(artifact => artifact.artifactId === artifactId)!);
+      const payload: EvidencePayload = {
+        version: contract.payloadSchema.version,
+        kind: item.kind,
+        requirementId: item.requirementId,
+        evidenceType: item.evidenceType,
+        verdict: 'PASS',
+        ...(item.kind === 'execution'
+          ? { executedChecks: [`executed required check ${index + 1}`], commands: [`bun test cp061 evidence ${index + 1}`] }
+          : { reviewedArtifacts: [`reviewed exact artifact ${index + 1}`], reviewScope: [`independent audit scope ${index + 1}`] }),
+        artifactHashes: requiredArtifacts.map(artifact => ({
+          artifactId: artifact.artifactId,
+          artifactPath: artifact.path,
+          sha256: createHash('sha256').update(artifact.bytes, 'utf8').digest('hex'),
+        })),
+        assertionResults: item.requiredAssertionIds.map(assertionId => ({
+          assertionId,
+          passed: true,
+          detail: `${assertionId} was independently established`,
+          artifactIds: [...item.requiredArtifactIds],
+        })),
+        timestamp: '2026-07-17T12:00:00Z',
+        auditor: { actorType: 'agent', actorId: `auditor-${index + 1}` },
+      };
+      return { requirementId: item.requirementId, evidenceId: item.evidenceId, evidencePath: item.evidencePath, payload, evidenceSha256: canonicalSha256(payload) };
+    });
+    expect(validateFinalizationEvidence(concrete, fixture.rows, artifacts)).toEqual([]);
+    expect(canonicalSha256({ b: 2, a: 1 })).toBe(canonicalSha256({ a: 1, b: 2 }));
+
+    const promoted = fixture.rows.map(row => row.id === 'T-14' ? { ...row, status: 'implemented' as Status } : row);
+    expect(validateFinalizationEvidence([], promoted, artifacts)).toContain('missing-concrete-evidence:T-14');
+
+    const nullPayload = concrete.map((record, index) => index === 0 ? { ...record, payload: null, evidenceSha256: '0'.repeat(64) } : record);
+    expect(validateFinalizationEvidence(nullPayload, fixture.rows, artifacts)).toContain('missing-substantive-payload:T-14');
+    const emptyPayload = concrete.map((record, index) => index === 0
+      ? { ...record, payload: {} as EvidencePayload, evidenceSha256: canonicalSha256({}) }
+      : record);
+    expect(validateFinalizationEvidence(emptyPayload, fixture.rows, artifacts)).toContain('missing-substantive-payload:T-14');
+    const placeholderPayload = structuredClone(concrete);
+    placeholderPayload[0]!.payload!.commands = ['TODO'];
+    placeholderPayload[0]!.evidenceSha256 = canonicalSha256(placeholderPayload[0]!.payload);
+    expect(validateFinalizationEvidence(placeholderPayload, fixture.rows, artifacts)).toContain('placeholder-payload-value:T-14');
+    const inadequateButCorrectlyHashed = structuredClone(concrete);
+    inadequateButCorrectlyHashed[0]!.payload!.verdict = 'FAIL';
+    inadequateButCorrectlyHashed[0]!.payload!.artifactHashes = [];
+    inadequateButCorrectlyHashed[0]!.evidenceSha256 = canonicalSha256(inadequateButCorrectlyHashed[0]!.payload);
+    const inadequateErrors = validateFinalizationEvidence(inadequateButCorrectlyHashed, fixture.rows, artifacts);
+    expect(inadequateErrors).toContain('wrong-verdict:T-14');
+    expect(inadequateErrors).toContain('missing-artifact-hashes:T-14');
+    const wrongKind = structuredClone(concrete);
+    wrongKind[0]!.payload!.kind = 'independent-audit';
+    wrongKind[0]!.evidenceSha256 = canonicalSha256(wrongKind[0]!.payload);
+    expect(validateFinalizationEvidence(wrongKind, fixture.rows, artifacts)).toContain('wrong-payload-kind:T-14');
+    const missingCommandSource = structuredClone(concrete);
+    missingCommandSource[0]!.payload!.commands = [];
+    missingCommandSource[0]!.evidenceSha256 = canonicalSha256(missingCommandSource[0]!.payload);
+    expect(validateFinalizationEvidence(missingCommandSource, fixture.rows, artifacts)).toContain('missing-source-field:T-14:commands');
+    const missingReviewSource = structuredClone(concrete);
+    missingReviewSource[4]!.payload!.reviewScope = [];
+    missingReviewSource[4]!.evidenceSha256 = canonicalSha256(missingReviewSource[4]!.payload);
+    expect(validateFinalizationEvidence(missingReviewSource, fixture.rows, artifacts)).toContain('missing-source-field:A-01:reviewScope');
+    const missingAssertions = structuredClone(concrete);
+    missingAssertions[0]!.payload!.assertionResults = [];
+    missingAssertions[0]!.evidenceSha256 = canonicalSha256(missingAssertions[0]!.payload);
+    expect(validateFinalizationEvidence(missingAssertions, fixture.rows, artifacts)).toContain('missing-assertions:T-14');
+    const hashMismatch = structuredClone(concrete);
+    hashMismatch[0]!.evidenceSha256 = 'f'.repeat(64);
+    expect(validateFinalizationEvidence(hashMismatch, fixture.rows, artifacts)).toContain('payload-hash-mismatch:T-14');
+    expect(validateFinalizationEvidence([...concrete, structuredClone(concrete[0]!)], fixture.rows, artifacts)).toEqual(expect.arrayContaining([
+      'duplicate-evidence-requirement', 'duplicate-evidence-id', 'duplicate-evidence-path',
+    ]));
+
+    const fabricatedPath = structuredClone(concrete);
+    fabricatedPath[0]!.payload!.artifactHashes[0]!.artifactPath = 'parent:Artifacts_Agents/tests/cp061/evidence/fabricated.json';
+    fabricatedPath[0]!.evidenceSha256 = canonicalSha256(fabricatedPath[0]!.payload);
+    expect(validateFinalizationEvidence(fabricatedPath, fixture.rows, artifacts)).toContain('fabricated-artifact-path:T-14:artifact-t14-closeout-rehearsal');
+    const fabricatedHash = structuredClone(concrete);
+    fabricatedHash[0]!.payload!.artifactHashes[0]!.sha256 = 'f'.repeat(64);
+    fabricatedHash[0]!.evidenceSha256 = canonicalSha256(fabricatedHash[0]!.payload);
+    expect(validateFinalizationEvidence(fabricatedHash, fixture.rows, artifacts)).toContain('fabricated-artifact-hash:T-14:artifact-t14-closeout-rehearsal');
+    const vacuous = structuredClone(concrete);
+    vacuous[0]!.payload!.commands = ['run'];
+    vacuous[4]!.payload!.reviewScope = ['x'];
+    vacuous[0]!.payload!.assertionResults[0]!.detail = 'ok';
+    vacuous[0]!.evidenceSha256 = canonicalSha256(vacuous[0]!.payload);
+    vacuous[4]!.evidenceSha256 = canonicalSha256(vacuous[4]!.payload);
+    expect(validateFinalizationEvidence(vacuous, fixture.rows, artifacts)).toEqual(expect.arrayContaining([
+      'missing-source-field:T-14:commands', 'missing-source-field:A-01:reviewScope',
+      `failed-or-empty-assertion:T-14:${concrete[0]!.payload!.assertionResults[0]!.assertionId}`,
+    ]));
+    const noArtifactLink = structuredClone(concrete);
+    noArtifactLink[0]!.payload!.assertionResults[0]!.artifactIds = [];
+    noArtifactLink[0]!.evidenceSha256 = canonicalSha256(noArtifactLink[0]!.payload);
+    expect(validateFinalizationEvidence(noArtifactLink, fixture.rows, artifacts)).toContain(
+      `assertion-missing-verified-artifact:T-14:${noArtifactLink[0]!.payload!.assertionResults[0]!.assertionId}`,
+    );
+    const mismatchedArtifact = structuredClone(artifacts);
+    mismatchedArtifact[0]!.parsed.requirementId = 'T-15';
+    mismatchedArtifact[0]!.bytes = canonicalize(mismatchedArtifact[0]!.parsed);
+    expect(validateFinalizationEvidence(concrete, fixture.rows, mismatchedArtifact)).toContain('artifact-content-mismatch:artifact-t14-closeout-rehearsal');
+    const unsafeArtifact = structuredClone(artifacts);
+    unsafeArtifact[0]!.path = 'parent:Artifacts_Agents/tests/cp061/evidence/../.env.secret';
+    expect(validateFinalizationEvidence(concrete, fixture.rows, unsafeArtifact)).toContain('unsafe-artifact-path:artifact-t14-closeout-rehearsal');
+    const linkedArtifact = structuredClone(artifacts);
+    linkedArtifact[0]!.symlink = true;
+    expect(validateFinalizationEvidence(concrete, fixture.rows, linkedArtifact)).toContain('symlink-artifact:artifact-t14-closeout-rehearsal');
+    const malformedArtifact = structuredClone(artifacts);
+    malformedArtifact[0]!.bytes = '{not-json';
+    expect(validateFinalizationEvidence(concrete, fixture.rows, malformedArtifact)).toContain('invalid-artifact-json:artifact-t14-closeout-rehearsal');
+  });
+
+  test('binds immutable PreSync sources through an RFC8785 projection digest and rejects continuity mutation', () => {
+    expect(buildPreSyncProjection(fixture)).toEqual(fixture.preSyncProjection);
+    expect(fixture.preSyncProjectionContract).toMatchObject({
+      projectionField: 'preSyncProjection',
+      canonicalization: 'RFC8785',
+      digestAlgorithm: 'SHA-256',
+      receiptPath: fixture.preSyncEvidenceContract.path,
+      receiptDigestField: 'immutableProjectionSha256',
+      preSyncStoresDigestOnce: true,
+      projectionImmutableAfterPreSyncPass: true,
+      readinessRecomputesCurrentProjectionDigest: true,
+      readinessRequiresStoredDigestEquality: true,
+      sourceAgreementRequired: true,
+      cpLifecycleSelectionDoesNotMutateProjection: true,
+    });
+    const serialized = JSON.stringify(fixture.preSyncProjection);
+    for (const excluded of ['approvedFinalSha256', 'currentExpectedPreSyncGapIds', 'coreRequirementGapIds', 'closeoutContract', 'terminalContract']) {
+      expect(serialized).not.toContain(excluded);
+    }
+
+    const storedReceiptDigest = canonicalSha256(fixture.preSyncProjection);
+    expect((fixture.preSyncProjection.activeSurfaceScannerBinding as Record<string, unknown>)).toEqual(buildActiveSurfaceScannerBinding(fixture));
+    expect((fixture.preSyncProjection.activeSurfaceScannerBinding as Record<string, unknown>).surfaceCount).toBe(117);
+    expect((fixture.preSyncProjection.authority as Record<string, unknown>).cpLifecycle).toEqual(fixture.authoritative.cpLifecycle);
+    expect(selectCpLifecycleSource(fixture.preSyncProjection, 'PreSync')).toBe(fixture.authoritative.cpLifecycle.pendingPath);
+    expect(canonicalSha256(fixture.preSyncProjection)).toBe(storedReceiptDigest);
+    expect(selectCpLifecycleSource(fixture.preSyncProjection, 'Readiness')).toBe(fixture.authoritative.cpLifecycle.archivedAppliedPath);
+    expect(canonicalSha256(fixture.preSyncProjection)).toBe(storedReceiptDigest);
+    const projectionOnlyMutation = structuredClone(fixture.preSyncProjection);
+    (projectionOnlyMutation.scopePathBinding as Record<string, unknown>).projectRepoScopeCount = 18;
+    expect(projectionOnlyMutation).not.toEqual(buildPreSyncProjection(fixture));
+    expect(canonicalSha256(projectionOnlyMutation)).not.toBe(storedReceiptDigest);
+
+    const sourceAndProjectionMutation = structuredClone(fixture);
+    sourceAndProjectionMutation.projectTargetBaselines[0]!.expectedSha256OrState = 'f'.repeat(64);
+    sourceAndProjectionMutation.preSyncProjection = buildPreSyncProjection(sourceAndProjectionMutation);
+    expect(sourceAndProjectionMutation.preSyncProjection).toEqual(buildPreSyncProjection(sourceAndProjectionMutation));
+    expect(canonicalSha256(sourceAndProjectionMutation.preSyncProjection)).not.toBe(storedReceiptDigest);
+
+    const coordinatedSurfaceRemoval = structuredClone(fixture);
+    coordinatedSurfaceRemoval.activeSurfaceInventory = coordinatedSurfaceRemoval.activeSurfaceInventory
+      .filter(item => item.ref !== 'nested:src/plugin/lifecycle-authority.ts');
+    coordinatedSurfaceRemoval.preSyncProjection = buildPreSyncProjection(coordinatedSurfaceRemoval);
+    expect(coordinatedSurfaceRemoval.preSyncProjection).toEqual(buildPreSyncProjection(coordinatedSurfaceRemoval));
+    expect(canonicalSha256(coordinatedSurfaceRemoval.preSyncProjection)).not.toBe(storedReceiptDigest);
+
+    const coordinatedFindingMutation = structuredClone(fixture);
+    coordinatedFindingMutation.expectedFindingOwnership['runtime-lifecycle']!.expectedFinding += ' mutated';
+    coordinatedFindingMutation.preSyncProjection = buildPreSyncProjection(coordinatedFindingMutation);
+    expect(canonicalSha256(coordinatedFindingMutation.preSyncProjection)).not.toBe(storedReceiptDigest);
+
+    const coordinatedOwnershipContractMutation = structuredClone(fixture);
+    coordinatedOwnershipContractMutation.activeSurfaceOwnershipContract.linksImmutableAcrossModes = false;
+    coordinatedOwnershipContractMutation.preSyncProjection = buildPreSyncProjection(coordinatedOwnershipContractMutation);
+    expect(canonicalSha256(coordinatedOwnershipContractMutation.preSyncProjection)).not.toBe(storedReceiptDigest);
+  });
+
+  test('rejects missing/duplicate owners, uncommitted nested scope, and non-ancestor runtime state', () => {
+    const scopes = fixture.futureDiffScope.externalOwnerScopes;
+    expect(validateExternalScopeSchema(scopes.filter(scope => scope.owner !== 'mirror'))).toContain('missing-external-owner:mirror');
+    expect(validateExternalScopeSchema([...scopes, { ...scopes[0]! }])).toContain('duplicate-external-owner');
+
+    const validRuntime = fixture.futureDiffScope.externalOwnerUniverse.map(owner => ({
+      owner,
+      committed: true,
+      baselineAncestorOfHead: true,
+      scopedIndexClean: true,
+      scopedWorktreeClean: true,
     }));
-    expect(new Set(rows.map(row => row.id)).size).toBe(53);
-    expect(rows.every(row => row.evidence.length > 0 && row.owner.length > 0 && row.gate.length > 0)).toBe(true);
-    for (const id of ['C-11', 'T-22', 'T-31', 'T-33']) {
-      expect(rows.find(row => row.id === id)?.status).toBe('deferred');
-    }
-    expect(rows.find(row => row.id === 'T-30')?.status)
-      .toBe('split-local-implemented-live-gate-pending');
+    expect(validateRuntimeScopes(validRuntime)).toEqual([]);
+    expect(validateRuntimeScopes(validRuntime.map(state => state.owner === 'nested' ? { ...state, committed: false } : state)))
+      .toContain('uncommitted-scope:nested');
+    expect(validateRuntimeScopes(validRuntime.map(state => state.owner === 'parent' ? { ...state, baselineAncestorOfHead: false } : state)))
+      .toContain('non-ancestor:parent');
   });
 
-  test('T-30 retained surfaces and external v2 ownership are explicit and truthful', () => {
-    expect(new Set(t30RetainedArtifacts.map(item => item.path)).size).toBe(t30RetainedArtifacts.length);
-    for (const artifact of t30RetainedArtifacts) {
-      expect(existsSync(resolve(ROOT, artifact.path))).toBe(artifact.state === 'present');
-    }
-    expect(splitRequirements['T-30'].evidence).toContain('testing@49e84df:sams-test-env/v2');
-    expect(splitRequirements['T-30'].gate).toContain('real candidate A/B launch remains v2-owned');
+  test('accepts an unrelated compatible descendant before the CP tip and rejects wrong tip paths or ancestry', () => {
+    expect(fixture.futureDiffScope.projectTipCommitRequirements).toEqual({
+      runtimeHeadResolution: 'runtime-current-head',
+      runtimeHeadRole: 'cp061-target-tip-commit',
+      tipParentRelation: 'original-owner-baseline-is-ancestor-of-HEAD^',
+      tipCommitRequired: true,
+      tipDiffCommand: 'git show --format= --no-renames --name-only HEAD',
+      tipDiffMustExactlyEqualManifestCommitScope: true,
+      targetPostimageRequired: true,
+      requireScopedIndexClean: true,
+      requireScopedWorktreeClean: true,
+    });
+    const scope = fixture.futureDiffScope.projectRepoScopes.find(item => item.project === 'testing')!;
+    const compatibleDescendantBeforeTip: ProjectTipRuntimeState = {
+      baselineAncestorOfTipParent: true,
+      tipParentIsOriginalBaseline: false,
+      tipPaths: [...scope.tipPaths],
+      targetPostimagesPresent: true,
+      scopedIndexClean: true,
+      scopedWorktreeClean: true,
+    };
+    expect(validateProjectTip(scope, compatibleDescendantBeforeTip)).toEqual([]);
+    expect(validateProjectTip(scope, { ...compatibleDescendantBeforeTip, tipPaths: ['AGENTS.md', 'unrelated.md'] }))
+      .toContain('wrong-tip-paths:testing');
+    expect(validateProjectTip(scope, { ...compatibleDescendantBeforeTip, baselineAncestorOfTipParent: false }))
+      .toContain('tip-parent-not-descendant:testing');
+    expect(validateProjectTip(scope, { ...compatibleDescendantBeforeTip, targetPostimagesPresent: false }))
+      .toContain('missing-target-postimage:testing');
+    expect(validateProjectTip(scope, { ...compatibleDescendantBeforeTip, scopedWorktreeClean: false }))
+      .toContain('dirty-project-worktree:testing');
   });
 
-  test('does not claim later synchronization, census, retirement restarts, SPEC, or final update complete', () => {
-    expect(deferredPlans['T-22']!.owner).toBe('Partition G/J');
-    expect(deferredPlans['T-31']!.owner).toBe('Partition H');
-    expect(deferredPlans['T-18']!.owner).toBe('Partition I/K');
-    expect(deferredPlans['T-33']!.owner).toBe('Partition J/closeout');
+  test('holds an independent exact active-surface inventory and finding ownership schema', () => {
+    const inventory = fixture.activeSurfaceInventory;
+    const refs = inventory.map(item => item.ref);
+    const gaps = new Set(fixture.currentExpectedPreSyncGapIds);
+    expect(new Set(refs).size).toBe(refs.length);
+
+    for (const item of inventory) {
+      parseQualifiedRef(item.ref);
+      expect(item.surfaceKind.trim().length).toBeGreaterThan(0);
+      expect(item.scannerRules.length).toBeGreaterThan(0);
+      const exactOwners = new Set<string>();
+      for (const ruleId of item.scannerRules) {
+        const rule = fixture.expectedFindingOwnership[ruleId];
+        expect(rule).toBeDefined();
+        expect(rule!.expectedFinding.trim().length).toBeGreaterThan(12);
+        for (const owner of rule!.ownerGapIds) exactOwners.add(owner);
+      }
+      expect(item.owningGapIds).toEqual([...exactOwners]);
+      for (const owner of item.owningGapIds) expect(gaps.has(owner)).toBe(true);
+    }
+    expect(fixture.activeSurfaceOwnershipContract.linksImmutableAcrossModes).toBe(true);
+    expect(validateActiveOwnership('PreSync', fixture.rows, fixture.currentExpectedPreSyncGapIds, [])).toEqual([]);
+    const ownerIds = new Set(inventory.flatMap(item => item.owningGapIds));
+    const readinessRows = fixture.rows.map(row => ownerIds.has(row.id) ? { ...row, status: 'implemented' as Status } : row);
+    const concreteEvidence = fixture.finalizationEvidenceContract.requiredEvidence.map((item, index) => ({
+      requirementId: item.requirementId,
+      evidenceSha256: (index + 1).toString(16).padStart(64, '0'),
+    }));
+    expect(validateActiveOwnership('Readiness', readinessRows, [], concreteEvidence)).toEqual([]);
+    const deferredOwnerRows = readinessRows.map(row => row.id === 'A-01' ? { ...row, status: 'deferred-pre-sync' as Status } : row);
+    expect(validateActiveOwnership('Readiness', deferredOwnerRows, [], concreteEvidence)).toContain('readiness-owner-not-green:A-01');
+    expect(validateActiveOwnership('Readiness', readinessRows, [], concreteEvidence.filter(item => item.requirementId !== 'A-01')))
+      .toContain('readiness-owner-missing-evidence:A-01');
+
+    for (const required of [
+      'nested:src/plugin/config.ts',
+      'nested:src/plugin/session.ts',
+      'nested:src/types.ts',
+      'nested:src/prompts/compaction/sams-aware.md',
+      'nested:src/prompts/compaction/standard-acf.md',
+      'nested:src/prompts/compaction/fresh-perspective.md',
+      'parent:sams-opencode-config/installation.md',
+      'parent:sams-opencode-config/initial-migration.md',
+      'parent:sams-opencode-config/rollback.md',
+      'parent:sams-opencode-config/AGENTS-sections/state-management.md',
+      'deployed:AGENTS.md',
+      'deployed:command/project-state-evolve.md',
+      'mirror:config/agent/state-manager.md',
+      'mirror:config/plugin/acf-compaction.ts',
+      'parent:Artifacts_Agents/proposal/archived/CP-061-sams-only-state-management-transition.md',
+      'parent:Artifacts_Agents/tests/cp061/pre-sync-baseline.json',
+      'parent:Artifacts_Agents/tests/cp061/finalization-evidence.json',
+    ]) expect(refs).toContain(required);
+
+    expect(inventory.find(item => item.ref === 'nested:src/migration/bootstrap.ts')).toMatchObject({
+      scannerRules: ['fresh-bootstrap'],
+      owningGapIds: ['A-01'],
+    });
+
+    const canonicalLayers = ['base', 'state-update', 'setup', 'onboarding'];
+    for (const layer of canonicalLayers) {
+      expect(refs).toContain(`nested:src/prompts/system-instructions/${layer}.md`);
+      expect(refs).toContain(`parent:sams-opencode-config/system-instructions/${layer}.md`);
+    }
+    const inventoryProjectTargets = inventory
+      .filter(item => item.surfaceKind.startsWith('project-target'))
+      .map(item => item.ref)
+      .sort();
+    const lockedProjectTargets = fixture.projectTargetBaselines
+      .map(record => `cohort:${record.project}/${record.targetPath}`)
+      .sort();
+    expect(inventoryProjectTargets).toEqual(lockedProjectTargets);
+  });
+
+  test('keeps status truth, dynamic gap ledgers, and pre-terminal sequencing coherent', () => {
+    const computedGaps = fixture.rows
+      .filter(row => row.status === 'split-live-gate' || row.status === 'deferred-pre-sync')
+      .map(row => row.id);
+    expect(computedGaps).toHaveLength(37);
+    expect(fixture.currentExpectedPreSyncGapIds).toEqual(computedGaps);
+    expect(fixture.coreRequirementGapIds).toEqual(computedGaps.filter(id => /^[CT]-/u.test(id)));
+    for (const id of ['C-13', 'C-18', 'C-20', 'INV-21', 'INV-22']) {
+      expect(rowsById.get(id)!.status).toBe('split-live-gate');
+    }
+    expect(rowsById.get('T-30')!.status).toBe('inherited-reverified');
+    expect(rowsById.get('INV-23')!.status).toBe('inherited-reverified');
+    expect(rowsById.get('T-33')!.closure.gate).toContain('READY_FOR_FINAL_STATE_UPDATE');
+    expect(rowsById.get('T-33')!.closure.gate).not.toContain('update executes');
+    expect(rowsById.get('INV-26')!.closure.gate).toContain('closes before');
+
+    expect(fixture.terminalContract).toEqual({
+      gateScript: 'parent:Artifacts_Agents/tests/cp061/Invoke-Cp061PreSyncAudit.ps1',
+      preSyncEvidence: 'parent:Artifacts_Agents/tests/cp061/pre-sync-baseline.json',
+      preSyncEvidenceImmutable: true,
+      finalizationEvidence: 'parent:Artifacts_Agents/tests/cp061/finalization-evidence.json',
+      readinessMode: 'Readiness',
+      readinessSignal: 'READY_FOR_FINAL_STATE_UPDATE',
+      readinessReadOnly: true,
+      readinessStdoutOnly: true,
+      readinessWritesReceipt: false,
+      runtimeFinalParentHead: 'current HEAD',
+      peeledTag: 'spec-v0.21.65^{}',
+      requireRuntimeHeadEqualsPeeledTag: true,
+      fixtureEmbedsFinalParentHash: false,
+      stateManagerReturnIsTerminalEvidence: true,
+      fixtureFrozenBeforeFinalUpdate: true,
+      postTerminalProhibited: ['fixture-edit', 'file-write', 'config-write', 'SPEC-write', 'archive-move', 'commit', 'tag'],
+    });
+    expect(fixture.closeoutContract.finalGreen).toBe(false);
+    expect(fixture.closeoutContract.authorizedLiveStateUpdates).toBe(1);
+    expect(fixture.closeoutContract.terminalImmutability).toContain('state-manager return is terminal evidence');
+  });
+
+  test('retains fresh-no-markdown and exact focused C-01/C-02/C-11/T-33 surfaces', () => {
+    expect(read(resolve(ROOT, 'tests/migration/bootstrap.test.ts')))
+      .toContain('AGENTS.md presence is never the freshness classifier and bootstrap creates no markdown state');
+    expect(read(resolve(ROOT, 'src/prompts/system-instructions/onboarding.md')))
+      .toContain('Do not create markdown state for an explicitly fresh project');
+    expect(rowsById.get('C-02')!.reverseGovernedFiles)
+      .toContain('nested:src/templates/skills/sams-state-update/SKILL.md');
+    expect(rowsById.get('C-11')!.implementationFiles).toContain('deployed:command/project-state-evolve.md');
+    expect(rowsById.get('T-33')!.implementationFiles).toContain('parent:Artifacts_Agents/SPEC-SAMS.md');
   });
 });
