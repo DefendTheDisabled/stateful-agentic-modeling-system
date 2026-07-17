@@ -84,6 +84,18 @@ interface ProjectTipScope {
   tipPaths: string[];
 }
 
+interface AcceptedPartitionBoundary {
+  id: string;
+  base: string;
+  commits: string[];
+  terminal: string;
+}
+
+interface AcceptedPartitionLane {
+  acceptedTerminal: string;
+  partitions: AcceptedPartitionBoundary[];
+}
+
 interface Fixture {
   schemaVersion: number;
   authoritative: {
@@ -98,6 +110,10 @@ interface Fixture {
     nestedImplementationCommits: string[];
     preContractBaselines: Record<string, string>;
     partition1StartHeads: Record<string, string>;
+  };
+  acceptedPartitionCommitBoundaries: {
+    parent: AcceptedPartitionLane;
+    nested: AcceptedPartitionLane;
   };
   immutableStage2B: Record<string, string>;
   managedAssetThreeLocationMap: Array<{ id: string; canonical: string; staging: string; deployed: string }>;
@@ -576,6 +592,35 @@ function deriveNestedPartition1Delta(): string[] {
   return new TextDecoder().decode(result.stdout).split(/\r?\n/u).filter(Boolean).map(path => path.replace(/\\/gu, '/')).sort();
 }
 
+function gitText(root: string, args: string[]): string {
+  const result = Bun.spawnSync(['git', ...args], { cwd: root, stdout: 'pipe', stderr: 'pipe' });
+  if (result.exitCode !== 0) throw new Error(new TextDecoder().decode(result.stderr));
+  return new TextDecoder().decode(result.stdout).trim();
+}
+
+function deriveCommittedDelta(root: string, from: string, to: string): string[] {
+  return gitText(root, ['diff', '--no-renames', '--name-only', '--diff-filter=ACDMRTUXB', `${from}..${to}`, '--'])
+    .split(/\r?\n/u).filter(Boolean).map(path => path.replace(/\\/gu, '/')).sort();
+}
+
+function deriveAcceptedCommits(root: string, boundary: AcceptedPartitionBoundary): string[] {
+  return gitText(root, ['rev-list', '--reverse', '--ancestry-path', `${boundary.base}..${boundary.terminal}`])
+    .split(/\r?\n/u).filter(Boolean);
+}
+
+function isAncestor(root: string, ancestor: string, descendant: string): boolean {
+  const result = Bun.spawnSync(['git', 'merge-base', '--is-ancestor', ancestor, descendant], {
+    cwd: root,
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  return result.exitCode === 0;
+}
+
+function exactPathSet(left: string[], right: string[]): boolean {
+  return JSON.stringify([...left].sort()) === JSON.stringify([...right].sort());
+}
+
 function selectCpLifecycleSource(projection: Record<string, unknown>, phase: 'PreSync' | 'Readiness'): string {
   const authority = projection.authority as { cpLifecycle: Fixture['authoritative']['cpLifecycle'] };
   const lifecycle = authority.cpLifecycle;
@@ -927,6 +972,11 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     for (const [path, declaredIds] of Object.entries(fullNested)) {
       expect(declaredIds).toEqual(rowIdsForRef(`nested:${path}`));
     }
+    const fullParent = fixture.partition1.fullImplementationChangedFileRequirements.parent;
+    expect(Object.keys(fullParent)).toHaveLength(21);
+    for (const [path, declaredIds] of Object.entries(fullParent)) {
+      expect(declaredIds).toEqual(rowIdsForRef(`parent:${path}`));
+    }
 
     const nestedPartitionFiles = [
       'tests/fixtures/cp061-traceability.json',
@@ -948,6 +998,46 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     expect(Object.keys(fixture.partition1.changedFileRequirements.parent)).toEqual(parentPartitionFiles);
     expect(rowsById.get('T-32')!.status).toBe('implemented');
     expect(rowsById.get('INV-25')!.status).toBe('implemented');
+  });
+
+  test('freezes accepted partition commit boundaries while separating Partition-1 from cumulative maps', () => {
+    const boundaries = fixture.acceptedPartitionCommitBoundaries;
+    const parentP1 = boundaries.parent.partitions[0]!;
+    const parentP3 = boundaries.parent.partitions[1]!;
+    const nestedP1 = boundaries.nested.partitions[0]!;
+    expect(boundaries.parent.partitions.map(item => item.id)).toEqual(['Partition-1', 'Partition-3']);
+    expect(boundaries.nested.partitions.map(item => item.id)).toEqual(['Partition-1', 'Partition-2', 'Partition-3']);
+
+    for (const [root, lane] of [[PARENT_ROOT, boundaries.parent], [ROOT, boundaries.nested]] as const) {
+      expect(lane.acceptedTerminal).toBe(lane.partitions.at(-1)!.terminal);
+      expect(isAncestor(root, lane.acceptedTerminal, 'HEAD')).toBe(true);
+      for (let index = 0; index < lane.partitions.length; index++) {
+        const boundary = lane.partitions[index]!;
+        expect(boundary.base).toMatch(/^[0-9a-f]{40}$/u);
+        expect(boundary.terminal).toMatch(/^[0-9a-f]{40}$/u);
+        expect(boundary.commits.at(-1)).toBe(boundary.terminal);
+        expect(deriveAcceptedCommits(root, boundary)).toEqual(boundary.commits);
+        if (index > 0) expect(boundary.base).toBe(lane.partitions[index - 1]!.terminal);
+      }
+    }
+
+    const expectedParentP1 = Object.keys(fixture.partition1.changedFileRequirements.parent).sort();
+    const expectedParentFull = Object.keys(fixture.partition1.fullImplementationChangedFileRequirements.parent).sort();
+    const actualParentP1 = deriveCommittedDelta(PARENT_ROOT, parentP1.base, parentP1.terminal);
+    const actualParentP3 = deriveCommittedDelta(PARENT_ROOT, parentP3.base, parentP3.terminal);
+    const actualParentFull = deriveCommittedDelta(PARENT_ROOT, fixture.partition1.diffBaselines.parent, 'HEAD');
+    expect(actualParentP1).toEqual(expectedParentP1);
+    expect(actualParentP3).toHaveLength(17);
+    expect(actualParentP3.every(path => !actualParentP1.includes(path))).toBe(true);
+    expect(actualParentFull).toEqual(expectedParentFull);
+    expect(exactPathSet([...actualParentP1, ...actualParentP3], actualParentFull)).toBe(true);
+    expect(exactPathSet([...actualParentP1, 'sams-opencode-config/unapproved-extra.md'], expectedParentP1)).toBe(false);
+    expect(exactPathSet([...actualParentFull, 'sams-opencode-config/unapproved-extra.md'], expectedParentFull)).toBe(false);
+
+    const expectedNestedP1 = Object.keys(fixture.partition1.changedFileRequirements.nested).sort();
+    const expectedNestedFull = Object.keys(fixture.partition1.fullImplementationChangedFileRequirements.nested).sort();
+    expect(deriveCommittedDelta(ROOT, nestedP1.base, nestedP1.terminal)).toEqual(expectedNestedP1);
+    expect(deriveCommittedDelta(ROOT, fixture.partition1.diffBaselines.nested, 'HEAD')).toEqual(expectedNestedFull);
   });
 
   test('treats heads and Stage2B locks as data while binding the local T-30 test to fixture anchors', () => {
@@ -1314,6 +1404,12 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     }
 
     const storedReceiptDigest = canonicalSha256(fixture.preSyncProjection);
+    expect(storedReceiptDigest).toBe('804b1f2fb077b754996c40e875cf532167f9d2449a491a383949c8be6e45673b');
+    expect(JSON.stringify(fixture.preSyncProjection)).not.toContain('acceptedPartitionCommitBoundaries');
+    const receiptBytes = readFileSync(localQualifiedPath(fixture.preSyncEvidenceContract.path));
+    expect(createHash('sha256').update(receiptBytes).digest('hex')).toBe('02a69cf627b65d58ceda5f497f92f449dae53bbc7553b1279fca067b1b4af2c4');
+    const receipt = JSON.parse(receiptBytes.toString('utf8')) as { immutableProjectionSha256: string };
+    expect(receipt.immutableProjectionSha256).toBe(storedReceiptDigest);
     expect((fixture.preSyncProjection.activeSurfaceScannerBinding as Record<string, unknown>)).toEqual(buildActiveSurfaceScannerBinding(fixture));
     expect((fixture.preSyncProjection.activeSurfaceScannerBinding as Record<string, unknown>).surfaceCount).toBe(117);
     expect((fixture.preSyncProjection.authority as Record<string, unknown>).cpLifecycle).toEqual(fixture.authoritative.cpLifecycle);
