@@ -4,6 +4,7 @@ import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 
 const ROOT = resolve(import.meta.dir, '../..');
+const PARENT_ROOT = resolve(ROOT, '..');
 const FIXTURE_PATH = resolve(ROOT, 'tests/fixtures/cp061-traceability.json');
 
 type Status = 'implemented' | 'inherited-reverified' | 'split-live-gate' | 'deferred-pre-sync';
@@ -383,6 +384,18 @@ function parseQualifiedRef(ref: string): { repo: string; path: string } {
     throw new Error(`Invalid traceability ref: ${ref}`);
   }
   return { repo, path };
+}
+
+function localQualifiedPath(ref: string): string {
+  const parsed = parseQualifiedRef(ref);
+  const root = parsed.repo === 'nested' ? ROOT : parsed.repo === 'parent' ? PARENT_ROOT : null;
+  if (!root) throw new Error(`Cannot locally dereference traceability ref: ${ref}`);
+  const candidate = resolve(root, parsed.path);
+  const local = relative(root, candidate);
+  if (local === '..' || local.startsWith(`..${sep}`) || isAbsolute(local)) {
+    throw new Error(`Traceability ref escapes ${parsed.repo}: ${ref}`);
+  }
+  return candidate;
 }
 
 function nestedPath(ref: string): string | null {
@@ -1510,5 +1523,97 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
       .toContain('nested:src/templates/skills/sams-state-update/SKILL.md');
     expect(rowsById.get('C-11')!.implementationFiles).toContain('deployed:command/project-state-evolve.md');
     expect(rowsById.get('T-33')!.implementationFiles).toContain('parent:Artifacts_Agents/SPEC-SAMS.md');
+  });
+});
+
+describe('CP-061 canonical-to-staging synchronization contract', () => {
+  test('four system layers and all fixture-declared managed assets are byte-identical in staging', () => {
+    for (const layer of ['base', 'state-update', 'setup', 'onboarding']) {
+      const canonical = resolve(ROOT, 'src', 'prompts', 'system-instructions', `${layer}.md`);
+      const staging = resolve(PARENT_ROOT, 'sams-opencode-config', 'system-instructions', `${layer}.md`);
+      expect(existsSync(canonical)).toBe(true);
+      expect(existsSync(staging)).toBe(true);
+      expect(Buffer.compare(readFileSync(canonical), readFileSync(staging))).toBe(0);
+    }
+
+    expect(fixture.managedAssetThreeLocationMap).toHaveLength(9);
+    for (const asset of fixture.managedAssetThreeLocationMap) {
+      expect(asset.canonical.startsWith('nested:')).toBe(true);
+      expect(asset.staging.startsWith('parent:')).toBe(true);
+      const canonical = localQualifiedPath(asset.canonical);
+      const staging = localQualifiedPath(asset.staging);
+      expect(existsSync(canonical)).toBe(true);
+      expect(existsSync(staging)).toBe(true);
+      expect(Buffer.compare(readFileSync(canonical), readFileSync(staging))).toBe(0);
+    }
+
+    const manager = fixture.managedAssetThreeLocationMap.find(asset => asset.id === 'state-manager');
+    expect(manager).toBeDefined();
+    for (const ref of [manager!.canonical, manager!.staging]) {
+      expect(read(localQualifiedPath(ref)).split('\n').filter(line => line.startsWith('model:'))).toEqual([
+        'model: openai/gpt-5.5',
+      ]);
+    }
+
+    const localIdentitySkillRefs = fixture.identitySkillAbsence.filter(
+      ref => ref.startsWith('nested:') || ref.startsWith('parent:'),
+    );
+    expect(localIdentitySkillRefs).toHaveLength(2);
+    for (const ref of localIdentitySkillRefs) expect(existsSync(localQualifiedPath(ref))).toBe(false);
+  });
+
+  test('staging operator documents state the adopted, migration, fallback, and updater transition contract', () => {
+    const stagingRoot = resolve(PARENT_ROOT, 'sams-opencode-config');
+    const installation = read(resolve(stagingRoot, 'installation.md'));
+    const initialMigration = read(resolve(stagingRoot, 'initial-migration.md'));
+    const rollback = read(resolve(stagingRoot, 'rollback.md'));
+    const stateManagement = read(resolve(stagingRoot, 'AGENTS-sections', 'state-management.md'));
+    const activeOperatorDocs = [installation, initialMigration, rollback, stateManagement].join('\n');
+
+    for (const content of [installation, initialMigration, rollback, stateManagement]) {
+      expect(content).toMatch(/exact `migration_status='adopted'`/iu);
+      expect(content).toContain('`state_source` is compatibility metadata only');
+      expect(content).toMatch(/state-manager is (?:[^.\n]+ and )?(?:the )?sole markdown-state writer/iu);
+    }
+
+    expect(installation).toMatch(/four dynamically delivered system layers/iu);
+    for (const layer of ['Base', 'State-update', 'Setup', 'Onboarding']) expect(installation).toContain(layer);
+    expect(installation).toContain('nine managed installer assets');
+    expect(installation).toContain('skills/sams-backup-restore/SKILL.md');
+    expect(installation).toContain('skills/sams-state-update/references/working-model-curation.md');
+    expect(installation).toContain('CP-039 write-tool restrictions apply whether `hook_enabled` is `true` or `false`');
+    expect(installation).toContain('replacement-first State-Updater retirement sequence');
+
+    expect(initialMigration).toContain('State Transition Hold');
+    expect(initialMigration).toContain('PASS — adopted validation succeeds');
+    expect(initialMigration).toContain('FAIL — governed status write available');
+    expect(initialMigration).toContain('FAIL — governed status write unavailable');
+    expect(initialMigration).toContain('Do not create markdown state for a confirmed fresh project with no legacy source');
+    expect(initialMigration).toContain('CP-060 Rev12 is complete and `APPLIED`');
+
+    for (const mode of ['`markdown_legacy`', '`markdown_emergency`', '`explicit_dual_write`']) {
+      expect(rollback).toContain(mode);
+      expect(stateManagement).toContain(mode);
+    }
+    expect(rollback).toContain('Missing SAMS injection alone is not fallback authority');
+    expect(rollback).toContain('Exceptional authority ambiguity fails closed');
+    expect(rollback).toContain('CP-039 write-tool restrictions remain enforced when `hook_enabled=false`');
+
+    expect(stateManagement).toMatch(/Adopted projects/iu);
+    expect(stateManagement).toMatch(/Unmigrated projects/iu);
+    expect(stateManagement).toMatch(/Confirmed fresh projects/iu);
+    expect(stateManagement).toContain('## State Management — Pre-SAMS');
+    expect(stateManagement).toContain('State updates go through `state-manager` using `markdown_legacy`');
+    expect(stateManagement).toContain('Only manifest-listed project paths may be transformed');
+    expect(stateManagement).toContain('State Transition Hold');
+    expect(stateManagement).toContain('Do not remove State-Updater in this staging-only partition');
+
+    expect(activeOperatorDocs).not.toMatch(/(?:^|\n)\s*(?:[-*]|\d+\.)?\s*(?:task|use|invoke) (?:the )?State-Updater\b|via state-updater/iu);
+    expect(activeOperatorDocs).not.toMatch(/fallback activates automatically/iu);
+    expect(activeOperatorDocs).not.toMatch(/state_source\s*=\s*['"](?:markdown|sams)['"]/iu);
+    expect(activeOperatorDocs).not.toContain('Which system is the source of truth');
+    expect(activeOperatorDocs).not.toMatch(/resume using `?project-state\.md`? for state management/iu);
+    expect(activeOperatorDocs).not.toMatch(/continue state management via markdown files/iu);
+    expect(activeOperatorDocs).not.toMatch(/^\s*git add\s+(?:-A|\.|\*)\s*$/gimu);
   });
 });
