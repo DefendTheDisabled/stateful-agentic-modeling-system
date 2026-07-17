@@ -1,7 +1,11 @@
 import { describe, expect, test } from 'bun:test';
-import { readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import * as ts from 'typescript';
+import { SAMS_WRITE_TOOLS } from '../../src/constants.js';
+import { shutdownPlugin } from '../../src/plugin/index.js';
+import { invokeTestSamsPlugin } from '../fixtures/plugin-test-helpers.js';
 import {
   buildIsolatedProcessEnvironment,
   createIsolationLayout,
@@ -217,6 +221,41 @@ describe('CP-061 T-30 nested test-environment boundary', () => {
     expect(ACCEPTED_STAGE2B.path).toBe('sams-test-env/v2');
     expect(ACCEPTED_STAGE2B.artifact).toMatch(/^sams-test-env\/v2\/artifacts\/[a-z0-9-]+$/iu);
     expect(ACCEPTED_STAGE2B.compositeSha256).toMatch(/^[0-9a-f]{64}$/u);
+  });
+
+  test('modern samsPlugin always registers CP-039 config authority', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'sams-cp061-config-registration-'));
+    try {
+      const hooks = await invokeTestSamsPlugin({
+        client: null as unknown,
+        project: null as unknown,
+        directory: tempDir,
+        worktree: tempDir,
+        serverUrl: new URL('http://localhost:3000'),
+        $: null as unknown,
+      });
+      const configHook = hooks.config as ((config: any) => Promise<void>) | undefined;
+      expect(configHook).toBeFunction();
+
+      const cfg: any = {
+        hook_enabled: false,
+        agent: { 'state-manager': {}, 'principal-opus': {} },
+      };
+      await configHook!(cfg);
+
+      for (const tool of SAMS_WRITE_TOOLS) {
+        expect(cfg.permission[tool]).toBe('deny');
+        expect(cfg.agent['state-manager'].permission[tool]).toBe('allow');
+      }
+    } finally {
+      shutdownPlugin();
+      try {
+        rmSync(tempDir, { recursive: true, force: true });
+      } catch {
+        // Windows can retain a transient SQLite handle after shutdown. The
+        // process-scoped isolation root is removed by the harness teardown.
+      }
+    }
   });
 
   test('environment guard detects wholesale, destructured, child-process, and indirect mutations', () => {

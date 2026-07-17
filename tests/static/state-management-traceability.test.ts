@@ -543,9 +543,18 @@ function deriveNestedWorktreeDelta(): string[] {
 }
 
 function deriveNestedPartition1Delta(): string[] {
-  const worktree = deriveNestedWorktreeDelta();
-  if (worktree.length > 0) return worktree;
-  const result = Bun.spawnSync(['git', 'show', '--format=', '--no-renames', '--name-only', 'HEAD'], {
+  const addition = Bun.spawnSync([
+    'git', 'log', '--diff-filter=A', '--format=%H', '--', 'tests/fixtures/cp061-traceability.json',
+  ], {
+    cwd: ROOT,
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  if (addition.exitCode !== 0) throw new Error(new TextDecoder().decode(addition.stderr));
+  const commits = new TextDecoder().decode(addition.stdout).split(/\r?\n/u).filter(Boolean);
+  if (commits.length !== 1) throw new Error(`Expected one Partition-1 fixture-add commit, found ${commits.length}`);
+
+  const result = Bun.spawnSync(['git', 'show', '--format=', '--no-renames', '--name-only', commits[0]], {
     cwd: ROOT,
     stdout: 'pipe',
     stderr: 'pipe',
