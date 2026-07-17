@@ -5,6 +5,7 @@ import { describe, expect, test } from 'bun:test';
 
 const ROOT = resolve(import.meta.dir, '../..');
 const PARENT_ROOT = resolve(ROOT, '..');
+const DEPLOYED_ROOT = resolve(PARENT_ROOT, '..', 'test-home', 'config', 'opencode');
 const FIXTURE_PATH = resolve(ROOT, 'tests/fixtures/cp061-traceability.json');
 
 type Status = 'implemented' | 'inherited-reverified' | 'split-live-gate' | 'deferred-pre-sync';
@@ -89,6 +90,7 @@ interface AcceptedPartitionBoundary {
   base: string;
   commits: string[];
   terminal: string;
+  changedPaths?: string[];
 }
 
 interface AcceptedPartitionLane {
@@ -114,6 +116,7 @@ interface Fixture {
   acceptedPartitionCommitBoundaries: {
     parent: AcceptedPartitionLane;
     nested: AcceptedPartitionLane;
+    deployed: AcceptedPartitionLane;
   };
   immutableStage2B: Record<string, string>;
   managedAssetThreeLocationMap: Array<{ id: string; canonical: string; staging: string; deployed: string }>;
@@ -621,6 +624,46 @@ function exactPathSet(left: string[], right: string[]): boolean {
   return JSON.stringify([...left].sort()) === JSON.stringify([...right].sort());
 }
 
+interface AcceptedDeployedBoundaryRuntimeState {
+  observedBase: string;
+  observedTerminal: string;
+  actualCommits: string[];
+  actualChangedPaths: string[];
+  currentHead: string;
+  baseAncestorOfTerminal: boolean;
+  headDescendsTerminal: boolean;
+  scopedIndexClean: boolean;
+  scopedWorktreeClean: boolean;
+}
+
+function validateAcceptedDeployedBoundary(
+  boundary: AcceptedPartitionBoundary,
+  state: AcceptedDeployedBoundaryRuntimeState,
+): string[] {
+  const errors: string[] = [];
+  if (boundary.id !== 'Partition-4') errors.push('wrong-partition-id');
+  if (boundary.base !== state.observedBase) errors.push('wrong-start');
+  if (boundary.terminal !== state.observedTerminal || boundary.commits.at(-1) !== boundary.terminal) errors.push('wrong-tip');
+  if (!exactPathSet(boundary.commits, state.actualCommits)) errors.push('wrong-commit-sequence');
+  if (!state.baseAncestorOfTerminal) errors.push('wrong-ancestry');
+  if (!/^[0-9a-f]{40}$/u.test(state.currentHead) || !state.headDescendsTerminal) errors.push('current-head-before-tip');
+  if (!boundary.changedPaths || !exactPathSet(boundary.changedPaths, state.actualChangedPaths)) errors.push('wrong-paths');
+  if (!state.scopedIndexClean) errors.push('dirty-index');
+  if (!state.scopedWorktreeClean) errors.push('dirty-worktree');
+  return errors;
+}
+
+function deriveScopedDirtyPaths(root: string, paths: string[]): { index: string[]; worktree: string[] } {
+  const run = (args: string[]): string[] => gitText(root, args)
+    .split(/\r?\n/u).filter(Boolean).map(path => path.replace(/\\/gu, '/'));
+  const index = run(['diff', '--no-renames', '--cached', '--name-only', '--', ...paths]);
+  const worktree = new Set([
+    ...run(['diff', '--no-renames', '--name-only', '--', ...paths]),
+    ...run(['ls-files', '--others', '--exclude-standard', '--', ...paths]),
+  ]);
+  return { index: [...new Set(index)].sort(), worktree: [...worktree].sort() };
+}
+
 function selectCpLifecycleSource(projection: Record<string, unknown>, phase: 'PreSync' | 'Readiness'): string {
   const authority = projection.authority as { cpLifecycle: Fixture['authoritative']['cpLifecycle'] };
   const lifecycle = authority.cpLifecycle;
@@ -1000,15 +1043,21 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     expect(rowsById.get('INV-25')!.status).toBe('implemented');
   });
 
-  test('freezes accepted partition commit boundaries while separating Partition-1 from cumulative maps', () => {
+  test('validates accepted partition commit boundaries against live Git while freezing Partition-1 maps', () => {
     const boundaries = fixture.acceptedPartitionCommitBoundaries;
     const parentP1 = boundaries.parent.partitions[0]!;
     const parentP3 = boundaries.parent.partitions[1]!;
     const nestedP1 = boundaries.nested.partitions[0]!;
+    const deployedP4 = boundaries.deployed.partitions[0]!;
     expect(boundaries.parent.partitions.map(item => item.id)).toEqual(['Partition-1', 'Partition-3']);
     expect(boundaries.nested.partitions.map(item => item.id)).toEqual(['Partition-1', 'Partition-2', 'Partition-3']);
+    expect(boundaries.deployed.partitions.map(item => item.id)).toEqual(['Partition-4']);
 
-    for (const [root, lane] of [[PARENT_ROOT, boundaries.parent], [ROOT, boundaries.nested]] as const) {
+    for (const [root, lane] of [
+      [PARENT_ROOT, boundaries.parent],
+      [ROOT, boundaries.nested],
+      [DEPLOYED_ROOT, boundaries.deployed],
+    ] as const) {
       expect(lane.acceptedTerminal).toBe(lane.partitions.at(-1)!.terminal);
       expect(isAncestor(root, lane.acceptedTerminal, 'HEAD')).toBe(true);
       for (let index = 0; index < lane.partitions.length; index++) {
@@ -1038,6 +1087,72 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     const expectedNestedFull = Object.keys(fixture.partition1.fullImplementationChangedFileRequirements.nested).sort();
     expect(deriveCommittedDelta(ROOT, nestedP1.base, nestedP1.terminal)).toEqual(expectedNestedP1);
     expect(deriveCommittedDelta(ROOT, fixture.partition1.diffBaselines.nested, 'HEAD')).toEqual(expectedNestedFull);
+
+    const deployedDirty = deriveScopedDirtyPaths(DEPLOYED_ROOT, deployedP4.changedPaths!);
+    const deployedState: AcceptedDeployedBoundaryRuntimeState = {
+      observedBase: deployedP4.base,
+      observedTerminal: gitText(DEPLOYED_ROOT, ['rev-parse', deployedP4.terminal]),
+      actualCommits: deriveAcceptedCommits(DEPLOYED_ROOT, deployedP4),
+      actualChangedPaths: deriveCommittedDelta(DEPLOYED_ROOT, deployedP4.base, deployedP4.terminal),
+      currentHead: gitText(DEPLOYED_ROOT, ['rev-parse', 'HEAD']),
+      baseAncestorOfTerminal: isAncestor(DEPLOYED_ROOT, deployedP4.base, deployedP4.terminal),
+      headDescendsTerminal: isAncestor(DEPLOYED_ROOT, deployedP4.terminal, 'HEAD'),
+      scopedIndexClean: deployedDirty.index.length === 0,
+      scopedWorktreeClean: deployedDirty.worktree.length === 0,
+    };
+    expect(deployedP4.base).toBe(fixture.authoritative.partition1StartHeads.deployed);
+    expect(deployedP4.changedPaths).toHaveLength(27);
+    expect(validateAcceptedDeployedBoundary(deployedP4, deployedState)).toEqual([]);
+  });
+
+  test('hermetically rejects deployed boundary tip/path/ancestry/head/cleanliness drift and separates cumulative scope', () => {
+    const deployedP4 = fixture.acceptedPartitionCommitBoundaries.deployed.partitions[0]!;
+    const deployedState: AcceptedDeployedBoundaryRuntimeState = {
+      observedBase: deployedP4.base,
+      observedTerminal: deployedP4.terminal,
+      actualCommits: [...deployedP4.commits],
+      actualChangedPaths: [...deployedP4.changedPaths!],
+      currentHead: deployedP4.terminal,
+      baseAncestorOfTerminal: true,
+      headDescendsTerminal: true,
+      scopedIndexClean: true,
+      scopedWorktreeClean: true,
+    };
+    expect(validateAcceptedDeployedBoundary(deployedP4, deployedState)).toEqual([]);
+    const wrongTip = { ...deployedP4, terminal: deployedP4.base };
+    expect(validateAcceptedDeployedBoundary(wrongTip, deployedState)).toContain('wrong-tip');
+    expect(validateAcceptedDeployedBoundary(deployedP4, {
+      ...deployedState,
+      actualChangedPaths: deployedState.actualChangedPaths.slice(1),
+    })).toContain('wrong-paths');
+    expect(validateAcceptedDeployedBoundary(deployedP4, {
+      ...deployedState,
+      baseAncestorOfTerminal: false,
+    })).toContain('wrong-ancestry');
+    expect(validateAcceptedDeployedBoundary(deployedP4, {
+      ...deployedState,
+      headDescendsTerminal: false,
+    })).toContain('current-head-before-tip');
+    expect(validateAcceptedDeployedBoundary(deployedP4, {
+      ...deployedState,
+      scopedWorktreeClean: false,
+    })).toContain('dirty-worktree');
+
+    const deployedFinalScope = fixture.futureDiffScope.externalOwnerScopes.find(scope => scope.owner === 'deployed')!;
+    const partitionPaths = deployedP4.changedPaths!;
+    const finalOnlyPaths = deployedFinalScope.baselineToFinalPaths.filter(path => !partitionPaths.includes(path)).sort();
+    expect(deployedFinalScope.baselineHead).toBe(deployedP4.base);
+    expect(deployedFinalScope.baselineToFinalPaths).toHaveLength(31);
+    expect(partitionPaths.every(path => deployedFinalScope.baselineToFinalPaths.includes(path))).toBe(true);
+    expect(finalOnlyPaths).toEqual([
+      'agent/state-updater.md',
+      'icm.jsonc',
+      'opencode.json',
+      'skills/sams-state-update/references/working-model-curation.md',
+    ]);
+    expect(exactPathSet(partitionPaths, deployedFinalScope.baselineToFinalPaths)).toBe(false);
+    expect(rowsById.get('C-12')!.status).toBe('deferred-pre-sync');
+    expect(fixture.currentExpectedPreSyncGapIds).toContain('C-12');
   });
 
   test('treats heads and Stage2B locks as data while binding the local T-30 test to fixture anchors', () => {
