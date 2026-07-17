@@ -98,6 +98,62 @@ interface AcceptedPartitionLane {
   partitions: AcceptedPartitionBoundary[];
 }
 
+interface AcceptedAdjacentCommitBoundary extends AcceptedPartitionBoundary {
+  owner: 'parent';
+  changedPaths: string[];
+  observedCurrentHeadAtAcceptance: string;
+  diffMode: 'no-renames';
+  currentHeadPolicy: 'terminal-or-descendant';
+  requireScopedIndexClean: boolean;
+  requireScopedWorktreeClean: boolean;
+  requirePostTerminalPathStability: boolean;
+  cp061CumulativeParentTerminal: string;
+  scopeSeparation: {
+    cp061ImplementationMembership: boolean;
+    cp061RowsGapsMapsMembership: boolean;
+    cp061FinalScopeMembership: boolean;
+    preSyncProjectionMembership: boolean;
+  };
+}
+
+interface AdjacentFollowOn {
+  logicalId: string;
+  title: string;
+  status: string;
+  disposition: string;
+  implementationApproved: boolean;
+  owner: {
+    project: string;
+    subsystem: string;
+    implementationLead: string;
+    sequence: string;
+    approvalGate: string;
+  };
+  introducingCommit: string;
+  cpPath: string;
+  acceptedEvidenceBasis: Array<{
+    kind: string;
+    scope: string;
+    establishes: string[];
+  }>;
+  rejectedEvidence: Array<{
+    source: string;
+    status: string;
+    reason: string;
+    maySupportClaims: boolean;
+  }>;
+  disclaimer: {
+    boundRequirementIds: string[];
+    classification: string;
+    proves: string[];
+    doesNotProve: string[];
+  };
+  nonClaims: string[];
+  escalationTriggers: string[];
+  traceabilitySurfaces: string[];
+  acceptedCommitBoundary: AcceptedAdjacentCommitBoundary;
+}
+
 interface Fixture {
   schemaVersion: number;
   authoritative: {
@@ -113,6 +169,7 @@ interface Fixture {
     preContractBaselines: Record<string, string>;
     partition1StartHeads: Record<string, string>;
   };
+  adjacentFollowOns: AdjacentFollowOn[];
   acceptedPartitionCommitBoundaries: {
     parent: AcceptedPartitionLane;
     nested: AcceptedPartitionLane;
@@ -601,8 +658,8 @@ function gitText(root: string, args: string[]): string {
   return new TextDecoder().decode(result.stdout).trim();
 }
 
-function deriveCommittedDelta(root: string, from: string, to: string): string[] {
-  return gitText(root, ['diff', '--no-renames', '--name-only', '--diff-filter=ACDMRTUXB', `${from}..${to}`, '--'])
+function deriveCommittedDelta(root: string, from: string, to: string, paths: string[] = []): string[] {
+  return gitText(root, ['diff', '--no-renames', '--name-only', '--diff-filter=ACDMRTUXB', `${from}..${to}`, '--', ...paths])
     .split(/\r?\n/u).filter(Boolean).map(path => path.replace(/\\/gu, '/')).sort();
 }
 
@@ -634,6 +691,40 @@ interface AcceptedDeployedBoundaryRuntimeState {
   headDescendsTerminal: boolean;
   scopedIndexClean: boolean;
   scopedWorktreeClean: boolean;
+}
+
+interface AcceptedAdjacentBoundaryRuntimeState extends AcceptedDeployedBoundaryRuntimeState {
+  pathTrackedAtHead: boolean;
+  postTerminalPathStable: boolean;
+}
+
+function validateAcceptedAdjacentBoundary(
+  boundary: AcceptedAdjacentCommitBoundary,
+  state: AcceptedAdjacentBoundaryRuntimeState,
+): string[] {
+  const errors: string[] = [];
+  if (boundary.id !== 'CP-064-adjacent-proposal' || boundary.owner !== 'parent') errors.push('wrong-boundary-id-or-owner');
+  if (boundary.base !== state.observedBase) errors.push('wrong-start');
+  if (boundary.terminal !== state.observedTerminal || boundary.commits.at(-1) !== boundary.terminal) errors.push('wrong-tip');
+  if (JSON.stringify(boundary.commits) !== JSON.stringify(state.actualCommits)) errors.push('wrong-commit-sequence');
+  if (!state.baseAncestorOfTerminal) errors.push('wrong-ancestry');
+  if (!/^[0-9a-f]{40}$/u.test(state.currentHead) || !state.headDescendsTerminal) errors.push('current-head-before-tip');
+  if (!exactPathSet(boundary.changedPaths, state.actualChangedPaths)) errors.push('wrong-paths');
+  if (!state.scopedIndexClean) errors.push('dirty-index');
+  if (!state.scopedWorktreeClean) errors.push('dirty-worktree');
+  if (!state.pathTrackedAtHead) errors.push('cp-path-untracked');
+  if (!state.postTerminalPathStable) errors.push('post-terminal-path-drift');
+  if (boundary.observedCurrentHeadAtAcceptance !== boundary.terminal
+    || boundary.diffMode !== 'no-renames'
+    || boundary.currentHeadPolicy !== 'terminal-or-descendant'
+    || !boundary.requireScopedIndexClean
+    || !boundary.requireScopedWorktreeClean
+    || !boundary.requirePostTerminalPathStability
+    || boundary.cp061CumulativeParentTerminal !== boundary.base) {
+    errors.push('wrong-boundary-contract');
+  }
+  if (Object.values(boundary.scopeSeparation).some(Boolean)) errors.push('cp061-scope-conflation');
+  return errors;
 }
 
 function validateAcceptedDeployedBoundary(
@@ -1049,6 +1140,7 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     const parentP3 = boundaries.parent.partitions[1]!;
     const nestedP1 = boundaries.nested.partitions[0]!;
     const deployedP4 = boundaries.deployed.partitions[0]!;
+    const adjacentBoundary = fixture.adjacentFollowOns[0]!.acceptedCommitBoundary;
     expect(boundaries.parent.partitions.map(item => item.id)).toEqual(['Partition-1', 'Partition-3']);
     expect(boundaries.nested.partitions.map(item => item.id)).toEqual(['Partition-1', 'Partition-2', 'Partition-3']);
     expect(boundaries.deployed.partitions.map(item => item.id)).toEqual(['Partition-4']);
@@ -1074,12 +1166,18 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     const expectedParentFull = Object.keys(fixture.partition1.fullImplementationChangedFileRequirements.parent).sort();
     const actualParentP1 = deriveCommittedDelta(PARENT_ROOT, parentP1.base, parentP1.terminal);
     const actualParentP3 = deriveCommittedDelta(PARENT_ROOT, parentP3.base, parentP3.terminal);
-    const actualParentFull = deriveCommittedDelta(PARENT_ROOT, fixture.partition1.diffBaselines.parent, 'HEAD');
+    const actualParentFull = deriveCommittedDelta(
+      PARENT_ROOT,
+      fixture.partition1.diffBaselines.parent,
+      adjacentBoundary.cp061CumulativeParentTerminal,
+    );
     expect(actualParentP1).toEqual(expectedParentP1);
     expect(actualParentP3).toHaveLength(17);
     expect(actualParentP3.every(path => !actualParentP1.includes(path))).toBe(true);
     expect(actualParentFull).toEqual(expectedParentFull);
     expect(exactPathSet([...actualParentP1, ...actualParentP3], actualParentFull)).toBe(true);
+    expect(adjacentBoundary.cp061CumulativeParentTerminal).toBe(adjacentBoundary.base);
+    expect(adjacentBoundary.changedPaths.every(path => !actualParentFull.includes(path))).toBe(true);
     expect(exactPathSet([...actualParentP1, 'sams-opencode-config/unapproved-extra.md'], expectedParentP1)).toBe(false);
     expect(exactPathSet([...actualParentFull, 'sams-opencode-config/unapproved-extra.md'], expectedParentFull)).toBe(false);
 
@@ -1153,6 +1251,272 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     expect(exactPathSet(partitionPaths, deployedFinalScope.baselineToFinalPaths)).toBe(false);
     expect(rowsById.get('C-12')!.status).toBe('deferred-pre-sync');
     expect(fixture.currentExpectedPreSyncGapIds).toContain('C-12');
+  });
+
+  test('records proposed CP-064 as a spatial-only adjacent follow-on without changing CP-061 rows, gaps, or projection', () => {
+    expect(fixture.adjacentFollowOns).toHaveLength(1);
+    const followOn = fixture.adjacentFollowOns[0]!;
+    expect(followOn.logicalId).toBe('CP-064');
+    expect(followOn.title).toBe('SAMS Test-Harness Lifecycle Supervision');
+    expect(followOn.status).toBe('proposed');
+    expect(followOn.disposition).toBe('deferred');
+    expect(followOn.implementationApproved).toBe(false);
+    expect(followOn.owner).toEqual({
+      project: 'state-model',
+      subsystem: 'SAMS',
+      implementationLead: 'Principal',
+      sequence: 'after-CP-061',
+      approvalGate: 'explicit-user-approval',
+    });
+    expect(followOn.introducingCommit).toBe('ac0438fb1b3dc4cb407e7e35dc4d2d7bf1db1239');
+    expect(followOn.cpPath).toBe('parent:Artifacts_Agents/proposal/pending/CP-064-sams-test-harness-lifecycle-supervision.md');
+    expect(followOn.acceptedCommitBoundary).toEqual({
+      id: 'CP-064-adjacent-proposal',
+      owner: 'parent',
+      base: '70b341b6d364ed0aac377ae7432859fa2a53f484',
+      commits: ['baecbfab54ebea23cdd5c26b0dc3002336e3a715'],
+      terminal: 'baecbfab54ebea23cdd5c26b0dc3002336e3a715',
+      observedCurrentHeadAtAcceptance: 'baecbfab54ebea23cdd5c26b0dc3002336e3a715',
+      changedPaths: ['Artifacts_Agents/proposal/pending/CP-064-sams-test-harness-lifecycle-supervision.md'],
+      diffMode: 'no-renames',
+      currentHeadPolicy: 'terminal-or-descendant',
+      requireScopedIndexClean: true,
+      requireScopedWorktreeClean: true,
+      requirePostTerminalPathStability: true,
+      cp061CumulativeParentTerminal: '70b341b6d364ed0aac377ae7432859fa2a53f484',
+      scopeSeparation: {
+        cp061ImplementationMembership: false,
+        cp061RowsGapsMapsMembership: false,
+        cp061FinalScopeMembership: false,
+        preSyncProjectionMembership: false,
+      },
+    });
+    expect(followOn.acceptedEvidenceBasis.map(item => item.kind)).toEqual([
+      'source-and-history',
+      'bounded-exact-root-probes',
+    ]);
+    expect(followOn.acceptedEvidenceBasis.every(item => item.scope.trim().length > 40 && item.establishes.length > 0)).toBe(true);
+    expect(followOn.rejectedEvidence).toEqual([{
+      source: 'Associate-Kimi broad Temp-root enumeration/counts',
+      status: 'rejected',
+      reason: "The enumeration violated the user's hard constraint; neither the counts nor conclusions derived from them may support CP-064 or CP-061 claims.",
+      maySupportClaims: false,
+    }]);
+    expect(followOn.disclaimer).toEqual({
+      boundRequirementIds: ['T-30', 'INV-23'],
+      classification: 'spatial-isolation-only',
+      proves: [
+        'disposable per-process XDG/HOME/config/project/SAMS/federation/session paths',
+        'canonical production-path and reparse rejection',
+        'byte-equal candidate configuration copies and pre/post read-only sentinels',
+      ],
+      doesNotProve: [
+        'eventual test-root reclamation',
+        'supervisor-crash recovery',
+        'power-loss recovery',
+        'child-status-preserving cleanup',
+      ],
+    });
+    expect(followOn.nonClaims).toEqual([
+      'No claim that every SAMS test artifact is eventually reclaimed.',
+      'No claim that cleanup runs after child or supervisor crash.',
+      'No claim that cleanup runs during or immediately after power loss.',
+      "No claim that the current exit-97 path preserves the child's original status.",
+      'No claim about the count, age, or provenance of unknown existing temporary roots.',
+    ]);
+    expect(followOn.escalationTriggers).toHaveLength(6);
+
+    const expectedSurfaces = [
+      'parent:Artifacts_Agents/proposal/pending/CP-064-sams-test-harness-lifecycle-supervision.md',
+      'nested:tests/fixtures/cp061-traceability.json',
+      'nested:tests/static/state-management-traceability.test.ts',
+      'parent:Artifacts_Agents/tests/cp061/Invoke-Cp061PreSyncAudit.ps1',
+      'parent:Artifacts_Agents/relay-files/2026-07-16T19-55_report_cp-061-partition-1-traceability.md',
+    ];
+    expect(followOn.traceabilitySurfaces).toEqual(expectedSurfaces);
+    for (const ref of followOn.traceabilitySurfaces) {
+      parseQualifiedRef(ref);
+      expect(existsSync(localQualifiedPath(ref))).toBe(true);
+    }
+
+    const cpPath = localQualifiedPath(followOn.cpPath);
+    const cpRelativePath = parseQualifiedRef(followOn.cpPath).path;
+    const adjacentBoundary = followOn.acceptedCommitBoundary;
+    const adjacentDirty = deriveScopedDirtyPaths(PARENT_ROOT, adjacentBoundary.changedPaths);
+    const adjacentState: AcceptedAdjacentBoundaryRuntimeState = {
+      observedBase: adjacentBoundary.base,
+      observedTerminal: gitText(PARENT_ROOT, ['rev-parse', adjacentBoundary.terminal]),
+      actualCommits: deriveAcceptedCommits(PARENT_ROOT, adjacentBoundary),
+      actualChangedPaths: deriveCommittedDelta(PARENT_ROOT, adjacentBoundary.base, adjacentBoundary.terminal),
+      currentHead: gitText(PARENT_ROOT, ['rev-parse', 'HEAD']),
+      baseAncestorOfTerminal: isAncestor(PARENT_ROOT, adjacentBoundary.base, adjacentBoundary.terminal),
+      headDescendsTerminal: isAncestor(PARENT_ROOT, adjacentBoundary.terminal, 'HEAD'),
+      scopedIndexClean: adjacentDirty.index.length === 0,
+      scopedWorktreeClean: adjacentDirty.worktree.length === 0,
+      pathTrackedAtHead: gitText(PARENT_ROOT, ['ls-files', '--error-unmatch', '--', cpRelativePath]) === cpRelativePath,
+      postTerminalPathStable: deriveCommittedDelta(
+        PARENT_ROOT,
+        adjacentBoundary.terminal,
+        'HEAD',
+        adjacentBoundary.changedPaths,
+      ).length === 0,
+    };
+    expect(validateAcceptedAdjacentBoundary(adjacentBoundary, adjacentState)).toEqual([]);
+    expect(existsSync(cpPath)).toBe(true);
+    const cp = read(cpPath);
+    expect(cp).toMatch(/^# CP-064: SAMS Test-Harness Lifecycle Supervision$/mu);
+    expect(cp).toMatch(/^Author: Associate-GPT 2026-07-17T13:56-06:00$/mu);
+    expect(cp).toMatch(/^\*\*Status\*\*: PROPOSED — pending; implementation NOT APPROVED$/mu);
+    expect(cp).toMatch(/^\*\*Implementation approval\*\*: NOT APPROVED$/mu);
+    expect(cp).toMatch(/^\*\*Owner\*\*: `state-model` \/ nested SAMS$/mu);
+    expect(cp).not.toMatch(/^\*\*Status\*\*:\s*APPLIED\s*$/mu);
+
+    for (const section of [
+      '## 1. Problem Statement',
+      '## 2. Relationship to CP-061 and Deferral Decision',
+      '## 3. Hard Constraints',
+      '## Design Decisions',
+      '## 4. Proposed Architecture',
+      '## 5. Direct Temporary-Root and Invocation Inventory',
+      '## 6. Changes',
+      '## 7. Surfaces Enumeration',
+      '## 8. Acceptance Test Specification',
+      '## 9. Alternatives and Rejections',
+      '## 10. Preservation Table',
+      '## 11. Implementation Order',
+      '## 12. Rollback, Stop Conditions, and Failure Handling',
+      '## 13. Approval Boundary and Current Disposition',
+    ]) expect(cp).toContain(section);
+
+    for (const requiredArchitecture of [
+      'external supervisor',
+      'private namespace',
+      'owner token',
+      'process creation time',
+      'executable identity',
+      'PID reuse',
+      'reparse',
+      'hardlink',
+      'same-volume quarantine',
+      'bounded retry',
+      'removal record',
+      'identity-safely prove',
+      'Child-result and cleanup-result precedence',
+      'No broad temporary-root operation',
+      'No unknown deletion',
+      'Actor-specific liveness is mandatory',
+      'inherited authenticated parent-child channel',
+      'bootstrap-only mode',
+      'durably publish `CHILD_LAUNCHED`',
+      'publication/acknowledgement race matrix',
+    ]) expect(cp.toLowerCase()).toContain(requiredArchitecture.toLowerCase());
+
+    const designDecisions = cp.match(/(?:^|\n)## Design Decisions\n(?<body>[\s\S]*?)(?=\n---\n\n## 4\. Proposed Architecture)/u)?.groups?.body;
+    expect(designDecisions).toBeDefined();
+    for (let id = 1; id <= 8; id++) expect(designDecisions).toContain(`D-${String(id).padStart(2, '0')} —`);
+    for (const decisionField of ['Approval choice', 'Recommendation', 'Rationale', 'Reversal condition']) {
+      expect(designDecisions).toContain(decisionField);
+    }
+    for (const decisionSubject of [
+      'Supervisor architecture',
+      'Private namespace',
+      'Liveness distinction',
+      'Generation identity and handshake',
+      'Quarantine and removal records',
+      'Exit precedence',
+      'Direct invocation',
+      'Platform support',
+    ]) expect(designDecisions).toContain(decisionSubject);
+
+    expect(cp).toContain('The exact owning supervisor MAY quarantine or remove its own exact root while the supervisor is still live, but only after the child generation is proven dead and every supervisor-side handle that could retain the root is closed.');
+    expect(cp).toContain('Any external or next-run reclaimer MUST identity-safely prove both the recorded supervisor generation and the recorded child generation dead before quarantine or deletion.');
+    expect(cp).not.toContain('Never delete or quarantine a root while any recorded supervisor or child process generation is live');
+    expect(cp).toContain('The child starts blocked in bootstrap-only mode and MUST NOT create or install the mutable layout before acknowledgement.');
+    expect(cp).toContain('The supervisor durably publishes `CHILD_LAUNCHED` before sending the acknowledgement.');
+    expect(cp).toContain('Timeout, channel loss, mismatch, publication failure, or acknowledgement failure returns a dedicated harness error');
+
+    for (const directRootFile of [
+      'tests/core/federation-registry.test.ts',
+      'tests/migration/agent-identity-structured-only.test.ts',
+      'tests/plugin/index.test.ts',
+      'tests/plugin/tools.test.ts',
+      'tests/plugin/dev-registry.test.ts',
+      'tests/plugin/config.test.ts',
+      'tests/write/cross-project.test.ts',
+      'tests/plugin/compaction-backend.test.ts',
+      'tests/plugin/runtime-readiness.test.ts',
+      'tests/plugin/installer.test.ts',
+      'tests/read/sams-sql-federation.test.ts',
+      'tests/lifecycle/backup.test.ts',
+      'tests/integration/state-management-transition.test.ts',
+      'tests/integration/agent-identity-retirement.test.ts',
+      'tests/integration/agent-identity-cli.test.ts',
+    ]) expect(cp).toContain(`\`${directRootFile}\``);
+    for (let id = 1; id <= 34; id++) expect(cp).toContain(`| AT-${String(id).padStart(2, '0')} |`);
+    expect(cp).toContain('| AT-31 | Child blocked before acknowledgement |');
+    expect(cp).toContain('| AT-32 | Spoofed or mismatched child report |');
+    expect(cp).toContain('| AT-33 | Handshake timeout/channel loss/publication failure |');
+    expect(cp).toContain('| AT-34 | Publication/acknowledgement race matrix |');
+
+    const parentCurrentMap = fixture.partition1.changedFileRequirements.parent;
+    const parentFullMap = fixture.partition1.fullImplementationChangedFileRequirements.parent;
+    const parentFinalScope = fixture.futureDiffScope.externalOwnerScopes.find(scope => scope.owner === 'parent')!;
+    expect(parentCurrentMap[cpRelativePath]).toBeUndefined();
+    expect(parentFullMap[cpRelativePath]).toBeUndefined();
+    expect(parentFinalScope.baselineToFinalPaths).not.toContain(cpRelativePath);
+    expect(rowIdsForRef(followOn.cpPath)).toEqual([]);
+    expect(deriveCommittedDelta(
+      PARENT_ROOT,
+      fixture.partition1.diffBaselines.parent,
+      adjacentBoundary.cp061CumulativeParentTerminal,
+    )).toEqual(Object.keys(parentFullMap).sort());
+
+    const exactGaps = [
+      'C-10', 'C-11', 'C-12', 'C-13', 'C-14', 'C-16', 'C-18', 'C-20',
+      'T-14', 'T-15', 'T-16', 'T-18', 'T-22', 'T-23', 'T-24', 'T-25', 'T-28', 'T-31', 'T-33',
+      'A-01', 'A-02', 'A-03', 'A-04', 'A-05', 'A-06', 'A-07',
+      'INV-03', 'INV-08', 'INV-09', 'INV-10', 'INV-16', 'INV-18', 'INV-19', 'INV-21', 'INV-22', 'INV-24', 'INV-26',
+    ];
+    expect(fixture.rows).toHaveLength(86);
+    expect(fixture.currentExpectedPreSyncGapIds).toEqual(exactGaps);
+    expect(fixture.coreRequirementGapIds).toEqual(exactGaps.filter(id => /^[CT]-/u.test(id)));
+    expect(rowsById.get('T-30')!.status).toBe('inherited-reverified');
+    expect(rowsById.get('INV-23')!.status).toBe('inherited-reverified');
+    expect(buildPreSyncProjection(fixture)).toEqual(fixture.preSyncProjection);
+    expect(canonicalSha256(fixture.preSyncProjection)).toBe('804b1f2fb077b754996c40e875cf532167f9d2449a491a383949c8be6e45673b');
+    expect(JSON.stringify(fixture.preSyncProjection)).not.toContain('CP-064');
+    expect(JSON.stringify(fixture.preSyncProjection)).not.toContain('adjacentFollowOns');
+    expect(JSON.stringify(fixture.preSyncProjection)).not.toContain('acceptedCommitBoundary');
+  });
+
+  test('rejects wrong CP-064 adjacent boundary tip, path, and ancestry without changing CP-061 scope', () => {
+    const boundary = fixture.adjacentFollowOns[0]!.acceptedCommitBoundary;
+    const validState: AcceptedAdjacentBoundaryRuntimeState = {
+      observedBase: boundary.base,
+      observedTerminal: boundary.terminal,
+      actualCommits: [...boundary.commits],
+      actualChangedPaths: [...boundary.changedPaths],
+      currentHead: boundary.terminal,
+      baseAncestorOfTerminal: true,
+      headDescendsTerminal: true,
+      scopedIndexClean: true,
+      scopedWorktreeClean: true,
+      pathTrackedAtHead: true,
+      postTerminalPathStable: true,
+    };
+    expect(validateAcceptedAdjacentBoundary(boundary, validState)).toEqual([]);
+    expect(validateAcceptedAdjacentBoundary(
+      { ...boundary, terminal: boundary.base },
+      validState,
+    )).toContain('wrong-tip');
+    expect(validateAcceptedAdjacentBoundary(boundary, {
+      ...validState,
+      actualChangedPaths: ['Artifacts_Agents/proposal/pending/unapproved-extra.md'],
+    })).toContain('wrong-paths');
+    expect(validateAcceptedAdjacentBoundary(boundary, {
+      ...validState,
+      baseAncestorOfTerminal: false,
+    })).toContain('wrong-ancestry');
   });
 
   test('treats heads and Stage2B locks as data while binding the local T-30 test to fixture anchors', () => {
