@@ -9,7 +9,7 @@
  */
 
 import { Database } from 'bun:sqlite';
-import type { WriteInput, WriteOutput, EmbeddingProvider, EntryType } from '../types.js';
+import type { WriteInput, EmbeddingProvider, EntryType } from '../types.js';
 import { writeEntry } from '../write/tools.js';
 
 // ─── Types ──────────────────────────────────────────────────
@@ -373,8 +373,10 @@ function extractTags(segment: MarkdownSegment): string[] {
  * Create a SAMS entry from a classified segment (§9.4.4).
  *
  * - Uses writeEntry() from write module (AUDN handles dedup on re-run)
- * - Sets actor_type='system', confidence_source='derived'
- * - Tracks run_id in metadata for verification
+ * - Uses the governed CREATE path with confidence_source='derived'
+ * - Persists the closed five-field Markdown source object through the INSERT
+ * - With no SessionContext/delegation, ordinary direct-helper attribution is
+ *   actor_type='agent', actor_id='unknown', with null session fields
  */
 export async function writeMigrationEntry(
   db: Database,
@@ -383,20 +385,6 @@ export async function writeMigrationEntry(
   runId: string,
   embeddingProvider?: EmbeddingProvider | null,
 ): Promise<string> {
-  // Build provenance metadata (§9.1, §9.4.2)
-  const migrationMeta = {
-    migration_source: {
-      file_path: segment.filePath,
-      heading_path: segment.headingHierarchy,
-      line_range: segment.lineRange,
-      migrated_at: new Date().toISOString(),
-      migration_run_id: runId,
-    },
-    segment_type: segment.segmentType,
-    classification_confidence: classification.confidence,
-    classification_reason: classification.reason,
-  };
-
   // Derive title from heading hierarchy or first line
   const title = segment.headingHierarchy.length > 0
     ? segment.headingHierarchy[segment.headingHierarchy.length - 1]
@@ -411,33 +399,17 @@ export async function writeMigrationEntry(
     confidence: classification.confidence,
     confidence_source: 'derived',
     injection_priority: deriveInjectionPriority(classification),
+    migration_source: {
+      file_path: segment.filePath,
+      heading_path: segment.headingHierarchy,
+      line_range: segment.lineRange,
+      migrated_at: new Date().toISOString(),
+      migration_run_id: runId,
+    },
     // Do NOT skip AUDN — it handles incremental re-runs (§9.1 idempotency)
   };
 
   const result = await writeEntry(db, input, embeddingProvider ?? null);
-
-  // Post-write: merge migration provenance into the entry's metadata column.
-  // WriteInput doesn't expose a metadata field — the pipeline builds it internally.
-  // We merge our migration_source into the existing metadata JSON.
-  if (result.action === 'CREATE' && result.entry_id) {
-    try {
-      const row = db.query<{ id: number; metadata: string | null }, [string]>(
-        `SELECT id, metadata FROM state_entries WHERE entry_id = ?`
-      ).get(result.entry_id);
-
-      if (row) {
-        const existingMeta = row.metadata ? JSON.parse(row.metadata) : {};
-        const mergedMeta = { ...existingMeta, ...migrationMeta };
-        // Set actor_type = 'system' for migration entries (FIX-M-MIGRATION-ACTOR)
-        db.run(
-          `UPDATE state_entries SET metadata = ?, actor_type = 'system' WHERE id = ?`,
-          [JSON.stringify(mergedMeta), row.id]
-        );
-      }
-    } catch {
-      // Non-critical — entry was created, metadata merge is best-effort
-    }
-  }
 
   return result.entry_id;
 }

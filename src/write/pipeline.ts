@@ -26,6 +26,14 @@ import { checkAUDN, type AUDNDecision } from './audn.js';
 import { porterStem } from '../utils/porter.js';
 import { samsDebug } from '../core/debug.js';
 
+interface WritePipelineOptions {
+  /** System-generated only after writeEntry has resolved a genuine target route. */
+  crossProjectRouting?: {
+    sourceProjectId?: string;
+    sourceExecutorSessionId?: string;
+  };
+}
+
 
 /**
  * Execute the full write processing pipeline (§4.2).
@@ -51,6 +59,7 @@ export async function processWritePipeline(
   input: WriteInput,
   embeddingProvider: EmbeddingProvider | null,
   sessionContext?: SessionContext,
+  options?: WritePipelineOptions,
 ): Promise<WriteOutput> {
   // ─── Step 1: Validate input ───────────────────────────────────
   if (!input.type) {
@@ -185,11 +194,20 @@ export async function processWritePipeline(
     compact_summary_source: summarySource,
   };
 
-  // Merge cross-project provenance metadata if present (CP-017, Fix-2)
-  // writeEntry() stashes _crossProjectMetadata on the input for cross-project writes
-  const crossProjectMeta = (input as any)?._crossProjectMetadata;
-  if (crossProjectMeta && typeof crossProjectMeta === 'object') {
-    Object.assign(metadata, crossProjectMeta);
+  if (input.migration_source !== undefined) {
+    metadata.migration_source = input.migration_source;
+  }
+
+  // Cross-project metadata is an internal routing result, never caller input.
+  const crossProjectRouting = options?.crossProjectRouting;
+  if (crossProjectRouting) {
+    if (crossProjectRouting.sourceProjectId) {
+      metadata.source_project_id = crossProjectRouting.sourceProjectId;
+    }
+    if (crossProjectRouting.sourceExecutorSessionId) {
+      metadata.source_executor_session_id = crossProjectRouting.sourceExecutorSessionId;
+    }
+    metadata.cross_project = true;
   }
 
   db.exec('BEGIN IMMEDIATE');

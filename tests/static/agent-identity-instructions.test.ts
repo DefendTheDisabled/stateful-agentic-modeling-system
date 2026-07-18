@@ -52,7 +52,8 @@ describe('CP-060 post-success active-skill cleanup', () => {
       expect(content).toContain('archived CP-060 proposal and committed production evidence');
       expect(content).toContain('no CP-060-specific migration skill remains active');
       expect(content).toContain('/sams-calibrated-sqlite-migration');
-      expect(content).toContain("initial ingestion, session bootstrap, and fallback-reconciliation behavior remains unchanged");
+      expect(content).toContain('CP-065 changes only the forward Markdown provenance write path');
+      expect(content).toContain('does not reopen CP-060 or change session-bootstrap, fallback-reconciliation lifecycle, or authority-transition behavior');
       expect(content).not.toContain('/sams-agent-identity-migration');
       expect(content).not.toContain('future execution remains targets/snapshot-bound');
       expect(content).not.toContain('Before requesting approval of a regenerated semantic-plan digest');

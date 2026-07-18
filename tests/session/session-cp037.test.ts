@@ -388,6 +388,70 @@ describe('session_info enhancements', () => {
 // ─── MCP Bridge Session Tools (C-11) ──────────────────────────
 
 describe('MCP bridge session tools', () => {
+  test('CP-065 MCP sams_write schema is generic and executable with exact CREATE provenance', async () => {
+    const tools = createMCPTools({
+      db: samsDb,
+      readDb: samsDb,
+      embeddingProvider: null,
+      sessionDb,
+      projectPath: PROJECT_PATHS.MAIN,
+      federationDb,
+    });
+    const writeTool = tools.find(t => t.name === 'sams_write')!;
+    const schema = writeTool.inputSchema as any;
+    expect(schema.required).toEqual(['type', 'content']);
+    expect(schema.properties.migration_source).toEqual({
+      type: 'object',
+      additionalProperties: true,
+      description: 'Optional Markdown migration source. Load `/state-migration` for the closed contract.',
+    });
+    expect(schema.properties.migration_source.properties).toBeUndefined();
+
+    const migrationSource = {
+      file_path: 'legacy/project-state.md',
+      heading_path: ['Project History', 'MCP'],
+      line_range: [8, 14],
+      migrated_at: '2026-07-18T13:00:00-06:00',
+      migration_run_id: '123e4567-e89b-42d3-a456-426614174000',
+    };
+    const result = await writeTool.handler({
+      type: 'observation',
+      content: 'CP-065 executable MCP migration provenance fixture.',
+      migration_source: migrationSource,
+      skip_audn: true,
+    }) as any;
+    expect(result.action).toBe('CREATE');
+    const row = samsDb.query<{ metadata: string }, [string]>(
+      `SELECT metadata FROM state_entries WHERE entry_id = ?`,
+    ).get(result.entry_id)!;
+    expect(JSON.parse(row.metadata).migration_source).toEqual(migrationSource);
+  });
+
+  test('CP-065 MCP malformed input fails at writeEntry before database work', async () => {
+    let databaseTouched = false;
+    const poisonDb = new Proxy({} as Database, {
+      get() {
+        databaseTouched = true;
+        throw new Error('database touched');
+      },
+    });
+    const tools = createMCPTools({
+      db: poisonDb,
+      readDb: poisonDb,
+      embeddingProvider: null,
+      projectPath: PROJECT_PATHS.MAIN,
+    });
+    const writeTool = tools.find(t => t.name === 'sams_write')!;
+
+    await expect(writeTool.handler({
+      type: 'observation',
+      content: 'Malformed MCP provenance must fail before database work.',
+      target_project: 'unreachable-target',
+      migration_source: { file_path: 'missing-fields.md' },
+    })).rejects.toThrow(/migration_source\.heading_path/);
+    expect(databaseTouched).toBe(false);
+  });
+
   test('includes 4 session tools in tool list', () => {
     const tools = createMCPTools({
       db: samsDb,

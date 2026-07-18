@@ -4,6 +4,7 @@
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { readFileSync } from 'node:fs';
 import {
   segmentMarkdown,
   classifySegment,
@@ -13,6 +14,10 @@ import {
 } from '../../src/migration/migrator.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+
+function runId(sequence: number): string {
+  return `00000000-0000-4000-8000-${String(sequence).padStart(12, '0')}`;
+}
 
 // ─── segmentMarkdown tests ──────────────────────────────────
 
@@ -385,27 +390,70 @@ describe('writeMigrationEntry', () => {
     };
 
     const classification = classifySegment(segment);
-    const entryId = await writeMigrationEntry(db, segment, classification, 'run-001');
+    const returned = writeMigrationEntry(db, segment, classification, runId(1));
+    expect(returned).toBeInstanceOf(Promise);
+    const entryId = await returned;
 
     expect(entryId).toBeTruthy();
     expect(entryId.length).toBeGreaterThan(0);
 
     // Verify provenance in metadata
-    const entry = db.query<{ metadata: string | null; content: string }, [string]>(
-      `SELECT metadata, content FROM state_entries WHERE entry_id = ?`
+    const entry = db.query<{
+      id: number;
+      metadata: string | null;
+      content: string;
+      actor_type: string;
+      actor_id: string | null;
+      director_session_id: string | null;
+      executor_session_id: string | null;
+    }, [string]>(
+      `SELECT id, metadata, content, actor_type, actor_id,
+              director_session_id, executor_session_id
+       FROM state_entries WHERE entry_id = ?`
     ).get(entryId);
 
     expect(entry).toBeTruthy();
     expect(entry!.content).toContain('Phase 1');
 
-    if (entry!.metadata) {
-      const meta = JSON.parse(entry!.metadata);
-      expect(meta.migration_source).toBeTruthy();
-      expect(meta.migration_source.file_path).toBe('project-state.md');
-      expect(meta.migration_source.heading_path).toEqual(['Project History', 'Phase 1']);
-      expect(meta.migration_source.line_range).toEqual([10, 15]);
-      expect(meta.migration_source.migration_run_id).toBe('run-001');
-    }
+    const meta = JSON.parse(entry!.metadata!);
+    expect(Object.keys(meta).sort()).toEqual(['compact_summary_source', 'migration_source', 'tags_source']);
+    expect(Object.keys(meta.migration_source)).toEqual([
+      'file_path', 'heading_path', 'line_range', 'migrated_at', 'migration_run_id',
+    ]);
+    expect(meta.migration_source.file_path).toBe('project-state.md');
+    expect(meta.migration_source.heading_path).toEqual(['Project History', 'Phase 1']);
+    expect(meta.migration_source.line_range).toEqual([10, 15]);
+    expect(meta.migration_source.migrated_at).toMatch(/^\d{4}-\d{2}-\d{2}T.*Z$/);
+    expect(meta.migration_source.migration_run_id).toBe(runId(1));
+    expect(meta.segment_type).toBeUndefined();
+    expect(meta.classification_confidence).toBeUndefined();
+    expect(meta.classification_reason).toBeUndefined();
+
+    expect(entry!.actor_type).toBe('agent');
+    expect(entry!.actor_id).toBe('unknown');
+    expect(entry!.director_session_id).toBeNull();
+    expect(entry!.executor_session_id).toBeNull();
+    const history = db.query<{ session_id: string | null }, [number]>(
+      `SELECT session_id FROM state_history WHERE state_entry_id = ? AND action = 'WRITE'`,
+    ).get(entry!.id);
+    const audit = db.query<{ session_id: string | null; actor_type: string; actor_id: string | null }, [number]>(
+      `SELECT session_id, actor_type, actor_id FROM write_audit_log
+       WHERE target_state_entry_id = ? AND action = 'CREATE'`,
+    ).get(entry!.id);
+    expect(history?.session_id).toBeNull();
+    expect(audit).toEqual({ session_id: null, actor_type: 'agent', actor_id: 'unknown' });
+  });
+
+  test('contains no post-write raw metadata patch or actor rewrite path', () => {
+    const source = readFileSync(new URL('../../src/migration/migrator.ts', import.meta.url), 'utf8');
+    const helper = source.match(/export async function writeMigrationEntry[\s\S]*?return result\.entry_id;\s*}/)?.[0] ?? '';
+
+    expect(helper).toContain('migration_source:');
+    expect(helper).toContain('return result.entry_id;');
+    expect(helper).not.toMatch(/UPDATE\s+state_entries/i);
+    expect(helper).not.toMatch(/actor_type\s*=\s*['"]system['"]/i);
+    expect(helper).not.toContain('JSON.parse(row.metadata');
+    expect(helper).not.toContain('best-effort');
   });
 
   test('uses derived confidence source', async () => {
@@ -420,7 +468,7 @@ describe('writeMigrationEntry', () => {
     };
 
     const classification = classifySegment(segment);
-    const entryId = await writeMigrationEntry(db, segment, classification, 'run-002');
+    const entryId = await writeMigrationEntry(db, segment, classification, runId(2));
 
     const entry = db.query<{ confidence_source: string }, [string]>(
       `SELECT confidence_source FROM state_entries WHERE entry_id = ?`
@@ -442,7 +490,7 @@ describe('writeMigrationEntry', () => {
     };
 
     const classification = classifySegment(segment);
-    const entryId = await writeMigrationEntry(db, segment, classification, 'run-003');
+    const entryId = await writeMigrationEntry(db, segment, classification, runId(3));
 
     const entry = db.query<{ title: string | null }, [string]>(
       `SELECT title FROM state_entries WHERE entry_id = ?`
@@ -466,10 +514,13 @@ describe('writeMigrationEntry', () => {
     const classification = classifySegment(segment);
 
     // First write
-    const entryId1 = await writeMigrationEntry(db, segment, classification, 'run-004a');
+    const entryId1 = await writeMigrationEntry(db, segment, classification, runId(4));
+    const firstMetadata = db.query<{ metadata: string }, [string]>(
+      `SELECT metadata FROM state_entries WHERE entry_id = ?`,
+    ).get(entryId1)!.metadata;
 
     // Second write (re-run) — AUDN should catch it
-    const entryId2 = await writeMigrationEntry(db, segment, classification, 'run-004b');
+    const entryId2 = await writeMigrationEntry(db, segment, classification, runId(5));
 
     // AUDN should either REINFORCE (returning same ID) or CREATE if content hash differs
     // In either case, we should not have duplicate entries with the same content
@@ -480,6 +531,10 @@ describe('writeMigrationEntry', () => {
 
     // Should have at most 1 active entry with this content
     expect(entries.length).toBeLessThanOrEqual(1);
+    expect(entryId2).toBe(entryId1);
+    expect(db.query<{ metadata: string }, [string]>(
+      `SELECT metadata FROM state_entries WHERE entry_id = ?`,
+    ).get(entryId1)!.metadata).toBe(firstMetadata);
   });
 
   test('writes entry with embedding provider', async () => {
@@ -496,7 +551,7 @@ describe('writeMigrationEntry', () => {
     const classification = classifySegment(segment);
     const mockEmb = new MockEmbeddingProvider();
 
-    const entryId = await writeMigrationEntry(db, segment, classification, 'run-005', mockEmb);
+    const entryId = await writeMigrationEntry(db, segment, classification, runId(6), mockEmb);
 
     expect(entryId).toBeTruthy();
     // Embedding provider should have been called
@@ -517,7 +572,7 @@ describe('writeMigrationEntry', () => {
     const classification = classifySegment(segment);
 
     // Should not throw
-    const entryId = await writeMigrationEntry(db, segment, classification, 'run-006', null);
+    const entryId = await writeMigrationEntry(db, segment, classification, runId(7), null);
     expect(entryId).toBeTruthy();
   });
 });
@@ -550,7 +605,7 @@ describe('verifyMigration', () => {
     };
 
     const classification = classifySegment(segment);
-    await writeMigrationEntry(db, segment, classification, 'verify-run');
+    await writeMigrationEntry(db, segment, classification, runId(8));
 
     const result = verifyMigration(db, ['project-state.md']);
 
@@ -584,8 +639,8 @@ describe('verifyMigration', () => {
     const classification = classifySegment(segment);
 
     // Write twice — second should trigger REINFORCE
-    await writeMigrationEntry(db, segment, classification, 'dup-run-1');
-    await writeMigrationEntry(db, segment, classification, 'dup-run-2');
+    await writeMigrationEntry(db, segment, classification, runId(9));
+    await writeMigrationEntry(db, segment, classification, runId(10));
 
     const result = verifyMigration(db, ['state.md']);
 
@@ -613,7 +668,7 @@ describe('verifyMigration', () => {
         segmentType: 'paragraph',
       };
       const classification = classifySegment(segment);
-      await writeMigrationEntry(db, segment, classification, 'multi-run');
+      await writeMigrationEntry(db, segment, classification, runId(11));
     }
 
     const result = verifyMigration(db, ['multi.md']);
@@ -677,7 +732,7 @@ Alternatives considered: PostgreSQL, DynamoDB.
     const entryIds: string[] = [];
     for (const segment of segments) {
       const classification = classifySegment(segment);
-      const entryId = await writeMigrationEntry(db, segment, classification, 'full-run');
+      const entryId = await writeMigrationEntry(db, segment, classification, runId(12));
       if (entryId) entryIds.push(entryId);
     }
 

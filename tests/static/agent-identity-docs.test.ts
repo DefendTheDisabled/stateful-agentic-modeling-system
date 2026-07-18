@@ -13,12 +13,20 @@ function readParent(...parts: string[]): string {
 }
 
 describe('CP-060 post-success documentary and SPEC acceptance', () => {
-  test('SPEC v0.21.64 preserves exact structured success and records active-skill cleanup', () => {
+  test('current SPEC preserves exact structured success and records active-skill cleanup', () => {
     const spec = readParent('Artifacts_Agents', 'SPEC-SAMS.md');
     const changelog = readParent('Artifacts_Agents', 'SPEC-SAMS-changelog.md');
 
-    expect(spec.startsWith('# SPEC-SAMS v0.21.64 — Stateful Agentic Modeling System')).toBe(true);
-    expect(spec).toContain('**Version**: 0.21.64');
+    const titleVersion = spec.match(/^# SPEC-SAMS v(\d+\.\d+\.\d+) — Stateful Agentic Modeling System\r?$/m)?.[1];
+    const fieldVersion = spec.match(/^\*\*Version\*\*: (\d+\.\d+\.\d+)\r?$/m)?.[1];
+    expect(titleVersion).toBeTruthy();
+    expect(fieldVersion).toBe(titleVersion);
+
+    const [major, minor, patch] = titleVersion!.split('.').map(Number);
+    const atLeastCleanupThreshold = major > 0
+      || (major === 0 && (minor > 21 || (minor === 21 && patch >= 64)));
+    expect(atLeastCleanupThreshold).toBe(true);
+    expect(changelog).toContain(`## v${titleVersion}`);
     expect(changelog).toContain('## v0.21.64');
     expect(changelog).toContain('| 0.21.64 | 2026-07-15 |');
     expect(changelog).toContain('## v0.21.63');

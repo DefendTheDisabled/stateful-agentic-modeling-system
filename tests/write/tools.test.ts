@@ -5,11 +5,21 @@
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../../src/write/tools.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { createTestDb, seedProjectMeta } from '../fixtures/test-helpers.js';
 import { formatInjection } from '../../src/injection/formatting.js';
-import type { EntryType, InjectionState } from '../../src/types.js';
+import { parseMigrationSource } from '../../src/write/migration-source.js';
+import { applySchema } from '../../src/core/schema.js';
+import {
+  closeCachedTargetDbs,
+  openFederation,
+  registerProject,
+} from '../../src/core/federation.js';
+import type { EntryType, InjectionState, MigrationSource, SessionContext } from '../../src/types.js';
 
 let db: Database;
 let vecAvailable: boolean;
@@ -29,6 +39,176 @@ afterEach(() => {
 
 // ─── writeEntry ─────────────────────────────────────────────
 
+const VALID_MIGRATION_SOURCE: MigrationSource = {
+  file_path: 'state/project-state.md',
+  heading_path: ['Working Model', 'Current'],
+  line_range: [12, 24],
+  migrated_at: '2026-07-18T13:00:00-06:00',
+  migration_run_id: '123e4567-e89b-42d3-a456-426614174000',
+};
+
+function migrationSource(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    ...VALID_MIGRATION_SOURCE,
+    heading_path: [...VALID_MIGRATION_SOURCE.heading_path],
+    line_range: [...VALID_MIGRATION_SOURCE.line_range],
+    ...overrides,
+  };
+}
+
+function testSessionContext(): SessionContext {
+  return {
+    session_id: 'ses_cp065_executor',
+    project_path: '/source-project',
+    session_index: 7,
+    session_injected: true,
+    agent_name: 'state-manager',
+    entries_created: 0,
+    entries_modified: 0,
+    entries_accessed: 0,
+    queries_executed: 0,
+    entries_loaded: 0,
+    context_peak_pct: null,
+    last_activity_at: '2026-07-18T13:00:00-06:00',
+    recent_term_windows: new Map(),
+    recentTurns: [],
+    lastMessageFingerprint: null,
+    last_critical_check_at: null,
+    message_count: 1,
+  };
+}
+
+describe('parseMigrationSource closed boundary', () => {
+  test('accepts absent input and returns a fresh canonical object for valid offset input', () => {
+    expect(parseMigrationSource(undefined)).toBeUndefined();
+
+    const raw = Object.assign(Object.create(null), migrationSource());
+    const parsed = parseMigrationSource(raw)!;
+    expect(parsed).toEqual(VALID_MIGRATION_SOURCE);
+    expect(Object.getPrototypeOf(parsed)).toBe(Object.prototype);
+    expect(Object.keys(parsed)).toEqual([
+      'file_path',
+      'heading_path',
+      'line_range',
+      'migrated_at',
+      'migration_run_id',
+    ]);
+    expect(parsed).not.toBe(raw);
+    expect(parsed.heading_path).not.toBe(raw.heading_path);
+    expect(parsed.line_range).not.toBe(raw.line_range);
+  });
+
+  test('accepts an empty preamble heading path and RFC 3339 Z timestamp', () => {
+    const parsed = parseMigrationSource(migrationSource({
+      heading_path: [],
+      line_range: [1, 3],
+      migrated_at: '2026-07-18T19:00:00Z',
+    }));
+    expect(parsed?.heading_path).toEqual([]);
+    expect(parsed?.migrated_at).toBe('2026-07-18T19:00:00Z');
+  });
+
+  test('rejects null, scalar, array, and custom-prototype containers', () => {
+    for (const value of [null, 'text', 1, true, [], new Date()]) {
+      expect(() => parseMigrationSource(value)).toThrow(/migration_source/);
+    }
+    const custom = Object.create({ inherited: true });
+    Object.assign(custom, migrationSource());
+    expect(() => parseMigrationSource(custom)).toThrow(/plain object/);
+  });
+
+  test('rejects every missing required field with an actionable field path', () => {
+    for (const field of Object.keys(VALID_MIGRATION_SOURCE)) {
+      const value = migrationSource();
+      delete value[field];
+      try {
+        parseMigrationSource(value);
+        throw new Error(`expected missing ${field} to fail`);
+      } catch (error: any) {
+        expect(error.name).toBe('ValidationError');
+        expect(error.field).toBe(`migration_source.${field}`);
+      }
+    }
+  });
+
+  test('rejects string keys beyond the closed five-field contract and symbol keys', () => {
+    expect(() => parseMigrationSource(migrationSource({ extra: 'no' }))).toThrow(/migration_source\.extra/);
+    const withSymbol = migrationSource();
+    Object.defineProperty(withSymbol, Symbol('extra'), { value: 'no', enumerable: true });
+    expect(() => parseMigrationSource(withSymbol)).toThrow(/symbol/);
+  });
+
+  test('rejects accessor fields without invoking them', () => {
+    const raw = migrationSource();
+    let getterInvoked = false;
+    Object.defineProperty(raw, 'file_path', {
+      enumerable: true,
+      get() {
+        getterInvoked = true;
+        return 'state/project-state.md';
+      },
+    });
+    expect(() => parseMigrationSource(raw)).toThrow(/data property/);
+    expect(getterInvoked).toBe(false);
+  });
+
+  test('rejects empty or boundary-whitespace file paths and heading items', () => {
+    for (const file_path of ['', '   ', ' state.md', 'state.md ']) {
+      expect(() => parseMigrationSource(migrationSource({ file_path }))).toThrow(/file_path/);
+    }
+    for (const heading_path of [[''], ['   '], [' Heading'], ['Heading '], ['ok', 2]]) {
+      expect(() => parseMigrationSource(migrationSource({ heading_path }))).toThrow(/heading_path/);
+    }
+  });
+
+  test('rejects non-array heading_path values', () => {
+    for (const heading_path of [null, 'Heading', {}, 7]) {
+      expect(() => parseMigrationSource(migrationSource({ heading_path }))).toThrow(/heading_path/);
+    }
+  });
+
+  test('rejects malformed line ranges, unsafe endpoints, and reversed ranges', () => {
+    for (const line_range of [
+      null,
+      '1-2',
+      [1],
+      [1, 2, 3],
+      [0, 1],
+      [-1, 1],
+      [1.5, 2],
+      [1, Number.MAX_SAFE_INTEGER + 1],
+      [3, 2],
+    ]) {
+      expect(() => parseMigrationSource(migrationSource({ line_range }))).toThrow(/line_range/);
+    }
+  });
+
+  test('rejects invalid, impossible, and zone-free migrated_at values', () => {
+    for (const migrated_at of [
+      '',
+      '2026-07-18',
+      '2026-07-18T19:00:00',
+      '2026-02-30T19:00:00Z',
+      '2026-07-18T25:00:00Z',
+      'not-a-date',
+    ]) {
+      expect(() => parseMigrationSource(migrationSource({ migrated_at }))).toThrow(/migrated_at/);
+    }
+  });
+
+  test('rejects non-canonical migration UUIDs', () => {
+    for (const migration_run_id of [
+      '',
+      'run-1',
+      '123e4567e89b42d3a456426614174000',
+      '123e4567-e89b-02d3-a456-426614174000',
+      '123e4567-e89b-42d3-c456-426614174000',
+    ]) {
+      expect(() => parseMigrationSource(migrationSource({ migration_run_id }))).toThrow(/migration_run_id/);
+    }
+  });
+});
+
 describe('writeEntry', () => {
   test('wraps processWritePipeline — creates entry', async () => {
     const result = await writeEntry(db, {
@@ -38,6 +218,151 @@ describe('writeEntry', () => {
 
     expect(result.action).toBe('CREATE');
     expect(result.entry_id).toBeTruthy();
+  });
+
+  test('rejects malformed migration_source before touching database or target routing', async () => {
+    let databaseTouched = false;
+    const poisonDb = new Proxy({} as Database, {
+      get() {
+        databaseTouched = true;
+        throw new Error('database touched');
+      },
+    });
+
+    await expect(writeEntry(poisonDb, {
+      type: 'observation',
+      content: 'Must fail at the closed migration boundary.',
+      target_project: 'unreachable-target',
+      migration_source: { file_path: 'missing-fields.md' } as any,
+    }, null, testSessionContext(), poisonDb, 'source-project')).rejects.toThrow(/migration_source\.heading_path/);
+    expect(databaseTouched).toBe(false);
+  });
+
+  test('passes only the sanitized fresh migration object into the CREATE pipeline', async () => {
+    provider.setDelay(20);
+    const raw = Object.assign(Object.create(null), migrationSource());
+    const pending = writeEntry(db, {
+      type: 'observation',
+      content: 'Sanitized provenance reaches the ordinary write pipeline.',
+      migration_source: raw as MigrationSource,
+      skip_audn: true,
+    }, provider);
+    (raw.heading_path as unknown[]).push('mutated-after-parse');
+    (raw.line_range as number[])[0] = 999;
+    const result = await pending;
+
+    const row = db.query<{ metadata: string }, [string]>(
+      `SELECT metadata FROM state_entries WHERE entry_id = ?`,
+    ).get(result.entry_id)!;
+    expect(JSON.parse(row.metadata).migration_source).toEqual(VALID_MIGRATION_SOURCE);
+  });
+
+  test('local writes ignore the hidden routing carrier, including malformed nested provenance', async () => {
+    const result = await writeEntry(db, {
+      type: 'observation',
+      content: 'A local caller cannot inject private routing metadata.',
+      tags: ['boundary'],
+      skip_audn: true,
+      _crossProjectMetadata: {
+        source_project_id: 'spoofed-project',
+        cross_project: true,
+        injected: 'spoofed',
+        migration_source: { file_path: 'malformed-hidden-provenance.md' },
+      },
+    } as any, provider);
+
+    const row = db.query<{ metadata: string }, [string]>(
+      `SELECT metadata FROM state_entries WHERE entry_id = ?`,
+    ).get(result.entry_id)!;
+    expect(JSON.parse(row.metadata)).toEqual({
+      tags_source: 'agent',
+      compact_summary_source: 'content_passthrough',
+    });
+  });
+
+  test('hidden routing carrier cannot overwrite validated canonical provenance or system metadata', async () => {
+    const result = await writeEntry(db, {
+      type: 'observation',
+      content: 'Canonical provenance survives an attempted hidden overwrite.',
+      tags: ['boundary'],
+      migration_source: migrationSource() as unknown as MigrationSource,
+      skip_audn: true,
+      _crossProjectMetadata: {
+        migration_source: { file_path: 'malformed-overwrite.md' },
+        tags_source: 'spoofed',
+        compact_summary_source: 'spoofed',
+      },
+    } as any, provider);
+
+    const row = db.query<{ metadata: string }, [string]>(
+      `SELECT metadata FROM state_entries WHERE entry_id = ?`,
+    ).get(result.entry_id)!;
+    expect(JSON.parse(row.metadata)).toEqual({
+      tags_source: 'agent',
+      compact_summary_source: 'content_passthrough',
+      migration_source: VALID_MIGRATION_SOURCE,
+    });
+  });
+
+  test('cross-project CREATE composes provenance with generated routing metadata and overwrites spoofing', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'sams-cp065-cross-project-'));
+    const targetProjectDir = join(root, 'target-project');
+    const targetStateDir = join(targetProjectDir, '.state');
+    mkdirSync(targetStateDir, { recursive: true });
+    const targetPath = join(targetStateDir, 'sams.db');
+    const bootstrapDb = new Database(targetPath, { create: true });
+    bootstrapDb.exec('PRAGMA journal_mode = WAL');
+    bootstrapDb.exec('PRAGMA foreign_keys = ON');
+    applySchema(bootstrapDb);
+    seedProjectMeta(bootstrapDb, 'target-project');
+    bootstrapDb.close();
+    const federationDb = openFederation(root);
+    registerProject(federationDb, 'source-project', join(root, 'source-project'), 'Source Project');
+    registerProject(federationDb, 'target-project', targetProjectDir, 'Target Project');
+
+    try {
+      const input = {
+        type: 'observation' as const,
+        content: 'Cross-project Markdown migration provenance.',
+        target_project: 'target-project',
+        migration_source: migrationSource() as unknown as MigrationSource,
+        skip_audn: true,
+        _crossProjectMetadata: {
+          source_project_id: 'spoofed-project',
+          source_executor_session_id: 'spoofed-session',
+          cross_project: false,
+          injected: 'spoofed',
+        },
+      };
+      const result = await writeEntry(
+        db,
+        input as any,
+        provider,
+        testSessionContext(),
+        federationDb,
+        'source-project',
+      );
+
+      closeCachedTargetDbs();
+      const readTargetDb = new Database(targetPath, { readonly: true });
+      try {
+        const row = readTargetDb.query<{ metadata: string }, [string]>(
+          `SELECT metadata FROM state_entries WHERE entry_id = ?`,
+        ).get(result.entry_id)!;
+        const metadata = JSON.parse(row.metadata);
+        expect(metadata.migration_source).toEqual(VALID_MIGRATION_SOURCE);
+        expect(metadata.source_project_id).toBe('source-project');
+        expect(metadata.source_executor_session_id).toBe('ses_cp065_executor');
+        expect(metadata.cross_project).toBe(true);
+        expect(metadata.injected).toBeUndefined();
+      } finally {
+        readTargetDb.close();
+      }
+    } finally {
+      closeCachedTargetDbs();
+      try { federationDb.close(); } catch {}
+      try { rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }); } catch {}
+    }
   });
 });
 

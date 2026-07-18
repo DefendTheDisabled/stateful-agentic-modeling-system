@@ -3,38 +3,39 @@
  * and outputs a JSON file for batch migration.
  *
  * Usage:
- *   bun run tests/integration/segment-file.ts <source-file> [output-json]
+ *   bun run tests/integration/segment-file.ts <source-file>
  *
- * Output: JSON array of segments with content, heading hierarchy, line ranges.
- * Default output: <source-file>.segments.json
+ * Output: JSON arrays with content, heading hierarchy, line ranges, and hashes.
+ * Default outputs: .migration-batches/<source-basename>/all-segments.json
+ * plus .migration-batches/<source-basename>/batch-NN.json files beside the source.
  */
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { resolve, basename, dirname, join } from 'node:path';
 import { segmentMarkdown } from '../../src/migration/migrator.js';
+import { computeContentHash } from '../../src/injection/anti-feedback.js';
 
 const sourceFile = process.argv[2];
 if (!sourceFile) {
-  console.error('Usage: bun run tests/integration/segment-file.ts <source-file> [output-json]');
+  console.error('Usage: bun run tests/integration/segment-file.ts <source-file>');
   process.exit(1);
 }
 
 const resolvedSource = resolve(sourceFile);
 const content = readFileSync(resolvedSource, 'utf-8');
-const segments = segmentMarkdown(content, resolvedSource);
-
-// Filter out tiny segments (< 30 chars)
-const meaningful = segments.filter(s => s.content.trim().length >= 30);
+const segments = segmentMarkdown(content, sourceFile);
 
 // Build output with batch-friendly structure
-const output = meaningful.map((seg, i) => ({
+const output = segments.map((seg, i) => ({
   index: i,
+  filePath: seg.filePath,
   heading: seg.headingHierarchy[seg.headingHierarchy.length - 1] || '(preamble)',
   hierarchy: seg.headingHierarchy,
   level: seg.level,
   lineRange: seg.lineRange,
   estimatedTokens: seg.estimatedTokens,
   segmentType: seg.segmentType,
+  expectedContentHash: computeContentHash(seg.content),
   content: seg.content,
 }));
 
@@ -62,15 +63,15 @@ for (let b = 0; b < numBatches; b++) {
 
 // Summary
 console.log(`Segmented: ${resolvedSource}`);
-console.log(`Total segments: ${segments.length} (${meaningful.length} meaningful, ${segments.length - meaningful.length} too small)`);
+console.log(`Total non-empty segments retained: ${segments.length}`);
 console.log(`Output directory: ${outputDir}`);
 console.log('');
 console.log('By heading level:');
 const byLevel: Record<number, number> = {};
-meaningful.forEach(s => { byLevel[s.level] = (byLevel[s.level] || 0) + 1; });
+segments.forEach(s => { byLevel[s.level] = (byLevel[s.level] || 0) + 1; });
 Object.entries(byLevel).sort().forEach(([l, c]) => console.log(`  H${l}: ${c}`));
 console.log('');
-console.log(`Total estimated tokens: ${meaningful.reduce((sum, s) => sum + s.estimatedTokens, 0)}`);
+console.log(`Total estimated tokens: ${segments.reduce((sum, s) => sum + s.estimatedTokens, 0)}`);
 
 console.log(`\nBatch files written to: ${outputDir}`);
 console.log(`${numBatches} batch files (batch-01.json through batch-${String(numBatches).padStart(2, '0')}.json)`);

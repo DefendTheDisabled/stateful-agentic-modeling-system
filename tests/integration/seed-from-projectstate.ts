@@ -11,6 +11,7 @@
 
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { Database } from 'bun:sqlite';
 import { applyConnectionPragmas, setPageSize } from '../../src/core/database.js';
 import { applySchema } from '../../src/core/schema.js';
@@ -70,40 +71,27 @@ console.log(`Segments found: ${segments.length}`);
 // Classify and write each segment
 const embeddingProvider = new MockEmbeddingProvider();
 let written = 0;
-let skipped = 0;
 let errors = 0;
+const runId = randomUUID();
 
 for (const segment of segments) {
-  // Skip very small segments (less than 30 chars of content)
-  if (segment.content.trim().length < 30) {
-    skipped++;
-    continue;
-  }
-
   const classification = classifySegment(segment);
 
   try {
-    const runId = `migration-${Date.now()}`;
-    const entryId = await writeMigrationEntry(db, segment, classification, runId, embeddingProvider);
+    await writeMigrationEntry(db, segment, classification, runId, embeddingProvider);
     written++;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    // AUDN duplicates are expected on re-runs
-    if (msg.includes('DUPLICATE') || msg.includes('NEAR_DUPLICATE')) {
-      skipped++;
-    } else {
-      errors++;
-      if (errors <= 3) {
-        console.error(`Error writing segment [${segment.headingHierarchy.join(' > ')}]:`, msg);
-      }
+    errors++;
+    if (errors <= 3) {
+      console.error(`Error writing segment [${segment.headingHierarchy.join(' > ')}]:`, msg);
     }
   }
 }
 
 console.log(`\nMigration complete:`);
-console.log(`  Written: ${written}`);
-console.log(`  Skipped: ${skipped} (too small or duplicate)`);
-console.log(`  Errors:  ${errors}`);
+console.log(`  Processed: ${written}`);
+console.log(`  Errors:    ${errors}`);
 
 // Summary of what's in the database
 const totalEntries = db.query<{ c: number }, []>('SELECT COUNT(*) as c FROM state_entries WHERE invalid_at IS NULL').get()?.c ?? 0;

@@ -37,6 +37,7 @@ import {
 import { cosineSimilarity } from '../utils/math.js';
 import { normalizeForHashing } from '../injection/anti-feedback.js';
 import { processWritePipeline, computeSHA256, deriveInjectionPriority, validateCompactSummary, compactSummaryRejectionReason, assertAssignableType, rederiveTier } from './pipeline.js';
+import { parseMigrationSource } from './migration-source.js';
 import { resolveTargetProject, openTargetDb, createCrossProjectNotification } from '../core/federation.js';
 import { samsDebug } from '../core/debug.js';
 
@@ -92,7 +93,24 @@ export async function writeEntry(
   federationDb?: Database | null,
   currentProjectId?: string,
 ): Promise<WriteOutput> {
+  const migrationSource = parseMigrationSource(input.migration_source);
+
+  // A legacy private carrier is not part of WriteInput and is never trusted.
+  // If a direct/local caller supplies it anyway, remove it without invoking a
+  // possible accessor before the input reaches any shared pipeline consumer.
+  if (Object.prototype.hasOwnProperty.call(input, '_crossProjectMetadata')) {
+    const descriptors = Object.getOwnPropertyDescriptors(input);
+    delete descriptors._crossProjectMetadata;
+    input = Object.defineProperties({}, descriptors) as WriteInput;
+  }
+  if (migrationSource !== undefined) {
+    input = { ...input, migration_source: migrationSource };
+  }
   let targetDb = db;
+  let crossProjectRouting: {
+    sourceProjectId?: string;
+    sourceExecutorSessionId?: string;
+  } | undefined;
 
   // Cross-project write (§8.5, CP-017)
   if (input.target_project) {
@@ -105,18 +123,21 @@ export async function writeEntry(
     }
     targetDb = openTargetDb(target.dbPath);
 
-    // Auto-populate cross-project provenance metadata
-    const existingMetadata = input as any;
-    const metadataObj: Record<string, unknown> = {};
-    if (currentProjectId) metadataObj.source_project_id = currentProjectId;
-    if (sessionContext?.session_id) metadataObj.source_executor_session_id = sessionContext.session_id;
-    metadataObj.cross_project = true;
-
-    // Store metadata as a field the pipeline can use
-    (input as any)._crossProjectMetadata = metadataObj;
+    // Build system-owned routing data only after genuine target resolution.
+    // It travels outside WriteInput so caller fields can never impersonate it.
+    crossProjectRouting = {
+      sourceProjectId: currentProjectId,
+      sourceExecutorSessionId: sessionContext?.session_id,
+    };
   }
 
-  const result = await processWritePipeline(targetDb, input, embeddingProvider, sessionContext);
+  const result = await processWritePipeline(
+    targetDb,
+    input,
+    embeddingProvider,
+    sessionContext,
+    crossProjectRouting ? { crossProjectRouting } : undefined,
+  );
   samsDebug.info('write', 'sams_write executed', { entryId: result.entry_id, type: input.type, action: result.action });
 
   // Auto-notification for cross-project writes

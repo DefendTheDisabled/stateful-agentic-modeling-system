@@ -74,6 +74,7 @@ describe('SAMS template installer active migration-skill acceptance', () => {
       for (const asset of [
         'skills/fallback-state-update/SKILL.md',
         'skills/sams-schema/SKILL.md',
+        'skills/state-migration/SKILL.md',
       ]) {
         expect(readFileSync(join(configRoot, asset))).toEqual(readFileSync(join(templatesDir, asset)));
       }

@@ -29,6 +29,7 @@ import {
   PROJECT_PATHS,
 } from '../session/session-test-helpers.js';
 import { Database } from 'bun:sqlite';
+import { z } from 'zod';
 import { initializeTestPlugin, invokeTestSamsPlugin } from '../fixtures/plugin-test-helpers.js';
 
 // ─── Helpers ────────────────────────────────────────────────
@@ -336,6 +337,74 @@ describe('createOpenCodeTools', () => {
     expect(args.confidence).toBeDefined();
     expect(args.on_behalf_of_session_id).toBeDefined();
     expect(args.source_entry_id).toBeDefined();
+    expect(args.migration_source).toBeDefined();
+  });
+
+  test('CP-065: host Zod-to-JSON-Schema path keeps migration_source generic and preserves nested keys', () => {
+    const tools = createOpenCodeTools(getDeps());
+    const schema = z.object(tools.sams_write.args as z.ZodRawShape);
+    const jsonSchema = z.toJSONSchema(schema) as any;
+    const migrationSchema = jsonSchema.properties.migration_source;
+
+    expect(jsonSchema.required.sort()).toEqual(['content', 'type']);
+    expect(migrationSchema.type).toBe('object');
+    expect(migrationSchema.additionalProperties).not.toBe(false);
+    expect(Object.keys(migrationSchema.properties ?? {})).toEqual([]);
+    expect(migrationSchema.description).toContain('/state-migration');
+
+    const nested = {
+      file_path: 'project-state.md',
+      heading_path: ['Heading'],
+      line_range: [1, 2],
+      migrated_at: '2026-07-18T12:00:00-06:00',
+      migration_run_id: '11111111-1111-4111-8111-111111111111',
+    };
+    const parsed = schema.parse({ type: 'observation', content: 'schema survival', migration_source: nested });
+    expect(parsed.migration_source).toEqual(nested);
+  });
+
+  test('CP-065: malformed OpenCode preflight performs zero session or database work', async () => {
+    let touched = false;
+    const poison = new Proxy({}, {
+      get() {
+        touched = true;
+        throw new Error('database touched');
+      },
+    }) as Database;
+    const sessionManager = {
+      getOrCreateSession() {
+        touched = true;
+        throw new Error('session touched');
+      },
+    } as unknown as SessionManager;
+    const tools = createOpenCodeTools({
+      db: poison,
+      readDb: poison,
+      embeddingProvider: null,
+      sessionManager,
+      federationDb: null,
+      projectPath: 'unused',
+      sessionDb: null,
+      resolvedConfig: CONFIG_DEFAULTS,
+    });
+
+    const result = await tools.sams_write.execute({
+      type: 'observation',
+      content: 'must not reach route work',
+      migration_source: { file_path: 'missing-four-fields.md' },
+    }, {
+      sessionID: 'never-created',
+      messageID: 'never-used',
+      agent: 'state-manager',
+      directory: 'unused',
+      worktree: 'unused',
+      abort: new AbortController().signal,
+      metadata: () => {},
+      ask: async () => {},
+    } as any);
+
+    expect(JSON.parse(result).error).toContain("migration_source.heading_path");
+    expect(touched).toBe(false);
   });
 
   test('sams_update has required entry_id and version args', () => {
@@ -897,6 +966,42 @@ describe('Tool Execute Integration Tests', () => {
       expect(parsed.entries[0].title).toBe('Roundtrip test decision');
       expect(parsed.entries[0].content).toContain('roundtrip verification');
       expect(parsed.entries[0].type).toBe('decision');
+    });
+
+    test('persists validated migration provenance with ordinary delegated attribution', async () => {
+      const migrationSource = {
+        file_path: 'Artifacts_Agents/project-state.md',
+        heading_path: ['Project History', 'Phase 1'],
+        line_range: [40, 52],
+        migrated_at: '2026-07-18T12:00:00-06:00',
+        migration_run_id: '22222222-2222-4222-8222-222222222222',
+      };
+      const result = JSON.parse(await tools.sams_write.execute({
+        type: 'observation',
+        content: 'Unique OpenCode migration provenance integration content.',
+        migration_source: migrationSource,
+        on_behalf_of_session_id: 'ses_director_cp065',
+        on_behalf_of_actor_type: 'principal-partner',
+        on_behalf_of_actor_id: 'Partner-GPT',
+        skip_audn: true,
+      }, mockCtx));
+
+      expect(result.action).toBe('CREATE');
+      const row = samsDb.query<{
+        metadata: string;
+        actor_type: string;
+        actor_id: string;
+        director_session_id: string;
+        executor_session_id: string;
+      }, [string]>(
+        `SELECT metadata, actor_type, actor_id, director_session_id, executor_session_id
+         FROM state_entries WHERE entry_id = ?`,
+      ).get(result.entry_id)!;
+      expect(JSON.parse(row.metadata).migration_source).toEqual(migrationSource);
+      expect(row.actor_type).toBe('agent');
+      expect(row.actor_id).toBe('Partner-GPT');
+      expect(row.director_session_id).toBe('ses_director_cp065');
+      expect(row.executor_session_id).toBe(mockCtx.sessionID);
     });
   });
 

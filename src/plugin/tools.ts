@@ -45,6 +45,7 @@ import type {
   FileSearchParams,
 } from '../types.js';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
+import { parseMigrationSource } from '../write/migration-source.js';
 import { hybridSearch } from '../read/search.js';
 import { getState, executeSamsSQL, executeMaintenanceSQL } from '../read/tools.js';
 import { computeContentHash } from '../injection/anti-feedback.js';
@@ -374,16 +375,23 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       on_behalf_of_session_id: z.string().optional().describe('Delegation: original session ID'),
       on_behalf_of_actor_type: z.string().optional().describe('Delegation: original actor type'),
       on_behalf_of_actor_id: z.string().optional().describe('Delegation: original actor ID'),
+      migration_source: z.object({}).passthrough().optional().describe(
+        'Optional Markdown migration source. Load `/state-migration` for the closed contract.',
+      ),
       target_project: z.string().optional().describe('Cross-project target'),
       source_entry_id: z.string().optional().describe('Optional. Records provenance lineage from this new entry back to the named source entry (lineage-preserving split, §7.6.2). Accepts name- or UUID-prefixed entry IDs.'),
     },
     execute: async (args, ctx) => {
       try {
+        const migrationSource = parseMigrationSource((args as { migration_source?: unknown }).migration_source);
+        const writeInput = migrationSource === undefined
+          ? args as unknown as WriteInput
+          : { ...args, migration_source: migrationSource } as unknown as WriteInput;
         const sessionContext = resolveSessionContext(deps, ctx);
         const { projectUuid } = readProjectMeta(deps.db);
         const result = await writeEntry(
           deps.db,
-          args as unknown as WriteInput,
+          writeInput,
           deps.embeddingProvider,
           sessionContext,
           deps.federationDb,

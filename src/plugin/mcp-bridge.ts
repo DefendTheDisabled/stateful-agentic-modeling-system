@@ -123,6 +123,11 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           on_behalf_of_session_id: { type: 'string', description: 'Delegation: original session ID.' },
           on_behalf_of_actor_type: { type: 'string', description: 'Delegation: original actor type.' },
           on_behalf_of_actor_id: { type: 'string', description: 'Delegation: original actor ID.' },
+          migration_source: {
+            type: 'object',
+            additionalProperties: true,
+            description: 'Optional Markdown migration source. Load `/state-migration` for the closed contract.',
+          },
           target_project: { type: 'string', description: 'Cross-project target.' },
           source_entry_id: { type: 'string', description: 'Optional. Records provenance lineage from this new entry back to the named source entry (lineage-preserving split, §7.6.2). Accepts name- or UUID-prefixed entry IDs.' },
         },

@@ -9,6 +9,7 @@ import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { getState } from '../../src/read/tools.js';
 import { createTestDb, seedProjectMeta } from '../fixtures/test-helpers.js';
 import { normalizeForHashing } from '../../src/injection/anti-feedback.js';
+import type { MigrationSource } from '../../src/types.js';
 
 let db: Database;
 let vecAvailable: boolean;
@@ -657,5 +658,352 @@ describe('processWritePipeline', () => {
 
     expect(result.action).toBe('CREATE');
     expect(result.entry_id).toBeTruthy();
+  });
+});
+
+// ─── CP-065 migration provenance preservation ───────────────
+
+const MIGRATION_SOURCE: MigrationSource = {
+  file_path: 'legacy/project-state.md',
+  heading_path: ['Project History', 'Phase A'],
+  line_range: [20, 35],
+  migrated_at: '2026-07-18T13:00:00-06:00',
+  migration_run_id: '123e4567-e89b-42d3-a456-426614174000',
+};
+
+function mutationSnapshot(database: Database, hasVec: boolean): Record<string, string | number | null> {
+  const count = (table: string): number => database.query<{ count: number }, []>(
+    `SELECT COUNT(*) AS count FROM ${table}`,
+  ).get()!.count;
+  const meta = (key: string): string | null => database.query<{ value: string }, [string]>(
+    `SELECT value FROM project_meta WHERE key = ?`,
+  ).get(key)?.value ?? null;
+  return {
+    entries: count('state_entries'),
+    history: count('state_history'),
+    audit: count('write_audit_log'),
+    lineage: count('state_lineage'),
+    fts: count('state_entries_fts'),
+    vec: hasVec ? count('vec_state_entries') : null,
+    entry_sequence: meta('entry_sequence'),
+    backup_change_counter: meta('backup_change_counter'),
+  };
+}
+
+describe('CP-065 migration provenance preservation', () => {
+  test('absent migration_source preserves the ordinary metadata byte shape', async () => {
+    const result = await processWritePipeline(db, {
+      type: 'observation',
+      content: 'Ordinary short entry without migration provenance.',
+      tags: ['ordinary'],
+      skip_audn: true,
+    }, provider);
+
+    const row = db.query<{ metadata: string }, [string]>(
+      `SELECT metadata FROM state_entries WHERE entry_id = ?`,
+    ).get(result.entry_id)!;
+    expect(row.metadata).toBe(JSON.stringify({
+      tags_source: 'agent',
+      compact_summary_source: 'content_passthrough',
+    }));
+  });
+
+  test('never merges a caller-supplied hidden cross-project carrier', async () => {
+    const result = await processWritePipeline(db, {
+      type: 'observation',
+      content: 'Direct pipeline callers cannot inject hidden routing metadata.',
+      tags: ['ordinary'],
+      skip_audn: true,
+      _crossProjectMetadata: {
+        source_project_id: 'spoofed-project',
+        source_executor_session_id: 'spoofed-session',
+        cross_project: true,
+        migration_source: { file_path: 'malformed-hidden.md' },
+        arbitrary: 'spoofed',
+      },
+    } as any, provider);
+
+    const row = db.query<{ metadata: string }, [string]>(
+      `SELECT metadata FROM state_entries WHERE entry_id = ?`,
+    ).get(result.entry_id)!;
+    expect(JSON.parse(row.metadata)).toEqual({
+      tags_source: 'agent',
+      compact_summary_source: 'content_passthrough',
+    });
+  });
+
+  test('CREATE stores exact migration_source alongside system metadata', async () => {
+    const result = await processWritePipeline(db, {
+      type: 'project_state',
+      content: 'Verbatim migrated Markdown content.',
+      migration_source: MIGRATION_SOURCE,
+      skip_audn: true,
+    }, provider);
+
+    const row = db.query<{ metadata: string; content_hash: string }, [string]>(
+      `SELECT metadata, content_hash FROM state_entries WHERE entry_id = ?`,
+    ).get(result.entry_id)!;
+    const metadata = JSON.parse(row.metadata);
+    expect(metadata).toEqual({
+      tags_source: 'auto_frequency',
+      compact_summary_source: 'content_passthrough',
+      migration_source: MIGRATION_SOURCE,
+    });
+    expect(row.content_hash).toBe(await computeSHA256(normalizeForHashing('Verbatim migrated Markdown content.')));
+  });
+
+  test('exact-hash REINFORCE preserves metadata and all baseline effects', async () => {
+    const content = 'Exact duplicate migrated content for preservation testing.';
+    const first = await processWritePipeline(db, {
+      type: 'observation',
+      content,
+      migration_source: MIGRATION_SOURCE,
+    }, provider);
+    db.run(`UPDATE state_entries SET storage_strength = 5.0 WHERE entry_id = ?`, [first.entry_id]);
+
+    const before = db.query<{
+      metadata: string;
+      times_derived: number;
+      storage_strength: number;
+      access_count: number;
+      confidence: number;
+      confidence_source: string;
+      last_accessed_at: string | null;
+    }, [string]>(
+      `SELECT metadata, times_derived, storage_strength, access_count, confidence,
+              confidence_source, last_accessed_at
+       FROM state_entries WHERE entry_id = ?`,
+    ).get(first.entry_id)!;
+    const auditBefore = db.query<{ count: number }, []>(
+      `SELECT COUNT(*) AS count FROM write_audit_log`,
+    ).get()!.count;
+    const counterBefore = Number(db.query<{ value: string }, []>(
+      `SELECT value FROM project_meta WHERE key = 'backup_change_counter'`,
+    ).get()!.value);
+
+    provider.embedDocumentCalls = [];
+    const replacementSource: MigrationSource = {
+      ...MIGRATION_SOURCE,
+      heading_path: ['Different', 'Coordinates'],
+      line_range: [100, 120],
+      migration_run_id: '223e4567-e89b-42d3-a456-426614174000',
+    };
+    const result = await processWritePipeline(db, {
+      type: 'observation',
+      content,
+      migration_source: replacementSource,
+    }, provider);
+
+    const after = db.query<typeof before, [string]>(
+      `SELECT metadata, times_derived, storage_strength, access_count, confidence,
+              confidence_source, last_accessed_at
+       FROM state_entries WHERE entry_id = ?`,
+    ).get(first.entry_id)!;
+    expect(result.action).toBe('REINFORCE');
+    expect(result.entry_id).toBe(first.entry_id);
+    expect(provider.embedDocumentCalls).toHaveLength(0);
+    expect(after.metadata).toBe(before.metadata);
+    expect(JSON.parse(after.metadata).migration_source).toEqual(MIGRATION_SOURCE);
+    expect(after.times_derived).toBe(before.times_derived + 1);
+    expect(after.storage_strength).toBe(5.0);
+    expect(after.access_count).toBe(before.access_count + 1);
+    expect(after.confidence).toBeGreaterThan(before.confidence);
+    expect(after.confidence_source).toBe('bayesian');
+    expect(after.last_accessed_at).not.toBeNull();
+    expect(db.query<{ count: number }, []>(`SELECT COUNT(*) AS count FROM write_audit_log`).get()!.count).toBe(auditBefore + 1);
+    expect(db.query<{ action: string; similarity_score: number; decision_reason: string }, []>(
+      `SELECT action, similarity_score, decision_reason FROM write_audit_log ORDER BY id DESC LIMIT 1`,
+    ).get()).toMatchObject({
+      action: 'REINFORCE',
+      similarity_score: 1,
+      decision_reason: 'Exact content hash match (SHA-256)',
+    });
+    expect(Number(db.query<{ value: string }, []>(
+      `SELECT value FROM project_meta WHERE key = 'backup_change_counter'`,
+    ).get()!.value)).toBe(counterBefore + 1);
+  });
+
+  test('non-hash AUDN REINFORCE preserves provenance and applies the same effects', async () => {
+    const first = await processWritePipeline(db, {
+      type: 'observation',
+      content: 'alpha bravo charlie delta echo foxtrot golf hotel',
+      migration_source: MIGRATION_SOURCE,
+    }, null);
+    const before = db.query<{
+      metadata: string;
+      content_hash: string;
+      times_derived: number;
+      storage_strength: number;
+      access_count: number;
+      confidence: number;
+    }, [string]>(
+      `SELECT metadata, content_hash, times_derived, storage_strength, access_count, confidence
+       FROM state_entries WHERE entry_id = ?`,
+    ).get(first.entry_id)!;
+    const counterBefore = Number(db.query<{ value: string }, []>(
+      `SELECT value FROM project_meta WHERE key = 'backup_change_counter'`,
+    ).get()!.value);
+
+    const result = await processWritePipeline(db, {
+      type: 'observation',
+      content: 'hotel golf foxtrot echo delta charlie bravo alpha',
+      migration_source: {
+        ...MIGRATION_SOURCE,
+        migration_run_id: '323e4567-e89b-42d3-a456-426614174000',
+      },
+    }, null);
+    const after = db.query<typeof before, [string]>(
+      `SELECT metadata, content_hash, times_derived, storage_strength, access_count, confidence
+       FROM state_entries WHERE entry_id = ?`,
+    ).get(first.entry_id)!;
+
+    expect(result.action).toBe('REINFORCE');
+    expect(result.similar_entry?.similarity).toBe(1);
+    expect(after.metadata).toBe(before.metadata);
+    expect(after.content_hash).toBe(before.content_hash);
+    expect(after.times_derived).toBe(before.times_derived + 1);
+    expect(after.storage_strength).toBeCloseTo(before.storage_strength + 0.1, 8);
+    expect(after.access_count).toBe(before.access_count + 1);
+    expect(after.confidence).toBeGreaterThan(before.confidence);
+    expect(Number(db.query<{ value: string }, []>(
+      `SELECT value FROM project_meta WHERE key = 'backup_change_counter'`,
+    ).get()!.value)).toBe(counterBefore + 1);
+    expect(db.query<{ decision_reason: string }, []>(
+      `SELECT decision_reason FROM write_audit_log ORDER BY id DESC LIMIT 1`,
+    ).get()!.decision_reason).toContain('FTS5 Jaccard');
+  });
+
+  test('MERGE_SUGGESTED stores no provenance, changes no state row, logs NO_OP, and does not increment backup counter', async () => {
+    const first = await processWritePipeline(db, {
+      type: 'observation',
+      content: 'alpha bravo charlie delta echo foxtrot golf hotel india juliet',
+      migration_source: MIGRATION_SOURCE,
+    }, null);
+    const existingBefore = db.query<{ metadata: string; content: string }, [string]>(
+      `SELECT metadata, content FROM state_entries WHERE entry_id = ?`,
+    ).get(first.entry_id)!;
+    const entriesBefore = db.query<{ count: number }, []>(`SELECT COUNT(*) AS count FROM state_entries`).get()!.count;
+    const historyBefore = db.query<{ count: number }, []>(`SELECT COUNT(*) AS count FROM state_history`).get()!.count;
+    const counterBefore = db.query<{ value: string }, []>(
+      `SELECT value FROM project_meta WHERE key = 'backup_change_counter'`,
+    ).get()!.value;
+
+    const proposed = 'alpha bravo charlie delta echo foxtrot golf hotel kilo lima';
+    const result = await processWritePipeline(db, {
+      type: 'observation',
+      content: proposed,
+      migration_source: {
+        ...MIGRATION_SOURCE,
+        migration_run_id: '423e4567-e89b-42d3-a456-426614174000',
+      },
+      on_behalf_of_session_id: 'ses_merge_director',
+      on_behalf_of_actor_type: 'principal-partner',
+      on_behalf_of_actor_id: 'Partner-GPT',
+    }, null);
+
+    expect(result.action).toBe('MERGE_SUGGESTED');
+    expect(result.entry_id).toBe('');
+    expect(db.query<{ count: number }, []>(`SELECT COUNT(*) AS count FROM state_entries`).get()!.count).toBe(entriesBefore);
+    expect(db.query<{ count: number }, []>(`SELECT COUNT(*) AS count FROM state_history`).get()!.count).toBe(historyBefore);
+    expect(db.query<{ metadata: string; content: string }, [string]>(
+      `SELECT metadata, content FROM state_entries WHERE entry_id = ?`,
+    ).get(first.entry_id)).toEqual(existingBefore);
+    expect(db.query<{ value: string }, []>(
+      `SELECT value FROM project_meta WHERE key = 'backup_change_counter'`,
+    ).get()!.value).toBe(counterBefore);
+    const audit = db.query<{
+      action: string;
+      target_state_entry_id: number | null;
+      proposed_content: string;
+      similarity_score: number;
+      decision_reason: string;
+      actor_type: string;
+      actor_id: string;
+      session_id: string;
+    }, []>(
+      `SELECT action, target_state_entry_id, proposed_content, similarity_score, decision_reason,
+              actor_type, actor_id, session_id
+       FROM write_audit_log ORDER BY id DESC LIMIT 1`,
+    ).get()!;
+    expect(audit.action).toBe('NO_OP');
+    expect(audit.target_state_entry_id).toBeNull();
+    expect(audit.proposed_content).toBe(proposed);
+    expect(audit.similarity_score).toBeGreaterThanOrEqual(0.6);
+    expect(audit.decision_reason).toContain('FTS5 Jaccard');
+    expect(audit.actor_type).toBe('agent');
+    expect(audit.actor_id).toBe('Partner-GPT');
+    expect(audit.session_id).toBe('ses_merge_director');
+  });
+
+  test('skip_audn CREATE carries provenance even when content is duplicate', async () => {
+    await processWritePipeline(db, {
+      type: 'observation',
+      content: 'Intentional duplicate for collision resolution.',
+      migration_source: MIGRATION_SOURCE,
+    }, provider);
+    const secondSource: MigrationSource = {
+      ...MIGRATION_SOURCE,
+      heading_path: ['Distinct Source Section'],
+      line_range: [200, 210],
+      migration_run_id: '523e4567-e89b-42d3-a456-426614174000',
+    };
+    const result = await processWritePipeline(db, {
+      type: 'observation',
+      content: 'Intentional duplicate for collision resolution.',
+      migration_source: secondSource,
+      skip_audn: true,
+    }, provider);
+
+    expect(result.action).toBe('CREATE');
+    const metadata = db.query<{ metadata: string }, [string]>(
+      `SELECT metadata FROM state_entries WHERE entry_id = ?`,
+    ).get(result.entry_id)!.metadata;
+    expect(JSON.parse(metadata).migration_source).toEqual(secondSource);
+  });
+
+  test('migration provenance coexists with source_entry_id lineage in one transaction', async () => {
+    const source = await processWritePipeline(db, {
+      type: 'working_model',
+      content: 'Source monolith for migration lineage coexistence.',
+    }, provider);
+    const fragment = await processWritePipeline(db, {
+      type: 'working_model',
+      content: 'Verbatim migrated fragment with lineage.',
+      source_entry_id: source.entry_id,
+      migration_source: MIGRATION_SOURCE,
+      skip_audn: true,
+    }, provider);
+
+    const row = db.query<{ metadata: string; contribution_type: string }, [string]>(
+      `SELECT synth.metadata, sl.contribution_type
+       FROM state_entries synth
+       JOIN state_lineage sl ON sl.synthesized_state_entry_id = synth.id
+       WHERE synth.entry_id = ?`,
+    ).get(fragment.entry_id)!;
+    expect(JSON.parse(row.metadata).migration_source).toEqual(MIGRATION_SOURCE);
+    expect(row.contribution_type).toBe('primary');
+  });
+
+  test('transaction failure rolls back provenance entry, history, audit, lineage, indexes, sequence, and backup counter', async () => {
+    const source = await processWritePipeline(db, {
+      type: 'working_model',
+      content: 'Source for CP-065 rollback proof.',
+    }, provider);
+    const before = mutationSnapshot(db, vecAvailable);
+    db.exec(`CREATE TRIGGER fail_cp065_lineage AFTER INSERT ON state_lineage
+             BEGIN SELECT RAISE(ABORT, 'cp065 lineage failure'); END;`);
+
+    await expect(processWritePipeline(db, {
+      type: 'working_model',
+      content: 'Migrated fragment whose transaction must roll back.',
+      source_entry_id: source.entry_id,
+      migration_source: MIGRATION_SOURCE,
+      skip_audn: true,
+    }, provider)).rejects.toThrow(/cp065 lineage failure/);
+
+    expect(mutationSnapshot(db, vecAvailable)).toEqual(before);
+    expect(db.query<{ count: number }, []>(
+      `SELECT COUNT(*) AS count FROM state_entries WHERE metadata LIKE '%migration_source%'`,
+    ).get()!.count).toBe(0);
   });
 });

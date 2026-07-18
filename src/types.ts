@@ -591,6 +591,15 @@ export interface SearchOutput {
   query_expanded?: string;
 }
 
+/** Closed Markdown migration provenance contract for sams_write (§4.1, CP-065). */
+export interface MigrationSource {
+  file_path: string;
+  heading_path: string[];
+  line_range: [number, number];
+  migrated_at: string;
+  migration_run_id: string;
+}
+
 /** sams_write input (§4.1) */
 export interface WriteInput {
   type: EntryType;
@@ -612,6 +621,8 @@ export interface WriteInput {
   on_behalf_of_session_id?: string;
   on_behalf_of_actor_type?: ACFRole;
   on_behalf_of_actor_id?: string;
+  /** Optional Markdown source coordinates; validated by the shared strict parser. */
+  migration_source?: MigrationSource;
   /** Target project ID for cross-project writes (§8.5, CP-017) */
   target_project?: string;
   /**

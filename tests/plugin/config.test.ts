@@ -626,6 +626,25 @@ describe('CP-050 threading static-check', () => {
     expect(mcpWrite).toContain("required: ['type', 'content']");
   });
 
+  test('CP-065: sams_write schemas expose the same generic transform-free migration_source boundary', () => {
+    const zod = read('plugin/tools.ts');
+    const mcp = read('plugin/mcp-bridge.ts');
+    const zodWrite = zod.match(/tools\.sams_write =[\s\S]*?tools\.sams_update =/)?.[0] ?? '';
+    const mcpWrite = mcp.match(/name: 'sams_write',[\s\S]*?name: 'sams_update',/)?.[0] ?? '';
+    const zodField = zodWrite.match(/migration_source:\s*z\.object\(\{\}\)[\s\S]*?\r?\n\s*target_project:/)?.[0] ?? '';
+    const mcpField = mcpWrite.match(/migration_source:\s*\{[\s\S]*?\r?\n\s*\},\r?\n\s*target_project:/)?.[0] ?? '';
+
+    expect(zodField).toContain('z.object({}).passthrough().optional().describe(');
+    expect(zodField).not.toContain('.transform(');
+    expect(zodField).toContain('Load `/state-migration` for the closed contract.');
+    expect(mcpField).toContain("type: 'object'");
+    expect(mcpField).toContain('additionalProperties: true');
+    expect(mcpField).toContain('Load `/state-migration` for the closed contract.');
+    expect(mcpField).not.toContain('properties:');
+    expect(mcpField).not.toContain('required:');
+    expect(mcpWrite).toContain("required: ['type', 'content']");
+  });
+
   test('DD-L8: search.ts no longer reads the cross_project_score_multiplier override', () => {
     // The unused project_meta override read was removed; the constant is used directly.
     // Match the actual single-quoted string-literal read (the explanatory comment uses
