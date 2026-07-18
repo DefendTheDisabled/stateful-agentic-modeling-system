@@ -13,8 +13,11 @@ const paths = {
   manager: 'src/templates/agent/state-manager.md',
   stateUpdate: 'src/templates/skills/sams-state-update/SKILL.md',
   fallback: 'src/templates/skills/fallback-state-update/SKILL.md',
+  schema: 'src/templates/skills/sams-schema/SKILL.md',
   migration: 'src/templates/skills/state-migration/SKILL.md',
   compaction: 'src/templates/plugin/acf-compaction.ts',
+  replacementContract: 'tests/fixtures/cp061-state-manager-replacement-contract.json',
+  replacementWitness: 'tests/fixtures/state-manager-replacement-witness.ts',
 } as const;
 
 describe('CP-061 canonical state-management transition contract', () => {
@@ -96,6 +99,164 @@ describe('CP-061 canonical state-management transition contract', () => {
       expect(fallback).toContain(mode);
     }
     expect(fallback).toContain('ask rather than guess');
+  });
+
+  test('replacement-capability gate records mechanical proof and confirmed behavioral blockers without fixing them', () => {
+    const manager = read(paths.manager);
+    const fallback = read(paths.fallback);
+    const stateUpdate = read(paths.stateUpdate);
+    const schema = read(paths.schema);
+    const witness = read(paths.replacementWitness);
+    const contract = JSON.parse(read(paths.replacementContract)) as {
+      schemaVersion: number;
+      assurance: string;
+      gateVerdict: string;
+      productionBehaviorChanged: boolean;
+      modelInLoop: boolean;
+      testOnly: boolean;
+      blockers: Array<{ id: string; source: string; finding: string }>;
+      scenarios: Array<{ id: string; executor: string; mode: string | null }>;
+      authority: {
+        stateUpdaterMustRemainDiscoverableUntilBehavioralProof: boolean;
+        runtimeAllowedModes: string[];
+        unknownModeRejectedBeforeBaselines: boolean;
+      };
+      contractIndependence: {
+        oracleForbiddenInputs: string[];
+        durableScenarioReceiptSource: string;
+      };
+      preflightContract: {
+        requiredBeforeState: string;
+        noSyntheticStateIfMissing: boolean;
+        orderedSideBinding: string;
+        typedBaselines: Record<string, string[]>;
+        negativeProbeRule: string;
+      };
+      observationContract: {
+        capturedAfterEveryScenario: boolean;
+        oracle: { pure: boolean; consumesWitnessResult: boolean; witnessComparisonRequired: boolean };
+      };
+      markdownInvariants: { namedFiles: string[]; optionalExactSubsetsExercised: boolean };
+      agentPerformanceDualOutput: {
+        backendCount: number;
+        representationCount: number;
+        narrative: { type: string; section: string };
+        structured: {
+          stateManagerCanonicalSelect: string;
+          stateManagerExactSelectAccepted: boolean;
+          schemaCanonicalSelect: string;
+          schemaExecutableSelect: string;
+          schemaCanonicalInsert: string;
+          schemaExecutableInsert: string;
+          sourceControls: boolean;
+          canonicalQueryIncludesLimitOne: boolean;
+        };
+        markdownPaths: string[];
+      };
+      durableHashing: { algorithm: string; parentAuditRecomputes: boolean };
+      verifiedAuditFindings: Array<{ id: string }>;
+    };
+
+    // Confirmed source blockers are evidence, not silently repaired by this test-only gate.
+    expect(manager).not.toContain('/fallback-state-update');
+    expect(fallback).toContain('via editor (mcp_edit)');
+    expect(manager).toMatch(/permission:\n\s+edit: allow\n\s+bash: allow/iu);
+
+    expect(stateUpdate).toContain('Agent Performance Dual Output');
+    expect(stateUpdate).toContain('not backend dual-write');
+    expect(schema).toContain('Insert session_agents record (Dual Output Protocol)');
+    expect(schema).toContain("write_tables: ['session_agents']");
+    expect(schema).toContain('SELECT 1 FROM session_agents');
+    expect(schema).toContain('Skip INSERT if row returned');
+
+    expect(witness).toContain('TEST ONLY');
+    expect(witness).toContain('There is intentionally no mode-to-side routing here');
+    expect(witness).toContain('validateAdjudicatedPreflight');
+    expect(witness).toContain('deriveObservationVerdict');
+    expect(witness).toContain('buildObservationScenarioReceipt');
+    expect(witness).not.toMatch(/from ['"]\.\.\/\.\.\/src\//u);
+    expect(contract.schemaVersion).toBe(4);
+    expect(contract.assurance).toBe('mechanical-capability-only');
+    expect(contract.gateVerdict).toBe('BLOCKED_BEHAVIORAL_PROOF');
+    expect(contract.productionBehaviorChanged).toBe(false);
+    expect(contract.modelInLoop).toBe(false);
+    expect(contract.testOnly).toBe(true);
+    expect(contract.blockers.map(blocker => blocker.id)).toEqual(['B-01', 'B-02', 'B-03', 'B-04']);
+    expect(contract.scenarios.map(item => item.id)).toEqual([
+      'RC-01', 'RC-02', 'RC-03', 'RC-04', 'RC-05', 'RC-06',
+      'RC-07', 'RC-08', 'RC-09', 'RC-10', 'RC-11', 'RC-12',
+    ]);
+    expect(contract.authority.stateUpdaterMustRemainDiscoverableUntilBehavioralProof).toBe(true);
+    expect(contract.authority.runtimeAllowedModes).toEqual([
+      'sams_only', 'markdown_legacy', 'markdown_emergency', 'explicit_dual_write',
+    ]);
+    expect(contract.authority.unknownModeRejectedBeforeBaselines).toBe(true);
+    expect(contract.scenarios.slice(0, 11).every(item => item.executor === 'witness')).toBe(true);
+    expect(contract.scenarios[11]).toMatchObject({ id: 'RC-12', executor: 'observer-oracle', mode: null });
+    expect(contract.contractIndependence.durableScenarioReceiptSource).toBe('structured-observation-records-only');
+    expect(contract.contractIndependence.oracleForbiddenInputs).toContain('WitnessResult');
+    expect(contract.contractIndependence.oracleForbiddenInputs).toContain('independentEffectsVerified');
+    expect(contract.preflightContract).toMatchObject({
+      requiredBeforeState: 'BASELINES_CAPTURED',
+      noSyntheticStateIfMissing: true,
+    });
+    expect(contract.preflightContract.orderedSideBinding).toContain('backend, exact relative source paths');
+    expect(contract.preflightContract.typedBaselines.sams).toContain('projectUuid');
+    expect(contract.preflightContract.typedBaselines.sams).toContain('databasePath');
+    expect(contract.preflightContract.typedBaselines.markdown).toEqual([
+      'kind', 'schemaVersion', 'repositoryStatus', 'gitHead', 'gitStatus', 'governedFiles',
+    ]);
+    expect(contract.preflightContract.negativeProbeRule).toContain('Empty objects');
+    expect(contract.preflightContract.negativeProbeRule).toContain('unknown modes');
+    expect(contract.preflightContract.negativeProbeRule).toContain('empty side paths');
+    expect(contract.observationContract).toMatchObject({
+      capturedAfterEveryScenario: true,
+      oracle: { pure: true, consumesWitnessResult: false, witnessComparisonRequired: true },
+    });
+    expect(contract.markdownInvariants.namedFiles).toEqual([
+      'project-state.md',
+      'agent-state.md',
+      'project-state-archive.md',
+      'working-model.md',
+      'state-archive-index.md',
+    ]);
+    expect(contract.markdownInvariants.optionalExactSubsetsExercised).toBe(true);
+    expect(contract.agentPerformanceDualOutput).toMatchObject({
+      backendCount: 1,
+      representationCount: 2,
+      narrative: { type: 'agent_state', section: 'Session Performance' },
+      markdownPaths: [],
+    });
+    const stateManagerSelect = 'SELECT 1 FROM session_agents WHERE session_id = ?1 AND agent_id = ?2 '
+      + 'AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL))';
+    const schemaSelect = 'SELECT 1 FROM session_agents\n'
+      + 'WHERE session_id = ?1 AND agent_id = ?2\n'
+      + '  AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL));';
+    const schemaInsert = 'INSERT INTO session_agents (session_id, agent_id, agent_role, task_type, '
+      + 'task_description, quality_rating, notes)\nVALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);';
+    expect(contract.agentPerformanceDualOutput.structured).toMatchObject({
+      stateManagerCanonicalSelect: stateManagerSelect,
+      stateManagerExactSelectAccepted: true,
+      schemaCanonicalSelect: schemaSelect,
+      schemaExecutableSelect: schemaSelect.slice(0, -1),
+      schemaCanonicalInsert: schemaInsert,
+      schemaExecutableInsert: schemaInsert.slice(0, -1),
+      sourceControls: true,
+      canonicalQueryIncludesLimitOne: false,
+      schemaTransportNormalization: 'Strip exactly one terminal semicolon; preserve every other schema-query byte.',
+      schemaSelectExactFailureCode: 'multi_statement',
+      schemaInsertExactFailureCode: 'multi_statement',
+    });
+    expect(manager).toContain(stateManagerSelect);
+    expect(schema).toContain(schemaSelect);
+    expect(schema).toContain(schemaInsert);
+    expect(contract.durableHashing).toEqual(expect.objectContaining({
+      algorithm: 'sha256-normalized-lf-v1',
+      parentAuditRecomputes: true,
+    }));
+    expect(contract.verifiedAuditFindings.map(finding => finding.id)).toEqual([
+      'MF-01', 'MF-02', 'MF-03', 'MF-04',
+    ]);
   });
 
   test('active canonical instructions contain no ambient updater or state_source authority', () => {

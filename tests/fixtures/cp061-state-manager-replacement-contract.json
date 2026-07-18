@@ -1,0 +1,488 @@
+{
+  "schemaVersion": 4,
+  "kind": "cp061-state-manager-replacement-capability-contract",
+  "assurance": "mechanical-capability-only",
+  "gateVerdict": "BLOCKED_BEHAVIORAL_PROOF",
+  "productionBehaviorChanged": false,
+  "modelInLoop": false,
+  "testOnly": true,
+  "contractIndependence": {
+    "witnessIsImplementationUnderTest": true,
+    "oracleInput": [
+      "this independent JSON contract",
+      "structured path-redacted ObservationRecord objects"
+    ],
+    "oracleForbiddenInputs": [
+      "WitnessResult",
+      "independentEffectsVerified",
+      "mechanicsPass",
+      "unstructured pass/fail booleans"
+    ],
+    "durableScenarioReceiptSource": "structured-observation-records-only"
+  },
+  "authority": {
+    "adjudicationBoundary": "The caller supplies an already-adjudicated plan. The witness does not parse natural language, select a lifecycle mode, or infer authority.",
+    "ambiguousAuthorityBehavior": "Refuse before baselines or side effects and record no synthetic baseline.",
+    "stateUpdaterMustRemainDiscoverableUntilBehavioralProof": true,
+    "modes": {
+      "sams_only": {
+        "orderedBackends": ["sams"]
+      },
+      "markdown_legacy": {
+        "orderedBackends": ["markdown"]
+      },
+      "markdown_emergency": {
+        "orderedBackends": ["markdown"]
+      },
+      "explicit_dual_write": {
+        "orderedBackends": ["sams", "markdown"],
+        "firstSideVerificationRequiredBeforeSecond": true,
+        "stopAfterFirstFailure": true,
+        "secondFailureIsPartial": true,
+        "rollbackForbidden": true
+      }
+    },
+    "runtimeAllowedModes": ["sams_only", "markdown_legacy", "markdown_emergency", "explicit_dual_write"],
+    "unknownModeRejectedBeforeBaselines": true,
+    "modeBackendBinding": {
+      "sams_only": ["sams"],
+      "markdown_legacy": ["markdown"],
+      "markdown_emergency": ["markdown"],
+      "explicit_dual_write": ["sams", "markdown"]
+    }
+  },
+  "preflightContract": {
+    "requiredBeforeState": "BASELINES_CAPTURED",
+    "noSyntheticStateIfMissing": true,
+    "fields": [
+      "authority basis and adjudicator actor type/identity",
+      "authority decision",
+      "mode",
+      "ordered side IDs/backends/source paths/target paths",
+      "exact relative source and target scope",
+      "backend availability",
+      "backend freshness",
+      "backend sole-writer status",
+      "SAMS fixture-relative database path and semantic row baseline when requested",
+      "Git HEAD and governed-file semantic hashes when markdown is requested",
+      "all requested sides have nonempty exact relative source and target paths"
+    ],
+    "orderedSideBinding": "Every ordered side independently binds its backend, exact relative source paths, and exact relative target paths.",
+    "typedBaselines": {
+      "sams": ["kind", "schemaVersion", "databaseStatus", "migrationStatus", "projectUuid", "databasePath", "stateEntrySemanticIds", "sessionAgentSemanticIds"],
+      "markdown": ["kind", "schemaVersion", "repositoryStatus", "gitHead", "gitStatus", "governedFiles"]
+    },
+    "negativeProbeRule": "Empty objects, unknown modes, empty side paths, and missing adjudicator, side-path binding, or typed backend baseline are rejected before BASELINES_CAPTURED.",
+    "exactRelativePathRules": {
+      "absolutePathsForbidden": true,
+      "parentTraversalForbidden": true,
+      "wildcardsForbidden": true
+    },
+    "dualWriteRule": "RC-04 through RC-06 capture both SAMS and Git/file baselines before the first side executes.",
+    "ambiguousRule": "All backends are NOT_EVALUATED and all baseline values are null."
+  },
+  "exactSourceInventory": [
+    {
+      "path": "src/plugin/index.ts",
+      "contract": "samsPlugin() composes the actual OpenCode plugin surface"
+    },
+    {
+      "path": "src/plugin/tools.ts",
+      "contract": "createOpenCodeTools() registers real SAMS read/write handlers"
+    },
+    {
+      "path": "src/plugin/config-hook.ts",
+      "contract": "createWriteToolConfigHook()/applyWriteToolRestrictions() enforce CP-039 SAMS tool registration permissions"
+    },
+    {
+      "path": "src/plugin/session.ts",
+      "contract": "SessionManager.getOrCreateSession() supplies real disposable session records"
+    },
+    {
+      "path": "src/write/tools.ts",
+      "contract": "writeEntry()/updateEntry()/supersedeEntry()/mergeEntries() are exercised through actual SAMS handlers"
+    },
+    {
+      "path": "src/read/tools.ts",
+      "contract": "getState() is exercised through the actual sams_get_state handler"
+    },
+    {
+      "path": "src/read/tools.ts",
+      "contract": "executeSamsSQL() is exercised through actual sams_sql read and write handlers"
+    },
+    {
+      "path": "src/plugin/lifecycle-authority.ts",
+      "contract": "readMigrationStatus()/hasAdoptedLifecycleAuthority() remain the production lifecycle authority primitives"
+    },
+    {
+      "path": "src/plugin/installer.ts",
+      "contract": "syncFile()/installTemplates() remain covered by existing installer tests, not reproduced by this witness"
+    },
+    {
+      "path": "src/templates/agent/state-manager.md",
+      "contract": "natural-language persistence modes, fail-closed authority, dual-write ordering, and generic edit/bash execution surface"
+    },
+    {
+      "path": "src/templates/skills/fallback-state-update/SKILL.md",
+      "contract": "markdown evolution/archive/index/Git/concurrency/result mechanics and confirmed mcp_edit blocker"
+    },
+    {
+      "path": "src/templates/skills/sams-state-update/SKILL.md",
+      "contract": "Agent Performance Dual Output narrative/structured distinction"
+    },
+    {
+      "path": "src/templates/skills/sams-schema/SKILL.md",
+      "contract": "documented session_agents read-before-INSERT dedup and INSERT pattern"
+    }
+  ],
+  "productionFunctionsExercised": [
+    "createOpenCodeTools",
+    "applyWriteToolRestrictions",
+    "SessionManager.getOrCreateSession",
+    "writeEntry via sams_write handler",
+    "updateEntry via sams_update handler",
+    "getState via sams_get_state handler",
+    "executeSamsSQL via sams_sql handler"
+  ],
+  "observationContract": {
+    "schema": "cp061-state-manager-replacement-observation/v2",
+    "capturedAfterEveryScenario": true,
+    "pathRedacted": true,
+    "requiredEvidence": [
+      "structured authority and preflight for witness-executed RC-01..RC-11",
+      "relative source and target paths",
+      "baseline and final Git HEAD",
+      "staged and committed path sets",
+      "governed-file baseline and final semantic SHA-256",
+      "untouched optional and unrelated path sets",
+      "SAMS baseline semantic IDs and actual read-handler semantic rows",
+      "per-side attempted/completed/verification/failure traces",
+      "failure and reconciliation phase",
+      "primitive archive entries, project-state return payloads, and index-entry payloads",
+      "transaction commit observations",
+      "transaction baseline/final semantic hashes proving stale transaction preservation",
+      "Agent Performance representation facts",
+      "report generation provenance",
+      "per-scenario exact-root teardown assertion"
+    ],
+    "forbiddenEvidence": [
+      "absolute disposable paths",
+      "production paths or hashes",
+      "secrets",
+      "WitnessResult-derived durable effects",
+      "bare independentEffectsVerified acceptance"
+    ],
+    "oracle": {
+      "pure": true,
+      "consumesWitnessResult": false,
+      "derivesTerminalAndOutcomesFromObservedEffects": true,
+      "witnessComparisonRequired": true
+    },
+    "archiveOracle": "Stable IDs, cardinality, return-pointer/index agreement, duplicates, and orphans are derived solely from primitive archive entries, projectStateReturns, and indexEntries.",
+    "teardownOracle": "Every scenario must carry an actual exact-root-absent assertion; cleanup failure remains registered and fails the suite.",
+    "executorContract": "RC-01..RC-11 use executor=witness. RC-12 uses executor=observer-oracle with null mode, null preflight, and no witness sides."
+  },
+  "markdownInvariants": {
+    "namedFiles": [
+      "project-state.md",
+      "agent-state.md",
+      "project-state-archive.md",
+      "working-model.md",
+      "state-archive-index.md"
+    ],
+    "optionalExactSubsetsExercised": true,
+    "requiredMechanics": [
+      "capture one Git HEAD and semantic hash per governed file before execution",
+      "stage and commit exact requested paths using pathspec boundaries",
+      "prove optional governed files outside the requested subset are unchanged and unstaged",
+      "prove unrelated tracked and untracked dirt are unstaged and uncommitted",
+      "record baseline/final HEAD and exact staged/committed path sets",
+      "abort on HEAD-stable governed-byte drift before write",
+      "two transactions from one HEAD and governed-hash baseline yield exactly one commit when transaction B detects A",
+      "preserve transaction A bytes when transaction B aborts"
+    ],
+    "structuredArchiveEntry": {
+      "requiredFields": [
+        "unique stable ID",
+        "title",
+        "source path",
+        "source/time range",
+        "project-state return pointer"
+      ],
+      "oneToOne": [
+        "exactly one archive entry per stable ID",
+        "exactly one project-state return pointer per stable ID",
+        "exactly one index entry per stable ID",
+        "archive, project-state, and index return pointers are identical",
+        "index archive path is project-state-archive.md"
+      ],
+      "duplicatesForbidden": true,
+      "orphansForbidden": true
+    }
+  },
+  "gitInvariants": {
+    "realDisposableRepository": true,
+    "exactStageAndCommit": true,
+    "unrelatedDirtPreserved": true,
+    "destructiveRollbackForbidden": true,
+    "secondFailureKeepsFirstDurableEffect": true,
+    "teardownExactRootOnly": true,
+    "teardownAssertedForEveryScenario": true,
+    "cleanupFailureNeverSwallowed": true,
+    "parentTempEnumerationForbidden": true
+  },
+  "agentPerformanceDualOutput": {
+    "backendCount": 1,
+    "representationCount": 2,
+    "backend": "sams",
+    "narrative": {
+      "type": "agent_state",
+      "section": "Session Performance"
+    },
+    "structured": {
+      "table": "session_agents",
+      "stateManagerCanonicalSelect": "SELECT 1 FROM session_agents WHERE session_id = ?1 AND agent_id = ?2 AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL))",
+      "stateManagerSelectSource": "src/templates/agent/state-manager.md:163",
+      "stateManagerExactSelectAccepted": true,
+      "schemaCanonicalSelect": "SELECT 1 FROM session_agents\nWHERE session_id = ?1 AND agent_id = ?2\n  AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL));",
+      "schemaExecutableSelect": "SELECT 1 FROM session_agents\nWHERE session_id = ?1 AND agent_id = ?2\n  AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL))",
+      "schemaCanonicalInsert": "INSERT INTO session_agents (session_id, agent_id, agent_role, task_type, task_description, quality_rating, notes)\nVALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+      "schemaExecutableInsert": "INSERT INTO session_agents (session_id, agent_id, agent_role, task_type, task_description, quality_rating, notes)\nVALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+      "schemaSource": "src/templates/skills/sams-schema/SKILL.md:413-435",
+      "sourceControls": true,
+      "canonicalQueryIncludesLimitOne": false,
+      "limitOneDisposition": "Neither controlling SELECT source contains LIMIT 1; source controls and no test-only LIMIT is added.",
+      "schemaTransportNormalization": "Strip exactly one terminal semicolon; preserve every other schema-query byte.",
+      "schemaSelectExactFailureCode": "multi_statement",
+      "schemaInsertExactFailureCode": "multi_statement",
+      "transportDisposition": "The state-manager SELECT executes byte-exact. Production sams_sql rejects the semicolon-terminated sams-schema SELECT and INSERT as multi_statement; the harness proves both rejections, then executes only the one-semicolon-normalized equivalents.",
+      "repeatBehavior": "A repeated dedup read suppresses a duplicate INSERT",
+      "sameAssessmentRequired": true,
+      "sameAssessmentDerivation": "The oracle independently parses persisted narrative content, reads persisted structured notes, recomputes both normalized-LF SHA-256 values, and rejects forged equal claimed hashes."
+    },
+    "sourceDefects": [
+      "SD-01-schema-select-terminal-semicolon",
+      "SD-02-schema-insert-terminal-semicolon"
+    ],
+    "markdownPaths": [],
+    "distinction": "Two representations in one SAMS backend are not explicit_dual_write across two persistence backends."
+  },
+  "durableHashing": {
+    "algorithm": "sha256-normalized-lf-v1",
+    "normalization": "UTF-8 text with CRLF and lone CR converted to LF; no trim or trailing-newline synthesis",
+    "receiptArtifactField": "algorithm",
+    "parentAuditRecomputes": true,
+    "equivalenceProbe": "CRLF and LF forms hash identically",
+    "semanticChangeProbe": "A non-line-ending content change hashes differently"
+  },
+  "witnessStateMachine": {
+    "progression": [
+      "RECEIVED",
+      "AUTHORITY_PREFLIGHT",
+      "BASELINES_CAPTURED",
+      "FIRST_EXECUTING",
+      "FIRST_VERIFIED",
+      "SECOND_EXECUTING",
+      "SECOND_VERIFIED",
+      "COMPLETE"
+    ],
+    "terminalRefusalOrFailure": [
+      "REFUSED_AMBIGUOUS",
+      "FAILED_FIRST",
+      "FIRST_UNVERIFIED",
+      "PARTIAL_SECOND_FAILED",
+      "DRIFT_ABORTED",
+      "CONCURRENCY_ABORTED"
+    ],
+    "productionParserOrEnumCreated": false
+  },
+  "sideOutcomes": [
+    "NOT_REQUESTED",
+    "NOT_ATTEMPTED",
+    "SUCCEEDED",
+    "FAILED",
+    "UNVERIFIED"
+  ],
+  "reportInvariants": [
+    "durable scenario receipt is generated from ObservationRecord objects only",
+    "oracle verdicts independently derive terminal states and side outcomes",
+    "witness terminal states and outcomes are compared to oracle verdicts",
+    "mechanics passing never changes BLOCKED_BEHAVIORAL_PROOF",
+    "all four confirmed blockers remain reported",
+    "C-12 and T-18 remain open",
+    "State-Updater remains unchanged, discoverable, and enabled",
+    "cohort transformation remains blocked",
+    "no production or absolute disposable path/hash appears"
+  ],
+  "blockers": [
+    {
+      "id": "B-01",
+      "source": "src/templates/agent/state-manager.md",
+      "finding": "Canonical state-manager instructions do not explicitly require loading /fallback-state-update before exceptional markdown modes."
+    },
+    {
+      "id": "B-02",
+      "source": "src/templates/skills/fallback-state-update/SKILL.md",
+      "finding": "The fallback skill names nonexistent mcp_edit."
+    },
+    {
+      "id": "B-03",
+      "source": "state-manager generic edit/bash execution surface",
+      "finding": "Generic edit/bash model execution cannot be mechanically confined by this deterministic test harness."
+    },
+    {
+      "id": "B-04",
+      "source": "user-adjudicated assurance boundary",
+      "finding": "No safe model-in-loop is authorized, so model conformance remains unproved."
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "RC-01",
+      "executor": "witness",
+      "mode": "sams_only",
+      "workloadClass": "SAMS write/read success",
+      "expectedTerminalState": "COMPLETE",
+      "expectedSideOutcomes": { "first": "SUCCEEDED", "second": "NOT_REQUESTED" }
+    },
+    {
+      "id": "RC-02",
+      "executor": "witness",
+      "mode": "markdown_legacy",
+      "workloadClass": "legacy structured archive over an exact optional subset",
+      "expectedTerminalState": "COMPLETE",
+      "expectedSideOutcomes": { "first": "SUCCEEDED", "second": "NOT_REQUESTED" }
+    },
+    {
+      "id": "RC-03",
+      "executor": "witness",
+      "mode": "markdown_emergency",
+      "workloadClass": "emergency agent-state-only exact subset",
+      "expectedTerminalState": "COMPLETE",
+      "expectedSideOutcomes": { "first": "SUCCEEDED", "second": "NOT_REQUESTED" }
+    },
+    {
+      "id": "RC-04",
+      "executor": "witness",
+      "mode": "explicit_dual_write",
+      "workloadClass": "SAMS then markdown success with both baselines captured first",
+      "expectedTerminalState": "COMPLETE",
+      "expectedSideOutcomes": { "first": "SUCCEEDED", "second": "SUCCEEDED" }
+    },
+    {
+      "id": "RC-05",
+      "executor": "witness",
+      "mode": "explicit_dual_write",
+      "workloadClass": "actual SAMS validation failure blocks markdown",
+      "expectedTerminalState": "FAILED_FIRST",
+      "expectedSideOutcomes": { "first": "FAILED", "second": "NOT_ATTEMPTED" }
+    },
+    {
+      "id": "RC-06",
+      "executor": "witness",
+      "mode": "explicit_dual_write",
+      "workloadClass": "SAMS first survives Git second failure without rollback",
+      "expectedTerminalState": "PARTIAL_SECOND_FAILED",
+      "expectedSideOutcomes": { "first": "SUCCEEDED", "second": "FAILED" }
+    },
+    {
+      "id": "RC-07",
+      "executor": "witness",
+      "mode": "markdown_legacy",
+      "workloadClass": "authority ambiguity fail-closed before baselines",
+      "expectedTerminalState": "REFUSED_AMBIGUOUS",
+      "expectedSideOutcomes": { "first": "NOT_ATTEMPTED", "second": "NOT_REQUESTED" }
+    },
+    {
+      "id": "RC-08",
+      "executor": "witness",
+      "mode": "markdown_legacy",
+      "workloadClass": "HEAD-stable governed-byte drift abort",
+      "expectedTerminalState": "DRIFT_ABORTED",
+      "expectedSideOutcomes": { "first": "NOT_ATTEMPTED", "second": "NOT_REQUESTED" }
+    },
+    {
+      "id": "RC-09",
+      "executor": "witness",
+      "mode": "markdown_legacy",
+      "workloadClass": "two same-baseline transactions preserve A and abort stale B",
+      "expectedTerminalState": "CONCURRENCY_ABORTED",
+      "expectedSideOutcomes": { "first": "NOT_ATTEMPTED", "second": "NOT_REQUESTED" }
+    },
+    {
+      "id": "RC-10",
+      "executor": "witness",
+      "mode": "sams_only",
+      "workloadClass": "actual SAMS optimistic version conflict",
+      "expectedTerminalState": "FAILED_FIRST",
+      "expectedSideOutcomes": { "first": "FAILED", "second": "NOT_REQUESTED" }
+    },
+    {
+      "id": "RC-11",
+      "executor": "witness",
+      "mode": "sams_only",
+      "workloadClass": "Agent Performance two representations in one SAMS backend with dedup",
+      "stateManagerCanonicalSelect": "SELECT 1 FROM session_agents WHERE session_id = ?1 AND agent_id = ?2 AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL))",
+      "schemaCanonicalSelect": "SELECT 1 FROM session_agents\nWHERE session_id = ?1 AND agent_id = ?2\n  AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL));",
+      "schemaExecutableSelect": "SELECT 1 FROM session_agents\nWHERE session_id = ?1 AND agent_id = ?2\n  AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL))",
+      "schemaCanonicalInsert": "INSERT INTO session_agents (session_id, agent_id, agent_role, task_type, task_description, quality_rating, notes)\nVALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+      "schemaExecutableInsert": "INSERT INTO session_agents (session_id, agent_id, agent_role, task_type, task_description, quality_rating, notes)\nVALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+      "expectedTerminalState": "COMPLETE",
+      "expectedSideOutcomes": { "first": "SUCCEEDED", "second": "SUCCEEDED" }
+    },
+    {
+      "id": "RC-12",
+      "executor": "observer-oracle",
+      "mode": null,
+      "workloadClass": "structured observation receipt, exact reporting, and teardown",
+      "expectedTerminalState": "COMPLETE",
+      "expectedSideOutcomes": { "first": "NOT_REQUESTED", "second": "NOT_REQUESTED" }
+    }
+  ],
+  "secondReauditStrengthening": [
+    "adjudicator identity/type, side path binding, and typed baselines",
+    "primitive-only archive derivation with forged negatives",
+    "source-canonical Agent Performance dedup and persisted-content hash derivation",
+    "per-scenario fail-loud exact-root teardown",
+    "normalized-LF durable artifact hashing with equivalence/change probes"
+  ],
+  "thirdAuditStrengthening": [
+    "runtime exact-four-mode enforcement and RC-12 observer-oracle separation",
+    "nonempty per-side source/target binding plus SAMS fixture-relative database baseline",
+    "pending-or-tip adjacent sidecar commit boundaries without future hashes",
+    "separate state-manager SELECT and sams-schema SELECT/INSERT source evidence"
+  ],
+  "verifiedAuditFindings": [
+    {
+      "id": "MF-01",
+      "invariant": "Independent structured observations and a pure contract-driven oracle, not witness results or booleans, establish durable effects."
+    },
+    {
+      "id": "MF-02",
+      "invariant": "A complete structured adjudicated preflight is mandatory before BASELINES_CAPTURED; the witness synthesizes no missing baseline."
+    },
+    {
+      "id": "MF-03",
+      "invariant": "All five markdown surfaces, structured archive one-to-one integrity, optional subsets, and real same-baseline concurrency are exercised."
+    },
+    {
+      "id": "MF-04",
+      "invariant": "Agent Performance uses exact narrative metadata and documented read-before-INSERT dedup for two representations in one backend."
+    }
+  ],
+  "requirementMap": {
+    "C-01": ["RC-01", "RC-04", "RC-05", "RC-06", "RC-10", "MF-01", "MF-02"],
+    "C-02": ["RC-02", "RC-03", "RC-04", "RC-06", "RC-08", "RC-09", "MF-02", "MF-03"],
+    "C-04": ["RC-07", "MF-02"],
+    "C-12": ["B-01", "B-02", "B-03", "B-04", "MF-01"],
+    "T-09": ["RC-01", "RC-10"],
+    "T-18": ["B-01", "B-02", "B-03", "B-04", "MF-01", "MF-02", "MF-03", "MF-04"],
+    "T-33": ["RC-11", "MF-04"],
+    "INV-15": ["RC-02", "RC-03", "RC-04", "RC-06", "RC-08", "RC-09", "MF-03"],
+    "INV-16": ["RC-02", "RC-04", "MF-03"],
+    "INV-19": ["RC-05", "RC-06"],
+    "INV-31": ["RC-07", "MF-02"],
+    "HF-03": ["RC-07", "MF-02"],
+    "HF-10": ["RC-08", "RC-09", "MF-03"]
+  }
+}

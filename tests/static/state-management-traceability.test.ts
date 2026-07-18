@@ -156,6 +156,64 @@ interface AdjacentFollowOn {
 
 interface Fixture {
   schemaVersion: number;
+  contract: string;
+  replacementCapabilityGate: {
+    schemaVersion: number;
+    status: string;
+    assurance: string;
+    disposition: string;
+    evidenceRoot: string;
+    nestedPaths: string[];
+    parentPaths: string[];
+    newPaths: string[];
+    adjacentSidecarBoundary: {
+      schemaVersion: number;
+      status: string;
+      diffMode: string;
+      futureCommitHashesEmbedded: boolean;
+      pendingSemantics: string;
+      tipSemantics: string;
+      owners: Record<'nested' | 'parent', { acceptedBase: string; expectedPaths: string[] }>;
+      scopeSeparation: {
+        preSyncProjectionMembership: boolean;
+        cp061RowsGapsMapsMembership: boolean;
+        cp061CumulativeMapsMembership: boolean;
+      };
+    };
+    sourceBehaviorChanged: boolean;
+    modelInLoop: boolean;
+    testOnly: boolean;
+    structuredPreflightRequired: boolean;
+    adjudicatorIdentityRequired: boolean;
+    orderedSidePathBindingRequired: boolean;
+    typedBackendBaselinesRequired: boolean;
+    runtimeFourModeEnforcementRequired: boolean;
+    observerOracleRc12Required: boolean;
+    observationReceiptRequired: boolean;
+    oracleIndependentOfWitness: boolean;
+    primitiveArchiveOracleRequired: boolean;
+    persistedAssessmentOracleRequired: boolean;
+    perScenarioTeardownRequired: boolean;
+    durableHashAlgorithm: string;
+    canonicalDedupSourceControls: boolean;
+    stateManagerSelectExecutesByteExact: boolean;
+    schemaSelectDirectSamsSqlAccepted: boolean;
+    schemaInsertDirectSamsSqlAccepted: boolean;
+    schemaTransportNormalization: string;
+    bareEffectBooleanAcceptance: boolean;
+    markdownGovernedPaths: string[];
+    agentPerformanceDualOutput: { backendCount: number; representationCount: number; markdownPaths: string[] };
+    verifiedAuditFindingIds: string[];
+    stateUpdaterDisposition: string;
+    cohortTransformationBlocked: boolean;
+    addsCp061LedgerGap: boolean;
+    preSyncProjectionMembership: boolean;
+    expectedPreSyncGapCountUnchanged: number;
+    executableRequirementIds: string[];
+    governingRequirementIds: string[];
+    relevantHardFailureIds: string[];
+    confirmedBlockerIds: string[];
+  };
   authoritative: {
     cpLifecycle: {
       logicalId: string;
@@ -1183,8 +1241,24 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
 
     const expectedNestedP1 = Object.keys(fixture.partition1.changedFileRequirements.nested).sort();
     const expectedNestedFull = Object.keys(fixture.partition1.fullImplementationChangedFileRequirements.nested).sort();
+    const newNestedSidecarPaths = fixture.replacementCapabilityGate.newPaths
+      .filter(ref => ref.startsWith('nested:'))
+      .map(ref => ref.slice('nested:'.length))
+      .sort();
+    const rawNestedFull = deriveCommittedDelta(ROOT, fixture.partition1.diffBaselines.nested, 'HEAD');
+    const actualNestedFull = rawNestedFull.filter(path => !newNestedSidecarPaths.includes(path));
     expect(deriveCommittedDelta(ROOT, nestedP1.base, nestedP1.terminal)).toEqual(expectedNestedP1);
-    expect(deriveCommittedDelta(ROOT, fixture.partition1.diffBaselines.nested, 'HEAD')).toEqual(expectedNestedFull);
+    expect(newNestedSidecarPaths).toEqual([
+      'tests/fixtures/cp061-state-manager-replacement-contract.json',
+      'tests/fixtures/state-manager-replacement-witness.ts',
+      'tests/integration/state-manager-replacement-capability.test.ts',
+    ]);
+    expect(actualNestedFull).toEqual(expectedNestedFull);
+    expect(actualNestedFull).toContain('tests/fixtures/cp061-traceability.json');
+    expect(actualNestedFull).toContain('tests/static/state-management-traceability.test.ts');
+    expect(actualNestedFull).toContain('tests/static/state-management-transition.test.ts');
+    expect(rawNestedFull.filter(path => !newNestedSidecarPaths.slice(0, 2).includes(path))).not.toEqual(expectedNestedFull);
+    expect([...actualNestedFull, 'tests/fixtures/unapproved-sidecar-extra.json'].sort()).not.toEqual(expectedNestedFull);
 
     const deployedDirty = deriveScopedDirtyPaths(DEPLOYED_ROOT, deployedP4.changedPaths!);
     const deployedState: AcceptedDeployedBoundaryRuntimeState = {
@@ -2087,6 +2161,167 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     expect(fixture.closeoutContract.finalGreen).toBe(false);
     expect(fixture.closeoutContract.authorizedLiveStateUpdates).toBe(1);
     expect(fixture.closeoutContract.terminalImmutability).toContain('state-manager return is terminal evidence');
+  });
+
+  test('records replacement capability as a blocked entry gate outside the immutable projection and 37-gap ledger', () => {
+    const gate = fixture.replacementCapabilityGate;
+    expect(gate).toEqual({
+      schemaVersion: 4,
+      status: 'BLOCKED_BEHAVIORAL_PROOF',
+      assurance: 'mechanical-capability-only',
+      disposition: 'blocked-entry-gate',
+      evidenceRoot: 'parent:Artifacts_Agents/tests/cp061/2026-07-17T16-01-56-06-00_state-manager-replacement-capability',
+      nestedPaths: [
+        'nested:tests/fixtures/cp061-state-manager-replacement-contract.json',
+        'nested:tests/fixtures/state-manager-replacement-witness.ts',
+        'nested:tests/integration/state-manager-replacement-capability.test.ts',
+        'nested:tests/static/state-management-transition.test.ts',
+        'nested:tests/static/state-management-traceability.test.ts',
+        'nested:tests/fixtures/cp061-traceability.json',
+      ],
+      parentPaths: [
+        'parent:Artifacts_Agents/tests/cp061/Invoke-Cp061PreSyncAudit.ps1',
+        'parent:Artifacts_Agents/tests/cp061/2026-07-17T16-01-56-06-00_state-manager-replacement-capability/mechanical-capability-receipt.json',
+        'parent:Artifacts_Agents/tests/cp061/2026-07-17T16-01-56-06-00_state-manager-replacement-capability/report.md',
+      ],
+      newPaths: [
+        'nested:tests/fixtures/cp061-state-manager-replacement-contract.json',
+        'nested:tests/fixtures/state-manager-replacement-witness.ts',
+        'nested:tests/integration/state-manager-replacement-capability.test.ts',
+        'parent:Artifacts_Agents/tests/cp061/2026-07-17T16-01-56-06-00_state-manager-replacement-capability/mechanical-capability-receipt.json',
+        'parent:Artifacts_Agents/tests/cp061/2026-07-17T16-01-56-06-00_state-manager-replacement-capability/report.md',
+      ],
+      adjacentSidecarBoundary: {
+        schemaVersion: 1,
+        status: 'pending-or-tip',
+        diffMode: 'no-renames',
+        futureCommitHashesEmbedded: false,
+        pendingSemantics: 'Exact union of index, worktree, and untracked candidate paths equals expectedPaths; acceptedBase is ancestor-or-equal current HEAD.',
+        tipSemantics: 'Current HEAD commit has exact no-renames path set; HEAD^ is descendant-or-equal acceptedBase; every expected path is clean.',
+        owners: {
+          nested: {
+            acceptedBase: '12708390beafc7d777e0b349738007b731afd345',
+            expectedPaths: [
+              'tests/fixtures/cp061-state-manager-replacement-contract.json',
+              'tests/fixtures/state-manager-replacement-witness.ts',
+              'tests/integration/state-manager-replacement-capability.test.ts',
+              'tests/static/state-management-transition.test.ts',
+              'tests/static/state-management-traceability.test.ts',
+              'tests/fixtures/cp061-traceability.json',
+            ],
+          },
+          parent: {
+            acceptedBase: '6ffa8ca507e4da5e44b7b73be43ac1efd32d6f1f',
+            expectedPaths: [
+              'Artifacts_Agents/tests/cp061/Invoke-Cp061PreSyncAudit.ps1',
+              'Artifacts_Agents/tests/cp061/2026-07-17T16-01-56-06-00_state-manager-replacement-capability/mechanical-capability-receipt.json',
+              'Artifacts_Agents/tests/cp061/2026-07-17T16-01-56-06-00_state-manager-replacement-capability/report.md',
+            ],
+          },
+        },
+        scopeSeparation: {
+          preSyncProjectionMembership: false,
+          cp061RowsGapsMapsMembership: false,
+          cp061CumulativeMapsMembership: false,
+        },
+      },
+      sourceBehaviorChanged: false,
+      modelInLoop: false,
+      testOnly: true,
+      structuredPreflightRequired: true,
+      adjudicatorIdentityRequired: true,
+      orderedSidePathBindingRequired: true,
+      typedBackendBaselinesRequired: true,
+      runtimeFourModeEnforcementRequired: true,
+      observerOracleRc12Required: true,
+      observationReceiptRequired: true,
+      oracleIndependentOfWitness: true,
+      primitiveArchiveOracleRequired: true,
+      persistedAssessmentOracleRequired: true,
+      perScenarioTeardownRequired: true,
+      durableHashAlgorithm: 'sha256-normalized-lf-v1',
+      canonicalDedupSourceControls: true,
+      stateManagerSelectExecutesByteExact: true,
+      schemaSelectDirectSamsSqlAccepted: false,
+      schemaInsertDirectSamsSqlAccepted: false,
+      schemaTransportNormalization: 'strip-one-terminal-semicolon',
+      bareEffectBooleanAcceptance: false,
+      markdownGovernedPaths: [
+        'project-state.md',
+        'agent-state.md',
+        'project-state-archive.md',
+        'working-model.md',
+        'state-archive-index.md',
+      ],
+      agentPerformanceDualOutput: { backendCount: 1, representationCount: 2, markdownPaths: [] },
+      verifiedAuditFindingIds: ['MF-01', 'MF-02', 'MF-03', 'MF-04'],
+      stateUpdaterDisposition: 'unchanged-discoverable-enabled',
+      cohortTransformationBlocked: true,
+      addsCp061LedgerGap: false,
+      preSyncProjectionMembership: false,
+      expectedPreSyncGapCountUnchanged: 37,
+      executableRequirementIds: ['C-01', 'C-02', 'C-04', 'C-12', 'T-09', 'T-18', 'T-33', 'INV-15', 'INV-16', 'INV-19', 'INV-31', 'HF-03', 'HF-10'],
+      governingRequirementIds: ['C-01', 'C-02', 'C-04', 'C-12', 'T-09', 'T-18', 'T-33', 'INV-02', 'INV-03', 'INV-04', 'INV-05', 'INV-08', 'INV-10', 'INV-11', 'INV-12', 'INV-13', 'INV-16', 'INV-25', 'INV-26'],
+      relevantHardFailureIds: ['HF-01', 'HF-03', 'HF-04', 'HF-05', 'HF-06', 'HF-13', 'HF-14', 'HF-17', 'HF-19', 'HF-20', 'HF-21', 'HF-32', 'HF-34'],
+      confirmedBlockerIds: ['B-01', 'B-02', 'B-03', 'B-04'],
+    });
+    expect('outsidePreSyncPartitionPaths' in gate).toBe(false);
+    expect(gate.adjacentSidecarBoundary.futureCommitHashesEmbedded).toBe(false);
+    expect(gate.adjacentSidecarBoundary.scopeSeparation).toEqual({
+      preSyncProjectionMembership: false,
+      cp061RowsGapsMapsMembership: false,
+      cp061CumulativeMapsMembership: false,
+    });
+    expect(gate.nestedPaths.map(ref => ref.slice('nested:'.length))).toEqual(
+      gate.adjacentSidecarBoundary.owners.nested.expectedPaths,
+    );
+    expect(gate.parentPaths.map(ref => ref.slice('parent:'.length))).toEqual(
+      gate.adjacentSidecarBoundary.owners.parent.expectedPaths,
+    );
+
+    const computedGaps = fixture.rows
+      .filter(row => row.status === 'split-live-gate' || row.status === 'deferred-pre-sync')
+      .map(row => row.id);
+    expect(computedGaps).toHaveLength(gate.expectedPreSyncGapCountUnchanged);
+    expect(fixture.currentExpectedPreSyncGapIds).toEqual(computedGaps);
+    expect(fixture.currentExpectedPreSyncGapIds).toContain('C-12');
+    expect(fixture.currentExpectedPreSyncGapIds).toContain('T-18');
+
+    const projection = JSON.stringify(fixture.preSyncProjection);
+    expect(projection).not.toContain('replacementCapabilityGate');
+    expect(projection).not.toContain('BLOCKED_BEHAVIORAL_PROOF');
+    expect(canonicalSha256(fixture.preSyncProjection)).toBe('804b1f2fb077b754996c40e875cf532167f9d2449a491a383949c8be6e45673b');
+
+    const fullNestedPaths = Object.keys(fixture.partition1.fullImplementationChangedFileRequirements.nested);
+    const fullParentPaths = Object.keys(fixture.partition1.fullImplementationChangedFileRequirements.parent);
+    for (const ref of gate.newPaths) {
+      const separator = ref.indexOf(':');
+      const owner = ref.slice(0, separator);
+      const path = ref.slice(separator + 1);
+      if (owner === 'nested') expect(fullNestedPaths).not.toContain(path);
+      if (owner === 'parent') expect(fullParentPaths).not.toContain(path);
+    }
+
+    const independentContract = JSON.parse(
+      read(resolve(ROOT, 'tests/fixtures/cp061-state-manager-replacement-contract.json')),
+    ) as {
+      schemaVersion: number;
+      gateVerdict: string;
+      assurance: string;
+      requirementMap: Record<string, string[]>;
+      blockers: Array<{ id: string }>;
+      verifiedAuditFindings: Array<{ id: string }>;
+      observationContract: { oracle: { consumesWitnessResult: boolean } };
+    };
+    expect(independentContract.schemaVersion).toBe(4);
+    expect(independentContract.gateVerdict).toBe(gate.status);
+    expect(independentContract.assurance).toBe(gate.assurance);
+    expect(Object.keys(independentContract.requirementMap).sort()).toEqual(
+      [...gate.executableRequirementIds].sort(),
+    );
+    expect(independentContract.blockers.map(blocker => blocker.id)).toEqual(gate.confirmedBlockerIds);
+    expect(independentContract.verifiedAuditFindings.map(finding => finding.id)).toEqual(gate.verifiedAuditFindingIds);
+    expect(independentContract.observationContract.oracle.consumesWitnessResult).toBe(false);
   });
 
   test('retains fresh-no-markdown and exact focused C-01/C-02/C-11/T-33 surfaces', () => {
