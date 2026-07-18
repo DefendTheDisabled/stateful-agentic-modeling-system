@@ -1100,7 +1100,11 @@ function validateActiveOwnership(mode: 'PreSync' | 'Readiness', rows: TraceRow[]
   for (const owner of new Set(fixture.activeSurfaceInventory.flatMap(item => item.owningGapIds))) {
     const row = rowMap.get(owner);
     if (!row) { errors.push(`unknown-owner:${owner}`); continue; }
-    if (mode === 'PreSync' && !gaps.has(owner)) errors.push(`presync-owner-not-gap:${owner}`);
+    if (mode === 'PreSync'
+      && !gaps.has(owner)
+      && !fixture.activeSurfaceOwnershipContract.readiness.greenStatuses.includes(row.status)) {
+      errors.push(`presync-owner-neither-gap-nor-green:${owner}`);
+    }
     if (mode === 'Readiness') {
       if (!fixture.activeSurfaceOwnershipContract.readiness.greenStatuses.includes(row.status)) errors.push(`readiness-owner-not-green:${owner}`);
       if (evidenceRequired.has(owner) && !evidenced.has(owner)) errors.push(`readiness-owner-missing-evidence:${owner}`);
@@ -1355,8 +1359,8 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
       'skills/sams-state-update/references/working-model-curation.md',
     ]);
     expect(exactPathSet(partitionPaths, deployedFinalScope.baselineToFinalPaths)).toBe(false);
-    expect(rowsById.get('C-12')!.status).toBe('deferred-pre-sync');
-    expect(fixture.currentExpectedPreSyncGapIds).toContain('C-12');
+    expect(rowsById.get('C-12')!.status).toBe('implemented');
+    expect(fixture.currentExpectedPreSyncGapIds).not.toContain('C-12');
   });
 
   test('records proposed CP-064 as a spatial-only adjacent follow-on without changing CP-061 rows, gaps, or projection', () => {
@@ -1578,8 +1582,8 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     )).toEqual(Object.keys(parentFullMap).sort());
 
     const exactGaps = [
-      'C-10', 'C-11', 'C-12', 'C-13', 'C-14', 'C-16', 'C-18', 'C-20',
-      'T-14', 'T-15', 'T-16', 'T-18', 'T-22', 'T-23', 'T-24', 'T-25', 'T-28', 'T-31', 'T-33',
+      'C-10', 'C-11', 'C-13', 'C-14', 'C-16', 'C-18', 'C-20',
+      'T-14', 'T-15', 'T-16', 'T-22', 'T-23', 'T-24', 'T-25', 'T-28', 'T-31', 'T-33',
       'A-01', 'A-02', 'A-03', 'A-04', 'A-05', 'A-06', 'A-07',
       'INV-03', 'INV-08', 'INV-09', 'INV-10', 'INV-16', 'INV-18', 'INV-19', 'INV-21', 'INV-22', 'INV-24', 'INV-26',
     ];
@@ -2160,7 +2164,7 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     const computedGaps = fixture.rows
       .filter(row => row.status === 'split-live-gate' || row.status === 'deferred-pre-sync')
       .map(row => row.id);
-    expect(computedGaps).toHaveLength(37);
+    expect(computedGaps).toHaveLength(35);
     expect(fixture.currentExpectedPreSyncGapIds).toEqual(computedGaps);
     expect(fixture.coreRequirementGapIds).toEqual(computedGaps.filter(id => /^[CT]-/u.test(id)));
     for (const id of ['C-13', 'C-18', 'C-20', 'INV-21', 'INV-22']) {
@@ -2195,7 +2199,7 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     expect(fixture.closeoutContract.terminalImmutability).toContain('state-manager return is terminal evidence');
   });
 
-  test('freezes replacement sidecars and governs the bounded source correction outside immutable CP scope', () => {
+  test('freezes historical replacement sidecars without letting their old blockers govern current retirement', () => {
     const gate = fixture.replacementCapabilityGate;
     const correction = fixture.sourceDefectCorrectionGate;
     const roots = { nested: ROOT, parent: PARENT_ROOT, deployed: DEPLOYED_ROOT } as const;
@@ -2285,10 +2289,12 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
       .filter(row => row.status === 'split-live-gate' || row.status === 'deferred-pre-sync')
       .map(row => row.id);
     expect(fixture.rows).toHaveLength(86);
-    expect(computedGaps).toHaveLength(37);
+    expect(computedGaps).toHaveLength(35);
     expect(fixture.currentExpectedPreSyncGapIds).toEqual(computedGaps);
-    expect(fixture.currentExpectedPreSyncGapIds).toContain('C-12');
-    expect(fixture.currentExpectedPreSyncGapIds).toContain('T-18');
+    expect(rowsById.get('C-12')!.status).toBe('implemented');
+    expect(rowsById.get('T-18')!.status).toBe('implemented');
+    expect(fixture.currentExpectedPreSyncGapIds).not.toContain('C-12');
+    expect(fixture.currentExpectedPreSyncGapIds).not.toContain('T-18');
 
     const projection = JSON.stringify(fixture.preSyncProjection);
     expect(projection).not.toContain('replacementCapabilityGate');
@@ -2420,13 +2426,17 @@ describe('CP-061 canonical-to-staging synchronization contract', () => {
 
     const stateUpdater = resolve(DEPLOYED_ROOT, 'agent/state-updater.md');
     const deployedConfig = resolve(DEPLOYED_ROOT, 'opencode.json');
-    expect(createHash('sha256').update(readFileSync(stateUpdater)).digest('hex'))
-      .toBe('5fc7c880f841659164199c6b5e86675ad49f6b9193014a2e87262e4d1aeff7a6');
-    expect(createHash('sha256').update(readFileSync(deployedConfig)).digest('hex'))
-      .toBe('99e6b1060ea6f46b98e9129a293b122253c51f0aa894c997144f1f4270a8f064');
-    const config = read(deployedConfig);
-    expect(config).toContain('"state-updater": "allow"');
-    expect(config).toMatch(/"state-updater": \{[\s\S]*?"model": "anthropic\/sonnet-4-6-thinking"[\s\S]*?"edit": "allow"[\s\S]*?"bash": "allow"/u);
+    const deployedIcm = resolve(DEPLOYED_ROOT, 'icm.jsonc');
+    const deployedAgents = resolve(DEPLOYED_ROOT, 'AGENTS.md');
+    expect(existsSync(stateUpdater)).toBe(false);
+    for (const activeDiscoverySurface of [deployedConfig, deployedIcm, deployedAgents]) {
+      expect(read(activeDiscoverySurface)).not.toMatch(/state-updater/iu);
+    }
+
+    const historicalStateUpdate = read(resolve(ROOT, 'src/templates/skills/sams-state-update/SKILL.md'));
+    const historicalSchema = read(resolve(ROOT, 'src/templates/skills/sams-schema/SKILL.md'));
+    expect(historicalStateUpdate).toMatch(/Historical-only mapping:[^\n]+grants no current tasking, discovery, or write authority\./u);
+    expect(historicalSchema).toMatch(/Historical-only mapping:[^\n]+evidence mapping only, not active tasking or discovery authority\./u);
     for (const ref of fixture.identitySkillAbsence) {
       const parsed = parseQualifiedRef(ref);
       if (parsed.repo === 'nested' || parsed.repo === 'parent') expect(existsSync(localQualifiedPath(ref))).toBe(false);
@@ -2454,7 +2464,8 @@ describe('CP-061 canonical-to-staging synchronization contract', () => {
     expect(installation).toContain('skills/sams-backup-restore/SKILL.md');
     expect(installation).toContain('skills/sams-state-update/references/working-model-curation.md');
     expect(installation).toContain('CP-039 write-tool restrictions apply whether `hook_enabled` is `true` or `false`');
-    expect(installation).toContain('replacement-first State-Updater retirement sequence');
+    expect(installation).toContain('CP-061 Milestone 2 hard-removed State-Updater from both OpenCode discovery paths');
+    expect(installation).toContain('Do not recreate the retired agent or its permissions');
 
     expect(initialMigration).toContain('State Transition Hold');
     expect(initialMigration).toContain('PASS — adopted validation succeeds');
@@ -2478,7 +2489,9 @@ describe('CP-061 canonical-to-staging synchronization contract', () => {
     expect(stateManagement).toContain('State updates go through `state-manager` using `markdown_legacy`');
     expect(stateManagement).toContain('Only manifest-listed project paths may be transformed');
     expect(stateManagement).toContain('State Transition Hold');
-    expect(stateManagement).toContain('Do not remove State-Updater in this staging-only partition');
+    expect(stateManagement).toContain('CP-061 Milestone 2 hard-removed State-Updater from both OpenCode discovery paths');
+    expect(stateManagement).toContain('Milestone 3 owns project-cohort transformation');
+    expect(activeOperatorDocs).not.toMatch(/staging-only partition|Later authorized retirement|remains discoverable/iu);
 
     expect(activeOperatorDocs).not.toMatch(/(?:^|\n)\s*(?:[-*]|\d+\.)?\s*(?:task|use|invoke) (?:the )?State-Updater\b|via state-updater/iu);
     expect(activeOperatorDocs).not.toMatch(/fallback activates automatically/iu);

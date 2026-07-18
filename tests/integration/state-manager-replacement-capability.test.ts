@@ -943,8 +943,8 @@ function archiveEntryFor(id: 'RC-02' | 'RC-04'): ArchiveEntry {
   };
 }
 
-describe('CP-061 state-manager replacement capability gate', () => {
-  test('independent contract is exact, test-only, blocked, and incorporates MF-01..MF-04', () => {
+describe('historical CP-061 state-manager replacement capability evidence', () => {
+  test('independent historical contract is exact, test-only, blocked at capture, and incorporates MF-01..MF-04', () => {
     expect(CONTRACT.schemaVersion).toBe(5);
     expect(CONTRACT.kind).toBe('cp061-state-manager-replacement-capability-contract');
     expect(CONTRACT.assurance).toBe('mechanical-capability-only');

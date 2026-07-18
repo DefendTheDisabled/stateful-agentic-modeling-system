@@ -16,6 +16,7 @@ const paths = {
   schema: 'src/templates/skills/sams-schema/SKILL.md',
   migration: 'src/templates/skills/state-migration/SKILL.md',
   compaction: 'src/templates/plugin/acf-compaction.ts',
+  traceability: 'tests/fixtures/cp061-traceability.json',
   replacementContract: 'tests/fixtures/cp061-state-manager-replacement-contract.json',
   replacementWitness: 'tests/fixtures/state-manager-replacement-witness.ts',
 } as const;
@@ -107,7 +108,7 @@ describe('CP-061 canonical state-management transition contract', () => {
     expect(fallback).not.toContain('mcp_edit');
   });
 
-  test('replacement-capability gate records mechanical proof and confirmed behavioral blockers without fixing them', () => {
+  test('historical replacement-capability gate remains exact without governing user-accepted retirement', () => {
     const manager = read(paths.manager);
     const fallback = read(paths.fallback);
     const stateUpdate = read(paths.stateUpdate);
@@ -162,6 +163,10 @@ describe('CP-061 canonical state-management transition contract', () => {
       };
       durableHashing: { algorithm: string; parentAuditRecomputes: boolean };
       verifiedAuditFindings: Array<{ id: string }>;
+    };
+    const traceability = JSON.parse(read(paths.traceability)) as {
+      currentExpectedPreSyncGapIds: string[];
+      rows: Array<{ id: string; status: string }>;
     };
 
     // Source defects are corrected without changing the model-in-loop behavioral gate.
@@ -266,6 +271,11 @@ describe('CP-061 canonical state-management transition contract', () => {
     expect(contract.verifiedAuditFindings.map(finding => finding.id)).toEqual([
       'MF-01', 'MF-02', 'MF-03', 'MF-04',
     ]);
+    const currentRows = new Map(traceability.rows.map(row => [row.id, row]));
+    expect(currentRows.get('C-12')?.status).toBe('implemented');
+    expect(currentRows.get('T-18')?.status).toBe('implemented');
+    expect(traceability.currentExpectedPreSyncGapIds).not.toContain('C-12');
+    expect(traceability.currentExpectedPreSyncGapIds).not.toContain('T-18');
   });
 
   test('active canonical instructions contain no ambient updater or state_source authority', () => {
