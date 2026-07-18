@@ -300,16 +300,18 @@ Every successful statement is logged to `tool_write_log` with `tool_name='sams_s
 
 ### 1. Find entries by subject
 
+**Invocation:** `target: 'project'`, `mode: 'read'`
 ```sql
 SELECT entry_id, type, title, confidence, epistemic_status
 FROM state_entries
 WHERE subject_type = ?1 AND subject_id = ?2
   AND invalid_at IS NULL
-ORDER BY modified_at DESC;
+ORDER BY modified_at DESC
 ```
 
 ### 2. Trace supersession chains
 
+**Invocation:** `target: 'project'`, `mode: 'read'`
 ```sql
 WITH RECURSIVE chain(id, entry_id, supersedes_id, depth) AS (
   SELECT id, entry_id, supersedes_id, 0 FROM state_entries WHERE entry_id = ?1
@@ -317,22 +319,24 @@ WITH RECURSIVE chain(id, entry_id, supersedes_id, depth) AS (
   SELECT se.id, se.entry_id, se.supersedes_id, c.depth + 1
   FROM state_entries se JOIN chain c ON se.id = c.supersedes_id
 )
-SELECT * FROM chain ORDER BY depth;
+SELECT * FROM chain ORDER BY depth
 ```
 
 ### 3. Check injection history for a session
 
+**Invocation:** `target: 'project'`, `mode: 'read'`
 ```sql
 SELECT il.injection_type, il.injected_at, il.still_in_context,
        se.entry_id, se.title, se.type
 FROM injection_log il
 JOIN state_entries se ON se.id = il.state_entry_id
 WHERE il.session_id = ?1
-ORDER BY il.injected_at DESC;
+ORDER BY il.injected_at DESC
 ```
 
 ### 4. Analyze retrieval effectiveness (low-rated entries)
 
+**Invocation:** `target: 'project'`, `mode: 'read'`
 ```sql
 SELECT se.entry_id, se.title, se.type,
        AVG(rf.useful_score) AS avg_score,
@@ -342,11 +346,12 @@ FROM retrieval_feedback rf
 JOIN state_entries se ON se.id = rf.state_entry_id
 GROUP BY rf.state_entry_id
 HAVING AVG(rf.useful_score) < 0.3
-ORDER BY avg_score ASC;
+ORDER BY avg_score ASC
 ```
 
 ### 5. Find merge candidates (same subject, similar content)
 
+**Invocation:** `target: 'project'`, `mode: 'read'`
 ```sql
 SELECT a.entry_id AS entry_a, b.entry_id AS entry_b,
        a.title, b.title, a.type, a.subject_id
@@ -358,42 +363,44 @@ WHERE a.invalid_at IS NULL AND b.invalid_at IS NULL
   AND a.type = b.type
   AND a.preserve_until IS NULL AND b.preserve_until IS NULL
   AND a.created_at < datetime('now', '-48 hours')
-  AND b.created_at < datetime('now', '-48 hours');
+  AND b.created_at < datetime('now', '-48 hours')
 ```
 Use `sams_search` with `subject_type`/`subject_id` filters to check semantic similarity before merging.
 
 ### 6. Registry operations (federation target)
 
 **Get next type_seq for a new TODO entry:**
+**Invocation:** `target: 'federation'`, `mode: 'read'`
 ```sql
--- target: 'federation', mode: 'read'
 SELECT COALESCE(MAX(type_seq), 0) + 1 AS next_seq
-FROM registry_entries WHERE entry_type = 'todo';
+FROM registry_entries WHERE entry_type = 'todo'
 ```
 
 **Insert new registry entry:**
+**Invocation:** `target: 'federation'`, `mode: 'write'`, `write_tables: ['registry_entries']`
 ```sql
--- target: 'federation', mode: 'write', write_tables: ['registry_entries']
 INSERT INTO registry_entries (entry_type, type_seq, title, content, status, priority, source_type, created_by_agent, created_in_session, created_in_project)
-VALUES ('todo', ?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, ?8);
+VALUES ('todo', ?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, ?8)
 ```
 
 **Associate entry with project:**
+**Invocation:** `target: 'federation'`, `mode: 'write'`, `write_tables: ['registry_project_associations']`
 ```sql
--- target: 'federation', mode: 'write', write_tables: ['registry_project_associations']
-INSERT INTO registry_project_associations (registry_id, project_id) VALUES (?1, ?2);
+INSERT INTO registry_project_associations (registry_id, project_id) VALUES (?1, ?2)
 ```
 
 ### 7. Agent task affinity (via view)
 
+**Invocation:** `target: 'project'`, `mode: 'read'`
 ```sql
 SELECT * FROM agent_task_affinity
 WHERE task_type = ?1
-ORDER BY quality_ratio DESC;
+ORDER BY quality_ratio DESC
 ```
 
 ### 8. Temporal change triage (what changed since session X)
 
+**Invocation:** `target: 'project'`, `mode: 'read'`
 ```sql
 SELECT se.entry_id, se.type, se.title,
   CASE
@@ -407,15 +414,15 @@ WHERE se.created_session_index >= ?1
    OR se.modified_at > (SELECT started_at FROM sessions WHERE session_index = ?1)
    OR (se.invalid_at IS NOT NULL
        AND se.invalid_at > (SELECT started_at FROM sessions WHERE session_index = ?1))
-ORDER BY se.modified_at DESC;
+ORDER BY se.modified_at DESC
 ```
 
 ### 9. Insert session_agents record (Dual Output Protocol)
 
+**Invocation:** `target: 'project'`, `mode: 'write'`, `write_tables: ['session_agents']`
 ```sql
--- target: 'project', mode: 'write', write_tables: ['session_agents']
 INSERT INTO session_agents (session_id, agent_id, agent_role, task_type, task_description, quality_rating, notes)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
 ```
 
 Accompanies Session Performance narrative entries per SPEC §9.4.6. One row per agent per task type per session. `quality_rating` uses the ordinal scale: `exceptional`, `excellent`, `high`, `good-high`, `good`, `medium-high`, `medium`, `low`, or NULL if not assessed.
@@ -425,44 +432,52 @@ Accompanies Session Performance narrative entries per SPEC §9.4.6. One row per 
 Historical-only mapping: preserved `state-updater` assessments use role `assistant` as the nearest legacy enum value. This is evidence mapping only, not active tasking or discovery authority.
 
 **Dedup check** (separate `mode: 'read'` call — SELECT is NOT allowed in write mode):
+**Invocation:** `target: 'project'`, `mode: 'read'`
 ```sql
--- mode: 'read' (no write_tables needed)
 SELECT 1 FROM session_agents
 WHERE session_id = ?1 AND agent_id = ?2
-  AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL));
--- params: [session_id, agent_id, task_type]
+  AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL))
 ```
+**Params:** `[session_id, agent_id, task_type]`
 Skip INSERT if row returned. Execute the INSERT via `mode: 'write'`, `write_tables: ['session_agents']`.
 
 ### 10. Update session_agents assessment (CP-037)
 
+Fix `quality_rating` or `notes` for an existing row.
+**Invocation:** `target: 'project'`, `mode: 'write'`, `write_tables: ['session_agents']`
 ```sql
--- Fix quality_rating or notes for an existing row
--- target: 'project', mode: 'write', write_tables: ['session_agents']
 UPDATE session_agents
 SET quality_rating = ?1, notes = ?2
-WHERE id = ?3;
+WHERE id = ?3
 ```
 
 ### 11. Delete incorrect session_agents row (CP-037)
 
+Remove a duplicate or FK-broken row.
+**Invocation:** `target: 'project'`, `mode: 'write'`, `write_tables: ['session_agents']`
 ```sql
--- Remove duplicate or FK-broken rows
--- target: 'project', mode: 'write', write_tables: ['session_agents']
-DELETE FROM session_agents WHERE id = ?1;
+DELETE FROM session_agents WHERE id = ?1
 ```
 
 **Recommended pattern** — find then modify:
+
+Find the row first.
+**Invocation:** `target: 'project'`, `mode: 'read'`
 ```sql
--- Select to find the row first (mode: 'read')
 SELECT id, session_id, agent_id, task_type, quality_rating, notes
-FROM session_agents WHERE session_id = ?1 AND agent_id = ?2;
+FROM session_agents WHERE session_id = ?1 AND agent_id = ?2
+```
 
--- Delete by id (mode: 'write', write_tables: ['session_agents'])
-DELETE FROM session_agents WHERE id = ?1;
+Delete by id.
+**Invocation:** `target: 'project'`, `mode: 'write'`, `write_tables: ['session_agents']`
+```sql
+DELETE FROM session_agents WHERE id = ?1
+```
 
--- Update by id (mode: 'write', write_tables: ['session_agents'])
-UPDATE session_agents SET quality_rating = ?1, notes = ?2 WHERE id = ?3;
+Update by id.
+**Invocation:** `target: 'project'`, `mode: 'write'`, `write_tables: ['session_agents']`
+```sql
+UPDATE session_agents SET quality_rating = ?1, notes = ?2 WHERE id = ?3
 ```
 
 ---

@@ -1,0 +1,189 @@
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { openFederation } from '../../src/core/federation.js';
+import { applySchema } from '../../src/core/schema.js';
+import { executeSamsSQL } from '../../src/read/tools.js';
+
+const ROOT = resolve(import.meta.dir, '../..');
+const SCHEMA_SKILL = resolve(ROOT, 'src/templates/skills/sams-schema/SKILL.md');
+const INVOCATION = /^\*\*Invocation:\*\* `target: '(project|federation)'`, `mode: '(read|write|maintenance)'`(?:, `write_tables: \['([a-z_]+)'\]`)?$/u;
+
+type Target = 'project' | 'federation';
+type Mode = 'read' | 'write' | 'maintenance';
+
+interface DocumentedExample {
+  ordinal: number;
+  target: Target;
+  mode: Mode;
+  writeTables: string[];
+  sql: string;
+  statementType: string;
+  targetTable: string | null;
+  hasPlaceholders: boolean;
+}
+
+function stripSingleQuotedStringsForSemicolonCheck(sql: string): string {
+  // Deliberately mirrors validateSql's semicolon lexer.
+  return sql.replace(/'[^']*'/gu, '');
+}
+
+function stripSingleQuotedStringsForPlaceholderCheck(sql: string): string {
+  return sql.replace(/'([^']|'')*'/gu, "''");
+}
+
+function extractStatementType(sql: string): string {
+  const trimmed = sql.trim().toUpperCase();
+  if (trimmed.startsWith('WITH')) {
+    const writeMatch = trimmed.match(/\b(INSERT|UPDATE|DELETE|SELECT)\b/u);
+    return writeMatch ? writeMatch[1]! : 'WITH';
+  }
+  return trimmed.split(/\s+/u)[0]!;
+}
+
+function extractTargetTable(sql: string): string | null {
+  const upper = sql.trim().toUpperCase();
+  const insertMatch = upper.match(/INSERT\s+(?:OR\s+\w+\s+)?INTO\s+(\w+)/u);
+  if (insertMatch) return insertMatch[1]!.toLowerCase();
+  const updateMatch = upper.match(/UPDATE\s+(?:OR\s+\w+\s+)?(\w+)\s+SET/u);
+  if (updateMatch) return updateMatch[1]!.toLowerCase();
+  const deleteMatch = upper.match(/DELETE\s+FROM\s+(\w+)/u);
+  return deleteMatch ? deleteMatch[1]!.toLowerCase() : null;
+}
+
+function parseUsefulQueryExamples(): DocumentedExample[] {
+  const document = readFileSync(SCHEMA_SKILL, 'utf8').replace(/\r\n/gu, '\n');
+  const start = document.indexOf('## Useful Query Patterns');
+  const end = document.indexOf('\n---\n', start);
+  if (start < 0 || end < 0) throw new Error('Useful Query Patterns section is missing or unterminated');
+  const section = document.slice(start, end);
+  const examples: DocumentedExample[] = [];
+
+  for (const match of section.matchAll(/```sql\n([\s\S]*?)\n```/gu)) {
+    const prefix = section.slice(0, match.index).trimEnd();
+    const invocationLine = prefix.split('\n').at(-1) ?? '';
+    const invocation = invocationLine.match(INVOCATION);
+    if (!invocation) throw new Error(`SQL fence ${examples.length + 1} lacks exact external invocation metadata`);
+    const target = invocation[1] as Target;
+    const mode = invocation[2] as Mode;
+    const writeTables = invocation[3] ? [invocation[3]] : [];
+    const sql = match[1]!; // Exact documented payload: never trim, strip, or rewrite.
+    examples.push({
+      ordinal: examples.length + 1,
+      target,
+      mode,
+      writeTables,
+      sql,
+      statementType: extractStatementType(sql),
+      targetTable: extractTargetTable(sql),
+      hasPlaceholders: /\?(?:\d+)?/u.test(stripSingleQuotedStringsForPlaceholderCheck(sql)),
+    });
+  }
+  return examples;
+}
+
+const expectedInventory: Array<[Target, Mode, string, string | null, boolean]> = [
+  ['project', 'read', 'SELECT', null, true],
+  ['project', 'read', 'SELECT', null, true],
+  ['project', 'read', 'SELECT', null, true],
+  ['project', 'read', 'SELECT', null, false],
+  ['project', 'read', 'SELECT', null, false],
+  ['federation', 'read', 'SELECT', null, false],
+  ['federation', 'write', 'INSERT', 'registry_entries', true],
+  ['federation', 'write', 'INSERT', 'registry_project_associations', true],
+  ['project', 'read', 'SELECT', null, true],
+  ['project', 'read', 'SELECT', null, true],
+  ['project', 'write', 'INSERT', 'session_agents', true],
+  ['project', 'read', 'SELECT', null, true],
+  ['project', 'write', 'UPDATE', 'session_agents', true],
+  ['project', 'write', 'DELETE', 'session_agents', true],
+  ['project', 'read', 'SELECT', null, true],
+  ['project', 'write', 'DELETE', 'session_agents', true],
+  ['project', 'write', 'UPDATE', 'session_agents', true],
+];
+
+let projectDb: Database;
+let federationDb: Database;
+let federationRoot: string;
+
+beforeAll(() => {
+  projectDb = new Database(':memory:');
+  applySchema(projectDb);
+  federationRoot = mkdtempSync(join(tmpdir(), 'sams-schema-examples-'));
+  federationDb = openFederation(federationRoot);
+});
+
+afterAll(() => {
+  federationDb.close();
+  projectDb.close();
+  Bun.gc(true);
+  try {
+    rmSync(federationRoot, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+  } catch {
+    // Bun can retain a transient Windows WAL handle until process teardown.
+    // The test root is inside the runner's isolated temp root, which is removed
+    // by the isolation harness after the test process exits.
+  }
+});
+
+describe('sams-schema Useful Query Patterns executable corpus', () => {
+  test('has the exact 17-example inventory and validateSql-aligned lexical contract', () => {
+    const examples = parseUsefulQueryExamples();
+    expect(examples).toHaveLength(17);
+    expect(examples.map(example => [
+      example.target,
+      example.mode,
+      example.statementType,
+      example.targetTable,
+      example.hasPlaceholders,
+    ])).toEqual(expectedInventory);
+    expect(examples.filter(example => example.mode === 'read')).toHaveLength(10);
+    expect(examples.filter(example => example.mode === 'write')).toHaveLength(7);
+    expect(examples.filter(example => example.mode === 'maintenance')).toHaveLength(0);
+    expect(examples.filter(example => example.hasPlaceholders)).toHaveLength(14);
+    expect(examples.filter(example => !example.hasPlaceholders && example.mode === 'read')).toHaveLength(3);
+
+    for (const example of examples) {
+      expect(stripSingleQuotedStringsForSemicolonCheck(example.sql)).not.toContain(';');
+      expect(example.sql).not.toMatch(/(?:\.\.\.|…)/u);
+      expect(example.sql).not.toMatch(/^\s*--/u);
+      if (example.mode === 'read') {
+        expect(example.writeTables).toEqual([]);
+        expect(['SELECT', 'PRAGMA']).toContain(example.statementType);
+        expect(example.targetTable).toBeNull();
+      } else {
+        expect(example.targetTable).not.toBeNull();
+        expect(example.writeTables).toEqual([example.targetTable!]);
+        expect(['INSERT', 'UPDATE', 'DELETE']).toContain(example.statementType);
+      }
+    }
+  });
+
+  test('prepares every placeholder example byte-exact against its disposable schema', () => {
+    const examples = parseUsefulQueryExamples().filter(example => example.hasPlaceholders);
+    expect(examples).toHaveLength(14);
+    for (const example of examples) {
+      const targetDb = example.target === 'federation' ? federationDb : projectDb;
+      expect(() => {
+        const statement = targetDb.prepare(example.sql);
+        statement.finalize();
+      }).not.toThrow();
+    }
+  });
+
+  test('executes all self-contained reads through executeSamsSQL without transport normalization', () => {
+    const examples = parseUsefulQueryExamples().filter(example => !example.hasPlaceholders);
+    expect(examples).toHaveLength(3);
+    for (const example of examples) {
+      expect(example.mode).toBe('read');
+      const result = executeSamsSQL(projectDb, projectDb, {
+        query: example.sql,
+        mode: 'read',
+        target: example.target,
+      }, null, federationDb);
+      expect(Array.isArray(result.rows)).toBe(true);
+    }
+  });
+});

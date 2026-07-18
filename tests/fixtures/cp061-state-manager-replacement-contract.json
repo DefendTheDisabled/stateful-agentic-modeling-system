@@ -1,9 +1,9 @@
 {
-  "schemaVersion": 4,
+  "schemaVersion": 5,
   "kind": "cp061-state-manager-replacement-capability-contract",
   "assurance": "mechanical-capability-only",
   "gateVerdict": "BLOCKED_BEHAVIORAL_PROOF",
-  "productionBehaviorChanged": false,
+  "productionBehaviorChanged": true,
   "modelInLoop": false,
   "testOnly": true,
   "contractIndependence": {
@@ -124,7 +124,7 @@
     },
     {
       "path": "src/templates/skills/fallback-state-update/SKILL.md",
-      "contract": "markdown evolution/archive/index/Git/concurrency/result mechanics and confirmed mcp_edit blocker"
+      "contract": "markdown evolution/archive/index/Git/concurrency/result mechanics with tool-agnostic authorized file editing and no Git checkout/restore writer"
     },
     {
       "path": "src/templates/skills/sams-state-update/SKILL.md",
@@ -244,25 +244,73 @@
       "stateManagerCanonicalSelect": "SELECT 1 FROM session_agents WHERE session_id = ?1 AND agent_id = ?2 AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL))",
       "stateManagerSelectSource": "src/templates/agent/state-manager.md:163",
       "stateManagerExactSelectAccepted": true,
-      "schemaCanonicalSelect": "SELECT 1 FROM session_agents\nWHERE session_id = ?1 AND agent_id = ?2\n  AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL));",
-      "schemaExecutableSelect": "SELECT 1 FROM session_agents\nWHERE session_id = ?1 AND agent_id = ?2\n  AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL))",
-      "schemaCanonicalInsert": "INSERT INTO session_agents (session_id, agent_id, agent_role, task_type, task_description, quality_rating, notes)\nVALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
-      "schemaExecutableInsert": "INSERT INTO session_agents (session_id, agent_id, agent_role, task_type, task_description, quality_rating, notes)\nVALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-      "schemaSource": "src/templates/skills/sams-schema/SKILL.md:413-435",
+      "schemaCanonicalSelect": "SELECT 1 FROM session_agents\nWHERE session_id = ?1 AND agent_id = ?2\n  AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL))",
+      "schemaCanonicalInsert": "INSERT INTO session_agents (session_id, agent_id, agent_role, task_type, task_description, quality_rating, notes)\nVALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+      "schemaSource": "src/templates/skills/sams-schema/SKILL.md#9-insert-session_agents-record-dual-output-protocol",
       "sourceControls": true,
       "canonicalQueryIncludesLimitOne": false,
       "limitOneDisposition": "Neither controlling SELECT source contains LIMIT 1; source controls and no test-only LIMIT is added.",
-      "schemaTransportNormalization": "Strip exactly one terminal semicolon; preserve every other schema-query byte.",
-      "schemaSelectExactFailureCode": "multi_statement",
-      "schemaInsertExactFailureCode": "multi_statement",
-      "transportDisposition": "The state-manager SELECT executes byte-exact. Production sams_sql rejects the semicolon-terminated sams-schema SELECT and INSERT as multi_statement; the harness proves both rejections, then executes only the one-semicolon-normalized equivalents.",
+      "schemaExactSelectAccepted": true,
+      "schemaExactInsertAccepted": true,
+      "schemaTransportNormalization": "none",
+      "transportDisposition": "The state-manager SELECT and documented sams-schema SELECT/INSERT execute byte-exact through production sams_sql. No caller-side trimming, semicolon stripping, or query rewriting is permitted.",
       "repeatBehavior": "A repeated dedup read suppresses a duplicate INSERT",
       "sameAssessmentRequired": true,
       "sameAssessmentDerivation": "The oracle independently parses persisted narrative content, reads persisted structured notes, recomputes both normalized-LF SHA-256 values, and rejects forged equal claimed hashes."
     },
     "sourceDefects": [
-      "SD-01-schema-select-terminal-semicolon",
-      "SD-02-schema-insert-terminal-semicolon"
+      {
+        "id": "SD-01-schema-select-terminal-semicolon",
+        "status": "VERIFIED_FIX",
+        "maintenanceSubfinding": false,
+        "historicalFinding": "The documented sams-schema dedup SELECT ended in an unquoted terminal semicolon and was rejected by sams_sql as multi_statement.",
+        "evidence": [
+          "src/templates/skills/sams-schema/SKILL.md#dedup-check",
+          "tests/integration/state-manager-replacement-capability.test.ts#RC-11",
+          "tests/read/sams-schema-examples.test.ts"
+        ]
+      },
+      {
+        "id": "SD-02-schema-insert-terminal-semicolon",
+        "status": "VERIFIED_FIX",
+        "maintenanceSubfinding": false,
+        "historicalFinding": "The documented sams-schema session_agents INSERT ended in an unquoted terminal semicolon and was rejected by sams_sql as multi_statement.",
+        "evidence": [
+          "src/templates/skills/sams-schema/SKILL.md#9-insert-session_agents-record-dual-output-protocol",
+          "tests/integration/state-manager-replacement-capability.test.ts#RC-11",
+          "tests/read/sams-schema-examples.test.ts"
+        ]
+      },
+      {
+        "id": "SD-03-query-pattern-terminal-semicolon-corpus",
+        "status": "VERIFIED_FIX",
+        "maintenanceSubfinding": true,
+        "historicalFinding": "Other executable SQL fences under Useful Query Patterns also ended in unquoted terminal semicolons incompatible with validateSql.",
+        "evidence": [
+          "src/templates/skills/sams-schema/SKILL.md#useful-query-patterns",
+          "tests/read/sams-schema-examples.test.ts#exact-17-example-inventory"
+        ]
+      },
+      {
+        "id": "SD-04-query-pattern-payload-boundary",
+        "status": "VERIFIED_FIX",
+        "maintenanceSubfinding": true,
+        "historicalFinding": "Executable SQL fences mixed invocation comments into payloads and the final fence contained three statements.",
+        "evidence": [
+          "src/templates/skills/sams-schema/SKILL.md#useful-query-patterns",
+          "tests/read/sams-schema-examples.test.ts#one-statement-per-fence"
+        ]
+      },
+      {
+        "id": "SD-05-query-pattern-executable-corpus-gap",
+        "status": "VERIFIED_FIX",
+        "maintenanceSubfinding": true,
+        "historicalFinding": "No corpus test bound every documented SQL fence to validateSql-aligned lexical, prepare, and exact-execution behavior.",
+        "evidence": [
+          "tests/read/sams-schema-examples.test.ts",
+          "tests/read/tools.test.ts#semicolon-contract"
+        ]
+      }
     ],
     "markdownPaths": [],
     "distinction": "Two representations in one SAMS backend are not explicit_dual_write across two persistence backends."
@@ -308,7 +356,7 @@
     "oracle verdicts independently derive terminal states and side outcomes",
     "witness terminal states and outcomes are compared to oracle verdicts",
     "mechanics passing never changes BLOCKED_BEHAVIORAL_PROOF",
-    "all four confirmed blockers remain reported",
+    "all four historical findings remain reported with B-01/B-02 VERIFIED_FIX and B-03/B-04 OPEN_BLOCKER",
     "C-12 and T-18 remain open",
     "State-Updater remains unchanged, discoverable, and enabled",
     "cohort transformation remains blocked",
@@ -317,23 +365,45 @@
   "blockers": [
     {
       "id": "B-01",
+      "status": "VERIFIED_FIX",
       "source": "src/templates/agent/state-manager.md",
-      "finding": "Canonical state-manager instructions do not explicitly require loading /fallback-state-update before exceptional markdown modes."
+      "finding": "Canonical state-manager instructions do not explicitly require loading /fallback-state-update before exceptional markdown modes.",
+      "evidence": [
+        "src/templates/agent/state-manager.md#persistence-modes-and-authority",
+        "tests/static/state-management-transition.test.ts",
+        "tests/static/state-management-traceability.test.ts#three-location-correction-parity"
+      ]
     },
     {
       "id": "B-02",
+      "status": "VERIFIED_FIX",
       "source": "src/templates/skills/fallback-state-update/SKILL.md",
-      "finding": "The fallback skill names nonexistent mcp_edit."
+      "finding": "The fallback skill names nonexistent mcp_edit.",
+      "evidence": [
+        "src/templates/skills/fallback-state-update/SKILL.md#state-file-safety",
+        "tests/static/state-management-transition.test.ts",
+        "tests/static/state-management-traceability.test.ts#three-location-correction-parity"
+      ]
     },
     {
       "id": "B-03",
+      "status": "OPEN_BLOCKER",
       "source": "state-manager generic edit/bash execution surface",
-      "finding": "Generic edit/bash model execution cannot be mechanically confined by this deterministic test harness."
+      "finding": "Generic edit/bash model execution cannot be mechanically confined by this deterministic test harness.",
+      "evidence": [
+        "tests/fixtures/state-manager-replacement-witness.ts#WITNESS_GATE_VERDICT",
+        "tests/integration/state-manager-replacement-capability.test.ts"
+      ]
     },
     {
       "id": "B-04",
+      "status": "OPEN_BLOCKER",
       "source": "user-adjudicated assurance boundary",
-      "finding": "No safe model-in-loop is authorized, so model conformance remains unproved."
+      "finding": "No safe model-in-loop is authorized, so model conformance remains unproved.",
+      "evidence": [
+        "tests/fixtures/cp061-state-manager-replacement-contract.json#gateVerdict",
+        "tests/fixtures/state-manager-replacement-witness.ts#WITNESS_GATE_VERDICT"
+      ]
     }
   ],
   "scenarios": [
@@ -423,10 +493,8 @@
       "mode": "sams_only",
       "workloadClass": "Agent Performance two representations in one SAMS backend with dedup",
       "stateManagerCanonicalSelect": "SELECT 1 FROM session_agents WHERE session_id = ?1 AND agent_id = ?2 AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL))",
-      "schemaCanonicalSelect": "SELECT 1 FROM session_agents\nWHERE session_id = ?1 AND agent_id = ?2\n  AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL));",
-      "schemaExecutableSelect": "SELECT 1 FROM session_agents\nWHERE session_id = ?1 AND agent_id = ?2\n  AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL))",
-      "schemaCanonicalInsert": "INSERT INTO session_agents (session_id, agent_id, agent_role, task_type, task_description, quality_rating, notes)\nVALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
-      "schemaExecutableInsert": "INSERT INTO session_agents (session_id, agent_id, agent_role, task_type, task_description, quality_rating, notes)\nVALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+      "schemaCanonicalSelect": "SELECT 1 FROM session_agents\nWHERE session_id = ?1 AND agent_id = ?2\n  AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL))",
+      "schemaCanonicalInsert": "INSERT INTO session_agents (session_id, agent_id, agent_role, task_type, task_description, quality_rating, notes)\nVALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
       "expectedTerminalState": "COMPLETE",
       "expectedSideOutcomes": { "first": "SUCCEEDED", "second": "SUCCEEDED" }
     },
@@ -449,7 +517,7 @@
   "thirdAuditStrengthening": [
     "runtime exact-four-mode enforcement and RC-12 observer-oracle separation",
     "nonempty per-side source/target binding plus SAMS fixture-relative database baseline",
-    "pending-or-tip adjacent sidecar commit boundaries without future hashes",
+    "accepted historical sidecar commit boundaries plus a descendant-safe pending-or-tip source-defect correction boundary",
     "separate state-manager SELECT and sams-schema SELECT/INSERT source evidence"
   ],
   "verifiedAuditFindings": [

@@ -213,7 +213,7 @@ One state-manager owns the markdown paths. Do not run parallel writers. Before a
 git log --oneline project-state.md
 # 2. View without modifying working directory
 git show <commit>:project-state.md
-# 3. Apply changes via editor (mcp_edit), NOT git checkout
+# 3. Apply changes through the available, authorized file-editing capability; never use Git checkout or restore as the writer.
 ```
 
 **Detecting corrupted state files** — signs of reversion:

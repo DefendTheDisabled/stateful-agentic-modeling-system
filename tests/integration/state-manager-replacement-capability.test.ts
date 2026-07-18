@@ -66,9 +66,7 @@ type ContractScenario = {
   expectedSideOutcomes: { first: SideOutcome; second: SideOutcome };
   stateManagerCanonicalSelect?: string;
   schemaCanonicalSelect?: string;
-  schemaExecutableSelect?: string;
   schemaCanonicalInsert?: string;
-  schemaExecutableInsert?: string;
 };
 
 type ReplacementContract = {
@@ -80,7 +78,7 @@ type ReplacementContract = {
   modelInLoop: boolean;
   exactSourceInventory: Array<{ path: string; contract: string }>;
   productionFunctionsExercised: string[];
-  blockers: Array<{ id: string; source: string; finding: string }>;
+  blockers: Array<{ id: string; status: 'VERIFIED_FIX' | 'OPEN_BLOCKER'; source: string; finding: string; evidence: string[] }>;
   scenarios: ContractScenario[];
   requirementMap: Record<string, string[]>;
   verifiedAuditFindings: Array<{ id: string; invariant: string }>;
@@ -92,13 +90,11 @@ type ReplacementContract = {
       stateManagerCanonicalSelect: string;
       stateManagerExactSelectAccepted: boolean;
       schemaCanonicalSelect: string;
-      schemaExecutableSelect: string;
       schemaCanonicalInsert: string;
-      schemaExecutableInsert: string;
       canonicalQueryIncludesLimitOne: boolean;
-      schemaTransportNormalization: string;
-      schemaSelectExactFailureCode: string;
-      schemaInsertExactFailureCode: string;
+      schemaExactSelectAccepted: boolean;
+      schemaExactInsertAccepted: boolean;
+      schemaTransportNormalization: 'none';
     };
   } & Record<string, unknown>;
   durableHashing: { algorithm: string };
@@ -920,9 +916,7 @@ function assertOracleMatchesWitness(result: WitnessResult, observation: Observat
       workloadClass: expected.workloadClass,
       stateManagerCanonicalSelect: expected.stateManagerCanonicalSelect,
       schemaCanonicalSelect: expected.schemaCanonicalSelect,
-      schemaExecutableSelect: expected.schemaExecutableSelect,
       schemaCanonicalInsert: expected.schemaCanonicalInsert,
-      schemaExecutableInsert: expected.schemaExecutableInsert,
     },
     observation,
   );
@@ -951,11 +945,11 @@ function archiveEntryFor(id: 'RC-02' | 'RC-04'): ArchiveEntry {
 
 describe('CP-061 state-manager replacement capability gate', () => {
   test('independent contract is exact, test-only, blocked, and incorporates MF-01..MF-04', () => {
-    expect(CONTRACT.schemaVersion).toBe(4);
+    expect(CONTRACT.schemaVersion).toBe(5);
     expect(CONTRACT.kind).toBe('cp061-state-manager-replacement-capability-contract');
     expect(CONTRACT.assurance).toBe('mechanical-capability-only');
     expect(CONTRACT.gateVerdict).toBe('BLOCKED_BEHAVIORAL_PROOF');
-    expect(CONTRACT.productionBehaviorChanged).toBe(false);
+    expect(CONTRACT.productionBehaviorChanged).toBe(true);
     expect(CONTRACT.modelInLoop).toBe(false);
     expect(CONTRACT.verifiedAuditFindings.map(item => item.id)).toEqual(['MF-01', 'MF-02', 'MF-03', 'MF-04']);
     expect(CONTRACT.markdownInvariants.namedFiles).toEqual([...ALL_MARKDOWN_PATHS]);
@@ -966,6 +960,9 @@ describe('CP-061 state-manager replacement capability gate', () => {
     expect(CONTRACT.scenarios.slice(0, 11).every(item => item.executor === 'witness')).toBe(true);
     expect(scenario('RC-12')).toMatchObject({ executor: 'observer-oracle', mode: null });
     expect(CONTRACT.blockers.map(item => item.id)).toEqual(['B-01', 'B-02', 'B-03', 'B-04']);
+    expect(CONTRACT.blockers.map(item => item.status)).toEqual([
+      'VERIFIED_FIX', 'VERIFIED_FIX', 'OPEN_BLOCKER', 'OPEN_BLOCKER',
+    ]);
     for (const required of ['C-01', 'C-02', 'C-04', 'C-12', 'T-09', 'T-18', 'T-33']) {
       expect(CONTRACT.requirementMap[required]?.length).toBeGreaterThan(0);
     }
@@ -1358,19 +1355,20 @@ describe('CP-061 state-manager replacement capability gate', () => {
         const source = scenario('RC-11');
         const stateManagerCanonicalSelect = source.stateManagerCanonicalSelect!;
         const schemaCanonicalSelect = source.schemaCanonicalSelect!;
-        const schemaExecutableSelect = source.schemaExecutableSelect!;
         const schemaCanonicalInsert = source.schemaCanonicalInsert!;
-        const schemaExecutableInsert = source.schemaExecutableInsert!;
         let schemaProbesCompleted = false;
         expect(stateManagerCanonicalSelect).toBe(
           CONTRACT.agentPerformanceDualOutput.structured.stateManagerCanonicalSelect,
         );
         expect(schemaCanonicalSelect).toBe(CONTRACT.agentPerformanceDualOutput.structured.schemaCanonicalSelect);
-        expect(schemaExecutableSelect).toBe(schemaCanonicalSelect.replace(/;$/, ''));
         expect(schemaCanonicalInsert).toBe(CONTRACT.agentPerformanceDualOutput.structured.schemaCanonicalInsert);
-        expect(schemaExecutableInsert).toBe(schemaCanonicalInsert.replace(/;$/, ''));
+        expect(schemaCanonicalSelect).not.toContain(';');
+        expect(schemaCanonicalInsert).not.toContain(';');
         expect(CONTRACT.agentPerformanceDualOutput.structured.canonicalQueryIncludesLimitOne).toBe(false);
         expect(CONTRACT.agentPerformanceDualOutput.structured.stateManagerExactSelectAccepted).toBe(true);
+        expect(CONTRACT.agentPerformanceDualOutput.structured.schemaExactSelectAccepted).toBe(true);
+        expect(CONTRACT.agentPerformanceDualOutput.structured.schemaExactInsertAccepted).toBe(true);
+        expect(CONTRACT.agentPerformanceDualOutput.structured.schemaTransportNormalization).toBe('none');
         const structured = observedSide({
           id: 'sams-session-agents',
           backend: 'sams',
@@ -1396,15 +1394,8 @@ describe('CP-061 state-manager replacement capability gate', () => {
               mode: 'read', query: schemaCanonicalSelect,
               params: ['ses-rc11', 'associate-gpt', 'technical_audit'],
             });
-            if (!String(schemaSelectExact.error ?? '').includes('multi_statement')) {
-              throw new WitnessOperationError('SCHEMA_SELECT_EXACT_NOT_REJECTED');
-            }
-            const schemaSelectNormalized = await invokeTool(sams, 'sams_sql', {
-              mode: 'read', query: schemaExecutableSelect,
-              params: ['ses-rc11', 'associate-gpt', 'technical_audit'],
-            });
-            if (schemaSelectNormalized.error || Number(schemaSelectNormalized.row_count ?? 0) !== 0) {
-              throw new WitnessOperationError('SCHEMA_SELECT_NORMALIZED_FAILED');
+            if (schemaSelectExact.error || Number(schemaSelectExact.row_count ?? 0) !== 0) {
+              throw new WitnessOperationError('SCHEMA_SELECT_EXACT_FAILED');
             }
             const schemaInsertExact = await invokeTool(sams, 'sams_sql', {
               mode: 'write',
@@ -1414,21 +1405,9 @@ describe('CP-061 state-manager replacement capability gate', () => {
                 taskDescription, 'high', assessmentText,
               ],
               write_tables: ['session_agents'],
-              reason: 'Disposable exact schema INSERT rejection proof',
+              reason: 'Disposable byte-exact documented schema INSERT proof',
             });
-            if (!String(schemaInsertExact.error ?? '').includes('multi_statement')) {
-              throw new WitnessOperationError('SCHEMA_INSERT_EXACT_NOT_REJECTED');
-            }
-            const output = await invokeTool(sams, 'sams_sql', {
-              mode: 'write', query: schemaExecutableInsert,
-              params: [
-                'ses-rc11', 'associate-gpt', 'associate', 'technical_audit',
-                taskDescription, 'high', assessmentText,
-              ],
-              write_tables: ['session_agents'],
-              reason: 'Disposable normalized schema INSERT proof',
-            });
-            if (output.error) throw new WitnessOperationError('SESSION_AGENTS_WRITE_FAILED');
+            if (schemaInsertExact.error) throw new WitnessOperationError('SCHEMA_INSERT_EXACT_FAILED');
             insertCalls++;
             schemaProbesCompleted = true;
           },
@@ -1485,14 +1464,10 @@ describe('CP-061 state-manager replacement capability gate', () => {
           stateManagerCanonicalSelect,
           stateManagerExactSelectAccepted: true,
           schemaCanonicalSelect,
-          schemaExecutableSelect,
-          schemaSelectExactFailureCode: 'multi_statement',
-          schemaSelectNormalizedExecuted: true,
+          schemaExactSelectAccepted: true,
           schemaCanonicalInsert,
-          schemaExecutableInsert,
-          schemaInsertExactFailureCode: 'multi_statement',
-          schemaInsertNormalizedExecuted: true,
-          schemaTransportNormalization: 'strip-one-terminal-semicolon',
+          schemaExactInsertAccepted: true,
+          schemaTransportNormalization: 'none',
           dedupReadCalls,
           insertCalls,
           repeatSuppressed,
@@ -1602,10 +1577,13 @@ describe('CP-061 state-manager replacement capability gate', () => {
         );
       expect(() => deriveObservationVerdict(rc11Contract, divergentNarrative)).toThrow('side-effect:sams-agent-state');
 
-      // The durable parent receipt is bound byte-for-structure to the generated
-      // observation receipt; it is not authored from witness terminal fields.
+      // The accepted mechanical receipt is immutable historical evidence. It
+      // intentionally records the pre-correction RC-11 transport defect and is
+      // therefore not rewritten to equal this corrected observation receipt.
       const durable = JSON.parse(readFileSync(DURABLE_RECEIPT_PATH, 'utf8')) as { scenarioReceipt: ObservationScenarioReceipt };
-      expect(durable.scenarioReceipt).toEqual(scenarioReceipt);
+      const historicalRc11 = durable.scenarioReceipt.observations.find(item => item.scenarioId === 'RC-11')!;
+      expect(String(historicalRc11.agentPerformance?.schemaTransportNormalization)).toBe('strip-one-terminal-semicolon');
+      expect(durable.scenarioReceipt).not.toEqual(scenarioReceipt);
 
       // Demonstrate oracle independence: changing an unused witness copy cannot
       // alter a verdict because the pure oracle accepts no WitnessResult input.

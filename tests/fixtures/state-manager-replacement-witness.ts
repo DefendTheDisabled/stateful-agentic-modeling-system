@@ -14,8 +14,6 @@ export const WITNESS_ASSURANCE = 'mechanical-capability-only' as const;
 export const WITNESS_GATE_VERDICT = 'BLOCKED_BEHAVIORAL_PROOF' as const;
 
 export const CONFIRMED_BEHAVIORAL_BLOCKERS = [
-  'B-01',
-  'B-02',
   'B-03',
   'B-04',
 ] as const;
@@ -269,14 +267,10 @@ export interface AgentPerformanceObservation {
   stateManagerCanonicalSelect: string;
   stateManagerExactSelectAccepted: true;
   schemaCanonicalSelect: string;
-  schemaExecutableSelect: string;
-  schemaSelectExactFailureCode: 'multi_statement';
-  schemaSelectNormalizedExecuted: true;
+  schemaExactSelectAccepted: true;
   schemaCanonicalInsert: string;
-  schemaExecutableInsert: string;
-  schemaInsertExactFailureCode: 'multi_statement';
-  schemaInsertNormalizedExecuted: true;
-  schemaTransportNormalization: 'strip-one-terminal-semicolon';
+  schemaExactInsertAccepted: true;
+  schemaTransportNormalization: 'none';
   dedupReadCalls: number;
   insertCalls: number;
   repeatSuppressed: boolean;
@@ -350,9 +344,7 @@ export interface OracleScenarioContract {
   workloadClass: string;
   stateManagerCanonicalSelect?: string;
   schemaCanonicalSelect?: string;
-  schemaExecutableSelect?: string;
   schemaCanonicalInsert?: string;
-  schemaExecutableInsert?: string;
 }
 
 export interface OracleVerdict {
@@ -772,20 +764,14 @@ function agentPerformanceEffectPresent(
   const narrativeAssessment = extractPersistedNarrativeAssessment(performance.narrative.persistedContent);
   if (!narrativeAssessment || performance.hashAlgorithm !== NORMALIZED_LF_SHA256_ALGORITHM
     || !scenario.stateManagerCanonicalSelect || !scenario.schemaCanonicalSelect
-    || !scenario.schemaExecutableSelect || !scenario.schemaCanonicalInsert || !scenario.schemaExecutableInsert
+    || !scenario.schemaCanonicalInsert
     || performance.stateManagerCanonicalSelect !== scenario.stateManagerCanonicalSelect
     || performance.schemaCanonicalSelect !== scenario.schemaCanonicalSelect
-    || performance.schemaExecutableSelect !== scenario.schemaExecutableSelect
     || performance.schemaCanonicalInsert !== scenario.schemaCanonicalInsert
-    || performance.schemaExecutableInsert !== scenario.schemaExecutableInsert
-    || performance.schemaExecutableSelect !== scenario.schemaCanonicalSelect.replace(/;$/, '')
-    || performance.schemaExecutableInsert !== scenario.schemaCanonicalInsert.replace(/;$/, '')
     || performance.stateManagerExactSelectAccepted !== true
-    || performance.schemaSelectExactFailureCode !== 'multi_statement'
-    || performance.schemaSelectNormalizedExecuted !== true
-    || performance.schemaInsertExactFailureCode !== 'multi_statement'
-    || performance.schemaInsertNormalizedExecuted !== true
-    || performance.schemaTransportNormalization !== 'strip-one-terminal-semicolon') return false;
+    || performance.schemaExactSelectAccepted !== true
+    || performance.schemaExactInsertAccepted !== true
+    || performance.schemaTransportNormalization !== 'none') return false;
   const narrativeAssessmentHash = normalizedLfSha256(narrativeAssessment);
   const structuredAssessmentHash = normalizedLfSha256(performance.structuredRow.persistedNotes);
   return performance.narrative.contentSha256 === normalizedLfSha256(performance.narrative.persistedContent)

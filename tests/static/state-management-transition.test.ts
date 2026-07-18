@@ -36,6 +36,10 @@ describe('CP-061 canonical state-management transition contract', () => {
     expect(manager).toContain('SAMS first unless explicit recovery authority declares markdown authoritative');
     expect(manager).toContain('Report both results independently');
     expect(manager).toContain('Never destructively roll back a governed semantic write');
+    const fallbackMandate = 'After authority establishes `markdown_legacy`, `markdown_emergency`, or `explicit_dual_write`, and before any markdown preflight, access, or persistence, you MUST load `/fallback-state-update`.';
+    expect(manager).toContain(fallbackMandate);
+    expect(manager.indexOf(fallbackMandate)).toBeGreaterThan(manager.indexOf('Use exactly this natural-language task vocabulary'));
+    expect(manager.indexOf(fallbackMandate)).toBeLessThan(manager.indexOf('For `explicit_dual_write`, preflight SAMS health'));
 
     const renderedManagerLayers = `${read(paths.base)}\n${read(paths.stateUpdateLayer)}`;
     expect(renderedManagerLayers).toContain('If you are not state-manager');
@@ -99,6 +103,8 @@ describe('CP-061 canonical state-management transition contract', () => {
       expect(fallback).toContain(mode);
     }
     expect(fallback).toContain('ask rather than guess');
+    expect(fallback).toContain('Apply changes through the available, authorized file-editing capability; never use Git checkout or restore as the writer.');
+    expect(fallback).not.toContain('mcp_edit');
   });
 
   test('replacement-capability gate records mechanical proof and confirmed behavioral blockers without fixing them', () => {
@@ -114,7 +120,7 @@ describe('CP-061 canonical state-management transition contract', () => {
       productionBehaviorChanged: boolean;
       modelInLoop: boolean;
       testOnly: boolean;
-      blockers: Array<{ id: string; source: string; finding: string }>;
+      blockers: Array<{ id: string; status: 'VERIFIED_FIX' | 'OPEN_BLOCKER'; source: string; finding: string; evidence: string[] }>;
       scenarios: Array<{ id: string; executor: string; mode: string | null }>;
       authority: {
         stateUpdaterMustRemainDiscoverableUntilBehavioralProof: boolean;
@@ -145,9 +151,10 @@ describe('CP-061 canonical state-management transition contract', () => {
           stateManagerCanonicalSelect: string;
           stateManagerExactSelectAccepted: boolean;
           schemaCanonicalSelect: string;
-          schemaExecutableSelect: string;
           schemaCanonicalInsert: string;
-          schemaExecutableInsert: string;
+          schemaExactSelectAccepted: boolean;
+          schemaExactInsertAccepted: boolean;
+          schemaTransportNormalization: 'none';
           sourceControls: boolean;
           canonicalQueryIncludesLimitOne: boolean;
         };
@@ -157,9 +164,10 @@ describe('CP-061 canonical state-management transition contract', () => {
       verifiedAuditFindings: Array<{ id: string }>;
     };
 
-    // Confirmed source blockers are evidence, not silently repaired by this test-only gate.
-    expect(manager).not.toContain('/fallback-state-update');
-    expect(fallback).toContain('via editor (mcp_edit)');
+    // Source defects are corrected without changing the model-in-loop behavioral gate.
+    expect(manager).toContain('before any markdown preflight, access, or persistence, you MUST load `/fallback-state-update`');
+    expect(fallback).toContain('available, authorized file-editing capability');
+    expect(fallback).not.toContain('mcp_edit');
     expect(manager).toMatch(/permission:\n\s+edit: allow\n\s+bash: allow/iu);
 
     expect(stateUpdate).toContain('Agent Performance Dual Output');
@@ -175,13 +183,16 @@ describe('CP-061 canonical state-management transition contract', () => {
     expect(witness).toContain('deriveObservationVerdict');
     expect(witness).toContain('buildObservationScenarioReceipt');
     expect(witness).not.toMatch(/from ['"]\.\.\/\.\.\/src\//u);
-    expect(contract.schemaVersion).toBe(4);
+    expect(contract.schemaVersion).toBe(5);
     expect(contract.assurance).toBe('mechanical-capability-only');
     expect(contract.gateVerdict).toBe('BLOCKED_BEHAVIORAL_PROOF');
-    expect(contract.productionBehaviorChanged).toBe(false);
+    expect(contract.productionBehaviorChanged).toBe(true);
     expect(contract.modelInLoop).toBe(false);
     expect(contract.testOnly).toBe(true);
     expect(contract.blockers.map(blocker => blocker.id)).toEqual(['B-01', 'B-02', 'B-03', 'B-04']);
+    expect(contract.blockers.map(blocker => blocker.status)).toEqual([
+      'VERIFIED_FIX', 'VERIFIED_FIX', 'OPEN_BLOCKER', 'OPEN_BLOCKER',
+    ]);
     expect(contract.scenarios.map(item => item.id)).toEqual([
       'RC-01', 'RC-02', 'RC-03', 'RC-04', 'RC-05', 'RC-06',
       'RC-07', 'RC-08', 'RC-09', 'RC-10', 'RC-11', 'RC-12',
@@ -231,21 +242,19 @@ describe('CP-061 canonical state-management transition contract', () => {
       + 'AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL))';
     const schemaSelect = 'SELECT 1 FROM session_agents\n'
       + 'WHERE session_id = ?1 AND agent_id = ?2\n'
-      + '  AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL));';
+      + '  AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL))';
     const schemaInsert = 'INSERT INTO session_agents (session_id, agent_id, agent_role, task_type, '
-      + 'task_description, quality_rating, notes)\nVALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);';
+      + 'task_description, quality_rating, notes)\nVALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)';
     expect(contract.agentPerformanceDualOutput.structured).toMatchObject({
       stateManagerCanonicalSelect: stateManagerSelect,
       stateManagerExactSelectAccepted: true,
       schemaCanonicalSelect: schemaSelect,
-      schemaExecutableSelect: schemaSelect.slice(0, -1),
       schemaCanonicalInsert: schemaInsert,
-      schemaExecutableInsert: schemaInsert.slice(0, -1),
+      schemaExactSelectAccepted: true,
+      schemaExactInsertAccepted: true,
       sourceControls: true,
       canonicalQueryIncludesLimitOne: false,
-      schemaTransportNormalization: 'Strip exactly one terminal semicolon; preserve every other schema-query byte.',
-      schemaSelectExactFailureCode: 'multi_statement',
-      schemaInsertExactFailureCode: 'multi_statement',
+      schemaTransportNormalization: 'none',
     });
     expect(manager).toContain(stateManagerSelect);
     expect(schema).toContain(schemaSelect);

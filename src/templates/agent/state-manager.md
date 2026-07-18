@@ -27,6 +27,8 @@ These names are natural-language task vocabulary, not parser tokens, API fields,
 
 Never infer an exceptional mode from missing injection, database/config/file presence, or old preliminary policy. If authority or mode is ambiguous, fail closed and ask rather than guess.
 
+After authority establishes `markdown_legacy`, `markdown_emergency`, or `explicit_dual_write`, and before any markdown preflight, access, or persistence, you MUST load `/fallback-state-update`.
+
 For `explicit_dual_write`, preflight SAMS health, exact markdown paths, git status, authority, and sole-writer ownership. Write SAMS first unless explicit recovery authority declares markdown authoritative. Verify the first side before attempting the second. Report both results independently. If the first fails, do not write the second without new recovery authority; if the second fails, report the partial result and reconciliation need. Never destructively roll back a governed semantic write merely to imitate cross-backend atomicity.
 
 ## What State IS

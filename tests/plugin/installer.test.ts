@@ -62,12 +62,27 @@ describe('SAMS template installer active migration-skill acceptance', () => {
       expect(calibrated.description!.length).toBeGreaterThan(160);
       expect(calibrated.description).toContain('MUST load BEFORE');
       expect(calibrated.description).toContain('SQLite data migration');
-      expect(extractFrontmatterField(readFileSync(managerPath, 'utf8'), 'model')).toBe('user/custom-state-manager');
+      const templatesDir = getTemplatesDir();
+      const installedManager = readFileSync(managerPath, 'utf8');
+      const canonicalManager = readFileSync(join(templatesDir, 'agent', 'state-manager.md'), 'utf8');
+      const expectedCustomManager = canonicalManager.replace(
+        /^model: .*$/mu,
+        'model: user/custom-state-manager',
+      );
+      expect(extractFrontmatterField(installedManager, 'model')).toBe('user/custom-state-manager');
+      expect(installedManager).toBe(expectedCustomManager);
+      for (const asset of [
+        'skills/fallback-state-update/SKILL.md',
+        'skills/sams-schema/SKILL.md',
+      ]) {
+        expect(readFileSync(join(configRoot, asset))).toEqual(readFileSync(join(templatesDir, asset)));
+      }
 
       const second = installTemplates(configRoot, getTemplatesDir());
       expect(second).toHaveLength(TEMPLATE_MANIFEST.length);
       expect(second.every(result => result.action === 'skipped')).toBe(true);
       expect(extractFrontmatterField(readFileSync(managerPath, 'utf8'), 'model')).toBe('user/custom-state-manager');
+      expect(readFileSync(managerPath, 'utf8')).toBe(expectedCustomManager);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

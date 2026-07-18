@@ -282,6 +282,26 @@ describe('executeSamsSQL', () => {
         })
       ).toThrow(SqlSecurityError);
     });
+
+    test('terminal semicolon on a single SELECT is rejected as multi_statement', () => {
+      try {
+        executeSamsSQL(db, readonlyDb, { query: 'SELECT 1;' });
+        throw new Error('Expected terminal semicolon rejection');
+      } catch (error) {
+        expect(error).toBeInstanceOf(SqlSecurityError);
+        expect((error as SqlSecurityError).violation).toBe('multi_statement');
+      }
+    });
+
+    test('semicolon inside a single-quoted literal is accepted', () => {
+      const result = executeSamsSQL(db, readonlyDb, { query: "SELECT ';' AS literal_value" });
+      expect(result.rows).toEqual([{ literal_value: ';' }]);
+    });
+
+    test('semicolon-free SELECT is accepted', () => {
+      const result = executeSamsSQL(db, readonlyDb, { query: 'SELECT 1 AS value' });
+      expect(result.rows).toEqual([{ value: 1 }]);
+    });
   });
 
   describe('write mode - governed writes', () => {
