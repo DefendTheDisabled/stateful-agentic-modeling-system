@@ -750,6 +750,40 @@ function gitText(root: string, args: string[]): string {
   return new TextDecoder().decode(result.stdout).trim();
 }
 
+interface HistoricalGitBlobReference {
+  commit: string;
+  path: string;
+  objectName: string;
+}
+
+function validateHistoricalGitBlobReference(
+  commit: string,
+  changedPaths: readonly string[],
+  expectedPath: string,
+): HistoricalGitBlobReference {
+  if (!/^[0-9a-f]{40}$/u.test(commit)) throw new Error('Historical Git terminal must be 40 lowercase hexadecimal characters');
+  if (changedPaths.length !== 1) throw new Error('Historical Git boundary must contain exactly one changed path');
+  const path = changedPaths[0]!;
+  const segments = path.split('/');
+  if (!path || path !== path.trim() || path !== expectedPath || isAbsolute(path)
+    || path.includes(':') || path.includes('\\') || path.startsWith('/') || path.endsWith('/')
+    || path.includes('//') || path.includes('*') || path.includes('?') || path.includes('[') || path.includes(']')
+    || /[\u0000-\u001f\u007f]/u.test(path) || segments.some(segment => segment === '' || segment === '.' || segment === '..')) {
+    throw new Error(`Invalid historical Git blob path: ${path}`);
+  }
+  return { commit, path, objectName: `${commit}:${path}` };
+}
+
+function gitBlobText(root: string, reference: HistoricalGitBlobReference): string {
+  const result = Bun.spawnSync(['git', 'cat-file', 'blob', reference.objectName], {
+    cwd: root,
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  if (result.exitCode !== 0) throw new Error(new TextDecoder('utf-8', { fatal: true }).decode(result.stderr));
+  return new TextDecoder('utf-8', { fatal: true }).decode(result.stdout);
+}
+
 function deriveCommittedDelta(root: string, from: string, to: string, paths: string[] = []): string[] {
   return gitText(root, ['diff', '--no-renames', '--name-only', '--diff-filter=ACDMRTUXB', `${from}..${to}`, '--', ...paths])
     .split(/\r?\n/u).filter(Boolean).map(path => path.replace(/\\/gu, '/')).sort();
@@ -785,10 +819,10 @@ interface AcceptedDeployedBoundaryRuntimeState {
   scopedWorktreeClean: boolean;
 }
 
-interface AcceptedAdjacentBoundaryRuntimeState extends AcceptedDeployedBoundaryRuntimeState {
-  pathTrackedAtHead: boolean;
-  postTerminalPathStable: boolean;
-}
+type AcceptedAdjacentBoundaryRuntimeState = Omit<
+  AcceptedDeployedBoundaryRuntimeState,
+  'scopedIndexClean' | 'scopedWorktreeClean'
+>;
 
 function validateAcceptedAdjacentBoundary(
   boundary: AcceptedAdjacentCommitBoundary,
@@ -802,16 +836,12 @@ function validateAcceptedAdjacentBoundary(
   if (!state.baseAncestorOfTerminal) errors.push('wrong-ancestry');
   if (!/^[0-9a-f]{40}$/u.test(state.currentHead) || !state.headDescendsTerminal) errors.push('current-head-before-tip');
   if (!exactPathSet(boundary.changedPaths, state.actualChangedPaths)) errors.push('wrong-paths');
-  if (!state.scopedIndexClean) errors.push('dirty-index');
-  if (!state.scopedWorktreeClean) errors.push('dirty-worktree');
-  if (!state.pathTrackedAtHead) errors.push('cp-path-untracked');
-  if (!state.postTerminalPathStable) errors.push('post-terminal-path-drift');
   if (boundary.observedCurrentHeadAtAcceptance !== boundary.terminal
     || boundary.diffMode !== 'no-renames'
     || boundary.currentHeadPolicy !== 'terminal-or-descendant'
-    || !boundary.requireScopedIndexClean
-    || !boundary.requireScopedWorktreeClean
-    || !boundary.requirePostTerminalPathStability
+    || boundary.requireScopedIndexClean
+    || boundary.requireScopedWorktreeClean
+    || boundary.requirePostTerminalPathStability
     || boundary.cp061CumulativeParentTerminal !== boundary.base) {
     errors.push('wrong-boundary-contract');
   }
@@ -1363,7 +1393,7 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     expect(fixture.currentExpectedPreSyncGapIds).not.toContain('C-12');
   });
 
-  test('records proposed CP-064 as a spatial-only adjacent follow-on without changing CP-061 rows, gaps, or projection', () => {
+  test('preserves CP-064 Rev 2 in Git while allowing the live proposal to evolve outside CP-061 scope', () => {
     expect(fixture.adjacentFollowOns).toHaveLength(1);
     const followOn = fixture.adjacentFollowOns[0]!;
     expect(followOn.logicalId).toBe('CP-064');
@@ -1390,9 +1420,9 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
       changedPaths: ['Artifacts_Agents/proposal/pending/CP-064-sams-test-harness-lifecycle-supervision.md'],
       diffMode: 'no-renames',
       currentHeadPolicy: 'terminal-or-descendant',
-      requireScopedIndexClean: true,
-      requireScopedWorktreeClean: true,
-      requirePostTerminalPathStability: true,
+      requireScopedIndexClean: false,
+      requireScopedWorktreeClean: false,
+      requirePostTerminalPathStability: false,
       cp061CumulativeParentTerminal: '70b341b6d364ed0aac377ae7432859fa2a53f484',
       scopeSeparation: {
         cp061ImplementationMembership: false,
@@ -1446,37 +1476,37 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     expect(followOn.traceabilitySurfaces).toEqual(expectedSurfaces);
     for (const ref of followOn.traceabilitySurfaces) {
       parseQualifiedRef(ref);
-      expect(existsSync(localQualifiedPath(ref))).toBe(true);
+      if (ref !== followOn.cpPath) expect(existsSync(localQualifiedPath(ref))).toBe(true);
     }
 
-    const cpPath = localQualifiedPath(followOn.cpPath);
     const cpRelativePath = parseQualifiedRef(followOn.cpPath).path;
     const adjacentBoundary = followOn.acceptedCommitBoundary;
-    const adjacentDirty = deriveScopedDirtyPaths(PARENT_ROOT, adjacentBoundary.changedPaths);
+    const historicalReference = validateHistoricalGitBlobReference(
+      adjacentBoundary.terminal,
+      adjacentBoundary.changedPaths,
+      cpRelativePath,
+    );
     const adjacentState: AcceptedAdjacentBoundaryRuntimeState = {
       observedBase: adjacentBoundary.base,
-      observedTerminal: gitText(PARENT_ROOT, ['rev-parse', adjacentBoundary.terminal]),
+      observedTerminal: gitText(PARENT_ROOT, ['rev-parse', historicalReference.commit]),
       actualCommits: deriveAcceptedCommits(PARENT_ROOT, adjacentBoundary),
       actualChangedPaths: deriveCommittedDelta(PARENT_ROOT, adjacentBoundary.base, adjacentBoundary.terminal),
       currentHead: gitText(PARENT_ROOT, ['rev-parse', 'HEAD']),
       baseAncestorOfTerminal: isAncestor(PARENT_ROOT, adjacentBoundary.base, adjacentBoundary.terminal),
       headDescendsTerminal: isAncestor(PARENT_ROOT, adjacentBoundary.terminal, 'HEAD'),
-      scopedIndexClean: adjacentDirty.index.length === 0,
-      scopedWorktreeClean: adjacentDirty.worktree.length === 0,
-      pathTrackedAtHead: gitText(PARENT_ROOT, ['ls-files', '--error-unmatch', '--', cpRelativePath]) === cpRelativePath,
-      postTerminalPathStable: deriveCommittedDelta(
-        PARENT_ROOT,
-        adjacentBoundary.terminal,
-        'HEAD',
-        adjacentBoundary.changedPaths,
-      ).length === 0,
     };
     expect(validateAcceptedAdjacentBoundary(adjacentBoundary, adjacentState)).toEqual([]);
-    expect(existsSync(cpPath)).toBe(true);
-    const cp = read(cpPath);
+    // Rev 2's architecture is immutable historical evidence at terminal:path.
+    // The live CP path is intentionally not read, tracked, cleanliness-checked, or frozen here.
+    const rawCp = gitBlobText(PARENT_ROOT, historicalReference);
+    expect(rawCp.endsWith('\n')).toBe(true);
+    const cp = normalize(rawCp);
     expect(cp).toMatch(/^# CP-064: SAMS Test-Harness Lifecycle Supervision$/mu);
     expect(cp).toMatch(/^Author: Associate-GPT 2026-07-17T13:56-06:00$/mu);
+    expect(cp).toMatch(/^\*\*Revision\*\*: 2$/mu);
     expect(cp).toMatch(/^\*\*Status\*\*: PROPOSED — pending; implementation NOT APPROVED$/mu);
+    expect(cp).toContain('D-01 —');
+    expect(cp).toContain('§4.10');
     expect(cp).toMatch(/^\*\*Implementation approval\*\*: NOT APPROVED$/mu);
     expect(cp).toMatch(/^\*\*Owner\*\*: `state-model` \/ nested SAMS$/mu);
     expect(cp).not.toMatch(/^\*\*Status\*\*:\s*APPLIED\s*$/mu);
@@ -1599,8 +1629,9 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     expect(JSON.stringify(fixture.preSyncProjection)).not.toContain('acceptedCommitBoundary');
   });
 
-  test('rejects wrong CP-064 adjacent boundary tip, path, and ancestry without changing CP-061 scope', () => {
+  test('rejects wrong historical CP-064 Rev 2 boundary tip, path, and ancestry without freezing the live path', () => {
     const boundary = fixture.adjacentFollowOns[0]!.acceptedCommitBoundary;
+    const expectedPath = 'Artifacts_Agents/proposal/pending/CP-064-sams-test-harness-lifecycle-supervision.md';
     const validState: AcceptedAdjacentBoundaryRuntimeState = {
       observedBase: boundary.base,
       observedTerminal: boundary.terminal,
@@ -1609,10 +1640,6 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
       currentHead: boundary.terminal,
       baseAncestorOfTerminal: true,
       headDescendsTerminal: true,
-      scopedIndexClean: true,
-      scopedWorktreeClean: true,
-      pathTrackedAtHead: true,
-      postTerminalPathStable: true,
     };
     expect(validateAcceptedAdjacentBoundary(boundary, validState)).toEqual([]);
     expect(validateAcceptedAdjacentBoundary(
@@ -1627,6 +1654,25 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
       ...validState,
       baseAncestorOfTerminal: false,
     })).toContain('wrong-ancestry');
+
+    expect(validateHistoricalGitBlobReference(boundary.terminal, boundary.changedPaths, expectedPath)).toEqual({
+      commit: boundary.terminal,
+      path: expectedPath,
+      objectName: `${boundary.terminal}:${expectedPath}`,
+    });
+    const malformedReferences: Array<[string, string[]]> = [
+      [boundary.terminal.toUpperCase(), [expectedPath]],
+      [boundary.terminal, []],
+      [boundary.terminal, [expectedPath, 'extra.md']],
+      [boundary.terminal, ['../CP-064.md']],
+      [boundary.terminal, ['C:/CP-064.md']],
+      [boundary.terminal, ['proposal:CP-064.md']],
+      [boundary.terminal, ['Artifacts_Agents/proposal/pending/*.md']],
+      [boundary.terminal, ['Artifacts_Agents//proposal/pending/CP-064.md']],
+    ];
+    for (const [commit, paths] of malformedReferences) {
+      expect(() => validateHistoricalGitBlobReference(commit, paths, expectedPath)).toThrow();
+    }
   });
 
   test('treats heads and Stage2B locks as data while binding the local T-30 test to fixture anchors', () => {
