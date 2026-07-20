@@ -600,6 +600,27 @@ export interface MigrationSource {
   migration_run_id: string;
 }
 
+/** One source-file assertion in the closed CP-066 migration manifest. */
+export interface MigrationManifestSourceFileV1 {
+  file_path: string;
+  sha256: string;
+  expected_segments: number;
+}
+
+/**
+ * Insert-once declaration of the complete approved Markdown source universe
+ * for one initial migration run (CP-066). This is an internal runtime
+ * contract carried through sams_sql; it is not a new public SqlInput field.
+ */
+export interface MigrationManifestV1 {
+  version: 1;
+  migration_run_id: string;
+  started_at: string;
+  source_kind: 'markdown_state_files';
+  segmentation_contract: 'state-migration-h1-h3-v1';
+  source_files: MigrationManifestSourceFileV1[];
+}
+
 /** sams_write input (§4.1) */
 export interface WriteInput {
   type: EntryType;

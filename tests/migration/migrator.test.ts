@@ -7,11 +7,13 @@ import { Database } from 'bun:sqlite';
 import { readFileSync } from 'node:fs';
 import {
   segmentMarkdown,
+  SEGMENT_MARKDOWN_CONTRACT,
   classifySegment,
   writeMigrationEntry,
   verifyMigration,
   type MarkdownSegment,
 } from '../../src/migration/migrator.js';
+import { STATE_MIGRATION_SEGMENTATION_CONTRACT } from '../../src/write/migration-source.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 
@@ -22,6 +24,47 @@ function runId(sequence: number): string {
 // ─── segmentMarkdown tests ──────────────────────────────────
 
 describe('segmentMarkdown', () => {
+  test('binds the unchanged H1-H3 implementation to the v1 contract literal', () => {
+    expect(SEGMENT_MARKDOWN_CONTRACT).toBe('state-migration-h1-h3-v1');
+    expect(SEGMENT_MARKDOWN_CONTRACT).toBe(STATE_MIGRATION_SEGMENTATION_CONTRACT);
+  });
+
+  test('pins current heading-inside-code-fence behavior as a v1 golden', () => {
+    const content = [
+      '# Root',
+      'Before fence.',
+      '```markdown',
+      '## Parsed Heading',
+      'Inside fence.',
+      '```',
+      'After fence.',
+    ].join('\n');
+
+    // V1 deliberately binds existing output, including the fact that the
+    // heading scanner is not code-fence-aware. Any future correction needs a
+    // new contract literal rather than silently changing expected counts.
+    expect(segmentMarkdown(content, 'golden.md')).toEqual([
+      {
+        content: '# Root\nBefore fence.\n```markdown',
+        headingHierarchy: ['Root'],
+        level: 1,
+        lineRange: [1, 3],
+        estimatedTokens: 8,
+        filePath: 'golden.md',
+        segmentType: 'heading',
+      },
+      {
+        content: '## Parsed Heading\nInside fence.\n```\nAfter fence.',
+        headingHierarchy: ['Root', 'Parsed Heading'],
+        level: 2,
+        lineRange: [4, 7],
+        estimatedTokens: 12,
+        filePath: 'golden.md',
+        segmentType: 'heading',
+      },
+    ]);
+  });
+
   test('splits on H1/H2/H3 boundaries', () => {
     const content = `# Main Title
 

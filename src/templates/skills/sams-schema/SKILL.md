@@ -6,6 +6,7 @@ description: "DDL reference and sams_sql query patterns for the SAMS database. S
 # SAMS Schema Reference
 Edited by: Partner-GPT 2026-07-12T19:05-06:00 — CP-060 Rev5 narrow deterministic-executor boundary
 Edited by: Partner-GPT 2026-07-14T22:21:36-06:00 — CP-060 completed/no-rerun executable retirement
+Edited by: Partner-GPT 2026-07-19T19:47:38-06:00 — CP-066 governed migration-manifest insert and closed project_meta updates
 
 ## Purpose
 
@@ -124,7 +125,7 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 
 ### `project_meta` — Project Identity and Runtime State
 
-Key-value store for runtime **STATE only** — identity, counters, cursors, lifecycle, backup trackers. Required keys: `project_id`, `project_name`, `session_counter`, `entry_sequence`, `migration_status`, `embedding_model`, `embedding_dimensions`. Optional keys: `current_phase`, `wm_compact_summary_stale`, session/embedding cursors, backup trackers. **Config is NOT stored here (CP-050).** User-authored sams.json config (`hook_enabled`, `activation_mode`, `state_update_agents`, `sams_excluded_agents`, file patterns, search limits, decay params, …) is the in-memory `resolvedConfig`, mirrored to `effective_config_snapshot` for portability. `schema_version` is vestigial (real authority: the `schema_migrations` table). State-manager may UPDATE `value` on STATE keys (e.g., `current_phase`); it does **not** edit config via `project_meta`.
+Key-value store for runtime **STATE only** — identity, counters, cursors, lifecycle, backup trackers. Required keys: `project_id`, `project_name`, `session_counter`, `entry_sequence`, `migration_status`, `embedding_model`, `embedding_dimensions`. Optional keys: `current_phase`, `wm_compact_summary_stale`, session/embedding cursors, backup trackers, and the insert-once `migration_manifest` row used by a manifest-backed initial Markdown migration. **Config is NOT stored here (CP-050).** User-authored sams.json config (`hook_enabled`, `activation_mode`, `state_update_agents`, `sams_excluded_agents`, file patterns, search limits, decay params, …) is the in-memory `resolvedConfig`, mirrored to `effective_config_snapshot` for portability. `schema_version` is vestigial (real authority: the `schema_migrations` table). State-manager may use the closed ordinary single-key grammar to UPDATE `value` on non-manifest STATE keys (e.g., `current_phase`); it does **not** edit config via `project_meta`. The sole ordinary INSERT exception and immutable-row rules are below.
 
 **Generic project-status convention**: use `type='project_state'`, `section='project-status'`, `subject_type='concept'`, and a project-specific authoritative SAMS project ID/UUID or established stable slug as `subject_id`. Preserve an existing schema-valid subject pair unless correcting a diagnosed defect. Guidance changes do not authorize mutation of existing rows merely for normalization.
 
@@ -255,9 +256,31 @@ Read mode allows `SELECT`, `WITH`, `PRAGMA` on ALL tables in the target database
 | `session_agents` | INSERT, UPDATE, DELETE |
 | `delegation_events` | UPDATE on enrichment columns only: `quality_score`, `quality_label`, `context_package_type`, `output_mode` |
 | `validation_findings_api` | INSERT (view with INSTEAD OF trigger) |
-| `project_meta` | UPDATE `value` column only (e.g., setting `current_phase`) |
+| `project_meta` | Closed single-key UPDATE of non-manifest `value`; plus the one exact insert-once `migration_manifest` statement below |
 
 **Denied**: `state_entries`, `state_history`, `write_audit_log`, `tool_write_log` — use dedicated tools.
+
+#### Exact `migration_manifest` INSERT exception
+
+The only ordinary `project_meta` INSERT is this byte-exact SQL:
+
+```sql
+INSERT INTO project_meta (key, value) VALUES (?, ?)
+```
+
+Use `target:'project'`, `mode:'write'`, exact `write_tables:['project_meta']`, a nonblank `reason`, and exact two-element params `['migration_manifest', canonicalJson]`. `canonicalJson` must be the unchanged string emitted by `/state-migration` aggregate `preflight-manifest`; it is a string, at most 1 MiB, and passes the shared closed `MigrationManifestV1` parser/canonicalizer. Do not parse or reserialize it. Alternate SQL casing/spacing, literal keys/JSON, comments, conflict clauses, named/numbered placeholders, extra columns/params/tables, upserts, subqueries, multi-row values, `RETURNING`, federation routing, and noncanonical JSON are not authorized.
+
+The insert runs under `BEGIN IMMEDIATE` only while exact `migration_status` is `not_started` or `in_progress`. Absent → insert plus same-transaction `tool_write_log`; byte-identical canonical retry → typed no-op (`row_count:0`, no new audit); malformed/different existing row → `migration_manifest_conflict`; audit failure rolls back the row. Adopted/opted-out/missing/malformed/other lifecycle values cannot create it through ordinary mode. Read it with ordinary `mode:'read'`; correction of a genuinely wrong row remains human-approved maintenance, not a second ordinary write path.
+
+#### Closed ordinary `project_meta` UPDATE grammar
+
+Every ordinary UPDATE, whether or not a manifest exists, must consume the whole statement as exactly:
+
+```text
+UPDATE project_meta SET value = <single-quoted string literal | ?> WHERE key = <single-quoted string literal | ?>
+```
+
+Keywords are case-insensitive and whitespace may vary. Identifiers are unquoted; placeholders are unnumbered positional `?`; exact param arity/order is required; bound value/key parameters must be strings; and the resolved key must be nonblank and not `migration_manifest`. Reject UPDATE conflict modifiers, comments, quoted/alternate identifiers, extra assignments/columns/params/predicates, numbered/named placeholders, `IN`, `OR`, `AND`, expressions, functions, subqueries, parentheses, `COLLATE`, `RETURNING`, or trailing syntax. Accepted updates execute with their audit under `BEGIN IMMEDIATE` and a before/after manifest existence/value/`modified_at` invariant. This closed grammar corrected the former SET-presence hole; broader internal counter/cursor SQL does not traverse this agent-facing validator.
 
 ### Maintenance Mode (`sams_sql` `mode:'maintenance'`)
 

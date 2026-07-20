@@ -11,6 +11,10 @@
 import { Database } from 'bun:sqlite';
 import type { WriteInput, EmbeddingProvider, EntryType } from '../types.js';
 import { writeEntry } from '../write/tools.js';
+import { STATE_MIGRATION_SEGMENTATION_CONTRACT } from '../write/migration-source.js';
+
+/** Stable name for the exact H1-H3 algorithm implemented by segmentMarkdown. */
+export const SEGMENT_MARKDOWN_CONTRACT = STATE_MIGRATION_SEGMENTATION_CONTRACT;
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -65,6 +69,8 @@ export interface VerificationResult {
 
 /**
  * Split markdown content into logical segments for migration (§9.4.2).
+ * This exact implementation is bound to SEGMENT_MARKDOWN_CONTRACT; changing
+ * its output requires a new contract literal rather than redefining v1.
  *
  * Segmentation rules:
  * - Split at H1/H2/H3 heading boundaries

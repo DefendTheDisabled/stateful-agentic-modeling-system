@@ -322,7 +322,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     },
     {
       name: 'sams_sql',
-      description: 'Execute governed SQL queries against SAMS database. Read mode uses a read-only connection; write mode uses the primary connection with table allowlist. Supports federation target for cross-project queries.',
+      description: 'Execute governed SQL queries against SAMS database. Read mode uses a read-only connection; write mode uses the primary connection with a table allowlist. Ordinary project_meta writes use a closed single-key value UPDATE grammar, plus one exact insert-once migration_manifest exception; generic project_meta INSERT remains forbidden. Supports federation target for cross-project queries; maintenance mode is not available through MCP.',
       inputSchema: {
         type: 'object',
         properties: {

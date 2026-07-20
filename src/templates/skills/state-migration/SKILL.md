@@ -12,6 +12,7 @@ Edited by: Partner-GPT 2026-07-13T15:48-06:00 — CP-060 Rev9 Principal-GPT dire
 Edited by: Partner-GPT 2026-07-14T21:21:20-06:00 — CP-060 Rev12 completed/no-rerun fence; initial migration behavior unchanged
 Edited by: Partner-GPT 2026-07-14T22:21:36-06:00 — rewrite retained CP-060 clauses as non-operational historical evidence
 Edited by: Partner-GPT 2026-07-18T13:51:42-06:00 — CP-065 executable Markdown migration provenance and verification evidence
+Edited by: Partner-GPT 2026-07-19T19:47:38-06:00 — CP-066 immutable canonical run manifest and exact migration reconciliation
 
 ## Purpose
 
@@ -23,13 +24,13 @@ Before starting, assess what information you need (source files, user preference
 
 ## Migration Principles
 
-**YOU ARE A DATA TRANSFER TOOL, NOT AN EDITOR.** Migration means transferring ALL content from ALL source files into SAMS entries. Every heading section in every file becomes an entry. You do not decide what is "essential" — you transfer everything. If a 1,500-line file has 40 heading sections, you create approximately 40 entries. Fewer entries than heading sections means you dropped content — that is a MIGRATION FAILURE.
+**YOU ARE A DATA TRANSFER TOOL, NOT AN EDITOR.** Migration means transferring ALL content from ALL approved source files into SAMS entries. In a manifest-backed run, every programmatically emitted segment becomes one atomic/verbatim CREATE or exact readback-verified REINFORCE disposition. You do not decide what is "essential" — you transfer everything. If the named segmenter emits N segments for a file, that file requires exactly N successful dispositions. A mismatch is a MIGRATION FAILURE.
 
 Do NOT "extract the most essential elements." Do NOT summarize. Do NOT filter for relevance. Do NOT skip sections you consider redundant or low-value. Do NOT assume the primary state file is the only file to migrate — archives, agent performance files, working model overflow, and other secondary files are equally important migration targets. Transfer ALL content from ALL files. SAMS's scoring and injection system decides what's relevant at retrieval time — your job is to get it all into the database faithfully.
 
 Five invariants govern every migration. Violating any one invalidates the run.
 
-1. **COMPLETE transfer**: Every heading section in every source file becomes a state entry. Count the heading sections, count your entries — they must match. Report both counts in your verification.
+1. **COMPLETE transfer**: For a manifest-backed Markdown run, every programmatically emitted segment from every approved source file becomes exactly one CREATE or exact readback-verified REINFORCE disposition. Report the manifest count, emitted count, and disposition count for every file. Independently evidenced pre-CP-066 runs use the legacy count rules below.
 2. **Source preservation**: Verbatim capture + provenance. Segment and classify — do not rewrite, summarize, or editorialize.
 3. **Provenance required**: Every Markdown entry created by migration stores the exact five-field `migration_source` object defined below: file path, heading path, line range, `migrated_at`, and `migration_run_id`.
 4. **No silent deletion**: Ambiguous or unclassifiable content becomes `observation` or `project_state` with confidence 0.40. Record the ambiguity in the migration report and user-review queue; never invent unsupported metadata and never drop content.
@@ -39,40 +40,64 @@ Five invariants govern every migration. Violating any one invalidates the run.
 
 ## Preflight
 
-Before any segmentation or writes:
+Before any operational batch materialization or entry writes:
 
-1. **Tool verification**: Confirm `sams_write`, `sams_update`, `sams_search`, `sams_get_state` respond. If any tool is unavailable, STOP — report the failure to the user.
-2. **DB detection**: Check whether `.state/sams.db` already has entries. If a prior migration exists, AUDN handles dedup automatically — proceed with awareness that `MERGE_SUGGESTED` responses will be frequent.
-3. **Migration metadata**: Record a `migration_run_id` (UUID), `start_time`, list of `source_files`, and `model_used` (your model identifier). Store this in `project_meta` via `sams_sql`.
-4. **Input file identification — ALL files, not just the primary one:**
-   The most common migration failure is processing only the primary state file while overlooking archives, agent performance files, and working model overflow. You must migrate ALL state files, not just the most prominent one.
-   - **Existing state files** (any framework): Confirm with the orchestrating agent (or user) which files contain project state. If the orchestrating agent provides a file list, use it as your **source manifest** and track each file through processing. If no list is provided, ask — do not assume a single file is the complete set. Common state file patterns include: primary state files, historical archives, agent/team performance tracking, working model overflow, and framework-specific memory or context files.
-   - **No state files**: Proceed to Session-Based Bootstrap (below). Ask the user first — they may have files in unexpected locations.
-   - **Source manifest**: Record the complete list of source files as `migration_source_files` in `project_meta`. This manifest is used by the Verification Gate to confirm all files were processed — not just the ones that happened to arrive as batches.
-5. **Failure handling**: If a source file cannot be read, log the failure and continue with remaining files. Report all read failures in the verification report.
+1. **Tool verification**: Confirm `sams_write`, `sams_update`, `sams_search`, `sams_get_state`, and `sams_sql` respond. If any required tool is unavailable, STOP and report the failure.
+2. **Lifecycle/DB detection**: Read exact `project_meta.migration_status` and check whether entries or a `migration_manifest` row already exist. A manifest can be established through ordinary mode only while lifecycle is exactly `not_started` or `in_progress`. Do not repair malformed lifecycle metadata merely to proceed.
+3. **Complete approved inventory — ALL files, not just the primary one**: Confirm with the orchestrating agent or user every project-relative source identity. Include primary state, archives, agent-performance state, working-model overflow, and framework-specific state/memory files. The exact identity string is reused unchanged everywhere. If no list is provided, ask. If there are no Markdown state files, use Session-Based Bootstrap below; absence of one expected filename is not proof of no source.
+4. **Choose run identity**: Choose one canonical UUID `migration_run_id` and one RFC 3339 `started_at` for the complete inventory. Do not record a run-wide model identifier; actor/session attribution belongs to normal write audits.
+5. **Aggregate preflight — primary agent, once**: Before any batch artifact or state entry write, the primary agent runs the existing script over the complete approved inventory:
+
+   ```text
+   bun run "<SAMS source root>/tests/integration/segment-file.ts" preflight-manifest --root "<target project root>" --run-id "<canonical UUID>" --started-at "<RFC3339>" --file "<project-relative identity 1>" [--file "<identity N>" ...]
+   ```
+
+   The script reads raw bytes, computes lowercase SHA-256 before decoding, fatally validates UTF-8, invokes the shared `state-migration-h1-h3-v1` segmenter for every file, enforces project-root realpath containment and duplicate-resolved-path rejection, checks safe per-file/running counts, and emits exactly one canonical `MigrationManifestV1` JSON string on stdout. Diagnostics go to stderr; this mode writes no batch artifact. Any read/decode/path/count failure stops preflight—do not continue with a partial inventory.
+6. **Read/establish the immutable manifest — state-manager**: Query it first:
+
+   ```sql
+   SELECT value FROM project_meta WHERE key = ?
+   ```
+
+   with `params: ["migration_manifest"]`, `target:'project'`, `mode:'read'`. If absent and lifecycle is eligible, submit exactly:
+
+   ```json
+   {
+     "query": "INSERT INTO project_meta (key, value) VALUES (?, ?)",
+     "params": ["migration_manifest", "<aggregate-preflight stdout string, unchanged>"],
+     "target": "project",
+     "mode": "write",
+     "write_tables": ["project_meta"],
+     "reason": "Establish the immutable approved Markdown migration source universe before entry writes."
+   }
+   ```
+
+   Bind the stdout string verbatim as `params[1]`; do not parse, reorder, pretty-print, or reserialize it. The runtime uses the same shared canonicalizer as preflight and rejects noncanonical input. Read the row back and require byte equality. On resume, compare the stored raw string byte-for-byte with a fresh aggregate-preflight output; identical may proceed, while missing on a new post-CP-066 run, malformed, or different must STOP. Never replace or merge the row, and never create one after adoption merely to satisfy current guidance.
 
 ---
 
-## Segmentation — Batch Migration Workflow
+## Segmentation — Manifest-Backed Batch Workflow
 
-For files with many heading sections (>30), migration uses a **batch workflow** orchestrated by the primary agent:
+After the canonical manifest is accepted, the primary agent programmatically materializes **every** approved file, including small files. No manifest-backed file uses manual segmentation.
 
 ### Step 1: Programmatic Segmentation (Primary Agent runs this)
 
-The primary agent runs the segmentation script BEFORE tasking state-manager. Run it **from the target project root**. Pass the source manifest's `file_path` string unchanged as the only script argument; the script resolves that string separately for I/O but preserves its bytes as provenance identity. Do not pass an output-path argument.
+Run materialization from the target project root, once per declared identity. Supply the accepted canonical JSON verbatim (prefer stdin via `--manifest-json -` so shell quoting cannot alter it):
 
-```bash
-bun run "<SAMS source root>/tests/integration/segment-file.ts" "<file_path exactly as recorded in migration_source_files>"
+```text
+bun run "<SAMS source root>/tests/integration/segment-file.ts" materialize-manifest --root "<target project root>" --manifest-json - --file "<file_path exactly as declared>"
 ```
 
-This writes `.migration-batches/<source-basename>/all-segments.json` plus batch files of about 20 segments. It retains every non-empty segment, including short preambles and heading sections. Every output object has this exact ordered shape:
+The primary agent writes the captured preflight string bytes directly to the child process's stdin. Do not pretty-print, interpolate, or reconstruct JSON to feed this command.
+
+Before writing any batch, materialization re-reads and revalidates the **complete inventory** against the accepted manifest's exact hashes and counts. Any source mutation, count drift, missing source, path escape, or alias drift stops without producing the selected file's batches. Successful materialization writes `.migration-batches/<source-basename>/all-segments.json` plus batch files of about 20 segments. It retains every emitted non-empty segment, including short preambles and heading sections. Every output object has this exact ordered shape:
 
 ```text
 index, filePath, heading, hierarchy, level, lineRange,
 estimatedTokens, segmentType, expectedContentHash, content
 ```
 
-`filePath` is the untouched manifest identity. `expectedContentHash` is generated by SAMS's exported `computeContentHash()` implementation, not by an agent approximation.
+`filePath` is the untouched manifest identity. `expectedContentHash` is generated by SAMS's exported `computeContentHash()` implementation, not by an agent approximation. The manifest's `sha256` is different evidence: it hashes raw source bytes, including any BOM and exact CRLF/LF bytes, before fatal UTF-8 decoding.
 
 ### Step 2: Batch Classification + Writing (one batch per state-manager task, tasks parallel)
 
@@ -81,34 +106,24 @@ The primary agent launches all independent batch tasks in one parallel delegatio
 - The instruction to classify each segment and call `sams_write` for each one, including the exact executable `migration_source` object below
 - 20 `sams_write` calls per batch is manageable — do NOT try to optimize further
 
-State-manager classifies each segment (type, confidence, tags, section, priority) and calls `sams_write` with verbatim source content. After each batch, state-manager reports entries written vs segments received.
+State-manager classifies each segment (type, confidence, tags, section, priority) and calls `sams_write` with the emitted content verbatim. **One emitted segment is one atomic migration unit**: it must receive exactly one CREATE or exact readback-verified REINFORCE disposition. Do not split, merge, summarize, or omit an emitted segment during migration. After each batch, state-manager reports every segment index, disposition, and target/readback evidence.
 
 ### Step 3: Verification (State-Manager, after all batches)
 
 After all batches are complete, state-manager runs the verification gate (below).
 
-### For small files (<30 heading sections)
+### Segmentation Rules
 
-State-manager can handle the entire file in a single task. Read the file, segment at headings, classify each, call `sams_write` for each. Follow the rules below.
+**CRITICAL: ALL emitted segments must receive one exact accepted disposition.** Do NOT skip, split, merge, or summarize segments.
 
----
+**PREFLIGHT COUNT (mandatory before any writes):** Use each manifest item's exact `expected_segments`. Before writing a batch, confirm its indexes are unique and within the materialized file's contiguous `0..N-1` set. The final disposition count must equal `expected_segments` exactly for every file.
 
-### Segmentation Rules (apply to both batch and single-task modes)
-
-**CRITICAL: ALL segments must become entries.** Do NOT skip, merge, or summarize segments.
-
-**PREFLIGHT COUNT (mandatory before any writes):** Count all segments received (from JSON or from reading the file). Record:
-- Total segments: N
-- Expected entries: approximately N (± 20% for splits/merges of very large sections)
-
-Do NOT begin writing entries until this count is recorded.
-
-Split each source file into candidate slices for entry creation.
+The programmatic segmenter splits each source file into candidate slices for entry creation.
 
 **Boundary rules:**
 - Segment at heading boundaries (H1, H2, H3). Each heading and its content through the next same-or-higher-level heading forms one slice.
-- A single slice should represent one coherent topic. If a heading contains multiple distinct topics (e.g., a phase summary covering 5 unrelated outcomes), split at logical breaks within the section.
-- Do NOT segment below H3 unless a section is unreasonably large (>2000 tokens).
+- The named `state-migration-h1-h3-v1` algorithm—not agent judgment—defines the emitted slices. It splits on matching H1-H3 lines, including the preserved baseline behavior for heading-like lines inside code fences; H4-H6 remain within the current segment.
+- Do not manually split a multi-topic or >2000-token emitted segment during migration. Transfer it atomically, then use governed post-migration curation if decomposition would improve the state model.
 
 **Preservation rules:**
 - Preserve tables, code blocks, bullet lists, and markdown formatting verbatim.
@@ -118,7 +133,7 @@ Split each source file into candidate slices for entry creation.
 - Does the entry content contain the original sentences from the source? → COMPLIANT
 - Does the entry content contain bullet points I wrote that summarize the source? → VIOLATION — rewrite with source text
 - Did I decide this section was "low value" and skip it? → VIOLATION — go back and create the entry
-- Did I merge two heading sections into one entry to "keep things manageable"? → VIOLATION — split into separate entries
+- Did I merge two emitted segments into one entry to "keep things manageable"? → VIOLATION — write each emitted segment separately
 
 If you are writing a summary of the source instead of the source itself, you are not doing migration. Stop and correct.
 
@@ -129,6 +144,8 @@ If you are writing a summary of the source instead of the source itself, you are
 - `migrated_at`: one RFC 3339 date-time with `Z` or a numeric offset
 - `migration_run_id`: one canonical UUID reused across the run
 - `expectedContentHash`: external batch evidence used after the write; it is **not** a `sams_write` input field
+
+The per-entry `migration_run_id` and `file_path` MUST equal the manifest run ID and one declared source identity byte-for-byte.
 
 ### Executable Markdown Provenance Contract
 
@@ -186,7 +203,7 @@ Map markdown content patterns to SAMS entry types:
 
 **Structural position takes precedence over content keywords.** A section under the "Project History" H2 heading is `project_state` even if it contains decision language. A section under "Major Decisions" is `decision` even if it describes project history. The parent heading determines the primary classification; content keywords are secondary signals for ambiguous cases only.
 
-When content fits multiple types and structural position is ambiguous, prefer the more specific type. A decision that also serves as a constraint is a `decision` (with constraint implications noted in content). A working-model section containing embedded decisions should be split if feasible, or typed as `working_model` if the decisions are subordinate to the model.
+When content fits multiple types and structural position is ambiguous, prefer the more specific type. A decision that also serves as a constraint is a `decision` (with constraint implications noted in content). In a manifest-backed run, never split an emitted working-model segment during transfer: type it by its dominant/structural role, flag any mixed-topic concern, and defer decomposition to post-migration curation.
 
 ### Injection Priority Assignment
 
@@ -274,23 +291,24 @@ AUDN handles dedup automatically. Expect frequent `MERGE_SUGGESTED` responses. A
 |---|---|
 | `CREATE` | New entry created. Read it back and verify exact source coordinates plus stored `content_hash == expectedContentHash`. |
 | `REINFORCE` | Existing entry strengthened through ordinary counters/confidence/audit effects. SAMS does **not** patch the existing entry's metadata or provenance. Count the segment complete only after target readback proves the existing five source coordinates and stored system hash exactly match this segment. |
-| `MERGE_SUGGESTED` — same fact, updated content | `sams_supersede` the old entry. Preserves lineage. |
-| `MERGE_SUGGESTED` — ambiguous similarity | No state row or provenance is stored; one NO_OP audit is emitted. Surface the collision for user/director decision. Only after explicit authorization may you retry with `skip_audn: true`; that later CREATE carries the provenance. Use supported `source_entry_id` only for a genuine source-to-fragment lineage relationship. |
+| `MERGE_SUGGESTED` — any manifest-backed segment | No state row/provenance is stored and the segment is not complete. Surface the collision for user/director decision. Only after explicit authorization may you retry a genuinely distinct source segment with `skip_audn: true`; that later CREATE carries the provenance and can satisfy reconciliation. Do not substitute merge/supersede for the required transfer. |
 
 Missing, malformed, or mismatched existing provenance after REINFORCE is a **collision**, not successful idempotency. Never repair it with raw SQL or a provenance patch. Report the segment, returned target ID, expected coordinates/hash, and observed coordinates/hash for decision.
 
-### Supersession Chains
+For independently evidenced pre-CP-066 runs and post-adoption fallback reconciliation, use the applicable historical/reconciliation disposition policy and evidence. Do not misclassify those workflows as a new manifest-backed initial run.
 
-When source material shows evolution of understanding (e.g., working-model sections revised across multiple project phases), create entries in chronological order. Link newer entries to older via `supersedes_id`. The supersession chain IS the project's intellectual history — it shows how understanding evolved.
+### Evolution and Supersession
+
+Process dated source material chronologically, but transfer every manifest segment independently through `sams_write`. Do not replace a required CREATE/verified-REINFORCE disposition with `sams_supersede`. After exact migration and adoption verification, post-migration curation may create governed supersession/lineage that represents the source's intellectual evolution without weakening transfer evidence.
 
 ### Discuss with the User
 
 After completing each major source section (e.g., "Project History", "Major Decisions"), report:
-- Headings in this section: N
-- Entries written: M
-- Any headings skipped or merged: [list or "none"]
+- Emitted segments in this section: N
+- Accepted CREATE/verified-REINFORCE dispositions: M
+- Missing, duplicate, collided, split, or merged segments: [list or "none"]
 
-If M < N, explain why before proceeding. This creates visible checkpoints that surface compression during execution rather than only at final verification.
+For a manifest-backed run, M must equal N before the section can pass; explanation does not waive the mismatch. This creates visible checkpoints that surface transfer defects during execution rather than only at final verification.
 
 Report any ambiguities or low-confidence assignments. Ask whether the classifications feel right before proceeding to the next section.
 
@@ -310,6 +328,8 @@ This is NOT part of the migration itself. Migration is complete when the verific
 ## Verification Gate
 
 Migration status advances to `'adopted'` ONLY after ALL ten checks pass. Run these after completing all writes.
+
+For a post-CP-066 manifest-backed Markdown run, verification begins by reading and validating the stored canonical manifest, rerunning aggregate preflight over the complete inventory, and requiring the fresh canonical stdout to equal the stored raw value byte-for-byte. Recompute every raw-byte SHA-256 and `expected_segments` under `state-migration-h1-h3-v1`; reject missing/mutated files, path escape, duplicate resolved aliases, unsafe arithmetic, undeclared identities, or run-ID mismatch. A new post-CP-066 initial Markdown run without a valid manifest cannot advance to adopted.
 
 ### Exclusive State Transition Hold
 
@@ -331,8 +351,8 @@ Editing config is never immediate disablement or re-enablement.
 
 | # | Check | Requirement |
 |---|---|---|
-| 1 | **Source manifest coverage** | Query `migration_source_files` from `project_meta`. Verify EVERY manifest identity appears in exact five-field `migration_source` objects on CREATE targets or in exact readback-verified REINFORCE targets. If the manifest lists 3 files but verified targets reference 2, migration is INCOMPLETE. If no manifest exists, report distinct proven source identities and ask whether more sources exist. |
-| 2 | **Count sanity — HARD FAIL** | Reconcile every expected segment to one CREATE or one readback-verified idempotent REINFORCE. `MERGE_SUGGESTED`, mismatched REINFORCE, and unaccounted segments do not count. If verified represented segments are below 80% of the preflight count, migration has FAILED; report exact gaps and do not advance status. |
+| 1 | **Source manifest coverage** | Query `migration_manifest` from `project_meta`. Require every declared identity's current raw-byte hash/count to match, and require every accepted target's exact five-field `migration_source.file_path` and `migration_run_id` to join byte-for-byte to that manifest. Undeclared or unrepresented identities fail. |
+| 2 | **Count sanity — exact disposition reconciliation — HARD FAIL** | For every file, require materialized segment count = `expected_segments` and reconcile each unique emitted index one-to-one to one CREATE or exact readback-verified REINFORCE. `MERGE_SUGGESTED`, collision, mismatched REINFORCE, dropped segment, duplicate disposition, manual split, or manual merge does not count. Any mismatch fails; there is no tolerance for manifest-backed runs. |
 | 3 | **Segment continuity** | Verify batch indexes are contiguous (0 through N-1), every emitted segment is non-empty, and inclusive line ranges account for all content-bearing source lines. Explain structural blank-line/header-only gaps; content-bearing gaps fail COMPLETE transfer. |
 
 ### Output Quality (entry validation)
@@ -348,7 +368,7 @@ Editing config is never immediate disablement or re-enablement.
 | # | Check | Requirement |
 |---|---|---|
 | 7 | **ALWAYS_LOADED audit** | Query all entries with `injection_priority = 'ALWAYS_LOADED'`. Verify these are the structurally correct entries — project identity, core constraints, current working model, active context. Misclassification here is high-impact: a working model entry marked SEARCH_AVAILABLE won't be injected on session start; a routine history entry marked ALWAYS_LOADED wastes injection budget every session. Random spot-checks have < 3% chance of catching a single misclassification among 100+ entries — this deterministic check is necessary. |
-| 8 | **Section distribution** | Query entry counts grouped by `section`. Verify proportions match the source file structure. A file with 80 decision headings should produce ~80 decision entries, not 40 (compression) or 120 (fragmentation). Flag any section where entry count diverges > 20% from heading count. |
+| 8 | **Section distribution** | Query entry counts grouped by `section` and compare them with the exact classified dispositions. Investigate unexpected type/section allocation, but never use distribution as permission to split, merge, or waive exact segment reconciliation. |
 | 9 | **Search check** | `sams_search` returns results for 3-5 known terms, decisions, or concepts from the source files. Include at least one semantic query (natural language description with zero keyword overlap to test vec0) and one keyword query (exact term from a heading). Confirms entries are indexed and searchable across both modalities. |
 
 ### Report
@@ -358,6 +378,18 @@ Editing config is never immediate disablement or re-enablement.
 | 10 | **Migration report** | Produce a migration report covering: every segment's CREATE / verified-REINFORCE / collision / MERGE disposition; target IDs and exact hash/readback evidence; totals by type and injection_priority; ALWAYS_LOADED list; embedding and temporal summaries; section distribution; warnings, review flags, and failed checks. Present it to the user. |
 
 If any check fails, diagnose and fix before advancing. Re-run the failing check after fixes.
+
+### Independently Evidenced Pre-CP-066 Legacy/No-Manifest Runs
+
+The old no-manifest path is historical compatibility only. Use it solely when evidence independent of row absence establishes that the migration began or completed under the pre-CP-066 procedure. Absence of `migration_manifest` by itself is not legacy evidence.
+
+Only that evidenced legacy path may:
+- segment a small file manually in one state-manager task;
+- split an unusually large/multi-topic heading section during migration;
+- use the former expectation of approximately one entry per source segment with ±20% allowance; and
+- apply the former hard-failure floor when verified represented segments are below 80% of the preflight count.
+
+Record the evidence and exact gaps in the migration report. Do not insert a manifest after adoption or rewrite historical results to resemble the new contract. A new or in-progress post-CP-066 initial Markdown migration with no valid manifest stops rather than falling back conversationally.
 
 ---
 
@@ -383,7 +415,7 @@ For projects without existing state files — or as a supplement to file-based m
 
    This requires your judgment. Not everything in a session is state-worthy. Extract the signal — what should future agents inherit?
 
-5. **Entry creation**: Write extracted insights as ordinary SAMS entries using the same classification heuristics and confidence table. The five-field CP-065 `migration_source` object is Markdown-only. Do **not** pass `migration_source: 'session_history'`, `source_session_id`, or `source_message_range` as though this CP made them executable fields. Preserve session IDs/message ranges in the bootstrap report and user review; persistent structured session-history provenance requires a separately designed supported contract.
+5. **Entry creation**: Write extracted insights as ordinary SAMS entries using the same classification heuristics and confidence table. Both the five-field CP-065 `migration_source` object and CP-066 `MigrationManifestV1` (`source_kind:'markdown_state_files'`) are Markdown-only. Session-history bootstrap does not create or join that manifest. Do **not** pass `migration_source: 'session_history'`, `source_session_id`, or `source_message_range` as though either CP made them executable fields. Preserve session IDs/message ranges in the bootstrap report and user review; persistent structured session-history provenance requires a separately designed supported contract/version.
 
 6. **Review with user**: After processing each session (or batch of sessions), summarize what you extracted. Ask whether the entries capture the right insights. Adjust before proceeding.
 
@@ -405,9 +437,9 @@ After a fallback episode (SAMS tools were unavailable; agents operated on markdo
 This is an abbreviated workflow — not a full migration. The DB already has entries from the original migration; you are ingesting only the changes made during fallback.
 
 1. **Identify changes**: Diff the markdown state files against their pre-fallback state (use git history). Extract only the new or modified sections.
-2. **Segment and classify**: Apply the same segmentation and classification rules, but only for changed content.
+2. **Segment and classify**: Apply the same source-preservation and classification principles, but only for changed content. `MigrationManifestV1` is the immutable declaration for an initial Markdown adoption run; reconciliation after an adopted fallback episode does not replace that row or mislabel changed bytes as the original run. Preserve changed-section evidence in the reconciliation report and use the supported per-entry provenance where truthful.
 3. **Write with AUDN dedup**: `sams_write` for new content. AUDN handles detection of existing entries. Supersede entries where the markdown version has evolved past the DB version.
-4. **Reconciliation verification**: Coverage and search checks prove changed sections were processed. Before adoption closeout, still run the full ten-check gate; reuse prior evidence where unchanged, but do not waive any check.
+4. **Reconciliation verification**: Coverage and search checks prove changed sections were processed. Run the same ten assurance categories, reusing accepted initial-run manifest/transfer evidence where unchanged and applying changed-section inventory, Git-diff, provenance, disposition, continuity, and search evidence to the fallback delta. Do not rerun aggregate preflight against modified files as though their new bytes were the immutable original source universe; do not redefine or replace the initial manifest. No assurance category is waived.
 5. **Restore authority**: Complete the ten checks and exclusive State Transition Hold closeout above. `state_source` remains compatibility metadata and is never the behavioral authority switch.
 
 ---

@@ -4,6 +4,7 @@ import { describe, expect, test } from 'bun:test';
 import { parseCp060SkillForOpenCodeDiscovery } from '../../src/migration/agent-identity.js';
 
 const STATE_MODEL_ROOT = resolve(import.meta.dir, '../../..');
+const DEPLOYED_ROOT = resolve(STATE_MODEL_ROOT, '..', 'test-home', 'config', 'opencode');
 const REMOVED_IDENTITY_SKILL_PATHS = [
   join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', 'sams-agent-identity-migration', 'SKILL.md'),
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'skills', 'sams-agent-identity-migration', 'SKILL.md'),
@@ -17,12 +18,35 @@ const CALIBRATED_SKILL_PATHS = [
 const STATE_MIGRATION_PATHS = [
   join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', 'state-migration', 'SKILL.md'),
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'skills', 'state-migration', 'SKILL.md'),
+  join(DEPLOYED_ROOT, 'skills', 'state-migration', 'SKILL.md'),
 ];
 
 const STATE_MANAGER_PATHS = [
   join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'agent', 'state-manager.md'),
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'agents', 'state-manager.md'),
+  join(DEPLOYED_ROOT, 'agent', 'state-manager.md'),
 ];
+
+const SAMS_SCHEMA_PATHS = [
+  join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', 'sams-schema', 'SKILL.md'),
+  join(STATE_MODEL_ROOT, 'sams-opencode-config', 'skills', 'sams-schema', 'SKILL.md'),
+  join(DEPLOYED_ROOT, 'skills', 'sams-schema', 'SKILL.md'),
+];
+
+const CP066_CURRENT_GOVERNED_PATHS = [
+  ...STATE_MIGRATION_PATHS,
+  ...STATE_MANAGER_PATHS,
+  ...SAMS_SCHEMA_PATHS,
+  join(STATE_MODEL_ROOT, 'sams', 'src', 'plugin', 'tools.ts'),
+  join(STATE_MODEL_ROOT, 'sams', 'src', 'plugin', 'mcp-bridge.ts'),
+  join(STATE_MODEL_ROOT, 'sams-opencode-config', 'initial-migration.md'),
+  join(STATE_MODEL_ROOT, 'sams-opencode-config', 'tool-access-matrix.md'),
+  join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS.md'),
+];
+
+function withoutModelLine(content: string): string {
+  return content.split(/(?<=\n)/u).filter(line => !/^model:/u.test(line)).join('');
+}
 
 describe('CP-060 post-success active-skill cleanup', () => {
   test('one-time identity skill is absent while source and staging calibrated copies stay discoverable', () => {
@@ -39,8 +63,10 @@ describe('CP-060 post-success active-skill cleanup', () => {
     }
   });
 
-  test('source and staging state-migration copies retain normal migration while making CP-060 history non-operational', () => {
+  test('three state-migration copies are exact and retain normal migration while making CP-060 history non-operational', () => {
     const copies = STATE_MIGRATION_PATHS.map(path => readFileSync(path));
+    expect(copies[1]).toEqual(copies[0]);
+    expect(copies[2]).toEqual(copies[0]);
     for (const bytes of copies) {
       const content = bytes.toString('utf8');
       const fenceIndex = content.indexOf('### CP-060 historical runtime fence (retired)');
@@ -54,6 +80,12 @@ describe('CP-060 post-success active-skill cleanup', () => {
       expect(content).toContain('/sams-calibrated-sqlite-migration');
       expect(content).toContain('CP-065 changes only the forward Markdown provenance write path');
       expect(content).toContain('does not reopen CP-060 or change session-bootstrap, fallback-reconciliation lifecycle, or authority-transition behavior');
+      expect(content).toContain('preflight-manifest');
+      expect(content).toContain('INSERT INTO project_meta (key, value) VALUES (?, ?)');
+      expect(content).toContain('state-migration-h1-h3-v1');
+      expect(content).toContain('Independently Evidenced Pre-CP-066 Legacy/No-Manifest Runs');
+      expect(content).not.toContain('migration_source_files');
+      expect(content).not.toContain('model_used');
       expect(content).not.toContain('/sams-agent-identity-migration');
       expect(content).not.toContain('future execution remains targets/snapshot-bound');
       expect(content).not.toContain('Before requesting approval of a regenerated semantic-plan digest');
@@ -61,8 +93,13 @@ describe('CP-060 post-success active-skill cleanup', () => {
     }
   });
 
-  test('source and staging state-manager prompts route new work through calibrated guidance without expecting the removed skill', () => {
+  test('state-manager managed bodies match except the intentional deployed model and route new work correctly', () => {
     const copies = STATE_MANAGER_PATHS.map(path => readFileSync(path, 'utf8'));
+    expect(withoutModelLine(copies[1]!)).toBe(withoutModelLine(copies[0]!));
+    expect(withoutModelLine(copies[2]!)).toBe(withoutModelLine(copies[0]!));
+    expect(copies[0]).toContain('model: openai/gpt-5.5');
+    expect(copies[1]).toContain('model: openai/gpt-5.5');
+    expect(copies[2]).toContain('model: openai/gpt-5.6-terra');
     for (const content of copies) {
       expect(content).toContain('CP-060 completed and retired');
       expect(content).toContain('DO NOT rerun or roll back CP-060');
@@ -70,9 +107,42 @@ describe('CP-060 post-success active-skill cleanup', () => {
       expect(content).toContain('/sams-calibrated-sqlite-migration');
       expect(content).toContain('OpenCode must be restarted');
       expect(content).toContain('removed one-time identity skill is absent from the active registry');
+      expect(content).toContain('one exact insert-once `migration_manifest` statement');
+      expect(content).toContain('preflight-manifest');
       expect(content).not.toContain('/sams-agent-identity-migration');
       expect(content).not.toContain('prepare exact semantic authority before user approval');
       expect(content).not.toContain('performed only by `/sams-agent-identity-migration` through its private deterministic runner');
     }
+  });
+
+  test('three sams-schema copies are exact and document the narrow manifest exception plus closed UPDATE grammar', () => {
+    const copies = SAMS_SCHEMA_PATHS.map(path => readFileSync(path));
+    expect(copies[1]).toEqual(copies[0]);
+    expect(copies[2]).toEqual(copies[0]);
+    for (const bytes of copies) {
+      const content = bytes.toString('utf8');
+      expect(content).toContain('Exact `migration_manifest` INSERT exception');
+      expect(content).toContain('INSERT INTO project_meta (key, value) VALUES (?, ?)');
+      expect(content).toContain('Closed ordinary `project_meta` UPDATE grammar');
+      expect(content).toContain('migration_manifest_conflict');
+    }
+  });
+
+  test('current CP-066 projections contain no stale split-manifest/model instructions and SPEC identity is v0.21.67', () => {
+    for (const path of CP066_CURRENT_GOVERNED_PATHS) {
+      const content = readFileSync(path, 'utf8');
+      expect(content).not.toContain('migration_source_files');
+      expect(content).not.toContain('model_used');
+      expect(content).toContain('migration_manifest');
+    }
+
+    const spec = readFileSync(join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS.md'), 'utf8');
+    const changelog = readFileSync(join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS-changelog.md'), 'utf8');
+    expect(spec).toMatch(/^# SPEC-SAMS v0\.21\.67 — Stateful Agentic Modeling System$/mu);
+    expect(spec).toContain('**Version**: 0.21.67');
+    expect(spec).toContain('WRITE_ALLOWED_TABLES.project_meta` remains UPDATE-only');
+    expect(spec).toContain('one exact prevalidated `migration_manifest` INSERT plan is the sole exception');
+    expect(changelog).toContain('## v0.21.67');
+    expect(changelog).toContain('| 0.21.67 | 2026-07-19 |');
   });
 });

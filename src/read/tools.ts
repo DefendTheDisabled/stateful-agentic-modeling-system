@@ -26,6 +26,7 @@ import type {
   SessionContext,
   EpistemicStatus,
   ContributionType,
+  MigrationManifestV1,
 } from '../types.js';
 import {
   SQL_QUERY_TIMEOUT_MS,
@@ -36,6 +37,10 @@ import {
 } from '../constants.js';
 import { SqlSecurityError } from '../errors.js';
 import { samsDebug } from '../core/debug.js';
+import {
+  MIGRATION_MANIFEST_MAX_UTF8_BYTES,
+  parseCanonicalMigrationManifestV1Json,
+} from '../write/migration-source.js';
 
 /** Row shape for state entries from DB */
 interface EntryDBRow {
@@ -435,6 +440,196 @@ const FORBIDDEN_FUNCTIONS = /\bload_extension\b/i;
 /** Write keywords for detection */
 const WRITE_KEYWORDS = /\b(INSERT|UPDATE|DELETE)\b/i;
 
+/** The sole ordinary-mode project_meta INSERT shape accepted by CP-066. */
+export const MIGRATION_MANIFEST_INSERT_SQL = 'INSERT INTO project_meta (key, value) VALUES (?, ?)';
+
+interface OrdinarySqlPlan {
+  kind: 'ordinary';
+}
+
+type SqlParam = string | number | boolean | null;
+
+interface SqlWriteAuditSnapshot {
+  reason: string | null;
+  queryFingerprint: string;
+  paramsJson: string;
+}
+
+interface MigrationManifestInsertPlan {
+  kind: 'project_meta_migration_manifest_insert';
+  manifest: MigrationManifestV1;
+  canonicalJson: string;
+  audit: SqlWriteAuditSnapshot;
+}
+
+interface ProjectMetaUpdatePlan {
+  kind: 'project_meta_update';
+  key: string;
+  value: string;
+  audit: SqlWriteAuditSnapshot;
+}
+
+type SqlValidationPlan = OrdinarySqlPlan | MigrationManifestInsertPlan | ProjectMetaUpdatePlan;
+
+const ORDINARY_SQL_PLAN: OrdinarySqlPlan = { kind: 'ordinary' };
+const SQL_STRING_LITERAL_SOURCE = "'(?:''|[^'])*'";
+const PROJECT_META_UPDATE_PATTERN = new RegExp(
+  `^\\s*UPDATE\\s+project_meta\\s+SET\\s+value\\s*=\\s*(${SQL_STRING_LITERAL_SOURCE}|\\?)`
+    + `\\s+WHERE\\s+key\\s*=\\s*(${SQL_STRING_LITERAL_SOURCE}|\\?)\\s*$`,
+  'i',
+);
+
+function assertOrdinarySqlMode(mode: unknown): asserts mode is 'read' | 'write' {
+  if (mode !== 'read' && mode !== 'write') {
+    throw new SqlSecurityError(
+      `Invalid sams_sql mode ${JSON.stringify(mode)}. Expected "read" or "write".`,
+      'invalid_mode',
+    );
+  }
+}
+
+function assertSqlTarget(target: unknown): asserts target is 'project' | 'federation' {
+  if (target !== 'project' && target !== 'federation') {
+    throw new SqlSecurityError(
+      `Invalid sams_sql target ${JSON.stringify(target)}. Expected "project" or "federation".`,
+      'invalid_target',
+    );
+  }
+}
+
+function snapshotSqlInput(
+  input: SqlInput,
+  mode: 'read' | 'write',
+  target: 'project' | 'federation',
+): SqlInput {
+  // Tool inputs are untrusted runtime objects despite their TypeScript shape. Read every
+  // request field once and detach mutable arrays before validation so getters/proxies cannot
+  // present one statement to the validator and another to execution or audit.
+  const query = input.query;
+  const rawParams = input.params;
+  const rawWriteTables = input.write_tables;
+  const reason = input.reason;
+  const maxRows = input.max_rows;
+  const rawAffectedEntryIds = input.affected_entry_ids;
+  return {
+    query,
+    mode,
+    target,
+    params: rawParams == null ? undefined : [...rawParams],
+    write_tables: rawWriteTables == null ? undefined : [...rawWriteTables],
+    reason,
+    max_rows: maxRows,
+    affected_entry_ids: rawAffectedEntryIds == null ? undefined : [...rawAffectedEntryIds],
+  };
+}
+
+function createSqlWriteAuditSnapshot(input: SqlInput): SqlWriteAuditSnapshot {
+  return {
+    reason: input.reason ?? null,
+    queryFingerprint: input.query.substring(0, 500),
+    paramsJson: JSON.stringify(input.params ?? []),
+  };
+}
+
+function buildMigrationManifestInsertPlan(
+  input: SqlInput,
+  audit: SqlWriteAuditSnapshot,
+): MigrationManifestInsertPlan | null {
+  if (input.query !== MIGRATION_MANIFEST_INSERT_SQL) return null;
+
+  const mode = input.mode ?? 'read';
+  const target = input.target ?? 'project';
+  const params = input.params ?? [];
+  // A shape near-miss receives no partial authorization. Fall through to the
+  // ordinary UPDATE-only operation map, which rejects project_meta INSERT.
+  if (mode !== 'write'
+      || target !== 'project'
+      || !Array.isArray(input.write_tables)
+      || input.write_tables.length !== 1
+      || input.write_tables[0] !== 'project_meta'
+      || typeof input.reason !== 'string'
+      || input.reason.trim().length === 0
+      || !Array.isArray(params)
+      || params.length !== 2
+      || params[0] !== 'migration_manifest'
+      || typeof params[1] !== 'string') {
+    return null;
+  }
+  if (new TextEncoder().encode(params[1]).byteLength > MIGRATION_MANIFEST_MAX_UTF8_BYTES) {
+    throw new SqlSecurityError(
+      `Migration manifest JSON exceeds ${MIGRATION_MANIFEST_MAX_UTF8_BYTES} UTF-8 bytes.`,
+      'migration_manifest_too_large',
+    );
+  }
+
+  try {
+    const parsed = parseCanonicalMigrationManifestV1Json(params[1]);
+    return {
+      kind: 'project_meta_migration_manifest_insert',
+      manifest: parsed.manifest,
+      canonicalJson: parsed.canonical_json,
+      audit,
+    };
+  } catch (error) {
+    throw new SqlSecurityError(
+      `Invalid MigrationManifestV1: ${error instanceof Error ? error.message : String(error)}`,
+      'invalid_migration_manifest',
+    );
+  }
+}
+
+function decodeOrdinaryUpdateToken(
+  token: string,
+  params: readonly unknown[],
+  cursor: { index: number },
+  field: 'value' | 'key',
+): string {
+  if (token !== '?') {
+    return token.slice(1, -1).replace(/''/g, "'");
+  }
+  if (cursor.index >= params.length || typeof params[cursor.index] !== 'string') {
+    throw new SqlSecurityError(
+      `The project_meta ${field} placeholder must resolve to a string.`,
+      'project_meta_update_shape',
+    );
+  }
+  return params[cursor.index++] as string;
+}
+
+function parseProjectMetaUpdatePlan(
+  sql: string,
+  params: readonly unknown[],
+  audit: SqlWriteAuditSnapshot,
+): ProjectMetaUpdatePlan {
+  const match = PROJECT_META_UPDATE_PATTERN.exec(sql);
+  if (!match) {
+    throw new SqlSecurityError(
+      'project_meta UPDATE must be exactly: UPDATE project_meta SET value = <string literal|?> WHERE key = <string literal|?>.',
+      'project_meta_update_shape',
+    );
+  }
+
+  const cursor = { index: 0 };
+  const value = decodeOrdinaryUpdateToken(match[1], params, cursor, 'value');
+  const key = decodeOrdinaryUpdateToken(match[2], params, cursor, 'key');
+  if (cursor.index !== params.length) {
+    throw new SqlSecurityError(
+      'project_meta UPDATE parameter count must exactly match its unnumbered positional placeholders.',
+      'project_meta_update_shape',
+    );
+  }
+  if (key.trim().length === 0) {
+    throw new SqlSecurityError('project_meta UPDATE key must be nonblank.', 'project_meta_update_shape');
+  }
+  if (key === 'migration_manifest') {
+    throw new SqlSecurityError(
+      'migration_manifest is immutable through ordinary project_meta UPDATE.',
+      'migration_manifest_immutable',
+    );
+  }
+  return { kind: 'project_meta_update', key, value, audit };
+}
+
 /**
  * Extract the statement type from SQL (first keyword).
  */
@@ -484,8 +679,15 @@ function validateSql(
   options?: {
     allowedTables?: Record<string, Set<string>>;
     skipProjectColumnRestrictions?: boolean;
+    input?: SqlInput;
+    audit?: SqlWriteAuditSnapshot;
   },
-): void {
+): SqlValidationPlan {
+  // Defense-in-depth for both current callers (ordinary executor and maintenance validator)
+  // and any future internal caller: routing discriminants are never inferred by fallthrough.
+  assertOrdinarySqlMode(mode);
+  assertSqlTarget(target);
+
   // Multi-statement prevention: reject semicolons
   // CP-032.05: Strip single-quoted string literals before checking for semicolons
   const sqlWithoutStrings = sql.replace(/'[^']*'/g, '');
@@ -562,6 +764,13 @@ function validateSql(
       );
     }
 
+    // CP-066: the exact manifest INSERT is classified only after universal/declaration
+    // checks and before the ordinary project_meta UPDATE-only operation map rejects it.
+    if (target === 'project' && options?.input && options.audit) {
+      const manifestPlan = buildMigrationManifestInsertPlan(options.input, options.audit);
+      if (manifestPlan) return manifestPlan;
+    }
+
     // Validate statement type is allowed for this table (per-table operation-type validation)
     const allowedOps = allowedTables[targetTable];
     if (!allowedOps || !allowedOps.has(stmtType)) {
@@ -574,13 +783,13 @@ function validateSql(
     // Project-specific column restrictions
     if (target === 'project' && !options?.skipProjectColumnRestrictions) {
       if (targetTable === 'project_meta' && stmtType === 'UPDATE') {
-        // Only allow UPDATE on `value` column
-        if (!/\bSET\s+value\s*=/i.test(sql)) {
+        if (!options?.audit) {
           throw new SqlSecurityError(
-            'project_meta UPDATE is restricted to the value column only.',
-            'forbidden_column'
+            'Validated project_meta UPDATE is missing its immutable audit snapshot.',
+            'missing_audit_snapshot',
           );
         }
+        return parseProjectMetaUpdatePlan(sql, options?.input?.params ?? [], options.audit);
       }
       if (targetTable === 'delegation_events' && stmtType === 'UPDATE') {
         // Only allow UPDATE on enrichment columns
@@ -607,9 +816,9 @@ function validateSql(
       }
     }
   }
-}
 
-type SqlParam = string | number | boolean | null;
+  return ORDINARY_SQL_PLAN;
+}
 
 interface MaintenancePolicy {
   stmtType: string;
@@ -1116,6 +1325,180 @@ export function executeMaintenanceSQL(
   }
 }
 
+interface MigrationManifestRowSnapshot {
+  value: string;
+  modified_at: string;
+}
+
+function readMigrationManifestSnapshot(db: Database): MigrationManifestRowSnapshot | null {
+  return db.query<MigrationManifestRowSnapshot, []>(
+    `SELECT value, modified_at FROM project_meta WHERE key = 'migration_manifest'`,
+  ).get() ?? null;
+}
+
+function sameManifestSnapshot(
+  before: MigrationManifestRowSnapshot | null,
+  after: MigrationManifestRowSnapshot | null,
+): boolean {
+  if (before === null || after === null) return before === after;
+  return before.value === after.value && before.modified_at === after.modified_at;
+}
+
+function insertOrdinaryToolWriteLog(
+  db: Database,
+  audit: SqlWriteAuditSnapshot,
+  sessionContext: SessionContext | null | undefined,
+  statementKind: string,
+  targetTable: string,
+  rowsAffected: number,
+): string | undefined {
+  const actorType = sessionContext ? 'agent' : 'system';
+  const actorId = sessionContext?.agent_name ?? 'unknown';
+  const sessionId = sessionContext?.session_id ?? null;
+  db.prepare(`
+    INSERT INTO tool_write_log (
+      tool_name, statement_kind, target_table, reason,
+      actor_type, actor_id, session_id,
+      sql_fingerprint, params_json, rows_affected
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    'sams_sql',
+    statementKind,
+    targetTable,
+    audit.reason,
+    actorType,
+    actorId,
+    sessionId,
+    audit.queryFingerprint,
+    audit.paramsJson,
+    rowsAffected,
+  );
+  const row = db.query<{ id: number }, []>('SELECT last_insert_rowid() as id').get();
+  return row ? `wlog:${row.id}` : undefined;
+}
+
+function executeMigrationManifestInsert(
+  db: Database,
+  plan: MigrationManifestInsertPlan,
+  sessionContext: SessionContext | null | undefined,
+): { rows: any[]; columns: string[]; row_count: number; write_audit_id?: string } {
+  let inTransaction = false;
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    inTransaction = true;
+
+    const migrationStatus = db.query<{ value: string }, []>(
+      `SELECT value FROM project_meta WHERE key = 'migration_status'`,
+    ).get()?.value;
+    if (migrationStatus !== 'not_started' && migrationStatus !== 'in_progress') {
+      throw new SqlSecurityError(
+        `migration_manifest may be inserted only when migration_status is exactly "not_started" or "in_progress"; found ${migrationStatus === undefined ? 'missing' : JSON.stringify(migrationStatus)}.`,
+        'migration_manifest_lifecycle',
+      );
+    }
+
+    const existing = readMigrationManifestSnapshot(db);
+    if (existing) {
+      let storedCanonical: string;
+      try {
+        storedCanonical = parseCanonicalMigrationManifestV1Json(existing.value).canonical_json;
+      } catch {
+        throw new SqlSecurityError(
+          'Existing migration_manifest is malformed or noncanonical; ordinary mode cannot repair it.',
+          'migration_manifest_conflict',
+        );
+      }
+      if (storedCanonical !== plan.canonicalJson || existing.value !== plan.canonicalJson) {
+        throw new SqlSecurityError(
+          'Existing migration_manifest differs from the submitted canonical declaration.',
+          'migration_manifest_conflict',
+        );
+      }
+
+      db.exec('COMMIT');
+      inTransaction = false;
+      return { rows: [], columns: [], row_count: 0 };
+    }
+
+    const insertResult = db.prepare(MIGRATION_MANIFEST_INSERT_SQL).run(
+      'migration_manifest',
+      plan.canonicalJson,
+    );
+    if (insertResult.changes !== 1) {
+      throw new SqlSecurityError(
+        `Expected migration_manifest INSERT to affect exactly 1 row; affected ${insertResult.changes}.`,
+        'migration_manifest_insert_failed',
+      );
+    }
+    const auditId = insertOrdinaryToolWriteLog(
+      db,
+      plan.audit,
+      sessionContext,
+      'INSERT',
+      'project_meta',
+      1,
+    );
+    db.exec('COMMIT');
+    inTransaction = false;
+    return { rows: [], columns: [], row_count: 1, write_audit_id: auditId };
+  } catch (error) {
+    if (inTransaction) {
+      try { db.exec('ROLLBACK'); } catch { /* preserve the original error */ }
+    }
+    if (error instanceof SqlSecurityError) throw error;
+    throw new SqlSecurityError(
+      `Migration manifest INSERT failed: ${error instanceof Error ? error.message : String(error)}`,
+      'execution_error',
+    );
+  }
+}
+
+function executeProjectMetaUpdate(
+  db: Database,
+  plan: ProjectMetaUpdatePlan,
+  sessionContext: SessionContext | null | undefined,
+): { rows: any[]; columns: string[]; row_count: number; write_audit_id?: string } {
+  let inTransaction = false;
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    inTransaction = true;
+    const before = readMigrationManifestSnapshot(db);
+    // Execute only the resolved validation plan. Never re-read caller-owned SQL/params after
+    // validation: getter/proxy-backed inputs must not create a validate/execute split.
+    const result = db.prepare('UPDATE project_meta SET value = ? WHERE key = ?').run(
+      plan.value,
+      plan.key,
+    );
+    const after = readMigrationManifestSnapshot(db);
+    if (!sameManifestSnapshot(before, after)) {
+      throw new SqlSecurityError(
+        'Ordinary project_meta UPDATE changed migration_manifest despite the closed-key proof; rolled back.',
+        'migration_manifest_immutable',
+      );
+    }
+    const auditId = insertOrdinaryToolWriteLog(
+      db,
+      plan.audit,
+      sessionContext,
+      'UPDATE',
+      'project_meta',
+      result.changes,
+    );
+    db.exec('COMMIT');
+    inTransaction = false;
+    return { rows: [], columns: [], row_count: result.changes, write_audit_id: auditId };
+  } catch (error) {
+    if (inTransaction) {
+      try { db.exec('ROLLBACK'); } catch { /* preserve the original error */ }
+    }
+    if (error instanceof SqlSecurityError) throw error;
+    throw new SqlSecurityError(
+      `project_meta UPDATE failed: ${error instanceof Error ? error.message : String(error)}`,
+      'execution_error',
+    );
+  }
+}
+
 /**
  * Execute SQL against SAMS with governed write access (§5.1, 5-layer security).
  *
@@ -1132,9 +1515,12 @@ export function executeSamsSQL(
   sessionContext?: SessionContext | null,
   federationDb?: Database | null,  // Federation connection (CP-019)
 ): { rows: any[]; columns: string[]; row_count: number; truncated?: boolean; write_audit_id?: string } {
-  const mode = input.mode ?? 'read';
-  const target = input.target ?? 'project';
-  const params = input.params ?? [];
+  // Runtime tool input is untrusted even when TypeScript/schema declarations are narrower.
+  // Nullish values retain the documented defaults; every other discriminant must be exact.
+  const rawMode: unknown = input.mode;
+  const rawTarget: unknown = input.target;
+  const mode: unknown = rawMode ?? 'read';
+  const target: unknown = rawTarget ?? 'project';
 
   // CP-052 (C-02): maintenance mode must NEVER reach executeSamsSQL. It routes only through the
   // sams_sql plugin handler (mode:'maintenance' → ctx.ask → executeMaintenanceSQL). This fail-closed
@@ -1147,9 +1533,22 @@ export function executeSamsSQL(
       'mode_routing_error',
     );
   }
+  assertOrdinarySqlMode(mode);
+  assertSqlTarget(target);
 
-  // Layer 3: Pre-execution SQL validation (now target-aware)
-  validateSql(input.query, mode, input.write_tables, target);
+  // Snapshot each remaining caller-owned field exactly once, detach arrays, and use only this
+  // stable request for validation, routing, execution, and audit. This closes TOCTOU via getters,
+  // proxies, or later mutation of the caller's request object.
+  const request = snapshotSqlInput(input, mode, target);
+  const params = request.params ?? [];
+  const audit = createSqlWriteAuditSnapshot(request);
+
+  // Layer 3: Pre-execution SQL validation (now target-aware). CP-066 returns
+  // typed plans for the exact manifest INSERT and closed project_meta UPDATE.
+  const validationPlan = validateSql(request.query, mode, request.write_tables, target, {
+    input: request,
+    audit,
+  });
 
   // ── Federation target (CP-019) ──────────────────────────
   if (target === 'federation') {
@@ -1162,7 +1561,7 @@ export function executeSamsSQL(
 
     if (mode === 'read') {
       try {
-        const stmt = federationDb.prepare(input.query);
+        const stmt = federationDb.prepare(request.query);
         // CP-031.03: Use iterate() with early termination instead of all() + slice
         const startTime = performance.now();
         const iter = stmt.iterate(...params) as IterableIterator<Record<string, any>>;
@@ -1179,7 +1578,7 @@ export function executeSamsSQL(
         if (elapsed > SQL_QUERY_TIMEOUT_MS) {
           samsDebug.warn('tools', `sams_sql federation query exceeded ${SQL_QUERY_TIMEOUT_MS}ms threshold`, {
             elapsed_ms: Math.round(elapsed),
-            query_fingerprint: input.query.substring(0, 200),
+            query_fingerprint: request.query.substring(0, 200),
             rows_returned: results.length,
           });
         }
@@ -1194,12 +1593,12 @@ export function executeSamsSQL(
     } else {
       // Write to federation DB (governed)
       try {
-        const stmt = federationDb.prepare(input.query);
+        const stmt = federationDb.prepare(request.query);
         const result = stmt.run(...params);
 
         // Audit log — log to PROJECT db's tool_write_log (federation doesn't have one)
-        const targetTable = extractTargetTable(input.query) ?? 'unknown';
-        const stmtType = extractStatementType(input.query);
+        const targetTable = extractTargetTable(request.query) ?? 'unknown';
+        const stmtType = extractStatementType(request.query);
 
         const logStmt = db.prepare(`
           INSERT INTO tool_write_log (
@@ -1218,12 +1617,12 @@ export function executeSamsSQL(
           'sams_sql',
           stmtType,
           targetTable,
-          input.reason ?? null,
+          audit.reason,
           actorType,
           actorId,
           sessionId,
-          input.query.substring(0, 500),
-          JSON.stringify(params),
+          audit.queryFingerprint,
+          audit.paramsJson,
           result.changes,
           'target:federation',
         );
@@ -1252,7 +1651,7 @@ export function executeSamsSQL(
   if (mode === 'read') {
     // Layer 1+2: Execute on readonly connection
     try {
-      const stmt = readonlyDb.prepare(input.query);
+      const stmt = readonlyDb.prepare(request.query);
 
       // CP-031.03: Use iterate() with early termination instead of all() + slice
       const startTime = performance.now();
@@ -1272,7 +1671,7 @@ export function executeSamsSQL(
       if (elapsed > SQL_QUERY_TIMEOUT_MS) {
         samsDebug.warn('tools', `sams_sql query exceeded ${SQL_QUERY_TIMEOUT_MS}ms threshold`, {
           elapsed_ms: Math.round(elapsed),
-          query_fingerprint: input.query.substring(0, 200),
+          query_fingerprint: request.query.substring(0, 200),
           rows_returned: results.length,
         });
       }
@@ -1294,53 +1693,38 @@ export function executeSamsSQL(
     }
   } else {
     // Write mode — execute on governed write connection
+    if (validationPlan.kind === 'project_meta_migration_manifest_insert') {
+      return executeMigrationManifestInsert(db, validationPlan, sessionContext);
+    }
+    if (validationPlan.kind === 'project_meta_update') {
+      return executeProjectMetaUpdate(db, validationPlan, sessionContext);
+    }
     try {
-      const stmt = db.prepare(input.query);
+      const stmt = db.prepare(request.query);
       const result = stmt.run(...params);
 
       // Layer 5: Audit log (tool_write_log)
-      const targetTable = extractTargetTable(input.query) ?? 'unknown';
-      const stmtType = extractStatementType(input.query);
+      const targetTable = extractTargetTable(request.query) ?? 'unknown';
+      const stmtType = extractStatementType(request.query);
 
-      const logStmt = db.prepare(`
-        INSERT INTO tool_write_log (
-          tool_name, statement_kind, target_table, reason,
-          actor_type, actor_id, session_id,
-          sql_fingerprint, params_json, rows_affected
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-
-      const actorType = sessionContext ? 'agent' : 'system';
-      const actorId = sessionContext?.agent_name ?? 'unknown';
-      const sessionId = sessionContext?.session_id ?? null;
-
-      logStmt.run(
-        'sams_sql',
+      const auditId = insertOrdinaryToolWriteLog(
+        db,
+        audit,
+        sessionContext,
         stmtType,
         targetTable,
-        input.reason ?? null,
-        actorType,
-        actorId,
-        sessionId,
-        input.query.substring(0, 500), // SQL fingerprint (truncated)
-        JSON.stringify(params),
         result.changes,
       );
-
-      // Get the audit log ID
-      const lastId = db.query<{ id: number }, []>(
-        'SELECT last_insert_rowid() as id'
-      ).get();
 
       return {
         rows: [],
         columns: [],
         row_count: result.changes,
-        write_audit_id: `wlog:${lastId?.id}`,
+        write_audit_id: auditId,
       };
     } catch (err) {
       if (err instanceof SqlSecurityError) throw err;
-      const targetTable = extractTargetTable(input.query);
+      const targetTable = extractTargetTable(request.query);
       const message = err instanceof Error ? err.message : String(err);
       if (targetTable === 'session_agents' && /FOREIGN KEY constraint failed/i.test(message)) {
         throw new SqlSecurityError(

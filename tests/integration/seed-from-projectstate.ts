@@ -1,6 +1,11 @@
 /**
  * Real-Data Seed Script — Migration Bootstrap from project-state.md
  *
+ * LEGACY/COMPATIBILITY DIRECT WRITER: this script predates CP-066 and is not
+ * the operational path for a new manifest-backed Markdown migration. Current
+ * migrations use segment-file.ts preflight-manifest + materialize-manifest.
+ * No runtime manifest gate is intentionally added to generic writers.
+ *
  * Runs SAMS migration tools against a real project-state.md to populate
  * sams.db with actual state entries segmented from the markdown source.
  * Used for injection quality assessment (CP-023 / SPEC Appendix T.5.4).
