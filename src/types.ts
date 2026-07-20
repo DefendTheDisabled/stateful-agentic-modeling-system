@@ -787,7 +787,7 @@ export interface GetStateInput {
  *  max_rows/affected_entry_ids apply only to maintenance mode. */
 export interface SqlInput {
   query: string;
-  params?: (string | number | boolean | null)[];
+  params?: (string | number | boolean | null | bigint)[];
   target?: 'project' | 'federation';
   mode?: 'read' | 'write' | 'maintenance';
   write_tables?: string[];

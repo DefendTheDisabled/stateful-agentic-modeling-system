@@ -111,10 +111,35 @@ describe('CP-066 OpenCode/MCP sams_sql parity', () => {
     ]);
     expect(schema.required).toEqual(['query']);
     expect(schema.properties.mode.enum).toEqual(['read', 'write']);
+    expect(schema.properties.params.description).toContain('Signed 64-bit bigint');
     for (const description of [open.description, mcp.description]) {
       expect(description).toContain('closed single-key value UPDATE grammar');
       expect(description).toContain('one exact insert-once migration_manifest exception');
       expect(description).toContain('generic project_meta INSERT remains forbidden');
+      expect(description).toContain('rejects malformed non-scalar bind values');
+    }
+  });
+
+  test('both provider routes preserve the indexed shared-core malformed-param error', async () => {
+    const { open, mcp, ctx } = surfaces();
+    const malformed = {
+      query: 'DELETE FROM session_agents WHERE id = ? AND agent_id = ?',
+      params: [-999, { malformed: true }],
+      mode: 'write',
+      target: 'project',
+      write_tables: ['session_agents'],
+      reason: 'CP-067 provider malformed-param regression',
+    };
+
+    const openResult = JSON.parse(await open.execute(malformed as any, ctx as any));
+    expect(openResult.error).toContain('invalid_sql_param');
+    expect(openResult.error).toContain('params[1]');
+    await expect(mcp.handler(malformed)).rejects.toThrow(/invalid_sql_param.*params\[1\]/);
+
+    for (const providerDb of [openDb, mcpDb]) {
+      expect(providerDb.query<{ count: number }, []>(
+        'SELECT COUNT(*) AS count FROM tool_write_log',
+      ).get()!.count).toBe(0);
     }
   });
 

@@ -447,7 +447,10 @@ interface OrdinarySqlPlan {
   kind: 'ordinary';
 }
 
-type SqlParam = string | number | boolean | null;
+type SqlParam = string | number | boolean | null | bigint;
+
+const SQLITE_INT64_MIN = -(1n << 63n);
+const SQLITE_INT64_MAX = (1n << 63n) - 1n;
 
 interface SqlWriteAuditSnapshot {
   reason: string | null;
@@ -497,6 +500,60 @@ function assertSqlTarget(target: unknown): asserts target is 'project' | 'federa
   }
 }
 
+function safeSqlParamType(value: unknown): string {
+  if (value === null) return 'null';
+  try {
+    if (Array.isArray(value)) return 'array';
+    if (value instanceof Uint8Array) return 'Uint8Array';
+  } catch {
+    // A revoked/adversarial Proxy is still an object and must reject without invoking coercion.
+  }
+  return typeof value;
+}
+
+function invalidSqlParam(index: number, received: string, detail?: string): never {
+  throw new SqlSecurityError(
+    `params[${index}] must be a string, finite number, boolean, null, or signed 64-bit bigint; received ${received}${detail ? ` (${detail})` : ''}.`,
+    'invalid_sql_param',
+  );
+}
+
+function validateOrdinaryWriteParams(params: readonly unknown[]): SqlParam[] {
+  const validated: SqlParam[] = [];
+  for (let index = 0; index < params.length; index += 1) {
+    const param = params[index];
+    if (param === null) {
+      validated.push(null);
+      continue;
+    }
+    switch (typeof param) {
+      case 'string':
+      case 'boolean':
+        validated.push(param);
+        break;
+      case 'number':
+        if (!Number.isFinite(param)) invalidSqlParam(index, 'number', 'non-finite');
+        validated.push(param);
+        break;
+      case 'bigint':
+        if (param < SQLITE_INT64_MIN || param > SQLITE_INT64_MAX) {
+          invalidSqlParam(index, 'bigint', 'outside SQLite signed 64-bit INTEGER range');
+        }
+        validated.push(param);
+        break;
+      default:
+        invalidSqlParam(index, safeSqlParamType(param));
+    }
+  }
+  return validated;
+}
+
+function serializeSqlParamsForAudit(params: readonly SqlParam[]): string {
+  return JSON.stringify(params.map(param => typeof param === 'bigint'
+    ? { $sams_sql_param: 'bigint', decimal: param.toString(10) }
+    : param));
+}
+
 function snapshotSqlInput(
   input: SqlInput,
   mode: 'read' | 'write',
@@ -515,7 +572,11 @@ function snapshotSqlInput(
     query,
     mode,
     target,
-    params: rawParams == null ? undefined : [...rawParams],
+    params: rawParams == null
+      ? undefined
+      : mode === 'write'
+        ? validateOrdinaryWriteParams(rawParams)
+        : [...rawParams],
     write_tables: rawWriteTables == null ? undefined : [...rawWriteTables],
     reason,
     max_rows: maxRows,
@@ -527,7 +588,7 @@ function createSqlWriteAuditSnapshot(input: SqlInput): SqlWriteAuditSnapshot {
   return {
     reason: input.reason ?? null,
     queryFingerprint: input.query.substring(0, 500),
-    paramsJson: JSON.stringify(input.params ?? []),
+    paramsJson: serializeSqlParamsForAudit(input.params ?? []),
   };
 }
 

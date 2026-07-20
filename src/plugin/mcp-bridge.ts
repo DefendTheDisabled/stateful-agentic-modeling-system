@@ -322,7 +322,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     },
     {
       name: 'sams_sql',
-      description: 'Execute governed SQL queries against SAMS database. Read mode uses a read-only connection; write mode uses the primary connection with a table allowlist. Ordinary project_meta writes use a closed single-key value UPDATE grammar, plus one exact insert-once migration_manifest exception; generic project_meta INSERT remains forbidden. Supports federation target for cross-project queries; maintenance mode is not available through MCP.',
+      description: 'Execute governed SQL queries against SAMS database. Read mode uses a read-only connection; write mode uses the primary connection with a table allowlist and rejects malformed non-scalar bind values before SQL. Ordinary project_meta writes use a closed single-key value UPDATE grammar, plus one exact insert-once migration_manifest exception; generic project_meta INSERT remains forbidden. Supports federation target for cross-project queries; maintenance mode is not available through MCP.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -330,7 +330,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           mode: { type: 'string', enum: ['read', 'write'], default: 'read', description: "Query mode: 'read' uses read-only connection, 'write' uses primary with table allowlist." },
           target: { type: 'string', enum: ['project', 'federation'], default: 'project', description: "Query target: 'project' for local DB, 'federation' for cross-project." },
           write_tables: { type: 'array', items: { type: 'string' }, description: 'Tables to allow writes to (write mode only). Must be in the governed allowlist.' },
-          params: { type: 'array', description: 'Positional bind parameters for the SQL query.' },
+          params: { type: 'array', description: 'Positional bind parameters. JSON tool calls accept string, finite number, boolean, or null; objects, arrays, and binary values are rejected by the shared core. Signed 64-bit bigint is additionally supported by in-process callers.' },
           reason: { type: 'string', description: 'Audit reason for the query (recommended for write mode).' },
         },
         required: ['query'],

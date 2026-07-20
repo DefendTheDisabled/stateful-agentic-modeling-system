@@ -221,6 +221,93 @@ describe('sams_sql federation write — junction tables', () => {
 // ─── Write Governance — Rejection Tests ─────────────────────
 
 describe('sams_sql federation write governance', () => {
+  test('malformed params reject with indexed errors and zero federation/audit effects', () => {
+    let toJSONCalls = 0;
+    const invalidValues = [
+      {},
+      [['nested']],
+      { toJSON: () => { toJSONCalls += 1; return 'lie'; } },
+      new Uint8Array([1, 2, 3]),
+    ];
+    const beforeRows = federationDb.query<{ count: number }, []>(
+      'SELECT COUNT(*) AS count FROM registry_entries',
+    ).get()!.count;
+    const beforeAudits = db.query<{ count: number }, []>(
+      'SELECT COUNT(*) AS count FROM tool_write_log',
+    ).get()!.count;
+
+    for (const value of invalidValues) {
+      let caught: unknown;
+      try {
+        executeSamsSQL(db, readonlyDb, {
+          query: 'INSERT INTO registry_entries (entry_type, type_seq, title, content, source_type) VALUES (?, ?, ?, ?, ?)',
+          params: ['todo', 67001, value, 'content', 'user_directed'] as any,
+          target: 'federation',
+          mode: 'write',
+          write_tables: ['registry_entries'],
+          reason: 'CP-067 malformed federation param regression',
+        }, mockSessionContext, federationDb);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(SqlSecurityError);
+      expect((caught as SqlSecurityError).violation).toBe('invalid_sql_param');
+      expect((caught as Error).message).toContain('params[2]');
+      expect(federationDb.query<{ count: number }, []>(
+        'SELECT COUNT(*) AS count FROM registry_entries',
+      ).get()!.count).toBe(beforeRows);
+      expect(db.query<{ count: number }, []>(
+        'SELECT COUNT(*) AS count FROM tool_write_log',
+      ).get()!.count).toBe(beforeAudits);
+    }
+    expect(toJSONCalls).toBe(0);
+  });
+
+  test('supported scalars execute faithfully and federation audit tags bigint deterministically', () => {
+    const typeSeq = 9223372036854775000n;
+    const inserted = executeSamsSQL(db, readonlyDb, {
+      query: 'INSERT INTO registry_entries (entry_type, type_seq, title, content, source_type) VALUES (?, ?, ?, ?, ?)',
+      params: ['plan', typeSeq, 'CP-067 scalar plan', 'initial', 'user_directed'],
+      target: 'federation',
+      mode: 'write',
+      write_tables: ['registry_entries'],
+      reason: 'CP-067 federation scalar insert',
+    }, mockSessionContext, federationDb);
+    expect(inserted.row_count).toBe(1);
+    expect(federationDb.query<{ seq_text: string }, [string]>(
+      'SELECT CAST(type_seq AS TEXT) AS seq_text FROM registry_entries WHERE CAST(type_seq AS TEXT) = ?',
+    ).get(typeSeq.toString())!.seq_text).toBe(typeSeq.toString());
+
+    const updated = executeSamsSQL(db, readonlyDb, {
+      query: 'UPDATE registry_entries SET content = ? WHERE entry_type = ? AND type_seq = ? AND ? = 1 AND ? IS NULL AND ? = 42',
+      params: ['scalar-roundtrip', 'plan', typeSeq, true, null, 42],
+      target: 'federation',
+      mode: 'write',
+      write_tables: ['registry_entries'],
+      reason: 'CP-067 federation scalar update',
+    }, mockSessionContext, federationDb);
+    expect(updated.row_count).toBe(1);
+    expect(federationDb.query<{ content: string }, [string]>(
+      'SELECT content FROM registry_entries WHERE CAST(type_seq AS TEXT) = ?',
+    ).get(typeSeq.toString())!.content).toBe('scalar-roundtrip');
+
+    const audit = db.query<{ params_json: string; side_effects: string }, []>(
+      'SELECT params_json, side_effects FROM tool_write_log ORDER BY id DESC LIMIT 1',
+    ).get()!;
+    expect(JSON.parse(audit.params_json)).toEqual([
+      'scalar-roundtrip',
+      'plan',
+      { $sams_sql_param: 'bigint', decimal: typeSeq.toString() },
+      true,
+      null,
+      42,
+    ]);
+    expect(audit.params_json).toBe(
+      `["scalar-roundtrip","plan",{"$sams_sql_param":"bigint","decimal":"${typeSeq.toString()}"},true,null,42]`,
+    );
+    expect(audit.side_effects).toBe('target:federation');
+  });
+
   test('write on non-registry federation table rejected', () => {
     expect(() => executeSamsSQL(db, readonlyDb, {
       query: "INSERT INTO projects (id, name, path) VALUES ('hack', 'hack', '/hack')",

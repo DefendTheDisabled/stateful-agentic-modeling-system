@@ -535,13 +535,13 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.sams_sql = {
-    description: "Execute governed SQL against the SAMS database. mode:'read' (default) uses a read-only connection; mode:'write' uses the primary connection with a table allowlist. Ordinary project_meta writes use a closed single-key value UPDATE grammar, plus one exact insert-once migration_manifest exception; generic project_meta INSERT remains forbidden. mode:'maintenance' is the state-manager-only privileged recovery/correction path: Class A content/derived/metadata edits are refused and redirected to sams_update/sams_supersede; Class B safe columns + recoverable tables are permitted (audited, before-image captured, single-row by default and hard-capped at 50 logical rows); Class C audit/identity/schema/FTS floors are refused. Maintenance edits REQUIRE reason + write_tables and are human-approved once per state-manager session via ctx.ask.",
+    description: "Execute governed SQL against the SAMS database. mode:'read' (default) uses a read-only connection; mode:'write' uses the primary connection with a table allowlist and rejects malformed non-scalar bind values before SQL. Ordinary project_meta writes use a closed single-key value UPDATE grammar, plus one exact insert-once migration_manifest exception; generic project_meta INSERT remains forbidden. mode:'maintenance' is the state-manager-only privileged recovery/correction path: Class A content/derived/metadata edits are refused and redirected to sams_update/sams_supersede; Class B safe columns + recoverable tables are permitted (audited, before-image captured, single-row by default and hard-capped at 50 logical rows); Class C audit/identity/schema/FTS floors are refused. Maintenance edits REQUIRE reason + write_tables and are human-approved once per state-manager session via ctx.ask.",
     args: {
       query: z.string().describe('SQL query to execute'),
       mode: z.enum(['read', 'write', 'maintenance']).optional().describe("Query mode: 'read' (default), 'write', or 'maintenance' (privileged recovery/correction — requires reason + write_tables; human-approved per session)"),
       target: z.enum(['project', 'federation']).optional().describe("Query target: 'project' (default) or 'federation' (maintenance mode is project-only)"),
       write_tables: z.array(z.string()).optional().describe('Tables to allow writes (required for write AND maintenance modes)'),
-      params: z.array(z.unknown()).optional().describe('Positional bind parameters'),
+      params: z.array(z.unknown()).optional().describe('Positional bind parameters. Ordinary write values must be string, finite number, boolean, null, or signed 64-bit bigint; objects, arrays, and binary values are rejected by the shared core.'),
       reason: z.string().optional().describe('Audit reason (recommended for write mode; REQUIRED for maintenance mode)'),
       max_rows: z.number().optional().describe("Maintenance mode only: maximum logical rows allowed; defaults to 1, hard-capped at 50"),
       affected_entry_ids: z.array(z.string()).optional().describe('Maintenance mode only: entry IDs believed affected; stored in audit context'),
@@ -569,7 +569,8 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
 
           const maintenanceInput: MaintenanceSqlInput = {
             query: input.query,
-            params: input.params,
+            // Maintenance retains its pre-CP-067 parameter contract; bigint support is ordinary-write only.
+            params: input.params as MaintenanceSqlInput['params'],
             write_tables: input.write_tables,
             reason: input.reason,
             max_rows: input.max_rows,

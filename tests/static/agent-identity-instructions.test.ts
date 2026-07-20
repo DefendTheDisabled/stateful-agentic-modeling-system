@@ -115,7 +115,7 @@ describe('CP-060 post-success active-skill cleanup', () => {
     }
   });
 
-  test('three sams-schema copies are exact and document the narrow manifest exception plus closed UPDATE grammar', () => {
+  test('three sams-schema copies are exact and document CP-066 SQL plans plus CP-067 scalar params', () => {
     const copies = SAMS_SCHEMA_PATHS.map(path => readFileSync(path));
     expect(copies[1]).toEqual(copies[0]);
     expect(copies[2]).toEqual(copies[0]);
@@ -125,10 +125,12 @@ describe('CP-060 post-success active-skill cleanup', () => {
       expect(content).toContain('INSERT INTO project_meta (key, value) VALUES (?, ?)');
       expect(content).toContain('Closed ordinary `project_meta` UPDATE grammar');
       expect(content).toContain('migration_manifest_conflict');
+      expect(content).toContain('signed 64-bit bigint');
+      expect(content).toContain('invalid_sql_param');
     }
   });
 
-  test('current CP-066 projections contain no stale split-manifest/model instructions and SPEC identity is v0.21.67', () => {
+  test('current projections preserve CP-066 and publish CP-067 as SPEC v0.21.68', () => {
     for (const path of CP066_CURRENT_GOVERNED_PATHS) {
       const content = readFileSync(path, 'utf8');
       expect(content).not.toContain('migration_source_files');
@@ -138,10 +140,14 @@ describe('CP-060 post-success active-skill cleanup', () => {
 
     const spec = readFileSync(join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS.md'), 'utf8');
     const changelog = readFileSync(join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS-changelog.md'), 'utf8');
-    expect(spec).toMatch(/^# SPEC-SAMS v0\.21\.67 — Stateful Agentic Modeling System$/mu);
-    expect(spec).toContain('**Version**: 0.21.67');
+    expect(spec).toMatch(/^# SPEC-SAMS v0\.21\.68 — Stateful Agentic Modeling System$/mu);
+    expect(spec).toContain('**Version**: 0.21.68');
     expect(spec).toContain('WRITE_ALLOWED_TABLES.project_meta` remains UPDATE-only');
     expect(spec).toContain('one exact prevalidated `migration_manifest` INSERT plan is the sole exception');
+    expect(spec).toContain("SqlSecurityError.violation='invalid_sql_param'");
+    expect(spec).toContain('$sams_sql_param');
+    expect(changelog).toContain('## v0.21.68');
+    expect(changelog).toContain('| 0.21.68 | 2026-07-19 |');
     expect(changelog).toContain('## v0.21.67');
     expect(changelog).toContain('| 0.21.67 | 2026-07-19 |');
   });

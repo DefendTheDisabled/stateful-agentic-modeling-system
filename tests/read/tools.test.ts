@@ -305,6 +305,108 @@ describe('executeSamsSQL', () => {
   });
 
   describe('write mode - governed writes', () => {
+    test('rejects malformed write params with an indexed error and zero effects', () => {
+      let toJSONCalls = 0;
+      const lyingObject = {
+        toJSON: () => {
+          toJSONCalls += 1;
+          return 'not-the-bound-value';
+        },
+      };
+      const invalidValues: Array<{ value: unknown; label: string }> = [
+        { value: {}, label: 'object' },
+        { value: [['nested']], label: 'array' },
+        { value: lyingObject, label: 'object' },
+        { value: new Number(7), label: 'object' },
+        { value: new Uint8Array([1, 2, 3]), label: 'Uint8Array' },
+        { value: undefined, label: 'undefined' },
+        { value: Symbol('bad'), label: 'symbol' },
+        { value: () => 1, label: 'function' },
+        { value: Number.NaN, label: 'number' },
+        { value: Number.POSITIVE_INFINITY, label: 'number' },
+        { value: 1n << 63n, label: 'bigint' },
+      ];
+
+      const beforeRows = db.query<{ count: number }, []>(
+        'SELECT COUNT(*) AS count FROM session_agents',
+      ).get()!.count;
+      const beforeAudits = db.query<{ count: number }, []>(
+        'SELECT COUNT(*) AS count FROM tool_write_log',
+      ).get()!.count;
+
+      for (const { value, label } of invalidValues) {
+        let caught: unknown;
+        try {
+          executeSamsSQL(db, readonlyDb, {
+            query: 'DELETE FROM session_agents WHERE id = ? AND agent_id = ?',
+            params: [-999, value] as any,
+            mode: 'write',
+            write_tables: ['session_agents'],
+            reason: 'CP-067 malformed project param regression',
+          });
+        } catch (error) {
+          caught = error;
+        }
+        expect(caught).toBeInstanceOf(SqlSecurityError);
+        expect((caught as SqlSecurityError).violation).toBe('invalid_sql_param');
+        expect((caught as Error).message).toContain('params[1]');
+        expect((caught as Error).message).toContain(`received ${label}`);
+        expect(db.query<{ count: number }, []>(
+          'SELECT COUNT(*) AS count FROM session_agents',
+        ).get()!.count).toBe(beforeRows);
+        expect(db.query<{ count: number }, []>(
+          'SELECT COUNT(*) AS count FROM tool_write_log',
+        ).get()!.count).toBe(beforeAudits);
+      }
+      expect(toJSONCalls).toBe(0);
+    });
+
+    test('writes every supported scalar from one validated snapshot and audits bigint deterministically', () => {
+      const sessionId = 'cp067-scalar-session';
+      const largeId = 9223372036854775806n;
+      db.prepare(
+        'INSERT OR IGNORE INTO sessions (id, started_at, last_activity_at) VALUES (?, ?, ?)',
+      ).run(sessionId, '2026-07-19T23:29:30-06:00', '2026-07-19T23:29:30-06:00');
+
+      const inserted = executeSamsSQL(db, readonlyDb, {
+        query: 'INSERT INTO session_agents (id, session_id, agent_id, task_type) VALUES (?, ?, ?, ?)',
+        params: [largeId, sessionId, 'CP-067-GPT', null],
+        mode: 'write',
+        write_tables: ['session_agents'],
+        reason: 'CP-067 scalar insert',
+      });
+      expect(inserted.row_count).toBe(1);
+      expect(db.query<{ id_text: string }, [string]>(
+        'SELECT CAST(id AS TEXT) AS id_text FROM session_agents WHERE CAST(id AS TEXT) = ?',
+      ).get(largeId.toString())!.id_text).toBe(largeId.toString());
+
+      const updated = executeSamsSQL(db, readonlyDb, {
+        query: 'UPDATE session_agents SET notes = ? WHERE id = ? AND ? = 1 AND ? IS NULL AND ? = 42',
+        params: ['scalar-roundtrip', largeId, true, null, 42],
+        mode: 'write',
+        write_tables: ['session_agents'],
+        reason: 'CP-067 scalar update',
+      });
+      expect(updated.row_count).toBe(1);
+      expect(db.query<{ notes: string }, [string]>(
+        'SELECT notes FROM session_agents WHERE CAST(id AS TEXT) = ?',
+      ).get(largeId.toString())!.notes).toBe('scalar-roundtrip');
+
+      const audit = db.query<{ params_json: string }, []>(
+        'SELECT params_json FROM tool_write_log ORDER BY id DESC LIMIT 1',
+      ).get()!;
+      expect(JSON.parse(audit.params_json)).toEqual([
+        'scalar-roundtrip',
+        { $sams_sql_param: 'bigint', decimal: largeId.toString() },
+        true,
+        null,
+        42,
+      ]);
+      expect(audit.params_json).toBe(
+        `["scalar-roundtrip",{"$sams_sql_param":"bigint","decimal":"${largeId.toString()}"},true,null,42]`,
+      );
+    });
+
     test('INSERT into session_agents succeeds', () => {
       // First ensure a session exists
       try {

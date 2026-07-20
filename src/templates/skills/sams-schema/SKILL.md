@@ -7,6 +7,7 @@ description: "DDL reference and sams_sql query patterns for the SAMS database. S
 Edited by: Partner-GPT 2026-07-12T19:05-06:00 — CP-060 Rev5 narrow deterministic-executor boundary
 Edited by: Partner-GPT 2026-07-14T22:21:36-06:00 — CP-060 completed/no-rerun executable retirement
 Edited by: Partner-GPT 2026-07-19T19:47:38-06:00 — CP-066 governed migration-manifest insert and closed project_meta updates
+Edited by: Partner-GPT 2026-07-19T23:29:30-06:00 — CP-067 ordinary-write scalar parameter correctness
 
 ## Purpose
 
@@ -238,7 +239,7 @@ Metadata for session message chunks. Joins to OpenCode session DB via `session_i
 
 ```
 query:        SQL string (no semicolons — multi-statement prevention)
-params:       Positional bind parameters array
+params:       Positional bind parameters array. Ordinary writes accept string | finite number | boolean | null | signed 64-bit bigint; JSON transports cannot encode bigint. Objects, arrays, Uint8Array/BLOB values, undefined, symbols/functions, non-finite numbers, and out-of-range bigints reject as indexed invalid_sql_param before SQL or audit.
 target:       'project' (default) | 'federation'
 mode:         'read' (default) | 'write'
 write_tables: Required when mode='write' — declares target tables

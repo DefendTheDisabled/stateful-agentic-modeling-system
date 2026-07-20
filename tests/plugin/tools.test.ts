@@ -107,6 +107,8 @@ describe('createOpenCodeTools', () => {
     expect(tools.sams_sql.args.affected_entry_ids).toBeDefined();
     expect(tools.sams_sql.args.reason).toBeDefined();
     expect(tools.sams_sql.args.write_tables).toBeDefined();
+    expect(tools.sams_sql.description).toContain('rejects malformed non-scalar bind values');
+    expect((tools.sams_sql.args.params as any).description).toContain('signed 64-bit bigint');
   });
 
   test('does NOT include sams_get_context (MCP Bridge only)', () => {
