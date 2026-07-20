@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { SUPERVISOR_DESCRIPTOR_ENV } from './supervision.js';
 
 export const PROTECTED_ENV_KEYS = [
   'XDG_CONFIG_HOME',
@@ -20,6 +21,7 @@ export const PROTECTED_ENV_KEYS = [
   'SAMS_DTD_ROOT',
   'SAMS_TEST_ISOLATION_ROOT',
   'SAMS_TEST_SYSTEM_TEMP_ROOT',
+  SUPERVISOR_DESCRIPTOR_ENV,
 ] as const;
 
 export interface IsolationLayout {
@@ -41,7 +43,19 @@ export interface IsolationLayout {
 const SAFE_INHERITED_ENV_KEYS = [
   'PATH', 'Path', 'SYSTEMROOT', 'SystemRoot', 'WINDIR', 'ComSpec', 'PATHEXT',
   'CI', 'TERM', 'NO_COLOR', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE',
+  'SAMS_TEST_SIGNAL_FIXTURE',
 ] as const;
+
+export function isProtectedEnvironmentKey(
+  key: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const normalize = platform === 'win32'
+    ? (value: string) => value.toLowerCase()
+    : (value: string) => value;
+  const normalized = normalize(key);
+  return PROTECTED_ENV_KEYS.some(protectedKey => normalize(protectedKey) === normalized);
+}
 
 function comparable(path: string): string {
   const normalized = resolve(path).replace(/[\\/]+$/u, '');
@@ -93,9 +107,8 @@ export function assertPathInsideIsolationRoot(candidatePath: string, rootPath = 
   return candidate;
 }
 
-export function createIsolationLayout(rootPath: string): IsolationLayout {
-  const root = assertSafeIsolationRoot(rootPath);
-  const layout: IsolationLayout = {
+export function describeIsolationLayout(root: string): IsolationLayout {
+  return {
     root,
     xdgConfigHome: join(root, 'xdg-config'),
     xdgStateHome: join(root, 'xdg-state'),
@@ -110,6 +123,11 @@ export function createIsolationLayout(rootPath: string): IsolationLayout {
     sessionDb: join(root, 'session', 'opencode.db'),
     openCodeConfig: join(root, 'xdg-config', 'opencode'),
   };
+}
+
+export function createIsolationLayout(rootPath: string): IsolationLayout {
+  const root = assertSafeIsolationRoot(rootPath);
+  const layout = describeIsolationLayout(root);
   for (const path of Object.values(layout)) {
     const directory = path === layout.sessionDb ? resolve(path, '..') : path;
     assertPathInsideIsolationRoot(directory, root);
@@ -124,9 +142,10 @@ export function buildIsolatedProcessEnvironment(
   metadata: NodeJS.ProcessEnv = {},
 ): NodeJS.ProcessEnv {
   const systemTemp = realpathSync.native(resolve(process.env.SAMS_TEST_SYSTEM_TEMP_ROOT ?? tmpdir()));
-  const protectedNames = new Set<string>(PROTECTED_ENV_KEYS);
   for (const key of Object.keys(metadata)) {
-    if (protectedNames.has(key)) throw new Error(`Protected test environment override rejected: ${key}`);
+    if (isProtectedEnvironmentKey(key)) {
+      throw new Error(`Protected test environment override rejected: ${key}`);
+    }
   }
   const inherited = Object.fromEntries(SAFE_INHERITED_ENV_KEYS
     .filter(key => baseEnvironment[key] !== undefined)

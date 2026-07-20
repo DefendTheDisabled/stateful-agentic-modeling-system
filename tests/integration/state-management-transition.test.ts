@@ -10,6 +10,7 @@ import {
   buildIsolatedProcessEnvironment,
   createIsolationLayout,
   getCurrentIsolationRoot,
+  isProtectedEnvironmentKey,
   PROTECTED_ENV_KEYS,
 } from '../isolation/harness.js';
 
@@ -106,7 +107,6 @@ function environmentGuardViolations(file: string, sourceText: string): number[] 
   };
   collect(source);
 
-  const protectedNames = new Set<string>(PROTECTED_ENV_KEYS);
   const protectedEnvTarget = (node: ts.Expression): string | null => {
     if (ts.isPropertyAccessExpression(node)
       && (isProcessEnv(node.expression)
@@ -151,12 +151,12 @@ function environmentGuardViolations(file: string, sourceText: string): number[] 
       && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
       if (isProcessEnv(node.left)) violations.push(node.getStart(source));
       const property = protectedEnvTarget(node.left);
-      if (property && protectedNames.has(property)) violations.push(node.getStart(source));
+      if (property && isProtectedEnvironmentKey(property)) violations.push(node.getStart(source));
     }
     if (ts.isDeleteExpression(node) || ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) {
       const operand = ts.isDeleteExpression(node) ? node.expression : node.operand;
       const property = protectedEnvTarget(operand);
-      if (property && protectedNames.has(property)) violations.push(node.getStart(source));
+      if (property && isProtectedEnvironmentKey(property)) violations.push(node.getStart(source));
     }
     if (ts.isCallExpression(node)) {
       if (ts.isPropertyAccessExpression(node.expression)) {
@@ -205,6 +205,66 @@ describe('CP-061 T-30 nested test-environment boundary', () => {
     expect(() => buildIsolatedProcessEnvironment(a, process.env, {
       XDG_CONFIG_HOME: 'C:/forbidden',
     })).toThrow(/Protected test environment override/);
+    expect(() => buildIsolatedProcessEnvironment(a, process.env, {
+      SAMS_TEST_SUPERVISOR_DESCRIPTOR: '{}',
+    })).toThrow(/Protected test environment override/);
+  });
+
+  test('Windows environment aliases cannot override protected values in a real child', async () => {
+    expect(isProtectedEnvironmentKey('TEMP', 'linux')).toBe(true);
+    expect(isProtectedEnvironmentKey('temp', 'linux')).toBe(false);
+    expect(isProtectedEnvironmentKey('temp', 'win32')).toBe(true);
+    expect(isProtectedEnvironmentKey('Temp', 'win32')).toBe(true);
+    expect(isProtectedEnvironmentKey('sams_test_supervisor_descriptor', 'win32')).toBe(true);
+    expect(isProtectedEnvironmentKey('SaMs_TeSt_SuPeRvIsOr_DeScRiPtOr', 'win32')).toBe(true);
+    if (process.platform !== 'win32') return;
+
+    const root = getCurrentIsolationRoot();
+    const layout = createIsolationLayout(join(root, 'case-alias-child'));
+    const outside = join(root, 'case-alias-outside');
+    const aliases = [
+      'temp',
+      'Temp',
+      'sams_test_supervisor_descriptor',
+      'SaMs_TeSt_SuPeRvIsOr_DeScRiPtOr',
+    ];
+    for (const alias of aliases) {
+      expect(() => buildIsolatedProcessEnvironment(layout, undefined, {
+        [alias]: outside,
+      })).toThrow(/Protected test environment override/);
+    }
+
+    const poisonedBase: NodeJS.ProcessEnv = {
+      ...process.env,
+      temp: outside,
+      Temp: outside,
+      sams_test_supervisor_descriptor: '{"unsafe":true}',
+      SaMs_TeSt_SuPeRvIsOr_DeScRiPtOr: '{"unsafe":true}',
+    };
+    const childEnvironment = buildIsolatedProcessEnvironment(layout, poisonedBase);
+    const script = [
+      'const entries = Object.entries(process.env);',
+      'const temp = entries.filter(([key]) => key.toLowerCase() === "temp");',
+      'const descriptors = entries.filter(([key]) => key.toLowerCase() === "sams_test_supervisor_descriptor");',
+      'console.log(JSON.stringify({ temp, descriptors }));',
+    ].join(' ');
+    const child = Bun.spawn([process.execPath, '--no-env-file', '--eval', script], {
+      env: childEnvironment,
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    const [exitCode, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    await child[Symbol.asyncDispose]();
+    expect(exitCode, stderr).toBe(0);
+    const observed = JSON.parse(stdout) as { temp: Array<[string, string]>; descriptors: Array<[string, string]> };
+    expect(observed.temp).toHaveLength(1);
+    expect(observed.temp[0]![1]).toBe(layout.temp);
+    expect(observed.descriptors).toEqual([]);
   });
 
   test('supported command disables env files and Stage 2B fixture anchors are schema-consistent', () => {
@@ -212,7 +272,7 @@ describe('CP-061 T-30 nested test-environment boundary', () => {
       scripts?: Record<string, string>;
     };
     const bunfig = readFileSync(join(ROOT, 'bunfig.toml'), 'utf8');
-    expect(packageJson.scripts?.test).toBe('bun --no-env-file test');
+    expect(packageJson.scripts?.test).toBe('bun --no-env-file tests/isolation/supervisor.ts');
     expect(bunfig).toContain('env = false');
     expect(bunfig).toContain('tests/test-isolation-preload.ts');
     expect(ACCEPTED_STAGE2B.repository).toBe('testing');
@@ -268,6 +328,17 @@ describe('CP-061 T-30 nested test-environment boundary', () => {
     ];
     for (const [index, source] of fixtures.entries()) {
       expect(environmentGuardViolations(`guard-fixture-${index}.ts`, source).length).toBeGreaterThan(0);
+    }
+    const caseAliases = [
+      'process.env.temp = "C:/forbidden";',
+      'process.env.Temp = "C:/forbidden";',
+      'process.env.sams_test_supervisor_descriptor = "{}";',
+      'const { env } = process; delete env.SaMs_TeSt_SuPeRvIsOr_DeScRiPtOr;',
+    ];
+    for (const [index, source] of caseAliases.entries()) {
+      const violations = environmentGuardViolations(`case-alias-${index}.ts`, source);
+      if (process.platform === 'win32') expect(violations.length).toBeGreaterThan(0);
+      else expect(violations).toEqual([]);
     }
     expect(environmentGuardViolations('safe-fixture.ts', [
       'import { spawn } from "node:child_process";',

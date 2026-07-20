@@ -5,7 +5,7 @@
   "type": "module",
   "main": "src/index.ts",
   "scripts": {
-    "test": "bun --no-env-file test",
+    "test": "bun --no-env-file tests/isolation/supervisor.ts",
     "typecheck": "bunx tsc --noEmit",
     "build": "bun build src/index.ts --outdir dist --target bun",
     "setup-fixtures": "bun run tests/fixtures/setup-db.ts"
