@@ -45,7 +45,7 @@ Your structured request to state-manager MUST include:
 **Attribution (mandatory for delegated writes):**
 ```
 on_behalf_of_session_id: <your session ID>
-on_behalf_of_actor_type: <your defined role in the agentic framework — e.g., principal, associate, assistant, builder, planner; Partner-Opus/Partner-GPT currently use legacy SAMS token principal-partner>
+on_behalf_of_actor_type: <your defined role in the agentic framework — e.g., principal, partner, associate, assistant, build, plan>
 on_behalf_of_actor_id: <your agent designation — e.g., "Principal-Opus">
 ```
 
@@ -79,9 +79,3 @@ Async tasking is ideal when you don't need updated state before your next step. 
 ## Registry Entries (TODO/IDEA/OBS/PLAN)
 
 When the user approves a TODO, IDEA, OBSERVATION, or PLAN during conversation, include it in the same state-manager task alongside your state entries. State-manager writes registry entries to federation.db via `sams_sql` with `target: 'federation'`. Do not create registry entries without user approval — the conversational gate (§8.6.3) requires user buy-in before entry.
-
-## CP-060 Completed/No-Rerun Boundary
-
-CP-060 Rev12 is complete and `APPLIED`. Rev11 and Rev12 execution authorities are consumed and **MUST NOT be rerun or rolled back**. Retained plans, CLIs, launchers, packages, and operator records are evidence only.
-
-No semantic, narrative, Performance Pattern, or profile migration occurred. Any later cognitive evolution is ordinary state-manager work under governed SAMS tools and `/sams-state-update`, using current evidence and lineage. A new, unrelated SAMS/SQLite migration must load `/sams-calibrated-sqlite-migration` and establish fresh authority.

@@ -2481,8 +2481,38 @@ describe('CP-061 canonical-to-staging synchronization contract', () => {
 
     const historicalStateUpdate = read(resolve(ROOT, 'src/templates/skills/sams-state-update/SKILL.md'));
     const historicalSchema = read(resolve(ROOT, 'src/templates/skills/sams-schema/SKILL.md'));
-    expect(historicalStateUpdate).toMatch(/Historical-only mapping:[^\n]+grants no current tasking, discovery, or write authority\./u);
-    expect(historicalSchema).toMatch(/Historical-only mapping:[^\n]+evidence mapping only, not active tasking or discovery authority\./u);
+    // CP-068 C-14/C-15 (changes 9 and 13) delete both role-derivation tables and the
+    // state-updater historical mapping outright. Responsibility now splits by surface:
+    // a caller REPORTS the role its framework assigns; State-Manager decides admission.
+    for (const body of [historicalStateUpdate, historicalSchema]) {
+      expect(body).not.toMatch(/Historical-only mapping:/u);
+      expect(body).not.toContain('**Role derivation**');
+      expect(body).not.toContain('state-updater');
+      expect(body).not.toContain('principal-partner');
+    }
+
+    // Caller surface reports the assessed agent's framework role, and carries neither the
+    // storage vocabulary (single-homed at /sams-schema) nor any prohibition phrasing.
+    expect(historicalStateUpdate).toContain('agent_role: "<role your framework assigns to the assessed agent>"');
+    expect(historicalStateUpdate).toContain('Describe the assignment itself in `task_type` and `task_description`.');
+    const callerRoleLine = historicalStateUpdate
+      .split('\n')
+      .find(line => line.includes('agent_role: "<role your framework assigns'))!;
+    for (const vocabulary of ['principal', 'associate', 'assistant', 'state-manager', 'acf-explorer']) {
+      expect(callerRoleLine).not.toContain(vocabulary);
+    }
+    for (const prohibition of ['never', 'Never', 'must not', 'MUST NOT', 'do not', 'Do not']) {
+      expect(callerRoleLine).not.toContain(prohibition);
+    }
+
+    // The bounded vocabulary and its nullability keep their single home in the schema skill.
+    expect(historicalSchema).toContain('`principal`, `partner`, `associate`, `assistant`, `state-manager`, `acf-explorer` (nullable)');
+
+    // State-Manager is the surface that admits or nulls the reported role, and that sources
+    // identity from the session and delegation record rather than from narrative prose.
+    const managerBody = read(resolve(ROOT, 'src/templates/agent/state-manager.md'));
+    expect(managerBody).toContain('source `agent_id` from the session and delegation record');
+    expect(managerBody).toContain('set `agent_role` to a framework-established role when the vocabulary in `/sams-schema` admits it and NULL otherwise');
     for (const ref of fixture.identitySkillAbsence) {
       const parsed = parseQualifiedRef(ref);
       if (parsed.repo === 'nested' || parsed.repo === 'parent') expect(existsSync(localQualifiedPath(ref))).toBe(false);

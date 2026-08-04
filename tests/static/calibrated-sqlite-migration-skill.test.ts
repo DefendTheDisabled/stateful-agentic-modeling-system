@@ -47,7 +47,7 @@ describe('calibrated SQLite migration skill', () => {
       'Verify Poststate and Preserve Evidence',
       'Stop or Pivot When Assurance Becomes the Larger Hazard',
       'When Stronger Whole-DB Proof Is Warranted',
-      'Worked Lesson — CP-060 Rev12',
+      '## 13. Completion Checklist',
     ]) expect(content).toContain(heading);
 
     for (const clause of [
@@ -78,11 +78,32 @@ describe('calibrated SQLite migration skill', () => {
       'multi-gigabyte',
       'higher operational risk than the bounded mutation',
       'verified full SQLite backup',
-      'not a rigid template',
-      'MUST NOT be reused',
+      // CP-068 C-17 / change 20: the one transferable lesson of the malformed-row
+      // incident, amended onto the existing SS3 item 2 rather than opening a section beside it.
+      'enumerate the **distinct** values',
     ]) expect(content).toContain(clause);
     expect(content).not.toContain('rollback from the exact afterimage');
     expect(content).not.toContain('reverse rollback');
+
+    // CP-068 C-17 / change 21: the CP-060 worked lesson (SS13) is deleted with NO
+    // replacement prose. SS1 (authority boundary) and SS3-SS11 (method) are those
+    // ideas' homes, so these are verified as absences -- not re-satisfied by new text.
+    for (const caseString of [
+      'Worked Lesson',
+      'CP-060',
+      '358bfe53ab77c58a9cf057fe351f91947893f54441346919ccafa6b793b80a29',
+      '22/3/78/35',
+      'not a rigid template',
+      'MUST NOT be reused',
+    ]) expect(content).not.toContain(caseString);
+
+    // Numbering closes with no gap: the checklist absorbs SS13 and its items survive.
+    expect(content).not.toContain('## 14.');
+    for (const item of [
+      'Data classes and rebuild sources are explicit.',
+      'Recovery substrate matches unique-data exposure.',
+      'Success, failure, no-rollback, and later cognitive-work boundaries are reported plainly.',
+    ]) expect(content).toContain(item);
   });
 
   test('lightweight eval fixture has three actionable cases', () => {

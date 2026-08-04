@@ -54,9 +54,3 @@ Your initial SAMS injection is curated orientation, not the full record — retr
 - code, SPEC, or conversation shows prior work on a topic that's absent from your injected state.
 
 You don't need exact terms — describe the concept (search is hybrid) or filter by type, tag, section, or subject; prefer the narrowest pull (`sams_get_state` for a listed entry, `sams_search` for an area). Search when a result could change, constrain, or confirm what you're about to do; skip mere topic overlap or idle curiosity. If your task is narrow and well-specified, trust your prompt and pull only when a specific need surfaces.
-
-### CP-060 Completed/No-Rerun Boundary
-
-CP-060 Rev12 is complete and `APPLIED`. Rev11 and Rev12 execution authorities are consumed and **MUST NOT be rerun or rolled back**. Retained plans, CLIs, launchers, packages, and operator records are evidence only.
-
-No semantic, narrative, Performance Pattern, or profile migration occurred. Later cognitive evolution uses ordinary state-manager governance and `/sams-state-update`. A new, unrelated SAMS/SQLite data migration must load `/sams-calibrated-sqlite-migration` and establish fresh objective-specific authority; no CP-060 authority carries forward.

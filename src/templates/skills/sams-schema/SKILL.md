@@ -33,7 +33,7 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | `confidence_source` | TEXT | `explicit`, `inferred`, `derived`, `bayesian` |
 | `epistemic_status` | TEXT | `asserted` (default), `hypothesis`, `verified`, `disputed`, `eliminated`, `superseded` |
 | `subject_type` | TEXT | What entry is ABOUT: `agent`, `tool`, `subsystem`, `concept`, `external_system` |
-| `subject_id` | TEXT | Subject identifier (e.g., `'Associate-Opus'`, `'sams_search'`) |
+| `subject_id` | TEXT | Subject identifier — the agent, tool, subsystem, concept, or external system the entry is about (e.g., `'Associate-Opus'`, `'sams_search'`) |
 | `foundational` | INTEGER | 0 or 1. Content gate floor 0.40 vs 0.10 |
 | `is_foundational` | — | Use `foundational` column name |
 | `version` | INTEGER | Optimistic locking counter |
@@ -104,8 +104,8 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | Column | Notes |
 |--------|-------|
 | `session_id` | FK → sessions(id) |
-| `agent_id` | Agent identifier — lowercase slug (e.g., `'associate-opus'`, `'partner-opus'`, `'partner-gpt'`) |
-| `agent_role` | `principal`, `principal-partner`, `associate`, `assistant`, `state-manager`, `acf-explorer` |
+| `agent_id` | Agent identifier, stored exactly as supplied (e.g., `'associate-opus'`, `'partner-opus'`, `'partner-gpt'`) |
+| `agent_role` | `principal`, `partner`, `associate`, `assistant`, `state-manager`, `acf-explorer` (nullable) |
 | `task_type` | Free-text classification (e.g., `'technical_audit'`, `'structure_review'`) |
 | `task_description` | Brief description of the assigned task |
 | `quality_rating` | `exceptional`, `excellent`, `high`, `good-high`, `good`, `medium-high`, `medium`, `low` (nullable) |
@@ -451,10 +451,6 @@ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
 
 Accompanies Session Performance narrative entries per SPEC §9.4.6. One row per agent per task type per session. `quality_rating` uses the ordinal scale: `exceptional`, `excellent`, `high`, `good-high`, `good`, `medium-high`, `medium`, `low`, or NULL if not assessed.
 
-**Role derivation**: `associate-opus` → `associate`; `partner-opus` / `partner-gpt` → `principal-partner` (temporary legacy SAMS role token); historical `principal-partner` → `principal-partner`; `principal-opus` → `principal`; `assistant-sonnet` → `assistant`; `state-manager` → `state-manager`; `acf-explorer` → `acf-explorer`.
-
-Historical-only mapping: preserved `state-updater` assessments use role `assistant` as the nearest legacy enum value. This is evidence mapping only, not active tasking or discovery authority.
-
 **Dedup check** (separate `mode: 'read'` call — SELECT is NOT allowed in write mode):
 **Invocation:** `target: 'project'`, `mode: 'read'`
 ```sql
@@ -572,11 +568,3 @@ UPDATE session_agents SET quality_rating = ?1, notes = ?2 WHERE id = ?3
 | ≥ 0.4 | +0.05 |
 | ≥ 0.1 | utility credit only |
 | < 0.1 | dampening path, negative_feedback_count++ |
-
----
-
-## CP-060 Completed/No-Rerun Boundary
-
-CP-060 Rev12 is complete and `APPLIED`. Rev11 and Rev12 execution authorities are consumed and **MUST NOT be rerun or rolled back**. Retained migration artifacts are evidence only and provide no `sams_sql`, direct-write, maintenance, schema, or recovery exception.
-
-Later cognitive evolution uses ordinary governed state-manager tools. A new SAMS/SQLite data migration must load `/sams-calibrated-sqlite-migration`, define a fresh objective, and obtain fresh authority.

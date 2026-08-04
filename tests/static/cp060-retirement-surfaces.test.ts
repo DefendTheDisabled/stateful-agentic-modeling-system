@@ -156,25 +156,30 @@ describe('CP-060 active-surface retirement inventory', () => {
     }
   });
 
-  test('source and staging copies independently preserve retirement while deployed sync stays an external gate', () => {
+  test('generic bodies carry no CP-060 fence while the retired identity skill stays absent', () => {
+    // CP-068 C-11..C-17 delete the CP-060 fence blocks from the seven generic assets.
+    // The no-rerun fact is held in verified SAMS state (state-model:552 -- foundational,
+    // ALWAYS_LOADED), in the archived CP, and in the committed evidence whose bytes stay
+    // hash-pinned below. Shipped prompt text is not its home: SAMS installs into arbitrary
+    // deployments, and a deployment that never ran CP-060 needs no fence at all.
     for (const name of [
       'state-migration',
       'sams-state-update',
       'sams-schema',
       'sams-calibrated-sqlite-migration',
     ]) {
-      const copies = skillPaths(name).map(readText);
-      for (const content of copies) {
-        expect(content).toMatch(/CP-060.*(?:complete|completed)/isu);
-        expect(content).toMatch(/(?:MUST NOT|DO NOT|do not).*rerun/isu);
+      for (const content of skillPaths(name).map(readText)) {
         expect(content).not.toContain('/sams-agent-identity-migration');
+        expect(content).not.toContain('No-Rerun Boundary');
+        expect(content).not.toContain('runtime fence');
+        expect(content).not.toContain('Worked Lesson');
       }
     }
 
     for (const path of [INSTRUCTION_PATHS[0]![1], INSTRUCTION_PATHS[1]![1], INSTRUCTION_PATHS[2]![1], INSTRUCTION_PATHS[3]![1]]) {
       const content = readText(path);
-      expect(content).toContain('CP-060 Rev12');
-      expect(content).toContain('APPLIED');
+      expect(content).not.toContain('CP-060 Rev12');
+      expect(content).not.toContain('No-Rerun Boundary');
     }
   });
 
@@ -267,17 +272,23 @@ describe('CP-060 active-surface retirement inventory', () => {
     const installationCurrent = currentDocumentSurfaces().find(
       surface => surface.name === 'installation controlling CP-060 section',
     )!.content;
-    const calibrated = readText(skillPaths('sams-calibrated-sqlite-migration')[0]!);
-    const manager = readText(parentPath('sams', 'src', 'templates', 'agent', 'state-manager.md'));
     const evidenceIndex = readText(OPERATOR_DOC_PATHS[0]![1]);
 
-    for (const content of [installationCurrent, manager, evidenceIndex]) {
+    // CP-068 C-13 / change 6 removes the CP-060 cutover subsection from state-manager.md,
+    // so restart and fresh-session acceptance are asserted only where they belong: the
+    // installation guide and the operator evidence index. Those are situated operator
+    // documents, not the generic prompt text that ships to every deployment.
+    for (const content of [installationCurrent, evidenceIndex]) {
       expect(content).toMatch(/restart OpenCode|OpenCode (?:restart|must be restarted)/iu);
       expect(content).toContain('fresh session');
       expect(content).toContain('sams-calibrated-sqlite-migration');
     }
-    expect(calibrated).toContain('CP-060 is a lesson in calibration');
     expect(installationCurrent).toContain('absent from the active registry');
     expect(installationCurrent).toContain('injected system instructions state that CP-060 is complete');
+
+    // Single-home guard: the generic prompt must still route to the calibrated skill,
+    // which is what makes C-17's deletion of that skill's own cross-reference safe.
+    expect(readText(parentPath('sams', 'src', 'templates', 'agent', 'state-manager.md')))
+      .toContain('/sams-calibrated-sqlite-migration');
   });
 });

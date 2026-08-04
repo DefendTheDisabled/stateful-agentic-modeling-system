@@ -63,23 +63,30 @@ describe('CP-060 post-success active-skill cleanup', () => {
     }
   });
 
-  test('three state-migration copies are exact and retain normal migration while making CP-060 history non-operational', () => {
+  test('three state-migration copies are exact and the Agent-State annex is generalized', () => {
     const copies = STATE_MIGRATION_PATHS.map(path => readFileSync(path));
     expect(copies[1]).toEqual(copies[0]);
     expect(copies[2]).toEqual(copies[0]);
     for (const bytes of copies) {
       const content = bytes.toString('utf8');
-      const fenceIndex = content.indexOf('### CP-060 historical runtime fence (retired)');
-      const historicalClauseIndex = content.indexOf("Rev11's unexecuted semantic design had identified");
-      expect(fenceIndex).toBeGreaterThan(-1);
-      expect(historicalClauseIndex).toBeGreaterThan(fenceIndex);
-      expect(content).toContain('CP-060 Rev12 is complete and `APPLIED`. DO NOT rerun or roll back CP-060.');
-      expect(content).toContain('none of those semantic actions ran');
-      expect(content).toContain('archived CP-060 proposal and committed production evidence');
-      expect(content).toContain('no CP-060-specific migration skill remains active');
+      // CP-068 C-16: the annex keeps its general method and sheds one deployment's case record.
+      expect(content).toContain('## First-Time Legacy-Markdown Agent-State Annex');
+      expect(content).not.toContain('Historical CP-060 Evidence');
+      expect(content).not.toContain('### CP-060 historical runtime fence (retired)');
+      expect(content).not.toContain("Rev11's unexecuted semantic design had identified");
+      expect(content).not.toContain('none of those semantic actions ran');
+      // change 17 generalizes in place rather than deleting -- both lessons appear nowhere else.
+      expect(content).toContain('### Newly introduced agents');
+      expect(content).toContain("Build a newly introduced agent's profile from evidence about that agent.");
+      expect(content).toContain('including before a synthesized profile exists');
+      expect(content).not.toContain('### Partner-GPT fresh');
+      // change 16 states the action and drops the two-agent roster.
+      expect(content).toContain('the agent the claim is about, which may differ from the agent that wrote it');
+      expect(content).not.toContain('Opus-derived performance evidence may transfer');
+      // Single-home guards (CP-068 SS5): these carry what the generalization no longer states in full.
       expect(content).toContain('/sams-calibrated-sqlite-migration');
-      expect(content).toContain('CP-065 changes only the forward Markdown provenance write path');
-      expect(content).toContain('does not reopen CP-060 or change session-bootstrap, fallback-reconciliation lifecycle, or authority-transition behavior');
+      expect(content).toContain('Inventory every relevant structured row');
+      expect(content).toContain('all-nine-field protected structured preimages');
       expect(content).toContain('preflight-manifest');
       expect(content).toContain('INSERT INTO project_meta (key, value) VALUES (?, ?)');
       expect(content).toContain('state-migration-h1-h3-v1');
@@ -101,12 +108,29 @@ describe('CP-060 post-success active-skill cleanup', () => {
     expect(copies[1]).toContain('model: openai/gpt-5.5');
     expect(copies[2]).toContain('model: openai/gpt-5.6-terra');
     for (const content of copies) {
-      expect(content).toContain('CP-060 completed and retired');
-      expect(content).toContain('DO NOT rerun or roll back CP-060');
-      expect(content).toContain('ordinary state-manager reasoning');
+      // CP-068 C-13 / change 6: the CP-060 cutover subsection is gone; only the two
+      // action-level routing clauses survive, and they are a SS5 single-home guard.
+      expect(content).not.toContain('CP-060 completed and retired');
+      expect(content).not.toContain('DO NOT rerun or roll back CP-060');
+      expect(content).not.toContain('OpenCode must be restarted');
+      expect(content).not.toContain('removed one-time identity skill is absent from the active registry');
       expect(content).toContain('/sams-calibrated-sqlite-migration');
-      expect(content).toContain('OpenCode must be restarted');
-      expect(content).toContain('removed one-time identity skill is absent from the active registry');
+      expect(content).toContain('Use `/state-migration` for initial ingestion, bootstrap, and fallback reconciliation.');
+
+      // change 4: identity is sourced from the session/delegation record, never from prose;
+      // agent_role is admitted against the bounded vocabulary or written NULL.
+      expect(content).not.toContain('otherwise derive agent_id, agent_role, task_type, quality_rating, and notes from the narrative content');
+      expect(content).toContain('source `agent_id` from the session and delegation record (`session_info`, `delegation_events.callee_agent_id`)');
+      expect(content).toContain('set `agent_role` to a framework-established role when the vocabulary in `/sams-schema` admits it and NULL otherwise');
+      expect(content).toContain('`task_type`, `task_description`, `quality_rating`, `notes`');
+      expect(content).toContain("Where an agent's identity cannot be established, write the narrative entry and the rows you can, and report the gap.");
+      expect(content).toContain('surface the discrepancy for resolution and insert that row once the identity is resolved');
+
+      // change 5: the compatibility sentence goes; the storage-normalisation sentence is the
+      // single home of that fact and is what lets changes 23's ten schemas omit it.
+      expect(content).not.toContain('temporary legacy SAMS role token');
+      expect(content).toContain('The plugin translates the actor type to storage enum (`agent`) before INSERT.');
+
       expect(content).toContain('one exact insert-once `migration_manifest` statement');
       expect(content).toContain('preflight-manifest');
       expect(content).not.toContain('/sams-agent-identity-migration');

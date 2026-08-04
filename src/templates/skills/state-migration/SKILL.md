@@ -444,7 +444,7 @@ This is an abbreviated workflow — not a full migration. The DB already has ent
 
 ---
 
-## First-Time Legacy-Markdown Agent-State Annex and Historical CP-060 Evidence
+## First-Time Legacy-Markdown Agent-State Annex
 
 This annex applies when first migrating legacy Agent-State material whose identity vocabulary predates the current agents. It preserves historical evidence without misassigning it.
 
@@ -466,19 +466,15 @@ Inventory every relevant structured row, current entry, historical entry, and so
 
 ### Claim-level transfer review
 
-Review each transferred claim for its actual subject. Opus-derived performance evidence may transfer to `partner-opus`; it must not transfer to a different agent merely because the agents share a role.
+Review each transferred claim for its actual subject — the agent the claim is about, which may differ from the agent that wrote it. Transfer evidence where the subject is the same agent; treat shared role, tier, or model as contextual similarity rather than identity continuity.
 
 ### Current activation
 
 Only current, verified synthesis receives current activation priority. Historical evidence remains searchable and attributable but is not promoted merely by migration.
 
-### Partner-GPT fresh
+### Newly introduced agents
 
-The protected structured baseline includes every pre-existing exact `partner-opus` and exact `partner-gpt` `session_agents` row, each bound by all nine stored fields.
-
-Partner-GPT fresh means no inherited Principal-Partner or Partner-Opus profile/history and no CP-060 action; legitimate later Partner-GPT `session_agents` assessments remain protected evidence.
-
-Create future Partner-GPT evidence only from Partner-GPT's own observed work. Do not confuse profile absence with the absence of legitimate structured assessments.
+Build a newly introduced agent's profile from evidence about that agent. Preserve any pre-existing structured assessments for it as baseline evidence, including before a synthesized profile exists.
 
 ### No fabricated structured evidence
 
@@ -491,13 +487,3 @@ Verify migrated structured assessment keys, all-nine-field protected structured 
 ### Freeze source after adoption
 
 After verified SAMS adoption, freeze legacy markdown as historical source evidence. Later state evolution proceeds through governed SAMS tools; do not keep two editable sources of truth.
-
-### CP-060 historical runtime fence (retired)
-
-**CP-060 Rev12 is complete and `APPLIED`. DO NOT rerun or roll back CP-060.** Rev11 and Rev12 executable authorities are consumed; retained plans, CLIs, launchers, packages, and records are evidence only. The archived CP-060 proposal and committed production evidence preserve the no-rerun record; no CP-060-specific migration skill remains active. CP-065 changes only the forward Markdown provenance write path; it does not reopen CP-060 or change session-bootstrap, fallback-reconciliation lifecycle, or authority-transition behavior.
-
-Rev11's unexecuted semantic design had identified `state-model:374` as a bounded legacy-tag-only preimage and `state-model:486` as a bounded unequal stored/normalized-hash preimage. It had proposed exact field guards, Principal-GPT director attribution, and a 32-disposition semantic universe. The proposed semantic digest `5b3b65a3785f9ae12d0e01b0d49473e54bff0cd17354e2475034cc2f0e64f5df` was audit-rejected, and **none of those semantic actions ran**. They confer no present authority to change tags, subjects, hashes, profiles, attribution, or state entries.
-
-The historical Rev8 census had found twelve protected Partner-GPT structured rows, and a separate non-authoritative appendix had preserved profile evidence for review. Those artifacts remain evidence only.
-
-Rev12 ultimately changed only 138 plan-bound `session_agents.agent_id` cells through the structured-only route; it performed no semantic, narrative, Performance Pattern, or profile migration. Both CP-060 CLI entrypoints and all three launchers are now hard-retired before database or result access. Later cognitive evolution uses ordinary state-manager governance. An unrelated future data migration loads `/sams-calibrated-sqlite-migration` and establishes fresh authority.

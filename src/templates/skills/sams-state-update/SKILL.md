@@ -194,7 +194,7 @@ attribution:
 
 State-manager cannot discover your identity at runtime. Without attribution, writes are attributed to state-manager's session — breaking provenance and decay tracking.
 
-**Actor type values**: Use your defined role in the agentic framework — e.g., `principal`, `associate`, `assistant`, `builder`, `planner`, `orchestrator`, `state-manager`. Partner-Opus and Partner-GPT use the temporary legacy SAMS role token `principal-partner` until the schema adds `partner`.
+**Actor type values**: Use your defined role in the agentic framework — e.g., `principal`, `partner`, `associate`, `assistant`, `build`, `plan`, `orchestrator`, `state-manager`.
 
 ---
 
@@ -300,8 +300,8 @@ For each agent assessed in the session, include:
 ```text
   agent_assessments:
     - session_id: "<attribution.on_behalf_of_session_id>"
-      agent_id: "<agent identifier — lowercase slug, e.g., 'associate-opus'>"
-      agent_role: "<ACF role: principal|principal-partner|associate|assistant|state-manager|acf-explorer>"
+      agent_id: "<the agent's identifier, exactly as your framework names it — e.g., 'associate-opus'>"
+      agent_role: "<role your framework assigns to the assessed agent>"
       task_type: "<free-text classification, e.g., 'technical_audit', 'structure_review'>"
       task_description: "<brief description of the task assigned>"
       quality_rating: "<ordinal: exceptional|excellent|high|good-high|good|medium-high|medium|low — or omit if not assessed>"
@@ -316,9 +316,7 @@ This is caller-side structured data. State-manager translates each `agent_assess
 
 **When to include**: Only for **new** Session Performance entries (`sams_write`). Do NOT re-insert when updating an existing entry (`sams_update`/`sams_supersede`).
 
-**Role derivation**: `associate-opus` → `associate`; `partner-opus` / `partner-gpt` → `principal-partner` (temporary legacy SAMS role token); historical `principal-partner` → `principal-partner`; `principal-opus` → `principal`; `assistant-sonnet` → `assistant`; `state-manager` → `state-manager`; `acf-explorer` → `acf-explorer`.
-
-Historical-only mapping: a preserved assessment whose `agent_id='state-updater'` maps to role `assistant` (nearest legacy enum value). This records historical evidence only and grants no current tasking, discovery, or write authority.
+**Identity**: `agent_id` is the agent's designation as your framework names it — the identifier you used to task it. Describe the assignment itself in `task_type` and `task_description`.
 
 **Mixed requests**: If a single state-manager task mixes new Session Performance entries (`sams_write`) with updates to existing ones (`sams_update`/`sams_supersede`), only include `agent_assessments` for the newly written agents. If this is difficult to separate, split into two state-manager tasks — one for new writes (with `agent_assessments`) and one for updates (without).
 
@@ -379,11 +377,3 @@ Task state-manager with:
 For cross-project writes, add `target_project: "<project_id>"` to the entry.
 
 **Entry size**: 100–700 tokens per entry. Observations and todos tend toward 100–300; working_model and decision entries toward 300–700. Lead with the key assertion. Split entries exceeding ~2000 tokens at logical boundaries.
-
----
-
-## CP-060 Completed/No-Rerun Boundary
-
-CP-060 Rev12 is complete and `APPLIED`. Rev11 and Rev12 execution authorities are consumed and **MUST NOT be rerun or rolled back**; retained plans, CLIs, launchers, packages, and operator records are evidence only.
-
-No semantic, narrative, Performance Pattern, or profile migration occurred. Later cognitive evolution uses this ordinary `/sams-state-update` protocol and governed state-manager operations with current evidence and lineage. An unrelated future SAMS/SQLite migration must load `/sams-calibrated-sqlite-migration` and establish fresh authority.

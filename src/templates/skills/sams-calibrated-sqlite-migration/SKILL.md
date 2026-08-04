@@ -13,8 +13,6 @@ Use this skill for **data-changing** work in SAMS or SQLite: bounded corrections
 
 This skill teaches reasoning and assurance. It grants no production-write authority, no direct SAMS state-write authority, and no approval to bypass project-specific governance. Obtain the human, repository, writer-pause, and production authorities required by the actual task.
 
-Do not confuse this skill with `/state-migration`, which governs initial ingestion/bootstrap of state into SAMS. CP-060's one-time identity migration is complete; its history and no-rerun boundary are preserved in the archived CP and committed evidence, not in an active skill.
-
 ## 2. Model the Data Before the Migration
 
 Classify every affected and recovery-relevant surface by **recoverability**, not by table size or familiarity.
@@ -39,7 +37,7 @@ Write the objective before choosing tools:
 Specify:
 
 1. exact databases, canonical paths, stable database identity, expected schema versions, and project UUID only where applicable;
-2. exact tables, row locators, source and target values, case semantics, and counts;
+2. exact tables, row locators, source and target values, case semantics, and counts — enumerate the **distinct** values present in each affected identity column, so a single-row outlier surfaces while the objective is still being written;
 3. the allowlisted columns that may change;
 4. affected-row invariants and cross-database order;
 5. protected rows and fields that must remain exact;
@@ -204,17 +202,7 @@ Escalate beyond row-level plans and bounded checks when one or more of these hol
 
 Escalation may mean a verified full SQLite backup, WAL-consistent snapshot set, `integrity_check`, restore rehearsal, independent review, or a longer coordinated pause. Choose the mechanism tied to the actual failure model.
 
-## 13. Worked Lesson — CP-060 Rev12
-
-CP-060 is a lesson in calibration, **not a rigid template**.
-
-The final objective was only 138 `session_agents.agent_id` cells: `principal-partner` → `partner-opus` across four databases (`22/3/78/35`). Rev12 removed the earlier semantic/profile package from migration acceptance. Its create-only row plan captured target preimages and all-nine-field protected Partner-Opus/Partner-GPT/Fresh rows; guarded case, count, path, UUID, schema, trigger, and topology; rehearsed on disposable copies; used per-project transactions and `PENDING/APPLIED/CONFLICT`; allowed exact-prefix resume and a separately authorized compensating migration; and paused target writers only for live precheck/apply/postcheck.
-
-Production plan `358bfe53ab77c58a9cf057fe351f91947893f54441346919ccafa6b793b80a29` passed preapply `PENDING`, changed exactly `22/3/78/35`, and passed postapply `APPLIED`. Bounded read-only checks then recorded `quick_check=ok`, zero foreign-key violations, exact UUIDs/counts, migrated eight-field preservation, and protected all-nine-field preservation. Evidence is committed at parent `1389457` under `Artifacts_Agents/migration/cp-060/structured-only/production-evidence/cp060-rev12-20260714-215646-8fb42390`. No rollback was indicated.
-
-What generalizes is the reasoning: smallest objective, exact preimages, protected invariants, disposable rehearsal, short pause, resumable states, proportionate recovery, and evidence tied to claims. The CP-060 paths, digests, counts, order, and runner do not generalize and MUST NOT be reused.
-
-## 14. Completion Checklist
+## 13. Completion Checklist
 
 - [ ] Data classes and rebuild sources are explicit.
 - [ ] Objective and unchanged invariants are smaller than the proposed machinery.
