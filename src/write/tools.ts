@@ -406,7 +406,8 @@ export async function updateEntry(
     setClauses.push("modified_at = datetime('now')");
 
     // Actor attribution
-    const actorType = input.on_behalf_of_actor_type ? 'agent' : 'agent';
+    // Framework role never becomes the stored actor category (Decision 45, HM-01-010).
+    const actorType = 'agent';
     const actorId = input.on_behalf_of_actor_id ?? sessionContext?.agent_name ?? 'unknown';
     const sessionId = input.on_behalf_of_session_id ?? sessionContext?.session_id ?? null;
 
@@ -650,7 +651,8 @@ export async function supersedeEntry(
   const preserveUntil = input.preserve_until ?? oldEntry.preserve_until;
 
   // Actor attribution
-  const actorType = input.on_behalf_of_actor_type ? 'agent' : 'agent';
+  // Framework role never becomes the stored actor category (Decision 45, HM-01-010).
+  const actorType = 'agent';
   const actorId = input.on_behalf_of_actor_id ?? sessionContext?.agent_name ?? 'unknown';
   const sessionId = input.on_behalf_of_session_id ?? sessionContext?.session_id ?? null;
   const executorSessionId = sessionContext?.session_id ?? null;
@@ -1028,7 +1030,8 @@ export async function mergeEntries(
   const title = input.title ?? deriveTitle(input.content);
 
   // Actor attribution
-  const actorType = input.on_behalf_of_actor_type ? 'agent' : 'agent';
+  // Framework role never becomes the stored actor category (Decision 45, HM-01-010).
+  const actorType = 'agent';
   const actorId = input.on_behalf_of_actor_id ?? sessionContext?.agent_name ?? 'unknown';
   const sessionId = input.on_behalf_of_session_id ?? input.session_id ?? sessionContext?.session_id ?? null;
   const executorSessionId = sessionContext?.session_id ?? null;

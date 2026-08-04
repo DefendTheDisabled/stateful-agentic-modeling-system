@@ -29,10 +29,28 @@ export type ActorType = 'agent' | 'user' | 'icm' | 'system';
 
 export const ACTOR_TYPES: readonly ActorType[] = ['agent', 'user', 'icm', 'system'] as const;
 
-/** ACF role vocabulary — used at tool boundary, translated to ActorType before storage */
+/**
+ * Framework role supplied at the tool boundary (`on_behalf_of_actor_type`).
+ *
+ * Deliberately an open string (CP-068 C-07): the directing actor's role vocabulary
+ * belongs to its own agentic framework, which may be ACF or anything else. The value
+ * is never stored as a role — it is translated to ActorType ('agent') before INSERT
+ * (write/pipeline.ts, write/tools.ts). Widening from ACFRole, so existing callers
+ * continue to compile.
+ */
+export type FrameworkRole = string;
+
+/**
+ * @deprecated — use FrameworkRole.
+ *
+ * Retained as a public export so removing it is not an unannounced TypeScript API
+ * break. The tool boundary accepts any framework's role vocabulary, not only these
+ * values. Vocabulary updated by CP-068: 'principal-partner' is retired in favour of
+ * 'partner' (announced member change).
+ */
 export type ACFRole =
   | 'principal'
-  | 'principal-partner'
+  | 'partner'
   | 'associate'
   | 'assistant'
   | 'state-manager'
@@ -648,7 +666,7 @@ export interface WriteInput {
   foundational?: boolean;
   skip_audn?: boolean;
   on_behalf_of_session_id?: string;
-  on_behalf_of_actor_type?: ACFRole;
+  on_behalf_of_actor_type?: FrameworkRole;
   on_behalf_of_actor_id?: string;
   /** Optional Markdown source coordinates; validated by the shared strict parser. */
   migration_source?: MigrationSource;
@@ -699,7 +717,7 @@ export interface UpdateInput {
   preserve_until?: string;
   reason?: string;
   on_behalf_of_session_id?: string;
-  on_behalf_of_actor_type?: ACFRole;
+  on_behalf_of_actor_type?: FrameworkRole;
   on_behalf_of_actor_id?: string;
   /** Target project ID for cross-project writes (§8.5, CP-017) */
   target_project?: string;
@@ -732,7 +750,7 @@ export interface SupersedeInput {
   subject_type?: SubjectType;
   subject_id?: string;
   on_behalf_of_session_id?: string;
-  on_behalf_of_actor_type?: ACFRole;
+  on_behalf_of_actor_type?: FrameworkRole;
   on_behalf_of_actor_id?: string;
   /** Target project ID for cross-project writes (§8.5, CP-017) */
   target_project?: string;
@@ -765,7 +783,7 @@ export interface MergeInput {
   subject_id?: string;
   epistemic_status?: EpistemicStatus;
   on_behalf_of_session_id?: string;
-  on_behalf_of_actor_type?: ACFRole;
+  on_behalf_of_actor_type?: FrameworkRole;
   on_behalf_of_actor_id?: string;
 }
 
@@ -823,7 +841,7 @@ export interface RateRetrievalInput {
   retrieval_mode: RetrievalMode;
   reason?: string;
   on_behalf_of_session_id?: string;
-  on_behalf_of_actor_type?: ACFRole;
+  on_behalf_of_actor_type?: FrameworkRole;
   on_behalf_of_actor_id?: string;
 }
 

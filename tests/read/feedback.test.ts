@@ -700,3 +700,58 @@ describe('Input validation', () => {
     ).toThrow();
   });
 });
+
+// ─── CP-068 T-18: read/feedback.ts actor-type branches ───────
+
+/**
+ * CP-068 C-10 removes the genuinely no-op `x ? 'agent' : 'agent'` ternaries in
+ * write/tools.ts and write/pipeline.ts. `read/feedback.ts:279-281` is DELIBERATELY
+ * EXCLUDED from that sweep because its `'system'` branch is real and reachable
+ * (§5, DD-16). T-18 converts that exclusion from a comment into an assertion: all four
+ * combinations are pinned, so a future sweep that flattened this expression would fail.
+ */
+describe('CP-068 T-18 — read/feedback.ts actor-type branches are NOT flattened', () => {
+  function lastActorType(entryId: string): string {
+    const row = db.query<{ feedback_actor_type: string }, [string]>(
+      `SELECT rf.feedback_actor_type
+         FROM retrieval_feedback rf
+         JOIN state_entries se ON rf.state_entry_id = se.id
+        WHERE se.entry_id = ?
+        ORDER BY rf.id DESC LIMIT 1`,
+    ).get(entryId)!;
+    return row.feedback_actor_type;
+  }
+
+  const input = {
+    entry_id: 'test-entry-001',
+    useful_score: 0.6,
+    retrieval_mode: 'search' as const,
+  };
+
+  test('branch 1: on_behalf_of_actor_type supplied WITH a session context → agent', () => {
+    rateRetrieval(db, { ...input, on_behalf_of_actor_type: 'partner' }, mockSession);
+    expect(lastActorType('test-entry-001')).toBe('agent');
+  });
+
+  test('branch 2: on_behalf_of_actor_type supplied WITHOUT a session context → agent', () => {
+    rateRetrieval(db, { ...input, on_behalf_of_actor_type: 'partner' }, null);
+    expect(lastActorType('test-entry-001')).toBe('agent');
+  });
+
+  test('branch 3: no on_behalf_of_actor_type but a session context IS present → agent', () => {
+    rateRetrieval(db, { ...input }, mockSession);
+    expect(lastActorType('test-entry-001')).toBe('agent');
+  });
+
+  test("branch 4: neither supplied → 'system' — the REAL branch C-10 must not flatten", () => {
+    rateRetrieval(db, { ...input }, null);
+    expect(lastActorType('test-entry-001')).toBe('system');
+  });
+
+  test('an arbitrary non-ACF role string is accepted and still normalizes to agent', () => {
+    // C-07 widening (FrameworkRole) plus DD-16: no new runtime rejection, and the role
+    // string is never persisted as a role.
+    rateRetrieval(db, { ...input, on_behalf_of_actor_type: 'orchestrator-7' }, mockSession);
+    expect(lastActorType('test-entry-001')).toBe('agent');
+  });
+});

@@ -60,6 +60,28 @@ export function openDatabase(dbPath: string): Database {
 }
 
 /**
+ * Open an EXISTING database for writing, without applying any pragma (CP-068 C-23).
+ *
+ * Deliberately distinct from `openDatabase`, which passes `{ create: true }` and would
+ * silently CREATE an empty database at a path that vanished or was replaced between an
+ * existence check and the open. `openReadonly` cannot migrate. This opener refuses a
+ * missing file instead, so an offline migration binds its target identity before
+ * anything can mutate.
+ *
+ * Applies NO pragmas: the caller runs its read-only preflight on this same connection
+ * first and only then calls `applyConnectionPragmas`, so a failed preflight leaves the
+ * file untouched by any write-affecting pragma.
+ *
+ * Module-internal — deliberately NOT re-exported from `src/index.ts`.
+ *
+ * Note: bun:sqlite requires BOTH options — `{ create: false }` alone throws
+ * SQLITE_MISUSE; `readwrite: true` must be given explicitly (verified empirically).
+ */
+export function openExistingDatabase(dbPath: string): Database {
+  return new Database(dbPath, { create: false, readwrite: true });
+}
+
+/**
  * Open a readonly connection for sams_sql read mode.
  * Uses bun:sqlite {readonly: true} constructor option (Layer 1).
  * Also sets PRAGMA query_only = ON for defense-in-depth (Layer 2).

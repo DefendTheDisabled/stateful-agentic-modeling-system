@@ -102,7 +102,9 @@ export async function processWritePipeline(
   const injectionPriority = input.injection_priority ?? deriveInjectionPriority(input.type, section);
 
   // Actor attribution: on_behalf_of_* → logical attribution (§4.1)
-  const actorType = input.on_behalf_of_actor_type ? 'agent' : (sessionContext ? 'agent' : 'agent');
+  // The supplied framework role is never stored as a role: every role vocabulary,
+  // ACF or otherwise, normalizes to actor category 'agent' (Decision 45, HM-01-010).
+  const actorType = 'agent';
   const actorId = input.on_behalf_of_actor_id ?? sessionContext?.agent_name ?? 'unknown';
   const directorSessionId = input.on_behalf_of_session_id ?? sessionContext?.session_id ?? null;
   const executorSessionId = sessionContext?.session_id ?? null;
