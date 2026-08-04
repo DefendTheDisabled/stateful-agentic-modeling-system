@@ -5,7 +5,11 @@
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { applySchema, applyVecSchema, verifySchema } from '../../src/core/schema.js';
+import {
+  applySchema, applyVecSchema, verifySchema,
+  SESSION_AGENTS_TABLE_DDL, SESSION_AGENTS_VIEW_DDL, SESSION_AGENTS_INDEX_DDL,
+  SESSION_AGENTS_ROLE_CONSTRAINT_NAME, SESSION_AGENTS_ROLE_VALUES, toStoredDdl,
+} from '../../src/core/schema.js';
 import { runMigrations } from '../../src/core/migrations.js';
 import { loadExtensions } from '../../src/core/database.js';
 import { createTestDb, seedEntries, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
@@ -655,5 +659,79 @@ describe('CP-052/CP-053: FTS trigger column-scoping (v9) + executor/director ren
     );
     expect(lineageCols.has('source_session_id')).toBe(true);
     m.close();
+  });
+});
+
+describe('CP-068 C-01 — canonical session_agents DDL constants', () => {
+  let db: Database;
+
+  beforeAll(() => { db = new Database(':memory:'); applySchema(db); });
+  afterAll(() => { db.close(); });
+
+  test('every object a fresh schema creates is exactly the shared constant', () => {
+    // This is the single-source claim (DD-04): if these ever diverge, a fresh database and
+    // a migrated database can drift, because the CP-068 migration rebuilds from the SAME
+    // constants.
+    const stored = (type: string, name: string) => db.query<{ sql: string }, [string, string]>(
+      'SELECT sql FROM sqlite_master WHERE type = ? AND name = ?'
+    ).get(type, name)?.sql;
+
+    expect(stored('table', 'session_agents')).toBe(toStoredDdl(SESSION_AGENTS_TABLE_DDL));
+    expect(stored('view', 'agent_task_affinity')).toBe(toStoredDdl(SESSION_AGENTS_VIEW_DDL));
+    const indexNames = ['idx_session_agents_session', 'idx_session_agents_agent', 'idx_session_agents_task'];
+    SESSION_AGENTS_INDEX_DDL.forEach((ddl, i) => {
+      expect(stored('index', indexNames[i]!)).toBe(toStoredDdl(ddl));
+    });
+  });
+
+  test('toStoredDdl strips only IF NOT EXISTS and the trailing semicolon', () => {
+    expect(toStoredDdl('CREATE TABLE IF NOT EXISTS t (a TEXT);')).toBe('CREATE TABLE t (a TEXT)');
+    expect(toStoredDdl('CREATE VIEW IF NOT EXISTS v AS SELECT 1;')).toBe('CREATE VIEW v AS SELECT 1');
+    expect(toStoredDdl('CREATE INDEX IF NOT EXISTS i ON t(a);')).toBe('CREATE INDEX i ON t(a)');
+    // Indentation and newlines inside the body are payload and must survive untouched.
+    expect(toStoredDdl('CREATE TABLE IF NOT EXISTS t (\n    a TEXT\n) STRICT;'))
+      .toBe('CREATE TABLE t (\n    a TEXT\n) STRICT');
+  });
+
+  test('the role CHECK is a NAMED constraint', () => {
+    const sql = db.query<{ sql: string }, []>(
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name='session_agents'"
+    ).get()!.sql;
+    expect(sql).toContain(`CONSTRAINT ${SESSION_AGENTS_ROLE_CONSTRAINT_NAME} CHECK (agent_role IN (`);
+  });
+
+  test('SESSION_AGENTS_ROLE_VALUES matches exactly what the CHECK admits', () => {
+    const sql = db.query<{ sql: string }, []>(
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name='session_agents'"
+    ).get()!.sql;
+    const listed = new RegExp(
+      `CONSTRAINT\\s+${SESSION_AGENTS_ROLE_CONSTRAINT_NAME}\\s+CHECK\\s*\\(\\s*agent_role\\s+IN\\s*\\(([^)]*)\\)`
+    ).exec(sql)![1]!;
+    const admitted = [...listed.matchAll(/'([^']*)'/g)].map(m => m[1]!);
+    expect(admitted).toEqual([...SESSION_AGENTS_ROLE_VALUES]);
+    expect(admitted).toContain('partner');
+    expect(admitted).not.toContain('principal-partner');
+  });
+
+  test('the CHECK accepts every vocabulary value, NULL, and omission — and rejects the rest', () => {
+    db.exec(`INSERT INTO sessions (id, started_at) VALUES ('sc','2026-07-01T00:00:00Z')`);
+    for (const role of SESSION_AGENTS_ROLE_VALUES) {
+      expect(() => db.query(
+        'INSERT INTO session_agents (session_id, agent_id, agent_role) VALUES (?, ?, ?)'
+      ).run('sc', `agent-${role}`, role)).not.toThrow();
+    }
+    // Nullable and optional — the taxonomy is optional metadata (§14, F-04).
+    expect(() => db.query(
+      'INSERT INTO session_agents (session_id, agent_id, agent_role) VALUES (?, ?, ?)'
+    ).run('sc', 'agent-null', null)).not.toThrow();
+    expect(() => db.exec(
+      `INSERT INTO session_agents (session_id, agent_id) VALUES ('sc','agent-omitted')`
+    )).not.toThrow();
+    // Rejected: the retired value and anything outside the vocabulary.
+    for (const bad of ['principal-partner', 'partner-opus', 'Partner', '']) {
+      expect(() => db.query(
+        'INSERT INTO session_agents (session_id, agent_id, agent_role) VALUES (?, ?, ?)'
+      ).run('sc', 'agent-bad', bad)).toThrow();
+    }
   });
 });

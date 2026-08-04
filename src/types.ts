@@ -130,8 +130,16 @@ export type FindingSeverity = 'critical' | 'high' | 'medium' | 'low';
 /** Validation disposition (§3.20) */
 export type FindingDisposition = 'open' | 'corrected' | 'accepted' | 'deferred' | 'rejected';
 
-/** Agent role for session_agents (§3.17) */
-export type AgentRole = 'principal' | 'principal-partner' | 'associate' | 'assistant' | 'state-manager' | 'acf-explorer';
+/**
+ * Agent role for session_agents (§3.17).
+ *
+ * CP-068 C-06 — ANNOUNCED public member change: `'principal-partner'` is removed and
+ * `'partner'` added, matching the named CHECK in the canonical `session_agents` DDL
+ * (`SESSION_AGENTS_ROLE_VALUES`, core/schema.ts). `AgentRole` is re-exported from
+ * src/index.ts, so this is a deliberate, announced change to the public type surface
+ * rather than a silent one.
+ */
+export type AgentRole = 'principal' | 'partner' | 'associate' | 'assistant' | 'state-manager' | 'acf-explorer';
 
 /** Quality rating for session_agents (§3.17) */
 export type QualityRating = 'exceptional' | 'excellent' | 'high' | 'good-high' | 'good' | 'medium-high' | 'medium' | 'low';

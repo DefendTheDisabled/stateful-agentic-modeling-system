@@ -17,7 +17,8 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { getLoadablePath } from 'sqlite-vec';
 import { openFederation } from '../../src/core/federation.js';
-import { applySchema, applyVecSchema } from '../../src/core/schema.js';
+import { applyVecSchema } from '../../src/core/schema.js';
+import { applyPreCp068Schema } from '../fixtures/historical-schema.js';
 import {
   assertMatchingDatabaseInspections,
   closeExactSnapshotConnection,
@@ -57,7 +58,10 @@ function createProjectFixture(options: { withVec?: boolean } = {}): string {
   try {
     db.exec('PRAGMA journal_mode = WAL');
     db.exec('PRAGMA foreign_keys = ON');
-    applySchema(db);
+    // CP-068 DD-12: pinned pre-CP-068 session_agents DDL. This fixture is CP-060's
+    // executable evidence and seeds the retired 'principal-partner' role value, which the
+    // current CHECK no longer admits. No inserted value or assertion below is changed.
+    applyPreCp068Schema(db);
     stampSchemaVersion(db);
     db.query('INSERT INTO project_meta (key, value) VALUES (?, ?)').run('project_uuid', PROJECT_UUID);
     db.query('INSERT INTO project_meta (key, value) VALUES (?, ?)').run('project_name', 'Exact Snapshot Fixture');

@@ -9,6 +9,86 @@ import { Database } from 'bun:sqlite';
 import type { SchemaStatus } from '../types.js';
 import { samsDebug } from './debug.js';
 
+// ─── CP-068 C-01: canonical session_agents DDL constants ──────────────────────
+//
+// SINGLE SOURCE. Fresh schema creation (CORE_DDL below) and the CP-068
+// `session_agents` rebuild migration (core/migrations.ts) consume these exact
+// strings, so a fresh database and a migrated database cannot drift and no
+// text-equivalence reconciliation between two hand-maintained SQL bodies is ever
+// required (DD-04).
+//
+// ⚠ Changing any byte here changes BOTH paths. A future CP that alters the role
+// invariant must also update or supersede `assertPostCp068RoleInvariant` in
+// core/migrations.ts (C-04 / DD-10).
+
+/** Name of the `session_agents.agent_role` CHECK constraint (CP-068 C-01). */
+export const SESSION_AGENTS_ROLE_CONSTRAINT_NAME = 'ck_session_agents_agent_role';
+
+/**
+ * Bounded role vocabulary admitted by the named CHECK. Mirrors `AgentRole`
+ * (types.ts). Deliberately NOT exported from src/index.ts — the package's public
+ * surface is unchanged by CP-068.
+ */
+export const SESSION_AGENTS_ROLE_VALUES: readonly string[] = [
+  'principal', 'partner', 'associate', 'assistant', 'state-manager', 'acf-explorer',
+];
+
+/**
+ * Canonical `session_agents` table DDL (§3.17).
+ * The `quality_rating` CHECK is carried VERBATIM, including its trailing `NULL`,
+ * which makes it vacuous — preserved deliberately (DD-09 / F-12).
+ */
+export const SESSION_AGENTS_TABLE_DDL = `CREATE TABLE IF NOT EXISTS session_agents (
+    id              INTEGER PRIMARY KEY,
+    session_id      TEXT    NOT NULL REFERENCES sessions(id),
+    agent_id        TEXT    NOT NULL,
+    agent_role      TEXT    CONSTRAINT ck_session_agents_agent_role CHECK (agent_role IN (
+                        'principal','partner','associate',
+                        'assistant','state-manager','acf-explorer')),
+    task_type       TEXT,
+    task_description TEXT,
+    quality_rating  TEXT    CHECK (quality_rating IN (
+                        'exceptional','excellent','high','good-high',
+                        'good','medium-high','medium','low',NULL)),
+    notes           TEXT,
+    created_at      TEXT    NOT NULL DEFAULT (datetime('now'))
+) STRICT;`;
+
+/** Canonical `agent_task_affinity` view DDL (§3.17) — the sole dependent view. */
+export const SESSION_AGENTS_VIEW_DDL = `CREATE VIEW IF NOT EXISTS agent_task_affinity AS
+SELECT
+    agent_id, task_type,
+    COUNT(*) as task_count,
+    COUNT(CASE WHEN quality_rating IN ('exceptional','excellent','high') THEN 1 END) as high_quality_count,
+    ROUND(
+        CAST(COUNT(CASE WHEN quality_rating IN ('exceptional','excellent','high') THEN 1 END) AS REAL) /
+        NULLIF(COUNT(*), 0), 2
+    ) as quality_ratio,
+    MAX(created_at) as last_performed
+FROM session_agents
+WHERE quality_rating IS NOT NULL
+GROUP BY agent_id, task_type
+HAVING COUNT(*) >= 2;`;
+
+/** Canonical `session_agents` index DDL — exactly three, in creation order. */
+export const SESSION_AGENTS_INDEX_DDL: readonly string[] = [
+  `CREATE INDEX IF NOT EXISTS idx_session_agents_session ON session_agents(session_id);`,
+  `CREATE INDEX IF NOT EXISTS idx_session_agents_agent ON session_agents(agent_id);`,
+  `CREATE INDEX IF NOT EXISTS idx_session_agents_task ON session_agents(agent_id, task_type) WHERE task_type IS NOT NULL;`,
+];
+
+/**
+ * Convert a canonical CREATE statement into the exact text SQLite persists in
+ * `sqlite_master.sql`: `IF NOT EXISTS` is dropped and the trailing `;` is not
+ * stored. Everything else — newlines and indentation included — is preserved
+ * byte-for-byte, so the result is directly comparable to a stored definition.
+ */
+export function toStoredDdl(ddl: string): string {
+  return ddl
+    .replace(/^(CREATE\s+(?:TABLE|VIEW|(?:UNIQUE\s+)?INDEX))\s+IF\s+NOT\s+EXISTS\s+/, '$1 ')
+    .replace(/;\s*$/, '');
+}
+
 /**
  * Core project-level DDL — everything EXCEPT vec0 virtual tables.
  * This always succeeds regardless of sqlite-vec availability.
@@ -233,38 +313,11 @@ CREATE TABLE IF NOT EXISTS transition_counts (
     PRIMARY KEY (from_entry_id, to_entry_id)
 ) STRICT;
 
--- Session-agent activity (§3.17)
-CREATE TABLE IF NOT EXISTS session_agents (
-    id              INTEGER PRIMARY KEY,
-    session_id      TEXT    NOT NULL REFERENCES sessions(id),
-    agent_id        TEXT    NOT NULL,
-    agent_role      TEXT    CHECK (agent_role IN (
-                        'principal','principal-partner','associate',
-                        'assistant','state-manager','acf-explorer')),
-    task_type       TEXT,
-    task_description TEXT,
-    quality_rating  TEXT    CHECK (quality_rating IN (
-                        'exceptional','excellent','high','good-high',
-                        'good','medium-high','medium','low',NULL)),
-    notes           TEXT,
-    created_at      TEXT    NOT NULL DEFAULT (datetime('now'))
-) STRICT;
+-- Session-agent activity (§3.17) — canonical DDL, shared with the CP-068 migration (C-01)
+${SESSION_AGENTS_TABLE_DDL}
 
 -- Agent task affinity view (§3.17)
-CREATE VIEW IF NOT EXISTS agent_task_affinity AS
-SELECT
-    agent_id, task_type,
-    COUNT(*) as task_count,
-    COUNT(CASE WHEN quality_rating IN ('exceptional','excellent','high') THEN 1 END) as high_quality_count,
-    ROUND(
-        CAST(COUNT(CASE WHEN quality_rating IN ('exceptional','excellent','high') THEN 1 END) AS REAL) /
-        NULLIF(COUNT(*), 0), 2
-    ) as quality_ratio,
-    MAX(created_at) as last_performed
-FROM session_agents
-WHERE quality_rating IS NOT NULL
-GROUP BY agent_id, task_type
-HAVING COUNT(*) >= 2;
+${SESSION_AGENTS_VIEW_DDL}
 
 -- Delegation telemetry (§3.18)
 CREATE TABLE IF NOT EXISTS delegation_events (
@@ -490,9 +543,7 @@ CREATE INDEX IF NOT EXISTS idx_entries_subject ON state_entries(subject_type, su
 CREATE INDEX IF NOT EXISTS idx_entries_subject_current ON state_entries(subject_type, subject_id, type) WHERE subject_type IS NOT NULL AND invalid_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_entries_embedding_status ON state_entries(embedding_status)
     WHERE embedding_status IN ('pending', 'in_progress');
-CREATE INDEX IF NOT EXISTS idx_session_agents_session ON session_agents(session_id);
-CREATE INDEX IF NOT EXISTS idx_session_agents_agent ON session_agents(agent_id);
-CREATE INDEX IF NOT EXISTS idx_session_agents_task ON session_agents(agent_id, task_type) WHERE task_type IS NOT NULL;
+${SESSION_AGENTS_INDEX_DDL.join('\n')}
 CREATE INDEX IF NOT EXISTS idx_delegation_agent_task_mode ON delegation_events(callee_agent_id, task_type, output_mode, outcome_status);
 CREATE INDEX IF NOT EXISTS idx_retrieval_feedback_entry ON retrieval_feedback(state_entry_id);
 CREATE INDEX IF NOT EXISTS idx_retrieval_feedback_session ON retrieval_feedback(session_id);

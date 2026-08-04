@@ -25,7 +25,7 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { openFederation } from '../../src/core/federation.js';
-import { applySchema } from '../../src/core/schema.js';
+import { applyPreCp068Schema } from '../fixtures/historical-schema.js';
 import { computeContentHash } from '../../src/injection/anti-feedback.js';
 import { supersedeEntry, updateEntry, writeEntry } from '../../src/write/tools.js';
 import {
@@ -367,7 +367,10 @@ function createProject(root: string, name: ProjectName, index: number, options: 
   const db = new Database(dbPath, { create: true });
   try {
     db.exec('PRAGMA foreign_keys = ON');
-    applySchema(db);
+    // CP-068 DD-12: pinned pre-CP-068 session_agents DDL. This fixture is CP-060's
+    // executable evidence and seeds the retired 'principal-partner' role value, which the
+    // current CHECK no longer admits. No inserted value or assertion below is changed.
+    applyPreCp068Schema(db);
     stampSchemaVersion(db);
     db.query('INSERT INTO project_meta (key, value) VALUES (?, ?)').run('project_uuid', uuid);
     db.query('INSERT INTO project_meta (key, value) VALUES (?, ?)').run('project_name', name);
