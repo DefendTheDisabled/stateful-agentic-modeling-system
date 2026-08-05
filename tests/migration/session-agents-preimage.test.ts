@@ -25,9 +25,29 @@ const SCRIPT = resolve(import.meta.dir, '../../scripts/export-session-agents-pre
 
 let tmp: string;
 
-function run(args: string[]): { status: number; stdout: string; stderr: string } {
-  const r = spawnSync(process.execPath, ['run', SCRIPT, ...args], { encoding: 'utf8' });
+function run(
+  args: string[],
+  env?: NodeJS.ProcessEnv,
+): { status: number; stdout: string; stderr: string } {
+  const r = spawnSync(process.execPath, ['run', SCRIPT, ...args], {
+    encoding: 'utf8',
+    ...(env ? { env } : {}),
+  });
   return { status: r.status ?? -1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+}
+
+/**
+ * The same environment, with `git` made un-invokable.
+ *
+ * `process.execPath` is absolute so Bun still launches; the child simply cannot resolve
+ * `git` on PATH. This reproduces the F-1 condition — a guard that cannot evaluate its
+ * condition — without needing to uninstall anything.
+ */
+function envWithoutGit(): NodeJS.ProcessEnv {
+  const e: NodeJS.ProcessEnv = { ...process.env };
+  for (const k of Object.keys(e)) if (k.toUpperCase() === 'PATH') delete e[k];
+  e.PATH = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32');
+  return e;
 }
 
 function git(args: string[], cwd: string): void {
@@ -117,7 +137,55 @@ describe('CP-068 C-24 — session_agents preimage exporter (T-23)', () => {
     const r = run(['--database', db, '--destination', dest]);
 
     expect(r.status).not.toBe(0);
-    expect(r.stderr).toMatch(/tracked files|NOT ignored/);
+    // Assert the SPECIFIC branch. An alternation over both refusal reasons passes
+    // whichever guard fires and therefore cannot establish that this one works at all.
+    expect(r.stderr).toContain('contains tracked files');
+    expect(artifactIn(dest)).toBeNull();
+  });
+
+  test('T-23 guard (F-1): REFUSES when git cannot be invoked, rather than assuming outside-Git', () => {
+    const db = makeSeededDb();
+    // A real repo, with an unignored in-worktree destination: git-present behaviour is to
+    // refuse. The guard must reach the same verdict when it cannot consult git at all.
+    const repo = join(tmp, 'f1-repo');
+    mkdirSync(repo, { recursive: true });
+    git(['init'], repo);
+    git(['config', 'user.email', 't@example.com'], repo);
+    git(['config', 'user.name', 'T'], repo);
+    const dest = join(repo, 'preimages');
+
+    const withGit = run(['--database', db, '--destination', dest]);
+    expect(withGit.status).not.toBe(0);
+    expect(artifactIn(dest)).toBeNull();
+
+    const withoutGit = run(['--database', db, '--destination', dest], envWithoutGit());
+    expect(withoutGit.status).not.toBe(0);
+    expect(withoutGit.stderr).toContain('cannot evaluate the destination guard');
+    // The decisive assertion: no artifact, and no destination directory, was created.
+    expect(artifactIn(dest)).toBeNull();
+    expect(existsSync(dest)).toBe(false);
+  });
+
+  test('T-23 guard (F-2): refuses a force-tracked .state even when the path is gitignored', () => {
+    const db = makeSeededDb();
+    const repo = join(tmp, 'f2-repo');
+    mkdirSync(join(repo, '.state'), { recursive: true });
+    git(['init'], repo);
+    git(['config', 'user.email', 't@example.com'], repo);
+    git(['config', 'user.name', 'T'], repo);
+    // Ignored AND force-tracked: check-ignore alone says "ignored, fine", so only a
+    // tracked-file test scoped to the nearest EXISTING ancestor catches this.
+    writeFileSync(join(repo, '.gitignore'), '.state/\n');
+    writeFileSync(join(repo, '.state', 'sams.db'), 'placeholder');
+    git(['add', '-f', '.state/sams.db'], repo);
+    git(['add', '.gitignore'], repo);
+    git(['commit', '-m', 'force-track .state/sams.db'], repo);
+
+    const dest = join(repo, '.state', 'migration-preimages');
+    const r = run(['--database', db, '--destination', dest]);
+
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('contains tracked files');
     expect(artifactIn(dest)).toBeNull();
   });
 

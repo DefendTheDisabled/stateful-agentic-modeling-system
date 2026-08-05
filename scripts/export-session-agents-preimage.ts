@@ -97,8 +97,29 @@ const USAGE =
   'Usage: bun run scripts/export-session-agents-preimage.ts --database <abs path> ' +
   '--destination <abs dir> [--run-id <id>]';
 
+/**
+ * The open source connection, if any.
+ *
+ * `process.exit()` does not unwind the stack, so a trailing `finally { db.close() }` never
+ * runs on a normal exit path. Rather than delete the claim that every branch closes, the
+ * claim is made true: every exit path routes through `closeDb()` first. The `finally`
+ * remains for genuine throws, where it does run.
+ */
+let openDb: { close(): void } | null = null;
+
+function closeDb(): void {
+  if (!openDb) return;
+  try {
+    openDb.close();
+  } catch {
+    /* already closed */
+  }
+  openDb = null;
+}
+
 function fail(message: string): never {
   console.error(`FAIL: ${message}`);
+  closeDb();
   process.exit(1);
 }
 
@@ -125,9 +146,36 @@ function parseArgs(argv: string[]): Args {
 
 // ─── Destination guard ──────────────────────────────────────
 
-function git(args: string[], cwd: string): { status: number; stdout: string } {
+interface GitResult {
+  /** False when git could not be run at all — a missing binary, or a signalled process. */
+  spawned: boolean;
+  status: number;
+  stdout: string;
+  stderr: string;
+}
+
+/**
+ * Run git, keeping "git ran and answered" distinguishable from "git could not be run".
+ *
+ * The previous form collapsed both into `status: r.status ?? 1`, which made the
+ * destination guard fail OPEN: an un-invokable git looked exactly like "outside any Git
+ * worktree", the one branch that ACCEPTS. A guard that cannot evaluate its condition must
+ * refuse, so the caller needs to see the difference.
+ */
+function git(args: string[], cwd: string): GitResult {
   const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
-  return { status: r.status ?? 1, stdout: (r.stdout ?? '').trim() };
+  if (r.error || r.status === null) {
+    const reason = r.error
+      ? ((r.error as NodeJS.ErrnoException).message ?? String(r.error))
+      : 'git terminated by signal without an exit code';
+    return { spawned: false, status: -1, stdout: '', stderr: reason };
+  }
+  return {
+    spawned: true,
+    status: r.status,
+    stdout: (r.stdout ?? '').trim(),
+    stderr: (r.stderr ?? '').trim(),
+  };
 }
 
 /**
@@ -151,26 +199,73 @@ function assertDestinationAllowed(destination: string): string {
   while (!existsSync(probe) && dirname(probe) !== probe) probe = dirname(probe);
 
   // 2. Is the destination inside a Git worktree at all?
+  //    Require POSITIVE proof whichever way we conclude: either git reports a real
+  //    worktree root, or git explicitly states this is not a repository. Everything else
+  //    — a failed spawn, "detected dubious ownership" (exit 128 with empty stdout, which
+  //    is routine on Windows when repo ownership differs from the invoking user), any
+  //    unrecognised error — means the guard cannot evaluate its condition. An unevaluable
+  //    guard REFUSES; it must never fall through to the one branch that accepts.
   const top = git(['rev-parse', '--show-toplevel'], probe);
-  if (top.status !== 0 || top.stdout === '') {
-    // Outside any Git worktree — the approved operator-selected destination.
+  if (!top.spawned) {
+    fail(
+      `cannot evaluate the destination guard: git could not be invoked (${top.stderr}). ` +
+        `Refusing rather than assuming ${canonical} is outside Git.`,
+    );
+  }
+  const insideWorktree = top.status === 0 && top.stdout !== '';
+  if (!insideWorktree) {
+    if (!/not a git repository/i.test(top.stderr)) {
+      fail(
+        `cannot evaluate the destination guard: git exited ${top.status} without confirming ` +
+          `that ${canonical} is outside a repository (stderr: ${top.stderr || '<empty>'}). ` +
+          `Refusing rather than assuming.`,
+      );
+    }
+    // Positive proof: git ran and reported this path is not in a repository.
     return 'outside any Git worktree';
   }
 
-  // 3. Inside a worktree: refuse if the destination tree contains tracked files.
-  //    This is the Dev Registry case — `_dev-registry/.state` tracks sams.db/-shm/-wal,
-  //    so a `.state` destination there is refused rather than silently used.
-  const tracked = git(['ls-files', '--', canonical], probe);
-  if (tracked.status === 0 && tracked.stdout !== '') {
-    const first = tracked.stdout.split('\n')[0];
-    fail(
-      `destination is inside a Git worktree and contains tracked files ` +
-        `(e.g. ${first}): ${canonical}. Use a directory outside any Git worktree.`,
-    );
+  // 3. Inside a worktree: refuse if the destination's nearest EXISTING ancestor contains
+  //    tracked files. Testing `canonical` here was inert — it is a new leaf created later
+  //    at export time, so its subtree is empty essentially by construction and this branch
+  //    could never fire. `probe` is that nearest existing ancestor: for the Dev Registry
+  //    it is `<repo>/.state`, and `git ls-files -- <repo>/.state` returns sams.db/-shm/-wal.
+  //    If `.state` did not exist the walk would climb to the project root and refuse a
+  //    destination that might have been acceptable — the fail-closed direction, and moot
+  //    in practice because `.state` always exists: the source database lives inside it.
+  //    One necessary refinement: apply this ONLY when `probe` is strictly below the
+  //    worktree root. Every repository root contains tracked files, so testing the root
+  //    itself would refuse every in-worktree destination — including a legitimate ignored
+  //    `.state` whose subdirectories do not exist yet, where the walk climbs all the way
+  //    up. When `probe` IS the root, the destination's entire directory chain is new, so
+  //    nothing tracked can be inside it and step 4 is the operative guard.
+  const worktreeRoot = resolve(top.stdout);
+  if (probe !== worktreeRoot) {
+    const tracked = git(['ls-files', '--', probe], probe);
+    if (!tracked.spawned) {
+      fail(
+        `cannot evaluate the destination guard: git ls-files could not be invoked ` +
+          `(${tracked.stderr}). Refusing.`,
+      );
+    }
+    if (tracked.status === 0 && tracked.stdout !== '') {
+      const first = tracked.stdout.split('\n')[0];
+      fail(
+        `destination is inside a Git worktree whose nearest existing ancestor ${probe} ` +
+          `contains tracked files (e.g. ${first}): ${canonical}. ` +
+          `Use a directory outside any Git worktree.`,
+      );
+    }
   }
 
   // 4. Inside a worktree: the destination MUST be Git-ignored.
   const ignored = git(['check-ignore', '-q', '--', canonical], probe);
+  if (!ignored.spawned) {
+    fail(
+      `cannot evaluate the destination guard: git check-ignore could not be invoked ` +
+        `(${ignored.stderr}). Refusing.`,
+    );
+  }
   if (ignored.status !== 0) {
     fail(
       `destination is inside Git worktree ${top.stdout} and is NOT ignored: ${canonical}. ` +
@@ -465,6 +560,7 @@ const acceptedBecause = assertDestinationAllowed(args.destination);
 
 // Read-only: this script never mutates the source.
 const db = new Database(args.database, { readonly: true });
+openDb = db;
 
 try {
   const artifact = buildArtifact(db, args.database, args.runId);
@@ -498,6 +594,7 @@ try {
     console.error(`FAIL: artifact validation failed — run ${args.runId} is permanently invalidated.`);
     for (const p of problems) console.error(`  - ${p}`);
     console.error('  Allocate a NEW run id; this artifact is never repaired in place.');
+    closeDb();
     process.exit(1);
   }
 
@@ -512,11 +609,10 @@ try {
   console.log(`  schema version: ${a.schema.version}`);
   console.log(`  rows: ${a.counts.total_rows} (null role: ${a.counts.null_role_rows})`);
   console.log(`  topology clean: ${a.topology.clean}`);
+  closeDb();
   process.exit(0);
 } finally {
-  try {
-    db.close();
-  } catch {
-    /* ignore */
-  }
+  // Reached only on a genuine throw: process.exit() does not unwind the stack, so every
+  // normal exit path closes via closeDb() before exiting. This is the exception path.
+  closeDb();
 }

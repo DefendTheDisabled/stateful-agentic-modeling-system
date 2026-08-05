@@ -57,8 +57,29 @@ const USAGE =
   '--expected-project-id <id> --expected-before-version <n> ' +
   '(--expected-project-uuid <uuid> | --expect-project-uuid-absent)';
 
+/**
+ * The open target connection, if any.
+ *
+ * `process.exit()` does not unwind the stack, so a trailing `finally { db.close() }` never
+ * runs on a normal exit path. Rather than delete the claim that every branch closes, the
+ * claim is made true: every exit path routes through `closeDb()` first. The `finally`
+ * remains for genuine throws, where it does run.
+ */
+let openDb: { close(): void } | null = null;
+
+function closeDb(): void {
+  if (!openDb) return;
+  try {
+    openDb.close();
+  } catch {
+    /* already closed or never opened cleanly */
+  }
+  openDb = null;
+}
+
 function fail(message: string): never {
   console.error(`FAIL: ${message}`);
+  closeDb();
   process.exit(1);
 }
 
@@ -221,6 +242,7 @@ try {
 } catch (err) {
   fail(`could not open ${target}: ${err instanceof Error ? err.message : String(err)}`);
 }
+openDb = db;
 
 try {
   // Step 3 — any mismatch exits before extensions, before any write-affecting pragma,
@@ -252,6 +274,7 @@ try {
     console.error(`  committed this invocation: [${result.applied.join(', ')}]`);
     console.error(`  current version (from database): ${result.current_version}`);
     console.error(`  error: ${result.error ?? '<none reported>'}`);
+    closeDb();
     process.exit(1);
   }
 
@@ -260,6 +283,7 @@ try {
     console.error(`  committed this invocation: [${result.applied.join(', ')}]`);
     console.error(`  current version (from database): ${result.current_version}`);
     console.error('  error: PRAGMA foreign_keys did not read back as 1 after migration.');
+    closeDb();
     process.exit(1);
   }
 
@@ -271,12 +295,11 @@ try {
     console.log(`  applied (ordered): [${result.applied.join(', ')}]`);
     console.log(`  current version (from database): ${result.current_version}`);
   }
+  closeDb();
   process.exit(0);
 } finally {
-  // Close on every branch — success, refusal, and failure alike.
-  try {
-    db.close();
-  } catch {
-    /* already closed or never opened cleanly */
-  }
+  // Reached only on a genuine throw: process.exit() does not unwind the stack, so every
+  // normal exit path - success, refusal, and failure alike - closes via closeDb() before
+  // exiting. This is the exception path.
+  closeDb();
 }
