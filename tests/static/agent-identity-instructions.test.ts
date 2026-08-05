@@ -154,7 +154,7 @@ describe('CP-060 post-success active-skill cleanup', () => {
     }
   });
 
-  test('current projections preserve CP-066 and publish CP-067 as SPEC v0.21.68', () => {
+  test('current projections preserve CP-066/CP-067 and publish CP-068 as SPEC v0.21.69', () => {
     for (const path of CP066_CURRENT_GOVERNED_PATHS) {
       const content = readFileSync(path, 'utf8');
       expect(content).not.toContain('migration_source_files');
@@ -164,15 +164,102 @@ describe('CP-060 post-success active-skill cleanup', () => {
 
     const spec = readFileSync(join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS.md'), 'utf8');
     const changelog = readFileSync(join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS-changelog.md'), 'utf8');
-    expect(spec).toMatch(/^# SPEC-SAMS v0\.21\.68 — Stateful Agentic Modeling System$/mu);
-    expect(spec).toContain('**Version**: 0.21.68');
+    expect(spec).toMatch(/^# SPEC-SAMS v0\.21\.69 — Stateful Agentic Modeling System$/mu);
+    expect(spec).toContain('**Version**: 0.21.69');
+    // CP-066/CP-067 projections are unchanged by CP-068 and must still hold.
     expect(spec).toContain('WRITE_ALLOWED_TABLES.project_meta` remains UPDATE-only');
     expect(spec).toContain('one exact prevalidated `migration_manifest` INSERT plan is the sole exception');
     expect(spec).toContain("SqlSecurityError.violation='invalid_sql_param'");
     expect(spec).toContain('$sams_sql_param');
+    expect(changelog).toContain('## v0.21.69');
+    expect(changelog).toContain('| 0.21.69 | 2026-08-04 |');
     expect(changelog).toContain('## v0.21.68');
     expect(changelog).toContain('| 0.21.68 | 2026-07-19 |');
     expect(changelog).toContain('## v0.21.67');
     expect(changelog).toContain('| 0.21.67 | 2026-07-19 |');
+  });
+
+  test('CP-068 C-21 SPEC sites land and every preserve-verbatim record survives', () => {
+    const spec = readFileSync(join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS.md'), 'utf8');
+
+    // Actor-type translation is a rule with an illustrative list, not a closed table.
+    expect(spec).toContain('This list is **illustrative, not exhaustive and not enforced**');
+    expect(spec).not.toContain('| `principal-partner` | `agent` | Opus-level partner |');
+    // Migration v11 and the forward-tolerant invariant are recorded.
+    expect(spec).toContain('Migration v11 (CP-068)');
+    expect(spec).toContain('**Forward-tolerant post-version role invariant (CP-068).**');
+    expect(spec).toContain('must update or supersede this detector');
+    // agent_role restated as an optional ACF-default taxonomy, NULL valid.
+    expect(spec).toContain('**Nullable, and NULL is valid**');
+    // The five published tool schemas are open strings carrying the C-08 description.
+    expect(spec).not.toMatch(/"enum": \["principal", "principal-partner"/u);
+    expect(
+      spec.split('Optional. Framework role of the directing actor, e.g. principal, partner, associate, assistant, build, plan.').length - 1,
+    ).toBe(5);
+    // Appendix DDL mirrors C-01 including the constraint name.
+    expect(spec).toContain('CONSTRAINT ck_session_agents_agent_role CHECK (agent_role IN (');
+    // SS9.4.6 records the approved division and the source-faithful incident account.
+    expect(spec).toContain('**Identity and role sourcing (CP-068).**');
+    expect(spec).toContain('no standing cross-check duty');
+    expect(spec).toContain('inference from the value\'s structure, not an observed operation');
+
+    // PRESERVE VERBATIM (CP-068 SS4.4/SS5): C-21 adds an adjacent paragraph and performs no
+    // global replace. A file-wide substitution would falsify CP-060's completed record and
+    // this document's authorship, so each of these must survive untouched.
+    for (const preserved of [
+      '**Author**: Principal-Partner',
+      '**CP-060 completed identity correction boundary',
+      'CP-060 format-2 authority directed by Principal-GPT',
+      '**CP-060 completed data correction (not a schema migration).**',
+      '**Assessment-key semantics and completed CP-060 correction**',
+      'The correction preserved `sessions.primary_agent`',
+      '**CP-060 completed cognitive/mechanical boundary**',
+    ]) {
+      expect(spec).toContain(preserved);
+    }
+  });
+
+  /**
+   * CP-068 T-11 — DEVIATION FROM SS4.5, STATED PLAINLY.
+   *
+   * SS4.5 assigns the C-11..C-17 three-rule acceptance assertions to this file. They are
+   * carried here as SS4.5 directs. The broader T-11 obligation SS10.1 actually specifies —
+   * per-asset C-18 propagation parity across source, staging and prepared config, plus the
+   * SS5 single-home presence guards — lives in `cp068-propagation-parity.test.ts`, because
+   * it must run at SS11 step 8 while this file's SPEC-version pins could only be updated at
+   * step 9. The coverage is deliberately duplicated rather than divided; an auditor should
+   * read both files together.
+   */
+  test('T-11 three-rule acceptance over the seven generic bodies (SS4.5 placement)', () => {
+    const bodies = [
+      join(STATE_MODEL_ROOT, 'sams', 'src', 'prompts', 'system-instructions', 'base.md'),
+      join(STATE_MODEL_ROOT, 'sams', 'src', 'prompts', 'system-instructions', 'state-update.md'),
+      join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'agent', 'state-manager.md'),
+      ...['sams-state-update', 'sams-schema', 'state-migration', 'sams-calibrated-sqlite-migration'].map(skill =>
+        join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', skill, 'SKILL.md'),
+      ),
+    ].map(path => readFileSync(path, 'utf8'));
+    expect(bodies).toHaveLength(7);
+
+    for (const body of bodies) {
+      // Rule 1 — the retired ROLE VALUE is absent everywhere, examples included.
+      expect(body).not.toContain('principal-partner');
+      // Stale material, which is the real objective rather than stale spelling.
+      expect(body).not.toContain('**Role derivation**');
+      expect(body).not.toContain('Historical-only mapping');
+      expect(body).not.toContain('state-updater');
+      expect(body).not.toContain('lowercase slug');
+      expect(body).not.toContain('No-Rerun Boundary');
+    }
+
+    // Rule 2 — marked agent-ID examples are permitted and survive.
+    expect(bodies[3]).toContain("'associate-opus'");
+    expect(bodies[4]).toContain("'partner-opus'");
+    expect(bodies[1]).toContain('Principal-Opus');
+
+    // Rule 3 — situated provenance is permitted. Every body still carries `Edited by:`
+    // attribution naming CP-060; a naive CP-060 blocklist would wrongly fail these, which
+    // is exactly why rule 1 is scoped to the retired role value.
+    expect(bodies.some(body => /Edited by:.*CP-060/u.test(body))).toBe(true);
   });
 });
