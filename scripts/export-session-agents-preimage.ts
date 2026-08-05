@@ -58,7 +58,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 const FORMAT_VERSION = 1;
 
@@ -162,8 +162,34 @@ interface GitResult {
  * worktree", the one branch that ACCEPTS. A guard that cannot evaluate its condition must
  * refuse, so the caller needs to see the difference.
  */
+/**
+ * Environment variables that redirect Git's repository discovery or index.
+ *
+ * Each of these can make git *truthfully* answer about something other than the path we
+ * asked about: `GIT_DIR`/`GIT_WORK_TREE`/`GIT_COMMON_DIR` point discovery elsewhere,
+ * `GIT_CEILING_DIRECTORIES` stops the upward walk early, and `GIT_INDEX_FILE` substitutes
+ * a different index — which now matters directly, because the tracked-file test below asks
+ * the index. With any of them set, `rev-parse` can report "not a git repository" for a path
+ * that IS inside a worktree, satisfying the positive-proof test and reaching ACCEPT.
+ *
+ * This is not hypothetical: `GIT_DIR` is exported inside every Git hook, so anything
+ * invoked from a hook context inherits it. The guard must ask git about the filesystem,
+ * not about an inherited redirection — and clearing them here removes an operational
+ * precondition ("always run from a clean shell") that would otherwise have to hold at
+ * cutover time.
+ */
+const GIT_REDIRECTING_ENV = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_CEILING_DIRECTORIES',
+  'GIT_COMMON_DIR',
+  'GIT_INDEX_FILE',
+] as const;
+
 function git(args: string[], cwd: string): GitResult {
-  const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of GIT_REDIRECTING_ENV) delete env[key];
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', env });
   if (r.error || r.status === null) {
     const reason = r.error
       ? ((r.error as NodeJS.ErrnoException).message ?? String(r.error))
@@ -225,37 +251,52 @@ function assertDestinationAllowed(destination: string): string {
     return 'outside any Git worktree';
   }
 
-  // 3. Inside a worktree: refuse if the destination's nearest EXISTING ancestor contains
-  //    tracked files. Testing `canonical` here was inert — it is a new leaf created later
-  //    at export time, so its subtree is empty essentially by construction and this branch
-  //    could never fire. `probe` is that nearest existing ancestor: for the Dev Registry
-  //    it is `<repo>/.state`, and `git ls-files -- <repo>/.state` returns sams.db/-shm/-wal.
-  //    If `.state` did not exist the walk would climb to the project root and refuse a
-  //    destination that might have been acceptable — the fail-closed direction, and moot
-  //    in practice because `.state` always exists: the source database lives inside it.
-  //    One necessary refinement: apply this ONLY when `probe` is strictly below the
-  //    worktree root. Every repository root contains tracked files, so testing the root
-  //    itself would refuse every in-worktree destination — including a legitimate ignored
-  //    `.state` whose subdirectories do not exist yet, where the walk climbs all the way
-  //    up. When `probe` IS the root, the destination's entire directory chain is new, so
-  //    nothing tracked can be inside it and step 4 is the operative guard.
+  // 3. Inside a worktree: refuse if the FIRST PATH COMPONENT below the worktree root
+  //    contains tracked files.
+  //
+  //    This asks the INDEX, not the filesystem, and tracked-ness lives in the index. Two
+  //    earlier formulations were both wrong for the same underlying reason. Testing
+  //    `canonical` was inert: it is a leaf created later at export time, so its subtree is
+  //    empty by construction. Testing the nearest *existing* ancestor was depth- and
+  //    existence-dependent: with a deep chain already present the probe lands BELOW the
+  //    tracked file and returns empty, and a path tracked in the index but deleted from
+  //    disk (routine under sparse-checkout) makes the walk climb past it entirely. Both
+  //    reached ACCEPT against a repository that really does track files there.
+  //
+  //    Anchoring on the first component is independent of both: for `<repo>/.state/...`
+  //    it always asks about `<repo>/.state`, however much of the chain exists. It also
+  //    removes the previous "only when the probe is below the root" special case, because
+  //    the first component is never the root itself unless the destination IS the root —
+  //    which is correctly refused, a repository root being definitionally full of tracked
+  //    files.
+  //
+  //    `relative()` is deliberate rather than a string comparison: git's `rev-parse`
+  //    output can carry a lower-case drive letter on Windows, where `startsWith` against
+  //    an upper-case `resolve()` result returns false. Node's win32 `relative` compares
+  //    the drive case-insensitively; verified directly before adopting this.
   const worktreeRoot = resolve(top.stdout);
-  if (probe !== worktreeRoot) {
-    const tracked = git(['ls-files', '--', probe], probe);
-    if (!tracked.spawned) {
-      fail(
-        `cannot evaluate the destination guard: git ls-files could not be invoked ` +
-          `(${tracked.stderr}). Refusing.`,
-      );
-    }
-    if (tracked.status === 0 && tracked.stdout !== '') {
-      const first = tracked.stdout.split('\n')[0];
-      fail(
-        `destination is inside a Git worktree whose nearest existing ancestor ${probe} ` +
-          `contains tracked files (e.g. ${first}): ${canonical}. ` +
-          `Use a directory outside any Git worktree.`,
-      );
-    }
+  const rel = relative(worktreeRoot, canonical);
+  if (rel.startsWith('..')) {
+    fail(
+      `cannot evaluate the destination guard: ${canonical} did not resolve beneath the ` +
+        `worktree root ${worktreeRoot} that git reported. Refusing rather than assuming.`,
+    );
+  }
+  const firstComponent = rel === '' ? '' : rel.split(sep)[0];
+  const indexProbe = firstComponent ? join(worktreeRoot, firstComponent) : worktreeRoot;
+  const tracked = git(['ls-files', '--', indexProbe], worktreeRoot);
+  if (!tracked.spawned) {
+    fail(
+      `cannot evaluate the destination guard: git ls-files could not be invoked ` +
+        `(${tracked.stderr}). Refusing.`,
+    );
+  }
+  if (tracked.status === 0 && tracked.stdout !== '') {
+    const first = tracked.stdout.split('\n')[0];
+    fail(
+      `destination lies under ${indexProbe}, which contains tracked files ` +
+        `(e.g. ${first}): ${canonical}. Use a directory outside any Git worktree.`,
+    );
   }
 
   // 4. Inside a worktree: the destination MUST be Git-ignored.
