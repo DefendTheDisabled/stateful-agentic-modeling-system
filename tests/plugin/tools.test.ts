@@ -31,6 +31,7 @@ import {
 import { Database } from 'bun:sqlite';
 import { z } from 'zod';
 import { initializeTestPlugin, invokeTestSamsPlugin } from '../fixtures/plugin-test-helpers.js';
+import type { SessionSearchParams } from '../../src/index.js';
 
 // ─── Helpers ────────────────────────────────────────────────
 
@@ -461,18 +462,59 @@ describe('createOpenCodeTools', () => {
     expect(args.to_date).toBeDefined();
   });
 
-  test('session_read has required session_id', () => {
+  test('session_read advertises required id and CP-069 filters with exact boundaries', () => {
     const tools = createOpenCodeTools(getDeps());
     const args = tools.session_read.args;
 
     expect(args.session_id).toBeDefined();
+    expect(args.role).toBeDefined();
+    expect(args.exclude_synthetic).toBeDefined();
+    expect(args.exclude_textless_messages).toBeDefined();
+    expect((args.role as any).safeParse('user').success).toBe(true);
+    expect((args.role as any).safeParse('assistant').success).toBe(true);
+    expect((args.role as any).safeParse(undefined).success).toBe(true);
+    for (const invalid of [null, 'invalid', 1, ['user'], { role: 'user' }]) {
+      expect((args.role as any).safeParse(invalid).success).toBe(false);
+    }
+    expect((args.exclude_textless_messages as any).description)
+      .toContain('returned content has no text after applicable filtering');
+    expect((args.exclude_synthetic as any).description).toContain('stored `synthetic` value is exactly true');
+    expect((args.exclude_synthetic as any).description).toContain('the flag, not the examples, controls');
   });
 
-  test('session_search has required query', () => {
+  test('T-10: package-root type and host safeParse de-advertise context_window', () => {
     const tools = createOpenCodeTools(getDeps());
     const args = tools.session_search.args;
 
     expect(args.query).toBeDefined();
+    expect(args.context_window).toBeUndefined();
+
+    const retained: SessionSearchParams = {
+      query: 'retained fields',
+      session_id: SESSION_IDS.S1,
+      limit: 3,
+      project: 'all',
+    };
+    expect(retained).toEqual({
+      query: 'retained fields',
+      session_id: SESSION_IDS.S1,
+      limit: 3,
+      project: 'all',
+    });
+
+    // @ts-expect-error CP-069 deliberately removes this public TypeScript field.
+    const staleTyped: SessionSearchParams = { query: 'stale field', context_window: 4 };
+    expect((staleTyped as unknown as Record<string, unknown>).context_window).toBe(4);
+
+    const hostSchema = z.object(args);
+    const raw = { query: 'stale host extra', context_window: 4 };
+    const parsed = hostSchema.safeParse(raw);
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) throw parsed.error;
+    expect(parsed.data).toEqual({ query: 'stale host extra' });
+    expect(Object.hasOwn(parsed.data, 'context_window')).toBe(false);
+    // Current OpenCode passes this original raw object to execute, not parsed.data.
+    expect(raw.context_window).toBe(4);
   });
 
   test('session_info has required session_id', () => {
@@ -743,6 +785,23 @@ describe('Tool Execute Integration Tests', () => {
       const messages = JSON.parse(result);
       expect(messages).toEqual([]);
     });
+
+    test('T-8: direct raw execute bypass still fails closed in core', async () => {
+      for (const role of [null, 'invalid-role', "' OR 1=1 --", 9, ['user'], { role: 'user' }]) {
+        const result = await tools.session_read.execute(
+          { session_id: SESSION_IDS.S1, role } as any,
+          mockCtx,
+        );
+        expect(JSON.parse(result)).toEqual([]);
+      }
+
+      const positive = JSON.parse(await tools.session_read.execute(
+        { session_id: SESSION_IDS.S1, role: 'user' },
+        mockCtx,
+      ));
+      expect(positive.length).toBeGreaterThan(0);
+      expect(positive.every((message: any) => message.role === 'user')).toBe(true);
+    });
   });
 
   describe('session_info execute', () => {
@@ -791,6 +850,18 @@ describe('Tool Execute Integration Tests', () => {
       const parsed = JSON.parse(result);
       expect(Array.isArray(parsed)).toBe(true);
       expect(parsed.length).toBe(0);
+    });
+
+    test('T-10: direct raw execute accepts and ignores stale context_window', async () => {
+      const baseline = await tools.session_search.execute(
+        { query: '' },
+        mockCtx,
+      );
+      const staleExtra = await tools.session_search.execute(
+        { query: '', context_window: 7 } as any,
+        mockCtx,
+      );
+      expect(JSON.parse(staleExtra)).toEqual(JSON.parse(baseline));
     });
   });
 

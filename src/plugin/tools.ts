@@ -833,7 +833,9 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       session_id: z.string().describe('Session ID to read'),
       limit: z.number().optional().describe('Maximum messages to return'),
       offset: z.number().optional().describe('Message offset (0-based)'),
-      exclude_textless_messages: z.boolean().optional().describe('When true, omit messages with no text parts. session_read always returns text only — tool payloads are never included.'),
+      exclude_textless_messages: z.boolean().optional().describe('When true, omit messages whose returned content has no text after applicable filtering. session_read returns text only — tool payloads are never included.'),
+      role: z.enum(['user', 'assistant']).optional().describe('Restrict the source-message window to one stored role. Offset counts role-matched source rows before part filtering; filtered result positions are not session_search message_index.'),
+      exclude_synthetic: z.boolean().optional().describe("When true, omit non-empty text parts whose stored `synthetic` value is exactly true. Current non-exhaustive examples include file/@ expansions, reminders, compaction and branch-closure notices, shell notices, and task-return envelopes; the flag, not the examples, controls. Combine with role:'user' and exclude_textless_messages for non-synthetic user-role text."),
     },
     execute: async (args) => {
       try {
@@ -858,7 +860,6 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       query: z.string().describe('Search query string'),
       session_id: z.string().optional().describe('Search within specific session only'),
       limit: z.number().optional().describe('Maximum results (default from sams.json session_search_max_results; 20 if unset)'),
-      context_window: z.number().optional().describe('Messages before/after each match'),
       project: z.string().optional().describe("Project filter: name, path, UUID, or 'all'. Routes to that project's session indexes."),
     },
     execute: async (args) => {

@@ -966,10 +966,19 @@ export interface SessionReadParams {
   session_id: string;
   limit?: number;
   offset?: number;
-  /** When true, omit messages that have no text parts (e.g., tool-only messages).
+  /** When true, omit messages whose returned content has no text after applicable
+   *  filtering (e.g., tool-only or synthetic-only messages).
    *  session_read always returns only text content — tool-call/tool-result payloads
    *  are never included. Mixed text+tool messages include only their text parts. */
   exclude_textless_messages?: boolean;
+  /** Restrict the source-message window to one stored role. Omit for both.
+   *  Offset counts role-matched source rows before part filtering. Any filtered
+   *  result-array position must not be treated as session_search `message_index`. */
+  role?: 'user' | 'assistant';
+  /** When true, omit non-empty text parts whose stored `synthetic` value is exactly
+   *  true. Part-level: mixed messages retain their non-synthetic text. Combine with
+   *  role:'user' and exclude_textless_messages for non-synthetic user-role text. */
+  exclude_synthetic?: boolean;
 }
 
 /** Single message from session_read */
@@ -979,7 +988,12 @@ export interface SessionMessage {
   timestamp: string;
   content: string;
   agent?: string;
+  /** Model ID from the stored role's canonical path: user `model.modelID`,
+   *  assistant top-level `modelID`. */
   model?: string;
+  /** True when the message carried at least one non-empty text part whose stored
+   *  `synthetic` value was exactly true. Emitted only when exclude_synthetic is true. */
+  has_synthetic?: boolean;
 }
 
 /** Input for session_search tool */
@@ -987,7 +1001,6 @@ export interface SessionSearchParams {
   query: string;
   session_id?: string;
   limit?: number;
-  context_window?: number;
   /** Project filter: name, path, UUID, or 'all'. Defaults to current project. (CP-037) */
   project?: string;
 }
@@ -996,7 +1009,9 @@ export interface SessionSearchParams {
 export interface SessionSearchResult {
   session_id: string;
   /** 0-based chronological position of the message within the session.
-   *  Maps to session_read offset for surrounding context retrieval.
+   *  Maps to session_read offset only for an unfiltered read. Any read that changes
+   *  the returned result set can omit or renumber result-array positions; do not treat
+   *  those positions as message_index.
    *  NOT an OpenCode message UUID. */
   message_index: number;
   role: string;

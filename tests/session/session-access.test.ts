@@ -253,6 +253,71 @@ describe('resolveOpenCodeProjectId', () => {
 
 // ─── session_read ──────────────────────────────────────────────
 
+const CP069_SESSION_ID = 'ses_cp069_isolated';
+
+interface Cp069PartFixture {
+  id: string;
+  data: Record<string, unknown>;
+  time?: number;
+}
+
+interface Cp069MessageFixture {
+  id: string;
+  role: string;
+  time: number;
+  data?: Record<string, unknown>;
+  parts?: Cp069PartFixture[];
+}
+
+/** Build a local CP-069 fixture without changing the shared S1-S4 seeds. */
+function withCp069Session<T>(
+  rows: Cp069MessageFixture[],
+  run: (db: Database) => T,
+): T {
+  const db = createOpenCodeTestDb();
+  const firstTime = rows[0]?.time ?? 1_000;
+  const lastTime = rows.at(-1)?.time ?? firstTime;
+  db.prepare('INSERT INTO project (id, worktree) VALUES (?, ?)')
+    .run('proj_cp069', '/test/cp069');
+  db.prepare(
+    'INSERT INTO session (id, project_id, parent_id, title, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run(CP069_SESSION_ID, 'proj_cp069', null, 'CP-069 isolated fixture', firstTime, lastTime);
+
+  const insertMessage = db.prepare(
+    'INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)',
+  );
+  const insertPart = db.prepare(
+    'INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)',
+  );
+
+  for (const row of rows) {
+    insertMessage.run(
+      row.id,
+      CP069_SESSION_ID,
+      row.time,
+      row.time,
+      JSON.stringify({ role: row.role, ...row.data }),
+    );
+    for (const part of row.parts ?? []) {
+      const partTime = part.time ?? row.time;
+      insertPart.run(
+        part.id,
+        row.id,
+        CP069_SESSION_ID,
+        partTime,
+        partTime,
+        JSON.stringify(part.data),
+      );
+    }
+  }
+
+  try {
+    return run(db);
+  } finally {
+    db.close();
+  }
+}
+
 describe('session_read', () => {
   test('reads messages in chronological order', () => {
     const messages = sessionRead(sessionDb, { session_id: SESSION_IDS.S1 });
@@ -288,7 +353,7 @@ describe('session_read', () => {
     expect(assistantMsg.model).toBe('claude-sonnet-4-20250514');
   });
 
-  test('user messages have no agent or model', () => {
+  test('shared S1 fixture user without model metadata has no agent or model', () => {
     const messages = sessionRead(sessionDb, { session_id: SESSION_IDS.S1 });
     const userMsg = messages.find(m => m.message_id === 'msg_001')!;
     expect(userMsg.agent).toBeUndefined();
@@ -388,6 +453,341 @@ describe('session_read', () => {
       offset: 100,
     });
     expect(messages).toEqual([]);
+  });
+});
+
+describe('session_read CP-069 isolated behavior', () => {
+  test('T-1/T-1b: default and false filters preserve content and omit has_synthetic', () => {
+    withCp069Session([
+      {
+        id: 'msg_default_user', role: 'user', time: 1_000,
+        data: { model: { modelID: 'expected-user-model' } },
+        parts: [
+          { id: 'part_default_authored', data: { type: 'text', text: 'caller prose' } },
+          { id: 'part_default_file', data: { type: 'text', text: 'file expansion', synthetic: true } },
+        ],
+      },
+      {
+        id: 'msg_default_assistant', role: 'assistant', time: 2_000,
+        data: { agent: 'build', modelID: 'expected-assistant-model' },
+        parts: [{ id: 'part_default_assistant', data: { type: 'text', text: 'assistant reply' } }],
+      },
+    ], (db) => {
+      const baseline = sessionRead(db, { session_id: CP069_SESSION_ID });
+      const explicitFalse = sessionRead(db, {
+        session_id: CP069_SESSION_ID,
+        exclude_synthetic: false,
+      });
+
+      const baselineWithoutModel = baseline.map((message) => {
+        const copy = { ...message };
+        delete copy.model;
+        return copy;
+      });
+      expect(baselineWithoutModel).toEqual([
+        {
+          message_id: 'msg_default_user',
+          role: 'user',
+          timestamp: new Date(1_000).toISOString(),
+          content: 'caller prose\nfile expansion',
+          agent: undefined,
+        },
+        {
+          message_id: 'msg_default_assistant',
+          role: 'assistant',
+          timestamp: new Date(2_000).toISOString(),
+          content: 'assistant reply',
+          agent: 'build',
+        },
+      ]);
+      expect(explicitFalse).toEqual(baseline);
+      for (const result of [...baseline, ...explicitFalse]) {
+        expect(Object.hasOwn(result, 'has_synthetic')).toBe(false);
+      }
+    });
+  });
+
+  test('T-2: role is applied before limit and offset count role-matched source rows', () => {
+    withCp069Session([
+      { id: 'msg_role_u1', role: 'user', time: 1_000, parts: [{ id: 'part_role_u1', data: { type: 'text', text: 'u1' } }] },
+      { id: 'msg_role_a1', role: 'assistant', time: 2_000, parts: [{ id: 'part_role_a1', data: { type: 'text', text: 'a1' } }] },
+      { id: 'msg_role_u2', role: 'user', time: 3_000, parts: [{ id: 'part_role_u2', data: { type: 'text', text: 'u2' } }] },
+      { id: 'msg_role_a2', role: 'assistant', time: 4_000, parts: [{ id: 'part_role_a2', data: { type: 'text', text: 'a2' } }] },
+    ], (db) => {
+      expect(sessionRead(db, { session_id: CP069_SESSION_ID }).map(m => m.message_id))
+        .toEqual(['msg_role_u1', 'msg_role_a1', 'msg_role_u2', 'msg_role_a2']);
+      expect(sessionRead(db, { session_id: CP069_SESSION_ID, role: 'user' }).map(m => m.message_id))
+        .toEqual(['msg_role_u1', 'msg_role_u2']);
+      expect(sessionRead(db, { session_id: CP069_SESSION_ID, role: 'assistant' }).map(m => m.message_id))
+        .toEqual(['msg_role_a1', 'msg_role_a2']);
+      expect(sessionRead(db, {
+        session_id: CP069_SESSION_ID,
+        role: 'user',
+        offset: 1,
+        limit: 1,
+      }).map(m => m.message_id)).toEqual(['msg_role_u2']);
+    });
+  });
+
+  test('T-3/T-5: strict part filtering preserves mixed prose and reports eligible synthetic text', () => {
+    withCp069Session([
+      {
+        id: 'msg_mixed', role: 'user', time: 1_000,
+        parts: [
+          { id: 'part_mixed_authored', data: { type: 'text', text: 'keep authored' } },
+          { id: 'part_mixed_synthetic', data: { type: 'text', text: 'drop expansion', synthetic: true } },
+        ],
+      },
+      {
+        id: 'msg_plain', role: 'user', time: 2_000,
+        parts: [{ id: 'part_plain', data: { type: 'text', text: 'keep plain' } }],
+      },
+    ], (db) => {
+      const baseline = sessionRead(db, { session_id: CP069_SESSION_ID });
+      expect(baseline[0].content).toBe('keep authored\ndrop expansion');
+
+      const filtered = sessionRead(db, {
+        session_id: CP069_SESSION_ID,
+        exclude_synthetic: true,
+      });
+      expect(filtered.map(m => m.content)).toEqual(['keep authored', 'keep plain']);
+      expect(filtered.map(m => m.has_synthetic)).toEqual([true, false]);
+      expect(filtered.every(m => Object.hasOwn(m, 'has_synthetic'))).toBe(true);
+    });
+  });
+
+  test('T-4: synthetic-only returned content is empty, then textless filtering omits it', () => {
+    withCp069Session([
+      {
+        id: 'msg_synthetic_only', role: 'user', time: 1_000,
+        parts: [{ id: 'part_synthetic_only', data: { type: 'text', text: 'drop me', synthetic: true } }],
+      },
+      {
+        id: 'msg_positive_control', role: 'user', time: 2_000,
+        parts: [{ id: 'part_positive_control', data: { type: 'text', text: 'keep me' } }],
+      },
+    ], (db) => {
+      const retainedEmpty = sessionRead(db, {
+        session_id: CP069_SESSION_ID,
+        exclude_synthetic: true,
+      });
+      expect(retainedEmpty.map(m => [m.message_id, m.content, m.has_synthetic])).toEqual([
+        ['msg_synthetic_only', '', true],
+        ['msg_positive_control', 'keep me', false],
+      ]);
+
+      const omitted = sessionRead(db, {
+        session_id: CP069_SESSION_ID,
+        exclude_synthetic: true,
+        exclude_textless_messages: true,
+      });
+      expect(omitted.map(m => m.message_id)).toEqual(['msg_positive_control']);
+    });
+  });
+
+  test('T-6: objective read keeps non-synthetic user text across realistic producer shapes', () => {
+    withCp069Session([
+      {
+        id: 'msg_objective_mixed', role: 'user', time: 1_000,
+        parts: [
+          { id: 'part_objective_caller', data: { type: 'text', text: 'caller instruction' } },
+          { id: 'part_objective_file', data: { type: 'text', text: 'file expansion', synthetic: true } },
+        ],
+      },
+      { id: 'msg_objective_compaction', role: 'user', time: 2_000, parts: [{ id: 'part_objective_compaction', data: { type: 'text', text: 'compaction continuation', synthetic: true } }] },
+      { id: 'msg_objective_task', role: 'user', time: 3_000, parts: [{ id: 'part_objective_task', data: { type: 'text', text: 'ordinary task return', synthetic: true } }] },
+      { id: 'msg_objective_closure', role: 'user', time: 4_000, parts: [{ id: 'part_objective_closure', data: { type: 'text', text: 'branch closure', synthetic: true } }] },
+      { id: 'msg_objective_followup', role: 'user', time: 5_000, parts: [{ id: 'part_objective_followup', data: { type: 'text', text: 'caller follow-up' } }] },
+      { id: 'msg_objective_assistant', role: 'assistant', time: 6_000, parts: [{ id: 'part_objective_assistant', data: { type: 'text', text: 'assistant reply' } }] },
+    ], (db) => {
+      const filtered = sessionRead(db, {
+        session_id: CP069_SESSION_ID,
+        role: 'user',
+        exclude_synthetic: true,
+        exclude_textless_messages: true,
+      });
+      expect(filtered.map(m => [m.message_id, m.content])).toEqual([
+        ['msg_objective_mixed', 'caller instruction'],
+        ['msg_objective_followup', 'caller follow-up'],
+      ]);
+      const joined = filtered.map(m => m.content).join('\n');
+      expect(joined).toContain('caller instruction');
+      expect(joined).not.toContain('file expansion');
+      expect(joined).not.toContain('compaction continuation');
+      expect(joined).not.toContain('ordinary task return');
+      expect(joined).not.toContain('branch closure');
+      expect(joined).not.toContain('assistant reply');
+    });
+  });
+
+  test('T-7: equal-time read order mirrors the indexer id tie-break fixture', () => {
+    const sameTime = 7_000;
+    withCp069Session([
+      { id: 'msg_cp059_b', role: 'user', time: sameTime, parts: [{ id: 'part_cp059_b_read', data: { type: 'text', text: 'same timestamp B' } }] },
+      { id: 'msg_cp059_a', role: 'user', time: sameTime, parts: [{ id: 'part_cp059_a_read', data: { type: 'text', text: 'same timestamp A' } }] },
+    ], (db) => {
+      expect(sessionRead(db, { session_id: CP069_SESSION_ID }).map(m => m.message_id))
+        .toEqual(['msg_cp059_a', 'msg_cp059_b']);
+    });
+  });
+
+  test('T-8: core raw-role matrix fails closed and non-boolean synthetic input is inert', () => {
+    withCp069Session([
+      {
+        id: 'msg_raw_user', role: 'user', time: 1_000,
+        parts: [
+          { id: 'part_raw_authored', data: { type: 'text', text: 'authored' } },
+          { id: 'part_raw_synthetic', data: { type: 'text', text: 'synthetic', synthetic: true } },
+        ],
+      },
+      { id: 'msg_raw_assistant', role: 'assistant', time: 2_000, parts: [{ id: 'part_raw_assistant', data: { type: 'text', text: 'assistant' } }] },
+    ], (db) => {
+      expect(sessionRead(db, { session_id: CP069_SESSION_ID }).length).toBe(2);
+      expect(sessionRead(db, { session_id: CP069_SESSION_ID, role: 'user' }).map(m => m.message_id))
+        .toEqual(['msg_raw_user']);
+      expect(sessionRead(db, { session_id: CP069_SESSION_ID, role: 'assistant' }).map(m => m.message_id))
+        .toEqual(['msg_raw_assistant']);
+
+      const invalidRoles: unknown[] = [
+        null,
+        'invalid-role',
+        "' OR 1=1 --",
+        7,
+        ['user'],
+        { role: 'user' },
+      ];
+      for (const role of invalidRoles) {
+        expect(sessionRead(db, { session_id: CP069_SESSION_ID, role } as any)).toEqual([]);
+      }
+
+      const nonBoolean = sessionRead(db, {
+        session_id: CP069_SESSION_ID,
+        exclude_synthetic: 'false',
+      } as any);
+      expect(nonBoolean.find(m => m.message_id === 'msg_raw_user')!.content)
+        .toBe('authored\nsynthetic');
+      expect(Object.hasOwn(nonBoolean[0], 'has_synthetic')).toBe(false);
+    });
+  });
+
+  test('T-9: model metadata is selected only from the stored role canonical path', () => {
+    withCp069Session([
+      {
+        id: 'msg_model_user', role: 'user', time: 1_000,
+        data: { model: { modelID: 'expected-user' }, modelID: 'wrong-assistant' },
+        parts: [{ id: 'part_model_user', data: { type: 'text', text: 'user' } }],
+      },
+      {
+        id: 'msg_model_assistant', role: 'assistant', time: 2_000,
+        data: { modelID: 'expected-assistant', model: { modelID: 'wrong-user' } },
+        parts: [{ id: 'part_model_assistant', data: { type: 'text', text: 'assistant' } }],
+      },
+      {
+        id: 'msg_model_missing', role: 'user', time: 3_000,
+        data: { modelID: 'wrong-only' },
+        parts: [{ id: 'part_model_missing', data: { type: 'text', text: 'missing' } }],
+      },
+    ], (db) => {
+      const results = sessionRead(db, { session_id: CP069_SESSION_ID });
+      expect(results.find(m => m.message_id === 'msg_model_user')!.model).toBe('expected-user');
+      expect(results.find(m => m.message_id === 'msg_model_assistant')!.model).toBe('expected-assistant');
+      expect(results.find(m => m.message_id === 'msg_model_missing')!.model).toBeUndefined();
+    });
+  });
+
+  test('T-12: quiescent message_count upper bound reads more than 100 role rows', () => {
+    const rows: Cp069MessageFixture[] = [];
+    for (let i = 0; i < 101; i++) {
+      const suffix = String(i).padStart(3, '0');
+      rows.push({
+        id: `msg_bulk_user_${suffix}`,
+        role: 'user',
+        time: 1_000 + i,
+        parts: [{ id: `part_bulk_user_${suffix}`, data: { type: 'text', text: `user ${suffix}` } }],
+      });
+    }
+    rows.push({
+      id: 'msg_bulk_assistant', role: 'assistant', time: 2_000,
+      parts: [{ id: 'part_bulk_assistant', data: { type: 'text', text: 'assistant control' } }],
+    });
+    rows.push({
+      id: 'msg_bulk_system', role: 'system', time: 2_001,
+      parts: [{ id: 'part_bulk_system', data: { type: 'text', text: 'system control' } }],
+    });
+
+    withCp069Session(rows, (db) => {
+      const defaultPage = sessionRead(db, { session_id: CP069_SESSION_ID, role: 'user' });
+      expect(defaultPage.length).toBe(100);
+
+      const info = sessionInfo(db, { session_id: CP069_SESSION_ID });
+      expect(info).not.toBeNull();
+      expect(info!.message_count).toBe(103);
+      const complete = sessionRead(db, {
+        session_id: CP069_SESSION_ID,
+        role: 'user',
+        exclude_synthetic: true,
+        exclude_textless_messages: true,
+        offset: 0,
+        limit: info!.message_count,
+      });
+      expect(complete.length).toBe(101);
+      expect(info!.message_count).toBeGreaterThan(complete.length);
+      expect(complete.at(-1)!.message_id).toBe('msg_bulk_user_100');
+    });
+  });
+
+  test('T-13: an empty filtered page does not imply source exhaustion', () => {
+    withCp069Session([
+      {
+        id: 'msg_page_synthetic', role: 'user', time: 1_000,
+        parts: [{ id: 'part_page_synthetic', data: { type: 'text', text: 'drop page', synthetic: true } }],
+      },
+      {
+        id: 'msg_page_later', role: 'user', time: 2_000,
+        parts: [{ id: 'part_page_later', data: { type: 'text', text: 'later survives' } }],
+      },
+    ], (db) => {
+      const firstPage = sessionRead(db, {
+        session_id: CP069_SESSION_ID,
+        role: 'user',
+        limit: 1,
+        offset: 0,
+        exclude_synthetic: true,
+        exclude_textless_messages: true,
+      });
+      const secondPage = sessionRead(db, {
+        session_id: CP069_SESSION_ID,
+        role: 'user',
+        limit: 1,
+        offset: 1,
+        exclude_synthetic: true,
+        exclude_textless_messages: true,
+      });
+      expect(firstPage).toEqual([]);
+      expect(secondPage.map(m => [m.message_id, m.content]))
+        .toEqual([['msg_page_later', 'later survives']]);
+    });
+  });
+
+  test('T-14: empty synthetic text neither contributes content nor sets has_synthetic', () => {
+    withCp069Session([
+      {
+        id: 'msg_empty_synthetic', role: 'user', time: 1_000,
+        parts: [
+          { id: 'part_empty_synthetic', data: { type: 'text', text: '', synthetic: true } },
+          { id: 'part_empty_positive', data: { type: 'text', text: 'surviving text' } },
+        ],
+      },
+    ], (db) => {
+      const results = sessionRead(db, {
+        session_id: CP069_SESSION_ID,
+        exclude_synthetic: true,
+        exclude_textless_messages: true,
+      });
+      expect(results).toHaveLength(1);
+      expect(results[0].content).toBe('surviving text');
+      expect(results[0].has_synthetic).toBe(false);
+    });
   });
 });
 

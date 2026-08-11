@@ -509,7 +509,11 @@ export function sessionList(
  * Read messages from a session (§5.8 session_read).
  * Queries OpenCode's message + part tables.
  * Extracts role from message.data, text from part.data (type='text').
- * Supports pagination (offset/limit) and exclude_textless_messages.
+ * Supports SQL-window pagination, role selection, and part-level content filtering.
+ * Offset counts role-matched source rows before part filtering; filtered pages can be
+ * short or empty without proving exhaustion. For an unchanged, quiescent session,
+ * session_info.message_count is a safe complete-read limit from offset 0. The calls
+ * do not share an atomic snapshot, so active-session callers repeat after quiescence.
  *
  * @param sessionDb - Read-only OpenCode session database connection
  * @param params - Session ID, pagination, and filter parameters
@@ -523,6 +527,12 @@ export function sessionRead(
   const offset = params.offset ?? 0;
 
   try {
+    const rawRole: unknown = (params as unknown as { role?: unknown }).role;
+    let requestedRole: 'user' | 'assistant' | undefined;
+    if (rawRole === undefined) requestedRole = undefined;
+    else if (rawRole === 'user' || rawRole === 'assistant') requestedRole = rawRole;
+    else return [];
+
     // Get messages for the session, ordered chronologically
     // Filter to user/assistant roles only
     const messageSql = `
@@ -533,13 +543,17 @@ export function sessionRead(
         m.time_created
       FROM message m
       WHERE m.session_id = ?
-        AND json_extract(m.data, '$.role') IN ('user', 'assistant')
-      ORDER BY m.time_created ASC
+        AND json_extract(m.data, '$.role') IN (?, ?)
+      ORDER BY m.time_created ASC, m.id ASC
       LIMIT ? OFFSET ?
     `;
 
-    const messages = sessionDb.query<MessageRow, [string, number, number]>(messageSql)
-      .all(params.session_id, limit, offset);
+    // One bound value per slot: a requested role fills both; omission admits both.
+    const roleA = requestedRole ?? 'user';
+    const roleB = requestedRole ?? 'assistant';
+
+    const messages = sessionDb.query<MessageRow, [string, string, string, number, number]>(messageSql)
+      .all(params.session_id, roleA, roleB, limit, offset);
 
     if (messages.length === 0) return [];
 
@@ -562,7 +576,7 @@ export function sessionRead(
     const results: SessionMessage[] = [];
 
     for (const msg of messages) {
-      let msgData: { role?: string; agent?: string; modelID?: string };
+      let msgData: { role?: string; agent?: string; modelID?: string; model?: { modelID?: string } };
       try {
         msgData = JSON.parse(msg.data);
       } catch {
@@ -575,23 +589,29 @@ export function sessionRead(
       // Gather text content from parts
       const parts = partQuery.all(msg.id, msg.session_id);
       const textParts: string[] = [];
+      let hasSynthetic = false;
 
       for (const part of parts) {
         try {
           const partData = JSON.parse(part.data);
-          if (partData.type === 'text' && partData.text) {
-            textParts.push(partData.text);
-          }
+          if (partData.type !== 'text' || !partData.text) continue;
+          const isSynthetic = partData.synthetic === true;
+          if (isSynthetic) hasSynthetic = true;
+          if (isSynthetic && params.exclude_synthetic === true) continue;
+          textParts.push(partData.text);
         } catch {
           // Skip malformed part data
         }
       }
 
-      // Skip messages with no text parts when exclude_textless_messages is set
+      // Apply textless filtering to returned content after applicable part filtering.
       if (textParts.length === 0 && params.exclude_textless_messages) continue;
 
       const content = textParts.join('\n');
       const timestamp = new Date(msg.time_created).toISOString();
+      const model = role === 'user'
+        ? msgData.model?.modelID || undefined
+        : msgData.modelID || undefined;
 
       results.push({
         message_id: msg.id,
@@ -599,7 +619,9 @@ export function sessionRead(
         timestamp,
         content,
         agent: msgData.agent || undefined,
-        model: msgData.modelID || undefined,
+        model,
+        // Emitted only when synthetic filtering is on, so unfiltered callers see no new field.
+        ...(params.exclude_synthetic === true ? { has_synthetic: hasSynthetic } : {}),
       });
     }
 
