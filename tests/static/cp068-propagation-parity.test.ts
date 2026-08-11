@@ -251,7 +251,7 @@ describe('CP-068 SS16 internal exact-text corpus', () => {
       STATE_MODEL_ROOT,
       'Artifacts_Agents',
       'proposal',
-      'pending',
+      'archived',
       'CP-068-partner-role-normalization.md',
     ));
     const sectionIndex = cp.indexOf('## 16. Exact Prompt/Skill Text — Normative');
