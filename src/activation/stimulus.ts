@@ -23,6 +23,7 @@ import type {
   Turn,
   ActivationMode,
 } from '../types.js';
+import { ENTRY_TYPES, isActiveEntryType } from '../types.js';
 import {
   ACTIVATION_KEYWORD_WINDOW,
   SEMANTIC_CANDIDATE_LIMIT,
@@ -32,6 +33,8 @@ import {
 } from '../constants.js';
 import { sanitizeFTS5Query, buildFTS5MatchExpr } from '../utils/fts5.js';
 import { samsDebug } from '../core/debug.js';
+
+const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
 // ─── Internal Types ──────────────────────────────────────────
 
@@ -119,8 +122,7 @@ interface CriticalRow {
 
 /**
  * Strip SAMS injection markers from text to prevent feedback loops (§6.11.1).
- * Removes <sams:state>...</sams:state>, <sams:activation>...</sams:activation>,
- * <sams:retrieved>...</sams:retrieved> blocks including their content.
+ * Removes any paired <sams:*>...</sams:*> block, including its content.
  */
 export function stripSAMSMarkers(text: string): string {
   return text.replace(/<sams:\w+[^>]*>[\s\S]*?<\/sams:\w+>/g, '');
@@ -314,6 +316,7 @@ export async function detectStimulusFromTurns(
       JOIN state_entries se ON se.id = state_entries_fts.rowid
       WHERE state_entries_fts MATCH ?
         AND se.invalid_at IS NULL
+        AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
         AND se.injection_priority IN ('ALWAYS_LOADED', 'SEARCH_AVAILABLE')
         AND se.epistemic_status NOT IN ('eliminated', 'superseded')
         AND NOT EXISTS (
@@ -337,7 +340,7 @@ export async function detectStimulusFromTurns(
       ftsRows = [];
     }
 
-    for (const row of ftsRows) {
+    for (const row of ftsRows.filter(row => isActiveEntryType(row.type))) {
       candidateMap.set(row.id, { row, sources: new Set(['keyword']), cosineSim: 0.0 });
     }
   }
@@ -361,6 +364,7 @@ export async function detectStimulusFromTurns(
             FROM vec_state_entries vse
             JOIN state_entries se ON se.id = vse.rowid
             WHERE se.invalid_at IS NULL
+              AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
               AND se.injection_priority IN ('ALWAYS_LOADED', 'SEARCH_AVAILABLE')
               AND se.epistemic_status NOT IN ('eliminated', 'superseded')
               AND se.id NOT IN (${excludeIds})
@@ -380,7 +384,7 @@ export async function detectStimulusFromTurns(
               embedding, sessionState.session_id, embedding, SEMANTIC_CANDIDATE_LIMIT,
             ) as SemanticRow[];
 
-            for (const row of semanticRows) {
+            for (const row of semanticRows.filter(row => isActiveEntryType(row.type))) {
               if (row.cosine_similarity >= SEMANTIC_COSINE_THRESHOLD) {
                 if (candidateMap.has(row.id)) {
                   candidateMap.get(row.id)!.sources.add('semantic');
@@ -425,6 +429,7 @@ export async function detectStimulusFromTurns(
       WHERE se.subject_type = ?
         AND se.subject_id = ?
         AND se.invalid_at IS NULL
+        AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
         AND se.injection_priority IN ('ALWAYS_LOADED', 'SEARCH_AVAILABLE')
         AND se.epistemic_status NOT IN ('eliminated', 'superseded')
         AND se.id NOT IN (${excludeSubjectIds})
@@ -442,7 +447,7 @@ export async function detectStimulusFromTurns(
       subject_type, subject_id, sessionState.session_id,
     ) as CandidateRow[];
 
-    for (const row of subjectRows) {
+    for (const row of subjectRows.filter(row => isActiveEntryType(row.type))) {
       if (candidateMap.has(row.id)) {
         candidateMap.get(row.id)!.sources.add('subject');
       } else {
@@ -455,6 +460,7 @@ export async function detectStimulusFromTurns(
   const candidates: StimulusCandidate[] = [];
 
   for (const [, { row, sources, cosineSim }] of candidateMap) {
+    if (!isActiveEntryType(row.type)) continue;
     const triggerMatch = checkTriggerMatch(row.triggers, stimulusTextLower);
     const subjectMatch = row.subject_id
       ? stimulusTextLower.includes(row.subject_id.toLowerCase())
@@ -518,6 +524,7 @@ export function detectStimulus(
     JOIN state_entries se ON se.id = state_entries_fts.rowid
     WHERE state_entries_fts MATCH ?
       AND se.invalid_at IS NULL
+      AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
       AND se.injection_priority IN ('ALWAYS_LOADED', 'SEARCH_AVAILABLE')
       AND se.epistemic_status NOT IN ('eliminated', 'superseded')
       AND NOT EXISTS (
@@ -539,7 +546,7 @@ export function detectStimulus(
   }
 
   const candidateMap = new Map<number, { row: CandidateRow; sources: Set<string> }>();
-  for (const row of ftsRows) {
+  for (const row of ftsRows.filter(row => isActiveEntryType(row.type))) {
     candidateMap.set(row.id, { row, sources: new Set(['keyword']) });
   }
 
@@ -556,6 +563,7 @@ export function detectStimulus(
       WHERE se.subject_type = ?
         AND se.subject_id = ?
         AND se.invalid_at IS NULL
+        AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
         AND se.injection_priority IN ('ALWAYS_LOADED', 'SEARCH_AVAILABLE')
         AND se.epistemic_status NOT IN ('eliminated', 'superseded')
         AND NOT EXISTS (
@@ -572,7 +580,7 @@ export function detectStimulus(
       subject_type, subject_id, sessionState.session_id,
     ) as CandidateRow[];
 
-    for (const row of subjectRows) {
+    for (const row of subjectRows.filter(row => isActiveEntryType(row.type))) {
       if (candidateMap.has(row.id)) {
         candidateMap.get(row.id)!.sources.add('subject');
       } else {
@@ -584,6 +592,7 @@ export function detectStimulus(
   // Compute trigger_match and subject_match
   const candidates: StimulusCandidate[] = [];
   for (const [, { row, sources }] of candidateMap) {
+    if (!isActiveEntryType(row.type)) continue;
     const triggerMatch = checkTriggerMatch(row.triggers, messageTextLower);
     const subjectMatch = row.subject_id
       ? messageTextLower.includes(row.subject_id.toLowerCase())
@@ -625,12 +634,21 @@ function findSubjectsInText(
   messageTextLower: string,
 ): { subject_type: string; subject_id: string }[] {
   const rows = db.prepare(`
-    SELECT DISTINCT subject_type, subject_id FROM state_entries
+    SELECT DISTINCT subject_type, subject_id, type FROM state_entries
     WHERE subject_id IS NOT NULL AND invalid_at IS NULL
+      AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
       AND epistemic_status NOT IN ('eliminated', 'superseded')
-  `).all() as { subject_type: string; subject_id: string }[];
+  `).all() as { subject_type: string; subject_id: string; type: string }[];
 
-  return rows.filter(r => messageTextLower.includes(r.subject_id.toLowerCase()));
+  const activeSubjects = rows
+    .filter(r => isActiveEntryType(r.type))
+    .filter(r => messageTextLower.includes(r.subject_id.toLowerCase()))
+    .map(({ subject_type, subject_id }) => ({ subject_type, subject_id }));
+
+  // Selecting raw type for runtime validation can duplicate a subject shared by active types.
+  return [...new Map(
+    activeSubjects.map(subject => [`${subject.subject_type}\0${subject.subject_id}`, subject]),
+  ).values()];
 }
 
 // ─── Trigger Matching ───────────────────────────────────────
@@ -686,6 +704,7 @@ export function checkCriticalEntries(
     WHERE (se.foundational = 1 OR se.injection_priority = 'ALWAYS_LOADED')
       AND se.modified_at > ?
       AND se.invalid_at IS NULL
+      AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
       AND se.epistemic_status NOT IN ('eliminated', 'superseded')
       AND NOT EXISTS (
         SELECT 1 FROM injection_log il
@@ -700,7 +719,7 @@ export function checkCriticalEntries(
 
   const rows = db.prepare(sql).all(lastCheck, sessionState.session_id) as CriticalRow[];
 
-  return rows.map(row => ({
+  return rows.filter(row => isActiveEntryType(row.type)).map(row => ({
     entry_id: row.entry_id,
     title: row.title,
     type: row.type,

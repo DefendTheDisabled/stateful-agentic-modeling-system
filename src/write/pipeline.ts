@@ -11,6 +11,7 @@
 
 import { Database } from 'bun:sqlite';
 import type { WriteInput, WriteOutput, EmbeddingProvider, SessionContext, EntryType, InjectionPriority } from '../types.js';
+import { ENTRY_TYPES, assertActiveEntryType } from '../types.js';
 import {
   DEFAULT_CONFIDENCE,
   STORAGE_STRENGTH_CAP,
@@ -65,7 +66,7 @@ export async function processWritePipeline(
   if (!input.type) {
     throw new ValidationError('type is required', 'type');
   }
-  assertAssignableType(input.type);
+  assertActiveEntryType(input.type);
   if (!input.content || input.content.trim().length === 0) {
     throw new ValidationError('content is required and must be non-empty', 'content');
   }
@@ -73,12 +74,13 @@ export async function processWritePipeline(
   let sourceId: number | null = null;
   if (input.source_entry_id) {
     const [resolved] = resolveEntryIds(db, [input.source_entry_id]);
-    const sourceRow = db.query<{ id: number }, [string]>(
-      `SELECT id FROM state_entries WHERE entry_id = ?`
+    const sourceRow = db.query<{ id: number; type: string }, [string]>(
+      `SELECT id, type FROM state_entries WHERE entry_id = ?`
     ).get(resolved);
     if (!sourceRow) {
       throw new ValidationError(`source_entry_id not found: ${input.source_entry_id}`, 'source_entry_id');
     }
+    assertActiveEntryType(sourceRow.type, 'source_entry_id');
     sourceId = sourceRow.id;
   }
 
@@ -131,12 +133,13 @@ export async function processWritePipeline(
   const contentHash = await computeSHA256(normalized);
 
   // ─── Step 8: Check for exact hash match (hash-first AUDN) ────
-  const hashMatch = db.query<{ id: number; entry_id: string; title: string | null; version: number }, [string]>(
-    `SELECT id, entry_id, title, version FROM state_entries
+  const hashMatch = db.query<{ id: number; entry_id: string; title: string | null; version: number; type: string }, [string]>(
+    `SELECT id, entry_id, title, version, type FROM state_entries
      WHERE content_hash = ? AND invalid_at IS NULL LIMIT 1`
   ).get(contentHash);
 
   if (hashMatch && !input.skip_audn) {
+    assertActiveEntryType(hashMatch.type);
     // REINFORCE existing entry without computing embedding (HM-02-002)
     samsDebug.info('write', 'Write pipeline result', { action: 'REINFORCE', entryId: hashMatch.entry_id, type: input.type, title: (title ?? '').substring(0, 60) });
     return reinforceEntry(db, hashMatch.id, hashMatch.entry_id, hashMatch.title,
@@ -440,18 +443,6 @@ function logAudit(
 }
 
 /**
- * Reject agent-assigned output types that are system-reserved.
- */
-function assertAssignableType(type: EntryType | string): void {
-  if (type === 'context_consolidated') {
-    throw new ValidationError(
-      'context_consolidated is system-reserved and cannot be assigned through governed write tools',
-      'type',
-    );
-  }
-}
-
-/**
  * Derive foundational flag from type (§4.4).
  */
 function deriveFoundational(type: EntryType | string): 0 | 1 {
@@ -537,7 +528,6 @@ function deriveSection(type: string): string {
     decision: 'decisions',
     constraint: 'constraints',
     agent_state: 'agent-state',
-    context_consolidated: 'consolidated',
     todo: 'todos',
     observation: 'observations',
     guide: 'guides',
@@ -560,7 +550,6 @@ function deriveInjectionPriority(type: EntryType | string, section: string): Inj
   if (type === 'constraint') return 'ALWAYS_LOADED';
   if (type === 'working_model' && section === 'summary') return 'ALWAYS_LOADED';
   if (type === 'project_state' && section === 'active_context') return 'ALWAYS_LOADED';
-  if (type === 'context_consolidated') return 'ARCHIVE';
   return 'SEARCH_AVAILABLE';
 }
 
@@ -570,10 +559,13 @@ function deriveInjectionPriority(type: EntryType | string, section: string): Inj
  * - For projects with <20 entries: frequency-based top terms
  */
 function generateAutoTags(db: Database, content: string): { tags: string[]; source: string } {
+  const activeTypePlaceholders = ENTRY_TYPES.map(() => '?').join(', ');
+
   // Count current entries
-  const countRow = db.query<{ cnt: number }, []>(
-    `SELECT COUNT(*) as cnt FROM state_entries WHERE invalid_at IS NULL`
-  ).get();
+  const countRow = db.query<{ cnt: number }, any[]>(
+    `SELECT COUNT(*) as cnt FROM state_entries
+     WHERE invalid_at IS NULL AND type IN (${activeTypePlaceholders})`
+  ).get(...ENTRY_TYPES);
   const totalEntries = countRow?.cnt ?? 0;
 
   // Tokenize content
@@ -605,10 +597,16 @@ function generateAutoTags(db: Database, content: string): { tags: string[]; sour
         // Stem the term to match FTS5's porter ascii tokenizer before vocab lookup.
         // state_entries_fts_vocab stores stemmed forms; unstemmed lookups always miss.
         const stemmedTerm = porterStem(term);
-        // Query document frequency from fts5vocab 'col' mode
-        const dfRow = db.query<{ doc: number }, [string]>(
-          `SELECT doc FROM state_entries_fts_vocab WHERE term = ? AND col = 'content'`
-        ).get(stemmedTerm);
+        // Count active matching content documents from the source rows. The global
+        // fts5vocab aggregate includes physically retained inactive types.
+        const dfRow = db.query<{ doc: number }, any[]>(
+          `SELECT COUNT(DISTINCT se.id) AS doc
+           FROM state_entries_fts
+           JOIN state_entries se ON se.id = state_entries_fts.rowid
+           WHERE state_entries_fts MATCH ?
+             AND se.invalid_at IS NULL
+             AND se.type IN (${activeTypePlaceholders})`
+        ).get(`content : ${stemmedTerm}`, ...ENTRY_TYPES);
         const df = dfRow?.doc ?? 0;
         const idf = Math.log(totalEntries / Math.max(df, 1));
         scored.push({ term, score: tf * idf });
@@ -701,7 +699,6 @@ async function computeSHA256(text: string): Promise<string> {
 
 // Export internals for testing
 export {
-  assertAssignableType,
   deriveSection,
   deriveTitle,
   deriveFoundational,

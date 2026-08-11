@@ -23,6 +23,7 @@
 
 import { Database } from 'bun:sqlite';
 import type { ActivationResult, ActivationCandidate, SessionContext, EmbeddingProvider, Turn, ActivationMode } from '../types.js';
+import { ENTRY_TYPES, isActiveEntryType } from '../types.js';
 import {
   ACTIVATION_BUDGET_MS,
   ACTIVATION_NOTIFICATION_TOKEN_BUDGET,
@@ -34,6 +35,8 @@ import { detectStimulus, detectStimulusFromTurns, checkCriticalEntries, resolveA
 import { scoreActivation, applyGates } from './scoring.js';
 import { samsDebug } from '../core/debug.js';
 import type { ScoredCandidate } from './scoring.js';
+
+const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
 // ─── Main Activation Check ──────────────────────────────────
 
@@ -99,7 +102,8 @@ export async function checkActivation(
   // ─── Step 1: Critical entry monitor (§6.11.0) ─────
   // Runs BEFORE standard activation (HM-06-003). CP-047 Rev 3: gated by
   // critical_monitor_enabled (default ON) — skipped only when the monitor is off.
-  const criticalEntries = monitorEnabled ? checkCriticalEntries(db, sessionState) : [];
+  const criticalEntries = (monitorEnabled ? checkCriticalEntries(db, sessionState) : [])
+    .filter(entry => isActiveEntryType(entry.type));
 
   // CP-047 Rev 3 (R3): advance last_critical_check_at ONLY when the monitor drained
   // (zero pending criticals). Holding the cursor while entries are pending lets the
@@ -120,7 +124,8 @@ export async function checkActivation(
   if (!sessionState.session_injected) {
     if (criticalEntries.length === 0) return null;
 
-    logActivations(db, criticalEntries, sessionState.session_id, 'critical_monitor');
+    if (!validateActivationBatch(db, criticalEntries)) return null;
+    if (!logActivations(db, criticalEntries, sessionState.session_id, 'critical_monitor')) return null;
 
     const notificationText = formatActivationNotification(
       criticalEntries, criticalEntries.length, 'critical_state_change',
@@ -156,6 +161,9 @@ export async function checkActivation(
       stimulusCandidates = detectStimulus(db, allMessages, sessionState);
     }
 
+    // Defense in depth: candidate type is untrusted until narrowed, even when source SQL filters it.
+    stimulusCandidates = stimulusCandidates.filter(candidate => isActiveEntryType(candidate.type));
+
     // Performance check
     if (performance.now() - startTime > ACTIVATION_BUDGET_MS) {
       samsDebug.warn('activation', `Activation check exceeded ${ACTIVATION_BUDGET_MS}ms budget, skipped`);
@@ -189,7 +197,8 @@ export async function checkActivation(
     }
 
     // Apply gates (awareness already in SQL, novelty + threshold gates here)
-    surviving = applyGates(db, scored, sessionState, embeddingProvider, vecAvailable);
+    surviving = applyGates(db, scored, sessionState, embeddingProvider, vecAvailable)
+      .filter(candidate => isActiveEntryType(candidate.type));
 
     // CP-035: Log surviving candidates after all gates
     if (surviving.length > 0) {
@@ -212,7 +221,7 @@ export async function checkActivation(
   const allCandidates: ActivationCandidate[] = [
     ...criticalEntries,
     ...surviving.map(toActivationCandidate),
-  ];
+  ].filter(candidate => isActiveEntryType(candidate.type));
 
   if (allCandidates.length === 0) return null;
 
@@ -230,6 +239,9 @@ export async function checkActivation(
   );
 
   if (included.length === 0) return null;
+
+  // Re-resolve the complete batch before topic derivation, rendering, counters, or logging.
+  if (!validateActivationBatch(db, included)) return null;
 
   // Derive topic from highest-scoring entry.
   // CP-047 Rev 3 (D-R3): a monitor-only notice (no surviving semantic candidates) is a
@@ -253,10 +265,10 @@ export async function checkActivation(
     !criticalEntries.some(c => c.entry_id === e.entry_id),
   );
   if (includedCritical.length > 0) {
-    logActivations(db, includedCritical, sessionState.session_id, 'critical_monitor');
+    if (!logActivations(db, includedCritical, sessionState.session_id, 'critical_monitor')) return null;
   }
   if (includedStandard.length > 0) {
-    logActivations(db, includedStandard, sessionState.session_id, 'activation');
+    if (!logActivations(db, includedStandard, sessionState.session_id, 'activation')) return null;
   }
 
   // ─── Step 6: Track activation count ───────────────
@@ -433,31 +445,67 @@ function logActivations(
   entries: ActivationCandidate[],
   sessionId: string,
   injectionType: 'activation' | 'critical_monitor',
-): void {
+): boolean {
+  if (!validateActivationBatch(db, entries)) return false;
+
+  const resolved = new Map<string, number>();
+  const lookup = db.prepare<{ id: number; type: string }, [string]>(
+    'SELECT id, type FROM state_entries WHERE entry_id = ?'
+  );
+  for (const entry of entries) {
+    const row = lookup.get(entry.entry_id);
+    if (!row || !isActiveEntryType(row.type)) return false;
+    resolved.set(entry.entry_id, row.id);
+  }
+
   const stmt = db.prepare(`
     INSERT INTO injection_log (session_id, state_entry_id, content_hash, injection_type, still_in_context)
     SELECT ?, se.id, COALESCE(se.content_hash, ''), ?, 1
-    FROM state_entries se WHERE se.entry_id = ?
+    FROM state_entries se
+    WHERE se.id = ? AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
   `);
 
-  for (const entry of entries) {
-    try {
-      stmt.run(sessionId, injectionType, entry.entry_id);
-    } catch (err) {
-      samsDebug.warn('activation', 'logActivations insert failed', {
-        error: err instanceof Error ? err.message : String(err),
-        entryId: entry.entry_id,
-        injectionType,
-      });
-    }
+  try {
+    db.transaction(() => {
+      for (const entry of entries) {
+        const result = stmt.run(sessionId, injectionType, resolved.get(entry.entry_id)!);
+        if (result.changes !== 1) {
+          throw new Error(`Activation entry became inactive before logging: ${entry.entry_id}`);
+        }
+      }
+    })();
+    return true;
+  } catch (err) {
+    samsDebug.warn('activation', 'logActivations batch insert failed', {
+      error: err instanceof Error ? err.message : String(err),
+      injectionType,
+      entryCount: entries.length,
+    });
+    return false;
   }
+}
+
+/** Validate a direct activation batch against both candidate and current database types. */
+function validateActivationBatch(db: Database, entries: ActivationCandidate[]): boolean {
+  const lookup = db.prepare<{ type: string }, [string]>(
+    'SELECT type FROM state_entries WHERE entry_id = ?'
+  );
+  for (const entry of entries) {
+    if (!isActiveEntryType(entry.type)) return false;
+    const row = lookup.get(entry.entry_id);
+    if (!row || !isActiveEntryType(row.type)) return false;
+  }
+  return true;
 }
 
 /** Count total activation entries logged for this session */
 function countSessionActivations(db: Database, sessionId: string): number {
   const row = db.prepare(
     `SELECT COUNT(*) as cnt FROM injection_log
-     WHERE session_id = ? AND injection_type IN ('activation', 'critical_monitor')`,
+     JOIN state_entries se ON se.id = injection_log.state_entry_id
+     WHERE session_id = ?
+       AND injection_type IN ('activation', 'critical_monitor')
+       AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`,
   ).get(sessionId) as { cnt: number } | null;
   return row?.cnt ?? 0;
 }

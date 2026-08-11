@@ -331,6 +331,10 @@ const MIGRATIONS: Migration[] = [
 
       // Create new table with CHECK constraint
       // We need the full DDL — extract from CORE_DDL pattern
+      // Physical compatibility note (CP-070): this migration SQL intentionally retains the
+      // retired `context_consolidated` CHECK value. Active semantic interfaces do not support
+      // it; the byte-exact body remains only to avoid migration divergence and may change only
+      // during an independently required and authorized table rebuild.
       db.exec(`
         CREATE TABLE state_entries_new (
           id                      INTEGER PRIMARY KEY,

@@ -228,7 +228,6 @@ Before implementing any formula, look it up here. The concordance shows the CANO
 | 3 | per-partition MMR vs global MMR | MMR within each budget partition | MMR across all candidates before partitioning | Per-partition is correct. Global MMR could remove phase entries as "redundant" vs general entries. |
 | 4 | access_count vs access_utility_sum | Simple increment counter on every access | Weighted sum: only incremented by `useful_score` via `sams_rate_retrieval` | `access_utility_sum` is used in scoring (norm_access_frequency). `access_count` is diagnostic only. |
 | 5 | content_gate vs relevance gatekeeper | Sigmoid gate on cosine sim → attenuation [0.10-1.0] (injection path) | Boolean exclude rule: `sim < 0.25 AND keyword_match = 0 AND trigger_match = 0` (both paths) | Content gate attenuates. Gatekeeper excludes. Foundational entries bypass gatekeeper but still get content_gate floor. |
-| 6 | sams_merge vs ICM consolidation | SAMS-internal entry synthesis (combining existing DB entries) | ICM writing context-window content to SAMS storage | Different operations. `sams_merge` merges DB entries. ICM consolidation writes new entries of type `context_consolidated`. ICM does NOT call `sams_merge`. |
 | 7 | confidence vs epistemic_status | How certain: 0.0-1.0 continuous | What kind of claim: verified/asserted/hypothesis/disputed/eliminated/superseded | Orthogonal dimensions. High-confidence hypothesis ≠ medium-confidence verified fact. Both compound as multipliers. |
 | 8 | BM25 norm (search) vs fts5_rank_normalized (activation) | `tanh(-raw_bm25)` → [0, 1) | `1.0 / (1.0 + abs(fts_rank))` → (0, 1] | Different normalization functions for different contexts. Search: tanh. Activation: reciprocal. |
 | 9 | effective_confidence vs stored confidence | `0.95 × confidence + 0.025` (scoring time) | Raw `confidence` column (0.0-1.0) | Laplace smoothing applied at scoring time only, never stored. Bounds: [0.025, 0.975]. |
@@ -288,7 +287,6 @@ All parameters from Appendix B, grouped by the module that primarily uses them.
 | Overfetch multiplier | 3× | §5.2 | LOW | Query 3× max_results per source |
 | Relevance gatekeeper threshold | 0.25 cosine | §5.2, §6.2 | HIGH | Below → exclude (non-foundational) |
 | INDEX_TOKEN_BUDGET | 3000 | §5.5 | LOW | Available-state index cap |
-| Anti-feedback cosine threshold | 0.95 | §6.8 | LOW | Re-extraction suppression |
 | Query timeout | 5000ms | §5.1 | LOW | sams_sql Layer 5 |
 | Max rows returned | 1000 | §5.1 | LOW | sams_sql Layer 5 |
 
@@ -394,7 +392,6 @@ All parameters from Appendix B, grouped by the module that primarily uses them.
 | Entry Type | Boost | Spec Ref | Notes |
 |------------|-------|----------|-------|
 | working_model | 1.20 | §5.2 | Active understanding |
-| context_consolidated | 1.20 | §5.2 | Refined synthesis |
 | decision | 1.15 | §5.2 | Architectural constraints |
 | constraint | 1.15 | §5.2 | Active constraints |
 | agent_state | 1.00 | §5.2 | Standard |

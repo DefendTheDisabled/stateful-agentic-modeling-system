@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { applySchema } from '../../src/core/schema.js';
 import { openFederation, registerProject } from '../../src/core/federation.js';
 import { hybridSearch } from '../../src/read/search.js';
-import { getState, executeSamsSQL } from '../../src/read/tools.js';
+import { getState, executeSamsSQL, executeMaintenanceSQL } from '../../src/read/tools.js';
 import { rateRetrieval } from '../../src/read/feedback.js';
 import { writeEffectiveConfigSnapshot, CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { logMode3Retrievals } from '../../src/plugin/tools.js';
@@ -463,6 +463,74 @@ describe('CP-029.06: sams_rate_retrieval cross-project', () => {
 
     expect(result.rating_zone).toBe('high_utility');
   });
+
+  test('name-prefixed remote rating cannot fall onto a same-sequence local row', () => {
+    seedEntry(localDb, `${LOCAL_PROJECT_ID}:12`, { content: 'Wrong local rating target' });
+    seedEntry(remoteDb, `${REMOTE_PROJECT_ID}:12`, { content: 'Intended remote rating target' });
+    const localBefore = localDb.query<{ storage_strength: number }, [string]>(
+      'SELECT storage_strength FROM state_entries WHERE entry_id = ?',
+    ).get(`${LOCAL_PROJECT_ID}:12`)!.storage_strength;
+    const remoteBefore = remoteDb.query<{ storage_strength: number }, [string]>(
+      'SELECT storage_strength FROM state_entries WHERE entry_id = ?',
+    ).get(`${REMOTE_PROJECT_ID}:12`)!.storage_strength;
+
+    rateRetrieval(localDb, {
+      entry_id: 'remote-project:12',
+      useful_score: 0.8,
+      retrieval_mode: 'search',
+    }, mockSession, fedDb);
+
+    expect(localDb.query<{ storage_strength: number }, [string]>(
+      'SELECT storage_strength FROM state_entries WHERE entry_id = ?',
+    ).get(`${LOCAL_PROJECT_ID}:12`)!.storage_strength).toBe(localBefore);
+    expect(remoteDb.query<{ storage_strength: number }, [string]>(
+      'SELECT storage_strength FROM state_entries WHERE entry_id = ?',
+    ).get(`${REMOTE_PROJECT_ID}:12`)!.storage_strength).toBeGreaterThan(remoteBefore);
+    expect(localDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM retrieval_feedback').get()!.c).toBe(0);
+    expect(remoteDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM retrieval_feedback').get()!.c).toBe(1);
+  });
+
+  test('inactive remote is rejected even when a same-sequence local row is active', () => {
+    seedEntry(localDb, `${LOCAL_PROJECT_ID}:13`, { content: 'Unrelated active local row' });
+    seedEntry(remoteDb, `${REMOTE_PROJECT_ID}:13`, {
+      content: 'Intended inactive remote row',
+      type: 'context_consolidated',
+    });
+    const localBefore = localDb.query<{ storage_strength: number }, [string]>(
+      'SELECT storage_strength FROM state_entries WHERE entry_id = ?',
+    ).get(`${LOCAL_PROJECT_ID}:13`)!.storage_strength;
+
+    expect(() => rateRetrieval(localDb, {
+      entry_id: 'remote-project:13',
+      useful_score: 0.8,
+      retrieval_mode: 'search',
+    }, mockSession, fedDb)).toThrow(/retired \(inactive\)|uniquely active/);
+
+    expect(localDb.query<{ storage_strength: number }, [string]>(
+      'SELECT storage_strength FROM state_entries WHERE entry_id = ?',
+    ).get(`${LOCAL_PROJECT_ID}:13`)!.storage_strength).toBe(localBefore);
+    expect(localDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM retrieval_feedback').get()!.c).toBe(0);
+    expect(remoteDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM retrieval_feedback').get()!.c).toBe(0);
+  });
+
+  test('id/name registry ambiguity rejects rating before any project mutation', () => {
+    seedEntry(remoteDb, `${REMOTE_PROJECT_ID}:14`, { content: 'Ambiguous routing target' });
+    const extraDir = createIsolatedTestDir('rating-ambiguous-');
+    try {
+      // Prefix REMOTE_PROJECT_ID now matches the real project's id and this competing name.
+      registerProject(fedDb, 'rating-other-project', extraDir, REMOTE_PROJECT_ID);
+      expect(() => rateRetrieval(localDb, {
+        entry_id: `${REMOTE_PROJECT_ID}:14`,
+        useful_score: 0.8,
+        retrieval_mode: 'search',
+      }, mockSession, fedDb)).toThrow(/ambiguous|uniquely active/);
+
+      expect(localDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM retrieval_feedback').get()!.c).toBe(0);
+      expect(remoteDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM retrieval_feedback').get()!.c).toBe(0);
+    } finally {
+      try { if (existsSync(extraDir)) rmSync(extraDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  });
 });
 
 // ─── CP-050 (F9 / audit H-03): remote rating uses the REMOTE DB's decay, not local config ──
@@ -587,6 +655,24 @@ describe('CP-029.07: logMode3Retrievals cross-project routing', () => {
     expect(remoteAccess).toBe(1);
   });
 
+  test('local + remote claim for the same canonical endpoint rejects the whole Mode-3 call', () => {
+    seedEntry(localDb, `${REMOTE_PROJECT_ID}:21`, { content: 'Competing local claim' });
+    seedEntry(remoteDb, `${REMOTE_PROJECT_ID}:21`, { content: 'Competing remote claim' });
+
+    logMode3Retrievals(localDb, [
+      { entry_id: `${REMOTE_PROJECT_ID}:21`, content: 'Ambiguous endpoint' },
+    ], 'test-session-ambiguous', fedDb);
+
+    expect(localDb.query<{ access_count: number }, [string]>(
+      'SELECT access_count FROM state_entries WHERE entry_id = ?',
+    ).get(`${REMOTE_PROJECT_ID}:21`)!.access_count).toBe(0);
+    expect(remoteDb.query<{ access_count: number }, [string]>(
+      'SELECT access_count FROM state_entries WHERE entry_id = ?',
+    ).get(`${REMOTE_PROJECT_ID}:21`)!.access_count).toBe(0);
+    expect(localDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM injection_log').get()!.c).toBe(0);
+    expect(remoteDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM injection_log').get()!.c).toBe(0);
+  });
+
   test('graceful degradation: remote DB missing does not crash', () => {
     registerProject(fedDb, 'ghost-uuid', '/nonexistent/path', 'ghost-project');
 
@@ -674,5 +760,291 @@ describe('CP-029.09: project_groups SQL write allowlist', () => {
         reason: 'Should fail — junction table UPDATE',
       }, null, fedDb)
     ).toThrow(SqlSecurityError);
+  });
+});
+
+// ─── CP-070 B-04 / B-04b: federated quarantine preserves remote journal state ──
+//
+// These use a DELETE-journal remote so the no-side-effect promise is checkable at the filesystem
+// level: a read-only preflight must not create -wal/-shm sidecars or switch journal_mode to WAL.
+
+describe('CP-070: federated rating and Mode-3 leave rejected remotes untouched', () => {
+  const DJ_PROJECT_ID = 'delete-journal-uuid-003';
+  let djDir: string;
+  let djDbPath: string;
+
+  const mockSession: SessionContext = {
+    session_id: 'cp070-session', project_path: '/test',
+    session_index: 25, session_injected: true,
+    entries_created: 0, entries_modified: 0, entries_accessed: 0,
+    queries_executed: 0, entries_loaded: 0, context_peak_pct: null,
+    last_activity_at: '2026-08-11T12:00:00', recent_term_windows: new Map(),
+    recentTurns: [], lastMessageFingerprint: null,
+    last_critical_check_at: null, message_count: 0,
+  };
+
+  /** Create a DELETE-journal remote, seed it, then CLOSE it so sidecar checks are unambiguous. */
+  function createDeleteJournalRemote(entryType: string): void {
+    djDir = createIsolatedTestDir('read-dj-');
+    mkdirSync(join(djDir, '.state'), { recursive: true });
+    djDbPath = join(djDir, '.state', 'sams.db');
+
+    const target = new Database(djDbPath, { create: true });
+    target.exec('PRAGMA journal_mode = DELETE');
+    target.exec('PRAGMA foreign_keys = ON');
+    applySchema(target);
+    seedProjectMeta(target, DJ_PROJECT_ID, 'dj-project');
+    seedEntry(target, `${DJ_PROJECT_ID}:1`, { content: 'Remote target row', type: entryType });
+    target.close();
+
+    registerProject(fedDb, DJ_PROJECT_ID, djDir, 'dj-project');
+  }
+
+  function journalMode(): string {
+    const probe = new Database(djDbPath, { readonly: true });
+    try {
+      return (probe.query<{ journal_mode: string }, []>('PRAGMA journal_mode').get()!).journal_mode;
+    } finally {
+      probe.close();
+    }
+  }
+
+  function remoteSnapshot() {
+    const probe = new Database(djDbPath, { readonly: true });
+    try {
+      const entry = probe.query<{ type: string; access_count: number; storage_strength: number }, [string]>(
+        'SELECT type, access_count, storage_strength FROM state_entries WHERE entry_id = ?',
+      ).get(`${DJ_PROJECT_ID}:1`)!;
+      const logs = probe.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM injection_log').get()!.c;
+      const feedback = probe.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM retrieval_feedback').get()!.c;
+      return { ...entry, logs, feedback };
+    } finally {
+      probe.close();
+    }
+  }
+
+  function assertNoSidecars(): void {
+    expect(existsSync(`${djDbPath}-wal`)).toBe(false);
+    expect(existsSync(`${djDbPath}-shm`)).toBe(false);
+  }
+
+  afterEach(() => {
+    try { if (djDir && existsSync(djDir)) rmSync(djDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  });
+
+  test('rating an INACTIVE remote target leaves journal mode, sidecars, tables, and counters unchanged', () => {
+    createDeleteJournalRemote('context_consolidated');
+    expect(journalMode()).toBe('delete'); // positive control on the fixture itself
+    const before = remoteSnapshot();
+
+    expect(() => rateRetrieval(localDb, {
+      entry_id: `${DJ_PROJECT_ID}:1`,
+      useful_score: 0.8,
+      retrieval_mode: 'search',
+    }, mockSession, fedDb)).toThrow(/retired \(inactive\) state entry/);
+
+    // The read-only preflight ran BEFORE any writable open or PRAGMA journal_mode=WAL.
+    expect(journalMode()).toBe('delete');
+    assertNoSidecars();
+    expect(remoteSnapshot()).toEqual(before);
+  });
+
+  test('rating an ACTIVE remote target still works (positive control)', () => {
+    createDeleteJournalRemote('observation');
+    const before = remoteSnapshot();
+
+    const result = rateRetrieval(localDb, {
+      entry_id: `${DJ_PROJECT_ID}:1`,
+      useful_score: 0.8,
+      retrieval_mode: 'search',
+    }, mockSession, fedDb);
+
+    expect(result.rating_zone).toBe('high_utility');
+    const after = remoteSnapshot();
+    expect(after.feedback).toBe(before.feedback + 1);
+    expect(after.storage_strength).toBeGreaterThan(before.storage_strength);
+  });
+
+  test('Mode-3: an inactive remote target leaves the remote completely untouched', () => {
+    createDeleteJournalRemote('context_consolidated');
+    const before = remoteSnapshot();
+
+    logMode3Retrievals(localDb, [
+      { entry_id: `${DJ_PROJECT_ID}:1`, content: 'Remote target row' },
+    ], 'cp070-mode3-remote', fedDb);
+
+    expect(journalMode()).toBe('delete');
+    assertNoSidecars();
+    expect(remoteSnapshot()).toEqual(before);
+  });
+
+  test('Mode-3: a mixed local-active + remote-inactive call produces ZERO effect EVERYWHERE', () => {
+    createDeleteJournalRemote('context_consolidated');
+    seedEntry(localDb, `${LOCAL_PROJECT_ID}:70`, { content: 'Local active row' });
+    const remoteBefore = remoteSnapshot();
+
+    // The LOCAL entry is FIRST in input order — under whole-call preflight it must still receive
+    // no effect, because an inactive target anywhere in the original set aborts the entire call.
+    logMode3Retrievals(localDb, [
+      { entry_id: `${LOCAL_PROJECT_ID}:70`, content: 'Local active row' },
+      { entry_id: `${DJ_PROJECT_ID}:1`, content: 'Remote target row' },
+    ], 'cp070-mode3-mixed', fedDb);
+
+    const localAfter = localDb.query<{ access_count: number }, [string]>(
+      'SELECT access_count FROM state_entries WHERE entry_id = ?',
+    ).get(`${LOCAL_PROJECT_ID}:70`)!;
+    expect(localAfter.access_count).toBe(0);
+    expect(localDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM injection_log').get()!.c).toBe(0);
+
+    expect(remoteSnapshot()).toEqual(remoteBefore);
+    assertNoSidecars();
+  });
+
+  test('Mode-3: an all-active mixed call still applies to BOTH projects (positive control)', () => {
+    createDeleteJournalRemote('observation');
+    seedEntry(localDb, `${LOCAL_PROJECT_ID}:71`, { content: 'Local active row' });
+
+    logMode3Retrievals(localDb, [
+      { entry_id: `${LOCAL_PROJECT_ID}:71`, content: 'Local active row' },
+      { entry_id: `${DJ_PROJECT_ID}:1`, content: 'Remote target row' },
+    ], 'cp070-mode3-ok', fedDb);
+
+    expect(localDb.query<{ access_count: number }, [string]>(
+      'SELECT access_count FROM state_entries WHERE entry_id = ?',
+    ).get(`${LOCAL_PROJECT_ID}:71`)!.access_count).toBe(1);
+    expect(remoteSnapshot().access_count).toBe(1);
+  });
+
+  test('Mode-3: a target retired after writable remote open fails before any batch effect', () => {
+    createDeleteJournalRemote('observation');
+    const before = remoteSnapshot();
+
+    logMode3Retrievals(
+      localDb,
+      [{ entry_id: `${DJ_PROJECT_ID}:1`, content: 'Remote target row' }],
+      'cp070-mode3-after-open-race',
+      fedDb,
+      {
+        afterRemoteWritableOpen: (_projectId, target) => {
+          target.prepare(`UPDATE state_entries SET type = 'context_consolidated' WHERE entry_id = ?`)
+            .run(`${DJ_PROJECT_ID}:1`);
+        },
+      },
+    );
+
+    const after = remoteSnapshot();
+    expect(after.type).toBe('context_consolidated'); // the simulated out-of-band race itself
+    expect(after.access_count).toBe(before.access_count);
+    expect(after.storage_strength).toBe(before.storage_strength);
+    expect(after.logs).toBe(before.logs);
+  });
+
+  test('Mode-3: a remote target retired inside the batch transaction rolls back wholly', () => {
+    createDeleteJournalRemote('observation');
+    const before = remoteSnapshot();
+
+    logMode3Retrievals(
+      localDb,
+      [{ entry_id: `${DJ_PROJECT_ID}:1`, content: 'Remote target row' }],
+      'cp070-mode3-in-transaction-race',
+      fedDb,
+      {
+        afterBatchBegin: (label, target) => {
+          if (label.startsWith('remote ')) {
+            target.prepare(`UPDATE state_entries SET type = 'context_consolidated' WHERE entry_id = ?`)
+              .run(`${DJ_PROJECT_ID}:1`);
+          }
+        },
+      },
+    );
+
+    expect(remoteSnapshot()).toEqual(before);
+  });
+
+  test('getState reports an inactive remote row as absent rather than surfacing it', () => {
+    createDeleteJournalRemote('context_consolidated');
+
+    const result = getState(localDb, { entry_ids: [`${DJ_PROJECT_ID}:1`] }, fedDb);
+    expect(result.entries.length).toBe(1);
+    expect(result.entries[0].error).toBeDefined();
+    expect(result.entries[0].content).toBeUndefined();
+  });
+
+  test('cross-project search omits an inactive remote row while local active rows remain', async () => {
+    createDeleteJournalRemote('context_consolidated');
+    seedEntry(localDb, `${LOCAL_PROJECT_ID}:72`, { content: 'Remote target row' });
+
+    const result = await hybridSearch(
+      localDb, { query: 'Remote target row', cross_project: true, max_results: 20 },
+      null, { session_index: 25, current_phase: null, project_id: 'local-project' },
+      false, fedDb,
+    );
+
+    const ids = result.results.map(r => r.entry_id);
+    expect(ids).toContain(`${LOCAL_PROJECT_ID}:72`);
+    expect(ids).not.toContain(`${DJ_PROJECT_ID}:1`);
+  });
+});
+
+describe('CP-070: transition maintenance resolves remote endpoints exactly', () => {
+  function maintenanceTransition(from: string, to: string) {
+    return executeMaintenanceSQL(localDb, {
+      query: 'INSERT INTO transition_counts (from_entry_id, to_entry_id, count) VALUES (?, ?, ?)',
+      params: [from, to, 1],
+      write_tables: ['transition_counts'],
+      reason: 'CP-070 federated transition maintenance test',
+      max_rows: 1,
+    }, null, fedDb);
+  }
+
+  function localEffectSnapshot() {
+    return {
+      transitions: localDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM transition_counts').get()!.c,
+      audits: localDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM tool_write_log').get()!.c,
+      backupCounter: localDb.query<{ value: string }, []>(
+        `SELECT value FROM project_meta WHERE key = 'backup_change_counter'`,
+      ).get()?.value ?? null,
+    };
+  }
+
+  test('active local→remote endpoints retain the positive maintenance path', () => {
+    seedEntry(localDb, `${LOCAL_PROJECT_ID}:90`, { content: 'Active local transition endpoint' });
+    seedEntry(remoteDb, `${REMOTE_PROJECT_ID}:90`, { content: 'Active remote transition endpoint' });
+
+    expect(maintenanceTransition(`${LOCAL_PROJECT_ID}:90`, `${REMOTE_PROJECT_ID}:90`).row_count).toBe(1);
+    expect(localDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM transition_counts').get()!.c).toBe(1);
+  });
+
+  test('inactive, unresolved, unavailable, and ambiguous remote endpoints have zero effect', () => {
+    seedEntry(localDb, `${LOCAL_PROJECT_ID}:91`, { content: 'Active local transition endpoint' });
+    seedEntry(remoteDb, `${REMOTE_PROJECT_ID}:91`, {
+      content: 'Inactive remote transition endpoint',
+      type: 'context_consolidated',
+    });
+    const unavailableDir = createIsolatedTestDir('transition-unavailable-');
+    const ambiguousDir = createIsolatedTestDir('transition-ambiguous-');
+    try {
+      const before = localEffectSnapshot();
+
+      for (const endpoint of [`${REMOTE_PROJECT_ID}:91`, 'missing-project:91']) {
+        expect(() => maintenanceTransition(`${LOCAL_PROJECT_ID}:91`, endpoint))
+          .toThrow(/active local or federated state entry/);
+        expect(localEffectSnapshot()).toEqual(before);
+      }
+
+      registerProject(fedDb, 'transition-unavailable', unavailableDir, 'transition-unavailable');
+      expect(() => maintenanceTransition(`${LOCAL_PROJECT_ID}:91`, 'transition-unavailable:91'))
+        .toThrow(/active local or federated state entry/);
+      expect(localEffectSnapshot()).toEqual(before);
+
+      registerProject(fedDb, 'transition-other', ambiguousDir, REMOTE_PROJECT_ID);
+      expect(() => maintenanceTransition(`${LOCAL_PROJECT_ID}:91`, `${REMOTE_PROJECT_ID}:999`))
+        .toThrow(/active local or federated state entry/);
+      expect(localEffectSnapshot()).toEqual(before);
+    } finally {
+      for (const dir of [unavailableDir, ambiguousDir]) {
+        try { if (existsSync(dir)) rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+    }
   });
 });

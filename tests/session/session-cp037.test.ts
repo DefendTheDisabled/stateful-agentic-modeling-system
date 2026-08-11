@@ -3,7 +3,7 @@
  *
  * Tests: resolveProjectFilter, session_list enhancements (project/origin/parent_id),
  *        session_search project routing, session_info project metadata,
- *        MCP bridge session tools, sams_sql session_agents governance.
+ *        MCP definition-scaffold session tools, sams_sql session_agents governance.
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
@@ -385,10 +385,10 @@ describe('session_info enhancements', () => {
   });
 });
 
-// ─── MCP Bridge Session Tools (C-11) ──────────────────────────
+// ─── MCP Definition-Scaffold Session Tools (C-11) ─────────────
 
-describe('MCP bridge session tools', () => {
-  test('CP-065 MCP sams_write schema is generic and executable with exact CREATE provenance', async () => {
+describe('MCP definition-scaffold session tools', () => {
+  test('CP-065 MCP definition-handler sams_write schema is generic and executable with exact CREATE provenance', async () => {
     const tools = createMCPTools({
       db: samsDb,
       readDb: samsDb,
@@ -427,7 +427,7 @@ describe('MCP bridge session tools', () => {
     expect(JSON.parse(row.metadata).migration_source).toEqual(migrationSource);
   });
 
-  test('CP-065 MCP malformed input fails at writeEntry before database work', async () => {
+  test('CP-065 MCP definition-handler malformed input fails at writeEntry before database work', async () => {
     let databaseTouched = false;
     const poisonDb = new Proxy({} as Database, {
       get() {
@@ -496,7 +496,7 @@ describe('MCP bridge session tools', () => {
     expect(infoResult).toHaveProperty('error');
   });
 
-  test('session_list via MCP returns results', async () => {
+  test('session_list via the MCP definition-handler route returns results', async () => {
     const tools = createMCPTools({
       db: samsDb,
       readDb: samsDb,
@@ -517,7 +517,7 @@ describe('MCP bridge session tools', () => {
     }
   });
 
-  test('session_read via MCP returns messages', async () => {
+  test('session_read via the MCP definition-handler route returns messages', async () => {
     const tools = createMCPTools({
       db: samsDb,
       readDb: samsDb,
@@ -532,7 +532,7 @@ describe('MCP bridge session tools', () => {
     expect(result.length).toBe(4); // 4 user/assistant messages (system excluded)
   });
 
-  test('session_info via MCP returns enriched metadata', async () => {
+  test('session_info via the MCP definition-handler route returns enriched metadata', async () => {
     const tools = createMCPTools({
       db: samsDb,
       readDb: samsDb,
@@ -550,7 +550,7 @@ describe('MCP bridge session tools', () => {
     expect(result.project_name).toBe(TEST_PROJECT_NAME);
   });
 
-  test('session_list via MCP with project=all returns all sessions', async () => {
+  test('session_list via the MCP definition-handler route with project=all returns all sessions', async () => {
     const tools = createMCPTools({
       db: samsDb,
       readDb: samsDb,

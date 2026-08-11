@@ -11,6 +11,7 @@
 
 import { Database } from 'bun:sqlite';
 import type { MaintenanceResult, EmbeddingProvider } from '../types.js';
+import { ENTRY_TYPES, isActiveEntryType } from '../types.js';
 import { processSessionBatch, reconcileMissingSessionMessages, cleanupOrphanedEmbeddings } from '../session/index.js';
 import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/indexer.js';
 import { backfillStateEntryEmbeddings } from './state-entry-backfill.js';
@@ -31,6 +32,8 @@ import {
 import { getDecayConfig } from '../plugin/config.js';
 import type { SamsConfig } from '../plugin/config.js';
 import type { SessionPipelineStatus } from '../plugin/liveness.js';
+
+const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -118,6 +121,7 @@ interface FragmentRow {
 
 interface FragmentEntryRow {
   entry_id: string;
+  type: string;
 }
 
 interface MergeEligibleRow {
@@ -301,6 +305,7 @@ export async function runProgrammaticMaintenance(
           const stateBacklog = db.query<CountRow, []>(
             `SELECT COUNT(*) AS cnt FROM state_entries
              WHERE invalid_at IS NULL
+               AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
                AND id NOT IN (SELECT rowid FROM vec_state_entries)`
           ).get();
           stateQueueEmpty = (stateBacklog?.cnt ?? 0) === 0;
@@ -466,6 +471,7 @@ export async function runProgrammaticMaintenance(
             )
           )
           WHERE invalid_at IS NULL
+            AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
             AND access_count > 1
             AND last_accessed_at IS NOT NULL
             AND julianday('now') - julianday(last_accessed_at) < 30
@@ -495,6 +501,7 @@ export async function runProgrammaticMaintenance(
             )
           )
           WHERE invalid_at IS NULL
+            AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
             AND access_count > 1
             AND last_accessed_at IS NOT NULL
             AND julianday('now') - julianday(last_accessed_at) < 30
@@ -532,6 +539,7 @@ export async function runProgrammaticMaintenance(
                         ELSE twem * EXP(-?2 * (?4 - last_twu_session_index)) END,
             last_twu_session_index = ?4
         WHERE invalid_at IS NULL
+          AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
           AND last_twu_session_index IS NOT NULL
           AND last_twu_session_index < ?4 - ?3
           AND (twu > 0.001 OR twem > 0.001)
@@ -630,12 +638,13 @@ export async function getMaintenanceCandidates(
              (? - COALESCE(last_useful_accessed_session_index, created_session_index, 0)) AS sessions_since_useful
       FROM state_entries
       WHERE invalid_at IS NULL
+        AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
         AND injection_priority = 'SEARCH_AVAILABLE'
         AND access_utility_sum < 0.5
         AND (? - COALESCE(last_useful_accessed_session_index, created_session_index, 0)) > ?
     `).all(sessionIndex, sessionIndex, STALE_ENTRY_SESSION_THRESHOLD);
 
-    for (const row of staleRows) {
+    for (const row of staleRows.filter(row => isActiveEntryType(row.type))) {
       candidates.push({
         type: 'stale_entry',
         reason: `Not usefully accessed in ${row.sessions_since_useful} sessions (threshold: ${STALE_ENTRY_SESSION_THRESHOLD}), low utility sum (${row.access_utility_sum})`,
@@ -660,6 +669,7 @@ export async function getMaintenanceCandidates(
              AVG(estimated_tokens) AS avg_tokens
       FROM state_entries
       WHERE invalid_at IS NULL
+        AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
         AND subject_type IS NOT NULL
       GROUP BY subject_type, subject_id
       HAVING COUNT(*) >= ? AND AVG(estimated_tokens) < ?
@@ -668,11 +678,15 @@ export async function getMaintenanceCandidates(
     for (const row of fragmentRows) {
       // Get the entry IDs in this cluster
       const clusterEntries = db.query<FragmentEntryRow, [string, string]>(`
-        SELECT entry_id FROM state_entries
+        SELECT entry_id, type FROM state_entries
         WHERE subject_type = ? AND subject_id = ?
           AND invalid_at IS NULL
+          AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
         ORDER BY created_at ASC
-      `).all(row.subject_type, row.subject_id);
+      `).all(row.subject_type, row.subject_id)
+        .filter(entry => isActiveEntryType(entry.type));
+
+      if (clusterEntries.length < FRAGMENT_ENTRY_COUNT_THRESHOLD) continue;
 
       candidates.push({
         type: 'fragment_cluster',
@@ -705,12 +719,14 @@ export async function getMaintenanceCandidates(
       SELECT se.entry_id, se.content_hash, se.type
       FROM state_entries se
       WHERE se.invalid_at IS NULL
+        AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
         AND se.content_hash IS NOT NULL
         AND se.created_at < ?
         AND se.injection_priority != 'ARCHIVE'
         AND se.content_hash IN (
           SELECT content_hash FROM state_entries
           WHERE invalid_at IS NULL
+            AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
             AND content_hash IS NOT NULL
             AND created_at < ?
           GROUP BY content_hash
@@ -721,7 +737,7 @@ export async function getMaintenanceCandidates(
 
     // Group by content_hash
     const hashGroups = new Map<string, string[]>();
-    for (const row of hashDupes) {
+    for (const row of hashDupes.filter(row => isActiveEntryType(row.type))) {
       if (!hashGroups.has(row.content_hash)) {
         hashGroups.set(row.content_hash, []);
       }
@@ -765,13 +781,14 @@ export async function getMaintenanceCandidates(
         FROM state_entries se
         JOIN injection_log il ON il.state_entry_id = se.id
         WHERE se.invalid_at IS NULL
+          AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
           AND se.injection_priority = 'SEARCH_AVAILABLE'
           AND il.injected_at >= datetime('now', '-30 days')
         GROUP BY se.id
         HAVING COUNT(DISTINCT il.session_id) >= ?
       `).all(threshold);
 
-      for (const row of promotionRows) {
+      for (const row of promotionRows.filter(row => isActiveEntryType(row.type))) {
         candidates.push({
           type: 'promotion',
           reason: `Accessed in ${row.access_count_recent} of last ${sessionCount} sessions (threshold: ${threshold}/${sessionCount} = ${(PROMOTION_FREQUENCY_THRESHOLD * 100).toFixed(0)}%)`,
@@ -799,6 +816,7 @@ export async function getMaintenanceCandidates(
              CAST(julianday('now') - julianday(COALESCE(last_accessed_at, created_at)) AS INTEGER) AS days_since_access
       FROM state_entries
       WHERE invalid_at IS NULL
+        AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
         AND injection_priority IN ('ALWAYS_LOADED', 'SEARCH_AVAILABLE')
         AND (
           last_accessed_at IS NULL
@@ -806,7 +824,7 @@ export async function getMaintenanceCandidates(
         )
     `).all(DEMOTION_TIMEOUT_DAYS);
 
-    for (const row of demotionRows) {
+    for (const row of demotionRows.filter(row => isActiveEntryType(row.type))) {
       const newPriority = row.injection_priority === 'ALWAYS_LOADED'
         ? 'Demote to SEARCH_AVAILABLE'
         : 'Demote to ARCHIVE';

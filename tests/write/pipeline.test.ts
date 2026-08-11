@@ -4,12 +4,13 @@
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { processWritePipeline, deriveSection, deriveTitle, deriveInjectionPriority, generateCompactSummary, computeSHA256 } from '../../src/write/pipeline.js';
+import { processWritePipeline, deriveSection, deriveTitle, deriveInjectionPriority, generateAutoTags, generateCompactSummary, computeSHA256 } from '../../src/write/pipeline.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { getState } from '../../src/read/tools.js';
 import { createTestDb, seedProjectMeta } from '../fixtures/test-helpers.js';
 import { normalizeForHashing } from '../../src/injection/anti-feedback.js';
-import type { MigrationSource } from '../../src/types.js';
+import { ENTRY_TYPES, assertActiveEntryType, isActiveEntryType } from '../../src/types.js';
+import type { EntryType, MigrationSource } from '../../src/types.js';
 
 let db: Database;
 let vecAvailable: boolean;
@@ -27,7 +28,48 @@ afterEach(() => {
   try { db.close(); } catch {}
 });
 
+function insertPhysicalStateEntry(
+  entryId: string,
+  type: string,
+  content: string,
+  contentHash: string | null = null,
+): number {
+  return db.query<{ id: number }, any[]>(
+    `INSERT INTO state_entries (entry_id, type, section, title, content, actor_type, content_hash)
+     VALUES (?, ?, 'test', ?, ?, 'agent', ?) RETURNING id`,
+  ).get(entryId, type, entryId, content, contentHash)!.id;
+}
+
 // ─── Helper functions tests ─────────────────────────────────
+
+describe('active entry type boundary', () => {
+  test('ENTRY_TYPES is the exact eight-value runtime and compile-time source', () => {
+    const compileTimeValues: readonly EntryType[] = ENTRY_TYPES;
+    expect(compileTimeValues).toEqual([
+      'project_state', 'working_model', 'decision', 'constraint',
+      'agent_state', 'todo', 'observation', 'guide',
+    ]);
+    expect(ENTRY_TYPES).toHaveLength(8);
+  });
+
+  test('runtime helpers accept exactly active types and preserve ValidationError fields', () => {
+    for (const type of ENTRY_TYPES) {
+      expect(isActiveEntryType(type)).toBe(true);
+      expect(() => assertActiveEntryType(type)).not.toThrow();
+    }
+
+    for (const value of ['context_consolidated', 'invalid_type', '', null, 1, {}]) {
+      expect(isActiveEntryType(value)).toBe(false);
+      try {
+        assertActiveEntryType(value, 'custom_type_field');
+        throw new Error('expected inactive type rejection');
+      } catch (error: any) {
+        expect(error.name).toBe('ValidationError');
+        expect(error.field).toBe('custom_type_field');
+      }
+    }
+  });
+});
 
 describe('deriveSection', () => {
   test('maps type to section', () => {
@@ -39,7 +81,6 @@ describe('deriveSection', () => {
     expect(deriveSection('project_state')).toBe('project-state');
     expect(deriveSection('agent_state')).toBe('agent-state');
     expect(deriveSection('guide')).toBe('guides');
-    expect(deriveSection('context_consolidated')).toBe('consolidated');
   });
 });
 
@@ -73,6 +114,40 @@ describe('deriveInjectionPriority', () => {
 
   test('observation → SEARCH_AVAILABLE', () => {
     expect(deriveInjectionPriority('observation', 'observations')).toBe('SEARCH_AVAILABLE');
+  });
+});
+
+describe('generateAutoTags active-only corpus', () => {
+  test('inactive physical residue does not cross the 19/20 TF-IDF threshold', () => {
+    for (let i = 0; i < 19; i++) {
+      insertPhysicalStateEntry(`active-threshold:${i}`, 'observation', `active background document ${i}`);
+    }
+    insertPhysicalStateEntry('inactive-threshold:1', 'context_consolidated', 'inactive residue document');
+
+    expect(generateAutoTags(db, 'thresholdterm thresholdterm controlterm').source).toBe('auto_frequency');
+
+    insertPhysicalStateEntry('active-threshold:19', 'observation', 'twentieth active background document');
+    expect(generateAutoTags(db, 'thresholdterm thresholdterm controlterm').source).toBe('auto_tfidf');
+  });
+
+  test('inactive FTS documents do not change active document frequency or tag order', () => {
+    for (let i = 0; i < 20; i++) {
+      const terms = [
+        'backgroundterm',
+        i === 0 ? 'alphaterm' : '',
+        i < 4 ? 'betaterm' : '',
+        i < 8 ? 'gammaterm' : '',
+      ].filter(Boolean).join(' ');
+      insertPhysicalStateEntry(`active-df:${i}`, 'observation', terms);
+    }
+    for (let i = 0; i < 15; i++) {
+      insertPhysicalStateEntry(`inactive-df:${i}`, 'context_consolidated', 'alphaterm inactive residue');
+    }
+
+    expect(generateAutoTags(db, 'alphaterm betaterm gammaterm')).toEqual({
+      tags: ['alphaterm', 'betaterm', 'gammaterm'],
+      source: 'auto_tfidf',
+    });
   });
 });
 
@@ -139,6 +214,25 @@ describe('processWritePipeline', () => {
       expect(err.name).toBe('ValidationError');
       expect(err.field).toBe('type');
     }
+  });
+
+  test('rejects an inactive requested output before embedding or database effects', async () => {
+    const before = mutationSnapshot(db, vecAvailable);
+    provider.embedDocumentCalls = [];
+
+    try {
+      await processWritePipeline(db, {
+        type: 'context_consolidated' as any,
+        content: 'Retired output must not be created.',
+      }, provider);
+      throw new Error('expected inactive output rejection');
+    } catch (error: any) {
+      expect(error.name).toBe('ValidationError');
+      expect(error.field).toBe('type');
+    }
+
+    expect(provider.embedDocumentCalls).toHaveLength(0);
+    expect(mutationSnapshot(db, vecAvailable)).toEqual(before);
   });
 
   test('validates content is required', async () => {
@@ -298,6 +392,45 @@ describe('processWritePipeline', () => {
     expect(provider.embedDocumentCalls).toHaveLength(0);
   });
 
+  test('inactive exact-hash target fails before reinforcement, embedding, audit, history, or creation', async () => {
+    const content = 'Exact inactive duplicate content must fail closed.';
+    const hash = await computeSHA256(normalizeForHashing(content));
+    const inactiveId = insertPhysicalStateEntry('inactive-hash:1', 'context_consolidated', content, hash);
+    const before = mutationSnapshot(db, vecAvailable);
+    const inactiveBefore = db.query<{
+      times_derived: number;
+      storage_strength: number;
+      access_count: number;
+      confidence: number;
+      confidence_source: string;
+      last_accessed_at: string | null;
+    }, [number]>(
+      `SELECT times_derived, storage_strength, access_count, confidence,
+              confidence_source, last_accessed_at
+       FROM state_entries WHERE id = ?`,
+    ).get(inactiveId)!;
+    const injectionBefore = db.query<{ cnt: number }, []>(
+      `SELECT COUNT(*) AS cnt FROM injection_log`,
+    ).get()!.cnt;
+    provider.embedDocumentCalls = [];
+
+    await expect(processWritePipeline(db, {
+      type: 'observation',
+      content,
+    }, provider)).rejects.toThrow(/inactive entry type/);
+
+    expect(provider.embedDocumentCalls).toHaveLength(0);
+    expect(mutationSnapshot(db, vecAvailable)).toEqual(before);
+    expect(db.query<typeof inactiveBefore, [number]>(
+      `SELECT times_derived, storage_strength, access_count, confidence,
+              confidence_source, last_accessed_at
+       FROM state_entries WHERE id = ?`,
+    ).get(inactiveId)).toEqual(inactiveBefore);
+    expect(db.query<{ cnt: number }, []>(
+      `SELECT COUNT(*) AS cnt FROM injection_log`,
+    ).get()!.cnt).toBe(injectionBefore);
+  });
+
   test('REINFORCE updates times_derived and storage_strength', async () => {
     // Write first entry
     await processWritePipeline(db, {
@@ -451,6 +584,32 @@ describe('processWritePipeline', () => {
 
     expect(db.query<{ cnt: number }, []>(`SELECT COUNT(*) AS cnt FROM state_entries`).get()!.cnt).toBe(entriesBefore);
     expect(db.query<{ cnt: number }, []>(`SELECT COUNT(*) AS cnt FROM state_lineage`).get()!.cnt).toBe(lineageBefore);
+  });
+
+  test('inactive source_entry_id rejects before defaults, embedding, or any target/provenance write', async () => {
+    insertPhysicalStateEntry(
+      'inactive-lineage:1',
+      'context_consolidated',
+      'Retired physical source retained only for compatibility.',
+    );
+    const before = mutationSnapshot(db, vecAvailable);
+    provider.embedDocumentCalls = [];
+
+    try {
+      await processWritePipeline(db, {
+        type: 'observation',
+        content: 'No fragment may be derived through an inactive semantic source.',
+        source_entry_id: 'inactive-lineage:1',
+        skip_audn: true,
+      }, provider);
+      throw new Error('expected inactive lineage-source rejection');
+    } catch (error: any) {
+      expect(error.name).toBe('ValidationError');
+      expect(error.field).toBe('source_entry_id');
+    }
+
+    expect(provider.embedDocumentCalls).toHaveLength(0);
+    expect(mutationSnapshot(db, vecAvailable)).toEqual(before);
   });
 
   test('source_entry_id accepts name-prefixed display id for UUID-stored entries', async () => {

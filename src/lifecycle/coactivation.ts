@@ -8,6 +8,9 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { ENTRY_TYPES, isActiveEntryType } from '../types.js';
+
+const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
 /**
  * Related entry result from co-activation lookup.
@@ -16,7 +19,7 @@ export interface RelatedEntry {
   entry_id: string;
   coactivation_count: number;
   last_coactivated_at: string;
-  /** Basic metadata from state_entries — null if entry no longer exists */
+  /** Basic metadata from an active state entry; inactive or missing related rows are omitted. */
   type: string | null;
   title: string | null;
   section: string | null;
@@ -28,10 +31,6 @@ interface CoactivationRow {
   related_id: string;
   coactivation_count: number;
   last_coactivated_at: string;
-}
-
-interface EntryMetaRow {
-  entry_id: string;
   type: string;
   title: string | null;
   section: string | null;
@@ -64,6 +63,15 @@ export async function updateCoactivation(
   const uniqueIds = [...new Set(entryIds)];
   if (uniqueIds.length < 2) return;
 
+  // Direct semantic inputs are all-or-nothing: validate every ID before any pair write.
+  const placeholders = uniqueIds.map(() => '?').join(',');
+  const directRows = db.query<{ entry_id: string; type: string }, string[]>(
+    `SELECT entry_id, type FROM state_entries WHERE entry_id IN (${placeholders})`
+  ).all(...uniqueIds);
+  if (directRows.length !== uniqueIds.length || directRows.some(row => !isActiveEntryType(row.type))) {
+    return;
+  }
+
   const stmt = db.prepare(`
     INSERT INTO coactivation_pairs (a_entry_id, b_entry_id, coactivation_count, last_coactivated_at)
     VALUES (?, ?, 1, datetime('now'))
@@ -72,19 +80,21 @@ export async function updateCoactivation(
         last_coactivated_at = datetime('now')
   `);
 
-  // Generate all pairs with normalized ordering (a < b)
-  for (let i = 0; i < uniqueIds.length; i++) {
-    for (let j = i + 1; j < uniqueIds.length; j++) {
-      const a = uniqueIds[i];
-      const b = uniqueIds[j];
-      // Normalize: smaller ID first
-      if (a < b) {
-        stmt.run(a, b);
-      } else {
-        stmt.run(b, a);
+  db.transaction(() => {
+    // Generate all pairs with normalized ordering (a < b)
+    for (let i = 0; i < uniqueIds.length; i++) {
+      for (let j = i + 1; j < uniqueIds.length; j++) {
+        const a = uniqueIds[i];
+        const b = uniqueIds[j];
+        // Normalize: smaller ID first
+        if (a < b) {
+          stmt.run(a, b);
+        } else {
+          stmt.run(b, a);
+        }
       }
     }
-  }
+  })();
 }
 
 // ─── getRelatedEntries ──────────────────────────────────────
@@ -109,37 +119,36 @@ export async function getRelatedEntries(
   entryId: string,
   limit: number = 5,
 ): Promise<RelatedEntry[]> {
-  // Get co-activation pairs ordered by count
-  const pairs = db.query<CoactivationRow, [string, string, number]>(`
-    SELECT b_entry_id AS related_id, coactivation_count, last_coactivated_at
-    FROM coactivation_pairs WHERE a_entry_id = ?
-    UNION ALL
-    SELECT a_entry_id AS related_id, coactivation_count, last_coactivated_at
-    FROM coactivation_pairs WHERE b_entry_id = ?
-    ORDER BY coactivation_count DESC
+  const direct = db.query<{ type: string }, [string]>(
+    'SELECT type FROM state_entries WHERE entry_id = ?'
+  ).get(entryId);
+  if (!direct || !isActiveEntryType(direct.type)) return [];
+
+  // Filter inactive/missing related rows before LIMIT so residue cannot starve active results.
+  const rows = db.query<CoactivationRow, [string, string, number]>(`
+    SELECT pairs.related_id, pairs.coactivation_count, pairs.last_coactivated_at,
+           se.type, se.title, se.section
+    FROM (
+      SELECT b_entry_id AS related_id, coactivation_count, last_coactivated_at
+      FROM coactivation_pairs WHERE a_entry_id = ?
+      UNION ALL
+      SELECT a_entry_id AS related_id, coactivation_count, last_coactivated_at
+      FROM coactivation_pairs WHERE b_entry_id = ?
+    ) pairs
+    JOIN state_entries se ON se.entry_id = pairs.related_id
+      AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
+    ORDER BY pairs.coactivation_count DESC
     LIMIT ?
   `).all(entryId, entryId, limit);
 
-  if (pairs.length === 0) return [];
-
-  // Fetch entry metadata for all related entries
-  const relatedIds = pairs.map(p => p.related_id);
-  const placeholders = relatedIds.map(() => '?').join(',');
-  const metaRows = db.query<EntryMetaRow, string[]>(
-    `SELECT entry_id, type, title, section FROM state_entries WHERE entry_id IN (${placeholders})`
-  ).all(...relatedIds);
-
-  const metaMap = new Map(metaRows.map(r => [r.entry_id, r]));
-
-  return pairs.map(p => {
-    const meta = metaMap.get(p.related_id);
-    return {
-      entry_id: p.related_id,
-      coactivation_count: p.coactivation_count,
-      last_coactivated_at: p.last_coactivated_at,
-      type: meta?.type ?? null,
-      title: meta?.title ?? null,
-      section: meta?.section ?? null,
-    };
-  });
+  return rows
+    .filter(row => isActiveEntryType(row.type))
+    .map(row => ({
+      entry_id: row.related_id,
+      coactivation_count: row.coactivation_count,
+      last_coactivated_at: row.last_coactivated_at,
+      type: row.type,
+      title: row.title,
+      section: row.section,
+    }));
 }

@@ -33,12 +33,28 @@ import {
 import { getDecayConfig } from '../plugin/config.js';
 import type { SamsConfig } from '../plugin/config.js';
 import { ValidationError } from '../errors.js';
-import { resolveEntryIds } from './tools.js';
+import { resolveActiveStateEndpoint, resolveEntryIds } from './tools.js';
+// CP-070 B-04: a rating is a semantic mutation boundary (utility, feedback, coactivation,
+// counters), so its target must be an active row before ANY side effect.
+import { isActiveEntryType } from '../types.js';
+
+/** Reject a physically-retained inactive rating target before any side effect. */
+function assertActiveRatingTarget(rawType: string, entryId: string): void {
+  if (!isActiveEntryType(rawType)) {
+    throw new ValidationError(
+      `Entry ${entryId} is a retired (inactive) state entry and cannot be rated. `
+        + `Governed \`sams_sql mode:'read'\` remains available to inspect it.`,
+      'entry_id',
+    );
+  }
+}
 
 /** Row shape for entry lookup in feedback */
 interface FeedbackEntryRow {
   id: number;
   entry_id: string;
+  /** Raw DB-derived type — stays `string` until narrowed (CP-070 B-01). */
+  type: string;
   access_count: number;
   access_utility_sum: number;
   twu: number;
@@ -86,29 +102,29 @@ export function rateRetrieval(
     throw new ValidationError('useful_score must be between 0.0 and 1.0', 'useful_score');
   }
 
-  // CP-029.06: Cross-project routing — parse entry ID prefix
+  // CP-070 B-04 remediation: federated rating uses the single exact active-endpoint resolver.
+  // General resolveEntryIds is intentionally too loose for routing: it can rewrite a remote
+  // display prefix onto a same-sequence local row. Canonicalize the target once, reject malformed
+  // or id/name ambiguity, then route by exact project identity before any rating side effect.
   if (federationDb) {
-    const parts = input.entry_id.split(':');
-    if (parts.length === 2) {
-      const prefix = parts[0];
-      // Check if entry exists locally first
-      const localCheck = db.query<{ entry_id: string }, [string]>(
-        'SELECT entry_id FROM state_entries WHERE entry_id = ? LIMIT 1'
-      ).get(input.entry_id);
-
-      if (!localCheck) {
-        // Try name→UUID local resolution
-        const [resolvedLocal] = resolveEntryIds(db, [input.entry_id]);
-        const localRecheck = db.query<{ entry_id: string }, [string]>(
-          'SELECT entry_id FROM state_entries WHERE entry_id = ? LIMIT 1'
-        ).get(resolvedLocal);
-
-        if (!localRecheck) {
-          // Entry is remote — resolve and route to remote DB
-          return rateRemoteRetrieval(db, input, prefix, sessionContext, federationDb);
-        }
-      }
+    const endpoint = resolveActiveStateEndpoint(db, input.entry_id, federationDb);
+    if (!endpoint) {
+      throw new ValidationError(
+        `Entry ${input.entry_id} is not a uniquely active state entry: it may be a retired (inactive) state entry, missing, malformed, unavailable, or ambiguous.`,
+        'entry_id',
+      );
     }
+    if (endpoint.project_id !== null) {
+      return rateRemoteRetrieval(
+        db,
+        input,
+        endpoint.project_id,
+        endpoint.entry_id,
+        sessionContext,
+        federationDb,
+      );
+    }
+    input = { ...input, entry_id: endpoint.entry_id };
   }
 
   // Resolve name-prefixed entry ID to UUID-prefixed if needed (CP-028.07)
@@ -116,7 +132,7 @@ export function rateRetrieval(
 
   // Look up entry
   const entry = db.query<FeedbackEntryRow, [string]>(
-    `SELECT id, entry_id, access_count, access_utility_sum, twu, twem, last_twu_session_index,
+    `SELECT id, entry_id, type, access_count, access_utility_sum, twu, twem, last_twu_session_index,
             storage_strength, negative_feedback_count, last_accessed_at, last_useful_accessed_at,
             last_useful_accessed_session_index, avg_session_gap, avg_useful_spacing_days
      FROM state_entries WHERE entry_id = ?`
@@ -125,6 +141,12 @@ export function rateRetrieval(
   if (!entry) {
     throw new ValidationError(`Entry not found: ${input.entry_id}`, 'entry_id');
   }
+
+  // CP-070 B-04: core revalidation of the FINAL target row. This runs before decay/config work,
+  // transaction start, utility/counter mutation, retrieval_feedback, coactivation, or backup
+  // counters — and it is also the in-core revalidation for a federated rating that already passed
+  // its remote read-only preflight.
+  assertActiveRatingTarget(entry.type, input.entry_id);
 
   // CP-050: local rating uses the threaded in-memory config (DD-L3). The remote recursion
   // (rateRemoteRetrieval → rateRetrieval(remoteDb, …, null)) passes no config, so a remote
@@ -339,21 +361,52 @@ export function rateRetrieval(
 function rateRemoteRetrieval(
   localDb: Database,
   input: RateRetrievalInput,
-  projectPrefix: string,
+  projectId: string,
+  canonicalEntryId: string,
   sessionContext: SessionContext | null | undefined,
   federationDb: Database,
 ): RateRetrievalOutput {
-  const projectRow = federationDb.query<{ id: string; path: string; name: string; db_relative: string }, [string, string]>(
-    'SELECT id, path, name, db_relative FROM projects WHERE (id = ? OR name = ?) AND active = 1'
-  ).get(projectPrefix, projectPrefix);
+  const projectRows = federationDb.query<{ id: string; path: string; name: string; db_relative: string }, [string]>(
+    'SELECT id, path, name, db_relative FROM projects WHERE id = ? AND active = 1'
+  ).all(projectId);
 
-  if (!projectRow) {
-    throw new ValidationError(`Remote project not found in federation: ${projectPrefix}`, 'entry_id');
+  if (projectRows.length !== 1) {
+    throw new ValidationError(`Remote project identity is unavailable or ambiguous: ${projectId}`, 'entry_id');
   }
+  const projectRow = projectRows[0];
 
   const dbPath = join(projectRow.path, projectRow.db_relative);
   if (!existsSync(dbPath)) {
     throw new ValidationError(`Remote project database not found: ${projectRow.name}`, 'entry_id');
+  }
+
+  // CP-070 B-04: READ-ONLY preflight BEFORE any writable open or `PRAGMA journal_mode=WAL`.
+  // An inactive or missing remote target must leave the remote database's journal mode, -wal/-shm
+  // sidecars, tables, and counters completely unchanged. Core then revalidates the resolved row
+  // after the writable open and before the transaction (see rateRetrieval).
+  let preflightDb: Database;
+  try {
+    preflightDb = new Database(dbPath, { readonly: true });
+  } catch (err) {
+    throw new ValidationError(
+      `Failed to open remote project database read-only (${projectRow.name}): ${err instanceof Error ? err.message : String(err)}`,
+      'entry_id',
+    );
+  }
+  try {
+    preflightDb.exec('PRAGMA busy_timeout = 2000');
+    const remoteTarget = preflightDb.query<{ entry_id: string; type: string }, [string]>(
+      'SELECT entry_id, type FROM state_entries WHERE entry_id = ? LIMIT 1',
+    ).get(canonicalEntryId);
+    if (!remoteTarget) {
+      throw new ValidationError(
+        `Entry not found in project ${projectRow.name}: ${canonicalEntryId}`,
+        'entry_id',
+      );
+    }
+    assertActiveRatingTarget(remoteTarget.type, canonicalEntryId);
+  } finally {
+    try { preflightDb.close(); } catch { /* ignore close failure */ }
   }
 
   let remoteDb: Database;
@@ -369,7 +422,7 @@ function rateRemoteRetrieval(
     remoteDb.exec('PRAGMA busy_timeout = 2000');
     remoteDb.exec('PRAGMA journal_mode = WAL');
     // Execute rating on remote DB — no federation routing (prevents recursion)
-    return rateRetrieval(remoteDb, input, sessionContext, null);
+    return rateRetrieval(remoteDb, { ...input, entry_id: canonicalEntryId }, sessionContext, null);
   } finally {
     remoteDb.close();
   }
@@ -389,8 +442,11 @@ function updateCoactivationPairs(
 ): void {
   try {
     // Find other entries rated useful in the same session, within 60 seconds
-    const recentRatings = db.query<{ entry_id: string }, [string, number, string, number, string]>(
-      `SELECT DISTINCT se.entry_id
+    // CP-070 B-04: select each related row's raw `entry_id,type` and runtime-filter inactive
+    // candidates before any pair is created. An SQL active-set prefilter may optimize this, but
+    // it cannot replace the narrowing below.
+    const recentRatings = db.query<{ entry_id: string; type: string }, [string, number, string, number, string]>(
+      `SELECT DISTINCT se.entry_id, se.type
        FROM retrieval_feedback rf
        JOIN state_entries se ON rf.state_entry_id = se.id
        WHERE rf.session_id = ?
@@ -400,6 +456,8 @@ function updateCoactivationPairs(
     ).all(sessionId, MARGINAL_THRESHOLD, ratedAt, 60, entryId);
 
     for (const other of recentRatings) {
+      // Inactive coactivation candidates are skipped; active candidates still form pairs.
+      if (!isActiveEntryType(other.type)) continue;
       // Canonical ordering: min(id1, id2) as a_entry_id, max(id1, id2) as b_entry_id
       const aId = entryId < other.entry_id ? entryId : other.entry_id;
       const bId = entryId < other.entry_id ? other.entry_id : entryId;

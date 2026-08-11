@@ -284,6 +284,37 @@ describe('exportToMarkdown', () => {
     expect(md).not.toContain('Architecture Overview');
     expect(md).toContain('| Total entries | 1 |');
   });
+
+  test('quarantines retired physical rows before headings, ordering, rendering, and statistics', () => {
+    db.exec(`
+      INSERT INTO state_entries (
+        entry_id, type, title, content, section, confidence, epistemic_status,
+        injection_priority, foundational, tags, actor_type, created_at, modified_at
+      ) VALUES (
+        'export-test:retired', 'context_consolidated', 'RETIRED EXPORT SECRET',
+        'retired export body', 'retired', 1.0, 'verified', 'ALWAYS_LOADED', 1,
+        '["retired-export"]', 'system', datetime('now'), datetime('now')
+      )
+    `);
+
+    const md = exportToMarkdown(db, 'export-test', { includeArchived: true });
+    expect(md).not.toContain('RETIRED EXPORT SECRET');
+    expect(md).not.toContain('retired export body');
+    expect(md).not.toContain('Consolidated Context');
+    expect(md).not.toContain('Type: context_consolidated');
+    expect(md).toContain('| Total entries | 5 |');
+    expect(md).toContain('Generated from SAMS database');
+    expect(md).toContain('NOT designed for re-ingestion');
+    expect(md).toContain('## Export Statistics');
+
+    const activeHeadings = [
+      '## Verified Facts & Constraints', '## Project State', '## Working Model',
+      '## Major Decisions', '## Active TODOs',
+    ];
+    for (let i = 1; i < activeHeadings.length; i++) {
+      expect(md.indexOf(activeHeadings[i - 1])).toBeLessThan(md.indexOf(activeHeadings[i]));
+    }
+  });
 });
 
 // ─── exportToFile tests ─────────────────────────────────────

@@ -9,6 +9,7 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { ENTRY_TYPES, assertActiveEntryType, isActiveEntryType } from '../types.js';
 import { cosineSimilarity } from '../utils/math.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
 import {
@@ -42,6 +43,7 @@ interface HashMatchRow {
   entry_id: string;
   title: string | null;
   version: number;
+  type: string;
 }
 
 /** Row type for candidate entries */
@@ -51,6 +53,7 @@ interface CandidateRow {
   title: string | null;
   version: number;
   content: string;
+  type: string;
 }
 
 /**
@@ -89,13 +92,14 @@ export function checkAUDN(
 
   // ─── Step 0: Hash-first exact match (§4.3) ───────────────────
   const hashMatch = db.query<HashMatchRow, [string]>(
-    `SELECT id, entry_id, title, version
+    `SELECT id, entry_id, title, version, type
      FROM state_entries
      WHERE content_hash = ? AND invalid_at IS NULL
      LIMIT 1`
   ).get(contentHash);
 
   if (hashMatch) {
+    assertActiveEntryType(hashMatch.type);
     return {
       action: 'REINFORCE',
       matchedEntryId: hashMatch.id,
@@ -250,35 +254,41 @@ function audnFTS5Fallback(
  * Get candidate entries scoped by type and section.
  */
 function getCandidateEntries(db: Database, options?: AUDNOptions): CandidateRow[] {
+  const activeTypePlaceholders = ENTRY_TYPES.map(() => '?').join(', ');
+
   if (options?.type && options?.section !== undefined) {
     if (options.section === null) {
-      return db.query<CandidateRow, [string]>(
-        `SELECT id, entry_id, title, version, content
+      return db.query<CandidateRow, any[]>(
+        `SELECT id, entry_id, title, version, content, type
          FROM state_entries
-         WHERE invalid_at IS NULL AND type = ? AND section IS NULL`
-      ).all(options.type);
+         WHERE invalid_at IS NULL AND type = ? AND section IS NULL
+           AND type IN (${activeTypePlaceholders})`
+      ).all(options.type, ...ENTRY_TYPES).filter(row => isActiveEntryType(row.type));
     }
-    return db.query<CandidateRow, [string, string]>(
-      `SELECT id, entry_id, title, version, content
+    return db.query<CandidateRow, any[]>(
+      `SELECT id, entry_id, title, version, content, type
        FROM state_entries
-       WHERE invalid_at IS NULL AND type = ? AND section = ?`
-    ).all(options.type, options.section!);
+       WHERE invalid_at IS NULL AND type = ? AND section = ?
+         AND type IN (${activeTypePlaceholders})`
+    ).all(options.type, options.section!, ...ENTRY_TYPES).filter(row => isActiveEntryType(row.type));
   }
 
   if (options?.type) {
-    return db.query<CandidateRow, [string]>(
-      `SELECT id, entry_id, title, version, content
+    return db.query<CandidateRow, any[]>(
+      `SELECT id, entry_id, title, version, content, type
        FROM state_entries
-       WHERE invalid_at IS NULL AND type = ?`
-    ).all(options.type);
+       WHERE invalid_at IS NULL AND type = ?
+         AND type IN (${activeTypePlaceholders})`
+    ).all(options.type, ...ENTRY_TYPES).filter(row => isActiveEntryType(row.type));
   }
 
   // No type/section scope — all current entries
-  return db.query<CandidateRow, []>(
-    `SELECT id, entry_id, title, version, content
+  return db.query<CandidateRow, any[]>(
+    `SELECT id, entry_id, title, version, content, type
      FROM state_entries
-     WHERE invalid_at IS NULL`
-  ).all();
+     WHERE invalid_at IS NULL
+       AND type IN (${activeTypePlaceholders})`
+  ).all(...ENTRY_TYPES).filter(row => isActiveEntryType(row.type));
 }
 
 /**

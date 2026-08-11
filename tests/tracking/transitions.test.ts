@@ -15,7 +15,12 @@
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { mkdirSync, rmSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
+import { applySchema } from '../../src/core/schema.js';
+import { openFederation, registerProject } from '../../src/core/federation.js';
+import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import {
   recordTransition,
   clearSession,
@@ -404,11 +409,11 @@ describe('recordTransitionsForGetState', () => {
     expect(getTransitionCount(db)).toBe(0);
   });
 
-  test('cross-project entries matched via second pass (canonical ID mismatch)', () => {
-    // Simulate: agent requests "other-project:42", resolveEntryIds can't resolve
-    // locally (returns "other-project:42" unchanged), but getState returns the
-    // entry with canonical UUID-prefixed entry_id "remote-uuid:42".
-    // The second pass should pick up the remote entry.
+  test('CP-070: an unresolvable returned endpoint produces no transition write', () => {
+    // Supersedes the pre-CP-070 "matched via second pass" expectation. Previously a returned
+    // canonical ID was written verbatim; CP-070 B-04f requires every endpoint to resolve to
+    // exactly one ACTIVE local or federated row before any write. With no federation registry
+    // supplied, "remote-uuid:42" resolves nowhere and is therefore never written or cached.
     recordTransition(db, 'session-1', 'test-uuid:1');
 
     const requestedIds = ['other-project:42'];
@@ -416,11 +421,14 @@ describe('recordTransitionsForGetState', () => {
 
     recordTransitionsForGetState(db, 'session-1', requestedIds, returnedEntries);
 
+    expect(getTransitionCount(db)).toBe(0);
+
+    // The invalid endpoint was not cached either: the still-valid predecessor remains the anchor.
+    recordTransition(db, 'session-1', 'test-uuid:2');
     const transitions = getTransitions(db);
-    // Should have: test-uuid:1 → remote-uuid:42 (picked up by second pass)
     expect(transitions).toHaveLength(1);
     expect(transitions[0].from_entry_id).toBe('test-uuid:1');
-    expect(transitions[0].to_entry_id).toBe('remote-uuid:42');
+    expect(transitions[0].to_entry_id).toBe('test-uuid:2');
   });
 
   test('no duplicate transitions when local resolution matches returned canonical ID', () => {
@@ -498,5 +506,271 @@ describe('guardrails', () => {
 
     expect(transition).toBeDefined();
     expect(transition!.count).toBe(10);
+  });
+});
+
+// ─── CP-070 B-04f: endpoint validation at the write function ──
+
+/** Retire a row in place — the DDL CHECK still accepts the value (B-07 preserved). */
+function retireEntry(target: Database, entryId: string): void {
+  target.prepare(`UPDATE state_entries SET type = 'context_consolidated' WHERE entry_id = ?`).run(entryId);
+}
+
+describe('CP-070: cached predecessor and current endpoint validation', () => {
+  test('a cached predecessor that became inactive produces no write; current becomes the anchor', () => {
+    // Cache an ACTIVE predecessor.
+    recordTransition(db, 'session-1', 'test-uuid:1');
+    expect(getTransitionCount(db)).toBe(0);
+
+    // It is retired out-of-band between calls — exactly the case a successful current result
+    // cannot detect, which is why recordTransition revalidates the predecessor at write time.
+    retireEntry(db, 'test-uuid:1');
+
+    recordTransition(db, 'session-1', 'test-uuid:2');
+    expect(getTransitionCount(db)).toBe(0);
+
+    // The active current endpoint still becomes the new cache anchor.
+    recordTransition(db, 'session-1', 'test-uuid:3');
+    const transitions = getTransitions(db);
+    expect(transitions).toHaveLength(1);
+    expect(transitions[0].from_entry_id).toBe('test-uuid:2');
+    expect(transitions[0].to_entry_id).toBe('test-uuid:3');
+  });
+
+  test('an inactive current endpoint is neither written nor cached', () => {
+    recordTransition(db, 'session-1', 'test-uuid:1');
+    retireEntry(db, 'test-uuid:2');
+
+    recordTransition(db, 'session-1', 'test-uuid:2');
+    expect(getTransitionCount(db)).toBe(0);
+
+    // The anchor is still test-uuid:1 — the invalid current endpoint was not cached.
+    recordTransition(db, 'session-1', 'test-uuid:3');
+    const transitions = getTransitions(db);
+    expect(transitions).toHaveLength(1);
+    expect(transitions[0].from_entry_id).toBe('test-uuid:1');
+    expect(transitions[0].to_entry_id).toBe('test-uuid:3');
+  });
+
+  test('a missing endpoint produces no write (guard lives at the write function)', () => {
+    recordTransition(db, 'session-1', 'test-uuid:1');
+    // Direct call with an id that exists nowhere — callers cannot bypass the guard by skipping
+    // recordTransitionsForGetState.
+    recordTransition(db, 'session-1', 'no-such-entry:999');
+    expect(getTransitionCount(db)).toBe(0);
+  });
+
+  test('a malformed but physically present local endpoint is neither written nor cached', () => {
+    db.prepare(`
+      INSERT INTO state_entries (
+        entry_id, type, title, content, section, actor_type, confidence,
+        epistemic_status, injection_priority, storage_strength, retrieval_strength
+      ) VALUES (?, 'decision', 'Malformed', 'Malformed', 'decisions', 'agent', 0.8,
+                'asserted', 'SEARCH_AVAILABLE', 1.0, 1.0)
+    `).run('malformed-local-endpoint');
+
+    recordTransition(db, 'session-1', 'test-uuid:1');
+    recordTransition(db, 'session-1', 'malformed-local-endpoint');
+    expect(getTransitionCount(db)).toBe(0);
+
+    recordTransition(db, 'session-1', 'test-uuid:2');
+    expect(getTransitions(db)).toEqual([
+      expect.objectContaining({ from_entry_id: 'test-uuid:1', to_entry_id: 'test-uuid:2' }),
+    ]);
+  });
+
+  test('both endpoints active and different still writes normally (positive control)', () => {
+    recordTransition(db, 'session-1', 'test-uuid:1');
+    recordTransition(db, 'session-1', 'test-uuid:2');
+    const transitions = getTransitions(db);
+    expect(transitions).toHaveLength(1);
+    expect(transitions[0].from_entry_id).toBe('test-uuid:1');
+    expect(transitions[0].to_entry_id).toBe('test-uuid:2');
+  });
+});
+
+// ─── CP-070 B-04f: cross-project request-order preservation ──
+
+describe('CP-070: cross-project transition directions', () => {
+  let localDb: Database;
+  let remoteADb: Database;
+  let remoteBDb: Database;
+  let fedDb: Database;
+  let localDir: string;
+  let remoteADir: string;
+  let remoteBDir: string;
+  let fedDir: string;
+
+  const LOCAL_UUID = 'local-uuid-tr';
+  const REMOTE_A = 'remote-a-uuid-tr';
+  const REMOTE_B = 'remote-b-uuid-tr';
+
+  function seedMeta(target: Database, uuid: string, name: string): void {
+    const stmt = target.prepare('INSERT OR REPLACE INTO project_meta (key, value) VALUES (?, ?)');
+    for (const [key, value] of [
+      ['project_id', name], ['project_uuid', uuid], ['project_name', name],
+    ]) stmt.run(key, value);
+  }
+
+  function seedRow(target: Database, entryId: string, type = 'decision'): void {
+    target.prepare(`
+      INSERT INTO state_entries (
+        entry_id, type, title, content, section,
+        actor_type, confidence, epistemic_status,
+        injection_priority, storage_strength, retrieval_strength,
+        access_count, access_utility_sum, negative_feedback_count,
+        created_at, modified_at
+      ) VALUES (?, ?, ?, ?, 'decisions', 'agent', 0.8, 'asserted',
+                'SEARCH_AVAILABLE', 1.0, 1.0, 0, 0.0, 0, datetime('now'), datetime('now'))
+    `).run(entryId, type, `Title ${entryId}`, `Content ${entryId}`);
+  }
+
+  function openRemote(dir: string, uuid: string, name: string): Database {
+    mkdirSync(join(dir, '.state'), { recursive: true });
+    const target = new Database(join(dir, '.state', 'sams.db'), { create: true });
+    target.exec('PRAGMA journal_mode = WAL');
+    applySchema(target);
+    seedMeta(target, uuid, name);
+    return target;
+  }
+
+  beforeEach(() => {
+    clearAllSessions();
+    localDir = createIsolatedTestDir('tr-local-');
+    remoteADir = createIsolatedTestDir('tr-remote-a-');
+    remoteBDir = createIsolatedTestDir('tr-remote-b-');
+    fedDir = createIsolatedTestDir('tr-fed-');
+    mkdirSync(join(fedDir, '.sams'), { recursive: true });
+
+    localDb = new Database(':memory:');
+    localDb.exec('PRAGMA journal_mode = WAL');
+    applySchema(localDb);
+    seedMeta(localDb, LOCAL_UUID, 'local-project');
+    seedRow(localDb, `${LOCAL_UUID}:1`);
+
+    remoteADb = openRemote(remoteADir, REMOTE_A, 'remote-a');
+    seedRow(remoteADb, `${REMOTE_A}:1`);
+    remoteBDb = openRemote(remoteBDir, REMOTE_B, 'remote-b');
+    seedRow(remoteBDb, `${REMOTE_B}:1`);
+
+    fedDb = openFederation(fedDir);
+    registerProject(fedDb, LOCAL_UUID, localDir, 'local-project');
+    registerProject(fedDb, REMOTE_A, remoteADir, 'remote-a');
+    registerProject(fedDb, REMOTE_B, remoteBDir, 'remote-b');
+  });
+
+  afterEach(() => {
+    clearAllSessions();
+    for (const target of [remoteADb, remoteBDb, fedDb]) {
+      try { target.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* ignore */ }
+    }
+    for (const target of [localDb, remoteADb, remoteBDb, fedDb]) {
+      try { target.close(); } catch { /* ignore */ }
+    }
+    Bun.sleepSync(50);
+    for (const dir of [localDir, remoteADir, remoteBDir, fedDir]) {
+      try { if (existsSync(dir)) rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  });
+
+  function transitionsOf(target: Database): TransitionRow[] {
+    return target.query<TransitionRow, []>(
+      'SELECT from_entry_id, to_entry_id, count, last_seen_at FROM transition_counts',
+    ).all();
+  }
+
+  test('local→remote follows REQUEST order, not returned order', () => {
+    // Returned entries are deliberately in the OPPOSITE order to prove request order governs.
+    recordTransitionsForGetState(
+      localDb, 'sess-x',
+      ['local-project:1', 'remote-a:1'],
+      [{ entry_id: `${REMOTE_A}:1` }, { entry_id: `${LOCAL_UUID}:1` }],
+      fedDb,
+    );
+
+    const rows = transitionsOf(localDb);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].from_entry_id).toBe(`${LOCAL_UUID}:1`);
+    expect(rows[0].to_entry_id).toBe(`${REMOTE_A}:1`);
+  });
+
+  test('remote→local follows REQUEST order (the pre-CP-070 inversion case)', () => {
+    recordTransitionsForGetState(
+      localDb, 'sess-y',
+      ['remote-a:1', 'local-project:1'],
+      [{ entry_id: `${LOCAL_UUID}:1` }, { entry_id: `${REMOTE_A}:1` }],
+      fedDb,
+    );
+
+    const rows = transitionsOf(localDb);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].from_entry_id).toBe(`${REMOTE_A}:1`);
+    expect(rows[0].to_entry_id).toBe(`${LOCAL_UUID}:1`);
+  });
+
+  test('remote→remote across two federated projects', () => {
+    recordTransitionsForGetState(
+      localDb, 'sess-z',
+      ['remote-a:1', 'remote-b:1'],
+      [{ entry_id: `${REMOTE_A}:1` }, { entry_id: `${REMOTE_B}:1` }],
+      fedDb,
+    );
+
+    const rows = transitionsOf(localDb);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].from_entry_id).toBe(`${REMOTE_A}:1`);
+    expect(rows[0].to_entry_id).toBe(`${REMOTE_B}:1`);
+  });
+
+  test('an inactive REMOTE endpoint produces no write', () => {
+    retireEntry(remoteADb, `${REMOTE_A}:1`);
+
+    recordTransitionsForGetState(
+      localDb, 'sess-i',
+      ['local-project:1', 'remote-a:1'],
+      [{ entry_id: `${LOCAL_UUID}:1` }, { entry_id: `${REMOTE_A}:1` }],
+      fedDb,
+    );
+
+    expect(transitionsOf(localDb)).toHaveLength(0);
+  });
+
+  test('an unavailable federated project produces no write', () => {
+    registerProject(fedDb, 'ghost-uuid-tr', join(fedDir, 'nonexistent'), 'ghost-tr');
+
+    recordTransition(localDb, 'sess-g', `${LOCAL_UUID}:1`, fedDb);
+    recordTransition(localDb, 'sess-g', 'ghost-uuid-tr:1', fedDb);
+
+    expect(transitionsOf(localDb)).toHaveLength(0);
+  });
+
+  test('an ambiguous prefix matching two active projects fails closed', () => {
+    // One row matches by id, another by name → the resolver requires exactly one.
+    // Distinct paths are required: federation enforces UNIQUE(projects.path).
+    const ambigDirA = createIsolatedTestDir('tr-ambig-a-');
+    const ambigDirB = createIsolatedTestDir('tr-ambig-b-');
+    try {
+      registerProject(fedDb, 'ambig-tr', ambigDirA, 'other-name-tr');
+      registerProject(fedDb, 'other-id-tr', ambigDirB, 'ambig-tr');
+
+      recordTransition(localDb, 'sess-a', `${LOCAL_UUID}:1`, fedDb);
+      recordTransition(localDb, 'sess-a', 'ambig-tr:1', fedDb);
+
+      expect(transitionsOf(localDb)).toHaveLength(0);
+    } finally {
+      for (const dir of [ambigDirA, ambigDirB]) {
+        try { if (existsSync(dir)) rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+    }
+  });
+
+  test('a local exact row plus a competing remote claim fails closed', () => {
+    seedRow(localDb, `${REMOTE_A}:99`);
+    seedRow(remoteADb, `${REMOTE_A}:99`);
+
+    recordTransition(localDb, 'sess-local-remote-ambiguity', `${LOCAL_UUID}:1`, fedDb);
+    recordTransition(localDb, 'sess-local-remote-ambiguity', `${REMOTE_A}:99`, fedDb);
+
+    expect(transitionsOf(localDb)).toHaveLength(0);
   });
 });

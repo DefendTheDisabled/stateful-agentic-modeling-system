@@ -37,7 +37,10 @@ import type { SamsConfig } from '../plugin/config.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
 import { cosineSimilarity } from '../utils/math.js';
 import { effectiveConfidence, statusMultiplier } from '../utils/scoring-helpers.js';
-import { buildSearchCTE } from '../scoring/cte.js';
+import { buildSearchCTE, ACTIVE_ENTRY_TYPE_SQL_LIST } from '../scoring/cte.js';
+// CP-070 B-04: DB-derived `type` stays a raw string until this helper narrows it. The SQL
+// predicates below reduce candidate volume; they never replace runtime narrowing.
+import { isActiveEntryType } from '../types.js';
 import { applyNegativeDampening } from '../scoring/accessibility.js';
 import { samsDebug } from '../core/debug.js';
 
@@ -150,6 +153,13 @@ export async function hybridSearch(
   // CP-029.02: Auto-infer cross_project from project_ids or project_group
   if (input.cross_project !== false && (input.project_ids?.length || input.project_group)) {
     input = { ...input, cross_project: true };
+  }
+
+  // CP-070 B-04: a filter request naming a retired/inactive type yields NO semantic result rather
+  // than physical access — locally and through federation fan-out. Governed `sams_sql mode:'read'`
+  // remains the only diagnostic path to a physically-retained row.
+  if (input.type !== undefined && input.type !== null && !isActiveEntryType(input.type)) {
+    return { results: [], total_matches: 0 };
   }
 
   // CP-050 (1d): per-call input.max_results overrides; otherwise config; otherwise the
@@ -481,6 +491,10 @@ function metadataOnlySearch(
   const conditions: string[] = [];
   const params: (string | number)[] = [];
 
+  // CP-070 B-04: active-set predicate applies to BOTH the count and the row query, so a
+  // physically-retained retired row cannot influence total_matches, ordering, or results.
+  conditions.push(`se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`);
+
   // Default: exclude invalidated entries
   if (!input.include_archived) {
     conditions.push('se.invalid_at IS NULL');
@@ -562,7 +576,8 @@ function metadataOnlySearch(
   ).all(...params, maxResults);
 
   // Build results — score, highlight, scoring_breakdown ABSENT (not null)
-  const results: SearchResult[] = entries.map(entry => ({
+  // CP-070 B-04: runtime narrowing of the DB-derived type, in addition to the SQL predicate.
+  const results: SearchResult[] = entries.filter(entry => isActiveEntryType(entry.type)).map(entry => ({
     entry_id: entry.entry_id,
     type: entry.type as EntryType,
     section: entry.section,
@@ -596,6 +611,10 @@ function fts5Search(
     // Build filter subquery for valid entries
     let filterClause = '';
     const filterParams: (string | number)[] = [];
+
+    // CP-070 B-04: keep retired rows out of the keyword candidate set. Runtime narrowing in
+    // passesFilters remains the authoritative boundary (vec0 candidates never touch this join).
+    filterClause += ` AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`;
 
     if (!input.include_archived) {
       filterClause += ' AND se.invalid_at IS NULL';
@@ -677,12 +696,31 @@ function vec0Search(
   const results = new Map<number, { rank: number; distance: number }>();
 
   try {
-    // vec0 uses MATCH with the embedding vector and k parameter
-    const rows = db.query<VecRow, [Float32Array, number]>(
-      `SELECT rowid, distance FROM vec_state_entries
-       WHERE content_embedding MATCH ? AND k = ?
-       ORDER BY distance`
-    ).all(queryEmbedding, limit);
+    // vec0 applies `k` before an outer relational filter. Inflate k by the complete inactive/orphan
+    // vector population so even a worst-case nearest-neighbour prefix made entirely of retired
+    // rows cannot starve the requested active count. The outer join then filters active rows before
+    // ranks are assigned and limits the returned active candidate set to the original request.
+    const inactiveVectorCount = db.query<{ count: number }, []>(
+      `SELECT COUNT(*) AS count
+       FROM vec_state_entries vse
+       LEFT JOIN state_entries se ON se.id = vse.rowid
+       WHERE se.id IS NULL OR se.type NOT IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
+    ).get()?.count ?? 0;
+    const expandedK = limit + inactiveVectorCount;
+    const rows = db.query<VecRow & { type: string }, [Float32Array, number, number]>(
+      `WITH nearest AS (
+         SELECT rowid, distance
+         FROM vec_state_entries
+         WHERE content_embedding MATCH ? AND k = ?
+       )
+       SELECT nearest.rowid, nearest.distance, se.type
+       FROM nearest
+       JOIN state_entries se ON se.id = nearest.rowid
+       WHERE se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
+       ORDER BY nearest.distance
+       LIMIT ?`
+    ).all(queryEmbedding, expandedK, limit)
+      .filter(row => isActiveEntryType(row.type));
 
     rows.forEach((r, idx) => {
       results.set(r.rowid, { rank: idx + 1, distance: r.distance });
@@ -832,6 +870,11 @@ function importanceScoreSearch(
  * Updated CP-012: includes actor_type, actor_id, confidence_min, tags filters.
  */
 function passesFilters(entry: EntryRow, input: SearchInput): boolean {
+  // CP-070 B-04: authoritative runtime narrowing of the DB-derived type, applied before any
+  // FusionCandidate is constructed. vec0 candidates reach this point without passing through a
+  // state_entries SQL join, so this — not the SQL prefilter — is what closes the semantic boundary.
+  if (!isActiveEntryType(entry.type)) return false;
+
   // Temporal filter (§5.2 step 4)
   if (!input.include_archived && entry.invalid_at !== null) {
     return false;
@@ -1080,6 +1123,10 @@ function remoteKeywordSearch(
     let filterClause = '';
     const filterParams: (string | number)[] = [];
 
+    // CP-070 B-04: remote keyword fan-out quarantines retired rows in SQL; the mapping below
+    // narrows the DB-derived type at runtime as well.
+    filterClause += ` AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`;
+
     if (!input.include_archived) {
       filterClause += ' AND se.invalid_at IS NULL';
     }
@@ -1137,7 +1184,8 @@ function remoteKeywordSearch(
       raw_bm25: number;
     }>;
 
-    const results: SearchResult[] = rows.map((row, idx) => {
+    // CP-070 B-04: narrow before ranking so a retired row cannot occupy a rank slot.
+    const results: SearchResult[] = rows.filter(row => isActiveEntryType(row.type)).map((row, idx) => {
       // Simple score: 1/(K_FTS + rank) for a single-source RRF-like score
       const score = 1.0 / (K_FTS + idx + 1);
       return {

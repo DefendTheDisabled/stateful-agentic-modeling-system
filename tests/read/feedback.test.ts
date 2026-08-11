@@ -755,3 +755,98 @@ describe('CP-068 T-18 — read/feedback.ts actor-type branches are NOT flattened
     expect(lastActorType('test-entry-001')).toBe('agent');
   });
 });
+
+// ─── CP-070 B-04: retrieval feedback is a semantic mutation boundary ──────────
+
+describe('CP-070: rating quarantine and coactivation filtering', () => {
+  /** Physically retained retired row — the DDL CHECK still accepts it (B-07 preserved). */
+  function seedRetired(entryId: string): number {
+    db.prepare(`
+      INSERT INTO state_entries (
+        entry_id, type, title, content, section, actor_type,
+        confidence, epistemic_status, injection_priority, storage_strength,
+        retrieval_strength, access_count, access_utility_sum, negative_feedback_count,
+        created_at, modified_at
+      ) VALUES (?, 'context_consolidated', 'Retired', 'Retired content', 'misc', 'agent',
+                0.8, 'asserted', 'SEARCH_AVAILABLE', 1.0, 1.0, 0, 0.0, 0,
+                datetime('now'), datetime('now'))
+    `).run(entryId);
+    return db.query<{ id: number }, [string]>(
+      'SELECT id FROM state_entries WHERE entry_id = ?',
+    ).get(entryId)!.id;
+  }
+
+  function counters() {
+    return {
+      feedback: db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM retrieval_feedback').get()!.c,
+      pairs: db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM coactivation_pairs').get()!.c,
+      backup: db.query<{ value: string }, []>(
+        `SELECT value FROM project_meta WHERE key = 'backup_change_counter'`,
+      ).get()?.value ?? null,
+    };
+  }
+
+  test('rating an inactive local target is refused before ANY side effect', () => {
+    seedRetired('retired-fb-1');
+    const before = counters();
+    const entryBefore = db.query<{ access_count: number; access_utility_sum: number; storage_strength: number; twu: number; twem: number }, [string]>(
+      'SELECT access_count, access_utility_sum, storage_strength, twu, twem FROM state_entries WHERE entry_id = ?',
+    ).get('retired-fb-1')!;
+
+    expect(() => rateRetrieval(db, {
+      entry_id: 'retired-fb-1',
+      useful_score: 0.8,
+      retrieval_mode: 'search',
+    }, mockSession)).toThrow(/retired \(inactive\) state entry/);
+
+    // Target utility/access fields, retrieval_feedback, coactivation_pairs, and the backup
+    // change counter all remain untouched — the rejection precedes the transaction.
+    const entryAfter = db.query<{ access_count: number; access_utility_sum: number; storage_strength: number; twu: number; twem: number }, [string]>(
+      'SELECT access_count, access_utility_sum, storage_strength, twu, twem FROM state_entries WHERE entry_id = ?',
+    ).get('retired-fb-1')!;
+    expect(entryAfter).toEqual(entryBefore);
+    expect(counters()).toEqual(before);
+  });
+
+  test('an active target still rates normally (positive control)', () => {
+    const before = counters();
+    const result = rateRetrieval(db, {
+      entry_id: 'test-entry-001',
+      useful_score: 0.8,
+      retrieval_mode: 'search',
+    }, mockSession);
+
+    expect(result.rating_zone).toBe('high_utility');
+    expect(counters().feedback).toBe(before.feedback + 1);
+  });
+
+  test('inactive coactivation candidates are skipped while active ones still pair', () => {
+    const retiredId = seedRetired('retired-fb-2');
+    const activeId = db.query<{ id: number }, [string]>(
+      'SELECT id FROM state_entries WHERE entry_id = ?',
+    ).get('test-entry-003')!.id;
+
+    // Both a RETIRED and an ACTIVE entry were rated in this session moments ago.
+    const seedFeedback = db.prepare(
+      `INSERT INTO retrieval_feedback (state_entry_id, session_id, retrieval_mode, useful_score, feedback_actor_type)
+       VALUES (?, ?, 'search', 0.8, 'agent')`,
+    );
+    seedFeedback.run(retiredId, mockSession.session_id);
+    seedFeedback.run(activeId, mockSession.session_id);
+
+    rateRetrieval(db, {
+      entry_id: 'test-entry-001',
+      useful_score: 0.8,
+      retrieval_mode: 'search',
+    }, mockSession);
+
+    const pairs = db.query<{ a_entry_id: string; b_entry_id: string }, []>(
+      'SELECT a_entry_id, b_entry_id FROM coactivation_pairs',
+    ).all();
+
+    // The active candidate still forms a pair…
+    expect(pairs).toContainEqual({ a_entry_id: 'test-entry-001', b_entry_id: 'test-entry-003' });
+    // …while the retired candidate never does, in either canonical position.
+    expect(pairs.some(p => p.a_entry_id === 'retired-fb-2' || p.b_entry_id === 'retired-fb-2')).toBe(false);
+  });
+});

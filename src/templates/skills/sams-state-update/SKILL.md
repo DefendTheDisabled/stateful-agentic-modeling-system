@@ -110,8 +110,6 @@ Each entry type demands a specific reasoning discipline. For high-stakes types (
 | `project_state` | Narrative synthesis | Phase outcomes → what changed → what it means |
 | `todo` | Minimal | Action item with context and dependencies. Cross-project items → DTD Registry |
 
-`context_consolidated` is system-reserved for ICM consolidation tool output — never use directly.
-
 ### Continuity Layer — Project Status Entries
 
 Each migrated project should maintain one compact project status entry that provides session-start situational awareness. This replaces the markdown Active Context function for migrated projects — the substrate future agents reason upon.
@@ -140,7 +138,7 @@ Each migrated project should maintain one compact project status entry that prov
 
 **Content requirements**: Lead with assertion, then cite evidence (entry IDs or session sources). State alternatives you considered. Include falsification criteria — what would change this model. Add forward projection — what does this imply for future work. Frame as current-state plus key rationale: "SQLite chosen (PostgreSQL eliminated: local-first constraint)" — not bare assertion, not full deliberation history.
 
-**Semantic coherence boundaries**: Each entry should be bounded by conceptual completeness, not token targets. An entry captures one coherent concept — the scoring pipeline's injection behavior is one entry, its search behavior is another. Inter-system relationships (e.g., how ICM consolidation interacts with SAMS injection) are kept as a single entry if the relationship is the point.
+**Semantic coherence boundaries**: Each entry should be bounded by conceptual completeness, not token targets. An entry captures one coherent concept — the scoring pipeline's injection behavior is one entry, its search behavior is another. Inter-system relationships (e.g., how SAMS activation notifications interact with Mode-3 retrieval) are kept as a single entry if the relationship is the point.
 
 **Subject assignment**: `subject_id` is truthful aboutness — what the entry is actually about. Assign a specific topic (e.g., `"content-gate"`, `"injection-ranking"`). Related entries share `tags` and `section` for umbrella grouping. When multiple models compete on the same topic, they share the same `subject_id` because that's what they're about. Tag them additionally (e.g., `tags: ["competing-hypothesis", "case-theory"]`) for search discoverability. When observations accumulate on a subject without a working model, that signals a synthesis opportunity. `subject_id` has no scoring function — it serves search filtering, Mode 2 activation, cascade review, and future graph construction.
 

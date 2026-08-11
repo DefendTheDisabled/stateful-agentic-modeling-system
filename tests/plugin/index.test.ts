@@ -319,6 +319,36 @@ describe('initializePlugin', () => {
     expect(snapCount!.c).toBeGreaterThan(0);
   });
 
+  test('startup resets stuck or failed active state embeddings only', () => {
+    tempDir = createTempDir('active-state-reset');
+    const stateDir = join(tempDir, '.state');
+    mkdirSync(stateDir, { recursive: true });
+    const dbPath = join(stateDir, 'sams.db');
+    const pre = new Database(dbPath);
+    initializeProjectDatabase(pre);
+    pre.exec(`
+      INSERT INTO state_entries (entry_id, type, title, content, actor_type, embedding_status)
+      VALUES
+        ('startup-active-progress', 'observation', 'Active progress', 'active progress content', 'agent', 'in_progress'),
+        ('startup-active-failed', 'decision', 'Active failed', 'active failed content', 'agent', 'failed'),
+        ('startup-retired-progress', 'context_consolidated', 'Retired progress', 'retired progress content', 'agent', 'in_progress'),
+        ('startup-retired-failed', 'context_consolidated', 'Retired failed', 'retired failed content', 'agent', 'failed')
+    `);
+    pre.close();
+
+    state = initializeTestPlugin({ projectPath: tempDir, embeddingProvider: null });
+    const rows = state.db!.query<{ entry_id: string; embedding_status: string }, []>(`
+      SELECT entry_id, embedding_status FROM state_entries
+      WHERE entry_id LIKE 'startup-%' ORDER BY entry_id
+    `).all();
+    expect(rows).toEqual([
+      { entry_id: 'startup-active-failed', embedding_status: 'pending' },
+      { entry_id: 'startup-active-progress', embedding_status: 'pending' },
+      { entry_id: 'startup-retired-failed', embedding_status: 'failed' },
+      { entry_id: 'startup-retired-progress', embedding_status: 'in_progress' },
+    ]);
+  });
+
   test('opens federation DB when a workspace .sams marker is available', () => {
     tempDir = createTempDir('federation');
     const samsDir = join(tempDir, '.sams');

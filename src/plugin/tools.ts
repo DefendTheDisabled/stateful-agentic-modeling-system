@@ -7,13 +7,16 @@
  *                                 session_list, session_read, session_search, session_info
  *   State-manager only: sams_write, sams_update, sams_supersede, sams_merge,
  *                       sams_sql, sams_rate_retrieval
- *   MCP Bridge only: sams_get_context
+ *   Not callable here: sams_get_context — modeled only by the retained MCP tool-definition
+ *                       scaffold, pending a transport that does not exist.
  *
  * All tools registered globally via Hooks.tool. Role-based filtering enforced by
  * the config hook (CP-039) which injects permission denials for write tools on
  * non-state-manager agents. OpenCode's PermissionNext.disabled() removes denied
  * tools before the LLM sees them.
- * sams_get_context is NOT registered as a plugin tool (MCP Bridge only).
+ * sams_get_context is absent from OpenCode's callable tools. Its only current representation is
+ * the in-process definition scaffold in plugin/mcp-bridge.ts; no MCP transport is implemented or
+ * deployed, so there is no alternate route by which an agent could call it.
  *
  * ⚠ Tool.execute returns string (JSON) — OpenCode tool contract
  * ⚠ ToolContext.sessionID provides session identity for SessionContext resolution
@@ -25,7 +28,12 @@
 import type { ToolDefinition, ToolContext } from '@opencode-ai/plugin';
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { Database } from 'bun:sqlite';
+// CP-070 B-04b: Mode-3 logging is a second side-effect boundary; DB-derived types are narrowed
+// here before any log, accessibility, or counter effect.
+import { isActiveEntryType } from '../types.js';
 import type {
   EmbeddingProvider,
   SessionContext,
@@ -47,7 +55,7 @@ import type {
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
 import { parseMigrationSource } from '../write/migration-source.js';
 import { hybridSearch } from '../read/search.js';
-import { getState, executeSamsSQL, executeMaintenanceSQL } from '../read/tools.js';
+import { getState, executeSamsSQL, executeMaintenanceSQL, resolveActiveStateEndpoint, serializeSqlParamsForAudit } from '../read/tools.js';
 import { computeContentHash } from '../injection/anti-feedback.js';
 import { STORAGE_STRENGTH_CAP, SAMS_SQL_MAINTENANCE_PERMISSION } from '../constants.js';
 import { rateRetrieval } from '../read/feedback.js';
@@ -175,127 +183,275 @@ export function logMode3Retrievals(
   entries: Array<{ entry_id: string; content: string }>,
   sessionId: string,
   federationDb?: Database | null,
+  executionHooks?: Mode3ExecutionHooks,
 ): void {
   if (!entries.length || !sessionId) return;
 
+  // ── Phase 1: whole-call preflight (CP-070 B-04b) ──
+  // Snapshot the complete returned set and route/read-only-validate EVERY target across local and
+  // all remote projects before the first local write, writable remote open, journal-mode change,
+  // sidecar creation, log/accessibility/counter mutation, or transaction.
+  let plan: Mode3Plan;
   try {
-    const getRowId = db.prepare<{ id: number }, [string]>(
-      'SELECT id FROM state_entries WHERE entry_id = ?',
-    );
-    const insertLog = db.prepare(`
-      INSERT INTO injection_log
-        (session_id, state_entry_id, injection_type, content_hash, still_in_context, injected_at)
-      VALUES (?, ?, 'mode3_retrieval', ?, 1, datetime('now'))
-    `);
-    const updateAccess = db.prepare(`
-      UPDATE state_entries
-      SET
-        access_count      = access_count + 1,
-        last_accessed_at  = datetime('now'),
-        storage_strength  = MIN(storage_strength + 0.1, ?)
-      WHERE id = ?
-    `);
-
-    // CP-029.07: Group cross-project entries by prefix for batch routing
-    const remoteEntries = new Map<string, Array<{ entry_id: string; content: string }>>();
-
-    for (const entry of entries) {
-      const row = getRowId.get(entry.entry_id);
-      if (row) {
-        // Local entry — update in local DB
-        const contentHash = computeContentHash(entry.content);
-        insertLog.run(sessionId, row.id, contentHash);
-        updateAccess.run(STORAGE_STRENGTH_CAP, row.id);
-      } else if (federationDb) {
-        // CP-029.07: Cross-project entry — group by prefix for remote routing
-        const parts = entry.entry_id.split(':');
-        if (parts.length === 2) {
-          const prefix = parts[0];
-          const group = remoteEntries.get(prefix) ?? [];
-          group.push(entry);
-          remoteEntries.set(prefix, group);
-        }
-      }
-      // else: no federationDb and not local — skip silently (original behavior)
-    }
-
-    // CP-029.07: Route accessibility updates to remote project DBs
-    if (federationDb && remoteEntries.size > 0) {
-      logRemoteMode3Retrievals(remoteEntries, sessionId, federationDb);
-    }
+    plan = preflightMode3Retrievals(db, [...entries], federationDb);
   } catch (err) {
-    // Non-fatal: search/retrieval MUST succeed even if logging fails
-    samsDebug.warn('tools', 'logMode3Retrievals failed', {
+    // An inactive/unresolved target anywhere in the original set yields ZERO Mode-3 effect in
+    // every project — including local entries earlier in input order. Non-fatal by contract.
+    samsDebug.warn('tools', 'logMode3Retrievals preflight rejected the call; no Mode-3 effect applied', {
       error: err instanceof Error ? err.message : String(err),
       entryCount: entries.length,
       sessionId,
     });
+    return;
+  }
+
+  // Internal deterministic race seam used only by focused tests. Production callers omit it.
+  executionHooks?.afterPreflight?.();
+
+  // ── Phase 2: per-project execution ──
+  // Each batch revalidates after its writable open and again inside its own transaction, then
+  // applies wholly or not at all. This is NOT distributed atomicity: an out-of-band race after a
+  // clean preflight fails that batch closed without rolling back independently committed batches.
+  if (plan.local.length > 0) {
+    try {
+      writeMode3Batch(db, plan.local, sessionId, 'local', executionHooks);
+    } catch (err) {
+      samsDebug.warn('tools', 'logMode3Retrievals local batch failed', {
+        error: err instanceof Error ? err.message : String(err),
+        targetCount: plan.local.length,
+        sessionId,
+      });
+    }
+  }
+
+  for (const batch of plan.remote) {
+    try {
+      applyRemoteMode3Batch(batch, sessionId, executionHooks);
+    } catch (err) {
+      samsDebug.warn('tools', 'logMode3Retrievals remote batch failed', {
+        projectId: batch.projectId,
+        error: err instanceof Error ? err.message : String(err),
+        targetCount: batch.targets.length,
+        sessionId,
+      });
+    }
+  }
+}
+
+/** A Mode-3 target routed to exactly one database and validated active during preflight. */
+interface Mode3Target {
+  entry_id: string;
+  content: string;
+}
+
+/** One remote project's validated Mode-3 batch. */
+interface Mode3RemoteBatch {
+  projectId: string;
+  projectName: string;
+  dbPath: string;
+  targets: Mode3Target[];
+}
+
+/** The complete routed plan for one Mode-3 call. */
+interface Mode3Plan {
+  local: Mode3Target[];
+  remote: Mode3RemoteBatch[];
+}
+
+/**
+ * @internal Deterministic test seams for the three Mode-3 race boundaries. Ordinary production
+ * callers omit this argument; the callbacks exist so the required revalidation behavior can be
+ * proved without weakening or mocking any database check.
+ */
+export interface Mode3ExecutionHooks {
+  afterPreflight?: () => void;
+  afterRemoteWritableOpen?: (projectId: string, db: Database) => void;
+  afterBatchBegin?: (label: string, db: Database) => void;
+}
+
+/** Whole-call preflight rejection — aborts every project's Mode-3 effect before any write. */
+class Mode3PreflightError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'Mode3PreflightError';
   }
 }
 
 /**
- * CP-029.07: Route Mode 3 accessibility updates to remote project DBs.
- * Opens each remote sams.db, updates access_count/storage_strength/last_accessed_at.
- * Non-fatal: individual project failures are logged, not thrown.
+ * CP-070 B-04b phase 1. Route every returned ID to exactly one local or ACTIVE federation project
+ * and validate its raw type through READ-ONLY access only. Unresolved, multiply routed, malformed,
+ * unavailable, or inactive targets reject the whole call.
  */
-function logRemoteMode3Retrievals(
-  remoteEntries: Map<string, Array<{ entry_id: string; content: string }>>,
-  sessionId: string,
-  federationDb: Database,
-): void {
-  const { existsSync } = require('node:fs');
-  const { join } = require('node:path');
+function preflightMode3Retrievals(
+  db: Database,
+  entries: Array<{ entry_id: string; content: string }>,
+  federationDb?: Database | null,
+): Mode3Plan {
+  const local: Mode3Target[] = [];
+  const remoteGroups = new Map<string, { projectName: string; dbPath: string; targets: Mode3Target[] }>();
 
-  for (const [prefix, entries] of remoteEntries) {
-    try {
-      const projectRow = federationDb.query<{ id: string; path: string; db_relative: string }, [string, string]>(
-        'SELECT id, path, db_relative FROM projects WHERE (id = ? OR name = ?) AND active = 1'
-      ).get(prefix, prefix);
-
-      if (!projectRow) continue;
-
-      const dbPath = join(projectRow.path, projectRow.db_relative);
-      if (!existsSync(dbPath)) continue;
-
-      const remoteDb = new Database(dbPath);
-      try {
-        remoteDb.exec('PRAGMA busy_timeout = 2000');
-        remoteDb.exec('PRAGMA journal_mode = WAL');
-
-        const getRowId = remoteDb.prepare<{ id: number }, [string]>(
-          'SELECT id FROM state_entries WHERE entry_id = ?',
-        );
-        const insertLog = remoteDb.prepare(`
-          INSERT INTO injection_log
-            (session_id, state_entry_id, injection_type, content_hash, still_in_context, injected_at)
-          VALUES (?, ?, 'mode3_retrieval', ?, 1, datetime('now'))
-        `);
-        const updateAccess = remoteDb.prepare(`
-          UPDATE state_entries
-          SET
-            access_count      = access_count + 1,
-            last_accessed_at  = datetime('now'),
-            storage_strength  = MIN(storage_strength + 0.1, ?)
-          WHERE id = ?
-        `);
-
-        for (const entry of entries) {
-          const row = getRowId.get(entry.entry_id);
-          if (row) {
-            const contentHash = computeContentHash(entry.content);
-            insertLog.run(sessionId, row.id, contentHash);
-            updateAccess.run(STORAGE_STRENGTH_CAP, row.id);
-          }
-        }
-      } finally {
-        remoteDb.close();
-      }
-    } catch (err) {
-      samsDebug.warn('tools', 'logRemoteMode3Retrievals failed for project', {
-        projectPrefix: prefix,
-        error: err instanceof Error ? err.message : String(err),
-      });
+  for (const entry of entries) {
+    const endpoint = resolveActiveStateEndpoint(db, entry.entry_id, federationDb);
+    if (!endpoint) {
+      throw new Mode3PreflightError(
+        `target ${entry.entry_id} is malformed, unavailable, inactive, unresolved, or multiply routed`,
+      );
     }
+    if (endpoint.project_id === null) {
+      local.push({ entry_id: endpoint.entry_id, content: entry.content });
+      continue;
+    }
+
+    if (!federationDb) {
+      throw new Mode3PreflightError(`target ${entry.entry_id} resolved remotely without a federation registry`);
+    }
+
+    const projects = federationDb.query<{ id: string; path: string; name: string; db_relative: string }, [string]>(
+      'SELECT id, path, name, db_relative FROM projects WHERE id = ? AND active = 1',
+    ).all(endpoint.project_id);
+    if (projects.length !== 1) {
+      throw new Mode3PreflightError(
+        `target ${entry.entry_id} resolved to ${projects.length} exact active federation identities`,
+      );
+    }
+
+    const project = projects[0];
+    const dbPath = join(project.path, project.db_relative);
+    if (!existsSync(dbPath)) {
+      throw new Mode3PreflightError(`federation project ${project.name} database is unavailable`);
+    }
+
+    const group = remoteGroups.get(project.id) ?? { projectName: project.name, dbPath, targets: [] };
+    group.targets.push({ entry_id: endpoint.entry_id, content: entry.content });
+    remoteGroups.set(project.id, group);
+  }
+
+  // Validate remote targets through READ-ONLY connections: no writable open, no
+  // `PRAGMA journal_mode` change, no -wal/-shm sidecar creation during preflight.
+  const remote: Mode3RemoteBatch[] = [];
+  for (const [projectId, group] of remoteGroups) {
+    const readOnlyDb = new Database(group.dbPath, { readonly: true });
+    try {
+      readOnlyDb.exec('PRAGMA busy_timeout = 2000');
+      const lookup = readOnlyDb.prepare<{ id: number; type: string }, [string]>(
+        'SELECT id, type FROM state_entries WHERE entry_id = ?',
+      );
+      for (const target of group.targets) {
+        const row = lookup.get(target.entry_id);
+        if (!row) {
+          throw new Mode3PreflightError(`target ${target.entry_id} not found in project ${group.projectName}`);
+        }
+        if (!isActiveEntryType(row.type)) {
+          throw new Mode3PreflightError(
+            `target ${target.entry_id} is a retired (inactive) state entry in project ${group.projectName}`,
+          );
+        }
+      }
+    } finally {
+      try { readOnlyDb.close(); } catch { /* ignore close failure */ }
+    }
+    remote.push({ projectId, projectName: group.projectName, dbPath: group.dbPath, targets: group.targets });
+  }
+
+  return { local, remote };
+}
+
+/**
+ * Apply one validated batch inside a single transaction, revalidating the complete target set
+ * before the first write. Applies wholly or not at all (CP-070 B-04b phase 2).
+ */
+function writeMode3Batch(
+  target: Database,
+  targets: Mode3Target[],
+  sessionId: string,
+  label: string,
+  executionHooks?: Mode3ExecutionHooks,
+): void {
+  const lookup = target.prepare<{ id: number; type: string }, [string]>(
+    'SELECT id, type FROM state_entries WHERE entry_id = ?',
+  );
+  const insertLog = target.prepare(`
+    INSERT INTO injection_log
+      (session_id, state_entry_id, injection_type, content_hash, still_in_context, injected_at)
+    VALUES (?, ?, 'mode3_retrieval', ?, 1, datetime('now'))
+  `);
+  const updateAccess = target.prepare(`
+    UPDATE state_entries
+    SET
+      access_count      = access_count + 1,
+      last_accessed_at  = datetime('now'),
+      storage_strength  = MIN(storage_strength + 0.1, ?)
+    WHERE id = ?
+  `);
+
+  let inTransaction = false;
+  try {
+    target.exec('BEGIN IMMEDIATE');
+    inTransaction = true;
+
+    executionHooks?.afterBatchBegin?.(label, target);
+
+    // Revalidate the whole batch inside the transaction, before the first side effect.
+    const resolved: Array<{ id: number; content: string }> = [];
+    for (const t of targets) {
+      const row = lookup.get(t.entry_id);
+      if (!row) {
+        throw new Error(`${label} batch: ${t.entry_id} disappeared before its Mode-3 write`);
+      }
+      if (!isActiveEntryType(row.type)) {
+        throw new Error(`${label} batch: ${t.entry_id} became inactive before its Mode-3 write`);
+      }
+      resolved.push({ id: row.id, content: t.content });
+    }
+
+    for (const r of resolved) {
+      insertLog.run(sessionId, r.id, computeContentHash(r.content));
+      updateAccess.run(STORAGE_STRENGTH_CAP, r.id);
+    }
+
+    target.exec('COMMIT');
+    inTransaction = false;
+  } catch (err) {
+    if (inTransaction) {
+      try { target.exec('ROLLBACK'); } catch { /* ignore rollback failure */ }
+    }
+    throw err;
+  }
+}
+
+/**
+ * CP-029.07 + CP-070 B-04b: apply one remote project's Mode-3 batch. The writable open and
+ * journal-mode change happen only AFTER the whole-call preflight passed; the batch is then
+ * revalidated after the writable open and again inside its transaction.
+ */
+function applyRemoteMode3Batch(
+  batch: Mode3RemoteBatch,
+  sessionId: string,
+  executionHooks?: Mode3ExecutionHooks,
+): void {
+  const remoteDb = new Database(batch.dbPath);
+  try {
+    remoteDb.exec('PRAGMA busy_timeout = 2000');
+    remoteDb.exec('PRAGMA journal_mode = WAL');
+
+    executionHooks?.afterRemoteWritableOpen?.(batch.projectId, remoteDb);
+
+    // Revalidate after the writable open, before the transaction.
+    const lookup = remoteDb.prepare<{ id: number; type: string }, [string]>(
+      'SELECT id, type FROM state_entries WHERE entry_id = ?',
+    );
+    for (const target of batch.targets) {
+      const row = lookup.get(target.entry_id);
+      if (!row || !isActiveEntryType(row.type)) {
+        throw new Error(
+          `remote batch ${batch.projectName}: ${target.entry_id} failed revalidation after writable open`,
+        );
+      }
+    }
+
+    writeMode3Batch(remoteDb, batch.targets, sessionId, `remote ${batch.projectName}`, executionHooks);
+  } finally {
+    remoteDb.close();
   }
 }
 
@@ -346,7 +502,8 @@ function maintenanceTargetTable(sql: string): string {
  * Create all SAMS OpenCode tool definitions.
  * Returns a record keyed by tool name — ready for Hooks.tool.
  *
- * All 13 tools registered (except sams_get_context which is MCP Bridge only).
+ * All 13 tools registered. sams_get_context is not among them: it exists only in the retained
+ * MCP definition scaffold, which has no transport and is not exposed by the deployed plugin.
  */
 export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, ToolDefinition> {
   const tools: Record<string, ToolDefinition> = {};
@@ -356,7 +513,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   tools.sams_write = {
     description: 'Write a new state entry to SAMS storage',
     args: {
-      type: z.enum(['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'context_consolidated', 'todo', 'observation', 'guide']).describe('Entry type'),
+      type: z.enum(['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'todo', 'observation', 'guide']).describe('Entry type'),
       content: z.string().describe('Entry content'),
       title: z.string().optional().describe('Entry title'),
       section: z.string().optional().describe('Section path'),
@@ -413,7 +570,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     args: {
       entry_id: z.string().describe('Entry ID to update'),
       version: z.number().describe('Current version for optimistic lock'),
-      type: z.enum(['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'context_consolidated', 'todo', 'observation', 'guide']).optional().describe('New entry type; re-derives injection priority/foundational unless deliberately pinned'),
+      type: z.enum(['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'todo', 'observation', 'guide']).optional().describe('New entry type; re-derives injection priority/foundational unless deliberately pinned'),
       content: z.string().optional().describe('New content'),
       title: z.string().optional().describe('New title'),
       section: z.string().optional().describe('New section'),
@@ -461,7 +618,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       entry_id: z.string().describe('Entry ID to supersede'),
       new_content: z.string().describe('Replacement content'),
       reason: z.string().describe('Supersession reason'),
-      type: z.enum(['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'context_consolidated', 'todo', 'observation', 'guide']).optional().describe('Successor entry type; re-derives injection priority/foundational unless deliberately pinned'),
+      type: z.enum(['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'todo', 'observation', 'guide']).optional().describe('Successor entry type; re-derives injection priority/foundational unless deliberately pinned'),
       title: z.string().optional().describe('New title'),
       section: z.string().optional().describe('New section'),
       injection_priority: z.enum(['ALWAYS_LOADED', 'SEARCH_AVAILABLE', 'ARCHIVE']).optional().describe('Explicit successor injection priority; overrides re-derivation'),
@@ -505,7 +662,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       content: z.string().describe('Merged content'),
       source_entry_ids: z.array(z.string()).min(2).describe('Entry IDs to merge'),
       title: z.string().optional().describe('Merged entry title'),
-      type: z.enum(['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'context_consolidated', 'todo', 'observation', 'guide']).optional().describe('Entry type for merged entry'),
+      type: z.enum(['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'todo', 'observation', 'guide']).optional().describe('Entry type for merged entry'),
       section: z.string().optional().describe('Section path'),
       subject_type: z.enum(['agent', 'tool', 'subsystem', 'concept', 'external_system']).optional().describe('Subject type'),
       subject_id: z.string().optional().describe('Subject ID'),
@@ -541,7 +698,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       mode: z.enum(['read', 'write', 'maintenance']).optional().describe("Query mode: 'read' (default), 'write', or 'maintenance' (privileged recovery/correction — requires reason + write_tables; human-approved per session)"),
       target: z.enum(['project', 'federation']).optional().describe("Query target: 'project' (default) or 'federation' (maintenance mode is project-only)"),
       write_tables: z.array(z.string()).optional().describe('Tables to allow writes (required for write AND maintenance modes)'),
-      params: z.array(z.unknown()).optional().describe('Positional bind parameters. Ordinary write values must be string, finite number, boolean, null, or signed 64-bit bigint; objects, arrays, and binary values are rejected by the shared core.'),
+      params: z.array(z.unknown()).optional().describe('Positional bind parameters. Governed write and maintenance values must be string, finite number, boolean, null, or signed 64-bit bigint; objects, arrays, and binary values are rejected by the shared core.'),
       reason: z.string().optional().describe('Audit reason (recommended for write mode; REQUIRED for maintenance mode)'),
       max_rows: z.number().optional().describe("Maintenance mode only: maximum logical rows allowed; defaults to 1, hard-capped at 50"),
       affected_entry_ids: z.array(z.string()).optional().describe('Maintenance mode only: entry IDs believed affected; stored in audit context'),
@@ -569,7 +726,8 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
 
           const maintenanceInput: MaintenanceSqlInput = {
             query: input.query,
-            // Maintenance retains its pre-CP-067 parameter contract; bigint support is ordinary-write only.
+            // Maintenance shares the core signed-int64 scalar bind contract. The governed core rejects
+            // unsafe numbers, non-scalar values, and out-of-range bigint before policy or DML.
             params: input.params as MaintenanceSqlInput['params'],
             write_tables: input.write_tables,
             reason: input.reason,
@@ -604,13 +762,15 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
               target_table: targetTable,
               expected_rows: expectedRows,
               query: maintenanceInput.query,
-              params: JSON.stringify(maintenanceInput.params ?? []),
+              params: serializeSqlParamsForAudit(maintenanceInput.params ?? []),
               write_tables: JSON.stringify(maintenanceInput.write_tables ?? []),
               affected_entry_ids: JSON.stringify(maintenanceInput.affected_entry_ids ?? []),
             },
           });
 
-          const result = executeMaintenanceSQL(deps.db, maintenanceInput, sessionContext);
+          // CP-070 B-04f: federationDb enables exact observation-time endpoint resolution for
+          // `transition_counts` INSERT / endpoint-changing UPDATE.
+          const result = executeMaintenanceSQL(deps.db, maintenanceInput, sessionContext, deps.federationDb);
           return JSON.stringify(result);
         }
 
@@ -728,7 +888,15 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         const result = getState(deps.db, args as unknown as GetStateInput, deps.federationDb);  // CP-029.04
         logMode3Retrievals(deps.db, result.entries, ctx.sessionID, deps.federationDb);  // CP-029.07
         // CP-044: Record transitions in request order (agent-directed access only)
-        recordTransitionsForGetState(deps.db, ctx.sessionID, (args as any).entry_ids ?? [], result.entries);
+        // CP-070 B-04f: federationDb is threaded so both the cached predecessor and the current
+        // endpoint can be resolved exactly across local and active federation projects.
+        recordTransitionsForGetState(
+          deps.db,
+          ctx.sessionID,
+          (args as any).entry_ids ?? [],
+          result.entries,
+          deps.federationDb,
+        );
         return JSON.stringify(result);
       } catch (e: unknown) {
         samsDebug.warn('tools', 'sams_get_state failed', { error: e instanceof Error ? e.message : String(e) });

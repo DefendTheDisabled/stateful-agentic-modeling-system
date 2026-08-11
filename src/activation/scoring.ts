@@ -21,6 +21,7 @@
 
 import { Database } from 'bun:sqlite';
 import type { SessionContext, EpistemicStatus, EmbeddingProvider } from '../types.js';
+import { ENTRY_TYPES, isActiveEntryType } from '../types.js';
 import type { StimulusCandidate } from './stimulus.js';
 import type { ActivationMode } from '../types.js';
 import {
@@ -31,6 +32,8 @@ import {
 } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
 import { cosineSimilarity } from '../utils/math.js';
+
+const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
 // ─── Internal Types ──────────────────────────────────────────
 
@@ -232,7 +235,13 @@ export function applyGates(
   // Gate 2: Semantic novelty gate (§6.11.3)
   // When embeddings + vec0 are available, suppress candidates semantically redundant
   // with in-context entries. Otherwise degrades to awareness gate only (fail-open).
-  let surviving = semanticNoveltyGate(db, candidates, sessionState, embeddingProvider, vecAvailable);
+  let surviving = semanticNoveltyGate(
+    db,
+    candidates.filter(candidate => isActiveEntryType(candidate.type)),
+    sessionState,
+    embeddingProvider,
+    vecAvailable,
+  );
 
   // Gate 3: Threshold gate
   surviving = surviving.filter(c => c.effective_activation >= ACTIVATION_THRESHOLD);
@@ -270,14 +279,16 @@ function semanticNoveltyGate(
   let inContextEmbeddings: Float32Array[];
   try {
     const rows = db.prepare(`
-      SELECT DISTINCT vse.content_embedding
+      SELECT DISTINCT se.type, vse.content_embedding
       FROM injection_log il
       JOIN state_entries se ON se.id = il.state_entry_id
       JOIN vec_state_entries vse ON vse.rowid = se.id
       WHERE il.session_id = ? AND il.still_in_context = 1
-    `).all(sessionState.session_id) as Array<{ content_embedding: Uint8Array }>;
+        AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
+    `).all(sessionState.session_id) as Array<{ type: string; content_embedding: Uint8Array }>;
 
     inContextEmbeddings = rows
+      .filter(row => isActiveEntryType(row.type))
       .map(r => r.content_embedding)
       .filter((e): e is Uint8Array => e != null && e.length > 0)
       .map(blob => new Float32Array(new Uint8Array(blob).buffer));
@@ -296,14 +307,19 @@ function semanticNoveltyGate(
 
   // Step 2: For each candidate, get its embedding and check novelty
   return candidates.filter(candidate => {
+    if (!isActiveEntryType(candidate.type)) return false;
+
     let candidateEmbedding: Float32Array | null = null;
     try {
       const row = db.prepare(`
-        SELECT vse.content_embedding
+        SELECT se.type, vse.content_embedding
         FROM state_entries se
-        JOIN vec_state_entries vse ON vse.rowid = se.id
+        LEFT JOIN vec_state_entries vse ON vse.rowid = se.id
         WHERE se.entry_id = ?
-      `).get(candidate.entry_id) as { content_embedding: Uint8Array } | null;
+      `).get(candidate.entry_id) as { type: string; content_embedding: Uint8Array } | null;
+
+      // A direct inactive target is not equivalent to a missing embedding: fail closed.
+      if (row && !isActiveEntryType(row.type)) return false;
 
       candidateEmbedding = row?.content_embedding
         ? new Float32Array(new Uint8Array(row.content_embedding).buffer)

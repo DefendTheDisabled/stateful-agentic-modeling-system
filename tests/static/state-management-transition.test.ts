@@ -16,6 +16,7 @@ const paths = {
   schema: 'src/templates/skills/sams-schema/SKILL.md',
   migration: 'src/templates/skills/state-migration/SKILL.md',
   compaction: 'src/templates/plugin/acf-compaction.ts',
+  pluginSystemInstructions: 'src/plugin/system-instructions.ts',
   traceability: 'tests/fixtures/cp061-traceability.json',
   replacementContract: 'tests/fixtures/cp061-state-manager-replacement-contract.json',
   replacementWitness: 'tests/fixtures/state-manager-replacement-witness.ts',
@@ -298,5 +299,59 @@ describe('CP-061 canonical state-management transition contract', () => {
     expect(compaction).toContain('Preserve work continuity without choosing a state backend here');
     expect(compaction).toContain('otherwise make no persistent state write');
     expect(compaction).toContain('FRESH-PERSPECTIVE agent');
+  });
+});
+
+describe('CP-070 marker/ICM boundary instruction contract', () => {
+  // BASE_INSTRUCTIONS is a module-private outer `let` assigned inside the top-level
+  // load-failure catch. Asserting it through source text avoids adding an export or a
+  // brittle import-time loader mock purely for testing, and preserves the load-failure
+  // boundary exactly as production has it.
+  const FALLBACK_ASSIGNMENT = `  BASE_INSTRUCTIONS = "[SAMS] Session-start state (<sams:state>) and activation notices (<sams:activation>) are message text, not tool outputs, so neither appears in ICM's <manageable-outputs> list. SAMS replays or recomputes session-start state across turns and delivers activation notices when emitted. Results from sams_search and sams_get_state are ordinary tool outputs; manage each by its value to the work ahead, and retrieve identified state again when needed.";`;
+
+  test('the independent fallback carries the exact corrected boundary assignment', () => {
+    const source = read(paths.pluginSystemInstructions);
+
+    // Exact A-02 assignment bytes, including the double-quoted form required by "ICM's".
+    expect(source).toContain(FALLBACK_ASSIGNMENT);
+
+    // The fallback still names both read tools in its result/value clause.
+    expect(source).toContain('Results from sams_search and sams_get_state are ordinary tool outputs');
+
+    // Same behavioural distinction as canonical Base, in compact form.
+    expect(source).toContain('are message text, not tool outputs');
+    expect(source).toContain("so neither appears in ICM's <manageable-outputs> list");
+    expect(source).toContain('SAMS replays or recomputes session-start state across turns and delivers activation notices when emitted');
+    expect(source).toContain('retrieve identified state again when needed');
+
+    // The fallback must not resurrect the false claims it previously carried.
+    expect(source).not.toContain('do not target with ICM tools');
+    expect(source).not.toContain('protected from all ICM');
+    expect(source).not.toContain('<sams:retrieved>');
+    expect(source).not.toContain('do_not_extract');
+  });
+
+  test('canonical Base carries the corrected boundary', () => {
+    const base = read(paths.base);
+
+    expect(base).toContain('ICM');
+    expect(base).toContain('sams_search');
+    expect(base).toContain('sams_get_state');
+    expect(base).toContain('as message text, not tool outputs');
+    expect(base).toContain("Neither appears in ICM's `<manageable-outputs>` list");
+    expect(base).toContain('neither needs management or preservation from you');
+    expect(base).toContain('Session-start state is replayed or recomputed by SAMS across turns');
+    expect(base).toContain('activation notices are delivered when SAMS emits them');
+    expect(base).toContain('are ordinary tool outputs');
+    expect(base).toContain('manage each by its value to the work ahead, not its SAMS origin');
+    expect(base).toContain('identified state can be retrieved again when needed');
+    expect(base).toContain(
+      'If you are not state-manager, do not write state entries directly — task state-manager. State-manager executes governed writes.',
+    );
+
+    expect(base).not.toContain('<sams:retrieved>');
+    expect(base).not.toContain('do_not_extract');
+    expect(base).not.toContain('protected from all ICM');
+    expect(base).not.toContain('do not target with ICM tools');
   });
 });

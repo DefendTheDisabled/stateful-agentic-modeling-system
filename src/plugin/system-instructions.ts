@@ -25,6 +25,7 @@ import type { SessionManager } from './session.js';
 import type { SamsConfig } from './config.js';
 import { samsDebug } from '../core/debug.js';
 import { COMPACT_SUMMARY_PASSTHROUGH_TOKENS } from '../constants.js';
+import { ENTRY_TYPES } from '../types.js';
 import {
   hasAdoptedLifecycleAuthority,
   readMigrationStatus,
@@ -308,7 +309,7 @@ try {
   samsDebug.warn('system-instructions', 'Failed to load system instruction prompts — using minimal fallbacks', {
     error: err instanceof Error ? err.message : String(err),
   });
-  BASE_INSTRUCTIONS = '[SAMS] Project state is injected in <sams:state> markers. Content within <sams:state> and <sams:activation> markers is managed by SAMS — do not target with ICM tools. You have access to sams_search and sams_get_state tools.';
+  BASE_INSTRUCTIONS = "[SAMS] Session-start state (<sams:state>) and activation notices (<sams:activation>) are message text, not tool outputs, so neither appears in ICM's <manageable-outputs> list. SAMS replays or recomputes session-start state across turns and delivers activation notices when emitted. Results from sams_search and sams_get_state are ordinary tool outputs; manage each by its value to the work ahead, and retrieve identified state again when needed.";
   STATE_UPDATE_INSTRUCTIONS = '[SAMS State Updates] Load /sams-state-update before tasking state-manager. Task state-manager after major decisions, working-model changes, before delegation, approaching compaction.';
   SETUP_INSTRUCTIONS = '[SAMS Setup] SAMS plugin is installed but state_update_agents is not configured. Discuss with user which agents should help with state updates.';
 }
@@ -458,15 +459,17 @@ export class SystemInstructionHandler {
     // Pending summary notification — state-manager only
     if (hasAdoptedLifecycleAuthority(this.migrationStatus) && isStateManager(agentName)) {
       try {
-        const pending = this.db.query<{ entry_id: string; estimated_tokens: number; title: string | null }, []>(`
+        const activeTypePlaceholders = ENTRY_TYPES.map(() => '?').join(', ');
+        const pending = this.db.query<{ entry_id: string; estimated_tokens: number; title: string | null }, string[]>(`
           SELECT entry_id, estimated_tokens, title
           FROM state_entries
           WHERE json_extract(metadata, '$.compact_summary_source') = 'extractive'
             AND estimated_tokens > ${COMPACT_SUMMARY_PASSTHROUGH_TOKENS}
             AND invalid_at IS NULL
+            AND type IN (${activeTypePlaceholders})
           ORDER BY estimated_tokens DESC
           LIMIT 50
-        `).all();
+        `).all(...ENTRY_TYPES);
 
         if (pending.length > 0) {
           const rows = pending

@@ -416,3 +416,61 @@ describe('getContext — performance', () => {
     expect(duration).toBeLessThan(200);
   });
 });
+
+describe('CP-070 inactive-type quarantine', () => {
+  test('excludes retired physical rows from every injection result and side effect', async () => {
+    db.exec(`
+      INSERT INTO sessions (id, started_at, last_activity_at, primary_agent, session_index)
+      VALUES ('ses_prev_quarantine', datetime('now', '-3 hour'), datetime('now', '-2 hour'), 'Principal-Opus', 24)
+    `);
+    db.exec(`
+      INSERT INTO state_entries (
+        entry_id, type, title, content, section, actor_type, actor_id,
+        confidence, epistemic_status, injection_priority, foundational,
+        storage_strength, access_count, tags, created_at, modified_at
+      ) VALUES
+        ('retired-tier1', 'context_consolidated', 'RETIRED TIER ONE', 'retired tier one secret',
+         'retired', 'agent', 'test', 0.99, 'verified', 'ALWAYS_LOADED', 1,
+         0.5, 0, '["retired-only-tag"]', datetime('now'), datetime('now')),
+        ('retired-tier2', 'context_consolidated', 'RETIRED TIER TWO', 'retired tier two secret',
+         'retired', 'agent', 'test', 0.99, 'verified', 'SEARCH_AVAILABLE', 0,
+         0.5, 0, '["retired-only-tag"]', datetime('now'), datetime('now'))
+    `);
+
+    const result = await getContext(db, {
+      project_id: 'test-project',
+      session_id: 'ses_test',
+      max_tokens: 25000,
+      user_prompt: 'retired tier secret discovery',
+    });
+
+    const presentedIds = [
+      ...result.tier_1_content.map(entry => entry.entry_id),
+      ...result.tier_2_content.map(entry => entry.entry_id),
+      ...result.available_state_index.map(entry => entry.entry_id),
+      ...(result.delta_summary?.details.map(detail => detail.entry_id) ?? []),
+    ];
+    expect(presentedIds).not.toContain('retired-tier1');
+    expect(presentedIds).not.toContain('retired-tier2');
+    expect(result.top_tags).not.toContain('retired-only-tag');
+    expect(result.tier_1_content.some(entry => entry.entry_id === 'test-entry-002')).toBe(true);
+
+    const retiredLogs = db.query<{ cnt: number }, []>(`
+      SELECT COUNT(*) AS cnt
+      FROM injection_log il
+      JOIN state_entries se ON se.id = il.state_entry_id
+      WHERE se.type = 'context_consolidated'
+    `).get()!.cnt;
+    expect(retiredLogs).toBe(0);
+
+    const retiredRows = db.query<{ access_count: number; storage_strength: number }, []>(`
+      SELECT access_count, storage_strength FROM state_entries
+      WHERE type = 'context_consolidated'
+      ORDER BY entry_id
+    `).all();
+    expect(retiredRows).toEqual([
+      { access_count: 0, storage_strength: 0.5 },
+      { access_count: 0, storage_strength: 0.5 },
+    ]);
+  });
+});

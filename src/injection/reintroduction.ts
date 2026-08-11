@@ -29,7 +29,6 @@ export interface ReintroductionResult {
 interface InjectionLogRow {
   content_hash: string | null;
   still_in_context: number;
-  icm_transformation: string | null;
   injected_at: string;
 }
 
@@ -55,7 +54,7 @@ export function checkReintroduction(
   currentHash: string,
 ): ReintroductionResult {
   const prior = db.query<InjectionLogRow, [string, number]>(`
-    SELECT content_hash, still_in_context, icm_transformation, injected_at
+    SELECT content_hash, still_in_context, injected_at
     FROM injection_log
     WHERE session_id = ? AND state_entry_id = ?
     ORDER BY injected_at DESC LIMIT 1

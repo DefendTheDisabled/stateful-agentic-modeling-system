@@ -19,6 +19,7 @@ import type {
   AvailableStateEntry,
   CrossProjectNotification,
 } from '../types.js';
+import { isActiveEntryType } from '../types.js';
 
 const CONTENT_TRUNCATION_TOKENS = 500;
 const CONTENT_TRUNCATION_CHARS = 500; // ~500 chars ≈ 125 tokens
@@ -42,19 +43,20 @@ export function displayEntryId(entryId: string, projectName: string): string {
  * Format the injection payload as structured markdown (§6.5.1).
  *
  * Renders InjectionState into the template format defined in the spec.
- * Returns markdown string (NOT wrapped in <sams:state> — that's the pipeline's job).
+ * Returns markdown without the <sams:state> envelope; the SAMS plugin message layer (MessageHandler.formatInjectionPayload) wraps it.
  */
 export function formatInjection(state: InjectionState): string {
   const sections: string[] = [];
   const projectName = state.metadata.project_name ?? '';
-  const totalEntries = state.metadata.tier_1_entries + state.metadata.tier_2_entries;
   const date = new Date().toISOString().split('T')[0];
+
+  // Narrow untrusted presentation input before grouping, counting, or rendering.
+  const allEntries = [...state.tier_1_content, ...state.tier_2_content]
+    .filter(entry => isActiveEntryType(entry.type));
+  const totalEntries = allEntries.length;
 
   // Header
   sections.push(`## Project State (SAMS Injection — ${totalEntries} entries, ${date})`);
-
-  // Combine all entries for type-based grouping
-  const allEntries = [...state.tier_1_content, ...state.tier_2_content];
 
   // ── Project Identity ──────────────────────────────────────
   const projectState = allEntries.filter(e => e.type === 'project_state');
@@ -110,7 +112,7 @@ export function formatInjection(state: InjectionState): string {
     }
   }
 
-  // ── Other types (todo, guide, context_consolidated) ───────
+  // ── Other types (todo, guide) ─────────────────────────────
   const todos = allEntries.filter(e => e.type === 'todo');
   if (todos.length > 0) {
     sections.push('\n### Tasks');
@@ -127,18 +129,12 @@ export function formatInjection(state: InjectionState): string {
     }
   }
 
-  const consolidated = allEntries.filter(e => e.type === 'context_consolidated');
-  if (consolidated.length > 0) {
-    sections.push('\n### Context Consolidated');
-    for (const entry of sortByRelevance(consolidated)) {
-      sections.push(formatBulletEntry(entry, true));
-    }
-  }
-
   // ── Changes Since Last Session ────────────────────────────
-  if (state.delta_summary && state.delta_summary.details.length > 0) {
+  const activeDeltaDetails = state.delta_summary?.details
+    .filter(detail => isActiveEntryType(detail.type)) ?? [];
+  if (state.delta_summary && activeDeltaDetails.length > 0) {
     sections.push('\n### Changes Since Last Session');
-    sections.push(formatDeltaSummary(state.delta_summary, projectName));
+    sections.push(formatDeltaSummary({ ...state.delta_summary, details: activeDeltaDetails }, projectName));
   }
 
   // ── Available State Index ─────────────────────────────────
@@ -241,7 +237,7 @@ function formatAgentStateEntry(entry: InjectionEntry, projectName: string): stri
 
 function formatDeltaSummary(delta: DeltaSummary, projectName: string): string {
   const lines: string[] = [];
-  for (const detail of delta.details) {
+  for (const detail of delta.details.filter(detail => isActiveEntryType(detail.type))) {
     lines.push(formatDeltaDetail(detail, projectName));
   }
   return lines.join('\n');

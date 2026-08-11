@@ -154,7 +154,7 @@ describe('CP-060 post-success active-skill cleanup', () => {
     }
   });
 
-  test('current projections preserve CP-066 through CP-068 and publish CP-069 as SPEC v0.21.70', () => {
+  test('current projections preserve CP-066 through CP-069 and publish CP-070 as SPEC v0.21.71', () => {
     for (const path of CP066_CURRENT_GOVERNED_PATHS) {
       const content = readFileSync(path, 'utf8');
       expect(content).not.toContain('migration_source_files');
@@ -164,13 +164,15 @@ describe('CP-060 post-success active-skill cleanup', () => {
 
     const spec = readFileSync(join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS.md'), 'utf8');
     const changelog = readFileSync(join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS-changelog.md'), 'utf8');
-    expect(spec).toMatch(/^# SPEC-SAMS v0\.21\.70 — Stateful Agentic Modeling System$/mu);
-    expect(spec).toContain('**Version**: 0.21.70');
-    // CP-066/CP-067 projections are unchanged by CP-068/CP-069 and must still hold.
+    expect(spec).toMatch(/^# SPEC-SAMS v0\.21\.71 — Stateful Agentic Modeling System$/mu);
+    expect(spec).toContain('**Version**: 0.21.71');
+    // CP-066/CP-067 projections are unchanged by CP-068/CP-069/CP-070 and must still hold.
     expect(spec).toContain('WRITE_ALLOWED_TABLES.project_meta` remains UPDATE-only');
     expect(spec).toContain('one exact prevalidated `migration_manifest` INSERT plan is the sole exception');
     expect(spec).toContain("SqlSecurityError.violation='invalid_sql_param'");
     expect(spec).toContain('$sams_sql_param');
+    expect(changelog).toContain('## v0.21.71');
+    expect(changelog).toContain('| 0.21.71 | 2026-08-11 |');
     expect(changelog).toContain('## v0.21.70');
     expect(changelog).toContain('| 0.21.70 | 2026-08-10 |');
     expect(changelog).toContain('## v0.21.69');

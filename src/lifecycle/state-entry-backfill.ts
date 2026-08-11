@@ -15,9 +15,12 @@
 
 import { Database } from 'bun:sqlite';
 import type { EmbeddingProvider } from '../types.js';
+import { ENTRY_TYPES, isActiveEntryType } from '../types.js';
 import { embedDocumentBatch } from '../write/embedding.js';
 import { EMBEDDING_BATCH_SIZE, EMBEDDING_MAX_BATCH_SIZE } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
+
+const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
 /**
  * Backfill embeddings for state entries with embedding_status = 'pending'.
@@ -42,6 +45,7 @@ export async function backfillStateEntryEmbeddings(
       SELECT id FROM state_entries
       WHERE embedding_status = 'pending'
         AND invalid_at IS NULL
+        AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
       ORDER BY CASE injection_priority
         WHEN 'ALWAYS_LOADED' THEN 0
         WHEN 'SEARCH_AVAILABLE' THEN 1
@@ -49,15 +53,18 @@ export async function backfillStateEntryEmbeddings(
       END ASC, created_at DESC
       LIMIT ?
     )
-    RETURNING id, content
-  `).all(batchSize) as Array<{ id: number; content: string }>;
+      AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
+    RETURNING id, content, type
+  `).all(batchSize) as Array<{ id: number; content: string; type: string }>;
 
-  if (claimed.length === 0) return 0;
+  const activeClaims = claimed.filter(row => isActiveEntryType(row.type));
 
-  samsDebug.info('lifecycle', 'State entry embedding backfill batch starting', { claimedCount: claimed.length });
+  if (activeClaims.length === 0) return 0;
+
+  samsDebug.info('lifecycle', 'State entry embedding backfill batch starting', { claimedCount: activeClaims.length });
 
   // Batch embed all texts in single GPU dispatch
-  const texts = claimed.map(row => row.content);
+  const texts = activeClaims.map(row => row.content);
   const embeddings = await embedDocumentBatch(embeddingProvider, texts);
 
   // Detect batch-level failure vs per-item failure.
@@ -68,14 +75,15 @@ export async function backfillStateEntryEmbeddings(
     // Transient batch failure (timeout, pipeline unavailable, circuit breaker) —
     // reset to 'pending' so next cycle auto-retries.
     db.transaction(() => {
-      for (const row of claimed) {
+      for (const row of activeClaims) {
         db.prepare(
-          "UPDATE state_entries SET embedding_status = 'pending' WHERE id = ?"
+          `UPDATE state_entries SET embedding_status = 'pending'
+           WHERE id = ? AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
         ).run(row.id);
       }
     })();
     samsDebug.warn('lifecycle', 'State entry batch embedding failed — rows reset to pending for retry', {
-      count: claimed.length,
+      count: activeClaims.length,
     });
     return 0;
   }
@@ -84,22 +92,30 @@ export async function backfillStateEntryEmbeddings(
   let embedded = 0;
 
   const transaction = db.transaction(() => {
-    for (let i = 0; i < claimed.length; i++) {
-      const row = claimed[i];
+    for (let i = 0; i < activeClaims.length; i++) {
+      const row = activeClaims[i];
       const embedding = embeddings[i];
 
+      const current = db.prepare<{ type: string }, [number]>(
+        'SELECT type FROM state_entries WHERE id = ?'
+      ).get(row.id);
+      if (!current || !isActiveEntryType(current.type)) continue;
+
       if (embedding) {
+        const status = db.prepare(
+          `UPDATE state_entries SET embedding_status = 'complete'
+           WHERE id = ? AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
+        ).run(row.id);
+        if (status.changes !== 1) continue;
         db.prepare(
           'INSERT OR REPLACE INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)'
         ).run(row.id, new Float32Array(embedding));  // Copy: batch output shares ArrayBuffer
-        db.prepare(
-          "UPDATE state_entries SET embedding_status = 'complete' WHERE id = ?"
-        ).run(row.id);
         embedded++;
       } else {
         // Per-item failure — provider-confirmed null (deterministic); mark as failed.
         db.prepare(
-          "UPDATE state_entries SET embedding_status = 'failed' WHERE id = ?"
+          `UPDATE state_entries SET embedding_status = 'failed'
+           WHERE id = ? AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
         ).run(row.id);
       }
     }
@@ -110,10 +126,11 @@ export async function backfillStateEntryEmbeddings(
   } catch (txErr) {
     // Transaction failed after embeddings succeeded — reset to pending for retry.
     // The embeddings are lost (GC'd) but rows will be re-embedded next cycle.
-    for (const row of claimed) {
+    for (const row of activeClaims) {
       try {
         db.prepare(
-          "UPDATE state_entries SET embedding_status = 'pending' WHERE id = ?"
+          `UPDATE state_entries SET embedding_status = 'pending'
+           WHERE id = ? AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
         ).run(row.id);
       } catch { /* best effort */ }
     }
@@ -123,6 +140,6 @@ export async function backfillStateEntryEmbeddings(
     return 0;
   }
 
-  samsDebug.info('lifecycle', 'State entry embedding backfill batch complete', { embedded, total: claimed.length });
+  samsDebug.info('lifecycle', 'State entry embedding backfill batch complete', { embedded, total: activeClaims.length });
   return embedded;
 }

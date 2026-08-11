@@ -110,10 +110,12 @@ function makeTurn(overrides?: Partial<Turn>): Turn {
 // ─── Test Suite ─────────────────────────────────────────────
 
 let db: Database;
+let vecAvailable: boolean;
 
 beforeEach(() => {
   const result = createTestDb();
   db = result.db;
+  vecAvailable = result.vecAvailable;
   seedProjectMeta(db);
 });
 
@@ -134,8 +136,8 @@ describe('stripSAMSMarkers', () => {
     expect(stripSAMSMarkers(text)).toBe('Before  After');
   });
 
-  test('strips <sams:retrieved> blocks', () => {
-    const text = 'Before <sams:retrieved>data</sams:retrieved> After';
+  test('strips arbitrary paired <sams:*> blocks', () => {
+    const text = 'Before <sams:custom mode="future">data</sams:custom> After';
     expect(stripSAMSMarkers(text)).toBe('Before  After');
   });
 
@@ -472,5 +474,71 @@ describe('detectStimulusFromTurns', () => {
       expect(match.match_sources).toContain('keyword');
       expect(match.match_sources).toContain('subject');
     }
+  });
+
+  test('modern FTS and subject paths quarantine retired physical rows', async () => {
+    insertActivationEntry(db, {
+      entry_id: 'turn-active-control',
+      title: 'Modern quarantine active control',
+      content: 'modern quarantine needle active content',
+      subject_type: 'concept',
+      subject_id: 'modern-active-subject',
+    });
+    insertActivationEntry(db, {
+      entry_id: 'turn-retired',
+      type: 'context_consolidated',
+      title: 'RETIRED MODERN SECRET',
+      content: 'modern quarantine needle retired content',
+      subject_type: 'concept',
+      subject_id: 'modern-retired-subject',
+    });
+
+    const candidates = await detectStimulusFromTurns(
+      db,
+      [makeTurn({ userMessage: 'discuss modern quarantine needle modern-active-subject modern-retired-subject' })],
+      makeSessionContext(),
+      null,
+      'trigger',
+    );
+    expect(candidates.some(candidate => candidate.entry_id === 'turn-active-control')).toBe(true);
+    expect(candidates.some(candidate => candidate.entry_id === 'turn-retired')).toBe(false);
+  });
+
+  test('modern vector path quarantines retired rows before candidate construction', async () => {
+    if (!vecAvailable) return;
+
+    insertActivationEntry(db, {
+      entry_id: 'vector-active-control',
+      title: 'Active vector control',
+      content: 'active vector-only content',
+    });
+    insertActivationEntry(db, {
+      entry_id: 'vector-retired',
+      type: 'context_consolidated',
+      title: 'RETIRED VECTOR SECRET',
+      content: 'retired vector-only content',
+    });
+    const activeId = (db.prepare('SELECT id FROM state_entries WHERE entry_id = ?').get('vector-active-control') as { id: number }).id;
+    const retiredId = (db.prepare('SELECT id FROM state_entries WHERE entry_id = ?').get('vector-retired') as { id: number }).id;
+    const vector = new Float32Array(768);
+    vector[0] = 1;
+    db.prepare('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(activeId, vector);
+    db.prepare('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(retiredId, vector);
+
+    const provider: EmbeddingProvider = {
+      dimensions: 768,
+      modelId: 'turn-vector-test',
+      embedDocument: async () => vector,
+      embedQuery: async () => vector,
+    };
+    const candidates = await detectStimulusFromTurns(
+      db,
+      [makeTurn({ userMessage: 'semantic query words unrelated to stored vector bodies' })],
+      makeSessionContext(),
+      provider,
+      'semantic',
+    );
+    expect(candidates.some(candidate => candidate.entry_id === 'vector-active-control')).toBe(true);
+    expect(candidates.some(candidate => candidate.entry_id === 'vector-retired')).toBe(false);
   });
 });

@@ -101,6 +101,44 @@ describe('AUDN — Hash-first path', () => {
     const decision = checkAUDN(db, 'Old content', hash, null);
     expect(decision.action).toBe('CREATE'); // Should NOT match invalidated entry
   });
+
+  test('inactive exact-hash target fails closed instead of returning or suggesting it', () => {
+    const hash = 'inactive-exact-hash';
+    const id = insertTestEntry('inactive-entry', 'Retired duplicate content', hash, {
+      type: 'context_consolidated',
+      section: 'consolidated',
+    })!;
+    const before = db.query<{
+      times_derived: number;
+      storage_strength: number;
+      access_count: number;
+      last_accessed_at: string | null;
+    }, [number]>(
+      `SELECT times_derived, storage_strength, access_count, last_accessed_at
+       FROM state_entries WHERE id = ?`,
+    ).get(id)!;
+    const auditBefore = db.query<{ cnt: number }, []>(
+      `SELECT COUNT(*) AS cnt FROM write_audit_log`,
+    ).get()!.cnt;
+    const historyBefore = db.query<{ cnt: number }, []>(
+      `SELECT COUNT(*) AS cnt FROM state_history`,
+    ).get()!.cnt;
+
+    try {
+      checkAUDN(db, 'Retired duplicate content', hash, null);
+      throw new Error('expected inactive exact-hash rejection');
+    } catch (error: any) {
+      expect(error.name).toBe('ValidationError');
+      expect(error.field).toBe('type');
+    }
+
+    expect(db.query<typeof before, [number]>(
+      `SELECT times_derived, storage_strength, access_count, last_accessed_at
+       FROM state_entries WHERE id = ?`,
+    ).get(id)).toEqual(before);
+    expect(db.query<{ cnt: number }, []>(`SELECT COUNT(*) AS cnt FROM write_audit_log`).get()!.cnt).toBe(auditBefore);
+    expect(db.query<{ cnt: number }, []>(`SELECT COUNT(*) AS cnt FROM state_history`).get()!.cnt).toBe(historyBefore);
+  });
 });
 
 describe('AUDN — skip_audn', () => {
@@ -196,6 +234,26 @@ describe('AUDN — Embedding similarity path', () => {
 });
 
 describe('AUDN — FTS5 Jaccard fallback', () => {
+  test('broad candidate scan quarantines inactive rows while retaining an active control', () => {
+    const content = 'shared candidate terms alpha bravo charlie delta echo';
+    insertTestEntry('inactive-candidate', content, null, {
+      type: 'context_consolidated',
+      section: 'consolidated',
+    });
+
+    const withoutActive = checkAUDN(db, content, 'different-hash', null);
+    expect(withoutActive.action).toBe('CREATE');
+    expect(withoutActive.matchedEntryEntryId).toBeNull();
+
+    insertTestEntry('active-candidate', content, null, {
+      type: 'observation',
+      section: 'observations',
+    });
+    const withActive = checkAUDN(db, content, 'different-hash', null);
+    expect(withActive.action).toBe('REINFORCE');
+    expect(withActive.matchedEntryEntryId).toBe('active-candidate');
+  });
+
   test('high Jaccard (≥ 0.95) returns REINFORCE', () => {
     // Insert entry with very similar content
     const content = 'the quick brown fox jumps over the lazy dog every single day';

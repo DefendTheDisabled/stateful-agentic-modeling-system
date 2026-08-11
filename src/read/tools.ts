@@ -28,6 +28,9 @@ import type {
   ContributionType,
   MigrationManifestV1,
 } from '../types.js';
+// CP-070 B-01/B-04: the single active-type boundary. DB-derived `type` values stay `string`
+// until this helper narrows them; SQL predicates may reduce volume but never replace it.
+import { isActiveEntryType } from '../types.js';
 import {
   SQL_QUERY_TIMEOUT_MS,
   SQL_MAX_ROWS,
@@ -162,6 +165,115 @@ export function resolveEntryIds(db: Database, entryIds: string[]): string[] {
   });
 }
 
+/** One canonical, currently-active state endpoint (CP-070 B-04f). */
+export interface ActiveStateEndpoint {
+  /** Canonical entry_id exactly as its home project stores it. */
+  entry_id: string;
+  /** Federation project id, or `null` when the endpoint resolved in the local database. */
+  project_id: string | null;
+}
+
+/**
+ * Resolve one state-entry endpoint to a single canonical ACTIVE row across the local database
+ * and the active federation registry (CP-070 B-04f). This is the module-visible single home for
+ * endpoint validation used by transition recording and `transition_counts` maintenance planning;
+ * do not reimplement it elsewhere.
+ *
+ * Contract:
+ *  1. resolves the exact canonical local or active-registry project without broad semantic search;
+ *  2. opens remote databases READ-ONLY only and selects raw `entry_id,type`;
+ *  3. returns an endpoint only when exactly one available project contains it and its raw type is
+ *     active;
+ *  4. returns `null` for missing, multiply resolved, inactive, malformed, or unavailable endpoints,
+ *     without ever opening a writable remote connection or changing a journal mode.
+ *
+ * Returning `null` is the fail-closed signal: callers MUST perform no DML, audit, or counter
+ * effect for that endpoint.
+ */
+export function resolveActiveStateEndpoint(
+  db: Database,
+  endpointId: string,
+  federationDb?: Database | null,
+): ActiveStateEndpoint | null {
+  if (typeof endpointId !== 'string' || endpointId.length === 0) return null;
+
+  const parts = endpointId.split(':');
+  if (parts.length !== 2) return null; // malformed / unresolvable without a project prefix
+  const [prefix, seq] = parts;
+  if (prefix.length === 0 || seq.length === 0) return null;
+
+  // Resolve local identity before accepting any local row. Parsing and identity checks precede
+  // local acceptance so a malformed-but-physically-present ID cannot bypass B-04f.
+  const meta = db.query<{ key: string; value: string }, []>(
+    `SELECT key, value FROM project_meta WHERE key IN ('project_uuid', 'project_id', 'project_name')`,
+  ).all();
+  const localUuid = meta.find(row => row.key === 'project_uuid')?.value ?? null;
+  const localNames = new Set(meta
+    .filter(row => row.key === 'project_id' || row.key === 'project_name')
+    .map(row => row.value));
+
+  // An exact physical row is a local claim even when its prefix is not local metadata. A normal
+  // display-form request additionally claims the canonical local UUID row only when the prefix
+  // actually identifies this project. Multiple distinct local rows or any inactive local claim
+  // fail closed rather than selecting one by query order.
+  const localCandidateIds = new Set<string>([endpointId]);
+  if (localUuid && (prefix === localUuid || localNames.has(prefix))) {
+    localCandidateIds.add(`${localUuid}:${seq}`);
+  }
+  const localPlaceholders = [...localCandidateIds].map(() => '?').join(', ');
+  const localRows = db.query<{ entry_id: string; type: string }, string[]>(
+    `SELECT entry_id, type FROM state_entries WHERE entry_id IN (${localPlaceholders})`,
+  ).all(...localCandidateIds);
+  if (localRows.some(row => !isActiveEntryType(row.type)) || localRows.length > 1) return null;
+  const localEndpoint = localRows.length === 1
+    ? { entry_id: localRows[0].entry_id, project_id: null }
+    : null;
+
+  // ── Competing remote claims through the ACTIVE federation registry ──
+  // The local project may also be registered in federation.db. Exclude only that exact project
+  // identity; any other id/name match competes with a local claim and makes routing ambiguous.
+  if (!federationDb) return localEndpoint;
+
+  let projects: Array<{ id: string; path: string; name: string; db_relative: string }>;
+  try {
+    projects = federationDb.query<{ id: string; path: string; name: string; db_relative: string }, [string, string]>(
+      'SELECT id, path, name, db_relative FROM projects WHERE (id = ? OR name = ?) AND active = 1',
+    ).all(prefix, prefix);
+  } catch {
+    return null; // registry unavailable — fail closed
+  }
+  const competingProjects = projects.filter(project => localUuid === null || project.id !== localUuid);
+  if (localEndpoint) return competingProjects.length === 0 ? localEndpoint : null;
+
+  // Exactly one non-local active project may claim the endpoint; id/name ambiguity fails closed.
+  if (competingProjects.length !== 1) return null;
+  const project = competingProjects[0];
+
+  let remoteDb: Database;
+  try {
+    const dbPath = join(project.path, project.db_relative);
+    if (!existsSync(dbPath)) return null;
+    // READ-ONLY only: no writable handle, no PRAGMA journal_mode, no -wal/-shm sidecars.
+    remoteDb = new Database(dbPath, { readonly: true });
+  } catch {
+    return null; // unavailable — fail closed
+  }
+  try {
+    remoteDb.exec('PRAGMA busy_timeout = 2000');
+    const remoteCandidateIds = new Set([endpointId, `${project.id}:${seq}`]);
+    const placeholders = [...remoteCandidateIds].map(() => '?').join(', ');
+    const remoteRows = remoteDb.query<{ entry_id: string; type: string }, string[]>(
+      `SELECT entry_id, type FROM state_entries WHERE entry_id IN (${placeholders})`,
+    ).all(...remoteCandidateIds);
+    if (remoteRows.length !== 1 || !isActiveEntryType(remoteRows[0].type)) return null;
+    return { entry_id: remoteRows[0].entry_id, project_id: project.id };
+  } catch {
+    return null;
+  } finally {
+    try { remoteDb.close(); } catch { /* ignore close failure */ }
+  }
+}
+
 /**
  * Retrieve full content of specific state entries by ID (§5.1 sams_get_state).
  * Direct lookup by entry_ids — bypasses tier filtering.
@@ -244,7 +356,11 @@ export function getState(
       `SELECT * FROM state_entries WHERE entry_id IN (${placeholders})`
     ).all(...resolvedIds);
 
+    // CP-070 B-04: quarantine physically-retained inactive rows BEFORE any typed shaping.
+    // A retired row is semantically absent from sams_get_state; governed `sams_sql mode:'read'`
+    // remains the only diagnostic path to it.
     for (const entry of entries) {
+      if (!isActiveEntryType(entry.type)) continue;
       const obj = processEntryRow(db, entry, input);
       // Determine project_id for local entries
       obj.project_id = localName ?? localUuid ?? 'local';
@@ -285,9 +401,12 @@ export function getState(
             `SELECT * FROM state_entries WHERE entry_id IN (${placeholders})`
           ).all(...resolvedIds);
 
-          const foundIds = new Set(entries.map(e => e.entry_id));
+          // CP-070 B-04: quarantine inactive remote rows before typed shaping. A retired row
+          // is reported through the existing not-found path rather than surfaced as state.
+          const activeEntries = entries.filter(e => isActiveEntryType(e.type));
+          const foundIds = new Set(activeEntries.map(e => e.entry_id));
 
-          for (const entry of entries) {
+          for (const entry of activeEntries) {
             const obj = processEntryRow(remoteDb, entry, input);
             obj.project_id = projectRow.name;
             allEntries.push(obj);
@@ -350,20 +469,31 @@ function processEntryRow(db: Database, entry: EntryDBRow, input: GetStateInput):
   }
 
   // Include related entries if requested (coactivation pairs, §3.12, §7.5.1)
+  // CP-070 B-04: a coactivation target that resolves to a physically-retained inactive row is
+  // excluded before it becomes semantic metadata. Overfetch then narrow so an inactive row does
+  // not consume one of the five presented slots. A target that does not resolve in this database
+  // is NOT proven inactive (it may be a federated pair), so it is preserved as an identifier.
   if (input.include_related) {
-    const related = db.query<CoactivationRow, [string, string]>(
-      `SELECT b_entry_id AS related_id, coactivation_count
-       FROM coactivation_pairs WHERE a_entry_id = ?
-       UNION ALL
-       SELECT a_entry_id AS related_id, coactivation_count
-       FROM coactivation_pairs WHERE b_entry_id = ?
-       ORDER BY coactivation_count DESC LIMIT 5`
+    const related = db.query<CoactivationRow & { related_type: string | null }, [string, string]>(
+      `SELECT cp.related_id, cp.coactivation_count,
+              (SELECT se.type FROM state_entries se WHERE se.entry_id = cp.related_id) AS related_type
+       FROM (
+         SELECT b_entry_id AS related_id, coactivation_count
+         FROM coactivation_pairs WHERE a_entry_id = ?
+         UNION ALL
+         SELECT a_entry_id AS related_id, coactivation_count
+         FROM coactivation_pairs WHERE b_entry_id = ?
+       ) cp
+       ORDER BY cp.coactivation_count DESC LIMIT 25`
     ).all(entry.entry_id, entry.entry_id);
-    obj.related_entries = related.map(r => ({
-      entry_id: r.related_id,
-      relationship_type: 'coactivation' as const,
-      coactivation_count: r.coactivation_count,
-    }));
+    obj.related_entries = related
+      .filter(r => r.related_type === null || isActiveEntryType(r.related_type))
+      .slice(0, 5)
+      .map(r => ({
+        entry_id: r.related_id,
+        relationship_type: 'coactivation' as const,
+        coactivation_count: r.coactivation_count,
+      }));
   }
 
   return obj;
@@ -472,7 +602,25 @@ interface ProjectMetaUpdatePlan {
   audit: SqlWriteAuditSnapshot;
 }
 
-type SqlValidationPlan = OrdinarySqlPlan | MigrationManifestInsertPlan | ProjectMetaUpdatePlan;
+/**
+ * CP-070 B-04f: the typed ordinary-write plan for the one allowed public view whose INSERT can
+ * reach `state_entries`. `trg_validation_findings_api_insert` resolves `NEW.entry_id` into
+ * `validation_findings.state_entry_id`, and a high/critical severity row then fires
+ * `trg_validation_confidence_reduce`, which updates confidence/version on `state_entries`.
+ * The view and both triggers remain byte-exact; this plan is what makes their existing bytes safe.
+ */
+interface ValidationFindingInsertPlan {
+  kind: 'validation_findings_api_insert';
+  /** The exact, unambiguously identified `state_entries.entry_id` this INSERT targets. */
+  entryId: string;
+  audit: SqlWriteAuditSnapshot;
+}
+
+type SqlValidationPlan =
+  | OrdinarySqlPlan
+  | MigrationManifestInsertPlan
+  | ProjectMetaUpdatePlan
+  | ValidationFindingInsertPlan;
 
 const ORDINARY_SQL_PLAN: OrdinarySqlPlan = { kind: 'ordinary' };
 const SQL_STRING_LITERAL_SOURCE = "'(?:''|[^'])*'";
@@ -548,10 +696,18 @@ function validateOrdinaryWriteParams(params: readonly unknown[]): SqlParam[] {
   return validated;
 }
 
-function serializeSqlParamsForAudit(params: readonly SqlParam[]): string {
-  return JSON.stringify(params.map(param => typeof param === 'bigint'
-    ? { $sams_sql_param: 'bigint', decimal: param.toString(10) }
-    : param));
+function auditJsonReplacer(_key: string, value: unknown): unknown {
+  return typeof value === 'bigint'
+    ? { $sams_sql_param: 'bigint', decimal: value.toString(10) }
+    : value;
+}
+
+function serializeJsonForAudit(value: unknown): string {
+  return JSON.stringify(value, auditJsonReplacer);
+}
+
+export function serializeSqlParamsForAudit(params: readonly SqlParam[]): string {
+  return serializeJsonForAudit(params);
 }
 
 function snapshotSqlInput(
@@ -689,6 +845,79 @@ function parseProjectMetaUpdatePlan(
     );
   }
   return { kind: 'project_meta_update', key, value, audit };
+}
+
+/**
+ * Build the typed `validation_findings_api` INSERT plan (CP-070 B-04f).
+ *
+ * Requires an explicit column list containing `entry_id` exactly once, refuses direct
+ * `state_entry_id` assignment (which would bypass the trigger's governed resolution), and maps a
+ * single literal or positional `?` to that column. NULL, missing/duplicate columns,
+ * expressions/subqueries, named/numbered/misaligned parameters, and any shape whose target cannot
+ * be identified exactly all fail closed BEFORE a transaction is opened.
+ */
+function buildValidationFindingInsertPlan(
+  input: SqlInput,
+  audit: SqlWriteAuditSnapshot,
+): ValidationFindingInsertPlan {
+  const params = input.params ?? [];
+  const stripped = stripSingleQuotedStrings(input.query);
+  if (/\?\d/.test(stripped) || /[:@$]\w/.test(stripped)) {
+    ambiguousStateReference('numbered or named parameters cannot be aligned to entry_id');
+  }
+  if ((input.query.match(/\?/g) ?? []).length !== (stripped.match(/\?/g) ?? []).length) {
+    ambiguousStateReference('a "?" inside a string literal breaks parameter alignment');
+  }
+  if (/\bSELECT\b/i.test(stripped)) {
+    ambiguousStateReference('INSERT ... SELECT cannot expose its entry_id statically');
+  }
+
+  const columns = extractInsertColumns(input.query, 'validation_findings_api');
+  const tokens = extractInsertValueTokens(input.query, 'validation_findings_api');
+  if (columns.length !== tokens.length) {
+    ambiguousStateReference('INSERT column count does not match its VALUES tuple');
+  }
+  assertExactPositionalValueTokens(input.query, tokens, params, 'validation_findings_api INSERT');
+  if (columns.includes('state_entry_id')) {
+    throw new SqlSecurityError(
+      'Direct assignment of `state_entry_id` through validation_findings_api is refused; supply '
+        + '`entry_id` so the governed view trigger resolves the target state entry.',
+      'forbidden_column',
+    );
+  }
+
+  const entryIdPositions: number[] = [];
+  columns.forEach((column, index) => { if (column === 'entry_id') entryIdPositions.push(index); });
+  if (entryIdPositions.length === 0) {
+    ambiguousStateReference('INSERT omits the entry_id column');
+  }
+  if (entryIdPositions.length > 1) {
+    ambiguousStateReference('duplicate entry_id column');
+  }
+
+  const target = entryIdPositions[0];
+  let placeholderIndex = 0;
+  for (let i = 0; i < target; i += 1) {
+    if (tokens[i].trim() === '?') placeholderIndex += 1;
+  }
+  const value = decodeStateRefToken(tokens[target], placeholderIndex, params, 'entry_id');
+  if (typeof value !== 'string' || value.length === 0) {
+    ambiguousStateReference('entry_id must bind a nonempty string');
+  }
+  return { kind: 'validation_findings_api_insert', entryId: value, audit };
+}
+
+/** Select the referenced row as raw `id,type` and assert it active (CP-070 B-04f step 3/4). */
+function assertValidationFindingTargetActive(db: Database, entryId: string): void {
+  const row = db.query<{ id: number; type: string }, [string]>(
+    'SELECT id, type FROM state_entries WHERE entry_id = ? LIMIT 1',
+  ).get(entryId);
+  if (!row) {
+    inactiveStateReference('entry_id', entryId, 'not an existing state entry');
+  }
+  if (!isActiveEntryType(row.type)) {
+    inactiveStateReference('entry_id', entryId, 'a retired (inactive) state entry');
+  }
 }
 
 /**
@@ -852,6 +1081,17 @@ function validateSql(
         }
         return parseProjectMetaUpdatePlan(sql, options?.input?.params ?? [], options.audit);
       }
+      // CP-070 B-04f: the one allowed ordinary view write whose trigger chain reaches
+      // state_entries gets a typed plan instead of the generic ordinary path.
+      if (targetTable === 'validation_findings_api' && stmtType === 'INSERT') {
+        if (!options?.input || !options.audit) {
+          throw new SqlSecurityError(
+            'Validated validation_findings_api INSERT is missing its immutable request/audit snapshot.',
+            'missing_audit_snapshot',
+          );
+        }
+        return buildValidationFindingInsertPlan(options.input, options.audit);
+      }
       if (targetTable === 'delegation_events' && stmtType === 'UPDATE') {
         // Only allow UPDATE on enrichment columns
         const setClause = sql.match(/SET\s+(.+?)(?:WHERE|$)/is)?.[1] ?? '';
@@ -886,6 +1126,8 @@ interface MaintenancePolicy {
   targetTable: string;
   writtenColumns: string[];
   maxRows: number;
+  /** CP-070 B-04f: exact state-reference plan for this statement (fail-closed when ambiguous). */
+  stateRefPlan: StateReferencePlan;
 }
 
 function normalizeSqlIdentifier(raw: string): string | null {
@@ -971,6 +1213,500 @@ function extractWrittenColumns(sql: string, stmtType: string, targetTable: strin
   if (stmtType === 'UPDATE') return extractUpdateColumns(sql);
   if (stmtType === 'INSERT') return extractInsertColumns(sql, targetTable);
   return [];
+}
+
+// ─── CP-070 B-04f: maintenance state-reference schema ───────────────────────────
+//
+// Table allowlisting and foreign keys do NOT enforce the active semantic model. Every
+// maintenance-allowed table that can reference `state_entries` declares its exact reference
+// columns here; the planner below validates each referenced row's raw `type` before DML and
+// again inside the write transaction. Exclusions are exact and purpose-stated, never a blanket
+// "maintenance is raw" exemption.
+
+/** How a reference column names a state entry. */
+type StateRefKind =
+  /** INTEGER column referencing `state_entries.id`. */
+  | 'entry_pk'
+  /** TEXT column referencing `state_entries.entry_id` within this database. */
+  | 'entry_id'
+  /** TEXT endpoint that may live in this database OR an active federation project. */
+  | 'federated_entry_id';
+
+interface StateRefColumn {
+  column: string;
+  kind: StateRefKind;
+  nullable: boolean;
+}
+
+interface MaintenanceTableRefSchema {
+  /** Exact state-reference columns; empty when the table has none. */
+  columns: StateRefColumn[];
+  /**
+   * Exact, purpose-stated reason this table carries no direct reference validation.
+   * Absent for tables whose references ARE validated.
+   */
+  exclusion?: string;
+  /**
+   * Observation-time telemetry (CP-070 B-04f `transition_counts`): INSERT and endpoint-changing
+   * UPDATE resolve both endpoints federation-wide immediately before DML and again inside the
+   * transaction, but a non-endpoint UPDATE/DELETE governs the already-recorded row by exact pair
+   * identity and makes NO claim that remote endpoints remain currently active.
+   */
+  observationTimeOnly?: boolean;
+}
+
+const MAINTENANCE_STATE_REFERENCES: Record<string, MaintenanceTableRefSchema> = {
+  // Target row itself — validated by the B-04e complete before-row path, not as a column reference.
+  state_entries: { columns: [], exclusion: 'target row validated by the complete before-row active check (B-04e)' },
+  injection_log: { columns: [{ column: 'state_entry_id', kind: 'entry_pk', nullable: false }] },
+  retrieval_feedback: { columns: [{ column: 'state_entry_id', kind: 'entry_pk', nullable: false }] },
+  coactivation_pairs: {
+    columns: [
+      { column: 'a_entry_id', kind: 'entry_id', nullable: false },
+      { column: 'b_entry_id', kind: 'entry_id', nullable: false },
+    ],
+  },
+  transition_counts: {
+    columns: [
+      { column: 'from_entry_id', kind: 'federated_entry_id', nullable: false },
+      { column: 'to_entry_id', kind: 'federated_entry_id', nullable: false },
+    ],
+    observationTimeOnly: true,
+  },
+  state_lineage: {
+    columns: [
+      { column: 'synthesized_state_entry_id', kind: 'entry_pk', nullable: false },
+      { column: 'source_state_entry_id', kind: 'entry_pk', nullable: true },
+    ],
+  },
+  validation_findings: { columns: [{ column: 'state_entry_id', kind: 'entry_pk', nullable: true }] },
+  state_nodes: { columns: [{ column: 'state_entry_id', kind: 'entry_pk', nullable: true }] },
+  // PHYSICAL-ONLY EXCLUSION: state_edges.source_id/target_id reference state_nodes, not
+  // state_entries. Its transitive state dependency is bounded by active validation of every
+  // non-NULL state_nodes.state_entry_id above, and the graph has no live population/output.
+  // Any live graph population, node-validation bypass, or direct state reference forces recensus.
+  state_edges: { columns: [], exclusion: 'graph edges reference state_nodes (FK-governed), never state_entries directly' },
+  // NO-STATE-REFERENCE EXCLUSION — existing table-specific governance is unchanged.
+  session_agents: { columns: [], exclusion: 'no state_entries reference' },
+  delegation_events: { columns: [], exclusion: 'no state_entries reference' },
+  sessions: { columns: [], exclusion: 'no state_entries reference' },
+  project_meta: { columns: [], exclusion: 'no state_entries reference' },
+};
+
+/** A concrete state reference derived from the statement itself (INSERT values / UPDATE SET). */
+type StateReferenceValue = string | bigint | null;
+
+interface PlannedStateRef {
+  column: string;
+  kind: StateRefKind;
+  value: StateReferenceValue;
+}
+
+interface StateReferencePlan {
+  /** Reference columns declared for this table. */
+  schema: MaintenanceTableRefSchema;
+  /** References the statement itself assigns (the "resulting" set). */
+  statementRefs: PlannedStateRef[];
+  /** True when the statement assigns at least one declared reference column. */
+  changesReferences: boolean;
+}
+
+function ambiguousStateReference(detail: string): never {
+  throw new SqlSecurityError(
+    `Could not resolve the exact state-entry reference for this maintenance statement (${detail}). `
+      + 'Bind each state reference as a single positional "?" placeholder or a plain literal.',
+    'ambiguous_state_reference',
+  );
+}
+
+const CANONICAL_SIGNED_DECIMAL = /^(?:0|[1-9]\d*|-[1-9]\d*)$/;
+
+/**
+ * Convert one maintenance `entry_pk` reference to the exact signed-int64 identity SQLite uses.
+ * Numbers are accepted only while JS can represent them exactly; string forms must be canonical
+ * decimals so validation never proves a rounded/ambiguous identity while SQLite executes another.
+ */
+function exactSignedInt64Reference(value: unknown, detail: string): bigint {
+  let parsed: bigint;
+  if (typeof value === 'bigint') {
+    parsed = value;
+  } else if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value)) {
+      ambiguousStateReference(`${detail} is an unsafe JavaScript integer; bind a canonical decimal string or bigint`);
+    }
+    parsed = BigInt(value);
+  } else if (typeof value === 'string') {
+    if (!CANONICAL_SIGNED_DECIMAL.test(value)) {
+      ambiguousStateReference(`${detail} must be a canonical signed decimal integer`);
+    }
+    try {
+      parsed = BigInt(value);
+    } catch {
+      ambiguousStateReference(`${detail} is not a signed 64-bit integer`);
+    }
+  } else {
+    ambiguousStateReference(`${detail} must be an integer, canonical decimal string, or bigint`);
+  }
+  if (parsed < SQLITE_INT64_MIN || parsed > SQLITE_INT64_MAX) {
+    ambiguousStateReference(`${detail} is outside SQLite's signed 64-bit INTEGER range`);
+  }
+  return parsed;
+}
+
+function exactStateReferenceValue(value: unknown, kind: StateRefKind, detail: string): StateReferenceValue {
+  if (value === null) return null;
+  if (kind === 'entry_pk') return exactSignedInt64Reference(value, detail);
+  if (typeof value === 'string') return value;
+  ambiguousStateReference(`${detail} must be a string or NULL`);
+}
+
+/** Decode one INSERT/SET value token into its bound value, or fail closed. */
+function decodeStateRefToken(
+  token: string,
+  placeholderIndex: number,
+  params: readonly unknown[],
+  kind: StateRefKind,
+): StateReferenceValue {
+  const trimmed = token.trim();
+  if (trimmed === '?') {
+    if (placeholderIndex >= params.length) {
+      ambiguousStateReference('placeholder has no bound parameter');
+    }
+    const value = params[placeholderIndex];
+    return exactStateReferenceValue(value, kind, 'bound state reference');
+  }
+  if (/^NULL$/i.test(trimmed)) return null;
+  if (/^-?\d+$/.test(trimmed)) {
+    return exactStateReferenceValue(trimmed, kind, 'bare state-reference literal');
+  }
+  if (/^'(?:''|[^'])*'$/.test(trimmed)) {
+    return exactStateReferenceValue(
+      trimmed.slice(1, -1).replace(/''/g, "'"),
+      kind,
+      'quoted state-reference literal',
+    );
+  }
+  ambiguousStateReference(`unsupported reference expression "${trimmed}"`);
+}
+
+/** Split a parenthesised list on top-level commas, refusing nested parens/subqueries. */
+function splitTopLevelList(raw: string): string[] {
+  if (/[()]/.test(stripSingleQuotedStrings(raw))) {
+    ambiguousStateReference('expressions or subqueries in a reference position');
+  }
+  return raw.split(',').map(part => part.trim());
+}
+
+function extractInsertValueTokens(sql: string, targetTable: string): string[] {
+  const escaped = targetTable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = sql.match(
+    new RegExp(`INSERT\\s+(?:OR\\s+\\w+\\s+)?INTO\\s+${escaped}\\s*\\([^)]+\\)\\s*VALUES\\s*\\(([\\s\\S]+)\\)\\s*$`, 'i'),
+  );
+  if (!match) {
+    ambiguousStateReference('INSERT must use a single explicit VALUES tuple');
+  }
+  return splitTopLevelList(match[1]);
+}
+
+/**
+ * Prove that SQLite's positional parameter order is identical to the typed plan's order.
+ * A placeholder-bearing expression such as `? + 0` is a real SQLite binding but is not one
+ * atomic value token; accepting it would let the planner validate one parameter while DML binds
+ * another. Every value-token placeholder must therefore be exactly `?`, and the complete query's
+ * positional count must equal the detached parameter array before any transaction or DML.
+ */
+function assertExactPositionalValueTokens(
+  query: string,
+  valueTokens: readonly string[],
+  params: readonly unknown[],
+  context: string,
+): void {
+  const strippedQuery = stripSingleQuotedStrings(query);
+  if (/\?\d/.test(strippedQuery) || /[:@$]\w/.test(strippedQuery)) {
+    ambiguousStateReference(`${context} must use unnumbered positional "?" parameters only`);
+  }
+  for (const token of valueTokens) {
+    if (stripSingleQuotedStrings(token).includes('?') && token.trim() !== '?') {
+      ambiguousStateReference(
+        `${context} contains a placeholder-bearing value expression ${JSON.stringify(token.trim())}`,
+      );
+    }
+  }
+  const placeholderCount = countPlaceholders(query);
+  if (placeholderCount !== params.length) {
+    ambiguousStateReference(
+      `${context} has ${placeholderCount} positional placeholders but ${params.length} parameters`,
+    );
+  }
+}
+
+/** Apply exact value-token/parameter alignment to every maintenance DML shape. */
+function assertMaintenanceValueTokenAlignment(
+  input: MaintenanceSqlInput,
+  stmtType: string,
+  targetTable: string,
+): void {
+  const params = input.params ?? [];
+  if (stmtType === 'INSERT') {
+    assertExactPositionalValueTokens(
+      input.query,
+      extractInsertValueTokens(input.query, targetTable),
+      params,
+      `${targetTable} maintenance INSERT`,
+    );
+    return;
+  }
+  if (stmtType === 'UPDATE') {
+    const assignments = splitTopLevelList(extractUpdateSetClause(input.query));
+    const tokens = assignments.map(assignment => {
+      const eq = assignment.indexOf('=');
+      if (eq < 0) ambiguousStateReference(`unparsable SET assignment ${JSON.stringify(assignment)}`);
+      return assignment.slice(eq + 1).trim();
+    });
+    assertExactPositionalValueTokens(
+      input.query,
+      tokens,
+      params,
+      `${targetTable} maintenance UPDATE`,
+    );
+    return;
+  }
+
+  // DELETE has no value token, but exact query/parameter alignment is still required because its
+  // before-image SELECT and DML must bind the identical pair of values.
+  assertExactPositionalValueTokens(input.query, [], params, `${targetTable} maintenance DELETE`);
+}
+
+/**
+ * Build the exact reference plan for a maintenance statement (CP-070 B-04f).
+ * Fails closed on ambiguous columns, expressions, parameter styles, or shapes.
+ */
+function buildStateReferencePlan(
+  input: MaintenanceSqlInput,
+  stmtType: string,
+  targetTable: string,
+): StateReferencePlan {
+  const schema = MAINTENANCE_STATE_REFERENCES[targetTable];
+  if (!schema) {
+    // A newly allowlisted maintenance table has no classified reference schema — fail closed
+    // rather than silently treating it as reference-free.
+    throw new SqlSecurityError(
+      `Table "${targetTable}" has no CP-070 state-reference classification; maintenance is refused until it is classified.`,
+      'unclassified_maintenance_table',
+    );
+  }
+  if (schema.columns.length === 0) {
+    return { schema, statementRefs: [], changesReferences: false };
+  }
+
+  const params = input.params ?? [];
+  const stripped = stripSingleQuotedStrings(input.query);
+  // Exact parameter alignment is a precondition for mapping a reference column to its value.
+  // UPDATE/DELETE already fail closed in assertMaintenanceParamSafety; INSERT is checked here.
+  if (/\?\d/.test(stripped) || /[:@$]\w/.test(stripped)) {
+    ambiguousStateReference('numbered or named parameters cannot be aligned to a reference column');
+  }
+  if ((input.query.match(/\?/g) ?? []).length !== (stripped.match(/\?/g) ?? []).length) {
+    ambiguousStateReference('a "?" inside a string literal breaks parameter alignment');
+  }
+
+  const byColumn = new Map(schema.columns.map(c => [c.column, c]));
+  const statementRefs: PlannedStateRef[] = [];
+
+  if (stmtType === 'INSERT') {
+    if (/\bSELECT\b/i.test(stripped)) {
+      ambiguousStateReference('INSERT ... SELECT cannot expose its reference values statically');
+    }
+    const columns = extractInsertColumns(input.query, targetTable);
+    const tokens = extractInsertValueTokens(input.query, targetTable);
+    if (columns.length !== tokens.length) {
+      ambiguousStateReference('INSERT column count does not match its VALUES tuple');
+    }
+    let placeholderIndex = 0;
+    for (let i = 0; i < columns.length; i += 1) {
+      const isPlaceholder = tokens[i].trim() === '?';
+      const declared = byColumn.get(columns[i]);
+      if (declared) {
+        if (statementRefs.some(r => r.column === declared.column)) {
+          ambiguousStateReference(`duplicate reference column "${declared.column}"`);
+        }
+        statementRefs.push({
+          column: declared.column,
+          kind: declared.kind,
+          value: decodeStateRefToken(tokens[i], placeholderIndex, params, declared.kind),
+        });
+      }
+      if (isPlaceholder) placeholderIndex += 1;
+    }
+    // Every non-nullable declared reference must be supplied by an INSERT.
+    for (const declared of schema.columns) {
+      if (!declared.nullable && !statementRefs.some(r => r.column === declared.column)) {
+        ambiguousStateReference(`INSERT omits required reference column "${declared.column}"`);
+      }
+    }
+  } else if (stmtType === 'UPDATE') {
+    const assignments = splitTopLevelList(extractUpdateSetClause(input.query));
+    let placeholderIndex = 0;
+    for (const assignment of assignments) {
+      const eq = assignment.indexOf('=');
+      if (eq < 0) ambiguousStateReference(`unparsable SET assignment "${assignment}"`);
+      const column = normalizeSqlIdentifier(assignment.slice(0, eq));
+      const token = assignment.slice(eq + 1).trim();
+      const isPlaceholder = token === '?';
+      if (column && byColumn.has(column)) {
+        const declared = byColumn.get(column)!;
+        if (statementRefs.some(r => r.column === declared.column)) {
+          ambiguousStateReference(`duplicate reference column "${declared.column}"`);
+        }
+        statementRefs.push({
+          column: declared.column,
+          kind: declared.kind,
+          value: decodeStateRefToken(token, placeholderIndex, params, declared.kind),
+        });
+      }
+      if (isPlaceholder) placeholderIndex += 1;
+    }
+  }
+
+  return { schema, statementRefs, changesReferences: statementRefs.length > 0 };
+}
+
+function inactiveStateReference(column: string, value: unknown, detail: string): never {
+  const rendered = typeof value === 'bigint' ? value.toString(10) : JSON.stringify(value);
+  throw new SqlSecurityError(
+    `Maintenance statement references state entry ${rendered} through "${column}", `
+      + `which is ${detail}. Governed \`sams_sql mode:'read'\` remains the only path to a retired row; `
+      + 'repairing one requires separate migration authority.',
+    'inactive_state_reference',
+  );
+}
+
+/**
+ * Validate every state reference this statement retains or produces (CP-070 B-04f).
+ *
+ * Called BEFORE the transaction (where statically resolvable) and again inside `BEGIN IMMEDIATE`
+ * before the first DML, so a view/trigger, concurrent change, or before-image cannot alter
+ * reachability between the check and the write. Throws — the caller rolls back with zero effect.
+ *
+ * For UPDATE/DELETE the validated set is the RESULTING reference set per affected row: the
+ * statement-assigned value where present, otherwise the retained before-image value. That is why
+ * an update to a non-reference column still rejects when the row's retained reference is inactive.
+ */
+function assertStateReferencesActive(
+  db: Database,
+  policy: MaintenancePolicy,
+  /**
+   * Affected-row before-image, or `null` for the pre-transaction pass that validates only the
+   * statically-resolvable statement-assigned references.
+   */
+  beforeRows: Record<string, any>[] | null,
+  federationDb?: Database | null,
+): void {
+  const plan = policy.stateRefPlan;
+  if (plan.schema.columns.length === 0) return;
+
+  // `transition_counts` observation-time carve-out: a non-endpoint UPDATE or a DELETE governs the
+  // already-recorded telemetry row by exact pair identity and asserts nothing about remote
+  // endpoints remaining currently active.
+  if (plan.schema.observationTimeOnly && policy.stmtType !== 'INSERT' && !plan.changesReferences) {
+    return;
+  }
+
+  const declaredByColumn = new Map(plan.schema.columns.map(c => [c.column, c]));
+  const toValidate: PlannedStateRef[] = [];
+
+  if (beforeRows === null) {
+    // Pre-transaction pass: only the statement-assigned references are statically resolvable.
+    // Retained before-image references are validated by the in-transaction pass.
+    toValidate.push(...plan.statementRefs);
+  } else if (policy.stmtType === 'INSERT') {
+    toValidate.push(...plan.statementRefs);
+  } else {
+    // No affected rows → no DML effect → nothing to validate.
+    if (beforeRows.length === 0) return;
+    for (const row of beforeRows) {
+      for (const declared of plan.schema.columns) {
+        const assigned = plan.statementRefs.find(r => r.column === declared.column);
+        if (assigned) {
+          toValidate.push(assigned);
+          continue;
+        }
+        if (!Object.hasOwn(row, declared.column)) {
+          ambiguousStateReference(`before-image is missing reference column "${declared.column}"`);
+        }
+        toValidate.push({
+          column: declared.column,
+          kind: declared.kind,
+          value: exactStateReferenceValue(
+            row[declared.column] ?? null,
+            declared.kind,
+            `before-image reference "${declared.column}"`,
+          ),
+        });
+      }
+    }
+  }
+
+  for (const ref of toValidate) {
+    const declared = declaredByColumn.get(ref.column)!;
+    if (ref.value === null) {
+      if (declared.nullable) continue;
+      inactiveStateReference(ref.column, null, 'NULL for a required state reference');
+    }
+
+    if (ref.kind === 'entry_pk') {
+      if (typeof ref.value !== 'bigint') {
+        ambiguousStateReference(`"${ref.column}" did not preserve an exact state_entries.id`);
+      }
+      const row = db.query<{ type: string }, [bigint]>(
+        'SELECT type FROM state_entries WHERE id = ? LIMIT 1',
+      ).get(ref.value);
+      if (!row) inactiveStateReference(ref.column, ref.value, 'not an existing state entry');
+      if (!isActiveEntryType(row.type)) {
+        inactiveStateReference(ref.column, ref.value, 'a retired (inactive) state entry');
+      }
+    } else if (ref.kind === 'entry_id') {
+      const row = db.query<{ type: string }, [string]>(
+        'SELECT type FROM state_entries WHERE entry_id = ? LIMIT 1',
+      ).get(String(ref.value));
+      if (!row) inactiveStateReference(ref.column, ref.value, 'not an existing state entry');
+      if (!isActiveEntryType(row.type)) {
+        inactiveStateReference(ref.column, ref.value, 'a retired (inactive) state entry');
+      }
+    } else {
+      // Federated endpoint: exact local/registry read-only resolution. `null` covers missing,
+      // multiply resolved, inactive, malformed, and unavailable — all fail closed.
+      const endpoint = resolveActiveStateEndpoint(db, String(ref.value), federationDb);
+      if (!endpoint) {
+        inactiveStateReference(
+          ref.column,
+          ref.value,
+          'not resolvable to exactly one active local or federated state entry',
+        );
+      }
+    }
+  }
+}
+
+/**
+ * CP-070 B-04e: a direct `state_entries` maintenance UPDATE validates every complete before-row's
+ * raw type BEFORE the caller's mutation or any version/history/audit/counter effect. An inactive
+ * target fails the whole operation with no partial write. Maintenance authority is not diagnostic
+ * authority — governed `sams_sql mode:'read'` remains the only access to a retired row.
+ */
+function assertStateEntryTargetsActive(
+  policy: MaintenancePolicy,
+  beforeRows: Record<string, any>[],
+): void {
+  if (policy.targetTable !== 'state_entries') return;
+  for (const row of beforeRows) {
+    if (!Object.hasOwn(row, 'type')) {
+      ambiguousStateReference('before-image is missing the state_entries type column');
+    }
+    if (!isActiveEntryType(row.type)) {
+      inactiveStateReference('type', row.entry_id ?? row.id, 'a retired (inactive) state entry');
+    }
+  }
 }
 
 /** Volatile / nondeterministic SQL functions refused in a maintenance WHERE clause (DD-5/DD-13):
@@ -1092,6 +1828,12 @@ function validateMaintenancePolicy(input: MaintenanceSqlInput): MaintenancePolic
   assertMaintenanceParamSafety(input.query, stmtType);
 
   const writtenColumns = extractWrittenColumns(input.query, stmtType, targetTable);
+
+  // CP-070 B-04f remediation: the typed plan and SQLite must observe the same positional values.
+  // This applies before table-specific reference planning, including reference-free classifications.
+  // Written-column parsing remains first so malformed/implicit INSERT shapes preserve the existing
+  // maintenance diagnostic; both checks are pure and complete before any transaction or DML.
+  assertMaintenanceValueTokenAlignment(input, stmtType, targetTable);
   if (targetTable === 'state_entries') {
     if (stmtType === 'DELETE') {
       throw new SqlSecurityError(
@@ -1132,7 +1874,32 @@ function validateMaintenancePolicy(input: MaintenanceSqlInput): MaintenancePolic
     }
   }
 
-  return { stmtType, targetTable, writtenColumns, maxRows };
+  // CP-070 B-05: `injection_log.icm_transformation` is a retired physical compatibility column.
+  // Supported maintenance INSERT/UPDATE of it is prohibited; governed `sams_sql mode:'read'`
+  // remains available to diagnose any physically present value. This runs AFTER the fail-closed
+  // written-column extraction above — it is a parsed-column decision, never a string match.
+  if (targetTable === 'injection_log' && (stmtType === 'INSERT' || stmtType === 'UPDATE')) {
+    if (writtenColumns.includes('icm_transformation')) {
+      throw new SqlSecurityError(
+        '`injection_log.icm_transformation` is a retired physical compatibility column; '
+          + 'supported maintenance INSERT/UPDATE of it is prohibited. Governed `sams_sql mode:\'read\'` '
+          + 'remains available for diagnosis.',
+        'retired_column_write',
+      );
+    }
+  }
+
+  // CP-070 B-04f: exact state-reference plan. Ambiguous columns, expressions, parameter styles,
+  // or shapes fail closed here — before any transaction is opened.
+  const stateRefPlan = buildStateReferencePlan(input, stmtType, targetTable);
+
+  if (targetTable === 'transition_counts'
+      && stmtType !== 'INSERT'
+      && !stateRefPlan.changesReferences) {
+    assertExactTransitionPairPredicate(input.query);
+  }
+
+  return { stmtType, targetTable, writtenColumns, maxRows, stateRefPlan };
 }
 
 function extractWhereClause(sql: string): string | null {
@@ -1142,30 +1909,171 @@ function extractWhereClause(sql: string): string | null {
   return where.length > 0 ? where : null;
 }
 
+/**
+ * The historical transition telemetry exception applies only to one exact recorded pair.
+ * Either pair-column order is accepted; OR, extra predicates, broad/count-only predicates,
+ * expressions, and missing keys are refused before the observation-time exemption can apply.
+ */
+function assertExactTransitionPairPredicate(sql: string): void {
+  const where = extractWhereClause(sql);
+  if (!where) {
+    throw new SqlSecurityError(
+      'transition_counts non-endpoint UPDATE/DELETE requires an exact from_entry_id + to_entry_id pair predicate.',
+      'transition_pair_identity',
+    );
+  }
+  const identifier = '"?(from_entry_id|to_entry_id)"?';
+  const value = `(?:\\?|${SQL_STRING_LITERAL_SOURCE})`;
+  const match = new RegExp(
+    `^\\s*(${identifier})\\s*=\\s*${value}\\s+AND\\s+(${identifier})\\s*=\\s*${value}\\s*$`,
+    'i',
+  ).exec(where);
+  if (!match) {
+    throw new SqlSecurityError(
+      'transition_counts historical telemetry may be updated/deleted only by an exact two-column pair predicate with no extra conditions.',
+      'transition_pair_identity',
+    );
+  }
+  const first = normalizeSqlIdentifier(match[1]);
+  const second = normalizeSqlIdentifier(match[3]);
+  if (new Set([first, second]).size !== 2
+      || ![first, second].includes('from_entry_id')
+      || ![first, second].includes('to_entry_id')) {
+    throw new SqlSecurityError(
+      'transition_counts historical telemetry predicate must identify both from_entry_id and to_entry_id exactly once.',
+      'transition_pair_identity',
+    );
+  }
+}
+
 function whereParamsForUpdate(sql: string, params: SqlParam[]): SqlParam[] {
   if (/\?\d+/.test(stripSingleQuotedStrings(sql))) return params;
   const setClause = extractUpdateSetClause(sql);
   return params.slice(countPlaceholders(setClause));
 }
 
+interface CapturedMaintenanceBeforeImage {
+  /** Original full rows retained for history/tool-write audit compatibility. */
+  rows: Record<string, any>[];
+  /** Reference-only projection whose INTEGER identities were CAST to exact decimal TEXT. */
+  exactReferenceRows: Record<string, string | null>[];
+  /** Canonical decimal `state_entries.id` for direct state-entry maintenance targets. */
+  exactTargetIds: Array<string | null>;
+  /** SQLite storage classes for each audited written column, parallel to `rows`. */
+  writtenStorageClasses: Record<string, string>[];
+}
+
+interface ExactColumnProjection {
+  column: string;
+  typeAlias: string;
+  textAlias: string;
+}
+
+function exactAuditInteger(decimal: string, detail: string): number | bigint {
+  const exact = exactSignedInt64Reference(decimal, detail);
+  const safeMin = BigInt(Number.MIN_SAFE_INTEGER);
+  const safeMax = BigInt(Number.MAX_SAFE_INTEGER);
+  return exact >= safeMin && exact <= safeMax ? Number(exact) : exact;
+}
+
+/**
+ * Build one projection set that protects every integer identity the maintenance audit consumes:
+ * declared state references, the direct state_entries target/lineage IDs, and all written values.
+ * Normal low-value rows keep their historical JS-number shape; only unsafe integers become bigint.
+ */
+function exactColumnsForMaintenanceCapture(policy: MaintenancePolicy): ExactColumnProjection[] {
+  const columns = new Set(policy.stateRefPlan.schema.columns.map(ref => ref.column));
+  for (const column of policy.writtenColumns) columns.add(column);
+  if (policy.targetTable === 'state_entries') {
+    columns.add('id');
+    columns.add('supersedes_id');
+  }
+  return [...columns].map((column, index) => ({
+    column,
+    typeAlias: `__sams_exact_type_${index}`,
+    textAlias: `__sams_exact_text_${index}`,
+  }));
+}
+
+function materializeExactMaintenanceRows(
+  captured: Record<string, any>[],
+  policy: MaintenancePolicy,
+  projections: ExactColumnProjection[],
+): CapturedMaintenanceBeforeImage {
+  const byColumn = new Map(projections.map(projection => [projection.column, projection]));
+  const rows = captured.map((row, rowIndex) => {
+    const copy = { ...row };
+    for (const projection of projections) {
+      const storageClass = String(row[projection.typeAlias]);
+      const exactText = row[projection.textAlias] as string | null;
+      if (storageClass === 'integer' && exactText !== null) {
+        copy[projection.column] = exactAuditInteger(
+          exactText,
+          `captured ${policy.targetTable}.${projection.column} row ${rowIndex}`,
+        );
+      }
+      delete copy[projection.typeAlias];
+      delete copy[projection.textAlias];
+    }
+    return copy;
+  });
+  const exactReferenceRows = captured.map(row => Object.fromEntries(
+    policy.stateRefPlan.schema.columns.map(ref => {
+      const projection = byColumn.get(ref.column)!;
+      return [ref.column, row[projection.textAlias] ?? null];
+    }),
+  ) as Record<string, string | null>);
+  const targetProjection = policy.targetTable === 'state_entries' ? byColumn.get('id') : undefined;
+  const exactTargetIds = captured.map(row =>
+    targetProjection ? (row[targetProjection.textAlias] ?? null) as string | null : null,
+  );
+  const writtenStorageClasses = captured.map(row => Object.fromEntries(
+    policy.writtenColumns.map(column => {
+      const projection = byColumn.get(column)!;
+      return [column, String(row[projection.typeAlias])];
+    }),
+  ) as Record<string, string>);
+  return { rows, exactReferenceRows, exactTargetIds, writtenStorageClasses };
+}
+
+function exactProjectionSql(projections: ExactColumnProjection[]): string {
+  if (projections.length === 0) return '';
+  return ', ' + projections.flatMap(({ column, typeAlias, textAlias }) => [
+    `typeof("${column}") AS "${typeAlias}"`,
+    `CASE WHEN "${column}" IS NULL THEN NULL ELSE CAST("${column}" AS TEXT) END AS "${textAlias}"`,
+  ]).join(', ');
+}
+
 function captureBeforeImage(
   db: Database,
   input: MaintenanceSqlInput,
   policy: MaintenancePolicy,
-): Record<string, any>[] {
-  if (policy.stmtType === 'INSERT') return [];
+): CapturedMaintenanceBeforeImage {
+  if (policy.stmtType === 'INSERT') {
+    return { rows: [], exactReferenceRows: [], exactTargetIds: [], writtenStorageClasses: [] };
+  }
   const where = extractWhereClause(input.query);
   const whereParams = policy.stmtType === 'UPDATE'
     ? whereParamsForUpdate(input.query, input.params ?? [])
     : (input.params ?? []);
-  const sql = `SELECT * FROM "${policy.targetTable}"${where ? ` WHERE ${where}` : ''} LIMIT ?`;
-  return db.query<Record<string, any>, any[]>(sql).all(...whereParams, policy.maxRows + 1);
+  const projections = exactColumnsForMaintenanceCapture(policy);
+  const sql = `SELECT *${exactProjectionSql(projections)} FROM "${policy.targetTable}"${where ? ` WHERE ${where}` : ''} LIMIT ?`;
+  const captured = db.query<Record<string, any>, any[]>(sql).all(...whereParams, policy.maxRows + 1);
+  return materializeExactMaintenanceRows(captured, policy, projections);
 }
 
 function stringifyFieldValue(value: unknown): string {
   if (value === null || value === undefined) return 'null';
-  if (typeof value === 'object') return JSON.stringify(value);
+  if (typeof value === 'object') return serializeJsonForAudit(value);
   return String(value);
+}
+
+function readLastInsertRowIdText(db: Database): string | null {
+  const row = db.query<{ id: string }, []>(
+    'SELECT CAST(last_insert_rowid() AS TEXT) AS id',
+  ).get();
+  if (!row) return null;
+  return exactSignedInt64Reference(row.id, 'last_insert_rowid()').toString(10);
 }
 
 function insertToolWriteLog(
@@ -1194,12 +2102,12 @@ function insertToolWriteLog(
     actorId,
     sessionId,
     input.query.substring(0, 500),
-    JSON.stringify(input.params ?? []),
+    serializeSqlParamsForAudit(input.params ?? []),
     rowsAffected,
-    JSON.stringify(sideEffects),
+    serializeJsonForAudit(sideEffects),
   );
-  const row = db.query<{ id: number }, []>('SELECT last_insert_rowid() as id').get();
-  return row ? `wlog:${row.id}` : undefined;
+  const id = readLastInsertRowIdText(db);
+  return id === null ? undefined : `wlog:${id}`;
 }
 
 function incrementBackupChangeCounter(db: Database): void {
@@ -1207,23 +2115,83 @@ function incrementBackupChangeCounter(db: Database): void {
   db.exec("UPDATE project_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), modified_at = datetime('now') WHERE key = 'backup_change_counter'");
 }
 
+function captureStateEntryAfterImage(
+  db: Database,
+  policy: MaintenancePolicy,
+  ids: bigint[],
+): CapturedMaintenanceBeforeImage {
+  if (ids.length === 0) {
+    return { rows: [], exactReferenceRows: [], exactTargetIds: [], writtenStorageClasses: [] };
+  }
+  const projections = exactColumnsForMaintenanceCapture(policy);
+  const placeholders = ids.map(() => '?').join(',');
+  const captured = db.query<Record<string, any>, bigint[]>(
+    `SELECT *${exactProjectionSql(projections)} FROM state_entries WHERE id IN (${placeholders})`,
+  ).all(...ids);
+  return materializeExactMaintenanceRows(captured, policy, projections);
+}
+
+function exactAuditValuesEqual(
+  before: unknown,
+  after: unknown,
+  beforeStorageClass: string,
+  afterStorageClass: string,
+): boolean {
+  if (beforeStorageClass !== afterStorageClass) return false;
+  if (beforeStorageClass === 'null') return true;
+  if (beforeStorageClass === 'real') return Object.is(before, after);
+  if (beforeStorageClass === 'blob') {
+    return serializeJsonForAudit(before) === serializeJsonForAudit(after);
+  }
+  return String(before) === String(after);
+}
+
+function nextStateHistorySequence(db: Database, stateEntryId: bigint): bigint {
+  const row = db.query<{ seq: string | null }, [bigint]>(
+    'SELECT CAST(MAX(sequence_number) AS TEXT) AS seq FROM state_history WHERE state_entry_id = ?',
+  ).get(stateEntryId);
+  if (row?.seq === null || row?.seq === undefined) return 1n;
+  const current = exactSignedInt64Reference(row.seq, 'state_history MAX(sequence_number)');
+  if (current >= SQLITE_INT64_MAX) {
+    throw new SqlSecurityError(
+      `state_history sequence_number for state entry ${stateEntryId.toString(10)} is already at SQLite's signed 64-bit maximum; maintenance audit cannot allocate the next sequence safely.`,
+      'history_sequence_overflow',
+    );
+  }
+  return current + 1n;
+}
+
 function appendStateEntryMaintenanceAudit(
   db: Database,
   input: MaintenanceSqlInput,
   policy: MaintenancePolicy,
   sessionContext: SessionContext | null | undefined,
-  beforeRows: Record<string, any>[],
+  beforeImage: CapturedMaintenanceBeforeImage,
 ): number {
+  const beforeRows = beforeImage.rows;
   if (policy.targetTable !== 'state_entries' || policy.stmtType !== 'UPDATE' || beforeRows.length === 0) {
     return 0;
   }
 
-  const ids = beforeRows.map(row => Number(row.id)).filter(id => Number.isInteger(id));
-  if (ids.length === 0) return 0;
+  const ids = beforeImage.exactTargetIds.map((id, index) => {
+    if (id === null) {
+      throw new SqlSecurityError(
+        `Direct state_entries before-image row ${index} did not preserve an exact target id.`,
+        'ambiguous_state_reference',
+      );
+    }
+    return exactSignedInt64Reference(id, `state_entries before-image target row ${index}`);
+  });
   const placeholders = ids.map(() => '?').join(',');
   db.prepare(`UPDATE state_entries SET version = version + 1, modified_at = datetime('now') WHERE id IN (${placeholders})`).run(...ids);
-  const afterRows = db.query<Record<string, any>, any[]>(`SELECT * FROM state_entries WHERE id IN (${placeholders})`).all(...ids);
-  const afterById = new Map(afterRows.map(row => [Number(row.id), row]));
+  const afterImage = captureStateEntryAfterImage(db, policy, ids);
+  const afterById = new Map(afterImage.exactTargetIds.map((id, index) => [
+    id,
+    {
+      row: afterImage.rows[index],
+      storageClasses: afterImage.writtenStorageClasses[index],
+    },
+  ]));
   const actorType = sessionContext ? 'agent' : 'system';
   const actorId = sessionContext?.agent_name ?? 'unknown';
   const sessionId = sessionContext?.session_id ?? null;
@@ -1240,21 +2208,51 @@ function appendStateEntryMaintenanceAudit(
     ) VALUES ('UPDATE', ?, ?, ?, ?, ?, 'rule_based')
   `);
   let historyRows = 0;
-  for (const before of beforeRows) {
-    const id = Number(before.id);
-    const after = afterById.get(id);
-    if (!after) continue;
-    let seq = db.query<{ seq: number | null }, [number]>(
-      'SELECT MAX(sequence_number) AS seq FROM state_history WHERE state_entry_id = ?',
-    ).get(id)?.seq ?? 0;
-    for (const col of policy.writtenColumns) {
+  for (let index = 0; index < beforeRows.length; index += 1) {
+    const before = beforeRows[index];
+    const idText = beforeImage.exactTargetIds[index];
+    if (idText === null) {
+      throw new SqlSecurityError(
+        `Direct state_entries before-image row ${index} lost its exact target identity before audit.`,
+        'ambiguous_state_reference',
+      );
+    }
+    const id = exactSignedInt64Reference(idText, `state_entries audit target row ${index}`);
+    const afterRecord = afterById.get(idText);
+    if (!afterRecord) {
+      throw new SqlSecurityError(
+        `Direct state_entries target ${idText} disappeared before its required maintenance audit evidence was captured.`,
+        'maintenance_audit_target_missing',
+      );
+    }
+    const beforeStorageClasses = beforeImage.writtenStorageClasses[index];
+    const changes = policy.writtenColumns.flatMap(col => {
       const oldValue = before[col] ?? null;
-      const newValue = after[col] ?? null;
-      if (String(oldValue) === String(newValue)) continue;
-      seq += 1;
+      const newValue = afterRecord.row[col] ?? null;
+      if (exactAuditValuesEqual(
+        oldValue,
+        newValue,
+        beforeStorageClasses[col],
+        afterRecord.storageClasses[col],
+      )) return [];
+      return [{ col, oldValue, newValue }];
+    });
+    let seq = changes.length > 0 ? nextStateHistorySequence(db, id) : 1n;
+    if (changes.length > 0) {
+      const finalSequence = seq + BigInt(changes.length - 1);
+      if (finalSequence > SQLITE_INT64_MAX) {
+        throw new SqlSecurityError(
+          `Recording ${changes.length} maintenance history rows for state entry ${idText} would exceed SQLite's signed 64-bit sequence_number maximum.`,
+          'history_sequence_overflow',
+        );
+      }
+    }
+    for (let changeIndex = 0; changeIndex < changes.length; changeIndex += 1) {
+      const { col, oldValue, newValue } = changes[changeIndex];
+      const sequenceNumber = seq + BigInt(changeIndex);
       historyInsert.run(
         id,
-        seq,
+        sequenceNumber,
         col,
         oldValue === null ? null : stringifyFieldValue(oldValue),
         stringifyFieldValue(newValue),
@@ -1301,18 +2299,41 @@ function buildMaintenanceSideEffects(
  */
 export function executeMaintenanceSQL(
   db: Database,
-  input: MaintenanceSqlInput,
+  rawInput: MaintenanceSqlInput,
   sessionContext?: SessionContext | null,
+  federationDb?: Database | null,  // CP-070 B-04f: federation-aware transition endpoint resolution
 ): { rows: any[]; columns: string[]; row_count: number; write_audit_id?: string; maintenance_notice: string } {
+  // Detach and validate the exact primitive values that will be executed and audited. In particular,
+  // preserve signed-int64 bigint bindings and reject out-of-range values before policy or DML.
+  const input: MaintenanceSqlInput = {
+    ...rawInput,
+    params: validateOrdinaryWriteParams(rawInput.params ?? []),
+  };
   const params = input.params ?? [];
   const policy = validateMaintenancePolicy(input);
   let beforeRows: Record<string, any>[] = [];
+  let beforeImage: CapturedMaintenanceBeforeImage = {
+    rows: [],
+    exactReferenceRows: [],
+    exactTargetIds: [],
+    writtenStorageClasses: [],
+  };
+
+  // CP-070 B-04f: validate every statically-resolvable state reference BEFORE opening the
+  // transaction, so an inactive or unresolvable reference costs no lock and no side effect.
+  assertStateReferencesActive(db, policy, null, federationDb);
 
   let inTransaction = false;
   try {
     db.exec('BEGIN IMMEDIATE');
     inTransaction = true;
-    beforeRows = captureBeforeImage(db, input, policy);
+    beforeImage = captureBeforeImage(db, input, policy);
+    beforeRows = beforeImage.rows;
+    // CP-070 B-04e/B-04f: revalidate INSIDE the write transaction and BEFORE the first DML, so a
+    // view/trigger, concurrent change, or before-image cannot alter reachability between the
+    // pre-transaction check and the write. Any failure throws and rolls back with zero effect.
+    assertStateEntryTargetsActive(policy, beforeRows);
+    assertStateReferencesActive(db, policy, beforeImage.exactReferenceRows, federationDb);
     // DD-13 (Finding E): for INSERT the logical-row count is the target-table COUNT delta, captured
     // inside BEGIN IMMEDIATE immediately before the INSERT. policy.targetTable is already validated
     // against MAINTENANCE_ALLOWED_TABLES (safe to interpolate). Trigger-immune: the only AFTER-INSERT
@@ -1358,7 +2379,7 @@ export function executeMaintenanceSQL(
       );
     }
 
-    const historyRows = appendStateEntryMaintenanceAudit(db, input, policy, sessionContext, beforeRows);
+    const historyRows = appendStateEntryMaintenanceAudit(db, input, policy, sessionContext, beforeImage);
     if (result.changes > 0) incrementBackupChangeCounter(db);
     const sideEffects = buildMaintenanceSideEffects(input, policy, beforeRows, 'committed', {
       state_history_rows: historyRows,
@@ -1434,8 +2455,8 @@ function insertOrdinaryToolWriteLog(
     audit.paramsJson,
     rowsAffected,
   );
-  const row = db.query<{ id: number }, []>('SELECT last_insert_rowid() as id').get();
-  return row ? `wlog:${row.id}` : undefined;
+  const id = readLastInsertRowIdText(db);
+  return id === null ? undefined : `wlog:${id}`;
 }
 
 function executeMigrationManifestInsert(
@@ -1561,6 +2582,54 @@ function executeProjectMetaUpdate(
 }
 
 /**
+ * Execute a typed `validation_findings_api` INSERT (CP-070 B-04f step 4).
+ *
+ * The target is asserted active before the transaction, then re-selected and revalidated INSIDE
+ * `BEGIN IMMEDIATE` before the view INSERT can fire `trg_validation_findings_api_insert` →
+ * `trg_validation_confidence_reduce`, the audit log, or any state mutation. A failure rolls back
+ * with zero base-table, trigger, audit, or counter effect.
+ */
+function executeValidationFindingInsert(
+  db: Database,
+  plan: ValidationFindingInsertPlan,
+  request: SqlInput,
+  sessionContext: SessionContext | null | undefined,
+): { rows: any[]; columns: string[]; row_count: number; write_audit_id?: string } {
+  // Pre-transaction: fail closed without taking a write lock.
+  assertValidationFindingTargetActive(db, plan.entryId);
+
+  let inTransaction = false;
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    inTransaction = true;
+    // Re-select the SAME id inside the transaction before the trigger chain can run.
+    assertValidationFindingTargetActive(db, plan.entryId);
+
+    const result = db.prepare(request.query).run(...(request.params ?? []));
+    const auditId = insertOrdinaryToolWriteLog(
+      db,
+      plan.audit,
+      sessionContext,
+      'INSERT',
+      'validation_findings_api',
+      result.changes,
+    );
+    db.exec('COMMIT');
+    inTransaction = false;
+    return { rows: [], columns: [], row_count: result.changes, write_audit_id: auditId };
+  } catch (error) {
+    if (inTransaction) {
+      try { db.exec('ROLLBACK'); } catch { /* preserve the original error */ }
+    }
+    if (error instanceof SqlSecurityError) throw error;
+    throw new SqlSecurityError(
+      `validation_findings_api INSERT failed: ${error instanceof Error ? error.message : String(error)}`,
+      'execution_error',
+    );
+  }
+}
+
+/**
  * Execute SQL against SAMS with governed write access (§5.1, 5-layer security).
  *
  * Read mode: uses readonly connection (Layer 1+2)
@@ -1586,8 +2655,10 @@ export function executeSamsSQL(
   // CP-052 (C-02): maintenance mode must NEVER reach executeSamsSQL. It routes only through the
   // sams_sql plugin handler (mode:'maintenance' → ctx.ask → executeMaintenanceSQL). This fail-closed
   // guard is both a type necessity (mode is now 3-valued) and defense-in-depth: it also protects the
-  // MCP-bridge sams_sql surface (plugin/mcp-bridge.ts), whose handler calls executeSamsSQL directly
-  // with NO ctx.ask. MCP sams_sql stays intentionally read/write-only.
+  // retained MCP tool-definition scaffold's sams_sql definition (plugin/mcp-bridge.ts), whose
+  // in-process handler calls executeSamsSQL directly with NO ctx.ask. That scaffold definition
+  // stays intentionally read/write-only; no MCP transport is implemented or deployed, and the
+  // deployed OpenCode plugin does not expose it.
   if (mode === 'maintenance') {
     throw new SqlSecurityError(
       'maintenance mode must route through the sams_sql plugin handler',
@@ -1688,15 +2759,13 @@ export function executeSamsSQL(
           'target:federation',
         );
 
-        const lastId = db.query<{ id: number }, []>(
-          'SELECT last_insert_rowid() as id'
-        ).get();
+        const lastId = readLastInsertRowIdText(db);
 
         return {
           rows: [],
           columns: [],
           row_count: result.changes,
-          write_audit_id: `wlog:${lastId?.id}`,
+          write_audit_id: lastId === null ? undefined : `wlog:${lastId}`,
         };
       } catch (err) {
         if (err instanceof SqlSecurityError) throw err;
@@ -1759,6 +2828,9 @@ export function executeSamsSQL(
     }
     if (validationPlan.kind === 'project_meta_update') {
       return executeProjectMetaUpdate(db, validationPlan, sessionContext);
+    }
+    if (validationPlan.kind === 'validation_findings_api_insert') {
+      return executeValidationFindingInsert(db, validationPlan, request, sessionContext);
     }
     try {
       const stmt = db.prepare(request.query);

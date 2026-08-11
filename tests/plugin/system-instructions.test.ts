@@ -447,6 +447,50 @@ describe('buildInstructions', () => {
     expect(result).not.toContain('SAMS Setup Required');
   });
 
+  // CP-070 A-01/A-11: the Base layer must state the real marker/ICM boundary.
+  // SAMS owns what it pushes (message text, outside <manageable-outputs>); the agent
+  // owns what it pulls (ordinary tool outputs judged by value to the work ahead).
+  test('CP-070 A-01: Base layer states the true marker/ICM boundary', () => {
+    const config: StateUpdateAgentsConfig = { kind: 'primary' };
+    const base = buildInstructions('Associate-Gemini', config, defaultExcluded);
+
+    expect(base).not.toBeNull();
+
+    // Retained identifiers.
+    expect(base).toContain('ICM');
+    expect(base).toContain('sams_search');
+    expect(base).toContain('sams_get_state');
+
+    // Both injected surfaces are named as message text rather than tool outputs, and
+    // are absent from the recipient-visible handle for exactly that reason.
+    expect(base).toContain('<manageable-outputs>');
+    expect(base).toContain('as message text, not tool outputs');
+    expect(base).toContain("Neither appears in ICM's `<manageable-outputs>` list");
+    expect(base).toContain('neither needs management or preservation from you');
+
+    // Session-start replay/recomputation is distinguished from event-triggered
+    // activation delivery — the old single "re-supplies" claim collapsed the two.
+    expect(base).toContain('Session-start state is replayed or recomputed by SAMS across turns');
+    expect(base).toContain('activation notices are delivered when SAMS emits them');
+
+    // Pulled results are ordinary tool outputs judged by value, with only the
+    // identified-state re-fetch promise — not search-result reproducibility.
+    expect(base).toContain('are ordinary tool outputs');
+    expect(base).toContain('manage each by its value to the work ahead, not its SAMS origin');
+    expect(base).toContain('identified state can be retrieved again when needed');
+
+    // The unrelated State-Manager write-authority sentence carries over byte-exactly.
+    expect(base).toContain(
+      'If you are not state-manager, do not write state entries directly — task state-manager. State-manager executes governed writes.',
+    );
+
+    // Retired/false claims are gone.
+    expect(base).not.toContain('<sams:retrieved>');
+    expect(base).not.toContain('do_not_extract');
+    expect(base).not.toContain('protected from all ICM');
+    expect(base).not.toContain('do not target with ICM tools');
+  });
+
   test('base-only agent: returned string does NOT contain caller system content', () => {
     const config: StateUpdateAgentsConfig = { kind: 'primary' };
     const result = buildInstructions('Associate-Gemini', config, defaultExcluded);
@@ -876,6 +920,26 @@ describe('SystemInstructionHandler', () => {
 
       expect(result).not.toBeNull();
       expect(result).toContain('Your session ID: ses_test_sm001');
+    });
+
+    test('pending-summary output includes active entries and quarantines physical inactive rows', () => {
+      const insert = db.query<null, [string, string, string]>(`
+        INSERT INTO state_entries (
+          entry_id, type, title, content, actor_type, estimated_tokens, metadata
+        ) VALUES (?, ?, ?, 'summary source content', 'agent', 9000,
+          '{"compact_summary_source":"extractive"}')
+      `);
+      insert.run('active-summary-entry', 'working_model', 'Active summary');
+      insert.run('inactive-summary-entry', 'context_consolidated', 'Inactive summary');
+
+      const handler = mk({ state_update_agents: ['Principal-Opus'] });
+      const result = handler.getInstructions('state-manager') ?? '';
+
+      expect(result).toContain('Pending compact_summary Generation');
+      expect(result).toContain('active-summary-entry');
+      expect(result).toContain('Active summary');
+      expect(result).not.toContain('inactive-summary-entry');
+      expect(result).not.toContain('Inactive summary');
     });
 
     test('re-reads migration_status on every call and exposes normal layers only for exact adopted', () => {

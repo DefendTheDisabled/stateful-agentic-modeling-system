@@ -11,7 +11,7 @@ import { describe, test, expect, beforeEach, afterEach, beforeAll, afterAll } fr
 import { mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createOpenCodeTools } from '../../src/plugin/tools.js';
+import { createOpenCodeTools, logMode3Retrievals } from '../../src/plugin/tools.js';
 import type { ToolRegistrationDeps } from '../../src/plugin/tools.js';
 import { shutdownPlugin } from '../../src/plugin/index.js';
 import type { SAMSPluginState } from '../../src/plugin/index.js';
@@ -112,9 +112,29 @@ describe('createOpenCodeTools', () => {
     expect((tools.sams_sql.args.params as any).description).toContain('signed 64-bit bigint');
   });
 
-  test('does NOT include sams_get_context (MCP Bridge only)', () => {
+  test('does NOT include sams_get_context (its only representation is the MCP definition scaffold)', () => {
+    // CP-070 C-05: sams_get_context is absent from OpenCode's callable tools. It exists solely in
+    // the retained in-process definition scaffold; no MCP transport is implemented or deployed.
     const tools = createOpenCodeTools(getDeps());
     expect(tools.sams_get_context).toBeUndefined();
+  });
+
+  test('CP-070 B-02: the four write-tool type enums accept exactly the 8 active values', () => {
+    const tools = createOpenCodeTools(getDeps());
+    const ACTIVE = [
+      'project_state', 'working_model', 'decision', 'constraint',
+      'agent_state', 'todo', 'observation', 'guide',
+    ];
+
+    for (const name of ['sams_write', 'sams_update', 'sams_supersede', 'sams_merge']) {
+      const schema = tools[name].args.type as z.ZodTypeAny;
+      for (const value of ACTIVE) {
+        expect(schema.safeParse(value).success).toBe(true);
+      }
+      // The retired physical compatibility value is not a supported write input.
+      expect(schema.safeParse('context_consolidated').success).toBe(false);
+      expect(schema.safeParse('not_a_type').success).toBe(false);
+    }
   });
 
   test('each tool has description, args, and execute', () => {
@@ -187,6 +207,37 @@ describe('createOpenCodeTools', () => {
     expect(askCalls[0].metadata.operation).toBe('UPDATE');
     expect(askCalls[0].metadata.expected_rows).toBe('1');
     expect(askCalls[0].metadata.reason).toBe('Verify interactive maintenance gate payload');
+    expect(JSON.parse(result).row_count).toBe(1);
+  });
+
+  test("T-03: maintenance permission metadata serializes signed-int64 bigint without losing identity", async () => {
+    const tools = createOpenCodeTools(getDeps());
+    const askCalls: any[] = [];
+    const mockCtx = {
+      sessionID: 'test-maintenance-bigint',
+      messageID: 'msg-maintenance-bigint',
+      agent: 'state-manager',
+      directory: tempDir,
+      worktree: tempDir,
+      abort: new AbortController().signal,
+      metadata: () => {},
+      ask: async (input: any) => { askCalls.push(input); },
+    };
+
+    const result = await tools.sams_sql.execute({
+      mode: 'maintenance',
+      query: 'UPDATE sessions SET summary = ? WHERE id = ?',
+      params: [9007199254740993n, 'test-maintenance-bigint'],
+      write_tables: ['sessions'],
+      reason: 'Verify bigint-safe permission metadata',
+      max_rows: 1,
+    }, mockCtx as any);
+
+    expect(askCalls).toHaveLength(1);
+    expect(JSON.parse(askCalls[0].metadata.params)).toEqual([
+      { $sams_sql_param: 'bigint', decimal: '9007199254740993' },
+      'test-maintenance-bigint',
+    ]);
     expect(JSON.parse(result).row_count).toBe(1);
   });
 
@@ -1408,5 +1459,162 @@ describe('Tool Execute Integration Tests', () => {
       const infoResult = await nullTools.session_info.execute({ session_id: 'x' }, mockCtx);
       expect(JSON.parse(infoResult)).toEqual({ error: 'Session database not found' });
     });
+  });
+});
+
+// ─── CP-070 B-04b: whole-call Mode-3 preflight ───────────────────────────────
+
+describe('CP-070: logMode3Retrievals whole-call preflight', () => {
+  let mDb: Database;
+
+  function seedRaw(entryId: string, type: string): void {
+    mDb.prepare(`
+      INSERT INTO state_entries (
+        entry_id, type, title, content, section, actor_type,
+        confidence, epistemic_status, injection_priority, storage_strength,
+        retrieval_strength, access_count, access_utility_sum, negative_feedback_count,
+        created_at, modified_at
+      ) VALUES (?, ?, ?, ?, 'decisions', 'agent', 0.8, 'asserted', 'SEARCH_AVAILABLE',
+                1.0, 1.0, 0, 0.0, 0, datetime('now'), datetime('now'))
+    `).run(entryId, type, `Title ${entryId}`, `Content ${entryId}`);
+  }
+
+  function accessCount(entryId: string): number {
+    return mDb.query<{ access_count: number }, [string]>(
+      'SELECT access_count FROM state_entries WHERE entry_id = ?',
+    ).get(entryId)!.access_count;
+  }
+
+  function logCount(): number {
+    return mDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM injection_log').get()!.c;
+  }
+
+  beforeEach(() => {
+    mDb = createTestDb().db;
+    seedProjectMeta(mDb, 'mode3-project');
+    mDb.prepare('INSERT INTO sessions (id, started_at, last_activity_at) VALUES (?, ?, ?)')
+      .run('mode3-session', '2026-08-11T12:00:00', '2026-08-11T12:00:00');
+    seedRaw('m3:active-1', 'decision');
+    seedRaw('m3:active-2', 'observation');
+    seedRaw('m3:retired-1', 'context_consolidated');
+    seedRaw('m3-malformed-local', 'decision');
+  });
+
+  afterEach(() => {
+    cleanupDb(mDb);
+  });
+
+  test('an all-active call applies log and accessibility effects (positive control)', () => {
+    logMode3Retrievals(mDb, [
+      { entry_id: 'm3:active-1', content: 'Content m3:active-1' },
+      { entry_id: 'm3:active-2', content: 'Content m3:active-2' },
+    ], 'mode3-session');
+
+    expect(logCount()).toBe(2);
+    expect(accessCount('m3:active-1')).toBe(1);
+    expect(accessCount('m3:active-2')).toBe(1);
+  });
+
+  test('a single inactive target produces zero effect and does not throw', () => {
+    logMode3Retrievals(mDb, [
+      { entry_id: 'm3:retired-1', content: 'Content m3:retired-1' },
+    ], 'mode3-session');
+
+    expect(logCount()).toBe(0);
+    expect(accessCount('m3:retired-1')).toBe(0);
+  });
+
+  test('an inactive target aborts the WHOLE call, including active entries earlier in input order', () => {
+    logMode3Retrievals(mDb, [
+      { entry_id: 'm3:active-1', content: 'Content m3:active-1' },   // FIRST in input order
+      { entry_id: 'm3:retired-1', content: 'Content m3:retired-1' },
+      { entry_id: 'm3:active-2', content: 'Content m3:active-2' },
+    ], 'mode3-session');
+
+    // "No partial effect": the preflight completes before ANY write, so the active entries that
+    // preceded the inactive one in input order receive no log, access, or storage effect either.
+    expect(logCount()).toBe(0);
+    expect(accessCount('m3:active-1')).toBe(0);
+    expect(accessCount('m3:active-2')).toBe(0);
+  });
+
+  test('an unresolvable target with no federation registry produces zero effect, non-fatally', () => {
+    logMode3Retrievals(mDb, [
+      { entry_id: 'm3:active-1', content: 'Content m3:active-1' },
+      { entry_id: 'other-project:99', content: 'Unroutable' },
+    ], 'mode3-session');
+
+    expect(logCount()).toBe(0);
+    expect(accessCount('m3:active-1')).toBe(0);
+  });
+
+  test('storage_strength is reinforced only on a clean whole-call pass', () => {
+    const before = mDb.query<{ s: number }, [string]>(
+      'SELECT storage_strength AS s FROM state_entries WHERE entry_id = ?',
+    ).get('m3:active-1')!.s;
+
+    logMode3Retrievals(mDb, [
+      { entry_id: 'm3:active-1', content: 'Content m3:active-1' },
+      { entry_id: 'm3:retired-1', content: 'Content m3:retired-1' },
+    ], 'mode3-session');
+    expect(mDb.query<{ s: number }, [string]>(
+      'SELECT storage_strength AS s FROM state_entries WHERE entry_id = ?',
+    ).get('m3:active-1')!.s).toBe(before);
+
+    logMode3Retrievals(mDb, [
+      { entry_id: 'm3:active-1', content: 'Content m3:active-1' },
+    ], 'mode3-session');
+    expect(mDb.query<{ s: number }, [string]>(
+      'SELECT storage_strength AS s FROM state_entries WHERE entry_id = ?',
+    ).get('m3:active-1')!.s).toBeGreaterThan(before);
+  });
+
+  test('a malformed but physically present local ID is rejected before Mode-3 effects', () => {
+    logMode3Retrievals(mDb, [
+      { entry_id: 'm3-malformed-local', content: 'Content m3-malformed-local' },
+    ], 'mode3-session');
+
+    expect(logCount()).toBe(0);
+    expect(accessCount('m3-malformed-local')).toBe(0);
+  });
+
+  test('post-preflight local race is caught before any batch effect', () => {
+    logMode3Retrievals(
+      mDb,
+      [{ entry_id: 'm3:active-1', content: 'Content m3:active-1' }],
+      'mode3-session',
+      null,
+      {
+        afterPreflight: () => {
+          mDb.prepare(`UPDATE state_entries SET type = 'context_consolidated' WHERE entry_id = ?`)
+            .run('m3:active-1');
+        },
+      },
+    );
+
+    expect(logCount()).toBe(0);
+    expect(accessCount('m3:active-1')).toBe(0);
+  });
+
+  test('inside-transaction race is revalidated and rolled back with zero effect', () => {
+    logMode3Retrievals(
+      mDb,
+      [{ entry_id: 'm3:active-1', content: 'Content m3:active-1' }],
+      'mode3-session',
+      null,
+      {
+        afterBatchBegin: (_label, target) => {
+          target.prepare(`UPDATE state_entries SET type = 'context_consolidated' WHERE entry_id = ?`)
+            .run('m3:active-1');
+        },
+      },
+    );
+
+    expect(logCount()).toBe(0);
+    expect(accessCount('m3:active-1')).toBe(0);
+    // The hook's mutation occurred inside the rejected batch transaction and rolled back too.
+    expect(mDb.query<{ type: string }, [string]>(
+      'SELECT type FROM state_entries WHERE entry_id = ?',
+    ).get('m3:active-1')!.type).toBe('decision');
   });
 });

@@ -9,11 +9,14 @@
 
 import { Database } from 'bun:sqlite';
 import { cosineSimilarity } from '../utils/math.js';
+import { ENTRY_TYPES, assertActiveEntryType, isActiveEntryType } from '../types.js';
 import {
   MERGE_COHERENCE_THRESHOLD,
   DEMOTION_TIMEOUT_DAYS,
   RS_FLOOR,
 } from '../constants.js';
+
+const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -92,6 +95,19 @@ export async function checkFalseCoherence(
   db: Database,
   entryIds: string[],
 ): Promise<FalseCoherenceResult> {
+  const uniqueIds = [...new Set(entryIds)];
+  const placeholders = uniqueIds.map(() => '?').join(',');
+  const entries = uniqueIds.length === 0
+    ? []
+    : db.query<{ id: number; entry_id: string; type: string }, string[]>(
+        `SELECT id, entry_id, type FROM state_entries WHERE entry_id IN (${placeholders})`
+      ).all(...uniqueIds);
+
+  // Existing missing-ID behavior remains degenerate; a present inactive direct target is rejected.
+  for (const entry of entries) {
+    assertActiveEntryType(entry.type, 'entry_id');
+  }
+
   if (entryIds.length < 2) {
     return {
       has_low_coherence: false,
@@ -101,12 +117,6 @@ export async function checkFalseCoherence(
       avg_similarity: 1.0,
     };
   }
-
-  // Get internal IDs for the entries
-  const placeholders = entryIds.map(() => '?').join(',');
-  const entries = db.query<{ id: number; entry_id: string }, string[]>(
-    `SELECT id, entry_id FROM state_entries WHERE entry_id IN (${placeholders})`
-  ).all(...entryIds);
 
   if (entries.length < 2) {
     return {
@@ -216,10 +226,11 @@ export async function identifyArchivalCandidates(
            created_at, modified_at, invalid_at
     FROM state_entries
     WHERE epistemic_status = 'superseded'
+      AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
       AND injection_priority != 'ARCHIVE'
   `).all();
 
-  for (const row of supersededRows) {
+  for (const row of supersededRows.filter(row => isActiveEntryType(row.type))) {
     candidates.push({
       entry_id: row.entry_id,
       type: row.type,
@@ -241,11 +252,12 @@ export async function identifyArchivalCandidates(
            created_at, modified_at, invalid_at
     FROM state_entries
     WHERE epistemic_status = 'eliminated'
+      AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
       AND injection_priority != 'ARCHIVE'
       AND invalid_at IS NULL
   `).all();
 
-  for (const row of eliminatedRows) {
+  for (const row of eliminatedRows.filter(row => isActiveEntryType(row.type))) {
     candidates.push({
       entry_id: row.entry_id,
       type: row.type,
@@ -267,6 +279,7 @@ export async function identifyArchivalCandidates(
            created_at, modified_at, invalid_at
     FROM state_entries
     WHERE invalid_at IS NULL
+      AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
       AND injection_priority IN ('ALWAYS_LOADED', 'SEARCH_AVAILABLE')
       AND retrieval_strength <= ?
       AND (
@@ -275,7 +288,7 @@ export async function identifyArchivalCandidates(
       )
   `).all(RS_FLOOR * 2, demotionTimeout); // Near floor = within 2× of RS_FLOOR (0.10)
 
-  for (const row of staleRows) {
+  for (const row of staleRows.filter(row => isActiveEntryType(row.type))) {
     candidates.push({
       entry_id: row.entry_id,
       type: row.type,

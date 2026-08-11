@@ -290,21 +290,21 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 
 ## Module 4: Read Tools & Search
 
-### HM-04-001: sams_get_context — three-contract separation
+### HM-04-001: Mode-1 context assembly — three-contract separation
 - **Spec**: §5.1 (three-contract separation)
-- **Discovered**: CP-005.09 / Assessment 4
-- **Trap**: Wrapping tool JSON responses in `<sams:state>` XML markers
-- **Wrong**: `sams_get_context` returns JSON wrapped in `<sams:state>` markers
-- **Right**: Three contracts: (A) Public tool returns clean JSON — no XML. (B) Internal `buildInjectionPayload()` produces same JSON shape. (C) Plugin renderer converts JSON to markdown, wraps in `<sams:state>`, prepends to message array. Only Contract C does XML wrapping.
-- **Why**: Wrapping tool responses in XML makes sams_get_context unusable for MCP Bridge consumers and subagent manual calls.
+- **Discovered**: CP-005.09 / Assessment 4; names corrected by CP-070
+- **Trap**: Wrapping structured context returns in `<sams:state>` XML markers
+- **Wrong**: The `sams_get_context` contract returns JSON wrapped in `<sams:state>` markers
+- **Right**: Three contracts: (A) The tool-boundary contract returns clean JSON — no XML. (B) Core `getContext()` returns the same structured data. (C) `MessageHandler.formatInjectionPayload()` converts that data to markdown, wraps it in `<sams:state>`, and prepends it to the message array. Only Contract C does XML wrapping.
+- **Why**: Wrapping structured returns in XML would break every transport-neutral caller of the core contract — SAMS Core itself, the retained in-process MCP definition-scaffold handler, and manual tests. No deployed transport consumes it today.
 
 ### HM-04-002: Tool returns are JSON at the API boundary
 - **Spec**: §5.1 (Tool return contracts)
-- **Discovered**: CP-005.17 / Assessment 4
-- **Trap**: Wrapping search/get_state results in `<sams:retrieved>` at the tool level
-- **Wrong**: Tool implementation applies `<sams:retrieved do_not_extract="true">` wrapping
-- **Right**: Tools return clean JSON. `<sams:retrieved>` wrapping is applied by the harness presentation layer when rendering tool results in conversation context — NOT by the tool.
-- **Why**: Anti-feedback loop markers are a conversation-serialization concern, not a tool API concern.
+- **Discovered**: CP-005.17 / Assessment 4; corrected by CP-070
+- **Trap**: Inventing a `<sams:retrieved>` envelope at any layer
+- **Wrong**: A tool implementation, plugin layer, or harness applies `<sams:retrieved>` wrapping to search/get results
+- **Right**: `sams_search` and `sams_get_state` return clean JSON and remain ordinary tool outputs in conversation context. No layer emits `<sams:retrieved>`; SAMS neither applies nor requires an envelope for retrieval results.
+- **Why**: The envelope never existed in production. Retrieval results are the agent's chosen working material, managed by their value to the work ahead rather than by their SAMS origin.
 
 ### HM-04-003: FTS5 query sanitization is MUST, not SHOULD
 - **Spec**: §6.11.1, §5.2
@@ -543,7 +543,7 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Discovered**: CP-005.05D / Assessment 4
 - **Trap**: Building Mode 1/2 exclusively on experimental hooks with no fallback
 - **Wrong**: Assuming `experimental.chat.messages.transform` will always exist
-- **Right**: Build fallback: if hooks removed, SAMS falls back to agent-initiated retrieval via AGENTS.md ("call sams_get_context as first action"). Core tools and storage are hook-independent.
+- **Right**: Build fallback: if hooks are removed, SAMS falls back to agent-directed retrieval through the deployed `sams_search` and `sams_get_state` tools. Core tools and storage are hook-independent, and no MCP route is available as an alternative.
 - **Why**: Hooks marked `experimental` may be removed. Mode 3 (agent-directed) is unaffected. SAMS degrades to explicit-retrieval-only, which is still functional.
 
 ### HM-08-002: Idempotency — check for existing injection before adding
@@ -610,29 +610,29 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 
 ## Cross-Module Hazards
 
-### HM-XM-001: preserve_until blocks SAMS merge ONLY, not ICM consolidation
+### HM-XM-001: preserve_until blocks SAMS merge ONLY
 - **Spec**: §4.7, §7.8
-- **Discovered**: CP-008.1, CP-008.2 / Assessment 7
-- **Trap**: Extending preserve_until to block ICM consolidation operations
-- **Wrong**: "Protected entries are excluded from merge and consolidation operations"
-- **Right**: "Protected entries are excluded from SAMS merge operations" — ICM consolidation writes NEW entries; it does not merge existing ones. preserve_until is a SAMS concept.
-- **Why**: This boundary error was found at 3 locations in the spec. Confusing the two operations leads to incorrect blocking behavior.
+- **Discovered**: CP-008.1, CP-008.2 / Assessment 7; scope corrected by CP-070
+- **Trap**: Extending preserve_until beyond SAMS merge to any other operation
+- **Wrong**: "Protected entries are excluded from merge and other write operations"
+- **Right**: "Protected entries are excluded from SAMS merge operations." `preserve_until` is a SAMS-internal merge-protection concept and governs nothing outside `sams_merge` eligibility.
+- **Why**: This boundary error was found at 3 locations in the spec. Widening `preserve_until` past merge produces incorrect blocking behavior.
 
-### HM-XM-002: Naming discipline — consolidation = ICM, merge = SAMS
-- **Spec**: §4.6, §4.7, Decision 30
-- **Discovered**: CP-008.1 / Assessment 7 (35 corrections)
-- **Trap**: Confusing or conflating "consolidation" and "merge"
-- **Wrong**: Using "consolidation" to describe SAMS's internal entry synthesis, or calling ICM's operation "merge"
-- **Right**: **Consolidation** = ICM tool writing context window content to SAMS storage. **Merge** = SAMS-internal entry synthesis (`sams_merge`). The Merge-Eligible Escalation Model (not Consolidation-Eligible).
-- **Why**: CP-008.1 found and corrected 35 instances of this naming collision, including the §4.6/§4.7 section split. The collision caused confusion across 6 spec iterations.
+### HM-XM-002: Naming discipline — SAMS-internal synthesis is `merge`
+- **Spec**: §4.7, Decision 30
+- **Discovered**: CP-008.1 / Assessment 7 (35 corrections); scope corrected by CP-070
+- **Trap**: Calling SAMS's internal entry synthesis "consolidation"
+- **Wrong**: Using "consolidation" to describe SAMS's internal entry synthesis
+- **Right**: **Merge** = SAMS-internal entry synthesis (`sams_merge`). The Merge-Eligible Escalation Model (not Consolidation-Eligible). "Consolidation" is a retired ICM-era concept with no producer; §4.6 survives only as a retired compatibility anchor.
+- **Why**: CP-008.1 found and corrected 35 instances of this naming collision. The vocabulary discipline keeps it from returning even though the retired concept no longer has an active counterpart.
 
-### HM-XM-003: All three SAMS marker types are ICM-protected
-- **Spec**: §6.8 (Anti-Feedback Loop Protection)
-- **Discovered**: CP-008.2 B7 / Assessment 7
-- **Trap**: Only protecting `<sams:state>` markers from ICM management
-- **Wrong**: ICM's prunable-tools list and extraction rules only skip `<sams:state>` content
-- **Right**: All three marker types protected from ALL ICM management tools (distill, compress, prune, consolidation): `<sams:state>`, `<sams:activation>`, `<sams:retrieved do_not_extract="true">`
-- **Why**: Without protecting `<sams:activation>`, ICM would extract-distill activation notifications as if they were agent work products.
+### HM-XM-003: SAMS markers are presentation, not ICM protection
+- **Spec**: §6.8 (SAMS Presentation Markers and ICM Boundary)
+- **Discovered**: CP-008.2 B7 / Assessment 7; corrected by CP-070
+- **Trap**: Treating SAMS markers as ICM protection markers, or inventing a third marker type to protect
+- **Wrong**: "All three marker types are protected from ALL ICM management tools"
+- **Right**: `<sams:state>` and `<sams:activation>` are `role:'user'` message text created by SAMS's message-transform hook, not tool outputs, so neither enters ICM's `<manageable-outputs>` list. Session-start state is replayed or recomputed across turns; activation notices are delivered when SAMS emits them. `sams_search` and `sams_get_state` results are ordinary tool outputs, and no `<sams:retrieved>` envelope is emitted at any layer.
+- **Why**: ICM has no SAMS marker awareness. Injection invisibility follows from representation and hook ordering, not from marker enforcement, and a SAMS document cannot establish an invariant inside another system.
 
 ### HM-XM-004: sams_sql Layer 3 UPDATE targets — multiple tables
 - **Spec**: §5.1 (sams_sql write governance)

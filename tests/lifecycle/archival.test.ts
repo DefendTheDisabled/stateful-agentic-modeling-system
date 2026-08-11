@@ -154,6 +154,15 @@ describe('checkFalseCoherence', () => {
     expect(result.has_low_coherence).toBe(false);
     expect(result.low_pair_count).toBe(0);
   });
+
+  test('fails closed on a present retired direct target before vector work', async () => {
+    db.exec(`
+      INSERT INTO state_entries (entry_id, type, title, content, actor_type)
+      VALUES ('false-coherence-retired', 'context_consolidated', 'Retired', 'retired content', 'agent')
+    `);
+    expect(checkFalseCoherence(db, ['entry-active-1', 'false-coherence-retired']))
+      .rejects.toThrow('Unsupported or inactive entry type');
+  });
 });
 
 describe('identifyArchivalCandidates', () => {
@@ -261,5 +270,27 @@ describe('identifyArchivalCandidates', () => {
 
     expect(candidates).toHaveLength(0);
     cleanupDb(freshDb);
+  });
+
+  test('archival scans quarantine retired rows while preserving active candidates', async () => {
+    db.exec(`
+      INSERT INTO state_entries (
+        entry_id, type, title, content, actor_type, epistemic_status,
+        injection_priority, retrieval_strength, created_at, modified_at
+      ) VALUES
+        ('archival-retired-superseded', 'context_consolidated', 'RETIRED ARCHIVAL SECRET',
+         'retired superseded content', 'agent', 'superseded', 'SEARCH_AVAILABLE', 0.01,
+         datetime('now', '-90 days'), datetime('now', '-90 days')),
+        ('archival-retired-eliminated', 'context_consolidated', 'RETIRED ELIMINATED SECRET',
+         'retired eliminated content', 'agent', 'eliminated', 'SEARCH_AVAILABLE', 0.01,
+         datetime('now', '-90 days'), datetime('now', '-90 days')),
+        ('archival-retired-stale', 'context_consolidated', 'RETIRED STALE SECRET',
+         'retired stale content', 'agent', 'asserted', 'SEARCH_AVAILABLE', 0.01,
+         datetime('now', '-90 days'), datetime('now', '-90 days'))
+    `);
+
+    const candidates = await identifyArchivalCandidates(db);
+    expect(candidates.some(candidate => candidate.entry_id.startsWith('archival-retired-'))).toBe(false);
+    expect(candidates.some(candidate => candidate.entry_id === 'entry-superseded-1')).toBe(true);
   });
 });

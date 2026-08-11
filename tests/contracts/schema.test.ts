@@ -6,12 +6,13 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import {
-  applySchema, applyVecSchema, verifySchema,
+  applySchema, applyVecSchema, resetVec0Tables, verifySchema,
   SESSION_AGENTS_TABLE_DDL, SESSION_AGENTS_VIEW_DDL, SESSION_AGENTS_INDEX_DDL,
   SESSION_AGENTS_ROLE_CONSTRAINT_NAME, SESSION_AGENTS_ROLE_VALUES, toStoredDdl,
 } from '../../src/core/schema.js';
 import { runMigrations } from '../../src/core/migrations.js';
 import { loadExtensions } from '../../src/core/database.js';
+import { ENTRY_TYPES, isActiveEntryType } from '../../src/types.js';
 import { createTestDb, seedEntries, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
 
@@ -239,21 +240,29 @@ describe('state_entries CHECK constraints', () => {
     }).toThrow();
   });
 
-  test('accepts all 9 valid entry types', () => {
-    const types = [
-      'project_state', 'working_model', 'decision', 'constraint',
-      'agent_state', 'context_consolidated', 'todo', 'observation', 'guide',
-    ];
-    for (let i = 0; i < types.length; i++) {
-      db.exec(`
-        INSERT INTO state_entries (entry_id, type, content, actor_type)
-        VALUES ('type-test:${i}', '${types[i]}', 'test content', 'agent')
-      `);
+  test('physical DDL accepts 8 active types plus 1 retained compatibility value', () => {
+    expect(ENTRY_TYPES).toHaveLength(8);
+    for (let i = 0; i < ENTRY_TYPES.length; i++) {
+      db.query(
+        `INSERT INTO state_entries (entry_id, type, content, actor_type)
+         VALUES (?, ?, 'test content', 'agent')`,
+      ).run(`type-test:${i}`, ENTRY_TYPES[i]);
     }
+    expect(isActiveEntryType('context_consolidated')).toBe(false);
+    expect(() => db.exec(`
+      INSERT INTO state_entries (entry_id, type, content, actor_type)
+      VALUES ('type-test:physical-compatibility', 'context_consolidated', 'test content', 'agent')
+    `)).not.toThrow();
+
     const count = db.query<{ cnt: number }, []>(
       "SELECT COUNT(*) as cnt FROM state_entries"
     ).get();
     expect(count!.cnt).toBe(9);
+
+    const ddl = db.query<{ sql: string }, []>(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'state_entries'",
+    ).get()!.sql;
+    expect(ddl).toContain("'context_consolidated'");
   });
 
   test('rejects invalid actor_type', () => {
@@ -302,6 +311,13 @@ describe('state_entries CHECK constraints', () => {
     expect(count!.cnt).toBe(8);
   });
 
+  test('retains the physical icm_transformation compatibility column', () => {
+    const columns = db.query<{ name: string }, []>(
+      "SELECT name FROM pragma_table_info('injection_log')"
+    ).all().map(column => column.name);
+    expect(columns).toContain('icm_transformation');
+  });
+
   test('delegation_events.output_mode defaults to unknown', () => {
     db.exec(`
       INSERT INTO sessions (id, started_at) VALUES ('ses_del_test', datetime('now'))
@@ -315,6 +331,34 @@ describe('state_entries CHECK constraints', () => {
       "SELECT output_mode FROM delegation_events WHERE delegation_id = 'del_001'"
     ).get();
     expect(row!.output_mode).toBe('unknown');
+  });
+});
+
+describe('resetVec0Tables active type boundary', () => {
+  test('resets active state-entry statuses without mutating retired physical residue', () => {
+    const testDb = createTestDb();
+    const localDb = testDb.db;
+    try {
+      if (!testDb.vecAvailable) return;
+      localDb.exec(`
+        INSERT INTO state_entries (entry_id, type, title, content, actor_type, embedding_status)
+        VALUES
+          ('vec-reset-active', 'observation', 'Active', 'active vector reset content', 'agent', 'complete'),
+          ('vec-reset-retired', 'context_consolidated', 'Retired', 'retired vector reset content', 'agent', 'complete')
+      `);
+
+      resetVec0Tables(localDb);
+      const rows = localDb.query<{ entry_id: string; embedding_status: string }, []>(`
+        SELECT entry_id, embedding_status FROM state_entries
+        WHERE entry_id LIKE 'vec-reset-%' ORDER BY entry_id
+      `).all();
+      expect(rows).toEqual([
+        { entry_id: 'vec-reset-active', embedding_status: 'pending' },
+        { entry_id: 'vec-reset-retired', embedding_status: 'complete' },
+      ]);
+    } finally {
+      cleanupDb(localDb);
+    }
   });
 });
 

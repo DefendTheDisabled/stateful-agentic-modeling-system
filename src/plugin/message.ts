@@ -146,7 +146,7 @@ export interface MessageHandlerDeps {
  * 2. Get/create session context (self-sufficient — HM-07-002)
  * 3. Update last_activity_at
  * 4. First call (session_injected === false):
- *    a. Run injection (Mode 1 — sams_get_context)
+ *    a. Run injection (Mode 1 — internal getContext() context-assembly pipeline)
  *    b. Check maintenance: shouldRunMaintenance(sessionIndex) → runProgrammaticMaintenance
  *    c. Mark session_injected = true
  *    d. Prepend injection content via unshift (CP-022.02)

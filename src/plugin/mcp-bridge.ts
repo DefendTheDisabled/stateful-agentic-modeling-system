@@ -1,12 +1,9 @@
 /**
- * Module 8 — MCP Bridge (§2.1, §2.7)
- * Optional MCP server exposing SAMS Core tools for cross-harness compatibility.
+ * Transport-neutral SAMS tool-definition scaffold for a future cross-harness MCP interface.
  *
- * Transport: stdio (standard I/O pipes). HTTP transport is Phase 2.
- * Capabilities: All SAMS Core tools. NO Mode 1/2, NO direct ICM coordination.
- *
- * This is a secondary interface — plugin hooks are primary.
- * The bridge wraps SAMS Core functions as MCP tool definitions.
+ * This module builds JSON Schemas and in-process handlers over SAMS Core. It implements no
+ * MCP transport, server process, package entrypoint, or deployment, and the deployed OpenCode
+ * plugin does not construct or expose this scaffold. Future transport work may reuse it.
  */
 
 import { Database } from 'bun:sqlite';
@@ -23,6 +20,9 @@ import type {
   RateRetrievalInput, RateRetrievalOutput,
   SessionContext,
 } from '../types.js';
+// CP-070 B-02: published JSON Schema does NOT validate a direct handler call, so the four
+// state-write handlers validate explicit `type` values at runtime before casting into core.
+import { assertActiveEntryType } from '../types.js';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
 import { hybridSearch } from '../read/search.js';
 import { getState, executeSamsSQL } from '../read/tools.js';
@@ -91,8 +91,10 @@ export interface MCPBridgeDeps {
 // ─── Tool Registration ──────────────────────────────────────
 
 /**
- * Create SAMS tool definitions for MCP registration (9 state + 4 session tools).
- * Each tool validates input, calls the underlying module function, and formats output.
+ * Create the transport-neutral SAMS tool-definition set.
+ * Published JSON Schemas describe inputs; they do not validate direct handler calls.
+ * The four state-write handlers validate explicit type values before casting, and
+ * SAMS Core independently enforces operation invariants and resolved DB values.
  */
 export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
   const { db, readDb, embeddingProvider, sessionContext, federationDb, projectId, vecAvailable, resolvedConfig } = deps;
@@ -104,7 +106,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
       inputSchema: {
         type: 'object',
         properties: {
-          type: { type: 'string', enum: ['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'context_consolidated', 'todo', 'observation', 'guide'], description: 'Entry type.' },
+          type: { type: 'string', enum: ['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'todo', 'observation', 'guide'], description: 'Entry type.' },
           content: { type: 'string', description: 'Entry content.' },
           title: { type: 'string', description: 'Entry title.' },
           section: { type: 'string', description: 'Section path.' },
@@ -134,6 +136,8 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         required: ['type', 'content'],
       },
       handler: async (params) => {
+        // CP-070 B-02: `type` is required here and validated before casting into core.
+        assertActiveEntryType(params.type, 'type');
         return await writeEntry(db, params as unknown as WriteInput, embeddingProvider, sessionContext, federationDb, projectId);
       },
     },
@@ -145,7 +149,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         properties: {
           entry_id: { type: 'string', description: 'Entry ID to update.' },
           version: { type: 'number', description: 'Current version for optimistic lock.' },
-          type: { type: 'string', enum: ['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'context_consolidated', 'todo', 'observation', 'guide'], description: 'New entry type; re-derives injection priority/foundational unless deliberately pinned.' },
+          type: { type: 'string', enum: ['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'todo', 'observation', 'guide'], description: 'New entry type; re-derives injection priority/foundational unless deliberately pinned.' },
           content: { type: 'string', description: 'New content.' },
           title: { type: 'string', description: 'New title.' },
           section: { type: 'string', description: 'New section.' },
@@ -169,6 +173,9 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         required: ['entry_id', 'version'],
       },
       handler: async (params) => {
+        // CP-070 B-02: validate an EXPLICIT type when present; core independently validates the
+        // resolved DB-derived target and output types.
+        if (params.type !== undefined) assertActiveEntryType(params.type, 'type');
         return await updateEntry(db, params as unknown as UpdateInput, embeddingProvider, sessionContext, federationDb);
       },
     },
@@ -181,7 +188,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           entry_id: { type: 'string', description: 'Entry ID to supersede.' },
           new_content: { type: 'string', description: 'Replacement content.' },
           reason: { type: 'string', description: 'Supersession reason.' },
-          type: { type: 'string', enum: ['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'context_consolidated', 'todo', 'observation', 'guide'], description: 'Successor entry type; re-derives injection priority/foundational unless deliberately pinned.' },
+          type: { type: 'string', enum: ['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'todo', 'observation', 'guide'], description: 'Successor entry type; re-derives injection priority/foundational unless deliberately pinned.' },
           section: { type: 'string', description: 'New section.' },
           title: { type: 'string', description: 'New title.' },
           injection_priority: { type: 'string', enum: ['ALWAYS_LOADED', 'SEARCH_AVAILABLE', 'ARCHIVE'], description: 'Explicit successor injection priority; overrides re-derivation.' },
@@ -199,6 +206,9 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         required: ['entry_id', 'new_content', 'reason'],
       },
       handler: async (params) => {
+        // CP-070 B-02: validate an EXPLICIT successor type when present; core independently
+        // validates the existing source and the resolved successor.
+        if (params.type !== undefined) assertActiveEntryType(params.type, 'type');
         return await supersedeEntry(db, params as unknown as SupersedeInput, embeddingProvider, sessionContext, federationDb, projectId);
       },
     },
@@ -211,7 +221,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           content: { type: 'string', description: 'Merged content.' },
           source_entry_ids: { type: 'array', items: { type: 'string' }, minItems: 2, description: 'Entry IDs to merge (minimum 2).' },
           title: { type: 'string', description: 'Merged entry title.' },
-          type: { type: 'string', enum: ['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'context_consolidated', 'todo', 'observation', 'guide'], description: 'Entry type for merged entry.' },
+          type: { type: 'string', enum: ['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'todo', 'observation', 'guide'], description: 'Entry type for merged entry.' },
           section: { type: 'string', description: 'Section path.' },
           subject_type: { type: 'string', enum: ['agent', 'tool', 'subsystem', 'concept', 'external_system'], description: 'Subject type.' },
           subject_id: { type: 'string', description: 'Subject ID.' },
@@ -223,6 +233,9 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         required: ['content', 'source_entry_ids'],
       },
       handler: async (params) => {
+        // CP-070 B-02: validate an EXPLICIT merged-output type when present; core independently
+        // validates every existing source and the resolved output.
+        if (params.type !== undefined) assertActiveEntryType(params.type, 'type');
         return await mergeEntries(db, params as unknown as MergeInput, embeddingProvider, sessionContext);
       },
     },
@@ -297,7 +310,15 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         if (result.entries && sessionContext?.session_id) {
           logMode3Retrievals(db, result.entries, sessionContext.session_id, federationDb);
           // CP-044: Record transitions in request order (agent-directed access only)
-          recordTransitionsForGetState(db, sessionContext.session_id, (params as any).entry_ids ?? [], result.entries);
+          // CP-070 B-04f: federationDb is threaded so the scaffold route validates cached
+          // predecessor and current endpoints exactly, same as the deployed route.
+          recordTransitionsForGetState(
+            db,
+            sessionContext.session_id,
+            (params as any).entry_ids ?? [],
+            result.entries,
+            federationDb,
+          );
         }
         return result;
       },
@@ -521,13 +542,10 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
 }
 
 /**
- * Start the MCP Bridge server (optional, secondary interface).
- * Phase 1: Creates tool definitions; actual MCP server transport deferred.
- * CP-012: MCP Bridge agents get all tools including sams_get_context.
+ * @deprecated Compatibility alias for the MCP definition scaffold.
+ * Returns tool definitions only; it does not start a server or create a transport.
+ * Models the complete definition set, including sams_get_context, for future transport work.
  */
 export function startMCPBridge(deps: MCPBridgeDeps): MCPToolDefinition[] {
-  const tools = createMCPTools(deps);
-  // Phase 1: Return tool definitions. Actual stdio MCP server implementation deferred.
-  // MCP Bridge mode: all tools available (hooks unavailable, agents need manual access)
-  return tools;
+  return createMCPTools(deps);
 }

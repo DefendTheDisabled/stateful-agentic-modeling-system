@@ -44,7 +44,7 @@ function prepareDb(projectId: string): Database {
   return db;
 }
 
-describe('CP-066 OpenCode/MCP sams_sql parity', () => {
+describe('CP-066 OpenCode/scaffold-definition sams_sql parity', () => {
   let openDb: Database;
   let mcpDb: Database;
 
@@ -185,7 +185,7 @@ describe('CP-066 OpenCode/MCP sams_sql parity', () => {
     }
   });
 
-  test('both routes reject lifecycle conflicts and MCP cannot request maintenance', async () => {
+  test('both routes reject lifecycle conflicts and the MCP definition handler cannot request maintenance', async () => {
     openDb.exec("UPDATE project_meta SET value = 'adopted' WHERE key = 'migration_status'");
     mcpDb.exec("UPDATE project_meta SET value = 'adopted' WHERE key = 'migration_status'");
     const { open, mcp, ctx } = surfaces();
@@ -201,7 +201,7 @@ describe('CP-066 OpenCode/MCP sams_sql parity', () => {
     })).rejects.toThrow(/maintenance mode must route through the sams_sql plugin handler/);
   });
 
-  test('MCP shared core rejects invalid route discriminants before any database effect', async () => {
+  test('the MCP definition handler shares the core and rejects invalid route discriminants before any database effect', async () => {
     const { mcp } = surfaces();
     const ordinary = {
       query: "UPDATE project_meta SET value = 'changed' WHERE key = 'current_phase'",
@@ -237,7 +237,7 @@ describe('CP-066 OpenCode/MCP sams_sql parity', () => {
     ).get()!.count).toBe(0);
   });
 
-  test('MCP treats null route discriminants as omitted defaults', async () => {
+  test('the MCP definition handler treats null route discriminants as omitted defaults', async () => {
     const { mcp } = surfaces();
     const readResult = await mcp.handler({
       query: "SELECT value FROM project_meta WHERE key = 'current_phase'",

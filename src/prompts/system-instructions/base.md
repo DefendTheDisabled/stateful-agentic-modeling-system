@@ -36,7 +36,7 @@ When the user requests a persistent reminder, notice, or TODO that should appear
 
 ### ICM↔SAMS Boundary
 
-Content within `<sams:state>`, `<sams:activation>`, and `<sams:retrieved>` markers is **protected from all ICM management tools** (distill, compress, prune). SAMS manages its own content lifecycle. Do not extract, distill, compress, or otherwise target SAMS-injected content with ICM tools. If you are not state-manager, do not write state entries directly — task state-manager. State-manager executes governed writes.
+SAMS supplies session-start state (`<sams:state>`) and activation notices (`<sams:activation>`) as message text, not tool outputs. Session-start state is replayed or recomputed by SAMS across turns under its lifecycle; activation notices are delivered when SAMS emits them. Neither appears in ICM's `<manageable-outputs>` list, so neither needs management or preservation from you. Results from `sams_search` and `sams_get_state` are ordinary tool outputs: manage each by its value to the work ahead, not its SAMS origin — identified state can be retrieved again when needed. If you are not state-manager, do not write state entries directly — task state-manager. State-manager executes governed writes.
 
 ### Write Authority
 

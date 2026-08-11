@@ -80,11 +80,13 @@ function makeCandidate(overrides?: Partial<StimulusCandidate>): StimulusCandidat
 // ─── Test Suite ─────────────────────────────────────────────
 
 let db: Database;
+let vecAvailable: boolean;
 const ctx = makeSessionContext();
 
 beforeEach(() => {
   const result = createTestDb();
   db = result.db;
+  vecAvailable = result.vecAvailable;
   seedProjectMeta(db);
 });
 
@@ -334,6 +336,74 @@ describe('applyGates', () => {
 
   test('empty input returns empty output', () => {
     expect(applyGates(db, [], ctx)).toEqual([]);
+  });
+
+  test('fails closed for a directly supplied retired candidate even without vector gating', () => {
+    const retired = scoreActivation(makeCandidate({
+      entry_id: 'retired-direct',
+      type: 'context_consolidated',
+      trigger_match: 1.0,
+      fts_rank: -10,
+      match_sources: ['keyword', 'trigger'],
+    }), ctx);
+    expect(applyGates(db, [retired], ctx)).toEqual([]);
+  });
+
+  test('inactive in-context vectors do not suppress an active candidate', () => {
+    if (!vecAvailable) return;
+    db.exec(`
+      INSERT INTO state_entries (entry_id, type, title, content, actor_type)
+      VALUES
+        ('novel-active', 'observation', 'Active', 'active novelty content', 'agent'),
+        ('novel-retired-context', 'context_consolidated', 'Retired', 'retired novelty content', 'agent')
+    `);
+    const rows = db.query<{ id: number; entry_id: string }, []>(
+      "SELECT id, entry_id FROM state_entries WHERE entry_id LIKE 'novel-%'"
+    ).all();
+    const ids = new Map(rows.map(row => [row.entry_id, row.id]));
+    const vector = new Float32Array(768);
+    vector[0] = 1;
+    db.prepare('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(ids.get('novel-active')!, vector);
+    db.prepare('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(ids.get('novel-retired-context')!, vector);
+    db.prepare(`
+      INSERT INTO injection_log (session_id, state_entry_id, content_hash, injection_type, still_in_context)
+      VALUES (?, ?, '', 'initial', 1)
+    `).run(ctx.session_id, ids.get('novel-retired-context')!);
+
+    const candidate = scoreActivation(makeCandidate({
+      id: ids.get('novel-active')!, entry_id: 'novel-active', type: 'observation',
+      trigger_match: 1.0, fts_rank: -10, match_sources: ['keyword', 'trigger'],
+    }), ctx);
+    const provider = { dimensions: 768, modelId: 'novelty-test', embedDocument: async () => vector, embedQuery: async () => vector };
+    expect(applyGates(db, [candidate], ctx, provider, true).map(entry => entry.entry_id)).toEqual(['novel-active']);
+  });
+
+  test('database-inactive direct candidate fails closed instead of missing-vector fail-open', () => {
+    if (!vecAvailable) return;
+    db.exec(`
+      INSERT INTO state_entries (entry_id, type, title, content, actor_type)
+      VALUES
+        ('novel-active-context', 'observation', 'Context', 'active context content', 'agent'),
+        ('novel-retired-direct', 'context_consolidated', 'Retired direct', 'retired direct content', 'agent')
+    `);
+    const rows = db.query<{ id: number; entry_id: string }, []>(
+      "SELECT id, entry_id FROM state_entries WHERE entry_id LIKE 'novel-%'"
+    ).all();
+    const ids = new Map(rows.map(row => [row.entry_id, row.id]));
+    const vector = new Float32Array(768);
+    vector[0] = 1;
+    db.prepare('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(ids.get('novel-active-context')!, vector);
+    db.prepare(`
+      INSERT INTO injection_log (session_id, state_entry_id, content_hash, injection_type, still_in_context)
+      VALUES (?, ?, '', 'initial', 1)
+    `).run(ctx.session_id, ids.get('novel-active-context')!);
+
+    const forgedActiveType = scoreActivation(makeCandidate({
+      id: ids.get('novel-retired-direct')!, entry_id: 'novel-retired-direct', type: 'observation',
+      trigger_match: 1.0, fts_rank: -10, match_sources: ['keyword', 'trigger'],
+    }), ctx);
+    const provider = { dimensions: 768, modelId: 'novelty-test', embedDocument: async () => vector, embedQuery: async () => vector };
+    expect(applyGates(db, [forgedActiveType], ctx, provider, true)).toEqual([]);
   });
 });
 

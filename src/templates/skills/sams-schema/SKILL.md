@@ -25,7 +25,7 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 |--------|------|-------|
 | `id` | INTEGER PK | Internal rowid (vec0 join key) |
 | `entry_id` | TEXT UNIQUE | Cross-project citation (`{project_id}:{seq}`) |
-| `type` | TEXT | `project_state`, `working_model`, `decision`, `constraint`, `agent_state`, `context_consolidated`, `todo`, `observation`, `guide` |
+| `type` | TEXT | Active application values: `project_state`, `working_model`, `decision`, `constraint`, `agent_state`, `todo`, `observation`, `guide`. The physical CHECK also retains retired compatibility value `context_consolidated`; supported semantic interfaces quarantine it, and governed `sams_sql mode:'read'` is the diagnostic access path. |
 | `content` | TEXT | Entry content (100-500 tokens optimal) |
 | `title` | TEXT | Short title |
 | `section` | TEXT | Organizational section |
@@ -85,7 +85,7 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | `content_hash` | For reintroduction detection |
 | `injection_type` | 8 values: `initial`, `search_result`, `explicit_get`, `refresh`, `activation`, `mode3_retrieval`, `critical_monitor`, `reintroduction` |
 | `still_in_context` | 1 = believed still in agent context. Reset on compaction |
-| `icm_transformation` | `distilled`, `compressed`, `pruned` (nullable) |
+| `icm_transformation` | TEXT (nullable). Retired physical compatibility column; CHECK values `distilled`, `compressed`, `pruned`. Supported maintenance INSERT/UPDATE is prohibited; governed raw read remains diagnostic access. |
 
 ### `retrieval_feedback` — Agent Ratings
 

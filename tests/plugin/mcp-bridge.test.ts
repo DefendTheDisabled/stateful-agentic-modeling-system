@@ -13,6 +13,7 @@ import {
   type MCPBridgeDeps,
 } from '../../src/plugin/mcp-bridge.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
+import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import {
   createOpenCodeTestDb,
   seedOpenCodeData,
@@ -107,5 +108,114 @@ describe('MCP definition scaffold — CP-069', () => {
       .toEqual(directDefinitions.map(definition => definition.name));
     expect(definitions.every(definition => typeof definition.handler === 'function')).toBe(true);
     expect(definitions.map(definition => definition.name)).toContain('session_read');
+  });
+});
+
+// ─── CP-070 B-02 / C-01: handler validation and scaffold status ──────────────
+
+describe('CP-070: definition-handler type validation and scaffold preservation', () => {
+  let wDb: Database;
+  let wDeps: MCPBridgeDeps;
+
+  const ACTIVE_TYPES = [
+    'project_state', 'working_model', 'decision', 'constraint',
+    'agent_state', 'todo', 'observation', 'guide',
+  ];
+
+  beforeAll(() => {
+    const created = createTestDb();
+    wDb = created.db;
+    seedProjectMeta(wDb);
+    wDb.exec("INSERT OR REPLACE INTO project_meta (key, value) VALUES ('project_uuid', 'mcp-uuid-001')");
+    wDeps = {
+      db: wDb,
+      readDb: wDb,
+      embeddingProvider: new MockEmbeddingProvider(),
+    };
+  });
+
+  afterAll(() => {
+    cleanupDb(wDb);
+  });
+
+  function tool(name: string) {
+    return createMCPTools(wDeps).find(definition => definition.name === name)!;
+  }
+
+  /** Invoke a handler and return the thrown error (or undefined). */
+  async function capture(name: string, params: Record<string, unknown>): Promise<unknown> {
+    try {
+      await tool(name).handler(params);
+      return undefined;
+    } catch (err) {
+      return err;
+    }
+  }
+
+  test('published JSON Schemas expose exactly the eight active write types', () => {
+    for (const name of ['sams_write', 'sams_update', 'sams_supersede', 'sams_merge']) {
+      const schema = tool(name).inputSchema as any;
+      expect(schema.properties.type.enum).toEqual(ACTIVE_TYPES);
+      expect(schema.properties.type.enum).not.toContain('context_consolidated');
+    }
+  });
+
+  test('sams_write handler rejects the retired type at RUNTIME, not merely in schema', async () => {
+    // A direct handler call bypasses the published JSON Schema entirely — this is the exact gap
+    // CP-070 B-02 closes.
+    const err = await capture('sams_write', {
+      type: 'context_consolidated',
+      content: 'Should never be written',
+      title: 'Retired type attempt',
+    });
+    expect(String(err)).toMatch(/Unsupported or inactive entry type/);
+    expect(wDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM state_entries').get()!.c).toBe(0);
+  });
+
+  test('sams_write handler rejects an arbitrary invalid type', async () => {
+    const err = await capture('sams_write', {
+      type: 'not_a_real_type',
+      content: 'Should never be written',
+      title: 'Invalid type attempt',
+    });
+    expect(String(err)).toMatch(/Unsupported or inactive entry type/);
+  });
+
+  test('sams_write handler accepts an active type (positive control — a real write lands)', async () => {
+    const err = await capture('sams_write', {
+      type: 'observation',
+      content: 'CP-070 positive control content for the definition scaffold handler.',
+      title: 'Active type accepted',
+    });
+    expect(err).toBeUndefined();
+    expect(wDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM state_entries').get()!.c).toBe(1);
+  });
+
+  test('update/supersede/merge handlers reject an EXPLICIT retired type', async () => {
+    for (const name of ['sams_update', 'sams_supersede', 'sams_merge']) {
+      const err = await capture(name, { type: 'context_consolidated', entry_id: 'whatever' });
+      expect(String(err)).toMatch(/Unsupported or inactive entry type/);
+    }
+  });
+
+  test('update/supersede/merge handlers do not fire the guard when type is ABSENT', async () => {
+    // Type is optional on these three; omitting it must not trip the active-type assertion.
+    // Core still rejects the call on its own invariants — that is the point of the distinction.
+    for (const name of ['sams_update', 'sams_supersede', 'sams_merge']) {
+      const err = await capture(name, { entry_id: 'no-such-entry' });
+      expect(String(err)).not.toMatch(/Unsupported or inactive entry type/);
+    }
+  });
+
+  test('C-05: sams_get_context is modeled by the scaffold even though OpenCode cannot call it', () => {
+    const names = createMCPTools(wDeps).map(definition => definition.name);
+    expect(names).toContain('sams_get_context');
+  });
+
+  test('C-01: startMCPBridge is a definitions-only compatibility alias', () => {
+    const viaAlias = startMCPBridge(wDeps);
+    const direct = createMCPTools(wDeps);
+    expect(viaAlias.map(d => d.name)).toEqual(direct.map(d => d.name));
+    expect(viaAlias.length).toBe(direct.length);
   });
 });

@@ -10,6 +10,19 @@
  */
 
 import type { CTEParams } from '../types.js';
+import { ENTRY_TYPES } from '../types.js';
+
+/**
+ * SQL literal list of the active application entry types, derived from the single
+ * `ENTRY_TYPES` source of truth (CP-070 B-01). This is a projection of that tuple into
+ * SQL text — not a second active-type list. Values are compile-time constants, never
+ * caller input, so inlining them as literals introduces no injection surface.
+ *
+ * CP-070 B-04: candidate-source CTEs carry the active-set predicate so physically
+ * retained retired rows never enter SQL scoring. Downstream runtime narrowing with
+ * `isActiveEntryType` remains as defense; the SQL predicate does not replace it.
+ */
+export const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
 /**
  * Build the complete scoring CTE SQL for injection ranking (§6.2, L2636-2729).
@@ -43,6 +56,7 @@ WITH utility_decay AS (
     se.twem * EXP(-$stability_decay_rate * MAX(0, $current_session_index - COALESCE(se.last_twu_session_index, $current_session_index))) AS decayed_twem
   FROM state_entries se
   WHERE se.invalid_at IS NULL
+    AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
     AND se.injection_priority = 'SEARCH_AVAILABLE'
     AND se.epistemic_status NOT IN ('eliminated', 'superseded')
 ),
@@ -68,6 +82,7 @@ stability_base AS (
   FROM state_entries se
   JOIN utility_decay ud ON ud.id = se.id
   WHERE se.invalid_at IS NULL
+    AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
     AND se.injection_priority = 'SEARCH_AVAILABLE'
     AND se.epistemic_status NOT IN ('eliminated', 'superseded')
 ),
@@ -152,6 +167,7 @@ WITH utility_decay AS (
     se.twem * EXP(-$stability_decay_rate * MAX(0, $current_session_index - COALESCE(se.last_twu_session_index, $current_session_index))) AS decayed_twem
   FROM state_entries se
   WHERE se.invalid_at IS NULL
+    AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
 ),
 stability_base AS (
   SELECT se.id, se.entry_id, se.type, se.section, se.title, se.estimated_tokens,
@@ -174,6 +190,7 @@ stability_base AS (
   FROM state_entries se
   JOIN utility_decay ud ON ud.id = se.id
   WHERE se.invalid_at IS NULL
+    AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
 ),
 stability_calc AS (
   SELECT sb.*,

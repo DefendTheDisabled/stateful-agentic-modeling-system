@@ -266,4 +266,73 @@ describe('formatInjection', () => {
     expect(result).toContain('## Project State');
     expect(result).toContain('SAMS injection complete');
   });
+
+  test('quarantines retired physical rows while preserving active order, counts, and footer', () => {
+    const active = [
+      makeEntry({ entry_id: 'ps', type: 'project_state', title: 'Project' }),
+      makeEntry({ entry_id: 'co', type: 'constraint', title: 'Constraint' }),
+      makeEntry({ entry_id: 'wm', type: 'working_model', title: 'Working' }),
+      makeEntry({ entry_id: 'de', type: 'decision', title: 'Decision' }),
+      makeEntry({ entry_id: 'ob', type: 'observation', title: 'Observation' }),
+      makeEntry({ entry_id: 'as', type: 'agent_state', title: 'Agent' }),
+      makeEntry({ entry_id: 'td', type: 'todo', title: 'Todo' }),
+      makeEntry({ entry_id: 'gu', type: 'guide', title: 'Guide' }),
+    ];
+    const retired = makeEntry({
+      entry_id: 'retired',
+      type: 'context_consolidated' as never,
+      title: 'RETIRED PRESENTATION SECRET',
+      content: 'retired presentation content',
+    });
+    const state = makeState({
+      tier_1_content: [...active.slice(0, 4), retired],
+      tier_2_content: active.slice(4),
+      metadata: { ...makeState().metadata, tier_1_entries: 5, tier_2_entries: 4 },
+      delta_summary: {
+        since: '2026-08-01T00:00:00',
+        new_entries: 2,
+        updated_entries: 0,
+        superseded_entries: 0,
+        details: [
+          { entry_id: 'ob', change_type: 'NEW', type: 'observation', title: 'Observation' },
+          { entry_id: 'retired', change_type: 'NEW', type: 'context_consolidated' as never, title: 'RETIRED DELTA SECRET' },
+        ],
+      },
+    });
+
+    const result = formatInjection(state);
+    expect(result).toContain('## Project State (SAMS Injection — 8 entries');
+    expect(result).not.toContain('Context Consolidated');
+    expect(result).not.toContain('RETIRED PRESENTATION SECRET');
+    expect(result).not.toContain('RETIRED DELTA SECRET');
+    expect(result).toContain('SAMS injection complete');
+
+    const headings = [
+      '### Project Identity', '### Active Constraints', '### Working Model',
+      '### Key Decisions', '### Recent Observations', '### Agent State',
+      '### Tasks', '### Guides',
+    ];
+    for (let i = 1; i < headings.length; i++) {
+      expect(result.indexOf(headings[i - 1])).toBeLessThan(result.indexOf(headings[i]));
+    }
+  });
+
+  test('does not emit a delta heading when every delta detail is retired', () => {
+    const result = formatInjection(makeState({
+      delta_summary: {
+        since: '2026-08-01T00:00:00',
+        new_entries: 1,
+        updated_entries: 0,
+        superseded_entries: 0,
+        details: [{
+          entry_id: 'retired-only-delta',
+          change_type: 'NEW',
+          type: 'context_consolidated' as never,
+          title: 'RETIRED ONLY DELTA',
+        }],
+      },
+    }));
+    expect(result).not.toContain('### Changes Since Last Session');
+    expect(result).not.toContain('RETIRED ONLY DELTA');
+  });
 });

@@ -11,6 +11,9 @@ import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { EntryType } from '../types.js';
+import { ENTRY_TYPES, isActiveEntryType } from '../types.js';
+
+const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -57,7 +60,6 @@ const TYPE_TO_SECTION: Record<string, string> = {
   decision: 'Major Decisions',
   constraint: 'Verified Facts & Constraints',
   agent_state: 'Agent State',
-  context_consolidated: 'Consolidated Context',
   todo: 'Active TODOs',
   observation: 'Observations',
   guide: 'Guides',
@@ -88,6 +90,8 @@ export function exportToMarkdown(
   // Build query
   const conditions: string[] = [];
   const params: any[] = [];
+
+  conditions.push(`type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`);
 
   if (!options?.includeArchived) {
     conditions.push('invalid_at IS NULL');
@@ -121,13 +125,12 @@ export function exportToMarkdown(
          WHEN 'decision' THEN 4
          WHEN 'agent_state' THEN 5
          WHEN 'todo' THEN 6
-         WHEN 'observation' THEN 7
-         WHEN 'guide' THEN 8
-         WHEN 'context_consolidated' THEN 9
-         ELSE 10
-       END,
+          WHEN 'observation' THEN 7
+          WHEN 'guide' THEN 8
+          ELSE 9
+        END,
        modified_at DESC, entry_id ASC`
-  ).all(...params);
+  ).all(...params).filter(entry => isActiveEntryType(entry.type));
 
   // Compute statistics
   const stats = computeStats(entries);

@@ -43,6 +43,7 @@ import { MockEmbeddingProvider, createEmbeddingProvider } from '../write/embeddi
 import { scanFilesystem, deleteFromManifest } from '../files/manifest.js';
 import { FileWatcher } from '../files/watcher.js';
 import type { EmbeddingProvider, SessionContext } from '../types.js';
+import { ENTRY_TYPES } from '../types.js';
 import { SessionManager } from './session.js';
 import { MessageHandler } from './message.js';
 import type { TransformOutput } from './message.js';
@@ -66,6 +67,8 @@ import {
   publishSamsRuntimeReadiness,
 } from './runtime-readiness.js';
 import { hasAdoptedLifecycleAuthority } from './lifecycle-authority.js';
+
+const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
 // ─── Plugin State (Module-Level Singleton) ───────────────────
 
@@ -377,7 +380,11 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
 
   // Reset stuck/failed state entry embeddings — every startup is a fresh retry opportunity
   try {
-    const resetStateEntries = db.prepare("UPDATE state_entries SET embedding_status = 'pending' WHERE embedding_status IN ('in_progress', 'failed')").run();
+    const resetStateEntries = db.prepare(
+      `UPDATE state_entries SET embedding_status = 'pending'
+       WHERE embedding_status IN ('in_progress', 'failed')
+         AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
+    ).run();
     if (resetStateEntries.changes > 0) {
       samsDebug.info('plugin', 'Reset stuck/failed state entry embeddings', { count: resetStateEntries.changes });
     }
@@ -580,7 +587,9 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
           if (embedded === 0) {
             // Check if genuinely done or transient failure
             const pendingCount = stateBackfillDb.prepare(
-              "SELECT COUNT(*) as c FROM state_entries WHERE embedding_status = 'pending' AND invalid_at IS NULL"
+              `SELECT COUNT(*) as c FROM state_entries
+               WHERE embedding_status = 'pending' AND invalid_at IS NULL
+                 AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
             ).get() as { c: number };
             // No more pending — done
             if (pendingCount.c === 0) break;
@@ -966,9 +975,10 @@ export function shutdownPlugin(state?: SAMSPluginState): void {
  * the gate independent of messages.transform ↔ system.transform hook ordering.
  *
  * @degradation
- *   (a) state.sessionDb null (e.g. MCP-bridge path): getLatestUserAgent is skipped, so identity
- *       falls back to the session tree only — an unlabeled subagent stays 'unknown'/'primary'
- *       (unidentified) and is gated by the fail-closed branch below.
+ *   (a) state.sessionDb null (e.g. an in-process MCP definition-scaffold handler call, which has
+ *       no transport and is not exposed by the deployed plugin): getLatestUserAgent is skipped,
+ *       so identity falls back to the session tree only — an unlabeled subagent stays
+ *       'unknown'/'primary' (unidentified) and is gated by the fail-closed branch below.
  *   (b) state.sessionDb AND state.db both null: isSubagentSession cannot use its
  *       sessions.parent_session_id DB fallback, so an unidentified session with no tree-node
  *       parent is treated as PRIMARY (fail-OPEN — consistent with DD-2 "unidentified+primary →
@@ -1249,7 +1259,8 @@ function registerHooks(
  *
  * Per Decision 57 / item 9: All tools registered globally. Role-based access
  * enforced via system instructions, not per-agent tool filtering.
- * sams_get_context is MCP Bridge only — not registered here.
+ * sams_get_context is absent from OpenCode's callable tools: it exists only in the retained
+ * MCP definition scaffold, which has no transport and is not exposed by the deployed plugin.
  */
 export async function samsPlugin(input: PluginInput): Promise<Hooks> {
   let state: SAMSPluginState;

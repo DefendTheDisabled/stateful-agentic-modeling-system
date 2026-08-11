@@ -27,7 +27,7 @@ The 5 most-referenced sections, ranked by how many other sections depend on them
 
 ### 4. §4.3 AUDN Decision Engine (L1466-1531)
 **Referenced by 6+ sections.** Defines content hash normalization, similarity thresholds, and the REINFORCE/MERGE_SUGGESTED/CREATE action model.
-- **Why keystone**: Every write operation (§4.1, §4.2) routes through AUDN. Confidence dynamics (§7.4.1) trigger on AUDN actions. Content normalization is shared with §6.8 (anti-feedback).
+- **Why keystone**: Every write operation (§4.1, §4.2) routes through AUDN. Confidence dynamics (§7.4.1) trigger on AUDN actions. Content normalization is shared with §6.8 (content-hash normalization).
 
 ### 5. §3.16 Session Lifecycle (L1003-1040)
 **Referenced by 6+ sections.** Defines session creation, activity tracking, inactivity threshold, session_index counter, and the `SessionContext` in-memory map.
@@ -54,14 +54,14 @@ The 5 most-referenced sections, ranked by how many other sections depend on them
 - **Primary module**: Module 8 (plugin integration)
 
 ### §2.6 Integration Points (L402-555)
-- **References**: §2.7 (session tree for attribution), §4.1 (write tools), §5.1 (sams_rate_retrieval), §6.11 (activation engine), §6.8 (anti-feedback markers)
+- **References**: §2.7 (session tree for attribution), §4.1 (write tools), §5.1 (sams_rate_retrieval), §6.11 (activation engine), §6.8 (presentation markers)
 - **Referenced by**: §4.1 (delegation context), §3.16 (session hooks), §6.5 (injection hook), §6.11 (activation within messages.transform)
 - **Primary module**: Module 8 (plugin integration)
 - **Also relevant to**: Module 10 (agent config/skills)
 
 ### §2.7 Integration Specifications (L557-748) — KEYSTONE
 - **References**: §3.16 (session lifecycle), §6.5 (injection pipeline), §6.11 (activation), §4.5 (embedding service), §7.6 (maintenance check)
-- **Referenced by**: §3.16 (session hooks), §6.5 (session-start hook sequence), §6.11.0 (critical entry monitor), §4.5 (embedding invocation), §6.7 (post-compaction re-injection), §4.1 (delegation attribution), §6.8 (anti-feedback markers)
+- **Referenced by**: §3.16 (session hooks), §6.5 (session-start hook sequence), §6.11.0 (critical entry monitor), §4.5 (embedding invocation), §6.7 (post-compaction re-injection), §4.1 (delegation attribution), §6.8 (presentation markers)
 - **Primary module**: Module 8 (plugin integration)
 - **Also relevant to**: Module 2 (database), Module 6 (injection), Module 7 (activation)
 
@@ -152,7 +152,7 @@ The 5 most-referenced sections, ranked by how many other sections depend on them
 - **Also relevant to**: Module 3 (scoring — subject dampening)
 
 ### §6.5 Session Start Pipeline (L3045-3175)
-- **References**: §6.2 (scoring at step 7), §6.4 (budget at steps 5-9), §3.16 (session boundary at step 2), §6.7 (reintroduction at step 12), §6.8 (anti-feedback markers at step 14), §5.5 (available-state index at step 11)
+- **References**: §6.2 (scoring at step 7), §6.4 (budget at steps 5-9), §3.16 (session boundary at step 2), §6.7 (reintroduction at step 12), §6.8 (presentation markers at step 14), §5.5 (available-state index at step 11)
 - **Referenced by**: §2.7 (session-start hook), §6.1 (Mode 1 implementation)
 - **Primary module**: Module 6 (injection)
 
@@ -161,11 +161,11 @@ The 5 most-referenced sections, ranked by how many other sections depend on them
 - **Referenced by**: §6.5 step 12 (injection logging)
 - **Primary module**: Module 6 (injection)
 
-### §6.8 Anti-Feedback Loop Protection (L3222-3252)
+### §6.8 SAMS Presentation Markers and ICM Boundary (L3222-3252)
 - **References**: §4.3 (content normalization shared procedure)
-- **Referenced by**: §6.5 step 14 (marker wrapping), §6.7 (content hashing), §6.11.4 (activation markers), §5.1 (search result markers)
+- **Referenced by**: §6.5 step 14 (marker wrapping), §6.7 (content hashing), §6.11.4 (activation markers)
 - **Primary module**: Module 6 (injection)
-- **Also relevant to**: Module 9 (ICM integration)
+- **Note**: §5.1 retrieval results are ordinary tool outputs — no marker envelope, and no ICM management requirement is imposed from here.
 
 ### §6.11 Activation Engine (L3275-3587) 
 - **References**: §6.2 (effective_confidence, status_multiplier post-multipliers), §6.11.3 → §2.7 (compaction awareness), §3.8 (FTS5 for stimulus detection), §3.9 (vec0 for semantic candidates), §6.8 (activation markers)
@@ -235,7 +235,7 @@ For each implementation module: which spec sections are primary, which are secon
 
 ### Module 6: Injection Engine
 - **Primary**: §6.1 (architecture), §6.2 (scoring — content gate), §6.3 (tiers), §6.4 (budget/MMR/dampening), §6.5 (14-step pipeline), §6.5.1 (formatting)
-- **Secondary**: §6.6 (cold start), §6.7 (reintroduction), §6.8 (anti-feedback markers), §6.9 (cache)
+- **Secondary**: §6.6 (cold start), §6.7 (reintroduction), §6.8 (presentation markers), §6.9 (cache)
 
 ### Module 7: Activation Engine
 - **Primary**: §6.11.0 (critical entry monitor), §6.11.1 (stimulus detection), §6.11.2 (activation scoring), §6.11.3 (threshold/gating), §6.11.4 (response), §6.11.5 (performance)

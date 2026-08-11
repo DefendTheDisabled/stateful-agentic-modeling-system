@@ -180,6 +180,20 @@ describe('updateCoactivation', () => {
     expect(pairAB!.coactivation_count).toBe(2);
     expect(pairAC!.coactivation_count).toBe(1);
   });
+
+  test('prevalidates the full direct batch and writes no partial pair for inactive or missing IDs', async () => {
+    db.exec(`
+      INSERT INTO state_entries (entry_id, type, title, content, actor_type)
+      VALUES ('entry-retired', 'context_consolidated', 'Retired', 'retired content', 'agent')
+    `);
+
+    await updateCoactivation(db, ['entry-A', 'entry-B', 'entry-retired']);
+    await updateCoactivation(db, ['entry-A', 'entry-B', 'entry-missing']);
+    expect(db.query<{ cnt: number }, []>('SELECT COUNT(*) AS cnt FROM coactivation_pairs').get()!.cnt).toBe(0);
+
+    await updateCoactivation(db, ['entry-A', 'entry-B']);
+    expect(db.query<{ cnt: number }, []>('SELECT COUNT(*) AS cnt FROM coactivation_pairs').get()!.cnt).toBe(1);
+  });
 });
 
 describe('getRelatedEntries', () => {
@@ -273,5 +287,25 @@ describe('getRelatedEntries', () => {
     expect(related).toHaveLength(5); // Default limit
     expect(related[0].entry_id).toBe('entry-B'); // Highest count
     expect(related[0].coactivation_count).toBe(2);
+  });
+
+  test('rejects an inactive direct source and omits inactive or missing related rows', async () => {
+    db.exec(`
+      INSERT INTO state_entries (entry_id, type, title, content, actor_type)
+      VALUES ('entry-retired', 'context_consolidated', 'RETIRED RELATED SECRET', 'retired related content', 'agent')
+    `);
+    db.exec(`
+      INSERT INTO coactivation_pairs (a_entry_id, b_entry_id, coactivation_count)
+      VALUES
+        ('entry-A', 'entry-retired', 50),
+        ('entry-A', 'entry-missing', 40),
+        ('entry-A', 'entry-B', 1)
+    `);
+
+    expect(await getRelatedEntries(db, 'entry-retired')).toEqual([]);
+    const related = await getRelatedEntries(db, 'entry-A', 1);
+    expect(related).toHaveLength(1);
+    expect(related[0].entry_id).toBe('entry-B');
+    expect(related[0].type).toBe('constraint');
   });
 });

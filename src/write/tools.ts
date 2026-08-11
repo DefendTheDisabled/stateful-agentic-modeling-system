@@ -16,9 +16,9 @@ import type {
   MergeInput, MergeOutput,
   EmbeddingProvider,
   SessionContext,
-  EntryType,
   InjectionPriority,
 } from '../types.js';
+import { assertActiveEntryType } from '../types.js';
 import {
   MERGE_COHERENCE_THRESHOLD,
   MERGE_PROTECTION_WINDOW_HOURS,
@@ -36,7 +36,7 @@ import {
 } from '../errors.js';
 import { cosineSimilarity } from '../utils/math.js';
 import { normalizeForHashing } from '../injection/anti-feedback.js';
-import { processWritePipeline, computeSHA256, deriveInjectionPriority, validateCompactSummary, compactSummaryRejectionReason, assertAssignableType, rederiveTier } from './pipeline.js';
+import { processWritePipeline, computeSHA256, deriveInjectionPriority, validateCompactSummary, compactSummaryRejectionReason, rederiveTier } from './pipeline.js';
 import { parseMigrationSource } from './migration-source.js';
 import { resolveTargetProject, openTargetDb, createCrossProjectNotification } from '../core/federation.js';
 import { samsDebug } from '../core/debug.js';
@@ -46,7 +46,7 @@ import { samsDebug } from '../core/debug.js';
 interface EntryRow {
   id: number;
   entry_id: string;
-  type: EntryType;
+  type: string;
   section: string | null;
   title: string | null;
   content: string;
@@ -211,6 +211,8 @@ export async function updateEntry(
     throw new ValidationError(`Entry not found: ${input.entry_id}`, 'entry_id');
   }
 
+  assertActiveEntryType(entry.type, 'entry_id');
+
   // Check for superseded entry
   if (entry.invalid_at !== null) {
     // Find what superseded it
@@ -218,14 +220,6 @@ export async function updateEntry(
       `SELECT entry_id FROM state_entries WHERE supersedes_id = ?`
     ).get(entry.id);
     throw new EntrySupersededError(input.entry_id, supersededBy?.entry_id ?? null);
-  }
-
-  // context_consolidated entries are immutable (§4.7 SPEC protection)
-  if (entry.type === 'context_consolidated') {
-    throw new ValidationError(
-      `context_consolidated entries are immutable — cannot be updated: ${input.entry_id}`,
-      'entry_id'
-    );
   }
 
   // Optimistic locking: version must match
@@ -237,9 +231,7 @@ export async function updateEntry(
   const sectionChanged = input.section !== undefined && input.section !== entry.section;
   const newType = input.type ?? entry.type;
   const newSection = input.section ?? entry.section;
-  if (input.type !== undefined) {
-    assertAssignableType(input.type);
-  }
+  assertActiveEntryType(newType);
   if (typeChanged && !input.reason) {
     throw new ValidationError('reason is required when changing type', 'reason');
   }
@@ -614,6 +606,8 @@ export async function supersedeEntry(
     throw new ValidationError(`Entry not found: ${input.entry_id}`, 'entry_id');
   }
 
+  assertActiveEntryType(oldEntry.type, 'entry_id');
+
   if (oldEntry.invalid_at !== null) {
     const supersededBy = db.query<{ entry_id: string }, [number]>(
       `SELECT entry_id FROM state_entries WHERE supersedes_id = ?`
@@ -621,17 +615,9 @@ export async function supersedeEntry(
     throw new EntrySupersededError(input.entry_id, supersededBy?.entry_id ?? null);
   }
 
-  // context_consolidated entries are immutable (§4.7 SPEC protection)
-  if (oldEntry.type === 'context_consolidated') {
-    throw new ValidationError(
-      `context_consolidated entries are immutable — cannot be superseded: ${input.entry_id}`,
-      'entry_id'
-    );
-  }
-
   // Inherit fields from old entry
   const newType = input.type ?? oldEntry.type;
-  assertAssignableType(newType);
+  assertActiveEntryType(newType);
   const section = input.section ?? oldEntry.section;
   const title = input.title ?? deriveTitle(input.new_content);
   const confidence = input.confidence ?? oldEntry.confidence;
@@ -883,19 +869,11 @@ export async function mergeEntries(
        FROM state_entries WHERE entry_id = ?`
     ).get(eid);
     if (!entry) throw new ValidationError(`Entry not found: ${eid}`, 'source_entry_ids');
+    assertActiveEntryType(entry.type, 'source_entry_ids');
     if (entry.invalid_at !== null) {
       throw new ValidationError(`Entry already invalidated: ${eid}`, 'source_entry_ids');
     }
     sourceEntries.push(entry);
-  }
-
-  // context_consolidated entries are immutable (§4.7 SPEC protection)
-  const consolidatedSources = sourceEntries.filter(e => e.type === 'context_consolidated');
-  if (consolidatedSources.length > 0) {
-    throw new ValidationError(
-      `context_consolidated entries are immutable — cannot be merged: ${consolidatedSources.map(e => e.entry_id).join(', ')}`,
-      'source_entry_ids'
-    );
   }
 
   // ─── Protection checks ────────────────────────────────────────
@@ -989,11 +967,11 @@ export async function mergeEntries(
 
   // ─── Compute new entry properties ─────────────────────────────
   // Type: inferred from common source type or explicit
-  let type = input.type;
-  if (!type) {
+  let type: unknown = input.type;
+  if (type === undefined) {
     const types = new Set(sourceEntries.map(e => e.type));
     if (types.size === 1) {
-      type = [...types][0] as any;
+      type = [...types][0];
     } else {
       throw new ValidationError(
         'Sources have mixed types — type must be explicitly specified',
@@ -1001,8 +979,8 @@ export async function mergeEntries(
       );
     }
   }
-  const resolvedType = type as EntryType;
-  assertAssignableType(resolvedType);
+  assertActiveEntryType(type);
+  const resolvedType = type;
 
   // Section: inferred from common source section or explicit
   const section = input.section ?? (new Set(sourceEntries.map(e => e.section)).size === 1
@@ -1088,7 +1066,7 @@ export async function mergeEntries(
     // Derive injection_priority: if ANY source was ALWAYS_LOADED, preserve it (FIX-V5)
     const mergedInjectionPriority = sourceEntries.some(e => e.injection_priority === 'ALWAYS_LOADED')
       ? 'ALWAYS_LOADED'
-      : deriveInjectionPriority(type as string, section ?? '');
+      : deriveInjectionPriority(resolvedType, section ?? '');
 
     // (1) Create merged entry
     const insertResult = db.query<{ id: number }, any[]>(
@@ -1114,7 +1092,7 @@ export async function mergeEntries(
         ?, ?, ?
       ) RETURNING id`
     ).get(
-      newEntryId, type, section, title, input.content, compactSummary, estimatedTokens,
+      newEntryId, resolvedType, section, title, input.content, compactSummary, estimatedTokens,
       executorSessionId, sessionId,
       actorType, actorId, subjectType, subjectId,
       epistemicStatus, foundational, newConfidence, confidenceSource,

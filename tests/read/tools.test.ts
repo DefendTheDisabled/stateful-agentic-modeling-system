@@ -6,7 +6,7 @@
  * Includes sams_sql security: readonly success, write rejection, governed write, EXPLAIN
  */
 
-import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { createTestDb, seedEntries, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
@@ -543,5 +543,206 @@ describe('executeSamsSQL', () => {
       expect(auditLog!.target_table).toBe('session_agents');
       expect(auditLog!.reason).toBe('Audit test');
     });
+  });
+});
+
+// ─── CP-070: semantic read quarantine + typed validation-view write ──────────
+
+describe('CP-070: getState quarantine and the validation_findings_api plan', () => {
+  let qDb: Database;
+
+  function seedRaw(target: Database, entryId: string, type: string): void {
+    target.prepare(`
+      INSERT INTO state_entries (
+        entry_id, type, title, content, section, actor_type,
+        confidence, epistemic_status, injection_priority, storage_strength,
+        retrieval_strength, access_count, access_utility_sum, negative_feedback_count,
+        created_at, modified_at
+      ) VALUES (?, ?, ?, ?, 'decisions', 'agent', 0.8, 'asserted', 'SEARCH_AVAILABLE',
+                1.0, 1.0, 0, 0.0, 0, datetime('now'), datetime('now'))
+    `).run(entryId, type, `Title ${entryId}`, `Content ${entryId}`);
+  }
+
+  beforeEach(() => {
+    qDb = createTestDb().db;
+    seedProjectMeta(qDb);
+    qDb.prepare('INSERT INTO sessions (id, started_at, last_activity_at) VALUES (?, ?, ?)')
+      .run('ses-cp070', '2026-08-11T12:00:00', '2026-08-11T12:00:00');
+    seedRaw(qDb, 'active-1', 'decision');
+    seedRaw(qDb, 'active-2', 'observation');
+    seedRaw(qDb, 'retired-1', 'context_consolidated');
+  });
+
+  afterEach(() => {
+    cleanupDb(qDb);
+  });
+
+  // ── getState ──
+
+  test('getState omits a physically-retained inactive row and still returns active ones', () => {
+    const result = getState(qDb, { entry_ids: ['active-1', 'retired-1', 'active-2'] });
+    const ids = result.entries.map((e: any) => e.entry_id);
+    expect(ids).toContain('active-1');
+    expect(ids).toContain('active-2');
+    expect(ids).not.toContain('retired-1');
+    expect(result.entries.length).toBe(2);
+  });
+
+  test('governed raw read remains the diagnostic path for the retired row', () => {
+    // Positive control: the row IS physically present, so the omission above is not vacuous.
+    const raw = executeSamsSQL(qDb, qDb, {
+      query: `SELECT entry_id, type FROM state_entries WHERE entry_id = 'retired-1'`,
+    });
+    expect(raw.rows).toEqual([{ entry_id: 'retired-1', type: 'context_consolidated' }]);
+  });
+
+  test('include_related excludes an inactive coactivation target and keeps active ones', () => {
+    qDb.prepare('INSERT INTO coactivation_pairs (a_entry_id, b_entry_id, coactivation_count) VALUES (?, ?, ?)')
+      .run('active-1', 'retired-1', 9);
+    qDb.prepare('INSERT INTO coactivation_pairs (a_entry_id, b_entry_id, coactivation_count) VALUES (?, ?, ?)')
+      .run('active-1', 'active-2', 3);
+
+    const result = getState(qDb, { entry_ids: ['active-1'], include_related: true });
+    const related = result.entries[0].related_entries.map((r: any) => r.entry_id);
+    expect(related).toContain('active-2');
+    expect(related).not.toContain('retired-1');
+  });
+
+  // ── validation_findings_api typed plan ──
+
+  function insertFinding(entryIdSql: string, params: any[], findingId = 'VF-CP070-1') {
+    return executeSamsSQL(qDb, qDb, {
+      query: `INSERT INTO validation_findings_api (finding_id, entry_id, session_id, finding_type, severity, disposition)
+              VALUES (?, ${entryIdSql}, ?, ?, ?, ?)`,
+      params,
+      mode: 'write',
+      write_tables: ['validation_findings_api'],
+      reason: 'CP-070 validation-view test',
+    });
+  }
+
+  test('an INACTIVE target is refused before any base-table, trigger, or audit effect', () => {
+    const before = qDb.query<{ confidence: number; version: number }, []>(
+      `SELECT confidence, version FROM state_entries WHERE entry_id = 'retired-1'`,
+    ).get()!;
+    const auditsBefore = qDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM tool_write_log').get()!.c;
+
+    expect(() => insertFinding('?', ['VF-X', 'retired-1', 'ses-cp070', 'factual_error', 'high', 'open']))
+      .toThrow(/retired \(inactive\) state entry/);
+
+    expect(qDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM validation_findings').get()!.c).toBe(0);
+    expect(qDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM tool_write_log').get()!.c).toBe(auditsBefore);
+    const after = qDb.query<{ confidence: number; version: number }, []>(
+      `SELECT confidence, version FROM state_entries WHERE entry_id = 'retired-1'`,
+    ).get()!;
+    expect(after.confidence).toBe(before.confidence);
+    expect(after.version).toBe(before.version);
+  });
+
+  test('an ACTIVE high-severity target inserts one finding and fires the trigger EXACTLY once', () => {
+    const before = qDb.query<{ confidence: number; version: number }, []>(
+      `SELECT confidence, version FROM state_entries WHERE entry_id = 'active-1'`,
+    ).get()!;
+
+    const result = insertFinding('?', ['VF-OK', 'active-1', 'ses-cp070', 'factual_error', 'high', 'open']);
+    // row_count reflects the driver's `.changes`, which for a high-severity finding includes the
+    // trg_validation_confidence_reduce write into state_entries (and its own modified_at trigger).
+    // That is pre-existing ordinary-write behavior, unchanged by CP-070; the exactly-once contract
+    // is asserted structurally below.
+    expect(result.row_count).toBeGreaterThanOrEqual(1);
+    expect(result.write_audit_id).toMatch(/^wlog:/);
+
+    expect(qDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM validation_findings').get()!.c).toBe(1);
+    const after = qDb.query<{ confidence: number; version: number }, []>(
+      `SELECT confidence, version FROM state_entries WHERE entry_id = 'active-1'`,
+    ).get()!;
+    // trg_validation_confidence_reduce halves confidence and bumps version — exactly once.
+    expect(after.confidence).toBeCloseTo(before.confidence * 0.5, 6);
+    expect(after.version).toBe(before.version + 1);
+  });
+
+  test('a NULL entry_id is refused', () => {
+    expect(() => insertFinding('NULL', ['VF-N', 'ses-cp070', 'factual_error', 'low', 'open']))
+      .toThrow(/state-entry reference|entry_id/);
+    expect(qDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM validation_findings').get()!.c).toBe(0);
+  });
+
+  test('an unresolved entry_id is refused', () => {
+    expect(() => insertFinding('?', ['VF-U', 'no-such-entry', 'ses-cp070', 'factual_error', 'low', 'open']))
+      .toThrow(/not an existing state entry/);
+  });
+
+  test('direct state_entry_id assignment through the view is refused', () => {
+    expect(() => executeSamsSQL(qDb, qDb, {
+      query: `INSERT INTO validation_findings_api (finding_id, state_entry_id, finding_type, severity, disposition)
+              VALUES (?, ?, ?, ?, ?)`,
+      params: ['VF-D', 1, 'factual_error', 'low', 'open'],
+      mode: 'write',
+      write_tables: ['validation_findings_api'],
+      reason: 'direct state_entry_id',
+    })).toThrow(/Direct assignment of `state_entry_id`/);
+  });
+
+  test('a missing entry_id column is refused', () => {
+    expect(() => executeSamsSQL(qDb, qDb, {
+      query: `INSERT INTO validation_findings_api (finding_id, finding_type, severity, disposition)
+              VALUES (?, ?, ?, ?)`,
+      params: ['VF-M', 'factual_error', 'low', 'open'],
+      mode: 'write',
+      write_tables: ['validation_findings_api'],
+      reason: 'missing entry_id',
+    })).toThrow(/omits the entry_id column/);
+  });
+
+  test('a subquery entry_id is refused', () => {
+    expect(() => insertFinding(
+      `(SELECT entry_id FROM state_entries WHERE entry_id = 'active-1')`,
+      ['VF-S', 'ses-cp070', 'factual_error', 'low', 'open'],
+    )).toThrow(/state-entry reference/);
+  });
+
+  test('numbered placeholders are refused (parameter alignment cannot be proven)', () => {
+    expect(() => executeSamsSQL(qDb, qDb, {
+      query: `INSERT INTO validation_findings_api (finding_id, entry_id, finding_type, severity, disposition)
+              VALUES (?1, ?2, ?3, ?4, ?5)`,
+      params: ['VF-P', 'active-1', 'factual_error', 'low', 'open'],
+      mode: 'write',
+      write_tables: ['validation_findings_api'],
+      reason: 'numbered placeholders',
+    })).toThrow(/state-entry reference/);
+  });
+
+  test('a placeholder-bearing value before entry_id cannot shift the validated parameter', () => {
+    const before = qDb.query<{ confidence: number; version: number }, []>(
+      `SELECT confidence, version FROM state_entries WHERE entry_id = 'retired-1'`,
+    ).get()!;
+    const findingsBefore = qDb.query<{ c: number }, []>(
+      'SELECT COUNT(*) AS c FROM validation_findings',
+    ).get()!.c;
+    const auditsBefore = qDb.query<{ c: number }, []>(
+      'SELECT COUNT(*) AS c FROM tool_write_log',
+    ).get()!.c;
+
+    // Param 0 names an ACTIVE entry and would be mis-read as entry_id by the old cursor.
+    // SQLite actually binds param 1 (the inactive row) to entry_id.
+    expect(() => executeSamsSQL(qDb, qDb, {
+      query: `INSERT INTO validation_findings_api
+                (finding_id, entry_id, session_id, finding_type, severity, disposition)
+              VALUES (? || '', ?, ?, ?, ?, ?)`,
+      params: ['active-1', 'retired-1', 'ses-cp070', 'factual_error', 'high', 'open'],
+      mode: 'write',
+      write_tables: ['validation_findings_api'],
+      reason: 'CP-070 shifted positional parameter exploit',
+    })).toThrow(/placeholder-bearing|state-entry reference/);
+
+    expect(qDb.query<{ c: number }, []>(
+      'SELECT COUNT(*) AS c FROM validation_findings',
+    ).get()!.c).toBe(findingsBefore);
+    expect(qDb.query<{ c: number }, []>(
+      'SELECT COUNT(*) AS c FROM tool_write_log',
+    ).get()!.c).toBe(auditsBefore);
+    expect(qDb.query<{ confidence: number; version: number }, []>(
+      `SELECT confidence, version FROM state_entries WHERE entry_id = 'retired-1'`,
+    ).get()!).toEqual(before);
   });
 });

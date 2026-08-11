@@ -242,6 +242,86 @@ describe('CTE SQL execution', () => {
 });
 
 // ────────────────────────────────────────────────────────────────
+// CP-070 B-04: active-set quarantine in the candidate-source CTEs
+// ────────────────────────────────────────────────────────────────
+describe('CP-070: inactive rows never enter SQL scoring', () => {
+  let qDb: Database;
+
+  /** Raw physical insert — the DDL CHECK still accepts the retired value (B-07 preserved). */
+  function seedRawEntry(target: Database, entryId: string, type: string): void {
+    target.prepare(`
+      INSERT INTO state_entries (
+        entry_id, type, title, content, section,
+        actor_type, confidence, epistemic_status,
+        injection_priority, storage_strength, retrieval_strength,
+        access_count, access_utility_sum, negative_feedback_count,
+        created_at, modified_at
+      ) VALUES (?, ?, ?, ?, 'decisions', 'agent', 0.8, 'asserted',
+                'SEARCH_AVAILABLE', 1.0, 1.0, 0, 0.0, 0, datetime('now'), datetime('now'))
+    `).run(entryId, type, `Title ${entryId}`, `Content for ${entryId}`);
+  }
+
+  beforeAll(() => {
+    qDb = createTestDb().db;
+    seedProjectMeta(qDb);
+    seedRawEntry(qDb, 'active-decision-1', 'decision');
+    seedRawEntry(qDb, 'active-observation-1', 'observation');
+    // Physically retained retired row — reachable by raw SQL, never by scoring.
+    seedRawEntry(qDb, 'retired-row-1', 'context_consolidated');
+  });
+
+  afterAll(() => {
+    cleanupDb(qDb);
+  });
+
+  test('the retired row is physically present and reachable by raw SQL', () => {
+    const raw = qDb.query<{ c: number }, []>(
+      `SELECT COUNT(*) AS c FROM state_entries WHERE type = 'context_consolidated'`,
+    ).get()!;
+    expect(raw.c).toBe(1); // positive control: a zero here would make the exclusions vacuous
+  });
+
+  test('injection CTE emits both active rows and excludes the retired row', () => {
+    const rows = qDb.query(buildScoringCTE(DEFAULT_CTE_PARAMS)).all(CTE_BIND_PARAMS) as any[];
+    const ids = rows.map(r => r.entry_id);
+    expect(ids).toContain('active-decision-1');
+    expect(ids).toContain('active-observation-1');
+    expect(ids).not.toContain('retired-row-1');
+    expect(rows.every(r => r.type !== 'context_consolidated')).toBe(true);
+  });
+
+  test('search CTE emits both active rows and excludes the retired row', () => {
+    const rows = qDb.query(buildSearchCTE(DEFAULT_CTE_PARAMS)).all(CTE_BIND_PARAMS) as any[];
+    const ids = rows.map(r => r.entry_id);
+    expect(ids).toContain('active-decision-1');
+    expect(ids).toContain('active-observation-1');
+    expect(ids).not.toContain('retired-row-1');
+  });
+
+  test('active rows still receive positive scores (the predicate is not over-broad)', () => {
+    const injection = qDb.query(buildScoringCTE(DEFAULT_CTE_PARAMS)).all(CTE_BIND_PARAMS) as any[];
+    expect(injection.length).toBe(2);
+    for (const row of injection) expect(row.base_score).toBeGreaterThan(0);
+
+    const search = qDb.query(buildSearchCTE(DEFAULT_CTE_PARAMS)).all(CTE_BIND_PARAMS) as any[];
+    expect(search.length).toBe(2);
+    for (const row of search) expect(row.importance_score).toBeGreaterThan(0);
+  });
+
+  test('both candidate-source CTEs carry the active-set predicate', () => {
+    // utility_decay AND stability_base in each builder → 2 occurrences per builder.
+    const injectionSql = buildScoringCTE(DEFAULT_CTE_PARAMS);
+    const searchSql = buildSearchCTE(DEFAULT_CTE_PARAMS);
+    for (const sql of [injectionSql, searchSql]) {
+      expect((sql.match(/se\.type IN \(/g) ?? []).length).toBe(2);
+      expect(sql).toContain("'project_state'");
+      expect(sql).toContain("'guide'");
+      expect(sql).not.toContain("'context_consolidated'");
+    }
+  });
+});
+
+// ────────────────────────────────────────────────────────────────
 // CTE Column Outputs
 // ────────────────────────────────────────────────────────────────
 describe('CTE output columns', () => {

@@ -503,3 +503,1031 @@ describe('executeMaintenanceSQL (CP-052)', () => {
     }, ctx)).toThrow(/must route through the sams_sql plugin handler/);
   });
 });
+
+// ─── CP-070 B-04f / B-05: state-reference validation + retired column ─────────
+
+describe('CP-070: maintenance state references and the retired physical column', () => {
+  let db: Database;
+  let ctx: SessionContext;
+
+  /** Physically retained retired row — the DDL CHECK still accepts it (B-07 preserved). */
+  function seedRetiredEntry(): number {
+    db.prepare(`
+      INSERT INTO state_entries (
+        entry_id, type, title, content, section, actor_type,
+        confidence, epistemic_status, injection_priority, storage_strength,
+        retrieval_strength, access_count, access_utility_sum, negative_feedback_count,
+        created_at, modified_at
+      ) VALUES ('retired-entry-1', 'context_consolidated', 'Retired', 'Retired content', 'misc',
+                'agent', 0.8, 'asserted', 'SEARCH_AVAILABLE', 1.0, 1.0, 0, 0.0, 0,
+                datetime('now'), datetime('now'))
+    `).run();
+    return db.query<{ id: number }, []>(
+      `SELECT id FROM state_entries WHERE entry_id = 'retired-entry-1'`,
+    ).get()!.id;
+  }
+
+  function idOf(entryId: string): number {
+    return db.query<{ id: number }, [string]>(
+      'SELECT id FROM state_entries WHERE entry_id = ?',
+    ).get(entryId)!.id;
+  }
+
+  function maintenance(query: string, params: any[], tables: string[], maxRows = 1) {
+    return executeMaintenanceSQL(db, {
+      query, params, write_tables: tables, reason: 'CP-070 reference test', max_rows: maxRows,
+    }, ctx);
+  }
+
+  const INT64_ACTIVE = 9007199254740992n;
+  const INT64_INACTIVE = 9007199254740993n;
+  // Direct state_entries audit regression uses the opposite orientation required by the final
+  // release audit: numeric projection aliases inactive E onto active target O.
+  const DIRECT_INT64_INACTIVE = 9007199254740992n;
+  const DIRECT_INT64_ACTIVE = 9007199254740993n;
+  const SQLITE_INT64_MAX = 9223372036854775807n;
+
+  function seedAdjacentInt64Entries(): void {
+    const insert = db.prepare(
+      `INSERT INTO state_entries (id, entry_id, type, title, content, section, actor_type)
+       VALUES (?, ?, ?, ?, ?, 'misc', 'agent')`,
+    );
+    insert.run(INT64_ACTIVE, 'int64-active', 'observation', 'Active int64', 'active exact identity');
+    insert.run(INT64_INACTIVE, 'int64-inactive', 'context_consolidated', 'Inactive int64', 'inactive exact identity');
+  }
+
+  function seedActiveExactId(id: bigint, entryId: string): void {
+    db.prepare(
+      `INSERT INTO state_entries (id, entry_id, type, title, content, section, actor_type)
+       VALUES (?, ?, 'observation', ?, ?, 'misc', 'agent')`,
+    ).run(id, entryId, entryId, `content for ${entryId}`);
+  }
+
+  function seedDirectAuditAdjacentInt64Entries(): void {
+    const insert = db.prepare(
+      `INSERT INTO state_entries (
+         id, entry_id, type, title, content, section, actor_type, access_count
+       ) VALUES (?, ?, ?, ?, ?, 'misc', 'agent', ?)`,
+    );
+    insert.run(
+      DIRECT_INT64_INACTIVE,
+      'direct-int64-inactive',
+      'context_consolidated',
+      'Inactive direct int64',
+      'inactive direct audit neighbor',
+      17,
+    );
+    insert.run(
+      DIRECT_INT64_ACTIVE,
+      'direct-int64-active',
+      'observation',
+      'Active direct int64',
+      'active direct audit target',
+      DIRECT_INT64_INACTIVE,
+    );
+  }
+
+  function assertDirectAuditUsesExactIdentity(targetParam: string | bigint): void {
+    seedDirectAuditAdjacentInt64Entries();
+    const projected = db.query<{ id: number; exact_id: string; type: string }, []>(
+      `SELECT id, CAST(id AS TEXT) AS exact_id, type
+       FROM state_entries
+       WHERE entry_id IN ('direct-int64-inactive', 'direct-int64-active')
+       ORDER BY exact_id`,
+    ).all();
+    expect(projected.map(row => row.id)).toEqual([
+      Number(DIRECT_INT64_INACTIVE),
+      Number(DIRECT_INT64_INACTIVE),
+    ]);
+    expect(projected.map(row => [row.exact_id, row.type])).toEqual([
+      [DIRECT_INT64_INACTIVE.toString(), 'context_consolidated'],
+      [DIRECT_INT64_ACTIVE.toString(), 'observation'],
+    ]);
+
+    const beforeInactive = db.query<{ access_count: string; version: number }, [bigint]>(
+      'SELECT CAST(access_count AS TEXT) AS access_count, version FROM state_entries WHERE id = ?',
+    ).get(DIRECT_INT64_INACTIVE)!;
+    const beforeActive = db.query<{ access_count: string; version: number }, [bigint]>(
+      'SELECT CAST(access_count AS TEXT) AS access_count, version FROM state_entries WHERE id = ?',
+    ).get(DIRECT_INT64_ACTIVE)!;
+
+    const result = maintenance(
+      'UPDATE state_entries SET access_count = ? WHERE id = ?',
+      [DIRECT_INT64_ACTIVE, targetParam],
+      ['state_entries'],
+    );
+    expect(result.row_count).toBe(1);
+    expect(result.write_audit_id).toMatch(/^wlog:\d+$/);
+
+    const afterInactive = db.query<{ access_count: string; version: number }, [bigint]>(
+      'SELECT CAST(access_count AS TEXT) AS access_count, version FROM state_entries WHERE id = ?',
+    ).get(DIRECT_INT64_INACTIVE)!;
+    const afterActive = db.query<{ access_count: string; version: number }, [bigint]>(
+      'SELECT CAST(access_count AS TEXT) AS access_count, version FROM state_entries WHERE id = ?',
+    ).get(DIRECT_INT64_ACTIVE)!;
+    expect(afterInactive).toEqual(beforeInactive);
+    expect(afterActive.access_count).toBe(DIRECT_INT64_ACTIVE.toString());
+    expect(afterActive.version).toBe(beforeActive.version + 1);
+
+    const history = db.query<{
+      target_id: string;
+      sequence_number: string;
+      field_changed: string;
+      old_value: string;
+      new_value: string;
+    }, []>(
+      `SELECT CAST(state_entry_id AS TEXT) AS target_id,
+              CAST(sequence_number AS TEXT) AS sequence_number,
+              field_changed, old_value, new_value
+       FROM state_history
+       WHERE field_changed = 'access_count'`,
+    ).all();
+    expect(history).toEqual([{
+      target_id: DIRECT_INT64_ACTIVE.toString(),
+      sequence_number: '1',
+      field_changed: 'access_count',
+      old_value: DIRECT_INT64_INACTIVE.toString(),
+      new_value: DIRECT_INT64_ACTIVE.toString(),
+    }]);
+
+    const audits = db.query<{ target_id: string }, []>(
+      `SELECT CAST(target_state_entry_id AS TEXT) AS target_id
+       FROM write_audit_log WHERE action = 'UPDATE'`,
+    ).all();
+    expect(audits).toEqual([{ target_id: DIRECT_INT64_ACTIVE.toString() }]);
+
+    const toolLog = db.query<{ side_effects: string }, []>(
+      'SELECT side_effects FROM tool_write_log ORDER BY id DESC LIMIT 1',
+    ).get()!;
+    const beforeRow = JSON.parse(toolLog.side_effects).before_image.rows[0];
+    expect(beforeRow.id).toEqual({
+      $sams_sql_param: 'bigint',
+      decimal: DIRECT_INT64_ACTIVE.toString(),
+    });
+    expect(beforeRow.access_count).toEqual({
+      $sams_sql_param: 'bigint',
+      decimal: DIRECT_INT64_INACTIVE.toString(),
+    });
+
+    expect(db.query<{ c: number }, [bigint]>(
+      'SELECT COUNT(*) AS c FROM state_history WHERE state_entry_id = ?',
+    ).get(DIRECT_INT64_INACTIVE)!.c).toBe(0);
+    expect(db.query<{ c: number }, [bigint]>(
+      'SELECT COUNT(*) AS c FROM write_audit_log WHERE target_state_entry_id = ?',
+    ).get(DIRECT_INT64_INACTIVE)!.c).toBe(0);
+  }
+
+  function exactMaintenanceEffects() {
+    return {
+      injection_log: db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM injection_log').get()!.c,
+      tool_write_log: db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM tool_write_log').get()!.c,
+      state_history: db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM state_history').get()!.c,
+      write_audit_log: db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM write_audit_log').get()!.c,
+      backup_change_counter: db.query<{ value: string }, []>(
+        `SELECT value FROM project_meta WHERE key = 'backup_change_counter'`,
+      ).get()?.value ?? null,
+    };
+  }
+
+  beforeEach(() => {
+    db = createTestDb().db;
+    seedProjectMeta(db);
+    seedEntries(db, GOLDEN_ENTRIES);
+    db.prepare(
+      `INSERT INTO sessions (id, started_at, last_activity_at) VALUES (?, ?, ?)`,
+    ).run('ses-maintenance-test', '2026-06-18T12:00:00', '2026-06-18T12:00:00');
+    ctx = makeSessionContext();
+  });
+
+  afterEach(() => {
+    cleanupDb(db);
+  });
+
+  // ── B-05: retired physical column ──
+
+  test('B-05: maintenance INSERT writing injection_log.icm_transformation is refused', () => {
+    const active = idOf('test-entry-001');
+    expect(() => maintenance(
+      `INSERT INTO injection_log (session_id, state_entry_id, injection_type, content_hash, icm_transformation)
+       VALUES (?, ?, 'mode3_retrieval', ?, ?)`,
+      ['ses-maintenance-test', active, 'hash-b05', 'distilled'],
+      ['injection_log'],
+    )).toThrow(/retired physical compatibility column/);
+  });
+
+  test('B-05: maintenance UPDATE writing injection_log.icm_transformation is refused', () => {
+    const active = idOf('test-entry-001');
+    db.prepare(
+      `INSERT INTO injection_log (session_id, state_entry_id, injection_type, content_hash)
+       VALUES (?, ?, 'mode3_retrieval', ?)`,
+    ).run('ses-maintenance-test', active, 'hash-x');
+    const logId = db.query<{ id: number }, []>('SELECT id FROM injection_log ORDER BY id DESC LIMIT 1').get()!.id;
+
+    expect(() => maintenance(
+      'UPDATE injection_log SET icm_transformation = ? WHERE id = ?',
+      ['compressed', logId],
+      ['injection_log'],
+    )).toThrow(/retired physical compatibility column/);
+  });
+
+  test('B-05: an unrelated allowed injection_log maintenance operation still succeeds', () => {
+    const active = idOf('test-entry-001');
+    db.prepare(
+      `INSERT INTO injection_log (session_id, state_entry_id, injection_type, content_hash)
+       VALUES (?, ?, 'mode3_retrieval', ?)`,
+    ).run('ses-maintenance-test', active, 'hash-y');
+    const logId = db.query<{ id: number }, []>('SELECT id FROM injection_log ORDER BY id DESC LIMIT 1').get()!.id;
+
+    const result = maintenance(
+      'UPDATE injection_log SET still_in_context = ? WHERE id = ?',
+      [0, logId],
+      ['injection_log'],
+    );
+    expect(result.row_count).toBe(1);
+  });
+
+  test('B-05: governed raw read still diagnoses the retired column and value', () => {
+    const retired = seedRetiredEntry();
+    db.prepare(
+      `INSERT INTO injection_log (session_id, state_entry_id, injection_type, content_hash, icm_transformation)
+       VALUES (?, ?, 'mode3_retrieval', ?, ?)`,
+    ).run('ses-maintenance-test', retired, 'hash-diag', 'pruned');
+
+    const read = executeSamsSQL(db, db, {
+      query: `SELECT icm_transformation FROM injection_log WHERE content_hash = 'hash-diag'`,
+    });
+    expect(read.rows).toEqual([{ icm_transformation: 'pruned' }]);
+
+    const typeRead = executeSamsSQL(db, db, {
+      query: `SELECT type FROM state_entries WHERE entry_id = 'retired-entry-1'`,
+    });
+    expect(typeRead.rows).toEqual([{ type: 'context_consolidated' }]);
+  });
+
+  // ── Per-table state-reference validation ──
+
+  test('injection_log INSERT referencing a retired entry is refused (FK alone is not enough)', () => {
+    const retired = seedRetiredEntry();
+    expect(() => maintenance(
+      `INSERT INTO injection_log (session_id, state_entry_id, injection_type, content_hash)
+       VALUES (?, ?, 'mode3_retrieval', ?)`,
+      ['ses-maintenance-test', retired, 'hash-inactive'],
+      ['injection_log'],
+    )).toThrow(/retired \(inactive\) state entry/);
+    expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM injection_log').get()!.c).toBe(0);
+  });
+
+  test('injection_log INSERT referencing an active entry succeeds (positive control)', () => {
+    const active = idOf('test-entry-002');
+    const result = maintenance(
+      `INSERT INTO injection_log (session_id, state_entry_id, injection_type, content_hash)
+       VALUES (?, ?, 'mode3_retrieval', ?)`,
+      ['ses-maintenance-test', active, 'hash-active'],
+      ['injection_log'],
+    );
+    expect(result.row_count).toBe(1);
+  });
+
+  test('signed-int64 bare literals validate the exact identity SQLite executes', () => {
+    seedAdjacentInt64Entries();
+    // bun:sqlite's default numeric projection aliases these adjacent IDs, while CAST-to-TEXT and
+    // bigint predicates discriminate them. This proves the fixture exercises the real precision edge.
+    const projected = db.query<{ id: number; exact_id: string; type: string }, []>(
+      `SELECT id, CAST(id AS TEXT) AS exact_id, type
+       FROM state_entries WHERE entry_id IN ('int64-active', 'int64-inactive') ORDER BY exact_id`,
+    ).all();
+    expect(projected.map(row => row.id)).toEqual([Number(INT64_ACTIVE), Number(INT64_ACTIVE)]);
+    expect(projected.map(row => [row.exact_id, row.type])).toEqual([
+      [INT64_ACTIVE.toString(), 'observation'],
+      [INT64_INACTIVE.toString(), 'context_consolidated'],
+    ]);
+
+    const before = exactMaintenanceEffects();
+    expect(() => maintenance(
+      `INSERT INTO injection_log (session_id, state_entry_id, injection_type, content_hash)
+       VALUES ('ses-maintenance-test', ${INT64_INACTIVE}, 'mode3_retrieval', 'int64-bare-inactive')`,
+      [],
+      ['injection_log'],
+    )).toThrow(/retired \(inactive\) state entry/);
+    expect(exactMaintenanceEffects()).toEqual(before);
+
+    expect(maintenance(
+      `INSERT INTO injection_log (session_id, state_entry_id, injection_type, content_hash)
+       VALUES ('ses-maintenance-test', ${INT64_ACTIVE}, 'mode3_retrieval', 'int64-bare-active')`,
+      [],
+      ['injection_log'],
+    ).row_count).toBe(1);
+    expect(db.query<{ exact_ref: string }, []>(
+      `SELECT CAST(state_entry_id AS TEXT) AS exact_ref FROM injection_log
+       WHERE content_hash = 'int64-bare-active'`,
+    ).get()!.exact_ref).toBe(INT64_ACTIVE.toString());
+  });
+
+  test('canonical string and bigint references preserve signed-int64 identity and audit safely', () => {
+    seedAdjacentInt64Entries();
+
+    for (const [label, value] of [
+      ['string', INT64_INACTIVE.toString()],
+      ['bigint', INT64_INACTIVE],
+    ] as const) {
+      const before = exactMaintenanceEffects();
+      expect(() => maintenance(
+        `INSERT INTO injection_log (session_id, state_entry_id, injection_type, content_hash)
+         VALUES (?, ?, 'mode3_retrieval', ?)`,
+        ['ses-maintenance-test', value, `int64-${label}-inactive`],
+        ['injection_log'],
+      )).toThrow(/retired \(inactive\) state entry/);
+      expect(exactMaintenanceEffects()).toEqual(before);
+    }
+
+    expect(maintenance(
+      `INSERT INTO injection_log (session_id, state_entry_id, injection_type, content_hash)
+       VALUES (?, ?, 'mode3_retrieval', ?)`,
+      ['ses-maintenance-test', INT64_ACTIVE, 'int64-bigint-active'],
+      ['injection_log'],
+    ).row_count).toBe(1);
+    const paramsJson = db.query<{ params_json: string }, []>(
+      'SELECT params_json FROM tool_write_log ORDER BY id DESC LIMIT 1',
+    ).get()!.params_json;
+    expect(JSON.parse(paramsJson)).toEqual([
+      'ses-maintenance-test',
+      { $sams_sql_param: 'bigint', decimal: INT64_ACTIVE.toString() },
+      'int64-bigint-active',
+    ]);
+  });
+
+  test('unsafe numbers and noncanonical/out-of-range int64 references fail before every side effect', () => {
+    seedAdjacentInt64Entries();
+    const rejected = [
+      Number(INT64_INACTIVE), // aliases the active adjacent ID in JS and must never be trusted
+      '09007199254740992',
+      '-0',
+      '+9007199254740992',
+      9223372036854775808n,
+      -9223372036854775809n,
+    ];
+    for (const [index, value] of rejected.entries()) {
+      const before = exactMaintenanceEffects();
+      expect(() => maintenance(
+        `INSERT INTO injection_log (session_id, state_entry_id, injection_type, content_hash)
+         VALUES (?, ?, 'mode3_retrieval', ?)`,
+        ['ses-maintenance-test', value, `int64-reject-${index}`],
+        ['injection_log'],
+      )).toThrow(/unsafe JavaScript integer|canonical signed decimal|signed 64-bit|SQLite signed 64-bit/i);
+      expect(exactMaintenanceEffects()).toEqual(before);
+    }
+  });
+
+  test('safe JS integer boundaries remain valid positive controls', () => {
+    const safeMax = BigInt(Number.MAX_SAFE_INTEGER);
+    const safeMin = BigInt(Number.MIN_SAFE_INTEGER);
+    seedActiveExactId(safeMax, 'safe-max');
+    seedActiveExactId(safeMin, 'safe-min');
+
+    expect(maintenance(
+      `INSERT INTO injection_log (session_id, state_entry_id, injection_type, content_hash)
+       VALUES (?, ?, 'mode3_retrieval', ?)`,
+      ['ses-maintenance-test', Number.MAX_SAFE_INTEGER, 'safe-max-ref'],
+      ['injection_log'],
+    ).row_count).toBe(1);
+    expect(maintenance(
+      `INSERT INTO injection_log (session_id, state_entry_id, injection_type, content_hash)
+       VALUES (?, ?, 'mode3_retrieval', ?)`,
+      ['ses-maintenance-test', Number.MIN_SAFE_INTEGER, 'safe-min-ref'],
+      ['injection_log'],
+    ).row_count).toBe(1);
+    expect(db.query<{ exact_ref: string }, []>(
+      `SELECT CAST(state_entry_id AS TEXT) AS exact_ref FROM injection_log
+       WHERE content_hash = 'safe-max-ref'`,
+    ).get()!.exact_ref).toBe(safeMax.toString());
+    expect(db.query<{ exact_ref: string }, []>(
+      `SELECT CAST(state_entry_id AS TEXT) AS exact_ref FROM injection_log
+       WHERE content_hash = 'safe-min-ref'`,
+    ).get()!.exact_ref).toBe(safeMin.toString());
+  });
+
+  test('retained before-image references use exact CAST-to-TEXT identity', () => {
+    seedAdjacentInt64Entries();
+    const insert = db.prepare(
+      `INSERT INTO injection_log (session_id, state_entry_id, injection_type, content_hash)
+       VALUES (?, ?, 'mode3_retrieval', ?)`,
+    );
+    insert.run('ses-maintenance-test', INT64_INACTIVE, 'int64-retained-inactive');
+    insert.run('ses-maintenance-test', INT64_ACTIVE, 'int64-retained-active');
+    const inactiveLog = db.query<{ id: number }, []>(
+      `SELECT id FROM injection_log WHERE content_hash = 'int64-retained-inactive'`,
+    ).get()!.id;
+    const activeLog = db.query<{ id: number }, []>(
+      `SELECT id FROM injection_log WHERE content_hash = 'int64-retained-active'`,
+    ).get()!.id;
+
+    const before = exactMaintenanceEffects();
+    expect(() => maintenance(
+      'UPDATE injection_log SET still_in_context = ? WHERE id = ?',
+      [0, inactiveLog],
+      ['injection_log'],
+    )).toThrow(/retired \(inactive\) state entry/);
+    expect(exactMaintenanceEffects()).toEqual(before);
+    expect(db.query<{ still_in_context: number }, [number]>(
+      'SELECT still_in_context FROM injection_log WHERE id = ?',
+    ).get(inactiveLog)!.still_in_context).toBe(1);
+
+    expect(maintenance(
+      'UPDATE injection_log SET still_in_context = ? WHERE id = ?',
+      [0, activeLog],
+      ['injection_log'],
+    ).row_count).toBe(1);
+  });
+
+  test('direct state_entries maintenance selected by canonical string audits only exact active O', () => {
+    assertDirectAuditUsesExactIdentity(DIRECT_INT64_ACTIVE.toString());
+  });
+
+  test('direct state_entries maintenance selected by bigint audits only exact active O', () => {
+    assertDirectAuditUsesExactIdentity(DIRECT_INT64_ACTIVE);
+  });
+
+  test('state_history sequence arithmetic accepts the exact signed-int64 maximum', () => {
+    seedDirectAuditAdjacentInt64Entries();
+    db.prepare(
+      `INSERT INTO state_history (
+         state_entry_id, sequence_number, field_changed, new_value, actor_type
+       ) VALUES (?, ?, 'seed-boundary', 'seed', 'system')`,
+    ).run(DIRECT_INT64_ACTIVE, SQLITE_INT64_MAX - 1n);
+
+    expect(maintenance(
+      'UPDATE state_entries SET access_count = ? WHERE id = ?',
+      [DIRECT_INT64_ACTIVE, DIRECT_INT64_ACTIVE],
+      ['state_entries'],
+    ).row_count).toBe(1);
+    const sequence = db.query<{ seq: string }, [bigint]>(
+      `SELECT CAST(sequence_number AS TEXT) AS seq
+       FROM state_history
+       WHERE state_entry_id = ? AND field_changed = 'access_count'`,
+    ).get(DIRECT_INT64_ACTIVE)!.seq;
+    expect(sequence).toBe(SQLITE_INT64_MAX.toString());
+  });
+
+  test('state_history sequence overflow fails closed and rolls back every effect', () => {
+    seedDirectAuditAdjacentInt64Entries();
+    db.prepare(
+      `INSERT INTO state_history (
+         state_entry_id, sequence_number, field_changed, new_value, actor_type
+       ) VALUES (?, ?, 'seed-maximum', 'seed', 'system')`,
+    ).run(DIRECT_INT64_ACTIVE, SQLITE_INT64_MAX);
+    const beforeEffects = exactMaintenanceEffects();
+    const beforeActive = db.query<{ access_count: string; version: number }, [bigint]>(
+      'SELECT CAST(access_count AS TEXT) AS access_count, version FROM state_entries WHERE id = ?',
+    ).get(DIRECT_INT64_ACTIVE)!;
+    const beforeInactive = db.query<{ access_count: string; version: number }, [bigint]>(
+      'SELECT CAST(access_count AS TEXT) AS access_count, version FROM state_entries WHERE id = ?',
+    ).get(DIRECT_INT64_INACTIVE)!;
+
+    expect(() => maintenance(
+      'UPDATE state_entries SET access_count = ? WHERE id = ?',
+      [DIRECT_INT64_ACTIVE, DIRECT_INT64_ACTIVE.toString()],
+      ['state_entries'],
+    )).toThrow(/history_sequence_overflow|signed 64-bit maximum/i);
+
+    expect(exactMaintenanceEffects()).toEqual(beforeEffects);
+    expect(db.query<{ access_count: string; version: number }, [bigint]>(
+      'SELECT CAST(access_count AS TEXT) AS access_count, version FROM state_entries WHERE id = ?',
+    ).get(DIRECT_INT64_ACTIVE)).toEqual(beforeActive);
+    expect(db.query<{ access_count: string; version: number }, [bigint]>(
+      'SELECT CAST(access_count AS TEXT) AS access_count, version FROM state_entries WHERE id = ?',
+    ).get(DIRECT_INT64_INACTIVE)).toEqual(beforeInactive);
+    expect(db.query<{ c: number }, []>(
+      `SELECT COUNT(*) AS c FROM write_audit_log WHERE action = 'UPDATE'`,
+    ).get()!.c).toBe(0);
+  });
+
+  test('a NON-reference UPDATE still rejects when the row retains an inactive reference', () => {
+    const retired = seedRetiredEntry();
+    db.prepare(
+      `INSERT INTO injection_log (session_id, state_entry_id, injection_type, content_hash)
+       VALUES (?, ?, 'mode3_retrieval', ?)`,
+    ).run('ses-maintenance-test', retired, 'hash-retained');
+    const logId = db.query<{ id: number }, []>('SELECT id FROM injection_log ORDER BY id DESC LIMIT 1').get()!.id;
+
+    expect(() => maintenance(
+      'UPDATE injection_log SET still_in_context = ? WHERE id = ?',
+      [0, logId],
+      ['injection_log'],
+    )).toThrow(/retired \(inactive\) state entry/);
+    expect(db.query<{ v: number }, [number]>(
+      'SELECT still_in_context AS v FROM injection_log WHERE id = ?',
+    ).get(logId)!.v).toBe(1); // unchanged — no partial write
+  });
+
+  test('retrieval_feedback DML validates its required state reference', () => {
+    const retired = seedRetiredEntry();
+    expect(() => maintenance(
+      `INSERT INTO retrieval_feedback (state_entry_id, session_id, retrieval_mode, useful_score, feedback_actor_type)
+       VALUES (?, ?, 'search', ?, 'agent')`,
+      [retired, 'ses-maintenance-test', 0.5],
+      ['retrieval_feedback'],
+    )).toThrow(/retired \(inactive\) state entry/);
+
+    const active = idOf('test-entry-001');
+    const ok = maintenance(
+      `INSERT INTO retrieval_feedback (state_entry_id, session_id, retrieval_mode, useful_score, feedback_actor_type)
+       VALUES (?, ?, 'search', ?, 'agent')`,
+      [active, 'ses-maintenance-test', 0.5],
+      ['retrieval_feedback'],
+    );
+    expect(ok.row_count).toBe(1);
+  });
+
+  test('coactivation_pairs INSERT validates BOTH canonical endpoints', () => {
+    seedRetiredEntry();
+    expect(() => maintenance(
+      'INSERT INTO coactivation_pairs (a_entry_id, b_entry_id, coactivation_count) VALUES (?, ?, ?)',
+      ['test-entry-001', 'retired-entry-1', 1],
+      ['coactivation_pairs'],
+    )).toThrow(/retired \(inactive\) state entry/);
+    expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM coactivation_pairs').get()!.c).toBe(0);
+
+    const ok = maintenance(
+      'INSERT INTO coactivation_pairs (a_entry_id, b_entry_id, coactivation_count) VALUES (?, ?, ?)',
+      ['test-entry-001', 'test-entry-002', 1],
+      ['coactivation_pairs'],
+    );
+    expect(ok.row_count).toBe(1);
+  });
+
+  test('state_lineage validates every non-NULL reference and allows a NULL optional one', () => {
+    const retired = seedRetiredEntry();
+    const active = idOf('test-entry-001');
+
+    expect(() => maintenance(
+      'INSERT INTO state_lineage (synthesized_state_entry_id, source_state_entry_id, contribution_type) VALUES (?, ?, ?)',
+      [active, retired, 'primary'],
+      ['state_lineage'],
+    )).toThrow(/retired \(inactive\) state entry/);
+
+    // Nullable reference may be NULL; the required one must still be active.
+    const ok = maintenance(
+      'INSERT INTO state_lineage (synthesized_state_entry_id, source_state_entry_id, contribution_type) VALUES (?, ?, ?)',
+      [active, null, 'primary'],
+      ['state_lineage'],
+    );
+    expect(ok.row_count).toBe(1);
+  });
+
+  test('validation_findings base-table INSERT validates its nullable reference', () => {
+    const retired = seedRetiredEntry();
+    expect(() => maintenance(
+      'INSERT INTO validation_findings (finding_id, state_entry_id, finding_type, severity, disposition) VALUES (?, ?, ?, ?, ?)',
+      ['find-cp070-1', retired, 'factual_error', 'low', 'open'],
+      ['validation_findings'],
+    )).toThrow(/retired \(inactive\) state entry/);
+    expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM validation_findings').get()!.c).toBe(0);
+  });
+
+  test('state_nodes validates its nullable reference; state_edges stays FK-governed', () => {
+    const retired = seedRetiredEntry();
+    const active = idOf('test-entry-001');
+
+    expect(() => maintenance(
+      'INSERT INTO state_nodes (state_entry_id, name, node_type) VALUES (?, ?, ?)',
+      [retired, 'retired-node', 'entity'],
+      ['state_nodes'],
+    )).toThrow(/retired \(inactive\) state entry/);
+
+    // Two FK-governed nodes over ACTIVE entries…
+    maintenance('INSERT INTO state_nodes (state_entry_id, name, node_type) VALUES (?, ?, ?)', [active, 'n1', 'entity'], ['state_nodes']);
+    maintenance('INSERT INTO state_nodes (state_entry_id, name, node_type) VALUES (?, ?, ?)', [active, 'n2', 'entity'], ['state_nodes']);
+    const nodes = db.query<{ id: number }, []>('SELECT id FROM state_nodes ORDER BY id').all();
+    expect(nodes.length).toBe(2);
+
+    // …and an edge between them: state_edges references state_nodes, never state_entries, so it
+    // carries no direct reference validation (PHYSICAL-ONLY EXCLUSION).
+    const edge = maintenance(
+      'INSERT INTO state_edges (source_id, target_id, edge_type) VALUES (?, ?, ?)',
+      [nodes[0].id, nodes[1].id, 'semantic'],
+      ['state_edges'],
+    );
+    expect(edge.row_count).toBe(1);
+  });
+
+  test('state_entries UPDATE refuses an inactive direct target while the active control succeeds', () => {
+    seedRetiredEntry();
+    const retiredBefore = db.query<{ confidence: number; version: number }, []>(
+      `SELECT confidence, version FROM state_entries WHERE entry_id = 'retired-entry-1'`,
+    ).get()!;
+    const auditsBefore = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM tool_write_log').get()!.c;
+
+    expect(() => maintenance(
+      'UPDATE state_entries SET confidence = ? WHERE entry_id = ?',
+      [0.1, 'retired-entry-1'],
+      ['state_entries'],
+    )).toThrow(/retired \(inactive\) state entry/);
+    expect(db.query<{ confidence: number; version: number }, []>(
+      `SELECT confidence, version FROM state_entries WHERE entry_id = 'retired-entry-1'`,
+    ).get()!).toEqual(retiredBefore);
+    expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM tool_write_log').get()!.c).toBe(auditsBefore);
+
+    expect(maintenance(
+      'UPDATE state_entries SET confidence = ? WHERE entry_id = ?',
+      [0.73, 'test-entry-001'],
+      ['state_entries'],
+    ).row_count).toBe(1);
+  });
+
+  test('injection_log DELETE validates retained references; active DELETE remains available', () => {
+    const retired = seedRetiredEntry();
+    const active = idOf('test-entry-001');
+    const insert = db.prepare(
+      `INSERT INTO injection_log (session_id, state_entry_id, injection_type, content_hash)
+       VALUES (?, ?, 'mode3_retrieval', ?)`,
+    );
+    insert.run('ses-maintenance-test', retired, 'hash-delete-retired');
+    insert.run('ses-maintenance-test', active, 'hash-delete-active');
+    const retiredLog = db.query<{ id: number }, []>(
+      `SELECT id FROM injection_log WHERE content_hash = 'hash-delete-retired'`,
+    ).get()!.id;
+    const activeLog = db.query<{ id: number }, []>(
+      `SELECT id FROM injection_log WHERE content_hash = 'hash-delete-active'`,
+    ).get()!.id;
+
+    expect(() => maintenance('DELETE FROM injection_log WHERE id = ?', [retiredLog], ['injection_log']))
+      .toThrow(/retired \(inactive\) state entry/);
+    expect(db.query<{ c: number }, [number]>('SELECT COUNT(*) AS c FROM injection_log WHERE id = ?').get(retiredLog)!.c).toBe(1);
+
+    expect(maintenance('DELETE FROM injection_log WHERE id = ?', [activeLog], ['injection_log']).row_count).toBe(1);
+  });
+
+  test('retrieval_feedback inactive UPDATE/DELETE fail closed; active controls succeed', () => {
+    const retired = seedRetiredEntry();
+    const active = idOf('test-entry-001');
+    const insert = db.prepare(
+      `INSERT INTO retrieval_feedback
+         (state_entry_id, session_id, retrieval_mode, useful_score, feedback_actor_type)
+       VALUES (?, ?, 'search', ?, 'agent')`,
+    );
+    insert.run(retired, 'ses-maintenance-test', 0.2);
+    insert.run(active, 'ses-maintenance-test', 0.3);
+    const rows = db.query<{ id: number; state_entry_id: number }, []>(
+      'SELECT id, state_entry_id FROM retrieval_feedback ORDER BY id',
+    ).all();
+    const retiredRow = rows.find(row => row.state_entry_id === retired)!;
+    const activeRow = rows.find(row => row.state_entry_id === active)!;
+    const auditsBefore = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM tool_write_log').get()!.c;
+
+    expect(() => maintenance(
+      'UPDATE retrieval_feedback SET useful_score = ? WHERE id = ?',
+      [0.9, retiredRow.id],
+      ['retrieval_feedback'],
+    )).toThrow(/retired \(inactive\) state entry/);
+    expect(() => maintenance(
+      'DELETE FROM retrieval_feedback WHERE id = ?',
+      [retiredRow.id],
+      ['retrieval_feedback'],
+    )).toThrow(/retired \(inactive\) state entry/);
+    expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM tool_write_log').get()!.c).toBe(auditsBefore);
+
+    expect(maintenance(
+      'UPDATE retrieval_feedback SET useful_score = ? WHERE id = ?',
+      [0.8, activeRow.id],
+      ['retrieval_feedback'],
+    ).row_count).toBe(1);
+    expect(maintenance(
+      'DELETE FROM retrieval_feedback WHERE id = ?',
+      [activeRow.id],
+      ['retrieval_feedback'],
+    ).row_count).toBe(1);
+  });
+
+  test('coactivation_pairs inactive UPDATE/DELETE fail closed; active controls succeed', () => {
+    seedRetiredEntry();
+    db.prepare(
+      'INSERT INTO coactivation_pairs (a_entry_id, b_entry_id, coactivation_count) VALUES (?, ?, ?)',
+    ).run('retired-entry-1', 'test-entry-001', 1);
+    db.prepare(
+      'INSERT INTO coactivation_pairs (a_entry_id, b_entry_id, coactivation_count) VALUES (?, ?, ?)',
+    ).run('test-entry-001', 'test-entry-002', 1);
+
+    expect(() => maintenance(
+      'UPDATE coactivation_pairs SET coactivation_count = ? WHERE a_entry_id = ? AND b_entry_id = ?',
+      [2, 'retired-entry-1', 'test-entry-001'],
+      ['coactivation_pairs'],
+    )).toThrow(/retired \(inactive\) state entry/);
+    expect(() => maintenance(
+      'DELETE FROM coactivation_pairs WHERE a_entry_id = ? AND b_entry_id = ?',
+      ['retired-entry-1', 'test-entry-001'],
+      ['coactivation_pairs'],
+    )).toThrow(/retired \(inactive\) state entry/);
+
+    expect(maintenance(
+      'UPDATE coactivation_pairs SET coactivation_count = ? WHERE a_entry_id = ? AND b_entry_id = ?',
+      [2, 'test-entry-001', 'test-entry-002'],
+      ['coactivation_pairs'],
+    ).row_count).toBe(1);
+    expect(maintenance(
+      'DELETE FROM coactivation_pairs WHERE a_entry_id = ? AND b_entry_id = ?',
+      ['test-entry-001', 'test-entry-002'],
+      ['coactivation_pairs'],
+    ).row_count).toBe(1);
+  });
+
+  test('state_lineage inactive UPDATE/DELETE fail closed; active controls succeed', () => {
+    const retired = seedRetiredEntry();
+    const activeA = idOf('test-entry-001');
+    const activeB = idOf('test-entry-002');
+    const insert = db.prepare(
+      `INSERT INTO state_lineage
+         (synthesized_state_entry_id, source_state_entry_id, contribution_type)
+       VALUES (?, ?, 'primary')`,
+    );
+    insert.run(activeA, retired);
+    insert.run(activeA, activeB);
+    const rows = db.query<{ id: number; source_state_entry_id: number }, []>(
+      'SELECT id, source_state_entry_id FROM state_lineage ORDER BY id',
+    ).all();
+    const retiredRow = rows.find(row => row.source_state_entry_id === retired)!;
+    const activeRow = rows.find(row => row.source_state_entry_id === activeB)!;
+
+    expect(() => maintenance(
+      'UPDATE state_lineage SET contribution_type = ? WHERE id = ?',
+      ['supporting', retiredRow.id],
+      ['state_lineage'],
+    )).toThrow(/retired \(inactive\) state entry/);
+    expect(() => maintenance('DELETE FROM state_lineage WHERE id = ?', [retiredRow.id], ['state_lineage']))
+      .toThrow(/retired \(inactive\) state entry/);
+
+    expect(maintenance(
+      'UPDATE state_lineage SET contribution_type = ? WHERE id = ?',
+      ['supporting', activeRow.id],
+      ['state_lineage'],
+    ).row_count).toBe(1);
+    expect(maintenance('DELETE FROM state_lineage WHERE id = ?', [activeRow.id], ['state_lineage']).row_count).toBe(1);
+  });
+
+  test('validation_findings inactive UPDATE/DELETE fail closed; active controls succeed', () => {
+    const retired = seedRetiredEntry();
+    const active = idOf('test-entry-001');
+    const insert = db.prepare(
+      `INSERT INTO validation_findings
+         (finding_id, state_entry_id, finding_type, severity, disposition)
+       VALUES (?, ?, 'other', 'low', 'open')`,
+    );
+    insert.run('vf-retired-dml', retired);
+    insert.run('vf-active-dml', active);
+
+    expect(() => maintenance(
+      'UPDATE validation_findings SET disposition = ? WHERE finding_id = ?',
+      ['deferred', 'vf-retired-dml'],
+      ['validation_findings'],
+    )).toThrow(/retired \(inactive\) state entry/);
+    expect(() => maintenance(
+      'DELETE FROM validation_findings WHERE finding_id = ?',
+      ['vf-retired-dml'],
+      ['validation_findings'],
+    )).toThrow(/retired \(inactive\) state entry/);
+
+    expect(maintenance(
+      'UPDATE validation_findings SET disposition = ? WHERE finding_id = ?',
+      ['accepted', 'vf-active-dml'],
+      ['validation_findings'],
+    ).row_count).toBe(1);
+    expect(maintenance(
+      'DELETE FROM validation_findings WHERE finding_id = ?',
+      ['vf-active-dml'],
+      ['validation_findings'],
+    ).row_count).toBe(1);
+  });
+
+  test('state_nodes inactive UPDATE/DELETE fail closed; active controls succeed', () => {
+    const retired = seedRetiredEntry();
+    const active = idOf('test-entry-001');
+    const insert = db.prepare(
+      'INSERT INTO state_nodes (state_entry_id, name, node_type) VALUES (?, ?, ?)',
+    );
+    insert.run(retired, 'retired-node-dml', 'entity');
+    insert.run(active, 'active-node-dml', 'entity');
+    const retiredNode = db.query<{ id: number }, []>(
+      `SELECT id FROM state_nodes WHERE name = 'retired-node-dml'`,
+    ).get()!.id;
+    const activeNode = db.query<{ id: number }, []>(
+      `SELECT id FROM state_nodes WHERE name = 'active-node-dml'`,
+    ).get()!.id;
+
+    expect(() => maintenance(
+      'UPDATE state_nodes SET name = ? WHERE id = ?',
+      ['blocked-node', retiredNode],
+      ['state_nodes'],
+    )).toThrow(/retired \(inactive\) state entry/);
+    expect(() => maintenance('DELETE FROM state_nodes WHERE id = ?', [retiredNode], ['state_nodes']))
+      .toThrow(/retired \(inactive\) state entry/);
+
+    expect(maintenance(
+      'UPDATE state_nodes SET name = ? WHERE id = ?',
+      ['active-node-updated', activeNode],
+      ['state_nodes'],
+    ).row_count).toBe(1);
+    expect(maintenance('DELETE FROM state_nodes WHERE id = ?', [activeNode], ['state_nodes']).row_count).toBe(1);
+  });
+
+  test('no-state-reference tables are unaffected by reference validation', () => {
+    const result = maintenance(
+      'INSERT INTO session_agents (session_id, agent_id, agent_role) VALUES (?, ?, ?)',
+      ['ses-maintenance-test', 'Associate-Opus', 'associate'],
+      ['session_agents'],
+    );
+    expect(result.row_count).toBe(1);
+  });
+
+  // ── transition_counts: observation-time telemetry contract ──
+
+  test('transition_counts INSERT resolves endpoints and refuses an inactive one', () => {
+    seedRetiredEntry();
+    // The endpoint resolver intentionally rejects malformed-but-present IDs. Re-key these raw
+    // fixtures to routable forms so this test discriminates inactive-vs-active endpoint behavior.
+    db.prepare('UPDATE state_entries SET entry_id = ? WHERE entry_id = ?')
+      .run('test-entry:001', 'test-entry-001');
+    db.prepare('UPDATE state_entries SET entry_id = ? WHERE entry_id = ?')
+      .run('test-entry:002', 'test-entry-002');
+    db.prepare('UPDATE state_entries SET entry_id = ? WHERE entry_id = ?')
+      .run('retired-entry:1', 'retired-entry-1');
+    expect(() => maintenance(
+      'INSERT INTO transition_counts (from_entry_id, to_entry_id, count) VALUES (?, ?, ?)',
+      ['test-entry:001', 'retired-entry:1', 1],
+      ['transition_counts'],
+    )).toThrow(/active local or federated state entry/);
+    expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM transition_counts').get()!.c).toBe(0);
+
+    const ok = maintenance(
+      'INSERT INTO transition_counts (from_entry_id, to_entry_id, count) VALUES (?, ?, ?)',
+      ['test-entry:001', 'test-entry:002', 1],
+      ['transition_counts'],
+    );
+    expect(ok.row_count).toBe(1);
+  });
+
+  test('transition_counts non-endpoint UPDATE/DELETE governs the recorded row without asserting endpoint activity', () => {
+    // Record a transition between two ACTIVE entries, then retire one endpoint out-of-band.
+    db.prepare('INSERT INTO transition_counts (from_entry_id, to_entry_id, count) VALUES (?, ?, ?)')
+      .run('test-entry-001', 'test-entry-003', 5);
+    db.prepare(`UPDATE state_entries SET type = 'context_consolidated' WHERE entry_id = 'test-entry-003'`).run();
+
+    // Non-endpoint UPDATE still governs the already-observed telemetry row by exact pair identity.
+    const updated = maintenance(
+      'UPDATE transition_counts SET count = ? WHERE from_entry_id = ? AND to_entry_id = ?',
+      [6, 'test-entry-001', 'test-entry-003'],
+      ['transition_counts'],
+    );
+    expect(updated.row_count).toBe(1);
+
+    // DELETE likewise makes no claim about current endpoint activity.
+    const deleted = maintenance(
+      'DELETE FROM transition_counts WHERE from_entry_id = ? AND to_entry_id = ?',
+      ['test-entry-001', 'test-entry-003'],
+      ['transition_counts'],
+    );
+    expect(deleted.row_count).toBe(1);
+  });
+
+  test('transition_counts ENDPOINT-CHANGING UPDATE revalidates the resulting endpoint set', () => {
+    db.prepare('INSERT INTO transition_counts (from_entry_id, to_entry_id, count) VALUES (?, ?, ?)')
+      .run('test-entry-001', 'test-entry-002', 1);
+    seedRetiredEntry();
+
+    expect(() => maintenance(
+      'UPDATE transition_counts SET to_entry_id = ? WHERE from_entry_id = ? AND to_entry_id = ?',
+      ['retired-entry-1', 'test-entry-001', 'test-entry-002'],
+      ['transition_counts'],
+    )).toThrow(/active local or federated state entry/);
+  });
+
+  test('transition_counts historical exemption rejects broad/count-only/extra predicates', () => {
+    db.prepare('INSERT INTO transition_counts (from_entry_id, to_entry_id, count) VALUES (?, ?, ?)')
+      .run('test-entry-001', 'test-entry-002', 5);
+
+    for (const [query, params] of [
+      ['UPDATE transition_counts SET count = ? WHERE count = ?', [6, 5]],
+      ['DELETE FROM transition_counts WHERE from_entry_id = ?', ['test-entry-001']],
+      [
+        'UPDATE transition_counts SET count = ? WHERE from_entry_id = ? AND to_entry_id = ? AND count = ?',
+        [6, 'test-entry-001', 'test-entry-002', 5],
+      ],
+    ] as const) {
+      expect(() => maintenance(query, [...params], ['transition_counts']))
+        .toThrow(/exact.*pair|pair predicate|two-column/i);
+    }
+
+    expect(db.query<{ count: number }, []>(
+      `SELECT count FROM transition_counts
+       WHERE from_entry_id = 'test-entry-001' AND to_entry_id = 'test-entry-002'`,
+    ).get()!.count).toBe(5);
+  });
+
+  test('transition_counts exact pair accepts reversed key order for active telemetry', () => {
+    db.prepare('INSERT INTO transition_counts (from_entry_id, to_entry_id, count) VALUES (?, ?, ?)')
+      .run('test-entry-001', 'test-entry-002', 1);
+
+    const updated = maintenance(
+      'UPDATE transition_counts SET count = ? WHERE to_entry_id = ? AND from_entry_id = ?',
+      [2, 'test-entry-002', 'test-entry-001'],
+      ['transition_counts'],
+    );
+    expect(updated.row_count).toBe(1);
+
+    const deleted = maintenance(
+      'DELETE FROM transition_counts WHERE to_entry_id = ? AND from_entry_id = ?',
+      ['test-entry-002', 'test-entry-001'],
+      ['transition_counts'],
+    );
+    expect(deleted.row_count).toBe(1);
+  });
+
+  // ── Ambiguity fails closed ──
+
+  test('maintenance INSERT rejects a placeholder expression that shifts a later state reference', () => {
+    const active = idOf('test-entry-001');
+    const retired = seedRetiredEntry();
+    const logsBefore = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM injection_log').get()!.c;
+    const auditsBefore = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM tool_write_log').get()!.c;
+    const backupBefore = db.query<{ value: string }, []>(
+      `SELECT value FROM project_meta WHERE key = 'backup_change_counter'`,
+    ).get()?.value ?? null;
+
+    // Param 0 is an active PK and was formerly validated as state_entry_id. SQLite binds param 1
+    // (the retired PK) to the actual state_entry_id after evaluating the preceding expression.
+    expect(() => maintenance(
+      `INSERT INTO injection_log
+         (still_in_context, state_entry_id, session_id, injection_type, content_hash)
+       VALUES (? * 0 + 1, ?, ?, 'mode3_retrieval', ?)`,
+      [active, retired, 'ses-maintenance-test', 'hash-shift-insert'],
+      ['injection_log'],
+    )).toThrow(/placeholder-bearing|state-entry reference/);
+
+    expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM injection_log').get()!.c).toBe(logsBefore);
+    expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM tool_write_log').get()!.c).toBe(auditsBefore);
+    expect(db.query<{ value: string }, []>(
+      `SELECT value FROM project_meta WHERE key = 'backup_change_counter'`,
+    ).get()?.value ?? null).toBe(backupBefore);
+  });
+
+  test('maintenance UPDATE rejects a placeholder expression that shifts a later state reference', () => {
+    const active = idOf('test-entry-001');
+    const retired = seedRetiredEntry();
+    db.prepare(
+      `INSERT INTO injection_log (session_id, state_entry_id, injection_type, content_hash)
+       VALUES (?, ?, 'mode3_retrieval', ?)`,
+    ).run('ses-maintenance-test', active, 'hash-shift-update');
+    const log = db.query<{ id: number; state_entry_id: number; still_in_context: number }, []>(
+      `SELECT id, state_entry_id, still_in_context FROM injection_log
+       WHERE content_hash = 'hash-shift-update'`,
+    ).get()!;
+    const auditsBefore = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM tool_write_log').get()!.c;
+    const backupBefore = db.query<{ value: string }, []>(
+      `SELECT value FROM project_meta WHERE key = 'backup_change_counter'`,
+    ).get()?.value ?? null;
+
+    expect(() => maintenance(
+      'UPDATE injection_log SET still_in_context = ? * 0 + 1, state_entry_id = ? WHERE id = ?',
+      [active, retired, log.id],
+      ['injection_log'],
+    )).toThrow(/placeholder-bearing|state-entry reference/);
+
+    expect(db.query<{ state_entry_id: number; still_in_context: number }, [number]>(
+      'SELECT state_entry_id, still_in_context FROM injection_log WHERE id = ?',
+    ).get(log.id)!).toEqual({ state_entry_id: log.state_entry_id, still_in_context: log.still_in_context });
+    expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM tool_write_log').get()!.c).toBe(auditsBefore);
+    expect(db.query<{ value: string }, []>(
+      `SELECT value FROM project_meta WHERE key = 'backup_change_counter'`,
+    ).get()?.value ?? null).toBe(backupBefore);
+  });
+
+  test('a subquery in a reference position fails closed', () => {
+    // No LIMIT/ORDER BY here — otherwise the pre-existing CP-052 guard rejects first and this
+    // would not exercise the CP-070 reference planner at all.
+    expect(() => maintenance(
+      `INSERT INTO injection_log (session_id, state_entry_id, injection_type, content_hash)
+       VALUES (?, (SELECT id FROM state_entries WHERE entry_id = 'test-entry-001'), 'mode3_retrieval', ?)`,
+      ['ses-maintenance-test', 'hash-expr'],
+      ['injection_log'],
+    )).toThrow(/state-entry reference/);
+    expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM injection_log').get()!.c).toBe(0);
+  });
+
+  test('a computed expression in a reference position fails closed', () => {
+    const active = idOf('test-entry-001');
+    expect(() => maintenance(
+      `INSERT INTO injection_log (session_id, state_entry_id, injection_type, content_hash)
+       VALUES (?, ${active} + 0, 'mode3_retrieval', ?)`,
+      ['ses-maintenance-test', 'hash-computed'],
+      ['injection_log'],
+    )).toThrow(/state-entry reference/);
+    expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM injection_log').get()!.c).toBe(0);
+  });
+
+  test('an INSERT omitting a required reference column fails closed', () => {
+    expect(() => maintenance(
+      `INSERT INTO injection_log (session_id, injection_type, content_hash)
+       VALUES (?, 'mode3_retrieval', ?)`,
+      ['ses-maintenance-test', 'hash-missing'],
+      ['injection_log'],
+    )).toThrow(/state-entry reference/);
+  });
+});

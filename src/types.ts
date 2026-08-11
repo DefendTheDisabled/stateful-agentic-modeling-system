@@ -3,24 +3,33 @@
  * All types derived from SPEC-SAMS v0.21.1 §1.3, §3.2, §4.1, §5.1, Appendix A
  */
 
+import { ValidationError } from './errors.js';
+
 // ─── Entry Types ───────────────────────────────────────────────
 
-/** The 9 SAMS entry types (§1.3, §3.2, Appendix A CHECK constraint) */
-export type EntryType =
-  | 'project_state'
-  | 'working_model'
-  | 'decision'
-  | 'constraint'
-  | 'agent_state'
-  | 'context_consolidated'
-  | 'todo'
-  | 'observation'
-  | 'guide';
-
-export const ENTRY_TYPES: readonly EntryType[] = [
+/** The 8 active SAMS application entry types. Physical DDL retains one retired compatibility value. */
+export const ENTRY_TYPES = [
   'project_state', 'working_model', 'decision', 'constraint',
-  'agent_state', 'context_consolidated', 'todo', 'observation', 'guide',
+  'agent_state', 'todo', 'observation', 'guide',
 ] as const;
+
+/** Active SAMS application entry type, derived from the runtime source of truth. */
+export type EntryType = (typeof ENTRY_TYPES)[number];
+
+/** Return whether an untrusted value belongs to the active application type set. */
+export function isActiveEntryType(value: unknown): value is EntryType {
+  return typeof value === 'string' && ENTRY_TYPES.some(type => type === value);
+}
+
+/** Fail closed when an untrusted or database-derived value is not an active entry type. */
+export function assertActiveEntryType(
+  value: unknown,
+  field = 'type',
+): asserts value is EntryType {
+  if (!isActiveEntryType(value)) {
+    throw new ValidationError(`Unsupported or inactive entry type: ${String(value)}`, field);
+  }
+}
 
 // ─── Enums from CHECK constraints (Appendix A DDL) ────────────
 
@@ -251,9 +260,6 @@ export interface Turn {
   /** Content from whitelisted read-type tools */
   readToolOutputs: string[];
 }
-
-/** ICM transformation type for injection_log */
-export type ICMTransformation = 'distilled' | 'compressed' | 'pruned';
 
 // ─── Core Data Interfaces ─────────────────────────────────────
 
@@ -827,7 +833,7 @@ export interface SqlInput {
  *  (CP-052 redesign folds the capability into sams_sql). */
 export interface MaintenanceSqlInput {
   query: string;
-  params?: (string | number | boolean | null)[];
+  params?: (string | number | boolean | null | bigint)[];
   write_tables: string[];
   reason: string;
   max_rows?: number;

@@ -415,6 +415,33 @@ describe('detectStimulus', () => {
     const candidates = detectStimulus(db, ['the a is it'], ctx);
     expect(candidates).toEqual([]);
   });
+
+  test('legacy FTS and subject discovery quarantine retired physical rows', () => {
+    insertActivationEntry(db, {
+      entry_id: 'legacy-active-control',
+      title: 'Quarantine needle active control',
+      content: 'quarantine needle active control content',
+      subject_type: 'concept',
+      subject_id: 'active-subject',
+    });
+    insertActivationEntry(db, {
+      entry_id: 'legacy-retired',
+      type: 'context_consolidated',
+      title: 'RETIRED LEGACY SECRET',
+      content: 'quarantine needle retired content',
+      subject_type: 'concept',
+      subject_id: 'retired-subject',
+    });
+
+    const candidates = detectStimulus(
+      db,
+      ['discuss quarantine needle active-subject retired-subject'],
+      makeSessionContext(),
+    );
+    expect(candidates.some(candidate => candidate.entry_id === 'legacy-active-control')).toBe(true);
+    expect(candidates.some(candidate => candidate.entry_id === 'legacy-retired')).toBe(false);
+    expect(candidates.some(candidate => candidate.title === 'RETIRED LEGACY SECRET')).toBe(false);
+  });
 });
 
 // ─── checkCriticalEntries ───────────────────────────────────
@@ -536,5 +563,30 @@ describe('checkCriticalEntries', () => {
 
     const results = checkCriticalEntries(db, ctx);
     expect(results.length).toBeLessThanOrEqual(5);
+  });
+
+  test('critical monitor quarantines retired rows and preserves active controls', () => {
+    insertActivationEntry(db, {
+      entry_id: 'critical-active-control',
+      title: 'Active critical control',
+      content: 'active critical content',
+      type: 'constraint',
+      foundational: 1,
+      modified_at: '2026-03-12 12:00:00',
+    });
+    insertActivationEntry(db, {
+      entry_id: 'critical-retired',
+      title: 'RETIRED CRITICAL SECRET',
+      content: 'retired critical content',
+      type: 'context_consolidated',
+      foundational: 1,
+      modified_at: '2026-03-12 12:01:00',
+    });
+
+    const results = checkCriticalEntries(db, makeSessionContext({
+      last_critical_check_at: '2026-03-12T10:00:00',
+    }));
+    expect(results.some(entry => entry.entry_id === 'critical-active-control')).toBe(true);
+    expect(results.some(entry => entry.entry_id === 'critical-retired')).toBe(false);
   });
 });

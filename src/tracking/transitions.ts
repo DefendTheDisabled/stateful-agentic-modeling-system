@@ -15,7 +15,7 @@
  */
 
 import { Database } from 'bun:sqlite';
-import { resolveEntryIds } from '../read/tools.js';
+import { resolveActiveStateEndpoint } from '../read/tools.js';
 import { samsDebug } from '../core/debug.js';
 
 // ─── In-Memory Session Access Map ────────────────────────────
@@ -30,28 +30,51 @@ const sessionAccessMap = new Map<string, string>();
  * for the given session. If no previous entry exists (first access),
  * only updates the map. Self-transitions (same entry twice) are skipped.
  *
- * @param db        Write database connection
- * @param sessionId Session identifier
- * @param entryId   Current entry_id (string, UUID-prefixed)
+ * CP-070 B-04f — endpoint validation lives HERE, at the write function, so a direct caller
+ * cannot bypass it by skipping `recordTransitionsForGetState`. Both the cached previous endpoint
+ * and the current endpoint are resolved read-only through the exact local/federated resolver
+ * immediately before any INSERT/UPDATE, because a successful current result does NOT revalidate a
+ * predecessor cached from an earlier call — that row may have become inactive in between.
+ *
+ * Outcomes:
+ *  - both uniquely active and different → write the transition;
+ *  - previous invalid (missing/inactive/ambiguous/unavailable) but current active → write nothing
+ *    and replace the cache anchor with current;
+ *  - current invalid → write nothing and do NOT cache it.
+ *
+ * @param db           Write database connection
+ * @param sessionId    Session identifier
+ * @param entryId      Current entry_id (string, UUID-prefixed)
+ * @param federationDb Federation registry for cross-project endpoint resolution
  */
 export function recordTransition(
   db: Database,
   sessionId: string,
   entryId: string,
+  federationDb?: Database | null,
 ): void {
+  // An invalid current endpoint is never written and never becomes a cache anchor.
+  const current = resolveActiveStateEndpoint(db, entryId, federationDb);
+  if (!current) return;
+
   const previousEntryId = sessionAccessMap.get(sessionId);
 
-  if (previousEntryId && previousEntryId !== entryId) {
-    db.run(`
-      INSERT INTO transition_counts (from_entry_id, to_entry_id, count, last_seen_at)
-      VALUES (?, ?, 1, datetime('now'))
-      ON CONFLICT(from_entry_id, to_entry_id) DO UPDATE SET
-        count = count + 1,
-        last_seen_at = datetime('now')
-    `, [previousEntryId, entryId]);
+  if (previousEntryId && previousEntryId !== current.entry_id) {
+    // Revalidate the cached predecessor at write time, not at the time it was cached.
+    const previous = resolveActiveStateEndpoint(db, previousEntryId, federationDb);
+    if (previous && previous.entry_id !== current.entry_id) {
+      db.run(`
+        INSERT INTO transition_counts (from_entry_id, to_entry_id, count, last_seen_at)
+        VALUES (?, ?, 1, datetime('now'))
+        ON CONFLICT(from_entry_id, to_entry_id) DO UPDATE SET
+          count = count + 1,
+          last_seen_at = datetime('now')
+      `, [previous.entry_id, current.entry_id]);
+    }
+    // An invalid predecessor writes nothing; the anchor still advances to the active current.
   }
 
-  sessionAccessMap.set(sessionId, entryId);
+  sessionAccessMap.set(sessionId, current.entry_id);
 }
 
 /**
@@ -73,26 +96,45 @@ export function clearAllSessions(): void {
 // ─── Convenience: Wire Into sams_get_state ───────────────────
 
 /**
+ * Canonical entry_id forms a requested ID may take among the returned entries (CP-070 B-04f).
+ *
+ * Ordered most-exact first: the ID as written, its local name→UUID resolution, and — when the
+ * prefix names exactly one ACTIVE federation project — that project's canonical `{uuid}:{seq}`.
+ * Registry ambiguity (zero or multiple active matches) contributes no federated candidate.
+ */
+function canonicalCandidatesForRequest(
+  db: Database,
+  requestedId: string,
+  federationDb?: Database | null,
+): string[] {
+  const candidates = [requestedId];
+
+  // Delegate to the single-homed exact resolver rather than re-deriving resolution here. This
+  // keeps one definition of "canonical and active" and avoids the looser `resolveEntryIds`
+  // rewrite, which would map a remote request onto a same-sequence local row.
+  const endpoint = resolveActiveStateEndpoint(db, requestedId, federationDb);
+  if (endpoint && !candidates.includes(endpoint.entry_id)) candidates.push(endpoint.entry_id);
+
+  return candidates;
+}
+
+/**
  * Record transitions for a sams_get_state request.
  *
- * Uses a two-pass approach to handle both local and cross-project entries:
+ * CP-070 B-04f replaced the former local-first two-pass ordering with request-order canonical
+ * resolution:
  *
- * 1. Filter returned entries to only successful retrievals (no error field).
- * 2. Build returnedSet from successful entries' canonical entry_id values.
- * 3. First pass: iterate resolved requested IDs in request order, recording
- *    transitions for locally-resolved matches. This preserves agent intent
- *    ordering for local entries.
- * 4. Second pass: iterate successful returned entries, recording any that
- *    weren't matched in pass 1. This catches remote entries whose canonical
- *    IDs (e.g., "{remote-uuid}:42") didn't match the local resolution of
- *    name-prefixed IDs (e.g., "opencode-pr:42").
- * 5. Track recorded canonical IDs to prevent duplicate transitions between passes.
+ * 1. Filter returned entries to successful retrievals (no error field).
+ * 2. Build returnedSet from those entries' canonical entry_id values.
+ * 3. Walk `requestedIds` in REQUEST ORDER, mapping each to its canonical form across the local
+ *    database and the active federation registry, and record the ones that were returned.
+ * 4. Then record any remaining successful returns in their returned order.
+ * 5. Track recorded canonical IDs so no transition is written twice.
  *
- * Known limitation: mixed local+remote requests where a remote entry precedes a
- * local entry in request order (e.g., ["opencode-pr:42", "state-model:1"]) will
- * record the local first (pass 1) then remote (pass 2), inverting the intended
- * transition direction. Fixing requires federation-aware ID resolution. Rare in
- * practice — most multi-entry requests target a single project.
+ * This preserves active local→remote, remote→local, and remote→remote ordering. It replaces the
+ * former "known limitation" in which a remote entry preceding a local entry in request order was
+ * recorded second, inverting the intended direction. Endpoint activity itself is enforced in
+ * `recordTransition`, which revalidates both endpoints immediately before any write.
  *
  * Non-fatal: any error is caught and logged. Transition tracking
  * failure MUST NOT break retrieval.
@@ -101,12 +143,14 @@ export function clearAllSessions(): void {
  * @param sessionId       Session identifier
  * @param requestedIds    Entry IDs as requested by the agent (may be name-prefixed)
  * @param returnedEntries Entries returned by getState (may include error objects)
+ * @param federationDb    Federation registry for cross-project endpoint resolution
  */
 export function recordTransitionsForGetState(
   db: Database,
   sessionId: string,
   requestedIds: string[],
   returnedEntries: Array<{ entry_id: string; error?: string; [key: string]: unknown }>,
+  federationDb?: Database | null,
 ): void {
   if (!sessionId || !requestedIds.length || !returnedEntries.length) return;
 
@@ -118,28 +162,23 @@ export function recordTransitionsForGetState(
     // Step 2: Build set of canonical entry_ids from successful returns
     const returnedSet = new Set(successfulEntries.map(e => e.entry_id));
 
-    // Step 3: Resolve requested IDs locally (catches local name-prefixed IDs)
-    const resolvedIds = resolveEntryIds(db, requestedIds);
-
     // Track which canonical IDs have been recorded to prevent duplicates
     const recordedIds = new Set<string>();
 
-    // Step 4: First pass — iterate resolved requested IDs in request order.
-    // Records transitions for locally-resolved matches, preserving agent intent ordering.
-    for (const eid of resolvedIds) {
-      if (returnedSet.has(eid) && !recordedIds.has(eid)) {
-        recordTransition(db, sessionId, eid);
-        recordedIds.add(eid);
+    // Step 3: Request order — map each requested ID to its canonical returned form.
+    for (const requestedId of requestedIds) {
+      const match = canonicalCandidatesForRequest(db, requestedId, federationDb)
+        .find(candidate => returnedSet.has(candidate));
+      if (match && !recordedIds.has(match)) {
+        recordTransition(db, sessionId, match, federationDb);
+        recordedIds.add(match);
       }
     }
 
-    // Step 5: Second pass — iterate successful returned entries.
-    // Catches remote entries whose canonical IDs didn't match local resolution
-    // (e.g., name-prefixed "opencode-pr:42" resolved locally as-is but returned
-    // with canonical UUID-prefixed entry_id "{remote-uuid}:42").
+    // Step 4: Any successful returns not matched above, in their returned order.
     for (const entry of successfulEntries) {
       if (!recordedIds.has(entry.entry_id)) {
-        recordTransition(db, sessionId, entry.entry_id);
+        recordTransition(db, sessionId, entry.entry_id, federationDb);
         recordedIds.add(entry.entry_id);
       }
     }

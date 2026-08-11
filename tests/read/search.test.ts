@@ -10,7 +10,7 @@ import { createTestDb, seedEntries, seedProjectMeta, cleanupDb } from '../fixtur
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { hybridSearch, normalizeBM25 } from '../../src/read/search.js';
-import type { SearchInput } from '../../src/types.js';
+import type { EmbeddingProvider, SearchInput } from '../../src/types.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import type { SamsConfig } from '../../src/plugin/config.js';
 import {
@@ -920,5 +920,139 @@ describe('New filter parameters (CP-012)', () => {
       expect(r.type).toBe('decision');
       expect(r.confidence).toBeGreaterThanOrEqual(0.85);
     }
+  });
+});
+
+// ─── CP-070 B-04: search quarantines physically-retained inactive rows ───────
+
+describe('CP-070: search excludes inactive rows from results, counts, and ranking', () => {
+  let sDb: Database;
+  let sVecAvailable: boolean;
+  const sCtx = { session_index: 25, current_phase: null, project_id: 'test-project' };
+
+  function seedRaw(target: Database, entryId: string, type: string, content: string): number {
+    return Number(target.query<{ id: number }, [string, string, string, string]>(`
+      INSERT INTO state_entries (
+        entry_id, type, title, content, section, actor_type,
+        confidence, epistemic_status, injection_priority, storage_strength,
+        retrieval_strength, access_count, access_utility_sum, negative_feedback_count,
+        created_at, modified_at
+      ) VALUES (?, ?, ?, ?, 'decisions', 'agent', 0.8, 'asserted', 'SEARCH_AVAILABLE',
+                1.0, 1.0, 0, 0.0, 0, datetime('now'), datetime('now'))
+      RETURNING id
+    `).get(entryId, type, `Title ${entryId}`, content)!.id);
+  }
+
+  beforeAll(() => {
+    const created = createTestDb();
+    sDb = created.db;
+    sVecAvailable = created.vecAvailable;
+    seedProjectMeta(sDb);
+    // Identical content across active and retired rows, so any leak is attributable to the
+    // active-type boundary rather than to relevance.
+    const content = 'Zephyr quarantine deposition scheduling strategy';
+    seedRaw(sDb, 'srch-active-1', 'decision', content);
+    seedRaw(sDb, 'srch-active-2', 'observation', content);
+    seedRaw(sDb, 'srch-retired-1', 'context_consolidated', content);
+  });
+
+  afterAll(() => {
+    cleanupDb(sDb);
+  });
+
+  test('positive control: the retired row is physically present', () => {
+    const raw = sDb.query<{ c: number }, []>(
+      `SELECT COUNT(*) AS c FROM state_entries WHERE type = 'context_consolidated'`,
+    ).get()!;
+    expect(raw.c).toBe(1); // a zero here would make every exclusion below vacuous
+  });
+
+  test('metadata-only search excludes the retired row from results AND total_matches', async () => {
+    const result = await hybridSearch(sDb, { max_results: 50 }, null, sCtx, false, null);
+    const ids = result.results.map(r => r.entry_id);
+
+    expect(ids).toContain('srch-active-1');
+    expect(ids).toContain('srch-active-2');
+    expect(ids).not.toContain('srch-retired-1');
+    // The COUNT query carries the same predicate, so the retired row cannot inflate the total.
+    expect(result.total_matches).toBe(2);
+  });
+
+  test('keyword search excludes the retired row while active matches still rank', async () => {
+    const result = await hybridSearch(
+      sDb, { query: 'zephyr quarantine deposition', max_results: 50 }, null, sCtx, false, null,
+    );
+    const ids = result.results.map(r => r.entry_id);
+
+    expect(ids.length).toBeGreaterThan(0);
+    expect(ids).toContain('srch-active-1');
+    expect(ids).not.toContain('srch-retired-1');
+    expect(result.results.every(r => (r.type as string) !== 'context_consolidated')).toBe(true);
+  });
+
+  test('an inactive type filter returns no semantic result rather than physical access', async () => {
+    const result = await hybridSearch(
+      sDb, { type: 'context_consolidated' as any, max_results: 50 }, null, sCtx, false, null,
+    );
+    expect(result.results).toEqual([]);
+    expect(result.total_matches).toBe(0);
+  });
+
+  test('an inactive type filter is refused on the keyword path too', async () => {
+    const result = await hybridSearch(
+      sDb,
+      { query: 'zephyr quarantine', type: 'context_consolidated' as any, max_results: 50 },
+      null, sCtx, false, null,
+    );
+    expect(result.results).toEqual([]);
+    expect(result.total_matches).toBe(0);
+  });
+
+  test('an active type filter still returns its rows (positive control)', async () => {
+    const result = await hybridSearch(sDb, { type: 'decision', max_results: 50 }, null, sCtx, false, null);
+    const ids = result.results.map(r => r.entry_id);
+    expect(ids).toContain('srch-active-1');
+    expect(ids).not.toContain('srch-active-2'); // observation, correctly filtered by type
+    expect(result.total_matches).toBe(1);
+  });
+
+  test('inactive vectors cannot saturate top-k or consume the active vector rank', async () => {
+    if (!sVecAvailable) return;
+
+    const queryVector = new Float32Array(768);
+    queryVector[0] = 1;
+    // Five inactive vectors are exact matches. max_results:1 gives ordinary overfetch k=3, so the
+    // pre-remediation query returned only retired rows and starved the active vector completely.
+    for (let i = 0; i < 5; i++) {
+      const id = seedRaw(sDb, `vec-retired-${i}`, 'context_consolidated', `retired vector body ${i}`);
+      sDb.prepare('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)')
+        .run(id, queryVector);
+    }
+    const activeVector = new Float32Array(768);
+    activeVector[0] = 0.9;
+    activeVector[1] = 0.1;
+    const activeId = seedRaw(sDb, 'vec-active-after-saturation', 'observation', 'active vector-only body');
+    sDb.prepare('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)')
+      .run(activeId, activeVector);
+
+    const provider: EmbeddingProvider = {
+      dimensions: 768,
+      modelId: 'cp070-vector-saturation',
+      embedDocument: async () => queryVector,
+      embedQuery: async () => queryVector,
+    };
+    const result = await hybridSearch(
+      sDb,
+      { query: 'semantically unrelated lexical query', max_results: 1, include_scoring: true },
+      provider,
+      sCtx,
+      true,
+      null,
+    );
+
+    expect(result.results).toHaveLength(1);
+    expect(result.results[0].entry_id).toBe('vec-active-after-saturation');
+    expect(result.results[0].scoring_breakdown!.vector_contribution)
+      .toBeCloseTo(1 / (K_VECTOR + 1), 10); // active ranks are rebuilt after quarantine
   });
 });

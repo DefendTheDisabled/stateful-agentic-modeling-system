@@ -589,7 +589,9 @@ describe('CP-050 threading static-check', () => {
   });
 
   test('feedback.ts remote recursion stays config-free (FROZEN federation boundary)', () => {
-    expect(read('read/feedback.ts')).toMatch(/rateRetrieval\(remoteDb,\s*input,\s*sessionContext,\s*null\)/);
+    expect(read('read/feedback.ts')).toMatch(
+      /rateRetrieval\(remoteDb,\s*\{\s*\.\.\.input,\s*entry_id:\s*canonicalEntryId\s*\},\s*sessionContext,\s*null\)/,
+    );
   });
 
   test('CP-056: update/supersede Zod and MCP schemas expose the same reclassification params', () => {
@@ -624,6 +626,50 @@ describe('CP-050 threading static-check', () => {
     expect(zodWrite).toContain('source_entry_id');
     expect(mcpWrite).toContain('source_entry_id');
     expect(mcpWrite).toContain("required: ['type', 'content']");
+  });
+
+  test('CP-070 B-02: OpenCode Zod and MCP definition enums stay in EIGHT-value parity', () => {
+    const zod = read('plugin/tools.ts');
+    const mcp = read('plugin/mcp-bridge.ts');
+
+    // Four state-write surfaces in each family: write / update / supersede / merge.
+    const zodEnums = zod.match(/z\.enum\(\[\s*'project_state'[\s\S]*?\]\)/g) ?? [];
+    const mcpEnums = mcp.match(/enum:\s*\[\s*'project_state'[\s\S]*?\]/g) ?? [];
+    expect(zodEnums.length).toBe(4);
+    expect(mcpEnums.length).toBe(4);
+
+    const ACTIVE = [
+      'project_state', 'working_model', 'decision', 'constraint',
+      'agent_state', 'todo', 'observation', 'guide',
+    ];
+    for (const block of [...zodEnums, ...mcpEnums]) {
+      for (const value of ACTIVE) expect(block).toContain(`'${value}'`);
+      // The retired compatibility value is absent from every supported write schema.
+      expect(block).not.toContain('context_consolidated');
+      expect((block.match(/'/g) ?? []).length).toBe(ACTIVE.length * 2);
+    }
+  });
+
+  test('CP-070 B-02: the four MCP state-write handlers validate explicit type before casting', () => {
+    const mcp = read('plugin/mcp-bridge.ts');
+    // sams_write's type is required → unconditional assertion; the other three are conditional.
+    expect(mcp).toContain("assertActiveEntryType(params.type, 'type');");
+    expect((mcp.match(/if \(params\.type !== undefined\) assertActiveEntryType\(params\.type, 'type'\);/g) ?? []).length).toBe(3);
+    expect(mcp).toContain("import { assertActiveEntryType } from '../types.js';");
+  });
+
+  test('CP-070 C-01: the scaffold makes no transport or server claim', () => {
+    const mcp = read('plugin/mcp-bridge.ts');
+    expect(mcp).toContain('Transport-neutral SAMS tool-definition scaffold');
+    expect(mcp).toContain('@deprecated Compatibility alias for the MCP definition scaffold.');
+    expect(mcp).toContain('it does not start a server or create a transport');
+    // No present-tense availability claims survive.
+    expect(mcp).not.toContain('Start the MCP Bridge server');
+    expect(mcp).not.toContain('Transport: stdio');
+    // The definition set, its handlers, and the compatibility export all remain.
+    expect(mcp).toContain('export function createMCPTools(');
+    expect(mcp).toContain('export function startMCPBridge(');
+    expect(mcp).toContain('return createMCPTools(deps);');
   });
 
   test('CP-065: sams_write schemas expose the same generic transform-free migration_source boundary', () => {

@@ -177,6 +177,48 @@ describe('checkActivation guards', () => {
   });
 });
 
+describe('CP-070 activation quarantine', () => {
+  test('filters inactive critical entries before rendering, logging, and result counts', async () => {
+    insertActivationEntry(db, {
+      entry_id: 'engine-active-critical',
+      type: 'constraint',
+      title: 'Active critical control',
+      content: 'active critical control content',
+      foundational: 1,
+      modified_at: '2026-03-12 12:00:00',
+    });
+    insertActivationEntry(db, {
+      entry_id: 'engine-retired-critical',
+      type: 'context_consolidated',
+      title: 'RETIRED ENGINE SECRET',
+      content: 'retired engine secret content',
+      foundational: 1,
+      modified_at: '2026-03-12 12:01:00',
+    });
+    const ctx = makeSessionContext({
+      session_injected: false,
+      last_critical_check_at: '2026-03-12T10:00:00',
+    });
+
+    const result = await checkActivationEnabled(
+      db, 'check changed critical state now', 'user', ctx,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.entries.map(entry => entry.entry_id)).toEqual(['engine-active-critical']);
+    expect(result!.notification_text).toContain('Active critical control');
+    expect(result!.notification_text).not.toContain('RETIRED ENGINE SECRET');
+    expect(result!.notification_text).not.toContain('retired engine secret content');
+
+    const logs = db.query<{ entry_id: string }, []>(`
+      SELECT se.entry_id
+      FROM injection_log il
+      JOIN state_entries se ON se.id = il.state_entry_id
+      ORDER BY se.entry_id
+    `).all();
+    expect(logs).toEqual([{ entry_id: 'engine-active-critical' }]);
+  });
+});
+
 // ─── Critical Entry Monitor ─────────────────────────────────
 
 describe('critical entry monitor', () => {

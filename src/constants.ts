@@ -199,9 +199,6 @@ export const RELEVANCE_GATEKEEPER_THRESHOLD = 0.25;
 /** Token budget for available-state index (§5.5) */
 export const INDEX_TOKEN_BUDGET = 5000;
 
-/** Anti-feedback cosine threshold for re-extraction suppression (§6.8) */
-export const ANTI_FEEDBACK_COSINE_THRESHOLD = 0.95;
-
 /** sams_sql query timeout in ms (§5.1 Layer 5) */
 export const SQL_QUERY_TIMEOUT_MS = 5000;
 
@@ -424,7 +421,6 @@ export const STATUS_MULTIPLIERS = {
 /** Per-entry-type boost for search ranking (§5.2) */
 export const TYPE_BOOSTS = {
   working_model: 1.20,
-  context_consolidated: 1.20,
   decision: 1.15,
   constraint: 1.15,
   agent_state: 1.00,

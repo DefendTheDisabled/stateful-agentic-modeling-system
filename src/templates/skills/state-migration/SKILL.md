@@ -197,8 +197,6 @@ Map markdown content patterns to SAMS entry types:
 | "TODO", action items, "Next Steps", tasks with deadlines or owners | `todo` |
 | Ambiguous or unclassifiable content | `observation` with confidence 0.40 |
 
-**Never create `context_consolidated` entries.** This type is system-reserved for ICM consolidation output — immutable archival snapshots that state-manager does not produce.
-
 **Post-migration type corrections**: If verification finds a migrated entry is mis-typed but the entry's core content remains valid, correct it with `sams_update(type: ..., reason: ...)`. If the mis-typing is coupled to a changed/reconceptualized entry, use `sams_supersede(type: ...)`. Do not use raw maintenance SQL for `type`: governed tools re-derive `injection_priority`/`foundational`, while maintenance mode redirects raw type edits with `type_reclassify_redirect`.
 
 **Structural position takes precedence over content keywords.** A section under the "Project History" H2 heading is `project_state` even if it contains decision language. A section under "Major Decisions" is `decision` even if it describes project history. The parent heading determines the primary classification; content keywords are secondary signals for ambiguous cases only.

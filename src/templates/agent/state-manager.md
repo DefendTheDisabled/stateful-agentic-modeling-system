@@ -111,7 +111,6 @@ Use the governed semantic tools by default:
 | `decision` | Decisions with rationale. Include alternatives considered and constraints that drove the choice. |
 | `constraint` | Durable constraints. Auto-`foundational`. Technology limits, legal requirements, design boundaries. |
 | `agent_state` | Agent performance patterns — strengths, limitations, best task types. |
-| `context_consolidated` | **System-reserved.** Written exclusively by ICM's consolidation tool. These are immutable archival snapshots of high-signal context — never merge, update, or supersede them. They are retrievable via `sams_search` but not managed as evolving state. |
 | `observation` | Insights, patterns, lessons learned. Things worth noting that don't fit other types. |
 | `guide` | Operational guidance, procedures, how-to knowledge. |
 | `todo` | For project-specific action items. Cross-project TODO/IDEA/OBS/PLAN items should use the DTD Registry (§8.6) instead. Existing `todo` entries remain valid. |
@@ -228,5 +227,4 @@ For reconciliation migration after fallback episodes, load `/state-migration` as
 - Respect `preserve_until` — entries with active preservation windows cannot be merged or superseded.
 - Content changes reset confidence to 0.80 unless you explicitly set a different value.
 - The `foundational` flag gives entries a content_gate floor of 0.40 (vs 0.10). Use for structurally critical entries — project identity, core architectural decisions, case theory — not routine observations.
-- `context_consolidated` type is system-reserved — written exclusively by ICM's consolidation tool. These are immutable context snapshots that must never be modified. Use `observation` or `guide` for your own synthesis work.
 - After write operations, generate concise summaries for entries where the write response indicated `compact_summary_status: 'pending'`. Use `sams_update` with the `compact_summary` parameter. Write a genuine summary capturing the key point — not the opening lines. SAMS also injects a "Pending compact_summary Generation" notification into your system instructions listing entries from prior sessions that still need summaries — process these when present.

@@ -6,8 +6,10 @@
  */
 
 import { Database } from 'bun:sqlite';
-import type { SchemaStatus } from '../types.js';
+import { ENTRY_TYPES, type SchemaStatus } from '../types.js';
 import { samsDebug } from './debug.js';
+
+const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
 // ─── CP-068 C-01: canonical session_agents DDL constants ──────────────────────
 //
@@ -90,6 +92,12 @@ export function toStoredDdl(ddl: string): string {
 }
 
 /**
+ * Physical compatibility note (CP-070): CORE_DDL intentionally retains the retired
+ * `context_consolidated` CHECK value and `injection_log.icm_transformation` column.
+ * Active semantic interfaces do not support either artifact. They remain only to avoid
+ * an otherwise-unnecessary table rebuild and fresh/migrated-schema divergence, and may
+ * be removed only during an independently required and authorized rebuild.
+ *
  * Core project-level DDL — everything EXCEPT vec0 virtual tables.
  * This always succeeds regardless of sqlite-vec availability.
  * 
@@ -744,7 +752,12 @@ export function resetVec0Tables(db: Database): void {
   try {
     const fileReset = db.prepare("UPDATE project_files SET embedding_status = 'pending' WHERE embedding_status != 'pending'").run();
     const sessionReset = db.prepare("UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE embedding_status != 'pending'").run();
-    const stateReset = db.prepare("UPDATE state_entries SET embedding_status = 'pending' WHERE embedding_status != 'pending' AND invalid_at IS NULL").run();
+    const stateReset = db.prepare(
+      `UPDATE state_entries SET embedding_status = 'pending'
+       WHERE embedding_status != 'pending'
+         AND invalid_at IS NULL
+         AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
+    ).run();
     samsDebug.info('schema', 'Vec0 tables reset', {
       filesReset: fileReset.changes,
       sessionsReset: sessionReset.changes,

@@ -48,7 +48,7 @@ export { getContext } from './injection/pipeline.js';
 export { fillTier2Budget, applyMMR } from './injection/budget.js';
 export { formatInjection } from './injection/formatting.js';
 export { checkReintroduction } from './injection/reintroduction.js';
-export { wrapAntiLoop, normalizeForHashing } from './injection/anti-feedback.js';
+export { normalizeForHashing } from './injection/anti-feedback.js';
 
 // Activation (Module 6)
 export { checkActivation } from './activation/engine.js';

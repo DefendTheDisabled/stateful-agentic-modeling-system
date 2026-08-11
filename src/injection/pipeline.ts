@@ -26,6 +26,7 @@ import type {
   SessionContext,
   EntryType,
 } from '../types.js';
+import { ENTRY_TYPES, assertActiveEntryType, isActiveEntryType } from '../types.js';
 import {
   DEFAULT_MAX_INJECTION_TOKENS,
   TIER_1_BUDGET_RATIO,
@@ -46,6 +47,8 @@ import { checkReintroduction } from './reintroduction.js';
 import { computeContentHash } from './anti-feedback.js';
 import { displayEntryId } from './formatting.js';
 import { samsDebug } from '../core/debug.js';
+
+const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
 // ─── Row Types from SQL Queries ────────────────────────────────
 
@@ -121,7 +124,7 @@ interface NotificationRow {
  * No markdown wrapping, no <sams:state> markers.
  *
  * @param db Database connection (governed write or read)
- * @param params sams_get_context input parameters
+ * @param params Internal Mode-1 context-assembly input parameters
  * @param embeddingProvider Optional embedding provider for content_gate and MMR
  * @param sessionContext Optional in-memory session context
  */
@@ -384,6 +387,7 @@ function loadTier1(db: Database): Tier1Row[] {
     FROM state_entries
     WHERE injection_priority = 'ALWAYS_LOADED'
       AND invalid_at IS NULL
+      AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
     ORDER BY
       CASE type
         WHEN 'project_state' THEN 1
@@ -392,7 +396,7 @@ function loadTier1(db: Database): Tier1Row[] {
         ELSE 4
       END,
       modified_at DESC, entry_id ASC
-  `).all();
+  `).all().filter(row => isActiveEntryType(row.type));
 }
 
 /**
@@ -429,6 +433,7 @@ function applyTier1Budget(
 }
 
 function rowToInjectionEntry(row: Tier1Row, content: string, tokens: number): InjectionEntry {
+  assertActiveEntryType(row.type, 'entry_id');
   const now = new Date();
   const modDate = new Date(row.modified_at);
   const stalenessDays = Math.floor((now.getTime() - modDate.getTime()) / (1000 * 60 * 60 * 24));
@@ -506,6 +511,7 @@ async function scoreTier2(
         CAST(CEIL(CAST(LENGTH(se.content) AS REAL) / 4.0) AS INTEGER)) as effective_tokens
     FROM (${baseSql}) ij
     JOIN state_entries se ON ij.entry_id = se.entry_id
+      AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
     ${scenarioCFilter}
     ORDER BY ij.base_score DESC, ij.modified_at DESC, ij.entry_id ASC
   `;
@@ -519,7 +525,7 @@ async function scoreTier2(
     $stability_decay_rate: decayConfig.stability_decay_rate,
     $utility_prior_strength: decayConfig.utility_prior_strength,
     $utility_prior_mean: decayConfig.utility_prior_mean,
-  });
+  }).filter(row => isActiveEntryType(row.type));
 
   // Compute content_gate if user_prompt is provided
   let promptEmbedding: Float32Array | null = null;
@@ -621,6 +627,7 @@ function applyReintroduction(
   const entries: InjectionEntry[] = [];
 
   for (const candidate of selected) {
+    assertActiveEntryType(candidate.type, 'entry_id');
     const now = new Date();
     const modDate = new Date(candidate.modified_at);
     const stalenessDays = Math.floor((now.getTime() - modDate.getTime()) / (1000 * 60 * 60 * 24));
@@ -630,11 +637,12 @@ function applyReintroduction(
     if (sessionId) {
       const contentHash = computeContentHash(candidate.content);
       // Get the rowid for the entry
-      const rowIdResult = db.query<{ id: number }, [string]>(
-        'SELECT id FROM state_entries WHERE entry_id = ?'
+      const rowIdResult = db.query<{ id: number; type: string }, [string]>(
+        'SELECT id, type FROM state_entries WHERE entry_id = ?'
       ).get(candidate.entry_id);
 
       if (rowIdResult) {
+        assertActiveEntryType(rowIdResult.type, 'entry_id');
         const reintro = checkReintroduction(db, rowIdResult.id, sessionId, contentHash);
         if (reintro.decision === 'SKIP') {
           continue; // Skip this entry — already in context
@@ -704,8 +712,9 @@ function computeDelta(db: Database, since: string): DeltaSummary {
     SELECT entry_id, type, title
     FROM state_entries
     WHERE created_at > ? AND invalid_at IS NULL
+      AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
     ORDER BY created_at DESC
-  `).all(since);
+  `).all(since).filter(e => isActiveEntryType(e.type));
 
   for (const e of newEntries) {
     details.push({
@@ -721,8 +730,9 @@ function computeDelta(db: Database, since: string): DeltaSummary {
     SELECT entry_id, type, title
     FROM state_entries
     WHERE modified_at > ? AND created_at <= ? AND invalid_at IS NULL
+      AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
     ORDER BY modified_at DESC
-  `).all(since, since);
+  `).all(since, since).filter(e => isActiveEntryType(e.type));
 
   for (const e of updatedEntries) {
     details.push({
@@ -741,8 +751,9 @@ function computeDelta(db: Database, since: string): DeltaSummary {
     SELECT entry_id, type, title, supersedes_id
     FROM state_entries
     WHERE invalid_at IS NOT NULL AND invalid_at > ?
+      AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
     ORDER BY invalid_at DESC
-  `).all(since);
+  `).all(since).filter(e => isActiveEntryType(e.type));
 
   for (const e of supersededEntries) {
     details.push({
@@ -775,7 +786,7 @@ function buildAvailableStateIndex(
 
   // Sort candidates by relevance_score DESC
   const unloaded = allCandidates
-    .filter(c => !selectedIds.has(c.entry_id))
+    .filter(c => isActiveEntryType(c.type) && !selectedIds.has(c.entry_id))
     .sort((a, b) => b.relevance_score - a.relevance_score);
 
   for (const candidate of unloaded) {
@@ -836,6 +847,20 @@ function logInjections(
   tier2: InjectionEntry[],
   sessionId: string,
 ): void {
+  const allEntries = [...tier1, ...tier2];
+  const getRow = db.prepare<{ id: number; type: string }, [string]>(
+    'SELECT id, type FROM state_entries WHERE entry_id = ?'
+  );
+  const resolvedRows = new Map<string, { id: number; type: string }>();
+
+  // Preflight the complete batch before any log or reinforcement side effect.
+  for (const entry of allEntries) {
+    assertActiveEntryType(entry.type, 'entry_id');
+    const row = getRow.get(entry.entry_id);
+    assertActiveEntryType(row?.type, 'entry_id');
+    resolvedRows.set(entry.entry_id, row!);
+  }
+
   const stmt = db.prepare(`
     INSERT INTO injection_log (
       session_id, state_entry_id, injection_type,
@@ -843,28 +868,22 @@ function logInjections(
     ) VALUES (?, ?, ?, datetime('now'), ?, 1)
   `);
 
-  const getRowId = db.prepare<{ id: number }, [string]>(
-    'SELECT id FROM state_entries WHERE entry_id = ?'
-  );
-
   // CP-041: Collect row IDs by category for differentiated SS updates
   const tier1RowIds: number[] = [];
   const tier2InitialRowIds: number[] = [];
   const tier2ReintroRowIds: number[] = [];
 
-  for (const entry of tier1) {
-    const rowIdResult = getRowId.get(entry.entry_id);
-    if (rowIdResult) {
+  const writeBatch = db.transaction(() => {
+    for (const entry of tier1) {
+      const rowIdResult = resolvedRows.get(entry.entry_id)!;
       const contentHash = entry.canonical_hash ?? computeContentHash(entry.content);
       const injectionType = entry.injection_type ?? 'initial';
       stmt.run(sessionId, rowIdResult.id, injectionType, contentHash);
       tier1RowIds.push(rowIdResult.id);
     }
-  }
 
-  for (const entry of tier2) {
-    const rowIdResult = getRowId.get(entry.entry_id);
-    if (rowIdResult) {
+    for (const entry of tier2) {
+      const rowIdResult = resolvedRows.get(entry.entry_id)!;
       const contentHash = entry.canonical_hash ?? computeContentHash(entry.content);
       const injectionType = entry.injection_type ?? 'initial';
       stmt.run(sessionId, rowIdResult.id, injectionType, contentHash);
@@ -875,31 +894,35 @@ function logInjections(
         tier2ReintroRowIds.push(rowIdResult.id);
       }
     }
-  }
 
-  // CP-041 4c+4b: Tier 1 + reintroductions — access_count + last_accessed_at only (no SS change)
-  const noSsIds = [...tier1RowIds, ...tier2ReintroRowIds];
-  if (noSsIds.length > 0) {
-    const placeholders = noSsIds.map(() => '?').join(',');
-    db.query<null, number[]>(
-      `UPDATE state_entries
-       SET access_count = access_count + 1,
-           last_accessed_at = datetime('now')
-       WHERE id IN (${placeholders})`
-    ).run(...noSsIds);
-  }
+    // CP-041 4c+4b: Tier 1 + reintroductions — access_count + last_accessed_at only (no SS change)
+    const noSsIds = [...tier1RowIds, ...tier2ReintroRowIds];
+    if (noSsIds.length > 0) {
+      const placeholders = noSsIds.map(() => '?').join(',');
+      db.query<null, number[]>(
+        `UPDATE state_entries
+         SET access_count = access_count + 1,
+             last_accessed_at = datetime('now')
+         WHERE id IN (${placeholders})
+           AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
+      ).run(...noSsIds);
+    }
 
-  // CP-041 4a: Tier 2 initial — metered SS increment (+0.02)
-  if (tier2InitialRowIds.length > 0) {
-    const placeholders = tier2InitialRowIds.map(() => '?').join(',');
-    db.query<null, number[]>(
-      `UPDATE state_entries
-       SET access_count = access_count + 1,
-           last_accessed_at = datetime('now'),
-           storage_strength = MIN(storage_strength + ${MODE1_INJECTION_SS_INCREMENT}, ${STORAGE_STRENGTH_CAP})
-       WHERE id IN (${placeholders})`
-    ).run(...tier2InitialRowIds);
-  }
+    // CP-041 4a: Tier 2 initial — metered SS increment (+0.02)
+    if (tier2InitialRowIds.length > 0) {
+      const placeholders = tier2InitialRowIds.map(() => '?').join(',');
+      db.query<null, number[]>(
+        `UPDATE state_entries
+         SET access_count = access_count + 1,
+             last_accessed_at = datetime('now'),
+             storage_strength = MIN(storage_strength + ${MODE1_INJECTION_SS_INCREMENT}, ${STORAGE_STRENGTH_CAP})
+         WHERE id IN (${placeholders})
+           AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
+      ).run(...tier2InitialRowIds);
+    }
+  });
+
+  writeBatch();
 }
 
 /**
@@ -909,6 +932,7 @@ function computeTopTags(candidates: BudgetCandidate[]): string {
   const tagCounts = new Map<string, number>();
 
   for (const c of candidates) {
+    if (!isActiveEntryType(c.type)) continue;
     if (!c.tags) continue;
     try {
       const tags: string[] = JSON.parse(c.tags);

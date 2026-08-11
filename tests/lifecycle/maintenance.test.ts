@@ -24,6 +24,7 @@ import {
   FRAGMENT_AVG_TOKEN_THRESHOLD,
   DEMOTION_TIMEOUT_DAYS,
 } from '../../src/constants.js';
+import { createOpenCodeTestDb, PROJECT_IDS, seedOpenCodeData } from '../session/session-test-helpers.js';
 
 let db: Database;
 
@@ -327,6 +328,76 @@ describe('runProgrammaticMaintenance', () => {
     const staleTask = result.tasks_run.find(t => t.startsWith('stale_session_closure'));
     expect(staleTask).toBe('stale_session_closure:skipped_no_manager');
   });
+
+  test('inactive embedding residue cannot defer lower-priority session indexing', async () => {
+    const vecTable = db.query<{ name: string }, []>(
+      "SELECT name FROM sqlite_master WHERE name = 'vec_state_entries'"
+    ).get();
+    if (!vecTable) {
+      db.exec('CREATE TABLE vec_state_entries (rowid INTEGER PRIMARY KEY, content_embedding BLOB)');
+    }
+    db.exec(`
+      INSERT INTO state_entries (entry_id, type, title, content, actor_type, embedding_status)
+      VALUES ('maintenance-retired-backlog', 'context_consolidated', 'Retired backlog',
+              'retired backlog content', 'agent', 'pending')
+    `);
+    const sessionDb = createOpenCodeTestDb();
+    seedOpenCodeData(sessionDb);
+    try {
+      const result = await runProgrammaticMaintenance(db, 20, {
+        sessionDb,
+        opencodeProjectId: PROJECT_IDS.MAIN,
+        vecAvailable: false,
+        budgetMs: 10_000,
+      });
+      expect(result.tasks_run).not.toContain('session_indexing_backfill:deferred_state_queue');
+      expect(result.tasks_run.some(task => task.startsWith('session_indexing_backfill:'))).toBe(true);
+    } finally {
+      sessionDb.close();
+    }
+  });
+
+  test('spacing and passive decay mutate active controls only', async () => {
+    db.exec(`
+      INSERT INTO state_entries (
+        entry_id, type, title, content, actor_type, access_count, last_accessed_at,
+        avg_session_gap, avg_useful_spacing_days, twu, twem, last_twu_session_index
+      ) VALUES
+        ('maintenance-active-decay', 'observation', 'Active decay', 'active decay content',
+         'agent', 2, datetime('now'), 123.0, 123.0, 1.0, 1.0, 1),
+        ('maintenance-retired-decay', 'context_consolidated', 'Retired decay', 'retired decay content',
+         'agent', 2, datetime('now'), 123.0, 123.0, 1.0, 1.0, 1)
+    `);
+    db.exec(`
+      INSERT INTO project_meta (key, value) VALUES ('spacing_recalc_needed', 'true')
+      ON CONFLICT(key) DO UPDATE SET value = 'true'
+    `);
+
+    await runProgrammaticMaintenance(db, 20, { budgetMs: 10_000 });
+    const active = db.query<{
+      avg_session_gap: number | null;
+      avg_useful_spacing_days: number | null;
+      twu: number;
+      twem: number;
+    }, []>(`
+      SELECT avg_session_gap, avg_useful_spacing_days, twu, twem
+      FROM state_entries WHERE entry_id = 'maintenance-active-decay'
+    `).get()!;
+    const retired = db.query<typeof active, []>(`
+      SELECT avg_session_gap, avg_useful_spacing_days, twu, twem
+      FROM state_entries WHERE entry_id = 'maintenance-retired-decay'
+    `).get()!;
+    expect(active.avg_session_gap).toBeNull();
+    expect(active.avg_useful_spacing_days).toBeNull();
+    expect(active.twu).toBeLessThan(1);
+    expect(active.twem).toBeLessThan(1);
+    expect(retired).toEqual({
+      avg_session_gap: 123,
+      avg_useful_spacing_days: 123,
+      twu: 1,
+      twem: 1,
+    });
+  });
 });
 
 // ─── getMaintenanceCandidates ───────────────────────────────
@@ -612,6 +683,61 @@ describe('getMaintenanceCandidates', () => {
       const candidates = await getMaintenanceCandidates(db, 50);
 
       expect(candidates).toHaveLength(0);
+    });
+  });
+
+  describe('CP-070 inactive candidate quarantine', () => {
+    test('all outer/inner recommendation scans omit retired rows while active controls remain', async () => {
+      for (let i = 0; i < 6; i++) {
+        seedEntryForMaintenance({
+          entry_id: `retired-candidate-${i}`,
+          type: 'context_consolidated',
+          subject_type: 'concept',
+          subject_id: 'retired-fragment-subject',
+          estimated_tokens: 25,
+          content_hash: i < 2 ? 'retired-duplicate-hash' : null,
+          created_session_index: 1,
+          last_useful_accessed_session_index: 1,
+          injection_priority: i === 0 ? 'ALWAYS_LOADED' : 'SEARCH_AVAILABLE',
+        });
+      }
+      seedEntryForMaintenance({
+        entry_id: 'active-promotion-control',
+        type: 'observation',
+        access_utility_sum: 5,
+        last_accessed_at: new Date().toISOString().replace(/\.\d{3}Z$/, '').replace('T', ' '),
+      });
+      const activeId = (db.prepare(
+        "SELECT id FROM state_entries WHERE entry_id = 'active-promotion-control'"
+      ).get() as { id: number }).id;
+      const retiredId = (db.prepare(
+        "SELECT id FROM state_entries WHERE entry_id = 'retired-candidate-0'"
+      ).get() as { id: number }).id;
+      for (let i = 0; i < 10; i++) {
+        const sessionId = `promotion-session-${i}`;
+        db.prepare(`
+          INSERT INTO sessions (id, started_at, last_activity_at, session_index)
+          VALUES (?, datetime('now'), datetime('now'), ?)
+        `).run(sessionId, 100 + i);
+        db.prepare(`
+          INSERT INTO injection_log (session_id, state_entry_id, content_hash, injection_type)
+          VALUES (?, ?, '', 'initial')
+        `).run(sessionId, activeId);
+        db.prepare(`
+          INSERT INTO injection_log (session_id, state_entry_id, content_hash, injection_type)
+          VALUES (?, ?, '', 'initial')
+        `).run(sessionId, retiredId);
+      }
+
+      const candidates = await getMaintenanceCandidates(db, 150);
+      const allIds = candidates.flatMap(candidate => candidate.entry_ids);
+      expect(allIds.some(id => id.startsWith('retired-candidate-'))).toBe(false);
+      expect(candidates.some(candidate =>
+        candidate.type === 'fragment_cluster' && candidate.details?.subject_id === 'retired-fragment-subject'
+      )).toBe(false);
+      expect(candidates.some(candidate =>
+        candidate.type === 'promotion' && candidate.entry_ids.includes('active-promotion-control')
+      )).toBe(true);
     });
   });
 });

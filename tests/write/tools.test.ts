@@ -1187,6 +1187,26 @@ describe('CP-056: type/section re-derivation and reclassification guardrails', (
     return await writeEntry(db, { type, content, section, title: `${type} title ${content}` }, provider);
   }
 
+  function insertInactivePhysicalEntry(entryId: string, content: string): void {
+    db.query(
+      `INSERT INTO state_entries (
+         entry_id, type, section, title, content, actor_type, actor_id, injection_priority,
+         created_at, modified_at
+       ) VALUES (?, 'context_consolidated', 'consolidated', ?, ?, 'system', 'icm', 'ARCHIVE',
+                 datetime('now', '-3 days'), datetime('now', '-3 days'))`,
+    ).run(entryId, entryId, content);
+  }
+
+  async function expectValidationField(promise: Promise<unknown>, field: string): Promise<void> {
+    try {
+      await promise;
+      throw new Error(`expected ValidationError for ${field}`);
+    } catch (error: any) {
+      expect(error.name).toBe('ValidationError');
+      expect(error.field).toBe(field);
+    }
+  }
+
   test('supersede type change creates correctly typed successor and Working Model formatting', async () => {
     const old = await makeEntry('observation', 'Wrongly typed working model content.', 'observations');
 
@@ -1459,59 +1479,119 @@ describe('CP-056: type/section re-derivation and reclassification guardrails', (
     expect(successor.preserve_until).toBe('2099-01-01T00:00:00');
   });
 
-  test('context_consolidated cannot be assigned by write/update/supersede/merge and source guards remain', async () => {
-    await expect(writeEntry(db, {
-      type: 'context_consolidated',
-      content: 'Agent cannot create consolidation snapshots.',
-    }, provider)).rejects.toThrow(/system-reserved/);
+  test('create rejects inactive output and retains an active positive control', async () => {
+    const countBefore = db.query<{ cnt: number }, []>(
+      `SELECT COUNT(*) AS cnt FROM state_entries`,
+    ).get()!.cnt;
+    await expectValidationField(writeEntry(db, {
+      type: 'context_consolidated' as any,
+      content: 'Agent cannot create a retired application type.',
+    }, provider), 'type');
+    expect(db.query<{ cnt: number }, []>(`SELECT COUNT(*) AS cnt FROM state_entries`).get()!.cnt).toBe(countBefore);
 
-    const updateTarget = await makeEntry('observation', 'Update target.');
-    await expect(updateEntry(db, {
-      entry_id: updateTarget.entry_id,
+    const active = await writeEntry(db, {
+      type: 'observation',
+      content: 'Active create control.',
+    }, provider);
+    expect(active.action).toBe('CREATE');
+    expect(getRow(active.entry_id).type).toBe('observation');
+  });
+
+  test('update rejects inactive target and output while active update remains supported', async () => {
+    insertInactivePhysicalEntry('ctx:update', 'Inactive update target.');
+    await expectValidationField(updateEntry(db, {
+      entry_id: 'ctx:update',
       version: 1,
-      type: 'context_consolidated',
-      reason: 'Should be rejected.',
-    }, provider)).rejects.toThrow(/system-reserved/);
+      type: 'observation',
+      title: 'No inactive-to-active repair.',
+      reason: 'Ordinary update cannot repair retired state.',
+    }, provider), 'entry_id');
+    expect(db.query<{ type: string; title: string }, [string]>(
+      `SELECT type, title FROM state_entries WHERE entry_id = ?`,
+    ).get('ctx:update')).toEqual({ type: 'context_consolidated', title: 'ctx:update' });
 
-    const supersedeTarget = await makeEntry('observation', 'Supersede target.');
-    await expect(supersedeEntry(db, {
-      entry_id: supersedeTarget.entry_id,
-      new_content: 'Should be rejected.',
-      reason: 'Should be rejected.',
-      type: 'context_consolidated',
-    }, provider)).rejects.toThrow(/system-reserved/);
+    const active = await makeEntry('observation', 'Active update target.');
+    await expectValidationField(updateEntry(db, {
+      entry_id: active.entry_id,
+      version: 1,
+      type: 'context_consolidated' as any,
+      reason: 'Retired output must fail.',
+    }, provider), 'type');
+    expect(getRow(active.entry_id).type).toBe('observation');
+    expect(getRow(active.entry_id).content).toBe('Active update target.');
 
-    const mergeA = await makeEntry('observation', 'Merge A.');
-    const mergeB = await makeEntry('observation', 'Merge B.');
+    const updated = await updateEntry(db, {
+      entry_id: active.entry_id,
+      version: 1,
+      title: 'Active update control.',
+    }, provider);
+    expect(updated.fields_changed).toContain('title');
+    expect(getRow(active.entry_id).title).toBe('Active update control.');
+  });
+
+  test('supersede rejects inactive source and output while active supersession remains supported', async () => {
+    insertInactivePhysicalEntry('ctx:supersede', 'Inactive supersession source.');
+    await expectValidationField(supersedeEntry(db, {
+      entry_id: 'ctx:supersede',
+      new_content: 'No active successor from a retired source.',
+      reason: 'Ordinary supersede cannot repair retired state.',
+      type: 'observation',
+    }, provider), 'entry_id');
+    expect(db.query<{ invalid_at: string | null }, [string]>(
+      `SELECT invalid_at FROM state_entries WHERE entry_id = ?`,
+    ).get('ctx:supersede')!.invalid_at).toBeNull();
+
+    const active = await makeEntry('observation', 'Active supersession target.');
+    await expectValidationField(supersedeEntry(db, {
+      entry_id: active.entry_id,
+      new_content: 'Retired successor output.',
+      reason: 'Retired output must fail.',
+      type: 'context_consolidated' as any,
+    }, provider), 'type');
+    expect(getRow(active.entry_id).invalid_at).toBeNull();
+
+    const successor = await supersedeEntry(db, {
+      entry_id: active.entry_id,
+      new_content: 'Active supersession control.',
+      reason: 'Active-to-active remains supported.',
+    }, provider);
+    expect(getRow(successor.new_entry_id).type).toBe('observation');
+    expect(getRow(active.entry_id).invalid_at).not.toBeNull();
+  });
+
+  test('merge rejects inactive sources and output while active merge remains supported', async () => {
+    const mergeA = await makeEntry('observation', 'Active merge A.');
+    const mergeB = await makeEntry('observation', 'Active merge B.');
     db.run(
-      `UPDATE state_entries SET created_at = datetime('now', '-3 days'), modified_at = datetime('now', '-3 days') WHERE entry_id IN (?, ?)`,
+      `UPDATE state_entries SET created_at = datetime('now', '-3 days'), modified_at = datetime('now', '-3 days')
+       WHERE entry_id IN (?, ?)`,
       [mergeA.entry_id, mergeB.entry_id],
     );
-    await expect(mergeEntries(db, {
-      content: 'Merged context should fail.',
-      source_entry_ids: [mergeA.entry_id, mergeB.entry_id],
-      type: 'context_consolidated',
-    }, provider)).rejects.toThrow(/system-reserved/);
+    insertInactivePhysicalEntry('ctx:merge', 'Inactive merge source.');
+    provider.embedDocumentCalls = [];
 
-    db.run(
-      `INSERT INTO state_entries (entry_id, type, section, title, content, actor_type, actor_id, injection_priority)
-       VALUES ('ctx:1', 'context_consolidated', 'consolidated', 'Context', 'Context snapshot.', 'system', 'icm', 'ARCHIVE')`,
-    );
-    await expect(updateEntry(db, {
-      entry_id: 'ctx:1',
-      version: 1,
-      title: 'No update.',
-    }, provider)).rejects.toThrow(/immutable/);
-    await expect(supersedeEntry(db, {
-      entry_id: 'ctx:1',
-      new_content: 'No supersede.',
-      reason: 'Immutable.',
-    }, provider)).rejects.toThrow(/immutable/);
-    await expect(mergeEntries(db, {
-      content: 'No merge.',
-      source_entry_ids: ['ctx:1', mergeA.entry_id],
+    await expectValidationField(mergeEntries(db, {
+      content: 'No merge may consume retired semantic state.',
+      source_entry_ids: ['ctx:merge', mergeA.entry_id],
       type: 'observation',
-    }, provider)).rejects.toThrow(/immutable/);
+    }, provider), 'source_entry_ids');
+    expect(provider.embedDocumentCalls).toHaveLength(0);
+    expect(getRow(mergeA.entry_id).invalid_at).toBeNull();
+
+    await expectValidationField(mergeEntries(db, {
+      content: 'Retired merge output must fail.',
+      source_entry_ids: [mergeA.entry_id, mergeB.entry_id],
+      type: 'context_consolidated' as any,
+    }, provider), 'type');
+    expect(getRow(mergeA.entry_id).invalid_at).toBeNull();
+    expect(getRow(mergeB.entry_id).invalid_at).toBeNull();
+
+    const merged = await mergeEntries(db, {
+      content: 'Active merge control.',
+      source_entry_ids: [mergeA.entry_id, mergeB.entry_id],
+    }, provider);
+    expect(getRow(merged.new_entry_id).type).toBe('observation');
+    expect(merged.source_entries_invalidated).toEqual([mergeA.entry_id, mergeB.entry_id]);
   });
 });
 
