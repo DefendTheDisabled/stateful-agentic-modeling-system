@@ -1,0 +1,15 @@
+# Git performs no end-of-line conversion in this repository.
+#
+# Byte-identity is load-bearing here: SAMS compares deployed content to this
+# repository's templates byte-for-byte. Without this, core.autocrlf rewrites
+# line endings on checkout and those comparisons can fail with no content change.
+#
+# -text rather than eol=lf is deliberate. This tree has several independent
+# writers that do not agree: agents write LF, SAMS deploys skills from templates
+# that are mixed LF and CRLF and overwrites any deployed file that does not match
+# its template byte-for-byte, and vendored skills arrive as upstream ships them.
+# Enforcing a convention would put git in a permanent conflict with SAMS.
+# -text gives git no opinion to enforce; it records what each writer produced.
+#
+# See CP-011 (agentic-design).
+* -text
