@@ -23,6 +23,7 @@ import {
   getEmbeddingRealmGuard,
   type ClassifierContext,
   type EmbeddingRealmGuard,
+  type LoggingOwnershipFailure,
 } from './embedding-process-guard.js';
 
 const DOCUMENT_EMBED_PREFIX = 'search_document: ';
@@ -193,11 +194,10 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
         transformersEnv: hfEnv,
         // LogLevel.NONE (50) exported by that exact Transformers module instance.
         // Setting it propagates to the directly imported ORT module's env as
-        // 'fatal', which §6.4 step 5 independently reads back.
+        // 'fatal', which §6.4 step 4 independently reads back.
         logLevelNone: logLevel.NONE,
         ort: ortModule as unknown as object,
         ortEnv,
-        integrity: `transformers:${String(hfEnv.version ?? 'unknown')}`,
       });
 
       // Stable model cache directory outside node_modules/
@@ -222,44 +222,39 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
    * and exactly one failure is accounted for the already-admitted public
    * operation (§6.7).
    *
-   * OPEN — AUDIT FINDING MF-06. The `integrity` argument below is NOT census
-   * evidence and this comment previously implied it was. Both sides of the
-   * comparison derive `transformers:${hfEnv.version}` from the same live
-   * module, so the integrity half of §6.4 step 2 cannot fail and verifies
-   * nothing. It is left unwired rather than half-wired, deliberately:
+   * MF-06 RESOLVED by Rev 25/26 — through DELETION, not wiring. The former
+   * per-invocation integrity comparison is gone, and with it `expectedIntegrity`,
+   * `setExpectedIntegrity()`, and the `integrity_mismatch` reason code. §12.5
+   * item 10 now forbids all of them by name, and §6.2 states the guard holds
+   * "no expected digest, integrity string, raw path, or `exclusivity-proof
+   * state` field".
    *
-   *  - a second audit established the census evidence is ITSELF incomplete —
-   *    it digested `onnxruntime-common` barrels but not `dist/cjs/env-impl.js`,
-   *    which owns the mutable `logLevelValue` singleton step 5's read-back
-   *    depends on. Binding the current evidence set would produce a check that
-   *    runs but cannot detect the drift it exists to detect;
-   *  - §6.4 step 2 compares against "the evidence frozen by the passing release
-   *    census", but the CP provides NO CHANNEL by which census evidence reaches
-   *    the runtime: §10.8 forbids a new config key, the census record is a
-   *    relay document, and a generated constant would couple the build to
-   *    `node_modules` with a regeneration procedure the CP never defines.
-   *    `setExpectedIntegrity()` therefore has nothing legitimate to call it —
-   *    which is why this settled on a self-derived string;
-   *  - and per-invocation re-hashing has no value in any case: once modules are
-   *    resident, changing files on disk does not change behaviour. Integrity's
-   *    value is at BIND time; per invocation only a cheap equality against the
-   *    bound value is possible. §6.4's demand for the check before every
-   *    `pipe(...)` is in tension with its own purpose.
+   * The defect was that both operands derived `transformers:${hfEnv.version}`
+   * from the same live module, so the check could never fail — an assertion
+   * whose passing was not evidence of the property it named. The CP was the
+   * defective party: it demanded a comparison against "evidence frozen by the
+   * passing release census" while defining no channel by which that evidence
+   * could reach a running process (§10.8 forbids a config key; the census
+   * record is a relay document).
    *
-   * A correct fix needs a reviewed CP revision defining the evidence channel,
-   * the load-bearing file set, and where the check actually belongs.
+   * Rev 26 §6.4 separates three previously-conflated layers: configured-build,
+   * plugin, lock and runtime-bundle digests are EXTERNAL release evidence;
+   * module objects are captured at BIND time; and only identity plus log-level
+   * read-back run per invocation. Rev 26 also discloses the residual this
+   * leaves — a running process cannot self-detect that its resident closure has
+   * diverged from the audited census. That provenance property is owned by
+   * release discipline and re-census, not by runtime code, and is distinct from
+   * the suppression property these checks do prove.
    */
   private async assertLoggingOwnership(
     guard: EmbeddingRealmGuard,
-  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+  ): Promise<{ ok: true } | { ok: false; reason: LoggingOwnershipFailure }> {
     try {
       const hfModule = await import('@huggingface/transformers');
       const ortModule = await import('onnxruntime-node');
-      const hfEnv = (hfModule as unknown as { env: Record<string, unknown> }).env;
       return guard.assertLoggingOwnership({
         transformers: hfModule as unknown as object,
         ort: ortModule as unknown as object,
-        integrity: `transformers:${String(hfEnv.version ?? 'unknown')}`,
       });
     } catch {
       // Never log the setup exception itself.
@@ -709,7 +704,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
       guard.advancePhase(token, 'inference');
       guard.attachOperationPipeline(token, pipe);
 
-      // §6.5 step 6 — object identity, integrity, NONE set/read-back, and exact
+      // §6.5 step 6 — object identity, NONE set/read-back, and exact
       // directly imported ORT `env.logLevel === 'fatal'`, immediately before the
       // invocation. Fails closed with exactly one accounted failure.
       const ownership = await this.assertLoggingOwnership(guard);

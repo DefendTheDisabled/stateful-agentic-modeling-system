@@ -97,7 +97,6 @@ export type WatchdogRejectionReason =
 /** Result of the pre-invocation logging/identity gate (§6.4). */
 export type LoggingOwnershipFailure =
   | 'module_identity_mismatch'
-  | 'integrity_mismatch'
   | 'setup_failed'
   | 'transformers_readback_failed'
   | 'ort_readback_failed'
@@ -365,7 +364,6 @@ interface BoundLoggingModules {
   logLevelNone: number;
   ort: object;
   ortEnv: Record<string, unknown>;
-  integrity: string;
 }
 
 export interface AdmissionGrant {
@@ -435,7 +433,6 @@ export class EmbeddingRealmGuard {
   private lastWatchdogTransition: WatchdogTransition | null = null;
 
   private bound: BoundLoggingModules | null = null;
-  private expectedIntegrity: string | null = null;
 
   private seams: GuardSeams = DEFAULT_SEAMS;
 
@@ -1157,20 +1154,27 @@ export class EmbeddingRealmGuard {
 
   // ── Module identity and log-level ownership (§6.4) ──
 
-  setExpectedIntegrity(evidence: string): void {
-    this.expectedIntegrity = evidence;
-  }
-
   isLoggingOwnershipBound(): boolean {
     return this.bound !== null;
   }
 
   /**
-   * Bind the exact in-memory Transformers and ORT module objects, plus nonsecret
-   * integrity evidence, to the guard. The closed-world ownership interval begins
-   * BEFORE the first factory/ORT session construction and does not end until
-   * every opaque operation Promise has settled or the model-owner process is
-   * replaced (§6.4).
+   * Bind the exact in-memory Transformers and ORT module objects, their
+   * environment objects, and that exact Transformers module's `LogLevel.NONE`
+   * value to the guard. The closed-world ownership interval begins BEFORE the
+   * first factory/ORT session construction and does not end until every opaque
+   * operation Promise has settled or the model-owner process is replaced (§6.4).
+   *
+   * AUDIT FINDING MF-06, resolved by Rev 25/26 through DELETION. No digest or
+   * integrity string is bound into the runtime guard: §6.2 now states the guard
+   * holds "no expected digest, integrity string, raw path, or `exclusivity-proof
+   * state` field", and configured-build/plugin/lock/runtime-bundle digests
+   * remain EXTERNAL release evidence (§6.4).
+   *
+   * The removed comparison could not fail — both operands were derived from the
+   * same live module — and `setExpectedIntegrity()` had no legitimate caller,
+   * because the CP defined no channel by which census evidence could reach a
+   * running process. §12.5 item 10 now forbids all of it by name.
    */
   bindLoggingOwnership(binding: {
     transformers: object;
@@ -1178,10 +1182,8 @@ export class EmbeddingRealmGuard {
     logLevelNone: number;
     ort: object;
     ortEnv: Record<string, unknown>;
-    integrity: string;
   }): void {
     this.bound = { ...binding };
-    if (this.expectedIntegrity === null) this.expectedIntegrity = binding.integrity;
   }
 
   /**
@@ -1199,26 +1201,26 @@ export class EmbeddingRealmGuard {
   assertLoggingOwnership(current: {
     transformers: object;
     ort: object;
-    integrity: string;
   }): LoggingOwnershipResult {
     const bound = this.bound;
     if (bound === null) return { ok: false, reason: 'not_bound' };
+
+    // Rev 26 §6.4 numbering. The former step 2 — "integrity evidence still
+    // matches the release census" — is DELETED (MF-06): its operands both came
+    // from the same live module, so it could never fail, and §12.5 item 10 now
+    // forbids the field, the setter, and the reason code by name.
 
     // 1 — exact module-object identity.
     if (!Object.is(current.transformers, bound.transformers) || !Object.is(current.ort, bound.ort)) {
       return { ok: false, reason: 'module_identity_mismatch' };
     }
-    // 2 — integrity evidence still matches the release census.
-    if (this.expectedIntegrity !== null && current.integrity !== this.expectedIntegrity) {
-      return { ok: false, reason: 'integrity_mismatch' };
-    }
-    // 3 — use LogLevel.NONE exported by that exact Transformers module instance.
+    // 2 — use LogLevel.NONE exported by that exact bound Transformers module.
     try {
       bound.transformersEnv.logLevel = bound.logLevelNone;
     } catch {
       return { ok: false, reason: 'setup_failed' };
     }
-    // 4 — read back.
+    // 3 — the bound Transformers environment reads back NONE.
     if (bound.transformersEnv.logLevel !== bound.logLevelNone) {
       return { ok: false, reason: 'transformers_readback_failed' };
     }
@@ -1257,7 +1259,6 @@ export class EmbeddingRealmGuard {
     // another test (§6.6.1 clause 12).
     resetEmbeddingHealthForTests();
     this.bound = null;
-    this.expectedIntegrity = null;
     this.incompatible = false;
     this.seams = seams ? { ...DEFAULT_SEAMS, ...seams } : DEFAULT_SEAMS;
   }

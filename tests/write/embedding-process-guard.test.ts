@@ -870,13 +870,13 @@ describe('CP-062 §12.5 — module ownership and logging guard', () => {
     const guard = freshGuard();
     const { transformers, transformersEnv, ort, ortEnv } = bindable();
     guard.bindLoggingOwnership({
-      transformers, transformersEnv, logLevelNone: 50, ort, ortEnv, integrity: 'census-v1',
+      transformers, transformersEnv, logLevelNone: 50, ort, ortEnv,
     });
 
     // Deliberate test mutation to ERROR is detected and corrected before invocation.
     transformersEnv.logLevel = 40;
     ortEnv.logLevel = 'fatal';
-    expect(guard.assertLoggingOwnership({ transformers, ort, integrity: 'census-v1' })).toEqual({ ok: true });
+    expect(guard.assertLoggingOwnership({ transformers, ort })).toEqual({ ok: true });
     expect(transformersEnv.logLevel).toBe(50);
   });
 
@@ -884,28 +884,97 @@ describe('CP-062 §12.5 — module ownership and logging guard', () => {
     const guard = freshGuard();
     const { transformers, transformersEnv, ort, ortEnv } = bindable();
     guard.bindLoggingOwnership({
-      transformers, transformersEnv, logLevelNone: 50, ort, ortEnv, integrity: 'census-v1',
+      transformers, transformersEnv, logLevelNone: 50, ort, ortEnv,
     });
     ortEnv.logLevel = 'fatal';
 
     const impostorTransformers = { env: transformersEnv, LogLevel: Object.freeze({ NONE: 50 }) };
-    expect(guard.assertLoggingOwnership({ transformers: impostorTransformers, ort, integrity: 'census-v1' }))
+    expect(guard.assertLoggingOwnership({ transformers: impostorTransformers, ort }))
       .toEqual({ ok: false, reason: 'module_identity_mismatch' });
 
     const impostorOrt = { env: ortEnv };
-    expect(guard.assertLoggingOwnership({ transformers, ort: impostorOrt, integrity: 'census-v1' }))
+    expect(guard.assertLoggingOwnership({ transformers, ort: impostorOrt }))
       .toEqual({ ok: false, reason: 'module_identity_mismatch' });
   });
 
-  test('4/8. changed lock/runtime-bundle integrity invalidates the frozen evidence', () => {
-    const guard = freshGuard();
-    const { transformers, transformersEnv, ort, ortEnv } = bindable();
-    guard.bindLoggingOwnership({
-      transformers, transformersEnv, logLevelNone: 50, ort, ortEnv, integrity: 'census-v1',
-    });
-    ortEnv.logLevel = 'fatal';
-    expect(guard.assertLoggingOwnership({ transformers, ort, integrity: 'census-v2' }))
-      .toEqual({ ok: false, reason: 'integrity_mismatch' });
+  /**
+   * Replaces the former "4/8. changed lock/runtime-bundle integrity" test,
+   * which §12.5 item 10 now retires by name: "A unit test showing arbitrary
+   * strings differ is not release evidence." That test bound `census-v1`,
+   * asserted against `census-v2`, and proved only that two string literals are
+   * unequal — while production compared two strings BOTH derived from the same
+   * live module, so the shipped check could never fail (MF-06).
+   *
+   * Rev 25/26 resolved it by DELETION. This asserts the resulting contract.
+   */
+  test('§12.5 item 10 — production carries no integrity comparison (MF-06)', async () => {
+    const guardSource = await Bun.file(
+      new URL('../../src/write/embedding-process-guard.ts', import.meta.url),
+    ).text();
+    const providerSource = await Bun.file(
+      new URL('../../src/write/embedding.ts', import.meta.url),
+    ).text();
+
+    // Calibrate before trusting. BOTH files deliberately document the deletion
+    // by name, so a raw-text scan would report the exact opposite of the truth
+    // and would equally pass a source that used the symbol while mentioning it
+    // in a comment. Positive and confusable negative, opposite results required.
+    expect(codeOnly('this.expectedIntegrity = binding.integrity;')).toContain('expectedIntegrity');
+    expect(codeOnly('// `setExpectedIntegrity()` had no legitimate caller'))
+      .not.toContain('setExpectedIntegrity');
+    expect(codeOnly('/* and the `integrity_mismatch` reason code */'))
+      .not.toContain('integrity_mismatch');
+
+    for (const source of [guardSource, providerSource]) {
+      const code = codeOnly(source);
+      expect(code).not.toContain('expectedIntegrity');
+      expect(code).not.toContain('setExpectedIntegrity');
+      expect(code).not.toContain('integrity_mismatch');
+      // No integrity field survives on the module binding in either direction.
+      expect(/\bintegrity\s*:/.test(code)).toBe(false);
+    }
+  });
+
+  /**
+   * §7.2 mandates a re-census after ANY change to either source file, and
+   * fixes the count at 22 emission sites in `write/embedding.ts` plus 2 in
+   * `write/embedding-process-guard.ts` (MF-07). This asserts the count so a
+   * later change cannot silently add an undispositioned diagnostic.
+   */
+  test('§7.2 — the diagnostic census is exactly 22 + 2 emission sites (MF-07)', async () => {
+    const providerSource = await Bun.file(
+      new URL('../../src/write/embedding.ts', import.meta.url),
+    ).text();
+    const guardSource = await Bun.file(
+      new URL('../../src/write/embedding-process-guard.ts', import.meta.url),
+    ).text();
+
+    // The four call forms that actually EMIT, case-sensitive, exactly as §7.2
+    // records the reproducible regex.
+    const emitters = /samsDebug\.(info|warn|error|debug)\(/g;
+
+    // Calibrate against the specific trap §7.2 documents: a count keyed on
+    // `samsDebug.` rather than the four call forms overcounts by one, because
+    // `samsDebug.enabled` is a property read that emits nothing. Require the
+    // two counts to disagree in that known direction — otherwise the
+    // instrument is not measuring what the census names.
+    const probe = "samsDebug.warn('a','b'); if (samsDebug.enabled) { }";
+    expect((probe.match(emitters) ?? []).length).toBe(1);
+    expect((probe.match(/samsDebug\./g) ?? []).length).toBe(2);
+
+    expect((providerSource.match(emitters) ?? []).length).toBe(22);
+    expect((guardSource.match(emitters) ?? []).length).toBe(2);
+
+    // The disputed twenty-third provider occurrence is that property read; its
+    // presence is why the two counts differ here rather than in the abstract.
+    expect(codeOnly(providerSource)).toContain('samsDebug.enabled');
+
+    // P-04 / P-07 / P-14 are "Closed typed payload": §7.2 forbids the provider
+    // wrapper widening `reason` to an open string, and requires the guard's
+    // literal union preserved end-to-end.
+    const providerCode = codeOnly(providerSource);
+    expect(providerCode).toContain('reason: LoggingOwnershipFailure');
+    expect(/reason:\s*string/.test(providerCode)).toBe(false);
   });
 
   test('4. a failed NONE setter or read-back, or an ORT level other than fatal, fails closed', () => {
@@ -914,10 +983,10 @@ describe('CP-062 §12.5 — module ownership and logging guard', () => {
     // A frozen env makes the setter fail (strict-mode assignment throws).
     const frozenEnv = Object.freeze({ logLevel: 30 }) as unknown as Record<string, unknown>;
     guard.bindLoggingOwnership({
-      transformers, transformersEnv: frozenEnv, logLevelNone: 50, ort, ortEnv, integrity: 'i',
+      transformers, transformersEnv: frozenEnv, logLevelNone: 50, ort, ortEnv,
     });
     ortEnv.logLevel = 'fatal';
-    const setupResult = guard.assertLoggingOwnership({ transformers, ort, integrity: 'i' });
+    const setupResult = guard.assertLoggingOwnership({ transformers, ort });
     expect(setupResult.ok).toBe(false);
     expect(['setup_failed', 'transformers_readback_failed'])
       .toContain((setupResult as { reason: string }).reason);
@@ -928,9 +997,9 @@ describe('CP-062 §12.5 — module ownership and logging guard', () => {
       set() { return true; },
     });
     guard2.bindLoggingOwnership({
-      transformers, transformersEnv: swallowing, logLevelNone: 50, ort, ortEnv, integrity: 'i',
+      transformers, transformersEnv: swallowing, logLevelNone: 50, ort, ortEnv,
     });
-    expect(guard2.assertLoggingOwnership({ transformers, ort, integrity: 'i' }))
+    expect(guard2.assertLoggingOwnership({ transformers, ort }))
       .toEqual({ ok: false, reason: 'transformers_readback_failed' });
 
     // ORT at anything other than 'fatal' fails closed independently.
@@ -942,17 +1011,16 @@ describe('CP-062 §12.5 — module ownership and logging guard', () => {
       logLevelNone: 50,
       ort: fresh.ort,
       ortEnv: fresh.ortEnv,
-      integrity: 'i',
     });
     fresh.ortEnv.logLevel = 'error';
-    expect(guard3.assertLoggingOwnership({ transformers: fresh.transformers, ort: fresh.ort, integrity: 'i' }))
+    expect(guard3.assertLoggingOwnership({ transformers: fresh.transformers, ort: fresh.ort }))
       .toEqual({ ok: false, reason: 'ort_readback_failed' });
   });
 
   test('an unbound guard refuses rather than assuming ownership', () => {
     const guard = freshGuard();
     const { transformers, ort } = bindable();
-    expect(guard.assertLoggingOwnership({ transformers, ort, integrity: 'i' }))
+    expect(guard.assertLoggingOwnership({ transformers, ort }))
       .toEqual({ ok: false, reason: 'not_bound' });
   });
 
@@ -961,9 +1029,23 @@ describe('CP-062 §12.5 — module ownership and logging guard', () => {
     const { transformers, transformersEnv, ort, ortEnv } = bindable();
     guard.bindLoggingOwnership({
       transformers, transformersEnv, logLevelNone: 50, ort, ortEnv,
-      integrity: 'C:/secret/path/node_modules/@huggingface/transformers',
     });
-    const result = guard.assertLoggingOwnership({ transformers, ort, integrity: 'different' });
+    ortEnv.logLevel = 'fatal';
+
+    // The secret must GENUINELY be present in an operand the guard receives,
+    // or asserting its absence proves nothing. MF-06 deleted the `integrity`
+    // string that used to carry it here; stripping that argument and leaving
+    // the assertion would have made this vacuously true. It now rides on the
+    // impostor module object itself, which the guard compares and rejects.
+    const secretPath = 'C:/secret/path/node_modules/@huggingface/transformers';
+    const impostor = {
+      env: transformersEnv,
+      LogLevel: Object.freeze({ NONE: 50 }),
+      resolvedPath: secretPath,
+    };
+    const result = guard.assertLoggingOwnership({ transformers: impostor, ort });
+    expect(result).toEqual({ ok: false, reason: 'module_identity_mismatch' });
+
     const serialized = JSON.stringify(result);
     expect(serialized.includes('C:/secret')).toBe(false);
     expect(serialized.includes('node_modules')).toBe(false);
@@ -996,10 +1078,9 @@ describe('CP-062 §12.5 — module ownership and logging guard', () => {
         logLevelNone: logLevel.NONE,
         ort: ortNamespace,
         ortEnv,
-        integrity: 'runtime-probe',
       });
       const result = guard.assertLoggingOwnership({
-        transformers: second, ort: ortNamespace, integrity: 'runtime-probe',
+        transformers: second, ort: ortNamespace,
       });
       expect(result).toEqual({ ok: true });
       expect(transformersEnv.logLevel).toBe(50);
