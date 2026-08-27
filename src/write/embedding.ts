@@ -5,12 +5,24 @@
  * ⚠ EmbeddingProvider is async — Promise<Float32Array | null> (HM-01-007)
  * ⚠ Task prefixes required — search_document: for indexing, search_query: for retrieval (HM-01-006)
  * ⚠ Circuit breaker: 3 consecutive failures → disable for 60s, then retry
- * ⚠ Device fallback chain: auto → CUDA → DML (Windows) → CPU
+ * ⚠ Device fallback chain: auto → WebGPU → DML (Windows) / CUDA (Linux) → CPU
+ *
+ * CP-062: every public operation is admitted by the realm guard BEFORE any
+ * mutating breaker query, pipeline join, payload-bearing wait, factory, or
+ * `pipe(...)` call. Exactly one admitted operation owns the model-owning realm
+ * at a time; every nonowner returns existing null/all-null immediately rather
+ * than queueing or joining. Diagnostics carry only typed enumerations, opaque
+ * identifiers, and bounded integers — never raw errors, input text, or paths.
  */
 
 import type { EmbeddingProvider, EmbeddingDevice } from '../types.js';
 import { EMBEDDING_DOCUMENT_TIMEOUT_MS, EMBEDDING_QUERY_TIMEOUT_MS, EMBEDDING_DIMENSIONS, DEFAULT_EMBEDDING_DEVICE, EMBEDDING_MAX_BATCH_SIZE } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
+import {
+  getEmbeddingRealmGuard,
+  type ClassifierContext,
+  type EmbeddingRealmGuard,
+} from './embedding-process-guard.js';
 
 const DOCUMENT_EMBED_PREFIX = 'search_document: ';
 
@@ -37,17 +49,58 @@ const MAX_CHARS_PER_TEXT = 2048;
  */
 const WEBGPU_BATCH_CHAR_BUDGET = 8 * MAX_CHARS_PER_TEXT;
 
+/** Sentinel for a won timeout race. A resolved `null` is a real pipeline value. */
+const TIMED_OUT = Symbol('sams.embedding.timeout');
+
+// ─── Typed diagnostic helpers (§7.1) ─────────────────────────
+
+/**
+ * Coarse, bounded, nonnegative elapsed-duration bucket. Debug mode only.
+ * Content-free by construction: an exponential index, never a raw millisecond
+ * count that could correlate with input.
+ */
+function durationBucket(ms: number): number {
+  if (!Number.isFinite(ms) || ms <= 0) return 0;
+  return Math.min(20, Math.floor(Math.log2(ms)) + 1);
+}
+
+/**
+ * Bounded cooldown-remaining bucket. Replaces the absolute `disabledUntil`
+ * wall-clock value, which §7.1 forbids in any diagnostic payload.
+ */
+function cooldownRemainingBucket(remainingMs: number): number {
+  return durationBucket(remainingMs);
+}
+
+/**
+ * The maximum ALREADY-TRUNCATED UTF-16 unit count, bounded to 0–2048. This is
+ * the only input-length field CP-062 permits, and only at the two WebGPU
+ * planning/split sites, because it is required to verify the `N × longest`
+ * safety decision. Debug mode only.
+ */
+function boundedMaxTextUnits(lengths: readonly number[]): number {
+  let longest = 0;
+  for (const length of lengths) if (length > longest) longest = length;
+  return Math.max(0, Math.min(MAX_CHARS_PER_TEXT, longest));
+}
+
+/** Fields included only when debug logging is enabled (§7.1). */
+function debugOnly(fields: Record<string, unknown>): Record<string, unknown> {
+  return samsDebug.enabled ? fields : {};
+}
+
 // Re-export the interface from types
 export type { EmbeddingProvider };
 
 /**
  * Nomic-embed-text-v1.5 embedding provider via @huggingface/transformers v3+.
  * Prepends task prefixes: search_document: for embedDocument, search_query: for embedQuery.
- * Returns null on timeout or circuit breaker open.
+ * Returns null on timeout, circuit breaker open, realm busy, or realm terminal.
  *
  * Device selection:
- * - 'auto': tries CUDA → DML (Windows only) → CPU (cross-platform fallback)
- * - 'cuda': NVIDIA CUDA (requires CUDA Toolkit + cuDNN)
+ * - 'auto': tries WebGPU → DML (Windows) / CUDA (Linux) → CPU (cross-platform fallback)
+ * - 'webgpu': cross-platform GPU execution provider, then CPU
+ * - 'cuda': NVIDIA CUDA (Linux only via onnxruntime-node; Windows falls through to WebGPU/DML)
  * - 'dml': DirectML (Windows only, works with Game Ready drivers)
  * - 'cpu': ONNX Runtime CPU (requires AVX2+, graceful null on Sandy Bridge etc.)
  */
@@ -57,6 +110,8 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
 
   private pipeline: any = null;
   private pipelinePromise: Promise<any> | null = null;
+  /** The admitted operation that owns `pipelinePromise`; never joined by another. */
+  private pipelinePromiseOwner: number | null = null;
   private consecutiveFailures = 0;
   private disabledUntil: number = 0;
   private static readonly MAX_CONSECUTIVE_FAILURES = 3;
@@ -70,6 +125,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
 
   constructor(device: EmbeddingDevice = DEFAULT_EMBEDDING_DEVICE) {
     this.deviceConfig = device;
+    getEmbeddingRealmGuard().configure();
   }
 
   /**
@@ -97,6 +153,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
       case 'cuda':
         // CUDA only available on Linux — on Windows, fall through to WebGPU/DML
         if (process.platform === 'win32') {
+          // Site 1 — retained static: fixed template only, no exception/path/content.
           samsDebug.warn('embedding',
             'CUDA not available on Windows via onnxruntime-node — using WebGPU/DML instead');
           return ['webgpu', 'dml', 'cpu'];
@@ -111,123 +168,247 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
     }
   }
 
+  // ─── Module identity and log-level ownership (§6.4, C-06) ──
+
   /**
-   * Get or create the transformers pipeline (lazy, non-blocking).
-   * Tries each device in the fallback chain until one succeeds.
-   * After loading, performs a warmup inference to trigger device-specific
-   * compilation (DML graph compilation, CUDA kernel loading) before returning.
-   * Without warmup, the first real call would likely timeout because DML
-   * compilation can take 5-30 seconds on a cold start.
-   * Returns null if all devices fail (triggers FTS5-only degradation).
+   * Bind the exact in-memory Transformers and ORT module objects to the realm
+   * guard, and configure the model cache. Runs once per realm, before the first
+   * factory/ORT session construction.
    */
-  private async getPipeline(): Promise<any> {
-    if (this.pipeline) return this.pipeline;
-    if (this.pipelinePromise) return this.pipelinePromise;
+  private async bindLoggingOwnership(guard: EmbeddingRealmGuard, token: number): Promise<void> {
+    if (guard.isLoggingOwnershipBound()) return;
+    try {
+      const hfModule = await import('@huggingface/transformers');
+      const ortModule = await import('onnxruntime-node');
+      const { join } = await import('node:path');
+      const { homedir } = await import('node:os');
 
-    this.pipelinePromise = (async () => {
-      const deviceChain = this.getDeviceChain();
+      const hfEnv = (hfModule as unknown as { env: Record<string, unknown> }).env;
+      const logLevel = (hfModule as unknown as { LogLevel: Record<string, number> }).LogLevel;
+      const ortEnv = (ortModule as unknown as { env: Record<string, unknown> }).env;
 
-      // Configure transformers.js environment BEFORE any pipeline creation.
-      try {
-        const hfModule = await import('@huggingface/transformers');
-        const hfEnv = hfModule.env;
-        const { join } = await import('node:path');
-        const { homedir } = await import('node:os');
+      guard.bindLoggingOwnership({
+        transformers: hfModule as unknown as object,
+        transformersEnv: hfEnv,
+        // LogLevel.NONE (50) exported by that exact Transformers module instance.
+        // Setting it propagates to the directly imported ORT module's env as
+        // 'fatal', which §6.4 step 5 independently reads back.
+        logLevelNone: logLevel.NONE,
+        ort: ortModule as unknown as object,
+        ortEnv,
+        integrity: `transformers:${String(hfEnv.version ?? 'unknown')}`,
+      });
 
-        // Suppress ALL console output from transformers.js and onnxruntime.
-        // transformers.js logLevel 40 = error-only (default 30 = warn).
-        // onnxruntime env.logLevel 'error' suppresses native C++ stdout warnings.
-        hfEnv.logLevel = 40;
-        try {
-          const ort = require('onnxruntime-node');
-          ort.env.logLevel = 'error';
-        } catch { /* ort may not be directly importable */ }
-
-        // Stable model cache directory outside node_modules/
-        const cacheBase = process.env.XDG_CACHE_HOME
-          || (process.platform === 'win32'
-            ? (process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'))
-            : join(homedir(), '.cache'));
-        hfEnv.cacheDir = join(cacheBase, 'sams', 'models');
-        samsDebug.info('embedding', 'Model cache directory set', { cacheDir: hfEnv.cacheDir });
-      } catch {
-        samsDebug.warn('embedding', 'Failed to configure transformers.js env');
-      }
-
-      for (const device of deviceChain) {
-        try {
-          const { pipeline } = await import('@huggingface/transformers');
-
-          // fp16 is GPU-optimized (SimplifiedLayerNormFusion, etc.) and fails on
-          // the CPU execution provider. Use q8 for CPU — full integer quantization
-          // that the CPU EP handles natively. Both produce 768-dim normalized vectors.
-          const dtype = device === 'cpu' ? 'q8' : 'fp16';
-
-          const pipe = await pipeline('feature-extraction', this.modelId, {
-            dtype,
-            device,
-          } as any);
-
-          // Warmup inference: absorbs device-specific compilation cost.
-          // DML graph compilation on first inference can take 5-30s.
-          // Without warmup, the first real embedDocument() call would timeout
-          // at 2s, trip the circuit breaker, and silently fail all subsequent calls.
-          const warmupStart = Date.now();
-          try {
-            await pipe('search_document: warmup', { pooling: 'mean', normalize: true });
-            const warmupMs = Date.now() - warmupStart;
-            samsDebug.info('embedding', 'Warmup inference complete', {
-              device,
-              warmupMs,
-            });
-          } catch (warmupErr) {
-            const warmupMs = Date.now() - warmupStart;
-            samsDebug.warn('embedding', 'Warmup failed — device loads model but cannot run inference', {
-              device,
-              warmupMs,
-              error: warmupErr instanceof Error ? warmupErr.message : String(warmupErr),
-            });
-            // Device can load model but not infer — try next device
-            continue;
-          }
-
-          this.pipeline = pipe;
-          this._activeDevice = device;
-          samsDebug.info('embedding', 'Embedding model loaded successfully', {
-            model: this.modelId,
-            device,
-            dtype,
-            configuredDevice: this.deviceConfig,
-          });
-          return this.pipeline;
-        } catch (err) {
-          const errMsg = err instanceof Error ? err.message : String(err);
-          if (deviceChain.indexOf(device) < deviceChain.length - 1) {
-            samsDebug.info('embedding', `Device '${device}' unavailable, trying next in chain`, {
-              error: errMsg,
-              remaining: deviceChain.slice(deviceChain.indexOf(device) + 1),
-            });
-          } else {
-            samsDebug.info('embedding', 'Embedding model unavailable — operating in FTS5-only mode', {
-              error: errMsg,
-              triedDevices: deviceChain,
-            });
-          }
-        }
-      }
-
-      // All devices failed — FTS5-only degradation
-      this.pipelinePromise = null;
-      return null;
-    })();
-
-    return this.pipelinePromise;
+      // Stable model cache directory outside node_modules/
+      const cacheBase = process.env.XDG_CACHE_HOME
+        || (process.platform === 'win32'
+          ? (process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'))
+          : join(homedir(), '.cache'));
+      hfEnv.cacheDir = join(cacheBase, 'sams', 'models');
+      // Site 2 — allowlisted rewrite: the resolved cacheDir is removed completely.
+      samsDebug.info('embedding', 'embedding_cache_configured', { operation: token });
+    } catch {
+      // Site 3 — allowlisted rewrite: typed template plus opaque operation ID
+      // only. The caught object is never inspected, logged, or coerced.
+      samsDebug.warn('embedding', 'embedding_logging_setup_failed', { operation: token });
+    }
   }
 
   /**
-   * Check if circuit breaker is open (too many consecutive failures).
+   * §6.4 — run immediately before EVERY factory invocation and every
+   * warmup/scalar/batch/sub-batch `pipe(...)` invocation. Fails closed: on
+   * identity, integrity, setup, or either read-back failure, no factory/pipe is
+   * invoked and exactly one failure is accounted for the already-admitted
+   * public operation (§6.7).
    */
-  private isCircuitBreakerOpen(): boolean {
+  private async assertLoggingOwnership(
+    guard: EmbeddingRealmGuard,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    try {
+      const hfModule = await import('@huggingface/transformers');
+      const ortModule = await import('onnxruntime-node');
+      const hfEnv = (hfModule as unknown as { env: Record<string, unknown> }).env;
+      return guard.assertLoggingOwnership({
+        transformers: hfModule as unknown as object,
+        ort: ortModule as unknown as object,
+        integrity: `transformers:${String(hfEnv.version ?? 'unknown')}`,
+      });
+    } catch {
+      // Never log the setup exception itself.
+      return { ok: false, reason: 'setup_failed' };
+    }
+  }
+
+  // ─── Pipeline acquisition (§6.3, §6.5) ────────────────────
+
+  /**
+   * Get or create the transformers pipeline for the ADMITTED owner.
+   *
+   * Construction is realm-owned from before any factory/payload-bearing wait
+   * until its Promise settles, and has no new deadline (DD-04): initialization
+   * and model download remain outside any active timeout. What CP-062 adds is
+   * only that nonsettlement becomes observable through the ownership watchdog.
+   *
+   * No concurrent public caller may join an initialization Promise owned by
+   * another operation — a non-null `pipelinePromise` whose ownership does not
+   * match is an invariant violation/busy condition, not a shared wait (§6.5).
+   */
+  private async getPipelineForOwner(guard: EmbeddingRealmGuard, token: number): Promise<any> {
+    if (this.pipeline) return this.pipeline;
+    if (this.pipelinePromise !== null && this.pipelinePromiseOwner !== token) return null;
+    if (this.pipelinePromise !== null) return this.pipelinePromise;
+
+    this.pipelinePromiseOwner = token;
+    this.pipelinePromise = this.acquirePipeline(guard, token);
+    try {
+      return await this.pipelinePromise;
+    } finally {
+      this.pipelinePromise = null;
+      this.pipelinePromiseOwner = null;
+    }
+  }
+
+  private async acquirePipeline(guard: EmbeddingRealmGuard, token: number): Promise<any> {
+    const deviceChain = this.getDeviceChain();
+
+    for (const device of deviceChain) {
+      // Rule 7 — every provider call consults realm terminal state before
+      // construction/warmup/inference.
+      if (guard.isTerminal()) return null;
+
+      // Rule 1 — set attemptedDevice BEFORE invoking construction for this device.
+      const generation = guard.openGeneration();
+      guard.noteAttemptedDevice(generation, device);
+      guard.setOperationGeneration(token, generation);
+      guard.advancePhase(token, 'factory');
+
+      const constructionContext: ClassifierContext = {
+        kind: 'construction', attemptedDevice: device, activeDevice: null,
+      };
+
+      // fp16 is GPU-optimized (SimplifiedLayerNormFusion, etc.) and fails on
+      // the CPU execution provider. Use q8 for CPU — full integer quantization
+      // that the CPU EP handles natively. Both produce 768-dim normalized vectors.
+      const dtype = device === 'cpu' ? 'q8' : 'fp16';
+
+      const ownership = await this.assertLoggingOwnership(guard);
+      if (!ownership.ok) {
+        samsDebug.warn('embedding', 'embedding_logging_ownership_failed', {
+          reason: ownership.reason, operation: token, generation,
+        });
+        return null;
+      }
+
+      const { pipeline } = await import('@huggingface/transformers');
+      const construction = (pipeline as unknown as (...args: unknown[]) => Promise<unknown>)(
+        'feature-extraction', this.modelId, { dtype, device } as unknown,
+      );
+      const constructed = await guard.observeSettlement(token, construction, constructionContext);
+
+      if (!constructed.ok) {
+        if (guard.isTerminal()) return null;
+        // Rule 11 — no concrete pipeline was returned, so SAMS has no object to
+        // register, retain, release, or otherwise control. A documented residual.
+        guard.noteConstructionResidual(generation);
+        const remaining = deviceChain.slice(deviceChain.indexOf(device) + 1);
+        if (remaining.length > 0) {
+          // Site 7 — allowlisted rewrite: fixed template, finite device enums.
+          // The interpolated device name and the raw error are both removed.
+          samsDebug.info('embedding', 'embedding_device_unavailable_trying_next', {
+            attemptedDevice: device, remaining,
+          });
+        } else {
+          // Site 8 — allowlisted rewrite: attempted-device count/enums only.
+          samsDebug.info('embedding', 'embedding_all_devices_unavailable', {
+            triedDevices: deviceChain, triedCount: deviceChain.length,
+          });
+        }
+        continue;
+      }
+
+      const pipe = constructed.value as any;
+
+      // Rule 2 — register the concrete pipeline weakly IMMEDIATELY, before warmup.
+      guard.registerGeneration(generation, pipe as object, device);
+      guard.attachOperationPipeline(token, pipe);
+      guard.advancePhase(token, 'warmup');
+
+      // Warmup inference: absorbs device-specific compilation cost.
+      // DML graph compilation on first inference can take 5-30s.
+      // Without warmup, the first real embedDocument() call would timeout
+      // at 2s, trip the circuit breaker, and silently fail all subsequent calls.
+      const warmupStart = Date.now();
+      const warmupContext: ClassifierContext = {
+        kind: 'warmup', attemptedDevice: device, activeDevice: null,
+      };
+      const warmupOwnership = await this.assertLoggingOwnership(guard);
+      if (!warmupOwnership.ok) {
+        samsDebug.warn('embedding', 'embedding_logging_ownership_failed', {
+          reason: warmupOwnership.reason, operation: token, generation,
+        });
+        return null;
+      }
+      const warmup = guard.observeSettlement(
+        token,
+        Promise.resolve(pipe('search_document: warmup', { pooling: 'mean', normalize: true })),
+        warmupContext,
+      );
+      const warmedUp = await warmup;
+
+      if (!warmedUp.ok) {
+        if (guard.isTerminal()) return null;
+        // Site 5 — allowlisted rewrite: device, opaque IDs, duration bucket.
+        // The raw error is removed.
+        samsDebug.warn('embedding', 'embedding_warmup_failed', {
+          device, operation: token, generation,
+          ...debugOnly({ durationBucket: durationBucket(Date.now() - warmupStart) }),
+        });
+        // Rule 6 — unregister the failed generation's weak metadata AFTER
+        // settlement, preserving baseline local-reference lifetime. No guard
+        // strong retention is added and no release/dispose is called.
+        guard.unregisterGeneration(generation);
+        continue;
+      }
+
+      // Site 4 — allowlisted rewrite: device plus bounded elapsed bucket.
+      samsDebug.info('embedding', 'embedding_warmup_complete', {
+        device,
+        ...debugOnly({ durationBucket: durationBucket(Date.now() - warmupStart) }),
+      });
+
+      if (guard.isTerminal()) return null;
+      guard.markGenerationReady(generation, device);
+      this.pipeline = pipe;
+      this._activeDevice = device;
+      // Site 6 — allowlisted rewrite: fixed model ID, device, dtype, configured
+      // device enum. No path or artifact location.
+      samsDebug.info('embedding', 'embedding_model_loaded', {
+        model: this.modelId, device, dtype, configuredDevice: this.deviceConfig,
+      });
+      return this.pipeline;
+    }
+
+    // All devices failed — FTS5-only degradation
+    return null;
+  }
+
+  // ─── Circuit breaker (§6.5 step 3) ────────────────────────
+
+  /**
+   * PURE snapshot — never mutates, so it is safe to call from any context.
+   * Split from the admitted transition below because §6.5 forbids a busy or
+   * terminal caller from resetting cooldown through a mutating helper.
+   */
+  private isCircuitBreakerOpenPure(): boolean {
+    if (this.consecutiveFailures < NomicEmbeddingProvider.MAX_CONSECUTIVE_FAILURES) return false;
+    return Date.now() < this.disabledUntil;
+  }
+
+  /**
+   * Admitted transition — ONLY the realm owner may reach this, and only it may
+   * perform the ordinary cooldown reset (§6.5 step 4, §6.7).
+   */
+  private isCircuitBreakerOpenAdmitted(): boolean {
     if (this.consecutiveFailures < NomicEmbeddingProvider.MAX_CONSECUTIVE_FAILURES) {
       return false;
     }
@@ -241,8 +422,14 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
     return true;
   }
 
+  private cooldownRemaining(): number {
+    return Math.max(0, this.disabledUntil - Date.now());
+  }
+
   /**
    * Record a failure and potentially trip the circuit breaker.
+   * Threshold and cooldown are unchanged: exactly three consecutive failures
+   * and 60 seconds (§6.7).
    */
   private recordFailure(): void {
     this.consecutiveFailures++;
@@ -256,6 +443,13 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
    */
   private recordSuccess(): void {
     this.consecutiveFailures = 0;
+  }
+
+  /** Account exactly one failure for this operation, never twice (§6.7). */
+  private accountFailureOnce(guard: EmbeddingRealmGuard, token: number): void {
+    if (guard.isFailureAccounted(token)) return;
+    this.recordFailure();
+    guard.markFailureAccounted(token);
   }
 
   private truncateDocumentText(text: string): string {
@@ -321,26 +515,52 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
     return batches;
   }
 
+  /**
+   * Execute one sub-batch under the SAME admission token. The token is never
+   * released or reacquired between planning levels or sub-batches, and
+   * sub-batches are never dispatched concurrently (§6.5).
+   */
   private async executeDocumentBatch(
+    guard: EmbeddingRealmGuard,
+    token: number,
     pipe: any,
     prefixedTexts: string[],
   ): Promise<Float32Array[]> {
     const timeoutMs = this.getBatchTimeoutMs(prefixedTexts.length);
+    const context: ClassifierContext = {
+      kind: 'inference', attemptedDevice: null, activeDevice: this._activeDevice,
+    };
 
-    const result = await Promise.race([
-      pipe(prefixedTexts, { pooling: 'mean', normalize: true }),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
-    ]);
-
-    if (result === null) {
-      throw new Error(`Batch embedding timed out after ${timeoutMs}ms`);
+    const ownership = await this.assertLoggingOwnership(guard);
+    if (!ownership.ok) {
+      throw new Error('sams_embedding_logging_ownership_failed');
     }
 
+    // §6.5 step 7 — invoke and attach fulfillment/rejection handlers immediately.
+    const settled = guard.observeSettlement(
+      token,
+      Promise.resolve(pipe(prefixedTexts, { pooling: 'mean', normalize: true })),
+      context,
+    );
+
+    const raced = await Promise.race([
+      settled,
+      new Promise<typeof TIMED_OUT>((resolve) => setTimeout(() => resolve(TIMED_OUT), timeoutMs)),
+    ]);
+
+    if (raced === TIMED_OUT) {
+      // The timer does not cancel `pipe(...)`; the token remains owned until the
+      // opaque Promise actually settles (§6.6).
+      guard.notePublicTimeout(token);
+      throw new Error('sams_embedding_batch_timeout');
+    }
+    if (!raced.ok) throw raced.error;
+
+    const result = raced.value as any;
     const dims = this.dimensions;
     if (result.dims[0] !== prefixedTexts.length || result.dims[1] !== dims) {
-      throw new Error(
-        `Batch output dimensions mismatch: expected [${prefixedTexts.length}, ${dims}], got [${result.dims.join(', ')}]`
-      );
+      // Site 13 companion — typed static: no dimensions or raw result.
+      throw new Error('sams_embedding_batch_dimension_mismatch');
     }
 
     const flatData: Float32Array = result.data instanceof Float32Array
@@ -348,9 +568,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
       : new Float32Array(result.data);
 
     if (flatData.length !== prefixedTexts.length * dims) {
-      throw new Error(
-        `Batch output flat data size mismatch: expected ${prefixedTexts.length * dims}, got ${flatData.length}`
-      );
+      throw new Error('sams_embedding_batch_flat_size_mismatch');
     }
 
     const vectors: Float32Array[] = [];
@@ -361,29 +579,37 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
   }
 
   private async executeDocumentBatchWithFallback(
+    guard: EmbeddingRealmGuard,
+    token: number,
     pipe: any,
     prefixedTexts: string[],
     lengths: number[],
   ): Promise<Float32Array[]> {
     try {
-      return await this.executeDocumentBatch(pipe, prefixedTexts);
+      return await this.executeDocumentBatch(guard, token, pipe, prefixedTexts);
     } catch (err) {
+      // Exact device loss takes precedence over overflow handling: if the guard
+      // has gone terminal, never split and never retry (§6.8 precedence).
+      if (guard.isTerminal()) throw err;
+
       if (this.isWebGpuBufferOverflow(err) && prefixedTexts.length > 1) {
         const splitAt = Math.ceil(prefixedTexts.length / 2);
-        samsDebug.warn('embedding', 'WebGPU batch exceeded safe buffer size — splitting batch', {
+        // Site 9 — allowlisted rewrite: batch counts, next counts, and the
+        // debug-only bounded max truncated UTF-16 unit count, which is justified
+        // solely to verify the native safety split. The raw error is removed.
+        samsDebug.warn('embedding', 'embedding_webgpu_overflow_split', {
           batchSize: prefixedTexts.length,
-          maxTextLength: Math.max(...lengths),
           nextBatchSizes: [splitAt, prefixedTexts.length - splitAt],
-          error: err instanceof Error ? err.message : String(err),
+          ...debugOnly({ maxTruncatedUtf16Units: boundedMaxTextUnits(lengths) }),
         });
 
         const left = await this.executeDocumentBatchWithFallback(
-          pipe,
+          guard, token, pipe,
           prefixedTexts.slice(0, splitAt),
           lengths.slice(0, splitAt),
         );
         const right = await this.executeDocumentBatchWithFallback(
-          pipe,
+          guard, token, pipe,
           prefixedTexts.slice(splitAt),
           lengths.slice(splitAt),
         );
@@ -395,59 +621,137 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
   }
 
   /**
-   * Core embedding logic with timeout and circuit breaker.
+   * Core embedding logic with realm admission, timeout, and circuit breaker.
    */
   private async embed(text: string, prefix: string, timeoutMs: number): Promise<Float32Array | null> {
-    if (this.isCircuitBreakerOpen()) {
-      samsDebug.warn('embedding', 'Circuit breaker open — embedding skipped', {
-        disabledUntil: this.disabledUntil,
-        consecutiveFailures: this.consecutiveFailures,
-      });
-      return null;
-    }
+    const guard = getEmbeddingRealmGuard();
+
+    // §6.5 step 1 — pure terminal/ownership inspection and admission BEFORE any
+    // mutating breaker query, getPipeline(), pipelinePromise join, payload wait,
+    // factory, or pipe. Step 2 — a busy or terminal caller returns immediately
+    // and mutates nothing.
+    const admission = guard.admit(this.pipeline ? 'inference' : 'factory');
+    if (!admission.admitted) return null;
+    const token = admission.token;
 
     try {
-      const pipe = await this.getPipeline();
+      // §6.5 steps 3–4 — only the admitted owner inspects the breaker, and only
+      // it may perform the ordinary cooldown reset.
+      if (this.isCircuitBreakerOpenAdmitted()) {
+        // Site 10 — allowlisted rewrite: failure count plus bounded
+        // cooldown-remaining bucket. The absolute `disabledUntil` is removed.
+        samsDebug.warn('embedding', 'embedding_scalar_breaker_open', {
+          consecutiveFailures: this.consecutiveFailures,
+          cooldownRemainingBucket: cooldownRemainingBucket(this.cooldownRemaining()),
+        });
+        return null;
+      }
+
+      // §6.4 — the closed-world ownership interval begins BEFORE the first
+      // factory/ORT session construction and covers every later invocation, so
+      // binding happens at the start of the public operation rather than only
+      // during acquisition. Idempotent per realm.
+      await this.bindLoggingOwnership(guard, token);
+
+      const pipe = await this.getPipelineForOwner(guard, token);
       if (!pipe) {
-        samsDebug.warn('embedding', 'Pipeline unavailable — embedding skipped');
-        this.recordFailure();
+        if (guard.isTerminal()) return null;
+        // Site 11 — retained static: fixed template only.
+        samsDebug.warn('embedding', 'embedding_pipeline_unavailable');
+        // All-device acquisition exhaustion records exactly once, after the full
+        // device chain — not once per attempt (§6.7).
+        this.accountFailureOnce(guard, token);
+        return null;
+      }
+      if (guard.isTerminal()) return null;
+
+      guard.advancePhase(token, 'inference');
+      guard.attachOperationPipeline(token, pipe);
+
+      // §6.5 step 6 — object identity, integrity, NONE set/read-back, and exact
+      // directly imported ORT `env.logLevel === 'fatal'`, immediately before the
+      // invocation. Fails closed with exactly one accounted failure.
+      const ownership = await this.assertLoggingOwnership(guard);
+      if (!ownership.ok) {
+        samsDebug.warn('embedding', 'embedding_logging_ownership_failed', {
+          reason: ownership.reason, operation: token,
+        });
+        this.accountFailureOnce(guard, token);
         return null;
       }
 
       // Pre-truncate text — transformers.js v4 ignores max_length for feature-extraction
       const truncatedText = this.truncateDocumentText(text);
+      const context: ClassifierContext = {
+        kind: 'inference', attemptedDevice: null, activeDevice: this._activeDevice,
+      };
+      const started = Date.now();
 
-      // Race inference against timeout
-      const result = await Promise.race([
-        pipe(`${prefix}${truncatedText}`, { pooling: 'mean', normalize: true }),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+      // §6.5 step 7 — invoke, then attach handlers immediately. The guard's
+      // settlement handler is attached before the race below, so its terminal
+      // classification has already been applied when this code inspects it.
+      const settled = guard.observeSettlement(
+        token,
+        Promise.resolve(pipe(`${prefix}${truncatedText}`, { pooling: 'mean', normalize: true })),
+        context,
+      );
+
+      // Race inference against the existing timeout — placement preserved (§6.6).
+      const raced = await Promise.race([
+        settled,
+        new Promise<typeof TIMED_OUT>((resolve) => setTimeout(() => resolve(TIMED_OUT), timeoutMs)),
       ]);
 
-      if (result === null) {
-        // Timeout
-        samsDebug.warn('embedding', 'Embedding timed out', { timeoutMs, textLength: text.length });
-        this.recordFailure();
+      if (raced === TIMED_OUT) {
+        guard.notePublicTimeout(token);
+        this.accountFailureOnce(guard, token);
+        // Site 12 — allowlisted rewrite: timeout class/configured budget, opaque
+        // operation ID, duration bucket. `textLength` is removed as unnecessary.
+        samsDebug.warn('embedding', 'embedding_scalar_timeout', {
+          timeoutBudgetMs: timeoutMs, operation: token,
+          ...debugOnly({ durationBucket: durationBucket(Date.now() - started) }),
+        });
+        return null;
+      }
+
+      if (!raced.ok) {
+        if (guard.isTerminal()) {
+          // Exact classified WebGPU loss: realm terminal, no generic count.
+          return null;
+        }
+        this.accountFailureOnce(guard, token);
+        // Site 14 — allowlisted rewrite: finite classifier result, device,
+        // opaque IDs, failure count. The raw error and `textLength` are removed.
+        samsDebug.warn('embedding', 'embedding_scalar_inference_error', {
+          classification: 'generic', device: this._activeDevice, operation: token,
+          consecutiveFailures: this.consecutiveFailures,
+        });
         return null;
       }
 
       // Extract Float32Array from pipeline output
-      const data = result.data ?? result?.tolist?.()[0];
+      const result = raced.value as any;
+      const data = result?.data ?? result?.tolist?.()[0];
       if (!data) {
-        samsDebug.warn('embedding', 'Malformed pipeline output — no data extracted');
-        this.recordFailure();
+        // Site 13 — retained typed static: fixed reason only, no dimensions or
+        // raw result.
+        samsDebug.warn('embedding', 'embedding_malformed_output');
+        this.accountFailureOnce(guard, token);
         return null;
       }
+
+      // A late result from a fenced generation is never published (§6.9 step 5).
+      if (guard.isTerminal()) return null;
 
       const vec = data instanceof Float32Array ? data : new Float32Array(data);
       this.recordSuccess();
       return vec;
-    } catch (err) {
-      samsDebug.warn('embedding', 'Inference error', {
-        error: err instanceof Error ? err.message : String(err),
-        textLength: text.length,
-      });
-      this.recordFailure();
-      return null;
+    } finally {
+      // The provider will invoke no further opaque promise under this token.
+      // Ownership releases only if every promise it actually invoked has settled
+      // and the realm is non-terminal — so a never-settling operation retains
+      // the realm until process replacement (§6.5, §6.6).
+      guard.completeOperation(token);
     }
   }
 
@@ -469,6 +773,11 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
    * Circuit breaker applies per-batch: one failed batch = one failure count.
    * Timeout: capped affine formula — min(2000 + 500 * ceil(N/16), 8000).
    *
+   * CP-062: ONE admission token owns the entire batch operation — initial
+   * safety planning, every recursive max-buffer split, every sequential
+   * sub-batch Promise, and result assembly/discard. The token is never released
+   * or reacquired between planning levels or sub-batches.
+   *
    * @param texts - Array of raw text strings (no prefix — method prepends search_document:)
    * @returns Array of Float32Array | null, same length as input
    */
@@ -476,27 +785,48 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
     if (texts.length === 0) return [];
     if (texts.length === 1) return [await this.embedDocument(texts[0])];
 
-    // Safety clamp — callsites should already limit, but enforce ceiling here
-    if (texts.length > EMBEDDING_MAX_BATCH_SIZE) {
-      samsDebug.warn('embedding', 'Batch size clamped', { requested: texts.length, max: EMBEDDING_MAX_BATCH_SIZE });
-    }
-    const effectiveTexts = texts.length > EMBEDDING_MAX_BATCH_SIZE
-      ? texts.slice(0, EMBEDDING_MAX_BATCH_SIZE)
-      : texts;
-
-    if (this.isCircuitBreakerOpen()) {
-      samsDebug.warn('embedding', 'Circuit breaker open — batch embedding skipped', {
-        batchSize: effectiveTexts.length,
-      });
-      return texts.map(() => null);  // Return null for ALL original texts
-    }
+    const guard = getEmbeddingRealmGuard();
+    const admission = guard.admit(this.pipeline ? 'inference' : 'factory');
+    if (!admission.admitted) return texts.map(() => null);
+    const token = admission.token;
 
     try {
-      const pipe = await this.getPipeline();
+      // Safety clamp — callsites should already limit, but enforce ceiling here
+      if (texts.length > EMBEDDING_MAX_BATCH_SIZE) {
+        // Site 15 — allowlisted rewrite: requested and maximum ITEM counts only.
+        // These are scheduler/provider bounds, not content lengths.
+        samsDebug.warn('embedding', 'embedding_batch_size_clamped', {
+          requested: texts.length, max: EMBEDDING_MAX_BATCH_SIZE,
+        });
+      }
+      const effectiveTexts = texts.length > EMBEDDING_MAX_BATCH_SIZE
+        ? texts.slice(0, EMBEDDING_MAX_BATCH_SIZE)
+        : texts;
+
+      if (this.isCircuitBreakerOpenAdmitted()) {
+        // Site 16 — allowlisted rewrite: effective item count, failure count,
+        // bounded cooldown-remaining bucket. No absolute time.
+        samsDebug.warn('embedding', 'embedding_batch_breaker_open', {
+          batchSize: effectiveTexts.length,
+          consecutiveFailures: this.consecutiveFailures,
+          cooldownRemainingBucket: cooldownRemainingBucket(this.cooldownRemaining()),
+        });
+        return texts.map(() => null);  // Return null for ALL original texts
+      }
+
+      // §6.4 — bind before any invocation, not only during acquisition.
+      await this.bindLoggingOwnership(guard, token);
+
+      const pipe = await this.getPipelineForOwner(guard, token);
       if (!pipe) {
-        this.recordFailure();
+        if (guard.isTerminal()) return texts.map(() => null);
+        this.accountFailureOnce(guard, token);
         return texts.map(() => null);
       }
+      if (guard.isTerminal()) return texts.map(() => null);
+
+      guard.advancePhase(token, 'inference');
+      guard.attachOperationPipeline(token, pipe);
 
       const vectors: (Float32Array | null)[] = [];
 
@@ -504,20 +834,52 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
       const plannedBatches = this.planDocumentBatches(truncatedTexts);
 
       if (this.isWebGpuActive() && plannedBatches.length > 1) {
-        samsDebug.info('embedding', 'WebGPU batch split for safe inference', {
+        // Site 17 — allowlisted rewrite: requested/planned item counts, fixed
+        // char budget, and the debug-only bounded max truncated UTF-16 unit
+        // count, justified solely to verify the `N × longest` planner decision.
+        samsDebug.info('embedding', 'embedding_webgpu_planned_split', {
           requestedBatchSize: effectiveTexts.length,
           plannedBatchSizes: plannedBatches.map(batch => batch.texts.length),
-          maxTextLength: Math.max(...truncatedTexts.map(text => text.length), 0),
           charBudget: WEBGPU_BATCH_CHAR_BUDGET,
+          ...debugOnly({
+            maxTruncatedUtf16Units: boundedMaxTextUnits(truncatedTexts.map(text => text.length)),
+          }),
         });
       }
 
-      for (const batch of plannedBatches) {
-        const batchVectors = await this.executeDocumentBatchWithFallback(pipe, batch.texts, batch.lengths);
-        for (const vector of batchVectors) {
-          vectors.push(vector);
+      try {
+        for (const batch of plannedBatches) {
+          // Sequential only: the next sub-batch is invoked only after the
+          // previous sub-batch's opaque Promise has settled (§6.5).
+          const batchVectors = await this.executeDocumentBatchWithFallback(
+            guard, token, pipe, batch.texts, batch.lengths,
+          );
+          for (const vector of batchVectors) {
+            vectors.push(vector);
+          }
         }
+      } catch (err) {
+        if (guard.isTerminal()) {
+          // Exact device loss or generic operational batch failure returns
+          // original-length all-null and discards partial split results (C-07).
+          return texts.map(() => null);
+        }
+        this.accountFailureOnce(guard, token);
+        // Site 18 — allowlisted rewrite: finite classifier result, active
+        // device, item count, opaque IDs, failure count. The raw error is
+        // removed and no input length appears.
+        samsDebug.warn('embedding', 'embedding_batch_inference_error', {
+          classification: 'generic',
+          activeDevice: this._activeDevice,
+          batchSize: effectiveTexts.length,
+          operation: token,
+          consecutiveFailures: this.consecutiveFailures,
+        });
+        void err;
+        return texts.map(() => null);
       }
+
+      if (guard.isTerminal()) return texts.map(() => null);
 
       // If we clamped, pad remaining positions with null
       while (vectors.length < texts.length) {
@@ -526,14 +888,8 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
 
       this.recordSuccess();
       return vectors;
-    } catch (err) {
-      samsDebug.warn('embedding', 'Batch inference error', {
-        error: err instanceof Error ? err.message : String(err),
-        batchSize: effectiveTexts.length,
-        activeDevice: this.activeDevice,
-      });
-      this.recordFailure();
-      return texts.map(() => null);
+    } finally {
+      guard.completeOperation(token);
     }
   }
 }

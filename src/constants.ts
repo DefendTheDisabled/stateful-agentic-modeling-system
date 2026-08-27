@@ -170,6 +170,32 @@ export const EMBEDDING_BATCH_SIZE = 64;
  */
 export const EMBEDDING_MAX_BATCH_SIZE = 128;
 
+/**
+ * CP-062 §6.15 — ownership-watchdog initialization deadline, armed at token
+ * acquisition and covering the `factory` and `warmup` phases, for which no
+ * timeout exists anywhere in SAMS.
+ *
+ * ⚠ PROVISIONAL. This value is an estimate, not a measurement. It reasons from
+ * a ~137MB model download over an arbitrary link plus unbounded ORT session
+ * construction. CP-062 §15.2 step 17a requires it to be replaced with a value
+ * derived from measured cached and uncached cold starts, with recorded margin,
+ * before release. Until then no document or report may present it as
+ * evidence-derived.
+ *
+ * This is a NOTIFICATION deadline, not an operation deadline (DD-04): it never
+ * cancels, resolves, or breaker-counts the operation it observes.
+ */
+export const EMBEDDING_INIT_UNAVAILABLE_MS = 1_800_000;
+
+/**
+ * CP-062 §6.15 — ownership-watchdog stall deadline, measured from the existing
+ * first-stage inference timeout rather than from call start, so it never races
+ * normal slow inference. Shorter than the initialization deadline because by
+ * this point the operation is already known to be late, which is why the
+ * reschedule shortens rather than extends (§6.6.1 step 3).
+ */
+export const EMBEDDING_STALL_UNAVAILABLE_MS = 120_000;
+
 // ─── Read/Search Path Parameters (Module 4, §5) ─────────────
 
 /** RRF K-constant for FTS5 keyword source (§5.2) */

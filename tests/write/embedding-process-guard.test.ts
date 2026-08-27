@@ -1,0 +1,1454 @@
+/**
+ * Tests — CP-062 embedding realm guard
+ *
+ * Covers §12.1 (G-01…G-11), §12.3 (classifier and hostile objects), §12.4
+ * (concrete-generation / no-release), the deterministic half of §12.5 (module
+ * ownership and logging guard), and §12.10's watchdog rows V-01…V-08.
+ *
+ * Run only through CP-064's supervised entrypoint:
+ *   bun run test -- tests/write/embedding-process-guard.test.ts
+ * Raw `bun test` fails closed.
+ */
+
+import { describe, test, expect } from 'bun:test';
+import {
+  EmbeddingRealmGuard,
+  classifyEmbeddingError,
+  getEmbeddingRealmGuard,
+  peekEmbeddingRealmGuardEnvelope,
+  EMBEDDING_REALM_GUARD_SYMBOL_KEY,
+  RUNTIME_READINESS_SYMBOL_KEY,
+  type ClassifierContext,
+  type GuardSeams,
+  type GuardTimerHandle,
+} from '../../src/write/embedding-process-guard.js';
+import {
+  EMBEDDING_INIT_UNAVAILABLE_MS,
+  EMBEDDING_STALL_UNAVAILABLE_MS,
+} from '../../src/constants.js';
+
+// ─── Deterministic seams ─────────────────────────────────────
+
+interface FakeTimer {
+  handle: GuardTimerHandle;
+  callback: () => void;
+  dueAt: number;
+  cleared: boolean;
+}
+
+/**
+ * Instrumented timer seam. V-02/V-03 assert clear-before-set ordering and the
+ * exact `clearTimeout`/`setTimeout` call counts through this, never through
+ * handle-object identity — asserting `oldHandle === newHandle` is itself a
+ * failure (§11.3 item 31) because it can only be satisfied by failing to cancel.
+ */
+class TimerSeam {
+  now = 1_000_000;
+  /** Ordered log of every timer operation, for clear-before-set proofs. */
+  readonly ops: string[] = [];
+  private readonly timers: FakeTimer[] = [];
+  private nextId = 1;
+
+  seams(): Partial<GuardSeams> {
+    return {
+      now: () => this.now,
+      setTimeout: (callback: () => void, ms: number): GuardTimerHandle => {
+        const handle: GuardTimerHandle = { } as GuardTimerHandle;
+        (handle as Record<string, unknown>).__id = this.nextId++;
+        this.ops.push('set');
+        this.timers.push({ handle, callback, dueAt: this.now + ms, cleared: false });
+        return handle;
+      },
+      clearTimeout: (handle: GuardTimerHandle): void => {
+        this.ops.push('clear');
+        const timer = this.timers.find(candidate => candidate.handle === handle);
+        if (timer) timer.cleared = true;
+      },
+    };
+  }
+
+  get setCount(): number { return this.ops.filter(op => op === 'set').length; }
+  get clearCount(): number { return this.ops.filter(op => op === 'clear').length; }
+
+  liveCount(): number {
+    return this.timers.filter(timer => !timer.cleared).length;
+  }
+
+  /** Advance the clock and run every callback that has come due, in order. */
+  advance(ms: number): void {
+    this.now += ms;
+    for (const timer of [...this.timers]) {
+      if (!timer.cleared && timer.dueAt <= this.now) {
+        timer.cleared = true;
+        timer.callback();
+      }
+    }
+  }
+
+  /** Run a callback that was queued before its handle was cleared (V-04). */
+  fireEvenIfCleared(index: number): void {
+    this.timers[index]!.callback();
+  }
+}
+
+function freshGuard(seams?: Partial<GuardSeams>): EmbeddingRealmGuard {
+  const guard = getEmbeddingRealmGuard();
+  guard.resetForTests(seams);
+  return guard;
+}
+
+const INFERENCE_WEBGPU: ClassifierContext = {
+  kind: 'inference',
+  attemptedDevice: null,
+  activeDevice: 'webgpu',
+};
+
+/** A promise plus its resolvers, for deterministic settlement control. */
+function deferred<T>(): { promise: Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void } {
+  let resolve!: (v: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+/** Let every already-queued microtask drain. */
+const drain = async (): Promise<void> => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); };
+
+/**
+ * Strip comments so a source-scanning assertion tests USE, not MENTION.
+ *
+ * This distinction is load-bearing rather than cosmetic. The guard's doc
+ * comments deliberately state that it uses no `FinalizationRegistry` and
+ * coordinates no `Worker`, so a predicate applied to raw text reports the exact
+ * opposite of the truth — and would equally pass a source that mentioned a
+ * construct in a comment while using it in code. Every source-scanning
+ * assertion in the CP-062 suites goes through this.
+ */
+function codeOnly(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/(^|[^:])\/\/.*$/gm, '$1');
+}
+
+// ─── §12.1 Realm state and provider instances ────────────────
+
+describe('CP-062 §12.1 — realm state and provider instances', () => {
+  test('G-01 first import/provider: shared versioned guard, unconfigured→idle', () => {
+    const guard = freshGuard();
+    expect(guard.getState()).toBe('unconfigured');
+    expect(guard.descriptor).toBe('dtd.sams.embedding-realm-guard');
+    expect(guard.contractVersion).toBe(1);
+    guard.configure();
+    expect(guard.getState()).toBe('idle');
+  });
+
+  test('G-02 duplicate module resolution returns the same guard object', () => {
+    const first = getEmbeddingRealmGuard();
+    const second = getEmbeddingRealmGuard();
+    expect(second).toBe(first);
+    const envelope = peekEmbeddingRealmGuardEnvelope() as { descriptor: string; version: number; guard: unknown };
+    expect(envelope.descriptor).toBe('dtd.sams.embedding-realm-guard');
+    expect(envelope.version).toBe(1);
+    expect(envelope.guard).toBe(first);
+    // The envelope is frozen, so a second module copy cannot mutate the contract.
+    expect(Object.isFrozen(envelope)).toBe(true);
+  });
+
+  test('G-02 the guard key never aliases CP-061 runtime readiness (§11.3 item 28)', () => {
+    expect(EMBEDDING_REALM_GUARD_SYMBOL_KEY).not.toBe(RUNTIME_READINESS_SYMBOL_KEY);
+    expect(Symbol.for(EMBEDDING_REALM_GUARD_SYMBOL_KEY))
+      .not.toBe(Symbol.for(RUNTIME_READINESS_SYMBOL_KEY));
+    // The readiness key must be untouched by guard resolution.
+    const readiness = (globalThis as Record<symbol, unknown>)[Symbol.for(RUNTIME_READINESS_SYMBOL_KEY)];
+    getEmbeddingRealmGuard();
+    expect((globalThis as Record<symbol, unknown>)[Symbol.for(RUNTIME_READINESS_SYMBOL_KEY)]).toBe(readiness);
+  });
+
+  test('G-03 two providers before terminal operate serially; no healthy strong retention', () => {
+    const guard = freshGuard();
+    const pipelineA = { id: 'a' };
+    const pipelineB = { id: 'b' };
+    const genA = guard.openGeneration();
+    const genB = guard.openGeneration();
+    guard.noteAttemptedDevice(genA, 'webgpu');
+    guard.registerGeneration(genA, pipelineA, 'webgpu');
+    guard.noteAttemptedDevice(genB, 'webgpu');
+    guard.registerGeneration(genB, pipelineB, 'webgpu');
+
+    expect(guard.getLiveGenerationCount()).toBe(2);
+    // Weak entries only — terminal retention is empty while healthy (§6.11).
+    expect(guard.getTerminalRetainedCount()).toBe(0);
+    expect(guard.isTerminallyRetained(pipelineA)).toBe(false);
+
+    const first = guard.admit('inference', genA);
+    expect(first.admitted).toBe(true);
+    guard.completeOperation((first as { token: number }).token);
+    const second = guard.admit('inference', genB);
+    expect(second.admitted).toBe(true);
+  });
+
+  test('G-04 one owner; every nonowner returns a refusal with no side effect', () => {
+    const guard = freshGuard();
+    const owner = guard.admit('inference');
+    expect(owner.admitted).toBe(true);
+
+    const background = guard.admit('inference');
+    const foreground = guard.admit('factory');
+    expect(background).toEqual({ admitted: false, refusal: 'busy' });
+    expect(foreground).toEqual({ admitted: false, refusal: 'busy' });
+
+    // The refused calls neither replaced the owner nor armed a second watchdog.
+    expect(guard.owns((owner as { token: number }).token)).toBe(true);
+    expect(guard.getWatchdogEpochCounter()).toBe(1);
+  });
+
+  test('G-05 generic warmup fallback unregisters the failed generation', () => {
+    const guard = freshGuard();
+    const pipeline = { id: 'warm-fail' };
+    const generation = guard.openGeneration();
+    guard.noteAttemptedDevice(generation, 'dml');
+    guard.registerGeneration(generation, pipeline, 'dml');
+    expect(guard.getLiveGenerationCount()).toBe(1);
+
+    guard.unregisterGeneration(generation);
+    expect(guard.getLiveGenerationCount()).toBe(0);
+    expect(guard.getTerminalRetainedCount()).toBe(0);
+  });
+
+  test('G-06 dead weak entries are pruned opportunistically, with no finalizer', () => {
+    let alive = true;
+    const guard = freshGuard({
+      weakRef: <T extends object>(target: T) => ({ deref: () => (alive ? target : undefined) }),
+    });
+    const generation = guard.openGeneration();
+    guard.noteAttemptedDevice(generation, 'webgpu');
+    guard.registerGeneration(generation, { id: 'collected' }, 'webgpu');
+    expect(guard.getLiveGenerationCount()).toBe(1);
+
+    alive = false;
+    expect(guard.pruneDeadGenerations()).toBe(1);
+    expect(guard.getLiveGenerationCount()).toBe(0);
+  });
+
+  test('G-07 terminal promotes every live pipeline plus the current direct reference', () => {
+    const guard = freshGuard();
+    const pipelineA = { id: 'a' };
+    const pipelineB = { id: 'b' };
+    const current = { id: 'current' };
+    const genA = guard.openGeneration();
+    const genB = guard.openGeneration();
+    guard.noteAttemptedDevice(genA, 'webgpu');
+    guard.registerGeneration(genA, pipelineA, 'webgpu');
+    guard.noteAttemptedDevice(genB, 'webgpu');
+    guard.registerGeneration(genB, pipelineB, 'webgpu');
+
+    const admission = guard.admit('inference', genA);
+    const token = (admission as { token: number }).token;
+    guard.attachOperationPipeline(token, current);
+
+    guard.enterTerminal('device_lost_bracketed', token);
+
+    expect(guard.isTerminal()).toBe(true);
+    expect(guard.getTerminalReason()).toBe('webgpu_device_lost');
+    expect(guard.isTerminallyRetained(pipelineA)).toBe(true);
+    expect(guard.isTerminallyRetained(pipelineB)).toBe(true);
+    expect(guard.isTerminallyRetained(current)).toBe(true);
+    expect(guard.getTerminalRetainedCount()).toBe(3);
+    // Every generation is fenced; late publication is rejected.
+    expect(guard.describeGenerations().every(row => row.state === 'fenced')).toBe(true);
+    expect(guard.isGenerationFenced(genA)).toBe(true);
+  });
+
+  test('G-08 a weak target already dead at terminal is reported as uncontrollable only', () => {
+    const live = { id: 'live' };
+    const dead = { id: 'dead' };
+    let deadAlive = true;
+    const guard = freshGuard({
+      weakRef: <T extends object>(target: T) => ({
+        deref: () => ((target as unknown) === dead && !deadAlive ? undefined : target),
+      }),
+    });
+    const genLive = guard.openGeneration();
+    const genDead = guard.openGeneration();
+    guard.noteAttemptedDevice(genLive, 'webgpu');
+    guard.registerGeneration(genLive, live, 'webgpu');
+    guard.noteAttemptedDevice(genDead, 'webgpu');
+    guard.registerGeneration(genDead, dead, 'webgpu');
+
+    deadAlive = false;
+    guard.enterTerminal('webgpu_device_lost');
+
+    // The dead target is pruned before promotion, so it makes no false retention
+    // claim and no dispose/release is attempted on it.
+    expect(guard.isTerminallyRetained(live)).toBe(true);
+    expect(guard.isTerminallyRetained(dead)).toBe(false);
+    expect(guard.getTerminalRetainedCount()).toBe(1);
+  });
+
+  test('G-09 a provider constructed after terminal is refused before any work', () => {
+    const guard = freshGuard();
+    guard.enterTerminal('dxgi_error_device_hung');
+    expect(guard.admit('factory')).toEqual({ admitted: false, refusal: 'terminal' });
+    expect(guard.admit('inference')).toEqual({ admitted: false, refusal: 'terminal' });
+  });
+
+  test('G-10 child/test reset clears the watchdog handle and the availability condition', () => {
+    const timers = new TimerSeam();
+    const guard = freshGuard(timers.seams());
+    const admission = guard.admit('factory');
+    const token = (admission as { token: number }).token;
+    timers.advance(EMBEDDING_INIT_UNAVAILABLE_MS);
+    expect(guard.getDeclaredUnavailability()).not.toBeNull();
+    void token;
+
+    guard.resetForTests();
+    expect(guard.hasLiveWatchdogHandle()).toBe(false);
+    expect(guard.describeWatchdogSlot()).toBeNull();
+    expect(guard.getDeclaredUnavailability()).toBeNull();
+    expect(guard.getState()).toBe('unconfigured');
+  });
+
+  test('G-10 reset is unreachable outside the supervised test realm', () => {
+    const guard = freshGuard();
+    const prior = process.env.SAMS_TEST_PROCESS;
+    delete process.env.SAMS_TEST_PROCESS;
+    try {
+      expect(() => guard.resetForTests()).toThrow(/supervised test realm/);
+    } finally {
+      if (prior === undefined) delete process.env.SAMS_TEST_PROCESS;
+      else process.env.SAMS_TEST_PROCESS = prior;
+    }
+  });
+
+  test('G-10 the reset is not part of the package public surface', async () => {
+    const publicApi = await import('../../src/index.js') as Record<string, unknown>;
+    expect(publicApi.getEmbeddingRealmGuard).toBeUndefined();
+    expect(publicApi.EmbeddingRealmGuard).toBeUndefined();
+  });
+
+  test('G-11 guard source uses no FinalizationRegistry and stores no healthy strong pipeline', async () => {
+    const source = await Bun.file(
+      new URL('../../src/write/embedding-process-guard.ts', import.meta.url),
+    ).text();
+
+    // Calibrate the instrument before trusting its result. Pass a positive and a
+    // confusable negative — a real use and a comment mentioning the same
+    // construct — and require OPPOSITE results. Resemblance is what tests
+    // discrimination; silence proves nothing.
+    expect(codeOnly('const r = new FinalizationRegistry(cb);')).toContain('FinalizationRegistry');
+    expect(codeOnly('// SAMS uses no FinalizationRegistry anywhere')).not.toContain('FinalizationRegistry');
+    expect(codeOnly('/* coordinates no Worker */')).not.toContain('Worker');
+
+    const code = codeOnly(source);
+    expect(code).not.toContain('FinalizationRegistry');
+    // Every healthy registration goes through the weak-ref seam.
+    expect(/ref:\s*this\.seams\.weakRef\(/.test(code)).toBe(true);
+    // Strong retention exists in exactly one place, and it is terminal only.
+    const strongPushes = code.match(/terminalRetainedPipelines\.push\(/g) ?? [];
+    expect(strongPushes.length).toBe(2); // live generations + current direct reference
+  });
+
+  test('an incompatible existing realm value fails closed and is never replaced', () => {
+    const key = Symbol.for(EMBEDDING_REALM_GUARD_SYMBOL_KEY);
+    const host = globalThis as Record<symbol, unknown>;
+    const saved = host[key];
+    const hostile = Object.freeze({ descriptor: 'someone-elses-guard', version: 99 });
+    host[key] = hostile;
+    try {
+      const guard = getEmbeddingRealmGuard();
+      expect(guard.isIncompatible()).toBe(true);
+      // Fail-closed generic-null before any factory/pipe work.
+      expect(guard.admit('factory')).toEqual({ admitted: false, refusal: 'guard_incompatible' });
+      // The existing value is neither replaced nor merged.
+      expect(host[key]).toBe(hostile);
+    } finally {
+      host[key] = saved;
+    }
+  });
+});
+
+// ─── §12.3 Classifier and hostile objects ────────────────────
+
+describe('CP-062 §12.3 — exact classifier', () => {
+  const SIGNALS = [
+    ['[Device] is lost', 'device_lost_bracketed'],
+    ['WebGPU device lost', 'webgpu_device_lost'],
+    ['DXGI_ERROR_DEVICE_HUNG', 'dxgi_error_device_hung'],
+    ['DXGI_ERROR_DEVICE_REMOVED', 'dxgi_error_device_removed'],
+    ['DXGI_ERROR_DEVICE_RESET', 'dxgi_error_device_reset'],
+    ['0x887A0005', 'hresult_887a0005'],
+    ['0x887A0006', 'hresult_887a0006'],
+    ['0x887A0007', 'hresult_887a0007'],
+  ] as const;
+
+  test('1. every fixed signal matches only under exact WebGPU context', () => {
+    for (const [text, id] of SIGNALS) {
+      // (a) construction/warmup with attemptedDevice === 'webgpu'
+      expect(classifyEmbeddingError(new Error(text), {
+        kind: 'construction', attemptedDevice: 'webgpu', activeDevice: null,
+      })).toEqual({ kind: 'webgpu_device_lost', signal: id });
+      expect(classifyEmbeddingError(new Error(text), {
+        kind: 'warmup', attemptedDevice: 'webgpu', activeDevice: null,
+      })).toEqual({ kind: 'webgpu_device_lost', signal: id });
+      // (b) inference on a bound webgpu pipeline
+      expect(classifyEmbeddingError(new Error(text), INFERENCE_WEBGPU))
+        .toEqual({ kind: 'webgpu_device_lost', signal: id });
+
+      // The same text under every other context stays generic.
+      for (const device of ['cpu', 'dml', 'cuda', 'unknown']) {
+        expect(classifyEmbeddingError(new Error(text), {
+          kind: 'construction', attemptedDevice: device, activeDevice: null,
+        })).toEqual({ kind: 'generic' });
+        expect(classifyEmbeddingError(new Error(text), {
+          kind: 'inference', attemptedDevice: null, activeDevice: device,
+        })).toEqual({ kind: 'generic' });
+      }
+      // Missing context is generic.
+      expect(classifyEmbeddingError(new Error(text), {
+        kind: 'inference', attemptedDevice: null, activeDevice: null,
+      })).toEqual({ kind: 'generic' });
+      // Conflicting context is generic even though the active device is webgpu.
+      expect(classifyEmbeddingError(new Error(text), {
+        kind: 'inference', attemptedDevice: 'dml', activeDevice: 'webgpu',
+      })).toEqual({ kind: 'generic' });
+    }
+  });
+
+  test('1. a closed gate returns generic WITHOUT inspecting the error', () => {
+    let reads = 0;
+    const hostile = { get message() { reads++; return '[Device] is lost'; } };
+    expect(classifyEmbeddingError(hostile, {
+      kind: 'inference', attemptedDevice: null, activeDevice: 'cpu',
+    })).toEqual({ kind: 'generic' });
+    expect(reads).toBe(0);
+  });
+
+  test('2. `[Device] is lost` matches inside, at the beginning, and at the end', () => {
+    const inside = 'ORT session run failed: [Device] is lost after TDR; see logs';
+    const start = '[Device] is lost';
+    const end = 'runtime error — [Device] is lost';
+    for (const text of [inside, start, end]) {
+      expect(classifyEmbeddingError(new Error(text), INFERENCE_WEBGPU))
+        .toEqual({ kind: 'webgpu_device_lost', signal: 'device_lost_bracketed' });
+    }
+  });
+
+  test('3. case variants, lookalikes, and trim-requiring strings remain generic', () => {
+    const variants = [
+      '[device] is lost',
+      '[DEVICE] IS LOST',
+      '[Device]  is lost',      // double space
+      '[Device]\u00a0is lost',  // non-breaking space
+      'dxgi_error_device_hung',
+      '0x887a0005',             // lowercase hex
+      '[Device] is  lost',
+      '[Dеvice] is lost',       // Cyrillic е lookalike
+    ];
+    for (const text of variants) {
+      expect(classifyEmbeddingError(new Error(text), INFERENCE_WEBGPU)).toEqual({ kind: 'generic' });
+    }
+  });
+
+  test('4. a signal split across name/message or across cause levels never matches', () => {
+    const split = new Error('is lost');
+    split.name = '[Device]';
+    expect(classifyEmbeddingError(split, INFERENCE_WEBGPU)).toEqual({ kind: 'generic' });
+
+    const outer = new Error('[Device] is');
+    (outer as { cause?: unknown }).cause = new Error(' lost');
+    expect(classifyEmbeddingError(outer, INFERENCE_WEBGPU)).toEqual({ kind: 'generic' });
+  });
+
+  test('5. root primitive strings inspect; other primitives are ignored without coercion', () => {
+    expect(classifyEmbeddingError('[Device] is lost', INFERENCE_WEBGPU))
+      .toEqual({ kind: 'webgpu_device_lost', signal: 'device_lost_bracketed' });
+    for (const value of [null, undefined, 42, 10n, true, false, Symbol('[Device] is lost')]) {
+      expect(classifyEmbeddingError(value, INFERENCE_WEBGPU)).toEqual({ kind: 'generic' });
+    }
+    // A hostile toString/valueOf is never invoked.
+    let coerced = 0;
+    const hostile = {
+      toString() { coerced++; return '[Device] is lost'; },
+      valueOf() { coerced++; return '[Device] is lost'; },
+      [Symbol.toPrimitive]() { coerced++; return '[Device] is lost'; },
+    };
+    expect(classifyEmbeddingError(hostile, INFERENCE_WEBGPU)).toEqual({ kind: 'generic' });
+    expect(coerced).toBe(0);
+  });
+
+  test('6. depths 0–4 are inspected in root→cause and name→message order; depth 5+ ignored', () => {
+    const chain = (depth: number): Error => {
+      const root = new Error('level 0');
+      let current = root;
+      for (let index = 1; index <= depth; index++) {
+        const next = new Error(index === depth ? '[Device] is lost' : `level ${index}`);
+        (current as { cause?: unknown }).cause = next;
+        current = next;
+      }
+      return root;
+    };
+    for (let depth = 0; depth <= 4; depth++) {
+      const error = depth === 0 ? new Error('[Device] is lost') : chain(depth);
+      expect(classifyEmbeddingError(error, INFERENCE_WEBGPU))
+        .toEqual({ kind: 'webgpu_device_lost', signal: 'device_lost_bracketed' });
+    }
+    expect(classifyEmbeddingError(chain(5), INFERENCE_WEBGPU)).toEqual({ kind: 'generic' });
+
+    // name is read before message.
+    const ordered = new Error('DXGI_ERROR_DEVICE_HUNG');
+    ordered.name = '[Device] is lost';
+    expect(classifyEmbeddingError(ordered, INFERENCE_WEBGPU))
+      .toEqual({ kind: 'webgpu_device_lost', signal: 'device_lost_bracketed' });
+  });
+
+  test('7. per-field cap: a signal ending exactly at unit 2048 matches; beyond it does not', () => {
+    const signal = '[Device] is lost';
+    const endingAt2048 = 'x'.repeat(2048 - signal.length) + signal;
+    expect(endingAt2048.length).toBe(2048);
+    expect(classifyEmbeddingError(endingAt2048, INFERENCE_WEBGPU))
+      .toEqual({ kind: 'webgpu_device_lost', signal: 'device_lost_bracketed' });
+
+    const beginningAt2048 = 'x'.repeat(2048) + signal;
+    expect(classifyEmbeddingError(beginningAt2048, INFERENCE_WEBGPU)).toEqual({ kind: 'generic' });
+
+    // Straddling the boundary by one unit does not match.
+    const straddling = 'x'.repeat(2048 - signal.length + 1) + signal;
+    expect(classifyEmbeddingError(straddling, INFERENCE_WEBGPU)).toEqual({ kind: 'generic' });
+  });
+
+  test('7. aggregate cap: exhaustion at 8192 prevents every later field/cause read', () => {
+    // Four causes of 2048 units each consume the entire 8192 aggregate budget.
+    const filler = (): Error => {
+      const error = new Error('y'.repeat(2048));
+      error.name = '';
+      return error;
+    };
+    const root = filler();
+    let current: Error = root;
+    for (let index = 0; index < 3; index++) {
+      const next = filler();
+      (current as { cause?: unknown }).cause = next;
+      current = next;
+    }
+    // A fifth level would hold the signal, but the aggregate is already spent —
+    // and depth 4 is the last eligible level in any case.
+    const beyond = new Error('[Device] is lost');
+    (current as { cause?: unknown }).cause = beyond;
+    expect(classifyEmbeddingError(root, INFERENCE_WEBGPU)).toEqual({ kind: 'generic' });
+
+    // Aggregate consumption stopping exactly at 8192 still permits an
+    // ending-boundary match inside the last inspected field.
+    const signal = '[Device] is lost';
+    const lastField = 'z'.repeat(2048 - signal.length) + signal;
+    const a = new Error('y'.repeat(2048)); a.name = '';
+    const b = new Error('y'.repeat(2048)); b.name = '';
+    const c = new Error('y'.repeat(2048)); c.name = '';
+    const d = new Error(lastField); d.name = '';
+    (a as { cause?: unknown }).cause = b;
+    (b as { cause?: unknown }).cause = c;
+    (c as { cause?: unknown }).cause = d;
+    expect(classifyEmbeddingError(a, INFERENCE_WEBGPU))
+      .toEqual({ kind: 'webgpu_device_lost', signal: 'device_lost_bracketed' });
+  });
+
+  test('8. caps count inspected units including unmatched text; empty strings consume zero', () => {
+    // Three empty name fields consume nothing, so the signal at depth 3 is still
+    // reachable inside the aggregate budget.
+    const make = (message: string): Error => { const e = new Error(message); e.name = ''; return e; };
+    const root = make('');
+    const one = make('');
+    const two = make('');
+    const three = make('[Device] is lost');
+    (root as { cause?: unknown }).cause = one;
+    (one as { cause?: unknown }).cause = two;
+    (two as { cause?: unknown }).cause = three;
+    expect(classifyEmbeddingError(root, INFERENCE_WEBGPU))
+      .toEqual({ kind: 'webgpu_device_lost', signal: 'device_lost_bracketed' });
+  });
+
+  test('9. cyclic, self, and mutual causes terminate through identity tracking', () => {
+    const selfRef = new Error('loop');
+    (selfRef as { cause?: unknown }).cause = selfRef;
+    expect(classifyEmbeddingError(selfRef, INFERENCE_WEBGPU)).toEqual({ kind: 'generic' });
+
+    const left = new Error('left');
+    const right = new Error('right');
+    (left as { cause?: unknown }).cause = right;
+    (right as { cause?: unknown }).cause = left;
+    expect(classifyEmbeddingError(left, INFERENCE_WEBGPU)).toEqual({ kind: 'generic' });
+
+    // A node is not re-read: counting reads on a self-referential cause proves it.
+    let messageReads = 0;
+    const counted: Record<string, unknown> = {
+      get name() { return 'E'; },
+      get message() { messageReads++; return 'nothing here'; },
+    };
+    counted.cause = counted;
+    expect(classifyEmbeddingError(counted, INFERENCE_WEBGPU)).toEqual({ kind: 'generic' });
+    expect(messageReads).toBe(1);
+  });
+
+  test('10. throwing getters and revoked/hostile proxies are absent fields, not aborts', () => {
+    const throwing = {
+      get name() { throw new Error('hostile name'); },
+      get message() { throw new Error('hostile message'); },
+      get cause() { throw new Error('hostile cause'); },
+    };
+    expect(classifyEmbeddingError(throwing, INFERENCE_WEBGPU)).toEqual({ kind: 'generic' });
+
+    // A throwing `name` does not prevent `message` from matching.
+    const partial = {
+      get name(): string { throw new Error('nope'); },
+      get message(): string { return '[Device] is lost'; },
+    };
+    expect(classifyEmbeddingError(partial, INFERENCE_WEBGPU))
+      .toEqual({ kind: 'webgpu_device_lost', signal: 'device_lost_bracketed' });
+
+    const revocable = Proxy.revocable({ message: '[Device] is lost' }, {});
+    revocable.revoke();
+    expect(classifyEmbeddingError(revocable.proxy, INFERENCE_WEBGPU)).toEqual({ kind: 'generic' });
+
+    const trapping = new Proxy({}, { get() { throw new Error('trap'); } });
+    expect(classifyEmbeddingError(trapping, INFERENCE_WEBGPU)).toEqual({ kind: 'generic' });
+
+    // No enumeration, spread, or serialization occurs.
+    let ownKeys = 0;
+    const enumerationProbe = new Proxy({ message: '[Device] is lost' }, {
+      ownKeys(target) { ownKeys++; return Reflect.ownKeys(target); },
+    });
+    classifyEmbeddingError(enumerationProbe, INFERENCE_WEBGPU);
+    expect(ownKeys).toBe(0);
+  });
+
+  test('11. fixed signal ordering is deterministic when one string holds several', () => {
+    const both = new Error('WebGPU device lost and also [Device] is lost');
+    // `[Device] is lost` precedes `WebGPU device lost` in the fixed order.
+    expect(classifyEmbeddingError(both, INFERENCE_WEBGPU))
+      .toEqual({ kind: 'webgpu_device_lost', signal: 'device_lost_bracketed' });
+
+    const dxgi = new Error('DXGI_ERROR_DEVICE_RESET (0x887A0007) and DXGI_ERROR_DEVICE_HUNG');
+    expect(classifyEmbeddingError(dxgi, INFERENCE_WEBGPU))
+      .toEqual({ kind: 'webgpu_device_lost', signal: 'dxgi_error_device_hung' });
+
+    // Traversal order beats signal order: a later signal in an earlier field wins.
+    const earlierField = new Error('[Device] is lost');
+    earlierField.name = 'DXGI_ERROR_DEVICE_HUNG';
+    expect(classifyEmbeddingError(earlierField, INFERENCE_WEBGPU))
+      .toEqual({ kind: 'webgpu_device_lost', signal: 'dxgi_error_device_hung' });
+  });
+
+  test('12. a bare buffer-transfer error remains generic', () => {
+    expect(classifyEmbeddingError(new Error('Failed to download data from buffer'), INFERENCE_WEBGPU))
+      .toEqual({ kind: 'generic' });
+    expect(classifyEmbeddingError(
+      new Error('WebGPU validation failed. Buffer size (2820134400) exceeds the max buffer size limit (2147483648).'),
+      INFERENCE_WEBGPU,
+    )).toEqual({ kind: 'generic' });
+  });
+
+  test('13. a signal alongside a known overflow classifies as terminal device loss first', () => {
+    const both = new Error(
+      'Buffer size (2820134400) exceeds the max buffer size limit (2147483648). [Device] is lost',
+    );
+    expect(classifyEmbeddingError(both, INFERENCE_WEBGPU))
+      .toEqual({ kind: 'webgpu_device_lost', signal: 'device_lost_bracketed' });
+  });
+
+  test('14. no inspected content, substring, or hash reaches the classifier result', () => {
+    const secret = 'SENTINEL-b4d0c0ffee';
+    const error = new Error(`[Device] is lost while embedding ${secret}`);
+    const result = classifyEmbeddingError(error, INFERENCE_WEBGPU);
+    const serialized = JSON.stringify(result);
+    expect(serialized.includes(secret)).toBe(false);
+    expect(serialized.includes('while embedding')).toBe(false);
+    expect(Object.keys(result).sort()).toEqual(['kind', 'signal']);
+  });
+
+  test('DML and CUDA generic errors never terminal-disable', () => {
+    const guard = freshGuard();
+    for (const device of ['dml', 'cuda', 'cpu']) {
+      const classification = classifyEmbeddingError(new Error('[Device] is lost'), {
+        kind: 'inference', attemptedDevice: null, activeDevice: device,
+      });
+      expect(classification).toEqual({ kind: 'generic' });
+    }
+    expect(guard.isTerminal()).toBe(false);
+  });
+});
+
+// ─── §12.4 Concrete-generation and no-release ────────────────
+
+describe('CP-062 §12.4 — concrete-generation lifetime and zero release', () => {
+  test('1/2. a pipeline is weakly registered before warmup, never strongly', () => {
+    const order: string[] = [];
+    const guard = freshGuard({
+      weakRef: <T extends object>(target: T) => { order.push('weak-register'); return { deref: () => target }; },
+    });
+    const pipeline = { id: 'p' };
+    const generation = guard.openGeneration();
+    guard.noteAttemptedDevice(generation, 'webgpu');
+    guard.registerGeneration(generation, pipeline, 'webgpu');
+    order.push('warmup');
+
+    expect(order).toEqual(['weak-register', 'warmup']);
+    expect(guard.getTerminalRetainedCount()).toBe(0);
+    const described = guard.describeGenerations();
+    expect(described).toHaveLength(1);
+    expect(described[0]!.state).toBe('warming');
+    expect(described[0]!.attemptedDevice).toBe('webgpu');
+    // Allowlisted metadata only — the described row never exposes the object.
+    expect(Object.keys(described[0]!).sort())
+      .toEqual(['activeDevice', 'attemptedDevice', 'generation', 'live', 'state']);
+  });
+
+  test('3. generic warmup failure unregisters metadata and leaves no strong reference', () => {
+    const guard = freshGuard();
+    const pipeline = { id: 'p' };
+    const generation = guard.openGeneration();
+    guard.noteAttemptedDevice(generation, 'dml');
+    guard.registerGeneration(generation, pipeline, 'dml');
+    guard.unregisterGeneration(generation);
+    expect(guard.getLiveGenerationCount()).toBe(0);
+    expect(guard.isTerminallyRetained(pipeline)).toBe(false);
+  });
+
+  test('4. dead-entry pruning is deterministic through the injected weak-ref seam', () => {
+    const collected = new Set<object>();
+    const guard = freshGuard({
+      weakRef: <T extends object>(target: T) => ({
+        deref: () => (collected.has(target) ? undefined : target),
+      }),
+    });
+    const first = { id: 1 };
+    const second = { id: 2 };
+    const genOne = guard.openGeneration();
+    const genTwo = guard.openGeneration();
+    guard.noteAttemptedDevice(genOne, 'webgpu');
+    guard.registerGeneration(genOne, first, 'webgpu');
+    guard.noteAttemptedDevice(genTwo, 'webgpu');
+    guard.registerGeneration(genTwo, second, 'webgpu');
+
+    collected.add(first);
+    expect(guard.pruneDeadGenerations()).toBe(1);
+    expect(guard.getLiveGenerationCount()).toBe(1);
+    expect(guard.describeGenerations()[0]!.generation).toBe(genTwo);
+  });
+
+  test('5. an exact loss during warmup promotes and retains that concrete pipeline', () => {
+    const guard = freshGuard();
+    const pipeline = { id: 'warming' };
+    const generation = guard.openGeneration();
+    guard.noteAttemptedDevice(generation, 'webgpu');
+    guard.registerGeneration(generation, pipeline, 'webgpu');
+
+    const classification = classifyEmbeddingError(new Error('[Device] is lost'), {
+      kind: 'warmup', attemptedDevice: 'webgpu', activeDevice: null,
+    });
+    expect(classification.kind).toBe('webgpu_device_lost');
+    guard.enterTerminal((classification as { signal: 'device_lost_bracketed' }).signal);
+
+    expect(guard.isTerminallyRetained(pipeline)).toBe(true);
+  });
+
+  test('7. zero dispose/release spies fire, in any path', () => {
+    const guard = freshGuard();
+    let disposals = 0;
+    const makePipeline = (id: string): object => ({
+      id,
+      dispose: () => { disposals++; },
+      release: () => { disposals++; },
+      destroy: () => { disposals++; },
+      free: () => { disposals++; },
+    });
+    const alpha = makePipeline('alpha');
+    const beta = makePipeline('beta');
+    const genA = guard.openGeneration();
+    const genB = guard.openGeneration();
+    guard.noteAttemptedDevice(genA, 'webgpu');
+    guard.registerGeneration(genA, alpha, 'webgpu');
+    guard.noteAttemptedDevice(genB, 'webgpu');
+    guard.registerGeneration(genB, beta, 'webgpu');
+    guard.unregisterGeneration(genB);
+    guard.pruneDeadGenerations();
+    guard.enterTerminal('device_lost_bracketed');
+
+    expect(disposals).toBe(0);
+  });
+
+  test('8. construction rejecting before returning an object records a residual only', () => {
+    const guard = freshGuard();
+    const generation = guard.openGeneration();
+    guard.noteAttemptedDevice(generation, 'webgpu');
+    // No concrete pipeline is ever returned, so SAMS has no object to register,
+    // retain, release, or otherwise control (§6.3 rule 11).
+    guard.noteConstructionResidual(generation);
+
+    expect(guard.getConstructionResidualCount()).toBe(1);
+    expect(guard.getLiveGenerationCount()).toBe(0);
+    guard.enterTerminal('device_lost_bracketed');
+    expect(guard.getTerminalRetainedCount()).toBe(0);
+    // No false retention claim is made for it.
+    expect(guard.getUncontrollableAtTerminalCount()).toBe(0);
+  });
+});
+
+// ─── §12.5 Module ownership and logging guard (deterministic half) ──
+
+describe('CP-062 §12.5 — module ownership and logging guard', () => {
+  const bindable = () => {
+    const transformersEnv: Record<string, unknown> = { logLevel: 30 };
+    const ortEnv: Record<string, unknown> = { logLevel: 'error' };
+    const transformers = { env: transformersEnv, LogLevel: Object.freeze({ NONE: 50 }) };
+    const ort = { env: ortEnv };
+    return { transformers, transformersEnv, ort, ortEnv };
+  };
+
+  test('4/6. a bound module set is set to NONE and read back on every assertion', () => {
+    const guard = freshGuard();
+    const { transformers, transformersEnv, ort, ortEnv } = bindable();
+    guard.bindLoggingOwnership({
+      transformers, transformersEnv, logLevelNone: 50, ort, ortEnv, integrity: 'census-v1',
+    });
+
+    // Deliberate test mutation to ERROR is detected and corrected before invocation.
+    transformersEnv.logLevel = 40;
+    ortEnv.logLevel = 'fatal';
+    expect(guard.assertLoggingOwnership({ transformers, ort, integrity: 'census-v1' })).toEqual({ ok: true });
+    expect(transformersEnv.logLevel).toBe(50);
+  });
+
+  test('4. wrong module identity invokes no factory/pipe and reports a typed reason', () => {
+    const guard = freshGuard();
+    const { transformers, transformersEnv, ort, ortEnv } = bindable();
+    guard.bindLoggingOwnership({
+      transformers, transformersEnv, logLevelNone: 50, ort, ortEnv, integrity: 'census-v1',
+    });
+    ortEnv.logLevel = 'fatal';
+
+    const impostorTransformers = { env: transformersEnv, LogLevel: Object.freeze({ NONE: 50 }) };
+    expect(guard.assertLoggingOwnership({ transformers: impostorTransformers, ort, integrity: 'census-v1' }))
+      .toEqual({ ok: false, reason: 'module_identity_mismatch' });
+
+    const impostorOrt = { env: ortEnv };
+    expect(guard.assertLoggingOwnership({ transformers, ort: impostorOrt, integrity: 'census-v1' }))
+      .toEqual({ ok: false, reason: 'module_identity_mismatch' });
+  });
+
+  test('4/8. changed lock/runtime-bundle integrity invalidates the frozen evidence', () => {
+    const guard = freshGuard();
+    const { transformers, transformersEnv, ort, ortEnv } = bindable();
+    guard.bindLoggingOwnership({
+      transformers, transformersEnv, logLevelNone: 50, ort, ortEnv, integrity: 'census-v1',
+    });
+    ortEnv.logLevel = 'fatal';
+    expect(guard.assertLoggingOwnership({ transformers, ort, integrity: 'census-v2' }))
+      .toEqual({ ok: false, reason: 'integrity_mismatch' });
+  });
+
+  test('4. a failed NONE setter or read-back, or an ORT level other than fatal, fails closed', () => {
+    const guard = freshGuard();
+    const { transformers, ort, ortEnv } = bindable();
+    // A frozen env makes the setter fail (strict-mode assignment throws).
+    const frozenEnv = Object.freeze({ logLevel: 30 }) as unknown as Record<string, unknown>;
+    guard.bindLoggingOwnership({
+      transformers, transformersEnv: frozenEnv, logLevelNone: 50, ort, ortEnv, integrity: 'i',
+    });
+    ortEnv.logLevel = 'fatal';
+    const setupResult = guard.assertLoggingOwnership({ transformers, ort, integrity: 'i' });
+    expect(setupResult.ok).toBe(false);
+    expect(['setup_failed', 'transformers_readback_failed'])
+      .toContain((setupResult as { reason: string }).reason);
+
+    // A silently-ignoring env reproduces a failed read-back.
+    const guard2 = freshGuard();
+    const swallowing = new Proxy({ logLevel: 30 } as Record<string, unknown>, {
+      set() { return true; },
+    });
+    guard2.bindLoggingOwnership({
+      transformers, transformersEnv: swallowing, logLevelNone: 50, ort, ortEnv, integrity: 'i',
+    });
+    expect(guard2.assertLoggingOwnership({ transformers, ort, integrity: 'i' }))
+      .toEqual({ ok: false, reason: 'transformers_readback_failed' });
+
+    // ORT at anything other than 'fatal' fails closed independently.
+    const guard3 = freshGuard();
+    const fresh = bindable();
+    guard3.bindLoggingOwnership({
+      transformers: fresh.transformers,
+      transformersEnv: fresh.transformersEnv,
+      logLevelNone: 50,
+      ort: fresh.ort,
+      ortEnv: fresh.ortEnv,
+      integrity: 'i',
+    });
+    fresh.ortEnv.logLevel = 'error';
+    expect(guard3.assertLoggingOwnership({ transformers: fresh.transformers, ort: fresh.ort, integrity: 'i' }))
+      .toEqual({ ok: false, reason: 'ort_readback_failed' });
+  });
+
+  test('an unbound guard refuses rather than assuming ownership', () => {
+    const guard = freshGuard();
+    const { transformers, ort } = bindable();
+    expect(guard.assertLoggingOwnership({ transformers, ort, integrity: 'i' }))
+      .toEqual({ ok: false, reason: 'not_bound' });
+  });
+
+  test('6. no identity path or raw error appears in any ownership result', () => {
+    const guard = freshGuard();
+    const { transformers, transformersEnv, ort, ortEnv } = bindable();
+    guard.bindLoggingOwnership({
+      transformers, transformersEnv, logLevelNone: 50, ort, ortEnv,
+      integrity: 'C:/secret/path/node_modules/@huggingface/transformers',
+    });
+    const result = guard.assertLoggingOwnership({ transformers, ort, integrity: 'different' });
+    const serialized = JSON.stringify(result);
+    expect(serialized.includes('C:/secret')).toBe(false);
+    expect(serialized.includes('node_modules')).toBe(false);
+    expect(Object.keys(result).sort()).toEqual(['ok', 'reason']);
+  });
+
+  test('2/5. the real public package resolves to one module object whose NONE reaches ORT as fatal', async () => {
+    const guard = freshGuard();
+    const first = await import('@huggingface/transformers') as unknown as Record<string, unknown>;
+    const second = await import('@huggingface/transformers') as unknown as Record<string, unknown>;
+    // Duplicate dynamic import of the public export yields the same namespace
+    // and the same `env` — the premise the identity binding depends on.
+    expect(second).toBe(first);
+    expect(second.env).toBe(first.env);
+
+    const logLevel = first.LogLevel as Record<string, number>;
+    expect(Object.isFrozen(logLevel)).toBe(true);
+    expect(logLevel.NONE).toBe(50);
+
+    const ortNamespace = await import('onnxruntime-node') as unknown as Record<string, unknown>;
+    const transformersEnv = first.env as Record<string, unknown>;
+    const ortEnv = ortNamespace.env as Record<string, unknown>;
+
+    const priorTransformers = transformersEnv.logLevel;
+    const priorOrt = ortEnv.logLevel;
+    try {
+      guard.bindLoggingOwnership({
+        transformers: first,
+        transformersEnv,
+        logLevelNone: logLevel.NONE,
+        ort: ortNamespace,
+        ortEnv,
+        integrity: 'runtime-probe',
+      });
+      const result = guard.assertLoggingOwnership({
+        transformers: second, ort: ortNamespace, integrity: 'runtime-probe',
+      });
+      expect(result).toEqual({ ok: true });
+      expect(transformersEnv.logLevel).toBe(50);
+      // Setting NONE on the bound Transformers instance propagates to the
+      // directly imported ORT module's env as 'fatal' — both halves of §6.4
+      // converge on one object rather than configuring two different things.
+      expect(ortEnv.logLevel).toBe('fatal');
+    } finally {
+      transformersEnv.logLevel = priorTransformers;
+      ortEnv.logLevel = priorOrt;
+    }
+  }, 60000);
+});
+
+// ─── §12.10 Ownership watchdog (V-01…V-08) ───────────────────
+
+describe('CP-062 §12.10 — the single reschedulable ownership watchdog', () => {
+  test('V-01 exactly one live handle per realm; settlement clears it and nulls the slot', async () => {
+    const timers = new TimerSeam();
+    const guard = freshGuard(timers.seams());
+    const admission = guard.admit('inference');
+    const token = (admission as { token: number }).token;
+
+    expect(timers.liveCount()).toBe(1);
+    expect(guard.hasLiveWatchdogHandle()).toBe(true);
+    const slot = guard.describeWatchdogSlot()!;
+    expect(slot.dueAt).toBe(timers.now + EMBEDDING_INIT_UNAVAILABLE_MS);
+    expect(slot.token).toBe(token);
+    expect(slot.phase).toBe('inference');
+
+    const work = deferred<string>();
+    guard.observeSettlement(token, work.promise, INFERENCE_WEBGPU);
+    guard.completeOperation(token);
+    work.resolve('ok');
+    await drain();
+
+    // A promise settling before the deadline sets NO condition.
+    expect(guard.hasLiveWatchdogHandle()).toBe(false);
+    expect(guard.describeWatchdogSlot()).toBeNull();
+    expect(timers.liveCount()).toBe(0);
+    expect(guard.getDeclaredUnavailability()).toBeNull();
+    expect(guard.getState()).toBe('idle');
+  });
+
+  test('V-01 the real timer handle is unref()-ed so it cannot hold the process open', () => {
+    const created: GuardTimerHandle[] = [];
+    const guard = freshGuard({
+      setTimeout: (callback: () => void, ms: number): GuardTimerHandle => {
+        const handle = setTimeout(callback, ms) as unknown as GuardTimerHandle;
+        created.push(handle);
+        return handle;
+      },
+      clearTimeout: (handle: GuardTimerHandle) => clearTimeout(handle as never),
+    });
+    const admission = guard.admit('factory');
+    expect(created).toHaveLength(1);
+    const handle = created[0] as { hasRef?: () => boolean };
+    // Bun/Node timer handles expose hasRef(); after unref() it must be false.
+    expect(typeof handle.hasRef).toBe('function');
+    expect(handle.hasRef!()).toBe(false);
+    guard.completeOperation((admission as { token: number }).token);
+    expect(guard.hasLiveWatchdogHandle()).toBe(false);
+  });
+
+  test('V-02 shortening reschedule — candidate earlier replaces the slot, clear before set', () => {
+    const timers = new TimerSeam();
+    const guard = freshGuard(timers.seams());
+    const admission = guard.admit('inference');
+    const token = (admission as { token: number }).token;
+
+    const before = guard.describeWatchdogSlot()!;
+    expect(timers.ops).toEqual(['set']);
+    const opsBefore = timers.ops.length;
+
+    // The initialization deadline is still far out, so
+    // candidate_due = now + STALL is earlier than current_due.
+    guard.notePublicTimeout(token);
+
+    const after = guard.describeWatchdogSlot()!;
+    expect(after.dueAt).toBe(timers.now + EMBEDDING_STALL_UNAVAILABLE_MS);
+    expect(after.dueAt).toBeLessThan(before.dueAt);
+    // A NEW epoch is minted for the new arming.
+    expect(after.epoch).toBeGreaterThan(before.epoch);
+    // Clear-before-set ordering, observed through the instrumented seam.
+    expect(timers.ops.slice(opsBefore)).toEqual(['clear', 'set']);
+    // At most one live handle at every instant.
+    expect(timers.liveCount()).toBe(1);
+    // Slot identity/state persists across the reschedule: it is the same
+    // location, still owning this token and generation.
+    expect(after.token).toBe(before.token);
+    expect(after.generation).toBe(before.generation);
+    // `oldHandle === newHandle` is explicitly NOT asserted and MUST NOT be.
+  });
+
+  test('V-03 no-op reschedule — candidate equal or later leaves the arming untouched', () => {
+    for (const offset of [0, 60_000]) {
+      const timers = new TimerSeam();
+      const guard = freshGuard(timers.seams());
+      const admission = guard.admit('inference');
+      const token = (admission as { token: number }).token;
+      const before = guard.describeWatchdogSlot()!;
+
+      // Advance so that candidate_due = now + STALL is exactly equal to (offset 0)
+      // or later than (offset > 0) the deadline already armed.
+      timers.now += EMBEDDING_INIT_UNAVAILABLE_MS - EMBEDDING_STALL_UNAVAILABLE_MS + offset;
+      const candidateDue = timers.now + EMBEDDING_STALL_UNAVAILABLE_MS;
+      expect(candidateDue).toBe(before.dueAt + offset);
+
+      const opsBefore = timers.ops.length;
+      guard.notePublicTimeout(token);
+
+      // Zero clearTimeout and zero setTimeout calls.
+      expect(timers.ops.slice(opsBefore)).toEqual([]);
+      // The slot compares identical before and after.
+      expect(guard.describeWatchdogSlot()).toEqual(before);
+      expect(timers.liveCount()).toBe(1);
+    }
+  });
+
+  test('V-03 the deadline is monotonically non-increasing for a given token', () => {
+    const timers = new TimerSeam();
+    const guard = freshGuard(timers.seams());
+    const admission = guard.admit('inference');
+    const token = (admission as { token: number }).token;
+
+    let previous = guard.describeWatchdogSlot()!.dueAt;
+    for (let step = 0; step < 5; step++) {
+      timers.now += 1_000;
+      guard.notePublicTimeout(token);
+      const current = guard.describeWatchdogSlot()!.dueAt;
+      expect(current).toBeLessThanOrEqual(previous);
+      previous = current;
+    }
+  });
+
+  test('V-04 a queued-but-superseded callback exits on the captured epoch alone', () => {
+    const timers = new TimerSeam();
+    const guard = freshGuard(timers.seams());
+    const admission = guard.admit('inference');
+    const token = (admission as { token: number }).token;
+    const staleEpoch = guard.describeWatchdogSlot()!.epoch;
+
+    // Replace the slot; the old callback is already queued.
+    guard.notePublicTimeout(token);
+    const currentEpoch = guard.describeWatchdogSlot()!.epoch;
+    expect(currentEpoch).not.toBe(staleEpoch);
+
+    // Live state is IDENTICAL for the stale and the current callback — both read
+    // the same slot — so nothing readable at call time could distinguish them.
+    // That is precisely why the captured epoch exists.
+    guard.invokeWatchdogCallbackForTests(staleEpoch);
+    let outcome = guard.getLastWatchdogOutcome()!;
+    expect(outcome.transition).toBe('fired_and_rejected');
+    expect(outcome.rejection).toBe('stale_epoch');
+    // No later check ran: no condition, and no phase was captured.
+    expect(outcome.phase).toBeNull();
+    expect(guard.getDeclaredUnavailability()).toBeNull();
+
+    // The current callback passes the epoch check and proceeds.
+    guard.invokeWatchdogCallbackForTests(currentEpoch);
+    outcome = guard.getLastWatchdogOutcome()!;
+    expect(outcome.transition).toBe('fired_and_revalidated');
+    expect(guard.getDeclaredUnavailability()).not.toBeNull();
+  });
+
+  test('V-04 a null slot exits silently', () => {
+    const timers = new TimerSeam();
+    const guard = freshGuard(timers.seams());
+    const admission = guard.admit('inference');
+    const token = (admission as { token: number }).token;
+    const epoch = guard.describeWatchdogSlot()!.epoch;
+    guard.completeOperation(token);
+    expect(guard.describeWatchdogSlot()).toBeNull();
+
+    guard.invokeWatchdogCallbackForTests(epoch);
+    expect(guard.getLastWatchdogOutcome()!.rejection).toBe('null_slot');
+    expect(guard.getDeclaredUnavailability()).toBeNull();
+  });
+
+  test('V-05 full revalidation: each failed check independently produces no condition', async () => {
+    // (a) realm already terminal — containment has already set the condition.
+    {
+      const timers = new TimerSeam();
+      const guard = freshGuard(timers.seams());
+      const admission = guard.admit('inference');
+      const token = (admission as { token: number }).token;
+      const epoch = guard.describeWatchdogSlot()!.epoch;
+      guard.enterTerminal('device_lost_bracketed', token);
+      // Terminal cancels the slot, so the stale callback rejects before any
+      // later check; drive it directly to prove no stall condition is produced.
+      guard.invokeWatchdogCallbackForTests(epoch);
+      expect(guard.getLastWatchdogOutcome()!.transition).toBe('fired_and_rejected');
+      expect(guard.getDeclaredUnavailability()!.reason).toBe('terminal_device_loss');
+    }
+
+    // (b) a different token now owns the realm.
+    {
+      const timers = new TimerSeam();
+      const guard = freshGuard(timers.seams());
+      const first = guard.admit('inference');
+      const firstToken = (first as { token: number }).token;
+      const staleEpoch = guard.describeWatchdogSlot()!.epoch;
+      guard.completeOperation(firstToken);
+      guard.admit('inference');
+      // Point the live slot's epoch at the stale arming by firing it directly.
+      guard.invokeWatchdogCallbackForTests(staleEpoch);
+      expect(guard.getLastWatchdogOutcome()!.transition).toBe('fired_and_rejected');
+      expect(guard.getDeclaredUnavailability()).toBeNull();
+    }
+
+    // (c) the token's opaque promise has already settled.
+    {
+      const timers = new TimerSeam();
+      const guard = freshGuard(timers.seams());
+      const admission = guard.admit('inference');
+      const token = (admission as { token: number }).token;
+      const work = deferred<string>();
+      guard.observeSettlement(token, work.promise, INFERENCE_WEBGPU);
+      guard.completeOperation(token);
+      const epoch = guard.getWatchdogEpochCounter();
+      work.resolve('done');
+      await drain();
+      guard.invokeWatchdogCallbackForTests(epoch);
+      expect(guard.getDeclaredUnavailability()).toBeNull();
+    }
+
+    // (d) the generation changed under the same token.
+    {
+      const timers = new TimerSeam();
+      const guard = freshGuard(timers.seams());
+      const admission = guard.admit('inference');
+      const token = (admission as { token: number }).token;
+      const epoch = guard.describeWatchdogSlot()!.epoch;
+      guard.setOperationGeneration(token, 999);
+      guard.invokeWatchdogCallbackForTests(epoch);
+      expect(guard.getLastWatchdogOutcome()!.rejection).toBe('generation_changed');
+      expect(guard.getDeclaredUnavailability()).toBeNull();
+    }
+  });
+
+  test('V-06 phase coverage: factory and warmup fire at the initialization deadline', () => {
+    for (const phase of ['factory', 'warmup'] as const) {
+      const timers = new TimerSeam();
+      const guard = freshGuard(timers.seams());
+      const admission = guard.admit('factory');
+      const token = (admission as { token: number }).token;
+      if (phase === 'warmup') guard.advancePhase(token, 'warmup');
+
+      const work = deferred<string>();
+      guard.observeSettlement(token, work.promise, INFERENCE_WEBGPU);
+
+      // No first-stage timeout is involved: neither factory nor warmup has one.
+      expect(guard.hasPublicTimedOut(token)).toBe(false);
+      timers.advance(EMBEDDING_INIT_UNAVAILABLE_MS - 1);
+      expect(guard.getDeclaredUnavailability()).toBeNull();
+      timers.advance(1);
+
+      const declared = guard.getDeclaredUnavailability()!;
+      expect(declared.reason).toBe('ownership_stall');
+      expect(declared.phase).toBe(phase);
+      expect(declared.token).toBe(token);
+    }
+  });
+
+  test('V-06 the phase is captured inside the callback, not at arming', () => {
+    const timers = new TimerSeam();
+    const guard = freshGuard(timers.seams());
+    const admission = guard.admit('factory');
+    const token = (admission as { token: number }).token;
+    expect(guard.describeWatchdogSlot()!.phase).toBe('factory');
+
+    // The operation advances to inference before the deadline arrives.
+    guard.advancePhase(token, 'inference');
+    guard.observeSettlement(token, deferred<string>().promise, INFERENCE_WEBGPU);
+    timers.advance(EMBEDDING_INIT_UNAVAILABLE_MS);
+
+    expect(guard.getDeclaredUnavailability()!.phase).toBe('inference');
+    expect(guard.getLastWatchdogOutcome()!.phase).toBe('inference');
+  });
+
+  test('V-06 a stall reached through the reschedule records phase inference', () => {
+    const timers = new TimerSeam();
+    const guard = freshGuard(timers.seams());
+    const admission = guard.admit('inference');
+    const token = (admission as { token: number }).token;
+    guard.observeSettlement(token, deferred<string>().promise, INFERENCE_WEBGPU);
+
+    guard.notePublicTimeout(token);
+    timers.advance(EMBEDDING_STALL_UNAVAILABLE_MS);
+
+    const declared = guard.getDeclaredUnavailability()!;
+    expect(declared.reason).toBe('ownership_stall');
+    expect(declared.phase).toBe('inference');
+  });
+
+  test('V-07 exact-threshold race: both event-loop orders are correct', async () => {
+    // Settlement first → the watchdog is already cleared and NO condition is set.
+    {
+      const timers = new TimerSeam();
+      const guard = freshGuard(timers.seams());
+      const admission = guard.admit('inference');
+      const token = (admission as { token: number }).token;
+      const work = deferred<string>();
+      guard.observeSettlement(token, work.promise, INFERENCE_WEBGPU);
+      guard.completeOperation(token);
+      work.resolve('settled first');
+      await drain();
+      timers.advance(EMBEDDING_INIT_UNAVAILABLE_MS);
+      expect(guard.getDeclaredUnavailability()).toBeNull();
+      expect(guard.hasLiveWatchdogHandle()).toBe(false);
+    }
+
+    // Watchdog first → the condition is set, subject to step-7 revalidation.
+    {
+      const timers = new TimerSeam();
+      const guard = freshGuard(timers.seams());
+      const admission = guard.admit('inference');
+      const token = (admission as { token: number }).token;
+      const work = deferred<string>();
+      guard.observeSettlement(token, work.promise, INFERENCE_WEBGPU);
+      guard.completeOperation(token);
+      timers.advance(EMBEDDING_INIT_UNAVAILABLE_MS);
+      expect(guard.getDeclaredUnavailability()!.reason).toBe('ownership_stall');
+      // The later settlement then clears it, and nothing else survives.
+      work.resolve('settled after');
+      await drain();
+      expect(guard.getDeclaredUnavailability()).toBeNull();
+    }
+    // No synthetic tie-break is asserted in either direction.
+  });
+
+  test('V-08 DD-04: the watchdog observes and never resolves, cancels, or counts', async () => {
+    const runs: Array<{ outcome: unknown; owned: boolean; retained: number }> = [];
+    for (const armed of [true, false]) {
+      const timers = new TimerSeam();
+      const guard = freshGuard(timers.seams());
+      const admission = guard.admit('inference');
+      const token = (admission as { token: number }).token;
+      const work = deferred<string>();
+      const settled = guard.observeSettlement(token, work.promise, INFERENCE_WEBGPU);
+
+      if (armed) timers.advance(EMBEDDING_INIT_UNAVAILABLE_MS);
+
+      // The observed operation is neither cancelled nor publicly resolved by the
+      // watchdog: it settles exactly as it would have, with the same value.
+      guard.completeOperation(token);
+      work.resolve('operation value');
+      const outcome = await settled;
+      await drain();
+
+      runs.push({ outcome, owned: guard.owns(token), retained: guard.getTerminalRetainedCount() });
+    }
+
+    expect(runs[0]!.outcome).toEqual(runs[1]!.outcome);
+    expect(runs[0]!.outcome).toEqual({ ok: true, value: 'operation value' });
+    expect(runs[0]!.owned).toBe(runs[1]!.owned);
+    expect(runs[0]!.retained).toBe(runs[1]!.retained);
+    // The watchdog applied no terminal transition and no fencing.
+    expect(runs[0]!.retained).toBe(0);
+  });
+
+  test('a stall is not terminal in any phase, and a later loss still applies normally', () => {
+    const timers = new TimerSeam();
+    const guard = freshGuard(timers.seams());
+    const admission = guard.admit('factory');
+    const token = (admission as { token: number }).token;
+    guard.observeSettlement(token, deferred<string>().promise, INFERENCE_WEBGPU);
+    timers.advance(EMBEDDING_INIT_UNAVAILABLE_MS);
+
+    expect(guard.getDeclaredUnavailability()!.reason).toBe('ownership_stall');
+    // No terminal transition, no promotion, no fencing.
+    expect(guard.isTerminal()).toBe(false);
+    expect(guard.getTerminalRetainedCount()).toBe(0);
+
+    guard.enterTerminal('device_lost_bracketed', token);
+    expect(guard.isTerminal()).toBe(true);
+    expect(guard.getDeclaredUnavailability()!.reason).toBe('terminal_device_loss');
+  });
+
+  test('unavailability is keyed to the operation, never latched for the realm lifetime', async () => {
+    const timers = new TimerSeam();
+    const guard = freshGuard(timers.seams());
+
+    // Episode one: stall, then settle — the condition clears.
+    const first = guard.admit('inference');
+    const firstToken = (first as { token: number }).token;
+    const firstWork = deferred<string>();
+    guard.observeSettlement(firstToken, firstWork.promise, INFERENCE_WEBGPU);
+    guard.completeOperation(firstToken);
+    timers.advance(EMBEDDING_INIT_UNAVAILABLE_MS);
+    expect(guard.getDeclaredUnavailability()!.token).toBe(firstToken);
+    firstWork.resolve('late');
+    await drain();
+    expect(guard.getDeclaredUnavailability()).toBeNull();
+
+    // Episode two: a later operation in the same realm opens a NEW episode.
+    const second = guard.admit('inference');
+    const secondToken = (second as { token: number }).token;
+    expect(secondToken).not.toBe(firstToken);
+    guard.observeSettlement(secondToken, deferred<string>().promise, INFERENCE_WEBGPU);
+    guard.completeOperation(secondToken);
+    timers.advance(EMBEDDING_INIT_UNAVAILABLE_MS);
+    expect(guard.getDeclaredUnavailability()!.token).toBe(secondToken);
+  });
+
+  test('a batch token spans every sub-batch and releases only when all have settled', async () => {
+    const timers = new TimerSeam();
+    const guard = freshGuard(timers.seams());
+    const admission = guard.admit('inference');
+    const token = (admission as { token: number }).token;
+
+    const subBatchOne = deferred<string>();
+    const subBatchTwo = deferred<string>();
+    guard.observeSettlement(token, subBatchOne.promise, INFERENCE_WEBGPU);
+    subBatchOne.resolve('one');
+    await drain();
+
+    // The first sub-batch settling neither released the token nor blinded the
+    // realm: the watchdog still covers the rest of the chain.
+    expect(guard.owns(token)).toBe(true);
+    expect(guard.hasLiveWatchdogHandle()).toBe(true);
+
+    guard.observeSettlement(token, subBatchTwo.promise, INFERENCE_WEBGPU);
+    guard.completeOperation(token);
+    expect(guard.owns(token)).toBe(true);
+
+    subBatchTwo.resolve('two');
+    await drain();
+    expect(guard.owns(token)).toBe(false);
+    expect(guard.getState()).toBe('idle');
+    expect(guard.hasLiveWatchdogHandle()).toBe(false);
+  });
+
+  test('a never-settling operation retains ownership until process replacement', async () => {
+    const timers = new TimerSeam();
+    const guard = freshGuard(timers.seams());
+    const admission = guard.admit('inference');
+    const token = (admission as { token: number }).token;
+    guard.observeSettlement(token, deferred<string>().promise, INFERENCE_WEBGPU);
+    guard.notePublicTimeout(token);
+    guard.completeOperation(token);
+
+    // The public call has returned, but the token is still owned.
+    expect(guard.owns(token)).toBe(true);
+    expect(guard.admit('inference')).toEqual({ admitted: false, refusal: 'busy' });
+
+    timers.advance(EMBEDDING_STALL_UNAVAILABLE_MS);
+    expect(guard.getDeclaredUnavailability()!.reason).toBe('ownership_stall');
+    // Still owned, still busy — only settlement could release it.
+    expect(guard.owns(token)).toBe(true);
+    expect(guard.admit('inference')).toEqual({ admitted: false, refusal: 'busy' });
+  });
+
+  test('a late exact WebGPU loss after the timer is terminal, and absorbs its rejection', async () => {
+    const timers = new TimerSeam();
+    const guard = freshGuard(timers.seams());
+    const admission = guard.admit('inference');
+    const token = (admission as { token: number }).token;
+    const pipeline = { id: 'current' };
+    guard.attachOperationPipeline(token, pipeline);
+
+    const work = deferred<string>();
+    const settled = guard.observeSettlement(token, work.promise, INFERENCE_WEBGPU);
+    guard.notePublicTimeout(token);
+    guard.markFailureAccounted(token);
+    guard.completeOperation(token);
+
+    work.reject(new Error('ORT run failed: [Device] is lost'));
+    const outcome = await settled;
+    await drain();
+
+    expect(outcome).toEqual({ ok: false, error: expect.any(Error) });
+    expect(guard.isTerminal()).toBe(true);
+    expect(guard.getTerminalSignal()).toBe('device_lost_bracketed');
+    expect(guard.isTerminallyRetained(pipeline)).toBe(true);
+    // Terminal retains and fences ownership rather than releasing it.
+    expect(guard.owns(token)).toBe(true);
+    expect(guard.getDeclaredUnavailability()!.reason).toBe('terminal_device_loss');
+  });
+
+  test('a late generic rejection after the timer never becomes an unhandled rejection', async () => {
+    const timers = new TimerSeam();
+    const guard = freshGuard(timers.seams());
+    const rejections: unknown[] = [];
+    const onUnhandled = (event: PromiseRejectionEvent): void => { rejections.push(event.reason); };
+    globalThis.addEventListener?.('unhandledrejection', onUnhandled as EventListener);
+    try {
+      const admission = guard.admit('inference');
+      const token = (admission as { token: number }).token;
+      guard.observeSettlement(token, Promise.reject(new Error('generic late failure')), INFERENCE_WEBGPU);
+      guard.notePublicTimeout(token);
+      guard.completeOperation(token);
+      await drain();
+      await new Promise(resolve => setTimeout(resolve, 10));
+
+      expect(rejections).toHaveLength(0);
+      expect(guard.isTerminal()).toBe(false);
+      expect(guard.owns(token)).toBe(false); // released on settlement
+    } finally {
+      globalThis.removeEventListener?.('unhandledrejection', onUnhandled as EventListener);
+    }
+  });
+
+  test('only the single ownership watchdog timer exists in the guard implementation', async () => {
+    const source = await Bun.file(
+      new URL('../../src/write/embedding-process-guard.ts', import.meta.url),
+    ).text();
+    const code = codeOnly(source);
+    // No interval or scheduled task of any other kind (§11.3 item 31).
+    expect(/setInterval|setImmediate|queueMicrotask\s*\(/.test(code)).toBe(false);
+    // One slot, one arming site.
+    expect((code.match(/this\.watchdog\s*=\s*\{/g) ?? []).length).toBe(1);
+    expect((code.match(/this\.seams\.setTimeout\(/g) ?? []).length).toBe(1);
+  });
+});

@@ -2,10 +2,19 @@
  * Tests — Embedding Provider (§4.5)
  */
 
-import { describe, test, expect } from 'bun:test';
+import { describe, test, expect, beforeEach } from 'bun:test';
 import { MockEmbeddingProvider, NomicEmbeddingProvider, createEmbeddingProvider, embedDocumentBatch } from '../../src/write/embedding.js';
 import { EMBEDDING_DIMENSIONS } from '../../src/constants.js';
 import type { EmbeddingProvider } from '../../src/types.js';
+import { getEmbeddingRealmGuard } from '../../src/write/embedding-process-guard.js';
+
+// CP-062: the realm guard is a realm singleton, so one test's owned or terminal
+// realm would otherwise refuse admission in every later test. The child/test
+// realm reset (C-01, G-10) clears the live watchdog handle, the availability
+// condition, and all realm state between tests.
+beforeEach(() => {
+  getEmbeddingRealmGuard().resetForTests();
+});
 
 describe('MockEmbeddingProvider', () => {
   test('embedDocument returns a Float32Array of correct dimensions', async () => {
@@ -155,7 +164,7 @@ describe('NomicEmbeddingProvider', () => {
     };
 
     (provider as any)._activeDevice = 'webgpu';
-    (provider as any).getPipeline = async () => pipe;
+    (provider as any).getPipelineForOwner = async () => pipe;
 
     const texts = Array.from({ length: 32 }, (_, i) => `${i}-` + 'x'.repeat(2048));
     const results = await provider.embedDocumentBatch(texts);
@@ -178,7 +187,7 @@ describe('NomicEmbeddingProvider', () => {
     };
 
     (provider as any)._activeDevice = 'webgpu';
-    (provider as any).getPipeline = async () => pipe;
+    (provider as any).getPipelineForOwner = async () => pipe;
 
     const texts = Array.from({ length: 32 }, (_, i) => `${i}-` + 'x'.repeat(400));
     const results = await provider.embedDocumentBatch(texts);
@@ -204,7 +213,7 @@ describe('NomicEmbeddingProvider', () => {
     };
 
     (provider as any)._activeDevice = 'webgpu';
-    (provider as any).getPipeline = async () => pipe;
+    (provider as any).getPipelineForOwner = async () => pipe;
 
     const texts = Array.from({ length: 16 }, (_, i) => `${i}-` + 'x'.repeat(1000));
     const results = await provider.embedDocumentBatch(texts);
@@ -227,7 +236,7 @@ describe('NomicEmbeddingProvider', () => {
     };
 
     (provider as any)._activeDevice = 'dml';
-    (provider as any).getPipeline = async () => pipe;
+    (provider as any).getPipelineForOwner = async () => pipe;
 
     const texts = Array.from({ length: 32 }, (_, i) => `${i}-` + 'x'.repeat(2048));
     const results = await provider.embedDocumentBatch(texts);
@@ -337,5 +346,494 @@ describe('embedDocumentBatch helper (CP-025)', () => {
     const mock = new MockEmbeddingProvider();
     const results = await embedDocumentBatch(mock, []);
     expect(results).toEqual([]);
+  });
+});
+
+// ─── CP-062 §12.2 — observable boundary and late settlement ──
+
+interface PipeCall {
+  input: unknown;
+  resolve: (value: unknown) => void;
+  reject: (error: unknown) => void;
+}
+
+/** A pipeline whose every invocation is settled explicitly by the test. */
+function controlledPipe(): { fn: (input: unknown, options?: unknown) => Promise<unknown>; calls: PipeCall[] } {
+  const calls: PipeCall[] = [];
+  const fn = (input: unknown): Promise<unknown> =>
+    new Promise<unknown>((resolve, reject) => { calls.push({ input, resolve, reject }); });
+  return { fn, calls };
+}
+
+const scalarTensor = (): unknown => ({ data: new Float32Array(EMBEDDING_DIMENSIONS).fill(0.1) });
+const batchTensor = (count: number): unknown => ({
+  dims: [count, EMBEDDING_DIMENSIONS],
+  data: new Float32Array(count * EMBEDDING_DIMENSIONS).fill(0.1),
+});
+
+function attachPipe(
+  provider: NomicEmbeddingProvider,
+  pipe: (input: unknown, options?: unknown) => Promise<unknown>,
+  device = 'webgpu',
+): void {
+  (provider as any)._activeDevice = device;
+  (provider as any).getPipelineForOwner = async () => pipe;
+}
+
+const failureCount = (provider: NomicEmbeddingProvider): number => (provider as any).consecutiveFailures;
+const disabledUntilOf = (provider: NomicEmbeddingProvider): number => (provider as any).disabledUntil;
+const ownedToken = (): number | null => getEmbeddingRealmGuard().describeWatchdogSlot()?.token ?? null;
+const settleMicrotasks = async (): Promise<void> => {
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  await new Promise(resolve => setTimeout(resolve, 5));
+};
+
+/**
+ * Strip comments so a source-scanning assertion tests USE, not MENTION. The
+ * guard's doc comments deliberately name the constructs it does NOT use — a
+ * `Worker` it does not coordinate, a `FinalizationRegistry` it does not create —
+ * so a predicate over raw text reports the exact opposite of the truth.
+ * Defined locally rather than imported, because importing the guard suite would
+ * register its tests into this run.
+ */
+function codeOnly(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/(^|[^:])\/\/.*$/gm, '$1');
+}
+
+describe('CP-062 §12.2 — observable-boundary and late-settlement behaviour', () => {
+  test('L-01 timer wins after pipe invocation: one timeout failure, token retained', async () => {
+    const guard = getEmbeddingRealmGuard();
+    const provider = new NomicEmbeddingProvider('webgpu');
+    const pipe = controlledPipe();
+    attachPipe(provider, pipe.fn);
+
+    const result = await provider.embedQuery('hello');
+
+    expect(result).toBeNull();
+    // Exactly one existing timeout failure is recorded.
+    expect(failureCount(provider)).toBe(1);
+    expect(pipe.calls).toHaveLength(1);
+    // The timer did NOT cancel pipe(...) and did NOT release ownership.
+    const token = ownedToken();
+    expect(token).not.toBeNull();
+    expect(guard.owns(token!)).toBe(true);
+  });
+
+  test('L-02 late success after the timer is discarded and never calls recordSuccess', async () => {
+    const guard = getEmbeddingRealmGuard();
+    const provider = new NomicEmbeddingProvider('webgpu');
+    const pipe = controlledPipe();
+    attachPipe(provider, pipe.fn);
+
+    await provider.embedQuery('hello');
+    const before = { failures: failureCount(provider), disabled: disabledUntilOf(provider) };
+
+    pipe.calls[0]!.resolve(scalarTensor());
+    await settleMicrotasks();
+
+    // The already-recorded timeout failure is neither removed nor reset.
+    expect(failureCount(provider)).toBe(before.failures);
+    expect(disabledUntilOf(provider)).toBe(before.disabled);
+    // Token returns to idle because the realm is non-terminal.
+    expect(guard.getState()).toBe('idle');
+    expect(guard.getDeclaredUnavailability()).toBeNull();
+  });
+
+  test('L-03 late generic rejection is absorbed with no second failure and no unhandled rejection', async () => {
+    const guard = getEmbeddingRealmGuard();
+    const provider = new NomicEmbeddingProvider('webgpu');
+    const pipe = controlledPipe();
+    attachPipe(provider, pipe.fn);
+    const unhandled: unknown[] = [];
+    const listener = (event: PromiseRejectionEvent): void => { unhandled.push(event.reason); };
+    globalThis.addEventListener?.('unhandledrejection', listener as EventListener);
+
+    try {
+      await provider.embedQuery('hello');
+      expect(failureCount(provider)).toBe(1);
+
+      pipe.calls[0]!.reject(new Error('generic late failure'));
+      await settleMicrotasks();
+
+      expect(failureCount(provider)).toBe(1); // failureAccounted prevents a second count
+      expect(guard.isTerminal()).toBe(false);
+      expect(guard.getState()).toBe('idle');
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      globalThis.removeEventListener?.('unhandledrejection', listener as EventListener);
+    }
+  });
+
+  test('L-04 late exact WebGPU loss is terminal regardless of the prior timeout count', async () => {
+    const guard = getEmbeddingRealmGuard();
+    const provider = new NomicEmbeddingProvider('webgpu');
+    const pipe = controlledPipe();
+    attachPipe(provider, pipe.fn);
+
+    await provider.embedQuery('hello');
+    expect(failureCount(provider)).toBe(1);
+
+    pipe.calls[0]!.reject(new Error('ORT session run failed: [Device] is lost'));
+    await settleMicrotasks();
+
+    expect(guard.isTerminal()).toBe(true);
+    expect(guard.getTerminalReason()).toBe('webgpu_device_lost');
+    // No ADDITIONAL generic count beyond the timeout already recorded.
+    expect(failureCount(provider)).toBe(1);
+    // The current operation's direct pipeline reference is promoted and fenced,
+    // and SAMS called zero dispose/release to get there.
+    expect(guard.getTerminalRetainedCount()).toBeGreaterThanOrEqual(1);
+    expect(guard.getDeclaredUnavailability()!.reason).toBe('terminal_device_loss');
+
+    // Every future provider call returns null without new construction/inference.
+    const callsBefore = pipe.calls.length;
+    expect(await provider.embedQuery('again')).toBeNull();
+    expect(await provider.embedDocument('again')).toBeNull();
+    expect(await provider.embedDocumentBatch(['a', 'b'])).toEqual([null, null]);
+    expect(pipe.calls).toHaveLength(callsBefore);
+  });
+
+  test('L-05 a never-settling operation keeps the realm busy with no count or native call', async () => {
+    const guard = getEmbeddingRealmGuard();
+    const provider = new NomicEmbeddingProvider('webgpu');
+    const pipe = controlledPipe();
+    attachPipe(provider, pipe.fn);
+
+    await provider.embedQuery('first');
+    const token = ownedToken()!;
+    const before = { failures: failureCount(provider), disabled: disabledUntilOf(provider) };
+
+    const second = await provider.embedQuery('second');
+
+    expect(second).toBeNull();
+    expect(guard.owns(token)).toBe(true);
+    // No additional breaker count and no additional native invocation.
+    expect(failureCount(provider)).toBe(before.failures);
+    expect(disabledUntilOf(provider)).toBe(before.disabled);
+    expect(pipe.calls).toHaveLength(1);
+    // Only settlement could release the token; recovery is process replacement.
+    expect(guard.getState()).toBe('owned');
+  });
+
+  test('L-06 no timer/terminal/condition guarantee is claimed for a blocked event loop', async () => {
+    const source = await Bun.file(
+      new URL('../../src/write/embedding-process-guard.ts', import.meta.url),
+    ).text();
+    // Calibrate the instrument: a real use and a comment naming the same
+    // construct must produce OPPOSITE results.
+    expect(codeOnly('const w = new Worker(url);')).toContain('Worker');
+    expect(codeOnly('// does not coordinate another Bun Worker')).not.toContain('Worker');
+
+    // The watchdog is an ordinary event-loop timer with no worker, thread, or
+    // signal-based fallback, so a blocked loop simply cannot run it. §1.8 limit
+    // 4 and §16.1 criterion 45 record that as a disclosed coverage boundary, and
+    // no test in this suite asserts coverage there.
+    expect(/Worker|worker_threads|Atomics\.wait|child_process/.test(codeOnly(source))).toBe(false);
+  });
+
+  test('L-07 initialization has no deadline: slow acquisition neither times out nor counts', async () => {
+    const provider = new NomicEmbeddingProvider('webgpu');
+    let resolved = false;
+    (provider as any).getPipelineForOwner = () => new Promise(() => { /* never settles */ });
+
+    void provider.embedQuery('slow init').then(() => { resolved = true; });
+    await new Promise(resolve => setTimeout(resolve, 400)); // 2× the query timeout
+
+    // DD-04 preserved exactly: construction runs until it settles or the process
+    // is replaced. CP-062 adds observability, never an initialization timeout.
+    expect(resolved).toBe(false);
+    expect(failureCount(provider)).toBe(0);
+    expect(disabledUntilOf(provider)).toBe(0);
+  });
+
+  test('L-08 third timeout opens the breaker and never settles: >60s admits nothing', async () => {
+    const guard = getEmbeddingRealmGuard();
+    const provider = new NomicEmbeddingProvider('webgpu');
+    const second = new NomicEmbeddingProvider('webgpu');
+    const pipe = controlledPipe();
+    const otherPipe = controlledPipe();
+    attachPipe(provider, pipe.fn);
+    attachPipe(second, otherPipe.fn);
+
+    // Two timeouts that DO settle, so each releases the realm token.
+    await provider.embedQuery('one');
+    pipe.calls[0]!.resolve(scalarTensor());
+    await settleMicrotasks();
+    await provider.embedQuery('two');
+    pipe.calls[1]!.resolve(scalarTensor());
+    await settleMicrotasks();
+    expect(failureCount(provider)).toBe(2);
+
+    // Third timeout opens the breaker, and its promise never settles.
+    await provider.embedQuery('three');
+    expect(failureCount(provider)).toBe(3);
+    const openedUntil = disabledUntilOf(provider);
+    expect(openedUntil).toBeGreaterThan(0);
+    const token = ownedToken()!;
+
+    // Represent elapsed cooldown by rewinding the deadline into the past — the
+    // observable equivalent of advancing monotonic time beyond 60 seconds,
+    // without a 60-second wall-clock wait.
+    (provider as any).disabledUntil = Date.now() - 1;
+    const rewound = disabledUntilOf(provider);
+    const callsBefore = pipe.calls.length;
+    const otherCallsBefore = otherPipe.calls.length;
+
+    const laterSame = await provider.embedQuery('after cooldown');
+    const laterOther = await second.embedQuery('other provider');
+
+    // Both fail PURE admission as busy, before any breaker helper with side
+    // effects. This is the non-vacuous discriminator: had either call reached
+    // the mutating cooldown helper, elapsed cooldown would have reset
+    // consecutiveFailures to 0.
+    expect(laterSame).toBeNull();
+    expect(laterOther).toBeNull();
+    expect(failureCount(provider)).toBe(3);
+    expect(disabledUntilOf(provider)).toBe(rewound);
+    expect(failureCount(second)).toBe(0);
+    expect(disabledUntilOf(second)).toBe(0);
+    // No getPipeline/pipelinePromise join, payload wait, or native call.
+    expect(pipe.calls).toHaveLength(callsBefore);
+    expect(otherPipe.calls).toHaveLength(otherCallsBefore);
+    // Only late settlement of the third promise could release the token.
+    expect(guard.owns(token)).toBe(true);
+  });
+
+  test('L-09 one admission token spans planning, every recursive split, and assembly', async () => {
+    const guard = getEmbeddingRealmGuard();
+    const provider = new NomicEmbeddingProvider('webgpu');
+    const tokens: Array<number | null> = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    const pipe = async (input: unknown): Promise<unknown> => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      tokens.push(ownedToken());
+      await Promise.resolve();
+      inFlight--;
+      return batchTensor((input as string[]).length);
+    };
+    attachPipe(provider, pipe);
+
+    const texts = Array.from({ length: 32 }, (_, i) => `${i}-` + 'x'.repeat(2048));
+    const results = await provider.embedDocumentBatch(texts);
+
+    expect(results).toHaveLength(32);
+    expect(results.every(vector => vector instanceof Float32Array)).toBe(true);
+    // Planner produced four sub-batches of eight.
+    expect(tokens).toHaveLength(4);
+    // Exactly one admission token spanned all of them — never released and
+    // reacquired between planning levels or sub-batches.
+    expect(new Set(tokens.map(t => t ?? -1)).size).toBe(1);
+    expect(tokens[0]).not.toBeNull();
+    // No overlapping sub-batch Promise: strictly sequential dispatch.
+    expect(maxInFlight).toBe(1);
+    // The token releases only after every opaque Promise settled and results
+    // were assembled.
+    expect(guard.getState()).toBe('idle');
+  });
+
+  test('L-09 a recursive overflow split stays under the same token', async () => {
+    const provider = new NomicEmbeddingProvider('webgpu');
+    const tokens: Array<number | null> = [];
+    const sizes: number[] = [];
+    const pipe = async (input: unknown): Promise<unknown> => {
+      const inputs = input as string[];
+      tokens.push(ownedToken());
+      sizes.push(inputs.length);
+      if (inputs.length > 8) {
+        throw new Error('WebGPU validation failed. Buffer size (2820134400) exceeds the max buffer size limit (2147483648).');
+      }
+      return batchTensor(inputs.length);
+    };
+    attachPipe(provider, pipe);
+
+    const texts = Array.from({ length: 16 }, (_, i) => `${i}-` + 'x'.repeat(1000));
+    const results = await provider.embedDocumentBatch(texts);
+
+    expect(results).toHaveLength(16);
+    expect(sizes).toEqual([16, 8, 8]);
+    expect(new Set(tokens.map(t => t ?? -1)).size).toBe(1);
+  });
+
+  test('L-11 a foreground query behind slow background work degrades without breaker mutation', async () => {
+    const guard = getEmbeddingRealmGuard();
+    const background = new NomicEmbeddingProvider('webgpu');
+    const foreground = new NomicEmbeddingProvider('webgpu');
+    const backgroundPipe = controlledPipe();
+    const foregroundPipe = controlledPipe();
+    attachPipe(background, backgroundPipe.fn);
+    attachPipe(foreground, foregroundPipe.fn);
+
+    // Background batch owns the realm and has not settled.
+    const pending = background.embedDocumentBatch(['alpha', 'beta', 'gamma']);
+    await settleMicrotasks();
+    const token = ownedToken()!;
+
+    // Foreground query arrives behind it and returns existing null degradation
+    // immediately — no queue, no join, no native call, no breaker mutation.
+    const query = await foreground.embedQuery('urgent');
+    expect(query).toBeNull();
+    expect(foregroundPipe.calls).toHaveLength(0);
+    expect(failureCount(foreground)).toBe(0);
+    expect(disabledUntilOf(foreground)).toBe(0);
+    expect(guard.owns(token)).toBe(true);
+
+    // The background owner releases only on actual settlement.
+    backgroundPipe.calls[0]!.resolve(batchTensor(3));
+    const results = await pending;
+    await settleMicrotasks();
+    expect(results).toHaveLength(3);
+    expect(guard.getState()).toBe('idle');
+
+    // Once released, a later foreground call is admitted normally.
+    void foreground.embedQuery('now admitted');
+    await settleMicrotasks();
+    expect(foregroundPipe.calls.length).toBeGreaterThan(0);
+  });
+
+  // L-10 (content-free concurrency baseline probe) is the §1.6 pre-change
+  // characterization. It is a RELEASE prerequisite, not an implementation
+  // blocker, and it must characterize the UNMODIFIED provider — so it is run
+  // against a pristine checkout rather than here. Deliberately not simulated:
+  // a mocked probe would answer nothing about whether native calls serialize,
+  // interfere, or genuinely overlap.
+});
+
+// ─── CP-062 §6.7 — exact breaker accounting table ────────────
+
+describe('CP-062 §6.7 — generic-breaker and late-settlement accounting', () => {
+  test('threshold and cooldown remain exactly 3 consecutive failures and 60,000ms', async () => {
+    const provider = new NomicEmbeddingProvider('webgpu');
+    const pipe = controlledPipe();
+    attachPipe(provider, pipe.fn);
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await provider.embedQuery(`attempt ${attempt}`);
+      pipe.calls[attempt - 1]!.resolve(scalarTensor());
+      await settleMicrotasks();
+      expect(failureCount(provider)).toBe(attempt);
+      if (attempt < 3) expect(disabledUntilOf(provider)).toBe(0);
+    }
+    const cooldown = disabledUntilOf(provider) - Date.now();
+    expect(cooldown).toBeGreaterThan(59_000);
+    expect(cooldown).toBeLessThanOrEqual(60_000);
+  });
+
+  test('normal timely success calls recordSuccess and resets the counter', async () => {
+    const provider = new NomicEmbeddingProvider('webgpu');
+    (provider as any).consecutiveFailures = 2;
+    attachPipe(provider, async () => scalarTensor());
+
+    const result = await provider.embedQuery('fast');
+    expect(result).toBeInstanceOf(Float32Array);
+    expect(failureCount(provider)).toBe(0);
+    expect(disabledUntilOf(provider)).toBe(0);
+  });
+
+  test('generic rejection before the timer records exactly one failure', async () => {
+    const provider = new NomicEmbeddingProvider('webgpu');
+    attachPipe(provider, async () => { throw new Error('ordinary runtime failure'); });
+
+    expect(await provider.embedQuery('boom')).toBeNull();
+    expect(failureCount(provider)).toBe(1);
+    expect(getEmbeddingRealmGuard().isTerminal()).toBe(false);
+  });
+
+  test('malformed pipeline output records exactly one failure', async () => {
+    const provider = new NomicEmbeddingProvider('webgpu');
+    attachPipe(provider, async () => ({ nothing: true }));
+
+    expect(await provider.embedQuery('malformed')).toBeNull();
+    expect(failureCount(provider)).toBe(1);
+  });
+
+  test('all-device acquisition exhaustion records once after the chain, not per attempt', async () => {
+    const provider = new NomicEmbeddingProvider('auto');
+    // Acquisition returns null only after the whole device chain is exhausted.
+    (provider as any).getPipelineForOwner = async () => null;
+
+    expect(await provider.embedQuery('no devices')).toBeNull();
+    expect(failureCount(provider)).toBe(1);
+  });
+
+  test('a realm-busy caller changes neither consecutiveFailures nor disabledUntil', async () => {
+    const guard = getEmbeddingRealmGuard();
+    const owner = new NomicEmbeddingProvider('webgpu');
+    const other = new NomicEmbeddingProvider('webgpu');
+    const ownerPipe = controlledPipe();
+    const otherPipe = controlledPipe();
+    attachPipe(owner, ownerPipe.fn);
+    attachPipe(other, otherPipe.fn);
+    (other as any).consecutiveFailures = 2;
+    (other as any).disabledUntil = 12345;
+
+    void owner.embedDocument('long running');
+    await settleMicrotasks();
+    expect(guard.getState()).toBe('owned');
+
+    expect(await other.embedQuery('busy')).toBeNull();
+    expect(await other.embedDocumentBatch(['a', 'b'])).toEqual([null, null]);
+
+    expect(failureCount(other)).toBe(2);
+    expect(disabledUntilOf(other)).toBe(12345);
+    expect(otherPipe.calls).toHaveLength(0);
+  });
+
+  test('a realm-terminal caller changes neither consecutiveFailures nor disabledUntil', async () => {
+    const guard = getEmbeddingRealmGuard();
+    const provider = new NomicEmbeddingProvider('webgpu');
+    const pipe = controlledPipe();
+    attachPipe(provider, pipe.fn);
+    (provider as any).consecutiveFailures = 1;
+    (provider as any).disabledUntil = 999;
+
+    guard.enterTerminal('device_lost_bracketed');
+
+    expect(await provider.embedQuery('terminal')).toBeNull();
+    expect(await provider.embedDocument('terminal')).toBeNull();
+    expect(await provider.embedDocumentBatch(['a', 'b', 'c'])).toEqual([null, null, null]);
+
+    expect(failureCount(provider)).toBe(1);
+    expect(disabledUntilOf(provider)).toBe(999);
+    expect(pipe.calls).toHaveLength(0);
+  });
+
+  test('a logging-ownership failure records one failure per public operation and invokes no pipe', async () => {
+    const provider = new NomicEmbeddingProvider('webgpu');
+    const pipe = controlledPipe();
+    attachPipe(provider, pipe.fn);
+    (provider as any).assertLoggingOwnership = async () => ({ ok: false, reason: 'module_identity_mismatch' });
+
+    expect(await provider.embedQuery('blocked')).toBeNull();
+    expect(failureCount(provider)).toBe(1);
+    // No factory/pipe invocation occurred.
+    expect(pipe.calls).toHaveLength(0);
+
+    expect(await provider.embedQuery('blocked again')).toBeNull();
+    expect(failureCount(provider)).toBe(2);
+    expect(pipe.calls).toHaveLength(0);
+  });
+
+  test('an all-null batch result preserves original length and discards partial splits', async () => {
+    const provider = new NomicEmbeddingProvider('webgpu');
+    let call = 0;
+    attachPipe(provider, async (input: unknown) => {
+      call++;
+      // The first sub-batch succeeds; the second fails generically. The public
+      // result must still be original-length all-null (C-07).
+      if (call === 1) return batchTensor((input as string[]).length);
+      throw new Error('second sub-batch failed');
+    });
+
+    const texts = Array.from({ length: 32 }, (_, i) => `${i}-` + 'x'.repeat(2048));
+    const results = await provider.embedDocumentBatch(texts);
+
+    expect(results).toHaveLength(32);
+    expect(results.every(vector => vector === null)).toBe(true);
+    expect(failureCount(provider)).toBe(1);
   });
 });

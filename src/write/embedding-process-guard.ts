@@ -1,0 +1,1237 @@
+/**
+ * CP-062 — Embedding realm guard (§6.1–§6.9, C-01)
+ *
+ * One in-memory object owned by the JavaScript realm that loads the embedding
+ * model. It decides whether an embedding call may proceed and is the only thing
+ * that classifies a failure as terminal.
+ *
+ * Scope, stated exactly: this guard is **realm-local**, not OS-process-global
+ * (§6.1, DD-02). `globalThis` is realm-scoped. The guard protects against
+ * duplicate module resolution inside one realm. It does **not** coordinate
+ * another Bun Worker, another OpenCode backend process, another OS process, or
+ * another JavaScript realm.
+ *
+ * What it does NOT do: it calls no `dispose()`, no `release()`, and uses no
+ * `FinalizationRegistry` (§6.3 rule 10, DD-09). The installed ONNX Runtime has
+ * a confirmed defect in which releasing a broken session can deadlock the
+ * process, so the containment response to a lost device is to fence and retain,
+ * never to clean up.
+ */
+
+import {
+  EMBEDDING_INIT_UNAVAILABLE_MS,
+  EMBEDDING_STALL_UNAVAILABLE_MS,
+} from '../constants.js';
+import { samsDebug } from '../core/debug.js';
+
+// ─── Realm identity (§6.1) ───────────────────────────────────
+
+/**
+ * Versioned realm key. Its descriptor/contract/version MUST be distinct from
+ * CP-061's `Symbol.for('dtd.sams.runtime-readiness.v1')` (§6.1, §11.3 item 28).
+ */
+const GUARD_SYMBOL: symbol = Symbol.for('dtd.sams.embedding-realm-guard.v1');
+const GUARD_DESCRIPTOR = 'dtd.sams.embedding-realm-guard';
+const GUARD_CONTRACT_VERSION = 1;
+
+/** CP-061's readiness key — referenced only to assert non-aliasing. */
+export const RUNTIME_READINESS_SYMBOL_KEY = 'dtd.sams.runtime-readiness.v1';
+export const EMBEDDING_REALM_GUARD_SYMBOL_KEY = 'dtd.sams.embedding-realm-guard.v1';
+
+// ─── Closed vocabularies (§6.2, §6.8, §7.1) ──────────────────
+
+/** Closed phase discriminator (§6.6.1 step 1). No other value is representable. */
+export type EmbeddingOperationPhase = 'factory' | 'warmup' | 'inference';
+
+/** Realm state machine (§6.2): unconfigured → idle → owned → idle | terminal. */
+export type RealmGuardState = 'unconfigured' | 'idle' | 'owned' | 'terminal';
+
+/** Allowlisted terminal reason. `terminal(reason)` is absorbing. */
+export type TerminalReason = 'webgpu_device_lost';
+
+/** Why an admission attempt was refused. Every case returns null/all-null. */
+export type AdmissionRefusal = 'busy' | 'terminal' | 'guard_incompatible';
+
+/**
+ * Finite classifier signal IDs (§6.8). These are IDs, never inspected text:
+ * no inspected string or substring is ever returned, persisted, or logged.
+ */
+export type ClassifierSignalId =
+  | 'device_lost_bracketed'
+  | 'webgpu_device_lost'
+  | 'dxgi_error_device_hung'
+  | 'dxgi_error_device_removed'
+  | 'dxgi_error_device_reset'
+  | 'hresult_887a0005'
+  | 'hresult_887a0006'
+  | 'hresult_887a0007';
+
+export type EmbeddingClassification =
+  | { readonly kind: 'webgpu_device_lost'; readonly signal: ClassifierSignalId }
+  | { readonly kind: 'generic' };
+
+/** Finite watchdog transitions, for typed diagnostics only (§7.1). */
+export type WatchdogTransition =
+  | 'armed'
+  | 'rescheduled'
+  | 'reschedule_declined'
+  | 'cancelled'
+  | 'fired_and_revalidated'
+  | 'fired_and_rejected';
+
+/**
+ * Why a watchdog callback that fired did not produce an unavailability
+ * condition. `stale_epoch` is an ordinary, expected occurrence under
+ * clear-before-set (§6.6.1 step 7), not an error.
+ */
+export type WatchdogRejectionReason =
+  | 'stale_epoch'
+  | 'null_slot'
+  | 'realm_terminal'
+  | 'token_changed'
+  | 'already_settled'
+  | 'generation_changed';
+
+/** Result of the pre-invocation logging/identity gate (§6.4). */
+export type LoggingOwnershipFailure =
+  | 'module_identity_mismatch'
+  | 'integrity_mismatch'
+  | 'setup_failed'
+  | 'transformers_readback_failed'
+  | 'ort_readback_failed'
+  | 'not_bound';
+
+export type LoggingOwnershipResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: LoggingOwnershipFailure };
+
+// ─── Classifier (§6.8) ───────────────────────────────────────
+
+/**
+ * The fixed signal order is normative: it decides precedence when one bounded
+ * string contains several signals. Appending is not automatically safe — see
+ * §6.8's classifier-evolution procedure, which requires incident evidence, a
+ * named in-place CP revision reviewed by a non-author, and fixtures.
+ */
+const CLASSIFIER_SIGNALS: ReadonlyArray<readonly [string, ClassifierSignalId]> = Object.freeze([
+  ['[Device] is lost', 'device_lost_bracketed'],
+  ['WebGPU device lost', 'webgpu_device_lost'],
+  ['DXGI_ERROR_DEVICE_HUNG', 'dxgi_error_device_hung'],
+  ['DXGI_ERROR_DEVICE_REMOVED', 'dxgi_error_device_removed'],
+  ['DXGI_ERROR_DEVICE_RESET', 'dxgi_error_device_reset'],
+  ['0x887A0005', 'hresult_887a0005'],
+  ['0x887A0006', 'hresult_887a0006'],
+  ['0x887A0007', 'hresult_887a0007'],
+] as ReadonlyArray<readonly [string, ClassifierSignalId]>);
+
+/** Per-field UTF-16 unit cap (§6.8 step 5). */
+const CLASSIFIER_FIELD_CAP = 2048;
+/** Aggregate UTF-16 unit cap across the whole traversal (§6.8 step 2). */
+const CLASSIFIER_AGGREGATE_CAP = 8192;
+/** Depths 0–4 are eligible; a cause at depth 5 or greater is ignored. */
+const CLASSIFIER_MAX_DEPTH = 4;
+
+const GENERIC: EmbeddingClassification = Object.freeze({ kind: 'generic' as const });
+
+/**
+ * Operation context supplied to the classifier. The WebGPU gate is evaluated
+ * from this alone — never from the inspected text (§6.8).
+ */
+export interface ClassifierContext {
+  /** Which kind of operation produced the error. */
+  readonly kind: 'construction' | 'warmup' | 'inference';
+  /** The device this attempt targeted, set before construction/warmup (§6.3 rule 1). */
+  readonly attemptedDevice: string | null;
+  /** The published/bound active device of the pipeline in use. */
+  readonly activeDevice: string | null;
+}
+
+/**
+ * The WebGPU gate (§6.8). True only for:
+ *   (a) a construction/warmup attempt whose exact `attemptedDevice` is 'webgpu'; or
+ *   (b) inference on a bound pipeline whose exact active device is 'webgpu'.
+ *
+ * CPU, DML, CUDA, unknown, missing, or conflicting context is generic even if
+ * inspected text contains a signal.
+ */
+function isWebGpuGateOpen(context: ClassifierContext): boolean {
+  if (context.kind === 'construction' || context.kind === 'warmup') {
+    return context.attemptedDevice === 'webgpu';
+  }
+  if (context.activeDevice !== 'webgpu') return false;
+  // Conflicting context (bound active device is WebGPU but this attempt targeted
+  // a different device) is generic, per §6.8.
+  if (context.attemptedDevice !== null && context.attemptedDevice !== 'webgpu') return false;
+  return true;
+}
+
+/**
+ * Read exactly one field with one independent guarded operation. A throwing,
+ * revoked, or hostile getter/Proxy trap makes only that field absent: it
+ * neither aborts the traversal nor produces text (§6.8 step 4).
+ */
+function guardedRead(target: object, field: 'name' | 'message' | 'cause'): unknown {
+  try {
+    return Reflect.get(target, field, target);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Bounded, hostile-object-safe device-loss classifier (§6.8).
+ *
+ * Deliberately literal English/current-stack evidence. Unrecognized, localized,
+ * differently cased, truncated-beyond-cap, or newly emitted wording remains
+ * `generic` — which is the safe default, because a generic failure degrades
+ * availability without asserting a terminal device loss.
+ */
+export function classifyEmbeddingError(
+  error: unknown,
+  context: ClassifierContext,
+): EmbeddingClassification {
+  // Step 1 — if the gate is false, return generic WITHOUT inspecting the error.
+  if (!isWebGpuGateOpen(context)) return GENERIC;
+
+  let remainingAggregateUtf16 = CLASSIFIER_AGGREGATE_CAP;
+  const seen = new WeakSet<object>();
+
+  /** Inspect one bounded string. Returns the matched signal, or null. */
+  const inspectString = (value: string): ClassifierSignalId | null => {
+    const inspectedUnits = Math.min(value.length, CLASSIFIER_FIELD_CAP, remainingAggregateUtf16);
+    // Empty strings consume zero (§12.3 item 8).
+    if (inspectedUnits <= 0) {
+      return null;
+    }
+    const bounded = value.substring(0, inspectedUnits);
+    // Decrement by exactly the inspected units whether or not a signal matches.
+    remainingAggregateUtf16 -= inspectedUnits;
+    for (const [signal, id] of CLASSIFIER_SIGNALS) {
+      if (bounded.includes(signal)) return id;
+    }
+    return null;
+  };
+
+  let current: unknown = error;
+  for (let depth = 0; depth <= CLASSIFIER_MAX_DEPTH; depth++) {
+    // Aggregate exhaustion stops before every later field/cause (§6.8 step 5).
+    if (remainingAggregateUtf16 <= 0) break;
+
+    if (typeof current === 'string') {
+      // A primitive string root/cause is one inspectable string field.
+      const hit = inspectString(current);
+      if (hit) return { kind: 'webgpu_device_lost', signal: hit };
+      break; // A string has no `cause`; the branch ends here.
+    }
+
+    if (current === null || (typeof current !== 'object' && typeof current !== 'function')) {
+      // Other primitives are ignored. Never call String(error) or any coercion hook.
+      break;
+    }
+
+    const node = current as object;
+    // Identity tracking terminates cyclic/self/mutual causes (§6.8 step 4).
+    if (seen.has(node)) break;
+    seen.add(node);
+
+    // Read exactly `name`, then `message`, then `cause` — nothing else. Never
+    // enumerate, spread, serialize, or inspect a prototype deliberately.
+    const name = guardedRead(node, 'name');
+    const message = guardedRead(node, 'message');
+    const cause = guardedRead(node, 'cause');
+
+    if (typeof name === 'string') {
+      const hit = inspectString(name);
+      if (hit) return { kind: 'webgpu_device_lost', signal: hit };
+    }
+    if (remainingAggregateUtf16 <= 0) break;
+    if (typeof message === 'string') {
+      const hit = inspectString(message);
+      if (hit) return { kind: 'webgpu_device_lost', signal: hit };
+    }
+
+    current = cause;
+  }
+
+  return GENERIC;
+}
+
+// ─── Seams (test-only injection) ─────────────────────────────
+
+export interface GuardTimerHandle {
+  /** Present on Node/Bun timer handles; absent on injected test handles. */
+  unref?: () => unknown;
+}
+
+export interface GuardSeams {
+  now(): number;
+  setTimeout(callback: () => void, ms: number): GuardTimerHandle;
+  clearTimeout(handle: GuardTimerHandle): void;
+  weakRef<T extends object>(target: T): { deref(): T | undefined };
+}
+
+const DEFAULT_SEAMS: GuardSeams = Object.freeze({
+  now: () => Date.now(),
+  setTimeout: (callback: () => void, ms: number) =>
+    setTimeout(callback, ms) as unknown as GuardTimerHandle,
+  clearTimeout: (handle: GuardTimerHandle) => clearTimeout(handle as never),
+  weakRef: <T extends object>(target: T) => new WeakRef(target),
+});
+
+// ─── Guard state (§6.2, §6.3) ────────────────────────────────
+
+/**
+ * The single mutable watchdog slot's contents (§6.2, §6.6.1).
+ *
+ * The **slot** is one mutable location whose identity and state persist for the
+ * realm; the `handle` object it holds does **not** persist, because
+ * `clearTimeout` followed by `setTimeout` necessarily yields a different handle
+ * object. No implementation or test may assert `oldHandle === newHandle`
+ * (§11.3 item 31) — the invariant that holds is that at most one live handle
+ * exists at any instant.
+ */
+export interface WatchdogRecord {
+  handle: GuardTimerHandle;
+  dueAt: number;
+  epoch: number;
+  token: number;
+  generation: number;
+  phase: EmbeddingOperationPhase;
+}
+
+export interface OperationRecord {
+  readonly token: number;
+  generation: number;
+  /** Direct strong pipeline reference when available (§6.2, §6.9 step 4). */
+  pipelineRef: object | null;
+  publicTimedOut: boolean;
+  failureAccounted: boolean;
+  phase: EmbeddingOperationPhase;
+  /** Opaque promises invoked by this public operation that have not settled. */
+  outstanding: number;
+  /** Set once the provider guarantees no further invocation under this token. */
+  completed: boolean;
+}
+
+export interface GenerationRecord {
+  readonly generation: number;
+  ref: { deref(): object | undefined };
+  attemptedDevice: string | null;
+  activeDevice: string | null;
+  state: 'initializing' | 'warming' | 'ready' | 'running' | 'fenced';
+}
+
+/**
+ * Observable record of the most recent watchdog firing. Exists because §7.1
+ * requires the watchdog transition to be recorded as a finite enumeration, and
+ * because it is the exact point at which CP-062 step 13 (C-08) wires
+ * `enterUnavailable(...)`.
+ */
+export interface WatchdogOutcome {
+  readonly transition: 'fired_and_revalidated' | 'fired_and_rejected';
+  readonly rejection: WatchdogRejectionReason | null;
+  readonly token: number;
+  readonly generation: number;
+  /** Captured live inside the callback, never at arming (§6.6.1 step 7). */
+  readonly phase: EmbeddingOperationPhase | null;
+  readonly epoch: number;
+}
+
+interface BoundLoggingModules {
+  transformers: object;
+  transformersEnv: Record<string, unknown>;
+  logLevelNone: number;
+  ort: object;
+  ortEnv: Record<string, unknown>;
+  integrity: string;
+}
+
+export interface AdmissionGrant {
+  readonly admitted: true;
+  readonly token: number;
+  readonly generation: number;
+}
+
+export interface AdmissionRefused {
+  readonly admitted: false;
+  readonly refusal: AdmissionRefusal;
+}
+
+export type AdmissionResult = AdmissionGrant | AdmissionRefused;
+
+/** Outcome of a settled opaque operation promise, as the guard classified it. */
+export interface SettlementDisposition {
+  /** True when this settlement transitioned the realm to terminal. */
+  readonly terminal: boolean;
+  readonly classification: EmbeddingClassification;
+  /** True when the public operation had already timed out when this settled. */
+  readonly late: boolean;
+}
+
+// ─── The guard ───────────────────────────────────────────────
+
+export class EmbeddingRealmGuard {
+  readonly descriptor = GUARD_DESCRIPTOR;
+  readonly contractVersion = GUARD_CONTRACT_VERSION;
+
+  private state: RealmGuardState = 'unconfigured';
+  private terminalReason: TerminalReason | null = null;
+  private terminalSignal: ClassifierSignalId | null = null;
+
+  private nextToken = 1;
+  private nextGeneration = 1;
+  private operation: OperationRecord | null = null;
+
+  /** Weak entries plus allowlisted metadata only — never a strong pipeline. */
+  private readonly liveGenerations = new Map<number, GenerationRecord>();
+  /** Strong references, populated ONLY during exact WebGPU terminal transition. */
+  private readonly terminalRetainedPipelines: object[] = [];
+  /** Weak targets already collected at terminal — recorded as uncontrollable. */
+  private uncontrollableAtTerminal = 0;
+  /** Generations that construction never returned an object for (§6.3 rule 11). */
+  private constructionResiduals = 0;
+
+  /** Monotonic counter; never read as operational truth (§6.2). */
+  private watchdogEpoch = 0;
+  /** THE single mutable slot. There is never a second slot. */
+  private watchdog: WatchdogRecord | null = null;
+  private lastWatchdogOutcome: WatchdogOutcome | null = null;
+  private watchdogTransitions: WatchdogTransition[] = [];
+
+  private bound: BoundLoggingModules | null = null;
+  private expectedIntegrity: string | null = null;
+
+  private seams: GuardSeams = DEFAULT_SEAMS;
+
+  /** True when an incompatible value occupied the realm key — fail closed. */
+  private incompatible = false;
+
+  // ── Realm/incompatibility ──
+
+  markIncompatible(): void {
+    this.incompatible = true;
+  }
+
+  isIncompatible(): boolean {
+    return this.incompatible;
+  }
+
+  getState(): RealmGuardState {
+    return this.state;
+  }
+
+  isTerminal(): boolean {
+    return this.state === 'terminal';
+  }
+
+  /**
+   * Idempotent `unconfigured → idle` transition (§6.2). Called when a provider
+   * is constructed and on first admission; it never leaves `terminal`.
+   */
+  configure(): void {
+    if (this.state === 'unconfigured') this.state = 'idle';
+  }
+
+  getTerminalReason(): TerminalReason | null {
+    return this.terminalReason;
+  }
+
+  getTerminalSignal(): ClassifierSignalId | null {
+    return this.terminalSignal;
+  }
+
+  // ── Admission (§6.5) ──
+
+  /**
+   * Step 1 of §6.5: read only the guard's terminal/owned state and attempt to
+   * acquire a fresh token. This is a PURE inspection of guard state — it makes
+   * no breaker query, no `getPipeline()` call, no `pipelinePromise` join, and no
+   * native invocation. On success it sets `operationPhase` and arms the single
+   * ownership watchdog BEFORE any breaker, factory, or pipe work.
+   */
+  admit(phase: 'factory' | 'inference', generation?: number): AdmissionResult {
+    if (this.incompatible) return { admitted: false, refusal: 'guard_incompatible' };
+    if (this.state === 'terminal') return { admitted: false, refusal: 'terminal' };
+    this.configure();
+    if (this.operation !== null) return { admitted: false, refusal: 'busy' };
+
+    const token = this.nextToken++;
+    const gen = generation ?? this.nextGeneration;
+    this.operation = {
+      token,
+      generation: gen,
+      pipelineRef: null,
+      publicTimedOut: false,
+      failureAccounted: false,
+      phase,
+      outstanding: 0,
+      completed: false,
+    };
+    this.state = 'owned';
+    this.armWatchdog(token, gen, phase);
+    return { admitted: true, token, generation: gen };
+  }
+
+  /** True only for the token that currently owns the realm. */
+  owns(token: number): boolean {
+    return this.operation !== null && this.operation.token === token;
+  }
+
+  getOperationPhase(token: number): EmbeddingOperationPhase | null {
+    return this.owns(token) ? this.operation!.phase : null;
+  }
+
+  /**
+   * Advance the closed phase discriminator at the existing transitions:
+   * `factory` → `warmup` once a concrete pipeline is returned and warmup
+   * begins → `inference` once warmup settles and inference is invoked.
+   */
+  advancePhase(token: number, phase: EmbeddingOperationPhase): void {
+    if (!this.owns(token)) return;
+    this.operation!.phase = phase;
+  }
+
+  setOperationGeneration(token: number, generation: number): void {
+    if (!this.owns(token)) return;
+    this.operation!.generation = generation;
+  }
+
+  /** Retain the current operation's direct strong pipeline reference (§6.2). */
+  attachOperationPipeline(token: number, pipeline: unknown): void {
+    if (!this.owns(token)) return;
+    if (pipeline !== null && (typeof pipeline === 'object' || typeof pipeline === 'function')) {
+      this.operation!.pipelineRef = pipeline as object;
+    }
+  }
+
+  isFailureAccounted(token: number): boolean {
+    return this.owns(token) ? this.operation!.failureAccounted : true;
+  }
+
+  markFailureAccounted(token: number): void {
+    if (!this.owns(token)) return;
+    this.operation!.failureAccounted = true;
+  }
+
+  /**
+   * The public timeout fired while the event loop was runnable (§6.6). The timer
+   * does not cancel `pipe(...)`; the token remains owned; and the single
+   * ownership watchdog is evaluated for SHORTENING by the exact `min` rule.
+   */
+  notePublicTimeout(token: number): void {
+    if (!this.owns(token)) return;
+    this.operation!.publicTimedOut = true;
+    this.rescheduleWatchdogOnTimeout(token);
+  }
+
+  hasPublicTimedOut(token: number): boolean {
+    return this.owns(token) ? this.operation!.publicTimedOut : false;
+  }
+
+  /**
+   * The provider guarantees it will invoke no further opaque promise under this
+   * token. Ownership releases only when that is true AND every promise the
+   * public operation actually invoked has settled AND the realm is non-terminal
+   * (§6.5). A timed-out operation whose promise never settles therefore retains
+   * ownership permanently, until the model-owner process is replaced.
+   */
+  completeOperation(token: number): void {
+    if (!this.owns(token)) return;
+    this.operation!.completed = true;
+    this.releaseIfQuiescent(token);
+  }
+
+  // ── Generations (§6.3) ──
+
+  /** Allocate the next opaque generation ID for a construction attempt. */
+  openGeneration(): number {
+    return this.nextGeneration++;
+  }
+
+  /** Rule 1: set `attemptedDevice` BEFORE invoking construction for that device. */
+  noteAttemptedDevice(generation: number, device: string): void {
+    const existing = this.liveGenerations.get(generation);
+    if (existing) {
+      existing.attemptedDevice = device;
+      return;
+    }
+    this.liveGenerations.set(generation, {
+      generation,
+      // Placeholder weak entry until a concrete pipeline is registered. `deref()`
+      // returning undefined is exactly right: there is no object yet.
+      ref: { deref: () => undefined },
+      attemptedDevice: device,
+      activeDevice: null,
+      state: 'initializing',
+    });
+  }
+
+  getAttemptedDevice(generation: number): string | null {
+    return this.liveGenerations.get(generation)?.attemptedDevice ?? null;
+  }
+
+  /**
+   * Rule 2: once `pipeline(...)` returns a concrete pipeline, register a weak
+   * entry immediately — BEFORE warmup. Healthy registration creates no
+   * guard-owned strong lifetime (§6.11).
+   */
+  registerGeneration(generation: number, pipeline: object, device: string): void {
+    this.pruneDeadGenerations();
+    const existing = this.liveGenerations.get(generation);
+    const record: GenerationRecord = {
+      generation,
+      ref: this.seams.weakRef(pipeline),
+      attemptedDevice: existing?.attemptedDevice ?? device,
+      activeDevice: device,
+      state: 'warming',
+    };
+    this.liveGenerations.set(generation, record);
+  }
+
+  /**
+   * Rule 6: on generic warmup failure AFTER settlement, unregister that
+   * generation's weak metadata and preserve baseline local-reference lifetime.
+   * Adds no guard strong retention and calls no release/dispose.
+   */
+  unregisterGeneration(generation: number): void {
+    this.liveGenerations.delete(generation);
+  }
+
+  markGenerationReady(generation: number, device: string): void {
+    const record = this.liveGenerations.get(generation);
+    if (!record) return;
+    record.state = 'ready';
+    record.activeDevice = device;
+  }
+
+  /** Rule 11: construction rejected before returning a concrete pipeline. */
+  noteConstructionResidual(generation: number): void {
+    this.constructionResiduals++;
+    this.liveGenerations.delete(generation);
+  }
+
+  getConstructionResidualCount(): number {
+    return this.constructionResiduals;
+  }
+
+  /** Rule 5 fence: a late result from a fenced generation is never published. */
+  isGenerationFenced(generation: number): boolean {
+    if (this.state === 'terminal') return true;
+    return this.liveGenerations.get(generation)?.state === 'fenced';
+  }
+
+  /** Opportunistic pruning (§6.2). No `FinalizationRegistry` is used anywhere. */
+  pruneDeadGenerations(): number {
+    let pruned = 0;
+    for (const [generation, record] of this.liveGenerations) {
+      if (record.state === 'initializing') continue; // no object registered yet
+      if (record.ref.deref() === undefined) {
+        this.liveGenerations.delete(generation);
+        pruned++;
+      }
+    }
+    return pruned;
+  }
+
+  getLiveGenerationCount(): number {
+    return this.liveGenerations.size;
+  }
+
+  /** Test/diagnostic view. Returns allowlisted metadata only — never the object. */
+  describeGenerations(): Array<{
+    generation: number;
+    attemptedDevice: string | null;
+    activeDevice: string | null;
+    state: GenerationRecord['state'];
+    live: boolean;
+  }> {
+    return [...this.liveGenerations.values()].map(record => ({
+      generation: record.generation,
+      attemptedDevice: record.attemptedDevice,
+      activeDevice: record.activeDevice,
+      state: record.state,
+      live: record.ref.deref() !== undefined,
+    }));
+  }
+
+  getTerminalRetainedCount(): number {
+    return this.terminalRetainedPipelines.length;
+  }
+
+  getUncontrollableAtTerminalCount(): number {
+    return this.uncontrollableAtTerminal;
+  }
+
+  /** Test-only: is this exact object being retained by terminal containment? */
+  isTerminallyRetained(pipeline: object): boolean {
+    return this.terminalRetainedPipelines.includes(pipeline);
+  }
+
+  // ── Terminal containment (§6.9) ──
+
+  /**
+   * Exact device-loss response. Steps 1–10 are containment; nothing downstream
+   * may block, delay, reorder, or weaken them.
+   *
+   * SAMS calls zero `dispose()`, zero `release()`, no `FinalizationRegistry`,
+   * and no cleanup that could trigger finalization (step 7).
+   */
+  enterTerminal(signal: ClassifierSignalId, token?: number): void {
+    if (this.state === 'terminal') return;
+
+    // 1 — transition to the absorbing terminal state.
+    this.state = 'terminal';
+    this.terminalReason = 'webgpu_device_lost';
+    this.terminalSignal = signal;
+
+    // The watchdog observes unresolved ownership; terminal containment has
+    // already set the condition, so no handle may outlive this transition.
+    this.cancelWatchdog();
+
+    // 2 — opportunistically prune dead weak entries.
+    this.pruneDeadGenerations();
+
+    // 3/4/6 — dereference every remaining weak entry, promote every still-live
+    // concrete pipeline, and record already-dead targets only as no longer
+    // controllable. SAMS cannot promote or recover a collected target.
+    for (const record of this.liveGenerations.values()) {
+      const target = record.ref.deref();
+      if (target === undefined) {
+        this.uncontrollableAtTerminal++;
+      } else if (!this.terminalRetainedPipelines.includes(target)) {
+        this.terminalRetainedPipelines.push(target);
+      }
+      // 5 — fence all generation metadata.
+      record.state = 'fenced';
+    }
+
+    // 4 — promote the current operation's direct strong reference even if
+    // registry state is incomplete. `token` narrows the diagnostic only; the
+    // reference promoted is the owning operation's either way.
+    void token;
+    const current = this.operation?.pipelineRef ?? null;
+    if (current !== null && !this.terminalRetainedPipelines.includes(current)) {
+      this.terminalRetainedPipelines.push(current);
+    }
+
+    // Ownership is retained and fenced, not released (§6.9).
+    samsDebug.warn('embedding', 'embedding_realm_terminal', {
+      reason: this.terminalReason,
+      signal,
+      retained: this.terminalRetainedPipelines.length,
+      uncontrollable: this.uncontrollableAtTerminal,
+    });
+
+    // CP-062 step 13 (C-08) wires §6.9 step 11 here: after containment
+    // completes, `enterUnavailable('terminal_device_loss')` plus the one
+    // operational event §7.4's mapping selects. Strictly downstream of steps
+    // 1–10 above, total, and failure-absorbed.
+    this.declareUnavailability('terminal_device_loss', signal);
+  }
+
+  // ── Settlement (§6.5 steps 7–8, §6.7) ──
+
+  /**
+   * Attach fulfillment and rejection handlers to an opaque operation promise
+   * IMMEDIATELY at invocation (§6.5 step 7). The returned promise never rejects,
+   * so no late fulfillment or rejection can become unhandled (§11.3 item 6).
+   *
+   * The guard's handler is attached before the caller's race, so on settlement
+   * the guard's classification runs first and `isTerminal()` is already correct
+   * when the caller inspects it. That ordering is load-bearing.
+   */
+  observeSettlement<T>(
+    token: number,
+    invocation: Promise<T>,
+    context: ClassifierContext,
+  ): Promise<{ ok: true; value: T } | { ok: false; error: unknown }> {
+    if (this.owns(token)) this.operation!.outstanding++;
+
+    const settled = invocation.then(
+      (value): { ok: true; value: T } | { ok: false; error: unknown } => ({ ok: true, value }),
+      (error: unknown): { ok: true; value: T } | { ok: false; error: unknown } => ({ ok: false, error }),
+    );
+
+    void settled.then(outcome => {
+      this.noteSettlement(token, outcome, context);
+    });
+
+    return settled;
+  }
+
+  private noteSettlement(
+    token: number,
+    outcome: { ok: true; value: unknown } | { ok: false; error: unknown },
+    context: ClassifierContext,
+  ): SettlementDisposition {
+    const owned = this.owns(token);
+    const late = owned ? this.operation!.publicTimedOut : false;
+
+    if (owned) this.operation!.outstanding = Math.max(0, this.operation!.outstanding - 1);
+
+    // Clear the live handle and null the slot as the FIRST action of the
+    // settlement that ends the operation, before any other late-settlement work
+    // (§6.6.1 step 6). It is not cleared by an intermediate settlement inside a
+    // still-running operation, because the watchdog covers the whole ownership
+    // interval — a factory promise that settles into a warmup that never settles
+    // must remain observed (V-06), and a batch's first sub-batch settling must
+    // not blind the realm to the rest of the chain (§6.5).
+    if (owned && this.operation!.completed && this.operation!.outstanding === 0) {
+      this.cancelWatchdog();
+    }
+
+    let classification: EmbeddingClassification = GENERIC;
+    let terminal = false;
+
+    if (!outcome.ok) {
+      classification = classifyEmbeddingError(outcome.error, context);
+      if (classification.kind === 'webgpu_device_lost' && this.state !== 'terminal') {
+        // Late exact WebGPU loss is terminal regardless of any prior timeout
+        // count, and adds no generic count (§6.7).
+        this.enterTerminal(classification.signal, token);
+        terminal = true;
+      }
+    }
+
+    if (!terminal) this.releaseIfQuiescent(token);
+
+    return { terminal, classification, late };
+  }
+
+  private releaseIfQuiescent(token: number): void {
+    if (!this.owns(token)) return;
+    if (this.state === 'terminal') return; // fenced, never released (§6.9)
+    const operation = this.operation!;
+    if (!operation.completed || operation.outstanding > 0) return;
+
+    // Ordinary token release clears the live handle too; no path leaves a live
+    // handle behind a released token or a populated slot (§6.6.1 step 6).
+    this.cancelWatchdog();
+
+    // CP-062 step 13 (C-08) wires §6.7's clearer here: a late settlement clears
+    // the unavailability condition THIS operation set, matched on token and
+    // generation so a stale settlement never clears a newer episode.
+    this.clearUnavailability(operation.token, operation.generation);
+
+    this.operation = null;
+    this.state = 'idle';
+  }
+
+  // ── The ownership watchdog (§6.6.1) ──
+
+  private armWatchdog(
+    token: number,
+    generation: number,
+    phase: EmbeddingOperationPhase,
+  ): void {
+    const dueAt = this.seams.now() + EMBEDDING_INIT_UNAVAILABLE_MS;
+    this.setWatchdogSlot(dueAt, token, generation, phase, 'armed');
+  }
+
+  /**
+   * The single reschedule point (§6.6.1 step 3), and a total function:
+   *
+   *   candidate_due = (inference timeout instant) + EMBEDDING_STALL_UNAVAILABLE_MS
+   *   effective_due = min(current_due, candidate_due)
+   *
+   * If and only if `candidate_due < current_due` the slot's contents are
+   * replaced, clear-before-set, with a freshly minted epoch. Otherwise NOTHING
+   * happens at all: no clear, no new handle, no new epoch, no change to `dueAt`.
+   * `min` governs, so no reschedule can ever postpone detection.
+   */
+  private rescheduleWatchdogOnTimeout(token: number): void {
+    const slot = this.watchdog;
+    if (slot === null || !this.owns(token)) return;
+
+    const candidateDue = this.seams.now() + EMBEDDING_STALL_UNAVAILABLE_MS;
+    if (!(candidateDue < slot.dueAt)) {
+      this.watchdogTransitions.push('reschedule_declined');
+      return;
+    }
+
+    this.setWatchdogSlot(
+      candidateDue,
+      token,
+      this.operation!.generation,
+      this.operation!.phase,
+      'rescheduled',
+    );
+  }
+
+  /**
+   * Clear-before-set on the one persistent mutable slot. The slot's identity and
+   * state persist across a replacement; the `handle` object it holds does not.
+   * At most one live handle exists in the realm at any instant.
+   */
+  private setWatchdogSlot(
+    dueAt: number,
+    token: number,
+    generation: number,
+    phase: EmbeddingOperationPhase,
+    transition: WatchdogTransition,
+  ): void {
+    // (a) clear the currently live handle FIRST.
+    if (this.watchdog !== null) {
+      this.seams.clearTimeout(this.watchdog.handle);
+      this.watchdog = null;
+    }
+
+    // (c) mint a new epoch — this arming's immutable identity, and the only
+    // value the callback captures.
+    const epoch = ++this.watchdogEpoch;
+    const delay = Math.max(0, dueAt - this.seams.now());
+
+    // (b) only then create the new handle.
+    const handle = this.seams.setTimeout(() => {
+      this.onWatchdogFired(epoch);
+    }, delay);
+    // MUST NOT hold the process open, extend shutdown, or participate in any
+    // liveness or exit decision (§6.6.1 step 5).
+    try {
+      handle.unref?.();
+    } catch {
+      /* injected test handles need not implement unref */
+    }
+
+    this.watchdog = { handle, dueAt, epoch, token, generation, phase };
+    this.watchdogTransitions.push(transition);
+  }
+
+  private cancelWatchdog(): void {
+    if (this.watchdog === null) return;
+    this.seams.clearTimeout(this.watchdog.handle);
+    this.watchdog = null;
+    this.watchdogTransitions.push('cancelled');
+  }
+
+  /**
+   * Callback revalidation is total and performed inside the callback (§6.6.1
+   * step 7). Exactly one value is captured at arming: the immutable `epoch`.
+   *
+   * The captured epoch is necessary, not a convenience. Once an old timer's
+   * callback has been queued and the slot replaced, live state is identical for
+   * the stale and the current callback — both read the same slot — so nothing
+   * readable at call time can distinguish them.
+   */
+  private onWatchdogFired(expectedEpoch: number): void {
+    const slot = this.watchdog;
+
+    // Epoch equality FIRST. No later check may run before this one, because
+    // every later check is meaningless for a callback that does not own the slot.
+    if (slot === null) {
+      this.recordWatchdogRejection('null_slot', expectedEpoch, null);
+      return;
+    }
+    if (slot.epoch !== expectedEpoch) {
+      this.recordWatchdogRejection('stale_epoch', expectedEpoch, slot);
+      return;
+    }
+
+    if (this.state === 'terminal') {
+      // Terminal containment has already set the condition; exit silently.
+      this.recordWatchdogRejection('realm_terminal', expectedEpoch, slot);
+      return;
+    }
+    if (this.operation === null || this.operation.token !== slot.token) {
+      this.recordWatchdogRejection('token_changed', expectedEpoch, slot);
+      return;
+    }
+    if (this.operation.completed && this.operation.outstanding === 0) {
+      this.recordWatchdogRejection('already_settled', expectedEpoch, slot);
+      return;
+    }
+    if (this.operation.generation !== slot.generation) {
+      this.recordWatchdogRejection('generation_changed', expectedEpoch, slot);
+      return;
+    }
+
+    // The CURRENT phase is captured at this moment, not at arming.
+    const phase = this.operation.phase;
+    this.lastWatchdogOutcome = Object.freeze({
+      transition: 'fired_and_revalidated' as const,
+      rejection: null,
+      token: slot.token,
+      generation: slot.generation,
+      phase,
+      epoch: expectedEpoch,
+    });
+    this.watchdogTransitions.push('fired_and_revalidated');
+
+    samsDebug.warn('embedding', 'embedding_ownership_unresolved', {
+      phase,
+      operation: slot.token,
+      generation: slot.generation,
+      transition: 'fired_and_revalidated',
+    });
+
+    // CP-062 step 13 (C-08) wires the watchdog producer here:
+    // `enterUnavailable('ownership_stall', token, generation)` after this
+    // complete revalidation, never before it.
+    this.declareUnavailability('ownership_stall', null, slot.token, slot.generation, phase);
+  }
+
+  private recordWatchdogRejection(
+    rejection: WatchdogRejectionReason,
+    epoch: number,
+    slot: WatchdogRecord | null,
+  ): void {
+    this.lastWatchdogOutcome = Object.freeze({
+      transition: 'fired_and_rejected' as const,
+      rejection,
+      token: slot?.token ?? -1,
+      generation: slot?.generation ?? -1,
+      phase: null,
+      epoch,
+    });
+    this.watchdogTransitions.push('fired_and_rejected');
+  }
+
+  // ── Observation surface for tests and diagnostics ──
+
+  /** Allowlisted view of the single slot. Never exposes the handle object. */
+  describeWatchdogSlot(): Omit<WatchdogRecord, 'handle'> | null {
+    if (this.watchdog === null) return null;
+    const { handle: _handle, ...rest } = this.watchdog;
+    return { ...rest };
+  }
+
+  hasLiveWatchdogHandle(): boolean {
+    return this.watchdog !== null;
+  }
+
+  getWatchdogEpochCounter(): number {
+    return this.watchdogEpoch;
+  }
+
+  getLastWatchdogOutcome(): WatchdogOutcome | null {
+    return this.lastWatchdogOutcome;
+  }
+
+  getWatchdogTransitions(): readonly WatchdogTransition[] {
+    return this.watchdogTransitions;
+  }
+
+  /**
+   * Test-only observation of the condition CP-062 step 13 (C-08) will produce.
+   * Until that step lands this is the observable effect of the producer call
+   * site, and it is what V-06/V-07 assert against.
+   */
+  private declaredUnavailability:
+    | {
+        reason: 'terminal_device_loss' | 'ownership_stall';
+        signal: ClassifierSignalId | null;
+        token: number | null;
+        generation: number | null;
+        phase: EmbeddingOperationPhase | null;
+      }
+    | null = null;
+
+  private declareUnavailability(
+    reason: 'terminal_device_loss' | 'ownership_stall',
+    signal: ClassifierSignalId | null = null,
+    token: number | null = null,
+    generation: number | null = null,
+    phase: EmbeddingOperationPhase | null = null,
+  ): void {
+    // Total and failure-absorbed: this can never block, delay, reorder, weaken,
+    // or alter containment, and never throws into guard code (§6.9).
+    try {
+      if (this.declaredUnavailability?.reason === 'terminal_device_loss') return;
+      this.declaredUnavailability = { reason, signal, token, generation, phase };
+    } catch {
+      /* absorbed */
+    }
+  }
+
+  private clearUnavailability(token: number, generation: number): void {
+    try {
+      const current = this.declaredUnavailability;
+      if (current === null) return;
+      // Terminal loss never clears — it is absorbing until realm replacement.
+      if (current.reason === 'terminal_device_loss') return;
+      // A stale settlement from a superseded operation never clears a newer
+      // episode (§6.12).
+      if (current.token !== token || current.generation !== generation) return;
+      this.declaredUnavailability = null;
+    } catch {
+      /* absorbed */
+    }
+  }
+
+  getDeclaredUnavailability(): Readonly<{
+    reason: 'terminal_device_loss' | 'ownership_stall';
+    signal: ClassifierSignalId | null;
+    token: number | null;
+    generation: number | null;
+    phase: EmbeddingOperationPhase | null;
+  }> | null {
+    return this.declaredUnavailability;
+  }
+
+  // ── Module identity and log-level ownership (§6.4) ──
+
+  setExpectedIntegrity(evidence: string): void {
+    this.expectedIntegrity = evidence;
+  }
+
+  isLoggingOwnershipBound(): boolean {
+    return this.bound !== null;
+  }
+
+  /**
+   * Bind the exact in-memory Transformers and ORT module objects, plus nonsecret
+   * integrity evidence, to the guard. The closed-world ownership interval begins
+   * BEFORE the first factory/ORT session construction and does not end until
+   * every opaque operation Promise has settled or the model-owner process is
+   * replaced (§6.4).
+   */
+  bindLoggingOwnership(binding: {
+    transformers: object;
+    transformersEnv: Record<string, unknown>;
+    logLevelNone: number;
+    ort: object;
+    ortEnv: Record<string, unknown>;
+    integrity: string;
+  }): void {
+    this.bound = { ...binding };
+    if (this.expectedIntegrity === null) this.expectedIntegrity = binding.integrity;
+  }
+
+  /**
+   * Run immediately before EVERY Nomic pipeline/session factory invocation and
+   * every warmup/scalar/batch/sub-batch `pipe(...)` invocation (§6.4).
+   *
+   * This is module-instance-global mutation, not per-invocation isolation. The
+   * immediate checks detect pre-call drift but cannot observe a mid-operation
+   * mutator; the privacy guarantee therefore depends on the full-operation
+   * closed-world exclusivity proof, not on repeated reads alone.
+   *
+   * Never logs a raw identity path, absolute-path hash, setup exception, module
+   * object, or bundle contents.
+   */
+  assertLoggingOwnership(current: {
+    transformers: object;
+    ort: object;
+    integrity: string;
+  }): LoggingOwnershipResult {
+    const bound = this.bound;
+    if (bound === null) return { ok: false, reason: 'not_bound' };
+
+    // 1 — exact module-object identity.
+    if (!Object.is(current.transformers, bound.transformers) || !Object.is(current.ort, bound.ort)) {
+      return { ok: false, reason: 'module_identity_mismatch' };
+    }
+    // 2 — integrity evidence still matches the release census.
+    if (this.expectedIntegrity !== null && current.integrity !== this.expectedIntegrity) {
+      return { ok: false, reason: 'integrity_mismatch' };
+    }
+    // 3 — use LogLevel.NONE exported by that exact Transformers module instance.
+    try {
+      bound.transformersEnv.logLevel = bound.logLevelNone;
+    } catch {
+      return { ok: false, reason: 'setup_failed' };
+    }
+    // 4 — read back.
+    if (bound.transformersEnv.logLevel !== bound.logLevelNone) {
+      return { ok: false, reason: 'transformers_readback_failed' };
+    }
+    // 5 — independently verify the exact directly imported ORT module object.
+    if (bound.ortEnv.logLevel !== 'fatal') {
+      return { ok: false, reason: 'ort_readback_failed' };
+    }
+    return { ok: true };
+  }
+
+  // ── Child/test-realm-only reset (C-01, G-10) ──
+
+  /**
+   * Clears every live handle, the slot, the availability condition, and all
+   * realm state. Gated to the supervised test realm so no production path can
+   * reach it, and never re-exported from `src/index.ts`.
+   */
+  resetForTests(seams?: Partial<GuardSeams>): void {
+    assertTestRealm();
+    this.cancelWatchdog();
+    this.state = 'unconfigured';
+    this.terminalReason = null;
+    this.terminalSignal = null;
+    this.operation = null;
+    this.liveGenerations.clear();
+    this.terminalRetainedPipelines.length = 0;
+    this.uncontrollableAtTerminal = 0;
+    this.constructionResiduals = 0;
+    this.nextToken = 1;
+    this.nextGeneration = 1;
+    this.watchdogEpoch = 0;
+    this.lastWatchdogOutcome = null;
+    this.watchdogTransitions = [];
+    this.declaredUnavailability = null;
+    this.bound = null;
+    this.expectedIntegrity = null;
+    this.incompatible = false;
+    this.seams = seams ? { ...DEFAULT_SEAMS, ...seams } : DEFAULT_SEAMS;
+  }
+
+  /** Test-only: drive a watchdog callback directly, exactly as a timer would. */
+  invokeWatchdogCallbackForTests(epoch: number): void {
+    assertTestRealm();
+    this.onWatchdogFired(epoch);
+  }
+}
+
+function assertTestRealm(): void {
+  if (process.env.SAMS_TEST_PROCESS !== '1') {
+    throw new Error('SAMS embedding realm guard reset is available only in the supervised test realm');
+  }
+}
+
+// ─── Realm singleton resolution (§6.1) ───────────────────────
+
+interface GuardEnvelope {
+  readonly descriptor: string;
+  readonly version: number;
+  readonly guard: EmbeddingRealmGuard;
+}
+
+function isCompatibleEnvelope(value: unknown): value is GuardEnvelope {
+  if (value === null || typeof value !== 'object') return false;
+  const envelope = value as Partial<GuardEnvelope>;
+  return envelope.descriptor === GUARD_DESCRIPTOR
+    && envelope.version === GUARD_CONTRACT_VERSION
+    && envelope.guard instanceof EmbeddingRealmGuard;
+}
+
+/**
+ * Resolve the realm's single guard, surviving duplicate module resolution
+ * inside one realm.
+ *
+ * An existing value with an incompatible descriptor, version, or frozen
+ * contract is a fail-closed generic-null condition before any factory/pipe
+ * work. It MUST NOT be replaced, merged, or mistaken for readiness (§6.1).
+ */
+export function getEmbeddingRealmGuard(): EmbeddingRealmGuard {
+  const host = globalThis as Record<symbol, unknown>;
+  const existing = host[GUARD_SYMBOL];
+
+  if (existing !== undefined) {
+    if (isCompatibleEnvelope(existing)) return existing.guard;
+    // Fail closed. Never replace, merge, or coerce the existing value.
+    const failed = new EmbeddingRealmGuard();
+    failed.markIncompatible();
+    return failed;
+  }
+
+  const guard = new EmbeddingRealmGuard();
+  const envelope: GuardEnvelope = Object.freeze({
+    descriptor: GUARD_DESCRIPTOR,
+    version: GUARD_CONTRACT_VERSION,
+    guard,
+  });
+  host[GUARD_SYMBOL] = envelope;
+  return guard;
+}
+
+/** Test-only: the raw envelope, for duplicate-resolution and aliasing assertions. */
+export function peekEmbeddingRealmGuardEnvelope(): unknown {
+  return (globalThis as Record<symbol, unknown>)[GUARD_SYMBOL];
+}
