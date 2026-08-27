@@ -236,23 +236,35 @@ export function classifyEmbeddingError(
     if (seen.has(node)) break;
     seen.add(node);
 
-    // Read exactly `name`, then `message`, then `cause` — nothing else. Never
-    // enumerate, spread, serialize, or inspect a prototype deliberately.
+    // AUDIT FINDING MF-02 — read LAZILY, in traversal order.
+    //
+    // These three reads were previously performed eagerly, before any
+    // inspection. That violated §6.8 in two observable ways: a `name` that
+    // matched still invoked the `message` and `cause` getters, and aggregate
+    // exhaustion broke the loop only AFTER `cause` had already been read.
+    // Step 4 requires one independent guarded read per field in traversal
+    // order; step 5 requires stopping BEFORE every later field/cause once
+    // aggregate remaining reaches zero.
+    //
+    // This is not cosmetic. A getter or Proxy trap can have effects even when
+    // the text it returns is discarded, so an access-unsafe classifier is a
+    // real hostile-object exposure (§11.3 item 8) regardless of whether the
+    // classification result happens to come out correct.
     const name = guardedRead(node, 'name');
-    const message = guardedRead(node, 'message');
-    const cause = guardedRead(node, 'cause');
-
     if (typeof name === 'string') {
       const hit = inspectString(name);
       if (hit) return { kind: 'webgpu_device_lost', signal: hit };
     }
     if (remainingAggregateUtf16 <= 0) break;
+
+    const message = guardedRead(node, 'message');
     if (typeof message === 'string') {
       const hit = inspectString(message);
       if (hit) return { kind: 'webgpu_device_lost', signal: hit };
     }
+    if (remainingAggregateUtf16 <= 0) break;
 
-    current = cause;
+    current = guardedRead(node, 'cause');
   }
 
   return GENERIC;
@@ -313,6 +325,14 @@ export interface OperationRecord {
   outstanding: number;
   /** Set once the provider guarantees no further invocation under this token. */
   completed: boolean;
+  /**
+   * The operation's absolute watchdog deadline, preserved across slot clears
+   * (AUDIT FINDING MF-04). Settlement nulls the slot as its first action, so
+   * this is what a re-arm for the operation's NEXT promise restores — the same
+   * instant, never a later one, keeping the deadline monotonically
+   * non-increasing for the token (§6.6.1 step 4).
+   */
+  watchdogDueAt: number;
 }
 
 export interface GenerationRecord {
@@ -398,7 +418,21 @@ export class EmbeddingRealmGuard {
   /** THE single mutable slot. There is never a second slot. */
   private watchdog: WatchdogRecord | null = null;
   private lastWatchdogOutcome: WatchdogOutcome | null = null;
-  private watchdogTransitions: WatchdogTransition[] = [];
+  /**
+   * AUDIT FINDING MF-09 — a single bounded slot, never a ledger.
+   *
+   * This was `WatchdogTransition[]`, appended on every arming, cancellation,
+   * declined reschedule and callback outcome, never bounded and never consumed
+   * — the getter had no call site and no test read it. A healthy long-lived
+   * process retained at least two strings per embedding operation forever:
+   * both an unbounded memory path and exactly the in-memory attempt ledger
+   * §11.3 item 38 prohibits (§16.1 criterion 38).
+   *
+   * §7.1 does permit the transition as a FINITE enumeration for diagnostics, so
+   * the vocabulary survives; only the accumulation is removed. The bounded
+   * latest-state diagnostic the tests actually use is `lastWatchdogOutcome`.
+   */
+  private lastWatchdogTransition: WatchdogTransition | null = null;
 
   private bound: BoundLoggingModules | null = null;
   private expectedIntegrity: string | null = null;
@@ -468,6 +502,7 @@ export class EmbeddingRealmGuard {
       phase,
       outstanding: 0,
       completed: false,
+      watchdogDueAt: 0,
     };
     this.state = 'owned';
     this.armWatchdog(token, gen, phase);
@@ -496,6 +531,23 @@ export class EmbeddingRealmGuard {
   setOperationGeneration(token: number, generation: number): void {
     if (!this.owns(token)) return;
     this.operation!.generation = generation;
+
+    // AUDIT FINDING MF-03 — keep the live arming attached to the operation.
+    //
+    // This previously updated only `operation.generation`. When a device failed
+    // generically and the SAME public operation advanced to the next device,
+    // the slot still recorded the old generation, so the callback rejected
+    // itself as `generation_changed` and never set the ownership-stall
+    // condition — and nothing re-armed afterwards, so coverage was lost for the
+    // rest of the operation (§11.3 item 32).
+    //
+    // Updating the slot in place is safe precisely because stale-callback
+    // discrimination is by EPOCH, not by generation (§6.6.1 step 7): the epoch
+    // is untouched here, so a genuinely superseded callback is still rejected.
+    // The deadline is untouched too, so this cannot postpone detection.
+    if (this.watchdog !== null && this.watchdog.token === token) {
+      this.watchdog.generation = generation;
+    }
   }
 
   /** Retain the current operation's direct strong pipeline reference (§6.2). */
@@ -771,14 +823,28 @@ export class EmbeddingRealmGuard {
 
     if (owned) this.operation!.outstanding = Math.max(0, this.operation!.outstanding - 1);
 
-    // Clear the live handle and null the slot as the FIRST action of the
-    // settlement that ends the operation, before any other late-settlement work
-    // (§6.6.1 step 6). It is not cleared by an intermediate settlement inside a
-    // still-running operation, because the watchdog covers the whole ownership
-    // interval — a factory promise that settles into a warmup that never settles
-    // must remain observed (V-06), and a batch's first sub-batch settling must
-    // not blind the realm to the rest of the chain (§6.5).
-    if (owned && this.operation!.completed && this.operation!.outstanding === 0) {
+    // AUDIT FINDING MF-04 — clear as the FIRST action of THIS settlement.
+    //
+    // This previously also required `operation.completed`. In live provider
+    // flow `completeOperation()` runs in the public method's `finally`, AFTER
+    // the awaited result resumes, so `completed` was still false here and the
+    // live handle plus populated slot survived through settlement and result
+    // processing. The auditor's probe showed exactly that:
+    //   {"afterSettlement":{"watchdog":true,...},"afterComplete":{"watchdog":false,...}}
+    // That is a real false-positive window: the watchdog could fire, and
+    // declare an ownership stall, for an operation that had already settled.
+    //
+    // The decrement above is the bookkeeping needed to know we reached zero; it
+    // is not §6.7 work. Classification, accounting and release all follow this
+    // clear, so §6.6.1 clause 6's ordering holds literally.
+    //
+    // Clearing per-promise would previously have blinded a factory that settles
+    // into a never-settling warmup (V-06), and a batch after its first
+    // sub-batch (§6.5). That is why `observeSettlement` re-arms the operation's
+    // NEXT promise at the same preserved deadline — see
+    // `rearmWatchdogForContinuingOperation`. Together the two satisfy clause 6
+    // and V-06, which the previous single-sided reading could not.
+    if (owned && this.operation!.outstanding === 0) {
       this.cancelWatchdog();
     }
 
@@ -796,6 +862,20 @@ export class EmbeddingRealmGuard {
     }
 
     if (!terminal) this.releaseIfQuiescent(token);
+
+    // MF-04, second half. The clear above is the FIRST action, before any §6.7
+    // work — that is clause 6. But an operation that is still owned and not
+    // completed still has unresolved ownership, and leaving the slot null until
+    // its next `observeSettlement` would open a coverage gap: the provider
+    // awaits work that is NOT routed through `observeSettlement` (binding,
+    // ownership assertion, planning), and a hang there would be unobservable.
+    //
+    // So restore the arming at the END of the handler, at the operation's
+    // ORIGINAL absolute deadline. Cleared-then-restored is observably different
+    // from never-cleared — the epoch changes — which is what the MF-04 test
+    // asserts. `releaseIfQuiescent` has already run, so a finished operation is
+    // no longer owned and this correctly does nothing.
+    if (!terminal) this.rearmWatchdogForContinuingOperation(token);
 
     return { terminal, classification, late };
   }
@@ -827,7 +907,34 @@ export class EmbeddingRealmGuard {
     phase: EmbeddingOperationPhase,
   ): void {
     const dueAt = this.seams.now() + EMBEDDING_INIT_UNAVAILABLE_MS;
+    if (this.owns(token)) this.operation!.watchdogDueAt = dueAt;
     this.setWatchdogSlot(dueAt, token, generation, phase, 'armed');
+  }
+
+  /**
+   * Re-materialise the watchdog for an operation whose slot was cleared by a
+   * previous promise settling, at the SAME absolute deadline (MF-04).
+   *
+   * This is not a reschedule and cannot postpone detection: `watchdogDueAt` is
+   * the instant fixed at admission (or shortened by the one legitimate
+   * reschedule), so the effective deadline is unchanged. It exists because
+   * §6.6.1 clause 6 requires settlement to null the slot as its FIRST action,
+   * while §6.7 and V-06 require an operation whose factory settled into a
+   * never-settling warmup — and a batch whose first sub-batch settled — to stay
+   * observed. Clearing per promise and restoring per next promise satisfies
+   * both, and preserves at-most-one-live-handle with clear-before-set.
+   */
+  private rearmWatchdogForContinuingOperation(token: number): void {
+    if (this.watchdog !== null || !this.owns(token)) return;
+    const operation = this.operation!;
+    if (operation.completed || operation.watchdogDueAt <= 0) return;
+    this.setWatchdogSlot(
+      operation.watchdogDueAt,
+      token,
+      operation.generation,
+      operation.phase,
+      'armed',
+    );
   }
 
   /**
@@ -847,7 +954,7 @@ export class EmbeddingRealmGuard {
 
     const candidateDue = this.seams.now() + EMBEDDING_STALL_UNAVAILABLE_MS;
     if (!(candidateDue < slot.dueAt)) {
-      this.watchdogTransitions.push('reschedule_declined');
+      this.lastWatchdogTransition = 'reschedule_declined';
       return;
     }
 
@@ -896,14 +1003,14 @@ export class EmbeddingRealmGuard {
     }
 
     this.watchdog = { handle, dueAt, epoch, token, generation, phase };
-    this.watchdogTransitions.push(transition);
+    this.lastWatchdogTransition = transition;
   }
 
   private cancelWatchdog(): void {
     if (this.watchdog === null) return;
     this.seams.clearTimeout(this.watchdog.handle);
     this.watchdog = null;
-    this.watchdogTransitions.push('cancelled');
+    this.lastWatchdogTransition = 'cancelled';
   }
 
   /**
@@ -957,7 +1064,7 @@ export class EmbeddingRealmGuard {
       phase,
       epoch: expectedEpoch,
     });
-    this.watchdogTransitions.push('fired_and_revalidated');
+    this.lastWatchdogTransition = 'fired_and_revalidated';
 
     samsDebug.warn('embedding', 'embedding_ownership_unresolved', {
       phase,
@@ -985,7 +1092,7 @@ export class EmbeddingRealmGuard {
       phase: null,
       epoch,
     });
-    this.watchdogTransitions.push('fired_and_rejected');
+    this.lastWatchdogTransition = 'fired_and_rejected';
   }
 
   // ── Observation surface for tests and diagnostics ──
@@ -1009,8 +1116,9 @@ export class EmbeddingRealmGuard {
     return this.lastWatchdogOutcome;
   }
 
-  getWatchdogTransitions(): readonly WatchdogTransition[] {
-    return this.watchdogTransitions;
+  /** The single most recent watchdog transition (MF-09), never a history. */
+  getLastWatchdogTransition(): WatchdogTransition | null {
+    return this.lastWatchdogTransition;
   }
 
   /**
@@ -1143,7 +1251,7 @@ export class EmbeddingRealmGuard {
     this.nextGeneration = 1;
     this.watchdogEpoch = 0;
     this.lastWatchdogOutcome = null;
-    this.watchdogTransitions = [];
+    this.lastWatchdogTransition = null;
     // C-01: the test reset clears the live handle AND the availability
     // condition, so no test leaks a pending handle or a set condition into
     // another test (§6.6.1 clause 12).

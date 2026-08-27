@@ -1226,17 +1226,47 @@ describe('CP-062 §12.10 — the single reschedulable ownership watchdog', () =>
       expect(condition()).toBeNull();
     }
 
-    // (d) the generation changed under the same token.
+    // (d) AUDIT FINDING MF-03 — a LEGITIMATE device-generation advance must
+    // PRESERVE watchdog coverage, not destroy it.
+    //
+    // This case previously called `setOperationGeneration(token, 999)` and
+    // asserted the callback rejected itself as `generation_changed`. That
+    // asserted the defect: `setOperationGeneration` updated only
+    // `operation.generation`, leaving the slot recording the old one, so when a
+    // device failed generically and the SAME public operation advanced to the
+    // next device, the watchdog rejected itself and NOTHING re-armed — coverage
+    // was lost for the remainder of the operation (§11.3 item 32).
+    //
+    // The fix keeps the slot's generation in step, so after it the stale-
+    // generation rejection is no longer reachable through the public API at
+    // all: `armWatchdog`, `setOperationGeneration` and the MF-04 re-arm all
+    // keep slot and operation in sync. The revalidation check remains in the
+    // implementation because §6.6.1 step 7 requires it as defence-in-depth
+    // against future divergence, but no honest test can drive it from outside
+    // without fabricating a state the guard cannot produce — so this asserts
+    // the reachable property instead.
     {
       const timers = new TimerSeam();
       const guard = freshGuard(timers.seams());
-      const admission = guard.admit('inference');
+      const admission = guard.admit('factory');
       const token = (admission as { token: number }).token;
       const epoch = guard.describeWatchdogSlot()!.epoch;
+
+      // The first device failed generically; the same operation advances.
       guard.setOperationGeneration(token, 999);
+
+      // Non-vacuity: the arming is still live and still belongs to this token.
+      expect(guard.hasLiveWatchdogHandle()).toBe(true);
+      expect(guard.describeWatchdogSlot()!.generation).toBe(999);
+      // The epoch is untouched, so this is the SAME arming — not a re-arm that
+      // could have postponed the deadline (§6.6.1 step 4).
+      expect(guard.describeWatchdogSlot()!.epoch).toBe(epoch);
+
+      // Coverage survives: the callback proceeds and declares the stall.
       guard.invokeWatchdogCallbackForTests(epoch);
-      expect(guard.getLastWatchdogOutcome()!.rejection).toBe('generation_changed');
-      expect(condition()).toBeNull();
+      expect(guard.getLastWatchdogOutcome()!.rejection).toBeNull();
+      expect(condition()).not.toBeNull();
+      expect(condition()!.reason).toBe('ownership_stall');
     }
   });
 
@@ -1517,5 +1547,147 @@ describe('CP-062 §12.10 — the single reschedulable ownership watchdog', () =>
     // One slot, one arming site.
     expect((code.match(/this\.watchdog\s*=\s*\{/g) ?? []).length).toBe(1);
     expect((code.match(/this\.seams\.setTimeout\(/g) ?? []).length).toBe(1);
+  });
+});
+
+// --- AUDIT FINDING MF-02 - forbidden later-field access ----------------------
+//
+// The committed classifier read `name`, `message` AND `cause` eagerly, before
+// inspecting anything. Section 6.8 step 4 requires one guarded read per field in
+// traversal order, and step 5 requires stopping BEFORE every later field/cause
+// once the aggregate cap is exhausted.
+//
+// The pre-existing classifier tests assert only the RESULT, so an
+// access-unsafe classifier passed them. These instrument ACCESS instead: a
+// getter or Proxy trap can have effects even when its returned text is
+// discarded, which is why section 11.3 item 8 governs access and not just
+// output.
+//
+// CALIBRATION: against eager reads both counters are 1 and both tests fail;
+// against lazy traversal-order reads both are 0 and both pass. Opposite results
+// through the same path. Each test also asserts the classification itself, so a
+// classifier that read nothing at all would fail too.
+describe('CP-062 audit finding MF-02 - classifier reads no forbidden later field', () => {
+  const WEBGPU_INFERENCE = {
+    kind: 'inference' as const, attemptedDevice: null, activeDevice: 'webgpu',
+  };
+
+  test('a matching name does not invoke the message or cause getters', () => {
+    let messageReads = 0;
+    let causeReads = 0;
+    const hostile = {
+      get name() { return '[Device] is lost'; },
+      get message() { messageReads += 1; return 'unused'; },
+      get cause() { causeReads += 1; return undefined; },
+    };
+
+    const result = classifyEmbeddingError(hostile, WEBGPU_INFERENCE);
+
+    // Non-vacuity: the match really happened on `name`.
+    expect(result.kind).toBe('webgpu_device_lost');
+    // The property under test: traversal stopped at the match.
+    expect(messageReads).toBe(0);
+    expect(causeReads).toBe(0);
+  });
+
+  test('aggregate exhaustion stops before reading the next cause', () => {
+    const filler = 'x'.repeat(2048);
+    let deepCauseReads = 0;
+
+    // Two nodes of 2,048 + 2,048 UTF-16 units exactly exhaust the 8,192-unit
+    // aggregate at the end of node 2's `message`, so node 2's `cause` must
+    // never be read.
+    const second = {
+      name: filler,
+      message: filler,
+      get cause() { deepCauseReads += 1; return { name: '[Device] is lost' }; },
+    };
+    const first = { name: filler, message: filler, cause: second };
+
+    const result = classifyEmbeddingError(first, WEBGPU_INFERENCE);
+
+    // Non-vacuity: exhaustion is what stopped it, so nothing matched. If the
+    // deep cause HAD been read and inspected, this would be a device-loss.
+    expect(result.kind).toBe('generic');
+    expect(deepCauseReads).toBe(0);
+  });
+});
+
+// --- AUDIT FINDING MF-04 - settlement clears the slot as its FIRST action ----
+//
+// noteSettlement() previously cleared the watchdog only when
+// `operation.completed` was ALREADY true. In live provider flow
+// completeOperation() runs in the public method's `finally`, AFTER the awaited
+// result resumes, so `completed` was false at settlement and the live handle
+// plus populated slot survived through settlement and result processing. The
+// auditor's probe showed it directly:
+//   {"afterSettlement":{"watchdog":true,...},"afterComplete":{"watchdog":false,...}}
+//
+// The committed V-01 and V-07 tests REVERSED the live order - calling
+// completeOperation(token) before resolving the promise - which made
+// completed=true when noteSettlement() ran and let the implementation appear to
+// satisfy the rule. A test that masks the defect it names proves nothing.
+//
+// These use the LIVE order: resolve first, complete second.
+//
+// CALIBRATION: the discriminating observable is the EPOCH. Cleared-and-restored
+// yields a different epoch; never-cleared yields the original. Against the
+// pre-fix `completed &&` condition the epoch is unchanged and these fail;
+// against the fix they pass.
+describe('CP-062 audit finding MF-04 - settlement clears before any late work', () => {
+  test('a settlement in LIVE order clears the slot, observable as a new epoch', async () => {
+    const timers = new TimerSeam();
+    const guard = freshGuard(timers.seams());
+    const admission = guard.admit('inference');
+    const token = (admission as { token: number }).token;
+
+    const work = deferred<string>();
+    void guard.observeSettlement(token, work.promise, {
+      kind: 'inference', attemptedDevice: null, activeDevice: 'cpu',
+    });
+
+    const epochBefore = guard.describeWatchdogSlot()!.epoch;
+    const dueAtBefore = guard.describeWatchdogSlot()!.dueAt;
+
+    // LIVE ORDER: the promise settles while the operation is still running.
+    work.resolve('done');
+    await drain();
+
+    // The operation is still owned (completeOperation has not run yet), so the
+    // arming is restored - but it is a NEW arming, which is only true if the
+    // settlement cleared the old one first.
+    expect(guard.owns(token)).toBe(true);
+    const slotAfter = guard.describeWatchdogSlot();
+    expect(slotAfter).not.toBeNull();
+    expect(slotAfter!.epoch).not.toBe(epochBefore);
+
+    // And the restored deadline is not later than the ORIGINAL: a restore may
+    // never postpone detection (section 6.6.1 step 4). Compared against the
+    // captured pre-settlement value - comparing the slot to itself would be
+    // vacuously true and incapable of failing.
+    expect(slotAfter!.dueAt).toBeLessThanOrEqual(dueAtBefore);
+
+    guard.completeOperation(token);
+    expect(guard.hasLiveWatchdogHandle()).toBe(false);
+  });
+
+  test('completion after settlement leaves no live handle and no populated slot', async () => {
+    const timers = new TimerSeam();
+    const guard = freshGuard(timers.seams());
+    const admission = guard.admit('inference');
+    const token = (admission as { token: number }).token;
+
+    const work = deferred<string>();
+    void guard.observeSettlement(token, work.promise, {
+      kind: 'inference', attemptedDevice: null, activeDevice: 'cpu',
+    });
+    work.resolve('done');
+    await drain();
+    guard.completeOperation(token);
+
+    // Non-vacuity: the operation really did run and settle.
+    expect(guard.owns(token)).toBe(false);
+    expect(guard.hasLiveWatchdogHandle()).toBe(false);
+    expect(guard.describeWatchdogSlot()).toBeNull();
   });
 });
