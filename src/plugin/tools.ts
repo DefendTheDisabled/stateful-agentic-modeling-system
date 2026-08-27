@@ -34,6 +34,29 @@ import { Database } from 'bun:sqlite';
 // CP-070 B-04b: Mode-3 logging is a second side-effect boundary; DB-derived types are narrowed
 // here before any log, accessibility, or counter effect.
 import { isActiveEntryType } from '../types.js';
+import { getSemanticUnavailableInfo } from '../core/embedding-health.js';
+
+/**
+ * CP-062 C-10 / §6.13 — attach the additive `semantic_unavailable` key.
+ *
+ * A LOCAL-HEALTH annotation, not per-call forensics. It is sourced from the
+ * §6.12 condition ALONE and is never inferred from a result count, an empty
+ * result, or an execution path (§11.3 item 37).
+ *
+ * Applied at the tool boundary deliberately: every early return inside
+ * `hybridSearch` and `executeFileSearchAsync` — metadata-only, unsanitizable
+ * query, prefilter-empty, zero-hit — still exits through this single point, so
+ * the field lands on all of them without any path needing to report an
+ * execution-path indicator back. That is what keeps C-10 additive-only.
+ *
+ * `scope` is always `'local_project'`, which confines the claim to the local
+ * portion of merged local+remote output; the field makes no claim about remote
+ * FTS-only rows. Absent whenever the condition does not hold.
+ */
+function withSemanticUnavailable<T extends object>(result: T): T {
+  const info = getSemanticUnavailableInfo();
+  return info === undefined ? result : { ...result, semantic_unavailable: info };
+}
 import type {
   EmbeddingProvider,
   SessionContext,
@@ -867,7 +890,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           deps.resolvedConfig,  // CP-050 (1d): sams_search_max_results + decay authority
         );
         logMode3Retrievals(deps.db, result.results, ctx.sessionID, deps.federationDb);  // CP-029.07
-        return JSON.stringify(result);
+        return JSON.stringify(withSemanticUnavailable(result));
       } catch (e: unknown) {
         samsDebug.warn('tools', 'sams_search failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
@@ -928,7 +951,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           deps.federationDb,
           deps.resolvedConfig,  // CP-050 (1e): file_search_max_results authority
         );
-        return JSON.stringify(result);
+        return JSON.stringify(withSemanticUnavailable(result));
       } catch (e: unknown) {
         samsDebug.warn('tools', 'file_search failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });

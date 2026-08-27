@@ -616,11 +616,91 @@ export interface ScoringBreakdown {
 }
 
 /** sams_search output (CP-012: query_expanded absent in query-omitted mode) */
+// ─── CP-062 embedding availability and degradation (§6.12, §6.13, §7.4) ─────
+
+/**
+ * Closed operation-phase discriminator (§6.6.1 step 1). No other value is
+ * representable. Declared here rather than in `write/` so that `core/` and
+ * `plugin/` consumers share one declaration without importing from `write/`.
+ */
+export type EmbeddingOperationPhase = 'factory' | 'warmup' | 'inference';
+
+/**
+ * Finite §6.8 classifier signal IDs. These are IDs, never inspected text: no
+ * inspected string or substring is ever returned, persisted, or logged.
+ */
+export type EmbeddingClassifierSignalId =
+  | 'device_lost_bracketed'
+  | 'webgpu_device_lost'
+  | 'dxgi_error_device_hung'
+  | 'dxgi_error_device_removed'
+  | 'dxgi_error_device_reset'
+  | 'hresult_887a0005'
+  | 'hresult_887a0006'
+  | 'hresult_887a0007';
+
+/**
+ * Closed unavailability reason set (§6.12). Exactly two members — there is no
+ * `health_subsystem_unavailable` reason, because an incompatible health
+ * singleton is an initialization outcome, not a runtime condition.
+ */
+export type EmbeddingUnavailableReason = 'terminal_device_loss' | 'ownership_stall';
+
+/**
+ * Closed recovery class (§6.12). Two reasons collapse to two classes because
+ * the only statement that varies with reason is what ENDS the condition, and
+ * that is constant within each class.
+ */
+export type EmbeddingRecoveryClass = 'replace_realm' | 'may_self_clear';
+
+/** Total recovery-class selector (§6.12). No default branch. */
+export function embeddingRecoveryClass(
+  reason: EmbeddingUnavailableReason,
+): EmbeddingRecoveryClass {
+  return reason === 'terminal_device_loss' ? 'replace_realm' : 'may_self_clear';
+}
+
+/** The realm-local availability condition (§6.12), as read by consumers. */
+export type EmbeddingAvailabilityCondition =
+  | { readonly available: true }
+  | {
+      readonly available: false;
+      readonly reason: EmbeddingUnavailableReason;
+      readonly enteredAtMs: number;
+      readonly episodeEpoch: number;
+      /** Present only for `ownership_stall`. */
+      readonly token: number | null;
+      /** Present only for `ownership_stall`. */
+      readonly generation: number | null;
+    };
+
+/**
+ * §6.13 search-result degradation metadata.
+ *
+ * A LOCAL-HEALTH annotation, not per-call forensics: it asserts exactly that
+ * the current model-owning realm cannot perform semantic computation. It does
+ * NOT assert that this particular invocation would otherwise have run a vector
+ * query, and no consumer may read it that way.
+ *
+ * `scope` is a closed single value and is load-bearing: both tools merge local
+ * results with remote FTS-only rows, so a bare key would read as applying to
+ * the whole merged set. Carries no time value of any kind (§6.13).
+ */
+export interface SemanticUnavailableInfo {
+  reason: EmbeddingUnavailableReason;
+  scope: 'local_project';
+}
+
 export interface SearchOutput {
   results: SearchResult[];
   total_matches: number;
   /** Present only when query is provided (search mode) */
   query_expanded?: string;
+  /**
+   * CP-062 §6.13 — present only while the local realm's semantic capability is
+   * unavailable. Optional, so every existing construction site stays valid.
+   */
+  semantic_unavailable?: SemanticUnavailableInfo;
 }
 
 /** Closed Markdown migration provenance contract for sams_write (§4.1, CP-065). */
@@ -1167,6 +1247,11 @@ export interface FileSearchOutput {
   results: FileSearchResult[];
   total_matches: number;
   truncated: boolean;
+  /**
+   * CP-062 §6.13 — present only while the local realm's semantic capability is
+   * unavailable. Optional, so every existing construction site stays valid.
+   */
+  semantic_unavailable?: SemanticUnavailableInfo;
 }
 
 /** file_search input parameters (§5.9) */

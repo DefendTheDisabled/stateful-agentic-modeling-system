@@ -23,6 +23,15 @@ import {
   EMBEDDING_STALL_UNAVAILABLE_MS,
 } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
+import {
+  clearUnavailable,
+  enterUnavailable,
+  resetEmbeddingHealthForTests,
+} from '../core/embedding-health.js';
+import type {
+  EmbeddingClassifierSignalId,
+  EmbeddingOperationPhase,
+} from '../types.js';
 
 // ─── Realm identity (§6.1) ───────────────────────────────────
 
@@ -40,8 +49,15 @@ export const EMBEDDING_REALM_GUARD_SYMBOL_KEY = 'dtd.sams.embedding-realm-guard.
 
 // ─── Closed vocabularies (§6.2, §6.8, §7.1) ──────────────────
 
-/** Closed phase discriminator (§6.6.1 step 1). No other value is representable. */
-export type EmbeddingOperationPhase = 'factory' | 'warmup' | 'inference';
+/**
+ * Closed phase discriminator (§6.6.1 step 1) and the finite §6.8 classifier
+ * signal IDs. Both are declared once in `types.ts` — `core/` and `plugin/`
+ * consumers need them and must not import from `write/` (§6.12) — and are
+ * re-exported here under the guard's established names so existing call sites
+ * and tests are unaffected.
+ */
+export type { EmbeddingOperationPhase };
+export type ClassifierSignalId = EmbeddingClassifierSignalId;
 
 /** Realm state machine (§6.2): unconfigured → idle → owned → idle | terminal. */
 export type RealmGuardState = 'unconfigured' | 'idle' | 'owned' | 'terminal';
@@ -51,20 +67,6 @@ export type TerminalReason = 'webgpu_device_lost';
 
 /** Why an admission attempt was refused. Every case returns null/all-null. */
 export type AdmissionRefusal = 'busy' | 'terminal' | 'guard_incompatible';
-
-/**
- * Finite classifier signal IDs (§6.8). These are IDs, never inspected text:
- * no inspected string or substring is ever returned, persisted, or logged.
- */
-export type ClassifierSignalId =
-  | 'device_lost_bracketed'
-  | 'webgpu_device_lost'
-  | 'dxgi_error_device_hung'
-  | 'dxgi_error_device_removed'
-  | 'dxgi_error_device_reset'
-  | 'hresult_887a0005'
-  | 'hresult_887a0006'
-  | 'hresult_887a0007';
 
 export type EmbeddingClassification =
   | { readonly kind: 'webgpu_device_lost'; readonly signal: ClassifierSignalId }
@@ -1012,20 +1014,17 @@ export class EmbeddingRealmGuard {
   }
 
   /**
-   * Test-only observation of the condition CP-062 step 13 (C-08) will produce.
-   * Until that step lands this is the observable effect of the producer call
-   * site, and it is what V-06/V-07 assert against.
+   * Producer call into the realm-local availability condition (§6.12, C-08).
+   *
+   * The guard holds NO local copy of the condition: `core/embedding-health.ts`
+   * is the single home, and duplicate module resolution must not be able to
+   * split it. Absorbing/stale-settlement semantics live there too, so this is a
+   * pure forward.
+   *
+   * Total and failure-absorbed: strictly downstream of containment, it can
+   * never block, delay, reorder, weaken, or alter §6.9 steps 1-10, and never
+   * throws into guard code.
    */
-  private declaredUnavailability:
-    | {
-        reason: 'terminal_device_loss' | 'ownership_stall';
-        signal: ClassifierSignalId | null;
-        token: number | null;
-        generation: number | null;
-        phase: EmbeddingOperationPhase | null;
-      }
-    | null = null;
-
   private declareUnavailability(
     reason: 'terminal_device_loss' | 'ownership_stall',
     signal: ClassifierSignalId | null = null,
@@ -1033,11 +1032,8 @@ export class EmbeddingRealmGuard {
     generation: number | null = null,
     phase: EmbeddingOperationPhase | null = null,
   ): void {
-    // Total and failure-absorbed: this can never block, delay, reorder, weaken,
-    // or alter containment, and never throws into guard code (§6.9).
     try {
-      if (this.declaredUnavailability?.reason === 'terminal_device_loss') return;
-      this.declaredUnavailability = { reason, signal, token, generation, phase };
+      enterUnavailable(reason, token, generation, { classification: signal, phase });
     } catch {
       /* absorbed */
     }
@@ -1045,27 +1041,10 @@ export class EmbeddingRealmGuard {
 
   private clearUnavailability(token: number, generation: number): void {
     try {
-      const current = this.declaredUnavailability;
-      if (current === null) return;
-      // Terminal loss never clears — it is absorbing until realm replacement.
-      if (current.reason === 'terminal_device_loss') return;
-      // A stale settlement from a superseded operation never clears a newer
-      // episode (§6.12).
-      if (current.token !== token || current.generation !== generation) return;
-      this.declaredUnavailability = null;
+      clearUnavailable(token, generation);
     } catch {
       /* absorbed */
     }
-  }
-
-  getDeclaredUnavailability(): Readonly<{
-    reason: 'terminal_device_loss' | 'ownership_stall';
-    signal: ClassifierSignalId | null;
-    token: number | null;
-    generation: number | null;
-    phase: EmbeddingOperationPhase | null;
-  }> | null {
-    return this.declaredUnavailability;
   }
 
   // ── Module identity and log-level ownership (§6.4) ──
@@ -1165,7 +1144,10 @@ export class EmbeddingRealmGuard {
     this.watchdogEpoch = 0;
     this.lastWatchdogOutcome = null;
     this.watchdogTransitions = [];
-    this.declaredUnavailability = null;
+    // C-01: the test reset clears the live handle AND the availability
+    // condition, so no test leaks a pending handle or a set condition into
+    // another test (§6.6.1 clause 12).
+    resetEmbeddingHealthForTests();
     this.bound = null;
     this.expectedIntegrity = null;
     this.incompatible = false;

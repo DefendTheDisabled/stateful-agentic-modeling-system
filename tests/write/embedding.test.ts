@@ -7,6 +7,16 @@ import { MockEmbeddingProvider, NomicEmbeddingProvider, createEmbeddingProvider,
 import { EMBEDDING_DIMENSIONS } from '../../src/constants.js';
 import type { EmbeddingProvider } from '../../src/types.js';
 import { getEmbeddingRealmGuard } from '../../src/write/embedding-process-guard.js';
+import { getEmbeddingAvailability } from '../../src/core/embedding-health.js';
+
+/**
+ * The availability condition as produced by the REAL health module (C-08),
+ * projected to null-when-available. The guard holds no copy of the condition.
+ */
+function condition(): { reason: 'terminal_device_loss' | 'ownership_stall' } | null {
+  const current = getEmbeddingAvailability();
+  return current.available ? null : { reason: current.reason };
+}
 
 // CP-062: the realm guard is a realm singleton, so one test's owned or terminal
 // realm would otherwise refuse admission in every later test. The child/test
@@ -438,7 +448,7 @@ describe('CP-062 §12.2 — observable-boundary and late-settlement behaviour', 
     expect(disabledUntilOf(provider)).toBe(before.disabled);
     // Token returns to idle because the realm is non-terminal.
     expect(guard.getState()).toBe('idle');
-    expect(guard.getDeclaredUnavailability()).toBeNull();
+    expect(condition()).toBeNull();
   });
 
   test('L-03 late generic rejection is absorbed with no second failure and no unhandled rejection', async () => {
@@ -485,7 +495,7 @@ describe('CP-062 §12.2 — observable-boundary and late-settlement behaviour', 
     // The current operation's direct pipeline reference is promoted and fenced,
     // and SAMS called zero dispose/release to get there.
     expect(guard.getTerminalRetainedCount()).toBeGreaterThanOrEqual(1);
-    expect(guard.getDeclaredUnavailability()!.reason).toBe('terminal_device_loss');
+    expect(condition()!.reason).toBe('terminal_device_loss');
 
     // Every future provider call returns null without new construction/inference.
     const callsBefore = pipe.calls.length;

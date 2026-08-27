@@ -196,6 +196,29 @@ export const EMBEDDING_INIT_UNAVAILABLE_MS = 1_800_000;
  */
 export const EMBEDDING_STALL_UNAVAILABLE_MS = 120_000;
 
+/**
+ * CP-062 §7.4 — narrow operational-event log retention, frozen.
+ *
+ * The log sits at `join(SAMS_LOG_ROOT, EMBEDDING_OPLOG_FILENAME)` — at the log
+ * ROOT, one level above the debug logger's `daily/` subdirectory. XDG
+ * resolution is never duplicated; `SAMS_LOG_ROOT` comes from `core/debug.ts`
+ * (C-14). Never a project or database directory.
+ */
+export const EMBEDDING_OPLOG_FILENAME = 'embedding-operational.log';
+
+/** File-size ceiling; rotation is evaluated BEFORE an append, never after. */
+export const EMBEDDING_OPLOG_MAX_BYTES = 65_536;
+
+/**
+ * Maximum encoded record size, measured as `byteLength(UTF8(JSON(record)))` —
+ * i.e. EXCLUDING the `\n` terminator. An oversized record is rejected, never
+ * truncated: a truncated record would be structurally invalid and could corrupt
+ * the closed field set. Given the closed schema this is unreachable today; the
+ * check exists so a future field addition fails visibly rather than silently
+ * writing malformed lines.
+ */
+export const EMBEDDING_OPLOG_MAX_RECORD_BYTES = 512;
+
 // ─── Read/Search Path Parameters (Module 4, §5) ─────────────
 
 /** RRF K-constant for FTS5 keyword source (§5.2) */

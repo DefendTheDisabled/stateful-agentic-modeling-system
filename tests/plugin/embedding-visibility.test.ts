@@ -1,0 +1,494 @@
+/**
+ * Tests — CP-062 visibility path (§6.12 instructions, §6.13 search metadata,
+ * §6.14 toast).
+ *
+ * Covers §12.10 rows V-12, V-13, V-14, V-17, V-18, V-19 and V-23, plus the
+ * boundary contract behind V-15/V-16.
+ *
+ * SCOPE NOTE — where V-15's five boundary classes live. §10.4 assigns the
+ * end-to-end search-path assertions ("`semantic_unavailable` present when the
+ * condition holds and absent otherwise") to the PRESERVATION surfaces
+ * `tests/read/search.test.ts` and `tests/files/search.test.ts`, which are
+ * §15.2 step 20 — Phase 3. What belongs here, and is asserted here, is the
+ * step-16 contract: the annotation is sourced from the §6.12 condition alone,
+ * both tool result paths carry it, and `session_search` does not.
+ *
+ * Run only through CP-064's supervised entrypoint:
+ *   bun run test -- tests/plugin/embedding-visibility.test.ts
+ * Raw `bun test` fails closed.
+ */
+
+import { describe, test, expect, beforeEach } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { SystemInstructionHandler } from '../../src/plugin/system-instructions.js';
+import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
+import type { SamsConfig } from '../../src/plugin/config.js';
+import { createTestDb, cleanupDb } from '../fixtures/test-helpers.js';
+import {
+  FROZEN_INSTRUCTION_TEXTS,
+  FROZEN_TOAST_PAYLOADS,
+  clearUnavailable,
+  enterUnavailable,
+  getEmbeddingAvailability,
+  getSemanticUnavailableInfo,
+  registerToastAdapter,
+  resetEmbeddingHealthForTests,
+  selectInstructionText,
+  type FrozenToastPayload,
+} from '../../src/core/embedding-health.js';
+import { getEmbeddingRealmGuard } from '../../src/write/embedding-process-guard.js';
+
+const PACKAGE_ROOT = join(import.meta.dir, '..', '..');
+
+/** Source with comments stripped, so a prose mention cannot satisfy or defeat a check. */
+function codeOnly(path: string): string {
+  return readFileSync(join(PACKAGE_ROOT, path), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//gu, '')
+    .replace(/(^|[^:])\/\/.*$/gmu, '$1');
+}
+
+/**
+ * Extracts a method or constructor body by BRACE MATCHING from its declaration,
+ * so a scope claim is bounded by the real closing brace rather than a character
+ * count. Calibrated by its own test before any assertion relies on it.
+ */
+function methodBody(source: string, declaration: string): string {
+  const start = source.indexOf(declaration);
+  if (start < 0) return '';
+  const open = source.indexOf('{', start);
+  if (open < 0) return '';
+  let depth = 0;
+  for (let i = open; i < source.length; i += 1) {
+    const character = source[i];
+    if (character === '{') depth += 1;
+    else if (character === '}') {
+      depth -= 1;
+      if (depth === 0) return source.slice(open + 1, i);
+    }
+  }
+  return '';
+}
+
+const SYSTEM_INSTRUCTIONS_SOURCE = codeOnly('src/plugin/system-instructions.ts');
+
+function config(overrides: Partial<SamsConfig> = {}): SamsConfig {
+  return { ...CONFIG_DEFAULTS, ...overrides } as SamsConfig;
+}
+
+beforeEach(() => {
+  resetEmbeddingHealthForTests();
+});
+
+// ─── V-12 / V-13 / V-14 — the system-instruction path ───────────────────────
+
+describe('CP-062 §6.12 / C-09 — system-instruction surfacing', () => {
+  test('CALIBRATION: the scope extractor discriminates before anything trusts it', () => {
+    // Pass a positive case and a confusable negative through the SAME path and
+    // require OPPOSITE results. Six instrument-calibration failures in this
+    // implementation effort were all one class — a text-proximity heuristic
+    // standing in for a structural claim — so the extractor is calibrated here
+    // rather than assumed.
+    const fixture = 'class X { constructor(a) { this.a = a; } run() { if (a) { return probe(); } } }';
+    expect(methodBody(fixture, 'constructor(').includes('probe()')).toBe(false);
+    expect(methodBody(fixture, 'run(').includes('probe()')).toBe(true);
+    // Nested braces must not terminate the body early.
+    expect(methodBody(fixture, 'run(').includes('if (a)')).toBe(true);
+    // An absent declaration yields '', which every assertion below rejects.
+    expect(methodBody(fixture, 'missingMethod(')).toBe('');
+  });
+
+  test('V-12 the condition is read LIVE on every getInstructions invocation', () => {
+    const { db } = createTestDb();
+    try {
+      // Handler constructed while HEALTHY. A constructor-captured or
+      // instance-cached implementation fails from here on.
+      const handler = new SystemInstructionHandler(db, config());
+      const before = handler.getInstructions('Principal-Opus', false, 'ses_test');
+      expect(before).not.toBeNull();
+      expect(before!.includes('[SAMS] Semantic embeddings are currently unavailable')).toBe(false);
+
+      // Condition set AFTER construction must appear on the next call.
+      enterUnavailable('terminal_device_loss', null, null, { classification: 'webgpu_device_lost' });
+      const during = handler.getInstructions('Principal-Opus', false, 'ses_test');
+      expect(during!.includes(FROZEN_INSTRUCTION_TEXTS['primary:replace_realm'])).toBe(true);
+
+      // Cleared condition must DISAPPEAR on the next transform.
+      resetEmbeddingHealthForTests();
+      const after = handler.getInstructions('Principal-Opus', false, 'ses_test');
+      expect(after!.includes('[SAMS] Semantic embeddings are currently unavailable')).toBe(false);
+    } finally {
+      cleanupDb(db);
+    }
+  });
+
+  test('V-12 a settled stall removes the text on the next transform', () => {
+    const { db } = createTestDb();
+    try {
+      const handler = new SystemInstructionHandler(db, config());
+      enterUnavailable('ownership_stall', 7, 3);
+      expect(handler.getInstructions('Principal-Opus', false)!
+        .includes(FROZEN_INSTRUCTION_TEXTS['primary:may_self_clear'])).toBe(true);
+
+      clearUnavailable(7, 3);
+      expect(handler.getInstructions('Principal-Opus', false)!
+        .includes('[SAMS] Semantic embeddings')).toBe(false);
+    } finally {
+      cleanupDb(db);
+    }
+  });
+
+  test('V-13 primary and delegated roles receive their own frozen text', () => {
+    const { db } = createTestDb();
+    try {
+      const handler = new SystemInstructionHandler(db, config());
+      enterUnavailable('terminal_device_loss', null, null, { classification: 'webgpu_device_lost' });
+
+      const primary = handler.getInstructions('Principal-Opus', false, 'ses_a');
+      expect(primary!.includes(FROZEN_INSTRUCTION_TEXTS['primary:replace_realm'])).toBe(true);
+      expect(primary!.includes('Tell the user once, briefly')).toBe(true);
+
+      const delegated = handler.getInstructions('Associate-Gemini', true, 'ses_b');
+      expect(delegated!.includes(FROZEN_INSTRUCTION_TEXTS['delegated:replace_realm'])).toBe(true);
+      expect(delegated!.includes('Note it in your ordinary return to the agent that called you')).toBe(true);
+    } finally {
+      cleanupDb(db);
+    }
+  });
+
+  test('V-13 an excluded agent receives NO injected warning', () => {
+    const { db } = createTestDb();
+    try {
+      const handler = new SystemInstructionHandler(db, config({ sams_excluded_agents: ['Associate-Fresh'] }));
+      enterUnavailable('terminal_device_loss');
+      // buildInstructions returns null for excluded agents; this CP does not
+      // change that policy, so the warning cannot reach them.
+      expect(handler.getInstructions('Associate-Fresh', true, 'ses_c')).toBeNull();
+    } finally {
+      cleanupDb(db);
+    }
+  });
+
+  test('V-13 every emitted text carries the explicit negative clause', () => {
+    const { db } = createTestDb();
+    try {
+      const handler = new SystemInstructionHandler(db, config());
+      for (const reason of ['terminal_device_loss', 'ownership_stall'] as const) {
+        for (const subagent of [false, true]) {
+          resetEmbeddingHealthForTests();
+          enterUnavailable(reason, 1, 1);
+          const text = handler.getInstructions('Principal-Opus', subagent, 'ses_d')!;
+          expect(text.includes('Do not investigate, restart anything, change configuration, call tools, or write state')).toBe(true);
+        }
+      }
+    } finally {
+      cleanupDb(db);
+    }
+  });
+
+  test('V-14 healthy-path output is byte-identical across a full episode', () => {
+    const { db } = createTestDb();
+    try {
+      const handler = new SystemInstructionHandler(db, config());
+      for (const subagent of [false, true]) {
+        const baseline = handler.getInstructions('Principal-Opus', subagent, 'ses_e');
+
+        enterUnavailable('ownership_stall', 9, 4);
+        expect(handler.getInstructions('Principal-Opus', subagent, 'ses_e')).not.toBe(baseline);
+        clearUnavailable(9, 4);
+
+        // Recovery leaves NO residue: byte-identical to the pre-condition text.
+        expect(handler.getInstructions('Principal-Opus', subagent, 'ses_e')).toBe(baseline);
+      }
+    } finally {
+      cleanupDb(db);
+    }
+  });
+
+  test('V-12 the handler holds no cached copy of the condition', () => {
+    // Structural complement to the behavioural tests above: the read must occur
+    // inside getInstructions, NOT in the constructor.
+    //
+    // An earlier version of this test sliced a fixed 900-character window after
+    // `constructor(` and asserted the call was absent from it. That window
+    // overshot the constructor's closing brace and swallowed getInstructions,
+    // so it reported a defect in correct code — and, worse, it would have
+    // PASSED a constructor longer than 900 characters that genuinely captured
+    // the condition. It never tested the property it named. Bound the body at
+    // its real closing brace instead.
+    const ctor = methodBody(SYSTEM_INSTRUCTIONS_SOURCE, 'constructor(');
+    const getInstructions = methodBody(SYSTEM_INSTRUCTIONS_SOURCE, 'getInstructions(');
+    expect(ctor).not.toBe('');
+    expect(getInstructions).not.toBe('');
+
+    // Absent where it would be captured...
+    expect(ctor.includes('getEmbeddingAvailability')).toBe(false);
+    // ...and present where it must be re-read per invocation.
+    expect(getInstructions.includes('getEmbeddingAvailability()')).toBe(true);
+  });
+});
+
+// ─── V-15 / V-16 — search-result degradation metadata ───────────────────────
+
+describe('CP-062 §6.13 / C-10 — search degradation metadata', () => {
+  test('the annotation is sourced from the condition ALONE', () => {
+    expect(getSemanticUnavailableInfo()).toBeUndefined();
+
+    enterUnavailable('terminal_device_loss', null, null, { classification: 'webgpu_device_lost' });
+    expect(getSemanticUnavailableInfo()).toEqual({ reason: 'terminal_device_loss', scope: 'local_project' });
+
+    resetEmbeddingHealthForTests();
+    enterUnavailable('ownership_stall', 7, 3);
+    expect(getSemanticUnavailableInfo()).toEqual({ reason: 'ownership_stall', scope: 'local_project' });
+
+    clearUnavailable(7, 3);
+    expect(getSemanticUnavailableInfo()).toBeUndefined();
+  });
+
+  test('scope is the closed single value local_project', () => {
+    enterUnavailable('terminal_device_loss');
+    // Load-bearing: it confines the claim to the local portion of merged
+    // local+remote output, and makes no claim about remote FTS-only rows.
+    expect(getSemanticUnavailableInfo()!.scope).toBe('local_project');
+  });
+
+  test('the payload carries no time value of any kind', () => {
+    enterUnavailable('ownership_stall', 7, 3);
+    const info = getSemanticUnavailableInfo()!;
+    expect(Object.keys(info).sort()).toEqual(['reason', 'scope']);
+    for (const value of Object.values(info)) {
+      expect(typeof value).not.toBe('number');
+    }
+  });
+
+  test('V-15 both tool result paths carry it and it is never count-inferred', () => {
+    const source = codeOnly('src/plugin/tools.ts');
+    // Both sams_search and file_search return through the wrapper.
+    const wrapped = source.split('withSemanticUnavailable(result)').length - 1;
+    expect(wrapped).toBe(2);
+    // Never inferred from a result count or an execution path.
+    expect(/withSemanticUnavailable[\s\S]{0,400}?results\.length/u.test(source)).toBe(false);
+    expect(/withSemanticUnavailable[\s\S]{0,400}?total_matches/u.test(source)).toBe(false);
+  });
+
+  test('V-16 session_search is untouched', () => {
+    const source = codeOnly('src/plugin/tools.ts');
+    const sessionSearch = source.slice(source.indexOf('tools.session_search'));
+    const nextTool = sessionSearch.indexOf('tools.session_info');
+    const body = nextTool > 0 ? sessionSearch.slice(0, nextTool) : sessionSearch;
+    expect(body.includes('withSemanticUnavailable')).toBe(false);
+    expect(body.includes('semantic_unavailable')).toBe(false);
+  });
+});
+
+// ─── V-17 / V-18 — toast claim, escalation, and containment isolation ───────
+
+describe('CP-062 §6.14 / C-11 — the present-state toast', () => {
+  test('V-17 atomicity: two racing producers yield exactly ONE dispatch', () => {
+    const dispatched: FrozenToastPayload[] = [];
+    registerToastAdapter(payload => { dispatched.push(payload); });
+
+    // Terminal containment and a watchdog callback race the same episode.
+    const a = enterUnavailable('terminal_device_loss', null, null, { classification: 'webgpu_device_lost' });
+    const b = enterUnavailable('ownership_stall', 7, 3);
+
+    const claims = [a, b].filter(r => r.toastClaimed).length;
+    expect(claims).toBe(1);
+    expect(dispatched).toHaveLength(1);
+  });
+
+  test('V-17 escalation dispatches once more and corrects the earlier statement', () => {
+    const dispatched: FrozenToastPayload[] = [];
+    registerToastAdapter(payload => { dispatched.push(payload); });
+
+    enterUnavailable('ownership_stall', 7, 3);
+    expect(dispatched[0]).toEqual(FROZEN_TOAST_PAYLOADS['entered:may_self_clear']);
+    expect(dispatched[0]!.message).toContain('may clear on its own');
+
+    const escalated = enterUnavailable('terminal_device_loss', null, null, { classification: 'dxgi_error_device_reset' });
+    expect(escalated.transition).toBe('escalated');
+    expect(dispatched).toHaveLength(2);
+    expect(dispatched[1]).toEqual(FROZEN_TOAST_PAYLOADS['escalated:replace_realm']);
+    // The user told "may clear on its own" is corrected.
+    expect(dispatched[1]!.message).toContain('will no longer clear on its own');
+
+    // At most TWO per episode chain.
+    enterUnavailable('terminal_device_loss');
+    expect(dispatched).toHaveLength(2);
+  });
+
+  test('V-17 a stall that never escalates yields exactly one toast', () => {
+    const dispatched: FrozenToastPayload[] = [];
+    registerToastAdapter(payload => { dispatched.push(payload); });
+    enterUnavailable('ownership_stall', 7, 3);
+    enterUnavailable('ownership_stall', 7, 3);
+    enterUnavailable('ownership_stall', 7, 3);
+    expect(dispatched).toHaveLength(1);
+  });
+
+  test('V-17 a new episode after a clear may dispatch again', () => {
+    const dispatched: FrozenToastPayload[] = [];
+    registerToastAdapter(payload => { dispatched.push(payload); });
+    enterUnavailable('ownership_stall', 7, 3);
+    clearUnavailable(7, 3);
+    enterUnavailable('ownership_stall', 11, 5);
+    expect(dispatched).toHaveLength(2);
+  });
+
+  test('V-17 the adapter accepts only a closed frozen payload', () => {
+    let received: unknown = null;
+    registerToastAdapter(payload => { received = payload; });
+    enterUnavailable('terminal_device_loss');
+
+    // Exactly the frozen object, not arbitrary text or an interpolation.
+    expect(Object.keys(received as object).sort()).toEqual(['duration', 'message', 'title', 'variant']);
+    expect(Object.isFrozen(received)).toBe(true);
+    expect(Object.values(FROZEN_TOAST_PAYLOADS)).toContain(received as FrozenToastPayload);
+  });
+
+  test('V-17 no payload carries an identifier or promises a later notice', () => {
+    for (const payload of Object.values(FROZEN_TOAST_PAYLOADS)) {
+      expect(payload.message).not.toMatch(/episode|epoch|token|generation|incident id/i);
+      expect(payload.message).not.toMatch(/you will be notified|we will notify|check back/i);
+    }
+  });
+
+  test('V-17 dispatch is never awaited and a rejecting adapter is absorbed', async () => {
+    let settled = false;
+    registerToastAdapter(() => {
+      // A promise that never settles must not stall the producer.
+      return new Promise<void>(() => { settled = true; }) as unknown as void;
+    });
+    const start = Date.now();
+    enterUnavailable('terminal_device_loss');
+    // Returned synchronously despite the adapter's pending promise.
+    expect(Date.now() - start).toBeLessThan(1000);
+    expect(settled).toBe(true);
+    expect(getEmbeddingAvailability().available).toBe(false);
+  });
+});
+
+describe('CP-062 §12.10 V-18 — visibility cannot affect containment', () => {
+  test('faults at every visibility entry point are absorbed', () => {
+    const guard = getEmbeddingRealmGuard();
+    guard.resetForTests();
+
+    // Fault injected at the toast entry point.
+    registerToastAdapter(() => { throw new Error('toast surface exploded'); });
+
+    // Containment proceeds and its observable outcome is unaffected.
+    expect(() => guard.enterTerminal('webgpu_device_lost')).not.toThrow();
+    expect(guard.isTerminal()).toBe(true);
+    expect(guard.getTerminalRetainedCount()).toBe(0);
+
+    // The condition was still set, and nothing threw into guard code.
+    expect(getEmbeddingAvailability().available).toBe(false);
+
+    guard.resetForTests();
+  });
+
+  test('the health module never imports plugin state', () => {
+    const source = codeOnly('src/core/embedding-health.ts');
+    // Prohibited: it would create hidden coupling and a circular ownership
+    // path between core/ and plugin/.
+    expect(source.includes("from '../plugin/")).toBe(false);
+    expect(source.includes('SAMSPluginState')).toBe(false);
+    // The client dependency is injected downward instead.
+    expect(source.includes('registerToastAdapter')).toBe(true);
+  });
+
+  test('containment holds no client knowledge', () => {
+    const guardSource = codeOnly('src/write/embedding-process-guard.ts');
+    const providerSource = codeOnly('src/write/embedding.ts');
+    for (const source of [guardSource, providerSource]) {
+      expect(source.includes('showToast')).toBe(false);
+      expect(source.includes('client.tui')).toBe(false);
+    }
+  });
+});
+
+// ─── V-19 — hook_enabled: false ─────────────────────────────────────────────
+
+describe('CP-062 §10.9 / V-19 — hook_enabled: false is a stated scope boundary', () => {
+  test('the false ":216" database-creation claim has been corrected', () => {
+    const source = readFileSync(join(PACKAGE_ROOT, 'src/plugin/index.ts'), 'utf8');
+    // The false invariant is gone...
+    expect(source.includes('hook_enabled: false prevents database creation entirely')).toBe(false);
+    // ...and replaced by what the code actually does.
+    expect(source.includes('constructs the embedding provider UNCONDITIONALLY')).toBe(true);
+  });
+
+  test('initialization creates the database and provider regardless of hooks', () => {
+    const source = codeOnly('src/plugin/index.ts');
+    // The transform hook is what `hook_enabled: false` gates, not init.
+    expect(source.includes('validateEmbeddingHealthSingleton()')).toBe(true);
+    const validateAt = source.indexOf('validateEmbeddingHealthSingleton()');
+    const providerAt = source.indexOf('createEmbeddingProvider(resolvedConfig.embedding_device)');
+    // Frozen order: health validation precedes provider construction.
+    expect(validateAt).toBeGreaterThan(0);
+    expect(providerAt).toBeGreaterThan(validateAt);
+  });
+
+  test('the adapter is registered before initializePlugin constructs the provider', () => {
+    const source = codeOnly('src/plugin/index.ts');
+    const registerAt = source.indexOf('registerToastAdapter(createToastAdapter(input.client))');
+    const initAt = source.indexOf('state = initializePlugin(');
+    expect(registerAt).toBeGreaterThan(0);
+    expect(initAt).toBeGreaterThan(registerAt);
+  });
+
+  test('no test or document claims instruction coverage under hook_enabled: false', () => {
+    const thisFile = readFileSync(join(PACKAGE_ROOT, 'tests/plugin/embedding-visibility.test.ts'), 'utf8');
+    expect(/instruction[\s\S]{0,60}coverage[\s\S]{0,60}hook_enabled:\s*false/iu.test(
+      thisFile.replace(/no test or document claims[\s\S]{0,120}/gu, ''),
+    )).toBe(false);
+  });
+});
+
+// ─── V-23 — frozen text byte-equality ───────────────────────────────────────
+
+describe('CP-062 §12.10 V-23 — frozen text is byte-exact', () => {
+  test('all four instruction texts are byte-identical to their constants', () => {
+    const expected: Array<[('primary' | 'delegated'), ('replace_realm' | 'may_self_clear')]> = [
+      ['primary', 'replace_realm'],
+      ['primary', 'may_self_clear'],
+      ['delegated', 'replace_realm'],
+      ['delegated', 'may_self_clear'],
+    ];
+    expect(Object.keys(FROZEN_INSTRUCTION_TEXTS)).toHaveLength(4);
+    for (const [role, recovery] of expected) {
+      expect(selectInstructionText(role, recovery)).toBe(FROZEN_INSTRUCTION_TEXTS[`${role}:${recovery}`]);
+    }
+  });
+
+  test('both selection functions are total over their closed domains', () => {
+    // No default branch: every closed-domain input yields a defined value.
+    for (const role of ['primary', 'delegated'] as const) {
+      for (const recovery of ['replace_realm', 'may_self_clear'] as const) {
+        expect(typeof selectInstructionText(role, recovery)).toBe('string');
+      }
+    }
+    for (const selector of ['entered:replace_realm', 'entered:may_self_clear', 'escalated:replace_realm'] as const) {
+      expect(FROZEN_TOAST_PAYLOADS[selector]).toBeDefined();
+    }
+  });
+
+  test('a may_self_clear text never claims replacement, and vice versa', () => {
+    for (const role of ['primary', 'delegated'] as const) {
+      expect(selectInstructionText(role, 'may_self_clear')).toContain('may clear on its own if the operation settles');
+      expect(selectInstructionText(role, 'may_self_clear')).not.toContain('OpenCode/Bun process is replaced');
+      expect(selectInstructionText(role, 'replace_realm')).toContain('OpenCode/Bun process is replaced');
+      expect(selectInstructionText(role, 'replace_realm')).not.toContain('may clear on its own');
+    }
+  });
+
+  test('all three toast payloads are byte-identical and frozen', () => {
+    expect(Object.keys(FROZEN_TOAST_PAYLOADS)).toHaveLength(3);
+    expect(Object.isFrozen(FROZEN_TOAST_PAYLOADS)).toBe(true);
+    for (const payload of Object.values(FROZEN_TOAST_PAYLOADS)) {
+      expect(Object.isFrozen(payload)).toBe(true);
+      expect(payload.variant).toBe('warning');
+      expect(payload.duration).toBe(8000);
+    }
+  });
+});

@@ -25,7 +25,11 @@ import type { SessionManager } from './session.js';
 import type { SamsConfig } from './config.js';
 import { samsDebug } from '../core/debug.js';
 import { COMPACT_SUMMARY_PASSTHROUGH_TOKENS } from '../constants.js';
-import { ENTRY_TYPES } from '../types.js';
+import { ENTRY_TYPES, embeddingRecoveryClass } from '../types.js';
+import {
+  getEmbeddingAvailability,
+  selectInstructionText,
+} from '../core/embedding-health.js';
 import {
   hasAdoptedLifecycleAuthority,
   readMigrationStatus,
@@ -449,6 +453,25 @@ export class SystemInstructionHandler {
     this.refreshConfig();
     let instructions = buildInstructions(agentName, this.config, this.excludedAgents, sessionIsSubagent, this.migrationStatus);
     if (instructions === null) return null; // excluded
+
+    // CP-062 C-09 — surface the realm-local availability condition (§6.12).
+    //
+    // Read LIVE through the pure getter on every invocation. It MUST NOT be
+    // captured in this handler's constructor or cached on the instance:
+    // `SystemInstructionHandler` is constructed once and stored in plugin state,
+    // so a captured condition would persist for the process lifetime and leave
+    // stale warning text in every later turn after a late settlement cleared it
+    // — the precise failure the clear-on-settlement rule exists to prevent
+    // (§11.3 item 35).
+    //
+    // Excluded agents never reach here (buildInstructions returned null above),
+    // and unidentified subagents fail closed earlier, in plugin/index.ts.
+    const availability = getEmbeddingAvailability();
+    if (!availability.available) {
+      const role = sessionIsSubagent === true ? 'delegated' : 'primary';
+      const text = selectInstructionText(role, embeddingRecoveryClass(availability.reason));
+      instructions += `\n\n${text}`;
+    }
 
     // Session ID injection — all non-excluded agents, BEFORE state-manager blocks
     // This is the OpenCode session ID — the same one stored in SAMS sessions table

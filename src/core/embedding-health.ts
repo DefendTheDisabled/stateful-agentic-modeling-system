@@ -1,0 +1,430 @@
+/**
+ * CP-062 §6.12 / §6.14 / C-08 / C-11 — the realm-local availability condition.
+ *
+ * Holds ONE availability condition, scoped to the model-owning JavaScript realm
+ * and realm-singleton-safe at a key distinct from both the embedding guard's
+ * and CP-061's readiness registry, so duplicate module resolution cannot split
+ * it (§11.3 items 2, 28).
+ *
+ * Placed in `core/` rather than on the realm guard so `plugin/system-instructions.ts`
+ * can read it WITHOUT importing from `write/`; the guard writes to it, and
+ * there is no import cycle. It MUST NOT import plugin state — the client
+ * dependency is injected downward via `registerToastAdapter` (§6.14).
+ *
+ * ────────────────────────────────────────────────────────────────────────────
+ * THE TRANSITION API OWNS THE CLAIM — IT IS NOT THE CALLER'S TO MANAGE
+ * ────────────────────────────────────────────────────────────────────────────
+ * Producers never read-then-write. `enterUnavailable` updates state AND decides
+ * toast eligibility in ONE synchronous operation, so two producers racing —
+ * terminal containment and a watchdog callback — cannot both claim a dispatch.
+ * Where the claim is taken, THIS MODULE invokes the registered adapter before
+ * returning. `toastClaimed` is returned as an observable fact for tests and
+ * logging, not as work for the caller to perform.
+ *
+ * ────────────────────────────────────────────────────────────────────────────
+ * WHY THIS MODULE EMITS THE OPERATIONAL RECORD
+ * ────────────────────────────────────────────────────────────────────────────
+ * §7.4's multiplicity rule — one record per ACCEPTED state change, zero for a
+ * rejected or unchanged one — is defined over transitions, and this is the only
+ * place that computes a transition. Emitting here makes the rule structurally
+ * guaranteed rather than dependent on every producer reading the returned
+ * `transition` and remembering to act on it, and it keeps the racing-producer
+ * case correct for free: the loser observes `unchanged` and writes nothing.
+ *
+ * ────────────────────────────────────────────────────────────────────────────
+ * AN INCOMPATIBLE SINGLETON FAILS INITIALIZATION LOUDLY
+ * ────────────────────────────────────────────────────────────────────────────
+ * An incompatible value at this symbol means two copies of this module at
+ * incompatible versions are resident in one realm. That is a BROKEN DEPLOYMENT,
+ * not a degradation to report gracefully. There is deliberately NO exact-once
+ * toast and NO operational-event record in that state: both would require
+ * coordinating one shared episode through the very value being rejected, and a
+ * module-local substitute cannot supply it because duplicate module resolution
+ * is precisely the condition detected. A broken install is fixed, not worked
+ * around, and the loud startup failure is the report (§6.12, V-22).
+ */
+
+import {
+  embeddingRecoveryClass,
+  type EmbeddingAvailabilityCondition,
+  type EmbeddingClassifierSignalId,
+  type EmbeddingOperationPhase,
+  type EmbeddingRecoveryClass,
+  type EmbeddingUnavailableReason,
+} from '../types.js';
+import { recordAvailabilityTransition } from './embedding-operational-log.js';
+
+// ─── Realm identity (§6.12) ─────────────────────────────────────────────────
+
+const HEALTH_SYMBOL: symbol = Symbol.for('dtd.sams.embedding-health.v1');
+const HEALTH_DESCRIPTOR = 'dtd.sams.embedding-health';
+const HEALTH_CONTRACT_VERSION = 1;
+
+export const EMBEDDING_HEALTH_SYMBOL_KEY = 'dtd.sams.embedding-health.v1';
+
+// ─── Toast contract (§6.14) ─────────────────────────────────────────────────
+
+/**
+ * The adapter accepts ONLY a closed frozen payload — never arbitrary text, a
+ * template, or an interpolation.
+ */
+export interface FrozenToastPayload {
+  readonly title: string;
+  readonly message: string;
+  readonly variant: 'warning';
+  readonly duration: 8000;
+}
+
+export type ToastAdapter = (payload: FrozenToastPayload) => void;
+
+/** Selector key for the three frozen payloads. */
+export type ToastSelector = 'entered:replace_realm' | 'entered:may_self_clear' | 'escalated:replace_realm';
+
+/**
+ * The three frozen toast payloads (§6.14). Present state only: no identifier,
+ * and no promise of any later notice. Asserted byte-identical by V-23.
+ *
+ * The escalation payload exists because the earlier statement BECOMES FALSE. A
+ * user told "this may clear on its own" who is never told it now requires
+ * replacing the process is left acting on a stale instruction. That single
+ * transition is the only repeat dispatch permitted.
+ */
+export const FROZEN_TOAST_PAYLOADS: Readonly<Record<ToastSelector, FrozenToastPayload>> = Object.freeze({
+  'entered:replace_realm': Object.freeze({
+    title: 'SAMS: semantic embeddings unavailable',
+    message: 'Semantic embeddings are currently unavailable in an affected OpenCode process for this project. Keyword/FTS retrieval remains available. This will not clear on its own; recovery is replacement of that process.',
+    variant: 'warning',
+    duration: 8000,
+  }) as FrozenToastPayload,
+  'entered:may_self_clear': Object.freeze({
+    title: 'SAMS: semantic embeddings unavailable',
+    message: 'An embedding operation has not settled in an affected OpenCode process for this project, so semantic embeddings are currently unavailable there. Keyword/FTS retrieval remains available. This may clear on its own if the operation settles.',
+    variant: 'warning',
+    duration: 8000,
+  }) as FrozenToastPayload,
+  'escalated:replace_realm': Object.freeze({
+    title: 'SAMS: embedding fault is now terminal',
+    message: 'The stalled embedding operation previously reported in an affected OpenCode process for this project has been classified as a terminal fault. It will no longer clear on its own; recovery is replacement of that process. Keyword/FTS retrieval remains available.',
+    variant: 'warning',
+    duration: 8000,
+  }) as FrozenToastPayload,
+});
+
+// ─── Frozen instruction text (§6.12) ────────────────────────────────────────
+
+/** Selector key for the four frozen instruction texts (2 roles × 2 classes). */
+export type InstructionSelector =
+  | 'primary:replace_realm'
+  | 'primary:may_self_clear'
+  | 'delegated:replace_realm'
+  | 'delegated:may_self_clear';
+
+/**
+ * The four frozen system-instruction texts (§6.12). These are model-visible
+ * durable prompt surface, frozen verbatim and asserted byte-equal by V-23.
+ * A false statement to an agent is a correctness defect, not a wording
+ * preference.
+ *
+ * Every one carries the explicit negative clause. No text may instruct any
+ * agent to investigate, restart a process, change configuration, call tools, or
+ * write state — violating that is a hard failure (§11.3 item 34), because an
+ * agent autonomously restarting processes or rewriting config in response to
+ * injected text is severe and irreversible.
+ */
+export const FROZEN_INSTRUCTION_TEXTS: Readonly<Record<InstructionSelector, string>> = Object.freeze({
+  'primary:replace_realm': '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project. Keyword/FTS retrieval is unaffected and remains available. This condition will not clear on its own; it ends when this OpenCode/Bun process is replaced. Tell the user once, briefly, then continue the work in progress. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
+  'primary:may_self_clear': '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: an embedding operation has not settled. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own if the operation settles. Tell the user once, briefly, then continue the work in progress. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
+  'delegated:replace_realm': '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project. Keyword/FTS retrieval is unaffected and remains available. This condition will not clear on its own; it ends when this OpenCode/Bun process is replaced. Note it in your ordinary return to the agent that called you, and otherwise continue your assigned work. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
+  'delegated:may_self_clear': '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: an embedding operation has not settled. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own if the operation settles. Note it in your ordinary return to the agent that called you, and otherwise continue your assigned work. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
+});
+
+/** Total instruction selector over the closed domain. No default branch. */
+export function selectInstructionText(
+  role: 'primary' | 'delegated',
+  recoveryClass: EmbeddingRecoveryClass,
+): string {
+  return FROZEN_INSTRUCTION_TEXTS[`${role}:${recoveryClass}` as InstructionSelector];
+}
+
+// ─── Realm envelope ─────────────────────────────────────────────────────────
+
+type ConditionState =
+  | { available: true }
+  | {
+      available: false;
+      reason: EmbeddingUnavailableReason;
+      enteredAtMs: number;
+      episodeEpoch: number;
+      toastClaimed: boolean;
+      token: number | null;
+      generation: number | null;
+    };
+
+interface HealthEnvelope {
+  readonly descriptor: string;
+  readonly version: number;
+  state: ConditionState;
+  episodeCounter: number;
+  toastAdapter: ToastAdapter | null;
+}
+
+/** Thrown to fail plugin initialization loudly (§6.12, V-22). */
+export class EmbeddingHealthIncompatibleError extends Error {
+  constructor() {
+    super(
+      'SAMS embedding health singleton is incompatible: an existing value at '
+      + `${EMBEDDING_HEALTH_SYMBOL_KEY} has a mismatched descriptor or version. `
+      + 'Two copies of core/embedding-health.ts at incompatible versions are '
+      + 'resident in one realm. This is a broken deployment and must be fixed; '
+      + 'SAMS will not replace, merge, or coerce the existing value.',
+    );
+    this.name = 'EmbeddingHealthIncompatibleError';
+  }
+}
+
+function createEnvelope(): HealthEnvelope {
+  return {
+    descriptor: HEALTH_DESCRIPTOR,
+    version: HEALTH_CONTRACT_VERSION,
+    state: { available: true },
+    episodeCounter: 0,
+    toastAdapter: null,
+  };
+}
+
+function isCompatible(value: unknown): value is HealthEnvelope {
+  return typeof value === 'object'
+    && value !== null
+    && (value as { descriptor?: unknown }).descriptor === HEALTH_DESCRIPTOR
+    && (value as { version?: unknown }).version === HEALTH_CONTRACT_VERSION;
+}
+
+const realm = globalThis as unknown as Record<symbol, unknown>;
+
+/**
+ * Returns the shared envelope, creating it only when the symbol is unset.
+ * Returns null when an INCOMPATIBLE value is present — never replacing,
+ * merging, or coercing it.
+ */
+function envelope(): HealthEnvelope | null {
+  const existing = realm[HEALTH_SYMBOL];
+  if (existing === undefined) {
+    const created = createEnvelope();
+    realm[HEALTH_SYMBOL] = created;
+    return created;
+  }
+  return isCompatible(existing) ? existing : null;
+}
+
+/**
+ * Step (2) of the frozen initialization order — after the toast adapter is
+ * registered, BEFORE the embedding provider is constructed. Throws on an
+ * incompatible singleton so no provider is built, leaving no factory, warmup,
+ * or inference path that could degrade silently. CP-061 runtime readiness is
+ * untouched: neither published, withheld, nor interpreted.
+ */
+export function validateEmbeddingHealthSingleton(): void {
+  const existing = realm[HEALTH_SYMBOL];
+  if (existing !== undefined && !isCompatible(existing)) {
+    throw new EmbeddingHealthIncompatibleError();
+  }
+  envelope();
+}
+
+// ─── Toast registration and dispatch (§6.14) ────────────────────────────────
+
+/**
+ * Step (1) of the frozen initialization order. Registering before validation is
+ * required: a claimed toast must have somewhere to go, and any other order
+ * permits a health failure or a first transition to occur before the adapter
+ * exists.
+ */
+export function registerToastAdapter(adapter: ToastAdapter): void {
+  const env = envelope();
+  if (env === null) return; // incompatible; validation will fail loudly
+  env.toastAdapter = adapter;
+}
+
+export function hasRegisteredToastAdapter(): boolean {
+  return envelope()?.toastAdapter !== null && envelope()?.toastAdapter !== undefined;
+}
+
+/**
+ * Dispatches the selected frozen payload. Claim is taken BEFORE this runs, and
+ * the call is dispatched and abandoned: never awaited to settlement, because a
+ * hung event loop must never convert a notification into a second stall. Both
+ * late success and late failure are absorbed with no state change and no retry.
+ */
+function dispatchToast(env: HealthEnvelope, selector: ToastSelector): void {
+  try {
+    const adapter = env.toastAdapter;
+    // Absence of a client or TUI surface is an expected, non-exceptional no-op.
+    if (adapter === null) return;
+    adapter(FROZEN_TOAST_PAYLOADS[selector]);
+  } catch {
+    /* absorbed — failure here can never affect containment */
+  }
+}
+
+// ─── Transition API (§6.12) ─────────────────────────────────────────────────
+
+export interface EnterUnavailableResult {
+  readonly transition: 'entered' | 'escalated' | 'unchanged';
+  readonly episodeEpoch: number;
+  readonly toastClaimed: boolean;
+}
+
+export interface UnavailableDetail {
+  readonly classification?: EmbeddingClassifierSignalId | null;
+  readonly phase?: EmbeddingOperationPhase | null;
+}
+
+/**
+ * The single synchronous, total entry point for both producers.
+ *
+ * Terminal loss is ABSORBING: it never clears in-realm and never yields another
+ * transition. A stall may escalate to terminal exactly once, which is the one
+ * transition where the required user action materially changes.
+ *
+ * `detail` is additive to the §6.12 signature. It carries the finite classifier
+ * signal and the revalidated operation phase, which the operational record
+ * needs and which only the producer knows.
+ */
+export function enterUnavailable(
+  reason: EmbeddingUnavailableReason,
+  token: number | null = null,
+  generation: number | null = null,
+  detail: UnavailableDetail = {},
+): EnterUnavailableResult {
+  const env = envelope();
+  if (env === null) {
+    // Incompatible singleton: no state, no toast, no record. Initialization
+    // validation is what reports this, loudly.
+    return { transition: 'unchanged', episodeEpoch: 0, toastClaimed: false };
+  }
+
+  const current = env.state;
+  const now = Date.now();
+
+  // ── Terminal is absorbing: nothing in-realm changes it. ──
+  if (!current.available && current.reason === 'terminal_device_loss') {
+    return { transition: 'unchanged', episodeEpoch: current.episodeEpoch, toastClaimed: false };
+  }
+
+  // ── Repeat observation of an existing stall claims nothing. ──
+  if (!current.available && reason === 'ownership_stall') {
+    return { transition: 'unchanged', episodeEpoch: current.episodeEpoch, toastClaimed: false };
+  }
+
+  const escalating = !current.available && reason === 'terminal_device_loss';
+  const transition: 'entered' | 'escalated' = escalating ? 'escalated' : 'entered';
+  const fromReason = escalating ? current.reason : null;
+
+  // State update and claim decision happen together, synchronously, so two
+  // racing producers cannot both claim a dispatch.
+  env.episodeCounter += 1;
+  const episodeEpoch = env.episodeCounter;
+  env.state = {
+    available: false,
+    reason,
+    enteredAtMs: now,
+    episodeEpoch,
+    toastClaimed: true,
+    token: reason === 'ownership_stall' ? token : null,
+    generation: reason === 'ownership_stall' ? generation : null,
+  };
+
+  const recoveryClass = embeddingRecoveryClass(reason);
+  const selector = `${transition}:${recoveryClass}` as ToastSelector;
+
+  recordAvailabilityTransition({
+    transition,
+    reason,
+    fromReason,
+    phase: detail.phase ?? null,
+    episodeEpoch,
+    token,
+    generation,
+    classification: detail.classification ?? null,
+  });
+
+  // The claim was taken above; dispatch happens here, before returning.
+  dispatchToast(env, selector);
+
+  return { transition, episodeEpoch, toastClaimed: true };
+}
+
+/**
+ * The matching total clearer. A settlement clears the condition ONLY if its
+ * token and generation match the recorded ones — a stale settlement from a
+ * superseded operation never clears a newer episode. Terminal never clears.
+ */
+export function clearUnavailable(token: number, generation: number): boolean {
+  const env = envelope();
+  if (env === null) return false;
+
+  const current = env.state;
+  if (current.available) return false;
+  if (current.reason === 'terminal_device_loss') return false;
+  if (current.token !== token || current.generation !== generation) return false;
+
+  const cleared = {
+    reason: current.reason,
+    episodeEpoch: current.episodeEpoch,
+    token: current.token,
+    generation: current.generation,
+  };
+  env.state = { available: true };
+
+  recordAvailabilityTransition({
+    transition: 'cleared',
+    reason: cleared.reason,
+    episodeEpoch: cleared.episodeEpoch,
+    token: cleared.token,
+    generation: cleared.generation,
+  });
+
+  return true;
+}
+
+// ─── Pure read path (§6.12, §6.13) ──────────────────────────────────────────
+
+/**
+ * The pure getter read by the instruction and search paths.
+ *
+ * MUST be called on every read — never captured in a constructor or cached on a
+ * handler instance, or stale warning text survives a cleared condition into a
+ * later turn (§11.3 item 35).
+ */
+export function getEmbeddingAvailability(): EmbeddingAvailabilityCondition {
+  const env = envelope();
+  if (env === null) return { available: true };
+  const state = env.state;
+  if (state.available) return { available: true };
+  return {
+    available: false,
+    reason: state.reason,
+    enteredAtMs: state.enteredAtMs,
+    episodeEpoch: state.episodeEpoch,
+    token: state.token,
+    generation: state.generation,
+  };
+}
+
+/** Convenience read for the search path (§6.13). Absent when healthy. */
+export function getSemanticUnavailableInfo(): { reason: EmbeddingUnavailableReason; scope: 'local_project' } | undefined {
+  const condition = getEmbeddingAvailability();
+  return condition.available ? undefined : { reason: condition.reason, scope: 'local_project' };
+}
+
+// ─── Test-only reset (§6.12, C-01) ──────────────────────────────────────────
+
+/**
+ * Test-realm-only reset, gated on the isolation harness marker. Not exported
+ * from `src/index.ts`. Emits no operational event — test scaffolding is not an
+ * operational event (§7.4).
+ */
+export function resetEmbeddingHealthForTests(): void {
+  if (process.env.SAMS_TEST_PROCESS !== '1') return;
+  realm[HEALTH_SYMBOL] = createEnvelope();
+}

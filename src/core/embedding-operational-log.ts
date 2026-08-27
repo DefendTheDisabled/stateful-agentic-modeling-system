@@ -1,0 +1,276 @@
+/**
+ * CP-062 §7.4 / C-12 — the narrow operational-event log.
+ *
+ * Records availability transitions and nothing else. It exists because the user
+ * asked that transient, self-recovered failures be tracked *"in diagnostic
+ * logs, not warranting a notification"* — so a stall that cleared before anyone
+ * saw it still leaves a trace.
+ *
+ * ────────────────────────────────────────────────────────────────────────────
+ * WHAT THIS IS NOT
+ * ────────────────────────────────────────────────────────────────────────────
+ * Not a general-purpose logger, and it does not modify the existing one. An
+ * earlier proposal made `samsDebug`'s ERROR/WARN levels bypass the debug gate
+ * at `core/debug.ts:106`; that was WITHDRAWN (DD-19). This module neither
+ * reuses nor changes that gate or its write behaviour. It consumes only the
+ * exported `SAMS_LOG_ROOT` (C-14) so XDG resolution is never duplicated.
+ *
+ * Not a Group-B incident record (§11.3 item 38): no table, no migration, no
+ * delivery protocol, no attempt ledger, no reconciliation, no quarantine.
+ *
+ * ────────────────────────────────────────────────────────────────────────────
+ * WHY THERE IS NO ROUTE FOR CALLER CONTENT
+ * ────────────────────────────────────────────────────────────────────────────
+ * Every field is a finite enumeration, an opaque machine identifier, or an
+ * integer. There is no free-text field and no `Record<string, unknown>` spread,
+ * so caller-supplied content has no route in — this is a structural property of
+ * the input type, not a discipline the caller must observe (§11.3 item 41).
+ *
+ * ────────────────────────────────────────────────────────────────────────────
+ * ALWAYS-ON, AND TOTAL
+ * ────────────────────────────────────────────────────────────────────────────
+ * Not debug-gated, because it is content-free by construction and its volume is
+ * transition-bounded: an ordinary process writes ZERO records, and an affected
+ * one writes as many as it has transitions (one, for a terminal fault). Because
+ * degraded searches emit nothing, an unavailable realm produces no additional
+ * write traffic however many searches run against it — the exact property the
+ * rejected gate change would have destroyed.
+ *
+ * Every entry point is total: any failure to write, including rotation failure,
+ * a full disk, or a permissions error, is absorbed silently and can never throw
+ * into containment, the guard, or a caller.
+ */
+
+import {
+  appendFileSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import {
+  EMBEDDING_OPLOG_FILENAME,
+  EMBEDDING_OPLOG_MAX_BYTES,
+  EMBEDDING_OPLOG_MAX_RECORD_BYTES,
+} from '../constants.js';
+import { SAMS_LOG_ROOT } from './debug.js';
+import type {
+  EmbeddingClassifierSignalId,
+  EmbeddingOperationPhase,
+  EmbeddingUnavailableReason,
+} from '../types.js';
+
+// ─── Closed event set (§7.4) ────────────────────────────────────────────────
+
+/** Exactly three identifiers, mapping 1:1 onto §6.12's transitions. */
+export type EmbeddingOperationalEvent =
+  | 'embedding_unavailable_entered'
+  | 'embedding_unavailable_escalated'
+  | 'embedding_unavailable_cleared';
+
+/**
+ * The accepted-or-rejected outcome of a §6.12 transition attempt. `unchanged`
+ * and `reset` are represented explicitly rather than by absence, so the mapping
+ * below can be total over a closed domain with no default branch.
+ */
+export type EmbeddingAvailabilityTransition =
+  | 'entered'
+  | 'escalated'
+  | 'unchanged'
+  | 'cleared'
+  | 'reset';
+
+/** Closed field set. Every member is an enum, an opaque identifier, or an integer. */
+export interface EmbeddingOperationalRecord {
+  /** Transition timestamp, epoch ms. */
+  readonly ts: number;
+  readonly event: EmbeddingOperationalEvent;
+  readonly reason: EmbeddingUnavailableReason;
+  /** Present only on `escalated`. */
+  readonly from_reason?: EmbeddingUnavailableReason;
+  readonly phase: EmbeddingOperationPhase | null;
+  readonly episode: number;
+  /** Opaque realm-local operation identifier. */
+  readonly op: number | null;
+  /** Opaque realm-local generation identifier. */
+  readonly gen: number | null;
+  /** Present only where the reason is `terminal_device_loss`. */
+  readonly classification?: EmbeddingClassifierSignalId;
+}
+
+export interface EmbeddingTransitionInput {
+  readonly transition: EmbeddingAvailabilityTransition;
+  readonly reason: EmbeddingUnavailableReason;
+  readonly fromReason?: EmbeddingUnavailableReason | null;
+  readonly phase?: EmbeddingOperationPhase | null;
+  readonly episodeEpoch: number;
+  readonly token?: number | null;
+  readonly generation?: number | null;
+  readonly classification?: EmbeddingClassifierSignalId | null;
+}
+
+/**
+ * Total transition → event mapping (§7.4).
+ *
+ * One record per ACCEPTED state change, zero for a rejected or unchanged one.
+ * An escalation emits exactly one `escalated` record and NEVER a paired
+ * `cleared` + `entered`, because a terminal classification and the
+ * unavailability it causes are the SAME transition — the classifier signal
+ * rides as a field rather than as a second event.
+ *
+ * `unchanged` covers both a repeat watchdog fire and any in-realm event after
+ * terminal (terminal is absorbing; a later record would assert a transition
+ * that did not occur). `reset` is test scaffolding and is not an operational
+ * event.
+ */
+export function mapTransitionToEvent(
+  transition: EmbeddingAvailabilityTransition,
+): EmbeddingOperationalEvent | null {
+  switch (transition) {
+    case 'entered':
+      return 'embedding_unavailable_entered';
+    case 'escalated':
+      return 'embedding_unavailable_escalated';
+    case 'cleared':
+      return 'embedding_unavailable_cleared';
+    case 'unchanged':
+      return null;
+    case 'reset':
+      return null;
+  }
+}
+
+// ─── Frozen retention (§7.4 item 5) ─────────────────────────────────────────
+
+interface OplogSeams {
+  fileBytes: (path: string) => number;
+  append: (path: string, data: string) => void;
+  rotate: (from: string, to: string) => void;
+  discard: (path: string) => void;
+  ensureDir: (path: string) => void;
+  now: () => number;
+}
+
+const defaultSeams: OplogSeams = {
+  fileBytes: (path) => {
+    try {
+      return statSync(path).size;
+    } catch {
+      return 0;
+    }
+  },
+  append: (path, data) => {
+    appendFileSync(path, data, { encoding: 'utf8' });
+  },
+  rotate: (from, to) => {
+    renameSync(from, to);
+  },
+  discard: (path) => {
+    rmSync(path, { force: true });
+  },
+  ensureDir: (path) => {
+    mkdirSync(path, { recursive: true });
+  },
+  now: () => Date.now(),
+};
+
+let seams: OplogSeams = defaultSeams;
+
+/**
+ * Test-only seam installation, gated on the isolation harness marker so it is
+ * unreachable in production. Not exported from `src/index.ts`.
+ */
+export function __setEmbeddingOplogSeamsForTests(
+  overrides: Partial<OplogSeams> | null,
+): void {
+  if (process.env.SAMS_TEST_PROCESS !== '1') return;
+  seams = overrides === null ? defaultSeams : { ...defaultSeams, ...overrides };
+}
+
+export function getEmbeddingOperationalLogPath(): string {
+  return join(SAMS_LOG_ROOT, EMBEDDING_OPLOG_FILENAME);
+}
+
+function rotatedPath(): string {
+  return `${getEmbeddingOperationalLogPath()}.1`;
+}
+
+function buildRecord(
+  input: EmbeddingTransitionInput,
+  event: EmbeddingOperationalEvent,
+): EmbeddingOperationalRecord {
+  // Constructed field by field from closed-typed inputs. Deliberately not a
+  // spread of the input object: a spread would silently carry any extra key a
+  // future caller attached, which is precisely the route that must not exist.
+  const base = {
+    ts: seams.now(),
+    event,
+    reason: input.reason,
+    phase: input.phase ?? null,
+    episode: input.episodeEpoch,
+    op: input.token ?? null,
+    gen: input.generation ?? null,
+  } as EmbeddingOperationalRecord;
+
+  const withFrom = event === 'embedding_unavailable_escalated' && input.fromReason
+    ? { ...base, from_reason: input.fromReason }
+    : base;
+
+  return input.reason === 'terminal_device_loss' && input.classification
+    ? { ...withFrom, classification: input.classification }
+    : withFrom;
+}
+
+/**
+ * Records one availability transition, or nothing when the transition was
+ * unchanged, rejected, post-terminal, or a test reset.
+ *
+ * Returns the event actually written, or null. Total: never throws.
+ */
+export function recordAvailabilityTransition(
+  input: EmbeddingTransitionInput,
+): EmbeddingOperationalEvent | null {
+  try {
+    const event = mapTransitionToEvent(input.transition);
+    if (event === null) return null;
+
+    const record = buildRecord(input, event);
+    const json = JSON.stringify(record);
+    const encodedRecordBytes = Buffer.byteLength(json, 'utf8');
+
+    // Rejected, never truncated. A truncated record would be structurally
+    // invalid and could corrupt the closed field set. Unreachable under the
+    // present closed schema; the check exists so a future field addition fails
+    // visibly rather than silently writing malformed lines.
+    if (encodedRecordBytes > EMBEDDING_OPLOG_MAX_RECORD_BYTES) return null;
+
+    const path = getEmbeddingOperationalLogPath();
+    seams.ensureDir(SAMS_LOG_ROOT);
+
+    // Rotation arithmetic is frozen and computed in BYTES, never JavaScript
+    // string length, and is evaluated BEFORE the append. Testing
+    // `current >= limit` alone is insufficient: it permits a final append that
+    // overshoots the ceiling.
+    const appendBytes = encodedRecordBytes + 1; // the '\n'
+    const currentFileBytes = seams.fileBytes(path);
+    if (currentFileBytes + appendBytes > EMBEDDING_OPLOG_MAX_BYTES) {
+      // Exactly one generation of history: any existing `.1` is discarded.
+      const previous = rotatedPath();
+      try {
+        seams.discard(previous);
+      } catch {
+        /* absorbed — rotation is best-effort */
+      }
+      seams.rotate(path, previous);
+    }
+
+    // UTF-8, one JSON object per line, '\n' terminator. No BOM, no CRLF.
+    seams.append(path, `${json}\n`);
+    return event;
+  } catch {
+    // Total under every write, rotation, and permission failure. This can never
+    // throw into containment, the guard, or a caller.
+    return null;
+  }
+}

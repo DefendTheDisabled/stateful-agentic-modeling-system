@@ -193,16 +193,28 @@ function readIsolatedSamsLogs(): { files: string[]; content: string } {
 // ─── Children are spawned once and memoised; model loads are ~15s each ───────
 
 let runsPromise: Promise<Record<ChildMode, ChildRun>> | null = null;
+let oplogLinesBeforeChildren = 0;
+let oplogLinesAfterChildren = 0;
+
+/** Line count of the §7.4 operational log, 0 when it does not yet exist. */
+function countOplogLines(): number {
+  const layout = getCurrentIsolationLayout();
+  const path = join(layout.xdgConfigHome, 'opencode', 'logs', 'sams', 'embedding-operational.log');
+  if (!existsSync(path)) return 0;
+  return readFileSync(path, 'utf8').split('\n').filter(line => line.length > 0).length;
+}
 
 function getRuns(): Promise<Record<ChildMode, ChildRun>> {
   runsPromise ??= (async () => {
     stageModelCache();
+    oplogLinesBeforeChildren = countOplogLines();
     // Sequential, never concurrent: concurrent children would contend for the
     // model and interleave their captured output.
     const positive = await runChild('positive');
     const guarded = await runChild('guarded');
     const census = await runChild('census');
     const fallback = await runChild('census-fallback');
+    oplogLinesAfterChildren = countOplogLines();
     return { positive, guarded, census, 'census-fallback': fallback };
   })();
   return runsPromise;
@@ -351,14 +363,22 @@ describe('CP-062 §7.3 paired child privacy proof', () => {
   );
 
   test.skipIf(!MODEL_CACHE_AVAILABLE)(
-    'the operational-event file is absent until step 14 implements it (§7.4)',
+    'the operational log emits on transitions only, never per failure (§7.4)',
     async () => {
-      await getRuns();
-      const layout = getCurrentIsolationLayout();
-      const oplog = join(layout.xdgConfigHome, 'opencode', 'logs', 'sams', 'embedding-operational.log');
-      // C-12 lands at §15.2 step 14, outside this phase. Recorded as a
-      // forward assertion so the next phase has an explicit starting fact.
-      expect(existsSync(oplog)).toBe(false);
+      const runs = await getRuns();
+      // Step 14 (C-12) now implements this file. The placeholder assertion this
+      // replaces — "absent until step 14" — was a deliberate tripwire to force
+      // a revisit here; the property it stood in for is transition-only
+      // emission, which is what is asserted now, end-to-end in real children.
+      //
+      // The children drive device-chain exhaustion, malformed output, repeated
+      // inference errors, breaker opening and batch failures. NONE of those is
+      // an availability transition — only terminal device loss or an ownership
+      // stall is — so an affected-looking process must still produce ZERO
+      // records. A delta is used rather than an absolute count because other
+      // test files legitimately write transitions to the same isolated log.
+      expect(runs.census.result?.warmupProducedVector).toBe(true);
+      expect(oplogLinesAfterChildren - oplogLinesBeforeChildren).toBe(0);
     },
     CHILD_TIMEOUT_MS,
   );

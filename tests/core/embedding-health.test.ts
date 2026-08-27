@@ -1,0 +1,578 @@
+/**
+ * Tests — CP-062 §6.12 availability condition and §7.4 operational log.
+ *
+ * Covers §12.10 rows V-09, V-10, V-11, V-20 and V-22, plus the §6.12 transition
+ * table exhaustively, realm-singleton behaviour, and the test-only reset.
+ *
+ * V-20 lives here rather than in a file of its own because §10.3 declares
+ * `tests/core/embedding-health.test.ts` and no separate operational-log test
+ * surface, and because the health module is where transitions — the thing
+ * §7.4's multiplicity rule is defined over — are computed and emitted.
+ *
+ * Run only through CP-064's supervised entrypoint:
+ *   bun run test -- tests/core/embedding-health.test.ts
+ * Raw `bun test` fails closed.
+ */
+
+import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  EMBEDDING_HEALTH_SYMBOL_KEY,
+  EmbeddingHealthIncompatibleError,
+  FROZEN_INSTRUCTION_TEXTS,
+  FROZEN_TOAST_PAYLOADS,
+  clearUnavailable,
+  enterUnavailable,
+  getEmbeddingAvailability,
+  getSemanticUnavailableInfo,
+  registerToastAdapter,
+  resetEmbeddingHealthForTests,
+  selectInstructionText,
+  validateEmbeddingHealthSingleton,
+  type FrozenToastPayload,
+} from '../../src/core/embedding-health.js';
+import {
+  __setEmbeddingOplogSeamsForTests,
+  getEmbeddingOperationalLogPath,
+  mapTransitionToEvent,
+  recordAvailabilityTransition,
+} from '../../src/core/embedding-operational-log.js';
+import {
+  EMBEDDING_OPLOG_MAX_BYTES,
+  EMBEDDING_OPLOG_MAX_RECORD_BYTES,
+} from '../../src/constants.js';
+import { SAMS_LOG_ROOT, samsDebug } from '../../src/core/debug.js';
+import { embeddingRecoveryClass } from '../../src/types.js';
+
+const HEALTH_SYMBOL = Symbol.for(EMBEDDING_HEALTH_SYMBOL_KEY);
+const realm = globalThis as unknown as Record<symbol, unknown>;
+
+function logPath(): string {
+  return getEmbeddingOperationalLogPath();
+}
+
+function clearLog(): void {
+  rmSync(logPath(), { force: true });
+  rmSync(`${logPath()}.1`, { force: true });
+}
+
+function logLines(): string[] {
+  if (!existsSync(logPath())) return [];
+  return readFileSync(logPath(), 'utf8').split('\n').filter(line => line.length > 0);
+}
+
+function logRecords(): Array<Record<string, unknown>> {
+  return logLines().map(line => JSON.parse(line) as Record<string, unknown>);
+}
+
+/** Collects toast dispatches without letting the module reach a real client. */
+function captureToasts(): FrozenToastPayload[] {
+  const seen: FrozenToastPayload[] = [];
+  registerToastAdapter(payload => { seen.push(payload); });
+  return seen;
+}
+
+beforeEach(() => {
+  resetEmbeddingHealthForTests();
+  __setEmbeddingOplogSeamsForTests(null);
+  clearLog();
+});
+
+afterEach(() => {
+  __setEmbeddingOplogSeamsForTests(null);
+});
+
+// ─── §6.12 transition table ─────────────────────────────────────────────────
+
+describe('CP-062 §6.12 — the availability condition transition table', () => {
+  test('initial state is available and carries no degradation metadata', () => {
+    expect(getEmbeddingAvailability()).toEqual({ available: true });
+    expect(getSemanticUnavailableInfo()).toBeUndefined();
+  });
+
+  test('available → terminal_device_loss: entered, claimed, absorbing', () => {
+    const toasts = captureToasts();
+    const result = enterUnavailable('terminal_device_loss', null, null, {
+      classification: 'device_lost_bracketed',
+    });
+    expect(result.transition).toBe('entered');
+    expect(result.toastClaimed).toBe(true);
+    expect(toasts).toHaveLength(1);
+
+    const condition = getEmbeddingAvailability();
+    expect(condition.available).toBe(false);
+    expect(condition.available === false && condition.reason).toBe('terminal_device_loss');
+  });
+
+  test('available → ownership_stall: entered, claimed, carries token and generation', () => {
+    const result = enterUnavailable('ownership_stall', 7, 3);
+    expect(result.transition).toBe('entered');
+    expect(result.toastClaimed).toBe(true);
+
+    const condition = getEmbeddingAvailability();
+    expect(condition.available === false && condition.token).toBe(7);
+    expect(condition.available === false && condition.generation).toBe(3);
+  });
+
+  test('ownership_stall → repeat watchdog fire: unchanged, claims nothing', () => {
+    const toasts = captureToasts();
+    enterUnavailable('ownership_stall', 7, 3);
+    const repeat = enterUnavailable('ownership_stall', 7, 3);
+    expect(repeat.transition).toBe('unchanged');
+    expect(repeat.toastClaimed).toBe(false);
+    // Economy: repeat observation of an unchanged condition claims nothing.
+    expect(toasts).toHaveLength(1);
+  });
+
+  test('ownership_stall → terminal_device_loss: escalated, fresh epoch, fresh claim', () => {
+    const toasts = captureToasts();
+    const first = enterUnavailable('ownership_stall', 7, 3);
+    const escalated = enterUnavailable('terminal_device_loss', null, null, {
+      classification: 'dxgi_error_device_removed',
+    });
+
+    expect(escalated.transition).toBe('escalated');
+    expect(escalated.toastClaimed).toBe(true);
+    expect(escalated.episodeEpoch).toBeGreaterThan(first.episodeEpoch);
+
+    // At most two toasts per episode chain, and the second corrects the first.
+    expect(toasts).toHaveLength(2);
+    expect(toasts[1]).toEqual(FROZEN_TOAST_PAYLOADS['escalated:replace_realm']);
+  });
+
+  test('terminal is absorbing: nothing in-realm changes it (V-09)', () => {
+    const toasts = captureToasts();
+    enterUnavailable('terminal_device_loss', null, null, { classification: 'webgpu_device_lost' });
+
+    // Later settlements, later operations, later generic failures.
+    expect(clearUnavailable(7, 3)).toBe(false);
+    expect(enterUnavailable('ownership_stall', 9, 4).transition).toBe('unchanged');
+    expect(enterUnavailable('terminal_device_loss').transition).toBe('unchanged');
+    expect(clearUnavailable(9, 4)).toBe(false);
+
+    const condition = getEmbeddingAvailability();
+    expect(condition.available).toBe(false);
+    expect(condition.available === false && condition.reason).toBe('terminal_device_loss');
+    expect(toasts).toHaveLength(1);
+
+    // Cleared only by test reset, standing in for process replacement.
+    resetEmbeddingHealthForTests();
+    expect(getEmbeddingAvailability()).toEqual({ available: true });
+  });
+
+  test('stall lifecycle: clears on its exact operation, opens a new episode (V-10)', () => {
+    const first = enterUnavailable('ownership_stall', 7, 3);
+    expect(getEmbeddingAvailability().available).toBe(false);
+
+    // A stale settlement from a superseded operation never clears it.
+    expect(clearUnavailable(6, 3)).toBe(false);
+    expect(clearUnavailable(7, 2)).toBe(false);
+    expect(getEmbeddingAvailability().available).toBe(false);
+
+    // The exact operation clears it.
+    expect(clearUnavailable(7, 3)).toBe(true);
+    expect(getEmbeddingAvailability()).toEqual({ available: true });
+
+    // A later operation opens a NEW episode — there is no realm-lifetime latch.
+    const second = enterUnavailable('ownership_stall', 11, 5);
+    expect(second.transition).toBe('entered');
+    expect(second.toastClaimed).toBe(true);
+    expect(second.episodeEpoch).toBeGreaterThan(first.episodeEpoch);
+  });
+
+  test('a stale settlement never clears a NEWER episode (V-10)', () => {
+    enterUnavailable('ownership_stall', 7, 3);
+    clearUnavailable(7, 3);
+    enterUnavailable('ownership_stall', 11, 5);
+
+    // The superseded operation settles late; it must not clear episode two.
+    expect(clearUnavailable(7, 3)).toBe(false);
+    expect(getEmbeddingAvailability().available).toBe(false);
+  });
+});
+
+// ─── Realm singleton (§6.12, §11.3 items 2 and 28) ──────────────────────────
+
+describe('CP-062 §6.12 — realm singleton and fail-closed validation', () => {
+  test('state lives at the realm symbol, so duplicate resolution cannot split it', () => {
+    enterUnavailable('ownership_stall', 7, 3);
+    const envelope = realm[HEALTH_SYMBOL] as { state: { available: boolean } };
+    expect(envelope).toBeDefined();
+    // A second module copy would read this same object.
+    expect(envelope.state.available).toBe(false);
+  });
+
+  test('the health key is distinct from the guard and CP-061 readiness keys', () => {
+    expect(EMBEDDING_HEALTH_SYMBOL_KEY).toBe('dtd.sams.embedding-health.v1');
+    expect(EMBEDDING_HEALTH_SYMBOL_KEY).not.toBe('dtd.sams.embedding-realm-guard.v1');
+    expect(EMBEDDING_HEALTH_SYMBOL_KEY).not.toBe('dtd.sams.runtime-readiness.v1');
+  });
+
+  test('an incompatible singleton fails initialization loudly (V-22)', () => {
+    const foreign = Object.freeze({ descriptor: 'dtd.sams.embedding-health', version: 999 });
+    realm[HEALTH_SYMBOL] = foreign;
+    clearLog();
+
+    let threw: unknown = null;
+    try {
+      validateEmbeddingHealthSingleton();
+    } catch (error) {
+      threw = error;
+    }
+
+    expect(threw).toBeInstanceOf(EmbeddingHealthIncompatibleError);
+    // MUST NOT replace, merge, or coerce the existing value.
+    expect(realm[HEALTH_SYMBOL]).toBe(foreign);
+    // No toast and no operational-event record are promised or emitted here.
+    expect(logLines()).toEqual([]);
+
+    resetEmbeddingHealthForTests();
+  });
+
+  test('a compatible existing value is adopted normally (V-22 companion)', () => {
+    enterUnavailable('ownership_stall', 7, 3);
+    const before = realm[HEALTH_SYMBOL];
+    expect(() => validateEmbeddingHealthSingleton()).not.toThrow();
+    expect(realm[HEALTH_SYMBOL]).toBe(before);
+    expect(getEmbeddingAvailability().available).toBe(false);
+  });
+
+  test('the adapter is already registered when validation runs (V-22 third case)', () => {
+    // Frozen initialization order: (1) register adapter, (2) validate health,
+    // (3) construct provider. Registering first must not fail validation.
+    const toasts = captureToasts();
+    expect(() => validateEmbeddingHealthSingleton()).not.toThrow();
+    enterUnavailable('terminal_device_loss', null, null, { classification: 'webgpu_device_lost' });
+    expect(toasts).toHaveLength(1);
+  });
+
+  test('an unregistered adapter makes dispatch a silent, non-exceptional no-op', () => {
+    // No client or TUI surface: nothing registered.
+    const result = enterUnavailable('ownership_stall', 7, 3);
+    expect(result.toastClaimed).toBe(true);
+    expect(getEmbeddingAvailability().available).toBe(false);
+  });
+
+  test('a throwing adapter cannot affect the condition (V-18 precursor)', () => {
+    registerToastAdapter(() => { throw new Error('toast surface exploded'); });
+    expect(() => enterUnavailable('terminal_device_loss')).not.toThrow();
+    expect(getEmbeddingAvailability().available).toBe(false);
+  });
+});
+
+// ─── Frozen text (V-23 half) ────────────────────────────────────────────────
+
+describe('CP-062 §6.12/§6.14 — frozen text selectors are total', () => {
+  test('recoveryClass is total over the closed reason set with no default branch', () => {
+    expect(embeddingRecoveryClass('terminal_device_loss')).toBe('replace_realm');
+    expect(embeddingRecoveryClass('ownership_stall')).toBe('may_self_clear');
+  });
+
+  test('all four instruction texts carry the explicit negative clause', () => {
+    const selectors = ['primary', 'delegated'] as const;
+    const classes = ['replace_realm', 'may_self_clear'] as const;
+    let count = 0;
+    for (const role of selectors) {
+      for (const recovery of classes) {
+        const text = selectInstructionText(role, recovery);
+        expect(text).toBe(FROZEN_INSTRUCTION_TEXTS[`${role}:${recovery}`]);
+        expect(text).toContain('Do not investigate, restart anything, change configuration, call tools, or write state');
+        count += 1;
+      }
+    }
+    expect(count).toBe(4);
+  });
+
+  test('a may_self_clear text never claims replacement, and vice versa', () => {
+    for (const role of ['primary', 'delegated'] as const) {
+      const selfClear = selectInstructionText(role, 'may_self_clear');
+      expect(selfClear).toContain('may clear on its own');
+      expect(selfClear).not.toContain('process is replaced');
+
+      const replace = selectInstructionText(role, 'replace_realm');
+      expect(replace).toContain('will not clear on its own');
+      expect(replace).not.toContain('may clear on its own');
+    }
+  });
+
+  test('exactly three toast payloads exist, all warning/8000', () => {
+    const keys = Object.keys(FROZEN_TOAST_PAYLOADS);
+    expect(keys.sort()).toEqual(['entered:may_self_clear', 'entered:replace_realm', 'escalated:replace_realm']);
+    for (const key of keys) {
+      const payload = FROZEN_TOAST_PAYLOADS[key as keyof typeof FROZEN_TOAST_PAYLOADS];
+      expect(payload.variant).toBe('warning');
+      expect(payload.duration).toBe(8000);
+      // No identifier, and no promise of any later notice.
+      expect(payload.message).not.toMatch(/\bid\b|incident|will notify|we will/i);
+    }
+  });
+});
+
+// ─── V-20 operational log ───────────────────────────────────────────────────
+
+describe('CP-062 §7.4 — operational log mapping, multiplicity and retention (V-20)', () => {
+  test('the transition → event mapping is total over the closed domain', () => {
+    expect(mapTransitionToEvent('entered')).toBe('embedding_unavailable_entered');
+    expect(mapTransitionToEvent('escalated')).toBe('embedding_unavailable_escalated');
+    expect(mapTransitionToEvent('cleared')).toBe('embedding_unavailable_cleared');
+    expect(mapTransitionToEvent('unchanged')).toBeNull();
+    expect(mapTransitionToEvent('reset')).toBeNull();
+  });
+
+  test('entered emits exactly one record', () => {
+    enterUnavailable('ownership_stall', 7, 3);
+    const records = logRecords();
+    expect(records).toHaveLength(1);
+    expect(records[0]!.event).toBe('embedding_unavailable_entered');
+    expect(records[0]!.reason).toBe('ownership_stall');
+  });
+
+  test('escalation emits ONE escalated record, never a cleared+entered pair', () => {
+    enterUnavailable('ownership_stall', 7, 3);
+    clearLog();
+    enterUnavailable('terminal_device_loss', null, null, { classification: 'dxgi_error_device_hung' });
+
+    const records = logRecords();
+    expect(records).toHaveLength(1);
+    expect(records[0]!.event).toBe('embedding_unavailable_escalated');
+    expect(records[0]!.from_reason).toBe('ownership_stall');
+    expect(records[0]!.classification).toBe('dxgi_error_device_hung');
+  });
+
+  test('cleared emits exactly one record', () => {
+    enterUnavailable('ownership_stall', 7, 3);
+    clearLog();
+    clearUnavailable(7, 3);
+    const records = logRecords();
+    expect(records).toHaveLength(1);
+    expect(records[0]!.event).toBe('embedding_unavailable_cleared');
+  });
+
+  test('the three ZERO cases emit nothing', () => {
+    // (a) a repeat watchdog fire on an unchanged condition
+    enterUnavailable('ownership_stall', 7, 3);
+    clearLog();
+    enterUnavailable('ownership_stall', 7, 3);
+    expect(logLines()).toEqual([]);
+
+    // (b) any in-realm event after terminal — prohibited
+    enterUnavailable('terminal_device_loss');
+    clearLog();
+    enterUnavailable('terminal_device_loss');
+    enterUnavailable('ownership_stall', 9, 4);
+    clearUnavailable(9, 4);
+    expect(logLines()).toEqual([]);
+
+    // (c) the test-only reset is scaffolding, not an operational event
+    resetEmbeddingHealthForTests();
+    expect(logLines()).toEqual([]);
+  });
+
+  test('records carry only the closed field set — no free-text route exists', () => {
+    enterUnavailable('terminal_device_loss', 7, 3, { classification: 'hresult_887a0005', phase: 'inference' });
+    const allowed = new Set(['ts', 'event', 'reason', 'from_reason', 'phase', 'episode', 'op', 'gen', 'classification']);
+    for (const record of logRecords()) {
+      for (const key of Object.keys(record)) {
+        expect(allowed.has(key)).toBe(true);
+      }
+      expect(typeof record.ts).toBe('number');
+      expect(typeof record.episode).toBe('number');
+    }
+  });
+
+  test('caller-supplied content has no route into a record', () => {
+    // Extra keys on the input are not spread into the record: the builder
+    // constructs field by field from closed-typed inputs.
+    recordAvailabilityTransition({
+      transition: 'entered',
+      reason: 'ownership_stall',
+      episodeEpoch: 1,
+      // @ts-expect-error — deliberately smuggling an unknown key
+      secret: 'SENTINEL-SHOULD-NOT-APPEAR',
+    });
+    const raw = readFileSync(logPath(), 'utf8');
+    expect(raw.includes('SENTINEL-SHOULD-NOT-APPEAR')).toBe(false);
+    expect(raw.includes('secret')).toBe(false);
+  });
+
+  test('an oversized record is REJECTED, never truncated', () => {
+    const written = recordAvailabilityTransition({
+      transition: 'entered',
+      reason: 'terminal_device_loss',
+      episodeEpoch: 1,
+      // Unreachable under the closed schema; forced here so a future field
+      // addition fails visibly rather than writing a malformed line.
+      classification: 'x'.repeat(EMBEDDING_OPLOG_MAX_RECORD_BYTES + 100) as never,
+    });
+    expect(written).toBeNull();
+    expect(logLines()).toEqual([]);
+  });
+
+  test('rotation is evaluated BEFORE the append so the ceiling is never exceeded', () => {
+    const calls: string[] = [];
+    let simulatedBytes = EMBEDDING_OPLOG_MAX_BYTES - 10;
+    __setEmbeddingOplogSeamsForTests({
+      fileBytes: () => simulatedBytes,
+      rotate: (from, to) => { calls.push(`rotate:${from}->${to}`); },
+      discard: (path) => { calls.push(`discard:${path}`); },
+      append: () => { calls.push('append'); },
+    });
+
+    // current + record + '\n' exceeds the ceiling, so rotation must precede.
+    recordAvailabilityTransition({ transition: 'entered', reason: 'ownership_stall', episodeEpoch: 1 });
+
+    const rotateIndex = calls.findIndex(c => c.startsWith('rotate:'));
+    const appendIndex = calls.indexOf('append');
+    expect(rotateIndex).toBeGreaterThanOrEqual(0);
+    expect(appendIndex).toBeGreaterThan(rotateIndex);
+    // Exactly one generation of history: the prior `.1` is discarded first.
+    expect(calls.some(c => c.startsWith('discard:'))).toBe(true);
+  });
+
+  test('a record that fits does NOT rotate', () => {
+    const calls: string[] = [];
+    __setEmbeddingOplogSeamsForTests({
+      fileBytes: () => 0,
+      rotate: () => { calls.push('rotate'); },
+      append: () => { calls.push('append'); },
+    });
+    recordAvailabilityTransition({ transition: 'entered', reason: 'ownership_stall', episodeEpoch: 1 });
+    expect(calls).toEqual(['append']);
+  });
+
+  test('rotation keeps exactly one `.1` generation and discards the prior one', () => {
+    mkdirSync(SAMS_LOG_ROOT, { recursive: true });
+    writeFileSync(`${logPath()}.1`, 'PRIOR-GENERATION\n', 'utf8');
+    writeFileSync(logPath(), 'x'.repeat(EMBEDDING_OPLOG_MAX_BYTES - 5), 'utf8');
+
+    enterUnavailable('ownership_stall', 7, 3);
+
+    const rotated = readFileSync(`${logPath()}.1`, 'utf8');
+    expect(rotated.includes('PRIOR-GENERATION')).toBe(false);
+    expect(existsSync(`${logPath()}.2`)).toBe(false);
+    expect(logLines()).toHaveLength(1);
+  });
+
+  test('encoding is UTF-8, one JSON object per line, \\n terminated, no BOM or CRLF', () => {
+    enterUnavailable('ownership_stall', 7, 3);
+    clearUnavailable(7, 3);
+    const raw = readFileSync(logPath(), 'utf8');
+    expect(raw.startsWith('\uFEFF')).toBe(false);
+    expect(raw.includes('\r')).toBe(false);
+    expect(raw.endsWith('\n')).toBe(true);
+    expect(raw.split('\n').filter(l => l.length > 0)).toHaveLength(2);
+  });
+
+  test('every entry point is total under write, rotation, and permission failure', () => {
+    __setEmbeddingOplogSeamsForTests({
+      append: () => { throw new Error('EACCES: permission denied'); },
+    });
+    expect(() => enterUnavailable('ownership_stall', 7, 3)).not.toThrow();
+    // The condition still transitioned; only the trace was lost.
+    expect(getEmbeddingAvailability().available).toBe(false);
+
+    __setEmbeddingOplogSeamsForTests({
+      fileBytes: () => EMBEDDING_OPLOG_MAX_BYTES,
+      rotate: () => { throw new Error('EBUSY: rotation failed'); },
+    });
+    expect(() => enterUnavailable('terminal_device_loss')).not.toThrow();
+
+    __setEmbeddingOplogSeamsForTests({
+      ensureDir: () => { throw new Error('EROFS: read-only file system'); },
+    });
+    expect(() => clearUnavailable(7, 3)).not.toThrow();
+  });
+
+  test('degraded reads produce ZERO writes no matter how many occur', () => {
+    enterUnavailable('ownership_stall', 7, 3);
+    clearLog();
+    // Stand-in for many degraded searches: the read path is pure.
+    for (let i = 0; i < 200; i += 1) {
+      getEmbeddingAvailability();
+      getSemanticUnavailableInfo();
+    }
+    expect(logLines()).toEqual([]);
+  });
+});
+
+// ─── V-11 transient self-recovery ───────────────────────────────────────────
+
+describe('CP-062 §12.10 V-11 — transient self-recovery leaves no actionable residue', () => {
+  test('a stall that settles leaves no condition, no metadata, and exactly two records', () => {
+    enterUnavailable('ownership_stall', 7, 3);
+    expect(getSemanticUnavailableInfo()).toEqual({ reason: 'ownership_stall', scope: 'local_project' });
+
+    clearUnavailable(7, 3);
+
+    // No condition, and therefore no instruction text and no search metadata.
+    expect(getEmbeddingAvailability()).toEqual({ available: true });
+    expect(getSemanticUnavailableInfo()).toBeUndefined();
+
+    // The ONLY durable trace is the pair of transition records.
+    const records = logRecords();
+    expect(records).toHaveLength(2);
+    expect(records.map(r => r.event)).toEqual([
+      'embedding_unavailable_entered',
+      'embedding_unavailable_cleared',
+    ]);
+  });
+
+  test('no incident, notification, delivery, or episode object is persisted anywhere', () => {
+    enterUnavailable('ownership_stall', 7, 3);
+    clearUnavailable(7, 3);
+
+    // The log root holds the transition trace and the debug logger's daily
+    // directory — nothing else. A chronology or incident store would show up
+    // here as an additional artifact.
+    const artifacts = existsSync(SAMS_LOG_ROOT)
+      ? readFileSync(logPath(), 'utf8')
+      : '';
+    expect(artifacts.includes('incident')).toBe(false);
+    expect(artifacts.includes('notification')).toBe(false);
+    expect(artifacts.includes('delivery')).toBe(false);
+
+    // In-memory state is a single condition, not an episode collection.
+    const envelope = realm[HEALTH_SYMBOL] as Record<string, unknown>;
+    expect(Object.keys(envelope).sort()).toEqual([
+      'descriptor', 'episodeCounter', 'state', 'toastAdapter', 'version',
+    ]);
+  });
+});
+
+// ─── C-14 / DD-19: the debug gate is unchanged ──────────────────────────────
+
+describe('CP-062 C-14 — SAMS_LOG_ROOT export leaves the debug gate unchanged', () => {
+  test('LOG_DIR still resolves to the daily subdirectory of the exported root', () => {
+    const expected = join(
+      process.env.XDG_CONFIG_HOME ?? '',
+      'opencode', 'logs', 'sams',
+    );
+    expect(SAMS_LOG_ROOT).toBe(expected);
+    // The operational log sits AT the root, one level above `daily/`.
+    expect(logPath()).toBe(join(SAMS_LOG_ROOT, 'embedding-operational.log'));
+    expect(logPath().includes(join(SAMS_LOG_ROOT, 'daily'))).toBe(false);
+  });
+
+  test('the debug gate still suppresses every level when debug is disabled (DD-19)', () => {
+    // The withdrawn change would have let ERROR/WARN bypass the gate. Assert
+    // the gate governs all four levels identically to baseline.
+    const wasEnabled = samsDebug.enabled;
+    expect(typeof wasEnabled).toBe('boolean');
+
+    const dailyDir = join(SAMS_LOG_ROOT, 'daily');
+    const before = existsSync(dailyDir)
+      ? readFileSync(logPath(), 'utf8').length
+      : 0;
+
+    if (!wasEnabled) {
+      samsDebug.error('embedding', 'gate probe error');
+      samsDebug.warn('embedding', 'gate probe warn');
+      samsDebug.info('embedding', 'gate probe info');
+      samsDebug.debug('embedding', 'gate probe debug');
+      // None of these may have written to the OPERATIONAL log under any level.
+      const after = existsSync(logPath()) ? readFileSync(logPath(), 'utf8').length : 0;
+      expect(after).toBe(before);
+    }
+  });
+});

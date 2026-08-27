@@ -40,6 +40,12 @@ import {
   BACKUP_BROTLI_MAX_SIZE,
 } from '../constants.js';
 import { MockEmbeddingProvider, createEmbeddingProvider } from '../write/embedding.js';
+import {
+  registerToastAdapter,
+  validateEmbeddingHealthSingleton,
+  type FrozenToastPayload,
+  type ToastAdapter,
+} from '../core/embedding-health.js';
 import { scanFilesystem, deleteFromManifest } from '../files/manifest.js';
 import { FileWatcher } from '../files/watcher.js';
 import type { EmbeddingProvider, SessionContext } from '../types.js';
@@ -213,8 +219,18 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   const environment = options?.environment ?? process.env;
 
   // ─── Configuration Resolution (§2.4) — BEFORE database init and logging ─
-  // Hoisted so (1) hook_enabled: false prevents database creation entirely,
-  // and (2) debug config is available before the first log call.
+  // Hoisted so debug config is available before the first log call.
+  //
+  // CP-062 §10.9: this previously claimed that `hook_enabled: false` "prevents
+  // database creation entirely". That is false. Initialization creates the
+  // database and constructs the embedding provider UNCONDITIONALLY; what
+  // `hook_enabled: false` gates is hook injection — `handleSystemTransform`
+  // returns before injecting anything. An embedding producer can therefore
+  // exist while system-instruction injection cannot fire, which is exactly why
+  // CP-062 promises no instruction coverage under that configuration and makes
+  // the search-result metadata the available visibility path there. Leaving a
+  // false invariant here is what would let a later implementer assume coverage
+  // the code does not provide (§11.3 item 40).
   const resolvedConfig = resolveConfig(projectPath, environment);
 
   // ─── Upgrade debug logger from config (OR with SAMS_DEBUG env var) ─
@@ -417,6 +433,18 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // Production: NomicEmbeddingProvider with device auto-detection (CUDA → DML → CPU).
   // Model downloads automatically on first use; graceful FTS5-only degradation if unavailable.
   // Tests can pass MockEmbeddingProvider via options.embeddingProvider.
+  // ─── CP-062 §6.12 / C-08 — frozen initialization order, step (2) ───
+  //
+  // Validate the health singleton BEFORE constructing the provider. An
+  // incompatible value at the health symbol means two copies of
+  // core/embedding-health.ts at incompatible versions are resident in one
+  // realm: a BROKEN DEPLOYMENT, not a degradation to report gracefully. It is
+  // never replaced, merged, or coerced. Throwing here means no provider is
+  // built, so no factory, warmup, or inference work is reachable and there is
+  // no semantic path left to degrade silently. CP-061 runtime readiness is
+  // untouched - neither published, withheld, nor interpreted (V-22).
+  validateEmbeddingHealthSingleton();
+
   const embeddingProvider = options?.embeddingProvider !== undefined
     ? options.embeddingProvider
     : createEmbeddingProvider(resolvedConfig.embedding_device);
@@ -1262,7 +1290,63 @@ function registerHooks(
  * sams_get_context is absent from OpenCode's callable tools: it exists only in the retained
  * MCP definition scaffold, which has no transport and is not exposed by the deployed plugin.
  */
+/**
+ * CP-062 §6.14 / C-11 — the narrow toast adapter.
+ *
+ * This is the ONLY component with a route to the client, which is why the
+ * dependency is injected downward rather than reached for upward: neither the
+ * realm guard nor `core/embedding-health.ts` can obtain a handle (provider
+ * construction passes only `embedding_device`, and `NomicEmbeddingProvider`
+ * takes only a device). Opportunistically importing plugin state from the
+ * health module is prohibited — it would create hidden coupling and a circular
+ * ownership path between `core/` and `plugin/`.
+ *
+ * The signature accepts ONLY a closed frozen payload: no arbitrary text, no
+ * template, no interpolation. It feature-detects `client.tui?.showToast`,
+ * dispatches DETACHED and never awaits to settlement — a hung event loop must
+ * never convert a notification into a second stall — absorbs both late success
+ * and late failure with no state change and no retry, and is total.
+ *
+ * Absence of a client or TUI surface leaves dispatch a silent no-op, which is
+ * an expected, non-exceptional outcome.
+ *
+ * RESIDUAL: the ambient plugin declaration types `client` as `any` and the SDK
+ * is not vendored into this repository, so the exact `showToast` call shape
+ * could not be verified from source here. The payload fields are those §6.14
+ * froze against the host `TuiEvent.ToastShow` schema. A shape mismatch degrades
+ * silently by design rather than failing loudly.
+ */
+function createToastAdapter(client: unknown): ToastAdapter {
+  return (payload: FrozenToastPayload): void => {
+    try {
+      const tui = (client as { tui?: { showToast?: (request: unknown) => unknown } } | null | undefined)?.tui;
+      const showToast = tui?.showToast;
+      if (typeof showToast !== 'function') return;
+      const dispatched = showToast.call(tui, { body: payload });
+      // Detached: dispatched and abandoned. Never awaited.
+      void Promise.resolve(dispatched).catch(() => { /* absorbed */ });
+    } catch {
+      /* absorbed - total, never throws into the health module or containment */
+    }
+  };
+}
+
 export async function samsPlugin(input: PluginInput): Promise<Hooks> {
+  // ─── CP-062 §6.14 / C-11 — frozen initialization order, step (1) ───
+  //
+  // Construct and register the toast adapter BEFORE initializePlugin, because
+  // initializePlugin constructs the embedding provider (step 3) and a claimed
+  // toast must have somewhere to go by then. Health validation is step (2) and
+  // lives inside initializePlugin, immediately before provider construction, so
+  // it guards every path that builds a provider.
+  //
+  // The client is taken from `input.client`, NOT from SAMSPluginState. §6.14
+  // cites SAMSPluginState (:75–95) as the source, but that field is null until
+  // after initializePlugin returns — it is assigned a few lines below, and the
+  // field's own comment says "Set by samsPlugin() after init" — so sourcing it
+  // there would make the frozen order unsatisfiable.
+  registerToastAdapter(createToastAdapter(input.client));
+
   let state: SAMSPluginState;
   try {
     state = initializePlugin({

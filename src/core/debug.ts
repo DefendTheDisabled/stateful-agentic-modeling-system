@@ -42,7 +42,22 @@ const globalState = (globalThis as any).__samsDebugState ?? {
 // ─── Log Directory ──────────────────────────────────────────
 
 const configHome = process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
-const LOG_DIR = join(configHome, 'opencode', 'logs', 'sams', 'daily');
+
+/**
+ * Root of the SAMS log tree (CP-062 C-14).
+ *
+ * Exported because `core/embedding-operational-log.ts` must write at this ROOT,
+ * one level above the debug logger's `daily/` subdirectory, and must not
+ * duplicate XDG resolution — two sources of truth for one path drift the first
+ * time either changes.
+ *
+ * This is an ADDITIVE export only. It is emphatically not the withdrawn
+ * `samsDebug` gate bypass (DD-19): no level, predicate, or write path is
+ * touched, and `LOG_DIR` below resolves to the identical path it did before.
+ */
+export const SAMS_LOG_ROOT = join(configHome, 'opencode', 'logs', 'sams');
+
+const LOG_DIR = join(SAMS_LOG_ROOT, 'daily');
 
 /** Ensure the daily log directory exists (created once per process) */
 function ensureLogDir(): void {

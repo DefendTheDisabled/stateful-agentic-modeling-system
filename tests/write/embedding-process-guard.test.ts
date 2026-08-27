@@ -26,6 +26,26 @@ import {
   EMBEDDING_INIT_UNAVAILABLE_MS,
   EMBEDDING_STALL_UNAVAILABLE_MS,
 } from '../../src/constants.js';
+import { getEmbeddingAvailability } from '../../src/core/embedding-health.js';
+
+/**
+ * The availability condition as produced by the REAL health module (C-08).
+ *
+ * Projected to null-when-available so these assertions read the same way they
+ * did against the step-12 placeholder, while now asserting against
+ * `core/embedding-health.ts` itself rather than guard-local state. The guard
+ * holds no copy of the condition.
+ */
+function condition(): {
+  reason: 'terminal_device_loss' | 'ownership_stall';
+  token: number | null;
+  generation: number | null;
+} | null {
+  const current = getEmbeddingAvailability();
+  return current.available
+    ? null
+    : { reason: current.reason, token: current.token, generation: current.generation };
+}
 
 // ─── Deterministic seams ─────────────────────────────────────
 
@@ -298,13 +318,13 @@ describe('CP-062 §12.1 — realm state and provider instances', () => {
     const admission = guard.admit('factory');
     const token = (admission as { token: number }).token;
     timers.advance(EMBEDDING_INIT_UNAVAILABLE_MS);
-    expect(guard.getDeclaredUnavailability()).not.toBeNull();
+    expect(condition()).not.toBeNull();
     void token;
 
     guard.resetForTests();
     expect(guard.hasLiveWatchdogHandle()).toBe(false);
     expect(guard.describeWatchdogSlot()).toBeNull();
-    expect(guard.getDeclaredUnavailability()).toBeNull();
+    expect(condition()).toBeNull();
     expect(guard.getState()).toBe('unconfigured');
   });
 
@@ -977,7 +997,7 @@ describe('CP-062 §12.10 — the single reschedulable ownership watchdog', () =>
     expect(guard.hasLiveWatchdogHandle()).toBe(false);
     expect(guard.describeWatchdogSlot()).toBeNull();
     expect(timers.liveCount()).toBe(0);
-    expect(guard.getDeclaredUnavailability()).toBeNull();
+    expect(condition()).toBeNull();
     expect(guard.getState()).toBe('idle');
   });
 
@@ -1093,13 +1113,13 @@ describe('CP-062 §12.10 — the single reschedulable ownership watchdog', () =>
     expect(outcome.rejection).toBe('stale_epoch');
     // No later check ran: no condition, and no phase was captured.
     expect(outcome.phase).toBeNull();
-    expect(guard.getDeclaredUnavailability()).toBeNull();
+    expect(condition()).toBeNull();
 
     // The current callback passes the epoch check and proceeds.
     guard.invokeWatchdogCallbackForTests(currentEpoch);
     outcome = guard.getLastWatchdogOutcome()!;
     expect(outcome.transition).toBe('fired_and_revalidated');
-    expect(guard.getDeclaredUnavailability()).not.toBeNull();
+    expect(condition()).not.toBeNull();
   });
 
   test('V-04 a null slot exits silently', () => {
@@ -1113,7 +1133,7 @@ describe('CP-062 §12.10 — the single reschedulable ownership watchdog', () =>
 
     guard.invokeWatchdogCallbackForTests(epoch);
     expect(guard.getLastWatchdogOutcome()!.rejection).toBe('null_slot');
-    expect(guard.getDeclaredUnavailability()).toBeNull();
+    expect(condition()).toBeNull();
   });
 
   test('V-05 full revalidation: each failed check independently produces no condition', async () => {
@@ -1129,7 +1149,7 @@ describe('CP-062 §12.10 — the single reschedulable ownership watchdog', () =>
       // later check; drive it directly to prove no stall condition is produced.
       guard.invokeWatchdogCallbackForTests(epoch);
       expect(guard.getLastWatchdogOutcome()!.transition).toBe('fired_and_rejected');
-      expect(guard.getDeclaredUnavailability()!.reason).toBe('terminal_device_loss');
+      expect(condition()!.reason).toBe('terminal_device_loss');
     }
 
     // (b) a different token now owns the realm.
@@ -1144,7 +1164,7 @@ describe('CP-062 §12.10 — the single reschedulable ownership watchdog', () =>
       // Point the live slot's epoch at the stale arming by firing it directly.
       guard.invokeWatchdogCallbackForTests(staleEpoch);
       expect(guard.getLastWatchdogOutcome()!.transition).toBe('fired_and_rejected');
-      expect(guard.getDeclaredUnavailability()).toBeNull();
+      expect(condition()).toBeNull();
     }
 
     // (c) the token's opaque promise has already settled.
@@ -1160,7 +1180,7 @@ describe('CP-062 §12.10 — the single reschedulable ownership watchdog', () =>
       work.resolve('done');
       await drain();
       guard.invokeWatchdogCallbackForTests(epoch);
-      expect(guard.getDeclaredUnavailability()).toBeNull();
+      expect(condition()).toBeNull();
     }
 
     // (d) the generation changed under the same token.
@@ -1173,7 +1193,7 @@ describe('CP-062 §12.10 — the single reschedulable ownership watchdog', () =>
       guard.setOperationGeneration(token, 999);
       guard.invokeWatchdogCallbackForTests(epoch);
       expect(guard.getLastWatchdogOutcome()!.rejection).toBe('generation_changed');
-      expect(guard.getDeclaredUnavailability()).toBeNull();
+      expect(condition()).toBeNull();
     }
   });
 
@@ -1191,12 +1211,14 @@ describe('CP-062 §12.10 — the single reschedulable ownership watchdog', () =>
       // No first-stage timeout is involved: neither factory nor warmup has one.
       expect(guard.hasPublicTimedOut(token)).toBe(false);
       timers.advance(EMBEDDING_INIT_UNAVAILABLE_MS - 1);
-      expect(guard.getDeclaredUnavailability()).toBeNull();
+      expect(condition()).toBeNull();
       timers.advance(1);
 
-      const declared = guard.getDeclaredUnavailability()!;
+      const declared = condition()!;
       expect(declared.reason).toBe('ownership_stall');
-      expect(declared.phase).toBe(phase);
+      // Phase lives on the guard's §7.1 watchdog-transition record, not on the
+      // health condition — §6.12's state is closed and carries no phase.
+      expect(guard.getLastWatchdogOutcome()!.phase).toBe(phase);
       expect(declared.token).toBe(token);
     }
   });
@@ -1213,7 +1235,9 @@ describe('CP-062 §12.10 — the single reschedulable ownership watchdog', () =>
     guard.observeSettlement(token, deferred<string>().promise, INFERENCE_WEBGPU);
     timers.advance(EMBEDDING_INIT_UNAVAILABLE_MS);
 
-    expect(guard.getDeclaredUnavailability()!.phase).toBe('inference');
+    // Phase is asserted against the guard's own §7.1 watchdog-transition
+    // record, which is where the revalidated phase is captured. The health
+    // condition deliberately does not carry phase — §6.12's state is closed.
     expect(guard.getLastWatchdogOutcome()!.phase).toBe('inference');
   });
 
@@ -1227,9 +1251,9 @@ describe('CP-062 §12.10 — the single reschedulable ownership watchdog', () =>
     guard.notePublicTimeout(token);
     timers.advance(EMBEDDING_STALL_UNAVAILABLE_MS);
 
-    const declared = guard.getDeclaredUnavailability()!;
+    const declared = condition()!;
     expect(declared.reason).toBe('ownership_stall');
-    expect(declared.phase).toBe('inference');
+    expect(guard.getLastWatchdogOutcome()!.phase).toBe('inference');
   });
 
   test('V-07 exact-threshold race: both event-loop orders are correct', async () => {
@@ -1245,7 +1269,7 @@ describe('CP-062 §12.10 — the single reschedulable ownership watchdog', () =>
       work.resolve('settled first');
       await drain();
       timers.advance(EMBEDDING_INIT_UNAVAILABLE_MS);
-      expect(guard.getDeclaredUnavailability()).toBeNull();
+      expect(condition()).toBeNull();
       expect(guard.hasLiveWatchdogHandle()).toBe(false);
     }
 
@@ -1259,11 +1283,11 @@ describe('CP-062 §12.10 — the single reschedulable ownership watchdog', () =>
       guard.observeSettlement(token, work.promise, INFERENCE_WEBGPU);
       guard.completeOperation(token);
       timers.advance(EMBEDDING_INIT_UNAVAILABLE_MS);
-      expect(guard.getDeclaredUnavailability()!.reason).toBe('ownership_stall');
+      expect(condition()!.reason).toBe('ownership_stall');
       // The later settlement then clears it, and nothing else survives.
       work.resolve('settled after');
       await drain();
-      expect(guard.getDeclaredUnavailability()).toBeNull();
+      expect(condition()).toBeNull();
     }
     // No synthetic tie-break is asserted in either direction.
   });
@@ -1306,14 +1330,14 @@ describe('CP-062 §12.10 — the single reschedulable ownership watchdog', () =>
     guard.observeSettlement(token, deferred<string>().promise, INFERENCE_WEBGPU);
     timers.advance(EMBEDDING_INIT_UNAVAILABLE_MS);
 
-    expect(guard.getDeclaredUnavailability()!.reason).toBe('ownership_stall');
+    expect(condition()!.reason).toBe('ownership_stall');
     // No terminal transition, no promotion, no fencing.
     expect(guard.isTerminal()).toBe(false);
     expect(guard.getTerminalRetainedCount()).toBe(0);
 
     guard.enterTerminal('device_lost_bracketed', token);
     expect(guard.isTerminal()).toBe(true);
-    expect(guard.getDeclaredUnavailability()!.reason).toBe('terminal_device_loss');
+    expect(condition()!.reason).toBe('terminal_device_loss');
   });
 
   test('unavailability is keyed to the operation, never latched for the realm lifetime', async () => {
@@ -1327,10 +1351,10 @@ describe('CP-062 §12.10 — the single reschedulable ownership watchdog', () =>
     guard.observeSettlement(firstToken, firstWork.promise, INFERENCE_WEBGPU);
     guard.completeOperation(firstToken);
     timers.advance(EMBEDDING_INIT_UNAVAILABLE_MS);
-    expect(guard.getDeclaredUnavailability()!.token).toBe(firstToken);
+    expect(condition()!.token).toBe(firstToken);
     firstWork.resolve('late');
     await drain();
-    expect(guard.getDeclaredUnavailability()).toBeNull();
+    expect(condition()).toBeNull();
 
     // Episode two: a later operation in the same realm opens a NEW episode.
     const second = guard.admit('inference');
@@ -1339,7 +1363,7 @@ describe('CP-062 §12.10 — the single reschedulable ownership watchdog', () =>
     guard.observeSettlement(secondToken, deferred<string>().promise, INFERENCE_WEBGPU);
     guard.completeOperation(secondToken);
     timers.advance(EMBEDDING_INIT_UNAVAILABLE_MS);
-    expect(guard.getDeclaredUnavailability()!.token).toBe(secondToken);
+    expect(condition()!.token).toBe(secondToken);
   });
 
   test('a batch token spans every sub-batch and releases only when all have settled', async () => {
@@ -1384,7 +1408,7 @@ describe('CP-062 §12.10 — the single reschedulable ownership watchdog', () =>
     expect(guard.admit('inference')).toEqual({ admitted: false, refusal: 'busy' });
 
     timers.advance(EMBEDDING_STALL_UNAVAILABLE_MS);
-    expect(guard.getDeclaredUnavailability()!.reason).toBe('ownership_stall');
+    expect(condition()!.reason).toBe('ownership_stall');
     // Still owned, still busy — only settlement could release it.
     expect(guard.owns(token)).toBe(true);
     expect(guard.admit('inference')).toEqual({ admitted: false, refusal: 'busy' });
@@ -1414,7 +1438,7 @@ describe('CP-062 §12.10 — the single reschedulable ownership watchdog', () =>
     expect(guard.isTerminallyRetained(pipeline)).toBe(true);
     // Terminal retains and fences ownership rather than releasing it.
     expect(guard.owns(token)).toBe(true);
-    expect(guard.getDeclaredUnavailability()!.reason).toBe('terminal_device_loss');
+    expect(condition()!.reason).toBe('terminal_device_loss');
   });
 
   test('a late generic rejection after the timer never becomes an unhandled rejection', async () => {
