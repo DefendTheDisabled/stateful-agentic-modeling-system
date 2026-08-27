@@ -643,3 +643,93 @@ describe('CP-062 audit finding MF-05 — malformed health contracts are rejected
     expect(getEmbeddingAvailability().available).toBe(true);
   });
 });
+
+// --- AUDIT FINDING MF-05(b) - entry points are TOTAL UNCONDITIONALLY --------
+//
+// MF-05(a) stopped malformed envelopes being ADOPTED. C-08 asks for more: every
+// entry point must be total even for an envelope written directly to the symbol
+// AFTER validation has run, because validation is a moment and the symbol is
+// writable for the life of the realm.
+//
+// These plant each malformed shape the auditor demonstrated straight at the
+// symbol - bypassing validateEmbeddingHealthSingleton() entirely - and require
+// every entry point to return its safe default rather than throw into guard or
+// containment code.
+//
+// CALIBRATION: the confusable negative is the PRE-FIX compatibility check
+// (descriptor + version only). Under it these same envelopes are judged
+// compatible, envelope() hands them back, and the entry points dereference
+// missing fields - which is precisely the TypeError the auditor observed. The
+// positive control below (a well-formed envelope still works) means a module
+// that returned safe defaults for EVERYTHING could not pass either.
+describe('CP-062 audit finding MF-05(b) - health entry points never throw', () => {
+  const SYMBOL = Symbol.for(EMBEDDING_HEALTH_SYMBOL_KEY);
+
+  const malformed: Array<{ name: string; value: unknown }> = [
+    {
+      name: 'extensible {descriptor, version} only',
+      value: { descriptor: 'dtd.sams.embedding-health', version: 1 },
+    },
+    {
+      name: 'frozen {descriptor, version} only',
+      value: Object.freeze({ descriptor: 'dtd.sams.embedding-health', version: 1 }),
+    },
+    {
+      name: 'frozen, superficially complete, wrong-typed state',
+      value: Object.freeze({
+        descriptor: 'dtd.sams.embedding-health',
+        version: 1,
+        state: 'not-an-object',
+        episodeCounter: 0,
+        toastAdapter: null,
+      }),
+    },
+    { name: 'a primitive at the symbol', value: 42 },
+    { name: 'null at the symbol', value: null },
+  ];
+
+  afterEach(() => {
+    delete (globalThis as unknown as Record<symbol, unknown>)[SYMBOL];
+    resetEmbeddingHealthForTests();
+  });
+
+  for (const { name, value } of malformed) {
+    test(`every entry point stays total with ${name}`, () => {
+      // Planted AFTER any validation - this is the (b) scenario exactly.
+      (globalThis as unknown as Record<symbol, unknown>)[SYMBOL] = value;
+
+      expect(() => getEmbeddingAvailability()).not.toThrow();
+      expect(getEmbeddingAvailability()).toEqual({ available: true });
+
+      expect(() => getSemanticUnavailableInfo()).not.toThrow();
+      expect(getSemanticUnavailableInfo()).toBeUndefined();
+
+      expect(() => enterUnavailable('terminal_device_loss')).not.toThrow();
+      expect(enterUnavailable('terminal_device_loss')).toEqual({
+        transition: 'unchanged', episodeEpoch: 0, toastClaimed: false,
+      });
+
+      expect(() => clearUnavailable(1, 1)).not.toThrow();
+      expect(clearUnavailable(1, 1)).toBe(false);
+
+      expect(() => registerToastAdapter(() => { /* no-op */ })).not.toThrow();
+    });
+  }
+
+  test('positive control: a well-formed realm still transitions normally', () => {
+    // Non-vacuity. Without this, a module that returned safe defaults for every
+    // input would satisfy every case above while being completely broken.
+    delete (globalThis as unknown as Record<symbol, unknown>)[SYMBOL];
+    resetEmbeddingHealthForTests();
+
+    const dispatched: FrozenToastPayload[] = [];
+    registerToastAdapter(payload => { dispatched.push(payload); });
+
+    const result = enterUnavailable('terminal_device_loss');
+    expect(result.transition).toBe('entered');
+    expect(result.toastClaimed).toBe(true);
+    expect(dispatched.length).toBe(1);
+    expect(dispatched[0]).toBe(FROZEN_TOAST_PAYLOADS['entered:replace_realm']);
+    expect(getEmbeddingAvailability().available).toBe(false);
+  });
+});

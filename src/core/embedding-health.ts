@@ -64,19 +64,6 @@ export const EMBEDDING_HEALTH_SYMBOL_KEY = 'dtd.sams.embedding-health.v1';
 
 // ─── Toast contract (§6.14) ─────────────────────────────────────────────────
 
-/**
- * The adapter accepts ONLY a closed frozen payload — never arbitrary text, a
- * template, or an interpolation.
- */
-export interface FrozenToastPayload {
-  readonly title: string;
-  readonly message: string;
-  readonly variant: 'warning';
-  readonly duration: 8000;
-}
-
-export type ToastAdapter = (payload: FrozenToastPayload) => void;
-
 /** Selector key for the three frozen payloads. */
 export type ToastSelector = 'entered:replace_realm' | 'entered:may_self_clear' | 'escalated:replace_realm';
 
@@ -89,26 +76,56 @@ export type ToastSelector = 'entered:replace_realm' | 'entered:may_self_clear' |
  * replacing the process is left acting on a stale instruction. That single
  * transition is the only repeat dispatch permitted.
  */
-export const FROZEN_TOAST_PAYLOADS: Readonly<Record<ToastSelector, FrozenToastPayload>> = Object.freeze({
+export const FROZEN_TOAST_PAYLOADS = Object.freeze({
   'entered:replace_realm': Object.freeze({
     title: 'SAMS: semantic embeddings unavailable',
     message: 'Semantic embeddings are currently unavailable in an affected OpenCode process for this project. Keyword/FTS retrieval remains available. This will not clear on its own; recovery is replacement of that process.',
     variant: 'warning',
     duration: 8000,
-  }) as FrozenToastPayload,
+  } as const),
   'entered:may_self_clear': Object.freeze({
     title: 'SAMS: semantic embeddings unavailable',
     message: 'An embedding operation has not settled in an affected OpenCode process for this project, so semantic embeddings are currently unavailable there. Keyword/FTS retrieval remains available. This may clear on its own if the operation settles.',
     variant: 'warning',
     duration: 8000,
-  }) as FrozenToastPayload,
+  } as const),
   'escalated:replace_realm': Object.freeze({
     title: 'SAMS: embedding fault is now terminal',
     message: 'The stalled embedding operation previously reported in an affected OpenCode process for this project has been classified as a terminal fault. It will no longer clear on its own; recovery is replacement of that process. Keyword/FTS retrieval remains available.',
     variant: 'warning',
     duration: 8000,
-  }) as FrozenToastPayload,
+  } as const),
 });
+
+/**
+ * AUDIT FINDING MF-12 — the payload type is the UNION OF THE THREE CONSTANTS,
+ * not a structural shape.
+ *
+ * This was previously an interface declaring `title: string; message: string`,
+ * and each constant was cast back to it with `as FrozenToastPayload` — which
+ * actively widened the literals. `ToastAdapter` therefore accepted ANY object
+ * carrying arbitrary strings, so the closed-adapter property §6.14 freezes was
+ * declared but not implemented (§16.1 criterion 41).
+ *
+ * Derived from the constants so the three literal payloads are the only
+ * inhabitants: arbitrary text no longer typechecks. The runtime membership
+ * check below closes the same hole for untyped callers.
+ */
+export type FrozenToastPayload = (typeof FROZEN_TOAST_PAYLOADS)[ToastSelector];
+
+export type ToastAdapter = (payload: FrozenToastPayload) => void;
+
+/**
+ * Runtime membership: the value must BE one of the three frozen constants, by
+ * identity. Types alone cannot protect a boundary that untyped callers reach,
+ * and §6.14 makes the adapter closed rather than merely well-typed.
+ */
+export function isFrozenToastPayload(value: unknown): value is FrozenToastPayload {
+  for (const selector of Object.keys(FROZEN_TOAST_PAYLOADS) as ToastSelector[]) {
+    if (FROZEN_TOAST_PAYLOADS[selector] === value) return true;
+  }
+  return false;
+}
 
 // ─── Frozen instruction text (§6.12) ────────────────────────────────────────
 

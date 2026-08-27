@@ -41,6 +41,7 @@ import {
 } from '../constants.js';
 import { MockEmbeddingProvider, createEmbeddingProvider } from '../write/embedding.js';
 import {
+  isFrozenToastPayload,
   registerToastAdapter,
   validateEmbeddingHealthSingleton,
   type FrozenToastPayload,
@@ -1312,15 +1313,27 @@ function registerHooks(
  * Absence of a client or TUI surface leaves dispatch a silent no-op, which is
  * an expected, non-exceptional outcome.
  *
- * RESIDUAL: the ambient plugin declaration types `client` as `any` and the SDK
- * is not vendored into this repository, so the exact `showToast` call shape
- * could not be verified from source here. The payload fields are those §6.14
- * froze against the host `TuiEvent.ToastShow` schema. A shape mismatch degrades
- * silently by design rather than failing loudly.
+ * Call shape VERIFIED from the SDK: `@opencode-ai/sdk`'s `TuiShowToastData` is
+ * `{ body?: { title?, message, variant, duration? } }`, so `{ body: payload }`
+ * is correct and §6.14's frozen `variant: 'warning'` / `duration: 8000` match
+ * the host schema. (An earlier note here said the shape could not be verified
+ * because the SDK was not vendored; it is vendored, and the shape was checked.)
+ *
+ * AUDIT FINDING MF-12 — the adapter is CLOSED at runtime, not merely typed.
+ * `FrozenToastPayload` is now the union of the three constants, but a type
+ * cannot protect a boundary untyped callers reach, and §6.14 makes the adapter
+ * closed rather than well-typed. A payload that is not one of the three frozen
+ * constants BY IDENTITY is dropped. Dropping rather than throwing preserves
+ * totality: this must never throw into the health module or containment.
+ *
+ * Exported so tests can drive the REAL adapter. The committed V-17 observed
+ * only that the health module happened to pass a frozen constant in ordinary
+ * flow; it never attempted an arbitrary payload and never called this function.
  */
-function createToastAdapter(client: unknown): ToastAdapter {
+export function createToastAdapter(client: unknown): ToastAdapter {
   return (payload: FrozenToastPayload): void => {
     try {
+      if (!isFrozenToastPayload(payload)) return;
       const tui = (client as { tui?: { showToast?: (request: unknown) => unknown } } | null | undefined)?.tui;
       const showToast = tui?.showToast;
       if (typeof showToast !== 'function') return;

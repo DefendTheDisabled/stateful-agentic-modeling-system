@@ -38,6 +38,9 @@ import {
   type FrozenToastPayload,
 } from '../../src/core/embedding-health.js';
 import { getEmbeddingRealmGuard } from '../../src/write/embedding-process-guard.js';
+// MF-12: the REAL plugin adapter, so the closed-adapter property is tested at
+// the surface that actually implements it rather than through a test double.
+import { createToastAdapter } from '../../src/plugin/index.js';
 
 const PACKAGE_ROOT = join(import.meta.dir, '..', '..');
 
@@ -506,5 +509,102 @@ describe('CP-062 §12.10 V-23 — frozen text is byte-exact', () => {
       expect(payload.variant).toBe('warning');
       expect(payload.duration).toBe(8000);
     }
+  });
+});
+
+// --- AUDIT FINDING MF-12 - the toast adapter is CLOSED, at runtime ----------
+//
+// `FrozenToastPayload` declared `title: string; message: string`, and each
+// constant was cast back to it with `as FrozenToastPayload`, which widened the
+// literals. `ToastAdapter` therefore accepted ANY object with arbitrary
+// strings, so section 6.14's closed-adapter property was declared but not
+// implemented (16.1 criterion 41).
+//
+// The committed V-17 invoked one normal transition and observed that the health
+// module happened to pass a frozen constant. It never attempted an arbitrary
+// payload and never called the actual plugin adapter, so it could not fail for
+// the reason it named. These drive the REAL `createToastAdapter`.
+//
+// CALIBRATION. The negative is deliberately CONFUSABLE: a structurally
+// IDENTICAL clone of a frozen payload, differing only in object identity. A
+// shape-based check would accept it and prove nothing; only identity rejects
+// it. Against the pre-fix adapter the clone and the arbitrary payload both
+// dispatch and these fail; against the fix only the genuine constant
+// dispatches. The positive case is asserted in the same test so an adapter
+// that dropped EVERYTHING could not pass either.
+describe('CP-062 audit finding MF-12 - the real toast adapter rejects non-frozen payloads', () => {
+  interface Captured { calls: unknown[]; client: unknown; }
+
+  function harness(): Captured {
+    const calls: unknown[] = [];
+    const client = { tui: { showToast: (request: unknown) => { calls.push(request); return undefined; } } };
+    return { calls, client };
+  }
+
+  test('a genuine frozen payload dispatches, wrapped as { body: payload }', () => {
+    const { calls, client } = harness();
+    const adapter = createToastAdapter(client);
+    const genuine = FROZEN_TOAST_PAYLOADS['entered:replace_realm'];
+
+    adapter(genuine);
+
+    // Non-vacuity: the adapter really does dispatch valid payloads.
+    expect(calls.length).toBe(1);
+    expect(calls[0]).toEqual({ body: genuine });
+  });
+
+  test('a STRUCTURALLY IDENTICAL clone is rejected - identity, not shape', () => {
+    const { calls, client } = harness();
+    const adapter = createToastAdapter(client);
+    const genuine = FROZEN_TOAST_PAYLOADS['entered:replace_realm'];
+
+    // Same title, message, variant and duration - a different object.
+    const clone = { ...genuine };
+    expect(clone).toEqual(genuine);          // confusable by shape
+    expect(clone).not.toBe(genuine);          // distinguishable only by identity
+
+    adapter(clone as typeof genuine);
+
+    expect(calls.length).toBe(0);
+  });
+
+  test('an arbitrary payload with attacker-chosen text is rejected', () => {
+    const { calls, client } = harness();
+    const adapter = createToastAdapter(client);
+
+    const arbitrary = {
+      title: 'ARBITRARY-TITLE',
+      message: 'ARBITRARY-MESSAGE-with-interpolated-content',
+      variant: 'warning',
+      duration: 8000,
+    };
+
+    adapter(arbitrary as unknown as Parameters<typeof adapter>[0]);
+
+    expect(calls.length).toBe(0);
+  });
+
+  test('all three frozen payloads dispatch, and nothing else does', () => {
+    const { calls, client } = harness();
+    const adapter = createToastAdapter(client);
+
+    for (const selector of Object.keys(FROZEN_TOAST_PAYLOADS) as Array<keyof typeof FROZEN_TOAST_PAYLOADS>) {
+      adapter(FROZEN_TOAST_PAYLOADS[selector]);
+    }
+    expect(calls.length).toBe(3);
+
+    adapter({ ...FROZEN_TOAST_PAYLOADS['escalated:replace_realm'] } as never);
+    expect(calls.length).toBe(3);
+  });
+
+  test('the adapter stays total: no client, no TUI, and a throwing surface', () => {
+    const genuine = FROZEN_TOAST_PAYLOADS['entered:may_self_clear'];
+
+    expect(() => createToastAdapter(null)(genuine)).not.toThrow();
+    expect(() => createToastAdapter({})(genuine)).not.toThrow();
+    expect(() => createToastAdapter({ tui: {} })(genuine)).not.toThrow();
+    expect(() => createToastAdapter({
+      tui: { showToast: () => { throw new Error('toast surface exploded'); } },
+    })(genuine)).not.toThrow();
   });
 });
