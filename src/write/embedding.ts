@@ -19,6 +19,7 @@ import type { EmbeddingProvider, EmbeddingDevice } from '../types.js';
 import { EMBEDDING_DOCUMENT_TIMEOUT_MS, EMBEDDING_QUERY_TIMEOUT_MS, EMBEDDING_DIMENSIONS, DEFAULT_EMBEDDING_DEVICE, EMBEDDING_MAX_BATCH_SIZE } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
 import {
+  classifyEmbeddingError,
   getEmbeddingRealmGuard,
   type ClassifierContext,
   type EmbeddingRealmGuard,
@@ -746,6 +747,45 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
       const vec = data instanceof Float32Array ? data : new Float32Array(data);
       this.recordSuccess();
       return vec;
+    } catch (err) {
+      // AUDIT FINDING 14 - restores the baseline `catch` this method lost.
+      //
+      // Every ANTICIPATED failure above returns null explicitly, but a
+      // SYNCHRONOUS throw has no such path: `getPipelineForOwner`, the factory,
+      // warmup, the `pipe(...)` invocation itself, `result?.tolist?.()[0]`, or
+      // `new Float32Array(data)` can all throw before any promise exists. With
+      // only a `finally`, such a throw escaped as a REJECTED PROMISE - breaking
+      // the `Promise<Float32Array | null>` contract every SAMS caller depends
+      // on (11.1's null-on-failure row, 11.3 item 18) and bypassing containment,
+      // breaker accounting, and the availability condition entirely.
+      //
+      // `observeSettlement` classifies rejections of the opaque promise, but it
+      // never sees a synchronous throw, so this path must classify for itself -
+      // otherwise a real device loss raised synchronously would be absorbed as
+      // an ordinary error and skip terminal containment.
+      if (guard.isTerminal()) {
+        // Containment already ran and already accounted for it (6.7).
+        return null;
+      }
+
+      const classification = classifyEmbeddingError(err, {
+        kind: 'inference', attemptedDevice: null, activeDevice: this._activeDevice,
+      });
+
+      if (classification.kind === 'webgpu_device_lost') {
+        // Exact classified WebGPU loss: realm terminal, NO generic count (6.7,
+        // 6.9). Fencing, promotion and the condition are the guard's to apply.
+        guard.enterTerminal(classification.signal, token);
+        return null;
+      }
+
+      this.accountFailureOnce(guard, token);
+      // Typed diagnostic only - the raw error never reaches a payload (7.1).
+      samsDebug.warn('embedding', 'embedding_scalar_synchronous_error', {
+        classification: 'generic', device: this._activeDevice, operation: token,
+        consecutiveFailures: this.consecutiveFailures,
+      });
+      return null;
     } finally {
       // The provider will invoke no further opaque promise under this token.
       // Ownership releases only if every promise it actually invoked has settled

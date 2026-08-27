@@ -1175,12 +1175,46 @@ interface GuardEnvelope {
   readonly guard: EmbeddingRealmGuard;
 }
 
+/**
+ * The contract surface a realm guard must expose. Checked structurally, by
+ * name and arity-free `typeof`, because constructor identity is exactly what
+ * is unavailable across duplicate module copies (below).
+ */
+const GUARD_CONTRACT_METHODS = [
+  'admit',
+  'owns',
+  'completeOperation',
+  'isTerminal',
+  'enterTerminal',
+  'observeSettlement',
+  'advancePhase',
+  'registerGeneration',
+] as const;
+
+/**
+ * AUDIT FINDING 1 - compatibility is descriptor + version + CONTRACT SHAPE.
+ *
+ * This previously ended in `envelope.guard instanceof EmbeddingRealmGuard`,
+ * which defeated the very mechanism it guarded. `Symbol.for(...)` exists so one
+ * realm shares one guard ACROSS DUPLICATE MODULE COPIES (6.1). But each copy
+ * evaluates its own `class EmbeddingRealmGuard`, so copy B's `instanceof`
+ * against copy A's perfectly valid guard is FALSE. The envelope was then judged
+ * incompatible, the realm failed closed, and a SECOND guard was created - split
+ * realm state, which is 11.3 item 2 and defeats 16.1 criteria 4 and 6.
+ *
+ * Structural checking is not a weakening. It still rejects a foreign occupant
+ * (CP-061's readiness registry has neither this descriptor nor this surface,
+ * 11.3 item 28) and still rejects a version mismatch. What it drops is the one
+ * predicate that cannot hold across the boundary it was meant to survive.
+ */
 function isCompatibleEnvelope(value: unknown): value is GuardEnvelope {
   if (value === null || typeof value !== 'object') return false;
   const envelope = value as Partial<GuardEnvelope>;
-  return envelope.descriptor === GUARD_DESCRIPTOR
-    && envelope.version === GUARD_CONTRACT_VERSION
-    && envelope.guard instanceof EmbeddingRealmGuard;
+  if (envelope.descriptor !== GUARD_DESCRIPTOR) return false;
+  if (envelope.version !== GUARD_CONTRACT_VERSION) return false;
+  const guard = envelope.guard as Record<string, unknown> | null | undefined;
+  if (guard === null || guard === undefined || typeof guard !== 'object') return false;
+  return GUARD_CONTRACT_METHODS.every(method => typeof guard[method] === 'function');
 }
 
 /**

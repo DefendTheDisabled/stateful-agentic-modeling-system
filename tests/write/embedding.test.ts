@@ -847,3 +847,103 @@ describe('CP-062 §6.7 — generic-breaker and late-settlement accounting', () =
     expect(failureCount(provider)).toBe(1);
   });
 });
+
+// ─── AUDIT FINDING 14 — synchronous throw must not reject the public promise ──
+//
+// `embed()` lost its outer `catch` and kept only a `finally`. Every ANTICIPATED
+// failure still returned null, so ordinary tests passed — but a SYNCHRONOUS
+// throw from any seam escaped as a rejected Promise, breaking the
+// `Promise<Float32Array | null>` contract (§11.1 null-on-failure, §11.3 item 18)
+// and bypassing containment, breaker accounting, and the availability condition.
+//
+// CALIBRATION. Each case asserts THREE things, not one:
+//   (a) the seam actually ran        — without this, a stub that is never
+//                                      reached would make "resolved to null"
+//                                      vacuously true;
+//   (b) the promise did NOT reject   — the property under test, captured via a
+//                                      sentinel rather than a bare `resolves`,
+//                                      so a rejection is reported not swallowed;
+//   (c) the resolved value is null   — the contract callers depend on.
+// Against the unfixed source (b) and (c) both fail; against the fix all three
+// pass. The suite can therefore fail, which is what makes its passing evidence.
+describe('CP-062 audit finding 14 — synchronous throws resolve null, never reject', () => {
+  interface Attempt { seamRan: boolean; rejected: unknown; value: unknown; }
+
+  async function attempt(install: (p: any, mark: () => void) => void): Promise<Attempt> {
+    const provider = new NomicEmbeddingProvider('cpu');
+    let seamRan = false;
+    install(provider as any, () => { seamRan = true; });
+    let rejected: unknown;
+    const value = await (provider as any).embedQuery('finding-14 probe')
+      .catch((e: unknown) => { rejected = e ?? new Error('rejected with falsy value'); return 'REJECTED'; });
+    return { seamRan, rejected, value };
+  }
+
+  function expectContractHeld(result: Attempt): void {
+    expect(result.seamRan).toBe(true);      // (a) non-vacuity
+    expect(result.rejected).toBeUndefined(); // (b) no rejection
+    expect(result.value).toBeNull();         // (c) null contract
+  }
+
+  test('a synchronous throw from bindLoggingOwnership resolves null', async () => {
+    expectContractHeld(await attempt((p, mark) => {
+      p.bindLoggingOwnership = () => { mark(); throw new Error('sync bind failure'); };
+    }));
+  });
+
+  test('a synchronous throw from getPipelineForOwner resolves null', async () => {
+    expectContractHeld(await attempt((p, mark) => {
+      p.bindLoggingOwnership = async () => {};
+      p.getPipelineForOwner = () => { mark(); throw new Error('sync acquisition failure'); };
+    }));
+  });
+
+  test('a synchronous throw from assertLoggingOwnership resolves null', async () => {
+    expectContractHeld(await attempt((p, mark) => {
+      p.bindLoggingOwnership = async () => {};
+      p.getPipelineForOwner = async () => (() => ({ data: new Float32Array(768) }));
+      p.assertLoggingOwnership = () => { mark(); throw new Error('sync ownership failure'); };
+    }));
+  });
+
+  test('a synchronous throw from the pipe(...) invocation itself resolves null', async () => {
+    expectContractHeld(await attempt((p, mark) => {
+      p.bindLoggingOwnership = async () => {};
+      p.assertLoggingOwnership = async () => ({ ok: true });
+      // Throws when INVOKED, before any promise exists — so observeSettlement
+      // never sees it and only the outer catch can contain it.
+      p.getPipelineForOwner = async () => (() => { mark(); throw new Error('sync pipe failure'); });
+    }));
+  });
+
+  test('a throwing tolist() during output extraction resolves null', async () => {
+    expectContractHeld(await attempt((p, mark) => {
+      p.bindLoggingOwnership = async () => {};
+      p.assertLoggingOwnership = async () => ({ ok: true });
+      p.getPipelineForOwner = async () => (() => ({
+        tolist: () => { mark(); throw new Error('sync tolist failure'); },
+      }));
+    }));
+  });
+
+  test('a Float32Array construction failure resolves null', async () => {
+    expectContractHeld(await attempt((p, mark) => {
+      p.bindLoggingOwnership = async () => {};
+      p.assertLoggingOwnership = async () => ({ ok: true });
+      // -1 is truthy, so it passes the malformed-output guard, then makes
+      // `new Float32Array(-1)` throw RangeError.
+      p.getPipelineForOwner = async () => (() => { mark(); return { data: -1 }; });
+    }));
+  });
+
+  test('the realm token is released after a synchronous throw', async () => {
+    const guard = getEmbeddingRealmGuard();
+    await attempt((p, mark) => {
+      p.bindLoggingOwnership = () => { mark(); throw new Error('sync bind failure'); };
+    });
+    // The `finally` still runs, so a later operation can be admitted. A leaked
+    // token would make the realm permanently busy.
+    const admission = guard.admit('inference');
+    expect(admission.admitted).toBe(true);
+  });
+});

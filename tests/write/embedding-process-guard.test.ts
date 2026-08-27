@@ -162,16 +162,59 @@ describe('CP-062 §12.1 — realm state and provider instances', () => {
     expect(guard.getState()).toBe('idle');
   });
 
-  test('G-02 duplicate module resolution returns the same guard object', () => {
+  test('G-02 the envelope is a frozen contract at the exact descriptor/version', () => {
     const first = getEmbeddingRealmGuard();
-    const second = getEmbeddingRealmGuard();
-    expect(second).toBe(first);
+    expect(getEmbeddingRealmGuard()).toBe(first);
     const envelope = peekEmbeddingRealmGuardEnvelope() as { descriptor: string; version: number; guard: unknown };
     expect(envelope.descriptor).toBe('dtd.sams.embedding-realm-guard');
     expect(envelope.version).toBe(1);
     expect(envelope.guard).toBe(first);
     // The envelope is frozen, so a second module copy cannot mutate the contract.
     expect(Object.isFrozen(envelope)).toBe(true);
+  });
+
+  // AUDIT FINDING MF-01. The previous G-02 called `getEmbeddingRealmGuard()`
+  // twice through ONE module evaluation, so it could not fail for the reason it
+  // named: a single evaluation has a single class object, and the nominal
+  // `instanceof` check it was supposed to exercise always held.
+  //
+  // This loads a GENUINELY SECOND module instance. Its non-vacuity guard is the
+  // first assertion: if Bun ever returns the same module for a query-distinct
+  // specifier, the exported function objects are identical and the test FAILS
+  // rather than silently proving nothing.
+  //
+  // CALIBRATION: against the pre-fix `envelope.guard instanceof
+  // EmbeddingRealmGuard`, copy B's class object differs, the realm's valid guard
+  // is judged incompatible, and copy B returns a fail-closed surrogate whose
+  // `admit()` refuses with `guard_incompatible` - which the auditor reproduced
+  // directly. Against the structural check, the same singleton is returned and
+  // admission succeeds. Opposite results through the same path.
+  test('G-02 / MF-01 a duplicated module copy returns the SAME realm guard', async () => {
+    const first = getEmbeddingRealmGuard();
+
+    // Assembled at runtime: TypeScript cannot resolve a query-suffixed
+    // specifier statically (TS2307), and `tsc --noEmit` is part of this
+    // suite's gate. Bun resolves it at runtime and yields a real second
+    // evaluation, which the non-vacuity assertion below confirms.
+    const duplicateSpecifier = '../../src/write/embedding-process-guard.js' + '?duplicate-copy=1';
+    const copy = await import(duplicateSpecifier) as {
+      getEmbeddingRealmGuard: typeof getEmbeddingRealmGuard;
+    };
+
+    // Non-vacuity: this must be a real second evaluation, not a cache hit.
+    expect(copy.getEmbeddingRealmGuard).not.toBe(getEmbeddingRealmGuard);
+
+    const second = copy.getEmbeddingRealmGuard();
+
+    // The realm shares ONE guard across duplicate module resolution (6.1);
+    // splitting it is 11.3 item 2 and defeats 16.1 criteria 4 and 6.
+    expect(second).toBe(first);
+
+    // And it is the live singleton, not a fail-closed surrogate: a surrogate
+    // refuses admission with `guard_incompatible`.
+    const admission = second.admit('inference');
+    expect(admission.admitted).toBe(true);
+    if (admission.admitted) second.completeOperation(admission.token);
   });
 
   test('G-02 the guard key never aliases CP-061 runtime readiness (§11.3 item 28)', () => {

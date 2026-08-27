@@ -192,11 +192,41 @@ function createEnvelope(): HealthEnvelope {
   };
 }
 
+/**
+ * AUDIT FINDING MF-05 - compatibility must validate the CONTRACT, not just its
+ * label.
+ *
+ * This previously checked `descriptor` and `version` alone. A value carrying
+ * the right two labels but the wrong shape was therefore declared COMPATIBLE,
+ * adopted as the realm's health state, and then threw `TypeError` out of
+ * `getEmbeddingAvailability()`, `registerToastAdapter()`, or
+ * `enterUnavailable()` - after provider construction, bypassing the designated
+ * `EmbeddingHealthIncompatibleError` path entirely (11.3 item 28; 16.1
+ * criteria 36 and 42). C-08 requires every entry point to be TOTAL and to never
+ * throw into guard or containment code, so a mislabelled contract must be
+ * rejected here rather than discovered later at a call site.
+ *
+ * Note this is the OPPOSITE correction to the guard's MF-01: the guard was too
+ * STRICT (nominal `instanceof` across module copies), this was too PERMISSIVE.
+ * Both converge on the same rule - validate descriptor, version, and structural
+ * contract shape, and nothing that cannot hold across a duplicate module copy.
+ */
 function isCompatible(value: unknown): value is HealthEnvelope {
-  return typeof value === 'object'
-    && value !== null
-    && (value as { descriptor?: unknown }).descriptor === HEALTH_DESCRIPTOR
-    && (value as { version?: unknown }).version === HEALTH_CONTRACT_VERSION;
+  if (typeof value !== 'object' || value === null) return false;
+  const envelope = value as Partial<HealthEnvelope>;
+  if (envelope.descriptor !== HEALTH_DESCRIPTOR) return false;
+  if (envelope.version !== HEALTH_CONTRACT_VERSION) return false;
+
+  // Required envelope shape. Each field is one a health entry point
+  // dereferences, so a missing or wrong-typed one is precisely what produced
+  // the demonstrated `TypeError`s.
+  const state = envelope.state as { available?: unknown } | null | undefined;
+  if (typeof state !== 'object' || state === null) return false;
+  if (typeof state.available !== 'boolean') return false;
+  if (typeof envelope.episodeCounter !== 'number') return false;
+  const adapter = envelope.toastAdapter;
+  if (adapter !== null && adapter !== undefined && typeof adapter !== 'function') return false;
+  return true;
 }
 
 const realm = globalThis as unknown as Record<symbol, unknown>;

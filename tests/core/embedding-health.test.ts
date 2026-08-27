@@ -576,3 +576,70 @@ describe('CP-062 C-14 — SAMS_LOG_ROOT export leaves the debug gate unchanged',
     }
   });
 });
+
+// ─── AUDIT FINDING MF-05 — a mislabelled contract must be REJECTED here ───────
+//
+// `isCompatible()` previously checked `descriptor` and `version` alone, so a
+// value carrying the right two labels but the wrong SHAPE was declared
+// compatible, adopted as the realm's health state, and then threw `TypeError`
+// out of a health entry point — after provider construction, bypassing the
+// designated `EmbeddingHealthIncompatibleError` path (§11.3 item 28; §16.1
+// criteria 36 and 42; C-08's totality requirement).
+//
+// CALIBRATION. Each case asserts BOTH halves, because either alone is weak:
+//   (a) validation REJECTS it via the designated error  — the fix;
+//   (b) no entry point throws a raw TypeError            — the property C-08
+//                                                          actually promises.
+// Against the pre-fix source every case fails (a) — validation reported no
+// incompatibility — and cases 1-3 then threw at a call site. Against the fix
+// all are rejected before adoption. Opposite results through the same path.
+describe('CP-062 audit finding MF-05 — malformed health contracts are rejected', () => {
+  const SYMBOL = Symbol.for(EMBEDDING_HEALTH_SYMBOL_KEY);
+
+  function place(value: unknown): void {
+    (globalThis as unknown as Record<symbol, unknown>)[SYMBOL] = value;
+  }
+
+  afterEach(() => {
+    delete (globalThis as unknown as Record<symbol, unknown>)[SYMBOL];
+    resetEmbeddingHealthForTests();
+  });
+
+  // The exact three shapes the auditor demonstrated in fresh Bun processes.
+  const malformed: Array<{ name: string; value: unknown }> = [
+    {
+      name: 'an extensible object carrying only descriptor and version',
+      value: { descriptor: 'dtd.sams.embedding-health', version: 1 },
+    },
+    {
+      name: 'a FROZEN object carrying only descriptor and version',
+      value: Object.freeze({ descriptor: 'dtd.sams.embedding-health', version: 1 }),
+    },
+    {
+      name: 'a frozen, superficially complete envelope with a wrong-typed state',
+      value: Object.freeze({
+        descriptor: 'dtd.sams.embedding-health',
+        version: 1,
+        state: 'not-an-object',
+        episodeCounter: 0,
+        toastAdapter: null,
+      }),
+    },
+  ];
+
+  for (const { name, value } of malformed) {
+    test(`rejects ${name}`, () => {
+      place(value);
+      // (a) the designated failure path fires, rather than silent adoption.
+      expect(() => validateEmbeddingHealthSingleton()).toThrow(EmbeddingHealthIncompatibleError);
+    });
+  }
+
+  test('a well-formed envelope at the same descriptor/version is still adopted', () => {
+    // Non-vacuity: the check must not reject everything. Without this, a
+    // validator that threw unconditionally would pass every case above.
+    resetEmbeddingHealthForTests();
+    expect(() => validateEmbeddingHealthSingleton()).not.toThrow();
+    expect(getEmbeddingAvailability().available).toBe(true);
+  });
+});
