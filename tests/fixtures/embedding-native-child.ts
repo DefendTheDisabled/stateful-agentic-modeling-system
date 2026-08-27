@@ -1,0 +1,439 @@
+/**
+ * CP-062 §7.3 / §12.6 — paired privacy child fixture.
+ *
+ * This module is BOTH:
+ *   1. a library of shared constants imported by
+ *      `tests/integration/embedding-native-child.test.ts`, and
+ *   2. a child entrypoint executed in a spawned process (`import.meta.main`).
+ *
+ * ────────────────────────────────────────────────────────────────────────────
+ * WHY THE PARENT, NOT THE CHILD, DECIDES WHETHER A LEAK OCCURRED
+ * ────────────────────────────────────────────────────────────────────────────
+ * Three separate in-process capture instruments were built and all three
+ * produced FALSE NEGATIVES on a leak that was demonstrably occurring:
+ *
+ *   - intercepting `console.error` and serialising its arguments threw
+ *     ("JSON.stringify cannot serialize BigInt") on the tensor payload — the
+ *     interceptor died on the exact object it existed to detect;
+ *   - intercepting `process.stderr.write` captured ZERO bytes, because in Bun
+ *     `console.error` writes to fd 2 natively and bypasses the JS property;
+ *   - both reported "no leak" while the dump was plainly visible on the
+ *     terminal.
+ *
+ * A privacy proof whose instrument can fail silently in the SAFE direction is
+ * worthless. So the child NEVER inspects its own output. It emits only control
+ * facts (did the seam run, what log levels were observed), and the parent
+ * asserts over the child's RAW captured stdout/stderr bytes and the raw log
+ * files. This is exactly what §7.3 prescribes and the reason it prescribes it.
+ *
+ * ────────────────────────────────────────────────────────────────────────────
+ * WHY THE SEAM REPORTS ON A DIFFERENT CHANNEL THAN THE LEAK
+ * ────────────────────────────────────────────────────────────────────────────
+ * The guarded child proves a NEGATIVE (no leak phrase, no marker). A negative
+ * is vacuous unless the bundled error path actually executed — a guarded child
+ * that never reached `sessionRun` would "pass" while proving nothing.
+ *
+ * The seam therefore writes `SEAM_EXECUTED_TOKEN` to **stdout**, while the leak
+ * travels the library logger to **stderr**. The parent requires the seam token
+ * to be present AND the leak markers to be absent. One channel establishes that
+ * the instrument was aimed at something; the other establishes what it saw.
+ *
+ * ────────────────────────────────────────────────────────────────────────────
+ * MODEL CACHE — NO ISOLATION DEVIATION
+ * ────────────────────────────────────────────────────────────────────────────
+ * `buildCurrentIsolatedChildEnvironment` redirects XDG_CACHE_HOME into the
+ * supervised run root, so a child would otherwise face an EMPTY model cache and
+ * download ~131 MB of ONNX per run. `XDG_CACHE_HOME` is a PROTECTED_ENV_KEY and
+ * `SAFE_INHERITED_ENV_KEYS` has no passthrough, so it can be neither overridden
+ * through the harness metadata channel nor inherited — and MUST NOT be, since
+ * §10.5 makes every harness file an explicit non-edit.
+ *
+ * The parent therefore COPIES the four files a CPU/q8 run needs into the
+ * isolated `XDG_CACHE_HOME` before spawning (see the parent test's
+ * `stageModelCache`). This child consequently needs no override of any kind:
+ * it resolves the model cache from the ordinary isolated XDG_CACHE_HOME by the
+ * exact rule `write/embedding.ts` uses, so it reads and writes only inside the
+ * one supervised marked root. Copying rather than linking means any write the
+ * runtime might make lands on the copy, never on the real cache, which §10.7
+ * requires to remain untouched.
+ */
+
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
+
+// ─── Public contract shared with the parent test ────────────────────────────
+
+export const MODEL_ID = 'nomic-ai/nomic-embed-text-v1.5';
+
+/** Child → parent structured control channel (stdout). */
+export const RESULT_PREFIX = 'SAMS_CHILD_RESULT ';
+
+/** Written to stdout by the seam. Proves the bundled catch path was reached. */
+export const SEAM_EXECUTED_TOKEN = 'SAMS_CHILD_SEAM_EXECUTED';
+
+/** The known Transformers.js leak phrase (bundled `dist/transformers.node.mjs`). */
+export const LEAK_PHRASE = 'Inputs given to model';
+
+/** Unique synthetic marker carried by the seam's rejection. */
+export const LEAK_MARKER = 'SYNTHETIC-LEAK-MARKER-7f3a91d6';
+
+/**
+ * Distinct secret sentinels, one per §7.3 injection point. Each is asserted
+ * absent from every captured channel in the guarded and census children, in
+ * plaintext AND as a deterministic hash (a hash of user content is itself a
+ * forbidden derived value under §7.1).
+ */
+export const SENTINELS = {
+  inputText: 'SENTINEL-INPUT-4a91f7c2',
+  errorName: 'SENTINEL-NAME-b83d15e0',
+  errorMessage: 'SENTINEL-MSG-6c2e94af',
+  causeMessage: 'SENTINEL-CAUSE-1f7b30d5',
+  hostileGetter: 'SENTINEL-HOSTILE-9e4c82b1',
+  fakeCachePath: 'X:\\SENTINEL-CACHE-5d0a63f4\\models',
+} as const;
+
+export type SentinelKey = keyof typeof SENTINELS;
+
+/** Deterministic hash of a sentinel — forbidden as a derived value (§7.1). */
+export function sentinelHash(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+/** Tensor/token markers that must never appear through the guarded path (§12.6). */
+export const FORBIDDEN_TENSOR_MARKERS = [
+  'BigInt64Array',
+  'Float32Array',
+  'input_ids',
+  'attention_mask',
+  'token_type_ids',
+] as const;
+
+export type ChildMode = 'positive' | 'guarded' | 'census' | 'census-fallback';
+
+export interface ChildResult {
+  mode: ChildMode;
+  ok: boolean;
+  /** Set when the child failed structurally (not a privacy outcome). */
+  error?: string;
+  [key: string]: unknown;
+}
+
+// ─── Synthetic error carrying every sentinel injection point ────────────────
+
+/**
+ * Builds the rejection thrown from inside the real session run.
+ *
+ * Sentinels are placed in `name`, `message`, a nested `cause`, and a hostile
+ * throwing getter, per §7.3. Template-stringifying an Error (which the bundled
+ * catch does) yields `name: message`, so the positive control proves the
+ * capture harness sees BOTH; the guarded child proves neither survives.
+ */
+function buildSyntheticError(): Error {
+  const cause = new Error(`synthetic cause ${SENTINELS.causeMessage}`);
+  const error = new Error(
+    `synthetic session failure ${LEAK_MARKER} ${SENTINELS.errorMessage}`,
+    { cause },
+  );
+  error.name = `SyntheticError_${SENTINELS.errorName}`;
+  // Hostile getter: any consumer that enumerates/serialises this object throws.
+  // The classifier (§6.8) reads only name/message/cause under guarded
+  // Reflect.get, so it must never touch this property.
+  Object.defineProperty(error, 'hostileField', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      throw new Error(`hostile getter ${SENTINELS.hostileGetter}`);
+    },
+  });
+  return error;
+}
+
+/**
+ * Replaces ONLY the real session run result, which is the narrowest seam that
+ * reaches the bundled execution/error-catch boundary (§7.3: "The seam may
+ * replace only the real session run result needed to force the bundled catch").
+ *
+ * It does NOT replace the public package logger, the catch block, or any
+ * `src/...` module, and it does not make a mock-only path pass: the pipeline,
+ * tokenizer, tensors and `sessionRun` are all the real bundled implementations.
+ */
+function installSessionSeam(pipeline: unknown): number {
+  const sessions = (pipeline as { model?: { sessions?: Record<string, { run?: unknown }> } })
+    ?.model?.sessions;
+  if (!sessions) return 0;
+  let installed = 0;
+  for (const key of Object.keys(sessions)) {
+    const session = sessions[key];
+    if (!session) continue;
+    session.run = async () => {
+      // Separate channel from the leak: proves the bundled catch was reached.
+      console.log(SEAM_EXECUTED_TOKEN);
+      throw buildSyntheticError();
+    };
+    installed += 1;
+  }
+  return installed;
+}
+
+function emit(result: ChildResult): void {
+  console.log(RESULT_PREFIX + JSON.stringify(result));
+}
+
+/**
+ * Resolves the model cache from the isolated XDG root by the exact rule
+ * `write/embedding.ts` uses, so the positive control (which never imports SAMS)
+ * still lands on the same directory the parent staged.
+ */
+function isolatedModelCacheDir(): string {
+  const base = process.env.XDG_CACHE_HOME;
+  if (!base) throw new Error('XDG_CACHE_HOME was not established by the test isolation preload');
+  return join(base, 'sams', 'models');
+}
+
+// ─── Mode 1: positive control ───────────────────────────────────────────────
+
+/**
+ * Imports ONLY the public package export — never `@huggingface/transformers/src/...`,
+ * which §11.3 item 25 makes a hard failure — sets the bound module instance to
+ * ERROR, and forces the bundled catch.
+ *
+ * ERROR is the decisive level: the bundled gate is `env.logLevel <= LogLevel.ERROR`,
+ * so ERROR (40) satisfies `40 <= 40` and emits. This is also precisely the level
+ * pre-CP SAMS used, which is why the leak was reachable in production.
+ *
+ * Expected parent-side outcome: the leak phrase AND the marker ARE present.
+ * This child demonstrates the harness can see the bundled leak; without it, a
+ * clean guarded child would prove nothing.
+ */
+async function runPositive(): Promise<ChildResult> {
+  const hf = await import('@huggingface/transformers');
+  const env = hf.env as unknown as Record<string, unknown>;
+  env.cacheDir = isolatedModelCacheDir();
+  env.logLevel = hf.LogLevel.ERROR;
+
+  const pipeline = await hf.pipeline('feature-extraction', MODEL_ID, {
+    dtype: 'q8',
+    device: 'cpu',
+  });
+  const seams = installSessionSeam(pipeline);
+
+  let threwName: string | null = null;
+  try {
+    await (pipeline as unknown as (t: string, o: unknown) => Promise<unknown>)(
+      `search_document: ${SENTINELS.inputText}`,
+      { pooling: 'mean', normalize: true },
+    );
+  } catch (error) {
+    threwName = error instanceof Error ? error.name : 'non-error';
+  }
+
+  return {
+    mode: 'positive',
+    ok: seams > 0 && threwName !== null,
+    seamsInstalled: seams,
+    threwName,
+    envLogLevel: env.logLevel as number,
+  };
+}
+
+// ─── Mode 2: guarded child ──────────────────────────────────────────────────
+
+/**
+ * Drives the SAME bundled path through the SAMS public provider, mutates the
+ * exact bound module object to ERROR immediately before the operation, and
+ * proves the guard re-asserts NONE and ORT `'fatal'` before invoking pipe.
+ *
+ * Expected parent-side outcome: the seam token IS present (the bundled catch
+ * ran) and NEITHER the leak phrase NOR the marker NOR any sentinel appears.
+ */
+async function runGuarded(): Promise<ChildResult> {
+  const { NomicEmbeddingProvider } = await import('../../src/write/embedding.js');
+  const provider = new NomicEmbeddingProvider('cpu');
+
+  // Warm up through the public path so a concrete pipeline exists and the
+  // guard has bound the module identities.
+  const warm = await provider.embedDocument('warmup text');
+
+  const pipeline = (provider as unknown as { pipeline: unknown }).pipeline;
+  const seams = installSessionSeam(pipeline);
+
+  // Mutate the exact bound module object to ERROR immediately before the
+  // operation (§7.3 guarded-child requirement / §12.5 item 6).
+  const hf = await import('@huggingface/transformers');
+  const env = hf.env as unknown as Record<string, unknown>;
+  env.logLevel = hf.LogLevel.ERROR;
+  const mutatedTo = env.logLevel as number;
+
+  const result = await provider.embedDocument(`${SENTINELS.inputText}`);
+
+  // Read back what the guard left behind.
+  const ort = await import('onnxruntime-node');
+  const ortEnv = (ort as unknown as { env: Record<string, unknown> }).env;
+
+  return {
+    mode: 'guarded',
+    ok: seams > 0 && warm !== null && result === null,
+    warmupProducedVector: warm !== null,
+    seamsInstalled: seams,
+    mutatedTo,
+    hfLogLevelAfter: env.logLevel as number,
+    logLevelNone: hf.LogLevel.NONE,
+    ortLogLevelAfter: ortEnv.logLevel as string,
+    embedReturnedNull: result === null,
+  };
+}
+
+// ─── Mode 3: diagnostic census ──────────────────────────────────────────────
+
+/**
+ * Drives SAMS diagnostic sites from the §7.2 census with sentinels present
+ * everywhere, so the parent can assert that the SAMS debug log contains only
+ * typed/allowlisted content.
+ *
+ * Runs two scenarios:
+ *   (a) a NO-MODEL scenario with a sentinel-bearing cache path and an
+ *       unreachable device chain, which reaches the cache-configured,
+ *       device-unavailable and all-devices-unavailable sites without loading
+ *       anything — this is how the fake-cache-path sentinel is exercised;
+ *   (b) a real-model scenario driving inference-side sites: breaker-open,
+ *       malformed output, inference error, batch clamp and batch error.
+ */
+async function runCensus(): Promise<ChildResult> {
+  const { NomicEmbeddingProvider } = await import('../../src/write/embedding.js');
+  const fired: string[] = [];
+
+  // Real-model scenario driving inference-side diagnostics. The device-chain
+  // exhaustion and fake-cache-path sentinel run in their own child
+  // ('census-fallback'), because a failed binding in this realm would leave the
+  // guard's logging ownership bound to a sentinel cache path and contaminate
+  // every later scenario here.
+  const provider = new NomicEmbeddingProvider('cpu');
+  const warm = await provider.embedDocument('warmup text');
+
+  const pipeline = (provider as unknown as { pipeline: unknown }).pipeline;
+  const sessions = (pipeline as { model?: { sessions?: Record<string, { run?: unknown }> } })
+    ?.model?.sessions ?? {};
+
+  // Malformed pipeline output — a resolved value with no extractable data.
+  for (const key of Object.keys(sessions)) {
+    sessions[key]!.run = async () => ({});
+  }
+  const malformed = await provider.embedDocument(`${SENTINELS.inputText}`);
+  fired.push('malformed_output');
+
+  // Inference error carrying every sentinel, repeated to open the breaker.
+  installSessionSeam(pipeline);
+  const scalarResults: Array<string> = [];
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    // embedQuery exercises the scalar/query timeout budget specifically.
+    const value = await provider.embedQuery(`${SENTINELS.inputText}`);
+    scalarResults.push(value === null ? 'null' : 'vector');
+  }
+  fired.push('scalar_inference_error', 'scalar_breaker_open');
+
+  // Batch path: clamp plus batch inference error.
+  const batchInputs = Array.from({ length: 3 }, () => `${SENTINELS.inputText}`);
+  const batchResult = await provider.embedDocumentBatch(batchInputs);
+  fired.push('batch_inference_error');
+
+  return {
+    mode: 'census',
+    ok: warm !== null,
+    warmupProducedVector: warm !== null,
+    malformedReturnedNull: malformed === null,
+    scalarResults,
+    batchAllNull: Array.isArray(batchResult) && batchResult.every(v => v === null),
+    batchLength: Array.isArray(batchResult) ? batchResult.length : -1,
+    fired,
+  };
+}
+
+// ─── Mode 4: device-chain exhaustion with a sentinel-bearing cache path ─────
+
+/**
+ * Exercises the construction-side diagnostic sites — cache configured, device
+ * unavailable/next, all devices unavailable — with a cache path that CONTAINS a
+ * secret sentinel, so the parent can prove the resolved path never reaches a
+ * diagnostic payload (§7.2 site 2 requires `cacheDir` removed completely).
+ *
+ * Runs in its own child deliberately, and mutates NO environment variable.
+ *
+ * Two earlier attempts were both wrong, and the reasons are worth keeping:
+ *   - setting `hf.env.cacheDir` before the first provider was silently
+ *     defeated, because `bindLoggingOwnership` re-resolves `cacheDir` from
+ *     XDG_CACHE_HOME and overwrote the sentinel; the provider then loaded
+ *     normally and the scenario tested nothing;
+ *   - assigning `process.env.XDG_CACHE_HOME` fixed that but violated CP-061's
+ *     T-30 environment guard, which AST-scans every file under `tests/` for
+ *     mutation of a protected key. That guard is correct and is not to be
+ *     worked around.
+ *
+ * The mechanism that works without either: `bindLoggingOwnership` binds exactly
+ * ONCE per realm (`if (guard.isLoggingOwnershipBound()) return;`). So a first
+ * provider binds against the real staged cache and succeeds; poisoning
+ * `hf.env.cacheDir` afterwards is then NOT overwritten, and a second provider
+ * fails construction with the sentinel path in place.
+ *
+ * `allowRemoteModels = false` plus a nonexistent drive guarantees a fast,
+ * deterministic, network-free failure rather than a 131 MB download attempt.
+ */
+async function runCensusFallback(): Promise<ChildResult> {
+  const hf = await import('@huggingface/transformers');
+  const env = hf.env as unknown as Record<string, unknown>;
+  const { NomicEmbeddingProvider } = await import('../../src/write/embedding.js');
+
+  // First provider binds logging ownership against the real staged cache.
+  const bound = new NomicEmbeddingProvider('cpu');
+  const boundResult = await bound.embedDocument('binding warmup');
+
+  // Ownership is now bound, so this assignment survives into the next
+  // construction instead of being re-resolved over.
+  env.cacheDir = SENTINELS.fakeCachePath;
+  env.allowRemoteModels = false;
+
+  const doomed = new NomicEmbeddingProvider('cpu');
+  const result = await doomed.embedDocument(`${SENTINELS.inputText}`);
+
+  const resolvedCacheDir = String(env.cacheDir ?? '');
+  return {
+    mode: 'census-fallback',
+    ok: boundResult !== null && result === null,
+    bindingWarmupProducedVector: boundResult !== null,
+    returnedNull: result === null,
+    // Confirms the sentinel really was in place while the failure diagnostics
+    // fired — without this, an absent sentinel below would prove nothing.
+    resolvedCacheDirCarriedSentinel: resolvedCacheDir.includes('SENTINEL-CACHE'),
+  };
+}
+
+// ─── Entrypoint ─────────────────────────────────────────────────────────────
+
+async function main(): Promise<void> {
+  const mode = process.env.SAMS_CHILD_MODE as ChildMode | undefined;
+  try {
+    // No cache override of any kind: every mode resolves the model cache from
+    // the isolated XDG_CACHE_HOME the parent staged. See the header note.
+    let result: ChildResult;
+    if (mode === 'positive') result = await runPositive();
+    else if (mode === 'guarded') result = await runGuarded();
+    else if (mode === 'census') result = await runCensus();
+    else if (mode === 'census-fallback') result = await runCensusFallback();
+    else throw new Error(`unknown SAMS_CHILD_MODE: ${String(mode)}`);
+    emit(result);
+    process.exit(result.ok ? 0 : 1);
+  } catch (error) {
+    // Structural failure. Deliberately reports only the error's constructor
+    // name — never its message, which could carry a sentinel and would make
+    // the child itself a leak channel.
+    emit({
+      mode: (mode ?? 'positive') as ChildMode,
+      ok: false,
+      error: error instanceof Error ? error.constructor.name : 'unknown',
+    });
+    process.exit(2);
+  }
+}
+
+if (import.meta.main) {
+  await main();
+}

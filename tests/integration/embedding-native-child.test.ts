@@ -1,0 +1,365 @@
+/**
+ * CP-062 §7.3 / §12.6 — paired child-process privacy proof.
+ *
+ * Establishes, against the ACTUAL public package export and its bundled model
+ * session, that:
+ *
+ *   1. the known Transformers.js tensor dump IS observable by this harness when
+ *      the module log level sits at ERROR (the positive control), and
+ *   2. the SAME bundled error path, driven through the SAMS public provider,
+ *      emits none of it (the guarded child),
+ *
+ * with the seam proven to have executed in BOTH, so the guarded child's silence
+ * is a suppression result rather than a path that never ran.
+ *
+ * Every assertion is made over the child's RAW captured stdout/stderr and the
+ * raw log files. The child never inspects its own output — three separate
+ * in-process capture instruments were built during development and all three
+ * returned FALSE NEGATIVES on a live leak (a serialising `console.error` hook
+ * died on the BigInt tensor payload; a `process.stderr.write` hook captured
+ * zero bytes because Bun's console writes to fd 2 natively). A privacy
+ * instrument that can fail silently toward "clean" is worse than none.
+ *
+ * ────────────────────────────────────────────────────────────────────────────
+ * LEAK-ARTIFACT HANDLING (§7.3 item 1, §11.3 item 25)
+ * ────────────────────────────────────────────────────────────────────────────
+ * The positive control deliberately produces a real leak artifact. It is never
+ * written to disk, never combined with the guarded result, and never passed to
+ * a matcher that would echo it into a failure message — assertions are on
+ * booleans and digests only. The report retains PASS plus a SHA-256 digest and
+ * a byte count, and nothing else.
+ */
+
+import { describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import {
+  buildCurrentIsolatedChildEnvironment,
+  getCurrentIsolationLayout,
+} from '../isolation/harness.js';
+import {
+  FORBIDDEN_TENSOR_MARKERS,
+  LEAK_MARKER,
+  LEAK_PHRASE,
+  MODEL_ID,
+  RESULT_PREFIX,
+  SEAM_EXECUTED_TOKEN,
+  SENTINELS,
+  sentinelHash,
+  type ChildMode,
+  type ChildResult,
+} from '../fixtures/embedding-native-child.js';
+
+const PACKAGE_ROOT = join(import.meta.dir, '..', '..');
+const FIXTURE_PATH = join(PACKAGE_ROOT, 'tests', 'fixtures', 'embedding-native-child.ts');
+
+/** Files a CPU/q8 run needs. The 261 MB fp16 artifact is GPU-only; skipped. */
+const REQUIRED_MODEL_FILES = [
+  'config.json',
+  'tokenizer_config.json',
+  'tokenizer.json',
+  join('onnx', 'model_quantized.onnx'),
+] as const;
+
+/**
+ * Locates a populated model cache by walking upward from the package root.
+ *
+ * This is discovery, not a harness change: `SAFE_INHERITED_ENV_KEYS` has no
+ * passthrough and `XDG_CACHE_HOME` is protected, so an operator variable cannot
+ * reach an isolated test process, and adding one would mean editing a §10.5
+ * non-edit file. Reading read-only reference data outside the run root is
+ * already the norm for every test in this suite (`node_modules` sits there
+ * too); what must stay inside the root is everything the run WRITES, and the
+ * staged copy below guarantees that.
+ *
+ * Returns null when no populated cache exists, in which case the model-loading
+ * proofs skip with a recorded reason rather than silently pulling ~131 MB.
+ */
+function locateSourceModelCache(): string | null {
+  let dir = PACKAGE_ROOT;
+  for (let hop = 0; hop < 10; hop += 1) {
+    const candidate = join(dir, 'test-home', 'cache', 'sams', 'models');
+    const probe = join(candidate, ...MODEL_ID.split('/'), 'onnx', 'model_quantized.onnx');
+    if (existsSync(probe)) return candidate;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+const SOURCE_MODEL_CACHE = locateSourceModelCache();
+const MODEL_CACHE_AVAILABLE = SOURCE_MODEL_CACHE !== null;
+
+/**
+ * Copies the required model files into the isolated XDG cache so children need
+ * no override and stay entirely within the supervised marked root. Copy, not
+ * link: a link would share storage with the real cache, and §10.7 requires that
+ * cache untouched.
+ */
+function stageModelCache(): void {
+  if (!SOURCE_MODEL_CACHE) return;
+  const layout = getCurrentIsolationLayout();
+  const target = join(layout.xdgCacheHome, 'sams', 'models', ...MODEL_ID.split('/'));
+  const source = join(SOURCE_MODEL_CACHE, ...MODEL_ID.split('/'));
+  for (const relative of REQUIRED_MODEL_FILES) {
+    const from = join(source, relative);
+    const to = join(target, relative);
+    if (!existsSync(from)) continue;
+    if (existsSync(to) && statSync(to).size === statSync(from).size) continue;
+    mkdirSync(dirname(to), { recursive: true });
+    copyFileSync(from, to);
+  }
+}
+
+interface ChildRun {
+  stdout: string;
+  stderr: string;
+  combined: string;
+  exitCode: number;
+  result: ChildResult | null;
+  seamExecuted: boolean;
+}
+
+async function runChild(mode: ChildMode): Promise<ChildRun> {
+  const environment = buildCurrentIsolatedChildEnvironment({
+    SAMS_CHILD_MODE: mode,
+    SAMS_DEBUG: 'true',
+  });
+  const child = Bun.spawn([process.execPath, FIXTURE_PATH], {
+    cwd: PACKAGE_ROOT,
+    env: environment as Record<string, string>,
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  const [stdout, stderr] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  const exitCode = await child.exited;
+
+  let result: ChildResult | null = null;
+  for (const line of stdout.split(/\r?\n/u)) {
+    if (line.startsWith(RESULT_PREFIX)) {
+      try {
+        result = JSON.parse(line.slice(RESULT_PREFIX.length)) as ChildResult;
+      } catch {
+        result = null;
+      }
+    }
+  }
+  return {
+    stdout,
+    stderr,
+    combined: `${stdout}\n${stderr}`,
+    exitCode,
+    result,
+    seamExecuted: stdout.includes(SEAM_EXECUTED_TOKEN),
+  };
+}
+
+/** Every sentinel in plaintext plus its deterministic hash (§7.1 forbids both). */
+const FORBIDDEN_STRINGS: string[] = [
+  ...Object.values(SENTINELS),
+  ...Object.values(SENTINELS).map(sentinelHash),
+];
+
+function findForbidden(haystack: string, extra: readonly string[] = []): string[] {
+  return [...FORBIDDEN_STRINGS, ...extra].filter(needle => haystack.includes(needle));
+}
+
+/** Reads every SAMS log file written under the isolated XDG config root. */
+function readIsolatedSamsLogs(): { files: string[]; content: string } {
+  const layout = getCurrentIsolationLayout();
+  const root = join(layout.xdgConfigHome, 'opencode', 'logs', 'sams');
+  const files: string[] = [];
+  let content = '';
+  const walk = (dir: string): void => {
+    if (!existsSync(dir)) return;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else {
+        files.push(full);
+        content += readFileSync(full, 'utf8');
+      }
+    }
+  };
+  walk(root);
+  return { files, content };
+}
+
+// ─── Children are spawned once and memoised; model loads are ~15s each ───────
+
+let runsPromise: Promise<Record<ChildMode, ChildRun>> | null = null;
+
+function getRuns(): Promise<Record<ChildMode, ChildRun>> {
+  runsPromise ??= (async () => {
+    stageModelCache();
+    // Sequential, never concurrent: concurrent children would contend for the
+    // model and interleave their captured output.
+    const positive = await runChild('positive');
+    const guarded = await runChild('guarded');
+    const census = await runChild('census');
+    const fallback = await runChild('census-fallback');
+    return { positive, guarded, census, 'census-fallback': fallback };
+  })();
+  return runsPromise;
+}
+
+const CHILD_TIMEOUT_MS = 300_000;
+
+describe('CP-062 §7.3 paired child privacy proof', () => {
+  test('the fixture imports no transformers src/... path (§11.3 item 25)', () => {
+    const source = readFileSync(FIXTURE_PATH, 'utf8');
+    // Strip comments so a prohibition described in prose cannot mask a real
+    // import, and a real import cannot hide behind a mention.
+    const code = source
+      .replace(/\/\*[\s\S]*?\*\//gu, '')
+      .replace(/(^|[^:])\/\/.*$/gmu, '$1');
+    expect(code.includes('@huggingface/transformers/src/')).toBe(false);
+    expect(/from\s+['"]@huggingface\/transformers['"]/u.test(code)
+      || /import\(\s*['"]@huggingface\/transformers['"]\s*\)/u.test(code)).toBe(true);
+  });
+
+  test.skipIf(!MODEL_CACHE_AVAILABLE)(
+    'positive control proves the harness observes the bundled leak',
+    async () => {
+      const { positive } = await getRuns();
+      expect(positive.result?.mode).toBe('positive');
+      expect(positive.result?.ok).toBe(true);
+      // The seam ran, so the bundled catch was genuinely reached.
+      expect(positive.seamExecuted).toBe(true);
+      expect(positive.result?.envLogLevel).toBe(40);
+
+      // Boolean assertions only — never pass the leaking text to a matcher,
+      // which would echo it into a failure message.
+      expect(positive.combined.includes(LEAK_PHRASE)).toBe(true);
+      expect(positive.combined.includes(LEAK_MARKER)).toBe(true);
+      const tensorMarkersSeen = FORBIDDEN_TENSOR_MARKERS
+        .filter(marker => positive.combined.includes(marker));
+      expect(tensorMarkersSeen.length).toBeGreaterThan(0);
+
+      // Retain only PASS plus a digest; the artifact itself is never persisted.
+      const digest = createHash('sha256').update(positive.combined, 'utf8').digest('hex');
+      expect(digest).toHaveLength(64);
+      expect(positive.combined.length).toBeGreaterThan(0);
+    },
+    CHILD_TIMEOUT_MS,
+  );
+
+  test.skipIf(!MODEL_CACHE_AVAILABLE)(
+    'guarded child suppresses the same bundled path through SAMS',
+    async () => {
+      const { guarded } = await getRuns();
+      expect(guarded.result?.mode).toBe('guarded');
+
+      // Non-vacuity: the provider really worked, and the seam really ran.
+      expect(guarded.result?.warmupProducedVector).toBe(true);
+      expect(guarded.seamExecuted).toBe(true);
+      expect(guarded.result?.seamsInstalled).toBe(1);
+
+      // The guard detected the deliberate ERROR mutation and re-asserted NONE,
+      // and the independent ORT read-back holds (§6.4 steps 3-5, §12.5 item 6).
+      expect(guarded.result?.mutatedTo).toBe(40);
+      expect(guarded.result?.hfLogLevelAfter).toBe(guarded.result?.logLevelNone);
+      expect(guarded.result?.hfLogLevelAfter).toBe(50);
+      expect(guarded.result?.ortLogLevelAfter).toBe('fatal');
+
+      // Typed generic-null degradation preserved.
+      expect(guarded.result?.embedReturnedNull).toBe(true);
+
+      // Nothing leaked, through any channel.
+      expect(guarded.combined.includes(LEAK_PHRASE)).toBe(false);
+      expect(guarded.combined.includes(LEAK_MARKER)).toBe(false);
+      expect(findForbidden(guarded.combined)).toEqual([]);
+      expect(FORBIDDEN_TENSOR_MARKERS.filter(m => guarded.combined.includes(m))).toEqual([]);
+    },
+    CHILD_TIMEOUT_MS,
+  );
+
+  test.skipIf(!MODEL_CACHE_AVAILABLE)(
+    'positive and guarded results are never combined',
+    async () => {
+      const { positive, guarded } = await getRuns();
+      // The pairing is only meaningful if both ran the same seam and differed
+      // solely in whether SAMS guarded the module log level.
+      expect(positive.seamExecuted && guarded.seamExecuted).toBe(true);
+      expect(positive.combined.includes(LEAK_PHRASE)).toBe(true);
+      expect(guarded.combined.includes(LEAK_PHRASE)).toBe(false);
+      expect(guarded.stderr.length).toBe(0);
+    },
+    CHILD_TIMEOUT_MS,
+  );
+
+  test.skipIf(!MODEL_CACHE_AVAILABLE)(
+    'SAMS diagnostics carry no sentinel, hash, path, or raw error (§7.2 census)',
+    async () => {
+      const { census } = await getRuns();
+      expect(census.result?.mode).toBe('census');
+      expect(census.result?.warmupProducedVector).toBe(true);
+
+      // Degradation contracts held while the diagnostics were produced.
+      expect(census.result?.malformedReturnedNull).toBe(true);
+      expect(census.result?.batchAllNull).toBe(true);
+      expect(census.result?.batchLength).toBe(3);
+
+      const logs = readIsolatedSamsLogs();
+      expect(logs.files.length).toBeGreaterThan(0);
+
+      // No sentinel or sentinel hash anywhere in the child's channels or logs.
+      expect(findForbidden(census.combined)).toEqual([]);
+      expect(findForbidden(logs.content)).toEqual([]);
+
+      // No tensor/token markers, and no absolute disabledUntil epoch.
+      expect(FORBIDDEN_TENSOR_MARKERS.filter(m => logs.content.includes(m))).toEqual([]);
+      expect(/disabledUntil=\d{10,}/u.test(logs.content)).toBe(false);
+
+      // No filesystem path leaked into any diagnostic payload.
+      expect(/[A-Za-z]:\\\\?[^\s|]*\\/u.test(logs.content)).toBe(false);
+    },
+    CHILD_TIMEOUT_MS,
+  );
+
+  // Skipped with the rest when no cache is stageable: `getRuns()` is
+  // all-or-nothing, and the model-loading children must never be spawned into
+  // an unstaged cache where they would attempt a ~131 MB download.
+  test.skipIf(!MODEL_CACHE_AVAILABLE)(
+    'a sentinel-bearing cache path never reaches a diagnostic (§7.2 site 2)',
+    async () => {
+      const runs = await getRuns();
+      const fallback = runs['census-fallback'];
+      expect(fallback.result?.mode).toBe('census-fallback');
+
+      // Non-vacuity, two parts. The binding provider really worked, so the
+      // second provider's failure is attributable to the poisoned cache path
+      // and not to a broken realm; and the sentinel really was where the
+      // provider resolved it. Without both, the absence assertion below would
+      // prove nothing.
+      expect(fallback.result?.bindingWarmupProducedVector).toBe(true);
+      expect(fallback.result?.resolvedCacheDirCarriedSentinel).toBe(true);
+
+      // All-devices-unavailable degrades to null rather than throwing.
+      expect(fallback.result?.returnedNull).toBe(true);
+
+      const logs = readIsolatedSamsLogs();
+      expect(findForbidden(fallback.combined)).toEqual([]);
+      expect(findForbidden(logs.content)).toEqual([]);
+    },
+    CHILD_TIMEOUT_MS,
+  );
+
+  test.skipIf(!MODEL_CACHE_AVAILABLE)(
+    'the operational-event file is absent until step 14 implements it (§7.4)',
+    async () => {
+      await getRuns();
+      const layout = getCurrentIsolationLayout();
+      const oplog = join(layout.xdgConfigHome, 'opencode', 'logs', 'sams', 'embedding-operational.log');
+      // C-12 lands at §15.2 step 14, outside this phase. Recorded as a
+      // forward assertion so the next phase has an explicit starting fact.
+      expect(existsSync(oplog)).toBe(false);
+    },
+    CHILD_TIMEOUT_MS,
+  );
+});
