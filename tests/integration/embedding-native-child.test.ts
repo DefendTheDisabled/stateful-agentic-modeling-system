@@ -179,9 +179,11 @@ function findForbidden(haystack: string, extra: readonly string[] = []): string[
  * (`embedding_malformed_output`), so no mismatch could ever have surfaced.
  * Coverage is now MEASURED from the child's real diagnostic output instead.
  *
- * P-01 emits a plain message rather than an event ID and so is not keyed here.
+ * P-01 is a retained-static notice with no event ID, so it is keyed by a
+ * distinctive substring of its fixed template instead.
  */
 const CENSUS_EVENT_IDS: ReadonlyArray<readonly [string, string]> = [
+  ['P-01', 'CUDA not available on Windows'],
   ['P-02', 'embedding_cache_configured'],
   ['P-03', 'embedding_logging_setup_failed'],
   ['P-04/07/14', 'embedding_logging_ownership_failed'],
@@ -222,7 +224,8 @@ const CENSUS_EVENT_IDS: ReadonlyArray<readonly [string, string]> = [
  * construction leaves no pipeline, so `embedding_pipeline_unavailable` fires.
  */
 const EXPECTED_COVERED_ROWS: readonly string[] = [
-  'P-02', 'P-06', 'P-09', 'P-10', 'P-12', 'P-13', 'P-16', 'P-19', 'P-22',
+  'P-01', 'P-02', 'P-05', 'P-06', 'P-09', 'P-10', 'P-12', 'P-13',
+  'P-15', 'P-16', 'P-17', 'P-18', 'P-19', 'P-20', 'P-22',
 ];
 
 /** Census rows whose event ID actually appears in captured diagnostic output. */

@@ -454,6 +454,96 @@ describe('CP-062 §7.4 — operational log mapping, multiplicity and retention (
     expect(logLines()).toHaveLength(1);
   });
 
+  test('V-20 threshold: rotation fires strictly ABOVE the ceiling, never AT it', () => {
+    // Measure this record's exact append size rather than hardcoding one, so
+    // the boundary probes below sit exactly one byte apart by construction.
+    let appended = '';
+    __setEmbeddingOplogSeamsForTests({
+      fileBytes: () => 0,
+      append: (_path, data) => { appended = data; },
+      rotate: () => { throw new Error('must not rotate from an empty file'); },
+    });
+    recordAvailabilityTransition({ transition: 'entered', reason: 'ownership_stall', episodeEpoch: 1 });
+    const appendBytes = Buffer.byteLength(appended, 'utf8');
+    expect(appendBytes).toBeGreaterThan(0);
+
+    // Exactly AT the ceiling: current + appendBytes === MAX. The condition is
+    // `>`, so this must NOT rotate.
+    const atCeiling: string[] = [];
+    __setEmbeddingOplogSeamsForTests({
+      fileBytes: () => EMBEDDING_OPLOG_MAX_BYTES - appendBytes,
+      append: () => { atCeiling.push('append'); },
+      rotate: () => { atCeiling.push('rotate'); },
+      discard: () => { atCeiling.push('discard'); },
+    });
+    recordAvailabilityTransition({ transition: 'entered', reason: 'ownership_stall', episodeEpoch: 2 });
+    expect(atCeiling).toEqual(['append']);
+
+    // One byte over: current + appendBytes === MAX + 1. This must rotate.
+    // Same path, confusable input, opposite result — the discrimination.
+    const overCeiling: string[] = [];
+    __setEmbeddingOplogSeamsForTests({
+      fileBytes: () => EMBEDDING_OPLOG_MAX_BYTES - appendBytes + 1,
+      append: () => { overCeiling.push('append'); },
+      rotate: () => { overCeiling.push('rotate'); },
+      discard: () => { overCeiling.push('discard'); },
+    });
+    recordAvailabilityTransition({ transition: 'entered', reason: 'ownership_stall', episodeEpoch: 3 });
+    expect(overCeiling).toEqual(['discard', 'rotate', 'append']);
+  });
+
+  test('V-20 stale read: an under-reported size overshoots but never throws or drops', () => {
+    // DD-21's accepted case. Another process appended since our `stat`, so the
+    // size we act on is stale and low. What DD-21 accepts is the bounded
+    // overshoot; what §7.4 item 6 forbids is throwing or silently dropping.
+    const calls: string[] = [];
+    __setEmbeddingOplogSeamsForTests({
+      fileBytes: () => 0,
+      append: () => { calls.push('append'); },
+      rotate: () => { calls.push('rotate'); },
+    });
+    const written = recordAvailabilityTransition({
+      transition: 'entered', reason: 'ownership_stall', episodeEpoch: 1,
+    });
+    expect(written).not.toBeNull();
+    expect(calls).toEqual(['append']);
+  });
+
+  test('V-20 next rotation: a file already past the ceiling rotates on its next write', () => {
+    // The recovery half of the DD-21 argument — the property that keeps the
+    // overshoot bounded rather than cumulative.
+    const calls: string[] = [];
+    __setEmbeddingOplogSeamsForTests({
+      fileBytes: () => EMBEDDING_OPLOG_MAX_BYTES + 1000,
+      append: () => { calls.push('append'); },
+      rotate: () => { calls.push('rotate'); },
+      discard: () => { calls.push('discard'); },
+    });
+    const written = recordAvailabilityTransition({
+      transition: 'entered', reason: 'ownership_stall', episodeEpoch: 1,
+    });
+    expect(written).not.toBeNull();
+    expect(calls).toEqual(['discard', 'rotate', 'append']);
+  });
+
+  test('V-20 double rotation: two rotations keep exactly one `.1` and never a `.2`', () => {
+    mkdirSync(SAMS_LOG_ROOT, { recursive: true });
+    writeFileSync(logPath(), `${'x'.repeat(EMBEDDING_OPLOG_MAX_BYTES - 5)}\n`, 'utf8');
+    enterUnavailable('ownership_stall', 1, 1);
+    expect(readFileSync(`${logPath()}.1`, 'utf8').startsWith('x')).toBe(true);
+    clearUnavailable(1, 1);
+
+    // Force a SECOND rotation. The first generation must be discarded, not
+    // promoted to `.2` — exactly one generation of history survives.
+    writeFileSync(logPath(), `${'y'.repeat(EMBEDDING_OPLOG_MAX_BYTES - 5)}\n`, 'utf8');
+    enterUnavailable('ownership_stall', 2, 2);
+
+    const rotated = readFileSync(`${logPath()}.1`, 'utf8');
+    expect(rotated.startsWith('y')).toBe(true);
+    expect(rotated.includes('x'.repeat(100))).toBe(false);
+    expect(existsSync(`${logPath()}.2`)).toBe(false);
+  });
+
   test('encoding is UTF-8, one JSON object per line, \\n terminated, no BOM or CRLF', () => {
     enterUnavailable('ownership_stall', 7, 3);
     clearUnavailable(7, 3);

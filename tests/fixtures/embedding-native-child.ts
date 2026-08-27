@@ -321,40 +321,84 @@ async function runCensus(): Promise<ChildResult> {
   const sessions = (pipeline as { model?: { sessions?: Record<string, { run?: unknown }> } })
     ?.model?.sessions ?? {};
 
-  // P-19 batch size clamped — submit more than EMBEDDING_MAX_BATCH_SIZE (128),
-  // while the model still works and the breaker is closed.
+  // THE BREAKER BUDGET IS THE BINDING CONSTRAINT. Each provider instance opens
+  // its breaker after three consecutive failures, and §6.10 states failures are
+  // NOT aggregated across instances. Only three `pipe`-reaching failure
+  // scenarios therefore fit per provider, so the census is split across two.
+  // Provider A spends its three on P-15/P-22/P-17 and then exercises the two
+  // breaker-open sites; provider B gets a fresh budget for P-16 and P-18.
+
+  // P-19 batch size clamped — more than EMBEDDING_MAX_BATCH_SIZE (128), while
+  // the model still works and no failure has been recorded.
   const clampProbe = await provider.embedDocumentBatch(
     Array.from({ length: 130 }, () => 'batch clamp probe'),
   );
 
-  // P-17 malformed pipeline output — a resolved value with no extractable data.
+  // P-15 scalar timeout (failure 1) — a seam that settles at ~600ms outruns the
+  // 200ms query budget, so the public timer wins. It SETTLES rather than
+  // hanging: a never-settling seam would retain realm ownership permanently
+  // (§6.6) and block every later scenario in this child.
   for (const key of Object.keys(sessions)) {
-    sessions[key]!.run = async () => ({});
+    sessions[key]!.run = () => new Promise(resolve => setTimeout(() => resolve({}), 600));
   }
-  const malformed = await provider.embedDocument(`${SENTINELS.inputText}`);
+  const timedOut = await provider.embedQuery(`${SENTINELS.inputText}`);
+  // Let the opaque promise settle so the token releases before continuing.
+  await new Promise(resolve => setTimeout(resolve, 900));
 
-  // P-22 batch inference error — reaches `pipe` only because the breaker is
-  // still closed here. This is the ordering fix described above.
+  // P-22 batch inference error (failure 2) — reaches `pipe` only while the
+  // breaker is still closed. That reachability, not a missing scenario, is what
+  // the audit recorded as the "site 18" omission.
   installSessionSeam(pipeline);
   const batchResult = await provider.embedDocumentBatch(
     Array.from({ length: 3 }, () => `${SENTINELS.inputText}`),
   );
 
-  // P-16 scalar inference rejection, repeated until P-12 opens the breaker.
-  // Runs LAST because it is absorbing for every later `pipe`-reaching path.
+  // P-17 malformed pipeline output (failure 3, opening the breaker) — the
+  // pipeline must RESOLVE something unusable rather than reject. A session-level
+  // seam cannot produce this: `{}` from `session.run` rejects inside the bundled
+  // path, which is exactly why the deleted `fired` array's `malformed_output`
+  // claim was false. Swapping the pipeline itself is what reaches P-17.
+  const realPipeline = (provider as unknown as { pipeline: unknown }).pipeline;
+  (provider as unknown as { pipeline: unknown }).pipeline = async () => ({});
+  const malformed = await provider.embedDocument(`${SENTINELS.inputText}`);
+
+  // P-12 scalar breaker open and P-20 batch breaker open — both now return
+  // before reaching `pipe`.
+  const afterBreakerScalar = await provider.embedQuery('after breaker');
+  // TWO items, not one. `embedDocumentBatch` short-circuits a single-item batch
+  // to `embedDocument` at embedding.ts:861, before the batch breaker check at
+  // :881 — so a one-item probe reaches P-12 and can never reach P-20.
+  const afterBreakerBatch = await provider.embedDocumentBatch(['after breaker', 'second item']);
+  (provider as unknown as { pipeline: unknown }).pipeline = realPipeline;
+
+  // Provider B — a fresh breaker budget for the two remaining reachable sites.
+  const providerB = new NomicEmbeddingProvider('cpu');
+  const warmB = await providerB.embedDocument('warmup text');
+  const pipelineB = (providerB as unknown as { pipeline: unknown }).pipeline;
+
+  // P-16 scalar inference rejection (failure 1).
+  installSessionSeam(pipelineB);
   const scalarResults: Array<string> = [];
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    // embedQuery exercises the scalar/query timeout budget specifically.
-    const value = await provider.embedQuery(`${SENTINELS.inputText}`);
-    scalarResults.push(value === null ? 'null' : 'vector');
-  }
+  scalarResults.push(await providerB.embedQuery(`${SENTINELS.inputText}`) === null ? 'null' : 'vector');
+
+  // P-18 synchronous scalar failure (failure 2) — a pipeline that throws
+  // SYNCHRONOUSLY rather than returning a rejected promise. This is the path
+  // the Round-1 MF-14 outer `catch` exists to classify.
+  (providerB as unknown as { pipeline: unknown }).pipeline = () => {
+    throw new Error(`synchronous pipeline failure ${SENTINELS.errorMessage}`);
+  };
+  const syncFailure = await providerB.embedQuery(`${SENTINELS.inputText}`);
 
   return {
     mode: 'census',
-    ok: warm !== null,
+    ok: warm !== null && warmB !== null,
     warmupProducedVector: warm !== null,
     clampProbeLength: Array.isArray(clampProbe) ? clampProbe.length : -1,
+    timedOutReturnedNull: timedOut === null,
     malformedReturnedNull: malformed === null,
+    afterBreakerScalarNull: afterBreakerScalar === null,
+    afterBreakerBatchNull: Array.isArray(afterBreakerBatch) && afterBreakerBatch.every(v => v === null),
+    syncFailureReturnedNull: syncFailure === null,
     scalarResults,
     batchAllNull: Array.isArray(batchResult) && batchResult.every(v => v === null),
     batchLength: Array.isArray(batchResult) ? batchResult.length : -1,
@@ -404,7 +448,12 @@ async function runCensusFallback(): Promise<ChildResult> {
   env.cacheDir = SENTINELS.fakeCachePath;
   env.allowRemoteModels = false;
 
-  const doomed = new NomicEmbeddingProvider('cpu');
+  // 'cuda' rather than 'cpu' deliberately. On win32 `getDeviceChain()` emits
+  // P-01 (the retained-static CUDA notice) and returns a MULTI-device chain
+  // ['webgpu','dml','cpu'], so each failing device also emits P-05
+  // ("trying next") before the exhausted chain reaches P-06. A single-device
+  // 'cpu' chain has no next device and can reach neither.
+  const doomed = new NomicEmbeddingProvider('cuda');
   const result = await doomed.embedDocument(`${SENTINELS.inputText}`);
 
   const resolvedCacheDir = String(env.cacheDir ?? '');

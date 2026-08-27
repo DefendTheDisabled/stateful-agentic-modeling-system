@@ -253,24 +253,30 @@ export function recordAvailabilityTransition(
     // `current >= limit` alone is insufficient: it permits a final append that
     // overshoots the ceiling.
     //
-    // OPEN — AUDIT FINDING SF-01: the ceiling is exact PER PROCESS, not
-    // globally. This is `stat → optional rename → append` with no cross-process
+    // SF-01 — DECIDED by DD-21, not open. The ceiling is exact PER PROCESS, not
+    // globally: this is `stat → optional rename → append` with no cross-process
     // serialization, and every OpenCode process under one XDG config shares this
     // file, so two processes can both observe a pre-limit size and both append.
     //
-    // What still holds is the property §7.4 actually names — NO UNBOUNDED
-    // GROWTH. The overshoot is bounded by (racing processes × 513 bytes) against
-    // a 65,536-byte ceiling, and every process still rotates on the next write.
+    // What holds is the property §7.4 actually names — NO UNBOUNDED GROWTH. The
+    // overshoot is bounded by (racing processes × 513 bytes) against a
+    // 65,536-byte ceiling, and every process still rotates on its next write.
     //
-    // Left unfixed deliberately. A lock would jeopardise two properties §7.4
-    // freezes: item 6 requires every entry point to be TOTAL and never throw
-    // into containment, and this runs on the containment path (§6.9 step 11),
-    // where §6.14 forbids delaying the producing path's safety handling. A
-    // blocking lock would delay containment; a non-blocking one would silently
-    // drop records under contention. Nor is there a lock-free exact fix inside
-    // the frozen contract: appending first and rotating after would bound the
-    // resting size, but §7.4 mandates check-BEFORE-append and calls the
-    // alternative insufficient. Which property to prefer is a CP decision.
+    // DD-21 resolves this in favour of containment-path totality and
+    // non-coordination; no production behaviour change is authorized. The
+    // rationale is NOT that a lock would delay containment — by the time this
+    // runs, §6.9 steps 1–10 have already completed and step 11 is strictly
+    // downstream of them. The real hazard is narrower and worse: a SYNCHRONOUS
+    // lock here would stall the model-owner event loop, the same loop whose
+    // liveness the watchdog and transform depend on (§1.8 limit 4). A
+    // non-blocking lock would instead silently drop records under contention,
+    // breaking §7.4 item 6's unconditional totality.
+    //
+    // Nor is there a lock-free exact fix inside the frozen contract: appending
+    // first and rotating after would bound the resting size, but §7.4 mandates
+    // check-BEFORE-append and calls that alternative insufficient. Changing
+    // which property wins would be a new CP decision, not an implementation
+    // choice.
     const appendBytes = encodedRecordBytes + 1; // the '\n'
     const currentFileBytes = seams.fileBytes(path);
     if (currentFileBytes + appendBytes > EMBEDDING_OPLOG_MAX_BYTES) {
