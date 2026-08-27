@@ -320,8 +320,12 @@ export interface StateEntry {
 
 /**
  * Device selection for embedding inference.
- * - 'auto': try CUDA → DML (Windows) → CPU (cross-platform fallback chain)
- * - 'cuda': NVIDIA CUDA (requires CUDA Toolkit + cuDNN)
+ * - 'auto': WebGPU → DML/CUDA by platform → CPU. Authoritative chain, from
+ *   `getDeviceChain()`: win32 `webgpu → dml → cpu`; linux `webgpu → cuda →
+ *   cpu`; macOS `webgpu → cpu`. CUDA is NOT reachable on Windows through
+ *   `onnxruntime-node`, so the older "CUDA-first" description was wrong on
+ *   every platform (AUDIT FINDING SF-02).
+ * - 'cuda': NVIDIA CUDA (requires CUDA Toolkit + cuDNN; Linux only in practice)
  * - 'webgpu': WebGPU via Dawn (cross-platform GPU — Windows, Linux, macOS)
  * - 'dml': DirectML (Windows only, works with Game Ready drivers)
  * - 'cpu': CPU via ONNX Runtime (always available with AVX2+)

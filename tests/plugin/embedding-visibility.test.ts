@@ -467,16 +467,96 @@ describe('CP-062 §10.9 / V-19 — hook_enabled: false is a stated scope boundar
 // ─── V-23 — frozen text byte-equality ───────────────────────────────────────
 
 describe('CP-062 §12.10 V-23 — frozen text is byte-exact', () => {
-  test('all four instruction texts are byte-identical to their constants', () => {
-    const expected: Array<[('primary' | 'delegated'), ('replace_realm' | 'may_self_clear')]> = [
+  // AUDIT FINDING MF-13 — an INDEPENDENT byte-equality gate.
+  //
+  // This test previously read:
+  //     expect(selectInstructionText(role, recovery))
+  //       .toBe(FROZEN_INSTRUCTION_TEXTS[`${role}:${recovery}`]);
+  // The selector RETURNS that constant, so it compared a value to itself: a
+  // same-source tautology. Any drift in a constant would move expected and
+  // actual together and the test would still pass. The toast payloads were
+  // never compared to CP text at all — only count, freeze state, variant and
+  // duration were checked.
+  //
+  // The literals below are transcribed from the controlling CP (§6.12's four
+  // frozen instruction texts, §6.14's three frozen toast payloads), NOT
+  // imported from the module under test. That is what makes this a regression
+  // gate: a one-character drift in a shipped constant now fails here.
+  //
+  // The auditor independently confirmed the shipped values match the CP 7/7,
+  // so these are expected to pass today — the defect was the missing oracle,
+  // not wrong text.
+  const CP_INSTRUCTION_TEXTS: Record<string, string> = {
+    'primary:replace_realm':
+      '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project. Keyword/FTS retrieval is unaffected and remains available. This condition will not clear on its own; it ends when this OpenCode/Bun process is replaced. Tell the user once, briefly, then continue the work in progress. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
+    'primary:may_self_clear':
+      '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: an embedding operation has not settled. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own if the operation settles. Tell the user once, briefly, then continue the work in progress. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
+    'delegated:replace_realm':
+      '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project. Keyword/FTS retrieval is unaffected and remains available. This condition will not clear on its own; it ends when this OpenCode/Bun process is replaced. Note it in your ordinary return to the agent that called you, and otherwise continue your assigned work. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
+    'delegated:may_self_clear':
+      '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: an embedding operation has not settled. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own if the operation settles. Note it in your ordinary return to the agent that called you, and otherwise continue your assigned work. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
+  };
+
+  const CP_TOAST_PAYLOADS: Record<string, { title: string; message: string }> = {
+    'entered:replace_realm': {
+      title: 'SAMS: semantic embeddings unavailable',
+      message: 'Semantic embeddings are currently unavailable in an affected OpenCode process for this project. Keyword/FTS retrieval remains available. This will not clear on its own; recovery is replacement of that process.',
+    },
+    'entered:may_self_clear': {
+      title: 'SAMS: semantic embeddings unavailable',
+      message: 'An embedding operation has not settled in an affected OpenCode process for this project, so semantic embeddings are currently unavailable there. Keyword/FTS retrieval remains available. This may clear on its own if the operation settles.',
+    },
+    'escalated:replace_realm': {
+      title: 'SAMS: embedding fault is now terminal',
+      message: 'The stalled embedding operation previously reported in an affected OpenCode process for this project has been classified as a terminal fault. It will no longer clear on its own; recovery is replacement of that process. Keyword/FTS retrieval remains available.',
+    },
+  };
+
+  test('all four instruction texts are byte-identical to the CP literals', () => {
+    const cases: Array<[('primary' | 'delegated'), ('replace_realm' | 'may_self_clear')]> = [
       ['primary', 'replace_realm'],
       ['primary', 'may_self_clear'],
       ['delegated', 'replace_realm'],
       ['delegated', 'may_self_clear'],
     ];
     expect(Object.keys(FROZEN_INSTRUCTION_TEXTS)).toHaveLength(4);
-    for (const [role, recovery] of expected) {
-      expect(selectInstructionText(role, recovery)).toBe(FROZEN_INSTRUCTION_TEXTS[`${role}:${recovery}`]);
+    for (const [role, recovery] of cases) {
+      const key = `${role}:${recovery}`;
+      // Independent literal on the right-hand side — never the module's own
+      // constant, which is what made the previous version vacuous.
+      expect(selectInstructionText(role, recovery)).toBe(CP_INSTRUCTION_TEXTS[key]);
+    }
+  });
+
+  test('all three toast payloads are byte-identical to the CP literals', () => {
+    const selectors = ['entered:replace_realm', 'entered:may_self_clear', 'escalated:replace_realm'] as const;
+    expect(Object.keys(FROZEN_TOAST_PAYLOADS)).toHaveLength(3);
+    for (const selector of selectors) {
+      const shipped = FROZEN_TOAST_PAYLOADS[selector];
+      const cp = CP_TOAST_PAYLOADS[selector]!;
+      // Widened statically only. MF-12 made `FrozenToastPayload` a union of the
+      // three literal payloads, so `shipped.title` is a literal type and will
+      // not compare against an arbitrary `string` without this. The runtime
+      // comparison is unchanged and still byte-exact — nothing is weakened.
+      expect(shipped.title as string).toBe(cp.title);
+      expect(shipped.message as string).toBe(cp.message);
+      // The frozen host-schema fields §6.14 fixes alongside the text.
+      expect(shipped.variant).toBe('warning');
+      expect(shipped.duration).toBe(8000);
+    }
+  });
+
+  test('every instruction text carries the explicit negative clause', () => {
+    // §6.12: the prohibition is part of the frozen text, not a convention.
+    // §11.3 item 34 makes an instruction to act a hard failure.
+    for (const text of Object.values(CP_INSTRUCTION_TEXTS)) {
+      expect(text).toContain('Do not investigate, restart anything, change configuration, call tools, or write state');
+    }
+    for (const role of ['primary', 'delegated'] as const) {
+      for (const recovery of ['replace_realm', 'may_self_clear'] as const) {
+        expect(selectInstructionText(role, recovery))
+          .toContain('Do not investigate, restart anything, change configuration, call tools, or write state');
+      }
     }
   });
 

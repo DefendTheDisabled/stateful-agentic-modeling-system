@@ -105,7 +105,15 @@ export const JOURNAL_SIZE_LIMIT = 67108864;
 /** Embedding dimensions for nomic-embed-text-v1.5 (§3.9) */
 export const EMBEDDING_DIMENSIONS = 768;
 
-/** Default embedding device — auto-detect best available (CUDA → DML → CPU) */
+/**
+ * Default embedding device — auto-detect best available:
+ * WebGPU → DML/CUDA by platform → CPU.
+ *
+ * Authoritative chain, from `getDeviceChain()`: win32 `webgpu → dml → cpu`;
+ * linux `webgpu → cuda → cpu`; macOS `webgpu → cpu`. The older "CUDA → DML →
+ * CPU" description was wrong on every platform — CUDA is not reachable on
+ * Windows through `onnxruntime-node` at all (AUDIT FINDING SF-02).
+ */
 export const DEFAULT_EMBEDDING_DEVICE = 'auto' as const;
 
 /** Session considered inactive after this duration (§3.16, Appendix B) */

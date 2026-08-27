@@ -41,6 +41,7 @@ import {
 } from '../constants.js';
 import { MockEmbeddingProvider, createEmbeddingProvider } from '../write/embedding.js';
 import {
+  EmbeddingHealthIncompatibleError,
   isFrozenToastPayload,
   registerToastAdapter,
   validateEmbeddingHealthSingleton,
@@ -1368,11 +1369,30 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
       projectPath: input.directory ?? process.cwd(),
     });
   } catch (err) {
-    samsDebug.error('plugin', 'Plugin initialization FAILED', {
-      error: err instanceof Error ? err.message : String(err),
-      stack: err instanceof Error ? err.stack?.split('\n').slice(0, 5).join(' | ') : undefined,
-      directory: input.directory,
-    });
+    // AUDIT FINDING SF-03 — CP-062 added a throw path into this PRE-EXISTING
+    // general startup catch, which logs a raw message, a stack slice, and the
+    // project directory. Under SAMS debug — precisely the privacy-child
+    // configuration — a V-22 incompatible-health failure would therefore write
+    // an absolute source stack and the project path into the SAMS log
+    // (§11.3 item 15; §16.1 criterion 23).
+    //
+    // The health path takes a typed, content-free diagnostic instead. Every
+    // other startup error keeps the existing diagnostic unchanged: CP-062 must
+    // not broaden its footprint into unrelated startup behaviour, and the raw
+    // detail is genuinely useful for the failures that predate this CP.
+    //
+    // The rethrow is preserved either way — V-22 requires initialization to
+    // FAIL loudly, before any provider is constructed. The loud failure is the
+    // report; the log line is not.
+    if (err instanceof EmbeddingHealthIncompatibleError) {
+      samsDebug.error('plugin', 'embedding_health_singleton_incompatible');
+    } else {
+      samsDebug.error('plugin', 'Plugin initialization FAILED', {
+        error: err instanceof Error ? err.message : String(err),
+        stack: err instanceof Error ? err.stack?.split('\n').slice(0, 5).join(' | ') : undefined,
+        directory: input.directory,
+      });
+    }
     throw err;
   }
 
