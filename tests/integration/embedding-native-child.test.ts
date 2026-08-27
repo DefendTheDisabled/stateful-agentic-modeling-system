@@ -192,7 +192,7 @@ function readIsolatedSamsLogs(): { files: string[]; content: string } {
 
 // ─── Children are spawned once and memoised; model loads are ~15s each ───────
 
-let runsPromise: Promise<Record<ChildMode, ChildRun>> | null = null;
+let runsPromise: Promise<Record<PrivacyChildMode, ChildRun>> | null = null;
 let oplogLinesBeforeChildren = 0;
 let oplogLinesAfterChildren = 0;
 
@@ -204,7 +204,15 @@ function countOplogLines(): number {
   return readFileSync(path, 'utf8').split('\n').filter(line => line.length > 0).length;
 }
 
-function getRuns(): Promise<Record<ChildMode, ChildRun>> {
+/**
+ * The four modes THIS proof spawns. Deliberately narrower than `ChildMode`:
+ * MF-11 added a `heartbeat` mode to the shared fixture, and keying this on the
+ * full union would demand a heartbeat child the privacy proof neither runs nor
+ * wants (it is opt-in hardware, §12.8).
+ */
+type PrivacyChildMode = 'positive' | 'guarded' | 'census' | 'census-fallback';
+
+function getRuns(): Promise<Record<PrivacyChildMode, ChildRun>> {
   runsPromise ??= (async () => {
     stageModelCache();
     oplogLinesBeforeChildren = countOplogLines();

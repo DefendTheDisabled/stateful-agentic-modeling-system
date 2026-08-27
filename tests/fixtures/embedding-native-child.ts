@@ -108,7 +108,7 @@ export const FORBIDDEN_TENSOR_MARKERS = [
   'token_type_ids',
 ] as const;
 
-export type ChildMode = 'positive' | 'guarded' | 'census' | 'census-fallback';
+export type ChildMode = 'positive' | 'guarded' | 'census' | 'census-fallback' | 'heartbeat';
 
 export interface ChildResult {
   mode: ChildMode;
@@ -406,6 +406,67 @@ async function runCensusFallback(): Promise<ChildResult> {
   };
 }
 
+// ─── Mode 5: opt-in CPU heartbeat observation (§12.8, MF-11) ────────────────
+
+/**
+ * Records event-loop heartbeat gaps around REAL CPU construction, warmup and
+ * inference (§12.8, §10.3's eighth active surface).
+ *
+ * This is OBSERVATION ONLY. §12.8 is explicit that it "demonstrates observed
+ * scheduling only and cannot prove cancellation/timer guarantees", and §10.3
+ * adds "no cancellation assertion". So this reports what it saw and asserts
+ * nothing about what a timer WILL do — §16.1 criterion 27.
+ *
+ * Mechanism: a short interval samples wall-clock deltas. Native ORT work blocks
+ * the JavaScript event loop, so a blocked interval shows up as a gap larger
+ * than its period. Gaps are reported as bounded integers only — no content, no
+ * absolute timestamps beyond durations.
+ */
+async function runHeartbeat(): Promise<ChildResult> {
+  const period = 10;
+  const gaps: number[] = [];
+  let last = Date.now();
+  const timer = setInterval(() => {
+    const now = Date.now();
+    gaps.push(now - last);
+    last = now;
+  }, period);
+  // Never hold the process open on the observer itself.
+  (timer as unknown as { unref?: () => void }).unref?.();
+
+  const phases: string[] = [];
+  let dimensions = -1;
+  try {
+    const { NomicEmbeddingProvider } = await import('../../src/write/embedding.js');
+    const provider = new NomicEmbeddingProvider('cpu');
+
+    // Construction + warmup happen inside the first public call.
+    const warm = await provider.embedDocument('heartbeat warmup');
+    if (warm !== null) { phases.push('construction', 'warmup'); dimensions = warm.length; }
+
+    const inferred = await provider.embedQuery('heartbeat inference');
+    if (inferred !== null) phases.push('inference');
+  } finally {
+    clearInterval(timer as unknown as ReturnType<typeof setInterval>);
+  }
+
+  const maxGap = gaps.length > 0 ? Math.max(...gaps) : 0;
+  const overPeriod = gaps.filter(gap => gap > period * 4).length;
+
+  return {
+    mode: 'heartbeat',
+    // The probe is meaningful only if real work actually ran.
+    ok: phases.length === 3 && dimensions === 768,
+    phasesCompleted: phases,
+    dimensions,
+    samplePeriodMs: period,
+    sampleCount: gaps.length,
+    // Reported, never bounded by an assertion: §12.8 forbids a timer guarantee.
+    observedMaxGapMs: maxGap,
+    observedGapsOverFourPeriods: overPeriod,
+  };
+}
+
 // ─── Entrypoint ─────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
@@ -418,6 +479,7 @@ async function main(): Promise<void> {
     else if (mode === 'guarded') result = await runGuarded();
     else if (mode === 'census') result = await runCensus();
     else if (mode === 'census-fallback') result = await runCensusFallback();
+    else if (mode === 'heartbeat') result = await runHeartbeat();
     else throw new Error(`unknown SAMS_CHILD_MODE: ${String(mode)}`);
     emit(result);
     process.exit(result.ok ? 0 : 1);

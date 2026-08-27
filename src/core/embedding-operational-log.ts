@@ -252,6 +252,25 @@ export function recordAvailabilityTransition(
     // string length, and is evaluated BEFORE the append. Testing
     // `current >= limit` alone is insufficient: it permits a final append that
     // overshoots the ceiling.
+    //
+    // OPEN — AUDIT FINDING SF-01: the ceiling is exact PER PROCESS, not
+    // globally. This is `stat → optional rename → append` with no cross-process
+    // serialization, and every OpenCode process under one XDG config shares this
+    // file, so two processes can both observe a pre-limit size and both append.
+    //
+    // What still holds is the property §7.4 actually names — NO UNBOUNDED
+    // GROWTH. The overshoot is bounded by (racing processes × 513 bytes) against
+    // a 65,536-byte ceiling, and every process still rotates on the next write.
+    //
+    // Left unfixed deliberately. A lock would jeopardise two properties §7.4
+    // freezes: item 6 requires every entry point to be TOTAL and never throw
+    // into containment, and this runs on the containment path (§6.9 step 11),
+    // where §6.14 forbids delaying the producing path's safety handling. A
+    // blocking lock would delay containment; a non-blocking one would silently
+    // drop records under contention. Nor is there a lock-free exact fix inside
+    // the frozen contract: appending first and rotating after would bound the
+    // resting size, but §7.4 mandates check-BEFORE-append and calls the
+    // alternative insufficient. Which property to prefer is a CP decision.
     const appendBytes = encodedRecordBytes + 1; // the '\n'
     const currentFileBytes = seams.fileBytes(path);
     if (currentFileBytes + appendBytes > EMBEDDING_OPLOG_MAX_BYTES) {
