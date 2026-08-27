@@ -1,0 +1,197 @@
+# SAMS - Embedding Incident Containment (Developer Contract)
+Author: Partner-Opus 2026-08-27T05:47-05:00
+
+---
+
+## Purpose
+
+Developer-facing contract for the WebGPU embedding containment and visibility path (CP-062). This is a **research/design source for developers working on SAMS**, not a runtime template and not an installed prompt or skill asset. Operator procedures live in the parent staging runbook of the same name.
+
+Read this before changing anything under `src/write/embedding*.ts`, `src/core/embedding-health.ts`, or `src/core/embedding-operational-log.ts`.
+
+---
+
+## 1. The problem this contains
+
+On 2026-07-13 Windows reset the NVIDIA graphics stack and the embedding runtime rejected the next operation with `[Device] is lost`. Three separate things went wrong:
+
+1. **The failure was unsafe to continue from.** The installed ONNX Runtime has a confirmed defect in which releasing a broken session can deadlock the process, so calling in again - or merely tidying up - risks a hang rather than an error.
+2. **The failure leaked private data.** The model library printed the full contents of what was being embedded into the terminal.
+3. **The failure was silent.** Every search quietly fell back to keyword matching for the remaining life of that process, and nothing said so.
+
+The third is the one most easily underrated. A crash announces itself; this does not.
+
+### The leak mechanism, established from source
+
+The dump is emitted by the bundled model session's error path in `dist/transformers.node.mjs`:
+
+```js
+logger.error("Inputs given to model:", formatted);
+```
+
+`logger.error` is gated by `if (env.logLevel <= LogLevel.ERROR)`, and the library's own comment reads *"Only suppressed when logLevel is NONE."* `LogLevel.ERROR` is `40`; `LogLevel.NONE` is `50`.
+
+**Pre-CP SAMS set `hfEnv.logLevel = 40`** - exactly the level at which the dump fires. That is the mechanism, not an inference. The payload contains tokenized `input_ids` as a `BigInt64Array`, which is recoverable to the original plaintext through the tokenizer, so it is genuine user-content exposure.
+
+---
+
+## 2. Architecture
+
+### 2.1 The realm guard (`write/embedding-process-guard.ts`)
+
+One in-memory object owned by the JavaScript realm that loads the model, stored at `Symbol.for('dtd.sams.embedding-realm-guard.v1')` so duplicate module resolution inside one realm cannot split it. Its descriptor/version is deliberately distinct from CP-061's `dtd.sams.runtime-readiness.v1`; an incompatible existing value is a fail-closed generic-null condition, never replaced or merged.
+
+State machine:
+
+```
+unconfigured -> idle -> owned(operationToken) -> idle | terminal(reason)
+```
+
+`terminal(reason)` is absorbing.
+
+**The guard is realm-local, not process-global.** It does not coordinate another Worker, another OS process, or another realm. Do not describe it as process-global.
+
+### 2.2 One owner at a time
+
+Exactly one admitted factory/inference operation owns the realm. Every concurrent non-owner returns existing null/all-null **immediately** rather than queueing or joining - including a foreground query arriving behind slow background work. This is a deliberate safety-over-availability change; CP-062 adds no queue, scheduler, or priority repair.
+
+**Admission precedes every mutating breaker query, `getPipeline()`, initialization-promise join, payload-bearing wait, factory, and `pipe(...)` call.** A busy or terminal caller must not touch `consecutiveFailures` or `disabledUntil`.
+
+One public batch call holds **one** token across planning, every recursive max-buffer split, every sequential sub-batch promise, and final assembly. Never release and re-acquire between sub-batches; never dispatch sub-batches concurrently.
+
+### 2.3 The classifier
+
+WebGPU-only, finite, bounded, and safe-access. The gate is true only for a construction/warmup attempt whose `attemptedDevice === 'webgpu'`, or inference on a pipeline whose bound active device is `webgpu`. CPU/DML/CUDA/unknown context is generic **even if the text contains a signal**.
+
+Eight literal signals in fixed order: `[Device] is lost`, `WebGPU device lost`, `DXGI_ERROR_DEVICE_HUNG`, `DXGI_ERROR_DEVICE_REMOVED`, `DXGI_ERROR_DEVICE_RESET`, `0x887A0005`, `0x887A0006`, `0x887A0007`.
+
+Traversal is bounded: depth 0-4, 2,048 UTF-16 units per field, 8,192 aggregate, identity-tracked cycle detection, and exactly three guarded reads per node (`name`, `message`, `cause`). Never enumerate, spread, serialize, coerce, or call `String(error)`. A throwing or revoked getter makes only that field absent.
+
+**Widening by case-folding, normalization, trimming, tokenization, or cross-field concatenation is prohibited.** Adding a signal requires evidence, a reviewed in-place CP revision, and fixtures - see the classifier-evolution procedure in CP-062 §6.8.
+
+### 2.4 Terminal response - zero release
+
+On the first classified WebGPU rejection: transition to `terminal(webgpu_device_lost)`, prune dead weak entries, promote every still-live concrete pipeline **plus the current operation's direct strong reference** into permanent retention, fence all metadata, reject late publication, absorb the rejection, and return null/all-null.
+
+**SAMS calls zero `dispose()`, zero `release()`, and uses no `FinalizationRegistry`.** This is the whole point: the installed runtime can deadlock on release of a broken session. Recovery is process replacement, which an operator can actually do.
+
+Healthy operation carries **no** guard-owned strong pipeline lifetime - `liveGenerations` holds `WeakRef`s plus allowlisted metadata only. Strong retention begins only at terminal transition.
+
+### 2.5 The ownership watchdog
+
+Realm ownership can become permanently unresolved in three phases, and only one had any observation point:
+
+| Phase | Existing deadline |
+|---|---|
+| `factory` | none |
+| `warmup` | none |
+| `inference` | the existing public timeout |
+
+Because construction is where model download and first session creation happen, the uncovered phases are not the rare ones.
+
+There is exactly **one** guard-owned, `unref()`-ed watchdog **slot** holding at most one live handle. It is armed at token acquisition at `EMBEDDING_INIT_UNAVAILABLE_MS`, and its only reschedule is a **shortening**:
+
+```
+candidate_due = (inference timeout instant) + EMBEDDING_STALL_UNAVAILABLE_MS
+effective_due = min(current_due, candidate_due)
+```
+
+Replacement happens **if and only if** `candidate_due < current_due`, and always **clear-before-set**. The slot persists; the handle object does not - `clearTimeout` then `setTimeout` necessarily yields a different handle, so **never assert `oldHandle === newHandle`**, in implementation or test. The invariant that holds is *at most one live handle at any instant*.
+
+The callback captures exactly one value at arming: an immutable `epoch`. Every operational fact is read live. Epoch equality is checked **first**, because once a superseded callback is queued, live state is identical for the stale and current callbacks and nothing readable at call time can distinguish them.
+
+**This is a notification deadline, not an operation deadline.** The watchdog cancels nothing, releases nothing, counts no breaker failure, and never changes what the caller receives. A factory operation still has no initialization *timeout*.
+
+### 2.6 The availability condition (`core/embedding-health.ts`)
+
+Realm-singleton at `Symbol.for('dtd.sams.embedding-health.v1')`. It lives in `core/` so `plugin/system-instructions.ts` can read it without importing from `write/`; the guard writes to it and there is no import cycle.
+
+The transition API owns claim atomicity:
+
+```
+enterUnavailable(reason, token?, generation?, detail?)
+  -> { transition: 'entered' | 'escalated' | 'unchanged', episodeEpoch, toastClaimed }
+```
+
+State update **and** toast-claim decision happen in one synchronous operation, so two racing producers - terminal containment and a watchdog callback - cannot both claim a dispatch. The health module invokes the registered adapter itself; **producers never dispatch and never select a payload**.
+
+Closed reason set: `terminal_device_loss` (absorbing) and `ownership_stall` (clears on settlement). **No realm-lifetime latch exists** - unavailability is keyed to the current operation token and generation, so a later stall in the same process opens a new episode.
+
+An incompatible singleton **fails plugin initialization loudly**, before provider construction. That is a broken deployment, not a degradation to report gracefully, and no toast or operational record is promised in that state.
+
+### 2.7 Frozen initialization order
+
+```
+(1) construct + register the toast adapter
+(2) validate the health singleton
+(3) construct the embedding provider
+```
+
+Any other order permits a health failure or a first transition before the adapter exists.
+
+**Implementation note that no component can infer:** the adapter takes its client from `input.client` in `samsPlugin`, **not** from `SAMSPluginState`. That field is `null` until after `initializePlugin` returns, so sourcing it there makes the frozen order unsatisfiable.
+
+---
+
+## 3. Privacy contract
+
+Embedding diagnostics may contain only closed enumerations, opaque realm-local IDs, finite model/device facts, counts, and bounded duration buckets. **Forbidden:** raw message/name/stack/cause, raw error objects or `Record<string, unknown>` spreads, input/token/tensor/vector data, filesystem paths, environment or config contents, and message fingerprints or hashes - deterministic or otherwise.
+
+Before every factory and every warmup/scalar/batch/sub-batch `pipe(...)`:
+
+1. verify the exact bound Transformers and directly imported `onnxruntime-node` module objects;
+2. verify runtime-bundle integrity evidence;
+3. set `hf.env.logLevel = LogLevel.NONE` from that exact module instance;
+4. read back `hf.env.logLevel === LogLevel.NONE`;
+5. independently read back `boundOrtModule.env.logLevel === 'fatal'`;
+6. on any failure, invoke no factory or pipe and account exactly one failure for the already-admitted operation.
+
+This is module-instance-global mutation, not per-invocation isolation. The immediate checks detect pre-call drift but cannot observe a mid-operation mutator, so the guarantee rests on the full-operation exclusivity census - which any OpenCode build, plugin set, loader, dependency lock, or runtime-bundle change **invalidates**.
+
+### A runtime hazard worth knowing
+
+`onnxruntime-common` is resident **twice** in one realm - an ESM instance and a CJS instance, with separate `env` objects and separate `Tensor` classes. `ortNode.env` is the CJS one; the ESM instance is inert for logging. Two consequences:
+
+- do not write identity checks that assume a single ORT Common;
+- any `instanceof Tensor` check crossing the ESM/CJS boundary will fail. Nothing exercises that path today, but it is a real hazard in the graph.
+
+---
+
+## 4. Testing this subsystem
+
+All tests run through CP-064's supervised entrypoint: `bun run test -- <selectors>` or `bun run test`. **Raw `bun test` fails closed.** Never patch the harness under CP-062 authority.
+
+### The paired privacy oracle
+
+Absence of a leak proves nothing unless the leak path executed. The proof is therefore **paired**:
+
+- a **positive control** imports only the public package export, sets `ERROR`, forces the bundled catch through a narrow session-run seam, and proves the harness *sees* the dump;
+- a **guarded child** drives the same seam through the SAMS provider, mutates the bound module to `ERROR` immediately beforehand, and proves the guard re-asserts `NONE` and ORT `'fatal'` and that nothing is emitted.
+
+Measured: positive control 815 bytes carrying `Inputs given to model` plus `BigInt64Array` token IDs; guarded child **0 bytes** with the seam proven to have run.
+
+### Capture must not be in-process
+
+**The child never inspects its own output.** Three in-process capture instruments were built and all three returned false negatives on a live leak:
+
+- a `console.error` hook that serialized its arguments **threw** on the BigInt tensor payload - it died on the exact object it existed to detect;
+- a `process.stderr.write` hook captured **zero bytes**, because Bun's console writes to fd 2 natively and bypasses the JS property.
+
+Capture the child's raw stdout/stderr from the parent, and have the seam report on a **different channel** (stdout) from the leak (stderr) so a clean result cannot be vacuous.
+
+### A recurring test-instrument failure worth internalizing
+
+Seven instrument defects arose while building this subsystem and every one was the same shape: **a text-proximity heuristic standing in for a structural claim.** Examples that actually occurred - a source scan matching a term inside the doc comment that disclaims it; a fixed-width window after `constructor(` that overshot its closing brace; a whole-file scan asserting a property that is really a claim about the diff; an assertion on a field the type does not have, which compared `undefined` and could never fail.
+
+The durable fix is to **calibrate the instrument before trusting its result**: pass a positive case and a confusable negative through the same path and require opposite results. `tsc --noEmit` is part of that gate - Bun's runner does not typecheck, so an assertion on a non-existent field passes silently.
+
+---
+
+## 5. Residual limits - stated, not hidden
+
+- **A blocked event loop defeats everything.** If native code blocks the loop, neither the watchdog, nor the transform, nor the toast can run. This is a coverage boundary, not a covered case, and no test asserts otherwise.
+- **Construction rejection before a pipeline is returned** leaves SAMS with no object to register, retain, or control.
+- **A weak target already collected** at terminal transition can only be recorded as no longer controllable.
+- **Another Worker/process/realm bypasses terminal state**, because the guard does not coordinate them. Operator recovery must ensure the poisoned OS process is gone before replacement.
+- **`hook_enabled: false`** disables system-instruction surfacing. The search metadata, toast, and operational log remain; instruction coverage is **not** promised there.
+- **`EMBEDDING_INIT_UNAVAILABLE_MS` is provisional** pending a cold-start measurement, and is labelled so wherever it appears.

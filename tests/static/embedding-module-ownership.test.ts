@@ -20,6 +20,7 @@
  */
 
 import { describe, test, expect } from 'bun:test';
+import { createHash } from 'node:crypto';
 import { readdirSync, existsSync, readFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -211,5 +212,133 @@ describe('CP-062 §12.5 — durable static import/resolution census', () => {
     for (const value of [process.env.HOME, process.env.USERPROFILE, process.env.XDG_CONFIG_HOME]) {
       if (value) expect(evidence).not.toContain(value);
     }
+  });
+});
+
+// ─── V-21 — no Group-B-shaped mechanism (§12.10, §11.3 item 38) ─────────────
+
+/**
+ * The three source files CP-062 CREATED. Whole-file scanning is sound only
+ * here: for the eight pre-existing files CP-062 modified, a whole-file scan
+ * tests their entire history rather than what this CP added.
+ */
+const CP062_CREATED_SOURCES = [
+  join('src', 'core', 'embedding-health.ts'),
+  join('src', 'core', 'embedding-operational-log.ts'),
+  join('src', 'write', 'embedding-process-guard.ts'),
+] as const;
+
+/** Every agent-reachable tool at baseline 0728e601. CP-062 adds none (§10.8). */
+const FROZEN_TOOL_NAMES = [
+  'sams_write', 'sams_update', 'sams_supersede', 'sams_merge', 'sams_sql',
+  'sams_rate_retrieval', 'sams_search', 'sams_get_state', 'file_search',
+  'session_list', 'session_read', 'session_search', 'session_info',
+] as const;
+
+/** Every registered hook at baseline 0728e601. CP-062 registers none (§10.8). */
+const FROZEN_HOOK_KEYS = [
+  'tool', 'config', 'event',
+  'experimental.chat.system.transform',
+  'experimental.chat.messages.transform',
+  'experimental.session.compacting',
+] as const;
+
+describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
+  test('MIGRATIONS is byte-identical and still exactly ten versions', () => {
+    const source = readFileSync(join(SRC_ROOT, 'core', 'migrations.ts'), 'utf8');
+    // Pinned digest: core/migrations.ts is a hard non-edit (§10.2, §10.8) and
+    // is unchanged from baseline 0728e601. A legitimate future migration must
+    // update this pin deliberately rather than drift silently.
+    expect(createHash('sha256').update(source, 'utf8').digest('hex'))
+      .toBe('c90ce2fdfafc3987bcc76d5301da3f7c65424ce905f5e73693052c77cbfc8910');
+    const versions = [...source.matchAll(/version:\s*(\d+)/gu)].map(m => Number(m[1]));
+    expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    expect(versions).not.toContain(11);
+  });
+
+  test('schema.ts is byte-identical - no new table, index, or trigger', () => {
+    const source = readFileSync(join(SRC_ROOT, 'core', 'schema.ts'), 'utf8');
+    expect(createHash('sha256').update(source, 'utf8').digest('hex'))
+      .toBe('24d14b556ec2f2ca098f0c814c2ab07d872b4c695ff15426a6211548e365f926');
+  });
+
+  test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {
+    // SCOPING, stated because an earlier version of this test got it wrong:
+    // V-21's claim is that CP-062 INTRODUCED no such mechanism. That is a claim
+    // about what this CP ADDED, not about the entire contents of every file it
+    // touched. Scanning all eleven active sources flagged `config.ts` (its own
+    // pre-existing DDL), `index.ts` (its legitimate OPENCODE_DB *read* for
+    // session indexing) and `tools.ts` (SAMS's own INSERTs) — none of which
+    // CP-062 wrote. Whole-file scanning is valid only for files CP-062 created.
+    for (const file of CP062_CREATED_SOURCES) {
+      const code = codeOnly(readFileSync(join(PACKAGE_ROOT, file), 'utf8'));
+      expect({ file, ddl: /CREATE\s+(TABLE|INDEX|TRIGGER|VIEW)/iu.test(code) })
+        .toEqual({ file, ddl: false });
+      expect({ file, hostDb: /opencode\.db|OPENCODE_DB/u.test(code) })
+        .toEqual({ file, hostDb: false });
+    }
+  });
+
+  test('the message surface is untouched - no part appended to any message', () => {
+    // plugin/message.ts is a §10.2 non-edit and the only surface that could
+    // append a part to a host message.
+    const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
+    expect(createHash('sha256').update(source, 'utf8').digest('hex'))
+      .toBe('ef740d72294b1356f8cd6bdad14afc714fc593cff18d47db0d1a9aba6b09b073');
+  });
+
+  test('the registered hook set is frozen - none added', () => {
+    const code = codeOnly(readFileSync(join(SRC_ROOT, 'plugin', 'index.ts'), 'utf8'));
+    const keys = [...code.matchAll(/^\s{4}('experimental\.[\w.]+'|tool|config|event|auth)\s*:/gmu)]
+      .map(m => m[1].replace(/'/gu, '')).sort();
+    // Equality against a non-empty frozen set is self-calibrating: a broken
+    // extractor yields [] and fails rather than passing vacuously.
+    expect(keys).toEqual([...FROZEN_HOOK_KEYS].sort());
+  });
+
+  test('the new CP-062 modules register no hook and append no message part', () => {
+    const newModules = [
+      join('src', 'core', 'embedding-health.ts'),
+      join('src', 'core', 'embedding-operational-log.ts'),
+      join('src', 'write', 'embedding-process-guard.ts'),
+    ];
+    for (const file of newModules) {
+      const code = codeOnly(readFileSync(join(PACKAGE_ROOT, file), 'utf8'));
+      expect({ file, hook: /experimental\.chat|\.transform\s*[:=]|registerHook/u.test(code) })
+        .toEqual({ file, hook: false });
+      expect({ file, part: /parts\.push|message\.parts|appendPart/u.test(code) })
+        .toEqual({ file, part: false });
+    }
+  });
+
+  test('the agent-reachable tool set is frozen - none added', () => {
+    const code = codeOnly(readFileSync(join(SRC_ROOT, 'plugin', 'tools.ts'), 'utf8'));
+    const names = [...code.matchAll(/^\s*tools\.(\w+)\s*=/gmu)].map(m => m[1]).sort();
+    expect(names).toEqual([...FROZEN_TOOL_NAMES].sort());
+  });
+
+  test('no new config key was introduced', () => {
+    const code = codeOnly(readFileSync(join(SRC_ROOT, 'plugin', 'config.ts'), 'utf8'));
+    // CP-062 adds no config key of any kind (§10.8). Its vocabulary must not
+    // appear as a configuration surface.
+    for (const forbidden of ['embedding_unavailable', 'oplog', 'toast', 'availability', 'watchdog']) {
+      expect({ forbidden, present: code.includes(forbidden) }).toEqual({ forbidden, present: false });
+    }
+  });
+
+  test('CP-062 persists no incident record, ledger, or quarantine state', () => {
+    // Same scoping rule as above: only files CP-062 created. The visibility
+    // path writes exactly one thing anywhere — the content-free operational
+    // log — and it is a FILE, not a database row.
+    for (const file of CP062_CREATED_SOURCES) {
+      const code = codeOnly(readFileSync(join(PACKAGE_ROOT, file), 'utf8'));
+      const groupB = /INSERT\s+INTO|incident_record|attempt_ledger|quarantine|reconcile[A-Z]/u.test(code);
+      expect({ file, groupB }).toEqual({ file, groupB: false });
+    }
+    // And the one persisted artefact is a bounded file under the SAMS log root.
+    const oplog = codeOnly(readFileSync(
+      join(SRC_ROOT, 'core', 'embedding-operational-log.ts'), 'utf8'));
+    expect(oplog.includes('SAMS_LOG_ROOT')).toBe(true);
+    expect(/Database|db\.(prepare|run|exec)/u.test(oplog)).toBe(false);
   });
 });

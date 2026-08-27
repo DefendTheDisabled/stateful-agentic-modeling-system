@@ -434,6 +434,37 @@ describe('Search with embedding provider', () => {
 
     expect(result.results.length).toBeGreaterThan(0);
   });
+
+  // CP-062 §10.4 preservation. The case above passes a null PROVIDER, i.e. none
+  // is configured. CP-062's actual degradation mode is different and was not
+  // covered: the provider is PRESENT and live, and returns null/all-null under
+  // realm-busy, realm-terminal, or ownership-stall conditions. State search must
+  // omit the vector path and still return lexical/FTS results.
+  test('CP-062: a present-but-degraded provider still returns lexical/FTS results', async () => {
+    const degraded: EmbeddingProvider = {
+      dimensions: 768,
+      modelId: 'cp062-degraded-fixture',
+      embedDocument: async () => null,
+      embedQuery: async () => null,
+    };
+
+    const result = await hybridSearch(db, {
+      query: 'depositions',
+      max_results: 5,
+      include_scoring: true,
+    }, degraded);
+
+    expect(result.results.length).toBeGreaterThan(0);
+    // Substantive, not vacuous. An earlier version asserted
+    // `r.match_type !== 'vector'`, but SearchResult has no `match_type` — that
+    // field belongs to FileSearchResult — so the comparison was
+    // `undefined !== 'vector'`, trivially true and incapable of failing. Bun
+    // does not typecheck, so it passed; only `tsc --noEmit` caught it.
+    // `vector_contribution` is the real signal that the vector branch was omitted.
+    for (const entry of result.results) {
+      expect(entry.scoring_breakdown?.vector_contribution ?? 0).toBe(0);
+    }
+  });
 });
 
 describe('Search result fields', () => {

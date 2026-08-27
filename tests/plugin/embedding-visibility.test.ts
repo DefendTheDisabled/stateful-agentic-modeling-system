@@ -437,6 +437,22 @@ describe('CP-062 §10.9 / V-19 — hook_enabled: false is a stated scope boundar
     expect(initAt).toBeGreaterThan(registerAt);
   });
 
+  test('step 19: the stale CUDA-first auto chain is corrected in both comments', () => {
+    // The chain is WebGPU-first and platform-dependent (getDeviceChain):
+    // win32 webgpu->dml->cpu, linux webgpu->cuda->cpu, macOS webgpu->cpu.
+    // Both comments previously claimed CUDA -> DML -> CPU.
+    for (const path of ['src/plugin/index.ts', 'src/plugin/config.ts']) {
+      const source = readFileSync(join(PACKAGE_ROOT, path), 'utf8');
+      expect(source.includes('(CUDA \u2192 DML \u2192 CPU)')).toBe(false);
+      expect(source.includes("'auto' \u2192 CUDA")).toBe(false);
+    }
+    // And the corrected text names WebGPU first.
+    expect(readFileSync(join(PACKAGE_ROOT, 'src/plugin/config.ts'), 'utf8'))
+      .toContain('WebGPU \u2192 DML/CUDA by platform \u2192 CPU');
+    expect(readFileSync(join(PACKAGE_ROOT, 'src/plugin/index.ts'), 'utf8'))
+      .toContain('WebGPU-first');
+  });
+
   test('no test or document claims instruction coverage under hook_enabled: false', () => {
     const thisFile = readFileSync(join(PACKAGE_ROOT, 'tests/plugin/embedding-visibility.test.ts'), 'utf8');
     expect(/instruction[\s\S]{0,60}coverage[\s\S]{0,60}hook_enabled:\s*false/iu.test(

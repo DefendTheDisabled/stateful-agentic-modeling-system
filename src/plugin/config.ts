@@ -88,7 +88,7 @@ export interface SamsConfig {
   file_search_max_results: number;
   /** Max results for session_search (default: 20) */
   session_search_max_results: number;
-  /** Embedding inference device (default: 'auto' → CUDA → DML → CPU) */
+  /** Embedding inference device (default: 'auto' → WebGPU → DML/CUDA by platform → CPU) */
   embedding_device: EmbeddingDevice;
   /** Federation root path. String = path, null/false = disabled, undefined = use env/walk-up (CP-028) */
   federation_root: string | null | false | undefined;

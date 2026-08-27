@@ -430,7 +430,9 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   }
 
   // ─── Embedding Provider ────────────────────────
-  // Production: NomicEmbeddingProvider with device auto-detection (CUDA → DML → CPU).
+  // Production: NomicEmbeddingProvider with device auto-detection. `auto` is
+  // WebGPU-first, then the platform GPU, then CPU: Windows webgpu → dml → cpu,
+  // Linux webgpu → cuda → cpu, macOS webgpu → cpu (see getDeviceChain).
   // Model downloads automatically on first use; graceful FTS5-only degradation if unavailable.
   // Tests can pass MockEmbeddingProvider via options.embeddingProvider.
   // ─── CP-062 §6.12 / C-08 — frozen initialization order, step (2) ───

@@ -214,6 +214,23 @@ describe('executeFileSearchAsync', () => {
     expect(result.results.length).toBeGreaterThan(0);
     expect(result.results[0].match_type).toBe('keyword');
   });
+
+  // CP-062 §10.4 preservation. The case above passes a null PROVIDER, i.e. none
+  // is configured. CP-062's actual degradation mode is a provider that is
+  // PRESENT and returns null: file search calls embedding before FTS, so it must
+  // continue to FTS on null rather than short-circuiting or throwing.
+  test('CP-062: continues FTS when a present provider returns null', async () => {
+    indexFile('degraded.md', '# Degraded Test\nContent for degraded search.');
+    const degraded = {
+      dimensions: 768,
+      modelId: 'cp062-degraded-fixture',
+      embedDocument: async () => null,
+      embedQuery: async () => null,
+    };
+    const result = await executeFileSearchAsync(db, { query: 'degraded' }, degraded, 'test-project');
+    expect(result.results.length).toBeGreaterThan(0);
+    expect(result.results[0].match_type).toBe('keyword');
+  });
 });
 
 // ─── Cross-Project Federation Fan-Out (§5.4, §5.9) ──────────
