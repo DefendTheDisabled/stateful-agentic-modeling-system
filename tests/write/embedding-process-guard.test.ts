@@ -217,6 +217,71 @@ describe('CP-062 §12.1 — realm state and provider instances', () => {
     if (admission.admitted) second.completeOperation(admission.token);
   });
 
+  /**
+   * AUDIT FINDING R-01. Fixing MF-01's `instanceof` defect replaced one wrong
+   * predicate with one that was too permissive: only eight methods were
+   * checked, so a same-descriptor/same-version guard implementing exactly those
+   * eight was ACCEPTED — while `embedding.ts:130` calls `configure()`
+   * immediately, so the provider constructor threw instead of receiving the
+   * intended fail-closed guard.
+   *
+   * The three cases below share one object and vary ONE property each, so
+   * contract completeness and mutability are isolated as the discriminators
+   * rather than inferred.
+   */
+  test('R-01 an incomplete or frozen same-version guard contract is rejected', () => {
+    const host = globalThis as Record<symbol, unknown>;
+    const key = Symbol.for(EMBEDDING_REALM_GUARD_SYMBOL_KEY);
+    const saved = host[key];
+
+    const ORIGINAL_EIGHT = [
+      'admit', 'owns', 'completeOperation', 'isTerminal',
+      'enterTerminal', 'observeSettlement', 'advancePhase', 'registerGeneration',
+    ];
+    const REMAINDER = [
+      'assertLoggingOwnership', 'attachOperationPipeline', 'bindLoggingOwnership',
+      'configure', 'isFailureAccounted', 'isLoggingOwnershipBound',
+      'markFailureAccounted', 'markGenerationReady', 'noteAttemptedDevice',
+      'noteConstructionResidual', 'notePublicTimeout', 'openGeneration',
+      'setOperationGeneration', 'unregisterGeneration',
+    ];
+
+    try {
+      const stub: Record<string, unknown> = {};
+      for (const name of ORIGINAL_EIGHT) stub[name] = () => undefined;
+      const envelope = { descriptor: 'dtd.sams.embedding-realm-guard', version: 1, guard: stub };
+      host[key] = envelope;
+
+      // (a) NEGATIVE — exactly the eight formerly-checked methods. Otherwise a
+      // perfectly valid envelope, which is what makes it confusable.
+      expect(typeof stub.configure).toBe('undefined');
+      const rejected = getEmbeddingRealmGuard();
+      expect(rejected).not.toBe(stub);
+      const refusedAdmission = rejected.admit('inference');
+      expect(refusedAdmission.admitted).toBe(false);
+      if (!refusedAdmission.admitted) {
+        expect(refusedAdmission.refusal).toBe('guard_incompatible');
+      }
+
+      // (b) POSITIVE — the SAME object, completed. Only contract completeness
+      // changed, and it is now adopted as the realm guard.
+      for (const name of REMAINDER) stub[name] = () => undefined;
+      expect(getEmbeddingRealmGuard() as unknown).toBe(stub);
+
+      // (c) NEGATIVE — the same complete object, frozen. §6.1 names a frozen
+      // contract as an incompatibility condition; the guard mutates its own
+      // state on every admission, so a frozen occupant is accepted-but-unusable.
+      Object.freeze(stub);
+      const frozenResolved = getEmbeddingRealmGuard();
+      expect(frozenResolved).not.toBe(stub);
+      const frozenAdmission = frozenResolved.admit('inference');
+      expect(frozenAdmission.admitted).toBe(false);
+    } finally {
+      if (saved === undefined) delete host[key];
+      else host[key] = saved;
+    }
+  });
+
   test('G-02 the guard key never aliases CP-061 runtime readiness (§11.3 item 28)', () => {
     expect(EMBEDDING_REALM_GUARD_SYMBOL_KEY).not.toBe(RUNTIME_READINESS_SYMBOL_KEY);
     expect(Symbol.for(EMBEDDING_REALM_GUARD_SYMBOL_KEY))

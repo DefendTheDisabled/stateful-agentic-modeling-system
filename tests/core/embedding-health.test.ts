@@ -725,6 +725,88 @@ describe('CP-062 audit finding MF-05 — malformed health contracts are rejected
     });
   }
 
+  /**
+   * AUDIT FINDING R-02. The committed MF-05 cases above froze values that were
+   * ALREADY malformed — missing `state`, or `state: 'not-an-object'` — so each
+   * was rejected on SHAPE and `Object.freeze` was decorative. Remove the freeze
+   * and they fail identically. The frozen-but-well-shaped contract, which is
+   * the case that actually reached a `TypeError`, was never planted.
+   *
+   * These commit the auditor's two probes, each with a positive control that
+   * varies only the property under test.
+   */
+  test('R-02 a FROZEN but well-shaped envelope is rejected and entry points stay total', () => {
+    const host = globalThis as unknown as Record<symbol, unknown>;
+    const key = Symbol.for(EMBEDDING_HEALTH_SYMBOL_KEY);
+    const saved = host[key];
+    const wellShaped = {
+      descriptor: 'dtd.sams.embedding-health',
+      version: 1,
+      state: { available: true },
+      episodeCounter: 0,
+      toastAdapter: null,
+    };
+    try {
+      // NEGATIVE — every required field present and correctly typed, so
+      // frozenness is the ONLY thing distinguishing it.
+      host[key] = Object.freeze({ ...wellShaped });
+      expect(() => validateEmbeddingHealthSingleton()).toThrow(EmbeddingHealthIncompatibleError);
+      // C-08 totality: rejecting it is what keeps these from throwing
+      // `TypeError: Attempted to assign to readonly property`.
+      expect(() => registerToastAdapter(() => undefined)).not.toThrow();
+      expect(() => enterUnavailable('ownership_stall', 1, 1)).not.toThrow();
+
+      // POSITIVE CONTROL — the same shape, not frozen, is adopted.
+      host[key] = { ...wellShaped };
+      expect(() => validateEmbeddingHealthSingleton()).not.toThrow();
+    } finally {
+      if (saved === undefined) delete host[key];
+      else host[key] = saved;
+    }
+  });
+
+  test('R-02 an unavailable state missing its required fields is rejected', () => {
+    const host = globalThis as unknown as Record<symbol, unknown>;
+    const key = Symbol.for(EMBEDDING_HEALTH_SYMBOL_KEY);
+    const saved = host[key];
+    try {
+      // NEGATIVE — `available:false` with every required discriminant field
+      // absent. Previously accepted, after which the getter reported
+      // unavailability with an undefined reason and episode epoch.
+      host[key] = {
+        descriptor: 'dtd.sams.embedding-health',
+        version: 1,
+        state: { available: false },
+        episodeCounter: 0,
+        toastAdapter: null,
+      };
+      expect(() => validateEmbeddingHealthSingleton()).toThrow(EmbeddingHealthIncompatibleError);
+      // The safe default is reported rather than the malformed state.
+      expect(getEmbeddingAvailability()).toEqual({ available: true });
+
+      // POSITIVE CONTROL — the same branch, completed, is adopted.
+      host[key] = {
+        descriptor: 'dtd.sams.embedding-health',
+        version: 1,
+        state: {
+          available: false,
+          reason: 'ownership_stall',
+          enteredAtMs: 1,
+          episodeEpoch: 1,
+          token: 7,
+          generation: 3,
+        },
+        episodeCounter: 1,
+        toastAdapter: null,
+      };
+      expect(() => validateEmbeddingHealthSingleton()).not.toThrow();
+      expect(getEmbeddingAvailability().available).toBe(false);
+    } finally {
+      if (saved === undefined) delete host[key];
+      else host[key] = saved;
+    }
+  });
+
   test('a well-formed envelope at the same descriptor/version is still adopted', () => {
     // Non-vacuity: the check must not reject everything. Without this, a
     // validator that threw unconditionally would pass every case above.

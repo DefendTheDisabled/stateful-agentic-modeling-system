@@ -1288,16 +1288,44 @@ interface GuardEnvelope {
  * The contract surface a realm guard must expose. Checked structurally, by
  * name and arity-free `typeof`, because constructor identity is exactly what
  * is unavailable across duplicate module copies (below).
+ *
+ * AUDIT FINDING R-01. This listed only eight methods, so a same-descriptor,
+ * same-version envelope implementing exactly those eight was ACCEPTED — while
+ * `embedding.ts:130` calls `configure()` immediately, which was not among them.
+ * The provider constructor then threw instead of receiving the intended
+ * fail-closed incompatible guard. Fixing MF-01's `instanceof` defect had
+ * replaced one wrong predicate with one that was too permissive.
+ *
+ * The list is now the union of the original eight and every guard method
+ * production actually invokes. REGENERATE IT the same way rather than by
+ * inspection, since a new call site must extend it:
+ *
+ *   rg -o '\bguard\.([A-Za-z_][A-Za-z0-9_]*)\(' src --replace '$1' | sort -u
+ *   rg -o 'getEmbeddingRealmGuard\(\)\.([A-Za-z_][A-Za-z0-9_]*)\(' src --replace '$1' | sort -u
  */
 const GUARD_CONTRACT_METHODS = [
   'admit',
-  'owns',
-  'completeOperation',
-  'isTerminal',
-  'enterTerminal',
-  'observeSettlement',
   'advancePhase',
+  'assertLoggingOwnership',
+  'attachOperationPipeline',
+  'bindLoggingOwnership',
+  'completeOperation',
+  'configure',
+  'enterTerminal',
+  'isFailureAccounted',
+  'isLoggingOwnershipBound',
+  'isTerminal',
+  'markFailureAccounted',
+  'markGenerationReady',
+  'noteAttemptedDevice',
+  'noteConstructionResidual',
+  'notePublicTimeout',
+  'observeSettlement',
+  'openGeneration',
+  'owns',
   'registerGeneration',
+  'setOperationGeneration',
+  'unregisterGeneration',
 ] as const;
 
 /**
@@ -1323,6 +1351,12 @@ function isCompatibleEnvelope(value: unknown): value is GuardEnvelope {
   if (envelope.version !== GUARD_CONTRACT_VERSION) return false;
   const guard = envelope.guard as Record<string, unknown> | null | undefined;
   if (guard === null || guard === undefined || typeof guard !== 'object') return false;
+  // §6.1 names a "frozen contract" as an incompatibility condition alongside
+  // descriptor and version. The guard mutates its own state fields on every
+  // admission, so a frozen or sealed occupant would pass a shape-only check and
+  // then throw at the first transition — accepted-but-unusable, which is the
+  // same failure mode as R-02's frozen health envelope.
+  if (Object.isFrozen(guard) || !Object.isExtensible(guard)) return false;
   return GUARD_CONTRACT_METHODS.every(method => typeof guard[method] === 'function');
 }
 

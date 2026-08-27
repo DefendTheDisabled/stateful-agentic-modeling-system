@@ -237,12 +237,39 @@ function isCompatible(value: unknown): value is HealthEnvelope {
   // Required envelope shape. Each field is one a health entry point
   // dereferences, so a missing or wrong-typed one is precisely what produced
   // the demonstrated `TypeError`s.
-  const state = envelope.state as { available?: unknown } | null | undefined;
+  const state = envelope.state as Record<string, unknown> | null | undefined;
   if (typeof state !== 'object' || state === null) return false;
   if (typeof state.available !== 'boolean') return false;
   if (typeof envelope.episodeCounter !== 'number') return false;
   const adapter = envelope.toastAdapter;
   if (adapter !== null && adapter !== undefined && typeof adapter !== 'function') return false;
+
+  // AUDIT FINDING R-02 (a) — MUTABILITY. Every entry point ASSIGNS to these
+  // fields, so a frozen or read-only envelope passed the shape check above and
+  // then threw `TypeError: Attempted to assign to readonly property` from
+  // `registerToastAdapter` and `enterUnavailable`. Accepted-but-unusable
+  // violates C-08's requirement that every entry point be TOTAL, and §6.12
+  // names a frozen contract as an incompatibility condition in its own right.
+  if (!Object.isExtensible(value)) return false;
+  for (const field of ['state', 'episodeCounter', 'toastAdapter'] as const) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, field);
+    if (descriptor !== undefined && descriptor.writable === false) return false;
+  }
+
+  // AUDIT FINDING R-02 (b) — DISCRIMINANT COMPLETENESS. Only `available` was
+  // checked, so `{available:false}` with every required field missing was
+  // accepted; the getter then reported unavailability with an undefined reason
+  // and episode epoch. `available:true` is a closed one-field variant, but the
+  // `false` branch carries required fields and each must be present and typed.
+  if (state.available === false) {
+    if (state.reason !== 'terminal_device_loss' && state.reason !== 'ownership_stall') return false;
+    if (typeof state.enteredAtMs !== 'number') return false;
+    if (typeof state.episodeEpoch !== 'number') return false;
+    // Present only for `ownership_stall`, but the field itself is required and
+    // must be a number or an explicit null — never absent or another type.
+    if (state.token !== null && typeof state.token !== 'number') return false;
+    if (state.generation !== null && typeof state.generation !== 'number') return false;
+  }
   return true;
 }
 
