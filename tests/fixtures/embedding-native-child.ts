@@ -300,13 +300,20 @@ async function runGuarded(): Promise<ChildResult> {
  */
 async function runCensus(): Promise<ChildResult> {
   const { NomicEmbeddingProvider } = await import('../../src/write/embedding.js');
-  const fired: string[] = [];
 
   // Real-model scenario driving inference-side diagnostics. The device-chain
   // exhaustion and fake-cache-path sentinel run in their own child
   // ('census-fallback'), because a failed binding in this realm would leave the
   // guard's logging ownership bound to a sentinel cache path and contaminate
   // every later scenario here.
+  //
+  // ORDER IS LOAD-BEARING (AUDIT FINDING MF-08). The circuit breaker opens
+  // after three consecutive failures, and once open every later call returns at
+  // P-12/P-20 BEFORE reaching `pipe`. The previous ordering ran the scalar
+  // error loop first, so the batch call could never reach P-22 — the audit's
+  // "site 18" omission was an ordering consequence, not a missing scenario.
+  // Every scenario that must reach `pipe` therefore runs before the loop that
+  // opens the breaker, and the breaker-opening loop runs last.
   const provider = new NomicEmbeddingProvider('cpu');
   const warm = await provider.embedDocument('warmup text');
 
@@ -314,37 +321,43 @@ async function runCensus(): Promise<ChildResult> {
   const sessions = (pipeline as { model?: { sessions?: Record<string, { run?: unknown }> } })
     ?.model?.sessions ?? {};
 
-  // Malformed pipeline output — a resolved value with no extractable data.
+  // P-19 batch size clamped — submit more than EMBEDDING_MAX_BATCH_SIZE (128),
+  // while the model still works and the breaker is closed.
+  const clampProbe = await provider.embedDocumentBatch(
+    Array.from({ length: 130 }, () => 'batch clamp probe'),
+  );
+
+  // P-17 malformed pipeline output — a resolved value with no extractable data.
   for (const key of Object.keys(sessions)) {
     sessions[key]!.run = async () => ({});
   }
   const malformed = await provider.embedDocument(`${SENTINELS.inputText}`);
-  fired.push('malformed_output');
 
-  // Inference error carrying every sentinel, repeated to open the breaker.
+  // P-22 batch inference error — reaches `pipe` only because the breaker is
+  // still closed here. This is the ordering fix described above.
   installSessionSeam(pipeline);
+  const batchResult = await provider.embedDocumentBatch(
+    Array.from({ length: 3 }, () => `${SENTINELS.inputText}`),
+  );
+
+  // P-16 scalar inference rejection, repeated until P-12 opens the breaker.
+  // Runs LAST because it is absorbing for every later `pipe`-reaching path.
   const scalarResults: Array<string> = [];
   for (let attempt = 0; attempt < 4; attempt += 1) {
     // embedQuery exercises the scalar/query timeout budget specifically.
     const value = await provider.embedQuery(`${SENTINELS.inputText}`);
     scalarResults.push(value === null ? 'null' : 'vector');
   }
-  fired.push('scalar_inference_error', 'scalar_breaker_open');
-
-  // Batch path: clamp plus batch inference error.
-  const batchInputs = Array.from({ length: 3 }, () => `${SENTINELS.inputText}`);
-  const batchResult = await provider.embedDocumentBatch(batchInputs);
-  fired.push('batch_inference_error');
 
   return {
     mode: 'census',
     ok: warm !== null,
     warmupProducedVector: warm !== null,
+    clampProbeLength: Array.isArray(clampProbe) ? clampProbe.length : -1,
     malformedReturnedNull: malformed === null,
     scalarResults,
     batchAllNull: Array.isArray(batchResult) && batchResult.every(v => v === null),
     batchLength: Array.isArray(batchResult) ? batchResult.length : -1,
-    fired,
   };
 }
 

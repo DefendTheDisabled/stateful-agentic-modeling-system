@@ -169,6 +169,70 @@ function findForbidden(haystack: string, extra: readonly string[] = []): string[
   return [...FORBIDDEN_STRINGS, ...extra].filter(needle => haystack.includes(needle));
 }
 
+/**
+ * §7.2's census rows keyed to the event ID each site actually emits.
+ *
+ * AUDIT FINDING MF-08. The fixture previously returned a `fired: string[]` it
+ * pushed hardcoded literals into, and the parent never asserted it against
+ * anything. It was vacuous twice over: self-reported, and using names
+ * (`malformed_output`) that did not even match the emitted IDs
+ * (`embedding_malformed_output`), so no mismatch could ever have surfaced.
+ * Coverage is now MEASURED from the child's real diagnostic output instead.
+ *
+ * P-01 emits a plain message rather than an event ID and so is not keyed here.
+ */
+const CENSUS_EVENT_IDS: ReadonlyArray<readonly [string, string]> = [
+  ['P-02', 'embedding_cache_configured'],
+  ['P-03', 'embedding_logging_setup_failed'],
+  ['P-04/07/14', 'embedding_logging_ownership_failed'],
+  ['P-05', 'embedding_device_unavailable_trying_next'],
+  ['P-06', 'embedding_all_devices_unavailable'],
+  ['P-08', 'embedding_warmup_failed'],
+  ['P-09', 'embedding_warmup_complete'],
+  ['P-10', 'embedding_model_loaded'],
+  ['P-11', 'embedding_webgpu_overflow_split'],
+  ['P-12', 'embedding_scalar_breaker_open'],
+  ['P-13', 'embedding_pipeline_unavailable'],
+  ['P-15', 'embedding_scalar_timeout'],
+  ['P-16', 'embedding_scalar_inference_error'],
+  ['P-17', 'embedding_malformed_output'],
+  ['P-18', 'embedding_scalar_synchronous_error'],
+  ['P-19', 'embedding_batch_size_clamped'],
+  ['P-20', 'embedding_batch_breaker_open'],
+  ['P-21', 'embedding_webgpu_planned_split'],
+  ['P-22', 'embedding_batch_inference_error'],
+  ['G-01', 'embedding_realm_terminal'],
+  ['G-02', 'embedding_ownership_unresolved'],
+];
+
+/**
+ * The child matrix's DECLARED coverage, measured from real output.
+ *
+ * This is an honest coverage statement, not a target: rows absent from it are
+ * genuinely not exercised by the CPU child matrix. P-11 and P-21 are WebGPU-only
+ * and §12.6 assigns their proof to augmented deterministic unit seams rather
+ * than a CPU child.
+ *
+ * P-17 is the reason this measurement matters. The removed `fired` array
+ * asserted `malformed_output` on every run, and it was FALSE: the `{}` session
+ * seam rejects inside the bundled path rather than returning a malformed result
+ * to SAMS, so `embedding_malformed_output` never emits. A self-reported list
+ * could never surface that; measuring against real output did so immediately.
+ * P-13 conversely appears and was never claimed — the fallback child's failed
+ * construction leaves no pipeline, so `embedding_pipeline_unavailable` fires.
+ */
+const EXPECTED_COVERED_ROWS: readonly string[] = [
+  'P-02', 'P-06', 'P-09', 'P-10', 'P-12', 'P-13', 'P-16', 'P-19', 'P-22',
+];
+
+/** Census rows whose event ID actually appears in captured diagnostic output. */
+function observedCensusRows(logContent: string): string[] {
+  return CENSUS_EVENT_IDS
+    .filter(([, eventId]) => logContent.includes(eventId))
+    .map(([row]) => row)
+    .sort();
+}
+
 /** Reads every SAMS log file written under the isolated XDG config root. */
 function readIsolatedSamsLogs(): { files: string[]; content: string } {
   const layout = getCurrentIsolationLayout();
@@ -338,6 +402,29 @@ describe('CP-062 §7.3 paired child privacy proof', () => {
 
       // No filesystem path leaked into any diagnostic payload.
       expect(/[A-Za-z]:\\\\?[^\s|]*\\/u.test(logs.content)).toBe(false);
+    },
+    CHILD_TIMEOUT_MS,
+  );
+
+  test.skipIf(!MODEL_CACHE_AVAILABLE)(
+    'census coverage is MEASURED from real diagnostic output, not self-reported (MF-08)',
+    async () => {
+      await getRuns();
+      const logs = readIsolatedSamsLogs();
+
+      // Calibrate the instrument before trusting it: a row is observed only
+      // when its exact event ID is present, and an ID that never fired must
+      // not register. Positive and confusable negative through the same path.
+      expect(observedCensusRows('x embedding_malformed_output y')).toEqual(['P-17']);
+      expect(observedCensusRows('malformed_output without the prefix')).toEqual([]);
+
+      const observed = observedCensusRows(logs.content);
+
+      // The declared coverage of the child matrix, measured rather than
+      // asserted. Any drift — a scenario that stops firing, or a new site that
+      // starts — fails here loudly instead of passing silently, which is
+      // exactly what the self-reported `fired` array could never do.
+      expect(observed).toEqual([...EXPECTED_COVERED_ROWS]);
     },
     CHILD_TIMEOUT_MS,
   );
