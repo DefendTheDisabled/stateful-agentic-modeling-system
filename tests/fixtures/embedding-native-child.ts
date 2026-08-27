@@ -108,7 +108,8 @@ export const FORBIDDEN_TENSOR_MARKERS = [
   'token_type_ids',
 ] as const;
 
-export type ChildMode = 'positive' | 'guarded' | 'census' | 'census-fallback' | 'heartbeat';
+export type ChildMode =
+  | 'positive' | 'guarded' | 'census' | 'census-fallback' | 'census-setup-failure' | 'heartbeat';
 
 export interface ChildResult {
   mode: ChildMode;
@@ -389,6 +390,40 @@ async function runCensus(): Promise<ChildResult> {
   };
   const syncFailure = await providerB.embedQuery(`${SENTINELS.inputText}`);
 
+  // P-08 (warmup failure) is NOT reachable from this child, established rather
+  // than assumed. Warmup runs INSIDE `acquirePipeline`, between construction
+  // and first use, so no externally installed seam can reach it. The two
+  // available injection points both fail:
+  //
+  //  - patching the public factory is impossible: `@huggingface/transformers`
+  //    is a module namespace exotic object, and `hf.pipeline = ...` throws
+  //    "Attempted to assign to readonly property" — even though its descriptor
+  //    reports `writable: true` and `Object.isFrozen` reports false, which is
+  //    why this had to be probed rather than reasoned about;
+  //  - sessions are not shared between providers: provider B constructs after
+  //    provider A's session seam is installed and still warms up successfully,
+  //    so seaming one provider's sessions cannot fail another's warmup.
+  //
+  // Reaching P-08 needs a module-mocking facility the child does not have, and
+  // §10.5 makes the harness a hard non-edit. Recorded as uncovered.
+
+  // P-14 scalar preflight ownership failure. §6.4 step 1 compares the CURRENT
+  // module objects against the ones bound to the guard; both are the same live
+  // namespace, so a mismatch cannot arise naturally in-process. Rebinding the
+  // guard to impostor objects creates one, and the next scalar call fails
+  // closed before invoking any factory or pipe — which is the contract.
+  const { getEmbeddingRealmGuard } = await import('../../src/write/embedding-process-guard.js');
+  const guard = getEmbeddingRealmGuard();
+  const impostorEnv: Record<string, unknown> = { logLevel: 30 };
+  guard.bindLoggingOwnership({
+    transformers: { env: impostorEnv, LogLevel: Object.freeze({ NONE: 50 }) },
+    transformersEnv: impostorEnv,
+    logLevelNone: 50,
+    ort: { env: { logLevel: 'fatal' } },
+    ortEnv: { logLevel: 'fatal' },
+  });
+  const ownershipFailed = await providerB.embedQuery(`${SENTINELS.inputText}`);
+
   return {
     mode: 'census',
     ok: warm !== null && warmB !== null,
@@ -529,6 +564,54 @@ async function runHeartbeat(): Promise<ChildResult> {
   };
 }
 
+// ─── Mode 5: logging-setup failure (P-03) ───────────────────────────────────
+
+/**
+ * Drives P-03 (`embedding_logging_setup_failed`), which fires from the catch
+ * around the provider's Transformers-env configuration.
+ *
+ * Needs its OWN realm: `bindLoggingOwnership` binds once per realm, so the
+ * failure has to happen before any successful bind. Poisoning `hf.env.cacheDir`
+ * with a throwing setter is the injection point — `hf.env` is an ordinary
+ * object whose properties are configurable, unlike the module namespace itself,
+ * where assignment throws regardless of what its descriptor claims.
+ *
+ * The sentinel rides in the thrown error so the parent can prove the caught
+ * object never reaches the payload: §7.2 P-03 permits the opaque operation ID
+ * and nothing else.
+ */
+async function runCensusSetupFailure(): Promise<ChildResult> {
+  const hf = await import('@huggingface/transformers');
+  const env = hf.env as unknown as Record<string, unknown>;
+
+  // Forbid remote fetches first: with `cacheDir` poisoned the resolver would
+  // otherwise fall back to a default path and attempt a ~131 MB download.
+  env.allowRemoteModels = false;
+
+  let setterFired = false;
+  Object.defineProperty(env, 'cacheDir', {
+    configurable: true,
+    get: () => undefined,
+    set: () => {
+      setterFired = true;
+      throw new Error(`cacheDir setup failure ${SENTINELS.errorMessage}`);
+    },
+  });
+
+  const { NomicEmbeddingProvider } = await import('../../src/write/embedding.js');
+  const provider = new NomicEmbeddingProvider('cpu');
+  const result = await provider.embedDocument(`${SENTINELS.inputText}`);
+
+  return {
+    mode: 'census-setup-failure',
+    // Non-vacuity: the poisoned setter must actually have been reached,
+    // otherwise P-03 could not have fired and an absent sentinel proves nothing.
+    ok: setterFired,
+    setterFired,
+    returnedNull: result === null,
+  };
+}
+
 // ─── Entrypoint ─────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
@@ -541,6 +624,7 @@ async function main(): Promise<void> {
     else if (mode === 'guarded') result = await runGuarded();
     else if (mode === 'census') result = await runCensus();
     else if (mode === 'census-fallback') result = await runCensusFallback();
+    else if (mode === 'census-setup-failure') result = await runCensusSetupFailure();
     else if (mode === 'heartbeat') result = await runHeartbeat();
     else throw new Error(`unknown SAMS_CHILD_MODE: ${String(mode)}`);
     emit(result);

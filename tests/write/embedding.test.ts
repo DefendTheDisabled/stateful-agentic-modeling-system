@@ -8,6 +8,38 @@ import { EMBEDDING_DIMENSIONS } from '../../src/constants.js';
 import type { EmbeddingProvider } from '../../src/types.js';
 import { getEmbeddingRealmGuard } from '../../src/write/embedding-process-guard.js';
 import { getEmbeddingAvailability } from '../../src/core/embedding-health.js';
+import { samsDebug } from '../../src/core/debug.js';
+
+interface CapturedDiagnostic {
+  event: string;
+  payload: Record<string, unknown>;
+}
+
+/**
+ * Captures `samsDebug` emissions by value (§12.6 / P-11 / P-21).
+ *
+ * A spy rather than log-file parsing, deliberately: §12.6 requires "exact
+ * bounded values for every permitted field", and the log stringifies payloads
+ * through `formatData`. Capturing the object preserves the real values and
+ * lets the exact permitted field SET be pinned, so an added field fails.
+ *
+ * Assigning these methods is safe — `samsDebug` is an ordinary object whose
+ * properties are writable. That is NOT true of a module namespace binding,
+ * which reports `writable: true` and still throws on assignment.
+ */
+function captureSamsDebug(): { calls: CapturedDiagnostic[]; restore: () => void } {
+  const calls: CapturedDiagnostic[] = [];
+  const original = { warn: samsDebug.warn, info: samsDebug.info };
+  const record = (event: string, payload?: Record<string, unknown>): void => {
+    calls.push({ event, payload: payload ?? {} });
+  };
+  samsDebug.warn = (_component: string, event: string, payload?: Record<string, unknown>) => record(event, payload);
+  samsDebug.info = (_component: string, event: string, payload?: Record<string, unknown>) => record(event, payload);
+  return {
+    calls,
+    restore: () => { samsDebug.warn = original.warn; samsDebug.info = original.info; },
+  };
+}
 
 /**
  * The availability condition as produced by the REAL health module (C-08),
@@ -629,7 +661,33 @@ describe('CP-062 §12.2 — observable-boundary and late-settlement behaviour', 
     attachPipe(provider, pipe);
 
     const texts = Array.from({ length: 32 }, (_, i) => `${i}-` + 'x'.repeat(2048));
+    const capture = captureSamsDebug();
+    // Calibrate the instrument before trusting it: a live call is captured, a
+    // call after restore is not. Same path, opposite results.
+    samsDebug.warn('embedding', 'calibration_probe', { a: 1 });
+    expect(capture.calls.some(c => c.event === 'calibration_probe')).toBe(true);
+
     const results = await provider.embedDocumentBatch(texts);
+    capture.restore();
+    samsDebug.warn('embedding', 'after_restore_probe', {});
+    expect(capture.calls.some(c => c.event === 'after_restore_probe')).toBe(false);
+
+    // §12.6 / P-21 — positive appearance and EXACT bounded values for every
+    // permitted field, plus absence of every forbidden source value.
+    const planned = capture.calls.filter(c => c.event === 'embedding_webgpu_planned_split');
+    expect(planned).toHaveLength(1);
+    const p21 = planned[0]!.payload;
+    expect(p21.requestedBatchSize).toBe(32);
+    expect(p21.plannedBatchSizes).toEqual([8, 8, 8, 8]);
+    expect(typeof p21.charBudget).toBe('number');
+    expect(p21.charBudget as number).toBeGreaterThan(0);
+    // The exact permitted set — an added field fails here rather than silently
+    // widening the typed privacy boundary.
+    expect(Object.keys(p21).sort()).toEqual(['charBudget', 'plannedBatchSizes', 'requestedBatchSize']);
+    // The debug-only unit count must not leak while debug is off.
+    expect('maxTruncatedUtf16Units' in p21).toBe(false);
+    // No input content reaches the payload, though the texts are full of it.
+    expect(JSON.stringify(p21).includes('xxxx')).toBe(false);
 
     expect(results).toHaveLength(32);
     expect(results.every(vector => vector instanceof Float32Array)).toBe(true);
@@ -661,8 +719,27 @@ describe('CP-062 §12.2 — observable-boundary and late-settlement behaviour', 
     };
     attachPipe(provider, pipe);
 
+    const capture = captureSamsDebug();
     const texts = Array.from({ length: 16 }, (_, i) => `${i}-` + 'x'.repeat(1000));
     const results = await provider.embedDocumentBatch(texts);
+    capture.restore();
+
+    // §12.6 / P-11 — positive appearance and EXACT bounded values.
+    const overflow = capture.calls.filter(c => c.event === 'embedding_webgpu_overflow_split');
+    expect(overflow).toHaveLength(1);
+    const p11 = overflow[0]!.payload;
+    expect(p11.batchSize).toBe(16);
+    expect(p11.nextBatchSizes).toEqual([8, 8]);
+    expect(Object.keys(p11).sort()).toEqual(['batchSize', 'nextBatchSizes']);
+    expect('maxTruncatedUtf16Units' in p11).toBe(false);
+    // The raw WebGPU error is a genuine confusable negative here: that exact
+    // text really is thrown and really does pass through the classifier, so
+    // asserting its absence from the payload discriminates rather than passing
+    // vacuously.
+    const p11Serialized = JSON.stringify(p11);
+    expect(p11Serialized.includes('Buffer size')).toBe(false);
+    expect(p11Serialized.includes('2820134400')).toBe(false);
+    expect(p11Serialized.includes('xxxx')).toBe(false);
 
     expect(results).toHaveLength(16);
     expect(sizes).toEqual([16, 8, 8]);

@@ -222,11 +222,79 @@ const CENSUS_EVENT_IDS: ReadonlyArray<readonly [string, string]> = [
  * could never surface that; measuring against real output did so immediately.
  * P-13 conversely appears and was never claimed — the fallback child's failed
  * construction leaves no pipeline, so `embedding_pipeline_unavailable` fires.
+ *
+ * What remains outside this set, and why — each established, not assumed:
+ *   - P-08 (warmup failure) is unreachable from a child; see the fixture's
+ *     note. Both injection points were probed and both fail.
+ *   - P-11 / P-21 are WebGPU-only; §12.6 assigns their proof to the augmented
+ *     deterministic seams in `tests/write/embedding.test.ts`, which now assert
+ *     exact bounded values and the exact permitted field set.
+ *   - G-01 / G-02 are guard sites needing a live WebGPU context or an elapsed
+ *     watchdog deadline; they are exercised by the guard unit suite.
  */
 const EXPECTED_COVERED_ROWS: readonly string[] = [
-  'P-01', 'P-02', 'P-05', 'P-06', 'P-09', 'P-10', 'P-12', 'P-13',
-  'P-15', 'P-16', 'P-17', 'P-18', 'P-19', 'P-20', 'P-22',
+  'P-01', 'P-02', 'P-03', 'P-04/07/14', 'P-05', 'P-06', 'P-09', 'P-10',
+  'P-12', 'P-13', 'P-15', 'P-16', 'P-17', 'P-18', 'P-19', 'P-20', 'P-22',
 ];
+
+/**
+ * §7.2's permitted payload fields per event, transcribed from each emitting
+ * call site, asserted PRESENT rather than merely unforbidden.
+ *
+ * §7.2 L1001 requires "positive appearance of every permitted field AND
+ * negative absence of every forbidden source value". Only the negative half
+ * existed: a diagnostic that silently stopped emitting its permitted fields —
+ * or emitted an empty payload — passed every assertion, because absence of
+ * forbidden content is trivially satisfied by absence of all content.
+ *
+ * Debug-only fields (`durationBucket`) are deliberately excluded: they are
+ * conditional by design, so requiring them would assert a property the contract
+ * does not promise.
+ */
+const PERMITTED_FIELDS: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ['embedding_cache_configured', ['operation']],
+  // P-03 permits the opaque operation ID and nothing else — never the caught object.
+  ['embedding_logging_setup_failed', ['operation']],
+  // P-04/P-07/P-14 share one event ID; `reason` and `operation` are common to
+  // all three sites (the factory and warmup preflights add `generation`).
+  ['embedding_logging_ownership_failed', ['reason', 'operation']],
+  ['embedding_device_unavailable_trying_next', ['attemptedDevice', 'remaining']],
+  ['embedding_all_devices_unavailable', ['triedDevices', 'triedCount']],
+  ['embedding_warmup_complete', ['device']],
+  ['embedding_model_loaded', ['model', 'device', 'dtype', 'configuredDevice']],
+  ['embedding_scalar_breaker_open', ['consecutiveFailures', 'cooldownRemainingBucket']],
+  ['embedding_scalar_timeout', ['timeoutBudgetMs', 'operation']],
+  ['embedding_scalar_inference_error', ['classification', 'device', 'operation', 'consecutiveFailures']],
+  ['embedding_scalar_synchronous_error', ['classification', 'device', 'operation', 'consecutiveFailures']],
+  ['embedding_batch_size_clamped', ['requested', 'max']],
+  ['embedding_batch_breaker_open', ['batchSize', 'consecutiveFailures', 'cooldownRemainingBucket']],
+  ['embedding_batch_inference_error', ['classification', 'activeDevice', 'batchSize', 'operation']],
+];
+
+/** Events whose §7.2 disposition is "retain static" — a fixed template, no payload. */
+const RETAINED_STATIC_EVENTS: readonly string[] = [
+  'embedding_pipeline_unavailable',
+  'embedding_malformed_output',
+];
+
+/**
+ * Returns `event:field` for every permitted field missing from an event that
+ * DID fire. Events absent from the log are skipped — coverage is the
+ * measured-rows test's job, not this one's.
+ */
+function missingPermittedFields(logContent: string): string[] {
+  const lines = logContent.split(/\r?\n/u);
+  const problems: string[] = [];
+  for (const [eventId, fields] of PERMITTED_FIELDS) {
+    const emitted = lines.filter(line => line.includes(eventId));
+    if (emitted.length === 0) continue;
+    for (const field of fields) {
+      const present = emitted.some(line => new RegExp(`\\b${field}=`, 'u').test(line));
+      if (!present) problems.push(`${eventId}:${field}`);
+    }
+  }
+  return problems;
+}
 
 /** Census rows whose event ID actually appears in captured diagnostic output. */
 function observedCensusRows(logContent: string): string[] {
@@ -277,7 +345,8 @@ function countOplogLines(): number {
  * full union would demand a heartbeat child the privacy proof neither runs nor
  * wants (it is opt-in hardware, §12.8).
  */
-type PrivacyChildMode = 'positive' | 'guarded' | 'census' | 'census-fallback';
+type PrivacyChildMode =
+  | 'positive' | 'guarded' | 'census' | 'census-fallback' | 'census-setup-failure';
 
 function getRuns(): Promise<Record<PrivacyChildMode, ChildRun>> {
   runsPromise ??= (async () => {
@@ -289,8 +358,15 @@ function getRuns(): Promise<Record<PrivacyChildMode, ChildRun>> {
     const guarded = await runChild('guarded');
     const census = await runChild('census');
     const fallback = await runChild('census-fallback');
+    // P-03 needs its own realm: `bindLoggingOwnership` binds once, so the
+    // setup failure must precede any successful bind.
+    const setupFailure = await runChild('census-setup-failure');
     oplogLinesAfterChildren = countOplogLines();
-    return { positive, guarded, census, 'census-fallback': fallback };
+    return {
+      positive, guarded, census,
+      'census-fallback': fallback,
+      'census-setup-failure': setupFailure,
+    };
   })();
   return runsPromise;
 }
@@ -428,6 +504,39 @@ describe('CP-062 §7.3 paired child privacy proof', () => {
       // starts — fails here loudly instead of passing silently, which is
       // exactly what the self-reported `fired` array could never do.
       expect(observed).toEqual([...EXPECTED_COVERED_ROWS]);
+    },
+    CHILD_TIMEOUT_MS,
+  );
+
+  test.skipIf(!MODEL_CACHE_AVAILABLE)(
+    'every permitted field is POSITIVELY present at its site (§7.2 L1001)',
+    async () => {
+      await getRuns();
+      const logs = readIsolatedSamsLogs();
+
+      // Calibrate: a field counts only as `field=`, never as a substring of the
+      // message text. Positive and confusable negative through the same path,
+      // required to yield opposite results.
+      expect(missingPermittedFields(
+        'x embedding_scalar_timeout | timeoutBudgetMs=200 operation=7',
+      )).toEqual([]);
+      expect(missingPermittedFields(
+        'x embedding_scalar_timeout | timeoutBudgetMs=200',
+      )).toEqual(['embedding_scalar_timeout:operation']);
+      // An event that never fired is not a missing-field failure — coverage is
+      // the measured-rows test's responsibility, not this one's.
+      expect(missingPermittedFields('nothing here')).toEqual([]);
+
+      expect(missingPermittedFields(logs.content)).toEqual([]);
+
+      // The complement: a "retain static" disposition means a fixed template
+      // and NO payload, so those lines carry no `key=value` section at all.
+      const lines = logs.content.split(/\r?\n/u);
+      for (const eventId of RETAINED_STATIC_EVENTS) {
+        for (const line of lines.filter(l => l.includes(eventId))) {
+          expect(line.includes(' | ')).toBe(false);
+        }
+      }
     },
     CHILD_TIMEOUT_MS,
   );
