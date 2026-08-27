@@ -643,6 +643,65 @@ describe('CP-062 §12.2 — observable-boundary and late-settlement behaviour', 
     expect(guard.owns(token)).toBe(true);
   });
 
+  test('R-03 a synchronous batch acquisition throw resolves all-null and never rejects', async () => {
+    const guard = getEmbeddingRealmGuard();
+    const provider = new NomicEmbeddingProvider('webgpu');
+    (provider as any)._activeDevice = 'webgpu';
+    // Synchronous, not a rejected promise: with only try/finally this escaped
+    // as a REJECTED public Promise, breaking the all-null contract.
+    (provider as any).getPipelineForOwner = () => {
+      throw new Error('sync batch acquisition failure');
+    };
+
+    // TWO items deliberately — a single-item batch short-circuits to
+    // `embedDocument` at embedding.ts:861 and would exercise the scalar path.
+    const results = await provider.embedDocumentBatch(['a', 'b']);
+
+    expect(results).toEqual([null, null]);
+    expect(failureCount(provider)).toBe(1);
+    // The token released; the realm is not stranded.
+    expect(guard.getState()).toBe('idle');
+  });
+
+  test('R-03 a synchronous exact device loss in batch becomes terminal, not generic', async () => {
+    const guard = getEmbeddingRealmGuard();
+    const provider = new NomicEmbeddingProvider('webgpu');
+    // A pipe that throws SYNCHRONOUSLY. Before the fix the batch catch recorded
+    // a generic P-22 failure and never invoked the classifier, so the realm
+    // stayed idle and nonterminal — the exact case CP-062 exists to contain,
+    // arriving through the batch door instead of the scalar one.
+    attachPipe(provider, (() => {
+      throw new Error('ORT session run failed: [Device] is lost');
+    }) as unknown as (input: unknown, options?: unknown) => Promise<unknown>);
+
+    const results = await provider.embedDocumentBatch(['a', 'b']);
+
+    expect(results).toEqual([null, null]);
+    expect(guard.isTerminal()).toBe(true);
+    expect(guard.getTerminalReason()).toBe('webgpu_device_lost');
+    // Exact classified loss takes NO generic count (§6.7, §6.9).
+    expect(failureCount(provider)).toBe(0);
+    expect(condition()!.reason).toBe('terminal_device_loss');
+  });
+
+  test('R-03 invokeObservable converts a synchronous throw into a rejected promise', async () => {
+    const provider = new NomicEmbeddingProvider('webgpu');
+    const invoke = (fn: () => unknown): Promise<unknown> =>
+      (provider as any).invokeObservable(fn);
+
+    // Positive: a synchronous throw must become a REJECTION, not propagate.
+    let rejected: unknown = null;
+    await invoke(() => { throw new Error('sync failure'); }).catch((e: unknown) => { rejected = e; });
+    expect(rejected).toBeInstanceOf(Error);
+    expect((rejected as Error).message).toBe('sync failure');
+
+    // Confusable negative: an ordinary value must pass through unchanged, so
+    // the helper is not simply swallowing everything.
+    await expect(invoke(() => 'ok')).resolves.toBe('ok');
+    // And an already-async rejection is preserved rather than double-wrapped.
+    await expect(invoke(() => Promise.reject(new Error('async failure')))).rejects.toThrow('async failure');
+  });
+
   test('L-09 one admission token spans planning, every recursive split, and assembly', async () => {
     const guard = getEmbeddingRealmGuard();
     const provider = new NomicEmbeddingProvider('webgpu');

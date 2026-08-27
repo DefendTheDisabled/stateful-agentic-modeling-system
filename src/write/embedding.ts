@@ -291,6 +291,26 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
     }
   }
 
+  /**
+   * Invokes a native/dependency call so a SYNCHRONOUS throw becomes a rejected
+   * Promise (R-03).
+   *
+   * Every `observeSettlement(...)` call site evaluates its invocation argument
+   * BEFORE the guard receives anything. A synchronous throw therefore escaped
+   * observation, classification, breaker accounting and generation cleanup —
+   * the exact device-loss case included, since `observeSettlement` is what
+   * classifies a rejection. Routing invocation through here makes the
+   * synchronous and asynchronous paths identical from the guard's point of
+   * view, so the existing `!ok` branches perform cleanup unchanged.
+   */
+  private invokeObservable<T>(invoke: () => T): Promise<T> {
+    try {
+      return Promise.resolve(invoke());
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error('synchronous invocation failure'));
+    }
+  }
+
   private async acquirePipeline(guard: EmbeddingRealmGuard, token: number): Promise<any> {
     const deviceChain = this.getDeviceChain();
 
@@ -330,9 +350,13 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
       }
 
       const { pipeline } = await import('@huggingface/transformers');
-      const construction = (pipeline as unknown as (...args: unknown[]) => Promise<unknown>)(
-        'feature-extraction', this.modelId, { dtype, device } as unknown,
-      );
+      // R-03 — the factory INVOCATION is evaluated before `observeSettlement`
+      // sees anything, so a synchronous throw would skip observation,
+      // classification and the `initializing` generation cleanup below.
+      const construction = this.invokeObservable(() =>
+        (pipeline as unknown as (...args: unknown[]) => Promise<unknown>)(
+          'feature-extraction', this.modelId, { dtype, device } as unknown,
+        ));
       const constructed = await guard.observeSettlement(token, construction, constructionContext);
 
       if (!constructed.ok) {
@@ -384,9 +408,13 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
         guard.unregisterGeneration(generation);
         return null;
       }
+      // R-03 — same hazard as the factory: a synchronous throw from `pipe(...)`
+      // would leave the concrete generation registered above and skip
+      // classification. This is also the seam that makes P-08 reachable, which
+      // my round-7 ledger wrongly called impossible.
       const warmup = guard.observeSettlement(
         token,
-        Promise.resolve(pipe('search_document: warmup', { pooling: 'mean', normalize: true })),
+        this.invokeObservable(() => pipe('search_document: warmup', { pooling: 'mean', normalize: true })),
         warmupContext,
       );
       const warmedUp = await warmup;
@@ -865,6 +893,9 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
     if (!admission.admitted) return texts.map(() => null);
     const token = admission.token;
 
+    // Hoisted so the outer catch below can report the effective item count.
+    let effectiveTexts: string[] = texts;
+
     try {
       // Safety clamp — callsites should already limit, but enforce ceiling here
       if (texts.length > EMBEDDING_MAX_BATCH_SIZE) {
@@ -874,7 +905,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
           requested: texts.length, max: EMBEDDING_MAX_BATCH_SIZE,
         });
       }
-      const effectiveTexts = texts.length > EMBEDDING_MAX_BATCH_SIZE
+      effectiveTexts = texts.length > EMBEDDING_MAX_BATCH_SIZE
         ? texts.slice(0, EMBEDDING_MAX_BATCH_SIZE)
         : texts;
 
@@ -922,36 +953,15 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
         });
       }
 
-      try {
-        for (const batch of plannedBatches) {
-          // Sequential only: the next sub-batch is invoked only after the
-          // previous sub-batch's opaque Promise has settled (§6.5).
-          const batchVectors = await this.executeDocumentBatchWithFallback(
-            guard, token, pipe, batch.texts, batch.lengths,
-          );
-          for (const vector of batchVectors) {
-            vectors.push(vector);
-          }
+      for (const batch of plannedBatches) {
+        // Sequential only: the next sub-batch is invoked only after the
+        // previous sub-batch's opaque Promise has settled (§6.5).
+        const batchVectors = await this.executeDocumentBatchWithFallback(
+          guard, token, pipe, batch.texts, batch.lengths,
+        );
+        for (const vector of batchVectors) {
+          vectors.push(vector);
         }
-      } catch (err) {
-        if (guard.isTerminal()) {
-          // Exact device loss or generic operational batch failure returns
-          // original-length all-null and discards partial split results (C-07).
-          return texts.map(() => null);
-        }
-        this.accountFailureOnce(guard, token);
-        // Site 18 — allowlisted rewrite: finite classifier result, active
-        // device, item count, opaque IDs, failure count. The raw error is
-        // removed and no input length appears.
-        samsDebug.warn('embedding', 'embedding_batch_inference_error', {
-          classification: 'generic',
-          activeDevice: this._activeDevice,
-          batchSize: effectiveTexts.length,
-          operation: token,
-          consecutiveFailures: this.consecutiveFailures,
-        });
-        void err;
-        return texts.map(() => null);
       }
 
       if (guard.isTerminal()) return texts.map(() => null);
@@ -963,6 +973,55 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
 
       this.recordSuccess();
       return vectors;
+    } catch (err) {
+      // AUDIT FINDING R-03. This method previously had only `try/finally`, and
+      // its single inner catch recorded a generic P-22 failure without ever
+      // CLASSIFYING. Two distinct defects followed:
+      //
+      //  1. a synchronous throw or rejection from `bindLoggingOwnership`,
+      //     `getPipelineForOwner`, truncation or planning escaped as a REJECTED
+      //     PROMISE, breaking the `Promise<(Float32Array | null)[]>` contract
+      //     every SAMS caller depends on (§11.1's null-on-failure row, §11.3
+      //     item 18) and bypassing containment entirely;
+      //  2. a synchronous `[Device] is lost` from the batch pipe returned
+      //     all-null while leaving the realm IDLE and NONTERMINAL — the exact
+      //     case CP-062 exists to contain, arriving through the other door.
+      //     The scalar path has classified since the MF-14 fix; batch never did,
+      //     because that fix confirmed batch RETAINED its catch and stopped
+      //     there without checking whether the catch classified.
+      //
+      // One outer catch now spans acquisition, planning and every sub-batch, so
+      // the diagnostic census keeps exactly one P-22 emission site rather than
+      // gaining a second (§7.2's re-census obligation).
+      if (guard.isTerminal()) {
+        // Exact device loss or generic operational batch failure returns
+        // original-length all-null and discards partial split results (C-07).
+        return texts.map(() => null);
+      }
+
+      const classification = classifyEmbeddingError(err, {
+        kind: 'inference', attemptedDevice: null, activeDevice: this._activeDevice,
+      });
+      if (classification.kind === 'webgpu_device_lost') {
+        // Exact classified WebGPU loss: realm terminal, NO generic count
+        // (§6.7, §6.9). Fencing, promotion and the availability condition are
+        // the guard's to apply, exactly as on the scalar path.
+        guard.enterTerminal(classification.signal, token);
+        return texts.map(() => null);
+      }
+
+      this.accountFailureOnce(guard, token);
+      // Site 18 — allowlisted rewrite: finite classifier result, active
+      // device, item count, opaque IDs, failure count. The raw error is
+      // removed and no input length appears.
+      samsDebug.warn('embedding', 'embedding_batch_inference_error', {
+        classification: 'generic',
+        activeDevice: this._activeDevice,
+        batchSize: effectiveTexts.length,
+        operation: token,
+        consecutiveFailures: this.consecutiveFailures,
+      });
+      return texts.map(() => null);
     } finally {
       guard.completeOperation(token);
     }
