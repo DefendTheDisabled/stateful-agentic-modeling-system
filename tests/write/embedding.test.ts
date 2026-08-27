@@ -947,3 +947,64 @@ describe('CP-062 audit finding 14 — synchronous throws resolve null, never rej
     expect(admission.admitted).toBe(true);
   });
 });
+
+// --- AUDIT FINDING MF-10 - preflight failure must not leak generation metadata
+//
+// `acquirePipeline` calls openGeneration()/noteAttemptedDevice() BEFORE the
+// logging preflight, creating an `initializing` record whose weak placeholder
+// always dereferences to undefined. pruneDeadGenerations() deliberately SKIPS
+// every `initializing` record, so a preflight failure that returned without
+// deleting it leaked one permanently, per failure - unbounded accumulation
+// (section 11.3 item 12; 16.1 criteria 7, 8, 20).
+//
+// The committed logging-failure test attaches a pipeline first, so
+// getPipelineForOwner returns immediately and acquirePipeline never runs. It
+// therefore exercises neither preflight path - which is why this defect
+// survived a green suite.
+//
+// CALIBRATION: with the unregisterGeneration call removed from the acquisition
+// path, `repeated` below climbs to 12 and the test fails; with the fix it stays
+// at 0. The positive control asserts the provider still degrades correctly
+// (null result, exactly one accounted failure), so a provider that simply never
+// opened a generation could not pass.
+describe('CP-062 audit finding MF-10 - no generation metadata survives a preflight failure', () => {
+  test('an acquisition preflight failure leaves no generation behind', async () => {
+    const guard = getEmbeddingRealmGuard();
+    const provider = new NomicEmbeddingProvider('cpu');
+    // No attachPipe: acquirePipeline MUST run, which is what the committed
+    // test skipped.
+    (provider as any).assertLoggingOwnership = async () => ({ ok: false, reason: 'module_identity_mismatch' });
+
+    expect(guard.getLiveGenerationCount()).toBe(0);
+
+    const result = await provider.embedDocument('preflight failure probe');
+
+    // Positive control: the provider really did run the acquisition path and
+    // degraded correctly, so "zero generations" is not vacuous.
+    expect(result).toBeNull();
+    expect(failureCount(provider)).toBe(1);
+
+    // The property under test.
+    expect(guard.getLiveGenerationCount()).toBe(0);
+  });
+
+  test('repeated preflight failures do not accumulate - the unbounded path', async () => {
+    const guard = getEmbeddingRealmGuard();
+    const provider = new NomicEmbeddingProvider('cpu');
+    (provider as any).assertLoggingOwnership = async () => ({ ok: false, reason: 'module_identity_mismatch' });
+
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      // The breaker opens after 3, which changes the return path but not the
+      // acquisition path being exercised on the first attempts.
+      await provider.embedDocument(`repeat ${attempt}`);
+    }
+
+    const repeated = guard.getLiveGenerationCount();
+    expect(repeated).toBe(0);
+
+    // And pruning cannot rescue it: `initializing` records are skipped by
+    // design, so cleanliness here must come from the unregister, not the prune.
+    expect(guard.pruneDeadGenerations()).toBe(0);
+    expect(guard.getLiveGenerationCount()).toBe(0);
+  });
+});

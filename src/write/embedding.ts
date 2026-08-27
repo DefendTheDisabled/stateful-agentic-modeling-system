@@ -218,9 +218,36 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
   /**
    * §6.4 — run immediately before EVERY factory invocation and every
    * warmup/scalar/batch/sub-batch `pipe(...)` invocation. Fails closed: on
-   * identity, integrity, setup, or either read-back failure, no factory/pipe is
-   * invoked and exactly one failure is accounted for the already-admitted
-   * public operation (§6.7).
+   * identity, setup, or either read-back failure, no factory/pipe is invoked
+   * and exactly one failure is accounted for the already-admitted public
+   * operation (§6.7).
+   *
+   * OPEN — AUDIT FINDING MF-06. The `integrity` argument below is NOT census
+   * evidence and this comment previously implied it was. Both sides of the
+   * comparison derive `transformers:${hfEnv.version}` from the same live
+   * module, so the integrity half of §6.4 step 2 cannot fail and verifies
+   * nothing. It is left unwired rather than half-wired, deliberately:
+   *
+   *  - a second audit established the census evidence is ITSELF incomplete —
+   *    it digested `onnxruntime-common` barrels but not `dist/cjs/env-impl.js`,
+   *    which owns the mutable `logLevelValue` singleton step 5's read-back
+   *    depends on. Binding the current evidence set would produce a check that
+   *    runs but cannot detect the drift it exists to detect;
+   *  - §6.4 step 2 compares against "the evidence frozen by the passing release
+   *    census", but the CP provides NO CHANNEL by which census evidence reaches
+   *    the runtime: §10.8 forbids a new config key, the census record is a
+   *    relay document, and a generated constant would couple the build to
+   *    `node_modules` with a regeneration procedure the CP never defines.
+   *    `setExpectedIntegrity()` therefore has nothing legitimate to call it —
+   *    which is why this settled on a self-derived string;
+   *  - and per-invocation re-hashing has no value in any case: once modules are
+   *    resident, changing files on disk does not change behaviour. Integrity's
+   *    value is at BIND time; per invocation only a cheap equality against the
+   *    bound value is possible. §6.4's demand for the check before every
+   *    `pipe(...)` is in tension with its own purpose.
+   *
+   * A correct fix needs a reviewed CP revision defining the evidence channel,
+   * the load-bearing file set, and where the check actually belongs.
    */
   private async assertLoggingOwnership(
     guard: EmbeddingRealmGuard,
@@ -297,6 +324,13 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
         samsDebug.warn('embedding', 'embedding_logging_ownership_failed', {
           reason: ownership.reason, operation: token, generation,
         });
+        // AUDIT FINDING MF-10 — delete the metadata this attempt created.
+        // `openGeneration()`/`noteAttemptedDevice()` above registered an
+        // `initializing` record whose weak placeholder always dereferences to
+        // undefined, and `pruneDeadGenerations()` deliberately SKIPS every
+        // `initializing` record. Returning without this leaked one permanently
+        // per preflight failure — unbounded accumulation, §11.3 item 12.
+        guard.unregisterGeneration(generation);
         return null;
       }
 
@@ -347,6 +381,12 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
         samsDebug.warn('embedding', 'embedding_logging_ownership_failed', {
           reason: warmupOwnership.reason, operation: token, generation,
         });
+        // AUDIT FINDING MF-10 — the concrete pipeline was registered at
+        // `registerGeneration` above, so this failure must unregister it just
+        // as the genuine warmup failure below does. Leaving it behind kept
+        // warmup metadata contrary to the generic-failure cleanup rule
+        // (§6.3 rule 6; §16.1 criteria 7 and 8).
+        guard.unregisterGeneration(generation);
         return null;
       }
       const warmup = guard.observeSettlement(
