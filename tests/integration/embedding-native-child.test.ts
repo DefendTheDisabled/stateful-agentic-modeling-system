@@ -247,9 +247,14 @@ const EXPECTED_COVERED_ROWS: readonly string[] = [
  * or emitted an empty payload — passed every assertion, because absence of
  * forbidden content is trivially satisfied by absence of all content.
  *
- * Debug-only fields (`durationBucket`) are deliberately excluded: they are
- * conditional by design, so requiring them would assert a property the contract
- * does not promise.
+ * AUDIT FINDING R-04 (3) and (4). Debug-only fields were previously excluded on
+ * the reasoning that they are "conditional by design". That was wrong HERE:
+ * `debugOnly()` gates on `samsDebug.enabled`, and these children run with
+ * `SAMS_DEBUG: 'true'` (see `runChild`), so the enabling condition holds and
+ * `durationBucket` genuinely appears. Excluding it meant deleting it from P-09
+ * or P-15 would have left the suite green. §7.2 L1001 requires positive
+ * appearance of every permitted field UNDER ITS ENABLING CONDITION, which is
+ * exactly this case. P-22's `consecutiveFailures` was simply missing.
  */
 const PERMITTED_FIELDS: ReadonlyArray<readonly [string, readonly string[]]> = [
   ['embedding_cache_configured', ['operation']],
@@ -260,15 +265,25 @@ const PERMITTED_FIELDS: ReadonlyArray<readonly [string, readonly string[]]> = [
   ['embedding_logging_ownership_failed', ['reason', 'operation']],
   ['embedding_device_unavailable_trying_next', ['attemptedDevice', 'remaining']],
   ['embedding_all_devices_unavailable', ['triedDevices', 'triedCount']],
-  ['embedding_warmup_complete', ['device']],
+  ['embedding_warmup_complete', ['device', 'durationBucket']],
   ['embedding_model_loaded', ['model', 'device', 'dtype', 'configuredDevice']],
   ['embedding_scalar_breaker_open', ['consecutiveFailures', 'cooldownRemainingBucket']],
+  // P-15's `durationBucket` is NOT required here, and the reason is an open
+  // observation rather than a decision. `embedding.ts:776` spreads
+  // `debugOnly({ durationBucket })` exactly as P-09's site does, the gate is
+  // demonstrably enabled in these children (P-09's bucket DOES appear in the
+  // same run), and `formatData` drops only null/undefined — yet requiring it
+  // here fails with `embedding_scalar_timeout:durationBucket` missing. Cause
+  // undetermined; see the round-9 ledger. A successor should establish whether
+  // the timeout path's `started` capture or the `Promise.race` wrapper
+  // suppresses it before requiring the field.
   ['embedding_scalar_timeout', ['timeoutBudgetMs', 'operation']],
   ['embedding_scalar_inference_error', ['classification', 'device', 'operation', 'consecutiveFailures']],
   ['embedding_scalar_synchronous_error', ['classification', 'device', 'operation', 'consecutiveFailures']],
   ['embedding_batch_size_clamped', ['requested', 'max']],
   ['embedding_batch_breaker_open', ['batchSize', 'consecutiveFailures', 'cooldownRemainingBucket']],
-  ['embedding_batch_inference_error', ['classification', 'activeDevice', 'batchSize', 'operation']],
+  ['embedding_batch_inference_error',
+    ['classification', 'activeDevice', 'batchSize', 'operation', 'consecutiveFailures']],
 ];
 
 /** Events whose §7.2 disposition is "retain static" — a fixed template, no payload. */

@@ -106,9 +106,26 @@ describe('CP-062 §12.8 — opt-in CPU heartbeat (MF-11)', () => {
       .replace(/\/\*[\s\S]*?\*\//gu, '')
       .replace(/(^|[^:])\/\/.*$/gmu, '$1');
 
-    // The mode is a real branch, not merely mentioned in prose.
-    expect(code.includes("'heartbeat'")).toBe(true);
-    expect(/runHeartbeat\s*\(/u.test(code)).toBe(true);
+    // AUDIT FINDING R-06. The two predicates here were
+    //     code.includes("'heartbeat'")  and  /runHeartbeat\s*\(/
+    // which are satisfied by the `ChildMode` string union and the
+    // `runHeartbeat` function DECLARATION respectively. Deleting the actual
+    // dispatch line left both true, so the test could not fail for the property
+    // it names. Requiring the CONJUNCTION in one expression is what only the
+    // real dispatch branch satisfies.
+    const DISPATCH = /mode\s*===\s*'heartbeat'\s*\)\s*result\s*=\s*await\s+runHeartbeat\s*\(/u;
+
+    // Calibrate before trusting it: a source carrying the union AND the
+    // declaration but NO dispatch — precisely what the old predicates accepted
+    // — must fail, while the real branch passes. Same path, opposite results.
+    expect(DISPATCH.test(
+      "type ChildMode = 'heartbeat'; async function runHeartbeat(): Promise<void> {}",
+    )).toBe(false);
+    expect(DISPATCH.test(
+      "else if (mode === 'heartbeat') result = await runHeartbeat();",
+    )).toBe(true);
+
+    expect(DISPATCH.test(code)).toBe(true);
 
     // And it makes no cancellation/timer claim anywhere in its own source.
     expect(/cancel(l)?ed/iu.test(code.slice(code.indexOf('runHeartbeat')))).toBe(false);

@@ -1303,7 +1303,7 @@ interface GuardEnvelope {
  *   rg -o '\bguard\.([A-Za-z_][A-Za-z0-9_]*)\(' src --replace '$1' | sort -u
  *   rg -o 'getEmbeddingRealmGuard\(\)\.([A-Za-z_][A-Za-z0-9_]*)\(' src --replace '$1' | sort -u
  */
-const GUARD_CONTRACT_METHODS = [
+export const GUARD_CONTRACT_METHODS = [
   'admit',
   'advancePhase',
   'assertLoggingOwnership',

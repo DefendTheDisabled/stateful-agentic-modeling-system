@@ -24,6 +24,7 @@ import { createHash } from 'node:crypto';
 import { readdirSync, existsSync, readFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { GUARD_CONTRACT_METHODS } from '../../src/write/embedding-process-guard.js';
 
 const PACKAGE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const SRC_ROOT = join(PACKAGE_ROOT, 'src');
@@ -54,15 +55,39 @@ function codeOnly(source: string): string {
 function importedSpecifiers(source: string): string[] {
   const code = codeOnly(source);
   const found: string[] = [];
+  // AUDIT FINDING R-07. Three forms were recognized, so a SIDE-EFFECT import
+  // (`import 'x';`) or a TEMPLATE import (import(`x`)) could introduce the
+  // alternate module owner this census exists to exclude, without the census
+  // seeing it. REGENERATE this list by grepping the tree for import syntax
+  // rather than by inspection:
+  //
+  //   rg -n "import\s*\(|^\s*import\s|require\s*\(" src | rg -v "from '" 
+  //
   const patterns = [
-    /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
-    /\bfrom\s+['"]([^'"]+)['"]/g,
-    /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
+    /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g,   // dynamic, quoted
+    /\bimport\s*\(\s*`([^`]+)`\s*\)/g,          // dynamic, template literal
+    /\bimport\s+['"]([^'"]+)['"]/g,             // side-effect: import 'x';
+    /\bfrom\s+['"]([^'"]+)['"]/g,               // static / re-export
+    /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g,  // CJS
   ];
   for (const pattern of patterns) {
     for (const match of code.matchAll(pattern)) found.push(match[1]!);
   }
   return found;
+}
+
+/**
+ * R-07 — governed-specifier match, SUBPATH AWARE.
+ *
+ * The census previously compared by exact equality, so
+ * `@huggingface/transformers/src/...` — the very path §11.3 item 25 makes a
+ * hard failure — extracted correctly and then matched nothing. A governed
+ * package owns its subpaths for this purpose.
+ */
+function isGovernedSpecifier(specifier: string): boolean {
+  return (GOVERNED_SPECIFIERS as readonly string[]).some(
+    governed => specifier === governed || specifier.startsWith(`${governed}/`),
+  );
 }
 
 function walkTypeScript(directory: string): string[] {
@@ -109,12 +134,54 @@ describe('CP-062 §12.5 — durable static import/resolution census', () => {
     const importers: string[] = [];
     for (const file of walkTypeScript(SRC_ROOT)) {
       const specifiers = importedSpecifiers(readFileSync(file, 'utf8'));
-      if (specifiers.some(specifier => (GOVERNED_SPECIFIERS as readonly string[]).includes(specifier))) {
+      if (specifiers.some(isGovernedSpecifier)) {
         importers.push(relative(PACKAGE_ROOT, file));
       }
     }
     // An unknown owner blocks current-realm release (§12.5 item 1).
     expect(importers).toEqual([ALLOWED_IMPORTER]);
+  });
+
+  /**
+   * AUDIT FINDING R-01, completeness half — the same enumeration-closure class
+   * as R-07, and a gap I flagged in my own round-8 work: the contract list was
+   * derived once by matching two call forms, so its closure was never
+   * established. Re-deriving it here makes a NEW call site fail this test
+   * rather than silently widening what an incompatible guard may omit.
+   *
+   * RESIDUAL, stated rather than implied: this closes the two dominant call
+   * forms. A call through an alias — `const g = guard; g.foo()` — would still
+   * evade both this test and the original derivation. Closing that needs an
+   * AST/resolver pass, which is R-07's own recommended upgrade.
+   */
+  test('R-01 the guard contract list covers every method production invokes', () => {
+    const CALL_FORMS = [
+      /\bguard\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/g,
+      /getEmbeddingRealmGuard\(\)\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/g,
+    ];
+
+    // Calibrate: a real invocation registers, a prose mention does not.
+    const probe = (source: string): string[] => {
+      const out: string[] = [];
+      for (const form of CALL_FORMS) {
+        for (const match of codeOnly(source).matchAll(form)) out.push(match[1]!);
+      }
+      return out;
+    };
+    expect(probe('guard.configure();')).toContain('configure');
+    expect(probe('// the caller must guard.configure() before use')).not.toContain('configure');
+
+    const invoked = new Set<string>();
+    for (const file of walkTypeScript(SRC_ROOT)) {
+      for (const name of probe(readFileSync(file, 'utf8'))) invoked.add(name);
+    }
+    // Non-vacuity: the scan must actually find methods, or an empty set would
+    // satisfy the subset assertion below trivially.
+    expect(invoked.size).toBeGreaterThan(5);
+
+    const covered = new Set<string>(GUARD_CONTRACT_METHODS as readonly string[]);
+    const missing = [...invoked].filter(name => !covered.has(name)).sort();
+    expect(missing).toEqual([]);
   });
 
   test('the census discriminates a real import from a prose mention', () => {
@@ -124,6 +191,26 @@ describe('CP-062 §12.5 — durable static import/resolution census', () => {
       .toContain('onnxruntime-node');
     expect(importedSpecifiers('// onnxruntime-node 1.24+ EP availability by platform'))
       .not.toContain('onnxruntime-node');
+
+    // R-07 — the three forms the census could not see. Each is a real import
+    // that would create an alternate module owner, paired with a prose mention
+    // that must NOT register.
+    expect(importedSpecifiers("import '@huggingface/transformers';"))
+      .toContain('@huggingface/transformers');
+    expect(importedSpecifiers('// we deliberately never import \'@huggingface/transformers\' here'))
+      .not.toContain('@huggingface/transformers');
+
+    expect(importedSpecifiers('const m = await import(`onnxruntime-node`);'))
+      .toContain('onnxruntime-node');
+
+    // And the governed-subpath match. `@huggingface/transformers/src/...` is
+    // the path §11.3 item 25 makes a hard failure; exact equality never saw it.
+    expect(isGovernedSpecifier('@huggingface/transformers')).toBe(true);
+    expect(isGovernedSpecifier('@huggingface/transformers/src/models/session.js')).toBe(true);
+    // Confusable negative: a DIFFERENT package sharing the governed name as a
+    // prefix must not match, or the subpath rule would over-reach.
+    expect(isGovernedSpecifier('@huggingface/transformers-extra')).toBe(false);
+    expect(isGovernedSpecifier('onnxruntime-node-shim')).toBe(false);
     expect(importedSpecifiers('/* via @huggingface/transformers v3+ */'))
       .not.toContain('@huggingface/transformers');
   });
