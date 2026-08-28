@@ -397,19 +397,22 @@ export function enterUnavailable(
   // State update and claim decision happen together, synchronously, so two
   // racing producers cannot both claim a dispatch.
   //
-  // AUDIT FINDING R-05, PARTIALLY DECLINED. The audit asks that `toastClaimed`
-  // be false when no adapter is registered. That is NOT implemented, because
-  // the CP specifies the opposite and this would be a silent contract change of
-  // exactly the kind the audit itself warns against elsewhere in R-05:
-  //   - §6.14: absence of a client or TUI leaves nothing registered and makes
-  //     "dispatch a silent no-op — an expected, non-exceptional outcome". It
-  //     conditions DISPATCH on registration, never the claim;
-  //   - §6.12: the claim exists so two racing producers "cannot both claim a
-  //     dispatch", and is "returned as an observable fact for tests and logging,
-  //     NOT as work to perform".
-  // The claim therefore arbitrates between producers; it does not assert that a
-  // UI dispatch occurred. The genuine contract violation R-05 identified — an
-  // adapter being REGISTERED with no client — is fixed in `plugin/index.ts`.
+  // R-05's claim half was declined and Rev 28 ADJUDICATED it, so the governing
+  // statement is now the CP's rather than my reasoning from §6.14/§6.12:
+  //
+  //   `toastClaimed` records that an eligible transition atomically consumed
+  //   its one-shot dispatch entitlement. It asserts nothing about delivery.
+  //
+  // Three consequences, each proved by test rather than left to this comment:
+  //   - an ELIGIBLE transition (entered/escalated) consumes the entitlement and
+  //     reports true, whether or not an adapter exists to receive it;
+  //   - an UNCHANGED transition consumes nothing and reports false — see the
+  //     three `'unchanged'` returns below;
+  //   - registering an adapter LATE replays nothing, because the entitlement
+  //     was already consumed and `registerToastAdapter` only assigns the field.
+  //
+  // The genuine contract violation R-05 did identify — an adapter being
+  // REGISTERED when there is no client or TUI — is fixed in `plugin/index.ts`.
   env.episodeCounter += 1;
   const episodeEpoch = env.episodeCounter;
   env.state = {

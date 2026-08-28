@@ -27,6 +27,7 @@ import {
   getEmbeddingAvailability,
   getSemanticUnavailableInfo,
   registerToastAdapter,
+  hasRegisteredToastAdapter,
   resetEmbeddingHealthForTests,
   selectInstructionText,
   validateEmbeddingHealthSingleton,
@@ -159,6 +160,70 @@ describe('CP-062 §6.12 — the availability condition transition table', () => 
     // Cleared only by test reset, standing in for process replacement.
     resetEmbeddingHealthForTests();
     expect(getEmbeddingAvailability()).toEqual({ available: true });
+  });
+
+  /**
+   * Rev 28 alignment. Its adjudication is that `toastClaimed` records that an
+   * ELIGIBLE transition atomically consumed its one-shot dispatch entitlement,
+   * and asserts nothing about delivery. The behaviour was already correct; the
+   * suite did not prove these two halves of it.
+   */
+  test('Rev 28: an unchanged repeat consumes no entitlement', () => {
+    resetEmbeddingHealthForTests();
+    registerToastAdapter(() => undefined);
+
+    // Eligible transition: consumes the entitlement.
+    const first = enterUnavailable('ownership_stall', 1, 1);
+    expect(first.transition).toBe('entered');
+    expect(first.toastClaimed).toBe(true);
+
+    // Confusable negative — a repeat observation of the SAME stall looks like
+    // another producer arriving, but is not an eligible transition.
+    const repeat = enterUnavailable('ownership_stall', 1, 1);
+    expect(repeat.transition).toBe('unchanged');
+    expect(repeat.toastClaimed).toBe(false);
+    expect(repeat.episodeEpoch).toBe(first.episodeEpoch);
+
+    // Escalation IS eligible and consumes a fresh entitlement...
+    const escalated = enterUnavailable('terminal_device_loss');
+    expect(escalated.transition).toBe('escalated');
+    expect(escalated.toastClaimed).toBe(true);
+
+    // ...after which terminal is absorbing, so nothing further is eligible.
+    const afterTerminal = enterUnavailable('terminal_device_loss');
+    expect(afterTerminal.transition).toBe('unchanged');
+    expect(afterTerminal.toastClaimed).toBe(false);
+  });
+
+  test('Rev 28: registering an adapter late replays nothing', () => {
+    resetEmbeddingHealthForTests();
+
+    // No adapter registered. The entitlement is still consumed, because the
+    // claim records CONSUMPTION, not delivery — the point Rev 28 settled.
+    const entered = enterUnavailable('terminal_device_loss');
+    expect(entered.transition).toBe('entered');
+    expect(entered.toastClaimed).toBe(true);
+
+    // Register late. The already-consumed episode must not be replayed to it.
+    const delivered: unknown[] = [];
+    registerToastAdapter(payload => { delivered.push(payload); });
+    expect(hasRegisteredToastAdapter()).toBe(true);
+    expect(delivered).toEqual([]);
+
+    // And terminal being absorbing, no later transition is eligible either.
+    const again = enterUnavailable('terminal_device_loss');
+    expect(again.toastClaimed).toBe(false);
+    expect(delivered).toEqual([]);
+
+    // Positive control: a NEW episode after reset does dispatch to the
+    // registered adapter, so the emptiness above is suppression of replay
+    // rather than an adapter that never receives anything.
+    resetEmbeddingHealthForTests();
+    const fresh: unknown[] = [];
+    registerToastAdapter(payload => { fresh.push(payload); });
+    const opened = enterUnavailable('terminal_device_loss');
+    expect(opened.toastClaimed).toBe(true);
+    expect(fresh).toHaveLength(1);
   });
 
   test('stall lifecycle: clears on its exact operation, opens a new episode (V-10)', () => {
