@@ -384,8 +384,11 @@ describe('CP-062 §6.14 / C-11 — the present-state toast', () => {
   });
 });
 
-describe('CP-062 §12.10 V-18 — visibility cannot affect containment', () => {
-  test('faults at every visibility entry point are absorbed', () => {
+describe('CP-062 §12.10 V-18 — a THROWING visibility surface cannot affect containment', () => {
+  // Throws are the whole of what the absorbing catches bound. They cannot bound
+  // an adapter that never returns or burns unbounded synchronous time, which is
+  // outside DD-22's carrier precondition rather than covered here.
+  test('a thrown fault at the toast entry point is absorbed and containment proceeds', () => {
     const guard = getEmbeddingRealmGuard();
     guard.resetForTests();
 
@@ -484,6 +487,67 @@ describe('CP-062 §10.9 / V-19 — hook_enabled: false is a stated scope boundar
       thisFile.replace(/no test or document claims[\s\S]{0,120}/gu, ''),
     )).toBe(false);
   });
+
+  // NO-CLAIM-CHECK-SELF-EXCLUDE-BEGIN
+  //
+  // Executable enforcement of the developer contract's §2.0 no-claim invariant —
+  // "do not write a check, a test, or a sentence that claims resistance to
+  // [a behaviour-substituting carrier]" — and of §5's assertion of compliance
+  // with it ("No test and no statement in this document claims otherwise").
+  //
+  // That assertion had no executable check, and the class it governs regressed
+  // across five review rounds. The reason is structural: these statements never
+  // mention the guarantee. They read as justifications for a check ("so a second
+  // module copy cannot mutate the contract"), so a reviewer hunting
+  // guarantee-shaped sentences does not see them.
+  //
+  // Modelled on the hook_enabled check above, including its self-exclusion: this
+  // block states the prohibited shapes in order to forbid them, so it is
+  // stripped from every scanned file. Without that it matches itself forever.
+  //
+  // WHAT IT DOES AND DOES NOT ESTABLISH. It is a regression tripwire for the
+  // claim shapes that actually recurred, not a proof of the invariant. Its
+  // disclaimer test is deliberately broad, which biases it against false alarms
+  // and therefore costs recall: a resistance claim that happens to contain an
+  // unrelated negation would pass. The calibration below shows it CAN fail; it
+  // says nothing about what it might miss.
+  const NO_CLAIM_SURFACES = [
+    'src/core/embedding-health.ts',
+    'src/write/embedding-process-guard.ts',
+    'docs/embedding-incident-containment.md',
+    'tests/core/embedding-health.test.ts',
+    'tests/write/embedding-process-guard.test.ts',
+    'tests/plugin/embedding-visibility.test.ts',
+  ];
+
+  const RESISTANCE = [
+    /(?:resist|defend|protect|withstand|immune|secure)[a-z]*\b[^.]{0,90}\b(?:hostile|adversarial|behaviour-substituting|behavior-substituting|malicious)[^.]{0,50}\bcarrier/iu,
+    /\b(?:hostile|adversarial|behaviour-substituting|behavior-substituting|malicious)[^.]{0,50}\bcarrier\b[^.]{0,90}(?:cannot|can not|is unable to|is prevented|is blocked|is defeated)/iu,
+    /\bis\s+(?:a\s+)?security boundary\b/iu,
+  ];
+  const DISCLAIMED = /\bnot\b|\bno\b|\bneither\b|\bnor\b|never|out of scope|outside|violates|precondition|does not|do not|excluded|rather than|cannot establish/iu;
+
+  const claimsResistance = (text: string): string[] =>
+    text
+      .replace(/NO-CLAIM-CHECK-SELF-EXCLUDE-BEGIN[\s\S]*?NO-CLAIM-CHECK-SELF-EXCLUDE-END/u, '')
+      .split(/(?<=[.!?])\s+|\n{2,}/u)
+      .map(s => s.replace(/\s+/gu, ' ').trim())
+      .filter(s => RESISTANCE.some(r => r.test(s)) && !DISCLAIMED.test(s));
+
+  test('no source, test, or document claims resistance to a behaviour-substituting carrier', () => {
+    // CALIBRATION, positive control: a planted violation MUST be caught, or the
+    // clean result below is an assertion that could never have failed.
+    expect(claimsResistance('The realm singleton resists a hostile carrier.')).toHaveLength(1);
+    // CONFUSABLE NEGATIVE: the same vocabulary in the DISCLAIMING form the
+    // record legitimately uses must NOT be caught — otherwise the check would
+    // forbid exactly the sentences the invariant requires be written.
+    expect(claimsResistance('A behaviour-substituting carrier is excluded by precondition, never defended against.')).toHaveLength(0);
+
+    for (const path of NO_CLAIM_SURFACES) {
+      expect(claimsResistance(readFileSync(join(PACKAGE_ROOT, path), 'utf8'))).toEqual([]);
+    }
+  });
+  // NO-CLAIM-CHECK-SELF-EXCLUDE-END
 });
 
 // ─── V-23 — frozen text byte-equality ───────────────────────────────────────

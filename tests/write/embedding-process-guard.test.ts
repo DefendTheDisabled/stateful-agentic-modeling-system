@@ -174,7 +174,12 @@ describe('CP-062 §12.1 — realm state and provider instances', () => {
     expect(envelope.descriptor).toBe('dtd.sams.embedding-realm-guard');
     expect(envelope.version).toBe(1);
     expect(envelope.guard).toBe(first);
-    // The envelope is frozen, so a second module copy cannot mutate the contract.
+    // The envelope THIS MODULE writes is frozen with own data descriptors, so a
+    // second module copy cannot reassign `guard` on it. That is a fact about the
+    // production envelope below, NOT a general inference from frozenness:
+    // `Object.isFrozen()` does not disable an accessor's setter, and the frozen
+    // accessor-envelope fixtures later in this file plant exactly that and prove
+    // the setter still runs. Inspection cannot establish behaviour (DD-22).
     expect(Object.isFrozen(envelope)).toBe(true);
   });
 
@@ -631,15 +636,18 @@ describe('CP-062 §12.1 — realm state and provider instances', () => {
     const key = Symbol.for(EMBEDDING_REALM_GUARD_SYMBOL_KEY);
     const host = globalThis as Record<symbol, unknown>;
     const saved = host[key];
-    const hostile = Object.freeze({ descriptor: 'someone-elses-guard', version: 99 });
-    host[key] = hostile;
+    // Named for what it IS: an ordinary, faithful, frozen object carrying a
+    // foreign descriptor. Calling it "hostile" invited the intent-vs-mechanism
+    // confusion DD-22 exists to remove - nothing here substitutes behaviour.
+    const foreignEnvelope = Object.freeze({ descriptor: 'someone-elses-guard', version: 99 });
+    host[key] = foreignEnvelope;
     try {
       const guard = getEmbeddingRealmGuard();
       expect(guard.isIncompatible()).toBe(true);
       // Fail-closed generic-null before any factory/pipe work.
       expect(guard.admit('factory')).toEqual({ admitted: false, refusal: 'guard_incompatible' });
       // The existing value is neither replaced nor merged.
-      expect(host[key]).toBe(hostile);
+      expect(host[key]).toBe(foreignEnvelope);
     } finally {
       host[key] = saved;
     }

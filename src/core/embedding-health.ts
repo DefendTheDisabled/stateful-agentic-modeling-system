@@ -27,7 +27,11 @@
  * ────────────────────────────────────────────────────────────────────────────
  * Producers never read-then-write. `enterUnavailable` updates state AND decides
  * toast eligibility in ONE synchronous operation, so two producers racing —
- * terminal containment and a watchdog callback — cannot both claim a dispatch.
+ * terminal containment and a watchdog callback — cannot both claim a dispatch
+ * WHILE THE CARRIER REMAINS BEHAVIOURALLY FAITHFUL to its inspected shape. A
+ * behaviour-substituting carrier can falsify the read-modify-write this rests
+ * on, and is out of scope (DD-22; `docs/embedding-incident-containment.md`
+ * §2.0, which qualifies this same claim).
  * Where the claim is taken, THIS MODULE invokes the registered adapter before
  * returning. `toastClaimed` is returned as an observable fact for tests and
  * logging, not as work for the caller to perform.
@@ -241,10 +245,16 @@ function createEnvelope(): HealthEnvelope {
  * `getEmbeddingAvailability()`, `registerToastAdapter()`, or
  * `enterUnavailable()` - after provider construction, bypassing the designated
  * `EmbeddingHealthIncompatibleError` path entirely (11.3 item 28; 16.1
- * criteria 36 and 42). C-08 requires every entry point to be total - within
- * DD-22's faithfully-behaving-carrier precondition - and to never throw into
- * guard or containment code, so a mislabelled contract must be rejected here
- * rather than discovered later at a call site.
+ * criteria 36 and 42). C-08 requires every entry point to be total, AND to
+ * never throw into guard or containment code - BOTH conjuncts holding only
+ * within DD-22's faithfully-behaving-carrier precondition, not just the first.
+ * Neither survives a behaviour-substituting carrier: a trap that passes
+ * validation and then throws on a later read propagates out of
+ * `getEmbeddingAvailability()`, `getSemanticUnavailableInfo()`,
+ * `enterUnavailable()` and `clearUnavailable()`, all of which read the carrier
+ * after `isCompatible()` has returned. That is measured, not inferred. Within
+ * the precondition, a mislabelled contract must be rejected here rather than
+ * discovered later at a call site.
  *
  * Note this is the OPPOSITE correction to the guard's MF-01: the guard was too
  * STRICT (nominal `instanceof` across module copies), this was too PERMISSIVE.
@@ -269,8 +279,15 @@ function isCompatible(value: unknown): value is HealthEnvelope {
     //
     // The only shape whose assignment semantics are defined is an own DATA
     // descriptor that is writable. Accessors are therefore rejected outright
-    // rather than interrogated — which also means no hostile getter on these
-    // fields is ever invoked, because the shape check precedes the read.
+    // rather than interrogated, so an ACCESSOR's getter is never invoked here.
+    //
+    // That is the whole of it. It does NOT follow that no hostile getter runs:
+    // a Proxy over a target with genuine own writable data descriptors passes
+    // this loop, because `getOwnPropertyDescriptor` and `[[Get]]` are separate
+    // traps - and the value reads below then go through its `get` trap.
+    // Measured, not argued: `tests/core/embedding-health.test.ts` counts the
+    // validator's interposed reads at `interposed > 0`. Inspecting shape cannot
+    // establish behaviour; that is why DD-22 states a precondition instead.
     for (const field of ['state', 'episodeCounter', 'toastAdapter'] as const) {
       const descriptor = Object.getOwnPropertyDescriptor(value, field);
       if (descriptor === undefined) return false;
@@ -314,8 +331,11 @@ function isCompatible(value: unknown): value is HealthEnvelope {
     }
     return true;
   } catch {
-    // AUDIT R15. Any hostile getter or Proxy trap encountered while inspecting
-    // must reach the DESIGNATED fail-closed path. Previously such a failure
+    // AUDIT R15. Any getter or Proxy trap that THROWS while inspecting must
+    // reach the DESIGNATED fail-closed path. Throwing is the whole of what this
+    // catch can route: a trap that returns normally through validation and
+    // misbehaves afterwards never arrives here at all - that is the DD-22
+    // precondition, not a gap in this handler. Previously such a failure
     // escaped as its raw error — the probe captured `raw C:/sensitive/path` —
     // which both bypassed `EmbeddingHealthIncompatibleError` and defeated
     // SF-03's content-free startup redaction, since that catch keys on the
@@ -409,7 +429,9 @@ function dispatchToast(env: HealthEnvelope, selector: ToastSelector): void {
     if (adapter === null) return;
     adapter(FROZEN_TOAST_PAYLOADS[selector]);
   } catch {
-    /* absorbed — failure here can never affect containment */
+    /* Absorbed: what the adapter THROWS cannot affect containment. Throws are
+       the whole of what a catch bounds - it cannot bound an adapter that never
+       returns or consumes unbounded synchronous time (DD-22). */
   }
 }
 
@@ -433,9 +455,14 @@ export interface UnavailableDetail {
  * behaviour-substituting carrier violates that precondition and is out of
  * scope - this is not an adversarial guarantee.
  *
- * Terminal loss is ABSORBING: it never clears in-realm and never yields another
- * transition. A stall may escalate to terminal exactly once, which is the one
- * transition where the required user action materially changes.
+ * The precondition above governs what follows, not just the sentence it sits in.
+ * Terminal loss is ABSORBING: this module never clears it and never yields
+ * another transition from it, and a stall may escalate to terminal exactly once
+ * - the one transition where the required user action materially changes. Those
+ * are statements about THIS MODULE'S OWN WRITES. A behaviour-substituting
+ * carrier can present any state it likes on the next read, so read them as
+ * conditional too. ("in-realm" was the wrong scope word here: the excluded case
+ * IS an in-realm carrier.)
  *
  * `detail` is additive to the §6.12 signature. It carries the finite classifier
  * signal and the revalidated operation phase, which the operational record
@@ -457,7 +484,7 @@ export function enterUnavailable(
   const current = env.state;
   const now = Date.now();
 
-  // ── Terminal is absorbing: nothing in-realm changes it. ──
+  // ── Terminal is absorbing: this module never changes it once set. ──
   if (!current.available && current.reason === 'terminal_device_loss') {
     return { transition: 'unchanged', episodeEpoch: current.episodeEpoch, toastClaimed: false };
   }
@@ -578,9 +605,12 @@ export function enterUnavailable(
  * The matching clearer, total on the SAME DD-22 carrier precondition as
  * `enterUnavailable` above - not an adversarial guarantee.
  *
- * A settlement clears the condition ONLY if its token and generation match the
- * recorded ones — a stale settlement from a superseded operation never clears a
- * newer episode. Terminal never clears.
+ * That precondition governs the rest of this comment, not only its first
+ * sentence. A settlement clears the condition ONLY if its token and generation
+ * match the recorded ones; a stale settlement from a superseded operation does
+ * not clear a newer episode, and this module never clears terminal. Again these
+ * describe THIS MODULE'S OWN WRITES - what a behaviour-substituting carrier
+ * subsequently reports is outside them.
  */
 export function clearUnavailable(token: number, generation: number): boolean {
   const env = envelope();

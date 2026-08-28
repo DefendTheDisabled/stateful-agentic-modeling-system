@@ -146,7 +146,7 @@ describe('CP-062 §6.12 — the availability condition transition table', () => 
     expect(toasts[1]).toEqual(FROZEN_TOAST_PAYLOADS['escalated:replace_realm']);
   });
 
-  test('terminal is absorbing: nothing in-realm changes it (V-09)', () => {
+  test('terminal is absorbing: this module never changes it once set (V-09)', () => {
     const toasts = captureToasts();
     enterUnavailable('terminal_device_loss', null, null, { classification: 'webgpu_device_lost' });
 
@@ -1231,7 +1231,7 @@ describe('CP-062 audit finding MF-05 — malformed health contracts are rejected
 // missing fields - which is precisely the TypeError the auditor observed. The
 // positive control below (a well-formed envelope still works) means a module
 // that returned safe defaults for EVERYTHING could not pass either.
-describe('CP-062 audit finding MF-05(b) - health entry points never throw', () => {
+describe('CP-062 audit finding MF-05(b) - health entry points never throw for ORDINARY faithful envelopes', () => {
   const SYMBOL = Symbol.for(EMBEDDING_HEALTH_SYMBOL_KEY);
 
   const malformed: Array<{ name: string; value: unknown }> = [

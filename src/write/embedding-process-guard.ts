@@ -7,9 +7,12 @@
  *
  * Scope, stated exactly: this guard is **realm-local**, not OS-process-global
  * (§6.1, DD-02). `globalThis` is realm-scoped. The guard protects against
- * ACCIDENTAL duplicate module resolution inside one realm. It does **not**
- * coordinate another Bun Worker, another OpenCode backend process, another OS
- * process, or another JavaScript realm.
+ * ACCIDENTAL duplicate module resolution inside one realm WHILE THE OCCUPANT AT
+ * THE REALM SYMBOL REMAINS BEHAVIOURALLY FAITHFUL to its inspected shape -
+ * DD-22's precondition, stated in full below. "Accidental" names how a duplicate
+ * arose; it does NOT imply faithfulness, and is not the qualifier this
+ * protection depends on. It does **not** coordinate another Bun Worker, another
+ * OpenCode backend process, another OS process, or another JavaScript realm.
  *
  * Rev 33 / DD-22 states the boundary as a MECHANISM PRECONDITION rather than an
  * intent test: the guarantee holds while the occupant at the realm symbol is
@@ -1394,6 +1397,14 @@ function isCompatibleEnvelope(value: unknown): value is GuardEnvelope {
     // creates exactly that (`Object.freeze({descriptor, version, guard})`
     // yields data descriptors with `writable:false, configurable:false`), so
     // requiring it rejects nothing this module writes.
+    //
+    // Read that as NECESSITY, not sufficiency. An own data slot is what this
+    // check requires; it does not establish that reads and writes behave as the
+    // descriptor represents. Nothing inspectable can - a Proxy reports data
+    // descriptors here while running separate `get`/`set` traps. That gap is
+    // why DD-22 states a carrier precondition instead of a stronger check, and
+    // it is the same limit the health validator documents (`core/
+    // embedding-health.ts`, AUDIT R15).
     if (!Object.isFrozen(value)) return false;
     for (const field of ['descriptor', 'version', 'guard'] as const) {
       const descriptor = Object.getOwnPropertyDescriptor(value, field);
