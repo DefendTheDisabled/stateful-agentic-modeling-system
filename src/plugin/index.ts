@@ -1331,10 +1331,23 @@ function registerHooks(
  * only that the health module happened to pass a frozen constant in ordinary
  * flow; it never attempted an arbitrary payload and never called this function.
  */
-export function createToastAdapter(client: unknown): ToastAdapter {
+export function createToastAdapter(client: unknown): ToastAdapter | null {
+  // AUDIT FINDING R-05. This previously ALWAYS returned a function and
+  // feature-detected at dispatch time, so `samsPlugin` always registered
+  // something. The adapter then silently returned when no TUI existed — but
+  // health saw a real adapter and CONSUMED the episode's toast claim, so a
+  // headless process burned its one claim on a dispatch that never happened.
+  // §6.14 requires that absence of a client or TUI leave NOTHING registered,
+  // which is only achievable by detecting here rather than inside the closure.
+  const detectedTui = (client as { tui?: { showToast?: (request: unknown) => unknown } } | null | undefined)?.tui;
+  if (typeof detectedTui?.showToast !== 'function') return null;
+
   return (payload: FrozenToastPayload): void => {
     try {
       if (!isFrozenToastPayload(payload)) return;
+      // Re-read at dispatch rather than closing over the detected reference:
+      // the handle could be torn down between registration and dispatch, and
+      // this path must remain total.
       const tui = (client as { tui?: { showToast?: (request: unknown) => unknown } } | null | undefined)?.tui;
       const showToast = tui?.showToast;
       if (typeof showToast !== 'function') return;
@@ -1361,7 +1374,11 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
   // after initializePlugin returns — it is assigned a few lines below, and the
   // field's own comment says "Set by samsPlugin() after init" — so sourcing it
   // there would make the frozen order unsatisfiable.
-  registerToastAdapter(createToastAdapter(input.client));
+  // R-05 — register ONLY when a usable TUI exists. Registering a no-op adapter
+  // would let the health module consume the episode's toast claim for a
+  // dispatch that can never occur (§6.14).
+  const toastAdapter = createToastAdapter(input.client);
+  if (toastAdapter !== null) registerToastAdapter(toastAdapter);
 
   let state: SAMSPluginState;
   try {

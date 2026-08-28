@@ -33,6 +33,7 @@ import {
   getEmbeddingAvailability,
   getSemanticUnavailableInfo,
   registerToastAdapter,
+  hasRegisteredToastAdapter,
   resetEmbeddingHealthForTests,
   selectInstructionText,
   type FrozenToastPayload,
@@ -433,10 +434,19 @@ describe('CP-062 §10.9 / V-19 — hook_enabled: false is a stated scope boundar
   });
 
   test('the adapter is registered before initializePlugin constructs the provider', () => {
+    // R-05 split the single `registerToastAdapter(createToastAdapter(...))`
+    // expression into construction plus conditional registration, so the old
+    // one-literal search no longer matches. The PROPERTY is unchanged: both
+    // steps must precede provider construction, because a claimed toast needs
+    // somewhere to go by the time step (3) runs.
     const source = codeOnly('src/plugin/index.ts');
-    const registerAt = source.indexOf('registerToastAdapter(createToastAdapter(input.client))');
+    const constructAt = source.indexOf('createToastAdapter(input.client)');
+    const registerAt = source.indexOf('registerToastAdapter(toastAdapter)');
     const initAt = source.indexOf('state = initializePlugin(');
-    expect(registerAt).toBeGreaterThan(0);
+    // Each must be found — a missing literal would otherwise yield -1 and make
+    // the ordering comparisons below pass vacuously.
+    expect(constructAt).toBeGreaterThan(0);
+    expect(registerAt).toBeGreaterThan(constructAt);
     expect(initAt).toBeGreaterThan(registerAt);
   });
 
@@ -621,9 +631,21 @@ describe('CP-062 audit finding MF-12 - the real toast adapter rejects non-frozen
     return { calls, client };
   }
 
+  /**
+   * R-05 — `createToastAdapter` now returns null when no usable TUI exists, so
+   * these dispatch tests must assert they got a real adapter. That assertion is
+   * also the non-vacuity guard: without it, a future change returning null here
+   * would make every "nothing dispatched" assertion below pass trivially.
+   */
+  function adapterFor(client: unknown): NonNullable<ReturnType<typeof createToastAdapter>> {
+    const adapter = createToastAdapter(client);
+    expect(adapter).not.toBeNull();
+    return adapter as NonNullable<ReturnType<typeof createToastAdapter>>;
+  }
+
   test('a genuine frozen payload dispatches, wrapped as { body: payload }', () => {
     const { calls, client } = harness();
-    const adapter = createToastAdapter(client);
+    const adapter = adapterFor(client);
     const genuine = FROZEN_TOAST_PAYLOADS['entered:replace_realm'];
 
     adapter(genuine);
@@ -635,7 +657,7 @@ describe('CP-062 audit finding MF-12 - the real toast adapter rejects non-frozen
 
   test('a STRUCTURALLY IDENTICAL clone is rejected - identity, not shape', () => {
     const { calls, client } = harness();
-    const adapter = createToastAdapter(client);
+    const adapter = adapterFor(client);
     const genuine = FROZEN_TOAST_PAYLOADS['entered:replace_realm'];
 
     // Same title, message, variant and duration - a different object.
@@ -650,7 +672,7 @@ describe('CP-062 audit finding MF-12 - the real toast adapter rejects non-frozen
 
   test('an arbitrary payload with attacker-chosen text is rejected', () => {
     const { calls, client } = harness();
-    const adapter = createToastAdapter(client);
+    const adapter = adapterFor(client);
 
     const arbitrary = {
       title: 'ARBITRARY-TITLE',
@@ -666,7 +688,7 @@ describe('CP-062 audit finding MF-12 - the real toast adapter rejects non-frozen
 
   test('all three frozen payloads dispatch, and nothing else does', () => {
     const { calls, client } = harness();
-    const adapter = createToastAdapter(client);
+    const adapter = adapterFor(client);
 
     for (const selector of Object.keys(FROZEN_TOAST_PAYLOADS) as Array<keyof typeof FROZEN_TOAST_PAYLOADS>) {
       adapter(FROZEN_TOAST_PAYLOADS[selector]);
@@ -677,14 +699,44 @@ describe('CP-062 audit finding MF-12 - the real toast adapter rejects non-frozen
     expect(calls.length).toBe(3);
   });
 
-  test('the adapter stays total: no client, no TUI, and a throwing surface', () => {
-    const genuine = FROZEN_TOAST_PAYLOADS['entered:may_self_clear'];
+  test('R-05 with no client, NOTHING is registered on the health module', () => {
+    // §6.14: absence of a client or TUI must leave nothing registered. This is
+    // the half of R-05 that is a genuine contract violation — `hasRegistered`
+    // reported true in a headless process because `createToastAdapter` always
+    // returned a function. Mirrors samsPlugin's step (1) exactly.
+    resetEmbeddingHealthForTests();
+    const none = createToastAdapter(null);
+    if (none !== null) registerToastAdapter(none);
+    expect(hasRegisteredToastAdapter()).toBe(false);
 
-    expect(() => createToastAdapter(null)(genuine)).not.toThrow();
-    expect(() => createToastAdapter({})(genuine)).not.toThrow();
-    expect(() => createToastAdapter({ tui: {} })(genuine)).not.toThrow();
-    expect(() => createToastAdapter({
+    // Confusable positive: the SAME flow with a usable TUI does register, so
+    // the assertion above discriminates on client presence rather than on
+    // registration never happening.
+    resetEmbeddingHealthForTests();
+    const real = createToastAdapter({ tui: { showToast: () => undefined } });
+    if (real !== null) registerToastAdapter(real);
+    expect(hasRegisteredToastAdapter()).toBe(true);
+  });
+
+  test('R-05 no client, no tui, or no showToast yields NO adapter at all', () => {
+    // §6.14 requires that absence of a client or TUI leave NOTHING registered.
+    // This previously returned a silent no-op function, which health accepted
+    // as a real adapter and whose episode claim it then consumed.
+    expect(createToastAdapter(null)).toBeNull();
+    expect(createToastAdapter(undefined)).toBeNull();
+    expect(createToastAdapter({})).toBeNull();
+    expect(createToastAdapter({ tui: {} })).toBeNull();
+    expect(createToastAdapter({ tui: { showToast: 'not-a-function' } })).toBeNull();
+
+    // Confusable positive: a client that DOES expose a callable showToast
+    // yields a real adapter, so the nulls above discriminate on the property
+    // named rather than on `createToastAdapter` always returning null.
+    const genuine = FROZEN_TOAST_PAYLOADS['entered:may_self_clear'];
+    const throwing = createToastAdapter({
       tui: { showToast: () => { throw new Error('toast surface exploded'); } },
-    })(genuine)).not.toThrow();
+    });
+    expect(throwing).not.toBeNull();
+    // And it remains TOTAL even when the surface itself explodes.
+    expect(() => throwing!(genuine)).not.toThrow();
   });
 });
