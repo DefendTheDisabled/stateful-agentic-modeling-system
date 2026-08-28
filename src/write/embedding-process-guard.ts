@@ -1349,6 +1349,18 @@ function isCompatibleEnvelope(value: unknown): value is GuardEnvelope {
   const envelope = value as Partial<GuardEnvelope>;
   if (envelope.descriptor !== GUARD_DESCRIPTOR) return false;
   if (envelope.version !== GUARD_CONTRACT_VERSION) return false;
+  // AUDIT R-01 (remaining half). §6.1 names a frozen contract as part of the
+  // compatibility condition, and the ENVELOPE is that contract. The creation
+  // path already freezes it (see `getEmbeddingRealmGuard`), so requiring it on
+  // the read side rejects no envelope this module writes — it rejects a
+  // PLANTED one whose `guard` binding a duplicate module copy could reassign,
+  // splitting the realm the symbol exists to keep single.
+  //
+  // Note this is the opposite requirement to the guard's below, and both are
+  // deliberate: the envelope is an immutable binding, while the guard mutates
+  // its own state on every admission.
+  if (!Object.isFrozen(value)) return false;
+
   const guard = envelope.guard as Record<string, unknown> | null | undefined;
   if (guard === null || guard === undefined || typeof guard !== 'object') return false;
   // §6.1 names a "frozen contract" as an incompatibility condition alongside

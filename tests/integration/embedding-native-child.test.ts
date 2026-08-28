@@ -280,7 +280,13 @@ const PERMITTED_FIELDS: ReadonlyArray<readonly [string, readonly string[]]> = [
   // undetermined; see the round-9 ledger. A successor should establish whether
   // the timeout path's `started` capture or the `Promise.race` wrapper
   // suppresses it before requiring the field.
-  ['embedding_scalar_timeout', ['timeoutBudgetMs', 'operation']],
+  // AUDIT N-04. `durationBucket` was omitted here, so the oracle could not fail
+  // if the product field disappeared. It was never a product defect: a direct
+  // probe of the real 200 ms `Promise.race` under SAMS_DEBUG=true captured
+  // {"timeoutBudgetMs":200,"operation":1,"durationBucket":8}. Three rounds of
+  // narrowing chased an absence this list manufactured. P-08 and P-09 already
+  // require their buckets, so requiring it here is consistent, not novel.
+  ['embedding_scalar_timeout', ['timeoutBudgetMs', 'operation', 'durationBucket']],
   ['embedding_scalar_inference_error', ['classification', 'device', 'operation', 'consecutiveFailures']],
   ['embedding_scalar_synchronous_error', ['classification', 'device', 'operation', 'consecutiveFailures']],
   ['embedding_batch_size_clamped', ['requested', 'max']],
@@ -593,11 +599,15 @@ describe('CP-062 §7.3 paired child privacy proof', () => {
       // message text. Positive and confusable negative through the same path,
       // required to yield opposite results.
       expect(missingPermittedFields(
-        'x embedding_scalar_timeout | timeoutBudgetMs=200 operation=7',
+        'x embedding_scalar_timeout | timeoutBudgetMs=200 operation=7 durationBucket=8',
       )).toEqual([]);
+      // The confusable negative is now the field the oracle used to bless away:
+      // a P-15 line complete in every OTHER respect but missing `durationBucket`
+      // must be reported incomplete. Previously this exact line counted as
+      // complete, which is why the omission survived three rounds.
       expect(missingPermittedFields(
-        'x embedding_scalar_timeout | timeoutBudgetMs=200',
-      )).toEqual(['embedding_scalar_timeout:operation']);
+        'x embedding_scalar_timeout | timeoutBudgetMs=200 operation=7',
+      )).toEqual(['embedding_scalar_timeout:durationBucket']);
       // An event that never fired is not a missing-field failure — coverage is
       // the measured-rows test's responsibility, not this one's.
       expect(missingPermittedFields('nothing here')).toEqual([]);

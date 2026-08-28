@@ -860,12 +860,50 @@ describe('CP-062 audit finding MF-05 — malformed health contracts are rejected
           episodeEpoch: 1,
           token: 7,
           generation: 3,
+          // AUDIT N-01 (a). Previously omitted, which repeated the
+          // implementation's own gap and made this positive pass for the wrong
+          // reason: `HealthUnavailableState` requires `toastClaimed`, and
+          // `enterUnavailable()` both reads and writes it.
+          toastClaimed: false,
         },
         episodeCounter: 1,
         toastAdapter: null,
       };
       expect(() => validateEmbeddingHealthSingleton()).not.toThrow();
       expect(getEmbeddingAvailability().available).toBe(false);
+
+      // NEGATIVE - AUDIT N-01 (a). Every discriminant field present EXCEPT
+      // `toastClaimed`, so it differs from the positive above by exactly one
+      // field. That confusability is the point: the previous positive omitted
+      // the field too, repeating the implementation gap and passing for the
+      // wrong reason.
+      host[key] = {
+        descriptor: 'dtd.sams.embedding-health',
+        version: 1,
+        state: {
+          available: false, reason: 'ownership_stall',
+          enteredAtMs: 1, episodeEpoch: 1, token: 7, generation: 3,
+        },
+        episodeCounter: 1,
+        toastAdapter: null,
+      };
+      expect(() => validateEmbeddingHealthSingleton()).toThrow(EmbeddingHealthIncompatibleError);
+
+      // NEGATIVE - AUDIT N-01 (b). A getter-only accessor `state`. The previous
+      // predicate tested `descriptor.writable === false`, but an ACCESSOR
+      // descriptor has no `writable` member at all, so this passed validation
+      // and `enterUnavailable()` then threw: accepted-but-unusable.
+      const accessorEnvelope: Record<string, unknown> = {
+        descriptor: 'dtd.sams.embedding-health',
+        version: 1,
+        episodeCounter: 0,
+        toastAdapter: null,
+      };
+      Object.defineProperty(accessorEnvelope, 'state', {
+        configurable: true, enumerable: true, get: () => ({ available: true }),
+      });
+      host[key] = accessorEnvelope;
+      expect(() => validateEmbeddingHealthSingleton()).toThrow(EmbeddingHealthIncompatibleError);
     } finally {
       if (saved === undefined) delete host[key];
       else host[key] = saved;

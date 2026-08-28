@@ -723,6 +723,27 @@ describe('CP-062 §12.2 — observable-boundary and late-settlement behaviour', 
     await expect(invoke(() => 'ok')).resolves.toBe('ok');
     // And an already-async rejection is preserved rather than double-wrapped.
     await expect(invoke(() => Promise.reject(new Error('async failure')))).rejects.toThrow('async failure');
+
+    // AUDIT N-02 - the discriminating pair this test could not previously make.
+    //
+    // The 6.8 classifier deliberately inspects PRIMITIVE STRING roots, so a
+    // synchronous `throw '[Device] is lost'` carries a supported exact signal.
+    // The wrapper used to coerce any non-Error into
+    // `Error('synchronous invocation failure')`, destroying it: the synchronous
+    // path left the realm NONTERMINAL while the otherwise identical rejected
+    // primitive Promise terminalized correctly. Exercising only `Error` values
+    // is exactly why the old test stayed green through the regression.
+    let syncPrimitive: unknown = 'not-rejected';
+    await invoke(() => { throw '[Device] is lost'; }).catch((e: unknown) => { syncPrimitive = e; });
+    let asyncPrimitive: unknown = 'not-rejected';
+    await invoke(() => Promise.reject('[Device] is lost')).catch((e: unknown) => { asyncPrimitive = e; });
+
+    expect(syncPrimitive).toBe('[Device] is lost');
+    expect(asyncPrimitive).toBe('[Device] is lost');
+    // The property that actually failed: the two invocation paths agree.
+    expect(syncPrimitive).toBe(asyncPrimitive);
+    // And specifically NOT coerced to an Error, which is what erased the signal.
+    expect(syncPrimitive).not.toBeInstanceOf(Error);
   });
 
   test('L-09 one admission token spans planning, every recursive split, and assembly', async () => {

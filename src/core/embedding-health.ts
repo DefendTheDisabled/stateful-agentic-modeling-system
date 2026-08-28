@@ -253,7 +253,19 @@ function isCompatible(value: unknown): value is HealthEnvelope {
   if (!Object.isExtensible(value)) return false;
   for (const field of ['state', 'episodeCounter', 'toastAdapter'] as const) {
     const descriptor = Object.getOwnPropertyDescriptor(value, field);
-    if (descriptor !== undefined && descriptor.writable === false) return false;
+    if (descriptor === undefined) continue;
+    // AUDIT N-01 (b). The predicate must cover EVERY descriptor shape an
+    // assignment can fail on, not just the one previously named. An ACCESSOR
+    // descriptor has no `writable` member at all, so `descriptor.writable ===
+    // false` was `undefined === false` — false — and a getter-only `state`
+    // passed validation, after which `enterUnavailable()` threw. That is the
+    // accepted-but-unusable case C-08's totality requirement forbids.
+    const isAccessor = descriptor.get !== undefined || descriptor.set !== undefined;
+    if (isAccessor) {
+      if (descriptor.set === undefined) return false;
+    } else if (descriptor.writable === false) {
+      return false;
+    }
   }
 
   // AUDIT FINDING R-02 (b) — DISCRIMINANT COMPLETENESS. Only `available` was
@@ -269,6 +281,12 @@ function isCompatible(value: unknown): value is HealthEnvelope {
     // must be a number or an explicit null — never absent or another type.
     if (state.token !== null && typeof state.token !== 'number') return false;
     if (state.generation !== null && typeof state.generation !== 'number') return false;
+    // AUDIT N-01 (a). `HealthUnavailableState` requires `toastClaimed` and
+    // `enterUnavailable()` both reads and writes it, so an envelope missing it
+    // was accepted and then produced an unusable singleton. The previous
+    // "complete unavailable envelope" positive test omitted the field too, so
+    // it passed for the wrong reason and could not surface this.
+    if (typeof state.toastClaimed !== 'boolean') return false;
   }
   return true;
 }

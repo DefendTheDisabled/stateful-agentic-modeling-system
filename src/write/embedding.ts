@@ -189,23 +189,35 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
       const logLevel = (hfModule as unknown as { LogLevel: Record<string, number> }).LogLevel;
       const ortEnv = (ortModule as unknown as { env: Record<string, unknown> }).env;
 
-      guard.bindLoggingOwnership({
-        transformers: hfModule as unknown as object,
-        transformersEnv: hfEnv,
-        // LogLevel.NONE (50) exported by that exact Transformers module instance.
-        // Setting it propagates to the directly imported ORT module's env as
-        // 'fatal', which §6.4 step 4 independently reads back.
-        logLevelNone: logLevel.NONE,
-        ort: ortModule as unknown as object,
-        ortEnv,
-      });
-
       // Stable model cache directory outside node_modules/
       const cacheBase = process.env.XDG_CACHE_HOME
         || (process.platform === 'win32'
           ? (process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'))
           : join(homedir(), '.cache'));
       hfEnv.cacheDir = join(cacheBase, 'sams', 'models');
+
+      // AUDIT N-03: bind ownership ONLY after every setup step has succeeded.
+      //
+      // Binding previously preceded the `cacheDir` assignment, so a throwing
+      // assignment emitted P-03 and left ownership BOUND. The later preflight
+      // then passed against the already-bound objects and the model factory was
+      // invoked after a setup failure — contrary to this class's own §6.4
+      // contract that setup failure invokes no factory/pipe.
+      //
+      // Binding last makes the failure state explicit through existing
+      // machinery rather than a new flag: an unbound guard fails the preflight
+      // with `not_bound`, which already blocks factory/pipe and accounts
+      // exactly one failure for the admitted operation.
+      guard.bindLoggingOwnership({
+        transformers: hfModule as unknown as object,
+        transformersEnv: hfEnv,
+        // LogLevel.NONE (50) exported by that exact Transformers module instance.
+        // Setting it propagates to the directly imported ORT module's env as
+        // 'fatal', which 6.4 step 4 independently reads back.
+        logLevelNone: logLevel.NONE,
+        ort: ortModule as unknown as object,
+        ortEnv,
+      });
       // Site 2 — allowlisted rewrite: the resolved cacheDir is removed completely.
       samsDebug.info('embedding', 'embedding_cache_configured', { operation: token });
     } catch {
@@ -307,7 +319,17 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
     try {
       return Promise.resolve(invoke());
     } catch (err) {
-      return Promise.reject(err instanceof Error ? err : new Error('synchronous invocation failure'));
+      // AUDIT N-02: preserve the thrown value EXACTLY, whatever its type.
+      //
+      // This previously coerced a non-`Error` throw into
+      // `new Error('synchronous invocation failure')`, which destroyed the
+      // signal it exists to carry: the §6.8 classifier deliberately inspects
+      // primitive string roots, so a synchronous `throw '[Device] is lost'`
+      // was replaced by a generic Error and the realm stayed NONTERMINAL —
+      // while the otherwise identical rejected primitive Promise terminalized.
+      // The coercion contradicted this method's own purpose, stated above, of
+      // making the synchronous and asynchronous paths identical to the guard.
+      return Promise.reject(err);
     }
   }
 

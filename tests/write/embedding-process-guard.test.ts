@@ -250,8 +250,11 @@ describe('CP-062 §12.1 — realm state and provider instances', () => {
     try {
       const stub: Record<string, unknown> = {};
       for (const name of ORIGINAL_EIGHT) stub[name] = () => undefined;
-      const envelope = { descriptor: 'dtd.sams.embedding-realm-guard', version: 1, guard: stub };
-      host[key] = envelope;
+      // Frozen exactly as production writes it, so this negative attributes to
+      // method incompleteness alone and not to envelope mutability.
+      host[key] = Object.freeze({
+        descriptor: 'dtd.sams.embedding-realm-guard', version: 1, guard: stub,
+      });
 
       // (a) NEGATIVE — exactly the eight formerly-checked methods. Otherwise a
       // perfectly valid envelope, which is what makes it confusable.
@@ -267,12 +270,33 @@ describe('CP-062 §12.1 — realm state and provider instances', () => {
       // (b) POSITIVE — the SAME object, completed. Only contract completeness
       // changed, and it is now adopted as the realm guard.
       for (const name of REMAINDER) stub[name] = () => undefined;
+      host[key] = Object.freeze({
+        descriptor: 'dtd.sams.embedding-realm-guard', version: 1, guard: stub,
+      });
       expect(getEmbeddingRealmGuard() as unknown).toBe(stub);
+
+      // (c) NEGATIVE - AUDIT R-01's remaining half. The same complete guard in
+      // an UNFROZEN envelope. This case previously served as the POSITIVE here,
+      // so the test certified the opposite of the requirement it names.
+      //
+      // The envelope is the contract binding: production freezes it, and an
+      // unfrozen one lets a duplicate module copy reassign `guard`, splitting
+      // the realm the symbol exists to keep single. The guard object itself
+      // must stay MUTABLE, which is why (d) asserts the opposite about it.
+      host[key] = { descriptor: 'dtd.sams.embedding-realm-guard', version: 1, guard: stub };
+      const unfrozenResolved = getEmbeddingRealmGuard();
+      expect(unfrozenResolved).not.toBe(stub);
+      expect(unfrozenResolved.admit('inference').admitted).toBe(false);
 
       // (c) NEGATIVE — the same complete object, frozen. §6.1 names a frozen
       // contract as an incompatibility condition; the guard mutates its own
       // state on every admission, so a frozen occupant is accepted-but-unusable.
       Object.freeze(stub);
+      // Re-plant a properly FROZEN envelope so this rejection attributes to the
+      // frozen guard alone, not to (c)'s unfrozen envelope still being in place.
+      host[key] = Object.freeze({
+        descriptor: 'dtd.sams.embedding-realm-guard', version: 1, guard: stub,
+      });
       const frozenResolved = getEmbeddingRealmGuard();
       expect(frozenResolved).not.toBe(stub);
       const frozenAdmission = frozenResolved.admit('inference');
