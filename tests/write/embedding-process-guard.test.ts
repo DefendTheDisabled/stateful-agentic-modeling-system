@@ -27,6 +27,7 @@ import {
   EMBEDDING_STALL_UNAVAILABLE_MS,
 } from '../../src/constants.js';
 import { getEmbeddingAvailability } from '../../src/core/embedding-health.js';
+import { samsDebug } from '../../src/core/debug.js';
 
 /**
  * The availability condition as produced by the REAL health module (C-08).
@@ -280,6 +281,93 @@ describe('CP-062 §12.1 — realm state and provider instances', () => {
       if (saved === undefined) delete host[key];
       else host[key] = saved;
     }
+  });
+
+  /**
+   * AUDIT FINDING R-04 (5). The guard's two census sites — G-01
+   * (`embedding_realm_terminal`) and G-02 (`embedding_ownership_unresolved`) —
+   * appeared only in census mapping and comments. This file never captured
+   * either diagnostic or its payload, so §7.2 L1001's "positive appearance of
+   * every permitted field" was unproven for both. Rev 27 states explicitly that
+   * existing state-logic coverage is not payload evidence.
+   *
+   * Captured BY VALUE rather than parsed from the log, so the exact permitted
+   * key set can be pinned and an added field fails.
+   */
+  function captureGuardDiagnostics(): {
+    calls: Array<{ event: string; payload: Record<string, unknown> }>;
+    restore: () => void;
+  } {
+    const calls: Array<{ event: string; payload: Record<string, unknown> }> = [];
+    const original = { warn: samsDebug.warn, info: samsDebug.info };
+    const record = (event: string, payload?: Record<string, unknown>): void => {
+      calls.push({ event, payload: payload ?? {} });
+    };
+    samsDebug.warn = (_c: string, event: string, payload?: Record<string, unknown>) => record(event, payload);
+    samsDebug.info = (_c: string, event: string, payload?: Record<string, unknown>) => record(event, payload);
+    return {
+      calls,
+      restore: () => { samsDebug.warn = original.warn; samsDebug.info = original.info; },
+    };
+  }
+
+  test('R-04(5) G-01 the realm-terminal diagnostic carries exactly its permitted payload', () => {
+    const guard = freshGuard();
+    guard.configure();
+    const admission = guard.admit('inference');
+    expect(admission.admitted).toBe(true);
+    const token = admission.admitted ? admission.token : -1;
+
+    const capture = captureGuardDiagnostics();
+    // Calibrate: a live call is captured, a call after restore is not.
+    samsDebug.warn('embedding', 'calibration_probe', { a: 1 });
+    expect(capture.calls.some(c => c.event === 'calibration_probe')).toBe(true);
+
+    guard.enterTerminal('device_lost_bracketed', token);
+    capture.restore();
+    samsDebug.warn('embedding', 'after_restore_probe', {});
+    expect(capture.calls.some(c => c.event === 'after_restore_probe')).toBe(false);
+
+    const emitted = capture.calls.filter(c => c.event === 'embedding_realm_terminal');
+    expect(emitted).toHaveLength(1);
+    const payload = emitted[0]!.payload;
+
+    // POSITIVE appearance of every permitted field, and the EXACT set, so an
+    // added field fails here rather than widening the privacy boundary.
+    expect(Object.keys(payload).sort()).toEqual(['reason', 'retained', 'signal', 'uncontrollable']);
+    expect(payload.signal).toBe('device_lost_bracketed');
+    expect(typeof payload.reason).toBe('string');
+    // §7.1 permits these as object-lifetime counts; they must be integers.
+    expect(Number.isInteger(payload.retained as number)).toBe(true);
+    expect(Number.isInteger(payload.uncontrollable as number)).toBe(true);
+    // Negative: no raw error, path, or content of any kind.
+    expect(/[A-Za-z]:\\|Error|stack/u.test(JSON.stringify(payload))).toBe(false);
+  });
+
+  test('R-04(5) G-02 the ownership-unresolved diagnostic carries exactly its permitted payload', () => {
+    const guard = freshGuard();
+    guard.configure();
+    const admission = guard.admit('factory');
+    expect(admission.admitted).toBe(true);
+    const token = admission.admitted ? admission.token : -1;
+
+    const slot = guard.describeWatchdogSlot();
+    expect(slot).not.toBeNull();
+
+    const capture = captureGuardDiagnostics();
+    guard.invokeWatchdogCallbackForTests(slot!.epoch);
+    capture.restore();
+
+    const emitted = capture.calls.filter(c => c.event === 'embedding_ownership_unresolved');
+    expect(emitted).toHaveLength(1);
+    const payload = emitted[0]!.payload;
+
+    expect(Object.keys(payload).sort()).toEqual(['generation', 'operation', 'phase', 'transition']);
+    // Closed enumerations, not free text (§7.1).
+    expect(['factory', 'warmup', 'inference']).toContain(payload.phase as string);
+    expect(payload.transition as string).toBe('fired_and_revalidated');
+    expect(payload.operation).toBe(token);
+    expect(/[A-Za-z]:\\|Error|stack/u.test(JSON.stringify(payload))).toBe(false);
   });
 
   test('G-02 the guard key never aliases CP-061 runtime readiness (§11.3 item 28)', () => {
