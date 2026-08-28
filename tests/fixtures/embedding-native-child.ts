@@ -109,7 +109,8 @@ export const FORBIDDEN_TENSOR_MARKERS = [
 ] as const;
 
 export type ChildMode =
-  | 'positive' | 'guarded' | 'census' | 'census-fallback' | 'census-setup-failure' | 'heartbeat';
+  | 'positive' | 'guarded' | 'census' | 'census-fallback' | 'census-setup-failure'
+  | 'census-warmup-failure' | 'heartbeat';
 
 export interface ChildResult {
   mode: ChildMode;
@@ -390,22 +391,21 @@ async function runCensus(): Promise<ChildResult> {
   };
   const syncFailure = await providerB.embedQuery(`${SENTINELS.inputText}`);
 
-  // P-08 (warmup failure) is NOT reachable from this child, established rather
-  // than assumed. Warmup runs INSIDE `acquirePipeline`, between construction
-  // and first use, so no externally installed seam can reach it. The two
-  // available injection points both fail:
+  // P-08 (warmup failure) IS reachable, and is covered by the dedicated
+  // 'census-warmup-failure' child below. This comment previously claimed the
+  // opposite as "established rather than assumed", and that claim was FALSE.
   //
-  //  - patching the public factory is impossible: `@huggingface/transformers`
-  //    is a module namespace exotic object, and `hf.pipeline = ...` throws
-  //    "Attempted to assign to readonly property" — even though its descriptor
-  //    reports `writable: true` and `Object.isFrozen` reports false, which is
-  //    why this had to be probed rather than reasoned about;
-  //  - sessions are not shared between providers: provider B constructs after
-  //    provider A's session seam is installed and still warms up successfully,
-  //    so seaming one provider's sessions cannot fail another's warmup.
+  // What was actually established: `hf.pipeline = ...` throws, because a module
+  // namespace exotic object is read-only; and sessions are not shared between
+  // providers. Both true. What was WRONG was generalising from those two
+  // negatives to "no injection point exists" — a conclusion neither probe
+  // supports. `FeatureExtractionPipeline` is a separate export whose
+  // `prototype._call` is writable and configurable, and patching it fails
+  // warmup precisely, because the factory never calls `_call` and warmup does.
   //
-  // Reaching P-08 needs a module-mocking facility the child does not have, and
-  // §10.5 makes the harness a hard non-edit. Recorded as uncovered.
+  // The lesson is about the CLAIM, not the seam: "two probes failed" and
+  // "unreachable" are different statements, and reporting the second from the
+  // first cost three dispatches.
 
   // P-14 scalar preflight ownership failure. §6.4 step 1 compares the CURRENT
   // module objects against the ones bound to the guard; both are the same live
@@ -612,6 +612,77 @@ async function runCensusSetupFailure(): Promise<ChildResult> {
   };
 }
 
+// ─── Mode 6: warmup failure (P-08) and synchronous-throw cleanup (MF-10) ────
+
+/**
+ * Drives P-08 (`embedding_warmup_failed`) and, in the same run, demonstrates
+ * MF-10's remaining half — that a SYNCHRONOUS warmup throw no longer strands a
+ * registered generation.
+ *
+ * My round-7 ledger called P-08 "established unreachable". That was FALSE, and
+ * the error is worth stating precisely: I probed the module NAMESPACE binding
+ * (`hf.pipeline = ...`, which genuinely throws on a module namespace exotic
+ * object) and generalised from it to the whole package. The re-auditor probed
+ * the exported pipeline CLASS instead. `FeatureExtractionPipeline.prototype._call`
+ * is `writable: true, configurable: true` — verified again here before use.
+ *
+ * Why patching upfront is sound: the factory does not invoke `_call`; only the
+ * warmup call does. So construction still succeeds normally and the seam fires
+ * exactly at warmup, which is the site P-08 reports.
+ *
+ * The throw is SYNCHRONOUS deliberately. That is the path R-03's
+ * `invokeObservable` fixed: before it, a synchronous warmup throw escaped
+ * `observeSettlement` entirely and left the generation registered at
+ * `registerGeneration` with no cleanup. The generation map is captured after
+ * the failure so the parent can assert that remainder closed.
+ */
+async function runCensusWarmupFailure(): Promise<ChildResult> {
+  const hf = await import('@huggingface/transformers');
+  const pipelineClass = (hf as unknown as {
+    FeatureExtractionPipeline?: { prototype: Record<string, unknown> };
+  }).FeatureExtractionPipeline;
+  if (pipelineClass === undefined) {
+    return { mode: 'census-warmup-failure', ok: false, error: 'FeatureExtractionPipeline export missing' };
+  }
+
+  const original = pipelineClass.prototype._call;
+  let seamFired = false;
+  pipelineClass.prototype._call = function syntheticWarmupFailure(): never {
+    seamFired = true;
+    throw new Error(`synchronous warmup failure ${SENTINELS.errorMessage}`);
+  };
+
+  let result: unknown = 'not-run';
+  let generations: unknown[] = [];
+  try {
+    const { NomicEmbeddingProvider } = await import('../../src/write/embedding.js');
+    const { getEmbeddingRealmGuard } = await import('../../src/write/embedding-process-guard.js');
+    const provider = new NomicEmbeddingProvider('cpu');
+    result = await provider.embedDocument(`${SENTINELS.inputText}`);
+    generations = getEmbeddingRealmGuard().describeGenerations() as unknown[];
+  } finally {
+    pipelineClass.prototype._call = original;
+  }
+
+  const warming = generations.filter(
+    record => (record as { state?: string }).state === 'warming',
+  );
+
+  return {
+    mode: 'census-warmup-failure',
+    // Non-vacuity: the seam must actually have run, or an absent P-08 and an
+    // empty generation map would both be meaningless.
+    ok: seamFired && result === null,
+    seamFired,
+    returnedNull: result === null,
+    // MF-10: no generation may be stranded in `warming` after a synchronous
+    // warmup throw. Reported as a count so the parent asserts a number rather
+    // than trusting a boolean the child computed about itself.
+    warmingGenerationsRemaining: warming.length,
+    totalGenerationsRemaining: generations.length,
+  };
+}
+
 // ─── Entrypoint ─────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
@@ -625,6 +696,7 @@ async function main(): Promise<void> {
     else if (mode === 'census') result = await runCensus();
     else if (mode === 'census-fallback') result = await runCensusFallback();
     else if (mode === 'census-setup-failure') result = await runCensusSetupFailure();
+    else if (mode === 'census-warmup-failure') result = await runCensusWarmupFailure();
     else if (mode === 'heartbeat') result = await runHeartbeat();
     else throw new Error(`unknown SAMS_CHILD_MODE: ${String(mode)}`);
     emit(result);

@@ -224,8 +224,10 @@ const CENSUS_EVENT_IDS: ReadonlyArray<readonly [string, string]> = [
  * construction leaves no pipeline, so `embedding_pipeline_unavailable` fires.
  *
  * What remains outside this set, and why — each established, not assumed:
- *   - P-08 (warmup failure) is unreachable from a child; see the fixture's
- *     note. Both injection points were probed and both fail.
+ *   - P-08 IS reachable and is now covered. My earlier "unreachable" claim was
+ *     wrong: I probed the module NAMESPACE binding and generalised to the whole
+ *     package. The exported pipeline CLASS is a different object, and
+ *     `FeatureExtractionPipeline.prototype._call` is writable/configurable.
  *   - P-11 / P-21 are WebGPU-only; §12.6 assigns their proof to the augmented
  *     deterministic seams in `tests/write/embedding.test.ts`, which now assert
  *     exact bounded values and the exact permitted field set.
@@ -233,8 +235,8 @@ const CENSUS_EVENT_IDS: ReadonlyArray<readonly [string, string]> = [
  *     watchdog deadline; they are exercised by the guard unit suite.
  */
 const EXPECTED_COVERED_ROWS: readonly string[] = [
-  'P-01', 'P-02', 'P-03', 'P-04/07/14', 'P-05', 'P-06', 'P-09', 'P-10',
-  'P-12', 'P-13', 'P-15', 'P-16', 'P-17', 'P-18', 'P-19', 'P-20', 'P-22',
+  'P-01', 'P-02', 'P-03', 'P-04/07/14', 'P-05', 'P-06', 'P-08', 'P-09',
+  'P-10', 'P-12', 'P-13', 'P-15', 'P-16', 'P-17', 'P-18', 'P-19', 'P-20', 'P-22',
 ];
 
 /**
@@ -265,6 +267,7 @@ const PERMITTED_FIELDS: ReadonlyArray<readonly [string, readonly string[]]> = [
   ['embedding_logging_ownership_failed', ['reason', 'operation']],
   ['embedding_device_unavailable_trying_next', ['attemptedDevice', 'remaining']],
   ['embedding_all_devices_unavailable', ['triedDevices', 'triedCount']],
+  ['embedding_warmup_failed', ['device', 'operation', 'generation', 'durationBucket']],
   ['embedding_warmup_complete', ['device', 'durationBucket']],
   ['embedding_model_loaded', ['model', 'device', 'dtype', 'configuredDevice']],
   ['embedding_scalar_breaker_open', ['consecutiveFailures', 'cooldownRemainingBucket']],
@@ -361,7 +364,8 @@ function countOplogLines(): number {
  * wants (it is opt-in hardware, §12.8).
  */
 type PrivacyChildMode =
-  | 'positive' | 'guarded' | 'census' | 'census-fallback' | 'census-setup-failure';
+  | 'positive' | 'guarded' | 'census' | 'census-fallback' | 'census-setup-failure'
+  | 'census-warmup-failure';
 
 function getRuns(): Promise<Record<PrivacyChildMode, ChildRun>> {
   runsPromise ??= (async () => {
@@ -376,11 +380,15 @@ function getRuns(): Promise<Record<PrivacyChildMode, ChildRun>> {
     // P-03 needs its own realm: `bindLoggingOwnership` binds once, so the
     // setup failure must precede any successful bind.
     const setupFailure = await runChild('census-setup-failure');
+    // P-08 + MF-10: needs its own realm because the pipeline prototype seam is
+    // global to the module instance for the life of that child.
+    const warmupFailure = await runChild('census-warmup-failure');
     oplogLinesAfterChildren = countOplogLines();
     return {
       positive, guarded, census,
       'census-fallback': fallback,
       'census-setup-failure': setupFailure,
+      'census-warmup-failure': warmupFailure,
     };
   })();
   return runsPromise;
@@ -519,6 +527,26 @@ describe('CP-062 §7.3 paired child privacy proof', () => {
       // starts — fails here loudly instead of passing silently, which is
       // exactly what the self-reported `fired` array could never do.
       expect(observed).toEqual([...EXPECTED_COVERED_ROWS]);
+    },
+    CHILD_TIMEOUT_MS,
+  );
+
+  test.skipIf(!MODEL_CACHE_AVAILABLE)(
+    'R-04(2)/MF-10 a synchronous warmup throw fires P-08 and strands no generation',
+    async () => {
+      const runs = await getRuns();
+      const warmup = runs['census-warmup-failure'];
+
+      // Non-vacuity first: the prototype seam must actually have run, or both
+      // assertions below would hold for a child that did nothing.
+      expect(warmup.result?.seamFired).toBe(true);
+      expect(warmup.result?.returnedNull).toBe(true);
+
+      // MF-10's remaining half. Before R-03 routed invocation through
+      // `invokeObservable`, a SYNCHRONOUS warmup throw escaped
+      // `observeSettlement` and left the concrete generation registered as
+      // `warming` with no cleanup path.
+      expect(warmup.result?.warmingGenerationsRemaining).toBe(0);
     },
     CHILD_TIMEOUT_MS,
   );
