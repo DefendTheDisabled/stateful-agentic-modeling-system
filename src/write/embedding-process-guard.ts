@@ -7,9 +7,17 @@
  *
  * Scope, stated exactly: this guard is **realm-local**, not OS-process-global
  * (§6.1, DD-02). `globalThis` is realm-scoped. The guard protects against
- * duplicate module resolution inside one realm. It does **not** coordinate
- * another Bun Worker, another OpenCode backend process, another OS process, or
- * another JavaScript realm.
+ * ACCIDENTAL duplicate module resolution inside one realm. It does **not**
+ * coordinate another Bun Worker, another OpenCode backend process, another OS
+ * process, or another JavaScript realm.
+ *
+ * Rev 33 / DD-22 states the boundary as a MECHANISM PRECONDITION rather than an
+ * intent test: the guarantee holds while the occupant at the realm symbol is
+ * behaviourally faithful to its inspected shape. A behaviour-substituting
+ * carrier violates that precondition whether benignly or maliciously motivated,
+ * and is out of scope - code able to install one already controls this realm
+ * and could drive the guard directly at its well-known `Symbol.for()` key. This
+ * is not a security boundary and claims no adversarial resistance.
  *
  * What it does NOT do: it calls no `dispose()`, no `release()`, and uses no
  * `FinalizationRegistry` (§6.3 rule 10, DD-09). The installed ONNX Runtime has
@@ -1407,7 +1415,7 @@ function isCompatibleEnvelope(value: unknown): value is GuardEnvelope {
 }
 
 /**
- * Resolve the realm's single guard, surviving duplicate module resolution
+ * Resolve the realm's single guard, surviving ACCIDENTAL duplicate module resolution
  * inside one realm.
  *
  * An existing value with an incompatible descriptor, version, or frozen

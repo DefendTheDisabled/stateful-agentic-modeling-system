@@ -3,8 +3,16 @@
  *
  * Holds ONE availability condition, scoped to the model-owning JavaScript realm
  * and realm-singleton-safe at a key distinct from both the embedding guard's
- * and CP-061's readiness registry, so duplicate module resolution cannot split
- * it (§11.3 items 2, 28).
+ * and CP-061's readiness registry, so ACCIDENTAL duplicate module resolution
+ * cannot split it (§11.3 items 2, 28).
+ *
+ * Rev 33 / DD-22 states the boundary as a MECHANISM PRECONDITION: the guarantee
+ * holds while the carrier at that symbol is behaviourally faithful to its
+ * inspected shape - own descriptors describe the properties actually read,
+ * reads return represented values, writes produce represented effects. A
+ * behaviour-substituting carrier violates that precondition regardless of
+ * intent, and is out of scope: code able to install one already controls this
+ * realm. Carrier kind is DISCLOSED, never rejected (V-25).
  *
  * Placed in `core/` rather than on the realm guard so `plugin/system-instructions.ts`
  * can read it WITHOUT importing from `write/`; the guard writes to it, and
@@ -230,9 +238,10 @@ function createEnvelope(): HealthEnvelope {
  * `getEmbeddingAvailability()`, `registerToastAdapter()`, or
  * `enterUnavailable()` - after provider construction, bypassing the designated
  * `EmbeddingHealthIncompatibleError` path entirely (11.3 item 28; 16.1
- * criteria 36 and 42). C-08 requires every entry point to be TOTAL and to never
- * throw into guard or containment code, so a mislabelled contract must be
- * rejected here rather than discovered later at a call site.
+ * criteria 36 and 42). C-08 requires every entry point to be total - within
+ * DD-22's faithfully-behaving-carrier precondition - and to never throw into
+ * guard or containment code, so a mislabelled contract must be rejected here
+ * rather than discovered later at a call site.
  *
  * Note this is the OPPOSITE correction to the guard's MF-01: the guard was too
  * STRICT (nominal `instanceof` across module copies), this was too PERMISSIVE.
@@ -474,19 +483,35 @@ export function enterUnavailable(
   //
   // The genuine contract violation R-05 did identify — an adapter being
   // REGISTERED when there is no client or TUI — is fixed in `plugin/index.ts`.
-  // AUDIT R15(b). The accepted envelope class cannot be established by
-  // INSPECTION: a Proxy around a target with genuine own writable data
-  // descriptors reports those descriptors through `getOwnPropertyDescriptor`
-  // while `[[Set]]` runs its own trap, so three successive shape checks
-  // (`writable`, setter-presence, own-data-descriptor) each failed to bound
-  // behaviour. Excluding such occupants would narrow the accepted class, which
-  // §6.12/C-08 do not currently license — see the round-15 ledger.
+  // AUDIT R15(b), as SCOPED BY Rev 33 / DD-22. The accepted envelope class
+  // cannot be established by INSPECTION: a Proxy around a target with genuine
+  // own writable data descriptors reports those descriptors through
+  // `getOwnPropertyDescriptor` while `[[Set]]` runs its own trap, so three
+  // successive shape checks (`writable`, setter-presence, own-data-descriptor)
+  // each failed to bound behaviour.
   //
-  // What C-08 DOES require is that every entry point be total. So the mutation
-  // is guarded and its POSTCONDITION observed rather than assumed: a receiver
-  // that silently discards the write previously produced `transition:'entered'`
-  // with the visible condition still `available`, and one that threw escaped
-  // raw AFTER advancing the counter — a torn episode. Neither can occur now.
+  // Rev 33 resolves this by PRECONDITION rather than by a further check. The
+  // §6.12/C-08 guarantee holds while the carrier is BEHAVIOURALLY FAITHFUL to
+  // its inspected shape — own descriptors describe the properties actually
+  // read, reads return represented values, writes produce represented effects.
+  // A behaviour-substituting carrier violates that precondition regardless of
+  // intent, and an actor able to install one already controls this realm and
+  // could drive the guard directly at its well-known `Symbol.for()` key.
+  //
+  // So the guarded mutation and observed POSTCONDITION below are a RETAINED
+  // EXACT DEFENCE, not a class guarantee. What they close is accidental
+  // divergence (§11.3 item 2, duplicate module resolution) and ordinary
+  // mutation failure: a receiver that silently discards the write previously
+  // produced `transition:'entered'` with the visible condition still
+  // `available`, and one that threw escaped raw AFTER advancing the counter —
+  // a torn episode. Both of those are now handled.
+  //
+  // What they explicitly do NOT establish is behaviour under a hostile carrier.
+  // A same-carrier postcondition cannot: one handler controls both the write
+  // and the read-back. The fifth merge gate demonstrated exactly that, and an
+  // earlier revision of this comment asserted the opposite — do not restore it.
+  // `util.types.isProxy` is verified available in this runtime and is used for
+  // DETECT-AND-DISCLOSE (V-25), never to reject a carrier by kind.
   const priorCounter = env.episodeCounter;
   const episodeEpoch = priorCounter + 1;
   try {

@@ -5,6 +5,10 @@
  * (concrete-generation / no-release), the deterministic half of §12.5 (module
  * ownership and logging guard), and §12.10's watchdog rows V-01…V-08.
  *
+ * Also covers G-12 / V-24: ordinary faithfully-incompatible guard envelopes -
+ * version, descriptor, unfrozen envelope binding, and frozen guard contract -
+ * each failing closed with the full consequence matrix.
+ *
  * Run only through CP-064's supervised entrypoint:
  *   bun run test -- tests/write/embedding-process-guard.test.ts
  * Raw `bun test` fails closed.
@@ -661,16 +665,36 @@ describe('CP-062 §12.1 — realm state and provider instances', () => {
       ['descriptor mismatch', Object.freeze({
         descriptor: 'someone-elses-guard', version: 1, guard: realGuard,
       })],
-      // Rejection of this form is JOINTLY enforced by two redundant gates:
-      // `!Object.isFrozen(value)` and the `writable:false, configurable:false`
-      // descriptor requirement, since `Object.freeze` produces exactly those
-      // descriptors. Disabling either alone leaves the other rejecting, so a
-      // single-gate mutation probe shows NO failure here and is not evidence
-      // that this case fails to discriminate - measured, after predicting the
-      // opposite. Calibrating it requires disabling both.
-      ['unfrozen contract', {
+      // Rejection of THIS form is jointly enforced by two gates that overlap
+      // ON THIS FIXTURE: `!Object.isFrozen(value)` and the
+      // `writable:false, configurable:false` descriptor requirement, since
+      // `Object.freeze` produces exactly those descriptors. Disabling either
+      // alone leaves the other rejecting, so a single-gate probe shows no
+      // failure here - measured, after predicting the opposite.
+      //
+      // That is fixture-level overlap, NOT a dead predicate. The sixth gate
+      // established both are load-bearing elsewhere: a shaped-but-extensible
+      // object isolates `Object.isFrozen`, and a frozen ACCESSOR envelope
+      // isolates the descriptor gate. Calibrating this fixture needs both
+      // disabled; neither may be removed.
+      ['unfrozen envelope binding', {
         descriptor: 'dtd.sams.embedding-realm-guard', version: 1, guard: realGuard,
       }],
+      // G-12's actual "frozen contract" class, which the three forms above do
+      // NOT cover. §6.1 and the guard source at :1390-1399 give it the opposite
+      // sense to the row above: the envelope BINDING must be immutable while
+      // the guard it names must remain MUTABLE, because the guard mutates its
+      // own state on every admission. A frozen or non-extensible guard is
+      // accepted-but-unusable and must be rejected.
+      //
+      // A SEPARATE instance, never the shared singleton - freezing that would
+      // leak across files and introduce exactly the full-suite order
+      // dependency the readiness-restore regression already cost this round.
+      ['frozen guard contract', Object.freeze({
+        descriptor: 'dtd.sams.embedding-realm-guard',
+        version: 1,
+        guard: Object.freeze(new EmbeddingRealmGuard()),
+      })],
     ];
 
     try {

@@ -4,6 +4,10 @@
  * Covers §12.10 rows V-09, V-10, V-11, V-20 and V-22, plus the §6.12 transition
  * table exhaustively, realm-singleton behaviour, and the test-only reset.
  *
+ * Also covers V-25 (Rev 33) carrier detect-and-disclose at the detector level:
+ * `ordinary` for the module-created object, `proxy_detected` for faithful
+ * transparent and revocable Proxies, and non-rejection of both.
+ *
  * V-20 lives here rather than in a file of its own because §10.3 declares
  * `tests/core/embedding-health.test.ts` and no separate operational-log test
  * surface, and because the health module is where transitions — the thing
@@ -15,7 +19,7 @@
  */
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   EMBEDDING_HEALTH_SYMBOL_KEY,
@@ -810,25 +814,55 @@ describe('CP-062 C-14 — SAMS_LOG_ROOT export leaves the debug gate unchanged',
     expect(logPath().includes(join(SAMS_LOG_ROOT, 'daily'))).toBe(false);
   });
 
-  test('the debug gate still suppresses every level when debug is disabled (DD-19)', () => {
-    // The withdrawn change would have let ERROR/WARN bypass the gate. Assert
-    // the gate governs all four levels identically to baseline.
-    const wasEnabled = samsDebug.enabled;
-    expect(typeof wasEnabled).toBe('boolean');
+  test('the debug gate governs every level identically (DD-19)', () => {
+    // AUDIT B-01. The previous version of this test COULD NOT FAIL. It named
+    // the daily debug log but read `logPath()` - the OPERATIONAL log, a
+    // different file, as the test directly above asserts - and wrapped its only
+    // assertions in `if (!wasEnabled)`, so under an enabled gate it asserted
+    // nothing at all. Its green result was not evidence that `samsDebug`
+    // suppressed anything.
+    //
+    // It now measures the DAILY DEBUG log and exercises BOTH arms through the
+    // same path. The gate is driven directly because `samsDebug.configure`
+    // only ever sets the flag true and has no path back to false.
+    const debugState = (globalThis as unknown as {
+      __samsDebugState?: { debugEnabled: boolean; verboseEnabled: boolean };
+    }).__samsDebugState;
+    const savedEnabled = debugState?.debugEnabled ?? false;
+    const savedVerbose = debugState?.verboseEnabled ?? false;
+    const marker = `dd19-gate-probe-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
-    const dailyDir = join(SAMS_LOG_ROOT, 'daily');
-    const before = existsSync(dailyDir)
-      ? readFileSync(logPath(), 'utf8').length
-      : 0;
+    const markedDailyLines = (): number => {
+      const dir = join(SAMS_LOG_ROOT, 'daily');
+      if (!existsSync(dir)) return 0;
+      return readdirSync(dir)
+        .filter(name => name.endsWith('.log'))
+        .flatMap(name => readFileSync(join(dir, name), 'utf8').split(/\r?\n/u))
+        .filter(line => line.includes(marker)).length;
+    };
 
-    if (!wasEnabled) {
-      samsDebug.error('embedding', 'gate probe error');
-      samsDebug.warn('embedding', 'gate probe warn');
-      samsDebug.info('embedding', 'gate probe info');
-      samsDebug.debug('embedding', 'gate probe debug');
-      // None of these may have written to the OPERATIONAL log under any level.
-      const after = existsSync(logPath()) ? readFileSync(logPath(), 'utf8').length : 0;
-      expect(after).toBe(before);
+    const emitEveryLevel = (): void => {
+      samsDebug.error('embedding', `${marker} error`);
+      samsDebug.warn('embedding', `${marker} warn`);
+      samsDebug.info('embedding', `${marker} info`);
+      samsDebug.debug('embedding', `${marker} debug`);
+    };
+
+    try {
+      // Gate CLOSED - no level writes, INCLUDING error and warn. That bypass is
+      // exactly what DD-19 withdrew, so it is the property under test.
+      if (debugState) { debugState.debugEnabled = false; debugState.verboseEnabled = false; }
+      emitEveryLevel();
+      expect(markedDailyLines()).toBe(0);
+
+      // Gate OPEN - the SAME calls now write, which is what makes the zero
+      // above evidence about the gate rather than about a mis-aimed reader.
+      // DEBUG remains gated behind verbose, so exactly three of four appear.
+      if (debugState) { debugState.debugEnabled = true; debugState.verboseEnabled = false; }
+      emitEveryLevel();
+      expect(markedDailyLines()).toBe(3);
+    } finally {
+      if (debugState) { debugState.debugEnabled = savedEnabled; debugState.verboseEnabled = savedVerbose; }
     }
   });
 });
@@ -1062,10 +1096,17 @@ describe('CP-062 audit finding MF-05 — malformed health contracts are rejected
       // because `getOwnPropertyDescriptor` and `[[Set]]` are independent traps.
       // No inspection can bound assignment behaviour for such an object.
       //
-      // The accepted CLASS is deliberately NOT narrowed here - excluding Proxy
-      // occupants would be a contract amendment (§6.12/C-08 do not license it).
-      // What is required, and what C-08 already demands, is that the API stay
-      // TOTAL and never report a transition that did not occur.
+      // Rev 33 / DD-22 SCOPES this rather than narrowing the accepted class.
+      // The guarantee holds while the carrier is behaviourally faithful to its
+      // inspected shape; a behaviour-substituting carrier violates that
+      // precondition, and an actor able to install one already controls this
+      // realm and could drive the guard directly at its well-known symbol.
+      //
+      // These two cases are therefore RETAINED EXACT REGRESSION COVERAGE for
+      // the guarded-write and postcondition behaviour - defence in depth - and
+      // NOT proof of total hostile-carrier semantics. The fifth gate showed no
+      // same-carrier check can establish that. `util.types.isProxy` is used for
+      // detect-and-disclose (V-25), never to reject a carrier by kind.
       const proxyOver = (
         target: Record<string, unknown>,
         set: () => boolean,
@@ -1160,7 +1201,7 @@ describe('CP-062 audit finding MF-05 — malformed health contracts are rejected
   });
 });
 
-// --- AUDIT FINDING MF-05(b) - entry points are TOTAL UNCONDITIONALLY --------
+// --- MF-05(b) - entry points stay total for ORDINARY malformed envelopes ----
 //
 // MF-05(a) stopped malformed envelopes being ADOPTED. C-08 asks for more: every
 // entry point must be total even for an envelope written directly to the symbol
@@ -1171,6 +1212,12 @@ describe('CP-062 audit finding MF-05 — malformed health contracts are rejected
 // symbol - bypassing validateEmbeddingHealthSingleton() entirely - and require
 // every entry point to return its safe default rather than throw into guard or
 // containment code.
+//
+// SCOPE (Rev 33 / DD-22): every fixture here is an ORDINARY faithful value -
+// a plain object whose descriptors describe what is actually read and written.
+// That is the domain these prove, and it is the accidental-divergence domain
+// the singleton guarantee owes. They do NOT establish totality against a
+// behaviour-substituting carrier, which no same-carrier check can do.
 //
 // CALIBRATION: the confusable negative is the PRE-FIX compatibility check
 // (descriptor + version only). Under it these same envelopes are judged

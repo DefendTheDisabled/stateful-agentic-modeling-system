@@ -137,16 +137,21 @@ Any other order permits a health failure or a first transition before the adapte
 
 Embedding diagnostics may contain only closed enumerations, opaque realm-local IDs, finite model/device facts, counts, and bounded duration buckets. **Forbidden:** raw message/name/stack/cause, raw error objects or `Record<string, unknown>` spreads, input/token/tensor/vector data, filesystem paths, environment or config contents, and message fingerprints or hashes - deterministic or otherwise.
 
-Before every factory and every warmup/scalar/batch/sub-batch `pipe(...)`:
+Two layers, deliberately separate. Conflating them is what produced a check that could not fail.
+
+**External release evidence.** Configured-build, plugin-set/loader, dependency-lock and runtime-bundle digests are *release* evidence. Any change to them invalidates the exclusivity census and requires a new census **before the changed build is released**. None of it is bound into the runtime guard, and there is **no per-invocation integrity comparison** - Rev 25 deleted that, because no independent expected operand ever reached a running process, so both sides derived from the same live module and the check could never fail. Do not reintroduce it; §12.5 item 10 forbids the field, the setter and the reason code by name.
+
+**Per-invocation runtime checks.** Before every factory and every warmup/scalar/batch/sub-batch `pipe(...)`:
 
 1. verify the exact bound Transformers and directly imported `onnxruntime-node` module objects;
-2. verify runtime-bundle integrity evidence;
-3. set `hf.env.logLevel = LogLevel.NONE` from that exact module instance;
-4. read back `hf.env.logLevel === LogLevel.NONE`;
-5. independently read back `boundOrtModule.env.logLevel === 'fatal'`;
-6. on any failure, invoke no factory or pipe and account exactly one failure for the already-admitted operation.
+2. set `hf.env.logLevel = LogLevel.NONE` from that exact module instance;
+3. read back `hf.env.logLevel === LogLevel.NONE`;
+4. independently read back `boundOrtModule.env.logLevel === 'fatal'`;
+5. on any failure, invoke no factory or pipe and account exactly one failure for the already-admitted operation.
 
-This is module-instance-global mutation, not per-invocation isolation. The immediate checks detect pre-call drift but cannot observe a mid-operation mutator, so the guarantee rests on the full-operation exclusivity census - which any OpenCode build, plugin set, loader, dependency lock, or runtime-bundle change **invalidates**.
+This is module-instance-global mutation, not per-invocation isolation. The immediate checks detect pre-call drift but cannot observe a mid-operation mutator, so the guarantee rests on the full-operation exclusivity census rather than on repeated reads.
+
+A running process also **cannot self-detect** that its resident closure has diverged from the audited census. That provenance property is owned by release discipline and re-census, not by runtime code, and is distinct from the suppression property these checks do prove.
 
 ### A runtime hazard worth knowing
 
