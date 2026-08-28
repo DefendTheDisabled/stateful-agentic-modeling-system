@@ -1019,14 +1019,23 @@ describe('CP-062 audit finding MF-05 — malformed health contracts are rejected
         descriptor: 'dtd.sams.embedding-health', version: 1,
         state: nestedState, episodeCounter: 0, toastAdapter: null,
       };
-      let nestedRaw = false;
-      try {
-        validateEmbeddingHealthSingleton();
-        enterUnavailable('ownership_stall', 1, 1);
-      } catch (error) {
-        nestedRaw = !(error instanceof EmbeddingHealthIncompatibleError);
-      }
-      expect(nestedRaw).toBe(false);
+      // AUDIT R17. The assertion here was NON-DISCRIMINATING. It checked only
+      // that no NON-typed error escaped, and both versions satisfy that:
+      // pre-fix, validation wrongly passed and the transition then returned
+      // `unchanged` without throwing; post-fix, validation throws the typed
+      // error, which the catch classified as "not raw". Either way the old
+      // assertion saw `false`, so the source correction went untested.
+      //
+      // The discriminating property is that VALIDATION ITSELF REJECTS. This
+      // envelope passes the FIRST inspection and fails the SECOND - its nested
+      // `available` getter throws on read 3, after `isCompatible` consumes
+      // reads 1-2 and `envelope()` consumes read 3 - which is precisely the
+      // case Fix 1 addresses, where `envelope()`'s null result was discarded
+      // and validation returned successfully with no adoptable envelope.
+      expect(() => validateEmbeddingHealthSingleton()).toThrow(EmbeddingHealthIncompatibleError);
+      // And the realm is left with no adopted envelope, so a later transition
+      // cannot silently proceed against the rejected value.
+      expect(enterUnavailable('ownership_stall', 1, 1).transition).toBe('unchanged');
     } finally {
       if (saved === undefined) delete host[key];
       else host[key] = saved;
