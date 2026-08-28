@@ -2,8 +2,9 @@
  * Tests — CP-062 visibility path (§6.12 instructions, §6.13 search metadata,
  * §6.14 toast).
  *
- * Covers §12.10 rows V-12, V-13, V-14, V-17, V-18, V-19 and V-23, plus the
- * boundary contract behind V-15/V-16.
+ * Covers §12.10 rows V-12, V-13, V-14, V-17, V-18, V-19, V-23 and the
+ * real-initialization half of V-25, plus the boundary contract behind
+ * V-15/V-16.
  *
  * SCOPE NOTE — where V-15's five boundary classes live. §10.4 assigns the
  * end-to-end search-path assertions ("`semantic_unavailable` present when the
@@ -19,13 +20,15 @@
  */
 
 import { describe, test, expect, beforeEach } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { SystemInstructionHandler } from '../../src/plugin/system-instructions.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import type { SamsConfig } from '../../src/plugin/config.js';
 import { createTestDb, cleanupDb } from '../fixtures/test-helpers.js';
 import {
+  EMBEDDING_HEALTH_SYMBOL_KEY,
   FROZEN_INSTRUCTION_TEXTS,
   FROZEN_TOAST_PAYLOADS,
   clearUnavailable,
@@ -41,7 +44,15 @@ import {
 import { getEmbeddingRealmGuard } from '../../src/write/embedding-process-guard.js';
 // MF-12: the REAL plugin adapter, so the closed-adapter property is tested at
 // the surface that actually implements it rather than through a test double.
-import { createToastAdapter } from '../../src/plugin/index.js';
+// B-01: `initializePlugin`/`shutdownPlugin` for the real-initialization arms.
+import {
+  createToastAdapter,
+  shutdownPlugin,
+  type SAMSPluginState,
+} from '../../src/plugin/index.js';
+import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { SAMS_LOG_ROOT } from '../../src/core/debug.js';
+import { initializeTestPlugin } from '../fixtures/plugin-test-helpers.js';
 
 const PACKAGE_ROOT = join(import.meta.dir, '..', '..');
 
@@ -738,5 +749,171 @@ describe('CP-062 audit finding MF-12 - the real toast adapter rejects non-frozen
     expect(throwing).not.toBeNull();
     // And it remains TOTAL even when the surface itself explodes.
     expect(() => throwing!(genuine)).not.toThrow();
+  });
+});
+
+// ─── V-25 — carrier disclosure under REAL plugin initialization (B-01) ───────
+//
+// WHAT THESE ADD OVER WHAT ALREADY EXISTS. `tests/core/embedding-health.test.ts`
+// proves the DETECTOR discriminates (`ordinary` vs `proxy_detected` for the
+// same path), and a source scan there proves `healthCarrier` rides the existing
+// `Init complete` payload and adds no second call site. Neither establishes
+// the three properties below, and neither can:
+//
+//   1. that the value reaching the EMITTED diagnostic line is the one
+//      validation computed for the carrier actually in force at initialization;
+//   2. that a faithful Proxy carrier does not fail real initialization; and
+//   3. that with diagnostics disabled there is NO line — the silence V-25
+//      requires be asserted to prove nothing.
+//
+// A source scan cannot reach (1) at all: it sees a variable named
+// `healthCarrier` in a payload literal, not the string that ends up in the
+// file. Only real `initializePlugin` does, so these arms run it.
+//
+// THE INSTRUMENT AND ITS CALIBRATION. The reader locates the emitted line by
+// the per-arm marker embedded in the project path (which `Init complete`
+// carries as `dbPath`), so it can never match another arm's line or another
+// suite's. A pattern miss FAILS LOUDLY rather than reading as a value:
+// `carrierField` asserts the match before dereferencing it. The gate-closed
+// arm runs a CONFUSABLE POSITIVE through the identical flow and identical
+// reader, so its zero is evidence about the gate rather than about a
+// mis-aimed reader — the exact defect DD-19's oracle carried.
+//
+// WHY A MOCK PROVIDER IS PASSED. Every other real-init call in this suite
+// passes one. Omitting it makes `initializePlugin` build the real
+// `NomicEmbeddingProvider`, which the deferred startup backfills (§2.7 steps
+// 5c/§3.22, `setTimeout` chains that outlive the test) can then drive into a
+// model load against an isolated, empty `XDG_CACHE_HOME`. That is a test-cost
+// hazard, not a property of the code under test, and it is not what V-25 is
+// about. Health validation runs BEFORE provider construction either way, so
+// the property under test is untouched by this choice.
+//
+// WHY THE CARRIER IS RESTORED, NOT DELETED. `delete realm[HEALTH_SYMBOL]`
+// leaves the realm with no envelope until the next `envelope()` call recreates
+// one, which is a state no production path produces. Saving and restoring
+// keeps the realm in a state some caller could actually observe, and
+// `resetEmbeddingHealthForTests()` afterwards guarantees no Proxy survives the
+// arm even in a process where the reset is a no-op.
+describe('CP-062 §12.10 V-25 — carrier disclosure at real plugin initialization', () => {
+  const HEALTH_SYMBOL = Symbol.for(EMBEDDING_HEALTH_SYMBOL_KEY);
+  const realm = globalThis as unknown as Record<symbol, unknown>;
+
+  interface DebugGate { debugEnabled: boolean; verboseEnabled: boolean }
+
+  function debugGate(): DebugGate | undefined {
+    return (globalThis as unknown as { __samsDebugState?: DebugGate }).__samsDebugState;
+  }
+
+  /** `Init complete` lines belonging to ONE arm, located by its unique marker. */
+  function initCompleteLines(marker: string): string[] {
+    const dir = join(SAMS_LOG_ROOT, 'daily');
+    if (!existsSync(dir)) return [];
+    return readdirSync(dir)
+      .filter(name => name.endsWith('.log'))
+      .flatMap(name => readFileSync(join(dir, name), 'utf8').split(/\r?\n/u))
+      .filter(line => line.includes('Init complete') && line.includes(marker));
+  }
+
+  /** Extracts the disclosed value, failing loudly if the field is absent. */
+  function carrierField(line: string): string {
+    const match = /\bhealthCarrier=(\S+)/u.exec(line);
+    // An absent field must not read as `undefined` and quietly satisfy a
+    // negative assertion further down.
+    expect(match).not.toBeNull();
+    return match![1]!;
+  }
+
+  interface ArmResult { marker: string; lines: string[]; initialized: boolean }
+
+  /**
+   * One real initialization under a chosen carrier and diagnostic gate. Every
+   * global it touches — the gate, the realm carrier, the plugin singleton and
+   * the project directory — is restored in `finally`.
+   */
+  function realInit(options: {
+    suffix: string;
+    diagnostics: boolean;
+    wrap: ((target: object) => object) | null;
+  }): ArmResult {
+    const gate = debugGate();
+    const savedEnabled = gate?.debugEnabled ?? false;
+    const savedVerbose = gate?.verboseEnabled ?? false;
+    const savedCarrier = realm[HEALTH_SYMBOL];
+    const marker = `v25init-${options.suffix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const projectPath = join(tmpdir(), marker);
+    mkdirSync(projectPath, { recursive: true });
+
+    let state: SAMSPluginState | null = null;
+    try {
+      resetEmbeddingHealthForTests();
+      if (options.wrap) realm[HEALTH_SYMBOL] = options.wrap(realm[HEALTH_SYMBOL] as object);
+      if (gate) { gate.debugEnabled = options.diagnostics; gate.verboseEnabled = false; }
+
+      state = initializeTestPlugin({
+        projectPath,
+        embeddingProvider: new MockEmbeddingProvider(),
+      });
+      // Read while the writes are on disk — `samsDebug` uses appendFileSync,
+      // so the line is durable by the time `initializeTestPlugin` returns.
+      return { marker, lines: initCompleteLines(marker), initialized: state.initialized };
+    } finally {
+      if (state) shutdownPlugin(state);
+      if (gate) { gate.debugEnabled = savedEnabled; gate.verboseEnabled = savedVerbose; }
+      if (savedCarrier === undefined) delete realm[HEALTH_SYMBOL];
+      else realm[HEALTH_SYMBOL] = savedCarrier;
+      resetEmbeddingHealthForTests();
+      try { rmSync(projectPath, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+  }
+
+  test('V-25 the module-created carrier is disclosed as ordinary', () => {
+    const arm = realInit({ suffix: 'ordinary', diagnostics: true, wrap: null });
+    expect(arm.initialized).toBe(true);
+    expect(arm.lines).toHaveLength(1);
+    expect(carrierField(arm.lines[0]!)).toBe('ordinary');
+  });
+
+  test('V-25 a faithful Proxy carrier is disclosed as proxy_detected and init PROCEEDS', () => {
+    // This arm and the one above are each other's calibration: identical path,
+    // differing only in carrier kind, required to yield OPPOSITE values. A
+    // detector hardcoded to either constant fails one of the two.
+    const arm = realInit({
+      suffix: 'proxy',
+      diagnostics: true,
+      wrap: target => new Proxy(target, {}),
+    });
+    // NOT rejected — §6.12/DD-22 owes startup to faithful instrumentation,
+    // hot-reload and mocking carriers, so a Proxy must not fail initialization.
+    expect(arm.initialized).toBe(true);
+    expect(arm.lines).toHaveLength(1);
+    expect(carrierField(arm.lines[0]!)).toBe('proxy_detected');
+  });
+
+  test('V-25 diagnostics disabled yields NO line, and that silence proves nothing', () => {
+    // Gate CLOSED. A Proxy carrier is installed deliberately: if silence were
+    // ever read as attesting `ordinary`, this is the case that would make the
+    // reading false.
+    const closed = realInit({
+      suffix: 'gate-closed',
+      diagnostics: false,
+      wrap: target => new Proxy(target, {}),
+    });
+    expect(closed.initialized).toBe(true);
+    expect(closed.lines).toHaveLength(0);
+
+    // CONFUSABLE POSITIVE — the identical flow and the identical reader with
+    // the gate OPEN. Without this the zero above would be equally consistent
+    // with a reader that can never match anything.
+    const open = realInit({
+      suffix: 'gate-open',
+      diagnostics: true,
+      wrap: target => new Proxy(target, {}),
+    });
+    expect(open.lines).toHaveLength(1);
+    expect(carrierField(open.lines[0]!)).toBe('proxy_detected');
+
+    // And the closed arm emitted nothing at all under its own marker — so the
+    // observation V-25 calls advisory is exactly as available as the gate.
+    expect(initCompleteLines(closed.marker)).toHaveLength(0);
   });
 });
