@@ -42,6 +42,29 @@ function captureSamsDebug(): { calls: CapturedDiagnostic[]; restore: () => void 
 }
 
 /**
+ * Enables debug for the duration of a test (R-04(5), P-11/P-21).
+ *
+ * §7.2 L1001 requires positive appearance of every permitted field UNDER ITS
+ * ENABLING CONDITION. `maxTruncatedUtf16Units` is debug-gated, so asserting it
+ * absent with debug OFF — which these tests previously did — establishes
+ * nothing about the field the census permits.
+ *
+ * `samsDebug.configure({debug:true})` only ever sets the flag true, so there is
+ * no supported path back. The flag lives on `globalThis.__samsDebugState`, and
+ * saving/restoring it directly is what keeps the change scoped to one test.
+ */
+function enableDebugForTest(): { restore: () => void } {
+  const state = (globalThis as unknown as {
+    __samsDebugState?: { debugEnabled: boolean };
+  }).__samsDebugState;
+  const prior = state?.debugEnabled ?? false;
+  if (state !== undefined) state.debugEnabled = true;
+  return {
+    restore: () => { if (state !== undefined) state.debugEnabled = prior; },
+  };
+}
+
+/**
  * The availability condition as produced by the REAL health module (C-08),
  * projected to null-when-available. The guard holds no copy of the condition.
  */
@@ -720,6 +743,8 @@ describe('CP-062 §12.2 — observable-boundary and late-settlement behaviour', 
     attachPipe(provider, pipe);
 
     const texts = Array.from({ length: 32 }, (_, i) => `${i}-` + 'x'.repeat(2048));
+    // Debug ON, so the permitted debug-gated field is actually emitted.
+    const debug = enableDebugForTest();
     const capture = captureSamsDebug();
     // Calibrate the instrument before trusting it: a live call is captured, a
     // call after restore is not. Same path, opposite results.
@@ -740,11 +765,19 @@ describe('CP-062 §12.2 — observable-boundary and late-settlement behaviour', 
     expect(p21.plannedBatchSizes).toEqual([8, 8, 8, 8]);
     expect(typeof p21.charBudget).toBe('number');
     expect(p21.charBudget as number).toBeGreaterThan(0);
+    debug.restore();
     // The exact permitted set — an added field fails here rather than silently
     // widening the typed privacy boundary.
-    expect(Object.keys(p21).sort()).toEqual(['charBudget', 'plannedBatchSizes', 'requestedBatchSize']);
-    // The debug-only unit count must not leak while debug is off.
-    expect('maxTruncatedUtf16Units' in p21).toBe(false);
+    expect(Object.keys(p21).sort())
+      .toEqual(['charBudget', 'maxTruncatedUtf16Units', 'plannedBatchSizes', 'requestedBatchSize']);
+    // R-04(5) — POSITIVE appearance under its enabling condition, with the
+    // bounded value §7.1 permits (0–2,048 UTF-16 units). Asserting it absent
+    // with debug off, as this did before, established nothing about the field.
+    expect('maxTruncatedUtf16Units' in p21).toBe(true);
+    const p21Units = p21.maxTruncatedUtf16Units as number;
+    expect(Number.isInteger(p21Units)).toBe(true);
+    expect(p21Units).toBeGreaterThanOrEqual(0);
+    expect(p21Units).toBeLessThanOrEqual(2048);
     // No input content reaches the payload, though the texts are full of it.
     expect(JSON.stringify(p21).includes('xxxx')).toBe(false);
 
@@ -778,6 +811,8 @@ describe('CP-062 §12.2 — observable-boundary and late-settlement behaviour', 
     };
     attachPipe(provider, pipe);
 
+    // Debug ON, so the permitted debug-gated field is actually emitted.
+    const debug = enableDebugForTest();
     const capture = captureSamsDebug();
     const texts = Array.from({ length: 16 }, (_, i) => `${i}-` + 'x'.repeat(1000));
     const results = await provider.embedDocumentBatch(texts);
@@ -789,8 +824,16 @@ describe('CP-062 §12.2 — observable-boundary and late-settlement behaviour', 
     const p11 = overflow[0]!.payload;
     expect(p11.batchSize).toBe(16);
     expect(p11.nextBatchSizes).toEqual([8, 8]);
-    expect(Object.keys(p11).sort()).toEqual(['batchSize', 'nextBatchSizes']);
-    expect('maxTruncatedUtf16Units' in p11).toBe(false);
+    debug.restore();
+    expect(Object.keys(p11).sort())
+      .toEqual(['batchSize', 'maxTruncatedUtf16Units', 'nextBatchSizes']);
+    // R-04(5) — POSITIVE appearance under its enabling condition, bounded to
+    // the 0–2,048 UTF-16 units §7.1 permits for the two split diagnostics.
+    expect('maxTruncatedUtf16Units' in p11).toBe(true);
+    const p11Units = p11.maxTruncatedUtf16Units as number;
+    expect(Number.isInteger(p11Units)).toBe(true);
+    expect(p11Units).toBeGreaterThanOrEqual(0);
+    expect(p11Units).toBeLessThanOrEqual(2048);
     // The raw WebGPU error is a genuine confusable negative here: that exact
     // text really is thrown and really does pass through the classifier, so
     // asserting its absence from the payload discriminates rather than passing

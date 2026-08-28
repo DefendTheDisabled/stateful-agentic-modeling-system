@@ -110,7 +110,7 @@ export const FORBIDDEN_TENSOR_MARKERS = [
 
 export type ChildMode =
   | 'positive' | 'guarded' | 'census' | 'census-fallback' | 'census-setup-failure'
-  | 'census-warmup-failure' | 'heartbeat';
+  | 'census-warmup-failure' | 'census-factory-preflight' | 'heartbeat';
 
 export interface ChildResult {
   mode: ChildMode;
@@ -683,6 +683,54 @@ async function runCensusWarmupFailure(): Promise<ChildResult> {
   };
 }
 
+// ─── Mode 7: factory preflight ownership failure (P-04) ─────────────────────
+
+/**
+ * Drives P-04 — the FACTORY preflight ownership failure at `embedding.ts:337`.
+ *
+ * P-04, P-07 and P-14 share the event id `embedding_logging_ownership_failed`,
+ * so coverage-by-event-id cannot distinguish them. They ARE separable by the
+ * `generation` field: the factory and warmup preflights carry it, the scalar
+ * preflight (P-14) does not. That field is therefore what this proves.
+ *
+ * Needs its own realm: `bindLoggingOwnership` binds once per realm, so the
+ * impostor modules must be bound BEFORE any provider constructs. The census
+ * child rebinds only after provider B is fully built, which is exactly why only
+ * P-14 fired there.
+ *
+ * Sequence: bind impostors → construct → `embedDocument` → the provider's own
+ * bind early-returns (already bound) → `openGeneration` creates the generation
+ * → the factory preflight compares the REAL resident modules against the bound
+ * impostors, mismatches, and emits P-04 with that generation.
+ */
+async function runCensusFactoryPreflight(): Promise<ChildResult> {
+  const { getEmbeddingRealmGuard } = await import('../../src/write/embedding-process-guard.js');
+  const guard = getEmbeddingRealmGuard();
+  guard.configure();
+
+  const impostorEnv: Record<string, unknown> = { logLevel: 30 };
+  guard.bindLoggingOwnership({
+    transformers: { env: impostorEnv, LogLevel: Object.freeze({ NONE: 50 }) },
+    transformersEnv: impostorEnv,
+    logLevelNone: 50,
+    ort: { env: { logLevel: 'fatal' } },
+    ortEnv: { logLevel: 'fatal' },
+  });
+
+  const { NomicEmbeddingProvider } = await import('../../src/write/embedding.js');
+  const provider = new NomicEmbeddingProvider('cpu');
+  const result = await provider.embedDocument(`${SENTINELS.inputText}`);
+
+  return {
+    mode: 'census-factory-preflight',
+    // Non-vacuity: the binding must actually be in place, or the preflight
+    // would pass and P-04 would never fire.
+    ok: guard.isLoggingOwnershipBound() && result === null,
+    ownershipBound: guard.isLoggingOwnershipBound(),
+    returnedNull: result === null,
+  };
+}
+
 // ─── Entrypoint ─────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
@@ -697,6 +745,7 @@ async function main(): Promise<void> {
     else if (mode === 'census-fallback') result = await runCensusFallback();
     else if (mode === 'census-setup-failure') result = await runCensusSetupFailure();
     else if (mode === 'census-warmup-failure') result = await runCensusWarmupFailure();
+    else if (mode === 'census-factory-preflight') result = await runCensusFactoryPreflight();
     else if (mode === 'heartbeat') result = await runHeartbeat();
     else throw new Error(`unknown SAMS_CHILD_MODE: ${String(mode)}`);
     emit(result);

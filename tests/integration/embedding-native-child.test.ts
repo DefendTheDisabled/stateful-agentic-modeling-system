@@ -365,7 +365,7 @@ function countOplogLines(): number {
  */
 type PrivacyChildMode =
   | 'positive' | 'guarded' | 'census' | 'census-fallback' | 'census-setup-failure'
-  | 'census-warmup-failure';
+  | 'census-warmup-failure' | 'census-factory-preflight';
 
 function getRuns(): Promise<Record<PrivacyChildMode, ChildRun>> {
   runsPromise ??= (async () => {
@@ -383,12 +383,16 @@ function getRuns(): Promise<Record<PrivacyChildMode, ChildRun>> {
     // P-08 + MF-10: needs its own realm because the pipeline prototype seam is
     // global to the module instance for the life of that child.
     const warmupFailure = await runChild('census-warmup-failure');
+    // P-04: impostors must be bound before ANY provider constructs, so this
+    // needs its own realm.
+    const factoryPreflight = await runChild('census-factory-preflight');
     oplogLinesAfterChildren = countOplogLines();
     return {
       positive, guarded, census,
       'census-fallback': fallback,
       'census-setup-failure': setupFailure,
       'census-warmup-failure': warmupFailure,
+      'census-factory-preflight': factoryPreflight,
     };
   })();
   return runsPromise;
@@ -547,6 +551,34 @@ describe('CP-062 §7.3 paired child privacy proof', () => {
       // `observeSettlement` and left the concrete generation registered as
       // `warming` with no cleanup path.
       expect(warmup.result?.warmingGenerationsRemaining).toBe(0);
+    },
+    CHILD_TIMEOUT_MS,
+  );
+
+  test.skipIf(!MODEL_CACHE_AVAILABLE)(
+    'R-04(1) P-04 is distinguished from P-14 by its generation field',
+    async () => {
+      const runs = await getRuns();
+      const preflight = runs['census-factory-preflight'];
+
+      // Non-vacuity: impostors actually bound, and the call actually degraded.
+      expect(preflight.result?.ownershipBound).toBe(true);
+      expect(preflight.result?.returnedNull).toBe(true);
+
+      // P-04/P-07/P-14 share one event id, so coverage-by-id cannot tell them
+      // apart. The FACTORY preflight carries `generation`; the scalar one
+      // (P-14) does not. At least one emission must therefore carry it.
+      const carriesGeneration = (content: string): boolean => content
+        .split(/\r?\n/u)
+        .filter(line => line.includes('embedding_logging_ownership_failed'))
+        .some(line => /\bgeneration=/u.test(line));
+
+      // Calibrate: a P-14-shaped line (no generation) must NOT satisfy it,
+      // a P-04-shaped line must. Same path, opposite results.
+      expect(carriesGeneration('x embedding_logging_ownership_failed | reason=r operation=1')).toBe(false);
+      expect(carriesGeneration('x embedding_logging_ownership_failed | reason=r operation=1 generation=2')).toBe(true);
+
+      expect(carriesGeneration(readIsolatedSamsLogs().content)).toBe(true);
     },
     CHILD_TIMEOUT_MS,
   );
