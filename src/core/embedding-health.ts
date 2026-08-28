@@ -330,7 +330,14 @@ export function validateEmbeddingHealthSingleton(): void {
   if (existing !== undefined && !isCompatible(existing)) {
     throw new EmbeddingHealthIncompatibleError();
   }
-  envelope();
+  // AUDIT R15(b) item 2. `envelope()` INSPECTS AGAIN, and its result was
+  // discarded. A stateful accessor that passes the first inspection and fails
+  // the second therefore validated successfully while no adoptable envelope
+  // existed — validation reporting success for a singleton it could not adopt.
+  // Validation must not outlive the inspection it depends on.
+  if (envelope() === null) {
+    throw new EmbeddingHealthIncompatibleError();
+  }
 }
 
 // ─── Toast registration and dispatch (§6.14) ────────────────────────────────
@@ -441,17 +448,51 @@ export function enterUnavailable(
   //
   // The genuine contract violation R-05 did identify — an adapter being
   // REGISTERED when there is no client or TUI — is fixed in `plugin/index.ts`.
-  env.episodeCounter += 1;
-  const episodeEpoch = env.episodeCounter;
-  env.state = {
-    available: false,
-    reason,
-    enteredAtMs: now,
-    episodeEpoch,
-    toastClaimed: true,
-    token: reason === 'ownership_stall' ? token : null,
-    generation: reason === 'ownership_stall' ? generation : null,
-  };
+  // AUDIT R15(b). The accepted envelope class cannot be established by
+  // INSPECTION: a Proxy around a target with genuine own writable data
+  // descriptors reports those descriptors through `getOwnPropertyDescriptor`
+  // while `[[Set]]` runs its own trap, so three successive shape checks
+  // (`writable`, setter-presence, own-data-descriptor) each failed to bound
+  // behaviour. Excluding such occupants would narrow the accepted class, which
+  // §6.12/C-08 do not currently license — see the round-15 ledger.
+  //
+  // What C-08 DOES require is that every entry point be total. So the mutation
+  // is guarded and its POSTCONDITION observed rather than assumed: a receiver
+  // that silently discards the write previously produced `transition:'entered'`
+  // with the visible condition still `available`, and one that threw escaped
+  // raw AFTER advancing the counter — a torn episode. Neither can occur now.
+  const priorCounter = env.episodeCounter;
+  const episodeEpoch = priorCounter + 1;
+  try {
+    env.episodeCounter = episodeEpoch;
+    env.state = {
+      available: false,
+      reason,
+      enteredAtMs: now,
+      episodeEpoch,
+      toastClaimed: true,
+      token: reason === 'ownership_stall' ? token : null,
+      generation: reason === 'ownership_stall' ? generation : null,
+    };
+    // Read back by VALUE, which also catches a receiver that stores something
+    // other than what was written.
+    const written = env.state;
+    if (env.episodeCounter !== episodeEpoch
+      || written.available !== false
+      || written.episodeEpoch !== episodeEpoch) {
+      throw new Error('health envelope did not accept the transition write');
+    }
+  } catch {
+    // Total: never throws into guard or containment. Restore the counter so a
+    // partial write cannot leave a torn episode, claim nothing, and report the
+    // transition that actually occurred - none.
+    try { env.episodeCounter = priorCounter; } catch { /* absorbed */ }
+    return {
+      transition: 'unchanged',
+      episodeEpoch: current.available ? 0 : current.episodeEpoch,
+      toastClaimed: false,
+    };
+  }
 
   const recoveryClass = embeddingRecoveryClass(reason);
   const selector = `${transition}:${recoveryClass}` as ToastSelector;

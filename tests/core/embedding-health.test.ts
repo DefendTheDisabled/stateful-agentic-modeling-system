@@ -954,6 +954,79 @@ describe('CP-062 audit finding MF-05 — malformed health contracts are rejected
       inherited.toastAdapter = null;
       host[key] = inherited;
       expect(() => validateEmbeddingHealthSingleton()).toThrow(EmbeddingHealthIncompatibleError);
+
+      // AUDIT R15(b) - the Proxy counterexamples, and the reason the previous
+      // three fixes all missed them. A transparent Proxy around a target with
+      // GENUINE own writable data descriptors passes every introspection,
+      // because `getOwnPropertyDescriptor` and `[[Set]]` are independent traps.
+      // No inspection can bound assignment behaviour for such an object.
+      //
+      // The accepted CLASS is deliberately NOT narrowed here - excluding Proxy
+      // occupants would be a contract amendment (§6.12/C-08 do not license it).
+      // What is required, and what C-08 already demands, is that the API stay
+      // TOTAL and never report a transition that did not occur.
+      const proxyOver = (
+        target: Record<string, unknown>,
+        set: () => boolean,
+      ): Record<string, unknown> => new Proxy(target, { set });
+
+      const makeTarget = (): Record<string, unknown> => ({
+        descriptor: 'dtd.sams.embedding-health', version: 1,
+        state: { available: true }, episodeCounter: 0, toastAdapter: null,
+      });
+
+      // (v) NO-OP set trap: reports success while writing nothing. Previously
+      // this returned `transition:'entered'` with `toastClaimed:true` while the
+      // visible condition stayed `available` - a false success.
+      const noopTarget = makeTarget();
+      host[key] = proxyOver(noopTarget, () => true);
+      const noopResult = enterUnavailable('ownership_stall', 1, 1);
+      expect(noopResult.transition).toBe('unchanged');
+      expect(noopResult.toastClaimed).toBe(false);
+      expect(getEmbeddingAvailability().available).toBe(true);
+      expect(noopTarget.episodeCounter).toBe(0);
+
+      // (vi) THROWING set trap: previously escaped raw AFTER advancing the
+      // episode counter - a torn write. Must be absorbed, and must leave no
+      // partial episode behind.
+      const throwTarget = makeTarget();
+      host[key] = proxyOver(throwTarget, () => { throw new Error('proxy-set-boom'); });
+      let rawThrow = false;
+      let throwResult: ReturnType<typeof enterUnavailable> | null = null;
+      try {
+        throwResult = enterUnavailable('ownership_stall', 1, 1);
+      } catch {
+        rawThrow = true;
+      }
+      expect(rawThrow).toBe(false);
+      expect(throwResult?.transition).toBe('unchanged');
+      expect(throwResult?.toastClaimed).toBe(false);
+      // The torn-write proof: the counter never advanced.
+      expect(throwTarget.episodeCounter).toBe(0);
+
+      // (vii) NESTED stateful accessor. `state` is an own writable DATA
+      // property, so descriptor validation passes; its nested `available`
+      // getter changes behaviour between the compatibility pass and the
+      // transition read. Must resolve through the designated total path -
+      // never silently succeed, never escape raw.
+      let reads = 0;
+      const nestedState: Record<string, unknown> = {};
+      Object.defineProperty(nestedState, 'available', {
+        configurable: true, enumerable: true,
+        get: () => { reads += 1; if (reads > 2) throw new Error('raw nested boom'); return true; },
+      });
+      host[key] = {
+        descriptor: 'dtd.sams.embedding-health', version: 1,
+        state: nestedState, episodeCounter: 0, toastAdapter: null,
+      };
+      let nestedRaw = false;
+      try {
+        validateEmbeddingHealthSingleton();
+        enterUnavailable('ownership_stall', 1, 1);
+      } catch (error) {
+        nestedRaw = !(error instanceof EmbeddingHealthIncompatibleError);
+      }
+      expect(nestedRaw).toBe(false);
     } finally {
       if (saved === undefined) delete host[key];
       else host[key] = saved;
