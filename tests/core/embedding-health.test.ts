@@ -270,7 +270,7 @@ describe('CP-062 §6.12 — the availability condition transition table', () => 
 // establish it.
 
 describe('CP-062 §6.12 — realm singleton and fail-closed validation', () => {
-  test('state lives at the realm symbol, so ACCIDENTAL duplicate resolution cannot split it', () => {
+  test('state lives at the realm symbol, so duplicate resolution cannot split it under the DD-22 carrier precondition', () => {
     enterUnavailable('ownership_stall', 7, 3);
     const envelope = realm[HEALTH_SYMBOL] as { state: { available: boolean } };
     expect(envelope).toBeDefined();

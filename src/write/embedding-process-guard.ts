@@ -784,7 +784,10 @@ export class EmbeddingRealmGuard {
     // CP-062 step 13 (C-08) wires §6.9 step 11 here: after containment
     // completes, `enterUnavailable('terminal_device_loss')` plus the one
     // operational event §7.4's mapping selects. Strictly downstream of steps
-    // 1–10 above, total, and failure-absorbed.
+    // 1–10 above: total WITHIN DD-22's carrier precondition, with whatever it
+    // throws absorbed at the guard boundary in `declareUnavailability`. That
+    // catch bounds THROWS only - it cannot make a behaviour-substituting
+    // carrier return, nor bound the synchronous time one consumes.
     this.declareUnavailability('terminal_device_loss', signal);
   }
 
@@ -1138,9 +1141,12 @@ export class EmbeddingRealmGuard {
    *
    * TWO DIFFERENT PROPERTIES, deliberately not conflated:
    *   - `enterUnavailable` is total within DD-22's carrier precondition; and
-   *   - this forward never throws into guard code UNCONDITIONALLY, because the
-   *     local try/catch below absorbs whatever the call does. That containment
-   *     is the guard's own and does not depend on the carrier.
+   *   - this forward never throws into guard code, because the local try/catch
+   *     below absorbs whatever the call THROWS. That much is the guard's own
+   *     and does not depend on the carrier.
+   * The second bounds throws ONLY. A catch cannot make a behaviour-substituting
+   * carrier return, nor bound the synchronous time it consumes, so overall
+   * totality at this boundary stays DD-22-conditional.
    * Either way this is strictly downstream of containment and can never block,
    * delay, reorder, weaken, or alter §6.9 steps 1-10.
    */
@@ -1357,7 +1363,8 @@ export const GUARD_CONTRACT_METHODS = [
  *
  * This previously ended in `envelope.guard instanceof EmbeddingRealmGuard`,
  * which defeated the very mechanism it guarded. `Symbol.for(...)` exists so one
- * realm shares one guard ACROSS DUPLICATE MODULE COPIES (6.1). But each copy
+ * realm shares one guard ACROSS DUPLICATE MODULE COPIES that remain
+ * behaviourally faithful to their inspected shape (6.1; DD-22). But each copy
  * evaluates its own `class EmbeddingRealmGuard`, so copy B's `instanceof`
  * against copy A's perfectly valid guard is FALSE. The envelope was then judged
  * incompatible, the realm failed closed, and a SECOND guard was created - split
@@ -1421,8 +1428,10 @@ function isCompatibleEnvelope(value: unknown): value is GuardEnvelope {
 }
 
 /**
- * Resolve the realm's single guard, surviving ACCIDENTAL duplicate module resolution
- * inside one realm.
+ * Resolve the realm's single guard, surviving duplicate module resolution
+ * inside one realm WHILE THE OCCUPANT AT THE SYMBOL REMAINS BEHAVIOURALLY
+ * FAITHFUL to its inspected shape - DD-22's carrier precondition (file header).
+ * That the duplication was accidental is not what the guarantee rests on.
  *
  * An existing value with an incompatible descriptor, version, or frozen
  * contract is a fail-closed generic-null condition before any factory/pipe

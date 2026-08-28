@@ -850,12 +850,17 @@ describe('CP-062 §12.10 V-25 — carrier disclosure at real plugin initializati
     const savedCarrier = realm[HEALTH_SYMBOL];
     const marker = `v25init-${options.suffix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const projectPath = join(tmpdir(), marker);
-    mkdirSync(projectPath, { recursive: true });
-
     // PRECONDITION, executable (see the note above): no live plugin singleton.
     // `shutdownPlugin` in `finally` can only clear, so a prior state would be
     // orphaned rather than restored. Fail here instead.
+    //
+    // ORDER MATTERS - this must precede `mkdirSync`. The assertion throws when
+    // it fires, and it fires BEFORE `try`, so anything created above it would
+    // escape the `finally` cleanup this helper's comment promises. Placed here,
+    // nothing exists yet on the failure path, so that promise stays true.
     expect(getPluginState()).toBeNull();
+
+    mkdirSync(projectPath, { recursive: true });
 
     let state: SAMSPluginState | null = null;
     try {

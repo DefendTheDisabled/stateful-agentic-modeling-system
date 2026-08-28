@@ -4,7 +4,10 @@
  * Holds ONE availability condition, scoped to the model-owning JavaScript realm
  * and realm-singleton-safe at a key distinct from both the embedding guard's
  * and CP-061's readiness registry, so ACCIDENTAL duplicate module resolution
- * cannot split it (§11.3 items 2, 28).
+ * cannot split it WHILE THAT CARRIER REMAINS BEHAVIOURALLY FAITHFUL to its
+ * inspected shape - DD-22's precondition, stated in full below. "Accidental"
+ * names how a duplicate arose; it does NOT imply faithfulness, and is not the
+ * qualifier this guarantee depends on (§11.3 items 2, 28).
  *
  * Rev 33 / DD-22 states the boundary as a MECHANISM PRECONDITION: the guarantee
  * holds while the carrier at that symbol is behaviourally faithful to its
@@ -538,7 +541,9 @@ export function enterUnavailable(
       throw new Error('health envelope did not accept the transition write');
     }
   } catch {
-    // Total: never throws into guard or containment. Restore the counter so a
+    // Total for whatever the write path THROWS, within DD-22's carrier
+    // precondition - never throws into guard or containment, though a catch
+    // cannot make a non-returning carrier return. Restore the counter so a
     // partial write cannot leave a torn episode, claim nothing, and report the
     // transition that actually occurred - none.
     try { env.episodeCounter = priorCounter; } catch { /* absorbed */ }
