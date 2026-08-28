@@ -312,6 +312,107 @@ describe('CP-062 §6.12 — realm singleton and fail-closed validation', () => {
     expect(toasts).toHaveLength(1);
   });
 
+  // ─── V-25 (Rev 33) — carrier detect-and-disclose ─────────────────────────
+  //
+  // These two tests are each other's calibration: the SAME path, differing
+  // only in carrier kind, required to yield OPPOSITE observations. A test that
+  // only ever saw a plain object could not distinguish a working detector from
+  // one hardcoded to `'ordinary'`.
+
+  test('V-25 the module-created carrier observes as ordinary', () => {
+    resetEmbeddingHealthForTests();
+    expect(validateEmbeddingHealthSingleton()).toBe('ordinary');
+    expect(getEmbeddingAvailability().available).toBe(true);
+  });
+
+  test('V-25 a faithful Proxy carrier is DETECTED and NOT rejected', () => {
+    const saved = realm[HEALTH_SYMBOL];
+    try {
+      const wrappers = [
+        ['transparent', (target: object) => new Proxy(target, {})],
+        ['revocable', (target: object) => Proxy.revocable(target, {}).proxy],
+      ] as const;
+
+      for (const [, wrap] of wrappers) {
+        resetEmbeddingHealthForTests();
+        // A FAITHFUL wrapper: no trap substitutes behaviour, so it satisfies
+        // DD-22's precondition. Its descriptors, reads and writes all forward.
+        realm[HEALTH_SYMBOL] = wrap(realm[HEALTH_SYMBOL] as object);
+
+        // Detected...
+        expect(validateEmbeddingHealthSingleton()).toBe('proxy_detected');
+
+        // ...and NOT rejected. This is the confusable negative the contract
+        // turns on: rejecting a faithful wrapper would fail SAMS startup for
+        // exactly the instrumentation, hot-reload and mocking carriers the
+        // accidental-divergence guarantee owes (§6.12, DD-22).
+        expect(getEmbeddingAvailability().available).toBe(true);
+        expect(enterUnavailable('ownership_stall', 1, 1).transition).toBe('entered');
+        expect(getEmbeddingAvailability().available).toBe(false);
+      }
+    } finally {
+      if (saved === undefined) delete realm[HEALTH_SYMBOL];
+      else realm[HEALTH_SYMBOL] = saved;
+      resetEmbeddingHealthForTests();
+    }
+  });
+
+  test('V-25 the observation is advisory and proves nothing on its own', () => {
+    // CHARACTERIZATION, deliberately NOT a pass/fail obligation on transition
+    // semantics (V-25). A behaviour-substituting Proxy can both lie about its
+    // contents and suppress disclosure; recording that this is possible is the
+    // point, and asserting transition outcomes here would quietly convert the
+    // detector into the security attestation §6.12 says it is not.
+    const saved = realm[HEALTH_SYMBOL];
+    try {
+      resetEmbeddingHealthForTests();
+      const backing = realm[HEALTH_SYMBOL] as Record<string, unknown>;
+      // A Proxy that carries a real handler and INTERPOSES on every read while
+      // still forwarding faithfully. It validates, yet demonstrates that a
+      // carrier can observe everything the validator does.
+      let interposed = 0;
+      realm[HEALTH_SYMBOL] = new Proxy(backing, {
+        get: (target, prop, receiver) => {
+          interposed += 1;
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      // The instrument still reports the carrier kind: a Proxy cannot conceal
+      // BEING a Proxy at the `isProxy(reference)` boundary. That holds at the
+      // instrument, and is not a claim about the carrier's behaviour.
+      expect(validateEmbeddingHealthSingleton()).toBe('proxy_detected');
+      // The handler observed the validator's own reads - characterizing that a
+      // carrier can interpose, not asserting anything about safety.
+      expect(interposed).toBeGreaterThan(0);
+    } finally {
+      if (saved === undefined) delete realm[HEALTH_SYMBOL];
+      else realm[HEALTH_SYMBOL] = saved;
+      resetEmbeddingHealthForTests();
+    }
+  });
+
+  test('V-25 discloses on the EXISTING Init complete call, adding no new site', async () => {
+    const source = await Bun.file(
+      new URL('../../src/plugin/index.ts', import.meta.url),
+    ).text();
+    const code = source
+      .replace(/\/\*[\s\S]*?\*\//gu, ' ')
+      .replace(/(^|[^:])\/\/.*$/gmu, '$1');
+
+    // Calibrate the stripper on this file: a real occurrence survives, a
+    // commented mention does not.
+    expect(code.includes('healthCarrier')).toBe(true);
+    expect(
+      'x // healthCarrier mentioned'.replace(/(^|[^:])\/\/.*$/gmu, '$1').includes('healthCarrier'),
+    ).toBe(false);
+
+    // Exactly two code occurrences: the capture, and the payload field.
+    expect((code.match(/healthCarrier/gu) ?? []).length).toBe(2);
+    // And it rides the EXISTING diagnostic - no new samsDebug call was added
+    // for it, which is what keeps §7.2's census at 22+2.
+    expect(/'Init complete',\s*\{[\s\S]*?healthCarrier,[\s\S]*?\}\)/u.test(code)).toBe(true);
+  });
+
   test('an unregistered adapter makes dispatch a silent, non-exceptional no-op', () => {
     // No client or TUI surface: nothing registered.
     const result = enterUnavailable('ownership_stall', 7, 3);

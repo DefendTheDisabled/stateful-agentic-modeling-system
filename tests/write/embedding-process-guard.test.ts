@@ -637,6 +637,78 @@ describe('CP-062 §12.1 — realm state and provider instances', () => {
       host[key] = saved;
     }
   });
+
+  test('V-24 each ordinary incompatible envelope form fails closed independently', () => {
+    const key = Symbol.for(EMBEDDING_REALM_GUARD_SYMBOL_KEY);
+    const readinessKey = Symbol.for(RUNTIME_READINESS_SYMBOL_KEY);
+    const host = globalThis as Record<symbol, unknown>;
+    const saved = host[key];
+    const savedReadiness = host[readinessKey];
+
+    // A REAL guard object as the payload, so each form differs from a VALID
+    // envelope in EXACTLY the named dimension. With a `{}` stand-in, every
+    // rejection could equally be the missing-contract-methods check firing,
+    // and "version mismatch fails closed" would be confounded.
+    const realGuard = getEmbeddingRealmGuard();
+
+    // All three are ORDINARY objects, faithful to their inspected shape - no
+    // Proxy, no accessor, no hostile carrier. V-24 is the accidental-divergence
+    // case the singleton owes and makes no hostile-carrier guarantee (DD-22).
+    const forms: ReadonlyArray<readonly [string, unknown]> = [
+      ['version mismatch', Object.freeze({
+        descriptor: 'dtd.sams.embedding-realm-guard', version: 99, guard: realGuard,
+      })],
+      ['descriptor mismatch', Object.freeze({
+        descriptor: 'someone-elses-guard', version: 1, guard: realGuard,
+      })],
+      // Rejection of this form is JOINTLY enforced by two redundant gates:
+      // `!Object.isFrozen(value)` and the `writable:false, configurable:false`
+      // descriptor requirement, since `Object.freeze` produces exactly those
+      // descriptors. Disabling either alone leaves the other rejecting, so a
+      // single-gate mutation probe shows NO failure here and is not evidence
+      // that this case fails to discriminate - measured, after predicting the
+      // opposite. Calibrating it requires disabling both.
+      ['unfrozen contract', {
+        descriptor: 'dtd.sams.embedding-realm-guard', version: 1, guard: realGuard,
+      }],
+    ];
+
+    try {
+      for (const [label, occupant] of forms) {
+        host[key] = occupant;
+        const guard = getEmbeddingRealmGuard();
+        expect(`${label}:${guard.isIncompatible()}`).toBe(`${label}:true`);
+
+        // Generic-null BEFORE any factory or pipe work, on both entry phases.
+        expect(guard.admit('factory')).toEqual({ admitted: false, refusal: 'guard_incompatible' });
+        expect(guard.admit('inference')).toEqual({ admitted: false, refusal: 'guard_incompatible' });
+
+        // Never replaced, merged, or coerced.
+        expect(host[key]).toBe(occupant);
+        // No split state. NOT object identity - measurement showed each lookup
+        // under an incompatible occupant returns a FRESH fail-closed guard that
+        // is never stored, which is correct: it refuses to write to the symbol.
+        // Identity is therefore the wrong property. What "no split state" means
+        // here is that no second guard is installed beside the rejected
+        // occupant and every lookup is equally inert, so there is no divergent
+        // state for two callers to observe.
+        const second = getEmbeddingRealmGuard();
+        expect(`${label}:${second.isIncompatible()}`).toBe(`${label}:true`);
+        expect(second.admit('factory')).toEqual({ admitted: false, refusal: 'guard_incompatible' });
+        expect(host[key]).toBe(occupant);
+        // No readiness alias - CP-061's symbol is untouched (§11.3 item 28).
+        expect(host[readinessKey]).toBe(savedReadiness);
+      }
+    } finally {
+      host[key] = saved;
+      // The readiness symbol is READ ONLY - never restored. An earlier suite
+      // file installs `dtd.sams.runtime-readiness.v1` as a NON-WRITABLE
+      // property, so assigning it here threw "Attempted to assign to readonly
+      // property" under full-suite ordering while passing in isolation, where
+      // the symbol is absent and the delete branch ran instead. This test only
+      // ever reads readiness to assert it is untouched, so it must not write it.
+    }
+  });
 });
 
 // ─── §12.3 Classifier and hostile objects ────────────────────

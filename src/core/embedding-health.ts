@@ -53,6 +53,17 @@ import {
   type EmbeddingUnavailableReason,
 } from '../types.js';
 import { recordAvailabilityTransition } from './embedding-operational-log.js';
+import { types as utilTypes } from 'node:util';
+
+/**
+ * Rev 33 / V-25 - the closed carrier observation.
+ *
+ * `proxy_detected` does NOT prove hostile behaviour and `ordinary` does NOT
+ * prove future faithfulness. It distinguishes "no Proxy observed" from "Proxy
+ * present; faithfulness not established" - nothing more. It is not a scope
+ * classifier and not a security attestation.
+ */
+export type HealthCarrierObservation = 'ordinary' | 'proxy_detected';
 
 // ─── Realm identity (§6.12) ─────────────────────────────────────────────────
 
@@ -325,7 +336,7 @@ function envelope(): HealthEnvelope | null {
  * or inference path that could degrade silently. CP-061 runtime readiness is
  * untouched: neither published, withheld, nor interpreted.
  */
-export function validateEmbeddingHealthSingleton(): void {
+export function validateEmbeddingHealthSingleton(): HealthCarrierObservation {
   const existing = realm[HEALTH_SYMBOL];
   if (existing !== undefined && !isCompatible(existing)) {
     throw new EmbeddingHealthIncompatibleError();
@@ -338,6 +349,21 @@ export function validateEmbeddingHealthSingleton(): void {
   if (envelope() === null) {
     throw new EmbeddingHealthIncompatibleError();
   }
+
+  // Rev 33 / V-25 - DETECT AND DISCLOSE, never reject by carrier kind.
+  //
+  // Taken from the REFERENCE, not through any trap: `util.types.isProxy`
+  // inspects from the C++ side, so a handler cannot intercept it. That holds at
+  // this instrument boundary and is NOT a security claim.
+  //
+  // A faithful instrumentation, hot-reload, or mocking wrapper satisfies the
+  // supported precondition and MUST proceed. Rejecting a Proxy for being a
+  // Proxy would fail SAMS startup for exactly the accidental-divergence
+  // carriers the singleton guarantee owes (DD-22).
+  //
+  // Read after adoption, so it describes the carrier actually in force -
+  // whether a pre-existing compatible occupant or the module-created object.
+  return utilTypes.isProxy(realm[HEALTH_SYMBOL]) ? 'proxy_detected' : 'ordinary';
 }
 
 // ─── Toast registration and dispatch (§6.14) ────────────────────────────────

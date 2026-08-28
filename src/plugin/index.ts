@@ -447,7 +447,11 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // built, so no factory, warmup, or inference work is reachable and there is
   // no semantic path left to degrade silently. CP-061 runtime readiness is
   // untouched - neither published, withheld, nor interpreted (V-22).
-  validateEmbeddingHealthSingleton();
+  //
+  // Rev 33 / V-25: validation also returns the closed carrier observation. It
+  // is disclosed on the EXISTING debug-gated `Init complete` call below - no
+  // new diagnostic call site, no §7.2 census entry, no operational event.
+  const healthCarrier = validateEmbeddingHealthSingleton();
 
   const embeddingProvider = options?.embeddingProvider !== undefined
     ? options.embeddingProvider
@@ -930,6 +934,10 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     federationAvailable: !!federationDb,
     sessionDbAvailable: !!sessionDb,
     embeddingDevice: resolvedConfig.embedding_device,
+    // Rev 33 / V-25 - content-free closed observation. Advisory only: silence
+    // with diagnostics disabled proves nothing, and code already controlling
+    // the realm can suppress or falsify this line.
+    healthCarrier,
   });
   return state;
 }
