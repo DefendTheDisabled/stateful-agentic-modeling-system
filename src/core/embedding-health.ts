@@ -424,7 +424,11 @@ export interface UnavailableDetail {
 }
 
 /**
- * The single synchronous, total entry point for both producers.
+ * The single synchronous entry point for both producers, and total WITHIN
+ * DD-22's carrier precondition (file header): totality holds while the carrier
+ * at the health symbol behaves faithfully to its inspected shape. A
+ * behaviour-substituting carrier violates that precondition and is out of
+ * scope - this is not an adversarial guarantee.
  *
  * Terminal loss is ABSORBING: it never clears in-realm and never yields another
  * transition. A stall may escalate to terminal exactly once, which is the one
@@ -566,9 +570,12 @@ export function enterUnavailable(
 }
 
 /**
- * The matching total clearer. A settlement clears the condition ONLY if its
- * token and generation match the recorded ones — a stale settlement from a
- * superseded operation never clears a newer episode. Terminal never clears.
+ * The matching clearer, total on the SAME DD-22 carrier precondition as
+ * `enterUnavailable` above - not an adversarial guarantee.
+ *
+ * A settlement clears the condition ONLY if its token and generation match the
+ * recorded ones — a stale settlement from a superseded operation never clears a
+ * newer episode. Terminal never clears.
  */
 export function clearUnavailable(token: number, generation: number): boolean {
   const env = envelope();

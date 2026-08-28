@@ -1130,13 +1130,19 @@ export class EmbeddingRealmGuard {
    * Producer call into the realm-local availability condition (§6.12, C-08).
    *
    * The guard holds NO local copy of the condition: `core/embedding-health.ts`
-   * is the single home, and duplicate module resolution must not be able to
-   * split it. Absorbing/stale-settlement semantics live there too, so this is a
-   * pure forward.
+   * is the single home, and ACCIDENTAL duplicate module resolution must not be
+   * able to split it - conditional, exactly as this guard's own singleton is,
+   * on the carrier at that symbol behaving faithfully to its inspected shape
+   * (Rev 33 / DD-22; file header). Absorbing/stale-settlement semantics live
+   * there too, so this is a pure forward.
    *
-   * Total and failure-absorbed: strictly downstream of containment, it can
-   * never block, delay, reorder, weaken, or alter §6.9 steps 1-10, and never
-   * throws into guard code.
+   * TWO DIFFERENT PROPERTIES, deliberately not conflated:
+   *   - `enterUnavailable` is total within DD-22's carrier precondition; and
+   *   - this forward never throws into guard code UNCONDITIONALLY, because the
+   *     local try/catch below absorbs whatever the call does. That containment
+   *     is the guard's own and does not depend on the carrier.
+   * Either way this is strictly downstream of containment and can never block,
+   * delay, reorder, weaken, or alter §6.9 steps 1-10.
    */
   private declareUnavailability(
     reason: 'terminal_device_loss' | 'ownership_stall',

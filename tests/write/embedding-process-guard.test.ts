@@ -211,8 +211,11 @@ describe('CP-062 §12.1 — realm state and provider instances', () => {
 
     const second = copy.getEmbeddingRealmGuard();
 
-    // The realm shares ONE guard across duplicate module resolution (6.1);
-    // splitting it is 11.3 item 2 and defeats 16.1 criteria 4 and 6.
+    // The realm shares ONE guard across ACCIDENTAL duplicate module resolution
+    // (6.1), while the occupant at the realm symbol behaves faithfully to its
+    // inspected shape (Rev 33 / DD-22; the module's file header); splitting it
+    // is 11.3 item 2 and defeats 16.1 criteria 4 and 6. This asserts nothing
+    // about a behaviour-substituting in-realm carrier, which is out of scope.
     expect(second).toBe(first);
 
     // And it is the live singleton, not a fail-closed surrogate: a surrogate

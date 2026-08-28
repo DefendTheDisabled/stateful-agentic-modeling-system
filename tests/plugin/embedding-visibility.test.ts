@@ -47,6 +47,7 @@ import { getEmbeddingRealmGuard } from '../../src/write/embedding-process-guard.
 // B-01: `initializePlugin`/`shutdownPlugin` for the real-initialization arms.
 import {
   createToastAdapter,
+  getPluginState,
   shutdownPlugin,
   type SAMSPluginState,
 } from '../../src/plugin/index.js';
@@ -826,9 +827,17 @@ describe('CP-062 §12.10 V-25 — carrier disclosure at real plugin initializati
   interface ArmResult { marker: string; lines: string[]; initialized: boolean }
 
   /**
-   * One real initialization under a chosen carrier and diagnostic gate. Every
-   * global it touches — the gate, the realm carrier, the plugin singleton and
-   * the project directory — is restored in `finally`.
+   * One real initialization under a chosen carrier and diagnostic gate.
+   *
+   * WHAT `finally` ACTUALLY DOES, stated exactly, because "restores everything"
+   * was not true of one of these. The debug gate and the realm carrier are
+   * SAVED AND RESTORED. The project directory is removed. The module-level
+   * plugin singleton is **cleared, not restored**: `initializePlugin` assigns
+   * it and `shutdownPlugin` sets it back to `null`, so nothing here could give
+   * a prior state back. Clearing is equivalent to restoring only because there
+   * is no prior state - which is a PRECONDITION, so the arm asserts it rather
+   * than assuming it. A future ordering change that leaves a live plugin state
+   * behind would otherwise be silently orphaned here.
    */
   function realInit(options: {
     suffix: string;
@@ -842,6 +851,11 @@ describe('CP-062 §12.10 V-25 — carrier disclosure at real plugin initializati
     const marker = `v25init-${options.suffix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const projectPath = join(tmpdir(), marker);
     mkdirSync(projectPath, { recursive: true });
+
+    // PRECONDITION, executable (see the note above): no live plugin singleton.
+    // `shutdownPlugin` in `finally` can only clear, so a prior state would be
+    // orphaned rather than restored. Fail here instead.
+    expect(getPluginState()).toBeNull();
 
     let state: SAMSPluginState | null = null;
     try {

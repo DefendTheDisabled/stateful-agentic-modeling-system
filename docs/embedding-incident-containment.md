@@ -37,9 +37,24 @@ logger.error("Inputs given to model:", formatted);
 
 ## 2. Architecture
 
+### 2.0 The boundary that governs both realm singletons (Rev 33 / DD-22)
+
+Read this before §2.1 and §2.6. It applies to both of them, and it is stated once here rather than repeated at each.
+
+The realm guard (§2.1) and the availability condition (§2.6) each live at a well-known `Symbol.for()` key. Both are **correctness mechanisms for accidental duplicate module resolution. Neither is a security boundary inside the realm.**
+
+Their guarantee is a **mechanism precondition, not an intent test**: it holds while the carrier at the symbol is *behaviourally faithful to its inspected shape* - own descriptors describe the properties actually read, reads return represented values, writes produce represented effects. An ordinary value that diverges faithfully in descriptor, version, or contract shape **fails closed** before provider construction. That is the case these checks exist for, and they retire real defects in it.
+
+A **behaviour-substituting carrier violates the precondition regardless of intent**, and is out of scope. Two reasons, and the second is the load-bearing one:
+
+- It cannot be excluded by inspection. A Proxy around a target with genuine own writable data descriptors reports those descriptors through `getOwnPropertyDescriptor` while `[[Set]]` runs a separate trap, so no same-carrier write/read-back can bound behaviour when one handler controls both sides of it. Three successive shape checks were written and all three failed to.
+- There is no capability gradient to defend. Code able to install such a carrier can already obtain the well-known guard object and drive its terminal transition, or replace realm state outright.
+
+**So do not write a check, a test, or a sentence that claims resistance to one.** The guarded writes, retained second inspection, and observed postconditions in these modules are exact defences against *accidental divergence and ordinary mutation failure* - defence in depth - not an adversarial guarantee. Widening this needs a separately reviewed trusted-carrier/isolation design, not another read-back.
+
 ### 2.1 The realm guard (`write/embedding-process-guard.ts`)
 
-One in-memory object owned by the JavaScript realm that loads the model, stored at `Symbol.for('dtd.sams.embedding-realm-guard.v1')` so duplicate module resolution inside one realm cannot split it. Its descriptor/version is deliberately distinct from CP-061's `dtd.sams.runtime-readiness.v1`; an incompatible existing value is a fail-closed generic-null condition, never replaced or merged.
+One in-memory object owned by the JavaScript realm that loads the model, stored at `Symbol.for('dtd.sams.embedding-realm-guard.v1')` so **accidental** duplicate module resolution inside one realm cannot split it - under §2.0's carrier precondition. Its descriptor/version is deliberately distinct from CP-061's `dtd.sams.runtime-readiness.v1`; an ordinary incompatible existing value is a fail-closed generic-null condition, never replaced or merged.
 
 State machine:
 
@@ -104,7 +119,7 @@ The callback captures exactly one value at arming: an immutable `epoch`. Every o
 
 ### 2.6 The availability condition (`core/embedding-health.ts`)
 
-Realm-singleton at `Symbol.for('dtd.sams.embedding-health.v1')`. It lives in `core/` so `plugin/system-instructions.ts` can read it without importing from `write/`; the guard writes to it and there is no import cycle.
+Realm-singleton at `Symbol.for('dtd.sams.embedding-health.v1')`. It lives in `core/` so `plugin/system-instructions.ts` can read it without importing from `write/`; the guard writes to it and there is no import cycle. **§2.0's boundary governs this singleton exactly as it governs the guard.**
 
 The transition API owns claim atomicity:
 
@@ -115,9 +130,13 @@ enterUnavailable(reason, token?, generation?, detail?)
 
 State update **and** toast-claim decision happen in one synchronous operation, so two racing producers - terminal containment and a watchdog callback - cannot both claim a dispatch. The health module invokes the registered adapter itself; **producers never dispatch and never select a payload**.
 
+That atomicity, and the totality of both transition entry points, hold **within §2.0's carrier precondition**. What holds unconditionally is narrower and belongs to the *caller*: the guard wraps its forward into this module in its own `try/catch`, so nothing here throws into guard or containment code whatever the carrier does. Keep those two apart when you edit either side.
+
 Closed reason set: `terminal_device_loss` (absorbing) and `ownership_stall` (clears on settlement). **No realm-lifetime latch exists** - unavailability is keyed to the current operation token and generation, so a later stall in the same process opens a new episode.
 
-An incompatible singleton **fails plugin initialization loudly**, before provider construction. That is a broken deployment, not a degradation to report gracefully, and no toast or operational record is promised in that state.
+An incompatible singleton **fails plugin initialization loudly**, before provider construction. That is a broken deployment, not a degradation to report gracefully, and no toast or operational record is promised in that state. **"Incompatible" here means a *faithful* value** whose own-data-descriptor shape, version, or contract diverges under accidental duplicate resolution - not a carrier that merely presents the right shape while behaving otherwise, which §2.0 excludes by precondition instead.
+
+**Carrier disclosure is advisory, and it is not a gate.** Validation also returns a closed observation, `'ordinary' | 'proxy_detected'`, taken with `util.types.isProxy` from the reference rather than through any trap. It rides the **existing** debug-gated `Init complete` diagnostic as `healthCarrier`: no new call site, no operational event, no always-on write, and **no rejection** - a faithful instrumentation, hot-reload, or mocking wrapper satisfies the precondition and must be allowed to start. Read the observation for exactly what it is: `proxy_detected` does not prove misbehaviour, `ordinary` does not prove future faithfulness, **diagnostics-off silence proves nothing at all**, and in-realm code able to substitute behaviour can suppress the disclosure too. It is not the scope classifier.
 
 ### 2.7 Frozen initialization order
 
@@ -198,5 +217,6 @@ The durable fix is to **calibrate the instrument before trusting its result**: p
 - **Construction rejection before a pipeline is returned** leaves SAMS with no object to register, retain, or control.
 - **A weak target already collected** at terminal transition can only be recorded as no longer controllable.
 - **Another Worker/process/realm bypasses terminal state**, because the guard does not coordinate them. Operator recovery must ensure the poisoned OS process is gone before replacement.
+- **A behaviour-substituting carrier *inside* the realm defeats both singletons.** It is excluded by the §2.0 precondition rather than defended against, and it can falsify guard state, health state, all three visibility surfaces, the claim decision, and the carrier disclosure itself. No test and no statement in this document claims otherwise; the accompanying Proxy fixtures characterize the boundary, they do not defend it.
 - **`hook_enabled: false`** disables system-instruction surfacing. The search metadata, toast, and operational log remain; instruction coverage is **not** promised there.
 - **`EMBEDDING_INIT_UNAVAILABLE_MS` is provisional** pending a cold-start measurement, and is labelled so wherever it appears.

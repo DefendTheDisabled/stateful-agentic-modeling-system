@@ -262,9 +262,15 @@ describe('CP-062 §6.12 — the availability condition transition table', () => 
 });
 
 // ─── Realm singleton (§6.12, §11.3 items 2 and 28) ──────────────────────────
+//
+// SCOPE (Rev 33 / DD-22): the domain these prove is ACCIDENTAL duplicate module
+// resolution, and they hold while the carrier at the health symbol behaves
+// faithfully to its inspected shape. Nothing in this block claims resistance to
+// a behaviour-substituting in-realm carrier, and no same-carrier check could
+// establish it.
 
 describe('CP-062 §6.12 — realm singleton and fail-closed validation', () => {
-  test('state lives at the realm symbol, so duplicate resolution cannot split it', () => {
+  test('state lives at the realm symbol, so ACCIDENTAL duplicate resolution cannot split it', () => {
     enterUnavailable('ownership_stall', 7, 3);
     const envelope = realm[HEALTH_SYMBOL] as { state: { available: boolean } };
     expect(envelope).toBeDefined();
