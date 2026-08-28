@@ -1332,13 +1332,18 @@ function registerHooks(
  * flow; it never attempted an arbitrary payload and never called this function.
  */
 export function createToastAdapter(client: unknown): ToastAdapter | null {
-  // AUDIT FINDING R-05. This previously ALWAYS returned a function and
-  // feature-detected at dispatch time, so `samsPlugin` always registered
-  // something. The adapter then silently returned when no TUI existed — but
-  // health saw a real adapter and CONSUMED the episode's toast claim, so a
-  // headless process burned its one claim on a dispatch that never happened.
-  // §6.14 requires that absence of a client or TUI leave NOTHING registered,
-  // which is only achievable by detecting here rather than inside the closure.
+  // AUDIT FINDING R-05, as adjudicated by Rev 28. This previously ALWAYS
+  // returned a function and feature-detected at dispatch time, so `samsPlugin`
+  // always registered something — a NO-OP adapter in a headless process. §6.14
+  // requires that absence of a client or TUI leave NOTHING registered, which is
+  // only achievable by detecting here rather than inside the closure.
+  //
+  // The defect is the registration, NOT the claim. An earlier reading of this
+  // finding held that a headless process "burned" its one claim on a dispatch
+  // that never happened; Rev 28 rejects that. `toastClaimed` records that an
+  // eligible transition atomically consumed its one-shot dispatch entitlement
+  // and asserts nothing about delivery, so consuming it is correct regardless
+  // of whether an adapter exists. SAMS cannot observe delivery in any case.
   const detectedTui = (client as { tui?: { showToast?: (request: unknown) => unknown } } | null | undefined)?.tui;
   if (typeof detectedTui?.showToast !== 'function') return null;
 
@@ -1374,9 +1379,10 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
   // after initializePlugin returns — it is assigned a few lines below, and the
   // field's own comment says "Set by samsPlugin() after init" — so sourcing it
   // there would make the frozen order unsatisfiable.
-  // R-05 — register ONLY when a usable TUI exists. Registering a no-op adapter
-  // would let the health module consume the episode's toast claim for a
-  // dispatch that can never occur (§6.14).
+  // R-05 — register ONLY when a usable TUI exists (§6.14). Registering a no-op
+  // adapter is itself the violation: §6.14 requires that nothing be registered
+  // when no client or TUI is present. Per Rev 28 this is NOT about the toast
+  // claim — entitlement consumption is intentional and delivery-agnostic.
   const toastAdapter = createToastAdapter(input.client);
   if (toastAdapter !== null) registerToastAdapter(toastAdapter);
 

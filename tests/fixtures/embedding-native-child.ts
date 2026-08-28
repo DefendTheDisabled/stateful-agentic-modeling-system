@@ -598,12 +598,39 @@ async function runCensusSetupFailure(): Promise<ChildResult> {
     },
   });
 
+  // AUDIT N-03 DEMONSTRATION. Capture this realm's diagnostic trace so the
+  // parent can ASSERT that no factory attempt followed the setup failure,
+  // rather than reasoning it from the preflight path.
+  //
+  // The factory itself is not directly countable: `hf.pipeline` is a module
+  // namespace binding and assignment to it throws regardless of what its
+  // descriptor reports. The trace is the same evidence the auditor used to
+  // establish the defect - it observed `embedding_all_devices_unavailable` and
+  // `embedding_pipeline_unavailable` after the setup failure, which only a
+  // factory attempt produces.
+  const { samsDebug } = await import('../../src/core/debug.js');
+  const observedEvents: string[] = [];
+  const originalWarn = samsDebug.warn;
+  const originalInfo = samsDebug.info;
+  samsDebug.warn = (component: string, event: string, payload?: Record<string, unknown>) => {
+    observedEvents.push(event);
+    originalWarn(component, event, payload);
+  };
+  samsDebug.info = (component: string, event: string, payload?: Record<string, unknown>) => {
+    observedEvents.push(event);
+    originalInfo(component, event, payload);
+  };
+
   const { NomicEmbeddingProvider } = await import('../../src/write/embedding.js');
   const provider = new NomicEmbeddingProvider('cpu');
   const result = await provider.embedDocument(`${SENTINELS.inputText}`);
 
+  samsDebug.warn = originalWarn;
+  samsDebug.info = originalInfo;
+
   return {
     mode: 'census-setup-failure',
+    observedEvents,
     // Non-vacuity: the poisoned setter must actually have been reached,
     // otherwise P-03 could not have fired and an absent sentinel proves nothing.
     ok: setterFired,

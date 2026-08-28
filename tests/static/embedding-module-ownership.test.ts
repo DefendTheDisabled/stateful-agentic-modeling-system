@@ -51,6 +51,49 @@ function codeOnly(source: string): string {
     .replace(/(^|[^:])\/\/.*$/gm, '$1');
 }
 
+import ts from 'typescript';
+
+/**
+ * Every module-specifier NODE this source resolves, via the TypeScript AST.
+ *
+ * AUDIT R-07 CLOSURE. The previous five regex patterns could not SEE a computed
+ * or interpolated specifier, so they failed silently on precisely the
+ * constructs that could introduce the alternate module owner this census exists
+ * to exclude. An AST cannot resolve those either - nothing static can - but it
+ * can detect their presence, which is what `unresolvableSpecifiers` turns into
+ * a hard failure rather than an invisible gap.
+ *
+ * REGENERATION - this enumeration is derived mechanically rather than by
+ * inspection, so it stays re-runnable:
+ *   bun run test -- tests/static/embedding-module-ownership.test.ts
+ */
+function specifierNodes(code: string): ts.Node[] {
+  const file = ts.createSourceFile('census.ts', code, ts.ScriptTarget.Latest, true);
+  const nodes: ts.Node[] = [];
+  const visit = (node: ts.Node): void => {
+    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
+      nodes.push(node.moduleSpecifier);
+    } else if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      const dynamicImport = callee.kind === ts.SyntaxKind.ImportKeyword;
+      const cjsRequire = ts.isIdentifier(callee) && callee.text === 'require';
+      if ((dynamicImport || cjsRequire) && node.arguments.length > 0) {
+        nodes.push(node.arguments[0]!);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return nodes;
+}
+
+/** Specifier nodes no static analysis can resolve - computed or interpolated. */
+function unresolvableSpecifiers(source: string): string[] {
+  return specifierNodes(codeOnly(source))
+    .filter(node => !ts.isStringLiteralLike(node))
+    .map(node => node.getText());
+}
+
 /** Extract every module specifier actually resolved by this code. */
 function importedSpecifiers(source: string): string[] {
   const code = codeOnly(source);
@@ -63,15 +106,8 @@ function importedSpecifiers(source: string): string[] {
   //
   //   rg -n "import\s*\(|^\s*import\s|require\s*\(" src | rg -v "from '" 
   //
-  const patterns = [
-    /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g,   // dynamic, quoted
-    /\bimport\s*\(\s*`([^`]+)`\s*\)/g,          // dynamic, template literal
-    /\bimport\s+['"]([^'"]+)['"]/g,             // side-effect: import 'x';
-    /\bfrom\s+['"]([^'"]+)['"]/g,               // static / re-export
-    /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g,  // CJS
-  ];
-  for (const pattern of patterns) {
-    for (const match of code.matchAll(pattern)) found.push(match[1]!);
+  for (const node of specifierNodes(code)) {
+    if (ts.isStringLiteralLike(node)) found.push(node.text);
   }
   return found;
 }
@@ -140,6 +176,20 @@ describe('CP-062 §12.5 — durable static import/resolution census', () => {
     }
     // An unknown owner blocks current-realm release (§12.5 item 1).
     expect(importers).toEqual([ALLOWED_IMPORTER]);
+
+    // AUDIT R-07 ENFORCEMENT. The census can only certify what it can resolve.
+    // A computed or interpolated specifier is unanalyzable by ANY static pass,
+    // so its presence is made a hard failure rather than an invisible gap -
+    // which is what the regex scanner produced, since it could not see one at
+    // all. If this ever fires, the correct response is to resolve the construct
+    // by hand and record it, not to widen the scanner.
+    const unresolvable: string[] = [];
+    for (const file of walkTypeScript(SRC_ROOT)) {
+      for (const text of unresolvableSpecifiers(readFileSync(file, 'utf8'))) {
+        unresolvable.push(`${relative(PACKAGE_ROOT, file)}: ${text}`);
+      }
+    }
+    expect(unresolvable).toEqual([]);
   });
 
   /**
@@ -149,35 +199,84 @@ describe('CP-062 §12.5 — durable static import/resolution census', () => {
    * established. Re-deriving it here makes a NEW call site fail this test
    * rather than silently widening what an incompatible guard may omit.
    *
-   * RESIDUAL, stated rather than implied: this closes the two dominant call
-   * forms. A call through an alias — `const g = guard; g.foo()` — would still
-   * evade both this test and the original derivation. Closing that needs an
-   * AST/resolver pass, which is R-07's own recommended upgrade.
+   * The prior residual is now CLOSED by the same AST method R-07 uses. The
+   * derivation tracks identifiers bound to `getEmbeddingRealmGuard()`, their
+   * transitive aliases (`const g = guard;`), and parameters annotated
+   * `EmbeddingRealmGuard`, then collects member calls on any of them. A
+   * computed access (`g[name]()`) is unanalyzable and fails closed rather than
+   * being silently omitted.
    */
   test('R-01 the guard contract list covers every method production invokes', () => {
-    const CALL_FORMS = [
-      /\bguard\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/g,
-      /getEmbeddingRealmGuard\(\)\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/g,
-    ];
+    const analyze = (source: string): { invoked: string[]; unanalyzable: string[] } => {
+      const file = ts.createSourceFile('guard.ts', source, ts.ScriptTarget.Latest, true);
+      const aliases = new Set<string>();
+      const invoked: string[] = [];
+      const unanalyzable: string[] = [];
 
-    // Calibrate: a real invocation registers, a prose mention does not.
-    const probe = (source: string): string[] => {
-      const out: string[] = [];
-      for (const form of CALL_FORMS) {
-        for (const match of codeOnly(source).matchAll(form)) out.push(match[1]!);
-      }
-      return out;
+      const isGuardType = (node: ts.Node | undefined): boolean =>
+        node !== undefined && node.getText().includes('EmbeddingRealmGuard');
+
+      const bind = (node: ts.Node): void => {
+        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
+          const init = node.initializer;
+          const fromFactory = init !== undefined && ts.isCallExpression(init)
+            && ts.isIdentifier(init.expression)
+            && init.expression.text === 'getEmbeddingRealmGuard';
+          const fromAlias = init !== undefined && ts.isIdentifier(init) && aliases.has(init.text);
+          if (isGuardType(node.type) || fromFactory || fromAlias) aliases.add(node.name.text);
+        }
+        if (ts.isParameter(node) && ts.isIdentifier(node.name) && isGuardType(node.type)) {
+          aliases.add(node.name.text);
+        }
+        ts.forEachChild(node, bind);
+      };
+      // Twice, so a transitive alias declared before its source still binds.
+      bind(file); bind(file);
+
+      const collect = (node: ts.Node): void => {
+        if (ts.isCallExpression(node)) {
+          const callee = node.expression;
+          if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)
+            && aliases.has(callee.expression.text)) {
+            invoked.push(callee.name.text);
+          } else if (ts.isElementAccessExpression(callee) && ts.isIdentifier(callee.expression)
+            && aliases.has(callee.expression.text)) {
+            // Computed access on a guard alias cannot be attributed statically.
+            unanalyzable.push(callee.getText());
+          }
+        }
+        ts.forEachChild(node, collect);
+      };
+      collect(file);
+      return { invoked, unanalyzable };
     };
-    expect(probe('guard.configure();')).toContain('configure');
-    expect(probe('// the caller must guard.configure() before use')).not.toContain('configure');
+
+    // Calibrate: direct, factory-chained and ALIASED calls all register, and a
+    // prose mention does not. The alias case is precisely what the two regex
+    // call forms could not see, and a computed access fails closed.
+    expect(analyze('const guard: EmbeddingRealmGuard = x; guard.configure();').invoked)
+      .toContain('configure');
+    expect(analyze('const g = getEmbeddingRealmGuard(); g.configure();').invoked)
+      .toContain('configure');
+    expect(analyze('const guard = getEmbeddingRealmGuard(); const g = guard; g.configure();').invoked)
+      .toContain('configure');
+    expect(analyze('// the caller must guard.configure() before use').invoked)
+      .not.toContain('configure');
+    expect(analyze('const g = getEmbeddingRealmGuard(); g[name]();').unanalyzable.length)
+      .toBeGreaterThan(0);
 
     const invoked = new Set<string>();
+    const unanalyzable: string[] = [];
     for (const file of walkTypeScript(SRC_ROOT)) {
-      for (const name of probe(readFileSync(file, 'utf8'))) invoked.add(name);
+      const result = analyze(readFileSync(file, 'utf8'));
+      for (const name of result.invoked) invoked.add(name);
+      unanalyzable.push(...result.unanalyzable);
     }
     // Non-vacuity: the scan must actually find methods, or an empty set would
     // satisfy the subset assertion below trivially.
     expect(invoked.size).toBeGreaterThan(5);
+    // Fail closed on any guard access this pass cannot attribute.
+    expect(unanalyzable).toEqual([]);
 
     const covered = new Set<string>(GUARD_CONTRACT_METHODS as readonly string[]);
     const missing = [...invoked].filter(name => !covered.has(name)).sort();

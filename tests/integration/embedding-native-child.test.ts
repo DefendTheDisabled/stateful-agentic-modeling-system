@@ -674,4 +674,44 @@ describe('CP-062 §7.3 paired child privacy proof', () => {
     },
     CHILD_TIMEOUT_MS,
   );
+
+  test.skipIf(!MODEL_CACHE_AVAILABLE)(
+    'a logging setup failure invokes no factory (AUDIT N-03)',
+    async () => {
+      const runs = await getRuns();
+      const setup = runs['census-setup-failure'];
+      const events = (setup.result?.observedEvents ?? []) as string[];
+
+      // Non-vacuity, two parts. The poisoned setter fired and P-03 emitted, so
+      // the setup failure genuinely occurred. Without both, an empty trace
+      // would satisfy every absence assertion below for the wrong reason.
+      expect(setup.result?.setterFired).toBe(true);
+      expect(events).toContain('embedding_logging_setup_failed');
+
+      // The preflight failed CLOSED. Under the corrected ordering the guard is
+      // never bound, so `assertLoggingOwnership` returns `not_bound` and the
+      // factory branch returns before construction.
+      expect(events).toContain('embedding_logging_ownership_failed');
+
+      // THE DEMONSTRATION. Each of these requires an actual factory attempt,
+      // and the auditor observed the last one after the setup failure under the
+      // previous ordering. None may appear now.
+      //
+      // `embedding_pipeline_unavailable` is deliberately NOT in this list: it
+      // reports that acquisition yielded no pipeline, which is exactly what a
+      // blocked preflight produces. Asserting its absence would assert the
+      // wrong property and fail for a correct implementation.
+      for (const requiresFactoryAttempt of [
+        'embedding_model_loaded',
+        'embedding_warmup_complete',
+        'embedding_device_unavailable_trying_next',
+        'embedding_all_devices_unavailable',
+      ]) {
+        expect(events).not.toContain(requiresFactoryAttempt);
+      }
+
+      expect(setup.result?.returnedNull).toBe(true);
+    },
+    CHILD_TIMEOUT_MS,
+  );
 });
