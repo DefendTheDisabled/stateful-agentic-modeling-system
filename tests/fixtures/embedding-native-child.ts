@@ -605,9 +605,15 @@ async function runCensusSetupFailure(): Promise<ChildResult> {
   // The factory itself is not directly countable: `hf.pipeline` is a module
   // namespace binding and assignment to it throws regardless of what its
   // descriptor reports. The trace is the same evidence the auditor used to
-  // establish the defect - it observed `embedding_all_devices_unavailable` and
-  // `embedding_pipeline_unavailable` after the setup failure, which only a
-  // factory attempt produces.
+  // establish the defect - it observed `embedding_all_devices_unavailable`
+  // after the setup failure, which only a factory attempt produces.
+  //
+  // The auditor also observed `embedding_pipeline_unavailable`, but that event
+  // does NOT carry the same meaning: a correctly blocked preflight returns no
+  // pipeline and the scalar path emits it legitimately. The parent oracle
+  // therefore excludes it from its absence set, and that exclusion was
+  // adjudicated correct; this comment previously ascribed factory-attempt
+  // meaning to both events, which is false of the second.
   const { samsDebug } = await import('../../src/core/debug.js');
   const observedEvents: string[] = [];
   const originalWarn = samsDebug.warn;

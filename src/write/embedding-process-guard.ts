@@ -1297,11 +1297,21 @@ interface GuardEnvelope {
  * replaced one wrong predicate with one that was too permissive.
  *
  * The list is now the union of the original eight and every guard method
- * production actually invokes. REGENERATE IT the same way rather than by
- * inspection, since a new call site must extend it:
+ * production actually invokes.
  *
- *   rg -o '\bguard\.([A-Za-z_][A-Za-z0-9_]*)\(' src --replace '$1' | sort -u
- *   rg -o 'getEmbeddingRealmGuard\(\)\.([A-Za-z_][A-Za-z0-9_]*)\(' src --replace '$1' | sort -u
+ * REGENERATE IT by running the census test, not by the two regexes this comment
+ * used to recommend. Those matched only `guard.foo()` and
+ * `getEmbeddingRealmGuard().foo()`; an aliased call evaded both, so the recipe
+ * could not re-derive its own result:
+ *
+ *   bun run test -- tests/static/embedding-module-ownership.test.ts
+ *
+ * That test derives the set from the TypeScript AST, covering direct calls,
+ * factory-initialized variables, transitive aliases, and typed parameters. Its
+ * own documented limit is that a guard reaching a call site through an untyped
+ * parameter, a helper return, or an object property is INVISIBLE to it rather
+ * than flagged, so it corroborates the current tree rather than closing every
+ * future propagation form.
  */
 export const GUARD_CONTRACT_METHODS = [
   'admit',
@@ -1345,31 +1355,55 @@ export const GUARD_CONTRACT_METHODS = [
  * predicate that cannot hold across the boundary it was meant to survive.
  */
 function isCompatibleEnvelope(value: unknown): value is GuardEnvelope {
-  if (value === null || typeof value !== 'object') return false;
-  const envelope = value as Partial<GuardEnvelope>;
-  if (envelope.descriptor !== GUARD_DESCRIPTOR) return false;
-  if (envelope.version !== GUARD_CONTRACT_VERSION) return false;
-  // AUDIT R-01 (remaining half). §6.1 names a frozen contract as part of the
-  // compatibility condition, and the ENVELOPE is that contract. The creation
-  // path already freezes it (see `getEmbeddingRealmGuard`), so requiring it on
-  // the read side rejects no envelope this module writes — it rejects a
-  // PLANTED one whose `guard` binding a duplicate module copy could reassign,
-  // splitting the realm the symbol exists to keep single.
-  //
-  // Note this is the opposite requirement to the guard's below, and both are
-  // deliberate: the envelope is an immutable binding, while the guard mutates
-  // its own state on every admission.
-  if (!Object.isFrozen(value)) return false;
+  try {
+    if (value === null || typeof value !== 'object') return false;
 
-  const guard = envelope.guard as Record<string, unknown> | null | undefined;
-  if (guard === null || guard === undefined || typeof guard !== 'object') return false;
-  // §6.1 names a "frozen contract" as an incompatibility condition alongside
-  // descriptor and version. The guard mutates its own state fields on every
-  // admission, so a frozen or sealed occupant would pass a shape-only check and
-  // then throw at the first transition — accepted-but-unusable, which is the
-  // same failure mode as R-02's frozen health envelope.
-  if (Object.isFrozen(guard) || !Object.isExtensible(guard)) return false;
-  return GUARD_CONTRACT_METHODS.every(method => typeof guard[method] === 'function');
+    // AUDIT R15 — DESCRIPTOR CLASS, checked before any value is read.
+    //
+    // `Object.isFrozen(value)` alone was NOT sufficient, and the comment this
+    // replaces asserted otherwise. Freezing makes an accessor non-configurable
+    // but does NOT disable its setter, so a frozen envelope whose `guard` was a
+    // getter/setter passed compatibility, the setter swapped the guard, and the
+    // next lookup adopted the replacement. The probe reported
+    // `{"isFrozen":true,"setterSwapped":true,"split":true}` — the realm split
+    // §11.3 item 2 forbids, reached through the check written to prevent it.
+    //
+    // An immutable binding cannot be established by asking whether a thing is
+    // frozen; it requires the property to BE an own data slot. Production
+    // creates exactly that (`Object.freeze({descriptor, version, guard})`
+    // yields data descriptors with `writable:false, configurable:false`), so
+    // requiring it rejects nothing this module writes.
+    if (!Object.isFrozen(value)) return false;
+    for (const field of ['descriptor', 'version', 'guard'] as const) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, field);
+      if (descriptor === undefined) return false;
+      if (descriptor.get !== undefined || descriptor.set !== undefined) return false;
+      if (descriptor.writable !== false || descriptor.configurable !== false) return false;
+    }
+
+    const envelope = value as Partial<GuardEnvelope>;
+    if (envelope.descriptor !== GUARD_DESCRIPTOR) return false;
+    if (envelope.version !== GUARD_CONTRACT_VERSION) return false;
+
+    const guard = envelope.guard as Record<string, unknown> | null | undefined;
+    if (guard === null || guard === undefined || typeof guard !== 'object') return false;
+    // §6.1 names a "frozen contract" as an incompatibility condition alongside
+    // descriptor and version. The guard mutates its own state fields on every
+    // admission, so a frozen or sealed occupant would pass a shape-only check and
+    // then throw at the first transition — accepted-but-unusable, which is the
+    // same failure mode as R-02's frozen health envelope.
+    //
+    // Note this is the OPPOSITE requirement to the envelope's above, and both
+    // are deliberate: the envelope binding must be immutable, while the guard
+    // it names must remain mutable.
+    if (Object.isFrozen(guard) || !Object.isExtensible(guard)) return false;
+    return GUARD_CONTRACT_METHODS.every(method => typeof guard[method] === 'function');
+  } catch {
+    // AUDIT R15. A hostile getter or Proxy trap during inspection must reach
+    // the fail-closed path rather than escaping into the caller, which resolves
+    // the realm guard on every provider construction.
+    return false;
+  }
 }
 
 /**

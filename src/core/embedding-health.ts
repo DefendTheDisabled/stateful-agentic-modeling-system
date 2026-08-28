@@ -229,66 +229,76 @@ function createEnvelope(): HealthEnvelope {
  * contract shape, and nothing that cannot hold across a duplicate module copy.
  */
 function isCompatible(value: unknown): value is HealthEnvelope {
-  if (typeof value !== 'object' || value === null) return false;
-  const envelope = value as Partial<HealthEnvelope>;
-  if (envelope.descriptor !== HEALTH_DESCRIPTOR) return false;
-  if (envelope.version !== HEALTH_CONTRACT_VERSION) return false;
+  try {
+    if (typeof value !== 'object' || value === null) return false;
+    if (!Object.isExtensible(value)) return false;
 
-  // Required envelope shape. Each field is one a health entry point
-  // dereferences, so a missing or wrong-typed one is precisely what produced
-  // the demonstrated `TypeError`s.
-  const state = envelope.state as Record<string, unknown> | null | undefined;
-  if (typeof state !== 'object' || state === null) return false;
-  if (typeof state.available !== 'boolean') return false;
-  if (typeof envelope.episodeCounter !== 'number') return false;
-  const adapter = envelope.toastAdapter;
-  if (adapter !== null && adapter !== undefined && typeof adapter !== 'function') return false;
-
-  // AUDIT FINDING R-02 (a) — MUTABILITY. Every entry point ASSIGNS to these
-  // fields, so a frozen or read-only envelope passed the shape check above and
-  // then threw `TypeError: Attempted to assign to readonly property` from
-  // `registerToastAdapter` and `enterUnavailable`. Accepted-but-unusable
-  // violates C-08's requirement that every entry point be TOTAL, and §6.12
-  // names a frozen contract as an incompatibility condition in its own right.
-  if (!Object.isExtensible(value)) return false;
-  for (const field of ['state', 'episodeCounter', 'toastAdapter'] as const) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, field);
-    if (descriptor === undefined) continue;
-    // AUDIT N-01 (b). The predicate must cover EVERY descriptor shape an
-    // assignment can fail on, not just the one previously named. An ACCESSOR
-    // descriptor has no `writable` member at all, so `descriptor.writable ===
-    // false` was `undefined === false` — false — and a getter-only `state`
-    // passed validation, after which `enterUnavailable()` threw. That is the
-    // accepted-but-unusable case C-08's totality requirement forbids.
-    const isAccessor = descriptor.get !== undefined || descriptor.set !== undefined;
-    if (isAccessor) {
-      if (descriptor.set === undefined) return false;
-    } else if (descriptor.writable === false) {
-      return false;
+    // DESCRIPTOR CLASS FIRST, before any value of these fields is read.
+    //
+    // AUDIT R15 — the class this predicate kept missing. Every prior version
+    // asked about descriptor SHAPE: first `writable === false`, then "does a
+    // setter exist". Shape cannot establish behaviour, and three ordinary
+    // objects proved it: a THROWING setter passed and made `enterUnavailable()`
+    // throw; a NO-OP setter passed, reported `transition: 'entered'`, and left
+    // health `available` — the API reporting success while nothing changed; and
+    // an absent own descriptor was skipped entirely, so an INHERITED field
+    // passed.
+    //
+    // The only shape whose assignment semantics are defined is an own DATA
+    // descriptor that is writable. Accessors are therefore rejected outright
+    // rather than interrogated — which also means no hostile getter on these
+    // fields is ever invoked, because the shape check precedes the read.
+    for (const field of ['state', 'episodeCounter', 'toastAdapter'] as const) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, field);
+      if (descriptor === undefined) return false;
+      if (descriptor.get !== undefined || descriptor.set !== undefined) return false;
+      if (descriptor.writable !== true) return false;
     }
-  }
 
-  // AUDIT FINDING R-02 (b) — DISCRIMINANT COMPLETENESS. Only `available` was
-  // checked, so `{available:false}` with every required field missing was
-  // accepted; the getter then reported unavailability with an undefined reason
-  // and episode epoch. `available:true` is a closed one-field variant, but the
-  // `false` branch carries required fields and each must be present and typed.
-  if (state.available === false) {
-    if (state.reason !== 'terminal_device_loss' && state.reason !== 'ownership_stall') return false;
-    if (typeof state.enteredAtMs !== 'number') return false;
-    if (typeof state.episodeEpoch !== 'number') return false;
-    // Present only for `ownership_stall`, but the field itself is required and
-    // must be a number or an explicit null — never absent or another type.
-    if (state.token !== null && typeof state.token !== 'number') return false;
-    if (state.generation !== null && typeof state.generation !== 'number') return false;
-    // AUDIT N-01 (a). `HealthUnavailableState` requires `toastClaimed` and
-    // `enterUnavailable()` both reads and writes it, so an envelope missing it
-    // was accepted and then produced an unusable singleton. The previous
-    // "complete unavailable envelope" positive test omitted the field too, so
-    // it passed for the wrong reason and could not surface this.
-    if (typeof state.toastClaimed !== 'boolean') return false;
+    const envelope = value as Partial<HealthEnvelope>;
+    if (envelope.descriptor !== HEALTH_DESCRIPTOR) return false;
+    if (envelope.version !== HEALTH_CONTRACT_VERSION) return false;
+
+    // Required envelope shape. Each field is one a health entry point
+    // dereferences, so a missing or wrong-typed one is precisely what produced
+    // the demonstrated `TypeError`s.
+    const state = envelope.state as Record<string, unknown> | null | undefined;
+    if (typeof state !== 'object' || state === null) return false;
+    if (typeof state.available !== 'boolean') return false;
+    if (typeof envelope.episodeCounter !== 'number') return false;
+    const adapter = envelope.toastAdapter;
+    if (adapter !== null && adapter !== undefined && typeof adapter !== 'function') return false;
+
+    // AUDIT FINDING R-02 (b) — DISCRIMINANT COMPLETENESS. Only `available` was
+    // checked, so `{available:false}` with every required field missing was
+    // accepted; the getter then reported unavailability with an undefined reason
+    // and episode epoch. `available:true` is a closed one-field variant, but the
+    // `false` branch carries required fields and each must be present and typed.
+    if (state.available === false) {
+      if (state.reason !== 'terminal_device_loss' && state.reason !== 'ownership_stall') return false;
+      if (typeof state.enteredAtMs !== 'number') return false;
+      if (typeof state.episodeEpoch !== 'number') return false;
+      // Present only for `ownership_stall`, but the field itself is required and
+      // must be a number or an explicit null — never absent or another type.
+      if (state.token !== null && typeof state.token !== 'number') return false;
+      if (state.generation !== null && typeof state.generation !== 'number') return false;
+      // AUDIT N-01 (a). `HealthUnavailableState` requires `toastClaimed` and
+      // `enterUnavailable()` both reads and writes it, so an envelope missing it
+      // was accepted and then produced an unusable singleton. The previous
+      // "complete unavailable envelope" positive test omitted the field too, so
+      // it passed for the wrong reason and could not surface this.
+      if (typeof state.toastClaimed !== 'boolean') return false;
+    }
+    return true;
+  } catch {
+    // AUDIT R15. Any hostile getter or Proxy trap encountered while inspecting
+    // must reach the DESIGNATED fail-closed path. Previously such a failure
+    // escaped as its raw error — the probe captured `raw C:/sensitive/path` —
+    // which both bypassed `EmbeddingHealthIncompatibleError` and defeated
+    // SF-03's content-free startup redaction, since that catch keys on the
+    // typed error. Returning false routes it to the typed, redacted path.
+    return false;
   }
-  return true;
 }
 
 const realm = globalThis as unknown as Record<symbol, unknown>;

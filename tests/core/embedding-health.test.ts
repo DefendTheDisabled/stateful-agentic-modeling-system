@@ -904,6 +904,56 @@ describe('CP-062 audit finding MF-05 — malformed health contracts are rejected
       });
       host[key] = accessorEnvelope;
       expect(() => validateEmbeddingHealthSingleton()).toThrow(EmbeddingHealthIncompatibleError);
+
+      // AUDIT R15 - the confusable negatives the previous positive could not
+      // discriminate. Each is an ORDINARY object carrying the exact descriptor
+      // and version, differing only in the DESCRIPTOR CLASS of `state`. The
+      // predicate used to ask whether a setter existed; setter presence is not
+      // assignment semantics, and these three prove it.
+      const accessorState = (
+        state: PropertyDescriptor & ThisType<unknown>,
+      ): Record<string, unknown> => {
+        const envelope: Record<string, unknown> = {
+          descriptor: 'dtd.sams.embedding-health', version: 1,
+          episodeCounter: 0, toastAdapter: null,
+        };
+        Object.defineProperty(envelope, 'state', { configurable: true, enumerable: true, ...state });
+        return envelope;
+      };
+
+      // (i) THROWING setter: passed validation, then `enterUnavailable()` threw.
+      host[key] = accessorState({
+        get: () => ({ available: true }),
+        set: () => { throw new Error('setter-boom'); },
+      });
+      expect(() => validateEmbeddingHealthSingleton()).toThrow(EmbeddingHealthIncompatibleError);
+
+      // (ii) NO-OP setter: the worse case. It passed validation, reported
+      // `transition: 'entered'`, and left health `available` - the API
+      // reporting success while the visible condition never changed.
+      host[key] = accessorState({
+        get: () => ({ available: true }),
+        set: () => { /* silently discards the assignment */ },
+      });
+      expect(() => validateEmbeddingHealthSingleton()).toThrow(EmbeddingHealthIncompatibleError);
+
+      // (iii) THROWING getter: must reach the DESIGNATED typed error rather
+      // than escaping raw, which also defeated SF-03's content-free startup
+      // redaction, since that catch keys on the typed error.
+      host[key] = accessorState({
+        get: () => { throw new Error('raw C:/sensitive/path'); },
+      });
+      expect(() => validateEmbeddingHealthSingleton()).toThrow(EmbeddingHealthIncompatibleError);
+
+      // (iv) INHERITED `state`: an absent OWN descriptor was previously skipped
+      // by `continue`, so a prototype-supplied field passed.
+      const inherited = Object.create({ state: { available: true } }) as Record<string, unknown>;
+      inherited.descriptor = 'dtd.sams.embedding-health';
+      inherited.version = 1;
+      inherited.episodeCounter = 0;
+      inherited.toastAdapter = null;
+      host[key] = inherited;
+      expect(() => validateEmbeddingHealthSingleton()).toThrow(EmbeddingHealthIncompatibleError);
     } finally {
       if (saved === undefined) delete host[key];
       else host[key] = saved;
@@ -916,6 +966,14 @@ describe('CP-062 audit finding MF-05 — malformed health contracts are rejected
     resetEmbeddingHealthForTests();
     expect(() => validateEmbeddingHealthSingleton()).not.toThrow();
     expect(getEmbeddingAvailability().available).toBe(true);
+
+    // AUDIT R15 - the adopted envelope must be USABLE, not merely accepted. The
+    // no-op-setter counterexample passed validation and reported success while
+    // the visible condition never moved, so acceptance alone proves nothing:
+    // a transition must actually change what the getter reports.
+    const transition = enterUnavailable('ownership_stall', 1, 1);
+    expect(transition.transition).toBe('entered');
+    expect(getEmbeddingAvailability().available).toBe(false);
   });
 });
 

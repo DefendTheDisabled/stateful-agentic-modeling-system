@@ -89,14 +89,22 @@ function specifierNodes(code: string): ts.Node[] {
 
 /** Specifier nodes no static analysis can resolve - computed or interpolated. */
 function unresolvableSpecifiers(source: string): string[] {
-  return specifierNodes(codeOnly(source))
+  // Raw source, NOT `codeOnly(source)`. The regex comment-stripper can erase
+  // valid code when comment delimiters appear inside a string literal, and the
+  // TypeScript AST already excludes comments from import nodes, so stripping
+  // first adds a blind spot for nothing. No such literal exists in `src` today;
+  // removing the step retires the hazard rather than the symptom.
+  return specifierNodes(source)
     .filter(node => !ts.isStringLiteralLike(node))
     .map(node => node.getText());
 }
 
 /** Extract every module specifier actually resolved by this code. */
 function importedSpecifiers(source: string): string[] {
-  const code = codeOnly(source);
+  // Raw source for the same reason as `unresolvableSpecifiers`: the AST omits
+  // comments from import nodes natively, so pre-stripping only risks erasing
+  // real code that contains comment delimiters inside a string.
+  const code = source;
   const found: string[] = [];
   // AUDIT FINDING R-07. Three forms were recognized, so a SIDE-EFFECT import
   // (`import 'x';`) or a TEMPLATE import (import(`x`)) could introduce the
@@ -199,12 +207,23 @@ describe('CP-062 §12.5 — durable static import/resolution census', () => {
    * established. Re-deriving it here makes a NEW call site fail this test
    * rather than silently widening what an incompatible guard may omit.
    *
-   * The prior residual is now CLOSED by the same AST method R-07 uses. The
-   * derivation tracks identifiers bound to `getEmbeddingRealmGuard()`, their
-   * transitive aliases (`const g = guard;`), and parameters annotated
-   * `EmbeddingRealmGuard`, then collects member calls on any of them. A
-   * computed access (`g[name]()`) is unanalyzable and fails closed rather than
-   * being silently omitted.
+   * SCOPE OF THIS ORACLE, narrowed to what it actually establishes (AUDIT R15).
+   *
+   * It RECOGNIZES: direct `getEmbeddingRealmGuard().m()`, variables initialized
+   * from that factory, simple identifier aliases found by two name-set passes,
+   * and parameters annotated `EmbeddingRealmGuard`. A computed access on a base
+   * it already recognizes (`g[name]()`) is reported unanalyzable.
+   *
+   * It does NOT recognize a guard arriving through an untyped parameter, a
+   * helper return, an object property, destructuring, or a longer alias chain.
+   * Those are INVISIBLE, not flagged: they yield both `invoked: []` and
+   * `unanalyzable: []`, which is indistinguishable from absence. So this is
+   * corroboration of the CURRENT tree, paired with source enumeration showing
+   * `EmbeddingRealmGuard` is used only in `write/embedding.ts` and the guard
+   * module — NOT a durable fail-closed gate for future call shapes.
+   *
+   * Closing that properly needs a TypeScript `Program`/`TypeChecker` following
+   * real symbol identity, which is a larger change than this round carries.
    */
   test('R-01 the guard contract list covers every method production invokes', () => {
     const analyze = (source: string): { invoked: string[]; unanalyzable: string[] } => {

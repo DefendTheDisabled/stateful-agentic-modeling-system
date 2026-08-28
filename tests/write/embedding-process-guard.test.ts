@@ -288,6 +288,38 @@ describe('CP-062 §12.1 — realm state and provider instances', () => {
       expect(unfrozenResolved).not.toBe(stub);
       expect(unfrozenResolved.admit('inference').admitted).toBe(false);
 
+      // (c2) NEGATIVE - AUDIT R15, the case a data-property envelope could not
+      // discriminate. `Object.isFrozen` makes an accessor non-configurable but
+      // does NOT disable its setter, so a FROZEN envelope whose `guard` is an
+      // accessor passed compatibility, the setter swapped the guard, and the
+      // next lookup adopted the replacement: the realm split (§11.3 item 2)
+      // reached through the very check written to prevent it.
+      const replacement: Record<string, unknown> = {};
+      for (const name of [...ORIGINAL_EIGHT, ...REMAINDER]) replacement[name] = () => undefined;
+      let backing: unknown = stub;
+      const accessorEnvelope: Record<string, unknown> = {
+        descriptor: 'dtd.sams.embedding-realm-guard', version: 1,
+      };
+      Object.defineProperty(accessorEnvelope, 'guard', {
+        enumerable: true,
+        get: () => backing,
+        set: (next: unknown) => { backing = next; },
+      });
+      Object.freeze(accessorEnvelope);
+      expect(Object.isFrozen(accessorEnvelope)).toBe(true);
+      host[key] = accessorEnvelope;
+
+      const accessorResolved = getEmbeddingRealmGuard();
+      expect(accessorResolved).not.toBe(stub);
+      expect(accessorResolved.admit('inference').admitted).toBe(false);
+
+      // The fact the previous comment denied: the setter still runs on a frozen
+      // envelope. This assertion is what makes the rejection above meaningful
+      // rather than incidental.
+      (accessorEnvelope as { guard: unknown }).guard = replacement;
+      expect(backing).toBe(replacement);
+      expect(getEmbeddingRealmGuard() as unknown).not.toBe(replacement);
+
       // (c) NEGATIVE — the same complete object, frozen. §6.1 names a frozen
       // contract as an incompatibility condition; the guard mutates its own
       // state on every admission, so a frozen occupant is accepted-but-unusable.

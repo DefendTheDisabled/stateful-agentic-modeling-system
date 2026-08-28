@@ -271,15 +271,6 @@ const PERMITTED_FIELDS: ReadonlyArray<readonly [string, readonly string[]]> = [
   ['embedding_warmup_complete', ['device', 'durationBucket']],
   ['embedding_model_loaded', ['model', 'device', 'dtype', 'configuredDevice']],
   ['embedding_scalar_breaker_open', ['consecutiveFailures', 'cooldownRemainingBucket']],
-  // P-15's `durationBucket` is NOT required here, and the reason is an open
-  // observation rather than a decision. `embedding.ts:776` spreads
-  // `debugOnly({ durationBucket })` exactly as P-09's site does, the gate is
-  // demonstrably enabled in these children (P-09's bucket DOES appear in the
-  // same run), and `formatData` drops only null/undefined — yet requiring it
-  // here fails with `embedding_scalar_timeout:durationBucket` missing. Cause
-  // undetermined; see the round-9 ledger. A successor should establish whether
-  // the timeout path's `started` capture or the `Promise.race` wrapper
-  // suppresses it before requiring the field.
   // AUDIT N-04. `durationBucket` was omitted here, so the oracle could not fail
   // if the product field disappeared. It was never a product defect: a direct
   // probe of the real 200 ms `Promise.race` under SAMS_DEBUG=true captured
