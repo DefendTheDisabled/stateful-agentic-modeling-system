@@ -128,7 +128,7 @@ enterUnavailable(reason, token?, generation?, detail?)
   -> { transition: 'entered' | 'escalated' | 'unchanged', episodeEpoch, toastClaimed }
 ```
 
-State update **and** toast-claim decision happen in one synchronous operation, so two racing producers - terminal containment and a watchdog callback - cannot both claim a dispatch. The health module invokes the registered adapter itself; **producers never dispatch and never select a payload**.
+State update **and** toast-claim decision happen in one synchronous operation, so two racing producers - terminal containment and a watchdog callback - cannot both claim a dispatch **while the carrier remains behaviourally faithful to its inspected shape** (§2.0). The health module invokes the registered adapter itself; **producers never dispatch and never select a payload**.
 
 That atomicity, and the totality of both transition entry points, hold **within §2.0's carrier precondition**. What holds unconditionally is narrower and belongs to the *caller*: the guard wraps its forward into this module in its own `try/catch`, so nothing here throws into guard or containment code whatever the carrier does. Keep those two apart when you edit either side.
 

@@ -508,7 +508,10 @@ export function enterUnavailable(
   const fromReason = escalating ? current.reason : null;
 
   // State update and claim decision happen together, synchronously, so two
-  // racing producers cannot both claim a dispatch.
+  // racing producers cannot both claim a dispatch WHILE THE CARRIER REMAINS
+  // BEHAVIOURALLY FAITHFUL to its inspected shape (DD-22; file header). A
+  // behaviour-substituting carrier can falsify the read-modify-write this rests
+  // on, so the atomicity is conditional, not absolute.
   //
   // R-05's claim half was declined and Rev 28 ADJUDICATED it, so the governing
   // statement is now the CP's rather than my reasoning from §6.14/§6.12:

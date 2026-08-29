@@ -521,31 +521,95 @@ describe('CP-062 §10.9 / V-19 — hook_enabled: false is a stated scope boundar
     'tests/plugin/embedding-visibility.test.ts',
   ];
 
-  const RESISTANCE = [
-    /(?:resist|defend|protect|withstand|immune|secure)[a-z]*\b[^.]{0,90}\b(?:hostile|adversarial|behaviour-substituting|behavior-substituting|malicious)[^.]{0,50}\bcarrier/iu,
-    /\b(?:hostile|adversarial|behaviour-substituting|behavior-substituting|malicious)[^.]{0,50}\bcarrier\b[^.]{0,90}(?:cannot|can not|is unable to|is prevented|is blocked|is defeated)/iu,
-    /\bis\s+(?:a\s+)?security boundary\b/iu,
-  ];
-  const DISCLAIMED = /\bnot\b|\bno\b|\bneither\b|\bnor\b|never|out of scope|outside|violates|precondition|does not|do not|excluded|rather than|cannot establish/iu;
+  // R27 REDESIGN. The first version of this predicate had the exact defect it
+  // exists to catch. Its "confusable negative" matched NONE of its own three
+  // resistance patterns, so it never reached the disclaimer filter it claimed to
+  // calibrate — an absence-shaped control guarding against an absence-shaped
+  // check. And the filter it never exercised was wrong in the dangerous
+  // direction: `\bnot\b` cannot see inside `cannot`, so both
+  //   "This validator cannot resist a hostile carrier."
+  //   "A hostile carrier cannot be defeated by this validator."
+  // were classified as PROHIBITED — compliant sentences the invariant REQUIRES,
+  // failing CI. Vocabulary was never the discriminator.
+  //
+  // WHAT ACTUALLY DISCRIMINATES: polarity and direction.
+  //   DEFEND = what this code would do TO a carrier.
+  //   ATTACK = what a carrier would do TO this code.
+  // Two prohibited shapes, each with a compliant twin sharing its vocabulary:
+  //   A. defence verb BEFORE carrier  -> "we resist a hostile carrier"     PROHIBITED
+  //      ...with the verb negated     -> "we cannot resist a hostile carrier" ok
+  //   B. carrier THEN negated attack  -> "a hostile carrier cannot split us" PROHIBITED
+  //      ...where the negated verb is
+  //      passive defence instead      -> "a hostile carrier cannot be defeated
+  //                                        by us"                             ok
+  // Word order carries the subject: a carrier appearing BEFORE the defence verb
+  // is the one doing the defeating, which is an admission, not a claim — so
+  // "a behaviour-substituting carrier defeats both singletons" is compliant.
+  const CARRIER = String.raw`(?:hostile|adversarial|behaviour-substituting|behavior-substituting|malicious)[^.]{0,40}\bcarrier`;
+  const NEG = String.raw`(?:cannot|can\s?not|can't|could not|never|not|unable to)`;
+  const DEFEND = String.raw`(?:resist|defeat|defend|block|prevent|withstand|repel|immunis|immuniz)`;
+  const ATTACK = String.raw`(?:split|bypass|replace|falsify|subvert|corrupt|mutate|escape|evade|tamper|reach|drive)`;
+
+  const mentionsCarrier = new RegExp(CARRIER, 'iu');
+  // Group 1 present == the defence verb is negated == compliant.
+  const shapeA = new RegExp(String.raw`(${NEG}\s+(?:\w+\s+){0,2})?\b${DEFEND}[a-z]*\b[^.]{0,90}${CARRIER}`, 'iu');
+  const shapeB = new RegExp(String.raw`${CARRIER}\b[^.]{0,90}${NEG}\s+(?:\w+\s+){0,2}${ATTACK}`, 'iu');
+  const boundaryClaim = /\bis\s+(?:a\s+)?security boundary\b/iu;
+  const boundaryNegated = /\b(?:neither|nor|not|never)\b/iu;
+  // Negation carried by the SUBJECT rather than adjacent to the verb:
+  // "Nothing here claims resistance to X", "no test or document claims X",
+  // "claims no adversarial resistance". These are disclaimers.
+  const disclaimedClaim = /\b(?:nothing|none|neither|no)\b[^.]{0,80}\bclaim\w*|\bclaim\w*\b[^.]{0,25}\bno\b/iu;
+
+  // Self-exclusion must be GREEDY. The non-greedy form was broken in a way worth
+  // recording: this function's own regex literal contains both marker strings, so
+  // the first BEGIN matched the END *inside the literal* and stripped only that
+  // fragment, leaving the rest of this block live to match itself. Greedy spans
+  // the first BEGIN to the last END, which is the whole block.
+  const SELF = `NO-CLAIM-CHECK-SELF${'-EXCLUDE'}`;
+  const selfExclude = new RegExp(`${SELF}-BEGIN[\\s\\S]*${SELF}-END`, 'u');
 
   const claimsResistance = (text: string): string[] =>
     text
-      .replace(/NO-CLAIM-CHECK-SELF-EXCLUDE-BEGIN[\s\S]*?NO-CLAIM-CHECK-SELF-EXCLUDE-END/u, '')
+      .replace(selfExclude, '')
       .split(/(?<=[.!?])\s+|\n{2,}/u)
       .map(s => s.replace(/\s+/gu, ' ').trim())
-      .filter(s => RESISTANCE.some(r => r.test(s)) && !DISCLAIMED.test(s));
+      .filter(s => {
+        if (boundaryClaim.test(s) && !boundaryNegated.test(s)) return true;
+        if (!mentionsCarrier.test(s)) return false;
+        if (disclaimedClaim.test(s)) return false;
+        const a = shapeA.exec(s);
+        if (a !== null) return a[1] === undefined;
+        return shapeB.test(s);
+      });
 
   test('no source, test, or document claims resistance to a behaviour-substituting carrier', () => {
-    // CALIBRATION, positive control: a planted violation MUST be caught, or the
-    // clean result below is an assertion that could never have failed.
+    // CALIBRATION BY OPPOSED PAIRS. Each compliant member shares its trigger
+    // vocabulary and shape with the prohibited member above it, differing only in
+    // polarity — so each negative genuinely reaches the discrimination it tests.
+    // That is what the superseded single negative failed to do.
     expect(claimsResistance('The realm singleton resists a hostile carrier.')).toHaveLength(1);
-    // CONFUSABLE NEGATIVE: the same vocabulary in the DISCLAIMING form the
-    // record legitimately uses must NOT be caught — otherwise the check would
-    // forbid exactly the sentences the invariant requires be written.
-    expect(claimsResistance('A behaviour-substituting carrier is excluded by precondition, never defended against.')).toHaveLength(0);
+    expect(claimsResistance('This validator cannot resist a hostile carrier.')).toHaveLength(0);
+
+    expect(claimsResistance('A hostile carrier cannot split the realm singleton.')).toHaveLength(1);
+    expect(claimsResistance('A hostile carrier cannot be defeated by this validator.')).toHaveLength(0);
+
+    // Direction, not vocabulary: the carrier is the subject here, so this admits
+    // failure rather than claiming resistance.
+    expect(claimsResistance('A behaviour-substituting carrier defeats both singletons.')).toHaveLength(0);
+
+    // The security-boundary claim and its negation.
+    expect(claimsResistance('The realm guard is a security boundary.')).toHaveLength(1);
+    expect(claimsResistance('Neither is a security boundary inside the realm.')).toHaveLength(0);
 
     for (const path of NO_CLAIM_SURFACES) {
       expect(claimsResistance(readFileSync(join(PACKAGE_ROOT, path), 'utf8'))).toEqual([]);
+      // PER-PATH LIVENESS: a clean result above must be evidence about the file,
+      // not about a dead reader. Appending a prohibited sentence to each file's
+      // real bytes must produce exactly one hit — this is the audit's technique,
+      // and it is better than a physical plant because it perturbs nothing.
+      const bytes = readFileSync(join(PACKAGE_ROOT, path), 'utf8');
+      expect(claimsResistance(`${bytes}\n\nThe realm singleton resists a hostile carrier.\n`)).toHaveLength(1);
     }
   });
   // NO-CLAIM-CHECK-SELF-EXCLUDE-END
