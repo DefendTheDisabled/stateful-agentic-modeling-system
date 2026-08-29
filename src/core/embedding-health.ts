@@ -215,11 +215,13 @@ interface HealthEnvelope {
 export class EmbeddingHealthIncompatibleError extends Error {
   constructor() {
     super(
-      'SAMS embedding health singleton is incompatible: an existing value at '
-      + `${EMBEDDING_HEALTH_SYMBOL_KEY} has a mismatched descriptor or version. `
-      + 'Two copies of core/embedding-health.ts at incompatible versions are '
-      + 'resident in one realm. This is a broken deployment and must be fixed; '
-      + 'SAMS will not replace, merge, or coerce the existing value.',
+      'SAMS embedding health singleton is incompatible: the existing value at '
+      + `${EMBEDDING_HEALTH_SYMBOL_KEY} does not satisfy the contract this module `
+      + 'expects. Checked: descriptor, version, and structural shape. The usual '
+      + 'cause is two copies of core/embedding-health.ts at incompatible versions '
+      + 'resident in one realm, but any foreign, frozen, or malformed value at this '
+      + 'key is rejected the same way. This is a broken deployment and must be '
+      + 'fixed; SAMS will not replace, merge, or coerce the existing value.',
     );
     this.name = 'EmbeddingHealthIncompatibleError';
   }
