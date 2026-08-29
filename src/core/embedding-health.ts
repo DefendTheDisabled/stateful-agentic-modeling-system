@@ -49,14 +49,21 @@
  * ────────────────────────────────────────────────────────────────────────────
  * AN INCOMPATIBLE SINGLETON FAILS INITIALIZATION LOUDLY
  * ────────────────────────────────────────────────────────────────────────────
- * An incompatible value at this symbol means two copies of this module at
- * incompatible versions are resident in one realm. That is a BROKEN DEPLOYMENT,
- * not a degradation to report gracefully. There is deliberately NO exact-once
- * toast and NO operational-event record in that state: both would require
- * coordinating one shared episode through the very value being rejected, and a
- * module-local substitute cannot supply it because duplicate module resolution
- * is precisely the condition detected. A broken install is fixed, not worked
- * around, and the loud startup failure is the report (§6.12, V-22).
+ * What an incompatible value at this symbol ESTABLISHES is that the value does
+ * not satisfy this module's contract. Most of `isCompatible`'s rejections are
+ * shape, mutability, and own-descriptor conditions rather than a descriptor or
+ * version mismatch. The USUAL cause is two copies of this module at incompatible
+ * versions resident in one realm, but a foreign, frozen, or malformed value is
+ * rejected identically. Either way it is a BROKEN DEPLOYMENT, not a degradation
+ * to report gracefully.
+ *
+ * There is deliberately NO exact-once toast and NO operational-event record in
+ * that state: both would require coordinating one shared episode through the
+ * very value being rejected. A module-local substitute cannot be relied on
+ * instead, because this module cannot tell whether it is the only copy —
+ * duplicate resolution is one of the conditions that produces this state, and
+ * then each copy's substitute is a separate episode. A broken install is fixed,
+ * not worked around, and the loud startup failure is the report (§6.12, V-22).
  */
 
 import {

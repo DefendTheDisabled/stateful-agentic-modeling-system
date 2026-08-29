@@ -440,9 +440,11 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // ─── CP-062 §6.12 / C-08 — frozen initialization order, step (2) ───
   //
   // Validate the health singleton BEFORE constructing the provider. An
-  // incompatible value at the health symbol means two copies of
-  // core/embedding-health.ts at incompatible versions are resident in one
-  // realm: a BROKEN DEPLOYMENT, not a degradation to report gracefully. It is
+  // incompatible value at the health symbol establishes only that it fails
+  // core/embedding-health.ts's contract; the usual cause is two copies of that
+  // module at incompatible versions resident in one realm, but a foreign,
+  // frozen, or malformed value is rejected identically. Either way it is a
+  // BROKEN DEPLOYMENT, not a degradation to report gracefully. It is
   // never replaced, merged, or coerced. Throwing here means no provider is
   // built, so no factory, warmup, or inference work is reachable and there is
   // no semantic path left to degrade silently. CP-061 runtime readiness is
