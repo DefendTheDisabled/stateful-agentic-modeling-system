@@ -514,6 +514,7 @@ describe('CP-062 §10.9 / V-19 — hook_enabled: false is a stated scope boundar
   const NO_CLAIM_SURFACES = [
     'src/core/embedding-health.ts',
     'src/write/embedding-process-guard.ts',
+    'src/plugin/index.ts',
     'docs/embedding-incident-containment.md',
     'tests/core/embedding-health.test.ts',
     'tests/write/embedding-process-guard.test.ts',
