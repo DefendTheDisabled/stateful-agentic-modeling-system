@@ -64,6 +64,7 @@ const kernel32 = dlopen('kernel32.dll', {
   GetExitCodeProcess: { args: [P, P], returns: FFIType.i32 },
   GetCurrentProcess: { args: [], returns: P },
   GetProcessTimes: { args: [P, P, P, P, P], returns: FFIType.i32 },
+  GetProcessHandleCount: { args: [P, P], returns: FFIType.i32 },
   CreateMutexW: { args: [P, FFIType.i32, P], returns: P },
   ReleaseMutex: { args: [P], returns: FFIType.i32 },
   GetLastError: { args: [], returns: FFIType.u32 },
@@ -288,6 +289,22 @@ export function closeHandle(h: Win32Handle): boolean {
 
 export function currentProcess(): Win32Handle {
   return S.GetCurrentProcess() as bigint;
+}
+
+/**
+ * Open handle count for a process — the leak detector for the repeated-lifecycle custody
+ * check (§1.3a).
+ *
+ * Custody makes roughly 5–20 FFI calls per child lifecycle, each acquiring and releasing
+ * kernel handles. A leak would not surface as a crash; it would surface as unbounded
+ * growth over many cycles, which is invisible to any check that only reads exit codes.
+ * A0 used a handle-count instrument proven able to detect a deliberate 2,000-handle leak.
+ */
+export function processHandleCount(process_: Win32Handle): { ok: boolean; count: number | null; error: number } {
+  const b = Buffer.alloc(4);
+  const ok = S.GetProcessHandleCount(process_, bufPtr(b)) !== 0;
+  if (!ok) return { ok: false, count: null, error: lastError() };
+  return { ok: true, count: b.readUInt32LE(0), error: 0 };
 }
 
 export function openProcess(pid: number, forTerminate = false): { handle: Win32Handle; error: number } {
