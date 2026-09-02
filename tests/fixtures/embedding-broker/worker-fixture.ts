@@ -39,6 +39,7 @@ import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from 
 import { FrameReader, encodeRequestFrame, type DecodedFrame } from '../../../src/embedding/broker/framing.js';
 import {
   ConnectionRequestIds,
+  MAX_TEXT_CHARS,
   PROTOCOL_VERSION,
   decodeVectorPayload,
   encodeEmbeddingRequest,
@@ -140,7 +141,7 @@ interface Waiter {
  * Routing it through the pinned parser would either force a fake status onto the wire or
  * loosen a schema A1 depends on.
  */
-export async function startWorker(timeoutMs = 180_000): Promise<WorkerHandle> {
+export async function startWorker(timeoutMs = 180_000, requestTimeoutMs = 120_000): Promise<WorkerHandle> {
   // Progress markers on stderr. A fixture that can block MUST say where it blocked: an
   // earlier run sat for 600 s and reported nothing, which is the same silent-instrument
   // failure class this suite guards against elsewhere.
@@ -149,7 +150,8 @@ export async function startWorker(timeoutMs = 180_000): Promise<WorkerHandle> {
 
   mark('staging model cache');
   stageModelCache();
-  mark('staged; spawning worker');
+  mark(`staged; artifactBase=${isolatedArtifactBase()}`);
+  mark(`entry exists=${existsSync(WORKER_ENTRY)}; spawning worker`);
 
   const child = Bun.spawn([process.execPath, WORKER_ENTRY], {
     cwd: PACKAGE_ROOT,
@@ -158,6 +160,7 @@ export async function startWorker(timeoutMs = 180_000): Promise<WorkerHandle> {
     stdout: 'pipe',
     stderr: 'pipe',
   });
+  mark(`Bun.spawn RETURNED pid=${child.pid}`);
 
   const ids = new ConnectionRequestIds();
   const waiters = new Map<string, Waiter>();
@@ -256,7 +259,9 @@ export async function startWorker(timeoutMs = 180_000): Promise<WorkerHandle> {
     }
   })();
 
+  mark('readyPromise armed; awaiting READY');
   const ready = await readyPromise;
+  mark('READY received');
 
   let counter = 0;
   const handle: WorkerHandle = {
@@ -274,14 +279,37 @@ export async function startWorker(timeoutMs = 180_000): Promise<WorkerHandle> {
         kind,
         serviceClass: options.serviceClass ?? 'foreground',
         remainingBudgetMs: options.remainingBudgetMs ?? 60_000,
-        texts: [...texts],
+        // §4.5: **the CLIENT truncates**, exactly as `embedding.ts` does today with
+        // `substring(0, 2048)`; the worker validates the bound and rejects an over-length
+        // item rather than silently retruncating.
+        //
+        // This is a real relocation of responsibility that the broker introduces, and it
+        // matters for A1: the step-1 oracle passed RAW text to the in-process provider,
+        // which truncated internally. Sending raw text here instead would put a 2,049-
+        // character item on the wire, which the worker correctly rejects — so the fixture
+        // must do what a client does, or A1 compares two different model inputs.
+        texts: texts.map((t) => (t.length > MAX_TEXT_CHARS ? t.substring(0, MAX_TEXT_CHARS) : t)),
       };
 
+      // A per-request deadline. Without one, a worker that never answers leaves this
+      // awaiting forever — which is exactly how an earlier run burned 600 s and reported
+      // nothing about which request stalled or what the worker said on stderr.
       const outcome = new Promise<EmbedOutcome>((resolve, reject) => {
-        waiters.set(requestId, { resolve, reject });
+        const t = setTimeout(() => {
+          waiters.delete(requestId);
+          reject(new Error(
+            `embed(${kind}, n=${texts.length}, id=${requestId}) got no response in ${requestTimeoutMs} ms; `
+            + `worker stderr tail: ${stderrBuffer.slice(-3000) || '(empty)'}`));
+        }, requestTimeoutMs);
+        waiters.set(requestId, {
+          resolve: (o) => { clearTimeout(t); resolve(o); },
+          reject: (e) => { clearTimeout(t); reject(e); },
+        });
       });
+      mark(`--> req ${requestId} ${kind} n=${texts.length}`);
       child.stdin.write(encodeRequestFrame(encodeEmbeddingRequest(request)));
       child.stdin.flush();
+      void outcome.then(() => { mark(`<-- resp ${requestId}`); }, () => { /* reported by the rejection */ });
       return outcome;
     },
     sendRaw(bytes) {

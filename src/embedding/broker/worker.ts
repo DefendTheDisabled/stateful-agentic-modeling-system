@@ -191,6 +191,26 @@ export async function dispatch(provider: ModelProvider, request: EmbeddingReques
   return { kind: 'ok', vectors: produced as Float32Array[] };
 }
 
+/**
+ * Permissively recover a `requestId` from a frame that FAILED strict parsing, for the sole
+ * purpose of correlating the rejection back to the caller.
+ *
+ * This is deliberately not a parse and grants the frame nothing — the request is still
+ * rejected as `invalid_request`. It exists because a rejection the peer cannot correlate is
+ * indistinguishable from no answer at all.
+ *
+ * The recovered value is re-validated against §4.5's own bound (1–64 printable ASCII) before
+ * it is echoed, so a malformed frame cannot use this path to reflect arbitrary bytes back
+ * across the boundary.
+ */
+export function recoverRequestId(bytes: Uint8Array): string | null {
+  // Lossy decoding is acceptable here and nowhere else: the frame is already rejected, and
+  // the only question is which outstanding request to answer.
+  const text = Buffer.from(bytes).toString('utf8').slice(0, 4096);
+  const m = /"requestId"\s*:\s*"([\x20-\x7e]{1,64})"/.exec(text);
+  return m === null ? null : m[1]!;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Main                                                                       */
 /* ------------------------------------------------------------------------- */
@@ -296,8 +316,26 @@ export async function runWorker(options: WorkerOptions = {}): Promise<void> {
 
         const parsed = parseEmbeddingRequestBytes(bytes);
         if (!parsed.ok) {
-          // No requestId is trustworthy from a frame that failed strict parsing.
-          await respondFailure('unparsed', 'invalid_request');
+          // A rejection MUST be correlatable, or the peer waits forever.
+          //
+          // An earlier version answered with the literal id `'unparsed'`. That is worse than
+          // either real option: the client's waiter for the real id never resolves, the
+          // response is discarded as uncorrelatable, and a strict-parse rejection — the most
+          // ordinary failure there is — becomes an indefinite hang. Measured: a 2,049-character
+          // item (one over §4.5's bound) hung the client for its full 120 s deadline while the
+          // worker sat idle with empty stderr.
+          //
+          // So recover the id permissively for correlation ONLY; the frame is still rejected.
+          // If even that fails the frame is unattributable, and §4.6 makes an unusable frame
+          // connection-fatal — closing is correct, because it fails every outstanding request
+          // fast instead of stranding one.
+          const recovered = recoverRequestId(bytes);
+          if (recovered === null) {
+            process.stderr.write('worker: unattributable frame; closing (§4.6)\n');
+            admitting = false;
+            return;
+          }
+          await respondFailure(recovered, 'invalid_request');
           continue;
         }
         const request = parsed.value;

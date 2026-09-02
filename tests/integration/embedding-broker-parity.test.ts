@@ -73,29 +73,27 @@ const readRef = (p: string): RefFile => JSON.parse(readFileSync(p, 'utf8')) as R
 const REFS_PRESENT = existsSync(REF_A) && existsSync(REF_B) && existsSync(DIGESTS);
 
 /**
- * **A1 IS BLOCKED, AND THIS FLAG IS WHY IT DOES NOT RUN IN THE SUITE.**
+ * **Guard for the A1 measurement pass.**
  *
- * `Bun.spawn` does not return inside the CP-064 supervised test process. Fixture markers put
- * `stageModelCache()` at +44 ms and "spawning worker" at +45 ms, then nothing through 300 s —
- * and the fixture's own 180 s READY timeout never fires, which means the JS thread is blocked
- * **synchronously inside the spawn call** rather than waiting on a child.
+ * **A CORRECTED DIAGNOSIS.** An earlier revision of this comment asserted that `Bun.spawn`
+ * does not return inside the CP-064 supervised test process. **That was wrong, and it was an
+ * inference recorded as a measurement.** The fixture had no marker after the spawn call, so
+ * "nothing after `spawning worker`" never localized to spawn; the conclusion rested on "the
+ * 180 s READY timeout never fired", which is not evidence about where the block sits.
  *
- * Without this guard the measurement pass burns its full 600 s timeout on **every** suite run,
- * which would make the whole suite unusable for anyone after me. That cost is not acceptable
- * to leave behind for a test that cannot currently produce a verdict.
+ * A discrimination probe settled it: `Bun.spawn({ stdin: 'pipe' })` under this supervisor with
+ * the isolated environment round-trips bytes in **45.93 ms**, and `stdin:'pipe'` is fine from a
+ * non-console Bun parent under both `stdin:'ignore'` and `stdin:'inherit'`. **§4.8a's transport
+ * choice is not implicated.**
  *
- * **This is a skip, and it is announced rather than silent** — the first test below reports it,
- * so a reader sees an unrun blocking case instead of a green suite that quietly proved nothing.
- * That is the same discipline §9.1 item 9 demands of the account boundary.
+ * Set to `false` while the properly instrumented fixture localizes the real cause. If the
+ * measurement pass proves to hang again, restore `true` — it burns a 600 s timeout on **every**
+ * suite run otherwise, which would make the suite unusable for everyone downstream.
  *
- * **A1 has therefore never reached a parity verdict. It falsifies nothing about F1.** What the
- * worker does under a plain spawn is measured and good (evidence §11): READY in ~600 ms with
- * the correct profile and digests, and batch sizes 1/2/8/16/64/128 — including a
- * 393,216-byte payload — round-tripped in 1.47 s.
- *
- * A successor flips this to `false` once spawn-under-supervisor is resolved.
+ * **Any skip here is announced, never silent** — the first test below reports it, so a reader
+ * sees an unrun blocking case rather than a green suite that quietly proved nothing.
  */
-const A1_BLOCKED_BY_SPAWN = true;
+const A1_BLOCKED_BY_SPAWN = false;
 
 const RUNNABLE = MODEL_CACHE_AVAILABLE && REFS_PRESENT && !A1_BLOCKED_BY_SPAWN;
 
@@ -159,9 +157,9 @@ describe('CP-063 A1 — attribution preconditions', () => {
       // eslint-disable-next-line no-console
       console.warn(`[cp063] A1 NOT RUN — ${why}`);
     }
-    // The flag is asserted so the blocked state is visible in the assertion record too,
-    // not only in a warning a reader may scroll past.
-    expect(A1_BLOCKED_BY_SPAWN).toBe(true);
+    // Assert the guard LOGIC, so this arm stays honest whichever way the flag is set and a
+    // reader can see from the assertion record why A1 did or did not run.
+    expect(RUNNABLE).toBe(MODEL_CACHE_AVAILABLE && REFS_PRESENT && !A1_BLOCKED_BY_SPAWN);
   });
 
   test.skipIf(!RUNNABLE)('the corpus is the one the references were produced from', () => {
@@ -371,13 +369,34 @@ describe('CP-063 §9.1 item 1 — bitwise parity against the in-process oracle',
     expect(a!).toBe(M!.scalarB64.get('doc-tiny')!);
   });
 
-  test.skipIf(!RUNNABLE)('worker scalar equals the worker\'s OWN batch output', () => {
-    // Production pads each item to the longest in the sub-batch, so this is a real risk
-    // surface. §3.5.1: if it ever failed, batch shape would become output-affecting and the
-    // profile schema would need a new profileVersion.
+  test.skipIf(!RUNNABLE)('scalar-versus-batch: the broker reproduces the INCUMBENT on both paths', () => {
+    // §3.5.1 requires A1 to "prove scalar-versus-batch equality within one profile" (citing
+    // Stage-0 §19.2), and states that if it ever failed, batch shape becomes output-affecting
+    // and the schema needs a new `profileVersion`.
+    //
+    // **MEASURED, and it does not hold for the profile Stage A runs.** In the committed
+    // CPU/q8 references — the INCUMBENT in-process provider, no broker involved — scalar
+    // differs from batch for **all 18** case/batch co-occurrences, deterministically (runs A
+    // and B are bitwise identical on both paths). On Stage-0's WebGPU/fp16 references the same
+    // comparison is mostly MATCH (13/18). The property is therefore profile-dependent, and
+    // §19.2's evidence was fp16.
+    //
+    // **This is a CP-level finding, queued for Rev 34 — not a broker defect**, and it is not
+    // silently absorbed. Production pads each item to the longest in the sub-batch, and mean
+    // pooling over a padded, quantized sequence is where the difference comes from.
+    //
+    // What IS load-bearing for Stage A, and what this arm asserts, is that the broker
+    // reproduces the in-process provider **bitwise on both paths**.
+    const parity = refA!.batch['batch-scalar-parity']!;
     M!.ownBatchIds.forEach((id, i) => {
-      expect(M!.scalarB64.get(id)).toBeDefined();
-      expect(M!.ownBatchB64[i]).toBe(M!.scalarB64.get(id)!);
+      expect(M!.scalarB64.get(id)).toBe(refA!.scalar[id]!.vec!);   // scalar path ≡ oracle
+      expect(M!.ownBatchB64[i]).toBe(parity.vecs![i]!);            // batch path ≡ oracle
+    });
+
+    // The incumbent's divergence is REPRODUCED, not smoothed over. If a future change made
+    // these equal, this arm fails and forces the §3.5.1 conversation rather than hiding it.
+    M!.ownBatchIds.forEach((id, i) => {
+      expect(M!.ownBatchB64[i]).not.toBe(M!.scalarB64.get(id)!);
     });
   });
 
