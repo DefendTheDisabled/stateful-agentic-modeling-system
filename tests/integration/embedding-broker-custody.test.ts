@@ -40,7 +40,8 @@ import { pathToFileURL } from 'node:url';
 
 import { createWindowsCustodyBackend } from '../../src/embedding/broker/adapter-win32.js';
 import { selectCustodyBackend } from '../../src/embedding/broker/adapter.js';
-import { buildCommandLine, quoteWin32Argument, encodeEnvironmentBlock, buildAllowlistedEnvironment } from '../../src/embedding/broker/launch.js';
+import { buildCommandLine, quoteWin32Argument, encodeEnvironmentBlock } from '../../src/embedding/broker/launch.js';
+import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 import type { CustodyLaunchRequest } from '../../src/embedding/broker/custody-backend.js';
 
 const IS_WINDOWS = process.platform === 'win32';
@@ -157,7 +158,11 @@ function launchRequest(script: string, args: readonly string[]): CustodyLaunchRe
     executablePath: process.execPath,
     arguments: [join(ROOT, script), ...args],
     workingDirectory: join(ROOT, 'run'),
-    environment: buildAllowlistedEnvironment({ XDG_CACHE_HOME: join(ROOT, 'cache') }),
+    // Rev 32 §4.8 step 4: Stage-A tests construct this and EVERY descendant environment
+    // through the isolation helper, so provider use cannot write an ambient production
+    // cache or log root. `XDG_CACHE_HOME` is a PROTECTED_ENV_KEY and is deliberately not
+    // overridden here — the helper redirecting it into the supervised root is the point.
+    environment: buildCurrentIsolatedChildEnvironment() as Record<string, string>,
   };
 }
 
