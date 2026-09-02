@@ -28,6 +28,16 @@
  * Stage A controls that by running the same provider code, packages, artifacts, runtime and
  * machine on both sides; Phase D must revisit it if those conditions diverge. Keeping both
  * policies in the core preserves the pre-flight guard if either side later pins a value.
+ *
+ * ## profileVersion "2" — Rev 34
+ *
+ * V1 omitted batch-composition dependence on the premise that A1 would prove a scalar
+ * vector equals its occurrence in a batch. The incumbent disproved that premise, so v2 adds
+ * `batchCompositionDependent` and the version moves with it: §3.5.1 requires a newly
+ * discovered output-affecting fact to take a new `profileVersion` rather than be smuggled
+ * into a descriptive string. Through Stage A and Stage B this is an evidence-trail rule
+ * rather than a compatibility contract — the schema is pinned-PROVISIONAL, there is no
+ * installed client to strand, and it freezes publicly at Phase D.
  */
 
 import { createHash } from 'node:crypto';
@@ -55,13 +65,20 @@ export type ArchName = 'x64' | 'arm64';
 /** The compared core — exactly these keys, no others. Unknown or missing keys are a hard
  *  rejection (§3.5.1). */
 export interface ComparedCore {
-  readonly profileVersion: '1';
+  readonly profileVersion: '2';
   readonly model: string;
   readonly modelArtifactManifest: string;
   readonly tokenizerArtifactManifest: string;
   readonly queryPrefix: string;
   readonly documentPrefix: string;
   readonly truncation: 'js-substring-utf16-2048';
+  /**
+   * Whether a text's vector can depend on the batch it is embedded in. **A constant
+   * characterization of the (provider, dtype) binding — never one request's composition**
+   * (§3.5.1). Derived from `PROFILE_BINDINGS` below; deliberately not a caller input, so
+   * two sides on the same binding cannot declare it differently.
+   */
+  readonly batchCompositionDependent: boolean;
   readonly pooling: string;
   readonly normalize: boolean;
   readonly dimensions: number;
@@ -75,10 +92,10 @@ export interface ComparedCore {
 }
 
 export const COMPARED_CORE_KEYS = [
-  'arch', 'dimensions', 'documentPrefix', 'dtype', 'executionProvider', 'model',
-  'modelArtifactManifest', 'normalize', 'onnxruntimeVersion', 'os', 'pooling',
-  'profileVersion', 'queryPrefix', 'sessionOptions', 'tokenizerArtifactManifest',
-  'transformersVersion', 'truncation',
+  'arch', 'batchCompositionDependent', 'dimensions', 'documentPrefix', 'dtype',
+  'executionProvider', 'model', 'modelArtifactManifest', 'normalize', 'onnxruntimeVersion',
+  'os', 'pooling', 'profileVersion', 'queryPrefix', 'sessionOptions',
+  'tokenizerArtifactManifest', 'transformersVersion', 'truncation',
 ] as const;
 
 /** Published with READY, bound to vectors, **not** compared pre-flight (§3.5.1). */
@@ -98,10 +115,56 @@ export type NativeInferenceBuild =
 /* Provider / dtype binding                                                   */
 /* ------------------------------------------------------------------------- */
 
-/** V1 accepts exactly two pairs, matching what `embedding.ts` loads today. Every other
- *  pair rejects — DML and CUDA remain in-process fallbacks and are not broker profiles. */
+/**
+ * **The fixed SAMS profile-binding table (§3.5.1).** One table, two jobs: it enumerates the
+ * bindings the broker accepts, and it carries each binding's `batchCompositionDependent`
+ * characterization. They are single-sourced deliberately — held apart they could drift, and
+ * a binding whose characterization was never stated would silently publish `false`.
+ *
+ * Profile v2 accepts exactly two pairs, matching what `embedding.ts` loads today. Every
+ * other pair rejects — DML and CUDA remain in-process fallbacks and are not broker profiles.
+ *
+ * **Both current bindings are `true`, and that is measurement rather than caution**
+ * (evidence §13, CP §3.5.1). Embedding one text alone and embedding it inside a batch
+ * produce different vectors on the incumbent provider: CPU/q8 differs in 18 of 18 pairs and
+ * WebGPU/fp16 in 5 of 18. Both paths are individually deterministic, and A1 established that
+ * the broker reproduces both bitwise — so this is a property of the provider, not a broker
+ * defect. What the field publishes is that the dependence exists, not any one request's
+ * composition, which lives in `texts` and cannot be a profile field.
+ *
+ * A third binding added later **must** state its own value from evidence. There is no
+ * default here for exactly that reason: an unmeasured binding is absent from the table and
+ * rejects, rather than inheriting a neighbour's characterization.
+ */
+export const PROFILE_BINDINGS: ReadonlyArray<{
+  readonly executionProvider: ExecutionProvider;
+  readonly dtype: Dtype;
+  readonly batchCompositionDependent: boolean;
+}> = [
+  { executionProvider: 'cpu', dtype: 'q8', batchCompositionDependent: true },
+  { executionProvider: 'webgpu', dtype: 'fp16', batchCompositionDependent: true },
+];
+
+function findBinding(provider: ExecutionProvider, dtype: Dtype) {
+  return PROFILE_BINDINGS.find((b) => b.executionProvider === provider && b.dtype === dtype);
+}
+
 export function isValidProviderDtype(provider: ExecutionProvider, dtype: Dtype): boolean {
-  return (provider === 'cpu' && dtype === 'q8') || (provider === 'webgpu' && dtype === 'fp16');
+  return findBinding(provider, dtype) !== undefined;
+}
+
+/**
+ * The binding's constant batch-composition characterization.
+ *
+ * Throws on an unbound pair rather than returning a default: a caller that reached here with
+ * an invalid binding has already bypassed `isValidProviderDtype`, and answering `false`
+ * would publish an unmeasured claim in the one field whose whole purpose is to record a
+ * measured one.
+ */
+export function batchCompositionDependentFor(provider: ExecutionProvider, dtype: Dtype): boolean {
+  const binding = findBinding(provider, dtype);
+  if (binding === undefined) throw new Error(`invalid provider/dtype binding: ${provider}/${dtype}`);
+  return binding.batchCompositionDependent;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -322,17 +385,19 @@ export interface BuildComparedCoreInput {
 }
 
 export function buildComparedCore(input: BuildComparedCoreInput): ComparedCore {
-  if (!isValidProviderDtype(input.executionProvider, input.dtype)) {
-    throw new Error(`invalid provider/dtype binding: ${input.executionProvider}/${input.dtype}`);
-  }
+  // `batchCompositionDependentFor` throws on an unbound pair, so this call is what rejects
+  // an invalid binding. It is stated explicitly rather than left implicit because the
+  // rejection is a contract of this function, not a side effect of a lookup.
+  const batchCompositionDependent = batchCompositionDependentFor(input.executionProvider, input.dtype);
   return {
-    profileVersion: '1',
+    profileVersion: '2',
     model: input.model,
     modelArtifactManifest: input.modelArtifactManifest,
     tokenizerArtifactManifest: input.tokenizerArtifactManifest,
     queryPrefix: input.queryPrefix,
     documentPrefix: input.documentPrefix,
     truncation: 'js-substring-utf16-2048',
+    batchCompositionDependent,
     pooling: input.pooling,
     normalize: input.normalize,
     dimensions: input.dimensions,

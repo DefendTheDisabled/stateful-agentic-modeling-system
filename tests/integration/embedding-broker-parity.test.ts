@@ -48,7 +48,7 @@ import {
   type EmbedOutcome,
   type WorkerHandle,
 } from '../fixtures/embedding-broker/worker-fixture.js';
-import { buildComparedCore, canonicalComparedCore } from '../../src/embedding/broker/execution-profile.js';
+import { buildComparedCore, canonicalComparedCore, comparedCoreDigest } from '../../src/embedding/broker/execution-profile.js';
 import { dispatch, type ModelProvider } from '../../src/embedding/broker/worker.js';
 import { PROTOCOL_VERSION, type EmbeddingRequest } from '../../src/embedding/broker/protocol.js';
 
@@ -274,6 +274,30 @@ describe('CP-063 A1 — attribution preconditions', () => {
     expect(core.dtype).toBe('q8');
     expect(core.dimensions).toBe(768);
     expect(core.truncation).toBe('js-substring-utf16-2048');
+  });
+
+  test.skipIf(!RUNNABLE)('the WORKER publishes profile v2, and its exact canonical bytes are emitted', () => {
+    // §3.5.1 (Rev 34) requires the v2 compared core's exact canonical bytes to be recorded
+    // in the Stage-A evidence report. They are taken from the profile the **worker actually
+    // published with READY** — not reconstructed by the harness — because a reconstruction
+    // would assert agreement between the harness and itself. The parity arms below then
+    // establish that this same profile is the one the matching vectors were produced under.
+    const core = M!.ready.executionProfile;
+    expect(core.profileVersion).toBe('2');
+    expect(core.batchCompositionDependent).toBe(true);
+
+    const canonical = canonicalComparedCore(core);
+    // The worker's own canonicalisation, echoed with READY, must equal ours byte-for-byte;
+    // otherwise the two sides are comparing different strings and every profile guard in
+    // the system is comparing something other than what it reports.
+    expect(M!.ready.canonicalProfile).toBe(canonical);
+    expect(canonical).toContain('"profileVersion":"2"');
+    expect(canonical).toContain('"batchCompositionDependent":true');
+
+    // Emitted for transcription into the evidence report. `console.error` deliberately: the
+    // worker's stdout is the protocol channel, and a suite test that writes a repository
+    // artifact on every run is worse hygiene than one that reports (§7.2a).
+    console.error(`\n[CP-063 §3.5.1 v2 CANONICAL COMPARED CORE]\n${canonical}\n[length=${Buffer.byteLength(canonical, 'utf8')} bytes]\n[digest=${comparedCoreDigest(core)}]\n`);
   });
 
   test.skipIf(!RUNNABLE)('nativeInferenceBuild is manifest_resolved, or explicitly ambiguous', () => {

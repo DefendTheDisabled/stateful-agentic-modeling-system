@@ -14,7 +14,9 @@ import { dirname, join } from 'node:path';
 
 import {
   COMPARED_CORE_KEYS,
+  PROFILE_BINDINGS,
   RUNTIME_DEFAULT_SESSION_OPTIONS,
+  batchCompositionDependentFor,
   buildComparedCore,
   canonicalComparedCore,
   canonicalize,
@@ -162,6 +164,67 @@ describe('CP-063 §3.5.1 — provider/dtype binding accepts exactly two pairs', 
     expect(isValidProviderDtype('cpu', 'fp16')).toBe(false);
     expect(isValidProviderDtype('webgpu', 'q8')).toBe(false);
     expect(() => buildComparedCore({ ...BASE, dtype: 'fp16' })).toThrow();
+  });
+
+  test('the table is the single source: validity and characterization cannot drift', () => {
+    // Every tabled binding is accepted, and the table holds exactly the accepted pairs.
+    expect(PROFILE_BINDINGS.length).toBe(2);
+    for (const b of PROFILE_BINDINGS) {
+      expect(isValidProviderDtype(b.executionProvider, b.dtype)).toBe(true);
+      expect(batchCompositionDependentFor(b.executionProvider, b.dtype)).toBe(b.batchCompositionDependent);
+    }
+    // An untabled pair rejects on BOTH surfaces. Asserting only validity would leave the
+    // characterization free to answer for a binding nobody measured.
+    expect(isValidProviderDtype('cpu', 'fp16')).toBe(false);
+    expect(() => batchCompositionDependentFor('cpu', 'fp16')).toThrow();
+  });
+});
+
+describe('CP-063 §3.5.1 (Rev 34) — profile v2 and batchCompositionDependent', () => {
+  test('the compared core declares profileVersion "2"', () => {
+    const core = buildComparedCore(BASE);
+    expect(core.profileVersion).toBe('2');
+    expect(canonicalComparedCore(core)).toContain('"profileVersion":"2"');
+    // CONFUSABLE NEGATIVE: v1 bytes must no longer be producible by this implementation.
+    expect(canonicalComparedCore(core)).not.toContain('"profileVersion":"1"');
+  });
+
+  test('batchCompositionDependent is TRUE on both bindings, from the table', () => {
+    // Evidence §13: the incumbent's scalar output differs from its own batched output —
+    // CPU/q8 in 18 of 18 pairs, WebGPU/fp16 in 5 of 18. Both bindings are therefore `true`,
+    // and A1 established the broker reproduces both bitwise rather than introducing this.
+    expect(buildComparedCore(BASE).batchCompositionDependent).toBe(true);
+    expect(buildComparedCore({ ...BASE, executionProvider: 'webgpu', dtype: 'fp16' }).batchCompositionDependent)
+      .toBe(true);
+    expect(batchCompositionDependentFor('cpu', 'q8')).toBe(true);
+    expect(batchCompositionDependentFor('webgpu', 'fp16')).toBe(true);
+  });
+
+  test('it is DERIVED, not caller-supplied — a contradicting input cannot move it', () => {
+    // The field is a constant characterization of the binding. If a caller could set it,
+    // two sides on the same binding could declare it differently and the pre-flight guard
+    // would compare two opinions instead of one fact.
+    const smuggled = buildComparedCore(
+      { ...BASE, batchCompositionDependent: false } as unknown as BuildComparedCoreInput,
+    );
+    expect(smuggled.batchCompositionDependent).toBe(true);
+    // And it is genuinely absent from the input contract, not merely ignored at runtime.
+    expect(Object.keys(BASE)).not.toContain('batchCompositionDependent');
+  });
+
+  test('the field participates in the comparison — it is a guard, not decoration', () => {
+    const core = buildComparedCore(BASE);
+    expect(canonicalComparedCore(core)).toContain('"batchCompositionDependent":true');
+    // DISCRIMINATING: two cores differing ONLY in this field must compare unequal. Without
+    // this, the field could be present in the type, absent from the compared bytes, and
+    // every assertion above would still pass.
+    const flipped = { ...core, batchCompositionDependent: false };
+    expect(comparedCoresEqual(core, flipped)).toBe(false);
+    // ...and it is in the strict key set, so a peer omitting it is a hard rejection.
+    expect(hasExactComparedCoreKeys(core)).toBe(true);
+    const { batchCompositionDependent, ...without } = core as unknown as Record<string, unknown>;
+    expect(batchCompositionDependent).toBe(true);
+    expect(hasExactComparedCoreKeys(without)).toBe(false);
   });
 });
 
