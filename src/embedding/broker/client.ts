@@ -203,6 +203,11 @@ export class BrokerClient {
   async embed(request: EmbedRequest): Promise<(Float32Array | null)[]> {
     const allNull = (): (Float32Array | null)[] => request.texts.map(() => null);
 
+    // §9.1 item 20 counts events **per call**, so the latch resets here rather than per
+    // connection: one `embed()` may discover, connect, refuse and fall back, and all of that
+    // is one outcome to the caller.
+    this.emittedThisCall = false;
+
     const connection = await this.ensureConnected();
     if (connection === null) return allNull();
 
@@ -569,8 +574,28 @@ export class BrokerClient {
     try { connection.socket.destroy(); } catch { /* already gone */ }
   }
 
-  /** Exactly one typed event per non-`ok` outcome (§9.1 item 20). */
+  /**
+   * Exactly one typed event per non-`ok` outcome (§9.1 item 20) — **per CALL**, latched.
+   *
+   * The name always claimed this; the implementation did not enforce it, and a test written
+   * against item 20 found the gap. A profile mismatch emitted **twice**: `refused_profile`
+   * from {@link BrokerClient.onHealth}, then `unavailable` from
+   * {@link BrokerClient.ensureConnected}'s `not_ready` branch, because a refused profile
+   * settles the probe as `not_ready` on its way out. Item 20 is exact — *"every non-`ok`
+   * outcome … emits **exactly one** typed broker-private availability event"* — so two is a
+   * contract violation, not a cosmetic duplicate.
+   *
+   * The latch keeps the **first** reason, which is always the more specific one: the
+   * handshake knows *why* it refused, while the caller-facing path only knows that no
+   * connection was usable. Collapsing to the later, vaguer reason would have satisfied the
+   * count while losing the distinction item 20 names as its own condition.
+   */
   private emitOnce(reason: AvailabilityReason): void {
+    if (this.emittedThisCall) return;
+    this.emittedThisCall = true;
     this.deps.availability.emit(reason);
   }
+
+  /** Reset at the top of every {@link BrokerClient.embed}; see {@link BrokerClient.emitOnce}. */
+  private emittedThisCall = false;
 }

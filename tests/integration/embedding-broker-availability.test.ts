@@ -1,0 +1,588 @@
+/**
+ * Tests — CP-063 §9.1 item 20: the broker-private availability event contract.
+ *
+ * Authored: Partner-Opus 2026-09-02 (CP-063 Rev 34 + Rev 35/36 dispositions, Stage-A pass 4).
+ *
+ * §9.1 item 20: *"every non-`ok` outcome — including the new `model_unavailable`, every other
+ * §4.6 reason, connection failure, and a refused profile — emits exactly one typed
+ * broker-private availability event. A successful embedding emits none. Assert
+ * `availability.ts` and the client/provider façade import no CP-062 health singleton and
+ * produce no mirror, toast, `semantic_unavailable` metadata, or operational-log write.
+ * Separately plant an incompatible occupant at the health symbol and require
+ * `validateEmbeddingHealthSingleton()` to fail the **worker** loudly before provider
+ * construction; the ordinary compatible control must construct."*
+ *
+ * ## What is ALREADY covered elsewhere, cited rather than duplicated
+ *
+ * - **Success emits none** — `embedding-broker-account-boundary.test.ts` arm 9(4)(a), and
+ *   again in `embedding-broker-producer-census.test.ts`. Re-asserted here once, because it is
+ *   the paired half of "every failure emits exactly one" and the pair is what has meaning.
+ * - **Absent / truncated / malformed token records → one event** — account-boundary arm
+ *   9(4)(c), which drives *both* the supervisor and client fail-closed paths.
+ * - **`availability.ts` imports no CP-062 health singleton, and the client path acquires no
+ *   realm guard** — `embedding-broker-supervisor-purity.test.ts`, statically and at runtime.
+ *
+ * **What was missing, and is added here:** the seven §4.6 wire reasons each driven to the
+ * client through a real handshake; `refused_profile`; connection failure; the no-side-effect
+ * assertion; and the health-carrier arm.
+ *
+ * ## The instrument: a server that actually PROVES, not a squatter
+ *
+ * Account-boundary arm 9(4)(d) uses a fake server that fails `proof_s` on purpose, so the
+ * client never reaches `ready` and no request is ever sent. That cannot reach a wire failure
+ * reason at all. This file therefore builds a **proving** fake server: it holds the real `T`,
+ * completes all four §4.4 flights, publishes a `ready` health object, and only then answers
+ * the request with a reason of the arm's choosing.
+ *
+ * That is the only way to drive `queue_full`, `timeout`, `worker_failed` and their siblings
+ * through the client's *real* path — a stub worker behind a real supervisor can produce some
+ * of them, but not all, and not deterministically.
+ *
+ * Run only through CP-064's supervised entrypoint:
+ *   bun run test -- tests/integration/embedding-broker-availability.test.ts
+ */
+
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { createServer, connect, type Server, type Socket } from 'node:net';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
+import { BrokerClient } from '../../src/embedding/broker/client.js';
+import { buildComparedCore, type ComparedCore } from '../../src/embedding/broker/execution-profile.js';
+import { writeEndpoint, writeToken } from '../../src/embedding/broker/failure-record.js';
+import { freshEndpointName } from '../../src/embedding/broker/election.js';
+import { FrameReader, encodeResponseFrame } from '../../src/embedding/broker/framing.js';
+import { createBrokerProviders } from '../../src/embedding/broker/provider.js';
+import {
+  FAILURE_REASONS,
+  PROOF_DOMAIN_CLIENT,
+  PROOF_DOMAIN_SERVER,
+  PROTOCOL_VERSION,
+  computeProof,
+  encodeFailureHeader,
+  encodeHandshakeServerProof,
+  encodeHealthObject,
+  encodeSuccessHeader,
+  encodeVectorPayload,
+  generateNonce,
+  generateToken,
+  parseHandshakeClientHello,
+  parseHandshakeClientProof,
+  verifyProof,
+  type FailureReason,
+} from '../../src/embedding/broker/protocol.js';
+import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
+import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+
+const PACKAGE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
+
+const PROFILE: ComparedCore = buildComparedCore({
+  model: 'nomic-ai/nomic-embed-text-v1.5',
+  modelArtifactManifest: 'sha256:aa',
+  tokenizerArtifactManifest: 'sha256:bb',
+  queryPrefix: 'search_query: ',
+  documentPrefix: 'search_document: ',
+  pooling: 'mean',
+  normalize: true,
+  dimensions: 768,
+  dtype: 'q8',
+  executionProvider: 'cpu',
+  transformersVersion: '4.0.1',
+  onnxruntimeVersion: '1.24.3',
+  os: 'windows',
+  arch: 'x64',
+});
+
+/** A profile the client must REFUSE: one field differs, everything else is identical. */
+const OTHER_PROFILE: ComparedCore = buildComparedCore({
+  model: 'nomic-ai/nomic-embed-text-v1.5',
+  modelArtifactManifest: 'sha256:DIFFERENT',
+  tokenizerArtifactManifest: 'sha256:bb',
+  queryPrefix: 'search_query: ',
+  documentPrefix: 'search_document: ',
+  pooling: 'mean',
+  normalize: true,
+  dimensions: 768,
+  dtype: 'q8',
+  executionProvider: 'cpu',
+  transformersVersion: '4.0.1',
+  onnxruntimeVersion: '1.24.3',
+  os: 'windows',
+  arch: 'x64',
+});
+
+const GENERATION = 'a'.repeat(32);
+
+let root: string;
+const openSockets: Socket[] = [];
+const openServers: Server[] = [];
+
+beforeAll(() => { root = mkdtempSync(join(tmpdir(), 'cp063-avail-')); });
+afterAll(async () => {
+  for (const s of openSockets) { try { s.destroy(); } catch { /* gone */ } }
+  for (const s of openServers) await new Promise<void>((r) => { s.close(() => { r(); }); });
+});
+
+/* ------------------------------------------------------------------------- */
+/* A server that completes the real handshake, then answers as instructed      */
+/* ------------------------------------------------------------------------- */
+
+interface ProvingServerOptions {
+  /** What to answer a request with. `null` answers with a success frame. */
+  readonly answer: FailureReason | null;
+  /** Health published at flight 4. Defaults to a ready, matching-profile object. */
+  readonly health?: {
+    state: 'starting' | 'ready' | 'draining';
+    executionProfile: ComparedCore | null;
+    protocolVersion?: string;
+  };
+}
+
+interface ProvingServer {
+  readonly dir: string;
+  /** Flights the server observed, so an arm is arrival-calibrated rather than assuming. */
+  readonly observed: string[];
+  readonly requestsSeen: () => number;
+}
+
+async function startProvingServer(name: string, options: ProvingServerOptions): Promise<ProvingServer> {
+  const dir = join(root, name);
+  mkdirSync(dir, { recursive: true });
+  const token = generateToken();
+  writeToken(dir, token);
+  const endpoint = freshEndpointName(dir);
+  writeEndpoint(dir, endpoint);
+
+  const observed: string[] = [];
+  let requests = 0;
+
+  const server = createServer((socket) => {
+    const reader = new FrameReader('request');
+    let nonceC: string | null = null;
+    let nonceS: string | null = null;
+    let admitted = false;
+
+    socket.on('data', (chunk) => {
+      reader.push(Buffer.from(chunk));
+      for (;;) {
+        const frame = reader.next();
+        if (frame === null) break;
+        observed.push(frame.json);
+
+        if (!admitted && nonceC === null) {
+          // Flight 1 → flight 2. The server proves FIRST (§4.4).
+          const hello = parseHandshakeClientHello(frame.json);
+          if (!hello.ok) { socket.destroy(); return; }
+          nonceC = hello.value.nonce_c;
+          nonceS = generateNonce();
+          socket.write(encodeResponseFrame(encodeHandshakeServerProof(
+            nonceS, computeProof(token, PROOF_DOMAIN_SERVER, nonceC, nonceS),
+          )));
+          continue;
+        }
+
+        if (!admitted) {
+          // Flight 3 → flight 4.
+          const proof = parseHandshakeClientProof(frame.json);
+          if (!proof.ok
+            || !verifyProof(token, PROOF_DOMAIN_CLIENT, nonceC!, nonceS!, proof.value.proof_c)) {
+            socket.destroy();
+            return;
+          }
+          admitted = true;
+          const h = options.health ?? { state: 'ready' as const, executionProfile: PROFILE };
+          socket.write(encodeResponseFrame(encodeHealthObject({
+            protocolVersion: h.protocolVersion ?? PROTOCOL_VERSION,
+            buildIdentity: 'sams-test',
+            workerGeneration: GENERATION,
+            state: h.state,
+            executionProfile: h.executionProfile,
+            // DERIVED from `state`, never supplied by an arm. §4.4 requires `runtimeFacts`
+            // non-null exactly when `state` is `ready`, and null otherwise — `protocol.ts:680`
+            // and `:683` enforce it in BOTH directions. An earlier version of this server
+            // published `null` unconditionally, so every `ready` arm was rejected as malformed
+            // health and surfaced as `unreachable`; the one arm that passed was the `draining`
+            // one, where null is correct. Deriving it here makes the invariant unbreakable by
+            // an arm rather than a rule each arm has to remember.
+            runtimeFacts: h.state === 'ready'
+              ? { nativeInferenceBuild: { resolution: 'manifest_resolved' } }
+              : null,
+          })));
+          continue;
+        }
+
+        // An admitted request. Answer exactly as the arm instructed.
+        requests += 1;
+        const requestId = (JSON.parse(frame.json) as { requestId: string }).requestId;
+        if (options.answer === null) {
+          const vector = new Float32Array(768);
+          vector[0] = 1;
+          socket.write(encodeResponseFrame(
+            encodeSuccessHeader(requestId, GENERATION, 1), encodeVectorPayload([vector]),
+          ));
+        } else {
+          socket.write(encodeResponseFrame(encodeFailureHeader(requestId, GENERATION, options.answer)));
+        }
+      }
+    });
+    socket.on('error', () => { /* the arm's client may drop first */ });
+  });
+
+  openServers.push(server);
+  await new Promise<void>((resolve) => { server.listen(endpoint, () => { resolve(); }); });
+  return { dir, observed, requestsSeen: () => requests };
+}
+
+function makeClient(dir: string, seam: AvailabilitySeam, expected: ComparedCore = PROFILE): BrokerClient {
+  return new BrokerClient(
+    { runtimeDirectory: dir, expectedProfile: expected, handshakeTimeoutMs: 2_000 },
+    {
+      connect: (endpoint) => new Promise((resolve, reject) => {
+        const socket = connect(endpoint);
+        openSockets.push(socket);
+        socket.once('connect', () => { resolve(socket as never); });
+        socket.once('error', reject);
+      }),
+      nowMs: () => Date.now(),
+      availability: seam,
+      pid: process.pid,
+      startTime: '1',
+    },
+  );
+}
+
+function collect(seam: AvailabilitySeam): AvailabilityUpdate[] {
+  const out: AvailabilityUpdate[] = [];
+  seam.subscribe((u) => { out.push(u); });
+  return out;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Every §4.6 reason, exactly once                                            */
+/* ------------------------------------------------------------------------- */
+
+describe('CP-063 §9.1 item 20 — every non-ok outcome emits exactly one typed event', () => {
+  test('the reason vocabulary under test is §4.6\'s COMPLETE set, not a sample', () => {
+    // Enumerated from the source of truth rather than hand-listed, so a reason added to §4.6
+    // without an arm here fails this test instead of being silently untested.
+    expect([...FAILURE_REASONS].sort()).toEqual([
+      'invalid_request', 'model_unavailable', 'profile_mismatch',
+      'queue_full', 'timeout', 'unavailable', 'worker_failed',
+    ]);
+  });
+
+  for (const reason of FAILURE_REASONS) {
+    test(`wire reason \`${reason}\` → all-null and exactly one \`${reason}\` event`, async () => {
+      const server = await startProvingServer(`reason-${reason}`, { answer: reason });
+      const seam = new AvailabilitySeam();
+      const events = collect(seam);
+      const client = makeClient(server.dir, seam);
+
+      const vectors = await client.embed({
+        kind: 'document', texts: ['payload'], serviceClass: 'foreground',
+      });
+
+      // DD-18: a same-length all-null array, never a partial shape.
+      expect(vectors).toEqual([null]);
+      // Arrival calibration: the server genuinely completed the handshake and saw the
+      // request, so this is a REFUSAL rather than a peer that was never reached.
+      expect(server.requestsSeen()).toBe(1);
+      expect(server.observed.length).toBeGreaterThanOrEqual(3);
+      // Exactly one event, carrying exactly the wire reason.
+      expect(events.map((e) => e.reason)).toEqual([reason]);
+
+      await client.close();
+    });
+  }
+
+  test('POSITIVE CONTROL — a successful embedding emits NO event', async () => {
+    // The paired half. Without it, "exactly one event on failure" would pass on a client
+    // that emitted an event on every call, success included.
+    const server = await startProvingServer('reason-success', { answer: null });
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const client = makeClient(server.dir, seam);
+
+    const vectors = await client.embed({
+      kind: 'document', texts: ['payload'], serviceClass: 'foreground',
+    });
+
+    expect(vectors).toHaveLength(1);
+    expect(vectors[0]).not.toBeNull();
+    expect(server.requestsSeen()).toBe(1);
+    expect(events).toEqual([]);
+    await client.close();
+  });
+});
+
+describe('CP-063 §9.1 item 20 — the two conditions that never reach the wire', () => {
+  test('connection failure → exactly one `unreachable`', async () => {
+    // Nothing is listening: records exist, but no endpoint answers. This is decided
+    // client-side before any response, so it has no §4.6 reason.
+    const dir = join(root, 'no-listener');
+    mkdirSync(dir, { recursive: true });
+    writeToken(dir, generateToken());
+    writeEndpoint(dir, freshEndpointName(dir));
+
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const client = makeClient(dir, seam);
+
+    const vectors = await client.embed({ kind: 'query', texts: ['q'], serviceClass: 'foreground' });
+    expect(vectors).toEqual([null]);
+    expect(events.map((e) => e.reason)).toEqual(['unreachable']);
+    await client.close();
+  });
+
+  test('a refused profile → exactly one `refused_profile`, and NO text is sent', async () => {
+    // Health is reached and mutually proven, but the profile does not match. §4.4: the client
+    // sends no text. Distinct from `profile_mismatch`, which is the worker's answer to a
+    // request already sent — so the discriminating observation is that the server saw the
+    // handshake and *no request at all*.
+    const server = await startProvingServer('refused-profile', {
+      answer: null,
+      health: { state: 'ready', executionProfile: OTHER_PROFILE },
+    });
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const client = makeClient(server.dir, seam);
+
+    const vectors = await client.embed({
+      kind: 'document', texts: ['must not be sent'], serviceClass: 'foreground',
+    });
+
+    expect(vectors).toEqual([null]);
+    expect(events.map((e) => e.reason)).toEqual(['refused_profile']);
+    // Arrival-calibrated in both directions: the handshake completed, and no request followed.
+    expect(server.observed.length).toBeGreaterThanOrEqual(2);
+    expect(server.requestsSeen()).toBe(0);
+    expect(server.observed.join('\n')).not.toContain('must not be sent');
+    await client.close();
+  });
+
+  test('a mismatched protocolVersion still refuses — the negative control for §9.1 item 3', async () => {
+    const server = await startProvingServer('bad-protocol', {
+      answer: null,
+      health: { state: 'ready', executionProfile: PROFILE, protocolVersion: '9.9' },
+    });
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const client = makeClient(server.dir, seam);
+
+    expect(await client.embed({ kind: 'query', texts: ['q'], serviceClass: 'foreground' })).toEqual([null]);
+
+    // `unreachable`, NOT `refused_profile` — and the reason is worth recording rather than
+    // asserting past. `parseHealthObject` rejects a foreign `protocolVersion` at
+    // `protocol.ts:666`, before the client's own version check in `onHealth` can run. The
+    // frame is therefore *unparseable*, which is a handshake failure, not a profile refusal.
+    //
+    // **`client.ts`'s `protocolVersion` branch in `onHealth` is consequently unreachable.**
+    // It is dead defensive code: the parser upstream already enforces the literal. Queued for
+    // the CP rather than deleted here — deleting a guard because today's parser subsumes it
+    // couples two modules that are separately frozen (§4.4 and §4.6).
+    //
+    // What §9.1 item 3 actually requires of this control is unchanged and is asserted below:
+    // a mismatched protocol version must still refuse, and no text may be sent.
+    expect(events.map((e) => e.reason)).toEqual(['unreachable']);
+    expect(server.requestsSeen()).toBe(0);
+    expect(server.observed.join('\n')).not.toContain('"q"');
+    await client.close();
+  });
+
+  test('a proven but NOT-READY peer → `unavailable`, and it is not repair-eligible', async () => {
+    // §4.11.4: a mutually proven responsive endpoint is not repaired. The client therefore
+    // reports `unavailable` rather than a proof failure.
+    const server = await startProvingServer('not-ready', {
+      answer: null,
+      health: { state: 'draining', executionProfile: null },
+    });
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const client = makeClient(server.dir, seam);
+
+    expect(await client.embed({ kind: 'query', texts: ['q'], serviceClass: 'foreground' })).toEqual([null]);
+    expect(events.map((e) => e.reason)).toEqual(['unavailable']);
+    expect(server.requestsSeen()).toBe(0);
+    await client.close();
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* No mirror, toast, metadata, or operational log                             */
+/* ------------------------------------------------------------------------- */
+
+describe('CP-063 §9.1 item 20 — the seam writes nothing', () => {
+  test('a failing embed produces no file beyond the two generation records', async () => {
+    // §7.2a: *"writes no persistent/realm-local mirror, toast, `semantic_unavailable`
+    // metadata, or operational log."* Observed behaviourally: the runtime directory holds
+    // exactly what the election lock holder wrote, before and after a failing call.
+    const server = await startProvingServer('no-writes', { answer: 'model_unavailable' });
+    const before = readdirSync(server.dir).sort();
+
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const client = makeClient(server.dir, seam);
+    await client.embed({ kind: 'document', texts: ['x'], serviceClass: 'foreground' });
+    await client.close();
+
+    expect(events.map((e) => e.reason)).toEqual(['model_unavailable']);
+    expect(readdirSync(server.dir).sort()).toEqual(before);
+  });
+
+  test('availability.ts has no I/O surface in scope at all', () => {
+    // The strongest enforcement available, and the reason the module is written the way it
+    // is: it imports NOTHING but a type, so there is no logger, no singleton and no file
+    // handle an implementer could reach for. The purity test proves the closure statically;
+    // this asserts the property the closure result depends on.
+    const source = readFileSync(
+      join(PACKAGE_ROOT, 'src', 'embedding', 'broker', 'availability.ts'), 'utf8');
+    const imports = [...source.matchAll(/^\s*import\s.*$/gmu)].map((m) => m[0].trim());
+    expect(imports).toEqual(["import type { FailureReason } from './protocol.js';"]);
+
+    // MEASURE USE, NOT MENTION. `availability.ts` quotes §7.2a and §9.1 item 20 verbatim in
+    // its header, so the raw text contains `operational-log`, `toast` and
+    // `semantic_unavailable` — as *the requirement being cited*. An earlier version of this
+    // arm scanned raw source and then encoded that noise into its own expectation
+    // (`present: forbidden === 'toast' || …`), which is not a weaker check but a wrong one:
+    // it would have gone green on a file that genuinely reached for a toast. Stripping
+    // comments first is what the CP-062 ownership census does, and for this exact reason.
+    const codeOnly = source
+      .replace(/\/\*[\s\S]*?\*\//gu, ' ')
+      .replace(/(^|[^:])\/\/.*$/gmu, '$1');
+
+    // Calibrate the stripper before trusting its silence: a real occurrence must survive it.
+    expect(codeOnly).toContain('AvailabilitySeam');
+    expect(codeOnly).not.toContain('Rev 28');
+
+    for (const forbidden of [
+      'embedding-health', 'operational-log', 'toast', 'semantic_unavailable',
+      'node:fs', 'node:path', 'Symbol.for', 'globalThis',
+    ]) {
+      expect({ forbidden, inCode: codeOnly.includes(forbidden) })
+        .toEqual({ forbidden, inCode: false });
+    }
+  });
+
+  test('a listener that throws does not become the caller\'s failure', async () => {
+    // The seam sits on the path that is ALREADY reporting unavailability; an exception here
+    // would convert a degraded-but-handled outcome into an unhandled one.
+    const seam = new AvailabilitySeam();
+    const seen: string[] = [];
+    seam.subscribe(() => { throw new Error('listener exploded'); });
+    seam.subscribe((u) => { seen.push(u.reason); });
+    expect(() => { seam.emit('timeout'); }).not.toThrow();
+    // And the SECOND listener still ran — a swallowed exception must not abort the fan-out.
+    expect(seen).toEqual(['timeout']);
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* The worker's health-carrier validation                                     */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Run a snippet in an isolated child and return its stderr result line.
+ *
+ * An isolated child rather than this process, deliberately: planting an incompatible occupant
+ * at `Symbol.for('dtd.sams.embedding-health.v1')` mutates the **realm**, and this test process
+ * is shared with every other suite file. A test that corrupted the shared realm to prove a
+ * point would be a worse defect than the one it was checking for.
+ *
+ * Results go to **stderr** because `runWorker()` reserves stdout as the protocol channel
+ * (§4.8a) before it does anything else.
+ */
+async function runInChild(body: string): Promise<{ line: string; exitCode: number; stderr: string }> {
+  const dir = createIsolatedTestDir('avail-health-');
+  const script = join(dir, 'health-child.mjs');
+  writeFileSync(script, [
+    'const emit = (o) => process.stderr.write("RESULT " + JSON.stringify(o) + "\\n");',
+    body,
+    '',
+  ].join('\n'));
+
+  const child = Bun.spawn([process.execPath, script], {
+    cwd: PACKAGE_ROOT,
+    env: buildCurrentIsolatedChildEnvironment({ SAMS_DEBUG: '' }),
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  const [, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  const line = stderr.split('\n').find((l) => l.startsWith('RESULT ')) ?? '';
+  return { line, exitCode, stderr };
+}
+
+describe('CP-063 §9.1 item 20 — the worker fails loudly on an incompatible health carrier', () => {
+  const HEALTH_KEY = 'dtd.sams.embedding-health.v1';
+  const WORKER = join(PACKAGE_ROOT, 'src', 'embedding', 'broker', 'worker.ts').replace(/\\/gu, '/');
+  const EMBEDDING = 'src/write/embedding.ts';
+
+  test('CONTROL — with no occupant planted, validation succeeds', async () => {
+    // The positive case first: without it, a throw in the arm below could mean the validator
+    // simply always throws.
+    const health = join(PACKAGE_ROOT, 'src', 'core', 'embedding-health.ts').replace(/\\/gu, '/');
+    const { line } = await runInChild([
+      `const m = await import("file:///${health}");`,
+      'try { emit({ ok: true, observation: m.validateEmbeddingHealthSingleton() }); }',
+      'catch (e) { emit({ ok: false, error: String(e && e.message ? e.message : e) }); }',
+    ].join('\n'));
+    const result = JSON.parse(line.slice('RESULT '.length)) as { ok: boolean; observation?: string };
+    expect(result.ok).toBe(true);
+    // `?? '(absent)'` rather than `!`: a non-null assertion would silence the compiler and
+    // then fail with `undefined is not in the list`, which names the symptom. This fails with
+    // `(absent)`, which names the cause — the child reported no observation at all.
+    expect(['ordinary', 'proxy_detected']).toContain(result.observation ?? '(absent)');
+  }, 120_000);
+
+  test('an incompatible occupant makes the WORKER throw BEFORE the model stack loads', async () => {
+    // This is the ordering claim, executed rather than argued. `runWorker()` reserves stdout,
+    // validates the health carrier, and only THEN performs the dynamic
+    // `import('../../write/embedding.js')`. Planting an incompatible occupant must therefore
+    // throw at step 2 — and the discriminating observation is that `write/embedding.ts` is
+    // ABSENT from the module registry afterwards. A validator that ran too late would still
+    // throw; only the registry distinguishes the two.
+    const { line } = await runInChild([
+      `globalThis[Symbol.for(${JSON.stringify(HEALTH_KEY)})] = { incompatible: true };`,
+      `const w = await import("file:///${WORKER}");`,
+      'let threw = false; let message = "";',
+      'try { await w.runWorker(); } catch (e) { threw = true; message = String(e && e.message ? e.message : e); }',
+      'const loaded = Object.keys(require.cache).some((k) => k.replace(/\\\\/g, "/").endsWith("/src/write/embedding.ts"));',
+      'emit({ threw, message, loadedEmbedding: loaded });',
+    ].join('\n'));
+    expect(line, 'the child must report; an empty line is an uncalibrated probe').not.toBe('');
+    const result = JSON.parse(line.slice('RESULT '.length)) as {
+      threw: boolean; message: string; loadedEmbedding: boolean;
+    };
+    expect(result.threw).toBe(true);
+    expect(result.loadedEmbedding).toBe(false);
+  }, 180_000);
+
+  test('the source order is what makes that possible — validation precedes the model import', () => {
+    // Corroboration of the executed arm above, stated separately rather than folded into it:
+    // the arm establishes the BEHAVIOUR on this host, this check establishes the STRUCTURE
+    // that produces it, and neither is claimed from the other.
+    const source = readFileSync(
+      join(PACKAGE_ROOT, 'src', 'embedding', 'broker', 'worker.ts'), 'utf8');
+    const validate = source.indexOf('validateEmbeddingHealthSingleton()');
+    const dynamicImport = source.indexOf("await import('../../write/embedding.js')");
+    expect(validate).toBeGreaterThan(-1);
+    expect(dynamicImport).toBeGreaterThan(-1);
+    expect(validate).toBeLessThan(dynamicImport);
+    // And the import must be DYNAMIC: a static one would hoist above the validation and
+    // above the stdout reservation, defeating both.
+    expect(/^import .*write\/embedding\.js/mu.test(source)).toBe(false);
+    void EMBEDDING;
+  });
+
+  test('the health carrier file exists where the arms point', () => {
+    // Guards against an arm that passes because it pointed at nothing.
+    expect(existsSync(join(PACKAGE_ROOT, 'src', 'core', 'embedding-health.ts'))).toBe(true);
+    expect(existsSync(join(PACKAGE_ROOT, 'src', 'embedding', 'broker', 'worker.ts'))).toBe(true);
+  });
+});
