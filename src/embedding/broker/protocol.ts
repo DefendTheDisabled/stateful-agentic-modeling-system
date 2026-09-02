@@ -11,13 +11,29 @@
  * path, so the §4.8 step 1 lightweight-client rule binds it exactly as it binds
  * `execution-profile.ts` — it imports `node:` builtins and sibling broker modules only.
  *
- * ## PROVISIONAL: the health handshake
+ * ## The possession-proof handshake — PINNED-PROVISIONAL at Rev 33 (step 7)
  *
- * §4.4's health schema is declared here as a **clearly marked provisional stub and is not
- * pinned**. Rev 33 replaces §4.3's per-accept peer-identity check with a possession-proof
- * handshake and touches §4.4 in doing so, so pinning the health frame now would freeze a
- * shape that is known to be changing. The embedding request/response schemas below are NOT
- * provisional in that sense — they are pinned by §4.5/§4.6 and exercised by A1.
+ * Step 4 left §4.4's health schema a deliberately unpinned stub, because Rev 33 was known to
+ * be replacing §4.3's per-accept peer-identity check and touching §4.4 in doing so. Rev 33
+ * has landed, so the stub is replaced here by the real four-flight schema, its canonical
+ * HMAC input bytes, and its domain separation.
+ *
+ * **"Pinned-provisional" is §4.4's own term and it means exactly this:** these bytes are
+ * fixed for Stage A and Stage B and may change only as a *recorded experimental-schema
+ * change* before Phase D, where they freeze publicly. They are recorded in the Stage-A
+ * evidence report so a later reader can tell what was actually exercised.
+ *
+ * **Why the prover and verifier live here rather than in `client.ts` and `supervisor.ts`.**
+ * §7.2a assigns this module "pinned-provisional HMAC canonical bytes and domain separation",
+ * and names `node:crypto` imports in both of the other two. Writing the MAC twice — once per
+ * side — is precisely how a mutual-authentication exchange acquires a silent asymmetry: the
+ * two implementations agree on the happy path and diverge on some boundary, and the failure
+ * presents as an unreachable peer rather than as a code defect. One implementation, used by
+ * both sides, removes that class of defect entirely. `node:crypto` is a `node:` builtin, so
+ * this does not widen the import rule stated above, and §9.1 item 21's client-purity
+ * population is about model code, which this is not.
+ *
+ * The embedding request/response schemas are pinned by §4.5/§4.6 and exercised by A1.
  *
  * ## Peer-caused errors are RETURNED, never thrown
  *
@@ -27,6 +43,8 @@
  * carry a short content-free detail: §4.1's privacy rule forbids echoing caller text, and a
  * parser is precisely where offending content is in hand and would be easiest to leak.
  */
+
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
 import {
   MAX_ITEM_COUNT,
@@ -86,6 +104,7 @@ export const FAILURE_REASONS: readonly FailureReason[] = [
 
 const REQUEST_KINDS: readonly RequestKind[] = ['query', 'document', 'document_batch'] as const;
 const SERVICE_CLASSES: readonly ServiceClass[] = ['foreground', 'background'] as const;
+const WORKER_STATES: readonly WorkerState[] = ['starting', 'ready', 'draining'] as const;
 
 /* ------------------------------------------------------------------------- */
 /* Schemas                                                                    */
@@ -126,17 +145,47 @@ export interface FailureHeader {
 export type ResponseHeader = SuccessHeader | FailureHeader;
 
 /**
- * PROVISIONAL (see module note) — §4.4's health frames, pending Rev 33's possession-proof
- * handshake. Declared so the shape is visible and typed; **not pinned**, and no Stage-A
- * result in this pass depends on it.
+ * §4.4 flight 1, client → server: exactly `{ nonce_c }`.
+ *
+ * **Permanently content-free.** §4.4 states this in those words: the opening flight carries
+ * no proof, process identity, profile, request text, or other field. It is what a squatter is
+ * allowed to learn, and it must stay worthless — which is why `pid`/`startTime` live in
+ * flight 3, after the server has proven itself, and not here.
  */
-export interface ProvisionalHealthRequest {
-  readonly protocolVersion: string;
-  readonly op: 'health';
+export interface HandshakeClientHello {
+  readonly nonce_c: string;
 }
 
-/** PROVISIONAL — see {@link ProvisionalHealthRequest}. */
-export interface ProvisionalHealthResponse {
+/** §4.4 flight 2, server → client: exactly `{ nonce_s, proof_s }`. The server proves first. */
+export interface HandshakeServerProof {
+  readonly nonce_s: string;
+  readonly proof_s: string;
+}
+
+/**
+ * §4.4 flight 3, client → server, sent **only after `proof_s` verifies**: exactly
+ * `{ proof_c, pid, startTime }`.
+ *
+ * `pid`/`startTime` are a **self-report for §5's one-connection-per-plugin-process registry**.
+ * §4.4 is explicit that this is *"not authenticated identity and not a security control"* — a
+ * same-user process can lie and is already trusted under F4. It catches honest duplicate
+ * clients and stale bookkeeping, nothing more, and no code may treat it as identity.
+ */
+export interface HandshakeClientProof {
+  readonly proof_c: string;
+  readonly pid: number;
+  readonly startTime: string;
+}
+
+/**
+ * §4.4 flight 4 — the post-proof health object, sent only after `proof_c` verifies and the
+ * duplicate check passes. Header-only frame.
+ *
+ * `state` describes **the supervisor's view of its worker**. §4.4 removes any separate
+ * `worker_absent` value deliberately: a mutually proven supervisor with no ready worker
+ * reports `starting` or `draining`, and the client treats either as unavailable (§3.4).
+ */
+export interface HealthObject {
   readonly protocolVersion: string;
   readonly buildIdentity: string;
   readonly workerGeneration: string | null;
@@ -144,6 +193,14 @@ export interface ProvisionalHealthResponse {
   readonly executionProfile: ComparedCore | null;
   readonly runtimeFacts: unknown | null;
 }
+
+const CLIENT_HELLO_KEYS = ['nonce_c'] as const;
+const SERVER_PROOF_KEYS = ['nonce_s', 'proof_s'] as const;
+const CLIENT_PROOF_KEYS = ['pid', 'proof_c', 'startTime'] as const;
+const HEALTH_OBJECT_KEYS = [
+  'buildIdentity', 'executionProfile', 'protocolVersion', 'runtimeFacts', 'state',
+  'workerGeneration',
+] as const;
 
 /* ------------------------------------------------------------------------- */
 /* Parse results — returned, never thrown                                     */
@@ -392,6 +449,268 @@ export function encodeFailureHeader(requestId: string, workerGeneration: string 
     protocolVersion: PROTOCOL_VERSION, requestId, workerGeneration, status: 'error', reason,
   };
   return JSON.stringify(header);
+}
+
+/* ------------------------------------------------------------------------- */
+/* §4.4 possession-proof handshake — canonical bytes, PINNED-PROVISIONAL       */
+/* ------------------------------------------------------------------------- */
+
+/** §4.3/§4.11.5: `T` is exactly 32 raw CSPRNG bytes, read from `R/token`. **Never serialized
+ *  onto the channel** — §9.1 item 9(h) scans both wire directions for it in four encodings. */
+export const TOKEN_BYTES = 32;
+
+/** §4.4: each nonce is 16 CSPRNG bytes, on the wire as 32 lowercase hex ASCII characters. */
+export const NONCE_BYTES = 16;
+export const NONCE_HEX_CHARS = NONCE_BYTES * 2;
+
+/** §4.4: each proof is the 32-byte HMAC-SHA256 output, on the wire as 64 lowercase hex. */
+export const PROOF_BYTES = 32;
+export const PROOF_HEX_CHARS = PROOF_BYTES * 2;
+
+/**
+ * §4.4's domain separation literals, UTF-8 encoded into the MAC input.
+ *
+ * They are what stops flight 2's proof being replayable as flight 3's: both MACs cover the
+ * same two nonces under the same key, so **without the domain the two proofs would be
+ * byte-identical** and a squatter could echo the server's own proof back as the client's.
+ */
+export const PROOF_DOMAIN_SERVER = 'server';
+export const PROOF_DOMAIN_CLIENT = 'client';
+
+export type ProofDomain = typeof PROOF_DOMAIN_SERVER | typeof PROOF_DOMAIN_CLIENT;
+
+const LOWERCASE_HEX = /^[0-9a-f]*$/;
+
+/** Exactly `chars` lowercase hex. Uppercase is rejected: §4.4 pins the wire form, and
+ *  accepting both would make the recorded canonical bytes ambiguous. */
+export function isLowercaseHexOfLength(value: unknown, chars: number): value is string {
+  return typeof value === 'string' && value.length === chars && LOWERCASE_HEX.test(value);
+}
+
+export function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = Number.parseInt(hex.substr(i * 2, 2), 16);
+  return out;
+}
+
+export function bytesToHex(bytes: Uint8Array): string {
+  let s = '';
+  for (const b of bytes) s += b.toString(16).padStart(2, '0');
+  return s;
+}
+
+/** `LP(x) = u32le(byteLength(x)) || x` — §4.4's length-prefix encoding. */
+function lengthPrefixed(part: Uint8Array): Uint8Array {
+  const out = new Uint8Array(4 + part.length);
+  new DataView(out.buffer).setUint32(0, part.length, true);
+  out.set(part, 4);
+  return out;
+}
+
+/**
+ * §4.4's canonical HMAC input: `LP(domain) || LP(nonce_c) || LP(nonce_s)`.
+ *
+ * **The nonces enter as their 16 RAW bytes, not as their 32 hex characters** — §4.4 says
+ * "decode each nonce to its 16 raw bytes". Feeding the hex text instead would produce a
+ * different MAC that still verifies against itself, so both sides would agree and the
+ * recorded canonical bytes would be wrong. That is why the exact bytes are recorded in the
+ * evidence report rather than merely described.
+ *
+ * **No generation enters either MAC.** §4.4: per-election rotation of `T` is already the
+ * generation discriminator, `workerGeneration` has a different lifecycle, and §3.5 permits no
+ * third identity.
+ *
+ * Length-prefixing is what makes the concatenation unambiguous: without it,
+ * `("server", a, b)` and `("serve", "ra", b)` would produce identical input.
+ */
+export function proofInputBytes(domain: ProofDomain, nonceCHex: string, nonceSHex: string): Uint8Array {
+  if (!isLowercaseHexOfLength(nonceCHex, NONCE_HEX_CHARS)) {
+    throw new TypeError('nonce_c must be 32 lowercase hex characters');
+  }
+  if (!isLowercaseHexOfLength(nonceSHex, NONCE_HEX_CHARS)) {
+    throw new TypeError('nonce_s must be 32 lowercase hex characters');
+  }
+  const parts = [
+    lengthPrefixed(new TextEncoder().encode(domain)),
+    lengthPrefixed(hexToBytes(nonceCHex)),
+    lengthPrefixed(hexToBytes(nonceSHex)),
+  ];
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.length; }
+  return out;
+}
+
+/* ------------------------------------------------------------------------- */
+/* §4.4 prover and verifier — one implementation, used by both sides           */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Compute a flight-2 or flight-3 proof. `token` MUST be the raw 32 bytes of `T`.
+ *
+ * `node:crypto` availability under Bun 1.3.14 is **measured, not assumed** — Stage-A evidence
+ * §12.7 reproduces RFC 4231 Test Case 1 exactly and records `randomBytes(32)` returning 32
+ * bytes. §4.4's "assumed until Stage A measures them" is discharged there.
+ */
+export function computeProof(token: Uint8Array, domain: ProofDomain, nonceCHex: string, nonceSHex: string): string {
+  if (token.length !== TOKEN_BYTES) throw new TypeError(`T must be exactly ${TOKEN_BYTES} bytes`);
+  const mac = createHmac('sha256', token);
+  mac.update(proofInputBytes(domain, nonceCHex, nonceSHex));
+  return mac.digest('hex');
+}
+
+/**
+ * Constant-time verification of a peer's proof.
+ *
+ * **The length check is not defensive padding — it is a call-site obligation §4.4 states and
+ * evidence §12.7 measured.** `timingSafeEqual` *throws* on a length mismatch under this
+ * runtime. A verifier that passed a short proof straight to it would raise an exception
+ * instead of returning false; §4.4 makes every crypto exception connection-fatal, so the peer
+ * would still be refused — but the refusal would travel an exception path shared with our own
+ * defects, and "wrong length" would become indistinguishable from "our code is broken".
+ * Rejecting the wrong decoded length *before* the call keeps a peer error a peer error.
+ *
+ * Returns a boolean and never throws for peer-supplied input: `false` is the only outcome a
+ * bad proof can produce.
+ */
+export function verifyProof(
+  token: Uint8Array,
+  domain: ProofDomain,
+  nonceCHex: string,
+  nonceSHex: string,
+  presented: unknown,
+): boolean {
+  if (!isLowercaseHexOfLength(presented, PROOF_HEX_CHARS)) return false;
+  let expectedHex: string;
+  try {
+    expectedHex = computeProof(token, domain, nonceCHex, nonceSHex);
+  } catch {
+    return false;
+  }
+  const a = hexToBytes(expectedHex);
+  const b = hexToBytes(presented);
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+/** §4.4: 16 CSPRNG bytes as 32 lowercase hex. */
+export function generateNonce(): string {
+  return randomBytes(NONCE_BYTES).toString('hex');
+}
+
+/** §4.11.5: a fresh 32-byte CSPRNG `T`. The election-lock holder is its only writer. */
+export function generateToken(): Uint8Array {
+  return new Uint8Array(randomBytes(TOKEN_BYTES));
+}
+
+/* ------------------------------------------------------------------------- */
+/* §4.4 flight parsing — any missing, duplicate, reordered, oversized, or       */
+/* extra field is connection-fatal                                             */
+/* ------------------------------------------------------------------------- */
+
+export function parseHandshakeClientHello(json: string): ParseResult<HandshakeClientHello> {
+  const obj = parseStrictObject(json);
+  if (!obj.ok) return obj;
+  const keyError = exactKeys(obj.value, CLIENT_HELLO_KEYS);
+  if (keyError !== null) return reject(keyError);
+  const nonceC = obj.value.nonce_c;
+  if (!isLowercaseHexOfLength(nonceC, NONCE_HEX_CHARS)) return reject('nonce_c');
+  return { ok: true, value: { nonce_c: nonceC } };
+}
+
+export function parseHandshakeServerProof(json: string): ParseResult<HandshakeServerProof> {
+  const obj = parseStrictObject(json);
+  if (!obj.ok) return obj;
+  const keyError = exactKeys(obj.value, SERVER_PROOF_KEYS);
+  if (keyError !== null) return reject(keyError);
+  const nonceS = obj.value.nonce_s;
+  const proofS = obj.value.proof_s;
+  if (!isLowercaseHexOfLength(nonceS, NONCE_HEX_CHARS)) return reject('nonce_s');
+  if (!isLowercaseHexOfLength(proofS, PROOF_HEX_CHARS)) return reject('proof_s');
+  return { ok: true, value: { nonce_s: nonceS, proof_s: proofS } };
+}
+
+/** §4.4 flight 3. `startTime` is the adapter's bounded canonical process-start token
+ *  (§4.11.2), carried as an opaque string — this module never interprets it. */
+export function parseHandshakeClientProof(json: string): ParseResult<HandshakeClientProof> {
+  const obj = parseStrictObject(json);
+  if (!obj.ok) return obj;
+  const keyError = exactKeys(obj.value, CLIENT_PROOF_KEYS);
+  if (keyError !== null) return reject(keyError);
+
+  const proofC = obj.value.proof_c;
+  if (!isLowercaseHexOfLength(proofC, PROOF_HEX_CHARS)) return reject('proof_c');
+
+  const pid = obj.value.pid;
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return reject('pid must be a positive integer');
+
+  const startTime = obj.value.startTime;
+  if (typeof startTime !== 'string'
+    || startTime.length < 1
+    || startTime.length > 64
+    || !isAsciiPrintable(startTime)) {
+    return reject('startTime must be 1-64 printable ASCII characters');
+  }
+
+  return { ok: true, value: { proof_c: proofC, pid, startTime } };
+}
+
+export function parseHealthObject(json: string): ParseResult<HealthObject> {
+  const obj = parseStrictObject(json);
+  if (!obj.ok) return obj;
+  const o = obj.value;
+  const keyError = exactKeys(o, HEALTH_OBJECT_KEYS);
+  if (keyError !== null) return reject(keyError);
+
+  if (o.protocolVersion !== PROTOCOL_VERSION) return reject('protocolVersion mismatch');
+  if (typeof o.buildIdentity !== 'string' || o.buildIdentity.length < 1) return reject('buildIdentity');
+  if (!isWorkerGeneration(o.workerGeneration)) return reject('workerGeneration');
+
+  const state = o.state;
+  if (typeof state !== 'string' || !WORKER_STATES.includes(state as WorkerState)) return reject('state');
+
+  // §4.4: `executionProfile` and `runtimeFacts` are JSON null unless `state` is `ready`.
+  // Enforced in both directions — a `ready` health frame with a null profile is exactly the
+  // shape that would let a client send text against an unverified worker.
+  const profile = o.executionProfile;
+  if (state === 'ready') {
+    if (typeof profile !== 'object' || profile === null || Array.isArray(profile)) return reject('executionProfile');
+    if (!hasExactComparedCoreKeys(profile)) return reject('executionProfile key set');
+    if (o.runtimeFacts === null || o.runtimeFacts === undefined) return reject('runtimeFacts required when ready');
+  } else if (profile !== null) {
+    return reject('executionProfile must be null unless state is ready');
+  } else if (o.runtimeFacts !== null) {
+    return reject('runtimeFacts must be null unless state is ready');
+  }
+
+  return {
+    ok: true,
+    value: {
+      protocolVersion: PROTOCOL_VERSION,
+      buildIdentity: o.buildIdentity,
+      workerGeneration: o.workerGeneration,
+      state: state as WorkerState,
+      executionProfile: (profile ?? null) as ComparedCore | null,
+      runtimeFacts: o.runtimeFacts ?? null,
+    },
+  };
+}
+
+export function encodeHandshakeClientHello(nonceC: string): string {
+  return JSON.stringify({ nonce_c: nonceC } satisfies HandshakeClientHello);
+}
+
+export function encodeHandshakeServerProof(nonceS: string, proofS: string): string {
+  return JSON.stringify({ nonce_s: nonceS, proof_s: proofS } satisfies HandshakeServerProof);
+}
+
+export function encodeHandshakeClientProof(proofC: string, pid: number, startTime: string): string {
+  return JSON.stringify({ proof_c: proofC, pid, startTime } satisfies HandshakeClientProof);
+}
+
+export function encodeHealthObject(health: HealthObject): string {
+  return JSON.stringify(health);
 }
 
 /* ------------------------------------------------------------------------- */

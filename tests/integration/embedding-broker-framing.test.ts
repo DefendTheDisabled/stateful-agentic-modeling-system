@@ -41,19 +41,39 @@ import {
 import {
   ConnectionRequestIds,
   MAX_TEXT_CHARS,
+  NONCE_HEX_CHARS,
+  PROOF_DOMAIN_CLIENT,
+  PROOF_DOMAIN_SERVER,
+  PROOF_HEX_CHARS,
   PROTOCOL_VERSION,
+  TOKEN_BYTES,
+  bytesToHex,
+  computeProof,
   decodeUtf8Strict,
   decodeVectorPayload,
   encodeEmbeddingRequest,
   encodeFailureHeader,
+  encodeHandshakeClientHello,
+  encodeHandshakeClientProof,
+  encodeHandshakeServerProof,
+  encodeHealthObject,
   encodeSuccessHeader,
   encodeVectorPayload,
   findDuplicateTopLevelKey,
+  generateNonce,
+  generateToken,
   parseEmbeddingRequest,
   parseEmbeddingRequestBytes,
+  parseHandshakeClientHello,
+  parseHandshakeClientProof,
+  parseHandshakeServerProof,
+  parseHealthObject,
   parseResponseHeader,
+  proofInputBytes,
   sanitizeToCodePointBoundaries,
+  verifyProof,
   type EmbeddingRequest,
+  type HealthObject,
 } from '../../src/embedding/broker/protocol.js';
 import {
   RUNTIME_DEFAULT_SESSION_OPTIONS,
@@ -584,5 +604,181 @@ describe('CP-063 §4.5 — lone surrogates survive the wire, so the A1 path need
     expect(sanitizeToCodePointBoundaries('a\uDE00b')).toBe('ab');
     // CONTROL: a well-formed astral pair must be preserved intact.
     expect(sanitizeToCodePointBoundaries('a\u{1F600}b')).toBe('a\u{1F600}b');
+  });
+});
+
+/* ========================================================================= */
+/* §4.4 possession-proof handshake — schema and canonical bytes              */
+/* ========================================================================= */
+
+/** The same FIXED PUBLISHED TEST VECTORS the evidence harness records. Not a real `T`. */
+const NONCE_C = '000102030405060708090a0b0c0d0e0f';
+const NONCE_S = '101112131415161718191a1b1c1d1e1f';
+const T = new Uint8Array(Array.from({ length: TOKEN_BYTES }, (_, i) => i));
+
+describe('CP-063 §4.4 — canonical HMAC input bytes, PINNED-PROVISIONAL', () => {
+  test('the exact bytes are pinned here, so changing the encoding breaks a test', () => {
+    // Recorded in the Stage-A evidence report. "Pinned" has to mean something operationally:
+    // without this assertion the canonical bytes could drift and only a live handshake with a
+    // peer built from the other revision would notice.
+    expect(bytesToHex(proofInputBytes(PROOF_DOMAIN_SERVER, NONCE_C, NONCE_S))).toBe(
+      '0600000073657276657210000000000102030405060708090a0b0c0d0e0f'
+      + '10000000101112131415161718191a1b1c1d1e1f',
+    );
+    expect(bytesToHex(proofInputBytes(PROOF_DOMAIN_CLIENT, NONCE_C, NONCE_S))).toBe(
+      '06000000636c69656e7410000000000102030405060708090a0b0c0d0e0f'
+      + '10000000101112131415161718191a1b1c1d1e1f',
+    );
+  });
+
+  test('the nonces enter as their 16 RAW bytes, not as their 32 hex characters', () => {
+    // The single most consequential clause in §4.4's encoding, and the one both sides would
+    // agree on if it were implemented wrongly — the MAC would verify against itself while the
+    // recorded canonical bytes were false. 4 + 6 + 4 + 16 + 4 + 16 = 50.
+    const input = proofInputBytes(PROOF_DOMAIN_SERVER, NONCE_C, NONCE_S);
+    expect(input.length).toBe(50);
+    const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
+    expect(view.getUint32(0, true)).toBe(6);    // LP("server")
+    expect(view.getUint32(10, true)).toBe(16);  // LP(nonce_c) — 16, never 32
+    expect(view.getUint32(30, true)).toBe(16);  // LP(nonce_s)
+  });
+
+  test('no generation enters either MAC — §4.4, and §3.5 permits no third identity', () => {
+    // proofInputBytes takes no generation parameter at all, so this is structural. The test
+    // states the property so a later signature change is a deliberate act, not a slip.
+    expect(proofInputBytes.length).toBe(3);
+  });
+
+  test('a malformed nonce is rejected before it can reach the MAC', () => {
+    for (const bad of ['', 'abc', NONCE_C.toUpperCase(), `${NONCE_C}00`, 'zz'.repeat(16)]) {
+      expect(() => proofInputBytes(PROOF_DOMAIN_SERVER, bad, NONCE_S)).toThrow(TypeError);
+      expect(() => proofInputBytes(PROOF_DOMAIN_SERVER, NONCE_C, bad)).toThrow(TypeError);
+    }
+  });
+});
+
+describe('CP-063 §4.4 — prover and verifier', () => {
+  const proofS = computeProof(T, PROOF_DOMAIN_SERVER, NONCE_C, NONCE_S);
+  const proofC = computeProof(T, PROOF_DOMAIN_CLIENT, NONCE_C, NONCE_S);
+
+  test('the pinned proofs for the published vectors', () => {
+    expect(proofS).toBe('ba790a5177b9c5c98f347182f5b04b7ca8be758df22304347a940fc20b416cd2');
+    expect(proofC).toBe('10ea0679418cd79f8e7e2abb0b40d4241d01f7f0c1fff705013aaaab16801324');
+    expect(proofS).toHaveLength(PROOF_HEX_CHARS);
+  });
+
+  test('POSITIVE CONTROL: the verifier accepts what its own prover produced', () => {
+    // Without this, every negative below would pass on a verifier that refuses everything.
+    expect(verifyProof(T, PROOF_DOMAIN_SERVER, NONCE_C, NONCE_S, proofS)).toBe(true);
+    expect(verifyProof(T, PROOF_DOMAIN_CLIENT, NONCE_C, NONCE_S, proofC)).toBe(true);
+  });
+
+  test('domain separation: a server proof does not verify in the client domain', () => {
+    // The concrete attack: without domain separation both MACs cover the same two nonces
+    // under the same key, so a squatter could echo the server's proof back as the client's.
+    expect(proofS).not.toBe(proofC);
+    expect(verifyProof(T, PROOF_DOMAIN_CLIENT, NONCE_C, NONCE_S, proofS)).toBe(false);
+    expect(verifyProof(T, PROOF_DOMAIN_SERVER, NONCE_C, NONCE_S, proofC)).toBe(false);
+  });
+
+  test('possession is what admits: a one-bit-different T is refused', () => {
+    const wrong = new Uint8Array(T);
+    wrong[31] = wrong[31]! ^ 0x01;
+    expect(verifyProof(wrong, PROOF_DOMAIN_SERVER, NONCE_C, NONCE_S, proofS)).toBe(false);
+  });
+
+  test('the transcript is bound, not just the key: swapped nonces are refused', () => {
+    expect(verifyProof(T, PROOF_DOMAIN_SERVER, NONCE_S, NONCE_C, proofS)).toBe(false);
+  });
+
+  test('malformed proofs RETURN false and never throw — timingSafeEqual throws on length', () => {
+    // Evidence §12.7 measured the length-mismatch throw under this runtime. A verifier that
+    // forwarded a short proof to timingSafeEqual would raise instead of refusing, putting a
+    // peer error on the same path as our own defects.
+    for (const bad of ['', 'zz', proofS.slice(0, -1), `${proofS}0`, proofS.toUpperCase(), null, 42, undefined, {}]) {
+      expect(() => verifyProof(T, PROOF_DOMAIN_SERVER, NONCE_C, NONCE_S, bad as unknown)).not.toThrow();
+      expect(verifyProof(T, PROOF_DOMAIN_SERVER, NONCE_C, NONCE_S, bad as unknown)).toBe(false);
+    }
+  });
+
+  test('a wrong-sized T is refused by the prover', () => {
+    expect(() => computeProof(new Uint8Array(31), PROOF_DOMAIN_SERVER, NONCE_C, NONCE_S)).toThrow(TypeError);
+    expect(() => computeProof(new Uint8Array(33), PROOF_DOMAIN_SERVER, NONCE_C, NONCE_S)).toThrow(TypeError);
+  });
+
+  test('generators produce the pinned wire shapes, and fresh values', () => {
+    const a = generateNonce();
+    const b = generateNonce();
+    expect(a).toHaveLength(NONCE_HEX_CHARS);
+    expect(a).toMatch(/^[0-9a-f]+$/);
+    expect(a).not.toBe(b);                        // CSPRNG, not a constant
+    expect(generateToken()).toHaveLength(TOKEN_BYTES);
+    expect(bytesToHex(generateToken())).not.toBe(bytesToHex(generateToken()));
+  });
+});
+
+describe('CP-063 §4.4 — flight schemas are strict in both directions', () => {
+  test('flight 1 is permanently content-free: exactly { nonce_c }', () => {
+    const ok = parseHandshakeClientHello(encodeHandshakeClientHello(NONCE_C));
+    expect(ok.ok).toBe(true);
+
+    // Anything else at all — this is what a squatter is allowed to learn, and it must
+    // stay worthless.
+    expect(parseHandshakeClientHello(JSON.stringify({ nonce_c: NONCE_C, pid: 1 })).ok).toBe(false);
+    expect(parseHandshakeClientHello(JSON.stringify({})).ok).toBe(false);
+    expect(parseHandshakeClientHello(JSON.stringify({ nonce_c: NONCE_C.toUpperCase() })).ok).toBe(false);
+    expect(parseHandshakeClientHello(`{"nonce_c":"${NONCE_C}","nonce_c":"${NONCE_S}"}`).ok).toBe(false);
+  });
+
+  test('flight 2 is exactly { nonce_s, proof_s }', () => {
+    const proofS = computeProof(T, PROOF_DOMAIN_SERVER, NONCE_C, NONCE_S);
+    expect(parseHandshakeServerProof(encodeHandshakeServerProof(NONCE_S, proofS)).ok).toBe(true);
+    expect(parseHandshakeServerProof(JSON.stringify({ nonce_s: NONCE_S })).ok).toBe(false);
+    expect(parseHandshakeServerProof(JSON.stringify({ nonce_s: NONCE_S, proof_s: proofS, extra: 1 })).ok).toBe(false);
+    // A proof of the wrong length is a schema rejection, before any crypto runs.
+    expect(parseHandshakeServerProof(JSON.stringify({ nonce_s: NONCE_S, proof_s: 'ab' })).ok).toBe(false);
+  });
+
+  test('flight 3 is exactly { proof_c, pid, startTime }', () => {
+    const proofC = computeProof(T, PROOF_DOMAIN_CLIENT, NONCE_C, NONCE_S);
+    const ok = parseHandshakeClientProof(encodeHandshakeClientProof(proofC, 4321, 'st-0001'));
+    expect(ok.ok).toBe(true);
+    if (ok.ok) expect(ok.value).toEqual({ proof_c: proofC, pid: 4321, startTime: 'st-0001' });
+
+    expect(parseHandshakeClientProof(JSON.stringify({ proof_c: proofC, pid: 0, startTime: 'x' })).ok).toBe(false);
+    expect(parseHandshakeClientProof(JSON.stringify({ proof_c: proofC, pid: 1.5, startTime: 'x' })).ok).toBe(false);
+    expect(parseHandshakeClientProof(JSON.stringify({ proof_c: proofC, pid: 1, startTime: '' })).ok).toBe(false);
+    expect(parseHandshakeClientProof(JSON.stringify({ proof_c: proofC, pid: 1 })).ok).toBe(false);
+  });
+
+  test('the health object requires a profile exactly when state is ready', () => {
+    const ready: HealthObject = {
+      protocolVersion: PROTOCOL_VERSION,
+      buildIdentity: '0.1.0',
+      workerGeneration: 'a'.repeat(32),
+      state: 'ready',
+      // Reuse the file's existing PROFILE rather than building a second compared core: two
+      // constructions of the same thing drift, and this one is about the health schema.
+      executionProfile: PROFILE,
+      runtimeFacts: { nativeInferenceBuild: { resolution: 'manifest_resolved' } },
+    };
+    expect(parseHealthObject(encodeHealthObject(ready)).ok).toBe(true);
+
+    // A `ready` frame with a null profile is exactly the shape that would let a client send
+    // text against a worker whose profile it never validated.
+    expect(parseHealthObject(encodeHealthObject({ ...ready, executionProfile: null })).ok).toBe(false);
+    expect(parseHealthObject(encodeHealthObject({ ...ready, runtimeFacts: null })).ok).toBe(false);
+
+    // And the converse: a non-ready frame must carry nulls, so "starting with a profile"
+    // cannot masquerade as validated.
+    const starting: HealthObject = {
+      ...ready, state: 'starting', workerGeneration: null, executionProfile: null, runtimeFacts: null,
+    };
+    expect(parseHealthObject(encodeHealthObject(starting)).ok).toBe(true);
+    expect(parseHealthObject(encodeHealthObject({ ...starting, executionProfile: ready.executionProfile })).ok)
+      .toBe(false);
+
+    // There is no `worker_absent` state — §4.4 removed it deliberately.
+    expect(parseHealthObject(JSON.stringify({ ...starting, state: 'worker_absent' })).ok).toBe(false);
   });
 });
