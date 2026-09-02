@@ -1,0 +1,220 @@
+/**
+ * CP-063 Stage A — the `EmbeddingProvider` transport façade, and the frozen `serviceClass` form.
+ *
+ * Authored: Partner-Opus 2026-09-02 (CP-063 Rev 34 + Rev 35/36 dispositions, Stage-A pass 4).
+ * Frozen by: §3.3 (broker state boundary), §4.5 (request schema and the `serviceClass`
+ * decision), §4.6 (all-or-none and the one-event rule), §4.7 (the caller timeout table),
+ * §7.2a (this file's contents), §9.1 items 19, 20, 21.
+ *
+ * ## The `serviceClass` form is DECIDED HERE, and §4.5 requires exactly one of two
+ *
+ * §4.5: *"The current provider interface is `embedQuery` / `embedDocument` /
+ * `embedDocumentBatch`; no call carries service context, and foreground state writes and
+ * background drains both call `embedDocument`. Something must carry the bit. **Freeze one of
+ * two forms at Stage A** — an internal request-context argument on the provider methods, or
+ * separate foreground/background provider façades over one client."*
+ *
+ * **FROZEN: separate foreground/background façades over one shared client.** Three reasons,
+ * in the order that decided it:
+ *
+ * 1. **The context-argument form is not reachable at Stage A without modifying
+ *    `src/types.ts`.** `EmbeddingProvider` is declared there and re-exported by
+ *    `src/index.ts` as public package API; §7.2a states *"Rev 28 expects NO modification to
+ *    any existing SAMS source file"* and names `types.ts` specifically as the surface Rev 27
+ *    wrongly listed. A class may *accept* an extra optional parameter and still satisfy the
+ *    interface structurally — but a caller holding an `EmbeddingProvider`-typed reference
+ *    cannot *pass* it without the declaration widening. The bit would be unreachable through
+ *    the very interface it must travel on. This alone is decisive.
+ * 2. **A class carried by the instance cannot be forgotten; an optional argument defaults
+ *    silently.** The failure §4.5 exists to prevent is foreground and background arriving
+ *    *"indistinguishable to the supervisor."* An omitted optional argument reproduces exactly
+ *    that, with no type error and no runtime signal. Obtaining a façade requires naming a
+ *    class, so the omission has no expression.
+ * 3. **Phase D's wiring becomes provider *selection*, not a call-shape change.** §4.5:
+ *    *"Either is a change to the provider interface, not to the callers' logic."* Selecting
+ *    which façade a construction site receives is a smaller and more auditable Phase-D diff
+ *    than threading a context value through every producer in §2.4.
+ *
+ * **What would reverse it.** A Phase-D call site that must switch class *per call* on one
+ * logical provider handle — so that selection at wiring time cannot express the requirement.
+ * Then the context-argument form is right, and it needs its own authorization for the
+ * `src/types.ts` amendment. No such site is known in §2.4's seven producers: each is a
+ * distinct construction context.
+ *
+ * ## This façade prefixes NOTHING, and that is the incumbent's contract
+ *
+ * `NomicEmbeddingProvider.embedDocument` prepends `search_document: ` **internally**
+ * (`write/embedding.ts:884`, and its own doc comment: *"callers pass raw text"*). The worker
+ * calls that same method, so the prefix is applied in the worker's provider. A façade that
+ * prefixed would double-prefix every document and change every vector — silently, since the
+ * result is still a finite normalized 768-vector. The prefixes are pinned in the compared
+ * core (`queryPrefix`/`documentPrefix`) precisely so the two sides cannot disagree about who
+ * applies them.
+ *
+ * ## A one-item batch is routed as a SCALAR document, and this is parity-critical
+ *
+ * The incumbent's `embedDocumentBatch` opens with
+ * `if (texts.length === 1) return [await this.embedDocument(texts[0])];`
+ * (`write/embedding.ts:911`). Under CPU/q8 the scalar and batch paths are **not** bitwise
+ * equal — measured 18 of 18 divergent at evidence §13, and the compared core records the
+ * property as `batchCompositionDependent`. Routing a one-item call to `document_batch` would
+ * therefore return *different vectors than SAMS produces today* for the same input. This is
+ * not an optimization; it is what keeps the façade faithful to the path A1 proved.
+ *
+ * ## Client purity (§9.1 item 21)
+ *
+ * *"the client path — `client.ts`, `provider.ts`, `execution-profile.ts`, `availability.ts`
+ * and transitive imports — loads no `write/embedding.ts`, Transformers, ORT, or model code
+ * and acquires no realm guard."* Nothing here names a model module, and §7.2a adds that this
+ * file *"does not acquire a CP-062 realm guard; only the worker is a model-owning provider."*
+ * The `EmbeddingProvider` shape is declared structurally below rather than imported from
+ * `src/types.ts`, so this module's import closure stays inside the broker area.
+ */
+
+import type { AvailabilitySeam } from './availability.js';
+import type { BrokerClient } from './client.js';
+import type { ComparedCore } from './execution-profile.js';
+import { MAX_BATCH_ITEMS, type ServiceClass } from './protocol.js';
+
+/* ------------------------------------------------------------------------- */
+/* The interface, declared structurally                                       */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The exact shape of `src/types.ts`'s `EmbeddingProvider`, restated here.
+ *
+ * Deliberately **not** `import type { EmbeddingProvider } from '../../types.js'`. A type-only
+ * import is erased at runtime, so it would not affect the runtime census — but the *static*
+ * import closure §9.1 items 7/21 assert is computed from specifier nodes, and `types.ts`
+ * would enter it. Keeping the broker's declared surface inside the broker area is what makes
+ * the purity property hold by construction rather than by the accident of what `types.ts`
+ * happens to import today.
+ *
+ * A structural restatement can drift from its original. `embedding-broker-producer-census`
+ * asserts this shape against the real declaration, so drift fails a test rather than
+ * compiling.
+ */
+export interface BrokerProviderSurface {
+  embedDocument(text: string): Promise<Float32Array | null>;
+  embedQuery(text: string): Promise<Float32Array | null>;
+  embedDocumentBatch(texts: string[]): Promise<(Float32Array | null)[]>;
+  readonly dimensions: number;
+  readonly modelId: string;
+}
+
+/* ------------------------------------------------------------------------- */
+/* The façade                                                                 */
+/* ------------------------------------------------------------------------- */
+
+export class BrokerEmbeddingProvider implements BrokerProviderSurface {
+  private readonly client: BrokerClient;
+  private readonly availability: AvailabilitySeam;
+
+  /**
+   * The one bit §4.5 requires, carried by the instance.
+   *
+   * `readonly` and set once at construction: there is no setter, so nothing downstream can
+   * reclassify a façade after a call site has been wired to it.
+   */
+  readonly serviceClass: ServiceClass;
+
+  /**
+   * Reported from the profile the client will *require*, not from a peer's answer.
+   *
+   * `EmbeddingProvider` exposes `dimensions` and `modelId` synchronously, before any
+   * connection exists, so they cannot be read from a live worker. Reporting the expected
+   * compared core is honest rather than a guess: §4.4 makes the client refuse any peer whose
+   * `executionProfile` is not exact-equal, so a vector this façade returns was produced under
+   * exactly this profile or was never returned at all.
+   */
+  readonly dimensions: number;
+  readonly modelId: string;
+
+  constructor(client: BrokerClient, serviceClass: ServiceClass, availability: AvailabilitySeam) {
+    this.client = client;
+    this.serviceClass = serviceClass;
+    this.availability = availability;
+    const profile: ComparedCore = client.expectedProfile();
+    this.dimensions = profile.dimensions;
+    this.modelId = profile.model;
+  }
+
+  async embedQuery(text: string): Promise<Float32Array | null> {
+    const result = await this.client.embed({
+      kind: 'query',
+      texts: [text],
+      serviceClass: this.serviceClass,
+    });
+    return result[0] ?? null;
+  }
+
+  async embedDocument(text: string): Promise<Float32Array | null> {
+    const result = await this.client.embed({
+      kind: 'document',
+      texts: [text],
+      serviceClass: this.serviceClass,
+    });
+    return result[0] ?? null;
+  }
+
+  async embedDocumentBatch(texts: string[]): Promise<(Float32Array | null)[]> {
+    // Incumbent behaviour, preserved exactly (`write/embedding.ts:910-911`).
+    //
+    // The empty case is NOT a failure: there was nothing to embed, no wire request is
+    // written, and **no availability event is emitted**. Emitting one here would report the
+    // broker unavailable on a call that succeeded vacuously.
+    if (texts.length === 0) return [];
+
+    // Parity-critical: see the module note. A one-item batch is the scalar path.
+    if (texts.length === 1) return [await this.embedDocument(texts[0]!)];
+
+    if (texts.length > MAX_BATCH_ITEMS) {
+      // §4.5 bounds `document_batch` at 1-128 items, and the guard belongs HERE rather than
+      // on the wire. `encodeEmbeddingRequest` is `JSON.stringify` and validates nothing, so
+      // an over-length batch would be written and could exceed §4.6's 2 MiB request cap —
+      // which is **connection-fatal**, failing every other outstanding request on the
+      // connection, instead of yielding one correlatable `invalid_request`. Refusing locally
+      // keeps an ordinary caller mistake from becoming a transport failure.
+      //
+      // The incumbent instead clamps to the first 128 and returns the SHORTER array
+      // (`write/embedding.ts:930-932`). A same-length all-null is the safer degradation:
+      // all-null already means FTS-only/pending at every SAMS call site (§4.6), whereas a
+      // short array silently drops the tail with no signal.
+      this.availability.emit('invalid_request');
+      return texts.map(() => null);
+    }
+
+    return this.client.embed({
+      kind: 'document_batch',
+      texts,
+      serviceClass: this.serviceClass,
+    });
+  }
+}
+
+/* ------------------------------------------------------------------------- */
+/* The pair, over one client                                                  */
+/* ------------------------------------------------------------------------- */
+
+export interface BrokerProviderPair {
+  readonly foreground: BrokerEmbeddingProvider;
+  readonly background: BrokerEmbeddingProvider;
+}
+
+/**
+ * Both façades over **one** client — which is what §4.5's second form specifies.
+ *
+ * One client means one discovery, one handshake, one validated generation and one connection
+ * shared by both classes. Two clients would mean two handshakes and two pre-handshake slots
+ * against §4.4's cap of sixteen, and would let the two classes observe different generations
+ * — a state §4.6's generation echo exists to make impossible on a single connection.
+ */
+export function createBrokerProviders(
+  client: BrokerClient,
+  availability: AvailabilitySeam,
+): BrokerProviderPair {
+  return {
+    foreground: new BrokerEmbeddingProvider(client, 'foreground', availability),
+    background: new BrokerEmbeddingProvider(client, 'background', availability),
+  };
+}

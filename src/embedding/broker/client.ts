@@ -167,6 +167,18 @@ export class BrokerClient {
     return this.observedBuildIdentity;
   }
 
+  /**
+   * The compared core this client requires of any peer (§3.5.1).
+   *
+   * Exposed so `provider.ts` reports `dimensions`/`modelId` from the **same** value the
+   * handshake gate compares, rather than from a second copy that could drift from it. A
+   * façade that advertised one profile while the client enforced another would misdescribe
+   * every vector it returned.
+   */
+  expectedProfile(): ComparedCore {
+    return this.config.expectedProfile;
+  }
+
   /** The generation this client validated, for tests and for §4.6's echo check. */
   validatedGeneration(): string | null {
     return this.connection?.validatedGeneration ?? null;
