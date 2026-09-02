@@ -14,7 +14,16 @@
  *   cycle §4.11.5 names as the control that a crash-only test would pass while the defect
  *   remained;
  * - **item 18** — outstanding work expiring across a simulated suspend;
- * - **item 8, DD-10 half** — no successor elected when descendant death was not verified.
+ * - **item 8, DD-10 half** — no successor elected when descendant death was not verified;
+ * - **item 8, §4.9 idle DECISION RULE** (Rev 38) — `waitForIdle`'s request-based test, driven
+ *   directly against an {@link IdleObservable} because the rule is decidable without an OS.
+ *   **What this covers and what it does not:** it proves the rule — both conjuncts, their
+ *   interaction, the stop signal, and (via a throwing stub) that connection state is not
+ *   consulted at all. It does **not** prove the two *inputs* are maintained correctly: that
+ *   `lastAcceptedMs` advances exactly at `queue.admit` and that `parentTexts` tracks
+ *   outstanding parents is asserted at the source, not yet driven through a real request.
+ *   Reading this as closing item 8's idle-exit clause would be the composite-from-parts
+ *   overclaim §4.2a records Revs 26/27 making.
  *
  * **What is NOT here, and must not be read as covered.** Every arm requiring *real process
  * trees or a real OS lock primitive*: item 13's crash-while-holding-the-lock arm (which A0
@@ -55,6 +64,7 @@ import {
   writeSupervisorExit,
 } from '../../src/embedding/broker/failure-record.js';
 import { BrokerQueue } from '../../src/embedding/broker/queue.js';
+import { waitForIdle, type IdleObservable } from '../../src/embedding/broker/supervisor.js';
 
 let root: string;
 beforeAll(() => { root = mkdtempSync(join(tmpdir(), 'cp063-lifecycle-')); });
@@ -565,5 +575,156 @@ describe('CP-063 §9.1 item 8 — one supervisor per election, and per-generatio
 
     expect(new Set(endpoints).size).toBe(3);
     expect(new Set(tokens).size).toBe(3);
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* §4.9 idle shutdown — REQUEST-based (Rev 38)                                */
+/* ------------------------------------------------------------------------- */
+
+/** Let the poll loop iterate in real time; the decision clock is virtual and separate. */
+const tick = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+/**
+ * An {@link IdleObservable} that provides EXACTLY the two facts and throws on anything else.
+ *
+ * This is the arm for *"regardless of open connections"*. §4.9's decision was changed from
+ * connection-count sampling to request-based, and the strongest available statement of that
+ * is not an assertion about a count \u2014 it is that the function cannot reach a count at all.
+ * A plain object literal would leave a re-added `admittedConnectionCount()` read failing only
+ * where some other arm happened to notice; this makes the read itself the failure.
+ */
+const strictObservable = (
+  outstanding: () => number,
+  accepted: () => number,
+): IdleObservable => new Proxy({} as IdleObservable, {
+  get(_target, property): unknown {
+    if (property === 'outstandingParentCount') return outstanding;
+    if (property === 'lastAcceptedAtMs') return accepted;
+    throw new Error(`waitForIdle read an unexpected property: ${String(property)}`);
+  },
+});
+
+describe('§4.9 idle is request-based (item 8, Rev 38)', () => {
+  const WINDOW = 500;
+
+  /**
+   * **`waitForIdle` unrefs its poll timer, so a caller driving it in isolation must hold the
+   * event loop open itself.** Measured the hard way: without this the first arm hung
+   * indefinitely rather than failing, because once `tick()` resolved the unref'd poll timer
+   * was the only thing scheduled and Bun's loop had no reason to stay alive.
+   *
+   * The unref is **correct in production** and is not changed here — §4.9's endpoint is what
+   * holds the supervisor's loop open, and the comment at the unref says exactly why a
+   * supervisor whose endpoint has already closed must not be kept alive by its own poll. What
+   * the hang exposes is a real property of the seam: this function is only drivable in
+   * isolation by a caller that supplies the liveness the endpoint normally supplies.
+   */
+  let keepalive: ReturnType<typeof setInterval> | null = null;
+  beforeAll(() => { keepalive = setInterval(() => { /* hold the loop */ }, 5); });
+  afterAll(() => { if (keepalive !== null) clearInterval(keepalive); });
+
+  test('exits once the window passes with nothing outstanding and nothing accepted', async () => {
+    let clock = 1_000_000;
+    const accepted = clock;
+    let done = false;
+
+    const waiting = waitForIdle(strictObservable(() => 0, () => accepted), {
+      idleShutdownMs: WINDOW,
+      idlePollMs: 2,
+      nowMs: () => clock,
+    }).then(() => { done = true; });
+
+    await tick(20);
+    expect(done).toBe(false);          // the window has not passed on the VIRTUAL clock
+
+    clock += WINDOW + 1;
+    await waiting;
+    expect(done).toBe(true);
+  });
+
+  test('does NOT exit while a parent is outstanding, however long past the window', async () => {
+    // The mid-dispatch guard. A custody window is 126,000 ms — far longer than any plausible
+    // idle window — so a time-only rule would abandon a long batch the client still awaits.
+    let clock = 1_000_000;
+    const accepted = clock;
+    let outstanding = 1;
+    let done = false;
+
+    const waiting = waitForIdle(strictObservable(() => outstanding, () => accepted), {
+      idleShutdownMs: WINDOW,
+      idlePollMs: 2,
+      nowMs: () => clock,
+    }).then(() => { done = true; });
+
+    clock += WINDOW * 100;             // wildly past the window
+    await tick(30);
+    expect(done).toBe(false);
+
+    // …and the CONFUSABLE POSITIVE: the only thing holding it was the outstanding parent, so
+    // releasing that must release the wait. Without this half, a `waitForIdle` that never
+    // returned at all would pass the assertion above.
+    outstanding = 0;
+    await waiting;
+    expect(done).toBe(true);
+  });
+
+  test('does NOT exit while dispatches keep being accepted, with nothing outstanding', async () => {
+    // The request-based property itself: zero outstanding is NOT idle if work keeps arriving.
+    // Under the old connection-count rule this supervisor would also have stayed alive, but
+    // only incidentally — because a connection was open. Here nothing is open at all.
+    let clock = 1_000_000;
+    let accepted = clock;
+    let done = false;
+
+    const waiting = waitForIdle(strictObservable(() => 0, () => accepted), {
+      idleShutdownMs: WINDOW,
+      idlePollMs: 2,
+      nowMs: () => clock,
+    }).then(() => { done = true; });
+
+    for (let i = 0; i < 5; i += 1) {
+      clock += WINDOW - 1;
+      accepted = clock;                // a dispatch accepted just before the window elapsed
+      await tick(10);
+      expect(done).toBe(false);
+    }
+
+    clock += WINDOW + 1;               // now let it go quiet
+    await waiting;
+    expect(done).toBe(true);
+  });
+
+  test('stopSignal abandons the loop before the window elapses', async () => {
+    let clock = 1_000_000;
+    let resolveStop: () => void = () => {};
+    const stopSignal = new Promise<void>((resolve) => { resolveStop = resolve; });
+    let done = false;
+
+    const waiting = waitForIdle(strictObservable(() => 3, () => clock), {
+      idleShutdownMs: WINDOW,
+      idlePollMs: 2,
+      nowMs: () => clock,
+      stopSignal,
+    }).then(() => { done = true; });
+
+    await tick(20);
+    expect(done).toBe(false);          // three parents outstanding: nothing else would release it
+
+    resolveStop();
+    await waiting;
+    expect(done).toBe(true);
+  });
+
+  test('CALIBRATION — the strict observable really does reject any other property', () => {
+    // If this throws nothing, every arm above is asserting over an ordinary object and the
+    // "cannot reach a connection count" claim is vacuous.
+    const observable = strictObservable(() => 0, () => 0);
+    expect(() => (observable as unknown as { admittedConnectionCount: () => number })
+      .admittedConnectionCount()).toThrow('unexpected property');
+    // …and the two legitimate reads must NOT throw, or the arms above would pass for the
+    // wrong reason (a rejection that fires on everything proves nothing about the two).
+    expect(observable.outstandingParentCount()).toBe(0);
+    expect(observable.lastAcceptedAtMs()).toBe(0);
   });
 });

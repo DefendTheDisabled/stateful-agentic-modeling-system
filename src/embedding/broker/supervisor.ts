@@ -292,9 +292,20 @@ export class Supervisor {
   private draining = false;
   private dispatching = false;
 
+  /**
+   * When this supervisor last ACCEPTED a dispatch (§4.9 idle, Rev 38).
+   *
+   * Seeded at construction rather than left null, so a generation that is elected and then
+   * never used idles out on the same clock as one that served and went quiet. A null-means-
+   * never-served encoding would need a second branch in {@link waitForIdle} whose only
+   * behaviour is the one the seed already gives.
+   */
+  private lastAcceptedMs: number;
+
   constructor(config: SupervisorConfig, deps: SupervisorDependencies) {
     this.config = config;
     this.deps = deps;
+    this.lastAcceptedMs = deps.nowMs();
     this.queue = new BrokerQueue({
       globalCap: config.globalCap ?? QUEUE_GLOBAL_DEPTH_CAP,
       foregroundReservation: config.foregroundReservation ?? QUEUE_FOREGROUND_RESERVATION,
@@ -392,6 +403,28 @@ export class Supervisor {
     let n = 0;
     for (const c of this.connections.values()) if (c.phase === 'admitted') n += 1;
     return n;
+  }
+
+  /**
+   * §4.9 idle observation (Rev 38): when a dispatch was last accepted, and whether any
+   * accepted parent is still unresolved.
+   *
+   * Both are needed and neither is sufficient. Time-since-acceptance alone would exit in the
+   * middle of a long batch — one 126,000 ms custody window is far longer than any plausible
+   * idle window — abandoning work the client is still waiting on. Outstanding-count alone is
+   * the connection-count reading under a different name: it goes to zero the instant the last
+   * request settles, so it says nothing about *quiet*.
+   *
+   * `parentTexts` is the right outstanding predicate because it is the map both settlement
+   * routes delete from — {@link complete} and {@link settle} — so it cannot report work that
+   * has already been answered.
+   */
+  lastAcceptedAtMs(): number {
+    return this.lastAcceptedMs;
+  }
+
+  outstandingParentCount(): number {
+    return this.parentTexts.size;
   }
 
   /* ----------------------------------------------------------------------- */
@@ -614,6 +647,15 @@ export class Supervisor {
       await this.fail(connection, request.requestId, 'queue_full');
       return;
     }
+
+    // §4.9 idle (Rev 38): the acceptance clock advances HERE — after admission, not on
+    // connect and not on every inbound frame. `receivedAt` rather than a fresh read, so the
+    // expiry clock and the idle clock cannot disagree about when this request arrived.
+    //
+    // A `queue_full` rejection deliberately does not advance it: a refused request is not
+    // accepted work, and a queue deep enough to refuse necessarily has parents outstanding,
+    // which the second conjunct of {@link waitForIdle}'s test already holds the supervisor on.
+    this.lastAcceptedMs = receivedAt;
 
     this.parentTexts.set(parentId, {
       connectionId: connection.id,
@@ -1093,33 +1135,72 @@ export async function runSupervisor(
 }
 
 /**
- * Resolve once the supervisor has had no connections for the idle window (§4.9).
+ * Resolve once the supervisor has had no accepted dispatch for the idle window (§4.9).
  *
- * **Idleness is sampled from connection counts, and the limit is recorded rather than
- * papered over.** A client that holds an admitted connection open indefinitely without
- * sending work keeps this supervisor alive. That is the conservative direction — the cost is
- * a resident model, never a lost request — but it is not the only reading of §4.9, and the
- * CP does not say which it means. Queued at Rev 38 rather than decided here.
+ * ## Idle is REQUEST-based, not connection-based (Principal's decision, Rev 38)
  *
- * The counter-based check also carries an inherent race: a request may arrive between the
- * final sample and `stop()`. §4.3 already answers it — the client finds an unreachable
- * endpoint, discovery returns `no_supervisor`, and it elects a fresh generation.
+ * §4.9 says *"After a bounded idle period with no requests, the supervisor stops the worker
+ * and exits, releasing the model allocation"* — **with no requests**, not with no
+ * connections. Through pass 9 this sampled `admittedConnectionCount + pendingConnectionCount`,
+ * which made one client holding an admitted connection open indefinitely enough to pin a
+ * resident model forever. That reading was recorded as a limitation and queued (§24.10 item
+ * 7) rather than chosen; it is now decided against.
+ *
+ * The consequence is deliberate and is what §4.3 already handles: a client with an open
+ * connection to a supervisor that idle-exits observes the endpoint vanish, discovery returns
+ * `no_supervisor` — the pair having been removed by the compare-and-remove above — and it
+ * elects a fresh generation on its next request. **The cost is one cold start on a stale
+ * connection; the cost of the old reading was an unbounded resident model.**
+ *
+ * ## Why the test has two conjuncts
+ *
+ * Time-since-acceptance **alone** would exit mid-dispatch: the custody window (126,000 ms) is
+ * far longer than any plausible idle window, so a long batch would cross it while the client
+ * is still waiting. `outstandingParentCount() === 0` **alone** is the connection reading
+ * wearing a new name — it drops to zero the moment the last request settles and says nothing
+ * about quiet. Both together mean *nothing in flight, and nothing accepted recently*.
+ *
+ * The supervisor owns the acceptance clock rather than this loop tracking its own
+ * `idleSince`: two clocks for one fact can disagree, and the one that matters is the one
+ * advanced at the admission site.
+ *
+ * The inherent race is unchanged and still answered by §4.3: a request may arrive between the
+ * final sample and `stop()`, and that client finds an unreachable endpoint and re-elects.
+ *
+ * ## Why it takes {@link IdleObservable} rather than a `Supervisor`
+ *
+ * This function needs exactly two facts, and naming them is what makes the decision rule
+ * drivable without an OS — the move `parseSupervisorArguments` and `mapElectionOutcome` were
+ * both extracted for. Taking a whole `Supervisor` would mean the only way to reach this
+ * logic is to stand up a channel, a token record and a worker host, so a wrong comparison
+ * here would be discoverable only through a process arm whose failure could equally well be
+ * a spawn problem. `Supervisor` satisfies the interface structurally; nothing at the call
+ * site changes.
  */
-async function waitForIdle(supervisor: Supervisor, options: RunSupervisorOptions): Promise<void> {
+export interface IdleObservable {
+  /** Parents accepted and not yet resolved by either settlement route. */
+  outstandingParentCount(): number;
+  /** When a dispatch was last accepted, on the same clock `options.nowMs` reads. */
+  lastAcceptedAtMs(): number;
+}
+
+export async function waitForIdle(
+  supervisor: IdleObservable,
+  options: RunSupervisorOptions,
+): Promise<void> {
   const windowMs = options.idleShutdownMs ?? SUPERVISOR_IDLE_SHUTDOWN_MS;
   const pollMs = options.idlePollMs ?? Math.max(1, Math.floor(windowMs / 10));
   const nowMs = options.nowMs ?? Date.now;
 
-  let idleSince: number | null = nowMs();
   let stopped = false;
   void options.stopSignal?.then(() => { stopped = true; });
 
   for (;;) {
     if (stopped) return;
-    const live = supervisor.admittedConnectionCount() + supervisor.pendingConnectionCount();
-    if (live > 0) idleSince = null;
-    else if (idleSince === null) idleSince = nowMs();
-    else if (nowMs() - idleSince >= windowMs) return;
+    if (
+      supervisor.outstandingParentCount() === 0
+      && nowMs() - supervisor.lastAcceptedAtMs() >= windowMs
+    ) return;
 
     await new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, pollMs);
