@@ -63,6 +63,24 @@ export const EXIT_TERMINAL_GUARD = 70;
  *  supervisor can tell a clean stop from a terminal-realm stop (§4.11.5's exit classes). */
 export const EXIT_WORKER_CLEAN = 0;
 
+/**
+ * The exit code a **monitor** passes to `TerminateJobObject` when force-terminating a hung
+ * supervisor's whole tree (§4.11.2, §4.11.3 step 2).
+ *
+ * **The value is an attribution device, not a status.** §4.11.2 records that A0's decisive
+ * measurement was the terminated process exiting with *"exit code 42 — the exact code the
+ * monitor passed"*, and that this *"is a causal link rather than a coincidence, and it is what
+ * makes this a monitor mechanism rather than an observation."* A distinctive code is therefore
+ * what lets an observer tell "the monitor killed this tree" from "the tree died on its own",
+ * which is precisely the confusion a repair arm must not fall into.
+ *
+ * Distinct from {@link EXIT_TERMINAL_GUARD} (70) and {@link EXIT_WORKER_CLEAN} (0), and clear
+ * of 1, so no ordinary crash or clean stop can be mistaken for a monitor termination.
+ *
+ * PROVISIONAL, like every Stage-A constant here.
+ */
+export const TREE_TERMINATION_EXIT_CODE = 71;
+
 /* ------------------------------------------------------------------------- */
 /* §4.7's affine batch timeout, reproduced                                    */
 /* ------------------------------------------------------------------------- */

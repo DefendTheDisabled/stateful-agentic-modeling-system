@@ -66,6 +66,11 @@
  * does not carry it.
  */
 
+import { TREE_TERMINATION_EXIT_CODE } from './constants.js';
+// The custody **interface** module, never a binding module (§7.2a). This keeps `monitor.ts`
+// platform-neutral: `adapter.ts`'s `selectCustodyBackend()` is what refuses an unsupported
+// platform, and nothing here acquires an FFI import.
+import type { CustodyBackend } from './custody-backend.js';
 import type { DiscoveryFailure, ProbeFn } from './discovery.js';
 import { withGenerationPair } from './discovery.js';
 import type { AclVerifier } from './failure-record.js';
@@ -120,6 +125,96 @@ export interface MonitorTreeOps {
     readonly deathVerified: boolean;
     readonly detail?: string;
   }>;
+}
+
+/**
+ * The REAL {@link MonitorTreeOps}, over the platform custody backend.
+ *
+ * This is the implementation the interface's own note describes — *"consumes
+ * `custody-backend.ts` (`deriveTreeAddress` → `openTreeByAddress` → `terminate`), and never a
+ * binding module directly."* It takes the {@link CustodyBackend} **interface**, so this module
+ * acquires no binding import and stays platform-neutral; `adapter.ts`'s
+ * `selectCustodyBackend()` is what refuses an unsupported platform.
+ *
+ * **Until this existed, `monitor.ts`'s destructive half was injected in every test**, and
+ * evidence §18.7 carried the standing caveat that item 9's chain *"reaches admission and
+ * descriptor parity, not termination."* This is what closes that gap: the same decision
+ * sequence, driven against real process trees.
+ *
+ * ## `treeLiveness` — why job-object existence is the liveness question on Windows
+ *
+ * The outer job is created by the electing client, its handle duplicated into the supervisor,
+ * and the client's own handle closed (§4.11.1a steps 1-6), so **the supervisor is the sole
+ * handle owner**. When it dies, the last handle closes, `KILL_ON_JOB_CLOSE` fires, and the
+ * kernel destroys the named object — after which `openTreeByAddress` reports `tree_not_found`.
+ * So "the named job still exists" *is* "the tree is still alive" under this topology, and it
+ * needs no PID, which is exactly §4.11.2's requirement that termination never address a
+ * remembered PID.
+ *
+ * **The honest limit**, stated because it is the kind of thing that silently decays: this
+ * infers liveness from the custody object rather than enumerating live processes. It is sound
+ * *because* of the handle-ownership choreography above; an implementation that let any other
+ * process hold an outer-job handle would break the inference without breaking a test.
+ *
+ * **The monitor's own probe must not become the thing keeping the tree alive**, so every
+ * successful open is disposed before returning — including on the failure paths.
+ */
+export function createCustodyTreeOps(backend: CustodyBackend): MonitorTreeOps {
+  return {
+    async treeLiveness(runtimeDirectory: string): Promise<'alive' | 'dead' | 'unavailable'> {
+      const address = await backend.deriveTreeAddress(runtimeDirectory);
+      // The address could not even be derived: the question is unanswered, NOT answered "no".
+      // Collapsing this into `dead` would elect a successor beside a possibly-live tree.
+      if (!address.ok) return 'unavailable';
+
+      const opened = await backend.openTreeByAddress(address.value);
+      if (!opened.ok) {
+        return opened.failure.reason === 'tree_not_found' ? 'dead' : 'unavailable';
+      }
+      // Opened — so a handle owner survives. Release ours immediately: holding it would keep
+      // the job object alive and make every later probe report `alive` regardless of truth.
+      await opened.value.dispose();
+      return 'alive';
+    },
+
+    async terminateTree(runtimeDirectory: string): Promise<{
+      readonly terminated: boolean;
+      readonly deathVerified: boolean;
+      readonly detail?: string;
+    }> {
+      const address = await backend.deriveTreeAddress(runtimeDirectory);
+      if (!address.ok) {
+        return { terminated: false, deathVerified: false, detail: `address: ${address.failure.reason}` };
+      }
+
+      const opened = await backend.openTreeByAddress(address.value);
+      if (!opened.ok) {
+        return { terminated: false, deathVerified: false, detail: `open: ${opened.failure.reason}` };
+      }
+
+      try {
+        const killed = await opened.value.terminate(TREE_TERMINATION_EXIT_CODE);
+        if (killed.ok) return { terminated: true, deathVerified: true };
+
+        // **The two fields are kept distinct, and this is the branch that needs them.**
+        // §4.11.2: *"a setter's return value is not evidence"* — an A0 probe reported custody
+        // that had never been configured. `termination_unverified` is the backend saying the
+        // terminate call went through but the job did NOT report zero live processes; that is
+        // `terminated` without `deathVerified`, and §4.11.3 turns it into
+        // `repair_incomplete` with NO successor started (DD-10). Any other failure means the
+        // termination itself did not happen. Collapsing the two would let an unverified death
+        // license a replacement — the two-live-model-owners case §4.11.3 forbids.
+        const unverified = killed.failure.reason === 'termination_unverified';
+        return {
+          terminated: unverified,
+          deathVerified: false,
+          detail: `terminate: ${killed.failure.reason}`,
+        };
+      } finally {
+        await opened.value.dispose();
+      }
+    },
+  };
 }
 
 /* ------------------------------------------------------------------------- */
