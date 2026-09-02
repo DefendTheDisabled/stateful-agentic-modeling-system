@@ -782,6 +782,35 @@ export function decodeVectorPayload(bytes: Uint8Array, itemCount: number, dimens
  * a newer request bearing a recycled id. That makes "retired" a permanent state, so this
  * registry keeps every id it has ever seen rather than only the live ones.
  */
+/**
+ * Permissively recover a `requestId` from a frame that FAILED strict parsing, for the sole
+ * purpose of correlating the rejection back to the caller.
+ *
+ * This is deliberately not a parse and grants the frame nothing — the request is still
+ * rejected as `invalid_request`. It exists because a rejection the peer cannot correlate is
+ * indistinguishable from no answer at all.
+ *
+ * The recovered value is re-validated against §4.5's own bound (1–64 printable ASCII) before
+ * it is echoed, so a malformed frame cannot use this path to reflect arbitrary bytes back
+ * across the boundary.
+ *
+ * **It lives here rather than in `worker.ts`, and that placement is normative.** §7.2a
+ * assigns this module *"strict parsing and bounds; original-ID correlation for recoverable
+ * rejections"*. Both wire boundaries need it — §4.5 states the rule for the worker and §9.1
+ * item 4 tests it at the client↔supervisor boundary — and `supervisor.ts` **cannot** import
+ * `worker.ts` to get it: that module statically imports CP-062's health and guard modules,
+ * which would place them in the supervisor's closure and fail §9.1 items 7 and 21's module
+ * census. One implementation, in the module the CP names, is what keeps the two boundaries
+ * from drifting apart.
+ */
+export function recoverRequestId(bytes: Uint8Array): string | null {
+  // Lossy decoding is acceptable here and nowhere else: the frame is already rejected, and
+  // the only question is which outstanding request to answer.
+  const text = Buffer.from(bytes).toString('utf8').slice(0, 4096);
+  const m = /"requestId"\s*:\s*"([\x20-\x7e]{1,64})"/.exec(text);
+  return m === null ? null : m[1]!;
+}
+
 export class ConnectionRequestIds {
   private readonly issued = new Set<string>();
   private readonly retired = new Set<string>();

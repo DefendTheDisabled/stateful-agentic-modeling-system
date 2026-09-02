@@ -56,6 +56,7 @@ import {
   encodeSuccessHeader,
   encodeVectorPayload,
   parseEmbeddingRequestBytes,
+  recoverRequestId,
   type EmbeddingRequest,
   type FailureReason,
 } from './protocol.js';
@@ -189,26 +190,6 @@ export async function dispatch(provider: ModelProvider, request: EmbeddingReques
   }
 
   return { kind: 'ok', vectors: produced as Float32Array[] };
-}
-
-/**
- * Permissively recover a `requestId` from a frame that FAILED strict parsing, for the sole
- * purpose of correlating the rejection back to the caller.
- *
- * This is deliberately not a parse and grants the frame nothing — the request is still
- * rejected as `invalid_request`. It exists because a rejection the peer cannot correlate is
- * indistinguishable from no answer at all.
- *
- * The recovered value is re-validated against §4.5's own bound (1–64 printable ASCII) before
- * it is echoed, so a malformed frame cannot use this path to reflect arbitrary bytes back
- * across the boundary.
- */
-export function recoverRequestId(bytes: Uint8Array): string | null {
-  // Lossy decoding is acceptable here and nowhere else: the frame is already rejected, and
-  // the only question is which outstanding request to answer.
-  const text = Buffer.from(bytes).toString('utf8').slice(0, 4096);
-  const m = /"requestId"\s*:\s*"([\x20-\x7e]{1,64})"/.exec(text);
-  return m === null ? null : m[1]!;
 }
 
 /* ------------------------------------------------------------------------- */

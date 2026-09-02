@@ -45,11 +45,31 @@
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { createServer, connect, type Server, type Socket } from 'node:net';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { compareDescriptorFacts, type SecurityDescriptorFacts } from '../../src/embedding/broker/adapter.js';
+import { Supervisor, type SupervisorDiagnostic, type WorkerHost } from '../../src/embedding/broker/supervisor.js';
+import { BrokerClient } from '../../src/embedding/broker/client.js';
+import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
+import { buildComparedCore, type ComparedCore } from '../../src/embedding/broker/execution-profile.js';
+import { FrameReader, encodeRequestFrame, encodeResponseFrame, type DecodedFrame } from '../../src/embedding/broker/framing.js';
+import { ENDPOINT_FILE, writeEndpoint } from '../../src/embedding/broker/failure-record.js';
+import {
+  PROOF_DOMAIN_CLIENT,
+  PROOF_DOMAIN_SERVER,
+  PROTOCOL_VERSION,
+  bytesToHex,
+  computeProof,
+  encodeEmbeddingRequest,
+  encodeHandshakeClientHello,
+  encodeHandshakeClientProof,
+  encodeHandshakeServerProof,
+  generateNonce,
+  generateToken,
+  parseHandshakeClientHello,
+} from '../../src/embedding/broker/protocol.js';
 import {
   WINDOWS_OVERRIDE_PRINCIPALS,
   createWindowsChannelAdapter,
@@ -551,5 +571,589 @@ describe('CP-063 §9.1 item 10 — verified every start, and removed on teardown
     expect(read.rc).toBe(0);
     expect(daclIsInheritanceBlocked(read.sddl!)).toBe(true);
     expect(parseSddlFacts(read.sddl!)!.grantedPrincipals).toEqual([userSid]);
+  });
+});
+
+/* ========================================================================= */
+/* §9.1 item 9(4) - the BEHAVIOURAL arms, every one arrival-calibrated        */
+/* ========================================================================= */
+
+/**
+ * Item 9(4) requires each arm to be **arrival-calibrated**: *"the refusing side asserts it
+ * received and parsed the flight before refusing."* Without that, a refusal is
+ * indistinguishable from a peer that never arrived - §13.5.2's *a check that never ran is
+ * not a negative result*. Two independent arrival signals are used:
+ *
+ *   - the supervisor's content-free `diagnostic` seam, whose `frame_observed` fires inside
+ *     the frame handler **before** any phase logic runs; and
+ *   - for a fake server, the bytes it actually received, parsed with the real parser.
+ */
+
+const PROFILE: ComparedCore = buildComparedCore({
+  model: 'nomic-ai/nomic-embed-text-v1.5',
+  modelArtifactManifest: 'sha256:aa',
+  tokenizerArtifactManifest: 'sha256:bb',
+  queryPrefix: 'search_query: ',
+  documentPrefix: 'search_document: ',
+  pooling: 'mean',
+  normalize: true,
+  dimensions: 768,
+  dtype: 'q8',
+  executionProvider: 'cpu',
+  transformersVersion: '4.0.1',
+  onnxruntimeVersion: '1.24.3',
+  os: 'windows',
+  arch: 'x64',
+});
+
+const GENERATION = 'a'.repeat(32);
+
+/** A worker that is ready and deterministic. No ORT, no child process: §9.1 item 9's
+ *  behavioural arms are about the **channel and its admission**, and a real model process
+ *  would add a large uncontrolled dependency to a test that measures none of it. */
+function stubWorker(
+  over: Partial<{ state: 'starting' | 'ready' | 'draining' }> = {},
+  /**
+   * Records every dispatch the supervisor actually makes.
+   *
+   * **This exists because a mutation pass proved the alternative vacuous.** §9.1 item 9(g)
+   * requires a premature frame to be closed *"without request parsing"*, and the obvious
+   * assertions - no response frame came back, no connection was admitted - are all
+   * satisfied by a FOURTH guard (`send()` refuses to write on a closed connection) even
+   * when the request has been fully parsed, admitted to the queue and dispatched. A triple
+   * mutation removing every phase protection still passed. Observing the worker is what
+   * observes the property itself: a dispatch means the payload reached the model owner.
+   */
+  dispatched?: string[][],
+): WorkerHost {
+  return {
+    state: () => over.state ?? 'ready',
+    generation: () => GENERATION,
+    executionProfile: () => PROFILE,
+    runtimeFacts: () => ({ nativeInferenceBuild: { resolution: 'manifest_resolved' } }),
+    dispatch: async ({ texts }) => {
+      dispatched?.push([...texts]);
+      return {
+        status: 'ok',
+        vectors: texts.map((_, i) => {
+          const v = new Float32Array(768);
+          v[0] = i + 1;
+          return v;
+        }),
+      };
+    },
+    terminate: async () => ({ terminated: true, deathVerified: true }),
+  };
+}
+
+interface Harness {
+  dir: string;
+  endpoint: string;
+  token: Uint8Array;
+  supervisor: Supervisor;
+  events: SupervisorDiagnostic[];
+}
+
+const openHarnesses: Harness[] = [];
+const openSockets: Socket[] = [];
+const openServers: Server[] = [];
+
+/** Provision `R` with a fresh generation pair, exactly as the election lock holder does
+ *  (§4.11.5 issuance order: token, then endpoint). */
+function provision(name: string): { dir: string; endpoint: string; token: Uint8Array } {
+  const dir = join(root, name);
+  mkdirSync(dir, { recursive: true });
+  const token = generateToken();
+  writeToken(dir, token);
+  const endpoint = freshEndpointName(dir);
+  writeEndpoint(dir, endpoint);
+  return { dir, endpoint, token };
+}
+
+async function startSupervisor(
+  name: string,
+  opts: { worker?: WorkerHost; handshakeDeadlineMs?: number; cap?: number } = {},
+): Promise<Harness> {
+  const { dir, endpoint, token } = provision(name);
+  const events: SupervisorDiagnostic[] = [];
+  const supervisor = new Supervisor(
+    {
+      runtimeDirectory: dir,
+      endpoint,
+      buildIdentity: 'sams-test',
+      handshakeDeadlineMs: opts.handshakeDeadlineMs,
+      maxPreHandshakeConnections: opts.cap,
+    },
+    {
+      channel,
+      worker: opts.worker ?? stubWorker(),
+      nowMs: () => Date.now(),
+      diagnostic: (event) => { events.push(event); },
+    },
+  );
+  const started = await supervisor.start();
+  expect(started.ok, `supervisor must start: ${started.ok ? '' : started.detail}`).toBe(true);
+  const harness: Harness = { dir, endpoint, token, supervisor, events };
+  openHarnesses.push(harness);
+  return harness;
+}
+
+afterAll(async () => {
+  for (const s of openSockets) { try { s.destroy(); } catch { /* gone */ } }
+  for (const s of openServers) { await new Promise<void>((r) => { s.close(() => { r(); }); }); }
+  for (const h of openHarnesses) await h.supervisor.stop();
+});
+
+/** A raw peer, so an arm can misbehave in exactly one way. `BrokerClient` is correct by
+ *  construction and therefore cannot produce a wrong `proof_c` or a premature request. */
+class RawPeer {
+  private readonly reader = new FrameReader('response');
+  private readonly frames: DecodedFrame[] = [];
+  readonly sent: Buffer[] = [];
+  readonly received: Buffer[] = [];
+  closed = false;
+
+  private constructor(readonly socket: Socket) {
+    socket.on('data', (c) => {
+      // A socket chunk is typed `string | Buffer` because a socket COULD be in string mode.
+      // Coerce once and use the same bytes for both the capture and the reader, so the
+      // §9.1 item 9(h) wire scan can never search different bytes than the parser consumed.
+      const bytes = Buffer.from(c);
+      this.received.push(bytes);
+      this.reader.push(bytes);
+      for (;;) {
+        const f = this.reader.next();
+        if (f === null) break;
+        this.frames.push(f);
+      }
+    });
+    socket.on('close', () => { this.closed = true; });
+    socket.on('error', () => { this.closed = true; });
+  }
+
+  static connect(endpoint: string): Promise<RawPeer> {
+    return new Promise((resolve, reject) => {
+      const s = connect(endpoint);
+      openSockets.push(s);
+      s.once('connect', () => { resolve(new RawPeer(s)); });
+      s.once('error', reject);
+    });
+  }
+
+  send(json: string): void {
+    const frame = encodeRequestFrame(json);
+    this.sent.push(Buffer.from(frame));
+    this.socket.write(frame);
+  }
+
+  /** Write pre-framed bytes in ONE socket write, so several frames arrive coalesced and
+   *  `FrameReader.drain()` delivers them all before any can be acted on (§4.6). */
+  sendRaw(bytes: Buffer): void {
+    this.sent.push(Buffer.from(bytes));
+    this.socket.write(bytes);
+  }
+
+  async next(timeoutMs = 1_000): Promise<DecodedFrame | null> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.frames.length === 0 && !this.closed && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    return this.frames.shift() ?? null;
+  }
+
+  async waitClosed(timeoutMs = 2_000): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (!this.closed && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+    return this.closed;
+  }
+}
+
+function makeClient(dir: string, seam: AvailabilitySeam): BrokerClient {
+  return new BrokerClient(
+    { runtimeDirectory: dir, expectedProfile: PROFILE, handshakeTimeoutMs: 2_000 },
+    {
+      connect: (endpoint) => new Promise((resolve, reject) => {
+        const s = connect(endpoint);
+        openSockets.push(s);
+        s.once('connect', () => { resolve(s as never); });
+        s.once('error', reject);
+      }),
+      nowMs: () => Date.now(),
+      availability: seam,
+      pid: process.pid,
+      startTime: '1',
+    },
+  );
+}
+
+function collect(seam: AvailabilitySeam): AvailabilityUpdate[] {
+  const out: AvailabilityUpdate[] = [];
+  seam.subscribe((u) => { out.push(u); });
+  return out;
+}
+
+describe('§9.1 item 9(4)(a) - a legitimate client completes, both directions asserted', () => {
+  test('handshake bytes are exactly the four flights, and vectors come back', async () => {
+    const h = await startSupervisor('arm-a');
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const client = makeClient(h.dir, seam);
+
+    const vectors = await client.embed({ kind: 'document', texts: ['hello'], serviceClass: 'foreground' });
+
+    expect(vectors).toHaveLength(1);
+    expect(vectors[0], 'a legitimate client must receive a vector').not.toBeNull();
+    expect(vectors[0]!.length).toBe(768);
+    // §9.1 item 20: a SUCCESSFUL embedding emits NO availability event.
+    expect(events).toEqual([]);
+
+    // Arrival calibration, supervisor side: it observed and parsed both client flights and
+    // performed exactly one admitted-state transition.
+    expect(h.events.filter((e) => e === 'frame_observed').length).toBeGreaterThanOrEqual(3);
+    expect(h.events.filter((e) => e === 'connection_admitted')).toHaveLength(1);
+    expect(h.events).not.toContain('handshake_failed');
+
+    await client.close();
+  });
+});
+
+describe('§9.1 item 9(4)(b) - a wrong token is refused BY THE SERVER, after arrival', () => {
+  test('flight 3 with a wrong proof_c reaches the live verifier and is then refused', async () => {
+    const h = await startSupervisor('arm-b');
+    const peer = await RawPeer.connect(h.endpoint);
+
+    const nonceC = generateNonce();
+    peer.send(encodeHandshakeClientHello(nonceC));
+
+    const flight2 = await peer.next();
+    expect(flight2, 'the server must prove first').not.toBeNull();
+    const proof = JSON.parse(flight2!.json) as { nonce_s: string; proof_s: string };
+
+    // The server's own proof verifies under the REAL token - so this arm is refused for the
+    // wrong `proof_c`, not because the peer failed to reach a working verifier.
+    expect(proof.proof_s).toBe(computeProof(h.token, PROOF_DOMAIN_SERVER, nonceC, proof.nonce_s));
+
+    const wrongToken = generateToken();
+    const framesBefore = h.events.filter((e) => e === 'frame_observed').length;
+    peer.send(encodeHandshakeClientProof(
+      computeProof(wrongToken, PROOF_DOMAIN_CLIENT, nonceC, proof.nonce_s),
+      process.pid,
+      '1',
+    ));
+
+    expect(await peer.waitClosed()).toBe(true);
+    // ARRIVAL: the supervisor observed flight 3 before refusing it.
+    expect(h.events.filter((e) => e === 'frame_observed').length).toBeGreaterThan(framesBefore);
+    expect(h.events).toContain('handshake_failed');
+    expect(h.events).not.toContain('connection_admitted');
+    // §4.4: the peer sees ONE generic close and no distinguishing reason code.
+    expect(peer.received.length).toBe(1);
+  });
+
+  test('POSITIVE CONTROL - the same peer with the RIGHT token is admitted', async () => {
+    const h = await startSupervisor('arm-b-control');
+    const peer = await RawPeer.connect(h.endpoint);
+
+    const nonceC = generateNonce();
+    peer.send(encodeHandshakeClientHello(nonceC));
+    const flight2 = await peer.next();
+    const proof = JSON.parse(flight2!.json) as { nonce_s: string; proof_s: string };
+
+    peer.send(encodeHandshakeClientProof(
+      computeProof(h.token, PROOF_DOMAIN_CLIENT, nonceC, proof.nonce_s),
+      process.pid,
+      '1',
+    ));
+
+    const health = await peer.next();
+    expect(health, 'a correct proof must be admitted').not.toBeNull();
+    expect(JSON.parse(health!.json)).toMatchObject({ state: 'ready', protocolVersion: PROTOCOL_VERSION });
+    expect(h.events).toContain('connection_admitted');
+  });
+});
+
+describe('§9.1 item 9(4)(c) - absent/truncated/malformed token records reach BOTH fail-closed paths', () => {
+  test('SUPERVISOR refuses to publish an endpoint when R/token is absent', async () => {
+    const { dir, endpoint } = provision('arm-c-absent');
+    unlinkSync(join(dir, TOKEN_FILE));
+
+    const events: SupervisorDiagnostic[] = [];
+    const supervisor = new Supervisor(
+      { runtimeDirectory: dir, endpoint, buildIdentity: 'sams-test' },
+      { channel, worker: stubWorker(), nowMs: () => Date.now(), diagnostic: (e) => { events.push(e); } },
+    );
+    const started = await supervisor.start();
+
+    expect(started.ok).toBe(false);
+    expect(started.ok === false && started.reason).toBe('token_record_unusable');
+    expect(events).toContain('endpoint_refused');
+    // The decisive assertion: NO endpoint was published, so nothing is reachable at all.
+    expect(events).not.toContain('endpoint_published');
+  });
+
+  test('SUPERVISOR refuses on a truncated record, and on a malformed one', async () => {
+    for (const [name, bytes] of [['arm-c-trunc', ''], ['arm-c-malformed', '{"schema":']] as const) {
+      const { dir, endpoint } = provision(name);
+      writeFileSync(join(dir, TOKEN_FILE), bytes);
+      const supervisor = new Supervisor(
+        { runtimeDirectory: dir, endpoint, buildIdentity: 'sams-test' },
+        { channel, worker: stubWorker(), nowMs: () => Date.now() },
+      );
+      const started = await supervisor.start();
+      expect(started.ok, `${name} must fail closed`).toBe(false);
+      expect(started.ok === false && started.reason).toBe('token_record_unusable');
+    }
+  });
+
+  test('CLIENT returns null and emits EXACTLY ONE typed availability event', async () => {
+    const { dir } = provision('arm-c-client');
+    unlinkSync(join(dir, TOKEN_FILE));
+
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const client = makeClient(dir, seam);
+
+    const vectors = await client.embed({ kind: 'document', texts: ['x'], serviceClass: 'foreground' });
+
+    expect(vectors).toEqual([null]);
+    expect(events, 'exactly one typed event per non-ok outcome').toHaveLength(1);
+    await client.close();
+  });
+});
+
+describe('§9.1 item 9(4)(d) - a fake squatting server gets nonce_c and nothing else', () => {
+  test('the squatter asserts it RECEIVED nonce_c; the client sends no proof_c and no text', async () => {
+    const { dir, token } = provision('arm-d');
+    void token;
+
+    const endpoint = freshEndpointName(dir);
+    writeEndpoint(dir, endpoint);
+
+    const squatterFrames: string[] = [];
+    const squatter = createServer((socket) => {
+      const reader = new FrameReader('request');
+      socket.on('data', (c) => {
+        reader.push(Buffer.from(c));
+        for (;;) {
+          const f = reader.next();
+          if (f === null) break;
+          squatterFrames.push(f.json);
+          // Answer with a structurally valid but cryptographically WRONG proof.
+          socket.write(encodeResponseFrame(encodeHandshakeServerProof(generateNonce(), 'f'.repeat(64))));
+        }
+      });
+    });
+    openServers.push(squatter);
+    await new Promise<void>((r) => { squatter.listen(endpoint, () => { r(); }); });
+
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const client = makeClient(dir, seam);
+
+    const vectors = await client.embed({ kind: 'document', texts: ['secret'], serviceClass: 'foreground' });
+
+    expect(vectors).toEqual([null]);
+    // ARRIVAL: the squatter really did receive and parse flight 1.
+    expect(squatterFrames.length).toBeGreaterThanOrEqual(1);
+    const hello = parseHandshakeClientHello(squatterFrames[0]!);
+    expect(hello.ok, 'flight 1 must parse at the squatter').toBe(true);
+
+    // The load-bearing negatives: NO client proof and NO text ever reached the squatter.
+    const all = squatterFrames.join('\n');
+    expect(all).not.toContain('proof_c');
+    expect(all).not.toContain('secret');
+    expect(events.length).toBeGreaterThanOrEqual(1);
+    await client.close();
+  });
+});
+
+describe('§9.1 item 9(4)(f) - the 5,000 ms deadline and the 16-connection cap, at their boundaries', () => {
+  test('a peer that never completes is closed generically at the deadline', async () => {
+    const h = await startSupervisor('arm-f-deadline', { handshakeDeadlineMs: 200 });
+    const peer = await RawPeer.connect(h.endpoint);
+    peer.send(encodeHandshakeClientHello(generateNonce()));
+    expect(await peer.next(), 'the server proves first, then waits').not.toBeNull();
+
+    expect(await peer.waitClosed(3_000)).toBe(true);
+    expect(h.events).toContain('handshake_deadline_closed');
+    expect(h.events).not.toContain('connection_admitted');
+  });
+
+  test('POSITIVE CONTROL - a peer completing inside the deadline is admitted', async () => {
+    const h = await startSupervisor('arm-f-inside', { handshakeDeadlineMs: 2_000 });
+    const peer = await RawPeer.connect(h.endpoint);
+    const nonceC = generateNonce();
+    peer.send(encodeHandshakeClientHello(nonceC));
+    const f2 = JSON.parse((await peer.next())!.json) as { nonce_s: string };
+    peer.send(encodeHandshakeClientProof(
+      computeProof(h.token, PROOF_DOMAIN_CLIENT, nonceC, f2.nonce_s), process.pid, '1',
+    ));
+    expect(await peer.next()).not.toBeNull();
+    expect(h.events).toContain('connection_admitted');
+  });
+
+  test('the cap admits N pre-handshake connections and refuses the next, with no slot', async () => {
+    const cap = 4;
+    const h = await startSupervisor('arm-f-cap', { handshakeDeadlineMs: 10_000, cap });
+
+    const peers: RawPeer[] = [];
+    for (let i = 0; i < cap; i += 1) peers.push(await RawPeer.connect(h.endpoint));
+    // Let the server register every one of them before testing the boundary.
+    await new Promise((r) => setTimeout(r, 120));
+    expect(h.supervisor.pendingConnectionCount()).toBe(cap);
+
+    const overflow = await RawPeer.connect(h.endpoint);
+    expect(await overflow.waitClosed(2_000)).toBe(true);
+    expect(h.events).toContain('pre_handshake_cap_refused');
+    // No request slot was allocated: the pending population is unchanged.
+    expect(h.supervisor.pendingConnectionCount()).toBe(cap);
+  });
+});
+
+describe('§9.1 item 9(4)(g) - an embedding-like frame before proof is closed without request parsing', () => {
+  test('the request frame ARRIVES, is observed, and is refused as a handshake flight', async () => {
+    const dispatched: string[][] = [];
+    const h = await startSupervisor('arm-g', { worker: stubWorker({}, dispatched) });
+    const peer = await RawPeer.connect(h.endpoint);
+
+    const before = h.events.filter((e) => e === 'frame_observed').length;
+    peer.send(encodeEmbeddingRequest({
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: 'premature-1',
+      executionProfile: PROFILE,
+      kind: 'document',
+      serviceClass: 'foreground',
+      remainingBudgetMs: 2_000,
+      texts: ['premature payload'],
+    }));
+
+    expect(await peer.waitClosed()).toBe(true);
+    // ARRIVAL: the frame was observed by the live handler before the refusal.
+    expect(h.events.filter((e) => e === 'frame_observed').length).toBeGreaterThan(before);
+    expect(h.events).toContain('handshake_failed');
+    // NOT parsed as a request. The decisive assertion is the WORKER: a dispatch would mean
+    // the payload reached the model owner. The response-frame and admission checks below
+    // are corroborating only - a mutation pass showed they pass even when the request IS
+    // parsed, because `send()` refuses to write on a closed connection.
+    expect(dispatched, 'no text may reach the worker before proof').toHaveLength(0);
+    expect(peer.received).toHaveLength(0);
+    expect(h.events).not.toContain('connection_admitted');
+  });
+
+  test('CONTROL - an ordinary nonce_c reaches the SAME live parser and continues', async () => {
+    const h = await startSupervisor('arm-g-control');
+    const peer = await RawPeer.connect(h.endpoint);
+    peer.send(encodeHandshakeClientHello(generateNonce()));
+    const f2 = await peer.next();
+    expect(f2, 'the control must reach the same parser and get flight 2').not.toBeNull();
+    expect(JSON.parse(f2!.json)).toHaveProperty('proof_s');
+  });
+
+  /**
+   * COALESCED frames - the hazard the phase gate actually exists for, and the case the
+   * single-frame arms above do NOT reach.
+   *
+   * §4.6 permits a peer to put several frames in one write, and `FrameReader.drain()`
+   * delivers all of them synchronously before any of them can be acted on. So a peer can
+   * try to have a request parsed by burying it behind a flight that closes the connection.
+   * A mutation pass found that no arm here exercised that path at all: the guard was
+   * asserted in prose and tested by nothing.
+   */
+  test('a request coalesced BEHIND a closing flight is never parsed', async () => {
+    const dispatched: string[][] = [];
+    const h = await startSupervisor('arm-g-coalesced', { worker: stubWorker({}, dispatched) });
+    const peer = await RawPeer.connect(h.endpoint);
+
+    const before = h.events.filter((e) => e === 'frame_observed').length;
+    // ONE write: garbage (which closes the connection) followed by a well-formed request.
+    peer.sendRaw(Buffer.concat([
+      encodeRequestFrame('{"not_a_hello":1}'),
+      encodeRequestFrame(encodeEmbeddingRequest({
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'coalesced-1',
+        executionProfile: PROFILE,
+        kind: 'document',
+        serviceClass: 'foreground',
+        remainingBudgetMs: 2_000,
+        texts: ['payload behind a closing flight'],
+      })),
+    ]));
+
+    expect(await peer.waitClosed()).toBe(true);
+    // ARRIVAL: the first frame was observed by the live handler.
+    expect(h.events.filter((e) => e === 'frame_observed').length).toBeGreaterThan(before);
+    expect(h.events).toContain('handshake_failed');
+    // THE decisive negative: the buried request never reached the worker. Asserting only on
+    // the response frame would be vacuous - `send()` suppresses writes on a closed
+    // connection, so a fully parsed and dispatched request still produces no reply.
+    expect(dispatched, 'a request buried behind a closing flight must never dispatch').toHaveLength(0);
+    expect(peer.received).toHaveLength(0);
+    expect(h.events).not.toContain('connection_admitted');
+  });
+
+  test('a request coalesced behind a VALID hello is parsed as flight 3, never as a request', async () => {
+    const dispatched: string[][] = [];
+    const h = await startSupervisor('arm-g-coalesced-valid', { worker: stubWorker({}, dispatched) });
+    const peer = await RawPeer.connect(h.endpoint);
+
+    peer.sendRaw(Buffer.concat([
+      encodeRequestFrame(encodeHandshakeClientHello(generateNonce())),
+      encodeRequestFrame(encodeEmbeddingRequest({
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'coalesced-2',
+        executionProfile: PROFILE,
+        kind: 'document',
+        serviceClass: 'foreground',
+        remainingBudgetMs: 2_000,
+        texts: ['payload behind a valid hello'],
+      })),
+    ]));
+
+    expect(await peer.waitClosed()).toBe(true);
+    // The hello was answered - so the request really did arrive at a LIVE, working verifier.
+    expect(peer.received.length).toBeGreaterThanOrEqual(1);
+    // But it was interpreted as flight 3, failed, and closed - so no text ever reached the
+    // worker, which is the property item 9(g) actually names.
+    expect(dispatched, 'a request coalesced behind a hello must never dispatch').toHaveLength(0);
+    expect(h.events).toContain('handshake_failed');
+    expect(h.events).not.toContain('connection_admitted');
+  });
+});
+
+describe('§9.1 item 9(4)(h) - T never crosses the wire, in any searched encoding', () => {
+  test('T is absent from both directions, and the SAME scanner finds a deliberate leak', async () => {
+    const h = await startSupervisor('arm-h');
+    const peer = await RawPeer.connect(h.endpoint);
+
+    const nonceC = generateNonce();
+    peer.send(encodeHandshakeClientHello(nonceC));
+    const f2 = JSON.parse((await peer.next())!.json) as { nonce_s: string };
+    peer.send(encodeHandshakeClientProof(
+      computeProof(h.token, PROOF_DOMAIN_CLIENT, nonceC, f2.nonce_s), process.pid, '1',
+    ));
+    await peer.next();
+
+    const t = Buffer.from(h.token);
+    const encodings: Array<{ name: string; needle: Buffer }> = [
+      { name: 'raw', needle: t },
+      { name: 'hex-lower', needle: Buffer.from(bytesToHex(h.token), 'ascii') },
+      { name: 'hex-upper', needle: Buffer.from(bytesToHex(h.token).toUpperCase(), 'ascii') },
+      { name: 'base64', needle: Buffer.from(t.toString('base64'), 'ascii') },
+      { name: 'base64url', needle: Buffer.from(t.toString('base64url'), 'ascii') },
+    ];
+
+    const wire = Buffer.concat([...peer.sent, ...peer.received]);
+    const scan = (haystack: Buffer, needle: Buffer): boolean => haystack.includes(needle);
+
+    for (const { name, needle } of encodings) {
+      expect(scan(wire, needle), `T must not appear on the wire as ${name}`).toBe(false);
+      // CALIBRATION: the identical scanner must FIND a deliberate emission, or its silence
+      // above proves nothing about the wire and only that the scanner is broken.
+      const leaked = Buffer.concat([wire, needle]);
+      expect(scan(leaked, needle), `the scanner must detect a deliberate ${name} leak`).toBe(true);
+    }
+
+    // The wire was not trivially empty - the scan had something to search.
+    expect(wire.length).toBeGreaterThan(100);
   });
 });
