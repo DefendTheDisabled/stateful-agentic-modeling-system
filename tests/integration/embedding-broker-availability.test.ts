@@ -54,7 +54,7 @@ import { BrokerClient } from '../../src/embedding/broker/client.js';
 import { buildComparedCore, type ComparedCore } from '../../src/embedding/broker/execution-profile.js';
 import { writeEndpoint, writeToken } from '../../src/embedding/broker/failure-record.js';
 import { freshEndpointName } from '../../src/embedding/broker/election.js';
-import { FrameReader, encodeResponseFrame } from '../../src/embedding/broker/framing.js';
+import { FrameReader, encodeRequestFrame, encodeResponseFrame } from '../../src/embedding/broker/framing.js';
 import { createBrokerProviders } from '../../src/embedding/broker/provider.js';
 import {
   FAILURE_REASONS,
@@ -67,6 +67,7 @@ import {
   encodeHealthObject,
   encodeSuccessHeader,
   encodeVectorPayload,
+  encodeWorkerRelease,
   generateNonce,
   generateToken,
   parseHandshakeClientHello,
@@ -539,7 +540,10 @@ describe('CP-063 §9.1 item 20 — the seam writes nothing', () => {
  * Results go to **stderr** because `runWorker()` reserves stdout as the protocol channel
  * (§4.8a) before it does anything else.
  */
-async function runInChild(body: string): Promise<{ line: string; exitCode: number; stderr: string }> {
+async function runInChild(
+  body: string,
+  releaseWorker = false,
+): Promise<{ line: string; exitCode: number; stderr: string }> {
   const dir = createIsolatedTestDir('avail-health-');
   const script = join(dir, 'health-child.mjs');
   writeFileSync(script, [
@@ -551,9 +555,28 @@ async function runInChild(body: string): Promise<{ line: string; exitCode: numbe
   const child = Bun.spawn([process.execPath, script], {
     cwd: PACKAGE_ROOT,
     env: buildCurrentIsolatedChildEnvironment({ SAMS_DEBUG: '' }),
+    // Piped unconditionally rather than by ternary. A conditional literal leaves
+    // `child.stdin` typed as possibly-undefined, so the write below would need a non-null
+    // assertion — and an assertion here would silence exactly the case worth knowing about.
+    // A child that never reads stdin is unaffected by the pipe existing.
+    stdin: 'pipe',
     stdout: 'pipe',
     stderr: 'pipe',
   });
+
+  if (releaseWorker) {
+    // The parent plays the supervisor: `runWorker()` now blocks on its first inbound frame
+    // and requires `go` before it validates the health carrier or loads anything governed.
+    // Writing immediately after spawn is safe — the child's stdin is a pipe, and bytes sent
+    // before it attaches a `data` listener are buffered by the OS and delivered when it does.
+    // 32 lowercase hex — `workerGeneration` is a pinned wire format (§3.5.2), not a label.
+    child.stdin.write(encodeRequestFrame(encodeWorkerRelease('0f1e2d3c4b5a69788796a5b4c3d2e1f0')));
+    child.stdin.flush();
+  }
+  // Close the write half in every case. A child holding an open stdin pipe it never reads
+  // has no reason to linger, and an EOF is what lets a released worker's `runWorker()`
+  // return rather than waiting on a peer that has already said everything it intends to.
+  child.stdin.end();
   const [, stderr, exitCode] = await Promise.all([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
@@ -592,6 +615,13 @@ describe('CP-063 §9.1 item 20 — the worker fails loudly on an incompatible he
     // throw at step 2 — and the discriminating observation is that `write/embedding.ts` is
     // ABSENT from the module registry afterwards. A validator that ran too late would still
     // throw; only the registry distinguishes the two.
+    //
+    // **The gate is now driven, and the claim is unchanged by it.** §4.11.1a's gated start
+    // inserts a wait for `go` between the stdout reservation and the health validation, so
+    // this child must be released or it blocks forever and the arm times out rather than
+    // reporting. What the gate did NOT do is reorder the three steps this arm is about:
+    // reserve → validate → import still holds, all of it simply moved after release. The
+    // discriminating assertion below is deliberately untouched.
     const { line } = await runInChild([
       `globalThis[Symbol.for(${JSON.stringify(HEALTH_KEY)})] = { incompatible: true };`,
       `const w = await import("file:///${WORKER}");`,
@@ -599,7 +629,7 @@ describe('CP-063 §9.1 item 20 — the worker fails loudly on an incompatible he
       'try { await w.runWorker(); } catch (e) { threw = true; message = String(e && e.message ? e.message : e); }',
       'const loaded = Object.keys(require.cache).some((k) => k.replace(/\\\\/g, "/").endsWith("/src/write/embedding.ts"));',
       'emit({ threw, message, loadedEmbedding: loaded });',
-    ].join('\n'));
+    ].join('\n'), true);
     expect(line, 'the child must report; an empty line is an uncalibrated probe').not.toBe('');
     const result = JSON.parse(line.slice('RESULT '.length)) as {
       threw: boolean; message: string; loadedEmbedding: boolean;

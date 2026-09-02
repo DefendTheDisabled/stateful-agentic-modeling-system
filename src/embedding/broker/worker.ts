@@ -16,10 +16,35 @@
  *
  * 1. **Reserve stdout** before anything else. stdout is the protocol channel (§4.8a); a
  *    single stray write corrupts the frame stream.
- * 2. **Validate the health carrier** with the standalone `validateEmbeddingHealthSingleton()`
+ * 2. **Wait for the release frame `go`** — see below. Nothing governed loads before it.
+ * 3. **Validate the health carrier** with the standalone `validateEmbeddingHealthSingleton()`
  *    so an incompatible occupant fails loudly here rather than making CP-062 availability
  *    writes silently inert.
- * 3. **Only then** `await import('../../write/embedding.js')`.
+ * 4. **Only then** `await import('../../write/embedding.js')`.
+ *
+ * ## The release gate, and the invariant it is standing in for (§4.11.1a)
+ *
+ * §4.11.1a step 8 spawns the worker **suspended** so that no descendant can be created
+ * before the inner job exists. Stage-A pass 6 measured that this is unrealizable alongside
+ * §4.8a's inherited-stdio transport: the only custody-compatible spawn path passes a zeroed
+ * `STARTUPINFOW` (`dwFlags = 0`, no `STARTF_USESTDHANDLES`) with `bInheritHandles = 0`, so a
+ * custody-spawned worker inherits **no stdio** and can neither be heard nor addressed
+ * (evidence §21.2).
+ *
+ * The gated start substitutes **quiescence for suspension**: the supervisor spawns with
+ * `Bun.spawn` and piped stdio, assigns the child to the inner job, reads that assignment
+ * back with `IsProcessInJob`, and only then writes `go`. Between spawn and `go` this process
+ * creates nothing, so the window suspension existed to close is closed just as tightly, and
+ * every descendant is still inside the inner job from creation — which is what keeps
+ * inner-job death verification (`readJobProcessIds` → zero) a sound proof of descendant
+ * death rather than a proof about the direct child only.
+ *
+ * **That quiescence is a static property of this file, and is asserted as one.** A worker
+ * that merely *waits politely* would be a convention; what makes it an invariant is that
+ * this module's import closure provably reaches no `child_process`, `Bun.spawn`, `spawnSync`
+ * or `execFile`, proven with a seeded control that must fail. The gate and the assertion are
+ * one mechanism in two halves — neither is sufficient alone, and the assertion is the half
+ * that survives a future import.
  *
  * A **static** import of that module is forbidden because ESM hoisting would load the
  * governed stack before step 1 ran. A **computed** specifier is forbidden because the landed
@@ -49,16 +74,24 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-import { EXIT_TERMINAL_GUARD, EXIT_WORKER_CLEAN } from './constants.js';
+import {
+  EXIT_TERMINAL_GUARD,
+  EXIT_WORKER_CLEAN,
+  EXIT_WORKER_FATAL,
+  EXIT_WORKER_PROTOCOL,
+} from './constants.js';
 import { FrameReader, encodeResponseFrame, writeFrame, type ByteSink } from './framing.js';
 import {
+  decodeUtf8Strict,
   encodeFailureHeader,
   encodeSuccessHeader,
   encodeVectorPayload,
   parseEmbeddingRequestBytes,
+  parseWorkerRelease,
   recoverRequestId,
   type EmbeddingRequest,
   type FailureReason,
+  type WorkerReleaseFrame,
 } from './protocol.js';
 import {
   RUNTIME_DEFAULT_SESSION_OPTIONS,
@@ -204,96 +237,67 @@ export interface WorkerOptions {
   readonly packageRoot?: string;
 }
 
+type WorkerPhase = 'awaiting_release' | 'running' | 'closed';
+
 export async function runWorker(options: WorkerOptions = {}): Promise<void> {
   // ---- 1. stdout becomes the protocol channel, BEFORE any governed import --------------
   const reserved: ReservedStdout = reserveStdoutForProtocol();
 
-  // ---- 2. the health carrier must be compatible, and must fail LOUDLY if not -----------
-  validateEmbeddingHealthSingleton();
-
-  // ---- 3. the sole governed resolver, by string literal, after the redirect ------------
-  const embeddingModule = await import('../../write/embedding.js');
-  const provider = new embeddingModule.NomicEmbeddingProvider('cpu') as unknown as ModelProvider;
-
-  // Warm the runtime so `activeDevice` is resolved rather than assumed. `auto` fallback
-  // across WebGPU/fp16, DML/fp16 and CPU/q8 is real provider behaviour, so a profile that
-  // reported the *requested* device would be a claim the worker never checked.
-  await provider.embedDocument('warmup');
-
-  const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
-  const artifactBase = join(modelsRoot, ...MODEL_ID.split('/'));
-  const packageRoot = options.packageRoot ?? join(import.meta.dir, '..', '..', '..');
-
-  const os = osNameFor();
-  const arch = archNameFor();
-  if (os === null || arch === null) throw new Error(`unsupported platform ${process.platform}/${process.arch}`);
-
-  const transformersVersion = readDependencyVersion(
-    join(packageRoot, 'node_modules', '@huggingface', 'transformers', 'package.json'), 'version');
-  const onnxruntimeVersion = readDependencyVersion(
-    join(packageRoot, 'node_modules', 'onnxruntime-node', 'package.json'), 'version');
-  if (transformersVersion === null || onnxruntimeVersion === null) {
-    throw new Error('could not read dependency versions from package manifests');
-  }
-
-  const profile = buildComparedCore({
-    model: provider.modelId,
-    modelArtifactManifest: closureDigest(artifactBase, MODEL_CLOSURE),
-    tokenizerArtifactManifest: closureDigest(artifactBase, TOKENIZER_CLOSURE),
-    queryPrefix: 'search_query: ',
-    documentPrefix: 'search_document: ',
-    pooling: 'mean',
-    normalize: true,
-    dimensions: provider.dimensions,
-    dtype: 'q8',
-    executionProvider: 'cpu',
-    sessionOptions: RUNTIME_DEFAULT_SESSION_OPTIONS,
-    transformersVersion,
-    onnxruntimeVersion,
-    os,
-    arch,
-  });
-
-  // `activeDevice` is asserted, not assumed: a silent fallback would mislabel every vector.
-  if (provider.activeDevice !== 'cpu') {
-    throw new Error(`expected activeDevice cpu, resolved ${String(provider.activeDevice)}`);
-  }
-
-  const canonicalProfile = canonicalComparedCore(profile);
-
-  // ---- 4. the protocol loop over inherited stdio --------------------------------------
   const sink: ByteSink = {
     write: (chunk: Uint8Array) => reserved.writeProtocol(chunk),
     once: (event: 'drain', listener: () => void) => process.stdout.once(event, listener),
   };
 
-  const ready: WorkerReadyFrame = {
-    status: WORKER_READY_STATUS,
-    executionProfile: profile,
-    canonicalProfile,
-    runtimeFacts: { nativeInferenceBuild: resolveNativeInferenceBuild(packageRoot) },
-  };
-  await writeFrame(sink, encodeResponseFrame(JSON.stringify(ready)));
+  /* ----------------------------------------------------------------------- */
+  /* 2. ONE reader, ONE stdin listener, phase-routed (§4.11.1a release gate)   */
+  /* ----------------------------------------------------------------------- */
 
+  /**
+   * **A second reader here would be a data-loss bug, not a style choice.**
+   *
+   * `FrameReader.drain()` yields *every* complete frame already buffered. A supervisor is
+   * free to coalesce the release frame and a first request into one write — §4.6 explicitly
+   * permits it, and `supervisor.ts` documents the mirror-image hazard on its own boundary.
+   * If the gate used its own reader and the main loop then constructed a fresh one, every
+   * byte that arrived in the same chunk as `go` would be dropped on the floor, and the
+   * symptom would be a request that silently never completes.
+   *
+   * So: one reader for the process's whole life, one `data` listener, and the *phase*
+   * decides how each drained frame is interpreted.
+   */
   const reader = new FrameReader('request');
-  const pending: Buffer[] = [];
+  const pending: Uint8Array[] = [];
+  let phase: WorkerPhase = 'awaiting_release';
   let pumping = false;
-  let admitting = true;
   let terminalExit = false;
 
+  // Assigned only after the gate opens; `pump` refuses to run until they are.
+  let provider: ModelProvider | null = null;
+  let canonicalProfile: string | null = null;
+  let workerGeneration: string | null = null;
+
+  const die = (code: number, message: string): void => {
+    phase = 'closed';
+    // Diagnostics go to stderr; stdout is protocol bytes and nothing else (§4.8a).
+    try { process.stderr.write(`worker: ${message}\n`); } catch { /* never fatal */ }
+    process.exit(code);
+  };
+
   const respondFailure = async (requestId: string, reason: FailureReason): Promise<void> => {
-    await writeFrame(sink, encodeResponseFrame(encodeFailureHeader(requestId, null, reason)));
+    await writeFrame(sink, encodeResponseFrame(encodeFailureHeader(requestId, workerGeneration, reason)));
   };
 
   const pump = async (): Promise<void> => {
-    if (pumping) return;
+    // Frames may legitimately arrive between `go` and READY — the model load is seconds
+    // long. They queue, and this is what refuses to touch them until the provider exists.
+    if (pumping || provider === null || canonicalProfile === null) return;
     pumping = true;
     try {
       // §4.8a: at most ONE dispatch is in flight at a time, which is what bounds the
       // in-flight state on this boundary to a single request.
       while (pending.length > 0) {
         const bytes = pending.shift()!;
-        if (!admitting) return;
+        if (phase !== 'running') return;
 
         const parsed = parseEmbeddingRequestBytes(bytes);
         if (!parsed.ok) {
@@ -312,8 +316,7 @@ export async function runWorker(options: WorkerOptions = {}): Promise<void> {
           // fast instead of stranding one.
           const recovered = recoverRequestId(bytes);
           if (recovered === null) {
-            process.stderr.write('worker: unattributable frame; closing (§4.6)\n');
-            admitting = false;
+            die(EXIT_WORKER_PROTOCOL, 'unattributable frame; closing (§4.6)');
             return;
           }
           await respondFailure(recovered, 'invalid_request');
@@ -333,7 +336,11 @@ export async function runWorker(options: WorkerOptions = {}): Promise<void> {
           // §4.8a: emit no `ok` and no ordinary-null response, stop admission, exit nonzero
           // under the broker-private `terminal_guard` class. The supervisor maps that exit
           // and every outstanding request to `worker_failed`.
-          admitting = false;
+          //
+          // This is the ONLY path that may exit under that class — see `EXIT_WORKER_PROTOCOL`
+          // in `constants.ts` for why sharing it with framing and startup failures made the
+          // §13.3 row-16 arm unable to fail.
+          phase = 'closed';
           terminalExit = true;
           return;
         }
@@ -343,7 +350,7 @@ export async function runWorker(options: WorkerOptions = {}): Promise<void> {
         }
 
         await writeFrame(sink, encodeResponseFrame(
-          encodeSuccessHeader(request.requestId, null, outcome.vectors.length),
+          encodeSuccessHeader(request.requestId, workerGeneration, outcome.vectors.length),
           encodeVectorPayload(outcome.vectors),
         ));
       }
@@ -353,23 +360,187 @@ export async function runWorker(options: WorkerOptions = {}): Promise<void> {
     }
   };
 
-  process.stdin.on('data', (chunk: Uint8Array) => {
-    if (!admitting) return;
+  /**
+   * Resolves with the release frame, or with `null` if stdin closed before one arrived.
+   *
+   * A close before release is **not** a protocol violation: it is what a supervisor that
+   * died or gave up during startup looks like from here. The worker did nothing wrong, and
+   * §4.11.5's write-ahead `generationsOpened` is what records that failure — so this exits
+   * clean rather than manufacturing a fault the worker did not commit.
+   */
+  let openGate: ((frame: WorkerReleaseFrame | null) => void) | null = null;
+  const released = new Promise<WorkerReleaseFrame | null>((resolve) => { openGate = resolve; });
+
+  let finishRun: (() => void) | null = null;
+  const finished = new Promise<void>((resolve) => { finishRun = resolve; });
+
+  const onStdinEnd = (): void => {
+    if (phase === 'awaiting_release') openGate?.(null);
+    phase = 'closed';
+    finishRun?.();
+  };
+
+  const onStdinData = (chunk: Uint8Array): void => {
+    if (phase === 'closed') return;
+
+    let frames: ReturnType<FrameReader['drain']>;
     try {
       reader.push(chunk);
-      for (const frame of reader.drain()) pending.push(frame.jsonBytes);
+      frames = reader.drain();
     } catch (e) {
       // Every framing error on this boundary is connection-fatal (§4.6).
-      process.stderr.write(`worker: framing fatal: ${String(e)}\n`);
-      process.exit(EXIT_TERMINAL_GUARD);
+      die(EXIT_WORKER_PROTOCOL, `framing fatal: ${String(e)}`);
+      return;
     }
-    void pump();
-  });
 
-  await new Promise<void>((resolve) => {
-    process.stdin.on('end', () => { resolve(); });
-    process.stdin.on('close', () => { resolve(); });
-  });
+    // No per-frame `phase === 'closed'` re-check here, and its absence is deliberate: the
+    // only path that closes the phase inside this loop is `die()`, and every `die()` call
+    // site returns immediately. `tsc` proved the check unreachable (TS2367), and a guard
+    // that cannot fire is not defence in depth — it is a line that reads like a safeguard
+    // while establishing nothing, which is the failure mode this codebase keeps finding.
+    for (const frame of frames) {
+      if (phase === 'awaiting_release') {
+        // §4.5 requires REJECTING malformed UTF-8 rather than substituting U+FFFD.
+        const text = decodeUtf8Strict(frame.jsonBytes);
+        if (!text.ok) {
+          die(EXIT_WORKER_PROTOCOL, 'release frame is not valid UTF-8');
+          return;
+        }
+        const release = parseWorkerRelease(text.value);
+        if (!release.ok) {
+          // The worker is released by `go` and nothing else. A supervisor that sent anything
+          // first has not performed the custody handshake, and serving it would defeat the
+          // gate this frame exists to be.
+          die(EXIT_WORKER_PROTOCOL, `first frame is not the release gate: ${release.detail}`);
+          return;
+        }
+        phase = 'running';
+        openGate?.(release.value);
+        continue;
+      }
+
+      pending.push(frame.jsonBytes);
+    }
+
+    if (phase === 'running') void pump();
+  };
+
+  process.stdin.on('data', onStdinData);
+  process.stdin.on('end', onStdinEnd);
+  process.stdin.on('close', onStdinEnd);
+
+  /**
+   * Detach every listener this function attached.
+   *
+   * **This exists because the gate introduced a real leak, found by a test that timed out
+   * rather than failed.** Before the gate, a `runWorker()` that threw during health
+   * validation threw *before* any listener existed, so the process fell off the end of the
+   * event loop and exited. Now the stdin listener is attached first — and an attached stdin
+   * `data` listener keeps the loop alive, so a throwing `runWorker()` left its caller hanging
+   * forever instead of propagating.
+   *
+   * Production never saw it: `import.meta.main` calls `process.exit` on the catch path, which
+   * masks the leak entirely. It surfaced only where `runWorker` is called as an ordinary
+   * function. That asymmetry is the point — the leak was invisible in the configuration that
+   * ships and fatal in the one that tests, so fixing it in the caller would have left the
+   * function's contract quietly false.
+   */
+  const detachStdin = (): void => {
+    process.stdin.off('data', onStdinData);
+    process.stdin.off('end', onStdinEnd);
+    process.stdin.off('close', onStdinEnd);
+  };
+
+  try {
+    /* --------------------------------------------------------------------- */
+    /* 3. THE GATE — nothing governed, and no process, exists before this line */
+    /* --------------------------------------------------------------------- */
+
+    const release = await released;
+    if (release === null) return;
+    workerGeneration = release.workerGeneration;
+
+    // ---- 4. the health carrier must be compatible, and must fail LOUDLY if not ---------
+    validateEmbeddingHealthSingleton();
+
+    // ---- 5. the sole governed resolver, by string literal, after the redirect ----------
+    const embeddingModule = await import('../../write/embedding.js');
+    const activeProvider = new embeddingModule.NomicEmbeddingProvider('cpu') as unknown as ModelProvider;
+
+    // Warm the runtime so `activeDevice` is resolved rather than assumed. `auto` fallback
+    // across WebGPU/fp16, DML/fp16 and CPU/q8 is real provider behaviour, so a profile that
+    // reported the *requested* device would be a claim the worker never checked.
+    await activeProvider.embedDocument('warmup');
+
+    const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
+    const artifactBase = join(modelsRoot, ...MODEL_ID.split('/'));
+    const packageRoot = options.packageRoot ?? join(import.meta.dir, '..', '..', '..');
+
+    const os = osNameFor();
+    const arch = archNameFor();
+    if (os === null || arch === null) throw new Error(`unsupported platform ${process.platform}/${process.arch}`);
+
+    const transformersVersion = readDependencyVersion(
+      join(packageRoot, 'node_modules', '@huggingface', 'transformers', 'package.json'), 'version');
+    const onnxruntimeVersion = readDependencyVersion(
+      join(packageRoot, 'node_modules', 'onnxruntime-node', 'package.json'), 'version');
+    if (transformersVersion === null || onnxruntimeVersion === null) {
+      throw new Error('could not read dependency versions from package manifests');
+    }
+
+    const profile = buildComparedCore({
+      model: activeProvider.modelId,
+      modelArtifactManifest: closureDigest(artifactBase, MODEL_CLOSURE),
+      tokenizerArtifactManifest: closureDigest(artifactBase, TOKENIZER_CLOSURE),
+      queryPrefix: 'search_query: ',
+      documentPrefix: 'search_document: ',
+      pooling: 'mean',
+      normalize: true,
+      dimensions: activeProvider.dimensions,
+      dtype: 'q8',
+      executionProvider: 'cpu',
+      sessionOptions: RUNTIME_DEFAULT_SESSION_OPTIONS,
+      transformersVersion,
+      onnxruntimeVersion,
+      os,
+      arch,
+    });
+
+    // `activeDevice` is asserted, not assumed: a silent fallback would mislabel every vector.
+    if (activeProvider.activeDevice !== 'cpu') {
+      throw new Error(`expected activeDevice cpu, resolved ${String(activeProvider.activeDevice)}`);
+    }
+
+    /* --------------------------------------------------------------------- */
+    /* 6. READY, then release the frames that queued during the model load    */
+    /* --------------------------------------------------------------------- */
+
+    // Publishing these two is what arms `pump`; it refuses to interpret a queued frame until
+    // both exist, so a request that arrived coalesced with `go` waits for the model rather
+    // than being dispatched against a provider that is still loading.
+    canonicalProfile = canonicalComparedCore(profile);
+    provider = activeProvider;
+
+    const ready: WorkerReadyFrame = {
+      status: WORKER_READY_STATUS,
+      executionProfile: profile,
+      canonicalProfile,
+      runtimeFacts: { nativeInferenceBuild: resolveNativeInferenceBuild(packageRoot) },
+    };
+    await writeFrame(sink, encodeResponseFrame(JSON.stringify(ready)));
+
+    // Anything buffered between `go` and READY is dispatched now. Without this the worker
+    // would sit idle holding a request it had already accepted — the frames are in `pending`,
+    // and nothing else will call `pump` until the *next* chunk arrives.
+    void pump();
+
+    await finished;
+  } finally {
+    // Runs on the ordinary return, on an early return when stdin closed before release, and
+    // on every throw. See {@link detachStdin} for the leak this closes and why production
+    // could never have surfaced it.
+    detachStdin();
+  }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -383,7 +554,14 @@ if (import.meta.main) {
     .then(() => { process.exit(EXIT_WORKER_CLEAN); })
     .catch((e: unknown) => {
       // Diagnostics go to stderr; stdout is protocol bytes and nothing else (§4.8a).
+      //
+      // **NOT `terminal_guard`.** A startup throw — an unconstructable provider, an
+      // unsupported platform, an unreadable manifest — is not the realm guard reporting
+      // terminal, and §4.10 gives that class the WebGPU device-loss consequence. Sharing one
+      // exit code between them let an ordinary startup failure present as a lost GPU context
+      // and block the §4.11.6 posture; it also made any arm asserting "exited 70 ⇒ the guard
+      // was terminal" satisfiable by a worker that never reached the guard.
       process.stderr.write(`worker: fatal: ${String(e)}\n`);
-      process.exit(EXIT_TERMINAL_GUARD);
+      process.exit(EXIT_WORKER_FATAL);
     });
 }

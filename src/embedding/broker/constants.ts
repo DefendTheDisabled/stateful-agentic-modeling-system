@@ -81,6 +81,44 @@ export const EXIT_WORKER_CLEAN = 0;
  */
 export const TREE_TERMINATION_EXIT_CODE = 71;
 
+/**
+ * A **protocol or framing violation** on the worker boundary — including a first frame that
+ * is not the §4.11.1a release `go`.
+ *
+ * ## This class exists because conflating it with `terminal_guard` makes row 16 vacuous
+ *
+ * Before this constant, `worker.ts` exited {@link EXIT_TERMINAL_GUARD} on *three* unrelated
+ * paths: the realm guard reporting terminal, a framing-fatal frame, and any unexpected
+ * startup throw. That is not a tidiness complaint. §4.10 routes `terminal_guard` to the
+ * **WebGPU device-loss** row — the supervisor maps outstanding requests to `worker_failed`,
+ * verifies death, and then applies the §4.11.6 GPU posture, which *blocks automatic
+ * replacement*. So an ordinary malformed frame would have been indistinguishable from a lost
+ * GPU context and could have blocked the posture on a healthy machine.
+ *
+ * It also destroys the evidence value of §13.3 row 16's arm. That arm must establish
+ * *"terminal → `terminal_guard`"* — but if three paths share one exit code, an assertion that
+ * the worker exited 70 is satisfied by a worker that never consulted the guard at all. It is
+ * an assertion whose passing is not evidence of the property it names, and no amount of green
+ * would reveal it. Splitting the classes is what makes the arm able to fail.
+ *
+ * PROVISIONAL, like every Stage-A constant here; the class is the contract, the number is
+ * incidental (§4.8a).
+ */
+export const EXIT_WORKER_PROTOCOL = 72;
+
+/**
+ * An unexpected fatal during worker startup or teardown — a provider that would not
+ * construct, an unsupported platform, an unreadable dependency manifest.
+ *
+ * Distinct from {@link EXIT_WORKER_PROTOCOL} because a peer that spoke the protocol wrongly
+ * and a worker that could not start are different facts to a supervisor deciding whether a
+ * replacement is worth attempting, and distinct from {@link EXIT_TERMINAL_GUARD} for the
+ * posture reason recorded above.
+ *
+ * PROVISIONAL.
+ */
+export const EXIT_WORKER_FATAL = 73;
+
 /* ------------------------------------------------------------------------- */
 /* §4.7's affine batch timeout, reproduced                                    */
 /* ------------------------------------------------------------------------- */

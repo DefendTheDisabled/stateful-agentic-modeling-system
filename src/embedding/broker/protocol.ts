@@ -740,6 +740,101 @@ export function encodeHealthObject(health: HealthObject): string {
 }
 
 /* ------------------------------------------------------------------------- */
+/* The worker release gate — PINNED-PROVISIONAL (§4.11.1a, gated-start)        */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The supervisor→worker **release** frame: the first frame a worker may ever receive.
+ *
+ * ## Why this frame exists at all
+ *
+ * §4.8a carries the worker protocol over **inherited stdio**, and §4.11.1a step 8 spawns the
+ * worker **suspended** so no descendant can exist before the nesting does. Stage-A pass 6
+ * measured those two requirements to be jointly unrealizable: the only custody-compatible
+ * spawn path (`w32.spawnSuspended`) passes a zeroed `STARTUPINFOW` with `dwFlags = 0` and
+ * `bInheritHandles = 0`, so a worker spawned through custody inherits **no stdio at all** and
+ * can neither be heard nor addressed (evidence §21.2).
+ *
+ * The Principal's resolution is the **gated start**: spawn with `Bun.spawn` and piped stdio —
+ * the transport A1 proved bitwise — then assign the child to the inner job and **read the
+ * assignment back with `IsProcessInJob`** before releasing it with this frame. The worker
+ * creates no process before `go`, so the window `CREATE_SUSPENDED` existed to close is closed
+ * by the worker's own quiescence instead, and every descendant is still inside the inner job
+ * from creation. That keeps inner-job death verification (`readJobProcessIds` → zero) sound.
+ *
+ * **The quiescence is asserted statically, not promised here.** A frame the worker chooses to
+ * honour is a convention; what makes it a guarantee is that `worker.ts`'s module closure
+ * provably reaches no process-creation API, with a seeded control that must fail. A comment
+ * saying "the worker does not spawn" is worth nothing against a future import that does.
+ *
+ * ## PINNED-PROVISIONAL, and deliberately minimal
+ *
+ * `protocolVersion` is a real gate: a version-skewed supervisor must not release a worker it
+ * cannot then speak to, and the check costs one comparison. `workerGeneration` is carried so
+ * the worker can stamp its own response headers (§4.6 echoes the generation in **every**
+ * response header, and before this frame the worker had no generation to report and emitted
+ * JSON `null`), and so the host can discriminate a stale generation's late frames. It is
+ * **recorded, not a gate**, on this boundary — the worker has no prior state to compare a
+ * replayed value against, and claiming otherwise would be a control that cannot fail.
+ *
+ * ## The generation format is the PINNED one, and a second validator was a real defect
+ *
+ * The first version of this parser accepted `1-64 printable ASCII` for `workerGeneration` — a
+ * bound invented here, for a field that already has a pinned predicate
+ * ({@link isWorkerGeneration}: 32 lowercase hex, or null) used by every other frame in this
+ * module. Two validators for one field name in one file is drift by construction, and it did
+ * not stay theoretical: a worker released with a loose generation stamped that value into its
+ * success headers, `parseResponseHeader` correctly rejected them, and A1's bitwise parity run
+ * timed out with no response. The pinned predicate is reused below, and `null` is refused —
+ * `null` means *no worker has started*, which cannot be true of a frame whose only purpose is
+ * to start one.
+ */
+export const WORKER_RELEASE_KIND = 'go';
+
+export interface WorkerReleaseFrame {
+  readonly protocolVersion: string;
+  readonly kind: typeof WORKER_RELEASE_KIND;
+  readonly workerGeneration: string;
+}
+
+const WORKER_RELEASE_KEYS = ['kind', 'protocolVersion', 'workerGeneration'] as const;
+
+export function encodeWorkerRelease(workerGeneration: string): string {
+  return JSON.stringify({
+    protocolVersion: PROTOCOL_VERSION,
+    kind: WORKER_RELEASE_KIND,
+    workerGeneration,
+  } satisfies WorkerReleaseFrame);
+}
+
+/**
+ * Strict, like every other frame on this boundary: any missing, duplicate, extra or
+ * ill-typed field is a refusal. A worker that accepted a loose release frame would be
+ * released by a peer it had not actually agreed a protocol with.
+ */
+export function parseWorkerRelease(json: string): ParseResult<WorkerReleaseFrame> {
+  const obj = parseStrictObject(json);
+  if (!obj.ok) return obj;
+  const keyError = exactKeys(obj.value, WORKER_RELEASE_KEYS);
+  if (keyError !== null) return reject(keyError);
+
+  if (obj.value.protocolVersion !== PROTOCOL_VERSION) return reject('protocolVersion mismatch');
+  if (obj.value.kind !== WORKER_RELEASE_KIND) return reject('kind');
+
+  // The PINNED predicate, not a second one. `null` is additionally refused: it means "no
+  // worker has started", which a release frame contradicts by existing.
+  const generation = obj.value.workerGeneration;
+  if (generation === null || !isWorkerGeneration(generation)) {
+    return reject('workerGeneration must be 32 lowercase hex characters');
+  }
+
+  return {
+    ok: true,
+    value: { protocolVersion: PROTOCOL_VERSION, kind: WORKER_RELEASE_KIND, workerGeneration: generation },
+  };
+}
+
+/* ------------------------------------------------------------------------- */
 /* Vector payload — bitwise, and alignment-safe                               */
 /* ------------------------------------------------------------------------- */
 

@@ -43,6 +43,7 @@ import {
   PROTOCOL_VERSION,
   decodeVectorPayload,
   encodeEmbeddingRequest,
+  encodeWorkerRelease,
   parseResponseHeader,
   type EmbeddingRequest,
   type FailureReason,
@@ -161,6 +162,28 @@ export async function startWorker(timeoutMs = 180_000, requestTimeoutMs = 120_00
     stderr: 'pipe',
   });
   mark(`Bun.spawn RETURNED pid=${child.pid}`);
+
+  // ---- §4.11.1a's release gate: this fixture IS the supervisor ------------------------
+  //
+  // The worker now blocks on its first inbound frame and requires `go` before it validates
+  // the health carrier, imports the governed provider, or emits READY. That is the gated
+  // start: quiescence substituting for `CREATE_SUSPENDED`, because the custody spawn path
+  // cannot give a worker stdio at all (evidence §21.2).
+  //
+  // Writing here rather than after `readyPromise` is armed is deliberate and safe: stdin is
+  // a pipe, so bytes sent before the child attaches its `data` listener are buffered by the
+  // OS and delivered when it does. Writing *after* awaiting READY would deadlock — READY is
+  // downstream of the very frame being withheld.
+  //
+  // A1's bitwise parity is unaffected by this: the release carries no model input, and the
+  // request path below is byte-for-byte what it was.
+  // 32 lowercase hex, because `workerGeneration` is a PINNED wire format (§3.5.2) and the
+  // worker stamps whatever it is released with into every response header. A readable label
+  // here was rejected by `parseResponseHeader` on the way back, and the only symptom was a
+  // 120 s timeout with no response — see this fixture's `fatal` surfacing below.
+  child.stdin.write(encodeRequestFrame(encodeWorkerRelease('a1f1c7009e5b4d2e8c3f60a9b7d14e52')));
+  child.stdin.flush();
+  mark('release frame `go` written');
 
   const ids = new ConnectionRequestIds();
   const waiters = new Map<string, Waiter>();
@@ -297,8 +320,16 @@ export async function startWorker(timeoutMs = 180_000, requestTimeoutMs = 120_00
       const outcome = new Promise<EmbedOutcome>((resolve, reject) => {
         const t = setTimeout(() => {
           waiters.delete(requestId);
+          // **`fatal` is surfaced here, and its absence cost a whole diagnosis.** A frame the
+          // reader rejects — an unparseable header, or one `parseResponseHeader` refuses —
+          // sets `fatal` and returns, so the waiter is never resolved and this timeout fires.
+          // Reporting only "got no response" then names the SYMPTOM while the cause sits in a
+          // variable one line away. It happened: a worker released with a non-conforming
+          // `workerGeneration` stamped it into every success header, every header was
+          // correctly rejected, and the harness reported a 120 s silence with empty stderr.
           reject(new Error(
             `embed(${kind}, n=${texts.length}, id=${requestId}) got no response in ${requestTimeoutMs} ms; `
+            + `reader fatal: ${fatal === null ? '(none)' : fatal.message} ; `
             + `worker stderr tail: ${stderrBuffer.slice(-3000) || '(empty)'}`));
         }, requestTimeoutMs);
         waiters.set(requestId, {

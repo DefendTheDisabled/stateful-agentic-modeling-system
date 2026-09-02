@@ -1,0 +1,566 @@
+/**
+ * Tests — CP-063 §4.11.1a, the gated start: the worker creates no process, ever.
+ *
+ * Authored: Partner-Opus 2026-09-02 (CP-063 Rev 36 + the Principal's gated-start decision,
+ * Stage-A pass 7).
+ *
+ * ## What this file is standing in for, and why a static test carries that load
+ *
+ * §4.11.1a step 8 spawns the worker **suspended**, *"so no descendant can be created before
+ * the nesting exists."* Stage-A pass 6 measured that requirement to be jointly unrealizable
+ * with §4.8a's inherited-stdio transport: the only custody-compatible spawn path passes a
+ * zeroed `STARTUPINFOW` (`dwFlags = 0`, no `STARTF_USESTDHANDLES`) with `bInheritHandles = 0`,
+ * so a custody-spawned worker inherits no stdio and can neither be heard nor addressed
+ * (evidence §21.2).
+ *
+ * The Principal's resolution substitutes **quiescence for suspension**: `Bun.spawn` with
+ * piped stdio, then assign to the inner job, then read the assignment back with
+ * `IsProcessInJob`, and only then release the worker with a `go` frame. The window that
+ * `CREATE_SUSPENDED` existed to close is instead closed by the worker doing nothing — so the
+ * invariant that *every worker descendant is inside the inner job from creation* still holds,
+ * and inner-job death verification (`readJobProcessIds` → zero) remains a sound proof of
+ * descendant death rather than a proof about the direct child alone.
+ *
+ * **That substitution is only as good as the worker's quiescence, and quiescence asserted in
+ * prose is worth nothing.** A future import — a diagnostic helper that shells out, a
+ * dependency that forks — would silently reopen the descendant window, and no runtime test
+ * would notice, because the window is microseconds wide and only matters under a race. This
+ * file is the half of the mechanism that survives that change: the worker's whole static
+ * import closure is proven to reach no process-creation API at all.
+ *
+ * ## Why the AST, and not a text scan — measured, not preferred
+ *
+ * A line-oriented scan of this exact closure reports **three** violations today, and all
+ * three are prose: `worker.ts`'s own header and `protocol.ts`'s release-frame docstring
+ * describe the mechanism using the words `Bun.spawn` and `child_process`. Pass 4 recorded
+ * this failure class after `availability.ts` quoted its own requirements — *"a
+ * mention-versus-use scan is wrong, not merely weak, when the file QUOTES its own
+ * requirements."*
+ *
+ * Detecting **call expressions and import specifiers** through the TypeScript AST makes
+ * comments and string literals structurally invisible rather than stripped, so there is no
+ * stripper to calibrate and no polarity in which the instrument can quietly pass. The
+ * confusable negative below proves exactly that: prose naming the forbidden APIs must NOT be
+ * flagged, while one real call MUST be.
+ *
+ * ## Deliberately NOT importing the purity suite's walker
+ *
+ * `embedding-broker-supervisor-purity.test.ts` exports an equivalent `computeClosure`, and
+ * importing it would be the obvious reuse. It is wrong here: importing a `.test.ts` module
+ * executes it, so that file's eleven arms would re-register and run inside this file too,
+ * inflating the suite count and running the purity population twice. The duplication is
+ * deliberate and bounded; extracting a shared `tests/static/import-closure.ts` is queued for
+ * Rev 38 rather than done mid-pass.
+ *
+ * ## Scope — what this does and does not establish
+ *
+ * It establishes that **no code the worker can reach creates a process**. It does not
+ * establish that the gate is *honoured* at runtime — that the worker actually waits for `go`
+ * before importing the provider. That is a real-process claim, and it belongs to the
+ * lifecycle arm that observes a grandchild appear inside the inner job only after release.
+ * Neither subsumes the other, and this file claims only its half.
+ *
+ * Run only through CP-064's supervised entrypoint:
+ *   bun run test -- tests/static/embedding-broker-worker-quiescence.test.ts
+ */
+
+import { describe, expect, test } from 'bun:test';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
+
+const PACKAGE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
+const BROKER = join(PACKAGE_ROOT, 'src', 'embedding', 'broker');
+const WORKER = join(BROKER, 'worker.ts');
+
+/** POSIX-style, package-relative. No absolute path ever reaches an assertion message. */
+function rel(absolute: string): string {
+  return relative(PACKAGE_ROOT, absolute).split(sep).join('/');
+}
+
+/* ------------------------------------------------------------------------- */
+/* The forbidden surface                                                      */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The module that owns process creation in Node/Bun, in both spellings.
+ *
+ * **This is the load-bearing check, and the reason the others can afford to be narrow.** You
+ * cannot reach `spawn`, `exec`, `execFile` or `fork` without importing this module — by
+ * static import, by `require`, or by dynamic `import()`. Flagging the import therefore
+ * catches the entire family unconditionally, before any call-site analysis.
+ */
+const PROCESS_MODULES = new Set(['child_process', 'node:child_process']);
+
+/**
+ * Globals that create a process without any import at all. `Bun.spawn` is the one the gated
+ * start actually uses on the supervisor side, so it is precisely what must never appear here.
+ */
+const BUN_PROCESS_MEMBERS = new Set(['spawn', 'spawnSync']);
+
+/**
+ * ## Why matching on the method NAME alone was wrong, measured rather than reasoned
+ *
+ * The first version of this instrument flagged any property access whose method name was in
+ * `{spawn, spawnSync, exec, execSync, execFile, execFileSync, fork}`. Run against the real
+ * closure it reported a violation at `protocol.ts:920` —
+ * `/"requestId"\s*:\s*"([\x20-\x7e]{1,64})"/.exec(text)`. That is
+ * **`RegExp.prototype.exec`**, and it has nothing to do with processes.
+ *
+ * The expedient repair — deleting `exec` from the set — would have been the wrong direction
+ * entirely: it removes a false positive by creating a false *negative*, so a genuine
+ * `childProcess.exec("cmd")` would pass forever. A check that cannot fail is the failure mode
+ * this codebase keeps finding, and silently narrowing the forbidden set is how you build one.
+ *
+ * So the discrimination moved from the method name to **the identity of the object it is
+ * called on**: a call is process creation when its callee is a binding this file imported
+ * from `child_process`, or a member of `Bun`. `regex.exec` is neither. `childProcess.exec`
+ * is — and its import is already flagged independently, which is what keeps the check sound
+ * while making it precise.
+ *
+ * **Residual, stated rather than hidden:** an exotic route that neither imports
+ * `child_process` nor touches `Bun` — a native addon, `process.binding`, a re-export laundered
+ * through an intermediate module — is not detected. Nothing static covers that surface, and
+ * claiming otherwise would be the overclaim. The realistic authorship risk this test defends
+ * against is an ordinary helper that shells out, and that always imports.
+ */
+function isBunProcessCall(callee: ts.PropertyAccessExpression, file: ts.SourceFile): boolean {
+  return callee.expression.getText(file) === 'Bun' && BUN_PROCESS_MEMBERS.has(callee.name.text);
+}
+
+export interface Finding {
+  readonly file: string;
+  readonly line: number;
+  readonly kind: 'import' | 'call';
+  readonly detail: string;
+}
+
+/* ------------------------------------------------------------------------- */
+/* The instrument                                                             */
+/* ------------------------------------------------------------------------- */
+
+type SourceReader = (absolutePath: string) => string;
+const readFromDisk: SourceReader = (p) => readFileSync(p, 'utf8');
+
+interface Parsed {
+  readonly file: ts.SourceFile;
+  readonly specifiers: ts.Node[];
+  readonly findings: Finding[];
+}
+
+/**
+ * Parse one source and report both its module specifiers and any process-creation reference.
+ *
+ * Comments and string literals are invisible to this by construction: a `CallExpression`
+ * node only exists where code calls something, and a docstring naming `Bun.spawn` produces
+ * no node at all. That is the whole reason this is an AST pass.
+ */
+function parseSource(absolutePath: string, code: string): Parsed {
+  const file = ts.createSourceFile(rel(absolutePath), code, ts.ScriptTarget.Latest, true);
+  const specifiers: ts.Node[] = [];
+  const findings: Finding[] = [];
+
+  const lineOf = (node: ts.Node): number =>
+    file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1;
+
+  const record = (node: ts.Node, kind: Finding['kind'], detail: string): void => {
+    findings.push({ file: rel(absolutePath), line: lineOf(node), kind, detail });
+  };
+
+  /**
+   * Local names this file binds from `child_process`, in every binding form:
+   * `import cp from`, `import * as cp from`, `import { spawn } from`,
+   * `const cp = require(...)`, `const cp = await import(...)`.
+   *
+   * Collected in a **separate pre-pass** because a call may appear textually before the
+   * import that binds it — a function declaration hoisted above its imports is ordinary
+   * TypeScript. A single walk that populated and consulted this set at once would miss
+   * exactly those, and would do so silently.
+   */
+  const processBindings = new Set<string>();
+
+  const collectBindings = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node)
+      && ts.isStringLiteralLike(node.moduleSpecifier)
+      && PROCESS_MODULES.has(node.moduleSpecifier.text)
+      && node.importClause !== undefined) {
+      const clause = node.importClause;
+      if (clause.name !== undefined) processBindings.add(clause.name.text);
+      const named = clause.namedBindings;
+      if (named !== undefined) {
+        if (ts.isNamespaceImport(named)) processBindings.add(named.name.text);
+        else for (const element of named.elements) processBindings.add(element.name.text);
+      }
+    }
+
+    if (ts.isVariableDeclaration(node)
+      && ts.isIdentifier(node.name)
+      && node.initializer !== undefined) {
+      const init = ts.isAwaitExpression(node.initializer) ? node.initializer.expression : node.initializer;
+      if (ts.isCallExpression(init) && init.arguments.length > 0) {
+        const callee = init.expression;
+        const isRequire = ts.isIdentifier(callee) && callee.text === 'require';
+        const isDynamicImport = callee.kind === ts.SyntaxKind.ImportKeyword;
+        const arg = init.arguments[0]!;
+        if ((isRequire || isDynamicImport)
+          && ts.isStringLiteralLike(arg)
+          && PROCESS_MODULES.has(arg.text)) {
+          processBindings.add(node.name.text);
+        }
+      }
+    }
+
+    ts.forEachChild(node, collectBindings);
+  };
+  collectBindings(file);
+
+  const visit = (node: ts.Node): void => {
+    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
+      specifiers.push(node.moduleSpecifier);
+      if (ts.isStringLiteralLike(node.moduleSpecifier)
+        && PROCESS_MODULES.has(node.moduleSpecifier.text)) {
+        record(node, 'import', node.moduleSpecifier.text);
+      }
+    } else if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      const isDynamicImport = callee.kind === ts.SyntaxKind.ImportKeyword;
+      const isRequire = ts.isIdentifier(callee) && callee.text === 'require';
+
+      if ((isDynamicImport || isRequire) && node.arguments.length > 0) {
+        const arg = node.arguments[0]!;
+        specifiers.push(arg);
+        if (ts.isStringLiteralLike(arg) && PROCESS_MODULES.has(arg.text)) {
+          record(node, 'import', arg.text);
+        }
+      } else if (ts.isIdentifier(callee) && processBindings.has(callee.text)) {
+        // A bare call of something imported FROM `child_process` — `spawn(...)`.
+        record(node, 'call', `${callee.text}()`);
+      } else if (ts.isPropertyAccessExpression(callee)) {
+        // Namespaced: `cp.execFile(...)` where `cp` came from `child_process`, or `Bun.spawn`.
+        // `regex.exec(...)` reaches neither branch, which is the whole point.
+        const object = callee.expression;
+        const viaBinding = ts.isIdentifier(object) && processBindings.has(object.text);
+        if (viaBinding || isBunProcessCall(callee, file)) {
+          record(node, 'call', `${object.getText(file)}.${callee.name.text}()`);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+
+  return { file, specifiers, findings };
+}
+
+export interface QuiescenceScan {
+  /** Package-relative `.ts` paths reached, including the root. */
+  readonly files: string[];
+  /** Bare package specifiers reached (recorded, not traversed). */
+  readonly packages: string[];
+  /** Specifier expressions no static pass can resolve. Non-empty is a hard failure. */
+  readonly unresolvable: string[];
+  readonly findings: Finding[];
+}
+
+/**
+ * Walk the transitive static closure from `roots` and report every process-creation
+ * reference in it.
+ *
+ * A **dynamic** `import()` with a string-literal argument is traversed, not merely recorded.
+ * That is deliberate and conservative: `worker.ts` reaches `write/embedding.ts` only through
+ * the literal `'../../write/embedding.js'`, and that module loads strictly *after* the gate
+ * opens — so it is outside the window this test defends. Including it anyway means the claim
+ * proven here is stronger than the gate requires: the worker creates no process at any point
+ * in its life, not merely before `go`.
+ *
+ * `read` is injected solely so a seeded control can alter one file's bytes and take the
+ * identical path. Nothing on disk is modified.
+ */
+export function scanClosure(roots: readonly string[], read: SourceReader = readFromDisk): QuiescenceScan {
+  const files = new Set<string>();
+  const packages = new Set<string>();
+  const unresolvable: string[] = [];
+  const findings: Finding[] = [];
+  const queue = [...roots];
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    if (files.has(current)) continue;
+    files.add(current);
+
+    const parsed = parseSource(current, read(current));
+    findings.push(...parsed.findings);
+
+    for (const node of parsed.specifiers) {
+      if (!ts.isStringLiteralLike(node)) {
+        // A computed specifier is unanalyzable, and silence about it would be a hole exactly
+        // where the module this test excludes could enter. Fail closed and say so.
+        unresolvable.push(`${rel(current)}: ${node.getText(parsed.file)}`);
+        continue;
+      }
+      const specifier = node.text;
+      if (specifier.startsWith('node:') || specifier.startsWith('bun:')) { packages.add(specifier); continue; }
+      if (!specifier.startsWith('.')) { packages.add(specifier); continue; }
+
+      const target = resolve(dirname(current), specifier).replace(/\.js$/u, '.ts');
+      if (!existsSync(target)) { unresolvable.push(`${rel(current)}: unresolved ${specifier}`); continue; }
+      queue.push(target);
+    }
+  }
+
+  return {
+    files: [...files].map(rel).sort(),
+    packages: [...packages].sort(),
+    unresolvable,
+    findings: findings.sort((a, b) => (a.file === b.file ? a.line - b.line : a.file.localeCompare(b.file))),
+  };
+}
+
+/* ------------------------------------------------------------------------- */
+/* Calibration — before any verdict from this instrument is believed          */
+/* ------------------------------------------------------------------------- */
+
+describe('CP-063 §4.11.1a — the quiescence instrument discriminates', () => {
+  test('a real call is found; prose naming the same API is NOT', () => {
+    // The positive case. Without this, silence on the real closure means nothing.
+    const positive = parseSource(join(BROKER, 'synthetic-positive.ts'), [
+      'export function go() {',
+      '  const child = Bun.spawn(["cmd"]);',
+      '  return child;',
+      '}',
+    ].join('\n'));
+    expect(positive.findings.map((f) => f.detail)).toEqual(['Bun.spawn()']);
+
+    // The CONFUSABLE negative, and it is confusable for a measured reason: a line scan of the
+    // real closure reports three violations today, every one of them a docstring describing
+    // this very mechanism. An instrument that cannot tell prose from code would fail the
+    // clean tree — and, in the opposite polarity, would pass a dirty one forever.
+    const prose = parseSource(join(BROKER, 'synthetic-prose.ts'), [
+      '/**',
+      ' * The supervisor spawns with `Bun.spawn` and piped stdio, never child_process.',
+      ' * A future edit must not reach for spawnSync( or execFile( here.',
+      ' */',
+      "export const NOTE = 'Bun.spawn(...) and node:child_process are forbidden';",
+      "export const ALSO = { text: 'spawnSync(' };",
+    ].join('\n'));
+    expect(prose.findings).toEqual([]);
+
+    // Import forms, both static and dynamic, in both spellings.
+    for (const line of [
+      "import { spawn } from 'node:child_process';",
+      "import cp from 'child_process';",
+      "const cp2 = require('node:child_process');",
+      "await import('child_process');",
+    ]) {
+      const found = parseSource(join(BROKER, 'synthetic-import.ts'), line);
+      expect({ line, kinds: found.findings.map((f) => f.kind) }).toEqual({ line, kinds: ['import'] });
+    }
+
+    // Namespaced and bare call forms — each REACHED THROUGH A BINDING, which is what makes
+    // them process creation rather than a coincidence of method name. Both the import and
+    // the call are reported, and that redundancy is the point: the import alone is already
+    // disqualifying, so the call check is defence in depth rather than the load-bearing test.
+    expect(parseSource(join(BROKER, 's.ts'), [
+      "import * as childProcess from 'node:child_process';",
+      'childProcess.execFile("x");',
+    ].join('\n')).findings.map((f) => f.detail))
+      .toEqual(['node:child_process', 'childProcess.execFile()']);
+
+    expect(parseSource(join(BROKER, 's.ts'), [
+      "import { spawnSync } from 'child_process';",
+      'spawnSync("x");',
+    ].join('\n')).findings.map((f) => f.detail))
+      .toEqual(['child_process', 'spawnSync()']);
+
+    // A call textually ABOVE the import that binds it. This is why bindings are collected in
+    // a separate pre-pass; a single walk would consult an empty set here and report nothing.
+    expect(parseSource(join(BROKER, 's.ts'), [
+      'export function boot() { return spawn("x"); }',
+      "import { spawn } from 'node:child_process';",
+    ].join('\n')).findings.map((f) => f.detail))
+      .toEqual(['spawn()', 'node:child_process']);
+
+    // ---- THE FALSE POSITIVE THIS INSTRUMENT WAS BUILT WRONG FOR, KEPT AS A CONTROL -------
+    //
+    // The first version keyed on method NAME alone and reported a violation at
+    // `protocol.ts:920` — `/"requestId"…/.exec(text)`. That is `RegExp.prototype.exec`.
+    // Deleting `exec` from the forbidden set would have removed the false positive by
+    // creating a false NEGATIVE for `childProcess.exec("cmd")`, which is the polarity that
+    // never announces itself. Keying on the object's binding fixes both at once, and these
+    // two lines are what keep it fixed.
+    expect(parseSource(join(BROKER, 's.ts'),
+      'const m = /"requestId"\\s*:\\s*"([\\x20-\\x7e]{1,64})"/.exec(text);').findings).toEqual([]);
+    expect(parseSource(join(BROKER, 's.ts'),
+      'const parts = pattern.exec(s); const forked = tree.fork(); items.spawn();').findings).toEqual([]);
+
+    // An ordinary unrelated call is not reported either.
+    expect(parseSource(join(BROKER, 's.ts'), 'queue.push("x"); reader.drain();').findings).toEqual([]);
+  });
+
+  test('the walk reaches depth, and a computed specifier fails closed', () => {
+    // Depth, on a synthetic graph, so a walker that only inspected its root cannot pass.
+    const seeded: SourceReader = (p) => {
+      const name = rel(p);
+      if (name.endsWith('synthetic-root.ts')) return "import './synthetic-mid.js';\n";
+      if (name.endsWith('synthetic-mid.ts')) return "import './synthetic-leaf.js';\n";
+      return 'Bun.spawnSync(["x"]);\n';
+    };
+    // Only the root needs to exist on disk for the queue to start; the mid/leaf resolve
+    // against real sibling paths, so point them at files that do exist and override bytes.
+    const scan = scanClosure([WORKER], (p) => (rel(p) === 'src/embedding/broker/worker.ts'
+      ? "import './constants.js';\n"
+      : seeded(p)));
+    expect(scan.findings.length).toBeGreaterThan(0);
+
+    // A computed specifier is unanalyzable and must be recorded rather than vanish.
+    const computed = scanClosure([WORKER],
+      (p) => (rel(p) === 'src/embedding/broker/worker.ts' ? 'const n = "x"; await import(n);\n' : ''));
+    expect(computed.unresolvable.length).toBeGreaterThan(0);
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* The claim                                                                  */
+/* ------------------------------------------------------------------------- */
+
+describe('CP-063 §4.11.1a — the worker creates no process', () => {
+  test('the root exists — the population is not silently narrowed', () => {
+    expect({ root: rel(WORKER), exists: existsSync(WORKER) })
+      .toEqual({ root: rel(WORKER), exists: true });
+  });
+
+  test('worker.ts closure reaches no process-creation API', () => {
+    const scan = scanClosure([WORKER]);
+
+    // Non-vacuity first: an empty or shallow closure satisfies every assertion below.
+    expect(scan.unresolvable).toEqual([]);
+    expect(scan.files.length).toBeGreaterThan(5);
+    expect(scan.files).toContain('src/embedding/broker/worker.ts');
+
+    // The walk must have followed the governed dynamic import, or the conservative scope
+    // claimed in this file's header is not the scope actually measured.
+    expect(scan.files).toContain('src/write/embedding.ts');
+
+    // THE CLAIM.
+    expect(scan.findings).toEqual([]);
+  });
+
+  test('SEEDED CONTROL — one real spawn anywhere in the closure fails it', () => {
+    const seed = (target: string, line: string): SourceReader => (p) =>
+      (rel(p) === target ? `${line}\n${readFileSync(p, 'utf8')}` : readFileSync(p, 'utf8'));
+
+    // (a) at the ROOT.
+    const atRoot = scanClosure([WORKER],
+      seed('src/embedding/broker/worker.ts', 'const __seed = Bun.spawn(["cmd"]);'));
+    expect(atRoot.findings.map((f) => f.detail)).toContain('Bun.spawn()');
+
+    // (b) TRANSITIVELY, in a module the worker only reaches through another import. This is
+    // what proves the walk reaches depth on the REAL graph rather than only the synthetic one.
+    const atDepth = scanClosure([WORKER],
+      seed('src/embedding/broker/protocol.ts', "import { execFile } from 'node:child_process';"));
+    expect(atDepth.findings.map((f) => f.kind)).toContain('import');
+    expect(atDepth.findings.some((f) => f.file === 'src/embedding/broker/protocol.ts')).toBe(true);
+
+    // (c) the form the gated start actually risks: a helper that shells out, added to a
+    // module that loads BEFORE the gate opens. Written with its import, because that is what
+    // such a helper really looks like — and because a bare `spawnSync(` with no binding is
+    // now correctly *not* a finding, so a control written that way would silently stop
+    // discriminating while still reading like a control.
+    const preGate = scanClosure([WORKER], seed(
+      'src/embedding/broker/worker-transport.ts',
+      "import { spawnSync } from 'node:child_process';\nexport const probe = () => spawnSync('x');",
+    ));
+    expect(preGate.findings.map((f) => f.detail)).toContain('spawnSync()');
+    expect(preGate.findings.some((f) => f.file === 'src/embedding/broker/worker-transport.ts')).toBe(true);
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* The ordering property the gate depends on                                  */
+/* ------------------------------------------------------------------------- */
+
+describe('CP-063 §4.11.1a — the governed import sits after the gate', () => {
+  /**
+   * Locate two positions inside `worker.ts` and require one to precede the other.
+   *
+   * Source order is execution order here, because both statements are top-level statements
+   * of the same linear `async` function body — there is no branch or callback between them.
+   * That is the condition under which this structural check means what it says, and it is
+   * asserted below rather than assumed.
+   */
+  function positions(code: string): { gate: number; governedImport: number } {
+    const file = ts.createSourceFile('worker.ts', code, ts.ScriptTarget.Latest, true);
+    let gate = -1;
+    let governedImport = -1;
+
+    const visit = (node: ts.Node): void => {
+      if (ts.isCallExpression(node)
+        && node.expression.kind === ts.SyntaxKind.ImportKeyword
+        && node.arguments.length > 0) {
+        const arg = node.arguments[0]!;
+        if (ts.isStringLiteralLike(arg) && arg.text === '../../write/embedding.js') {
+          // **FIRST occurrence, not last.** Recording the last was a real defect in this
+          // instrument: adding a second, EARLY governed import above the gate would leave the
+          // later one still trailing it, and the comparison would pass while the property it
+          // names had been broken. The earliest governed load is the one the gate must precede.
+          const start = node.getStart(file);
+          if (governedImport < 0 || start < governedImport) governedImport = start;
+        }
+      }
+      // `const release = await released;` — the gate. First occurrence, same reasoning.
+      if (ts.isVariableDeclaration(node)
+        && ts.isIdentifier(node.name)
+        && node.name.text === 'release'
+        && node.initializer !== undefined
+        && ts.isAwaitExpression(node.initializer)) {
+        const start = node.getStart(file);
+        if (gate < 0 || start < gate) gate = start;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(file);
+    return { gate, governedImport };
+  }
+
+  test('the governed dynamic import appears AFTER the release gate', () => {
+    const code = readFileSync(WORKER, 'utf8');
+    const { gate, governedImport } = positions(code);
+
+    // Both must be found, or the comparison is between two sentinels and passes vacuously.
+    expect({ gateFound: gate >= 0, importFound: governedImport >= 0 })
+      .toEqual({ gateFound: true, importFound: true });
+    expect(gate).toBeLessThan(governedImport);
+
+    // CONFUSABLE NEGATIVE: the identical predicate on a source whose two statements are
+    // swapped must FAIL. Without this the comparison could be satisfied by any two positions.
+    const swapped = [
+      "const embeddingModule = await import('../../write/embedding.js');",
+      'const release = await released;',
+    ].join('\n');
+    const bad = positions(swapped);
+    expect({ gateFound: bad.gate >= 0, importFound: bad.governedImport >= 0 })
+      .toEqual({ gateFound: true, importFound: true });
+    expect(bad.gate).toBeGreaterThan(bad.governedImport);
+
+    // THE DEFECT THIS INSTRUMENT ACTUALLY HAD: an EARLY governed import, with the ordinary
+    // one still trailing the gate. Recording the last occurrence made this pass; recording
+    // the first makes it fail, which is what the property requires.
+    const earlyLeak = [
+      "const warm = await import('../../write/embedding.js');",
+      'const release = await released;',
+      "const embeddingModule = await import('../../write/embedding.js');",
+    ].join('\n');
+    const leaked = positions(earlyLeak);
+    expect({ gateFound: leaked.gate >= 0, importFound: leaked.governedImport >= 0 })
+      .toEqual({ gateFound: true, importFound: true });
+    expect(leaked.gate).toBeGreaterThan(leaked.governedImport);
+
+    // And a second gate later in the file must not rescue an early import either.
+    const twoGates = [
+      "const warm = await import('../../write/embedding.js');",
+      'const release = await released;',
+    ].join('\n');
+    expect(positions(twoGates).gate).toBeGreaterThan(positions(twoGates).governedImport);
+  });
+});
