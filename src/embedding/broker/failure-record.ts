@@ -364,6 +364,25 @@ export function reconcilePriorGeneration(
     } else {
       failureCount += 1;
     }
+  } else if (priorClass === 'failure_bound_reached') {
+    // **§4.11.5 assigns this class a consequence, and it had none.** Its closed vocabulary
+    // reads: *"`failure_bound_reached` (the supervisor gave up; clients do not elect until
+    // cooldown or a user clear)"*. Only `unclean` incremented, and `gpu_context_lost` set
+    // the posture — so a supervisor that gave up was treated exactly like a clean idle exit.
+    //
+    // **That reopened half of the bypass this record exists to close.** Worker deaths are
+    // supervisor-INTERNAL: a supervisor can exhaust its own §4.10 replacement bound, write
+    // this marker and exit *cleanly*, leaving `failureCount` at 0 with `opened == closed`.
+    // The next client would elect immediately and the same worker-crash loop would repeat —
+    // §4.11.5's *"indefinite crash → exit → restart loop invisible to each individual
+    // supervisor."* Found by §9.1 item 14's arm, which is what that item is for.
+    //
+    // Saturating the existing counter rather than adding a `boundReachedAtMs` field keeps the
+    // landed record schema unchanged and makes "or a user clear" the *same* path it already
+    // is. The window restarts at `nowMs` so the cooldown runs from the moment the giving-up
+    // supervisor is observed, not from some older failure.
+    failureCount = Math.max(failureCount, config.threshold);
+    windowStart = nowMs;
   }
 
   // §4.11.6: the observing supervisor's knowledge survives its death and reaches this client.
