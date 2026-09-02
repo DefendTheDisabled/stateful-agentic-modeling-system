@@ -31,6 +31,10 @@ import {
 const PACKAGE_ROOT = join(import.meta.dir, '..', '..');
 const MODEL_ID = 'nomic-ai/nomic-embed-text-v1.5';
 
+/** The two artifact closures the Stage-A CPU/q8 profile binds (§3.5.1, evidence §4.2). */
+const MODEL_CLOSURE = ['config.json', 'onnx/model_quantized.onnx'];
+const TOKENIZER_CLOSURE = ['tokenizer.json', 'tokenizer_config.json'];
+
 const BASE: BuildComparedCoreInput = {
   model: MODEL_ID,
   modelArtifactManifest: 'sha256:aa',
@@ -62,9 +66,26 @@ function locateSourceModelCache(): string | null {
 const SOURCE_MODEL_CACHE = locateSourceModelCache();
 
 describe('CP-063 §3.5.1 — canonical form and exact-string comparison', () => {
-  test('canonical form is key-sorted with no insignificant whitespace, recursively', () => {
+  test('canonical form is key-sorted with no INSIGNIFICANT whitespace, recursively', () => {
     expect(canonicalize({ b: 1, a: { d: 2, c: 3 } })).toBe('{"a":{"c":3,"d":2},"b":1}');
-    expect(canonicalComparedCore(buildComparedCore(BASE))).not.toContain(' ');
+
+    const canonical = canonicalComparedCore(buildComparedCore(BASE));
+
+    // The property §3.5.1 states is "no insignificant whitespace" — whitespace BETWEEN
+    // tokens. A first version of this assertion demanded the canonical string contain no
+    // space at all, which is a different and false property: `queryPrefix` is the literal
+    // `"search_query: "` and its trailing space is SIGNIFICANT model input. The check has to
+    // discriminate structural whitespace from string content, so it is stated as the
+    // round-trip identity that defines the canonical form.
+    expect(canonical).toBe(JSON.stringify(JSON.parse(canonical)));
+    expect(canonical).toContain('"search_query: "');   // significant space, deliberately present
+
+    // CONFUSABLE NEGATIVE: the same value pretty-printed carries only insignificant
+    // whitespace and must fail the identical check — otherwise the round-trip assertion
+    // would be passing on any string at all.
+    const pretty = JSON.stringify(JSON.parse(canonical), null, 2);
+    expect(pretty).not.toBe(JSON.stringify(JSON.parse(pretty)));
+    expect(pretty).toContain('\n');
   });
 
   test('CONFUSABLE POSITIVE: two independently constructed equal cores compare equal', () => {
@@ -124,7 +145,10 @@ describe('CP-063 §3.5.1 — canonical form and exact-string comparison', () => 
     const core = buildComparedCore(BASE);
     expect(hasExactComparedCoreKeys(core)).toBe(true);
     expect(hasExactComparedCoreKeys({ ...core, extra: 1 })).toBe(false);
-    const { pooling, ...missing } = core as Record<string, unknown>;
+    // `as unknown as` is required: ComparedCore and Record<string, unknown> do not overlap
+    // sufficiently for a direct assertion (TS2352), because ComparedCore's members are
+    // readonly and literal-typed.
+    const { pooling, ...missing } = core as unknown as Record<string, unknown>;
     expect(pooling).toBeDefined();
     expect(hasExactComparedCoreKeys(missing)).toBe(false);
     expect([...COMPARED_CORE_KEYS]).toEqual([...COMPARED_CORE_KEYS].sort());
@@ -143,17 +167,54 @@ describe('CP-063 §3.5.1 — provider/dtype binding accepts exactly two pairs', 
 
 describe('CP-063 §3.5.1 — artifact-closure digests', () => {
   test.skipIf(SOURCE_MODEL_CACHE === null)(
-    'reproduces the step-1 reference digests, computed by an INDEPENDENT implementation',
+    'produces the corrected reference digests, under an ORDINAL collation',
     () => {
-      // The step-1 references were digested by a separate PowerShell implementation of the
-      // same §3.5.1 rule (sorted logical-relative paths → per-file SHA-256 → manifest-root
-      // SHA-256). Agreement between two independent implementations is materially stronger
-      // evidence that the rule is implemented correctly than a self-consistent round trip.
+      // §3.5.1 says "sorted logical-relative paths" without naming a collation, and the
+      // collation turns out to be load-bearing. The step-1 values in evidence §4.2 were
+      // computed by an inline PowerShell function that was never committed to any file;
+      // PowerShell's `Sort-Object` is CULTURE-AWARE and ordered `tokenizer_config.json`
+      // before `tokenizer.json`, where an ordinal sort orders `tokenizer.json` first
+      // (`.` = 0x2E precedes `_` = 0x5F). The tokenizer value recorded at §4.2 is therefore
+      // wrong and is superseded here; the model value stands.
+      //
+      // Ordinal is the correct reading: a culture-aware sort makes the digest depend on the
+      // host locale, so identical bytes would digest differently on a differently-configured
+      // machine and produce a permanent `profile_mismatch` that "looks like a corrupted
+      // install" — the exact failure §3.5.1 invokes when it pins one digest form.
       const base = join(SOURCE_MODEL_CACHE!, ...MODEL_ID.split('/'));
       expect(closureDigest(base, ['config.json', 'onnx/model_quantized.onnx']))
         .toBe('sha256:fe57651807a9446fa7350822cdb2bad70f95fc83864fc95091a013edf7f59729');
       expect(closureDigest(base, ['tokenizer.json', 'tokenizer_config.json']))
-        .toBe('sha256:fe868d5e712b9e7d9e09011f0612a07bbbaafeaaff28eeafa19e8e894049624a');
+        .toBe('sha256:171da98a719efec7ad6a3d3868d3d082ddd659e209e3e1cd11c7d9e09e122eb1');
+      // The superseded value must NOT be reproducible by this implementation.
+      expect(closureDigest(base, ['tokenizer.json', 'tokenizer_config.json']))
+        .not.toBe('sha256:fe868d5e712b9e7d9e09011f0612a07bbbaafeaaff28eeafa19e8e894049624a');
+    },
+  );
+
+  test.skipIf(SOURCE_MODEL_CACHE === null)(
+    'the collation is ORDINAL, proven where the two collations actually diverge',
+    () => {
+      // A discriminating pair. The tokenizer closure is the ONLY place these two collations
+      // differ, which is both why the defect existed and why it was invisible in the model
+      // closure — so asserting the rule anywhere else would be a check that cannot fail.
+      const ordinal = [...TOKENIZER_CLOSURE].sort();
+      const cultureAware = [...TOKENIZER_CLOSURE].sort((a, b) => a.localeCompare(b));
+      expect(ordinal).toEqual(['tokenizer.json', 'tokenizer_config.json']);
+      expect(cultureAware).toEqual(['tokenizer_config.json', 'tokenizer.json']);
+      expect(ordinal).not.toEqual(cultureAware);
+
+      // CONTROL: the model closure sorts identically under both, which is why its digest
+      // matched under the defective instrument and why no systematic cause (encoding,
+      // separator, trailing newline, path normalization) is in play.
+      expect([...MODEL_CLOSURE].sort()).toEqual([...MODEL_CLOSURE].sort((a, b) => a.localeCompare(b)));
+
+      // `closureDigest` sorts internally, so supplying either input order must yield the
+      // ordinal result — the implementation never adopts the caller's ordering.
+      const base = join(SOURCE_MODEL_CACHE!, ...MODEL_ID.split('/'));
+      expect(closureDigest(base, cultureAware)).toBe(closureDigest(base, ordinal));
+      expect(closureDigest(base, ordinal))
+        .toBe('sha256:171da98a719efec7ad6a3d3868d3d082ddd659e209e3e1cd11c7d9e09e122eb1');
     },
   );
 
