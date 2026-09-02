@@ -4,24 +4,28 @@
  * Authored: Partner-Opus 2026-09-02 (CP-063 Rev 32, Stage-A ordering step 4).
  * Frozen by: CP-063 §4.8a, §4.10, §5.2, §7.2a, DD-20.
  *
- * ## PARTIAL at step 4 — what is here, and what is deliberately not yet
+ * ## COMPLETE at step 7 — the four jobs §7.2a gives this module
  *
- * §7.2a gives this module four jobs. Only the first is needed by `worker.ts`, so only the
- * first is implemented, and the rest are named rather than stubbed:
- *
- *   1. **DONE** — the numeric process value backing the broker-private `terminal_guard`
- *      exit class (§4.8a).
- *   2. Deferred to step 7 — §5.2's provisional queue quantities, which `queue.ts` consumes.
- *   3. Deferred to step 7 — read-only imports of the landed `EMBEDDING_QUERY_TIMEOUT_MS`,
+ *   1. The numeric process value backing the broker-private `terminal_guard` exit class
+ *      (§4.8a) — landed at step 4.
+ *   2. §5.2's provisional queue quantities, which `queue.ts` consumes.
+ *   3. Read-only imports of the landed `EMBEDDING_QUERY_TIMEOUT_MS`,
  *      `EMBEDDING_DOCUMENT_TIMEOUT_MS`, `EMBEDDING_MAX_BATCH_SIZE` and
  *      `EMBEDDING_STALL_UNAVAILABLE_MS`, §4.7's affine batch-timeout formula reproduced
  *      because the provider's helper is private, and the derived conservative bound
- *      `max(query, scalar document, batchTimeout(max batch)) + stall` = 126,000 ms.
- *   4. Deferred to step 7 — the pure startup validator requiring the provisional supervisor
- *      custody deadline to be ≥ that bound, and refusing an inverted pair (§9.1 item 15).
+ *      `max(query, scalar document, batchTimeout(max batch)) + stall`.
+ *   4. The pure startup validator requiring the provisional supervisor custody deadline to
+ *      be ≥ that bound, and refusing an inverted pair (§9.1 item 15).
  *
- * Writing 2–4 now would put an unexercised validator in the tree ahead of the modules that
- * give it meaning; §9.1 item 15 is mapped to the lifecycle test, which does not exist yet.
+ * **Every number below marked PROVISIONAL is a Stage-A placeholder, not a measurement.**
+ * §5.2 is explicit that the capacity quantities are Stage-B (B5) outputs; Stage A proves the
+ * mechanisms fire, Stage B replaces the values. Each one records what it bounds and what
+ * evidence would replace it, so a later reader can tell an unmeasured placeholder from a
+ * derived value — the failure CP-062's `EMBEDDING_INIT_UNAVAILABLE_MS` note guards against.
+ *
+ * **The imports of `../../constants.js` are read-only and this module sets nothing there.**
+ * §9.1 item 15 requires the CP-062 values to be *read*, not modified; `src/constants.ts` is
+ * outside the Stage-A modification set (§7.2a).
  *
  * **Root-barrel omission is deliberate** (§7.2a): `src/index.ts` re-exports `./types.js` and
  * `./constants.js`, so broker values placed there would become public API of the SAMS
@@ -30,6 +34,13 @@
  * and organisation at Stage A, not enforced inaccessibility. Phase D must add a package
  * boundary or narrow the claim.
  */
+
+import {
+  EMBEDDING_QUERY_TIMEOUT_MS,
+  EMBEDDING_DOCUMENT_TIMEOUT_MS,
+  EMBEDDING_MAX_BATCH_SIZE,
+  EMBEDDING_STALL_UNAVAILABLE_MS,
+} from '../../constants.js';
 
 /**
  * The process exit code carrying the broker-private **`terminal_guard`** exit class.
@@ -51,3 +62,211 @@ export const EXIT_TERMINAL_GUARD = 70;
 /** Ordinary, deliberate worker shutdown — distinct from {@link EXIT_TERMINAL_GUARD} so the
  *  supervisor can tell a clean stop from a terminal-realm stop (§4.11.5's exit classes). */
 export const EXIT_WORKER_CLEAN = 0;
+
+/* ------------------------------------------------------------------------- */
+/* §4.7's affine batch timeout, reproduced                                    */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * §4.7's batch-timeout rule: `min(2000 + 500 × ceil(N / 16), 8000)` ms.
+ *
+ * **Reproduced rather than imported because the provider's helper is private** — it is
+ * `write/embedding.ts:545–546`, applied at `:615`, and is not exported. §7.2a places that
+ * file outside the Stage-A modification set, so exporting it is not available.
+ *
+ * **Reproduction is a real hazard and is treated as one.** Rev 24 got this wrong in both
+ * directions — a flat document timeout increased false timeouts on large batches, and a
+ * blanket affine formula loosened the scalar case to 2,500 ms where production uses 2,000 ms.
+ * The scalar rules are therefore *not* expressed through this function: `query` and scalar
+ * `document` use their own landed constants below, exactly as §4.7's table requires.
+ * A divergence between this reproduction and the provider is a silent parity defect, which is
+ * why the queue test asserts the two named table values (N=1 → 2,500 is NOT used; N=128 →
+ * 6,000) rather than trusting the arithmetic.
+ */
+export function batchTimeoutMs(itemCount: number): number {
+  if (!Number.isInteger(itemCount) || itemCount < 1) {
+    throw new RangeError('batchTimeoutMs requires a positive integer item count');
+  }
+  return Math.min(2_000 + 500 * Math.ceil(itemCount / 16), 8_000);
+}
+
+/* ------------------------------------------------------------------------- */
+/* The derived conservative classification bound (§4.10, §9.1 item 15, DD-20)  */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The conservative instant at which **any** runnable request kind can classify
+ * `ownership_stall`: `max(query, scalar document, batchTimeout(max batch)) + stall`.
+ *
+ * At the landed values this is `max(200, 2000, 6000) + 120000 = 126,000 ms`, which is the
+ * figure §9.1 item 15 and §13.3 both state. It is **derived here, not transcribed** — if a
+ * later CP-062 revision changes any input, this recomputes and the validator moves with it,
+ * whereas a transcribed 126,000 would silently go stale.
+ *
+ * `EMBEDDING_INIT_UNAVAILABLE_MS` is deliberately **absent** from the maximum: §4.10 and
+ * CP-062 §6.15 make it a *notification* deadline that never cancels the operation it
+ * observes, so it creates no custody floor. Including it would inflate the bound to 30
+ * minutes and make the custody deadline useless.
+ */
+export const CONSERVATIVE_CLASSIFICATION_BOUND_MS =
+  Math.max(
+    EMBEDDING_QUERY_TIMEOUT_MS,
+    EMBEDDING_DOCUMENT_TIMEOUT_MS,
+    batchTimeoutMs(EMBEDDING_MAX_BATCH_SIZE),
+  ) + EMBEDDING_STALL_UNAVAILABLE_MS;
+
+/* ------------------------------------------------------------------------- */
+/* §5.2 provisional quantities — Stage-B (B5) outputs, placeholders here       */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * PROVISIONAL. Global queue depth — the count of admitted, unsettled parent requests.
+ *
+ * **This single number is the memory bound.** §5 chooses `global depth × maximum request
+ * size` over a byte-accounting ledger deliberately, so the bound must be stated as a number
+ * rather than left implicit: at 32 parents × §4.6's 2,097,152-byte request cap the worst case
+ * is **67,108,864 bytes (64 MiB)** of queued request text, reached only if every queued
+ * request is a full 128 × 2,048-character batch. Ordinary traffic is overwhelmingly scalar.
+ *
+ * Replaced by B5. **If B5 finds 64 MiB unacceptable, the lever is this depth, not a new
+ * ledger** — reintroducing byte accounting would reverse a design decision §5 already made.
+ */
+export const QUEUE_GLOBAL_DEPTH_CAP = 32;
+
+/**
+ * PROVISIONAL. Slots within {@link QUEUE_GLOBAL_DEPTH_CAP} reserved for `foreground`.
+ *
+ * §5: a global cap alone lets a background bulk drain fill the queue and refuse a user's
+ * search *before the selection rule ever engages*. The reservation is enforced reactively —
+ * background may fill the queue, and a foreground admission that would otherwise be refused
+ * displaces the **tail** of the background deque (§9.1 item 17). Whether it ever binds is a
+ * B5 question; §5 requires the mechanism regardless, because without it the foreground
+ * invariant is unenforceable.
+ *
+ * A quarter of the depth. Must satisfy `0 ≤ reservation ≤ globalCap`; **0 disables
+ * displacement**, which is exactly item 17's negative control.
+ */
+export const QUEUE_FOREGROUND_RESERVATION = 8;
+
+/**
+ * PROVISIONAL. Maximum unsettled parents for any one connection.
+ *
+ * §5 requires `1 ≤ perConnectionCap < globalCap` — a per-connection cap equal to the global
+ * cap enforces nothing. A plugin process holds at most one connection, so this is also the
+ * per-client bound. All chunks of a chunked batch charge to the same parent, so chunking
+ * cannot multiply a client's occupancy.
+ */
+export const QUEUE_PER_CONNECTION_CAP = 8;
+
+/**
+ * PROVISIONAL. Maximum items dispatched to the worker in one chunk.
+ *
+ * A 128-item batch becomes 4 dispatches, so foreground work waits at most one chunk rather
+ * than one full batch. **See {@link chunkItemsFor} for the scope decision and the CP tension
+ * it resolves.**
+ */
+export const QUEUE_CHUNK_ITEMS = 32;
+
+/**
+ * PROVISIONAL. Consecutive `foreground` dispatches after which one `background` chunk is
+ * taken instead. §5: "That single exception is the entire anti-starvation rule."
+ */
+export const QUEUE_FOREGROUND_RUN_BEFORE_BACKGROUND = 8;
+
+/**
+ * The chunk size for a request of the given class.
+ *
+ * **DECISION, and it resolves a tension inside §5 rather than choosing freely.** §5's
+ * preemption bullet says *"A large **background** batch is split into bounded chunks before
+ * native entry"*, while §5.1's invariant table states the obligation generally — *"No
+ * head-of-line blocking on **a long batch** → Chunk the batch before native entry; re-select
+ * after each dispatch."* An implementer reading either alone builds a different queue.
+ *
+ * **Both classes are chunked here**, because the general form satisfies the narrow one and
+ * the converse is false: a 128-item *foreground* batch would otherwise block a foreground
+ * 200 ms query behind one long dispatch, which is precisely the invariant §5.1 names. The
+ * cost is per-dispatch overhead on foreground batches, which is small against ~5.8 ms/item.
+ *
+ * **What would reverse it:** B5 measuring the per-dispatch overhead as material for
+ * foreground batches, with no observed foreground query stuck behind one. **Queued for
+ * Rev 35: §5 and §5.1 should say the same thing.**
+ */
+export function chunkItemsFor(_serviceClass: 'foreground' | 'background'): number {
+  return QUEUE_CHUNK_ITEMS;
+}
+
+/** PROVISIONAL (§4.9). Supervisor idle timeout before it exits and releases the model. */
+export const SUPERVISOR_IDLE_SHUTDOWN_MS = 300_000;
+
+/** PROVISIONAL (§4.3). How long a losing client waits for a starting supervisor to accept
+ *  before spending its one connect-and-start retry (§4.7). */
+export const STARTING_SUPERVISOR_WAIT_MS = 10_000;
+
+/**
+ * PROVISIONAL (§4.10, DD-20, §9.1 item 15). The supervisor's worker custody deadline.
+ *
+ * **Set exactly at {@link CONSERVATIVE_CLASSIFICATION_BOUND_MS}, deliberately.** The
+ * validator requires `≥`, so equality is the tightest admissible value and it makes the
+ * relationship between the two visible rather than hidden behind an arbitrary margin. It
+ * also means the validator's boundary is exercised by the real value, and the test asserts
+ * both sides of it (bound − 1 must reject, bound must accept).
+ */
+export const SUPERVISOR_CUSTODY_DEADLINE_MS = CONSERVATIVE_CLASSIFICATION_BOUND_MS;
+
+/** PROVISIONAL (§4.11.5). Windowed cross-generation failure bound: how many unclean
+ *  generations within {@link CROSS_GENERATION_FAILURE_WINDOW_MS} stop clients electing. */
+export const CROSS_GENERATION_FAILURE_THRESHOLD = 5;
+
+/** PROVISIONAL (§4.11.5). The window over which {@link CROSS_GENERATION_FAILURE_THRESHOLD}
+ *  is counted. Failure counting is windowed, never cumulative-forever. */
+export const CROSS_GENERATION_FAILURE_WINDOW_MS = 600_000;
+
+/** PROVISIONAL (§4.11.5). How long clients stay in the unavailable condition after the bound
+ *  is exceeded, absent a user or operator clear. */
+export const CROSS_GENERATION_FAILURE_COOLDOWN_MS = 300_000;
+
+/** PINNED-PROVISIONAL (§4.4). Handshake deadline; crossing it closes generically with no
+ *  request slot allocated. Freezes publicly at Phase D. */
+export const HANDSHAKE_DEADLINE_MS = 5_000;
+
+/** PINNED-PROVISIONAL (§4.4). Concurrent pre-handshake connections the supervisor accepts;
+ *  the next one is closed generically without allocating a request slot. */
+export const MAX_PRE_HANDSHAKE_CONNECTIONS = 16;
+
+/* ------------------------------------------------------------------------- */
+/* The pure startup validator (§9.1 item 15)                                  */
+/* ------------------------------------------------------------------------- */
+
+/** Why a custody deadline was refused. Content-free; never reaches a peer. */
+export type CustodyDeadlineRejection =
+  | 'not_a_positive_integer'
+  | 'below_conservative_classification_bound';
+
+export type CustodyDeadlineValidation =
+  | { readonly ok: true; readonly deadlineMs: number; readonly boundMs: number }
+  | { readonly ok: false; readonly rejection: CustodyDeadlineRejection; readonly deadlineMs: unknown; readonly boundMs: number };
+
+/**
+ * §9.1 item 15: before READY, accept only a provisional supervisor custody deadline
+ * **≥ {@link CONSERVATIVE_CLASSIFICATION_BOUND_MS}**, and reject a synthetic value below it
+ * **without editing or injecting a different CP-062 constant**.
+ *
+ * Pure: no clock, no I/O, no CP-062 state. It answers about the value it is given against
+ * the bound derived from the landed constants, which is what makes it testable with a
+ * synthetic value and what keeps §9.1 item 15's negative control honest — the control
+ * changes the *deadline*, never the constants.
+ *
+ * A deadline shorter than the bound would let the supervisor terminate a worker that is
+ * still inside a legitimately slow dispatch, turning DD-20's custody guarantee into a
+ * spurious-kill generator.
+ */
+export function validateCustodyDeadlineMs(deadlineMs: unknown): CustodyDeadlineValidation {
+  const boundMs = CONSERVATIVE_CLASSIFICATION_BOUND_MS;
+  if (typeof deadlineMs !== 'number' || !Number.isInteger(deadlineMs) || deadlineMs <= 0) {
+    return { ok: false, rejection: 'not_a_positive_integer', deadlineMs, boundMs };
+  }
+  if (deadlineMs < boundMs) {
+    return { ok: false, rejection: 'below_conservative_classification_bound', deadlineMs, boundMs };
+  }
+  return { ok: true, deadlineMs, boundMs };
+}

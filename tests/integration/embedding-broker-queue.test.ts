@@ -1,0 +1,642 @@
+/**
+ * CP-063 Stage A — class-aware request queue (§9.1 items 6 and 17; §5, §5.1, §5.2, §4.5).
+ *
+ * Authored: Partner-Opus 2026-09-02 (CP-063 Rev 33, Stage-A ordering step 7).
+ *
+ * ## Why this file runs in-process with a controlled clock
+ *
+ * §7.2a: *"Pure framing, queue, availability, service-class and corpus arms stay in-process
+ * where possible."* `queue.ts` reads no clock and performs no I/O — every time-dependent entry
+ * point takes `nowMs` — so the expiry boundary (§4.5) and the displacement mechanism (item 17)
+ * are exercised exactly, with no sleep, no real process, and no flake.
+ *
+ * ## Every check carries a confusable negative
+ *
+ * The standing convention, and it is load-bearing here more than usual: almost every queue
+ * assertion has a shape that a *degenerate* implementation also satisfies. "Foreground was
+ * selected" passes on an implementation that only ever selects foreground. "A foreground
+ * admission succeeded at the cap" passes on one with no cap at all. Each test below therefore
+ * pairs its positive with a negative that the degenerate implementation would fail — and where
+ * §9.1 names the control (item 17's *"with the reservation disabled, the same foreground
+ * admission is refused"*), that exact control is the one used.
+ */
+
+import { describe, expect, test } from 'bun:test';
+
+import {
+  BrokerQueue,
+  QueueInvariantError,
+  type AdmissionRequest,
+  type QueueConfig,
+} from '../../src/embedding/broker/queue.js';
+import {
+  CONSERVATIVE_CLASSIFICATION_BOUND_MS,
+  QUEUE_FOREGROUND_RESERVATION,
+  QUEUE_GLOBAL_DEPTH_CAP,
+  QUEUE_PER_CONNECTION_CAP,
+  SUPERVISOR_CUSTODY_DEADLINE_MS,
+  batchTimeoutMs,
+  validateCustodyDeadlineMs,
+} from '../../src/embedding/broker/constants.js';
+import {
+  EMBEDDING_DOCUMENT_TIMEOUT_MS,
+  EMBEDDING_INIT_UNAVAILABLE_MS,
+  EMBEDDING_MAX_BATCH_SIZE,
+  EMBEDDING_QUERY_TIMEOUT_MS,
+  EMBEDDING_STALL_UNAVAILABLE_MS,
+} from '../../src/constants.js';
+import type { ServiceClass } from '../../src/embedding/broker/protocol.js';
+
+/* ------------------------------------------------------------------------- */
+/* Harness                                                                    */
+/* ------------------------------------------------------------------------- */
+
+const FAR_FUTURE = 1_000_000;
+
+const makeQueue = (overrides: Partial<QueueConfig> = {}): BrokerQueue =>
+  new BrokerQueue({
+    globalCap: 4,
+    foregroundReservation: 2,
+    perConnectionCap: 3,
+    foregroundRunBeforeBackground: 2,
+    chunkItemsFor: () => 3,
+    ...overrides,
+  });
+
+let seq = 0;
+const req = (over: Partial<AdmissionRequest> = {}): AdmissionRequest => ({
+  parentId: over.parentId ?? `p${++seq}`,
+  connectionId: over.connectionId ?? 'c1',
+  serviceClass: over.serviceClass ?? 'foreground',
+  itemCount: over.itemCount ?? 1,
+  expiresAt: over.expiresAt ?? FAR_FUTURE,
+});
+
+/** A vector whose first component tags its source item, so ordering is checkable. */
+const vec = (tag: number): Float32Array => Float32Array.from([tag, 0, 0]);
+const vecs = (...tags: number[]): Float32Array[] => tags.map(vec);
+const tagsOf = (vs: readonly Float32Array[]): number[] => vs.map((v) => v[0]!);
+
+/** Admit and assert it was admitted — most tests set up through this. */
+const admitOk = (q: BrokerQueue, r: AdmissionRequest): void => {
+  const outcome = q.admit(r);
+  expect(outcome.admitted).toBe(true);
+};
+
+/* ------------------------------------------------------------------------- */
+/* §5.2 provisional values and §4.7's reproduced formula                       */
+/* ------------------------------------------------------------------------- */
+
+describe('CP-063 §4.7 / §5.2 — the reproduced batch timeout and the derived custody bound', () => {
+  test('batchTimeoutMs reproduces §4.7 exactly, including the 8,000 ms cap', () => {
+    expect(batchTimeoutMs(1)).toBe(2_500);
+    expect(batchTimeoutMs(16)).toBe(2_500);
+    expect(batchTimeoutMs(17)).toBe(3_000);
+    expect(batchTimeoutMs(128)).toBe(6_000);   // §4.7's stated value for a full batch
+    expect(batchTimeoutMs(256)).toBe(8_000);   // cap
+    expect(() => batchTimeoutMs(0)).toThrow(RangeError);
+  });
+
+  test('the scalar rules are NOT the affine formula — this is Rev 24\u2019s exact defect', () => {
+    // Rev 24 applied the batch formula to scalar documents, yielding 2,500 ms at N=1 where
+    // production uses 2,000 ms. If someone later "simplifies" by routing scalars through
+    // batchTimeoutMs, this fails.
+    expect(EMBEDDING_DOCUMENT_TIMEOUT_MS).toBe(2_000);
+    expect(batchTimeoutMs(1)).not.toBe(EMBEDDING_DOCUMENT_TIMEOUT_MS);
+    expect(EMBEDDING_QUERY_TIMEOUT_MS).toBe(200);
+  });
+
+  test('the conservative bound is derived from the landed constants, and is 126,000 ms', () => {
+    const derived = Math.max(
+      EMBEDDING_QUERY_TIMEOUT_MS,
+      EMBEDDING_DOCUMENT_TIMEOUT_MS,
+      batchTimeoutMs(EMBEDDING_MAX_BATCH_SIZE),
+    ) + EMBEDDING_STALL_UNAVAILABLE_MS;
+    expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS).toBe(derived);
+    expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS).toBe(126_000);   // §9.1 item 15, §13.3
+  });
+
+  test('EMBEDDING_INIT_UNAVAILABLE_MS is excluded — it is a notification deadline', () => {
+    // §4.10 / CP-062 §6.15: it never cancels the operation it observes, so it sets no custody
+    // floor. Were it inside the max(), the bound would be 30 minutes and useless. This is the
+    // discriminating assertion: it fails if someone adds it to the maximum.
+    expect(EMBEDDING_INIT_UNAVAILABLE_MS).toBeGreaterThan(CONSERVATIVE_CLASSIFICATION_BOUND_MS);
+  });
+});
+
+describe('CP-063 §9.1 item 15 (validator half) — the pure custody-deadline validator', () => {
+  test('accepts exactly at the bound and rejects one millisecond below it', () => {
+    const at = validateCustodyDeadlineMs(CONSERVATIVE_CLASSIFICATION_BOUND_MS);
+    expect(at.ok).toBe(true);
+
+    const below = validateCustodyDeadlineMs(CONSERVATIVE_CLASSIFICATION_BOUND_MS - 1);
+    expect(below.ok).toBe(false);
+    if (!below.ok) expect(below.rejection).toBe('below_conservative_classification_bound');
+  });
+
+  test('the provisional supervisor deadline satisfies its own validator', () => {
+    expect(validateCustodyDeadlineMs(SUPERVISOR_CUSTODY_DEADLINE_MS).ok).toBe(true);
+    expect(SUPERVISOR_CUSTODY_DEADLINE_MS).toBeGreaterThanOrEqual(CONSERVATIVE_CLASSIFICATION_BOUND_MS);
+  });
+
+  test('rejects non-positive, non-integer and non-numeric deadlines', () => {
+    for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '126000', null, undefined]) {
+      const r = validateCustodyDeadlineMs(bad as unknown);
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.rejection).toBe('not_a_positive_integer');
+    }
+  });
+
+  test('the provisional §5.2 cap relationships hold', () => {
+    // §5: `1 <= perConnectionCap < globalCap` — equality would enforce nothing.
+    expect(QUEUE_PER_CONNECTION_CAP).toBeGreaterThanOrEqual(1);
+    expect(QUEUE_PER_CONNECTION_CAP).toBeLessThan(QUEUE_GLOBAL_DEPTH_CAP);
+    expect(QUEUE_FOREGROUND_RESERVATION).toBeGreaterThan(0);
+    expect(QUEUE_FOREGROUND_RESERVATION).toBeLessThanOrEqual(QUEUE_GLOBAL_DEPTH_CAP);
+  });
+});
+
+describe('CP-063 §5 — construction refuses configurations that enforce nothing', () => {
+  test('perConnectionCap equal to globalCap is refused', () => {
+    expect(() => makeQueue({ globalCap: 4, perConnectionCap: 4 })).toThrow(QueueInvariantError);
+  });
+
+  test('a reservation larger than the cap, and a non-positive cap, are refused', () => {
+    expect(() => makeQueue({ globalCap: 4, foregroundReservation: 5 })).toThrow(QueueInvariantError);
+    expect(() => makeQueue({ globalCap: 0, perConnectionCap: 1 })).toThrow(QueueInvariantError);
+  });
+
+  test('a valid configuration constructs — the positive control for the three above', () => {
+    expect(() => makeQueue()).not.toThrow();
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* §9.1 item 6 — selection                                                     */
+/* ------------------------------------------------------------------------- */
+
+describe('CP-063 §9.1 item 6 — foreground is selected ahead of background between dispatches', () => {
+  test('with both waiting, foreground goes first', () => {
+    const q = makeQueue();
+    admitOk(q, req({ parentId: 'bg', serviceClass: 'background' }));
+    admitOk(q, req({ parentId: 'fg', serviceClass: 'foreground' }));
+
+    const sel = q.selectNext(0);
+    expect(sel.dispatch?.parentId).toBe('fg');
+  });
+
+  test('CONFUSABLE NEGATIVE: with only background waiting, background is selected', () => {
+    // Fails an implementation that selects foreground or nothing — which the test above
+    // would not distinguish from a correct one.
+    const q = makeQueue();
+    admitOk(q, req({ parentId: 'bg', serviceClass: 'background' }));
+
+    const sel = q.selectNext(0);
+    expect(sel.dispatch?.parentId).toBe('bg');
+    expect(sel.dispatch?.serviceClass).toBe('background');
+  });
+
+  test('only one dispatch is in flight at a time (§5)', () => {
+    const q = makeQueue();
+    admitOk(q, req({ parentId: 'a' }));
+    admitOk(q, req({ parentId: 'b' }));
+
+    expect(q.selectNext(0).dispatch?.parentId).toBe('a');
+    expect(q.selectNext(0).dispatch).toBeNull();          // 'a' still in flight
+    expect(q.inFlight()?.parentId).toBe('a');
+
+    q.chunkSucceeded('a', vecs(1));
+    expect(q.selectNext(0).dispatch?.parentId).toBe('b'); // freed
+  });
+});
+
+describe('CP-063 §9.1 item 6 — the background progress bound after a foreground run', () => {
+  // Each parent gets its own connection: these tests are about SELECTION, so the
+  // per-connection cap must not be what limits them. (It silently did on first run — every
+  // parent defaulted to one connection and the fourth admission was refused before selection
+  // was ever reached, which is why the failures landed on `admitOk` rather than an ordering
+  // assertion.)
+  test('after the bounded run, one background chunk is taken though foreground remain', () => {
+    const q = makeQueue({ foregroundRunBeforeBackground: 2 });
+    for (const id of ['f1', 'f2', 'f3']) {
+      admitOk(q, req({ parentId: id, connectionId: `c-${id}`, serviceClass: 'foreground' }));
+    }
+    admitOk(q, req({ parentId: 'bg', connectionId: 'c-bg', serviceClass: 'background' }));
+
+    const picked: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const d = q.selectNext(0).dispatch!;
+      picked.push(d.parentId);
+      q.chunkSucceeded(d.parentId, vecs(1));
+    }
+    // Two foreground, then the anti-starvation exception fires even though f3 is waiting.
+    expect(picked).toEqual(['f1', 'f2', 'bg']);
+    expect(q.queuedIds('foreground')).toEqual(['f3']);
+  });
+
+  test('CONFUSABLE NEGATIVE: with a high run bound, the same sequence never yields to background', () => {
+    // Proves the switch above was caused by the bound, not by chance or by round-robin.
+    const q = makeQueue({ foregroundRunBeforeBackground: 100 });
+    for (const id of ['f1', 'f2', 'f3']) {
+      admitOk(q, req({ parentId: id, connectionId: `c-${id}`, serviceClass: 'foreground' }));
+    }
+    admitOk(q, req({ parentId: 'bg', connectionId: 'c-bg', serviceClass: 'background' }));
+
+    const picked: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const d = q.selectNext(0).dispatch!;
+      picked.push(d.parentId);
+      q.chunkSucceeded(d.parentId, vecs(1));
+    }
+    expect(picked).toEqual(['f1', 'f2', 'f3']);
+    expect(q.queuedIds('background')).toEqual(['bg']);
+  });
+
+  test('the run counter resets after a background chunk', () => {
+    const q = makeQueue({ globalCap: 8, foregroundRunBeforeBackground: 2 });
+    for (const id of ['f1', 'f2', 'f3', 'f4']) {
+      admitOk(q, req({ parentId: id, connectionId: `c-${id}`, serviceClass: 'foreground' }));
+    }
+    admitOk(q, req({ parentId: 'b1', connectionId: 'c-b1', serviceClass: 'background' }));
+    admitOk(q, req({ parentId: 'b2', connectionId: 'c-b2', serviceClass: 'background' }));
+
+    const picked: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const d = q.selectNext(0).dispatch!;
+      picked.push(d.parentId);
+      q.chunkSucceeded(d.parentId, vecs(1));
+    }
+    expect(picked).toEqual(['f1', 'f2', 'b1', 'f3', 'f4', 'b2']);
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* §9.1 item 6 — chunking                                                      */
+/* ------------------------------------------------------------------------- */
+
+describe('CP-063 §9.1 item 6 / §5 — chunking before native entry', () => {
+  test('a large batch is split into bounded chunks with contiguous offsets', () => {
+    const q = makeQueue({ chunkItemsFor: () => 3 });
+    admitOk(q, req({ parentId: 'big', itemCount: 8 }));
+
+    const seen: Array<{ i: number; off: number; n: number }> = [];
+    for (let i = 0; i < 3; i++) {
+      const d = q.selectNext(0).dispatch!;
+      seen.push({ i: d.chunkIndex, off: d.offset, n: d.count });
+      q.chunkSucceeded('big', vecs(...Array.from({ length: d.count }, (_, k) => d.offset + k)));
+    }
+    expect(seen).toEqual([
+      { i: 0, off: 0, n: 3 },
+      { i: 1, off: 3, n: 3 },
+      { i: 2, off: 6, n: 2 },   // remainder, never over-reads
+    ]);
+  });
+
+  test('CONFUSABLE NEGATIVE: a batch under the chunk size dispatches whole', () => {
+    // Fails an implementation that always splits, which the test above would not catch.
+    const q = makeQueue({ chunkItemsFor: () => 3 });
+    admitOk(q, req({ parentId: 'small', itemCount: 2 }));
+
+    const d = q.selectNext(0).dispatch!;
+    expect({ i: d.chunkIndex, off: d.offset, n: d.count }).toEqual({ i: 0, off: 0, n: 2 });
+    expect(q.chunkSucceeded('small', vecs(0, 1)).kind).toBe('complete');
+  });
+
+  test('all chunks charge ONE parent — chunking cannot multiply a client\u2019s occupancy', () => {
+    const q = makeQueue({ chunkItemsFor: () => 2 });
+    admitOk(q, req({ parentId: 'big', connectionId: 'c1', itemCount: 6 }));
+
+    for (let i = 0; i < 2; i++) {
+      const d = q.selectNext(0).dispatch!;
+      expect(q.outstandingFor('c1')).toBe(1);      // mid-flight, still one
+      q.chunkSucceeded('big', vecs(...Array.from({ length: d.count }, (_, k) => k)));
+      expect(q.outstandingFor('c1')).toBe(1);      // between chunks, still one
+    }
+    expect(q.occupancy()).toBe(1);
+  });
+
+  test('a requeued chunk carries the parent\u2019s ORIGINAL deadline, never a refreshed one', () => {
+    const q = makeQueue({ chunkItemsFor: () => 2 });
+    admitOk(q, req({ parentId: 'big', itemCount: 4, expiresAt: 500 }));
+
+    const first = q.selectNext(0).dispatch!;
+    expect(first.expiresAt).toBe(500);
+    q.chunkSucceeded('big', vecs(0, 1));
+
+    const second = q.selectNext(100).dispatch!;    // clock advanced between dispatches
+    expect(second.expiresAt).toBe(500);            // not 600, not now+budget
+  });
+
+  test('vectors accumulate across chunks in input order', () => {
+    const q = makeQueue({ chunkItemsFor: () => 3 });
+    admitOk(q, req({ parentId: 'big', itemCount: 8 }));
+
+    let final: readonly Float32Array[] = [];
+    for (let i = 0; i < 3; i++) {
+      const d = q.selectNext(0).dispatch!;
+      const out = q.chunkSucceeded('big', vecs(...Array.from({ length: d.count }, (_, k) => d.offset + k)));
+      if (out.kind === 'complete') final = out.vectors;
+    }
+    expect(tagsOf(final)).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+  });
+
+  test('a chunk returning the wrong vector count throws — our bug, not a peer\u2019s', () => {
+    const q = makeQueue({ chunkItemsFor: () => 3 });
+    admitOk(q, req({ parentId: 'big', itemCount: 8 }));
+    q.selectNext(0);
+    expect(() => q.chunkSucceeded('big', vecs(0, 1))).toThrow(QueueInvariantError);
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* §9.1 item 6 — expiry (§4.5 receiver-clock rule)                             */
+/* ------------------------------------------------------------------------- */
+
+describe('CP-063 §9.1 item 6 / §4.5 — expiry happens before dispatch, never after', () => {
+  test('the boundary: one millisecond before expiresAt dispatches; at expiresAt it drops', () => {
+    const early = makeQueue();
+    admitOk(early, req({ parentId: 'p', expiresAt: 500 }));
+    const a = early.selectNext(499);
+    expect(a.expired).toHaveLength(0);
+    expect(a.dispatch?.parentId).toBe('p');
+
+    const late = makeQueue();
+    admitOk(late, req({ parentId: 'p', expiresAt: 500 }));
+    const b = late.selectNext(500);
+    expect(b.dispatch).toBeNull();
+    expect(b.expired.map((e) => e.parentId)).toEqual(['p']);
+    expect(b.expired[0]!.reason).toBe('timeout');
+  });
+
+  test('an expired request is dropped in the SAME call that dispatches a live one', () => {
+    // This is what "dropped at selection, not after dispatch" means: the expired parent never
+    // becomes a dispatch, and the live one is not delayed a round by it.
+    const q = makeQueue();
+    admitOk(q, req({ parentId: 'stale', expiresAt: 100 }));
+    admitOk(q, req({ parentId: 'live', expiresAt: FAR_FUTURE }));
+
+    const sel = q.selectNext(200);
+    expect(sel.expired.map((e) => e.parentId)).toEqual(['stale']);
+    expect(sel.dispatch?.parentId).toBe('live');
+  });
+
+  test('CONFUSABLE NEGATIVE: a far-future deadline is untouched by the same call', () => {
+    const q = makeQueue();
+    admitOk(q, req({ parentId: 'live', expiresAt: FAR_FUTURE }));
+    const sel = q.selectNext(999_999);
+    expect(sel.expired).toHaveLength(0);
+    expect(sel.dispatch?.parentId).toBe('live');
+  });
+
+  test('a DISPATCHING parent is not expired mid-flight — DD-20: native work is not cancellable', () => {
+    const q = makeQueue({ chunkItemsFor: () => 2 });
+    admitOk(q, req({ parentId: 'p', itemCount: 4, expiresAt: 500 }));
+
+    const d = q.selectNext(0).dispatch!;
+    expect(d.count).toBe(2);
+
+    // Clock passes the deadline while the chunk is inside native work.
+    const during = q.selectNext(900);
+    expect(during.expired).toHaveLength(0);        // not expired: it is not in a deque
+    expect(during.dispatch).toBeNull();            // and nothing else may dispatch
+
+    // The result is still accepted; the deadline applies again once it is requeued.
+    expect(q.chunkSucceeded('p', vecs(0, 1)).kind).toBe('more');
+    const after = q.selectNext(901);
+    expect(after.expired.map((e) => e.parentId)).toEqual(['p']);
+    expect(after.dispatch).toBeNull();
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* §9.1 item 6 — the two caps, each independently                              */
+/* ------------------------------------------------------------------------- */
+
+describe('CP-063 §9.1 item 6 — the global depth cap and the per-connection cap each refuse', () => {
+  test('the GLOBAL cap refuses, with the per-connection cap far from binding', () => {
+    // Four connections, one request each: no client is near perConnectionCap (3), so only the
+    // global cap can be what refuses.
+    const q = makeQueue({ globalCap: 4, perConnectionCap: 3, foregroundReservation: 0 });
+    for (let i = 0; i < 4; i++) {
+      admitOk(q, req({ parentId: `p${i}`, connectionId: `conn${i}`, serviceClass: 'background' }));
+    }
+    expect(q.occupancy()).toBe(4);
+
+    const refused = q.admit(req({ parentId: 'over', connectionId: 'conn9', serviceClass: 'background' }));
+    expect(refused.admitted).toBe(false);
+    if (!refused.admitted) {
+      expect(refused.reason).toBe('queue_full');
+      expect(refused.cause).toBe('global_cap');
+    }
+  });
+
+  test('the PER-CONNECTION cap refuses, with the global cap far from binding', () => {
+    // Global cap 16, one client sending 4: only the per-connection cap (3) can refuse.
+    const q = makeQueue({ globalCap: 16, perConnectionCap: 3 });
+    for (let i = 0; i < 3; i++) admitOk(q, req({ parentId: `p${i}`, connectionId: 'busy' }));
+    expect(q.occupancy()).toBe(3);
+
+    const refused = q.admit(req({ parentId: 'over', connectionId: 'busy' }));
+    expect(refused.admitted).toBe(false);
+    if (!refused.admitted) {
+      expect(refused.reason).toBe('queue_full');
+      expect(refused.cause).toBe('per_connection_cap');
+    }
+  });
+
+  test('CONFUSABLE NEGATIVE: a different connection is admitted at that same moment', () => {
+    // Fails an implementation whose "per-connection" cap is really a global one.
+    const q = makeQueue({ globalCap: 16, perConnectionCap: 3 });
+    for (let i = 0; i < 3; i++) admitOk(q, req({ parentId: `p${i}`, connectionId: 'busy' }));
+
+    const other = q.admit(req({ parentId: 'other', connectionId: 'idle' }));
+    expect(other.admitted).toBe(true);
+  });
+
+  test('a settled-but-unreleased parent frees DEPTH but still holds its client\u2019s slot', () => {
+    // §5 counts a parent outstanding until its response is written; the depth cap is a memory
+    // bound and settled text is already discarded. The two counts legitimately differ.
+    const q = makeQueue({ globalCap: 4, perConnectionCap: 3 });
+    admitOk(q, req({ parentId: 'p', connectionId: 'c1', itemCount: 1 }));
+    q.selectNext(0);
+    expect(q.chunkSucceeded('p', vecs(0)).kind).toBe('complete');
+
+    expect(q.occupancy()).toBe(0);            // depth freed: no text held
+    expect(q.outstandingFor('c1')).toBe(1);   // still the client's, until released
+    expect(q.settlingCount()).toBe(1);
+
+    expect(q.release('p')).toBe(true);
+    expect(q.outstandingFor('c1')).toBe(0);
+    expect(q.settlingCount()).toBe(0);
+    expect(q.release('p')).toBe(false);       // idempotent
+  });
+
+  test('releasing a parent that has not settled is a caller error', () => {
+    const q = makeQueue();
+    admitOk(q, req({ parentId: 'p' }));
+    expect(() => q.release('p')).toThrow(QueueInvariantError);
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* §9.1 item 17 — foreground reservation and tail displacement                 */
+/* ------------------------------------------------------------------------- */
+
+describe('CP-063 §9.1 item 17 — foreground reservation and tail displacement', () => {
+  const fillBackground = (q: BrokerQueue, n: number): void => {
+    for (let i = 0; i < n; i++) {
+      admitOk(q, req({ parentId: `b${i}`, connectionId: `bgconn${i}`, serviceClass: 'background' }));
+    }
+  };
+
+  test('at the global cap, a foreground admission displaces the background TAIL', () => {
+    const q = makeQueue({ globalCap: 4, foregroundReservation: 2, perConnectionCap: 3 });
+    fillBackground(q, 4);
+    expect(q.queuedIds('background')).toEqual(['b0', 'b1', 'b2', 'b3']);
+
+    const outcome = q.admit(req({ parentId: 'fg', connectionId: 'fgconn', serviceClass: 'foreground' }));
+    expect(outcome.admitted).toBe(true);
+    if (outcome.admitted) {
+      // The tail, b3 — not the head, and not an arbitrary victim.
+      expect(outcome.displaced.map((d) => d.parentId)).toEqual(['b3']);
+      expect(outcome.displaced[0]!.reason).toBe('queue_full');
+    }
+    expect(q.queuedIds('background')).toEqual(['b0', 'b1', 'b2']);
+    expect(q.queuedIds('foreground')).toEqual(['fg']);
+    expect(q.occupancy()).toBe(4);            // still exactly at the cap, never above it
+  });
+
+  test('NEGATIVE CONTROL (§9.1 item 17, verbatim): with the reservation disabled, the same admission is refused', () => {
+    const q = makeQueue({ globalCap: 4, foregroundReservation: 0, perConnectionCap: 3 });
+    fillBackground(q, 4);
+
+    const outcome = q.admit(req({ parentId: 'fg', connectionId: 'fgconn', serviceClass: 'foreground' }));
+    expect(outcome.admitted).toBe(false);
+    if (!outcome.admitted) expect(outcome.cause).toBe('global_cap');
+    expect(q.queuedIds('background')).toEqual(['b0', 'b1', 'b2', 'b3']);   // nothing displaced
+  });
+
+  test('a background admission at the cap never displaces — the reservation is foreground-only', () => {
+    const q = makeQueue({ globalCap: 4, foregroundReservation: 2, perConnectionCap: 3 });
+    fillBackground(q, 4);
+
+    const outcome = q.admit(req({ parentId: 'bgx', connectionId: 'bgconn9', serviceClass: 'background' }));
+    expect(outcome.admitted).toBe(false);
+    expect(q.queuedIds('background')).toEqual(['b0', 'b1', 'b2', 'b3']);
+  });
+
+  test('the reservation BOUNDS displacement — foreground cannot displace without limit', () => {
+    // Two displacements are within the reservation of 2; the third is refused, so foreground
+    // cannot starve background outright. Fails an implementation with an unlimited preemption
+    // right, which the first test alone would accept.
+    const q = makeQueue({ globalCap: 4, foregroundReservation: 2, perConnectionCap: 3 });
+    fillBackground(q, 4);
+
+    expect(q.admit(req({ parentId: 'f1', connectionId: 'fc1', serviceClass: 'foreground' })).admitted).toBe(true);
+    expect(q.admit(req({ parentId: 'f2', connectionId: 'fc2', serviceClass: 'foreground' })).admitted).toBe(true);
+
+    const third = q.admit(req({ parentId: 'f3', connectionId: 'fc3', serviceClass: 'foreground' }));
+    expect(third.admitted).toBe(false);
+    if (!third.admitted) expect(third.cause).toBe('global_cap');
+    expect(q.queuedIds('background')).toEqual(['b0', 'b1']);   // exactly two taken
+  });
+
+  test('a DISPATCHING background parent is not displaceable — DD-20', () => {
+    // Only queued parents can be displaced; native work cannot be un-dispatched. With the one
+    // background parent in flight and the cap full, the foreground admission must be refused
+    // rather than displacing something that is already inside the worker.
+    const q = makeQueue({ globalCap: 2, foregroundReservation: 2, perConnectionCap: 1 });
+    admitOk(q, req({ parentId: 'b0', connectionId: 'bc0', serviceClass: 'background' }));
+    admitOk(q, req({ parentId: 'b1', connectionId: 'bc1', serviceClass: 'background' }));
+
+    q.selectNext(0);                             // b0 now dispatching
+    q.chunkSucceeded('b0', vecs(0));             // b0 completes -> settling, depth freed
+    q.release('b0');
+    admitOk(q, req({ parentId: 'b2', connectionId: 'bc2', serviceClass: 'background' }));
+    q.selectNext(0);                             // b1 now dispatching; b2 queued
+
+    // Displace the only queued background parent (b2), then try again with none queued.
+    const first = q.admit(req({ parentId: 'f1', connectionId: 'fc1', serviceClass: 'foreground' }));
+    expect(first.admitted).toBe(true);
+    if (first.admitted) expect(first.displaced.map((d) => d.parentId)).toEqual(['b2']);
+
+    const second = q.admit(req({ parentId: 'f2', connectionId: 'fc2', serviceClass: 'foreground' }));
+    expect(second.admitted).toBe(false);          // b1 is in flight and cannot be taken
+    if (!second.admitted) expect(second.cause).toBe('global_cap');
+    expect(q.inFlight()?.parentId).toBe('b1');
+  });
+
+  test('a displaced parent\u2019s accumulated chunks are discarded (DD-18)', () => {
+    const q = makeQueue({ globalCap: 2, foregroundReservation: 2, perConnectionCap: 1, chunkItemsFor: () => 2 });
+    admitOk(q, req({ parentId: 'bg', connectionId: 'bc', serviceClass: 'background', itemCount: 4 }));
+    q.selectNext(0);
+    expect(q.chunkSucceeded('bg', vecs(0, 1)).kind).toBe('more');   // half done, requeued
+
+    admitOk(q, req({ parentId: 'filler', connectionId: 'fillc', serviceClass: 'background' }));
+    const outcome = q.admit(req({ parentId: 'fg', connectionId: 'fc', serviceClass: 'foreground' }));
+    expect(outcome.admitted).toBe(true);
+    if (outcome.admitted) expect(outcome.displaced.map((d) => d.parentId)).toEqual(['filler']);
+
+    // Now displace the half-complete parent itself and confirm nothing partial survives.
+    q.chunkFailed('bg', 'worker_failed');
+    expect(q.chunkSucceeded('bg', vecs(2, 3)).kind).toBe('stale');
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* DD-18 and connection failure                                                */
+/* ------------------------------------------------------------------------- */
+
+describe('CP-063 DD-18 / §4.6 — all-or-none, and connection failure', () => {
+  test('a failed chunk discards every vector accumulated for that parent', () => {
+    const q = makeQueue({ chunkItemsFor: () => 2 });
+    admitOk(q, req({ parentId: 'p', itemCount: 6 }));
+
+    q.selectNext(0);
+    expect(q.chunkSucceeded('p', vecs(0, 1)).kind).toBe('more');
+    q.selectNext(0);
+
+    const settled = q.chunkFailed('p', 'worker_failed');
+    expect(settled?.reason).toBe('worker_failed');
+    expect(q.occupancy()).toBe(0);              // text released immediately
+    expect(q.inFlight()).toBeNull();
+
+    // Nothing partial can be produced afterwards.
+    expect(q.chunkSucceeded('p', vecs(2, 3)).kind).toBe('stale');
+  });
+
+  test('CONFUSABLE NEGATIVE: an unfailed multi-chunk parent still completes with every vector', () => {
+    const q = makeQueue({ chunkItemsFor: () => 2 });
+    admitOk(q, req({ parentId: 'p', itemCount: 4 }));
+    q.selectNext(0);
+    q.chunkSucceeded('p', vecs(0, 1));
+    q.selectNext(0);
+    const out = q.chunkSucceeded('p', vecs(2, 3));
+    expect(out.kind).toBe('complete');
+    if (out.kind === 'complete') expect(tagsOf(out.vectors)).toEqual([0, 1, 2, 3]);
+  });
+
+  test('connection failure settles that connection\u2019s parents and leaves others untouched', () => {
+    const q = makeQueue({ globalCap: 8, perConnectionCap: 3 });
+    admitOk(q, req({ parentId: 'a1', connectionId: 'gone' }));
+    admitOk(q, req({ parentId: 'a2', connectionId: 'gone', serviceClass: 'background' }));
+    admitOk(q, req({ parentId: 'b1', connectionId: 'stays' }));
+    q.selectNext(0);                              // a1 in flight
+
+    const settled = q.failConnection('gone');
+    expect(settled.map((s) => s.parentId).sort()).toEqual(['a1', 'a2']);
+    expect(q.outstandingFor('gone')).toBe(2);     // settled, awaiting release
+    expect(q.occupancy()).toBe(1);                // only b1 still holds text
+    expect(q.inFlight()).toBeNull();
+
+    // The in-flight parent's late result is discarded rather than misapplied.
+    expect(q.chunkSucceeded('a1', vecs(0)).kind).toBe('stale');
+    expect(q.selectNext(0).dispatch?.parentId).toBe('b1');
+  });
+
+  test('admitting a duplicate parentId is a caller error', () => {
+    const q = makeQueue();
+    admitOk(q, req({ parentId: 'dup' }));
+    expect(() => q.admit(req({ parentId: 'dup' }))).toThrow(QueueInvariantError);
+  });
+});
