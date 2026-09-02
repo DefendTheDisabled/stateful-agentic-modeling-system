@@ -492,20 +492,34 @@ describe('CP-063 §4.5/§7.2a — the provider façade contract', () => {
     await client.close();
   });
 
-  test('an OVER-128 batch is refused locally, all-null and same-length', async () => {
-    // §4.5 bounds `document_batch` at 1-128. The guard belongs at the façade rather than on
-    // the wire: `encodeEmbeddingRequest` is `JSON.stringify` and validates nothing, so an
-    // over-length batch would be written and could exceed §4.6's 2 MiB request cap — which
-    // is CONNECTION-FATAL, failing every other outstanding request, instead of yielding one
-    // correlatable `invalid_request`.
+  test('an OVER-128 batch is PARTITIONED into <=128 requests, in order, same length', async () => {
+    // §4.5 bounds ONE `document_batch` request at 1-128, so an over-length caller batch is
+    // partitioned rather than clamped or refused. Never more than 128 per request:
+    // `encodeEmbeddingRequest` is `JSON.stringify` and validates nothing, so an over-length
+    // batch on the wire could exceed §4.6's 2 MiB cap — CONNECTION-FATAL, failing every other
+    // outstanding request instead of yielding one correlatable `invalid_request`.
+    //
+    // **This arm previously asserted the OPPOSITE** — refused locally, all-null, one
+    // `invalid_request` event — and was correct for the contract of its time. Pass 6 replaced
+    // that contract after measuring that no §2.4 producer can send more than 128 today
+    // (`files/indexer.ts:204`, `lifecycle/state-entry-backfill.ts:36`,
+    // `session/session-embeddings.ts:815` and `:1306`), which makes the partition branch
+    // unreachable from production callers and therefore safe to add. The incumbent's clamp
+    // (`write/embedding.ts:930-932`) returns a SHORTER array than it was given — a latent
+    // contract violation rather than a parity target, since no historical vector depends on a
+    // tail its caller never received.
+    //
+    // Recorded here rather than silently rewritten: the full suite is what caught this arm
+    // still asserting the retired contract, because it lives in a different file from the one
+    // the change touched.
     const { dir, dispatched } = await startHarness('over-cap');
     const seam = new AvailabilitySeam();
     const events = collect(seam);
     const { client, tee } = makeTeedClient(dir, seam);
     const { background } = createBrokerProviders(client, seam);
 
-    // Positive control FIRST, at the boundary: exactly 128 must reach the wire, or the
-    // refusal below would be indistinguishable from a façade that refuses every batch.
+    // Positive control FIRST, at the boundary: exactly 128 is NOT partitioned, or the split
+    // below would be indistinguishable from a façade that splits every batch.
     const atCap = await background.embedDocumentBatch(Array.from({ length: 128 }, (_, i) => `t${i}`));
     expect(atCap).toHaveLength(128);
     expect(atCap.every((v) => v !== null)).toBe(true);
@@ -522,14 +536,29 @@ describe('CP-063 §4.5/§7.2a — the provider façade contract', () => {
     const dispatchAfterCap = dispatched.length;
     expect(dispatchAfterCap).toBe(4);
 
-    // One over the bound: refused locally, same length, every element null, exactly one event.
+    // One over the bound: partitioned into 128 + 1, same length, every element a vector.
     const overCap = await background.embedDocumentBatch(Array.from({ length: 129 }, (_, i) => `t${i}`));
     expect(overCap).toHaveLength(129);
-    expect(overCap.every((v) => v === null)).toBe(true);
-    expect(events.map((e) => e.reason)).toEqual(['invalid_request']);
-    // Nothing crossed the boundary: neither a new wire frame nor a new dispatch.
-    expect(tee.requests).toHaveLength(wireAfterCap);
-    expect(dispatched).toHaveLength(dispatchAfterCap);
+    expect(overCap.every((v) => v !== null)).toBe(true);
+    // A successful call emits NO availability event (§9.1 item 20).
+    expect(events).toEqual([]);
+
+    // TWO new wire frames, and the second is the parity-critical part: a trailing chunk of
+    // exactly ONE goes out as a SCALAR `document`, exactly as the incumbent routes a one-item
+    // batch (`write/embedding.ts:911`). Under CPU/q8 scalar and batch are not bitwise equal
+    // (18/18 divergent, evidence §13), so sending it as a one-item `document_batch` would
+    // return a different vector than SAMS produces today — a silent parity break that no
+    // length or count assertion would catch.
+    const added = tee.requests.slice(wireAfterCap);
+    expect(added.map((r) => r.kind)).toEqual(['document_batch', 'document']);
+    expect(added.map((r) => r.texts.length)).toEqual([128, 1]);
+    // Derived rather than restated: NO request may exceed the wire bound, whatever the split.
+    expect(tee.requests.every((r) => r.texts.length <= 128)).toBe(true);
+
+    // FIVE further dispatches — the 128-item chunk becomes 4 (`QUEUE_CHUNK_ITEMS` = 32) and
+    // the scalar becomes 1. Asserted from the WORKER's vantage point, not the wire's, which
+    // is what the two-vantage-point setup above exists to make possible.
+    expect(dispatched.length - dispatchAfterCap).toBe(5);
     await client.close();
   });
 
