@@ -108,7 +108,52 @@ export interface DescriptorComparison {
   readonly subject: SecurityDescriptorFacts;
 }
 
+/**
+ * A bound, restricted, read-back endpoint — an **owned resource**, like `SupervisorCustody`.
+ *
+ * Rev-31's interface had `createRestrictedEndpoint` return a name and a separate
+ * `removeEndpoint(name)` erase it. That shape cannot express what actually holds the
+ * endpoint open: on Windows the pipe exists exactly as long as a handle to it does
+ * (§4.11.4 — *"the kernel destroys a named pipe when the last handle closes"*), so
+ * "removing" a name you do not hold is not an operation. Owning the listener and closing it
+ * is. The pair is replaced by one owned object for the same reason §4.11.1a made custody
+ * transactional: a resource with no owner has no defined disposal point.
+ */
+export interface RestrictedEndpoint {
+  readonly endpoint: string;
+  /** The **post-restriction** descriptor, read back on a fresh handle. Recorded so §9.1
+   *  item 9's endpoint arm compares what the adapter actually produced, not what it meant. */
+  readonly facts: SecurityDescriptorFacts;
+  /**
+   * Connections refused because they arrived while the descriptor was still provably
+   * permissive — **including the adapter's own**, since reading or writing an NPFS
+   * descriptor means opening the pipe by name, and that is a client connection the server
+   * sees (§16.5 residual 2, measured).
+   *
+   * Surfaced rather than hidden because those opens are a real cost: each would otherwise
+   * occupy one of §4.4's 16 pre-handshake slots until the 5,000 ms deadline closed it.
+   *
+   * **This is hygiene, not the TOCTOU closure, and must not be read as one.** §4.3 accepts
+   * the window explicitly — *"a handle obtained while the Bun pipe still has its permissive
+   * descriptor keeps the access granted at open"* — and moves the closure to the handshake:
+   * *"A window-holder can reach the handshake but cannot complete it without `T`."* Refusing
+   * here only avoids serving a peer we know connected under the wrong descriptor.
+   */
+  readonly refusedDuringRestriction: number;
+  close(): Promise<void>;
+}
+
 export interface ChannelAdapter {
+  /**
+   * The current OS account's SID — the terminal term of §4.3's admission equation
+   * `admission-set = read-set(R) = { current-user SID }`.
+   *
+   * `null` when it cannot be determined, which is **enforce-or-refuse** input rather than a
+   * recoverable condition: without it there is no principal to grant and no predicate to
+   * check against.
+   */
+  currentUserSid(): string | null;
+
   /**
    * §4.2 item 1 — create `R` with a protected, inheritance-blocked, current-user-only DACL
    * and **verify it**, never assume it. Called on **every supervisor start**, not once at
@@ -119,14 +164,19 @@ export interface ChannelAdapter {
    */
   ensureRuntimeDirectory(path: string): Promise<{ ok: boolean; reason?: string; facts?: SecurityDescriptorFacts }>;
 
-  /** §4.2 item 2 — create the endpoint, then restrict it. On Windows the restriction is a
-   *  separate act after `listen()`, because the pipe does not inherit the directory ACL. */
-  createRestrictedEndpoint(runtimeDirectory: string): Promise<{ ok: boolean; endpoint?: string; reason?: string }>;
-
-  /** Remove the endpoint on teardown. On Windows there is nothing to remove — the kernel
-   *  destroys the pipe on last handle close (§4.11.4) — so this is a no-op there by
-   *  design, not an omission. */
-  removeEndpoint(endpoint: string): Promise<void>;
+  /**
+   * §4.2 item 2 — bind the endpoint the election lock holder recorded in `R/endpoint`, then
+   * restrict it. On Windows the restriction is a separate act after `listen()`, because the
+   * pipe does not inherit the directory ACL.
+   *
+   * **The name is a parameter, not generated here.** §4.11.5's issuance order has the lock
+   * holder write `R/endpoint` *before* spawning the supervisor, so by the time this runs the
+   * name is already published and every participant has read it.
+   */
+  createRestrictedEndpoint(params: {
+    endpoint: string;
+    onConnection: (socket: NodeJS.ReadWriteStream & { destroy(): void }) => void;
+  }): Promise<{ ok: true; value: RestrictedEndpoint } | { ok: false; reason: string }>;
 
   /**
    * Read an object's descriptor facts. One method serves the directory, the two records and
@@ -150,6 +200,51 @@ export interface ChannelAdapter {
     subject: { kind: 'path' | 'endpoint'; value: string },
     referentFile: string,
   ): Promise<DescriptorComparison>;
+}
+
+/* ------------------------------------------------------------------------- */
+/* The comparator — pure, so it can be calibrated without an OS object        */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * §9.1 item 9's comparison, as a **pure function of two fact records**.
+ *
+ * It is pure for a specific reason: the descriptor *reader* and the descriptor *comparator*
+ * are two instruments that fail differently, and a suite that can only exercise them
+ * together cannot tell which one a green result is about. Separated, the comparator can be
+ * fed hand-built fact pairs that differ in exactly one field and be required to fail — which
+ * is the only way to know it discriminates on that field at all. The label predicate needs
+ * this most: on this host both sides are ordinarily `null`, so `mandatoryLabelMatches` is
+ * satisfied by two absences and would report `true` forever even if it compared nothing.
+ *
+ * `overridePrincipals` are the DACL-override principals §4.3 places outside F4 on **both**
+ * sides of the referent — SYSTEM and `BUILTIN\Administrators` on Windows. They are a
+ * parameter rather than a constant so this module stays platform-neutral and so the
+ * normalization is visible at the call site instead of buried in a comparison.
+ */
+export function compareDescriptorFacts(
+  subject: SecurityDescriptorFacts,
+  referent: SecurityDescriptorFacts,
+  overridePrincipals: readonly string[],
+): DescriptorComparison {
+  const overrides = new Set(overridePrincipals);
+  const normalize = (set: readonly string[]): Set<string> => new Set(set.filter((sid) => !overrides.has(sid)));
+
+  const subjectNormalized = normalize(subject.grantedPrincipals);
+  const referentNormalized = normalize(referent.grantedPrincipals);
+
+  return {
+    ownerMatches: subject.ownerSid === referent.ownerSid,
+    mandatoryLabelMatches: subject.mandatoryLabel === referent.mandatoryLabel,
+    // "same or fewer": every principal the subject grants must already be granted by the
+    // referent. A subject granting FEWER is narrower and passes — the bar is *no more
+    // reachable than*, not *identical to*.
+    normalizedSameOrNarrower: [...subjectNormalized].every((sid) => referentNormalized.has(sid)),
+    rawSetIsCurrentUserOnly:
+      subject.grantedPrincipals.length === 1 && subject.grantedPrincipals[0] === referent.ownerSid,
+    referent,
+    subject,
+  };
 }
 
 /* ------------------------------------------------------------------------- */

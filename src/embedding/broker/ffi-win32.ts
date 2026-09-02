@@ -40,7 +40,7 @@
  * asserting the readback: **a setter that cannot fail is not evidence.**
  */
 
-import { dlopen, FFIType, ptr } from 'bun:ffi';
+import { dlopen, FFIType, ptr, read } from 'bun:ffi';
 import { release } from 'node:os';
 
 /** Pointer-or-handle. ALWAYS `u64`, never `ptr` (§4.3 HANDLE note). */
@@ -68,9 +68,41 @@ const kernel32 = dlopen('kernel32.dll', {
   CreateMutexW: { args: [P, FFIType.i32, P], returns: P },
   ReleaseMutex: { args: [P], returns: FFIType.i32 },
   GetLastError: { args: [], returns: FFIType.u32 },
+  CreateFileW: { args: [P, FFIType.u32, FFIType.u32, P, FFIType.u32, FFIType.u32, P], returns: P },
+  LocalFree: { args: [P], returns: P },
+});
+
+/**
+ * The security surface (§4.2 items 1/2/5, §4.3 mechanism 1).
+ *
+ * **Nothing here queries a peer's identity.** §7.2a requires this module to *"remove or
+ * never introduce `ImpersonateNamedPipeClient`, `GetTokenInformation`, `RevertToSelf`, and
+ * named-pipe peer-PID calls"* — Rev 33 retired the mechanism that needed them, and admission
+ * is decided by §4.4's possession proof. Every symbol below acts on **our own** objects: the
+ * runtime directory we create, the endpoint we bind, and our own account name.
+ *
+ * `GetUserNameW` + `LookupAccountNameW` is how the current user's SID is obtained **without**
+ * a token query. Measured (pass-3 probe Q1): `GetUserNameW` → `Sean`, `LookupAccountNameW`
+ * → `S-1-5-21-…-1000` with `SidTypeUser`, and that value **agrees with the owner of a
+ * freshly created directory** — two independent derivations, which is what stops §9.1 item
+ * 9's *"owner is the current user's SID"* from being a comparison of a value with itself.
+ * Where they disagree the adapter refuses rather than granting a principal it inferred.
+ */
+const advapi32 = dlopen('advapi32.dll', {
+  GetNamedSecurityInfoW: { args: [P, FFIType.i32, FFIType.u32, P, P, P, P, P], returns: FFIType.u32 },
+  SetNamedSecurityInfoW: { args: [P, FFIType.i32, FFIType.u32, P, P, P, P], returns: FFIType.u32 },
+  GetSecurityInfo: { args: [P, FFIType.i32, FFIType.u32, P, P, P, P, P], returns: FFIType.u32 },
+  SetSecurityInfo: { args: [P, FFIType.i32, FFIType.u32, P, P, P, P], returns: FFIType.u32 },
+  ConvertSecurityDescriptorToStringSecurityDescriptorW: { args: [P, FFIType.u32, FFIType.u32, P, P], returns: FFIType.i32 },
+  ConvertStringSecurityDescriptorToSecurityDescriptorW: { args: [P, FFIType.u32, P, P], returns: FFIType.i32 },
+  GetSecurityDescriptorDacl: { args: [P, P, P, P], returns: FFIType.i32 },
+  GetUserNameW: { args: [P, P], returns: FFIType.i32 },
+  LookupAccountNameW: { args: [P, P, P, P, P, P, P], returns: FFIType.i32 },
+  ConvertSidToStringSidW: { args: [P, P], returns: FFIType.i32 },
 });
 
 const S = kernel32.symbols;
+const A = advapi32.symbols;
 
 /* ------------------------------------------------------------------------- */
 /* Primitives                                                                 */
@@ -407,4 +439,238 @@ export function waitForSingleObject(h: Win32Handle, timeoutMs: number): number {
 
 export function releaseMutex(h: Win32Handle): boolean {
   return S.ReleaseMutex(h) !== 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Security descriptors (§4.2 items 1/2/5, §4.3 mechanism 1)                  */
+/* ------------------------------------------------------------------------- */
+
+const SE_FILE_OBJECT = 1;
+const SE_KERNEL_OBJECT = 6;
+
+const OWNER_SECURITY_INFORMATION = 0x1 >>> 0;
+const GROUP_SECURITY_INFORMATION = 0x2 >>> 0;
+const DACL_SECURITY_INFORMATION = 0x4 >>> 0;
+const LABEL_SECURITY_INFORMATION = 0x10 >>> 0;
+const PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000 >>> 0;
+
+/**
+ * What every read requests, and what every SDDL rendering emits.
+ *
+ * `LABEL_SECURITY_INFORMATION` is deliberately included even though most objects carry no
+ * label: §9.1 item 9 compares the mandatory integrity label, and an object with **no** label
+ * is a recordable fact rather than a missing reading. Note it is *not* `SACL_SECURITY_
+ * INFORMATION` — the label lives in the SACL but is readable without `SeSecurityPrivilege`,
+ * which the ordinary SACL bit is not.
+ */
+const READ_INFORMATION = (
+  OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION
+) >>> 0;
+
+const SDDL_REVISION_1 = 1;
+const READ_CONTROL = 0x00020000 >>> 0;
+const WRITE_DAC = 0x00040000 >>> 0;
+const OPEN_EXISTING = 3;
+const INVALID_HANDLE_VALUE: Win32Handle = 0xFFFFFFFFFFFFFFFFn;
+
+/**
+ * Read a NUL-terminated UTF-16LE string out of native memory.
+ *
+ * The cast is at this one boundary deliberately. `bun:ffi`'s `Pointer` is a **branded**
+ * type (`{ __pointer__: null }`), so a numeric address can never satisfy it structurally —
+ * but every address here arrives as a `u64` return value or an out-parameter read, which is
+ * a `bigint`. Casting once, where the address is narrowed from 64 to 53 significant bits,
+ * keeps that lossy step visible instead of scattering it across call sites. The bound is
+ * safe for user-mode addresses on x64 Windows, which stay below 2^47.
+ */
+function readWide(address: bigint): string {
+  const base = Number(address) as unknown as Parameters<typeof read.u16>[0];
+  let out = '';
+  for (let i = 0; i < 8192; i += 1) {
+    const unit = read.u16(base, i * 2);
+    if (unit === 0) break;
+    out += String.fromCharCode(unit);
+  }
+  return out;
+}
+
+/** Render a `PSECURITY_DESCRIPTOR` as SDDL, then free the string Win32 allocated. */
+function sddlFrom(securityDescriptor: bigint): string | null {
+  const out = Buffer.alloc(8);
+  const len = Buffer.alloc(4);
+  const ok = A.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+    securityDescriptor, SDDL_REVISION_1, READ_INFORMATION, bufPtr(out), bufPtr(len),
+  ) !== 0;
+  if (!ok) return null;
+  const p = out.readBigUInt64LE(0);
+  const s = readWide(p);
+  S.LocalFree(p);
+  return s;
+}
+
+export interface SddlRead {
+  /** Win32 error code; `0` is success. Not a boolean — 87 versus 161 versus 2 is exactly
+   *  what distinguished "wrong route" from "wrong name" at §16.5. */
+  readonly rc: number;
+  readonly sddl: string | null;
+}
+
+/** Read a filesystem object's descriptor by path. */
+export function readPathSecurity(path: string): SddlRead {
+  const psd = Buffer.alloc(8);
+  const rc = Number(A.GetNamedSecurityInfoW(
+    bufPtr(wstr(path)), SE_FILE_OBJECT, READ_INFORMATION, NULL_HANDLE, NULL_HANDLE, NULL_HANDLE, NULL_HANDLE, bufPtr(psd),
+  ));
+  if (rc !== 0) return { rc, sddl: null };
+  const sd = psd.readBigUInt64LE(0);
+  const sddl = sddlFrom(sd);
+  S.LocalFree(sd);
+  return { rc, sddl };
+}
+
+/**
+ * Convert an SDDL fragment to a descriptor and hand back its DACL pointer.
+ *
+ * The caller MUST `LocalFree` the returned `securityDescriptor` — the ACL points into it, so
+ * freeing before the `Set*` call would pass Win32 a dangling pointer.
+ */
+function daclFromSddl(sddl: string): { ok: boolean; securityDescriptor: bigint; dacl: bigint; error: number } {
+  const psd = Buffer.alloc(8);
+  const converted = A.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+    bufPtr(wstr(sddl)), SDDL_REVISION_1, bufPtr(psd), NULL_HANDLE,
+  ) !== 0;
+  if (!converted) return { ok: false, securityDescriptor: 0n, dacl: 0n, error: lastError() };
+  const sd = psd.readBigUInt64LE(0);
+  const pAcl = Buffer.alloc(8);
+  const present = Buffer.alloc(4);
+  const defaulted = Buffer.alloc(4);
+  const got = A.GetSecurityDescriptorDacl(sd, bufPtr(present), bufPtr(pAcl), bufPtr(defaulted)) !== 0;
+  if (!got) {
+    const err = lastError();
+    S.LocalFree(sd);
+    return { ok: false, securityDescriptor: 0n, dacl: 0n, error: err };
+  }
+  return { ok: true, securityDescriptor: sd, dacl: pAcl.readBigUInt64LE(0), error: 0 };
+}
+
+/**
+ * Replace a filesystem object's DACL with the one this SDDL describes, **protected** so it
+ * inherits nothing from its parent (§4.2 item 1).
+ *
+ * Measured (pass-3 probe Q2): `D:P(A;OICI;FA;;;<user>)` returns rc 0 and reads back as
+ * `D:PAI(A;OICI;FA;;;<user>)` — protected, with **no ACE carrying `ID`**. Note the `AI`
+ * flag survives, so "inheritance-blocked" must be asserted as *no inherited ACE*, not as
+ * *auto-inherit disabled*; a check written the second way fails on correct output.
+ */
+export function applyProtectedDaclToPath(path: string, daclSddl: string): { rc: number; error: number } {
+  const built = daclFromSddl(daclSddl);
+  if (!built.ok) return { rc: -1, error: built.error };
+  const rc = Number(A.SetNamedSecurityInfoW(
+    bufPtr(wstr(path)), SE_FILE_OBJECT, (DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION) >>> 0,
+    NULL_HANDLE, NULL_HANDLE, built.dacl, NULL_HANDLE,
+  ));
+  S.LocalFree(built.securityDescriptor);
+  return { rc, error: rc === 0 ? 0 : rc };
+}
+
+/**
+ * Open a named pipe **by name** for descriptor work.
+ *
+ * **This is a client connection, and the server will see it** (§16.5 residual 2, confirmed
+ * by pass-3 probe Q3: the listening server observed one connection per `CreateFileW`). It is
+ * a design consequence the handshake layer must absorb, not an artifact — every descriptor
+ * read of a live endpoint costs one pre-handshake connection slot.
+ */
+function openPipeForSecurity(name: string, write: boolean): { handle: Win32Handle; error: number } {
+  const access = write ? (READ_CONTROL | WRITE_DAC) >>> 0 : READ_CONTROL;
+  const h = S.CreateFileW(bufPtr(wstr(name)), access, 0, NULL_HANDLE, OPEN_EXISTING, 0, NULL_HANDLE) as bigint;
+  return { handle: h, error: h === INVALID_HANDLE_VALUE ? lastError() : 0 };
+}
+
+/**
+ * Read an NPFS endpoint's descriptor — **by the route that works, not the one §4.3 states.**
+ *
+ * §16.5 measured `GetNamedSecurityInfoW` rejecting every pipe-name form (87 for `\\.\pipe\…`
+ * and `\\?\pipe\…` under `SE_FILE_OBJECT`, 161 under `SE_KERNEL_OBJECT`) against a directory
+ * positive control returning 0 and a non-existent-pipe confusable negative returning 2 — so
+ * the 87s are a route failure, not generic failure. `Get`/`SetSecurityInfo` need a HANDLE,
+ * and Bun exposes none for its listener (`listenerFd: -1`). The route that works opens the
+ * name with `CreateFileW`.
+ */
+export function readEndpointSecurity(endpoint: string): SddlRead {
+  const opened = openPipeForSecurity(endpoint, false);
+  if (opened.handle === INVALID_HANDLE_VALUE) return { rc: opened.error, sddl: null };
+  const psd = Buffer.alloc(8);
+  const rc = Number(A.GetSecurityInfo(
+    opened.handle, SE_KERNEL_OBJECT, READ_INFORMATION, NULL_HANDLE, NULL_HANDLE, NULL_HANDLE, NULL_HANDLE, bufPtr(psd),
+  ));
+  let sddl: string | null = null;
+  if (rc === 0) {
+    const sd = psd.readBigUInt64LE(0);
+    sddl = sddlFrom(sd);
+    S.LocalFree(sd);
+  }
+  closeHandle(opened.handle);
+  return { rc, sddl };
+}
+
+/**
+ * Restrict a live NPFS endpoint's DACL (§4.3 mechanism 1), then verify on a **fresh** handle.
+ *
+ * The fresh-handle read is stronger than re-reading the handle we just wrote through, which
+ * could report our own in-memory intent. Measured at §16.5 and re-measured at pass-3 Q3,
+ * including **after** a real client forced further pipe instances to exist: an opener still
+ * faces `D:P(A;;FA;;;<user>)`, while an identically-driven unrestricted control pipe still
+ * reads back the permissive default — so the read discriminates.
+ */
+export function restrictEndpointToPrincipal(endpoint: string, sid: string): { ok: boolean; rc: number; error: number } {
+  const opened = openPipeForSecurity(endpoint, true);
+  if (opened.handle === INVALID_HANDLE_VALUE) return { ok: false, rc: -1, error: opened.error };
+  const built = daclFromSddl(`D:P(A;;FA;;;${sid})`);
+  if (!built.ok) {
+    closeHandle(opened.handle);
+    return { ok: false, rc: -1, error: built.error };
+  }
+  const rc = Number(A.SetSecurityInfo(
+    opened.handle, SE_KERNEL_OBJECT, (DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION) >>> 0,
+    NULL_HANDLE, NULL_HANDLE, built.dacl, NULL_HANDLE,
+  ));
+  S.LocalFree(built.securityDescriptor);
+  closeHandle(opened.handle);
+  return { ok: rc === 0, rc, error: rc };
+}
+
+/**
+ * The current user's SID, obtained **without any token query** (§7.2a).
+ *
+ * `LookupAccountNameW` resolves a bare account name against the local machine first, so on a
+ * domain-joined host it could in principle answer with a domain principal. That is not
+ * papered over: every consumer compares this value against the **owner Win32 itself reports**
+ * for an object we just created, and refuses when they disagree (§4.2 item 1's
+ * enforce-or-refuse). A wrong SID therefore stops service rather than silently granting the
+ * wrong principal.
+ */
+export function currentUserSid(): { ok: boolean; sid: string | null; error: number } {
+  const nameBuf = Buffer.alloc(257 * 2);
+  const cch = Buffer.alloc(4);
+  cch.writeUInt32LE(257, 0);
+  if (A.GetUserNameW(bufPtr(nameBuf), bufPtr(cch)) === 0) return { ok: false, sid: null, error: lastError() };
+  const userName = readWide(BigInt(ptr(nameBuf)));
+
+  const sid = Buffer.alloc(256);
+  const cbSid = Buffer.alloc(4);
+  cbSid.writeUInt32LE(256, 0);
+  const domain = Buffer.alloc(257 * 2);
+  const cchDomain = Buffer.alloc(4);
+  cchDomain.writeUInt32LE(257, 0);
+  const use = Buffer.alloc(4);
+  if (A.LookupAccountNameW(NULL_HANDLE, bufPtr(wstr(userName)), bufPtr(sid), bufPtr(cbSid), bufPtr(domain), bufPtr(cchDomain), bufPtr(use)) === 0) {
+    return { ok: false, sid: null, error: lastError() };
+  }
+  const out = Buffer.alloc(8);
+  if (A.ConvertSidToStringSidW(bufPtr(sid), bufPtr(out)) === 0) return { ok: false, sid: null, error: lastError() };
+  const p = out.readBigUInt64LE(0);
+  const text = readWide(p);
+  S.LocalFree(p);
+  return { ok: true, sid: text, error: 0 };
 }

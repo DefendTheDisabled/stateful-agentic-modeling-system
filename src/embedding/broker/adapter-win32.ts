@@ -36,6 +36,16 @@
  * carried a probe hack into production and added a failure mode that does not exist.
  */
 
+import { createServer, type Server, type Socket } from 'node:net';
+import { mkdirSync } from 'node:fs';
+
+import type {
+  ChannelAdapter,
+  DescriptorComparison,
+  RestrictedEndpoint,
+  SecurityDescriptorFacts,
+} from './adapter.js';
+import { compareDescriptorFacts } from './adapter.js';
 import type {
   CustodyBackend,
   CustodyFailureReason,
@@ -520,4 +530,376 @@ export function createWindowsCustodyBackend(): CustodyBackend {
   };
 
   return backend;
+}
+
+/* ------------------------------------------------------------------------- */
+/* The channel half (§4.2 items 1, 2, 5; §4.3 mechanism 1)                    */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * SDDL aliases that can appear in the principal field of an ACE here, mapped to the SIDs
+ * they abbreviate.
+ *
+ * Normalization is **required, not cosmetic**: measured output spells the same principal two
+ * ways depending on the object — `R`'s own ACE comes back as a raw `S-1-5-21-…` while the
+ * referent's inherited ACEs come back as `SY` and `BA`. A set comparison over unnormalized
+ * strings would report two disjoint sets for identical principals.
+ *
+ * An alias **not** in this table is left verbatim, which fails closed in both directions: an
+ * unrecognised principal in a *subject* stays in the normalized set and fails the
+ * same-or-narrower test, and one in a *referent* fails that referent's own validity
+ * predicate (its raw set must lie within `{user, SYSTEM, Administrators}`).
+ */
+const SID_ALIASES: Readonly<Record<string, string>> = {
+  WD: 'S-1-1-0',            // Everyone
+  AN: 'S-1-5-7',            // Anonymous Logon
+  SY: 'S-1-5-18',           // Local System
+  BA: 'S-1-5-32-544',       // BUILTIN\Administrators
+  BU: 'S-1-5-32-545',       // BUILTIN\Users
+  AU: 'S-1-5-11',           // Authenticated Users
+  CO: 'S-1-3-0',            // Creator Owner
+  LS: 'S-1-5-19',           // Local Service
+  NS: 'S-1-5-20',           // Network Service
+  IU: 'S-1-5-4',            // Interactive
+  WR: 'S-1-5-33',           // Write Restricted
+};
+
+/** The two DACL-override principals §4.3 places outside F4 on **both** sides (§9.1 item 9.3). */
+export const WINDOWS_OVERRIDE_PRINCIPALS: readonly string[] = [SID_ALIASES.SY!, SID_ALIASES.BA!];
+
+/**
+ * How many connections `createRestrictedEndpoint` makes to its own pipe: one `WRITE_DAC`
+ * open to restrict, one `READ_CONTROL` open to read back. Measured, not assumed — probe Q3
+ * observed exactly one server-side connection per `CreateFileW`.
+ */
+const SELF_OPENS_PER_START = 2;
+
+/** How long to wait for those to be dispatched before serving anyway. A start must not hang
+ *  on a completion that never arrives; anything unshed becomes an ordinary pre-handshake
+ *  connection under §4.4's deadline. */
+const SELF_OPEN_SHED_BOUND_MS = 250;
+
+const normalizePrincipal = (raw: string): string => SID_ALIASES[raw] ?? raw;
+
+/** ACE type codes that GRANT access. Conditional allow (`XA`) is included deliberately:
+ *  counting it as a grant can only make a subject look wider, which fails closed. */
+const GRANTING_ACE_TYPES = new Set(['A', 'OA', 'XA']);
+
+interface SddlSections {
+  owner: string | null;
+  group: string | null;
+  dacl: { flags: string; aces: string[] } | null;
+  sacl: { flags: string; aces: string[] } | null;
+}
+
+/**
+ * Split an SDDL string into its four sections **without a regular expression**.
+ *
+ * §16.7 records why: a `/O:([A-Za-z0-9-]+)/` over-match swallowed the adjacent `G:` field's
+ * leading letter, produced a malformed SID, and made an entire probe branch vanish with no
+ * output — reading as "not reached" rather than "instrument broken". The failure mode of a
+ * pattern over this grammar is silent and directional, so this walks the string instead,
+ * tracking parenthesis depth and only recognising a section marker at depth 0.
+ *
+ * Exported because it is the load-bearing instrument in the item-9 chain and must be
+ * calibrated against confusable inputs on its own, not only through a live descriptor.
+ */
+export function splitSddlSections(sddl: string): SddlSections {
+  const sections: SddlSections = { owner: null, group: null, dacl: null, sacl: null };
+  const marks: Array<{ key: 'O' | 'G' | 'D' | 'S'; at: number }> = [];
+
+  let depth = 0;
+  for (let i = 0; i < sddl.length; i += 1) {
+    const c = sddl[i]!;
+    if (c === '(') depth += 1;
+    else if (c === ')') depth -= 1;
+    else if (depth === 0 && sddl[i + 1] === ':' && (c === 'O' || c === 'G' || c === 'D' || c === 'S')) {
+      marks.push({ key: c, at: i });
+    }
+  }
+
+  for (let m = 0; m < marks.length; m += 1) {
+    const mark = marks[m]!;
+    const end = m + 1 < marks.length ? marks[m + 1]!.at : sddl.length;
+    const body = sddl.slice(mark.at + 2, end);
+    if (mark.key === 'O') sections.owner = body;
+    else if (mark.key === 'G') sections.group = body;
+    else {
+      const firstParen = body.indexOf('(');
+      const flags = firstParen === -1 ? body : body.slice(0, firstParen);
+      const aces = firstParen === -1 ? [] : splitAces(body.slice(firstParen));
+      if (mark.key === 'D') sections.dacl = { flags, aces };
+      else sections.sacl = { flags, aces };
+    }
+  }
+  return sections;
+}
+
+/** Split a run of `(...)` ACEs, honouring nesting so a conditional ACE is not torn apart. */
+function splitAces(run: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let start = -1;
+  for (let i = 0; i < run.length; i += 1) {
+    const c = run[i]!;
+    if (c === '(') {
+      if (depth === 0) start = i + 1;
+      depth += 1;
+    } else if (c === ')') {
+      depth -= 1;
+      if (depth === 0 && start !== -1) {
+        out.push(run.slice(start, i));
+        start = -1;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Reduce an SDDL string to the three things §9.1 item 9 compares.
+ *
+ * `null` when the string carries no owner or no DACL — an unreadable descriptor is not an
+ * empty one, and returning a fact record with an empty grant set would read as "grants
+ * nobody", the most permissive-looking possible false negative.
+ */
+export function parseSddlFacts(sddl: string): SecurityDescriptorFacts | null {
+  const sections = splitSddlSections(sddl);
+  if (sections.owner === null || sections.owner === '' || sections.dacl === null) return null;
+
+  const granted: string[] = [];
+  for (const ace of sections.dacl.aces) {
+    const fields = ace.split(';');
+    if (fields.length < 6) continue;
+    if (!GRANTING_ACE_TYPES.has(fields[0]!)) continue;
+    const principal = normalizePrincipal(fields[5]!);
+    if (principal !== '' && !granted.includes(principal)) granted.push(principal);
+  }
+
+  // The mandatory label lives in the SACL as an `ML` ACE. Its ABSENCE is a fact, not a
+  // failure: most objects carry no explicit label and default to medium integrity.
+  const labelAce = sections.sacl?.aces.find((ace) => ace.split(';')[0] === 'ML') ?? null;
+
+  return {
+    ownerSid: normalizePrincipal(sections.owner),
+    grantedPrincipals: granted,
+    mandatoryLabel: labelAce,
+  };
+}
+
+/** True when no ACE in the DACL was inherited — the *"inheritance-blocked"* half of §4.2
+ *  item 1. Asserted as **no inherited ACE** rather than as "auto-inherit disabled": pass-3
+ *  probe Q2 measured that `AI` survives a protected set, so a check written the other way
+ *  fails on correct output. */
+export function daclIsInheritanceBlocked(sddl: string): boolean {
+  const dacl = splitSddlSections(sddl).dacl;
+  if (dacl === null) return false;
+  if (!dacl.flags.includes('P')) return false;
+  return dacl.aces.every((ace) => {
+    const flags = ace.split(';')[1] ?? '';
+    return !flags.includes('ID');
+  });
+}
+
+const readFacts = (target: { kind: 'path' | 'endpoint'; value: string }): SecurityDescriptorFacts | null => {
+  const read = target.kind === 'path' ? w32.readPathSecurity(target.value) : w32.readEndpointSecurity(target.value);
+  return read.rc === 0 && read.sddl !== null ? parseSddlFacts(read.sddl) : null;
+};
+
+/**
+ * The Windows {@link ChannelAdapter}.
+ *
+ * Every mechanism here was measured before it was written — §16.5 for the endpoint route and
+ * pass-3 probe Q1–Q3 for the SID derivation, the directory DACL, child inheritance, and
+ * instance scope. Nothing below is inferred from documentation.
+ */
+export function createWindowsChannelAdapter(): ChannelAdapter {
+  let cachedSid: string | null | undefined;
+
+  const sid = (): string | null => {
+    if (cachedSid === undefined) {
+      const looked = w32.currentUserSid();
+      cachedSid = looked.ok ? looked.sid : null;
+    }
+    return cachedSid;
+  };
+
+  return {
+    currentUserSid: sid,
+
+    /**
+     * §4.2 item 1 — create `R`, apply the protected current-user-only DACL, and **read it
+     * back every start**, refusing service on any discrepancy.
+     *
+     * The ACE is `OICI` (object- and container-inherit) so the records written inside — the
+     * generation `token`, `endpoint`, and the two durable failure records — are user-only
+     * **by inheritance** rather than by a second Set call per file. Pass-3 probe Q2f measured
+     * that a file created in such a directory carries exactly `(A;ID;FA;;;<user>)`. Without
+     * the inheritable ACE a new file would instead take the token's default DACL, which
+     * grants SYSTEM as well — and `R/token` would then fail item 9's current-user-only
+     * predicate for a reason no amount of care at the write site could fix.
+     */
+    async ensureRuntimeDirectory(path: string) {
+      const userSid = sid();
+      if (userSid === null) return { ok: false, reason: 'current user SID unavailable' };
+
+      try {
+        mkdirSync(path, { recursive: true });
+      } catch (error) {
+        return { ok: false, reason: `mkdir failed: ${(error as Error).message}` };
+      }
+
+      const applied = w32.applyProtectedDaclToPath(path, `D:P(A;OICI;FA;;;${userSid})`);
+      if (applied.rc !== 0) return { ok: false, reason: `SetNamedSecurityInfoW rc ${applied.rc}` };
+
+      const read = w32.readPathSecurity(path);
+      if (read.rc !== 0 || read.sddl === null) return { ok: false, reason: `readback rc ${read.rc}` };
+
+      const facts = parseSddlFacts(read.sddl);
+      if (facts === null) return { ok: false, reason: 'readback descriptor unparseable' };
+
+      // Enforce-or-refuse, each predicate separately so the refusal names its cause.
+      if (facts.ownerSid !== userSid) {
+        // The two independent derivations disagree — see `w32.currentUserSid`. Refuse rather
+        // than grant a principal we inferred but the OS does not agree is us.
+        return { ok: false, reason: `owner ${facts.ownerSid} is not the current user ${userSid}`, facts };
+      }
+      if (!(facts.grantedPrincipals.length === 1 && facts.grantedPrincipals[0] === userSid)) {
+        return { ok: false, reason: `granted set is not current-user-only: ${facts.grantedPrincipals.join(',')}`, facts };
+      }
+      if (!daclIsInheritanceBlocked(read.sddl)) {
+        return { ok: false, reason: 'DACL is not protected, or an inherited ACE survives', facts };
+      }
+      return { ok: true, facts };
+    },
+
+    /**
+     * §4.2 item 2 / §4.3 mechanism 1 — bind, restrict, read back, and refuse on failure.
+     *
+     * **Connections arriving before the restriction completes are refused — as hygiene, not
+     * as the TOCTOU closure.** §4.11.5 publishes `R/endpoint` *before* the supervisor
+     * starts, so a client can be mid-connect while this runs, and during that window the
+     * pipe still carries the permissive default granting Everyone and Anonymous read. §4.3
+     * **accepts** that window rather than claiming to close it — *"a handle obtained while
+     * the Bun pipe still has its permissive descriptor keeps the access granted at open"* —
+     * and puts the real closure at the handshake: *"A window-holder can reach the handshake
+     * but cannot complete it without `T`."* Refusing here only avoids serving a peer we know
+     * connected under the wrong descriptor; a legitimate one reconnects under §4.7's retry.
+     *
+     * **The yield below is what stops that gate being inert, and it was not obvious.** The
+     * restriction and readback are synchronous FFI, so without it `phase` flips to
+     * `'serving'` before the event loop ever dispatches the `connection` events queued
+     * during that block — and the gate refuses nothing while appearing to guard. A first
+     * version had exactly that defect and a failing arm exposed it: `refusedDuringRestriction`
+     * came back `0` where the probe had measured three connections. A mechanism that cannot
+     * fire is worse than an absent one, because it reads as protection.
+     *
+     * The adapter's own descriptor work opens the pipe by name and therefore **appears as a
+     * connection** (§16.5 residual 2, confirmed by probe Q3: the server observed one
+     * connection per `CreateFileW`), which is why `observedConnections` is surfaced.
+     */
+    async createRestrictedEndpoint(params) {
+      const userSid = sid();
+      if (userSid === null) return { ok: false, reason: 'current user SID unavailable' };
+
+      let phase: 'restricting' | 'serving' = 'restricting';
+      let refused = 0;
+      const server: Server = createServer();
+      server.on('connection', (socket: Socket) => {
+        if (phase === 'restricting') {
+          refused += 1;
+          socket.destroy();
+          return;
+        }
+        params.onConnection(socket as unknown as NodeJS.ReadWriteStream & { destroy(): void });
+      });
+
+      const closeServer = async (): Promise<void> => {
+        await new Promise<void>((resolve) => { server.close(() => resolve()); });
+      };
+
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once('error', reject);
+          server.listen(params.endpoint, () => resolve());
+        });
+      } catch (error) {
+        return { ok: false, reason: `listen failed: ${(error as Error).message}` };
+      }
+
+      const restricted = w32.restrictEndpointToPrincipal(params.endpoint, userSid);
+      if (!restricted.ok) {
+        await closeServer();
+        return { ok: false, reason: `SetSecurityInfo rc ${restricted.rc} (error ${restricted.error})` };
+      }
+
+      // Fresh-handle readback — stronger than re-reading the handle we wrote through, which
+      // could report our own intent rather than the object's state.
+      const facts = readFacts({ kind: 'endpoint', value: params.endpoint });
+      if (facts === null) {
+        await closeServer();
+        return { ok: false, reason: 'post-restriction descriptor unreadable' };
+      }
+      if (!(facts.grantedPrincipals.length === 1 && facts.grantedPrincipals[0] === userSid)) {
+        await closeServer();
+        return { ok: false, reason: `endpoint grants more than the current user: ${facts.grantedPrincipals.join(',')}` };
+      }
+
+      // Shed our OWN descriptor opens before serving, deterministically rather than by
+      // hoping one loop turn is enough.
+      //
+      // Everything above is synchronous FFI, so at this point the `connection` events for
+      // the two opens we just made — the `WRITE_DAC` open that restricted, and the fresh
+      // `READ_CONTROL` open that read back — are queued but undispatched. Flipping the phase
+      // here without waiting is what made the gate inert. A bare `setImmediate` would fix the
+      // common case and leave the rest to IOCP timing; waiting *for the observation* instead
+      // makes it deterministic, and the bound keeps a missing completion from stalling a
+      // start. Anything still unshed is an ordinary pre-handshake connection that §4.4's
+      // 5,000 ms deadline closes.
+      const deadline = Date.now() + SELF_OPEN_SHED_BOUND_MS;
+      while (refused < SELF_OPENS_PER_START && Date.now() < deadline) {
+        await new Promise<void>((resolve) => { setTimeout(resolve, 1); });
+      }
+
+      phase = 'serving';
+      let closed = false;
+      return {
+        ok: true,
+        value: {
+          endpoint: params.endpoint,
+          facts,
+          refusedDuringRestriction: refused,
+          async close() {
+            if (closed) return;
+            closed = true;
+            await closeServer();
+          },
+        } satisfies RestrictedEndpoint,
+      };
+    },
+
+    async readDescriptorFacts(target) {
+      return readFacts(target);
+    },
+
+    async compareDescriptor(subject, referentFile): Promise<DescriptorComparison> {
+      const subjectFacts = readFacts(subject);
+      const referentFacts = readFacts({ kind: 'path', value: referentFile });
+      if (subjectFacts === null || referentFacts === null) {
+        // A comparison that cannot read one side is not a passing comparison. Returning an
+        // all-false record keeps the caller's assertion honest: there is no branch on which
+        // an unreadable descriptor can be mistaken for a satisfied predicate.
+        const empty: SecurityDescriptorFacts = { ownerSid: '', grantedPrincipals: [], mandatoryLabel: null };
+        return {
+          ownerMatches: false,
+          mandatoryLabelMatches: false,
+          normalizedSameOrNarrower: false,
+          rawSetIsCurrentUserOnly: false,
+          referent: referentFacts ?? empty,
+          subject: subjectFacts ?? empty,
+        };
+      }
+      return compareDescriptorFacts(subjectFacts, referentFacts, WINDOWS_OVERRIDE_PRINCIPALS);
+    },
+  };
 }
