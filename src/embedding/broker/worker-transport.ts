@@ -54,8 +54,14 @@ import {
 /* ------------------------------------------------------------------------- */
 
 export interface ReservedStdout {
-  /** Write protocol bytes to the real descriptor. */
-  writeProtocol(bytes: Uint8Array): void;
+  /**
+   * Write protocol bytes to the real descriptor.
+   *
+   * Returns the underlying `write()` settlement signal so a caller can honour §4.6's
+   * backpressure rule. Discarding it and returning a bare `true` would claim a settlement
+   * that was never observed, which is the one thing §4.6 forbids a writer to do.
+   */
+  writeProtocol(bytes: Uint8Array): boolean;
   /** Bytes any neutered writer attempted to emit — diagnostic only; never trusted as a
    *  purity proof, because an in-process instrument can fail silently in the safe
    *  direction. The authoritative purity check is the PARENT reading raw child bytes. */
@@ -98,8 +104,8 @@ export function reserveStdoutForProtocol(): ReservedStdout {
   };
 
   return {
-    writeProtocol(bytes: Uint8Array): void {
-      realWrite(bytes as unknown as NodeBuffer);
+    writeProtocol(bytes: Uint8Array): boolean {
+      return realWrite(bytes as unknown as NodeBuffer);
     },
     get divertedByteCount(): number {
       return diverted;
