@@ -43,9 +43,12 @@
  * to the cross-generation bound.
  */
 
+import type { CustodyBackend } from './custody-backend.js';
 import { generateNonce, generateToken } from './protocol.js';
 import { runtimeDirectoryIdentity } from './discovery.js';
 import type { ExecutionProvider } from './execution-profile.js';
+import { buildBrokerLaunchSpec, ensureSafeWorkingDirectory } from './launch.js';
+import { buildSupervisorArgv } from './supervisor.js';
 import {
   type ElectionBlock,
   type FailureBoundConfig,
@@ -80,11 +83,46 @@ export interface LockHandle {
  * not an error: §4.3 has losing clients *"wait bounded before spending their retry."*
  */
 export interface ElectionLock {
-  tryAcquire(name: string, timeoutMs: number): Promise<LockHandle | null>;
+  /**
+   * Acquire the singleton lock for a **runtime directory**, not for a name.
+   *
+   * ## The seam takes `R` because a name crossing it is a second naming authority
+   *
+   * Through pass 8 this took a pre-derived `name`, and §7.2a called that seam *"structurally
+   * unused... a parameter the real adapter ignores."* Pass 9 measured how far that had
+   * already gone: the real primitive is `CustodyBackend.acquireElectionLease(runtimeDirectory)`,
+   * which derives `Local\<jobNameFor(R)>-election` **internally** (`adapter-win32.ts:560`) —
+   * a different string from what {@link electionLockName} returns. Two derivation rules for
+   * one lock existed side by side, and nothing failed only because the real path never
+   * travelled this interface.
+   *
+   * That is the hazard, stated plainly: wiring this seam to the real primitive *by the name
+   * it carried* would have created a **different mutex** than `acquireElectionLease` uses, so
+   * two processes would elect concurrently while each believed it held the lock — §4.3's
+   * singleton fork, arriving through the one path that looks like correct wiring. Passing `R`
+   * makes that unexpressible; only the adapter can name the object.
+   *
+   * Resolves `null` when the bound elapses without acquisition — an ordinary lost race, not
+   * an error: §4.3 has losing clients *"wait bounded before spending their retry."* No
+   * abandonment signal is exposed, deliberately; see the header.
+   */
+  tryAcquire(runtimeDirectory: string, timeoutMs: number): Promise<LockHandle | null>;
 }
 
-/** Stable per-`R` lock name. Derived from the directory identity for the same reason the job
- *  name is (§4.11.2): a raw path is not a legal Win32 object name. */
+/**
+ * The **reference** per-`R` lock-name derivation. Not the name the Windows adapter uses.
+ *
+ * Kept because it states the naming *rule* the identity must satisfy — case-folded, so two
+ * spellings of one path cannot fork the singleton, and directory-distinct, so two users
+ * cannot collide — and those properties are asserted against it directly. It is deliberately
+ * no longer passed through {@link ElectionLock}, for the reason recorded there.
+ *
+ * **Do not read this as the live object name.** `adapter-win32.ts:560` derives
+ * `Local\<jobNameFor(R)>-election` independently. Whether this function should be retired
+ * outright, or the adapter should consume it, is queued for Rev 38: retiring it removes the
+ * only statement of the rule outside an FFI-bound module, and unifying them is a change to a
+ * landed adapter path that pass 9 did not need to make.
+ */
 export function electionLockName(runtimeDirectory: string): string {
   return `sams-broker-election-${runtimeDirectoryIdentity(runtimeDirectory)}`;
 }
@@ -157,6 +195,115 @@ export type ElectionOutcome =
 
 export type SpawnSupervisorFn = (params: { endpoint: string; runtimeDirectory: string }) => Promise<void>;
 
+/**
+ * What the production {@link SpawnSupervisorFn} needs that {@link ElectionRequest} does not
+ * carry — the paths and identity of the generation about to be started.
+ *
+ * Closed over by {@link createSupervisorSpawn} rather than added to `ElectionRequest`,
+ * because they are properties of *this installation*, fixed at wiring time, while an
+ * election request describes *this attempt*. Threading them through `elect` would make every
+ * caller — including `monitor.ts`, which elects a successor during repair — restate build
+ * configuration it has no opinion about.
+ */
+export interface SupervisorSpawnConfig {
+  /** Absolute path of `supervisor-main.ts`, the process entry (§7.2a composition (a)). */
+  readonly supervisorEntry: string;
+  /** Absolute path of `worker.ts`, which the supervisor's `WorkerHost` will spawn. */
+  readonly workerEntry: string;
+  /** The explicit model-cache/artifact root required by §4.8 step 4. */
+  readonly cacheRoot: string;
+  /** §3.5.2 — recorded in health, never a send gate (DD-16). */
+  readonly buildIdentity: string;
+  /** §7.2a: `process.execPath` is not assumed correct, because OpenCode launches through
+   *  `bun x bun@1.3.14`. Supplied explicitly where the caller knows better. */
+  readonly interpreterPath?: string;
+}
+
+/**
+ * The production `ElectionDependencies.spawn` — §7.2a composition element **(c)**.
+ *
+ * `launch.ts`'s validated launch specification plus `spawnCustodiedSupervisor`, called from
+ * **inside** §4.11.5's existing one-acquisition issuance order. It adds no lock handling of
+ * its own: {@link elect} already holds the lease at the moment it calls this, which is
+ * exactly why the issuance order places the spawn where it does.
+ *
+ * ## The supervisor is still created SUSPENDED, and that is unchanged by Rev 37
+ *
+ * Rev 37's gated start replaced suspension for the **worker** only, because `worker.ts`
+ * speaks its protocol over inherited stdio and the custody spawn provides none (§21.2). The
+ * supervisor has no such constraint: it talks over a named pipe it binds itself, so
+ * `spawnCustodiedSupervisor`'s proven `CREATE_SUSPENDED` → assign → transfer → resume
+ * transaction applies here untouched. Using `Bun.spawn` here instead would discard a landed,
+ * tested custody path to solve a problem this process does not have.
+ *
+ * ## Why it THROWS rather than returning a result
+ *
+ * {@link elect} wraps this call in `try/catch` and maps any throw to `spawn_failed` — and
+ * deliberately does **not** roll back `generationsOpened`, because a supervisor that could
+ * not start *is* a failure the next election must count. Returning a typed failure here
+ * would invite a caller to treat it as recoverable and skip that accounting, which is the
+ * bound §4.11.5 exists to enforce.
+ */
+export function createSupervisorSpawn(
+  config: SupervisorSpawnConfig,
+  custody: CustodyBackend,
+): SpawnSupervisorFn {
+  return async ({ endpoint, runtimeDirectory }): Promise<void> => {
+    // §4.8 step 4's fixed safe working directory. Created here rather than assumed: the
+    // election lock holder is the last actor before a process exists, and nothing earlier in
+    // the chain owns `R/run` (see `ensureSafeWorkingDirectory`).
+    const workingDirectory = ensureSafeWorkingDirectory(runtimeDirectory);
+    if (!workingDirectory.ok) throw new Error(`working directory: ${workingDirectory.reason}`);
+
+    const spec = buildBrokerLaunchSpec({
+      scriptPath: config.supervisorEntry,
+      // The argv contract is rendered by the same module that parses it, so the two cannot
+      // drift into a supervisor that starts with arguments its elector did not mean.
+      scriptArgs: buildSupervisorArgv({
+        runtimeDirectory,
+        endpoint,
+        workerEntry: config.workerEntry,
+        cacheRoot: config.cacheRoot,
+        buildIdentity: config.buildIdentity,
+      }),
+      workingDirectory: workingDirectory.path,
+      cacheRoot: config.cacheRoot,
+      interpreterPath: config.interpreterPath,
+    });
+    if (!spec.ok) throw new Error(`supervisor launch spec: ${spec.reason}`);
+
+    const tree = await custody.deriveTreeAddress(runtimeDirectory);
+    if (!tree.ok) throw new Error(`tree address: ${tree.failure.reason}`);
+
+    const custodied = await custody.spawnCustodiedSupervisor(
+      {
+        executablePath: spec.spec.interpreter,
+        // The argv array the spec already computed. The backend renders its own
+        // `CreateProcessW` command line from it, with `launch.ts`'s quoting rules.
+        arguments: spec.spec.arguments,
+        workingDirectory: spec.spec.workingDirectory,
+        environment: spec.spec.environment,
+      },
+      tree.value,
+    );
+    if (!custodied.ok) throw new Error(`custodied spawn: ${custodied.failure.reason}`);
+
+    // Release THIS process's observation handles. The ownership handle was already
+    // transferred into the supervisor and the client's copy closed inside the transaction
+    // (§4.11.1a step 6), so this closes only the process/thread handles this elector still
+    // holds — without it, every electing client leaks two handles per generation.
+    try {
+      await custodied.value.dispose();
+    } catch {
+      // **A dispose failure must not become a spawn failure.** The handoff has completed and
+      // the supervisor is running; throwing here would make `elect` report `spawn_failed`,
+      // count a failure against §4.11.5's bound, and send the client looking for a supervisor
+      // that is in fact live and about to publish its endpoint. The worst case swallowed here
+      // is two leaked handles in a short-lived client process.
+    }
+  };
+}
+
 export interface ElectionDependencies {
   readonly lock: ElectionLock;
   readonly spawn: SpawnSupervisorFn;
@@ -211,7 +358,7 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
   const { runtimeDirectory: dir } = request;
 
   // A lock supplied by the caller is USED, never re-acquired — see `heldLock`.
-  const handle = request.heldLock ?? await deps.lock.tryAcquire(electionLockName(dir), request.lockWaitMs);
+  const handle = request.heldLock ?? await deps.lock.tryAcquire(dir, request.lockWaitMs);
   if (handle === null) return { status: 'lost_race' };
 
   try {

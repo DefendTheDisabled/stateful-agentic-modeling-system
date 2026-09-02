@@ -41,7 +41,6 @@ import { join } from 'node:path';
 
 import {
   elect,
-  electionLockName,
   type ElectionDependencies,
   type ElectionLock,
   type ElectionOutcome,
@@ -83,11 +82,20 @@ class CountingLock implements ElectionLock {
   acquired = 0;
   released = 0;
   held = false;
-  readonly names: string[] = [];
+  /**
+   * What the seam was asked to lock — **runtime directories**, not names, since pass 9.
+   *
+   * Renamed from `names` deliberately rather than left alone. The signature is
+   * `(string, number)` either side of that change, so `tsc` is completely blind to it: every
+   * stub and every call site still compiles while meaning something different. Renaming the
+   * recorded field is the one move that converts the change back into a compile error at each
+   * assertion that consumed the old meaning.
+   */
+  readonly runtimeDirectories: string[] = [];
   /** When true, `tryAcquire` reports a lost race. */
   refuse = false;
 
-  async tryAcquire(name: string, _timeoutMs: number): Promise<LockHandle | null> {
+  async tryAcquire(runtimeDirectory: string, _timeoutMs: number): Promise<LockHandle | null> {
     if (this.refuse) return null;
     if (this.held) {
       // A real primitive would block or time out. Reaching here means `elect` tried to take a
@@ -98,7 +106,7 @@ class CountingLock implements ElectionLock {
     }
     this.held = true;
     this.acquired += 1;
-    this.names.push(name);
+    this.runtimeDirectories.push(runtimeDirectory);
     return {
       release: async () => { this.held = false; this.released += 1; },
     };
@@ -323,7 +331,7 @@ describe('CP-063 §4.11.3/§4.11.5 — one acquisition per episode', () => {
     // measured re-entrancy for the owning thread — so the release count runs one short and
     // the lock is dropped mid-repair, while looking like working code.
     const h = harness('lease-carried');
-    const lease = await h.lock.tryAcquire(electionLockName(h.dir), 50);
+    const lease = await h.lock.tryAcquire(h.dir, 50);
     expect(lease).not.toBeNull();
     expect(h.lock.acquired).toBe(1);
 
@@ -348,7 +356,7 @@ describe('CP-063 §4.11.3/§4.11.5 — one acquisition per episode', () => {
     expect(h.lock.acquired).toBe(1);
     expect(h.lock.released).toBe(1);
     expect(h.lock.held).toBe(false);
-    expect(h.lock.names).toEqual([electionLockName(h.dir)]);
+    expect(h.lock.runtimeDirectories).toEqual([h.dir]);
   });
 
   test('a lost race spawns nothing and issues no generation', async () => {

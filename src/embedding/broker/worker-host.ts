@@ -421,7 +421,13 @@ export class BrokerWorkerHost implements WorkerHost {
     if (!spec.ok) throw new Error(`worker launch spec: ${spec.reason}`);
 
     const env = this.config.environment ?? spec.spec.environment;
-    const argv = [spec.spec.interpreter, '--conditions=browser', this.config.workerEntry];
+    // The spec's OWN argv, not a hand-rebuilt copy. Until pass 9 this line was
+    // `[interpreter, '--conditions=browser', workerEntry]`, which hard-coded a flag whose
+    // real source is `BuildLaunchOptions.conditions`: a change to that default would have
+    // silently not reached the worker, leaving an argv that still *works* while no longer
+    // matching the stack the spec describes — the divergence F1's bitwise parity is least
+    // able to survive, and one no test would have caught because both forms run.
+    const argv = [spec.spec.interpreter, ...spec.spec.arguments];
 
     // ---- 8. spawn, piped. The child is in the OUTER job from birth (§4.11.1a). ---------
     //

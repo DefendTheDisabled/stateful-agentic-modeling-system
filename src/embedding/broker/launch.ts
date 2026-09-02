@@ -34,7 +34,7 @@
  * precisely because Stage A does *not* pin `intraOpNumThreads`; see the Rev 31 deviation).
  */
 
-import { existsSync, statSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, statSync, readdirSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 
 /* ------------------------------------------------------------------------- */
@@ -196,12 +196,70 @@ export function verifySafeWorkingDirectory(dir: string): { ok: boolean; reason?:
   return { ok: true, dotenvFound: [] };
 }
 
+/**
+ * Create the fixed safe working directory, then **verify what was created**.
+ *
+ * ## Why this exists at all — a gap composition found
+ *
+ * §4.8 step 4 requires a fixed safe working directory, and {@link verifySafeWorkingDirectory}
+ * checks one. Through pass 8 **nothing created it.** `buildBrokerLaunchSpec` therefore
+ * refused with *"working directory does not exist"* against any cold `R`, which no test
+ * noticed because every fixture supplied a directory it had already made itself. The first
+ * real auto-start would have hit it. Recorded rather than quietly fixed, because a
+ * requirement with a checker and no producer is a specific failure shape: the check looks
+ * like coverage.
+ *
+ * ## Create-then-verify, never create-and-assume
+ *
+ * `mkdirSync` succeeding says the path exists; it says nothing about what is *in* it. The
+ * `.env` check is the whole point of the "safe" in the name — Bun auto-loads `.env` from the
+ * working directory, and a directory we create containing none is what makes that auto-load
+ * a no-op. So the verification runs on the post-creation state, and an existing directory
+ * that already holds a dotenv file is refused rather than adopted.
+ *
+ * The DACL is inherited, not applied here. §4.3 creates `R` with a protected,
+ * inheritance-blocked, current-user-only `OICI` ACE, so a child directory receives the same
+ * grant. This function deliberately performs no security operation: doing so would put a
+ * second, weaker descriptor authority beside `adapter-win32.ts`'s, and §4.2 item 1 keeps
+ * that single.
+ */
+export function ensureSafeWorkingDirectory(
+  runtimeDirectory: string,
+): { ok: boolean; path: string; reason?: string } {
+  const dir = safeWorkingDirectoryFor(runtimeDirectory);
+  try {
+    mkdirSync(dir, { recursive: true });
+  } catch (error) {
+    return { ok: false, path: dir, reason: `could not create working directory: ${(error as Error).message}` };
+  }
+  const verified = verifySafeWorkingDirectory(dir);
+  if (!verified.ok) return { ok: false, path: dir, reason: verified.reason };
+  return { ok: true, path: dir };
+}
+
 /* ------------------------------------------------------------------------- */
 /* The launch specification                                                   */
 /* ------------------------------------------------------------------------- */
 
 export interface BrokerLaunchSpec {
   readonly commandLine: string;
+  /**
+   * The same argv this spec joined into {@link commandLine}, **excluding** the interpreter.
+   *
+   * Both shapes are needed and neither is derivable from the other by a consumer.
+   * `CreateProcessW` takes one fully-formed string, so {@link commandLine} is what the Win32
+   * custody path renders; `CustodyLaunchRequest` and `Bun.spawn` take an array, so this is
+   * what they consume. Exposing the array the spec **already computed** is what stops a
+   * second consumer rebuilding it by hand.
+   *
+   * Added at pass 9 because that duplication had already appeared: `worker-host.ts` built
+   * `[interpreter, '--conditions=browser', workerEntry]` itself, hard-coding a flag whose
+   * real source is {@link BuildLaunchOptions.conditions}. A change to the default there would
+   * silently not reach the worker — the argv would still *work*, while no longer matching the
+   * stack the spec describes, which is the failure mode F1's parity conditions are least
+   * able to survive.
+   */
+  readonly arguments: readonly string[];
   readonly workingDirectory: string;
   readonly environment: Readonly<Record<string, string>>;
   readonly environmentBlock: Buffer;
@@ -258,6 +316,7 @@ export function buildBrokerLaunchSpec(options: BuildLaunchOptions): LaunchSpecRe
     ok: true,
     spec: {
       commandLine: buildCommandLine(interpreter.path, args),
+      arguments: args,
       workingDirectory: options.workingDirectory,
       environment,
       environmentBlock: encodeEnvironmentBlock(environment),

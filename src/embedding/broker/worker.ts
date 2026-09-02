@@ -449,6 +449,20 @@ export async function runWorker(options: WorkerOptions = {}): Promise<void> {
     process.stdin.off('data', onStdinData);
     process.stdin.off('end', onStdinEnd);
     process.stdin.off('close', onStdinEnd);
+    // **`off()` alone does NOT release the loop, and pass 9 measured it.** Attaching a `data`
+    // listener puts the stream in flowing mode; removing the listener does not take it back
+    // out, so stdin stays referenced and the process is still held. Pass 7 fixed the leak
+    // with the three `off` calls above and cited the availability arm as evidence — but that
+    // arm calls `child.stdin.end()`, and an EOF'd stdin lets the loop drain with or without
+    // this function. The fix was validated by a test that would have passed without it.
+    //
+    // Measured under a harness that discriminates: a child with no listener exits in ~61 ms,
+    // one with an undetached listener does not exit in 6 s, and a throwing `runWorker()` did
+    // not exit in 20 s until this line existed.
+    //
+    // Safe on every path. `detachStdin` runs in a `finally`, so it also fires on the ordinary
+    // return — where the worker has already finished reading and pausing costs nothing.
+    process.stdin.pause();
   };
 
   try {

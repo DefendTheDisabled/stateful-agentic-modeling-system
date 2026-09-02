@@ -661,3 +661,143 @@ describe('CP-063 §9.1 item 20 — the worker fails loudly on an incompatible he
     expect(existsSync(join(PACKAGE_ROOT, 'src', 'embedding', 'broker', 'worker.ts'))).toBe(true);
   });
 });
+
+/* ========================================================================= */
+/* §22.3(b) — the `detachStdin` regression, asserted rather than timed out    */
+/* ========================================================================= */
+
+/**
+ * **The named gap from §22.11/§23.11, closed.**
+ *
+ * The gate attaches a `process.stdin` `data` listener *before* health validation, and an
+ * attached stdin listener keeps Bun's event loop alive. So before `finally { detachStdin() }`
+ * a throwing `runWorker()` left its caller hanging instead of propagating. Production never
+ * saw it — `import.meta.main` calls `process.exit` on the catch path, masking the leak
+ * entirely — which is the whole point: **the leak was invisible in the configuration that
+ * ships and fatal in the one that tests.**
+ *
+ * The arm above already depends on this property, but only as a TIMEOUT: a regression there
+ * spends 180 s and then reports "timed out", naming the symptom while the cause sits one
+ * `finally` away. Here it is an assertion that fails in seconds and names the mechanism.
+ *
+ * ## Two setup details are load-bearing, not incidental
+ *
+ * **stdin is deliberately left OPEN.** `runInChild` calls `child.stdin.end()`, which delivers
+ * EOF; an ended stdin no longer holds the loop, so the leak is masked and the arm would pass
+ * against a `detachStdin` that did nothing. Leaving the write half open is what makes the
+ * listeners the only thing that could hold the process.
+ *
+ * **The child never calls `process.exit`.** An explicit exit would decide the outcome before
+ * the property could be observed — it would be the production masking, reproduced inside the
+ * test meant to see past it.
+ */
+describe('CP-063 §4.11.1a — a throwing runWorker() must not hang its caller', () => {
+  const WORKER_PATH = join(PACKAGE_ROOT, 'src', 'embedding', 'broker', 'worker.ts')
+    .replace(/\\/gu, '/');
+  const HEALTH_KEY = 'dtd.sams.embedding-health.v1';
+  /** Generous against a cold module load; a clean exit here takes ~1 s. */
+  const EXIT_BOUND_MS = 20_000;
+  /** The control only has to establish non-exit; a process that drains does so promptly. */
+  const HANG_BOUND_MS = 6_000;
+
+  async function spawnAndRaceExit(
+    body: string,
+    boundMs: number,
+    releaseWorker: boolean,
+  ): Promise<{ exited: boolean; stderr: string }> {
+    const dir = createIsolatedTestDir('detach-stdin-');
+    const script = join(dir, 'detach-child.mjs');
+    writeFileSync(script, [
+      'const emit = (o) => process.stderr.write("RESULT " + JSON.stringify(o) + "\\n");',
+      body,
+      '',
+    ].join('\n'));
+
+    const child = Bun.spawn([process.execPath, script], {
+      cwd: PACKAGE_ROOT,
+      env: buildCurrentIsolatedChildEnvironment({ SAMS_DEBUG: '' }),
+      stdin: 'pipe',
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+
+    if (releaseWorker) {
+      // 32 lowercase hex — `workerGeneration` is a pinned wire format (§3.5.2).
+      child.stdin.write(encodeRequestFrame(encodeWorkerRelease('0f1e2d3c4b5a69788796a5b4c3d2e1f0')));
+      child.stdin.flush();
+    }
+    // NO `child.stdin.end()` — see the block comment. EOF would mask the property.
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => { resolve('timeout'); }, boundMs);
+      (timer as unknown as { unref?: () => void }).unref?.();
+    });
+    const outcome = await Promise.race([child.exited, timeout]);
+    if (timer !== null) clearTimeout(timer);
+
+    const exited = outcome !== 'timeout';
+    // Never leave a process behind, on either branch — the control's child is expected to be
+    // alive and must still be reaped.
+    if (!exited) child.kill();
+    const stderr = await new Response(child.stderr).text();
+    return { exited, stderr };
+  }
+
+  test('HARNESS CONTROL — a child with NO stdin listener exits under this harness', async () => {
+    // **The confusable negative for the control below, and it was missing from the first
+    // version of this block.** That version established "listener ⇒ does not exit" and
+    // stopped there — but "does not exit" is only evidence about the listener if a child
+    // *without* one does exit under the identical harness. Measured standalone, all four
+    // variants (no listener; attach; attach+off; attach+off+pause) exit within 5 s, so a
+    // non-exit observed here is a fact about THIS environment and has to be pinned as one.
+    //
+    // If this arm ever fails, the two below establish nothing: children spawned from the
+    // supervised test process would be held open by something other than a listener, and the
+    // whole approach would need re-siting rather than re-tuning.
+    const { exited, stderr } = await spawnAndRaceExit([
+      'emit({ phase: "no-listener" });',
+      '// no stdin listener at all, no process.exit — nothing should hold this open',
+    ].join('\n'), HANG_BOUND_MS, false);
+
+    expect(stderr, 'the control must report, or it is an uncalibrated probe').toContain('RESULT ');
+    expect(exited).toBe(true);
+  }, 60_000);
+
+  test('INSTRUMENT CONTROL — an undetached stdin listener DOES hold the process open', async () => {
+    // **This is what makes the arm below mean something.** If Bun drained and exited despite
+    // an attached `data` listener, "the child exited" would be satisfied by a `detachStdin`
+    // that did nothing at all, and the arm would pass forever while establishing nothing —
+    // an assertion whose passing is not evidence of the property it names.
+    //
+    // Deliberately the plainest possible reproduction: one listener, no worker involved, so
+    // a failure here is about the platform rather than about broker code.
+    const { exited, stderr } = await spawnAndRaceExit([
+      'process.stdin.on("data", () => {});',
+      'emit({ phase: "listener-attached" });',
+      '// no detach, no process.exit — the loop must be held by the listener alone',
+    ].join('\n'), HANG_BOUND_MS, false);
+
+    expect(stderr, 'the control must report, or it is an uncalibrated probe').toContain('RESULT ');
+    expect(exited).toBe(false);
+  }, 60_000);
+
+  test('a throwing runWorker() detaches its listeners and the process exits', async () => {
+    // An incompatible health carrier makes `runWorker()` throw at validation — after the gate
+    // has attached the stdin listeners, which is the only window in which the leak exists.
+    const { exited, stderr } = await spawnAndRaceExit([
+      `globalThis[Symbol.for(${JSON.stringify(HEALTH_KEY)})] = { incompatible: true };`,
+      `const w = await import("file:///${WORKER_PATH}");`,
+      'let threw = false;',
+      'try { await w.runWorker(); } catch { threw = true; }',
+      'emit({ threw, phase: "returned" });',
+      '// no process.exit — whether this process ends is the assertion',
+    ].join('\n'), EXIT_BOUND_MS, true);
+
+    // Arrival calibration: the child must have reached the catch, or "it exited" could mean
+    // it died on the way in — a different fact wearing the same result.
+    expect(stderr, 'the child must report; an empty result is an uncalibrated probe')
+      .toContain('"threw":true');
+    expect(exited).toBe(true);
+  }, 120_000);
+});

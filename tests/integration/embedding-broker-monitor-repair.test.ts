@@ -186,20 +186,31 @@ const waitDead = async (pid: number, ms = 15_000): Promise<boolean> => {
 /* ------------------------------------------------------------------------- */
 
 /**
- * **A seam mismatch worth recording rather than smoothing over.** `ElectionLock.tryAcquire`
- * takes a lock *name*, while the real primitive is `backend.acquireElectionLease(runtimeDirectory)`
- * and derives its own name internally (`Local\<jobName>-election`). So the `name` argument is
- * structurally unused by the real implementation. That is not a defect here — `electionLockName`
- * still gives the seam a stable identity for injected locks — but production (c) wiring has to
- * pick one, and an implementer reading only the interface would assume the name is honoured.
- * Queued for Rev 37.
+ * **The seam mismatch this comment used to record is RESOLVED at pass 9.**
+ *
+ * It read: *"`ElectionLock.tryAcquire` takes a lock name, while the real primitive is
+ * `backend.acquireElectionLease(runtimeDirectory)` and derives its own name internally
+ * (`Local\<jobName>-election`). So the `name` argument is structurally unused by the real
+ * implementation... production (c) wiring has to pick one."* That was correct, and pass 9
+ * measured how far it had gone: `electionLockName` returns
+ * `sams-broker-election-<identity>`, a **different string** from the adapter's — two naming
+ * authorities for one lock, harmless only because the real path never travelled the seam.
+ *
+ * (c) picked. `tryAcquire` now takes the **runtime directory**, so no name crosses the seam
+ * and only the adapter can name the object. Wiring the seam to the real primitive *by the
+ * name it used to carry* would have created a different mutex than `acquireElectionLease`
+ * uses, letting two processes elect concurrently while each believed it held the lock.
  */
 function realLock(runtimeDirectory: string): ElectionLock & { acquired: number; released: number } {
   const state = {
     acquired: 0,
     released: 0,
-    async tryAcquire(_name: string, _timeoutMs: number): Promise<LockHandle | null> {
-      const lease = await backend.acquireElectionLease(runtimeDirectory);
+    async tryAcquire(seamDirectory: string, _timeoutMs: number): Promise<LockHandle | null> {
+      // Driven by what the SEAM delivered, not by the value this factory closed over. The
+      // argument was `_name` and ignored; honouring it is what makes the arms below evidence
+      // that `elect` and `monitor` pass `R` rather than merely that this stub locks something.
+      expect(seamDirectory).toBe(runtimeDirectory);
+      const lease = await backend.acquireElectionLease(seamDirectory);
       if (!lease.ok) return null;
       state.acquired += 1;
       return {

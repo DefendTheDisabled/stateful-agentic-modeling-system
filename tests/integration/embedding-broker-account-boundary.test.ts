@@ -1229,7 +1229,7 @@ class RecordingLock implements ElectionLock {
   released = 0;
   refuse = false;
 
-  async tryAcquire(_name: string, _timeoutMs: number): Promise<LockHandle | null> {
+  async tryAcquire(_runtimeDirectory: string, _timeoutMs: number): Promise<LockHandle | null> {
     if (this.refuse) return null;
     this.acquired += 1;
     return { release: async () => { this.released += 1; } };

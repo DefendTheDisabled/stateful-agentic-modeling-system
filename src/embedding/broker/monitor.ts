@@ -80,7 +80,7 @@ import type {
   ElectionOutcome,
   LockHandle,
 } from './election.js';
-import { elect, electionLockName } from './election.js';
+import { elect } from './election.js';
 import type { ExecutionProvider } from './execution-profile.js';
 import type { HealthObject } from './protocol.js';
 
@@ -349,7 +349,7 @@ export async function monitor(
   if (refusal !== null) return { status: 'not_applicable', reason: refusal };
 
   const handle: LockHandle | null = await deps.lock.tryAcquire(
-    electionLockName(dir),
+    dir,
     request.lockWaitMs,
   );
   if (handle === null) return { status: 'lock_unavailable' };

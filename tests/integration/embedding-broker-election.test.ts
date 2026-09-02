@@ -61,8 +61,11 @@ function harness(options: {
 } = {}) {
   const events: string[] = [];
   const lock: ElectionLock = {
-    tryAcquire: async (name: string) => {
-      events.push(`acquire(${name})`);
+    // Pass 9: the seam takes the RUNTIME DIRECTORY, never a pre-derived name — the real
+    // adapter derives its own object name internally (`adapter-win32.ts:560`), and two
+    // naming authorities for one lock is the singleton fork §4.3 forbids.
+    tryAcquire: async (runtimeDirectory: string) => {
+      events.push(`acquire(${runtimeDirectory})`);
       if (options.acquires === false) return null;
       return { release: async () => { events.push('release'); } };
     },
@@ -129,7 +132,7 @@ describe('CP-063 §4.11.5 — issuance order is normative', () => {
       expect(g.record.generationsOpened).toBe(1);
       expect(g.record.generationsClosed).toBe(0);   // the write-ahead
     }
-    expect(events).toEqual([`acquire(${electionLockName(dir)})`, 'spawn', 'release']);
+    expect(events).toEqual([`acquire(${dir})`, 'spawn', 'release']);
   });
 
   test('DISCRIMINATING: at SPAWN time all three records are already written', async () => {
