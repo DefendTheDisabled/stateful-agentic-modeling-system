@@ -141,6 +141,16 @@ interface PayloadDerivableHeader {
 export interface DecodedFrame {
   /** The JSON text — the whole frame for a request, the header for a response. */
   readonly json: string;
+  /**
+   * The raw JSON **bytes**, copied out of the read buffer.
+   *
+   * `json` above is produced by `toString('utf8')`, which **silently substitutes U+FFFD for
+   * malformed sequences**. §4.5 requires strict parsing to *reject* malformed UTF-8, and
+   * that decision is unrecoverable from the decoded string — a replacement character is
+   * indistinguishable from one the peer legitimately sent. `protocol.ts` therefore performs
+   * its own fatal decode over these bytes.
+   */
+  readonly jsonBytes: Buffer;
   /** Success-response Float32 payload, copied out of the read buffer. Absent otherwise. */
   readonly payload?: Buffer;
 }
@@ -194,12 +204,13 @@ export class FrameReader {
 
     if (this.buffer.byteLength < LENGTH_PREFIX_BYTES + declared) return null;
 
-    const jsonBytes = this.buffer.subarray(LENGTH_PREFIX_BYTES, LENGTH_PREFIX_BYTES + declared);
+    // Copied out of the read buffer before `consume()` re-slices it (§4.6).
+    const jsonBytes = Buffer.from(this.buffer.subarray(LENGTH_PREFIX_BYTES, LENGTH_PREFIX_BYTES + declared));
     const json = jsonBytes.toString('utf8');
 
     if (this.kind === 'request') {
       this.consume(LENGTH_PREFIX_BYTES + declared);
-      return { json };
+      return { json, jsonBytes };
     }
 
     // Response: derive the payload length from the header.
@@ -228,7 +239,7 @@ export class FrameReader {
       : undefined;
 
     this.consume(LENGTH_PREFIX_BYTES + declared + payloadLength);
-    return payload ? { json, payload } : { json };
+    return payload ? { json, jsonBytes, payload } : { json, jsonBytes };
   }
 
   /** Drain every complete frame currently buffered — §4.6's coalescing rule. */

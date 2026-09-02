@@ -5,18 +5,20 @@
  *
  * ## Coverage, stated precisely
  *
- * §7.2a maps this file to §9.1 items **4 and 5**. Item 4's framing clauses are covered
- * here. Two things are **not** covered and are not claimed:
+ * §7.2a maps this file to §9.1 items **4 and 5**. Item 4 is now covered in full:
  *
- *   - **Item 5 (supervisor↔worker transport)** lives in
- *     `embedding-broker-transport.test.ts` — it needs a real child process, not a buffer.
- *   - **Item 4's `requestId` clauses** — non-reuse within a connection, and discarding a
- *     late response for a retired ID — are **request/response semantics owned by
- *     `protocol.ts`**, which is deliberately not built at step 3 because the health
- *     handshake changes with the §4.3 mechanism-2 replacement. They are deferred with that
- *     module, not dropped.
+ *   - **Framing clauses** — partial reads, coalescing, trailing bytes, truncated frame at
+ *     close, oversize prefix rejected without allocation, both caps — below.
+ *   - **`requestId` clauses** — non-reuse within a connection, and discarding a late
+ *     response for a retired ID — were deferred with `protocol.ts` at step 3 because the
+ *     health handshake changes with the §4.3 mechanism-2 replacement. `protocol.ts` exists
+ *     as of step 4, so they are **discharged here**, alongside the strict-parsing and bounds
+ *     rules of §4.5 that the same module owns.
  *
- * Framing is pure byte logic, so these tests are platform-independent.
+ * **Item 5 (supervisor↔worker transport)** remains in
+ * `embedding-broker-transport.test.ts` — it needs a real child process, not a buffer.
+ *
+ * Framing and protocol parsing are pure logic, so these tests are platform-independent.
  */
 
 import { describe, expect, test } from 'bun:test';
@@ -36,6 +38,27 @@ import {
   writeFrame,
   type ByteSink,
 } from '../../src/embedding/broker/framing.js';
+import {
+  ConnectionRequestIds,
+  MAX_TEXT_CHARS,
+  PROTOCOL_VERSION,
+  decodeUtf8Strict,
+  decodeVectorPayload,
+  encodeEmbeddingRequest,
+  encodeFailureHeader,
+  encodeSuccessHeader,
+  encodeVectorPayload,
+  findDuplicateTopLevelKey,
+  parseEmbeddingRequest,
+  parseEmbeddingRequestBytes,
+  parseResponseHeader,
+  sanitizeToCodePointBoundaries,
+  type EmbeddingRequest,
+} from '../../src/embedding/broker/protocol.js';
+import {
+  RUNTIME_DEFAULT_SESSION_OPTIONS,
+  buildComparedCore,
+} from '../../src/embedding/broker/execution-profile.js';
 
 const prefixOnly = (declared: number): Buffer => {
   const b = Buffer.allocUnsafe(LENGTH_PREFIX_BYTES);
@@ -272,5 +295,294 @@ describe('CP-063 §4.6 — write settlement and connection-fatal partial write',
     let err: unknown;
     try { await writeFrame(destroyed, encodeRequestFrame('{}')); } catch (e) { err = e; }
     expect((err as FramingError).reason).toBe('partial_write');
+  });
+});
+
+/* ========================================================================= */
+/* protocol.ts — §9.1 item 4's requestId clauses, and §4.5/§4.6 semantics     */
+/* ========================================================================= */
+
+const PROFILE = buildComparedCore({
+  model: 'nomic-ai/nomic-embed-text-v1.5',
+  modelArtifactManifest: 'sha256:aa',
+  tokenizerArtifactManifest: 'sha256:bb',
+  queryPrefix: 'search_query: ',
+  documentPrefix: 'search_document: ',
+  pooling: 'mean',
+  normalize: true,
+  dimensions: 768,
+  dtype: 'q8',
+  executionProvider: 'cpu',
+  sessionOptions: RUNTIME_DEFAULT_SESSION_OPTIONS,
+  transformersVersion: '4.0.1',
+  onnxruntimeVersion: '1.24.3',
+  os: 'windows',
+  arch: 'x64',
+});
+
+const request = (over: Partial<EmbeddingRequest> = {}): EmbeddingRequest => ({
+  protocolVersion: PROTOCOL_VERSION,
+  requestId: 'r1',
+  executionProfile: PROFILE,
+  kind: 'document',
+  serviceClass: 'foreground',
+  remainingBudgetMs: 2_000,
+  texts: ['alpha'],
+  ...over,
+});
+
+const GEN = 'a'.repeat(32);
+
+describe('CP-063 §9.1 item 4 — requestId is never reused for the lifetime of the connection', () => {
+  test('an id used once cannot be registered again, and retirement is permanent', () => {
+    const ids = new ConnectionRequestIds();
+    expect(ids.register('r1')).toBe(true);
+    // §4.5's rule is lifetime-of-connection, not merely unique-among-outstanding, so
+    // completing or retiring an id must NOT make it available again.
+    expect(ids.register('r1')).toBe(false);
+    ids.retire('r1');
+    expect(ids.register('r1')).toBe(false);
+
+    // CONTROL: a different id is still accepted, so the registry is not simply refusing
+    // everything after the first registration.
+    expect(ids.register('r2')).toBe(true);
+  });
+
+  test('a late response for a RETIRED id is discarded; a live one is not', () => {
+    const ids = new ConnectionRequestIds();
+    ids.register('live');
+    ids.register('dead');
+    ids.retire('dead');
+
+    expect(ids.shouldDiscardResponse('dead')).toBe(true);
+    // CONFUSABLE NEGATIVE: without this arm the discard rule would pass on an
+    // implementation that discarded every response.
+    expect(ids.shouldDiscardResponse('live')).toBe(false);
+    // An id this connection never issued belongs to no request it ever made.
+    expect(ids.shouldDiscardResponse('never-issued')).toBe(true);
+
+    expect(ids.issuedCount).toBe(2);
+    expect(ids.retiredCount).toBe(1);
+  });
+});
+
+describe('CP-063 §4.5 — strict request parsing', () => {
+  test('a well-formed request round-trips', () => {
+    const parsed = parseEmbeddingRequest(encodeEmbeddingRequest(request()));
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.value.requestId).toBe('r1');
+      expect(parsed.value.kind).toBe('document');
+      expect(parsed.value.texts).toEqual(['alpha']);
+    }
+  });
+
+  test('DUPLICATE fields are rejected — JSON.parse alone would silently keep the last', () => {
+    // The hazard is concrete: `JSON.parse` returns kind='document_batch' here with no error,
+    // so a parser built on it would act on a field the peer also declared otherwise.
+    const dup = '{"protocolVersion":"1.0","requestId":"r1","kind":"document","kind":"document_batch",'
+      + `"serviceClass":"foreground","remainingBudgetMs":2000,"texts":["a"],"executionProfile":${JSON.stringify(PROFILE)}}`;
+    expect((JSON.parse(dup) as { kind: string }).kind).toBe('document_batch'); // the silent behaviour
+    const parsed = parseEmbeddingRequest(dup);
+    expect(parsed.ok).toBe(false);
+    if (!parsed.ok) expect(parsed.detail).toContain('duplicate field');
+  });
+
+  test('unknown and missing fields are both rejected', () => {
+    const withUnknown = JSON.parse(encodeEmbeddingRequest(request())) as Record<string, unknown>;
+    withUnknown.projectId = 'nope';
+    const a = parseEmbeddingRequest(JSON.stringify(withUnknown));
+    expect(a.ok).toBe(false);
+    if (!a.ok) expect(a.detail).toContain('unknown field');
+
+    const withMissing = JSON.parse(encodeEmbeddingRequest(request())) as Record<string, unknown>;
+    delete withMissing.serviceClass;
+    const b = parseEmbeddingRequest(JSON.stringify(withMissing));
+    expect(b.ok).toBe(false);
+    if (!b.ok) expect(b.detail).toContain('missing field');
+  });
+
+  test('protocolVersion must match exactly (DD-16: no minor negotiation)', () => {
+    expect(parseEmbeddingRequest(encodeEmbeddingRequest(request({ protocolVersion: '1.1' }))).ok).toBe(false);
+    expect(parseEmbeddingRequest(encodeEmbeddingRequest(request({ protocolVersion: '1.0' }))).ok).toBe(true);
+  });
+
+  test('requestId bounds: 1-64 printable ASCII, with both edges accepted', () => {
+    expect(parseEmbeddingRequest(encodeEmbeddingRequest(request({ requestId: 'x' }))).ok).toBe(true);
+    expect(parseEmbeddingRequest(encodeEmbeddingRequest(request({ requestId: 'x'.repeat(64) }))).ok).toBe(true);
+    expect(parseEmbeddingRequest(encodeEmbeddingRequest(request({ requestId: '' }))).ok).toBe(false);
+    expect(parseEmbeddingRequest(encodeEmbeddingRequest(request({ requestId: 'x'.repeat(65) }))).ok).toBe(false);
+    expect(parseEmbeddingRequest(encodeEmbeddingRequest(request({ requestId: 'café' }))).ok).toBe(false);
+  });
+
+  test('kind and texts.length must agree', () => {
+    expect(parseEmbeddingRequest(encodeEmbeddingRequest(request({ kind: 'query', texts: ['a', 'b'] }))).ok).toBe(false);
+    expect(parseEmbeddingRequest(encodeEmbeddingRequest(request({ kind: 'document', texts: [] }))).ok).toBe(false);
+    expect(parseEmbeddingRequest(encodeEmbeddingRequest(request({ kind: 'document_batch', texts: [] }))).ok).toBe(false);
+    // Both edges of the batch range.
+    const many = (n: number): string[] => Array.from({ length: n }, () => 'a');
+    expect(parseEmbeddingRequest(encodeEmbeddingRequest(request({ kind: 'document_batch', texts: many(MAX_ITEM_COUNT) }))).ok).toBe(true);
+    expect(parseEmbeddingRequest(encodeEmbeddingRequest(request({ kind: 'document_batch', texts: many(MAX_ITEM_COUNT + 1) }))).ok).toBe(false);
+    expect(parseEmbeddingRequest(encodeEmbeddingRequest(request({ kind: 'document_batch', texts: many(1) }))).ok).toBe(true);
+  });
+
+  test('text length is bounded in UTF-16 code units, at exactly 2048', () => {
+    expect(parseEmbeddingRequest(encodeEmbeddingRequest(request({ texts: ['a'.repeat(MAX_TEXT_CHARS)] }))).ok).toBe(true);
+    expect(parseEmbeddingRequest(encodeEmbeddingRequest(request({ texts: ['a'.repeat(MAX_TEXT_CHARS + 1)] }))).ok).toBe(false);
+  });
+
+  test('remainingBudgetMs must be an integer in [1, 60000]', () => {
+    for (const v of [1, 60_000]) {
+      expect(parseEmbeddingRequest(encodeEmbeddingRequest(request({ remainingBudgetMs: v }))).ok).toBe(true);
+    }
+    for (const v of [0, -1, 60_001, 1.5]) {
+      expect(parseEmbeddingRequest(encodeEmbeddingRequest(request({ remainingBudgetMs: v }))).ok).toBe(false);
+    }
+  });
+
+  test('executionProfile must carry exactly the compared-core key set', () => {
+    const short = JSON.parse(encodeEmbeddingRequest(request())) as Record<string, unknown>;
+    delete (short.executionProfile as Record<string, unknown>).pooling;
+    expect(parseEmbeddingRequest(JSON.stringify(short)).ok).toBe(false);
+  });
+
+  test('MALFORMED UTF-8 is rejected on the bytes path, where it is still decidable', () => {
+    const valid = Buffer.from(encodeEmbeddingRequest(request({ texts: ['café ☕'] })), 'utf8');
+    expect(parseEmbeddingRequestBytes(valid).ok).toBe(true);   // control: multibyte is fine
+
+    // A bare continuation byte is not valid UTF-8 anywhere.
+    const bad = Buffer.concat([valid.subarray(0, 10), Buffer.from([0x80]), valid.subarray(10)]);
+    const parsed = parseEmbeddingRequestBytes(bad);
+    expect(parsed.ok).toBe(false);
+    if (!parsed.ok) expect(parsed.detail).toContain('utf-8');
+
+    // And the reason the bytes path exists at all: the lossy decode hides the fault.
+    expect(decodeUtf8Strict(Buffer.from([0x80])).ok).toBe(false);
+    expect(Buffer.from([0x80]).toString('utf8')).toBe('\uFFFD');
+  });
+});
+
+describe('CP-063 §4.5 — duplicate-key scanning does not over-fire', () => {
+  test('detects a genuine top-level duplicate', () => {
+    expect(findDuplicateTopLevelKey('{"a":1,"b":2,"a":3}')).toBe('a');
+  });
+
+  test('a colon inside a STRING VALUE is not mistaken for a key separator', () => {
+    expect(findDuplicateTopLevelKey('{"a":"x\\":\\"y","b":2}')).toBeNull();
+    expect(findDuplicateTopLevelKey('{"a":"a","b":"a"}')).toBeNull();
+  });
+
+  test('repeated keys NESTED below the top level are out of scope by depth', () => {
+    expect(findDuplicateTopLevelKey('{"a":{"z":1,"z":2}}')).toBeNull();
+    expect(findDuplicateTopLevelKey('{"texts":["a","a"]}')).toBeNull();
+  });
+});
+
+describe('CP-063 §4.6 — response headers', () => {
+  test('success header round-trips and echoes the generation', () => {
+    const parsed = parseResponseHeader(encodeSuccessHeader('r1', GEN, 4));
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok && parsed.value.status === 'ok') {
+      expect(parsed.value.itemCount).toBe(4);
+      expect(parsed.value.dimensions).toBe(VECTOR_DIMENSIONS);
+      expect(parsed.value.workerGeneration).toBe(GEN);
+    }
+  });
+
+  test('EVERY §4.6 reason parses, including model_unavailable, and an invented one does not', () => {
+    for (const reason of ['unavailable', 'profile_mismatch', 'invalid_request', 'queue_full', 'timeout', 'worker_failed', 'model_unavailable'] as const) {
+      const p = parseResponseHeader(encodeFailureHeader('r1', GEN, reason));
+      expect(p.ok).toBe(true);
+      if (p.ok && p.value.status === 'error') expect(p.value.reason).toBe(reason);
+    }
+    expect(parseResponseHeader('{"protocolVersion":"1.0","requestId":"r1","workerGeneration":null,"status":"error","reason":"made_up"}').ok).toBe(false);
+  });
+
+  test('workerGeneration is echoed on FAILURE too, and null is legal before any worker started', () => {
+    // §4.6 resolved a self-contradiction in favour of echoing it: worker_failed is exactly
+    // when a client most needs to know which generation died.
+    const p = parseResponseHeader(encodeFailureHeader('r1', null, 'worker_failed'));
+    expect(p.ok).toBe(true);
+    if (p.ok) expect(p.value.workerGeneration).toBeNull();
+    // A malformed generation is refused rather than passed through.
+    expect(parseResponseHeader('{"protocolVersion":"1.0","requestId":"r1","workerGeneration":"NOTHEX","status":"error","reason":"timeout"}').ok).toBe(false);
+  });
+
+  test('a status that is neither ok nor error, and a wrong dimensions, are refused', () => {
+    expect(parseResponseHeader('{"protocolVersion":"1.0","requestId":"r","workerGeneration":null,"status":"partial"}').ok).toBe(false);
+    expect(parseResponseHeader(`{"protocolVersion":"1.0","requestId":"r","workerGeneration":null,"status":"ok","itemCount":1,"dimensions":384}`).ok).toBe(false);
+  });
+});
+
+describe('CP-063 §4.6 — Float32 payload is bitwise and alignment-safe', () => {
+  const vec = (fill: (i: number) => number): Float32Array => {
+    const v = new Float32Array(VECTOR_DIMENSIONS);
+    for (let i = 0; i < VECTOR_DIMENSIONS; i += 1) v[i] = fill(i);
+    return v;
+  };
+
+  test('round-trips vectors byte-for-byte', () => {
+    const a = vec((i) => Math.sin(i) / 3);
+    const b = vec((i) => -Math.cos(i) / 7);
+    const payload = encodeVectorPayload([a, b]);
+    expect(payload.byteLength).toBe(2 * VECTOR_DIMENSIONS * 4);
+
+    const decoded = decodeVectorPayload(payload, 2, VECTOR_DIMENSIONS);
+    expect(decoded.ok).toBe(true);
+    if (!decoded.ok) return;
+    // Compared on the raw Uint32 view — `===` on floats silently passes any NaN for any
+    // other, which is precisely the corruption this bar exists to catch.
+    const bits = (f: Float32Array): number[] => Array.from(new Uint32Array(f.buffer, f.byteOffset, f.length));
+    expect(bits(decoded.value[0]!)).toEqual(bits(a));
+    expect(bits(decoded.value[1]!)).toEqual(bits(b));
+  });
+
+  test('an UNALIGNED payload offset decodes correctly — no typed-array alignment assumption', () => {
+    // A real frame's payload starts after a JSON header of peer-chosen length, so a 4-byte
+    // boundary is never guaranteed. A `new Float32Array(buf, offset)` view would throw here.
+    const a = vec((i) => i / 1000);
+    const payload = encodeVectorPayload([a]);
+    const shifted = Buffer.alloc(payload.byteLength + 3);
+    shifted.set(payload, 3);
+    const unaligned = shifted.subarray(3);
+    expect(unaligned.byteOffset % 4).not.toBe(0);
+
+    const decoded = decodeVectorPayload(unaligned, 1, VECTOR_DIMENSIONS);
+    expect(decoded.ok).toBe(true);
+    if (decoded.ok) {
+      expect(Array.from(decoded.value[0]!)).toEqual(Array.from(a));
+    }
+  });
+
+  test('a payload of the wrong length is refused rather than partially decoded', () => {
+    const a = vec(() => 1);
+    const payload = encodeVectorPayload([a]);
+    expect(decodeVectorPayload(payload, 2, VECTOR_DIMENSIONS).ok).toBe(false);
+    expect(decodeVectorPayload(payload.subarray(0, payload.byteLength - 4), 1, VECTOR_DIMENSIONS).ok).toBe(false);
+  });
+});
+
+describe('CP-063 §4.5 — lone surrogates survive the wire, so the A1 path need not sanitize', () => {
+  test('JSON round-trip preserves lone surrogates exactly', () => {
+    // The corpus carries these deliberately (doc-lone-high, doc-lone-low, doc-split-pair),
+    // and A1 compares bitwise against an oracle that passed RAW text to the provider — so
+    // the transport must not alter them. `JSON.stringify` emits \udXXX escapes (well-formed
+    // JSON.stringify, ES2019), which is why no sanitizing is needed.
+    const lone = `alpha \uD83D bravo \uDE00 charlie`;
+    const wire = encodeEmbeddingRequest(request({ texts: [lone] }));
+    expect(wire).toContain('\\ud83d');
+    const parsed = parseEmbeddingRequest(wire);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.value.texts[0]).toBe(lone);
+      expect(Array.from(parsed.value.texts[0]!).length).toBe(Array.from(lone).length);
+    }
+  });
+
+  test('the sanitizer exists and is correct, but drops content — which is why A1 does not use it', () => {
+    expect(sanitizeToCodePointBoundaries('a\uD83Db')).toBe('ab');
+    expect(sanitizeToCodePointBoundaries('a\uDE00b')).toBe('ab');
+    // CONTROL: a well-formed astral pair must be preserved intact.
+    expect(sanitizeToCodePointBoundaries('a\u{1F600}b')).toBe('a\u{1F600}b');
   });
 });
