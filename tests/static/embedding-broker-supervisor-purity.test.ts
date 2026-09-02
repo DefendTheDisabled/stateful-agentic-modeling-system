@@ -158,7 +158,7 @@ function isForbiddenPackage(specifier: string): boolean {
  * but it can detect their presence, which {@link Closure.unresolvable} turns into a hard
  * failure rather than an invisible gap.
  */
-function specifierNodes(code: string): ts.Node[] {
+function specifierNodes(code: string, followDynamic = true): ts.Node[] {
   const file = ts.createSourceFile('purity.ts', code, ts.ScriptTarget.Latest, true);
   const nodes: ts.Node[] = [];
   const visit = (node: ts.Node): void => {
@@ -168,7 +168,9 @@ function specifierNodes(code: string): ts.Node[] {
       const callee = node.expression;
       const dynamicImport = callee.kind === ts.SyntaxKind.ImportKeyword;
       const cjsRequire = ts.isIdentifier(callee) && callee.text === 'require';
-      if ((dynamicImport || cjsRequire) && node.arguments.length > 0) nodes.push(node.arguments[0]!);
+      if (followDynamic && (dynamicImport || cjsRequire) && node.arguments.length > 0) {
+        nodes.push(node.arguments[0]!);
+      }
     }
     ts.forEachChild(node, visit);
   };
@@ -200,7 +202,28 @@ const readFromDisk: SourceReader = (p) => readFileSync(p, 'utf8');
  * `read` is injected solely so a seeded control can alter one file's bytes and take the
  * identical path. Nothing on disk is modified.
  */
-export function computeClosure(roots: readonly string[], read: SourceReader = readFromDisk): Closure {
+export interface ClosureOptions {
+  /**
+   * Follow `import()` / `require()` edges as well as static ones. **Default `true`** — the
+   * behaviour every arm written before pass 10 relied on, preserved so this option cannot
+   * silently narrow an existing population.
+   *
+   * `false` gives the **load-time** closure: what a process pays merely for importing the
+   * roots. That distinction is the whole of item 21's client claim after §4.3's auto-start
+   * landed — `client.ts` names `./adapter-win32.js`, which `dlopen`s kernel32 at module
+   * scope, and the property that keeps an ordinary connect FFI-free is that the specifier is
+   * reached only from inside a dynamic import. A single-mode walker cannot express that: it
+   * either misses the edge entirely or cannot distinguish it from a static one.
+   */
+  readonly followDynamic?: boolean;
+}
+
+export function computeClosure(
+  roots: readonly string[],
+  read: SourceReader = readFromDisk,
+  options: ClosureOptions = {},
+): Closure {
+  const followDynamic = options.followDynamic ?? true;
   const files = new Set<string>();
   const packages = new Set<string>();
   const unresolvable: string[] = [];
@@ -212,7 +235,7 @@ export function computeClosure(roots: readonly string[], read: SourceReader = re
     files.add(current);
 
     const source = read(current);
-    for (const node of specifierNodes(source)) {
+    for (const node of specifierNodes(source, followDynamic)) {
       if (!ts.isStringLiteralLike(node)) {
         unresolvable.push(`${rel(current)}: ${node.getText()}`);
         continue;
@@ -376,6 +399,100 @@ describe('CP-063 §9.1 items 7/21 — static import closure', () => {
     const factoryMentions = closure.files.filter(
       (f) => readFileSync(join(PACKAGE_ROOT, f), 'utf8').includes(GUARD_FACTORY));
     expect(factoryMentions).toEqual([]);
+  });
+
+  /**
+   * CALIBRATION for the static-only mode, before either half of the arm below is believed.
+   *
+   * `followDynamic: false` must actually change the walk, and the cleanest place to show it
+   * is `ENTRY_ROOTS`, whose *only* edge to the binding is a dynamic import. If the flag were
+   * ignored, this closure would still contain the adapter and the "absent from the static
+   * closure" half of the client arm would be asserting nothing about dynamism at all — it
+   * would pass, or fail, for reasons unrelated to the property it names.
+   *
+   * The second pair is the confusable negative: the same roots under the same walker with the
+   * flag on must CONTAIN what the flag off excludes. One assertion without the other is
+   * satisfied by a walker that returns an empty closure.
+   */
+  test('CALIBRATION — followDynamic discriminates static edges from dynamic ones', () => {
+    const staticOnly = computeClosure(ENTRY_ROOTS, readFromDisk, { followDynamic: false });
+    expect(staticOnly.files).not.toContain('src/embedding/broker/adapter-win32.ts');
+    expect(staticOnly.files).not.toContain('src/embedding/broker/ffi-win32.ts');
+    // …and it still walks ORDINARY edges, or its silence above would just be a broken walker.
+    expect(staticOnly.files).toContain('src/embedding/broker/supervisor.ts');
+
+    const withDynamic = computeClosure(ENTRY_ROOTS);
+    expect(withDynamic.files).toContain('src/embedding/broker/adapter-win32.ts');
+    expect(withDynamic.files).toContain('src/embedding/broker/ffi-win32.ts');
+  });
+
+  /**
+   * §9.1 item 21, the half §4.3's auto-start created — **both directions, deliberately.**
+   *
+   * *"the client path … loads no `write/embedding.ts`, Transformers, ORT, or model code"* is
+   * about what a client **loads**. `client.ts` now names `./election.js` and
+   * `./adapter-win32.js`, and the latter `dlopen`s kernel32 at module scope, so the claim
+   * that an ordinary connect is FFI-free rests entirely on those specifiers being reachable
+   * only from inside a dynamic import.
+   *
+   * - **Absence, in the load-time closure:** neither binding module is reachable statically,
+   *   so importing `client.ts` costs no `dlopen` and does not throw off Windows.
+   * - **Presence, in the full closure:** the election path really does reach them. This is
+   *   the positive assertion, and it is what stops the first half passing vacuously — a
+   *   walker that stopped following `ImportKeyword`, or a `runElection` that quietly lost its
+   *   import, would leave the absence arm green while the property became meaningless.
+   *
+   * The model-code predicate is asserted on **both** closures. `violations()` is orthogonal
+   * to this split — the binding modules are not forbidden, only statically-unreachable — and
+   * a client that reached ORT through its election path would be a real item-21 failure that
+   * the static half alone could not see.
+   */
+  test('item 21 — the custody binding is DYNAMIC-only on the client path', () => {
+    const loadTime = computeClosure(CLIENT_ROOTS, readFromDisk, { followDynamic: false });
+    expect(loadTime.unresolvable).toEqual([]);
+    expect(violations(loadTime)).toEqual([]);
+    expect(loadTime.files).not.toContain('src/embedding/broker/adapter-win32.ts');
+    expect(loadTime.files).not.toContain('src/embedding/broker/ffi-win32.ts');
+    // `election.ts` is excluded too — deliberately, and it is why `AutoStartOutcome` is
+    // declared in `client.ts` rather than imported: an `import type` is erased at runtime but
+    // is still an edge this walker traverses (evidence §23.4), so a type-only import would
+    // pull `election.ts`, `supervisor.ts`, `launch.ts` and `worker-host.ts` in here.
+    expect(loadTime.files).not.toContain('src/embedding/broker/election.ts');
+    // The walk is not trivially empty: the client's ordinary static graph is present.
+    expect(loadTime.files).toContain('src/embedding/broker/discovery.ts');
+    expect(loadTime.files).toContain('src/embedding/broker/protocol.ts');
+
+    const full = computeClosure(CLIENT_ROOTS);
+    expect(full.unresolvable).toEqual([]);
+    expect(violations(full)).toEqual([]);
+    expect(full.files).toContain('src/embedding/broker/election.ts');
+    expect(full.files).toContain('src/embedding/broker/adapter-win32.ts');
+    expect(full.files).toContain('src/embedding/broker/ffi-win32.ts');
+  });
+
+  test('SEEDED CONTROL — a STATIC binding import on the client path fails the load-time half', () => {
+    // The confusable negative for the arm above: the same walker, the same roots, one file's
+    // bytes altered so the specifier that is legitimately dynamic becomes static. If this did
+    // not fail, "absent from the load-time closure" would be a property of the walker rather
+    // than of `client.ts`.
+    const seed = (target: string, line: string): SourceReader => (p) =>
+      rel(p) === target ? `${line}\n${readFileSync(p, 'utf8')}` : readFileSync(p, 'utf8');
+
+    const seeded = computeClosure(
+      CLIENT_ROOTS,
+      seed('src/embedding/broker/client.ts', "import './adapter-win32.js';"),
+      { followDynamic: false },
+    );
+    expect(seeded.files).toContain('src/embedding/broker/adapter-win32.ts');
+    expect(seeded.files).toContain('src/embedding/broker/ffi-win32.ts');
+
+    // And the opposite seeding — the election path losing its import — must break the
+    // PRESENCE half, or that assertion would be satisfied by any client at all.
+    const stripped: SourceReader = (p) => (rel(p) === 'src/embedding/broker/client.ts'
+      ? readFileSync(p, 'utf8').replace(/import\('\.\/adapter-win32\.js'\)/gu, 'null')
+      : readFileSync(p, 'utf8'));
+    const withoutEdge = computeClosure(CLIENT_ROOTS, stripped);
+    expect(withoutEdge.files).not.toContain('src/embedding/broker/adapter-win32.ts');
   });
 
   test('item 20 — availability.ts reaches no CP-062 health singleton', () => {

@@ -127,6 +127,61 @@ export function electionLockName(runtimeDirectory: string): string {
   return `sams-broker-election-${runtimeDirectoryIdentity(runtimeDirectory)}`;
 }
 
+/** How often {@link createCustodyElectionLock} re-tries a contended lease within its bound. */
+export const ELECTION_LEASE_POLL_MS = 25;
+
+/**
+ * The production {@link ElectionLock} — an adapter over the real OS lease.
+ *
+ * ## This had NO production implementer, and the omission was invisible for a known reason
+ *
+ * §7.2a enumerates *modules*, and every module row read as complete: this file **declares**
+ * `ElectionLock`, `adapter-win32.ts` **implements** `acquireElectionLease`, and no row named
+ * the adapter between them. The only place the two were ever joined was a test helper
+ * (`embedding-broker-monitor-repair.test.ts:204`). That is the same shape as `MonitorTreeOps`
+ * (pass 6) and the client→election link (pass 9): **when a module row list is the completeness
+ * check, the things it never names are invisible to it.**
+ *
+ * It lives here rather than in `adapter-win32.ts` because the seam takes a **runtime
+ * directory** and the backend derives the object name internally — this function is the one
+ * place that division is stated. Putting it in the platform module would make the adapter
+ * import the interface it exists to satisfy.
+ *
+ * ## The bound lives HERE because the backend does not wait
+ *
+ * `acquireElectionLease` calls `WaitForSingleObject(handle, 0)` (`adapter-win32.ts:565`) — a
+ * zero timeout, an immediate try. So a contended lease fails instantly, and §4.3's *"losing
+ * clients wait bounded before spending their retry"* would be false for every production
+ * caller if this adapter simply forwarded one attempt. The bound is honoured by re-trying
+ * until `timeoutMs` elapses. Widening the backend's own wait was rejected: `WaitForSingleObject`
+ * blocks the calling **thread**, which on Bun's single-threaded FFI path would stall the event
+ * loop for the whole wait — including the timers and I/O of whatever else this process is doing.
+ *
+ * A failed lease yields `null`, which {@link ElectionLock} defines as an ordinary lost race
+ * rather than an error.
+ */
+export function createCustodyElectionLock(
+  custody: CustodyBackend,
+  pollMs: number = ELECTION_LEASE_POLL_MS,
+): ElectionLock {
+  return {
+    async tryAcquire(runtimeDirectory: string, timeoutMs: number): Promise<LockHandle | null> {
+      // `<=` on the first pass would skip the attempt entirely at `timeoutMs === 0`; §4.11.3's
+      // monitor and a zero-wait caller both still deserve one honest try.
+      const deadline = Date.now() + Math.max(0, timeoutMs);
+      for (;;) {
+        const lease = await custody.acquireElectionLease(runtimeDirectory);
+        if (lease.ok) {
+          const held = lease.value;
+          return { release: (): Promise<void> => held.release() };
+        }
+        if (Date.now() >= deadline) return null;
+        await new Promise<void>((resolve) => { setTimeout(resolve, pollMs); });
+      }
+    },
+  };
+}
+
 /* ------------------------------------------------------------------------- */
 /* The endpoint name (§4.3)                                                   */
 /* ------------------------------------------------------------------------- */

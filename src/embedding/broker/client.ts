@@ -31,6 +31,32 @@
  * constants come from `src/constants.ts`, the SAMS-wide constants module — **not** from
  * `write/embedding.ts`, which would put the model stack in this closure.
  *
+ * **The auto-start path names `./election.js` and `./adapter-win32.js`, and both are reached
+ * only through a string-literal DYNAMIC import inside {@link BrokerClient.runElection}.** An
+ * ordinary connect therefore loads no FFI at all: `adapter-win32.ts` reaches `ffi-win32.ts`,
+ * which `dlopen`s kernel32 at module scope, so a static import would put that `dlopen` in
+ * every process that merely constructs a client — and would throw at import time on a
+ * non-Windows host. `supervisor-main.ts` uses exactly this pattern for the same reason.
+ *
+ * The item-21 assertion is correspondingly two-sided (`embedding-broker-supervisor-purity`):
+ * the client's **static** closure must not reach the custody binding, and its **dynamic**
+ * closure must — a positive assertion, because a walker that silently stopped following
+ * `ImportKeyword` calls would otherwise make the first half pass vacuously.
+ *
+ * ## §4.3 auto-start — composition element (e)
+ *
+ * §4.3: *"If discovery/connect fails, the client asks the adapter to elect/start a supervisor
+ * and follows §4.7's bounded policy."* Through pass 9 no code did this: `ensureConnected`
+ * emitted `unreachable` on `no_supervisor` and returned null, so nothing in production ever
+ * started a supervisor (evidence §24.8). Rev 37 enumerated four composition elements and this
+ * link was not among them; the Principal authorized it as the fifth for Rev 38.
+ *
+ * The scope is exact and deliberately narrow — **`no_supervisor` only**. `discovery.ts`'s own
+ * comment on `endpoint_unreachable` reads *"Auto-start is the §4.3 answer"*, which is a wider
+ * reading of the same sentence; it is recorded for the CP rather than acted on here, because
+ * electing over a live-but-unreachable endpoint is §4.11.3's repair path (monitor, under the
+ * lock, after a stable re-probe) and not a client's decision to make.
+ *
  * ## All-or-none is DD-18, and it is the caller's entire contract
  *
  * Every failure path returns a **same-length all-null array**. §4.6: *"Success carries every
@@ -44,9 +70,9 @@ import {
 } from '../../constants.js';
 import type { AvailabilityReason, AvailabilitySeam } from './availability.js';
 import { batchTimeoutMs } from './constants.js';
-import { discover, type ProbeOutcome } from './discovery.js';
-import { comparedCoresEqual, type ComparedCore } from './execution-profile.js';
-import type { AclVerifier } from './failure-record.js';
+import { discover, type DiscoveryResult, type ProbeOutcome } from './discovery.js';
+import { comparedCoresEqual, type ComparedCore, type ExecutionProvider } from './execution-profile.js';
+import type { AclVerifier, FailureBoundConfig } from './failure-record.js';
 import { requestFrameFits, type ByteSink } from './framing.js';
 import {
   MAX_TEXT_CHARS,
@@ -86,6 +112,137 @@ export interface BrokerClientConfig {
   readonly handshakeTimeoutMs?: number;
 }
 
+/* ------------------------------------------------------------------------- */
+/* §4.3 auto-start — composition element (e)                                  */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * What one auto-start attempt produced, in the vocabulary the **client** acts on.
+ *
+ * Deliberately coarser than `ElectionOutcome`, and deliberately declared here rather than
+ * imported: an `import type` from `./election.js` is erased at runtime but is **still an edge
+ * the purity walker traverses** (evidence §23.4), so it would put `election.ts`, and with it
+ * `supervisor.ts`, `launch.ts` and `worker-host.ts`, into the client's *static* closure. The
+ * custody binding would stay out — `election.ts` does not name it — but item 21's client arm
+ * would then assert purity over most of the broker, which is a weaker claim wearing the same
+ * name. {@link BrokerClient.runElection} maps the full outcome onto this at the boundary.
+ */
+export type AutoStartOutcome =
+  /** A generation was issued and the supervisor process was handed off. */
+  | { readonly status: 'started'; readonly endpoint: string }
+  /** Another instance holds the election lock. §4.3: wait bounded, then spend the retry. */
+  | { readonly status: 'lost_race' }
+  /** §4.11.5's cross-generation bound, §4.11.6's GPU posture, or a fail-closed record. */
+  | { readonly status: 'blocked'; readonly reason: 'election_bound' | 'gpu_posture' | 'records_unusable' }
+  /** The spawn was attempted and failed, or the platform composition could not be loaded. */
+  | { readonly status: 'failed'; readonly detail: string };
+
+/** The request {@link BrokerClient} hands the election. See {@link BrokerClientDependencies.electOverride}. */
+export interface AutoStartRequest {
+  readonly runtimeDirectory: string;
+  readonly executionProvider: ExecutionProvider;
+  readonly userAuthorizedGpu?: boolean;
+  readonly lockWaitMs: number;
+}
+
+export type ElectFn = (request: AutoStartRequest) => Promise<AutoStartOutcome>;
+
+/**
+ * `ElectionOutcome`'s shape, restated structurally rather than imported.
+ *
+ * Importing the real union would put `election.ts` — and with it `supervisor.ts`, `launch.ts`
+ * and `worker-host.ts` — into the client's **static** closure, which
+ * `embedding-broker-supervisor-purity.test.ts` asserts against by name. An `import type` does
+ * not help: it is erased at runtime but is still an edge the purity walker traverses
+ * (evidence §23.4).
+ *
+ * **The duplication is real, and it is guarded rather than merely noted.**
+ * {@link BrokerClient.runElection} passes the genuine `ElectionOutcome` — in scope there,
+ * through the dynamic import — into {@link mapElectionOutcome}, so `tsc` checks assignability
+ * at that call site. A seventh member added to `election.ts` fails to compile here rather than
+ * falling silently into a mapping that no longer covers it.
+ */
+type ElectionOutcomeLike =
+  | { readonly status: 'elected'; readonly endpoint: string }
+  | { readonly status: 'lost_race' }
+  | { readonly status: 'blocked' }
+  | { readonly status: 'gpu_blocked' }
+  | { readonly status: 'records_unusable' }
+  | { readonly status: 'spawn_failed'; readonly detail: string };
+
+/**
+ * `ElectionOutcome` → {@link AutoStartOutcome}, pure and total.
+ *
+ * **Extracted because a mutation pass proved it untestable where it was.** It began as a
+ * `switch` inside {@link BrokerClient.runElection}, *below* the `electOverride` early return —
+ * so every in-process arm bypassed it, and a mutation reporting `lost_race` as a failure
+ * SURVIVED a green 14-arm run. The seam's own documentation claimed a bounded scope; the
+ * boundary was real and one line wider than stated.
+ *
+ * This is the move pass 9 made for the supervisor entrypoint: what is decidable without a
+ * platform becomes a pure function, so each branch is drivable directly instead of only
+ * through a path that needs FFI to reach.
+ *
+ * The two collapses are deliberate. `blocked` and `gpu_blocked` both become `blocked`, with
+ * the reason preserved so §4.11.6's refusal stays distinguishable in the availability record;
+ * `records_unusable` joins them because §4.11.5 fails closed and a client must not read a
+ * corrupt record as a channel fault it could retry.
+ */
+export function mapElectionOutcome(outcome: ElectionOutcomeLike): AutoStartOutcome {
+  switch (outcome.status) {
+    case 'elected': return { status: 'started', endpoint: outcome.endpoint };
+    case 'lost_race': return { status: 'lost_race' };
+    case 'blocked': return { status: 'blocked', reason: 'election_bound' };
+    case 'gpu_blocked': return { status: 'blocked', reason: 'gpu_posture' };
+    case 'records_unusable': return { status: 'blocked', reason: 'records_unusable' };
+    // `spawn_failed` is named rather than left to `default`: a `default` reading `detail` off
+    // the outcome would typecheck against a future member that carries none, which is exactly
+    // the drift this function exists to make visible (see `failHandshake`).
+    case 'spawn_failed': return { status: 'failed', detail: outcome.detail };
+  }
+}
+
+/**
+ * Everything the production election composition needs that this client does not already
+ * hold — **plain data only**, so that constructing a client never touches the platform.
+ *
+ * Absent from {@link BrokerClientDependencies} means this client never elects, which is the
+ * pre-Rev-38 behaviour and remains correct for a client that is not the auto-start owner
+ * (`monitor.ts`'s repair path elects under its own lock, and must not race this one).
+ */
+export interface AutoStartConfig {
+  /** Absolute path of `supervisor-main.ts` (§7.2a composition (a)). */
+  readonly supervisorEntry: string;
+  /** Absolute path of `worker.ts`, which the supervisor's `WorkerHost` spawns. */
+  readonly workerEntry: string;
+  /** The explicit model-cache/artifact root required by §4.8 step 4. */
+  readonly cacheRoot: string;
+  /** §3.5.2 — recorded in health, never a send gate (DD-16). */
+  readonly buildIdentity: string;
+  /** §7.2a: `process.execPath` is not assumed correct under `bun x bun@1.3.14`. */
+  readonly interpreterPath?: string;
+  /** The profile the elected supervisor would run. Stage A is `cpu` (§9.1 item 1). */
+  readonly executionProvider: ExecutionProvider;
+  /**
+   * §4.11.6's escape — *"does not spawn a GPU-profile worker **without explicit user or
+   * operator action**."* Passed through unmodified; the gate itself is `elect`'s, evaluated
+   * against the durable `gpuPosture` record so the knowledge survives the supervisor that
+   * observed the loss. Absent means blocked, exactly as an unreadable posture does.
+   */
+  readonly userAuthorizedGpu?: boolean;
+  /** §4.3: how long a losing client waits for the lock before giving up this attempt. */
+  readonly lockWaitMs: number;
+  /** §4.7: the bound on *"waiting bounded for a starting supervisor to accept."* */
+  readonly startWaitMs: number;
+  /** How often that wait re-probes. Defaults to {@link DEFAULT_START_POLL_MS}. */
+  readonly startPollMs?: number;
+  /** §4.11.5's windowed bound, threaded to `elect` unchanged. */
+  readonly failureBound: FailureBoundConfig;
+}
+
+/** Poll interval for §4.7's bounded start wait. Short relative to a supervisor's cold start. */
+export const DEFAULT_START_POLL_MS = 50;
+
 export interface BrokerClientDependencies {
   /** Injected so the handshake is provable without a live pipe, and so §9.1 item 9(d) can
    *  point the client at a fake squatting server. */
@@ -96,6 +253,24 @@ export interface BrokerClientDependencies {
   /** §4.4 flight 3's self-report. Not identity and not a security control. */
   readonly pid?: number;
   readonly startTime?: string;
+  /** §4.3 composition element (e). Absent = this client never elects. */
+  readonly autoStart?: AutoStartConfig;
+  /**
+   * **TEST SEAM ONLY** — replaces the dynamic-import election composition.
+   *
+   * It sits on `deps` rather than on {@link AutoStartConfig} because config is data an
+   * installation supplies and deps are the things a test substitutes; putting an injectable
+   * in the config would make every production wiring site carry a field it must leave unset.
+   *
+   * What it can and cannot establish is exactly bounded: it proves this client's *own*
+   * behaviour — that election happens at most once per connect, that the request is passed
+   * through unmodified, that a refusal is not retried, and that the bounded wait runs. It
+   * establishes **nothing** about `elect`'s gates, which are proven against the real function
+   * in `embedding-broker-lifecycle.test.ts` and, for the auto-start path specifically, by the
+   * real-process posture arm. Reading a green override arm as covering §4.11.6 would be the
+   * composite-from-parts overclaim §4.2a records Revs 26/27 making.
+   */
+  readonly electOverride?: ElectFn;
 }
 
 export interface EmbedRequest {
@@ -328,14 +503,38 @@ export class BrokerClient {
     const live = this.connection;
     if (live !== null && live.phase === 'ready') return live;
 
-    // §4.3/§4.7: discovery reads `R/token` and `R/endpoint` as a FRESH pair before each
-    // attempt and spends at most ONE reconnect in total across both causes. That budget is
-    // `discovery.ts`'s, and it is deliberately not re-implemented here.
-    const result = await discover(
-      this.config.runtimeDirectory,
-      (endpoint, token) => this.probe(endpoint, token),
-      this.deps.verifyAcl,
-    );
+    let result = await this.discoverOnce();
+
+    // §4.3's auto-start, composition element (e). ONE election per `ensureConnected`.
+    //
+    // **"Exactly once" is expressed as straight-line code, not as a counter.** §4.7 freezes
+    // the budget as *"one call performs at most one reconnect in total"* — per call, not per
+    // client — and there is no loop back to this branch, so a second `no_supervisor` after the
+    // election falls through to the refusal below. A guard variable was written and removed:
+    // with no loop it could never be false, which is an assertion whose passing is not
+    // evidence of the property it names. The counting election seam in the test is what makes
+    // the property observable, because a functional arm passes either way — the call fails
+    // whether it elected once or twice.
+    const autoStart = this.deps.autoStart;
+
+    if (autoStart !== undefined && this.shouldAutoStart(result)) {
+      const started = await this.runElection(autoStart);
+
+      if (started.status === 'blocked') {
+        // The broker is deliberately not serving: §4.11.5's bound, §4.11.6's posture, or a
+        // fail-closed record. `unavailable` rather than `unreachable`, on the same distinction
+        // the `not_ready` branch below draws — nothing is wrong with the channel, and a
+        // caller that retried on `unreachable` would be retrying a refusal.
+        this.emitOnce('unavailable');
+        return null;
+      }
+      if (started.status === 'failed') { this.emitOnce('unreachable'); return null; }
+
+      // `started` and `lost_race` both mean *a supervisor is coming up* — ours, or the one the
+      // lock holder is starting. §4.3 is explicit that *"losing clients wait bounded before
+      // spending their retry"*, so both take the same bounded wait.
+      result = await this.awaitStartedSupervisor(autoStart);
+    }
 
     if (result.status === 'connected') {
       const adopted = this.connection;
@@ -350,6 +549,142 @@ export class BrokerClient {
     // exactly one typed availability event.
     this.emitOnce(result.status === 'not_ready' ? 'unavailable' : 'unreachable');
     return null;
+  }
+
+  /**
+   * §4.3/§4.7: discovery reads `R/token` and `R/endpoint` as a FRESH pair before each attempt
+   * and spends at most ONE reconnect in total across both causes. That budget is
+   * `discovery.ts`'s, and it is deliberately not re-implemented here.
+   */
+  private discoverOnce(): Promise<DiscoveryResult> {
+    return discover(
+      this.config.runtimeDirectory,
+      (endpoint, token) => this.probe(endpoint, token),
+      this.deps.verifyAcl,
+    );
+  }
+
+  /**
+   * Whether this discovery result is the one §4.3 answers by electing.
+   *
+   * **`no_supervisor` only, and the two exclusions are the substance of the decision.**
+   *
+   * - `endpoint_unreachable` is *not* included, though `discovery.ts`'s own comment on that
+   *   member says *"Auto-start is the §4.3 answer."* Records exist, so something published an
+   *   endpoint; deciding it is dead is §4.11.3's repair — under the election lock, after a
+   *   stable-snapshot re-probe, with three-valued liveness. A client that elected here would
+   *   fork the singleton against a supervisor that was merely slow. Queued for the CP as a
+   *   text-versus-text divergence rather than resolved by an implementer.
+   * - `records_unusable` is not included because §4.11.5 fails closed: a corrupt `generations`
+   *   record is exactly the state an election must not paper over.
+   *
+   * The `reconnectsUsed` check is §4.7's shared budget made structural: *"That reread is
+   * distinct from but **not additive to** the connect-and-start retry."* A `no_supervisor`
+   * read costs no reconnect, so this is 0 on every path that reaches an election — but
+   * asserting it here is what keeps the two budgets one budget if a future change makes
+   * discovery reach `no_supervisor` after spending its reread.
+   */
+  private shouldAutoStart(result: DiscoveryResult): boolean {
+    return result.status === 'no_supervisor' && result.reconnectsUsed === 0;
+  }
+
+  /**
+   * §4.7's *"waiting bounded for a starting supervisor to accept."*
+   *
+   * A fixed sleep was rejected: a supervisor's cold start spans Bun startup, module load, a
+   * custody probe and a pipe bind, so any constant is either far too slow in the common case
+   * or far too short under load — and the failure of a too-short constant is a false
+   * `unreachable` on a supervisor that is alive. This polls instead, so the common case costs
+   * one poll interval and the bound only binds when something is genuinely wrong.
+   *
+   * **Every iteration is a fresh paired read**, because it goes through {@link discoverOnce};
+   * §4.3's *"reads `R/endpoint` and `R/token` together immediately before each connection
+   * attempt"* therefore holds on each one, and nothing caches `T` across them.
+   *
+   * **The interpretive tension is recorded, not hidden.** §4.7 says *"one call performs at
+   * most one reconnect in total"*, and these attempts are connects. The reading taken is that
+   * the sentence bounds discovery's *paired reread after a failed probe* — the budget
+   * `discovery.ts` owns and enforces per call — while the same paragraph separately authorizes
+   * *"waiting bounded for a starting supervisor to accept"*, which cannot be done without
+   * attempting to connect. Queued for the CP.
+   *
+   * Only `no_supervisor` and `endpoint_unreachable` are waited through: both are what a
+   * supervisor that has not finished binding looks like. `unproven_peer` is returned at once —
+   * §4.7: *"A second proof failure returns null"* — as are `not_ready` (proven and reachable,
+   * so the wait is over) and `records_unusable` (fail closed).
+   */
+  private async awaitStartedSupervisor(config: AutoStartConfig): Promise<DiscoveryResult> {
+    const deadline = this.deps.nowMs() + config.startWaitMs;
+    const pollMs = config.startPollMs ?? DEFAULT_START_POLL_MS;
+
+    for (;;) {
+      const result = await this.discoverOnce();
+      if (result.status !== 'no_supervisor' && result.status !== 'endpoint_unreachable') return result;
+      if (this.deps.nowMs() >= deadline) return result;
+      // Deliberately NOT unref'd, unlike this module's other timers. Those coexist with a live
+      // socket that holds the loop open; here there is no socket, and an unref'd timer would
+      // let the process exit while it is waiting for the supervisor it just started.
+      await new Promise<void>((resolve) => { setTimeout(resolve, pollMs); });
+    }
+  }
+
+  /**
+   * Elect and start a supervisor — the one place the client path names a platform module.
+   *
+   * **Both imports are string-literal and dynamic, and both halves of that matter.**
+   * *Dynamic*: `adapter-win32.js` reaches `ffi-win32.ts`, which `dlopen`s kernel32 at module
+   * scope; a static import would load FFI in every process that constructs a client and would
+   * throw at import time off Windows. *String literal*: the purity walker resolves specifiers
+   * statically and treats a computed one as **unresolvable**, a hard failure rather than a
+   * silent skip — so this edge stays visible to the closure walk. The point is to defer the
+   * `dlopen`, never to escape the audit.
+   *
+   * `elect` maps its own spawn failure to `spawn_failed` and does not throw for it, so the
+   * `catch` here covers the composition itself: a failed `import()` on a host without the
+   * binding, or a backend constructor that throws.
+   */
+  private async runElection(config: AutoStartConfig): Promise<AutoStartOutcome> {
+    const request: AutoStartRequest = {
+      runtimeDirectory: this.config.runtimeDirectory,
+      executionProvider: config.executionProvider,
+      userAuthorizedGpu: config.userAuthorizedGpu,
+      lockWaitMs: config.lockWaitMs,
+    };
+
+    const override = this.deps.electOverride;
+    if (override !== undefined) return override(request);
+
+    try {
+      const [election, win32] = await Promise.all([
+        import('./election.js'),
+        import('./adapter-win32.js'),
+      ]);
+
+      const custody = win32.createWindowsCustodyBackend();
+      const outcome = await election.elect(request, {
+        // One backend instance for both, so the lease and the spawn address the same tree.
+        lock: election.createCustodyElectionLock(custody),
+        spawn: election.createSupervisorSpawn(
+          {
+            supervisorEntry: config.supervisorEntry,
+            workerEntry: config.workerEntry,
+            cacheRoot: config.cacheRoot,
+            buildIdentity: config.buildIdentity,
+            interpreterPath: config.interpreterPath,
+          },
+          custody,
+        ),
+        failureBound: config.failureBound,
+        nowMs: this.deps.nowMs,
+        verifyAcl: this.deps.verifyAcl,
+      });
+
+      // The real `ElectionOutcome` crosses into `ElectionOutcomeLike` here, and that is the
+      // one place `tsc` checks the structural restatement against the genuine union.
+      return mapElectionOutcome(outcome);
+    } catch (error) {
+      return { status: 'failed', detail: (error as Error).message };
+    }
   }
 
   /**
