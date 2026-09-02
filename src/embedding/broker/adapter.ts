@@ -11,8 +11,11 @@
  * and lives elsewhere. Keeping this list closed is what stops the adapter becoming a
  * second home for logic that belongs in the common core.
  *
- *   1. Resolve and create the current user's private runtime directory, with
- *      current-user-only permissions **applied and verified**.
+ *   1. Resolve and create the current user's private runtime directory `R` with a
+ *      **protected, inheritance-blocked DACL granting only the current user's SID**, and
+ *      **read it back on every supervisor start**. SYSTEM and `BUILTIN\Administrators` must
+ *      be absent from the granted set. Any create, protection, ownership, grant-set,
+ *      mandatory-label or readback failure is **enforce-or-refuse**.
  *   2. Create the local channel endpoint and restrict it to the current OS account.
  *      On Unix/macOS this follows from the directory; **on Windows it does not** — a named
  *      pipe does not inherit the directory's ACL, which §4.3 makes a proof obligation
@@ -20,9 +23,26 @@
  *   3. Elect exactly one supervisor per runtime directory, so racing clients converge
  *      **before any candidate imports ORT**.
  *   4. Own the process tree; terminate it and verify every descendant dead.
- *   5. Expose the platform's peer-identity check, so an accepting endpoint can confirm the
- *      connecting process runs as the same OS account (§4.3 mechanism 2).
+ *   5. Support the **account-boundary artifacts the common protocol consumes**: lock-holder
+ *      issuance and atomic replacement of `R/token` and `R/endpoint`, live descriptor
+ *      readback, and fail-closed token/endpoint reads. HMAC construction and verification
+ *      remain common protocol code; **the adapter does not authenticate a peer identity.**
  *   6. Receive logoff/shutdown notification where the platform exposes it.
+ *
+ * ## Rev 33 retired per-accept peer identity — this file was stale and is corrected
+ *
+ * Authored at Rev 31, this interface declared `identifyPeer()` and `PeerIdentity` as *"the
+ * MANDATORY per-accept peer-identity check (§4.3 mechanism 2)."* **Rev 33 retired exactly
+ * that**, after Stage-A pass 2B measured the mechanism unimplementable: an accepted Bun
+ * `net` connection exposes no pipe `HANDLE` (`_handle.fd = -1`, `socket.fd` undefined), and
+ * Bun refuses to adopt a valid FFI-created `FILE_FLAG_OVERLAPPED` pipe (`EINVAL: "Bun does
+ * not support listening on a file descriptor"`). §4.3 now reads *"the peer-identity
+ * token-query symbols leave the design"* and §7.2a's `adapter-win32.ts` row requires **"no
+ * per-accept peer-identity path."** Admission is decided by §4.4's possession proof.
+ *
+ * Leaving the member declared would have been worse than a dead stub: it is a *mandatory*
+ * check in its own docstring, so an implementer would have built the FFI that Rev 33 removed
+ * from the design, and a reviewer would have read its presence as a live obligation.
  *
  * ## Why this file splits the boundary in two
  *
@@ -53,39 +73,51 @@ import type { CustodyBackend } from './custody-backend.js';
 /* ------------------------------------------------------------------------- */
 
 /**
- * The identity of a connected peer, as the platform reports it at accept time.
+ * A security descriptor reduced to the three things §9.1 item 9 compares.
  *
- * Deliberately opaque: a Windows SID string and a POSIX uid are not the same kind of
- * thing, and the only question this interface asks is whether the peer is the same
- * principal as the current process.
+ * Compared on **owner, granted-principal set, and mandatory integrity label** — never on an
+ * SDDL string, since NPFS and NTFS access masks are not comparable term-by-term and "who can
+ * reach this" is a question about principals. SDDL is a legitimate *source* for these fields;
+ * it is not the comparison.
  */
-export interface PeerIdentity {
-  readonly principal: string;
-  readonly sameAsCurrentUser: boolean;
+export interface SecurityDescriptorFacts {
+  readonly ownerSid: string;
+  /** Every principal granted by an allow ACE, as SID strings. */
+  readonly grantedPrincipals: readonly string[];
+  /** `null` when the object carries no mandatory label, which is itself a recordable fact. */
+  readonly mandatoryLabel: string | null;
 }
 
 /**
- * A security-descriptor comparison result for §9.1 item 9's **structural** account-boundary
- * proof: the endpoint must grant *the same principals or fewer* than a same-user file the
- * plugin already relies on (`sams.db`).
+ * §9.1 item 9's comparison result.
  *
- * Compared on **owner, granted-principal set, and mandatory integrity label** — not on an
- * SDDL string, since NPFS and NTFS access masks are not comparable term-by-term and
- * "who can reach this" is a question about principals.
+ * **Two different predicates, deliberately not merged.** `R` and `R/token` must grant *only*
+ * the current user (`rawSetIsCurrentUserOnly`), while the NPFS endpoint is compared with
+ * SYSTEM and `BUILTIN\Administrators` normalized out of **both** sides
+ * (`normalizedSameOrNarrower`) — they are the two DACL-override principals §4.3 places
+ * outside F4 on both sides of the referent. Collapsing them would either fail `R` for an
+ * ACE it does not have, or silently let the endpoint keep one it must not.
  */
 export interface DescriptorComparison {
   readonly ownerMatches: boolean;
-  readonly grantsSamePrincipalsOrFewer: boolean;
   readonly mandatoryLabelMatches: boolean;
+  readonly normalizedSameOrNarrower: boolean;
+  readonly rawSetIsCurrentUserOnly: boolean;
   /** Recorded in evidence so a weaker-than-expected bar is visible rather than quietly met. */
-  readonly referentPrincipals: readonly string[];
-  readonly endpointPrincipals: readonly string[];
+  readonly referent: SecurityDescriptorFacts;
+  readonly subject: SecurityDescriptorFacts;
 }
 
 export interface ChannelAdapter {
-  /** §4.2 item 1 — create the private runtime directory and **verify**, never assume,
-   *  current-user-only permissions. */
-  ensureRuntimeDirectory(path: string): Promise<{ ok: boolean; reason?: string }>;
+  /**
+   * §4.2 item 1 — create `R` with a protected, inheritance-blocked, current-user-only DACL
+   * and **verify it**, never assume it. Called on **every supervisor start**, not once at
+   * creation: the DACL is the sole thing keeping `T` out of other principals' reach, and a
+   * directory that was correct when created can be changed afterwards.
+   *
+   * **Enforce-or-refuse**: a false result means no endpoint starts.
+   */
+  ensureRuntimeDirectory(path: string): Promise<{ ok: boolean; reason?: string; facts?: SecurityDescriptorFacts }>;
 
   /** §4.2 item 2 — create the endpoint, then restrict it. On Windows the restriction is a
    *  separate act after `listen()`, because the pipe does not inherit the directory ACL. */
@@ -96,13 +128,28 @@ export interface ChannelAdapter {
    *  design, not an omission. */
   removeEndpoint(endpoint: string): Promise<void>;
 
-  /** §9.1 item 9 primary proof — structural descriptor parity against a referent file. */
-  compareEndpointDescriptor(endpoint: string, referentFile: string): Promise<DescriptorComparison>;
+  /**
+   * Read an object's descriptor facts. One method serves the directory, the two records and
+   * the endpoint, because §9.1 item 9 compares all four against one validated referent and
+   * a per-object-kind method would let their comparators drift apart.
+   *
+   * **Measured route for an NPFS endpoint (Stage-A pass 3), because the obvious one does
+   * not work.** §4.3 says *"`SetSecurityInfo` removes Everyone and Anonymous from the
+   * Bun-created pipe"*, but `Get/SetSecurityInfo` take a HANDLE and Bun exposes none
+   * (`listenerFd: -1`). `GetNamedSecurityInfoW` was measured to reject every name form —
+   * `\\.\pipe\…` and `\\?\pipe\…` with `SE_FILE_OBJECT` return **87**
+   * (`ERROR_INVALID_PARAMETER`) and `SE_KERNEL_OBJECT` returns **161**
+   * (`ERROR_BAD_PATHNAME`) — against a directory positive control returning 0. The route
+   * that works is `CreateFileW(name, READ_CONTROL|WRITE_DAC, OPEN_EXISTING)` and then
+   * `Get`/`SetSecurityInfo(SE_KERNEL_OBJECT)` on that handle.
+   */
+  readDescriptorFacts(target: { kind: 'path' | 'endpoint'; value: string }): Promise<SecurityDescriptorFacts | null>;
 
-  /** §4.2 item 5 / §4.3 mechanism 2 — the MANDATORY per-accept peer-identity check.
-   *  A descriptor governs who may *open next* and cannot revoke an already-granted
-   *  handle, which is exactly why this check is mandatory rather than belt-and-braces. */
-  identifyPeer(connection: unknown): Promise<PeerIdentity>;
+  /** §9.1 item 9 — structural parity of a subject against the validated referent. */
+  compareDescriptor(
+    subject: { kind: 'path' | 'endpoint'; value: string },
+    referentFile: string,
+  ): Promise<DescriptorComparison>;
 }
 
 /* ------------------------------------------------------------------------- */
