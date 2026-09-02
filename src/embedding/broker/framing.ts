@@ -88,9 +88,33 @@ export class FramingError extends Error {
 /* Encoding                                                                   */
 /* ------------------------------------------------------------------------- */
 
+/**
+ * The on-the-wire size of the request frame `json` would produce, prefix included.
+ *
+ * Exported so a **writer** can ask the question before committing to the write.
+ * {@link encodeRequestFrame} answers an over-cap frame by throwing, and `FramedChannel.send`
+ * marks the channel fatal on any encode failure — so on the client that throw fails *every
+ * other outstanding request on the connection*, not merely the offending one. §4.6 reserves
+ * connection-fatal handling for a frame that *cannot be completed* mid-stream; an ordinary
+ * caller mistake is `invalid_request` (*"all-null; **never** resend; this is a client bug"*),
+ * which is correlatable and local.
+ *
+ * The predicate lives here, beside the cap and the encoder that enforces it, so the local
+ * refusal and the encoder cannot disagree. A second copy of `4 + byteLength > cap` at the
+ * call site is how a guard silently stops matching the thing it guards.
+ */
+export function requestFrameByteLength(json: string): number {
+  return LENGTH_PREFIX_BYTES + Buffer.byteLength(json, 'utf8');
+}
+
+/** Whether `json` fits §4.6's 2 MiB request cap. See {@link requestFrameByteLength}. */
+export function requestFrameFits(json: string): boolean {
+  return requestFrameByteLength(json) <= REQUEST_FRAME_MAX_BYTES;
+}
+
 export function encodeRequestFrame(json: string): Buffer {
   const body = Buffer.from(json, 'utf8');
-  if (LENGTH_PREFIX_BYTES + body.byteLength > REQUEST_FRAME_MAX_BYTES) {
+  if (!requestFrameFits(json)) {
     throw new FramingError('oversize_prefix', `request frame ${LENGTH_PREFIX_BYTES + body.byteLength} > ${REQUEST_FRAME_MAX_BYTES}`);
   }
   const out = Buffer.allocUnsafe(LENGTH_PREFIX_BYTES + body.byteLength);

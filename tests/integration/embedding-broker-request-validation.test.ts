@@ -1,0 +1,529 @@
+/**
+ * Tests — CP-063 §4.5/§4.6 client-side request validation.
+ *
+ * Authored: Partner-Opus 2026-09-02 (CP-063 Rev 35 + the Principal's Rev-36 dispositions,
+ * Stage-A pass 5).
+ *
+ * ## What this file establishes, and the one arm that actually discriminates
+ *
+ * §4.6 gives an ordinary caller bug the reason `invalid_request` — *"all-null; **never**
+ * resend; this is a client bug"* — and reserves connection-fatal handling for *"a frame that
+ * cannot be fully written."* Before this pass the client conflated the two: `client.embed`
+ * handed any request straight to `encodeRequestFrame`, whose over-cap **throw** is caught in
+ * `exchange` and answered with `drop(connection)`, and `drop` resolves **every** waiter on
+ * that connection as `lost`.
+ *
+ * So the property under test is not "an over-large request is refused" — a client that
+ * simply exploded would also refuse it. The property is that **refusing one caller's bad
+ * request costs no other caller their in-flight request.** That is the co-tenant arm below,
+ * and it is the only one here whose failure mode is invisible to every other assertion: with
+ * the guard removed the offending call still returns all-null, still emits one event, and
+ * still looks entirely correct — while a concurrent request on the same connection is failed
+ * underneath it.
+ *
+ * This is the §17.7 rule applied deliberately: an arm asserting only on what came *back* from
+ * the offending call cannot see the defect, because a fourth guard (`send` refusing a closed
+ * connection) produces an identical-looking result. The arm therefore observes **the other
+ * request** and **the server**.
+ *
+ * ## Bounds are shared, not restated
+ *
+ * `itemCountViolation` (protocol.ts) and `requestFrameFits` (framing.ts) are each used by
+ * both the sender and the enforcer they mirror. A test that hard-codes `128` or `2_097_152`
+ * would keep passing after someone raised a constant and left the guard behind, so the arms
+ * derive their boundaries from the exported constants.
+ *
+ * Run only through CP-064's supervised entrypoint:
+ *   bun run test -- tests/integration/embedding-broker-request-validation.test.ts
+ */
+
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { createServer, connect, type Server, type Socket } from 'node:net';
+import { mkdirSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
+import { BrokerClient } from '../../src/embedding/broker/client.js';
+import { buildComparedCore, type ComparedCore } from '../../src/embedding/broker/execution-profile.js';
+import { writeEndpoint, writeToken } from '../../src/embedding/broker/failure-record.js';
+import { freshEndpointName } from '../../src/embedding/broker/election.js';
+import {
+  FrameReader,
+  FramingError,
+  REQUEST_FRAME_MAX_BYTES,
+  RESPONSE_HEADER_MAX_BYTES,
+  encodeRequestFrame,
+  encodeResponseFrame,
+  requestFrameByteLength,
+  requestFrameFits,
+} from '../../src/embedding/broker/framing.js';
+import {
+  MAX_BATCH_ITEMS,
+  MAX_TEXT_CHARS,
+  PROOF_DOMAIN_CLIENT,
+  PROOF_DOMAIN_SERVER,
+  PROTOCOL_VERSION,
+  computeProof,
+  encodeHandshakeServerProof,
+  encodeHealthObject,
+  encodeSuccessHeader,
+  encodeVectorPayload,
+  generateNonce,
+  generateToken,
+  itemCountViolation,
+  parseEmbeddingRequestBytes,
+  parseHandshakeClientHello,
+  parseHandshakeClientProof,
+  verifyProof,
+} from '../../src/embedding/broker/protocol.js';
+
+const PROFILE: ComparedCore = buildComparedCore({
+  model: 'nomic-ai/nomic-embed-text-v1.5',
+  modelArtifactManifest: 'sha256:aa',
+  tokenizerArtifactManifest: 'sha256:bb',
+  queryPrefix: 'search_query: ',
+  documentPrefix: 'search_document: ',
+  pooling: 'mean',
+  normalize: true,
+  dimensions: 768,
+  dtype: 'q8',
+  executionProvider: 'cpu',
+  transformersVersion: '4.0.1',
+  onnxruntimeVersion: '1.24.3',
+  os: 'windows',
+  arch: 'x64',
+});
+
+const GENERATION = 'a'.repeat(32);
+
+let root: string;
+const openSockets: Socket[] = [];
+const openServers: Server[] = [];
+
+beforeAll(() => { root = mkdtempSync(join(tmpdir(), 'cp063-reqval-')); });
+afterAll(async () => {
+  for (const s of openSockets) { try { s.destroy(); } catch { /* gone */ } }
+  for (const s of openServers) await new Promise<void>((r) => { s.close(() => { r(); }); });
+});
+
+/* ------------------------------------------------------------------------- */
+/* A proving server that records what actually reached the wire               */
+/* ------------------------------------------------------------------------- */
+
+interface WireServer {
+  readonly dir: string;
+  /** Requests the server PARSED, re-read with the real receive-side parser. */
+  readonly requests: Array<{ requestId: string; kind: string; itemCount: number }>;
+  /** Raw frames observed, so "nothing arrived" is a measurement rather than a guess. */
+  readonly observed: string[];
+  /** Hold a request open instead of answering it, so it can be a co-tenant. */
+  answerNext: boolean;
+  releaseHeld: () => void;
+}
+
+/**
+ * The server answers with a success frame by default and can be told to **hold** a request
+ * unanswered, which is what lets one call be in flight while another is rejected.
+ */
+async function startWireServer(name: string): Promise<WireServer> {
+  const dir = join(root, name);
+  mkdirSync(dir, { recursive: true });
+  const token = generateToken();
+  writeToken(dir, token);
+  const endpoint = freshEndpointName(dir);
+  writeEndpoint(dir, endpoint);
+
+  const requests: WireServer['requests'] = [];
+  const observed: string[] = [];
+  const held: Array<() => void> = [];
+
+  const state: WireServer = {
+    dir,
+    requests,
+    observed,
+    answerNext: true,
+    releaseHeld: () => { for (const r of held.splice(0)) r(); },
+  };
+
+  const server = createServer((socket) => {
+    const reader = new FrameReader('request');
+    let nonceC: string | null = null;
+    let nonceS: string | null = null;
+    let admitted = false;
+
+    socket.on('data', (chunk) => {
+      reader.push(Buffer.from(chunk));
+      for (;;) {
+        const frame = reader.next();
+        if (frame === null) break;
+        observed.push(frame.json);
+
+        if (!admitted && nonceC === null) {
+          const hello = parseHandshakeClientHello(frame.json);
+          if (!hello.ok) { socket.destroy(); return; }
+          nonceC = hello.value.nonce_c;
+          nonceS = generateNonce();
+          socket.write(encodeResponseFrame(encodeHandshakeServerProof(
+            nonceS, computeProof(token, PROOF_DOMAIN_SERVER, nonceC, nonceS),
+          )));
+          continue;
+        }
+
+        if (!admitted) {
+          const proof = parseHandshakeClientProof(frame.json);
+          if (!proof.ok
+            || !verifyProof(token, PROOF_DOMAIN_CLIENT, nonceC!, nonceS!, proof.value.proof_c)) {
+            socket.destroy();
+            return;
+          }
+          admitted = true;
+          socket.write(encodeResponseFrame(encodeHealthObject({
+            protocolVersion: PROTOCOL_VERSION,
+            buildIdentity: 'sams-test',
+            workerGeneration: GENERATION,
+            state: 'ready',
+            executionProfile: PROFILE,
+            runtimeFacts: { nativeInferenceBuild: { resolution: 'manifest_resolved' } },
+          })));
+          continue;
+        }
+
+        // Re-parse with the REAL receive-side parser rather than `JSON.parse`. A request the
+        // supervisor would reject is not one that "reached the wire" in any useful sense, and
+        // this is also what makes the record a statement about the protocol rather than about
+        // this fixture's idea of it.
+        const parsed = parseEmbeddingRequestBytes(Buffer.from(frame.json, 'utf8'));
+        if (!parsed.ok) {
+          requests.push({ requestId: 'UNPARSEABLE', kind: 'UNPARSEABLE', itemCount: -1 });
+          continue;
+        }
+        const { requestId, kind, texts } = parsed.value;
+        requests.push({ requestId, kind, itemCount: texts.length });
+
+        const answer = (): void => {
+          const vector = new Float32Array(768);
+          vector[0] = 1;
+          socket.write(encodeResponseFrame(
+            encodeSuccessHeader(requestId, GENERATION, texts.length),
+            encodeVectorPayload(texts.map(() => vector)),
+          ));
+        };
+        if (state.answerNext) answer();
+        else held.push(answer);
+      }
+    });
+    socket.on('error', () => { /* the arm's client may drop first */ });
+  });
+
+  openServers.push(server);
+  await new Promise<void>((resolve) => { server.listen(endpoint, () => { resolve(); }); });
+  return state;
+}
+
+function makeClient(
+  dir: string,
+  seam: AvailabilitySeam,
+  expected: ComparedCore = PROFILE,
+): { client: BrokerClient; connects: () => number } {
+  let connects = 0;
+  const client = new BrokerClient(
+    { runtimeDirectory: dir, expectedProfile: expected, handshakeTimeoutMs: 2_000 },
+    {
+      connect: (endpoint) => {
+        connects += 1;
+        return new Promise((resolve, reject) => {
+          const socket = connect(endpoint);
+          openSockets.push(socket);
+          socket.once('connect', () => { resolve(socket as never); });
+          socket.once('error', reject);
+        });
+      },
+      nowMs: () => Date.now(),
+      availability: seam,
+      pid: process.pid,
+      startTime: '1',
+    },
+  );
+  return { client, connects: () => connects };
+}
+
+function collect(seam: AvailabilitySeam): AvailabilityUpdate[] {
+  const out: AvailabilityUpdate[] = [];
+  seam.subscribe((u) => { out.push(u); });
+  return out;
+}
+
+const allNull = (v: readonly (Float32Array | null)[]): boolean => v.every((x) => x === null);
+
+/* ========================================================================= */
+/* The shared predicates — one definition cannot drift from itself           */
+/* ========================================================================= */
+
+describe('CP-063 §4.5 — the item-count bound is stated once, for both directions', () => {
+  test('`itemCountViolation` accepts exactly what §4.5 permits, at both edges', () => {
+    // Scalar kinds: exactly one.
+    expect(itemCountViolation('query', 1)).toBeNull();
+    expect(itemCountViolation('document', 1)).toBeNull();
+    expect(itemCountViolation('query', 0)).not.toBeNull();
+    expect(itemCountViolation('query', 2)).not.toBeNull();
+
+    // §4.5: *"1–128 items for `document_batch`"*. Both edges, and both sides of both edges.
+    expect(itemCountViolation('document_batch', 0)).not.toBeNull();
+    expect(itemCountViolation('document_batch', 1)).toBeNull();
+    expect(itemCountViolation('document_batch', MAX_BATCH_ITEMS)).toBeNull();
+    expect(itemCountViolation('document_batch', MAX_BATCH_ITEMS + 1)).not.toBeNull();
+  });
+
+  test('the RECEIVE side rejects exactly what the predicate rejects', () => {
+    // The point of sharing: if the two ever disagree, one of them is not enforcing §4.5.
+    // Driving the real parser is what makes this a statement about the wire contract rather
+    // than about the helper in isolation.
+    const encode = (kind: string, n: number): Buffer => Buffer.from(JSON.stringify({
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: 'r1',
+      executionProfile: PROFILE,
+      kind,
+      serviceClass: 'foreground',
+      remainingBudgetMs: 2_000,
+      texts: Array.from({ length: n }, () => 'x'),
+    }), 'utf8');
+
+    for (const [kind, n] of [
+      ['document_batch', 1], ['document_batch', MAX_BATCH_ITEMS],
+      ['document_batch', 0], ['document_batch', MAX_BATCH_ITEMS + 1],
+      ['query', 1], ['query', 2], ['document', 1], ['document', 0],
+    ] as const) {
+      const parserAccepts = parseEmbeddingRequestBytes(encode(kind, n)).ok;
+      const predicateAccepts = itemCountViolation(kind, n) === null;
+      expect({ kind, n, parserAccepts }).toEqual({ kind, n, parserAccepts: predicateAccepts });
+    }
+  });
+});
+
+describe('CP-063 §4.6 — the frame cap is stated once, beside the encoder', () => {
+  test('`requestFrameFits` is exact at the cap, and counts the length prefix', () => {
+    // The prefix is part of the frame, so a predicate that measured only the body would pass
+    // a frame four bytes over the cap — which the encoder would then throw on.
+    const bodyAtCap = 'x'.repeat(REQUEST_FRAME_MAX_BYTES - 4);
+    expect(requestFrameByteLength(bodyAtCap)).toBe(REQUEST_FRAME_MAX_BYTES);
+    expect(requestFrameFits(bodyAtCap)).toBe(true);
+    expect(requestFrameFits(`${bodyAtCap}x`)).toBe(false);
+  });
+
+  test('UTF-8 byte length is measured, not JavaScript character length', () => {
+    // A multi-byte character costs more on the wire than in `String.length`. A predicate
+    // using `.length` would under-count and let an over-cap frame through to the encoder.
+    const multibyte = '\u00e9';
+    expect(multibyte.length).toBe(1);
+    expect(requestFrameByteLength(multibyte)).toBe(4 + 2);
+  });
+
+  test('DERIVATION — no §4.5-conforming request can reach the cap through its texts', () => {
+    // §4.6 derives the 2 MiB cap as `128 × 2,048 × 6` worst-case escaped bytes plus envelope.
+    // This asserts the derivation still holds against the live constants, so raising
+    // `MAX_BATCH_ITEMS` or `MAX_TEXT_CHARS` without revisiting §4.6 fails HERE — at the
+    // arithmetic — rather than in production as a connection-fatal write.
+    const worstCaseTextBytes = MAX_BATCH_ITEMS * MAX_TEXT_CHARS * 6;
+    expect(worstCaseTextBytes).toBe(1_572_864);
+    expect(worstCaseTextBytes).toBeLessThan(REQUEST_FRAME_MAX_BYTES);
+
+    // And the real encoder agrees: a maximal conforming batch of astral characters — the
+    // worst case for JSON `\uXXXX` escaping — fits with room for the envelope.
+    const maximal = JSON.stringify({
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: 'c'.repeat(64),
+      executionProfile: PROFILE,
+      kind: 'document_batch',
+      serviceClass: 'background',
+      remainingBudgetMs: 6_000,
+      texts: Array.from({ length: MAX_BATCH_ITEMS }, () => '\u{1F600}'.repeat(MAX_TEXT_CHARS / 2)),
+    });
+    expect(requestFrameFits(maximal)).toBe(true);
+  });
+});
+
+/* ========================================================================= */
+/* The guards, driven through the real client                                */
+/* ========================================================================= */
+
+describe('CP-063 §4.5 — an over-count batch is refused locally', () => {
+  test('129 items: one `invalid_request`, same-length all-null, and NO connection opened', async () => {
+    const server = await startWireServer('overcount');
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const { client, connects } = makeClient(server.dir, seam);
+
+    const texts = Array.from({ length: MAX_BATCH_ITEMS + 1 }, (_, i) => `t${i}`);
+    const out = await client.embed({ kind: 'document_batch', texts, serviceClass: 'background' });
+
+    // DD-18: same-length all-null, measured against the CALLER's length — not the bound.
+    expect(out).toHaveLength(MAX_BATCH_ITEMS + 1);
+    expect(allNull(out)).toBe(true);
+    // §9.1 item 20: exactly one typed event, and the specific reason rather than a vaguer one.
+    expect(events.map((e) => e.reason)).toEqual(['invalid_request']);
+    // The refusal precedes discovery entirely: a caller bug causes no connect, no election
+    // and no spawn. This is also what makes the reason attributable — nothing else ran.
+    expect(connects()).toBe(0);
+    expect(server.observed).toEqual([]);
+    await client.close();
+  });
+
+  test('CONFUSABLE POSITIVE — 128 items on the same path DOES reach the wire', async () => {
+    // One item different. Without this the arm above passes on a client that refuses every
+    // batch, or that cannot connect to this server at all.
+    const server = await startWireServer('atbound');
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const { client, connects } = makeClient(server.dir, seam);
+
+    const texts = Array.from({ length: MAX_BATCH_ITEMS }, (_, i) => `t${i}`);
+    const out = await client.embed({ kind: 'document_batch', texts, serviceClass: 'background' });
+
+    expect(out).toHaveLength(MAX_BATCH_ITEMS);
+    expect(allNull(out)).toBe(false);
+    expect(events).toEqual([]);
+    expect(connects()).toBe(1);
+    // Arrival-calibrated: the server PARSED it with the real parser, at the right count.
+    expect(server.requests).toHaveLength(1);
+    expect(server.requests[0]!.kind).toBe('document_batch');
+    expect(server.requests[0]!.itemCount).toBe(MAX_BATCH_ITEMS);
+    await client.close();
+  });
+
+  test('a scalar kind carrying two texts is refused before the wire', async () => {
+    const server = await startWireServer('scalar-two');
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const { client, connects } = makeClient(server.dir, seam);
+
+    const out = await client.embed({ kind: 'query', texts: ['a', 'b'], serviceClass: 'foreground' });
+    expect(out).toHaveLength(2);
+    expect(allNull(out)).toBe(true);
+    expect(events.map((e) => e.reason)).toEqual(['invalid_request']);
+    expect(connects()).toBe(0);
+    await client.close();
+  });
+});
+
+describe('CP-063 §4.6 — the writer-side cap, and an honest record of its reachability', () => {
+  /**
+   * **No behavioural arm drives `embed()`'s frame-cap branch, and none is claimed here.**
+   *
+   * I attempted one and it failed in a way worth recording, because the failure is the
+   * evidence. The plan was a client configured with a pathologically large
+   * `executionProfile`, on the reasoning that the profile is caller-supplied and is
+   * serialized into every request. That client never reaches the request path at all: it is
+   * refused at `onHealth` with `refused_profile`, because the server cannot publish a
+   * matching profile — a health frame is capped at 8,192 bytes, and a profile big enough to
+   * blow the 2 MiB request cap cannot fit in one.
+   *
+   * That closes the last route. The branch is kept because §4.6 says *"Both sides enforce
+   * both caps"* — it is required, not defensive — but its correctness is established by the
+   * two arms below rather than by a live call, and §13.3 must not record it as behaviourally
+   * proven.
+   */
+  test('the local predicate and the ENCODER agree exactly, at the cap and one byte past', () => {
+    // This is what makes the guard correct if a future change ever opens a route to it: the
+    // client's local refusal must fire on precisely the inputs the encoder would throw on.
+    // Two copies of `4 + byteLength > cap` that disagree by one byte would produce the exact
+    // failure the guard exists to prevent — a connection-fatal throw on a caller bug.
+    const atCap = 'x'.repeat(REQUEST_FRAME_MAX_BYTES - 4);
+    const overCap = `${atCap}x`;
+
+    expect(requestFrameFits(atCap)).toBe(true);
+    expect(() => encodeRequestFrame(atCap)).not.toThrow();
+
+    expect(requestFrameFits(overCap)).toBe(false);
+    let thrown: unknown = null;
+    try { encodeRequestFrame(overCap); } catch (e) { thrown = e; }
+    // Asserting the REASON, not merely that something threw: an unrelated failure (an
+    // allocation error, say) would satisfy a bare `toThrow` and prove nothing about the cap.
+    expect(thrown).toBeInstanceOf(FramingError);
+    expect((thrown as FramingError).reason).toBe('oversize_prefix');
+  });
+
+  test('UNREACHABILITY — the health cap is what closes the envelope route', () => {
+    // The measurement behind the source comment, asserted rather than asserted-about.
+    // If any of these three bounds moves, this arm fails and the reachability claim in
+    // `client.ts` must be re-derived rather than inherited.
+    const worstCaseTexts = MAX_BATCH_ITEMS * MAX_TEXT_CHARS * 6;
+    const worstCaseConnected = worstCaseTexts + RESPONSE_HEADER_MAX_BYTES + 256;
+    expect(worstCaseConnected).toBeLessThan(REQUEST_FRAME_MAX_BYTES);
+
+    // And the reason the profile cannot be the route: a compared core large enough to matter
+    // cannot be published in a health frame, so no such peer is ever reachable.
+    const hugeProfile = { ...PROFILE, model: 'm'.repeat(REQUEST_FRAME_MAX_BYTES) } as ComparedCore;
+    const health = encodeHealthObject({
+      protocolVersion: PROTOCOL_VERSION,
+      buildIdentity: 'sams-test',
+      workerGeneration: GENERATION,
+      state: 'ready',
+      executionProfile: hugeProfile,
+      runtimeFacts: { nativeInferenceBuild: { resolution: 'manifest_resolved' } },
+    });
+    expect(Buffer.byteLength(health, 'utf8')).toBeGreaterThan(RESPONSE_HEADER_MAX_BYTES);
+    expect(() => encodeResponseFrame(health)).toThrow();
+  });
+});
+
+/* ========================================================================= */
+/* THE DISCRIMINATING ARM — a caller bug is never connection-fatal           */
+/* ========================================================================= */
+
+describe('CP-063 §4.6 — refusing one request does not fail another', () => {
+  test('a co-tenant request outstanding on the same connection SURVIVES a rejected one', async () => {
+    // **This is the arm the guard exists for.** Every other assertion in this file passes on
+    // an implementation that answers a bad request by destroying the connection: the bad call
+    // still returns all-null and still emits one event. What such an implementation also does
+    // is resolve every OTHER waiter on that connection as `lost` — `exchange` catches the
+    // encoder throw and calls `drop`, and `drop` fails them all.
+    //
+    // So the observation is on the co-tenant, not on the offender.
+    const server = await startWireServer('cotenant');
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const { client } = makeClient(server.dir, seam);
+
+    // Warm the connection so both calls share one live connection rather than racing
+    // discovery. Without this the co-tenant might open its own connection and survive for a
+    // reason that has nothing to do with the guard.
+    const warm = await client.embed({ kind: 'query', texts: ['warm'], serviceClass: 'foreground' });
+    expect(allNull(warm)).toBe(false);
+    expect(server.requests).toHaveLength(1);
+
+    // Hold the next request open: it stays outstanding while the bad one is refused.
+    server.answerNext = false;
+    const cotenant = client.embed({
+      kind: 'document_batch',
+      texts: ['a', 'b', 'c'],
+      serviceClass: 'background',
+    });
+    // The server must have PARSED it before the offending call runs, or "it survived" would
+    // be a statement about a request that never existed.
+    await Bun.sleep(150);
+    expect(server.requests).toHaveLength(2);
+
+    // Now the caller bug, on the same client and the same connection.
+    const bad = await client.embed({
+      kind: 'document_batch',
+      texts: Array.from({ length: MAX_BATCH_ITEMS + 1 }, () => 'x'),
+      serviceClass: 'background',
+    });
+    expect(allNull(bad)).toBe(true);
+
+    // Release the held answer. If the guard were absent the connection would already be
+    // destroyed and this resolve would arrive nowhere.
+    server.answerNext = true;
+    server.releaseHeld();
+    const settled = await cotenant;
+
+    // THE assertion: the co-tenant got its vectors. Not "did not throw" — actual vectors.
+    expect(settled).toHaveLength(3);
+    expect(allNull(settled)).toBe(false);
+    // And exactly one event across the whole episode: the offender's. A connection-fatal
+    // refusal would have produced a second one for the co-tenant.
+    expect(events.map((e) => e.reason)).toEqual(['invalid_request']);
+    await client.close();
+  }, 20_000);
+});

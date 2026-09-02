@@ -47,7 +47,7 @@ import { batchTimeoutMs } from './constants.js';
 import { discover, type ProbeOutcome } from './discovery.js';
 import { comparedCoresEqual, type ComparedCore } from './execution-profile.js';
 import type { AclVerifier } from './failure-record.js';
-import type { ByteSink } from './framing.js';
+import { requestFrameFits, type ByteSink } from './framing.js';
 import {
   MAX_TEXT_CHARS,
   PROOF_DOMAIN_CLIENT,
@@ -63,6 +63,7 @@ import {
   encodeHandshakeClientHello,
   encodeHandshakeClientProof,
   generateNonce,
+  itemCountViolation,
   parseHandshakeServerProof,
   parseHealthObject,
   parseResponseHeader,
@@ -208,6 +209,29 @@ export class BrokerClient {
     // is one outcome to the caller.
     this.emittedThisCall = false;
 
+    // §4.5's kind/item-count agreement, refused LOCALLY and before a connection is opened.
+    //
+    // The bound is shared with the receive-side parser rather than restated here, so the two
+    // cannot drift (see `itemCountViolation`). Three properties, each deliberate:
+    //
+    // 1. **A caller error is never connection-fatal.** Without this check an over-length
+    //    batch reaches `encodeRequestFrame`, which throws past §4.6's 2 MiB cap; `exchange`
+    //    catches that throw and calls `drop`, which resolves EVERY outstanding waiter on the
+    //    connection as `lost`. One caller's mistake would fail other callers' in-flight work.
+    //    §4.6 reserves that handling for a frame that cannot be completed mid-stream, and
+    //    gives an ordinary caller bug `invalid_request` — *"all-null; **never** resend."*
+    // 2. **Before `ensureConnected`, not after.** A malformed call should not cause discovery,
+    //    an election, or a supervisor spawn. It also fixes which event the caller sees: the
+    //    latch in `emitOnce` keeps the FIRST reason, so checking here reports the specific
+    //    `invalid_request` rather than whatever the connection attempt happened to produce.
+    // 3. **`request.texts.length`, not the truncated array.** Truncation changes each item's
+    //    length, never the item count, so the check is identical either side of it — and
+    //    doing it first is what keeps a caller bug off the connection path entirely.
+    if (itemCountViolation(request.kind, request.texts.length) !== null) {
+      this.emitOnce('invalid_request');
+      return allNull();
+    }
+
     const connection = await this.ensureConnected();
     if (connection === null) return allNull();
 
@@ -236,6 +260,45 @@ export class BrokerClient {
         texts,
       });
     } catch {
+      this.emitOnce('invalid_request');
+      return allNull();
+    }
+
+    // §4.6's 2 MiB request cap, asked BEFORE the write rather than discovered inside it.
+    //
+    // `encodeRequestFrame` enforces the same cap with the same predicate, but it enforces it
+    // by throwing — and on this path a throw is connection-fatal (see the item-count note
+    // above). Asking first turns the same condition into one correlatable `invalid_request`
+    // that costs no other caller their in-flight request.
+    //
+    // **This branch is MEASURED UNREACHABLE through a connected client, and is kept anyway
+    // because §4.6 is normative: *"Both sides enforce both caps."*** The writer-side half of
+    // that sentence is this line.
+    //
+    // Three live bounds close every route to it, and the arithmetic is asserted by the
+    // `DERIVATION` arm in `embedding-broker-request-validation.test.ts` rather than trusted:
+    //   - §4.5 truncates every item to 2,048 UTF-16 code units (`MAX_TEXT_CHARS`);
+    //   - the item check above caps a batch at 128 (`MAX_BATCH_ITEMS`);
+    //   - `executionProfile` is the one caller-supplied field that could inflate the
+    //     envelope, and it cannot: the client only reaches this line on a connection whose
+    //     health frame carried an exact-equal profile, and a health frame is itself capped at
+    //     8,192 bytes (`RESPONSE_HEADER_MAX_BYTES`). A profile large enough to matter here
+    //     cannot be published, so the handshake refuses long before a request is built.
+    // Worst case reachable while connected is 128 × 2,048 × 6 + 8,192 + envelope ≈ 1,581,256
+    // bytes against a 2,097,152 cap — 515,896 bytes of headroom.
+    //
+    // **So no behavioural arm drives this branch, and none is claimed.** An earlier revision
+    // of this comment asserted that an oversized-profile arm tested it; that arm cannot
+    // exist, because such a client is refused at `onHealth` with `refused_profile` and never
+    // reaches the request path. What IS tested is the pair that makes the branch correct when
+    // a future change opens a route to it: `requestFrameFits` agrees with `encodeRequestFrame`
+    // exactly, at the cap and one byte past it.
+    //
+    // The residual failure it retires is specific: raising `MAX_BATCH_ITEMS`/`MAX_TEXT_CHARS`,
+    // or regressing the item check above, would otherwise turn a caller bug back into a
+    // connection-fatal encoder throw. The `DERIVATION` arm fails first and loudly if the
+    // arithmetic stops holding; this line is what keeps the failure correlatable if it does.
+    if (!requestFrameFits(json)) {
       this.emitOnce('invalid_request');
       return allNull();
     }

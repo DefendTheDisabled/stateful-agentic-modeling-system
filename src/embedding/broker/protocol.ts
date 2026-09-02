@@ -125,6 +125,35 @@ const EMBEDDING_REQUEST_KEYS = [
   'serviceClass', 'texts',
 ] as const;
 
+/**
+ * §4.5's kind/item-count agreement, stated **once** and used in both directions.
+ *
+ * §4.5: *"`texts` holds exactly 1 item for `query` and `document`, and 1–128 items for
+ * `document_batch`"*, and *"Strict parsing rejects … any disagreement between `kind` and the
+ * length of `texts`."*
+ *
+ * **Why this is a shared function rather than two copies.** The receiving side has always
+ * enforced this ({@link parseEmbeddingRequestBytes}); the *sending* side never did, so an
+ * over-length batch reached {@link encodeRequestFrame}, whose throw is connection-fatal —
+ * failing every other outstanding request on the connection instead of yielding one
+ * correlatable `invalid_request`. Adding the check to the client as a second copy of the
+ * bound is how the two silently drift: raise `MAX_BATCH_ITEMS` in one place and the guard
+ * stops guarding while every test stays green. One definition cannot drift from itself.
+ *
+ * Returns the rejection detail, or `null` when the pair is legal. A string-or-null return is
+ * deliberate over a boolean: the receive-side rejection message is part of a wire-visible
+ * contract that already existed, and re-deriving it at the call site would reintroduce the
+ * duplication this function removes.
+ */
+export function itemCountViolation(kind: RequestKind, itemCount: number): string | null {
+  if (kind === 'document_batch') {
+    return itemCount < 1 || itemCount > MAX_BATCH_ITEMS
+      ? `document_batch requires 1-${MAX_BATCH_ITEMS} texts`
+      : null;
+  }
+  return itemCount === 1 ? null : `${kind} requires exactly 1 text`;
+}
+
 export interface SuccessHeader {
   readonly protocolVersion: string;
   readonly requestId: string;
@@ -368,11 +397,8 @@ export function parseEmbeddingRequest(json: string): ParseResult<EmbeddingReques
 
   // §4.5: any disagreement between `kind` and the length of `texts` is a rejection.
   const k = kind as RequestKind;
-  if (k === 'document_batch') {
-    if (texts.length < 1 || texts.length > MAX_BATCH_ITEMS) return reject('document_batch requires 1-128 texts');
-  } else if (texts.length !== 1) {
-    return reject(`${k} requires exactly 1 text`);
-  }
+  const countViolation = itemCountViolation(k, texts.length);
+  if (countViolation !== null) return reject(countViolation);
 
   return {
     ok: true,
