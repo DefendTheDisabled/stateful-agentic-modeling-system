@@ -100,13 +100,17 @@ while (!done) {
     for (const line of lines) {
       const [cmd, a, b] = line.split(/\\s+/);
       if (cmd === 'mkworker') {
-        const res = await backend.beginWorkerGeneration({
-          executablePath: process.execPath,
-          arguments: [path.join(root, 'worker.mjs'), root, a],
-          workingDirectory: path.join(root, 'run'),
-          environment: { SystemRoot: process.env.SystemRoot ?? '' },
+        const spawnedAfterMs = Date.now();
+        const child = Bun.spawn([process.execPath, path.join(root, 'worker.mjs'), root, a], {
+          cwd: path.join(root, 'run'),
+          env: { SystemRoot: process.env.SystemRoot ?? '' },
+          stdin: 'pipe', stdout: 'pipe', stderr: 'pipe',
         });
-        if (!res.ok) { ev({ event: 'mkworker_failed', tag: a, failure: res.failure }); continue; }
+        const res = await backend.adoptWorkerGeneration({ processId: child.pid, spawnedAfterMs });
+        if (!res.ok) {
+          try { child.kill(); } catch (e) { void e; }
+          ev({ event: 'mkworker_failed', tag: a, failure: res.failure }); continue;
+        }
         workers.set(a, res.value);
         const selfId = await backend.readProcessIdentity(process.pid);
         const inInner = await backend.containsProcess(res.value, res.value.worker);

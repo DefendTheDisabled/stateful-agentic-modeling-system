@@ -1,0 +1,749 @@
+/**
+ * CP-063 Stage A — the production `WorkerHost`: the gated worker start, and the bridge from
+ * a custodied process to the §4.8a protocol channel.
+ *
+ * Authored: Partner-Opus 2026-09-02 (CP-063 Rev 37 + the Rev-38 dispositions this pass
+ * records, Stage-A pass 8).
+ * Frozen by: §4.8 steps 5–7, §4.8a (transport and the `go` gate), §4.10 (crash, hang,
+ * custody deadline, GPU posture), §4.11.1a steps 7–10 (the two-level topology and the
+ * assignment readbacks), §4.11.2 (a setter's return value is not evidence).
+ *
+ * ## Why this is a module of its own, and not `supervisor.ts`
+ *
+ * §7.2a names `supervisor.ts` as the default owner and permits a split *"only if source
+ * demonstrates a structural need and the landed revision records the resulting 21-module
+ * count."* The need is structural and there are three parts to it:
+ *
+ * 1. **`supervisor.ts` must not acquire a static binding import.** The host needs a
+ *    `CustodyBackend`, and the only implementation `dlopen`s kernel32 at module scope. Put
+ *    the wiring in `supervisor.ts` and every test that constructs a `Supervisor` loads FFI,
+ *    and the module stops importing on a non-Windows host. Here the backend arrives as the
+ *    *interface*, so this file is platform-neutral like every other consumer of it.
+ * 2. **The purity boundary stays legible.** §9.1 items 7/21 are about a closure. A host that
+ *    lives inside `supervisor.ts` makes "what did the supervisor's closure grow?" a question
+ *    about a diff rather than about a file. As a module it is one edge, and the purity suite
+ *    asserts that edge exists rather than inferring it.
+ * 3. **The existing stub hosts must keep working.** `account-boundary` and `producer-census`
+ *    inject their own `WorkerHost`s precisely so §9.1 item 9's behavioural arms can run a
+ *    live verifier on a real pipe with **no** model process. A production host inside
+ *    `supervisor.ts` would sit in the same file as the seam it is supposed to be one
+ *    implementation of.
+ *
+ * This file imports `worker-transport.ts`, the custody backend **interface**, `launch.ts`,
+ * `protocol.ts`, `constants.ts` and the `WorkerHost` types — and **never `worker.ts`**,
+ * which would drag CP-062's health carrier and the governed resolver into the supervisor's
+ * closure and fail items 7/21 outright.
+ *
+ * ## The gated start (§4.11.1a steps 8–10), and what replaced suspension
+ *
+ * Rev 36 spawned the worker **suspended** so no descendant could exist before the nesting
+ * did. Pass 6 measured that this cannot coexist with §4.8a's inherited-stdio transport: the
+ * custody spawn passes a zeroed `STARTUPINFOW` with `bInheritHandles = 0`, so a
+ * custody-spawned worker has no stdio and its READY frame reaches nothing (evidence §21.2).
+ *
+ * Rev 37 swaps the mechanism and keeps the invariant:
+ *
+ *     Bun.spawn (piped stdio)  →  adopt into a FRESH inner job  →  readbacks  →  `go`
+ *
+ * Between spawn and `go` the worker performs no application work at all, and that is not a
+ * convention: `tests/static/embedding-broker-worker-quiescence.test.ts` proves over
+ * `worker.ts`'s whole import closure that no process-creation API is reachable from it. So
+ * the descendant window `CREATE_SUSPENDED` existed to close is closed by quiescence, and
+ * **every worker descendant is born inside the inner job** — which is what keeps
+ * "`readJobProcessIds` → zero" a sound proof of *descendant* death rather than a statement
+ * about the direct child.
+ *
+ * The residual is explicit (§4.8a): this invariant rests on a protocol gate plus a static
+ * check over code we own, rather than on kernel suspension of the worker itself.
+ *
+ * ## Three readbacks, and what each one actually discriminates
+ *
+ * §4.11.2 is categorical that *"a setter's return value is not evidence"*, so nothing here
+ * trusts an assignment's return. But the readbacks are not interchangeable, and describing
+ * them as one check would overclaim:
+ *
+ * - **worker-in-inner TRUE** — the assignment took effect at all.
+ * - **supervisor-in-inner FALSE** — the property that makes selective termination *safe*.
+ *   Lose it and `TerminateJobObject(inner)` kills the supervisor too, silently restoring the
+ *   single-job design §4.11.1a replaced. This is the one an incorrect implementation loses
+ *   without any test noticing.
+ * - **worker-in-OUTER TRUE** — the identity check. Adoption addresses a **PID**, and a PID
+ *   is not an identity. §4.11.1a puts our child in the outer job from birth by automatic
+ *   association, so outer membership separates *a descendant of this supervisor* from any
+ *   foreign process that might hold the PID. The backend's start-time window rejects a
+ *   *pre-existing* process; only this rejects a *freshly recycled* one.
+ *
+ * The first two are re-asked here even though `adoptWorkerGeneration` already asserted them
+ * internally. That is deliberate rather than redundant: `containsProcess` was widened at
+ * step 2 specifically so a caller can **re-ask the OS at assertion time** instead of
+ * accepting a boolean the implementation recorded during construction — which would let the
+ * implementation grade its own homework.
+ *
+ * ## Fail closed, and who kills what
+ *
+ * Assignment or any readback failing means: kill the child **by the handle we hold**, record
+ * a nesting failure, start no model work, return no custody object (§4.11.1a step 10). The
+ * child is inside the outer job from birth, so even a kill that raced would leave it
+ * contained by outer kill-on-close. `adoptWorkerGeneration` deliberately does **not**
+ * terminate on failure — the caller created the process and owns that decision — so the kill
+ * lives here, once, at the one site that holds the `Bun.spawn` handle.
+ */
+
+import {
+  EXIT_TERMINAL_GUARD,
+  EXIT_WORKER_CLEAN,
+  SUPERVISOR_CUSTODY_DEADLINE_MS,
+  TREE_TERMINATION_EXIT_CODE,
+} from './constants.js';
+import type {
+  CustodyBackend,
+  ProcessIdentity,
+  TreeAddress,
+  WorkerGenerationCustody,
+} from './custody-backend.js';
+import type { ComparedCore } from './execution-profile.js';
+import { FramingError, encodeRequestFrame, type ByteSink, type DecodedFrame } from './framing.js';
+import { buildBrokerLaunchSpec } from './launch.js';
+import {
+  MAX_TEXT_CHARS,
+  PROTOCOL_VERSION,
+  decodeVectorPayload,
+  encodeEmbeddingRequest,
+  encodeWorkerRelease,
+  generateNonce,
+  parseResponseHeader,
+  type EmbeddingRequest,
+  type RequestKind,
+  type WorkerState,
+} from './protocol.js';
+import type { WorkerDispatchOutcome, WorkerHost } from './supervisor.js';
+import { FramedChannel, type ReadableByteSource } from './worker-transport.js';
+
+/* ------------------------------------------------------------------------- */
+/* The worker's READY frame, structurally rather than by import               */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * READY's shape, declared here rather than imported from `worker.ts`.
+ *
+ * Importing the type would import the module, and `worker.ts` is a **forbidden source** for
+ * the supervisor closure (§9.1 item 7): it statically reaches CP-062's health carrier and
+ * the realm guard. A `import type` is erased at runtime but is still an edge the purity
+ * walker traverses, so it would fail the static half of item 7 — correctly.
+ *
+ * The duplication is bounded and deliberate, and the wire is the contract either way: §4.8a
+ * pins this frame, and the host validates every field it consumes rather than trusting the
+ * declaration to match.
+ */
+export interface WorkerReadyFacts {
+  readonly status: 'ready';
+  readonly executionProfile: ComparedCore;
+  readonly canonicalProfile: string;
+  readonly runtimeFacts: unknown;
+}
+
+/** The worker's READY status literal, duplicated for the same reason as the type above. */
+const WORKER_READY = 'ready';
+
+/* ------------------------------------------------------------------------- */
+/* Diagnostics — content-free (§4.1, §9.1 item 10)                            */
+/* ------------------------------------------------------------------------- */
+
+export type WorkerHostDiagnostic =
+  | 'worker_spawned'
+  | 'worker_adopted'
+  | 'nesting_failure'
+  | 'outer_membership_unverified'
+  | 'worker_released'
+  | 'worker_ready'
+  | 'worker_ready_timeout'
+  | 'worker_exited'
+  | 'worker_terminated'
+  | 'worker_death_unverified'
+  | 'replacement_bound_reached';
+
+/**
+ * A typed operational fact plus a **bounded, content-free** detail.
+ *
+ * §9.1 item 10 puts text, vectors, token IDs and `T` in the never-log set; §13.1a (J) leaves
+ * the path prohibition in force. Nothing here carries request material, and the detail is a
+ * short mechanism string — never a payload, never a path.
+ */
+export type WorkerHostDiagnosticSink = (event: WorkerHostDiagnostic, detail?: string) => void;
+
+/* ------------------------------------------------------------------------- */
+/* Configuration                                                              */
+/* ------------------------------------------------------------------------- */
+
+export interface WorkerHostConfig {
+  /** Absolute path of `worker.ts`. Named rather than derived so a fixture can point at the
+   *  same entry the production supervisor uses without this module resolving paths. */
+  readonly workerEntry: string;
+  /** The fixed safe working directory (§4.8 step 4). */
+  readonly workingDirectory: string;
+  /** The explicit model-cache/artifact root (§4.8 step 4). */
+  readonly cacheRoot: string;
+  readonly interpreterPath?: string;
+  /**
+   * The child's environment.
+   *
+   * Production leaves this undefined and `launch.ts`'s allowlist applies. **Every Stage-A
+   * real-process fixture supplies `buildCurrentIsolatedChildEnvironment()` instead** (§7.2a):
+   * `XDG_CACHE_HOME` is a PROTECTED_ENV_KEY, so a child built through the production helper
+   * would face an empty cache and download ~131 MB.
+   */
+  readonly environment?: Readonly<Record<string, string>>;
+  /** §4.8 step 7's READY deadline. */
+  readonly readyDeadlineMs?: number;
+  /** §4.10's bounded replacement. Exceeding it publishes unavailable and stops replacing. */
+  readonly replacementBound?: number;
+  readonly custodyDeadlineMs?: number;
+}
+
+/** The process-creation seam. Production is `Bun.spawn`; a fixture substitutes to drive the
+ *  fail-closed arms without needing a process that fails to be adoptable on demand. */
+export interface SpawnedChild {
+  readonly pid: number;
+  readonly stdin: { write(chunk: Uint8Array): number; flush(): number | Promise<number>; end(): void };
+  readonly stdout: ReadableStream<Uint8Array>;
+  readonly stderr: ReadableStream<Uint8Array>;
+  readonly exited: Promise<number>;
+  readonly exitCode: number | null;
+  kill(code?: number): void;
+}
+
+export type SpawnWorkerFn = (params: {
+  readonly commandLine: readonly string[];
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string>>;
+}) => SpawnedChild;
+
+export interface WorkerHostDependencies {
+  readonly custody: CustodyBackend;
+  /**
+   * The OUTER tree this supervisor lives in, for the identity readback.
+   *
+   * `null` means *"no outer tree to verify against"* and is a **test seam, not a
+   * production shape**: a supervisor started through §4.11.1a always has one. When it is
+   * null the check is skipped and `outer_membership_unverified` is emitted, so a skipped
+   * identity check can never read as a passed one (§13.5.2 — a check that never ran is not
+   * a negative result).
+   */
+  readonly outerTree: TreeAddress | null;
+  /** This supervisor's own identity, for the supervisor-not-in-inner assertion. */
+  readonly supervisorIdentity: ProcessIdentity;
+  readonly nowMs: () => number;
+  readonly diagnostic?: WorkerHostDiagnosticSink;
+  readonly spawn?: SpawnWorkerFn;
+}
+
+/* ------------------------------------------------------------------------- */
+/* stdio adapters — Bun's shapes are not Node's, and the difference is real   */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Adapt Bun's `FileSink` to §4.6's {@link ByteSink}.
+ *
+ * **The backpressure story is stated rather than implied, because the interface promises a
+ * handshake this sink does not have.** Node's `Writable.write()` returns `false` when its
+ * buffer is full and later emits `drain`; `writeFrame` is built on exactly that. Bun's
+ * `FileSink` has neither — `write()` returns the byte count it buffered and there is no
+ * `drain` event to subscribe to.
+ *
+ * So `write()` reports `true` (the sink accepted the bytes) and `once('drain')` is never
+ * invoked. That is not a silent weakening: it is what the transport has always done. The
+ * fixture has written frames this way through A1's bitwise parity and the §8.3 transport
+ * proof, **including a 393,216-byte payload round-trip**, so buffering-without-drain is a
+ * measured property of this boundary rather than an assumption. Recorded for Rev 38 so
+ * §4.8a's "identical discipline to §4.6" is read with this one exception visible.
+ *
+ * `flush()` is called and its result deliberately ignored: it may return a promise, and
+ * awaiting it inside a synchronous `write()` is impossible. Ordering is preserved by the
+ * sink itself, which is the property frames actually depend on.
+ */
+function fileSinkAsByteSink(stdin: SpawnedChild['stdin']): ByteSink {
+  return {
+    write(chunk: Uint8Array): boolean {
+      stdin.write(chunk);
+      void stdin.flush();
+      return true;
+    },
+    once(_event: 'drain', _listener: () => void): unknown {
+      // No drain event exists on this sink; see the note above. Returning without
+      // subscribing is correct precisely because `write` never reports `false`.
+      return undefined;
+    },
+  };
+}
+
+/**
+ * Adapt a `ReadableStream` to {@link ReadableByteSource}.
+ *
+ * `FramedChannel`'s constructor subscribes synchronously, so the pump must not start until
+ * it has. {@link PumpedSource.start} is therefore explicit rather than implicit — an
+ * auto-starting pump would race the constructor and drop the first chunk, and the symptom
+ * would be a READY frame that never arrives.
+ */
+class PumpedSource implements ReadableByteSource {
+  private readonly onData: Array<(chunk: Uint8Array) => void> = [];
+  private readonly onEnd: Array<() => void> = [];
+  private started = false;
+
+  constructor(private readonly stream: ReadableStream<Uint8Array>) {}
+
+  on(event: 'data' | 'end' | 'close', listener: ((chunk: Uint8Array) => void) & (() => void)): unknown {
+    if (event === 'data') this.onData.push(listener);
+    else this.onEnd.push(listener);
+    return this;
+  }
+
+  start(): void {
+    if (this.started) return;
+    this.started = true;
+    void (async () => {
+      const reader = this.stream.getReader();
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value !== undefined) for (const l of this.onData) l(value);
+        }
+      } catch {
+        // A read error is a closed channel for our purposes; the close handlers below
+        // resolve outstanding work rather than leaving it awaiting (§4.8a).
+      }
+      // `FramedChannel` treats 'end' and 'close' identically and guards re-entry, so one
+      // notification is enough and a second would be harmless.
+      for (const l of this.onEnd) l();
+    })();
+  }
+}
+
+/* ------------------------------------------------------------------------- */
+/* The host                                                                   */
+/* ------------------------------------------------------------------------- */
+
+interface Generation {
+  readonly id: string;
+  readonly child: SpawnedChild;
+  readonly custody: WorkerGenerationCustody;
+  readonly channel: FramedChannel;
+  profile: ComparedCore | null;
+  canonicalProfile: string | null;
+  runtimeFacts: unknown;
+  state: WorkerState;
+  /** Set when the worker exits, so a dispatch after death fails fast rather than hanging. */
+  dead: boolean;
+  exitCode: number | null;
+}
+
+interface Waiter {
+  resolve(outcome: WorkerDispatchOutcome): void;
+}
+
+export class BrokerWorkerHost implements WorkerHost {
+  private readonly config: WorkerHostConfig;
+  private readonly deps: WorkerHostDependencies;
+
+  private generationState: Generation | null = null;
+  private starting: Promise<void> | null = null;
+  private replacements = 0;
+  private stopped = false;
+
+  private readonly waiters = new Map<string, Waiter>();
+  private requestCounter = 0;
+
+  constructor(config: WorkerHostConfig, deps: WorkerHostDependencies) {
+    this.config = config;
+    this.deps = deps;
+  }
+
+  /* ----------------------------------------------------------------------- */
+  /* The supervisor's view                                                    */
+  /* ----------------------------------------------------------------------- */
+
+  state(): WorkerState {
+    const g = this.generationState;
+    if (g === null || g.dead) return 'starting';
+    return g.state;
+  }
+
+  generation(): string | null {
+    const g = this.generationState;
+    return g === null || g.dead ? null : g.id;
+  }
+
+  executionProfile(): ComparedCore | null {
+    const g = this.generationState;
+    return g === null || g.state !== 'ready' ? null : g.profile;
+  }
+
+  runtimeFacts(): unknown | null {
+    const g = this.generationState;
+    return g === null || g.state !== 'ready' ? null : g.runtimeFacts;
+  }
+
+  /* ----------------------------------------------------------------------- */
+  /* §4.8 step 2 — start on first request, and only once                      */
+  /* ----------------------------------------------------------------------- */
+
+  /**
+   * Ensure a ready worker exists, starting one if necessary.
+   *
+   * **Concurrent callers converge on one start.** §4.8's whole premise is that competing
+   * demand produces one model owner, and the in-process form of that is this promise latch:
+   * two requests arriving during a five-second model load must await the same start, not
+   * race two `Bun.spawn` calls into two inner jobs.
+   */
+  async ensureStarted(): Promise<void> {
+    if (this.stopped) throw new Error('worker host stopped');
+    const g = this.generationState;
+    if (g !== null && !g.dead && g.state === 'ready') return;
+    if (this.starting !== null) return this.starting;
+
+    const bound = this.config.replacementBound ?? 3;
+    if (this.replacements > bound) {
+      this.emit('replacement_bound_reached', `bound=${bound}`);
+      throw new Error('worker replacement bound reached');
+    }
+
+    this.starting = this.startGeneration().finally(() => { this.starting = null; });
+    return this.starting;
+  }
+
+  private async startGeneration(): Promise<void> {
+    const spec = buildBrokerLaunchSpec({
+      scriptPath: this.config.workerEntry,
+      workingDirectory: this.config.workingDirectory,
+      cacheRoot: this.config.cacheRoot,
+      interpreterPath: this.config.interpreterPath,
+    });
+    if (!spec.ok) throw new Error(`worker launch spec: ${spec.reason}`);
+
+    const env = this.config.environment ?? spec.spec.environment;
+    const argv = [spec.spec.interpreter, '--conditions=browser', this.config.workerEntry];
+
+    // ---- 8. spawn, piped. The child is in the OUTER job from birth (§4.11.1a). ---------
+    //
+    // `spawnedAfterMs` is read BEFORE creation, because it is the lower bound the backend
+    // compares the adopted process's creation time against.
+    const spawnedAfterMs = Date.now();
+    const spawn = this.deps.spawn ?? defaultSpawn;
+    const child = spawn({ commandLine: argv, cwd: this.config.workingDirectory, env });
+    this.emit('worker_spawned', `pid=${child.pid}`);
+
+    // Kill by the handle we hold. Used by every fail-closed path below (§4.11.1a step 10).
+    const killChild = (why: string): void => {
+      this.emit('nesting_failure', why);
+      try { child.kill(); } catch { /* already gone; the outer job still contains it */ }
+    };
+
+    // ---- 9. adopt into a FRESH inner job, then read the membership back ----------------
+    const adopted = await this.deps.custody.adoptWorkerGeneration({
+      processId: child.pid,
+      spawnedAfterMs,
+    });
+    if (!adopted.ok) {
+      killChild(`adopt failed: ${adopted.failure.reason}`);
+      throw new Error(`worker adoption failed: ${adopted.failure.reason}`);
+    }
+    const custody = adopted.value;
+    this.emit('worker_adopted', `pid=${child.pid}`);
+
+    // Re-ask the OS rather than trusting the backend's internal assertion. `containsProcess`
+    // was widened for exactly this (custody-backend.ts): a boolean the implementation
+    // recorded during construction would let it grade its own homework.
+    const verified = await this.verifyMembership(custody);
+    if (verified !== null) {
+      killChild(verified);
+      await custody.dispose();
+      throw new Error(`worker nesting assertion failed: ${verified}`);
+    }
+
+    // ---- 10. only now, `go` ------------------------------------------------------------
+    const id = generateNonce(); // 32 lowercase hex — the pinned `workerGeneration` shape.
+    const sink = fileSinkAsByteSink(child.stdin);
+    const source = new PumpedSource(child.stdout);
+
+    const generation: Generation = {
+      id, child, custody,
+      channel: new FramedChannel('response', source, sink, {
+        onFrame: (frame) => { this.onWorkerFrame(frame); },
+        onFatal: (error: FramingError) => { this.onWorkerGone(`framing fatal: ${error.reason}`); },
+        onClose: () => { this.onWorkerGone('worker closed the channel'); },
+      }),
+      profile: null, canonicalProfile: null, runtimeFacts: null,
+      state: 'starting', dead: false, exitCode: null,
+    };
+    this.generationState = generation;
+    source.start();
+
+    void child.exited.then((code) => {
+      generation.exitCode = code;
+      this.emit('worker_exited', `code=${code}`);
+      this.onWorkerGone(code === EXIT_TERMINAL_GUARD ? 'terminal_guard' : `exit ${code}`);
+    });
+
+    await generation.channel.send(encodeRequestFrameFor(encodeWorkerRelease(id)));
+    this.emit('worker_released', `generation=${id}`);
+
+    // ---- READY (§4.8 step 7) ------------------------------------------------------------
+    await this.awaitReady(generation);
+  }
+
+  /**
+   * The three membership predicates of §4.11.1a step 9 plus the identity readback.
+   *
+   * Returns `null` when all hold, or a short mechanism string naming the first that did not.
+   */
+  private async verifyMembership(custody: WorkerGenerationCustody): Promise<string | null> {
+    const workerIn = await this.deps.custody.containsProcess(custody, custody.worker);
+    if (!workerIn.ok || workerIn.value !== true) return 'worker is not a member of the inner job';
+
+    const supervisorIn = await this.deps.custody.containsProcess(custody, this.deps.supervisorIdentity);
+    if (!supervisorIn.ok || supervisorIn.value !== false) return 'supervisor is a member of the inner job';
+
+    const outer = this.deps.outerTree;
+    if (outer === null) {
+      // Never silently. A skipped identity check must be visible as skipped.
+      this.emit('outer_membership_unverified', 'no outer tree supplied');
+      return null;
+    }
+    const workerInOuter = await this.deps.custody.containsProcess(outer, custody.worker);
+    if (!workerInOuter.ok || workerInOuter.value !== true) {
+      return 'adopted process is not a member of this supervisor\'s outer job';
+    }
+    return null;
+  }
+
+  private async awaitReady(generation: Generation): Promise<void> {
+    const deadlineMs = this.config.readyDeadlineMs ?? 180_000;
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.emit('worker_ready_timeout', `after=${deadlineMs}ms`);
+        reject(new Error(`worker READY timeout after ${deadlineMs} ms`));
+      }, deadlineMs);
+      (timer as unknown as { unref?: () => void }).unref?.();
+      this.readyResolve = () => { clearTimeout(timer); resolve(); };
+      this.readyReject = (e) => { clearTimeout(timer); reject(e); };
+      void generation.child.exited.then(() => {
+        if (generation.state !== 'ready') {
+          clearTimeout(timer);
+          reject(new Error(`worker exited with code ${generation.exitCode} before READY`));
+        }
+      });
+    });
+  }
+
+  private readyResolve: (() => void) | null = null;
+  private readyReject: ((e: Error) => void) | null = null;
+
+  /* ----------------------------------------------------------------------- */
+  /* Frames from the worker                                                   */
+  /* ----------------------------------------------------------------------- */
+
+  private onWorkerFrame(frame: DecodedFrame): void {
+    const generation = this.generationState;
+    if (generation === null) return;
+
+    // READY is parsed with `JSON.parse`, not `parseResponseHeader`. It is a provisional
+    // worker→supervisor report whose `status` is `ready`, outside the pinned `ok | error`
+    // union, so the pinned parser correctly rejects it. Routing READY through that parser
+    // would force a fake status onto the wire or loosen a schema A1 depends on.
+    let header: Record<string, unknown>;
+    try {
+      header = JSON.parse(frame.json) as Record<string, unknown>;
+    } catch {
+      this.onWorkerGone('worker emitted an unparseable header');
+      return;
+    }
+
+    if (header.status === WORKER_READY) {
+      const facts = header as unknown as WorkerReadyFacts;
+      generation.profile = facts.executionProfile;
+      generation.canonicalProfile = facts.canonicalProfile;
+      generation.runtimeFacts = facts.runtimeFacts;
+      generation.state = 'ready';
+      this.emit('worker_ready', `generation=${generation.id}`);
+      this.readyResolve?.();
+      this.readyResolve = null; this.readyReject = null;
+      return;
+    }
+
+    const parsed = parseResponseHeader(frame.json);
+    if (!parsed.ok) { this.onWorkerGone('worker emitted an invalid response header'); return; }
+
+    const waiter = this.waiters.get(parsed.value.requestId);
+    // A late response for a retired id is discarded (§9.1 item 4), not an error.
+    if (waiter === undefined) return;
+    this.waiters.delete(parsed.value.requestId);
+
+    if (parsed.value.status === 'error') {
+      // §4.6 draws the distinction the queue does not: `model_unavailable` is a *live, ready*
+      // worker whose provider produced no vector — not a death, and not `unavailable`.
+      waiter.resolve(parsed.value.reason === 'model_unavailable'
+        ? { status: 'model_unavailable' }
+        : { status: 'worker_failed', detail: parsed.value.reason });
+      return;
+    }
+
+    const vectors = decodeVectorPayload(
+      frame.payload ?? new Uint8Array(0), parsed.value.itemCount, parsed.value.dimensions);
+    if (!vectors.ok) { waiter.resolve({ status: 'worker_failed', detail: 'payload decode failed' }); return; }
+    waiter.resolve({ status: 'ok', vectors: vectors.value });
+  }
+
+  /**
+   * The worker is gone, by any route: exit, framing fatal, or channel close.
+   *
+   * §4.8a: *"If the worker exits while requests are outstanding, the supervisor resolves
+   * every one of them as `worker_failed` rather than waiting on a channel that will never
+   * answer."* Idempotent, because all three routes can fire for one death.
+   */
+  private onWorkerGone(detail: string): void {
+    const generation = this.generationState;
+    if (generation !== null) {
+      if (generation.dead) return;
+      generation.dead = true;
+      generation.state = 'starting';
+    }
+    for (const [, waiter] of this.waiters) waiter.resolve({ status: 'worker_failed', detail });
+    this.waiters.clear();
+    this.readyReject?.(new Error(`worker unavailable: ${detail}`));
+    this.readyResolve = null; this.readyReject = null;
+  }
+
+  /* ----------------------------------------------------------------------- */
+  /* Dispatch (§4.8a — one in flight at a time, bounded by the supervisor)    */
+  /* ----------------------------------------------------------------------- */
+
+  async dispatch(params: {
+    readonly texts: readonly string[];
+    readonly kind: RequestKind;
+  }): Promise<WorkerDispatchOutcome> {
+    try {
+      await this.ensureStarted();
+    } catch (error) {
+      return { status: 'worker_failed', detail: (error as Error).message };
+    }
+
+    const generation = this.generationState;
+    if (generation === null || generation.dead || generation.profile === null) {
+      return { status: 'worker_failed', detail: 'no ready worker' };
+    }
+
+    this.requestCounter += 1;
+    const requestId = `h${this.requestCounter}`;
+    const request: EmbeddingRequest = {
+      protocolVersion: PROTOCOL_VERSION,
+      requestId,
+      executionProfile: generation.profile,
+      kind: params.kind,
+      // The worker does not act on `serviceClass`; class-aware scheduling is the
+      // supervisor's queue (§5), which has already selected this dispatch.
+      serviceClass: 'foreground',
+      remainingBudgetMs: 60_000,
+      // §4.5 relocates truncation to the CLIENT. The supervisor is the worker's client on
+      // this boundary, so an over-length item is truncated here rather than rejected by the
+      // worker — which would surface as `invalid_request` for text a caller already sent.
+      texts: params.texts.map((t) => (t.length > MAX_TEXT_CHARS ? t.substring(0, MAX_TEXT_CHARS) : t)),
+    };
+
+    const outcome = new Promise<WorkerDispatchOutcome>((resolve) => {
+      this.waiters.set(requestId, { resolve });
+    });
+
+    try {
+      await generation.channel.send(encodeRequestFrameFor(encodeEmbeddingRequest(request)));
+    } catch (error) {
+      this.waiters.delete(requestId);
+      return { status: 'worker_failed', detail: `write failed: ${(error as Error).message}` };
+    }
+    return outcome;
+  }
+
+  /* ----------------------------------------------------------------------- */
+  /* Termination (§4.10, DD-10)                                               */
+  /* ----------------------------------------------------------------------- */
+
+  /**
+   * Terminate the worker tree **by its inner job** and verify every descendant dead.
+   *
+   * `deathVerified` is kept distinct from `terminated` because §4.11.2 forbids treating a
+   * setter's success as evidence and DD-10 forbids replacing on unverified death. Collapsing
+   * them would let an unverified death license a replacement — the two-live-model-owners
+   * case §4.11.3 exists to prevent.
+   */
+  async terminate(): Promise<{ readonly terminated: boolean; readonly deathVerified: boolean }> {
+    const generation = this.generationState;
+    if (generation === null) return { terminated: false, deathVerified: false };
+
+    const result = await generation.custody.terminate(TREE_TERMINATION_EXIT_CODE);
+    generation.dead = true;
+    generation.state = 'starting';
+
+    const deathVerified = result.ok;
+    if (deathVerified) this.emit('worker_terminated', `generation=${generation.id}`);
+    else this.emit('worker_death_unverified', result.failure.reason);
+
+    this.onWorkerGone('worker terminated at the custody deadline');
+    await generation.custody.dispose();
+    this.generationState = null;
+    this.replacements += 1;
+
+    return { terminated: true, deathVerified };
+  }
+
+  /** §4.9 — release the model allocation and stop. Not a custody event. */
+  async stop(): Promise<void> {
+    this.stopped = true;
+    const generation = this.generationState;
+    if (generation === null) return;
+    try { generation.child.stdin.end(); } catch { /* already gone */ }
+    // Give the worker a moment to exit cleanly, then take the tree regardless: graceful
+    // shutdown is an optimization, not the safety boundary (§4.9).
+    const exited = await Promise.race([
+      generation.child.exited,
+      new Promise<null>((r) => { const t = setTimeout(() => { r(null); }, 2_000); (t as unknown as { unref?: () => void }).unref?.(); }),
+    ]);
+    if (exited === null || exited !== EXIT_WORKER_CLEAN) await this.terminate();
+    else { await generation.custody.dispose(); this.generationState = null; }
+  }
+
+  private emit(event: WorkerHostDiagnostic, detail?: string): void {
+    this.deps.diagnostic?.(event, detail);
+  }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Helpers                                                                    */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * `Bun.spawn` with piped stdio — the transport A1 proved bitwise (§4.8a, evidence §12).
+ *
+ * `stdin`, `stdout` and `stderr` are all piped: stdin and stdout carry the protocol, and
+ * stderr is captured rather than inherited so worker diagnostics can never reach the
+ * supervisor's own stdout.
+ */
+const defaultSpawn: SpawnWorkerFn = ({ commandLine, cwd, env }) =>
+  Bun.spawn(commandLine as string[], {
+    cwd,
+    env: env as Record<string, string>,
+    stdin: 'pipe',
+    stdout: 'pipe',
+    stderr: 'pipe',
+  }) as unknown as SpawnedChild;
+
+/**
+ * Encode one supervisor→worker frame.
+ *
+ * Named rather than inlined so the **direction** is explicit at every call site: everything
+ * the supervisor writes to the worker is a `request` frame, and everything it reads is a
+ * `response` frame — matching `worker.ts`, which reads with `new FrameReader('request')` and
+ * writes `encodeResponseFrame(...)`. Getting the pair backwards produces a reader that
+ * simply never completes a frame, with no error raised on either side.
+ */
+function encodeRequestFrameFor(json: string): Uint8Array {
+  return encodeRequestFrame(json);
+}

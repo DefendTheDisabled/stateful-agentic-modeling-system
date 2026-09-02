@@ -95,10 +95,17 @@ interface ProcessIdentityState {
   startToken: string;
 }
 
+/**
+ * Supervisor-side state for one adopted worker generation.
+ *
+ * **No thread handle, and its absence is the Rev-37 substitution showing through.** The
+ * retired suspended-launch form held one so it could `ResumeThread`; an adopted process is
+ * already running and is released by the `go` frame instead, so there is no thread to
+ * resume and no second handle to leak.
+ */
 interface WorkerCustodyState {
   innerJob: w32.Win32Handle;
   processHandle: w32.Win32Handle;
-  threadHandle: w32.Win32Handle;
   pid: number;
   spent: boolean;
 }
@@ -116,6 +123,25 @@ const succeed = <T>(value: T): CustodyResult<T> => ({ ok: true, value });
 const VERIFIED_OWNERSHIP = { killOnOwnerRelease: 'verified' } as const;
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => { setTimeout(r, ms); });
+
+/**
+ * Tolerance for the adoption start-time window (§4.11.1a step 9, adopt form).
+ *
+ * The caller reads `Date.now()` immediately before creating the process; the OS records the
+ * creation as a `FILETIME`. Those are two different clocks sampled through two different
+ * APIs, and the Windows system-time tick is coarse (~15.6 ms by default), so a correct
+ * child's recorded creation time can legitimately read a little EARLIER than the caller's
+ * pre-spawn reading. A zero-slack comparison would therefore reject correct adoptions
+ * intermittently — a flaky guard, which is worse than none, because the failure would be
+ * blamed on custody rather than on the comparison.
+ *
+ * Deliberately generous. The proposition under test is *"this PID does not name a
+ * long-lived process that was already running"*, and seconds of slack leaves that intact
+ * while removing clock-granularity noise entirely. Tightening it buys no discrimination:
+ * the case it cannot separate — a PID recycled microseconds after our child died — is not
+ * separable by any window, and is answered by outer-job membership instead.
+ */
+const ADOPTION_START_SLACK_MS = 2_000;
 
 /**
  * Arm kill-on-close and **assert it by readback** (§4.11.2).
@@ -276,16 +302,24 @@ export function createWindowsCustodyBackend(): CustodyBackend {
       });
     },
 
-    async beginWorkerGeneration(request: CustodyLaunchRequest): Promise<CustodyResult<WorkerGenerationCustody>> {
+    async adoptWorkerGeneration(params: {
+      readonly processId: number;
+      readonly spawnedAfterMs: number;
+    }): Promise<CustodyResult<WorkerGenerationCustody>> {
       let inner: w32.Win32Handle = w32.NULL_HANDLE;
-      let spawned: w32.SpawnedProcess | undefined;
+      let child: w32.Win32Handle = w32.NULL_HANDLE;
 
+      /**
+       * **Rollback never terminates the adopted process, and that is a contract point
+       * rather than an omission.** The retired launching form created the process, so
+       * killing it on failure was its job. Here the CALLER created it and holds its own
+       * `Bun.spawn` handle; §4.11.1a step 10 assigns the kill to the caller — *"terminate
+       * the child by its process handle, verify it dead, record a nesting failure"*. A
+       * backend that also killed it would race the caller's own kill and make the
+       * fail-closed path's evidence ambiguous about which actor ended the process.
+       */
       const rollback = (): void => {
-        if (spawned) {
-          w32.terminateProcess(spawned.process, 1);
-          w32.closeHandle(spawned.thread);
-          w32.closeHandle(spawned.process);
-        }
+        if (child !== w32.NULL_HANDLE) w32.closeHandle(child);
         if (inner !== w32.NULL_HANDLE) w32.closeHandle(inner);
       };
 
@@ -302,22 +336,56 @@ export function createWindowsCustodyBackend(): CustodyBackend {
         return fail('custody_limit_readback_failed', armed.diagnostic);
       }
 
-      // 8. Spawn suspended so no descendant can be created before the nesting exists.
-      const rendered = renderWin32Launch(request);
-      const spawn = w32.spawnSuspended(rendered.commandLine, rendered.environmentBlock, request.workingDirectory);
-      if (!spawn.ok || !spawn.spawned) {
+      // 8. Open the child. `Bun.spawn` yields a PID, not a handle, and the ordinary opener
+      //    cannot request `PROCESS_SET_QUOTA` — see `openProcessForJobAssignment`.
+      const opened = w32.openProcessForJobAssignment(params.processId);
+      if (opened.handle === w32.NULL_HANDLE) {
         rollback();
-        return fail('launch_failed', `CreateProcessW (${spawn.error})`);
+        return fail('tree_assignment_failed', `OpenProcess/assign (${opened.error})`);
       }
-      spawned = spawn.spawned;
+      child = opened.handle;
+
+      // 8a. The process must still be RUNNING. A handle to an exited process opens fine
+      //     (a terminated process stays open-able while any handle survives), so "the open
+      //     succeeded" is not "there is something to adopt".
+      const live = w32.livenessByHandle(child);
+      if (live.state !== 'alive' || !live.consistent) {
+        rollback();
+        return fail('tree_assignment_failed', `adopted process is not alive (${live.state})`);
+      }
+
+      // 8b. Identity witness, read through THE HANDLE WE ARE ABOUT TO ASSIGN — not by a
+      //     fresh open on the PID, which would witness a different object than the one
+      //     entering the job. Rejects a PID naming a process that predates our spawn.
+      //
+      //     **What this does and does not establish, stated because conflating them would
+      //     overclaim.** It rejects a stale or wrong PID — the ordinary implementation
+      //     error. It does NOT discriminate a PID recycled *after* our own child died,
+      //     whose creation time would also fall inside the window. That discrimination is
+      //     the caller's: §4.11.1a puts our child in the OUTER job from birth, so outer
+      //     membership separates a descendant of this supervisor from any foreign process.
+      const token = w32.processStartTokenFromHandle(child);
+      if (!token.ok || token.token === null) {
+        rollback();
+        return fail('tree_assignment_failed', `GetProcessTimes (${token.error})`);
+      }
+      const startedAtMs = w32.filetimeToEpochMs(token.token);
+      if (startedAtMs === null) {
+        rollback();
+        return fail('identity_mismatch', 'process creation time is not a well-formed FILETIME');
+      }
+      if (startedAtMs < params.spawnedAfterMs - ADOPTION_START_SLACK_MS) {
+        rollback();
+        return fail('identity_mismatch', 'adopted process predates the caller-recorded spawn instant');
+      }
 
       // 9. Assign, then assert BOTH halves of the nesting.
-      const assigned = w32.assignProcessToJob(inner, spawned.process);
+      const assigned = w32.assignProcessToJob(inner, child);
       if (!assigned.ok) {
         rollback();
         return fail('tree_assignment_failed', `AssignProcessToJobObject/inner (${assigned.error})`);
       }
-      const workerIn = w32.isProcessInJob(spawned.process, inner);
+      const workerIn = w32.isProcessInJob(child, inner);
       if (!workerIn.ok || workerIn.inJob !== true) {
         rollback();
         return fail('nesting_assertion_failed', 'worker is not a member of the inner job');
@@ -331,28 +399,14 @@ export function createWindowsCustodyBackend(): CustodyBackend {
         return fail('nesting_assertion_failed', 'supervisor is a member of the inner job');
       }
 
-      // 10. Resume.
-      const prior = w32.resumeThread(spawned.thread);
-      if (prior === 0xffffffff) {
-        rollback();
-        return fail('resume_failed', 'ResumeThread returned -1');
-      }
-
-      const token = w32.processStartToken(spawned.pid);
-      if (!token.ok || token.token === null) {
-        rollback();
-        return fail('launch_failed', `GetProcessTimes (${token.error})`);
-      }
-
       const st: WorkerCustodyState = {
         innerJob: inner,
-        processHandle: spawned.process,
-        threadHandle: spawned.thread,
-        pid: spawned.pid,
+        processHandle: child,
+        pid: params.processId,
         spent: false,
       };
-      const workerPid = spawned.pid;
-      spawned = undefined;
+      const workerPid = params.processId;
+      child = w32.NULL_HANDLE;
       inner = w32.NULL_HANDLE;
 
       const custody = {
@@ -380,7 +434,9 @@ export function createWindowsCustodyBackend(): CustodyBackend {
           return succeed(undefined as void);
         },
         async dispose(): Promise<void> {
-          w32.closeHandle(st.threadHandle);
+          // No thread handle to close: an adopted process was never suspended, so none was
+          // ever opened. Closing the inner job is what disarms this generation's
+          // kill-on-close, so it is closed LAST, after the process handle it governs.
           w32.closeHandle(st.processHandle);
           w32.closeHandle(st.innerJob);
           st.spent = true;

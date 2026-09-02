@@ -119,12 +119,14 @@ import path from 'node:path';
 const [,, root, tag] = process.argv;
 const { createWindowsCustodyBackend } = await import(${JSON.stringify(adapterUrl)});
 const backend = createWindowsCustodyBackend();
-const gen = await backend.beginWorkerGeneration({
-  executablePath: process.execPath,
-  arguments: [path.join(root, 'worker.mjs'), root, tag],
-  workingDirectory: path.join(root, 'run'),
-  environment: { SystemRoot: process.env.SystemRoot ?? '' },
+const spawnedAfterMs = Date.now();
+const child = Bun.spawn([process.execPath, path.join(root, 'worker.mjs'), root, tag], {
+  cwd: path.join(root, 'run'),
+  env: { SystemRoot: process.env.SystemRoot ?? '' },
+  stdin: 'pipe', stdout: 'pipe', stderr: 'pipe',
 });
+const gen = await backend.adoptWorkerGeneration({ processId: child.pid, spawnedAfterMs });
+if (!gen.ok) { try { child.kill(); } catch (e) { void e; } }
 fs.writeFileSync(path.join(root, 'raw', 'sup-' + tag + '.json'), JSON.stringify({
   pid: process.pid,
   workerOk: gen.ok,

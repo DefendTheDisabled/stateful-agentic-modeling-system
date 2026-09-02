@@ -62,6 +62,24 @@ function rel(absolute: string): string {
 /** §9.1 item 7 — the supervisor root. */
 const SUPERVISOR_ROOTS = [join(BROKER, 'supervisor.ts')] as const;
 
+/**
+ * §9.1 item 7, the pass-8 addition — the production `WorkerHost`.
+ *
+ * **Named as its own root rather than left to arrive transitively, and the distinction
+ * matters.** `worker-host.ts` is the module that spawns and owns the worker process, so it
+ * is the one place in the supervisor's population where reaching for model code would look
+ * locally reasonable — it already knows the worker's entry path and its READY facts. It is
+ * asserted here on its own so the property holds from the moment the file exists, rather
+ * than from the moment `supervisor.ts` happens to import it: a root that only mattered once
+ * some other file referenced it would be a purity claim with a gap exactly where a refactor
+ * puts it.
+ *
+ * The structural reason it stays pure is that it spawns a **process** rather than importing
+ * a provider, and takes its `CustodyBackend` as an interface — so neither the model stack
+ * nor the FFI binding is in its closure.
+ */
+const HOST_ROOTS = [join(BROKER, 'worker-host.ts')] as const;
+
 /** §9.1 item 21 — the client path, exactly as the CP enumerates it. */
 const CLIENT_ROOTS = [
   join(BROKER, 'client.ts'),
@@ -246,9 +264,48 @@ describe('CP-063 §9.1 items 7/21 — static import closure', () => {
   test('every named root exists — the population is not silently narrowed', () => {
     // A missing root would make the closure smaller and the assertions easier, which is the
     // shape of a check that passes for the wrong reason.
-    for (const root of [...SUPERVISOR_ROOTS, ...CLIENT_ROOTS]) {
+    for (const root of [...SUPERVISOR_ROOTS, ...HOST_ROOTS, ...CLIENT_ROOTS]) {
       expect({ root: rel(root), exists: existsSync(root) }).toEqual({ root: rel(root), exists: true });
     }
+  });
+
+  test('item 7 — the production WorkerHost closure reaches no model code', () => {
+    const closure = computeClosure(HOST_ROOTS);
+    expect(closure.unresolvable).toEqual([]);
+    expect(closure.files.length).toBeGreaterThan(5);
+    expect(violations(closure)).toEqual([]);
+
+    // The decisive structural fact, asserted rather than left implicit: the host owns the
+    // worker PROCESS and must never reach the worker MODULE. Importing `worker.ts` — even
+    // for its `WorkerReadyFrame` type — would pull CP-062's health carrier and the realm
+    // guard into the supervisor's population, which is why this file redeclares that frame's
+    // shape locally and validates the wire instead.
+    expect(closure.files).not.toContain('src/embedding/broker/worker.ts');
+
+    // It must also stay off the binding module, or `supervisor.ts` acquires FFI at import
+    // time the moment it imports the host — which would break every non-Windows import and
+    // couple every supervisor test to `dlopen`.
+    expect(closure.files).not.toContain('src/embedding/broker/ffi-win32.ts');
+    expect(closure.files).not.toContain('src/embedding/broker/adapter-win32.ts');
+  });
+
+  test('SEEDED CONTROL — a forbidden import in the WorkerHost fails item 7', () => {
+    // The confusable negative for the arm above: same walker, same real graph, one file's
+    // bytes altered through the injected reader. Without this, a green host closure is
+    // indistinguishable from a walker that never looked at the file.
+    const seed = (target: string, line: string): SourceReader => (p) =>
+      rel(p) === target ? `${line}\n${readFileSync(p, 'utf8')}` : readFileSync(p, 'utf8');
+
+    const seeded = computeClosure(HOST_ROOTS,
+      seed('src/embedding/broker/worker-host.ts', "import 'onnxruntime-node';"));
+    expect(violations(seeded)).toEqual(['package:onnxruntime-node']);
+
+    // …and the source-file form, which no package check would catch: reaching `worker.ts`
+    // drags the realm guard in with it.
+    const viaWorker = computeClosure(HOST_ROOTS,
+      seed('src/embedding/broker/worker-host.ts', "import './worker.js';"));
+    expect(viaWorker.files).toContain('src/embedding/broker/worker.ts');
+    expect(violations(viaWorker)).toContain(`guard:${GUARD_SOURCE}`);
   });
 
   test('item 7 — the supervisor closure reaches no model code', () => {

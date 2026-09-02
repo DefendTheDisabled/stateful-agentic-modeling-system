@@ -137,6 +137,10 @@ const JOB_OBJECT_ALL_ACCESS = 0x1f001f >>> 0;
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000 >>> 0;
 const SYNCHRONIZE = 0x00100000 >>> 0;
 const PROCESS_TERMINATE = 0x0001 >>> 0;
+/** Required by `AssignProcessToJobObject` on the PROCESS handle, alongside
+ *  `PROCESS_TERMINATE`. Its absence is why {@link openProcess} cannot serve the gated
+ *  worker start — see {@link openProcessForJobAssignment}. */
+const PROCESS_SET_QUOTA = 0x0100 >>> 0;
 const DUPLICATE_SAME_ACCESS = 0x00000002 >>> 0;
 
 const STILL_ACTIVE = 259;
@@ -347,6 +351,37 @@ export function openProcess(pid: number, forTerminate = false): { handle: Win32H
   return { handle: h, error: h === NULL_HANDLE ? lastError() : 0 };
 }
 
+/**
+ * Open a process handle with the access `AssignProcessToJobObject` requires (§4.11.1a).
+ *
+ * **This exists because the gated worker start has no other way to obtain a handle, and
+ * the existing opener cannot produce one with the right access.** `Bun.spawn` yields a
+ * **PID, not a handle** — the custody path's `CreateProcessW` returned a handle directly,
+ * which is why {@link openProcess} was never asked for this. `AssignProcessToJobObject`
+ * requires `PROCESS_SET_QUOTA | PROCESS_TERMINATE` on the process handle;
+ * {@link openProcess} requests neither `PROCESS_SET_QUOTA` in either mode nor
+ * `PROCESS_TERMINATE` in its default one. Widening {@link openProcess} instead would grant
+ * quota and terminate rights to its liveness and start-token callers, which need only to
+ * read — so this is a separate entry point rather than a looser shared one.
+ *
+ * `PROCESS_TERMINATE` is included because §4.11.1a step 10 requires the fail-closed path to
+ * *"terminate the child by its process handle"* when assignment or either readback fails.
+ * `SYNCHRONIZE` and `PROCESS_QUERY_LIMITED_INFORMATION` let the same handle serve
+ * {@link livenessByHandle} and {@link processStartTokenFromHandle}, so the sequence never
+ * re-opens by PID and never reopens a second identity window.
+ *
+ * **This is the only new FFI surface the gated start adds, and it adds no new bound
+ * symbol** — `OpenProcess` was already in the kernel32 table (§1.3a: Rev 37 adds zero FFI;
+ * this is Rev 38's single measured exception, recorded as such).
+ */
+export function openProcessForJobAssignment(pid: number): { handle: Win32Handle; error: number } {
+  const access = (
+    PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+  ) >>> 0;
+  const h = S.OpenProcess(access, 0, pid >>> 0) as bigint;
+  return { handle: h, error: h === NULL_HANDLE ? lastError() : 0 };
+}
+
 export function terminateProcess(process_: Win32Handle, exitCode: number): boolean {
   return S.TerminateProcess(process_, exitCode >>> 0) !== 0;
 }
@@ -399,15 +434,54 @@ export function livenessByHandle(process_: Win32Handle): Liveness {
 export function processStartToken(pid: number): { ok: boolean; token: string | null; error: number } {
   const { handle, error } = openProcess(pid);
   if (handle === NULL_HANDLE) return { ok: false, token: null, error };
+  const result = processStartTokenFromHandle(handle);
+  closeHandle(handle);
+  return result;
+}
+
+/**
+ * The same creation-time witness, read from a handle the caller **already holds**.
+ *
+ * Introduced for the gated worker start, where re-opening by PID would be a second identity
+ * window rather than a convenience: the whole point of the identity check there is that the
+ * handle about to be assigned into our job names the child we spawned, and a token read
+ * through a *different* handle says nothing about *this* one. Reading through the held
+ * handle makes the witness and the assignment target the same object by construction.
+ *
+ * Adds no bound symbol — `GetProcessTimes` was already in the kernel32 table.
+ *
+ * The returned token is the raw `FILETIME` (100 ns intervals since 1601-01-01 UTC) rendered
+ * as a decimal string. §4.11.2 treats it as **opaque and compared, never interpreted**; the
+ * one place interpretation is legitimate is inside the Windows backend that owns the
+ * representation, where {@link filetimeToEpochMs} converts it for the spawn-window check.
+ */
+export function processStartTokenFromHandle(
+  process_: Win32Handle,
+): { ok: boolean; token: string | null; error: number } {
   const creation = Buffer.alloc(8);
   const exit = Buffer.alloc(8);
   const kernel = Buffer.alloc(8);
   const user = Buffer.alloc(8);
-  const ok = S.GetProcessTimes(handle, bufPtr(creation), bufPtr(exit), bufPtr(kernel), bufPtr(user)) !== 0;
-  const err = ok ? 0 : lastError();
-  closeHandle(handle);
-  if (!ok) return { ok: false, token: null, error: err };
+  const ok = S.GetProcessTimes(process_, bufPtr(creation), bufPtr(exit), bufPtr(kernel), bufPtr(user)) !== 0;
+  if (!ok) return { ok: false, token: null, error: lastError() };
   return { ok: true, token: creation.readBigUInt64LE(0).toString(), error: 0 };
+}
+
+/**
+ * Convert a {@link processStartToken} value to epoch milliseconds.
+ *
+ * `FILETIME` counts 100 ns intervals from 1601-01-01 UTC; the Unix epoch is
+ * 11,644,473,600 seconds later. Both are UTC, so the conversion is exact and involves no
+ * timezone reasoning.
+ *
+ * Returns `null` for a token that is not a well-formed unsigned decimal, so a malformed
+ * witness fails the caller's window check rather than silently converting to `NaN` — a
+ * comparison against `NaN` is always false, which would make a window check that *cannot
+ * reject* look exactly like one that passed.
+ */
+export function filetimeToEpochMs(token: string): number | null {
+  if (!/^\d+$/u.test(token)) return null;
+  return Number(BigInt(token) / 10_000n) - 11_644_473_600_000;
 }
 
 /* ------------------------------------------------------------------------- */

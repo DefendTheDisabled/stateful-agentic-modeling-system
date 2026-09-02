@@ -253,8 +253,8 @@ export interface SupervisorCustody {
  *
  * **Single-use by contract.** A terminated inner tree is never reused (§4.11.1a step 7):
  * each generation gets its own. After {@link terminate} resolves, this object is spent and
- * every further call MUST fail; a replacement generation comes from a fresh
- * {@link CustodyBackend.beginWorkerGeneration} call.
+ * every further call MUST fail; a replacement generation comes from a fresh process and a
+ * fresh {@link CustodyBackend.adoptWorkerGeneration} call.
  */
 export interface WorkerGenerationCustody {
   readonly worker: ProcessIdentity;
@@ -368,22 +368,66 @@ export interface CustodyBackend {
   deriveTreeAddress(runtimeDirectory: string): Promise<CustodyResult<TreeAddress>>;
 
   /**
-   * Supervisor-side: create a FRESH inner tree for one worker generation, launch the
-   * worker into it suspended so no descendant can be created before the nesting exists,
-   * assert the nesting, and resume (§4.11.1a steps 7–10).
+   * Supervisor-side: create a FRESH inner tree for one worker generation and **adopt an
+   * already-created process into it**, asserting both halves of the nesting (§4.11.1a
+   * steps 7–10).
    *
-   * Asserts both halves of the nesting before returning: the worker IS in the inner tree,
-   * and the supervisor is NOT. The second is not decoration — it is the property that
-   * makes selective termination safe, and it is the one an incorrect implementation
-   * silently loses. Failure of either yields `nesting_assertion_failed`; failure to place
-   * the worker yields `tree_assignment_failed`. Both fail closed.
+   * ## Why this ADOPTS rather than launches, and why the launching form had to go
+   *
+   * Through Rev 36 this operation was `beginWorkerGeneration(CustodyLaunchRequest)`: it
+   * spawned the worker **suspended** via `CreateProcessW(CREATE_SUSPENDED)`, assigned,
+   * asserted, and resumed. Pass 6 measured that this cannot coexist with §4.8a's transport.
+   * The suspended spawn passes a zeroed `STARTUPINFOW` (`dwFlags = 0`, no
+   * `STARTF_USESTDHANDLES`) with `bInheritHandles = 0`, so a worker created that way
+   * **inherits no stdio at all** — and `worker.ts` speaks its entire protocol over inherited
+   * stdin/stdout. Two correct sections, jointly unrealizable (evidence §21.2).
+   *
+   * Rev 37's gated start resolves it by swapping the *mechanism* and keeping the
+   * *invariant*: the host spawns with `Bun.spawn` and piped stdio, adopts the child here,
+   * and only then releases it with a `go` frame. Between spawn and `go` the worker creates
+   * nothing — asserted statically over its whole module closure, not merely promised — so
+   * the descendant window `CREATE_SUSPENDED` existed to close is closed by quiescence
+   * instead, and **every worker descendant is still inside the inner tree from creation**,
+   * which is what keeps descendant-death verification a sound proof rather than a statement
+   * about the direct child.
+   *
+   * §7.2a is explicit that after that substitution **"no second worker-launch authority
+   * remains"**, so the launching form is removed rather than kept alongside this one. A
+   * backend that retained both would leave a path that compiles, looks correct, and produces
+   * a worker whose READY frame reaches nothing.
+   *
+   * ## What the implementation must establish before returning
+   *
+   * Asserts both halves of the nesting: the worker IS in the inner tree, and the supervisor
+   * is NOT. The second is not decoration — it is the property that makes selective
+   * termination safe, and it is the one an incorrect implementation silently loses. Failure
+   * of either yields `nesting_assertion_failed`; failure to place the process yields
+   * `tree_assignment_failed`. Both fail closed.
+   *
+   * **Adoption takes a PID, so it must also establish that the PID still names the process
+   * the caller created.** `spawnedAfterMs` is the caller's wall-clock reading taken
+   * immediately *before* it created the process; the backend requires the adopted process's
+   * start time to fall at or after it, which rejects a handle naming a pre-existing process.
+   * That check bounds, and does not eliminate, PID reuse — a process created *after* the
+   * caller's own child died would satisfy it — so it is a cheap guard against the ordinary
+   * error (a wrong or stale PID), not the discriminator. The discriminator is the caller's:
+   * §4.11.1a puts the child in the OUTER tree from birth by automatic association, so
+   * {@link CustodyBackend.containsProcess} against the outer address distinguishes a
+   * descendant of this supervisor from any foreign process. Both are required; neither is
+   * described as doing the other's work.
    *
    * Same transactional guarantee as {@link spawnCustodiedSupervisor}: no partially built
-   * arrangement is returned.
+   * arrangement is returned. On failure the backend disposes the inner tree and every handle
+   * it opened. **It does NOT terminate the adopted process** — the caller created it and
+   * owns that decision; §4.11.1a step 10 has the caller kill the child by its own handle
+   * and record a nesting failure.
    */
-  beginWorkerGeneration(
-    request: CustodyLaunchRequest,
-  ): Promise<CustodyResult<WorkerGenerationCustody>>;
+  adoptWorkerGeneration(params: {
+    /** The process to adopt, as returned by the caller's own process creation. */
+    readonly processId: number;
+    /** The caller's wall-clock reading taken immediately BEFORE creating that process. */
+    readonly spawnedAfterMs: number;
+  }): Promise<CustodyResult<WorkerGenerationCustody>>;
 
   /**
    * Open a tree by address from a process that did not create it, for the hung-supervisor
