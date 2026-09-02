@@ -397,9 +397,19 @@ export interface CustodyBackend {
    * Exposed so §9.1 item 11 can assert the two-level topology directly — worker-in-inner
    * true, supervisor-in-inner false — through this interface, keeping that evidence
    * backend-agnostic (§7.2a).
+   *
+   * **Widened at Stage-A step 2, and the reason is recorded because it is the first
+   * evidence about this interface's provisional status.** Step 0 accepted only
+   * `TreeAddress | MonitoredTree`. Both are reachable *by name*; the inner job is
+   * deliberately **unnamed** (§4.11.1a), so item 11's decisive assertion — that the
+   * SUPERVISOR is *not* in the inner job — was unreachable through this interface. The
+   * alternatives were worse: exposing the inner handle would breach the representation
+   * prohibition, and accepting a boolean the implementation recorded during construction
+   * would let the implementation grade its own homework. Accepting the custody object
+   * instead lets a caller re-ask the OS at assertion time.
    */
   containsProcess(
-    tree: TreeAddress | MonitoredTree,
+    tree: TreeAddress | MonitoredTree | WorkerGenerationCustody,
     process: ProcessIdentity,
   ): Promise<CustodyResult<boolean>>;
 
@@ -418,6 +428,22 @@ export interface CustodyBackend {
 
   /** Serialize an identity for the content-free runtime-directory record (§4.11.5). */
   serializeIdentity(identity: ProcessIdentity): SerializedProcessIdentity;
+
+  /**
+   * Whether a process is still RUNNING — distinct from whether its identity can still be
+   * read.
+   *
+   * **Added at Stage-A step 2 after a test measured the difference**, and the distinction
+   * is the point. A terminated process remains open-able while any handle to it survives,
+   * so "I could read its identity" is not "it is alive": a liveness predicate built on
+   * `readProcessIdentity` reports a killed worker as living, and the assertion that
+   * descendants died then fails against a correct implementation.
+   *
+   * This is the second gap the first consumer found in a PROVISIONAL interface, and it is
+   * recorded rather than patched into the caller because every backend owes the same
+   * distinction — a Node-API implementation would face it identically.
+   */
+  isProcessAlive(identity: ProcessIdentity): Promise<CustodyResult<boolean>>;
 
   /**
    * Confirm a live process still matches a previously recorded identity.

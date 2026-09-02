@@ -1,0 +1,275 @@
+/**
+ * CP-063 Stage A — how a client re-invokes Bun to start a supervisor, and a supervisor to
+ * start a worker.
+ *
+ * Authored: Partner-Opus 2026-09-01 (CP-063 Rev 31, Stage-A ordering step 2).
+ * Frozen by: CP-063 §4.8 (step 4), §4.11.1a.
+ *
+ * §7.2a created this module because launch was an **unowned responsibility** through
+ * Rev 27 — the choreography assumed a process would appear without saying who formed the
+ * command line, chose the working directory, or decided what environment crossed.
+ *
+ * ## Three things this module exists to get right
+ *
+ * 1. **`process.execPath` is NOT assumed correct.** OpenCode launches via
+ *    `bun x bun@1.3.14`, so the running interpreter may not be the one a naive re-invoke
+ *    would pick. The resolved path is **validated before use** and the resolution is
+ *    reported, so a wrong interpreter is a typed refusal rather than a mysterious child.
+ * 2. **Windows needs a fully-formed command line, not an argv array.** `CreateProcessW`
+ *    takes one string, and the quoting rules are unforgiving — see {@link quoteWin32Argument}.
+ *    `Bun.spawn` is not an option here at all: it cannot pass creation flags and
+ *    **silently ignores** them (§4.11.1), so custody spawning goes through `CreateProcessW`.
+ * 3. **The environment is an allowlist, never an inheritance.** §4.8 step 4 requires a
+ *    fixed safe working directory, `.env` auto-loading disabled, a minimal allowlist, no
+ *    request content in argv or environment, and an explicit model-cache root.
+ *
+ * ## DERIVED, not transcribed — the allowlist itself
+ *
+ * §4.8 step 4 requires "a minimal environment allowlist" **without enumerating its keys**.
+ * {@link MINIMAL_ENVIRONMENT_ALLOWLIST} is therefore *derived* here, and each entry carries
+ * the reason it is present so a reviewer can challenge the set rather than inherit it.
+ * Two entries are worth attention because they bear on F1's "same stack" condition:
+ * `XDG_CACHE_HOME` (the explicit artifact root the provider's own resolution reads) and
+ * `NUMBER_OF_PROCESSORS` (which ORT's default thread count derives from — relevant
+ * precisely because Stage A does *not* pin `intraOpNumThreads`; see the Rev 31 deviation).
+ */
+
+import { existsSync, statSync, readdirSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
+
+/* ------------------------------------------------------------------------- */
+/* Environment                                                                */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The minimal set of environment variables permitted to cross into a broker process.
+ *
+ * **Derived (see the module note), not enumerated by the CP.** Each entry states why it
+ * is here; anything absent from this list does not cross, including every variable that
+ * could carry project, request, or credential material.
+ */
+export const MINIMAL_ENVIRONMENT_ALLOWLIST: ReadonlyArray<{ key: string; why: string }> = [
+  { key: 'SystemRoot', why: 'Windows requires it for system DLL resolution; omitting it breaks process start.' },
+  { key: 'windir', why: 'Legacy companion to SystemRoot; some system components still read it.' },
+  { key: 'LOCALAPPDATA', why: 'Keeps the provider cache-resolution fallback chain well-defined even though XDG_CACHE_HOME is set explicitly.' },
+  { key: 'XDG_CACHE_HOME', why: 'THE explicit model-cache/artifact root required by §4.8 step 4. The provider resolves cacheBase from it.' },
+  { key: 'NUMBER_OF_PROCESSORS', why: "ORT's default intra-op thread count derives from it. Load-bearing because Stage A does not pin intraOpNumThreads (Rev 31 deviation), so both sides must at least see the same machine." },
+  { key: 'PATHEXT', why: 'Windows process creation consults it; a missing value produces surprising resolution behaviour.' },
+];
+
+/** Explicitly NOT inherited, recorded so the exclusions are reviewable rather than implicit. */
+export const DELIBERATELY_EXCLUDED_ENVIRONMENT: ReadonlyArray<{ key: string; why: string }> = [
+  { key: 'PATH', why: 'The interpreter is invoked fully qualified, so PATH is unnecessary; inheriting it would import arbitrary operator state into a custody-critical process.' },
+  { key: 'USERNAME / USERDOMAIN / COMPUTERNAME', why: 'Identity material with no operational need; §4.1 keeps diagnostics content-free.' },
+  { key: 'TEMP / TMP', why: 'A broker process must not inherit an ambient temp root; where scratch is needed it is given an explicit path.' },
+  { key: 'NODE_OPTIONS / BUN_* ', why: 'Would let ambient operator configuration change the runtime under a process whose whole purpose is a reproducible stack.' },
+];
+
+/**
+ * Build the allowlisted environment.
+ *
+ * `overrides` supplies values the caller fixes explicitly (notably `XDG_CACHE_HOME`), and
+ * they take precedence over the inherited value for the same key.
+ */
+export function buildAllowlistedEnvironment(
+  overrides: Readonly<Record<string, string>> = {},
+  source: Readonly<Record<string, string | undefined>> = process.env,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const { key } of MINIMAL_ENVIRONMENT_ALLOWLIST) {
+    const v = source[key];
+    if (typeof v === 'string' && v.length > 0) out[key] = v;
+  }
+  for (const [k, v] of Object.entries(overrides)) out[k] = v;
+  return out;
+}
+
+/**
+ * Encode an environment block for `CreateProcessW` with `CREATE_UNICODE_ENVIRONMENT`:
+ * UTF-16LE `KEY=VALUE\0` pairs terminated by an extra `\0`.
+ *
+ * Keys are sorted case-insensitively — the documented Windows convention, and it makes the
+ * block byte-reproducible, which matters for evidence.
+ */
+export function encodeEnvironmentBlock(env: Readonly<Record<string, string>>): Buffer {
+  const entries = Object.entries(env)
+    .sort(([a], [b]) => a.toLowerCase().localeCompare(b.toLowerCase()))
+    .map(([k, v]) => `${k}=${v}`);
+  const text = entries.length === 0 ? '\0' : `${entries.join('\0')}\0`;
+  return Buffer.from(`${text}\0`, 'utf16le');
+}
+
+/* ------------------------------------------------------------------------- */
+/* Command line                                                               */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Quote one argument for a `CreateProcessW` command line, per the `CommandLineToArgvW`
+ * rules the child will parse it back with.
+ *
+ * The subtle rule, and the one a naive implementation gets wrong: **backslashes are only
+ * special immediately before a quote.** A run of *n* backslashes followed by a quote must
+ * become *2n+1* backslashes plus the quote; a run at the very end of a quoted argument
+ * must be doubled, or it would escape the closing quote and swallow the next argument.
+ */
+export function quoteWin32Argument(arg: string): string {
+  if (arg.length > 0 && !/[\s"]/.test(arg)) return arg;
+  let out = '"';
+  let pendingBackslashes = 0;
+  for (const ch of arg) {
+    if (ch === '\\') {
+      pendingBackslashes += 1;
+      continue;
+    }
+    if (ch === '"') {
+      out += '\\'.repeat(pendingBackslashes * 2 + 1) + '"';
+      pendingBackslashes = 0;
+      continue;
+    }
+    out += '\\'.repeat(pendingBackslashes) + ch;
+    pendingBackslashes = 0;
+  }
+  out += '\\'.repeat(pendingBackslashes * 2) + '"';
+  return out;
+}
+
+export function buildCommandLine(executable: string, args: readonly string[]): string {
+  return [executable, ...args].map(quoteWin32Argument).join(' ');
+}
+
+/* ------------------------------------------------------------------------- */
+/* Interpreter resolution                                                     */
+/* ------------------------------------------------------------------------- */
+
+export type InterpreterResolution =
+  | { readonly ok: true; readonly path: string; readonly source: 'explicit' | 'execPath' }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * Resolve and **validate** the Bun interpreter.
+ *
+ * §7.2a is explicit that `process.execPath` is not assumed correct, because OpenCode
+ * launches through `bun x bun@1.3.14`. This therefore prefers an explicitly configured
+ * path and, either way, validates that the result exists and is a file before it is used.
+ * A failed validation is a typed refusal — the alternative is a `CreateProcessW` failure
+ * whose cause is invisible at the call site.
+ */
+export function resolveInterpreter(explicitPath?: string): InterpreterResolution {
+  const candidate = explicitPath ?? process.execPath;
+  const source: 'explicit' | 'execPath' = explicitPath ? 'explicit' : 'execPath';
+  if (!candidate) return { ok: false, reason: 'no interpreter path available' };
+  if (!isAbsolute(candidate)) return { ok: false, reason: 'interpreter path is not absolute' };
+  if (!existsSync(candidate)) return { ok: false, reason: 'interpreter path does not exist' };
+  try {
+    if (!statSync(candidate).isFile()) return { ok: false, reason: 'interpreter path is not a file' };
+  } catch {
+    return { ok: false, reason: 'interpreter path could not be inspected' };
+  }
+  return { ok: true, path: candidate, source };
+}
+
+/* ------------------------------------------------------------------------- */
+/* Working directory                                                          */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Verify the fixed safe working directory.
+ *
+ * **This is also the `.env` mitigation, and the reasoning is worth stating rather than
+ * assuming.** Bun auto-loads `.env` from the current working directory, so a directory
+ * we create and control — containing no `.env` — is what makes that auto-load a no-op.
+ *
+ * The honest limit: this establishes that *this* directory holds no dotenv file. It is
+ * not a proof about Bun's whole discovery algorithm, which is why the property is
+ * asserted by test rather than assumed here.
+ */
+export function verifySafeWorkingDirectory(dir: string): { ok: boolean; reason?: string; dotenvFound?: string[] } {
+  if (!existsSync(dir)) return { ok: false, reason: 'working directory does not exist' };
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return { ok: false, reason: 'working directory could not be read' };
+  }
+  const dotenvFound = entries.filter((e) => e === '.env' || e.startsWith('.env.'));
+  if (dotenvFound.length > 0) return { ok: false, reason: 'dotenv file present in working directory', dotenvFound };
+  return { ok: true, dotenvFound: [] };
+}
+
+/* ------------------------------------------------------------------------- */
+/* The launch specification                                                   */
+/* ------------------------------------------------------------------------- */
+
+export interface BrokerLaunchSpec {
+  readonly commandLine: string;
+  readonly workingDirectory: string;
+  readonly environment: Readonly<Record<string, string>>;
+  readonly environmentBlock: Buffer;
+  readonly interpreter: string;
+  readonly interpreterSource: 'explicit' | 'execPath';
+}
+
+export interface BuildLaunchOptions {
+  /** Absolute path of the module the child runs (supervisor or worker entry). */
+  readonly scriptPath: string;
+  readonly scriptArgs?: readonly string[];
+  readonly workingDirectory: string;
+  /** The explicit model-cache/artifact root required by §4.8 step 4. */
+  readonly cacheRoot: string;
+  readonly interpreterPath?: string;
+  /**
+   * Module-resolution conditions to replicate the host's.
+   *
+   * Defaulted to `['browser']` deliberately: OpenCode launches with
+   * `--conditions=browser`, and F1 conditions bitwise parity on the stack being preserved
+   * **exactly**. Rev 27 measured that this flag does *not* divert `@huggingface/transformers`
+   * to a web build — the exports map has `node` and `default` and no `browser` key — so
+   * replicating it is cheap insurance rather than a load-bearing requirement. Replicating
+   * costs one flag; not replicating rests parity on an inference about resolution.
+   */
+  readonly conditions?: readonly string[];
+}
+
+export type LaunchSpecResult =
+  | { readonly ok: true; readonly spec: BrokerLaunchSpec }
+  | { readonly ok: false; readonly reason: string };
+
+export function buildBrokerLaunchSpec(options: BuildLaunchOptions): LaunchSpecResult {
+  const interpreter = resolveInterpreter(options.interpreterPath);
+  if (!interpreter.ok) return { ok: false, reason: `interpreter: ${interpreter.reason}` };
+
+  const cwd = verifySafeWorkingDirectory(options.workingDirectory);
+  if (!cwd.ok) return { ok: false, reason: `working directory: ${cwd.reason}` };
+
+  if (!isAbsolute(options.scriptPath) || !existsSync(options.scriptPath)) {
+    return { ok: false, reason: 'script path must be absolute and exist' };
+  }
+
+  const conditions = options.conditions ?? ['browser'];
+  const args = [
+    ...conditions.map((c) => `--conditions=${c}`),
+    options.scriptPath,
+    ...(options.scriptArgs ?? []),
+  ];
+
+  const environment = buildAllowlistedEnvironment({ XDG_CACHE_HOME: options.cacheRoot });
+
+  return {
+    ok: true,
+    spec: {
+      commandLine: buildCommandLine(interpreter.path, args),
+      workingDirectory: options.workingDirectory,
+      environment,
+      environmentBlock: encodeEnvironmentBlock(environment),
+      interpreter: interpreter.path,
+      interpreterSource: interpreter.source,
+    },
+  };
+}
+
+/** The runtime-directory subpath used as the fixed safe working directory. */
+export const SAFE_WORKING_SUBDIR = 'run';
+
+export function safeWorkingDirectoryFor(runtimeDirectory: string): string {
+  return join(runtimeDirectory, SAFE_WORKING_SUBDIR);
+}
