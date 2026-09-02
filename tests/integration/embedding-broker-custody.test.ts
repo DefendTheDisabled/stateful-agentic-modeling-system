@@ -245,6 +245,69 @@ describe('CP-063 §9.1 — custody backend contract and platform scope', () => {
     if (!bad.ok) expect(bad.failure.reason).toBe('identity_mismatch');
   });
 
+  /**
+   * §4.11.1a / §23.3 — the adoption start-time window, in the direction that can fail.
+   *
+   * **Added at pass 9 because a mutation survived.** Defeating the window entirely
+   * (`if (false && startedAtMs < …)`) left `embedding-broker-custody.test.ts` at 9 pass / 0
+   * fail: every arm supplied an honestly-recorded `spawnedAfterMs`, so the refusal branch
+   * §23.3 describes as *"the ordinary wrong/stale-PID error"* had never been exercised. That
+   * is a coverage gap rather than an equivalent mutant — the mutation changes behaviour on an
+   * input the suite simply never supplied.
+   *
+   * **The obvious construction is unsafe and was rejected.** Adopting `process.pid` as the
+   * "pre-existing process" reads well until the window is broken: adoption would proceed to
+   * `AssignProcessToJobObject(inner, <test runner>)`, the supervisor-not-in-inner gate would
+   * fire, rollback would close the inner handle, and kill-on-close would terminate the test
+   * runner. An arm that is safe only while the code it tests is correct is not a safe arm.
+   *
+   * So the subject is a disposable child and the *claim* is what lies: `spawnedAfterMs` is set
+   * 60 s in the future, which no already-running process can satisfy. The positive control
+   * then adopts the SAME child with an honest instant and must succeed — without it, a
+   * refusal could be attributable to anything about this child rather than to the window.
+   */
+  test.if(IS_WINDOWS)('the start-time window refuses a process that predates the recorded spawn instant', async () => {
+    const script = join(ROOT, 'startwindow-child.mjs');
+    writeFileSync(script, 'setInterval(() => {}, 1000);\n');
+
+    const honestSpawnedAfterMs = Date.now();
+    const child = Bun.spawn([process.execPath, script], {
+      cwd: ROOT,
+      env: { SystemRoot: process.env.SystemRoot ?? '' },
+      stdin: 'pipe', stdout: 'pipe', stderr: 'pipe',
+    });
+
+    try {
+      // Give the child a moment to exist as a real process before adopting it.
+      await new Promise((r) => setTimeout(r, 150));
+
+      // NEGATIVE — the claim is that it was spawned 60 s from now. It cannot have been.
+      const refused = await backend.adoptWorkerGeneration({
+        processId: child.pid,
+        spawnedAfterMs: Date.now() + 60_000,
+      });
+      expect(refused.ok).toBe(false);
+      if (!refused.ok) expect(refused.failure.reason).toBe('identity_mismatch');
+
+      // POSITIVE CONTROL — same child, honest instant. Establishes the refusal above is
+      // attributable to the window and not to this child being unadoptable for some other
+      // reason (unopenable, already exited, wrong access).
+      const adopted = await backend.adoptWorkerGeneration({
+        processId: child.pid,
+        spawnedAfterMs: honestSpawnedAfterMs,
+      });
+      expect(adopted.ok).toBe(true);
+      if (adopted.ok) {
+        // Terminating through the custody object is the only correct disposal: the inner job
+        // is armed kill-on-close, so simply dropping the handle would race the child's death.
+        const terminated = await adopted.value.terminate(42);
+        expect(terminated.ok).toBe(true);
+      }
+    } finally {
+      try { child.kill(); } catch { /* already dead via the inner job */ }
+    }
+  }, 60_000);
+
   test('Win32 command-line quoting follows CommandLineToArgvW backslash rules', () => {
     expect(quoteWin32Argument('plain')).toBe('plain');
     expect(quoteWin32Argument('has space')).toBe('"has space"');
