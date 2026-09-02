@@ -71,6 +71,8 @@ import { randomUUID } from 'node:crypto';
 
 import type { ChannelAdapter, RestrictedEndpoint } from './adapter.js';
 import {
+  EXIT_SUPERVISOR_CLEAN,
+  EXIT_SUPERVISOR_START_REFUSED,
   HANDSHAKE_DEADLINE_MS,
   MAX_PRE_HANDSHAKE_CONNECTIONS,
   QUEUE_FOREGROUND_RESERVATION,
@@ -78,12 +80,20 @@ import {
   QUEUE_GLOBAL_DEPTH_CAP,
   QUEUE_PER_CONNECTION_CAP,
   SUPERVISOR_CUSTODY_DEADLINE_MS,
+  SUPERVISOR_IDLE_SHUTDOWN_MS,
   chunkItemsFor,
 } from './constants.js';
+import type { CustodyBackend } from './custody-backend.js';
 import type { ComparedCore } from './execution-profile.js';
-import { readToken, tokenBytes } from './failure-record.js';
+import {
+  readToken,
+  removeGenerationPairIfMatches,
+  tokenBytes,
+  writeSupervisorExit,
+} from './failure-record.js';
 import type { AclVerifier } from './failure-record.js';
 import { FramingError } from './framing.js';
+import { safeWorkingDirectoryFor } from './launch.js';
 import {
   BrokerQueue,
   type SettledParent,
@@ -109,6 +119,7 @@ import {
   recoverRequestId,
   verifyProof,
 } from './protocol.js';
+import { BrokerWorkerHost } from './worker-host.js';
 import { FramedChannel, type ReadableByteSource } from './worker-transport.js';
 import type { ByteSink } from './framing.js';
 
@@ -855,3 +866,288 @@ export class Supervisor {
     this.deps.diagnostic?.(event, connectionId);
   }
 }
+
+/* ------------------------------------------------------------------------- */
+/* The supervisor PROCESS entrypoint (§4.8, §4.9, §7.2a)                      */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * What `election.ts` puts on the command line, and this process reads back.
+ *
+ * ## `T` is deliberately absent, and that is a security property rather than tidiness
+ *
+ * The token is read from `R/token` here, never passed in argv. A Windows command line is
+ * readable by any same-user process (and by anything that can enumerate processes), which is
+ * **outside** the DACL on `R` that §4.3's admission equation rests on — so putting `T` in
+ * argv would move the secret from a protected file to an unprotected one and silently make
+ * `read-set(R/token)` the wrong term in that equation. §4.8 step 4's *"no request content in
+ * argv or environment"* points the same way.
+ *
+ * ## The endpoint IS passed, rather than re-read from `R/endpoint`
+ *
+ * The opposite choice for the opposite reason. §4.11.5 has the lock holder write
+ * `R/endpoint` and *then* spawn, so a supervisor that re-read the record could observe a
+ * **newer** generation's name if an election rotated in between — and would bind an endpoint
+ * that belongs to a different generation, or collide with the supervisor that owns it.
+ * Passing it pins this process to the generation it was elected for. The name is not a
+ * secret (§4.3: the `\\.\pipe\` namespace is enumerable), so argv costs nothing here.
+ */
+export interface SupervisorArguments {
+  readonly runtimeDirectory: string;
+  readonly endpoint: string;
+  /** Absolute path of `worker.ts` — the entry the {@link BrokerWorkerHost} spawns. */
+  readonly workerEntry: string;
+  /** The explicit model-cache/artifact root required by §4.8 step 4. */
+  readonly cacheRoot: string;
+  /** §3.5.2 — recorded in health, never a send gate (DD-16). */
+  readonly buildIdentity: string;
+}
+
+export type SupervisorArgumentsResult =
+  | { readonly ok: true; readonly value: SupervisorArguments }
+  | { readonly ok: false; readonly reason: string };
+
+const SUPERVISOR_FLAGS = [
+  ['--runtime-dir', 'runtimeDirectory'],
+  ['--endpoint', 'endpoint'],
+  ['--worker-entry', 'workerEntry'],
+  ['--cache-root', 'cacheRoot'],
+  ['--build-identity', 'buildIdentity'],
+] as const satisfies ReadonlyArray<readonly [string, keyof SupervisorArguments]>;
+
+/**
+ * Parse the supervisor command line.
+ *
+ * **Pure, and separated from every other step for a reason.** The composition below needs a
+ * real OS to run at all; this does not. Keeping the parse a total function of a string array
+ * is what lets its refusals — a missing flag, a flag without a value, an unknown flag — be
+ * driven directly, rather than only through a spawned process whose failure could equally
+ * well be a spawn problem.
+ *
+ * **An unknown flag is refused rather than ignored.** Silently dropping one would let a
+ * future `election.ts` pass an argument this build does not understand and get a supervisor
+ * that starts anyway, configured differently than the elector believed — the shape of
+ * failure that presents as an inexplicable runtime difference rather than as a bad launch.
+ */
+export function parseSupervisorArguments(argv: readonly string[]): SupervisorArgumentsResult {
+  const seen = new Map<string, string>();
+  const known = new Set<string>(SUPERVISOR_FLAGS.map(([flag]) => flag));
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const flag = argv[i]!;
+    if (!known.has(flag)) return { ok: false, reason: `unknown argument ${flag}` };
+    const value = argv[i + 1];
+    // A flag whose value is missing, or is itself the next flag, is a malformed line. Without
+    // the second half, `--endpoint --cache-root C:\x` would bind an endpoint literally named
+    // `--cache-root` and lose the cache root entirely.
+    if (value === undefined || known.has(value)) return { ok: false, reason: `${flag} requires a value` };
+    if (seen.has(flag)) return { ok: false, reason: `${flag} given more than once` };
+    seen.set(flag, value);
+    i += 1;
+  }
+
+  const out: Partial<Record<keyof SupervisorArguments, string>> = {};
+  for (const [flag, key] of SUPERVISOR_FLAGS) {
+    const value = seen.get(flag);
+    if (value === undefined) return { ok: false, reason: `missing required argument ${flag}` };
+    out[key] = value;
+  }
+  return { ok: true, value: out as unknown as SupervisorArguments };
+}
+
+/** Render the same contract back into argv, so `election.ts` cannot drift from the parser. */
+export function buildSupervisorArgv(args: SupervisorArguments): string[] {
+  return SUPERVISOR_FLAGS.flatMap(([flag, key]) => [flag, args[key]]);
+}
+
+/**
+ * The platform pieces the entrypoint composes over.
+ *
+ * Injected rather than constructed here **because constructing them loads FFI**: the only
+ * `CustodyBackend`/`ChannelAdapter` implementation `dlopen`s kernel32 at module scope. Taking
+ * them as parameters is what keeps this function drivable in-process, and what keeps
+ * `supervisor.ts` importable on a host where that `dlopen` would throw.
+ */
+export interface SupervisorPlatform {
+  readonly custody: CustodyBackend;
+  readonly channel: ChannelAdapter;
+}
+
+export interface RunSupervisorOptions {
+  readonly idleShutdownMs?: number;
+  /** How often idleness is sampled. Defaulted to a fraction of the window below. */
+  readonly idlePollMs?: number;
+  readonly diagnostic?: DiagnosticSink;
+  readonly verifyAcl?: AclVerifier;
+  readonly nowMs?: () => number;
+  /** Test seam: resolves when the caller wants the idle loop abandoned. */
+  readonly stopSignal?: Promise<void>;
+}
+
+/**
+ * Run one supervisor generation to completion, and return the exit code its caller should use.
+ *
+ * **It returns a code rather than calling `process.exit`, and that is deliberate.** A
+ * function that exits the process can only be tested by spawning one, which would make every
+ * composition arm a process arm and hide ordinary logic failures behind spawn failures. The
+ * single `process.exit` lives in the `import.meta.main` block below, which is the one place
+ * that genuinely owns the process.
+ */
+export async function runSupervisor(
+  args: SupervisorArguments,
+  platform: SupervisorPlatform,
+  options: RunSupervisorOptions = {},
+): Promise<number> {
+  const nowMs = options.nowMs ?? Date.now;
+
+  // §4.11.1a: a host that cannot form the two-level topology fails closed rather than
+  // degrading to partial custody, and it must fail BEFORE an endpoint exists for a client
+  // to reach — a supervisor that published an endpoint it could not custody would be
+  // discoverable, unrepairable, and holding a model process nothing owns.
+  const support = await platform.custody.probeSupport();
+  if (!support.ok) return EXIT_SUPERVISOR_START_REFUSED;
+
+  // The token hex is read here for the TEARDOWN compare-and-remove only; the raw bytes are
+  // `Supervisor`'s business and are zeroed there. Reading the record twice is correct rather
+  // than wasteful: if a rotation lands between the two reads, this hex no longer matches
+  // `R/token` and the compare-and-remove correctly declines to delete a successor's pair —
+  // which is exactly the property evidence §15.2 found a mutation could otherwise erase.
+  const tokenRead = readToken(args.runtimeDirectory, options.verifyAcl);
+  const ownTokenHex = tokenRead.status === 'ok' ? tokenRead.record.token : null;
+
+  const outerTree = await platform.custody.deriveTreeAddress(args.runtimeDirectory);
+  if (!outerTree.ok) return EXIT_SUPERVISOR_START_REFUSED;
+
+  // This process's own identity, for the supervisor-NOT-in-inner-job assertion the host
+  // re-asks the OS at adoption time (§4.11.1a step 9).
+  const ownIdentity = await platform.custody.readProcessIdentity(process.pid);
+  if (!ownIdentity.ok) return EXIT_SUPERVISOR_START_REFUSED;
+
+  const host = new BrokerWorkerHost(
+    {
+      workerEntry: args.workerEntry,
+      workingDirectory: safeWorkingDirectoryFor(args.runtimeDirectory),
+      cacheRoot: args.cacheRoot,
+    },
+    {
+      custody: platform.custody,
+      outerTree: outerTree.value,
+      supervisorIdentity: ownIdentity.value,
+      nowMs,
+    },
+  );
+
+  const supervisor = new Supervisor(
+    {
+      runtimeDirectory: args.runtimeDirectory,
+      endpoint: args.endpoint,
+      buildIdentity: args.buildIdentity,
+    },
+    {
+      channel: platform.channel,
+      // §4.8 step 2's "start on first request" is a property of the HOST, not of a branch
+      // here: `BrokerWorkerHost.dispatch` calls `ensureStarted`, so no worker process and no
+      // model allocation exists until a request has been admitted and selected. Starting one
+      // eagerly here would defeat the whole point of idle exit.
+      worker: host,
+      nowMs,
+      diagnostic: options.diagnostic,
+      verifyAcl: options.verifyAcl,
+    },
+  );
+
+  const started = await supervisor.start();
+  if (!started.ok) {
+    // No `supervisor-exit` marker is written on this path, deliberately. §4.11.5's
+    // write-ahead already incremented `generationsOpened`, so a supervisor that refused to
+    // start is visible to the next election as `opened > closed`. Writing a marker here
+    // would classify the refusal as a CLEAN exit and erase exactly the signal the
+    // write-ahead exists to preserve.
+    await host.stop();
+    return EXIT_SUPERVISOR_START_REFUSED;
+  }
+
+  await waitForIdle(supervisor, options);
+
+  /* ---- §4.9 teardown, in an order chosen for what a crash between steps leaves ---- */
+
+  // 1. Stop accepting first: a client admitted after the exit marker is written would be
+  //    talking to a supervisor the next election already believes is gone.
+  await supervisor.stop();
+  // 2. Release the model allocation. This is §4.9's actual purpose, and it is not a custody
+  //    event — a clean worker stop is not a terminated tree.
+  await host.stop();
+  // 3. The marker BEFORE the pair removal. If this process dies between the two, the next
+  //    elector reads `idle`, treats the generation as cleanly closed, and clears the stale
+  //    pair unconditionally (§4.11.5) — harmless. Reversing the order would leave a window
+  //    where the pair is gone and no marker exists, which the next elector reads as an
+  //    UNCLEAN death and counts against the cross-generation bound: a failure that did not
+  //    happen, charged to a supervisor that shut down correctly.
+  writeSupervisorExit(args.runtimeDirectory, 'idle');
+  // 4. Compare-and-remove: only this generation's own pair, never a successor's.
+  if (ownTokenHex !== null) {
+    removeGenerationPairIfMatches(args.runtimeDirectory, ownTokenHex, args.endpoint);
+  }
+
+  return EXIT_SUPERVISOR_CLEAN;
+}
+
+/**
+ * Resolve once the supervisor has had no connections for the idle window (§4.9).
+ *
+ * **Idleness is sampled from connection counts, and the limit is recorded rather than
+ * papered over.** A client that holds an admitted connection open indefinitely without
+ * sending work keeps this supervisor alive. That is the conservative direction — the cost is
+ * a resident model, never a lost request — but it is not the only reading of §4.9, and the
+ * CP does not say which it means. Queued at Rev 38 rather than decided here.
+ *
+ * The counter-based check also carries an inherent race: a request may arrive between the
+ * final sample and `stop()`. §4.3 already answers it — the client finds an unreachable
+ * endpoint, discovery returns `no_supervisor`, and it elects a fresh generation.
+ */
+async function waitForIdle(supervisor: Supervisor, options: RunSupervisorOptions): Promise<void> {
+  const windowMs = options.idleShutdownMs ?? SUPERVISOR_IDLE_SHUTDOWN_MS;
+  const pollMs = options.idlePollMs ?? Math.max(1, Math.floor(windowMs / 10));
+  const nowMs = options.nowMs ?? Date.now;
+
+  let idleSince: number | null = nowMs();
+  let stopped = false;
+  void options.stopSignal?.then(() => { stopped = true; });
+
+  for (;;) {
+    if (stopped) return;
+    const live = supervisor.admittedConnectionCount() + supervisor.pendingConnectionCount();
+    if (live > 0) idleSince = null;
+    else if (idleSince === null) idleSince = nowMs();
+    else if (nowMs() - idleSince >= windowMs) return;
+
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, pollMs);
+      // The ENDPOINT holds the process open, not this timer. Unref'd, so a supervisor whose
+      // endpoint has already closed cannot be kept alive by its own idle poll.
+      (timer as unknown as { unref?: () => void }).unref?.();
+    });
+  }
+}
+
+/**
+ * **The `import.meta.main` entrypoint is NOT in this file, and that is a measured decision.**
+ *
+ * §7.2a assigns the supervisor process entrypoint here. Placing it here was *tried* and
+ * **failed a landed assertion**: `worker-host.ts` reaches this module through
+ * `import type { WorkerHost } from './supervisor.js'`, and an `import type` is erased at
+ * runtime but is still an edge the purity walker traverses (§23.4). So naming
+ * `./adapter-win32.js` anywhere in this file — even inside a deferred `import.meta.main`
+ * block — puts `ffi-win32.ts` into the **host's** closure by the back-edge, failing
+ * `embedding-broker-supervisor-purity.test.ts:288`.
+ *
+ * The entrypoint therefore lives in `supervisor-main.ts`. That is not a workaround for the
+ * assertion; it is what the assertion was protecting. A composition root is a different kind
+ * of thing from the platform-neutral module it composes: every other consumer of the adapter
+ * constructs its own, {@link runSupervisor} already takes the platform as an interface, and
+ * this file's own header promises that everything here is platform-neutral. The one place
+ * that must name a concrete Win32 implementation is the process entry.
+ *
+ * Recorded for Rev 38 as a CP-versus-code disagreement rather than resolved silently.
+ */
+

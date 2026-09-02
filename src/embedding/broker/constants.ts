@@ -119,6 +119,56 @@ export const EXIT_WORKER_PROTOCOL = 72;
  */
 export const EXIT_WORKER_FATAL = 73;
 
+/**
+ * The supervisor's own ordinary exit — §4.9's idle shutdown, with its records written.
+ *
+ * **Deliberately the same number as {@link EXIT_WORKER_CLEAN}, and that is not an oversight.**
+ * Both mean "this process finished on purpose", and to every observer that matters — the
+ * shell, `child.exited`, `spawnCustodiedSupervisor`'s rollback — a clean stop is a clean stop.
+ * What distinguishes a supervisor's clean exit from a worker's is not the code but the
+ * `supervisor-exit` record §4.11.5 requires it to leave behind, which is the artefact the
+ * *next* election actually reads. Inventing a distinct number would imply a distinction no
+ * consumer makes while adding one more value to keep aligned.
+ */
+export const EXIT_SUPERVISOR_CLEAN = 0;
+
+/**
+ * The supervisor refused to start: `R` failed verification, `R/token` was unusable, or the
+ * endpoint would not bind (§4.2 item 1, §4.11.5, §9.1 item 9(c)).
+ *
+ * **This is a supervisor-side class and must not reuse a worker-side one.** §4.10 routes
+ * `terminal_guard` (70) to the WebGPU device-loss row, which blocks automatic replacement;
+ * a supervisor that could not verify its own runtime directory has said nothing about a GPU,
+ * and a shared code would let the two be confused in exactly the direction §22.3(a) records
+ * costing row 16 its falsifiability. Distinct from 72/73 for the same reason those are
+ * distinct from each other: a refusal to start and a protocol violation are different facts
+ * to whoever reads the exit.
+ *
+ * Note what this exit is *not*: it is not a failure the supervisor records itself. §4.11.5
+ * makes `generationsOpened` the write-ahead that renders a supervisor which died during
+ * startup visible to the next election as `opened > closed` — so a refusing supervisor
+ * writes **no** `supervisor-exit` marker, and its failure is counted by the next elector
+ * rather than self-reported. Writing a marker here would classify it as a clean exit and
+ * erase precisely the signal the write-ahead exists to preserve.
+ *
+ * PROVISIONAL, like every Stage-A constant here; the class is the contract, the number is
+ * incidental (§4.8a).
+ */
+export const EXIT_SUPERVISOR_START_REFUSED = 74;
+
+/**
+ * An unexpected fatal in the supervisor entrypoint — a malformed command line, an adapter
+ * that would not load, an unhandled throw during composition.
+ *
+ * Distinct from {@link EXIT_SUPERVISOR_START_REFUSED} because a *refusal* is the enforce-or-
+ * refuse path working correctly on a host whose state is wrong, while a *fatal* is this code
+ * being wrong. Collapsing them would make an implementation defect present as an environment
+ * problem, which is the direction that wastes a diagnosis.
+ *
+ * PROVISIONAL.
+ */
+export const EXIT_SUPERVISOR_FATAL = 75;
+
 /* ------------------------------------------------------------------------- */
 /* §4.7's affine batch timeout, reproduced                                    */
 /* ------------------------------------------------------------------------- */

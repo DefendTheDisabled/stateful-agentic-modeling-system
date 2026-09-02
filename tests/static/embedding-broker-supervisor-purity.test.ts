@@ -80,6 +80,27 @@ const SUPERVISOR_ROOTS = [join(BROKER, 'supervisor.ts')] as const;
  */
 const HOST_ROOTS = [join(BROKER, 'worker-host.ts')] as const;
 
+/**
+ * §9.1 item 7, the pass-9 addition — the supervisor **process** entry.
+ *
+ * **This root exists because the pass-9 module split displaced the coverage of the one
+ * above.** Item 7's claim is about the supervisor *process*; until pass 9 that process was
+ * `supervisor.ts`, so rooting the walk there measured exactly the claim. The entrypoint now
+ * lives in `supervisor-main.ts` — forced there because naming `adapter-win32.js` inside
+ * `supervisor.ts` reached the WorkerHost's closure through `worker-host.ts`'s
+ * `import type` back-edge and failed the host arm below.
+ *
+ * Without this root the split would have left a hole precisely where a reader would not look
+ * for one: a model import added to the entry module would keep `SUPERVISOR_ROOTS` green
+ * while the property item 7 actually asserts became false. The population must follow the
+ * process, not the filename it used to have.
+ *
+ * This closure legitimately contains `adapter-win32.ts` and `ffi-win32.ts` — the composition
+ * root is the one place that names a concrete platform — so it is asserted against the
+ * model-code predicate only, never against the binding-module exclusions the host arm uses.
+ */
+const ENTRY_ROOTS = [join(BROKER, 'supervisor-main.ts')] as const;
+
 /** §9.1 item 21 — the client path, exactly as the CP enumerates it. */
 const CLIENT_ROOTS = [
   join(BROKER, 'client.ts'),
@@ -264,7 +285,7 @@ describe('CP-063 §9.1 items 7/21 — static import closure', () => {
   test('every named root exists — the population is not silently narrowed', () => {
     // A missing root would make the closure smaller and the assertions easier, which is the
     // shape of a check that passes for the wrong reason.
-    for (const root of [...SUPERVISOR_ROOTS, ...HOST_ROOTS, ...CLIENT_ROOTS]) {
+    for (const root of [...SUPERVISOR_ROOTS, ...ENTRY_ROOTS, ...HOST_ROOTS, ...CLIENT_ROOTS]) {
       expect({ root: rel(root), exists: existsSync(root) }).toEqual({ root: rel(root), exists: true });
     }
   });
@@ -314,6 +335,34 @@ describe('CP-063 §9.1 items 7/21 — static import closure', () => {
     // Non-vacuity: the walk must actually traverse, or an empty closure satisfies everything.
     expect(closure.files.length).toBeGreaterThan(5);
     expect(violations(closure)).toEqual([]);
+
+    // The pass-9 split's own invariant, asserted from this side too: `supervisor.ts` must
+    // NOT name the binding module. Losing this is what re-breaks the host arm below, and it
+    // would break it in a *different file* from the edit that caused it — so it is worth one
+    // line here, where the cause is.
+    expect(closure.files).not.toContain('src/embedding/broker/adapter-win32.ts');
+  });
+
+  test('item 7 — the supervisor PROCESS ENTRY reaches no model code', () => {
+    const closure = computeClosure(ENTRY_ROOTS);
+    expect(closure.unresolvable).toEqual([]);
+    expect(violations(closure)).toEqual([]);
+
+    // **The load-bearing assertion of this arm, and it is a POSITIVE one.**
+    //
+    // Everything above is an absence, and an absence proves nothing unless the walker
+    // demonstrably looked. This entry's only edge to the adapter is a *dynamic*
+    // `await import('./adapter-win32.js')` inside `import.meta.main`. If `specifierNodes`
+    // ever stopped following `ImportKeyword` call expressions, this closure would collapse
+    // to two files, `violations()` would be trivially empty, and the arm would go green
+    // while establishing nothing about the file it names — an assertion whose passing is not
+    // evidence of the property it asserts.
+    //
+    // Requiring the adapter to be PRESENT is what makes the absences above mean something.
+    expect(closure.files).toContain('src/embedding/broker/adapter-win32.ts');
+    expect(closure.files).toContain('src/embedding/broker/ffi-win32.ts');
+    // …and the composition it actually roots, so a stubbed-out entry cannot pass either.
+    expect(closure.files).toContain('src/embedding/broker/supervisor.ts');
   });
 
   test('item 21 — the client path closure reaches no model code and no realm guard', () => {

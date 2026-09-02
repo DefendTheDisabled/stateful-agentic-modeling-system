@@ -1,0 +1,79 @@
+/**
+ * CP-063 Stage A — the supervisor process entrypoint: the composition root.
+ *
+ * Authored: Partner-Opus 2026-09-02 (CP-063 Rev 37 composition element (a), Stage-A pass 9).
+ * Frozen by: §4.8 (lifecycle), §4.9 (idle shutdown), §4.11.1a (custody topology),
+ * §7.2a (the Stage-A source set and its composition disposition).
+ *
+ * ## Why this is a module of its own — measured, not preferred
+ *
+ * §7.2a assigns the entrypoint to `supervisor.ts`: *"It gains the supervisor process
+ * `import.meta.main` entrypoint."* **That placement was tried and it failed a landed
+ * assertion**, so this file exists on the same evidentiary footing §7.2a demanded for the
+ * 21st module: *"only if source demonstrates a structural need and the landed revision
+ * records the resulting count."* The count is now **22**.
+ *
+ * The mechanism, because it is not obvious and cost a cycle to find. `worker-host.ts`
+ * reaches `supervisor.ts` through `import type { WorkerHost } from './supervisor.js'`. An
+ * `import type` is erased at runtime but is **still an edge the purity walker traverses**
+ * (evidence §23.4). So naming `./adapter-win32.js` anywhere inside `supervisor.ts` — even
+ * inside a deferred `import.meta.main` block that never executes on import — drags
+ * `ffi-win32.ts` into the **WorkerHost's** closure by that back-edge and fails
+ * `embedding-broker-supervisor-purity.test.ts:288`. The failure is in the *host* arm, for a
+ * change made in a *different* file, which is exactly the shape of coupling that assertion
+ * exists to catch.
+ *
+ * The architectural reading is the same one, arrived at from the other side: **a composition
+ * root is a different kind of thing from the platform-neutral module it composes.**
+ * `runSupervisor` already takes its platform as an interface; every test constructs its own;
+ * `supervisor.ts`'s own header promises that everything in it is platform-neutral. The one
+ * place that must name a concrete Win32 implementation is the process entry, and that is
+ * this file. Splitting it is what the assertion was protecting, not a way around it.
+ *
+ * ## What this file is allowed to contain
+ *
+ * Argument parsing, composition, and the process's exit. **No logic.** Everything decidable
+ * without a real OS lives in `supervisor.ts` as {@link parseSupervisorArguments} and
+ * {@link runSupervisor}, both of which are drivable in-process. If a future change wants to
+ * add a branch here, that branch belongs there instead — a composition root that acquires
+ * behaviour becomes the one module no test can reach.
+ */
+
+import { EXIT_SUPERVISOR_FATAL } from './constants.js';
+import { parseSupervisorArguments, runSupervisor } from './supervisor.js';
+
+if (import.meta.main) {
+  void (async (): Promise<void> => {
+    const parsed = parseSupervisorArguments(process.argv.slice(2));
+    if (!parsed.ok) {
+      process.stderr.write(`supervisor: ${parsed.reason}\n`);
+      process.exit(EXIT_SUPERVISOR_FATAL);
+    }
+
+    try {
+      // **A string-literal DYNAMIC import, and both halves matter.**
+      //
+      // *Dynamic*: `adapter-win32.js` reaches `ffi-win32.ts`, which `dlopen`s kernel32 at
+      // module scope. A static import would load FFI merely by importing this file, and
+      // would throw at import time on a non-Windows host. Inside this block it loads only
+      // when this file IS the process — the one situation where the binding is wanted.
+      // `worker.ts` uses exactly this pattern for its governed resolver.
+      //
+      // *String literal*: the purity walker resolves specifiers statically and treats a
+      // computed one as **unresolvable**, which is a hard failure rather than a silent skip.
+      // So this edge stays visible to the closure walk. The point is to defer the `dlopen`,
+      // never to escape the audit.
+      const win32 = await import('./adapter-win32.js');
+      const code = await runSupervisor(parsed.value, {
+        custody: win32.createWindowsCustodyBackend(),
+        channel: win32.createWindowsChannelAdapter(),
+      });
+      process.exit(code);
+    } catch (error) {
+      // Diagnostics go to stderr. This process's stdout is not a protocol channel — unlike
+      // the worker's — but it is inherited by whoever spawned it, so it stays quiet anyway.
+      process.stderr.write(`supervisor: fatal: ${String(error)}\n`);
+      process.exit(EXIT_SUPERVISOR_FATAL);
+    }
+  })();
+}
