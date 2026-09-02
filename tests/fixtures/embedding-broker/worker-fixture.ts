@@ -1,0 +1,299 @@
+/**
+ * CP-063 Stage A — a REAL worker child, in an isolated home with a copied model closure.
+ *
+ * Authored: Partner-Opus 2026-09-02 (CP-063 Rev 32, Stage-A ordering step 6).
+ * Frozen by: CP-063 §7.2a ("Real worker in the isolated child environment with a copied —
+ * never linked — model closure and an isolated model-cache/log/config/state/data/home/temp
+ * root"), §4.8 step 4, §4.8a.
+ *
+ * ## It spawns the real entrypoint, not a re-implementation of it
+ *
+ * The child is `bun src/embedding/broker/worker.ts`, whose `import.meta.main` guard runs
+ * `runWorker()`. Anything less would prove the fixture's idea of the worker rather than the
+ * worker — the same distinction that made step 1 drive the real provider instead of
+ * replicating it in the harness.
+ *
+ * ## Isolation, and why the model closure is COPIED
+ *
+ * Children run under `buildCurrentIsolatedChildEnvironment()`. `XDG_CACHE_HOME` is a
+ * PROTECTED_ENV_KEY that cannot be overridden or inherited, so an ORT-loading child faces an
+ * empty cache and would download ~131 MB. The parent therefore stages the four CPU/q8 files
+ * into the isolated root first — **copy, never link**, so any runtime write lands on the copy
+ * and the production cache stays untouched.
+ *
+ * The worker's own `resolveModelsRoot()` mirrors the provider's resolution, so pointing
+ * `XDG_CACHE_HOME` at the isolated root is sufficient: the worker digests, and the provider
+ * loads, the same staged closure.
+ *
+ * ## The parent asserts over raw bytes; the child never inspects its own output
+ *
+ * CP-062's paired fixture records three in-process capture instruments producing false
+ * negatives on a leak that was demonstrably occurring. So stdout here is read as bytes and
+ * decoded by `FrameReader`, and stderr is captured separately for control facts.
+ */
+
+import { copyFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+
+import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from '../../isolation/harness.js';
+import { FrameReader, encodeRequestFrame, type DecodedFrame } from '../../../src/embedding/broker/framing.js';
+import {
+  ConnectionRequestIds,
+  PROTOCOL_VERSION,
+  decodeVectorPayload,
+  encodeEmbeddingRequest,
+  parseResponseHeader,
+  type EmbeddingRequest,
+  type FailureReason,
+  type RequestKind,
+  type ServiceClass,
+} from '../../../src/embedding/broker/protocol.js';
+import type { ComparedCore } from '../../../src/embedding/broker/execution-profile.js';
+import { WORKER_READY_STATUS, type WorkerReadyFrame } from '../../../src/embedding/broker/worker.js';
+
+const PACKAGE_ROOT = join(import.meta.dir, '..', '..', '..');
+const WORKER_ENTRY = join(PACKAGE_ROOT, 'src', 'embedding', 'broker', 'worker.ts');
+const MODEL_ID = 'nomic-ai/nomic-embed-text-v1.5';
+
+/** Exactly the CPU/q8 closure — `onnx/model_fp16.onnx` is deliberately NOT staged, so a
+ *  silent fp16 fallback would fail to load rather than quietly produce other vectors. */
+const REQUIRED_MODEL_FILES = [
+  'config.json',
+  'tokenizer_config.json',
+  'tokenizer.json',
+  join('onnx', 'model_quantized.onnx'),
+] as const;
+
+export function locateSourceModelCache(): string | null {
+  let dir = PACKAGE_ROOT;
+  for (let hop = 0; hop < 10; hop += 1) {
+    const candidate = join(dir, 'test-home', 'cache', 'sams', 'models');
+    if (existsSync(join(candidate, ...MODEL_ID.split('/'), 'onnx', 'model_quantized.onnx'))) return candidate;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+export const SOURCE_MODEL_CACHE = locateSourceModelCache();
+export const MODEL_CACHE_AVAILABLE = SOURCE_MODEL_CACHE !== null;
+
+/** The isolated closure root the worker will digest and the provider will load. */
+export function isolatedArtifactBase(): string {
+  return join(getCurrentIsolationLayout().xdgCacheHome, 'sams', 'models', ...MODEL_ID.split('/'));
+}
+
+/** Copy — never link — the CPU/q8 closure into the isolated cache. */
+export function stageModelCache(): void {
+  if (SOURCE_MODEL_CACHE === null) return;
+  const target = isolatedArtifactBase();
+  const source = join(SOURCE_MODEL_CACHE, ...MODEL_ID.split('/'));
+  for (const rel of REQUIRED_MODEL_FILES) {
+    const from = join(source, rel);
+    const to = join(target, rel);
+    if (!existsSync(from)) continue;
+    if (existsSync(to) && statSync(to).size === statSync(from).size) continue;
+    mkdirSync(dirname(to), { recursive: true });
+    copyFileSync(from, to);
+  }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Handle                                                                     */
+/* ------------------------------------------------------------------------- */
+
+export type EmbedOutcome =
+  | { readonly status: 'ok'; readonly vectors: Float32Array[] }
+  | { readonly status: 'error'; readonly reason: FailureReason; readonly hadPayload: boolean };
+
+export interface EmbedOptions {
+  /** Drive §9.1 item 3 by sending a core the worker did not load. */
+  readonly profileOverride?: ComparedCore;
+  readonly serviceClass?: ServiceClass;
+  readonly remainingBudgetMs?: number;
+  /** Deliberately reuse a requestId, to exercise the registry rather than the worker. */
+  readonly requestIdOverride?: string;
+}
+
+export interface WorkerHandle {
+  readonly ready: WorkerReadyFrame;
+  embed(kind: RequestKind, texts: readonly string[], options?: EmbedOptions): Promise<EmbedOutcome>;
+  /** Send arbitrary bytes, for malformed-frame arms. */
+  sendRaw(bytes: Uint8Array): void;
+  stderrText(): string;
+  close(): Promise<number>;
+  readonly exited: Promise<number>;
+}
+
+interface Waiter {
+  resolve(outcome: EmbedOutcome): void;
+  reject(error: Error): void;
+}
+
+/**
+ * Start a worker and wait for its READY frame.
+ *
+ * READY is parsed with `JSON.parse` rather than `parseResponseHeader`, deliberately: it is a
+ * **provisional** worker→supervisor report (§4.4's handshake changes with Rev 33), and
+ * `protocol.ts`'s pinned response parser correctly rejects a status outside `ok | error`.
+ * Routing it through the pinned parser would either force a fake status onto the wire or
+ * loosen a schema A1 depends on.
+ */
+export async function startWorker(timeoutMs = 180_000): Promise<WorkerHandle> {
+  // Progress markers on stderr. A fixture that can block MUST say where it blocked: an
+  // earlier run sat for 600 s and reported nothing, which is the same silent-instrument
+  // failure class this suite guards against elsewhere.
+  const mark = (m: string): void => { process.stderr.write(`[cp063-fixture] ${m} +${Date.now() - t0}ms\n`); };
+  const t0 = Date.now();
+
+  mark('staging model cache');
+  stageModelCache();
+  mark('staged; spawning worker');
+
+  const child = Bun.spawn([process.execPath, WORKER_ENTRY], {
+    cwd: PACKAGE_ROOT,
+    env: buildCurrentIsolatedChildEnvironment({ SAMS_DEBUG: '' }),
+    stdin: 'pipe',
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+
+  const ids = new ConnectionRequestIds();
+  const waiters = new Map<string, Waiter>();
+  const reader = new FrameReader('response');
+  let stderrBuffer = '';
+  let readyFrame: WorkerReadyFrame | null = null;
+  let readyResolve: ((f: WorkerReadyFrame) => void) | null = null;
+  let fatal: Error | null = null;
+
+  /**
+   * Fail FAST and LOUDLY if the child dies before READY.
+   *
+   * A first version watched only a timeout. When the child died early nothing rejected this
+   * promise — there were no waiters yet to reject — so the test sat in silence until its own
+   * timeout and reported nothing about why. **A fixture that hangs instead of reporting is
+   * the same defect class as an instrument that fails silently in the safe direction**, which
+   * this program has already been bitten by. The child's exit code and stderr are the whole
+   * diagnosis, so they are surfaced here rather than discarded.
+   */
+  const readyPromise = new Promise<WorkerReadyFrame>((resolve, reject) => {
+    readyResolve = (f) => { clearTimeout(timer); resolve(f); };
+    const timer = setTimeout(() => {
+      reject(new Error(`worker READY timeout after ${timeoutMs} ms; exit=pending; stderr=${stderrBuffer.slice(-3000) || '(empty)'}`));
+    }, timeoutMs);
+    void child.exited.then((code) => {
+      if (readyFrame !== null) return; // already ready; ordinary shutdown
+      clearTimeout(timer);
+      reject(new Error(`worker exited with code ${code} BEFORE READY; stderr=${stderrBuffer.slice(-3000) || '(empty)'}`));
+    });
+  });
+
+  const handleFrame = (frame: DecodedFrame): void => {
+    let header: Record<string, unknown>;
+    try {
+      header = JSON.parse(frame.json) as Record<string, unknown>;
+    } catch {
+      fatal = new Error(`worker emitted an unparseable header: ${frame.json.slice(0, 200)}`);
+      return;
+    }
+
+    if (header.status === WORKER_READY_STATUS) {
+      readyFrame = header as unknown as WorkerReadyFrame;
+      readyResolve?.(readyFrame);
+      return;
+    }
+
+    const parsed = parseResponseHeader(frame.json);
+    if (!parsed.ok) {
+      fatal = new Error(`worker emitted an invalid response header: ${parsed.detail}`);
+      return;
+    }
+    const waiter = waiters.get(parsed.value.requestId);
+    if (waiter === undefined) return; // late response for a retired id — discarded (§9.1 item 4)
+    waiters.delete(parsed.value.requestId);
+    ids.retire(parsed.value.requestId);
+
+    if (parsed.value.status === 'error') {
+      waiter.resolve({ status: 'error', reason: parsed.value.reason, hadPayload: frame.payload !== undefined });
+      return;
+    }
+    const vectors = decodeVectorPayload(frame.payload ?? new Uint8Array(0), parsed.value.itemCount, parsed.value.dimensions);
+    if (!vectors.ok) {
+      waiter.reject(new Error(`payload decode failed: ${vectors.detail}`));
+      return;
+    }
+    waiter.resolve({ status: 'ok', vectors: vectors.value });
+  };
+
+  void (async () => {
+    const streamReader = child.stdout.getReader();
+    for (;;) {
+      const { done, value } = await streamReader.read();
+      if (done) break;
+      if (value === undefined) continue;
+      try {
+        reader.push(value);
+        for (const frame of reader.drain()) handleFrame(frame);
+      } catch (e) {
+        fatal = e instanceof Error ? e : new Error(String(e));
+        break;
+      }
+    }
+    // The peer closed: fail every outstanding request rather than leaving it awaiting
+    // a channel that will never answer (§4.8a).
+    for (const [, w] of waiters) w.reject(fatal ?? new Error('worker closed with requests outstanding'));
+    waiters.clear();
+  })();
+
+  void (async () => {
+    const streamReader = child.stderr.getReader();
+    const decoder = new TextDecoder();
+    for (;;) {
+      const { done, value } = await streamReader.read();
+      if (done) break;
+      if (value !== undefined) stderrBuffer += decoder.decode(value, { stream: true });
+    }
+  })();
+
+  const ready = await readyPromise;
+
+  let counter = 0;
+  const handle: WorkerHandle = {
+    ready,
+    async embed(kind, texts, options = {}) {
+      if (fatal !== null) throw fatal;
+      counter += 1;
+      const requestId = options.requestIdOverride ?? `r${counter}`;
+      ids.register(requestId);
+
+      const request: EmbeddingRequest = {
+        protocolVersion: PROTOCOL_VERSION,
+        requestId,
+        executionProfile: options.profileOverride ?? ready.executionProfile,
+        kind,
+        serviceClass: options.serviceClass ?? 'foreground',
+        remainingBudgetMs: options.remainingBudgetMs ?? 60_000,
+        texts: [...texts],
+      };
+
+      const outcome = new Promise<EmbedOutcome>((resolve, reject) => {
+        waiters.set(requestId, { resolve, reject });
+      });
+      child.stdin.write(encodeRequestFrame(encodeEmbeddingRequest(request)));
+      child.stdin.flush();
+      return outcome;
+    },
+    sendRaw(bytes) {
+      child.stdin.write(bytes);
+      child.stdin.flush();
+    },
+    stderrText() { return stderrBuffer; },
+    async close() {
+      try { child.stdin.end(); } catch { /* already gone */ }
+      return child.exited;
+    },
+    exited: child.exited,
+  };
+  return handle;
+}

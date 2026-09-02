@@ -137,7 +137,7 @@ export interface WorkerReadyFrame {
  * sees — and keeping this file's governed surface to the single dynamic literal is the whole
  * point of Option A.
  */
-interface ModelProvider {
+export interface ModelProvider {
   readonly modelId: string;
   readonly dimensions: number;
   readonly activeDevice: string | null;
@@ -150,7 +150,7 @@ interface ModelProvider {
 /* Dispatch                                                                   */
 /* ------------------------------------------------------------------------- */
 
-type DispatchOutcome =
+export type DispatchOutcome =
   | { readonly kind: 'ok'; readonly vectors: Float32Array[] }
   | { readonly kind: 'failure'; readonly reason: FailureReason }
   | { readonly kind: 'terminal' };
@@ -163,7 +163,7 @@ type DispatchOutcome =
  * failure carrying no vector body. Encoding an all-null batch as `ok` would recreate exactly
  * the silent-total-stall this broker exists to prevent.
  */
-async function dispatch(provider: ModelProvider, request: EmbeddingRequest): Promise<DispatchOutcome> {
+export async function dispatch(provider: ModelProvider, request: EmbeddingRequest): Promise<DispatchOutcome> {
   let produced: (Float32Array | null)[];
 
   try {
