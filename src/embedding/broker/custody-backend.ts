@@ -1,0 +1,440 @@
+/**
+ * CP-063 Stage A — `CustodyBackend`: process-custody expressed as PLATFORM SEMANTICS.
+ *
+ * Authored: Partner-Opus 2026-09-01T22:34-05:00 (CP-063 Rev 31, Stage-A ordering step 0).
+ * Frozen by: CP-063 §1.3a, §4.2, §4.11.1, §4.11.1a, §4.11.2, §4.11.3.
+ *
+ * ## Why this file exists, and why it exists FIRST
+ *
+ * §7.2a ordering step 0 requires this interface to be defined **before either backend is
+ * written**, so that it is derived from the platform semantics §4.11 requires rather than
+ * from whichever binding happens to be implemented first. An interface reverse-engineered
+ * from `bun:ffi` would carry HANDLE encoding and flag composition into its signatures and
+ * would silently convert the Phase-D backend substitution into a redesign (§1.3a).
+ *
+ * ## The representation prohibition — normative, and the reason the file is reviewable
+ *
+ * This module MUST NOT leak binding-specific representation. Concretely, none of the
+ * following may appear in any exported signature:
+ *   - HANDLE encoding of any kind — no `u64`-versus-`ptr` choice, no numeric handles;
+ *   - composed platform flag constants, and no `>>> 0` coercion of them;
+ *   - `dlopen` symbol tables, library names, or FFI type descriptors;
+ *   - platform error numbers (a Win32 `lastError`, an `errno`) as contract values.
+ *
+ * Each of those is real in the Windows backend and stays *inside* `ffi-win32.ts`. Two
+ * concrete instances, recorded so a reader can see the prohibition is load-bearing rather
+ * than stylistic: `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE == 0x2000` at `LimitFlags` byte
+ * offset 16 is a Win32 fact, and it surfaces here only as the semantic witness
+ * {@link CustodyOwnership.killOnOwnerRelease}; and JavaScript's signed-32-bit bitwise OR
+ * (the `>>> 0` trap of §4.11.3) is a binding-authoring hazard that this interface never
+ * exposes a caller to.
+ *
+ * ## PROVISIONAL
+ *
+ * §7.2a marks `CustodyBackend` **provisional until a second backend has actually exercised
+ * it**. An interface with exactly one implementation is a hypothesis about substitutability,
+ * not a demonstration of it. The pre-Stage-B Node-API feasibility gate (§1.3a) is the first
+ * point at which that hypothesis is tested; until then, treat every abstraction here as a
+ * considered guess and prefer changing this file over bending a second backend to fit it.
+ *
+ * ## What is deliberately NOT here
+ *
+ * The runtime directory and its ACL, endpoint creation and restriction, and the per-accept
+ * peer-identity check are §4.2 items 1, 2 and 5 and belong to `adapter-win32.ts`. They are
+ * adapter concerns that *consume* custody; folding them in would make this interface a
+ * general platform adapter and lose the single reviewable seam §1.3a depends on.
+ * Logoff/shutdown notification (§4.2 item 6) is likewise excluded: it is Unproven in §9.3,
+ * carries no §9.1 Stage-A obligation, and adding a speculative shape for it now would
+ * violate the same discipline this file exists to enforce.
+ */
+
+/* ------------------------------------------------------------------------- */
+/* Opaque owned resources                                                     */
+/* ------------------------------------------------------------------------- */
+
+declare const CustodyResourceBrand: unique symbol;
+
+/**
+ * An opaque, owned platform resource. Callers may hold, pass and dispose one; they may
+ * never inspect or reconstruct it. Every resource this interface yields has a defined
+ * owner, a defined transfer point, and an explicit disposal call (§7.2a).
+ */
+export interface OwnedCustodyResource<Kind extends string> {
+  readonly resourceKind: Kind;
+  readonly [CustodyResourceBrand]: void;
+}
+
+/**
+ * A monitor-addressable name for a process tree, usable by a process that does not hold
+ * the original ownership handle (§4.11.2).
+ *
+ * Platform meaning, both of which this single abstraction covers:
+ *   - **Windows**: a kernel object name for the outer job, derived from the runtime
+ *     directory. A monitor opens the tree by this name.
+ *   - **POSIX**: the recorded process-group identifier, which is definitionally the
+ *     supervisor's PID and is therefore only safe when disambiguated by the recorded
+ *     process start time — see {@link ProcessIdentity} and `refuse-on-mismatch` below.
+ */
+export type TreeAddress = OwnedCustodyResource<'tree-address'>;
+
+/**
+ * A process identity that is safe to compare across time.
+ *
+ * A bare PID is NOT an identity: PIDs are recycled, and §4.11.2 requires a monitor to
+ * refuse to signal when the recorded start time does not match. This type therefore always
+ * carries the start time alongside the PID, and the two are compared together.
+ *
+ * The residual is stated rather than hidden (§4.11.2): this bounds, and does not eliminate,
+ * the PID-reuse race — it remains possible for a PID to be recycled *and* the replacement's
+ * start time to match at the platform's clock resolution. Windows creation time is a 100 ns
+ * value and is far finer than Linux's clock-tick `starttime`.
+ */
+export interface ProcessIdentity extends OwnedCustodyResource<'process-identity'> {
+  /** Stable across a restart of the observing process; NOT unique over time by itself. */
+  readonly processId: number;
+  /** Opaque, monotonic-per-platform start-time witness. Compared, never interpreted. */
+  readonly startToken: string;
+}
+
+/**
+ * A serialized {@link ProcessIdentity}, suitable for the content-free record in the
+ * per-user runtime directory (§4.11.5). Carries no request, project, path or vector data.
+ */
+export interface SerializedProcessIdentity {
+  readonly processId: number;
+  readonly startToken: string;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Failure vocabulary                                                         */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Closed, semantic failure vocabulary. Deliberately platform-neutral: a Win32 `lastError`
+ * or a POSIX `errno` is a diagnostic, never a contract value.
+ */
+export type CustodyFailureReason =
+  /** The host cannot form the required topology at all (§4.11.1a: Windows 8 / Server 2012
+   *  is a hard floor). The adapter FAILS CLOSED rather than degrading to partial custody. */
+  | 'platform_unsupported'
+  /** The supervisor or worker process could not be created suspended. */
+  | 'launch_failed'
+  /** The ownership object could not be created. */
+  | 'tree_creation_failed'
+  /** The mandatory post-set readback did not confirm the ownership limit (§4.11.2).
+   *  This exists because a setter returned success for a structurally valid buffer whose
+   *  flags were zero, producing a reported custody guarantee that had never been
+   *  configured. A setter that cannot fail is not evidence. */
+  | 'custody_limit_readback_failed'
+  /** The process could not be placed in the ownership object. §4.11.1a requires failing
+   *  closed here: continuing would silently restore the single-job design, leaving the
+   *  worker in the outer job only. Never infer that assignment succeeded. */
+  | 'tree_assignment_failed'
+  /** The nesting assertion failed: the worker is not in the inner tree, or — the case an
+   *  incorrect implementation silently loses — the SUPERVISOR is in it (§4.11.1a step 9). */
+  | 'nesting_assertion_failed'
+  /** Ownership could not be transferred to the supervisor. */
+  | 'handle_transfer_failed'
+  /** The suspended process could not be resumed. */
+  | 'resume_failed'
+  /** No tree exists at the given address. */
+  | 'tree_not_found'
+  /** The recorded start time does not match the live process: the PID-reuse guard fired
+   *  and the caller MUST NOT signal (§4.11.2). */
+  | 'identity_mismatch'
+  /** Termination was attempted but descendant death could NOT be verified. Per DD-10 the
+   *  caller must not spawn a replacement on this outcome — unverifiable death blocks
+   *  replacement rather than permitting it. */
+  | 'termination_unverified'
+  /** The election lease is held by a live holder. Not an error; the caller waits or
+   *  returns null rather than acting (§4.11.3). */
+  | 'lease_contended';
+
+export interface CustodyFailure {
+  readonly reason: CustodyFailureReason;
+  /**
+   * Optional bounded diagnostic. MUST be content-free and MUST NOT carry text, tokens,
+   * tensors or vectors. Path material is governed by §13.1a (J), whose default — the path
+   * prohibition stands — is in force unless the user drops that clause.
+   */
+  readonly diagnostic?: string;
+}
+
+export type CustodyResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly failure: CustodyFailure };
+
+/* ------------------------------------------------------------------------- */
+/* Ownership witnesses                                                        */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Evidence that custody was configured AND verified, not merely requested.
+ *
+ * `killOnOwnerRelease: 'verified'` is the semantic form of §4.11.2's mandatory readback.
+ * It can only be constructed after the backend has read the limit back and confirmed it;
+ * a readback mismatch fails the whole operation with `custody_limit_readback_failed`
+ * rather than yielding a witness with a negative value. There is deliberately no
+ * `'unverified'` member: a value that could report its own absence would let a caller
+ * proceed past it, which is the failure this witness exists to prevent.
+ *
+ * §9.1 item 12 asserts this on BOTH the outer tree and every inner tree.
+ */
+export interface CustodyOwnership {
+  readonly killOnOwnerRelease: 'verified';
+}
+
+/* ------------------------------------------------------------------------- */
+/* Launch request                                                             */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * A fully resolved launch specification. `launch.ts` owns *deriving* this — resolving the
+ * interpreter (§7.2a notes `process.execPath` is NOT assumed correct, because OpenCode
+ * launches via `bun x bun@1.3.14`), the fixed safe working directory, `.env`-disabled
+ * environment and the minimal allowlist of §4.8 step 4. The backend only *executes* it.
+ *
+ * Note the division of labour that keeps binding detail out of this interface: Windows
+ * `CreateProcessW` requires a single fully-formed command line rather than an argv array,
+ * and forming it — with its quoting rules — is the BACKEND's job, not the caller's.
+ */
+export interface CustodyLaunchRequest {
+  readonly executablePath: string;
+  readonly arguments: readonly string[];
+  readonly workingDirectory: string;
+  readonly environment: Readonly<Record<string, string>>;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Custody objects                                                            */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The result of the transactional client-side custody operation.
+ *
+ * ## The transfer point, which is the whole contract
+ *
+ * By the time this object exists, the client's own ownership handle has ALREADY been
+ * closed and the supervisor is the sole owner (§4.11.1a step 5). **This interface
+ * therefore exposes no client-held ownership handle, by construction** — a client that
+ * retained one would prevent kill-on-owner-release, and the worker would be orphaned
+ * holding the GPU allocation when the supervisor died.
+ *
+ * That is precisely the leak §9.1 item 11 is written to catch, and it is worth restating
+ * why the obvious test misses it: if an implementation accidentally retains the client's
+ * handle, the client's later *exit* closes it anyway, the supervisor still survives, and a
+ * test that merely watches the client exit still passes. The leak bites in the opposite
+ * order — client alive, supervisor dead, tree not reaped. Item 11's second control
+ * (duplicated handle PLUS a deliberately leaked client handle) is what discriminates.
+ */
+export interface SupervisorCustody {
+  readonly supervisor: ProcessIdentity;
+  /** Monitor-addressable address of the outer tree (§4.11.2). */
+  readonly treeAddress: TreeAddress;
+  /** Readback-verified ownership on the OUTER tree (§4.11.2, §9.1 item 12). */
+  readonly ownership: CustodyOwnership;
+  /**
+   * Releases client-side observation resources ONLY.
+   *
+   * It does NOT terminate the supervisor and does NOT close the transferred ownership
+   * handle — that handle is the supervisor's, and the client's copy was closed at
+   * construction. The spawning client has no privileged role after handoff (§4.11.4):
+   * the supervisor survives this client's exit because other clients may still be using
+   * it, and it exits on its own idle timer (§4.9).
+   */
+  dispose(): Promise<void>;
+}
+
+/**
+ * Custody of one worker generation — the inner tree of §4.11.1a.
+ *
+ * The worker's descendants land here automatically, and the SUPERVISOR is never a member;
+ * that non-membership is what makes selective termination safe.
+ *
+ * **Single-use by contract.** A terminated inner tree is never reused (§4.11.1a step 7):
+ * each generation gets its own. After {@link terminate} resolves, this object is spent and
+ * every further call MUST fail; a replacement generation comes from a fresh
+ * {@link CustodyBackend.beginWorkerGeneration} call.
+ */
+export interface WorkerGenerationCustody {
+  readonly worker: ProcessIdentity;
+  /** Readback-verified ownership on THIS inner tree (§4.11.2, §9.1 item 12). */
+  readonly ownership: CustodyOwnership;
+  /**
+   * Terminates this worker generation's subtree and verifies every descendant dead,
+   * leaving the supervisor alive (§4.11.1a).
+   *
+   * Returns `termination_unverified` when death could not be confirmed. Per DD-10 the
+   * caller MUST NOT spawn a replacement on that outcome.
+   */
+  terminate(exitCode: number): Promise<CustodyResult<void>>;
+  /** Releases supervisor-side resources for this generation without terminating it. */
+  dispose(): Promise<void>;
+}
+
+/**
+ * A monitor's handle to a tree it did not create, obtained by address (§4.11.2).
+ *
+ * This is the one case a supervisor cannot self-service: a hung supervisor cannot execute
+ * its own cleanup, and its ownership handle lives inside it. A Job Object is an ownership
+ * primitive, not a hang detector.
+ */
+export interface MonitoredTree {
+  /**
+   * Terminates the whole tree, verifying descendant death.
+   *
+   * The caller MUST have satisfied §4.11.3's ordering first: hold the election lease,
+   * verify tree liveness, and confirm the recorded {@link ProcessIdentity} still matches
+   * (`identity_mismatch` otherwise). A responsive endpoint is never repaired by a monitor
+   * (§4.11.4) — responsiveness is not health, and the wedged-worker case is signalled by
+   * the supervisor ceasing to report ready.
+   */
+  terminate(exitCode: number): Promise<CustodyResult<void>>;
+  dispose(): Promise<void>;
+}
+
+/**
+ * An exclusive election lease whose lifetime is bound to its HOLDER (§4.11.3).
+ *
+ * **Normative:** the underlying primitive must be an OS primitive released when its holder
+ * dies — never the existence of a file. An `O_EXCL` lock file is the natural misreading and
+ * it bricks the broker permanently: a client crashing mid-election leaves the file behind,
+ * every subsequent election fails, repair requires the lease, and nothing repairs the lease.
+ *
+ * A0 measured this, and it is the case where the obvious test proves nothing: a named
+ * mutex, a byte-range lock AND an `O_EXCL` file all elect exactly one winner, so a suite
+ * asserting only exclusivity passes on the primitive that bricks. Only the crash arm
+ * discriminates (§9.1 item 13).
+ */
+export interface ElectionLease {
+  /**
+   * Whether the backend could determine that the PREVIOUS holder died without releasing.
+   *
+   * `'undetermined'` is a first-class, expected answer and callers MUST tolerate it: with
+   * a named mutex, abandonment is observable only while some process keeps a handle open,
+   * and a sole handle-holder cannot distinguish "I am first" from "the previous holder
+   * died mid-transaction" (§4.11.3). A design that depends on receiving an abandonment
+   * signal gets silence instead; derive the same conclusion from the tree-liveness check.
+   */
+  readonly priorHolderAbandoned: boolean | 'undetermined';
+  release(): Promise<void>;
+}
+
+/* ------------------------------------------------------------------------- */
+/* The backend                                                                */
+/* ------------------------------------------------------------------------- */
+
+export interface CustodyBackend {
+  /**
+   * Whether this host can form the required custody topology at all.
+   *
+   * Checked before any custody claim is relied upon. On an unsupported host the adapter
+   * fails closed with an explicit platform limitation rather than degrading to partial
+   * custody (§4.11.1a).
+   */
+  probeSupport(): Promise<CustodyResult<void>>;
+
+  /**
+   * THE primary operation: create the outer tree, launch the supervisor into it suspended,
+   * transfer ownership to it, release the client's own claim, and resume — as ONE
+   * transaction (§4.11.1a).
+   *
+   * The interface exposes this as a single operation rather than as the individual calls
+   * precisely because every constituent step can fail, and a partial failure otherwise
+   * leaves a suspended supervisor, an armed tree, or an unowned handle. The sequence is
+   * this operation's *implementation*, not its contract.
+   *
+   * **Rollback is normative, not left to the implementer (§4.11.1a).** On failure at any
+   * step the backend disposes every resource acquired so far — terminating an
+   * already-launched suspended supervisor, and releasing the client's own tree claim —
+   * and returns a failure. **A partially built custody arrangement is never returned and
+   * never resumed.** A caller receiving `ok: false` therefore owns nothing and must clean
+   * up nothing.
+   *
+   * On success the supervisor is running, is the sole owner of the tree, and survives this
+   * client's exit.
+   */
+  spawnCustodiedSupervisor(
+    request: CustodyLaunchRequest,
+    treeAddress: TreeAddress,
+  ): Promise<CustodyResult<SupervisorCustody>>;
+
+  /**
+   * Derive the monitor-addressable tree address for a runtime directory (§4.11.2).
+   *
+   * Name-squatting by another process on the same account is already accepted exposure
+   * under F4 (§4.3) and is not a new hazard introduced here.
+   */
+  deriveTreeAddress(runtimeDirectory: string): Promise<CustodyResult<TreeAddress>>;
+
+  /**
+   * Supervisor-side: create a FRESH inner tree for one worker generation, launch the
+   * worker into it suspended so no descendant can be created before the nesting exists,
+   * assert the nesting, and resume (§4.11.1a steps 7–10).
+   *
+   * Asserts both halves of the nesting before returning: the worker IS in the inner tree,
+   * and the supervisor is NOT. The second is not decoration — it is the property that
+   * makes selective termination safe, and it is the one an incorrect implementation
+   * silently loses. Failure of either yields `nesting_assertion_failed`; failure to place
+   * the worker yields `tree_assignment_failed`. Both fail closed.
+   *
+   * Same transactional guarantee as {@link spawnCustodiedSupervisor}: no partially built
+   * arrangement is returned.
+   */
+  beginWorkerGeneration(
+    request: CustodyLaunchRequest,
+  ): Promise<CustodyResult<WorkerGenerationCustody>>;
+
+  /**
+   * Open a tree by address from a process that did not create it, for the hung-supervisor
+   * case (§4.11.2). Yields `tree_not_found` when no tree exists at that address.
+   */
+  openTreeByAddress(address: TreeAddress): Promise<CustodyResult<MonitoredTree>>;
+
+  /**
+   * Whether a process is currently a member of a tree.
+   *
+   * Exposed so §9.1 item 11 can assert the two-level topology directly — worker-in-inner
+   * true, supervisor-in-inner false — through this interface, keeping that evidence
+   * backend-agnostic (§7.2a).
+   */
+  containsProcess(
+    tree: TreeAddress | MonitoredTree,
+    process: ProcessIdentity,
+  ): Promise<CustodyResult<boolean>>;
+
+  /**
+   * Read a live process's identity, including its start-time witness (§4.11.2).
+   *
+   * Platform sourcing note carried from §4.11.2 because it guards a silent failure: on
+   * Linux the start time comes from `/proc/<pid>/stat` and MUST be read through `node:fs`,
+   * never `Bun.file`. That rule stands as defensive practice — its original justification
+   * was falsified by measurement for one path on one kernel — and it remains mandatory
+   * rather than stylistic because the failure it guards is silent: an empty read, no
+   * error, and a start-time comparison that FAILS OPEN, letting a PID-reuse kill through
+   * while looking like working code.
+   */
+  readProcessIdentity(processId: number): Promise<CustodyResult<ProcessIdentity>>;
+
+  /** Serialize an identity for the content-free runtime-directory record (§4.11.5). */
+  serializeIdentity(identity: ProcessIdentity): SerializedProcessIdentity;
+
+  /**
+   * Confirm a live process still matches a previously recorded identity.
+   *
+   * Returns `identity_mismatch` when the start time differs — the PID-reuse guard firing,
+   * on which the caller MUST refuse to signal (§4.11.2, §9.1 item 12).
+   */
+  verifyRecordedIdentity(
+    recorded: SerializedProcessIdentity,
+  ): Promise<CustodyResult<ProcessIdentity>>;
+
+  /**
+   * Acquire the singleton election lease for a runtime directory (§4.11.3).
+   *
+   * Used both for spawn and for repair; holding it is what makes repair safe, since two
+   * clients cannot repair concurrently. A caller that cannot obtain it waits or returns
+   * null rather than acting, and receives `lease_contended` rather than an error.
+   */
+  acquireElectionLease(runtimeDirectory: string): Promise<CustodyResult<ElectionLease>>;
+}
