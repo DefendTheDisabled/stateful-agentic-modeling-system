@@ -70,6 +70,8 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
+import { GATED_WORKER_SOURCE, UNGATED_WORKER_SOURCE } from '../fixtures/broker-gate-fixtures.js';
+
 const PACKAGE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const BROKER = join(PACKAGE_ROOT, 'src', 'embedding', 'broker');
 const WORKER = join(BROKER, 'worker.ts');
@@ -317,6 +319,77 @@ export function scanClosure(roots: readonly string[], read: SourceReader = readF
   };
 }
 
+export interface GateOrdering {
+  /** 1-based line of the first `const <name> = await …` gate, or `-1`. */
+  readonly gateLine: number;
+  /** 1-based line of the first process-creation reference, or `-1`. */
+  readonly firstProcessCreationLine: number;
+  readonly findings: Finding[];
+}
+
+/**
+ * Locate the gate and the earliest process creation **within one source**, for §23.6.
+ *
+ * ## Why this exists at all
+ *
+ * §23.6 records that the custody composite's containment holds *by timing, not by the gate*:
+ * its dummy worker spawns its grandchild immediately, and adoption merely happens to win the
+ * race against Bun's ~50 ms child startup. So a runtime arm cannot discriminate a gated
+ * worker from an ungated one — **both pass**. The discriminating instrument has to be static,
+ * and this is it.
+ *
+ * ## It reuses the landed detector rather than adding a second one
+ *
+ * Process creation is found by {@link parseSource}, the same AST pass the closure scan uses,
+ * with the same `PROCESS_MODULES` / `BUN_PROCESS_MEMBERS` surface and the same calibration
+ * behind it — including the lesson that prose naming `Bun.spawn` must NOT match and that
+ * narrowing the forbidden set is the wrong repair for a false positive. Writing a private
+ * regex here would create two authorities for one property, which is precisely the defect
+ * pass 9 found in the election-lock seam, where a carried name and a derived name were
+ * different strings and the real path never travelled the seam.
+ *
+ * The gate predicate likewise mirrors the landed one: a variable declaration named `release`
+ * whose initializer is an `await`, **first occurrence**. First rather than last for the reason
+ * recorded at `worker.ts`'s ordering arm — recording the last would let an early violation
+ * hide behind a later, well-placed one.
+ *
+ * ## Scope, stated so it is not over-read
+ *
+ * This is an **intra-file** ordering claim: source order is execution order only because both
+ * statements are top-level statements of the same linear module body, with no branch or
+ * callback between them. That condition holds for these fixtures by construction and is
+ * asserted where it is used. It is deliberately NOT a closure walk — the fixtures reach
+ * `protocol.ts` through a *computed* specifier (`await import(protocolUrl)`), which
+ * {@link scanClosure} would correctly refuse as unresolvable. The property here is about where
+ * a statement sits, not about what the file transitively reaches.
+ */
+export function gateOrdering(code: string, label = 'gate-fixture.mjs'): GateOrdering {
+  const parsed = parseSource(join(BROKER, label), code);
+
+  let gateLine = -1;
+  const visit = (node: ts.Node): void => {
+    if (ts.isVariableDeclaration(node)
+      && ts.isIdentifier(node.name)
+      && node.name.text === 'release'
+      && node.initializer !== undefined
+      && ts.isAwaitExpression(node.initializer)) {
+      const line = parsed.file.getLineAndCharacterOfPosition(node.getStart(parsed.file)).line + 1;
+      if (gateLine < 0 || line < gateLine) gateLine = line;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(parsed.file);
+
+  // Min over ALL findings, not just calls: an `import 'child_process'` above the gate is a
+  // pre-`go` process-creation capability even before anything calls it, and the conservative
+  // direction is the one that cannot be argued into a false pass.
+  const firstProcessCreationLine = parsed.findings.length === 0
+    ? -1
+    : Math.min(...parsed.findings.map((f) => f.line));
+
+  return { gateLine, firstProcessCreationLine, findings: parsed.findings };
+}
+
 /* ------------------------------------------------------------------------- */
 /* Calibration — before any verdict from this instrument is believed          */
 /* ------------------------------------------------------------------------- */
@@ -562,5 +635,90 @@ describe('CP-063 §4.11.1a — the governed import sits after the gate', () => {
       'const release = await released;',
     ].join('\n');
     expect(positions(twoGates).gate).toBeGreaterThan(positions(twoGates).governedImport);
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* §23.6 — the gate itself, which the runtime cannot prove                    */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The half §23.6 records as still owed.
+ *
+ * `embedding-broker-custody.test.ts`'s composite drives a real two-level tree and shows a
+ * grandchild contained and killed — but its dummy worker is **ungated**, so that containment
+ * holds because adoption completes within Bun's ~50 ms child startup: **by timing, not by the
+ * gate.** Reading it as proof of the gate would be the composite-from-parts overclaim §4.2a
+ * records Revs 26/27 making.
+ *
+ * The discrimination therefore cannot live at runtime, because **both fixtures pass at
+ * runtime** under ordinary timing. It lives here, in source order. The custody test carries
+ * the complementary runtime arms — including one that delays adoption deliberately, turning
+ * the ordinary race into a determined outcome and exhibiting the descendant escape the gate
+ * exists to prevent. Neither file's arm subsumes the other's, and each claims only its half.
+ */
+describe('CP-063 §23.6 — the gated start, statically', () => {
+  const gatedOf = (): GateOrdering => gateOrdering(GATED_WORKER_SOURCE, 'worker-gated.mjs');
+  const ungatedOf = (): GateOrdering => gateOrdering(UNGATED_WORKER_SOURCE, 'worker-ungated.mjs');
+
+  /**
+   * Calibrate before either verdict is believed.
+   *
+   * Two ways the ordering arms below could pass while establishing nothing: a sentinel could
+   * make the comparison `-1 < n` trivially true, and the "negative" could differ from the arm
+   * in some *other* respect, so its failure would be attributable to that instead of to
+   * ordering. Both are closed here.
+   */
+  test('CALIBRATION — both positions found in both fixtures, which differ ONLY in order', () => {
+    const gated = gatedOf();
+    const ungated = ungatedOf();
+
+    expect({
+      gatedGate: gated.gateLine >= 0,
+      gatedSpawn: gated.firstProcessCreationLine >= 0,
+      ungatedGate: ungated.gateLine >= 0,
+      ungatedSpawn: ungated.firstProcessCreationLine >= 0,
+    }).toEqual({ gatedGate: true, gatedSpawn: true, ungatedGate: true, ungatedSpawn: true });
+
+    // Exactly ONE process-creation reference in each, so "the first" is not standing in front
+    // of a second one that sits on the wrong side of the gate.
+    expect(gated.findings.length).toBe(1);
+    expect(ungated.findings.length).toBe(1);
+
+    // The pair is confusable BY CONSTRUCTION: identical statements, different order. The
+    // marker string `'grandchild_spawned'` appears in both and is matched by neither — the
+    // instrument's own prose-is-not-a-call calibration, exercised incidentally here.
+    const statements = (source: string): string[] =>
+      source.split('\n').map((line) => line.trim()).filter(Boolean).sort();
+    expect(statements(UNGATED_WORKER_SOURCE)).toEqual(statements(GATED_WORKER_SOURCE));
+
+    // …and they really are different texts, or both arms below describe one string.
+    expect(UNGATED_WORKER_SOURCE).not.toBe(GATED_WORKER_SOURCE);
+  });
+
+  test('ARM — the gated worker creates no process before the gate', () => {
+    const { gateLine, firstProcessCreationLine } = gatedOf();
+    expect(gateLine).toBeLessThan(firstProcessCreationLine);
+  });
+
+  test('CONFUSABLE NEGATIVE — the ungated worker is caught HERE, not by the runtime', () => {
+    const { gateLine, firstProcessCreationLine } = ungatedOf();
+    expect(gateLine).toBeGreaterThan(firstProcessCreationLine);
+  });
+
+  /**
+   * The production worker held to the same predicate the fixtures are.
+   *
+   * `worker.ts`'s closure is already proven to reach **no** process-creation API at all, which
+   * is strictly stronger than ordering — so this arm cannot fail while that one passes. It is
+   * here because the two make different claims: that one says the capability is absent, this
+   * one says the *instrument* agrees when pointed at the real module, so a future `worker.ts`
+   * that legitimately gained a post-gate spawn would still be checked for position rather
+   * than silently exempted.
+   */
+  test('the production worker has no process creation to order (stronger than the arm)', () => {
+    const { gateLine, firstProcessCreationLine } = gateOrdering(readFileSync(WORKER, 'utf8'), 'worker.ts');
+    expect(gateLine).toBeGreaterThan(0);          // the gate is found in the real module
+    expect(firstProcessCreationLine).toBe(-1);    // and there is nothing to order against it
   });
 });

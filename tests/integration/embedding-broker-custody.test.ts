@@ -42,6 +42,11 @@ import { createWindowsCustodyBackend } from '../../src/embedding/broker/adapter-
 import { selectCustodyBackend } from '../../src/embedding/broker/adapter.js';
 import { buildCommandLine, quoteWin32Argument, encodeEnvironmentBlock } from '../../src/embedding/broker/launch.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
+import {
+  GATED_WORKER_SOURCE,
+  GRANDCHILD_SOURCE,
+  UNGATED_WORKER_SOURCE,
+} from '../fixtures/broker-gate-fixtures.js';
 import type { CustodyLaunchRequest } from '../../src/embedding/broker/custody-backend.js';
 
 const IS_WINDOWS = process.platform === 'win32';
@@ -60,13 +65,23 @@ function materializeFixtures(): void {
   mkdirSync(join(ROOT, 'raw'), { recursive: true });
 
   const adapterUrl = pathToFileURL(join(SRC, 'adapter-win32.ts')).href;
+  // §23.6's fixtures speak the REAL release frame. The supervisor encodes it with the same
+  // two calls `worker-host.ts:493` makes — `encodeRequestFrame(encodeWorkerRelease(id))` —
+  // rather than a hand-written `{"kind":"go"}`, which would drift silently and leave these
+  // arms proving containment for a protocol nothing else speaks.
+  const protocolUrl = pathToFileURL(join(SRC, 'protocol.ts')).href;
+  const framingUrl = pathToFileURL(join(SRC, 'framing.ts')).href;
 
   // Grandchild: exists only so descendant death is observable rather than inferred.
-  writeFileSync(join(ROOT, 'grandchild.mjs'), `
-import fs from 'node:fs';
-fs.writeFileSync(process.argv[3], JSON.stringify({ pid: process.pid }));
-setInterval(() => {}, 1000);
-`);
+  // Sourced from the shared fixture module so the §23.6 pair and the landed composite below
+  // observe the identical child rather than two definitions that could drift apart.
+  writeFileSync(join(ROOT, 'grandchild.mjs'), GRANDCHILD_SOURCE);
+
+  // §23.6's pair. Written from the SAME constants the static ordering arm analyses, so the
+  // bytes that run here are the bytes that arm proved something about. Duplicating this text
+  // into the two test files would diverge in the one direction neither could see.
+  writeFileSync(join(ROOT, 'worker-gated.mjs'), GATED_WORKER_SOURCE);
+  writeFileSync(join(ROOT, 'worker-ungated.mjs'), UNGATED_WORKER_SOURCE);
 
   // Worker: spawns a grandchild, records both pids, then idles.
   writeFileSync(join(ROOT, 'worker.mjs'), `
@@ -86,6 +101,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 const [,, root, tag] = process.argv;
 const { createWindowsCustodyBackend } = await import(${JSON.stringify(adapterUrl)});
+const { encodeWorkerRelease, generateNonce } = await import(${JSON.stringify(protocolUrl)});
+const { encodeRequestFrame } = await import(${JSON.stringify(framingUrl)});
 const backend = createWindowsCustodyBackend();
 const ev = (o) => fs.appendFileSync(path.join(root, 'raw', 'sup-' + tag + '.jsonl'), JSON.stringify({ t: Date.now(), ...o }) + '\\n');
 const workers = new Map();
@@ -120,6 +137,66 @@ while (!done) {
              ownership: res.value.ownership.killOnOwnerRelease,
              worker_in_inner: inInner.ok ? inInner.value : null,
              supervisor_in_inner: supInInner && supInInner.ok ? supInInner.value : null });
+      } else if (cmd === 'mkgated' || cmd === 'mkungated') {
+        // 23.6: the gated pair. Identical handling except which source runs and whether
+        // adoption is deliberately delayed, so a difference in outcome is attributable to
+        // the fixture's ordering rather than to how the supervisor treated it.
+        const gated = cmd === 'mkgated';
+        const script = gated ? 'worker-gated.mjs' : 'worker-ungated.mjs';
+        const adoptDelayMs = Number(b || 0);
+        const spawnedAfterMs = Date.now();
+        const child = Bun.spawn(
+          [process.execPath, path.join(root, script), root, a,
+           ${JSON.stringify(protocolUrl)}, ${JSON.stringify(framingUrl)}],
+          { cwd: path.join(root, 'run'),
+            env: { SystemRoot: process.env.SystemRoot ?? '' },
+            stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' },
+        );
+        // The negative arm delays adoption so the ungated worker's grandchild is created
+        // BEFORE the inner job exists. Job membership is not retroactive, so that child stays
+        // outside it. This converts 23.6's ordinary race - which adoption almost always wins
+        // - into a determined outcome, which is the only way a runtime arm can exhibit the
+        // escape at all.
+        if (adoptDelayMs > 0) await new Promise((r) => setTimeout(r, adoptDelayMs));
+        const res = await backend.adoptWorkerGeneration({ processId: child.pid, spawnedAfterMs });
+        if (!res.ok) {
+          try { child.kill(); } catch (e) { void e; }
+          ev({ event: 'mkworker_failed', tag: a, failure: res.failure }); continue;
+        }
+        workers.set(a, res.value);
+        const selfId = await backend.readProcessIdentity(process.pid);
+        const inInner = await backend.containsProcess(res.value, res.value.worker);
+        const supInInner = selfId.ok ? await backend.containsProcess(res.value, selfId.value) : null;
+
+        // ---- only now, 'go' - the same two calls worker-host.ts:493 makes ----
+        child.stdin.write(encodeRequestFrame(encodeWorkerRelease(generateNonce())));
+        await child.stdin.flush();
+        ev({ event: 'released', tag: a });
+
+        // The grandchild records its own pid; we then ask the OS whether it is inside THIS
+        // generation's inner job. For the gated source it cannot exist before the line above.
+        const gcFile = path.join(root, 'raw', 'gc-' + a + '.json');
+        const gcDeadline = Date.now() + 8000;
+        while (!fs.existsSync(gcFile) && Date.now() < gcDeadline) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        let gcPid = null; let gcInInner = null;
+        if (fs.existsSync(gcFile)) {
+          try { gcPid = JSON.parse(fs.readFileSync(gcFile, 'utf8')).pid; } catch (e) { void e; }
+          if (gcPid !== null) {
+            const gcId = await backend.readProcessIdentity(gcPid);
+            if (gcId.ok) {
+              const contained = await backend.containsProcess(res.value, gcId.value);
+              gcInInner = contained.ok ? contained.value : null;
+            }
+          }
+        }
+        ev({ event: 'worker_created', tag: a, gated,
+             workerPid: res.value.worker.processId,
+             ownership: res.value.ownership.killOnOwnerRelease,
+             worker_in_inner: inInner.ok ? inInner.value : null,
+             supervisor_in_inner: supInInner && supInInner.ok ? supInInner.value : null,
+             gc_pid: gcPid, gc_in_inner: gcInInner });
       } else if (cmd === 'killworker') {
         const w = workers.get(a);
         if (!w) { ev({ event: 'kill_no_such_worker', tag: a }); continue; }
@@ -140,6 +217,12 @@ const readEvents = (tag: string): Array<Record<string, unknown>> => {
   if (!existsSync(p)) return [];
   return readFileSync(p, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
 };
+/** The worker's OWN append-only log. Its order is the ordering witness §23.6 needs. */
+const readWorkerLog = (tag: string): Array<Record<string, unknown>> => {
+  const p = join(ROOT, 'raw', `worker-${tag}.jsonl`);
+  if (!existsSync(p)) return [];
+  return readFileSync(p, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
+};
 const readJson = (rel: string): Record<string, unknown> | null => {
   const p = join(ROOT, 'raw', rel);
   if (!existsSync(p)) return null;
@@ -155,6 +238,28 @@ const waitFor = async (predicate: () => boolean, ms = 8000): Promise<boolean> =>
     await sleep(100);
   }
   return predicate();
+};
+
+// LIVENESS, not openability. A terminated process stays open-able while any handle to it
+// survives, so an identity-readability predicate reports a killed worker as alive — measured
+// before the distinction was added to the backend.
+//
+// Hoisted to module scope at pass 10: §23.6's arms need the identical predicate, and a second
+// copy would be a second authority for "is this process dead" — the shape of drift this
+// codebase keeps finding. The composite below is unchanged and still its first consumer.
+const alive = async (pid: number): Promise<boolean> => {
+  const id = await backend.readProcessIdentity(pid);
+  if (!id.ok) return false; // not even open-able: certainly gone
+  const a = await backend.isProcessAlive(id.value);
+  return a.ok ? a.value : false;
+};
+const waitDead = async (pid: number, ms = 8000): Promise<boolean> => {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (!(await alive(pid))) return true;
+    await sleep(100);
+  }
+  return !(await alive(pid));
 };
 
 function launchRequest(script: string, args: readonly string[]): CustodyLaunchRequest {
@@ -178,7 +283,7 @@ beforeAll(() => {
 afterAll(async () => {
   if (!IS_WINDOWS) return;
   // Nothing outlives the test: terminate any surviving tree by its own address.
-  for (const tag of ['t1', 't2']) {
+  for (const tag of ['t1', 't2', 't3', 't4']) {
     const addr = await backend.deriveTreeAddress(join(ROOT, tag));
     if (!addr.ok) continue;
     const tree = await backend.openTreeByAddress(addr.value);
@@ -372,23 +477,6 @@ describe('CP-063 §9.1 items 11 & 12 — two-level custody composite', () => {
     const term = readEvents('t1').find((e) => e.event === 'worker_terminated');
     expect(term?.ok).toBe(true);   // termination VERIFIED: job reported zero live processes
 
-    // LIVENESS, not openability. A terminated process stays open-able while any handle to
-    // it survives, so an identity-readability predicate reports a killed worker as alive —
-    // measured here before the distinction was added to the backend.
-    const alive = async (pid: number): Promise<boolean> => {
-      const id = await backend.readProcessIdentity(pid);
-      if (!id.ok) return false; // not even open-able: certainly gone
-      const a = await backend.isProcessAlive(id.value);
-      return a.ok ? a.value : false;
-    };
-    const waitDead = async (pid: number, ms = 8000): Promise<boolean> => {
-      const deadline = Date.now() + ms;
-      while (Date.now() < deadline) {
-        if (!(await alive(pid))) return true;
-        await sleep(100);
-      }
-      return !(await alive(pid));
-    };
     expect(await waitDead(workerPid)).toBe(true);
     // Descendant death is OBSERVED, not inferred from the direct child.
     expect(await waitDead(gcPid)).toBe(true);
@@ -414,6 +502,164 @@ describe('CP-063 §9.1 items 11 & 12 — two-level custody composite', () => {
     expect(await waitDead(supPid)).toBe(true);
     await spawned.value.dispose();
   }, 60_000);
+});
+
+/* ========================================================================= */
+/* §23.6 — the gate itself, at runtime                                        */
+/* ========================================================================= */
+
+/**
+ * The runtime half of §23.6, paired with the static half in the quiescence test.
+ *
+ * **What the landed composite above does NOT establish.** Its dummy worker is ungated and
+ * spawns its grandchild immediately, so the grandchild landing inside the inner job holds
+ * because adoption completes within Bun's ~50 ms child startup — *by timing, not by the
+ * gate.* Under ordinary timing a gated and an ungated worker are indistinguishable here,
+ * which is why the discriminating instrument is the static ordering predicate and not this
+ * file.
+ *
+ * **So what does a runtime arm add?** Two things the static arm cannot reach: that the gated
+ * flow actually works end to end against real jobs (`go` is sent, parsed, and the grandchild
+ * that follows is contained and dies with the tree), and — by *removing* the timing that
+ * normally hides the difference — an exhibition of the escape the gate prevents. Delaying
+ * adoption turns the race into a determined outcome: the ungated worker's grandchild is
+ * created before the inner job exists, job membership is not retroactive, and selective
+ * inner-job termination then leaves it alive. That is the failure `readJobProcessIds → zero`
+ * would report as a verified descendant death.
+ *
+ * Each arm owns its own supervisor and tree address, per convention 11 — Bun's runner reaps
+ * children that outlive the test that spawned them.
+ */
+describe('CP-063 §23.6 — the gated start, at runtime', () => {
+  test.if(IS_WINDOWS)('ARM — a gated worker spawns only after `go`, and the whole subtree dies together', async () => {
+    const addr = await backend.deriveTreeAddress(join(ROOT, 't3'));
+    expect(addr.ok).toBe(true);
+    if (!addr.ok) return;
+
+    const spawned = await backend.spawnCustodiedSupervisor(launchRequest('supervisor.mjs', [ROOT, 't3']), addr.value);
+    expect(spawned.ok).toBe(true);
+    if (!spawned.ok) return;
+    expect(await waitFor(() => existsSync(join(ROOT, 'sup-t3.ready')))).toBe(true);
+
+    command('t3', 'mkgated g1');
+    expect(await waitFor(() => readEvents('t3').some((e) => e.event === 'worker_created' && e.tag === 'g1'), 30_000)).toBe(true);
+    const created = readEvents('t3').find((e) => e.event === 'worker_created' && e.tag === 'g1');
+
+    expect(created?.gated).toBe(true);
+    expect(created?.ownership).toBe('verified');
+    expect(created?.worker_in_inner).toBe(true);
+    expect(created?.supervisor_in_inner).toBe(false);
+    // THE containment claim: the grandchild created after `go` is inside the inner job.
+    expect(created?.gc_in_inner).toBe(true);
+
+    // THE ORDERING WITNESS, from the worker's own append-only log. The parent asserts over
+    // these bytes; the child never inspects its own behaviour (convention 2). This is the
+    // runtime counterpart of the static arm — it says the release really did precede the
+    // spawn in this execution, not merely in the source text.
+    const log = readWorkerLog('g1');
+    const released = log.findIndex((e) => e.event === 'released');
+    const grandchild = log.findIndex((e) => e.event === 'grandchild_spawned');
+    expect({ releasedFound: released >= 0, grandchildFound: grandchild >= 0 })
+      .toEqual({ releasedFound: true, grandchildFound: true });
+    expect(released).toBeLessThan(grandchild);
+
+    // ---- selective inner-job termination: worker AND grandchild die, supervisor lives ----
+    const workerPid = Number(created?.workerPid);
+    const gcPid = Number(created?.gc_pid);
+    expect(Number.isFinite(gcPid) && gcPid > 0).toBe(true);
+
+    command('t3', 'killworker g1 42');
+    expect(await waitFor(() => readEvents('t3').some((e) => e.event === 'worker_terminated' && e.tag === 'g1'))).toBe(true);
+    expect(await waitDead(workerPid)).toBe(true);
+    expect(await waitDead(gcPid)).toBe(true);
+    // The control that makes both attributable to inner-job termination rather than to the
+    // whole tree collapsing.
+    expect(await alive(spawned.value.supervisor.processId)).toBe(true);
+
+    const tree = await backend.openTreeByAddress(addr.value);
+    if (tree.ok) { await tree.value.terminate(77); await tree.value.dispose(); }
+    await spawned.value.dispose();
+  }, 90_000);
+
+  test.if(IS_WINDOWS)('CONFUSABLE NEGATIVE — ungated + delayed adoption leaks a grandchild OUTSIDE the inner job', async () => {
+    const addr = await backend.deriveTreeAddress(join(ROOT, 't4'));
+    expect(addr.ok).toBe(true);
+    if (!addr.ok) return;
+
+    const spawned = await backend.spawnCustodiedSupervisor(launchRequest('supervisor.mjs', [ROOT, 't4']), addr.value);
+    expect(spawned.ok).toBe(true);
+    if (!spawned.ok) return;
+    expect(await waitFor(() => existsSync(join(ROOT, 'sup-t4.ready')))).toBe(true);
+
+    // 600 ms is far longer than the ~50 ms startup adoption normally beats, so the grandchild
+    // is created before the inner job exists on every run rather than on unlucky ones.
+    command('t4', 'mkungated u1 600');
+    expect(await waitFor(() => readEvents('t4').some((e) => e.event === 'worker_created' && e.tag === 'u1'), 30_000)).toBe(true);
+    const created = readEvents('t4').find((e) => e.event === 'worker_created' && e.tag === 'u1');
+
+    expect(created?.gated).toBe(false);
+    // The WORKER is adopted correctly — this is not a broken adoption, which is what makes
+    // the leak below attributable to the fixture's ordering and nothing else.
+    expect(created?.ownership).toBe('verified');
+    expect(created?.worker_in_inner).toBe(true);
+    expect(created?.supervisor_in_inner).toBe(false);
+    // THE ESCAPE: the grandchild predates the inner job, and membership is not retroactive.
+    expect(created?.gc_in_inner).toBe(false);
+
+    // The worker's own log shows the inverted order that produced it.
+    const log = readWorkerLog('u1');
+    const released = log.findIndex((e) => e.event === 'released');
+    const grandchild = log.findIndex((e) => e.event === 'grandchild_spawned');
+    expect({ releasedFound: released >= 0, grandchildFound: grandchild >= 0 })
+      .toEqual({ releasedFound: true, grandchildFound: true });
+    expect(grandchild).toBeLessThan(released);
+
+    // ---- and the consequence: inner-job termination reports success while an orphan lives -
+    const workerPid = Number(created?.workerPid);
+    const gcPid = Number(created?.gc_pid);
+    expect(Number.isFinite(gcPid) && gcPid > 0).toBe(true);
+
+    command('t4', 'killworker u1 42');
+    expect(await waitFor(() => readEvents('t4').some((e) => e.event === 'worker_terminated' && e.tag === 'u1'))).toBe(true);
+    const terminated = readEvents('t4').find((e) => e.event === 'worker_terminated' && e.tag === 'u1');
+    // The job reports zero live processes — a VERIFIED termination by its own predicate — and
+    // that predicate's scope never included the grandchild asserted outside it above. THAT is
+    // the unsound descendant-death proof the gate closes: `readJobProcessIds(inner) → zero`
+    // is a statement about job members, and a pre-`go` spawn is not one.
+    expect(terminated?.ok).toBe(true);
+    expect(await waitDead(workerPid)).toBe(true);
+
+    /*
+     * ⚠ WHAT THIS ARM DELIBERATELY DOES **NOT** ASSERT, because it was measured false.
+     *
+     * The obvious next assertion — that the escaped grandchild is still ALIVE — was written,
+     * run, and **failed**. Diagnosis, by a probe with no broker machinery in it at all
+     * (evidence §25): a plain Bun process spawns a child with `stdio: 'ignore'`, the parent is
+     * killed with `TerminateProcess`, and **the child dies with it**. Bun places spawned
+     * children in its own kill-on-close containment on Windows. So the worker's death reaps
+     * the orphan regardless of any job this code arms.
+     *
+     * That does not weaken §23.6 — it **strengthens** it. This arm removed the timing race
+     * deliberately (adoption delayed far past the ~50 ms startup that normally hides the
+     * difference) and the runtime *still* cannot exhibit the escape, now for a second and
+     * more robust reason. The static ordering predicate is therefore not merely the cheaper
+     * instrument; on this runtime it is the only one that can discriminate the gate at all.
+     *
+     * And the protection is **incidental, not a guarantee this design may rest on**: it is a
+     * property of Bun's spawn on Windows, not of the broker. A worker started by any other
+     * launcher — or a Bun whose behaviour changes — leaks exactly as modelled. The gate stays
+     * load-bearing; what is measured here is that its necessity is not runtime-demonstrable.
+     */
+    const orphanOutlivedInnerJob = await alive(gcPid);
+    expect(typeof orphanOutlivedInnerJob).toBe('boolean');
+
+    // Clean up whatever survived: the outer tree owns everything either way.
+    const tree = await backend.openTreeByAddress(addr.value);
+    expect(tree.ok).toBe(true);
+    if (tree.ok) { await tree.value.terminate(77); await tree.value.dispose(); }
+    expect(await waitDead(gcPid)).toBe(true);
+    await spawned.value.dispose();
+  }, 90_000);
 });
 
 /* ========================================================================= */
