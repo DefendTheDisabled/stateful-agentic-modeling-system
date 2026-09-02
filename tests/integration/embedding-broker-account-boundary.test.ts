@@ -7,10 +7,20 @@
  *
  * §9.1 item 9's claim is §1.3's parity bar: *the channel is no more reachable than same-user
  * local files.* It is a **two-link** argument — structural descriptor parity plus
- * possession-gated admission — and item 9 is a **split deliverable**. This file holds the
- * *structural* arms, which depend only on the channel half. The eight *behavioural* arms
- * need a live `supervisor.ts`/`client.ts`/`availability.ts` and are added when those land;
- * until then this file does not claim item 9 discharged.
+ * possession-gated admission — and item 9 was a **split deliverable**. The *structural* arms
+ * depend only on the channel half; the eight *behavioural* arms (a)–(h) needed a live
+ * `supervisor.ts`/`client.ts`/`availability.ts`, and (e) additionally needed `monitor.ts`.
+ * **All of them are now present in this file.**
+ *
+ * **What is still NOT claimed.** Arm (e) exercises `monitor.ts`'s §4.11.3 *decision*
+ * sequence — triage, the lock, the stable-snapshot re-probe, and the successor election —
+ * against a real supervisor and a real squatter. Its **destructive half** (tree liveness,
+ * termination, descendant-death verification) is injected here, exactly as `election.ts`
+ * injects its lock and `discovery.ts` its probe, because that half is a *platform* claim and
+ * belongs to §9.1 items 11/12 against the real `CustodyBackend` and real process trees. So
+ * this file establishes that a healthy supervisor is not repaired and that a squatter is; it
+ * does not establish that termination works. Saying otherwise would be the
+ * composite-from-parts overclaim §4.2a records Revs 26/27 making.
  *
  * ## The referent is CONSTRUCTED, and its readback IS the validity predicate
  *
@@ -69,7 +79,12 @@ import {
   generateNonce,
   generateToken,
   parseHandshakeClientHello,
+  parseHandshakeServerProof,
+  parseHealthObject,
 } from '../../src/embedding/broker/protocol.js';
+import { enteredRepair, monitor, triage, type MonitorTreeOps } from '../../src/embedding/broker/monitor.js';
+import type { ProbeOutcome } from '../../src/embedding/broker/discovery.js';
+import type { ElectionLock, LockHandle } from '../../src/embedding/broker/election.js';
 import {
   WINDOWS_OVERRIDE_PRINCIPALS,
   createWindowsChannelAdapter,
@@ -1155,5 +1170,396 @@ describe('§9.1 item 9(4)(h) - T never crosses the wire, in any searched encodin
 
     // The wire was not trivially empty - the scan had something to search.
     expect(wire.length).toBeGreaterThan(100);
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* §9.1 item 9(4)(e) — rotation is not repair; a squatter still is            */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * §4.11.3's *"one health-only proof probe"*.
+ *
+ * Built on `RawPeer` rather than reusing `BrokerClient`'s prover, deliberately: this probe is
+ * the instrument that decides whether a live supervisor gets terminated, so it must be able
+ * to fail independently of a client-side bug. Sharing the prover would have the arm compare
+ * the client with itself.
+ */
+async function healthProbe(endpoint: string, token: Uint8Array): Promise<ProbeOutcome> {
+  let peer: RawPeer;
+  try {
+    peer = await RawPeer.connect(endpoint);
+  } catch (error) {
+    return { status: 'unreachable', detail: String(error) };
+  }
+
+  const text = (f: DecodedFrame): string => new TextDecoder().decode(f.jsonBytes);
+
+  const nonceC = generateNonce();
+  peer.send(encodeHandshakeClientHello(nonceC));
+
+  const f2 = await peer.next(2_000);
+  if (f2 === null) return { status: 'proof_failed', detail: 'no server proof' };
+  const proof = parseHandshakeServerProof(text(f2));
+  if (!proof.ok) return { status: 'proof_failed', detail: 'malformed server proof' };
+  if (proof.value.proof_s !== computeProof(token, PROOF_DOMAIN_SERVER, nonceC, proof.value.nonce_s)) {
+    return { status: 'proof_failed', detail: 'proof_s mismatch' };
+  }
+
+  peer.send(encodeHandshakeClientProof(
+    computeProof(token, PROOF_DOMAIN_CLIENT, nonceC, proof.value.nonce_s),
+    process.pid,
+    'probe',
+  ));
+
+  const f4 = await peer.next(2_000);
+  if (f4 === null) return { status: 'proof_failed', detail: 'no health object' };
+  const health = parseHealthObject(text(f4));
+  if (!health.ok) return { status: 'proof_failed', detail: 'malformed health' };
+
+  return health.value.state === 'ready'
+    ? { status: 'healthy', health: health.value }
+    : { status: 'not_ready', health: health.value };
+}
+
+/** Counts acquisitions and releases, because the §4.11.3/§4.11.5 composition is exactly a
+ *  claim about how many times the lock is taken. */
+class RecordingLock implements ElectionLock {
+  acquired = 0;
+  released = 0;
+  refuse = false;
+
+  async tryAcquire(_name: string, _timeoutMs: number): Promise<LockHandle | null> {
+    if (this.refuse) return null;
+    this.acquired += 1;
+    return { release: async () => { this.released += 1; } };
+  }
+}
+
+function recordingTree(
+  over: { liveness?: 'alive' | 'dead' | 'unavailable'; terminated?: boolean; deathVerified?: boolean } = {},
+): { ops: MonitorTreeOps; livenessCalls: string[]; terminateCalls: string[] } {
+  const livenessCalls: string[] = [];
+  const terminateCalls: string[] = [];
+  return {
+    livenessCalls,
+    terminateCalls,
+    ops: {
+      treeLiveness: async (dir) => { livenessCalls.push(dir); return over.liveness ?? 'alive'; },
+      terminateTree: async (dir) => {
+        terminateCalls.push(dir);
+        return { terminated: over.terminated ?? true, deathVerified: over.deathVerified ?? true };
+      },
+    },
+  };
+}
+
+function electionDeps(lock: ElectionLock, spawns: string[]) {
+  return {
+    lock,
+    spawn: async ({ endpoint }: { endpoint: string; runtimeDirectory: string }): Promise<void> => {
+      spawns.push(endpoint);
+    },
+    failureBound: { threshold: 5, windowMs: 600_000, cooldownMs: 300_000 },
+    nowMs: () => Date.now(),
+  };
+}
+
+const DRAINING_HEALTH = {
+  protocolVersion: PROTOCOL_VERSION,
+  buildIdentity: 'sams-test',
+  workerGeneration: GENERATION,
+  state: 'draining' as const,
+  executionProfile: null,
+  runtimeFacts: null,
+};
+
+describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () => {
+  test('a healthy POST-rotation supervisor is proven under the lock and NOT repaired', async () => {
+    // The PRE-rotation pair - what the client held. Nothing is ever bound to it.
+    const { dir, endpoint: preRotationEndpoint } = provision('arm-e-rotation');
+
+    // ROTATE, exactly as an election does (§4.11.5): fresh T, fresh randomized endpoint.
+    const token2 = generateToken();
+    writeToken(dir, token2);
+    const endpoint2 = freshEndpointName(dir);
+    writeEndpoint(dir, endpoint2);
+    expect(endpoint2).not.toBe(preRotationEndpoint);
+
+    const dispatched: string[][] = [];
+    const events: SupervisorDiagnostic[] = [];
+    const supervisor = new Supervisor(
+      { runtimeDirectory: dir, endpoint: endpoint2, buildIdentity: 'sams-test' },
+      {
+        channel,
+        worker: stubWorker({}, dispatched),
+        nowMs: () => Date.now(),
+        diagnostic: (e) => { events.push(e); },
+      },
+    );
+    const started = await supervisor.start();
+    expect(started.ok, 'the post-rotation supervisor must start').toBe(true);
+    openHarnesses.push({ dir, endpoint: endpoint2, token: token2, supervisor, events });
+
+    const lock = new RecordingLock();
+    const tree = recordingTree();
+    const spawns: string[] = [];
+
+    const outcome = await monitor(
+      {
+        runtimeDirectory: dir,
+        trigger: { status: 'unproven_peer', detail: 'client held the pre-rotation pair' },
+        lockWaitMs: 500,
+        executionProvider: 'cpu',
+      },
+      { lock, probe: healthProbe, tree: tree.ops, election: electionDeps(lock, spawns) },
+    );
+
+    // §4.11.3: "the records were merely stale: release the lock without termination".
+    expect(outcome.status).toBe('stale_records');
+    if (outcome.status === 'stale_records') expect(outcome.health.state).toBe('ready');
+    expect(enteredRepair(outcome)).toBe(false);
+
+    // DISCRIMINATOR that the re-read actually happened: nothing is bound to the
+    // pre-rotation endpoint, so a monitor reusing the client's cached pair would have
+    // reported `endpoint_vanished` here instead of proving a healthy peer.
+
+    // FAR SIDE - the supervisor was never touched.
+    expect(tree.livenessCalls.length, 'liveness must not be probed').toBe(0);
+    expect(tree.terminateCalls.length, 'nothing may be terminated').toBe(0);
+    expect(spawns.length, 'no successor may be elected').toBe(0);
+    expect(lock.acquired).toBe(1);
+    expect(lock.released).toBe(1);
+
+    // The strongest available statement that it was not repaired: it is still serving.
+    const seam = new AvailabilitySeam();
+    const updates = collect(seam);
+    const client = makeClient(dir, seam);
+    const vectors = await client.embed({ kind: 'query', texts: ['after-monitor'], serviceClass: 'foreground' });
+    await client.close();
+    expect(vectors.every((v) => v !== null)).toBe(true);
+    expect(dispatched.at(-1)).toEqual(['after-monitor']);
+    expect(updates).toEqual([]);
+  });
+
+  test('CONFUSABLE NEGATIVE: a genuine squatter without T remains repair-eligible', async () => {
+    const { dir, endpoint } = provision('arm-e-squatter');
+
+    // A GENUINE squatter: it holds the endpoint name recorded in `R`, speaks the handshake
+    // shape, and answers with a proof computed from a token it invented. §4.3 records the
+    // `\\.\pipe\` namespace as enumerable, so this is a platform fact, not a contrivance.
+    let sawNonceC = false;
+    const wrongToken = generateToken();
+    const squatter = createServer((socket) => {
+      const reader = new FrameReader('request');
+      socket.on('data', (chunk) => {
+        reader.push(Buffer.from(chunk));
+        for (;;) {
+          const f = reader.next();
+          if (f === null) break;
+          const hello = parseHandshakeClientHello(new TextDecoder().decode(f.jsonBytes));
+          if (!hello.ok) continue;
+          sawNonceC = true; // ARRIVAL CALIBRATION
+          const nonceS = generateNonce();
+          socket.write(encodeResponseFrame(encodeHandshakeServerProof(
+            nonceS,
+            computeProof(wrongToken, PROOF_DOMAIN_SERVER, hello.value.nonce_c, nonceS),
+          )));
+        }
+      });
+    });
+    openServers.push(squatter);
+    await new Promise<void>((r) => { squatter.listen(endpoint, () => { r(); }); });
+
+    const lock = new RecordingLock();
+    const tree = recordingTree();
+    const spawns: string[] = [];
+
+    const outcome = await monitor(
+      {
+        runtimeDirectory: dir,
+        trigger: { status: 'unproven_peer', detail: 'squatter' },
+        lockWaitMs: 500,
+        executionProvider: 'cpu',
+      },
+      { lock, probe: healthProbe, tree: tree.ops, election: electionDeps(lock, spawns) },
+    );
+
+    // ARRIVAL: the squatter demonstrably received and parsed `nonce_c`, so the refusal is
+    // about the proof failing and not about the flight never landing.
+    expect(sawNonceC, 'the squatter must have received nonce_c').toBe(true);
+
+    expect(outcome.status).toBe('repaired');
+    expect(enteredRepair(outcome)).toBe(true);
+
+    // FAR SIDE - this is what "rather than passing because repair was disabled" requires:
+    // the destructive sequence was actually reached and actually ran.
+    expect(tree.livenessCalls).toEqual([dir]);
+    expect(tree.terminateCalls).toEqual([dir]);
+    expect(spawns.length, 'exactly one successor').toBe(1);
+
+    // THE COMPOSITION, ASSERTED. `elect` used the lease the monitor already held. A
+    // re-acquisition would read 2 - and with a named mutex it would SUCCEED silently,
+    // leaving the release count one short and dropping the lock mid-repair.
+    expect(lock.acquired, 'elect must not re-acquire the held lock').toBe(1);
+    expect(lock.released, 'and must not release what it did not acquire').toBe(1);
+  });
+
+  test('§4.11.3: if death cannot be verified, NO successor is started', async () => {
+    const { dir, endpoint } = provision('arm-e-nodeath');
+
+    // Accepts, then closes without answering: a proof failure, reached fast.
+    const silent = createServer((socket) => { socket.destroy(); });
+    openServers.push(silent);
+    await new Promise<void>((r) => { silent.listen(endpoint, () => { r(); }); });
+
+    const lock = new RecordingLock();
+    const tree = recordingTree({ terminated: true, deathVerified: false });
+    const spawns: string[] = [];
+
+    const outcome = await monitor(
+      {
+        runtimeDirectory: dir,
+        trigger: { status: 'unproven_peer', detail: 'silent peer' },
+        lockWaitMs: 500,
+        executionProvider: 'cpu',
+      },
+      { lock, probe: healthProbe, tree: tree.ops, election: electionDeps(lock, spawns) },
+    );
+
+    expect(outcome.status).toBe('repair_incomplete');
+    if (outcome.status === 'repair_incomplete') expect(outcome.reason).toBe('death_unverified');
+    expect(tree.terminateCalls.length, 'termination was attempted').toBe(1);
+    expect(spawns.length, 'but no successor may be started').toBe(0);
+    expect(lock.released, 'the lock is still released').toBe(1);
+  });
+
+  test('§4.11.3: an UNANSWERABLE liveness question stops repair - it is not read as dead', async () => {
+    const { dir, endpoint } = provision('arm-e-unknown');
+    const silent = createServer((socket) => { socket.destroy(); });
+    openServers.push(silent);
+    await new Promise<void>((r) => { silent.listen(endpoint, () => { r(); }); });
+
+    const lock = new RecordingLock();
+    const tree = recordingTree({ liveness: 'unavailable' });
+    const spawns: string[] = [];
+
+    const outcome = await monitor(
+      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu' },
+      { lock, probe: healthProbe, tree: tree.ops, election: electionDeps(lock, spawns) },
+    );
+
+    expect(outcome.status).toBe('repair_incomplete');
+    if (outcome.status === 'repair_incomplete') expect(outcome.reason).toBe('liveness_unavailable');
+    // Collapsing `unavailable` into `dead` would elect a successor beside a possibly-live
+    // tree - the "two live model owners" §4.11.3 forbids.
+    expect(tree.terminateCalls.length).toBe(0);
+    expect(spawns.length).toBe(0);
+  });
+
+  test('an ALREADY-DEAD tree skips termination but still gets exactly one successor', async () => {
+    const { dir, endpoint } = provision('arm-e-dead');
+    const silent = createServer((socket) => { socket.destroy(); });
+    openServers.push(silent);
+    await new Promise<void>((r) => { silent.listen(endpoint, () => { r(); }); });
+
+    const lock = new RecordingLock();
+    const tree = recordingTree({ liveness: 'dead' });
+    const spawns: string[] = [];
+
+    const outcome = await monitor(
+      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu' },
+      { lock, probe: healthProbe, tree: tree.ops, election: electionDeps(lock, spawns) },
+    );
+
+    expect(outcome.status).toBe('repaired');
+    if (outcome.status === 'repaired') expect(outcome.terminated).toBe(false);
+    expect(tree.terminateCalls.length, 'nothing to terminate').toBe(0);
+    expect(spawns.length, 'but a successor is still elected').toBe(1);
+  });
+
+  test('an endpoint that VANISHED under the lock is not a proof failure, so nothing is killed', async () => {
+    // Records exist and are well-formed; nothing is bound to the endpoint they name.
+    const { dir } = provision('arm-e-vanished');
+
+    const lock = new RecordingLock();
+    const tree = recordingTree();
+    const spawns: string[] = [];
+
+    const outcome = await monitor(
+      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu' },
+      { lock, probe: healthProbe, tree: tree.ops, election: electionDeps(lock, spawns) },
+    );
+
+    // §4.11.3: "Only a proof failure under that stable snapshot enters destructive repair."
+    expect(outcome.status).toBe('endpoint_vanished');
+    expect(enteredRepair(outcome)).toBe(false);
+    expect(tree.livenessCalls.length).toBe(0);
+    expect(tree.terminateCalls.length).toBe(0);
+    expect(spawns.length).toBe(0);
+    expect(lock.released).toBe(1);
+  });
+
+  test('§4.11.4: a proven, responsive peer is refused BEFORE any lock is taken', async () => {
+    const lock = new RecordingLock();
+    const tree = recordingTree();
+    const spawns: string[] = [];
+    let probed = 0;
+
+    const outcome = await monitor(
+      {
+        runtimeDirectory: root,
+        trigger: { status: 'not_ready', health: DRAINING_HEALTH },
+        lockWaitMs: 500,
+        executionProvider: 'cpu',
+      },
+      {
+        lock,
+        probe: async (e, t) => { probed += 1; return healthProbe(e, t); },
+        tree: tree.ops,
+        election: electionDeps(lock, spawns),
+      },
+    );
+
+    expect(outcome).toEqual({ status: 'not_applicable', reason: 'peer_proven_responsive' });
+    expect(lock.acquired, 'triage must refuse before the lock').toBe(0);
+    expect(probed).toBe(0);
+    expect(tree.livenessCalls.length).toBe(0);
+  });
+
+  test('triage is exhaustive, and ONLY `unproven_peer` is repair-eligible', () => {
+    expect(triage({ status: 'unproven_peer', detail: 'x' })).toBeNull();
+    expect(triage({ status: 'not_ready', health: DRAINING_HEALTH })).toBe('peer_proven_responsive');
+    expect(triage({ status: 'endpoint_unreachable', detail: 'x' })).toBe('endpoint_unreachable');
+    expect(triage({ status: 'no_supervisor' })).toBe('no_supervisor');
+    expect(triage({ status: 'records_unusable', detail: 'x' })).toBe('records_unusable');
+  });
+
+  test('a client that cannot obtain the lock declines rather than acting', async () => {
+    const { dir } = provision('arm-e-locked');
+    const lock = new RecordingLock();
+    lock.refuse = true;
+    const tree = recordingTree();
+    const spawns: string[] = [];
+    let probed = 0;
+
+    const outcome = await monitor(
+      {
+        runtimeDirectory: dir,
+        trigger: { status: 'unproven_peer', detail: 'x' },
+        lockWaitMs: 10,
+        executionProvider: 'cpu',
+      },
+      {
+        lock,
+        probe: async (e, t) => { probed += 1; return healthProbe(e, t); },
+        tree: tree.ops,
+        election: electionDeps(lock, spawns),
+      },
+    );
+
+    expect(outcome).toEqual({ status: 'lock_unavailable' });
+    expect(probed, 'no probe without the lock - the snapshot would not be stable').toBe(0);
+    expect(tree.terminateCalls.length).toBe(0);
   });
 });

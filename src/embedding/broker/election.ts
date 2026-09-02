@@ -177,6 +177,24 @@ export interface ElectionRequest {
   readonly userAuthorizedGpu?: boolean;
   /** §4.3 / §4.7: how long a losing client waits before spending its retry. */
   readonly lockWaitMs: number;
+  /**
+   * A lock the caller ALREADY holds, for §4.11.3 step 4.
+   *
+   * **This exists because the CP's two sequences compose over the same primitive and it
+   * never says how.** §4.11.3 has the monitor *"take the same singleton election lock used
+   * for spawn"*, and its step 4 then requires it to *"elect and start exactly one
+   * successor"* — but §4.11.5's issuance order begins *"acquire the election lock"*, the
+   * one already held. Re-acquiring is not a benign no-op: with a byte-range lock it
+   * deadlocks, and **with a named mutex it silently succeeds**, because A0 measured that a
+   * named mutex is re-entrant for its owning thread. The re-entrant case is the dangerous
+   * one — it would look like working code while the release count no longer matches, so the
+   * lock would be dropped one acquisition early, mid-repair.
+   *
+   * When supplied, `elect` performs no acquisition and **no release**: the lock belongs to
+   * its holder for the whole repair, exactly as §4.11.3 requires. Passing the lease rather
+   * than re-taking it is what makes that structural instead of a rule someone must remember.
+   */
+  readonly heldLock?: LockHandle;
 }
 
 /**
@@ -192,7 +210,8 @@ export interface ElectionRequest {
 export async function elect(request: ElectionRequest, deps: ElectionDependencies): Promise<ElectionOutcome> {
   const { runtimeDirectory: dir } = request;
 
-  const handle = await deps.lock.tryAcquire(electionLockName(dir), request.lockWaitMs);
+  // A lock supplied by the caller is USED, never re-acquired — see `heldLock`.
+  const handle = request.heldLock ?? await deps.lock.tryAcquire(electionLockName(dir), request.lockWaitMs);
   if (handle === null) return { status: 'lost_race' };
 
   try {
@@ -278,6 +297,9 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
   } finally {
     // 5. release — in `finally`, because a lock held past a throw is the bricking failure
     //    §4.11.3 spends a whole subsection forbidding, arriving by a different route.
-    await handle.release();
+    //    Release ONLY what this call acquired: a caller-supplied lease belongs to its
+    //    holder for the whole of §4.11.3's repair, and dropping it here would end the
+    //    monitor's exclusivity while it is still terminating a tree.
+    if (request.heldLock === undefined) await handle.release();
   }
 }
