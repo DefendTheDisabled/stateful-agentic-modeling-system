@@ -891,6 +891,82 @@ export function decodeVectorPayload(bytes: Uint8Array, itemCount: number, dimens
 }
 
 /* ------------------------------------------------------------------------- */
+/* §4.6's accepted-vector contract                                            */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Tolerance for the L2-norm check, **pinned here because §4.6 requires one and names none.**
+ *
+ * §4.6: *"Before accepting vectors the client validates count, dimensions, componentwise
+ * finiteness, and **L2 norm within tolerance**."* The clause is normative and the number is
+ * not given, so this is a Stage-A pin to be recorded for Rev 38 rather than a measurement.
+ *
+ * **Derived, not guessed.** A unit vector stored as 768 Float32 components deviates from
+ * exactly 1.0 only by accumulated representation error: roughly
+ * `sqrt(768) × eps_f32 / 2 ≈ 27.7 × 6e-8 ≈ 1.7e-6`. The sum of squares below is accumulated
+ * in float64, so it adds nothing material. `1e-3` therefore sits ~500× above the largest
+ * error a correct implementation can produce, and far below anything a corrupted payload,
+ * a wrong dtype, or a mis-strided read would yield. It is deliberately loose: this check
+ * exists to catch garbage, and a tight bound would turn ordinary rounding into an outage.
+ */
+export const L2_NORM_TOLERANCE = 1e-3;
+
+/**
+ * §4.6's *"componentwise finiteness, and L2 norm within tolerance"*, as a pure predicate.
+ *
+ * Returns a content-free description of the first violation, or `null`. **No component value
+ * ever appears in the message** — §9.1 item 10 puts vectors in the never-log set alongside
+ * text and `T`, so a diagnostic that quoted the offending float would leak exactly what the
+ * boundary exists to keep in.
+ *
+ * ## The norm check is conditional, and that conditionality is load-bearing
+ *
+ * It applies only when the profile declares `normalize: true`. Enforcing unit norm
+ * unconditionally would be a bug rather than extra safety: §3.5.1 makes `normalize` part of
+ * the compared core precisely because a profile may legitimately not normalize, and such a
+ * profile's perfectly good vectors would then be rejected by a client that had decided all
+ * embeddings are unit length. Finiteness, by contrast, is unconditional — no profile makes a
+ * NaN acceptable.
+ *
+ * ## Why a zero vector is a violation rather than an edge case
+ *
+ * Under `normalize: true` a zero vector has norm 0 and fails. That is correct: normalization
+ * cannot produce it, so its presence means the payload is not what the profile claims. It is
+ * also the shape a mis-strided or truncated read most often produces, which is the failure
+ * this check is really for.
+ */
+export function vectorContractViolation(
+  vectors: readonly Float32Array[],
+  profile: { readonly normalize: boolean },
+): string | null {
+  for (let i = 0; i < vectors.length; i += 1) {
+    const vector = vectors[i]!;
+    if (vector.length !== VECTOR_DIMENSIONS) {
+      return `vector ${i}: ${vector.length} components, expected ${VECTOR_DIMENSIONS}`;
+    }
+
+    let sumOfSquares = 0;
+    for (let j = 0; j < vector.length; j += 1) {
+      const component = vector[j]!;
+      // Catches NaN and ±Infinity together. A NaN comparison is false against everything,
+      // so an ordering test here would silently admit the exact value it exists to reject.
+      if (!Number.isFinite(component)) return `vector ${i}: component ${j} is not finite`;
+      sumOfSquares += component * component;
+    }
+
+    if (profile.normalize) {
+      const norm = Math.sqrt(sumOfSquares);
+      if (Math.abs(norm - 1) > L2_NORM_TOLERANCE) {
+        // The norm is a scalar summary of the whole vector, not a component, so reporting its
+        // deviation discloses nothing about the content.
+        return `vector ${i}: L2 norm deviates by ${Math.abs(norm - 1).toExponential(2)}`;
+      }
+    }
+  }
+  return null;
+}
+
+/* ------------------------------------------------------------------------- */
 /* requestId lifetime (§4.5, §9.1 item 4) — deferred WITH this module          */
 /* ------------------------------------------------------------------------- */
 

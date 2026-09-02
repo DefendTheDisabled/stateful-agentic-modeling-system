@@ -68,6 +68,7 @@ import {
   parseHealthObject,
   parseResponseHeader,
   sanitizeToCodePointBoundaries,
+  vectorContractViolation,
   verifyProof,
 } from './protocol.js';
 import { FramedChannel, type ReadableByteSource } from './worker-transport.js';
@@ -547,6 +548,26 @@ export class BrokerClient {
     if (payload === undefined) { waiter.resolve({ kind: 'error', reason: 'invalid_request' }); return; }
     const vectors = decodeVectorPayload(payload, header.itemCount, header.dimensions);
     if (!vectors.ok) { waiter.resolve({ kind: 'error', reason: 'invalid_request' }); return; }
+
+    // §4.6: *"Before accepting vectors the client validates count, dimensions, componentwise
+    // finiteness, and L2 norm within tolerance."* `decodeVectorPayload` covers count,
+    // dimensions and the bounds-checked alignment-safe read; it says nothing about the
+    // VALUES, so until now a worker returning 768 NaNs produced a fully "successful" call.
+    // That is the silent-corruption shape this whole proposal is measured against — the
+    // acceptance bar is bitwise equality, and NaN compares equal to nothing including itself.
+    //
+    // Checked against the profile THIS CLIENT REQUIRES, not the peer's claim about itself: a
+    // peer that lied about `normalize` would otherwise select the weaker check for its own
+    // output. The handshake has already established the two are exact-equal (`onHealth`), so
+    // reading it from `expectedProfile` costs nothing and removes the peer from the decision.
+    //
+    // Request-level, not connection-fatal, and deliberately so: §4.6 reserves connection
+    // death for a frame that cannot be completed mid-stream, and dropping the connection here
+    // would fail every co-tenant's in-flight request over one bad payload. This mirrors the
+    // count-disagreement handling in `embed()`.
+    const violation = vectorContractViolation(vectors.value, this.config.expectedProfile);
+    if (violation !== null) { waiter.resolve({ kind: 'error', reason: 'invalid_request' }); return; }
+
     waiter.resolve({ kind: 'ok', vectors: vectors.value });
   }
 

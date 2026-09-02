@@ -76,7 +76,9 @@ import {
   parseEmbeddingRequestBytes,
   parseHandshakeClientHello,
   parseHandshakeClientProof,
+  vectorContractViolation,
   verifyProof,
+  L2_NORM_TOLERANCE,
 } from '../../src/embedding/broker/protocol.js';
 
 const PROFILE: ComparedCore = buildComparedCore({
@@ -121,6 +123,15 @@ interface WireServer {
   /** Hold a request open instead of answering it, so it can be a co-tenant. */
   answerNext: boolean;
   releaseHeld: () => void;
+  /**
+   * Emit a payload that is well-FRAMED but violates §4.6's value contract.
+   *
+   * Deliberately separate from every existing failure mode in this file: the frame, header,
+   * count and dimensions are all correct, so `decodeVectorPayload` accepts it and only the
+   * value check can reject it. That is what makes an arm using this attributable to
+   * {@link vectorContractViolation} rather than to framing.
+   */
+  corruptNext: 'nan' | 'infinity' | 'zero' | null;
 }
 
 /**
@@ -145,6 +156,7 @@ async function startWireServer(name: string): Promise<WireServer> {
     observed,
     answerNext: true,
     releaseHeld: () => { for (const r of held.splice(0)) r(); },
+    corruptNext: null,
   };
 
   const server = createServer((socket) => {
@@ -214,6 +226,13 @@ async function startWireServer(name: string): Promise<WireServer> {
           const vectors = texts.map((_t, j) => {
             const v = new Float32Array(768);
             v[ordinal * MAX_BATCH_ITEMS + j] = 1;
+            // §4.6's value contract, violated in exactly one way and only on request. The
+            // frame, header, count and dimensions stay correct, so `decodeVectorPayload`
+            // still accepts the payload and the ONLY thing that can reject it is the value
+            // check — which is what makes the arm attributable.
+            if (state.corruptNext === 'nan') v[0] = Number.NaN;
+            else if (state.corruptNext === 'infinity') v[0] = Number.POSITIVE_INFINITY;
+            else if (state.corruptNext === 'zero') v.fill(0);
             return v;
           });
           socket.write(encodeResponseFrame(
@@ -637,6 +656,148 @@ describe('CP-063 §4.5 — over-length caller batches are partitioned, never cla
     expect(server.requests.map((r) => r.kind))
       .toEqual(['document_batch', 'document_batch', 'document_batch']);
     expect(out.map(nonZeroIndex)).toEqual(texts.map((_t, i) => i));
+    await client.close();
+  }, 30_000);
+});
+
+/* ------------------------------------------------------------------------- */
+/* §4.6 — the accepted-vector contract                                        */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * §4.6: *"Before accepting vectors the client validates count, dimensions, componentwise
+ * finiteness, and L2 norm within tolerance."*
+ *
+ * The first two were already enforced by `decodeVectorPayload`; **the value half was not
+ * implemented at all** (recorded at evidence §21.7 item 4), so a worker returning 768 NaNs
+ * produced a fully "successful" call. That is the silent-corruption shape this proposal is
+ * measured against — and NaN is the worst case for it, because `===` compares equal to
+ * nothing including itself, so every value-wise comparator downstream stays quiet.
+ */
+describe('CP-063 §4.6 — accepted-vector contract: finiteness and L2 norm', () => {
+  const unitVector = (): Float32Array => { const v = new Float32Array(768); v[7] = 1; return v; };
+
+  const spreadUnit = (): Float32Array => {
+    const v = new Float32Array(768);
+    const component = 1 / Math.sqrt(768);
+    for (let i = 0; i < v.length; i += 1) v[i] = component;
+    return v;
+  };
+
+  const scaled = (factor: number): Float32Array => {
+    const v = spreadUnit();
+    for (let i = 0; i < v.length; i += 1) v[i] = v[i]! * factor;
+    return v;
+  };
+
+  const NORMALIZING = { normalize: true };
+  const RAW = { normalize: false };
+
+  test('CALIBRATION — a clean unit vector passes, and each single defect fails', () => {
+    // Both shapes of a genuine unit vector: one-hot, and evenly spread. The second matters
+    // because it exercises the accumulation path rather than a single squared 1.
+    expect(vectorContractViolation([unitVector()], NORMALIZING)).toBeNull();
+    expect(vectorContractViolation([spreadUnit()], NORMALIZING)).toBeNull();
+
+    const nan = unitVector(); nan[0] = Number.NaN;
+    expect(vectorContractViolation([nan], NORMALIZING)).toContain('not finite');
+
+    const posInf = unitVector(); posInf[3] = Number.POSITIVE_INFINITY;
+    expect(vectorContractViolation([posInf], NORMALIZING)).toContain('not finite');
+
+    const negInf = unitVector(); negInf[3] = Number.NEGATIVE_INFINITY;
+    expect(vectorContractViolation([negInf], NORMALIZING)).toContain('not finite');
+
+    // Zero cannot be produced by normalization, and it is the shape a mis-strided or
+    // truncated read most often yields.
+    expect(vectorContractViolation([new Float32Array(768)], NORMALIZING)).toContain('L2 norm');
+
+    expect(vectorContractViolation([new Float32Array(767)], NORMALIZING)).toContain('components');
+
+    // The offending MEMBER is identified, so a batch failure is attributable rather than
+    // merely reported.
+    expect(vectorContractViolation([unitVector(), nan], NORMALIZING)).toContain('vector 1');
+
+    // Content-free: no component value, and no vector, reaches the message (§9.1 item 10
+    // puts vectors in the never-log set). The finiteness message names an INDEX only.
+    expect(vectorContractViolation([nan], NORMALIZING)).toBe('vector 0: component 0 is not finite');
+  });
+
+  test('the L2 tolerance DISCRIMINATES at its boundary, in both directions', () => {
+    // Inside the bound must PASS, or the check turns ordinary float32 rounding into an outage.
+    expect(vectorContractViolation([scaled(1 + L2_NORM_TOLERANCE * 0.5)], NORMALIZING)).toBeNull();
+    expect(vectorContractViolation([scaled(1 - L2_NORM_TOLERANCE * 0.5)], NORMALIZING)).toBeNull();
+
+    // Outside must FAIL — and in BOTH directions. A one-sided check would admit a
+    // systematically shrunken payload, which is exactly what a wrong dtype produces.
+    expect(vectorContractViolation([scaled(1 + L2_NORM_TOLERANCE * 2)], NORMALIZING)).toContain('L2 norm');
+    expect(vectorContractViolation([scaled(1 - L2_NORM_TOLERANCE * 2)], NORMALIZING)).toContain('L2 norm');
+  });
+
+  test('normalize:false checks finiteness ONLY — and the conditionality is real', () => {
+    // Legitimate under a non-normalizing profile...
+    expect(vectorContractViolation([scaled(4)], RAW)).toBeNull();
+    expect(vectorContractViolation([new Float32Array(768)], RAW)).toBeNull();
+
+    // ...and rejected under a normalizing one. This PAIR is what makes the conditionality
+    // tested rather than incidental: without it, a future unconditional norm check would
+    // still pass every arm above while silently breaking any non-normalizing profile.
+    expect(vectorContractViolation([scaled(4)], NORMALIZING)).toContain('L2 norm');
+
+    // Finiteness is not conditional on anything — no profile makes a NaN acceptable.
+    const nan = unitVector(); nan[0] = Number.NaN;
+    expect(vectorContractViolation([nan], RAW)).toContain('not finite');
+  });
+
+  test('END TO END — the client refuses a well-framed payload carrying a NaN', async () => {
+    const server = await startWireServer('vec-nan');
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const { client } = makeClient(server.dir, seam);
+    const { background } = createBrokerProviders(client, seam);
+
+    // **THE CONFUSABLE NEGATIVE COMES FIRST**, on the same server, the same connection and
+    // the same client. Without it an all-null result below could be produced by anything —
+    // a handshake failure, a refused profile, a broken fixture — and would be credited to
+    // the value check purely because that is what the arm is named after.
+    const good = await background.embedDocumentBatch(['a']);
+    expect(allNull(good)).toBe(false);
+    expect(events).toEqual([]);
+
+    // The ONLY difference is one component of an otherwise correct payload: same frame, same
+    // header, same count, same dimensions. `decodeVectorPayload` accepts it, so nothing but
+    // the value check can reject it.
+    server.corruptNext = 'nan';
+    const bad = await background.embedDocumentBatch(['b']);
+
+    expect(bad).toHaveLength(1);
+    expect(allNull(bad)).toBe(true);
+
+    // The request ARRIVED and was parsed server-side, so this is a rejection of a delivered
+    // payload rather than a silent non-delivery (§13.5.2: a check that never ran is not a
+    // negative result).
+    expect(server.requests).toHaveLength(2);
+
+    // §9.1 item 20: exactly one typed availability event for the failed call, none for the
+    // successful one.
+    expect(events).toHaveLength(1);
+
+    await client.close();
+  }, 30_000);
+
+  test('END TO END — an all-zero payload is refused under a normalizing profile', async () => {
+    const server = await startWireServer('vec-zero');
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const { client } = makeClient(server.dir, seam);
+    const { background } = createBrokerProviders(client, seam);
+
+    server.corruptNext = 'zero';
+    const out = await background.embedDocumentBatch(['a']);
+
+    expect(allNull(out)).toBe(true);
+    expect(server.requests).toHaveLength(1);
+    expect(events).toHaveLength(1);
     await client.close();
   }, 30_000);
 });
