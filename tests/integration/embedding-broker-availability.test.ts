@@ -138,6 +138,7 @@ interface ProvingServerOptions {
     state: 'starting' | 'ready' | 'draining';
     executionProfile: ComparedCore | null;
     protocolVersion?: string;
+    buildIdentity?: string;
   };
 }
 
@@ -196,7 +197,7 @@ async function startProvingServer(name: string, options: ProvingServerOptions): 
           const h = options.health ?? { state: 'ready' as const, executionProfile: PROFILE };
           socket.write(encodeResponseFrame(encodeHealthObject({
             protocolVersion: h.protocolVersion ?? PROTOCOL_VERSION,
-            buildIdentity: 'sams-test',
+            buildIdentity: h.buildIdentity ?? 'sams-test',
             workerGeneration: GENERATION,
             state: h.state,
             executionProfile: h.executionProfile,
@@ -389,6 +390,50 @@ describe('CP-063 §9.1 item 20 — the two conditions that never reach the wire'
     expect(events.map((e) => e.reason)).toEqual(['unreachable']);
     expect(server.requestsSeen()).toBe(0);
     expect(server.observed.join('\n')).not.toContain('"q"');
+    await client.close();
+  });
+
+  test('an UNRECOGNISED buildIdentity does NOT block, and IS recorded (§9.1 item 3, DD-16)', async () => {
+    // §13.3: *"An unrecognised build identity is recorded and does not block"*. §9.1 item 3
+    // calls for this to be asserted **positively**, and the negative control is the
+    // mismatched `protocolVersion` arm directly above — which must still refuse.
+    //
+    // **This is the Rev 30 demotion, and it exists because the opposite behaviour pinned the
+    // fleet.** Rev 28 failed a client closed to FTS/null/pending whenever its `buildIdentity`
+    // differed from the running supervisor's. Per client that was correct; system-level the
+    // first-started version kept serving while every other-version instance degraded silently
+    // and indefinitely, on *any* difference including a patch that changed nothing (§4.9).
+    //
+    // Placed here rather than in the parity file on the step-4 precedent: this needs a health
+    // object with an arbitrary identity, which the proving server above can publish and a
+    // real worker fixture cannot. Its negative control already lives in this file.
+    const server = await startProvingServer('unknown-build', {
+      answer: null,
+      health: {
+        state: 'ready',
+        executionProfile: PROFILE,
+        buildIdentity: 'totally-unrecognised-build-9.9.9',
+      },
+    });
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const client = makeClient(server.dir, seam);
+
+    const vectors = await client.embed({
+      kind: 'document', texts: ['this must be sent'], serviceClass: 'foreground',
+    });
+
+    // DOES NOT BLOCK: the request was sent and a real vector came back.
+    expect(vectors).toHaveLength(1);
+    expect(vectors[0]).not.toBeNull();
+    expect(server.requestsSeen()).toBe(1);
+    // A success emits no availability event (§9.1 item 20), so the client did not treat the
+    // unfamiliar identity as a degraded condition either.
+    expect(events).toEqual([]);
+    // IS RECORDED: the value is observed and retained, not merely ignored. §3.5.2 keeps it as
+    // a recorded fact precisely so Stage-B B5 can measure whether skew occurs in practice.
+    expect(client.lastObservedBuildIdentity()).toBe('totally-unrecognised-build-9.9.9');
+
     await client.close();
   });
 

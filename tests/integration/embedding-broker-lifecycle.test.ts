@@ -507,7 +507,20 @@ describe('CP-063 §9.1 item 18 — the suspend clock', () => {
 /* Item 8 — DD-10: no replacement when death cannot be verified              */
 /* ========================================================================= */
 
-describe('CP-063 §9.1 item 8 — no successor on unverifiable death (DD-10)', () => {
+/**
+ * **Titled for what these arms establish, not for the item they sit under.**
+ *
+ * An earlier revision called this block *"no successor on unverifiable death (DD-10)"*. Its
+ * arms do not establish that: DD-10's unverifiable-death case is `monitor.ts`'s repair path,
+ * and it is covered in `embedding-broker-account-boundary.test.ts` (*"Death unverified →
+ * `repair_incomplete`; no successor started"*, evidence §18.4). What these arms establish is
+ * narrower and worth stating exactly — one election issues one supervisor, and every
+ * generation rotates both secrets.
+ *
+ * A block title that claims more than its arms prove is how a reconciliation table acquires a
+ * false PASS, since the table is read against test names.
+ */
+describe('CP-063 §9.1 item 8 — one supervisor per election, and per-generation rotation', () => {
   test('the election path itself starts exactly one supervisor per episode', async () => {
     // The half of item 8 that is decidable here: one election, one spawn. The *concurrent*
     // race and the crash-while-holding arm need two real processes (§9.1 item 13) and are
