@@ -45,6 +45,7 @@ import { join } from 'node:path';
 
 import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
 import { BrokerClient } from '../../src/embedding/broker/client.js';
+import { createBrokerProviders } from '../../src/embedding/broker/provider.js';
 import { buildComparedCore, type ComparedCore } from '../../src/embedding/broker/execution-profile.js';
 import { writeEndpoint, writeToken } from '../../src/embedding/broker/failure-record.js';
 import { freshEndpointName } from '../../src/embedding/broker/election.js';
@@ -201,12 +202,23 @@ async function startWireServer(name: string): Promise<WireServer> {
         const { requestId, kind, texts } = parsed.value;
         requests.push({ requestId, kind, itemCount: texts.length });
 
+        // This request's 0-based position, captured now (the push above already happened).
+        const ordinal = requests.length - 1;
         const answer = (): void => {
-          const vector = new Float32Array(768);
-          vector[0] = 1;
+          // Each vector carries its PROVENANCE: exactly one component is set, at
+          // `ordinal * MAX_BATCH_ITEMS + indexWithinRequest`. That makes a caller-level
+          // assertion able to prove ORDER and CHUNK BOUNDARIES across a partitioned call,
+          // not merely count the results. For full 128-item chunks the set index equals the
+          // caller's global index, so `nonZeroIndex(out[i]) === i` is a single assertion that
+          // fails on a mis-ordered, mis-sized, or duplicated chunk.
+          const vectors = texts.map((_t, j) => {
+            const v = new Float32Array(768);
+            v[ordinal * MAX_BATCH_ITEMS + j] = 1;
+            return v;
+          });
           socket.write(encodeResponseFrame(
             encodeSuccessHeader(requestId, GENERATION, texts.length),
-            encodeVectorPayload(texts.map(() => vector)),
+            encodeVectorPayload(vectors),
           ));
         };
         if (state.answerNext) answer();
@@ -526,4 +538,105 @@ describe('CP-063 §4.6 — refusing one request does not fail another', () => {
     expect(events.map((e) => e.reason)).toEqual(['invalid_request']);
     await client.close();
   }, 20_000);
+});
+
+/* ========================================================================= */
+/* §4.5 — the FAÇADE partitions an over-length caller batch                  */
+/* ========================================================================= */
+
+/**
+ * **Layering, because it is easy to misread.** `client.embed` still REFUSES a >128 request —
+ * one wire request cannot exceed §4.5's bound, and the arms above prove that. The façade sits
+ * above it and partitions, so `client.embed` never sees an over-length batch from
+ * `BrokerEmbeddingProvider`. Both behaviours are correct at their own layer.
+ *
+ * **Why partition rather than mirror the incumbent.** `write/embedding.ts:930-932` clamps to
+ * the first 128 and returns a SHORTER array than it was given. Measured this pass: no §2.4
+ * producer can send more than 128 today (`indexer.ts:204` and `state-entry-backfill.ts:36`
+ * clamp to `EMBEDDING_MAX_BATCH_SIZE`; `session-embeddings.ts:815` chunks at 64; `:1306`
+ * clamps), so this branch is unreachable from production callers and changes nothing today.
+ */
+const nonZeroIndex = (v: Float32Array | null): number => {
+  if (v === null) return -1;
+  for (let i = 0; i < v.length; i += 1) if (v[i] !== 0) return i;
+  return -1;
+};
+
+describe('CP-063 §4.5 — over-length caller batches are partitioned, never clamped', () => {
+  test('129 items → 128-item batch + a SCALAR trailing item, in order', async () => {
+    const server = await startWireServer('part-129');
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const { client } = makeClient(server.dir, seam);
+    const { background } = createBrokerProviders(client, seam);
+
+    const texts = Array.from({ length: MAX_BATCH_ITEMS + 1 }, (_, i) => `t${i}`);
+    const out = await background.embedDocumentBatch(texts);
+
+    // Same length, nothing dropped — the incumbent would have returned 128 here.
+    expect(out).toHaveLength(MAX_BATCH_ITEMS + 1);
+    expect(allNull(out)).toBe(false);
+    expect(out.every((v) => v !== null)).toBe(true);
+
+    // Exactly two wire requests, and NEITHER exceeds the bound.
+    expect(server.requests).toHaveLength(2);
+    expect(server.requests[0]).toEqual({ requestId: 'c1', kind: 'document_batch', itemCount: 128 });
+
+    // **THE parity-critical assertion.** The trailing chunk of one must go out as a SCALAR
+    // `document`, exactly as the incumbent routes a one-item batch (`write/embedding.ts:911`).
+    // Under CPU/q8 scalar and batch are not bitwise equal (18/18 divergent), so sending this
+    // as a one-item `document_batch` would return a different vector than SAMS produces today
+    // — a silent parity break that no length or count assertion would catch.
+    expect(server.requests[1]).toEqual({ requestId: 'c2', kind: 'document', itemCount: 1 });
+
+    // ORDER, proven by provenance rather than assumed: each vector carries the request
+    // ordinal and its index within that request, and for full chunks that equals the caller's
+    // global index. A swapped, duplicated or mis-sized chunk fails here.
+    expect(out.map(nonZeroIndex)).toEqual(texts.map((_t, i) => i));
+
+    // A successful partitioned call emits NO availability event (§9.1 item 20).
+    expect(events).toEqual([]);
+    await client.close();
+  }, 30_000);
+
+  test('CONFUSABLE POSITIVE — exactly 128 is NOT partitioned', async () => {
+    // One item fewer. Without this the arm above would pass on a façade that partitioned
+    // every batch, including ones that fit — which would change vectors for every current
+    // caller, since batch composition is output-affecting.
+    const server = await startWireServer('part-128');
+    const seam = new AvailabilitySeam();
+    const { client } = makeClient(server.dir, seam);
+    const { background } = createBrokerProviders(client, seam);
+
+    const out = await background.embedDocumentBatch(
+      Array.from({ length: MAX_BATCH_ITEMS }, (_, i) => `t${i}`),
+    );
+
+    expect(out).toHaveLength(MAX_BATCH_ITEMS);
+    expect(server.requests).toHaveLength(1);
+    expect(server.requests[0]!.itemCount).toBe(MAX_BATCH_ITEMS);
+    expect(server.requests[0]!.kind).toBe('document_batch');
+    await client.close();
+  }, 30_000);
+
+  test('300 items → 128 + 128 + 44, every chunk within the bound and in order', async () => {
+    const server = await startWireServer('part-300');
+    const seam = new AvailabilitySeam();
+    const { client } = makeClient(server.dir, seam);
+    const { background } = createBrokerProviders(client, seam);
+
+    const texts = Array.from({ length: 300 }, (_, i) => `t${i}`);
+    const out = await background.embedDocumentBatch(texts);
+
+    expect(out).toHaveLength(300);
+    expect(out.every((v) => v !== null)).toBe(true);
+    expect(server.requests.map((r) => r.itemCount)).toEqual([128, 128, 44]);
+    // Derived rather than restated: NO request may exceed the wire bound, whatever the split.
+    expect(server.requests.every((r) => r.itemCount <= MAX_BATCH_ITEMS)).toBe(true);
+    // A 44-item tail is a batch, not a scalar — only a tail of exactly ONE takes that path.
+    expect(server.requests.map((r) => r.kind))
+      .toEqual(['document_batch', 'document_batch', 'document_batch']);
+    expect(out.map(nonZeroIndex)).toEqual(texts.map((_t, i) => i));
+    await client.close();
+  }, 30_000);
 });

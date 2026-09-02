@@ -168,27 +168,58 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
     // Parity-critical: see the module note. A one-item batch is the scalar path.
     if (texts.length === 1) return [await this.embedDocument(texts[0]!)];
 
-    if (texts.length > MAX_BATCH_ITEMS) {
-      // §4.5 bounds `document_batch` at 1-128 items, and the guard belongs HERE rather than
-      // on the wire. `encodeEmbeddingRequest` is `JSON.stringify` and validates nothing, so
-      // an over-length batch would be written and could exceed §4.6's 2 MiB request cap —
-      // which is **connection-fatal**, failing every other outstanding request on the
-      // connection, instead of yielding one correlatable `invalid_request`. Refusing locally
-      // keeps an ordinary caller mistake from becoming a transport failure.
-      //
-      // The incumbent instead clamps to the first 128 and returns the SHORTER array
-      // (`write/embedding.ts:930-932`). A same-length all-null is the safer degradation:
-      // all-null already means FTS-only/pending at every SAMS call site (§4.6), whereas a
-      // short array silently drops the tail with no signal.
-      this.availability.emit('invalid_request');
-      return texts.map(() => null);
+    if (texts.length <= MAX_BATCH_ITEMS) {
+      return this.client.embed({
+        kind: 'document_batch',
+        texts,
+        serviceClass: this.serviceClass,
+      });
     }
 
-    return this.client.embed({
-      kind: 'document_batch',
-      texts,
-      serviceClass: this.serviceClass,
-    });
+    // §4.5 bounds one `document_batch` request at 1-128 items, so an over-length caller batch
+    // is PARTITIONED here rather than refused or clamped. Never more than 128 per request:
+    // `encodeEmbeddingRequest` is `JSON.stringify` and validates nothing, so an over-length
+    // batch on the wire could exceed §4.6's 2 MiB cap — connection-fatal, failing every other
+    // outstanding request rather than yielding one correlatable `invalid_request`.
+    //
+    // **Why partition rather than mirror the incumbent.** `write/embedding.ts:930-932` clamps
+    // to the first 128 and returns a SHORTER array than it was given, silently dropping the
+    // tail with no signal — a latent contract violation, not a parity target: no historical
+    // vector depends on it, because a caller that lost its tail never had those vectors.
+    // Recorded as a pre-existing defect for Phase D; existing source is not modified here.
+    //
+    // **Measured before choosing this** (pass 6): the maximum batch any of §2.4's producers
+    // can send today is **128** — `files/indexer.ts:204` and
+    // `lifecycle/state-entry-backfill.ts:36` clamp with `Math.min(maxBatch,
+    // EMBEDDING_MAX_BATCH_SIZE)`, `session/session-embeddings.ts:815` chunks at
+    // `EMBEDDING_BATCH_SIZE` (64), and `:1306` clamps to `EMBEDDING_MAX_BATCH_SIZE`. So this
+    // branch is unreachable from production callers today and changes no current behaviour;
+    // it exists so Phase-D wiring cannot reintroduce the dropped tail.
+    const out: (Float32Array | null)[] = [];
+    for (let start = 0; start < texts.length; start += MAX_BATCH_ITEMS) {
+      const chunk = texts.slice(start, start + MAX_BATCH_ITEMS);
+      // **A trailing chunk of exactly one takes the SCALAR path, and this is parity-critical.**
+      // The incumbent routes a one-item `embedDocumentBatch` to `embedDocument`
+      // (`write/embedding.ts:911`), and under CPU/q8 scalar and batch are not bitwise equal
+      // (18 of 18 divergent, evidence §13). A 129-item call is 128 + 1: sending that last item
+      // as a one-item `document_batch` would return a different vector than SAMS produces
+      // today. Each chunk is therefore embedded exactly as the incumbent embeds a batch of
+      // that size.
+      const embedded = chunk.length === 1
+        ? [await this.embedDocument(chunk[0]!)]
+        : await this.client.embed({
+          kind: 'document_batch',
+          texts: chunk,
+          serviceClass: this.serviceClass,
+        });
+      // Results concatenate IN ORDER, and the total is same-length by construction: every
+      // chunk returns exactly its own length (all-or-none per request, §4.6), and the chunks
+      // partition the input. A failed chunk contributes nulls for its own items only — the
+      // mixed array every SAMS call site already reads as FTS-only/pending per item — rather
+      // than discarding successful work from the other chunks.
+      out.push(...embedded);
+    }
+    return out;
   }
 }
 
