@@ -89,7 +89,7 @@ import {
   writeToken,
   type GpuPosture,
 } from '../../src/embedding/broker/failure-record.js';
-import { generateToken } from '../../src/embedding/broker/protocol.js';
+import { generateToken, type WorkerState } from '../../src/embedding/broker/protocol.js';
 import {
   runSupervisor,
   Supervisor,
@@ -1303,7 +1303,14 @@ describe('CP-063 §4.10 — the draining window and its branches', () => {
    */
   test.if(IS_WINDOWS)('health is draining INSIDE terminate, and ready again after the replacement', async () => {
     let ready = true;
-    let healthInsideTerminate: string | null = null;
+    // A HOLDER, not a `let`. TypeScript narrows a `let` from its initializer and does not
+    // account for assignments made inside a nested function, so `healthInsideTerminate` read
+    // as `null` at the assertion below and `toBe('draining')` was a COMPILE ERROR — measured,
+    // with a probe that also refuted the obvious fix: re-annotating the declaration (even as
+    // the exact `WorkerState | null` union) narrows identically. A property access is not
+    // narrowed that way. Typed `WorkerState`, not `string`, so a typo'd literal below is a
+    // compile error rather than an assertion that can never pass.
+    const observed: { healthInsideTerminate: WorkerState | null } = { healthInsideTerminate: null };
     let ensureStartedCalls = 0;
 
     const stub: WorkerHost = {
@@ -1316,7 +1323,7 @@ describe('CP-063 §4.10 — the draining window and its branches', () => {
       dispatch: () => new Promise<WorkerDispatchOutcome>(() => { /* wedged */ }),
       terminate: async () => {
         // THE MEASUREMENT — taken at the one instant the window is open.
-        healthInsideTerminate = rig.supervisor.health().state;
+        observed.healthInsideTerminate = rig.supervisor.health().state;
         ready = false;
         return { terminated: true, deathVerified: true };
       },
@@ -1333,7 +1340,7 @@ describe('CP-063 §4.10 — the draining window and its branches', () => {
     expect(vectors.every((v) => v === null)).toBe(true);
 
     // The ordering, from inside the window.
-    expect(healthInsideTerminate, 'health must be `draining` while the tree is being terminated').toBe('draining');
+    expect(observed.healthInsideTerminate, 'health must be `draining` while the tree is being terminated').toBe('draining');
 
     // §4.10's *"proceeds as for a crash"*: a replacement was started on the VERIFIED death.
     expect(rig.supEvents).toContain('worker_replacement_started');
