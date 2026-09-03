@@ -161,8 +161,19 @@ export interface ChannelAdapter {
    * directory that was correct when created can be changed afterwards.
    *
    * **Enforce-or-refuse**: a false result means no endpoint starts.
+   *
+   * `childRecords` are the record names inside `R` whose *inherited* descriptors must also be
+   * verified — `R/token` above all, since it holds `T`. It is a **required** parameter rather
+   * than an optional one or an adapter-internal constant, for two reasons. The adapter
+   * expresses platform semantics and should not carry SAMS record filenames; and an optional
+   * child list is a check a call site can silently omit, which is the failure shape where an
+   * assertion passes without being evidence of the property it names. A caller that means
+   * "no children yet" says so by passing an empty list.
    */
-  ensureRuntimeDirectory(path: string): Promise<{ ok: boolean; reason?: string; facts?: SecurityDescriptorFacts }>;
+  ensureRuntimeDirectory(
+    path: string,
+    childRecords: readonly string[],
+  ): Promise<{ ok: boolean; reason?: string; facts?: SecurityDescriptorFacts }>;
 
   /**
    * §4.2 item 2 — bind the endpoint the election lock holder recorded in `R/endpoint`, then
@@ -172,9 +183,18 @@ export interface ChannelAdapter {
    * **The name is a parameter, not generated here.** §4.11.5's issuance order has the lock
    * holder write `R/endpoint` *before* spawning the supervisor, so by the time this runs the
    * name is already published and every participant has read it.
+   *
+   * `referentPath` is the same-user object the post-restriction descriptor is compared
+   * against on **owner and mandatory label** as well as principals (§9.1 item 9). In
+   * production it is the runtime directory, which `ensureRuntimeDirectory` has already
+   * refused-or-validated earlier in the same start — so the comparison is against a checked
+   * referent rather than against whatever was on disk. Required for the same reason
+   * `childRecords` is: a comparison a caller can omit is one that silently degrades to the
+   * weaker grant-set-only check that this parameter exists to replace.
    */
   createRestrictedEndpoint(params: {
     endpoint: string;
+    referentPath: string;
     onConnection: (socket: NodeJS.ReadWriteStream & { destroy(): void }) => void;
   }): Promise<{ ok: true; value: RestrictedEndpoint } | { ok: false; reason: string }>;
 

@@ -37,7 +37,8 @@
  */
 
 import { createServer, type Server, type Socket } from 'node:net';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 
 import type {
   ChannelAdapter,
@@ -757,6 +758,69 @@ export function daclIsInheritanceBlocked(sddl: string): boolean {
   });
 }
 
+/**
+ * The DACL ACE flags Windows recorded for `sid`, or `null` when no *granting* ACE names it.
+ *
+ * `SecurityDescriptorFacts` deliberately reduces a descriptor to owner / granted principals /
+ * label and **discards ACE flags**. That is the right reduction for §9.1 item 9's parity
+ * comparison and the wrong one for §4.2 item 1's inheritance predicate, because `OI` and `CI`
+ * live nowhere but the flags field. A readback through the fact record cannot tell
+ * `(A;OICI;FA;;;<user>)` from `(A;;FA;;;<user>)` — and the second silently stops `R/token`
+ * being user-only by inheritance, which is the one property keeping `T` out of other
+ * principals' reach. So this reads the flags from the SDDL rather than from the facts.
+ */
+export function grantingAceFlagsFor(sddl: string, sid: string): string | null {
+  const dacl = splitSddlSections(sddl).dacl;
+  if (dacl === null) return null;
+  for (const ace of dacl.aces) {
+    const fields = ace.split(';');
+    if (fields.length < 6) continue;
+    if (!GRANTING_ACE_TYPES.has(fields[0]!)) continue;
+    if (normalizePrincipal(fields[5]!) === sid) return fields[1] ?? '';
+  }
+  return null;
+}
+
+/**
+ * True when the DACL is **wholly inherited** — not protected, and every ACE carrying `ID`.
+ *
+ * This is the *child* half of §4.2 item 1 and the **dual** of {@link daclIsInheritanceBlocked},
+ * not a repeat of it. Measured directly (pass-16 probe; pass-3 Q2f before it): a file created
+ * inside `D:P(A;OICI;FA;;;<user>)` reads back `D:AI(A;ID;FA;;;<user>)`, and a subdirectory
+ * reads `D:AI(A;OICIID;FA;;;<user>)`. **On a child, `ID` is the evidence that inheritance
+ * happened** — asserting its absence there, as the parent predicate does, would fail on
+ * correct output and force a "fix" that broke a working system.
+ *
+ * What it rejects is an ACE `R` did not put there: a child carrying a non-`ID` ACE was
+ * written to directly, and a *protected* child has stopped tracking `R` altogether, so
+ * re-verifying `R` on every start would no longer say anything about that child.
+ */
+export function daclIsWhollyInherited(sddl: string): boolean {
+  const dacl = splitSddlSections(sddl).dacl;
+  if (dacl === null) return false;
+  if (dacl.flags.includes('P')) return false;
+  if (dacl.aces.length === 0) return false;
+  return dacl.aces.every((ace) => (ace.split(';')[1] ?? '').includes('ID'));
+}
+
+/**
+ * The mandatory label the OS gives an object in the same-user profile shape.
+ *
+ * Measured rather than assumed (pass-3 Q4, re-measured pass-16): an ordinary file or
+ * directory carries **no `S:` section at all**, so the reader returns `null` — and the reader
+ * is known to be able to see a label when one exists, since setting `S:(ML;;NW;;;LW)` makes
+ * it read back. `null` here is therefore a *reading of the referent shape*, not a failure to
+ * read, and requiring it is the label half of §4.2's parity obligation.
+ *
+ * Refusing on any other value is deliberate and has a cost worth naming: a host whose
+ * `%LOCALAPPDATA%` carried an inheritable `ML` ACE would refuse to start the broker rather
+ * than serve under a descriptor whose parity with same-user files it cannot establish. That
+ * is the enforce-or-refuse response, and the refusal names its cause. Ordering integrity
+ * levels instead (treating a *higher* label as narrower and acceptable) would need SID
+ * parsing and an ordering rule that nothing here has measured, so it is not done.
+ */
+const PROFILE_SHAPE_MANDATORY_LABEL: string | null = null;
+
 const readFacts = (target: { kind: 'path' | 'endpoint'; value: string }): SecurityDescriptorFacts | null => {
   const read = target.kind === 'path' ? w32.readPathSecurity(target.value) : w32.readEndpointSecurity(target.value);
   return read.rc === 0 && read.sddl !== null ? parseSddlFacts(read.sddl) : null;
@@ -795,7 +859,7 @@ export function createWindowsChannelAdapter(): ChannelAdapter {
      * grants SYSTEM as well — and `R/token` would then fail item 9's current-user-only
      * predicate for a reason no amount of care at the write site could fix.
      */
-    async ensureRuntimeDirectory(path: string) {
+    async ensureRuntimeDirectory(path: string, childRecords: readonly string[]) {
       const userSid = sid();
       if (userSid === null) return { ok: false, reason: 'current user SID unavailable' };
 
@@ -825,6 +889,53 @@ export function createWindowsChannelAdapter(): ChannelAdapter {
       }
       if (!daclIsInheritanceBlocked(read.sddl)) {
         return { ok: false, reason: 'DACL is not protected, or an inherited ACE survives', facts };
+      }
+      if (facts.mandatoryLabel !== PROFILE_SHAPE_MANDATORY_LABEL) {
+        return { ok: false, reason: `mandatory label ${facts.mandatoryLabel} is not the same-user profile shape`, facts };
+      }
+
+      // **`OI`/`CI` retained.** The four predicates above all pass on `(A;;FA;;;<user>)` —
+      // an ACE that grants the right principal and inherits to nothing. `R` would be
+      // conformant and `R/token` would take the token's default DACL, which grants SYSTEM
+      // too, so item 9's current-user-only predicate would fail for a reason no care at the
+      // write site could fix. The flags are the only place that distinction lives, and the
+      // fact record does not carry them.
+      const aceFlags = grantingAceFlagsFor(read.sddl, userSid);
+      if (aceFlags === null || !(aceFlags.includes('OI') && aceFlags.includes('CI'))) {
+        return { ok: false, reason: `user ACE did not retain OI/CI inheritance: flags '${aceFlags ?? '(no granting ACE)'}'`, facts };
+      }
+
+      // **The children `R` already has.** The check above establishes that *future* children
+      // inherit correctly — it is read back from the descriptor the OS reports, and with one
+      // protected `OICI` ACE the inheritance is settled by construction. What it cannot say
+      // is anything about a record created **before** the shaping, or one an explicit `Set`
+      // call re-ACLed afterwards. Those hold `T` and the endpoint name, so they are read.
+      //
+      // Absence is not a discrepancy here: §4.11.5's issuance order has the lock holder write
+      // both records before the supervisor is spawned, and `Supervisor.start` refuses on an
+      // absent `R/token` immediately after this returns. Unreadable-but-present IS a
+      // discrepancy — a child we cannot establish anything about is not a passing child.
+      for (const child of childRecords) {
+        const childPath = join(path, child);
+        if (!existsSync(childPath)) continue;
+        const childRead = w32.readPathSecurity(childPath);
+        if (childRead.rc !== 0 || childRead.sddl === null) {
+          return { ok: false, reason: `child ${child} descriptor unreadable: rc ${childRead.rc}`, facts };
+        }
+        const childFacts = parseSddlFacts(childRead.sddl);
+        if (childFacts === null) return { ok: false, reason: `child ${child} descriptor unparseable`, facts };
+        if (childFacts.ownerSid !== userSid) {
+          return { ok: false, reason: `child ${child} owner ${childFacts.ownerSid} is not the current user`, facts };
+        }
+        if (!(childFacts.grantedPrincipals.length === 1 && childFacts.grantedPrincipals[0] === userSid)) {
+          return { ok: false, reason: `child ${child} is not current-user-only: ${childFacts.grantedPrincipals.join(',')}`, facts };
+        }
+        if (childFacts.mandatoryLabel !== PROFILE_SHAPE_MANDATORY_LABEL) {
+          return { ok: false, reason: `child ${child} mandatory label ${childFacts.mandatoryLabel} is not the profile shape`, facts };
+        }
+        if (!daclIsWhollyInherited(childRead.sddl)) {
+          return { ok: false, reason: `child ${child} carries a non-inherited or protected ACE`, facts };
+        }
       }
       return { ok: true, facts };
     },
@@ -891,6 +1002,15 @@ export function createWindowsChannelAdapter(): ChannelAdapter {
 
       // Fresh-handle readback — stronger than re-reading the handle we wrote through, which
       // could report our own intent rather than the object's state.
+      //
+      // **Divergence from CP §4.2, decided in favour of the code (Rev 40 records it).** The
+      // CP says the readback handle opens *"while the restriction handle remains open."*
+      // `restrictEndpointToPrincipal` closes the restriction handle before returning, so this
+      // read happens after it. That is the stronger order, not a shortfall: a readback taken
+      // while the writing handle is still open establishes that *one handle sees* the new
+      // descriptor, whereas a fresh open after the writer closed establishes that the
+      // descriptor **persisted on the object** — which is the property §4.2 is actually
+      // about. The CP text is corrected to the code rather than the code to the text.
       const facts = readFacts({ kind: 'endpoint', value: params.endpoint });
       if (facts === null) {
         await closeServer();
@@ -899,6 +1019,33 @@ export function createWindowsChannelAdapter(): ChannelAdapter {
       if (!(facts.grantedPrincipals.length === 1 && facts.grantedPrincipals[0] === userSid)) {
         await closeServer();
         return { ok: false, reason: `endpoint grants more than the current user: ${facts.grantedPrincipals.join(',')}` };
+      }
+
+      // **Parity, not just the grant set.** §9.1 item 9 compares the endpoint against a
+      // same-user referent on *owner, granted-principal set, and mandatory label*; checking
+      // only the third leaves two of the three unenforced in production, and this module
+      // already exposes the comparator that does all three (`compareDescriptor`, below).
+      //
+      // The referent is the runtime directory, and the ordering is what makes that sound:
+      // `Supervisor.start` calls `ensureRuntimeDirectory` — which refuses on any descriptor
+      // discrepancy — *before* it reaches this bind, so by here `R` is a **validated**
+      // referent rather than whatever happened to be on disk. An unreadable referent yields
+      // an all-false comparison by construction (see `compareDescriptorFacts`), so it
+      // refuses rather than passing vacuously; it is named separately so the reason says
+      // which side could not be read.
+      const referentFacts = readFacts({ kind: 'path', value: params.referentPath });
+      if (referentFacts === null) {
+        await closeServer();
+        return { ok: false, reason: `referent ${params.referentPath} descriptor unreadable` };
+      }
+      const parity = compareDescriptorFacts(facts, referentFacts, WINDOWS_OVERRIDE_PRINCIPALS);
+      if (!parity.ownerMatches) {
+        await closeServer();
+        return { ok: false, reason: `endpoint owner ${facts.ownerSid} differs from referent ${referentFacts.ownerSid}` };
+      }
+      if (!parity.mandatoryLabelMatches) {
+        await closeServer();
+        return { ok: false, reason: `endpoint mandatory label ${facts.mandatoryLabel} differs from referent ${referentFacts.mandatoryLabel}` };
       }
 
       // Shed our OWN descriptor opens before serving, deterministically rather than by

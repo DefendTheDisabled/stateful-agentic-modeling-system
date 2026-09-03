@@ -86,6 +86,8 @@ import {
 import type { CustodyBackend, TreeAddress } from './custody-backend.js';
 import type { ComparedCore, ExecutionProvider } from './execution-profile.js';
 import {
+  ENDPOINT_FILE,
+  TOKEN_FILE,
   readGenerations,
   readToken,
   removeGenerationPairIfMatches,
@@ -468,7 +470,12 @@ export class Supervisor {
    * destructively.
    */
   async start(): Promise<StartOutcome> {
-    const dir = await this.deps.channel.ensureRuntimeDirectory(this.config.runtimeDirectory);
+    // Both records are named, not one: `R/token` holds `T`, and `R/endpoint` holds the name
+    // every client dials. §4.11.5's issuance order writes both before this process exists.
+    const dir = await this.deps.channel.ensureRuntimeDirectory(
+      this.config.runtimeDirectory,
+      [TOKEN_FILE, ENDPOINT_FILE],
+    );
     if (!dir.ok) {
       this.emit('endpoint_refused', null);
       return {
@@ -491,6 +498,9 @@ export class Supervisor {
 
     const bound = await this.deps.channel.createRestrictedEndpoint({
       endpoint: this.config.endpoint,
+      // The referent is `R`, and it is a *validated* referent because the call above refused
+      // on any discrepancy before this line was reached.
+      referentPath: this.config.runtimeDirectory,
       onConnection: (socket) => { this.accept(socket as Socketish); },
     });
     if (!bound.ok) {
