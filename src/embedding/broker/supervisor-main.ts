@@ -40,6 +40,10 @@
  */
 
 import { EXIT_SUPERVISOR_FATAL } from './constants.js';
+// Platform-neutral: `election.ts` reaches no FFI statically — `adapter-win32.ts` is the only
+// module that imports `ffi-win32.ts`. Importing it here therefore adds nothing to this file's
+// static closure that would `dlopen` on import; the deferred binding below is unaffected.
+import { createCustodyElectionLock } from './election.js';
 import { parseSupervisorArguments, runSupervisor } from './supervisor.js';
 
 if (import.meta.main) {
@@ -64,9 +68,17 @@ if (import.meta.main) {
       // So this edge stays visible to the closure walk. The point is to defer the `dlopen`,
       // never to escape the audit.
       const win32 = await import('./adapter-win32.js');
+      // **One backend instance, named so both consumers get the same one.** The election lease
+      // is derived from `R` by the backend (`Local\<jobNameFor(R)>-election`), so two backends
+      // would still name one mutex — but the custody handle set would be split across two
+      // objects for no reason, and a future backend holding per-instance state would fork
+      // silently. This is composition, not the logic this file forbids.
+      const custody = win32.createWindowsCustodyBackend();
       const code = await runSupervisor(parsed.value, {
-        custody: win32.createWindowsCustodyBackend(),
+        custody,
         channel: win32.createWindowsChannelAdapter(),
+        // §4.9 / §4.11.5's teardown compare-and-remove runs under this lease.
+        electionLock: createCustodyElectionLock(custody),
       });
       process.exit(code);
     } catch (error) {

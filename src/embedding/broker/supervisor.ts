@@ -81,6 +81,8 @@ import {
   QUEUE_PER_CONNECTION_CAP,
   SUPERVISOR_CUSTODY_DEADLINE_MS,
   SUPERVISOR_IDLE_SHUTDOWN_MS,
+  SUPERVISOR_TEARDOWN_LOCK_WAIT_MS,
+  WORKER_REPLACEMENT_BOUND,
   chunkItemsFor,
 } from './constants.js';
 import type { CustodyBackend, TreeAddress } from './custody-backend.js';
@@ -248,6 +250,33 @@ export type SupervisorDiagnostic =
   /** §4.10: a replacement generation was begun after a **verified** worker death. */
   | 'worker_replacement_started'
   /**
+   * §4.10: **one** replacement attempt failed to start, with the bound not yet exhausted.
+   *
+   * Kept distinct from `worker_unavailable` because the two are different conditions and the
+   * durable record can only carry one of them truthfully. Until pass 17 there was no such
+   * distinction: every failed start published `failure_bound_reached`, which §4.11.5 defines
+   * as *"the supervisor exhausted its §4.10 replacement bound"* and reconciles by saturating
+   * the cross-generation window. One crash plus one transient start failure is not an
+   * exhausted bound, and a record that says it is misreports the condition to every later
+   * elector — the consequence calibrated for a runaway loop landing on a single correlated
+   * pair (finding H-1).
+   *
+   * This event is the *short-of-the-bound* fact. It is a diagnostic and nothing more: no
+   * durable record is written, because nothing terminal has happened.
+   */
+  | 'worker_start_failed'
+  /**
+   * §4.9 / §4.11.5: the retiring supervisor could not acquire the election lease within its
+   * bound, so it left its generation pair in place rather than removing it unserialized.
+   *
+   * §4.11.5 names this outcome — *"if it cannot acquire the lock … it leaves them
+   * untouched"* — and the next lock holder's unconditional pre-rotation clear collects the
+   * stale pair. Recorded rather than silent so the branch is observable: a removal that
+   * simply did not happen is otherwise indistinguishable from one that did and found no
+   * match.
+   */
+  | 'generation_pair_retained'
+  /**
    * §4.10 / §4.11.6: the supervisor will not (or may no longer) run a worker, and health
    * therefore publishes the unavailable condition. Content-free like the rest — the reason
    * is a local field, never a wire fact, because §4.4 forbids a distinguishing reason code
@@ -270,6 +299,13 @@ export interface SupervisorConfig {
   readonly handshakeDeadlineMs?: number;
   readonly maxPreHandshakeConnections?: number;
   readonly custodyDeadlineMs?: number;
+  /**
+   * §4.10's replacement bound, as the count of **start attempts** one replacement episode
+   * makes. Defaults to {@link WORKER_REPLACEMENT_BOUND}, the same value the host applies to
+   * its own (different) count of terminations — see that constant for why one number has two
+   * enforcers.
+   */
+  readonly replacementBound?: number;
   readonly globalCap?: number;
   readonly foregroundReservation?: number;
   readonly perConnectionCap?: number;
@@ -682,9 +718,16 @@ export class Supervisor {
     const hello = parseHandshakeClientHello(text);
     if (!hello.ok) { this.closeGeneric(connection, 'handshake_failed'); return; }
 
-    const nonceS = generateNonce();
+    // `generateNonce()` is INSIDE the try, not above it (gate-2 finding L-4). §4.4: *"any
+    // parse, crypto, comparison, ordering, deadline, state, or write exception is
+    // connection-fatal."* A CSPRNG throw from above this line escaped the frame handler as an
+    // ordinary uncaught exception — process-fatal to the supervisor rather than fatal to the
+    // one connection. Unreachable barring CSPRNG failure, so no arm drives it; it is a
+    // conformance repair, and its warrant is the discipline rather than a measured failure.
+    let nonceS: string;
     let proofS: string;
     try {
+      nonceS = generateNonce();
       proofS = computeProof(token, PROOF_DOMAIN_SERVER, hello.value.nonce_c, nonceS);
     } catch {
       // §4.4: any parse, crypto, comparison, ordering, deadline, state or write exception is
@@ -1016,18 +1059,38 @@ export class Supervisor {
    * pre-built against a profile that cannot occur.
    */
   private async startReplacement(): Promise<void> {
-    this.emit('worker_replacement_started', null);
-    try {
-      await this.deps.worker.ensureStarted();
-    } catch {
-      // §4.10, repeated worker failure: *"the supervisor stops replacing, publishes the
-      // unavailable condition, and exits."* The error's text is deliberately not carried —
-      // §9.1 item 10 puts raw errors in the never-log set.
-      this.publishUnavailable('failure_bound_reached');
-      return;
+    // §4.10's bound, counted here as **attempts**. Until pass 17 this method made exactly one
+    // attempt and mapped *every* failure to `failure_bound_reached` — so a single transient
+    // start failure wrote the record §4.11.5 reserves for an exhausted bound, saturating the
+    // cross-generation window and refusing every client in the realm for the 300 s cooldown
+    // (finding H-1). The likeliest natural trigger was the correlated one: whatever resource
+    // pressure killed the worker also making the replacement's model load miss its READY
+    // deadline. No attacker required, and it sat on the ordinary crash path.
+    const bound = this.config.replacementBound ?? WORKER_REPLACEMENT_BOUND;
+
+    for (let attempt = 1; attempt <= bound; attempt += 1) {
+      this.emit('worker_replacement_started', null);
+      try {
+        await this.deps.worker.ensureStarted();
+        // Work admitted while the replacement was starting has been sitting in the queue.
+        void this.pump();
+        return;
+      } catch {
+        // The error's text is deliberately not carried — §9.1 item 10 puts raw errors in the
+        // never-log set. **The class is what matters and it is decided by the count, not by
+        // the error**: a `WorkerHost` is an interface, so this loop cannot ask the failure
+        // whether it was the host's own bound refusing. Counting here is what makes the loop
+        // terminate against *any* implementation, including a stub whose `ensureStarted`
+        // always throws — the alternative, trusting a classified throw, is an unbounded retry
+        // the moment a host does not classify.
+        this.emit('worker_start_failed', null);
+      }
     }
-    // Work admitted while the replacement was starting has been sitting in the queue.
-    void this.pump();
+
+    // §4.10, repeated worker failure: *"the supervisor stops replacing, publishes the
+    // unavailable condition, and exits."* Reached only with the bound exhausted, which is
+    // exactly what §4.11.5's `failure_bound_reached` record asserts to the next elector.
+    this.publishUnavailable('failure_bound_reached');
   }
 
   /**
@@ -1317,6 +1380,43 @@ export function buildSupervisorArgv(args: SupervisorArguments): string[] {
 export interface SupervisorPlatform {
   readonly custody: CustodyBackend;
   readonly channel: ChannelAdapter;
+  /**
+   * §4.9 / §4.11.5's teardown lock. **Required, not optional, and that is the fix.**
+   *
+   * An optional field with a silent no-lock default would reinstate finding M-1 for every
+   * caller that forgot it, which is precisely the shape of the defect: the CP says the
+   * choreography twice and the code did not do it once. Making it part of the platform means
+   * a caller cannot compose a supervisor that retires without one.
+   */
+  readonly electionLock: SupervisorElectionLock;
+}
+
+/**
+ * The election lease, as the retiring supervisor needs it (§4.11.5).
+ *
+ * ## Why this is declared here rather than imported from `election.ts`
+ *
+ * `election.ts` **imports this module** (`buildSupervisorArgv`, so the argv it renders cannot
+ * drift from the parser that reads it). Importing `ElectionLock` back would close a module
+ * cycle through the two files that own supervisor identity and election issuance — in a
+ * custody-critical path, to satisfy a teardown that needs exactly one operation. The
+ * precedent is {@link IdleObservable} two hundred lines below, extracted for the same reason:
+ * name the facts the decision needs and the rule stays drivable without pulling the world in.
+ *
+ * **This is not pass 9's two-naming-authorities hazard, and the distinction is exact.** That
+ * hazard was a lock *name* crossing a seam: two derivation rules for one object, so two
+ * processes could hold "the lock" and be holding different mutexes. This seam carries the
+ * **runtime directory**, never a name — the adapter derives `Local\<jobNameFor(R)>-election`
+ * internally and remains the only namer. A structural re-declaration of the *shape* cannot
+ * fork the object.
+ *
+ * `election.ts`'s `ElectionLock` satisfies it structurally, and
+ * `createCustodyElectionLock(custody)` is what the composition root passes. The test suite
+ * pins that assignability at compile time so the two declarations cannot drift apart.
+ */
+export interface SupervisorElectionLock {
+  /** Resolves `null` when the bound elapses without acquisition — an ordinary lost race. */
+  tryAcquire(runtimeDirectory: string, timeoutMs: number): Promise<{ release(): Promise<void> } | null>;
 }
 
 export interface RunSupervisorOptions {
@@ -1351,8 +1451,19 @@ export interface RunSupervisorOptions {
   readonly workerEnvironment?: Readonly<Record<string, string>>;
   /** §4.8 step 7's READY deadline, so a start-failure arm need not wait the 180 s default. */
   readonly readyDeadlineMs?: number;
-  /** §4.10's bounded replacement, so the give-up path is reachable in a test. */
+  /** §4.10's bounded replacement, so the give-up path is reachable in a test. Applied to
+   *  BOTH counters — the host's terminations and the supervisor's start attempts. */
   readonly replacementBound?: number;
+  /**
+   * §4.9's teardown: how long the retiring supervisor waits for the election lease before it
+   * leaves its generation pair in place. Defaults to
+   * {@link SUPERVISOR_TEARDOWN_LOCK_WAIT_MS}.
+   *
+   * Exposed so the *failure* branch is drivable. A wait that could only ever succeed would
+   * make "leaves them untouched" an unreachable outcome asserted by nothing — §13.5.2's *a
+   * check that never ran is not a negative result*, applied to a branch instead of a check.
+   */
+  readonly teardownLockWaitMs?: number;
   /**
    * The host's own diagnostic sink.
    *
@@ -1467,6 +1578,7 @@ export async function runSupervisor(
       runtimeDirectory: args.runtimeDirectory,
       endpoint: args.endpoint,
       buildIdentity: args.buildIdentity,
+      replacementBound: options.replacementBound,
     },
     {
       channel: platform.channel,
@@ -1562,9 +1674,43 @@ export async function runSupervisor(
   //    as a normal shutdown that costs the bound nothing. Writing `idle` for a supervisor
   //    that stopped replacing is the exact inversion §4.11.5's vocabulary exists to prevent.
   writeSupervisorExit(args.runtimeDirectory, supervisor.terminalCondition() ?? 'idle');
-  // 4. Compare-and-remove: only this generation's own pair, never a successor's.
+  // 4. Compare-and-remove **under the election lease**, which is what §4.11.5 says twice and
+  //    §4.9 says again: *"acquires the same election lock, and removes the two files only if
+  //    both still match its own pair; if it cannot acquire the lock or the pair has changed,
+  //    it leaves them untouched."* Through pass 16 this call took no lock, and
+  //    `failure-record.ts` stated the assumption the caller was violating — *"the caller must
+  //    hold the election lock … this function assumes serialization it does not provide"*
+  //    (finding M-1).
+  //
+  //    **The compare alone is not the property.** Matching both records stops a *stale*
+  //    generation deleting a successor's pair, but it cannot stop an issuance that lands
+  //    between this function's reads and its unlinks: the reads match, the successor rotates,
+  //    the unlinks delete the successor's live records. That interleaving yields either a torn
+  //    pair — sticky `records_unusable`, a destructive operator act to clear — or a live,
+  //    model-owning supervisor that no client can discover, whose `no_supervisor` fast path
+  //    answers `dead` from the absent pair without consulting the tree. Two live model owners
+  //    is the invariant the singleton exists to prevent. The lease is what makes the read and
+  //    the unlink one indivisible act.
+  //
+  //    The ORDER is unchanged and load-bearing: the marker at step 3 is durable *before* the
+  //    lock is taken, so a death anywhere in this block leaves a cleanly-classified generation
+  //    with a stale pair — which the next lock holder clears unconditionally before rotating.
   if (ownTokenHex !== null) {
-    removeGenerationPairIfMatches(args.runtimeDirectory, ownTokenHex, args.endpoint);
+    const lease = await platform.electionLock.tryAcquire(
+      args.runtimeDirectory,
+      options.teardownLockWaitMs ?? SUPERVISOR_TEARDOWN_LOCK_WAIT_MS,
+    );
+    if (lease === null) {
+      // §4.11.5's own answer for this case. Leaving the pair is safe and removing it would
+      // not be: the lease is held by someone, and that someone may be issuing.
+      options.diagnostic?.('generation_pair_retained', null);
+    } else {
+      try {
+        removeGenerationPairIfMatches(args.runtimeDirectory, ownTokenHex, args.endpoint);
+      } finally {
+        await lease.release();
+      }
+    }
   }
 
   return EXIT_SUPERVISOR_CLEAN;

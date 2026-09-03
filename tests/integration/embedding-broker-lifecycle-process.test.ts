@@ -74,12 +74,20 @@ import type { CustodyBackend, ProcessIdentity } from '../../src/embedding/broker
 import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
 import { BrokerClient } from '../../src/embedding/broker/client.js';
 import {
+  CROSS_GENERATION_FAILURE_COOLDOWN_MS,
+  CROSS_GENERATION_FAILURE_THRESHOLD,
+  CROSS_GENERATION_FAILURE_WINDOW_MS,
   EXIT_SUPERVISOR_CLEAN,
   EXIT_SUPERVISOR_START_REFUSED,
   EXIT_TERMINAL_GUARD,
   EXIT_WORKER_FATAL,
+  WORKER_REPLACEMENT_BOUND,
 } from '../../src/embedding/broker/constants.js';
-import { freshEndpointName } from '../../src/embedding/broker/election.js';
+import {
+  createCustodyElectionLock,
+  freshEndpointName,
+  type ElectionLock,
+} from '../../src/embedding/broker/election.js';
 import {
   buildComparedCore,
   canonicalComparedCore,
@@ -88,8 +96,13 @@ import {
   type ExecutionProvider,
 } from '../../src/embedding/broker/execution-profile.js';
 import {
+  electionBlock,
   initialGenerations,
+  readEndpoint,
+  readGenerations,
   readSupervisorExit,
+  readToken,
+  reconcilePriorGeneration,
   writeEndpoint,
   writeGenerations,
   writeToken,
@@ -112,6 +125,7 @@ import {
   runSupervisor,
   Supervisor,
   type SupervisorDiagnostic,
+  type SupervisorElectionLock,
   type WorkerDispatchOutcome,
   type WorkerHost,
 } from '../../src/embedding/broker/supervisor.js';
@@ -135,6 +149,23 @@ const SRC = join(import.meta.dir, '..', '..', 'src', 'embedding', 'broker');
 const custody = createWindowsCustodyBackend();
 const channel = createWindowsChannelAdapter();
 const sleep = (ms: number): Promise<void> => new Promise((r) => { setTimeout(r, ms); });
+
+/**
+ * The production teardown lease, and **the compile-time pin that keeps two declarations one
+ * contract.**
+ *
+ * `supervisor.ts` declares {@link SupervisorElectionLock} structurally rather than importing
+ * `election.ts`'s `ElectionLock`, because `election.ts` already imports `supervisor.ts` and
+ * the reverse edge would close a module cycle (see that interface's own note). Two
+ * declarations of one contract is exactly the drift this codebase keeps finding, so the
+ * binding below is the guard: `tsc` fails if either shape moves. It is a type assertion with
+ * a runtime value, not a comment.
+ */
+const productionElectionLock: SupervisorElectionLock = createCustodyElectionLock(custody);
+/** …and the reverse direction. **No cast on either line** — a cast would compile whatever the
+ *  shapes were, which is the failure mode this pin exists to avoid. */
+const _electionLockShapesAgree: ElectionLock = productionElectionLock;
+void _electionLockShapesAgree;
 
 /**
  * The profile both sides agree on.
@@ -194,6 +225,17 @@ const ev = (o) => fs.appendFileSync(path.join(raw, 'worker.jsonl'), JSON.stringi
 const mode = fs.readFileSync(path.join(R, 'mode.txt'), 'utf8').trim();
 const profile = JSON.parse(fs.readFileSync(path.join(R, 'profile.json'), 'utf8'));
 
+// How many instances of this fixture ran BEFORE this one, counted from the shared log before
+// this instance appends its own 'started' line. \`dieonce\` is the only mode that reads it: it
+// needs the FIRST generation to reach READY and every LATER one to fail its start, which is
+// the shape that drives a replacement-start loop without the eager start failing first.
+const priorStarts = (() => {
+  try {
+    return fs.readFileSync(path.join(raw, 'worker.jsonl'), 'utf8')
+      .split('\\n').filter((l) => l.includes('"event":"started"')).length;
+  } catch { return 0; }
+})();
+
 const {
   parseWorkerRelease, parseEmbeddingRequestBytes,
   encodeSuccessHeader, encodeFailureHeader, encodeVectorPayload,
@@ -230,7 +272,7 @@ process.stdin.on('data', (chunk) => {
       });
       ev({ event: 'grandchild_spawned', pid: gc.pid });
 
-      if (mode === 'noready') {
+      if (mode === 'noready' || (mode === 'dieonce' && priorStarts > 0)) {
         // **The confusable negative for the eager start.** Everything up to READY happens:
         // the process is alive, adopted, and honours the gate. Only READY never comes. So a
         // green positive arm cannot be explained by a rig that reports success regardless —
@@ -250,7 +292,7 @@ process.stdin.on('data', (chunk) => {
       out(encodeResponseFrame(JSON.stringify(ready)));
       ev({ event: 'ready_written' });
 
-      if (mode === 'diesolo') {
+      if (mode === 'diesolo' || mode === 'dieonce') {
         // 4.10's CRASH row: a worker that dies **on its own**, with no dispatch in flight and
         // nothing the supervisor did to it. Triggered by a file the arm writes rather than by
         // a timer, so the death happens at a moment the arm chose and cannot race the start.
@@ -417,6 +459,8 @@ interface RigOptions {
   readonly failAt?: number;
   /** Substituted for the real host, to observe the composition rather than the platform. */
   readonly workerOverride?: WorkerHost;
+  /** §4.10's replacement bound, as the supervisor's count of start ATTEMPTS per episode. */
+  readonly replacementBound?: number;
 }
 
 /**
@@ -490,6 +534,7 @@ async function makeRig(name: string, options: RigOptions): Promise<Rig> {
       endpoint,
       buildIdentity: 'sams-test',
       custodyDeadlineMs: options.custodyDeadlineMs,
+      replacementBound: options.replacementBound,
     },
     {
       channel,
@@ -547,6 +592,16 @@ interface RunRigOptions extends RigOptions {
   readonly userAuthorizedGpu?: boolean;
   /** Written to `R/generations` as the election-lock holder would (§4.11.5). */
   readonly gpuPosture?: GpuPosture;
+  /**
+   * Substituted for {@link productionElectionLock} in the §4.9 teardown.
+   *
+   * **The default is the REAL primitive**, so an arm that says nothing about the lock still
+   * exercises the production wiring. A substitute is used only where the *interleaving* is
+   * the thing under test — a race cannot be constructed deterministically against a lease
+   * whose grant time is the OS's to choose.
+   */
+  readonly electionLock?: SupervisorElectionLock;
+  readonly teardownLockWaitMs?: number;
 }
 
 interface RunRig {
@@ -600,7 +655,7 @@ function makeRunRig(name: string, options: RunRigOptions): RunRig {
       cacheRoot: join(dir, 'cache'),
       buildIdentity: 'sams-test',
     },
-    { custody, channel },
+    { custody, channel, electionLock: options.electionLock ?? productionElectionLock },
     {
       // The documented seam, one level up from `WorkerHostDependencies.outerTree`. This
       // process is not inside an outer job, and putting it in one would arm kill-on-close on
@@ -619,6 +674,8 @@ function makeRunRig(name: string, options: RunRigOptions): RunRig {
       stopSignal,
       executionProvider: options.executionProvider,
       userAuthorizedGpu: options.userAuthorizedGpu,
+      replacementBound: options.replacementBound,
+      teardownLockWaitMs: options.teardownLockWaitMs,
       diagnostic: (event) => { supEvents.push(event); },
       workerDiagnostic: (event, detail) => { hostEvents.push({ event, detail }); },
     },
@@ -1479,24 +1536,132 @@ describe('CP-063 §4.10 — the draining window and its branches', () => {
   }, 120_000);
 
   /**
+   * **H-1 — a transient replacement-start failure is not an exhausted bound.**
+   *
+   * The gate-2 adversarial audit found that `startReplacement` made exactly ONE attempt and
+   * mapped *every* throw to `publishUnavailable('failure_bound_reached')`. §4.11.5 defines
+   * that class as *"the supervisor exhausted its §4.10 replacement bound"* and reconciles it
+   * by **saturating** the cross-generation window — so one ordinary crash followed by one
+   * transient start failure wrote a durable record that was false about which condition
+   * occurred, and refused every client in the realm for the 300 s cooldown. No attacker, on
+   * the ordinary crash path.
+   *
+   * §4.10's row does sanction *stopping*; what it does not sanction is the *class*. The
+   * marker exists to kill an invisible crash → exit → restart **loop**, and one crash plus
+   * one failed start is not a loop.
+   *
+   * **What this arm establishes that the count assertions do not: recovery.** Pass 17's
+   * mutation (`attempt <= 1`, restoring the immediate saturation) was caught by all three
+   * arms in this group, not only this one — the two below it fail on their attempt counts,
+   * which pass 17 added for exactly that reason. What is unique here is the *positive* half:
+   * the supervisor keeps serving, health returns to `ready`, and a fresh client gets a
+   * vector. A count can show that three attempts were made; only a failure followed by a
+   * success shows that the retry produced a working model owner.
+   *
+   * Stated precisely because an earlier draft of this comment claimed the arms below could
+   * not discriminate the mutation at all. That was true of the *pre-pass-17* arm, whose
+   * assertions were membership-only (`toContain`), and the measurement falsified it for the
+   * strengthened versions.
+   */
+  test.if(IS_WINDOWS)('a transient replacement-start failure retries within the bound and recovers', async () => {
+    let ready = true;
+    let starts = 0;
+    let dispatches = 0;
+
+    const stub: WorkerHost = {
+      state: () => (ready ? 'ready' : 'starting'),
+      generation: () => (ready ? 'f'.repeat(32) : null),
+      executionProfile: () => (ready ? PROFILE : null),
+      runtimeFacts: () => (ready ? { nativeInferenceBuild: { resolution: 'manifest_resolved' } } : null),
+      ensureStarted: async () => {
+        starts += 1;
+        // ONE transient failure, then success — the population H-1 is about: a `Bun.spawn`
+        // that did not take, or a READY deadline missed because whatever pressure killed
+        // generation N is still present for N+1.
+        if (starts === 1) throw new Error('transient start failure');
+        ready = true;
+      },
+      onUnexpectedDeath: () => { /* the custody-deadline route drives this arm */ },
+      dispatch: async ({ texts }): Promise<WorkerDispatchOutcome> => {
+        dispatches += 1;
+        // The FIRST dispatch wedges, which is what fires the custody deadline and enters
+        // §4.10's remedy. Later ones answer, so "the replacement worked" is observable as
+        // service restored rather than as a second wedge feeding the same loop.
+        if (dispatches === 1) return new Promise<WorkerDispatchOutcome>(() => { /* wedged */ });
+        return {
+          status: 'ok',
+          generation: 'f'.repeat(32),
+          vectors: texts.map(() => { const v = new Float32Array(768); v[0] = 1; return v; }),
+        };
+      },
+      terminate: async () => { ready = false; return { terminated: true, deathVerified: true }; },
+    };
+
+    const rig = await makeRig('window-retry', {
+      mode: 'echo', custodyDeadlineMs: 300, workerOverride: stub,
+    });
+
+    const seam = new AvailabilitySeam();
+    const client = makeClient(rig.dir, seam);
+    const texts = Array.from({ length: 128 }, (_, i) => `r-${i}`);
+    // This work is lost: the custody deadline fires on the wedged dispatch and §4.10's
+    // remedy returns `worker_failed` to it. The arm is about what happens NEXT.
+    await client.embed({ kind: 'document_batch', texts, serviceClass: 'background' });
+
+    // Two attempts: one failed, one succeeded. Asserted as counts rather than membership,
+    // because "the retry happened" is exactly a claim about how many.
+    expect(await waitFor(() => starts >= 2)).toBe(true);
+    expect(rig.supEvents.filter((e) => e === 'worker_replacement_started').length).toBe(2);
+    expect(rig.supEvents.filter((e) => e === 'worker_start_failed').length).toBe(1);
+
+    // **The three facts, each separately falsifiable.**
+    // 1. The supervisor did not give up.
+    expect(rig.supervisor.terminalCondition()).toBeNull();
+    // 2. `failure_bound_reached` was never published, so no marker can carry it.
+    expect(rig.supEvents).not.toContain('worker_unavailable');
+    // 3. Service is restored rather than merely un-failed.
+    expect(await waitFor(() => rig.supervisor.health().state === 'ready')).toBe(true);
+
+    // A fresh client gets a vector from the replacement generation. "Clients not blocked"
+    // as a request actually served, not as an absence of events.
+    const second = makeClient(rig.dir, new AvailabilitySeam());
+    const vectors = await second.embed({ kind: 'query', texts: ['after'], serviceClass: 'foreground' });
+    expect(vectors[0]).not.toBeNull();
+
+    await second.close();
+    await client.close();
+    await teardown(rig);
+  }, 120_000);
+
+  /**
    * **§4.10's give-up path — *"stops replacing, publishes the unavailable condition, and
    * exits."***
    *
-   * The replacement itself fails, which is what §4.10 bounds. The supervisor must reach a
-   * terminal condition carrying `failure_bound_reached`, because §4.11.5's
-   * `reconcilePriorGeneration` keys on exactly that class to saturate the failure window —
-   * an `idle` marker here would classify a supervisor that gave up as a normal shutdown and
-   * let the next client elect straight back into the same loop.
+   * The replacement fails on every attempt, so the bound is genuinely exhausted and
+   * `failure_bound_reached` is the truthful class. §4.11.5's `reconcilePriorGeneration` keys
+   * on exactly that class to saturate the failure window — an `idle` marker here would
+   * classify a supervisor that gave up as a normal shutdown and let the next client elect
+   * straight back into the same loop.
+   *
+   * Strengthened in pass 17 with the **counts**. Membership assertions (`toContain`) were
+   * satisfied by the one-attempt implementation and by the bounded one alike; the number of
+   * attempts is what makes this arm say the bound was reached rather than merely that a
+   * failure occurred.
    */
-  test.if(IS_WINDOWS)('a failed replacement reaches the terminal failure_bound_reached condition', async () => {
+  test.if(IS_WINDOWS)('replacement-start failures exhausting the bound reach failure_bound_reached', async () => {
     let ready = true;
+    let starts = 0;
 
     const stub: WorkerHost = {
       state: () => (ready ? 'ready' : 'starting'),
       generation: () => (ready ? 'b'.repeat(32) : null),
       executionProfile: () => (ready ? PROFILE : null),
       runtimeFacts: () => (ready ? { nativeInferenceBuild: { resolution: 'manifest_resolved' } } : null),
-      ensureStarted: async () => { throw new Error('replacement bound reached'); },
+      // The message is deliberately NOT the host's bound text: pass 17 decides the class by
+      // counting attempts, never by classifying the throw, because `WorkerHost` is an
+      // interface and a stub's error carries no class. An arm whose stub had to say
+      // "bound reached" would be asserting the old, fragile discrimination.
+      ensureStarted: async () => { starts += 1; throw new Error('start failed'); },
       onUnexpectedDeath: () => { /* deadline route only */ },
       dispatch: () => new Promise<WorkerDispatchOutcome>(() => { /* wedged */ }),
       terminate: async () => { ready = false; return { terminated: true, deathVerified: true }; },
@@ -1504,6 +1669,7 @@ describe('CP-063 §4.10 — the draining window and its branches', () => {
 
     const rig = await makeRig('window-bound', {
       mode: 'echo', custodyDeadlineMs: 300, workerOverride: stub,
+      replacementBound: WORKER_REPLACEMENT_BOUND,
     });
 
     const seam = new AvailabilitySeam();
@@ -1515,6 +1681,17 @@ describe('CP-063 §4.10 — the draining window and its branches', () => {
     // distinguishes this from DD-10's refusal to try.
     expect(rig.supEvents).toContain('worker_replacement_started');
     expect(await waitFor(() => rig.supEvents.includes('worker_unavailable'))).toBe(true);
+
+    // Exactly the bound's worth of attempts, and every one of them recorded as the
+    // short-of-the-bound diagnostic before the terminal class was published.
+    expect(starts).toBe(WORKER_REPLACEMENT_BOUND);
+    expect(rig.supEvents.filter((e) => e === 'worker_replacement_started').length)
+      .toBe(WORKER_REPLACEMENT_BOUND);
+    expect(rig.supEvents.filter((e) => e === 'worker_start_failed').length)
+      .toBe(WORKER_REPLACEMENT_BOUND);
+    // Published ONCE — `publishUnavailable` is first-wins, and the marker written from it
+    // must not be able to carry a second, later class.
+    expect(rig.supEvents.filter((e) => e === 'worker_unavailable').length).toBe(1);
 
     // The terminal condition, and the class §4.11.5's record must carry.
     expect(await waitFor(() => rig.supervisor.terminalCondition() !== null)).toBe(true);
@@ -1529,6 +1706,298 @@ describe('CP-063 §4.10 — the draining window and its branches', () => {
 
     await client.close();
     await teardown(rig);
+  }, 120_000);
+
+  /**
+   * **The chain the two arms above cannot reach: condition → durable record → cooldown.**
+   *
+   * Those arms end at `terminalCondition()`, which is an in-memory field. What H-1 actually
+   * harmed is what a *later elector* reads, and that only exists once `runSupervisor`'s
+   * teardown has written the marker. So this arm drives the **real composition root** with a
+   * **real worker process** and then performs the next elector's own reconciliation on the
+   * records left behind.
+   *
+   * The `dieonce` fixture is what makes a replacement-start loop reachable with a real
+   * child: instance 1 reaches READY and exits on the arm's trigger; every later instance
+   * holds without READY, so each replacement start fails on its deadline. A fixture that
+   * simply never readied would fail the *eager* start instead, which exits
+   * `EXIT_SUPERVISOR_START_REFUSED` and deliberately writes no marker at all — a different
+   * path that would look superficially similar and prove nothing about this one.
+   */
+  test.if(IS_WINDOWS)('an exhausted bound is recorded durably and blocks the next election', async () => {
+    const rig = makeRunRig('bound-record', {
+      mode: 'dieonce',
+      // Short, because three consecutive READY deadlines are this arm's duration.
+      readyDeadlineMs: 1_000,
+      replacementBound: WORKER_REPLACEMENT_BOUND,
+      idleShutdownMs: 600_000,
+    });
+
+    expect(await awaitServing(rig)).toBe(true);
+
+    // §4.11.5's write-ahead, which the election-lock holder performs before it spawns. This
+    // rig stands in for that holder: the supervisor never writes `generations` (single-writer
+    // rule), so `opened > closed` has to come from here or the reconciliation below has no
+    // input to classify.
+    writeGenerations(rig.dir, { ...initialGenerations(), generationsOpened: 1 });
+
+    // Kill generation 1.
+    writeFileSync(join(rig.dir, 'die.txt'), 'x');
+
+    expect(await awaitUnavailable(rig, 60_000)).toBe(true);
+    expect(rig.supEvents.filter((e) => e === 'worker_start_failed').length)
+      .toBe(WORKER_REPLACEMENT_BOUND);
+    expect(rig.supEvents.filter((e) => e === 'worker_unavailable').length).toBe(1);
+
+    // The terminal condition ends the idle wait, so teardown runs without `stop()` — the
+    // exit code is evidence the whole §4.9 sequence executed, not just that the loop ended.
+    expect(await rig.exit).toBe(EXIT_SUPERVISOR_CLEAN);
+
+    // **The durable record — the only thing a later elector actually sees.**
+    const exitRead = readSupervisorExit(rig.dir);
+    expect(exitRead.status).toBe('ok');
+    if (exitRead.status !== 'ok') throw new Error('unreachable');
+    expect(exitRead.record.exitClass).toBe('failure_bound_reached');
+
+    // ...and the consequence §4.11.5 assigns it, through the real reconciliation rather than
+    // a restatement of it.
+    const gens = readGenerations(rig.dir);
+    expect(gens.status).toBe('ok');
+    if (gens.status !== 'ok') throw new Error('unreachable');
+    const now = Date.now();
+    const boundConfig = {
+      threshold: CROSS_GENERATION_FAILURE_THRESHOLD,
+      windowMs: CROSS_GENERATION_FAILURE_WINDOW_MS,
+      cooldownMs: CROSS_GENERATION_FAILURE_COOLDOWN_MS,
+    };
+    const reconciled = reconcilePriorGeneration(gens.record, exitRead, now, boundConfig);
+    expect(reconciled.priorClass).toBe('failure_bound_reached');
+    expect(reconciled.record.failureCount).toBe(CROSS_GENERATION_FAILURE_THRESHOLD);
+    expect(electionBlock(reconciled.record, now, boundConfig)).toBe('cooldown_active');
+
+    // The fixture really ran one READY generation and `bound` failed ones. Without this the
+    // arm could be satisfied by a supervisor that never started anything after the crash.
+    const startEvents = workerLog(rig.dir).filter((e) => e.event === 'started');
+    expect(startEvents.length).toBe(1 + WORKER_REPLACEMENT_BOUND);
+
+    // **Every failed start was unwound — the dependency the retry repair carries.**
+    //
+    // Retrying is only safe if each failed attempt leaves no live worker. Before pass 17 a
+    // replacement made exactly one attempt, so a generation that never reached READY was the
+    // supervisor's last act and the outer job collected it; the retry loop makes repeated
+    // un-unwound attempts reachable, each holding a live child, an inner job and (in
+    // production) a 137 MB model allocation until supervisor exit.
+    //
+    // This rig runs with `outerTree: null` — the documented test seam — so there is no outer
+    // kill-on-close net here and a child that is not explicitly unwound simply survives.
+    // That is what makes this assertion discriminating rather than incidentally true.
+    const pids = startEvents.map((e) => e.pid as number);
+    expect(pids.every((p) => typeof p === 'number' && p > 0)).toBe(true);
+    for (const pid of pids) {
+      expect(await waitDead(pid, 15_000), `fixture pid ${pid} must not survive its failed start`).toBe(true);
+    }
+  }, 180_000);
+});
+
+/* ========================================================================= */
+/* H. §4.9 / §4.11.5 — the retiring supervisor's compare-and-remove, under    */
+/*    the election lease (gate-2 finding M-1)                                 */
+/* ========================================================================= */
+
+/**
+ * **What the CP says twice and the code did not do once.**
+ *
+ * §4.11.5: *"On ordinary teardown the retiring supervisor closes its endpoint, **acquires the
+ * same election lock**, and removes the two files only if both still match its own pair; if
+ * it cannot acquire the lock or the pair has changed, it leaves them untouched."* §4.9 repeats
+ * it. `runSupervisor`'s teardown called `removeGenerationPairIfMatches` with no lock anywhere,
+ * while `failure-record.ts` stated the assumption the caller was violating — *"the caller must
+ * hold the election lock … this function assumes serialization it does not provide."*
+ *
+ * **Why the compare is not the property.** Matching both records stops a *stale* generation
+ * deleting a successor's pair. It cannot stop an issuance landing between that function's
+ * reads and its unlinks: the reads match, the successor rotates, the unlinks delete the
+ * successor's live records — yielding either a torn pair (sticky `records_unusable`, needing a
+ * destructive operator act) or a live model-owning successor no client can discover, whose
+ * `no_supervisor` fast path then answers `dead` from the absent pair without consulting the
+ * tree and elects a second model owner. The lease is what makes read-then-unlink one
+ * indivisible act.
+ *
+ * **The injected lock, and why it is not a weaker instrument here.** Production wires the real
+ * primitive — `makeRunRig`'s default is `createCustodyElectionLock(custody)`, and the
+ * compile-time pin beside it keeps the two lock declarations one contract. These three arms
+ * substitute a controlled lease because the property under test is an *interleaving*, and a
+ * race cannot be constructed deterministically against a lease whose grant time belongs to the
+ * OS. What the substitution cannot establish is that the real primitive grants and releases at
+ * all; §9.1 item 13's two-process holder-crash arm remains the discriminating test of that.
+ */
+describe('CP-063 §4.9 / §4.11.5 — teardown compare-and-remove is serialized', () => {
+  interface ControlledLock extends SupervisorElectionLock {
+    /** How many times the retiring supervisor asked for the lease. */
+    attempts(): number;
+    /** How many leases it released — a lease taken and not released would wedge elections. */
+    releases(): number;
+    /** Hand over the lease, as a holder releasing it would. */
+    grant(): void;
+  }
+
+  function makeControlledLock(): ControlledLock {
+    let attempts = 0;
+    let releases = 0;
+    let granted = false;
+    const waiting: Array<() => void> = [];
+    return {
+      attempts: () => attempts,
+      releases: () => releases,
+      grant: () => {
+        granted = true;
+        while (waiting.length > 0) waiting.shift()?.();
+      },
+      tryAcquire: async (_runtimeDirectory: string, timeoutMs: number) => {
+        attempts += 1;
+        if (granted) return { release: async () => { releases += 1; } };
+        // Mirrors `createCustodyElectionLock`'s contract exactly: resolve `null` when the
+        // bound elapses — an ordinary lost race, never an error.
+        const acquired = await new Promise<boolean>((resolve) => {
+          const timer = setTimeout(() => { resolve(false); }, timeoutMs);
+          waiting.push(() => { clearTimeout(timer); resolve(true); });
+        });
+        return acquired ? { release: async () => { releases += 1; } } : null;
+      },
+    };
+  }
+
+  /** The pair as it exists on disk right now, or `null` for either record being gone. */
+  function readPair(dir: string): { token: string; endpoint: string } | null {
+    const token = readToken(dir);
+    const endpoint = readEndpoint(dir);
+    if (token.status !== 'ok' || endpoint.status !== 'ok') return null;
+    return { token: token.record.token, endpoint: endpoint.record.endpoint };
+  }
+
+  /**
+   * **M1-a — the removal is serialized behind the lease, and this is the arm that
+   * discriminates the repair.**
+   *
+   * The ordering is the whole assertion: while another holder has the lease, the marker is
+   * already durable (so teardown is provably past step 3) and the pair is still on disk (so
+   * step 4 has provably not run). Deleting the acquisition makes the pair vanish at that
+   * sample, which is exactly the unserialized removal M-1 found.
+   */
+  test.if(IS_WINDOWS)('the pair is not removed while another actor holds the lease', async () => {
+    const lock = makeControlledLock();
+    const rig = makeRunRig('teardown-serialized', { mode: 'echo', electionLock: lock });
+    expect(await awaitServing(rig)).toBe(true);
+
+    const before = readPair(rig.dir);
+    expect(before).not.toBeNull();
+
+    // Begin retirement. Steps 1-3 run; step 4 blocks on the lease this test is holding.
+    rig.stop();
+    expect(await waitFor(() => lock.attempts() >= 1)).toBe(true);
+
+    // Past step 3: the marker is durable. This is what makes the next assertion mean
+    // "step 4 has not run" rather than "teardown has not started".
+    const exitRead = readSupervisorExit(rig.dir);
+    expect(exitRead.status).toBe('ok');
+    if (exitRead.status !== 'ok') throw new Error('unreachable');
+    expect(exitRead.record.exitClass).toBe('idle');
+
+    // **Not yet removed** — the supervisor is waiting rather than acting unserialized.
+    expect(readPair(rig.dir)).toEqual(before);
+
+    // Hand the lease over; only now may the removal happen.
+    lock.grant();
+    expect(await rig.exit).toBe(EXIT_SUPERVISOR_CLEAN);
+    expect(readPair(rig.dir)).toBeNull();
+
+    // Taken once and released once. A lease held past teardown would wedge every later
+    // election, so "it removed the pair" is not by itself a passing result.
+    expect(lock.attempts()).toBe(1);
+    expect(lock.releases()).toBe(1);
+    expect(rig.supEvents).not.toContain('generation_pair_retained');
+  }, 120_000);
+
+  /**
+   * **M1-b — the acquisition can fail, and §4.11.5 already says what then.**
+   *
+   * *"If it cannot acquire the lock … it leaves them untouched."* The supervisor still exits
+   * cleanly: a stale pair is what the next lock holder's unconditional pre-rotation clear is
+   * for, whereas an unserialized removal is what nothing can undo. `teardownLockWaitMs` is
+   * exposed precisely so this branch is reachable — a wait that could only ever succeed would
+   * leave "leaves them untouched" asserted by nothing.
+   */
+  test.if(IS_WINDOWS)('a lease it cannot acquire leaves the pair in place and records the class', async () => {
+    const lock = makeControlledLock();   // never granted
+    const rig = makeRunRig('teardown-lock-denied', {
+      mode: 'echo', electionLock: lock, teardownLockWaitMs: 300,
+    });
+    expect(await awaitServing(rig)).toBe(true);
+
+    const before = readPair(rig.dir);
+    expect(before).not.toBeNull();
+
+    rig.stop();
+    expect(await rig.exit).toBe(EXIT_SUPERVISOR_CLEAN);
+
+    // The pair survives, byte-identical, and the branch is recorded rather than silent — a
+    // removal that simply did not happen is otherwise indistinguishable from one that ran
+    // and found no match.
+    expect(readPair(rig.dir)).toEqual(before);
+    expect(rig.supEvents).toContain('generation_pair_retained');
+    expect(lock.attempts()).toBe(1);
+    expect(lock.releases()).toBe(0);
+  }, 120_000);
+
+  /**
+   * **M1-c — a successor's pair is never deleted by the generation it replaced.**
+   *
+   * The §4.11.5 invariant, driven in the composition the CP names: the retiring supervisor
+   * waits for the lease, and by the time it gets it the successor has issued a fresh pair, so
+   * the compare finds a mismatch and it removes nothing.
+   *
+   * **Honest about what carries this arm.** The *compare* is what makes it pass; the *lease*
+   * is what makes the dangerous interleaving unreachable in the first place, by ensuring no
+   * other actor can be issuing while the retiring supervisor holds it. Deleting the
+   * acquisition does not fail this arm — the removal would simply happen earlier, against the
+   * supervisor's own still-matching pair. The interleaving that would fail (reads match →
+   * successor rotates → unlinks fire) sits *inside* `removeGenerationPairIfMatches`, between
+   * its reads and its unlinks, and is not reachable from this seam. M1-a is the arm that
+   * discriminates the lease; this one states the invariant the lease exists to protect.
+   */
+  test.if(IS_WINDOWS)('a successor pair issued under the lease survives the retiring supervisor', async () => {
+    const lock = makeControlledLock();
+    const rig = makeRunRig('teardown-successor', { mode: 'echo', electionLock: lock });
+    expect(await awaitServing(rig)).toBe(true);
+
+    const own = readPair(rig.dir);
+    expect(own).not.toBeNull();
+
+    rig.stop();
+    expect(await waitFor(() => lock.attempts() >= 1)).toBe(true);
+
+    // The successor's issuance, performed while the lease is held — §4.11.5's normative
+    // order, token then endpoint, both atomically replaced.
+    const successorToken = generateToken();
+    writeToken(rig.dir, successorToken);
+    const successorEndpoint = freshEndpointName(rig.dir);
+    writeEndpoint(rig.dir, successorEndpoint);
+    const successor = readPair(rig.dir);
+    expect(successor).not.toEqual(own);
+
+    lock.grant();
+    expect(await rig.exit).toBe(EXIT_SUPERVISOR_CLEAN);
+
+    // Both records intact and still the SUCCESSOR's. Asserting the pair as a whole is what
+    // catches a torn result: one file removed and one left is neither generation's pair, and
+    // every client's paired read would classify it `records_unusable`.
+    expect(readPair(rig.dir)).toEqual(successor);
+    expect(readPair(rig.dir)).not.toBeNull();
+
+    // It did acquire — so "nothing was removed" is the compare's verdict, not a lease it
+    // never got.
+    expect(rig.supEvents).not.toContain('generation_pair_retained');
+    expect(lock.releases()).toBe(1);
   }, 120_000);
 });
 

@@ -339,6 +339,45 @@ export const HANDSHAKE_DEADLINE_MS = 5_000;
  *  the next one is closed generically without allocating a request slot. */
 export const MAX_PRE_HANDSHAKE_CONNECTIONS = 16;
 
+/**
+ * PROVISIONAL (§4.10, "Repeated worker failure" — exact thresholds are a Stage-B output, B5).
+ * §4.10's replacement bound: how many replacement attempts one supervisor makes before it
+ * *"stops replacing, publishes the unavailable condition, and exits."*
+ *
+ * **One number, two enforcers, because §4.10's row names two different loops.** The row
+ * bounds *"if a replacement fails to reach READY, **or** the worker dies again within a short
+ * window."* Those are distinct failure populations and each needs its own counter:
+ *
+ * - `worker-host.ts` counts **terminations** — the crash loop, a worker that keeps dying
+ *   *after* READY. That is the half `supervisor.ts` documents as living in the host.
+ * - `supervisor.ts`'s `startReplacement` counts **start attempts within one replacement
+ *   episode** — the loop where the replacement cannot come up at all.
+ *
+ * Sharing the value rather than declaring two is what keeps *"the bound"* a single fact that
+ * §4.11.5's `failure_bound_reached` record can truthfully name. Pass 17 hoisted it here from
+ * an inline literal in the host, which was the only statement of it when the supervisor
+ * acquired the second counter (finding H-1).
+ */
+export const WORKER_REPLACEMENT_BOUND = 3;
+
+/**
+ * PROVISIONAL (§4.9, §4.11.5). How long a **retiring** supervisor waits for the election lease
+ * before it gives up and leaves its generation pair in place.
+ *
+ * **Derived from {@link HANDSHAKE_DEADLINE_MS} rather than chosen**, and the derivation is the
+ * argument for the value. §4.11.5 pins the longest an elector may hold the lease: *"The full
+ * proof handshake can hold the lease for at most the pinned 5,000-ms handshake deadline;
+ * changing that deadline changes the maximum lease hold."* So a wait of exactly that bound is
+ * the smallest one under which an ordinary elector's hold cannot alone cause the retiring
+ * supervisor to abandon its removal — and a longer one would only delay a process that has
+ * already stopped serving.
+ *
+ * Failing to acquire is **not** an error: §4.11.5 defines the outcome — *"if it cannot acquire
+ * the lock … it leaves them untouched"* — and the next lock holder's unconditional
+ * pre-rotation clear collects the stale pair.
+ */
+export const SUPERVISOR_TEARDOWN_LOCK_WAIT_MS = HANDSHAKE_DEADLINE_MS;
+
 /* ------------------------------------------------------------------------- */
 /* The pure startup validator (§9.1 item 15)                                  */
 /* ------------------------------------------------------------------------- */

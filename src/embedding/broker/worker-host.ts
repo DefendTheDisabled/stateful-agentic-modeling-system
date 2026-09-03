@@ -94,6 +94,7 @@ import {
   EXIT_WORKER_CLEAN,
   SUPERVISOR_CUSTODY_DEADLINE_MS,
   TREE_TERMINATION_EXIT_CODE,
+  WORKER_REPLACEMENT_BOUND,
 } from './constants.js';
 import type {
   CustodyBackend,
@@ -206,7 +207,18 @@ export type WorkerHostDiagnostic =
   | 'worker_terminated'
   | 'worker_death_unverified'
   | 'stale_frame_rejected'
-  | 'replacement_bound_reached';
+  | 'replacement_bound_reached'
+  /**
+   * A start that failed after adoption was unwound: the child killed by handle, death
+   * verified, inner job disposed, no generation left installed.
+   *
+   * Named distinctly from `nesting_failure` because the two causes are different — a custody
+   * topology that could not be formed, versus a worker that formed one and never reported
+   * READY — and from the supervisor's own `worker_start_failed` because the two vocabularies
+   * are deliberately separate (`supervisor.ts`: merging them would make an arm that asserts
+   * *"the supervisor emitted X"* satisfiable by the host emitting something else).
+   */
+  | 'worker_start_unwound';
 
 /**
  * A typed operational fact plus a **bounded, content-free** detail.
@@ -522,7 +534,11 @@ export class BrokerWorkerHost implements WorkerHost {
     if (g !== null && !g.dead && g.state === 'ready') return;
     if (this.starting !== null) return this.starting;
 
-    const bound = this.config.replacementBound ?? 3;
+    // This counter is **terminations**, not attempts: it increments in {@link terminate}. So
+    // it bounds §4.10's crash loop — a worker that keeps dying after READY — and says nothing
+    // about a replacement that cannot start. That second loop is bounded by the supervisor's
+    // own attempt count against the same {@link WORKER_REPLACEMENT_BOUND} (finding H-1).
+    const bound = this.config.replacementBound ?? WORKER_REPLACEMENT_BOUND;
     if (this.replacements > bound) {
       this.emit('replacement_bound_reached', `bound=${bound}`);
       throw new Error('worker replacement bound reached');
@@ -583,9 +599,17 @@ export class BrokerWorkerHost implements WorkerHost {
      * still alive, or unverifiable. Collapsing the third into the first would let an
      * unobserved death read as an observed one (§13.5.2).
      */
-    const killChild = async (why: string): Promise<void> => {
+    const killChild = async (
+      event: 'nesting_failure' | 'worker_start_unwound',
+      why: string,
+    ): Promise<void> => {
       // Recorded FIRST, so the cause survives even if the verification below hangs or throws.
-      this.emit('nesting_failure', why);
+      //
+      // **The event is a parameter because two different causes reach this kill**, and a
+      // single hard-coded `nesting_failure` would misreport one of them. A start that fails
+      // at READY is not a custody-topology failure; recording it as one is the same class of
+      // defect as finding H-1 — a durable name that does not match the condition it names.
+      this.emit(event, why);
       try { child.kill(); } catch { /* already gone; the outer job still contains it */ }
 
       const graceMs = this.config.nestingFailureKillGraceMs ?? NESTING_FAILURE_KILL_GRACE_MS;
@@ -615,7 +639,7 @@ export class BrokerWorkerHost implements WorkerHost {
       spawnedAfterMs,
     });
     if (!adopted.ok) {
-      await killChild(`adopt failed: ${adopted.failure.reason}`);
+      await killChild('nesting_failure', `adopt failed: ${adopted.failure.reason}`);
       throw new Error(`worker adoption failed: ${adopted.failure.reason}`);
     }
     const custody = adopted.value;
@@ -626,7 +650,7 @@ export class BrokerWorkerHost implements WorkerHost {
     // recorded during construction would let it grade its own homework.
     const verified = await this.verifyMembership(custody);
     if (verified !== null) {
-      await killChild(verified);
+      await killChild('nesting_failure', verified);
       await custody.dispose();
       throw new Error(`worker nesting assertion failed: ${verified}`);
     }
@@ -676,7 +700,34 @@ export class BrokerWorkerHost implements WorkerHost {
     this.emit('worker_released', `generation=${id}`);
 
     // ---- READY (§4.8 step 7) ------------------------------------------------------------
-    await this.awaitReady(generation);
+    try {
+      await this.awaitReady(generation);
+    } catch (error) {
+      // **A failed start must leave no live worker — and pass 17 is what made that
+      // reachable.** Until this pass a replacement made exactly ONE attempt, so a generation
+      // that never reached READY was the supervisor's last act before it published the
+      // unavailable condition and exited, and the outer job's kill-on-close collected the
+      // child. `startReplacement` now retries within §4.10's bound (finding H-1), so an
+      // un-unwound attempt would leave a live child holding an inner job — and, in
+      // production, a 137 MB model allocation — once per attempt until supervisor exit.
+      //
+      // This is the dependency the H-1 repair carries: **retrying is only safe if each failed
+      // attempt is unwound.** It is not a defect the audit named, because under a
+      // one-attempt rule it could not occur.
+      //
+      // Order is load-bearing. `reaped` FIRST, before any await, for the same reason
+      // {@link terminate} sets it there: a child that dies during this unwind must not reach
+      // `onWorkerGone` as an *unexpected* death and re-enter §4.10's remedy for a death this
+      // host caused. Kill and verify BEFORE `dispose`, because dispose closes the last
+      // inner-job handle and arms kill-on-close — verifying after it would credit the
+      // handle-close for a death the explicit kill performed. `generationState` cleared LAST,
+      // so nothing can dispatch into a corpse mid-unwind.
+      generation.reaped = true;
+      await killChild('worker_start_unwound', `start failed before READY: ${(error as Error).message}`);
+      await custody.dispose();
+      this.generationState = null;
+      throw error;
+    }
   }
 
   /**
