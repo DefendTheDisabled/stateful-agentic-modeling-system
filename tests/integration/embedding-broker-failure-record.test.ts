@@ -197,6 +197,63 @@ describe('CP-063 §4.11.5 — reconciliation: recorded exit class, never inferre
     expect(out.record.failureCount).toBe(3);
   });
 
+  test('`failure_bound_reached` SATURATES the counter and RESTARTS the window', () => {
+    // **The arm directly above cannot establish this, and that is why this one exists.** It
+    // supplies a record already AT the threshold, so `Math.max(3, 3)` is a no-op, and it never
+    // reads the window at all — delete the whole `failure_bound_reached` branch and both of
+    // its assertions still hold. A green run there is not evidence of the consequence that
+    // makes this marker operationally different from a clean idle exit.
+    //
+    // The discriminating input starts BELOW the threshold with a STALE window. Both of the
+    // branch's effects are then observable, and each is asserted at an exact value rather than
+    // a direction.
+    const stale = opened(1, { failureCount: 1, failureWindowStartedAtMs: 100 });
+    const exit = (exitClass: 'failure_bound_reached' | 'idle') => reconcilePriorGeneration(
+      stale,
+      { status: 'ok', record: { schema: 'sams.broker.supervisor-exit/1', exitClass } },
+      9_000,
+      BOUND,
+    );
+
+    const reached = exit('failure_bound_reached');
+    expect(reached.record.failureCount).toBe(3);                    // saturated to the threshold
+    expect(reached.record.failureWindowStartedAtMs).toBe(9_000);    // and the window restarts NOW
+
+    // PAIRED CONTROL — the SAME record, differing only in the exit class. Without it,
+    // "saturated" would be satisfied by any path that happened to rewrite the record.
+    const idle = exit('idle');
+    expect(idle.record.failureCount).toBe(1);
+    expect(idle.record.failureWindowStartedAtMs).toBe(100);
+
+    // THE CONSEQUENCE. §4.11.5: *"the supervisor gave up; clients do not elect until cooldown
+    // or a user clear."* Election is refused after the giving-up supervisor and permitted
+    // after the clean one — from one input, at one instant.
+    expect(electionBlock(reached.record, 9_000, BOUND)).toBe('cooldown_active');
+    expect(electionBlock(idle.record, 9_000, BOUND)).toBeNull();
+
+    // And the cooldown runs from the moment the giving-up supervisor was OBSERVED, not from
+    // the older failure at t=100. This is the second, independent discriminator for the window
+    // restart: had the window not moved, 9,000 − 100 already exceeds the 5,000 ms cooldown and
+    // the assertion above would have read `null`.
+    expect(electionBlock(reached.record, 14_000, BOUND)).toBe('cooldown_active');
+    expect(electionBlock(reached.record, 14_001, BOUND)).toBeNull();
+
+    // A NULL window is the other reachable shape §4.11.5 admits — a record that has never
+    // counted a failure. Saturation must establish the window rather than leave it absent,
+    // because `electionBlock` reads a null window as `failure_bound_exceeded` with no
+    // cooldown path out of it.
+    const never = opened(1, { failureCount: 0, failureWindowStartedAtMs: null });
+    const fromNull = reconcilePriorGeneration(
+      never,
+      { status: 'ok', record: { schema: 'sams.broker.supervisor-exit/1', exitClass: 'failure_bound_reached' } },
+      9_000,
+      BOUND,
+    );
+    expect(fromNull.record.failureCount).toBe(3);
+    expect(fromNull.record.failureWindowStartedAtMs).toBe(9_000);
+    expect(electionBlock(fromNull.record, 14_001, BOUND)).toBeNull();
+  });
+
   test('a fresh runtime directory starts GPU-blocked, not merely blocked on read failure', () => {
     // §4.11.6 requires the posture until B2 passes. If "absent means blocked" were only the
     // read-failure fallback, the very FIRST election on a clean machine would be permitted a
