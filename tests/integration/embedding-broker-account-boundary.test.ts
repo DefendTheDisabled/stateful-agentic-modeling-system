@@ -911,6 +911,10 @@ function stubWorker(
       dispatched?.push([...texts]);
       return {
         status: 'ok',
+        // The generation this stub reports producing the result — the same value its own
+        // `generation()` returns, so the stub cannot be internally inconsistent about which
+        // model owner answered.
+        generation: GENERATION,
         vectors: texts.map((_, i) => {
           const v = new Float32Array(768);
           v[0] = i + 1;

@@ -65,6 +65,7 @@ import {
   createWindowsChannelAdapter,
   createWindowsCustodyBackend,
 } from '../../src/embedding/broker/adapter-win32.js';
+import type { CustodyBackend, ProcessIdentity } from '../../src/embedding/broker/custody-backend.js';
 import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
 import { BrokerClient } from '../../src/embedding/broker/client.js';
 import {
@@ -1205,6 +1206,9 @@ describe('CP-063 §4.9 / §13.3 row 9 — the two inputs waitForIdle consumes', 
         sampledDuringDispatch = rig.supervisor.outstandingParentCount();
         return {
           status: 'ok',
+          // The same value this stub's own `generation()` reports, so it cannot be
+          // internally inconsistent about which model owner produced the result.
+          generation: 'd'.repeat(32),
           vectors: texts.map(() => { const v = new Float32Array(768); v[0] = 1; return v; }),
         };
       },
@@ -1696,8 +1700,10 @@ describe('CP-063 §4.10 — a worker death the supervisor did not cause', () => 
       ensureStarted: async () => { ensureStartedCalls += 1; },
       // The host's notification, captured so the arm can raise it at a chosen instant.
       onUnexpectedDeath: (handler) => { captured.fire = handler; },
-      dispatch: async () => ({ status: 'ok', vectors: [new Float32Array(768)] }),
-      terminate: async () => ({ terminated: true, deathVerified: false }),
+      dispatch: async () => ({ status: 'ok', generation: 'c'.repeat(32), vectors: [new Float32Array(768)] }),
+      // An unverified death: `terminated` now reports the termination rather than the
+      // attempt, so a DD-10 control that does not verify death reports `false` for both.
+      terminate: async () => ({ terminated: false, deathVerified: false }),
     };
 
     const rig = await makeRig('crash-unverified', { mode: 'echo', workerOverride: stub });
@@ -1716,6 +1722,139 @@ describe('CP-063 §4.10 — a worker death the supervisor did not cause', () => 
     expect(rig.supervisor.health().state).toBe('draining');
     expect(stub.state()).toBe('ready');
     expect(rig.supervisor.terminalCondition()).toBeNull();
+
+    await teardown(rig);
+  }, 120_000);
+});
+
+/* ------------------------------------------------------------------------- */
+/* Pass 16 — the host boundary's fail-closed paths (D-2, D-5)                 */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * §4.11.1a step 10 requires a nesting failure to kill the worker **by process handle, verify
+ * death, record the failure, and leave no live process.** Until pass 16 `killChild` called
+ * `child.kill()` inside a try/catch and returned — none of "verify", "no live process" was
+ * established, and no arm drove the branch at all. The successful adoption path and its
+ * ungated control were both proven; the fail-closed branch was not.
+ *
+ * This matters more here than on the other death routes. `generationState` is not installed
+ * yet when adoption fails, so `host.stop()` has no generation to reap: if the kill silently
+ * did nothing, the worker would survive until the supervisor process exited and its outer job
+ * closed — *eventual* custody rather than the local death the step promises.
+ */
+describe('§4.11.1a step 10 - a nesting failure verifies the worker died (D-2)', () => {
+  test.if(IS_WINDOWS)('an injected adoption failure leaves NO live worker process', async () => {
+    const { dir } = scaffoldScenario('d2-adopt-fail', { mode: 'noready' });
+
+    const identity = await custody.readProcessIdentity(process.pid);
+    expect(identity.ok, 'this process must be identity-readable').toBe(true);
+    if (!identity.ok) throw new Error('unreachable');
+
+    // Captured INSIDE the injected failure, while the worker is still running. This is the
+    // positive control that makes the post-condition attributable: without it, "the worker is
+    // dead" is equally satisfied by a worker that never started, and the arm could not detect
+    // a survivor — which is the one thing it exists to detect.
+    let aliveAtAdoption: boolean | null = null;
+    let workerIdentity: ProcessIdentity | null = null;
+
+    const failingAdoption: CustodyBackend = {
+      ...custody,
+      adoptWorkerGeneration: async (params) => {
+        const id = await custody.readProcessIdentity(params.processId);
+        if (id.ok) {
+          workerIdentity = id.value;
+          const alive = await custody.isProcessAlive(id.value);
+          aliveAtAdoption = alive.ok ? alive.value : null;
+        }
+        // The readback failure §4.11.2 exists for, injected rather than provoked.
+        return { ok: false, failure: { reason: 'custody_limit_readback_failed' } };
+      },
+    };
+
+    const events: Array<{ event: WorkerHostDiagnostic; detail?: string }> = [];
+    const host = new BrokerWorkerHost(
+      {
+        workerEntry: join(dir, 'worker.mjs'),
+        workingDirectory: join(dir, 'run'),
+        cacheRoot: join(dir, 'cache'),
+        environment: buildCurrentIsolatedChildEnvironment() as Record<string, string>,
+        readyDeadlineMs: 30_000,
+        nestingFailureKillGraceMs: 5_000,
+      },
+      {
+        custody: failingAdoption,
+        outerTree: null,
+        supervisorIdentity: identity.value,
+        nowMs: () => Date.now(),
+        diagnostic: (event, detail) => { events.push({ event, detail }); },
+      },
+    );
+
+    await expect(host.ensureStarted()).rejects.toThrow(/adoption failed/);
+
+    // POSITIVE CONTROL first. Snapshotted through explicitly-typed locals because both are
+    // written inside a callback, and TypeScript's control-flow analysis narrows them to
+    // `null` at the read — which would make the assertions below unwritable rather than
+    // wrong.
+    const identitySnapshot: ProcessIdentity | null = workerIdentity;
+    // Compared as a boolean expression rather than `expect(x).toBe(true)`: both are written
+    // inside a callback, so TypeScript's control-flow analysis narrows them to `null` at the
+    // read and an explicit annotation does not survive `const` initializer narrowing.
+    expect(aliveAtAdoption === true, 'the worker must have been running when adoption failed').toBe(true);
+    expect(identitySnapshot, 'the worker identity must have been captured').not.toBeNull();
+
+    // The cause is recorded...
+    expect(events.map((e) => e.event)).toContain('nesting_failure');
+
+    // ...and the kill reached a VERDICT rather than being merely issued. Three-valued by
+    // design, so this asserts the verified value specifically — an `unverified` verdict here
+    // would be an honest report of a real failure, and must not read as a pass.
+    const verdicts = events.filter((e) => e.event === 'worker_terminated' || e.event === 'worker_death_unverified');
+    expect(verdicts.length, 'the kill must reach a verdict, not return silently').toBeGreaterThanOrEqual(1);
+    expect(verdicts[0]!.event, `verdict detail: ${verdicts[0]!.detail ?? ''}`).toBe('worker_terminated');
+
+    // And independently of the host's own report, ask the OS through the identity captured
+    // while the process was alive. The identity carries the creation time, so a recycled PID
+    // cannot make a dead worker look alive or a live one look dead (§4.11.2).
+    const stillAlive = await custody.isProcessAlive(identitySnapshot!);
+    expect(stillAlive.ok, `liveness must be readable: ${stillAlive.ok ? '' : stillAlive.failure.reason}`).toBe(true);
+    expect(stillAlive.ok && stillAlive.value, 'no worker may survive a nesting failure').toBe(false);
+  }, 120_000);
+});
+
+/**
+ * `onWorkerGone` is the only code that resolves and clears `BrokerWorkerHost.waiters`, and it
+ * returns immediately on `generation.dead`. `terminate()` used to set that flag *before*
+ * calling it, so an explicit termination settled nothing: every in-flight waiter's promise
+ * stayed pending and its map entry stayed live for the life of the host.
+ *
+ * No client-facing arm could see it — the supervisor fails its own queue parents
+ * independently — which is why it survived a mutation-checked pass. This one observes the
+ * host's own dispatch promise, which is the only place the residue is visible.
+ */
+describe('§4.10 - terminate() settles outstanding host waiters (D-5)', () => {
+  test.if(IS_WINDOWS)('an in-flight dispatch settles when the worker tree is terminated', async () => {
+    const rig = await makeRig('d5-waiter-drain', { mode: 'wedge' });
+
+    let settled: WorkerDispatchOutcome | null = null;
+    const inFlight = rig.host
+      .dispatch({ texts: ['x'], kind: 'document' })
+      .then((o) => { settled = o; return o; });
+
+    // POSITIVE CONTROL: the fixture really is wedged. If the dispatch settled on its own, the
+    // drain below would be satisfied by an outcome `terminate()` had nothing to do with.
+    await new Promise((r) => { setTimeout(r, 500); });
+    expect(settled, 'the wedge fixture must not answer, or this arm proves nothing').toBeNull();
+
+    await rig.host.terminate();
+
+    const outcome = await Promise.race([
+      inFlight,
+      new Promise<'HUNG'>((r) => { const t = setTimeout(() => { r('HUNG'); }, 5_000); (t as unknown as { unref?: () => void }).unref?.(); }),
+    ]);
+    expect(outcome, 'terminate() must settle every outstanding waiter').not.toBe('HUNG');
+    expect((outcome as WorkerDispatchOutcome).status).toBe('worker_failed');
 
     await teardown(rig);
   }, 120_000);

@@ -145,6 +145,51 @@ export interface WorkerReadyFacts {
 /** The worker's READY status literal, duplicated for the same reason as the type above. */
 const WORKER_READY = 'ready';
 
+/** READY's exact key set — extra or missing keys are a protocol violation, not a variation. */
+const WORKER_READY_KEYS = ['canonicalProfile', 'executionProfile', 'runtimeFacts', 'status'] as const;
+
+/**
+ * Validate a READY frame instead of casting to it.
+ *
+ * The comment on {@link WorkerReadyFacts} says the host *"validates every field it consumes
+ * rather than trusting the declaration to match."* Until pass 16 it did not: the READY branch
+ * cast the parsed object and wrote `profile`, `canonicalProfile` and `runtimeFacts` straight
+ * onto the generation. Those three are what the supervisor advertises in its health object and
+ * what `dispatch` sends as the request's `executionProfile` for the generation's whole life,
+ * so an unchecked one is not a cosmetic defect — a READY whose `executionProfile` was absent
+ * left `generation.profile` undefined while `state` became `'ready'`, and the only thing
+ * standing between that and a dispatch was `dispatch`'s own null check.
+ *
+ * **Exact keys**, matching how `protocol.ts` treats every pinned header: an unexpected key
+ * means the peer is speaking a protocol this build does not pin, and accepting the subset it
+ * shares is how a version skew becomes a silent behaviour difference.
+ *
+ * What this deliberately does **not** do is recompute `canonicalComparedCore(executionProfile)`
+ * and compare it to `canonicalProfile`. That check is strictly stronger — it would catch a
+ * worker whose two self-descriptions disagree — but it needs a *value* import of
+ * `execution-profile.js`, and both `supervisor.ts` and this module import that module
+ * type-only today. Adding it would put a new module in the supervisor's runtime closure, which
+ * §9.1 item 7's purity evidence characterizes and Stage B freezes. Queued for Rev 40 with that
+ * cost named, rather than taken silently here.
+ */
+function parseWorkerReadyFacts(header: Record<string, unknown>): WorkerReadyFacts | null {
+  const keys = Object.keys(header).sort();
+  if (keys.length !== WORKER_READY_KEYS.length) return null;
+  if (!keys.every((k, i) => k === WORKER_READY_KEYS[i])) return null;
+
+  if (header.status !== WORKER_READY) return null;
+  if (typeof header.canonicalProfile !== 'string' || header.canonicalProfile.length === 0) return null;
+  if (typeof header.executionProfile !== 'object' || header.executionProfile === null) return null;
+  if (typeof header.runtimeFacts !== 'object' || header.runtimeFacts === null) return null;
+
+  return {
+    status: WORKER_READY,
+    executionProfile: header.executionProfile as ComparedCore,
+    canonicalProfile: header.canonicalProfile,
+    runtimeFacts: header.runtimeFacts,
+  };
+}
+
 /* ------------------------------------------------------------------------- */
 /* Diagnostics — content-free (§4.1, §9.1 item 10)                            */
 /* ------------------------------------------------------------------------- */
@@ -160,6 +205,7 @@ export type WorkerHostDiagnostic =
   | 'worker_exited'
   | 'worker_terminated'
   | 'worker_death_unverified'
+  | 'stale_frame_rejected'
   | 'replacement_bound_reached';
 
 /**
@@ -207,6 +253,15 @@ export interface WorkerHostConfig {
    * would make "unverified" an unreachable state asserted by nothing.
    */
   readonly exitClassificationGraceMs?: number;
+  /**
+   * How long a nesting-failure kill waits for `child.exited` before it asks the OS directly
+   * (§4.11.1a step 10). Defaults to {@link NESTING_FAILURE_KILL_GRACE_MS}.
+   *
+   * Exposed for the same reason as the grace above: a fixture that refuses to die must be
+   * able to reach the still-alive verdict inside a test's budget, or the branch that reports
+   * it is asserted by nothing.
+   */
+  readonly nestingFailureKillGraceMs?: number;
 }
 
 /**
@@ -219,6 +274,17 @@ export interface WorkerHostConfig {
  * being orders of magnitude above an ordinary process-exit notification. Queued for Rev 39.
  */
 const EXIT_CLASSIFICATION_GRACE_MS = 250;
+
+/**
+ * The window a nesting-failure kill allows `child.exited` before asking the OS directly.
+ *
+ * Longer than the classification grace above, and for a different reason: that one races a
+ * death already in progress, while this one has just *issued* the kill and must allow the
+ * process to be torn down. 2,000 ms matches {@link BrokerWorkerHost.stop}'s existing wait for
+ * a clean exit, so the two shutdown paths do not disagree about how long a Windows process
+ * takes to die. Exceeding it is not a failure — it is the third value.
+ */
+const NESTING_FAILURE_KILL_GRACE_MS = 2_000;
 
 /** The process-creation seam. Production is `Bun.spawn`; a fixture substitutes to drive the
  *  fail-closed arms without needing a process that fails to be adoptable on demand. */
@@ -493,10 +559,54 @@ export class BrokerWorkerHost implements WorkerHost {
     const child = spawn({ commandLine: argv, cwd: this.config.workingDirectory, env });
     this.emit('worker_spawned', `pid=${child.pid}`);
 
-    // Kill by the handle we hold. Used by every fail-closed path below (§4.11.1a step 10).
-    const killChild = (why: string): void => {
+    // The identity is captured **eagerly, on the happy path**, because the paths that need it
+    // are the ones where the process is already dying: a `readProcessIdentity` issued after a
+    // kill can fail for two indistinguishable reasons (the process is gone, or the open was
+    // refused), and a fail-closed path cannot afford an ambiguous instrument. One extra
+    // `OpenProcess` per generation start is the cost. Same discipline as `spawnedAfterMs`.
+    const identity = await this.deps.custody.readProcessIdentity(child.pid);
+    const workerIdentity = identity.ok ? identity.value : null;
+    if (!identity.ok) this.emit('nesting_failure', `identity unreadable at spawn: ${identity.failure.reason}`);
+
+    /**
+     * Kill by the handle we hold and **verify the death** (§4.11.1a step 10).
+     *
+     * Until pass 16 this called `child.kill()` inside a try/catch and returned. The CP
+     * requires the failure path to kill by process handle, *verify death*, record the nesting
+     * failure and leave no live process — and a kill that is neither awaited nor checked
+     * establishes none of that. It matters more here than almost anywhere else in the file:
+     * `generationState` is not installed yet on these paths, so `host.stop()` has no
+     * generation to reap, and the outer job's kill-on-close is *eventual* custody at
+     * supervisor exit rather than the local death this step promises.
+     *
+     * Three-valued on purpose, like every other verification in this layer: verified dead,
+     * still alive, or unverifiable. Collapsing the third into the first would let an
+     * unobserved death read as an observed one (§13.5.2).
+     */
+    const killChild = async (why: string): Promise<void> => {
+      // Recorded FIRST, so the cause survives even if the verification below hangs or throws.
       this.emit('nesting_failure', why);
       try { child.kill(); } catch { /* already gone; the outer job still contains it */ }
+
+      const graceMs = this.config.nestingFailureKillGraceMs ?? NESTING_FAILURE_KILL_GRACE_MS;
+      await Promise.race([
+        child.exited,
+        new Promise<null>((resolve) => {
+          const timer = setTimeout(() => { resolve(null); }, graceMs);
+          (timer as unknown as { unref?: () => void }).unref?.();
+        }),
+      ]);
+
+      // Re-ask the OS rather than trusting `child.exited` — the same reason `verifyMembership`
+      // re-asks instead of trusting the backend's own assertion.
+      if (workerIdentity === null) {
+        this.emit('worker_death_unverified', 'no process identity to verify against');
+        return;
+      }
+      const alive = await this.deps.custody.isProcessAlive(workerIdentity);
+      if (!alive.ok) this.emit('worker_death_unverified', `liveness unreadable: ${alive.failure.reason}`);
+      else if (alive.value) this.emit('worker_death_unverified', 'process still alive after kill');
+      else this.emit('worker_terminated', `nesting failure: ${child.pid} verified dead`);
     };
 
     // ---- 9. adopt into a FRESH inner job, then read the membership back ----------------
@@ -505,7 +615,7 @@ export class BrokerWorkerHost implements WorkerHost {
       spawnedAfterMs,
     });
     if (!adopted.ok) {
-      killChild(`adopt failed: ${adopted.failure.reason}`);
+      await killChild(`adopt failed: ${adopted.failure.reason}`);
       throw new Error(`worker adoption failed: ${adopted.failure.reason}`);
     }
     const custody = adopted.value;
@@ -516,7 +626,7 @@ export class BrokerWorkerHost implements WorkerHost {
     // recorded during construction would let it grade its own homework.
     const verified = await this.verifyMembership(custody);
     if (verified !== null) {
-      killChild(verified);
+      await killChild(verified);
       await custody.dispose();
       throw new Error(`worker nesting assertion failed: ${verified}`);
     }
@@ -529,7 +639,12 @@ export class BrokerWorkerHost implements WorkerHost {
     const generation: Generation = {
       id, child, custody,
       channel: new FramedChannel('response', source, sink, {
-        onFrame: (frame) => { this.onWorkerFrame(frame); },
+        // **Generation-scoped, like every other callback here.** `onClose`, `onFatal` and the
+        // exit handler all pass their source generation; `onFrame` alone did not, so
+        // `onWorkerFrame` read whatever `generationState` happened to be current and a late
+        // frame from a superseded worker was accepted as the live one's — the exact inverse
+        // of what §4.6's generation echo exists to do.
+        onFrame: (frame) => { this.onWorkerFrame(frame, generation); },
         // `generation` is referenced from inside its own initializer, which is safe because
         // these callbacks cannot fire during construction: `FramedChannel` subscribes
         // synchronously but emits nothing, and `source.start()` is called afterwards.
@@ -615,9 +730,20 @@ export class BrokerWorkerHost implements WorkerHost {
   /* Frames from the worker                                                   */
   /* ----------------------------------------------------------------------- */
 
-  private onWorkerFrame(frame: DecodedFrame): void {
+  private onWorkerFrame(frame: DecodedFrame, source: Generation): void {
     const generation = this.generationState;
     if (generation === null) return;
+
+    // **A frame from a superseded generation must not touch the live one** — the same rule
+    // `onWorkerGone` applies to deaths, applied to frames. Without it a late READY from a
+    // terminated worker could mark the current generation ready with the *dead* worker's
+    // profile, and a late response could be handed to a waiter that belongs to a different
+    // model owner. §4.6's generation echo exists to prevent exactly this, and the echo is
+    // only as good as the scoping around it.
+    if (source !== generation) {
+      this.emit('stale_frame_rejected', `from=${source.id} current=${generation.id}`);
+      return;
+    }
 
     // READY is parsed with `JSON.parse`, not `parseResponseHeader`. It is a provisional
     // worker→supervisor report whose `status` is `ready`, outside the pinned `ok | error`
@@ -632,7 +758,17 @@ export class BrokerWorkerHost implements WorkerHost {
     }
 
     if (header.status === WORKER_READY) {
-      const facts = header as unknown as WorkerReadyFacts;
+      // **Parsed, not cast.** Until pass 16 this was `header as unknown as WorkerReadyFacts`,
+      // which accepts any JSON object whose `status` is `ready` and then writes the profile,
+      // canonical string and runtime facts the supervisor advertises for the rest of the
+      // generation's life. A worker that reported READY with a missing or wrong-typed
+      // `executionProfile` would leave `generation.profile` undefined while `state` became
+      // `'ready'`, and the supervisor would dispatch against it.
+      const facts = parseWorkerReadyFacts(header);
+      if (facts === null) {
+        this.onWorkerGone('worker emitted an invalid READY frame');
+        return;
+      }
       generation.profile = facts.executionProfile;
       generation.canonicalProfile = facts.canonicalProfile;
       generation.runtimeFacts = facts.runtimeFacts;
@@ -646,6 +782,18 @@ export class BrokerWorkerHost implements WorkerHost {
     const parsed = parseResponseHeader(frame.json);
     if (!parsed.ok) { this.onWorkerGone('worker emitted an invalid response header'); return; }
 
+    // §4.6's echo, actually checked. The worker stamps every response — successes and
+    // failures alike — with the generation it was released under; comparing it here is what
+    // makes the echo a *revalidation* rather than a field nobody reads. A frame arriving on
+    // this generation's channel bearing another generation's id is a protocol violation, not
+    // a late response: the source scoping above has already excluded the ordinary late-frame
+    // case, so this can only be a worker that echoed something it was not given.
+    if (parsed.value.workerGeneration !== generation.id) {
+      this.emit('stale_frame_rejected', `echo=${parsed.value.workerGeneration} current=${generation.id}`);
+      this.onWorkerGone('worker echoed a generation it was not released under');
+      return;
+    }
+
     const waiter = this.waiters.get(parsed.value.requestId);
     // A late response for a retired id is discarded (§9.1 item 4), not an error.
     if (waiter === undefined) return;
@@ -655,15 +803,18 @@ export class BrokerWorkerHost implements WorkerHost {
       // §4.6 draws the distinction the queue does not: `model_unavailable` is a *live, ready*
       // worker whose provider produced no vector — not a death, and not `unavailable`.
       waiter.resolve(parsed.value.reason === 'model_unavailable'
-        ? { status: 'model_unavailable' }
-        : { status: 'worker_failed', detail: parsed.value.reason });
+        ? { status: 'model_unavailable', generation: generation.id }
+        : { status: 'worker_failed', detail: parsed.value.reason, generation: generation.id });
       return;
     }
 
     const vectors = decodeVectorPayload(
       frame.payload ?? new Uint8Array(0), parsed.value.itemCount, parsed.value.dimensions);
-    if (!vectors.ok) { waiter.resolve({ status: 'worker_failed', detail: 'payload decode failed' }); return; }
-    waiter.resolve({ status: 'ok', vectors: vectors.value });
+    if (!vectors.ok) {
+      waiter.resolve({ status: 'worker_failed', detail: 'payload decode failed', generation: generation.id });
+      return;
+    }
+    waiter.resolve({ status: 'ok', vectors: vectors.value, generation: generation.id });
   }
 
   /**
@@ -749,7 +900,8 @@ export class BrokerWorkerHost implements WorkerHost {
       generation.dead = true;
       generation.state = 'starting';
     }
-    for (const [, waiter] of this.waiters) waiter.resolve({ status: 'worker_failed', detail });
+    const producing = generation?.id ?? null;
+    for (const [, waiter] of this.waiters) waiter.resolve({ status: 'worker_failed', detail, generation: producing });
     this.waiters.clear();
     this.readyReject?.(new Error(`worker unavailable: ${detail}`));
     this.readyResolve = null; this.readyReject = null;
@@ -770,12 +922,13 @@ export class BrokerWorkerHost implements WorkerHost {
     try {
       await this.ensureStarted();
     } catch (error) {
-      return { status: 'worker_failed', detail: (error as Error).message };
+      // No generation reached a usable state, so there is none to attribute this to.
+      return { status: 'worker_failed', detail: (error as Error).message, generation: null };
     }
 
     const generation = this.generationState;
     if (generation === null || generation.dead || generation.profile === null) {
-      return { status: 'worker_failed', detail: 'no ready worker' };
+      return { status: 'worker_failed', detail: 'no ready worker', generation: null };
     }
 
     this.requestCounter += 1;
@@ -803,7 +956,8 @@ export class BrokerWorkerHost implements WorkerHost {
       await generation.channel.send(encodeRequestFrameFor(encodeEmbeddingRequest(request)));
     } catch (error) {
       this.waiters.delete(requestId);
-      return { status: 'worker_failed', detail: `write failed: ${(error as Error).message}` };
+      // Attributable to this generation: its channel is the one that refused the write.
+      return { status: 'worker_failed', detail: `write failed: ${(error as Error).message}`, generation: generation.id };
     }
     return outcome;
   }
@@ -829,24 +983,37 @@ export class BrokerWorkerHost implements WorkerHost {
     generation.reaped = true;
 
     const result = await generation.custody.terminate(TREE_TERMINATION_EXIT_CODE);
-    generation.dead = true;
-    generation.state = 'starting';
 
     const deathVerified = result.ok;
     if (deathVerified) this.emit('worker_terminated', `generation=${generation.id}`);
     else this.emit('worker_death_unverified', result.failure.reason);
 
-    // Scoped like every other route. `generation.dead` is already true above, so this
-    // early-returns today and behaviour is unchanged — the scoping guards a future
-    // reordering rather than fixing a live path here.
-    // Route-neutral since pass 13: this method now serves §4.10's crash row as well as its
-    // custody-deadline row, and the old wording named only one of them.
+    // **Before the dead flag, not after — and that ordering is the whole fix.**
+    //
+    // This call used to sit below `generation.dead = true`, and the comment beside it said the
+    // early return made it "behaviour unchanged … the scoping guards a future reordering
+    // rather than fixing a live path." That was wrong about which path it was on:
+    // `onWorkerGone` is the ONLY code that resolves and clears `this.waiters`, and it returns
+    // immediately on `generation.dead`. So an explicit terminate settled nothing — every
+    // in-flight waiter's promise stayed pending and its map entry stayed live, for the life of
+    // the host. The supervisor fails its own queue parents independently, which is why no
+    // client-facing test could see it and why it survived a mutation-checked pass.
+    //
+    // Route-neutral since pass 13: this method serves §4.10's crash row as well as its
+    // custody-deadline row. Safe to run before the flag because `reaped` is already set above,
+    // so `onWorkerGone`'s `notify` is false and no spurious `worker_crashed` reaches the
+    // supervisor — the guard {@link Generation.reaped} exists for exactly this window.
     this.onWorkerGone('worker tree terminated by the supervisor', generation);
     await generation.custody.dispose();
     this.generationState = null;
     this.replacements += 1;
 
-    return { terminated: true, deathVerified };
+    // **`terminated` reports the termination, not the attempt.** It used to be an unconditional
+    // `true`, so a failed `custody.terminate` returned "terminated" with only `deathVerified`
+    // carrying the bad news. No supervisor path reads this field today — `reapAndReplace`
+    // gates on `deathVerified` — so this is a truthfulness fix rather than a behaviour change,
+    // made before a future consumer reads the false value and believes it.
+    return { terminated: deathVerified, deathVerified };
   }
 
   /** §4.9 — release the model allocation and stop. Not a custody event. */

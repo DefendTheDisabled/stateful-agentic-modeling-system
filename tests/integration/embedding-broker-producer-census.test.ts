@@ -255,9 +255,11 @@ function stubWorker(dispatched: Array<{ texts: string[]; kind: string }>): Worke
     // §4.10's crash notification. This stub owns no process, so nothing can die here.
     onUnexpectedDeath: () => { /* no process, so no unexpected death */ },
     dispatch: async ({ texts, kind }) => {
-      dispatched.push({ texts: [...texts], kind });
-      return {
-        status: 'ok',
+    dispatched.push({ texts: [...texts], kind });
+    return {
+      status: 'ok',
+      // The same value this stub's own `generation()` reports.
+      generation: GENERATION,
         vectors: texts.map(() => {
           const v = new Float32Array(768);
           v[0] = 1;

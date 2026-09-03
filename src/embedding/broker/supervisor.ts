@@ -130,12 +130,24 @@ import type { ByteSink } from './framing.js';
 /* The worker seam (§4.8a)                                                    */
 /* ------------------------------------------------------------------------- */
 
+/**
+ * `generation` is the generation that **produced** this outcome, not whichever is current
+ * when it is read.
+ *
+ * Until pass 16 the outcome carried no generation and `complete`/`fail` stamped the outward
+ * response with `this.deps.worker.generation()` at send time. Between a worker answering and
+ * the supervisor writing that answer, §4.10's remedy can terminate the generation and start a
+ * replacement — so a result computed by generation A could be labelled generation B, which is
+ * precisely the mislabelling §4.6's echo exists to make impossible. `null` where the outcome
+ * has no producing generation (a start failure, or a queue settlement that never reached a
+ * worker); the wire field is already nullable for that case.
+ */
 export type WorkerDispatchOutcome =
-  | { readonly status: 'ok'; readonly vectors: readonly Float32Array[] }
+  | { readonly status: 'ok'; readonly vectors: readonly Float32Array[]; readonly generation: string | null }
   /** §4.6: a live worker whose provider produced no vector without becoming terminal. */
-  | { readonly status: 'model_unavailable' }
+  | { readonly status: 'model_unavailable'; readonly generation: string | null }
   /** The worker died or errored during dispatch (§4.10). */
-  | { readonly status: 'worker_failed'; readonly detail?: string };
+  | { readonly status: 'worker_failed'; readonly detail?: string; readonly generation: string | null };
 
 /**
  * The supervisor's view of its worker.
@@ -853,7 +865,7 @@ export class Supervisor {
 
         if (outcome.status === 'ok') {
           const chunk = this.queue.chunkSucceeded(dispatch.parentId, outcome.vectors);
-          if (chunk.kind === 'complete') await this.complete(dispatch.parentId, chunk.vectors);
+          if (chunk.kind === 'complete') await this.complete(dispatch.parentId, chunk.vectors, outcome.generation);
           continue;
         }
 
@@ -903,7 +915,8 @@ export class Supervisor {
     try {
       result = await Promise.race([this.deps.worker.dispatch({ texts, kind }), expiry]);
     } catch (error) {
-      result = { status: 'worker_failed', detail: (error as Error).message };
+      // A throw out of `dispatch` is not attributable to a producing generation.
+      result = { status: 'worker_failed', detail: (error as Error).message, generation: null };
     } finally {
       if (timer !== null) clearTimeout(timer);
     }
@@ -1062,7 +1075,24 @@ export class Supervisor {
   /* Responses                                                                */
   /* ----------------------------------------------------------------------- */
 
-  private async complete(parentId: string, vectors: readonly Float32Array[]): Promise<void> {
+  /**
+   * `producingGeneration` is threaded in rather than read from the worker at send time.
+   *
+   * §4.10's remedy can terminate a generation and start a replacement between the worker
+   * answering and this write; `this.deps.worker.generation()` would then label generation A's
+   * vectors with generation B — the mislabelling §4.6's echo exists to make impossible.
+   *
+   * **A parent's chunks can be produced by different generations** (a replacement mid-parent),
+   * and the wire carries one value, so this is the generation of the chunk that *completed*
+   * the parent. That is strictly better than the current generation, which may have produced
+   * none of them — but a parent whose chunks span generations is a real observation about
+   * invariant E, and detecting it is queued for Rev 40 rather than silently averaged here.
+   */
+  private async complete(
+    parentId: string,
+    vectors: readonly Float32Array[],
+    producingGeneration: string | null,
+  ): Promise<void> {
     const parent = this.parentTexts.get(parentId);
     this.parentTexts.delete(parentId);
     if (parent === undefined) return;
@@ -1071,7 +1101,7 @@ export class Supervisor {
 
     await this.send(
       connection,
-      encodeSuccessHeader(parent.requestId, this.deps.worker.generation(), vectors.length),
+      encodeSuccessHeader(parent.requestId, producingGeneration, vectors.length),
       encodeVectorPayload(vectors),
     );
     connection.parents.delete(parentId);
