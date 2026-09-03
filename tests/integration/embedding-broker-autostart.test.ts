@@ -481,7 +481,7 @@ describe('CP-063 §4.3 — composition element (e): the client elects', () => {
    * draws for `not_ready` — nothing is wrong with the channel, and a caller that retried on
    * `unreachable` would be retrying a deliberate refusal.
    */
-  for (const reason of ['election_bound', 'gpu_posture', 'records_unusable'] as const) {
+  for (const reason of ['election_bound', 'gpu_posture', 'records_unusable', 'liveness_unanswerable'] as const) {
     test(`a blocked election (${reason}) is not waited on and emits exactly one unavailable`, async () => {
       // Cold `R`, and nothing is published: a blocked election writes no pair, so the state
       // after it is the state before it. What the arm measures is that the client does not
@@ -690,6 +690,7 @@ describe('CP-063 §4.3 — ElectionOutcome → AutoStartOutcome', () => {
     { outcome: { status: 'blocked' }, expected: { status: 'blocked', reason: 'election_bound' } },
     { outcome: { status: 'gpu_blocked' }, expected: { status: 'blocked', reason: 'gpu_posture' } },
     { outcome: { status: 'records_unusable' }, expected: { status: 'blocked', reason: 'records_unusable' } },
+    { outcome: { status: 'liveness_unanswerable' }, expected: { status: 'blocked', reason: 'liveness_unanswerable' } },
     { outcome: { status: 'spawn_failed', detail: 'no interpreter' }, expected: { status: 'failed', detail: 'no interpreter' } },
   ];
 
@@ -706,13 +707,20 @@ describe('CP-063 §4.3 — ElectionOutcome → AutoStartOutcome', () => {
    * the reason away, and §4.11.6's posture refusal would then be indistinguishable from an
    * ordinary cross-generation bound in the only record a caller sees.
    */
-  test('the three refusals stay distinguishable by reason', () => {
-    const reasons = (['blocked', 'gpu_blocked', 'records_unusable'] as const)
+  test('the four refusals stay distinguishable by reason', () => {
+    // `liveness_unanswerable` joined this set at Rev 40 (F-8), and it is the one the set
+    // exists for. Through Rev 39 it WAS `records_unusable` — same member, discriminated only
+    // by a string prefix inside `detail`. The two refuse identically and are remedied
+    // oppositely: a corrupt `generations` record is sticky and clearing it is a destructive
+    // operator act, while an unanswerable liveness verdict clears itself on retry. A caller
+    // that could not tell them apart would send an operator to clear records that were not
+    // corrupt, for a condition that would have healed on its own.
+    const reasons = (['blocked', 'gpu_blocked', 'records_unusable', 'liveness_unanswerable'] as const)
       .map((status) => mapElectionOutcome({ status }))
       .map((o) => (o.status === 'blocked' ? o.reason : `NOT-BLOCKED:${o.status}`));
 
-    expect(reasons).toEqual(['election_bound', 'gpu_posture', 'records_unusable']);
-    expect(new Set(reasons).size).toBe(3);
+    expect(reasons).toEqual(['election_bound', 'gpu_posture', 'records_unusable', 'liveness_unanswerable']);
+    expect(new Set(reasons).size).toBe(4);
   });
 
   /**
@@ -720,13 +728,17 @@ describe('CP-063 §4.3 — ElectionOutcome → AutoStartOutcome', () => {
    *
    * There is no runtime enumeration of `ElectionOutcome` to compare against — it is a type.
    * The guard is that {@link BrokerClient} passes the genuine union into this function at the
-   * one site where the real type is in scope, so a seventh member fails to compile. That guard
+   * one site where the real type is in scope, so an EIGHTH member fails to compile. That guard
    * is verified by a `tsc` positive control (evidence §25), not asserted here: an arm claiming
    * a compile-time property it cannot evaluate would be an assertion whose passing is not
    * evidence of the property it names.
+   *
+   * The literal count below is the runtime half, and it earned its place at Rev 40: adding
+   * `liveness_unanswerable` (F-8) made this arm fail, which is exactly what a pin against
+   * silent narrowing is for. Seven members, seven cases.
    */
   test('every case in this block is a distinct status — the population is not silently narrowed', () => {
     expect(new Set(CASES.map((c) => c.outcome.status)).size).toBe(CASES.length);
-    expect(CASES).toHaveLength(6);
+    expect(CASES).toHaveLength(7);
   });
 });

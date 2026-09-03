@@ -136,8 +136,18 @@ export type AutoStartOutcome =
   | { readonly status: 'started'; readonly endpoint: string }
   /** Another instance holds the election lock. §4.3: wait bounded, then spend the retry. */
   | { readonly status: 'lost_race' }
-  /** §4.11.5's cross-generation bound, §4.11.6's GPU posture, or a fail-closed record. */
-  | { readonly status: 'blocked'; readonly reason: 'election_bound' | 'gpu_posture' | 'records_unusable' }
+  /**
+   * §4.11.5's cross-generation bound, §4.11.6's GPU posture, a fail-closed record, or an
+   * unanswerable liveness verdict.
+   *
+   * `records_unusable` and `liveness_unanswerable` degrade identically — all-null plus one
+   * typed event — and are kept apart anyway, because their remedies are opposite: the first
+   * is sticky and needs a destructive operator act, the second clears itself on retry.
+   */
+  | {
+    readonly status: 'blocked';
+    readonly reason: 'election_bound' | 'gpu_posture' | 'records_unusable' | 'liveness_unanswerable';
+  }
   /** The spawn was attempted and failed, or the platform composition could not be loaded. */
   | { readonly status: 'failed'; readonly detail: string };
 
@@ -172,6 +182,7 @@ type ElectionOutcomeLike =
   | { readonly status: 'blocked' }
   | { readonly status: 'gpu_blocked' }
   | { readonly status: 'records_unusable' }
+  | { readonly status: 'liveness_unanswerable' }
   | { readonly status: 'spawn_failed'; readonly detail: string };
 
 /**
@@ -187,10 +198,17 @@ type ElectionOutcomeLike =
  * platform becomes a pure function, so each branch is drivable directly instead of only
  * through a path that needs FFI to reach.
  *
- * The two collapses are deliberate. `blocked` and `gpu_blocked` both become `blocked`, with
- * the reason preserved so §4.11.6's refusal stays distinguishable in the availability record;
- * `records_unusable` joins them because §4.11.5 fails closed and a client must not read a
- * corrupt record as a channel fault it could retry.
+ * The collapses are deliberate, and each preserves its reason. `blocked` and `gpu_blocked`
+ * both become `blocked`, with the reason kept so §4.11.6's refusal stays distinguishable in
+ * the availability record; `records_unusable` joins them because §4.11.5 fails closed and a
+ * client must not read a corrupt record as a channel fault it could retry.
+ *
+ * `liveness_unanswerable` maps to `blocked` **with its own reason** rather than folding into
+ * `records_unusable`. The degradation is identical — neither is serveable — but the remedies
+ * are opposite: a corrupt `generations` record is sticky and clearing it is a destructive
+ * operator act, while an unanswerable liveness verdict is transient and the next attempt may
+ * simply get an answer. Collapsing them told an operator to clear records that were not
+ * corrupt, on a false diagnosis, for a condition that would have healed on retry.
  */
 export function mapElectionOutcome(outcome: ElectionOutcomeLike): AutoStartOutcome {
   switch (outcome.status) {
@@ -199,6 +217,7 @@ export function mapElectionOutcome(outcome: ElectionOutcomeLike): AutoStartOutco
     case 'blocked': return { status: 'blocked', reason: 'election_bound' };
     case 'gpu_blocked': return { status: 'blocked', reason: 'gpu_posture' };
     case 'records_unusable': return { status: 'blocked', reason: 'records_unusable' };
+    case 'liveness_unanswerable': return { status: 'blocked', reason: 'liveness_unanswerable' };
     // `spawn_failed` is named rather than left to `default`: a `default` reading `detail` off
     // the outcome would typecheck against a future member that carries none, which is exactly
     // the drift this function exists to make visible (see `failHandshake`).

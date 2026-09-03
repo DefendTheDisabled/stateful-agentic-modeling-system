@@ -245,15 +245,12 @@ export interface ElectionLiveness {
   recordedSupervisor(runtimeDirectory: string): Promise<LivenessVerdict>;
 }
 
-/**
- * The prefix an unanswerable verdict carries in `records_unusable.detail`.
- *
- * Exported so an arm can assert the refusal came from *this* path rather than from a
- * malformed `generations` record — the two are the same outcome member, so a test that
- * asserted only `status === 'records_unusable'` would be an assertion whose passing is not
- * evidence of the property it names.
+/*
+ * `LIVENESS_UNANSWERABLE` lived here — a string prefix stuffed into `records_unusable.detail`
+ * so an arm could tell the two apart. It is retired: the two now have their own outcome
+ * members, so the distinction is in the type rather than in prose a consumer has to parse.
+ * See {@link ElectionOutcome}'s `liveness_unanswerable`.
  */
-export const LIVENESS_UNANSWERABLE = 'liveness unanswerable';
 
 /**
  * The production {@link ElectionLiveness} — the monitor's own instruments, composed.
@@ -406,6 +403,26 @@ export type ElectionOutcome =
   | { readonly status: 'gpu_blocked' }
   /** The `generations` record itself failed closed (§4.11.5). Never treated as a fresh start. */
   | { readonly status: 'records_unusable'; readonly detail: string }
+  /**
+   * §4.11.3's **unanswerable** liveness verdict — the question could not be answered, which
+   * *"is not a synonym for death"*.
+   *
+   * **A separate member because the remedies are opposite.** A corrupt `generations` record is
+   * STICKY: §4.11.5 deliberately refuses to self-heal it, and clearing it is a destructive
+   * operator act. An unanswerable liveness verdict is TRANSIENT and retryable — the next
+   * attempt may simply get an answer. Through Rev 39 both returned `records_unusable`, with
+   * the difference carried as a string prefix inside `detail`, structurally invisible to any
+   * consumer switching on `status`. The cost of that collapse is not abstract: an operator is
+   * told to clear records that are not corrupt, on a false diagnosis, for a condition that
+   * would have healed on retry.
+   *
+   * `monitor.ts` already keeps the two apart (`repair_incomplete` / `liveness_unavailable`);
+   * this brings the election vocabulary into line with it.
+   *
+   * The client degradation is unchanged — all-null plus exactly one typed event — because
+   * neither condition is serveable. Only the *reason* is now distinguishable.
+   */
+  | { readonly status: 'liveness_unanswerable'; readonly detail: string }
   /** The spawn was attempted and failed. `generationsOpened` is deliberately NOT rolled back. */
   | { readonly status: 'spawn_failed'; readonly detail: string };
 
@@ -637,9 +654,12 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
 
       if (verdict.liveness === 'unanswerable') {
         // §4.11.3: *"never collapse uncertainty into death or elect beside a possibly-live
-        // tree."* Fails closed into §4.11.5's existing class; the prefix is what keeps this
-        // distinguishable from a corrupt `generations` record at the call site.
-        return { status: 'records_unusable', detail: `${LIVENESS_UNANSWERABLE}: ${verdict.detail}` };
+        // tree."* Still fails closed — nothing is issued — but as its OWN member rather than
+        // borrowing §4.11.5's. The two conditions refuse identically and are remedied
+        // oppositely: this one clears itself on retry, a corrupt `generations` record does not
+        // and needs a destructive operator act. A `detail` prefix could not carry that to a
+        // consumer switching on `status`.
+        return { status: 'liveness_unanswerable', detail: verdict.detail };
       }
       // `dead` — verified. Fall through to the issuance path, unchanged.
     }

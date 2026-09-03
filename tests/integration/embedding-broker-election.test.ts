@@ -32,7 +32,6 @@ import {
   type ElectionLock,
   type LockHandle,
   type SupervisorLiveness,
-  LIVENESS_UNANSWERABLE,
   createElectionLiveness,
   elect,
   electionLockName,
@@ -489,13 +488,21 @@ describe('CP-063 §4.11.5 — issuance re-probes liveness under the lease', () =
     const h = harness({ liveness: unknown.probe });
     const r = await elect(req(), h.deps);
 
-    expect(r.status).toBe('records_unusable');
-    if (r.status === 'records_unusable') {
-      // §4.11.3: *"never collapse uncertainty into death or elect beside a possibly-live
-      // tree."* The prefix separates this from a corrupt `generations` record, which shares
-      // the outcome member — the arm above (`a malformed generations does NOT reset the
-      // count`) reaches the SAME status by a completely different route.
-      expect(r.detail.startsWith(LIVENESS_UNANSWERABLE)).toBe(true);
+    // §4.11.3: *"never collapse uncertainty into death or elect beside a possibly-live
+    // tree."* Its OWN member since Rev 40 (F-8). It used to return `records_unusable` with a
+    // `liveness unanswerable` prefix inside `detail`, which the arm above (`a malformed
+    // generations does NOT reset the count`) also returns by a completely different route —
+    // so the discriminator was a string a consumer had to parse, invisible to anything
+    // switching on `status`. The two refuse identically and are remedied oppositely: this one
+    // clears itself on retry, a corrupt record needs a destructive operator act.
+    expect(r.status).toBe('liveness_unanswerable');
+    // NOT the sticky class, asserted explicitly: collapsing the two back is the regression.
+    expect(r.status).not.toBe('records_unusable');
+    if (r.status === 'liveness_unanswerable') {
+      expect(r.detail).toBe('tree liveness unavailable');
+      // The prefix is retired, not relocated — a `detail` that still carried it would mean
+      // the distinction had merely moved rather than become structural.
+      expect(r.detail).not.toContain('liveness unanswerable:');
     }
     expect(unknown.calls()).toBe(1);
     expect(h.events, 'uncertainty must not spawn').not.toContain('spawn');
