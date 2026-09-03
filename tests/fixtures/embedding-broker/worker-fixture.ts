@@ -32,7 +32,8 @@
  * decoded by `FrameReader`, and stderr is captured separately for control facts.
  */
 
-import { copyFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from '../../isolation/harness.js';
@@ -81,15 +82,40 @@ export function locateSourceModelCache(): string | null {
 export const SOURCE_MODEL_CACHE = locateSourceModelCache();
 export const MODEL_CACHE_AVAILABLE = SOURCE_MODEL_CACHE !== null;
 
-/** The isolated closure root the worker will digest and the provider will load. */
-export function isolatedArtifactBase(): string {
-  return join(getCurrentIsolationLayout().xdgCacheHome, 'sams', 'models', ...MODEL_ID.split('/'));
+/**
+ * The closure root a worker resolving against `cacheRoot` will digest and load.
+ *
+ * `resolveModelsRoot()` (`worker.ts:132`) reads `XDG_CACHE_HOME` and appends `sams/models`,
+ * so a cache root and an artifact base differ by exactly that suffix plus the model id. Both
+ * production routes end here: an in-process fixture sets `XDG_CACHE_HOME` through
+ * `buildCurrentIsolatedChildEnvironment`, and a **spawned** supervisor's worker gets the same
+ * value from `--cache-root` (`launch.ts:313` sets `XDG_CACHE_HOME` from `options.cacheRoot`,
+ * and the allowlist at `launch.ts:55` passes it through).
+ */
+export function modelArtifactBaseIn(cacheRoot: string): string {
+  return join(cacheRoot, 'sams', 'models', ...MODEL_ID.split('/'));
 }
 
-/** Copy — never link — the CPU/q8 closure into the isolated cache. */
-export function stageModelCache(): void {
+/** The isolated closure root the worker will digest and the provider will load. */
+export function isolatedArtifactBase(): string {
+  return modelArtifactBaseIn(getCurrentIsolationLayout().xdgCacheHome);
+}
+
+/**
+ * Copy — never link — the CPU/q8 closure into an explicit cache root.
+ *
+ * Parameterised at pass 14 so a **spawned** supervisor can be handed the same staged closure
+ * by `--cache-root`. The default remains the isolation layout's cache home, which is what A1
+ * has proven and what every in-process arm uses.
+ *
+ * **Copy, never link** (convention 1): any runtime write must land on the copy, so the
+ * production cache is never the thing a test mutates. The size-equality skip makes repeated
+ * staging into one root free — which is why arms share a root rather than each taking a
+ * private copy of a **137 MB** closure.
+ */
+export function stageModelCacheInto(cacheRoot: string): void {
   if (SOURCE_MODEL_CACHE === null) return;
-  const target = isolatedArtifactBase();
+  const target = modelArtifactBaseIn(cacheRoot);
   const source = join(SOURCE_MODEL_CACHE, ...MODEL_ID.split('/'));
   for (const rel of REQUIRED_MODEL_FILES) {
     const from = join(source, rel);
@@ -99,6 +125,30 @@ export function stageModelCache(): void {
     mkdirSync(dirname(to), { recursive: true });
     copyFileSync(from, to);
   }
+}
+
+export function stageModelCache(): void {
+  stageModelCacheInto(getCurrentIsolationLayout().xdgCacheHome);
+}
+
+/**
+ * SHA-256 of every source file staging reads, for the *"the production cache is untouched"*
+ * assertion A1's discipline requires.
+ *
+ * Keyed on {@link REQUIRED_MODEL_FILES} rather than on a directory walk, so the population
+ * hashed is exactly the population copied — a walk would also cover `onnx/model_fp16.onnx`,
+ * whose deliberate absence from the staged set is a separate property.
+ */
+export function sourceClosureDigests(): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (SOURCE_MODEL_CACHE === null) return out;
+  const source = join(SOURCE_MODEL_CACHE, ...MODEL_ID.split('/'));
+  for (const rel of REQUIRED_MODEL_FILES) {
+    const from = join(source, rel);
+    if (!existsSync(from)) continue;
+    out[rel] = createHash('sha256').update(readFileSync(from)).digest('hex');
+  }
+  return out;
 }
 
 /* ------------------------------------------------------------------------- */

@@ -608,10 +608,8 @@ export class BrokerClient {
    * *"waiting bounded for a starting supervisor to accept"*, which cannot be done without
    * attempting to connect. Queued for the CP.
    *
-   * Only `no_supervisor` and `endpoint_unreachable` are waited through: both are what a
-   * supervisor that has not finished binding looks like. `unproven_peer` is returned at once —
-   * §4.7: *"A second proof failure returns null"* — as are `not_ready` (proven and reachable,
-   * so the wait is over) and `records_unusable` (fail closed).
+   * `unproven_peer` is returned at once — §4.7: *"A second proof failure returns null"* — as
+   * is `records_unusable` (fail closed). What is waited through is {@link stillStarting}.
    */
   private async awaitStartedSupervisor(config: AutoStartConfig): Promise<DiscoveryResult> {
     const deadline = this.deps.nowMs() + config.startWaitMs;
@@ -619,13 +617,59 @@ export class BrokerClient {
 
     for (;;) {
       const result = await this.discoverOnce();
-      if (result.status !== 'no_supervisor' && result.status !== 'endpoint_unreachable') return result;
+      if (!this.stillStarting(result)) return result;
       if (this.deps.nowMs() >= deadline) return result;
       // Deliberately NOT unref'd, unlike this module's other timers. Those coexist with a live
       // socket that holds the loop open; here there is no socket, and an unref'd timer would
       // let the process exit while it is waiting for the supervisor it just started.
       await new Promise<void>((resolve) => { setTimeout(resolve, pollMs); });
     }
+  }
+
+  /**
+   * Is this discovery result *"a starting supervisor"* in §4.7's sense?
+   *
+   * ## Why `not_ready` had to join the two record-level statuses — measured, at pass 14
+   *
+   * Through pass 13 this wait covered only `no_supervisor` and `endpoint_unreachable`, and
+   * `not_ready` returned at once on the reading *"proven and reachable, so the wait is over."*
+   * **That made every cold start return null**, and the first real client process measured it:
+   * a spawned supervisor bound its endpoint and the client gave up **155 ms** later, while the
+   * worker was still loading a 137 MB model (evidence §29).
+   *
+   * The mechanism is the ordering §4.8 requires. The supervisor binds and restricts its
+   * endpoint *before* it starts its worker, so during the model load it accepts connections,
+   * completes §4.4's mutual proof, and answers health `starting`. That is not a failure — it
+   * is precisely the window §4.7 names: *"A client performs one connect-and-start retry when
+   * discovery finds nothing listening, **after waiting bounded for a starting supervisor to
+   * accept**."* Element (e) repeats it (*"waits bounded for a starting supervisor,
+   * re-discovers the fresh pair"*), and `runSupervisor`'s own committed comment asserts it:
+   * *"clients connect during the load and see health `starting` — §4.7's bounded wait for a
+   * starting supervisor is written for exactly this window."* Three surfaces claimed the
+   * property; the code did not have it.
+   *
+   * ## The discriminator is the health STATE, and `not_ready` alone would be too wide
+   *
+   * `not_ready` also covers a supervisor that will **never** become ready by waiting — the
+   * §4.11.6 GPU refusal, which stays up answering health deliberately. Waiting on that would
+   * convert an immediate, correct refusal into a `startWaitMs` stall, which is the opposite
+   * of what §4.11.6 asks for.
+   *
+   * `supervisor.ts:527-528` is what makes the distinction exact rather than a guess:
+   * `notServing = draining || unavailableCondition !== null`, and a not-serving supervisor
+   * reports **`draining`**. So a persistent refusal is `draining` and a model load is
+   * `starting`, and keying on `starting` waits for exactly one of them.
+   *
+   * ## Why no in-process arm could have caught this
+   *
+   * Every prior real-process arm waits for the host's `worker_ready` before connecting a
+   * client (`awaitServing`), precisely so a client does not race the endpoint bind. So no
+   * client had ever *met* a starting supervisor. It took a client in its own process,
+   * electing a supervisor it then had to wait for, to reach the state at all.
+   */
+  private stillStarting(result: DiscoveryResult): boolean {
+    if (result.status === 'no_supervisor' || result.status === 'endpoint_unreachable') return true;
+    return result.status === 'not_ready' && result.health.state === 'starting';
   }
 
   /**

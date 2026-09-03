@@ -1,0 +1,792 @@
+/**
+ * CP-063 Stage A — the §4.3 auto-start chain, driven end to end by a REAL client process
+ * against a REAL spawned `supervisor-main.ts` and the REAL model.
+ *
+ * Authored: Partner-Opus 2026-09-02 (CP-063 Rev 38, Stage-A pass 14).
+ * Frozen by: §4.3 (discovery, auto-start, the concurrent-start race), §4.7 (the bounded wait
+ * for a starting supervisor), §4.8 (lifecycle), §4.11.1a (custody topology), §13.3 row 9.
+ *
+ * ## Why this is a new file rather than arms in `embedding-broker-lifecycle-process.test.ts`
+ *
+ * That file's header declares its scope precisely, and this work is outside it in all three
+ * of the ways that matter:
+ *
+ * 1. It drives {@link runSupervisor} **in process**, with `outerTree: null` — the documented
+ *    seam — because putting the test runner in a job armed with kill-on-close would terminate
+ *    the runner (pass 9's hazard). So worker-in-**outer**-job membership is visibly *skipped*
+ *    there, via `outer_membership_unverified`. Here the supervisor is a separate process that
+ *    genuinely lives in the outer job, and membership is asserted rather than skipped.
+ * 2. Its worker is a fixture that speaks the protocol and loads no ORT — correct for arms
+ *    about the supervisor's *reaction* to a worker, and structurally unable to carry a
+ *    bitwise oracle. Here the worker is the real `worker.ts` with the real model.
+ * 3. Its supervisor is composed by the test. Here the supervisor is `supervisor-main.ts`
+ *    spawned through `election.ts` → `launch.ts` → `spawnCustodiedSupervisor`, which **no
+ *    test had ever driven** before this file (evidence §28.7).
+ *
+ * These arms are also slow (a real model load per supervisor) and their failures should stay
+ * separable from that file's 17.
+ *
+ * ## What a spawned supervisor can and cannot tell you — read this before diagnosing
+ *
+ * `spawnSuspended` passes a zeroed `STARTUPINFOW` with `bInheritHandles = 0`
+ * (`ffi-win32.ts:288-304`), so **the supervisor inherits no stdio at all** and its stderr goes
+ * nowhere. Neither its diagnostics nor its worker's are reachable from here. The observable
+ * surface is exactly: the client's own availability events, the `R` records, custody
+ * membership and liveness, and the vector itself. That is enough for these arms and it is
+ * recorded because a successor will otherwise spend a pass looking for a log that cannot
+ * exist. Queued for Rev 39.
+ *
+ * ## Isolation
+ *
+ * The client child runs under `buildCurrentIsolatedChildEnvironment()` (convention 1). The
+ * supervisor it elects does **not** — deliberately: `buildBrokerLaunchSpec` builds the
+ * production six-key allowlist and fixes `XDG_CACHE_HOME` from `--cache-root`
+ * (`launch.ts:313`, allowlist `:55`). **That path had never carried a real ORT worker**, so
+ * these arms are the first evidence that the production environment can host one.
+ *
+ *   bun run test -- tests/integration/embedding-broker-end-to-end.test.ts
+ */
+
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import {
+  createWindowsCustodyBackend,
+} from '../../src/embedding/broker/adapter-win32.js';
+import {
+  readEndpoint,
+  readGenerations,
+  readToken,
+} from '../../src/embedding/broker/failure-record.js';
+import { elect, type ElectionLock } from '../../src/embedding/broker/election.js';
+import {
+  buildSupervisorArgv,
+  parseSupervisorArguments,
+} from '../../src/embedding/broker/supervisor.js';
+import { SUPERVISOR_IDLE_SHUTDOWN_MS } from '../../src/embedding/broker/constants.js';
+import { createCustodyTreeOps } from '../../src/embedding/broker/monitor.js';
+import { buildCases, type CorpusCase } from '../fixtures/embedding-broker/corpus.js';
+import {
+  MODEL_CACHE_AVAILABLE,
+  sourceClosureDigests,
+  stageModelCacheInto,
+} from '../fixtures/embedding-broker/worker-fixture.js';
+import type { ClientJob, ClientResult } from '../fixtures/embedding-broker/client-process.js';
+import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from '../isolation/harness.js';
+
+const IS_WINDOWS = process.platform === 'win32';
+const RUN_ID = `e2e-${Date.now()}`;
+const ROOT = join(
+  process.env.LOCALAPPDATA ?? process.env.TEMP ?? '.',
+  'Temp', 'opencode', `cp063-stage-a-${RUN_ID}`,
+);
+
+const PACKAGE_ROOT = join(import.meta.dir, '..', '..');
+const SRC = join(PACKAGE_ROOT, 'src', 'embedding', 'broker');
+const SUPERVISOR_ENTRY = join(SRC, 'supervisor-main.ts');
+const WORKER_ENTRY = join(SRC, 'worker.ts');
+const CLIENT_ENTRY = join(PACKAGE_ROOT, 'tests', 'fixtures', 'embedding-broker', 'client-process.ts');
+
+const EVIDENCE = join(PACKAGE_ROOT, '..', 'Artifacts_Agents', 'evidence', 'cp063');
+/** The CPU/q8 oracle A1 is measured against — the profile Stage A actually runs. */
+const REF_A = join(EVIDENCE, 'stage-a', 'refs', 'selfcal-cpu-q8-A.json');
+/** The Stage-0 WebGPU/fp16 oracle: same corpus, different profile. The confusable negative. */
+const REF_FP16 = join(EVIDENCE, 'stage-0', 'raw', 'filter2', 'selfcal-A.json');
+
+interface ScalarRef { vec?: string; dims?: number }
+interface RefFile { corpus: { fingerprint: string }; scalar: Record<string, ScalarRef> }
+const readRef = (p: string): RefFile => JSON.parse(readFileSync(p, 'utf8')) as RefFile;
+
+const REFS_PRESENT = existsSync(REF_A) && existsSync(REF_FP16);
+const RUNNABLE = IS_WINDOWS && MODEL_CACHE_AVAILABLE && REFS_PRESENT;
+
+const backend = IS_WINDOWS ? createWindowsCustodyBackend() : null;
+const sleep = (ms: number): Promise<void> => new Promise((r) => { setTimeout(r, ms); });
+
+/** Every runtime directory this file elects into, so teardown can reach every tree. */
+const runtimeDirs: string[] = [];
+
+/**
+ * Captured at module load — **before** any arm runs, so the end-of-file comparison is against
+ * the state this file inherited rather than against itself.
+ */
+const PRODUCTION_DIGESTS: Record<string, string> = IS_WINDOWS && MODEL_CACHE_AVAILABLE
+  ? sourceClosureDigests()
+  : {};
+
+/** The two scalar items every client embeds. Both `document`, so both take §4.7's document
+ *  budget rather than the 200 ms query budget — a real CPU inference has room. */
+const CASES = new Map<string, CorpusCase>(buildCases().map((c) => [c.id, c]));
+const ITEM_IDS = ['doc-short', 'doc-tiny'] as const;
+
+/* ========================================================================= */
+/* The cross-process comparator                                              */
+/* ========================================================================= */
+
+/**
+ * Base64 of raw Float32 bytes → a `Uint32` view, compared as integers.
+ *
+ * **Never Float32 values** (convention 4): `===` on floats silently passes any NaN for any
+ * other, so a corrupted vector could compare equal to a different corrupted vector.
+ *
+ * The bytes are **copied into a fresh `ArrayBuffer`** rather than viewed in place.
+ * `Buffer.from(b64, 'base64')` may return a view into Node's shared pool at an arbitrary
+ * `byteOffset`, and `new Uint32Array(buffer, byteOffset, …)` throws `RangeError` unless that
+ * offset is 4-aligned — an instrument that works until the pool happens to hand back an
+ * unaligned slice, then fails in a way that looks like a decode defect.
+ */
+function u32(b64: string): Uint32Array {
+  const bytes = Buffer.from(b64, 'base64');
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new Uint32Array(copy.buffer);
+}
+
+function bitwiseEqual(a: string, b: string): boolean {
+  const x = u32(a);
+  const y = u32(b);
+  if (x.length === 0 || x.length !== y.length) return false;
+  for (let i = 0; i < x.length; i += 1) if (x[i] !== y[i]) return false;
+  return true;
+}
+
+/* ========================================================================= */
+/* The client-process runner                                                 */
+/* ========================================================================= */
+
+interface ClientRun {
+  readonly result: ClientResult | null;
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly resultPath: string;
+}
+
+function jobFor(tag: string, dir: string, over: Partial<ClientJob> = {}): ClientJob {
+  const items = ITEM_IDS.map((id) => {
+    const c = CASES.get(id);
+    if (c === undefined) throw new Error(`corpus case ${id} is missing`);
+    return { id: c.id, kind: c.kind, text: c.text };
+  });
+  return {
+    tag,
+    runtimeDirectory: dir,
+    cacheRoot: getCurrentIsolationLayout().xdgCacheHome,
+    supervisorEntry: SUPERVISOR_ENTRY,
+    workerEntry: WORKER_ENTRY,
+    buildIdentity: 'sams-test-e2e',
+    autoStart: true,
+    serviceClass: 'foreground',
+    lockWaitMs: 20_000,
+    // Generous: a cold supervisor must bind, spawn a worker, and load a 137 MB model before
+    // it publishes `ready`. §4.7's wait is what covers that window.
+    startWaitMs: 120_000,
+    handshakeTimeoutMs: 20_000,
+    items,
+    resultPath: join(ROOT, `${tag}.result.json`),
+    ...over,
+  };
+}
+
+function spawnClient(job: ClientJob): { proc: ReturnType<typeof Bun.spawn>; jobPath: string } {
+  const jobPath = join(ROOT, `${job.tag}.job.json`);
+  writeFileSync(jobPath, JSON.stringify(job, null, 2));
+  const proc = Bun.spawn([process.execPath, CLIENT_ENTRY, jobPath], {
+    cwd: PACKAGE_ROOT,
+    // Convention 1. The supervisor this client elects builds its OWN environment from
+    // `launch.ts`'s allowlist; what crosses here is only what the client itself needs.
+    env: buildCurrentIsolatedChildEnvironment() as Record<string, string>,
+    stdin: 'ignore',
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  return { proc, jobPath };
+}
+
+async function collectClient(
+  proc: ReturnType<typeof Bun.spawn>,
+  job: ClientJob,
+): Promise<ClientRun> {
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout as ReadableStream).text(),
+    new Response(proc.stderr as ReadableStream).text(),
+    proc.exited,
+  ]);
+  const result = existsSync(job.resultPath)
+    ? (JSON.parse(readFileSync(job.resultPath, 'utf8')) as ClientResult)
+    : null;
+  return { result, exitCode, stdout, stderr, resultPath: job.resultPath };
+}
+
+async function runClient(job: ClientJob): Promise<ClientRun> {
+  const { proc } = spawnClient(job);
+  return collectClient(proc, job);
+}
+
+/** Everything the arm needs to explain a failure, in one string. */
+function describeRun(run: ClientRun): string {
+  return `exit=${run.exitCode} error=${run.result?.error ?? '(no result file)'} `
+    + `availability=${JSON.stringify(run.result?.availability ?? [])} `
+    + `stderr(tail)=${run.stderr.slice(-2500)}`;
+}
+
+/* ========================================================================= */
+/* Process census — identification, and the safety check before any kill     */
+/* ========================================================================= */
+
+interface ProcRow {
+  readonly ProcessId: number;
+  readonly ParentProcessId: number;
+  readonly CommandLine: string | null;
+}
+
+/**
+ * Every `bun.exe` on the host, with its parent and command line.
+ *
+ * **The whole set is fetched and filtered here rather than filtered in the query**, so the
+ * same call serves both the positive control (this test process must appear) and every
+ * arm — and so the instrument's silence for one runtime directory is attributable to that
+ * directory rather than to a mis-quoted filter.
+ *
+ * **Most `bun.exe` processes on this host are the user's long-lived OpenCode sessions.**
+ * Nothing here is ever killed by name; every kill is gated on a command line naming this
+ * arm's own runtime directory, or on a parent that is one of those processes.
+ */
+function bunProcesses(): ProcRow[] {
+  const shell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const script = "$r = Get-CimInstance Win32_Process -Filter \"Name='bun.exe'\" "
+    + '| Select-Object ProcessId,ParentProcessId,CommandLine; '
+    + 'ConvertTo-Json -InputObject @($r) -Compress -Depth 3';
+  const out = Bun.spawnSync([shell, '-NoProfile', '-NonInteractive', '-Command', script], {
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  const text = new TextDecoder().decode(out.stdout).trim();
+  if (text.length === 0) return [];
+  try {
+    return JSON.parse(text) as ProcRow[];
+  } catch {
+    return [];
+  }
+}
+
+/** Supervisors elected into one runtime directory. Exact: argv carries `--runtime-dir R`. */
+function supervisorsFor(dir: string): ProcRow[] {
+  return bunProcesses().filter((p) =>
+    p.CommandLine !== null
+    && p.CommandLine.includes('supervisor-main.ts')
+    && p.CommandLine.includes(dir));
+}
+
+/** The worker a given supervisor spawned: its child, running `worker.ts`. */
+function workersOf(supervisorPid: number): ProcRow[] {
+  return bunProcesses().filter((p) =>
+    p.ParentProcessId === supervisorPid
+    && p.CommandLine !== null
+    && p.CommandLine.includes('worker.ts'));
+}
+
+/** Is `pid` a member of the outer job addressed by `dir`? The §9.1 item 11 idiom. */
+async function inOuterTree(dir: string, pid: number): Promise<boolean> {
+  if (backend === null) return false;
+  const address = await backend.deriveTreeAddress(dir);
+  if (!address.ok) return false;
+  const identity = await backend.readProcessIdentity(pid);
+  if (!identity.ok) return false;
+  const contains = await backend.containsProcess(address.value, identity.value);
+  return contains.ok && contains.value;
+}
+
+/* ========================================================================= */
+/* Teardown — nothing this file starts may outlive it                        */
+/* ========================================================================= */
+
+/**
+ * Terminate one arm's tree.
+ *
+ * **This is not optional hygiene.** A supervisor survives the client that elected it by
+ * design (§4.11.4: the outer job handle is duplicated into it and the client's copy closed),
+ * and no argv flag carries the idle window, so a spawned supervisor left alone holds a
+ * resident 137 MB model for `SUPERVISOR_IDLE_SHUTDOWN_MS` — **300,000 ms**.
+ *
+ * Termination is by **job name** through the production `MonitorTreeOps`, which cannot reach
+ * outside the tree this arm's own runtime directory addresses. The PID sweep afterwards is a
+ * fallback for the case where the job object never formed, and it is gated on a command line
+ * naming this arm's directory.
+ */
+async function terminateTreeFor(dir: string): Promise<void> {
+  if (backend === null) return;
+  try {
+    await createCustodyTreeOps(backend).terminateTree(dir);
+  } catch { /* the tree may already be gone */ }
+
+  for (const sup of supervisorsFor(dir)) {
+    for (const w of workersOf(sup.ProcessId)) {
+      try { process.kill(w.ProcessId); } catch { /* already gone */ }
+    }
+    try { process.kill(sup.ProcessId); } catch { /* already gone */ }
+  }
+}
+
+beforeAll(() => {
+  if (!IS_WINDOWS) return;
+  mkdirSync(ROOT, { recursive: true });
+  writeFileSync(join(ROOT, 'OWNER.txt'), 'CP-063 Stage A pass 14 — Partner-Opus. Disposable.\n');
+  if (MODEL_CACHE_AVAILABLE) stageModelCacheInto(getCurrentIsolationLayout().xdgCacheHome);
+});
+
+afterAll(async () => {
+  if (!IS_WINDOWS) return;
+  for (const dir of runtimeDirs) await terminateTreeFor(dir);
+  await sleep(300);
+  try { rmSync(ROOT, { recursive: true, force: true }); } catch { /* disposable */ }
+});
+
+function freshRuntimeDir(name: string): string {
+  const dir = join(ROOT, name);
+  // Only `R` — **not** `R/run`. Creating the safe working directory here would mask
+  // `ensureSafeWorkingDirectory`, the producer §24.6 found missing behind its own checker.
+  mkdirSync(dir, { recursive: true });
+  runtimeDirs.push(dir);
+  return dir;
+}
+
+/* ========================================================================= */
+/* A. Attribution and instrument calibration — before any vector is believed */
+/* ========================================================================= */
+
+describe('CP-063 pass 14 — attribution and calibration', () => {
+  test('ANNOUNCES why these arms did not run — never a silent skip', () => {
+    if (!RUNNABLE) {
+      // eslint-disable-next-line no-console
+      console.warn(`[cp063] end-to-end NOT RUN — windows=${IS_WINDOWS} `
+        + `modelCache=${MODEL_CACHE_AVAILABLE} refs=${REFS_PRESENT}`);
+    }
+    expect(RUNNABLE).toBe(IS_WINDOWS && MODEL_CACHE_AVAILABLE && REFS_PRESENT);
+  });
+
+  /**
+   * **The comparator is calibrated before it is trusted, in both directions.**
+   *
+   * A comparator that returned `true` unconditionally would pass every parity assertion in
+   * this file, and a green run would establish nothing. So it is first shown to report
+   * equality on a known-equal pair and inequality on a **confusable** one: the same corpus
+   * case from a *different profile's* oracle — same shape, same dimension, same encoding,
+   * different vectors. An obviously-different input (a truncated string, a zero vector)
+   * would test nothing, because resemblance is what tests discrimination.
+   */
+  test.skipIf(!RUNNABLE)('the comparator discriminates — equal, and confusably unequal', () => {
+    const a = readRef(REF_A);
+    const fp16 = readRef(REF_FP16);
+    const mine = a.scalar['doc-short']?.vec;
+    const theirs = fp16.scalar['doc-short']?.vec;
+
+    expect(typeof mine, 'the CPU/q8 oracle must carry doc-short').toBe('string');
+    expect(typeof theirs, 'the fp16 oracle must carry doc-short').toBe('string');
+
+    expect(bitwiseEqual(mine!, mine!), 'POSITIVE: a vector equals itself').toBe(true);
+    expect(bitwiseEqual(mine!, theirs!), 'CONFUSABLE NEGATIVE: fp16 must differ').toBe(false);
+    // A single flipped bit must be caught — the property every arm below leans on.
+    const bytes = Buffer.from(mine!, 'base64');
+    bytes[0] = bytes[0]! ^ 0x01;
+    expect(bitwiseEqual(mine!, bytes.toString('base64')), 'one flipped bit must differ').toBe(false);
+    expect(u32(mine!).length, 'a 768-dim Float32 vector is 768 u32 words').toBe(768);
+  });
+
+  /**
+   * The process census is calibrated too, because arm 1's **negative** control rests on it:
+   * *"no supervisor process exists"* is only evidence if this instrument can find one.
+   */
+  test.skipIf(!RUNNABLE)('the process census finds a known process and reports a true absence', () => {
+    const rows = bunProcesses();
+    expect(rows.length, 'the census must return rows').toBeGreaterThan(0);
+    expect(rows.some((p) => p.ProcessId === process.pid),
+      'POSITIVE: this very test process is a bun.exe and must appear').toBe(true);
+    expect(supervisorsFor(join(ROOT, 'no-such-runtime-directory')).length,
+      'NEGATIVE: a directory nothing elected into has no supervisor').toBe(0);
+  });
+});
+
+/* ========================================================================= */
+/* B. Arm 1 — spawn on first request                                         */
+/* ========================================================================= */
+
+describe('CP-063 §4.3 — a first request spawns a supervisor and returns a real vector', () => {
+  /**
+   * **This is §13.3 row 9's keystone clause, and the whole chain is real.**
+   *
+   * A cold runtime directory, one client process, and no supervisor anywhere. The client
+   * discovers `no_supervisor`, takes composition element (e), elects, launches
+   * `supervisor-main.ts` into a custodied outer job, and that supervisor spawns the **real**
+   * `worker.ts` against the **real** model. The vector that comes back is compared
+   * **bitwise** against the A1 oracle.
+   *
+   * Bitwise-against-the-oracle is what makes this more than a liveness test: it establishes
+   * that the vector produced through the entire spawned composition is the *same* vector the
+   * incumbent in-process provider produces — which is F1's condition, now measured across
+   * four processes instead of one.
+   */
+  test.skipIf(!RUNNABLE)('cold start → spawned supervisor → real worker → bitwise-correct vector', async () => {
+    const dir = freshRuntimeDir('arm1-spawn');
+    const job = jobFor('arm1-spawn', dir);
+
+    // Nothing is serving, and that is asserted rather than assumed: a stale supervisor from a
+    // previous arm would make "a supervisor exists afterwards" satisfiable without a spawn.
+    expect(supervisorsFor(dir).length, 'no supervisor may exist before the first request').toBe(0);
+    expect(readEndpoint(dir).status, 'a cold R has no endpoint record').toBe('absent');
+
+    const run = await runClient(job);
+
+    expect(run.result, `the client must produce a result file — ${describeRun(run)}`).not.toBeNull();
+    expect(run.result!.error, `the client must not throw — ${describeRun(run)}`).toBeNull();
+
+    /* ---- the vector, bitwise ---------------------------------------------------- */
+    const refA = readRef(REF_A);
+    const fp16 = readRef(REF_FP16);
+    for (const id of ITEM_IDS) {
+      const got = run.result!.items.find((i) => i.id === id);
+      expect(got, `item ${id} must be present — ${describeRun(run)}`).toBeDefined();
+      expect(got!.vectorB64, `item ${id} must be a vector, not null — ${describeRun(run)}`).not.toBeNull();
+      expect(got!.dimensions, `item ${id} dimensions`).toBe(768);
+
+      const oracle = refA.scalar[id]?.vec;
+      expect(typeof oracle, `the oracle must carry ${id}`).toBe('string');
+      expect(bitwiseEqual(got!.vectorB64!, oracle!),
+        `item ${id} must equal the CPU/q8 oracle BITWISE`).toBe(true);
+
+      // The same confusable negative the comparator was calibrated on, now applied to the
+      // measured vector: a broker silently running a different profile would be caught here
+      // even though the oracle comparison above is the load-bearing one.
+      const other = fp16.scalar[id]?.vec;
+      if (typeof other === 'string') {
+        expect(bitwiseEqual(got!.vectorB64!, other),
+          `item ${id} must NOT equal the fp16 oracle`).toBe(false);
+      }
+    }
+
+    /* ---- the supervisor is a real, distinct, custodied process ------------------- */
+    const supervisors = supervisorsFor(dir);
+    expect(supervisors.length, `exactly one supervisor must exist — found ${JSON.stringify(supervisors)}`).toBe(1);
+    const sup = supervisors[0]!;
+    expect(sup.ProcessId, 'the supervisor is not this test process').not.toBe(process.pid);
+    expect(sup.ProcessId, 'the supervisor is not the client process').not.toBe(run.result!.pid);
+    expect(sup.CommandLine, 'the supervisor runs the real entrypoint').toContain('supervisor-main.ts');
+    // §24: the argv contract carries the endpoint but NEVER `T`.
+    expect(sup.CommandLine, 'argv carries the runtime directory').toContain('--runtime-dir');
+    expect(sup.CommandLine, 'argv carries the isolated cache root').toContain('--cache-root');
+
+    expect(await inOuterTree(dir, sup.ProcessId),
+      'the supervisor must live inside the outer named job (§4.11.1a)').toBe(true);
+
+    /* ---- and its worker is the real one, custodied under it --------------------- */
+    const workers = workersOf(sup.ProcessId);
+    expect(workers.length, `the supervisor must own exactly one worker — ${JSON.stringify(workers)}`).toBe(1);
+    expect(workers[0]!.CommandLine, 'the worker is the real entrypoint').toContain('worker.ts');
+    expect(await inOuterTree(dir, workers[0]!.ProcessId),
+      'the worker must also be inside the outer tree').toBe(true);
+
+    /* ---- the records the next election will read -------------------------------- */
+    const generations = readGenerations(dir);
+    expect(generations.status, 'the elector wrote a generations record').toBe('ok');
+    if (generations.status === 'ok') {
+      expect(generations.record.generationsOpened, 'exactly one generation was opened').toBe(1);
+    }
+    expect(readEndpoint(dir).status, 'the endpoint record was published').toBe('ok');
+    expect(readToken(dir).status, 'the token record was published').toBe('ok');
+
+    await terminateTreeFor(dir);
+  }, 300_000);
+
+  /**
+   * **The confusable negative for the entire chain.**
+   *
+   * The *same* client, the *same* cold directory, the *same* request — with `deps.autoStart`
+   * absent, which §25.1 makes the switch that decides whether a client ever elects. It must
+   * return null and spawn nothing.
+   *
+   * Without this, a green arm above is satisfiable by a client that would have got a vector
+   * some other way — from a supervisor a previous arm left running, or from a chain that
+   * never needed element (e) at all. This is what makes the spawn *attributable to the
+   * auto-start path* rather than merely coincident with it.
+   */
+  test.skipIf(!RUNNABLE)('CONTROL — the same client without autoStart returns null and spawns nothing', async () => {
+    const dir = freshRuntimeDir('arm1-control');
+    const run = await runClient(jobFor('arm1-control', dir, { autoStart: false }));
+
+    expect(run.result, `the control client must produce a result — ${describeRun(run)}`).not.toBeNull();
+    expect(run.result!.error, 'the control client must not throw').toBeNull();
+    for (const item of run.result!.items) {
+      expect(item.vectorB64, `${item.id} must be null without autoStart`).toBeNull();
+    }
+    // §4.3: discovery found nothing serving and the client did not elect.
+    expect(run.result!.availability.map((a) => a.reason),
+      'exactly one unavailability per item, and it is `unreachable`')
+      .toEqual(ITEM_IDS.map(() => 'unreachable'));
+
+    expect(supervisorsFor(dir).length, 'a client that cannot elect starts nothing').toBe(0);
+    expect(readEndpoint(dir).status, 'and publishes no endpoint').toBe('absent');
+  }, 120_000);
+});
+
+/* ========================================================================= */
+/* C. Arm 2 — the concurrent-start race                                      */
+/* ========================================================================= */
+
+describe('CP-063 §4.3 — the concurrent-start race', () => {
+  /**
+   * **The race, with the interpreter's startup cost removed from it.**
+   *
+   * Two `Bun.spawn` calls are skewed by hundreds of milliseconds, so the second client would
+   * ordinarily *discover* the first's supervisor rather than contend for the election lock.
+   * Both are correct §4.3 outcomes — but only one of them is a race, and an arm that silently
+   * measured the wrong one would be green while establishing nothing about contention. Each
+   * client therefore arms itself (imports done, profile digested) and holds at a file gate the
+   * parent releases once both are ready.
+   *
+   * **What is asserted is the invariant, not the winner.** Whether the loser took `lost_race`
+   * and waited, or discovered a bound endpoint and connected, is reported rather than
+   * asserted: §4.3 permits both and pinning one would make this arm fail on a correct system.
+   * `generationsOpened === 1` is the discriminator that matters — §4.11.5 increments it once
+   * per issuance, under the lock, so two issuances cannot hide behind one surviving process.
+   */
+  test.skipIf(!RUNNABLE)('both concurrent clients are served bitwise-correctly, and every supervisor is custodied', async () => {
+    const dir = freshRuntimeDir('arm2-race');
+    const gate = join(ROOT, 'arm2-race.gate');
+
+    const jobA = jobFor('arm2-race-a', dir, { startGate: gate });
+    const jobB = jobFor('arm2-race-b', dir, { startGate: gate });
+
+    expect(supervisorsFor(dir).length, 'nothing may be serving before the race').toBe(0);
+
+    const a = spawnClient(jobA);
+    const b = spawnClient(jobB);
+
+    // Wait until BOTH have armed, then release them together. A timeout here means a client
+    // died before arming, which `collectClient` below will explain.
+    const armedA = `${jobA.resultPath}.armed`;
+    const armedB = `${jobB.resultPath}.armed`;
+    const armDeadline = Date.now() + 120_000;
+    while ((!existsSync(armedA) || !existsSync(armedB)) && Date.now() < armDeadline) {
+      await sleep(20);
+    }
+    const bothArmed = existsSync(armedA) && existsSync(armedB);
+    writeFileSync(gate, 'go');
+
+    const runA = await collectClient(a.proc, jobA);
+    const runB = await collectClient(b.proc, jobB);
+
+    expect(bothArmed,
+      `both clients must reach the gate — A=${describeRun(runA)} B=${describeRun(runB)}`).toBe(true);
+
+    for (const [label, run] of [['A', runA], ['B', runB]] as const) {
+      expect(run.result, `client ${label} must produce a result — ${describeRun(run)}`).not.toBeNull();
+      expect(run.result!.error, `client ${label} must not throw — ${describeRun(run)}`).toBeNull();
+    }
+
+    /* ---- what the race produced, gathered before anything is asserted ------------- */
+    const generations = readGenerations(dir);
+    const opened = generations.status === 'ok' ? generations.record.generationsOpened : -1;
+    const supervisors = supervisorsFor(dir);
+    const membership: Array<{ pid: number; inTree: boolean; workers: number }> = [];
+    for (const s of supervisors) {
+      membership.push({
+        pid: s.ProcessId,
+        inTree: await inOuterTree(dir, s.ProcessId),
+        workers: workersOf(s.ProcessId).length,
+      });
+    }
+
+    // eslint-disable-next-line no-console
+    console.warn(`[cp063] race outcome — opened=${opened} supervisors=${supervisors.length} `
+      + `membership=${JSON.stringify(membership)} `
+      + `A pid=${runA.result!.pid} avail=${JSON.stringify(runA.result!.availability)} `
+      + `embedMs=${runA.result!.embedMs}; `
+      + `B pid=${runB.result!.pid} avail=${JSON.stringify(runB.result!.availability)} `
+      + `embedMs=${runB.result!.embedMs}`);
+
+    /* ---- the invariants that hold however the race lands -------------------------- */
+    //
+    // **The singleton is deliberately NOT asserted here, and that is a reported gap rather
+    // than a weakened arm.** Measured at pass 14: two clients released together both observe
+    // `no_supervisor`, both elect — serially under the lock — and **two live supervisors
+    // result**, each with its own worker and its own resident model. Both clients are served
+    // correctly, so the fork is invisible at the call site. §29 carries the full account; the
+    // structural cause is pinned deterministically by the `elect` arm below.
+    //
+    // Asserting `supervisors.length === 1` here would be asserting a property the system does
+    // not have; asserting `=== 2` would be a characterization whose truth depends on whether
+    // B's discovery lands before A's `writeEndpoint`, which this harness cannot make
+    // deterministic. So this arm asserts what is true either way, and the deterministic arm
+    // below carries the divergence.
+    expect(generations.status, 'a generations record exists').toBe('ok');
+    expect(opened, 'at least one generation was issued').toBeGreaterThanOrEqual(1);
+    expect(supervisors.length, 'at least one supervisor is serving').toBeGreaterThanOrEqual(1);
+    for (const m of membership) {
+      // Custody holds even when the singleton does not: a second supervisor is assigned into
+      // the SAME outer job, because `createNamedJob` on an existing name opens the existing
+      // object. Containment survives the fork; it does not prevent it.
+      expect(m.inTree, `supervisor ${m.pid} must be custodied`).toBe(true);
+      expect(m.workers, `supervisor ${m.pid} must own exactly one worker`).toBe(1);
+    }
+
+    /* ---- and BOTH clients were served, bitwise ------------------------------------ */
+    const refA = readRef(REF_A);
+    for (const [label, run] of [['A', runA], ['B', runB]] as const) {
+      for (const id of ITEM_IDS) {
+        const got = run.result!.items.find((i) => i.id === id);
+        expect(got?.vectorB64, `client ${label} item ${id} must be a vector — ${describeRun(run)}`)
+          .not.toBeNull();
+        expect(bitwiseEqual(got!.vectorB64!, refA.scalar[id]!.vec!),
+          `client ${label} item ${id} must equal the oracle BITWISE`).toBe(true);
+      }
+    }
+
+    await terminateTreeFor(dir);
+  }, 300_000);
+
+  /**
+   * **The structural cause of the fork, pinned without processes and without timing.**
+   *
+   * The arm above cannot make the race deterministic: whether B's discovery lands before A's
+   * `writeEndpoint` is a genuine race, so a characterization asserted there would be flaky.
+   * This one asserts the same property directly on `elect`, where it is a straight-line fact.
+   *
+   * §4.11.5's issuance order — `clearSupervisorExit` → `removeGenerationPair` → token →
+   * endpoint → write-ahead → spawn (`election.ts:460-491`) — has **two gates and neither is a
+   * liveness check**: `electionBlock` (the failure bound) and §4.11.6's GPU posture. Nothing
+   * between acquiring the lock and issuing asks whether a supervisor is *already serving*.
+   *
+   * So a client that waits for the lock rather than losing the race becomes the next elector,
+   * and rotates a live generation's pair out from under it. The singleton therefore holds only
+   * while `lockWaitMs` is shorter than the winner's lock hold — a **tuning-dependent
+   * invariant, not a structural one**, and the wrong way round: a *shorter* lock wait makes
+   * the system more correct.
+   *
+   * **Reported, not repaired.** The remedy has real design space — refuse with `lost_race`,
+   * adopt the live generation, or tear the first one down — and each choice lands differently
+   * on §4.11.5's accounting, so it is the Principal's to make. §4.11.3 already owns the idiom
+   * (*"one final under-lock record re-probe before destructive repair"*); whether issuance
+   * gains the same is a CP decision. This arm fails loudly when it does.
+   */
+  test.skipIf(!IS_WINDOWS)('§4.11.5 issuance performs no under-lock re-probe — a live pair is rotated away', async () => {
+    const dir = join(ROOT, 'elect-reprobe');
+    mkdirSync(dir, { recursive: true });
+
+    const spawned: string[] = [];
+    const lock: ElectionLock = {
+      async tryAcquire() { return { release: async (): Promise<void> => { /* uncontended */ } }; },
+    };
+    const deps = {
+      lock,
+      spawn: async ({ endpoint }: { endpoint: string; runtimeDirectory: string }): Promise<void> => {
+        spawned.push(endpoint);
+      },
+      failureBound: { threshold: 8, windowMs: 600_000, cooldownMs: 0 },
+      nowMs: (): number => Date.now(),
+    };
+    const request = { runtimeDirectory: dir, executionProvider: 'cpu' as const, lockWaitMs: 0 };
+
+    const first = await elect(request, deps);
+    expect(first.status, 'the first election issues').toBe('elected');
+    const afterFirst = readEndpoint(dir);
+    expect(afterFirst.status).toBe('ok');
+    if (afterFirst.status !== 'ok') throw new Error('unreachable');
+    const g1 = readGenerations(dir);
+    expect(g1.status).toBe('ok');
+    if (g1.status !== 'ok') throw new Error('unreachable');
+    expect(g1.record.generationsOpened, 'one generation is open').toBe(1);
+    expect(g1.record.generationsClosed, 'and it has not closed').toBe(0);
+
+    // `R` now holds exactly what a LIVE supervisor leaves behind: a well-formed published
+    // pair belonging to an open generation. The losing client of the race arrives here.
+    const second = await elect(request, deps);
+
+    expect(second.status,
+      'MEASURED DIVERGENCE — issuance proceeds; nothing re-probes the published pair').toBe('elected');
+    const g2 = readGenerations(dir);
+    expect(g2.status).toBe('ok');
+    if (g2.status !== 'ok') throw new Error('unreachable');
+    expect(g2.record.generationsOpened, 'a second generation is opened').toBe(2);
+
+    const afterSecond = readEndpoint(dir);
+    expect(afterSecond.status).toBe('ok');
+    if (afterSecond.status !== 'ok') throw new Error('unreachable');
+    expect(afterSecond.record.endpoint,
+      "the first generation's endpoint is rotated away — its supervisor is orphaned")
+      .not.toBe(afterFirst.record.endpoint);
+    expect(spawned.length, 'and a second supervisor is spawned').toBe(2);
+  });
+});
+
+/* ========================================================================= */
+/* D. Arm 3 — idle exit through a SPAWNED supervisor: the argv gap, measured  */
+/* ========================================================================= */
+
+describe('CP-063 §4.9 — idle exit is not reachable through the spawned supervisor', () => {
+  /**
+   * **A gap reported by measurement rather than by prose, and NOT closed by widening argv.**
+   *
+   * The brief for this pass asked for idle-exit driven through a spawned supervisor with
+   * `idleShutdownMs` config-set to seconds. It is not reachable within the argv contract:
+   * `RunSupervisorOptions.idleShutdownMs` is an in-process option, `supervisor-main.ts` calls
+   * `runSupervisor(parsed.value, platform)` with **no options**, and the five-flag contract
+   * carries nothing that could stand in for it. A spawned supervisor therefore always uses
+   * `SUPERVISOR_IDLE_SHUTDOWN_MS` — **300,000 ms** — so the arm would add five minutes of
+   * wall clock to every suite run.
+   *
+   * **Widening argv to make a test pass was rejected**, and the reason is not squeamishness:
+   * `parseSupervisorArguments` refuses an unknown flag precisely so that a future
+   * `election.ts` cannot start a supervisor configured differently than its elector believed
+   * (`supervisor.ts:1233-1237`). Adding a sixth flag for the convenience of one arm would
+   * put a timing knob on a command line that is readable by any same-user process, to test a
+   * decision rule **already covered** — §4.9's rule is driven directly through
+   * `waitForIdle`/`IdleObservable` and both its conjuncts are mutation-checked (§25.3, §26.2).
+   *
+   * So the gap is asserted mechanically here, where it cannot rot into a prose claim, and
+   * queued for Rev 39.
+   */
+  test.skipIf(!IS_WINDOWS)('the five-flag contract carries no idle window, and refuses one', () => {
+    const argv = buildSupervisorArgv({
+      runtimeDirectory: 'R', endpoint: 'E', workerEntry: 'W', cacheRoot: 'C', buildIdentity: 'B',
+    });
+    expect(argv, 'the contract is exactly five flags, and `T` is not among them').toEqual([
+      '--runtime-dir', 'R', '--endpoint', 'E', '--worker-entry', 'W',
+      '--cache-root', 'C', '--build-identity', 'B',
+    ]);
+    expect(argv.join(' ')).not.toContain('idle');
+
+    // POSITIVE CONTROL: the parser accepts the contract it renders …
+    expect(parseSupervisorArguments(argv).ok).toBe(true);
+    // … and REFUSES the flag this arm would have needed, rather than ignoring it.
+    const widened = parseSupervisorArguments([...argv, '--idle-shutdown-ms', '3000']);
+    expect(widened.ok, 'an unknown flag is refused, not dropped').toBe(false);
+    if (!widened.ok) expect(widened.reason).toContain('unknown argument');
+
+    // The consequence, pinned so a successor does not re-derive it: this is the window a
+    // spawned supervisor uses, and why `terminateTreeFor` is mandatory rather than tidy.
+    expect(SUPERVISOR_IDLE_SHUTDOWN_MS).toBe(300_000);
+  });
+});
+
+/* ========================================================================= */
+/* E. The production model cache is never the thing a test mutates           */
+/* ========================================================================= */
+
+describe('CP-063 §7.2a — the copied closure, and the untouched original', () => {
+  /**
+   * A1's discipline, applied to the staging this file added: **copy, never link**, so the
+   * production cache is read and nothing else. Digests are taken over exactly the four files
+   * staging copies — a directory walk would also cover `onnx/model_fp16.onnx`, whose
+   * deliberate absence from the staged closure is a *different* property (it is what makes a
+   * silent fp16 fallback fail loudly rather than quietly producing other vectors).
+   */
+  test.skipIf(!RUNNABLE)('the production model cache is byte-identical after every arm', () => {
+    const after = sourceClosureDigests();
+    expect(Object.keys(after).length, 'four CPU/q8 files are digested').toBe(4);
+    expect(after, 'the production cache must be unchanged').toEqual(PRODUCTION_DIGESTS);
+    expect(existsSync(join(getCurrentIsolationLayout().xdgCacheHome,
+      'sams', 'models', 'nomic-ai', 'nomic-embed-text-v1.5', 'onnx', 'model_fp16.onnx')),
+      'the fp16 artifact is deliberately NOT staged').toBe(false);
+  });
+});
