@@ -331,10 +331,24 @@ describe('CP-063 §9.1 item 9.1 — the referent is valid, or it is not an instr
   test('the constructed referent has the OS-defined same-user profile shape', () => {
     const facts = factsOf(referentDb);
     expect(facts.ownerSid).toBe(userSid);
-    expect(facts.grantedPrincipals).toContain(userSid);
+
+    // **EXACTLY those three, both directions — repaired at pass 16C.** Until this pass the
+    // arm asserted only that the user was present and that no OTHER principal was, which is
+    // the "no other principal is present" half of §9.1 item 9.1 and not its "the
+    // granted-principal set is exactly those three principals" half. A referent that had
+    // silently lost its SYSTEM or Administrators ACE would have passed — and this file's own
+    // standing rule is that a setter's success is not evidence, so `applyProtectedDaclToPath`
+    // returning rc 0 at construction does not establish what the readback must.
     for (const principal of facts.grantedPrincipals) {
       expect([userSid, SID_SYSTEM, SID_ADMINISTRATORS]).toContain(principal);
     }
+    expect(facts.grantedPrincipals).toContain(userSid);
+    expect(facts.grantedPrincipals, 'SYSTEM is part of the OS-defined profile shape').toContain(SID_SYSTEM);
+    expect(facts.grantedPrincipals, 'Administrators is part of the OS-defined profile shape').toContain(SID_ADMINISTRATORS);
+    expect(
+      [...facts.grantedPrincipals].sort(),
+      'the profile shape is exactly {user, SYSTEM, Administrators}',
+    ).toEqual([userSid, SID_SYSTEM, SID_ADMINISTRATORS].sort());
   });
 
   test('the referent directory readback IS the validity predicate, and it is recorded', () => {
@@ -670,6 +684,16 @@ describe('CP-063 §9.1 item 9.3 — the NPFS endpoint after mechanism 1', () => 
     expect(restricted.value.facts.grantedPrincipals).toEqual([userSid]);
     expect(restricted.value.facts.grantedPrincipals).not.toContain(SID_EVERYONE);
     expect(restricted.value.facts.grantedPrincipals).not.toContain(SID_ANONYMOUS);
+
+    // **Through the predicate §9.1 item 9.3 NAMES, not only the equivalent fact.** The three
+    // assertions above establish the property; item 9.3 says the two predicates are
+    // `DescriptorComparison.rawSetIsCurrentUserOnly` and `.normalizedSameOrNarrower` and that
+    // "neither substitutes for the other", so the endpoint subject is put through the raw one
+    // by name here and the normalized one by name in the next arm. Added at pass 16C: not a
+    // coverage hole (the property was asserted, and the predicate is unit-tested at :316),
+    // but the row's own words name this route and now the endpoint travels it.
+    const raw = compareDescriptorFacts(restricted.value.facts, factsOf(referentDb), WINDOWS_OVERRIDE_PRINCIPALS);
+    expect(raw.rawSetIsCurrentUserOnly).toBe(true);
   });
 
   test('the endpoint passes the normalized comparison against the validated referent', () => {
@@ -694,6 +718,9 @@ describe('CP-063 §9.1 item 9.3 — the NPFS endpoint after mechanism 1', () => 
     expect(facts.grantedPrincipals).toContain(SID_ANONYMOUS);
     const comparison = compareDescriptorFacts(facts, factsOf(referentDb), WINDOWS_OVERRIDE_PRINCIPALS);
     expect(comparison.normalizedSameOrNarrower).toBe(false);
+    // The control fails BOTH named predicates, matching the restricted endpoint being put
+    // through both above — item 9.3's "must FAIL the identical route" is the whole route.
+    expect(comparison.rawSetIsCurrentUserOnly).toBe(false);
   });
 
   test('§16.5 RESIDUAL 1 — the restriction still governs after further instances exist', () => {
