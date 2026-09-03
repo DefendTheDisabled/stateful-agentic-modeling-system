@@ -9,7 +9,8 @@
  */
 
 import { describe, expect, test } from 'bun:test';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import {
@@ -23,6 +24,7 @@ import {
   closureDigest,
   comparedCoreDigest,
   comparedCoresEqual,
+  enumerateClosure,
   hasExactComparedCoreKeys,
   isValidProviderDtype,
   resolveNativeInferenceBuild,
@@ -290,6 +292,72 @@ describe('CP-063 §3.5.1 — artifact-closure digests', () => {
     // otherwise the "closure, never one file" rule would be unenforced.
     expect(closureDigest(base, ['config.json']))
       .not.toBe(closureDigest(base, ['config.json', 'onnx/model_quantized.onnx']));
+  });
+
+  /**
+   * **D-6 — the collation is UTF-8 BYTE order, and the arm above cannot establish that.**
+   *
+   * That arm distinguishes ordinal from *culture-aware* collation using ASCII names. This is a
+   * different axis: `localeCompare` differs from UTF-16 and UTF-8 order alike, so passing it
+   * says nothing about the one divergence that can actually bite. Under ASCII the two agree
+   * exactly, so the existing pinned digests — including A1's — are structurally incapable of
+   * detecting it, and remain valid (they are re-asserted by the arms above, unchanged).
+   *
+   * The discriminating pair straddles the surrogate range, which is the only place the orders
+   * can differ:
+   *
+   * | code point | UTF-8 bytes   | UTF-16 code units |
+   * |------------|---------------|-------------------|
+   * | U+FF01     | `EF BC 81`    | `FF01`            |
+   * | U+10000    | `F0 90 80 80` | `D800 DC00`       |
+   *
+   * `EF` < `F0`, so UTF-8 puts U+FF01 first. `D800` < `FF01`, so `.sort()` puts U+10000 first.
+   * The two orders are **exact opposites**, which is what makes this pair a test rather than a
+   * coincidence.
+   *
+   * What it would cost in production: two hosts holding byte-identical closures would compute
+   * different manifest roots, and §3.5.1's exact comparison would refuse a peer that is in
+   * fact identical — a permanent `profile_mismatch` that "looks like a corrupted install",
+   * which is the precise failure §3.5.1 pins one digest form to avoid.
+   */
+  test('collation is UTF-8 byte order, proven where UTF-16 and UTF-8 disagree', () => {
+    const wide = '\uFF01.json';          // U+FF01, one UTF-16 code unit
+    const supplementary = '\u{10000}.json';  // U+10000, a UTF-16 surrogate pair
+
+    // CALIBRATE THE PREMISE FIRST. If this platform's default sort did not invert the pair,
+    // the assertion below would pass for a reason that has nothing to do with the comparator.
+    expect([wide, supplementary].sort()).toEqual([supplementary, wide]);
+
+    const dir = mkdtempSync(join(tmpdir(), 'cp063-collation-'));
+    // Distinct contents, so an ordering defect cannot be masked by equal per-file hashes.
+    writeFileSync(join(dir, wide), 'w');
+    writeFileSync(join(dir, supplementary), 's');
+
+    // THE ASSERTION: the enumerated order is UTF-8 byte order — the OPPOSITE of `.sort()`.
+    expect(enumerateClosure(dir)).toEqual([wide, supplementary]);
+
+    // And it reaches the digest: supplying either caller order yields the byte-ordered result,
+    // so the implementation never adopts the caller's ordering here either.
+    expect(closureDigest(dir, [supplementary, wide])).toBe(closureDigest(dir, [wide, supplementary]));
+  });
+
+  test('CONTROL — under ASCII the two collations agree, so no landed digest moves', () => {
+    // The paired half, and the reason this change is safe. Every pinned digest in this file —
+    // and A1's recorded manifest roots — was computed under `.sort()`. They are only still
+    // valid if UTF-8 order and UTF-16 order coincide on the actual closures, which they do
+    // because those names are pure ASCII. Asserted rather than assumed.
+    for (const closure of [MODEL_CLOSURE, TOKENIZER_CLOSURE, ['a.json', 'a_b.json', 'onnx/x.onnx', 'Z.json']]) {
+      const utf16 = [...closure].sort();
+      const utf8 = [...closure].sort((a, b) => {
+        const l = new TextEncoder().encode(a);
+        const r = new TextEncoder().encode(b);
+        for (let i = 0; i < Math.min(l.length, r.length); i += 1) {
+          if (l[i]! !== r[i]!) return l[i]! - r[i]!;
+        }
+        return l.length - r.length;
+      });
+      expect(utf8).toEqual(utf16);
+    }
   });
 });
 

@@ -225,6 +225,37 @@ export function hasExactComparedCoreKeys(value: object): boolean {
 /* Artifact-closure digests                                                   */
 /* ------------------------------------------------------------------------- */
 
+const UTF8 = new TextEncoder();
+
+/**
+ * Ordinal **UTF-8 byte** order — which is what §3.5.1 pins, and not what `.sort()` gives.
+ *
+ * JavaScript's default comparator orders by UTF-16 **code unit**, and the two disagree for
+ * any pair straddling the surrogate range: a supplementary character (U+10000 and above)
+ * encodes as a lead surrogate `0xD800`–`0xDBFF` in UTF-16 but as a `0xF0`-or-higher lead byte
+ * in UTF-8, so it sorts *before* U+E000–U+FFFF under `.sort()` and *after* it under byte
+ * order. The current model closure is pure ASCII, where the two orders coincide exactly — so
+ * this changes no landed digest and does not invalidate A1 (asserted in
+ * `embedding-broker-execution-profile.test.ts`). It is the divergence a closure containing one
+ * non-ASCII filename would silently introduce: two hosts agreeing on every byte of every file
+ * would compute two different manifest roots, and the profile comparison would refuse a peer
+ * that is in fact identical.
+ *
+ * The previous "ordinal" test could not detect this. It distinguished default sort from
+ * *locale* sort using ASCII names, which is a different axis: `localeCompare` differs from
+ * both, so passing it says nothing about UTF-16 versus UTF-8.
+ */
+function compareUtf8Bytes(a: string, b: string): number {
+  const left = UTF8.encode(a);
+  const right = UTF8.encode(b);
+  const shared = Math.min(left.length, right.length);
+  for (let i = 0; i < shared; i += 1) {
+    const delta = left[i]! - right[i]!;
+    if (delta !== 0) return delta;
+  }
+  return left.length - right.length;
+}
+
 /**
  * Manifest-root digest over an artifact **closure**:
  * sorted logical-relative paths → per-file SHA-256 → one manifest-root SHA-256.
@@ -240,7 +271,7 @@ export function hasExactComparedCoreKeys(value: object): boolean {
 export function closureDigest(baseDirectory: string, relativePaths: readonly string[]): string {
   const lines = [...relativePaths]
     .map((p) => p.split(sep).join(posix.sep))
-    .sort()
+    .sort(compareUtf8Bytes)
     .map((rel) => {
       const abs = join(baseDirectory, rel.split(posix.sep).join(sep));
       const hash = createHash('sha256').update(readFileSync(abs)).digest('hex');
@@ -261,7 +292,9 @@ export function enumerateClosure(baseDirectory: string): string[] {
     }
   };
   walk(baseDirectory, '');
-  return out.sort();
+  // This sort, not the per-directory one above, is what fixes the enumerated order: the walk's
+  // `readdirSync(...).sort()` only decides traversal order and is fully re-sorted here.
+  return out.sort(compareUtf8Bytes);
 }
 
 /* ------------------------------------------------------------------------- */
