@@ -148,6 +148,11 @@ interface ProvingServer {
   /** Flights the server observed, so an arm is arrival-calibrated rather than assuming. */
   readonly observed: string[];
   readonly requestsSeen: () => number;
+  /** Sockets accepted. One shared establishment opens exactly one; two independent
+   *  `ensureConnected` paths open two. This is the discriminator for D-3 fix (b). */
+  readonly connectionsSeen: () => number;
+  /** Handshakes that completed all four §4.4 flights. */
+  readonly handshakesSeen: () => number;
 }
 
 async function startProvingServer(name: string, options: ProvingServerOptions): Promise<ProvingServer> {
@@ -160,8 +165,11 @@ async function startProvingServer(name: string, options: ProvingServerOptions): 
 
   const observed: string[] = [];
   let requests = 0;
+  let connections = 0;
+  let handshakes = 0;
 
   const server = createServer((socket) => {
+    connections += 1;
     const reader = new FrameReader('request');
     let nonceC: string | null = null;
     let nonceS: string | null = null;
@@ -195,6 +203,7 @@ async function startProvingServer(name: string, options: ProvingServerOptions): 
             return;
           }
           admitted = true;
+          handshakes += 1;
           const h = options.health ?? { state: 'ready' as const, executionProfile: PROFILE };
           socket.write(encodeResponseFrame(encodeHealthObject({
             protocolVersion: h.protocolVersion ?? PROTOCOL_VERSION,
@@ -235,7 +244,13 @@ async function startProvingServer(name: string, options: ProvingServerOptions): 
 
   openServers.push(server);
   await new Promise<void>((resolve) => { server.listen(endpoint, () => { resolve(); }); });
-  return { dir, observed, requestsSeen: () => requests };
+  return {
+    dir,
+    observed,
+    requestsSeen: () => requests,
+    connectionsSeen: () => connections,
+    handshakesSeen: () => handshakes,
+  };
 }
 
 function makeClient(dir: string, seam: AvailabilitySeam, expected: ComparedCore = PROFILE): BrokerClient {
@@ -452,6 +467,167 @@ describe('CP-063 §9.1 item 20 — the two conditions that never reach the wire'
     expect(await client.embed({ kind: 'query', texts: ['q'], serviceClass: 'foreground' })).toEqual([null]);
     expect(events.map((e) => e.reason)).toEqual(['unavailable']);
     expect(server.requestsSeen()).toBe(0);
+    await client.close();
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* D-3 — item 20 is PER CALL, and one establishment serves them all           */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * **The interleaving every prior arm was structurally incapable of reaching.**
+ *
+ * `provider.ts:235-241` deliberately shares one `BrokerClient` between the foreground and
+ * background façades, and the client supports multiple outstanding requests. Every arm above
+ * is sequential, so the 21/0 result could not distinguish a per-call latch from a per-client
+ * one — and through pass 16A it was per-client: an instance field reset at the top of
+ * `embed()` and read by `emitOnce`. The sequencing that breaks it is ordinary and needs no
+ * timing luck, because `Promise.all` runs both synchronous prefixes before either await
+ * resolves: A resets, B resets, A fails and latches, B fails and is **silently suppressed**.
+ *
+ * The same shared-slot shape ran through connection establishment (`this.connection`,
+ * `pendingToken`) and through `probeForLiveness`, which released whatever connection was
+ * current rather than the one it opened. Fixed together, because they are one defect wearing
+ * three names: *client-global state on an object with concurrent callers.*
+ *
+ * These arms are written to fail on the pre-16B code, and each names the fix it protects.
+ */
+describe('CP-063 §9.1 item 20 — concurrent calls each get their own event (D-3)', () => {
+  test('TWO concurrent failing calls emit TWO events, one each', async () => {
+    // Fix (a). Under the client-global latch this yields ONE event and one caller is told
+    // nothing at all — the same-length all-null array arrives with no explanation of why.
+    const server = await startProvingServer('concurrent-failures', { answer: 'queue_full' });
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const client = makeClient(server.dir, seam);
+
+    const [first, second] = await Promise.all([
+      client.embed({ kind: 'document', texts: ['a'], serviceClass: 'foreground' }),
+      client.embed({ kind: 'document', texts: ['b'], serviceClass: 'background' }),
+    ]);
+
+    // Both callers got DD-18's all-null array...
+    expect(first).toEqual([null]);
+    expect(second).toEqual([null]);
+    // ...arrival-calibrated: both requests genuinely reached the peer and were refused, so
+    // this is two outcomes rather than one outcome observed twice.
+    expect(server.requestsSeen()).toBe(2);
+    // ...and each was told why, exactly once.
+    expect(events.map((e) => e.reason)).toEqual(['queue_full', 'queue_full']);
+
+    await client.close();
+  });
+
+  test('CONTROL — one call still emits exactly one event on the same instrument', async () => {
+    // The confusable negative for the arm above: "two events" must be a fact about two calls,
+    // not about a client that emits twice per call. Same server, same seam, one call.
+    const server = await startProvingServer('concurrent-failures-control', { answer: 'queue_full' });
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const client = makeClient(server.dir, seam);
+
+    expect(await client.embed({ kind: 'document', texts: ['a'], serviceClass: 'foreground' }))
+      .toEqual([null]);
+    expect(server.requestsSeen()).toBe(1);
+    expect(events.map((e) => e.reason)).toEqual(['queue_full']);
+
+    await client.close();
+  });
+
+  test('a concurrent FIRST CONNECT runs exactly ONE handshake, and serves both callers', async () => {
+    // Fix (b). Two callers arriving before any connection exists must share one
+    // establishment. Without it each runs its own `discoverOnce`, opens its own socket, and
+    // assigns over `this.connection` — one live connection orphaned per race, with both
+    // answers still correct, which is why no existing assertion could see it.
+    const server = await startProvingServer('concurrent-connect', { answer: null });
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const client = makeClient(server.dir, seam);
+
+    const [first, second] = await Promise.all([
+      client.embed({ kind: 'document', texts: ['a'], serviceClass: 'foreground' }),
+      client.embed({ kind: 'document', texts: ['b'], serviceClass: 'background' }),
+    ]);
+
+    expect(first[0]).not.toBeNull();
+    expect(second[0]).not.toBeNull();
+    expect(server.requestsSeen()).toBe(2);
+    // THE DISCRIMINATOR: one socket, one completed §4.4 exchange, two served callers.
+    expect({ connections: server.connectionsSeen(), handshakes: server.handshakesSeen() })
+      .toEqual({ connections: 1, handshakes: 1 });
+    // A success emits nothing, per call and in aggregate.
+    expect(events).toEqual([]);
+
+    // READY-CONNECTION CONTROL — two more concurrent calls on the now-ready connection take
+    // `ensureConnected`'s early return and add no handshake at all. This is the other half of
+    // "exactly one": the first pair shares an establishment, the second pair shares a
+    // connection, and neither path opens a second socket.
+    const [third, fourth] = await Promise.all([
+      client.embed({ kind: 'document', texts: ['c'], serviceClass: 'foreground' }),
+      client.embed({ kind: 'document', texts: ['d'], serviceClass: 'background' }),
+    ]);
+    expect(third[0]).not.toBeNull();
+    expect(fourth[0]).not.toBeNull();
+    expect(server.requestsSeen()).toBe(4);
+    expect({ connections: server.connectionsSeen(), handshakes: server.handshakesSeen() })
+      .toEqual({ connections: 1, handshakes: 1 });
+
+    await client.close();
+  });
+
+  test('INSTRUMENT CONTROL — two SEPARATE clients do open two connections', async () => {
+    // Calibrates the counter that carries the arm above. `connections: 1` is only evidence of
+    // sharing if this instrument can report 2 — otherwise it would pass equally on a server
+    // that accepts one socket, a counter that never increments, or an arm pointed at the
+    // wrong server.
+    const server = await startProvingServer('concurrent-connect-control', { answer: null });
+    const seam = new AvailabilitySeam();
+    const clientA = makeClient(server.dir, seam);
+    const clientB = makeClient(server.dir, seam);
+
+    await Promise.all([
+      clientA.embed({ kind: 'document', texts: ['a'], serviceClass: 'foreground' }),
+      clientB.embed({ kind: 'document', texts: ['b'], serviceClass: 'foreground' }),
+    ]);
+
+    expect({ connections: server.connectionsSeen(), handshakes: server.handshakesSeen() })
+      .toEqual({ connections: 2, handshakes: 2 });
+
+    await clientA.close();
+    await clientB.close();
+  });
+
+  test('a `refused_profile` inside a SHARED establishment reaches every awaiting caller', async () => {
+    // Where (a) and (b) meet. `onHealth` runs from the channel's frame handler and has no call
+    // context, so it now RECORDS `refused_profile` on the establishment instead of emitting
+    // it. One establishment, one observation, two callers — and each is owed its own event,
+    // because each is its own non-`ok` outcome. Under the client-global latch exactly one
+    // caller learned the reason and the other received a bare all-null array.
+    const server = await startProvingServer('concurrent-refused-profile', {
+      answer: null,
+      health: { state: 'ready', executionProfile: OTHER_PROFILE },
+    });
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const client = makeClient(server.dir, seam);
+
+    const [first, second] = await Promise.all([
+      client.embed({ kind: 'document', texts: ['must not be sent'], serviceClass: 'foreground' }),
+      client.embed({ kind: 'document', texts: ['nor this'], serviceClass: 'background' }),
+    ]);
+
+    expect(first).toEqual([null]);
+    expect(second).toEqual([null]);
+    // The specific reason survived the decomposition — a recorded refusal must not decay into
+    // `ensureConnected`'s generic `unavailable`, which is what a lost record would produce.
+    expect(events.map((e) => e.reason)).toEqual(['refused_profile', 'refused_profile']);
+    // One shared establishment: one socket, one handshake, and NO text on the wire.
+    expect({ connections: server.connectionsSeen(), handshakes: server.handshakesSeen() })
+      .toEqual({ connections: 1, handshakes: 1 });
+    expect(server.requestsSeen()).toBe(0);
+    expect(server.observed.join('\n')).not.toContain('must not be sent');
+
     await client.close();
   });
 });

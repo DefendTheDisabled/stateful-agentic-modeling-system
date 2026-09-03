@@ -17,11 +17,15 @@
  *
  * ## `T` is never cached, and the structure is what enforces it
  *
- * §4.3: *"A client never caches `T` across attempts or idle gaps."* This module never stores
- * `T` in a field. It reaches `T` only inside the callback `discovery.withGenerationPair`
- * runs, which zeroes the bytes in a `finally` — so there is no value for this class to
- * retain even by accident. Expressed as a comment the rule decays; expressed as a scope it
- * does not.
+ * §4.3: *"A client never caches `T` across attempts or idle gaps."* This module reaches `T`
+ * only inside the callback `discovery.withGenerationPair` runs, which zeroes the bytes in a
+ * `finally` — so there is no value for this class to retain even by accident. The one place
+ * it is held at all is `LiveConnection.pendingToken`, for the duration of **that
+ * connection's** handshake, cleared when the handshake settles and again when the connection
+ * drops; it is not a client field and cannot outlive the attempt that fetched it. (Through
+ * pass 16A it *was* a client field, `pendingToken`, which this comment already claimed it was
+ * not — a claim the code did not have. Two overlapping handshakes shared one slot.)
+ * Expressed as a comment the rule decays; expressed as a scope it does not.
  *
  * ## Client purity (§9.1 item 21)
  *
@@ -295,6 +299,72 @@ type ResponseArrival =
   | { readonly kind: 'error'; readonly reason: FailureReason }
   | { readonly kind: 'lost' };
 
+/**
+ * One `embed()` invocation's event budget (§9.1 item 20).
+ *
+ * Created per call and never shared. Through pass 16A the latch was a single instance field
+ * (`emittedThisCall`) reset at the top of `embed()` — and `provider.ts:235-241` deliberately
+ * shares **one** `BrokerClient` between the foreground and background façades, so two
+ * concurrent calls reset and then read each other's latch. A valid interleaving suppresses a
+ * required event: A and B both reset it to false, A fails and sets it true, B fails and emits
+ * nothing. *"Exactly one typed event per non-`ok` outcome"* became *"at most one per client,
+ * whoever arrives first."* Every availability arm was sequential, so 21/0 could not see it.
+ */
+interface CallEvents { emitted: boolean; }
+
+/**
+ * What one **establishment** records on behalf of the calls awaiting it.
+ *
+ * The other half of the same decomposition: **the connection records its reason; the call
+ * emits it.** {@link BrokerClient.onHealth} is the callback that knows *why* a peer was
+ * refused, and it runs from the channel's event handlers, which have no call context at all —
+ * which is precisely why the latch became an instance field in the first place. It now writes
+ * here instead, and each awaiting call emits from its own {@link CallEvents}.
+ *
+ * Scope is per *establishment*, not per probe, because that is the scope the old latch
+ * actually had: `discover` may probe twice, and {@link BrokerClient.awaitStartedSupervisor}
+ * may re-discover many times, and the first — most specific — reason has to survive all of
+ * them. Hence first-write-wins in {@link recordReason}.
+ */
+interface Attempt {
+  /** The reason a connection-level callback refused, or null if none did. First write wins. */
+  reason: AvailabilityReason | null;
+  /**
+   * The connection {@link BrokerClient.probe} most recently published.
+   *
+   * Handed back rather than read off `this.connection`, because under concurrency those are
+   * not the same object: {@link BrokerClient.probeForLiveness} must release **what it
+   * opened**, and reading the current connection releases whatever anything else has since
+   * published — destroying a live connection while returning a correct answer, which is the
+   * shape no assertion catches.
+   */
+  opened: LiveConnection | null;
+}
+
+/** First write wins: the handshake knows why it refused; the caller-facing mapping does not. */
+function recordReason(attempt: Attempt, reason: AvailabilityReason): void {
+  if (attempt.reason === null) attempt.reason = reason;
+}
+
+/**
+ * The result of one connection establishment, shared by every call awaiting it.
+ *
+ * A discriminated union rather than `{ connection, reason }` so the compiler, not a comment,
+ * carries the invariant that a refusal always names a reason.
+ */
+type Establishment =
+  | { readonly status: 'connected'; readonly connection: LiveConnection }
+  | { readonly status: 'refused'; readonly reason: AvailabilityReason };
+
+/**
+ * The in-flight establishment.
+ *
+ * A mutable holder rather than a bare promise field so the completion handler can compare
+ * identity — *"clear the slot only if it is still mine"* — without referring to a `const` from
+ * inside its own initializer.
+ */
+interface EstablishmentSlot { promise: Promise<Establishment>; }
+
 interface LiveConnection {
   readonly socket: Socketish;
   /** Assigned immediately after construction: the channel's event handlers close over the
@@ -311,6 +381,19 @@ interface LiveConnection {
   settleHandshake: ((outcome: ProbeOutcome) => void) | null;
   readonly seenRequestIds: Set<string>;
   readonly waiters: Map<string, Waiter>;
+  /**
+   * `T` for **this connection's** in-flight handshake only, cleared the moment that handshake
+   * settles and again when the connection drops.
+   *
+   * On the client instance (where it lived through pass 16A) two overlapping probes share one
+   * slot: the second's token overwrites the first's, and the first's `settle` clears the
+   * second's — so a legitimate server's flight 2 meets a handler holding no token, or the
+   * wrong one, and is refused. Scoping it to the connection that is using it removes the
+   * shared slot rather than sequencing access to it.
+   */
+  pendingToken: Uint8Array | null;
+  /** The establishment that opened this connection, and where its callbacks record. */
+  readonly attempt: Attempt;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -323,6 +406,20 @@ export class BrokerClient {
 
   private connection: LiveConnection | null = null;
   private requestCounter = 0;
+
+  /**
+   * The single in-flight connection establishment, shared by every concurrent caller.
+   *
+   * Through pass 16A each non-ready call ran its own `discoverOnce`, so two concurrent calls
+   * opened two sockets, ran two handshakes, and assigned over `this.connection` — one of the
+   * two connections leaking silently while both callers were served correctly. Serialising
+   * would have been the cheaper fix and is the wrong one: the second caller would wait a full
+   * handshake to be told what the first already learned. Sharing one promise gives both the
+   * same answer at the same time, which is also what makes a `refused_profile` observed once
+   * legitimately belong to **every** caller awaiting it — each emitting its own event from its
+   * own {@link CallEvents}.
+   */
+  private establishment: EstablishmentSlot | null = null;
 
   /**
    * §3.5.2 / DD-16 / §9.1 item 3: recorded, **never** a send gate.
@@ -380,10 +477,11 @@ export class BrokerClient {
   async embed(request: EmbedRequest): Promise<(Float32Array | null)[]> {
     const allNull = (): (Float32Array | null)[] => request.texts.map(() => null);
 
-    // §9.1 item 20 counts events **per call**, so the latch resets here rather than per
-    // connection: one `embed()` may discover, connect, refuse and fall back, and all of that
-    // is one outcome to the caller.
-    this.emittedThisCall = false;
+    // §9.1 item 20 counts events **per call**, so the budget is a LOCAL created here rather
+    // than an instance field reset here: one `embed()` may discover, connect, refuse and fall
+    // back, and all of that is one outcome to the caller — but a *second, concurrent* call is
+    // a second outcome and owes its caller its own event. See {@link CallEvents}.
+    const call: CallEvents = { emitted: false };
 
     // §4.5's kind/item-count agreement, refused LOCALLY and before a connection is opened.
     //
@@ -404,11 +502,11 @@ export class BrokerClient {
     //    length, never the item count, so the check is identical either side of it — and
     //    doing it first is what keeps a caller bug off the connection path entirely.
     if (itemCountViolation(request.kind, request.texts.length) !== null) {
-      this.emitOnce('invalid_request');
+      this.emitOnce(call, 'invalid_request');
       return allNull();
     }
 
-    const connection = await this.ensureConnected();
+    const connection = await this.ensureConnected(call);
     if (connection === null) return allNull();
 
     // §4.5: truncate to 2,048 UTF-16 code units with the incumbent's `substring` rule, THEN
@@ -420,7 +518,7 @@ export class BrokerClient {
     );
 
     const requestId = this.freshRequestId(connection);
-    if (requestId === null) { this.emitOnce('invalid_request'); return allNull(); }
+    if (requestId === null) { this.emitOnce(call, 'invalid_request'); return allNull(); }
 
     const budgetMs = this.timeoutFor(request.kind, texts.length);
 
@@ -436,7 +534,7 @@ export class BrokerClient {
         texts,
       });
     } catch {
-      this.emitOnce('invalid_request');
+      this.emitOnce(call, 'invalid_request');
       return allNull();
     }
 
@@ -475,7 +573,7 @@ export class BrokerClient {
     // connection-fatal encoder throw. The `DERIVATION` arm fails first and loudly if the
     // arithmetic stops holding; this line is what keeps the failure correlatable if it does.
     if (!requestFrameFits(json)) {
-      this.emitOnce('invalid_request');
+      this.emitOnce(call, 'invalid_request');
       return allNull();
     }
 
@@ -485,13 +583,13 @@ export class BrokerClient {
       if (arrival.vectors.length !== request.texts.length) {
         // A count disagreement is a broken peer, not a partial result. DD-18 admits no
         // partial shape, so this is all-null like any other failure.
-        this.emitOnce('invalid_request');
+        this.emitOnce(call, 'invalid_request');
         return allNull();
       }
       return [...arrival.vectors];
     }
 
-    this.emitOnce(arrival.kind === 'error' ? arrival.reason : 'unreachable');
+    this.emitOnce(call, arrival.kind === 'error' ? arrival.reason : 'unreachable');
     return allNull();
   }
 
@@ -499,13 +597,61 @@ export class BrokerClient {
   /* Connection, discovery and the §4.4 prover                                */
   /* ----------------------------------------------------------------------- */
 
-  private async ensureConnected(): Promise<LiveConnection | null> {
+  /**
+   * The connection this call will use, or null — with **this call's** event emitted on the
+   * null path.
+   *
+   * Two responsibilities that used to be one, and separating them is the whole of D-3. The
+   * *establishment* is shared: at most one runs at a time, concurrent callers await the same
+   * promise, and the reason a connection-level callback recorded belongs to all of them. The
+   * *emission* is per call: each caller emits it once, from its own {@link CallEvents}.
+   */
+  private async ensureConnected(call: CallEvents): Promise<LiveConnection | null> {
     const live = this.connection;
     if (live !== null && live.phase === 'ready') return live;
 
-    let result = await this.discoverOnce();
+    const established = await this.establishConnection();
+    if (established.status === 'connected') return established.connection;
 
-    // §4.3's auto-start, composition element (e). ONE election per `ensureConnected`.
+    this.emitOnce(call, established.reason);
+    return null;
+  }
+
+  /**
+   * §4.3's connect path, at most one at a time.
+   *
+   * The slot is cleared in `finally` and only if it is still this establishment's, so a call
+   * that begins after this one settles starts a fresh attempt rather than re-reading a stale
+   * answer — §4.3's *"reads `R/endpoint` and `R/token` together immediately before each
+   * connection attempt"* forbids reusing a completed one.
+   */
+  private establishConnection(): Promise<Establishment> {
+    const existing = this.establishment;
+    if (existing !== null) return existing.promise;
+
+    // The holder is assigned before the promise so the `finally` can compare identity; the
+    // sentinel is overwritten on the very next statement, and nothing can observe it because
+    // `establishOnce` is not awaited until after the assignment.
+    const slot: EstablishmentSlot = { promise: undefined as unknown as Promise<Establishment> };
+    slot.promise = this.establishOnce().finally(() => {
+      if (this.establishment === slot) this.establishment = null;
+    });
+    this.establishment = slot;
+    return slot.promise;
+  }
+
+  /** One establishment: discover, optionally elect and wait, and report what happened. */
+  private async establishOnce(): Promise<Establishment> {
+    // One record per establishment — the scope the old client-global latch actually had.
+    const attempt: Attempt = { reason: null, opened: null };
+
+    /** The recorded reason wins: the handshake knows *why*, the mapping only knows *that*. */
+    const refused = (fallback: AvailabilityReason): Establishment =>
+      ({ status: 'refused', reason: attempt.reason ?? fallback });
+
+    let result = await this.discoverOnce(attempt);
+
+    // §4.3's auto-start, composition element (e). ONE election per establishment.
     //
     // **"Exactly once" is expressed as straight-line code, not as a counter.** §4.7 freezes
     // the budget as *"one call performs at most one reconnect in total"* — per call, not per
@@ -525,41 +671,43 @@ export class BrokerClient {
         // fail-closed record. `unavailable` rather than `unreachable`, on the same distinction
         // the `not_ready` branch below draws — nothing is wrong with the channel, and a
         // caller that retried on `unreachable` would be retrying a refusal.
-        this.emitOnce('unavailable');
-        return null;
+        return refused('unavailable');
       }
-      if (started.status === 'failed') { this.emitOnce('unreachable'); return null; }
+      if (started.status === 'failed') return refused('unreachable');
 
       // `started` and `lost_race` both mean *a supervisor is coming up* — ours, or the one the
       // lock holder is starting. §4.3 is explicit that *"losing clients wait bounded before
       // spending their retry"*, so both take the same bounded wait.
-      result = await this.awaitStartedSupervisor(autoStart);
+      result = await this.awaitStartedSupervisor(autoStart, attempt);
     }
 
     if (result.status === 'connected') {
       const adopted = this.connection;
-      if (adopted !== null && adopted.phase === 'ready') return adopted;
+      if (adopted !== null && adopted.phase === 'ready') {
+        return { status: 'connected', connection: adopted };
+      }
       // Proven and healthy, but the socket did not survive to request traffic.
-      this.emitOnce('unreachable');
-      return null;
+      return refused('unreachable');
     }
 
     // §9.1 item 9(c): the client-side live fail-closed path. Absent, truncated or malformed
-    // token records reach here as `records_unusable` / `no_supervisor` and return null with
-    // exactly one typed availability event.
-    this.emitOnce(result.status === 'not_ready' ? 'unavailable' : 'unreachable');
-    return null;
+    // token records reach here as `records_unusable` / `no_supervisor` and become exactly one
+    // typed availability event per awaiting call.
+    return refused(result.status === 'not_ready' ? 'unavailable' : 'unreachable');
   }
 
   /**
    * §4.3/§4.7: discovery reads `R/token` and `R/endpoint` as a FRESH pair before each attempt
    * and spends at most ONE reconnect in total across both causes. That budget is
    * `discovery.ts`'s, and it is deliberately not re-implemented here.
+   *
+   * `attempt` is threaded rather than read from a field so the record a probe writes belongs
+   * to the establishment that started it — see {@link Attempt}.
    */
-  private discoverOnce(): Promise<DiscoveryResult> {
+  private discoverOnce(attempt: Attempt): Promise<DiscoveryResult> {
     return discover(
       this.config.runtimeDirectory,
-      (endpoint, token) => this.probe(endpoint, token),
+      (endpoint, token) => this.probe(endpoint, token, attempt),
       this.deps.verifyAcl,
     );
   }
@@ -611,12 +759,15 @@ export class BrokerClient {
    * `unproven_peer` is returned at once — §4.7: *"A second proof failure returns null"* — as
    * is `records_unusable` (fail closed). What is waited through is {@link stillStarting}.
    */
-  private async awaitStartedSupervisor(config: AutoStartConfig): Promise<DiscoveryResult> {
+  private async awaitStartedSupervisor(
+    config: AutoStartConfig,
+    attempt: Attempt,
+  ): Promise<DiscoveryResult> {
     const deadline = this.deps.nowMs() + config.startWaitMs;
     const pollMs = config.startPollMs ?? DEFAULT_START_POLL_MS;
 
     for (;;) {
-      const result = await this.discoverOnce();
+      const result = await this.discoverOnce(attempt);
       if (!this.stillStarting(result)) return result;
       if (this.deps.nowMs() >= deadline) return result;
       // Deliberately NOT unref'd, unlike this module's other timers. Those coexist with a live
@@ -746,9 +897,14 @@ export class BrokerClient {
    * One connect-and-handshake attempt — the {@link discover} probe.
    *
    * `token` is the raw `T` for **this attempt only**: `discovery.withGenerationPair` zeroes
-   * it when this promise settles, so nothing may retain it.
+   * it when this promise settles, so nothing may retain it. It is held on the connection this
+   * method builds, never on the client — see {@link LiveConnection.pendingToken}.
+   *
+   * `attempt` is where this connection's callbacks record, and is also how the connection is
+   * **handed back**: `attempt.opened` is the object published below, so a caller that must
+   * release what it opened releases exactly that (see {@link BrokerClient.probeForLiveness}).
    */
-  private async probe(endpoint: string, token: Uint8Array): Promise<ProbeOutcome> {
+  private async probe(endpoint: string, token: Uint8Array, attempt: Attempt): Promise<ProbeOutcome> {
     let socket: Socketish;
     try {
       socket = await this.deps.connect(endpoint);
@@ -777,6 +933,8 @@ export class BrokerClient {
       settleHandshake: null,
       seenRequestIds: new Set<string>(),
       waiters: new Map<string, Waiter>(),
+      pendingToken: token,
+      attempt,
     };
 
     // The client reads RESPONSE-shaped frames: flights 2 and 4 are header-only response
@@ -796,13 +954,16 @@ export class BrokerClient {
 
     connection.settleHandshake = (result) => { clearTimeout(deadline); settle(result); };
 
-    // **`T` and the connection are published BEFORE flight 1 is written, and the order is
+    // **The connection is published BEFORE flight 1 is written, and the order is
     // load-bearing.** On a local named pipe the server's flight 2 can arrive as soon as the
-    // write lands, and `onFrame` needs both the token and the phase to verify it. Assigning
-    // them after the send leaves a window in which a *legitimate* server's proof arrives to
-    // a handler holding no token and is refused — a race that would present as an
-    // intermittent, unreproducible handshake failure.
-    this.pendingToken = token;
+    // write lands, and `onFrame` needs both the token and the phase to verify it. `T` now
+    // travels *on* the connection, constructed above, so it cannot be later than the handler
+    // that reads it; publishing after the send would still leave a window in which a
+    // *legitimate* server's proof reaches a client with no current connection.
+    //
+    // `attempt.opened` is the hand-back. It is written here rather than returned, because
+    // `discover` owns this method's signature and returns only a `ProbeOutcome`.
+    attempt.opened = connection;
     this.connection = connection;
 
     // Flight 1 — content-free, and the ONLY thing a squatter ever learns.
@@ -840,17 +1001,24 @@ export class BrokerClient {
    * `no_supervisor`, and an absent pair is answered from the paired read with no probe at all.
    * §4.3 requires a fresh paired read immediately before each connection attempt regardless,
    * so reusing this socket would not have been correct without re-reading anyway.
+   *
+   * ## It releases what it OPENED, not what is current (pass 16B)
+   *
+   * Through pass 16A this read `this.connection` — correct only while nothing else can
+   * publish one. It can: this probe runs under the election lease, inside the very
+   * establishment that will connect next, and `provider.ts` shares one client between both
+   * façades. Dropping the current connection destroys a socket a *different* caller is about
+   * to use while still returning the right liveness answer — a fault with no failing
+   * assertion anywhere. The private {@link Attempt} below is discarded rather than shared,
+   * because a refusal observed by `elect`'s gate is not this caller's outcome to report:
+   * the client's own probe will meet the same peer and record it there.
    */
   private async probeForLiveness(endpoint: string, token: Uint8Array): Promise<ProbeOutcome> {
-    const outcome = await this.probe(endpoint, token);
-    const opened = this.connection;
-    if (opened !== null) this.drop(opened, 'lost');
+    const attempt: Attempt = { reason: null, opened: null };
+    const outcome = await this.probe(endpoint, token, attempt);
+    if (attempt.opened !== null) this.drop(attempt.opened, 'lost');
     return outcome;
   }
-
-  /** `T` for the in-flight handshake only. Cleared the moment the handshake settles, and
-   *  never read outside {@link onFrame}'s two proof steps. */
-  private pendingToken: Uint8Array | null = null;
 
   private onFrame(connection: LiveConnection, json: string, payload?: Uint8Array): void {
     if (connection.phase === 'closed') return;
@@ -865,7 +1033,7 @@ export class BrokerClient {
 
   /** Flight 2 → flight 3. `proof_c` is donated **only** after `proof_s` verifies. */
   private onServerProof(connection: LiveConnection, json: string): void {
-    const token = this.pendingToken;
+    const token = connection.pendingToken;
     if (token === null) { this.failHandshake(connection, 'proof_failed', 'no token'); return; }
 
     const flight = parseHandshakeServerProof(json);
@@ -903,6 +1071,14 @@ export class BrokerClient {
    * *"A client sends text only after both proofs verify, `state` is `ready`,
    * `protocolVersion` matches, and `executionProfile` is exact-equal."* `buildIdentity` is
    * recorded and is **not** a gate (§9.1 item 3's positive assertion).
+   *
+   * **This method RECORDS its refusal; it does not emit it.** It runs from the channel's
+   * `onFrame` handler, which has no call context — that absence is exactly why the item-20
+   * latch became a client field and, through it, cross-call. The reason goes onto the
+   * establishment's {@link Attempt}, and every call awaiting that establishment emits it once
+   * from its own budget. A refusal seen once is therefore reported to each caller it affects,
+   * which is the correct reading of *"exactly one typed event per non-`ok` outcome"* when one
+   * establishment serves several outcomes.
    */
   private onHealth(connection: LiveConnection, json: string): void {
     const parsed = parseHealthObject(json);
@@ -911,11 +1087,11 @@ export class BrokerClient {
 
     this.observedBuildIdentity = health.buildIdentity;
     connection.health = health;
-    this.pendingToken = null;
+    connection.pendingToken = null;
 
     if (health.protocolVersion !== PROTOCOL_VERSION) {
       this.settle(connection, { status: 'proof_failed', detail: 'protocolVersion mismatch' });
-      this.emitOnce('refused_profile');
+      recordReason(connection.attempt, 'refused_profile');
       this.drop(connection, 'lost');
       return;
     }
@@ -930,7 +1106,7 @@ export class BrokerClient {
 
     if (!comparedCoresEqual(health.executionProfile, this.config.expectedProfile)) {
       this.settle(connection, { status: 'not_ready', health });
-      this.emitOnce('refused_profile');
+      recordReason(connection.attempt, 'refused_profile');
       this.drop(connection, 'lost');
       return;
     }
@@ -1048,7 +1224,9 @@ export class BrokerClient {
   private settle(connection: LiveConnection, outcome: ProbeOutcome): void {
     const settle = connection.settleHandshake;
     connection.settleHandshake = null;
-    this.pendingToken = null;
+    // This connection's token, not a client-wide slot: settling one handshake must not clear
+    // the token a concurrent handshake is still using.
+    connection.pendingToken = null;
     settle?.(outcome);
   }
 
@@ -1076,7 +1254,10 @@ export class BrokerClient {
       waiter.resolve({ kind: arrival });
     }
     connection.waiters.clear();
-    this.pendingToken = null;
+    connection.pendingToken = null;
+    // Only if it is still ours. Clearing unconditionally would null out a connection a
+    // concurrent establishment has since published — the same class of shared-slot fault as
+    // the token and the event latch.
     if (this.connection === connection) this.connection = null;
     try { connection.socket.destroy(); } catch { /* already gone */ }
   }
@@ -1095,14 +1276,17 @@ export class BrokerClient {
    * The latch keeps the **first** reason, which is always the more specific one: the
    * handshake knows *why* it refused, while the caller-facing path only knows that no
    * connection was usable. Collapsing to the later, vaguer reason would have satisfied the
-   * count while losing the distinction item 20 names as its own condition.
+   * count while losing the distinction item 20 names as its own condition. That preference
+   * now lives in two places for one reason: {@link recordReason}'s first-write-wins holds it
+   * *within* an establishment, and this latch holds it *within* a call.
+   *
+   * **The budget is the caller's, passed in.** As an instance field it was shared by every
+   * concurrent call on a client both provider façades deliberately share — see
+   * {@link CallEvents}.
    */
-  private emitOnce(reason: AvailabilityReason): void {
-    if (this.emittedThisCall) return;
-    this.emittedThisCall = true;
+  private emitOnce(call: CallEvents, reason: AvailabilityReason): void {
+    if (call.emitted) return;
+    call.emitted = true;
     this.deps.availability.emit(reason);
   }
-
-  /** Reset at the top of every {@link BrokerClient.embed}; see {@link BrokerClient.emitOnce}. */
-  private emittedThisCall = false;
 }
