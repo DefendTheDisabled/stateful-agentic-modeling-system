@@ -66,24 +66,76 @@ export interface RuntimeDirectoryEnvironment {
 }
 
 /**
- * Derive `R`. Deterministic for one user on one machine, which is the property the singleton
- * depends on.
+ * Which input produced `R`'s base — the fact that makes a forked singleton diagnosable.
+ *
+ * §4.3 states the consequence of divergence in its own words: *"Two instances deriving
+ * different `R` values still fork the singleton and fail §2.2."* Every mechanism in the design
+ * is keyed to `R` — the outer job name is `sha256(normalize(R))`, the election lock is
+ * `Local\<jobName>-election`, the records are `R/token`, `R/endpoint`, `R/generations` — and
+ * **nothing anywhere establishes that two participants derived the same one.** Two instances
+ * under different `XDG_STATE_HOME` settings produce two supervisors, two resident models, and
+ * every custody, election and liveness check reporting correctly, because each is the true
+ * singleton of its own realm. It is the one invariant failure in the design with no detector
+ * at any layer, and this environment makes it reachable rather than hypothetical: the harness
+ * launcher redirects `XDG_STATE_HOME`, so an instance under it and one without derive
+ * different `R`.
+ *
+ * Returning the branch does not *fix* that — nothing here can, since the divergent instances
+ * never meet — but it converts "two models are resident and I cannot tell why" into a fact an
+ * operator can read off two record sets.
+ */
+export type RuntimeDirectoryBranch = 'xdg_state_home' | 'localappdata' | 'home_appdata_local' | 'home_local_state';
+
+export interface ResolvedRuntimeDirectory {
+  readonly path: string;
+  readonly branch: RuntimeDirectoryBranch;
+}
+
+/**
+ * Derive `R`, and report which branch produced it. Deterministic for one user on one machine,
+ * which is the property the singleton depends on.
  *
  * The environment, platform and home directory are parameters rather than ambient reads so
  * the formula is testable at its branches — a formula that can only be exercised through
  * whatever the host happens to be set to is a formula with untested branches.
+ *
+ * **This is the single formula.** {@link resolveRuntimeDirectory} delegates to it rather than
+ * repeating the `||` chain, so the reported branch cannot drift from the path it describes —
+ * a second copy would be a label that is right until someone edits one of the two.
  */
+export function resolveRuntimeDirectoryWithBranch(
+  env: RuntimeDirectoryEnvironment = process.env,
+  platform: string = process.platform,
+  home: string = homedir(),
+): ResolvedRuntimeDirectory {
+  // `||` deliberately, not `??` — see the header. An empty value must fall through.
+  let base: string;
+  let branch: RuntimeDirectoryBranch;
+  if (env.XDG_STATE_HOME) {
+    base = env.XDG_STATE_HOME;
+    branch = 'xdg_state_home';
+  } else if (platform === 'win32') {
+    if (env.LOCALAPPDATA) {
+      base = env.LOCALAPPDATA;
+      branch = 'localappdata';
+    } else {
+      base = join(home, 'AppData', 'Local');
+      branch = 'home_appdata_local';
+    }
+  } else {
+    base = join(home, '.local', 'state');
+    branch = 'home_local_state';
+  }
+  return { path: join(base, ...RUNTIME_DIRECTORY_SEGMENTS), branch };
+}
+
+/** Derive `R`. See {@link resolveRuntimeDirectoryWithBranch}, which owns the formula. */
 export function resolveRuntimeDirectory(
   env: RuntimeDirectoryEnvironment = process.env,
   platform: string = process.platform,
   home: string = homedir(),
 ): string {
-  // `||` deliberately, not `??` — see the header. An empty value must fall through.
-  const base = env.XDG_STATE_HOME
-    || (platform === 'win32'
-      ? (env.LOCALAPPDATA || join(home, 'AppData', 'Local'))
-      : join(home, '.local', 'state'));
-  return join(base, ...RUNTIME_DIRECTORY_SEGMENTS);
+  return resolveRuntimeDirectoryWithBranch(env, platform, home).path;
 }
 
 /**

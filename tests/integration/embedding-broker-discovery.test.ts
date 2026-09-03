@@ -30,9 +30,11 @@ import {
   discover,
   readGenerationPair,
   resolveRuntimeDirectory,
+  resolveRuntimeDirectoryWithBranch,
   runtimeDirectoryIdentity,
   withGenerationPair,
   type ProbeOutcome,
+  type RuntimeDirectoryEnvironment,
 } from '../../src/embedding/broker/discovery.js';
 import {
   ENDPOINT_FILE,
@@ -102,6 +104,57 @@ describe('CP-063 §4.3 — the `R` derivation formula', () => {
   test('the formula is DETERMINISTIC for identical inputs — the singleton depends on it', () => {
     const env = { LOCALAPPDATA: join('C:', 'LocalApp') };
     expect(resolveRuntimeDirectory(env, 'win32', HOME)).toBe(resolveRuntimeDirectory(env, 'win32', HOME));
+  });
+
+  /**
+   * **The derivation reports WHICH input produced it — a detector for the one invariant
+   * failure with none.**
+   *
+   * §4.3 says it plainly: *"Two instances deriving different `R` values still fork the
+   * singleton and fail §2.2."* Every mechanism is keyed to `R`, and nothing establishes that
+   * two participants derived the same one. No arm anywhere varies it, because every fixture
+   * supplies a per-scenario runtime directory — the harness is structurally incapable of
+   * surfacing it. It is reachable in this very environment: the harness launcher redirects
+   * `XDG_STATE_HOME`, so an instance under it and one without fork silently, each remaining
+   * the true singleton of its own realm with every check still green.
+   *
+   * This does not fix that, and does not pretend to: the divergent instances never meet, so
+   * no runtime check can compare them. What it does is make the branch a first-class fact
+   * instead of an untested `||` chain, so two record sets can be attributed rather than
+   * puzzled over.
+   */
+  test('the derivation reports which branch produced `R`, at all four', () => {
+    const cases: Array<[ReturnType<typeof resolveRuntimeDirectoryWithBranch>['branch'], Parameters<typeof resolveRuntimeDirectoryWithBranch>]> = [
+      ['xdg_state_home', [{ XDG_STATE_HOME: join('X', 'state') }, 'win32', HOME]],
+      ['localappdata', [{ XDG_STATE_HOME: '', LOCALAPPDATA: join('C:', 'LocalApp') }, 'win32', HOME]],
+      ['home_appdata_local', [{ LOCALAPPDATA: '' }, 'win32', HOME]],
+      ['home_local_state', [{}, 'linux', '/home/someone']],
+    ];
+    for (const [expected, args] of cases) {
+      expect(resolveRuntimeDirectoryWithBranch(...args).branch).toBe(expected);
+    }
+    // Every branch is distinctly labelled — a mapping that collapsed two would still satisfy
+    // a per-case assertion if both cases expected the same label.
+    expect(new Set(cases.map(([b]) => b)).size).toBe(4);
+  });
+
+  test('the label cannot drift from the path — one formula, and the delegation is asserted', () => {
+    // The real risk in reporting a branch is a SECOND copy of the `||` chain: a label that is
+    // correct until someone edits one of the two. `resolveRuntimeDirectory` delegates, and
+    // this is what holds that. Includes the two empty-string fall-throughs, which are exactly
+    // where a duplicated chain using `??` instead of `||` would diverge.
+    const envs: RuntimeDirectoryEnvironment[] = [
+      { XDG_STATE_HOME: join('X', 'state') },
+      { XDG_STATE_HOME: '', LOCALAPPDATA: join('C:', 'LocalApp') },
+      { LOCALAPPDATA: '' },
+      {},
+    ];
+    for (const env of envs) {
+      for (const platform of ['win32', 'linux']) {
+        expect(resolveRuntimeDirectoryWithBranch(env, platform, HOME).path)
+          .toBe(resolveRuntimeDirectory(env, platform, HOME));
+      }
+    }
   });
 });
 
