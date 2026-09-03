@@ -40,7 +40,14 @@ import { pathToFileURL } from 'node:url';
 
 import { createWindowsCustodyBackend } from '../../src/embedding/broker/adapter-win32.js';
 import { selectCustodyBackend } from '../../src/embedding/broker/adapter.js';
-import { buildCommandLine, quoteWin32Argument, encodeEnvironmentBlock } from '../../src/embedding/broker/launch.js';
+import {
+  MINIMAL_ENVIRONMENT_ALLOWLIST,
+  buildAllowlistedEnvironment,
+  buildBrokerLaunchSpec,
+  buildCommandLine,
+  quoteWin32Argument,
+  encodeEnvironmentBlock,
+} from '../../src/embedding/broker/launch.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 import {
   GATED_WORKER_SOURCE,
@@ -434,6 +441,110 @@ describe('CP-063 §9.1 — custody backend contract and platform scope', () => {
     const text = block.toString('utf16le');
     expect(text.startsWith('a=1\0B=2\0')).toBe(true);
     expect(text.endsWith('\0\0')).toBe(true);
+  });
+
+  /* ----------------------------------------------------------------------- */
+  /* G-2 — the six-key launch environment, as an EXACT set                    */
+  /* ----------------------------------------------------------------------- */
+
+  /**
+   * The six names, written out **in the order `launch.ts` declares them**. Not read from
+   * `MINIMAL_ENVIRONMENT_ALLOWLIST` — an expectation sourced from the constant under test
+   * moves with it, which is the defect G-2 records for `L2_NORM_TOLERANCE`. Order is pinned
+   * as well as membership because `encodeEnvironmentBlock` sorts case-insensitively and the
+   * block is claimed byte-reproducible; a reordering here is a change to reviewed text.
+   */
+  const SIX_ALLOWLISTED = [
+    'SystemRoot',
+    'windir',
+    'LOCALAPPDATA',
+    'XDG_CACHE_HOME',
+    'NUMBER_OF_PROCESSORS',
+    'PATHEXT',
+  ] as const;
+
+  test('the allowlist is EXACTLY those six keys, in that order', () => {
+    expect(MINIMAL_ENVIRONMENT_ALLOWLIST.map((e) => e.key)).toEqual([...SIX_ALLOWLISTED]);
+    // Every entry carries its own justification — the module's stated contract, so a seventh
+    // key cannot be added silently without a reviewer seeing why.
+    for (const entry of MINIMAL_ENVIRONMENT_ALLOWLIST) {
+      expect(typeof entry.why === 'string' && entry.why.length > 20).toBe(true);
+    }
+  });
+
+  test('the helper admits ONLY the six, from a source that HAS the excluded keys', () => {
+    // The confusable control is inside the input: the synthetic source carries `PATH`,
+    // `TEMP`, `TMP`, `NODE_OPTIONS` and identity material, so their absence in the result is
+    // attributable to the allowlist rather than to an input that never had them. Against an
+    // empty source every assertion below would pass while establishing nothing.
+    const source: Record<string, string> = {
+      SystemRoot: 'C:\\Windows',
+      windir: 'C:\\Windows',
+      LOCALAPPDATA: 'C:\\lad',
+      NUMBER_OF_PROCESSORS: '8',
+      PATHEXT: '.COM;.EXE',
+      PATH: 'C:\\evil;C:\\more',
+      TEMP: 'C:\\temp',
+      TMP: 'C:\\tmp',
+      NODE_OPTIONS: '--inspect',
+      USERNAME: 'someone',
+      USERDOMAIN: 'somewhere',
+      SAMS_SECRET: 'must-not-cross',
+    };
+    const env = buildAllowlistedEnvironment({ XDG_CACHE_HOME: 'C:\\cache' }, source);
+
+    expect(Object.keys(env).sort()).toEqual([...SIX_ALLOWLISTED].sort());
+    for (const excluded of ['PATH', 'TEMP', 'TMP', 'NODE_OPTIONS', 'USERNAME', 'USERDOMAIN', 'SAMS_SECRET']) {
+      expect(Object.hasOwn(env, excluded)).toBe(false);
+    }
+    // The override supplies the VALUE for a key already on the list.
+    expect(env.XDG_CACHE_HOME).toBe('C:\\cache');
+    expect(env.PATHEXT).toBe('.COM;.EXE');
+  });
+
+  test('an override may fix a value but NEVER add a key — the helper enforces six itself', () => {
+    // Until pass 16C the override loop copied whatever it was given, so the six-key property
+    // was a fact about `buildBrokerLaunchSpec`'s argument list rather than about this helper,
+    // and a later caller could widen the environment with nothing to catch it.
+    expect(() => buildAllowlistedEnvironment({ PATH: 'C:\\evil' }, {})).toThrow(/not on the broker allowlist/);
+    expect(() => buildAllowlistedEnvironment({ TEMP: 'C:\\t' }, {})).toThrow(/not on the broker allowlist/);
+    // POSITIVE CONTROL: the one override production actually passes is accepted, so the
+    // guard above is a discrimination and not a blanket refusal.
+    expect(() => buildAllowlistedEnvironment({ XDG_CACHE_HOME: 'C:\\c' }, {})).not.toThrow();
+  });
+
+  test('the PRODUCTION spec carries no key beyond the six, and no PATH or TEMP', () => {
+    // ARRIVAL CALIBRATION, first: this process really has the variables whose absence is
+    // asserted below. Without it, "the child gets no PATH" is equally satisfied by a parent
+    // that has none — a different fact wearing the same result.
+    expect(typeof process.env.PATH === 'string' && process.env.PATH.length > 0,
+      'the parent must HAVE PATH, or its absence in the child proves nothing').toBe(true);
+    const parentTemp = process.env.TEMP ?? process.env.TMP;
+    expect(typeof parentTemp === 'string' && parentTemp.length > 0,
+      'the parent must HAVE TEMP or TMP').toBe(true);
+
+    const cacheRoot = join(ROOT, 'g2-cache');
+    const spec = buildBrokerLaunchSpec({
+      scriptPath: join(ROOT, 'worker.mjs'),
+      workingDirectory: join(ROOT, 'run'),
+      cacheRoot,
+    });
+    expect(spec.ok, spec.ok ? '' : `launch spec refused: ${spec.reason}`).toBe(true);
+    if (!spec.ok) return;
+
+    const keys = Object.keys(spec.spec.environment);
+    // A SUBSET assertion rather than an exact one, and the reason is stated rather than a
+    // weakening: `buildAllowlistedEnvironment` copies an allowlisted key only when this
+    // process actually has it, and the isolation supervisor this suite runs under may not
+    // pass all five inherited names through. Exactness is established by the helper arm
+    // above against a synthetic source; what this arm adds is that the *production call*
+    // introduces nothing the allowlist does not name.
+    for (const key of keys) expect(SIX_ALLOWLISTED).toContain(key as (typeof SIX_ALLOWLISTED)[number]);
+    for (const excluded of ['PATH', 'TEMP', 'TMP', 'NODE_OPTIONS', 'USERNAME']) {
+      expect(Object.hasOwn(spec.spec.environment, excluded), `${excluded} must not cross`).toBe(false);
+    }
+    // And the one override production fixes, carried through to the child.
+    expect(spec.spec.environment.XDG_CACHE_HOME).toBe(cacheRoot);
   });
 });
 

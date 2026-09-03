@@ -59,6 +59,7 @@ import {
   encodeHealthObject,
   encodeSuccessHeader,
   encodeVectorPayload,
+  encodeWorkerRelease,
   findDuplicateTopLevelKey,
   generateNonce,
   generateToken,
@@ -69,6 +70,7 @@ import {
   parseHandshakeServerProof,
   parseHealthObject,
   parseResponseHeader,
+  parseWorkerRelease,
   proofInputBytes,
   sanitizeToCodePointBoundaries,
   verifyProof,
@@ -780,5 +782,77 @@ describe('CP-063 §4.4 — flight schemas are strict in both directions', () => 
 
     // There is no `worker_absent` state — §4.4 removed it deliberately.
     expect(parseHealthObject(JSON.stringify({ ...starting, state: 'worker_absent' })).ok).toBe(false);
+  });
+});
+
+/* ========================================================================= */
+/* §4.8a — the `go` release flight, canonical bytes PINNED                    */
+/* ========================================================================= */
+
+/**
+ * **G-2's first row, discharged: the `go` flight's literal bytes.**
+ *
+ * §13.3 records *"the exact 91-byte JSON / 95-byte framed `go` flight with `5b000000`
+ * prefix"*, and until this block **nothing asserted it**. Every consumer —
+ * `worker-host.ts:675` and three fixtures — calls `encodeWorkerRelease` and then reads the
+ * result back through `parseWorkerRelease`, so a key reordering, an inserted space, or a
+ * renamed field round-trips through our own encoder and parser and passes all of them. The
+ * bytes are a contract with a peer built from **another revision**; only a literal holds it.
+ *
+ * **The expectations below are literals on purpose.** They are not composed from
+ * `PROTOCOL_VERSION`, `WORKER_RELEASE_KIND` or `encodeWorkerRelease` — deriving an
+ * expectation from the value under test is the exact defect G-2 records for
+ * `L2_NORM_TOLERANCE`, where a changed constant moves the test with it. Change any of the
+ * three here and this block fails, which is what "pinned" has to mean operationally.
+ */
+describe('CP-063 §4.8a — the `go` release flight, canonical bytes PINNED', () => {
+  /** A fixed published test vector, not a real generation — the same shape §4.8a pins. */
+  const GO_GENERATION = '0f1e2d3c4b5a69788796a5b4c3d2e1f0';
+  const GO_JSON =
+    '{"protocolVersion":"1.0","kind":"go","workerGeneration":"0f1e2d3c4b5a69788796a5b4c3d2e1f0"}';
+
+  test('the JSON is the exact pinned 91 bytes, key order included', () => {
+    expect(encodeWorkerRelease(GO_GENERATION)).toBe(GO_JSON);
+    expect(Buffer.byteLength(GO_JSON, 'utf8')).toBe(91);
+    // ASCII-only, so the character count and the byte count coincide. Asserted rather than
+    // assumed: a non-ASCII field value would silently break the equivalence the 91 rests on.
+    expect(GO_JSON.length).toBe(91);
+  });
+
+  test('the framed flight is exactly 95 bytes behind a `5b000000` length prefix', () => {
+    const framed = encodeRequestFrame(encodeWorkerRelease(GO_GENERATION));
+    expect(framed.byteLength).toBe(95);
+    expect(framed.subarray(0, LENGTH_PREFIX_BYTES).toString('hex')).toBe('5b000000');
+    // The whole flight, not only its prefix: the body is compared against the pinned JSON's
+    // own bytes, so a change anywhere in the frame — prefix, encoding, or payload — fails.
+    expect(framed.toString('hex')).toBe(`5b000000${Buffer.from(GO_JSON, 'utf8').toString('hex')}`);
+  });
+
+  test('THE PIN IS NOT VACUOUS — a plausible reordering is different bytes our own parser accepts', () => {
+    // Same three fields, same values, same 91-byte length, different bytes. This is the
+    // change the existing semantic round-trip cannot see, and it is why the assertions above
+    // have to be literals rather than `toEqual` against a decoded object.
+    const reordered = JSON.stringify({
+      kind: 'go',
+      protocolVersion: '1.0',
+      workerGeneration: GO_GENERATION,
+    });
+    expect(Buffer.byteLength(reordered, 'utf8')).toBe(91);
+    expect(reordered).not.toBe(GO_JSON);
+
+    // Both parse — which is correct behaviour for a JSON object parser, and exactly the gap.
+    expect(parseWorkerRelease(reordered).ok).toBe(true);
+    expect(parseWorkerRelease(GO_JSON).ok).toBe(true);
+  });
+
+  test('the pinned bytes round-trip through the real parser to the same generation', () => {
+    // The pin would be worthless if the literal above were not the thing the peer parses.
+    const parsed = parseWorkerRelease(GO_JSON);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.value.workerGeneration).toBe(GO_GENERATION);
+      expect(parsed.value.kind).toBe('go');
+      expect(parsed.value.protocolVersion).toBe('1.0');
+    }
   });
 });

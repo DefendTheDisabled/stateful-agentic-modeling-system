@@ -810,6 +810,35 @@ describe('CP-063 §4.6 — accepted-vector contract: finiteness and L2 norm', ()
     expect(vectorContractViolation([nan], NORMALIZING)).toBe('vector 0: component 0 is not finite');
   });
 
+  /**
+   * **G-2's last row, discharged: the constant itself, and a bracket that does not move
+   * with it.**
+   *
+   * The arm below this one tests the right behaviour and cannot detect a changed constant:
+   * every one of its inputs is `L2_NORM_TOLERANCE × k`, so retuning the tolerance to `1e-1`
+   * or `1e-6` rescales the inputs and the arm stays green. That is the "assertion whose
+   * passing is not evidence of the property it names" shape, in its mildest costume — the
+   * behaviour really is tested, but the *value* §13.3 publishes is not.
+   *
+   * So: the value is pinned literally, and the boundary is bracketed by literal factors.
+   * `1.0009` deviates by 9e-4 and must be accepted; `1.0011` deviates by 1.1e-3 and must be
+   * refused. Together they confine the tolerance to `(9e-4, 1.1e-3)` — a ±10% bracket, which
+   * is as exact as a float32-normed vector permits: the docstring's own accumulation bound is
+   * ~1.7e-6, fifty times smaller than the 1e-4 gap between the two factors, so neither arm
+   * sits close enough to the edge for representation error to decide it.
+   */
+  test('L2_NORM_TOLERANCE is PINNED at 1e-3, and literal factors bracket it', () => {
+    expect(L2_NORM_TOLERANCE).toBe(1e-3);
+
+    // Inside, by a literal factor. Fails if the tolerance is tightened below 9e-4.
+    expect(vectorContractViolation([scaled(1.0009)], NORMALIZING)).toBeNull();
+    expect(vectorContractViolation([scaled(0.9991)], NORMALIZING)).toBeNull();
+
+    // Outside, by a literal factor. Fails if the tolerance is loosened above 1.1e-3.
+    expect(vectorContractViolation([scaled(1.0011)], NORMALIZING)).toContain('L2 norm');
+    expect(vectorContractViolation([scaled(0.9989)], NORMALIZING)).toContain('L2 norm');
+  });
+
   test('the L2 tolerance DISCRIMINATES at its boundary, in both directions', () => {
     // Inside the bound must PASS, or the check turns ordinary float32 rounding into an outage.
     expect(vectorContractViolation([scaled(1 + L2_NORM_TOLERANCE * 0.5)], NORMALIZING)).toBeNull();

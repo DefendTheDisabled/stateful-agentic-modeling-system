@@ -70,6 +70,25 @@ export const DELIBERATELY_EXCLUDED_ENVIRONMENT: ReadonlyArray<{ key: string; why
  *
  * `overrides` supplies values the caller fixes explicitly (notably `XDG_CACHE_HOME`), and
  * they take precedence over the inherited value for the same key.
+ *
+ * ## An override is a *value* the caller fixes, never a *key* it adds
+ *
+ * Until pass 16C the override loop copied every key it was given, so this helper did not
+ * enforce the very list above: the audit's G-2 row records that *"`buildAllowlistedEnvironment`
+ * blindly copies arbitrary override keys, so the helper itself does not enforce six."* The
+ * module note one screen up states the contract the loop contradicted — *"anything absent
+ * from this list does not cross, including every variable that could carry project, request,
+ * or credential material."* Today's only caller passes `XDG_CACHE_HOME`, which is on the
+ * list, so this changes no current behaviour; what it changes is that the six-key property
+ * belongs to **this function** rather than to one call site's argument list, which is what a
+ * later caller (Stage B, Phase D) would otherwise silently widen.
+ *
+ * **A throw rather than a typed refusal, and rather than a silent drop.** Silently dropping
+ * an unknown override hides a wiring error at exactly the layer whose job is to be
+ * reviewable. A typed refusal would need a result type this function does not have and its
+ * seven call-site-free consumers do not want. The condition is a programming error — the key
+ * set is fixed at authoring time, never at runtime — so it is unreachable in production and
+ * fires on the first test run of any change that introduces it.
  */
 export function buildAllowlistedEnvironment(
   overrides: Readonly<Record<string, string>> = {},
@@ -80,7 +99,12 @@ export function buildAllowlistedEnvironment(
     const v = source[key];
     if (typeof v === 'string' && v.length > 0) out[key] = v;
   }
-  for (const [k, v] of Object.entries(overrides)) out[k] = v;
+  for (const [k, v] of Object.entries(overrides)) {
+    if (!MINIMAL_ENVIRONMENT_ALLOWLIST.some((entry) => entry.key === k)) {
+      throw new Error(`environment override '${k}' is not on the broker allowlist`);
+    }
+    out[k] = v;
+  }
   return out;
 }
 
