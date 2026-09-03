@@ -650,6 +650,9 @@ function stubWorker(
     // start. Resolving immediately is the honest implementation rather than a stub of one:
     // these arms exist to drive admission and the account chain with NO model process.
     ensureStarted: async () => { /* already in `over.state ?? 'ready'` */ },
+    // §4.10's crash notification. Owning no process, this stub has no death to report; the
+    // registration is accepted and never fires. These arms are about the account chain.
+    onUnexpectedDeath: () => { /* no process, so no unexpected death */ },
     dispatch: async ({ texts }) => {
       dispatched?.push([...texts]);
       return {

@@ -252,6 +252,8 @@ function stubWorker(dispatched: Array<{ texts: string[]; kind: string }>): Worke
     // Nothing to start: this stub reports `ready` and owns no process. The census arms
     // exercise §2.4's producers against a live verifier with no model process at all.
     ensureStarted: async () => { /* already 'ready' */ },
+    // §4.10's crash notification. This stub owns no process, so nothing can die here.
+    onUnexpectedDeath: () => { /* no process, so no unexpected death */ },
     dispatch: async ({ texts, kind }) => {
       dispatched.push({ texts: [...texts], kind });
       return {

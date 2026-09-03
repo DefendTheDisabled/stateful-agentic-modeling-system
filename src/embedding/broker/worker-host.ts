@@ -354,6 +354,19 @@ interface Generation {
   state: WorkerState;
   /** Set when the worker exits, so a dispatch after death fails fast rather than hanging. */
   dead: boolean;
+  /**
+   * The **supervisor** is reaping this generation itself (§4.10 custody deadline, §4.9 stop),
+   * so its death must not be reported back to the supervisor as an unexpected one.
+   *
+   * Set at the *top* of {@link BrokerWorkerHost.terminate}, before the first `await`, and
+   * that placement is the whole guard. `generation.dead` is set only *after*
+   * `custody.terminate()` resolves, so a child that dies during that await — the ordinary
+   * case, since terminating the job is what kills it — would otherwise reach
+   * {@link BrokerWorkerHost.onWorkerGone} with `dead` still false and notify the supervisor
+   * of a "crash" it had itself just ordered, re-entering the remedy while the first pass was
+   * still inside it.
+   */
+  reaped: boolean;
   exitCode: number | null;
 }
 
@@ -373,6 +386,9 @@ export class BrokerWorkerHost implements WorkerHost {
   private readonly waiters = new Map<string, Waiter>();
   private requestCounter = 0;
 
+  /** §4.10's crash notification. See {@link onUnexpectedDeath}. */
+  private unexpectedDeath: (() => void) | null = null;
+
   constructor(config: WorkerHostConfig, deps: WorkerHostDependencies) {
     this.config = config;
     this.deps = deps;
@@ -381,6 +397,25 @@ export class BrokerWorkerHost implements WorkerHost {
   /* ----------------------------------------------------------------------- */
   /* The supervisor's view                                                    */
   /* ----------------------------------------------------------------------- */
+
+  /**
+   * §4.10: tell the supervisor about a worker death **it did not cause**.
+   *
+   * Three conditions gate the call, and each excludes a different non-crash:
+   *
+   * - `!this.stopped` — §4.9's idle exit ends the worker deliberately. That is an accepted
+   *   shutdown, not a failure, and replacing the worker there would defeat the one thing idle
+   *   exit exists to do: release the model allocation.
+   * - `!generation.reaped` — the supervisor is already inside the remedy (see
+   *   {@link Generation.reaped}).
+   * - the generation had reached `ready` — a generation that dies *before* READY is a **start
+   *   failure**, and it already has an owner: `awaitReady` rejects, `ensureStarted` throws,
+   *   and the caller (the eager start, or `startReplacement`) decides. Notifying as well
+   *   would run the crash remedy concurrently with a start that is still unwinding.
+   */
+  onUnexpectedDeath(handler: () => void): void {
+    this.unexpectedDeath = handler;
+  }
 
   state(): WorkerState {
     const g = this.generationState;
@@ -508,7 +543,7 @@ export class BrokerWorkerHost implements WorkerHost {
         onClose: () => { void this.onChannelClosed(generation); },
       }),
       profile: null, canonicalProfile: null, runtimeFacts: null,
-      state: 'starting', dead: false, exitCode: null,
+      state: 'starting', dead: false, reaped: false, exitCode: null,
     };
     this.generationState = generation;
     source.start();
@@ -704,8 +739,13 @@ export class BrokerWorkerHost implements WorkerHost {
     // is only consistent with the replacement being killed by something other than the bound.
     if (source !== undefined && source !== generation) return;
 
+    // Captured BEFORE the mutation below, which rewrites `state` to `'starting'` — read
+    // afterwards, every death would look like a pre-READY start failure and §4.10's crash
+    // remedy would never fire.
+    let notify = false;
     if (generation !== null) {
       if (generation.dead) return;
+      notify = !this.stopped && !generation.reaped && generation.state === 'ready';
       generation.dead = true;
       generation.state = 'starting';
     }
@@ -713,6 +753,10 @@ export class BrokerWorkerHost implements WorkerHost {
     this.waiters.clear();
     this.readyReject?.(new Error(`worker unavailable: ${detail}`));
     this.readyResolve = null; this.readyReject = null;
+
+    // Last, so the supervisor's remedy observes a host whose bookkeeping is already settled:
+    // `terminate()` will read `generationState` and every waiter is resolved.
+    if (notify) this.unexpectedDeath?.();
   }
 
   /* ----------------------------------------------------------------------- */
@@ -780,6 +824,10 @@ export class BrokerWorkerHost implements WorkerHost {
     const generation = this.generationState;
     if (generation === null) return { terminated: false, deathVerified: false };
 
+    // Before the first `await` — see {@link Generation.reaped}. A child that dies *during*
+    // the terminate below must not be reported to the supervisor as an unexpected death.
+    generation.reaped = true;
+
     const result = await generation.custody.terminate(TREE_TERMINATION_EXIT_CODE);
     generation.dead = true;
     generation.state = 'starting';
@@ -791,7 +839,9 @@ export class BrokerWorkerHost implements WorkerHost {
     // Scoped like every other route. `generation.dead` is already true above, so this
     // early-returns today and behaviour is unchanged — the scoping guards a future
     // reordering rather than fixing a live path here.
-    this.onWorkerGone('worker terminated at the custody deadline', generation);
+    // Route-neutral since pass 13: this method now serves §4.10's crash row as well as its
+    // custody-deadline row, and the old wording named only one of them.
+    this.onWorkerGone('worker tree terminated by the supervisor', generation);
     await generation.custody.dispose();
     this.generationState = null;
     this.replacements += 1;

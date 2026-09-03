@@ -230,6 +230,24 @@ process.stdin.on('data', (chunk) => {
       };
       out(encodeResponseFrame(JSON.stringify(ready)));
       ev({ event: 'ready_written' });
+
+      if (mode === 'diesolo') {
+        // 4.10's CRASH row: a worker that dies **on its own**, with no dispatch in flight and
+        // nothing the supervisor did to it. Triggered by a file the arm writes rather than by
+        // a timer, so the death happens at a moment the arm chose and cannot race the start.
+        //
+        // The trigger is UNLINKED before exiting, which makes it one-shot: the replacement
+        // generation runs this same fixture with this same mode, and a surviving trigger
+        // would kill it too - turning "one crash is replaced" into "the bound is exhausted".
+        const trigger = path.join(R, 'die.txt');
+        const poll = setInterval(() => {
+          if (!fs.existsSync(trigger)) return;
+          clearInterval(poll);
+          try { fs.unlinkSync(trigger); } catch {}
+          ev({ event: 'solo_exit', pid: process.pid });
+          process.exit(${EXIT_WORKER_FATAL});
+        }, 25);
+      }
       continue;
     }
 
@@ -323,6 +341,19 @@ function readPid(dir: string, file: string): number | null {
   const p = join(dir, 'raw', file);
   if (!existsSync(p)) return null;
   try { return (JSON.parse(readFileSync(p, 'utf8')) as { pid: number }).pid; } catch { return null; }
+}
+
+/**
+ * A pid file the child writes **after** the event that spawned it.
+ *
+ * READY arrives before the grandchild has finished booting, so a bare {@link readPid} taken
+ * at `ensureStarted()` reads `null` and the arm fails in ~100 ms with *"the fixture must have
+ * spawned a grandchild"* — which reads as a fixture defect and is a synchronization gap.
+ * Measured, not anticipated: G1 and G2 both failed this way on their first run.
+ */
+async function waitPid(dir: string, file: string, ms = 15_000): Promise<number | null> {
+  await waitFor(() => readPid(dir, file) !== null, ms);
+  return readPid(dir, file);
 }
 
 /**
@@ -1167,6 +1198,7 @@ describe('CP-063 §4.9 / §13.3 row 9 — the two inputs waitForIdle consumes', 
       // Reports `ready` from construction and owns no process: nothing to start. This arm is
       // about the two idle INPUTS the supervisor maintains, not about starting anything.
       ensureStarted: async () => { /* already 'ready' */ },
+      onUnexpectedDeath: () => { /* owns no process; nothing can die */ },
       dispatch: async ({ texts }): Promise<WorkerDispatchOutcome> => {
         // Sampled from INSIDE the dispatch: after this returns the parent settles, so a
         // sample taken afterwards could never observe a non-zero count.
@@ -1319,6 +1351,8 @@ describe('CP-063 §4.10 — the draining window and its branches', () => {
       executionProfile: () => (ready ? PROFILE : null),
       runtimeFacts: () => (ready ? { nativeInferenceBuild: { resolution: 'manifest_resolved' } } : null),
       ensureStarted: async () => { ensureStartedCalls += 1; ready = true; },
+      // The custody-deadline route, so nothing fires this. Block G drives the crash route.
+      onUnexpectedDeath: () => { /* deadline route only */ },
       // Never resolves: the custody deadline is the only thing that can end this dispatch.
       dispatch: () => new Promise<WorkerDispatchOutcome>(() => { /* wedged */ }),
       terminate: async () => {
@@ -1376,6 +1410,7 @@ describe('CP-063 §4.10 — the draining window and its branches', () => {
       executionProfile: () => PROFILE,
       runtimeFacts: () => ({ nativeInferenceBuild: { resolution: 'manifest_resolved' } }),
       ensureStarted: async () => { ensureStartedCalls += 1; },
+      onUnexpectedDeath: () => { /* deadline route only; G4 drives the crash route */ },
       dispatch: () => new Promise<WorkerDispatchOutcome>(() => { /* wedged */ }),
       // The ONE variable: death could not be verified.
       terminate: async () => ({ terminated: true, deathVerified: false }),
@@ -1434,6 +1469,7 @@ describe('CP-063 §4.10 — the draining window and its branches', () => {
       executionProfile: () => (ready ? PROFILE : null),
       runtimeFacts: () => (ready ? { nativeInferenceBuild: { resolution: 'manifest_resolved' } } : null),
       ensureStarted: async () => { throw new Error('replacement bound reached'); },
+      onUnexpectedDeath: () => { /* deadline route only */ },
       dispatch: () => new Promise<WorkerDispatchOutcome>(() => { /* wedged */ }),
       terminate: async () => { ready = false; return { terminated: true, deathVerified: true }; },
     };
@@ -1464,6 +1500,223 @@ describe('CP-063 §4.10 — the draining window and its branches', () => {
     expect(await waitFor(() => resolved)).toBe(true);
 
     await client.close();
+    await teardown(rig);
+  }, 120_000);
+});
+
+/* ========================================================================= */
+/* G. §4.10's CRASH row — a death the supervisor did not cause                */
+/* ========================================================================= */
+
+/**
+ * **The gap these arms close, stated as the property rather than as the code change.**
+ *
+ * §4.10 gives a crashed worker the same remedy as a wedged one: *"terminates the worker's
+ * process tree by its own inner job … verifies every descendant dead, and, subject to the GPU
+ * posture below, performs the gated start into a **fresh** inner job with a fresh
+ * `workerGeneration`."* Through pass 12 the wedged row did all of that and the crash row did
+ * none of it: the host marked the generation dead and a later dispatch's `ensureStarted`
+ * quietly started a replacement.
+ *
+ * That deferral is not a slower version of the remedy — it is a different one, missing three
+ * things the CP names, and each is asserted separately below:
+ *
+ * 1. **The inner job is never terminated or disposed**, so a grandchild outlives its parent
+ *    unobserved. G1 reads the first generation's grandchild pid *before* the crash and
+ *    asserts it dead afterwards, which is the only assertion here that could not be satisfied
+ *    by a supervisor that merely restarted a worker.
+ * 2. **Descendant death is never verified**, so DD-10's *"unverified death never licenses
+ *    replacement"* is not evaluated at all. G4 drives an unverified death through the crash
+ *    route and requires the refusal.
+ * 3. **The bound is not consumed**, because only `terminate()` increments the host's
+ *    replacement counter. A crash loop was therefore unbounded on this route.
+ *
+ * **`worker_crashed` versus `worker_custody_deadline` is the discriminator that makes these
+ * arms mean something.** Both routes end in the same emissions — `worker_failed`,
+ * `worker_replacement_started`, a second READY — so without the entry event an arm could not
+ * distinguish "the crash route works" from "the deadline fired and did the work". Every arm
+ * below asserts the deadline event is **absent**.
+ */
+describe('CP-063 §4.10 — a worker death the supervisor did not cause', () => {
+  /**
+   * **G1 — a real child exits 73 on its own.** No dispatch is in flight, the supervisor did
+   * nothing to it, and the death arrives through `child.exited`.
+   */
+  test.if(IS_WINDOWS)('a solo worker exit is terminated, verified, and replaced', async () => {
+    const rig = await makeRig('crash-solo', { mode: 'diesolo' });
+    await rig.host.ensureStarted();
+
+    const firstGeneration = rig.host.generation();
+    expect(firstGeneration, 'the first generation must be ready before it can crash').not.toBeNull();
+
+    // Read BEFORE the crash: the replacement writes its own `gc.json` over this one, so a pid
+    // read afterwards would be the LIVE grandchild and the arm would assert the wrong process
+    // is dead — an assertion that fails for a correct system.
+    const startedFirst = workerLog(rig.dir).find((e) => e.event === 'started');
+    expect(startedFirst, 'the fixture must have logged its pid').not.toBeUndefined();
+    const workerPid = startedFirst === undefined ? null : (startedFirst.pid as number);
+    const grandchildPid = await waitPid(rig.dir, 'gc.json');
+    expect(grandchildPid, 'the fixture must have spawned a grandchild').not.toBeNull();
+    if (grandchildPid === null || workerPid === null) throw new Error('unreachable');
+    expect(await alive(grandchildPid)).toBe(true);
+
+    // The crash.
+    writeFileSync(join(rig.dir, 'die.txt'), 'now');
+
+    expect(
+      await waitFor(() => rig.supEvents.includes('worker_crashed')),
+      `supervisor was never told: events=${rig.supEvents.join(',')}`,
+    ).toBe(true);
+    // NOT the deadline route. Nothing in this arm dispatches, so a deadline could not fire —
+    // asserting it anyway is what makes the remedy attributable to the crash notification.
+    expect(rig.supEvents).not.toContain('worker_custody_deadline');
+
+    // (1) The tree was terminated by the inner job, and (2) death was VERIFIED.
+    expect(await waitFor(() => rig.hostEvents.some((e) => e.event === 'worker_terminated'))).toBe(true);
+    expect(rig.hostEvents.some((e) => e.event === 'worker_death_unverified')).toBe(false);
+
+    // The load-bearing observation: the ORPHANED GRANDCHILD is dead. The worker exited by
+    // itself, so its own death proves nothing about the remedy; the grandchild's death can
+    // only come from terminating the inner job.
+    expect(await waitDead(grandchildPid), 'the orphaned grandchild must die with the inner tree').toBe(true);
+    expect(await waitDead(workerPid)).toBe(true);
+
+    // (3) Replacement — eager, not deferred to a dispatch. Nothing has been requested.
+    expect(await waitFor(() => rig.supEvents.includes('worker_replacement_started'))).toBe(true);
+    expect(await waitFor(() => rig.host.state() === 'ready', 40_000)).toBe(true);
+    const secondGeneration = rig.host.generation();
+    expect(secondGeneration).not.toBeNull();
+    expect(secondGeneration, 'a FRESH workerGeneration, not the resurrected one').not.toBe(firstGeneration);
+    expect(rig.supervisor.health().state).toBe('ready');
+    expect(rig.supEvents).not.toContain('worker_unavailable');
+
+    // Two worker processes in the fixture's own log — the host's events and the worker's log
+    // are independent instruments, and they must agree.
+    expect(workerLog(rig.dir).filter((e) => e.event === 'started').length).toBe(2);
+
+    // And the replacement actually SERVES. A supervisor that spawned a second process but
+    // could not use it would satisfy everything above.
+    const seam = new AvailabilitySeam();
+    const client = makeClient(rig.dir, seam);
+    const vectors = await client.embed({ kind: 'document', texts: ['after the crash'], serviceClass: 'foreground' });
+    expect(vectors.length).toBe(1);
+    expect(vectors[0]).not.toBeNull();
+
+    await client.close();
+    await teardown(rig);
+  }, 180_000);
+
+  /**
+   * **G2 — the same remedy for a death from OUTSIDE.** The arm kills the worker process
+   * directly, which is the case §4.10's crash row is literally about and the one no fixture
+   * cooperation can fake: the child gets no chance to log, flush, or close anything.
+   */
+  test.if(IS_WINDOWS)('an externally killed worker reaches the same remedy', async () => {
+    const rig = await makeRig('crash-killed', { mode: 'echo' });
+    await rig.host.ensureStarted();
+
+    const firstGeneration = rig.host.generation();
+    const started = workerLog(rig.dir).find((e) => e.event === 'started');
+    expect(started, 'the fixture must have logged its pid').not.toBeUndefined();
+    const workerPid = started === undefined ? null : (started.pid as number);
+    const grandchildPid = await waitPid(rig.dir, 'gc.json');
+    expect(grandchildPid).not.toBeNull();
+    if (workerPid === null || grandchildPid === null) throw new Error('unreachable');
+
+    process.kill(workerPid);
+
+    expect(
+      await waitFor(() => rig.supEvents.includes('worker_crashed')),
+      `events=${rig.supEvents.join(',')} host=${rig.hostEvents.map((e) => e.event).join(',')}`,
+    ).toBe(true);
+    expect(rig.supEvents).not.toContain('worker_custody_deadline');
+    expect(await waitDead(grandchildPid)).toBe(true);
+    expect(await waitFor(() => rig.hostEvents.some((e) => e.event === 'worker_terminated'))).toBe(true);
+    expect(await waitFor(() => rig.host.state() === 'ready', 40_000)).toBe(true);
+    expect(rig.host.generation()).not.toBe(firstGeneration);
+
+    await teardown(rig);
+  }, 180_000);
+
+  /**
+   * **G3 — the CONTROL, and the arm the whole block depends on.**
+   *
+   * §4.9's idle exit ends the worker deliberately. If that reached §4.10's remedy, idle exit
+   * would start a replacement — releasing the model allocation and immediately reacquiring
+   * it, the precise inversion of what §4.9 exists to do.
+   *
+   * Driven through the **real composition root**, because that is where the ordering lives:
+   * `runSupervisor` stops the supervisor, then the host, then writes the marker. A control
+   * that called `host.stop()` by hand would test the flag and not the sequence.
+   */
+  test.if(IS_WINDOWS)('CONTROL — an accepted idle exit is not an unexpected death', async () => {
+    const rig = makeRunRig('crash-control-idle', { mode: 'echo', idleShutdownMs: 1_500 });
+    expect(await awaitServing(rig)).toBe(true);
+
+    const started = workerLog(rig.dir).find((e) => e.event === 'started');
+    const workerPid = started === undefined ? null : (started.pid as number);
+    expect(workerPid).not.toBeNull();
+
+    // The idle exit runs to completion on its own — the arm never calls `stop()`.
+    const code = await rig.exit;
+    expect(code, 'a clean idle exit').toBe(EXIT_SUPERVISOR_CLEAN);
+
+    // The two facts that separate "accepted" from "unexpected".
+    expect(rig.supEvents).not.toContain('worker_crashed');
+    expect(rig.supEvents).not.toContain('worker_replacement_started');
+
+    // And exactly ONE worker ever existed. An arm asserting only the absent events would be
+    // satisfied by a replacement that started without emitting anything.
+    expect(workerLog(rig.dir).filter((e) => e.event === 'started').length).toBe(1);
+    if (workerPid !== null) expect(await waitDead(workerPid)).toBe(true);
+  }, 120_000);
+
+  /**
+   * **G4 — the crash route passes through DD-10's gate, not around it.**
+   *
+   * The one variable is `deathVerified`. G1 and G2 both terminate successfully, so neither can
+   * show that the *refusal* is evaluated on this route — a crash path that replaced
+   * unconditionally would pass both. This arm fires the notification the host raises and
+   * requires the supervisor to publish the condition and start **nothing**.
+   *
+   * It uses a stub rather than a real child deliberately: a real `terminateJob` on this host
+   * succeeds, so an unverified death is not producible from the platform, and DD-10's branch
+   * is only reachable by supplying the outcome. That is the same seam the deadline route's
+   * DD-10 control uses.
+   */
+  test.if(IS_WINDOWS)('CONTROL — an unverified death on the crash route starts nothing', async () => {
+    let ensureStartedCalls = 0;
+    const captured: { fire: (() => void) | null } = { fire: null };
+
+    const stub: WorkerHost = {
+      state: () => 'ready',
+      generation: () => 'c'.repeat(32),
+      executionProfile: () => PROFILE,
+      runtimeFacts: () => ({ nativeInferenceBuild: { resolution: 'manifest_resolved' } }),
+      ensureStarted: async () => { ensureStartedCalls += 1; },
+      // The host's notification, captured so the arm can raise it at a chosen instant.
+      onUnexpectedDeath: (handler) => { captured.fire = handler; },
+      dispatch: async () => ({ status: 'ok', vectors: [new Float32Array(768)] }),
+      terminate: async () => ({ terminated: true, deathVerified: false }),
+    };
+
+    const rig = await makeRig('crash-unverified', { mode: 'echo', workerOverride: stub });
+
+    // Arrival calibration: the supervisor must actually have registered, or "nothing was
+    // started" would be true for the trivial reason that nothing was ever notified.
+    expect(captured.fire, 'the supervisor must register a handler at construction').not.toBeNull();
+    captured.fire?.();
+
+    expect(rig.supEvents).toContain('worker_crashed');
+    expect(await waitFor(() => rig.supEvents.includes('worker_unavailable'))).toBe(true);
+    expect(rig.supEvents).not.toContain('worker_replacement_started');
+
+    await sleep(200);
+    expect(ensureStartedCalls, 'DD-10: an unverified death never licenses a replacement').toBe(0);
+    expect(rig.supervisor.health().state).toBe('draining');
+    expect(stub.state()).toBe('ready');
+    expect(rig.supervisor.terminalCondition()).toBeNull();
+
     await teardown(rig);
   }, 120_000);
 });

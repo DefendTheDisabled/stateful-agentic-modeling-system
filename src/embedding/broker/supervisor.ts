@@ -170,6 +170,28 @@ export interface WorkerHost {
   }): Promise<WorkerDispatchOutcome>;
   /** §4.10: terminate the worker tree by its inner job and verify every descendant dead. */
   terminate(): Promise<{ readonly terminated: boolean; readonly deathVerified: boolean }>;
+  /**
+   * §4.10's crash row — register the supervisor's handler for a worker death it did **not**
+   * cause. Called at most once per generation.
+   *
+   * **A push, because the alternative is the laziness §4.10 forbids.** A crashed worker's
+   * remedy is *"terminates the worker's process tree by its own inner job … verifies every
+   * descendant dead, and … performs the gated start into a **fresh** inner job"* — none of
+   * which the supervisor can do if it only learns of the death when the next request
+   * arrives. Through pass 12 that is exactly what happened: the host marked the generation
+   * dead, and a later {@link dispatch}'s `ensureStarted` quietly started a replacement. That
+   * deferral leaves the dead generation's **inner job undisposed**, so an orphaned grandchild
+   * outlives its parent unobserved; it never verifies descendant death, so DD-10's
+   * *"unverified death never licenses replacement"* is not evaluated at all; and because only
+   * {@link terminate} increments the host's replacement counter, a crash-loop consumes **none**
+   * of §4.10's bound. A supervisor that is never told cannot enforce any of the three.
+   *
+   * Required rather than optional on this interface, deliberately. An optional method lets a
+   * stub host silently never notify, and an arm written against that stub would pass while
+   * proving nothing — the shape §13.5.2 names. Required makes every implementer a compile
+   * error until it decides.
+   */
+  onUnexpectedDeath(handler: () => void): void;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -200,6 +222,14 @@ export type SupervisorDiagnostic =
   | 'endpoint_published'
   | 'endpoint_refused'
   | 'worker_custody_deadline'
+  /**
+   * §4.10's crash row: a worker died for a reason this supervisor did not cause. Kept
+   * distinct from `worker_custody_deadline` because the two arrive by different routes and
+   * only one of them is a *decision* this process made — an arm that could not tell them
+   * apart could not show that a crash reaches the same remedy rather than the deadline
+   * having fired.
+   */
+  | 'worker_crashed'
   | 'worker_failed'
   /** §4.10: a replacement generation was begun after a **verified** worker death. */
   | 'worker_replacement_started'
@@ -350,6 +380,18 @@ export class Supervisor {
   private dispatching = false;
 
   /**
+   * Re-entrancy guard on {@link declareWorkerDead} — §4.10's two routes into one remedy.
+   *
+   * The custody deadline and an unexpected death can both fire for the same worker (a wedged
+   * worker that is then killed from outside is the concrete case). Without this, the second
+   * caller runs {@link WorkerHost.terminate} against a `generationState` the first already
+   * nulled, gets `{terminated: false, deathVerified: false}` back, and publishes
+   * `worker_death_unverified` about a death the first caller **did** verify — turning a
+   * recoverable crash into a permanent unavailable condition.
+   */
+  private reaping = false;
+
+  /**
    * §4.10 / §4.11.6 — why this supervisor is not serving, when that outlives the window above.
    *
    * Local only. §4.4 forbids a distinguishing reason code reaching the peer, so the wire sees
@@ -395,6 +437,18 @@ export class Supervisor {
       foregroundRunBeforeBackground:
         config.foregroundRunBeforeBackground ?? QUEUE_FOREGROUND_RUN_BEFORE_BACKGROUND,
       chunkItemsFor: config.chunkItems ?? chunkItemsFor,
+    });
+
+    // §4.10's crash row. Registered in the constructor rather than in `start()` because a
+    // worker can only die once one exists, and the host is the thing that starts it — there
+    // is no window in which a registration made here is too early, and every window in which
+    // one made later is too late.
+    deps.worker.onUnexpectedDeath(() => {
+      this.emit('worker_crashed', null);
+      // Not awaited: this is a notification callback, and `declareWorkerDead` owns every
+      // failure path inside it. Awaiting would put the host's own exit handler on the hook
+      // for a model load.
+      void this.declareWorkerDead();
     });
   }
 
@@ -853,14 +907,42 @@ export class Supervisor {
   }
 
   /**
-   * Health goes `draining` **before** termination, not after.
+   * §4.10's remedy for a dead worker — **one sequence, reached by both of its routes.**
    *
-   * §4.4 requires a worker beyond its custody deadline to report `draining`, never `ready`,
-   * and §4.11.4 makes that the signal that lets the wedged case be seen without giving
-   * monitors licence to kill live supervisors. Publishing it after the kill would leave a
-   * window in which health still said `ready` about a worker already being terminated.
+   * The custody deadline (a hang this supervisor detected) and an unexpected death (a crash,
+   * an outside kill, a framing fatal) are different *events* with the **same** required
+   * behaviour, and §4.10 says so twice: the hang row ends *"verifies death, and proceeds as
+   * for a crash"*, and the crash row is *"terminates the worker's process tree by its own
+   * inner job … verifies every descendant dead, and, subject to the GPU posture below,
+   * performs the gated start into a fresh inner job with a fresh `workerGeneration`."*
+   *
+   * Sharing the body is therefore not a convenience — it is what makes the two rows one
+   * property. A separate crash path would have to re-derive inner-tree termination, the
+   * verified-descendant-death predicate, DD-10's refusal and the bound, and each of those is
+   * a place the two could silently diverge.
+   *
+   * **Termination is right even when the worker is already dead**, and that is the whole
+   * point of doing it by the *inner job*: the process may be gone while its descendants are
+   * not. The grandchild a worker spawned survives its parent, and only `terminateJob(inner)`
+   * followed by `readJobProcessIds` → zero both reaches it and *establishes* that it is gone.
+   *
+   * Health goes `draining` **before** termination, not after. §4.4 requires a worker beyond
+   * its custody deadline to report `draining`, never `ready`, and §4.11.4 makes that the
+   * signal that lets the wedged case be seen without giving monitors licence to kill live
+   * supervisors. Publishing it after the kill would leave a window in which health still said
+   * `ready` about a worker already being terminated.
    */
   private async declareWorkerDead(): Promise<void> {
+    if (this.reaping) return;
+    this.reaping = true;
+    try {
+      await this.reapAndReplace();
+    } finally {
+      this.reaping = false;
+    }
+  }
+
+  private async reapAndReplace(): Promise<void> {
     this.draining = true;
     const death = await this.deps.worker.terminate();
     this.emit('worker_failed', null);
