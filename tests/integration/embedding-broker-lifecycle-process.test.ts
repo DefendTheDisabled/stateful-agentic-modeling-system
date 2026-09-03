@@ -95,7 +95,19 @@ import {
   writeToken,
   type GpuPosture,
 } from '../../src/embedding/broker/failure-record.js';
-import { generateToken, type WorkerState } from '../../src/embedding/broker/protocol.js';
+import {
+  encodeResponseFrame,
+  FrameReader,
+  type DecodedFrame,
+} from '../../src/embedding/broker/framing.js';
+import {
+  encodeSuccessHeader,
+  encodeVectorPayload,
+  generateToken,
+  parseEmbeddingRequestBytes,
+  parseWorkerRelease,
+  type WorkerState,
+} from '../../src/embedding/broker/protocol.js';
 import {
   runSupervisor,
   Supervisor,
@@ -106,6 +118,7 @@ import {
 import { dispatch as workerDispatch, type ModelProvider } from '../../src/embedding/broker/worker.js';
 import {
   BrokerWorkerHost,
+  type SpawnedChild,
   type WorkerHostDiagnostic,
 } from '../../src/embedding/broker/worker-host.js';
 import { getEmbeddingRealmGuard } from '../../src/write/embedding-process-guard.js';
@@ -1892,7 +1905,9 @@ describe('§4.10 - terminate() settles outstanding host waiters (D-5)', () => {
  *    so the audit's *"validate its generation"* is not satisfiable for READY as written, and
  *    is recorded for the CP rather than faked here. Driving this path needs a live channel
  *    from a generation that has already been replaced, which the real fixture cannot produce:
- *    replacement terminates the inner job and closes the channel. **Not driven; disclosed.**
+ *    replacement terminates the inner job and closes the channel. **DRIVEN at pass 16C**, by
+ *    the fake-child rig below — the one place in this file where a real process would defeat
+ *    the arm rather than strengthen it.
  * 2. **Echo revalidation** (`workerGeneration !== generation.id`) covers a worker that echoes
  *    something it was not given. That is what this arm drives, through the real process, the
  *    real stdout pump and the real `FramedChannel` — not a fake child.
@@ -1967,4 +1982,374 @@ describe('§4.6 - a response echoing another generation is rejected (D-4)', () =
 
     await teardown(rig);
   }, 120_000);
+});
+
+/* ========================================================================= */
+/* D-4's SOURCE-SCOPING half — a fake child, because a real one cannot        */
+/* ========================================================================= */
+
+/**
+ * **The rejection a real process cannot reach, and why faking the child is the faithful
+ * instrument here rather than the convenient one.**
+ *
+ * `onWorkerFrame` has two independent rejections (see the D-4 block above). The *echo*
+ * rejection is driven through a real worker. The *source-scoping* rejection —
+ * `source !== generation` — needs a frame arriving on a **superseded generation's still-open
+ * channel**, and the real fixture cannot produce one: replacement terminates the inner job and
+ * the channel closes with it. Every real-process route to this branch destroys its own
+ * precondition.
+ *
+ * So the child is faked and **nothing else is**. The host is the real `BrokerWorkerHost`, the
+ * channel is the real `FramedChannel` over a real `ReadableStream`, the frames are built by
+ * the real `protocol.ts`/`framing.ts` encoders, and the generation ids are read back from the
+ * real `go` frames the host writes. What the fake supplies is exactly one thing production
+ * cannot be made to supply: a superseded generation whose channel is still open.
+ *
+ * ## Why this branch matters more than its size suggests
+ *
+ * It is **the only protection READY has.** The READY frame carries no generation at all — its
+ * key set is pinned to exactly `['canonicalProfile','executionProfile','runtimeFacts','status']`
+ * (`worker-host.ts:149`) — so the echo comparison below it cannot see a stale READY. Drop the
+ * source check and a dead generation's late READY overwrites the **live** generation's
+ * `profile`, `canonicalProfile` and `runtimeFacts`, which are what the supervisor advertises
+ * and what every subsequent dispatch carries. Silent, and correct-looking.
+ *
+ * ## The two rejections are NOT interchangeable, and arm 2 is what shows it
+ *
+ * Drop the source check and a stale *response* still gets rejected — by the echo comparison —
+ * but it reaches `onWorkerGone` on the way, **tearing down the live generation because a dead
+ * worker spoke late.** Same diagnostic name, opposite consequence. So these arms assert the
+ * *consequence* (the live generation survives and answers) and not merely the event, or a
+ * mutation that moved the rejection one clause down would pass them.
+ */
+
+/** The stale generation's model name — chosen to be impossible, so it cannot arrive by luck. */
+const STALE_MODEL = 'STALE-MODEL-FROM-A-SUPERSEDED-GENERATION';
+/** The fake supervisor's pid, distinct from every fake child's, so membership is decidable. */
+const FAKE_SUPERVISOR_PID = 40_000;
+
+/**
+ * A worker child under the arm's direct control: no process, no OS facility, no timing luck.
+ *
+ * `written` accumulates what the host sends, so the arm can read the `go` frame and learn the
+ * generation id the same way a real worker does — from the other side of the channel, never
+ * by asking the host what it thinks it did.
+ */
+class FakeChild {
+  readonly written: Uint8Array[] = [];
+  readonly stdout: ReadableStream<Uint8Array>;
+  readonly stderr: ReadableStream<Uint8Array>;
+  readonly exited: Promise<number>;
+  exitCode: number | null = null;
+  kills = 0;
+
+  private controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+  private settle: ((code: number) => void) | null = null;
+
+  readonly stdin = {
+    write: (chunk: Uint8Array): number => { this.written.push(chunk.slice()); return chunk.byteLength; },
+    flush: (): number => 0,
+    end: (): void => { /* the arm decides when `exited` settles */ },
+  };
+
+  constructor(readonly pid: number) {
+    this.stdout = new ReadableStream<Uint8Array>({ start: (c) => { this.controller = c; } });
+    this.stderr = new ReadableStream<Uint8Array>({ start: (c) => { c.close(); } });
+    this.exited = new Promise<number>((resolve) => { this.settle = resolve; });
+  }
+
+  /** Deliver bytes as if the worker had written them to stdout. */
+  emit(bytes: Uint8Array): void {
+    if (this.controller === null) throw new Error('fake child stdout never started');
+    this.controller.enqueue(bytes);
+  }
+
+  /** Settle `exited`. Teardown only — no arm depends on a fake child dying. */
+  finish(code: number): void {
+    this.exitCode = code;
+    this.settle?.(code);
+    this.settle = null;
+  }
+
+  kill(): void { this.kills += 1; }
+}
+
+/**
+ * A `CustodyBackend` whose unused methods THROW rather than return a plausible value.
+ *
+ * Same discipline as pass 15's `refusingLiveness()`: a throwing stub states that the path
+ * cannot reach the dependency, which is a stronger claim than a call count and a much stronger
+ * one than a stub that quietly returns `ok`. `isProcessAlive` in particular is reached only by
+ * `killChild` on a nesting failure — these arms have none, and if that ever changes the throw
+ * says so immediately instead of letting a fake liveness answer stand in for a real one.
+ */
+function refuse(method: string): never {
+  throw new Error(`stub CustodyBackend: ${method} must not be reached by this arm`);
+}
+
+/** Synthetic, brand-cast identities. The brand is a symbol, so the cast is the only route. */
+function fakeIdentity(processId: number): ProcessIdentity {
+  return { resourceKind: 'process-identity', processId, startToken: `start-${processId}` } as unknown as ProcessIdentity;
+}
+
+function stubCustodyBackend(): CustodyBackend {
+  return {
+    readProcessIdentity: async (processId: number) => ({ ok: true, value: fakeIdentity(processId) }),
+    adoptWorkerGeneration: async ({ processId }: { processId: number }) => ({
+      ok: true,
+      value: {
+        worker: fakeIdentity(processId),
+        ownership: { killOnOwnerRelease: 'verified' },
+        terminate: async () => ({ ok: true, value: undefined }),
+        dispose: async () => { /* the fake child's streams outlive it deliberately */ },
+      },
+    }),
+    // The worker is in its inner job; the supervisor is not. Both predicates are live, so a
+    // membership check that stopped discriminating would fail the start rather than pass it.
+    containsProcess: async (_tree: unknown, proc: ProcessIdentity) => ({
+      ok: true,
+      value: (proc as unknown as { processId: number }).processId !== FAKE_SUPERVISOR_PID,
+    }),
+    probeSupport: () => refuse('probeSupport'),
+    spawnCustodiedSupervisor: () => refuse('spawnCustodiedSupervisor'),
+    deriveTreeAddress: () => refuse('deriveTreeAddress'),
+    openTreeByAddress: () => refuse('openTreeByAddress'),
+    serializeIdentity: () => refuse('serializeIdentity'),
+    isProcessAlive: () => refuse('isProcessAlive'),
+    verifyRecordedIdentity: () => refuse('verifyRecordedIdentity'),
+    acquireElectionLease: () => refuse('acquireElectionLease'),
+    // One cast, at the boundary, rather than a dozen inside: the stub is structurally faithful
+    // for the three methods this path uses and deliberately hostile for the eight it does not.
+  } as unknown as CustodyBackend;
+}
+
+interface FakeRig {
+  readonly dir: string;
+  readonly host: BrokerWorkerHost;
+  readonly children: FakeChild[];
+  readonly events: Array<{ event: WorkerHostDiagnostic; detail?: string }>;
+}
+
+const fakeRigs: FakeRig[] = [];
+
+function makeFakeRig(name: string): FakeRig {
+  // A real scenario directory: `buildBrokerLaunchSpec` requires an existing absolute
+  // `workerEntry` and a verified working directory even though no process is ever created.
+  const { dir } = scaffoldScenario(name, { mode: 'echo' });
+  const children: FakeChild[] = [];
+  const events: Array<{ event: WorkerHostDiagnostic; detail?: string }> = [];
+  let nextPid = FAKE_SUPERVISOR_PID + 1;
+
+  const host = new BrokerWorkerHost(
+    {
+      workerEntry: join(dir, 'worker.mjs'),
+      workingDirectory: join(dir, 'run'),
+      cacheRoot: join(dir, 'cache'),
+      readyDeadlineMs: 15_000,
+      // No `environment` override: the production allowlist path runs and is inert here,
+      // because nothing is spawned. Convention 1 governs real children; this is not one.
+    },
+    {
+      custody: stubCustodyBackend(),
+      outerTree: null,
+      supervisorIdentity: fakeIdentity(FAKE_SUPERVISOR_PID),
+      nowMs: () => Date.now(),
+      diagnostic: (event, detail) => { events.push({ event, detail }); },
+      spawn: () => {
+        const child = new FakeChild(nextPid);
+        nextPid += 1;
+        children.push(child);
+        return child as unknown as SpawnedChild;
+      },
+    },
+  );
+
+  const rig: FakeRig = { dir, host, children, events };
+  fakeRigs.push(rig);
+  return rig;
+}
+
+/** Every supervisor→worker frame the host has written to this child, decoded by the real reader. */
+function requestFramesTo(child: FakeChild): DecodedFrame[] {
+  const reader = new FrameReader('request');
+  for (const chunk of child.written) reader.push(chunk);
+  const out: DecodedFrame[] = [];
+  for (;;) {
+    const frame = reader.next();
+    if (frame === null) break;
+    out.push(frame);
+  }
+  return out;
+}
+
+function readyFrame(canonical: string, profile: ComparedCore): Uint8Array {
+  return encodeResponseFrame(JSON.stringify({
+    status: 'ready',
+    executionProfile: profile,
+    canonicalProfile: canonical,
+    runtimeFacts: { nativeInferenceBuild: { resolution: 'manifest_resolved' } },
+  }));
+}
+
+function successFrame(requestId: string, generation: string): Uint8Array {
+  const vector = new Float32Array(768);
+  vector[0] = 1; // a genuine unit vector — §4.6's L2 contract is live on the accept path
+  return encodeResponseFrame(encodeSuccessHeader(requestId, generation, 1), encodeVectorPayload([vector]));
+}
+
+/** Start one generation and bring it to READY, returning its child and its REAL id. */
+async function startReadyGeneration(
+  rig: FakeRig,
+  canonical: string,
+  profile: ComparedCore,
+): Promise<{ child: FakeChild; generation: string }> {
+  const index = rig.children.length;
+  const started = rig.host.ensureStarted();
+
+  const appeared = await waitFor(() => rig.children.length > index);
+  expect(appeared, 'the host must have spawned a child').toBe(true);
+  const child = rig.children[index]!;
+
+  const released = await waitFor(() => requestFramesTo(child).length >= 1);
+  expect(released, 'the host must have written a `go` frame to this child').toBe(true);
+  const release = parseWorkerRelease(requestFramesTo(child)[0]!.json);
+  expect(release.ok, 'the first frame must be a well-formed `go`').toBe(true);
+  if (!release.ok) throw new Error('unreachable');
+
+  child.emit(readyFrame(canonical, profile));
+  await started;
+  return { child, generation: release.value.workerGeneration };
+}
+
+/** The request id the live child actually received, read from its own inbound frames. */
+async function awaitDispatchedRequestId(child: FakeChild, frameIndex: number): Promise<string> {
+  const arrived = await waitFor(() => requestFramesTo(child).length > frameIndex);
+  expect(arrived, 'the dispatch must reach the live child').toBe(true);
+  const parsed = parseEmbeddingRequestBytes(requestFramesTo(child)[frameIndex]!.jsonBytes);
+  expect(parsed.ok, 'the live child must receive a parseable request').toBe(true);
+  if (!parsed.ok) throw new Error('unreachable');
+  return parsed.value.requestId;
+}
+
+function staleRejections(rig: FakeRig): Array<{ event: WorkerHostDiagnostic; detail?: string }> {
+  return rig.events.filter((e) => e.event === 'stale_frame_rejected');
+}
+
+async function teardownFake(rig: FakeRig): Promise<void> {
+  for (const child of rig.children) child.finish(0);
+  try { await rig.host.stop(); } catch { /* already stopped */ }
+}
+
+describe('CP-063 §4.6 — a frame from a SUPERSEDED generation is rejected by source (D-4)', () => {
+  test.if(IS_WINDOWS)('a stale READY cannot re-profile the live generation', async () => {
+    const rig = makeFakeRig('d4-stale-ready');
+
+    const a = await startReadyGeneration(rig, 'CANON-A', PROFILE);
+    await rig.host.terminate();
+    const b = await startReadyGeneration(rig, 'CANON-B', PROFILE);
+
+    // The two generations really are distinct, and both are the pinned shape — otherwise
+    // "rejected because superseded" would be unfalsifiable.
+    expect(a.generation).toMatch(/^[0-9a-f]{32}$/u);
+    expect(b.generation).toMatch(/^[0-9a-f]{32}$/u);
+    expect(a.generation).not.toBe(b.generation);
+
+    const rejectionsBefore = staleRejections(rig).length;
+    const readiesBefore = rig.events.filter((e) => e.event === 'worker_ready').length;
+
+    // The superseded generation reports READY again, advertising a profile that never existed.
+    const staleProfile = { ...PROFILE, model: STALE_MODEL } as unknown as ComparedCore;
+    a.child.emit(readyFrame('CANON-STALE', staleProfile));
+
+    // ARRIVAL CALIBRATION: it was rejected, and it genuinely arrived to be rejected. Without
+    // this, "the profile did not change" is equally satisfied by a frame that never landed.
+    const rejected = await waitFor(() => staleRejections(rig).length > rejectionsBefore);
+    expect(rejected, 'the stale READY must arrive AND be rejected').toBe(true);
+    const last = staleRejections(rig).at(-1);
+    expect(last?.detail).toBe(`from=${a.generation} current=${b.generation}`);
+
+    // It was not treated as a READY for anyone.
+    expect(rig.events.filter((e) => e.event === 'worker_ready').length).toBe(readiesBefore);
+
+    // THE CONSEQUENCE, read from the far side of the channel rather than from host state:
+    // the live generation still dispatches under ITS OWN profile. Drop the source check and
+    // the stale READY overwrites it, and this is where that becomes visible.
+    const pending = rig.host.dispatch({ texts: ['x'], kind: 'document' });
+    const requestId = await awaitDispatchedRequestId(b.child, 1);
+    const dispatched = parseEmbeddingRequestBytes(requestFramesTo(b.child)[1]!.jsonBytes);
+    if (!dispatched.ok) throw new Error('unreachable');
+    expect(dispatched.value.executionProfile.model).toBe(PROFILE.model);
+    expect(dispatched.value.executionProfile.model).not.toBe(STALE_MODEL);
+
+    b.child.emit(successFrame(requestId, b.generation));
+    const outcome = await pending;
+    expect(outcome.status).toBe('ok');
+    expect(outcome.generation).toBe(b.generation);
+
+    await teardownFake(rig);
+  }, 60_000);
+
+  test.if(IS_WINDOWS)('a stale RESPONSE neither settles the live waiter nor kills the live generation', async () => {
+    const rig = makeFakeRig('d4-stale-response');
+
+    const a = await startReadyGeneration(rig, 'CANON-A', PROFILE);
+    await rig.host.terminate();
+    const b = await startReadyGeneration(rig, 'CANON-B', PROFILE);
+
+    const pending = rig.host.dispatch({ texts: ['x'], kind: 'document' });
+    // An array rather than a nullable local: a `let` written only inside a callback is narrowed
+    // to its initializer type at the read, which makes the assertion unwritable (the D-2 arm
+    // above hit exactly this). A push-only log has no narrowing to fight.
+    const settled: WorkerDispatchOutcome[] = [];
+    void pending.then((o) => { settled.push(o); });
+
+    const requestId = await awaitDispatchedRequestId(b.child, 1);
+    const rejectionsBefore = staleRejections(rig).length;
+
+    // The superseded generation answers the LIVE generation's request id, echoing its OWN id —
+    // a well-formed frame that would be accepted in every respect but its source.
+    a.child.emit(successFrame(requestId, a.generation));
+
+    const rejected = await waitFor(() => staleRejections(rig).length > rejectionsBefore);
+    expect(rejected, 'the stale response must arrive AND be rejected').toBe(true);
+    expect(staleRejections(rig).at(-1)?.detail).toBe(`from=${a.generation} current=${b.generation}`);
+
+    // THE DISCRIMINATOR BETWEEN THE TWO REJECTIONS. Without source scoping this frame still
+    // gets rejected — one clause lower, by the echo comparison — but that clause calls
+    // `onWorkerGone`, which resolves every waiter `worker_failed` and marks the LIVE
+    // generation dead. Same event name, opposite consequence. Asserting the event alone would
+    // pass either way; asserting that the waiter is still outstanding is what separates them.
+    await sleep(250);
+    expect(settled.length, 'a dead generation must not settle the live generation\'s work').toBe(0);
+
+    // And the live generation is still able to answer, which a torn-down one could not.
+    b.child.emit(successFrame(requestId, b.generation));
+    const outcome = await pending;
+    expect(outcome.status).toBe('ok');
+    expect(outcome.generation).toBe(b.generation);
+
+    await teardownFake(rig);
+  }, 60_000);
+
+  test.if(IS_WINDOWS)('CONTROL — the same READY and response from the CURRENT generation are accepted', async () => {
+    // The rig's own arrival calibration. Both arms above claim frames were REJECTED; that
+    // means nothing unless this rig can also produce frames that are ACCEPTED. Same fake
+    // child, same encoders, same channel — the only difference is that nothing superseded it.
+    const rig = makeFakeRig('d4-current-accepted');
+
+    const b = await startReadyGeneration(rig, 'CANON-B', PROFILE);
+    const pending = rig.host.dispatch({ texts: ['x'], kind: 'document' });
+    const requestId = await awaitDispatchedRequestId(b.child, 1);
+
+    b.child.emit(successFrame(requestId, b.generation));
+    const outcome = await pending;
+
+    expect(outcome.status).toBe('ok');
+    expect(outcome.generation).toBe(b.generation);
+    expect(staleRejections(rig).length, 'nothing was superseded, so nothing may be rejected').toBe(0);
+    // READY was accepted here, where the stale one above was not.
+    expect(rig.events.filter((e) => e.event === 'worker_ready').length).toBe(1);
+
+    await teardownFake(rig);
+  }, 60_000);
 });
