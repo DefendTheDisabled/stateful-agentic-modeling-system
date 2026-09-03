@@ -18,10 +18,15 @@
  *
  * ## What this file establishes, stated before the arms rather than implied by them
  *
- * - **§4.8 step 5 is NOT implemented, and a first request therefore cannot be served.**
- *   Measured, with a confusable control, in the first block. This is a *characterization*
- *   arm: it pins committed behaviour so the gap is visible to the §13.3 audit instead of
- *   living in prose, and it names the condition that must change.
+ * - **§4.8 step 5 — the eager worker start.** `runSupervisor` starts the worker at its own
+ *   start, under §4.11.6's posture gate, and a real client gets a vector. Measured with two
+ *   confusable controls in the first block: a worker that never reports READY refuses the
+ *   start and writes no marker, and a blocked posture refuses `webgpu` while CPU proceeds.
+ *
+ *   *This bullet used to say step 5 was NOT implemented and a first request could not be
+ *   served.* That was a characterization arm pinning a real gap; the gap was closed and the
+ *   block now establishes the opposite, so the declaration is corrected rather than left to
+ *   contradict the arms beneath it.
  * - **Row 17** — a wedged worker declared hung at the custody deadline: health `draining`,
  *   inner-tree termination, descendant death verified to the **grandchild**, outstanding work
  *   resolved `worker_failed`; with a slow-but-progressing control that survives the same

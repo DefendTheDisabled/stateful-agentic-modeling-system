@@ -505,7 +505,7 @@ export class BrokerWorkerHost implements WorkerHost {
   }
 
   /* ----------------------------------------------------------------------- */
-  /* §4.8 step 2 — start on first request, and only once                      */
+  /* §4.8 step 5 — started EAGERLY by the supervisor; converges on one start   */
   /* ----------------------------------------------------------------------- */
 
   /**

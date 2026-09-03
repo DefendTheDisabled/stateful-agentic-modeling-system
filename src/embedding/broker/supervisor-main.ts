@@ -71,7 +71,15 @@ if (import.meta.main) {
       process.exit(code);
     } catch (error) {
       // Diagnostics go to stderr. This process's stdout is not a protocol channel — unlike
-      // the worker's — but it is inherited by whoever spawned it, so it stays quiet anyway.
+      // the worker's — and it stays quiet regardless.
+      //
+      // **It is NOT inherited by whoever spawned it**, which this comment used to claim.
+      // §4.11.1a step 8 spawns the supervisor with `bInheritHandles = 0` and a zeroed
+      // `STARTUPINFOW`, so a spawned supervisor inherits no stdio at all and this write
+      // reaches nothing (evidence §29.9 item 17). Stderr is still the right destination —
+      // it is where an in-process or manually launched supervisor is observable — but the
+      // production observable surface is the client's availability events, the `R` records,
+      // custody membership and the vector, not this line.
       process.stderr.write(`supervisor: fatal: ${String(error)}\n`);
       process.exit(EXIT_SUPERVISOR_FATAL);
     }
