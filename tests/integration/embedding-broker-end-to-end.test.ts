@@ -59,7 +59,8 @@ import {
   readGenerations,
   readToken,
 } from '../../src/embedding/broker/failure-record.js';
-import { elect, type ElectionLock } from '../../src/embedding/broker/election.js';
+import { createElectionLiveness, elect, type ElectionLock } from '../../src/embedding/broker/election.js';
+import { PROTOCOL_VERSION } from '../../src/embedding/broker/protocol.js';
 import {
   buildSupervisorArgv,
   parseSupervisorArguments,
@@ -550,7 +551,7 @@ describe('CP-063 §4.3 — the concurrent-start race', () => {
    * `generationsOpened === 1` is the discriminator that matters — §4.11.5 increments it once
    * per issuance, under the lock, so two issuances cannot hide behind one surviving process.
    */
-  test.skipIf(!RUNNABLE)('both concurrent clients are served bitwise-correctly, and every supervisor is custodied', async () => {
+  test.skipIf(!RUNNABLE)('EXACTLY ONE supervisor serves both concurrent clients, each bitwise-correct', async () => {
     const dir = freshRuntimeDir('arm2-race');
     const gate = join(ROOT, 'arm2-race.gate');
 
@@ -605,23 +606,27 @@ describe('CP-063 §4.3 — the concurrent-start race', () => {
       + `B pid=${runB.result!.pid} avail=${JSON.stringify(runB.result!.availability)} `
       + `embedMs=${runB.result!.embedMs}`);
 
-    /* ---- the invariants that hold however the race lands -------------------------- */
+    /* ---- THE SINGLETON — asserted, not reported ----------------------------------- */
     //
-    // **The singleton is deliberately NOT asserted here, and that is a reported gap rather
-    // than a weakened arm.** Measured at pass 14: two clients released together both observe
-    // `no_supervisor`, both elect — serially under the lock — and **two live supervisors
-    // result**, each with its own worker and its own resident model. Both clients are served
-    // correctly, so the fork is invisible at the call site. §29 carries the full account; the
-    // structural cause is pinned deterministically by the `elect` arm below.
+    // **This is the assertion pass 14 could not make**, and the change that earned it is
+    // §4.11.5's under-lock liveness re-probe (Rev 39). Before it, two clients released
+    // together both observed `no_supervisor`, both elected — serially under the lock — and
+    // **two live supervisors resulted**, each with its own worker and its own resident model,
+    // both clients served bitwise-correctly, the fork invisible at the call site.
     //
-    // Asserting `supervisors.length === 1` here would be asserting a property the system does
-    // not have; asserting `=== 2` would be a characterization whose truth depends on whether
-    // B's discovery lands before A's `writeEndpoint`, which this harness cannot make
-    // deterministic. So this arm asserts what is true either way, and the deterministic arm
-    // below carries the divergence.
+    // The invariant is now structural rather than tuning-dependent. The loser of the race
+    // acquires the lease, re-probes the pair the winner published, finds a live or starting
+    // supervisor, and returns `lost_race` **without touching a record** — then attaches
+    // through §4.7's bounded wait, exactly as a client that had *found* a supervisor does.
+    //
+    // `generationsOpened === 1` is the sharper of the two: §4.11.5 increments it once per
+    // issuance under the lock, so a second issuance cannot hide behind a supervisor that
+    // happened to exit. `supervisors.length === 1` is what a user would notice — one resident
+    // model instead of two.
     expect(generations.status, 'a generations record exists').toBe('ok');
-    expect(opened, 'at least one generation was issued').toBeGreaterThanOrEqual(1);
-    expect(supervisors.length, 'at least one supervisor is serving').toBeGreaterThanOrEqual(1);
+    expect(opened, 'EXACTLY ONE generation was issued — the loser did not re-issue').toBe(1);
+    expect(supervisors.length,
+      `EXACTLY ONE supervisor is serving both clients — found ${JSON.stringify(membership)}`).toBe(1);
     for (const m of membership) {
       // Custody holds even when the singleton does not: a second supervisor is assigned into
       // the SAME outer job, because `createNamedJob` on an existing name opens the existing
@@ -646,30 +651,30 @@ describe('CP-063 §4.3 — the concurrent-start race', () => {
   }, 300_000);
 
   /**
-   * **The structural cause of the fork, pinned without processes and without timing.**
+   * **The singleton, pinned without processes and without timing — the repair of pass 14.**
    *
-   * The arm above cannot make the race deterministic: whether B's discovery lands before A's
-   * `writeEndpoint` is a genuine race, so a characterization asserted there would be flaky.
-   * This one asserts the same property directly on `elect`, where it is a straight-line fact.
+   * The process arm above cannot make the race deterministic: whether B's discovery lands
+   * before A's `writeEndpoint` is a genuine race. This one asserts the property directly on
+   * `elect`, where it is a straight-line fact, and it is what makes the arm above assertable
+   * at all rather than merely reported.
    *
-   * §4.11.5's issuance order — `clearSupervisorExit` → `removeGenerationPair` → token →
-   * endpoint → write-ahead → spawn (`election.ts:460-491`) — has **two gates and neither is a
-   * liveness check**: `electionBlock` (the failure bound) and §4.11.6's GPU posture. Nothing
-   * between acquiring the lock and issuing asks whether a supervisor is *already serving*.
+   * **What pass 14 measured here, and what changed.** §4.11.5's issuance order had *two gates
+   * and neither was a liveness check* — `electionBlock` (the failure bound) and §4.11.6's GPU
+   * posture. Nothing between acquiring the lock and issuing asked whether a supervisor was
+   * *already serving*, so a client that **waited** for the lock rather than losing the race
+   * became the next elector and rotated a live generation's pair out from under it. The
+   * singleton held only while `lockWaitMs` was shorter than the winner's lock hold —
+   * tuning-dependent, and the wrong way round, since a *shorter* wait made the system more
+   * correct. Two live supervisors resulted, each with its own resident model, both clients
+   * served bitwise-correctly, the fork invisible at the call site.
    *
-   * So a client that waits for the lock rather than losing the race becomes the next elector,
-   * and rotates a live generation's pair out from under it. The singleton therefore holds only
-   * while `lockWaitMs` is shorter than the winner's lock hold — a **tuning-dependent
-   * invariant, not a structural one**, and the wrong way round: a *shorter* lock wait makes
-   * the system more correct.
-   *
-   * **Reported, not repaired.** The remedy has real design space — refuse with `lost_race`,
-   * adopt the live generation, or tear the first one down — and each choice lands differently
-   * on §4.11.5's accounting, so it is the Principal's to make. §4.11.3 already owns the idiom
-   * (*"one final under-lock record re-probe before destructive repair"*); whether issuance
-   * gains the same is a CP decision. This arm fails loudly when it does.
+   * Rev 39's decision closes it with §4.11.3's own idiom — *"one final under-lock record
+   * re-probe"* — applied to issuance: acquiring the lease no longer implies the right to
+   * issue. **This arm drives the REAL `createElectionLiveness`**, not a canned verdict, so it
+   * exercises the composition the production client wires; only the two platform instruments
+   * are injected, exactly as `elect`'s lock and spawn always have been.
    */
-  test.skipIf(!IS_WINDOWS)('§4.11.5 issuance performs no under-lock re-probe — a live pair is rotated away', async () => {
+  test.skipIf(!IS_WINDOWS)('§4.11.5 issuance RE-PROBES under the lease — a live pair is left alone', async () => {
     const dir = join(ROOT, 'elect-reprobe');
     mkdirSync(dir, { recursive: true });
 
@@ -677,8 +682,29 @@ describe('CP-063 §4.3 — the concurrent-start race', () => {
     const lock: ElectionLock = {
       async tryAcquire() { return { release: async (): Promise<void> => { /* uncontended */ } }; },
     };
+    let probes = 0;
     const deps = {
       lock,
+      // The real composer. `treeLiveness` is `dead` throughout — deliberately, so the verdict
+      // can only come from the PROBE finding a proven peer. A composer that answered `alive`
+      // from the tree would pass this arm without ever probing.
+      liveness: createElectionLiveness({
+        treeLiveness: async (): Promise<'alive' | 'dead' | 'unavailable'> => 'dead',
+        probe: async () => {
+          probes += 1;
+          return {
+            status: 'healthy' as const,
+            health: {
+              protocolVersion: PROTOCOL_VERSION,
+              buildIdentity: 'sams-test-e2e',
+              workerGeneration: 'a'.repeat(32),
+              state: 'ready' as const,
+              executionProfile: null,
+              runtimeFacts: {},
+            },
+          };
+        },
+      }),
       spawn: async ({ endpoint }: { endpoint: string; runtimeDirectory: string }): Promise<void> => {
         spawned.push(endpoint);
       },
@@ -689,6 +715,7 @@ describe('CP-063 §4.3 — the concurrent-start race', () => {
 
     const first = await elect(request, deps);
     expect(first.status, 'the first election issues').toBe('elected');
+    expect(probes, 'a COLD `R` is answered from the paired read — no probe, no FFI').toBe(0);
     const afterFirst = readEndpoint(dir);
     expect(afterFirst.status).toBe('ok');
     if (afterFirst.status !== 'ok') throw new Error('unreachable');
@@ -703,19 +730,26 @@ describe('CP-063 §4.3 — the concurrent-start race', () => {
     const second = await elect(request, deps);
 
     expect(second.status,
-      'MEASURED DIVERGENCE — issuance proceeds; nothing re-probes the published pair').toBe('elected');
+      'the live pair is re-probed under the lease, and issuance is refused').toBe('lost_race');
+    if (second.status === 'lost_race') {
+      // The discriminator: `lost_race` is also what a client that never got the lock returns,
+      // and this client demonstrably HELD it (the lock above always grants).
+      expect(second.reason).toBe('supervisor_live');
+    }
+    expect(probes, 'the re-probe consulted the endpoint exactly once').toBe(1);
+
     const g2 = readGenerations(dir);
     expect(g2.status).toBe('ok');
     if (g2.status !== 'ok') throw new Error('unreachable');
-    expect(g2.record.generationsOpened, 'a second generation is opened').toBe(2);
+    expect(g2.record.generationsOpened, 'NO second generation is opened').toBe(1);
 
     const afterSecond = readEndpoint(dir);
     expect(afterSecond.status).toBe('ok');
     if (afterSecond.status !== 'ok') throw new Error('unreachable');
     expect(afterSecond.record.endpoint,
-      "the first generation's endpoint is rotated away — its supervisor is orphaned")
-      .not.toBe(afterFirst.record.endpoint);
-    expect(spawned.length, 'and a second supervisor is spawned').toBe(2);
+      "the live generation's endpoint is left in place — its supervisor is not orphaned")
+      .toBe(afterFirst.record.endpoint);
+    expect(spawned.length, 'and no second supervisor is spawned').toBe(1);
   });
 });
 

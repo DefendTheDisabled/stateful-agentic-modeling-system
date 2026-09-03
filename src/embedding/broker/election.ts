@@ -45,7 +45,8 @@
 
 import type { CustodyBackend } from './custody-backend.js';
 import { generateNonce, generateToken } from './protocol.js';
-import { runtimeDirectoryIdentity } from './discovery.js';
+import type { ProbeFn } from './discovery.js';
+import { runtimeDirectoryIdentity, withGenerationPair } from './discovery.js';
 import type { ExecutionProvider } from './execution-profile.js';
 import { buildBrokerLaunchSpec, ensureSafeWorkingDirectory } from './launch.js';
 import { buildSupervisorArgv } from './supervisor.js';
@@ -206,6 +207,143 @@ export function freshEndpointName(runtimeDirectory: string): string {
 }
 
 /* ------------------------------------------------------------------------- */
+/* The under-lock liveness re-probe (§4.11.3's idiom, applied to §4.11.5)      */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * §4.11.3's **three-valued** liveness vocabulary, applied to the *start* path.
+ *
+ * The CP states it for the monitor: *"obtain a **three-valued** tree-liveness result:
+ * `alive`, `dead` (verified), or `unavailable` — the last is the **unanswerable** state, not
+ * a synonym for death"*, and *"**never** collapse uncertainty into death or elect beside a
+ * possibly-live tree."* The same three values decide issuance here, and for the same reason:
+ * two live model owners is the failure, and it does not become acceptable because the second
+ * one arrived through the start path rather than through repair.
+ */
+export type SupervisorLiveness = 'alive' | 'dead' | 'unanswerable';
+
+export interface LivenessVerdict {
+  readonly liveness: SupervisorLiveness;
+  /**
+   * Why. Carried into `records_unusable.detail` behind {@link LIVENESS_UNANSWERABLE} on the
+   * refusal path, so *"the liveness question could not be answered"* stays distinguishable
+   * from *"the `generations` record is corrupt"* — the two share an outcome member but not a
+   * remedy, and a bare status would make an arm's pass evidence of neither in particular.
+   */
+  readonly detail: string;
+}
+
+/**
+ * The instrument {@link elect} consults under the lease, immediately before issuance.
+ *
+ * Injected for the reason the lock and the spawn are injected: the **decision** and the
+ * **platform primitive** fail differently, and a decision provable only through real process
+ * trees is a decision whose branches are mostly untested.
+ */
+export interface ElectionLiveness {
+  /** Is the supervisor recorded in `R` alive? Answered under the election lease. */
+  recordedSupervisor(runtimeDirectory: string): Promise<LivenessVerdict>;
+}
+
+/**
+ * The prefix an unanswerable verdict carries in `records_unusable.detail`.
+ *
+ * Exported so an arm can assert the refusal came from *this* path rather than from a
+ * malformed `generations` record — the two are the same outcome member, so a test that
+ * asserted only `status === 'records_unusable'` would be an assertion whose passing is not
+ * evidence of the property it names.
+ */
+export const LIVENESS_UNANSWERABLE = 'liveness unanswerable';
+
+/**
+ * The production {@link ElectionLiveness} — the monitor's own instruments, composed.
+ *
+ * ## Why this takes a structural `treeLiveness` rather than `MonitorTreeOps`
+ *
+ * `monitor.ts` imports this module (it hands `elect` its held lease for §4.11.3 step 4), so
+ * naming `MonitorTreeOps` here — even with `import type`, which is still an edge the purity
+ * walker traverses (evidence §23.4) — would make the two modules mutually importing. The
+ * parameter is the same shape `createCustodyTreeOps` returns, so the real instrument passes
+ * without adaptation and there is exactly one implementation of it.
+ *
+ * ## The composition rule, and which instrument decides what
+ *
+ * Neither instrument alone is sufficient, and they are combined so that **either** may
+ * establish life while **both** are required to establish death:
+ *
+ *   - A **proven, responsive** peer is alive whatever state it reports. §4.11.4:
+ *     *"A **mutually proven, responsive** endpoint is not repaired by a monitor."* `starting`
+ *     (a model load) and `draining` (§4.11.6's deliberate refusal) are both live model
+ *     owners; a client attaches and takes §4.7's bounded wait, which already discriminates
+ *     the two (`client.ts` `stillStarting`).
+ *   - An **unreachable or unproven** endpoint proves nothing on its own. On Windows the
+ *     kernel destroys a pipe on last handle close (§4.11.4), so `unreachable` is equally
+ *     consistent with *"the supervisor died"* and *"the supervisor has not bound yet"* — and
+ *     the second is exactly the losing side of the concurrent-start race. The tree is what
+ *     discriminates them.
+ *
+ * ## The cold start costs no tree call, and that is deliberate
+ *
+ * `client.ts` reaches an election only on `no_supervisor` — records **absent** — so the
+ * common path answers `dead` from the paired read alone, with no probe and no FFI.
+ *
+ * **A live tree with no records is therefore not detected here, and the residual is stated
+ * rather than hidden.** Consulting the tree on an absent pair was considered and rejected:
+ * §4.11.5's idle choreography removes the pair *before* the supervisor exits, so there is a
+ * real window in which records are absent and the tree is still alive, and refusing there
+ * would convert a legitimate cold start into a stall. The CP sanctions electing in exactly
+ * that window — *"A racing client observes `endpoint_vanished`; its next request … may
+ * execute Rev-38 element (e) and elect a successor."* The orphan state this leaves undetected
+ * is the one **this change removes at its source**: issuance no longer rotates a live
+ * generation's records away.
+ */
+export function createElectionLiveness(deps: {
+  /** {@link createCustodyTreeOps}'s `treeLiveness`, structurally. See above. */
+  readonly treeLiveness: (runtimeDirectory: string) => Promise<'alive' | 'dead' | 'unavailable'>;
+  /** One connect-and-handshake attempt — the same {@link ProbeFn} discovery uses. */
+  readonly probe: ProbeFn;
+  readonly verifyAcl?: AclVerifier;
+}): ElectionLiveness {
+  const fromTree = async (dir: string, why: string): Promise<LivenessVerdict> => {
+    const tree = await deps.treeLiveness(dir);
+    if (tree === 'alive') return { liveness: 'alive', detail: `${why}; tree alive` };
+    if (tree === 'dead') return { liveness: 'dead', detail: `${why}; tree dead` };
+    // NOT collapsed into `dead`. §4.11.3: the unanswerable state *"is not a synonym for
+    // death"*, and treating it as one is how a second live model owner gets elected.
+    return { liveness: 'unanswerable', detail: `${why}; tree liveness unavailable` };
+  };
+
+  return {
+    async recordedSupervisor(runtimeDirectory: string): Promise<LivenessVerdict> {
+      // A FRESH paired read under the lease, never the pair the caller's discovery used:
+      // the whole point is that an election may have published a pair since, and under the
+      // lock it cannot rotate again while we look. This is §4.11.3's stable snapshot.
+      const probed = await withGenerationPair(
+        runtimeDirectory,
+        async ({ token, endpoint }) => deps.probe(endpoint, token),
+        deps.verifyAcl,
+      );
+
+      if (!probed.ok) {
+        if (probed.read.status === 'absent') {
+          return { liveness: 'dead', detail: 'no generation records — cold start' };
+        }
+        // A torn or corrupt pair cannot be probed at all, so the tree is the only instrument
+        // left. §4.11.5 has the next lock holder clear such a pair unconditionally — but only
+        // once it is established that no supervisor is behind it.
+        return fromTree(runtimeDirectory, `records ${probed.read.detail}`);
+      }
+
+      const outcome = probed.value;
+      if (outcome.status === 'healthy' || outcome.status === 'not_ready') {
+        return { liveness: 'alive', detail: `peer proven, state ${outcome.health.state}` };
+      }
+      return fromTree(runtimeDirectory, `probe ${outcome.status}: ${outcome.detail}`);
+    },
+  };
+}
+
+/* ------------------------------------------------------------------------- */
 /* Outcomes                                                                   */
 /* ------------------------------------------------------------------------- */
 
@@ -231,10 +369,37 @@ export interface ElectedGeneration {
  */
 
 
+/**
+ * Why this caller is not the elector. **Both values mean the same thing to a client** — a
+ * supervisor is coming up, so wait bounded and attach (`client.ts` takes §4.7's bounded wait
+ * for `lost_race` exactly as it does for `started`) — and they are held apart because they
+ * are established by different evidence and a test that could not tell them apart would be
+ * unable to attribute its own pass.
+ */
+export type LostRaceReason =
+  /** The lease was not acquired within `lockWaitMs`. Another client is issuing right now. */
+  | 'lock_unavailable'
+  /**
+   * The lease WAS acquired, and the under-lock re-probe found the recorded supervisor alive
+   * or starting (§4.11.5). No record is touched: issuance never rotates a live generation's
+   * pair away from it.
+   */
+  | 'supervisor_live';
+
 export type ElectionOutcome =
   | ({ readonly status: 'elected' } & ElectedGeneration)
-  /** Another client holds the lock. §4.7: the caller waits bounded, then spends its ONE retry. */
-  | { readonly status: 'lost_race' }
+  /**
+   * Not the elector. §4.7: the caller waits bounded, then spends its ONE retry.
+   *
+   * **`reason` was added at pass 15 and the widening is the substance.** Through pass 14 this
+   * meant only *"another client holds the lock"*, and the gap that left is what forked the
+   * singleton: a client that **waited** for the lock rather than losing the race became the
+   * next elector and rotated a live generation's pair away, so the singleton held only while
+   * `lockWaitMs` was shorter than the winner's lock hold — tuning-dependent, and the wrong
+   * way round (a *shorter* wait made the system more correct). The second reason is the
+   * repair: acquiring the lease no longer implies the right to issue.
+   */
+  | { readonly status: 'lost_race'; readonly reason: LostRaceReason }
   /** §4.11.5's windowed bound, or its cooldown. Clients stop electing. */
   | { readonly status: 'blocked'; readonly reason: ElectionBlock }
   /** §4.11.6 — a GPU-profile worker may not be started without explicit user action. */
@@ -361,6 +526,16 @@ export function createSupervisorSpawn(
 
 export interface ElectionDependencies {
   readonly lock: ElectionLock;
+  /**
+   * §4.11.5's under-lock liveness re-probe. **Required, not optional**, and that is the whole
+   * of its enforcement: an optional dependency is one a future wiring site forgets, and the
+   * forgetting is silent — the system keeps working right up until two clients race, which is
+   * the one case the field exists for. Making it required turns that omission into a compile
+   * error at every construction site.
+   *
+   * Consulted **only when `elect` acquires the lease itself** — see {@link ElectionRequest.heldLock}.
+   */
+  readonly liveness: ElectionLiveness;
   readonly spawn: SpawnSupervisorFn;
   readonly failureBound: FailureBoundConfig;
   readonly nowMs: () => number;
@@ -395,6 +570,24 @@ export interface ElectionRequest {
    * When supplied, `elect` performs no acquisition and **no release**: the lock belongs to
    * its holder for the whole repair, exactly as §4.11.3 requires. Passing the lease rather
    * than re-taking it is what makes that structural instead of a rule someone must remember.
+   *
+   * ## It also suppresses the liveness re-probe, and the reason is §4.11.3's own sequence
+   *
+   * A caller that hands in a lease is, by construction, inside §4.11.3 — whose **steps 1-2**
+   * are precisely *"obtain a three-valued tree-liveness result"* and *"terminate … and verify
+   * every descendant dead"*. The precondition {@link ElectionDependencies.liveness} exists to
+   * establish is therefore already discharged, destructively, by the caller.
+   *
+   * **Re-asking is not free, and the cost falls the wrong way.** A monitor reaches step 4
+   * having just proven the tree dead; a second probe can only agree — or disagree
+   * transiently, because a terminated process's handles close asynchronously and the named
+   * job may outlive its last process by a moment. That transient reads as `alive`, which
+   * would return `lost_race` and start **no successor**, contradicting §4.11.3 step 4's
+   * *"elect and start exactly one successor."* The redundant check would convert a completed
+   * repair into a stall.
+   *
+   * The Principal's decision is scoped the same way — *"after `elect` **acquires** the
+   * election lease"* — and this is the one path where it does not.
    */
   readonly heldLock?: LockHandle;
 }
@@ -414,9 +607,43 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
 
   // A lock supplied by the caller is USED, never re-acquired — see `heldLock`.
   const handle = request.heldLock ?? await deps.lock.tryAcquire(dir, request.lockWaitMs);
-  if (handle === null) return { status: 'lost_race' };
+  if (handle === null) return { status: 'lost_race', reason: 'lock_unavailable' };
 
   try {
+    // ---- the under-lock liveness re-probe, BEFORE ANY issuance step ------------------
+    //
+    // §4.11.3 already owns this idiom for repair — *"one final under-lock record re-probe"*
+    // before anything destructive. Issuance is destructive too: it rotates `R/token` and
+    // `R/endpoint`, and doing that to a live generation orphans a supervisor that is holding
+    // a resident model and serving other clients.
+    //
+    // **It sits above the record read deliberately, not merely early.** Reconciliation reads
+    // `opened > closed` with no exit marker as an unclean prior death — which is exactly what
+    // a *live* supervisor's records look like from here. Running it first would count the
+    // winner of the race as a failure against §4.11.5's bound, and `electionBlock` would
+    // persist that count on its way to refusing. Nothing above this line has written
+    // anything, so a `lost_race` return leaves `R` byte-identical.
+    //
+    // Skipped on the handed-lease path — see `ElectionRequest.heldLock`.
+    if (request.heldLock === undefined) {
+      const verdict = await deps.liveness.recordedSupervisor(dir);
+
+      if (verdict.liveness === 'alive') {
+        // Attach, do not fork. The caller waits bounded for a starting supervisor and
+        // re-discovers the fresh pair (§4.7) — the same path a client that had *found* a
+        // supervisor takes, which is why this needs no new outcome member.
+        return { status: 'lost_race', reason: 'supervisor_live' };
+      }
+
+      if (verdict.liveness === 'unanswerable') {
+        // §4.11.3: *"never collapse uncertainty into death or elect beside a possibly-live
+        // tree."* Fails closed into §4.11.5's existing class; the prefix is what keeps this
+        // distinguishable from a corrupt `generations` record at the call site.
+        return { status: 'records_unusable', detail: `${LIVENESS_UNANSWERABLE}: ${verdict.detail}` };
+      }
+      // `dead` — verified. Fall through to the issuance path, unchanged.
+    }
+
     // ---- classify the prior generation, under the lock -------------------------------
     const generationsRead = readGenerations(dir, deps.verifyAcl);
     if (generationsRead.status === 'malformed') {

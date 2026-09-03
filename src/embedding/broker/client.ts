@@ -699,15 +699,26 @@ export class BrokerClient {
     if (override !== undefined) return override(request);
 
     try {
-      const [election, win32] = await Promise.all([
+      const [election, win32, monitor] = await Promise.all([
         import('./election.js'),
         import('./adapter-win32.js'),
+        // §4.11.5's under-lock re-probe uses the MONITOR's tree instrument, not a second
+        // implementation of it. `createCustodyTreeOps` disposes every handle it opens, which
+        // is what stops the probe becoming the thing that keeps the job object alive — a
+        // liveness check that reports `alive` because it is holding the tree open would make
+        // this gate permanently true and deadlock the singleton it protects.
+        import('./monitor.js'),
       ]);
 
       const custody = win32.createWindowsCustodyBackend();
       const outcome = await election.elect(request, {
         // One backend instance for both, so the lease and the spawn address the same tree.
         lock: election.createCustodyElectionLock(custody),
+        liveness: election.createElectionLiveness({
+          treeLiveness: (dir) => monitor.createCustodyTreeOps(custody).treeLiveness(dir),
+          probe: (endpoint, token) => this.probeForLiveness(endpoint, token),
+          verifyAcl: this.deps.verifyAcl,
+        }),
         spawn: election.createSupervisorSpawn(
           {
             supervisorEntry: config.supervisorEntry,
@@ -801,6 +812,39 @@ export class BrokerClient {
       this.failHandshake(connection, 'unreachable', (error as Error).message);
     }
 
+    return outcome;
+  }
+
+  /**
+   * §4.11.5's under-lock liveness probe — {@link BrokerClient.probe}, with what it opened
+   * released before the answer is returned.
+   *
+   * **The release is the whole point, and it mirrors `createCustodyTreeOps.treeLiveness`**,
+   * which disposes every job handle it opens for exactly the same reason: *"The monitor's own
+   * probe must not become the thing keeping the tree alive."* Here the hazard is the mirror
+   * image. {@link BrokerClient.probe} publishes `this.connection` **before** it writes flight
+   * 1, and a *successful* probe leaves that connection `ready` — while every failure path
+   * already drops. So an undropped success would be silently orphaned by the very next
+   * {@link BrokerClient.discoverOnce}, which assigns over `this.connection` without dropping
+   * its predecessor: one leaked socket and one leaked connection object per raced election,
+   * invisible to every assertion because the *answer* is correct either way.
+   *
+   * Releasing also keeps this call **side-effect-free from the client's perspective**, which
+   * is what makes it safe to run inside the election lease. A liveness check that mutated the
+   * connection the caller is about to establish would couple `elect`'s gate to the client's
+   * connection state, and the coupling would only bite on the race path — the one path with
+   * no deterministic test.
+   *
+   * The extra connect this costs is bounded and paid only when a pair is present under the
+   * lock, which in the client path is the race alone: `shouldAutoStart` fires on
+   * `no_supervisor`, and an absent pair is answered from the paired read with no probe at all.
+   * §4.3 requires a fresh paired read immediately before each connection attempt regardless,
+   * so reusing this socket would not have been correct without re-reading anyway.
+   */
+  private async probeForLiveness(endpoint: string, token: Uint8Array): Promise<ProbeOutcome> {
+    const outcome = await this.probe(endpoint, token);
+    const opened = this.connection;
+    if (opened !== null) this.drop(opened, 'lost');
     return outcome;
   }
 

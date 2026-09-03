@@ -85,6 +85,7 @@ import {
 import { enteredRepair, monitor, triage, type MonitorTreeOps } from '../../src/embedding/broker/monitor.js';
 import type { ProbeOutcome } from '../../src/embedding/broker/discovery.js';
 import type { ElectionLock, LockHandle } from '../../src/embedding/broker/election.js';
+import { refusingLiveness } from '../fixtures/broker-liveness-fixtures.js';
 import {
   WINDOWS_OVERRIDE_PRINCIPALS,
   createWindowsChannelAdapter,
@@ -1269,6 +1270,10 @@ function electionDeps(lock: ElectionLock, spawns: string[]) {
     },
     failureBound: { threshold: 5, windowMs: 600_000, cooldownMs: 300_000 },
     nowMs: () => Date.now(),
+    // Every `monitor()` arm below reaches `elect` through §4.11.3 step 4, which hands in its
+    // ALREADY-HELD lease — so §4.11.5's liveness re-probe must not run. This stub throws if
+    // it does, which is a stronger statement than a call count: the path cannot reach it.
+    liveness: refusingLiveness(),
   };
 }
 

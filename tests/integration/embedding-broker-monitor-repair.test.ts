@@ -53,6 +53,7 @@ import type { AclVerifier, FailureBoundConfig } from '../../src/embedding/broker
 import { createCustodyTreeOps, enteredRepair, monitor } from '../../src/embedding/broker/monitor.js';
 import type { HealthObject } from '../../src/embedding/broker/protocol.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
+import { deadLiveness, refusingLiveness } from '../fixtures/broker-liveness-fixtures.js';
 
 const IS_WINDOWS = process.platform === 'win32';
 const RUN_ID = `monrepair-${Date.now()}`;
@@ -278,7 +279,18 @@ async function startTree(tag: string): Promise<LiveTree> {
 
   const elected = await elect(
     { runtimeDirectory: dir, executionProvider: 'cpu', lockWaitMs: 5_000 },
-    { lock, spawn, failureBound: BOUND, nowMs: () => Date.now(), verifyAcl: permissiveAcl },
+    {
+      lock,
+      spawn,
+      failureBound: BOUND,
+      nowMs: () => Date.now(),
+      verifyAcl: permissiveAcl,
+      // This election acquires its OWN lease, so §4.11.5's re-probe does run. `dir` was just
+      // created, so the real composer would answer `dead` from the paired read alone (absent
+      // records, no probe, no tree call) — the stub is the same answer made deterministic,
+      // because this call is SETUP for the repair arms and a flaky setup would obscure them.
+      liveness: deadLiveness('monitor-repair: freshly created runtime directory'),
+    },
   );
   expect(elected.status).toBe('elected');
 
@@ -369,6 +381,12 @@ describe('CP-063 §9.1 item 12 — monitor terminates a hung supervisor tree for
           failureBound: BOUND,
           nowMs: () => Date.now(),
           verifyAcl: permissiveAcl,
+          // §4.11.3 step 4 hands `elect` the lease it already holds, so §4.11.5's liveness
+          // re-probe must not run here. This matters most in THIS file: the monitor has just
+          // terminated a real tree and verified descendant death, and a re-probe could read
+          // the named job as transiently `alive` while its last handle closes — returning
+          // `lost_race` and starting no successor at all.
+          liveness: refusingLiveness(),
         },
         verifyAcl: permissiveAcl,
       },
@@ -425,6 +443,12 @@ describe('CP-063 §9.1 item 12 — monitor terminates a hung supervisor tree for
           failureBound: BOUND,
           nowMs: () => Date.now(),
           verifyAcl: permissiveAcl,
+          // §4.11.3 step 4 hands `elect` the lease it already holds, so §4.11.5's liveness
+          // re-probe must not run here. This matters most in THIS file: the monitor has just
+          // terminated a real tree and verified descendant death, and a re-probe could read
+          // the named job as transiently `alive` while its last handle closes — returning
+          // `lost_race` and starting no successor at all.
+          liveness: refusingLiveness(),
         },
         verifyAcl: permissiveAcl,
       },

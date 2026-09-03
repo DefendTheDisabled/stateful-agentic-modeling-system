@@ -65,6 +65,7 @@ import {
 } from '../../src/embedding/broker/failure-record.js';
 import { BrokerQueue } from '../../src/embedding/broker/queue.js';
 import { waitForIdle, type IdleObservable } from '../../src/embedding/broker/supervisor.js';
+import { deadLiveness } from '../fixtures/broker-liveness-fixtures.js';
 
 let root: string;
 beforeAll(() => { root = mkdtempSync(join(tmpdir(), 'cp063-lifecycle-')); });
@@ -151,6 +152,13 @@ function harness(name: string, options: { spawnFails?: boolean } = {}): Harness 
       },
       failureBound: BOUND,
       nowMs: () => h.now,
+      // **The cross-generation arms elect repeatedly on ONE `R`, and they still issue every
+      // time — because `spawn` above is a stub and no supervisor process ever exists.** That
+      // is the honest verdict, not a convenience: §4.11.5's re-probe asks whether the
+      // RECORDED supervisor is alive, and here there has never been one. Were these spawns
+      // real, the second election would now correctly return `lost_race`, which is exactly
+      // the property `embedding-broker-end-to-end.test.ts` drives against real processes.
+      liveness: deadLiveness('lifecycle: spawn is a stub; no supervisor process exists'),
     },
   };
   return h;

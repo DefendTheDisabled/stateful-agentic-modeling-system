@@ -28,11 +28,18 @@ import { join } from 'node:path';
 
 import {
   type ElectionDependencies,
+  type ElectionLiveness,
   type ElectionLock,
+  type LockHandle,
+  type SupervisorLiveness,
+  LIVENESS_UNANSWERABLE,
+  createElectionLiveness,
   elect,
   electionLockName,
   freshEndpointName,
 } from '../../src/embedding/broker/election.js';
+import type { ProbeOutcome } from '../../src/embedding/broker/discovery.js';
+import { deadLiveness, refusingLiveness } from '../fixtures/broker-liveness-fixtures.js';
 import {
   ENDPOINT_FILE,
   GENERATIONS_FILE,
@@ -47,7 +54,7 @@ import {
   writeToken,
   initialGenerations,
 } from '../../src/embedding/broker/failure-record.js';
-import { TOKEN_BYTES } from '../../src/embedding/broker/protocol.js';
+import { PROTOCOL_VERSION, TOKEN_BYTES, type HealthObject } from '../../src/embedding/broker/protocol.js';
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'cp063-stage-a-election-')); });
@@ -58,6 +65,8 @@ const BOUND = { threshold: 3, windowMs: 60_000, cooldownMs: 30_000 };
 function harness(options: {
   acquires?: boolean;
   spawn?: (p: { endpoint: string; runtimeDirectory: string }) => Promise<void>;
+  /** §4.11.5's under-lock re-probe. Defaults to `dead` — see the note on `deps.liveness`. */
+  liveness?: ElectionLiveness;
 } = {}) {
   const events: string[] = [];
   const lock: ElectionLock = {
@@ -78,6 +87,11 @@ function harness(options: {
     },
     failureBound: BOUND,
     nowMs: () => 1_000_000,
+    // **`dead` is the honest default for this file, not a convenience.** Every arm here has
+    // a stub `spawn` that pushes a string, so no supervisor process has ever existed and
+    // §4.11.5's re-probe — which asks whether the RECORDED supervisor is alive — has nothing
+    // to find. The arms below override it to drive the other two verdicts.
+    liveness: options.liveness ?? deadLiveness('election: spawn is a stub; no supervisor exists'),
   };
   return { deps, events };
 }
@@ -376,5 +390,271 @@ describe('CP-063 §4.11.6 — GPU posture survives across generations', () => {
     const { deps } = harness();
     const r = await elect(req({ executionProvider: 'webgpu' }), deps);
     expect(r.status).toBe('elected');
+  });
+});
+
+/* ========================================================================= */
+/* §4.11.5 — the under-lock liveness re-probe (pass 15)                       */
+/* ========================================================================= */
+
+/**
+ * A canned verdict with a consultation counter.
+ *
+ * These arms are about what {@link elect} **does with** a verdict, so the verdict is injected
+ * rather than composed. How the verdict is *reached* from two instruments is the subject of
+ * the block after this one, where the instruments carry their own counters.
+ */
+function verdict(liveness: SupervisorLiveness, detail = 'fixture verdict') {
+  let calls = 0;
+  return {
+    calls: (): number => calls,
+    probe: {
+      async recordedSupervisor() { calls += 1; return { liveness, detail }; },
+    } satisfies ElectionLiveness,
+  };
+}
+
+/** Byte-level snapshot of exactly what §4.11.5 issuance rotates. */
+function recordBytes(): Record<string, string | null> {
+  const read = (f: string): string | null =>
+    (existsSync(join(dir, f)) ? readFileSync(join(dir, f), 'utf8') : null);
+  return {
+    token: read(TOKEN_FILE),
+    endpoint: read(ENDPOINT_FILE),
+    generations: read(GENERATIONS_FILE),
+  };
+}
+
+describe('CP-063 §4.11.5 — issuance re-probes liveness under the lease', () => {
+  test('(a) ALIVE under the lease → lost_race, and NOT ONE BYTE of `R` changes', async () => {
+    // A first, ordinary election publishes exactly what a live generation leaves behind:
+    // a well-formed pair belonging to an OPEN generation.
+    const first = await elect(req(), harness().deps);
+    expect(first.status).toBe('elected');
+    const before = recordBytes();
+
+    // This second client **acquires** the lease — it is the one that WAITED and won, which is
+    // precisely the case pass 14 measured forking the singleton. Under the lease it re-probes.
+    const live = verdict('alive', 'peer proven, state starting');
+    const h = harness({ liveness: live.probe });
+    const second = await elect(req(), h.deps);
+
+    expect(second.status).toBe('lost_race');
+    if (second.status === 'lost_race') {
+      // **The discriminator.** `lost_race` is also what a client that never got the lock
+      // returns, so without `reason` this arm would pass on the contention path and be an
+      // assertion whose passing is not evidence of the property it names.
+      expect(second.reason).toBe('supervisor_live');
+    }
+    expect(live.calls(), 'the re-probe ran exactly once').toBe(1);
+    expect(h.events, 'the lease WAS acquired — not the contention path').toContain(`acquire(${dir})`);
+    expect(h.events, 'and released').toContain('release');
+    expect(h.events, 'nothing was spawned').not.toContain('spawn');
+
+    // The whole point: issuance never rotates a LIVE generation's pair out from under it.
+    // Byte equality also covers `generationsOpened`, which must still read 1.
+    expect(recordBytes(), 'a live generation`s records are untouched').toEqual(before);
+  });
+
+  test('(b) verified DEAD → issuance proceeds, and the dead pair is replaced', async () => {
+    const first = await elect(req(), harness().deps);
+    expect(first.status).toBe('elected');
+    if (first.status !== 'elected') return;
+    const before = recordBytes();
+
+    const dead = verdict('dead', 'probe unreachable; tree dead');
+    const h = harness({ liveness: dead.probe });
+    const second = await elect(req(), h.deps);
+
+    expect(second.status).toBe('elected');
+    expect(dead.calls(), 'the re-probe ran').toBe(1);
+    expect(h.events, 'and a successor was spawned').toContain('spawn');
+    if (second.status === 'elected') {
+      expect(second.endpoint).not.toBe(first.endpoint);
+      expect(second.generationsOpened, 'the write-ahead still increments').toBe(2);
+    }
+    // §4.11.5's compare-and-remove then unconditional rotation, on the branch where it is
+    // correct: the dead generation's records are replaced, not merged with.
+    const after = recordBytes();
+    expect(after.token).not.toBe(before.token);
+    expect(after.endpoint).not.toBe(before.endpoint);
+  });
+
+  test('(c) UNANSWERABLE → refuse, no issuance, and the refusal NAMES the liveness path', async () => {
+    const first = await elect(req(), harness().deps);
+    expect(first.status).toBe('elected');
+    const before = recordBytes();
+
+    const unknown = verdict('unanswerable', 'tree liveness unavailable');
+    const h = harness({ liveness: unknown.probe });
+    const r = await elect(req(), h.deps);
+
+    expect(r.status).toBe('records_unusable');
+    if (r.status === 'records_unusable') {
+      // §4.11.3: *"never collapse uncertainty into death or elect beside a possibly-live
+      // tree."* The prefix separates this from a corrupt `generations` record, which shares
+      // the outcome member — the arm above (`a malformed generations does NOT reset the
+      // count`) reaches the SAME status by a completely different route.
+      expect(r.detail.startsWith(LIVENESS_UNANSWERABLE)).toBe(true);
+    }
+    expect(unknown.calls()).toBe(1);
+    expect(h.events, 'uncertainty must not spawn').not.toContain('spawn');
+    expect(recordBytes(), 'and must not rotate').toEqual(before);
+  });
+
+  test('the HANDED-LEASE path does not consult liveness AT ALL (§4.11.3 step 4)', async () => {
+    // §4.11.3 steps 1-2 have already established liveness destructively before step 4 hands
+    // the lease in. `refusingLiveness()` THROWS if consulted — a stronger statement than a
+    // call count, because it says the path cannot reach the dependency.
+    let releases = 0;
+    const held: LockHandle = { release: async (): Promise<void> => { releases += 1; } };
+
+    const h = harness({ liveness: refusingLiveness() });
+    const r = await elect(req({ heldLock: held }), h.deps);
+
+    expect(r.status, 'a consulted re-probe would have thrown').toBe('elected');
+    expect(h.events, 'a handed lease is never re-acquired').not.toContain(`acquire(${dir})`);
+    expect(releases, 'nor released by `elect` — the holder owns it').toBe(0);
+  });
+
+  test('CONTROL: the default harness liveness is `dead`, so every arm above still issues', async () => {
+    // Calibration for this whole block. If `deadLiveness` were silently returning something
+    // else, the pre-existing arms in this file would fail rather than these — this states the
+    // dependency once, here, so a future change to the fixture is attributable.
+    const h = harness({ liveness: deadLiveness('calibration') });
+    expect((await elect(req(), h.deps)).status).toBe('elected');
+    expect(h.events).toContain('spawn');
+  });
+});
+
+describe('CP-063 §4.11.5 — createElectionLiveness composes tree and probe', () => {
+  const health = (state: HealthObject['state']): HealthObject => ({
+    protocolVersion: PROTOCOL_VERSION,
+    buildIdentity: 'sams-test',
+    workerGeneration: 'a'.repeat(32),
+    state,
+    executionProfile: null,
+    runtimeFacts: state === 'ready' ? {} : null,
+  });
+
+  /** Both instruments, each counting its own consultations. */
+  function instruments(options: {
+    probe?: ProbeOutcome;
+    tree?: 'alive' | 'dead' | 'unavailable';
+  }) {
+    let probeCalls = 0;
+    let treeCalls = 0;
+    return {
+      probeCalls: (): number => probeCalls,
+      treeCalls: (): number => treeCalls,
+      liveness: createElectionLiveness({
+        probe: async (): Promise<ProbeOutcome> => {
+          probeCalls += 1;
+          return options.probe ?? { status: 'unreachable', detail: 'nothing listening' };
+        },
+        treeLiveness: async (): Promise<'alive' | 'dead' | 'unavailable'> => {
+          treeCalls += 1;
+          return options.tree ?? 'dead';
+        },
+      }),
+    };
+  }
+
+  /** Publish a well-formed pair — what a live generation leaves in `R`. */
+  function publishPair(): void {
+    writeToken(dir, new Uint8Array(TOKEN_BYTES).fill(7));
+    writeEndpoint(dir, freshEndpointName(dir));
+  }
+
+  test('an ABSENT pair is `dead` — and NEITHER instrument is consulted', async () => {
+    // This is the ordinary cold start, and it is the claim that the common client path costs
+    // no probe and no FFI: `shouldAutoStart` fires only on `no_supervisor`, i.e. absent
+    // records. The two zero counters are the whole assertion.
+    const i = instruments({ tree: 'alive', probe: { status: 'healthy', health: health('ready') } });
+    const v = await i.liveness.recordedSupervisor(dir);
+
+    expect(v.liveness).toBe('dead');
+    expect(i.probeCalls(), 'no probe on a cold start').toBe(0);
+    expect(i.treeCalls(), 'and no tree call either').toBe(0);
+    // Deliberately configured so BOTH instruments would have said `alive`: the verdict is
+    // reached from the paired read alone, not because the stubs happened to agree.
+  });
+
+  test('a PROVEN, RESPONSIVE peer is alive — whatever state it reports, and without the tree', async () => {
+    // §4.11.4: *"A mutually proven, responsive endpoint is not repaired by a monitor."*
+    for (const outcome of [
+      { status: 'healthy', health: health('ready') },
+      { status: 'not_ready', health: health('starting') },
+      { status: 'not_ready', health: health('draining') },
+    ] as const satisfies readonly ProbeOutcome[]) {
+      publishPair();
+      const i = instruments({ probe: outcome, tree: 'dead' });
+      const v = await i.liveness.recordedSupervisor(dir);
+
+      expect(v.liveness, `${outcome.status}/${outcome.health.state} is a live model owner`).toBe('alive');
+      expect(i.probeCalls()).toBe(1);
+      // The tree is configured `dead` and must NOT be reached — a proven peer settles it.
+      // This is what makes the verdict attributable to the probe rather than to agreement.
+      expect(i.treeCalls(), 'a proven peer needs no tree call').toBe(0);
+    }
+  });
+
+  test('UNREACHABLE + a live tree is ALIVE — this is the concurrent-start race', async () => {
+    // The load-bearing case. The winner has written its pair and spawned, but its supervisor
+    // has not bound its endpoint yet, so the probe finds nothing listening. On Windows the
+    // kernel destroys a pipe on last handle close (§4.11.4), so `unreachable` is equally
+    // consistent with "died" and "has not bound yet" — the TREE is what discriminates them.
+    publishPair();
+    const i = instruments({ tree: 'alive' });
+    const v = await i.liveness.recordedSupervisor(dir);
+
+    expect(v.liveness).toBe('alive');
+    expect(i.probeCalls()).toBe(1);
+    expect(i.treeCalls(), 'the tree was the discriminator').toBe(1);
+  });
+
+  test('CONFUSABLE NEGATIVE: unreachable + a dead tree is DEAD — crash recovery still works', async () => {
+    // Same probe result, opposite verdict. Without this the arm above would be satisfiable by
+    // a composer that answered `alive` for every unreachable endpoint, which would make crash
+    // recovery unreachable: an uncleanly dead supervisor could never be replaced.
+    publishPair();
+    const i = instruments({ tree: 'dead' });
+    const v = await i.liveness.recordedSupervisor(dir);
+
+    expect(v.liveness).toBe('dead');
+    expect(i.treeCalls()).toBe(1);
+  });
+
+  test('UNAVAILABLE tree is NOT collapsed into death', async () => {
+    // §4.11.3, exactly: the unanswerable state *"is not a synonym for death"*.
+    publishPair();
+    const i = instruments({ tree: 'unavailable' });
+    expect((await i.liveness.recordedSupervisor(dir)).liveness).toBe('unanswerable');
+  });
+
+  test('a PROOF FAILURE is not evidence of death — the tree decides', async () => {
+    // A squatter answering the recorded endpoint proves nothing about the supervisor. With a
+    // dead tree, issuance is correct and rotates a fresh randomized name away from it.
+    publishPair();
+    const squatted = instruments({ probe: { status: 'proof_failed', detail: 'bad proof_s' }, tree: 'dead' });
+    expect((await squatted.liveness.recordedSupervisor(dir)).liveness).toBe('dead');
+
+    // ...but with a LIVE tree the same squatter must not license issuance beside it.
+    publishPair();
+    const alive = instruments({ probe: { status: 'proof_failed', detail: 'bad proof_s' }, tree: 'alive' });
+    expect((await alive.liveness.recordedSupervisor(dir)).liveness).toBe('alive');
+  });
+
+  test('a TORN pair cannot be probed, so the tree is the only instrument left', async () => {
+    // §4.11.5's half-rotated state: endpoint present, token absent. It is `malformed`, not
+    // `absent` (evidence: `discovery.ts`), so it must NOT be read as a cold start — and it
+    // cannot be probed, because there is no `T` to prove with.
+    writeEndpoint(dir, freshEndpointName(dir));
+    const i = instruments({ tree: 'alive' });
+    const v = await i.liveness.recordedSupervisor(dir);
+
+    expect(v.liveness).toBe('alive');
+    expect(i.probeCalls(), 'a torn pair is unprobeable').toBe(0);
+    expect(i.treeCalls()).toBe(1);
   });
 });
