@@ -299,11 +299,17 @@ process.stdin.on('data', (chunk) => {
         v[0] = 1;
         return v;
       });
+      // D-4: the echoed generation is the ONLY field that differs from the happy path, so a
+      // rejection can be attributed to the echo revalidation and to nothing else. The bogus
+      // value is a WELL-FORMED 32-lowercase-hex generation on purpose — a malformed one would
+      // be refused by \`parseResponseHeader\` upstream and would test the parser instead of the
+      // comparison.
+      const echoed = mode === 'wronggen' ? 'b'.repeat(32) : generation;
       out(encodeResponseFrame(
-        encodeSuccessHeader(request.requestId, generation, vectors.length),
+        encodeSuccessHeader(request.requestId, echoed, vectors.length),
         encodeVectorPayload(vectors),
       ));
-      ev({ event: 'responded', index: dispatchIndex });
+      ev({ event: 'responded', index: dispatchIndex, echoed });
     };
 
     if (delayMs > 0) setTimeout(respond, delayMs); else respond();
@@ -1860,6 +1866,104 @@ describe('§4.10 - terminate() settles outstanding host waiters (D-5)', () => {
     ]);
     expect(outcome, 'terminate() must settle every outstanding waiter').not.toBe('HUNG');
     expect((outcome as WorkerDispatchOutcome).status).toBe('worker_failed');
+
+    await teardown(rig);
+  }, 120_000);
+});
+
+/**
+ * **§4.6's generation echo, actually revalidated (D-4).**
+ *
+ * The worker stamps every response — successes and failures alike — with the generation it
+ * was released under. Until pass 16 the host parsed that header and never compared the echo
+ * to the generation it belongs to, while the supervisor separately stamped the outward
+ * response with `worker.generation()` **at send time**. A response bearing another
+ * generation's id was therefore accepted *and relabelled as current* — the exact inverse of
+ * what the echo exists to do.
+ *
+ * ## What this arm can and cannot reach, stated rather than implied
+ *
+ * There are two independent rejections in `onWorkerFrame`, and they are not interchangeable:
+ *
+ * 1. **Source scoping** (`source !== generation`) covers a frame arriving on a *superseded
+ *    generation's channel*. It is the only protection READY has, because **the READY frame
+ *    carries no generation at all** — its key set is pinned to exactly
+ *    `['canonicalProfile','executionProfile','runtimeFacts','status']` (`worker-host.ts:149`),
+ *    so the audit's *"validate its generation"* is not satisfiable for READY as written, and
+ *    is recorded for the CP rather than faked here. Driving this path needs a live channel
+ *    from a generation that has already been replaced, which the real fixture cannot produce:
+ *    replacement terminates the inner job and closes the channel. **Not driven; disclosed.**
+ * 2. **Echo revalidation** (`workerGeneration !== generation.id`) covers a worker that echoes
+ *    something it was not given. That is what this arm drives, through the real process, the
+ *    real stdout pump and the real `FramedChannel` — not a fake child.
+ *
+ * The fixture changes exactly one field. Same request id, same vectors, same frame shape, a
+ * well-formed 32-hex generation that is simply not this one.
+ */
+describe('§4.6 - a response echoing another generation is rejected (D-4)', () => {
+  test.if(IS_WINDOWS)('a wrong-generation echo is refused and delivers no vector', async () => {
+    const rig = await makeRig('d4-wrong-generation', { mode: 'wronggen' });
+
+    // `makeRig` composes `Supervisor` + host by hand and does NOT eagerly start the worker —
+    // that is `runSupervisor`'s job (§4.8 step 5). So the generation does not exist until the
+    // first dispatch, and it is read from the FIXTURE's own `released` record afterwards
+    // rather than from the host: the host's view is what this arm is testing, and after the
+    // rejection `onWorkerGone` clears it anyway.
+    const outcome = await rig.host.dispatch({ texts: ['x'], kind: 'document' });
+
+    const log = workerLog(rig.dir);
+    const released = log.find((e) => e.event === 'released');
+    expect(released, 'the fixture must have been released with a generation').toBeDefined();
+    const live = String(released?.generation ?? '');
+    expect(live, 'the released generation must be the pinned 32-hex shape').toMatch(/^[0-9a-f]{32}$/u);
+
+    // ARRIVAL CALIBRATION. The fixture must genuinely have answered, or "no vector was
+    // delivered" is equally satisfied by a worker that never responded — which is a different
+    // fact wearing the same result.
+    const responded = log.filter((e) => e.event === 'responded');
+    expect(responded.length, 'the fixture must have written a response').toBe(1);
+    expect(responded[0]!.echoed, 'and it must have echoed the WRONG generation')
+      .toBe('b'.repeat(32));
+    // The two sides really are different, so the comparison under test is a live one.
+    expect(live).not.toBe('b'.repeat(32));
+
+    // The rejection is recorded, and names both sides of the comparison.
+    const stale = rig.hostEvents.filter((e) => e.event === 'stale_frame_rejected');
+    expect(stale.length, 'the echo mismatch must be recorded').toBe(1);
+    expect(stale[0]!.detail).toContain(`echo=${'b'.repeat(32)}`);
+    expect(stale[0]!.detail).toContain(`current=${live}`);
+
+    // And the consequence: no vector reaches the caller. A relabelling host would have
+    // returned `ok` here with 768 perfectly good floats from a worker it could not identify.
+    expect(outcome.status).not.toBe('ok');
+    expect(outcome.status).toBe('worker_failed');
+
+    await teardown(rig);
+  }, 120_000);
+
+  test.if(IS_WINDOWS)('CONTROL — the same fixture echoing correctly is accepted, and the outcome carries the PRODUCING generation', async () => {
+    // Two things at once, and both are needed. The confusable negative: an identical fixture
+    // differing only in the echoed field must succeed, or the arm above would be satisfied by
+    // any dispatch failure. And the relabelling half of D-4: `WorkerDispatchOutcome` now
+    // carries the generation that PRODUCED the result, rather than the supervisor stamping
+    // whatever is current at send time.
+    const rig = await makeRig('d4-right-generation', { mode: 'echo' });
+
+    const outcome = await rig.host.dispatch({ texts: ['x'], kind: 'document' });
+
+    const released = workerLog(rig.dir).find((e) => e.event === 'released');
+    expect(released, 'the fixture must have been released with a generation').toBeDefined();
+    const live = String(released?.generation ?? '');
+    expect(live).toMatch(/^[0-9a-f]{32}$/u);
+
+    expect(rig.hostEvents.filter((e) => e.event === 'stale_frame_rejected').length).toBe(0);
+    expect(outcome.status).toBe('ok');
+    // Not `toBeTruthy()`, and deliberately compared against the generation the WORKER records
+    // being released under rather than against host state: D-4's claim is that the outcome
+    // carries the generation that PRODUCED it, and sourcing the expectation from the other
+    // side of the channel is what makes that a real comparison rather than the host agreeing
+    // with itself.
+    expect(outcome.generation).toBe(live);
 
     await teardown(rig);
   }, 120_000);
