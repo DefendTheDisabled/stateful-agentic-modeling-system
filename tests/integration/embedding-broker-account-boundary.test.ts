@@ -646,6 +646,10 @@ function stubWorker(
     generation: () => GENERATION,
     executionProfile: () => PROFILE,
     runtimeFacts: () => ({ nativeInferenceBuild: { resolution: 'manifest_resolved' } }),
+    // This stub reports its state directly and owns no process, so there is nothing to
+    // start. Resolving immediately is the honest implementation rather than a stub of one:
+    // these arms exist to drive admission and the account chain with NO model process.
+    ensureStarted: async () => { /* already in `over.state ?? 'ready'` */ },
     dispatch: async ({ texts }) => {
       dispatched?.push([...texts]);
       return {

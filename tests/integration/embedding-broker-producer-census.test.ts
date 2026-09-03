@@ -249,6 +249,9 @@ function stubWorker(dispatched: Array<{ texts: string[]; kind: string }>): Worke
     generation: () => GENERATION,
     executionProfile: () => PROFILE,
     runtimeFacts: () => ({ nativeInferenceBuild: { resolution: 'manifest_resolved' } }),
+    // Nothing to start: this stub reports `ready` and owns no process. The census arms
+    // exercise §2.4's producers against a live verifier with no model process at all.
+    ensureStarted: async () => { /* already 'ready' */ },
     dispatch: async ({ texts, kind }) => {
       dispatched.push({ texts: [...texts], kind });
       return {

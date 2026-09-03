@@ -198,7 +198,27 @@ export interface WorkerHostConfig {
   /** §4.10's bounded replacement. Exceeding it publishes unavailable and stops replacing. */
   readonly replacementBound?: number;
   readonly custodyDeadlineMs?: number;
+  /**
+   * How long a channel close waits for `child.exited` before classifying the death
+   * **unverified** (§4.10). Defaults to {@link EXIT_CLASSIFICATION_GRACE_MS}.
+   *
+   * Exposed so both branches are drivable: a child that exits reaches its class, and a child
+   * whose exit never arrives reaches the third value. A grace that could only ever succeed
+   * would make "unverified" an unreachable state asserted by nothing.
+   */
+  readonly exitClassificationGraceMs?: number;
 }
+
+/**
+ * The window a channel close allows `child.exited` before the death is classed unverified.
+ *
+ * **A pin, not a measurement.** Pass 11 measured the ordering that makes it necessary —
+ * stdout's close beats `child.exited` **2/2** across exits 70 and 73 — but not the
+ * distribution of the gap. 250 ms is chosen to sit under §4.7's smallest client budget
+ * (`EMBEDDING_QUERY_TIMEOUT_MS` = 200 ms is already lost by the time a worker dies) while
+ * being orders of magnitude above an ordinary process-exit notification. Queued for Rev 39.
+ */
+const EXIT_CLASSIFICATION_GRACE_MS = 250;
 
 /** The process-creation seam. Production is `Bun.spawn`; a fixture substitutes to drive the
  *  fail-closed arms without needing a process that fails to be adoptable on demand. */
@@ -475,8 +495,17 @@ export class BrokerWorkerHost implements WorkerHost {
       id, child, custody,
       channel: new FramedChannel('response', source, sink, {
         onFrame: (frame) => { this.onWorkerFrame(frame); },
-        onFatal: (error: FramingError) => { this.onWorkerGone(`framing fatal: ${error.reason}`); },
-        onClose: () => { this.onWorkerGone('worker closed the channel'); },
+        // `generation` is referenced from inside its own initializer, which is safe because
+        // these callbacks cannot fire during construction: `FramedChannel` subscribes
+        // synchronously but emits nothing, and `source.start()` is called afterwards.
+        onFatal: (error: FramingError) => {
+          this.onWorkerGone(`framing fatal: ${error.reason}`, generation);
+        },
+        // **Not `onWorkerGone` directly, and the indirection is the fix.** See
+        // {@link onChannelClosed}: resolving here would settle every waiter with
+        // `'worker closed the channel'` before the exit code exists, which is what made
+        // §4.10's terminal class unreachable on the dispatch outcome.
+        onClose: () => { void this.onChannelClosed(generation); },
       }),
       profile: null, canonicalProfile: null, runtimeFacts: null,
       state: 'starting', dead: false, exitCode: null,
@@ -486,8 +515,11 @@ export class BrokerWorkerHost implements WorkerHost {
 
     void child.exited.then((code) => {
       generation.exitCode = code;
+      // The diagnostic is unconditional — it is a fact about THIS child whichever generation
+      // is current, and row 16's class assertion reads it. Only the waiter-resolving call
+      // below is generation-scoped.
       this.emit('worker_exited', `code=${code}`);
-      this.onWorkerGone(code === EXIT_TERMINAL_GUARD ? 'terminal_guard' : `exit ${code}`);
+      this.onWorkerGone(exitClassDetail(code), generation);
     });
 
     await generation.channel.send(encodeRequestFrameFor(encodeWorkerRelease(id)));
@@ -600,14 +632,78 @@ export class BrokerWorkerHost implements WorkerHost {
   }
 
   /**
+   * The channel closed — **classify by exit code before resolving waiters** (§4.10).
+   *
+   * ## The defect this exists to fix, measured rather than reasoned
+   *
+   * `onWorkerGone` is idempotent and first-caller-wins, and a dying worker closes its stdout
+   * *before* `child.exited` settles. Pass 11 measured that ordering **2/2** across exits 70
+   * and 73: both resolved every waiter with `'worker closed the channel'`, so the
+   * `EXIT_TERMINAL_GUARD` mapping in the exit handler was effectively unreachable on the
+   * dispatch outcome. §4.8a's obligation still held — outstanding work became `worker_failed`
+   * either way — but §4.10's GPU-posture branch leans on *which* death occurred, and that
+   * distinction survived only on the `worker_exited` diagnostic.
+   *
+   * ## Three-valued, because a bounded wait has three outcomes and not two
+   *
+   * Waiting for the exit code is only sound if not-arriving is itself an answer. A worker
+   * whose stdout closes and whose process never exits — wedged after closing, or a handle
+   * held open — must not hang every waiter until the client's budget expires. So the wait is
+   * bounded and its expiry produces a **distinct** class: `terminal_guard`, `exit N`, or
+   * unverified. Collapsing the third into `exit ?` would let an unobserved death read as an
+   * observed one, which is the shape §13.5.2 names — *a check that never ran is not a
+   * negative result.*
+   */
+  private async onChannelClosed(generation: Generation): Promise<void> {
+    // Already classified by the exit handler or by `terminate()`; nothing to add. Scoped to
+    // the generation whose channel closed, never to whatever is current by the time the
+    // grace expires — see {@link onWorkerGone}.
+    if (generation.dead) return;
+
+    const graceMs = this.config.exitClassificationGraceMs ?? EXIT_CLASSIFICATION_GRACE_MS;
+    const code = await Promise.race([
+      generation.child.exited,
+      new Promise<null>((resolve) => {
+        const timer = setTimeout(() => { resolve(null); }, graceMs);
+        (timer as unknown as { unref?: () => void }).unref?.();
+      }),
+    ]);
+
+    // The exit handler may have won the race and already resolved everything; re-check
+    // rather than resolving a second time with a staler answer.
+    if (generation.dead) return;
+    this.onWorkerGone(
+      code === null ? 'worker exit unverified' : exitClassDetail(code),
+      generation,
+    );
+  }
+
+  /**
    * The worker is gone, by any route: exit, framing fatal, or channel close.
    *
    * §4.8a: *"If the worker exits while requests are outstanding, the supervisor resolves
    * every one of them as `worker_failed` rather than waiting on a channel that will never
    * answer."* Idempotent, because all three routes can fire for one death.
    */
-  private onWorkerGone(detail: string): void {
+  private onWorkerGone(detail: string, source?: Generation): void {
     const generation = this.generationState;
+
+    // **A notification from a SUPERSEDED generation must not touch the live one.**
+    //
+    // Every route here fires asynchronously, and a terminated worker's `child.exited` can
+    // arrive *after* its replacement has been spawned. Without this guard that stale
+    // notification read `this.generationState` — by then the **new** generation — marked it
+    // dead, and rejected its in-flight `awaitReady`. The replacement therefore reported
+    // READY and then immediately failed to start, and `startReplacement` labelled the throw
+    // a bound exhaustion.
+    //
+    // It was unreachable until §4.10's replacement path existed at all, which is why a
+    // landed, mutation-checked file carried it: with no replacement, there was never a
+    // second generation for a stale notification to hit. Measured, not reasoned — the arm
+    // reported `deadlines=1 spawns=2 readies=2 boundReached=false unavailable=true`, which
+    // is only consistent with the replacement being killed by something other than the bound.
+    if (source !== undefined && source !== generation) return;
+
     if (generation !== null) {
       if (generation.dead) return;
       generation.dead = true;
@@ -692,7 +788,10 @@ export class BrokerWorkerHost implements WorkerHost {
     if (deathVerified) this.emit('worker_terminated', `generation=${generation.id}`);
     else this.emit('worker_death_unverified', result.failure.reason);
 
-    this.onWorkerGone('worker terminated at the custody deadline');
+    // Scoped like every other route. `generation.dead` is already true above, so this
+    // early-returns today and behaviour is unchanged — the scoping guards a future
+    // reordering rather than fixing a live path here.
+    this.onWorkerGone('worker terminated at the custody deadline', generation);
     await generation.custody.dispose();
     this.generationState = null;
     this.replacements += 1;
@@ -724,6 +823,18 @@ export class BrokerWorkerHost implements WorkerHost {
 /* ------------------------------------------------------------------------- */
 /* Helpers                                                                    */
 /* ------------------------------------------------------------------------- */
+
+/**
+ * Map a worker exit code to the class §4.10 branches on.
+ *
+ * **One function, both routes.** The exit handler and {@link BrokerWorkerHost.onChannelClosed}
+ * must agree about what code 70 means; two copies of a ternary is exactly how they would
+ * stop agreeing after a later edit touches one of them. `EXIT_TERMINAL_GUARD`'s **class**,
+ * not the incidental number, is what §4.8a makes the contract.
+ */
+function exitClassDetail(code: number): string {
+  return code === EXIT_TERMINAL_GUARD ? 'terminal_guard' : `exit ${code}`;
+}
 
 /**
  * `Bun.spawn` with piped stdio — the transport A1 proved bitwise (§4.8a, evidence §12).

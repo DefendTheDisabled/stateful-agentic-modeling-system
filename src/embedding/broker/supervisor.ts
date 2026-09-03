@@ -83,15 +83,16 @@ import {
   SUPERVISOR_IDLE_SHUTDOWN_MS,
   chunkItemsFor,
 } from './constants.js';
-import type { CustodyBackend } from './custody-backend.js';
-import type { ComparedCore } from './execution-profile.js';
+import type { CustodyBackend, TreeAddress } from './custody-backend.js';
+import type { ComparedCore, ExecutionProvider } from './execution-profile.js';
 import {
+  readGenerations,
   readToken,
   removeGenerationPairIfMatches,
   tokenBytes,
   writeSupervisorExit,
 } from './failure-record.js';
-import type { AclVerifier } from './failure-record.js';
+import type { AclVerifier, ExitClass, GpuPosture } from './failure-record.js';
 import { FramingError } from './framing.js';
 import { safeWorkingDirectoryFor } from './launch.js';
 import {
@@ -119,7 +120,7 @@ import {
   recoverRequestId,
   verifyProof,
 } from './protocol.js';
-import { BrokerWorkerHost } from './worker-host.js';
+import { BrokerWorkerHost, type WorkerHostDiagnosticSink } from './worker-host.js';
 import { FramedChannel, type ReadableByteSource } from './worker-transport.js';
 import type { ByteSink } from './framing.js';
 
@@ -147,6 +148,22 @@ export interface WorkerHost {
   generation(): string | null;
   executionProfile(): ComparedCore | null;
   runtimeFacts(): unknown | null;
+  /**
+   * Start a worker generation, or return once one is already ready (§4.8 step 5, §4.10).
+   *
+   * **On the interface because the supervisor now owns the start.** Through pass 11 the only
+   * caller was {@link BrokerWorkerHost.dispatch}'s own `ensureStarted`, and that made the
+   * start unreachable: `state()` is `'starting'` until a generation exists, a request is
+   * refused `unavailable` unless health is `ready`, and a client sends no text unless
+   * `ready` — so no request was ever admitted, no dispatch ever occurred, and the deferred
+   * start was never reached (evidence §26.1, measured with a confusable control).
+   *
+   * §4.8 step 5 assigns the start to the supervisor process, and §4.10 assigns it the
+   * **replacement** after a verified worker death. Both need to say "start one" to the thing
+   * they hold, so it belongs in the supervisor's view of its worker rather than hidden
+   * inside a dispatch.
+   */
+  ensureStarted(): Promise<void>;
   dispatch(params: {
     readonly texts: readonly string[];
     readonly kind: RequestKind;
@@ -183,7 +200,16 @@ export type SupervisorDiagnostic =
   | 'endpoint_published'
   | 'endpoint_refused'
   | 'worker_custody_deadline'
-  | 'worker_failed';
+  | 'worker_failed'
+  /** §4.10: a replacement generation was begun after a **verified** worker death. */
+  | 'worker_replacement_started'
+  /**
+   * §4.10 / §4.11.6: the supervisor will not (or may no longer) run a worker, and health
+   * therefore publishes the unavailable condition. Content-free like the rest — the reason
+   * is a local field, never a wire fact, because §4.4 forbids a distinguishing reason code
+   * reaching the peer.
+   */
+  | 'worker_unavailable';
 
 export type DiagnosticSink = (event: SupervisorDiagnostic, connectionId: string | null) => void;
 
@@ -229,6 +255,23 @@ export type StartRefusal =
   /** `R/token` absent, truncated, malformed, stale-schema or overbroad (§4.11.5). */
   | 'token_record_unusable'
   | 'endpoint_bind_failed';
+
+/**
+ * Why a supervisor publishes the unavailable condition rather than a worker state (§4.10).
+ *
+ * All three are **non-ready**, and the wire cannot tell them apart — health reports
+ * `draining` for every one. They differ in what this process does next:
+ *
+ * | Condition | §4.10 / §4.11.6 says | Consequence here |
+ * |---|---|---|
+ * | `gpu_posture` | *"publishes `starting` and then the unavailable condition, and does not spawn a GPU-profile worker"* | stay up, serve health, idle-exit normally |
+ * | `worker_death_unverified` | *"unverified death or custody never licenses replacement"* (DD-10) | stay up; §4.11.3's monitor repairs the tree from outside, which §4.11.4 makes possible precisely because health is not `ready` |
+ * | `failure_bound_reached` | *"stops replacing, publishes the unavailable condition, and exits"* | resolve {@link whenTerminal}; the composition root writes §4.11.5's record and exits |
+ */
+export type UnavailableCondition =
+  | 'gpu_posture'
+  | 'worker_death_unverified'
+  | 'failure_bound_reached';
 
 /* ------------------------------------------------------------------------- */
 /* Per-connection state                                                       */
@@ -289,8 +332,47 @@ export class Supervisor {
   private readonly connections = new Map<string, Connection>();
   private readonly parentTexts = new Map<string, ParentText>();
 
+  /**
+   * §4.10's custody-deadline **window**, not a latch.
+   *
+   * True only between the deadline firing and {@link WorkerHost.terminate} returning. Through
+   * pass 11 it was set at the deadline and **never reset** (evidence §26.3), so one wedged
+   * dispatch made the supervisor permanently `draining`: every later request was refused
+   * `unavailable`, {@link pump} returned at its first line forever, and **no replacement
+   * generation was ever started** — where §4.10 requires the wedged case to *"proceed as for
+   * a crash"*, i.e. the gated start into a fresh inner job.
+   *
+   * A condition that must **persist** past the window is {@link unavailableCondition}, which
+   * health reads separately. Keeping the two apart is what makes "never a permanent
+   * `draining`" a property of this field rather than a comment about it.
+   */
   private draining = false;
   private dispatching = false;
+
+  /**
+   * §4.10 / §4.11.6 — why this supervisor is not serving, when that outlives the window above.
+   *
+   * Local only. §4.4 forbids a distinguishing reason code reaching the peer, so the wire sees
+   * health `draining` and nothing else; this field exists so the process itself can act on
+   * the distinction — `failure_bound_reached` is an exit, the other two are not.
+   */
+  private unavailableCondition: UnavailableCondition | null = null;
+
+  /**
+   * Set when §4.10's *"stops replacing, publishes the unavailable condition, **and exits**"*
+   * is reached, and resolved through {@link whenTerminal} so the composition root can leave
+   * its idle wait without {@link waitForIdle} growing a third fact.
+   *
+   * **Declaration order is load-bearing.** `terminalResolve` must be declared *before*
+   * `terminalPromise`, because the promise executor runs synchronously during field
+   * initialization and assigns it; a later `= null` initializer would overwrite the resolver
+   * and the promise would never settle.
+   */
+  private terminalExitClass: ExitClass | null = null;
+  private terminalResolve: (() => void) | null = null;
+  private readonly terminalPromise: Promise<void> = new Promise<void>((resolve) => {
+    this.terminalResolve = resolve;
+  });
 
   /**
    * When this supervisor last ACCEPTED a dispatch (§4.9 idle, Rev 38).
@@ -377,10 +459,19 @@ export class Supervisor {
     this.zeroToken();
   }
 
-  /** The post-proof health object of §4.4 flight 4. `state` is the supervisor's view of its
-   *  worker; a worker past its custody deadline reports `draining`, never `ready` (§4.10). */
+  /**
+   * The post-proof health object of §4.4 flight 4. `state` is the supervisor's view of its
+   * worker; a worker past its custody deadline reports `draining`, never `ready` (§4.10).
+   *
+   * **Two independent sources of non-ready, deliberately not merged into one flag.**
+   * {@link draining} is the custody-deadline *window*; {@link unavailableCondition} is a
+   * condition that outlives it. Both render as `draining` on the wire — §4.4 permits no
+   * distinguishing reason code — but only the second survives the terminate, and collapsing
+   * them is exactly how pass 11's permanent-`draining` defect arose.
+   */
   health(): HealthObject {
-    const state: WorkerState = this.draining ? 'draining' : this.deps.worker.state();
+    const notServing = this.draining || this.unavailableCondition !== null;
+    const state: WorkerState = notServing ? 'draining' : this.deps.worker.state();
     const ready = state === 'ready';
     return {
       protocolVersion: PROTOCOL_VERSION,
@@ -773,15 +864,106 @@ export class Supervisor {
     this.draining = true;
     const death = await this.deps.worker.terminate();
     this.emit('worker_failed', null);
-    // DD-10: if death cannot be verified, no replacement is spawned. Replacement is §4.10's
-    // decision and is not taken here; what this module owes is that outstanding work is
-    // resolved rather than left awaiting a channel that will never answer (§4.8a).
-    void death;
     for (const connection of this.connections.values()) {
       for (const settled of this.queue.failConnection(connection.id, 'worker_failed')) {
         await this.settle(settled);
       }
     }
+
+    // **The window closes on the terminate result, whichever way it went.** §4.10 bounds
+    // `draining` by *verified descendant death*; what must persist past an unverified one is
+    // a condition, not this flag (see {@link draining}). Resetting here — rather than only on
+    // the success branch — is what makes the flag a window in every path.
+    this.draining = false;
+
+    // DD-10: *"unverified death or custody never licenses replacement."* Publishing the
+    // condition rather than silently sitting at `starting` is what keeps §4.11.4's monitor
+    // able to see a supervisor that needs external repair: a `ready` or `starting` peer is
+    // one §4.11.4 forbids repairing.
+    if (!death.deathVerified) {
+      this.publishUnavailable('worker_death_unverified');
+      return;
+    }
+
+    // §4.10: *"proceeds as for a crash"* — the gated start into a fresh inner job.
+    //
+    // **Not awaited, deliberately.** This runs inside {@link pump}'s `try`, which holds
+    // `dispatching` until it returns; awaiting a model load here would pin that flag for the
+    // whole start and delay the pump's restart afterwards. {@link startReplacement} owns its
+    // own failure path, so nothing escapes.
+    void this.startReplacement();
+  }
+
+  /**
+   * Start a replacement generation after a verified death (§4.10).
+   *
+   * The **within-a-supervisor** half of §4.10's bound lives in the host, which counts
+   * replacements and refuses past its limit; the **across-supervisors** half is §4.11.5's
+   * `failure_bound_reached` record, written by the composition root when this resolves
+   * {@link whenTerminal}.
+   *
+   * **§4.10's GPU-posture condition on replacement is not evaluated here, and that is exact
+   * rather than an omission.** The posture gate runs at the supervisor's own start
+   * ({@link runSupervisor}), and Stage A starts exactly one profile: `worker.ts` constructs
+   * `new NomicEmbeddingProvider('cpu')`. So every worker that can die here died on a CPU
+   * profile, which §4.10 replaces *"under the ordinary bounded rule"*. A Stage-B build that
+   * can start a GPU profile must gate this call too; recorded for Rev 39 rather than
+   * pre-built against a profile that cannot occur.
+   */
+  private async startReplacement(): Promise<void> {
+    this.emit('worker_replacement_started', null);
+    try {
+      await this.deps.worker.ensureStarted();
+    } catch {
+      // §4.10, repeated worker failure: *"the supervisor stops replacing, publishes the
+      // unavailable condition, and exits."* The error's text is deliberately not carried —
+      // §9.1 item 10 puts raw errors in the never-log set.
+      this.publishUnavailable('failure_bound_reached');
+      return;
+    }
+    // Work admitted while the replacement was starting has been sitting in the queue.
+    void this.pump();
+  }
+
+  /**
+   * Publish the unavailable condition (§4.10, §4.11.6). Idempotent, and first reason wins.
+   *
+   * First-wins rather than last-wins because the first is always the more specific: a
+   * supervisor that gave up on the bound and *then* failed to verify a death is
+   * `failure_bound_reached`, and re-labelling it would erase the class §4.11.5's record needs.
+   */
+  private publishUnavailable(reason: UnavailableCondition): void {
+    if (this.unavailableCondition !== null) return;
+    this.unavailableCondition = reason;
+    this.emit('worker_unavailable', null);
+    if (reason === 'failure_bound_reached') {
+      this.terminalExitClass = 'failure_bound_reached';
+      this.terminalResolve?.();
+      this.terminalResolve = null;
+    }
+  }
+
+  /**
+   * §4.11.6: refuse to start a worker under a blocked GPU posture.
+   *
+   * Called by the composition root, which owns the posture read because `R/generations` is
+   * written by the **election-lock holder** (§4.11.5) and this process does not hold that
+   * lock. The supervisor stays up and keeps answering health: §4.11.6 requires the successor
+   * to publish *"`starting` and then the unavailable condition"*, and a supervisor that
+   * exited instead would leave `no_supervisor`, which is an invitation to elect again.
+   */
+  refuseWorkerStart(): void {
+    this.publishUnavailable('gpu_posture');
+  }
+
+  /** §4.10's *"and exits"*: the exit class §4.11.5's record must carry, or null. */
+  terminalCondition(): ExitClass | null {
+    return this.terminalExitClass;
+  }
+
+  /** Resolves once {@link terminalCondition} is set. Never rejects; may never resolve. */
+  whenTerminal(): Promise<void> {
+    return this.terminalPromise;
   }
 
   /* ----------------------------------------------------------------------- */
@@ -1024,6 +1206,52 @@ export interface RunSupervisorOptions {
   readonly nowMs?: () => number;
   /** Test seam: resolves when the caller wants the idle loop abandoned. */
   readonly stopSignal?: Promise<void>;
+  /**
+   * §4.11.6 — the profile this supervisor would start.
+   *
+   * **Stage A is `cpu` by construction and this defaults accordingly**: `worker.ts`
+   * constructs `new NomicEmbeddingProvider('cpu')`, and no argv flag carries a provider, so
+   * a spawned production supervisor is always the CPU case. The option exists because the
+   * *refusal* half of §4.11.6 is otherwise undrivable — a gate whose blocking branch cannot
+   * be reached is a gate no test can distinguish from an absent one.
+   */
+  readonly executionProvider?: ExecutionProvider;
+  /** §4.11.6's escape: *"without explicit user or operator action."* Absent means blocked. */
+  readonly userAuthorizedGpu?: boolean;
+  /**
+   * §4.8 step 4's environment for the worker child.
+   *
+   * Production leaves this undefined and `launch.ts`'s allowlist applies, with
+   * `XDG_CACHE_HOME` set explicitly from `cacheRoot`. An in-process Stage-A fixture supplies
+   * `buildCurrentIsolatedChildEnvironment()` instead; a **spawned** one cannot reach this
+   * seam and relies on `--cache-root` for the same property.
+   */
+  readonly workerEnvironment?: Readonly<Record<string, string>>;
+  /** §4.8 step 7's READY deadline, so a start-failure arm need not wait the 180 s default. */
+  readonly readyDeadlineMs?: number;
+  /** §4.10's bounded replacement, so the give-up path is reachable in a test. */
+  readonly replacementBound?: number;
+  /**
+   * The host's own diagnostic sink.
+   *
+   * Separate from {@link diagnostic} because the two vocabularies are separate and must stay
+   * so: {@link SupervisorDiagnostic} is about connections and admission, `WorkerHostDiagnostic`
+   * is about spawn, adoption and death. Merging them would make an arm that asserts "the
+   * supervisor emitted X" satisfiable by the host emitting something else.
+   */
+  readonly workerDiagnostic?: WorkerHostDiagnosticSink;
+  /**
+   * Override the outer tree the host verifies worker membership against.
+   *
+   * **`null` is the same documented seam `WorkerHostDependencies.outerTree` already carries**,
+   * lifted one level so an in-process arm can reach it. A production supervisor is spawned
+   * by `spawnCustodiedSupervisor` and genuinely lives in the outer job, so it derives the
+   * address and verifies against it; a test process is **not** in one, and putting it in one
+   * would arm kill-on-close on the test runner — the hazard pass 9 recorded. When null the
+   * host emits `outer_membership_unverified`, so the skipped check can never read as a
+   * passed one (§13.5.2).
+   */
+  readonly outerTree?: TreeAddress | null;
 }
 
 /**
@@ -1057,25 +1285,58 @@ export async function runSupervisor(
   const tokenRead = readToken(args.runtimeDirectory, options.verifyAcl);
   const ownTokenHex = tokenRead.status === 'ok' ? tokenRead.record.token : null;
 
-  const outerTree = await platform.custody.deriveTreeAddress(args.runtimeDirectory);
-  if (!outerTree.ok) return EXIT_SUPERVISOR_START_REFUSED;
+  // §4.11.1a: the outer tree this supervisor lives in, for the host's membership readback.
+  // An explicit option — including `null` — is the documented seam; production derives.
+  let outerTree: TreeAddress | null;
+  if (options.outerTree !== undefined) {
+    outerTree = options.outerTree;
+  } else {
+    const derived = await platform.custody.deriveTreeAddress(args.runtimeDirectory);
+    if (!derived.ok) return EXIT_SUPERVISOR_START_REFUSED;
+    outerTree = derived.value;
+  }
 
   // This process's own identity, for the supervisor-NOT-in-inner-job assertion the host
   // re-asks the OS at adoption time (§4.11.1a step 9).
   const ownIdentity = await platform.custody.readProcessIdentity(process.pid);
   if (!ownIdentity.ok) return EXIT_SUPERVISOR_START_REFUSED;
 
+  /* ---- §4.11.6's posture gate, decided before anything is started ------------------- */
+  //
+  // **Read-only, and that is a constraint rather than a simplification.** `R/generations` is
+  // written by the **election-lock holder** (§4.11.5 makes it the sole writer), and this
+  // process does not hold that lock — it was spawned by the holder, which already wrote the
+  // reconciled record before spawning. Calling `reconcilePriorGeneration` here would have a
+  // non-holder re-classify and rewrite the file, racing the next elector.
+  //
+  // Absent or unreadable resolves to `blocked`, the same fail-closed reading `election.ts`
+  // applies and the same value `initialGenerations()` starts from — §4.11.6 requires that
+  // until B2 returns a calibrated PASS, so a fresh machine may not be permitted a GPU worker
+  // by the mere absence of a record.
+  const provider: ExecutionProvider = options.executionProvider ?? 'cpu';
+  const generationsRead = readGenerations(args.runtimeDirectory, options.verifyAcl);
+  const posture: GpuPosture = generationsRead.status === 'ok'
+    ? generationsRead.record.gpuPosture
+    : 'blocked';
+  const gpuRefused = provider === 'webgpu'
+    && posture === 'blocked'
+    && options.userAuthorizedGpu !== true;
+
   const host = new BrokerWorkerHost(
     {
       workerEntry: args.workerEntry,
       workingDirectory: safeWorkingDirectoryFor(args.runtimeDirectory),
       cacheRoot: args.cacheRoot,
+      environment: options.workerEnvironment,
+      readyDeadlineMs: options.readyDeadlineMs,
+      replacementBound: options.replacementBound,
     },
     {
       custody: platform.custody,
-      outerTree: outerTree.value,
+      outerTree,
       supervisorIdentity: ownIdentity.value,
       nowMs,
+      diagnostic: options.workerDiagnostic,
     },
   );
 
@@ -1087,10 +1348,6 @@ export async function runSupervisor(
     },
     {
       channel: platform.channel,
-      // §4.8 step 2's "start on first request" is a property of the HOST, not of a branch
-      // here: `BrokerWorkerHost.dispatch` calls `ensureStarted`, so no worker process and no
-      // model allocation exists until a request has been admitted and selected. Starting one
-      // eagerly here would defeat the whole point of idle exit.
       worker: host,
       nowMs,
       diagnostic: options.diagnostic,
@@ -1109,7 +1366,58 @@ export async function runSupervisor(
     return EXIT_SUPERVISOR_START_REFUSED;
   }
 
-  await waitForIdle(supervisor, options);
+  /* ---- §4.8 step 5 — the worker starts HERE, at the supervisor's own start ---------- */
+  //
+  // **This replaces a deferral that could not complete.** §4.8 step 5 gives the supervisor
+  // the start — *"It constructs `BrokerWorkerHost`, which samples `spawnedAfterMs`
+  // immediately before starting the worker"* — and step 7 admits requests *"only then"*.
+  // Through pass 11 this function performed no start, deferring to `dispatch`'s
+  // `ensureStarted`; three committed gates then closed the loop (`worker-host.ts` `state()`
+  // is `'starting'` with no generation, a request is refused `unavailable` unless health is
+  // `ready`, and a client sends no text unless `ready`), so no request was ever admitted and
+  // the deferred start was never reached. Measured with a confusable control, evidence §26.1.
+  //
+  // The CP conflated two different lazinesses: §4.8's boundary note makes the **client**
+  // lazy — it may elect only on a first request — while the code made the **worker start**
+  // lazy as well. Idle exit still releases the model allocation, which is what §4.9 actually
+  // asks for; nothing here keeps a worker resident through a quiet period.
+  //
+  // The endpoint is already bound and restricted, so clients connect during the load and see
+  // health `starting` — §4.7's bounded wait for a starting supervisor is written for exactly
+  // this window.
+  if (gpuRefused) {
+    // §4.11.6: *"an elected or auto-started successor publishes `starting` and then the
+    // unavailable condition, and does not spawn a GPU-profile worker without explicit user
+    // or operator action."* It stays up rather than exiting: exiting would leave
+    // `no_supervisor`, and the next request would elect again — the loop §4.11.6 exists to
+    // stop.
+    supervisor.refuseWorkerStart();
+  } else {
+    try {
+      await host.ensureStarted();
+    } catch {
+      // A first generation that cannot reach READY exits **without a marker**, on the same
+      // reasoning as the refusal path above: §4.11.5's write-ahead has already counted this
+      // generation as opened, and a clean marker here would classify a supervisor that never
+      // served as a normal idle shutdown — leaving `failureCount` untouched and letting the
+      // next client elect straight into the same failure. That is precisely §4.11.5's
+      // *"indefinite crash → exit → restart loop invisible to each individual supervisor."*
+      await supervisor.stop();
+      await host.stop();
+      return EXIT_SUPERVISOR_START_REFUSED;
+    }
+  }
+
+  // §4.10's *"and exits"* reaches this wait through the existing stop seam rather than a
+  // third fact on {@link IdleObservable}: that interface is two facts precisely so the idle
+  // rule stays decidable without an OS, and a terminal condition is not an idleness fact.
+  const terminal = supervisor.whenTerminal();
+  await waitForIdle(supervisor, {
+    ...options,
+    stopSignal: options.stopSignal === undefined
+      ? terminal
+      : Promise.race([options.stopSignal, terminal]),
+  });
 
   /* ---- §4.9 teardown, in an order chosen for what a crash between steps leaves ---- */
 
@@ -1125,7 +1433,13 @@ export async function runSupervisor(
   //    where the pair is gone and no marker exists, which the next elector reads as an
   //    UNCLEAN death and counts against the cross-generation bound: a failure that did not
   //    happen, charged to a supervisor that shut down correctly.
-  writeSupervisorExit(args.runtimeDirectory, 'idle');
+  //
+  //    **The class is not always `idle`.** §4.10's give-up path exits here too, and it must
+  //    leave `failure_bound_reached` rather than a clean marker: `reconcilePriorGeneration`
+  //    keys on this value, saturating the failure window for that class and treating `idle`
+  //    as a normal shutdown that costs the bound nothing. Writing `idle` for a supervisor
+  //    that stopped replacing is the exact inversion §4.11.5's vocabulary exists to prevent.
+  writeSupervisorExit(args.runtimeDirectory, supervisor.terminalCondition() ?? 'idle');
   // 4. Compare-and-remove: only this generation's own pair, never a successor's.
   if (ownTokenHex !== null) {
     removeGenerationPairIfMatches(args.runtimeDirectory, ownTokenHex, args.endpoint);

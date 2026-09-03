@@ -67,17 +67,31 @@ import {
 } from '../../src/embedding/broker/adapter-win32.js';
 import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
 import { BrokerClient } from '../../src/embedding/broker/client.js';
-import { EXIT_TERMINAL_GUARD, EXIT_WORKER_FATAL } from '../../src/embedding/broker/constants.js';
+import {
+  EXIT_SUPERVISOR_CLEAN,
+  EXIT_SUPERVISOR_START_REFUSED,
+  EXIT_TERMINAL_GUARD,
+  EXIT_WORKER_FATAL,
+} from '../../src/embedding/broker/constants.js';
 import { freshEndpointName } from '../../src/embedding/broker/election.js';
 import {
   buildComparedCore,
   canonicalComparedCore,
   RUNTIME_DEFAULT_SESSION_OPTIONS,
   type ComparedCore,
+  type ExecutionProvider,
 } from '../../src/embedding/broker/execution-profile.js';
-import { writeEndpoint, writeToken } from '../../src/embedding/broker/failure-record.js';
+import {
+  initialGenerations,
+  readSupervisorExit,
+  writeEndpoint,
+  writeGenerations,
+  writeToken,
+  type GpuPosture,
+} from '../../src/embedding/broker/failure-record.js';
 import { generateToken } from '../../src/embedding/broker/protocol.js';
 import {
+  runSupervisor,
   Supervisor,
   type SupervisorDiagnostic,
   type WorkerDispatchOutcome,
@@ -196,6 +210,16 @@ process.stdin.on('data', (chunk) => {
         stdio: ['ignore', 'ignore', 'ignore'],
       });
       ev({ event: 'grandchild_spawned', pid: gc.pid });
+
+      if (mode === 'noready') {
+        // **The confusable negative for the eager start.** Everything up to READY happens:
+        // the process is alive, adopted, and honours the gate. Only READY never comes. So a
+        // green positive arm cannot be explained by a rig that reports success regardless —
+        // \`ensureStarted\` must fail on its READY deadline here, and the supervisor must
+        // refuse to start rather than publishing a \`ready\` it never received.
+        ev({ event: 'noready_hold' });
+        continue;
+      }
 
       // READY (4.8 step 7). Published only after the gate, exactly as production does.
       const ready = {
@@ -339,7 +363,15 @@ interface RigOptions {
   readonly workerOverride?: WorkerHost;
 }
 
-async function makeRig(name: string, options: RigOptions): Promise<Rig> {
+/**
+ * Lay down one scenario's runtime directory: the fixture worker, its mode inputs, and the
+ * generation pair a supervisor reads at start.
+ *
+ * Shared by {@link makeRig} (which composes `Supervisor` + host by hand) and
+ * {@link makeRunRig} (which drives the real {@link runSupervisor}), so the two cannot drift
+ * about what a scenario directory contains.
+ */
+function scaffoldScenario(name: string, options: RigOptions): { dir: string; endpoint: string } {
   const dir = join(ROOT, name);
   mkdirSync(join(dir, 'run'), { recursive: true });
   mkdirSync(join(dir, 'raw'), { recursive: true });
@@ -361,6 +393,11 @@ async function makeRig(name: string, options: RigOptions): Promise<Rig> {
   writeToken(dir, token);
   const endpoint = freshEndpointName(dir);
   writeEndpoint(dir, endpoint);
+  return { dir, endpoint };
+}
+
+async function makeRig(name: string, options: RigOptions): Promise<Rig> {
+  const { dir, endpoint } = scaffoldScenario(name, options);
 
   const identity = await custody.readProcessIdentity(process.pid);
   expect(identity.ok, 'this process must be identity-readable').toBe(true);
@@ -443,6 +480,125 @@ async function teardown(rig: Rig): Promise<void> {
   try { await rig.host.stop(); } catch { /* already stopped */ }
 }
 
+/* ------------------------------------------------------------------------- */
+/* The `runSupervisor` rig — the real composition root, driven in process      */
+/* ------------------------------------------------------------------------- */
+
+interface RunRigOptions extends RigOptions {
+  readonly readyDeadlineMs?: number;
+  readonly idleShutdownMs?: number;
+  readonly executionProvider?: ExecutionProvider;
+  readonly userAuthorizedGpu?: boolean;
+  /** Written to `R/generations` as the election-lock holder would (§4.11.5). */
+  readonly gpuPosture?: GpuPosture;
+}
+
+interface RunRig {
+  readonly dir: string;
+  readonly endpoint: string;
+  /** {@link runSupervisor}'s return — the process exit code a real entrypoint would use. */
+  readonly exit: Promise<number>;
+  /** Release the idle wait, so the arm controls when teardown begins. */
+  readonly stop: () => void;
+  readonly supEvents: SupervisorDiagnostic[];
+  readonly hostEvents: Array<{ event: WorkerHostDiagnostic; detail?: string }>;
+}
+
+const runRigs: RunRig[] = [];
+
+/**
+ * Drive the **real composition root**, not a hand-assembled `Supervisor` + host.
+ *
+ * {@link makeRig} composes the two by hand and is right for arms about their *interaction*.
+ * This one exercises {@link runSupervisor} itself — the posture gate, §4.8 step 5's eager
+ * start, the teardown order and the exit class — which is where the pass-11 gap lived and
+ * where a hand-assembled rig is structurally blind: it never calls the function that was
+ * missing the start.
+ *
+ * `runSupervisor` returns an exit code rather than exiting, which is what makes this
+ * possible in process at all (pass 9's decision).
+ */
+function makeRunRig(name: string, options: RunRigOptions): RunRig {
+  const { dir, endpoint } = scaffoldScenario(name, options);
+
+  // §4.11.6's posture lives in `R/generations`, written by the **election-lock holder**
+  // before it spawns. This rig stands in for that holder. An absent record already reads as
+  // `blocked` (`initialGenerations()` starts there, and an unreadable one falls back the
+  // same way), so the default needs no write — writing it explicitly is what makes the
+  // `allowed` control expressible at all.
+  if (options.gpuPosture !== undefined) {
+    writeGenerations(dir, { ...initialGenerations(), gpuPosture: options.gpuPosture });
+  }
+
+  const supEvents: SupervisorDiagnostic[] = [];
+  const hostEvents: Array<{ event: WorkerHostDiagnostic; detail?: string }> = [];
+
+  let stopResolve: () => void = () => { /* replaced synchronously below */ };
+  const stopSignal = new Promise<void>((resolve) => { stopResolve = resolve; });
+
+  const exit = runSupervisor(
+    {
+      runtimeDirectory: dir,
+      endpoint,
+      workerEntry: join(dir, 'worker.mjs'),
+      cacheRoot: join(dir, 'cache'),
+      buildIdentity: 'sams-test',
+    },
+    { custody, channel },
+    {
+      // The documented seam, one level up from `WorkerHostDependencies.outerTree`. This
+      // process is not inside an outer job, and putting it in one would arm kill-on-close on
+      // the **test runner** — pass 9's recorded hazard. The host emits
+      // `outer_membership_unverified`, so a skipped check can never read as a passed one.
+      outerTree: null,
+      // Convention 1 / §4.8 step 4: every Stage-A real-process child builds its environment
+      // here. `XDG_CACHE_HOME` is a PROTECTED_ENV_KEY, so the production allowlist would
+      // hand an ORT child an empty cache.
+      workerEnvironment: buildCurrentIsolatedChildEnvironment() as Record<string, string>,
+      readyDeadlineMs: options.readyDeadlineMs ?? 30_000,
+      // Long by default: these arms end on `stop()`, not on idleness, so an idle exit firing
+      // mid-arm would be an unexplained teardown rather than a result.
+      idleShutdownMs: options.idleShutdownMs ?? 600_000,
+      idlePollMs: 50,
+      stopSignal,
+      executionProvider: options.executionProvider,
+      userAuthorizedGpu: options.userAuthorizedGpu,
+      diagnostic: (event) => { supEvents.push(event); },
+      workerDiagnostic: (event, detail) => { hostEvents.push({ event, detail }); },
+    },
+  );
+
+  const rig: RunRig = {
+    dir, endpoint, exit, supEvents, hostEvents,
+    stop: () => { stopResolve(); },
+  };
+  runRigs.push(rig);
+  return rig;
+}
+
+/**
+ * Wait until a {@link makeRunRig} supervisor is actually serving.
+ *
+ * **Synchronization, not a weakened assertion**, and the distinction is worth stating because
+ * the failure it fixes was misleading. {@link makeRunRig} deliberately does not await
+ * `runSupervisor` — it holds the promise so the exit code stays assertable — so a client
+ * connecting immediately races the endpoint bind. Without this wait the arms failed in ~45 ms
+ * with a null vector, which reads exactly like *"the eager start does not work"* when the
+ * real cause was that nothing had bound yet. A fast failure that resembles the defect under
+ * test is the worst kind, so the wait is explicit and its result is asserted.
+ *
+ * Waiting on the host's `worker_ready` covers both facts: §4.8 orders the endpoint bind
+ * strictly before the worker start, so READY implies a bound endpoint.
+ */
+function awaitServing(rig: RunRig, ms = 30_000): Promise<boolean> {
+  return waitFor(() => rig.hostEvents.some((e) => e.event === 'worker_ready'), ms);
+}
+
+/** The refusal counterpart: no worker will ever be ready, so wait for the condition instead. */
+function awaitUnavailable(rig: RunRig, ms = 15_000): Promise<boolean> {
+  return waitFor(() => rig.supEvents.includes('worker_unavailable'), ms);
+}
+
 beforeAll(() => {
   if (!IS_WINDOWS) return;
   mkdirSync(ROOT, { recursive: true });
@@ -453,99 +609,179 @@ afterAll(async () => {
   if (!IS_WINDOWS) return;
   for (const s of openSockets) { try { s.destroy(); } catch { /* gone */ } }
   for (const rig of rigs) await teardown(rig);
+  // A `runSupervisor` rig owns its own teardown; releasing the idle wait is what starts it.
+  // Awaiting the exit matters — an un-awaited supervisor outlives the file and Bun reaps it,
+  // which reads as a mysterious "killed N dangling process" rather than as this file's doing.
+  for (const rig of runRigs) {
+    rig.stop();
+    try { await rig.exit; } catch { /* already returned */ }
+  }
   await sleep(300);
   try { rmSync(ROOT, { recursive: true, force: true }); } catch { /* disposable */ }
 });
 
 /* ========================================================================= */
-/* A. §4.8 step 5 — the supervisor never starts its worker                    */
+/* A. §4.8 step 5 — the supervisor starts its worker, eagerly                 */
 /* ========================================================================= */
 
-describe('CP-063 §4.8 step 5 — start-on-first-request, measured', () => {
+describe('CP-063 §4.8 step 5 — the eager worker start', () => {
   /**
-   * **A characterization arm, and it is green on the DEFECT.** That polarity is deliberate
-   * and is stated here so nobody reads a passing suite as a working chain.
+   * **This arm replaced a characterization arm that was green on the DEFECT.**
    *
-   * §4.8 step 5 assigns the supervisor the worker start at startup — *"It constructs
-   * `BrokerWorkerHost`, which samples `spawnedAfterMs` immediately before starting the
-   * worker"* — publishes `state: "starting"`, and step 7 admits requests only after READY.
-   * `runSupervisor` does not perform that start; its comment defers it to
-   * `BrokerWorkerHost.dispatch`'s `ensureStarted`.
+   * Pass 11 measured that `runSupervisor` performed no worker start, deferring to
+   * `BrokerWorkerHost.dispatch`'s `ensureStarted` — a deferral three committed gates made
+   * unreachable, so health was never `ready` and no request was ever admitted (evidence
+   * §26.1). The Principal decided the mechanism: the supervisor starts the worker at its own
+   * start, and the lazy path survives only as §4.10's replacement after a verified death.
    *
-   * That deferral cannot complete, and the loop is closed by three committed gates:
-   *   - `worker-host.ts:365-369` — `state()` is `'starting'` while no generation exists;
-   *   - `supervisor.ts:628-632` — a request is refused `unavailable` unless health is `ready`;
-   *   - `client.ts:835` — a client settles `not_ready` and sends **no text** unless `ready`.
-   *
-   * So: no request is admitted, no dispatch occurs, `ensureStarted` is never reached, the
-   * worker never starts, and health is never `ready`.
-   *
-   * **The control is what makes this a measurement rather than an assertion.** The identical
-   * rig with a worker that reports `ready` must produce a dispatch and a vector. If both
-   * halves reported "no dispatch", the instrument would be broken rather than the system.
+   * **Why the old arm could not simply be left in place.** It drove {@link makeRig}, which
+   * composes `Supervisor` + host by hand and never calls `runSupervisor` at all — so it
+   * would have stayed green while the property it named (*"a fresh supervisor never starts
+   * its worker"*) became false of the system. That is exactly an assertion whose passing is
+   * not evidence of the property it names, and the repair is to drive the composition root
+   * itself rather than a hand-assembly that structurally cannot observe it.
    */
-  test.if(IS_WINDOWS)('a fresh supervisor never starts its worker, and the ready control proves the rig can', async () => {
-    /* ---- the measurement: the real host, nothing started ------------------ */
-    const observed: string[] = [];
-    const rig = await makeRig('gap-measure', { mode: 'echo' });
+  test.if(IS_WINDOWS)('runSupervisor starts the worker at its own start, and a real client gets a vector', async () => {
+    const rig = makeRunRig('eager-start', { mode: 'echo' });
+    expect(await awaitServing(rig), 'the supervisor must reach a ready worker').toBe(true);
 
-    // Observe the HOST, not what came back. §17.7: an arm asserting only on the absence of a
-    // response is satisfiable by a guard other than the one it names.
-    const watched: WorkerHost = {
-      state: () => { observed.push('state'); return rig.host.state(); },
-      generation: () => rig.host.generation(),
-      executionProfile: () => rig.host.executionProfile(),
-      runtimeFacts: () => rig.host.runtimeFacts(),
-      dispatch: async (p) => { observed.push('dispatch'); return rig.host.dispatch(p); },
-      terminate: () => rig.host.terminate(),
-    };
-    const gapRig = await makeRig('gap-measure-2', { mode: 'echo', workerOverride: watched });
-
+    // A real client is the honest observer of "health reached `ready`": `client.ts` sends no
+    // text unless the health object says `ready`, so a vector coming back cannot be
+    // explained by anything short of a worker that started, adopted and reported READY.
     const seam = new AvailabilitySeam();
-    const events = collect(seam);
-    const client = makeClient(gapRig.dir, seam);
+    const client = makeClient(rig.dir, seam);
     const vectors = await client.embed({ kind: 'query', texts: ['hello'], serviceClass: 'foreground' });
+
+    expect(vectors.length).toBe(1);
+    expect(vectors[0], 'the eager start must yield a real vector').not.toBeNull();
+
+    // The start happened through the production path, not by this arm performing it.
+    const hostEventNames = rig.hostEvents.map((e) => e.event);
+    expect(hostEventNames).toContain('worker_spawned');
+    expect(hostEventNames).toContain('worker_adopted');
+    expect(hostEventNames).toContain('worker_released');
+    expect(hostEventNames).toContain('worker_ready');
+    // The skipped outer-membership check stays VISIBLE as skipped (§13.5.2).
+    expect(hostEventNames).toContain('outer_membership_unverified');
+
+    // A real worker process ran and honoured the `go` gate before doing anything.
+    const log = workerLog(rig.dir);
+    expect(log.some((e) => e.event === 'started')).toBe(true);
+    expect(log.some((e) => e.event === 'released')).toBe(true);
+    expect(log.some((e) => e.event === 'ready_written')).toBe(true);
+
+    // **The start PRECEDED the request**, which is the ordering §4.8 step 5 fixes and the one
+    // the lazy path inverted. Both events are in the worker's own log, so the comparison is
+    // between two facts recorded by the same instrument rather than across two clocks.
+    const readyAt = log.findIndex((e) => e.event === 'ready_written');
+    const dispatchedAt = log.findIndex((e) => e.event === 'dispatch');
+    expect(readyAt).toBeGreaterThanOrEqual(0);
+    expect(dispatchedAt).toBeGreaterThan(readyAt);
+
     await client.close();
+    rig.stop();
+    // §4.9's clean teardown: the exit class is `idle` and the marker says so.
+    expect(await rig.exit).toBe(EXIT_SUPERVISOR_CLEAN);
+    const marker = readSupervisorExit(rig.dir);
+    expect(marker.status).toBe('ok');
+    if (marker.status === 'ok') expect(marker.record.exitClass).toBe('idle');
+  }, 180_000);
 
-    // The client sent no text and fell back.
-    expect(vectors).toEqual([null]);
-    expect(observed).not.toContain('dispatch');
-    expect(gapRig.host.state()).toBe('starting');
-    expect(gapRig.host.generation()).toBeNull();
-    // No worker process was ever created.
-    expect(workerLog(gapRig.dir).length).toBe(0);
-    expect(events.length).toBeGreaterThan(0);
+  /**
+   * **The confusable negative, and it is confusable by construction.**
+   *
+   * Everything the positive arm exercises happens here too — the worker spawns, is adopted,
+   * honours the gate and stays alive — and exactly one thing differs: READY never arrives. A
+   * rig that reported success regardless would pass both halves, which is what makes this
+   * the control rather than a second scenario.
+   *
+   * §4.11.5's write-ahead is what makes the **absence** of a marker load-bearing. A
+   * supervisor that never served must not leave a clean `idle` marker, or
+   * `reconcilePriorGeneration` classifies it `clean_idle`, leaves `failureCount` untouched,
+   * and the next client elects straight into the same failure — the *"indefinite crash →
+   * exit → restart loop invisible to each individual supervisor"* that record exists to close.
+   */
+  test.if(IS_WINDOWS)('CONTROL — a worker that never reports READY refuses the start and writes no marker', async () => {
+    const rig = makeRunRig('eager-start-noready', { mode: 'noready', readyDeadlineMs: 4_000 });
 
-    /* ---- the confusable control: identical rig, worker already ready ------ */
-    const controlDispatches: string[][] = [];
-    const readyWorker: WorkerHost = {
-      state: () => 'ready',
-      generation: () => 'c'.repeat(32),
-      executionProfile: () => PROFILE,
-      runtimeFacts: () => ({ nativeInferenceBuild: { resolution: 'manifest_resolved' } }),
-      dispatch: async ({ texts }): Promise<WorkerDispatchOutcome> => {
-        controlDispatches.push([...texts]);
-        return {
-          status: 'ok',
-          vectors: texts.map(() => { const v = new Float32Array(768); v[0] = 1; return v; }),
-        };
-      },
-      terminate: async () => ({ terminated: true, deathVerified: true }),
-    };
-    const controlRig = await makeRig('gap-control', { mode: 'echo', workerOverride: readyWorker });
-    const controlSeam = new AvailabilitySeam();
-    const controlClient = makeClient(controlRig.dir, controlSeam);
-    const controlVectors = await controlClient.embed({ kind: 'query', texts: ['hello'], serviceClass: 'foreground' });
-    await controlClient.close();
+    // No `stop()` here — this supervisor returns on its own, which is the point.
+    expect(await rig.exit).toBe(EXIT_SUPERVISOR_START_REFUSED);
 
-    expect(controlDispatches.length).toBe(1);
-    expect(controlVectors.length).toBe(1);
-    expect(controlVectors[0]).not.toBeNull();
+    // The worker really did run and really did honour the gate; only READY is missing. Were
+    // this to fail, the arm would be measuring a worker that never started rather than one
+    // that started and never reported — a different property with the same green.
+    const log = workerLog(rig.dir);
+    expect(log.some((e) => e.event === 'released')).toBe(true);
+    expect(log.some((e) => e.event === 'noready_hold')).toBe(true);
+    expect(log.some((e) => e.event === 'ready_written')).toBe(false);
 
-    await teardown(rig);
-    await teardown(gapRig);
-    await teardown(controlRig);
+    expect(rig.hostEvents.map((e) => e.event)).toContain('worker_ready_timeout');
+
+    // **No marker.** This is the assertion §4.11.5's cross-generation bound depends on.
+    expect(readSupervisorExit(rig.dir).status).toBe('absent');
   }, 120_000);
+
+  /**
+   * §4.11.6's posture gate at the supervisor's own start — **row 18's start-side half**.
+   *
+   * Two halves in one arm, because the gate's whole content is the *difference* between them:
+   *
+   *   - a **CPU** profile under a `blocked` posture starts normally. §4.11.6 is explicit that
+   *     *"CPU-profile successors are unaffected and start normally"*, and blocked is the
+   *     Stage-A default — an absent or unreadable record reads `blocked` and
+   *     `initialGenerations()` starts there, so a fresh machine cannot be permitted a GPU
+   *     worker by mere absence.
+   *   - a **webgpu** profile under the same posture is refused, publishes the unavailable
+   *     condition, and spawns nothing.
+   *
+   * The pair is what makes either half mean something: a supervisor that started nothing at
+   * all would satisfy the refusal alone, and one that ignored the posture entirely would
+   * satisfy the CPU half alone.
+   */
+  test.if(IS_WINDOWS)('§4.11.6 — CPU proceeds under a blocked posture; webgpu is refused', async () => {
+    /* ---- CPU under `blocked`: starts normally ----------------------------- */
+    const cpu = makeRunRig('posture-cpu', { mode: 'echo', gpuPosture: 'blocked' });
+    expect(await awaitServing(cpu), 'a CPU successor must start under a blocked posture').toBe(true);
+    const cpuSeam = new AvailabilitySeam();
+    const cpuClient = makeClient(cpu.dir, cpuSeam);
+    const cpuVectors = await cpuClient.embed({ kind: 'query', texts: ['cpu'], serviceClass: 'foreground' });
+    expect(cpuVectors[0], 'a CPU profile is unaffected by a blocked posture').not.toBeNull();
+    expect(cpu.hostEvents.map((e) => e.event)).toContain('worker_spawned');
+    await cpuClient.close();
+    cpu.stop();
+    await cpu.exit;
+
+    /* ---- webgpu under the SAME posture: refused --------------------------- */
+    const gpu = makeRunRig('posture-gpu', {
+      mode: 'echo', gpuPosture: 'blocked', executionProvider: 'webgpu',
+    });
+    // No worker will ever be ready here, so the serving wait would hang by design. Waiting
+    // for the CONDITION instead is what keeps the refusal observable rather than inferred
+    // from a timeout — a timeout and a refusal are not the same finding.
+    expect(await awaitUnavailable(gpu), 'the refusal must be published, not merely absent').toBe(true);
+    const gpuSeam = new AvailabilitySeam();
+    const gpuEvents = collect(gpuSeam);
+    const gpuClient = makeClient(gpu.dir, gpuSeam);
+    const gpuVectors = await gpuClient.embed({ kind: 'query', texts: ['gpu'], serviceClass: 'foreground' });
+
+    // It fell back, and the endpoint was REACHABLE while it did. §4.11.6 requires the
+    // successor to publish the condition, not to vanish: a vanished supervisor reads as
+    // `no_supervisor` and invites the next request to elect again, which is the loop the
+    // posture exists to stop.
+    expect(gpuVectors).toEqual([null]);
+    expect(gpuEvents.length).toBeGreaterThan(0);
+    expect(gpu.supEvents).toContain('endpoint_published');
+    expect(gpu.supEvents).toContain('worker_unavailable');
+
+    // **Nothing was spawned.** The load-bearing half: a gate that published the condition and
+    // still started a GPU worker would satisfy every assertion above it.
+    expect(gpu.hostEvents.map((e) => e.event)).not.toContain('worker_spawned');
+    expect(workerLog(gpu.dir).length).toBe(0);
+
+    await gpuClient.close();
+    gpu.stop();
+    await gpu.exit;
+  }, 180_000);
 });
 
 /* ========================================================================= */
@@ -611,11 +847,14 @@ describe('CP-063 §4.10 / §13.3 row 17 — wedged worker at the custody deadlin
     expect(elapsed).toBeGreaterThanOrEqual(2_000);
     expect(elapsed).toBeLessThan(6_000);
 
-    // The custody deadline fired, and health went `draining` — before termination, per
-    // §4.4/§4.11.4. `declareWorkerDead` sets it prior to `terminate()`.
+    // The custody deadline fired and the worker was declared dead. **The health read that
+    // stood here is gone deliberately**: it sampled `draining` *after* the batch returned,
+    // which could only ever pass while the flag was a latch that never reset. Now that it is
+    // a genuine window bounded by the terminate result, this point in time is past it — the
+    // observed value here is `starting`, the host having no generation. The ordering claim
+    // moved to the in-process arm that reads health from inside `terminate()`.
     expect(rig.supEvents).toContain('worker_custody_deadline');
     expect(rig.supEvents).toContain('worker_failed');
-    expect(rig.supervisor.health().state).toBe('draining');
 
     // Death VERIFIED, to the grandchild — the descendant-death half row 17 owes.
     //
@@ -632,33 +871,62 @@ describe('CP-063 §4.10 / §13.3 row 17 — wedged worker at the custody deadlin
     if (workerPid !== null) expect(await waitDead(workerPid)).toBe(true);
     expect(await waitDead(gcPid!)).toBe(true);
 
-    /* ---- admission stops, and NO replacement follows -------------------- */
+    /* ---- §4.10: the wedged case proceeds AS FOR A CRASH ------------------- */
     //
-    // §13.3 row 16 owes *"stop admission"*, and §4.10's wedged-worker row owes the other
-    // half — *"proceeds as for a crash"*, i.e. the gated start into a **fresh** inner job.
-    // A second request through the same connection settles both, and they settle opposite
-    // ways.
+    // **This block previously asserted the ABSENCE of a replacement, as a recorded
+    // divergence — and it is inverted here rather than deleted, because that is what the
+    // note asked for.** `supervisor.ts` set `draining` at the deadline and never reset it, so
+    // one wedged dispatch left the supervisor permanently draining: every later request
+    // refused `unavailable`, the pump returned at its first line forever, `ensureStarted` was
+    // never reached, and no replacement generation was ever started (evidence §26.3). §4.10
+    // requires the opposite — *"proceeds as for a crash"*, the gated start into a **fresh**
+    // inner job. The old arm's words were *"so a future fix fails this arm loudly rather than
+    // silently satisfying it."* It did fail loudly; this is the repaired property.
     //
-    // **⚠ MEASURED DIVERGENCE, recorded rather than repaired.** `supervisor.ts` declares
-    // `draining = false` at `:292`, sets `this.draining = true` at `:773` in
-    // `declareWorkerDead`, and **never resets it** — the only other references are reads at
-    // `:383` (health) and `:681` (the pump's early return). So after one custody deadline the
-    // supervisor is permanently draining: it refuses every subsequent request `unavailable`
-    // and its pump never runs again, so `BrokerWorkerHost.ensureStarted` is never reached and
-    // no replacement generation is ever started. §4.10 requires the opposite for the crash
-    // path this one is told to follow.
-    //
-    // Admission stopping is therefore GENUINE and asserted as such; the absent replacement is
-    // asserted as the divergence it is, so a future fix fails this arm loudly rather than
-    // silently satisfying it. Queued for Rev 39; not repaired here, per the brief.
-    const second = await client.embed({ kind: 'document_batch', texts, serviceClass: 'background' });
-    expect(second.length).toBe(128);
-    expect(second.every((v) => v === null)).toBe(true);
-    expect(rig.supervisor.health().state).toBe('draining');
+    // `draining` is now a **window** bounded by the terminate result, and a verified death
+    // starts a replacement. DD-10 still gates it: an unverified death publishes the
+    // unavailable condition instead, which is asserted in the in-process arms where the
+    // terminate outcome can be controlled.
+    expect(rig.supEvents).toContain('worker_replacement_started');
 
-    // No replacement: exactly one worker was ever spawned, and the fixture logged one start.
-    expect(rig.hostEvents.filter((e) => e.event === 'worker_spawned').length).toBe(1);
-    expect(workerLog(rig.dir).filter((e) => e.event === 'started').length).toBe(1);
+    // A SECOND generation exists, and it is a DIFFERENT one. Counting spawns alone would be
+    // satisfied by a retry that reused the same generation id; distinct ids are what make
+    // this a replacement rather than a restart of the same one.
+    expect(await waitFor(() => rig.hostEvents.filter((e) => e.event === 'worker_ready').length >= 2)).toBe(true);
+    const releases = rig.hostEvents.filter((e) => e.event === 'worker_released').map((e) => e.detail);
+    expect(releases.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(releases).size, 'each generation must carry its own id').toBe(releases.length);
+
+    // The fixture observed two separate worker PROCESSES start — the host's own events and
+    // the worker's own log are two instruments agreeing, not one restated.
+    expect(rig.hostEvents.filter((e) => e.event === 'worker_spawned').length).toBeGreaterThanOrEqual(2);
+    expect(workerLog(rig.dir).filter((e) => e.event === 'started').length).toBeGreaterThanOrEqual(2);
+
+    // Health RECOVERED. This is the observable that was impossible before the fix: a
+    // supervisor that has survived a custody deadline serves again.
+    //
+    // The failure message carries what this arm knows, because a bare `false` here is
+    // indistinguishable between "never replaced", "replaced and re-wedged into the bound",
+    // and "replaced but stuck on a condition" — three different findings (convention 10).
+    const recovered = await waitFor(() => rig.supervisor.health().state === 'ready');
+    expect(
+      recovered,
+      `health did not recover: state=${rig.supervisor.health().state}`
+      + ` deadlines=${rig.supEvents.filter((e) => e === 'worker_custody_deadline').length}`
+      + ` unavailable=${rig.supEvents.includes('worker_unavailable')}`
+      + ` spawns=${rig.hostEvents.filter((e) => e.event === 'worker_spawned').length}`
+      + ` readies=${rig.hostEvents.filter((e) => e.event === 'worker_ready').length}`
+      + ` boundReached=${rig.hostEvents.some((e) => e.event === 'replacement_bound_reached')}`,
+    ).toBe(true);
+
+    // **The `draining`-before-termination ORDERING is not asserted here, and that is a
+    // deliberate relocation rather than a dropped clause.** It was previously read after the
+    // batch returned, which worked only because the flag was a latch that never reset. Now
+    // that it is a genuine window, a post-hoc read races the terminate, and a poller sampling
+    // it would be a flaky instrument whose failure would be blamed on custody. The ordering
+    // is asserted deterministically instead, in the in-process arm whose `terminate()` reads
+    // health from INSIDE the window — a strictly stronger instrument than the sampled read
+    // this replaces.
 
     await client.close();
     await teardown(rig);
@@ -734,7 +1002,17 @@ describe('CP-063 §4.8a / §13.3 row 16 — terminal_guard', () => {
     const outcome = await rig.host.dispatch({ texts: ['die'], kind: 'query' });
     expect(outcome.status).toBe('worker_failed');
 
-    // The class, from the one route that reports it faithfully.
+    // **THE CLASS NOW REACHES THE DISPATCH OUTCOME — this is the repaired divergence.**
+    //
+    // Pass 11 measured that it did not, 2/2: `onWorkerGone` is first-caller-wins and the
+    // child's stdout close beats `child.exited`, so exits 70 and 73 both resolved the waiter
+    // with `'worker closed the channel'` and the `EXIT_TERMINAL_GUARD` mapping was
+    // effectively unreachable here. §4.8a's obligation held either way, but §4.10's GPU
+    // posture branches on *which* death occurred, and that distinction survived only on the
+    // diagnostic. The channel close now waits a bounded grace for the exit code first.
+    if (outcome.status === 'worker_failed') expect(outcome.detail).toBe('terminal_guard');
+
+    // The diagnostic still carries it too — two instruments agreeing, not one restated.
     expect(await waitFor(() => rig.hostEvents.some((e) => e.event === 'worker_exited'))).toBe(true);
     const exited = rig.hostEvents.find((e) => e.event === 'worker_exited');
     expect(exited?.detail).toBe(`code=${EXIT_TERMINAL_GUARD}`);
@@ -752,8 +1030,18 @@ describe('CP-063 §4.8a / §13.3 row 16 — terminal_guard', () => {
     // **This is the discrimination the pair exists for.** `worker.ts:572-577` holds 73 apart
     // from 70 precisely so that *"exited 70 ⇒ the guard was terminal"* is not satisfiable by
     // a worker that never reached the guard. An arm that could not tell them apart would be
-    // asserting nothing about the class — and since BOTH resolve the dispatch with the same
-    // close-route detail, the diagnostic is the only place the distinction survives.
+    // asserting nothing about the class.
+    //
+    // **And the dispatch outcome is now where that separation is visible.** Until this pass
+    // both codes produced the identical close-route detail, so this control could only
+    // discriminate on the diagnostic; asserting the outcome detail here is what proves the
+    // grace classifies rather than merely delays. A single-arm version of this would still
+    // be satisfiable by a mapping that returned `terminal_guard` for everything.
+    if (outcome.status === 'worker_failed') {
+      expect(outcome.detail).toBe(`exit ${EXIT_WORKER_FATAL}`);
+      expect(outcome.detail).not.toBe('terminal_guard');
+    }
+
     expect(await waitFor(() => rig.hostEvents.some((e) => e.event === 'worker_exited'))).toBe(true);
     const exited = rig.hostEvents.find((e) => e.event === 'worker_exited');
     expect(exited?.detail).toBe(`code=${EXIT_WORKER_FATAL}`);
@@ -876,6 +1164,9 @@ describe('CP-063 §4.9 / §13.3 row 9 — the two inputs waitForIdle consumes', 
       generation: () => 'd'.repeat(32),
       executionProfile: () => PROFILE,
       runtimeFacts: () => ({ nativeInferenceBuild: { resolution: 'manifest_resolved' } }),
+      // Reports `ready` from construction and owns no process: nothing to start. This arm is
+      // about the two idle INPUTS the supervisor maintains, not about starting anything.
+      ensureStarted: async () => { /* already 'ready' */ },
       dispatch: async ({ texts }): Promise<WorkerDispatchOutcome> => {
         // Sampled from INSIDE the dispatch: after this returns the parent settles, so a
         // sample taken afterwards could never observe a non-zero count.
@@ -977,4 +1268,195 @@ describe('CP-063 DD-18 / §13.3 row 3 residue — one failed chunk in a 4-chunk 
     await client.close();
     await teardown(rig);
   }, 180_000);
+});
+
+/* ========================================================================= */
+/* F. §4.10 — the `draining` WINDOW, and the two branches off a worker death  */
+/* ========================================================================= */
+
+/**
+ * These drive a real `Supervisor` over an **injected** `WorkerHost`, because the properties
+ * here are about *what the supervisor decides* when a terminate returns a particular way —
+ * and a real custody backend cannot be made to report an unverified death, or a replacement
+ * failure, on demand. That is the same reasoning `worker.ts` exports its dispatch seam for.
+ *
+ * A 128-item `document_batch` is used throughout rather than a `query`: `client.ts` uses
+ * `timeoutFor(kind, n)` as both its own timer and the supervisor's `remainingBudgetMs`, and
+ * `EMBEDDING_QUERY_TIMEOUT_MS` is **200 ms** — far too short for a custody deadline to fire
+ * inside. The batch form peaks at 6,000 ms, so a 300 ms deadline sits comfortably within it.
+ */
+describe('CP-063 §4.10 — the draining window and its branches', () => {
+  /**
+   * **The `draining`-before-termination ordering, asserted deterministically.**
+   *
+   * §4.4 and §4.11.4 require a worker past its custody deadline to report `draining` rather
+   * than `ready`, *before* the tree is terminated — that ordering is what lets §4.11.4 see a
+   * wedged supervisor without licensing a monitor to kill live ones.
+   *
+   * Row 17 previously asserted this by reading health *after* the batch returned, which only
+   * worked because `draining` was a latch that never reset. Reading it from **inside**
+   * `terminate()` is strictly stronger: it samples the one instant the window is open, and
+   * it cannot be satisfied by a flag that is merely never cleared.
+   *
+   * The second half is the control that makes the first mean something: once the replacement
+   * is ready the supervisor serves again, so the arm distinguishes *a window* from *a latch*.
+   */
+  test.if(IS_WINDOWS)('health is draining INSIDE terminate, and ready again after the replacement', async () => {
+    let ready = true;
+    let healthInsideTerminate: string | null = null;
+    let ensureStartedCalls = 0;
+
+    const stub: WorkerHost = {
+      state: () => (ready ? 'ready' : 'starting'),
+      generation: () => (ready ? 'f'.repeat(32) : null),
+      executionProfile: () => (ready ? PROFILE : null),
+      runtimeFacts: () => (ready ? { nativeInferenceBuild: { resolution: 'manifest_resolved' } } : null),
+      ensureStarted: async () => { ensureStartedCalls += 1; ready = true; },
+      // Never resolves: the custody deadline is the only thing that can end this dispatch.
+      dispatch: () => new Promise<WorkerDispatchOutcome>(() => { /* wedged */ }),
+      terminate: async () => {
+        // THE MEASUREMENT — taken at the one instant the window is open.
+        healthInsideTerminate = rig.supervisor.health().state;
+        ready = false;
+        return { terminated: true, deathVerified: true };
+      },
+    };
+
+    const rig = await makeRig('window-ordering', {
+      mode: 'echo', custodyDeadlineMs: 300, workerOverride: stub,
+    });
+
+    const seam = new AvailabilitySeam();
+    const client = makeClient(rig.dir, seam);
+    const texts = Array.from({ length: 128 }, (_, i) => `w-${i}`);
+    const vectors = await client.embed({ kind: 'document_batch', texts, serviceClass: 'background' });
+    expect(vectors.every((v) => v === null)).toBe(true);
+
+    // The ordering, from inside the window.
+    expect(healthInsideTerminate, 'health must be `draining` while the tree is being terminated').toBe('draining');
+
+    // §4.10's *"proceeds as for a crash"*: a replacement was started on the VERIFIED death.
+    expect(rig.supEvents).toContain('worker_replacement_started');
+    expect(await waitFor(() => ensureStartedCalls === 1)).toBe(true);
+
+    // **The window CLOSED.** A latch would leave this `draining` forever — the pass-11
+    // defect — so this assertion is the one that separates the two.
+    expect(await waitFor(() => rig.supervisor.health().state === 'ready')).toBe(true);
+    expect(rig.supEvents).not.toContain('worker_unavailable');
+
+    await client.close();
+    await teardown(rig);
+  }, 120_000);
+
+  /**
+   * **DD-10 — an unverified death never licenses a replacement.**
+   *
+   * The confusable negative for the arm above: one variable changes, `deathVerified`, and
+   * the supervisor must publish the unavailable condition instead of replacing. §4.11.4's
+   * monitor then repairs the tree from outside, which is only possible because health is not
+   * `ready` — a supervisor that quietly sat at `starting` would be one §4.11.4 forbids
+   * repairing while a model process it cannot account for is still alive.
+   */
+  test.if(IS_WINDOWS)('CONTROL — an unverified death publishes the condition and starts nothing', async () => {
+    let ensureStartedCalls = 0;
+
+    const stub: WorkerHost = {
+      state: () => 'ready',
+      // 32 lowercase HEX — the pinned `workerGeneration` shape. A non-hex filler here is
+      // rejected by the client's health validation, and the resulting failure presents as
+      // "the custody deadline never fired" rather than as bad test data.
+      generation: () => 'a'.repeat(32),
+      executionProfile: () => PROFILE,
+      runtimeFacts: () => ({ nativeInferenceBuild: { resolution: 'manifest_resolved' } }),
+      ensureStarted: async () => { ensureStartedCalls += 1; },
+      dispatch: () => new Promise<WorkerDispatchOutcome>(() => { /* wedged */ }),
+      // The ONE variable: death could not be verified.
+      terminate: async () => ({ terminated: true, deathVerified: false }),
+    };
+
+    const rig = await makeRig('window-unverified', {
+      mode: 'echo', custodyDeadlineMs: 300, workerOverride: stub,
+    });
+
+    const seam = new AvailabilitySeam();
+    const client = makeClient(rig.dir, seam);
+    const texts = Array.from({ length: 128 }, (_, i) => `u-${i}`);
+    const healthBefore = rig.supervisor.health();
+    await client.embed({ kind: 'document_batch', texts, serviceClass: 'background' });
+
+    expect(
+      rig.supEvents,
+      `healthBefore=${JSON.stringify({ s: healthBefore.state, p: healthBefore.executionProfile !== null })}`
+      + ` healthAfter=${rig.supervisor.health().state} events=${rig.supEvents.join(',')}`,
+    ).toContain('worker_unavailable');
+    expect(rig.supEvents).not.toContain('worker_replacement_started');
+
+    // **Nothing was started.** The load-bearing half: publishing the condition while still
+    // replacing would satisfy the event assertions above and violate DD-10.
+    await sleep(200);
+    expect(ensureStartedCalls).toBe(0);
+
+    // Non-ready, and it stays that way — the stub still reports `ready`, so this can only be
+    // the supervisor's own condition overriding it.
+    expect(rig.supervisor.health().state).toBe('draining');
+    expect(stub.state()).toBe('ready');
+
+    // No terminal exit: DD-10 stops replacement, it does not by itself end the supervisor.
+    expect(rig.supervisor.terminalCondition()).toBeNull();
+
+    await client.close();
+    await teardown(rig);
+  }, 120_000);
+
+  /**
+   * **§4.10's give-up path — *"stops replacing, publishes the unavailable condition, and
+   * exits."***
+   *
+   * The replacement itself fails, which is what §4.10 bounds. The supervisor must reach a
+   * terminal condition carrying `failure_bound_reached`, because §4.11.5's
+   * `reconcilePriorGeneration` keys on exactly that class to saturate the failure window —
+   * an `idle` marker here would classify a supervisor that gave up as a normal shutdown and
+   * let the next client elect straight back into the same loop.
+   */
+  test.if(IS_WINDOWS)('a failed replacement reaches the terminal failure_bound_reached condition', async () => {
+    let ready = true;
+
+    const stub: WorkerHost = {
+      state: () => (ready ? 'ready' : 'starting'),
+      generation: () => (ready ? 'b'.repeat(32) : null),
+      executionProfile: () => (ready ? PROFILE : null),
+      runtimeFacts: () => (ready ? { nativeInferenceBuild: { resolution: 'manifest_resolved' } } : null),
+      ensureStarted: async () => { throw new Error('replacement bound reached'); },
+      dispatch: () => new Promise<WorkerDispatchOutcome>(() => { /* wedged */ }),
+      terminate: async () => { ready = false; return { terminated: true, deathVerified: true }; },
+    };
+
+    const rig = await makeRig('window-bound', {
+      mode: 'echo', custodyDeadlineMs: 300, workerOverride: stub,
+    });
+
+    const seam = new AvailabilitySeam();
+    const client = makeClient(rig.dir, seam);
+    const texts = Array.from({ length: 128 }, (_, i) => `b-${i}`);
+    await client.embed({ kind: 'document_batch', texts, serviceClass: 'background' });
+
+    // The replacement was ATTEMPTED and failed — both facts, because the attempt is what
+    // distinguishes this from DD-10's refusal to try.
+    expect(rig.supEvents).toContain('worker_replacement_started');
+    expect(await waitFor(() => rig.supEvents.includes('worker_unavailable'))).toBe(true);
+
+    // The terminal condition, and the class §4.11.5's record must carry.
+    expect(await waitFor(() => rig.supervisor.terminalCondition() !== null)).toBe(true);
+    expect(rig.supervisor.terminalCondition()).toBe('failure_bound_reached');
+    expect(rig.supervisor.health().state).toBe('draining');
+
+    // `whenTerminal()` is the seam `runSupervisor` leaves its idle wait through; a condition
+    // that set the field without resolving it would hang the supervisor until idle instead.
+    let resolved = false;
+    void rig.supervisor.whenTerminal().then(() => { resolved = true; });
+    expect(await waitFor(() => resolved)).toBe(true);
+
+    await client.close();
+    await teardown(rig);
+  }, 120_000);
 });
