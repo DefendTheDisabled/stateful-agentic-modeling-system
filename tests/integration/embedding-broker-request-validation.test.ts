@@ -658,6 +658,93 @@ describe('CP-063 §4.5 — over-length caller batches are partitioned, never cla
     expect(out.map(nonZeroIndex)).toEqual(texts.map((_t, i) => i));
     await client.close();
   }, 30_000);
+
+  /**
+   * **F-9 — item 20 is counted where the CALLER can see it, not per wire request.**
+   *
+   * §9.1 item 20 says *"exactly one typed update"* per non-`ok` outcome. To a caller, one
+   * `embedDocumentBatch` is one outcome — but below the façade it is ⌈n/128⌉ `client.embed`
+   * calls, each of which owes *its* caller an event. A wholly failing 300-item batch therefore
+   * emitted **three**. The contract held per wire request and broke at the boundary the caller
+   * actually sees, and no existing arm could tell: every partition arm above is a SUCCESS,
+   * and success emits nothing.
+   *
+   * The branch is unreachable from today's producers (all ≤128, measured at pass 6), which is
+   * exactly why it mattered now — it exists so Phase-D wiring can exceed 128, and it diverged
+   * from item 20 precisely when Phase D would use it.
+   *
+   * `corruptNext` is **sticky despite its name**: nothing resets it, so every chunk comes back
+   * violating §4.6's value contract. A future change that made it genuinely one-shot would
+   * silently turn these arms into single-chunk-failure arms, which establish nothing about
+   * F-9 — hence the explicit per-chunk arrival assertions below.
+   */
+  test('a wholly failing PARTITIONED batch emits exactly ONE event, not one per chunk', async () => {
+    const server = await startWireServer('part-fail-300');
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const { client } = makeClient(server.dir, seam);
+    const { background } = createBrokerProviders(client, seam);
+
+    server.corruptNext = 'nan';
+
+    const texts = Array.from({ length: 300 }, (_, i) => `t${i}`);
+    const out = await background.embedDocumentBatch(texts);
+
+    // ARRIVAL CALIBRATION: three chunks genuinely went out and were genuinely answered. If
+    // the stickiness above ever regressed, this is what fails rather than the event count
+    // quietly becoming right for the wrong reason.
+    expect(server.requests.map((r) => r.itemCount)).toEqual([128, 128, 44]);
+    expect(out).toHaveLength(300);
+    expect(allNull(out)).toBe(true);
+
+    // THE ASSERTION: one caller call, one event — whatever the façade decomposed it into.
+    expect(events.map((e) => e.reason)).toEqual(['invalid_request']);
+
+    await client.close();
+  }, 30_000);
+
+  test('the SCALAR-TAIL partition shares the same budget — 129 items, one event', async () => {
+    // A different branch of the same loop: a trailing chunk of exactly one takes the scalar
+    // path (`embedDocument`), which is a separate call site and could have kept its own
+    // budget while the batch chunks shared one. Two wire requests, still one event.
+    const server = await startWireServer('part-fail-129');
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const { client } = makeClient(server.dir, seam);
+    const { background } = createBrokerProviders(client, seam);
+
+    server.corruptNext = 'nan';
+
+    const out = await background.embedDocumentBatch(
+      Array.from({ length: MAX_BATCH_ITEMS + 1 }, (_, i) => `t${i}`),
+    );
+
+    expect(server.requests.map((r) => r.kind)).toEqual(['document_batch', 'document']);
+    expect(out).toHaveLength(MAX_BATCH_ITEMS + 1);
+    expect(allNull(out)).toBe(true);
+    expect(events.map((e) => e.reason)).toEqual(['invalid_request']);
+
+    await client.close();
+  }, 30_000);
+
+  test('CONTROL — two SEPARATE caller calls still emit two events', async () => {
+    // The confusable negative. "One event" must be a fact about one caller call, not about a
+    // client that has stopped emitting — which is what a latch left set across calls would
+    // look like, and is the precise defect D-3 removed one layer down.
+    const server = await startWireServer('part-fail-two-calls');
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const { client } = makeClient(server.dir, seam);
+    const { background } = createBrokerProviders(client, seam);
+
+    server.corruptNext = 'nan';
+
+    await background.embedDocumentBatch(Array.from({ length: 200 }, (_, i) => `a${i}`));
+    await background.embedDocumentBatch(Array.from({ length: 200 }, (_, i) => `b${i}`));
+
+    expect(events.map((e) => e.reason)).toEqual(['invalid_request', 'invalid_request']);
+    await client.close();
+  }, 30_000);
 });
 
 /* ------------------------------------------------------------------------- */

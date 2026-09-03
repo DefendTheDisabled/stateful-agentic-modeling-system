@@ -72,7 +72,7 @@
  */
 
 import type { AvailabilitySeam } from './availability.js';
-import type { BrokerClient } from './client.js';
+import { newCallEvents, type BrokerClient, type CallEvents } from './client.js';
 import type { ComparedCore } from './execution-profile.js';
 import { MAX_BATCH_ITEMS, type ServiceClass } from './protocol.js';
 
@@ -149,11 +149,22 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
   }
 
   async embedDocument(text: string): Promise<Float32Array | null> {
+    return this.embedOne(text, newCallEvents());
+  }
+
+  /**
+   * The scalar path, with the event budget supplied by whoever owns the caller-visible call.
+   *
+   * Separate from {@link BrokerEmbeddingProvider.embedDocument} because the partition loop
+   * below reaches the scalar path for a trailing chunk of one, and that chunk is **not** its
+   * own caller call — it is part of one `embedDocumentBatch`.
+   */
+  private async embedOne(text: string, call: CallEvents): Promise<Float32Array | null> {
     const result = await this.client.embed({
       kind: 'document',
       texts: [text],
       serviceClass: this.serviceClass,
-    });
+    }, call);
     return result[0] ?? null;
   }
 
@@ -165,15 +176,30 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
     // broker unavailable on a call that succeeded vacuously.
     if (texts.length === 0) return [];
 
+    // **ONE event budget for the whole caller call (§9.1 item 20, F-9).**
+    //
+    // Item 20 counts *"exactly one typed update"* per non-`ok` outcome, and to a caller one
+    // `embedDocumentBatch` is one outcome. Below this method that is not one wire request:
+    // the partition path issues ⌈n/128⌉ `embed()` calls, each of which owes its own caller an
+    // event — so a wholly failing 300-item batch emitted **three**. The contract held per wire
+    // request and broke at the boundary the caller actually sees.
+    //
+    // Created here rather than only in the partition branch so the property is structural on
+    // every path, including ones added later: whatever this method decomposes into, the caller
+    // sees one event. Unreachable from today's producers (all ≤128, measured — see below),
+    // which is precisely why it needed fixing now: the branch exists so Phase-D wiring can
+    // exceed 128, and it diverged from item 20 exactly when Phase D would use it.
+    const call = newCallEvents();
+
     // Parity-critical: see the module note. A one-item batch is the scalar path.
-    if (texts.length === 1) return [await this.embedDocument(texts[0]!)];
+    if (texts.length === 1) return [await this.embedOne(texts[0]!, call)];
 
     if (texts.length <= MAX_BATCH_ITEMS) {
       return this.client.embed({
         kind: 'document_batch',
         texts,
         serviceClass: this.serviceClass,
-      });
+      }, call);
     }
 
     // §4.5 bounds one `document_batch` request at 1-128 items, so an over-length caller batch
@@ -206,12 +232,12 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
       // today. Each chunk is therefore embedded exactly as the incumbent embeds a batch of
       // that size.
       const embedded = chunk.length === 1
-        ? [await this.embedDocument(chunk[0]!)]
+        ? [await this.embedOne(chunk[0]!, call)]
         : await this.client.embed({
           kind: 'document_batch',
           texts: chunk,
           serviceClass: this.serviceClass,
-        });
+        }, call);
       // Results concatenate IN ORDER, and the total is same-length by construction: every
       // chunk returns exactly its own length (all-or-none per request, §4.6), and the chunks
       // partition the input. A failed chunk contributes nulls for its own items only — the

@@ -310,7 +310,18 @@ type ResponseArrival =
  * nothing. *"Exactly one typed event per non-`ok` outcome"* became *"at most one per client,
  * whoever arrives first."* Every availability arm was sequential, so 21/0 could not see it.
  */
-interface CallEvents { emitted: boolean; }
+export interface CallEvents { emitted: boolean; }
+
+/**
+ * A fresh event budget for one caller-visible call.
+ *
+ * Exported because §9.1 item 20 counts per *caller* call, and above `BrokerClient` one caller
+ * call is not always one wire request: `provider.ts`'s >128 partition path issues ⌈n/128⌉
+ * `embed()` calls for a single `embedDocumentBatch`, and a wholly failing batch would
+ * otherwise emit ⌈n/128⌉ events (F-9). Passing one budget across the chunks makes the
+ * partition invisible to the contract — which is the point of partitioning at all.
+ */
+export function newCallEvents(): CallEvents { return { emitted: false }; }
 
 /**
  * What one **establishment** records on behalf of the calls awaiting it.
@@ -473,15 +484,17 @@ export class BrokerClient {
    * Returns a same-length array: every element a vector, or every element `null` (DD-18).
    * Exactly one typed availability event is emitted on any non-`ok` outcome, and none on
    * success (§9.1 item 20).
+   *
+   * `call` defaults to a fresh budget, so an ordinary caller gets exactly one event per call
+   * and needs to know nothing about this parameter. A caller that decomposes **one** of its
+   * own calls into several `embed()` calls — `provider.ts`'s >128 partition — passes one
+   * budget across them, so item 20 is counted at the boundary the caller actually sees.
    */
-  async embed(request: EmbedRequest): Promise<(Float32Array | null)[]> {
+  async embed(
+    request: EmbedRequest,
+    call: CallEvents = newCallEvents(),
+  ): Promise<(Float32Array | null)[]> {
     const allNull = (): (Float32Array | null)[] => request.texts.map(() => null);
-
-    // §9.1 item 20 counts events **per call**, so the budget is a LOCAL created here rather
-    // than an instance field reset here: one `embed()` may discover, connect, refuse and fall
-    // back, and all of that is one outcome to the caller — but a *second, concurrent* call is
-    // a second outcome and owes its caller its own event. See {@link CallEvents}.
-    const call: CallEvents = { emitted: false };
 
     // §4.5's kind/item-count agreement, refused LOCALLY and before a connection is opened.
     //
