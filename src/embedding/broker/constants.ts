@@ -300,7 +300,7 @@ export const BATCH_TIMEOUT_MARGIN = 1.5;
  * measured median need is 38,257 ms and this formula yields **59,600 ms**, unchanged by the
  * raise. What changed is how far that sits from the wall: 400 ms under the old ceiling,
  * 60,400 ms under this one. In per-item terms the clamp begins to bind at ~615 ms/item rather
- * than ~313 — and B5's *worst observed repeat* implied **324 ms/item**, so under the old
+ * than ~302 — and B5's *worst observed repeat* implied **324 ms/item**, so under the old
  * ceiling a repeat of that run would already have clamped and silently dropped the 1.5×
  * margin.
  *

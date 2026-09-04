@@ -95,7 +95,7 @@ export const MIN_BUDGET_MS = 1;
  * — `MAX_BATCH_ITEMS` is 128 and the derived budget there is 59,600 either side of the change
  * — so `CONSERVATIVE_CLASSIFICATION_BOUND_MS` stays at 179,600 and the custody deadline with
  * it. What moves is **headroom**: the clamp begins to bind at a measured per-item cost of
- * ~615 ms/item rather than ~313, so a host about twice as slow as the measured one is still
+ * ~615 ms/item rather than ~302, so a host about twice as slow as the measured one is still
  * expressible. Under the old ceiling the *worst observed repeat's* implied 324 ms/item would
  * already have clamped, silently dropping the 1.5× margin.
  *
