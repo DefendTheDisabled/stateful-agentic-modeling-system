@@ -495,12 +495,51 @@ describe('CP-063 §9.1 items 7/21 — static import closure', () => {
     expect(withoutEdge.files).not.toContain('src/embedding/broker/adapter-win32.ts');
   });
 
-  test('item 20 — availability.ts reaches no CP-062 health singleton', () => {
-    // §7.2a: *"It imports no CP-062 health singleton."* Asserted on its own closure, because
-    // the strongest enforcement available is that the file imports nothing but a type.
+  /**
+   * **This assertion is REVERSED at Stage B, deliberately, and that is the finding.**
+   *
+   * Stage A asserted the opposite — §7.2a / §9.1 item 20: *"It imports no CP-062 health
+   * singleton"* — and the enforcement was that `availability.ts` imported nothing but a type.
+   * CP-063 Rev 43 §7.2b retires exactly that clause for B3, whose authorized row for this file
+   * is *"Bridge the complete broker-private reason vocabulary into B3's one live realm
+   * condition."* That condition **is** the health singleton, so reaching it is now the
+   * property, and the old assertion is updated rather than deleted so the change is visible.
+   *
+   * What did NOT change is what item 21 actually protects, and it is asserted here in both
+   * directions: the bridge must reach the health module and must still reach no model code,
+   * no `worker.ts`, and no realm guard — by module AND by symbol, since a re-export could
+   * reach `getEmbeddingRealmGuard` without naming its module in a resolvable specifier.
+   */
+  test('B3 — availability.ts reaches the health singleton, and still no model code or guard', () => {
     const closure = computeClosure([join(BROKER, 'availability.ts')]);
-    expect(closure.files).not.toContain(HEALTH_SOURCE);
+
+    // The bridge exists. Without this, every assertion below is satisfied by a file that
+    // simply does not bridge — which is precisely the Stage-A state B3 replaced.
+    expect(closure.files).toContain(HEALTH_SOURCE);
+
+    // The surviving prohibitions, unchanged.
+    expect(closure.unresolvable).toEqual([]);
     expect(violations(closure)).toEqual([]);
+    const factoryMentions = closure.files.filter(
+      (f) => readFileSync(join(PACKAGE_ROOT, f), 'utf8').includes(GUARD_FACTORY));
+    expect(factoryMentions).toEqual([]);
+  });
+
+  test('SEEDED CONTROL — the B3 bridge does not license model code into the client path', () => {
+    // The confusable negative for the arm above. Reaching `embedding-health.ts` is now
+    // permitted, so the risk is that `violations()` has quietly stopped discriminating on this
+    // closure — a walker that returned nothing would satisfy both the "no model code" and "no
+    // guard" halves while the bridge smuggled in ORT. Seed one forbidden import into the file
+    // the bridge legitimately reaches and require it to be caught THERE, not merely at a root.
+    const seed = (target: string, line: string): SourceReader => (p) =>
+      rel(p) === target ? `${line}\n${readFileSync(p, 'utf8')}` : readFileSync(p, 'utf8');
+
+    const seeded = computeClosure(
+      [join(BROKER, 'availability.ts')],
+      seed(HEALTH_SOURCE, "import '@huggingface/transformers';"),
+    );
+    expect(seeded.files).toContain(HEALTH_SOURCE);
+    expect(violations(seeded).length).toBeGreaterThan(0);
   });
 
   test('SEEDED CONTROL — one forbidden import in a real module fails both populations', () => {

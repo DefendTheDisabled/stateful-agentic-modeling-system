@@ -644,24 +644,87 @@ export type EmbeddingClassifierSignalId =
   | 'hresult_887a0007';
 
 /**
- * Closed unavailability reason set (§6.12). Exactly two members — there is no
+ * Closed unavailability reason set (§6.12). There is no
  * `health_subsystem_unavailable` reason, because an incompatible health
  * singleton is an initialization outcome, not a runtime condition.
+ *
+ * **CP-063 B3 adds exactly one member.** §7.2b authorizes a *"deliberately and
+ * minimally extend[ed]"* set *"needed to represent broker unavailability
+ * without coercing it to `terminal_device_loss` or `ownership_stall`"*, and
+ * §12.2's transferred property makes B3 the owner of that mapping.
+ *
+ * `broker_unavailable` means: the model owner is a **separate process** (the
+ * CP-063 broker) that is not currently returning vectors to this realm. It is
+ * one member rather than nine because CP-062's own rule for splitting reasons
+ * is *"the only statement that varies with reason is what ENDS the
+ * condition"* — and every §4.6 broker reason ends the same way, with a later
+ * successful embed, without user action and without replacing this process.
+ * Coercing it into either existing member would make a **false** statement to
+ * an agent: `terminal_device_loss` promises the condition ends only when this
+ * OpenCode/Bun process is replaced (it does not), and `ownership_stall` states
+ * that an embedding operation in this realm has not settled (there is none —
+ * the operation is in another process).
+ *
+ * **Known limit, recorded rather than implied away.** A broker that has hit
+ * §4.11.5's failure bound, or that is holding §4.11.6's GPU posture, genuinely
+ * *does* require an operator action to clear, and at this seam it is
+ * indistinguishable from an ordinary `unavailable`. Distinguishing it needs the
+ * bound/posture facts to reach the client's availability vocabulary, which is
+ * B5 work (§5.2), not B3's.
  */
-export type EmbeddingUnavailableReason = 'terminal_device_loss' | 'ownership_stall';
+export type EmbeddingUnavailableReason =
+  | 'terminal_device_loss'
+  | 'ownership_stall'
+  | 'broker_unavailable';
 
 /**
- * Closed recovery class (§6.12). Two reasons collapse to two classes because
- * the only statement that varies with reason is what ENDS the condition, and
- * that is constant within each class.
+ * Closed recovery class (§6.12). Reasons collapse to classes because the only
+ * statement that varies with reason is what ENDS the condition, and that is
+ * constant within each class.
+ *
+ * `broker_may_recover` is CP-063 B3's third class, and it exists because the
+ * *ending statement* is genuinely a third one: neither "replace this process"
+ * nor "if the operation settles", but "when the separate embedding service
+ * serves again". Reusing `may_self_clear` would have carried its frozen text's
+ * false cause clause into a broker outage.
  */
-export type EmbeddingRecoveryClass = 'replace_realm' | 'may_self_clear';
+export type EmbeddingRecoveryClass =
+  | 'replace_realm'
+  | 'may_self_clear'
+  | 'broker_may_recover';
 
-/** Total recovery-class selector (§6.12). No default branch. */
+/**
+ * Total recovery-class selector (§6.12), **exhaustive by switch** (CP-063
+ * §7.2b, §6 item 7).
+ *
+ * The prior form was `reason === 'terminal_device_loss' ? 'replace_realm' :
+ * 'may_self_clear'`, in which *every* future reason silently became
+ * `may_self_clear` — and therefore silently acquired the "may clear on its own
+ * if the operation settles" instruction text. §7.2b requires replacing that
+ * binary conditional *"so a new reason cannot silently fall through to
+ * `may_self_clear`"*.
+ *
+ * The `never` binding below is the enforcement: under `strict`, adding a member
+ * to {@link EmbeddingUnavailableReason} without adding its case here is a
+ * **compile error**, not a runtime surprise. The unreachable return is the
+ * conservative class rather than a throw — this function is on the
+ * system-instruction display path, where throwing would convert a degraded
+ * condition into a broken turn, and `replace_realm` is the only class that
+ * promises no self-recovery it cannot deliver.
+ */
 export function embeddingRecoveryClass(
   reason: EmbeddingUnavailableReason,
 ): EmbeddingRecoveryClass {
-  return reason === 'terminal_device_loss' ? 'replace_realm' : 'may_self_clear';
+  switch (reason) {
+    case 'terminal_device_loss': return 'replace_realm';
+    case 'ownership_stall': return 'may_self_clear';
+    case 'broker_unavailable': return 'broker_may_recover';
+    default: {
+      const exhaustive: never = reason;
+      void exhaustive;
+      return 'replace_realm';
+    }
+  }
 }
 
 /** The realm-local availability condition (§6.12), as read by consumers. */
@@ -672,9 +735,14 @@ export type EmbeddingAvailabilityCondition =
       readonly reason: EmbeddingUnavailableReason;
       readonly enteredAtMs: number;
       readonly episodeEpoch: number;
-      /** Present only for `ownership_stall`. */
+      /**
+       * The episode key `clearUnavailable` matches on. Present for every
+       * non-terminal reason — `ownership_stall` and CP-063 B3's
+       * `broker_unavailable` — and `null` for `terminal_device_loss`, which is
+       * absorbing and is never cleared.
+       */
       readonly token: number | null;
-      /** Present only for `ownership_stall`. */
+      /** The second coordinate of the episode key above. Same presence rule. */
       readonly generation: number | null;
     };
 

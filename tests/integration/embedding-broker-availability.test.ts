@@ -49,7 +49,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
+import {
+  AvailabilitySeam,
+  BrokerRealmMirror,
+  brokerRealmReason,
+  type AvailabilityReason,
+  type AvailabilityUpdate,
+  type RealmAvailabilityHooks,
+} from '../../src/embedding/broker/availability.js';
+import {
+  FROZEN_INSTRUCTION_TEXTS,
+  selectInstructionText,
+} from '../../src/core/embedding-health.js';
+import { embeddingRecoveryClass } from '../../src/types.js';
 import { BrokerClient } from '../../src/embedding/broker/client.js';
 import { buildComparedCore, type ComparedCore } from '../../src/embedding/broker/execution-profile.js';
 import { writeEndpoint, writeToken } from '../../src/embedding/broker/failure-record.js';
@@ -654,15 +666,22 @@ describe('CP-063 §9.1 item 20 — the seam writes nothing', () => {
     expect(readdirSync(server.dir).sort()).toEqual(before);
   });
 
-  test('availability.ts has no I/O surface in scope at all', () => {
-    // The strongest enforcement available, and the reason the module is written the way it
-    // is: it imports NOTHING but a type, so there is no logger, no singleton and no file
-    // handle an implementer could reach for. The purity test proves the closure statically;
-    // this asserts the property the closure result depends on.
+  test('availability.ts has exactly the B3 bridge import surface and no other', () => {
+    // **Stage A asserted this file imported NOTHING but a type.** CP-063 Rev 43 §7.2b gives it
+    // one job that requires imports — *"Bridge the complete broker-private reason vocabulary
+    // into B3's one live realm condition"* — so the property becomes an EXACT ALLOWLIST rather
+    // than emptiness. That is still a strong assertion and the same one in spirit: there is
+    // still no logger, no file handle and no I/O surface an implementer could reach for, and
+    // adding one fails here. The list is exhaustive and order-sensitive, so a fourth import
+    // cannot arrive quietly.
     const source = readFileSync(
       join(PACKAGE_ROOT, 'src', 'embedding', 'broker', 'availability.ts'), 'utf8');
     const imports = [...source.matchAll(/^\s*import\s.*$/gmu)].map((m) => m[0].trim());
-    expect(imports).toEqual(["import type { FailureReason } from './protocol.js';"]);
+    expect(imports).toEqual([
+      "import { clearUnavailable, enterUnavailable } from '../../core/embedding-health.js';",
+      "import type { EmbeddingUnavailableReason } from '../../types.js';",
+      "import type { FailureReason } from './protocol.js';",
+    ]);
 
     // MEASURE USE, NOT MENTION. `availability.ts` quotes §7.2a and §9.1 item 20 verbatim in
     // its header, so the raw text contains `operational-log`, `toast` and
@@ -679,8 +698,15 @@ describe('CP-063 §9.1 item 20 — the seam writes nothing', () => {
     expect(codeOnly).toContain('AvailabilitySeam');
     expect(codeOnly).not.toContain('Rev 28');
 
+    // `embedding-health` LEAVES this list at Stage B — §7.2b makes reaching the realm
+    // condition this file's job — and the import allowlist above is what now bounds that
+    // reach, to exactly `enterUnavailable`/`clearUnavailable`. Everything else stays, and
+    // together they are the sharper property: the bridge goes through the transition API and
+    // may not reach AROUND it. Writing the operational log directly, dispatching a toast,
+    // minting `semantic_unavailable`, touching the realm carrier at its `Symbol.for` key, or
+    // opening a file would each still fail here.
     for (const forbidden of [
-      'embedding-health', 'operational-log', 'toast', 'semantic_unavailable',
+      'operational-log', 'toast', 'semantic_unavailable',
       'node:fs', 'node:path', 'Symbol.for', 'globalThis',
     ]) {
       expect({ forbidden, inCode: codeOnly.includes(forbidden) })
@@ -976,4 +1002,126 @@ describe('CP-063 §4.11.1a — a throwing runWorker() must not hang its caller',
       .toContain('"threw":true');
     expect(exited).toBe(true);
   }, 120_000);
+});
+
+/* ------------------------------------------------------------------------- */
+/* CP-063 B3 — the bridge into CP-062's live realm condition                   */
+/* ------------------------------------------------------------------------- */
+
+describe('CP-063 B3 — broker availability reaches CP-062 realm readers', () => {
+  /**
+   * The complete broker vocabulary (§9.1 item 20): §4.6's seven wire reasons plus the two
+   * decided client-side. Built from `FAILURE_REASONS` rather than retyped, so a new wire
+   * reason grows this list instead of silently escaping it.
+   */
+  const REASONS: readonly AvailabilityReason[] = [
+    ...FAILURE_REASONS,
+    'unreachable',
+    'refused_profile',
+  ];
+
+  /** Records what `enterUnavailable`/`clearUnavailable` were actually asked to do. */
+  function recordingHooks(): { hooks: RealmAvailabilityHooks; entered: string[]; cleared: number } {
+    const entered: string[] = [];
+    const state = { cleared: 0 };
+    return {
+      entered,
+      get cleared() { return state.cleared; },
+      hooks: {
+        enterUnavailable: (reason) => { entered.push(reason); },
+        clearUnavailable: () => { state.cleared += 1; return true; },
+      },
+    } as { hooks: RealmAvailabilityHooks; entered: string[]; cleared: number };
+  }
+
+  /**
+   * **Why the live-realm arms are NOT in this file, recorded because the first draft put them
+   * here and they passed for the wrong reason.**
+   *
+   * This file deliberately plants incompatible occupants at the health symbol to prove the
+   * worker fails loudly on one. `envelope()` never replaces an incompatible occupant, and
+   * `getEmbeddingAvailability()` reports `{ available: true }` whenever the envelope is null —
+   * so in this process every realm read returns "available" no matter what the bridge did, and
+   * `enterUnavailable` silently no-ops. A live-realm arm here therefore cannot fail, and the
+   * mutation control that was supposed to discriminate it passed vacuously for the same
+   * reason: it observed a null envelope, not an unwired bridge.
+   *
+   * That is exactly §7.2b's division of labour, arrived at the hard way. The real-realm and
+   * reader propagation arms live in `tests/core/embedding-health.test.ts` and
+   * `tests/plugin/embedding-visibility.test.ts`, whose harnesses own a clean carrier. What
+   * stays here is what this file can actually establish: the mapping, the class selection, the
+   * frozen text, and the mirror's episode semantics under INJECTED hooks — which observe the
+   * calls themselves and so cannot be satisfied by a dead realm.
+   */
+  test('the complete vocabulary maps to broker_unavailable, and the list is the whole of it', () => {
+    // Pin the population. A shrunken `FAILURE_REASONS` would otherwise make the loop below
+    // pass while covering less than the vocabulary §13.5.1 requires be mapped.
+    expect(FAILURE_REASONS).toHaveLength(7);
+    expect(REASONS).toHaveLength(9);
+    for (const reason of REASONS) expect(brokerRealmReason(reason)).toBe('broker_unavailable');
+  });
+
+  test('broker_unavailable takes the new class, NOT the may_self_clear a fall-through gives', () => {
+    // §7.2b's requirement is specifically that a new reason *"cannot silently fall through to
+    // `may_self_clear`"*. The prior implementation was `reason === 'terminal_device_loss' ?
+    // 'replace_realm' : 'may_self_clear'`, so `may_self_clear` is not merely a wrong answer —
+    // it is the exact value the defect produces. That makes it the confusable negative.
+    expect(embeddingRecoveryClass('broker_unavailable')).toBe('broker_may_recover');
+    expect(embeddingRecoveryClass('broker_unavailable')).not.toBe('may_self_clear');
+    // The two pre-existing mappings must be untouched, or the fix moved something else.
+    expect(embeddingRecoveryClass('terminal_device_loss')).toBe('replace_realm');
+    expect(embeddingRecoveryClass('ownership_stall')).toBe('may_self_clear');
+  });
+
+  test('the instruction text an agent receives is broker-specific in both roles', () => {
+    for (const role of ['primary', 'delegated'] as const) {
+      const text = selectInstructionText(role, embeddingRecoveryClass('broker_unavailable'));
+      expect(text).toBe(FROZEN_INSTRUCTION_TEXTS[`${role}:broker_may_recover`]);
+      // The two false statements this third class exists to avoid. Reusing either existing
+      // class would have produced exactly one of them, so their ABSENCE is what discriminates.
+      expect(text).not.toContain('an embedding operation has not settled');
+      expect(text).not.toContain('it ends when this OpenCode/Bun process is replaced');
+      // …and the negative clause every frozen text must carry (§11.3 item 34).
+      expect(text).toContain('Do not investigate, restart anything');
+    }
+  });
+
+  test('MUTATION — drop the wiring and the identical failures reach nothing', () => {
+    // B3's wiring IS the mirror, so removing it is the exact mutation. Both directions are
+    // asserted through injected hooks: without a mirror the same nine reasons on the same seam
+    // reach nothing, and with one the very next failure arrives. The second half is what stops
+    // the first being satisfied by a dead seam — or by a dead realm, which is how the earlier
+    // live-realm version of this control fooled itself.
+    const observed = recordingHooks();
+    const seam = new AvailabilitySeam();
+
+    for (const reason of REASONS) seam.emit(reason);
+    expect(observed.entered).toEqual([]);
+
+    const mirror = new BrokerRealmMirror(seam, observed.hooks);
+    seam.emit('worker_failed');
+    expect(observed.entered).toEqual(['broker_unavailable']);
+    mirror.detach();
+  });
+
+  test('the mirror enters once and clears once per episode, by injected observation', () => {
+    // The arms above read the realm; this one reads the CALLS, so an implementation that
+    // happened to leave the realm in the right state by another route is still caught.
+    const observed = recordingHooks();
+    const seam = new AvailabilitySeam();
+    const mirror = new BrokerRealmMirror(seam, observed.hooks);
+
+    for (const reason of REASONS) seam.emit(reason);
+    expect(observed.entered).toEqual(['broker_unavailable']);
+
+    mirror.recordSuccess();
+    mirror.recordSuccess();   // idempotent: no episode is open, so nothing to clear
+    expect(observed.cleared).toBe(1);
+    mirror.detach();
+
+    // Detached, the mirror is inert — a stale subscription would keep writing the realm
+    // after the façade it belonged to was gone.
+    seam.emit('worker_failed');
+    expect(observed.entered).toEqual(['broker_unavailable']);
+  });
 });

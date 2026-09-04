@@ -19,14 +19,34 @@
  * event per non-`ok` outcome, none on success — and B3 proves the propagation where a
  * consumer exists to observe it. Testing a store against itself would prove neither.
  *
- * ## What must NOT appear here, and how that is enforced
+ * ## What must NOT appear here — and what Stage B DELIBERATELY changes
  *
- * §9.1 item 20 asserts this module *"imports no CP-062 health singleton and produces no
- * mirror, toast, `semantic_unavailable` metadata, or operational-log write."* The strongest
- * available enforcement is that **this file imports nothing at all** except a type. There is
- * no I/O surface to misuse, no logger to reach for, and no singleton in scope. An
- * implementer who needs one has to add an import, which is exactly the edit item 20's static
- * half is looking for.
+ * §9.1 item 20 asserted this module *"imports no CP-062 health singleton and produces no
+ * mirror, toast, `semantic_unavailable` metadata, or operational-log write."* At Stage A the
+ * strongest available enforcement was that **this file imported nothing at all** except a
+ * type: no I/O surface to misuse, no logger to reach for, no singleton in scope.
+ *
+ * **CP-063 Rev 43 §7.2b retires exactly that clause for Stage B**, and it is the whole
+ * purpose of B3. This file's authorized Stage-B row reads: *"Bridge the complete
+ * broker-private reason vocabulary into B3's one live realm condition without coercing a
+ * reason or acquiring another model guard."* "B3's one live realm condition" **is** CP-062's
+ * health singleton, so the bridge below imports `core/embedding-health.js` on purpose. The
+ * Stage-A static assertion is updated to Stage B's property rather than silently deleted, and
+ * the surviving prohibitions are unchanged and still enforced:
+ *
+ * - **No model-realm guard.** §9.1 item 21 and §6 item 7 (*"The façade acquires no second
+ *   model-realm guard"*) forbid `write/embedding-process-guard.ts` and its realm-guard
+ *   factory — named here only by description, because the static check measures the symbol's
+ *   MENTION rather than its use, so quoting it in prose would fail the very property this
+ *   comment claims. `core/embedding-health.ts` is neither: the worker
+ *   reaches it through the standalone `validateEmbeddingHealthSingleton()`, which §4.8a
+ *   explicitly places *outside* the guard allowlist. Its whole added static closure is
+ *   `types.ts` → `errors.ts` and `embedding-operational-log.ts` → `constants.ts`,
+ *   `core/debug.ts`, plus `node:` builtins — no `write/embedding.ts`, no `worker.ts`, no
+ *   Transformers, no ORT, and no mention of the guard factory. Item 21's client-path arm
+ *   therefore still holds, and it is asserted, not assumed.
+ * - **No content.** The seam's vocabulary is still a closed union, so nothing below can
+ *   smuggle text, an identifier, or a raw error into the realm condition or the log.
  *
  * §4.6 additionally states that *"Stage-A `availability.ts` itself writes no operational
  * log"* — so `model_unavailable` and its siblings exist here for the typed event and for
@@ -39,6 +59,9 @@
  * crosses this seam. The reason vocabulary is a fixed union rather than a string, so a
  * caller *cannot* smuggle a detail through it without a type error.
  */
+
+import { clearUnavailable, enterUnavailable } from '../../core/embedding-health.js';
+import type { EmbeddingUnavailableReason } from '../../types.js';
 
 import type { FailureReason } from './protocol.js';
 
@@ -90,5 +113,136 @@ export class AvailabilitySeam {
     for (const listener of this.listeners) {
       try { listener({ reason }); } catch { /* see the class note: never a second fault */ }
     }
+  }
+}
+
+/* ------------------------------------------------------------------------- */
+/* CP-063 B3 — the bridge into CP-062's live realm condition                   */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The host-realm reason every broker outcome maps to, and **why it is one value**.
+ *
+ * §13.5.1 requires *"B3's deliberate mapping of the complete broker reason vocabulary"*, and
+ * §6 item 7 requires that *"an unrelated broker reason is never coerced into CP-062's
+ * `terminal_device_loss | ownership_stall`"*. Both are satisfied by mapping all nine members
+ * of {@link AvailabilityReason} onto the single new `broker_unavailable`, and the mapping is
+ * deliberate rather than lazy: CP-062's own rule for splitting reasons is that *"the only
+ * statement that varies with reason is what ENDS the condition"*. Every broker reason ends
+ * the same way — a later successful embed, with no user action and no process replacement —
+ * so a finer split would produce reasons that differ in cause but are **indistinguishable in
+ * the only sentence the user is shown**.
+ *
+ * The distinctions the broker vocabulary does carry are not discarded; they go where they are
+ * actionable. The precise reason continues to reach diagnosis through the typed seam event
+ * above, and §4.6 already forbids surfacing it *"as text to an agent"*.
+ *
+ * **The exhaustive `switch` is the point, not decoration.** §7.2b requires that a new reason
+ * *"cannot silently fall through"*; here the `never` binding makes a ninth broker reason a
+ * compile error at this exact line rather than a silent inheritance of some default.
+ */
+export function brokerRealmReason(reason: AvailabilityReason): EmbeddingUnavailableReason {
+  switch (reason) {
+    // §4.6's seven wire reasons.
+    case 'unavailable':
+    case 'profile_mismatch':
+    case 'invalid_request':
+    case 'queue_full':
+    case 'timeout':
+    case 'worker_failed':
+    case 'model_unavailable':
+    // The two decided client-side, which never reach the wire.
+    case 'unreachable':
+    case 'refused_profile':
+      return 'broker_unavailable';
+    default: {
+      const exhaustive: never = reason;
+      void exhaustive;
+      return 'broker_unavailable';
+    }
+  }
+}
+
+/**
+ * The two realm writes this bridge performs, injectable so a test can drive ordering and
+ * identity deterministically. {@link CORE_REALM_HOOKS} is the real binding.
+ */
+export interface RealmAvailabilityHooks {
+  enterUnavailable(reason: EmbeddingUnavailableReason, token: number, generation: number): void;
+  clearUnavailable(token: number, generation: number): boolean;
+}
+
+/** The real CP-062 realm condition. */
+export const CORE_REALM_HOOKS: RealmAvailabilityHooks = {
+  enterUnavailable: (reason, token, generation) => {
+    enterUnavailable(reason, token, generation);
+  },
+  clearUnavailable: (token, generation) => clearUnavailable(token, generation),
+};
+
+/** Distinguishes episodes owned by different mirrors, so neither clears the other's. */
+let nextMirrorGeneration = 1;
+
+/**
+ * Mirrors the broker's availability into the host realm — B3's actual propagation.
+ *
+ * ## Exactly once per outage, and cleared by recovery
+ *
+ * The seam emits one event per caller-visible failed call, so a blocked backfill emits one
+ * per document. This mirror therefore holds an **episode**: the first failure enters the realm
+ * condition, subsequent failures are absorbed, and the first success clears it. Two mechanisms
+ * enforce that rather than one, deliberately — `enterUnavailable`'s own repeat guard refuses a
+ * second entry while a non-terminal condition is live, and the `episode` field below stops
+ * this mirror from re-entering or from clearing an episode it does not own.
+ *
+ * ## Why the clear is keyed
+ *
+ * `clearUnavailable(token, generation)` matches the recorded episode key, so a success cannot
+ * clear a *newer* episode than the one it belongs to, and a second mirror cannot clear this
+ * one's. The generation coordinate is per-mirror-instance; the token is the episode ordinal.
+ *
+ * ## What this deliberately does NOT do
+ *
+ * It never clears `terminal_device_loss` — `clearUnavailable` refuses terminal, and that
+ * refusal is CP-062's, not restated here. And a broker success is **not** evidence that a
+ * CP-062 in-realm stall has settled, so a success whose clear is refused leaves the condition
+ * exactly as it was and simply retires this mirror's episode.
+ */
+export class BrokerRealmMirror {
+  private readonly hooks: RealmAvailabilityHooks;
+  private readonly generation: number;
+  private episode: number | null = null;
+  private nextEpisode = 1;
+  private readonly unsubscribe: () => void;
+
+  constructor(seam: AvailabilitySeam, hooks: RealmAvailabilityHooks = CORE_REALM_HOOKS) {
+    this.hooks = hooks;
+    this.generation = nextMirrorGeneration++;
+    this.unsubscribe = seam.subscribe((update) => { this.onFailure(update.reason); });
+  }
+
+  /** The seam's failure path. Absorbed after the first, until a success clears the episode. */
+  private onFailure(reason: AvailabilityReason): void {
+    if (this.episode !== null) return;
+    const token = this.nextEpisode++;
+    this.episode = token;
+    this.hooks.enterUnavailable(brokerRealmReason(reason), token, this.generation);
+  }
+
+  /**
+   * Recovery. Called by the façade on a settled successful embedding (§13.5.1: *"recovery
+   * clears present impact without a historical-success notice"* — clearing is the whole of
+   * the effect; no notice is produced).
+   */
+  recordSuccess(): void {
+    const token = this.episode;
+    if (token === null) return;
+    this.episode = null;
+    this.hooks.clearUnavailable(token, this.generation);
+  }
+
+  /** Test/teardown seam: stop mirroring without disturbing the realm condition. */
+  detach(): void {
+    this.unsubscribe();
   }
 }

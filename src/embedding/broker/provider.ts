@@ -71,7 +71,11 @@
  * `src/types.ts`, so this module's import closure stays inside the broker area.
  */
 
-import type { AvailabilitySeam } from './availability.js';
+import {
+  BrokerRealmMirror,
+  type AvailabilitySeam,
+  type RealmAvailabilityHooks,
+} from './availability.js';
 import { newCallEvents, type BrokerClient, type CallEvents } from './client.js';
 import type { ComparedCore } from './execution-profile.js';
 import { MAX_BATCH_ITEMS, type ServiceClass } from './protocol.js';
@@ -108,7 +112,25 @@ export interface BrokerProviderSurface {
 
 export class BrokerEmbeddingProvider implements BrokerProviderSurface {
   private readonly client: BrokerClient;
-  private readonly availability: AvailabilitySeam;
+
+  /**
+   * The host-realm mirror this façade reports **settled success** to (CP-063 B3).
+   *
+   * This field replaces Stage A's `availability: AvailabilitySeam`, which was assigned in the
+   * constructor and never read — the *"false responsibility"* §6's non-gating hygiene item
+   * requires be made real or removed. It is now real and it is read on every successful call.
+   *
+   * The failure direction does **not** flow through here: the mirror subscribes to the seam
+   * itself, so failures reach the realm without the façade mediating them. Only recovery
+   * needs the façade, because the seam carries no success events by construction (§9.1
+   * item 20: *"successful embeddings emit no availability event"*).
+   *
+   * `null` leaves the broker realm-silent — Stage-A behaviour exactly, and the state every
+   * non-B3 test constructs, so wiring the mirror cannot perturb suites that never asked for
+   * it. Production selection of a non-`null` mirror is Phase-D caller wiring, which §7.2b
+   * excludes from Stage B.
+   */
+  private readonly realm: BrokerRealmMirror | null;
 
   /**
    * The one bit §4.5 requires, carried by the instance.
@@ -130,13 +152,30 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
   readonly dimensions: number;
   readonly modelId: string;
 
-  constructor(client: BrokerClient, serviceClass: ServiceClass, availability: AvailabilitySeam) {
+  constructor(client: BrokerClient, serviceClass: ServiceClass, realm: BrokerRealmMirror | null = null) {
     this.client = client;
     this.serviceClass = serviceClass;
-    this.availability = availability;
+    this.realm = realm;
     const profile: ComparedCore = client.expectedProfile();
     this.dimensions = profile.dimensions;
     this.modelId = profile.model;
+  }
+
+  /**
+   * Report recovery when the broker actually produced a vector.
+   *
+   * **The discrimination is "a vector came back", not "the call returned".** An all-null
+   * result is the broker's failure shape (§4.6, all-or-none per request), and the empty batch
+   * writes no wire request at all — neither is evidence the service recovered, and treating
+   * either as recovery would clear a live condition while embeddings were still unavailable.
+   * That is the same false-recovery hazard §13.5.1 names when it forbids a historical-success
+   * notice, reached from the other direction.
+   */
+  private settled(vectors: readonly (Float32Array | null)[]): void {
+    if (this.realm === null) return;
+    for (const vector of vectors) {
+      if (vector !== null) { this.realm.recordSuccess(); return; }
+    }
   }
 
   async embedQuery(text: string): Promise<Float32Array | null> {
@@ -145,6 +184,7 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
       texts: [text],
       serviceClass: this.serviceClass,
     });
+    this.settled(result);
     return result[0] ?? null;
   }
 
@@ -165,6 +205,7 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
       texts: [text],
       serviceClass: this.serviceClass,
     }, call);
+    this.settled(result);
     return result[0] ?? null;
   }
 
@@ -195,11 +236,13 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
     if (texts.length === 1) return [await this.embedOne(texts[0]!, call)];
 
     if (texts.length <= MAX_BATCH_ITEMS) {
-      return this.client.embed({
+      const embedded = await this.client.embed({
         kind: 'document_batch',
         texts,
         serviceClass: this.serviceClass,
       }, call);
+      this.settled(embedded);
+      return embedded;
     }
 
     // §4.5 bounds one `document_batch` request at 1-128 items, so an over-length caller batch
@@ -243,6 +286,11 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
       // partition the input. A failed chunk contributes nulls for its own items only — the
       // mixed array every SAMS call site already reads as FTS-only/pending per item — rather
       // than discarding successful work from the other chunks.
+      //
+      // Recovery is recorded per chunk rather than once over `out`: a partitioned call can
+      // span a broker recovering mid-flight, and the realm condition should end at the chunk
+      // that actually produced a vector, not at the end of a long batch.
+      this.settled(embedded);
       out.push(...embedded);
     }
     return out;
@@ -269,9 +317,21 @@ export interface BrokerProviderPair {
 export function createBrokerProviders(
   client: BrokerClient,
   availability: AvailabilitySeam,
+  realm: RealmAvailabilityHooks | null = null,
 ): BrokerProviderPair {
+  // **CP-063 B3 — ONE mirror per seam, shared by both façades.**
+  //
+  // Two mirrors over one seam would each open an episode for a single outage, so the first
+  // success would clear only its own and leave the realm unavailable with no producer left to
+  // clear it. Sharing one is the same reasoning that puts both façades on one client: the two
+  // service classes are two views of one broker, and its availability is a property of the
+  // broker, not of the class that happened to observe it.
+  //
+  // `realm === null` (the default) constructs no mirror and leaves the seam unbound —
+  // Stage-A behaviour, and what every test that is not about B3 gets.
+  const mirror = realm === null ? null : new BrokerRealmMirror(availability, realm);
   return {
-    foreground: new BrokerEmbeddingProvider(client, 'foreground', availability),
-    background: new BrokerEmbeddingProvider(client, 'background', availability),
+    foreground: new BrokerEmbeddingProvider(client, 'foreground', mirror),
+    background: new BrokerEmbeddingProvider(client, 'background', mirror),
   };
 }

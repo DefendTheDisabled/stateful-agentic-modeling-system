@@ -472,9 +472,17 @@ describe('CP-062 §6.12/§6.14 — frozen text selectors are total', () => {
     }
   });
 
-  test('exactly three toast payloads exist, all warning/8000', () => {
+  test('exactly four toast payloads exist, all warning/8000', () => {
+    // CP-063 B3 adds `entered:broker_may_recover`. There is deliberately no
+    // `escalated:broker_may_recover`: escalation only ever runs TOWARD terminal, so a
+    // broker outage can escalate to `escalated:replace_realm` but never the reverse.
     const keys = Object.keys(FROZEN_TOAST_PAYLOADS);
-    expect(keys.sort()).toEqual(['entered:may_self_clear', 'entered:replace_realm', 'escalated:replace_realm']);
+    expect(keys.sort()).toEqual([
+      'entered:broker_may_recover',
+      'entered:may_self_clear',
+      'entered:replace_realm',
+      'escalated:replace_realm',
+    ]);
     for (const key of keys) {
       const payload = FROZEN_TOAST_PAYLOADS[key as keyof typeof FROZEN_TOAST_PAYLOADS];
       expect(payload.variant).toBe('warning');
@@ -1300,5 +1308,84 @@ describe('CP-062 audit finding MF-05(b) - health entry points never throw for OR
     expect(dispatched.length).toBe(1);
     expect(dispatched[0]).toBe(FROZEN_TOAST_PAYLOADS['entered:replace_realm']);
     expect(getEmbeddingAvailability().available).toBe(false);
+  });
+});
+
+// ─── CP-063 B3 — the third reason, in the live realm ────────────────────────
+
+describe('CP-063 B3 - broker_unavailable in the real realm condition', () => {
+  test('entered: reaches the search reader, and carries its episode key', () => {
+    const result = enterUnavailable('broker_unavailable', 11, 2);
+    expect(result.transition).toBe('entered');
+    expect(result.toastClaimed).toBe(true);
+
+    // The reader §7.2b says must receive it without a source edit.
+    expect(getSemanticUnavailableInfo())
+      .toEqual({ reason: 'broker_unavailable', scope: 'local_project' });
+
+    // The key must be STORED, or the producer could never clear its own episode and the
+    // condition would be permanent while its instruction text promised recovery. Before B3
+    // this branch stored `null` for every reason that was not `ownership_stall`.
+    const condition = getEmbeddingAvailability();
+    expect(condition.available === false && condition.token).toBe(11);
+    expect(condition.available === false && condition.generation).toBe(2);
+  });
+
+  test('repeat broker failures are unchanged and claim no second toast', () => {
+    // The seam emits one event per failed caller call, so a blocked backfill produces one per
+    // document. This is the rule that stops that becoming one toast per document.
+    const toasts = captureToasts();
+    expect(enterUnavailable('broker_unavailable', 11, 2).transition).toBe('entered');
+    const repeat = enterUnavailable('broker_unavailable', 12, 2);
+    expect(repeat.transition).toBe('unchanged');
+    expect(repeat.toastClaimed).toBe(false);
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0]).toBe(FROZEN_TOAST_PAYLOADS['entered:broker_may_recover']);
+    // The confusable negative: reusing CP-062's self-clearing class would have dispatched
+    // THIS payload instead, and its text names an unsettled operation that does not exist.
+    expect(toasts[0]).not.toBe(FROZEN_TOAST_PAYLOADS['entered:may_self_clear']);
+  });
+
+  test('recovery clears on the matching key, and a stale key clears nothing', () => {
+    enterUnavailable('broker_unavailable', 11, 2);
+    // Stale first — a superseded producer must not clear a live episode. Asserting the
+    // refusal BEFORE the success is what stops the success arm passing for any input.
+    expect(clearUnavailable(10, 2)).toBe(false);
+    expect(getSemanticUnavailableInfo()).not.toBeUndefined();
+
+    expect(clearUnavailable(11, 2)).toBe(true);
+    expect(getEmbeddingAvailability()).toEqual({ available: true });
+    expect(getSemanticUnavailableInfo()).toBeUndefined();
+  });
+
+  test('terminal still supersedes a live broker condition, and stays absorbing', () => {
+    const toasts = captureToasts();
+    enterUnavailable('broker_unavailable', 11, 2);
+    const escalated = enterUnavailable('terminal_device_loss');
+    expect(escalated.transition).toBe('escalated');
+    expect(toasts[1]).toBe(FROZEN_TOAST_PAYLOADS['escalated:replace_realm']);
+
+    // …and the reverse direction does NOT hold: a broker failure cannot displace terminal,
+    // nor can a broker recovery clear it.
+    expect(enterUnavailable('broker_unavailable', 13, 2).transition).toBe('unchanged');
+    expect(clearUnavailable(13, 2)).toBe(false);
+    const condition = getEmbeddingAvailability();
+    expect(condition.available === false && condition.reason).toBe('terminal_device_loss');
+  });
+
+  test('REGRESSION - the two pre-B3 reasons behave exactly as before', () => {
+    // The generalized guard and key-storage branches were rewritten; these are the arms that
+    // catch the rewrite having moved existing behaviour rather than only extended it.
+    enterUnavailable('ownership_stall', 7, 3);
+    const stall = getEmbeddingAvailability();
+    expect(stall.available === false && stall.reason).toBe('ownership_stall');
+    expect(stall.available === false && stall.token).toBe(7);
+    expect(clearUnavailable(7, 3)).toBe(true);
+
+    enterUnavailable('terminal_device_loss', 9, 9);
+    const terminal = getEmbeddingAvailability();
+    // Terminal still refuses to carry a key, because it is never cleared.
+    expect(terminal.available === false && terminal.token).toBeNull();
+    expect(terminal.available === false && terminal.generation).toBeNull();
   });
 });

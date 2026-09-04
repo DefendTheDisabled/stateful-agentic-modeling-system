@@ -414,7 +414,10 @@ describe('CP-063 §9.1 item 19(b) — the façade carries the class onto the wir
     const { dir } = await startHarness('svc-frozen');
     const seam = new AvailabilitySeam();
     const { client } = makeTeedClient(dir, seam);
-    const provider = new BrokerEmbeddingProvider(client, 'background', seam);
+    // B3: the third parameter is now the host-realm mirror, not the seam. `null` is the
+    // realm-silent construction this batch-routing test wants — it asserts wire shape, not
+    // availability propagation, and a live mirror would leak realm state into it.
+    const provider = new BrokerEmbeddingProvider(client, 'background', null);
     expect(provider.serviceClass).toBe('background');
     const descriptor = Object.getOwnPropertyDescriptor(provider, 'serviceClass');
     expect(descriptor?.writable ?? true).toBe(true); // a data property today…
