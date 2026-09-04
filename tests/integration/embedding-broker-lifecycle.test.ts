@@ -652,8 +652,11 @@ describe('§4.9 idle is request-based (item 8, Rev 38)', () => {
   });
 
   test('does NOT exit while a parent is outstanding, however long past the window', async () => {
-    // The mid-dispatch guard. A custody window is 126,000 ms — far longer than any plausible
-    // idle window — so a time-only rule would abandon a long batch the client still awaits.
+    // The mid-dispatch guard. A custody window is `SUPERVISOR_CUSTODY_DEADLINE_MS` — far
+    // longer than any plausible idle window — so a time-only rule would abandon a long batch
+    // the client still awaits. **Named, not numbered**: that constant is derived from
+    // `batchTimeoutMs`, so B5's measurement moved it and a restated figure would have been
+    // stranded here without failing anything (F-2).
     let clock = 1_000_000;
     const accepted = clock;
     let outstanding = 1;

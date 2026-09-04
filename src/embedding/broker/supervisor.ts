@@ -648,8 +648,11 @@ export class Supervisor {
    * accepted parent is still unresolved.
    *
    * Both are needed and neither is sufficient. Time-since-acceptance alone would exit in the
-   * middle of a long batch — one 126,000 ms custody window is far longer than any plausible
-   * idle window — abandoning work the client is still waiting on. Outstanding-count alone is
+   * middle of a long batch — one {@link SUPERVISOR_CUSTODY_DEADLINE_MS} window is far longer
+   * than any plausible idle window — abandoning work the client is still waiting on. **Named
+   * rather than numbered deliberately**: that constant is derived from `batchTimeoutMs`, so
+   * B5's measurement moved it off the 126,000 this line used to restate, and the restated
+   * figure was silently stranded — which is finding F-2. Outstanding-count alone is
    * the connection-count reading under a different name: it goes to zero the instant the last
    * request settles, so it says nothing about *quiet*.
    *
@@ -1876,7 +1879,9 @@ export async function runSupervisor(
  *
  * ## Why the test has two conjuncts
  *
- * Time-since-acceptance **alone** would exit mid-dispatch: the custody window (126,000 ms) is
+ * Time-since-acceptance **alone** would exit mid-dispatch: the custody window
+ * ({@link SUPERVISOR_CUSTODY_DEADLINE_MS}, derived from `batchTimeoutMs` and therefore moved
+ * by B5's measurement — see F-2) is
  * far longer than any plausible idle window, so a long batch would cross it while the client
  * is still waiting. `outstandingParentCount() === 0` **alone** is the connection reading
  * wearing a new name — it drops to zero the moment the last request settles and says nothing
