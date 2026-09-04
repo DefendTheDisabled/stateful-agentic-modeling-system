@@ -18,6 +18,23 @@
  * rename and four fail-closed parsers, which is how the "malformed means failure" rule
  * acquires an inconsistent exception. **Queued for Rev 35: §7.2a's row should say four.**
  *
+ * ## `atomicReplace` is EXPORTED, and that widens this claim past four
+ *
+ * Stage B's `diagnostics.ts` (§7.2b's one authorized new file) writes a fifth record under
+ * `R`, and it takes {@link atomicReplace} from here rather than acquiring a sixth private
+ * copy of write-temp-then-rename. Recorded in this header because it changes what the module
+ * *is*: no longer the mechanics for its own four records, but **the single owner of atomic
+ * replacement for the runtime directory** — the ownership the paragraph above already claims
+ * in principle, now relied on from outside.
+ *
+ * Two consequences a future editor needs, neither visible from the export alone. The
+ * durability contract — temp file, `fsyncSync`, `renameSync` — is now a contract with an
+ * external caller, so weakening it silently weakens `diagnostics`. And the fail-closed
+ * *parser* is deliberately NOT shared: `diagnostics.ts` validates its own schema on both the
+ * read and the write side, because its record is bounded and rotating in ways these four are
+ * not. Sharing the writer and not the parser is the intended split. **Rev 44: §7.2b's row
+ * for this file should name the export.**
+ *
  * ## Fail closed, and never parse optimistically
  *
  * §4.11.5 is emphatic and it is the whole point of the module: *"A missing, malformed,

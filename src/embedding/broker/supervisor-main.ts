@@ -109,8 +109,12 @@ if (import.meta.main) {
       // constructor all throw unmarked — so in practice this emits `unknown`. That is
       // deliberate and is stated rather than papered over: the deliverable here is the
       // bounded output, and the diagnosis belongs in `diagnostics.ts`'s file under `R`
-      // (§4.8 item 10, §7.2b), which does not exist yet. Marking sites in `supervisor.ts`
-      // would also put classification logic in a composition root this file forbids.
+      // (§4.8 item 10, §7.2b). **That file now exists** (nested `e88bdbc`) and carries
+      // `lastWorkerExitClass`, `lastAvailabilityReason` and a 16-entry event ring, so the
+      // diagnosis has a home; what remains is that nothing on *this* path marks its
+      // exceptions, which is why `unknown` is still what an operator sees here. Marking
+      // sites in `supervisor.ts` would put classification logic in a composition root this
+      // file forbids, so the marking belongs at the throw sites. Rev 44.
       process.stderr.write(fatalLine('supervisor', error));
       process.exit(EXIT_SUPERVISOR_FATAL);
     }
