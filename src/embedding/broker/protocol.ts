@@ -86,15 +86,21 @@ export const MIN_BUDGET_MS = 1;
  *    partition to fit a timeout would change vectors. The budget must accommodate the
  *    partition, not the other way round.
  * 2. **The CPU path is a fallback**, and a *background* batch waiting up to two minutes there
- *    is acceptable; the foreground query bound (200 ms) is untouched and is what a user waits
- *    on.
+ *    is acceptable; the foreground query bound was untouched by this change and is what a user
+ *    waits on. *(It was 200 ms when this was written. B5 (b) later measured a foreground query
+ *    expiring against another request's in-flight chunk and added a head-of-line allowance, so
+ *    the live value is `foregroundBudgetMs('query', …)`. Named rather than restated — the
+ *    figure here is history and the ceiling decision did not depend on it.)*
  * 3. **The 60,000 figure was set without a cost model.** It was Stage A's stated provisional
  *    value, and §5.2 is explicit that *"Stage B replaces the values with measured ones."*
  *
  * **This raises no landed derived value.** The clamp was not binding at any legal batch size
  * — `MAX_BATCH_ITEMS` is 128 and the derived budget there is 59,600 either side of the change
- * — so `CONSERVATIVE_CLASSIFICATION_BOUND_MS` stays at 179,600 and the custody deadline with
- * it. What moves is **headroom**: the clamp begins to bind at a measured per-item cost of
+ * — so `CONSERVATIVE_CLASSIFICATION_BOUND_MS` was 179,600 either side of it too, and the
+ * custody deadline with it. *(That claim is about THIS change and stays true. The bound has
+ * since moved to 194,000 under B5 (b)'s head-of-line allowance — a different input, not a
+ * revision of this one. `constants.ts` holds the live derivation.)* What moves here is
+ * **headroom**: the clamp begins to bind at a measured per-item cost of
  * ~615 ms/item rather than ~302, so a host about twice as slow as the measured one is still
  * expressible. Under the old ceiling the *worst observed repeat's* implied 324 ms/item would
  * already have clamped, silently dropping the 1.5× margin.

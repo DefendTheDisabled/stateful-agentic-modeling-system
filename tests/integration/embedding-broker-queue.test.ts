@@ -239,11 +239,11 @@ describe('CP-063 §4.7 / §5.2 — the B5-measured batch timeout and the derived
     ) + EMBEDDING_STALL_UNAVAILABLE_MS;
     expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS).toBe(derived);
     // 126,000 under the affine formula (§9.1 item 15, §13.3); 179,600 once B5 measured the
-    // batch cost; 189,200 now that B5 (b)'s head-of-line allowance is on the wire. The custody
+    // batch cost; 194,000 now that B5 (b)'s head-of-line allowance is on the wire. The custody
     // deadline MUST rise with the largest budget a caller can assert or it would terminate a
     // worker inside a legitimately slow dispatch — DD-20's guarantee turned into a
     // spurious-kill generator.
-    expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS).toBe(189_200);
+    expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS).toBe(194_000);
     expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS).toBeGreaterThan(179_600);
 
     // CONFUSABLE NEGATIVE: the PRE-CHANGE derivation must fail the same equality, or "it is
@@ -270,15 +270,28 @@ describe('CP-063 §4.7 / §5.2 — the B5-measured batch timeout and the derived
     // at Stage A and 59,600 after B5; asserting the identity is what survives the next move.
     expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS - REMAINING_BUDGET_MAX_MS)
       .toBe(LARGEST_CLIENT_WIRE_BUDGET_MS);
-    expect(LARGEST_CLIENT_WIRE_BUDGET_MS).toBe(69_200);
+    expect(LARGEST_CLIENT_WIRE_BUDGET_MS).toBe(74_000);
     expect(EMBEDDING_STALL_UNAVAILABLE_MS).toBe(REMAINING_BUDGET_MAX_MS);
   });
 
   test('B5 (b): the head-of-line allowance is DERIVED from the measured table', () => {
-    // The quantity a request can be stuck behind: one dispatched chunk at §4.5's worst input.
-    expect(chunkWorstMs(CPU_Q8_BINDING)).toBe(9_600);
-    expect(chunkWorstMs(CPU_Q8_BINDING))
-      .toBe(PROFILE_BATCH_COST.get(CPU_Q8_BINDING)!.perItemMs * QUEUE_CHUNK_ITEMS);
+    // The quantity a request can be stuck behind: one dispatched chunk at §4.5's worst input,
+    // carrying the same 1.5x margin `batchTimeoutMs` uses.
+    expect(chunkWorstMs(CPU_Q8_BINDING)).toBe(14_400);
+    expect(chunkWorstMs(CPU_Q8_BINDING)).toBe(Math.ceil(
+      PROFILE_BATCH_COST.get(CPU_Q8_BINDING)!.perItemMs * QUEUE_CHUNK_ITEMS * BATCH_TIMEOUT_MARGIN,
+    ));
+
+    // CONFUSABLE NEGATIVE, and it is a correction rather than a hypothetical. The first
+    // revision of this allowance omitted the margin — 300 x 32 = 9,600 — on the reasoning that
+    // `perItemMs` was already a rounded-up worst median. Run `b5-fg-remedy-20260904-104813`
+    // measured that wrong: at 9,600 three of four foreground `query` probes timed out. The
+    // unmargined value is restated here and nowhere in source, so "the allowance is big
+    // enough" cannot be satisfied by the value that was measured too small.
+    const UNMARGINED_ALLOWANCE_MS = PROFILE_BATCH_COST.get(CPU_Q8_BINDING)!.perItemMs
+      * QUEUE_CHUNK_ITEMS;
+    expect(UNMARGINED_ALLOWANCE_MS).toBe(9_600);
+    expect(chunkWorstMs(CPU_Q8_BINDING)).toBeGreaterThan(UNMARGINED_ALLOWANCE_MS);
 
     // Absence refuses; it never defaults — the same rule `batchTimeoutMs` follows, and for the
     // same reason: a CPU-derived allowance on a GPU binding is a fabricated measurement.
@@ -288,29 +301,70 @@ describe('CP-063 §4.7 / §5.2 — the B5-measured batch timeout and the derived
   });
 
   test('B5 (b): the foreground budget COVERS one chunk — the scalar budgets did NOT', () => {
-    // Run `b5-fg-20260904-093200`: behind one landed 32 x 2,048-character chunk measured at
-    // 9,062.47 ms, query was served 0/4, document 0/4 and document_batch(1) 2/4, every latency
-    // pinned to its own budget — §4.5 pre-dispatch expiries, not inference. Restated here and
-    // nowhere in source, so the comparison below cannot be satisfied by the code under test.
-    const MEASURED_CHUNK_MS_32_AT_2048 = 9_062;
+    // **The bar is the head-of-line wait as MEASURED THROUGH THE SUPERVISOR, not the chunk's
+    // worker-boundary inference time.** B5-cpu measured the 32 x 2,048 chunk at 9,062.47 ms at
+    // the worker boundary and its own deviation 4 warns that figure "excludes queueing and the
+    // 32-item chunk dispatch overhead that a real `document_batch` incurs". Run
+    // `b5-fg-remedy-20260904-104813` measured the quantity that actually matters — what a
+    // foreground caller waits — at 10,591-11,436 ms for probes that were SERVED. Both numbers
+    // are restated here and nowhere in source.
+    const CHUNK_MS_AT_WORKER_BOUNDARY = 9_062;
+    const WORST_SERVED_HEAD_OF_LINE_MS = 11_436;
+    // **A CENSORED observation, and it is recorded as censored rather than as a maximum.** One
+    // `document_batch(1)` probe timed out at 12,054.55 ms against its 12,050 ms budget, so its
+    // true wait is strictly greater than this and unknown. Using the largest *served* value as
+    // "the worst" would understate the quantity; the budget has to clear this one too.
+    const CENSORED_WAIT_EXCEEDS_MS = 12_054;
+    expect(WORST_SERVED_HEAD_OF_LINE_MS).toBeGreaterThan(CHUNK_MS_AT_WORKER_BOUNDARY);
+    expect(CENSORED_WAIT_EXCEEDS_MS).toBeGreaterThan(WORST_SERVED_HEAD_OF_LINE_MS);
 
-    expect(foregroundBudgetMs('query', 1, CPU_Q8_BINDING)).toBe(9_800);
-    expect(foregroundBudgetMs('document', 1, CPU_Q8_BINDING)).toBe(11_600);
-    expect(foregroundBudgetMs('document_batch', 1, CPU_Q8_BINDING)).toBe(12_050);
-    expect(foregroundBudgetMs('document_batch', 128, CPU_Q8_BINDING)).toBe(69_200);
+    expect(foregroundBudgetMs('query', 1, CPU_Q8_BINDING)).toBe(14_600);
+    expect(foregroundBudgetMs('document', 1, CPU_Q8_BINDING)).toBe(16_400);
+    expect(foregroundBudgetMs('document_batch', 1, CPU_Q8_BINDING)).toBe(16_850);
+    expect(foregroundBudgetMs('document_batch', 128, CPU_Q8_BINDING)).toBe(74_000);
 
-    // THE DISCRIMINATING PAIR, and it is the whole finding. Each landed budget now exceeds the
-    // chunk it can be stuck behind; each PRE-CHANGE budget must FAIL that same comparison, or
+    // THE DISCRIMINATING SET, and it is the whole finding. Each landed budget exceeds the worst
+    // head-of-line wait actually observed; each PRE-CHANGE budget must FAIL that comparison, or
     // "the budget covers a chunk" is satisfied by any large number and establishes nothing.
+    // The 9,600 allowance is in the list because it is the value this pass measured too small —
+    // a correction, not a hypothetical.
     for (const [kind, n, preChange] of [
       ['query', 1, EMBEDDING_QUERY_TIMEOUT_MS],
       ['document', 1, EMBEDDING_DOCUMENT_TIMEOUT_MS],
       ['document_batch', 1, batchTimeoutMs(1, CPU_Q8_BINDING)],
     ] as const) {
+      // The landed budget clears even the censored observation.
       expect(foregroundBudgetMs(kind, n, CPU_Q8_BINDING))
-        .toBeGreaterThan(MEASURED_CHUNK_MS_32_AT_2048);
-      expect(preChange).toBeLessThan(MEASURED_CHUNK_MS_32_AT_2048);
+        .toBeGreaterThan(CENSORED_WAIT_EXCEEDS_MS);
+      // Every pre-remedy budget fails against the wait that was actually observed.
+      expect(preChange).toBeLessThan(WORST_SERVED_HEAD_OF_LINE_MS);
     }
+
+    // **The margin's own discriminator, stated per kind because the blanket claim is FALSE.**
+    // The unmargined 9,600 allowance did not fail everywhere: it failed `query` outright — 3 of
+    // 4 probes timed out at 9,800 — while `document` (11,600) and `document_batch(1)` (12,050)
+    // sat on a knife-edge, one document probe returning at 11,436 with 164 ms to spare and one
+    // batch probe timing out at 12,054. Asserting "the unmargined budget fails" for all three
+    // would be untrue of two of them, so the claim is made where it holds and the knife-edge is
+    // asserted as a knife-edge.
+    const unmargined = (base: number): number => base + 9_600;
+
+    // `query` failed outright — its unmargined budget sits below a wait we watched complete.
+    expect(unmargined(EMBEDDING_QUERY_TIMEOUT_MS)).toBe(9_800);
+    expect(unmargined(EMBEDDING_QUERY_TIMEOUT_MS)).toBeLessThan(WORST_SERVED_HEAD_OF_LINE_MS);
+
+    // `document_batch(1)` also failed: a probe timed out AT its unmargined budget, so the wait
+    // it was measuring exceeded that budget.
+    expect(unmargined(batchTimeoutMs(1, CPU_Q8_BINDING))).toBe(12_050);
+    expect(unmargined(batchTimeoutMs(1, CPU_Q8_BINDING))).toBeLessThan(CENSORED_WAIT_EXCEEDS_MS);
+
+    // `document` survived — and only just. A bound that clears the observation by 164 ms is a
+    // coincidence, not a margin, and that is the argument for the 1.5x rather than a claim that
+    // every unmargined budget failed.
+    const documentSlackMs = unmargined(EMBEDDING_DOCUMENT_TIMEOUT_MS) - WORST_SERVED_HEAD_OF_LINE_MS;
+    expect(documentSlackMs).toBe(164);
+    expect(foregroundBudgetMs('document', 1, CPU_Q8_BINDING) - WORST_SERVED_HEAD_OF_LINE_MS)
+      .toBeGreaterThan(4_000);
 
     // The allowance is exactly what separates them — not a coincidence of two numbers.
     expect(foregroundBudgetMs('query', 1, CPU_Q8_BINDING) - EMBEDDING_QUERY_TIMEOUT_MS)
@@ -748,7 +802,7 @@ describe('CP-063 B5 (b) — queueing is not charged to a background parent', () 
     expect(q.chunkSucceeded('b', vecs(1)).kind).toBe('more');
 
     // 900 ms more — 2,100 of its own compute, past the budget. Its retention deadline is
-    // 189,200 ms away, so this is the compute rule firing and nothing else could have.
+    // 194,000 ms away, so this is the compute rule firing and nothing else could have.
     const third = q.selectNext(RECEIVED_AT + 2_100);
     expect(q.computeMsFor('b')).toBe(2_100);
     expect(third.dispatch).toBeNull();

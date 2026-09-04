@@ -394,15 +394,34 @@ export const QUEUE_CHUNK_ITEMS = 32;
  * CPU/q8), and parity with the incumbent's composition is load-bearing. So the budget moves
  * to the measurement instead of the measurement to the budget.
  *
- * ## No 1.5× margin here, deliberately
+ * ## The 1.5× margin IS applied, and the first attempt without it was measured wrong
  *
- * {@link BATCH_TIMEOUT_MARGIN} covers a *caller's own* work, where a contended host inflates
- * every item. This term covers **someone else's** in-flight chunk, and {@link perItemMs} is
- * already the round-up of the worst per-item median across N at §4.5's 2,048-character
- * ceiling (298.9 → 300). At {@link QUEUE_CHUNK_ITEMS} = 32 that gives 9,600 ms against the
- * 9,062 ms actually measured — 538 ms of headroom in the allowance itself. Multiplying by 1.5
- * again would compound one conservative estimate with another and push a foreground query's
- * budget past 15 s, which is a staleness bound nobody wants.
+ * An earlier revision of this function omitted {@link BATCH_TIMEOUT_MARGIN} on the reasoning
+ * that it *"covers a caller's own work"* while this term covers someone else's chunk, and that
+ * `perItemMs` — the round-up of the worst per-item median across N (298.9 → 300) — was already
+ * conservative enough. **That reasoning was wrong and the measurement is what says so.**
+ *
+ * At 9,600 ms, run `b5-fg-remedy-20260904-104813` put three of four foreground `query` probes
+ * at `timeout`, each pinned to its own 9,800 ms budget, while `document` and
+ * `document_batch(1)` probes in the same triples were **served at 10,591–11,436 ms**. The
+ * head-of-line wait is therefore ~10.6–11.4 s where the allowance claimed 9.6 s.
+ *
+ * **The gap is structural, not host noise, and B5-cpu named it in advance.** Its deviation 4
+ * records that 9,062 ms was measured *"at the WORKER boundary, not through the supervisor's
+ * queue… it therefore excludes queueing and the 32-item chunk dispatch overhead that a real
+ * `document_batch` incurs."* Head-of-line is a **supervisor-boundary** quantity: it contains
+ * the chunk's inference *plus* frame encode, the IPC hop, decode, and the response path for
+ * ~64 KB of text and ~98 KB of vectors. A per-item round-up covers per-item rounding; it
+ * cannot cover per-chunk overhead.
+ *
+ * {@link BATCH_TIMEOUT_MARGIN} is the constant that already exists for exactly this — its own
+ * note says the bound *"must absorb ordinary host contention without absorbing a genuine
+ * stall"* — so the allowance uses it rather than inventing a second fudge factor. 300 × 32 ×
+ * 1.5 = **14,400 ms**, against a worst *served* observation of 11,436 ms: 2,964 ms of headroom.
+ *
+ * **What would reverse it:** a supervisor-boundary measurement of the chunk unit. That is the
+ * honest instrument here and it does not exist yet; this margin is the conservative stand-in
+ * for it, and it is stated as a stand-in rather than as a measurement.
  *
  * @throws RangeError for a binding with no measured entry — absence refuses; see
  *   {@link PROFILE_BATCH_COST}.
@@ -412,7 +431,7 @@ export function chunkWorstMs(binding: string): number {
   if (cost === undefined) {
     throw new RangeError(`no measured per-item cost for execution profile binding ${binding}`);
   }
-  return cost.perItemMs * QUEUE_CHUNK_ITEMS;
+  return Math.ceil(cost.perItemMs * QUEUE_CHUNK_ITEMS * BATCH_TIMEOUT_MARGIN);
 }
 
 /** §4.7's three caller rules, before any class-dependent term. Scalars are the incumbent's
@@ -432,9 +451,9 @@ function baseBudgetMs(kind: RequestKind, itemCount: number, binding: string): nu
  * foregroundBudgetMs(kind, n, binding) = min(base(kind, n, binding) + chunkWorstMs(binding), cap)
  * ```
  *
- * Landed CPU/q8 values: query **9,800**, document **11,600**, `document_batch(1)` **12,050**,
- * `document_batch(128)` **69,200**. The cap is {@link REMAINING_BUDGET_MAX_MS}; it does not
- * bind at any legal batch size on this binding (69,200 < 120,000).
+ * Landed CPU/q8 values: query **14,600**, document **16,400**, `document_batch(1)` **16,850**,
+ * `document_batch(128)` **74,000**. The cap is {@link REMAINING_BUDGET_MAX_MS}; it does not
+ * bind at any legal batch size on this binding (74,000 < 120,000).
  *
  * **What this reproduces, and it is not a regression.** On the CPU fallback the incumbent runs
  * one in-process ORT session, so a caller there waits behind whatever inference is already
@@ -536,13 +555,18 @@ export const LARGEST_CLIENT_WIRE_BUDGET_MS = Math.max(
  *
  * At the Stage-A values this read `max(200, 2000, 6000) + 120000 = 126,000 ms`, the figure
  * §9.1 item 15 and §13.3 state. B5's measured batch bound took it to 179,600, and B5 (b)'s
- * foreground allowance takes it to **189,200**:
+ * foreground allowance takes it to **194,000**:
  *
  * ```
- * 126,000  Stage A          max(200, 2000, 6000)          + 120,000
- * 179,600  B5 (batch cost)  max(200, 2000, 59,600)        + 120,000
- * 189,200  B5 (b) remedy    max(9,800, 11,600, 69,200)    + 120,000
+ * 126,000  Stage A          max(200, 2000, 6000)             + 120,000
+ * 179,600  B5 (batch cost)  max(200, 2000, 59,600)           + 120,000
+ * 194,000  B5 (b) remedy    max(14,600, 16,400, 74,000)      + 120,000
  * ```
+ *
+ * The B5 (b) row was briefly 189,200, from a head-of-line allowance without
+ * {@link BATCH_TIMEOUT_MARGIN}. Measurement rejected that allowance (see {@link chunkWorstMs}),
+ * and this bound moved with it — which is the derivation working as intended rather than a
+ * second revision of the same decision.
  *
  * **Raising {@link REMAINING_BUDGET_MAX_MS} to 120,000 did NOT move it, and that check is
  * worth keeping stated rather than assumed.** The clamp was never binding at a legal batch
@@ -551,11 +575,11 @@ export const LARGEST_CLIENT_WIRE_BUDGET_MS = Math.max(
  *
  * **The margin over the wire ceiling, and why it is the same relationship.** A peer may put up
  * to {@link REMAINING_BUDGET_MAX_MS} = 120,000 ms on the wire, and `supervisor.ts` turns that
- * into `receivedAt + remainingBudgetMs`. **189,200 > 120,000**, so the custody deadline still
+ * into `receivedAt + remainingBudgetMs`. **194,000 > 120,000**, so the custody deadline still
  * exceeds the largest deadline any peer can assert. Because this bound is
  * {@link LARGEST_CLIENT_WIRE_BUDGET_MS} + {@link EMBEDDING_STALL_UNAVAILABLE_MS} and the stall
  * term equals the ceiling exactly, **the margin is always our own largest budget**: it was
- * 119,600 at Stage A, 59,600 after B5, and **69,200** now. That identity is the invariant to
+ * 119,600 at Stage A, 59,600 after B5, and **74,000** now. That identity is the invariant to
  * re-check if §4.5's ceiling moves again — it is what makes the bound derived rather than
  * transcribed.
  *
@@ -735,7 +759,7 @@ export const BACKGROUND_CLIENT_WAIT_MS = SUPERVISOR_CUSTODY_DEADLINE_MS;
  *
  * **`Math.max` rather than the constant alone.** §4.5 lets a peer assert up to
  * {@link REMAINING_BUDGET_MAX_MS}, and a retention bound below a legally-asserted budget would
- * silently truncate it. Today the constant dominates (189,200 > 120,000) and an arm asserts
+ * silently truncate it. Today the constant dominates (194,000 > 120,000) and an arm asserts
  * that; the `max` is what keeps the relation correct if either moves.
  *
  * **Defined here, not inline in `supervisor.ts`.** A test that restated this rule would pass
