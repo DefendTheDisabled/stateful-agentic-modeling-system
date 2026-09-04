@@ -934,9 +934,13 @@ describe('CP-063 §4.10 / §13.3 row 17 — wedged worker at the custody deadlin
     // custody deadline — had the client give up at 200 ms and the custody deadline never
     // fire. The arm failed in 370 ms and the *timing*, not the message, was the diagnosis.
     //
-    // `batchTimeoutMs(n) = min(2000 + 500*ceil(n/16), 8000)` peaks at **6,000 ms** for the
-    // 128-item maximum, so a 128-item `document_batch` buys the largest budget reachable and
-    // the deadline must sit well inside it.
+    // `batchTimeoutMs(n, binding)` is monotonic in `n`, so a 128-item `document_batch` — the
+    // §4.5 maximum — buys the largest budget reachable and the deadline must sit well inside
+    // it. **The figure is deliberately not restated here.** B5 measured the per-item cost and
+    // replaced the formula; the 128-item budget was 6,000 ms before that and is whatever
+    // `batchTimeoutMs(128, 'cpu/q8')` now returns. Five comments and three source sites that
+    // had restated the old number were stranded by the change without failing anything
+    // (F-2) — a retired value is safe to name as history, a live one is not.
     const rig = await makeRig('wedge', { mode: 'wedge', custodyDeadlineMs: 2_000 });
 
     // §4.8 step 5, performed by the harness.
@@ -971,7 +975,13 @@ describe('CP-063 §4.10 / §13.3 row 17 — wedged worker at the custody deadlin
 
     // **The supervisor's deadline is what ended this, not the client's.** Without this the
     // arm is satisfied by a client that simply timed out, which is exactly the defect the
-    // first draft had. The custody deadline is 2,000 ms and the client budget is 6,000 ms.
+    // first draft had. The lower bound is the `custodyDeadlineMs` this rig was built with;
+    // the upper bound is far below the client's own budget, so a client timeout cannot reach
+    // it. **Both bounds are bare literals, restating values that live elsewhere** — the 2,000
+    // above and, formerly, the client budget. That is a real coupling F-2 did not repair,
+    // because repairing it changes an assertion rather than a comment, and this pass is a
+    // comment pass. Rev 44 owns deriving them from `custodyDeadlineMs` and
+    // `timeoutFor('document_batch', 128)`.
     expect(elapsed).toBeGreaterThanOrEqual(2_000);
     expect(elapsed).toBeLessThan(6_000);
 
@@ -1067,7 +1077,8 @@ describe('CP-063 §4.10 / §13.3 row 17 — wedged worker at the custody deadlin
    * Without this, the arm above is satisfied by a supervisor that terminates every worker.
    */
   test.if(IS_WINDOWS)('CONTROL — a slow-but-progressing worker survives the same deadline', async () => {
-    // Same shape as the arm above — 128-item batch, 6,000 ms client budget — with exactly
+    // Same shape as the arm above — 128-item batch, whatever client budget
+    // `batchTimeoutMs(128, 'cpu/q8')` yields — with exactly
     // ONE variable changed: the worker answers each chunk in 300 ms instead of never. The
     // custody deadline sits at 4,000 ms, comfortably above the per-dispatch cost and below
     // the client's budget, so a termination here would be attributable to the deadline
@@ -1380,8 +1391,8 @@ describe('CP-063 DD-18 / §13.3 row 3 residue — one failed chunk in a 4-chunk 
     // **The two assertions below exist because a mutation proved the ones above vacuous.**
     // Replacing `chunkFailed`'s settlement with `null` — so the supervisor silently drops the
     // parent instead of failing it — left every assertion above still true: the client simply
-    // waits out its 6,000 ms budget and returns the same 128 nulls, with the same single
-    // event and the same two dispatches. All-null is reached by BOTH routes, so all-null
+    // waits out its `batchTimeoutMs(128, ...)` budget and returns the same 128 nulls, with the
+    // same single event and the same two dispatches. All-null is reached by BOTH routes, so all-null
     // cannot discriminate them. §17.7 records the same shape in arm (g).
     //
     // What separates them is *how* the caller learned: an actively-settled parent fails in
@@ -1415,7 +1426,9 @@ describe('CP-063 DD-18 / §13.3 row 3 residue — one failed chunk in a 4-chunk 
  * A 128-item `document_batch` is used throughout rather than a `query`: `client.ts` uses
  * `timeoutFor(kind, n)` as both its own timer and the supervisor's `remainingBudgetMs`, and
  * `EMBEDDING_QUERY_TIMEOUT_MS` is **200 ms** — far too short for a custody deadline to fire
- * inside. The batch form peaks at 6,000 ms, so a 300 ms deadline sits comfortably within it.
+ * inside. The batch form peaks at `batchTimeoutMs(128, 'cpu/q8')`, which B5 measured and
+ * which is orders above a 300 ms deadline; naming the function rather than its value is what
+ * keeps this true across the next measurement (F-2).
  */
 describe('CP-063 §4.10 — the draining window and its branches', () => {
   /**
@@ -2520,21 +2533,47 @@ describe('§4.6 - a response echoing another generation is rejected (D-4)', () =
     const live = String(released?.generation ?? '');
     expect(live, 'the released generation must be the pinned 32-hex shape').toMatch(/^[0-9a-f]{32}$/u);
 
-    // ARRIVAL CALIBRATION. The fixture must genuinely have answered, or "no vector was
-    // delivered" is equally satisfied by a worker that never responded — which is a different
-    // fact wearing the same result.
-    const responded = log.filter((e) => e.event === 'responded');
-    expect(responded.length, 'the fixture must have written a response').toBe(1);
-    expect(responded[0]!.echoed, 'and it must have echoed the WRONG generation')
-      .toBe('b'.repeat(32));
+    // ARRIVAL CALIBRATION, taken from the HOST's own record rather than the fixture's log.
+    //
+    // **The instrument this replaces asserted an ordering the fixture's source inverts.** It
+    // read `worker.jsonl` for a `responded` line the instant `dispatch()` resolved. But the
+    // fixture writes the response FRAME first and appends its log line after
+    // (`FIXTURE_WORKER_SOURCE`: `out(encodeResponseFrame(...))` then
+    // `ev({ event: 'responded' })`), so the parent can parse the frame, reject the echo and
+    // settle the dispatch before that append happens. In isolation the parent's work happens
+    // to be slower and the read succeeded 5/5; under CPU contention the scheduling flips and
+    // it read `Received: 0`. Passing was luck, not correctness — F-4, discriminated by
+    // 5x isolation (0 failures) against 3x a loaded partial suite (1 failure, this arm, with
+    // the CONTROL below passing in the same run).
+    //
+    // The replacement is the host's `stale_frame_rejected` diagnostic. It is CAUSALLY
+    // UPSTREAM of the outcome already awaited above — the host emits it while rejecting the
+    // frame, on the path that produces `worker_failed` — so it cannot lag the thing it
+    // calibrates, at any load. And it is strictly more informative: a host that received no
+    // frame cannot emit it at all, and its detail carries BOTH sides of the comparison, which
+    // is what makes "no vector was delivered" attributable to the echo rather than to a
+    // worker that never answered.
+    const stale = rig.hostEvents.filter((e) => e.event === 'stale_frame_rejected');
+    expect(stale.length, 'a frame must have ARRIVED and been rejected for its echo').toBe(1);
+    expect(stale[0]!.detail).toContain(`echo=${'b'.repeat(32)}`);
+    expect(stale[0]!.detail).toContain(`current=${live}`);
     // The two sides really are different, so the comparison under test is a live one.
     expect(live).not.toBe('b'.repeat(32));
 
-    // The rejection is recorded, and names both sides of the comparison.
-    const stale = rig.hostEvents.filter((e) => e.event === 'stale_frame_rejected');
-    expect(stale.length, 'the echo mismatch must be recorded').toBe(1);
-    expect(stale[0]!.detail).toContain(`echo=${'b'.repeat(32)}`);
-    expect(stale[0]!.detail).toContain(`current=${live}`);
+    // **The fixture-side `responded` read is deliberately GONE, and it is unreachable rather
+    // than merely slow.** A bounded 10,000 ms wait for it was tried first and measured: it
+    // timed out under the same load, at 10,184 ms, with the host assertions above already
+    // green. The cause is in `worker-host.ts` — the echo mismatch emits the diagnostic and
+    // then calls `onWorkerGone(...)`, which tears the worker down — while the fixture writes
+    // the response FRAME at `out(...)` and appends its `responded` line four statements
+    // later. The host can therefore reject, terminate, and settle the dispatch inside the
+    // fixture's own gap, and no wait can recover a line a killed process will never write.
+    // In isolation the fixture happened to win that race 5/5; that was luck.
+    //
+    // **Where the far-side agreement lives instead.** The residual this read was meant to
+    // retire — a host agreeing with its own mis-parse — is retired by the CONTROL below,
+    // which runs the SAME fixture with only the echoed field changed, is NOT terminated, and
+    // therefore reads the fixture's own log safely. Two arms, one variable.
 
     // And the consequence: no vector reaches the caller. A relabelling host would have
     // returned `ok` here with 768 perfectly good floats from a worker it could not identify.
