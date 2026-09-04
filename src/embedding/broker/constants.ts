@@ -41,6 +41,12 @@ import {
   EMBEDDING_MAX_BATCH_SIZE,
   EMBEDDING_STALL_UNAVAILABLE_MS,
 } from '../../constants.js';
+// TYPE-ONLY, and that is the whole reason it is admissible here. A value import of
+// `protocol.js` would drag `node:crypto`, `framing.js` and `execution-profile.js` into the
+// closure of every module reaching this file — the trade this file refuses twice above for
+// `MAX_BUDGET_MS` and `formatProfileBinding`. A type erases at emit, so the runtime closure
+// `embedding-broker-worker-quiescence` scans is unchanged.
+import type { RequestKind, ServiceClass } from './protocol.js';
 
 /**
  * The process exit code carrying the broker-private **`terminal_guard`** exit class.
@@ -349,12 +355,178 @@ export function batchTimeoutMs(itemCount: number, binding: string): number {
 export const CPU_Q8_BINDING = 'cpu/q8';
 
 /* ------------------------------------------------------------------------- */
+/* B5 (b) remedy — the head-of-line allowance and the class-dependent budgets  */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * PROVISIONAL (§5.2). Maximum items dispatched to the worker in one chunk.
+ *
+ * A 128-item batch becomes 4 dispatches, so foreground work waits at most one chunk rather
+ * than one full batch. **See {@link chunkItemsFor} for the scope decision and the CP tension
+ * it resolves.**
+ *
+ * **Declared here rather than with the rest of §5.2's quantities**, because
+ * {@link LARGEST_CLIENT_WIRE_BUDGET_MS} is evaluated at module load and reaches this value
+ * through {@link chunkWorstMs}; declared below it would be in that expression's temporal dead
+ * zone and every import of this module would throw.
+ */
+export const QUEUE_CHUNK_ITEMS = 32;
+
+/**
+ * The worst-case duration of **one dispatched chunk** on `binding` — the quantity a request
+ * can be stuck behind and cannot preempt.
+ *
+ * ## The measurement this exists to answer
+ *
+ * B5 (b), run `b5-fg-20260904-093200`, measured foreground probes against a background flood
+ * through the real chain. Queue **depth** did not block foreground: 32 parents at
+ * {@link QUEUE_GLOBAL_DEPTH_CAP} of cheap text served every probe (query median 116.6 ms).
+ * One landed chunk of **long** text defeated every scalar budget: behind a
+ * {@link QUEUE_CHUNK_ITEMS} × 2,048-character chunk measured at **9,062 ms**, a 200 ms query
+ * was served 0/4, a 2,000 ms document 0/4 and a 2,450 ms `document_batch(1)` 2/4 — every
+ * latency pinned to its own budget, so those nulls were §4.5 pre-dispatch expiries rather
+ * than inference.
+ *
+ * ## Why the allowance and not a smaller chunk
+ *
+ * The obvious lever is {@link QUEUE_CHUNK_ITEMS}, and it is **refused**: the chunk is the
+ * batch the model sees, composition changes vectors (A1: scalar versus batch differs 18/18 on
+ * CPU/q8), and parity with the incumbent's composition is load-bearing. So the budget moves
+ * to the measurement instead of the measurement to the budget.
+ *
+ * ## No 1.5× margin here, deliberately
+ *
+ * {@link BATCH_TIMEOUT_MARGIN} covers a *caller's own* work, where a contended host inflates
+ * every item. This term covers **someone else's** in-flight chunk, and {@link perItemMs} is
+ * already the round-up of the worst per-item median across N at §4.5's 2,048-character
+ * ceiling (298.9 → 300). At {@link QUEUE_CHUNK_ITEMS} = 32 that gives 9,600 ms against the
+ * 9,062 ms actually measured — 538 ms of headroom in the allowance itself. Multiplying by 1.5
+ * again would compound one conservative estimate with another and push a foreground query's
+ * budget past 15 s, which is a staleness bound nobody wants.
+ *
+ * @throws RangeError for a binding with no measured entry — absence refuses; see
+ *   {@link PROFILE_BATCH_COST}.
+ */
+export function chunkWorstMs(binding: string): number {
+  const cost = PROFILE_BATCH_COST.get(binding);
+  if (cost === undefined) {
+    throw new RangeError(`no measured per-item cost for execution profile binding ${binding}`);
+  }
+  return cost.perItemMs * QUEUE_CHUNK_ITEMS;
+}
+
+/** §4.7's three caller rules, before any class-dependent term. Scalars are the incumbent's
+ *  exactly (Rev 24's defect was collapsing them into the batch formula). */
+function baseBudgetMs(kind: RequestKind, itemCount: number, binding: string): number {
+  if (kind === 'query') return EMBEDDING_QUERY_TIMEOUT_MS;
+  if (kind === 'document') return EMBEDDING_DOCUMENT_TIMEOUT_MS;
+  return batchTimeoutMs(itemCount, binding);
+}
+
+/**
+ * The budget a **`foreground`** request carries: its own work plus one chunk it may be stuck
+ * behind. Both the client's own wait and the supervisor's `expiresAt` derive from it, so a
+ * foreground request queued behind an in-flight chunk is **served after it, not expired**.
+ *
+ * ```
+ * foregroundBudgetMs(kind, n, binding) = min(base(kind, n, binding) + chunkWorstMs(binding), cap)
+ * ```
+ *
+ * Landed CPU/q8 values: query **9,800**, document **11,600**, `document_batch(1)` **12,050**,
+ * `document_batch(128)` **69,200**. The cap is {@link REMAINING_BUDGET_MAX_MS}; it does not
+ * bind at any legal batch size on this binding (69,200 < 120,000).
+ *
+ * **What this reproduces, and it is not a regression.** On the CPU fallback the incumbent runs
+ * one in-process ORT session, so a caller there waits behind whatever inference is already
+ * running — the same head-of-line latency, unbudgeted and unnamed. §4.7 already records the
+ * companion consequence in the other direction (*"a 200 ms query cannot survive a cold
+ * start"*). On a GPU binding one chunk is sub-second and this term is small; the CPU numbers
+ * are what a fallback costs, stated rather than hidden behind a null.
+ *
+ * **Scope, stated because the term is exactly one chunk.** It covers the *worker* head-of-line
+ * quantity §5.1 names. It does **not** cover queueing behind foreground peers, nor the one
+ * background chunk §5's anti-starvation rule may insert after
+ * {@link QUEUE_FOREGROUND_RUN_BEFORE_BACKGROUND} consecutive foreground dispatches. A
+ * foreground request that meets both waits longer than this budget and expires — correctly,
+ * because at that point it *is* stale.
+ *
+ * @throws RangeError for a binding with no measured entry.
+ */
+export function foregroundBudgetMs(
+  kind: RequestKind,
+  itemCount: number,
+  binding: string,
+): number {
+  return Math.min(
+    baseBudgetMs(kind, itemCount, binding) + chunkWorstMs(binding),
+    REMAINING_BUDGET_MAX_MS,
+  );
+}
+
+/**
+ * The budget a **`background`** request carries: its own compute, with **no queueing
+ * allowance and none needed**.
+ *
+ * ## The finding
+ *
+ * B5 (b) ran two 128 × 2,048-character background parents on one worker. Each needs ~38,257 ms
+ * of inference; chunked at {@link QUEUE_CHUNK_ITEMS} they interleave, so the pair needs ~72.5 s
+ * of wall clock. Both returned **zero** vectors at 59,621 ms — their own
+ * `batchTimeoutMs(128)` budget of 59,600 ms, spent on *each other's* queueing.
+ *
+ * ## The remedy: this number is a COMPUTE budget, and only compute is charged to it
+ *
+ * `remainingBudgetMs` on the wire is unchanged in value and changed in meaning: the supervisor
+ * holds a background parent in the queue without consuming it (`queue.ts`'s class-dependent
+ * expiry), and charges only the parent's own dispatch time against it. §4.5's pre-dispatch
+ * staleness drop applies to the **foreground class only** — foreground staleness is what
+ * expiry protects, and background work is never stale.
+ *
+ * **Why not the foreground shape (`base + one chunk`).** A foreground request can be stuck
+ * behind exactly one in-flight chunk, which is a bounded quantity. A background parent can be
+ * behind arbitrarily many peers' chunks — up to `QUEUE_GLOBAL_DEPTH_CAP − 1` parents, each of
+ * which may hold four chunks — so no additive allowance derived from the cost table is both
+ * correct and useful. Not charging queueing is the only remedy that scales with occupancy.
+ *
+ * **What the caller waits, and why it is a different number.** See
+ * {@link BACKGROUND_CLIENT_WAIT_MS}: a *compute* budget cannot also serve as the caller's
+ * wall-clock wait, because the caller cannot see when its parent was dispatched.
+ *
+ * @throws RangeError for a binding with no measured entry.
+ */
+export function backgroundBudgetMs(
+  kind: RequestKind,
+  itemCount: number,
+  binding: string,
+): number {
+  return baseBudgetMs(kind, itemCount, binding);
+}
+
+/**
+ * The largest `remainingBudgetMs` **this implementation** can put on the wire, over every
+ * kind, class and legal item count on the one measured binding.
+ *
+ * `foreground` dominates `background` for every kind because it adds a positive term, and
+ * `document_batch` at {@link EMBEDDING_MAX_BATCH_SIZE} dominates the scalars, so the maximum
+ * is one expression rather than a search. It is written as the explicit maximum anyway: when
+ * B1's GPU arm adds a second binding the shape has to hold without re-reasoning.
+ *
+ * Distinct from {@link REMAINING_BUDGET_MAX_MS}, which is what *any* peer may assert. This is
+ * what we assert.
+ */
+export const LARGEST_CLIENT_WIRE_BUDGET_MS = Math.max(
+  foregroundBudgetMs('query', 1, CPU_Q8_BINDING),
+  foregroundBudgetMs('document', 1, CPU_Q8_BINDING),
+  foregroundBudgetMs('document_batch', EMBEDDING_MAX_BATCH_SIZE, CPU_Q8_BINDING),
+);
+
+/* ------------------------------------------------------------------------- */
 /* The derived conservative classification bound (§4.10, §9.1 item 15, DD-20)  */
 /* ------------------------------------------------------------------------- */
 
 /**
  * The conservative instant at which **any** runnable request kind can classify
- * `ownership_stall`: `max(query, scalar document, batchTimeout(max batch)) + stall`.
+ * `ownership_stall`: {@link LARGEST_CLIENT_WIRE_BUDGET_MS} + stall.
  *
  * **It is derived here, not transcribed** — if a later revision changes any input, this
  * recomputes and the validator moves with it, whereas a transcribed number would silently go
@@ -363,18 +535,29 @@ export const CPU_Q8_BINDING = 'cpu/q8';
  * ## The value moved at Stage B, and the movement is the point
  *
  * At the Stage-A values this read `max(200, 2000, 6000) + 120000 = 126,000 ms`, the figure
- * §9.1 item 15 and §13.3 state. B5 raises the batch bound at N=128 on CPU/q8 to 59,600 ms
- * rather than 6,000, so the bound is now `max(200, 2000, 59600) + 120000 = 179,600 ms`.
+ * §9.1 item 15 and §13.3 state. B5's measured batch bound took it to 179,600, and B5 (b)'s
+ * foreground allowance takes it to **189,200**:
  *
- * **Raising {@link REMAINING_BUDGET_MAX_MS} to 120,000 did NOT move it, and that is the check
- * worth stating rather than assuming.** The clamp was never binding at a legal batch size, so
- * `batchTimeoutMs(128, cpu/q8)` is 59,600 either side of that change and this bound stays at
- * 179,600. What the raise does change is the relationship to the *wire* ceiling: a peer may
- * now put up to 120,000 ms of budget on the wire, and `supervisor.ts` turns that into
- * `receivedAt + remainingBudgetMs`. **179,600 > 120,000**, so the custody deadline still
- * exceeds the largest deadline any peer can assert — by **59,600 ms**, where the old ceiling
- * left 119,600 ms. That margin is the quantity a further raise would spend, and it is why
- * this bound must be re-derived, not re-read, if §4.5's ceiling moves again.
+ * ```
+ * 126,000  Stage A          max(200, 2000, 6000)          + 120,000
+ * 179,600  B5 (batch cost)  max(200, 2000, 59,600)        + 120,000
+ * 189,200  B5 (b) remedy    max(9,800, 11,600, 69,200)    + 120,000
+ * ```
+ *
+ * **Raising {@link REMAINING_BUDGET_MAX_MS} to 120,000 did NOT move it, and that check is
+ * worth keeping stated rather than assumed.** The clamp was never binding at a legal batch
+ * size, so `batchTimeoutMs(128, cpu/q8)` is 59,600 either side of that change; what moved this
+ * bound is the head-of-line allowance, not the ceiling.
+ *
+ * **The margin over the wire ceiling, and why it is the same relationship.** A peer may put up
+ * to {@link REMAINING_BUDGET_MAX_MS} = 120,000 ms on the wire, and `supervisor.ts` turns that
+ * into `receivedAt + remainingBudgetMs`. **189,200 > 120,000**, so the custody deadline still
+ * exceeds the largest deadline any peer can assert. Because this bound is
+ * {@link LARGEST_CLIENT_WIRE_BUDGET_MS} + {@link EMBEDDING_STALL_UNAVAILABLE_MS} and the stall
+ * term equals the ceiling exactly, **the margin is always our own largest budget**: it was
+ * 119,600 at Stage A, 59,600 after B5, and **69,200** now. That identity is the invariant to
+ * re-check if §4.5's ceiling moves again — it is what makes the bound derived rather than
+ * transcribed.
  *
  * **That increase is the correct direction and the reason this term exists.** The custody
  * deadline must sit above it or, as {@link validateCustodyDeadlineMs} records, it *"would let
@@ -395,11 +578,7 @@ export const CPU_Q8_BINDING = 'cpu/q8';
  * minutes and make the custody deadline useless.
  */
 export const CONSERVATIVE_CLASSIFICATION_BOUND_MS =
-  Math.max(
-    EMBEDDING_QUERY_TIMEOUT_MS,
-    EMBEDDING_DOCUMENT_TIMEOUT_MS,
-    batchTimeoutMs(EMBEDDING_MAX_BATCH_SIZE, CPU_Q8_BINDING),
-  ) + EMBEDDING_STALL_UNAVAILABLE_MS;
+  LARGEST_CLIENT_WIRE_BUDGET_MS + EMBEDDING_STALL_UNAVAILABLE_MS;
 
 /* ------------------------------------------------------------------------- */
 /* §5.2 provisional quantities — Stage-B (B5) outputs, placeholders here       */
@@ -444,14 +623,10 @@ export const QUEUE_FOREGROUND_RESERVATION = 8;
  */
 export const QUEUE_PER_CONNECTION_CAP = 8;
 
-/**
- * PROVISIONAL. Maximum items dispatched to the worker in one chunk.
- *
- * A 128-item batch becomes 4 dispatches, so foreground work waits at most one chunk rather
- * than one full batch. **See {@link chunkItemsFor} for the scope decision and the CP tension
- * it resolves.**
- */
-export const QUEUE_CHUNK_ITEMS = 32;
+/* {@link QUEUE_CHUNK_ITEMS} belongs to this §5.2 group and is **declared above**, with the
+ * B5 (b) budgets. The move is load-bearing, not stylistic: {@link LARGEST_CLIENT_WIRE_BUDGET_MS}
+ * is evaluated at module load and reaches it through {@link chunkWorstMs}, so a declaration
+ * here would be in its temporal dead zone and throw on import. */
 
 /**
  * PROVISIONAL. Consecutive `foreground` dispatches after which one `background` chunk is
@@ -498,6 +673,85 @@ export const STARTING_SUPERVISOR_WAIT_MS = 10_000;
  * both sides of it (bound − 1 must reject, bound must accept).
  */
 export const SUPERVISOR_CUSTODY_DEADLINE_MS = CONSERVATIVE_CLASSIFICATION_BOUND_MS;
+
+/**
+ * How long a **`background`** caller waits locally before giving up. **A liveness bound, not a
+ * staleness bound — and that is the whole distinction.**
+ *
+ * ## Why this cannot be the wire budget
+ *
+ * `client.ts` uses one number for two jobs: it goes on the wire as `remainingBudgetMs` *and*
+ * it arms the caller's own timer. {@link backgroundBudgetMs} makes the wire number a **compute**
+ * budget, so the two jobs separate: the supervisor charges only dispatch time against it,
+ * while the caller's wall clock also contains queueing the caller cannot see. Leaving the
+ * local timer at the compute budget would make the supervisor's change unobservable — B5 (b)
+ * measured exactly that, two background parents completing at ~63 s and ~72 s against a
+ * 59,600 ms client timer, so the caller abandoned work that was still running correctly.
+ *
+ * ## Why this value
+ *
+ * A background request is never stale (§5's class definition: work drained from a pending
+ * queue, with no caller waiting on a turn), so the only thing its timer must bound is the peer
+ * being **gone or wedged** — and {@link SUPERVISOR_CUSTODY_DEADLINE_MS} is precisely the
+ * instant by which §4.10 requires a non-progressing worker to have been classified and killed,
+ * after which the connection settles this request by another route. Waiting less abandons
+ * legitimate work; waiting more waits on nothing.
+ *
+ * ## What it does NOT bound, stated because it is a real residual
+ *
+ * It does not bound **queue** wait. A parent sitting behind a deep queue of full batches can
+ * exceed this and return null with its work still in flight — the pre-existing behaviour,
+ * unchanged: the caller gets all-null, the drain retries, and §4.7's no-cancel rule discards
+ * the late result because the `requestId` is retired. What changed is the ordinary case: a few
+ * concurrent parents now complete instead of all expiring together.
+ */
+export const BACKGROUND_CLIENT_WAIT_MS = SUPERVISOR_CUSTODY_DEADLINE_MS;
+
+/**
+ * The supervisor-local instant past which an admitted parent must not be dispatched —
+ * §4.5's receiver-clock conversion, **class-dependent since B5 (b)**.
+ *
+ * ```
+ * foreground  receivedAt + remainingBudgetMs
+ * background  receivedAt + max(remainingBudgetMs, BACKGROUND_CLIENT_WAIT_MS)
+ * ```
+ *
+ * ## Why the two classes differ here rather than in the queue's expiry rule
+ *
+ * The obvious implementation of *"background budgets start at dispatch"* is to skip the
+ * background deque in the pre-dispatch drop. That is **wrong, and measurably so**: §4.7's
+ * suspend obligation — *"an outstanding request across a suspend expires… a request issued
+ * before a multi-hour suspend would appear to have aged only milliseconds and would be
+ * dispatched to a worker whose caller left long ago"* — is enforced by exactly that drop. A
+ * class with no deadline at all would survive a suspend and be dispatched for a caller three
+ * hours gone, and `embedding-broker-lifecycle.test.ts`'s suspend arms are the proof obligation
+ * that would have silently lost its background half.
+ *
+ * So every parent keeps a finite deadline and the *rule* is unchanged. What changes is the
+ * **quantity** a background parent arrives with: not its budget — which B5 (b) showed is a
+ * compute figure that queueing must not consume — but how long its caller will actually wait,
+ * {@link BACKGROUND_CLIENT_WAIT_MS}. Its budget still binds, against dispatch time, in
+ * `queue.ts`.
+ *
+ * **`Math.max` rather than the constant alone.** §4.5 lets a peer assert up to
+ * {@link REMAINING_BUDGET_MAX_MS}, and a retention bound below a legally-asserted budget would
+ * silently truncate it. Today the constant dominates (189,200 > 120,000) and an arm asserts
+ * that; the `max` is what keeps the relation correct if either moves.
+ *
+ * **Defined here, not inline in `supervisor.ts`.** A test that restated this rule would pass
+ * on any implementation of it — the `state-model:700` failure class. One definition, called by
+ * the supervisor and pinned by an arm, is what makes the assertion able to fail.
+ */
+export function admissionDeadlineMs(
+  serviceClass: ServiceClass,
+  receivedAt: number,
+  remainingBudgetMs: number,
+): number {
+  const holdMs = serviceClass === 'background'
+    ? Math.max(remainingBudgetMs, BACKGROUND_CLIENT_WAIT_MS)
+    : remainingBudgetMs;
+  return receivedAt + holdMs;
+}
 
 /* ------------------------------------------------------------------------- */
 /* Death verification (§4.2, §4.11.1a, §4.11.3, DD-10)                        */

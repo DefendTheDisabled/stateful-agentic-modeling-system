@@ -68,12 +68,13 @@
  * all-null array for its existing callers. There is no partial status and no null bitmap."*
  */
 
-import {
-  EMBEDDING_DOCUMENT_TIMEOUT_MS,
-  EMBEDDING_QUERY_TIMEOUT_MS,
-} from '../../constants.js';
 import type { AvailabilityReason, AvailabilitySeam } from './availability.js';
-import { PROFILE_BATCH_COST, batchTimeoutMs } from './constants.js';
+import {
+  BACKGROUND_CLIENT_WAIT_MS,
+  PROFILE_BATCH_COST,
+  backgroundBudgetMs,
+  foregroundBudgetMs,
+} from './constants.js';
 import { discover, type DiscoveryResult, type ProbeOutcome } from './discovery.js';
 import {
   comparedCoresEqual,
@@ -578,7 +579,9 @@ export class BrokerClient {
     const requestId = this.freshRequestId(connection);
     if (requestId === null) { this.emitOnce(call, 'invalid_request'); return allNull(); }
 
-    const budgetMs = this.timeoutFor(request.kind, texts.length);
+    const { wireBudgetMs, localWaitMs } = this.timeoutFor(
+      request.kind, texts.length, request.serviceClass,
+    );
 
     let json: string;
     try {
@@ -588,7 +591,7 @@ export class BrokerClient {
         executionProfile: this.config.expectedProfile,
         kind: request.kind,
         serviceClass: request.serviceClass,
-        remainingBudgetMs: budgetMs,
+        remainingBudgetMs: wireBudgetMs,
         texts,
       });
     } catch {
@@ -635,7 +638,7 @@ export class BrokerClient {
       return allNull();
     }
 
-    const arrival = await this.exchange(connection, requestId, json, budgetMs);
+    const arrival = await this.exchange(connection, requestId, json, localWaitMs);
 
     if (arrival.kind === 'ok') {
       if (arrival.vectors.length !== request.texts.length) {
@@ -1228,11 +1231,13 @@ export class BrokerClient {
     waiter.resolve({ kind: 'ok', vectors: vectors.value });
   }
 
+  /** `localWaitMs` is the caller's own wall clock, which is **not** always the number on the
+   *  wire — see {@link timeoutFor}. */
   private async exchange(
     connection: LiveConnection,
     requestId: string,
     json: string,
-    budgetMs: number,
+    localWaitMs: number,
   ): Promise<ResponseArrival> {
     const arrival = new Promise<ResponseArrival>((resolve) => {
       const timer = setTimeout(() => {
@@ -1241,7 +1246,7 @@ export class BrokerClient {
         // cancel** — a native ONNX dispatch is not cancellable and a timer claiming to
         // cancel one is the fiction DD-20 rejects.
         resolve({ kind: 'error', reason: 'timeout' });
-      }, budgetMs);
+      }, localWaitMs);
       (timer as unknown as { unref?: () => void }).unref?.();
       connection.waiters.set(requestId, { resolve, timer });
     });
@@ -1272,9 +1277,23 @@ export class BrokerClient {
   }
 
   /**
-   * §4.7's caller timeout table. The two scalar rules are preserved EXACTLY — Rev 24
-   * collapsed them into the batch formula and yielded 2,500 ms at N=1 where current code uses
-   * 2,000 ms — and the **batch rule is now profile-dependent, measured at B5**.
+   * §4.7's caller timeout table. The two scalar rules are preserved EXACTLY as the *base* —
+   * Rev 24 collapsed them into the batch formula and yielded 2,500 ms at N=1 where current
+   * code uses 2,000 ms — the **batch rule is profile-dependent, measured at B5**, and the
+   * whole table is now **class-dependent**, measured at B5 (b).
+   *
+   * ## Two numbers, because they answer two different questions
+   *
+   * This returns the wire budget and the local wait separately. For `foreground` they are the
+   * same value ({@link foregroundBudgetMs}): the caller is waiting on a turn, so its wall clock
+   * and the supervisor's `expiresAt` must agree, and both include one chunk's worst-case
+   * duration so a request queued behind an in-flight chunk is served after it rather than
+   * expired. For `background` they diverge: the wire carries a **compute** budget
+   * ({@link backgroundBudgetMs}) that the supervisor charges only dispatch time against, while
+   * the local wait is a liveness bound ({@link BACKGROUND_CLIENT_WAIT_MS}) because the caller
+   * cannot see when its parent was dispatched. B5 (b) measured what happens when one number
+   * does both jobs: two background parents completing correctly at ~63 s and ~72 s, abandoned
+   * by their own client at 59.6 s.
    *
    * ## Why the batch budget is keyed to `expectedProfile` and not to a constant
    *
@@ -1293,10 +1312,23 @@ export class BrokerClient {
    * An unmeasured binding throws, and {@link BrokerClient} refuses to construct against one,
    * so that throw is unreachable from here — see the constructor.
    */
-  private timeoutFor(kind: RequestKind, itemCount: number): number {
-    if (kind === 'query') return EMBEDDING_QUERY_TIMEOUT_MS;
-    if (kind === 'document') return EMBEDDING_DOCUMENT_TIMEOUT_MS;
-    return batchTimeoutMs(itemCount, formatProfileBinding(this.config.expectedProfile));
+  private timeoutFor(
+    kind: RequestKind,
+    itemCount: number,
+    serviceClass: ServiceClass,
+  ): { readonly wireBudgetMs: number; readonly localWaitMs: number } {
+    const binding = formatProfileBinding(this.config.expectedProfile);
+    if (serviceClass === 'foreground') {
+      // One number for both jobs: the caller's wait and the supervisor's `expiresAt` must
+      // agree, or a request the supervisor is willing to serve is one the caller has already
+      // abandoned — the failure this whole change removes, in the other direction.
+      const budgetMs = foregroundBudgetMs(kind, itemCount, binding);
+      return { wireBudgetMs: budgetMs, localWaitMs: budgetMs };
+    }
+    return {
+      wireBudgetMs: backgroundBudgetMs(kind, itemCount, binding),
+      localWaitMs: BACKGROUND_CLIENT_WAIT_MS,
+    };
   }
 
   private settle(connection: LiveConnection, outcome: ProbeOutcome): void {

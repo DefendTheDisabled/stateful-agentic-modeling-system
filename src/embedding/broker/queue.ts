@@ -90,8 +90,30 @@ export interface AdmissionRequest {
   readonly serviceClass: ServiceClass;
   /** `texts.length` — 1 for `query`/`document`, 1–128 for `document_batch` (§4.5). */
   readonly itemCount: number;
-  /** §4.5's supervisor-local monotonic deadline, `receivedAt + remainingBudgetMs`. */
+  /**
+   * The supervisor-local monotonic instant past which this parent must not be dispatched.
+   *
+   * **It is class-dependent at the caller and this module does not know which class produced
+   * it** — see `supervisor.ts`'s admission. For `foreground` it is §4.5's
+   * `receivedAt + remainingBudgetMs`: the caller's own wait, so a request the caller has
+   * abandoned is never dispatched. For `background` it is a **retention** bound —
+   * `receivedAt + max(remainingBudgetMs, BACKGROUND_CLIENT_WAIT_MS)` — because a background
+   * caller's wall clock is not its budget, and expiring background at its budget is exactly
+   * the defect B5 (b) measured.
+   *
+   * Keeping one field here rather than two rules is deliberate: §4.7's suspend obligation
+   * (*"an outstanding request across a suspend expires"*) must hold for **both** classes, and
+   * it holds structurally if every parent has a finite deadline this module enforces.
+   */
   readonly expiresAt: number;
+  /**
+   * §4.5's `remainingBudgetMs` **as transmitted** — the parent's compute budget.
+   *
+   * Carried in addition to {@link expiresAt} rather than derived from it, because this module
+   * never reads a clock and therefore cannot recover `receivedAt`. It binds `background`
+   * parents only, against accumulated **dispatch** time; queueing is not charged to it.
+   */
+  readonly computeBudgetMs: number;
 }
 
 /** Which cap bound. Internal; §4.6 sends only `queue_full`. */
@@ -155,11 +177,16 @@ interface ParentRecord {
   readonly serviceClass: ServiceClass;
   readonly itemCount: number;
   readonly expiresAt: number;
+  readonly computeBudgetMs: number;
   readonly chunkItems: number;
   nextOffset: number;
   chunkIndex: number;
   state: ParentState;
   accumulated: Float32Array[];
+  /** Milliseconds this parent's **own** chunks have spent dispatched, summed. */
+  computeMs: number;
+  /** `nowMs` at which the in-flight chunk was selected, or `null` when not dispatching. */
+  dispatchStartedAt: number | null;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -252,6 +279,12 @@ export class BrokerQueue {
     if (!Number.isInteger(request.itemCount) || request.itemCount < 1) {
       throw new QueueInvariantError('itemCount must be a positive integer');
     }
+    // §4.5 bounds `remainingBudgetMs >= 1` and `protocol.ts` enforces it on receipt, so a
+    // non-positive value here is our own plumbing bug rather than a peer's frame — and a zero
+    // would expire every background parent on its first chunk, silently.
+    if (!Number.isInteger(request.computeBudgetMs) || request.computeBudgetMs < 1) {
+      throw new QueueInvariantError('computeBudgetMs must be a positive integer');
+    }
 
     if (this.outstandingFor(request.connectionId) >= this.config.perConnectionCap) {
       return { admitted: false, reason: 'queue_full', cause: 'per_connection_cap' };
@@ -282,11 +315,14 @@ export class BrokerQueue {
       serviceClass: request.serviceClass,
       itemCount: request.itemCount,
       expiresAt: request.expiresAt,
+      computeBudgetMs: request.computeBudgetMs,
       chunkItems,
       nextOffset: 0,
       chunkIndex: 0,
       state: 'queued',
       accumulated: [],
+      computeMs: 0,
+      dispatchStartedAt: null,
     };
     this.parents.set(record.parentId, record);
     this.dequeFor(record.serviceClass).push(record);
@@ -298,12 +334,19 @@ export class BrokerQueue {
   /* ----------------------------------------------------------------------- */
 
   /**
-   * Expire first, then select — in one call, so "dropped at selection, not after dispatch"
+   * Account, expire, then select — in one call, so "dropped at selection, not after dispatch"
    * (§9.1 item 6) is structural rather than a matter of the supervisor's call order.
    *
    * **A dispatching parent is never expired.** Its chunk is inside native work that DD-20
    * states cannot be cancelled; the deadline applies again the moment it returns and the
    * parent is requeued.
+   *
+   * **Two expiry rules, and the second is the B5 (b) remedy.** {@link dropExpired} is §4.5's
+   * pre-dispatch drop against {@link ParentRecord.expiresAt}, unchanged and applied to both
+   * classes — §4.7's suspend obligation depends on every parent having a finite deadline.
+   * {@link dropOverBudgetBackground} adds the rule that makes `remainingBudgetMs` a **compute**
+   * budget for background: charged by {@link accountFinishedDispatch} against dispatch time
+   * only, never against time spent queued.
    *
    * **The anti-starvation rule is the single exception §5 allows**: take the head of
    * `foreground` unless `foregroundRunBeforeBackground` consecutive foreground dispatches
@@ -311,7 +354,8 @@ export class BrokerQueue {
    * chunk and reset the run.
    */
   selectNext(nowMs: number): SelectionResult {
-    const expired = this.dropExpired(nowMs);
+    this.accountFinishedDispatch(nowMs);
+    const expired = [...this.dropExpired(nowMs), ...this.dropOverBudgetBackground()];
 
     if (this.current !== null) return { expired, dispatch: null };
 
@@ -346,6 +390,7 @@ export class BrokerQueue {
       expiresAt: picked.expiresAt,
     };
     picked.state = 'dispatching';
+    picked.dispatchStartedAt = nowMs;
     this.current = dispatch;
     return { expired, dispatch };
   }
@@ -497,6 +542,16 @@ export class BrokerQueue {
     return this.consecutiveForeground;
   }
 
+  /**
+   * Milliseconds this parent's own chunks have spent dispatched, or `null` if it is not
+   * admitted. Exposed so the background expiry rule can be asserted **directly** rather than
+   * inferred from whether a parent survived — an arm that only watches survival passes equally
+   * on an implementation that never expires background at all.
+   */
+  computeMsFor(parentId: string): number | null {
+    return this.parents.get(parentId)?.computeMs ?? null;
+  }
+
   /* ----------------------------------------------------------------------- */
   /* Internals                                                                */
   /* ----------------------------------------------------------------------- */
@@ -522,6 +577,33 @@ export class BrokerQueue {
   }
 
   /**
+   * Charge the chunk that has just finished to its parent's compute total.
+   *
+   * **Why here and not in {@link chunkSucceeded}.** This module reads no clock (see the file
+   * header), so accounting must happen at an entry point that is given `nowMs` — and
+   * `selectNext` is the only one the dispatch loop calls after every completion, immediately,
+   * before any other dispatch can start (`supervisor.ts:933` inside the `pump` loop).
+   *
+   * **The caller contract, and which way it fails.** If a caller does *not* call `selectNext`
+   * promptly after a chunk settles, the charge lands late — never early, and never twice
+   * (`dispatchStartedAt` is cleared). Late means a background parent is charged less than it
+   * used it, so it survives longer than strictly warranted: the conservative direction, and
+   * one that cannot manufacture a spurious expiry.
+   *
+   * A parent still `dispatching` is skipped: its chunk is inside native work, so its cost is
+   * not yet known and DD-20 forbids cutting it short.
+   */
+  private accountFinishedDispatch(nowMs: number): void {
+    for (const record of this.parents.values()) {
+      if (record.dispatchStartedAt === null || record.state === 'dispatching') continue;
+      const elapsed = nowMs - record.dispatchStartedAt;
+      record.dispatchStartedAt = null;
+      // A non-monotonic or replayed `nowMs` must not credit compute back.
+      if (elapsed > 0) record.computeMs += elapsed;
+    }
+  }
+
+  /**
    * §4.5: *"The supervisor drops any queued request past its local `expiresAt` before
    * dispatch."*
    *
@@ -530,6 +612,12 @@ export class BrokerQueue {
    * would start work with zero budget left. §4.5 bounds `remainingBudgetMs ≥ 1`, so
    * `expiresAt` is always strictly after receipt and this can never expire a request on
    * arrival.
+   *
+   * **Unchanged by B5 (b), and deliberately so.** What changed is the *deadline a background
+   * parent arrives with* (`supervisor.ts`), not this rule. Making the rule itself skip the
+   * background deque would have removed §4.7's suspend protection from that class: a parent
+   * outstanding across a multi-hour suspend would survive and be dispatched to a worker whose
+   * caller left long ago — the exact failure §4.7 kept this expiry to prevent.
    */
   private dropExpired(nowMs: number): readonly SettledParent[] {
     const out: SettledParent[] = [];
@@ -540,6 +628,35 @@ export class BrokerQueue {
           deque.splice(i, 1);
           out.push(this.settle(record, 'timeout'));
         }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * The B5 (b) rule: a `background` parent expires when its **own dispatch time** exceeds the
+   * budget it transmitted. Time spent queued is not charged to it.
+   *
+   * This is what makes `remainingBudgetMs` a *compute* budget rather than a wall clock. B5 (b)
+   * measured the difference: two 128 × 2,048-character background parents each need ~38 s of
+   * inference, chunked at `QUEUE_CHUNK_ITEMS` they interleave to ~72 s of wall clock, and both
+   * expired at their own 59,600 ms budget having returned **zero** vectors. The budget was
+   * right about the work and wrong about the clock. Under this rule each is charged 36,248 ms
+   * — its own four chunks — and both complete.
+   *
+   * Without it the field would have no effect on background work at all and the supervisor
+   * would do unbounded inference for a caller that had already given up.
+   *
+   * **No `nowMs`**: the comparison is between two accumulated quantities, so it cannot be made
+   * to fire by a clock that jumps, and it reads the same at any call site.
+   */
+  private dropOverBudgetBackground(): readonly SettledParent[] {
+    const out: SettledParent[] = [];
+    for (let i = this.background.length - 1; i >= 0; i--) {
+      const record = this.background[i]!;
+      if (record.computeMs >= record.computeBudgetMs) {
+        this.background.splice(i, 1);
+        out.push(this.settle(record, 'timeout'));
       }
     }
     return out;

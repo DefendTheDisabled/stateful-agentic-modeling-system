@@ -418,6 +418,7 @@ describe('CP-063 §9.1 item 18 — the suspend clock', () => {
       serviceClass: 'foreground',
       itemCount: 4,
       expiresAt: t0 + 2_000, // §4.7's scalar-document budget
+      computeBudgetMs: 2_000,
     });
     expect(admitted.admitted).toBe(true);
     expect(queue.outstandingTotal()).toBe(1);
@@ -454,6 +455,7 @@ describe('CP-063 §9.1 item 18 — the suspend clock', () => {
       serviceClass: 'foreground',
       itemCount: 4,
       expiresAt: t0 + 2_000,
+      computeBudgetMs: 2_000,
     });
 
     const selection = queue.selectNext(t0 + 1_000);
@@ -477,13 +479,13 @@ describe('CP-063 §9.1 item 18 — the suspend clock', () => {
 
     const beforeDeadline = new BrokerQueue(config);
     beforeDeadline.admit({
-      parentId: 'p', connectionId: 'c', serviceClass: 'background', itemCount: 1, expiresAt: t0 + 100,
+      parentId: 'p', connectionId: 'c', serviceClass: 'background', itemCount: 1, expiresAt: t0 + 100, computeBudgetMs: 100,
     });
     expect(beforeDeadline.selectNext(t0 + 99).dispatch).not.toBeNull();
 
     const atDeadline = new BrokerQueue(config);
     atDeadline.admit({
-      parentId: 'p', connectionId: 'c', serviceClass: 'background', itemCount: 1, expiresAt: t0 + 100,
+      parentId: 'p', connectionId: 'c', serviceClass: 'background', itemCount: 1, expiresAt: t0 + 100, computeBudgetMs: 100,
     });
     const at = atDeadline.selectNext(t0 + 100);
     expect(at.dispatch).toBeNull();
@@ -491,7 +493,7 @@ describe('CP-063 §9.1 item 18 — the suspend clock', () => {
 
     const pastDeadline = new BrokerQueue(config);
     pastDeadline.admit({
-      parentId: 'p', connectionId: 'c', serviceClass: 'background', itemCount: 1, expiresAt: t0 + 100,
+      parentId: 'p', connectionId: 'c', serviceClass: 'background', itemCount: 1, expiresAt: t0 + 100, computeBudgetMs: 100,
     });
     const past = pastDeadline.selectNext(t0 + 101);
     expect(past.dispatch).toBeNull();
@@ -511,6 +513,7 @@ describe('CP-063 §9.1 item 18 — the suspend clock', () => {
         serviceClass: i % 2 === 0 ? 'foreground' : 'background',
         itemCount: 2,
         expiresAt: t0 + 2_000,
+        computeBudgetMs: 2_000,
       });
     }
     expect(queue.outstandingTotal()).toBe(5);

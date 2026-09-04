@@ -74,6 +74,7 @@ import type { CustodyBackend, ProcessIdentity, ProcessLiveness } from '../../src
 import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
 import { BrokerClient } from '../../src/embedding/broker/client.js';
 import {
+  BACKGROUND_CLIENT_WAIT_MS,
   CROSS_GENERATION_FAILURE_COOLDOWN_MS,
   CROSS_GENERATION_FAILURE_THRESHOLD,
   CROSS_GENERATION_FAILURE_WINDOW_MS,
@@ -934,14 +935,20 @@ describe('CP-063 §4.10 / §13.3 row 17 — wedged worker at the custody deadlin
     // custody deadline — had the client give up at 200 ms and the custody deadline never
     // fire. The arm failed in 370 ms and the *timing*, not the message, was the diagnosis.
     //
-    // `batchTimeoutMs(n, binding)` is monotonic in `n`, so a 128-item `document_batch` — the
-    // §4.5 maximum — buys the largest budget reachable and the deadline must sit well inside
-    // it. **The figure is deliberately not restated here.** B5 measured the per-item cost and
-    // replaced the formula; the 128-item budget was 6,000 ms before that and is whatever
-    // `batchTimeoutMs(128, 'cpu/q8')` now returns. Five comments and three source sites that
-    // had restated the old number were stranded by the change without failing anything
-    // (F-2) — a retired value is safe to name as history, a live one is not.
-    const rig = await makeRig('wedge', { mode: 'wedge', custodyDeadlineMs: 2_000 });
+    // A 128-item `document_batch` buys the largest budget reachable and the deadline must sit
+    // well inside it. **The figure is deliberately not restated here.** B5 measured the
+    // per-item cost and replaced the formula; the 128-item budget was 6,000 ms before that.
+    // Five comments and three source sites that had restated the old number were stranded by
+    // the change without failing anything (F-2) — a retired value is safe to name as history,
+    // a live one is not.
+    //
+    // **B5 (b) moved which budget this arm depends on, and the old comment named the wrong
+    // one.** This request is submitted `background`, and `timeoutFor` is now class-dependent:
+    // a background caller sends `batchTimeoutMs(128, binding)` as a *compute* budget but waits
+    // `BACKGROUND_CLIENT_WAIT_MS` locally, because queueing is not charged to it. So the
+    // quantity that could steal this arm's outcome is the local wait, not the wire budget.
+    const CUSTODY_DEADLINE_MS = 2_000;
+    const rig = await makeRig('wedge', { mode: 'wedge', custodyDeadlineMs: CUSTODY_DEADLINE_MS });
 
     // §4.8 step 5, performed by the harness.
     await rig.host.ensureStarted();
@@ -975,15 +982,25 @@ describe('CP-063 §4.10 / §13.3 row 17 — wedged worker at the custody deadlin
 
     // **The supervisor's deadline is what ended this, not the client's.** Without this the
     // arm is satisfied by a client that simply timed out, which is exactly the defect the
-    // first draft had. The lower bound is the `custodyDeadlineMs` this rig was built with;
-    // the upper bound is far below the client's own budget, so a client timeout cannot reach
-    // it. **Both bounds are bare literals, restating values that live elsewhere** — the 2,000
-    // above and, formerly, the client budget. That is a real coupling F-2 did not repair,
-    // because repairing it changes an assertion rather than a comment, and this pass is a
-    // comment pass. Rev 44 owns deriving them from `custodyDeadlineMs` and
-    // `timeoutFor('document_batch', 128)`.
-    expect(elapsed).toBeGreaterThanOrEqual(2_000);
-    expect(elapsed).toBeLessThan(6_000);
+    // first draft had.
+    //
+    // **Both bounds are DERIVED here — Rev 44's item, and it is an assertion change rather
+    // than a comment change, disclosed as such.** They were bare literals restating values
+    // that live elsewhere: the 2,000 was the rig's own `custodyDeadlineMs` and the 6,000 was
+    // the *retired* 128-item client budget, stranded by B5 without failing anything (F-2).
+    // The quantity that actually determines `elapsed` is the custody deadline, so both bounds
+    // derive from it. **The numbers are unchanged** — 2,000 and 2,000 x 3 = 6,000 — so this
+    // repairs the coupling without loosening the arm.
+    const TEARDOWN_ALLOWANCE = 3;
+    expect(elapsed).toBeGreaterThanOrEqual(CUSTODY_DEADLINE_MS);
+    expect(elapsed).toBeLessThan(CUSTODY_DEADLINE_MS * TEARDOWN_ALLOWANCE);
+
+    // The discrimination the old 6,000 carried by coincidence, now asserted: a client timeout
+    // CANNOT produce an elapsed inside that window, because this `background` caller waits
+    // `BACKGROUND_CLIENT_WAIT_MS`. Stated as a relation between the two live constants, so a
+    // change to either fails here rather than silently making the arm undiscriminating — the
+    // way the retired 6,000 would have if the client budget had moved *down* instead of up.
+    expect(CUSTODY_DEADLINE_MS * TEARDOWN_ALLOWANCE).toBeLessThan(BACKGROUND_CLIENT_WAIT_MS);
 
     // The custody deadline fired and the worker was declared dead. **The health read that
     // stood here is gone deliberately**: it sampled `draining` *after* the batch returned,

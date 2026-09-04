@@ -89,6 +89,7 @@ import {
   SUPERVISOR_TEARDOWN_LOCK_WAIT_MS,
   TREE_TERMINATION_EXIT_CODE,
   WORKER_REPLACEMENT_BOUND,
+  admissionDeadlineMs,
   chunkItemsFor,
 } from './constants.js';
 import type { CustodyBackend, TreeAddress } from './custody-backend.js';
@@ -888,7 +889,15 @@ export class Supervisor {
       itemCount: request.texts.length,
       // §4.5's receiver-clock rule: a duration is converted on OUR monotonic clock. No
       // client timestamp is ever interpreted, so cross-process skew cannot affect expiry.
-      expiresAt: receivedAt + request.remainingBudgetMs,
+      // The conversion is class-dependent since B5 (b) and the rule — with the §4.7 suspend
+      // obligation that shapes it — lives in `admissionDeadlineMs`, called rather than
+      // restated so one definition can be pinned by an arm.
+      expiresAt: admissionDeadlineMs(
+        request.serviceClass, receivedAt, request.remainingBudgetMs,
+      ),
+      // The transmitted value, unconverted. The queue reads no clock and so cannot recover it
+      // from `expiresAt`; it is what `background` compute is charged against.
+      computeBudgetMs: request.remainingBudgetMs,
     });
 
     if (!outcome.admitted) {

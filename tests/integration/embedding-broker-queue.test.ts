@@ -30,10 +30,12 @@ import {
   type QueueConfig,
 } from '../../src/embedding/broker/queue.js';
 import {
+  BACKGROUND_CLIENT_WAIT_MS,
   BATCH_TIMEOUT_BASE_MS,
   BATCH_TIMEOUT_MARGIN,
   CONSERVATIVE_CLASSIFICATION_BOUND_MS,
   CPU_Q8_BINDING,
+  LARGEST_CLIENT_WIRE_BUDGET_MS,
   PROFILE_BATCH_COST,
   QUEUE_CHUNK_ITEMS,
   QUEUE_FOREGROUND_RESERVATION,
@@ -42,8 +44,12 @@ import {
   QUEUE_PER_CONNECTION_CAP,
   REMAINING_BUDGET_MAX_MS,
   SUPERVISOR_CUSTODY_DEADLINE_MS,
+  admissionDeadlineMs,
+  backgroundBudgetMs,
   batchTimeoutMs,
   chunkItemsFor,
+  chunkWorstMs,
+  foregroundBudgetMs,
   validateCustodyDeadlineMs,
 } from '../../src/embedding/broker/constants.js';
 import {
@@ -91,6 +97,9 @@ const req = (over: Partial<AdmissionRequest> = {}): AdmissionRequest => ({
   serviceClass: over.serviceClass ?? 'foreground',
   itemCount: over.itemCount ?? 1,
   expiresAt: over.expiresAt ?? FAR_FUTURE,
+  // Large by default so the B5 (b) compute rule never fires incidentally in an arm about
+  // something else. Arms that mean to exercise it set it explicitly and small.
+  computeBudgetMs: over.computeBudgetMs ?? FAR_FUTURE,
 });
 
 /** A vector whose first component tags its source item, so ordering is checkable. */
@@ -222,18 +231,140 @@ describe('CP-063 §4.7 / §5.2 — the B5-measured batch timeout and the derived
     }
   });
 
-  test('the conservative bound is derived from the landed constants, and moved with B5', () => {
+  test('the conservative bound is derived from the landed constants, and moved with B5 (b)', () => {
     const derived = Math.max(
+      foregroundBudgetMs('query', 1, CPU_Q8_BINDING),
+      foregroundBudgetMs('document', 1, CPU_Q8_BINDING),
+      foregroundBudgetMs('document_batch', EMBEDDING_MAX_BATCH_SIZE, CPU_Q8_BINDING),
+    ) + EMBEDDING_STALL_UNAVAILABLE_MS;
+    expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS).toBe(derived);
+    // 126,000 under the affine formula (§9.1 item 15, §13.3); 179,600 once B5 measured the
+    // batch cost; 189,200 now that B5 (b)'s head-of-line allowance is on the wire. The custody
+    // deadline MUST rise with the largest budget a caller can assert or it would terminate a
+    // worker inside a legitimately slow dispatch — DD-20's guarantee turned into a
+    // spurious-kill generator.
+    expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS).toBe(189_200);
+    expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS).toBeGreaterThan(179_600);
+
+    // CONFUSABLE NEGATIVE: the PRE-CHANGE derivation must fail the same equality, or "it is
+    // derived" is satisfied by a constant that merely happens to be large. Restated here and
+    // nowhere in source.
+    const preChange = Math.max(
       EMBEDDING_QUERY_TIMEOUT_MS,
       EMBEDDING_DOCUMENT_TIMEOUT_MS,
       batchTimeoutMs(EMBEDDING_MAX_BATCH_SIZE, CPU_Q8_BINDING),
     ) + EMBEDDING_STALL_UNAVAILABLE_MS;
-    expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS).toBe(derived);
-    // Was 126,000 under the affine formula (§9.1 item 15, §13.3). The custody deadline MUST
-    // rise with the batch bound or it would terminate a worker inside a legitimately slow
-    // 38-second dispatch — DD-20's guarantee turned into a spurious-kill generator.
-    expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS).toBe(179_600);
-    expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS).toBeGreaterThan(126_000);
+    expect(preChange).toBe(179_600);
+    expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS).not.toBe(preChange);
+  });
+
+  test('the margin over the wire ceiling IS our own largest budget — the identity, not a number', () => {
+    // §4.5 lets any peer assert up to `REMAINING_BUDGET_MAX_MS`, and `supervisor.ts` turns
+    // that into `receivedAt + remainingBudgetMs`. The custody deadline must exceed it or a
+    // peer could assert a deadline the supervisor would not honour.
+    expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS).toBeGreaterThan(REMAINING_BUDGET_MAX_MS);
+
+    // The relationship rather than the value: because the bound is
+    // `LARGEST_CLIENT_WIRE_BUDGET_MS + EMBEDDING_STALL_UNAVAILABLE_MS` and the stall term
+    // equals the ceiling exactly, the margin is always our own largest budget. It was 119,600
+    // at Stage A and 59,600 after B5; asserting the identity is what survives the next move.
+    expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS - REMAINING_BUDGET_MAX_MS)
+      .toBe(LARGEST_CLIENT_WIRE_BUDGET_MS);
+    expect(LARGEST_CLIENT_WIRE_BUDGET_MS).toBe(69_200);
+    expect(EMBEDDING_STALL_UNAVAILABLE_MS).toBe(REMAINING_BUDGET_MAX_MS);
+  });
+
+  test('B5 (b): the head-of-line allowance is DERIVED from the measured table', () => {
+    // The quantity a request can be stuck behind: one dispatched chunk at §4.5's worst input.
+    expect(chunkWorstMs(CPU_Q8_BINDING)).toBe(9_600);
+    expect(chunkWorstMs(CPU_Q8_BINDING))
+      .toBe(PROFILE_BATCH_COST.get(CPU_Q8_BINDING)!.perItemMs * QUEUE_CHUNK_ITEMS);
+
+    // Absence refuses; it never defaults — the same rule `batchTimeoutMs` follows, and for the
+    // same reason: a CPU-derived allowance on a GPU binding is a fabricated measurement.
+    expect(() => chunkWorstMs('webgpu/fp16')).toThrow(RangeError);
+    // CONTROL: the refusal is the absent entry, not every lookup failing.
+    expect(() => chunkWorstMs(CPU_Q8_BINDING)).not.toThrow();
+  });
+
+  test('B5 (b): the foreground budget COVERS one chunk — the scalar budgets did NOT', () => {
+    // Run `b5-fg-20260904-093200`: behind one landed 32 x 2,048-character chunk measured at
+    // 9,062.47 ms, query was served 0/4, document 0/4 and document_batch(1) 2/4, every latency
+    // pinned to its own budget — §4.5 pre-dispatch expiries, not inference. Restated here and
+    // nowhere in source, so the comparison below cannot be satisfied by the code under test.
+    const MEASURED_CHUNK_MS_32_AT_2048 = 9_062;
+
+    expect(foregroundBudgetMs('query', 1, CPU_Q8_BINDING)).toBe(9_800);
+    expect(foregroundBudgetMs('document', 1, CPU_Q8_BINDING)).toBe(11_600);
+    expect(foregroundBudgetMs('document_batch', 1, CPU_Q8_BINDING)).toBe(12_050);
+    expect(foregroundBudgetMs('document_batch', 128, CPU_Q8_BINDING)).toBe(69_200);
+
+    // THE DISCRIMINATING PAIR, and it is the whole finding. Each landed budget now exceeds the
+    // chunk it can be stuck behind; each PRE-CHANGE budget must FAIL that same comparison, or
+    // "the budget covers a chunk" is satisfied by any large number and establishes nothing.
+    for (const [kind, n, preChange] of [
+      ['query', 1, EMBEDDING_QUERY_TIMEOUT_MS],
+      ['document', 1, EMBEDDING_DOCUMENT_TIMEOUT_MS],
+      ['document_batch', 1, batchTimeoutMs(1, CPU_Q8_BINDING)],
+    ] as const) {
+      expect(foregroundBudgetMs(kind, n, CPU_Q8_BINDING))
+        .toBeGreaterThan(MEASURED_CHUNK_MS_32_AT_2048);
+      expect(preChange).toBeLessThan(MEASURED_CHUNK_MS_32_AT_2048);
+    }
+
+    // The allowance is exactly what separates them — not a coincidence of two numbers.
+    expect(foregroundBudgetMs('query', 1, CPU_Q8_BINDING) - EMBEDDING_QUERY_TIMEOUT_MS)
+      .toBe(chunkWorstMs(CPU_Q8_BINDING));
+  });
+
+  test('B5 (b): the background budget is the COMPUTE budget — unchanged in value', () => {
+    // Background carries no queueing allowance and needs none: `queue.ts` charges only its own
+    // dispatch time against it. So the numbers on the wire are exactly §4.7's.
+    expect(backgroundBudgetMs('query', 1, CPU_Q8_BINDING)).toBe(EMBEDDING_QUERY_TIMEOUT_MS);
+    expect(backgroundBudgetMs('document', 1, CPU_Q8_BINDING)).toBe(EMBEDDING_DOCUMENT_TIMEOUT_MS);
+    expect(backgroundBudgetMs('document_batch', 128, CPU_Q8_BINDING))
+      .toBe(batchTimeoutMs(128, CPU_Q8_BINDING));
+
+    // CONFUSABLE NEGATIVE: the two classes must actually differ, or a single-budget
+    // implementation passes every arm above.
+    for (const [kind, n] of [['query', 1], ['document', 1], ['document_batch', 128]] as const) {
+      expect(foregroundBudgetMs(kind, n, CPU_Q8_BINDING))
+        .toBe(backgroundBudgetMs(kind, n, CPU_Q8_BINDING) + chunkWorstMs(CPU_Q8_BINDING));
+    }
+  });
+
+  test('B5 (b): the caller\u2019s background wait is a LIVENESS bound, not its budget', () => {
+    // A background request is never stale, so its local timer bounds only the peer being gone
+    // or wedged — which is what §4.10's custody deadline already names.
+    expect(BACKGROUND_CLIENT_WAIT_MS).toBe(SUPERVISOR_CUSTODY_DEADLINE_MS);
+
+    // The discriminating relation: it must EXCEED the largest compute budget a background
+    // caller can send, or the client would still abandon work the supervisor is doing — the
+    // defect measured at 59,621 ms with two parents completing at ~63 s and ~72 s.
+    expect(BACKGROUND_CLIENT_WAIT_MS)
+      .toBeGreaterThan(backgroundBudgetMs('document_batch', 128, CPU_Q8_BINDING));
+    expect(BACKGROUND_CLIENT_WAIT_MS).toBeGreaterThan(REMAINING_BUDGET_MAX_MS);
+  });
+
+  test('B5 (b): the admission deadline is class-dependent — one field apart', () => {
+    const receivedAt = 1_000_000;
+    const budgetMs = 2_000;
+
+    // Foreground: §4.5 exactly. The caller's budget IS its wall clock.
+    expect(admissionDeadlineMs('foreground', receivedAt, budgetMs))
+      .toBe(receivedAt + budgetMs);
+
+    // Background: held for as long as its caller actually waits, not for its compute budget.
+    expect(admissionDeadlineMs('background', receivedAt, budgetMs))
+      .toBe(receivedAt + BACKGROUND_CLIENT_WAIT_MS);
+    expect(admissionDeadlineMs('background', receivedAt, budgetMs))
+      .toBeGreaterThan(admissionDeadlineMs('foreground', receivedAt, budgetMs));
+
+    // The `max` is REACHABLE, not decorative: a budget above the retention bound wins. No
+    // legal wire value reaches this today (the ceiling is 120,000), which is exactly why the
+    // branch needs an arm rather than a reader's trust.
+    const huge = BACKGROUND_CLIENT_WAIT_MS + 1_000;
+    expect(admissionDeadlineMs('background', receivedAt, huge)).toBe(receivedAt + huge);
   });
 
   test('EMBEDDING_INIT_UNAVAILABLE_MS is excluded — it is a notification deadline', () => {
@@ -531,6 +662,124 @@ describe('CP-063 §9.1 item 6 / §4.5 — expiry happens before dispatch, never 
 /* ------------------------------------------------------------------------- */
 /* §9.1 item 6 — the two caps, each independently                              */
 /* ------------------------------------------------------------------------- */
+
+/* ------------------------------------------------------------------------- */
+/* B5 (b) — the class-dependent expiry                                         */
+/* ------------------------------------------------------------------------- */
+
+describe('CP-063 B5 (b) — queueing is not charged to a background parent', () => {
+  /** Well below {@link FAR_FUTURE}, so an arm that means "no deadline" gets one. */
+  const RECEIVED_AT = 10_000;
+  const BUDGET_MS = 2_000;
+
+  /** Composed through `admissionDeadlineMs` — the rule `supervisor.ts` calls, not a copy of
+   *  it. A test that restated the derivation would pass on any implementation of it. */
+  const admissionFor = (
+    serviceClass: ServiceClass,
+    parentId: string,
+    over: Partial<AdmissionRequest> = {},
+  ): AdmissionRequest => req({
+    parentId,
+    serviceClass,
+    expiresAt: admissionDeadlineMs(serviceClass, RECEIVED_AT, BUDGET_MS),
+    computeBudgetMs: BUDGET_MS,
+    ...over,
+  });
+
+  test('a FOREGROUND parent held past its budget IS expired before dispatch', () => {
+    const q = makeQueue();
+    admitOk(q, admissionFor('foreground', 'f'));
+
+    const sel = q.selectNext(RECEIVED_AT + BUDGET_MS);
+    expect(sel.dispatch).toBeNull();
+    expect(sel.expired.map((e) => [e.parentId, e.reason])).toEqual([['f', 'timeout']]);
+  });
+
+  test('THE PAIR: a BACKGROUND parent at the same instant is dispatched, not expired', () => {
+    // Same budget, same admission instant, same queue — `serviceClass` is the only difference,
+    // so "the queue was simply slow to expire" cannot explain it.
+    const q = makeQueue();
+    admitOk(q, admissionFor('background', 'b'));
+
+    const sel = q.selectNext(RECEIVED_AT + BUDGET_MS);
+    expect(sel.expired).toEqual([]);
+    expect(sel.dispatch?.parentId).toBe('b');
+    // And it reached dispatch having done no work: the budget is intact because waiting is
+    // not charged to it.
+    expect(q.computeMsFor('b')).toBe(0);
+  });
+
+  test('50x the compute budget spent QUEUED expires nothing and charges nothing', () => {
+    const q = makeQueue();
+    admitOk(q, req({ parentId: 'f', expiresAt: FAR_FUTURE, computeBudgetMs: FAR_FUTURE }));
+    admitOk(q, admissionFor('background', 'b'));
+
+    // Foreground is selected first (§9.1 item 6) and occupies the worker.
+    expect(q.selectNext(RECEIVED_AT).dispatch?.parentId).toBe('f');
+
+    // 100,000 ms pass with 'b' queued behind that in-flight chunk — fifty times its budget.
+    const long = RECEIVED_AT + 100_000;
+    const held = q.selectNext(long);
+    expect(held.expired).toEqual([]);
+    expect(q.computeMsFor('b')).toBe(0);
+
+    // And it still runs when the worker frees.
+    q.chunkSucceeded('f', vecs(0));
+    const after = q.selectNext(long + 1);
+    expect(after.expired).toEqual([]);
+    expect(after.dispatch?.parentId).toBe('b');
+  });
+
+  test('DISPATCH time IS charged — a background parent past its compute budget expires', () => {
+    // The other half, and it is what keeps `remainingBudgetMs` meaningful for this class.
+    // Without it the field would have no effect on background work at all and the arm above
+    // would be satisfied by a queue that never expires background for any reason.
+    const q = makeQueue({ chunkItemsFor: () => 1 });
+    admitOk(q, admissionFor('background', 'b', { itemCount: 3 }));
+
+    expect(q.selectNext(RECEIVED_AT).dispatch?.count).toBe(1);
+    expect(q.chunkSucceeded('b', vecs(0)).kind).toBe('more');
+
+    // 1,200 ms of dispatch, inside the 2,000 ms budget: it runs again.
+    const second = q.selectNext(RECEIVED_AT + 1_200);
+    expect(q.computeMsFor('b')).toBe(1_200);
+    expect(second.expired).toEqual([]);
+    expect(second.dispatch?.parentId).toBe('b');
+    expect(q.chunkSucceeded('b', vecs(1)).kind).toBe('more');
+
+    // 900 ms more — 2,100 of its own compute, past the budget. Its retention deadline is
+    // 189,200 ms away, so this is the compute rule firing and nothing else could have.
+    const third = q.selectNext(RECEIVED_AT + 2_100);
+    expect(q.computeMsFor('b')).toBe(2_100);
+    expect(third.dispatch).toBeNull();
+    expect(third.expired.map((e) => [e.parentId, e.reason])).toEqual([['b', 'timeout']]);
+  });
+
+  test('§4.7 suspend: a background parent across a multi-hour jump STILL expires', () => {
+    // The obligation that put the class-dependence in the DEADLINE rather than in the expiry
+    // rule. Skipping the background deque in the pre-dispatch drop — the obvious reading of
+    // "background budgets start at dispatch" — would leave this class with no finite deadline,
+    // so a parent outstanding across a suspend would be dispatched to a worker whose caller
+    // left hours ago. That is §4.7's named failure surviving in one class.
+    const q = makeQueue();
+    admitOk(q, admissionFor('background', 'b'));
+
+    const sel = q.selectNext(RECEIVED_AT + 3 * 60 * 60 * 1_000);
+    expect(sel.dispatch).toBeNull();
+    expect(sel.expired.map((e) => [e.parentId, e.reason])).toEqual([['b', 'timeout']]);
+  });
+
+  test('CONTROL: one millisecond inside the retention bound it is still dispatched', () => {
+    // Without this the arm above passes on a queue that expires background immediately —
+    // which is the defect being removed, not the property being kept.
+    const q = makeQueue();
+    admitOk(q, admissionFor('background', 'b'));
+
+    const sel = q.selectNext(RECEIVED_AT + BACKGROUND_CLIENT_WAIT_MS - 1);
+    expect(sel.expired).toEqual([]);
+    expect(sel.dispatch?.parentId).toBe('b');
+  });
+});
 
 describe('CP-063 §9.1 item 6 — the global depth cap and the per-connection cap each refuse', () => {
   test('the GLOBAL cap refuses, with the per-connection cap far from binding', () => {
