@@ -501,6 +501,38 @@ export function validateCustodyDeadlineMs(deadlineMs: unknown): CustodyDeadlineV
 }
 
 /* ------------------------------------------------------------------------- */
+/* Worker stderr — freeze row 18's saturating, content-free count             */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The value at which the host's worker-stderr byte counter **saturates**, after which the
+ * only further fact recorded is `overflow`.
+ *
+ * ## This is a counter bound, not a buffer bound
+ *
+ * Nothing is retained at any volume: freeze row 18 is *"drain, discard, and count"*, and the
+ * drain copies no chunk anywhere. So this number cannot bound memory — it bounds **meaning**.
+ * Past some volume the exact byte count stops being a fact worth carrying and becomes a
+ * high-cardinality number in a diagnostics file that §4.8 item 10 keeps deliberately small;
+ * `overflow` is the fact that matters there, and it is one bit.
+ *
+ * ## Why 1 MiB, from what was measured
+ *
+ * B4's run of record measured the real worker writing **0 bytes** to stderr in every arm that
+ * served content, and **63 bytes** on the one fatal arm. A0 measured `onnxruntime-node`
+ * printing **136 bytes** on bare import — the largest routine native emission anyone has
+ * observed on this boundary. 1 MiB is roughly four orders of magnitude above all of that, so
+ * crossing it is not a busy worker; it is a worker behaving abnormally — a native crash
+ * handler, a progress spinner, a log level that escaped {@link ownership}. That is the
+ * condition the fact exists to report, and a threshold near the observed normal would report
+ * ordinary operation instead.
+ *
+ * PROVISIONAL, like every constant here: measured against Stage-A/B observations, and the
+ * fact it reports is the contract rather than the number.
+ */
+export const WORKER_STDERR_COUNT_CAP_BYTES = 1_048_576;
+
+/* ------------------------------------------------------------------------- */
 /* Fatal classes — §13.5.1's "no raw errors", made structural (Stage B)       */
 /* ------------------------------------------------------------------------- */
 

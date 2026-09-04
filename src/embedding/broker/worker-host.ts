@@ -95,6 +95,7 @@ import {
   SUPERVISOR_CUSTODY_DEADLINE_MS,
   TREE_TERMINATION_EXIT_CODE,
   WORKER_REPLACEMENT_BOUND,
+  WORKER_STDERR_COUNT_CAP_BYTES,
 } from './constants.js';
 import type {
   CustodyBackend,
@@ -301,7 +302,20 @@ export type WorkerHostDiagnostic =
    * are deliberately separate (`supervisor.ts`: merging them would make an arm that asserts
    * *"the supervisor emitted X"* satisfiable by the host emitting something else).
    */
-  | 'worker_start_unwound';
+  | 'worker_start_unwound'
+  /**
+   * Freeze row 18's content-free stderr fact for a generation that has **ended**.
+   *
+   * Emitted at exit rather than only exposed live, because a count that dies with its
+   * generation reports nothing about the case it exists for: a worker that spewed and was
+   * replaced is precisely what is worth knowing, and by the time anyone asks,
+   * `generationState` is the *successor*. {@link BrokerWorkerHost.stderrCounters} answers
+   * about the current worker; this answers about one that is gone.
+   *
+   * The detail carries a byte count and an overflow bit and nothing else — never a chunk,
+   * never a decoded line (§13.5.1, §4.8 item 10).
+   */
+  | 'worker_stderr';
 
 /**
  * A typed operational fact plus a **bounded, content-free** detail.
@@ -515,6 +529,130 @@ class PumpedSource implements ReadableByteSource {
   }
 }
 
+/**
+ * Freeze row 18's content-free stderr fact: a saturating byte count and an overflow bit.
+ *
+ * `bytes` is the true total until it reaches the cap, after which it pins there and
+ * `overflow` becomes true — so `overflow` reads as *"the true total is at least the cap"*,
+ * never as an exact quantity.
+ */
+export interface StderrCounters {
+  readonly bytes: number;
+  readonly overflow: boolean;
+}
+
+/**
+ * Freeze row 18 — **drain, discard, and count** the worker's stderr.
+ *
+ * ## The defect this closes, and why nothing was leaking
+ *
+ * `defaultSpawn` pipes all three streams, and stdin/stdout carry the protocol. stderr was
+ * piped *and never read by anyone*. B4 measured the consequence honestly: nothing is retained
+ * (there is no reader to retain it), the count is not exposed, and **the burst deadlock row
+ * 18 warns about was untested**.
+ *
+ * That last part is the real hazard, and it is not about privacy. An OS pipe has a fixed
+ * kernel buffer. A writer whose reader never drains blocks in `write()` once it fills — and
+ * the worker's stderr writer is the *same thread* that services stdin and writes response
+ * frames to stdout. So a worker that emits enough native chatter stops answering dispatches
+ * while remaining alive, healthy by every liveness probe, and holding the model. The
+ * supervisor's custody deadline would eventually classify it, but the cause would look like
+ * an inference stall rather than a full pipe, and the replacement worker would inherit the
+ * same condition on the same input.
+ *
+ * ## "Retain zero payload bytes" is a property of this loop, not a promise elsewhere
+ *
+ * Each chunk is measured and dropped. It is never copied, decoded, concatenated, buffered,
+ * logged, or handed to a sink — so there is no configuration, verbosity level, or later
+ * caller that can turn this into a retained transcript. That is what makes §13.5.1's
+ * guarantee structural here rather than a matter of who calls what.
+ */
+class StderrDrain {
+  private counted = 0;
+  private saturated = false;
+  private started = false;
+
+  /** Resolves when the pipe has ended — see {@link settled} for why that matters. */
+  private readonly ended: Promise<void>;
+  private markEnded!: () => void;
+
+  constructor(
+    private readonly stream: ReadableStream<Uint8Array>,
+    private readonly capBytes: number = WORKER_STDERR_COUNT_CAP_BYTES,
+  ) {
+    this.ended = new Promise<void>((resolve) => { this.markEnded = resolve; });
+  }
+
+  /**
+   * Begin draining. Idempotent, and **detached on purpose**: nothing awaits this loop, because
+   * the whole point is that it keeps the pipe moving independently of whatever the host is
+   * doing on the protocol channel.
+   */
+  start(): void {
+    if (this.started) return;
+    this.started = true;
+    void (async () => {
+      try {
+        const reader = this.stream.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value === undefined) continue;
+          const next = this.counted + value.byteLength;
+          if (next >= this.capBytes) {
+            this.counted = this.capBytes;
+            this.saturated = true;
+          } else {
+            this.counted = next;
+          }
+          // `value` leaves scope here, unread. This is the entirety of "discard".
+        }
+      } catch {
+        // A read error is a closed pipe as far as counting goes. Swallowed rather than
+        // rethrown: this loop is detached, so an escaping rejection would become an
+        // unhandled one — taking down a supervisor over a diagnostic.
+      }
+      this.markEnded();
+    })();
+  }
+
+  snapshot(): StderrCounters {
+    return { bytes: this.counted, overflow: this.saturated };
+  }
+
+  /**
+   * The count once the pipe has ended, or once {@link STDERR_SETTLE_BOUND_MS} elapses.
+   *
+   * **`child.exited` resolving does not mean stderr has been fully read.** The drain loop is
+   * detached and the last chunks can still be in flight, so snapshotting at exit would emit a
+   * number that is *sometimes* short — a diagnostic whose value cannot be trusted is worse
+   * than none, because it reads exactly like a true one.
+   *
+   * Bounded rather than unconditional: if the stream somehow never ends, this reports what it
+   * has instead of withholding the fact forever. The bound is not a correctness knob — it is
+   * the choice to report a possibly-short count over reporting nothing, and it is why
+   * {@link snapshot} stays available for callers that want the live value.
+   */
+  async settled(): Promise<StderrCounters> {
+    await Promise.race([
+      this.ended,
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, STDERR_SETTLE_BOUND_MS);
+        (timer as unknown as { unref?: () => void }).unref?.();
+      }),
+    ]);
+    return this.snapshot();
+  }
+}
+
+/**
+ * How long {@link StderrDrain.settled} waits for a dead child's pipe to finish.
+ *
+ * Local to this module and deliberately small: the child is already gone by every call site,
+ * so this covers chunks in flight, not a live writer.
+ */
+const STDERR_SETTLE_BOUND_MS = 1_000;
+
 /* ------------------------------------------------------------------------- */
 /* The host                                                                   */
 /* ------------------------------------------------------------------------- */
@@ -554,6 +692,15 @@ interface Generation {
    */
   reaped: boolean;
   exitCode: number | null;
+  /**
+   * Freeze row 18's drain for THIS generation's child.
+   *
+   * Generation-scoped like every other per-child fact here: a host-scoped counter would
+   * accumulate across replacements and answer *"has any worker ever spewed"*, which is not a
+   * question anyone asks and which would make a replaced worker's silence indistinguishable
+   * from its predecessor's noise.
+   */
+  readonly stderr: StderrDrain;
 }
 
 interface Waiter {
@@ -622,6 +769,25 @@ export class BrokerWorkerHost implements WorkerHost {
   runtimeFacts(): unknown | null {
     const g = this.generationState;
     return g === null || g.state !== 'ready' ? null : g.runtimeFacts;
+  }
+
+  /**
+   * Freeze row 18's live counters for the current generation's worker.
+   *
+   * **Not gated on `state === 'ready'`, unlike its neighbours above, and the difference is the
+   * point.** Those answer *"what is this worker serving?"*, which is meaningless before READY.
+   * This answers *"how much has this child written to a pipe nobody reads?"* — and the
+   * interesting window is precisely the one before READY, when a worker is loading a model and
+   * a native layer is most likely to be noisy. Gating it would blind the accessor to the
+   * condition it exists to observe.
+   *
+   * `null` only when no generation exists at all. A dead generation still reports: its count
+   * is a fact about what happened, and the matching `worker_stderr` diagnostic carries it past
+   * replacement.
+   */
+  stderrCounters(): StderrCounters | null {
+    const g = this.generationState;
+    return g === null ? null : g.stderr.snapshot();
   }
 
   /* ----------------------------------------------------------------------- */
@@ -700,6 +866,17 @@ export class BrokerWorkerHost implements WorkerHost {
     const spawn = this.deps.spawn ?? defaultSpawn;
     const child = spawn({ commandLine: argv, cwd: this.config.workingDirectory, env });
     this.emit('worker_spawned', `pid=${child.pid}`);
+
+    // ---- freeze row 18: start draining stderr IMMEDIATELY -------------------------------
+    //
+    // **Before adoption, before the identity read, before `go`** — because the child can
+    // write to stderr from its first instruction, and every step between here and the release
+    // gate is an `await`. A drain attached after them would leave the pipe unread across the
+    // whole custody handshake, which is exactly the window in which a native layer that fails
+    // to load prints hardest. Attaching here also means the counter covers the model load,
+    // where `stderrCounters()` is most worth reading.
+    const stderr = new StderrDrain(child.stderr);
+    stderr.start();
 
     // The identity is captured **eagerly, on the happy path**, because the paths that need it
     // are the ones where the process is already dying: a `readProcessIdentity` issued after a
@@ -818,17 +995,24 @@ export class BrokerWorkerHost implements WorkerHost {
       }),
       profile: null, canonicalProfile: null, runtimeFacts: null,
       state: 'starting', dead: false, reaped: false, exitCode: null,
+      stderr,
     };
     this.generationState = generation;
     source.start();
 
-    void child.exited.then((code) => {
+    void child.exited.then(async (code) => {
       generation.exitCode = code;
       // The diagnostic is unconditional — it is a fact about THIS child whichever generation
       // is current, and row 16's class assertion reads it. Only the waiter-resolving call
       // below is generation-scoped.
       this.emit('worker_exited', `code=${code}`);
       this.onWorkerGone(exitClassDetail(code), generation);
+
+      // Freeze row 18's fact, emitted AFTER the remedy has been notified. §4.10's replacement
+      // path must not wait behind a diagnostic; `settled()` then waits for chunks still in
+      // flight, which is what makes this number true rather than a racy undercount.
+      const counters = await generation.stderr.settled();
+      this.emit('worker_stderr', `bytes=${counters.bytes} overflow=${counters.overflow}`);
     });
 
     await generation.channel.send(encodeRequestFrameFor(encodeWorkerRelease(id)));
