@@ -73,9 +73,14 @@ import {
   EMBEDDING_QUERY_TIMEOUT_MS,
 } from '../../constants.js';
 import type { AvailabilityReason, AvailabilitySeam } from './availability.js';
-import { batchTimeoutMs } from './constants.js';
+import { PROFILE_BATCH_COST, batchTimeoutMs } from './constants.js';
 import { discover, type DiscoveryResult, type ProbeOutcome } from './discovery.js';
-import { comparedCoresEqual, type ComparedCore, type ExecutionProvider } from './execution-profile.js';
+import {
+  comparedCoresEqual,
+  formatProfileBinding,
+  type ComparedCore,
+  type ExecutionProvider,
+} from './execution-profile.js';
 import type { AclVerifier, FailureBoundConfig } from './failure-record.js';
 import { requestFrameFits, type ByteSink } from './framing.js';
 import {
@@ -465,6 +470,27 @@ export class BrokerClient {
   constructor(config: BrokerClientConfig, deps: BrokerClientDependencies) {
     this.config = config;
     this.deps = deps;
+
+    // **A client that cannot compute a batch budget refuses to exist.**
+    //
+    // B5 makes the batch timeout profile-dependent and `batchTimeoutMs` throws for a binding
+    // with no measured per-item cost — deliberately, because defaulting to the CPU number for
+    // an unmeasured GPU profile would assert a cost nobody measured, in the direction that
+    // looks safe (fp16 is faster) while being fabricated.
+    //
+    // The check belongs HERE rather than in `timeoutFor`, and the difference is the failure
+    // mode. Throwing on the request path would put an exception where this file's contract
+    // says a null belongs: §4.6 collapses client handling to *"any status other than `ok`
+    // yields all-null"*, and an exception escaping into `write/pipeline.ts` is a different and
+    // worse failure than the all-null every caller already handles. A misconfigured profile is
+    // not a request outcome — it is a wiring mistake, and it should fail at the boundary where
+    // the wiring happened, loudly, once.
+    const binding = formatProfileBinding(config.expectedProfile);
+    if (!PROFILE_BATCH_COST.has(binding)) {
+      throw new RangeError(
+        `BrokerClient cannot compute a batch budget for execution profile binding ${binding}: `
+        + 'no measured per-item cost. Measure it (B5) before wiring a client to this profile.');
+    }
   }
 
   lastObservedBuildIdentity(): string | null {
@@ -1245,12 +1271,32 @@ export class BrokerClient {
     return null;
   }
 
-  /** §4.7's caller timeout table, preserved EXACTLY. Rev 24 collapsed the scalar and batch
-   *  rules and yielded 2,500 ms at N=1 where current code uses 2,000 ms. */
+  /**
+   * §4.7's caller timeout table. The two scalar rules are preserved EXACTLY — Rev 24
+   * collapsed them into the batch formula and yielded 2,500 ms at N=1 where current code uses
+   * 2,000 ms — and the **batch rule is now profile-dependent, measured at B5**.
+   *
+   * ## Why the batch budget is keyed to `expectedProfile` and not to a constant
+   *
+   * This number becomes `remainingBudgetMs` on the wire (§4.5), so it is the client's own
+   * statement of how long the work should take. B5 measured that statement to be an order of
+   * magnitude wrong on CPU/q8 at the top of the input range: the affine formula allowed
+   * 6,000 ms for a 128-item batch that actually costs ~38 s, and B4 caught the consequence —
+   * a 40-item batch exhausting its budget and returning all-null `timeout`.
+   *
+   * The cost depends on which model binding is running, so the budget must too.
+   * `expectedProfile` is the right source rather than the peer's report: §4.4 already refuses
+   * any peer whose profile is not exact-equal to it, so by the time a request is written the
+   * two agree — and reading it from the client's own configuration *"removes the peer from
+   * the decision"*, which is the reasoning this file already applies to the vector contract.
+   *
+   * An unmeasured binding throws, and {@link BrokerClient} refuses to construct against one,
+   * so that throw is unreachable from here — see the constructor.
+   */
   private timeoutFor(kind: RequestKind, itemCount: number): number {
     if (kind === 'query') return EMBEDDING_QUERY_TIMEOUT_MS;
     if (kind === 'document') return EMBEDDING_DOCUMENT_TIMEOUT_MS;
-    return batchTimeoutMs(itemCount);
+    return batchTimeoutMs(itemCount, formatProfileBinding(this.config.expectedProfile));
   }
 
   private settle(connection: LiveConnection, outcome: ProbeOutcome): void {

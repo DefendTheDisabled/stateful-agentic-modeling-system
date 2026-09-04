@@ -196,31 +196,137 @@ export const EXIT_SUPERVISOR_START_REFUSED = 74;
 export const EXIT_SUPERVISOR_FATAL = 75;
 
 /* ------------------------------------------------------------------------- */
-/* §4.7's affine batch timeout, reproduced                                    */
+/* The batch timeout — MEASURED per profile at Stage B (B5), no longer affine  */
 /* ------------------------------------------------------------------------- */
 
 /**
- * §4.7's batch-timeout rule: `min(2000 + 500 × ceil(N / 16), 8000)` ms.
+ * The measured per-item cost of one profile binding, and where the number came from.
  *
- * **Reproduced rather than imported because the provider's helper is private** — it is
- * `write/embedding.ts:545–546`, applied at `:615`, and is not exported. §7.2a places that
- * file outside the Stage-A modification set, so exporting it is not available.
+ * ## Why this table replaced §4.7's affine formula
  *
- * **Reproduction is a real hazard and is treated as one.** Rev 24 got this wrong in both
- * directions — a flat document timeout increased false timeouts on large batches, and a
- * blanket affine formula loosened the scalar case to 2,500 ms where production uses 2,000 ms.
- * The scalar rules are therefore *not* expressed through this function: `query` and scalar
- * `document` use their own landed constants below, exactly as §4.7's table requires.
- * A divergence between this reproduction and the provider is a silent parity defect, which is
- * why the queue test asserts the two named table values (N=1 → 2,500 is NOT used; N=128 →
- * 6,000) rather than trusting the arithmetic.
+ * Stage A reproduced the incumbent's `min(2000 + 500 × ceil(N / 16), 8000)` because parity
+ * with the live provider was the property that mattered and no measurement existed. B4 then
+ * caught the reproduction failing in production terms: the formula grows about **31 ms/item**
+ * while real text cost about **200 ms/item**, so an N=40 background batch exhausted its
+ * 3,500 ms and returned all-null `timeout` (evidence §B4 deviation 2 / B4-follow-on deviation
+ * 8). That is not a parity defect — the incumbent has the same formula and the same exposure
+ * — it is the formula being **wrong about the machine**, and B5 is where §5.2 says the real
+ * numbers arrive: *"Stage A uses stated provisional values and proves the mechanisms fire;
+ * Stage B replaces the values with measured ones."*
+ *
+ * ## What was measured
+ *
+ * Run `b5-cpu-20260904-070724`, `tests/integration/embedding-broker-capacity.test.ts` through
+ * the real `worker.ts` on CPU/q8: 4 text lengths × 4 batch sizes × 3 repeats, 2,028 vectors.
+ * Median per-item cost at **2,048 characters** — §4.5's per-item ceiling, so the worst input
+ * this bound must survive — was 246.6 ms at N=1, 274.2 at N=8, 283.2 at N=32 and **298.9 at
+ * N=128**. The pinned value is the maximum across N, rounded up.
+ *
+ * **Length dominates, not batch size**, which is the table's substantive finding: at 64
+ * characters the same measurement reads 7–8 ms/item. A bound keyed to N alone — which is
+ * exactly what the affine formula is — cannot express that, and that is why it was an order
+ * of magnitude out at the top of the range and generous at the bottom.
+ *
+ * **The estimator is a median, and it had to be.** One of the three repeats was contaminated
+ * by ambient host load: it read 2,009 ms for a single 2,048-character item against 246.6 and
+ * 245.0 in the other two. A mean would have pinned that cell at 833 ms. The raw per-repeat
+ * values are retained in the artefact so the contamination is visible rather than smoothed.
+ *
+ * ## Absence refuses; it never defaults
+ *
+ * `webgpu/fp16` is **deliberately absent** and {@link batchTimeoutMs} throws for it. A GPU
+ * entry can only come from B1's GPU arm, and no GPU has been touched anywhere in this
+ * program. A default here — the incumbent's affine value, or the CPU number — would be a
+ * fabricated measurement wearing a constant's clothes, and it would fail in the one direction
+ * that matters: fp16 on a GPU is *faster*, so a CPU-derived bound would look safe while
+ * silently asserting a cost nobody measured.
  */
-export function batchTimeoutMs(itemCount: number): number {
+export interface ProfileBatchCost {
+  /** Median per-item milliseconds at §4.5's 2,048-character ceiling, rounded up. */
+  readonly perItemMs: number;
+  /** The run that produced it. A constant without this is indistinguishable from a guess. */
+  readonly provenance: string;
+}
+
+/**
+ * Keyed by `<executionProvider>/<dtype>` — the same label `formatProfileBinding` renders.
+ *
+ * A plain string key rather than an import of `execution-profile.ts`: `constants.ts` is
+ * imported by `worker.ts`, whose runtime closure `embedding-broker-worker-quiescence` pins,
+ * and a value import for a two-field lookup would enlarge that population. The label
+ * agreement is asserted by an arm instead.
+ */
+export const PROFILE_BATCH_COST: ReadonlyMap<string, ProfileBatchCost> = new Map([
+  ['cpu/q8', {
+    perItemMs: 300,
+    provenance: 'B5 run b5-cpu-20260904-070724; median of 3 at 2048 chars, max over N (298.9)',
+  }],
+]);
+
+/** The fixed part: dispatch, framing and queueing, plus the incumbent's scalar floor. The
+ *  measurement puts per-request overhead near 18 ms (N=1 at 64 chars costs 24.7 ms against a
+ *  ~7 ms marginal item), so this is dominated by the floor rather than by measured overhead. */
+export const BATCH_TIMEOUT_BASE_MS = 2_000;
+
+/**
+ * How much headroom the budget carries over the measured median.
+ *
+ * 1.5× because the measurement's own spread demands it: the contaminated repeat above ran
+ * 1.08× the median at N=128 and 8× at N=1, so the bound must absorb ordinary host contention
+ * without absorbing a genuine stall — that is what §4.10's custody deadline is for, not this.
+ */
+export const BATCH_TIMEOUT_MARGIN = 1.5;
+
+/**
+ * §4.5's hard ceiling on `remainingBudgetMs` (*"integer, 1–60,000"*).
+ *
+ * **This clamp is reachable, and that is a finding rather than a safety net.** At the top
+ * corner of the input space — 128 items each at the full 2,048 characters — the measured
+ * median need is 38,257 ms, and the budget this formula yields is 59,600 ms: inside the
+ * ceiling by 400 ms. The *worst observed repeat* needed 41,465 ms, and 1.5× that is
+ * 62,197 ms, which is **outside what the wire schema can express at all**.
+ *
+ * So on CPU/q8 a full 128 × 2,048-character batch sits at the edge of the protocol's own
+ * budget field, and on a slower host the clamp binds and the margin silently falls below
+ * 1.5×. The real lever is the façade's 128-item partition (§4.5), not this timeout — but
+ * changing the partition changes batch composition, and composition changes vectors (A1:
+ * scalar versus batch differs 18/18 under CPU/q8). That makes it a parity-relevant decision,
+ * not a Stage-B constant edit. **Recorded for Rev 44 with the measurement behind it.**
+ */
+export const REMAINING_BUDGET_MAX_MS = 60_000;
+
+/**
+ * The caller's timeout for a `document_batch` of `itemCount` items on `binding`.
+ *
+ * **Profile-dependent, and the binding is required rather than defaulted.** A defaulting
+ * signature would let a GPU caller silently receive the CPU bound, which is the same silence
+ * B1 removed from the worker's own profile selection: *"a supervisor whose posture gate had
+ * just permitted a GPU worker started a CPU one, and nothing anywhere disagreed."*
+ *
+ * **This deliberately diverges from `write/embedding.ts:545–546` and makes no parity claim.**
+ * The incumbent keeps its affine formula; aligning it is Phase-D work with this measurement
+ * as the evidence, because `write/embedding.ts` is expressly outside §7.2b.
+ *
+ * @throws RangeError on a non-positive-integer count, or a binding with no measured entry.
+ */
+export function batchTimeoutMs(itemCount: number, binding: string): number {
   if (!Number.isInteger(itemCount) || itemCount < 1) {
     throw new RangeError('batchTimeoutMs requires a positive integer item count');
   }
-  return Math.min(2_000 + 500 * Math.ceil(itemCount / 16), 8_000);
+  const cost = PROFILE_BATCH_COST.get(binding);
+  if (cost === undefined) {
+    // Absence is not zero and it is not the CPU value. See PROFILE_BATCH_COST.
+    throw new RangeError(`no measured per-item cost for execution profile binding ${binding}`);
+  }
+  return Math.min(
+    BATCH_TIMEOUT_BASE_MS + Math.ceil(cost.perItemMs * itemCount * BATCH_TIMEOUT_MARGIN),
+    REMAINING_BUDGET_MAX_MS,
+  );
 }
+
+/** The binding every landed Stage-A/B path runs. Named once so the call sites that are
+ *  CPU-only by construction say so rather than repeating a string literal. */
+export const CPU_Q8_BINDING = 'cpu/q8';
 
 /* ------------------------------------------------------------------------- */
 /* The derived conservative classification bound (§4.10, §9.1 item 15, DD-20)  */
@@ -230,10 +336,28 @@ export function batchTimeoutMs(itemCount: number): number {
  * The conservative instant at which **any** runnable request kind can classify
  * `ownership_stall`: `max(query, scalar document, batchTimeout(max batch)) + stall`.
  *
- * At the landed values this is `max(200, 2000, 6000) + 120000 = 126,000 ms`, which is the
- * figure §9.1 item 15 and §13.3 both state. It is **derived here, not transcribed** — if a
- * later CP-062 revision changes any input, this recomputes and the validator moves with it,
- * whereas a transcribed 126,000 would silently go stale.
+ * **It is derived here, not transcribed** — if a later revision changes any input, this
+ * recomputes and the validator moves with it, whereas a transcribed number would silently go
+ * stale. B5 is exactly that revision, and it is why the derivation was built this way.
+ *
+ * ## The value moved at Stage B, and the movement is the point
+ *
+ * At the Stage-A values this read `max(200, 2000, 6000) + 120000 = 126,000 ms`, the figure
+ * §9.1 item 15 and §13.3 state. B5 raises the batch bound at N=128 on CPU/q8 to 59,600 ms
+ * rather than 6,000, so the bound is now `max(200, 2000, 59600) + 120000 = 179,600 ms`.
+ *
+ * **That increase is the correct direction and the reason this term exists.** The custody
+ * deadline must sit above it or, as {@link validateCustodyDeadlineMs} records, it *"would let
+ * the supervisor terminate a worker that is still inside a legitimately slow dispatch, turning
+ * DD-20's custody guarantee into a spurious-kill generator."* A 128 × 2,048-character batch on
+ * CPU/q8 genuinely takes ~38 s of native inference; under the old 126,000 ms bound that work
+ * was safe only because the *client* had already given up on it at 6,000 ms.
+ *
+ * **CPU/q8 explicitly, not a maximum over the table**, because the table has one entry. When
+ * B1's GPU arm adds `webgpu/fp16` this must become the maximum over every measured binding —
+ * a supervisor does not know which profile its worker will run until READY, so the bound has
+ * to cover the slowest. Recorded here rather than pre-built, because a `max` over a one-entry
+ * map is a mechanism with no second case to justify it (§15.0).
  *
  * `EMBEDDING_INIT_UNAVAILABLE_MS` is deliberately **absent** from the maximum: §4.10 and
  * CP-062 §6.15 make it a *notification* deadline that never cancels the operation it
@@ -244,7 +368,7 @@ export const CONSERVATIVE_CLASSIFICATION_BOUND_MS =
   Math.max(
     EMBEDDING_QUERY_TIMEOUT_MS,
     EMBEDDING_DOCUMENT_TIMEOUT_MS,
-    batchTimeoutMs(EMBEDDING_MAX_BATCH_SIZE),
+    batchTimeoutMs(EMBEDDING_MAX_BATCH_SIZE, CPU_Q8_BINDING),
   ) + EMBEDDING_STALL_UNAVAILABLE_MS;
 
 /* ------------------------------------------------------------------------- */

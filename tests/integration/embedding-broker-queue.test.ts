@@ -31,9 +31,12 @@ import {
 } from '../../src/embedding/broker/queue.js';
 import {
   CONSERVATIVE_CLASSIFICATION_BOUND_MS,
+  CPU_Q8_BINDING,
+  PROFILE_BATCH_COST,
   QUEUE_FOREGROUND_RESERVATION,
   QUEUE_GLOBAL_DEPTH_CAP,
   QUEUE_PER_CONNECTION_CAP,
+  REMAINING_BUDGET_MAX_MS,
   SUPERVISOR_CUSTODY_DEADLINE_MS,
   batchTimeoutMs,
   validateCustodyDeadlineMs,
@@ -87,33 +90,87 @@ const admitOk = (q: BrokerQueue, r: AdmissionRequest): void => {
 /* §5.2 provisional values and §4.7's reproduced formula                       */
 /* ------------------------------------------------------------------------- */
 
-describe('CP-063 §4.7 / §5.2 — the reproduced batch timeout and the derived custody bound', () => {
-  test('batchTimeoutMs reproduces §4.7 exactly, including the 8,000 ms cap', () => {
-    expect(batchTimeoutMs(1)).toBe(2_500);
-    expect(batchTimeoutMs(16)).toBe(2_500);
-    expect(batchTimeoutMs(17)).toBe(3_000);
-    expect(batchTimeoutMs(128)).toBe(6_000);   // §4.7's stated value for a full batch
-    expect(batchTimeoutMs(256)).toBe(8_000);   // cap
-    expect(() => batchTimeoutMs(0)).toThrow(RangeError);
+describe('CP-063 §4.7 / §5.2 — the B5-measured batch timeout and the derived custody bound', () => {
+  test('B5: the budget is base + measured per-item cost x N x margin', () => {
+    // Run `b5-cpu-20260904-070724`: 300 ms/item at 2,048 chars on CPU/q8, base 2,000,
+    // margin 1.5. Asserted as the composed number rather than recomputed from the parts,
+    // so a change to any part has to be restated here deliberately.
+    expect(batchTimeoutMs(1, CPU_Q8_BINDING)).toBe(2_450);
+    expect(batchTimeoutMs(8, CPU_Q8_BINDING)).toBe(5_600);
+    expect(batchTimeoutMs(32, CPU_Q8_BINDING)).toBe(16_400);
+    expect(batchTimeoutMs(128, CPU_Q8_BINDING)).toBe(59_600);
+    expect(() => batchTimeoutMs(0, CPU_Q8_BINDING)).toThrow(RangeError);
   });
 
-  test('the scalar rules are NOT the affine formula — this is Rev 24\u2019s exact defect', () => {
-    // Rev 24 applied the batch formula to scalar documents, yielding 2,500 ms at N=1 where
-    // production uses 2,000 ms. If someone later "simplifies" by routing scalars through
-    // batchTimeoutMs, this fails.
+  test('B5: the measured budget COVERS the measured cost at the worst input', () => {
+    // The discriminating assertion, and the whole reason the formula changed. B4 measured a
+    // 40-item batch exhausting 3,500 ms and returning all-null `timeout`; the affine formula
+    // would give N=128 only 6,000 ms against a measured 38,257 ms median need.
+    const MEASURED_MEDIAN_MS_128_AT_2048 = 38_257;
+    expect(batchTimeoutMs(128, CPU_Q8_BINDING)).toBeGreaterThan(MEASURED_MEDIAN_MS_128_AT_2048);
+
+    // CONFUSABLE NEGATIVE: the formula this replaced must FAIL the same requirement, or the
+    // assertion above is satisfied by any large number and establishes nothing about the
+    // change. This is the pre-change expression, restated here and nowhere in source.
+    const affine = (n: number): number => Math.min(2_000 + 500 * Math.ceil(n / 16), 8_000);
+    expect(affine(128)).toBeLessThan(MEASURED_MEDIAN_MS_128_AT_2048);
+  });
+
+  test('B5: an UNMEASURED binding refuses — absence is never a default', () => {
+    // No GPU has been touched anywhere in this program, so `webgpu/fp16` has no measured
+    // per-item cost. Falling back to the CPU number would assert a cost nobody measured, in
+    // the unsafe direction: fp16 on a GPU is faster, so a CPU-derived bound looks generous
+    // while being fabricated.
+    expect(() => batchTimeoutMs(128, 'webgpu/fp16')).toThrow(RangeError);
+    expect(PROFILE_BATCH_COST.has('webgpu/fp16')).toBe(false);
+
+    // CONTROL: the refusal is about the ABSENT entry, not about every lookup failing.
+    expect(PROFILE_BATCH_COST.has(CPU_Q8_BINDING)).toBe(true);
+    expect(() => batchTimeoutMs(128, CPU_Q8_BINDING)).not.toThrow();
+  });
+
+  test('B5: every measured entry carries its provenance', () => {
+    // A constant without provenance is indistinguishable from a guess, which is the exact
+    // failure `PROFILE_BATCH_COST` exists to prevent from recurring.
+    for (const [binding, cost] of PROFILE_BATCH_COST) {
+      expect(cost.perItemMs).toBeGreaterThan(0);
+      expect(cost.provenance).toContain('B5 run');
+      expect(binding).toMatch(/^[a-z0-9]+\/[a-z0-9]+$/u);
+    }
+  });
+
+  test('the scalar rules are NOT the batch formula — this is Rev 24\u2019s exact defect', () => {
+    // Rev 24 applied the batch formula to scalar documents. The defect it names survives the
+    // B5 change: routing scalars through the batch bound still gives the wrong number.
     expect(EMBEDDING_DOCUMENT_TIMEOUT_MS).toBe(2_000);
-    expect(batchTimeoutMs(1)).not.toBe(EMBEDDING_DOCUMENT_TIMEOUT_MS);
+    expect(batchTimeoutMs(1, CPU_Q8_BINDING)).not.toBe(EMBEDDING_DOCUMENT_TIMEOUT_MS);
     expect(EMBEDDING_QUERY_TIMEOUT_MS).toBe(200);
   });
 
-  test('the conservative bound is derived from the landed constants, and is 126,000 ms', () => {
+  test('the budget never exceeds §4.5\u2019s 60,000 ms remainingBudgetMs ceiling', () => {
+    // §4.5 bounds the wire field at 1-60,000. A budget above it could not be SENT, so the
+    // clamp is a schema conformance requirement rather than a comfort margin.
+    for (const n of [1, 8, 32, 128, 200, 1_000]) {
+      const ms = batchTimeoutMs(n, CPU_Q8_BINDING);
+      expect(ms).toBeLessThanOrEqual(REMAINING_BUDGET_MAX_MS);
+      expect(Number.isInteger(ms)).toBe(true);
+    }
+    // The clamp is REACHABLE, not decorative: past the measured full batch it binds.
+    expect(batchTimeoutMs(1_000, CPU_Q8_BINDING)).toBe(REMAINING_BUDGET_MAX_MS);
+  });
+
+  test('the conservative bound is derived from the landed constants, and moved with B5', () => {
     const derived = Math.max(
       EMBEDDING_QUERY_TIMEOUT_MS,
       EMBEDDING_DOCUMENT_TIMEOUT_MS,
-      batchTimeoutMs(EMBEDDING_MAX_BATCH_SIZE),
+      batchTimeoutMs(EMBEDDING_MAX_BATCH_SIZE, CPU_Q8_BINDING),
     ) + EMBEDDING_STALL_UNAVAILABLE_MS;
     expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS).toBe(derived);
-    expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS).toBe(126_000);   // §9.1 item 15, §13.3
+    // Was 126,000 under the affine formula (§9.1 item 15, §13.3). The custody deadline MUST
+    // rise with the batch bound or it would terminate a worker inside a legitimately slow
+    // 38-second dispatch — DD-20's guarantee turned into a spurious-kill generator.
+    expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS).toBe(179_600);
+    expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS).toBeGreaterThan(126_000);
   });
 
   test('EMBEDDING_INIT_UNAVAILABLE_MS is excluded — it is a notification deadline', () => {
