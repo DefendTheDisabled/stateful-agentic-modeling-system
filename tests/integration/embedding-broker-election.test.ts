@@ -346,7 +346,22 @@ describe('CP-063 §4.11.5 — the failure bound gates election before issuance',
 });
 
 describe('CP-063 §4.11.6 — GPU posture survives across generations', () => {
+  // NOTE — these arms used to rely on a FRESH directory meaning `blocked`. B2 passed on
+  // 2026-09-04 and `initialGenerations()` now yields `allowed`, so each arm that tests the
+  // BLOCKED behaviour writes the blocked posture explicitly. Two of them would otherwise have
+  // gone quiet rather than red: the CPU control would no longer have run against a blocked
+  // gate, and the user-authorization arm would have passed while proving nothing, because
+  // under `allowed` a plain GPU election is elected too.
+
+  test('a fresh runtime directory now PERMITS a GPU election — the B2 switch', async () => {
+    const { deps, events } = harness();
+    const r = await elect(req({ executionProvider: 'webgpu' }), deps);
+    expect(r.status).toBe('elected');
+    expect(events).toContain('spawn');
+  });
+
   test('a GPU-profile election is REFUSED while the posture is blocked', async () => {
+    writeGenerations(dir, { ...initialGenerations(), gpuPosture: 'blocked' });
     const { deps, events } = harness();
     const r = await elect(req({ executionProvider: 'webgpu' }), deps);
     expect(r.status).toBe('gpu_blocked');
@@ -356,14 +371,18 @@ describe('CP-063 §4.11.6 — GPU posture survives across generations', () => {
 
   test('CONTROL: a CPU-profile successor starts normally under the same posture', async () => {
     // §4.11.6: "CPU-profile successors are unaffected and start normally." Without this the
-    // gate could be refusing everything and the arm above would prove nothing.
+    // gate could be refusing everything and the arm above would prove nothing. It has to run
+    // under the SAME blocked posture to be that control at all.
+    writeGenerations(dir, { ...initialGenerations(), gpuPosture: 'blocked' });
     const { deps, events } = harness();
     const r = await elect(req({ executionProvider: 'cpu' }), deps);
     expect(r.status).toBe('elected');
     expect(events).toContain('spawn');
   });
 
-  test('explicit user authorization is the ONLY thing that opens the gate', async () => {
+  test('explicit user authorization is the ONLY thing that opens the gate once blocked', async () => {
+    // Must be run against a BLOCKED posture, or it asserts nothing: the gate is open anyway.
+    writeGenerations(dir, { ...initialGenerations(), gpuPosture: 'blocked' });
     const { deps, events } = harness();
     const r = await elect(req({ executionProvider: 'webgpu', userAuthorizedGpu: true }), deps);
     expect(r.status).toBe('elected');
