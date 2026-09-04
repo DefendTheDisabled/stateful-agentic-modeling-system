@@ -5,7 +5,7 @@
 import { describe, test, expect, beforeEach } from 'bun:test';
 import { MockEmbeddingProvider, NomicEmbeddingProvider, createEmbeddingProvider, embedDocumentBatch } from '../../src/write/embedding.js';
 import { EMBEDDING_DIMENSIONS } from '../../src/constants.js';
-import type { EmbeddingProvider } from '../../src/types.js';
+import type { EmbeddingProvider, EmbeddingUnavailableReason } from '../../src/types.js';
 import { getEmbeddingRealmGuard } from '../../src/write/embedding-process-guard.js';
 import { getEmbeddingAvailability } from '../../src/core/embedding-health.js';
 import { samsDebug } from '../../src/core/debug.js';
@@ -67,8 +67,15 @@ function enableDebugForTest(): { restore: () => void } {
 /**
  * The availability condition as produced by the REAL health module (C-08),
  * projected to null-when-available. The guard holds no copy of the condition.
+ *
+ * `reason` is {@link EmbeddingUnavailableReason} **imported**, not the two
+ * members inlined — see the same note in
+ * `tests/write/embedding-process-guard.test.ts`. CP-063 B3 widened the union
+ * with `broker_unavailable`; the inlined copy claimed an authority over the set
+ * that belongs to `types.ts`, and both reason assertions below still pin their
+ * exact member at the assertion site.
  */
-function condition(): { reason: 'terminal_device_loss' | 'ownership_stall' } | null {
+function condition(): { reason: EmbeddingUnavailableReason } | null {
   const current = getEmbeddingAvailability();
   return current.available ? null : { reason: current.reason };
 }

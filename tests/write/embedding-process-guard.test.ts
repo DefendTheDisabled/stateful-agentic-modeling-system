@@ -32,6 +32,7 @@ import {
 } from '../../src/constants.js';
 import { getEmbeddingAvailability } from '../../src/core/embedding-health.js';
 import { samsDebug } from '../../src/core/debug.js';
+import type { EmbeddingUnavailableReason } from '../../src/types.js';
 
 /**
  * The availability condition as produced by the REAL health module (C-08).
@@ -40,9 +41,17 @@ import { samsDebug } from '../../src/core/debug.js';
  * did against the step-12 placeholder, while now asserting against
  * `core/embedding-health.ts` itself rather than guard-local state. The guard
  * holds no copy of the condition.
+ *
+ * `reason` is {@link EmbeddingUnavailableReason} **imported**, not the two
+ * members inlined. The inlined form was a second, silent declaration of a
+ * closed set that `types.ts` owns: CP-063 B3 added `broker_unavailable` to that
+ * union and this projection became uncompilable, having asserted a completeness
+ * it was never the authority for. Every reason assertion below still pins an
+ * exact member at its own site, so the discrimination lives where it belongs
+ * and this annotation stops claiming to be the union's definition.
  */
 function condition(): {
-  reason: 'terminal_device_loss' | 'ownership_stall';
+  reason: EmbeddingUnavailableReason;
   token: number | null;
   generation: number | null;
 } | null {
