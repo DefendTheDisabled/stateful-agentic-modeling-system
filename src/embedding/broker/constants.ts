@@ -499,3 +499,149 @@ export function validateCustodyDeadlineMs(deadlineMs: unknown): CustodyDeadlineV
   }
   return { ok: true, deadlineMs, boundMs };
 }
+
+/* ------------------------------------------------------------------------- */
+/* Fatal classes — §13.5.1's "no raw errors", made structural (Stage B)       */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The closed vocabulary a broker process may write to its stderr when it dies of an
+ * exception.
+ *
+ * ## The defect this exists to close, stated as B4 measured it
+ *
+ * `worker.ts` wrote `worker: fatal: ${String(e)}` and `supervisor-main.ts` the same shape.
+ * B4's run of record caught it firing: `worker: fatal: Error: expected activeDevice cpu,
+ * resolved null`. That *particular* message was content-free — SAMS's own device assertion —
+ * and the scanner confirmed zero content hits in the file. **The mechanism was not.**
+ * `String(e)` serialises whatever arrives, and §13.5.1 forbids application-level *output* of
+ * raw errors, not merely their persistence. A tokenizer error quoting its input, an ORT
+ * exception naming a model path, a `SyntaxError` echoing a JSON fragment: each would have
+ * been emitted verbatim through the same line, and B4 explicitly could not establish what a
+ * foreign dependency exception would carry, because the truncated-ONNX arm never reached
+ * ORT's parser.
+ *
+ * ## Why a closed list rather than a sanitiser
+ *
+ * A sanitiser is an assertion whose passing is not evidence of the property it names: it can
+ * only remove the shapes someone thought of, it fires on every message, and a green run looks
+ * identical whether it caught everything or nothing. A closed list inverts that — the write
+ * site interpolates a value drawn from **this array and nothing else**, so the emitted bytes
+ * are bounded by construction and the only way to leak is to stop using {@link fatalLine}.
+ * That is a source fact a static arm can assert and a mutation can falsify.
+ *
+ * ## Every member is producible, and each is proven by an arm
+ *
+ * A vocabulary with an unreachable member is dead text that reads like coverage. These five
+ * are the classes the landed source can actually raise:
+ *
+ * - `bad_argument` — a command line this build will not serve (`supervisor-main.ts`, and
+ *   `worker.ts`'s in-process binding guard).
+ * - `import_failed` — the governed `write/embedding.js` import threw.
+ * - `provider_construction_failed` — the provider would not construct, or its warmup
+ *   inference threw. This is where a truncated or unreadable model closure lands, i.e. the
+ *   condition B4's `I-fatal` arm drove.
+ * - `device_mismatch` — §3.5.1's post-load assertion: the resolved `activeDevice` is not the
+ *   requested one.
+ * - `unknown` — anything unmarked. **The default, and deliberately the largest class.**
+ *   Marking is opt-in at named throw sites; an exception from anywhere else — including every
+ *   dependency — classifies here rather than being described.
+ */
+export const FATAL_CLASSES = [
+  'bad_argument',
+  'import_failed',
+  'provider_construction_failed',
+  'device_mismatch',
+  'unknown',
+] as const;
+
+export type FatalClass = (typeof FATAL_CLASSES)[number];
+
+/**
+ * The marker key.
+ *
+ * **A module-local `Symbol`, not `Symbol.for` and not a string property.** A registered
+ * symbol or a named property could be set by code that never imported this module, which
+ * would make the class a claim about the value rather than about this source. It also cannot
+ * collide with a dependency's own fields, and it is invisible to `JSON.stringify`,
+ * `Object.keys` and every enumerating logger — so marking an error cannot itself widen what
+ * some other sink prints.
+ *
+ * If two copies of this module were ever loaded, a mark made by one would not be read by the
+ * other and the class would degrade to `unknown`. That is the safe direction: the failure
+ * mode is a less informative class, never a leak.
+ */
+const FATAL_CLASS_KEY = Symbol('cp063.fatalClass');
+
+/**
+ * Attach a fatal class to an exception **without replacing it**, and return the same value.
+ *
+ * Marking in place rather than wrapping is deliberate. A wrapper would discard the original's
+ * identity, message and stack — which are exactly what an in-process caller (every test that
+ * drives `runWorker` directly) needs, and which no landed arm should lose to a privacy change
+ * on a *stderr write*. The two concerns are kept apart: the object keeps everything, and
+ * {@link fatalLine} emits nothing but the class.
+ *
+ * A frozen or sealed exception cannot be marked. That is caught and ignored: the class falls
+ * back to `unknown`, which is again the safe direction, and a throw here would replace a
+ * real diagnosis with an error about diagnosing.
+ */
+export function markFatal<T>(error: T, fatalClass: FatalClass): T {
+  if (typeof error === 'object' && error !== null) {
+    try {
+      Object.defineProperty(error, FATAL_CLASS_KEY, {
+        value: fatalClass,
+        enumerable: false,
+        writable: false,
+        configurable: true,
+      });
+    } catch { /* frozen/sealed: stays `unknown`, which is the safe direction */ }
+  }
+  return error;
+}
+
+/**
+ * The class of an exception, **validated against {@link FATAL_CLASSES}**.
+ *
+ * The membership test is not defensive tidiness. It is what makes the return type a promise
+ * about the *bytes*: even if some value carrying this module's symbol arrived with an
+ * arbitrary string on it, the only thing this can return is a member of the frozen list. So
+ * a caller composing a line from this cannot emit unbounded text by any route.
+ *
+ * Reads the mark and nothing else — never `message`, never `stack`, never `String(error)`.
+ * That is why a foreign exception whose message carries a path, a hex payload or a quoted
+ * input classifies as `unknown` and contributes no bytes.
+ */
+export function fatalClassOf(error: unknown): FatalClass {
+  if (typeof error === 'object' && error !== null) {
+    const marked = (error as Record<symbol, unknown>)[FATAL_CLASS_KEY];
+    if (typeof marked === 'string' && (FATAL_CLASSES as readonly string[]).includes(marked)) {
+      return marked as FatalClass;
+    }
+  }
+  return 'unknown';
+}
+
+/**
+ * The exact bytes a broker process writes to stderr when it dies of an exception.
+ *
+ * **One composition site, exported, and that is the point rather than a convenience.** A
+ * fixture that reproduced the format string would be testing a copy of the production
+ * expression — an arm that passes whatever the production site does. Because `worker.ts` and
+ * `supervisor-main.ts` both call *this*, a fixture driving this function exercises the same
+ * bytes the real processes emit, and a static arm can assert both sites call it and contain
+ * no `String(`, `.message` or `.stack`.
+ *
+ * The `worker: ` / `supervisor: ` prefixes are preserved deliberately: B4's scanner separates
+ * application output from foreign native chatter by exactly these prefixes
+ * (`APPLICATION_LINE`), and dropping them would move CP-063's own lines into the `foreign`
+ * bucket that does not fail — retiring the very check this change exists to satisfy.
+ */
+export function fatalClassLine(who: 'worker' | 'supervisor', fatalClass: FatalClass): string {
+  return `${who}: fatal: ${fatalClass}\n`;
+}
+
+/** {@link fatalClassLine} for a caught value, classified by {@link fatalClassOf}. */
+export function fatalLine(who: 'worker' | 'supervisor', error: unknown): string {
+  return fatalClassLine(who, fatalClassOf(error));
+}

@@ -80,8 +80,17 @@ import {
   EXIT_WORKER_CLEAN,
   EXIT_WORKER_FATAL,
   EXIT_WORKER_PROTOCOL,
+  fatalLine,
+  markFatal,
 } from './constants.js';
-import { FrameReader, encodeResponseFrame, writeFrame, type ByteSink } from './framing.js';
+import {
+  FrameReader,
+  FramingError,
+  encodeResponseFrame,
+  writeFrame,
+  type ByteSink,
+  type FramingErrorReason,
+} from './framing.js';
 import {
   decodeUtf8Strict,
   encodeFailureHeader,
@@ -339,7 +348,10 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
    */
   const requested = (options as Partial<WorkerOptions>).binding;
   if (requested === undefined || parseProfileBinding(`${requested.executionProvider}/${requested.dtype}`) === null) {
-    throw new Error('worker requires a tabled profile binding; none was supplied');
+    // Marked, not wrapped: the message is what the two `embedding-broker-availability`
+    // arms named above assert on, and it stays exactly as it was. The mark only decides
+    // which of `FATAL_CLASSES` the entrypoint's stderr line names (§13.5.1).
+    throw markFatal(new Error('worker requires a tabled profile binding; none was supplied'), 'bad_argument');
   }
 
   // ---- 1. stdout becomes the protocol channel, BEFORE any governed import --------------
@@ -491,7 +503,16 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
       frames = reader.drain();
     } catch (e) {
       // Every framing error on this boundary is connection-fatal (§4.6).
-      die(EXIT_WORKER_PROTOCOL, `framing fatal: ${String(e)}`);
+      //
+      // **The closed `FramingErrorReason`, never `String(e)`.** This line used to serialise
+      // the caught value, and `FramingError`'s message is `${reason}: ${detail}` — a `detail`
+      // built from what the *peer* sent. §13.5.1 forbids application-level output of raw
+      // errors, and B4 measured the sibling defect at the entrypoint firing for real. The
+      // reason is a five-value union owned by `framing.ts`, so it carries the diagnosis
+      // without carrying the peer's bytes; `worker-host.ts` already reports its own framing
+      // fatals this way (`onFatal`), and this makes the two boundaries agree.
+      const reason: FramingErrorReason | 'unknown' = e instanceof FramingError ? e.reason : 'unknown';
+      die(EXIT_WORKER_PROTOCOL, `framing fatal: ${reason}`);
       return;
     }
 
@@ -513,7 +534,15 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
           // The worker is released by `go` and nothing else. A supervisor that sent anything
           // first has not performed the custody handshake, and serving it would defeat the
           // gate this frame exists to be.
-          die(EXIT_WORKER_PROTOCOL, `first frame is not the release gate: ${release.detail}`);
+          //
+          // **`release.detail` is dropped, and it is the sharpest case in this file.**
+          // `exactKeys` composes `unknown field: ${k}` from a key the *peer* chose, and
+          // `parseStrictObject` composes `duplicate field: ${duplicate}` the same way — so
+          // this line wrote peer-supplied bytes to stderr verbatim, before any handshake,
+          // from a process that has not authenticated its supervisor. The literal below
+          // still names the gate that refused, which is the whole diagnosis; which field was
+          // wrong is the peer's own knowledge and §13.5.1 does not permit repeating it.
+          die(EXIT_WORKER_PROTOCOL, 'first frame is not the release gate');
           return;
         }
         phase = 'running';
@@ -586,14 +615,27 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     // therefore unfalsifiable: every arm asserting the worker reported CPU was satisfied by a
     // worker that could not have reported anything else. The device now comes from the
     // command line, so the assertion below can fail.
-    const embeddingModule = await import('../../write/embedding.js');
-    const activeProvider = new embeddingModule.NomicEmbeddingProvider(
-      requested.executionProvider) as unknown as ModelProvider;
+    // **Two classes, because they are two diagnoses.** An import that throws says this build
+    // is broken; a provider that will not construct or warm says the model closure or the
+    // runtime is. B4's `I-fatal` arm drove the second (a truncated ONNX), and the entrypoint
+    // that reports it now names a class rather than serialising the exception (§13.5.1). The
+    // exception object itself is untouched — `markFatal` marks, it does not wrap — so every
+    // in-process caller still sees the original message and stack.
+    const embeddingModule = await import('../../write/embedding.js')
+      .catch((e: unknown) => { throw markFatal(e, 'import_failed'); });
 
-    // Warm the runtime so `activeDevice` is resolved rather than assumed. `auto` fallback
-    // across WebGPU/fp16, DML/fp16 and CPU/q8 is real provider behaviour, so a profile that
-    // reported the *requested* device would be a claim the worker never checked.
-    await activeProvider.embedDocument('warmup');
+    let activeProvider: ModelProvider;
+    try {
+      activeProvider = new embeddingModule.NomicEmbeddingProvider(
+        requested.executionProvider) as unknown as ModelProvider;
+
+      // Warm the runtime so `activeDevice` is resolved rather than assumed. `auto` fallback
+      // across WebGPU/fp16, DML/fp16 and CPU/q8 is real provider behaviour, so a profile that
+      // reported the *requested* device would be a claim the worker never checked.
+      await activeProvider.embedDocument('warmup');
+    } catch (e) {
+      throw markFatal(e, 'provider_construction_failed');
+    }
 
     const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
     const artifactBase = join(modelsRoot, ...MODEL_ID.split('/'));
@@ -645,9 +687,12 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     // resolved to CPU would otherwise publish a WebGPU profile over CPU vectors — a
     // mislabelling the client cannot detect, because the profile it compares would match.
     if (activeProvider.activeDevice !== requested.executionProvider) {
-      throw new Error(
+      // The message is unchanged — it is content-free and it is what an in-process caller
+      // reads. The mark is what the entrypoint's stderr line will name; B4 caught this exact
+      // throw reaching stderr as `Error: expected activeDevice cpu, resolved null`.
+      throw markFatal(new Error(
         `expected activeDevice ${requested.executionProvider}, `
-        + `resolved ${String(activeProvider.activeDevice)}`);
+        + `resolved ${String(activeProvider.activeDevice)}`), 'device_mismatch');
     }
 
     // §3.5.1 Rev-42 / freeze row 4: the realized host fact, read AFTER load and warmup, from
@@ -725,7 +770,13 @@ if (import.meta.main) {
       // exit code between them let an ordinary startup failure present as a lost GPU context
       // and block the §4.11.6 posture; it also made any arm asserting "exited 70 ⇒ the guard
       // was terminal" satisfiable by a worker that never reached the guard.
-      process.stderr.write(`worker: fatal: ${String(e)}\n`);
+      //
+      // **`fatalLine`, never `String(e)` — this is the site B4 caught firing.** The class
+      // comes from `FATAL_CLASSES` and nothing else, so these bytes are bounded by
+      // construction rather than by a sanitiser that would have to anticipate every
+      // dependency's message. The composition lives in `constants.ts` precisely so a fixture
+      // can drive the production expression instead of a copy of it (§13.5.1).
+      process.stderr.write(fatalLine('worker', e));
       process.exit(EXIT_WORKER_FATAL);
     });
 }
