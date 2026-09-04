@@ -35,12 +35,15 @@ import {
   CONSERVATIVE_CLASSIFICATION_BOUND_MS,
   CPU_Q8_BINDING,
   PROFILE_BATCH_COST,
+  QUEUE_CHUNK_ITEMS,
   QUEUE_FOREGROUND_RESERVATION,
+  QUEUE_FOREGROUND_RUN_BEFORE_BACKGROUND,
   QUEUE_GLOBAL_DEPTH_CAP,
   QUEUE_PER_CONNECTION_CAP,
   REMAINING_BUDGET_MAX_MS,
   SUPERVISOR_CUSTODY_DEADLINE_MS,
   batchTimeoutMs,
+  chunkItemsFor,
   validateCustodyDeadlineMs,
 } from '../../src/embedding/broker/constants.js';
 import {
@@ -50,6 +53,7 @@ import {
   EMBEDDING_QUERY_TIMEOUT_MS,
   EMBEDDING_STALL_UNAVAILABLE_MS,
 } from '../../src/constants.js';
+import { REQUEST_FRAME_MAX_BYTES } from '../../src/embedding/broker/framing.js';
 import {
   MAX_BUDGET_MS,
   MIN_BUDGET_MS,
@@ -754,5 +758,144 @@ describe('CP-063 DD-18 / §4.6 — all-or-none, and connection failure', () => {
     const q = makeQueue();
     admitOk(q, req({ parentId: 'dup' }));
     expect(() => q.admit(req({ parentId: 'dup' }))).toThrow(QueueInvariantError);
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* B5 (b) — the SAME two caps, at the LANDED §5.2 values                       */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * ## Why these arms exist when the two above already prove the caps refuse
+ *
+ * They prove the **mechanisms**, at a test configuration (`globalCap: 4/16`,
+ * `perConnectionCap: 3`). §5.2 says *"capacity numbers are Stage-B outputs"*, and what B5 owes
+ * is the **numbers** — that the values production actually runs with behave as specified. Before
+ * this block, the only assertions naming the landed constants were the ordering relations at
+ * *"the provisional §5.2 cap relationships hold"* (`1 ≤ perConnectionCap < globalCap`,
+ * `0 < reservation ≤ globalCap`). Those are satisfied by 32/8 and equally by 4/3: **no arm
+ * anywhere admitted 32 requests and watched the 33rd refuse.**
+ *
+ * ## This is the production configuration, not a reconstruction of it
+ *
+ * {@link landedQueue} passes exactly what `supervisor.ts` composes when a `SupervisorConfig`
+ * overrides nothing (`supervisor.ts:519-523`: `config.globalCap ?? QUEUE_GLOBAL_DEPTH_CAP`, and
+ * so on for the reservation, the per-connection cap and the anti-starvation run). So the queue
+ * under test here is the one a real supervisor builds — the seam is the *config*, and the config
+ * is the default.
+ *
+ * ## What is deliberately NOT re-established here
+ *
+ * **Chunking at 32 is already asserted through the real chain** and this block does not rebuild
+ * it: `embedding-broker-producer-census.test.ts:531-547` drives the real façade → client →
+ * supervisor → worker and asserts one wire frame becomes **exactly four worker dispatches** for
+ * a 128-item batch, with a positive control at the boundary (128 is not partitioned by the
+ * façade, so the split cannot be an artefact of a façade that splits everything). A second
+ * four-dispatch arm would be a mechanism with no need behind it.
+ *
+ * A caution worth carrying, because it nearly produced that duplicate: the four-dispatch figure
+ * also appears as *prose* in `embedding-broker-lifecycle-process.test.ts:1351-1352`, in a
+ * describe whose actual assertion is `dispatches.length === 2` (its fixture fails chunk 1, so it
+ * never observes four). Reading the comment as the assertion would have concluded the claim was
+ * established in a file where it is not — and reading only that file would have concluded it was
+ * missing everywhere. The sweep across every broker file for the assertion itself is what
+ * settled it.
+ */
+describe('CP-063 B5 (b) / §5.2 — the landed depth and per-connection caps each refuse', () => {
+  const landedQueue = (): BrokerQueue => new BrokerQueue({
+    globalCap: QUEUE_GLOBAL_DEPTH_CAP,
+    foregroundReservation: QUEUE_FOREGROUND_RESERVATION,
+    perConnectionCap: QUEUE_PER_CONNECTION_CAP,
+    foregroundRunBeforeBackground: QUEUE_FOREGROUND_RUN_BEFORE_BACKGROUND,
+    chunkItemsFor,
+  });
+
+  test('the landed §5.2 VALUES are pinned — a cap arm alone proves the mechanism, not the number', () => {
+    // **This arm exists because mutation proved the three below insufficient on their own.**
+    // They are written in terms of the constants, so they assert "the queue admits exactly the
+    // cap and refuses the next" — true of 32/8, and equally true of 16/4. Mutating
+    // `QUEUE_PER_CONNECTION_CAP` from 8 to 4 left the whole file green while the arm's own
+    // title still said "(8)". B5's obligation is the NUMBERS (§5.2: *"capacity numbers are
+    // Stage-B outputs"*), so the numbers are pinned here, once, deliberately.
+    //
+    // Pinned as plain values, NOT as relations to each other. The reservation's doc comment
+    // calls it *"a quarter of the depth"*; the per-connection cap's does not, and it is 8 for
+    // an unrelated reason (§5's `1 ≤ perConnectionCap < globalCap`, with one connection per
+    // plugin process). Writing `PER_CONNECTION === GLOBAL / 4` would manufacture a derivation
+    // the source does not claim, out of a coincidence of two 8s.
+    expect(QUEUE_GLOBAL_DEPTH_CAP).toBe(32);
+    expect(QUEUE_PER_CONNECTION_CAP).toBe(8);
+    expect(QUEUE_FOREGROUND_RESERVATION).toBe(8);
+    expect(QUEUE_CHUNK_ITEMS).toBe(32);
+    expect(QUEUE_FOREGROUND_RUN_BEFORE_BACKGROUND).toBe(8);
+  });
+
+  test('the LANDED global depth cap (32) admits exactly 32 and refuses the 33rd', () => {
+    const q = landedQueue();
+
+    // One request per connection, so the per-connection cap (8) is four times away from
+    // binding: only the global cap can be what refuses at the end.
+    for (let i = 0; i < QUEUE_GLOBAL_DEPTH_CAP - 1; i += 1) {
+      admitOk(q, req({ parentId: `g${i}`, connectionId: `c${i}`, serviceClass: 'background' }));
+    }
+    expect(q.occupancy()).toBe(QUEUE_GLOBAL_DEPTH_CAP - 1);
+
+    // CONTROL ONE UNDER, at the boundary: the admission that FILLS the queue succeeds. Without
+    // it, the refusal below is equally consistent with a queue that refuses this request shape
+    // always, and the arm would establish nothing about the cap.
+    const atCap = q.admit(req({ parentId: 'g31', connectionId: 'c31', serviceClass: 'background' }));
+    expect(atCap.admitted).toBe(true);
+    expect(q.occupancy()).toBe(QUEUE_GLOBAL_DEPTH_CAP);
+
+    // The limit, hit exactly once.
+    const refused = q.admit(req({ parentId: 'over', connectionId: 'c99', serviceClass: 'background' }));
+    expect(refused.admitted).toBe(false);
+    if (!refused.admitted) {
+      expect(refused.reason).toBe('queue_full');
+      expect(refused.cause).toBe('global_cap');
+    }
+
+    // §5 chose depth-x-size over a byte ledger, so THIS number is the memory bound. Stated as
+    // the product it stands for, because the number alone does not carry it: 32 parents each
+    // holding at most §4.6's request frame.
+    expect(QUEUE_GLOBAL_DEPTH_CAP * REQUEST_FRAME_MAX_BYTES).toBe(67_108_864);
+  });
+
+  test('the landed reservation means BACKGROUND may fill all 32 — the cap is reactive', () => {
+    // The discriminating negative for the arm above, and it is not decorative: a reservation
+    // enforced *proactively* would refuse the 25th background request (32 - 8), not the 33rd.
+    // The arm above would still pass under that implementation only if it never got past 24 —
+    // it does, and this states why that is correct rather than lucky.
+    const q = landedQueue();
+    for (let i = 0; i < QUEUE_GLOBAL_DEPTH_CAP; i += 1) {
+      admitOk(q, req({ parentId: `b${i}`, connectionId: `c${i}`, serviceClass: 'background' }));
+    }
+    expect(q.occupancy()).toBe(QUEUE_GLOBAL_DEPTH_CAP);
+    expect(QUEUE_FOREGROUND_RESERVATION).toBeGreaterThan(0);
+  });
+
+  test('the LANDED per-connection cap (8) admits exactly 8 and refuses the 9th', () => {
+    const q = landedQueue();
+
+    // Global cap 32 against one client sending 8: only the per-connection cap can refuse.
+    for (let i = 0; i < QUEUE_PER_CONNECTION_CAP - 1; i += 1) {
+      admitOk(q, req({ parentId: `p${i}`, connectionId: 'busy' }));
+    }
+    // CONTROL ONE UNDER: the admission that reaches the cap succeeds.
+    const atCap = q.admit(req({ parentId: 'p7', connectionId: 'busy' }));
+    expect(atCap.admitted).toBe(true);
+    expect(q.outstandingFor('busy')).toBe(QUEUE_PER_CONNECTION_CAP);
+    expect(q.occupancy()).toBeLessThan(QUEUE_GLOBAL_DEPTH_CAP);   // global nowhere near binding
+
+    const refused = q.admit(req({ parentId: 'over', connectionId: 'busy' }));
+    expect(refused.admitted).toBe(false);
+    if (!refused.admitted) {
+      expect(refused.reason).toBe('queue_full');
+      expect(refused.cause).toBe('per_connection_cap');
+    }
+
+    // CONFUSABLE NEGATIVE at the landed values: a different connection is admitted at that
+    // same moment. Fails an implementation whose "per-connection" cap is really a global one.
+    expect(q.admit(req({ parentId: 'other', connectionId: 'idle' })).admitted).toBe(true);
   });
 });
