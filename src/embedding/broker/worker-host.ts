@@ -1409,6 +1409,17 @@ export class BrokerWorkerHost implements WorkerHost {
       // The worker does not act on `serviceClass`; class-aware scheduling is the
       // supervisor's queue (§5), which has already selected this dispatch.
       serviceClass: 'foreground',
+      // **The inner hop's own budget, deliberately a fixed value and NOT §4.5's ceiling.**
+      // Until Stage B this literal happened to equal `MAX_BUDGET_MS`, so it read as "the most
+      // the wire allows"; raising that ceiling to 120,000 separated the two and the reading
+      // has to be stated rather than inferred. This is the supervisor→worker deadline for
+      // **one chunk**, and §5's queue dispatches at most `QUEUE_CHUNK_ITEMS` (32) items per
+      // chunk — B5 measured 32 × 2,048 characters at ~9,062 ms median on CPU/q8, so 60,000
+      // carries ~6.6× headroom over the worst input a chunk can hold. The caller's real
+      // deadline is the queue's `expiresAt`, derived from the *client's* budget; this bound
+      // exists so a wedged worker cannot hold a dispatch open forever. Reviewed at Stage B
+      // and left unchanged: no measurement warrants moving it, and moving it would change a
+      // behaviour the ceiling decision did not reach. Rev 44 owns whether it becomes derived.
       remainingBudgetMs: 60_000,
       // §4.5 relocates truncation to the CLIENT. The supervisor is the worker's client on
       // this boundary, so an over-length item is truncated here rather than rejected by the

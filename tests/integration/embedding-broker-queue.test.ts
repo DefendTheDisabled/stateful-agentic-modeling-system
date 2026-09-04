@@ -30,6 +30,8 @@ import {
   type QueueConfig,
 } from '../../src/embedding/broker/queue.js';
 import {
+  BATCH_TIMEOUT_BASE_MS,
+  BATCH_TIMEOUT_MARGIN,
   CONSERVATIVE_CLASSIFICATION_BOUND_MS,
   CPU_Q8_BINDING,
   PROFILE_BATCH_COST,
@@ -48,7 +50,19 @@ import {
   EMBEDDING_QUERY_TIMEOUT_MS,
   EMBEDDING_STALL_UNAVAILABLE_MS,
 } from '../../src/constants.js';
-import type { ServiceClass } from '../../src/embedding/broker/protocol.js';
+import {
+  MAX_BUDGET_MS,
+  MIN_BUDGET_MS,
+  type ServiceClass,
+} from '../../src/embedding/broker/protocol.js';
+
+/**
+ * §4.5's ceiling as it stood before the Stage-B raise, restated here and **nowhere in
+ * source** — the same discipline the affine formula gets above. Every arm that claims the
+ * raise changed something compares against this; without it, "the budget is under the
+ * ceiling" is satisfied by any ceiling at all.
+ */
+const PRE_CHANGE_REMAINING_BUDGET_MAX_MS = 60_000;
 
 /* ------------------------------------------------------------------------- */
 /* Harness                                                                    */
@@ -147,16 +161,61 @@ describe('CP-063 §4.7 / §5.2 — the B5-measured batch timeout and the derived
     expect(EMBEDDING_QUERY_TIMEOUT_MS).toBe(200);
   });
 
-  test('the budget never exceeds §4.5\u2019s 60,000 ms remainingBudgetMs ceiling', () => {
-    // §4.5 bounds the wire field at 1-60,000. A budget above it could not be SENT, so the
-    // clamp is a schema conformance requirement rather than a comfort margin.
+  test('the budget never exceeds §4.5\u2019s remainingBudgetMs ceiling', () => {
+    // §4.5 bounds the wire field at 1-120,000 (raised from 60,000 at Stage B). A budget above
+    // it could not be SENT, so the clamp is a schema conformance requirement rather than a
+    // comfort margin.
     for (const n of [1, 8, 32, 128, 200, 1_000]) {
       const ms = batchTimeoutMs(n, CPU_Q8_BINDING);
       expect(ms).toBeLessThanOrEqual(REMAINING_BUDGET_MAX_MS);
       expect(Number.isInteger(ms)).toBe(true);
     }
-    // The clamp is REACHABLE, not decorative: past the measured full batch it binds.
+    // The clamp is REACHABLE, not decorative: far past any legal batch it binds exactly.
     expect(batchTimeoutMs(1_000, CPU_Q8_BINDING)).toBe(REMAINING_BUDGET_MAX_MS);
+  });
+
+  test('SENDER and ENFORCER hold the same §4.5 bound — the two literals cannot drift', () => {
+    // `constants.ts` clamps outbound budgets; `protocol.ts` refuses inbound ones. They are two
+    // literals because importing one into the other would drag `protocol.ts`'s closure into
+    // every module that reaches `constants.ts` (see REMAINING_BUDGET_MAX_MS's note). This arm
+    // is what makes them one bound: raise either alone and it fails.
+    expect(REMAINING_BUDGET_MAX_MS).toBe(MAX_BUDGET_MS);
+    expect(MAX_BUDGET_MS).toBe(120_000);
+    expect(MIN_BUDGET_MS).toBe(1);
+  });
+
+  test('§4.5 ceiling raise: the clamp does NOT bind at any legal batch size', () => {
+    // The load-bearing correction to the brief's premise. The old 60,000 ceiling was NOT
+    // clamping the derived budget — 2,000 + ceil(300 x 128 x 1.5) = 59,600 < 60,000 — so the
+    // raise moves no landed value. Restated here so a reader does not infer a behaviour change
+    // that did not happen.
+    expect(batchTimeoutMs(EMBEDDING_MAX_BATCH_SIZE, CPU_Q8_BINDING)).toBe(59_600);
+    expect(batchTimeoutMs(EMBEDDING_MAX_BATCH_SIZE, CPU_Q8_BINDING))
+      .toBeLessThan(PRE_CHANGE_REMAINING_BUDGET_MAX_MS);
+
+    // CONFUSABLE NEGATIVE, and it is what the raise actually buys. `perItemMs` is the one
+    // input a re-measurement moves. The cost at which the clamp begins to bind is
+    // (ceiling - base) / (N x margin): 313 ms/item under the old ceiling, 615 under this one.
+    // B5's WORST OBSERVED REPEAT implied 41,465 / 128 = 324 ms/item — above the old
+    // threshold and below the new, so a repeat of that run would have clamped before and does
+    // not now. Computed from the landed parts, so a change to base or margin restates it.
+    const bindsAt = (ceilingMs: number): number =>
+      (ceilingMs - BATCH_TIMEOUT_BASE_MS) / (EMBEDDING_MAX_BATCH_SIZE * BATCH_TIMEOUT_MARGIN);
+    const WORST_OBSERVED_PER_ITEM_MS = 41_465 / EMBEDDING_MAX_BATCH_SIZE;
+    expect(bindsAt(PRE_CHANGE_REMAINING_BUDGET_MAX_MS)).toBeLessThan(WORST_OBSERVED_PER_ITEM_MS);
+    expect(bindsAt(REMAINING_BUDGET_MAX_MS)).toBeGreaterThan(WORST_OBSERVED_PER_ITEM_MS);
+  });
+
+  test('§4.5 ceiling raise: the SENDER can never emit a value the enforcer would refuse', () => {
+    // The enforcer's own boundary pair lives with the parser it guards, in
+    // `embedding-broker-framing.test.ts` (`remainingBudgetMs must be an integer in
+    // [1, 120000]`). This is the sender half of the same pair: no input to the clamp — legal
+    // batch size or absurd — produces a value outside what that parser accepts.
+    for (const n of [1, 8, 32, 128, 1_000, 100_000]) {
+      const ms = batchTimeoutMs(n, CPU_Q8_BINDING);
+      expect(ms).toBeGreaterThanOrEqual(MIN_BUDGET_MS);
+      expect(ms).toBeLessThanOrEqual(MAX_BUDGET_MS);
+    }
   });
 
   test('the conservative bound is derived from the landed constants, and moved with B5', () => {

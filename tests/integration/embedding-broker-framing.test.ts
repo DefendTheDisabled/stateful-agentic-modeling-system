@@ -40,7 +40,9 @@ import {
 } from '../../src/embedding/broker/framing.js';
 import {
   ConnectionRequestIds,
+  MAX_BUDGET_MS,
   MAX_TEXT_CHARS,
+  MIN_BUDGET_MS,
   NONCE_HEX_CHARS,
   PROOF_DOMAIN_CLIENT,
   PROOF_DOMAIN_SERVER,
@@ -453,13 +455,36 @@ describe('CP-063 §4.5 — strict request parsing', () => {
     expect(parseEmbeddingRequest(encodeEmbeddingRequest(request({ texts: ['a'.repeat(MAX_TEXT_CHARS + 1)] }))).ok).toBe(false);
   });
 
-  test('remainingBudgetMs must be an integer in [1, 60000]', () => {
-    for (const v of [1, 60_000]) {
+  test('remainingBudgetMs must be an integer in [1, 120000]', () => {
+    // **The ceiling was raised 60,000 -> 120,000 at Stage B** (§4.5, pinned-provisional until
+    // Phase D). B5 measured a full 128 x 2,048-character CPU/q8 batch needing ~38 s median and
+    // the worst repeat 41.5 s, whose 1.5x margin (62,197 ms) the old field could not express
+    // at all. See `protocol.ts`'s MAX_BUDGET_MS for the decision.
+    //
+    // Written against the exported bounds rather than literals so the pair tracks the constant
+    // — with the constant itself pinned once, below, so "tracks it" cannot mean "asserts
+    // nothing".
+    for (const v of [MIN_BUDGET_MS, MAX_BUDGET_MS]) {
       expect(parseEmbeddingRequest(encodeEmbeddingRequest(request({ remainingBudgetMs: v }))).ok).toBe(true);
     }
-    for (const v of [0, -1, 60_001, 1.5]) {
+    for (const v of [MIN_BUDGET_MS - 1, -1, MAX_BUDGET_MS + 1, 1.5]) {
       expect(parseEmbeddingRequest(encodeEmbeddingRequest(request({ remainingBudgetMs: v }))).ok).toBe(false);
     }
+    expect(MAX_BUDGET_MS).toBe(120_000);
+    expect(MIN_BUDGET_MS).toBe(1);
+
+    // **CONFUSABLE NEGATIVE — the one value that discriminates the two versions of the
+    // bound.** 60,001 is refused by the pre-change parser and accepted by this one, so this
+    // arm cannot pass against both. Every other value above is accepted or refused either way.
+    expect(parseEmbeddingRequest(encodeEmbeddingRequest(request({ remainingBudgetMs: 60_001 }))).ok)
+      .toBe(true);
+
+    // The rejection message reports the bound it enforces, so a raise cannot leave a stale
+    // number on a wire-visible string. Its SHAPE is the contract; the numbers track.
+    const refused = parseEmbeddingRequest(
+      encodeEmbeddingRequest(request({ remainingBudgetMs: MAX_BUDGET_MS + 1 })));
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) expect(refused.detail).toBe('remainingBudgetMs must be an integer in [1, 120000]');
   });
 
   test('executionProfile must carry exactly the compared-core key set', () => {

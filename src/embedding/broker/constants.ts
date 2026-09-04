@@ -278,22 +278,42 @@ export const BATCH_TIMEOUT_BASE_MS = 2_000;
 export const BATCH_TIMEOUT_MARGIN = 1.5;
 
 /**
- * §4.5's hard ceiling on `remainingBudgetMs` (*"integer, 1–60,000"*).
+ * §4.5's hard ceiling on `remainingBudgetMs` — the **sender's** half of the bound
+ * `protocol.ts`'s {@link MAX_BUDGET_MS} enforces on receipt.
  *
- * **This clamp is reachable, and that is a finding rather than a safety net.** At the top
- * corner of the input space — 128 items each at the full 2,048 characters — the measured
- * median need is 38,257 ms, and the budget this formula yields is 59,600 ms: inside the
- * ceiling by 400 ms. The *worst observed repeat* needed 41,465 ms, and 1.5× that is
- * 62,197 ms, which is **outside what the wire schema can express at all**.
+ * ## Two literals, one bound, pinned by an arm rather than by an import
  *
- * So on CPU/q8 a full 128 × 2,048-character batch sits at the edge of the protocol's own
- * budget field, and on a slower host the clamp binds and the margin silently falls below
- * 1.5×. The real lever is the façade's 128-item partition (§4.5), not this timeout — but
- * changing the partition changes batch composition, and composition changes vectors (A1:
- * scalar versus batch differs 18/18 under CPU/q8). That makes it a parity-relevant decision,
- * not a Stage-B constant edit. **Recorded for Rev 44 with the measurement behind it.**
+ * The wire bound's home is `protocol.ts` (§4.5 is the wire contract); this file needs the
+ * same number to clamp {@link batchTimeoutMs}. **Importing it would put `protocol.ts` —
+ * `node:crypto`, `framing.ts`, `execution-profile.ts` and `node:fs` with it — inside the
+ * import closure of every module that reaches this file**, including `worker.ts`, whose
+ * closure `embedding-broker-worker-quiescence` scans, and `adapter-win32.ts`. That is the
+ * same trade this file already made for `formatProfileBinding`: *"a value import for a
+ * two-field lookup would enlarge that population. The label agreement is asserted by an arm
+ * instead."* The equality `REMAINING_BUDGET_MAX_MS === MAX_BUDGET_MS` is asserted the same
+ * way, in `embedding-broker-queue.test.ts`, so the two cannot drift and land green.
+ *
+ * ## Raised 60,000 → 120,000 at Stage B — see {@link MAX_BUDGET_MS} for the decision
+ *
+ * **The clamp is reachable but does not bind at any legal batch size.** At the top corner of
+ * the input space — `MAX_BATCH_ITEMS` = 128 items each at the full 2,048 characters — the
+ * measured median need is 38,257 ms and this formula yields **59,600 ms**, unchanged by the
+ * raise. What changed is how far that sits from the wall: 400 ms under the old ceiling,
+ * 60,400 ms under this one. In per-item terms the clamp begins to bind at ~615 ms/item rather
+ * than ~313 — and B5's *worst observed repeat* implied **324 ms/item**, so under the old
+ * ceiling a repeat of that run would already have clamped and silently dropped the 1.5×
+ * margin.
+ *
+ * **The façade's 128-item partition is deliberately NOT the lever, and still is not.**
+ * Partition size changes batch composition, and composition changes vectors (A1: scalar
+ * versus batch differs 18/18 under CPU/q8), so shrinking it to fit a timeout would trade a
+ * parity property for a tuning convenience. Raising the ceiling is the change that leaves
+ * vectors alone.
+ *
+ * Coincidence worth naming so nobody later "derives" one from the other: this value equals
+ * `EMBEDDING_STALL_UNAVAILABLE_MS` (120,000). They are unrelated quantities.
  */
-export const REMAINING_BUDGET_MAX_MS = 60_000;
+export const REMAINING_BUDGET_MAX_MS = 120_000;
 
 /**
  * The caller's timeout for a `document_batch` of `itemCount` items on `binding`.
@@ -345,6 +365,16 @@ export const CPU_Q8_BINDING = 'cpu/q8';
  * At the Stage-A values this read `max(200, 2000, 6000) + 120000 = 126,000 ms`, the figure
  * §9.1 item 15 and §13.3 state. B5 raises the batch bound at N=128 on CPU/q8 to 59,600 ms
  * rather than 6,000, so the bound is now `max(200, 2000, 59600) + 120000 = 179,600 ms`.
+ *
+ * **Raising {@link REMAINING_BUDGET_MAX_MS} to 120,000 did NOT move it, and that is the check
+ * worth stating rather than assuming.** The clamp was never binding at a legal batch size, so
+ * `batchTimeoutMs(128, cpu/q8)` is 59,600 either side of that change and this bound stays at
+ * 179,600. What the raise does change is the relationship to the *wire* ceiling: a peer may
+ * now put up to 120,000 ms of budget on the wire, and `supervisor.ts` turns that into
+ * `receivedAt + remainingBudgetMs`. **179,600 > 120,000**, so the custody deadline still
+ * exceeds the largest deadline any peer can assert — by **59,600 ms**, where the old ceiling
+ * left 119,600 ms. That margin is the quantity a further raise would spend, and it is why
+ * this bound must be re-derived, not re-read, if §4.5's ceiling moves again.
  *
  * **That increase is the correct direction and the reason this term exists.** The custody
  * deadline must sit above it or, as {@link validateCustodyDeadlineMs} records, it *"would let

@@ -69,7 +69,41 @@ export const MAX_BATCH_ITEMS = MAX_ITEM_COUNT;
 export const REQUEST_ID_MIN_CHARS = 1;
 export const REQUEST_ID_MAX_CHARS = 64;
 export const MIN_BUDGET_MS = 1;
-export const MAX_BUDGET_MS = 60_000;
+
+/**
+ * §4.5's hard ceiling on `remainingBudgetMs` — the **enforcer's** half of a bound the sender
+ * also holds as `constants.ts`'s `REMAINING_BUDGET_MAX_MS`.
+ *
+ * ## Raised 60,000 → 120,000 at Stage B, on the Principal's decision
+ *
+ * B5 measured the CPU/q8 cost of a full 128 × 2,048-character batch at ~38 s median, which
+ * puts the derived budget at 59,600 ms — **400 ms below the old ceiling**, and the worst
+ * observed repeat implied a need of 62,197 ms, *outside what the wire schema could express at
+ * all*. Three things carry the raise:
+ *
+ * 1. **Parity with the incumbent's batch composition is load-bearing.** A1 measured scalar
+ *    versus batch output differing 18/18 on CPU/q8, so shrinking the façade's 128-item
+ *    partition to fit a timeout would change vectors. The budget must accommodate the
+ *    partition, not the other way round.
+ * 2. **The CPU path is a fallback**, and a *background* batch waiting up to two minutes there
+ *    is acceptable; the foreground query bound (200 ms) is untouched and is what a user waits
+ *    on.
+ * 3. **The 60,000 figure was set without a cost model.** It was Stage A's stated provisional
+ *    value, and §5.2 is explicit that *"Stage B replaces the values with measured ones."*
+ *
+ * **This raises no landed derived value.** The clamp was not binding at any legal batch size
+ * — `MAX_BATCH_ITEMS` is 128 and the derived budget there is 59,600 either side of the change
+ * — so `CONSERVATIVE_CLASSIFICATION_BOUND_MS` stays at 179,600 and the custody deadline with
+ * it. What moves is **headroom**: the clamp begins to bind at a measured per-item cost of
+ * ~615 ms/item rather than ~313, so a host about twice as slow as the measured one is still
+ * expressible. Under the old ceiling the *worst observed repeat's* implied 324 ms/item would
+ * already have clamped, silently dropping the 1.5× margin.
+ *
+ * PINNED-PROVISIONAL: §4.5's bound is not frozen until Phase D, and this is not a wire-format
+ * change — the canonical frame bytes are unaffected, and a peer that only ever sends ≤ 60,000
+ * remains legal.
+ */
+export const MAX_BUDGET_MS = 120_000;
 
 /* ------------------------------------------------------------------------- */
 /* Closed vocabularies                                                        */
@@ -380,7 +414,10 @@ export function parseEmbeddingRequest(json: string): ParseResult<EmbeddingReques
 
   const budget = o.remainingBudgetMs;
   if (typeof budget !== 'number' || !Number.isInteger(budget) || budget < MIN_BUDGET_MS || budget > MAX_BUDGET_MS) {
-    return reject('remainingBudgetMs must be an integer in [1, 60000]');
+    // Interpolated rather than written out: a third literal of the same bound is a third
+    // thing to forget. This message is wire-visible, so its *shape* is the contract; the
+    // numbers in it must track the bound they report.
+    return reject(`remainingBudgetMs must be an integer in [${MIN_BUDGET_MS}, ${MAX_BUDGET_MS}]`);
   }
 
   const profile = o.executionProfile;
