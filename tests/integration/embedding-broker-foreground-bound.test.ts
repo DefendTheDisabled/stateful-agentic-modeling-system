@@ -340,6 +340,50 @@ async function probe(
   return out;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Resident-set reader, for B5 (d)                                            */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Working set of a process by pid, in bytes; `null` when the process is not there.
+ *
+ * **A separate process is the only honest reader here.** `process.memoryUsage.rss()` reports
+ * *this* process, and B5 (d)'s subject is the WORKER — a different process, the one holding
+ * the model. The null return is not a convenience: it is what makes the calibration below
+ * able to fail, and an instrument that cannot report absence cannot be shown to report
+ * presence.
+ */
+function rssOf(pid: number): number | null {
+  const shell = join(
+    process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const r = Bun.spawnSync([shell, '-NoProfile', '-Command',
+    `(Get-Process -Id ${pid} -ErrorAction SilentlyContinue).WorkingSet64`]);
+  const n = Number(new TextDecoder().decode(r.stdout).trim());
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/** Resident `bun` processes and their total working set — the ambient load at measurement. */
+function ambientBunLoad(): { count: number; totalBytes: number } {
+  const shell = join(
+    process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const r = Bun.spawnSync([shell, '-NoProfile', '-Command',
+    '$p = @(Get-Process bun -ErrorAction SilentlyContinue); '
+    + '"{0} {1}" -f $p.Count, (($p | Measure-Object WorkingSet64 -Sum).Sum)']);
+  const [count, total] = new TextDecoder().decode(r.stdout).trim().split(/\s+/u);
+  return { count: Number(count) || 0, totalBytes: Number(total) || 0 };
+}
+
+/** The worker's pid, taken from the host's own `worker_spawned` diagnostic (`pid=NNNN`). */
+function workerPidFrom(events: ReadonlyArray<{ event: WorkerHostDiagnostic; detail?: string }>): number | null {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const e = events[i]!;
+    if (e.event !== 'worker_spawned') continue;
+    const m = /pid=(\d+)/u.exec(e.detail ?? '');
+    if (m !== null) return Number(m[1]);
+  }
+  return null;
+}
+
 /* ========================================================================= */
 /* The arms                                                                   */
 /* ========================================================================= */
@@ -595,6 +639,124 @@ describe('CP-063 B5 (b) — the foreground bound under a background flood, CPU/q
    * control"*), not a seam added to make this convenient — a source-level "disable the
    * reservation" switch would be a production path that must never be taken.
    */
+  /**
+   * **B5 (d) — *"additional clients add no model-sized allocation"* (§6 item 9).**
+   *
+   * The claim needs the real model loaded, because it is a comparison AGAINST the model's
+   * footprint and that number cannot be stated without loading it. So the footprint is
+   * measured and reported rather than cited, and "≪" becomes an arithmetic fact.
+   *
+   * ## What each number is, and which one is a bound rather than a reading
+   *
+   * - **Worker RSS** is a clean reading. The worker is a separate process, it holds the
+   *   model, and clients never reach it — they speak to the supervisor. If a client added
+   *   model-sized allocation anywhere, this is where it would appear.
+   * - **Supervisor RSS is reported as an UPPER BOUND, and that is stated rather than
+   *   glossed.** This rig composes the supervisor in process, so `process.memoryUsage.rss()`
+   *   covers the test runner, the supervisor, *and the four client objects themselves*. Any
+   *   growth it shows therefore over-counts the supervisor's own. That is the safe direction:
+   *   a bound comfortably below the model footprint establishes the claim a fortiori, and a
+   *   spawned supervisor would be a larger construction to make a number that can only get
+   *   smaller.
+   *
+   * ## The reader is calibrated before it is trusted
+   *
+   * `rssOf` returns `null` for an absent process. An instrument that silently returned `null`
+   * or `0` for every pid would make "the worker did not grow" true by construction — the
+   * `state-model:700` failure class exactly. So it is passed a live pid (this process, whose
+   * answer must be plausible) and a pid that cannot exist, and required to answer differently.
+   */
+  test.skipIf(!RUNNABLE)('B5 (d) — 1 vs 4 clients add no model-sized allocation', async () => {
+    // CALIBRATION FIRST. A confusable negative, not an obviously-absent one: a real pid-shaped
+    // value that is not a live process.
+    const selfRss = rssOf(process.pid);
+    expect(selfRss, 'the reader must report a live process').not.toBeNull();
+    expect(selfRss!).toBeGreaterThan(10 * 1024 * 1024);
+    expect(rssOf(0x7ffffff0), 'the reader must report an absent process as absent').toBeNull();
+
+    stageModelCacheInto(getCurrentIsolationLayout().xdgCacheHome);
+    const rig = await makeLiveRig('rss');
+    await rig.host.ensureStarted();
+    expect(rig.host.state()).toBe('ready');
+
+    const workerPid = workerPidFrom(rig.hostEvents);
+    expect(workerPid, 'the host must have recorded the worker pid').not.toBeNull();
+
+    // The footprint at READY: model loaded, no client has ever connected. This is the number
+    // every later delta is measured against.
+    const footprintAtReady = rssOf(workerPid!);
+    expect(footprintAtReady, 'the worker must be readable at READY').not.toBeNull();
+
+    const ambientBefore = ambientBunLoad();
+
+    const sample = async (): Promise<{ worker: number; supervisorBound: number }> => {
+      await sleep(400);
+      return { worker: rssOf(workerPid!) ?? -1, supervisorBound: process.memoryUsage.rss() };
+    };
+
+    // A connected client is one that has actually spoken: `BrokerClient` connects on its
+    // first request, so a constructed-but-unused client is not a connection and would make
+    // this arm compare one client against one client.
+    const clients: BrokerClient[] = [];
+    const connect1 = async (tag: string): Promise<void> => {
+      const c = makeClient(rig.dir, new AvailabilitySeam());
+      const v = await c.embed({
+        kind: 'document', texts: [filler(PROBE_CHARS, `rss ${tag}`)], serviceClass: 'foreground',
+      });
+      expect(v[0], `client ${tag} must actually be served, or it is not connected`).not.toBeNull();
+      clients.push(c);
+    };
+
+    await connect1('c1');
+    expect(rig.supervisor.admittedConnectionCount()).toBe(1);
+    const one = [await sample(), await sample(), await sample()];
+
+    await connect1('c2');
+    await connect1('c3');
+    await connect1('c4');
+    expect(rig.supervisor.admittedConnectionCount(), 'four connections must be admitted').toBe(4);
+    const four = [await sample(), await sample(), await sample()];
+
+    const ambientAfter = ambientBunLoad();
+    const medWorker1 = median(one.map((s) => s.worker));
+    const medWorker4 = median(four.map((s) => s.worker));
+    const medSup1 = median(one.map((s) => s.supervisorBound));
+    const medSup4 = median(four.map((s) => s.supervisorBound));
+    const mb = (n: number): number => Number((n / (1024 * 1024)).toFixed(2));
+
+    const artifact = {
+      schema: 'cp063.b5.client-residency/1',
+      runId: RUN_ID,
+      binding: 'cpu/q8',
+      finishedAt: new Date().toISOString(),
+      workerPid,
+      workerFootprintAtReadyMb: mb(footprintAtReady!),
+      workerMb: { oneClient: mb(medWorker1), fourClients: mb(medWorker4), deltaMb: mb(medWorker4 - medWorker1) },
+      supervisorBoundMb: {
+        oneClient: mb(medSup1), fourClients: mb(medSup4), deltaMb: mb(medSup4 - medSup1),
+        note: 'in-process rig: covers runner + supervisor + the client objects. An UPPER BOUND.',
+      },
+      perAdditionalClientBoundMb: mb((medSup4 - medSup1) / 3),
+      ambient: { before: ambientBefore, after: ambientAfter },
+      rawSamples: { oneClient: one, fourClients: four },
+    };
+    const outDir = join(RAW_ROOT, RUN_ID);
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(join(outDir, 'client-residency.json'), `${JSON.stringify(artifact, null, 2)}\n`);
+    process.stderr.write(
+      `[cp063-b5-fg] footprint@READY ${mb(footprintAtReady!)} MB | worker 1c ${mb(medWorker1)} -> 4c `
+      + `${mb(medWorker4)} MB | supervisor bound 1c ${mb(medSup1)} -> 4c ${mb(medSup4)} MB `
+      + `(${mb((medSup4 - medSup1) / 3)} MB per extra client, upper bound)\n`);
+
+    // The claim, as arithmetic against the measured footprint rather than an adjective.
+    // Three additional clients must not add anything approaching one model.
+    expect(medWorker4 - medWorker1).toBeLessThan(footprintAtReady! / 4);
+    expect(medSup4 - medSup1).toBeLessThan(footprintAtReady! / 4);
+
+    for (const c of clients) await c.close();
+    await teardown(rig);
+  }, 1_800_000);
+
   test.skipIf(!RUNNABLE)('NEGATIVE — with the reservation disabled the foreground request is REFUSED', async () => {
     /**
      * One construction, run twice, one config value apart.
