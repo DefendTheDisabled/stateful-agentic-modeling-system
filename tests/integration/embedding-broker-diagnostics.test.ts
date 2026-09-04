@@ -499,6 +499,42 @@ describe('CP-063 freeze row 5 — the bounded writer', () => {
     if (read.status === 'ok') expect(read.record).toEqual(good);
   });
 
+  test('a record that only a CAST could produce is refused BEFORE it reaches disk', () => {
+    // **The arm for the defect the adversarial scan found.** Validation was originally
+    // read-side only, so a caller casting past the closed-union parameter types could put a
+    // sentinel into `workerBinding` and into the event ring and `writeDiagnostics` PERSISTED
+    // those bytes. The record failed closed on read — so no consumer was misled — but
+    // §13.5.1 forbids application-level *output* of content, not merely its consumption.
+    //
+    // Without this arm the repair is established only by the harness, which is a different
+    // instrument in a different tree; the property belongs in the suite that owns the module.
+    const dir = freshDir();
+    const good = initialDiagnostics(ISSUANCE);
+    expect(writeDiagnostics(dir, good).status).toBe('written');
+
+    const NEEDLE = 'search_document: real user text';
+    const smuggled = {
+      ...good,
+      workerBinding: NEEDLE,
+      events: [{ atMs: 1, source: 'worker', event: NEEDLE }],
+    } as unknown as DiagnosticsRecord;
+
+    const refusal = writeDiagnostics(dir, smuggled);
+    expect(refusal.status).toBe('refused');
+    if (refusal.status === 'refused') expect(refusal.reason).toBe('invalid_record');
+
+    // The bytes never reached disk, and the previous record is intact.
+    const bytes = readFileSync(join(dir, DIAGNOSTICS_FILE), 'utf8');
+    expect(bytes).not.toContain(NEEDLE);
+    const read = readDiagnostics(dir);
+    expect(read.status).toBe('ok');
+    if (read.status === 'ok') expect(read.record).toEqual(good);
+
+    // CONTROL: the refusal is about the smuggled VALUES, not about `writeDiagnostics`
+    // refusing every second write to the same directory.
+    expect(writeDiagnostics(dir, { ...good, updatedAtMs: 9_999 }).status).toBe('written');
+  });
+
   test('an I/O failure is reported as a class, never as a raw error', () => {
     // §13.5.1 forbids raw-error output, and this module's warrant is that it cannot emit one.
     // A path whose parent is a FILE makes mkdir/rename throw for real.
