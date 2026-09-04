@@ -627,9 +627,17 @@ export class BrokerWorkerHost implements WorkerHost {
         this.emit('worker_death_unverified', 'no process identity to verify against');
         return;
       }
+      // **Three-valued, and the third value is the one this call exists to respect.**
+      // `isProcessAlive` used to answer a boolean, and `ERROR_ACCESS_DENIED` — a *live*
+      // process this account may not open — arrived here as `false` and was emitted as
+      // `worker_terminated … verified dead`. That is a claim of verified death about a
+      // process whose liveness was never read, on the path whose next act is a replacement
+      // start; §4.11.3 forbids exactly that ("never collapse uncertainty into death").
+      // `unanswerable` is therefore routed with the failure case, not with `dead`.
       const alive = await this.deps.custody.isProcessAlive(workerIdentity);
       if (!alive.ok) this.emit('worker_death_unverified', `liveness unreadable: ${alive.failure.reason}`);
-      else if (alive.value) this.emit('worker_death_unverified', 'process still alive after kill');
+      else if (alive.value === 'alive') this.emit('worker_death_unverified', 'process still alive after kill');
+      else if (alive.value === 'unanswerable') this.emit('worker_death_unverified', 'liveness unanswerable after kill');
       else this.emit('worker_terminated', `nesting failure: ${child.pid} verified dead`);
     };
 

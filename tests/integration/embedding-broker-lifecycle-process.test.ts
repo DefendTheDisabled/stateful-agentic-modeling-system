@@ -70,7 +70,7 @@ import {
   createWindowsChannelAdapter,
   createWindowsCustodyBackend,
 } from '../../src/embedding/broker/adapter-win32.js';
-import type { CustodyBackend, ProcessIdentity } from '../../src/embedding/broker/custody-backend.js';
+import type { CustodyBackend, ProcessIdentity, ProcessLiveness } from '../../src/embedding/broker/custody-backend.js';
 import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
 import { BrokerClient } from '../../src/embedding/broker/client.js';
 import {
@@ -431,7 +431,11 @@ async function alive(pid: number): Promise<boolean> {
   const id = await custody.readProcessIdentity(pid);
   if (!id.ok) return false;
   const a = await custody.isProcessAlive(id.value);
-  return a.ok ? a.value : false;
+  // Three-valued since BF-1. `unanswerable` is deliberately NOT alive here: this predicate
+  // feeds `waitDead`, and treating an unreadable process as alive would hang every teardown.
+  // The strong direction — never reporting an unanswerable process DEAD — is asserted
+  // directly in the BF-1 arms rather than inferred from this convenience helper.
+  return a.ok ? a.value === 'alive' : false;
 }
 
 async function waitDead(pid: number, ms = 10_000): Promise<boolean> {
@@ -2248,7 +2252,7 @@ describe('§4.11.1a step 10 - a nesting failure verifies the worker died (D-2)',
     // positive control that makes the post-condition attributable: without it, "the worker is
     // dead" is equally satisfied by a worker that never started, and the arm could not detect
     // a survivor — which is the one thing it exists to detect.
-    let aliveAtAdoption: boolean | null = null;
+    let aliveAtAdoption: ProcessLiveness | null = null;
     let workerIdentity: ProcessIdentity | null = null;
 
     const failingAdoption: CustodyBackend = {
@@ -2294,7 +2298,7 @@ describe('§4.11.1a step 10 - a nesting failure verifies the worker died (D-2)',
     // Compared as a boolean expression rather than `expect(x).toBe(true)`: both are written
     // inside a callback, so TypeScript's control-flow analysis narrows them to `null` at the
     // read and an explicit annotation does not survive `const` initializer narrowing.
-    expect(aliveAtAdoption === true, 'the worker must have been running when adoption failed').toBe(true);
+    expect(aliveAtAdoption === 'alive', 'the worker must have been running when adoption failed').toBe(true);
     expect(identitySnapshot, 'the worker identity must have been captured').not.toBeNull();
 
     // The cause is recorded...
@@ -2312,7 +2316,107 @@ describe('§4.11.1a step 10 - a nesting failure verifies the worker died (D-2)',
     // cannot make a dead worker look alive or a live one look dead (§4.11.2).
     const stillAlive = await custody.isProcessAlive(identitySnapshot!);
     expect(stillAlive.ok, `liveness must be readable: ${stillAlive.ok ? '' : stillAlive.failure.reason}`).toBe(true);
-    expect(stillAlive.ok && stillAlive.value, 'no worker may survive a nesting failure').toBe(false);
+    // **`toBe('dead')`, not `not.toBe('alive')`.** Three-valued since BF-1, and the weak form
+    // would be satisfied by `unanswerable` — which is precisely the reading that must never
+    // stand in for a verified death on this path.
+    expect(stillAlive.ok && stillAlive.value, 'no worker may survive a nesting failure').toBe('dead');
+  }, 120_000);
+
+  /**
+   * **BF-1 — the same path, against a live process this account may not open.**
+   *
+   * The arm above is this one's positive control: with an ordinary, openable worker identity
+   * `killChild` reaches `worker_terminated`, so a `worker_death_unverified` here is
+   * attributable to the identity's readability and not to the path failing generally.
+   *
+   * `isProcessAlive` used to answer a boolean built on "could not open ⇒ not alive", so
+   * `ERROR_ACCESS_DENIED` — a **running** process — arrived at line 633 as `false` and was
+   * emitted as *"nesting failure: … verified dead"*. The prose directly above `killChild`
+   * already promised the opposite (*"Three-valued on purpose … verified dead, still alive, or
+   * unverifiable. Collapsing the third into the first would let an unobserved death read as an
+   * observed one"*), which is exactly how it survived six audit rounds: the property was
+   * asserted in a comment and defeated in the instrument beneath it.
+   *
+   * **What this arm establishes, stated exactly.** It establishes that the host does not
+   * RECORD a verified death for a process whose liveness was never read. It does **not**
+   * establish that a replacement is withheld: `WorkerHostDiagnostic` is a sink, and the
+   * supervisor does not branch on it — today's replacement gate is `custody.terminate()`'s
+   * `deathVerified` (BF-9's surface), not this verdict. The false record is what matters
+   * anyway, because §4.11.3's monitor and B2's harness both consume this primitive to decide
+   * whether a tree may be destroyed and a successor elected, and both are Stage-B work now
+   * being built on it.
+   *
+   * **Reachability in production, since a same-user child is normally openable.** The
+   * identity is captured eagerly at spawn and outlives the process; the two live cases are a
+   * PID recycled into a process this token may not open, and a host whose policy (protection,
+   * an endpoint agent) denies `PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE`. Neither is
+   * common; both are silent, and both resolve to "verified dead" under the old mapping.
+   *
+   * A mutation restoring the two-valued mapping flips the two assertions below.
+   */
+  test.if(IS_WINDOWS)('a nesting failure against an UNREADABLE identity records no verified death', async () => {
+    const { dir } = scaffoldScenario('bf1-unreadable-identity', { mode: 'noready' });
+
+    const identity = await custody.readProcessIdentity(process.pid);
+    expect(identity.ok, 'this process must be identity-readable').toBe(true);
+    if (!identity.ok) throw new Error('unreachable');
+
+    // `System`: always present, never openable by an ordinary token. Synthetic because
+    // `readProcessIdentity` CANNOT mint an identity for it — it needs `GetProcessTimes`
+    // through `OpenProcess`, which is the very call that is refused. `isProcessAlive` reads
+    // only the PID, so this reaches the real `OpenProcess(4)` on the real process.
+    const unreadableIdentity = fakeIdentity(4);
+
+    const unreadableAdoption: CustodyBackend = {
+      ...custody,
+      // The host captures the worker identity here (worker-host.ts §8). Redirecting it is
+      // what puts a live-but-unopenable process in front of the real liveness primitive;
+      // everything else — the spawn, the kill, the grace — stays real.
+      readProcessIdentity: async () => ({ ok: true, value: unreadableIdentity }),
+      adoptWorkerGeneration: async () => ({ ok: false, failure: { reason: 'custody_limit_readback_failed' } }),
+    };
+
+    const events: Array<{ event: WorkerHostDiagnostic; detail?: string }> = [];
+    const host = new BrokerWorkerHost(
+      {
+        workerEntry: join(dir, 'worker.mjs'),
+        workingDirectory: join(dir, 'run'),
+        cacheRoot: join(dir, 'cache'),
+        environment: buildCurrentIsolatedChildEnvironment() as Record<string, string>,
+        readyDeadlineMs: 30_000,
+        nestingFailureKillGraceMs: 5_000,
+      },
+      {
+        custody: unreadableAdoption,
+        outerTree: null,
+        supervisorIdentity: identity.value,
+        nowMs: () => Date.now(),
+        diagnostic: (event, detail) => { events.push({ event, detail }); },
+      },
+    );
+
+    await expect(host.ensureStarted()).rejects.toThrow(/adoption failed/);
+
+    // CALIBRATION of the arm's own premise: the primitive must actually find PID 4
+    // unanswerable in THIS environment. An elevated or otherwise unusual token could open it,
+    // and then the arm below would pass or fail for a reason that has nothing to do with the
+    // mapping under test.
+    const reading = await custody.isProcessAlive(unreadableIdentity);
+    expect(reading.ok && reading.value, 'PID 4 must be unopenable for this arm to discriminate').toBe('unanswerable');
+
+    // The verdict must be reached — silence is not a pass...
+    const verdicts = events.filter((e) => e.event === 'worker_terminated' || e.event === 'worker_death_unverified');
+    expect(verdicts.length, 'the kill must reach a verdict, not return silently').toBeGreaterThanOrEqual(1);
+
+    // ...and it must be the honest one. `toBe('worker_death_unverified')`, not
+    // `not.toBe('worker_terminated')`: the weak form would be satisfied by the verdict never
+    // being reached at all, which the length assertion above only partly closes.
+    expect(
+      verdicts[0]!.event,
+      `verdict detail: ${verdicts[0]!.detail ?? ''}`,
+    ).toBe('worker_death_unverified');
+    expect(events.map((e) => e.event), 'no verified death may be recorded for an unread process')
+      .not.toContain('worker_terminated');
   }, 120_000);
 });
 
@@ -2569,7 +2673,10 @@ function stubCustodyBackend(): CustodyBackend {
       value: {
         worker: fakeIdentity(processId),
         ownership: { killOnOwnerRelease: 'verified' },
-        terminate: async () => ({ ok: true, value: undefined }),
+        // The verified-death witness, not `undefined`. This object is cast at the boundary,
+        // so nothing would have flagged a stale shape here; a stub that cannot produce the
+        // witness the real backend produces is a stub that stops testing the real contract.
+        terminate: async () => ({ ok: true, value: { death: 'verified', elapsedMs: 0 } }),
         dispose: async () => { /* the fake child's streams outlive it deliberately */ },
       },
     }),

@@ -170,7 +170,7 @@ const alive = async (pid: number): Promise<boolean> => {
   const id = await backend.readProcessIdentity(pid);
   if (!id.ok) return false;
   const a = await backend.isProcessAlive(id.value);
-  return a.ok ? a.value : false;
+  return a.ok ? a.value === 'alive' : false;
 };
 
 const waitDead = async (pid: number, ms = 15_000): Promise<boolean> => {
@@ -335,7 +335,9 @@ afterAll(async () => {
   for (const pid of spawnedPids) {
     try {
       const id = await backend.readProcessIdentity(pid);
-      if (id.ok) { const a = await backend.isProcessAlive(id.value); if (a.ok && a.value) process.kill(pid); }
+      // `=== 'alive'`, not truthiness. `isProcessAlive` returns a three-valued STRING since
+      // BF-1, and `'dead'` is truthy — a bare `a.value` here would signal every dead PID.
+      if (id.ok) { const a = await backend.isProcessAlive(id.value); if (a.ok && a.value === 'alive') process.kill(pid); }
     } catch { /* already gone */ }
   }
   await sleep(400);

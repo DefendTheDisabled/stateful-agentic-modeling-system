@@ -319,6 +319,64 @@ export const STARTING_SUPERVISOR_WAIT_MS = 10_000;
  */
 export const SUPERVISOR_CUSTODY_DEADLINE_MS = CONSERVATIVE_CLASSIFICATION_BOUND_MS;
 
+/* ------------------------------------------------------------------------- */
+/* Death verification (§4.2, §4.11.1a, §4.11.3, DD-10)                        */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * PROVISIONAL (§4.11.1a). How long a terminate waits for the tree's live-process list to
+ * reach zero before reporting `termination_unverified`.
+ *
+ * ## What §4.11.1a requires, and why that fixes the value rather than leaving it to taste
+ *
+ * §4.11.1a states the obligation without a number — *"terminate the tree and **verify every
+ * descendant dead**"*, and step 10 *"kills the child by its process handle, **verifies it
+ * dead**"*. So the requirement is a **verdict**, and the bound exists only to stop waiting
+ * forever. That makes the two failure directions wildly asymmetric:
+ *
+ * - **Too short** is the expensive one. §4.10 and §4.11.3 make an unverified death mean *no
+ *   replacement*: the supervisor publishes `worker_death_unverified`, health leaves `ready`,
+ *   and the account has no embedding until §4.11.3's monitor repairs the tree from outside.
+ *   A bound that expires while the kernel is still tearing the tree down manufactures that
+ *   outcome for a tree that **did** die.
+ * - **Too long** costs latency on a path that is already in failure, and — for the DD-10
+ *   repair actor — holds the election lease for that long. §4.11.3 requires precisely that
+ *   waiting: *"never collapse uncertainty into death or elect beside a possibly-live tree."*
+ *   Blocking while the answer is unknown is the specified behaviour, not a cost to minimise.
+ *
+ * ## Why 60,000
+ *
+ * It is the only figure this program has established for this quantity. The B2
+ * preregistration's B-19 fixes the tree-death deadline at **60 s** and treats a tree not
+ * fully dead within it as an execution failure rather than a measurement outcome. Production
+ * has no independent measurement, and choosing a *smaller* number would make production
+ * report unverified inside a window the program's own death instrument calls verified —
+ * which is the defect this constant was introduced to remove, merely at a different scale.
+ *
+ * The population being terminated is the reason the old ≈1 s was not merely arbitrary but
+ * wrong: a worker holding an ORT session and a WebGPU device is exactly the process whose
+ * teardown includes driver-side release, which is the thing B2 exists to measure.
+ *
+ * **What would change it.** A B2/B5 distribution of real tree-death times. If those are
+ * tight, this comes down and the worst-case lease hold shortens with it; the value moves on
+ * measurement, never on the convenience of a faster test — a test passes its own bound.
+ */
+export const TREE_DEATH_VERIFICATION_MS = 60_000;
+
+/**
+ * PROVISIONAL (§4.2). Interval between live-process-list readings while waiting for
+ * {@link TREE_DEATH_VERIFICATION_MS}.
+ *
+ * Set to B-19's **25 ms**, which is the poll the preregistration fixes for the *other* half
+ * of §4.2's death-verification obligation — that obligation is one requirement realized by
+ * two instruments, *"(a) job-membership emptiness … and (b) the per-PID poll at 25 ms"*, so
+ * one number governing both is the same discipline `WORKER_REPLACEMENT_BOUND` applies to its
+ * two enforcers. It replaces a bare `20` that sat, uncited, inside the same expression as the
+ * bare `50` iteration count. Granularity only: it cannot change a verdict, only when a
+ * verdict is observed.
+ */
+export const TREE_DEATH_VERIFICATION_POLL_MS = 25;
+
 /** PROVISIONAL (§4.11.5). Windowed cross-generation failure bound: how many unclean
  *  generations within {@link CROSS_GENERATION_FAILURE_WINDOW_MS} stop clients electing. */
 export const CROSS_GENERATION_FAILURE_THRESHOLD = 5;
