@@ -434,12 +434,29 @@ export function createWindowsCustodyBackend(): CustodyBackend {
           st.spent = true;
           return succeed(undefined as void);
         },
+        async liveProcessIds(): Promise<CustodyResult<readonly number[]>> {
+          // Deliberately NOT gated on `st.spent`: the question this answers is asked AFTER a
+          // death, including one this custody object caused. It IS gated on the handle still
+          // being open, because a closed handle cannot distinguish "empty" from "unreadable",
+          // and zero-for-unreadable is the exact failure this accessor exists to prevent.
+          if (st.innerJob === w32.NULL_HANDLE) return fail('tree_not_found', 'inner job handle is closed');
+          const list = w32.readJobProcessIds(st.innerJob);
+          if (!list.ok || list.assigned === null) {
+            return fail('tree_not_found', `QueryInformationJobObject (${list.error})`);
+          }
+          return succeed<readonly number[]>(list.pids.slice(0, list.assigned));
+        },
         async dispose(): Promise<void> {
           // No thread handle to close: an adopted process was never suspended, so none was
           // ever opened. Closing the inner job is what disarms this generation's
           // kill-on-close, so it is closed LAST, after the process handle it governs.
           w32.closeHandle(st.processHandle);
           w32.closeHandle(st.innerJob);
+          // NULL the handles after closing so a later read cannot use a closed handle. Without
+          // this, `liveProcessIds` and `containsProcess` would query a stale handle value and
+          // could report a result about whatever the OS had since put at that slot.
+          st.processHandle = w32.NULL_HANDLE;
+          st.innerJob = w32.NULL_HANDLE;
           st.spent = true;
         },
       };

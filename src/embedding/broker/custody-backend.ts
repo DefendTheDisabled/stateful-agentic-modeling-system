@@ -268,6 +268,35 @@ export interface WorkerGenerationCustody {
    * caller MUST NOT spawn a replacement on that outcome.
    */
   terminate(exitCode: number): Promise<CustodyResult<void>>;
+  /**
+   * Read the inner tree's live process-ID list — the tree's POPULATION, not a per-process
+   * membership query.
+   *
+   * **Read-only.** Terminates nothing, closes no handle, mutates no custody state, and stays
+   * callable after {@link terminate} has spent this object — because "is the tree empty?" is
+   * exactly the question a caller asks about a death it did NOT cause.
+   *
+   * **Added for CP-063 B2 (preregistration Amendment 3 §19.8), and the reason is recorded
+   * because it is the third gap an evidence consumer has found in this PROVISIONAL
+   * interface.** §4.2 names job-membership emptiness as one of two required death
+   * instruments and named {@link CustodyBackend.containsProcess} as its realization. But
+   * `containsProcess` opens the process by PID and returns `identity_mismatch` when
+   * `OpenProcess` fails, so for a dead descendant — to which nothing holds a handle — it
+   * **cannot return an affirmative `false`**. Requiring an unobtainable result is what
+   * produced a substitute instrument that did not establish the property (third re-audit,
+   * finding B5). The population read is what job-membership emptiness *is*, and it speaks
+   * for the whole subtree including a descendant that was never captured.
+   *
+   * {@link terminate} already performs this read internally to verify death. This exposes
+   * the same read for the case where the caller did **not** terminate — a process that
+   * exited by itself — which is otherwise unreachable, the inner job being deliberately
+   * unnamed (§4.11.1a).
+   *
+   * Yields `tree_not_found` when the handle is unavailable. **An unreadable job is never
+   * reported as an empty one**: reporting zero for a job that could not be read would be an
+   * assertion whose passing is not evidence of the property it names.
+   */
+  liveProcessIds(): Promise<CustodyResult<readonly number[]>>;
   /** Releases supervisor-side resources for this generation without terminating it. */
   dispose(): Promise<void>;
 }
