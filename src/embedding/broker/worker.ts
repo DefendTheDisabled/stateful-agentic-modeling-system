@@ -76,6 +76,7 @@ import { join } from 'node:path';
 
 import {
   EXIT_TERMINAL_GUARD,
+  EXIT_WORKER_BAD_PROFILE,
   EXIT_WORKER_CLEAN,
   EXIT_WORKER_FATAL,
   EXIT_WORKER_PROTOCOL,
@@ -95,15 +96,19 @@ import {
 } from './protocol.js';
 import {
   RUNTIME_DEFAULT_SESSION_OPTIONS,
+  WORKER_PROFILE_FLAG,
   buildComparedCore,
   canonicalComparedCore,
   closureDigest,
+  parseProfileBinding,
   readDependencyVersion,
+  readHostLogicalProcessors,
   resolveNativeInferenceBuild,
   archNameFor,
   osNameFor,
   type ComparedCore,
-  type NativeInferenceBuild,
+  type ProfileBinding,
+  type WorkerRuntimeFacts,
 } from './execution-profile.js';
 import { reserveStdoutForProtocol, type ReservedStdout } from './worker-transport.js';
 // Neither of the two below reaches `write/embedding.ts`: the guard imports constants, debug,
@@ -156,7 +161,76 @@ export interface WorkerReadyFrame {
   readonly status: typeof WORKER_READY_STATUS;
   readonly executionProfile: ComparedCore;
   readonly canonicalProfile: string;
-  readonly runtimeFacts: { readonly nativeInferenceBuild: NativeInferenceBuild };
+  readonly runtimeFacts: WorkerRuntimeFacts;
+}
+
+/* ------------------------------------------------------------------------- */
+/* The worker's command line (B1)                                             */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The single flag this process accepts. Stage A accepted none.
+ *
+ * **A separate contract from the supervisor's five flags, deliberately.** §7.2b's `launch.ts`
+ * row requires *"five supervisor flags"* preserved while the selected provider/profile is
+ * carried through the launch contract; `BuildLaunchOptions.scriptArgs` is the channel that
+ * already exists for a *child's* argv, and it is appended after the script path so it never
+ * touches the interpreter's flags. Adding a sixth supervisor flag would have carried the
+ * binding on the wrong process's command line — the supervisor does not load a model.
+ *
+ * {@link WORKER_PROFILE_FLAG} itself lives in `execution-profile.ts`, beside the format and
+ * parse functions that render and read its value, because the *host* must write the same
+ * spelling this parser reads and `worker.ts` is a forbidden import for the host's closure.
+ */
+export type WorkerArgumentsResult =
+  | { readonly ok: true; readonly binding: ProfileBinding }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * Parse `--profile <provider>/<dtype>`, exactly.
+ *
+ * **Total, pure, and separated from the process for the same reason
+ * `parseSupervisorArguments` is** — every refusal here is drivable without a spawn, so a
+ * refusal that only a process arm could reach is not a refusal anyone tests.
+ *
+ * The refusal set, and why each member is a refusal rather than a tolerance:
+ *
+ * - **Absent.** This is the one the whole flag exists for. Stage A's worker constructed
+ *   `NomicEmbeddingProvider('cpu')` unconditionally, so a supervisor that failed to state a
+ *   binding still got a working CPU worker — and a *GPU* supervisor that failed to state one
+ *   would have got a CPU worker publishing a CPU profile while its operator believed it had a
+ *   GPU. There is no default here, because the safe-looking default is exactly the silent
+ *   substitution §4.11.6's posture reasoning cannot survive.
+ * - **Unknown flag.** Refused, not ignored — `parseSupervisorArguments`' reasoning applies
+ *   unchanged: a future caller passing an argument this build does not understand would
+ *   otherwise get a worker that starts anyway, configured differently than the caller believed.
+ * - **Missing value, or a value that is itself the flag.** `--profile --profile` must not bind
+ *   a profile literally named `--profile`.
+ * - **Repeated.** Two bindings on one command line is an ambiguity, and picking either is a
+ *   guess.
+ * - **Untabled pair.** `webgpu/q8` is two valid union members and not a binding this broker
+ *   accepts; {@link parseProfileBinding} consults the sole `PROFILE_BINDINGS` table, so the
+ *   worker cannot accept a pair the client could never match.
+ */
+export function parseWorkerArguments(argv: readonly string[]): WorkerArgumentsResult {
+  let seen: string | null = null;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const flag = argv[i]!;
+    if (flag !== WORKER_PROFILE_FLAG) return { ok: false, reason: `unknown argument ${flag}` };
+    const value = argv[i + 1];
+    if (value === undefined || value === WORKER_PROFILE_FLAG) {
+      return { ok: false, reason: `${WORKER_PROFILE_FLAG} requires a value` };
+    }
+    if (seen !== null) return { ok: false, reason: `${WORKER_PROFILE_FLAG} given more than once` };
+    seen = value;
+    i += 1;
+  }
+
+  if (seen === null) return { ok: false, reason: `missing required argument ${WORKER_PROFILE_FLAG}` };
+  const binding = parseProfileBinding(seen);
+  if (binding === null) return { ok: false, reason: 'profile is not a tabled provider/dtype binding' };
+  return { ok: true, binding };
 }
 
 /* ------------------------------------------------------------------------- */
@@ -230,16 +304,44 @@ export async function dispatch(provider: ModelProvider, request: EmbeddingReques
 /* ------------------------------------------------------------------------- */
 
 export interface WorkerOptions {
+  /**
+   * The binding this worker is being asked to host — **required, never defaulted**.
+   *
+   * The entrypoint supplies it from {@link parseWorkerArguments}; an in-process caller
+   * supplies it directly. There is no `?? 'cpu'` anywhere below: see
+   * {@link parseWorkerArguments} for why the absent case is a refusal.
+   */
+  readonly binding: ProfileBinding;
   /** Overridable so a fixture can point at its isolated closure; defaults to the same
    *  resolution the provider performs. */
   readonly modelsRoot?: string;
   /** Where to look for dependency manifests when reporting versions. */
   readonly packageRoot?: string;
+  /** Environment the host fact is read from. Defaults to `process.env`. */
+  readonly environment?: Readonly<Record<string, string | undefined>>;
 }
 
 type WorkerPhase = 'awaiting_release' | 'running' | 'closed';
 
-export async function runWorker(options: WorkerOptions = {}): Promise<void> {
+export async function runWorker(options: WorkerOptions): Promise<void> {
+  /**
+   * **A runtime guard beside the type, because the type does not reach every caller.**
+   *
+   * `WorkerOptions.binding` is required, which settles it for TypeScript call sites. Two
+   * landed arms in `embedding-broker-availability.test.ts` invoke `runWorker()` from a string
+   * evaluated inside a spawned child, where no typechecker runs; without this an omitted
+   * binding would reach `new NomicEmbeddingProvider(undefined)`.
+   *
+   * The message names **profile** explicitly so it cannot be mistaken for the health-carrier
+   * throw those arms are about. That is not cosmetic: an arm asserting only *"it threw"* is
+   * satisfied by any throw, and adding a new pre-gate throw to this function is exactly how a
+   * landed arm silently stops testing what it names.
+   */
+  const requested = (options as Partial<WorkerOptions>).binding;
+  if (requested === undefined || parseProfileBinding(`${requested.executionProvider}/${requested.dtype}`) === null) {
+    throw new Error('worker requires a tabled profile binding; none was supplied');
+  }
+
   // ---- 1. stdout becomes the protocol channel, BEFORE any governed import --------------
   const reserved: ReservedStdout = reserveStdoutForProtocol();
 
@@ -478,8 +580,15 @@ export async function runWorker(options: WorkerOptions = {}): Promise<void> {
     validateEmbeddingHealthSingleton();
 
     // ---- 5. the sole governed resolver, by string literal, after the redirect ----------
+    //
+    // **`requested.executionProvider`, not a literal — that is the B1 change.** Stage A wrote
+    // `'cpu'` here, which made "which binding is this worker?" true by construction and
+    // therefore unfalsifiable: every arm asserting the worker reported CPU was satisfied by a
+    // worker that could not have reported anything else. The device now comes from the
+    // command line, so the assertion below can fail.
     const embeddingModule = await import('../../write/embedding.js');
-    const activeProvider = new embeddingModule.NomicEmbeddingProvider('cpu') as unknown as ModelProvider;
+    const activeProvider = new embeddingModule.NomicEmbeddingProvider(
+      requested.executionProvider) as unknown as ModelProvider;
 
     // Warm the runtime so `activeDevice` is resolved rather than assumed. `auto` fallback
     // across WebGPU/fp16, DML/fp16 and CPU/q8 is real provider behaviour, so a profile that
@@ -511,8 +620,16 @@ export async function runWorker(options: WorkerOptions = {}): Promise<void> {
       pooling: 'mean',
       normalize: true,
       dimensions: activeProvider.dimensions,
-      dtype: 'q8',
-      executionProvider: 'cpu',
+      // Both from the ONE requested binding, never re-derived here. Deriving the dtype
+      // independently would put a second resolution rule beside `PROFILE_BINDINGS` and let
+      // the profile the worker publishes drift from the profile it was asked for — the
+      // builder/validator drift §3.5.1 keeps one table to prevent. `buildComparedCore` still
+      // throws on an untabled pair, so this cannot publish a binding the table does not hold.
+      dtype: requested.dtype,
+      executionProvider: requested.executionProvider,
+      // Freeze row 4: **both** bindings declare `runtime_default` for both session options,
+      // and no `session_options` pass-through is authorized. The realized host fact travels
+      // as `runtimeFacts.hostLogicalProcessors` below instead.
       sessionOptions: RUNTIME_DEFAULT_SESSION_OPTIONS,
       transformersVersion,
       onnxruntimeVersion,
@@ -521,8 +638,24 @@ export async function runWorker(options: WorkerOptions = {}): Promise<void> {
     });
 
     // `activeDevice` is asserted, not assumed: a silent fallback would mislabel every vector.
-    if (activeProvider.activeDevice !== 'cpu') {
-      throw new Error(`expected activeDevice cpu, resolved ${String(activeProvider.activeDevice)}`);
+    //
+    // **Now compared against the REQUESTED device rather than the literal `'cpu'`**, which is
+    // what makes it an assertion at all on the GPU path: `auto` fallback across WebGPU/fp16,
+    // DML/fp16 and CPU/q8 is real provider behaviour, so a `webgpu` worker that silently
+    // resolved to CPU would otherwise publish a WebGPU profile over CPU vectors — a
+    // mislabelling the client cannot detect, because the profile it compares would match.
+    if (activeProvider.activeDevice !== requested.executionProvider) {
+      throw new Error(
+        `expected activeDevice ${requested.executionProvider}, `
+        + `resolved ${String(activeProvider.activeDevice)}`);
+    }
+
+    // §3.5.1 Rev-42 / freeze row 4: the realized host fact, read AFTER load and warmup, from
+    // the environment ORT's default derives from. Absent or malformed is a startup failure
+    // rather than a substituted neighbouring measurement — see `readHostLogicalProcessors`.
+    const hostLogicalProcessors = readHostLogicalProcessors(options.environment ?? process.env);
+    if (hostLogicalProcessors === null) {
+      throw new Error('NUMBER_OF_PROCESSORS is absent or not a positive integer');
     }
 
     /* --------------------------------------------------------------------- */
@@ -539,7 +672,10 @@ export async function runWorker(options: WorkerOptions = {}): Promise<void> {
       status: WORKER_READY_STATUS,
       executionProfile: profile,
       canonicalProfile,
-      runtimeFacts: { nativeInferenceBuild: resolveNativeInferenceBuild(packageRoot) },
+      runtimeFacts: {
+        nativeInferenceBuild: resolveNativeInferenceBuild(packageRoot),
+        hostLogicalProcessors,
+      },
     };
     await writeFrame(sink, encodeResponseFrame(JSON.stringify(ready)));
 
@@ -564,7 +700,21 @@ export async function runWorker(options: WorkerOptions = {}): Promise<void> {
 // Run only when executed directly, so the module stays importable by tests without
 // spawning a protocol loop.
 if (import.meta.main) {
-  runWorker()
+  // **The command line is read before stdin is ever consulted, and before stdout is
+  // reserved.** A worker that cannot know which binding it is has nothing to say on the
+  // protocol channel, so refusing here costs no frame and leaves no half-configured process
+  // holding a pipe. It also keeps the refusal exit class unreachable from any later path:
+  // once this returns `ok`, `EXIT_WORKER_BAD_PROFILE` can no longer be produced, which is
+  // what lets an arm assert *"exited 76 ⇒ the command line was rejected"* and mean it.
+  const parsed = parseWorkerArguments(process.argv.slice(2));
+  if (!parsed.ok) {
+    // stderr, never stdout — stdout is protocol bytes and nothing else (§4.8a), and it has
+    // not been reserved yet in any case.
+    process.stderr.write(`worker: ${parsed.reason}\n`);
+    process.exit(EXIT_WORKER_BAD_PROFILE);
+  }
+
+  runWorker({ binding: parsed.binding })
     .then(() => { process.exit(EXIT_WORKER_CLEAN); })
     .catch((e: unknown) => {
       // Diagnostics go to stderr; stdout is protocol bytes and nothing else (§4.8a).

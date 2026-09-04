@@ -102,7 +102,34 @@ import type {
   TreeAddress,
   WorkerGenerationCustody,
 } from './custody-backend.js';
-import type { ComparedCore } from './execution-profile.js';
+/**
+ * **A VALUE import, new at Stage B, and the closure cost is stated rather than discovered.**
+ *
+ * Through Stage A this was `import type` only. B1 needs two runtime facts here — the tabled
+ * binding for a requested provider, and whether READY's report matches it — and both must come
+ * from the **one** `PROFILE_BINDINGS` table, or this file becomes a second resolution
+ * authority and the drift §3.5.1 keeps one table to prevent is reintroduced at the exact seam
+ * that formats the worker's argv.
+ *
+ * What it adds to this module's runtime closure is `execution-profile.ts` and its
+ * `node:crypto` / `node:fs` / `node:path` imports. What it does **not** add is any forbidden
+ * edge: §9.1 items 7/21 forbid `@huggingface/transformers`, `onnxruntime-*`,
+ * `src/write/embedding.ts` and `src/embedding/broker/worker.ts`, and
+ * `execution-profile.ts` is itself one of item 21's *client-path roots* — a module the purity
+ * suite already asserts pure, precisely because §4.8 step 1 requires a client to compute the
+ * compared core without loading ORT. The suite is re-run rather than reasoned about.
+ */
+import {
+  WORKER_PROFILE_FLAG,
+  bindingForProvider,
+  formatProfileBinding,
+  isPositiveInteger,
+  profileBindingsEqual,
+  type ComparedCore,
+  type ExecutionProvider,
+  type ProfileBinding,
+  type WorkerRuntimeFacts,
+} from './execution-profile.js';
 import { FramingError, encodeRequestFrame, type ByteSink, type DecodedFrame } from './framing.js';
 import { buildBrokerLaunchSpec } from './launch.js';
 import {
@@ -140,7 +167,7 @@ export interface WorkerReadyFacts {
   readonly status: 'ready';
   readonly executionProfile: ComparedCore;
   readonly canonicalProfile: string;
-  readonly runtimeFacts: unknown;
+  readonly runtimeFacts: WorkerRuntimeFacts;
 }
 
 /** The worker's READY status literal, duplicated for the same reason as the type above. */
@@ -183,11 +210,48 @@ function parseWorkerReadyFacts(header: Record<string, unknown>): WorkerReadyFact
   if (typeof header.executionProfile !== 'object' || header.executionProfile === null) return null;
   if (typeof header.runtimeFacts !== 'object' || header.runtimeFacts === null) return null;
 
+  // **The two binding fields are VALIDATED here, not read off the cast downstream.**
+  //
+  // `startGeneration` compares this report's binding against the one it requested. Reading
+  // `.executionProvider` off an unchecked cast would make that comparison
+  // `undefined !== 'webgpu'` for a READY that carries no binding at all — which *refuses*,
+  // and refuses for a reason that is not the one the check names. A mismatch and a malformed
+  // frame are different facts about the worker, and a check that cannot tell them apart
+  // reports the wrong one whenever the second occurs.
+  const core = header.executionProfile as Record<string, unknown>;
+  if (typeof core.executionProvider !== 'string' || typeof core.dtype !== 'string') return null;
+
+  // §7.2b: *"strict validation and publication of post-load `hostLogicalProcessors`"*. Strict
+  // is the operative word — freeze row 4 makes a missing or malformed fact invalidate the
+  // parity arm, so a READY that omits it is not a READY this host may accept and then
+  // advertise. `nativeInferenceBuild` is checked as present rather than by shape: its own
+  // union already carries an explicit `not_applicable` arm for the ambiguous case, so shape
+  // validation belongs to whoever consumes that union, not to this admission gate.
+  const facts = header.runtimeFacts as Record<string, unknown>;
+  if (!isPositiveInteger(facts.hostLogicalProcessors)) return null;
+  if (typeof facts.nativeInferenceBuild !== 'object' || facts.nativeInferenceBuild === null) return null;
+
   return {
     status: WORKER_READY,
     executionProfile: header.executionProfile as ComparedCore,
     canonicalProfile: header.canonicalProfile,
-    runtimeFacts: header.runtimeFacts,
+    runtimeFacts: header.runtimeFacts as WorkerRuntimeFacts,
+  };
+}
+
+/**
+ * The binding a READY frame reports, as a comparable value.
+ *
+ * Separated from {@link parseWorkerReadyFacts} because the two answer different questions:
+ * that one asks *"is this a well-formed READY?"*, this one asks *"which binding does it
+ * claim?"*. Folding them together would make one `null` mean both, and the host's two
+ * refusals — `worker emitted an invalid READY frame` and a binding mismatch — must stay
+ * distinguishable, because only the second says anything about the requested profile.
+ */
+function readyBinding(facts: WorkerReadyFacts): ProfileBinding {
+  return {
+    executionProvider: facts.executionProfile.executionProvider,
+    dtype: facts.executionProfile.dtype,
   };
 }
 
@@ -207,6 +271,25 @@ export type WorkerHostDiagnostic =
   | 'worker_terminated'
   | 'worker_death_unverified'
   | 'stale_frame_rejected'
+  /**
+   * A well-formed READY from the CURRENT generation that reports a binding this host did not
+   * request (§3.5.1, B1).
+   *
+   * **Its own name, and not `stale_frame_rejected`.** That event means *"a frame from a
+   * superseded generation"* — a frame this host is right to ignore because a newer worker
+   * owns the model. This is the opposite situation: the frame is from the live generation,
+   * it is well-formed, and it is exactly the frame the host was waiting for — it simply
+   * describes a worker that is not the one requested. Reporting it as stale would say the
+   * host received a late frame, when what happened is that the profile selection did not
+   * take effect; those two lead a diagnosis in opposite directions.
+   *
+   * It is also not §4.6's `profile_mismatch`. That is a **wire failure reason** on the
+   * request path — a *client's* compared core disagreeing with a running worker's, answered
+   * with no vector body. This is the **start** path, before any request exists, and
+   * `supervisor.ts` is explicit that merging two vocabularies makes an arm asserting one
+   * satisfiable by the other.
+   */
+  | 'worker_binding_mismatch'
   | 'replacement_bound_reached'
   /**
    * A start that failed after adoption was unwound: the child killed by handle, death
@@ -237,6 +320,21 @@ export interface WorkerHostConfig {
   /** Absolute path of `worker.ts`. Named rather than derived so a fixture can point at the
    *  same entry the production supervisor uses without this module resolving paths. */
   readonly workerEntry: string;
+  /**
+   * The execution provider this host requests of its workers — **required, not defaulted**.
+   *
+   * §7.2b gives `supervisor.ts` *"GPU worker selection"*, and this is the seam that selection
+   * travels through. Through Stage A there was none: `RunSupervisorOptions.executionProvider`
+   * existed for §4.11.6's posture gate but was never forwarded here, and `worker.ts`
+   * constructed `'cpu'` unconditionally — so a supervisor whose posture gate had just
+   * *permitted* a GPU worker started a CPU one, and nothing anywhere disagreed.
+   *
+   * Required rather than `?? 'cpu'` because a defaulting host reinstates that exact silence
+   * one level up. The dtype is not carried alongside it: a provider is what a supervisor
+   * selects, and {@link bindingForProvider} resolves the pair from the one table, at one site,
+   * so the argv the worker receives and the binding this host later cross-checks cannot drift.
+   */
+  readonly executionProvider: ExecutionProvider;
   /** The fixed safe working directory (§4.8 step 4). */
   readonly workingDirectory: string;
   /** The explicit model-cache/artifact root (§4.8 step 4). */
@@ -426,6 +524,16 @@ interface Generation {
   readonly child: SpawnedChild;
   readonly custody: WorkerGenerationCustody;
   readonly channel: FramedChannel;
+  /**
+   * The binding this generation's worker was **launched with**, carried on its argv.
+   *
+   * Generation-scoped rather than host-scoped for the same reason every other callback here
+   * is: `this.config.executionProvider` is what the host would request *now*, and READY
+   * arrives asynchronously. Comparing a live frame against current config rather than against
+   * what this child was actually told would make the check answer a question about the host
+   * instead of a question about the worker.
+   */
+  readonly requestedBinding: ProfileBinding;
   profile: ComparedCore | null;
   canonicalProfile: string | null;
   runtimeFacts: unknown;
@@ -549,11 +657,29 @@ export class BrokerWorkerHost implements WorkerHost {
   }
 
   private async startGeneration(): Promise<void> {
+    // ---- B1: resolve the requested binding ONCE, from the one table --------------------
+    //
+    // Before the spawn, and before anything is created that would need unwinding: a provider
+    // with no unique tabled binding is a configuration this build cannot serve, and refusing
+    // here costs no process. `bindingForProvider` returns `null` rather than a first match,
+    // so a future table with two dtypes for one provider stops here instead of silently
+    // picking one (see its note in `execution-profile.ts`).
+    const requested = bindingForProvider(this.config.executionProvider);
+    if (requested === null) {
+      throw new Error(`no unique profile binding for provider ${this.config.executionProvider}`);
+    }
+
     const spec = buildBrokerLaunchSpec({
       scriptPath: this.config.workerEntry,
       workingDirectory: this.config.workingDirectory,
       cacheRoot: this.config.cacheRoot,
       interpreterPath: this.config.interpreterPath,
+      // **The channel `launch.ts` already had, used rather than a sixth supervisor flag.**
+      // §7.2b requires the five supervisor flags preserved; `scriptArgs` is appended after
+      // the script path (`launch.ts` `buildBrokerLaunchSpec`), so it lands on the *worker's*
+      // argv and never touches the interpreter's flags or the supervisor's contract. The
+      // environment is untouched: the six-key allowlist is unchanged and carries no profile.
+      scriptArgs: [WORKER_PROFILE_FLAG, formatProfileBinding(requested)],
     });
     if (!spec.ok) throw new Error(`worker launch spec: ${spec.reason}`);
 
@@ -670,6 +796,7 @@ export class BrokerWorkerHost implements WorkerHost {
 
     const generation: Generation = {
       id, child, custody,
+      requestedBinding: requested,
       channel: new FramedChannel('response', source, sink, {
         // **Generation-scoped, like every other callback here.** `onClose`, `onFatal` and the
         // exit handler all pass their source generation; `onFrame` alone did not, so
@@ -828,6 +955,36 @@ export class BrokerWorkerHost implements WorkerHost {
         this.onWorkerGone('worker emitted an invalid READY frame');
         return;
       }
+
+      // **B1's cross-check: the worker must be the worker we asked for.**
+      //
+      // A launch argument is a *request*, and §4.11.2's rule that "a setter's return value is
+      // not evidence" is the same discipline one layer up: passing `--profile webgpu/fp16` on
+      // an argv establishes what was asked, never what loaded. Between the two sit a worker
+      // build that ignores the flag, a provider `auto`-fallback, and a stale entry path — and
+      // every one of them ends with a live worker publishing a profile the supervisor then
+      // advertises and the client then matches against its own. The failure is silent by
+      // construction: the client compares the *worker's* core to its own, so a GPU request
+      // served by a CPU worker matches perfectly and mislabels every vector it produces.
+      //
+      // The worker asserts its own `activeDevice` against the same requested device, and that
+      // is a different check from this one rather than a duplicate: that one catches a
+      // provider that fell back, this one catches a worker that never received, parsed, or
+      // honoured the request at all — including one that never reached the assertion.
+      //
+      // Fails closed through the READY path already built for it: rejecting here makes
+      // `awaitReady` reject, which makes `startGeneration` kill the child by handle, verify
+      // the death, dispose the inner job and install no generation (§4.11.1a step 10). No
+      // model work starts, and no partially-trusted worker survives.
+      const reported = readyBinding(facts);
+      if (!profileBindingsEqual(reported, generation.requestedBinding)) {
+        this.emit('worker_binding_mismatch',
+          `requested=${formatProfileBinding(generation.requestedBinding)} `
+          + `reported=${formatProfileBinding(reported)}`);
+        this.onWorkerGone('worker reported a profile binding it was not launched with');
+        return;
+      }
+
       generation.profile = facts.executionProfile;
       generation.canonicalProfile = facts.canonicalProfile;
       generation.runtimeFacts = facts.runtimeFacts;

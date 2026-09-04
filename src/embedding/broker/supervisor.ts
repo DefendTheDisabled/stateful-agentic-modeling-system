@@ -1560,6 +1560,13 @@ export async function runSupervisor(
       workerEntry: args.workerEntry,
       workingDirectory: safeWorkingDirectoryFor(args.runtimeDirectory),
       cacheRoot: args.cacheRoot,
+      // **`provider`, not `options.executionProvider` — the SAME value the posture gate just
+      // read.** Re-deriving `options.executionProvider ?? 'cpu'` here would be two readings of
+      // one decision, and §4.11.6's whole purpose is that a GPU worker is not started while
+      // the posture is blocked. Two readings can disagree only in the direction that matters:
+      // a gate that evaluated `webgpu` and a host that launched something else. One variable
+      // makes "what was gated" and "what was launched" the same fact by construction.
+      executionProvider: provider,
       environment: options.workerEnvironment,
       readyDeadlineMs: options.readyDeadlineMs,
       replacementBound: options.replacementBound,

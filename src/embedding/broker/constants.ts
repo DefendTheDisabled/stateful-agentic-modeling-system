@@ -120,6 +120,32 @@ export const EXIT_WORKER_PROTOCOL = 72;
 export const EXIT_WORKER_FATAL = 73;
 
 /**
+ * The worker's command line did not carry exactly one usable profile binding (§3.5.1, B1).
+ *
+ * Stage A's worker took **no** arguments and constructed `NomicEmbeddingProvider('cpu')`
+ * unconditionally, so "which binding is this worker?" had one answer by construction. B1
+ * makes the binding *selected*, and a selection that can be requested can be requested
+ * wrongly: an absent `--profile`, a malformed value, an unknown flag, a repeated flag, or a
+ * pair absent from `PROFILE_BINDINGS`.
+ *
+ * **A distinct class, for the reason {@link EXIT_WORKER_PROTOCOL} records one screen up.**
+ * Folding these into {@link EXIT_WORKER_FATAL} would make an arm asserting *"a worker given
+ * no profile refuses rather than defaulting"* satisfiable by a worker that accepted the
+ * command line and then failed to load a model — which is the ordinary outcome on a host
+ * with no staged closure, and therefore the confusable case. The whole point of the refusal
+ * is that it happens *instead of* a default construction, and only a class that ORT failure
+ * cannot also produce can establish that.
+ *
+ * It is **not** {@link EXIT_WORKER_PROTOCOL} either: nothing has been framed yet. The command
+ * line is read before stdin is ever consulted, so a bad one is not a peer speaking the
+ * protocol wrongly — it is a launch this build will not serve.
+ *
+ * PROVISIONAL, like every Stage-A/B constant here; the class is the contract, the number is
+ * incidental (§4.8a).
+ */
+export const EXIT_WORKER_BAD_PROFILE = 76;
+
+/**
  * The supervisor's own ordinary exit — §4.9's idle shutdown, with its records written.
  *
  * **Deliberately the same number as {@link EXIT_WORKER_CLEAN}, and that is not an oversight.**

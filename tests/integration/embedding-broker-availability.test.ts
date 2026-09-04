@@ -828,7 +828,11 @@ describe('CP-063 §9.1 item 20 — the worker fails loudly on an incompatible he
       `globalThis[Symbol.for(${JSON.stringify(HEALTH_KEY)})] = { incompatible: true };`,
       `const w = await import("file:///${WORKER}");`,
       'let threw = false; let message = "";',
-      'try { await w.runWorker(); } catch (e) { threw = true; message = String(e && e.message ? e.message : e); }',
+      // B1's binding is supplied for the same reason as the leak arm below: a missing profile
+      // now throws at `runWorker`'s first statement, which would satisfy `threw` while the
+      // health validation this arm is about never ran.
+      'try { await w.runWorker({ binding: { executionProvider: "cpu", dtype: "q8" } }); }',
+      'catch (e) { threw = true; message = String(e && e.message ? e.message : e); }',
       'const loaded = Object.keys(require.cache).some((k) => k.replace(/\\\\/g, "/").endsWith("/src/write/embedding.ts"));',
       'emit({ threw, message, loadedEmbedding: loaded });',
     ].join('\n'), true);
@@ -837,6 +841,11 @@ describe('CP-063 §9.1 item 20 — the worker fails loudly on an incompatible he
       threw: boolean; message: string; loadedEmbedding: boolean;
     };
     expect(result.threw).toBe(true);
+    // **The message was captured and never asserted.** `loadedEmbedding === false` is the
+    // ordering evidence, but it is equally true of a worker that threw before it started —
+    // including on B1's new profile guard. Naming the throw is what keeps this arm about the
+    // health carrier rather than about any early failure.
+    expect(result.message).toContain('health singleton is incompatible');
     expect(result.loadedEmbedding).toBe(false);
   }, 180_000);
 
@@ -990,9 +999,16 @@ describe('CP-063 §4.11.1a — a throwing runWorker() must not hang its caller',
     const { exited, stderr } = await spawnAndRaceExit([
       `globalThis[Symbol.for(${JSON.stringify(HEALTH_KEY)})] = { incompatible: true };`,
       `const w = await import("file:///${WORKER_PATH}");`,
-      'let threw = false;',
-      'try { await w.runWorker(); } catch { threw = true; }',
-      'emit({ threw, phase: "returned" });',
+      'let threw = false; let message = "";',
+      // **The binding is supplied, and omitting it would silently retire this arm.** B1 makes
+      // `runWorker` refuse a missing profile at its very first statement — before
+      // `reserveStdoutForProtocol` and before the stdin listeners attach. That refusal is a
+      // throw, so `threw` would still be true and this arm would still go green, while never
+      // entering the listener window whose leak it exists to detect. Passing a real binding
+      // keeps the health carrier the only thing that throws here.
+      'try { await w.runWorker({ binding: { executionProvider: "cpu", dtype: "q8" } }); }',
+      'catch (e) { threw = true; message = String(e && e.message ? e.message : e); }',
+      'emit({ threw, message, phase: "returned" });',
       '// no process.exit — whether this process ends is the assertion',
     ].join('\n'), EXIT_BOUND_MS, true);
 
@@ -1000,6 +1016,11 @@ describe('CP-063 §4.11.1a — a throwing runWorker() must not hang its caller',
     // it died on the way in — a different fact wearing the same result.
     expect(stderr, 'the child must report; an empty result is an uncalibrated probe')
       .toContain('"threw":true');
+    // **Which throw**, not merely that one occurred. Without this the arm cannot distinguish
+    // the health-carrier failure it names from any other pre-listener throw, and B1 has just
+    // added one. This is the confusable negative made explicit rather than assumed away.
+    expect(stderr, 'the throw must be the health carrier, not the B1 profile guard')
+      .toContain('health singleton is incompatible');
     expect(exited).toBe(true);
   }, 120_000);
 });

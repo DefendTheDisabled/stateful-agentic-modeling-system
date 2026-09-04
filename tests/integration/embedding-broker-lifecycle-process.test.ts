@@ -287,7 +287,14 @@ process.stdin.on('data', (chunk) => {
         status: 'ready',
         executionProfile: profile,
         canonicalProfile: ${JSON.stringify('__CANONICAL__')},
-        runtimeFacts: { nativeInferenceBuild: { resolution: 'manifest_resolved' } },
+        runtimeFacts: {
+          nativeInferenceBuild: { resolution: 'manifest_resolved' },
+          // B1: the host now validates this strictly as a positive integer. Read from the
+          // same environment key the real worker reads, rather than hardcoded, so this
+          // fixture cannot satisfy a check the production worker would fail. An absent key
+          // yields NaN and is rejected loudly, which is the correct failure here.
+          hostLogicalProcessors: Number(process.env.NUMBER_OF_PROCESSORS),
+        },
       };
       out(encodeResponseFrame(JSON.stringify(ready)));
       ev({ event: 'ready_written' });
@@ -513,6 +520,10 @@ async function makeRig(name: string, options: RigOptions): Promise<Rig> {
       workerEntry: join(dir, 'worker.mjs'),
       workingDirectory: join(dir, 'run'),
       cacheRoot: join(dir, 'cache'),
+      // B1: the binding this host requests of its worker. A `worker.mjs` fixture loads no
+      // model, so CPU is the honest declaration — and stating it is what keeps the host's
+      // argv and its READY cross-check about one requested binding rather than a default.
+      executionProvider: 'cpu',
       // Convention 1 — every Stage-A real-process child builds its environment here.
       environment: buildCurrentIsolatedChildEnvironment() as Record<string, string>,
       readyDeadlineMs: 30_000,
@@ -2275,6 +2286,8 @@ describe('§4.11.1a step 10 - a nesting failure verifies the worker died (D-2)',
         workerEntry: join(dir, 'worker.mjs'),
         workingDirectory: join(dir, 'run'),
         cacheRoot: join(dir, 'cache'),
+        // B1: the requested binding. A `worker.mjs` fixture loads no model; CPU is honest.
+        executionProvider: 'cpu',
         environment: buildCurrentIsolatedChildEnvironment() as Record<string, string>,
         readyDeadlineMs: 30_000,
         nestingFailureKillGraceMs: 5_000,
@@ -2382,6 +2395,8 @@ describe('§4.11.1a step 10 - a nesting failure verifies the worker died (D-2)',
         workerEntry: join(dir, 'worker.mjs'),
         workingDirectory: join(dir, 'run'),
         cacheRoot: join(dir, 'cache'),
+        // B1: the requested binding. A `worker.mjs` fixture loads no model; CPU is honest.
+        executionProvider: 'cpu',
         environment: buildCurrentIsolatedChildEnvironment() as Record<string, string>,
         readyDeadlineMs: 30_000,
         nestingFailureKillGraceMs: 5_000,
@@ -2721,6 +2736,9 @@ function makeFakeRig(name: string): FakeRig {
       workerEntry: join(dir, 'worker.mjs'),
       workingDirectory: join(dir, 'run'),
       cacheRoot: join(dir, 'cache'),
+      // B1: the requested binding. Nothing is spawned here, so this reaches no argv — it is
+      // still stated rather than defaulted, because the READY cross-check reads it.
+      executionProvider: 'cpu',
       readyDeadlineMs: 15_000,
       // No `environment` override: the production allowlist path runs and is inert here,
       // because nothing is spawned. Convention 1 governs real children; this is not one.
@@ -2763,7 +2781,13 @@ function readyFrame(canonical: string, profile: ComparedCore): Uint8Array {
     status: 'ready',
     executionProfile: profile,
     canonicalProfile: canonical,
-    runtimeFacts: { nativeInferenceBuild: { resolution: 'manifest_resolved' } },
+    runtimeFacts: {
+      nativeInferenceBuild: { resolution: 'manifest_resolved' },
+      // B1: strictly validated by the host as a positive integer. A literal is correct here
+      // — this helper builds frames for in-process arms with no child to read an environment
+      // from, and no arm compares this value against a parent's.
+      hostLogicalProcessors: 8,
+    },
   }));
 }
 

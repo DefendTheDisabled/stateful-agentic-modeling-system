@@ -153,6 +153,84 @@ export function isValidProviderDtype(provider: ExecutionProvider, dtype: Dtype):
   return findBinding(provider, dtype) !== undefined;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Requesting a binding — B1's selection, from the same one table             */
+/* ------------------------------------------------------------------------- */
+
+/** One tabled pair, as a value a caller can carry, format, and compare. */
+export interface ProfileBinding {
+  readonly executionProvider: ExecutionProvider;
+  readonly dtype: Dtype;
+}
+
+/**
+ * The unique tabled binding for a provider, or `null` when there is not exactly one.
+ *
+ * **`null` on ambiguity is the whole contract.** A supervisor selects a *provider* (§4.11.6's
+ * posture gate reasons about `webgpu` versus `cpu`, never about a dtype), but the worker must
+ * be told a **pair** — the compared core carries both, and the client compares both. Today
+ * each provider appears once, so the lookup is total; a third binding such as `cpu`/`fp16`
+ * would make provider alone stop determining the pair, and this must then refuse rather than
+ * take the first row. Returning a first match would silently pick a binding nobody selected,
+ * which is the class of defect {@link PROFILE_BINDINGS}' single-table rule exists to prevent.
+ */
+export function bindingForProvider(provider: ExecutionProvider): ProfileBinding | null {
+  const matches = PROFILE_BINDINGS.filter((b) => b.executionProvider === provider);
+  if (matches.length !== 1) return null;
+  return { executionProvider: matches[0]!.executionProvider, dtype: matches[0]!.dtype };
+}
+
+/**
+ * The single flag that carries a binding on the **worker's** command line.
+ *
+ * **Homed here rather than in `worker.ts`, and that placement is forced.** `worker.ts` is a
+ * FORBIDDEN SOURCE for the supervisor and WorkerHost closures (§9.1 item 7): it statically
+ * reaches CP-062's health carrier and the realm guard, so a host that imported this name from
+ * there would fail `embedding-broker-supervisor-purity.test.ts` — and `import type` would not
+ * help, because the purity walker traverses erased type edges too.
+ *
+ * The two alternatives were both worse. Duplicating the literal in `worker-host.ts` is what
+ * this file's neighbours had to do for `WorkerReadyFacts` and `WORKER_READY`, and it is
+ * tolerable for a *shape* the wire re-validates; it is not tolerable for the flag itself,
+ * because a host writing `--profile` and a worker parsing `--profile-binding` would produce
+ * a worker that refuses every launch, with the two spellings sitting in files that never
+ * import each other. This module is already imported by both sides and is already asserted
+ * pure, so it costs no new edge in either closure.
+ */
+export const WORKER_PROFILE_FLAG = '--profile';
+
+/** The wire form of a binding on the worker's command line: `<provider>/<dtype>`. */
+export function formatProfileBinding(binding: ProfileBinding): string {
+  return `${binding.executionProvider}/${binding.dtype}`;
+}
+
+/**
+ * Parse `<provider>/<dtype>` into a **tabled** binding, or `null`.
+ *
+ * Total and exact, with no normalization. Case is significant because the table's spellings
+ * are the ones that reach the compared core's `executionProvider`/`dtype` fields: accepting
+ * `CPU/Q8` would let two spellings name one binding and put the wrong one into a canonical
+ * string the client compares byte-for-byte.
+ *
+ * The tabled check is not redundant with the two union checks. `webgpu`/`q8` is two valid
+ * members and not a binding this broker accepts, and it is exactly the value a caller that
+ * resolved the dtype independently would produce — so this is the check that catches a
+ * resolution mistake rather than a typo.
+ */
+export function parseProfileBinding(value: string): ProfileBinding | null {
+  const parts = value.split('/');
+  if (parts.length !== 2) return null;
+  const [provider, dtype] = parts as [string, string];
+  if (provider !== 'cpu' && provider !== 'webgpu') return null;
+  if (dtype !== 'fp16' && dtype !== 'q8') return null;
+  if (!isValidProviderDtype(provider, dtype)) return null;
+  return { executionProvider: provider, dtype };
+}
+
+export function profileBindingsEqual(a: ProfileBinding, b: ProfileBinding): boolean {
+  return a.executionProvider === b.executionProvider && a.dtype === b.dtype;
+}
+
 /**
  * The binding's constant batch-composition characterization.
  *
@@ -377,6 +455,71 @@ export function resolveNativeInferenceBuild(startDirectory: string): NativeInfer
     arch,
     abi: applicable[0]!.abi,
   };
+}
+
+/* ------------------------------------------------------------------------- */
+/* Post-load runtime facts (§3.5.1 Rev-42 amendment; freeze row 4)            */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * What the worker publishes with READY: facts **bound to vectors, not compared pre-flight**.
+ *
+ * `hostLogicalProcessors` joins `nativeInferenceBuild` here rather than in the compared core,
+ * and §3.5.1 is explicit about why: it *"describes the realized host environment, not a
+ * requested session-option policy."* The core carries the **declared policy**
+ * (`intraOpNumThreads: { mode: 'runtime_default' }` on both bindings), and a client cannot
+ * know a host's processor count before it reaches that host — so putting it in the pre-flight
+ * string would make the guard unimplementable in exactly the way Rev 24's
+ * `webgpuRuntimeVersion` was.
+ *
+ * What it is *for*: `NUMBER_OF_PROCESSORS` is one of `launch.ts`'s six allowlisted keys and
+ * ORT's default intra-op thread count derives from it, so the spawned worker and the
+ * in-process baseline can differ on a fact neither declares. Freeze row 4 withdrew the
+ * explicit `intraOpNumThreads = 1` pin as over-formalization and replaced it with this:
+ * *"its influence is not silent … the parity arm compares the values exactly and records
+ * both. Missing, malformed, or unequal facts invalidate the parity arm."* Publishing the
+ * value makes a host-environment difference **visible** without pretending to control a
+ * hidden runtime default.
+ */
+export interface WorkerRuntimeFacts {
+  readonly nativeInferenceBuild: NativeInferenceBuild;
+  /** The process-visible `NUMBER_OF_PROCESSORS`, as a positive integer. */
+  readonly hostLogicalProcessors: number;
+}
+
+/**
+ * The strict predicate both sides use for {@link WorkerRuntimeFacts.hostLogicalProcessors}.
+ *
+ * `Number.isInteger` alone would accept `0` and negatives; `> 0` alone would accept `2.5` and
+ * `Infinity`. A processor count is a positive integer or it is not the fact, and the two
+ * halves reject different things — which is why both are here rather than one standing in for
+ * the other.
+ */
+export function isPositiveInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0;
+}
+
+/**
+ * Read the process-visible logical-processor count, or `null`.
+ *
+ * **`null` rather than a fallback, and the distinction is the point.** `os.cpus().length` and
+ * `os.availableParallelism()` are *different facts* about the same machine: they read the OS,
+ * while ORT's default derives from the **environment variable**, which `launch.ts` allowlists
+ * precisely so the child sees the parent's value. Substituting one for the other would
+ * publish a number under the name of a fact it is not, and the parity arm comparing two such
+ * numbers could agree while the value ORT actually used differed. Absence is not zero and is
+ * not a neighbouring measurement.
+ *
+ * `Number.parseInt` is deliberately **not** used: it accepts `"8cores"` and `"8.9"` and
+ * yields `8` for both. The exact-digits guard is what makes a malformed value malformed.
+ */
+export function readHostLogicalProcessors(
+  source: Readonly<Record<string, string | undefined>> = process.env,
+): number | null {
+  const raw = source.NUMBER_OF_PROCESSORS;
+  if (typeof raw !== 'string' || !/^[0-9]+$/.test(raw)) return null;
+  const parsed = Number(raw);
+  return isPositiveInteger(parsed) ? parsed : null;
 }
 
 /** Read a dependency version from a package manifest without resolving the package. */
