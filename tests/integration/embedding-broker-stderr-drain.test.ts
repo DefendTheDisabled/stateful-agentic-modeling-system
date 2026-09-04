@@ -32,6 +32,14 @@
  * nothing reports it. **The drain's warrant is that, plus row 18's count; it is not a deadlock
  * remedy, and this file does not claim one.**
  *
+ * **That RSS table is a recorded observation and is no longer what §3 asserts on.** RSS
+ * samples the whole process, so a full-suite run moves it more than the effect does, and the
+ * arm failed inside one at ~500 s with the property intact. §3 now measures the same
+ * mechanism in **bytes** — how many are still readable from the child's stderr after the
+ * child has exited — which is exact, scales with the input, and is indifferent to host load.
+ * See the note above `measureBurst` for why, and for the two instruments the change did not
+ * use.
+ *
  * ## Why there is no "dispatch in flight" arm on the fake rig
  *
  * A fake child's stdout and stderr are independent JavaScript streams, so "the flood did not
@@ -355,34 +363,65 @@ describe('CP-063 freeze row 18 — a real 8 MiB stderr burst through the landed 
 /* ========================================================================= */
 
 /**
- * Spawn the burst fixture directly and measure this process while it runs.
+ * ## Why this measures BYTES and no longer measures RSS
  *
- * Direct rather than through the host, because the claim is about the difference a reader
- * makes to the *parent's* memory, and the host would add its own allocations to both arms.
+ * The first version of these arms compared `process.memoryUsage.rss()` growth between a
+ * draining and a non-draining parent (+121 MB vs +25 MB at 64 MiB; +557 MB at 256 MiB — the
+ * table in this file's header, which stands as the corroborating observation). Those numbers
+ * are real, and **RSS is the wrong instrument to gate a suite on**: it samples the whole
+ * process, so under a full-suite run another file's allocations and the GC's timing move it
+ * more than the effect does. The arm duly failed inside a full run at ~500 s while the
+ * property it names was intact. *A load-sensitive instrument is not an instrument.*
+ *
+ * The replacement measures the mechanism directly, in bytes:
+ *
+ * - **`consumedDuringRun`** — bytes a reader took off the pipe while the child ran.
+ * - **`retainedAfterExit`** — bytes still readable from the child's stderr **after the child
+ *   has exited**. With no reader attached during the run, this *is* the parent-side
+ *   retention: the writer is gone, so anything still readable is held in this process.
+ *
+ * Both are exact integer counts of the same fixed volume the fixture writes. Neither moves
+ * with host load, GC, or what any other test file is doing.
+ *
+ * ### The two instruments the brief suggested, and why neither is used
+ *
+ * - **`readableLength`** does not exist here. `Bun.spawn`'s `stderr` is a web
+ *   `ReadableStream`, not a Node `Readable`; measured on Bun 1.3.14, `'readableLength' in
+ *   child.stderr` is `false` and the prototype carries only `{blob, bytes, cancel, getReader,
+ *   json, locked, pipeThrough, pipeTo, tee, text, values}`.
+ * - **The host's own counter** saturates at `WORKER_STDERR_COUNT_CAP_BYTES` (1 MiB) by
+ *   design, so it cannot express 64 MiB of pending bytes. It is the right instrument for
+ *   §1–§2's claims and the wrong one for this.
+ *
+ * ### "The pre-change host" is reconstructed HERE, not behind a production switch
+ *
+ * `drainStderr: false` is that reconstruction: a parent that pipes the child's stderr and
+ * never reads it, which is exactly what `worker-host.ts` did before the drain landed. It is
+ * built in the test rather than as a production seam because a source-level "disable the
+ * drain" switch is a code path that must never be taken in production — a mechanism no need
+ * warrants, added to make a test convenient.
  */
 async function measureBurst(totalBytes: number, drainStderr: boolean): Promise<{
-  markerSeen: boolean; rssGrowthMB: number; stderrBytes: number; elapsedMs: number;
+  markerSeen: boolean; consumedDuringRun: number; retainedAfterExit: number | null;
+  exitCode: number | null; elapsedMs: number;
 }> {
-  Bun.gc(true);
-  await new Promise((r) => { setTimeout(r, 150); });
-  const rss0 = process.memoryUsage.rss();
   const t0 = Date.now();
-
   const child = Bun.spawn([process.execPath, BURST_FIXTURE, String(totalBytes)], {
     cwd: PACKAGE_ROOT,
     env: buildCurrentIsolatedChildEnvironment({ SAMS_DEBUG: '' }) as Record<string, string>,
     stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
   });
 
-  let stderrBytes = 0;
+  let consumedDuringRun = 0;
+  let liveDrain: Promise<void> | null = null;
   if (drainStderr) {
-    void (async () => {
-      const r = child.stderr.getReader();
+    const r = child.stderr.getReader();
+    liveDrain = (async () => {
       try {
         for (;;) {
           const { done, value } = await r.read();
           if (done) break;
-          if (value !== undefined) stderrBytes += value.byteLength;
+          if (value !== undefined) consumedDuringRun += value.byteLength;
         }
       } catch { /* closed */ }
     })();
@@ -403,46 +442,96 @@ async function measureBurst(totalBytes: number, drainStderr: boolean): Promise<{
     } catch { /* closed */ }
   })();
 
-  await Promise.race([readMarker, new Promise((r) => { setTimeout(r, 20_000); })]);
-  const rssGrowthMB = Math.round((process.memoryUsage.rss() - rss0) / MB);
+  // Bounded, so a genuinely wedged writer ends this arm with `markerSeen === false` rather
+  // than by test timeout — the difference between a measurement and a hang.
+  const bounded = <T>(p: Promise<T>): Promise<T | 'timeout'> =>
+    Promise.race([p, new Promise<'timeout'>((r) => { setTimeout(() => { r('timeout'); }, 30_000); })]);
+
+  await bounded(readMarker);
+  const exit = await bounded(child.exited);
+  if (liveDrain) await bounded(liveDrain);
+
+  // Only meaningful for the undrained arm: the drained arm's reader already ran the stream to
+  // `done`, so a second read would be asserting on a stream it emptied itself. Reported as
+  // `null` rather than as a `0` that establishes nothing.
+  let retainedAfterExit: number | null = null;
+  if (!drainStderr) {
+    retainedAfterExit = 0;
+    const r = child.stderr.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await r.read();
+        if (done) break;
+        if (value !== undefined) retainedAfterExit += value.byteLength;
+      }
+    } catch { /* closed */ }
+  }
+
   const elapsedMs = Date.now() - t0;
   try { child.kill(); } catch { /* gone */ }
-  return { markerSeen, rssGrowthMB, stderrBytes, elapsedMs };
+  return {
+    markerSeen, consumedDuringRun, retainedAfterExit,
+    exitCode: exit === 'timeout' ? null : exit, elapsedMs,
+  };
 }
+
+/** An upper bound on any plausible Windows anonymous-pipe buffer. The real default is 4 KiB
+ *  and Bun requests 64 KiB; 1 MiB is generous by more than an order of magnitude, and it is
+ *  what separates "the kernel held it" from "this process held it". */
+const OS_PIPE_CAPACITY_UPPER_BOUND = 1 * MB;
 
 describe('CP-063 freeze row 18 — what an UNDRAINED pipe actually does here', () => {
   test('FINDING: it does not deadlock — the writer completes and reaches stdout', async () => {
     // Recorded as a measurement, because row 18 asserts the opposite hazard and a burst test
-    // that quietly failed to reproduce it would leave the row looking discharged.
+    // that quietly failed to reproduce it would leave the row looking discharged. The row's
+    // rationale is restated around parent-side buffering, which is what the arms below
+    // establish; the deadlock premise is FALSE on this platform and stays recorded as false.
     const undrained = await measureBurst(8 * MB, false);
     expect(undrained.markerSeen).toBe(true);
-    expect(undrained.elapsedMs).toBeLessThan(20_000);
-  }, 60_000);
+    expect(undrained.exitCode).toBe(0);
+  }, 120_000);
 
-  test('DEFECT + CONFUSABLE NEGATIVE: the unread bytes accumulate in the parent', async () => {
+  test('DEFECT: the unread bytes are held in the PARENT — measured in bytes, not RSS', async () => {
     // Same fixture, same byte count, same spawn. The only difference between the two arms is
     // whether this process reads the pipe — which is exactly the change the drain makes.
     const undrained = await measureBurst(64 * MB, false);
     const drained = await measureBurst(64 * MB, true);
 
-    // The drained arm is also the instrument's calibration: it proves the fixture really did
-    // write 64 MiB, so the undrained arm's growth is buffered stderr rather than noise.
-    expect(drained.stderrBytes).toBe(64 * MB);
-    expect(undrained.stderrBytes).toBe(0);
+    // CALIBRATION, and it replaces the old degeneracy guard. The drained arm's exact count is
+    // what proves the fixture really wrote 64 MiB; without it, "the undrained arm retained
+    // 64 MiB" could be an artefact of a fixture that wrote nothing and a reader that hung.
+    expect(drained.consumedDuringRun).toBe(64 * MB);
+    expect(undrained.consumedDuringRun).toBe(0);
     expect(undrained.markerSeen && drained.markerSeen).toBe(true);
 
-    // DEGENERACY GUARD. RSS is a noisy instrument, and an arm that passed because *neither*
-    // number moved would establish nothing while looking green. Measured: +121 MB undrained
-    // vs +25 MB drained at this volume, so the margin here is wide.
-    if (undrained.rssGrowthMB < 10 && drained.rssGrowthMB < 10) {
-      throw new Error(
-        `RSS instrument did not track either arm (undrained=${undrained.rssGrowthMB} MB, `
-        + `drained=${drained.rssGrowthMB} MB); the comparison below would be vacuous`);
-    }
+    // THE DISCRIMINATOR. Every byte the child wrote is still readable from this process after
+    // the child is gone — so this process is where they were. Exact, so a partial or
+    // double-counted drain fails rather than "still grows".
+    expect(undrained.retainedAfterExit).toBe(64 * MB);
+    expect(drained.retainedAfterExit).toBeNull();
 
-    expect({
-      undrainedGrewSubstantially: undrained.rssGrowthMB > 40,
-      undrainedExceedsDrained: undrained.rssGrowthMB > drained.rssGrowthMB * 2,
-    }).toEqual({ undrainedGrewSubstantially: true, undrainedExceedsDrained: true });
-  }, 120_000);
+    // WHY THAT IS NOT SATISFIED BY THE KERNEL PIPE, which is the one competing explanation.
+    // If the bytes had sat in the OS pipe rather than in this process, the pipe would have
+    // filled at ~64 KiB and the writer would have blocked — `markerSeen` above would be false.
+    // Retention here is ~1,024x any plausible pipe capacity, with the writer never blocked.
+    expect(undrained.retainedAfterExit!).toBeGreaterThan(OS_PIPE_CAPACITY_UPPER_BOUND * 8);
+  }, 180_000);
+
+  test('DEFECT: parent-side retention is UNBOUNDED — it scales with what the child writes', async () => {
+    // The word row 18's restated rationale turns on. A fixed-size parent buffer would cap; a
+    // buffer that grows with the writer is the failure mode a supervisor holding a model
+    // across §4.9's idle window cannot tolerate, precisely because nothing reports it.
+    const small = await measureBurst(8 * MB, false);
+    const large = await measureBurst(64 * MB, false);
+
+    expect(small.retainedAfterExit).toBe(8 * MB);
+    expect(large.retainedAfterExit).toBe(64 * MB);
+
+    // Exact 8x, from an 8x input. CONFUSABLE NEGATIVE: a parent that capped its buffering —
+    // at the OS pipe, at a high-water mark, anywhere — would return the same number twice, and
+    // the ratio assertion is what distinguishes that from unbounded growth. A ratio is also
+    // what makes this load-insensitive: both counts are exact, so the quotient is exact.
+    expect(large.retainedAfterExit! / small.retainedAfterExit!).toBe(8);
+    expect(large.markerSeen && small.markerSeen).toBe(true);
+  }, 180_000);
 });
