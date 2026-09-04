@@ -927,6 +927,10 @@ function stubWorker(
     generation: () => GENERATION,
     executionProfile: () => PROFILE,
     runtimeFacts: () => ({ nativeInferenceBuild: { resolution: 'manifest_resolved' } }),
+    // CPU stub: §4.10's replacement gate returns at its first line, so this arm keeps
+    // asserting the ordinary bounded rule unchanged by the GPU posture work.
+    executionProvider: () => 'cpu' as const,
+    blockGpuProfile: () => { /* unreachable on a CPU stub */ },
     // This stub reports its state directly and owns no process, so there is nothing to
     // start. Resolving immediately is the honest implementation rather than a stub of one:
     // these arms exist to drive admission and the account chain with NO model process.

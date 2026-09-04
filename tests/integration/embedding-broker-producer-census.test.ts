@@ -249,6 +249,10 @@ function stubWorker(dispatched: Array<{ texts: string[]; kind: string }>): Worke
     generation: () => GENERATION,
     executionProfile: () => PROFILE,
     runtimeFacts: () => ({ nativeInferenceBuild: { resolution: 'manifest_resolved' } }),
+    // CPU stub: §4.10's replacement gate returns at its first line, so the census arms keep
+    // asserting the ordinary bounded rule unchanged by the GPU posture work.
+    executionProvider: () => 'cpu' as const,
+    blockGpuProfile: () => { /* unreachable on a CPU stub */ },
     // Nothing to start: this stub reports `ready` and owns no process. The census arms
     // exercise §2.4's producers against a live verifier with no model process at all.
     ensureStarted: async () => { /* already 'ready' */ },

@@ -264,6 +264,9 @@ export const DIAGNOSTICS_EVENTS = [
   'worker_failed',
   'worker_replacement_started',
   'worker_start_failed',
+  'gpu_replacement_retried',
+  'gpu_posture_latched',
+  'gpu_replacement_refused',
   'generation_pair_retained',
   'worker_unavailable',
   // WorkerHostDiagnostic

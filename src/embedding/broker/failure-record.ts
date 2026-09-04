@@ -80,7 +80,13 @@ export const ENDPOINT_FILE = 'endpoint';
 export type ExitClass = 'idle' | 'failure_bound_reached' | 'gpu_context_lost';
 const EXIT_CLASSES: readonly ExitClass[] = ['idle', 'failure_bound_reached', 'gpu_context_lost'];
 
-/** §4.11.6: absent or unreadable means `blocked` while B2 is undischarged. */
+/**
+ * §4.11.6's GPU posture.
+ *
+ * **Unreadable means `blocked`; absent means whatever {@link initialGenerations} says.** Those
+ * were one rule while B2 was undischarged and both resolved `blocked`; B2's 2026-09-04
+ * measurement separated them. Corruption still fails closed — see `initialGenerations`.
+ */
 export type GpuPosture = 'blocked' | 'allowed';
 const GPU_POSTURES: readonly GpuPosture[] = ['blocked', 'allowed'];
 
@@ -281,10 +287,39 @@ export function writeGenerations(dir: string, record: GenerationsRecord): void {
 /**
  * The starting record for a runtime directory that has none.
  *
- * `gpuPosture` starts `blocked`: §4.11.6 requires that until B2 returns a calibrated PASS,
- * and "absent means blocked" has to be the *initial* value too, not only the read-failure
- * fallback — otherwise the very first election on a fresh machine would be permitted a GPU
- * worker with no user action.
+ * ## `gpuPosture` starts `allowed`, and this is the B2 switch
+ *
+ * It started `blocked` because §4.11.6 required that *"until B2 returns a calibrated PASS"* —
+ * a fresh machine must not be permitted a GPU worker by the mere absence of a record while
+ * it was unknown whether GPU memory is released when the worker process dies.
+ *
+ * **B2 answered that question by measurement on 2026-09-04.** The user retired the frozen
+ * decision procedure as disproportionate to the single switch it governs, and B2 was run as a
+ * plain observation instead: total used GPU memory before the worker runs, during, and after
+ * the custody kill. Three trials and a confusable-negative control (evidence
+ * `CP-063-stage-b-evidence.md` §B2, raw under `stage-b/raw/b2-plain/2026-09-04a/`). Against a
+ * ~655 MB allocation, used memory returned to within 9.5 MB of the pre-spawn baseline inside
+ * one 100 ms sampling tick of `terminate()` and stayed there for 120 s, in **all three**
+ * trials — including one killed mid-inference. The control, which imports the runtime but
+ * never constructs the pipeline, rose 0.0 MB, so the measured rise is attributable to the
+ * model rather than to the process. t1 brackets the release two-sided: its +3 ms post-kill
+ * sample still read +654.8 MB and the next at +100 ms read −0.4 MB, which is also what shows
+ * the post-kill reading is not vacuous.
+ *
+ * **What that licenses, exactly, and what it does not.** It licenses *automatic GPU worker
+ * replacement* — the one switch the user's frame decision assigned to B2. It does not bear on
+ * idle-exit VRAM release, CPU fallback after device loss, custody, or the singleton, none of
+ * which depend on it. Evidence on this platform/profile licenses no other (§4.10).
+ *
+ * **`allowed` here is the FRESH-RECORD value, not a read-failure fallback**, and the two must
+ * not be conflated again. A *malformed* record still resolves `blocked` at every read site: a
+ * corrupt record is exactly what a latched `blocked` looks like after corruption, so reading
+ * permission out of it would let the latch clear itself. `election.ts` refuses a malformed
+ * record outright before the posture is consulted at all; `runSupervisor` splits `absent`
+ * (this value) from `malformed` (`blocked`) for the same reason.
+ *
+ * A `gpu_context_lost` prior generation still latches the record back to `blocked`
+ * ({@link reconcilePriorGeneration}), and that latch is untouched by this change.
  */
 export function initialGenerations(): GenerationsRecord {
   return {
@@ -293,7 +328,7 @@ export function initialGenerations(): GenerationsRecord {
     generationsClosed: 0,
     failureCount: 0,
     failureWindowStartedAtMs: null,
-    gpuPosture: 'blocked',
+    gpuPosture: 'allowed',
   };
 }
 

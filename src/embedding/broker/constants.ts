@@ -877,6 +877,23 @@ export const MAX_PRE_HANDSHAKE_CONNECTIONS = 16;
 export const WORKER_REPLACEMENT_BOUND = 3;
 
 /**
+ * §4.10's GPU retry allowance: how many times a **GPU** worker's death may be replaced on the
+ * GPU within {@link CROSS_GENERATION_FAILURE_WINDOW_MS} before the posture latches to CPU.
+ *
+ * The value is normative rather than provisional. §4.10: *"replace the dead worker and permit
+ * **one GPU retry in the configured failure window**. A second device loss in that window
+ * records blocked GPU posture and starts CPU/q8 instead."* It is named rather than written as
+ * a bare `1` in the comparison because the bare form does not say **what** is counted — GPU
+ * deaths, not replacement attempts — nor over what window, and those are the two things a
+ * reader of that expression would otherwise have to reconstruct.
+ *
+ * It is **not** {@link WORKER_REPLACEMENT_BOUND} and does not replace it. That bound limits
+ * how many replacement *attempts* one episode makes, on either provider; this one decides
+ * which provider those attempts use. Both apply, and the total GPU exposure is the smaller.
+ */
+export const GPU_REPLACEMENT_RETRY_ALLOWANCE = 1;
+
+/**
  * PROVISIONAL (§4.9, §4.11.5). How long a **retiring** supervisor waits for the election lease
  * before it gives up and leaves its generation pair in place.
  *

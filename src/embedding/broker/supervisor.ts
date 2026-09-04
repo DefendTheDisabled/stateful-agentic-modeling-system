@@ -71,6 +71,7 @@ import { randomUUID } from 'node:crypto';
 
 import type { ChannelAdapter, RestrictedEndpoint } from './adapter.js';
 import {
+  CROSS_GENERATION_FAILURE_WINDOW_MS,
   EXIT_SUPERVISOR_CLEAN,
   EXIT_SUPERVISOR_START_REFUSED,
   EXIT_TERMINAL_GUARD,
@@ -78,6 +79,7 @@ import {
   EXIT_WORKER_CLEAN,
   EXIT_WORKER_FATAL,
   EXIT_WORKER_PROTOCOL,
+  GPU_REPLACEMENT_RETRY_ALLOWANCE,
   HANDSHAKE_DEADLINE_MS,
   MAX_PRE_HANDSHAKE_CONNECTIONS,
   QUEUE_FOREGROUND_RESERVATION,
@@ -103,6 +105,7 @@ import type { ComparedCore, ExecutionProvider } from './execution-profile.js';
 import {
   ENDPOINT_FILE,
   TOKEN_FILE,
+  initialGenerations,
   readGenerations,
   readToken,
   removeGenerationPairIfMatches,
@@ -197,6 +200,24 @@ export interface WorkerHost {
    * inside a dispatch.
    */
   ensureStarted(): Promise<void>;
+  /**
+   * The execution provider the host's **next** start will request (§4.10, §4.11.6).
+   *
+   * On the interface because §4.10's replacement gate must know whether the worker that just
+   * died was a GPU worker, and the host is the only thing that knows what it launched. It
+   * reports live intent rather than construction-time config, so a gate that has already
+   * latched CPU reads CPU and cannot re-enter the GPU branch.
+   */
+  executionProvider(): ExecutionProvider;
+  /**
+   * §4.10 / §4.11.6: forbid this host from launching a GPU binding again.
+   *
+   * One-way and idempotent. The reset §4.10 names — *"until the existing explicit
+   * user/operator posture reset"* — is a new supervisor reading a fresh `R/generations`, not
+   * an unblock method here; offering one would create a second route to a GPU start that no
+   * durable record gates.
+   */
+  blockGpuProfile(): void;
   dispatch(params: {
     readonly texts: readonly string[];
     readonly kind: RequestKind;
@@ -283,6 +304,30 @@ export type SupervisorDiagnostic =
    */
   | 'worker_start_failed'
   /**
+   * §4.10: a GPU worker died and its replacement was started **on the GPU** — the one retry
+   * the user's repair ruling permits inside the failure window.
+   */
+  | 'gpu_replacement_retried'
+  /**
+   * §4.10: a **second** GPU worker death inside the failure window. The posture is latched
+   * shut, this host starts CPU from here on, and the teardown records `gpu_context_lost` so
+   * the latch survives into the next generation.
+   *
+   * Distinct from {@link gpu_replacement_refused} because only this one *changes* durable
+   * state — an operator reading the record needs to tell "we just decided to stop using the
+   * GPU" from "we never had permission to."
+   */
+  | 'gpu_posture_latched'
+  /**
+   * §4.10 / §4.11.6: a GPU worker died while the posture read at start was already `blocked`
+   * — this supervisor was running GPU only because of an explicit user authorization. The
+   * replacement is CPU **immediately**, with no retry consumed: §4.11.6 authorizes a *start*,
+   * and extending that to automatic replacement after a death is exactly what *"subsequent
+   * automatic starts remain CPU until the existing explicit user/operator posture reset"*
+   * forbids. Nothing durable is written — the record already says `blocked`.
+   */
+  | 'gpu_replacement_refused'
+  /**
    * §4.9 / §4.11.5: the retiring supervisor could not acquire the election lease within its
    * bound, so it left its generation pair in place rather than removing it unserialized.
    *
@@ -342,6 +387,30 @@ export interface SupervisorConfig {
    * enforcers.
    */
   readonly replacementBound?: number;
+  /**
+   * §4.11.6's posture **as this supervisor read it at start**, from `R/generations`.
+   *
+   * Carried in rather than re-read because `R/generations` is written by the election-lock
+   * holder and this process does not hold that lock — {@link runSupervisor} reads it once,
+   * before anything is started, and the *same* value must decide both the start gate and
+   * §4.10's replacement gate. Two reads could disagree across a rotation, and they would
+   * disagree in the direction that matters: a replacement permitted on a posture the start was
+   * refused under.
+   *
+   * Defaults to `'blocked'` when absent, which is the fail-closed reading and makes a
+   * composition that forgets it strictly more conservative rather than less.
+   */
+  readonly gpuPostureAtStart?: GpuPosture;
+  /**
+   * §4.10's *"configured failure window"* for the GPU retry allowance. Defaults to
+   * {@link CROSS_GENERATION_FAILURE_WINDOW_MS} — the same window §4.11.5 counts unclean
+   * generations over, because §4.10 names that window rather than introducing a second one.
+   *
+   * Exposed so an arm can drive the window's **expiry** branch without waiting ten minutes. A
+   * window that could never expire would make the count's reset unreachable and asserted by
+   * nothing.
+   */
+  readonly gpuRetryWindowMs?: number;
   readonly globalCap?: number;
   readonly foregroundReservation?: number;
   readonly perConnectionCap?: number;
@@ -476,6 +545,27 @@ export class Supervisor {
    * recoverable crash into a permanent unavailable condition.
    */
   private reaping = false;
+
+  /* ---- §4.10's GPU retry allowance, counted per failure window ------------------------ */
+  //
+  // Counted **here** rather than in `R/generations` because that file has exactly one writer —
+  // the election-lock holder (§4.11.5) — and this process does not hold that lock. What
+  // survives this supervisor is {@link gpuPostureLatched}, published through the
+  // `supervisor-exit` marker; the count itself is episode-scoped and does not need to.
+
+  /** GPU-worker deaths observed inside the current window. */
+  private gpuDeathsInWindow = 0;
+  /** When that window opened, or `null` if no GPU death has been observed yet. */
+  private gpuWindowStartedAtMs: number | null = null;
+  /**
+   * Set once a second GPU death inside the window has latched the posture shut.
+   *
+   * Read by {@link durableExitClass} so the teardown writes `gpu_context_lost` and the latch
+   * reaches the next elector. It is deliberately **not** an {@link UnavailableCondition}: the
+   * supervisor keeps serving, on CPU. §4.10's remedy for repeated GPU death is a changed
+   * provider, not an outage.
+   */
+  private gpuPostureLatched = false;
 
   /**
    * §4.10 / §4.11.6 — why this supervisor is not serving, when that outlives the window above.
@@ -1097,15 +1187,23 @@ export class Supervisor {
    * `failure_bound_reached` record, written by the composition root when this resolves
    * {@link whenTerminal}.
    *
-   * **§4.10's GPU-posture condition on replacement is not evaluated here, and that is exact
-   * rather than an omission.** The posture gate runs at the supervisor's own start
-   * ({@link runSupervisor}), and Stage A starts exactly one profile: `worker.ts` constructs
-   * `new NomicEmbeddingProvider('cpu')`. So every worker that can die here died on a CPU
-   * profile, which §4.10 replaces *"under the ordinary bounded rule"*. A Stage-B build that
-   * can start a GPU profile must gate this call too; recorded for Rev 39 rather than
-   * pre-built against a profile that cannot occur.
+   * **§4.10's GPU-posture condition on replacement IS evaluated here**, in
+   * {@link decideReplacementPosture}, which runs before the first attempt.
+   *
+   * Through Rev 43 it was not, and that was exact rather than an omission: Stage A started
+   * exactly one profile — `worker.ts` constructed `new NomicEmbeddingProvider('cpu')` — so
+   * every worker that could die here had died on a CPU profile, which §4.10 replaces *"under
+   * the ordinary bounded rule"*. The note left here said a Stage-B build that can start a GPU
+   * profile *"must gate this call too"*.
+   *
+   * **B1 built that profile and B2 permitted it, so the gate came due.** The worker now takes
+   * `--profile <provider>/<dtype>` and the host resolves the binding from a provider it holds,
+   * so without this gate a crashed GPU worker would retry on the GPU bounded only by
+   * {@link WORKER_REPLACEMENT_BOUND} — three GPU starts where §4.10 allows one.
    */
   private async startReplacement(): Promise<void> {
+    this.decideReplacementPosture();
+
     // §4.10's bound, counted here as **attempts**. Until pass 17 this method made exactly one
     // attempt and mapped *every* failure to `failure_bound_reached` — so a single transient
     // start failure wrote the record §4.11.5 reserves for an exhausted bound, saturating the
@@ -1138,6 +1236,73 @@ export class Supervisor {
     // unavailable condition, and exits."* Reached only with the bound exhausted, which is
     // exactly what §4.11.5's `failure_bound_reached` record asserts to the next elector.
     this.publishUnavailable('failure_bound_reached');
+  }
+
+  /**
+   * §4.10's GPU-posture condition on replacement — decide which provider the replacement uses.
+   *
+   * Runs **once per death episode**, not once per attempt: {@link startReplacement} is reached
+   * once from {@link reapAndReplace}, and the bound's attempts all inherit this decision. The
+   * host holds the resulting provider ({@link WorkerHost.blockGpuProfile}), so a `dispatch`
+   * that races the replacement cannot start the other one.
+   *
+   * ## The three arms, and what discriminates them
+   *
+   * | Condition | Replacement | Durable consequence |
+   * |---|---|---|
+   * | the dead worker was not a GPU worker | unchanged — ordinary bounded rule | none |
+   * | posture at start was already `blocked` | CPU immediately, **no retry consumed** | none; the record already says `blocked` |
+   * | first GPU death in the window | **GPU** — §4.10's one retry | none |
+   * | second GPU death in the window | CPU, posture latched | `gpu_context_lost` at teardown |
+   *
+   * The `blocked`-at-start arm is reachable only through §4.11.6's explicit authorization
+   * (`userAuthorizedGpu`), which is what let a GPU worker start under a blocked posture at
+   * all. That authorization is a permission to **start**; §4.10 requires that *"subsequent
+   * automatic starts remain CPU until the existing explicit user/operator posture reset"*, and
+   * a reset is a new supervisor reading a fresh record — not this process deciding it still
+   * has permission. Consuming a retry there would spend the allowance a posture already spent.
+   *
+   * ## Where this DIVERGES from §4.10's literal text, stated because it does
+   *
+   * §4.10 counts *"a second **device loss** in that window"*. This counts a second GPU-worker
+   * **death** of any cause. The reason is that the supervisor cannot reliably tell them apart
+   * at this point: device loss reaches here as an ordinary verified death, and the exit class
+   * that would distinguish it (`terminal_guard`) covers every CP-062 terminal-realm condition,
+   * not device loss alone. Counting all GPU deaths is strictly the **more conservative**
+   * reading — it permits fewer automatic GPU starts than the literal text, never more — so the
+   * divergence cannot license anything §4.10 withholds. It is recorded in the evidence rather
+   * than left for a reader to discover from the code.
+   */
+  private decideReplacementPosture(): void {
+    // The host's live intent, not this supervisor's config: after a latch they differ, and the
+    // host is the thing that will actually launch. One reading, from the one owner.
+    if (this.deps.worker.executionProvider() !== 'webgpu') return;
+
+    if ((this.config.gpuPostureAtStart ?? 'blocked') === 'blocked') {
+      this.deps.worker.blockGpuProfile();
+      this.emit('gpu_replacement_refused', null);
+      return;
+    }
+
+    // Windowed, never cumulative-forever — the same discipline, and the same window, that
+    // `reconcilePriorGeneration` applies to `failureCount` (§4.11.5). A count that never reset
+    // would make a GPU death an hour ago spend the allowance for one today.
+    const now = this.deps.nowMs();
+    const windowMs = this.config.gpuRetryWindowMs ?? CROSS_GENERATION_FAILURE_WINDOW_MS;
+    if (this.gpuWindowStartedAtMs === null || now - this.gpuWindowStartedAtMs > windowMs) {
+      this.gpuWindowStartedAtMs = now;
+      this.gpuDeathsInWindow = 0;
+    }
+    this.gpuDeathsInWindow += 1;
+
+    if (this.gpuDeathsInWindow > GPU_REPLACEMENT_RETRY_ALLOWANCE) {
+      this.gpuPostureLatched = true;
+      this.deps.worker.blockGpuProfile();
+      this.emit('gpu_posture_latched', null);
+      return;
+    }
+
+    this.emit('gpu_replacement_retried', null);
   }
 
   /**
@@ -1174,6 +1339,41 @@ export class Supervisor {
   /** §4.10's *"and exits"*: the exit class §4.11.5's record must carry, or null. */
   terminalCondition(): ExitClass | null {
     return this.terminalExitClass;
+  }
+
+  /**
+   * The class the `supervisor-exit` marker must carry at teardown — **terminal or not**.
+   *
+   * {@link terminalCondition} answers a different question: *does this supervisor exit?* It
+   * gates {@link whenTerminal} and must stay null for a supervisor that latched the GPU
+   * posture and kept serving on CPU. But §4.10 requires that latch to be **recorded**, and the
+   * only channel from a live supervisor to `R/generations` is this marker: the next elector's
+   * `reconcilePriorGeneration` maps `gpu_context_lost` to `gpuPosture: 'blocked'` *without
+   * counting a failure*, which is exactly the consequence §4.11.5 assigns that class.
+   *
+   * **Precedence: `failure_bound_reached` wins.** The record carries one class, and that one
+   * saturates the failure window and holds election for the cooldown — a strictly stronger
+   * protection than the posture latch, so losing the latch is the safer way to lose one.
+   *
+   * ### Two residuals, stated rather than left to be found
+   *
+   * 1. **A supervisor that exhausts the bound loses the latch.** After the cooldown, a fresh
+   *    supervisor reads posture `allowed` and may start GPU again — §4.10's *"subsequent
+   *    automatic starts remain CPU"* does not survive that composite. Carrying both classes
+   *    needs a second field in a schema whose vocabulary §4.11.5 closes, which is a CP change
+   *    rather than an implementation choice.
+   * 2. **A supervisor that is killed loses the latch**, because no marker is written at all
+   *    and the next elector classifies the generation `unclean`. That is inherent to a record
+   *    published at teardown; writing it eagerly at the latch would trade it for a worse
+   *    failure — an unclean death misclassified as `gpu_context_lost`, which costs §4.11.5 a
+   *    failure count it is owed.
+   *
+   * Both leave the system starting GPU again after a fresh election, which is the pre-latch
+   * behaviour rather than a new hazard, and §4.10's three-attempt bound still applies there.
+   */
+  durableExitClass(): ExitClass | null {
+    if (this.terminalExitClass !== null) return this.terminalExitClass;
+    return this.gpuPostureLatched ? 'gpu_context_lost' : null;
   }
 
   /** Resolves once {@link terminalCondition} is set. Never rejects; may never resolve. */
@@ -1505,6 +1705,16 @@ export interface RunSupervisorOptions {
   /** §4.11.6's escape: *"without explicit user or operator action."* Absent means blocked. */
   readonly userAuthorizedGpu?: boolean;
   /**
+   * §4.10's failure window for the GPU retry allowance, forwarded to
+   * {@link SupervisorConfig.gpuRetryWindowMs}. Defaults to
+   * {@link CROSS_GENERATION_FAILURE_WINDOW_MS}.
+   *
+   * Exposed for the same reason `replacementBound` is: the window's **expiry** branch is
+   * otherwise undrivable inside a test's patience, and a branch no arm can reach is asserted
+   * by nothing.
+   */
+  readonly gpuRetryWindowMs?: number;
+  /**
    * §4.8 step 4's environment for the worker child.
    *
    * Production leaves this undefined and `launch.ts`'s allowlist applies, with
@@ -1606,15 +1816,27 @@ export async function runSupervisor(
   // reconciled record before spawning. Calling `reconcilePriorGeneration` here would have a
   // non-holder re-classify and rewrite the file, racing the next elector.
   //
-  // Absent or unreadable resolves to `blocked`, the same fail-closed reading `election.ts`
-  // applies and the same value `initialGenerations()` starts from — §4.11.6 requires that
-  // until B2 returns a calibrated PASS, so a fresh machine may not be permitted a GPU worker
-  // by the mere absence of a record.
+  // **`absent` and `malformed` are resolved separately, and B2 is why.** They were one branch
+  // while both answered `blocked`; `initialGenerations()` now starts `allowed` on the strength
+  // of B2's measurement, so collapsing them would make a fresh runtime directory answer
+  // `blocked` here while `election.ts` — which takes its absent case from
+  // `initialGenerations()` directly (`election.ts:681-683`) — answered `allowed`. The elector
+  // would issue for a GPU request and the supervisor it spawned would refuse to start one:
+  // GPU permanently unreachable on a fresh machine, by a disagreement between two readings of
+  // one rule.
+  //
+  //   - `ok`       — the record's own value, latched `blocked` by any prior `gpu_context_lost`.
+  //   - `absent`   — `initialGenerations()`, the SAME source `election.ts` uses. One rule.
+  //   - `malformed`— `blocked`, fail-closed. A corrupt record is what a latched `blocked` looks
+  //                  like after corruption, so reading permission out of it would let the latch
+  //                  clear itself. (`election.ts` refuses a malformed record outright, earlier.)
   const provider: ExecutionProvider = options.executionProvider ?? 'cpu';
   const generationsRead = readGenerations(args.runtimeDirectory, options.verifyAcl);
   const posture: GpuPosture = generationsRead.status === 'ok'
     ? generationsRead.record.gpuPosture
-    : 'blocked';
+    : generationsRead.status === 'absent'
+      ? initialGenerations().gpuPosture
+      : 'blocked';
   const gpuRefused = provider === 'webgpu'
     && posture === 'blocked'
     && options.userAuthorizedGpu !== true;
@@ -1702,6 +1924,12 @@ export async function runSupervisor(
       endpoint: args.endpoint,
       buildIdentity: args.buildIdentity,
       replacementBound: options.replacementBound,
+      // **The same `posture` the start gate above read, not a second read.** §4.10's
+      // replacement gate and §4.11.6's start gate must decide on one value; re-reading
+      // `R/generations` here could observe a rotation between the two and permit a
+      // replacement under a posture the start was refused under.
+      gpuPostureAtStart: posture,
+      gpuRetryWindowMs: options.gpuRetryWindowMs,
     },
     {
       channel: platform.channel,
@@ -1820,7 +2048,12 @@ export async function runSupervisor(
   //    keys on this value, saturating the failure window for that class and treating `idle`
   //    as a normal shutdown that costs the bound nothing. Writing `idle` for a supervisor
   //    that stopped replacing is the exact inversion §4.11.5's vocabulary exists to prevent.
-  writeSupervisorExit(args.runtimeDirectory, supervisor.terminalCondition() ?? 'idle');
+  //
+  //    **`durableExitClass`, not `terminalCondition`.** A supervisor that latched the GPU
+  //    posture shut and went on serving on CPU has a class to record and no exit to report;
+  //    reading the terminal accessor here would write `idle` and silently drop the latch. See
+  //    {@link Supervisor.durableExitClass} for the precedence and its two residuals.
+  writeSupervisorExit(args.runtimeDirectory, supervisor.durableExitClass() ?? 'idle');
   // The last flush. `host.stop()` above has already fired `worker_exited`/`worker_stderr`, so
   // this adds the settled counters and the final availability reason rather than repeating
   // them — and it is the only flush that runs on the ORDINARY idle path, where nothing

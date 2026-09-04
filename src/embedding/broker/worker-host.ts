@@ -93,6 +93,8 @@ import {
   EXIT_TERMINAL_GUARD,
   EXIT_WORKER_CLEAN,
   SUPERVISOR_CUSTODY_DEADLINE_MS,
+  TREE_DEATH_VERIFICATION_MS,
+  TREE_DEATH_VERIFICATION_POLL_MS,
   TREE_TERMINATION_EXIT_CODE,
   WORKER_REPLACEMENT_BOUND,
   WORKER_STDERR_COUNT_CAP_BYTES,
@@ -100,6 +102,7 @@ import {
 import type {
   CustodyBackend,
   ProcessIdentity,
+  ProcessLiveness,
   TreeAddress,
   WorkerGenerationCustody,
 } from './custody-backend.js';
@@ -368,6 +371,17 @@ export interface WorkerHostConfig {
   /** §4.10's bounded replacement. Exceeding it publishes unavailable and stops replacing. */
   readonly replacementBound?: number;
   readonly custodyDeadlineMs?: number;
+  /**
+   * How long {@link BrokerWorkerHost.settledLiveness} retries an `unanswerable` liveness
+   * reading before returning it as the verdict. Defaults to
+   * {@link TREE_DEATH_VERIFICATION_MS}.
+   *
+   * Exposed so **both** branches are drivable inside a test's own patience: a subject that
+   * settles within the bound reaches `dead`, and one that never settles reaches
+   * `unanswerable` without a sixty-second wait. A bound that could only ever succeed would
+   * make the standing-`unanswerable` outcome unreachable and asserted by nothing.
+   */
+  readonly livenessVerificationMs?: number;
   /**
    * How long a channel close waits for `child.exited` before classifying the death
    * **unverified** (§4.10). Defaults to {@link EXIT_CLASSIFICATION_GRACE_MS}.
@@ -725,6 +739,7 @@ export class BrokerWorkerHost implements WorkerHost {
   constructor(config: WorkerHostConfig, deps: WorkerHostDependencies) {
     this.config = config;
     this.deps = deps;
+    this.effectiveProvider = config.executionProvider;
   }
 
   /* ----------------------------------------------------------------------- */
@@ -819,9 +834,102 @@ export class BrokerWorkerHost implements WorkerHost {
   private lastExit: number | null = null;
   private lastStderr: StderrCounters | null = null;
 
+  /**
+   * The provider the **next** start will request — one source of truth for what gets launched.
+   *
+   * Initialized from {@link WorkerHostConfig.executionProvider} and changed only by
+   * {@link blockGpuProfile}. It is mutable state on the host rather than a parameter threaded
+   * through `ensureStarted`, and that is the point: `startGeneration` is reached by **two**
+   * callers — the supervisor's replacement gate and `dispatch`'s own `ensureStarted` — and a
+   * parameter would leave the second one launching `config.executionProvider` after the gate
+   * had decided otherwise. That is not hypothetical: a dispatch racing `reapAndReplace` would
+   * start a GPU worker behind a posture the supervisor had just latched shut.
+   *
+   * The same discipline `runSupervisor` states at its posture gate, one level down: *"two
+   * readings can disagree only in the direction that matters — a gate that evaluated `webgpu`
+   * and a host that launched something else."*
+   */
+  private effectiveProvider: ExecutionProvider;
+
   /** `<provider>/<dtype>` as the last accepted READY resolved it. */
   lastReadyBinding(): string | null {
     return this.lastBinding;
+  }
+
+  /**
+   * The provider the next start will request (§4.10, §4.11.6).
+   *
+   * Read by the supervisor's replacement gate to decide whether the worker that just died was
+   * a GPU worker. It reports the host's **live** intent, not its construction-time config, so
+   * a gate that already latched CPU sees CPU and cannot re-enter the GPU branch.
+   */
+  executionProvider(): ExecutionProvider {
+    return this.effectiveProvider;
+  }
+
+  /**
+   * §4.10 / §4.11.6: this host may not launch a GPU binding again — subsequent starts use CPU.
+   *
+   * Idempotent, and one-way by construction: nothing restores `webgpu`. §4.10 requires that
+   * *"subsequent automatic starts remain CPU until the existing explicit user/operator posture
+   * reset"*, and the reset is a **new** supervisor reading a fresh `R/generations` — not a
+   * method on a live host. Offering an unblock here would be a second, in-process route to a
+   * GPU start that no durable record gates.
+   *
+   * A host constructed for CPU is unaffected; calling this on one is a no-op rather than an
+   * error, because the caller's question is "may GPU be used" and the answer is already no.
+   */
+  blockGpuProfile(): void {
+    this.effectiveProvider = 'cpu';
+  }
+
+  /**
+   * Read process liveness until it **settles**, or until the verification bound expires.
+   *
+   * Returns `'alive'` or `'dead'` as soon as either is read; `'unanswerable'` only when the
+   * bound expires with the question still unanswered; `null` when the backend reports a hard
+   * failure, which {@link CustodyBackend.isProcessAlive} defines as *"an identity this backend
+   * cannot interpret at all"* — not a transient, so it is not retried.
+   *
+   * **Why a loop rather than a reading.** `unanswerable` has two populations with opposite
+   * remedies, and one reading cannot tell them apart:
+   *
+   * - **Transient** — the subject was just terminated and this process still holds a handle,
+   *   so `OpenProcess` succeeds on a dying process and the two liveness APIs disagree. B2
+   *   measured ~29 ms / four readings for this (evidence §B2, `2026-09-04a`). It clears itself.
+   * - **Standing** — `ERROR_ACCESS_DENIED` or an identity this account cannot open. It does
+   *   not clear, and DD-10 correctly refuses the replacement.
+   *
+   * Waiting is what discriminates them, and §4.11.3 says to wait: *"never collapse uncertainty
+   * into death."* The bound is {@link TREE_DEATH_VERIFICATION_MS}, the same figure the tree's
+   * own death verification uses, because it answers the same question about the same
+   * population — and it is consumed **only** while the answer is genuinely unavailable, since
+   * both settled values return on the first reading that produces them.
+   *
+   * **At least one reading always happens**, even at a zero bound. A deadline check placed
+   * before the first call would let a short bound return `unanswerable` having never asked —
+   * §13.5.2's *a check that never ran is not a negative result*, in its most literal form.
+   */
+  private async settledLiveness(
+    identity: ProcessIdentity,
+  ): Promise<ProcessLiveness | null> {
+    const boundMs = this.config.livenessVerificationMs ?? TREE_DEATH_VERIFICATION_MS;
+    const deadline = this.deps.nowMs() + boundMs;
+    for (;;) {
+      const reading = await this.deps.custody.isProcessAlive(identity);
+      if (!reading.ok) return null;
+      if (reading.value !== 'unanswerable') return reading.value;
+      if (this.deps.nowMs() >= deadline) return 'unanswerable';
+      // **This timer is NOT unref'd, and the neighbouring ones are — the difference is load
+      // bearing.** `killChild`'s grace timer races `child.exited`, so that promise settles
+      // whichever side wins and unref'ing it only declines to hold the process open for a
+      // deadline it does not need. This timer is the **sole** resolution path for its promise:
+      // unref'd, nothing keeps the loop alive to fire it, the await never returns, and the
+      // caller hangs rather than reaching its own deadline. Found exactly that way — the
+      // liveness arms hung while every other arm passed, and a per-test timeout could not
+      // interrupt a promise that simply never settled.
+      await new Promise<void>((resolve) => { setTimeout(resolve, TREE_DEATH_VERIFICATION_POLL_MS); });
+    }
   }
 
   /** Freeze row 4's post-load parity fact from the last accepted READY. */
@@ -887,9 +995,14 @@ export class BrokerWorkerHost implements WorkerHost {
     // here costs no process. `bindingForProvider` returns `null` rather than a first match,
     // so a future table with two dtypes for one provider stops here instead of silently
     // picking one (see its note in `execution-profile.ts`).
-    const requested = bindingForProvider(this.config.executionProvider);
+    // **`effectiveProvider`, not `config.executionProvider`** — see {@link effectiveProvider}.
+    // The config value is what this host was *constructed* for; after §4.10's replacement gate
+    // latches the GPU posture shut, the two differ, and launching the config value would be the
+    // silence §4.11.6 exists to prevent.
+    const provider = this.effectiveProvider;
+    const requested = bindingForProvider(provider);
     if (requested === null) {
-      throw new Error(`no unique profile binding for provider ${this.config.executionProvider}`);
+      throw new Error(`no unique profile binding for provider ${provider}`);
     }
 
     const spec = buildBrokerLaunchSpec({
@@ -994,10 +1107,22 @@ export class BrokerWorkerHost implements WorkerHost {
       // process whose liveness was never read, on the path whose next act is a replacement
       // start; §4.11.3 forbids exactly that ("never collapse uncertainty into death").
       // `unanswerable` is therefore routed with the failure case, not with `dead`.
-      const alive = await this.deps.custody.isProcessAlive(workerIdentity);
-      if (!alive.ok) this.emit('worker_death_unverified', `liveness unreadable: ${alive.failure.reason}`);
-      else if (alive.value === 'alive') this.emit('worker_death_unverified', 'process still alive after kill');
-      else if (alive.value === 'unanswerable') this.emit('worker_death_unverified', 'liveness unanswerable after kill');
+      //
+      // **And it is RETRIED to a deadline rather than read once — B2's finding.** A single
+      // reading taken immediately after a kill is systematically wrong in the *safe-looking*
+      // direction: this process still holds a handle to the subject, so `OpenProcess`
+      // succeeds while the kernel is mid-teardown and `livenessByHandle`'s two APIs disagree
+      // (`adapter-win32.ts:740-748`). B2 measured that transient at **~29 ms, four readings**
+      // after `TerminateJobObject` (evidence §B2, run `2026-09-04a`, `c0-control`), and its
+      // harness had taken the first reading as terminal. Here that would emit
+      // `worker_death_unverified` about a worker that *did* die — and DD-10 makes an
+      // unverified death refuse the replacement, so a correct kill would cost the account its
+      // embedding until an outside repair. Three-valued liveness exists so uncertainty can be
+      // waited out; reading it once discards the third value's whole purpose.
+      const alive = await this.settledLiveness(workerIdentity);
+      if (alive === null) this.emit('worker_death_unverified', 'liveness unreadable');
+      else if (alive === 'alive') this.emit('worker_death_unverified', 'process still alive after kill');
+      else if (alive === 'unanswerable') this.emit('worker_death_unverified', 'liveness unanswerable after kill');
       else this.emit('worker_terminated', `nesting failure: ${child.pid} verified dead`);
     };
 

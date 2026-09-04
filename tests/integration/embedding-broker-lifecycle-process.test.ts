@@ -1320,6 +1320,10 @@ describe('CP-063 §4.9 / §13.3 row 9 — the two inputs waitForIdle consumes', 
       generation: () => 'd'.repeat(32),
       executionProfile: () => PROFILE,
       runtimeFacts: () => ({ nativeInferenceBuild: { resolution: 'manifest_resolved' } }),
+      // CPU stub: §4.10's replacement gate returns at its first line, so these arms keep
+      // asserting the ordinary bounded rule unchanged by the GPU posture work.
+      executionProvider: () => 'cpu' as const,
+      blockGpuProfile: () => { /* unreachable on a CPU stub */ },
       // Reports `ready` from construction and owns no process: nothing to start. This arm is
       // about the two idle INPUTS the supervisor maintains, not about starting anything.
       ensureStarted: async () => { /* already 'ready' */ },
@@ -1480,6 +1484,10 @@ describe('CP-063 §4.10 — the draining window and its branches', () => {
       generation: () => (ready ? 'f'.repeat(32) : null),
       executionProfile: () => (ready ? PROFILE : null),
       runtimeFacts: () => (ready ? { nativeInferenceBuild: { resolution: 'manifest_resolved' } } : null),
+      // CPU stub: §4.10's replacement gate returns at its first line, so these arms keep
+      // asserting the ordinary bounded rule unchanged by the GPU posture work.
+      executionProvider: () => 'cpu' as const,
+      blockGpuProfile: () => { /* unreachable on a CPU stub */ },
       ensureStarted: async () => { ensureStartedCalls += 1; ready = true; },
       // The custody-deadline route, so nothing fires this. Block G drives the crash route.
       onUnexpectedDeath: () => { /* deadline route only */ },
@@ -1539,6 +1547,10 @@ describe('CP-063 §4.10 — the draining window and its branches', () => {
       generation: () => 'a'.repeat(32),
       executionProfile: () => PROFILE,
       runtimeFacts: () => ({ nativeInferenceBuild: { resolution: 'manifest_resolved' } }),
+      // CPU stub: §4.10's replacement gate returns at its first line, so these arms keep
+      // asserting the ordinary bounded rule unchanged by the GPU posture work.
+      executionProvider: () => 'cpu' as const,
+      blockGpuProfile: () => { /* unreachable on a CPU stub */ },
       ensureStarted: async () => { ensureStartedCalls += 1; },
       onUnexpectedDeath: () => { /* deadline route only; G4 drives the crash route */ },
       dispatch: () => new Promise<WorkerDispatchOutcome>(() => { /* wedged */ }),
@@ -1618,6 +1630,10 @@ describe('CP-063 §4.10 — the draining window and its branches', () => {
       generation: () => (ready ? 'f'.repeat(32) : null),
       executionProfile: () => (ready ? PROFILE : null),
       runtimeFacts: () => (ready ? { nativeInferenceBuild: { resolution: 'manifest_resolved' } } : null),
+      // CPU stub: §4.10's replacement gate returns at its first line, so these arms keep
+      // asserting the ordinary bounded rule unchanged by the GPU posture work.
+      executionProvider: () => 'cpu' as const,
+      blockGpuProfile: () => { /* unreachable on a CPU stub */ },
       ensureStarted: async () => {
         starts += 1;
         // ONE transient failure, then success — the population H-1 is about: a `Bun.spawn`
@@ -1702,6 +1718,10 @@ describe('CP-063 §4.10 — the draining window and its branches', () => {
       generation: () => (ready ? 'b'.repeat(32) : null),
       executionProfile: () => (ready ? PROFILE : null),
       runtimeFacts: () => (ready ? { nativeInferenceBuild: { resolution: 'manifest_resolved' } } : null),
+      // CPU stub: §4.10's replacement gate returns at its first line, so these arms keep
+      // asserting the ordinary bounded rule unchanged by the GPU posture work.
+      executionProvider: () => 'cpu' as const,
+      blockGpuProfile: () => { /* unreachable on a CPU stub */ },
       // The message is deliberately NOT the host's bound text: pass 17 decides the class by
       // counting attempts, never by classifying the throw, because `WorkerHost` is an
       // interface and a stub's error carries no class. An arm whose stub had to say
@@ -2235,6 +2255,10 @@ describe('CP-063 §4.10 — a worker death the supervisor did not cause', () => 
       generation: () => 'c'.repeat(32),
       executionProfile: () => PROFILE,
       runtimeFacts: () => ({ nativeInferenceBuild: { resolution: 'manifest_resolved' } }),
+      // CPU stub: §4.10's replacement gate returns at its first line, so these arms keep
+      // asserting the ordinary bounded rule unchanged by the GPU posture work.
+      executionProvider: () => 'cpu' as const,
+      blockGpuProfile: () => { /* unreachable on a CPU stub */ },
       ensureStarted: async () => { ensureStartedCalls += 1; },
       // The host's notification, captured so the arm can raise it at a chosen instant.
       onUnexpectedDeath: (handler) => { captured.fire = handler; },

@@ -109,6 +109,8 @@ describe('CP-063 freeze row 5 — the restated vocabularies cannot drift', () =>
       handshake_deadline_closed: true, endpoint_published: true, endpoint_refused: true,
       worker_custody_deadline: true, worker_crashed: true, worker_failed: true,
       worker_replacement_started: true, worker_start_failed: true,
+      gpu_replacement_retried: true, gpu_posture_latched: true,
+      gpu_replacement_refused: true,
       generation_pair_retained: true, worker_unavailable: true,
       worker_spawned: true, worker_adopted: true, nesting_failure: true,
       outer_membership_unverified: true, worker_released: true, worker_ready: true,
