@@ -45,8 +45,14 @@
 
 import type { CustodyBackend } from './custody-backend.js';
 import { generateNonce, generateToken } from './protocol.js';
+import {
+  branchFor,
+  initialDiagnostics,
+  writeDiagnostics,
+  type DiagnosticsBranch,
+} from './diagnostics.js';
 import type { ProbeFn } from './discovery.js';
-import { runtimeDirectoryIdentity, withGenerationPair } from './discovery.js';
+import { resolveRuntimeDirectoryWithBranch, runtimeDirectoryIdentity, withGenerationPair } from './discovery.js';
 import type { ExecutionProvider } from './execution-profile.js';
 import { buildBrokerLaunchSpec, ensureSafeWorkingDirectory } from './launch.js';
 import { buildSupervisorArgv } from './supervisor.js';
@@ -725,6 +731,43 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
 
     const opened = reconciliation.record.generationsOpened + 1;
     writeGenerations(dir, { ...reconciliation.record, generationsOpened: opened });   // 3. write-ahead
+
+    // 3½. Initialize the diagnostics record — freeze row 5's *"one successful elector may
+    //     initialize it under the election lease"*. It sits HERE, and both neighbours matter:
+    //
+    //     - **After the endpoint write**, because the endpoint is the key by which the
+    //       spawned supervisor claims writership (`claimDiagnostics`). A record written
+    //       before the endpoint existed could not name it.
+    //     - **Before the spawn**, because the supervisor reads this record during its own
+    //       start. A record written after would race the process that must claim it, and the
+    //       loser would be a supervisor that silently never writes diagnostics.
+    //
+    //     **The branch can only be recorded HERE.** §4.8 step 4's launch allowlist carries
+    //     `LOCALAPPDATA` and `XDG_CACHE_HOME` but NOT `XDG_STATE_HOME`, so a spawned
+    //     supervisor's own environment would derive a *different* `R` than the one it was
+    //     given — under a redirected harness it would report `localappdata` for an `R` that
+    //     came from `xdg_state_home`. The elector is the only participant that both derived
+    //     `R` and knows what it derived it from, which is precisely why freeze row 5 assigns
+    //     the initialization to it.
+    //
+    //     A write failure is deliberately NOT fatal and NOT retried: §4.11.5's issuance order
+    //     is the correctness contract and this record is a diagnostic aid. Failing an election
+    //     — and therefore leaving the account with no embedding — because a 4 KiB advisory
+    //     file could not be written would be a diagnostic that caused the outage it exists to
+    //     explain. The refusal class is returned to nobody, by design; the absent record is
+    //     itself the observable, and `claimDiagnostics` reports `absent` when the supervisor
+    //     looks for it.
+    const derived = resolveRuntimeDirectoryWithBranch();
+    writeDiagnostics(dir, initialDiagnostics({
+      runtimeDirectory: dir,
+      runtimeDirectoryBranch: branchFor(dir, {
+        path: derived.path,
+        branch: derived.branch as DiagnosticsBranch,
+      }),
+      endpoint,
+      supervisorGeneration: opened,
+      nowMs: deps.nowMs(),
+    }));
 
     // 4. spawn — after the write-ahead, so a supervisor that dies during startup is visible
     //    to the next election as `opened > closed` rather than vanishing.

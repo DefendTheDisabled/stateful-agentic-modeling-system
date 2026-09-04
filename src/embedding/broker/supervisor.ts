@@ -73,6 +73,11 @@ import type { ChannelAdapter, RestrictedEndpoint } from './adapter.js';
 import {
   EXIT_SUPERVISOR_CLEAN,
   EXIT_SUPERVISOR_START_REFUSED,
+  EXIT_TERMINAL_GUARD,
+  EXIT_WORKER_BAD_PROFILE,
+  EXIT_WORKER_CLEAN,
+  EXIT_WORKER_FATAL,
+  EXIT_WORKER_PROTOCOL,
   HANDSHAKE_DEADLINE_MS,
   MAX_PRE_HANDSHAKE_CONNECTIONS,
   QUEUE_FOREGROUND_RESERVATION,
@@ -82,10 +87,17 @@ import {
   SUPERVISOR_CUSTODY_DEADLINE_MS,
   SUPERVISOR_IDLE_SHUTDOWN_MS,
   SUPERVISOR_TEARDOWN_LOCK_WAIT_MS,
+  TREE_TERMINATION_EXIT_CODE,
   WORKER_REPLACEMENT_BOUND,
   chunkItemsFor,
 } from './constants.js';
 import type { CustodyBackend, TreeAddress } from './custody-backend.js';
+import {
+  claimDiagnostics,
+  workerExitClassOf,
+  type DiagnosticsWriter,
+  type WorkerExitCodes,
+} from './diagnostics.js';
 import type { ComparedCore, ExecutionProvider } from './execution-profile.js';
 import {
   ENDPOINT_FILE,
@@ -124,7 +136,11 @@ import {
   recoverRequestId,
   verifyProof,
 } from './protocol.js';
-import { BrokerWorkerHost, type WorkerHostDiagnosticSink } from './worker-host.js';
+import {
+  BrokerWorkerHost,
+  type WorkerHostDiagnostic,
+  type WorkerHostDiagnosticSink,
+} from './worker-host.js';
 import { FramedChannel, type ReadableByteSource } from './worker-transport.js';
 import type { ByteSink } from './framing.js';
 
@@ -285,6 +301,25 @@ export type SupervisorDiagnostic =
   | 'worker_unavailable';
 
 export type DiagnosticSink = (event: SupervisorDiagnostic, connectionId: string | null) => void;
+
+/**
+ * The exit codes `diagnostics.ts` classifies a dead worker against, bound to the real
+ * constants at the one composition site that already imports both.
+ *
+ * `diagnostics.ts` takes them as a parameter rather than importing `constants.ts` for a
+ * closure reason it records: `constants.ts` is imported by `worker.ts`, whose runtime closure
+ * `embedding-broker-worker-quiescence` pins, so a binding there would pull the diagnostics
+ * module, `failure-record.ts`, `protocol.ts` and `node:fs` into the *worker's* population to
+ * describe an exit the worker never reads.
+ */
+const WORKER_EXIT_CODES: WorkerExitCodes = {
+  clean: EXIT_WORKER_CLEAN,
+  terminalGuard: EXIT_TERMINAL_GUARD,
+  monitorTerminated: TREE_TERMINATION_EXIT_CODE,
+  protocol: EXIT_WORKER_PROTOCOL,
+  fatal: EXIT_WORKER_FATAL,
+  badProfile: EXIT_WORKER_BAD_PROFILE,
+};
 
 /* ------------------------------------------------------------------------- */
 /* Configuration and dependencies                                             */
@@ -1194,7 +1229,24 @@ export class Supervisor {
   }
 
   private async fail(connection: Connection, requestId: string, reason: FailureReason): Promise<void> {
+    // **The one place a §4.6 reason is written to the wire, so the one place to record it.**
+    // `diagnostics.ts` answers *"the worker is up but every request returns null — with what
+    // reason?"*, and `queue_full`, `timeout` and `model_unavailable` lead a diagnosis in three
+    // different directions. Capturing it at `settle` instead would miss the `wireReason`
+    // override (see {@link settle}) and record the queue's vocabulary rather than the wire's.
+    //
+    // An assignment, not an I/O: the record is flushed at lifecycle points, so a burst of
+    // refusals costs one field write each rather than one fsync each (`DiagnosticsWriter`).
+    this.lastWireFailure = reason;
     await this.send(connection, encodeFailureHeader(requestId, this.deps.worker.generation(), reason));
+  }
+
+  private lastWireFailure: FailureReason | null = null;
+
+  /** The last §4.6 reason this supervisor answered a request with, or `null` if none has been.
+   *  Read by the composition root when it flushes the diagnostics record. */
+  lastFailureReason(): FailureReason | null {
+    return this.lastWireFailure;
   }
 
   /* ----------------------------------------------------------------------- */
@@ -1555,6 +1607,58 @@ export async function runSupervisor(
     && posture === 'blocked'
     && options.userAuthorizedGpu !== true;
 
+  /* ---- freeze row 5's diagnostics record: claim, or write nothing ------------------- */
+  //
+  // **Claimed by comparison, and a refusal is silent by design.** `claimDiagnostics` declines
+  // unless the record under `R` names THIS supervisor's endpoint, so a supervisor whose
+  // generation has already been superseded writes nothing rather than overwriting its
+  // successor's facts with a dead generation's — the same hazard §4.11.5's
+  // `removeGenerationPairIfMatches` exists to prevent, in the same shape.
+  //
+  // A refusal must not be fatal. Diagnostics are an aid to a support interaction, and a
+  // supervisor that refused to serve because it could not write a diagnostics file would have
+  // converted a diagnostic into an outage. `writer` stays null and every call below no-ops.
+  const claim = claimDiagnostics(args.runtimeDirectory, args.endpoint, nowMs, options.verifyAcl);
+  const writer: DiagnosticsWriter | null = claim.status === 'claimed' ? claim.writer : null;
+
+  // Assigned once `host` and `supervisor` exist. The sinks below can fire during their
+  // construction, so this cannot be a forward reference to either.
+  let flushDiagnostics: () => void = () => { /* not composed yet */ };
+
+  /**
+   * The events worth an fsync at the moment they happen, rather than at the next lifecycle
+   * boundary.
+   *
+   * Every member is a **failure or a lifecycle transition**, never a per-request outcome: a
+   * supervisor answering a burst of `queue_full` must not write a file per refusal. They are
+   * the moments most likely to be followed by the process being killed rather than exiting,
+   * which is exactly when an unflushed in-memory record would be lost.
+   */
+  const FLUSH_ON_SUPERVISOR: ReadonlySet<SupervisorDiagnostic> = new Set([
+    'worker_unavailable', 'worker_crashed', 'worker_custody_deadline',
+  ]);
+  const FLUSH_ON_WORKER: ReadonlySet<WorkerHostDiagnostic> = new Set([
+    'worker_ready', 'worker_exited', 'worker_stderr', 'worker_binding_mismatch',
+    'worker_death_unverified', 'replacement_bound_reached',
+  ]);
+
+  // The existing sinks are preserved and still fire first: every landed arm that asserts
+  // "the supervisor emitted X" must keep passing, and a wrapper that swallowed or reordered
+  // them would change what those arms establish.
+  const noteSupervisor: DiagnosticSink = (event, connectionId) => {
+    options.diagnostic?.(event, connectionId);
+    writer?.note('supervisor', event);
+    if (FLUSH_ON_SUPERVISOR.has(event)) flushDiagnostics();
+  };
+  const noteWorker: WorkerHostDiagnosticSink = (event, detail) => {
+    options.workerDiagnostic?.(event, detail);
+    // **`detail` is deliberately dropped here.** It is an open string; `diagnostics.ts`
+    // records only closed-vocabulary members, and the facts these details carried
+    // (`bytes=`, `requested=`, `bound=`) are first-class fields on the record instead.
+    writer?.note('worker', event);
+    if (FLUSH_ON_WORKER.has(event)) flushDiagnostics();
+  };
+
   const host = new BrokerWorkerHost(
     {
       workerEntry: args.workerEntry,
@@ -1576,7 +1680,7 @@ export async function runSupervisor(
       outerTree,
       supervisorIdentity: ownIdentity.value,
       nowMs,
-      diagnostic: options.workerDiagnostic,
+      diagnostic: noteWorker,
     },
   );
 
@@ -1591,10 +1695,29 @@ export async function runSupervisor(
       channel: platform.channel,
       worker: host,
       nowMs,
-      diagnostic: options.diagnostic,
+      diagnostic: noteSupervisor,
       verifyAcl: options.verifyAcl,
     },
   );
+
+  // **Pulled from the live objects at flush time, never pushed on change.** A pushed value is
+  // a copy, and a copy is right until someone forgets a call site; this cannot drift from what
+  // the host and supervisor actually report. Every accessor read here is one of the host's
+  // `last*` family, which outlive the generation that produced them — the ready-gated
+  // accessors return null in exactly the situation this record exists to describe.
+  flushDiagnostics = (): void => {
+    if (writer === null) return;
+    const stderr = host.lastStderrCounters();
+    writer.observe({
+      workerBinding: host.lastReadyBinding(),
+      hostLogicalProcessors: host.lastReadyLogicalProcessors(),
+      stderrBytes: stderr?.bytes ?? null,
+      stderrOverflow: stderr?.overflow ?? null,
+      lastWorkerExitClass: workerExitClassOf(host.lastExitCode(), WORKER_EXIT_CODES),
+      lastAvailabilityReason: supervisor.lastFailureReason(),
+    });
+    writer.flush();
+  };
 
   const started = await supervisor.start();
   if (!started.ok) {
@@ -1626,6 +1749,11 @@ export async function runSupervisor(
   // The endpoint is already bound and restricted, so clients connect during the load and see
   // health `starting` — §4.7's bounded wait for a starting supervisor is written for exactly
   // this window.
+  // The first flush a supervisor makes: it establishes writership in the record (`writer`
+  // becomes `supervisor`) at the moment the endpoint is live, so a supervisor that dies
+  // during model load has already claimed the record rather than leaving the elector's.
+  flushDiagnostics();
+
   if (gpuRefused) {
     // §4.11.6: *"an elected or auto-started successor publishes `starting` and then the
     // unavailable condition, and does not spawn a GPU-profile worker without explicit user
@@ -1681,6 +1809,11 @@ export async function runSupervisor(
   //    as a normal shutdown that costs the bound nothing. Writing `idle` for a supervisor
   //    that stopped replacing is the exact inversion §4.11.5's vocabulary exists to prevent.
   writeSupervisorExit(args.runtimeDirectory, supervisor.terminalCondition() ?? 'idle');
+  // The last flush. `host.stop()` above has already fired `worker_exited`/`worker_stderr`, so
+  // this adds the settled counters and the final availability reason rather than repeating
+  // them — and it is the only flush that runs on the ORDINARY idle path, where nothing
+  // failed and no FLUSH_ON_* event ever fired.
+  flushDiagnostics();
   // 4. Compare-and-remove **under the election lease**, which is what §4.11.5 says twice and
   //    §4.9 says again: *"acquires the same election lock, and removes the two files only if
   //    both still match its own pair; if it cannot acquire the lock or the pair has changed,
@@ -1710,7 +1843,7 @@ export async function runSupervisor(
     if (lease === null) {
       // §4.11.5's own answer for this case. Leaving the pair is safe and removing it would
       // not be: the lease is held by someone, and that someone may be issuing.
-      options.diagnostic?.('generation_pair_retained', null);
+      noteSupervisor('generation_pair_retained', null);
     } else {
       try {
         removeGenerationPairIfMatches(args.runtimeDirectory, ownTokenHex, args.endpoint);

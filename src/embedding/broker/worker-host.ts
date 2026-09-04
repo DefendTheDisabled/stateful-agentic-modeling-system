@@ -791,6 +791,63 @@ export class BrokerWorkerHost implements WorkerHost {
   }
 
   /* ----------------------------------------------------------------------- */
+  /* Last-known facts — what OUTLIVES the generation that produced them        */
+  /* ----------------------------------------------------------------------- */
+
+  /**
+   * The four accessors below answer *"what did the last worker do?"*, where every accessor
+   * above answers *"what is the current worker doing?"*, and the difference is the whole
+   * reason they exist.
+   *
+   * `diagnostics.ts` writes a record whose warrant (§13.1a(J)) is the case where the
+   * supervisor is **already gone** — the worker died, the generation was replaced, or §4.9
+   * idle-exited the tree. Every accessor above returns `null` in exactly that case:
+   * `executionProfile()` and `runtimeFacts()` gate on `state === 'ready'`, and
+   * {@link stderrCounters} and {@link generation} gate on a generation existing at all. A
+   * record built from those would be blank at precisely the moment it is read, which is a
+   * diagnostics file that reports nothing about the only situation it was written for.
+   *
+   * They are **never cleared**. A replacement overwrites them with its own facts; a death
+   * leaves the dead generation's, which is the fact worth keeping. Host-scoped rather than
+   * generation-scoped is therefore deliberate here and NOT a departure from
+   * {@link Generation.requestedBinding}'s reasoning — that value is compared against a live
+   * frame, where using a host-scoped value would answer a question about the host instead of
+   * about the worker. These are not compared against anything; they are reported.
+   */
+  private lastBinding: string | null = null;
+  private lastLogicalProcessors: number | null = null;
+  private lastExit: number | null = null;
+  private lastStderr: StderrCounters | null = null;
+
+  /** `<provider>/<dtype>` as the last accepted READY resolved it. */
+  lastReadyBinding(): string | null {
+    return this.lastBinding;
+  }
+
+  /** Freeze row 4's post-load parity fact from the last accepted READY. */
+  lastReadyLogicalProcessors(): number | null {
+    return this.lastLogicalProcessors;
+  }
+
+  /** The last observed child exit code, or `null` if no generation has exited. */
+  lastExitCode(): number | null {
+    return this.lastExit;
+  }
+
+  /**
+   * The last **settled** stderr counters — the value the `worker_stderr` diagnostic carried.
+   *
+   * Settled rather than live, because a count snapshotted at exit *"is sometimes short — a
+   * diagnostic whose value cannot be trusted is worse than none, because it reads exactly
+   * like a true one"* ({@link StderrDrain.settled}). Falls back to the current generation's
+   * live snapshot when nothing has exited yet, so a supervisor that has never lost a worker
+   * still reports the number rather than a null.
+   */
+  lastStderrCounters(): StderrCounters | null {
+    return this.lastStderr ?? this.stderrCounters();
+  }
+
+  /* ----------------------------------------------------------------------- */
   /* §4.8 step 5 — started EAGERLY by the supervisor; converges on one start   */
   /* ----------------------------------------------------------------------- */
 
@@ -1002,6 +1059,10 @@ export class BrokerWorkerHost implements WorkerHost {
 
     void child.exited.then(async (code) => {
       generation.exitCode = code;
+      // Host-scoped, so the fact outlives the generation — see {@link lastExitCode}. Set
+      // beside the generation-scoped field rather than in `onWorkerGone`, because that method
+      // is also reached by a framing fatal and a channel close, where no exit code exists yet.
+      this.lastExit = code;
       // The diagnostic is unconditional — it is a fact about THIS child whichever generation
       // is current, and row 16's class assertion reads it. Only the waiter-resolving call
       // below is generation-scoped.
@@ -1012,6 +1073,7 @@ export class BrokerWorkerHost implements WorkerHost {
       // path must not wait behind a diagnostic; `settled()` then waits for chunks still in
       // flight, which is what makes this number true rather than a racy undercount.
       const counters = await generation.stderr.settled();
+      this.lastStderr = counters;
       this.emit('worker_stderr', `bytes=${counters.bytes} overflow=${counters.overflow}`);
     });
 
@@ -1173,6 +1235,12 @@ export class BrokerWorkerHost implements WorkerHost {
       generation.canonicalProfile = facts.canonicalProfile;
       generation.runtimeFacts = facts.runtimeFacts;
       generation.state = 'ready';
+      // Host-scoped copies, so the two facts `diagnostics.ts` records outlive this generation
+      // — see {@link lastReadyBinding}. Set AFTER the binding cross-check above, never before:
+      // a READY that reported a binding it was not launched with is refused, and recording it
+      // here would put a refused worker's binding into the record as though it had served.
+      this.lastBinding = formatProfileBinding(reported);
+      this.lastLogicalProcessors = facts.runtimeFacts.hostLogicalProcessors;
       this.emit('worker_ready', `generation=${generation.id}`);
       this.readyResolve?.();
       this.readyResolve = null; this.readyReject = null;

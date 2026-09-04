@@ -141,8 +141,15 @@ export type AclVerifier = (path: string) => boolean;
  * maps it to `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` — and it is *measured* by this
  * module's test rather than trusted, because the failure mode (rename refusing when the
  * target exists) would make every rotation after the first fail.
+ *
+ * **Exported at Stage B for `diagnostics.ts`, which is a fifth record under `R`.** This
+ * module's header already claims the record *mechanics* for every record in that directory —
+ * *"one atomic-replace, one fail-closed parser"* — precisely so *"the 'malformed means
+ * failure' rule"* does not *"acquire an inconsistent exception."* A sixth copy of
+ * write-temp-then-rename in the new module is the failure that header names, and the fsync
+ * ordering above is the part a copy would most plausibly get wrong.
  */
-function atomicReplace(dir: string, name: string, contents: string): void {
+export function atomicReplace(dir: string, name: string, contents: string): void {
   mkdirSync(dir, { recursive: true });
   const target = join(dir, name);
   const temp = join(dir, `.${name}.${process.pid}.${Date.now()}.tmp`);
