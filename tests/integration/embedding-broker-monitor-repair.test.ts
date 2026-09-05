@@ -286,6 +286,22 @@ const readyHealth: HealthObject = {
   runtimeFacts: null,
 } as unknown as HealthObject;
 
+/** The wedged-worker signal (§4.10): proven and answering, but not serving. */
+const WEDGED_GENERATION = 'a'.repeat(32);
+const REPLACED_GENERATION = 'b'.repeat(32);
+
+const drainingHealth = (workerGeneration: string): HealthObject => ({
+  protocolVersion: '1.0',
+  buildIdentity: 'cp063-monitor-repair-fixture',
+  workerGeneration,
+  state: 'draining',
+  executionProfile: null,
+  runtimeFacts: null,
+} as unknown as HealthObject);
+
+/** §4.10/DD-10 triage context for a run that has ALREADY outlived its bound. */
+const STUCK_PAST_BOUND: TriageContext = { drainingForMs: 80_000, stuckDrainingAfterMs: 75_000 };
+
 /* ------------------------------------------------------------------------- */
 /* Arm setup: a real elected, custodied supervisor tree                       */
 /* ------------------------------------------------------------------------- */
@@ -378,7 +394,10 @@ afterAll(async () => {
   if (!IS_WINDOWS) return;
   // Nothing outlives the test. Terminate every tree by its own address, then sweep any
   // surviving pid we recorded — BY PID, never by image name.
-  for (const tag of ['repair', 'healthy', 'orphan', 'liveness', 'clientrepair', 'clientrace']) {
+  for (const tag of [
+    'repair', 'healthy', 'orphan', 'liveness', 'clientrepair', 'clientrace',
+    'wedge', 'wedgeready', 'wedgegen',
+  ]) {
     const address = await backend.deriveTreeAddress(join(ROOT, tag));
     if (!address.ok) continue;
     const tree = await backend.openTreeByAddress(address.value);
@@ -766,4 +785,170 @@ describe('CP-063 §13.5.1 / DD-10 — the production client actor repairs a real
   //     that harness can fail.
   //
   // Reproducing it here with one fewer process would be a weaker claim wearing the same name.
+});
+
+/* ========================================================================= */
+/* §13.5.1 / DD-10 — the stuck-`draining` backstop, which was INERT           */
+/* ========================================================================= */
+
+/**
+ * **The wedge case §13.5.1's DD-10 row exists for, and which nothing could reach.**
+ *
+ * §4.11.4 makes `draining` the intended wedged-worker signal precisely because the supervisor
+ * stays up and answers health — *"that is the signal that makes the wedged case visible
+ * without giving monitors licence to kill live supervisors."* The Stage-B adversarial audit
+ * established the consequence: a wedged supervisor **passes** the under-lock probe. It
+ * completes the possession proof, reports `draining`, `probeUnderLock` mapped `not_ready` to
+ * `proven`, and `settleNonDestructive` released with `stale_records` — every time. The
+ * entrance triage admits could therefore never terminate anything.
+ *
+ * The evidence did not catch it because the DECISIVE repair arm above drives a fixture
+ * supervisor that **binds no endpoint**: alive-but-not-serving by construction, so it can
+ * never produce a `proven` under-lock result at all. The triage arms drive the clock boundary,
+ * which is upstream of the hazard. Nothing presented a live, answering, wedged peer.
+ *
+ * These arms do. The probe is injected precisely so the peer can *answer* while the tree is
+ * real — the combination the fixture cannot express — and the two negatives differ from the
+ * decisive arm by exactly one field each.
+ */
+describe('CP-063 §13.5.1 / DD-10 — a stuck `draining` supervisor is repaired', () => {
+  test('DECISIVE — draining past its bound on the unchanged generation is terminated', async () => {
+    if (!IS_WINDOWS) return;
+    const tree = await startTree('wedge');
+    const before = tree.spawns.length;
+
+    expect(await alive(tree.supervisorPid)).toBe(true);
+
+    const trace: string[] = [];
+    const outcome = await monitor(
+      {
+        runtimeDirectory: tree.dir,
+        // §4.11.4's wedged signal: proven, answering, not serving.
+        trigger: { status: 'not_ready', health: drainingHealth(WEDGED_GENERATION) },
+        lockWaitMs: 5_000,
+        executionProvider: 'cpu',
+        triageContext: STUCK_PAST_BOUND,
+      },
+      {
+        lock: tree.lock,
+        // **The peer ANSWERS.** This is what the fixture supervisor cannot do, and what makes
+        // this arm reach the branch that was inert: a completed proof reporting `draining`.
+        probe: async () => ({ status: 'not_ready', health: drainingHealth(WEDGED_GENERATION) }),
+        tree: createCustodyTreeOps(backend),
+        election: {
+          lock: tree.lock,
+          spawn: async () => { tree.spawns.push('successor'); },
+          failureBound: BOUND,
+          nowMs: () => Date.now(),
+          verifyAcl: permissiveAcl,
+          liveness: refusingLiveness(),
+        },
+        note: (step) => { trace.push(step); },
+        verifyAcl: permissiveAcl,
+      },
+    );
+
+    expect(enteredRepair(outcome)).toBe(true);
+    expect(outcome.status).toBe('repaired');
+
+    // The discriminating step. Without it, "repair ran" would be satisfiable by a peer that
+    // simply failed to answer — the confusable case, not the case under test. Two, because
+    // M-3 requires two consecutive non-serving observations.
+    expect(trace.filter((s) => s === 'repair_stuck_draining_confirmed').length).toBe(2);
+    expect(trace).toContain('repair_tree_terminated');
+
+    // The far-side platform result, not merely the reported status.
+    expect(await waitDead(tree.supervisorPid)).toBe(true);
+    expect(await waitDead(tree.workerPid)).toBe(true);
+    expect(await waitDead(tree.grandchildPid)).toBe(true);
+    expect(tree.spawns.length - before).toBe(1);
+
+    await tree.dispose();
+  }, 120_000);
+
+  test('CONFUSABLE NEGATIVE — the same entrance, but SERVING under the lock, is released', async () => {
+    if (!IS_WINDOWS) return;
+    // One field differs from the decisive arm: the under-lock health. A supervisor that has
+    // gone `ready` ended its draining run, whatever it reported when the client last looked.
+    const tree = await startTree('wedgeready');
+    const before = tree.spawns.length;
+
+    const outcome = await monitor(
+      {
+        runtimeDirectory: tree.dir,
+        trigger: { status: 'not_ready', health: drainingHealth(WEDGED_GENERATION) },
+        lockWaitMs: 5_000,
+        executionProvider: 'cpu',
+        triageContext: STUCK_PAST_BOUND,
+      },
+      {
+        lock: tree.lock,
+        probe: async () => ({ status: 'healthy', health: readyHealth }),
+        tree: createCustodyTreeOps(backend),
+        election: {
+          lock: tree.lock,
+          spawn: async () => { tree.spawns.push('successor'); },
+          failureBound: BOUND,
+          nowMs: () => Date.now(),
+          verifyAcl: permissiveAcl,
+          liveness: refusingLiveness(),
+        },
+        verifyAcl: permissiveAcl,
+      },
+    );
+
+    expect(outcome.status).toBe('stale_records');
+    expect(enteredRepair(outcome)).toBe(false);
+
+    await sleep(500);
+    expect(await alive(tree.supervisorPid)).toBe(true);
+    expect(await alive(tree.workerPid)).toBe(true);
+    expect(tree.spawns.length - before).toBe(0);
+
+    await tree.dispose();
+  }, 120_000);
+
+  test('CONFUSABLE NEGATIVE — a REPLACED generation resets the run and is released', async () => {
+    if (!IS_WINDOWS) return;
+    // **The sharpest of the three.** Everything matches the decisive arm — same trigger, same
+    // past-bound clock, still `draining` under the lock — except the worker generation. That
+    // is `reapAndReplace` having recovered on its own: the new worker's drain is its own
+    // window, and inheriting its predecessor's elapsed time would repair a supervisor that
+    // just fixed itself. One field, opposite outcome.
+    const tree = await startTree('wedgegen');
+    const before = tree.spawns.length;
+
+    const outcome = await monitor(
+      {
+        runtimeDirectory: tree.dir,
+        trigger: { status: 'not_ready', health: drainingHealth(WEDGED_GENERATION) },
+        lockWaitMs: 5_000,
+        executionProvider: 'cpu',
+        triageContext: STUCK_PAST_BOUND,
+      },
+      {
+        lock: tree.lock,
+        probe: async () => ({ status: 'not_ready', health: drainingHealth(REPLACED_GENERATION) }),
+        tree: createCustodyTreeOps(backend),
+        election: {
+          lock: tree.lock,
+          spawn: async () => { tree.spawns.push('successor'); },
+          failureBound: BOUND,
+          nowMs: () => Date.now(),
+          verifyAcl: permissiveAcl,
+          liveness: refusingLiveness(),
+        },
+        verifyAcl: permissiveAcl,
+      },
+    );
+
+    expect(outcome.status).toBe('stale_records');
+    expect(enteredRepair(outcome)).toBe(false);
+
+    await sleep(500);
+    expect(await alive(tree.supervisorPid)).toBe(true);
+    expect(tree.spawns.length - before).toBe(0);
+
+    await tree.dispose();
+  }, 120_000);
 });

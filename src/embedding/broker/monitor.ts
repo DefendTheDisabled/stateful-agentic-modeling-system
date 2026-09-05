@@ -81,9 +81,9 @@
  *     lock at all. Previously every §4.9 idle exit passed through it, and a client arriving
  *     inside that window would terminate an orderly-retiring supervisor and elect a successor
  *     beside it — two live model owners, the adversarial lens's FINDING 1.
- *   - **Under the lock**, an absent pair is `endpoint_vanished` on the observation itself
- *     rather than on how repair was entered, so the suspicion-evaporated case is
- *     non-destructive for every entrance.
+ *   - **Under the lock**, an absent pair is `endpoint_vanished` for every entrance — as it
+ *     always has been, because the paired read precedes the probe. Stated here as a standing
+ *     protection rather than as a Stage-B gain, because it is one.
  *   - **The re-probe gap for the `endpoint_unreachable` entrance exceeds
  *     {@link HANDSHAKE_DEADLINE_MS}**, so no single handshake-deadline saturation can span
  *     both probes. Defence in depth: the cap route above already cannot produce this entrance.
@@ -97,23 +97,26 @@
  *
  * §4.11.3: *"**Only** a proof failure under that stable snapshot enters destructive repair"*,
  * and its `endpoint_vanished` clause: *"monitor repair does not manufacture licence to kill or
- * elect from endpoint absence."* Stage A satisfied both by keying on the trigger. That reading
- * does not survive the DD-10 entrances — a client that arrives *because* nothing answered
- * would have its own entrance answered as a refusal, making the hung-supervisor path
- * unreachable and §13.5.1's row undischargeable.
+ * elect from endpoint absence."*
  *
- * The reading taken instead keys on the **observation**, which is what both sentences are
- * actually about: the generation pair is re-read under the lock, and an *absent* pair is
- * `endpoint_vanished` for every entrance — the records are gone, so there is nothing to
- * repair and nothing this module may elect from. A pair that is still **present** while the
- * endpoint refuses is a different fact, and after the two source-level closures above it is no
- * longer producible by a healthy supervisor; it is the hung-supervisor case, and the tree
- * instrument gates every destructive step from there (`dead` skips termination, `alive`
- * terminates and verifies, `unanswerable` refuses).
+ * **The absent-pair protection is not new and is not claimed as new.** `probeUnderLock` reads
+ * the generation pair *before* it probes, so an absent pair short-circuits to
+ * `settleNonDestructive` and releases without either probe outcome being consulted — for every
+ * entrance, in every revision. No trigger has ever been able to terminate on an absent pair.
+ *
+ * **What Stage B removed is an additional, trigger-keyed release**, reached only when the pair
+ * was still PRESENT, both under-lock probes returned `unreachable`, and the entrance was
+ * `unproven_peer`. That combination now proceeds to the tree instrument. **This is a widening
+ * of destructive repair**, and naming it as one is the point: its warrant is not that the
+ * clause always meant this, but that the two ways a *healthy* supervisor could produce a
+ * present-pair/silent-endpoint observation are now closed at source (§4.4's typed `busy`
+ * refusal; lease-first retirement). The widening is safe **in composition**, not locally —
+ * delete either closure and this becomes the defect the audit found.
  *
  * Recorded as an interpretive divergence resolved, not silently: §4.11.3's paragraph and
- * §13.5.1's DD-10 row pointed opposite ways for an unreachable endpoint, and gating on the
- * under-lock observation is the narrowest reading that satisfies both.
+ * §13.5.1's DD-10 row pointed opposite ways for an unreachable endpoint. Keying the release on
+ * the pair's absence, and letting a present pair proceed, is the reading that discharges the
+ * DD-10 row without giving any entrance licence to kill on absence.
  *
  * ## Windows omits step 3, and it is omitted rather than left inert
  *
@@ -846,30 +849,34 @@ export async function monitor(
     }
     note('repair_probe_failed_second');
 
-    // **§4.11.3's `endpoint_vanished` clause is enforced ABOVE, on the observation.**
+    // **A trigger-gated release was REMOVED here, and this is a widening — stated as one.**
     //
-    // *"An `unreachable` result from the stable-snapshot health probe has its own named,
-    // non-destructive outcome… monitor repair does not manufacture licence to kill or elect
-    // from endpoint absence."*
+    // §4.11.3: *"An `unreachable` result from the stable-snapshot health probe has its own
+    // named, non-destructive outcome… monitor repair does not manufacture licence to kill or
+    // elect from endpoint absence."*
     //
-    // Through Rev 46 that clause was enforced here, keyed on `request.trigger.status ===
-    // 'unproven_peer'`: the entrance decided what an absent endpoint MEANT. Both audit lenses
-    // reached the same defect through it — the trigger tells you why the client came, not what
-    // is true now, and a DD-10 entrance meeting a retired generation was carried into
-    // termination on the strength of how it had arrived.
+    // **What did NOT change.** An absent generation pair is `endpoint_vanished` for every
+    // entrance, and always was: `probeUnderLock` performs the paired read *before* it probes,
+    // so an absent pair returns `kind: 'records'` and `settleNonDestructive` releases without
+    // either probe outcome being consulted. That is where the clause has always been
+    // enforced, and no entrance has ever been able to terminate on an absent pair.
     //
-    // The gate now sits in `settleNonDestructive`, on the **under-lock paired read**: records
-    // absent is `endpoint_vanished` for every entrance, before either probe outcome is
-    // consulted. That is both narrower and stronger — it releases on the fact the clause
-    // names (the records are gone) rather than on a proxy for it, and it no longer has an
-    // entrance-shaped hole.
+    // **What was removed.** Rev 46 carried an *additional* release here, reached only when the
+    // pair was still PRESENT, both under-lock probes returned `unreachable`, and the trigger
+    // was `unproven_peer`. That combination now proceeds to the tree instrument instead.
     //
-    // What remains here is the genuinely different case: a pair that is still PRESENT while
-    // the endpoint refuses, twice, at a gap the entrance's benign window cannot span. After
-    // §4.4's typed `busy` refusal and the lease-first retirement, a healthy supervisor can no
-    // longer produce that observation. It is the hung-supervisor case, and the three-valued
-    // tree instrument gates every destructive step from here: `dead` skips termination,
-    // `alive` terminates and verifies, `unanswerable` refuses.
+    // **So this is a net widening of destructive repair, and its safety is compositional
+    // rather than local.** It is warranted only because the two routes by which a *healthy*
+    // supervisor could present as a present-pair/silent-endpoint have been closed at source:
+    // §4.4's typed `busy` refusal (a loaded supervisor now says so) and the lease-first
+    // retirement (a retiring one is no longer observable under the lock). Remove either and
+    // this widening becomes the defect the audit found. It is recorded that way deliberately —
+    // a reader who deletes one of those two must know that this line stops being safe.
+    //
+    // What reaches here is therefore the hung-supervisor case: a present pair whose endpoint
+    // refused twice, at a gap the entrance's benign window cannot span. The three-valued tree
+    // instrument gates every destructive step from here: `dead` skips termination, `alive`
+    // terminates and verifies, `unanswerable` refuses.
 
     // ---- destructive repair: reached ONLY after two consecutive failures --------------
 
