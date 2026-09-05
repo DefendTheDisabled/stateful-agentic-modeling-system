@@ -80,7 +80,9 @@ if (import.meta.main) {
       // never to escape the audit.
       const win32 = await import('./adapter-win32.js');
       // **One backend instance, named so both consumers get the same one.** The election lease
-      // is derived from `R` by the backend (`Local\<jobNameFor(R)>-election`), so two backends
+      // is derived from `R` by the backend (since Stage B, `resolveSingletonNames`: a
+      // `Global\<base>-<SID>-election` mutex, or Stage A's `Local\<base>-election` on a
+      // diagnosed fallback), so two backends
       // would still name one mutex — but the custody handle set would be split across two
       // objects for no reason, and a future backend holding per-instance state would fork
       // silently. This is composition, not the logic this file forbids.

@@ -348,7 +348,7 @@ async function startHarness(name: string): Promise<{
 
   const dispatched: Array<{ texts: string[]; kind: string }> = [];
   const supervisor = new Supervisor(
-    { runtimeDirectory: dir, endpoint, buildIdentity: 'sams-test' },
+    { runtimeDirectory: dir, endpoint, buildIdentity: 'sams-test', singletonScope: null },
     { channel, worker: stubWorker(dispatched), nowMs: () => Date.now() },
   );
   const started = await supervisor.start();

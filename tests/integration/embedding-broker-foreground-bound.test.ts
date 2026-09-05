@@ -242,6 +242,7 @@ async function makeLiveRig(name: string, options: LiveRigOptions = {}): Promise<
       runtimeDirectory: dir,
       endpoint,
       buildIdentity: 'sams-test',
+      singletonScope: null,
       // Every value not named here is the LANDED one — `supervisor.ts:519-523` reads
       // `QUEUE_*` when the config overrides nothing, so this rig is the production queue.
       ...(options.foregroundReservation === undefined

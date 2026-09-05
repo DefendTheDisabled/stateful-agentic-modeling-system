@@ -43,7 +43,7 @@
  * to the cross-generation bound.
  */
 
-import type { CustodyBackend } from './custody-backend.js';
+import type { CustodyBackend, SingletonScope } from './custody-backend.js';
 import { generateNonce, generateToken } from './protocol.js';
 import {
   branchFor,
@@ -80,6 +80,18 @@ import type { AclVerifier } from './failure-record.js';
 
 export interface LockHandle {
   release(): Promise<void>;
+  /**
+   * The namespace the lease's object was actually created in (§4.3 Stage-B), when the
+   * implementation knows it.
+   *
+   * **Optional, and the absence is meaningful rather than a gap.** Only the real custody
+   * lease resolves a namespace; the in-process locks that most arms inject resolve nothing,
+   * and a required field would force every one of them to state a scope they never chose.
+   * `undefined` therefore means *not established*, and {@link initialDiagnostics} records it
+   * as `null` — which is the honest reading, not a default. A record that printed `'local'`
+   * for a lock that never asked would be a measurement invented by its own schema.
+   */
+  readonly singletonScope?: SingletonScope;
 }
 
 /**
@@ -98,10 +110,11 @@ export interface ElectionLock {
    * Through pass 8 this took a pre-derived `name`, and §7.2a called that seam *"structurally
    * unused... a parameter the real adapter ignores."* Pass 9 measured how far that had
    * already gone: the real primitive is `CustodyBackend.acquireElectionLease(runtimeDirectory)`,
-   * which derives `Local\<jobNameFor(R)>-election` **internally** (`adapter-win32.ts:560`) —
-   * a different string from what {@link electionLockName} returns. Two derivation rules for
-   * one lock existed side by side, and nothing failed only because the real path never
-   * travelled this interface.
+   * which derives the name **internally** — since Stage B through
+   * `adapter-win32.ts`'s `resolveSingletonNames`, as `Global\<base>-<SID>-election` or, on a
+   * diagnosed fallback, Stage A's `Local\<base>-election` (§4.3). A second derivation rule for
+   * one lock used to sit in this file, and nothing failed only because the real path never
+   * travelled this interface; it was retired at Stage B — see the note where it stood.
    *
    * That is the hazard, stated plainly: wiring this seam to the real primitive *by the name
    * it carried* would have created a **different mutex** than `acquireElectionLease` uses, so
@@ -116,23 +129,25 @@ export interface ElectionLock {
   tryAcquire(runtimeDirectory: string, timeoutMs: number): Promise<LockHandle | null>;
 }
 
-/**
- * The **reference** per-`R` lock-name derivation. Not the name the Windows adapter uses.
+/*
+ * `electionLockName` was retired at Stage B, and the reason is a defect rather than tidiness.
  *
- * Kept because it states the naming *rule* the identity must satisfy — case-folded, so two
- * spellings of one path cannot fork the singleton, and directory-distinct, so two users
- * cannot collide — and those properties are asserted against it directly. It is deliberately
- * no longer passed through {@link ElectionLock}, for the reason recorded there.
+ * It was a THIRD derivation of the lock name, called by nothing in production and kept on the
+ * ground that it *"states the naming rule the identity must satisfy — case-folded … and
+ * directory-distinct — and those properties are asserted against it directly."* The premise
+ * was false in the part that mattered. It built its name from `runtimeDirectoryIdentity`,
+ * while the live lock builds its own from `adapter-win32.ts`'s `jobNameFor` — a **different**
+ * normalizer. So the arm that asserted case-folding asserted it of a string no lock ever used,
+ * and would have gone on passing had the live derivation stopped folding case entirely: an
+ * assertion whose passing is not evidence of the property it names.
  *
- * **Do not read this as the live object name.** `adapter-win32.ts:560` derives
- * `Local\<jobNameFor(R)>-election` independently. Whether this function should be retired
- * outright, or the adapter should consume it, is queued for Rev 38: retiring it removes the
- * only statement of the rule outside an FFI-bound module, and unifying them is a change to a
- * landed adapter path that pass 9 did not need to make.
+ * The properties are real and still asserted — against the live derivation, in
+ * `embedding-broker-custody.test.ts`, where `deriveTreeAddress` already proves determinism and
+ * directory-distinctness and now proves case-folding too. §4.11.5 is explicit that *"the seam
+ * carries `R`, never a second lock name, so the adapter remains the sole naming authority"*;
+ * Stage B's `resolveSingletonNames` is that authority, and this function was the last
+ * competing statement of it.
  */
-export function electionLockName(runtimeDirectory: string): string {
-  return `sams-broker-election-${runtimeDirectoryIdentity(runtimeDirectory)}`;
-}
 
 /** How often {@link createCustodyElectionLock} re-tries a contended lease within its bound. */
 export const ELECTION_LEASE_POLL_MS = 25;
@@ -180,7 +195,10 @@ export function createCustodyElectionLock(
         const lease = await custody.acquireElectionLease(runtimeDirectory);
         if (lease.ok) {
           const held = lease.value;
-          return { release: (): Promise<void> => held.release() };
+          // The scope travels with the handle because the elector needs it two steps later,
+          // at §4.11.5's step 3½, and `election.ts` must not import the platform module to
+          // ask again — a second resolution is a second naming authority (§4.3).
+          return { release: (): Promise<void> => held.release(), singletonScope: held.scope };
         }
         if (Date.now() >= deadline) return null;
         await new Promise<void>((resolve) => { setTimeout(resolve, pollMs); });
@@ -766,6 +784,14 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
       }),
       endpoint,
       supervisorGeneration: opened,
+      // §4.3 Stage-B: the scope of the objects that will own this generation's tree, taken
+      // from the lease actually held rather than re-resolved. The elector is the only
+      // participant that both created the outer job and knows which namespace accepted it,
+      // and — as with `runtimeDirectoryBranch` directly above — the spawned supervisor could
+      // not reconstruct it: its own resolution answers for its own token, not for the token
+      // that created the job it lives in. `undefined` (an injected lock that resolved no
+      // namespace) records as `null`, meaning not established.
+      singletonScope: handle.singletonScope ?? null,
       nowMs: deps.nowMs(),
     }));
 

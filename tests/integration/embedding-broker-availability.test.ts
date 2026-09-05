@@ -220,6 +220,7 @@ async function startProvingServer(name: string, options: ProvingServerOptions): 
           socket.write(encodeResponseFrame(encodeHealthObject({
             protocolVersion: h.protocolVersion ?? PROTOCOL_VERSION,
             buildIdentity: h.buildIdentity ?? 'sams-test',
+            singletonScope: null,
             workerGeneration: GENERATION,
             state: h.state,
             executionProfile: h.executionProfile,

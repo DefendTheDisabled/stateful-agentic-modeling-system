@@ -94,7 +94,7 @@ import {
   admissionDeadlineMs,
   chunkItemsFor,
 } from './constants.js';
-import type { CustodyBackend, TreeAddress } from './custody-backend.js';
+import type { CustodyBackend, SingletonScope, TreeAddress } from './custody-backend.js';
 import {
   claimDiagnostics,
   workerExitClassOf,
@@ -377,6 +377,22 @@ export interface SupervisorConfig {
   readonly endpoint: string;
   /** §3.5.2 — recorded in health, never a send gate (DD-16). */
   readonly buildIdentity: string;
+  /**
+   * §4.3 Stage-B — the namespace the elector's objects were created in, **read from
+   * `R/diagnostics` rather than re-resolved**.
+   *
+   * The supervisor is structurally incapable of establishing this for itself. Its own
+   * namespace probe would answer for *its* token, while the fact that matters is which
+   * namespace accepted the outer job — created by the electing client, before this process
+   * existed, possibly under a differently-filtered token. Re-resolving here would produce a
+   * confident answer to the wrong question, and §4.11.5 already assigns the record's
+   * initialization to the elector for the same reason it assigns `runtimeDirectoryBranch`
+   * there: it is the only participant that knows what it did.
+   *
+   * `null` when the record was absent, malformed, or named another generation's endpoint —
+   * the same silent-refusal path that leaves `writer` null. Not established, not `'local'`.
+   */
+  readonly singletonScope: SingletonScope | null;
   readonly handshakeDeadlineMs?: number;
   readonly maxPreHandshakeConnections?: number;
   readonly custodyDeadlineMs?: number;
@@ -718,6 +734,12 @@ export class Supervisor {
       state,
       executionProfile: ready ? this.deps.worker.executionProfile() : null,
       runtimeFacts: ready ? this.deps.worker.runtimeFacts() : null,
+      // NOT gated on `ready`, unlike the two fields above — the scope belongs to the
+      // generation's custody objects, not to the worker, and `draining` is the state in which
+      // it is most worth reading. This assignment is also the tsc-checked bridge between
+      // `SingletonScope` (custody-backend) and `HealthObject`'s structural restatement of the
+      // same vocabulary: a third scope value would fail to compile here rather than drift.
+      singletonScope: this.config.singletonScope,
     };
   }
 
@@ -1923,6 +1945,10 @@ export async function runSupervisor(
       runtimeDirectory: args.runtimeDirectory,
       endpoint: args.endpoint,
       buildIdentity: args.buildIdentity,
+      // From the claimed record, not a fresh probe — see `SupervisorConfig.singletonScope`.
+      // A refused claim (absent/malformed/superseded) leaves `writer` null and this `null`:
+      // the two travel together because they have one cause.
+      singletonScope: writer?.snapshot().singletonScope ?? null,
       replacementBound: options.replacementBound,
       // **The same `posture` the start gate above read, not a second read.** §4.10's
       // replacement gate and §4.11.6's start gate must decide on one value; re-reading

@@ -424,7 +424,59 @@ export interface ElectionLease {
    * signal gets silence instead; derive the same conclusion from the tree-liveness check.
    */
   readonly priorHolderAbandoned: boolean | 'undetermined';
+  /**
+   * The namespace this lease's object was actually created in (§4.3 Stage-B).
+   *
+   * Reported rather than assumed: the selected scope is *"one broker for the user's ordinary
+   * production `R` across logon sessions"*, but the fallback is real, and §13.5.1 requires
+   * the evidence to record *"which singleton scope was actually achieved."* A caller that
+   * printed the intended scope would be recording a decision, not a result.
+   */
+  readonly scope: SingletonScope;
   release(): Promise<void>;
+}
+
+/* ------------------------------------------------------------------------- */
+/* §4.3 Stage-B — which namespace the singleton objects live in               */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The namespace the election mutex and the outer job are actually created in.
+ *
+ * **`global` is the selected scope and `local` is a diagnosed narrowing, not a variant.**
+ * §4.3 records the user's 2026-09-03 ruling — *"respect the structural isolation of user
+ * accounts"* — formalized as **one broker per user across logon sessions**, the Windows
+ * per-user-single-instance convention. Stage A only ever established one owner per
+ * `(logon session × R)`, because both objects were session-local.
+ *
+ * `local` means `Global\` creation was refused (or the current user's SID could not be
+ * obtained, so the qualified name could not be formed at all). §4.3: the implementation
+ * *"falls back to the existing `Local\` names and writes a content-free diagnostic that the
+ * scope narrowed to `(logon session × R)`; it does not fail startup, but evidence reports
+ * non-delivery of the selected cross-session scope."*
+ */
+export type SingletonScope = 'global' | 'local';
+
+/**
+ * What one process resolved about its own singleton namespace, and why.
+ *
+ * The `why` fields are what make a `local` result *diagnosable* rather than merely reported:
+ * the two causes have different remedies, and a record that carried only `'local'` would tell
+ * an operator nothing about which one occurred.
+ */
+export interface SingletonScopeFacts {
+  readonly scope: SingletonScope;
+  /**
+   * The Win32 last-error that refused `Global\` creation, or `null` when none was attempted
+   * or none failed. Content-free: a numeric OS code, never a message.
+   */
+  readonly denialError: number | null;
+  /**
+   * Whether the current user's SID was obtainable. `false` forces `local` **before** any
+   * `Global\` attempt, because the qualified name cannot be formed without it — a distinct
+   * cause from a namespace refusal, and it leaves `denialError` null.
+   */
+  readonly sidAvailable: boolean;
 }
 
 /* ------------------------------------------------------------------------- */

@@ -72,6 +72,7 @@
  * the §14.1 cleanup path and for an operator, and nothing in the normal lifecycle calls it.
  */
 
+import type { SingletonScope } from './custody-backend.js';
 import type { AclVerifier, RecordRead } from './failure-record.js';
 import { atomicReplace } from './failure-record.js';
 import type { FailureReason } from './protocol.js';
@@ -339,6 +340,21 @@ export interface DiagnosticsRecord {
   /** `generationsOpened` after this generation's write-ahead (§4.11.5). */
   readonly supervisorGeneration: number;
   readonly issuedAtMs: number;
+  /**
+   * Which namespace the singleton objects were actually created in (§4.3 Stage-B).
+   *
+   * **`null` means not established, and it is not the same as `'local'`.** A `local` value is
+   * a measured narrowing — `Global\` was refused, or the SID could not be obtained — which
+   * §13.5.1 requires be *"reported to the user as non-delivery of that cross-session clause."*
+   * `null` is the absence of a resolution at all, which is what an injected lock produces.
+   * Collapsing the two would let a harness that never asked report the fallback as achieved.
+   *
+   * Written by the elector, which is the only participant that both created the outer job and
+   * knows which namespace accepted it; the supervisor reads it rather than re-resolving, for
+   * the reason recorded on {@link DiagnosticsRecord.runtimeDirectoryBranch}'s neighbour in
+   * `election.ts`.
+   */
+  readonly singletonScope: SingletonScope | null;
 
   /* ---- maintained by the matching supervisor ---- */
 
@@ -363,10 +379,17 @@ export interface DiagnosticsRecord {
   readonly eventsOverflow: boolean;
 }
 
+/**
+ * The exact key set. **Eighteen since Stage B**, where `singletonScope` was added.
+ *
+ * The count is normative in the CP (§7.2b, §13.5.1, §6 freeze row 5 all say *"17 keys"*), so
+ * this is a CP-text divergence owed at the next revision, not a silent widening — it is
+ * disclosed in the Stage-B evidence report rather than absorbed here.
+ */
 const DIAGNOSTICS_KEYS = [
   'endpoint', 'events', 'eventsDropped', 'eventsOverflow', 'hostLogicalProcessors',
   'issuedAtMs', 'lastAvailabilityReason', 'lastWorkerExitClass', 'runtimeDirectory',
-  'runtimeDirectoryBranch', 'schema', 'stderrBytes', 'stderrOverflow',
+  'runtimeDirectoryBranch', 'schema', 'singletonScope', 'stderrBytes', 'stderrOverflow',
   'supervisorGeneration', 'updatedAtMs', 'workerBinding', 'writer',
 ] as const;
 
@@ -379,6 +402,8 @@ export interface DiagnosticsIssuance {
   readonly runtimeDirectoryBranch: DiagnosticsBranch;
   readonly endpoint: string;
   readonly supervisorGeneration: number;
+  /** §4.3 Stage-B. `null` when the lease resolved no namespace — see the record's field. */
+  readonly singletonScope: SingletonScope | null;
   readonly nowMs: number;
 }
 
@@ -391,6 +416,7 @@ export function initialDiagnostics(issuance: DiagnosticsIssuance): DiagnosticsRe
     endpoint: issuance.endpoint,
     supervisorGeneration: issuance.supervisorGeneration,
     issuedAtMs: issuance.nowMs,
+    singletonScope: issuance.singletonScope,
     writer: 'elector',
     updatedAtMs: issuance.nowMs,
     workerBinding: null,
@@ -513,6 +539,12 @@ function validateDiagnosticsObject(o: Record<string, unknown>): RecordRead<Diagn
   }
   if (!isCount(o.supervisorGeneration)) return { status: 'malformed', detail: 'supervisorGeneration' };
   if (!isCount(o.issuedAtMs)) return { status: 'malformed', detail: 'issuedAtMs' };
+  // A closed two-value vocabulary plus `null`. Written out rather than tested against a
+  // runtime array because `SingletonScope` is a type-only import here: an array would be a
+  // second statement of the same vocabulary, free to drift from the union it mirrors.
+  if (o.singletonScope !== null && o.singletonScope !== 'global' && o.singletonScope !== 'local') {
+    return { status: 'malformed', detail: 'singletonScope' };
+  }
   if (o.writer !== 'elector' && o.writer !== 'supervisor') return { status: 'malformed', detail: 'writer' };
   if (!isCount(o.updatedAtMs)) return { status: 'malformed', detail: 'updatedAtMs' };
   // **Shape-validated, not merely length-bounded.** `DiagnosticsSnapshot.workerBinding` is the
@@ -552,6 +584,7 @@ function validateDiagnosticsObject(o: Record<string, unknown>): RecordRead<Diagn
       endpoint: o.endpoint,
       supervisorGeneration: o.supervisorGeneration,
       issuedAtMs: o.issuedAtMs,
+      singletonScope: o.singletonScope as SingletonScope | null,
       writer: o.writer,
       updatedAtMs: o.updatedAtMs,
       workerBinding: o.workerBinding as string | null,

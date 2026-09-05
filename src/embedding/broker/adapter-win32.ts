@@ -57,6 +57,8 @@ import type {
   ProcessIdentity,
   ProcessLiveness,
   SerializedProcessIdentity,
+  SingletonScope,
+  SingletonScopeFacts,
   SupervisorCustody,
   TerminationOptions,
   TerminationOutcome,
@@ -90,7 +92,28 @@ function renderWin32Launch(request: CustodyLaunchRequest): { commandLine: string
 
 interface TreeAddressState {
   resourceKind: 'tree-address';
+  /** The name creation uses — the resolved scope's name, and only that one. */
   jobName: string;
+  /** The namespace {@link jobName} sits in (§4.3 Stage-B). */
+  scope: SingletonScope;
+  /**
+   * The ordered names an **opener** tries, resolved name first.
+   *
+   * Creation picks exactly one name; opening must not, and the asymmetry is deliberate. A
+   * monitor resolving a different scope than the creator would otherwise call
+   * `OpenJobObjectW` on a name nothing ever created, get `tree_not_found`, and
+   * `createCustodyTreeOps.treeLiveness` would map that to **`dead`** — electing a successor
+   * beside a live tree, which is the two-live-model-owners case §4.11.3 exists to prevent.
+   * That is not hypothetical bookkeeping: the DD-10 repair actor's trigger *is* a supervisor
+   * that will not answer health, so the health instrument that would otherwise establish life
+   * (§4.11.5's "either instrument may establish life") is exactly the one that has failed.
+   *
+   * Two processes of one user can resolve differently — an elevated and a filtered token
+   * differ in `SeCreateGlobalPrivilege`, and freeze row 9 measured only same-session,
+   * same-token behaviour. The residual is unmeasured, so the opener pays one extra
+   * `OpenJobObjectW` on the miss path rather than assuming uniform resolution.
+   */
+  openNames: readonly string[];
   runtimeDirectory: string;
 }
 
@@ -305,11 +328,193 @@ export async function awaitTreeEmpty(
 }
 
 /** Job-object names may not contain a backslash, so the runtime directory is hashed
- *  rather than embedded. Deterministic, so any client derives the same name. */
-async function jobNameFor(runtimeDirectory: string): Promise<string> {
+ *  rather than embedded. Deterministic, so any client derives the same name.
+ *
+ *  This is the **base** identity only. Since Stage B the namespace prefix and SID
+ *  qualification are added by {@link resolveSingletonNames}, which is the sole naming
+ *  authority for both the election mutex and the outer job (§4.11.5: *"the seam carries `R`,
+ *  never a second lock name, so the adapter remains the sole naming authority"*). */
+function jobNameFor(runtimeDirectory: string): string {
   const normalized = runtimeDirectory.replace(/[\\/]+$/, '').toLowerCase();
   const digest = new Bun.CryptoHasher('sha256').update(normalized).digest('hex');
   return `sams-cp063-broker-${digest.slice(0, 32)}`;
+}
+
+/* ------------------------------------------------------------------------- */
+/* §4.3 Stage-B — the singleton namespace, resolved once                      */
+/* ------------------------------------------------------------------------- */
+
+/** Everything derived from one `R`. One derivation, one home. */
+export interface SingletonNames extends SingletonScopeFacts {
+  /** What creation uses. */
+  readonly jobName: string;
+  /** What `acquireElectionLease` creates. */
+  readonly electionName: string;
+  /** What an opener tries, in order. See {@link TreeAddressState.openNames}. */
+  readonly openNames: readonly string[];
+}
+
+/**
+ * The `Local\` names are Stage A's, **unchanged and unqualified**.
+ *
+ * §4.3 says the fallback uses *"the existing `Local\` names"*, and that is taken literally:
+ * the job name stays bare (an unprefixed kernel-object name already resolves in the caller's
+ * session namespace, which is what made Stage A session-local), and the mutex keeps its
+ * explicit `Local\` prefix. Adding the SID here would buy nothing — a logon session belongs
+ * to exactly one user — while changing the fallback path's observable behaviour, which is the
+ * one path that must remain exactly what Stage A proved.
+ */
+function localNames(base: string): { jobName: string; electionName: string } {
+  return { jobName: base, electionName: `Local\\${base}-election` };
+}
+
+/** The `Global\` names carry the SID, because that namespace is machine-wide. */
+function globalNames(base: string, sid: string): { jobName: string; electionName: string } {
+  return { jobName: `Global\\${base}-${sid}`, electionName: `Global\\${base}-${sid}-election` };
+}
+
+/**
+ * Can this process create named objects in `Global\`, and does the mutex agree with the job?
+ *
+ * **Both object types are probed, and that is not belt-and-braces.** The election mutex and
+ * the outer job MUST end up in the same namespace: they are two halves of one singleton, and
+ * a design that took the lock in `Global\` while addressing the tree in the session namespace
+ * would serialize electors correctly and then repair the wrong tree. Probing one object type
+ * and concluding for the other would be an assertion whose passing is not evidence of the
+ * property it names — so both are asked, and either refusal narrows both.
+ *
+ * The probe **creates and immediately closes**; it never waits on the mutex, so it cannot
+ * acquire the lease or disturb a holder. Creating a name that already exists returns a handle
+ * to the existing object (`ERROR_ALREADY_EXISTS` as last error) — which is the singleton
+ * working, not a failure, and is deliberately **not** a fallback trigger. Only a NULL handle
+ * is.
+ */
+function probeGlobalNamespace(names: { jobName: string; electionName: string }): number | null {
+  const mutex = w32.createMutex(names.electionName);
+  if (mutex.handle === w32.NULL_HANDLE) return w32.lastError() || -1;
+  w32.closeHandle(mutex.handle);
+
+  const job = w32.createNamedJob(names.jobName);
+  if (job.handle === w32.NULL_HANDLE) return job.error || -1;
+  w32.closeHandle(job.handle);
+
+  return null;
+}
+
+/**
+ * Open the outer job under the first of `names` that exists.
+ *
+ * One home for the open-side fallback rule, for the same reason {@link resolveSingletonNames}
+ * is one home for the naming rule: two copies of a fallback are two chances for one of them
+ * to stop matching the other. Reports the LAST failure's error, so a total miss is still
+ * attributable rather than reported as a bare absence.
+ */
+function openJobByAnyName(names: readonly string[]): { handle: w32.Win32Handle; error: number } {
+  let error = 0;
+  for (const name of names) {
+    const attempt = w32.openJobByName(name);
+    if (attempt.handle !== w32.NULL_HANDLE) return attempt;
+    error = attempt.error;
+  }
+  return { handle: w32.NULL_HANDLE, error };
+}
+
+/** One resolution per `R` per process. The probe is a syscall pair, not a policy. */
+const scopeCache = new Map<string, SingletonNames>();
+
+/**
+ * §4.3 Stage-B: resolve which namespace this process's singleton objects live in, and name
+ * them.
+ *
+ * **Every consumer goes through here** — `deriveTreeAddress`, `spawnCustodiedSupervisor`,
+ * `openTreeByAddress`, `containsProcess` and `acquireElectionLease`. Before Stage B the
+ * election mutex derived its own `Local\` name at the acquire site while the job derived a
+ * bare one at the address site, and `election.ts` carried a *third*, divergent rule that
+ * nothing called. Two live derivations of one singleton is the fork §4.3 forbids arriving
+ * through the path that looks like correct wiring, so there is now one.
+ *
+ * Never throws and never fails: `local` is always available, so a denial narrows the scope
+ * rather than stopping the broker. That is §4.3's requirement — *"it does not fail startup,
+ * but evidence reports non-delivery of the selected cross-session scope."*
+ */
+/**
+ * The scope DECISION, separated from the syscalls that inform it.
+ *
+ * Split for the reason `client.ts` split `mapElectionOutcome` out of `runElection`: *"what is
+ * decidable without a platform becomes a pure function, so each branch is drivable directly
+ * instead of only through a path that needs FFI to reach."* Three of this function's four
+ * outcomes — no SID, denial, and the confusable no-fallback case — cannot be produced on a
+ * host where `Global\` simply works, so testing them through {@link resolveSingletonNames}
+ * would mean asserting only the branch this machine happens to take.
+ *
+ * `probe` returns the refusing last-error, or `null` for success. **A non-null return is the
+ * only fallback trigger.** `probeGlobalNamespace` deliberately reports success for a create
+ * that opened an existing object (`ERROR_ALREADY_EXISTS`), because that is the singleton
+ * working: the second process must open the same object to lose the race on it. A design that
+ * read collision as failure would hand every subsequent process its own `Local\` lock, and
+ * the "singleton" would be one broker per session — the exact fork §4.3 forbids, produced by
+ * the safety check meant to prevent it.
+ */
+export function decideSingletonNames(
+  base: string,
+  sid: string | null,
+  probe: (names: { jobName: string; electionName: string }) => number | null,
+): SingletonNames {
+  const local = localNames(base);
+
+  if (sid === null) {
+    // No SID, no qualified name — the `Global\` name cannot even be formed, so no attempt is
+    // made. A distinct cause from a namespace refusal, and it must not be reported as one:
+    // `denialError` stays null so a reader cannot mistake it for an attempt that was denied.
+    return {
+      ...local, scope: 'local', denialError: null, sidAvailable: false,
+      openNames: [local.jobName],
+    };
+  }
+
+  const global = globalNames(base, sid);
+  const denial = probe(global);
+  return denial === null
+    ? {
+      ...global, scope: 'global', denialError: null, sidAvailable: true,
+      openNames: [global.jobName, local.jobName],
+    }
+    : {
+      ...local, scope: 'local', denialError: denial, sidAvailable: true,
+      openNames: [local.jobName, global.jobName],
+    };
+}
+
+export function resolveSingletonNames(runtimeDirectory: string): SingletonNames {
+  const base = jobNameFor(runtimeDirectory);
+  const cached = scopeCache.get(base);
+  if (cached !== undefined) return cached;
+
+  const looked = w32.currentUserSid();
+  const resolved = decideSingletonNames(
+    base,
+    looked.ok ? looked.sid : null,
+    probeGlobalNamespace,
+  );
+
+  scopeCache.set(base, resolved);
+  return resolved;
+}
+
+/** The scope facts alone, for the elector's diagnostics record and for evidence. */
+export function resolveSingletonScope(runtimeDirectory: string): SingletonScopeFacts {
+  const { scope, denialError, sidAvailable } = resolveSingletonNames(runtimeDirectory);
+  return { scope, denialError, sidAvailable };
+}
+
+/**
+ * **TEST SEAM.** Discard the per-process resolution so an arm can drive a different one.
+ *
+ * The cache exists so the probe costs two syscalls per process rather than per call; it is
+ * also what would make a fallback arm invisible to a later arm in the same process.
+ */
+export function resetSingletonScopeCache(): void {
+  scopeCache.clear();
 }
 
 /* ------------------------------------------------------------------------- */
@@ -332,8 +537,14 @@ export function createWindowsCustodyBackend(): CustodyBackend {
     },
 
     async deriveTreeAddress(runtimeDirectory: string): Promise<CustodyResult<TreeAddress>> {
-      const jobName = await jobNameFor(runtimeDirectory);
-      return succeed(opaque<TreeAddress>({ resourceKind: 'tree-address', jobName, runtimeDirectory } satisfies TreeAddressState));
+      const names = resolveSingletonNames(runtimeDirectory);
+      return succeed(opaque<TreeAddress>({
+        resourceKind: 'tree-address',
+        jobName: names.jobName,
+        scope: names.scope,
+        openNames: names.openNames,
+        runtimeDirectory,
+      } satisfies TreeAddressState));
     },
 
     /**
@@ -611,8 +822,11 @@ export function createWindowsCustodyBackend(): CustodyBackend {
     },
 
     async openTreeByAddress(address: TreeAddress): Promise<CustodyResult<MonitoredTree>> {
-      const { jobName } = stateOf<TreeAddressState>(address);
-      const opened = w32.openJobByName(jobName);
+      const { openNames } = stateOf<TreeAddressState>(address);
+      // Every formable name, resolved scope first (see `TreeAddressState.openNames`). A miss
+      // costs one extra `OpenJobObjectW`; assuming uniform resolution across processes costs
+      // a live tree read as dead.
+      const opened = openJobByAnyName(openNames);
       if (opened.handle === w32.NULL_HANDLE) {
         return fail('tree_not_found', `OpenJobObjectW (${opened.error})`);
       }
@@ -657,8 +871,11 @@ export function createWindowsCustodyBackend(): CustodyBackend {
 
       if (asWorker) {
         job = asWorker.innerJob;
-      } else if (asAddress.resourceKind === 'tree-address' && asAddress.jobName) {
-        const opened = w32.openJobByName(asAddress.jobName);
+      } else if (asAddress.resourceKind === 'tree-address' && asAddress.openNames) {
+        // Same open-side fallback as `openTreeByAddress`, through the same helper: a
+        // membership question answered against a name nobody created is `tree_not_found`,
+        // which a caller cannot distinguish from "this process is not in the tree."
+        const opened = openJobByAnyName(asAddress.openNames);
         if (opened.handle === w32.NULL_HANDLE) {
           w32.closeHandle(proc.handle);
           return fail('tree_not_found', `OpenJobObjectW (${opened.error})`);
@@ -770,19 +987,30 @@ export function createWindowsCustodyBackend(): CustodyBackend {
      * permanently while a named mutex survives.
      */
     async acquireElectionLease(runtimeDirectory: string): Promise<CustodyResult<ElectionLease>> {
-      const name = `Local\\${await jobNameFor(runtimeDirectory)}-election`;
-      const created = w32.createMutex(name);
+      // §4.3 Stage-B: the mutex name comes from the ONE resolver, so the lease and the outer
+      // job can never end up in different namespaces (see `probeGlobalNamespace`).
+      const names = resolveSingletonNames(runtimeDirectory);
+      const created = w32.createMutex(names.electionName);
       if (created.handle === w32.NULL_HANDLE) {
+        // **Not a fallback trigger, and this is the confusable case.** A NULL handle here is
+        // a create that failed *after* the namespace was already resolved — narrowing scope
+        // now would hand this caller a second, per-session lock while another process holds
+        // the first, which is two owners rather than one. The resolver is the only place a
+        // namespace decision is made, and it is made once.
         return fail('lease_contended', `CreateMutexW (${created.error})`);
       }
       const waited = w32.waitForSingleObject(created.handle, 0);
       if (waited !== w32.WAIT_OBJECT_0 && waited !== w32.WAIT_ABANDONED) {
+        // Contention is the singleton WORKING. `ERROR_ALREADY_EXISTS` on the create above is
+        // likewise not a failure: it means this process opened the existing object, which is
+        // exactly what must happen for a second contender to lose here.
         w32.closeHandle(created.handle);
         return fail('lease_contended');
       }
       const handle = created.handle;
       let released = false;
       return succeed<ElectionLease>({
+        scope: names.scope,
         // WAIT_ABANDONED is only observable while some process keeps a handle open. A sole
         // holder gets WAIT_OBJECT_0 after a crash and cannot distinguish "I am first" from
         // "the previous holder died mid-transaction" — so this reports 'undetermined'

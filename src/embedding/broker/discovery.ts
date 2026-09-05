@@ -71,7 +71,8 @@ export interface RuntimeDirectoryEnvironment {
  * §4.3 states the consequence of divergence in its own words: *"Two instances deriving
  * different `R` values still fork the singleton and fail §2.2."* Every mechanism in the design
  * is keyed to `R` — the outer job name is `sha256(normalize(R))`, the election lock is
- * `Local\<jobName>-election`, the records are `R/token`, `R/endpoint`, `R/generations` — and
+ * `Global\<base>-<SID>-election` (Stage A's `Local\<base>-election` on a diagnosed
+ * fallback), the records are `R/token`, `R/endpoint`, `R/generations` — and
  * **nothing anywhere establishes that two participants derived the same one.** Two instances
  * under different `XDG_STATE_HOME` settings produce two supervisors, two resident models, and
  * every custody, election and liveness check reporting correctly, because each is the true

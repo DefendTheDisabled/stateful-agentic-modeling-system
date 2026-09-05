@@ -133,6 +133,7 @@ function makeGateRig(options: {
       runtimeDirectory: 'unused-by-these-arms',
       endpoint: 'unused-by-these-arms',
       buildIdentity: 'sams-test',
+      singletonScope: null,
       gpuPostureAtStart: options.gpuPostureAtStart ?? 'allowed',
       gpuRetryWindowMs: options.gpuRetryWindowMs,
       replacementBound: options.replacementBound,

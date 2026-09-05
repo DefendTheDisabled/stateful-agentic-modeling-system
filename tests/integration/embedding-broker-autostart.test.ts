@@ -200,6 +200,7 @@ async function startSupervisorStandIn(endpoint: string, token: Uint8Array): Prom
           socket.write(encodeResponseFrame(encodeHealthObject({
             protocolVersion: PROTOCOL_VERSION,
             buildIdentity: 'sams-test-autostart',
+            singletonScope: null,
             workerGeneration: GENERATION,
             state: 'ready',
             executionProfile: PROFILE,

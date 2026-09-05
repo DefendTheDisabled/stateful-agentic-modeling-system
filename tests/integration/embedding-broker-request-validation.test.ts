@@ -196,6 +196,7 @@ async function startWireServer(name: string): Promise<WireServer> {
             buildIdentity: 'sams-test',
             workerGeneration: GENERATION,
             state: 'ready',
+            singletonScope: null,
             executionProfile: PROFILE,
             runtimeFacts: { nativeInferenceBuild: { resolution: 'manifest_resolved' } },
           })));
@@ -490,6 +491,7 @@ describe('CP-063 §4.6 — the writer-side cap, and an honest record of its reac
       buildIdentity: 'sams-test',
       workerGeneration: GENERATION,
       state: 'ready',
+      singletonScope: null,
       executionProfile: hugeProfile,
       runtimeFacts: { nativeInferenceBuild: { resolution: 'manifest_resolved' } },
     });

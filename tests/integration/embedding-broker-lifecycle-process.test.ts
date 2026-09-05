@@ -549,6 +549,7 @@ async function makeRig(name: string, options: RigOptions): Promise<Rig> {
       runtimeDirectory: dir,
       endpoint,
       buildIdentity: 'sams-test',
+      singletonScope: null,
       custodyDeadlineMs: options.custodyDeadlineMs,
       replacementBound: options.replacementBound,
     },

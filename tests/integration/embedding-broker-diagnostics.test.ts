@@ -88,6 +88,12 @@ const ISSUANCE = {
   runtimeDirectoryBranch: 'xdg_state_home' as const,
   endpoint: '\\\\.\\pipe\\sams-broker-abc',
   supervisorGeneration: 7,
+  // `null`, not `'local'`: this harness injects no lease and resolves no namespace, so the
+  // truthful value is *not established*. Writing `'local'` here would make every arm in this
+  // file report an achieved fallback that nothing measured — §13.5.1 requires the evidence to
+  // record *"which singleton scope was actually achieved"*, and a default is not an outcome.
+  // The two real values get their own arms below rather than riding the shared constant.
+  singletonScope: null,
   nowMs: 1_000,
 };
 

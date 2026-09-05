@@ -784,6 +784,7 @@ describe('CP-063 §4.4 — flight schemas are strict in both directions', () => 
       buildIdentity: '0.1.0',
       workerGeneration: 'a'.repeat(32),
       state: 'ready',
+      singletonScope: null,
       // Reuse the file's existing PROFILE rather than building a second compared core: two
       // constructions of the same thing drift, and this one is about the health schema.
       executionProfile: PROFILE,

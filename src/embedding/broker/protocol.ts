@@ -261,14 +261,40 @@ export interface HealthObject {
   readonly state: WorkerState;
   readonly executionProfile: ComparedCore | null;
   readonly runtimeFacts: unknown | null;
+  /**
+   * §4.3 Stage-B — which namespace this supervisor's singleton objects were created in, as
+   * the elector recorded it. `null` means the supervisor could not establish it.
+   *
+   * **Deliberately NOT gated on `state === 'ready'`**, unlike the two fields above. The scope
+   * is a property of the generation's custody objects, not of the worker, and the states in
+   * which it is most worth reading — `starting`, and above all `draining` — are exactly the
+   * ones where a ready-gated field would be null. §13.5.1 requires evidence of *"which
+   * singleton scope was actually achieved"*; a fact that disappears whenever the supervisor is
+   * unwell is not that evidence.
+   *
+   * ## What this MUST NOT be used for, recorded because the misuse is attractive
+   *
+   * It is **not** an input to destructive repair. A monitor is tempted to compare this against
+   * its own resolution before terminating a tree by outer-job name — but the two triggers that
+   * reach repair make that comparison worthless or unsafe. An unresponsive supervisor sends no
+   * health at all, so there is nothing to compare; and a peer that answers while failing the
+   * §4.4 possession proof is, by construction, a peer whose frames are attacker-controlled
+   * under F4 — reading a namespace out of it and acting destructively on the answer would let
+   * an unproven peer steer a kill. This field is trustworthy only **after** proof succeeds,
+   * which is precisely the path (`stale_records` / `not_ready`) on which §4.11.4 forbids
+   * repair outright. Its value is post-proof observability and forked-singleton diagnosis, and
+   * the open-side name fallback in `adapter-win32.ts` — not this field — is what keeps repair
+   * addressing the right tree.
+   */
+  readonly singletonScope: 'global' | 'local' | null;
 }
 
 const CLIENT_HELLO_KEYS = ['nonce_c'] as const;
 const SERVER_PROOF_KEYS = ['nonce_s', 'proof_s'] as const;
 const CLIENT_PROOF_KEYS = ['pid', 'proof_c', 'startTime'] as const;
 const HEALTH_OBJECT_KEYS = [
-  'buildIdentity', 'executionProfile', 'protocolVersion', 'runtimeFacts', 'state',
-  'workerGeneration',
+  'buildIdentity', 'executionProfile', 'protocolVersion', 'runtimeFacts', 'singletonScope',
+  'state', 'workerGeneration',
 ] as const;
 
 /* ------------------------------------------------------------------------- */
@@ -739,6 +765,12 @@ export function parseHealthObject(json: string): ParseResult<HealthObject> {
   const state = o.state;
   if (typeof state !== 'string' || !WORKER_STATES.includes(state as WorkerState)) return reject('state');
 
+  // Validated OUTSIDE the `ready` gate below, because the field is not ready-gated: see
+  // `HealthObject.singletonScope`. A closed two-value vocabulary plus `null`; anything else is
+  // a malformed frame rather than an unknown-but-tolerable extension, exactly as `state` is.
+  const scope = o.singletonScope;
+  if (scope !== null && scope !== 'global' && scope !== 'local') return reject('singletonScope');
+
   // §4.4: `executionProfile` and `runtimeFacts` are JSON null unless `state` is `ready`.
   // Enforced in both directions — a `ready` health frame with a null profile is exactly the
   // shape that would let a client send text against an unverified worker.
@@ -762,6 +794,7 @@ export function parseHealthObject(json: string): ParseResult<HealthObject> {
       state: state as WorkerState,
       executionProfile: (profile ?? null) as ComparedCore | null,
       runtimeFacts: o.runtimeFacts ?? null,
+      singletonScope: scope,
     },
   };
 }

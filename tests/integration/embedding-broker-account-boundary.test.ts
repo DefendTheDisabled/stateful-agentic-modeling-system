@@ -992,6 +992,7 @@ async function startSupervisor(
       runtimeDirectory: dir,
       endpoint,
       buildIdentity: 'sams-test',
+      singletonScope: null,
       handshakeDeadlineMs: opts.handshakeDeadlineMs,
       maxPreHandshakeConnections: opts.cap,
     },
@@ -1254,7 +1255,7 @@ describe('§9.1 item 9(4)(c) - absent/truncated/malformed token records reach BO
 
     const events: SupervisorDiagnostic[] = [];
     const supervisor = new Supervisor(
-      { runtimeDirectory: dir, endpoint, buildIdentity: 'sams-test' },
+      { runtimeDirectory: dir, endpoint, buildIdentity: 'sams-test', singletonScope: null },
       { channel, worker: stubWorker(), nowMs: () => Date.now(), diagnostic: (e) => { events.push(e); } },
     );
     const started = await supervisor.start();
@@ -1271,7 +1272,7 @@ describe('§9.1 item 9(4)(c) - absent/truncated/malformed token records reach BO
       const { dir, endpoint } = provision(name);
       writeFileSync(join(dir, TOKEN_FILE), bytes);
       const supervisor = new Supervisor(
-        { runtimeDirectory: dir, endpoint, buildIdentity: 'sams-test' },
+        { runtimeDirectory: dir, endpoint, buildIdentity: 'sams-test', singletonScope: null },
         { channel, worker: stubWorker(), nowMs: () => Date.now() },
       );
       const started = await supervisor.start();
@@ -1727,6 +1728,7 @@ const DRAINING_HEALTH = {
   state: 'draining' as const,
   executionProfile: null,
   runtimeFacts: null,
+  singletonScope: null,
 };
 
 describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () => {
@@ -1744,7 +1746,7 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
     const dispatched: string[][] = [];
     const events: SupervisorDiagnostic[] = [];
     const supervisor = new Supervisor(
-      { runtimeDirectory: dir, endpoint: endpoint2, buildIdentity: 'sams-test' },
+      { runtimeDirectory: dir, endpoint: endpoint2, buildIdentity: 'sams-test', singletonScope: null },
       {
         channel,
         worker: stubWorker({}, dispatched),

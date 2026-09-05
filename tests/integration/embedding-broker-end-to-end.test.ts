@@ -697,6 +697,7 @@ describe('CP-063 §4.3 — the concurrent-start race', () => {
             health: {
               protocolVersion: PROTOCOL_VERSION,
               buildIdentity: 'sams-test-e2e',
+              singletonScope: null,
               workerGeneration: 'a'.repeat(32),
               state: 'ready' as const,
               executionProfile: null,

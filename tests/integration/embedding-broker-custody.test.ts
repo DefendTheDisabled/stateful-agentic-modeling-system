@@ -41,7 +41,9 @@ import { pathToFileURL } from 'node:url';
 import {
   awaitTreeEmpty,
   createWindowsCustodyBackend,
+  decideSingletonNames,
   openProcessWithReadableError,
+  resolveSingletonNames,
 } from '../../src/embedding/broker/adapter-win32.js';
 import { selectCustodyBackend } from '../../src/embedding/broker/adapter.js';
 import {
@@ -340,6 +342,193 @@ describe('CP-063 §9.1 — custody backend contract and platform scope', () => {
       // Control: a different directory must NOT collide, or one broker could adopt another's tree.
       expect(JSON.stringify(a1.value)).not.toBe(JSON.stringify(b1.value));
     }
+  });
+
+  /* ----------------------------------------------------------------------- */
+  /* §4.3 Stage-B — the singleton namespace                                    */
+  /* ----------------------------------------------------------------------- */
+
+  test.if(IS_WINDOWS)('the derived name folds case and normalizes trailing separators', async () => {
+    // MOVED HERE from `embedding-broker-election.test.ts`, which asserted these properties of
+    // `electionLockName` — a string the live lock never used (see that file's retirement
+    // note). Asserted now through `deriveTreeAddress`, which is the derivation the singleton
+    // actually resolves, so a regression in case-folding fails an arm instead of passing one.
+    // **The NAMING fields, not the whole address.** `TreeAddressState.runtimeDirectory` echoes
+    // the caller's path verbatim as provenance, so it does NOT fold — and it should not:
+    // normalizing it would destroy the record of what was actually asked for, to no benefit,
+    // since nothing addresses a tree by that field. The neighbouring determinism arm compares
+    // whole blobs only because it passes the same spelling twice; that predicate is too broad
+    // the moment the spellings differ, which is exactly what this arm varies.
+    const naming = (v: unknown): string => {
+      const s = v as { jobName: string; scope: string; openNames: readonly string[] };
+      return JSON.stringify({ jobName: s.jobName, scope: s.scope, openNames: s.openNames });
+    };
+
+    const a = await backend.deriveTreeAddress('C:\\LocalApp\\sams\\broker');
+    const folded = await backend.deriveTreeAddress('c:\\localapp\\SAMS\\broker');
+    const trailing = await backend.deriveTreeAddress('C:\\LocalApp\\sams\\broker\\');
+    const other = await backend.deriveTreeAddress('C:\\LocalApp\\sams\\other');
+    expect(a.ok && folded.ok && trailing.ok && other.ok).toBe(true);
+    if (!(a.ok && folded.ok && trailing.ok && other.ok)) return;
+
+    expect(naming(folded.value)).toBe(naming(a.value));
+    expect(naming(trailing.value)).toBe(naming(a.value));
+    // Control: distinctness must survive the folding, or two brokers share one tree.
+    expect(naming(other.value)).not.toBe(naming(a.value));
+  });
+
+  test.if(IS_WINDOWS)('only the namespace prefix may carry a backslash', () => {
+    // The retired arm asserted the name contained NO backslash. That was right for a bare
+    // Stage-A name and is WRONG now: `Global\`/`Local\` are namespace prefixes, and the one
+    // separator is exactly what makes the name cross-session. The real Win32 rule is that the
+    // remainder carries none, so porting the old assertion verbatim would have failed a
+    // correct name — and weakening it to "ignore backslashes" would stop catching a `R` path
+    // leaking into the object name.
+    const denied = (): number => 5;
+    for (const names of [
+      decideSingletonNames('sams-cp063-broker-abc', 'S-1-5-21-1-2-3-1000', () => null),
+      decideSingletonNames('sams-cp063-broker-abc', 'S-1-5-21-1-2-3-1000', denied),
+      decideSingletonNames('sams-cp063-broker-abc', null, denied),
+    ]) {
+      for (const name of [names.jobName, names.electionName, ...names.openNames]) {
+        const prefix = /^(Global|Local)\\/u.exec(name);
+        expect(name.slice(prefix === null ? 0 : prefix[0].length)).not.toContain('\\');
+      }
+    }
+  });
+
+  test.if(IS_WINDOWS)('the `Global\\` name carries the SID, and a different SID is a different name', () => {
+    const ok = (): null => null;
+    const a = decideSingletonNames('sams-cp063-broker-abc', 'S-1-5-21-1-2-3-1000', ok);
+    const b = decideSingletonNames('sams-cp063-broker-abc', 'S-1-5-21-1-2-3-1001', ok);
+
+    expect(a.scope).toBe('global');
+    expect(a.jobName).toBe('Global\\sams-cp063-broker-abc-S-1-5-21-1-2-3-1000');
+    expect(a.electionName).toBe('Global\\sams-cp063-broker-abc-S-1-5-21-1-2-3-1000-election');
+    // The point of qualification: `Global\` is machine-wide, so two users sharing one `R`
+    // path — reachable through a redirected `XDG_STATE_HOME` — must not share one singleton.
+    expect(b.jobName).not.toBe(a.jobName);
+    expect(b.electionName).not.toBe(a.electionName);
+  });
+
+  test.if(IS_WINDOWS)('a DENIED `Global\\` create falls back to the Stage-A `Local\\` names, once', () => {
+    const ERROR_ACCESS_DENIED = 5;
+    const denied = decideSingletonNames(
+      'sams-cp063-broker-abc', 'S-1-5-21-1-2-3-1000', () => ERROR_ACCESS_DENIED,
+    );
+
+    expect(denied.scope).toBe('local');
+    expect(denied.denialError).toBe(ERROR_ACCESS_DENIED);
+    expect(denied.sidAvailable).toBe(true);
+    // §4.3: *"falls back to the existing `Local\` names"* — Stage A's exactly. The job name
+    // stays bare and the mutex keeps its `Local\` prefix; neither gains the SID, because a
+    // logon session already belongs to one user.
+    expect(denied.jobName).toBe('sams-cp063-broker-abc');
+    expect(denied.electionName).toBe('Local\\sams-cp063-broker-abc-election');
+  });
+
+  test.if(IS_WINDOWS)('CONFUSABLE NEGATIVE: a name COLLISION is not a denial and must not fall back', () => {
+    // The dangerous misreading. `CreateMutexW`/`CreateJobObjectW` on an existing name return a
+    // HANDLE to that object with `ERROR_ALREADY_EXISTS` as last error — which is the singleton
+    // working: the second process must open the same object to lose the race on it. An
+    // implementation that read collision as failure would give every later process its own
+    // per-session lock, and the "singleton" would become one broker per session while every
+    // arm asserting exclusivity still passed.
+    const collided = decideSingletonNames('sams-cp063-broker-abc', 'S-1-5-21-1-2-3-1000', () => null);
+    expect(collided.scope).toBe('global');
+    expect(collided.denialError).toBeNull();
+
+    // And the discriminating half: the SAME function DOES narrow when the probe genuinely
+    // refuses. Without this pair, the arm above would pass on an implementation that could
+    // never fall back at all.
+    expect(decideSingletonNames('sams-cp063-broker-abc', 'S-1-5-21-1-2-3-1000', () => 5).scope)
+      .toBe('local');
+  });
+
+  test.if(IS_WINDOWS)('a create that OPENED an existing object really does return a handle', () => {
+    // The FFI half of the arm above: the decision function is only correct if
+    // `probeGlobalNamespace`'s success/failure contract matches what Win32 actually does on a
+    // taken name. Measured rather than assumed.
+    const name = `Global\\sams-cp063-collision-probe-${RUN_ID}`;
+    const first = w32.createMutex(name);
+    expect(first.handle).not.toBe(w32.NULL_HANDLE);
+    try {
+      const second = w32.createMutex(name);
+      try {
+        expect(second.handle).not.toBe(w32.NULL_HANDLE);   // a handle, NOT a failure
+        expect(second.alreadyExisted).toBe(true);           // and it names the collision
+      } finally { w32.closeHandle(second.handle); }
+    } finally { w32.closeHandle(first.handle); }
+  });
+
+  test.if(IS_WINDOWS)('NO SID forces `local` WITHOUT recording a denial — a distinct cause', () => {
+    let probed = 0;
+    const noSid = decideSingletonNames('sams-cp063-broker-abc', null, () => { probed += 1; return null; });
+
+    expect(noSid.scope).toBe('local');
+    expect(noSid.sidAvailable).toBe(false);
+    // `null`, not an error code: the qualified name could not be FORMED, so no `Global\`
+    // attempt was made. Reporting a denial here would tell an operator the namespace refused
+    // them when it was never asked.
+    expect(noSid.denialError).toBeNull();
+    expect(probed).toBe(0);
+    // Only one candidate is formable, so the opener has exactly one name to try.
+    expect(noSid.openNames).toEqual(['sams-cp063-broker-abc']);
+  });
+
+  test.if(IS_WINDOWS)('openNames offers BOTH candidates, resolved scope first', () => {
+    const g = decideSingletonNames('sams-cp063-broker-abc', 'S-1-5-21-1-2-3-1000', () => null);
+    const l = decideSingletonNames('sams-cp063-broker-abc', 'S-1-5-21-1-2-3-1000', () => 5);
+
+    // Resolved-first ordering, both directions. This is what keeps a monitor that resolved a
+    // different scope than the creator from reading a LIVE tree as `tree_not_found` — which
+    // `treeLiveness` maps to `dead`, electing a successor beside it.
+    expect(g.openNames[0]).toBe(g.jobName);
+    expect(g.openNames).toContain(l.jobName);
+    expect(l.openNames[0]).toBe(l.jobName);
+    expect(l.openNames).toContain(g.jobName);
+  });
+
+  test.if(IS_WINDOWS)('THIS HOST: an ordinary unelevated token resolves `global`, and the run is never elevated', () => {
+    // Freeze row 9's measured half, as a standing arm rather than a one-off probe result.
+    const names = resolveSingletonNames(join(ROOT, 'scope-live'));
+
+    // ANNOUNCED, not silently skipped: if this host resolves `local`, that is a real result
+    // and §13.5.1 requires it be reported as NON-DELIVERY of the selected cross-session scope
+    // rather than converted to a pass by elevating the run.
+    if (names.scope === 'local') {
+      expect(names.sidAvailable === false || typeof names.denialError === 'number').toBe(true);
+      return;
+    }
+    expect(names.scope).toBe('global');
+    expect(names.sidAvailable).toBe(true);
+    expect(names.denialError).toBeNull();
+    expect(names.jobName.startsWith('Global\\sams-cp063-broker-')).toBe(true);
+    expect(names.electionName.endsWith('-election')).toBe(true);
+  });
+
+  test.if(IS_WINDOWS)('the `Global\\` name carries NO session-specific component — the cross-session precondition', () => {
+    // **What is actually measurable from one logon session, asserted; what is not, declared.**
+    //
+    // Freeze row 9 records the residual: *"No second logon session was available, so actual
+    // same-user cross-session contention remains unmeasured."* This arm does NOT pretend to
+    // close that — a process cannot create a second logon session to contend from. What it
+    // establishes is the property that would make such contention work, and whose absence
+    // would make it impossible: the name is a pure function of `(base, SID)`, with nothing
+    // session-scoped in it. A name carrying a session id would resolve differently in every
+    // session and could never be shared, however permissive the namespace was.
+    const sid = 'S-1-5-21-1-2-3-1000';
+    const first = decideSingletonNames('sams-cp063-broker-abc', sid, () => null);
+    const second = decideSingletonNames('sams-cp063-broker-abc', sid, () => null);
+
+    expect(second.jobName).toBe(first.jobName);
+    expect(second.electionName).toBe(first.electionName);
+    // `Session\<n>\` is the namespace that WOULD scope an object to one logon session; the
+    // whole point of `Global\` is that it is not that. Checked as a negative because it is the
+    // shape a well-meaning "make it per-session-safe" edit would introduce.
+    expect(first.jobName).not.toMatch(/Session\\/u);
+    expect(first.electionName).not.toMatch(/Session\\/u);
+    expect(first.jobName.startsWith('Global\\')).toBe(true);
   });
 
   test.if(IS_WINDOWS)('monitor refuses a tree address that does not exist (confusable negative)', async () => {

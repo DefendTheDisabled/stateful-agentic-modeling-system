@@ -34,7 +34,6 @@ import {
   type SupervisorLiveness,
   createElectionLiveness,
   elect,
-  electionLockName,
   freshEndpointName,
 } from '../../src/embedding/broker/election.js';
 import type { ProbeOutcome } from '../../src/embedding/broker/discovery.js';
@@ -104,12 +103,22 @@ const req = (over: Partial<Req> = {}): Req => ({ ...BASE, runtimeDirectory: dir,
 /* ========================================================================= */
 
 describe('CP-063 §4.11.3 / §4.3 — derived names', () => {
-  test('the lock name is stable per `R` and namespace-safe', () => {
-    const a = electionLockName('C:\\LocalApp\\sams\\broker');
-    expect(a).toBe(electionLockName('c:\\localapp\\SAMS\\broker'));   // Windows paths fold
-    expect(a).not.toContain('\\');
-    expect(a).not.toBe(electionLockName('C:\\LocalApp\\sams\\other'));
-  });
+  /*
+   * The lock-name arm that stood here was RETIRED at Stage B, and its coverage MOVED rather
+   * than disappeared — see `embedding-broker-custody.test.ts`, "the derived name folds case".
+   *
+   * It asserted case-folding and directory-distinctness of `electionLockName`, which built its
+   * string from `runtimeDirectoryIdentity`. The live lock has never used that function: it
+   * derives its own name from `adapter-win32.ts`'s `jobNameFor`, a different normalizer. So the
+   * arm proved those properties of a string no lock has ever used, and would have kept passing
+   * had the live derivation stopped folding case altogether — an assertion whose passing is not
+   * evidence of the property it names.
+   *
+   * The properties are real and still required, so they are now asserted where the singleton
+   * actually resolves its names, through `deriveTreeAddress`. That home is Windows-only,
+   * because the live derivation is; this file stays platform-neutral, which is why the arm
+   * moved rather than being rewritten in place.
+   */
 
   test('each endpoint name is FRESH — a fixed name would be pollable (§4.3)', () => {
     const a = freshEndpointName(dir);
@@ -559,6 +568,7 @@ describe('CP-063 §4.11.5 — createElectionLiveness composes tree and probe', (
     buildIdentity: 'sams-test',
     workerGeneration: 'a'.repeat(32),
     state,
+    singletonScope: null,
     executionProfile: null,
     runtimeFacts: state === 'ready' ? {} : null,
   });
