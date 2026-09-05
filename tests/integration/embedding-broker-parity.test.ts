@@ -57,8 +57,17 @@ const EVIDENCE = join(PACKAGE_ROOT, '..', 'Artifacts_Agents', 'evidence', 'cp063
 const REF_A = join(EVIDENCE, 'stage-a', 'refs', 'selfcal-cpu-q8-A.json');
 const REF_B = join(EVIDENCE, 'stage-a', 'refs', 'selfcal-cpu-q8-B.json');
 const DIGESTS = join(EVIDENCE, 'stage-a', 'refs', 'artifact-closure-digests.json');
-/** The Stage-0 WebGPU/fp16 oracle — same corpus, different profile. */
-const REF_FP16 = join(EVIDENCE, 'stage-0', 'raw', 'filter2', 'selfcal-A.json');
+/**
+ * The WebGPU/fp16 oracle — same corpus, different profile.
+ *
+ * Regenerated at the current tree through `NomicEmbeddingProvider('webgpu')` so §13.5.1
+ * clause 1's *"same-version in-process provider at both bindings"* is true as worded; the
+ * previous target (`stage-0/raw/filter2/selfcal-A.json`) was a raw `@huggingface/transformers`
+ * pipeline at baseline `0728e601` (Fresh B-1). The two are **bitwise identical** — 22/22
+ * scalar, 4/4 batch — so no assertion here changes value; see the fuller note in
+ * `embedding-broker-end-to-end.test.ts` and `stage-b/harness/b1/selfcal-fp16.ts`.
+ */
+const REF_FP16 = join(EVIDENCE, 'stage-b', 'refs', 'selfcal-fp16-A.json');
 
 interface ScalarRef { vec?: string; dims?: number; l2?: number }
 interface BatchRef { vecs?: string[] | null; caseIds?: string[]; count?: number }

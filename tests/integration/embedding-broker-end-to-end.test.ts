@@ -48,7 +48,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import {
@@ -97,8 +97,24 @@ const CLIENT_ENTRY = join(PACKAGE_ROOT, 'tests', 'fixtures', 'embedding-broker',
 const EVIDENCE = join(PACKAGE_ROOT, '..', 'Artifacts_Agents', 'evidence', 'cp063');
 /** The CPU/q8 oracle A1 is measured against — the profile Stage A actually runs. */
 const REF_A = join(EVIDENCE, 'stage-a', 'refs', 'selfcal-cpu-q8-A.json');
-/** The Stage-0 WebGPU/fp16 oracle: same corpus, different profile. The confusable negative. */
-const REF_FP16 = join(EVIDENCE, 'stage-0', 'raw', 'filter2', 'selfcal-A.json');
+/**
+ * The WebGPU/fp16 oracle: same corpus, different profile. The confusable negative.
+ *
+ * **Regenerated at the current tree, and the move is what makes §13.5.1 clause 1 true as
+ * worded.** That clause names the oracle a *"same-version in-process provider at both
+ * bindings"*. The CPU/q8 half always was one; this half pointed at
+ * `stage-0/raw/filter2/selfcal-A.json`, produced at baseline `0728e601` by a **raw
+ * `@huggingface/transformers` pipeline** — neither the provider nor this tree. (Fresh B-1.)
+ *
+ * **The substitution is a no-op in vectors, which is the result rather than an excuse.**
+ * `stage-b/harness/b1/selfcal-fp16.ts` regenerated it through `NomicEmbeddingProvider('webgpu')`
+ * twice in separate processes: A≡B, A≡Stage-0 and B≡Stage-0 all **bitwise**, 22/22 scalar and
+ * 4/4 batch. So the clause was false as *worded* while the measurement it governed was never
+ * wrong. The comparator's own confusable negative — the CPU/q8 reference — differs on 22/22
+ * scalar and 4/4 batch, so those three equalities are discriminating results and not a
+ * comparator that returns "equal".
+ */
+const REF_FP16 = join(EVIDENCE, 'stage-b', 'refs', 'selfcal-fp16-A.json');
 
 interface ScalarRef { vec?: string; dims?: number }
 interface RefFile { corpus: { fingerprint: string }; scalar: Record<string, ScalarRef> }
@@ -138,20 +154,33 @@ type VramReading = { readonly mib: number } | { readonly unmeasurable: string };
  * Free device memory, or a **reason** it could not be read.
  *
  * **A reason, not `null`, and the distinction is what this function is for.** `nvidia-smi`
- * answers `7002` from an ordinary shell and did **not** answer inside the isolated test child
- * — under a bare name and under the absolute `System32` path alike. Returning `null` made that
- * indistinguishable from "no GPU present", and two successive guesses at the cause (name
- * resolution, then PATH) were both wrong. This returns what actually happened so the arm can
- * report it instead of a third guess.
+ * answers from an ordinary shell and used **not** to answer inside the isolated test child —
+ * under a bare name and under the absolute `System32` path alike.
  *
- * **Where the gate really lives.** The standing Stage-B protocol — refuse a model-loading
- * spawn below {@link VRAM_GATE_MIB} free, poll, then stop and report — is an *operator*
- * protocol, and `CP063_GPU=1` is the operator asserting the window is open after checking.
- * So an unmeasurable device does not block the arm: it is recorded and the run proceeds on
- * that authority. A measurable device that is genuinely short still refuses, because that is
- * the case the threshold exists for and the instrument works wherever it can answer at all.
- * Failing closed on an instrument that cannot run *here* would block the measurement the gate
- * exists to protect, which is a safeguard costing more than it adds.
+ * ## The cause is now established, and it was neither of the two guesses
+ *
+ * The child's environment omitted **both** `ProgramFiles` and `ProgramW6432`, and NVML's init
+ * requires at least one of them. The binary launched and ran; it failed *inside* NVML,
+ * reporting `Failed to initialize NVML: Unknown Error` on stdout with **exit 255 and empty
+ * stderr** — which is why it read as a launch failure and drew two wrong guesses (name
+ * resolution, then PATH). Settled by bisection in both directions: adding either key to the
+ * isolated set flips 255 -> 0, and removing **both** from a full environment reproduces 255.
+ * 22 other candidates, `DriverData` included, changed nothing. Both keys are now in
+ * `SAFE_INHERITED_ENV_KEYS`, so this function answers in the child.
+ *
+ * ## Why an unmeasurable device now FAILS the arm, reversing the previous stance
+ *
+ * This used to record the failure and proceed on the operator's `CP063_GPU=1` authority, on
+ * the reasoning that failing closed on *"an instrument that cannot run here"* costs more than
+ * it adds. That reasoning was sound while the instrument genuinely could not run here. It no
+ * longer holds: the instrument works, so an unreadable device is an anomaly rather than an
+ * expected limitation of the harness.
+ *
+ * And the clause it serves is a **universal** — §13.5.1: *"every GPU arm … its immediately
+ * preceding measurement establishes >= 4,736 MiB free"* (Fresh B-2, which found this arm was
+ * the one exception). A universal cannot be satisfied by a spawn that took no measurement, so
+ * proceeding without one would leave the clause unmet in exactly the place it was raised.
+ * Absence is not "enough free".
  */
 function readFreeVram(): VramReading {
   const attempts: string[] = [];
@@ -178,6 +207,29 @@ function readFreeVram(): VramReading {
     }
   }
   return { unmeasurable: attempts.join(' | ') };
+}
+
+/**
+ * Append one line to the durable GPU gate log, and echo it.
+ *
+ * **Why a file rather than only an assertion.** §13.5.1 clause 3 is about *ordering* — the
+ * measurement must immediately precede the spawn — and an assertion that passes leaves no
+ * evidence of when it was taken. The line is timestamped and kept beside the other Stage-B GPU
+ * evidence, so the clause can be checked after the fact instead of taken on trust.
+ *
+ * **Opt-in, so an ordinary suite run writes nothing.** Only a `CP063_GPU=1` run reaches it,
+ * which is the same operator authority that lets the arm run at all. A failure to write is
+ * swallowed deliberately: losing the log must not turn a GPU measurement into a red test.
+ */
+function gateLog(line: string): void {
+  const stamped = `${new Date().toISOString()} ${line}\n`;
+  process.stderr.write(`[gate] ${line}\n`);
+  if (!GPU_REQUESTED) return;
+  try {
+    const dir = join(EVIDENCE, 'stage-b', 'raw', 'e2e-gpu-gate');
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, 'gate.log'), stamped);
+  } catch { /* the log is evidence, not a gate; never fail the arm for it */ }
 }
 
 const backend = IS_WINDOWS ? createWindowsCustodyBackend() : null;
@@ -658,17 +710,21 @@ describe('CP-063 §4.3 — a first request spawns a supervisor and returns a rea
     'REAL CHAIN on the GPU: cold start -> spawned supervisor -> webgpu/fp16 worker -> bitwise-correct vector',
     async () => {
       /* ---- the gate, BEFORE the spawn --------------------------------------------- */
+      //
+      // §13.5.1 clause 3 is a universal over GPU arms, and this arm was its one exception
+      // (Fresh B-2). The reading is taken HERE — by the test process, immediately before the
+      // spawn that loads a model — and it is RECORDED, because a measurement that leaves no
+      // trace cannot afterwards be shown to have preceded anything.
       const vram = readFreeVram();
-      if ('mib' in vram) {
-        expect(vram.mib,
-          `a model-loading GPU spawn is refused below ${VRAM_GATE_MIB} MiB free - saw ${String(vram.mib)}`)
-          .toBeGreaterThanOrEqual(VRAM_GATE_MIB);
-      } else {
-        // Recorded, never silent: the run proceeds on the operator's `CP063_GPU=1` authority,
-        // and the log says exactly which instrument refused to answer and how.
-        // eslint-disable-next-line no-console
-        console.warn(`[cp063] free VRAM UNMEASURABLE in the isolated child - ${vram.unmeasurable}`);
-      }
+      gateLog(`realchain-gpu: reading ${'mib' in vram ? `free=${String(vram.mib)}MiB` : `UNMEASURABLE ${vram.unmeasurable}`}`);
+      expect('mib' in vram,
+        `the gate must be MEASURED immediately before the spawn - ${'mib' in vram ? '' : vram.unmeasurable}`)
+        .toBe(true);
+      if (!('mib' in vram)) throw new Error('unreachable');
+      expect(vram.mib,
+        `a model-loading GPU spawn is refused below ${VRAM_GATE_MIB} MiB free - saw ${String(vram.mib)}`)
+        .toBeGreaterThanOrEqual(VRAM_GATE_MIB);
+      gateLog(`realchain-gpu: OPEN free=${String(vram.mib)}MiB >= ${VRAM_GATE_MIB}MiB - spawning`);
 
       /* ---- the fp16 closure, staged into a cache root of ITS OWN -------------------- */
       //

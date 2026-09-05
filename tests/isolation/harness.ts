@@ -52,6 +52,27 @@ const SAFE_INHERITED_ENV_KEYS = [
   // path, no secret, and no isolation-relevant state, so inheriting it costs the layout
   // nothing.
   'CP063_GPU',
+  // CP-063 Stage B, Fresh B-2. **Measured, not guessed** — and the two previous guesses at
+  // this failure (name resolution, then PATH) were both wrong, which is why it was settled by
+  // bisection instead of a third.
+  //
+  // `nvidia-smi.exe` launches and runs fine in the isolated child; what fails is NVML's own
+  // init, which reports `Failed to initialize NVML: Unknown Error` on stdout and **exit 255
+  // with empty stderr**. The necessary-and-sufficient condition is the presence of at least
+  // ONE of `ProgramFiles` / `ProgramW6432`. Established in both directions rather than
+  // additively only: adding either to the isolated set flips 255 -> 0, and removing **both**
+  // from a full environment reproduces 255 (removing either alone does not, because on this
+  // host they hold the same value and each covers for the other). 22 other candidates —
+  // `DriverData` among them — were tested individually and changed nothing.
+  //
+  // Both are listed so a host where they legitimately differ is still covered. They are
+  // machine-invariant OS paths: no secret, no isolation-relevant state, and nothing pointing
+  // into the isolation root — the same argument `CP063_GPU` carries directly above.
+  //
+  // Without this the §13.5.1 clause-3 gate is unmeasurable exactly where it must hold: the
+  // free-VRAM reading *immediately preceding* a model-loading spawn is taken by the test
+  // process, and an instrument that cannot answer there leaves the universal unmet.
+  'ProgramFiles', 'ProgramW6432',
 ] as const;
 
 export function isProtectedEnvironmentKey(
