@@ -671,6 +671,10 @@ function makeRunRig(name: string, options: RunRigOptions): RunRig {
       workerEntry: join(dir, 'worker.mjs'),
       cacheRoot: join(dir, 'cache'),
       buildIdentity: 'sams-test',
+      // Since Stage B the provider travels on `args`, exactly as a spawn puts it on argv, so
+      // this rig drives the same field the production path does. `?? 'cpu'` preserves every
+      // existing arm's meaning: `runSupervisor` used to apply that default itself.
+      executionProvider: options.executionProvider ?? 'cpu',
     },
     { custody, channel, electionLock: options.electionLock ?? productionElectionLock },
     {
@@ -689,7 +693,6 @@ function makeRunRig(name: string, options: RunRigOptions): RunRig {
       idleShutdownMs: options.idleShutdownMs ?? 600_000,
       idlePollMs: 50,
       stopSignal,
-      executionProvider: options.executionProvider,
       userAuthorizedGpu: options.userAuthorizedGpu,
       replacementBound: options.replacementBound,
       teardownLockWaitMs: options.teardownLockWaitMs,

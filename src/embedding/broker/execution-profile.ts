@@ -268,6 +268,27 @@ export function bindingForProvider(provider: ExecutionProvider): ProfileBinding 
 }
 
 /**
+ * Parse a bare `<provider>` — the value of the **supervisor's** `--execution-provider` — into a
+ * provider this broker can actually start, or `null`.
+ *
+ * **Two checks, and the second is the one that earns its place.** The union check rejects a
+ * typo. The {@link bindingForProvider} check rejects a provider that is a valid member and
+ * still cannot be run, because no single tabled binding determines its pair — the exact case
+ * `bindingForProvider`'s doc describes (a future `cpu`/`fp16` row). Without it a supervisor
+ * would accept `--execution-provider webgpu` on a build where that provider is untabled or
+ * ambiguous and fail later, inside the worker launch, where the failure reads as a launch
+ * problem rather than as a command line it should never have accepted.
+ *
+ * Total and exact, with no normalization, for {@link parseProfileBinding}'s reason: the
+ * table's spellings are the ones that reach the compared core, so `CPU` must not become `cpu`
+ * here and then be compared byte-for-byte somewhere else.
+ */
+export function parseExecutionProvider(value: string): ExecutionProvider | null {
+  if (value !== 'cpu' && value !== 'webgpu') return null;
+  return bindingForProvider(value) === null ? null : value;
+}
+
+/**
  * The single flag that carries a binding on the **worker's** command line.
  *
  * **Homed here rather than in `worker.ts`, and that placement is forced.** `worker.ts` is a

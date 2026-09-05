@@ -454,7 +454,19 @@ export type ElectionOutcome =
 /* Election                                                                   */
 /* ------------------------------------------------------------------------- */
 
-export type SpawnSupervisorFn = (params: { endpoint: string; runtimeDirectory: string }) => Promise<void>;
+/**
+ * `executionProvider` is a **per-attempt** parameter and therefore travels here, alongside the
+ * endpoint, rather than in {@link SupervisorSpawnConfig}. The config holds what is fixed at
+ * wiring time for this installation; which provider a generation is issued for is a property
+ * of the request that elected it, and putting it in the config would freeze one answer for the
+ * life of the process — so a client that later asked for CPU after a device loss would still
+ * spawn a GPU supervisor.
+ */
+export type SpawnSupervisorFn = (params: {
+  endpoint: string;
+  runtimeDirectory: string;
+  executionProvider: ExecutionProvider;
+}) => Promise<void>;
 
 /**
  * What the production {@link SpawnSupervisorFn} needs that {@link ElectionRequest} does not
@@ -509,7 +521,7 @@ export function createSupervisorSpawn(
   config: SupervisorSpawnConfig,
   custody: CustodyBackend,
 ): SpawnSupervisorFn {
-  return async ({ endpoint, runtimeDirectory }): Promise<void> => {
+  return async ({ endpoint, runtimeDirectory, executionProvider }): Promise<void> => {
     // §4.8 step 4's fixed safe working directory. Created here rather than assumed: the
     // election lock holder is the last actor before a process exists, and nothing earlier in
     // the chain owns `R/run` (see `ensureSafeWorkingDirectory`).
@@ -526,6 +538,7 @@ export function createSupervisorSpawn(
         workerEntry: config.workerEntry,
         cacheRoot: config.cacheRoot,
         buildIdentity: config.buildIdentity,
+        executionProvider,
       }),
       workingDirectory: workingDirectory.path,
       cacheRoot: config.cacheRoot,
@@ -738,13 +751,19 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
     // said the same in its own words: *"A second device loss in that window records blocked
     // GPU posture and **starts CPU/q8 instead**."* Instead is a mechanism; refusing is not.
     //
-    // **What actually happens on the production path, stated precisely.** A spawned supervisor
-    // does not receive a provider at all — `supervisor.ts` records that *"no argv flag carries
-    // a provider"*, and `runSupervisor` derives `options.executionProvider ?? 'cpu'`. So the
-    // successor this elector issues runs CPU **by construction**, whatever the caller asked
-    // for. This gate was therefore never preventing a GPU worker on the spawned path; it was
-    // only withholding a CPU one. `runSupervisor` owns the real fallback for the configured-GPU
-    // compositions, where a provider IS supplied, and records `gpu_fallback_cpu` there.
+    // **What used to happen on the production path, and what happens now.** Until the sixth
+    // supervisor flag, a spawned supervisor received no provider at all: `supervisor.ts`
+    // recorded that *"no argv flag carries a provider"* and `runSupervisor` derived
+    // `options.executionProvider ?? 'cpu'`, so the successor this elector issued ran CPU **by
+    // construction**, whatever the caller asked for. This gate was therefore never preventing
+    // a GPU worker on the spawned path; it was only withholding a CPU one — and no GPU result
+    // obtained before B1 came through this path at all.
+    //
+    // Since Stage B the spawn carries `--execution-provider` (see `SupervisorArguments`), so
+    // the request reaches `runSupervisor`, which applies the SAME posture gate through
+    // `resolveStartBinding` and records `gpu_fallback_cpu` when it falls back. The fallback
+    // now belongs to one function on both the spawned and the in-process compositions, rather
+    // than being a property of the spawned path's silence.
     //
     // `userAuthorizedGpu` keeps its meaning: it selects a GPU binding where one can be run. An
     // untabled binding still refuses further down — a different rule, unchanged.
@@ -827,7 +846,10 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
     // 4. spawn — after the write-ahead, so a supervisor that dies during startup is visible
     //    to the next election as `opened > closed` rather than vanishing.
     try {
-      await deps.spawn({ endpoint, runtimeDirectory: dir });
+      // `request.executionProvider` verbatim — the elector's belief, handed to the process
+      // that must act on it. Before the sixth flag this value stopped here and the spawned
+      // supervisor defaulted to CPU (see the §4.11.6 note above).
+      await deps.spawn({ endpoint, runtimeDirectory: dir, executionProvider: request.executionProvider });
     } catch (error) {
       // `generationsOpened` is deliberately NOT rolled back. A supervisor that could not
       // start IS a failure, and the next election must count it. Rolling back would hide a

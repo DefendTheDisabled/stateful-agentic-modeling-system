@@ -101,7 +101,12 @@ import {
   type DiagnosticsWriter,
   type WorkerExitCodes,
 } from './diagnostics.js';
-import type { ComparedCore, ExecutionProvider } from './execution-profile.js';
+// A VALUE import since Stage B (`parseExecutionProvider`), where it was type-only. This adds
+// no edge to `embedding-broker-supervisor-purity`'s walk — that walker traverses erased type
+// edges too, so `execution-profile.js` was already in this closure — and the module is the one
+// `WORKER_PROFILE_FLAG`'s note calls *"already imported by both sides and already asserted
+// pure"*. `protocol.ts` takes a value import from it on the same grounds.
+import { parseExecutionProvider, type ComparedCore, type ExecutionProvider } from './execution-profile.js';
 import {
   ENDPOINT_FILE,
   TOKEN_FILE,
@@ -1601,6 +1606,33 @@ export class Supervisor {
  * that belongs to a different generation, or collide with the supervisor that owns it.
  * Passing it pins this process to the generation it was elected for. The name is not a
  * secret (§4.3: the `\\.\pipe\` namespace is enumerable), so argv costs nothing here.
+ *
+ * ## The provider IS passed — a SIXTH flag since Stage B, and why the five-flag rule wanted it
+ *
+ * Through Stage A this contract was closed at five flags, and the closure was defended by a
+ * real rule: an unknown flag is refused so that *"a future `election.ts` [cannot] pass an
+ * argument this build does not understand and get a supervisor that starts anyway, configured
+ * differently than the elector believed."*
+ *
+ * B1 established that the five-flag contract was producing **exactly that failure, by the
+ * opposite route**. No flag carried a provider, so a spawned supervisor resolved
+ * `options.executionProvider ?? 'cpu'` — and `options` is empty on the spawned path, because
+ * `supervisor-main.ts` calls `runSupervisor(parsed.value, platform)`. An elector that issued
+ * for `webgpu` therefore got a **CPU** supervisor, silently, every time: the production
+ * auto-start path *could not* start a GPU worker at all, and every GPU result before B1 was
+ * reached by an in-process composition that bypassed argv. A supervisor configured differently
+ * than its elector believed is the precise harm; the closed flag set was causing it rather
+ * than preventing it.
+ *
+ * So the rule is **served** by the sixth flag, not weakened by it. The parser stays closed —
+ * exactly six, a seventh still refused — and what travels is the elector's own belief,
+ * `AutoStartRequest.executionProvider`, carried verbatim to the process that must act on it.
+ *
+ * **`T` is unaffected.** A provider name is not a secret: it is `cpu` or `webgpu`, it is
+ * already recoverable from the worker's own command line, and it is published in health. The
+ * argument above against putting `T` in argv turns on the DACL that protects `R/token`, and
+ * nothing here moves a secret out from behind it. §4.8 step 4's *"no request content in argv
+ * or environment"* is likewise untouched — a provider is configuration, not request content.
  */
 export interface SupervisorArguments {
   readonly runtimeDirectory: string;
@@ -1611,6 +1643,15 @@ export interface SupervisorArguments {
   readonly cacheRoot: string;
   /** §3.5.2 — recorded in health, never a send gate (DD-16). */
   readonly buildIdentity: string;
+  /**
+   * §4.11.6 — the provider the **elector** issued this generation for.
+   *
+   * The requested value, not the resolved one: {@link resolveStartBinding} applies §4.10's
+   * posture gate to it inside `runSupervisor`, and may fall back to `cpu`. Carrying the
+   * request rather than the outcome is what lets the fallback be *recorded* as one
+   * (`gpu_fallback_cpu`) instead of being indistinguishable from a CPU request.
+   */
+  readonly executionProvider: ExecutionProvider;
 }
 
 export type SupervisorArgumentsResult =
@@ -1623,6 +1664,7 @@ const SUPERVISOR_FLAGS = [
   ['--worker-entry', 'workerEntry'],
   ['--cache-root', 'cacheRoot'],
   ['--build-identity', 'buildIdentity'],
+  ['--execution-provider', 'executionProvider'],
 ] as const satisfies ReadonlyArray<readonly [string, keyof SupervisorArguments]>;
 
 /**
@@ -1662,7 +1704,22 @@ export function parseSupervisorArguments(argv: readonly string[]): SupervisorArg
     if (value === undefined) return { ok: false, reason: `missing required argument ${flag}` };
     out[key] = value;
   }
-  return { ok: true, value: out as unknown as SupervisorArguments };
+
+  // **The one field with a vocabulary, checked rather than cast.** Every other flag is an
+  // opaque string this process only carries; `executionProvider` is a closed union that
+  // `resolveStartBinding` and the worker launch both branch on. The blanket
+  // `as unknown as SupervisorArguments` below cannot see that, so an unchecked
+  // `--execution-provider webgpu2` would become a typed `ExecutionProvider` holding a value
+  // no branch matches — and would surface as a worker that fails to launch rather than as a
+  // command line refused at the boundary that owns it.
+  //
+  // The value is NOT interpolated into the reason. `parseSupervisorArguments`' other refusals
+  // name a *flag* from this module's own table, which is a constant; echoing the value would
+  // put caller-chosen bytes on stderr, which is the leak class C4 closed at the fatal sites.
+  const provider = parseExecutionProvider(out.executionProvider!);
+  if (provider === null) return { ok: false, reason: '--execution-provider is not a tabled provider' };
+
+  return { ok: true, value: { ...out, executionProvider: provider } as unknown as SupervisorArguments };
 }
 
 /** Render the same contract back into argv, so `election.ts` cannot drift from the parser. */
@@ -1761,15 +1818,18 @@ export interface RunSupervisorOptions {
   /** Test seam: resolves when the caller wants the idle loop abandoned. */
   readonly stopSignal?: Promise<void>;
   /**
-   * §4.11.6 — the profile this supervisor would start.
+   * **`executionProvider` was HERE and is deliberately gone (Stage B, B1).**
    *
-   * **Stage A is `cpu` by construction and this defaults accordingly**: `worker.ts`
-   * constructs `new NomicEmbeddingProvider('cpu')`, and no argv flag carries a provider, so
-   * a spawned production supervisor is always the CPU case. The option exists because the
-   * *refusal* half of §4.11.6 is otherwise undrivable — a gate whose blocking branch cannot
-   * be reached is a gate no test can distinguish from an absent one.
+   * It was an option because Stage A had no argv flag for a provider, so the only way to
+   * reach §4.11.6's GPU branch was to inject one in-process. That made the option the *only*
+   * source, and the spawned path — which passes no options at all — silently resolved `'cpu'`.
+   *
+   * The provider now arrives on argv as {@link SupervisorArguments.executionProvider}, which
+   * every caller supplies, so keeping this would create two sources for one fact. That is the
+   * hazard the host-construction comment below names in its own words: deriving the provider
+   * twice *"would let the two disagree in the one direction that matters."* One field, one
+   * reading, and the in-process compositions set it on `args` exactly as a spawn does.
    */
-  readonly executionProvider?: ExecutionProvider;
   /** §4.11.6's escape: *"without explicit user or operator action."* Absent means blocked. */
   readonly userAuthorizedGpu?: boolean;
   /**
@@ -1898,7 +1958,14 @@ export async function runSupervisor(
   //   - `malformed`— `blocked`, fail-closed. A corrupt record is what a latched `blocked` looks
   //                  like after corruption, so reading permission out of it would let the latch
   //                  clear itself. (`election.ts` refuses a malformed record outright, earlier.)
-  const requestedProvider: ExecutionProvider = options.executionProvider ?? 'cpu';
+  // **From argv, with no default — B1's fix.** This read was
+  // `options.executionProvider ?? 'cpu'`, and on the spawned path `options` carries no
+  // provider, so the `?? 'cpu'` was not a default but the *only* outcome: an elector that
+  // issued for `webgpu` got a CPU supervisor and the posture gate below had nothing to gate.
+  // `args.executionProvider` is the elector's own request, validated by
+  // `parseSupervisorArguments` against the binding table, so there is no unvalidated value to
+  // fall back from and no default to disagree with it.
+  const requestedProvider: ExecutionProvider = args.executionProvider;
   const generationsRead = readGenerations(args.runtimeDirectory, options.verifyAcl);
   const posture: GpuPosture = generationsRead.status === 'ok'
     ? generationsRead.record.gpuPosture

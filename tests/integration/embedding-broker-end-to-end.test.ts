@@ -772,28 +772,36 @@ describe('CP-063 §4.9 — idle exit is not reachable through the spawned superv
    *
    * **Widening argv to make a test pass was rejected**, and the reason is not squeamishness:
    * `parseSupervisorArguments` refuses an unknown flag precisely so that a future
-   * `election.ts` cannot start a supervisor configured differently than its elector believed
-   * (`supervisor.ts:1233-1237`). Adding a sixth flag for the convenience of one arm would
-   * put a timing knob on a command line that is readable by any same-user process, to test a
-   * decision rule **already covered** — §4.9's rule is driven directly through
-   * `waitForIdle`/`IdleObservable` and both its conjuncts are mutation-checked (§25.3, §26.2).
+   * `election.ts` cannot start a supervisor configured differently than its elector believed.
+   * Adding a flag for the convenience of one arm would put a timing knob on a command line
+   * that is readable by any same-user process, to test a decision rule **already covered** —
+   * §4.9's rule is driven directly through `waitForIdle`/`IdleObservable` and both its
+   * conjuncts are mutation-checked (§25.3, §26.2).
    *
-   * So the gap is asserted mechanically here, where it cannot rot into a prose claim, and
-   * queued for Rev 39.
+   * **The contract grew to SIX flags at Stage B, and that does not weaken the argument
+   * above.** `--execution-provider` was added because withholding it was *causing* the harm
+   * the closed set exists to prevent: a spawned supervisor received no provider and resolved
+   * `'cpu'`, so an elector that issued for `webgpu` got a CPU supervisor silently (B1). The
+   * test of a new flag is whether it carries something the elector must be able to make the
+   * spawned process act on — a provider is; an idle window is not.
+   *
+   * So the gap is asserted mechanically here, where it cannot rot into a prose claim.
    */
-  test.skipIf(!IS_WINDOWS)('the five-flag contract carries no idle window, and refuses one', () => {
+  test.skipIf(!IS_WINDOWS)('the argv contract carries no idle window, and refuses one', () => {
     const argv = buildSupervisorArgv({
       runtimeDirectory: 'R', endpoint: 'E', workerEntry: 'W', cacheRoot: 'C', buildIdentity: 'B',
+      executionProvider: 'cpu',
     });
-    expect(argv, 'the contract is exactly five flags, and `T` is not among them').toEqual([
+    expect(argv, 'the contract is exactly six flags, and `T` is not among them').toEqual([
       '--runtime-dir', 'R', '--endpoint', 'E', '--worker-entry', 'W',
-      '--cache-root', 'C', '--build-identity', 'B',
+      '--cache-root', 'C', '--build-identity', 'B', '--execution-provider', 'cpu',
     ]);
     expect(argv.join(' ')).not.toContain('idle');
 
     // POSITIVE CONTROL: the parser accepts the contract it renders …
     expect(parseSupervisorArguments(argv).ok).toBe(true);
-    // … and REFUSES the flag this arm would have needed, rather than ignoring it.
+    // … and REFUSES a SEVENTH flag, rather than ignoring it. The set is still closed; it is
+    // closed one member wider.
     const widened = parseSupervisorArguments([...argv, '--idle-shutdown-ms', '3000']);
     expect(widened.ok, 'an unknown flag is refused, not dropped').toBe(false);
     if (!widened.ok) expect(widened.reason).toContain('unknown argument');

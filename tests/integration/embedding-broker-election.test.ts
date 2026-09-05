@@ -37,6 +37,7 @@ import {
   freshEndpointName,
 } from '../../src/embedding/broker/election.js';
 import type { ProbeOutcome } from '../../src/embedding/broker/discovery.js';
+import type { ExecutionProvider } from '../../src/embedding/broker/execution-profile.js';
 import { deadLiveness, refusingLiveness } from '../fixtures/broker-liveness-fixtures.js';
 import {
   ENDPOINT_FILE,
@@ -62,7 +63,18 @@ const BOUND = { threshold: 3, windowMs: 60_000, cooldownMs: 30_000 };
 
 function harness(options: {
   acquires?: boolean;
-  spawn?: (p: { endpoint: string; runtimeDirectory: string }) => Promise<void>;
+  /**
+   * `executionProvider` since Stage B. A narrower parameter type would still have *compiled*
+   * — a function taking fewer properties is assignable — and every arm that wanted to assert
+   * on the provider would have found it invisible rather than absent. That is the shape of a
+   * seam that cannot fail: the harness would keep passing while the field it exists to carry
+   * went unchecked.
+   */
+  spawn?: (p: {
+    endpoint: string;
+    runtimeDirectory: string;
+    executionProvider: ExecutionProvider;
+  }) => Promise<void>;
   /** §4.11.5's under-lock re-probe. Defaults to `dead` — see the note on `deps.liveness`. */
   liveness?: ElectionLiveness;
 } = {}) {
@@ -369,7 +381,7 @@ describe('CP-063 §4.11.6 — GPU posture survives across generations', () => {
     expect(events).toContain('spawn');
   });
 
-  test('a GPU request under a BLOCKED posture elects anyway - the successor runs CPU', async () => {
+  test('a GPU request under a BLOCKED posture elects anyway - the successor falls back to CPU', async () => {
     // **This arm asserted the opposite through Rev 44, and the refusal it pinned was the
     // defect.** A blocked posture plus a GPU request returned `gpu_blocked`, which starts no
     // supervisor at all - so after a device loss embedding was unavailable until someone
@@ -378,16 +390,61 @@ describe('CP-063 §4.11.6 — GPU posture survives across generations', () => {
     // instead."* The user's ruling is one GPU retry THEN CPU, and the CPU half must happen
     // without anyone selecting it.
     //
-    // The successor runs CPU by construction: `supervisor.ts` records that *"no argv flag
-    // carries a provider"*, so a spawned supervisor derives `options.executionProvider ?? 'cpu'`
-    // regardless of what this caller asked for. This gate was never preventing a GPU worker on
-    // the spawned path - it was only withholding a CPU one.
+    // **WHERE the CPU half happens moved at Stage B, and the old comment here was left
+    // asserting the defect as though it were the design.** It read: the successor runs CPU
+    // "by construction", because no argv flag carried a provider and a spawned supervisor
+    // derived `options.executionProvider ?? 'cpu'` whatever the caller asked. That was true,
+    // and it was the bug B1 found: the elector's request was discarded at the process
+    // boundary, so this gate was never preventing a GPU worker on the spawned path — it was
+    // only withholding a CPU one, and no GPU worker was reachable through auto-start at all.
+    //
+    // The elector still elects, and `--execution-provider` now carries `webgpu` to the
+    // successor, which applies the SAME posture gate through `resolveStartBinding` and falls
+    // back to CPU recording `gpu_fallback_cpu`. The outcome for this arm is unchanged; the
+    // reason is no longer an accident of what argv omitted.
     writeGenerations(dir, { ...initialGenerations(), gpuPosture: 'blocked' });
-    const { deps, events } = harness();
+    // An array rather than a `let`: TypeScript narrows a `let` initialized to `null` back to
+    // `null` at the assertion, because it cannot prove the async callback ran. Collecting also
+    // makes the spawn COUNT observable, so a second unexpected spawn fails here too.
+    const spawnedWith: ExecutionProvider[] = [];
+    const { deps, events } = harness({
+      spawn: async (p) => { spawnedWith.push(p.executionProvider); },
+    });
     const r = await elect(req({ executionProvider: 'webgpu' }), deps);
     expect(r.status).toBe('elected');
     expect(events).toContain('spawn');
     expect(existsSync(join(dir, TOKEN_FILE))).toBe(true);
+    // The elector hands on what it was ASKED for, not what the gate will decide. The gate is
+    // the successor's to apply — asserted at `resolveStartBinding` and through the real
+    // composition root in `embedding-broker-lifecycle-process`.
+    expect(spawnedWith, 'the request reaches the spawn verbatim, exactly once').toEqual(['webgpu']);
+  });
+
+  test('DISCRIMINATING: the spawn carries the ELECTOR\'S provider, not a constant', async () => {
+    // **The arm for B1's defect, and the one that would have caught it.** Before the sixth
+    // flag the provider stopped at `elect()`: `deps.spawn({ endpoint, runtimeDirectory })`
+    // carried no provider, so every spawned supervisor ran CPU regardless of the request.
+    // Nothing failed, because nothing asserted the value crossed.
+    //
+    // A single-value arm could not have caught it either — a stub that always reported `cpu`
+    // is indistinguishable from a correct one when `cpu` is the only value tried. The PAIR is
+    // the test: the same code path, two requests, two different values out.
+    const seen: Array<ExecutionProvider | undefined> = [];
+    const scratch: string[] = [];
+    try {
+      for (const requested of ['webgpu', 'cpu'] as const) {
+        // A fresh directory per iteration, so neither run inherits the other's generation
+        // record and the two results are attributable to the request alone.
+        const d = mkdtempSync(join(tmpdir(), 'cp063-election-provider-'));
+        scratch.push(d);
+        const { deps } = harness({ spawn: async (p) => { seen.push(p.executionProvider); } });
+        const r = await elect(req({ runtimeDirectory: d, executionProvider: requested }), deps);
+        expect(r.status).toBe('elected');
+      }
+    } finally {
+      for (const d of scratch) rmSync(d, { recursive: true, force: true });
+    }
+    expect(seen, 'two requests, two providers — a constant would repeat').toEqual(['webgpu', 'cpu']);
   });
 
   test('CONFUSABLE NEGATIVE: a MALFORMED generations record still refuses - fail closed', async () => {

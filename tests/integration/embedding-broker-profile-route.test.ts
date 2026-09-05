@@ -34,12 +34,13 @@ import {
   MINIMAL_ENVIRONMENT_ALLOWLIST,
   buildBrokerLaunchSpec,
 } from '../../src/embedding/broker/launch.js';
-import { buildSupervisorArgv } from '../../src/embedding/broker/supervisor.js';
+import { buildSupervisorArgv, parseSupervisorArguments } from '../../src/embedding/broker/supervisor.js';
 import {
   PROFILE_BINDINGS,
   RUNTIME_DEFAULT_SESSION_OPTIONS,
   WORKER_PROFILE_FLAG,
   bindingForProvider,
+  parseExecutionProvider,
   buildComparedCore,
   canonicalComparedCore,
   formatProfileBinding,
@@ -270,16 +271,78 @@ describe('CP-063 B1 — launch contract', () => {
     expect(JSON.stringify(spec.spec.environment)).not.toContain('profile');
   });
 
-  test('the SUPERVISOR argv contract is unchanged: five flags, no sixth', () => {
-    // §7.2b requires the five supervisor flags preserved. The binding is the *worker's*
-    // argument; adding a sixth supervisor flag would have put it on the process that loads
-    // no model. This is the arm that fails if a later change takes that shortcut.
+  test('the supervisor carries a PROVIDER; the worker\'s BINDING flag never migrates to it', () => {
+    // **What this arm was written to protect, restated for the six-flag contract.** It used
+    // to read "five flags, no sixth", on the reasoning that the binding is the *worker's*
+    // argument and a sixth supervisor flag "would have put it on the process that loads no
+    // model". Stage B added `--execution-provider`, so the count moved — but the property the
+    // arm actually guards did not, and it is the one still asserted here:
+    //
+    //   the supervisor is told a PROVIDER (`cpu`), which it must gate on under §4.11.6;
+    //   the worker is told a BINDING PAIR (`cpu/q8`), which only a process that loads a model
+    //   needs. `WORKER_PROFILE_FLAG` on a supervisor command line is still the shortcut this
+    //   arm fails on.
     const argv = buildSupervisorArgv({
       runtimeDirectory: 'R', endpoint: 'E', workerEntry: 'W', cacheRoot: 'C', buildIdentity: 'B',
+      executionProvider: 'cpu',
     });
-    expect(argv).toHaveLength(10);
-    expect(argv.filter((a) => a.startsWith('--'))).toHaveLength(5);
+    expect(argv).toHaveLength(12);
+    expect(argv.filter((a) => a.startsWith('--'))).toHaveLength(6);
+    expect(argv).toContain('--execution-provider');
+
+    // The distinction, both directions. The supervisor gets a bare provider …
+    expect(argv[argv.indexOf('--execution-provider') + 1]).toBe('cpu');
+    // … never the worker's flag, and never a `<provider>/<dtype>` pair on any supervisor flag.
     expect(argv).not.toContain(WORKER_PROFILE_FLAG);
+    expect(argv.some((a) => a.includes('/'))).toBe(false);
+  });
+
+  test('the sixth flag REFUSES an untabled provider, and the refusal names no value', () => {
+    // **`--execution-provider` is the one supervisor flag with a vocabulary.** The other five
+    // are opaque strings this process only carries; this one is a closed union that
+    // `resolveStartBinding` and the worker launch both branch on. Without a check at the
+    // parse boundary the blanket cast in `parseSupervisorArguments` would mint a typed
+    // `ExecutionProvider` holding a value no branch matches — surfacing later, inside the
+    // worker launch, as a launch failure rather than as a command line that should never have
+    // been accepted.
+    const good = buildSupervisorArgv({
+      runtimeDirectory: 'R', endpoint: 'E', workerEntry: 'W', cacheRoot: 'C', buildIdentity: 'B',
+      executionProvider: 'cpu',
+    });
+    // POSITIVE CONTROL, both tabled providers — so a parser that refused everything would fail
+    // here rather than pass the negatives below by accident.
+    expect(parseSupervisorArguments(good).ok, 'cpu is accepted').toBe(true);
+    const gpu = [...good];
+    gpu[gpu.indexOf('--execution-provider') + 1] = 'webgpu';
+    const gpuParsed = parseSupervisorArguments(gpu);
+    expect(gpuParsed.ok, 'webgpu is accepted — the flag is not a CPU-only decoration').toBe(true);
+    if (gpuParsed.ok) expect(gpuParsed.value.executionProvider).toBe('webgpu');
+
+    // CONFUSABLE NEGATIVES. Each is a near-miss of an accepted value, which is what tests
+    // discrimination — a parser that merely rejected obvious junk would pass a `''` check and
+    // still admit every one of these.
+    //   `webgpu2`  — a typo of a real provider, the case a bare substring check would admit.
+    //   `CPU`      — the no-normalization rule: the table's spellings reach the compared core,
+    //                so a second spelling for one binding must not exist.
+    //   `cpu/q8`   — the WORKER's wire form. A valid binding string, and the single most
+    //                likely wrong value to arrive here, because it is what the neighbouring
+    //                flag on the other process legitimately carries.
+    for (const bad of ['webgpu2', 'CPU', 'cpu/q8', 'gpu', '']) {
+      const argv = [...good];
+      argv[argv.indexOf('--execution-provider') + 1] = bad;
+      const parsed = parseSupervisorArguments(argv);
+      expect(parsed.ok, `an untabled provider is refused: ${JSON.stringify(bad)}`).toBe(false);
+      // §13.1a(J): the refusal names the FLAG, never the caller's bytes. A command line is
+      // readable by any same-user process, and echoing it back widens rather than diagnoses.
+      if (!parsed.ok && bad !== '') expect(parsed.reason).not.toContain(bad);
+    }
+
+    // The unit under the flag, driven directly — every tabled provider round-trips, and the
+    // check is derived from the table rather than restating its members.
+    for (const b of PROFILE_BINDINGS) {
+      expect(parseExecutionProvider(b.executionProvider)).toBe(b.executionProvider);
+      expect(bindingForProvider(b.executionProvider)).not.toBeNull();
+    }
   });
 });
 
