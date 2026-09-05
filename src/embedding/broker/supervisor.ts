@@ -520,23 +520,41 @@ export type UnavailableCondition =
 type ConnectionPhase = 'awaiting_hello' | 'awaiting_client_proof' | 'admitted' | 'closed';
 
 /**
- * `end` is **optional and load-bearing**, and the reason is a real ordering hazard rather
- * than a courtesy.
+ * `destroy` is the only close this type offers, and the **absence of `end` is deliberate,
+ * measured, and load-bearing.** A future reader who adds a graceful half-close here will
+ * reintroduce a defect that took three attempts to isolate.
  *
- * The §4.4 capacity refusal writes one frame and then closes. `destroy()` issued in the same
- * tick as a `write()` discards whatever is still queued below the socket's high-water mark —
- * `write()` returning `true` means *accepted into the buffer*, not *on the wire*. A refusal
- * that is sometimes discarded is worse than none: the peer would intermittently read a bare
- * close and classify a live supervisor `endpoint_unreachable`, which is exactly the
- * misclassification the frame exists to remove, now made *intermittent* and therefore harder
- * to see. `end(cb)` flushes first and calls back when the bytes have left.
+ * The §4.4 capacity refusal ({@link Supervisor.refuseAtCap}) writes one frame to a peer it is
+ * turning away. Every construction that then closed the socket **discarded that frame on
+ * roughly half of all refusals**, measured on the real path with 20 client processes against
+ * a supervisor at its cap (evidence §b7 — the delivery rate is the client's own `bytesRead`,
+ * which is an OS-level count and cannot be confused with a late listener):
  *
- * Optional because a fixture socket in an in-process arm need not implement it; the refusal
- * path falls back to a bare destroy and the arm that asserts the frame uses a real socket.
+ * | after the write | refusals | delivered zero bytes |
+ * |---|---|---|
+ * | `destroy()` — the pre-D2 behaviour | — | the audit's B-1, discards outright |
+ * | `end(destroy)` — D2 as landed | 1,829 | **803 (44%)** |
+ * | `end()` alone, deadline-only destroy | 1,823 | **836 (46%)** |
+ * | `end()` + draining the peer's inbound bytes | 1,805 | **876 (49%)** |
+ * | **nothing** — deadline-only destroy | 1,825 | **0** |
+ *
+ * Two beliefs died here and both are worth stating, because each looked obviously true:
+ *
+ * 1. *"`end(cb)`'s callback means the bytes have left."* It does not. Against a peer that had
+ *    not read a byte, the callback fired **0.21 ms** after the write and **199 ms before** the
+ *    peer looked (`harness/b7/end-cb-semantics.mjs`). Anything gated on it is gated on the FIN
+ *    being *queued*.
+ * 2. *"The discard is caused by the peer's unread inbound flight 1."* Plausible — a Windows
+ *    named pipe drops the instance's buffers when a handle closes with data unread, and every
+ *    refused peer had written 50 unread bytes. Draining them changed nothing (row 4). The
+ *    half-close itself is the cause, and the drain is an unwarranted mechanism, so it is not
+ *    here.
+ *
+ * The frame **is** the refusal. The peer reads it, classifies `endpoint_busy` and drops; that
+ * close releases the socket. {@link BUSY_REFUSAL_DRAIN_MS} bounds the peer that never does.
  */
 type Socketish = ReadableByteSource & ByteSink & {
   destroy(): void;
-  end?(callback?: () => void): void;
 };
 
 interface Connection {
@@ -918,6 +936,28 @@ export class Supervisor {
    * that cannot occur for a constant frame but is caught rather than assumed impossible —
    * ends in `destroy()`. A refusal that could hang would convert a capacity event into a
    * descriptor leak.
+   *
+   * ## Nothing destroys this socket on the delivery path, and that is the whole repair
+   *
+   * The refusal is `write` then `end` — a half-close — and the **only** `destroy()` reachable
+   * once the frame is written is {@link BUSY_REFUSAL_DRAIN_MS}'s deadline. This is the third
+   * shape this method has had, and the second one failed for a reason worth stating so it is
+   * not reintroduced:
+   *
+   * 1. `write()` then `destroy()` — the audit's B-1. Discards the frame outright.
+   * 2. `write()` then `end(destroy)` — discards it **intermittently**, because `end`'s
+   *    callback fires when the FIN is queued, not when the peer has read (measured: 0.21 ms
+   *    after the write, against a peer that read 199 ms later). 803 of 1,829 real cap
+   *    refusals delivered zero bytes (evidence §b7). An intermittent version of a
+   *    misclassification is worse than a constant one: the arm that catches it becomes a
+   *    flake, and that is exactly what happened to the census arm.
+   * 3. `write()` then `end()`, deadline-only destroy — this.
+   *
+   * The socket is therefore released by whichever comes first: the peer's own close (the
+   * ordinary case — `client.ts` settles `busy` and drops in the same tick it parses the
+   * frame, so the listener below disarms the deadline in milliseconds), or the deadline. A
+   * peer that reads the frame and then sits there costs one socket for
+   * {@link BUSY_REFUSAL_DRAIN_MS}, which is the bound that constant was written to state.
    */
   private refuseAtCap(socket: Socketish): void {
     this.emit('pre_handshake_cap_refused', null);
@@ -929,28 +969,35 @@ export class Supervisor {
       try { socket.destroy(); } catch { /* already gone; nothing to report */ }
     };
 
-    // The backstop. `end`'s callback fires when the bytes have flushed; a peer that never
-    // drains would otherwise leave this socket open with nothing tracking it, because the cap
-    // refusal deliberately allocates no connection record to time out.
+    // The deadline — and, once the frame is written, the ONLY close this method performs. It
+    // is armed before the write rather than after it, so no socket can escape it through an
+    // early throw, and it is what bounds a peer that reads the frame and then does nothing.
     const backstop = setTimeout(close, BUSY_REFUSAL_DRAIN_MS);
     (backstop as unknown as { unref?: () => void }).unref?.();
+
+    // The ordinary release, and it is the peer's, not ours: `client.ts` settles `busy` and
+    // drops in the same tick it parses the frame, so this fires within milliseconds. Measured
+    // over 1,825 real refusals the deadline above fired **zero** times. Disarming it here is
+    // not tidiness — without it a burst of refusals holds one live timer per refusal for the
+    // full window, and `closed` would let the deadline `destroy()` a socket already gone.
+    socket.on('close', () => { closed = true; clearTimeout(backstop); });
 
     void (async () => {
       try {
         await writeFrame(socket, encodeResponseFrame(encodeSupervisorBusy()), BUSY_REFUSAL_DRAIN_MS);
       } catch {
-        // The peer is gone or will not take the frame. The close below is the answer either
-        // way, and it is the SAME answer the pre-frame implementation gave — so a refusal that
-        // cannot be delivered degrades to the old behaviour rather than to a stuck socket.
+        // The peer is gone or will not take the frame. Closing is the answer either way, and
+        // it is the SAME answer the pre-frame implementation gave — so a refusal that cannot
+        // be delivered degrades to the old behaviour rather than to a stuck socket.
         clearTimeout(backstop);
         close();
         return;
       }
-      clearTimeout(backstop);
-      // `end` before `destroy`: see {@link Socketish}. A destroy in the same tick as the write
-      // can discard the frame that was the entire point of this method.
-      if (typeof socket.end === 'function') socket.end(close);
-      else close();
+      // **Nothing follows the write, and that is the repair.** See the header: every
+      // construction that closed this socket after writing — `destroy()`, `end(destroy)`, and
+      // a bare `end()` — discarded the frame on roughly half of all real refusals. The frame
+      // IS the refusal; the peer's own close releases the socket, and the deadline above is
+      // the backstop for a peer whose close never comes.
     })();
   }
 
