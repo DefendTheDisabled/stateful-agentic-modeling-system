@@ -1628,8 +1628,23 @@ export class BrokerClient {
     const expiry = new Promise<typeof CONNECT_EXPIRED>((resolve) => {
       expire = () => { resolve(CONNECT_EXPIRED); };
     });
+    // **NOT `unref`'d, and this module already knew why.**
+    //
+    // {@link BrokerClient.awaitStartedSupervisor}'s poll timer states the rule: *"Deliberately
+    // NOT unref'd, unlike this module's other timers. Those coexist with a live socket that
+    // holds the loop open; here there is no socket."* This timer is the other member of that
+    // class — it runs *before* the connect resolves, so by construction there is no socket and
+    // frequently nothing else ref'd at all.
+    //
+    // It was written `unref`'d, by copying the handshake deadline four lines below — which is
+    // safe there precisely because a socket exists by then. **Measured**: against a connect
+    // that never resolves, the bound never fired and `embed()` hung past 75 s with no output
+    // after `connect #1 issued` (evidence §b8 §3). A bound that cannot fire is worse than no
+    // bound: the 30 s stall it was written to cap becomes unbounded.
+    //
+    // Nothing is leaked by holding the loop: `clearTimeout` runs in the `finally` on every
+    // path, so the timer's life is at most one connect bound.
     const timer = setTimeout(expire, boundMs);
-    (timer as unknown as { unref?: () => void }).unref?.();
 
     try {
       const settled = await Promise.race([pending, expiry]);
