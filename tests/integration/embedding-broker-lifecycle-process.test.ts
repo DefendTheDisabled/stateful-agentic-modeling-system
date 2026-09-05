@@ -861,14 +861,23 @@ describe('CP-063 §4.8 step 5 — the eager worker start', () => {
    *     Stage-A default — an absent or unreadable record reads `blocked` and
    *     `initialGenerations()` starts there, so a fresh machine cannot be permitted a GPU
    *     worker by mere absence.
-   *   - a **webgpu** profile under the same posture is refused, publishes the unavailable
-   *     condition, and spawns nothing.
+   *   - a **webgpu** profile under the same posture **falls back to the CPU binding** and
+   *     serves, reporting the fallback.
    *
-   * The pair is what makes either half mean something: a supervisor that started nothing at
-   * all would satisfy the refusal alone, and one that ignored the posture entirely would
-   * satisfy the CPU half alone.
+   * **Rev 45 corrected this arm's second half rather than weakening it.** It previously
+   * required the webgpu request to be *refused* — unavailable condition published, nothing
+   * spawned. That behaviour was retired: refuse-and-drain left embedding unavailable until an
+   * explicit reset, while §4.10 already said *"a second device loss in that window records
+   * blocked GPU posture and **starts CPU/q8 instead**."* The user's ruling is "one GPU retry,
+   * then CPU", and the CPU half must happen without anyone selecting it.
+   *
+   * The pair still makes either half mean something, but the discriminator moved. Both halves
+   * now serve, so serving alone proves nothing; what separates them is that **only the webgpu
+   * request reports `gpu_fallback_cpu`**. A supervisor that ignored the posture entirely would
+   * serve webgpu without reporting a fallback, and one that still refused would not serve at
+   * all — so both failure directions remain visible.
    */
-  test.if(IS_WINDOWS)('§4.11.6 — CPU proceeds under a blocked posture; webgpu is refused', async () => {
+  test.if(IS_WINDOWS)('§4.11.6 — CPU proceeds under a blocked posture; webgpu falls back to CPU', async () => {
     /* ---- CPU under `blocked`: starts normally ----------------------------- */
     const cpu = makeRunRig('posture-cpu', { mode: 'echo', gpuPosture: 'blocked' });
     expect(await awaitServing(cpu), 'a CPU successor must start under a blocked posture').toBe(true);
@@ -877,36 +886,42 @@ describe('CP-063 §4.8 step 5 — the eager worker start', () => {
     const cpuVectors = await cpuClient.embed({ kind: 'query', texts: ['cpu'], serviceClass: 'foreground' });
     expect(cpuVectors[0], 'a CPU profile is unaffected by a blocked posture').not.toBeNull();
     expect(cpu.hostEvents.map((e) => e.event)).toContain('worker_spawned');
+    // CONTROL half: a CPU request under the same posture is not a fallback and must not be
+    // reported as one. Without this, `gpu_fallback_cpu` fired unconditionally would satisfy
+    // the webgpu half below and nothing would notice.
+    expect(cpu.supEvents).not.toContain('gpu_fallback_cpu');
     await cpuClient.close();
     cpu.stop();
     await cpu.exit;
 
-    /* ---- webgpu under the SAME posture: refused --------------------------- */
+    /* ---- webgpu under the SAME posture: falls back to CPU and serves ------- */
     const gpu = makeRunRig('posture-gpu', {
       mode: 'echo', gpuPosture: 'blocked', executionProvider: 'webgpu',
     });
-    // No worker will ever be ready here, so the serving wait would hang by design. Waiting
-    // for the CONDITION instead is what keeps the refusal observable rather than inferred
-    // from a timeout — a timeout and a refusal are not the same finding.
-    expect(await awaitUnavailable(gpu), 'the refusal must be published, not merely absent').toBe(true);
+    // A worker DOES start now, so the serving wait is the right instrument again. Under the
+    // retired behaviour this would have hung by design, which is exactly the outage the
+    // fallback removes.
+    expect(await awaitServing(gpu), 'a blocked posture must start the CPU binding, not refuse').toBe(true);
     const gpuSeam = new AvailabilitySeam();
-    const gpuEvents = collect(gpuSeam);
     const gpuClient = makeClient(gpu.dir, gpuSeam);
     const gpuVectors = await gpuClient.embed({ kind: 'query', texts: ['gpu'], serviceClass: 'foreground' });
 
-    // It fell back, and the endpoint was REACHABLE while it did. §4.11.6 requires the
-    // successor to publish the condition, not to vanish: a vanished supervisor reads as
-    // `no_supervisor` and invites the next request to elect again, which is the loop the
-    // posture exists to stop.
-    expect(gpuVectors).toEqual([null]);
-    expect(gpuEvents.length).toBeGreaterThan(0);
+    // It served. The endpoint was published and a real vector came back — the outage the
+    // refuse-and-drain path produced is gone.
+    expect(gpuVectors[0], 'the fallback worker must actually serve').not.toBeNull();
     expect(gpu.supEvents).toContain('endpoint_published');
-    expect(gpu.supEvents).toContain('worker_unavailable');
 
-    // **Nothing was spawned.** The load-bearing half: a gate that published the condition and
-    // still started a GPU worker would satisfy every assertion above it.
-    expect(gpu.hostEvents.map((e) => e.event)).not.toContain('worker_spawned');
-    expect(workerLog(gpu.dir).length).toBe(0);
+    // **The load-bearing assertion, and the one that makes the pair discriminate.** Serving
+    // alone no longer separates the halves, because both serve. Only a request that asked for
+    // GPU and was given CPU reports this.
+    expect(gpu.supEvents).toContain('gpu_fallback_cpu');
+    // The retired refusal must be gone, not merely unobserved.
+    expect(gpu.supEvents).not.toContain('worker_unavailable');
+
+    // A worker really was spawned — the half that would catch a "fallback" that reported
+    // itself and then started nothing.
+    expect(gpu.hostEvents.map((e) => e.event)).toContain('worker_spawned');
+    expect(workerLog(gpu.dir).length).toBeGreaterThan(0);
 
     await gpuClient.close();
     gpu.stop();
