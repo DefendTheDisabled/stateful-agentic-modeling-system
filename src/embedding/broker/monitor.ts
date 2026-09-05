@@ -101,8 +101,9 @@
  *
  * The residual is stated rather than dissolved: a supervisor genuinely wedged for longer than
  * these windows is terminated, which is what DD-10 is *for*. The claim is not that termination
- * became impossible — it is that being **busy** and being **retiring** are no longer spellable
- * as being dead.
+ * became impossible — it is that being **retiring** is no longer spellable as being dead at all,
+ * and being **busy** is spellable as being dead only through the narrowed residual named above,
+ * which M-3 then has to see twice.
  *
  * ## `unreachable` UNDER the lock, and what actually gates it
  *
@@ -120,9 +121,11 @@
  * `unproven_peer`. That combination now proceeds to the tree instrument. **This is a widening
  * of destructive repair**, and naming it as one is the point: its warrant is not that the
  * clause always meant this, but that the two ways a *healthy* supervisor could produce a
- * present-pair/silent-endpoint observation are now closed at source (§4.4's typed `busy`
- * refusal; lease-first retirement). The widening is safe **in composition**, not locally —
- * delete either closure and this becomes the defect the audit found.
+ * present-pair/silent-endpoint observation have been addressed at source — and **not
+ * symmetrically**: the lease-first retirement **closes** its route by mechanism, while §4.4's
+ * typed `busy` refusal **narrows** rather than closes its own, leaving M-3 as that route's
+ * remaining gate (see *"What bounds it now"* above). The widening is safe **in composition**,
+ * not locally — delete either and this becomes the defect the audit found.
  *
  * Recorded as an interpretive divergence resolved, not silently: §4.11.3's paragraph and
  * §13.5.1's DD-10 row pointed opposite ways for an unreachable endpoint. Keying the release on
@@ -543,11 +546,16 @@ export const M3_REPROBE_GAP_MS = 250;
  * margin on top of it. Writing 5,250 would state the value while hiding both terms, and a
  * later change to the deadline would silently stop clearing it.
  *
- * **Defence in depth, and honest about it.** The route that made this matter — a supervisor at
- * its connection cap presenting as unreachable — is closed at source by §4.4's typed `busy`
- * refusal, so this gap is the second barrier rather than the first. It costs one extra
- * 5,250 ms wait on a genuine hung-supervisor repair, once, on a path that already accepts a
- * 5,000 ms lock wait.
+ * **Defence in depth, and honest about it — on that route this gap is the LAST barrier, not the
+ * second.** The route that made this matter — a supervisor at its connection cap presenting as
+ * unreachable — is **narrowed** at source by §4.4's typed `busy` refusal, not closed:
+ * `refuseAtCap`'s failure path still degrades to a bare close when the frame cannot be delivered
+ * within {@link BUSY_REFUSAL_DRAIN_MS}, and the client reads that as `'peer closed'` →
+ * `unreachable`. The measured residual is **0 of 1,825** real refusals once the post-write close
+ * was removed (evidence §b7), but a rate is not a closure, so this gap is what stands between a
+ * merely loaded supervisor and a destructive repair. It costs one extra 5,250 ms wait on a
+ * genuine hung-supervisor repair, once, on a path that already accepts a 5,000 ms lock wait —
+ * a fair price when it was believed to be the second barrier, and clearly the right one now.
  */
 export const M3_REPROBE_GAP_UNREACHABLE_MS = HANDSHAKE_DEADLINE_MS + M3_REPROBE_GAP_MS;
 
