@@ -144,26 +144,49 @@ describe('CP-063 §4.7 / §5.2 — the B5-measured batch timeout and the derived
   });
 
   test('B5: an UNMEASURED binding refuses — absence is never a default', () => {
-    // No GPU has been touched anywhere in this program, so `webgpu/fp16` has no measured
-    // per-item cost. Falling back to the CPU number would assert a cost nobody measured, in
-    // the unsafe direction: fp16 on a GPU is faster, so a CPU-derived bound looks generous
-    // while being fabricated.
-    expect(() => batchTimeoutMs(128, 'webgpu/fp16')).toThrow(RangeError);
-    expect(PROFILE_BATCH_COST.has('webgpu/fp16')).toBe(false);
+    // **The absent case MOVED when B1 measured the GPU, and moving it is the point.** This arm
+    // used `webgpu/fp16` as its unmeasured binding on the reasoning that "no GPU has been
+    // touched anywhere in this program". B1 touched one (run `b1gpu-20260905-013744`), so that
+    // binding now has a measured row — and an arm left pointing at it would have gone on
+    // reporting green while testing nothing about absence at all.
+    //
+    // `cpu/fp16` is the replacement because it is the same *kind* of thing the rule is about:
+    // two valid union members that are not a tabled pair, which is exactly what a caller that
+    // resolved the dtype independently would produce.
+    const UNTABLED = 'cpu/fp16';
+    expect(PROFILE_BATCH_COST.has(UNTABLED)).toBe(false);
+    expect(() => batchTimeoutMs(128, UNTABLED)).toThrow(RangeError);
 
-    // CONTROL: the refusal is about the ABSENT entry, not about every lookup failing.
+    // CONTROL: the refusal is about the ABSENT entry, not about every lookup failing — and it
+    // now has two present bindings to make that point rather than one.
     expect(PROFILE_BATCH_COST.has(CPU_Q8_BINDING)).toBe(true);
+    expect(PROFILE_BATCH_COST.has('webgpu/fp16')).toBe(true);
     expect(() => batchTimeoutMs(128, CPU_Q8_BINDING)).not.toThrow();
+    expect(() => batchTimeoutMs(128, 'webgpu/fp16')).not.toThrow();
   });
 
   test('B5: every measured entry carries its provenance', () => {
     // A constant without provenance is indistinguishable from a guess, which is the exact
     // failure `PROFILE_BATCH_COST` exists to prevent from recurring.
+    //
+    // **The predicate is "names the run that produced it", not "was produced by B5".** This
+    // asserted `toContain('B5 run')`, which was true of the only row that existed and became
+    // false the moment B1 measured a second one — a provenance rule that silently encoded
+    // which stage did the measuring rather than that a measurement happened.
+    expect(PROFILE_BATCH_COST.size).toBeGreaterThanOrEqual(2);
     for (const [binding, cost] of PROFILE_BATCH_COST) {
       expect(cost.perItemMs).toBeGreaterThan(0);
-      expect(cost.provenance).toContain('B5 run');
+      // A stage label, a run identifier, and how the number was reduced from the samples.
+      expect(cost.provenance).toMatch(/^B\d run [a-z0-9-]+;/u);
+      expect(cost.provenance).toContain('median of 3 at 2048 chars');
       expect(binding).toMatch(/^[a-z0-9]+\/[a-z0-9]+$/u);
     }
+    // The two rows are genuinely distinct measurements, not one value copied across bindings —
+    // which is the failure "absence never defaults" exists to prevent, in its other direction.
+    expect(PROFILE_BATCH_COST.get(CPU_Q8_BINDING)!.perItemMs)
+      .not.toBe(PROFILE_BATCH_COST.get('webgpu/fp16')!.perItemMs);
+    expect(PROFILE_BATCH_COST.get(CPU_Q8_BINDING)!.provenance)
+      .not.toBe(PROFILE_BATCH_COST.get('webgpu/fp16')!.provenance);
   });
 
   test('the scalar rules are NOT the batch formula — this is Rev 24\u2019s exact defect', () => {
@@ -294,10 +317,22 @@ describe('CP-063 §4.7 / §5.2 — the B5-measured batch timeout and the derived
     expect(chunkWorstMs(CPU_Q8_BINDING)).toBeGreaterThan(UNMARGINED_ALLOWANCE_MS);
 
     // Absence refuses; it never defaults — the same rule `batchTimeoutMs` follows, and for the
-    // same reason: a CPU-derived allowance on a GPU binding is a fabricated measurement.
-    expect(() => chunkWorstMs('webgpu/fp16')).toThrow(RangeError);
+    // same reason: an allowance derived from one binding is a fabricated measurement on another.
+    //
+    // The absent case moved off `webgpu/fp16` when B1 measured it (see the UNMEASURED-binding
+    // arm above); `cpu/fp16` is untabled and carries the property this line is about.
+    expect(() => chunkWorstMs('cpu/fp16')).toThrow(RangeError);
     // CONTROL: the refusal is the absent entry, not every lookup failing.
     expect(() => chunkWorstMs(CPU_Q8_BINDING)).not.toThrow();
+    expect(() => chunkWorstMs('webgpu/fp16')).not.toThrow();
+
+    // And the GPU allowance is derived from ITS OWN row, not from CPU's — the same derivation
+    // applied to a different measurement, which is what "DERIVED from the measured table"
+    // means once the table has more than one row.
+    expect(chunkWorstMs('webgpu/fp16')).toBe(Math.ceil(
+      PROFILE_BATCH_COST.get('webgpu/fp16')!.perItemMs * QUEUE_CHUNK_ITEMS * BATCH_TIMEOUT_MARGIN,
+    ));
+    expect(chunkWorstMs('webgpu/fp16')).not.toBe(chunkWorstMs(CPU_Q8_BINDING));
   });
 
   test('B5 (b): the foreground budget COVERS one chunk — the scalar budgets did NOT', () => {
