@@ -251,6 +251,23 @@ export interface ProfileBinding {
 }
 
 /**
+ * The wire/label form of a binding, as a **closed** type rather than `string`.
+ *
+ * Four inhabitants, of which `PROFILE_BINDINGS` tables two — so this type says "a
+ * provider/dtype label", not "any text". That distinction is the one `diagnostics.ts` already
+ * had to make by hand for its `workerBinding` field, bounding it with
+ * `/^[a-z0-9_]+\/[a-z0-9_]+$/u` because *"a type that permits arbitrary text is the route
+ * §13.1a(J) forbids"*. B5 (c) puts a binding label inside a client-side diagnostic
+ * ({@link ClientDiagnostic}), and a `string` there would reopen exactly that route; a template
+ * literal type closes it at compile time instead of validating it at the boundary.
+ *
+ * It is deliberately **wider than the table**: `cpu/fp16` and `webgpu/q8` are well-formed
+ * labels for pairs this broker does not accept, and they have to be expressible so the
+ * refusals that reject them are drivable.
+ */
+export type BindingId = `${ExecutionProvider}/${Dtype}`;
+
+/**
  * The unique tabled binding for a provider, or `null` when there is not exactly one.
  *
  * **`null` on ambiguity is the whole contract.** A supervisor selects a *provider* (§4.11.6's
@@ -307,8 +324,14 @@ export function parseExecutionProvider(value: string): ExecutionProvider | null 
  */
 export const WORKER_PROFILE_FLAG = '--profile';
 
-/** The wire form of a binding on the worker's command line: `<provider>/<dtype>`. */
-export function formatProfileBinding(binding: ProfileBinding): string {
+/**
+ * The wire form of a binding on the worker's command line: `<provider>/<dtype>`.
+ *
+ * Returns {@link BindingId} rather than `string`. The value is unchanged; what changes is that
+ * a caller putting this label into a closed union — B5 (c)'s `profile_changed` diagnostic —
+ * cannot have it widened to arbitrary text by an intermediate `string` annotation.
+ */
+export function formatProfileBinding(binding: ProfileBinding): BindingId {
   return `${binding.executionProvider}/${binding.dtype}`;
 }
 
@@ -399,6 +422,195 @@ export function comparedCoresEqual(a: ComparedCore, b: ComparedCore): boolean {
 /** Diagnostic only — never the comparison. */
 export function comparedCoreDigest(core: ComparedCore): string {
   return `sha256:${createHash('sha256').update(canonicalComparedCore(core), 'utf8').digest('hex')}`;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Profile follow — §4.4's guard, re-expressed as membership + attribution     */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The compared-core keys a **binding** legitimately determines. Everything else must be equal
+ * for a client to follow its broker onto a different binding.
+ *
+ * **This list is an exemption from the residue comparison, and it applies only on the path
+ * where the binding changed.** {@link profileFollowVerdict} reaches the residue comparison
+ * only after establishing that the served binding differs from the expected one; on an
+ * unchanged binding every key here is still covered, by exact equality. Read as an
+ * unconditional "these four are never compared", this list would be a hole.
+ *
+ * Read off `worker.ts`'s own construction of the core (`:663-691`) rather than chosen: of the
+ * eighteen keys, exactly these four move when `requested` changes and every other input to
+ * `buildComparedCore` is binding-independent.
+ *
+ *   - `executionProvider`, `dtype` — the binding itself.
+ *   - `batchCompositionDependent` — derived from {@link PROFILE_BINDINGS}, never a caller input.
+ *   - `modelArtifactManifest` — `closureDigest(artifactBase, modelClosureFor(requested))`, and
+ *     B1 established it *must* vary: q8 loads `onnx/model_quantized.onnx`, fp16 loads
+ *     `onnx/model_fp16.onnx`.
+ *
+ * `tokenizerArtifactManifest` is deliberately **not** here — it is binding-independent
+ * (`MODEL_CLOSURE_FOR_BINDING`'s own note: *"putting it in a per-binding table would invite a
+ * future edit to make it vary when nothing about the tokenizer does"*), so a peer serving a
+ * different tokenizer is still refused across a follow.
+ *
+ * **A key added to the compared core lands in the residue by default**, because
+ * {@link bindingIndependentCore} iterates {@link COMPARED_CORE_KEYS} and skips only this list.
+ * The safe direction: a new field must be *equal* until someone deliberately classifies it as
+ * binding-determined, so growing the core cannot silently widen what a follow admits.
+ */
+export const BINDING_DETERMINED_CORE_KEYS = [
+  'batchCompositionDependent', 'dtype', 'executionProvider', 'modelArtifactManifest',
+] as const;
+
+/**
+ * The canonical form of everything a binding does **not** determine.
+ *
+ * Iterates {@link COMPARED_CORE_KEYS} rather than `Object.keys(core)` on purpose: the key set
+ * is already proven exact upstream (`parseHealthObject` rejects on
+ * {@link hasExactComparedCoreKeys} before a client sees the object), and reading from the
+ * fixed list means an unexpected property on a wire object can neither enter the comparison
+ * nor displace a real one.
+ */
+function bindingIndependentCore(core: ComparedCore): string {
+  const skip = BINDING_DETERMINED_CORE_KEYS as readonly string[];
+  const residue: Record<string, unknown> = {};
+  for (const key of COMPARED_CORE_KEYS) {
+    if (skip.includes(key)) continue;
+    residue[key] = (core as unknown as Record<string, unknown>)[key];
+  }
+  return canonicalize(residue);
+}
+
+/** Why a served profile is not one this client may follow onto. */
+export type ProfileFollowRefusal =
+  /** The two sides do not agree on what the fields *mean*. Checked first, for that reason. */
+  | 'profile_version'
+  /**
+   * The binding did not change, and the cores are still unequal.
+   *
+   * **The refusal that keeps this guard from being a widening.** Nothing licenses a difference
+   * here: on one binding the closure, the model, the prefixes and every other field are fixed,
+   * so Stage A's exact-equality rule stands unaltered. Without this clause a peer serving
+   * *different model bytes on the same binding* — an unequal `modelArtifactManifest`, which is
+   * exempt from the residue comparison — would be admitted, which is exactly the silent mixing
+   * §4.4 exists to prevent.
+   */
+  | 'same_binding_core'
+  /** The served `(executionProvider, dtype)` pair is absent from {@link PROFILE_BINDINGS}. */
+  | 'untabled_binding'
+  /** The peer declared a `batchCompositionDependent` its binding's table row does not carry. */
+  | 'batch_composition'
+  /** Some field a binding does not determine differs — a different model, prefix, tokenizer… */
+  | 'binding_independent_core';
+
+export type ProfileFollowVerdict =
+  /** Exact-equal — Stage A's only accepting case. No change, and no event. */
+  | { readonly status: 'identical' }
+  /** A different but admissible binding of the same profile. The client follows onto it. */
+  | { readonly status: 'follow'; readonly binding: ProfileBinding }
+  | { readonly status: 'refused'; readonly reason: ProfileFollowRefusal };
+
+/**
+ * §4.4's send gate, decided against a peer's published `executionProfile`.
+ *
+ * ## What changed, and what did not
+ *
+ * Stage A's gate was `comparedCoresEqual(served, expected)` — *"exact-equal or refuse"*. Its
+ * **purpose** is unchanged and is the reason this function is careful: §4.4 exists so vectors
+ * from two different embedding configurations can never land in one index. What changes is the
+ * mechanism, from *equality with the client's expectation* to *membership in the binding table
+ * plus equality of everything the binding does not determine* — **and only when the binding
+ * actually changes** — with the served binding then carried forward and attributed, rather
+ * than assumed to equal the expectation.
+ *
+ * That last qualifier is what makes this a re-expression rather than a loosening. Where the
+ * binding is unchanged — which is every peer this broker has served to date — the admitted set
+ * is byte-for-byte the Stage-A set, because step 2 below admits nothing but exact equality.
+ *
+ * ## Why the change was forced
+ *
+ * §4.10's replacement gate latches a GPU broker onto CPU after a second GPU worker death, and
+ * B1 proved that path on real hardware (gen 1 `webgpu/fp16` → gen 2 `webgpu/fp16` → gen 3
+ * `cpu/q8`). Under exact equality every already-connected client built against `webgpu/fp16`
+ * is then `refused_profile` on **every** re-handshake until its process restarts — so the CPU
+ * fallback would rescue only clients constructed after the latch, and Phase D would inherit
+ * that. Measured at B1; it is why this is a mechanism change and not a tolerance.
+ *
+ * ## The five refusals, in the order they are asked, because the order carries meaning
+ *
+ * 1. **`profile_version`** first. The version is what makes the *other* seventeen fields
+ *    comparable at all (§3.5.1: a newly discovered output-affecting fact takes a new
+ *    `profileVersion` rather than being smuggled into a descriptive string). Comparing fields
+ *    across versions would be comparing two vocabularies.
+ * 2. **`same_binding_core`** next, and its position is what bounds the whole relaxation.
+ *    Every exemption below is justified *by* a binding change; asked after them, an unchanged
+ *    binding would inherit exemptions nothing licenses. So: binding unchanged and cores
+ *    unequal ⇒ refuse, exactly as Stage A did.
+ * 3. **`untabled_binding`**, before anything reads the table: this is what stops a peer naming
+ *    `webgpu/q8` — two individually valid members, not a pair this broker runs — and it is
+ *    also what makes step 4 total, since `batchCompositionDependentFor` throws on an untabled
+ *    pair rather than returning a default.
+ * 4. **`batch_composition`**. The field is a *constant characterization of the binding*, so a
+ *    peer that declares it freely is declaring something it does not get to decide. Checking
+ *    it against this side's table is what keeps `PROFILE_BINDINGS` the single authority across
+ *    the follow, rather than letting the peer's claim ride in on the binding's coat-tails.
+ * 5. **`binding_independent_core`** last, over everything else at once.
+ *
+ * ## The residual, stated rather than hidden
+ *
+ * `modelArtifactManifest` is unverified **across a binding change, and only there.** On an
+ * unchanged binding it is fully checked, because step 2 admits nothing but exact equality.
+ *
+ * Across a change there is nothing here to check it against: the client has no models root and
+ * never computed a closure digest for the binding it is following onto, so refusing on that
+ * basis would refuse every follow. What establishes it is worker-side and unchanged:
+ * `worker.ts:669` digests `closureDigest(artifactBase, modelClosureFor(requested))` — per
+ * binding, throwing on an untabled one — and `worker-host.ts:1353` refuses a worker whose
+ * reported binding is not the one it requested. So the property still holds; it is established
+ * one hop away, and a reader should know which hop. A client that later wants to verify it
+ * itself needs a models root in its config, which is Phase-D wiring rather than a gate that
+ * can be added here.
+ *
+ * @param expected the client's construction-time expectation (§3.5.1)
+ * @param served the peer's published `executionProfile`, already key-exact by
+ *   `parseHealthObject`
+ */
+export function profileFollowVerdict(expected: ComparedCore, served: ComparedCore): ProfileFollowVerdict {
+  if (comparedCoresEqual(expected, served)) return { status: 'identical' };
+
+  // 1. Versions first: they are what makes the other seventeen fields comparable at all.
+  if (served.profileVersion !== expected.profileVersion) {
+    return { status: 'refused', reason: 'profile_version' };
+  }
+
+  // 2. **Did the binding even change?** If not, Stage A's rule is untouched — the cores are
+  //    already known unequal, and on one binding nothing licenses that. Asked here, before any
+  //    field is exempted, because the exemptions below are justified *by* a binding change and
+  //    are unjustified without one. See `same_binding_core`.
+  if (served.executionProvider === expected.executionProvider && served.dtype === expected.dtype) {
+    return { status: 'refused', reason: 'same_binding_core' };
+  }
+
+  // 3. Tabled, before anything reads the table — this is what makes step 4 total.
+  if (!isValidProviderDtype(served.executionProvider, served.dtype)) {
+    return { status: 'refused', reason: 'untabled_binding' };
+  }
+
+  // 4. The characterization is this side's table's to state, not the peer's to declare.
+  if (served.batchCompositionDependent
+    !== batchCompositionDependentFor(served.executionProvider, served.dtype)) {
+    return { status: 'refused', reason: 'batch_composition' };
+  }
+
+  // 5. Everything a binding does not determine, at once.
+  if (bindingIndependentCore(expected) !== bindingIndependentCore(served)) {
+    return { status: 'refused', reason: 'binding_independent_core' };
+  }
+
+  return {
+    status: 'follow',
+    binding: { executionProvider: served.executionProvider, dtype: served.dtype },
+  };
 }
 
 /** Strict shape check: exactly the expected keys, no others (§3.5.1). */

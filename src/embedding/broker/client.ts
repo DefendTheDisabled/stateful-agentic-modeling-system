@@ -78,10 +78,14 @@ import {
 } from './constants.js';
 import { discover, type DiscoveryResult, type ProbeOutcome } from './discovery.js';
 import {
-  comparedCoresEqual,
+  PROFILE_BINDINGS,
   formatProfileBinding,
+  profileFollowVerdict,
+  type BindingId,
   type ComparedCore,
   type ExecutionProvider,
+  type ProfileBinding,
+  type ProfileFollowRefusal,
 } from './execution-profile.js';
 import type { AclVerifier, FailureBoundConfig } from './failure-record.js';
 import { requestFrameFits, type ByteSink } from './framing.js';
@@ -116,11 +120,61 @@ type Socketish = ReadableByteSource & ByteSink & { destroy(): void };
 /* Configuration                                                              */
 /* ------------------------------------------------------------------------- */
 
+/**
+ * A **content-free** client-side notice. Not an availability event, and deliberately not on
+ * {@link AvailabilitySeam}.
+ *
+ * ## Why this is a new channel rather than a tenth `AvailabilityReason`
+ *
+ * The seam is failure-only by construction. `AvailabilitySeam.emit`'s own contract is *"Emit
+ * exactly one update. Callers must not call this on a successful embedding"*, and §9.1 item 20
+ * fixes its population as *"every non-`ok` outcome"*. `profile_changed` accompanies a
+ * **successful** serve, so it has no expression there. Worse, it would be actively wrong:
+ * `brokerRealmReason` maps every reason onto `broker_unavailable`, so a tenth member would
+ * report a healthy broker as unavailable to CP-062's realm — and its exhaustive `switch` binds
+ * `const exhaustive: never = reason`, so adding one is a compile error at that line by design.
+ *
+ * ## Content-free is a type-level property here, not a review promise
+ *
+ * Every field is a closed union or a value already published in cleartext to any proven peer.
+ * {@link BindingId} has four inhabitants; `generation` is the peer's `workerGeneration`, which
+ * §4.6 already echoes in **every** response header, so naming it here discloses nothing the
+ * client did not receive on the wire. No path, no text, no vector, no `T`, no nonce, no PID.
+ */
+export type ClientDiagnostic = {
+  readonly kind: 'profile_changed';
+  /** The binding this client was operating on. Its expectation, before the first serve. */
+  readonly from: BindingId;
+  /** The binding the broker is now serving, and which this client has followed onto. */
+  readonly to: BindingId;
+  /** The served generation at the change — §4.6's echoed `workerGeneration`, or null. */
+  readonly generation: string | null;
+};
+
 export interface BrokerClientConfig {
   readonly runtimeDirectory: string;
-  /** The canonical compared core this client requires (§3.5.1). Exact-equal or refuse. */
+  /**
+   * The compared core this client is **constructed** against (§3.5.1).
+   *
+   * Through Rev 45 this was also the value every downstream consumer read, because §4.4
+   * refused any peer that was not exact-equal to it, so *expected* and *served* could not
+   * differ. B5 (c) separates them: this remains the construction-time expectation and the
+   * baseline the follow guard compares against, while the profile the client actually
+   * operates on is {@link BrokerClient.servedProfile}. See {@link profileFollowVerdict}.
+   */
   readonly expectedProfile: ComparedCore;
   readonly handshakeTimeoutMs?: number;
+  /**
+   * Where content-free client notices go. Absent = the client is diagnostic-silent, which is
+   * every pre-B5(c) construction site's behaviour exactly.
+   *
+   * Optional rather than required deliberately: a client that does not care must not be made
+   * to carry a field, and §7.2b's Phase-D wiring is where a real sink is selected. A typo'd
+   * key is caught by `tsc` at the construction site (excess-property checking on an object
+   * literal, `TS2353`), which is the property that matters — a silently-never-called sink
+   * would be indistinguishable from a broker that never changed binding.
+   */
+  readonly onDiagnostic?: (diagnostic: ClientDiagnostic) => void;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -437,6 +491,33 @@ export interface CallEvents { emitted: boolean; }
 export function newCallEvents(): CallEvents { return { emitted: false }; }
 
 /**
+ * Where one `embed()` records the binding its wire request was issued under — §13.1a(I)'s
+ * *"new writes record profile + path"*, reaching the caller that will do the recording.
+ *
+ * ## Why an out-parameter and not a changed return type
+ *
+ * `embed()`'s return shape **is** the caller's contract: DD-18 says *"any failure carries
+ * none, and the client synthesizes a same-length all-null array for its existing callers.
+ * There is no partial status and no null bitmap."* Wrapping that in an envelope would rewrite
+ * every call site and every arm to carry a fact most of them do not want. The mutable-record
+ * parameter is this file's existing idiom for exactly this shape — see {@link CallEvents}.
+ *
+ * ## Why it is not read from the client afterwards
+ *
+ * `client.servedBinding()` after the `await` is a **race**: a reconnect between the response
+ * arriving and the caller reading would attribute those vectors to the binding the client
+ * moved to, not the one that produced them. The value is therefore captured from the
+ * connection the request is written on, before the request is sent, which is the only moment
+ * at which it is a fact about *these* vectors.
+ */
+export interface CallAttribution {
+  /** The binding the request was issued under, or null if no request was written. */
+  binding: BindingId | null;
+}
+
+export function newCallAttribution(): CallAttribution { return { binding: null }; }
+
+/**
  * What one **establishment** records on behalf of the calls awaiting it.
  *
  * The other half of the same decomposition: **the connection records its reason; the call
@@ -500,6 +581,21 @@ interface LiveConnection {
   readonly nonceC: string;
   nonceS: string | null;
   health: HealthObject | null;
+  /**
+   * **The profile this connection actually operates on** — the one every request written on
+   * it declares, every vector arriving on it is validated against, and every budget it spends
+   * is keyed to.
+   *
+   * Initialised to the client's `expectedProfile` and overwritten in
+   * {@link BrokerClient.onHealth} with the peer's published profile once the follow guard
+   * admits it. **Not nullable, and that is what removes a whole branch**: a nullable field
+   * would need a null-check on the request path that could never fire — `phase` reaches
+   * `'ready'` only after the guard has written here — and an unfirable check is an assertion
+   * whose passing is not evidence of the property it names. Seeding it with the expectation
+   * makes the pre-handshake value both meaningful (it is what the client is asking for) and
+   * unreachable by any request (nothing is sent before `'ready'`).
+   */
+  servedProfile: ComparedCore;
   /** §4.6's generation pinning — the value validated at handshake. */
   validatedGeneration: string | null;
   settleHandshake: ((outcome: ProbeOutcome) => void) | null;
@@ -518,6 +614,31 @@ interface LiveConnection {
   pendingToken: Uint8Array | null;
   /** The establishment that opened this connection, and where its callbacks record. */
   readonly attempt: Attempt;
+}
+
+/**
+ * Tabled bindings with no measured per-item cost — the constructor invariant, as a pure
+ * function so it can be driven with a table that actually violates it.
+ *
+ * **Both tables are parameters, and that is the whole reason this is not an inline loop.**
+ * Against the live tables the answer is `[]` and cannot be anything else, so an arm asserting
+ * "the constructor does not throw" would be an assertion whose passing is not evidence of the
+ * property it names — it passes identically whether the check reads both tables, one table, or
+ * nothing. Injecting a synthetic table containing `cpu/fp16` (a well-formed {@link BindingId}
+ * that is deliberately untabled and deliberately unmeasured) is what makes the check
+ * discriminate.
+ *
+ * The two tables live in different modules on purpose — `constants.ts` does not import
+ * `execution-profile.ts`, to keep `worker.ts`'s runtime closure small — so this join belongs
+ * here, in the one module that already holds both.
+ */
+export function unmeasuredTabledBindings(
+  bindings: ReadonlyArray<ProfileBinding> = PROFILE_BINDINGS,
+  measured: ReadonlyMap<string, unknown> = PROFILE_BATCH_COST,
+): BindingId[] {
+  return bindings
+    .map((binding) => formatProfileBinding(binding))
+    .filter((id) => !measured.has(id));
 }
 
 /* ------------------------------------------------------------------------- */
@@ -555,6 +676,31 @@ export class BrokerClient {
    * demotion **positively**: an unrecognised `buildIdentity` does not block and *is* recorded.
    */
   private observedBuildIdentity: string | null = null;
+
+  /**
+   * The binding this client is **operating on**, or null before any connection is adopted.
+   *
+   * Written at adoption in {@link BrokerClient.establishOnce} rather than in
+   * {@link BrokerClient.onHealth}, and the difference matters: `onHealth` also runs for
+   * {@link BrokerClient.probeForLiveness}, whose connection is dropped immediately and never
+   * serves a request. Promoting there would move this client's stated operative binding on the
+   * strength of a connection it discarded. Adoption is the moment a connection becomes the one
+   * requests are written on, so it is the moment this value is a fact.
+   *
+   * `null` is reported honestly rather than seeded with the expectation: "nothing has been
+   * served yet" is a state a caller can distinguish and act on, and a getter named `served`
+   * that answered with an expectation would be the relabelling §13.5.1 forbids elsewhere.
+   */
+  private servedProfileValue: ComparedCore | null = null;
+
+  /**
+   * Why the follow guard last refused a peer, or null if it never has.
+   *
+   * Diagnostic, in memory, never written to `R/diagnostics` — the same constraint
+   * {@link BrokerClient.repairTrace} records: §4.11.5 gives that record one active writer and
+   * a client is not it.
+   */
+  private lastProfileRefusalReason: ProfileFollowRefusal | null = null;
 
   /**
    * §4.10/DD-10 — when this client first saw the CURRENT generation reporting `draining`.
@@ -603,11 +749,21 @@ export class BrokerClient {
     // worse failure than the all-null every caller already handles. A misconfigured profile is
     // not a request outcome — it is a wiring mistake, and it should fail at the boundary where
     // the wiring happened, loudly, once.
-    const binding = formatProfileBinding(config.expectedProfile);
-    if (!PROFILE_BATCH_COST.has(binding)) {
+    //
+    // **B5 (c) widens it from the expected binding to EVERY tabled binding, and the widening
+    // is forced by the follow.** Checking only `expectedProfile` was exactly right while §4.4
+    // guaranteed the served binding equalled it. It no longer does: after §4.10's latch this
+    // client follows onto whichever tabled binding the broker serves, so a binding with no
+    // measured cost would now throw from `timeoutFor` on the *request* path — precisely the
+    // failure mode this check exists to move to construction time. The one-binding check would
+    // have kept passing while doing nothing; the property it names has to be the property the
+    // code now depends on.
+    const unmeasured = unmeasuredTabledBindings();
+    if (unmeasured.length > 0) {
       throw new RangeError(
-        `BrokerClient cannot compute a batch budget for execution profile binding ${binding}: `
-        + 'no measured per-item cost. Measure it (B5) before wiring a client to this profile.');
+        `BrokerClient cannot compute a batch budget for execution profile binding(s) `
+        + `${unmeasured.join(', ')}: no measured per-item cost. A client may follow its broker `
+        + 'onto any tabled binding, so measure it (B5) before adding it to PROFILE_BINDINGS.');
     }
   }
 
@@ -616,15 +772,47 @@ export class BrokerClient {
   }
 
   /**
-   * The compared core this client requires of any peer (§3.5.1).
+   * The compared core this client was **constructed** against (§3.5.1).
    *
    * Exposed so `provider.ts` reports `dimensions`/`modelId` from the **same** value the
-   * handshake gate compares, rather than from a second copy that could drift from it. A
-   * façade that advertised one profile while the client enforced another would misdescribe
+   * handshake gate compares against, rather than from a second copy that could drift from it.
+   * A façade that advertised one profile while the client enforced another would misdescribe
    * every vector it returned.
+   *
+   * **That reasoning survives B5 (c) only because of what the follow guard admits.** The
+   * façade's `dimensions` and `modelId` are synchronous `readonly` fields, fixed before any
+   * connection exists, so they cannot track a binding change. They do not have to:
+   * {@link profileFollowVerdict} refuses any peer that differs in a field a binding does not
+   * determine, and `model` and `dimensions` are both in that residue. So a followed binding is
+   * guaranteed to agree with this value on exactly the two fields the façade publishes. What
+   * the façade must *not* keep reporting from here is the **binding** — see
+   * {@link BrokerClient.servedBinding}.
    */
   expectedProfile(): ComparedCore {
     return this.config.expectedProfile;
+  }
+
+  /**
+   * The compared core this client is operating on, or `null` if no connection has been
+   * adopted yet.
+   *
+   * This — not {@link BrokerClient.expectedProfile} — is what a Phase-D write path records
+   * alongside a vector (§13.1a(I)). For per-call attribution that cannot race a reconnect, use
+   * {@link CallAttribution} instead; this getter answers "where is the client now", which is a
+   * different question from "what produced these vectors".
+   */
+  servedProfile(): ComparedCore | null {
+    return this.servedProfileValue;
+  }
+
+  /** {@link BrokerClient.servedProfile} as a label, or `null` before the first serve. */
+  servedBinding(): BindingId | null {
+    return this.servedProfileValue === null ? null : formatProfileBinding(this.servedProfileValue);
+  }
+
+  /** Why the follow guard last refused a peer (§4.4), or null. For arms and support. */
+  lastProfileRefusal(): ProfileFollowRefusal | null {
+    return this.lastProfileRefusalReason;
   }
 
   /** The generation this client validated, for tests and for §4.6's echo check. */
@@ -652,10 +840,17 @@ export class BrokerClient {
    * and needs to know nothing about this parameter. A caller that decomposes **one** of its
    * own calls into several `embed()` calls — `provider.ts`'s >128 partition — passes one
    * budget across them, so item 20 is counted at the boundary the caller actually sees.
+   *
+   * `attribution`, when supplied, receives the binding this call's wire request was issued
+   * under (§13.1a(I)). It is written immediately before the request is sent — so a call
+   * refused locally reports no binding at all — and is read from the connection rather than
+   * from the client, because only the former is a fact about *these* vectors. See
+   * {@link CallAttribution}.
    */
   async embed(
     request: EmbedRequest,
     call: CallEvents = newCallEvents(),
+    attribution?: CallAttribution,
   ): Promise<(Float32Array | null)[]> {
     const allNull = (): (Float32Array | null)[] => request.texts.map(() => null);
 
@@ -685,6 +880,19 @@ export class BrokerClient {
     const connection = await this.ensureConnected(call);
     if (connection === null) return allNull();
 
+    // **The profile this connection is SERVED on — the operative profile for everything
+    // below.** Read once, from the connection, so the request's declaration, the budget and
+    // the vector contract cannot disagree with each other or with the peer.
+    //
+    // Reading `this.config.expectedProfile` here was correct while §4.4 guaranteed the two
+    // equal. After B5 (c) it is a stale binding after a §4.10 latch, and each consumer would
+    // be wrong in its own way: the request would declare a profile the peer is not running,
+    // the budget would be keyed to the wrong per-item cost (fp16 38 ms/item against q8's
+    // 300 — an 8× error in the direction that expires live work), and the vector contract
+    // would validate against a profile that did not produce the vectors.
+    const served = connection.servedProfile;
+    const servedBinding = formatProfileBinding(served);
+
     // §4.5: truncate to 2,048 UTF-16 code units with the incumbent's `substring` rule, THEN
     // sanitize to code-point boundaries. The order matters: truncating can split a surrogate
     // pair, and sanitizing afterwards is what repairs it. Sanitizing first would let the
@@ -697,7 +905,7 @@ export class BrokerClient {
     if (requestId === null) { this.emitOnce(call, 'invalid_request'); return allNull(); }
 
     const { wireBudgetMs, localWaitMs } = this.timeoutFor(
-      request.kind, texts.length, request.serviceClass,
+      request.kind, texts.length, request.serviceClass, servedBinding,
     );
 
     let json: string;
@@ -705,7 +913,18 @@ export class BrokerClient {
       json = encodeEmbeddingRequest({
         protocolVersion: PROTOCOL_VERSION,
         requestId,
-        executionProfile: this.config.expectedProfile,
+        // The SERVED profile — what this connection's peer is actually running.
+        //
+        // **Nothing in the composed broker path validates this field today**, and that is
+        // exactly why it has to be right rather than why it does not matter: `supervisor.ts`
+        // checks `protocolVersion` and health state and never compares the request's profile,
+        // and `worker-host.ts:1532` substitutes `generation.profile` on the inner hop, so
+        // `worker.ts:449`'s comparison is against a value the host just supplied. The field is
+        // therefore a **declaration** — the client's statement of the profile it believes it
+        // is being served — read by a wire tee, a capture, or a future direct client→worker
+        // connection. A stale declaration would not fail anywhere; it would be quietly false
+        // in the one place a reader would go to find out what produced a vector.
+        executionProfile: served,
         kind: request.kind,
         serviceClass: request.serviceClass,
         remainingBudgetMs: wireBudgetMs,
@@ -754,6 +973,10 @@ export class BrokerClient {
       this.emitOnce(call, 'invalid_request');
       return allNull();
     }
+
+    // §13.1a(I) — recorded HERE, at the last point before the write, so a call refused by any
+    // of the local gates above reports no binding rather than one it never used.
+    if (attribution !== undefined) attribution.binding = servedBinding;
 
     const arrival = await this.exchange(connection, requestId, json, localWaitMs);
 
@@ -888,6 +1111,7 @@ export class BrokerClient {
     if (result.status === 'connected') {
       const adopted = this.connection;
       if (adopted !== null && adopted.phase === 'ready') {
+        this.adoptServedProfile(adopted);
         return { status: 'connected', connection: adopted };
       }
       // Proven and healthy, but the socket did not survive to request traffic.
@@ -898,6 +1122,56 @@ export class BrokerClient {
     // token records reach here as `records_unusable` / `no_supervisor` and become exactly one
     // typed availability event per awaiting call.
     return refused(result.status === 'not_ready' ? 'unavailable' : 'unreachable');
+  }
+
+  /**
+   * Promote an adopted connection's served profile to this client's operative one, and emit
+   * `profile_changed` if that moved the binding.
+   *
+   * ## Called at adoption, and only there
+   *
+   * {@link BrokerClient.onHealth} is where the served profile is *learned*, and it is the
+   * wrong place to promote from: it also runs for {@link BrokerClient.probeForLiveness}, whose
+   * connection is released before the answer is returned and never carries a request. A client
+   * would then report — and announce — an operative binding taken from a connection it threw
+   * away. Adoption is the point at which a connection becomes the one requests are written on.
+   *
+   * ## `from` before the first serve is the EXPECTATION, and that is the honest answer
+   *
+   * A client constructed against `webgpu/fp16` whose very first connection is served `cpu/q8`
+   * — the broker latched before this process started — has changed binding in every sense its
+   * caller cares about, and the binding it moved *from* is the one it asked for. Seeding the
+   * comparison with `expectedProfile` is what makes that first-connection case emit. The
+   * public {@link BrokerClient.servedProfile} getter still answers `null` there, because
+   * "nothing served yet" and "served the expected binding" are different facts and a getter
+   * named `served` must not conflate them.
+   *
+   * ## Comparing bindings rather than cores is complete here, not a shortcut
+   *
+   * Two admitted cores that share a binding are necessarily identical: the follow guard
+   * refuses `same_binding_core` for anything else. So a binding-level comparison misses no
+   * admissible change, and it is the comparison whose result the event can carry as a closed
+   * {@link BindingId} rather than as text.
+   */
+  private adoptServedProfile(connection: LiveConnection): void {
+    const previous = this.servedProfileValue ?? this.config.expectedProfile;
+    this.servedProfileValue = connection.servedProfile;
+
+    const from = formatProfileBinding(previous);
+    const to = formatProfileBinding(connection.servedProfile);
+    if (from === to) return;
+
+    // Optional-call, so a client with no sink is silent rather than branching. A throwing sink
+    // is the caller's fault and is deliberately NOT swallowed here: `AvailabilitySeam` catches
+    // because it fans out to many listeners and one bad listener must not deny the others
+    // their event; this is a single caller-supplied callback with nobody else to protect, and
+    // swallowing would hide a wiring bug behind a silent success.
+    this.config.onDiagnostic?.({
+      kind: 'profile_changed',
+      from,
+      to,
+      generation: connection.validatedGeneration,
+    });
   }
 
   /**
@@ -1285,6 +1559,10 @@ export class BrokerClient {
       nonceC,
       nonceS: null,
       health: null,
+      // The expectation until a peer publishes something this client may follow onto. See
+      // `LiveConnection.servedProfile`: no request can be written before `'ready'`, so this
+      // seed is never the profile a vector is produced or validated under.
+      servedProfile: this.config.expectedProfile,
       validatedGeneration: null,
       settleHandshake: null,
       seenRequestIds: new Set<string>(),
@@ -1428,6 +1706,14 @@ export class BrokerClient {
    * `protocolVersion` matches, and `executionProfile` is exact-equal."* `buildIdentity` is
    * recorded and is **not** a gate (§9.1 item 3's positive assertion).
    *
+   * **B5 (c) replaces the last of those four clauses**, and only that one: exact equality
+   * against the client's expectation becomes membership in `PROFILE_BINDINGS` plus equality of
+   * everything a binding does not determine, with the served profile then carried on the
+   * connection. The clause's *purpose* — no silent mixing of two embedding configurations — is
+   * what the replacement preserves; see {@link profileFollowVerdict} for the four refusals and
+   * for the one field the follow leaves to the worker to establish. Queued for Rev 46 as a
+   * text-versus-text divergence: §4.4's sentence still says "exact-equal".
+   *
    * **This method RECORDS its refusal; it does not emit it.** It runs from the channel's
    * `onFrame` handler, which has no call context — that absence is exactly why the item-20
    * latch became a client field and, through it, cross-call. The reason goes onto the
@@ -1460,13 +1746,25 @@ export class BrokerClient {
       return;
     }
 
-    if (!comparedCoresEqual(health.executionProfile, this.config.expectedProfile)) {
+    const verdict = profileFollowVerdict(this.config.expectedProfile, health.executionProfile);
+    if (verdict.status === 'refused') {
+      // Recorded so an arm can tell WHICH refusal fired. `refused_profile` is the availability
+      // reason for this branch *and* for the `protocolVersion` branch above, so an arm that
+      // only observed the event could not distinguish a guard refusing for the right reason
+      // from one refusing for the wrong one — and both would be green.
+      this.lastProfileRefusalReason = verdict.reason;
       this.settle(connection, { status: 'not_ready', health });
       recordReason(connection.attempt, 'refused_profile');
       this.drop(connection, 'lost');
       return;
     }
 
+    // **The peer's published core, not the expectation.** On the `identical` verdict the two
+    // are equal by definition and this assignment is a no-op; on `follow` it is the whole
+    // point. Assigning unconditionally means the request path has one source and no branch —
+    // a conditional here would leave the two cases textually distinguishable downstream, which
+    // is how a consumer ends up reading the wrong one.
+    connection.servedProfile = health.executionProfile;
     connection.validatedGeneration = health.workerGeneration;
     connection.phase = 'ready';
     this.settle(connection, { status: 'healthy', health });
@@ -1511,16 +1809,27 @@ export class BrokerClient {
     // That is the silent-corruption shape this whole proposal is measured against — the
     // acceptance bar is bitwise equality, and NaN compares equal to nothing including itself.
     //
-    // Checked against the profile THIS CLIENT REQUIRES, not the peer's claim about itself: a
-    // peer that lied about `normalize` would otherwise select the weaker check for its own
-    // output. The handshake has already established the two are exact-equal (`onHealth`), so
-    // reading it from `expectedProfile` costs nothing and removes the peer from the decision.
+    // **Checked against the profile that PRODUCED these vectors — this connection's served
+    // profile.** The old premise here was that *"the handshake has already established the two
+    // are exact-equal"*, and B5 (c) retires it: after a §4.10 latch the served profile is a
+    // different binding from the expectation, and validating a q8 worker's output against an
+    // fp16 expectation would be checking the wrong contract.
+    //
+    // **The peer is still removed from the decision, by a different mechanism.** The hazard the
+    // old comment names is real — a peer that published `normalize: false` would otherwise
+    // select the weaker check for its own output — and the follow guard is what forecloses it:
+    // `normalize` is not a field a binding determines, so it sits in the residue that
+    // {@link profileFollowVerdict} requires to be exact-equal, and a peer whose binding is
+    // unchanged is admitted only on exact equality of the whole core. A peer that lies about
+    // `normalize` is refused at the handshake and never reaches this line. So this reads the
+    // served profile *and* gets the expectation's guarantees — which is the point of putting
+    // the vector-shape fields in the residue rather than exempting them.
     //
     // Request-level, not connection-fatal, and deliberately so: §4.6 reserves connection
     // death for a frame that cannot be completed mid-stream, and dropping the connection here
     // would fail every co-tenant's in-flight request over one bad payload. This mirrors the
     // count-disagreement handling in `embed()`.
-    const violation = vectorContractViolation(vectors.value, this.config.expectedProfile);
+    const violation = vectorContractViolation(vectors.value, connection.servedProfile);
     if (violation !== null) { waiter.resolve({ kind: 'error', reason: 'invalid_request' }); return; }
 
     waiter.resolve({ kind: 'ok', vectors: vectors.value });
@@ -1590,7 +1899,7 @@ export class BrokerClient {
    * does both jobs: two background parents completing correctly at ~63 s and ~72 s, abandoned
    * by their own client at 59.6 s.
    *
-   * ## Why the batch budget is keyed to `expectedProfile` and not to a constant
+   * ## Why the batch budget is keyed to the SERVED binding and not to a constant
    *
    * This number becomes `remainingBudgetMs` on the wire (§4.5), so it is the client's own
    * statement of how long the work should take. B5 measured that statement to be an order of
@@ -1599,20 +1908,33 @@ export class BrokerClient {
    * a 40-item batch exhausting its budget and returning all-null `timeout`.
    *
    * The cost depends on which model binding is running, so the budget must too.
-   * `expectedProfile` is the right source rather than the peer's report: §4.4 already refuses
-   * any peer whose profile is not exact-equal to it, so by the time a request is written the
-   * two agree — and reading it from the client's own configuration *"removes the peer from
-   * the decision"*, which is the reasoning this file already applies to the vector contract.
    *
-   * An unmeasured binding throws, and {@link BrokerClient} refuses to construct against one,
-   * so that throw is unreachable from here — see the constructor.
+   * **Through Rev 45 the source was `expectedProfile`, on the reasoning that §4.4 refuses any
+   * peer whose profile is not exact-equal so *"by the time a request is written the two
+   * agree"*. B5 (c) falsifies the premise, not the reasoning.** After a §4.10 latch the two
+   * do not agree, and the size of the error is the whole point: B1 measured `webgpu/fp16` at
+   * 38 ms/item against CPU/q8's 300, so a client that kept spending the fp16 budget on a
+   * latched CPU broker would allow **11,120 ms** for a 128-item foreground batch that needs
+   * **74,000** — abandoning, as `timeout`, work the supervisor is still willing to serve.
+   * That is B5 (b)'s failure reproduced by a stale binding.
+   *
+   * **The binding is a parameter rather than a field read.** `provider.ts` shares one client
+   * between both façades, so a concurrent establishment can move this client's operative
+   * binding between the moment a call obtains its connection and the moment it computes its
+   * budget. The binding of *the connection this request is written on* is the only value that
+   * is a fact about this request, and passing it in is what makes that structural instead of
+   * a comment.
+   *
+   * An unmeasured binding throws, and {@link BrokerClient} refuses to construct while ANY
+   * tabled binding is unmeasured, so that throw is unreachable from here — see the
+   * constructor, which B5 (c) widened for exactly this reason.
    */
   private timeoutFor(
     kind: RequestKind,
     itemCount: number,
     serviceClass: ServiceClass,
+    binding: BindingId,
   ): { readonly wireBudgetMs: number; readonly localWaitMs: number } {
-    const binding = formatProfileBinding(this.config.expectedProfile);
     if (serviceClass === 'foreground') {
       // One number for both jobs: the caller's wait and the supervisor's `expiresAt` must
       // agree, or a request the supervisor is willing to serve is one the caller has already
