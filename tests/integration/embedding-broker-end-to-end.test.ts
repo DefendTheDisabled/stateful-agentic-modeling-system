@@ -75,7 +75,11 @@ import {
   stageModelClosureInto,
 } from '../fixtures/embedding-broker/worker-fixture.js';
 import type { ClientJob, ClientResult } from '../fixtures/embedding-broker/client-process.js';
-import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from '../isolation/harness.js';
+import {
+  assertPathInsideIsolationRoot,
+  buildCurrentIsolatedChildEnvironment,
+  getCurrentIsolationLayout,
+} from '../isolation/harness.js';
 
 const IS_WINDOWS = process.platform === 'win32';
 const RUN_ID = `e2e-${Date.now()}`;
@@ -264,14 +268,38 @@ function jobFor(tag: string, dir: string, over: Partial<ClientJob> = {}): Client
   };
 }
 
-function spawnClient(job: ClientJob): { proc: ReturnType<typeof Bun.spawn>; jobPath: string } {
+/**
+ * @param cacheHomeOverride Redirect the CLIENT's `XDG_CACHE_HOME`, for arms whose binding
+ *   needs a closure the shared isolated cache deliberately does not stage.
+ *
+ * **Why an override exists at all.** `job.cacheRoot` reaches the *supervisor and worker* (as
+ * `--cache-root`); it does not reach the client, which resolves its own models root from the
+ * ambient environment to reconstruct §4.4's expected profile. An arm running a non-CPU/q8
+ * binding therefore needs both, pointed at the same root, or the client digests one closure
+ * while the worker loads another.
+ *
+ * **Why it is CHECKED rather than merely documented.** `XDG_CACHE_HOME` is a
+ * `PROTECTED_ENV_KEYS` member, and `buildIsolatedProcessEnvironment` rejects it as metadata
+ * precisely so a test cannot redirect an isolation-critical path. Spreading a replacement over
+ * the returned object would route around that guard by construction — benign for this value,
+ * and an open door for the next caller. `assertPathInsideIsolationRoot` keeps the guard's
+ * actual purpose: the override is permitted, and it cannot leave the sandbox.
+ */
+function spawnClient(
+  job: ClientJob,
+  cacheHomeOverride?: string,
+): { proc: ReturnType<typeof Bun.spawn>; jobPath: string } {
   const jobPath = join(ROOT, `${job.tag}.job.json`);
   writeFileSync(jobPath, JSON.stringify(job, null, 2));
+  // Convention 1. The supervisor this client elects builds its OWN environment from
+  // `launch.ts`'s allowlist; what crosses here is only what the client itself needs.
+  const base = buildCurrentIsolatedChildEnvironment() as Record<string, string>;
+  const env = cacheHomeOverride === undefined
+    ? base
+    : { ...base, XDG_CACHE_HOME: assertPathInsideIsolationRoot(cacheHomeOverride) };
   const proc = Bun.spawn([process.execPath, CLIENT_ENTRY, jobPath], {
     cwd: PACKAGE_ROOT,
-    // Convention 1. The supervisor this client elects builds its OWN environment from
-    // `launch.ts`'s allowlist; what crosses here is only what the client itself needs.
-    env: buildCurrentIsolatedChildEnvironment() as Record<string, string>,
+    env,
     stdin: 'ignore',
     stdout: 'pipe',
     stderr: 'pipe',
@@ -294,8 +322,8 @@ async function collectClient(
   return { result, exitCode, stdout, stderr, resultPath: job.resultPath };
 }
 
-async function runClient(job: ClientJob): Promise<ClientRun> {
-  const { proc } = spawnClient(job);
+async function runClient(job: ClientJob, cacheHomeOverride?: string): Promise<ClientRun> {
+  const { proc } = spawnClient(job, cacheHomeOverride);
   return collectClient(proc, job);
 }
 
@@ -596,33 +624,35 @@ describe('CP-063 §4.3 — a first request spawns a supervisor and returns a rea
    *      same dimension, same encoding. Without it, a silent CPU fallback would satisfy (2)
    *      against the wrong reference and read as success.
    *
-   * ## STATUS: written, gated, and BLOCKED on one fixture change — do not re-derive this
+   * ## What it took to make this arm run — recorded so it is not re-derived
    *
-   * The arm admits and reaches the client. It then fails, from the **client** process, before
-   * any worker is spawned:
+   * Three obstacles, none of them in `src/`, each diagnosed rather than guessed:
    *
-   *   ENOENT ...\\sams-test-runs\\run-XXXXXX\\xdg-cache\\...\\onnx\\model_fp16.onnx
+   *   1. **The opt-in marker did not cross the isolation boundary.** `test.skipIf` is
+   *      evaluated in the isolated *child*, whose environment comes from
+   *      `buildIsolatedProcessEnvironment` — not from `process.env`. `CP063_GPU=1` set in the
+   *      operator's shell left the arm skipping while the runner still exited 0: a silent
+   *      non-run that reads exactly like a pass. Fixed by adding the key to
+   *      `SAFE_INHERITED_ENV_KEYS`, beside the existing `SAMS_TEST_SIGNAL_FIXTURE` precedent.
    *
-   * **Why, exactly.** `client-process.ts` reconstructs its expected profile by digesting the
-   * binding's closure (`reconstructExpectedProfile` → `modelClosureFor(binding)`), and it
-   * resolves that closure from its **ambient** models root — `XDG_CACHE_HOME`, which
-   * `spawnClient` sets from `buildCurrentIsolatedChildEnvironment()`. `job.cacheRoot` reaches
-   * the *supervisor and worker* (as `--cache-root`); it does **not** redirect the client's own
-   * digest. So staging fp16 into a private `gpuCacheRoot` above is necessary and not
-   * sufficient: the client digests the shared isolated cache, which stages only CPU/q8.
+   *   2. **The client digests a different root than the worker loads from.**
+   *      `client-process.ts` reconstructs §4.4's expected profile from its **ambient** models
+   *      root (`XDG_CACHE_HOME`), while `job.cacheRoot` reaches only the supervisor and worker
+   *      (as `--cache-root`). Staging fp16 into a private `gpuCacheRoot` was therefore
+   *      necessary and not sufficient — the client still digested the shared isolated cache
+   *      and died `ENOENT` on `model_fp16.onnx` before any worker existed. Fixed by pointing
+   *      BOTH halves at `gpuCacheRoot` through `spawnClient`'s checked override.
    *
-   * **Why the obvious fix is wrong.** Staging fp16 into the shared isolated cache would make
-   * this arm run and would delete a deliberate property: `worker-fixture.ts` stages exactly
-   * the CPU/q8 closure *"so a silent fp16 fallback fails loudly"*, and arm E asserts that
-   * absence. That safeguard protects every CPU arm in this file and outranks this arm.
+   *      Staging fp16 into the *shared* cache would also have made this arm run, and was
+   *      rejected: `worker-fixture.ts` stages exactly the CPU/q8 closure *"so a silent fp16
+   *      fallback fails loudly"*, and arm E asserts that absence. That safeguard protects
+   *      every CPU arm in this file and outranks this one.
    *
-   * **The remaining change**, therefore, is in the fixture and not in `src/`: let
-   * `spawnClient` take an `XDG_CACHE_HOME` override so this arm can point the client at
-   * `gpuCacheRoot` — the same root already handed to the supervisor — leaving the shared
-   * isolated cache fp16-free and arm E unchanged. Nothing in the broker source is implicated.
-   *
-   * It stays opt-in (`CP063_GPU=1`), so the default suite is unaffected and green; when an
-   * operator does opt in, it fails loudly with the ENOENT above rather than skipping silently.
+   *   3. **`nvidia-smi` cannot answer inside the isolated child** — exit 255, empty stderr,
+   *      under a bare name and the absolute `System32` path alike, while answering normally
+   *      from an ordinary shell. See {@link readFreeVram} for why the gate records that as a
+   *      reason and proceeds on the operator's marker rather than failing closed on an
+   *      instrument that cannot run here.
    */
   test.skipIf(!RUNNABLE || !GPU_REQUESTED)(
     'REAL CHAIN on the GPU: cold start -> spawned supervisor -> webgpu/fp16 worker -> bitwise-correct vector',
@@ -665,7 +695,9 @@ describe('CP-063 §4.3 — a first request spawns a supervisor and returns a rea
       expect(supervisorsFor(dir).length, 'no supervisor may exist before the first request').toBe(0);
       expect(readEndpoint(dir).status, 'a cold R has no endpoint record').toBe('absent');
 
-      const run = await runClient(job);
+      // Both halves point at the SAME root: the client digests its expected closure from
+      // `XDG_CACHE_HOME`, the worker loads from `--cache-root`. Pointed apart, §4.4 refuses.
+      const run = await runClient(job, gpuCacheRoot);
       expect(run.result, `the client must produce a result file - ${describeRun(run)}`).not.toBeNull();
       expect(run.result!.error, `the client must not throw - ${describeRun(run)}`).toBeNull();
 
