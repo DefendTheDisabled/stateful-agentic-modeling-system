@@ -34,7 +34,7 @@
 
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 
 import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from '../../isolation/harness.js';
 import { FrameReader, encodeRequestFrame, type DecodedFrame } from '../../../src/embedding/broker/framing.js';
@@ -53,7 +53,9 @@ import {
 } from '../../../src/embedding/broker/protocol.js';
 import {
   WORKER_PROFILE_FLAG,
+  modelClosureFor,
   type ComparedCore,
+  type ProfileBinding,
 } from '../../../src/embedding/broker/execution-profile.js';
 import { WORKER_READY_STATUS, type WorkerReadyFrame } from '../../../src/embedding/broker/worker.js';
 
@@ -152,6 +154,42 @@ export function sourceClosureDigests(): Record<string, string> {
     out[rel] = createHash('sha256').update(readFileSync(from)).digest('hex');
   }
   return out;
+}
+
+/**
+ * Copy — never link — a binding's full closure (tokenizer + `config.json` + that binding's
+ * ONNX file) into an explicit cache root. Additive for B1: a GPU arm needs
+ * `onnx/model_fp16.onnx` staged, which {@link REQUIRED_MODEL_FILES} deliberately omits.
+ *
+ * **Does not change the CPU staging path or the deliberate-absence property.**
+ * {@link REQUIRED_MODEL_FILES}, {@link stageModelCacheInto} and {@link sourceClosureDigests}
+ * are unchanged — the comment above {@link REQUIRED_MODEL_FILES} still holds exactly as
+ * written: a silent fp16 fallback on a CPU/q8 arm fails to load rather than quietly producing
+ * other vectors, because this function is never in that arm's call path.
+ *
+ * `modelClosureFor(binding)` returns POSIX-separated relative paths — it doubles as the
+ * `<provider>/<dtype>` digest input in `execution-profile.ts`'s `closureDigest`, which
+ * performs the same posix-to-native conversion internally. Each entry here is converted the
+ * same way before use, or `join()` would receive a literal `/` inside a path segment.
+ *
+ * Same copy discipline as {@link stageModelCacheInto}: copy never link; create the
+ * destination directory; skip when the destination already exists at the same size; skip a
+ * source file that does not exist.
+ */
+export function stageModelClosureInto(cacheRoot: string, binding: ProfileBinding): void {
+  if (SOURCE_MODEL_CACHE === null) return;
+  const target = modelArtifactBaseIn(cacheRoot);
+  const source = join(SOURCE_MODEL_CACHE, ...MODEL_ID.split('/'));
+  const closure = ['tokenizer_config.json', 'tokenizer.json', ...modelClosureFor(binding)];
+  for (const rel of closure) {
+    const nativeRel = rel.split('/').join(sep);
+    const from = join(source, nativeRel);
+    const to = join(target, nativeRel);
+    if (!existsSync(from)) continue;
+    if (existsSync(to) && statSync(to).size === statSync(from).size) continue;
+    mkdirSync(dirname(to), { recursive: true });
+    copyFileSync(from, to);
+  }
 }
 
 /* ------------------------------------------------------------------------- */

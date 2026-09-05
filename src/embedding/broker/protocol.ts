@@ -1076,12 +1076,51 @@ export function vectorContractViolation(
  * census. One implementation, in the module the CP names, is what keeps the two boundaries
  * from drifting apart.
  */
+/**
+ * The recovery pattern. **The character class is the whole correctness argument.**
+ *
+ * Stage A wrote `[\x20-\x7e]{1,64}`, and printable ASCII *includes* the quote (0x22) and the
+ * backslash (0x5c). `{1,64}` is greedy, so on a frame whose `requestId` is followed by any
+ * further string field the capture ran straight through the closing quote and backtracked to
+ * a later one — recovering an id that was never sent. Measured live before this fix: a
+ * 53-character corrupted id, a rejection the client could not correlate, and a waiter that
+ * hung to its deadline. That is the precise failure §4.6 line 909 exists to prevent
+ * (*"carries the rejected request's original, re-validated `requestId` whenever
+ * recoverable ... never synthesize an ID"*), reached by a function written to satisfy it.
+ *
+ * It was green only because the one frame any test built put `requestId` last, where the
+ * closing quote is the only quote left in range — a shape under which the defect is
+ * unreachable. Nothing exercised `recoverRequestId` directly at all.
+ *
+ * `[\x20\x21\x23-\x5b\x5d-\x7e]` is printable ASCII minus exactly those two characters:
+ * 0x20–0x21, then 0x23–0x5b (skipping `"`), then 0x5d–0x7e (skipping `\`).
+ *
+ * **Excluding the backslash is not incidental, and it fails SAFE.** An id legitimately
+ * containing one arrives JSON-escaped as `\\`; the capture stops at that backslash, the next
+ * character is not the required `"`, and the whole match fails — so this returns `null` and
+ * §4.6 closes the connection rather than correlating against a truncated prefix. A silently
+ * shortened id would be worse than none: it is a *wrong* correlation, which is the one
+ * outcome the clause forbids. With both characters excluded the function has exactly two
+ * outcomes — the exact original id, or `null`.
+ */
+const RECOVERABLE_REQUEST_ID = /"requestId"\s*:\s*"([\x20\x21\x23-\x5b\x5d-\x7e]{1,64})"/;
+
 export function recoverRequestId(bytes: Uint8Array): string | null {
   // Lossy decoding is acceptable here and nowhere else: the frame is already rejected, and
   // the only question is which outstanding request to answer.
   const text = Buffer.from(bytes).toString('utf8').slice(0, 4096);
-  const m = /"requestId"\s*:\s*"([\x20-\x7e]{1,64})"/.exec(text);
-  return m === null ? null : m[1]!;
+  const m = RECOVERABLE_REQUEST_ID.exec(text);
+  if (m === null) return null;
+  const recovered = m[1]!;
+  // The re-validation this function's contract promises, as an ACTUAL step rather than a
+  // property inferred from the pattern. Before B1 the comment above claimed the recovered
+  // value was "re-validated against §4.5's own bound" and nothing re-validated it: the
+  // regex's own class and `{1,64}` were the only bound, so a defect in the class was also a
+  // defect in the validation, and the two could not fail independently. They now can.
+  if (recovered.length < REQUEST_ID_MIN_CHARS) return null;
+  if (recovered.length > REQUEST_ID_MAX_CHARS) return null;
+  if (!isAsciiPrintable(recovered)) return null;
+  return recovered;
 }
 
 export class ConnectionRequestIds {

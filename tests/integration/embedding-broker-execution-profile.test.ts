@@ -364,6 +364,13 @@ describe('CP-063 §3.5.1 — artifact-closure digests', () => {
 describe('CP-063 §3.5.1 — native inference build is manifest-resolved, never guessed', () => {
   test('returns a complete manifest_resolved record, or not_applicable with its reason', () => {
     const fact = resolveNativeInferenceBuild(PACKAGE_ROOT);
+
+    // **This resolver must NEVER claim loaded identity** (§13.5.1: "a manifest-selected
+    // artifact is never relabelled as loaded identity"). B1 added a third union member, and
+    // asserting its absence here is what keeps the two claims separable at the only place that
+    // could conflate them — the filesystem resolver that cannot observe a load.
+    expect(fact.resolution).not.toBe('load_resolved');
+
     if (fact.resolution === 'manifest_resolved') {
       expect(fact.package).toBe('onnxruntime-node');
       expect(fact.packageVersion).toMatch(/^\d+\.\d+\.\d+/);
@@ -373,10 +380,12 @@ describe('CP-063 §3.5.1 — native inference build is manifest-resolved, never 
       expect(fact.artifactRelativePath.startsWith('bin/napi-v')).toBe(true);
       expect(fact.artifactRelativePath).not.toContain(':');
       expect(['windows', 'linux', 'macos']).toContain(fact.os);
-    } else {
+    } else if (fact.resolution === 'not_applicable') {
       // Ambiguity is recorded as such — never a partial or guessed record.
       expect(fact.reason).toBe('ambiguous_manifest_resolution');
       expect(Object.keys(fact).sort()).toEqual(['reason', 'resolution']);
+    } else {
+      throw new Error(`unexpected resolution ${JSON.stringify(fact)}`);
     }
   });
 
