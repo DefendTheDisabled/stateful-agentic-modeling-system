@@ -1963,6 +1963,19 @@ export interface RunSupervisorOptions {
    *  BOTH counters — the host's terminations and the supervisor's start attempts. */
   readonly replacementBound?: number;
   /**
+   * §4.4's pre-handshake admission bounds, forwarded to {@link SupervisorConfig}.
+   *
+   * Exposed because the cap refusal became a **safety-path** behaviour at Stage B: it is what
+   * keeps a live supervisor at its connection cap from presenting to a client as a dead
+   * endpoint, and therefore from being terminated by the DD-10 repair actor. Driving that at
+   * the production values means holding 16 sockets open inside a 5,000-ms handshake deadline
+   * — a timing race whose failures would be indistinguishable from the defect. Lowering the
+   * cap and lengthening the deadline makes the branch deterministic; the values under test
+   * are the production ones only in the sense that the *code path* is identical.
+   */
+  readonly maxPreHandshakeConnections?: number;
+  readonly handshakeDeadlineMs?: number;
+  /**
    * §4.9's teardown: how long the retiring supervisor waits for the election lease before it
    * leaves its generation pair in place. Defaults to
    * {@link SUPERVISOR_TEARDOWN_LOCK_WAIT_MS}.
@@ -2198,6 +2211,12 @@ export async function runSupervisor(
       // the two travel together because they have one cause.
       singletonScope: writer?.snapshot().singletonScope ?? null,
       replacementBound: options.replacementBound,
+      // §4.4's two admission bounds, forwarded so the CAP branch is drivable. The refusal at
+      // the cap is a safety-path behaviour since Stage B — it is what stops a loaded
+      // supervisor presenting as a dead one — and driving it at the production values means
+      // holding 16 sockets inside a 5,000 ms deadline, which is a race rather than an arm.
+      maxPreHandshakeConnections: options.maxPreHandshakeConnections,
+      handshakeDeadlineMs: options.handshakeDeadlineMs,
       // **The same `posture` the start gate above read, not a second read.** §4.10's
       // replacement gate and §4.11.6's start gate must decide on one value; re-reading
       // `R/generations` here could observe a rotation between the two and permit a

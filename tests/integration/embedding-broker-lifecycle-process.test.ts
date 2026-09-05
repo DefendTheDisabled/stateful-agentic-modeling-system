@@ -629,6 +629,9 @@ interface RunRigOptions extends RigOptions {
    */
   readonly teardownLeaseAttempts?: number;
   readonly retirementRetryMs?: number;
+  /** §4.4's admission bounds, so the cap-refusal branch is deterministic rather than raced. */
+  readonly maxPreHandshakeConnections?: number;
+  readonly handshakeDeadlineMs?: number;
 }
 
 interface RunRig {
@@ -708,6 +711,8 @@ function makeRunRig(name: string, options: RunRigOptions): RunRig {
       teardownLockWaitMs: options.teardownLockWaitMs,
       teardownLeaseAttempts: options.teardownLeaseAttempts,
       retirementRetryMs: options.retirementRetryMs,
+      maxPreHandshakeConnections: options.maxPreHandshakeConnections,
+      handshakeDeadlineMs: options.handshakeDeadlineMs,
       diagnostic: (event) => { supEvents.push(event); },
       workerDiagnostic: (event, detail) => { hostEvents.push({ event, detail }); },
     },
@@ -3136,4 +3141,127 @@ describe('CP-063 §4.6 — a frame from a SUPERSEDED generation is rejected by s
 
     await teardownFake(rig);
   }, 60_000);
+});
+
+/* ========================================================================= */
+/* §4.4 / DD-10 — a supervisor AT ITS CAP is refused, never repaired          */
+/* ========================================================================= */
+
+/**
+ * **The negative the Stage-B contract audit named as owed, in its own words:** *"an arm in
+ * which a live supervisor at cap survives repair is owed either way."*
+ *
+ * The audit established by source trace that `accept()`-then-`destroy()` at
+ * `MAX_PRE_HANDSHAKE_CONNECTIONS` reached a client as a bare peer close → `unreachable` →
+ * `endpoint_unreachable`, which is a DD-10 repair trigger whose destructive branch is gated on
+ * `treeLiveness` — and liveness answers **alive**, because the supervisor is alive. A busy
+ * supervisor was a repairable one, and the busier the host the likelier the repair.
+ *
+ * §4.4 now writes one content-free `busy` frame before closing, so the peer classifies
+ * `endpoint_busy` and triage refuses it as `peer_busy`.
+ *
+ * **Why this arm is not vacuous, stated because it easily could be.** "No repair happened" is
+ * satisfied trivially by a client that *cannot* repair — and `makeClient` is exactly such a
+ * client, because it composes no `autoStart` and `runRepair` is gated on it. This arm
+ * therefore builds a client **with** `autoStart` and **without** `electOverride` or
+ * `repairOverride`, which is the composition that reaches the real backend through its own
+ * dynamic imports. Repair is genuinely reachable here; it is simply not taken. The cap is
+ * separately witnessed by `pre_handshake_cap_refused`, so "the client was refused" cannot be
+ * satisfied by a cap that was never hit.
+ */
+describe('CP-063 §4.4 — the pre-handshake cap refuses with a typed frame, and is not repair-eligible', () => {
+  const CAP = 2;
+
+  test.if(IS_WINDOWS)('DECISIVE — a live supervisor at its cap survives a repair-capable client, then serves it', async () => {
+    const rig = makeRunRig('cap-refusal', {
+      mode: 'echo',
+      // Deterministic rather than raced. At production values this means holding 16 sockets
+      // inside a 5,000 ms handshake deadline, and a flake would be indistinguishable from the
+      // defect under test. The code path exercised is the production one.
+      maxPreHandshakeConnections: CAP,
+      handshakeDeadlineMs: 60_000,
+    });
+    expect(await awaitServing(rig)).toBe(true);
+
+    // A successor that exits at once, so a spawn reached under mutation leaves nothing behind.
+    const noopSuccessor = join(rig.dir, 'noop-successor.mjs');
+    writeFileSync(noopSuccessor, 'process.exit(0);\n');
+
+    // ---- saturate the cap with raw PRE-HANDSHAKE sockets ----
+    // They connect and send nothing, so each sits in `awaiting_hello` and counts against
+    // `pendingConnectionCount` — the population §4.4's cap actually bounds.
+    const held: Socket[] = [];
+    for (let i = 0; i < CAP; i += 1) {
+      const socket = await new Promise<Socket>((resolve, reject) => {
+        const s = connect(rig.endpoint);
+        s.once('connect', () => { resolve(s); });
+        s.once('error', reject);
+      });
+      held.push(socket);
+      openSockets.push(socket);
+    }
+
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const client = new BrokerClient(
+      { runtimeDirectory: rig.dir, expectedProfile: PROFILE, handshakeTimeoutMs: 5_000 },
+      {
+        connect: (endpoint) => new Promise((resolve, reject) => {
+          const s = connect(endpoint);
+          openSockets.push(s);
+          s.once('connect', () => { resolve(s as never); });
+          s.once('error', reject);
+        }),
+        nowMs: () => Date.now(),
+        availability: seam,
+        pid: process.pid,
+        startTime: '1',
+        // **Repair is REACHABLE here.** No `electOverride`, no `repairOverride`: `runRepair`
+        // composes the real custody backend and the real election lock through its own
+        // string-literal dynamic imports, exactly as production does.
+        autoStart: {
+          supervisorEntry: noopSuccessor,
+          workerEntry: join(rig.dir, 'worker.mjs'),
+          cacheRoot: join(rig.dir, 'cache'),
+          buildIdentity: 'cp063-cap-refusal',
+          executionProvider: 'cpu',
+          lockWaitMs: 2_000,
+          startWaitMs: 400,
+          startPollMs: 50,
+          failureBound: { threshold: 5, windowMs: 600_000, cooldownMs: 300_000 },
+        },
+      },
+    );
+
+    const refusedOut = await client.embed({
+      kind: 'query', texts: ['at the cap'], serviceClass: 'foreground',
+    });
+
+    // ---- the cap was GENUINELY reached — without this the arm proves nothing ----
+    expect(rig.supEvents, 'the cap must actually have refused someone').toContain('pre_handshake_cap_refused');
+
+    // ---- and repair was NOT entered, though it was reachable ----
+    const trace = client.lastRepairTrace();
+    expect(trace, 'triage must refuse a busy peer before the lock').not.toContain('repair_triage_passed');
+    expect(trace).not.toContain('repair_lock_held');
+    expect(trace.length).toBe(0);
+
+    // `unavailable`, not `unreachable`: the peer answered and said it was working. Under the
+    // pre-fix close this is `unreachable`, so the reason flips with the frame.
+    expect(refusedOut).toEqual([null]);
+    expect(events.length).toBe(1);
+    expect(events[0]?.reason).toBe('unavailable');
+
+    // ---- the supervisor is untouched, and serves once the cap clears ----
+    // "All eventually served" is the other half of the claim: a refusal that permanently
+    // denied the client would satisfy every assertion above.
+    for (const s of held) { try { s.destroy(); } catch { /* gone */ } }
+    expect(await waitFor(() => rig.supEvents.includes('pre_handshake_cap_refused'))).toBe(true);
+
+    const servedOut = await client.embed({
+      kind: 'query', texts: ['after the cap cleared'], serviceClass: 'foreground',
+    });
+    expect(servedOut.length).toBe(1);
+    expect(servedOut[0], 'the same supervisor must serve once its cap clears').not.toBeNull();
+  }, 120_000);
 });
