@@ -104,6 +104,7 @@ import {
   encodeHandshakeClientHello,
   encodeHandshakeClientProof,
   generateNonce,
+  isSupervisorBusy,
   itemCountViolation,
   parseHandshakeServerProof,
   parseHealthObject,
@@ -233,6 +234,7 @@ type MonitorStep =
   | 'repair_probe_failed_first'
   | 'repair_probe_failed_second'
   | 'repair_pair_rotated'
+  | 'repair_stuck_draining_confirmed'
   | 'repair_liveness_unanswerable'
   | 'repair_tree_terminated'
   | 'repair_death_unverified'
@@ -1121,7 +1123,14 @@ export class BrokerClient {
     // §9.1 item 9(c): the client-side live fail-closed path. Absent, truncated or malformed
     // token records reach here as `records_unusable` / `no_supervisor` and become exactly one
     // typed availability event per awaiting call.
-    return refused(result.status === 'not_ready' ? 'unavailable' : 'unreachable');
+    //
+    // `endpoint_busy` joins `not_ready` on the `unavailable` side, and the distinction is the
+    // one this file already draws: `unreachable` says nothing answered, `unavailable` says
+    // something answered and is not serving this call. A busy peer is the second — the channel
+    // is sound and the endpoint is live. Reporting `unreachable` for it would tell a caller the
+    // opposite of what the peer just said about itself.
+    const proven = result.status === 'not_ready' || result.status === 'endpoint_busy';
+    return refused(proven ? 'unavailable' : 'unreachable');
   }
 
   /**
@@ -1336,6 +1345,13 @@ export class BrokerClient {
    */
   private stillStarting(result: DiscoveryResult): boolean {
     if (result.status === 'no_supervisor' || result.status === 'endpoint_unreachable') return true;
+    // §4.4's typed capacity refusal is a *wait* condition, for the same reason `starting` is:
+    // the peer is alive and the condition clears on its own as pre-handshake connections are
+    // admitted or time out. Returning at once would convert a transient cap into a failed
+    // call, which is precisely the too-short-constant failure this method's header records
+    // against a fixed sleep — and here the peer has explicitly said so rather than merely
+    // being slow.
+    if (result.status === 'endpoint_busy') return true;
     return result.status === 'not_ready' && result.health.state === 'starting';
   }
 
@@ -1667,6 +1683,25 @@ export class BrokerClient {
 
   /** Flight 2 → flight 3. `proof_c` is donated **only** after `proof_s` verifies. */
   private onServerProof(connection: LiveConnection, json: string): void {
+    // §4.4's typed capacity refusal, tested BEFORE the flight-2 parse — and the order is the
+    // security-bearing part, in both directions.
+    //
+    // Tested first, because `parseHandshakeServerProof` would reject this frame as a malformed
+    // flight 2 → `proof_failed` → `unproven_peer` at discovery, which is REPAIR-ELIGIBLE. A
+    // supervisor that correctly announced it was at its connection cap would be classified
+    // exactly as an endpoint squatter and become a candidate for termination — the audit's
+    // B-1, arriving by a second route.
+    //
+    // Tested EXACTLY, because this is the one classification that is not repair-eligible. A
+    // loose match would let any peer that can write approximate JSON claim immunity from
+    // repair. `isSupervisorBusy` requires the precise object and this build's
+    // `protocolVersion`; everything else falls through to the parse below and is still
+    // `proof_failed`. The fail direction is toward suspicion, never away from it.
+    if (isSupervisorBusy(json)) {
+      this.failHandshake(connection, 'busy', 'peer at pre-handshake capacity');
+      return;
+    }
+
     const token = connection.pendingToken;
     if (token === null) { this.failHandshake(connection, 'proof_failed', 'no token'); return; }
 
@@ -1958,18 +1993,29 @@ export class BrokerClient {
   }
 
   /**
-   * Both branches are written out rather than cast from `{ status, detail }`.
+   * Every branch is written out rather than cast from `{ status, detail }`.
    *
    * A cast here would typecheck any future member added to {@link ProbeOutcome} whose shape
    * happens not to carry `detail` — silently producing a malformed outcome. Enumerating the
-   * two members keeps the compiler checking the thing worth checking.
+   * members keeps the compiler checking the thing worth checking.
+   *
+   * **`busy` is a handshake that ended, not a handshake that failed**, and it is routed here
+   * because the *mechanics* are identical: settle the probe, drop the connection. What differs
+   * is the outcome it settles with, and that difference is the whole point — `busy` is the one
+   * ending that tells the caller the peer is alive.
    */
-  private failHandshake(connection: LiveConnection, status: 'unreachable' | 'proof_failed', detail: string): void {
+  private failHandshake(
+    connection: LiveConnection,
+    status: 'unreachable' | 'proof_failed' | 'busy',
+    detail: string,
+  ): void {
     if (connection.phase === 'closed') return;
-    this.settle(
-      connection,
-      status === 'unreachable' ? { status: 'unreachable', detail } : { status: 'proof_failed', detail },
-    );
+    const outcome: ProbeOutcome = status === 'unreachable'
+      ? { status: 'unreachable', detail }
+      : status === 'busy'
+        ? { status: 'busy', detail }
+        : { status: 'proof_failed', detail };
+    this.settle(connection, outcome);
     this.drop(connection, 'lost');
   }
 

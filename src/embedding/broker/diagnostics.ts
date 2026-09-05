@@ -270,6 +270,7 @@ export const DIAGNOSTICS_EVENTS = [
   'gpu_posture_latched',
   'gpu_replacement_refused',
   'generation_pair_retained',
+  'retirement_deferred',
   'worker_unavailable',
   // WorkerHostDiagnostic
   'worker_spawned',

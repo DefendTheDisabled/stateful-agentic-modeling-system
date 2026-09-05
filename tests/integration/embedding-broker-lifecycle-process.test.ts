@@ -619,6 +619,16 @@ interface RunRigOptions extends RigOptions {
    */
   readonly electionLock?: SupervisorElectionLock;
   readonly teardownLockWaitMs?: number;
+  /**
+   * Stage-B seams for the **retirement handshake** (§4.9, lease-before-endpoint).
+   *
+   * Both exist so the *deferral* branch is reachable inside a test's patience. At production
+   * values one round costs 3 × 5,000 ms of lease waiting plus a 5,000-ms floor, and a branch
+   * that expensive to drive is a branch nothing asserts — the same argument
+   * `teardownLockWaitMs` already carries one line above.
+   */
+  readonly teardownLeaseAttempts?: number;
+  readonly retirementRetryMs?: number;
 }
 
 interface RunRig {
@@ -696,6 +706,8 @@ function makeRunRig(name: string, options: RunRigOptions): RunRig {
       userAuthorizedGpu: options.userAuthorizedGpu,
       replacementBound: options.replacementBound,
       teardownLockWaitMs: options.teardownLockWaitMs,
+      teardownLeaseAttempts: options.teardownLeaseAttempts,
+      retirementRetryMs: options.retirementRetryMs,
       diagnostic: (event) => { supEvents.push(event); },
       workerDiagnostic: (event, detail) => { hostEvents.push({ event, detail }); },
     },
@@ -1960,15 +1972,29 @@ describe('CP-063 §4.9 / §4.11.5 — teardown compare-and-remove is serialized'
   }
 
   /**
-   * **M1-a — the removal is serialized behind the lease, and this is the arm that
-   * discriminates the repair.**
+   * **M1-a — the whole retirement is serialized behind the lease, and the ordering witness
+   * INVERTED at Stage B.**
    *
-   * The ordering is the whole assertion: while another holder has the lease, the marker is
-   * already durable (so teardown is provably past step 3) and the pair is still on disk (so
-   * step 4 has provably not run). Deleting the acquisition makes the pair vanish at that
-   * sample, which is exactly the unserialized removal M-1 found.
+   * Through Rev 46 this arm read the marker as proof that teardown was *past step 3* while
+   * the pair proved step 4 had not run. That witness described the pre-Stage-B order, in
+   * which the endpoint closed first and the lease was taken last — the order the adversarial
+   * audit established as FINDING 1: between the endpoint closing and the pair being removed,
+   * a client sees a present pair naming a dead pipe, classifies `endpoint_unreachable`,
+   * enters DD-10 repair, finds `treeLiveness` **alive** (the retiring supervisor still holds
+   * the outer-job handle), terminates a healthy tree and elects a successor beside it.
+   *
+   * The lease is now taken **first**, so the witness is the mirror image: while another holder
+   * has the lease, **no** marker exists and the pair is intact — because nothing has happened
+   * yet. That is a weaker signal on its own, so the arm no longer rests on it.
+   *
+   * **What carries this arm now is the third assertion: the supervisor is still SERVING.** A
+   * real client gets a real vector while retirement is blocked on the lease. That observation
+   * is only possible if the endpoint is still bound and the worker still resident — i.e. if
+   * the endpoint-down/pair-present window does not exist. It is also the confusable-negative
+   * discriminator: restore the pre-fix order and this embed returns null, because the endpoint
+   * closed before the lease was ever requested.
    */
-  test.if(IS_WINDOWS)('the pair is not removed while another actor holds the lease', async () => {
+  test.if(IS_WINDOWS)('the endpoint stays open and serving while another actor holds the lease', async () => {
     const lock = makeControlledLock();
     const rig = makeRunRig('teardown-serialized', { mode: 'echo', electionLock: lock });
     expect(await awaitServing(rig)).toBe(true);
@@ -1976,45 +2002,75 @@ describe('CP-063 §4.9 / §4.11.5 — teardown compare-and-remove is serialized'
     const before = readPair(rig.dir);
     expect(before).not.toBeNull();
 
-    // Begin retirement. Steps 1-3 run; step 4 blocks on the lease this test is holding.
+    // Begin retirement. It blocks on the lease this test is holding — BEFORE step 1.
     rig.stop();
     expect(await waitFor(() => lock.attempts() >= 1)).toBe(true);
 
-    // Past step 3: the marker is durable. This is what makes the next assertion mean
-    // "step 4 has not run" rather than "teardown has not started".
+    // Nothing has run yet, and that is the point: under lease-first, a contended lease stops
+    // retirement at its very beginning rather than midway through it.
+    expect(readSupervisorExit(rig.dir).status).not.toBe('ok');
+    expect(readPair(rig.dir)).toEqual(before);
+
+    // ---- THE DISCRIMINATING OBSERVATION ----
+    // Still serving, with the retirement already begun and blocked. `client.ts` sends no text
+    // unless health says `ready`, so a vector here cannot be explained by anything short of a
+    // live endpoint and a resident worker. Under the pre-fix order this is null.
+    const seam = new AvailabilitySeam();
+    const client = makeClient(rig.dir, seam);
+    const serving = await client.embed({
+      kind: 'query', texts: ['served while retiring'], serviceClass: 'foreground',
+    });
+    expect(serving.length).toBe(1);
+    expect(serving[0], 'a supervisor blocked on the retirement lease must still serve').not.toBeNull();
+
+    // Hand the lease over; only now may ANY of the teardown run.
+    lock.grant();
+    expect(await rig.exit).toBe(EXIT_SUPERVISOR_CLEAN);
+    expect(readPair(rig.dir)).toBeNull();
+
+    // The marker is durable by the time the pair is gone — the marker-before-removal order is
+    // unchanged, and is now asserted at the end rather than used as a mid-teardown probe.
     const exitRead = readSupervisorExit(rig.dir);
     expect(exitRead.status).toBe('ok');
     if (exitRead.status !== 'ok') throw new Error('unreachable');
     expect(exitRead.record.exitClass).toBe('idle');
 
-    // **Not yet removed** — the supervisor is waiting rather than acting unserialized.
-    expect(readPair(rig.dir)).toEqual(before);
-
-    // Hand the lease over; only now may the removal happen.
-    lock.grant();
-    expect(await rig.exit).toBe(EXIT_SUPERVISOR_CLEAN);
-    expect(readPair(rig.dir)).toBeNull();
-
-    // Taken once and released once. A lease held past teardown would wedge every later
-    // election, so "it removed the pair" is not by itself a passing result.
-    expect(lock.attempts()).toBe(1);
+    // Exactly one lease held and released. A lease held past teardown would wedge every later
+    // election, so "it removed the pair" is not by itself a passing result. `attempts` is now
+    // `>= 1` rather than exactly 1: the retirement loop may legitimately re-ask.
+    expect(lock.attempts()).toBeGreaterThanOrEqual(1);
     expect(lock.releases()).toBe(1);
     expect(rig.supEvents).not.toContain('generation_pair_retained');
   }, 120_000);
 
   /**
-   * **M1-b — the acquisition can fail, and §4.11.5 already says what then.**
+   * **M1-b — the acquisition can fail, and what it means CHANGED at Stage B.**
    *
-   * *"If it cannot acquire the lock … it leaves them untouched."* The supervisor still exits
-   * cleanly: a stale pair is what the next lock holder's unconditional pre-rotation clear is
-   * for, whereas an unserialized removal is what nothing can undo. `teardownLockWaitMs` is
-   * exposed precisely so this branch is reachable — a wait that could only ever succeed would
-   * leave "leaves them untouched" asserted by nothing.
+   * §4.11.5's *"if it cannot acquire the lock … it leaves them untouched"* was written about
+   * the **removal**, where leaving the pair is harmless and exiting anyway is correct. It
+   * cannot be carried across to the endpoint: with the lease taken first, exiting on a failed
+   * acquisition would close the endpoint unleased, which is the precise act that recreates the
+   * observable endpoint-down/pair-present window this ordering exists to remove. So the
+   * supervisor no longer exits here — it **keeps serving** and asks again.
+   *
+   * The old arm asserted `EXIT_SUPERVISOR_CLEAN` and `generation_pair_retained`. Both are now
+   * false of this branch, and neither was weakened to accommodate the change: the property
+   * they established (*the pair is never removed unserialized*) still holds and is asserted
+   * below, alongside the two facts that replace them — the supervisor is alive and serving,
+   * and the branch is recorded as `retirement_deferred`.
+   *
+   * **The second half is an obligation, not a bonus.** Making the retry unbounded in rounds
+   * means "it eventually retires" is a claim this file must carry, or the design has traded a
+   * race for a hang. Granting the lease at the end establishes that the loop terminates — and
+   * it is also required for hygiene, since `afterAll` awaits every rig's exit.
    */
-  test.if(IS_WINDOWS)('a lease it cannot acquire leaves the pair in place and records the class', async () => {
-    const lock = makeControlledLock();   // never granted
+  test.if(IS_WINDOWS)('a lease it cannot acquire defers retirement and keeps serving, then retires when granted', async () => {
+    const lock = makeControlledLock();   // withheld until the end
     const rig = makeRunRig('teardown-lock-denied', {
-      mode: 'echo', electionLock: lock, teardownLockWaitMs: 300,
+      // One round ≈ 2 × 200 ms of lease waiting + a 100 ms floor. At production values a round
+      // costs 20 s, which is why both seams exist.
+      mode: 'echo', electionLock: lock,
+      teardownLockWaitMs: 200, teardownLeaseAttempts: 2, retirementRetryMs: 100,
     });
     expect(await awaitServing(rig)).toBe(true);
 
@@ -2022,15 +2078,44 @@ describe('CP-063 §4.9 / §4.11.5 — teardown compare-and-remove is serialized'
     expect(before).not.toBeNull();
 
     rig.stop();
-    expect(await rig.exit).toBe(EXIT_SUPERVISOR_CLEAN);
 
-    // The pair survives, byte-identical, and the branch is recorded rather than silent — a
-    // removal that simply did not happen is otherwise indistinguishable from one that ran
-    // and found no match.
+    // The branch is RECORDED rather than silent. A deferral that emitted nothing would be
+    // indistinguishable from a supervisor that simply had not reached teardown yet.
+    expect(await waitFor(() => rig.supEvents.includes('retirement_deferred'))).toBe(true);
+
+    // **It did not exit.** This is the assertion the old arm inverted.
+    const exitedEarly = await Promise.race([
+      rig.exit.then(() => true),
+      sleep(400).then(() => false),
+    ]);
+    expect(exitedEarly, 'a supervisor that cannot take the lease must not exit').toBe(false);
+
+    // Nothing was touched: no marker, pair byte-identical.
+    expect(readSupervisorExit(rig.dir).status).not.toBe('ok');
     expect(readPair(rig.dir)).toEqual(before);
-    expect(rig.supEvents).toContain('generation_pair_retained');
-    expect(lock.attempts()).toBe(1);
-    expect(lock.releases()).toBe(0);
+
+    // And it is genuinely still SERVING, not merely un-exited. "Keeps serving" is the whole
+    // justification for not exiting, so it is asserted rather than assumed.
+    const seam = new AvailabilitySeam();
+    const client = makeClient(rig.dir, seam);
+    const serving = await client.embed({
+      kind: 'query', texts: ['served while deferred'], serviceClass: 'foreground',
+    });
+    expect(serving.length).toBe(1);
+    expect(serving[0], 'a deferred supervisor must still serve').not.toBeNull();
+
+    // Two conditions, two records: this is a supervisor that did NOT retire, not one that
+    // retired and left its pair behind.
+    expect(rig.supEvents).not.toContain('generation_pair_retained');
+
+    // ---- the loop TERMINATES ----
+    lock.grant();
+    expect(await rig.exit).toBe(EXIT_SUPERVISOR_CLEAN);
+    expect(readPair(rig.dir)).toBeNull();
+    expect(lock.releases()).toBe(1);
+    // Several rounds of refusals preceded the grant, so this is the deferral loop's own
+    // signature rather than a single lucky attempt.
+    expect(lock.attempts()).toBeGreaterThan(1);
   }, 120_000);
 
   /**

@@ -816,6 +816,84 @@ export function encodeHealthObject(health: HealthObject): string {
 }
 
 /* ------------------------------------------------------------------------- */
+/* §4.4 — the pre-handshake capacity refusal (`busy`)                          */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The supervisor's **typed** refusal at {@link MAX_PRE_HANDSHAKE_CONNECTIONS}: one
+ * content-free frame written before the socket is destroyed.
+ *
+ * ## Why a refusal exists at all, when §4.4 otherwise forbids reason codes
+ *
+ * §4.4's *"one generic close, no distinguishing reason code"* governs the **handshake**: a
+ * peer must not learn *why* its proof failed, because the differences are the oracle a
+ * squatter would grind against. The cap refusal is a different fact and precedes the
+ * handshake entirely — it is a statement about **this supervisor's own capacity**, made
+ * before any peer-supplied byte has been read, and it discriminates nothing about the peer.
+ *
+ * It exists because the alternative was measured to be dangerous rather than merely lossy.
+ * An accept-then-destroy at the cap reaches a client as `onClose` → `unreachable` →
+ * `endpoint_unreachable`, which is a DD-10 repair trigger: a **live, healthy, serving**
+ * supervisor at its cap presented to a new client exactly as a dead one, and the client's
+ * repair actor could terminate it (the Stage-B audit's B-1, established by source trace).
+ * One byte on the wire is what separates *"nothing is listening"* from *"something is
+ * listening and cannot take you right now."*
+ *
+ * ## What it deliberately does not carry
+ *
+ * No count, no cap, no identity, no generation, no timing. `protocolVersion` and a closed
+ * `kind` and nothing else — so the frame reveals only that a CP-063 supervisor answered,
+ * which the endpoint's existence in `R/endpoint` already tells any reader of `R`.
+ *
+ * ## The parse is EXACT-shape, and that is the security-bearing part
+ *
+ * {@link isSupervisorBusy} answers `true` only for this exact object. A malformed or
+ * partially-matching frame falls through to {@link parseHandshakeServerProof} and becomes
+ * `proof_failed` — the repair-eligible classification. The direction matters: sloppy matching
+ * would hand any peer that can write approximate JSON the one discovery outcome that is
+ * **not** repair-eligible, which is how an endpoint squatter would make itself immortal.
+ * Requiring the exact shape means a peer must be running this code to be believed.
+ *
+ * **Residual, stated rather than hidden.** A peer that *does* write this exact frame is not
+ * repair-eligible, and it is the only unproven signal with that property (`starting` and
+ * `draining` both require a completed possession proof). Reaching that state requires knowing
+ * the current per-generation endpoint name, which is readable only from `R/endpoint` under
+ * `R`'s current-user-only DACL — i.e. same-user capability, which the ratified stance
+ * excludes. The exposure is bounded further by the client side: `endpoint_busy` is spent
+ * against §4.7's shared one-reconnect budget and, in a post-election wait, against
+ * `startWaitMs`; it stalls no call indefinitely.
+ */
+export const SUPERVISOR_BUSY_KIND = 'busy';
+
+export interface SupervisorBusyFrame {
+  readonly protocolVersion: string;
+  readonly kind: typeof SUPERVISOR_BUSY_KIND;
+}
+
+const SUPERVISOR_BUSY_KEYS = ['kind', 'protocolVersion'] as const;
+
+export function encodeSupervisorBusy(): string {
+  return JSON.stringify({
+    protocolVersion: PROTOCOL_VERSION,
+    kind: SUPERVISOR_BUSY_KIND,
+  } satisfies SupervisorBusyFrame);
+}
+
+/**
+ * Is this frame the exact §4.4 capacity refusal? Never throws for peer-supplied input.
+ *
+ * A version mismatch answers `false` rather than `true`: a frame this build cannot vouch for
+ * must take the conservative (repair-eligible) path, not the protected one.
+ */
+export function isSupervisorBusy(json: string): boolean {
+  const obj = parseStrictObject(json);
+  if (!obj.ok) return false;
+  if (exactKeys(obj.value, SUPERVISOR_BUSY_KEYS) !== null) return false;
+  return obj.value.kind === SUPERVISOR_BUSY_KIND
+    && obj.value.protocolVersion === PROTOCOL_VERSION;
+}
+
+/* ------------------------------------------------------------------------- */
 /* The worker release gate — PINNED-PROVISIONAL (§4.11.1a, gated-start)        */
 /* ------------------------------------------------------------------------- */
 

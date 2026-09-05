@@ -253,6 +253,18 @@ export type ProbeOutcome =
   /** Nothing accepted the connection. On Windows this is also what a destroyed pipe looks
    *  like — §4.11.4: the kernel removes it on last handle close, so there is no stale file. */
   | { readonly status: 'unreachable'; readonly detail: string }
+  /**
+   * The peer answered the §4.4 **capacity refusal** before the handshake began: it is
+   * listening and healthy, and cannot take another pre-handshake connection right now.
+   *
+   * **Distinct from `unreachable`, and the distinction is the whole reason the frame exists.**
+   * Accept-then-destroy at the cap reaches this method as a peer close — indistinguishable
+   * from a dead endpoint — and `endpoint_unreachable` is a DD-10 repair trigger. A live
+   * supervisor at its cap was therefore repair-eligible, and the repair actor could terminate
+   * it. See {@link isSupervisorBusy} for the exact-shape rule that keeps this classification
+   * out of a squatter's reach.
+   */
+  | { readonly status: 'busy'; readonly detail: string }
   /** Answered, but failed the §4.4 possession proof, or violated the handshake schema. */
   | { readonly status: 'proof_failed'; readonly detail: string };
 
@@ -269,6 +281,17 @@ export type DiscoveryFailure =
   | { readonly status: 'records_unusable'; readonly detail: string }
   /** Records read, endpoint did not accept. Auto-start is the §4.3 answer. */
   | { readonly status: 'endpoint_unreachable'; readonly detail: string }
+  /**
+   * Records read, the endpoint answered the §4.4 capacity refusal. A LIVE peer, at its
+   * pre-handshake cap.
+   *
+   * **Never repair-eligible** (`monitor.ts`'s triage refuses it as `peer_busy`), for the same
+   * reason `supervisor_starting` is refused: the peer told us it is working, and terminating
+   * a supervisor for being busy is the inverse of what the monitor exists to do. It is
+   * retried under §4.7's shared budget below, and treated as *still coming up* by a client
+   * inside a post-election bounded wait.
+   */
+  | { readonly status: 'endpoint_busy'; readonly detail: string }
   /** Answered but unproven, after the retry budget was spent. §4.11.3 may now classify it
    *  unresponsive — subject to that section's own final under-lock re-probe. */
   | { readonly status: 'unproven_peer'; readonly detail: string }
@@ -337,11 +360,24 @@ export async function discover(
       return { status: 'not_ready', health: outcome.health, reconnectsUsed };
     }
 
-    // `unreachable` and `proof_failed` both consume the SAME budget (§4.7).
+    // `unreachable`, `busy` and `proof_failed` all consume the SAME budget (§4.7).
+    //
+    // `busy` shares it deliberately rather than getting its own: §4.7 freezes *"one call
+    // performs at most one reconnect in total"*, and a second allowance would let a peer that
+    // answers `busy` extend one call's connect count — the exact reading that clause excludes.
+    // A cap is transient by construction (it clears as pre-handshake connections are admitted
+    // or time out), so one re-read plus one reconnect is the proportionate answer; a client
+    // that needs longer is inside `awaitStartedSupervisor`'s bounded poll, which treats a busy
+    // peer as still coming up.
     if (reconnectsUsed >= MAX_RECONNECTS_PER_CALL) {
-      return outcome.status === 'proof_failed'
-        ? { status: 'unproven_peer', detail: outcome.detail, reconnectsUsed }
-        : { status: 'endpoint_unreachable', detail: outcome.detail, reconnectsUsed };
+      switch (outcome.status) {
+        case 'proof_failed':
+          return { status: 'unproven_peer', detail: outcome.detail, reconnectsUsed };
+        case 'busy':
+          return { status: 'endpoint_busy', detail: outcome.detail, reconnectsUsed };
+        default:
+          return { status: 'endpoint_unreachable', detail: outcome.detail, reconnectsUsed };
+      }
     }
     reconnectsUsed += 1;
     // Loop: the re-read is a FRESH paired read, because an idle-exit or election may have

@@ -17,45 +17,103 @@
  * §4.11.4 states the invariant this module exists to protect: *"A **mutually proven,
  * responsive** endpoint is not repaired by a monitor."* Killing a live supervisor out from
  * under other clients is the failure mode, and every gate below narrows the path to it.
- * There are **three** gates, and they are not redundant:
+ * There are **four** gates, and they are not redundant:
  *
- *   1. **Triage (pre-lock).** Only one discovery outcome is repair-eligible at all.
+ *   1. **Triage (pre-lock).** An exhaustive switch over the discovery outcomes; three are
+ *      eligible and each is admitted for a reason the CP states (see {@link triage}).
  *   2. **The lock.** *"under which token/endpoint rotation cannot proceed"* — this is what
  *      makes the snapshot stable, and what stops two clients repairing concurrently.
- *   3. **The stable-snapshot re-probe.** *"If that probe succeeds, the records were merely
- *      stale: release the lock without termination."*
+ *   3. **The generation pair, re-read under the lock.** Absent means the generation retired
+ *      between discovery and now: `endpoint_vanished`, release, terminate nothing.
+ *   4. **Two consecutive NON-SERVING observations against an unchanged pair**, separated by a
+ *      gap chosen to exceed the benign window the entrance can produce.
  *
- * Only a proof failure that survives all three enters destructive repair.
+ * Only an observation that survives all four enters destructive repair.
  *
- * ## Why `unproven_peer` is the ONLY repair-eligible trigger
+ * ## The Stage-B triage set, and why each member is here
  *
- * §4.11.3 makes a peer that cannot produce a valid `proof_s` after §4.7's paired reread
- * *"unresponsive for this purpose"* — *"otherwise an endpoint squatter could answer forever
- * and make election repair unreachable."* That is the trigger. The other discovery failures
- * are deliberately **not** triggers, and each for its own reason:
+ * Stage A admitted `unproven_peer` alone. Stage B admits three, under §4.10's user ruling
+ * that *"a worker restart/repair seems logical to attempt for those occurrences in which it
+ * can/should be effective recovery."* {@link triage} carries the per-member argument; the
+ * set is:
  *
- *   - `not_ready` — proven and responsive. §4.11.4 forbids repairing it outright. A
- *     supervisor whose worker is wedged reports `draining` rather than `ready` (§4.10), so
- *     the wedged case is visible *without* giving monitors licence to kill live supervisors.
- *   - `endpoint_unreachable` — nothing is listening. §4.11.4 measured that **Windows leaves
- *     no stale endpoint**: the kernel destroys the pipe on last handle close. There is
- *     nothing to repair and nothing to remove; §4.3's answer is to elect and start one.
- *   - `no_supervisor` — the ordinary cold start.
- *   - `records_unusable` — §4.11.5 fails closed. A corrupt record is not evidence that a
- *     live supervisor needs killing.
+ *   - `unproven_peer` — §4.11.3's original: a peer that answers but cannot produce a valid
+ *     `proof_s`, *"otherwise an endpoint squatter could answer forever and make election
+ *     repair unreachable."*
+ *   - `endpoint_unreachable` — records name an endpoint that accepted nothing. §4.3 excludes
+ *     it from auto-start *precisely* so it lands here.
+ *   - `not_ready` while STUCK `draining` — §4.11.4's intended wedged-worker signal, admitted
+ *     by the clock rather than by the state.
  *
- * Widening this set is how a monitor acquires licence to kill a healthy supervisor, so the
- * narrowing is expressed as an exhaustive switch rather than an `if` a later edit can slip
- * past.
+ * And the refusals: `no_supervisor` (cold start), `records_unusable` (§4.11.5 fails closed),
+ * `supervisor_starting` (a 137 MB model load is not a failure), `draining_within_window` (a
+ * termination in progress), and `endpoint_busy` — a peer that answered §4.4's typed capacity
+ * refusal, which is a statement that it is **alive and working**.
  *
- * ## `unreachable` UNDER the lock does not become destructive
+ * ## Answering this file's own asymmetric-cost argument, because Stage B took the other side
  *
- * §4.11.3 is exact: *"**Only** a proof failure under that stable snapshot enters destructive
- * repair."* If the endpoint has vanished between discovery and the lock, that is not a proof
- * failure, and this module returns {@link MonitorOutcome} `endpoint_vanished` rather than
- * terminating a tree. The conservative reading is the one the text carries, and the cost of
+ * Through Rev 46 this header argued the conservative reading, in these words: *"the cost of
  * the other reading is asymmetric: electing one unnecessary supervisor is recoverable, while
- * terminating a live tree is not.
+ * terminating a live tree is not."* And beside it: *"Widening this set is how a monitor
+ * acquires licence to kill a healthy supervisor."* Both sentences were right, the set was
+ * widened anyway, and the Stage-B audit found the warning had been **stated and never
+ * answered** — two independent lenses reaching a live, healthy supervisor that this module
+ * would terminate. The argument is answered here rather than deleted, because deleting it
+ * would remove the reasoning a future widening has to defeat.
+ *
+ * **The asymmetry is real and is not disputed.** What was wrong was the premise that the
+ * three-valued tree instrument was sufficient to bound it. It is not: `treeLiveness` answers
+ * *custody membership*, and `alive` is what a healthy supervisor and a hung one both report.
+ * Liveness is not health, so an instrument that discriminates dead from alive cannot
+ * discriminate hung from serving, and it was the only gate between two failed probes and
+ * `terminateTree`.
+ *
+ * **What bounds it now** is that every route by which a *healthy* supervisor could present as
+ * non-serving has been closed at its source, so the two-observation rule sees load and
+ * retirement as the benign events they are:
+ *
+ *   - **At its connection cap**, a supervisor now answers §4.4's typed `busy` refusal instead
+ *     of destroying the socket, so a live-but-loaded peer classifies `endpoint_busy` and is
+ *     refused at triage. Previously it reached the client as `endpoint_unreachable` —
+ *     indistinguishable from a dead endpoint — which was the audit's B-1.
+ *   - **While retiring**, a supervisor now holds the election lease *before* it closes its
+ *     endpoint, so the endpoint-down/pair-present state is no longer observable under the
+ *     lock at all. Previously every §4.9 idle exit passed through it, and a client arriving
+ *     inside that window would terminate an orderly-retiring supervisor and elect a successor
+ *     beside it — two live model owners, the adversarial lens's FINDING 1.
+ *   - **Under the lock**, an absent pair is `endpoint_vanished` on the observation itself
+ *     rather than on how repair was entered, so the suspicion-evaporated case is
+ *     non-destructive for every entrance.
+ *   - **The re-probe gap for the `endpoint_unreachable` entrance exceeds
+ *     {@link HANDSHAKE_DEADLINE_MS}**, so no single handshake-deadline saturation can span
+ *     both probes. Defence in depth: the cap route above already cannot produce this entrance.
+ *
+ * The residual is stated rather than dissolved: a supervisor genuinely wedged for longer than
+ * these windows is terminated, which is what DD-10 is *for*. The claim is not that termination
+ * became impossible — it is that being **busy** and being **retiring** are no longer spellable
+ * as being dead.
+ *
+ * ## `unreachable` UNDER the lock, and what actually gates it
+ *
+ * §4.11.3: *"**Only** a proof failure under that stable snapshot enters destructive repair"*,
+ * and its `endpoint_vanished` clause: *"monitor repair does not manufacture licence to kill or
+ * elect from endpoint absence."* Stage A satisfied both by keying on the trigger. That reading
+ * does not survive the DD-10 entrances — a client that arrives *because* nothing answered
+ * would have its own entrance answered as a refusal, making the hung-supervisor path
+ * unreachable and §13.5.1's row undischargeable.
+ *
+ * The reading taken instead keys on the **observation**, which is what both sentences are
+ * actually about: the generation pair is re-read under the lock, and an *absent* pair is
+ * `endpoint_vanished` for every entrance — the records are gone, so there is nothing to
+ * repair and nothing this module may elect from. A pair that is still **present** while the
+ * endpoint refuses is a different fact, and after the two source-level closures above it is no
+ * longer producible by a healthy supervisor; it is the hung-supervisor case, and the tree
+ * instrument gates every destructive step from there (`dead` skips termination, `alive`
+ * terminates and verifies, `unanswerable` refuses).
+ *
+ * Recorded as an interpretive divergence resolved, not silently: §4.11.3's paragraph and
+ * §13.5.1's DD-10 row pointed opposite ways for an unreachable endpoint, and gating on the
+ * under-lock observation is the narrowest reading that satisfies both.
  *
  * ## Windows omits step 3, and it is omitted rather than left inert
  *
@@ -66,7 +124,7 @@
  * does not carry it.
  */
 
-import { TREE_TERMINATION_EXIT_CODE } from './constants.js';
+import { HANDSHAKE_DEADLINE_MS, TREE_TERMINATION_EXIT_CODE } from './constants.js';
 // The custody **interface** module, never a binding module (§7.2a). This keeps `monitor.ts`
 // platform-neutral: `adapter.ts`'s `selectCustodyBackend()` is what refuses an unsupported
 // platform, and nothing here acquires an FFI import.
@@ -261,7 +319,23 @@ export type NotApplicableReason =
    * the first `draining` it saw would kill supervisors mid-terminate and mid-retirement — so
    * the discriminator is **duration**, not the state alone.
    */
-  | 'draining_within_window';
+  | 'draining_within_window'
+  /**
+   * §4.4 — the peer answered the typed capacity refusal. It is listening, healthy, and at its
+   * pre-handshake connection cap.
+   *
+   * **The refusal exists because its absence was a licence to kill.** Before Stage B a
+   * supervisor at its cap destroyed the socket, which reached the client as a peer close and
+   * classified `endpoint_unreachable` — a repair trigger whose destructive branch is gated on
+   * `treeLiveness`, which answers `alive`, because the supervisor *is* alive. A busy
+   * supervisor was therefore a repairable one, and the busier the host the likelier the
+   * repair: the audit's B-1, and the reason the connection cap and the repair triage could
+   * not be reasoned about separately.
+   *
+   * Refused here for the same reason {@link 'supervisor_starting'} is: the peer has told us it
+   * is working. Terminating a supervisor for being busy inverts what this module is for.
+   */
+  | 'peer_busy';
 
 export type MonitorOutcome =
   /** Triage refused before the lock was taken. No side effect whatsoever. */
@@ -277,8 +351,24 @@ export type MonitorOutcome =
   | { readonly status: 'stale_records'; readonly health: HealthObject }
   /** Records failed closed under the lock. No termination. */
   | { readonly status: 'records_unusable'; readonly detail: string }
-  /** Endpoint gone under the lock. Not a proof failure, so NOT destructive (§4.11.3). */
+  /**
+   * The generation pair was ABSENT when re-read under the lock: the generation retired
+   * between this client's discovery and now. Not a proof failure, so NOT destructive
+   * (§4.11.3) — and gated on the observation rather than on the entrance, so it protects
+   * every trigger equally.
+   */
   | { readonly status: 'endpoint_vanished'; readonly detail: string }
+  /**
+   * The peer answered §4.4's typed capacity refusal **under the lock**: alive, healthy, at its
+   * pre-handshake cap.
+   *
+   * Distinct from `stale_records`, which carries a proven {@link HealthObject}. A busy peer
+   * never completed the handshake, so there is no health to report — but it has affirmatively
+   * identified itself as a working supervisor, which is more than `unreachable` says and
+   * exactly enough to forbid termination. Triage refuses this entrance already; reaching it
+   * here means the cap was hit between discovery and the lock.
+   */
+  | { readonly status: 'peer_busy'; readonly detail: string }
   /**
    * The generation pair CHANGED between the two under-lock probes (§4.11.3's M-3
    * discriminator requires them *"against an unchanged pair"*).
@@ -334,12 +424,25 @@ export interface MonitorDependencies {
    * The bounded gap between the two under-lock probes (§4.11.3's *"a fresh bounded probe
    * between them"*). Injected so an arm can drive the sequence without spending real time.
    *
-   * Defaults to a real sleep of {@link M3_REPROBE_GAP_MS}. A zero-gap default was rejected:
-   * two probes issued in the same tick against a peer that is merely slow would both fail for
-   * the same transient reason, which is the correlated failure the second probe exists to
-   * break.
+   * The **duration** is chosen by {@link m3ReprobeGapMs} from the entrance, not by the
+   * caller; this seam replaces only the *waiting*. That split is deliberate: an arm that could
+   * pass its own gap could satisfy the `endpoint_unreachable` path with 250 ms and never
+   * exercise the rule that path depends on.
+   *
+   * A zero-gap default was rejected: two probes issued in the same tick against a peer that is
+   * merely slow would both fail for the same transient reason, which is the correlated failure
+   * the second probe exists to break.
    */
   readonly sleep?: (ms: number) => Promise<void>;
+  /**
+   * The clock the stuck-`draining` backstop measures against. Defaults to `Date.now`.
+   *
+   * Injected because the backstop's discriminator is elapsed time and the bound is 75,000 ms:
+   * an arm that could only drive it by waiting could not drive it at all. It is the *same*
+   * clock discipline `triage` uses via {@link TriageContext} — the caller measures the run,
+   * this module measures the continuation under the lock.
+   */
+  readonly nowMs?: () => number;
   /** Content-free step recording (§13.1a(J)). Never a path, never a raw error. */
   readonly note?: (event: MonitorStep) => void;
 }
@@ -357,6 +460,16 @@ export type MonitorStep =
   | 'repair_probe_failed_first'
   | 'repair_probe_failed_second'
   | 'repair_pair_rotated'
+  /**
+   * An under-lock probe that PROVED, answered `draining`, and whose draining run has already
+   * outlived its bound — counted as a non-serving observation rather than as a success.
+   *
+   * Emitted per observation, so a terminated wedge carries two. It exists because without it
+   * the wedge path is indistinguishable in the trace from ordinary M-3, and an arm asserting
+   * "the backstop fired" would be satisfied by a peer that simply failed to answer — the
+   * confusable case, not the case under test.
+   */
+  | 'repair_stuck_draining_confirmed'
   | 'repair_liveness_unanswerable'
   | 'repair_tree_terminated'
   | 'repair_death_unverified'
@@ -364,6 +477,46 @@ export type MonitorStep =
 
 /** §4.11.3's bounded gap between the two consecutive under-lock proof probes. */
 export const M3_REPROBE_GAP_MS = 250;
+
+/**
+ * The M-3 gap for the `endpoint_unreachable` entrance: **longer than any single benign
+ * non-answering window that entrance can produce.**
+ *
+ * §4.11.3 requires *"a fresh bounded probe between them"* without fixing the interval, and
+ * 250 ms is the right value when the two probes are discriminating a *squatter* — a peer that
+ * answers and fails proof, where the failure is not time-limited and a second observation
+ * adds independence rather than patience.
+ *
+ * It is the wrong value when the observation is *silence*. A supervisor can legitimately fail
+ * to complete a handshake for up to {@link HANDSHAKE_DEADLINE_MS}, and two probes 250 ms apart
+ * both fall inside one such window: they are not two independent observations, they are one
+ * observation sampled twice. Exceeding the deadline means the second probe begins a handshake
+ * the first one's window can no longer explain — so two failures now require the condition to
+ * have **persisted**, not merely to have been transient.
+ *
+ * `HANDSHAKE_DEADLINE_MS + M3_REPROBE_GAP_MS` rather than a round number, and derived rather
+ * than chosen: the deadline is the window to clear, and the ordinary gap is the independence
+ * margin on top of it. Writing 5,250 would state the value while hiding both terms, and a
+ * later change to the deadline would silently stop clearing it.
+ *
+ * **Defence in depth, and honest about it.** The route that made this matter — a supervisor at
+ * its connection cap presenting as unreachable — is closed at source by §4.4's typed `busy`
+ * refusal, so this gap is the second barrier rather than the first. It costs one extra
+ * 5,250 ms wait on a genuine hung-supervisor repair, once, on a path that already accepts a
+ * 5,000 ms lock wait.
+ */
+export const M3_REPROBE_GAP_UNREACHABLE_MS = HANDSHAKE_DEADLINE_MS + M3_REPROBE_GAP_MS;
+
+/**
+ * Which M-3 gap this entrance requires.
+ *
+ * A function rather than a ternary at the call site because the *reason* the gap differs is a
+ * property of the entrance, and a bare conditional in the middle of the sequence would read as
+ * a timing tweak rather than as the discrimination rule it is.
+ */
+export function m3ReprobeGapMs(trigger: DiscoveryFailure['status']): number {
+  return trigger === 'endpoint_unreachable' ? M3_REPROBE_GAP_UNREACHABLE_MS : M3_REPROBE_GAP_MS;
+}
 
 export interface MonitorRequest {
   readonly runtimeDirectory: string;
@@ -434,8 +587,9 @@ export interface TriageContext {
  *
  * **What is NOT widened, and must not be.** §4.11.4's *"a mutually proven, responsive endpoint
  * is not repaired by a monitor"* survives intact — `ready` never reaches here at all (it is
- * not a `DiscoveryFailure`), `starting` is refused outright, and `draining` is refused until
- * the deadline the supervisor itself is required to honour has already passed.
+ * not a `DiscoveryFailure`), `starting` is refused outright, `draining` is refused until the
+ * deadline the supervisor itself is required to honour has already passed, and `endpoint_busy`
+ * is refused because the peer has affirmatively reported that it is alive and working.
  */
 export function triage(
   trigger: DiscoveryFailure,
@@ -446,9 +600,17 @@ export function triage(
       return null;
     case 'endpoint_unreachable':
       // Records exist and nothing accepted. Eligible — but eligibility only buys the LOCK.
-      // Whether anything is terminated is decided by the under-lock re-probe and three-valued
-      // liveness below, which is what distinguishes a dead tree from a slow one.
+      // Whether anything is terminated is decided by the under-lock pair re-read, the two
+      // consecutive non-serving observations at `M3_REPROBE_GAP_UNREACHABLE_MS`, and
+      // three-valued liveness below, which together distinguish a dead tree from a slow one.
       return null;
+    case 'endpoint_busy':
+      // The peer answered §4.4's typed capacity refusal: it is listening and at its
+      // pre-handshake cap. This is the member whose ABSENCE was the defect — before the
+      // refusal frame existed a busy supervisor was indistinguishable from a dead one and
+      // reached the case above. Refused here, and §4.7's budget plus a post-election bounded
+      // wait are what the client does about it instead.
+      return 'peer_busy';
     case 'not_ready': {
       if (trigger.health.state === 'starting') return 'supervisor_starting';
       if (trigger.health.state !== 'draining') return 'peer_proven_responsive';
@@ -485,10 +647,62 @@ export async function monitor(
 ): Promise<MonitorOutcome> {
   const dir = request.runtimeDirectory;
   const note = (step: MonitorStep): void => { deps.note?.(step); };
+  const now = deps.nowMs ?? Date.now;
+  const entryMs = now();
 
   const refusal = triage(request.trigger, request.triageContext);
   if (refusal !== null) return { status: 'not_applicable', reason: refusal };
   note('repair_triage_passed');
+
+  /**
+   * **The stuck-`draining` backstop, and why the under-lock probe cannot just trust `proven`.**
+   *
+   * §13.5.1's DD-10 row requires the actor to make a *stuck* supervisor recoverable, and
+   * §4.11.4 makes `draining` the intended wedged-worker signal precisely because the
+   * supervisor stays up and answers health — *"without giving monitors licence to kill live
+   * supervisors."* That design has a consequence the Stage-B adversarial lens established:
+   * the wedged supervisor **passes** the under-lock probe. It completes the possession proof
+   * and reports `draining`, `probeUnderLock` maps `not_ready` to `proven`, and
+   * `settleNonDestructive` releases with `stale_records` — every time. The entrance triage
+   * admits was therefore structurally unable to terminate anything, and the one case the row
+   * exists for was the one case that could never be repaired.
+   *
+   * The discriminator triage used was the **clock**, and the fix is to keep using it under the
+   * lock rather than to weaken what `proven` means. A supervisor answering `draining` past its
+   * bound has failed to *serve*, which is the fact M-3 counts; answering at all is not the
+   * same as serving, and treating the two as one is what made the backstop inert.
+   *
+   * Four conjuncts, and each excludes a real benign case:
+   *
+   *   - **This must be the draining entrance.** A client that arrived on
+   *     `endpoint_unreachable` and now meets a proven `draining` peer has observed no
+   *     continuous run at all — the supervisor came back. `null` here means *not that
+   *     entrance*, and the answer is `stale_records`.
+   *   - **The observation must still be `draining`.** A peer that has gone `ready` or
+   *     `starting` under the lock ended its run, whatever it reported before.
+   *   - **The generation must be unchanged.** A replaced worker resets the run; inheriting a
+   *     predecessor's elapsed time would repair a supervisor that just recovered on its own —
+   *     which is the `reapAndReplace` path working correctly.
+   *   - **The run must exceed the bound at the moment of observation**, not merely when the
+   *     client measured it. `drainingForMs` was taken before the lease was acquired and the
+   *     lease wait can be seconds; the continuation is what is actually true now.
+   *
+   * `null` `drainingForMs` fails closed here exactly as it does in {@link triage}: a caller
+   * with no duration signal is refused rather than credited with a window it never observed.
+   */
+  const drainingEntranceGeneration = request.trigger.status === 'not_ready'
+    && request.trigger.health.state === 'draining'
+    ? request.trigger.health.workerGeneration
+    : null;
+
+  const isStuckDraining = (health: HealthObject): boolean => {
+    if (drainingEntranceGeneration === null) return false;
+    if (health.state !== 'draining') return false;
+    if (health.workerGeneration !== drainingEntranceGeneration) return false;
+    const { drainingForMs, stuckDrainingAfterMs } = request.triageContext;
+    if (drainingForMs === null) return false;
+    return drainingForMs + (now() - entryMs) > stuckDrainingAfterMs;
+  };
 
   const handle: LockHandle | null = await deps.lock.tryAcquire(
     dir,
@@ -507,8 +721,23 @@ export async function monitor(
      * they can and do rotate between the two probes, which is what `pair_rotated` detects.
      */
     type UnderLock =
+      /** Proven AND serving — or proven and draining inside its window. Non-destructive. */
       | { readonly kind: 'proven'; readonly health: HealthObject }
-      | { readonly kind: 'failed'; readonly endpoint: string; readonly tokenHex: string; readonly reason: 'proof_failed' | 'unreachable'; readonly detail: string }
+      /**
+       * A NON-SERVING observation. The three reasons are one category deliberately: M-3
+       * counts failures to *serve*, and a peer that answers `draining` past its bound has
+       * failed to serve exactly as one that answers nothing has. They stay distinguishable in
+       * `reason` because the trace and the arms must be able to tell which case fired.
+       */
+      | {
+          readonly kind: 'failed';
+          readonly endpoint: string;
+          readonly tokenHex: string;
+          readonly reason: 'proof_failed' | 'unreachable' | 'stuck_draining';
+          readonly detail: string;
+        }
+      /** §4.4's typed capacity refusal: alive, working, no health to report. Non-destructive. */
+      | { readonly kind: 'busy'; readonly detail: string }
       | { readonly kind: 'records'; readonly absent: boolean; readonly detail: string };
 
     const probeUnderLock = async (): Promise<UnderLock> => {
@@ -531,27 +760,55 @@ export async function monitor(
         };
       }
       const outcome = snapshot.value;
-      if (outcome.status === 'healthy' || outcome.status === 'not_ready') {
-        return { kind: 'proven', health: outcome.health };
-      }
       // `seen` is assigned by the callback above, which necessarily ran to produce a probe
       // outcome. The non-null assertion is load-bearing rather than cosmetic: reaching here
       // with a null pair would mean `withGenerationPair` returned `ok` without invoking its
       // own callback, which its contract forbids.
       const pair = seen as unknown as { endpoint: string; tokenHex: string };
+
+      if (outcome.status === 'healthy' || outcome.status === 'not_ready') {
+        // **The one place `proven` is not automatically non-destructive.** See
+        // {@link isStuckDraining}: a peer answering `draining` past its bound, on the
+        // unchanged generation this client watched, has failed to SERVE. Counting it as a
+        // success is what made §13.5.1's wedge case unreachable.
+        if (outcome.status === 'not_ready' && isStuckDraining(outcome.health)) {
+          note('repair_stuck_draining_confirmed');
+          return {
+            kind: 'failed',
+            ...pair,
+            reason: 'stuck_draining',
+            detail: 'health draining beyond its bound under the lock',
+          };
+        }
+        return { kind: 'proven', health: outcome.health };
+      }
+
+      if (outcome.status === 'busy') {
+        // §4.4's typed capacity refusal. The peer is alive and working; it simply cannot take
+        // another pre-handshake connection. Triage refuses this entrance, so reaching it here
+        // means the cap was hit between discovery and the lock — a **more** live signal than
+        // the trigger carried, never a licence to terminate.
+        return { kind: 'busy', detail: outcome.detail };
+      }
+
       return { kind: 'failed', ...pair, reason: outcome.status, detail: outcome.detail };
     };
 
-    const settleNonDestructive = (probe: UnderLock & { kind: 'records' | 'proven' }): MonitorOutcome =>
-      probe.kind === 'proven'
-        // PROVEN under the stable snapshot. §4.11.3: release without termination. This is the
-        // branch that keeps a healthy post-rotation supervisor alive.
-        ? { status: 'stale_records', health: probe.health }
-        : probe.absent
-          // Both records absent means the generation retired cleanly between discovery and
-          // now. Nothing to terminate; not a proof failure.
-          ? { status: 'endpoint_vanished', detail: probe.detail }
-          : { status: 'records_unusable', detail: probe.detail };
+    const settleNonDestructive = (
+      probe: UnderLock & { kind: 'records' | 'proven' | 'busy' },
+    ): MonitorOutcome => {
+      // PROVEN and serving under the stable snapshot. §4.11.3: release without termination.
+      // This is the branch that keeps a healthy post-rotation supervisor alive.
+      if (probe.kind === 'proven') return { status: 'stale_records', health: probe.health };
+      // Alive and at its cap. Nothing to repair.
+      if (probe.kind === 'busy') return { status: 'peer_busy', detail: probe.detail };
+      // Both records absent means the generation retired cleanly between discovery and now.
+      // Nothing to terminate; not a proof failure. **Gated on this observation, for every
+      // entrance** — the Stage-A reading keyed it on `unproven_peer`, which left the DD-10
+      // entrances to terminate on an absence they should have released on.
+      if (probe.absent) return { status: 'endpoint_vanished', detail: probe.detail };
+      return { status: 'records_unusable', detail: probe.detail };
+    };
 
     // ---- M-3: TWO consecutive failures against an UNCHANGED pair ----------------------
     //
@@ -570,8 +827,11 @@ export async function monitor(
     if (first.kind !== 'failed') return settleNonDestructive(first);
     note('repair_probe_failed_first');
 
+    // The gap is chosen by the ENTRANCE, not by the caller — see {@link m3ReprobeGapMs}. For
+    // `endpoint_unreachable` it exceeds `HANDSHAKE_DEADLINE_MS`, so two failures can no longer
+    // be one benign non-answering window sampled twice.
     await (deps.sleep ?? ((ms: number) => new Promise<void>((r) => { setTimeout(r, ms); })))(
-      M3_REPROBE_GAP_MS,
+      m3ReprobeGapMs(request.trigger.status),
     );
 
     const second = await probeUnderLock();
@@ -586,28 +846,30 @@ export async function monitor(
     }
     note('repair_probe_failed_second');
 
-    // **§4.11.3's `endpoint_vanished` clause, preserved exactly where it was written.**
+    // **§4.11.3's `endpoint_vanished` clause is enforced ABOVE, on the observation.**
     //
     // *"An `unreachable` result from the stable-snapshot health probe has its own named,
     // non-destructive outcome… monitor repair does not manufacture licence to kill or elect
-    // from endpoint absence."* That paragraph was written for the Stage-A trigger set, where
-    // the only way in was `unproven_peer` — a peer that HAD answered. For that entrance an
-    // absent endpoint means the suspicion evaporated, and releasing is right.
+    // from endpoint absence."*
     //
-    // **The DD-10 entrances are the opposite case and must not inherit that refusal**, or the
-    // actor §13.5.1 requires could never act: a client arrives *because* nothing answered, so
-    // returning "nothing answered" as a refusal would make the hung-supervisor path
-    // unreachable — *"a green `monitor.ts` mechanism test without the §7.2b production client
-    // actor does not discharge this row."* For those entrances the three-valued tree instrument
-    // below is the evidence, and it gates every destructive step: `dead` skips termination,
+    // Through Rev 46 that clause was enforced here, keyed on `request.trigger.status ===
+    // 'unproven_peer'`: the entrance decided what an absent endpoint MEANT. Both audit lenses
+    // reached the same defect through it — the trigger tells you why the client came, not what
+    // is true now, and a DD-10 entrance meeting a retired generation was carried into
+    // termination on the strength of how it had arrived.
+    //
+    // The gate now sits in `settleNonDestructive`, on the **under-lock paired read**: records
+    // absent is `endpoint_vanished` for every entrance, before either probe outcome is
+    // consulted. That is both narrower and stronger — it releases on the fact the clause
+    // names (the records are gone) rather than on a proxy for it, and it no longer has an
+    // entrance-shaped hole.
+    //
+    // What remains here is the genuinely different case: a pair that is still PRESENT while
+    // the endpoint refuses, twice, at a gap the entrance's benign window cannot span. After
+    // §4.4's typed `busy` refusal and the lease-first retirement, a healthy supervisor can no
+    // longer produce that observation. It is the hung-supervisor case, and the three-valued
+    // tree instrument gates every destructive step from here: `dead` skips termination,
     // `alive` terminates and verifies, `unanswerable` refuses.
-    //
-    // **Recorded as an interpretive divergence rather than resolved silently:** §4.11.3's
-    // paragraph and §13.5.1's DD-10 row point opposite ways for an unreachable endpoint, and
-    // this reading is the narrowest that satisfies both. It is queued for the CP.
-    if (first.reason === 'unreachable' && request.trigger.status === 'unproven_peer') {
-      return { status: 'endpoint_vanished', detail: first.detail };
-    }
 
     // ---- destructive repair: reached ONLY after two consecutive failures --------------
 

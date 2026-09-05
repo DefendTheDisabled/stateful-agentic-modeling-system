@@ -71,6 +71,7 @@ import { randomUUID } from 'node:crypto';
 
 import type { ChannelAdapter, RestrictedEndpoint } from './adapter.js';
 import {
+  BUSY_REFUSAL_DRAIN_MS,
   CROSS_GENERATION_FAILURE_WINDOW_MS,
   EXIT_SUPERVISOR_CLEAN,
   EXIT_SUPERVISOR_START_REFUSED,
@@ -88,6 +89,7 @@ import {
   QUEUE_PER_CONNECTION_CAP,
   SUPERVISOR_CUSTODY_DEADLINE_MS,
   SUPERVISOR_IDLE_SHUTDOWN_MS,
+  SUPERVISOR_TEARDOWN_LEASE_ATTEMPTS,
   SUPERVISOR_TEARDOWN_LOCK_WAIT_MS,
   TREE_TERMINATION_EXIT_CODE,
   WORKER_REPLACEMENT_BOUND,
@@ -118,7 +120,7 @@ import {
   writeSupervisorExit,
 } from './failure-record.js';
 import type { AclVerifier, ExitClass, GpuPosture } from './failure-record.js';
-import { FramingError } from './framing.js';
+import { FramingError, encodeResponseFrame, writeFrame } from './framing.js';
 import { safeWorkingDirectoryFor } from './launch.js';
 import {
   BrokerQueue,
@@ -137,6 +139,7 @@ import {
   encodeHandshakeServerProof,
   encodeHealthObject,
   encodeSuccessHeader,
+  encodeSupervisorBusy,
   encodeVectorPayload,
   generateNonce,
   parseEmbeddingRequestBytes,
@@ -359,6 +362,22 @@ export type SupervisorDiagnostic =
    */
   | 'generation_pair_retained'
   /**
+   * §4.9: the supervisor reached its idle (or terminal) condition, could not acquire the
+   * election lease within one retirement round, and **went back to serving** rather than
+   * closing its endpoint unleased.
+   *
+   * **A different fact from `generation_pair_retained`, and merging them would destroy the
+   * one that matters.** That event says a supervisor *did* retire and left its pair behind.
+   * This one says a supervisor *did not retire at all* — endpoint still bound, pair still
+   * valid, still answering health. An operator reading a record with this event is looking at
+   * a live broker whose election lock is contended or broken; one reading the other is looking
+   * at a stale pair awaiting the next elector's clear. Two conditions, two records.
+   *
+   * Its repetition is the diagnosis: a single occurrence is an ordinary election overlapping a
+   * retirement, while a run of them is a lock nobody is releasing.
+   */
+  | 'retirement_deferred'
+  /**
    * §4.10 / §4.11.6: the supervisor will not (or may no longer) run a worker, and health
    * therefore publishes the unavailable condition. Content-free like the rest — the reason
    * is a local field, never a wire fact, because §4.4 forbids a distinguishing reason code
@@ -500,7 +519,25 @@ export type UnavailableCondition =
 
 type ConnectionPhase = 'awaiting_hello' | 'awaiting_client_proof' | 'admitted' | 'closed';
 
-type Socketish = ReadableByteSource & ByteSink & { destroy(): void };
+/**
+ * `end` is **optional and load-bearing**, and the reason is a real ordering hazard rather
+ * than a courtesy.
+ *
+ * The §4.4 capacity refusal writes one frame and then closes. `destroy()` issued in the same
+ * tick as a `write()` discards whatever is still queued below the socket's high-water mark —
+ * `write()` returning `true` means *accepted into the buffer*, not *on the wire*. A refusal
+ * that is sometimes discarded is worse than none: the peer would intermittently read a bare
+ * close and classify a live supervisor `endpoint_unreachable`, which is exactly the
+ * misclassification the frame exists to remove, now made *intermittent* and therefore harder
+ * to see. `end(cb)` flushes first and calls back when the bytes have left.
+ *
+ * Optional because a fixture socket in an in-process arm need not implement it; the refusal
+ * path falls back to a bare destroy and the arm that asserts the frame uses a real socket.
+ */
+type Socketish = ReadableByteSource & ByteSink & {
+  destroy(): void;
+  end?(callback?: () => void): void;
+};
 
 interface Connection {
   readonly id: string;
@@ -812,8 +849,7 @@ export class Supervisor {
     // generically **without allocating a request slot**." The refusal happens before any
     // connection record exists, so there is nothing to allocate.
     if (this.pendingConnectionCount() >= cap) {
-      this.emit('pre_handshake_cap_refused', null);
-      socket.destroy();
+      this.refuseAtCap(socket);
       return;
     }
 
@@ -846,6 +882,76 @@ export class Supervisor {
     (connection.deadline as { unref?: () => void }).unref?.();
 
     this.connections.set(id, connection);
+  }
+
+  /**
+   * The §4.4 pre-handshake cap refusal: **one typed frame, then close.**
+   *
+   * ## Why the frame, when §4.4's other refusals are silent
+   *
+   * The Stage-B audit established by source trace that accept-then-destroy at the cap makes a
+   * **live, healthy, serving** supervisor indistinguishable from a dead one: the client's
+   * channel sees only `onClose`, `client.ts` maps that to `unreachable`, `discovery.ts` maps
+   * *that* to `endpoint_unreachable` — and `endpoint_unreachable` is a DD-10 repair trigger
+   * whose destructive branch is gated on `treeLiveness`, which answers *alive*, because the
+   * supervisor **is** alive. The monitor then terminates it and every co-tenant client loses
+   * its in-flight work. §4.11.4's protection (*"a mutually proven, responsive endpoint is not
+   * repaired"*) cannot bind, because a peer refused at `accept` never reaches proof.
+   *
+   * §4.4's generic-close rule is about the **handshake**, where a distinguishing code would be
+   * an oracle a squatter could grind. This refusal precedes the handshake and discriminates
+   * nothing about the peer — it states this supervisor's own capacity, before any peer byte
+   * has been read. See {@link encodeSupervisorBusy} for what the frame carries (a version and
+   * a closed `kind`) and for the exact-shape rule that keeps the classification out of a
+   * squatter's reach.
+   *
+   * ## No connection record, still
+   *
+   * §4.4's *"without allocating a request slot"* is preserved exactly: nothing is added to
+   * `this.connections`, no deadline is armed, no registry key is taken. The socket is written
+   * to and closed, and this method's whole state is the socket it was handed. The cap
+   * therefore still bounds pre-handshake memory the way it was sized to.
+   *
+   * ## Failure is a close, never a retry
+   *
+   * Every failure path — a peer that will not drain, a socket already gone, an encode error
+   * that cannot occur for a constant frame but is caught rather than assumed impossible —
+   * ends in `destroy()`. A refusal that could hang would convert a capacity event into a
+   * descriptor leak.
+   */
+  private refuseAtCap(socket: Socketish): void {
+    this.emit('pre_handshake_cap_refused', null);
+
+    let closed = false;
+    const close = (): void => {
+      if (closed) return;
+      closed = true;
+      try { socket.destroy(); } catch { /* already gone; nothing to report */ }
+    };
+
+    // The backstop. `end`'s callback fires when the bytes have flushed; a peer that never
+    // drains would otherwise leave this socket open with nothing tracking it, because the cap
+    // refusal deliberately allocates no connection record to time out.
+    const backstop = setTimeout(close, BUSY_REFUSAL_DRAIN_MS);
+    (backstop as unknown as { unref?: () => void }).unref?.();
+
+    void (async () => {
+      try {
+        await writeFrame(socket, encodeResponseFrame(encodeSupervisorBusy()), BUSY_REFUSAL_DRAIN_MS);
+      } catch {
+        // The peer is gone or will not take the frame. The close below is the answer either
+        // way, and it is the SAME answer the pre-frame implementation gave — so a refusal that
+        // cannot be delivered degrades to the old behaviour rather than to a stuck socket.
+        clearTimeout(backstop);
+        close();
+        return;
+      }
+      clearTimeout(backstop);
+      // `end` before `destroy`: see {@link Socketish}. A destroy in the same tick as the write
+      // can discard the frame that was the entire point of this method.
+      if (typeof socket.end === 'function') socket.end(close);
+      else close();
+    })();
   }
 
   /**
@@ -1867,6 +1973,26 @@ export interface RunSupervisorOptions {
    */
   readonly teardownLockWaitMs?: number;
   /**
+   * How many lease attempts one retirement round makes. Defaults to
+   * {@link SUPERVISOR_TEARDOWN_LEASE_ATTEMPTS}.
+   *
+   * Exposed for the same reason `teardownLockWaitMs` is, and for a sharper one: with the
+   * lease-first ordering the *deferral* branch — supervisor keeps serving, endpoint stays
+   * open, `retirement_deferred` recorded — is the branch that carries the safety property, and
+   * a default of three 5,000-ms attempts makes it cost 15 s to reach in an arm. A branch that
+   * expensive to drive is a branch nothing asserts.
+   */
+  readonly teardownLeaseAttempts?: number;
+  /**
+   * The floor between retirement rounds. Defaults to the effective teardown lock wait.
+   *
+   * Exposed so an arm can observe the *loop* — a deferral followed by a successful retirement
+   * — inside a test's patience. Without it, establishing that a deferred supervisor eventually
+   * retires would take multiples of 5,000 ms, which is how a property ends up asserted by a
+   * comment instead of an arm.
+   */
+  readonly retirementRetryMs?: number;
+  /**
    * The host's own diagnostic sink.
    *
    * Separate from {@link diagnostic} because the two vocabularies are separate and must stay
@@ -2165,17 +2291,89 @@ export async function runSupervisor(
   // third fact on {@link IdleObservable}: that interface is two facts precisely so the idle
   // rule stays decidable without an OS, and a terminal condition is not an idleness fact.
   const terminal = supervisor.whenTerminal();
-  await waitForIdle(supervisor, {
-    ...options,
-    stopSignal: options.stopSignal === undefined
-      ? terminal
-      : Promise.race([options.stopSignal, terminal]),
-  });
+  const stopSignal = options.stopSignal === undefined
+    ? terminal
+    : Promise.race([options.stopSignal, terminal]);
 
-  /* ---- §4.9 teardown, in an order chosen for what a crash between steps leaves ---- */
+  /* ---- §4.9 teardown: the LEASE FIRST, then the endpoint ---------------------------- */
 
-  // 1. Stop accepting first: a client admitted after the exit marker is written would be
-  //    talking to a supervisor the next election already believes is gone.
+  /**
+   * **The retirement handshake, and the ordering is the whole of it.**
+   *
+   * Through Rev 46 the lease was taken at step 4, *after* the endpoint had closed. That left a
+   * window — endpoint down, generation pair still present — that this design **guarantees**
+   * every quiet 300 s: §4.9 idle-exits through it by construction. A client discovering inside
+   * that window reads a present pair, probes a pipe nothing is listening on, and classifies
+   * `endpoint_unreachable`, which is a DD-10 repair trigger. Under the lock its two probes
+   * both fail, the pair is unchanged, and `treeLiveness` answers **alive** — because the
+   * retiring supervisor holds the outer-job handle until its process exits. The repair actor
+   * then terminates a healthy, orderly-retiring supervisor and elects a successor **beside
+   * it**: two live model owners, which is the one thing §4.11.3 exists to prevent, reached by
+   * the monitor itself. (The Stage-B adversarial audit's FINDING 1, established by source
+   * trace over the pre-fix ordering.)
+   *
+   * Taking the lease first collapses the window rather than narrowing it. The lease is
+   * mutually exclusive with every elector and every repair actor, so an **under-lock**
+   * observation by any of them can see only:
+   *
+   *   - *endpoint up, pair present* — they took the lock before us; they probe, we answer,
+   *     they settle `stale_records` and release; or
+   *   - *records gone* — they took the lock after us; the paired read is `absent`, which is
+   *     `endpoint_vanished`, non-destructive by construction.
+   *
+   * The intermediate state still exists in wall-clock time, but it is no longer **observable
+   * under the lock**, and the lock is the only place a destructive decision is made. That is
+   * what makes this a structural fix rather than a smaller race.
+   *
+   * ## Failing to acquire does not license closing anyway
+   *
+   * §4.11.5's *"if it cannot acquire the lock … it leaves them untouched"* was written for the
+   * removal, where leaving the pair is harmless. It cannot be carried over to the endpoint:
+   * closing unleased is precisely the act that recreates the window. So a supervisor that
+   * cannot take the lease **keeps serving** — endpoint open, pair valid, a state in which it is
+   * correct and discoverable — and tries again.
+   *
+   * **The bound, stated.** Each round makes at most
+   * {@link SUPERVISOR_TEARDOWN_LEASE_ATTEMPTS} attempts of
+   * {@link SUPERVISOR_TEARDOWN_LOCK_WAIT_MS} each, then pauses one further
+   * `SUPERVISOR_TEARDOWN_LOCK_WAIT_MS` before the next round: at most 20,000 ms per round at
+   * the shipped values, and unbounded in *rounds* by deliberate choice, because every
+   * alternative terminates in closing the endpoint unleased. The cost of never retiring is a
+   * resident model on a machine whose election lock is permanently held — itself a broken
+   * state — and it is not silent: the supervisor keeps answering health, and if its terminal
+   * condition has fired it answers `draining`, which DD-10's stuck-`draining` entrance repairs
+   * once `STUCK_DRAINING_AFTER_MS` has elapsed. The escape exists and is measured.
+   */
+  let lease: { release(): Promise<void> } | null = null;
+  {
+    const teardownWaitMs = options.teardownLockWaitMs ?? SUPERVISOR_TEARDOWN_LOCK_WAIT_MS;
+    const attemptsPerRound = options.teardownLeaseAttempts ?? SUPERVISOR_TEARDOWN_LEASE_ATTEMPTS;
+    for (;;) {
+      await waitForIdle(supervisor, { ...options, stopSignal });
+
+      for (let attempt = 0; attempt < attemptsPerRound && lease === null; attempt += 1) {
+        lease = await platform.electionLock.tryAcquire(args.runtimeDirectory, teardownWaitMs);
+      }
+      if (lease !== null) break;
+
+      // Recorded, not silent: a supervisor that cannot retire is a fact an operator needs, and
+      // it is a DIFFERENT fact from `generation_pair_retained` (which says the pair outlived a
+      // supervisor that did retire). One event for two conditions is how the record stops
+      // meaning anything.
+      noteSupervisor('retirement_deferred', null);
+      flushDiagnostics();
+      // A floor between rounds. `tryAcquire` normally blocks for its own bound, but a lock
+      // that refuses for a non-contention reason returns at once — and without this the retry
+      // would be a hot loop rather than a bounded one.
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, options.retirementRetryMs ?? teardownWaitMs);
+        (timer as unknown as { unref?: () => void }).unref?.();
+      });
+    }
+  }
+
+  // 1. Stop accepting — now UNDER the lease. A client admitted after the exit marker is
+  //    written would be talking to a supervisor the next election already believes is gone.
   await supervisor.stop();
   // 2. Release the model allocation. This is §4.9's actual purpose, and it is not a custody
   //    event — a clean worker stop is not a terminated tree.
@@ -2221,25 +2419,29 @@ export async function runSupervisor(
   //    is the invariant the singleton exists to prevent. The lease is what makes the read and
   //    the unlink one indivisible act.
   //
-  //    The ORDER is unchanged and load-bearing: the marker at step 3 is durable *before* the
-  //    lock is taken, so a death anywhere in this block leaves a cleanly-classified generation
-  //    with a stale pair — which the next lock holder clears unconditionally before rotating.
-  if (ownTokenHex !== null) {
-    const lease = await platform.electionLock.tryAcquire(
-      args.runtimeDirectory,
-      options.teardownLockWaitMs ?? SUPERVISOR_TEARDOWN_LOCK_WAIT_MS,
-    );
-    if (lease === null) {
-      // §4.11.5's own answer for this case. Leaving the pair is safe and removing it would
-      // not be: the lease is held by someone, and that someone may be issuing.
-      noteSupervisor('generation_pair_retained', null);
+  //    The ORDER of marker-before-removal is unchanged and load-bearing: the marker at step 3
+  //    is durable *before* the pair is removed, so a death anywhere in this block leaves a
+  //    cleanly-classified generation with a stale pair — which the next lock holder clears
+  //    unconditionally before rotating.
+  //
+  //    **What moved:** the lease is no longer acquired here. It has been held since before the
+  //    endpoint closed — see the retirement handshake above — so this block is inside it, and
+  //    the *"if it cannot acquire the lock"* branch has moved with it. The read-and-unlink is
+  //    still one indivisible act under the lease; it is now the *tail* of one indivisible
+  //    retirement rather than a separately-locked afterthought.
+  try {
+    if (ownTokenHex !== null) {
+      removeGenerationPairIfMatches(args.runtimeDirectory, ownTokenHex, args.endpoint);
     } else {
-      try {
-        removeGenerationPairIfMatches(args.runtimeDirectory, ownTokenHex, args.endpoint);
-      } finally {
-        await lease.release();
-      }
+      // No readable `R/token` at start, so there is nothing this supervisor can prove it owns
+      // and the compare-and-remove would have no comparand. The pair is left in place and the
+      // retention is RECORDED rather than skipped silently: a stale pair with no marker-writer
+      // is exactly what the next elector's unconditional pre-rotation clear is for, and an
+      // operator reading the record should see that it happened.
+      noteSupervisor('generation_pair_retained', null);
     }
+  } finally {
+    await lease.release();
   }
 
   return EXIT_SUPERVISOR_CLEAN;

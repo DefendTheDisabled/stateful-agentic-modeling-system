@@ -940,8 +940,26 @@ export const CROSS_GENERATION_FAILURE_COOLDOWN_MS = 300_000;
 export const HANDSHAKE_DEADLINE_MS = 5_000;
 
 /** PINNED-PROVISIONAL (§4.4). Concurrent pre-handshake connections the supervisor accepts;
- *  the next one is closed generically without allocating a request slot. */
+ *  the next one is refused with the typed `busy` frame and closed, without allocating a
+ *  request slot. */
 export const MAX_PRE_HANDSHAKE_CONNECTIONS = 16;
+
+/**
+ * How long the §4.4 capacity refusal will wait for its one frame to leave the socket before
+ * it closes regardless.
+ *
+ * **Bounded well below {@link HANDSHAKE_DEADLINE_MS}, and that ordering is the point.** The
+ * refusal allocates no connection record, so nothing else times this socket out; if it could
+ * outlive a handshake deadline, a peer that accepts the connection and then stops reading
+ * would hold a descriptor the cap was sized to protect. 1,000 ms is three orders of magnitude
+ * above a local-pipe write of ~50 bytes and still a fifth of the deadline that governs every
+ * connection the supervisor does track.
+ *
+ * It is deliberately **not** derived from `HANDSHAKE_DEADLINE_MS`: this bound is about a
+ * write flushing, not about a peer completing a protocol, and tying them would move a
+ * capacity backstop whenever the handshake budget moved.
+ */
+export const BUSY_REFUSAL_DRAIN_MS = 1_000;
 
 /**
  * PROVISIONAL (§4.10, "Repeated worker failure" — exact thresholds are a Stage-B output, B5).
@@ -998,6 +1016,26 @@ export const GPU_REPLACEMENT_RETRY_ALLOWANCE = 1;
  * pre-rotation clear collects the stale pair.
  */
 export const SUPERVISOR_TEARDOWN_LOCK_WAIT_MS = HANDSHAKE_DEADLINE_MS;
+
+/**
+ * How many {@link SUPERVISOR_TEARDOWN_LOCK_WAIT_MS} attempts one retirement round makes before
+ * the supervisor goes back to serving and tries again.
+ *
+ * **The retry exists because the failure branch changed meaning at Stage B.** The lease is now
+ * acquired *before* the endpoint closes, so failing to acquire it can no longer be answered by
+ * *"leave the pair and exit"* — exiting would close the endpoint unleased, which is the act
+ * that creates the observable endpoint-down/pair-present window the ordering exists to remove.
+ * The only safe answer is to keep serving, and a retry is what makes that terminate in the
+ * ordinary case.
+ *
+ * **Three, and the derivation is the argument.** §4.11.5 pins the longest a single elector may
+ * hold the lease at {@link HANDSHAKE_DEADLINE_MS}. One attempt therefore survives one elector;
+ * three survives three back-to-back elections, which is already beyond the ordinary
+ * one-election-per-cold-start population. A larger number does not buy a different *kind* of
+ * safety — the outer round retries regardless — it only trades responsiveness for fewer
+ * `retirement_deferred` records, and the record is the thing an operator would want to see.
+ */
+export const SUPERVISOR_TEARDOWN_LEASE_ATTEMPTS = 3;
 
 /* ------------------------------------------------------------------------- */
 /* The pure startup validator (§9.1 item 15)                                  */
