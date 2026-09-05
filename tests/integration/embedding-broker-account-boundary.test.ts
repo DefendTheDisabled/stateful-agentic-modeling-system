@@ -1951,8 +1951,73 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
     expect(spawns.length, 'but a successor is still elected').toBe(1);
   });
 
-  test('an endpoint that VANISHED under the lock is not a proof failure, so nothing is killed', async () => {
-    // Records exist and are well-formed; nothing is bound to the endpoint they name.
+  /**
+   * **`endpoint_vanished` is gated on the OBSERVATION, not the trigger — and that moved a
+   * behaviour, so it is pinned in both directions here.**
+   *
+   * Rev 46 carried a trigger-keyed release: an `unproven_peer` entrance whose under-lock probe
+   * returned `unreachable` was answered `endpoint_vanished` **even with its generation pair
+   * still present**. Stage B removes it. The two arms below are the halves of what replaced
+   * it, and they are deliberately adjacent because reading either alone misstates the rule.
+   */
+  test('an ABSENT pair under the lock is `endpoint_vanished` — and the probe is never reached', async () => {
+    // The protection that SURVIVES, unchanged and for every entrance. A generation that
+    // retired between discovery and the lock leaves no records, `probeUnderLock` performs the
+    // paired read BEFORE it probes, and the absence short-circuits to a release.
+    const dir = join(root, 'arm-e-absent-pair');
+    mkdirSync(dir, { recursive: true });
+
+    const lock = new RecordingLock();
+    const tree = recordingTree();
+    const spawns: string[] = [];
+    let probed = 0;
+
+    const outcome = await monitor(
+      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu', triageContext: NO_DRAINING },
+      {
+        lock,
+        probe: async (e, t) => { probed += 1; return healthProbe(e, t); },
+        tree: tree.ops,
+        election: electionDeps(lock, spawns),
+      },
+    );
+
+    expect(outcome.status).toBe('endpoint_vanished');
+    expect(enteredRepair(outcome)).toBe(false);
+    // The ordering witness: the pair read precedes the probe, so an absent pair costs no
+    // connection attempt and can reach no destructive branch.
+    expect(probed, 'an absent pair is decided before any probe').toBe(0);
+    expect(tree.livenessCalls.length).toBe(0);
+    expect(tree.terminateCalls.length).toBe(0);
+    expect(spawns.length).toBe(0);
+    expect(lock.released).toBe(1);
+  });
+
+  test('a PRESENT pair whose endpoint is silent now reaches the tree instrument — a stated widening', async () => {
+    // **This arm asserts the OPPOSITE of what it did through Rev 46, and the change is real
+    // rather than a harness artifact.** Records exist and are well-formed; nothing is bound to
+    // the endpoint they name. Rev 46 released this as `endpoint_vanished` for the
+    // `unproven_peer` entrance; it now proceeds to the three-valued tree instrument.
+    //
+    // **Why the release could not be kept.** It was keyed on `request.trigger.status`, and the
+    // trigger records *why the client came*, not what is true under the lock. Keeping a
+    // trigger-keyed exception is what made the same observation mean two different things
+    // depending on the entrance — the shape both Stage-B audit lenses reached a defect
+    // through.
+    //
+    // **Why it is safe to widen, and the warrant is COMPOSITIONAL rather than local.** A
+    // present pair with a silent endpoint is no longer producible by a healthy supervisor:
+    // §4.4's typed `busy` refusal means a supervisor at its connection cap says so instead of
+    // being silent, and the lease-first retirement means a retiring one is not observable
+    // under the lock at all. What remains that can produce it is a supervisor that died
+    // without cleaning up, or one that is hung — which is precisely what DD-10 exists to
+    // repair. Delete either closure and this arm's expectation becomes a defect.
+    //
+    // **CP divergence, recorded not absorbed.** §4.11.3 states *"Only a proof failure under
+    // that stable snapshot enters destructive repair."* That sentence no longer describes the
+    // code: an `unreachable` observation against a present pair now does too. Rev 47 owes the
+    // amendment; this comment is the marker so the divergence is not discovered by a later
+    // reader as an unexplained contradiction.
     const { dir } = provision('arm-e-vanished');
 
     const lock = new RecordingLock();
@@ -1964,10 +2029,30 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
       { lock, probe: healthProbe, tree: tree.ops, election: electionDeps(lock, spawns) },
     );
 
-    // §4.11.3: "Only a proof failure under that stable snapshot enters destructive repair."
-    expect(outcome.status).toBe('endpoint_vanished');
-    expect(enteredRepair(outcome)).toBe(false);
-    expect(tree.livenessCalls.length).toBe(0);
+    // The tree instrument is consulted, and it — not the trigger — gates the destruction.
+    expect(tree.livenessCalls.length, 'the observation must reach the tree instrument').toBe(1);
+    expect(outcome.status).toBe('repaired');
+    expect(tree.terminateCalls.length).toBe(1);
+    expect(spawns.length, 'exactly one successor').toBe(1);
+    expect(lock.released).toBe(1);
+  });
+
+  test('CONFUSABLE NEGATIVE — the same silent endpoint, but an UNANSWERABLE tree, kills nothing', async () => {
+    // The widening above is gated by the tree instrument rather than licensed outright. Same
+    // trigger, same present pair, same silent endpoint — one field differs, and nothing dies.
+    const { dir } = provision('arm-e-vanished-unknown');
+
+    const lock = new RecordingLock();
+    const tree = recordingTree({ liveness: 'unavailable' });
+    const spawns: string[] = [];
+
+    const outcome = await monitor(
+      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu', triageContext: NO_DRAINING },
+      { lock, probe: healthProbe, tree: tree.ops, election: electionDeps(lock, spawns) },
+    );
+
+    expect(outcome.status).toBe('repair_incomplete');
+    if (outcome.status === 'repair_incomplete') expect(outcome.reason).toBe('liveness_unavailable');
     expect(tree.terminateCalls.length).toBe(0);
     expect(spawns.length).toBe(0);
     expect(lock.released).toBe(1);
