@@ -98,7 +98,22 @@ export const COMPARED_CORE_KEYS = [
   'tokenizerArtifactManifest', 'transformersVersion', 'truncation',
 ] as const;
 
-/** Published with READY, bound to vectors, **not** compared pre-flight (§3.5.1). */
+/**
+ * Published with READY, bound to vectors, **not** compared pre-flight (§3.5.1).
+ *
+ * Three resolutions, and the ordering between them is the contract:
+ *
+ *   - `load_resolved` — the artifact the process **actually mapped**, read from the OS loader's
+ *     own view after the model is loaded. This is the strongest claim and B1's obligation.
+ *   - `manifest_resolved` — the single manifest selection visible on disk. Honest, and weaker:
+ *     it identifies what *would* be chosen, not what was loaded.
+ *   - `not_applicable` — the observation was ambiguous or unavailable, with the reason recorded.
+ *
+ * **A manifest-selected artifact is NEVER relabelled as loaded identity** (§13.5.1). The two
+ * are separate members with separate names precisely so that a load-resolution failure degrades
+ * to a visibly weaker claim rather than to a stronger-looking one, and so a reader can tell
+ * which of the two they are holding without consulting prose.
+ */
 export type NativeInferenceBuild =
   | {
       readonly resolution: 'manifest_resolved';
@@ -109,7 +124,33 @@ export type NativeInferenceBuild =
       readonly arch: ArchName;
       readonly abi: number;
     }
-  | { readonly resolution: 'not_applicable'; readonly reason: 'ambiguous_manifest_resolution' };
+  | {
+      readonly resolution: 'load_resolved';
+      readonly package: 'onnxruntime-node';
+      readonly packageVersion: string;
+      /** The mapped NAPI binding, relative to the package root. Never an absolute path. */
+      readonly artifactRelativePath: string;
+      /** Size in bytes of the mapped binding — a weak byte-level identity, free to read. */
+      readonly artifactBytes: number;
+      /** The mapped native runtime library (`onnxruntime.dll` / `.so`), package-relative. */
+      readonly runtimeLibraryRelativePath: string;
+      readonly runtimeLibraryBytes: number;
+      /**
+       * Whether the loaded artifact is the one {@link resolveNativeInferenceBuild} selected.
+       *
+       * The cross-check is the point of publishing both: a `false` here is precisely the case
+       * the manifest observation cannot see — the runtime loaded something other than the
+       * unique on-disk selection — and it is recorded rather than reconciled away.
+       */
+      readonly manifestAgrees: boolean;
+      readonly os: OsName;
+      readonly arch: ArchName;
+      readonly abi: number;
+    }
+  | {
+      readonly resolution: 'not_applicable';
+      readonly reason: 'ambiguous_manifest_resolution' | 'loader_view_unavailable';
+    };
 
 /* ------------------------------------------------------------------------- */
 /* Provider / dtype binding                                                   */
@@ -144,6 +185,52 @@ export const PROFILE_BINDINGS: ReadonlyArray<{
   { executionProvider: 'cpu', dtype: 'q8', batchCompositionDependent: true },
   { executionProvider: 'webgpu', dtype: 'fp16', batchCompositionDependent: true },
 ];
+
+/**
+ * The model artifact closure each binding actually loads — **binding-dependent, and it has to
+ * be** (B1).
+ *
+ * `write/embedding.ts:357` selects the dtype from the device (`device === 'cpu' ? 'q8' :
+ * 'fp16'`), and Transformers resolves that to a different ONNX file: `onnx/model_quantized.onnx`
+ * for q8, `onnx/model_fp16.onnx` for fp16. Stage A hard-coded the quantized name in `worker.ts`
+ * because CPU/q8 was the only binding that ran.
+ *
+ * **On the GPU binding that constant was measurably wrong**, and wrong in the direction the
+ * compared core exists to prevent: a WebGPU/fp16 worker digested `model_quantized.onnx` — an
+ * artifact it never loads — and published no digest at all over `model_fp16.onnx`, the file
+ * that actually produces its vectors. Two peers with *different* fp16 models but the same
+ * quantized file would have compared equal and been admitted, which is precisely the
+ * single-file blindness §3.5.1's closure rule is written against: *"A single ONNX hash does not
+ * bind the tokenizer vocabulary, `config.json`, special-token maps, or external model data —
+ * each of which changes output while leaving a single-file digest unmoved."*
+ *
+ * Homed here beside {@link PROFILE_BINDINGS} for the same reason that table is single-sourced:
+ * the worker computes the digest and a client reconstructs it, and a closure held in two places
+ * drifts. It is a list of filenames, so it costs this client-safe module no new import.
+ *
+ * The tokenizer closure is deliberately **not** here: it is binding-independent, and putting it
+ * in a per-binding table would invite a future edit to make it vary when nothing about the
+ * tokenizer does.
+ */
+export const MODEL_CLOSURE_FOR_BINDING: ReadonlyMap<string, readonly string[]> = new Map([
+  ['cpu/q8', ['config.json', 'onnx/model_quantized.onnx']],
+  ['webgpu/fp16', ['config.json', 'onnx/model_fp16.onnx']],
+]);
+
+/**
+ * The model closure for a binding.
+ *
+ * @throws Error for an untabled binding — the same discipline as
+ *   {@link batchCompositionDependentFor}. Returning a default closure would digest one
+ *   binding's artifacts under another's name, which is worse than refusing.
+ */
+export function modelClosureFor(binding: ProfileBinding): readonly string[] {
+  const closure = MODEL_CLOSURE_FOR_BINDING.get(formatProfileBinding(binding));
+  if (closure === undefined) {
+    throw new Error(`no model closure for binding ${formatProfileBinding(binding)}`);
+  }
+  return closure;
+}
 
 function findBinding(provider: ExecutionProvider, dtype: Dtype) {
   return PROFILE_BINDINGS.find((b) => b.executionProvider === provider && b.dtype === dtype);
@@ -454,6 +541,172 @@ export function resolveNativeInferenceBuild(startDirectory: string): NativeInfer
     os,
     arch,
     abi: applicable[0]!.abi,
+  };
+}
+
+/* ------------------------------------------------------------------------- */
+/* LOAD-resolved native identity — B1 (§3.5.1 Stage-B obligation, §13.5.1)     */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The loader's own list of mapped shared objects, or `null` if this runtime will not give it.
+ *
+ * **`process.report.getReport()` — a runtime API, so this needs no new source surface and no
+ * governed import.** §3.5.1 requires `load_resolved` be established "through §7.2b's
+ * `worker.ts` / `execution-profile.ts` introspection pair, or stop and revise if that pair
+ * cannot observe it". It can: measured on Bun 1.3.14 (probe
+ * `stage-b/harness/b1/probe-load-resolved.ts`, run `b1gpu-20260905-013744`), `sharedObjects`
+ * goes from 38 entries before the governed import to **57** after a CPU/q8 load and **83**
+ * after a WebGPU/fp16 load, with `onnxruntime_binding.node` and `onnxruntime.dll` present only
+ * in the after-set.
+ *
+ * That before/after pairing is the **calibration**, and it is why this is a load observation
+ * rather than a restatement of the filesystem: an instrument returning the same set both times
+ * would be reading something static, and its agreement with the manifest would be vacuous. The
+ * probe also carries a negative needle that must never match, so the matcher is not
+ * always-true. `process.moduleLoadList` and `require.cache` were measured **unavailable** under
+ * this runtime (0 entries, absent) and are deliberately not used as substitutes — a neighbouring
+ * measurement published under this name would be exactly the relabelling §13.5.1 forbids.
+ */
+function loadedSharedObjects(): string[] | null {
+  try {
+    const report = (process as unknown as { report?: { getReport?: () => unknown } }).report;
+    if (report === undefined || typeof report.getReport !== 'function') return null;
+    const raw = report.getReport();
+    const parsed = (typeof raw === 'string' ? JSON.parse(raw) : raw) as { sharedObjects?: unknown };
+    const objects = parsed.sharedObjects;
+    if (!Array.isArray(objects)) return null;
+    const strings = objects.filter((o): o is string => typeof o === 'string');
+    return strings.length === 0 ? null : strings;
+  } catch {
+    return null;
+  }
+}
+
+/** The one mapped path whose basename matches, or `null` unless there is exactly one. */
+function uniqueMappedPath(objects: readonly string[], basename: string): string | null {
+  const lowered = basename.toLowerCase();
+  // The loader can list one module more than once; distinct PATHS are what constitute
+  // ambiguity, so de-duplicate before counting. (Measured: the binding appears twice.)
+  const hits = [...new Set(
+    objects.filter((o) => o.toLowerCase().endsWith(`${sep}${lowered}`) || o.toLowerCase().endsWith(`/${lowered}`)),
+  )];
+  return hits.length === 1 ? hits[0]! : null;
+}
+
+/**
+ * Relative to the **onnxruntime-node package root**, POSIX-separated — never an absolute
+ * private path (§3.5.1).
+ *
+ * **The root is the ORT package, not the SAMS package, and getting that wrong made the
+ * cross-check meaningless.** `resolveNativeInferenceBuild` composes its
+ * `artifactRelativePath` as `bin/napi-v<abi>/<platform>/<arch>/onnxruntime_binding.node` —
+ * relative to the ORT package. A first version of this function relativised against the SAMS
+ * package root instead, yielding
+ * `node_modules/onnxruntime-node/bin/napi-v6/win32/x64/onnxruntime_binding.node`, so
+ * `manifestAgrees` compared two strings that describe the same file from different roots and
+ * could never be equal. Measured `false` on BOTH bindings — an instrument that discriminates
+ * (it is not vacuously true) but is aimed at the wrong proposition, which is the failure mode
+ * a calibration control does not catch because control and measurement share the defect.
+ *
+ * Anchoring on the `node_modules/onnxruntime-node/` segment rather than on a caller-supplied
+ * root is what makes the two observations commensurable by construction: both now name the
+ * artifact the same way, so equality means agreement rather than coincidence of formatting.
+ */
+function ortPackageRelative(absolute: string): string | null {
+  const normalized = absolute.split(sep).join(posix.sep);
+  const marker = 'node_modules/onnxruntime-node/';
+  const at = normalized.toLowerCase().lastIndexOf(marker);
+  if (at < 0) return null;
+  const rel = normalized.slice(at + marker.length);
+  return rel.length === 0 ? null : rel;
+}
+
+function fileBytes(path: string): number | null {
+  try {
+    const s = statSync(path);
+    return s.isFile() ? s.size : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Establish which native bytes the runtime **actually loaded**, or say honestly that it could
+ * not be established.
+ *
+ * This is the Stage-B obligation `resolveNativeInferenceBuild`'s note defers: *"This identifies
+ * the single manifest selection visible on disk. It does not establish which native bytes the
+ * runtime actually loaded — `load_resolved` is deferred to Stage B."*
+ *
+ * **It must be called AFTER the model has loaded.** Before the governed import the loader has
+ * mapped no ORT at all, so an early call yields `not_applicable`, not a wrong answer — the
+ * failure direction is the safe one, and `worker.ts` calls it after warmup.
+ *
+ * **Ambiguity is not a guess**, exactly as on the manifest path: more than one distinct mapped
+ * binding, a path outside the package root, or an unreadable size all yield `not_applicable`
+ * rather than a chosen candidate.
+ *
+ * **Takes no package root.** Paths are anchored on the `node_modules/onnxruntime-node/` segment
+ * inside the mapped path itself (see {@link ortPackageRelative}), which is what makes the
+ * result directly comparable to the manifest observation rather than merely similar to it.
+ *
+ * @param manifest the manifest observation to cross-check against
+ */
+export function resolveLoadedNativeInferenceBuild(
+  manifest: NativeInferenceBuild,
+): NativeInferenceBuild {
+  const unavailable: NativeInferenceBuild = {
+    resolution: 'not_applicable', reason: 'loader_view_unavailable',
+  };
+
+  const objects = loadedSharedObjects();
+  if (objects === null) return unavailable;
+
+  const bindingAbs = uniqueMappedPath(objects, 'onnxruntime_binding.node');
+  if (bindingAbs === null) return unavailable;
+
+  // The platform's native runtime library, alongside the binding.
+  const libraryName = process.platform === 'win32' ? 'onnxruntime.dll'
+    : process.platform === 'darwin' ? 'libonnxruntime.dylib' : 'libonnxruntime.so';
+  const libraryAbs = uniqueMappedPath(objects, libraryName);
+  if (libraryAbs === null) return unavailable;
+
+  const artifactRelativePath = ortPackageRelative(bindingAbs);
+  const runtimeLibraryRelativePath = ortPackageRelative(libraryAbs);
+  if (artifactRelativePath === null || runtimeLibraryRelativePath === null) return unavailable;
+
+  const artifactBytes = fileBytes(bindingAbs);
+  const runtimeLibraryBytes = fileBytes(libraryAbs);
+  if (artifactBytes === null || runtimeLibraryBytes === null) return unavailable;
+
+  const os = osNameFor();
+  const arch = archNameFor();
+  if (os === null || arch === null) return unavailable;
+
+  // The ABI and version come from the manifest observation, which is the only place they are
+  // stated. If the manifest could not resolve, the loaded identity is still reported — with
+  // `manifestAgrees: false`, because no agreement was established, not because one was refuted.
+  const manifestResolved = manifest.resolution === 'manifest_resolved' ? manifest : null;
+  const abiMatch = /napi-v(\d+)/.exec(artifactRelativePath);
+  const abi = manifestResolved?.abi ?? (abiMatch === null ? null : Number(abiMatch[1]));
+  if (abi === null || !Number.isInteger(abi)) return unavailable;
+
+  return {
+    resolution: 'load_resolved',
+    package: 'onnxruntime-node',
+    packageVersion: manifestResolved?.packageVersion ?? 'unknown',
+    artifactRelativePath,
+    artifactBytes,
+    runtimeLibraryRelativePath,
+    runtimeLibraryBytes,
+    // Exact string equality against the manifest's own relative path. A mismatch is the case
+    // the manifest observation structurally cannot see, and it is published rather than healed.
+    manifestAgrees: manifestResolved !== null
+      && manifestResolved.artifactRelativePath === artifactRelativePath,
+    os,
+    arch,
+    abi,
   };
 }
 

@@ -109,9 +109,11 @@ import {
   buildComparedCore,
   canonicalComparedCore,
   closureDigest,
+  modelClosureFor,
   parseProfileBinding,
   readDependencyVersion,
   readHostLogicalProcessors,
+  resolveLoadedNativeInferenceBuild,
   resolveNativeInferenceBuild,
   archNameFor,
   osNameFor,
@@ -131,7 +133,12 @@ import { getEmbeddingRealmGuard } from '../../write/embedding-process-guard.js';
 /* ------------------------------------------------------------------------- */
 
 const MODEL_ID = 'nomic-ai/nomic-embed-text-v1.5';
-const MODEL_CLOSURE = ['config.json', 'onnx/model_quantized.onnx'];
+/**
+ * The model closure is **per binding** and lives in `execution-profile.ts` — see
+ * {@link modelClosureFor}. Stage A's literal `['config.json', 'onnx/model_quantized.onnx']`
+ * here was correct only for CPU/q8 and silently wrong for WebGPU/fp16, which loads
+ * `onnx/model_fp16.onnx`.
+ */
 const TOKENIZER_CLOSURE = ['tokenizer.json', 'tokenizer_config.json'];
 
 /**
@@ -655,7 +662,11 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
 
     const profile = buildComparedCore({
       model: activeProvider.modelId,
-      modelArtifactManifest: closureDigest(artifactBase, MODEL_CLOSURE),
+      // **Per binding, not a literal** — B1. `modelClosureFor` throws on an untabled binding,
+      // so this cannot digest one binding's artifacts under another's name; and because the
+      // requested binding is what selects the closure, a WebGPU/fp16 worker now digests the
+      // fp16 ONNX it actually loads rather than the quantized file it never opens.
+      modelArtifactManifest: closureDigest(artifactBase, modelClosureFor(requested)),
       tokenizerArtifactManifest: closureDigest(artifactBase, TOKENIZER_CLOSURE),
       queryPrefix: 'search_query: ',
       documentPrefix: 'search_document: ',
@@ -713,12 +724,30 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     canonicalProfile = canonicalComparedCore(profile);
     provider = activeProvider;
 
+    // §3.5.1 / §13.5.1: `nativeInferenceBuild` is **load-resolved** — the native bytes this
+    // process actually mapped — with the manifest observation as its cross-check.
+    //
+    // Read HERE, after the governed import and warmup, because that is the only point at which
+    // the loader has anything to report: called earlier it would truthfully find no ORT mapped
+    // and degrade, which is the safe direction but not the measurement.
+    //
+    // **Degradation is to the weaker LABEL, never to a stronger-looking one.** If the loader
+    // view is unavailable this publishes the `manifest_resolved` observation under its own
+    // name, so a reader can always tell which claim they hold; §13.5.1 forbids relabelling a
+    // manifest selection as loaded identity, and the two are distinct union members precisely
+    // so that rule is enforced by the type rather than by prose.
+    const manifestBuild = resolveNativeInferenceBuild(packageRoot);
+    const loadedBuild = resolveLoadedNativeInferenceBuild(manifestBuild);
+    const nativeInferenceBuild = loadedBuild.resolution === 'load_resolved'
+      ? loadedBuild
+      : manifestBuild;
+
     const ready: WorkerReadyFrame = {
       status: WORKER_READY_STATUS,
       executionProfile: profile,
       canonicalProfile,
       runtimeFacts: {
-        nativeInferenceBuild: resolveNativeInferenceBuild(packageRoot),
+        nativeInferenceBuild,
         hostLogicalProcessors,
       },
     };

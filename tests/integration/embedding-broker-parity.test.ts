@@ -300,18 +300,46 @@ describe('CP-063 A1 — attribution preconditions', () => {
     console.error(`\n[CP-063 §3.5.1 v2 CANONICAL COMPARED CORE]\n${canonical}\n[length=${Buffer.byteLength(canonical, 'utf8')} bytes]\n[digest=${comparedCoreDigest(core)}]\n`);
   });
 
-  test.skipIf(!RUNNABLE)('nativeInferenceBuild is manifest_resolved, or explicitly ambiguous', () => {
+  test.skipIf(!RUNNABLE)('nativeInferenceBuild is LOAD-resolved (B1), or degrades to a weaker LABEL', () => {
+    // **The assertion this replaces forbade what B1 owes.** It read
+    // `expect(['manifest_resolved','not_applicable']).toContain(fact.resolution)` under the
+    // comment *"Stage A makes NO load-resolved claim (§13.3)"* — correct for Stage A, and a
+    // guard that would now fail on a worker meeting §13.5.1's requirement that
+    // `nativeInferenceBuild` BE load-resolved. Flipping it is the B1 change.
     const fact = M!.ready.runtimeFacts.nativeInferenceBuild;
-    if (fact.resolution === 'manifest_resolved') {
+
+    // The common invariant, whichever resolution was reached: no absolute private path.
+    if (fact.resolution !== 'not_applicable') {
       expect(fact.package).toBe('onnxruntime-node');
-      expect(fact.packageVersion).toMatch(/^\d+\.\d+\.\d+/);
       expect(fact.artifactRelativePath).toContain('onnxruntime_binding.node');
-      expect(fact.artifactRelativePath).not.toContain(':'); // no absolute private path
-    } else {
-      expect(fact.reason).toBe('ambiguous_manifest_resolution');
+      expect(fact.artifactRelativePath).not.toContain(':');
+      expect(fact.artifactRelativePath.startsWith('bin/napi-v')).toBe(true);
     }
-    // Stage A makes NO load-resolved claim (§13.3).
-    expect(['manifest_resolved', 'not_applicable']).toContain(fact.resolution);
+
+    if (fact.resolution === 'load_resolved') {
+      // What the loader actually mapped, cross-checked against the manifest selection.
+      expect(fact.packageVersion).toMatch(/^\d+\.\d+\.\d+/);
+      expect(fact.abi).toBeGreaterThan(0);
+      expect(fact.artifactBytes).toBeGreaterThan(0);
+      expect(fact.runtimeLibraryRelativePath.length).toBeGreaterThan(0);
+      expect(fact.runtimeLibraryBytes).toBeGreaterThan(0);
+      expect(fact.runtimeLibraryRelativePath).not.toContain(':');
+      // The two independent observations agree. A `false` here is a real finding — the runtime
+      // loaded something other than the unique on-disk selection — so it is asserted rather
+      // than merely reported, and a failure names that divergence.
+      expect(fact.manifestAgrees).toBe(true);
+    } else if (fact.resolution === 'manifest_resolved') {
+      // The honest degraded claim. Permitted, and visibly weaker — §13.5.1 forbids relabelling
+      // a manifest selection as loaded identity, so this branch must stay reachable and named.
+      expect(fact.packageVersion).toMatch(/^\d+\.\d+\.\d+/);
+    } else {
+      expect(['ambiguous_manifest_resolution', 'loader_view_unavailable']).toContain(fact.reason);
+    }
+
+    // Announce which claim this run actually established, so a reader of the record can tell a
+    // load-resolved run from a degraded one without re-deriving it.
+    // eslint-disable-next-line no-console
+    console.error(`[cp063 B1] nativeInferenceBuild.resolution = ${fact.resolution}`);
   });
 });
 

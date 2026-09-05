@@ -240,12 +240,33 @@ export const EXIT_SUPERVISOR_FATAL = 75;
  *
  * ## Absence refuses; it never defaults
  *
- * `webgpu/fp16` is **deliberately absent** and {@link batchTimeoutMs} throws for it. A GPU
- * entry can only come from B1's GPU arm, and no GPU has been touched anywhere in this
- * program. A default here — the incumbent's affine value, or the CPU number — would be a
- * fabricated measurement wearing a constant's clothes, and it would fail in the one direction
- * that matters: fp16 on a GPU is *faster*, so a CPU-derived bound would look safe while
- * silently asserting a cost nobody measured.
+ * A binding with no row here makes {@link batchTimeoutMs} throw. A default — the incumbent's
+ * affine value, or a neighbouring binding's number — would be a fabricated measurement wearing
+ * a constant's clothes, and it would fail in the one direction that matters: fp16 on a GPU is
+ * *faster*, so a CPU-derived bound would look safe while silently asserting a cost nobody
+ * measured. That is now measured rather than predicted — see the `webgpu/fp16` row.
+ *
+ * ## The `webgpu/fp16` row — B1's GPU measurement
+ *
+ * Run `b1gpu-20260905-013744`, the same method as the CPU row through the real `worker.ts` on
+ * WebGPU/fp16: 4 text lengths × 4 batch sizes × 3 repeats, medians. At **2,048 characters** —
+ * §4.5's per-item ceiling — the median per-item cost was **38.00 ms at N=1**, 25.38 at N=8,
+ * 24.78 at N=32 and 25.34 at N=128. The pinned value is the maximum across N, as on CPU.
+ *
+ * **The scalar corner dominates on GPU, and that inverts the CPU shape.** On CPU the cost rose
+ * with N (246.6 → 298.9); here it *falls* after N=1, because a GPU dispatch has a fixed
+ * per-call cost that a batch amortizes. Taking the max across N therefore pins the N=1 corner
+ * rather than the N=128 one. Keeping "max across N" identical to the CPU row is deliberate: it
+ * is the same estimator, so the two numbers stay comparable rather than each being derived its
+ * own way.
+ *
+ * **Length still dominates batch size**, as on CPU: at 64 characters the same measurement reads
+ * 1.70–23.00 ms/item against 24.78–38.00 at 2,048. The affine formula keyed to N alone could
+ * express neither machine.
+ *
+ * At 38 against CPU's 300 this binding is ~8× cheaper per item, which is why inheriting the CPU
+ * number would not have been merely imprecise — it would have asserted an 8× overstatement as a
+ * measurement.
  */
 export interface ProfileBatchCost {
   /** Median per-item milliseconds at §4.5's 2,048-character ceiling, rounded up. */
@@ -266,6 +287,10 @@ export const PROFILE_BATCH_COST: ReadonlyMap<string, ProfileBatchCost> = new Map
   ['cpu/q8', {
     perItemMs: 300,
     provenance: 'B5 run b5-cpu-20260904-070724; median of 3 at 2048 chars, max over N (298.9)',
+  }],
+  ['webgpu/fp16', {
+    perItemMs: 38,
+    provenance: 'B1 run b1gpu-20260905-013744; median of 3 at 2048 chars, max over N (38.00 at N=1)',
   }],
 ]);
 
@@ -526,17 +551,39 @@ export function backgroundBudgetMs(
  * kind, class and legal item count on the one measured binding.
  *
  * `foreground` dominates `background` for every kind because it adds a positive term, and
- * `document_batch` at {@link EMBEDDING_MAX_BATCH_SIZE} dominates the scalars, so the maximum
- * is one expression rather than a search. It is written as the explicit maximum anyway: when
- * B1's GPU arm adds a second binding the shape has to hold without re-reasoning.
+ * `document_batch` at {@link EMBEDDING_MAX_BATCH_SIZE} dominates the scalars, so per binding
+ * the maximum is one expression rather than a search. It is written as the explicit maximum
+ * anyway, so the shape holds without re-reasoning.
+ *
+ * ## Now a maximum over EVERY measured binding — B1
+ *
+ * The prior revision evaluated CPU/q8 explicitly and recorded why, together with the condition
+ * that retires that choice: *"When B1's GPU arm adds `webgpu/fp16` this must become the maximum
+ * over every measured binding — a supervisor does not know which profile its worker will run
+ * until READY, so the bound has to cover the slowest."* B1 measured that binding, so this is
+ * that change.
+ *
+ * **The value does not move, and that is a result rather than a reason to skip the change.**
+ * WebGPU/fp16's `document_batch(128)` foreground budget is 11,120 ms against CPU/q8's 74,000,
+ * so CPU/q8 still dominates and {@link CONSERVATIVE_CLASSIFICATION_BOUND_MS} stays 194,000. What
+ * changes is that the bound is now *derived from the table* rather than from one binding chosen
+ * when the table had one row: a future binding slower than CPU/q8 raises this automatically,
+ * where the old expression would have silently kept covering only CPU.
+ *
+ * Iterating {@link PROFILE_BATCH_COST} rather than a hand-written list is what makes "every
+ * measured binding" true by construction — a row added without touching this line is still
+ * covered, and a binding with no row cannot reach here at all because it has no cost to
+ * evaluate.
  *
  * Distinct from {@link REMAINING_BUDGET_MAX_MS}, which is what *any* peer may assert. This is
  * what we assert.
  */
 export const LARGEST_CLIENT_WIRE_BUDGET_MS = Math.max(
-  foregroundBudgetMs('query', 1, CPU_Q8_BINDING),
-  foregroundBudgetMs('document', 1, CPU_Q8_BINDING),
-  foregroundBudgetMs('document_batch', EMBEDDING_MAX_BATCH_SIZE, CPU_Q8_BINDING),
+  ...[...PROFILE_BATCH_COST.keys()].flatMap((binding) => [
+    foregroundBudgetMs('query', 1, binding),
+    foregroundBudgetMs('document', 1, binding),
+    foregroundBudgetMs('document_batch', EMBEDDING_MAX_BATCH_SIZE, binding),
+  ]),
 );
 
 /* ------------------------------------------------------------------------- */
@@ -590,11 +637,17 @@ export const LARGEST_CLIENT_WIRE_BUDGET_MS = Math.max(
  * CPU/q8 genuinely takes ~38 s of native inference; under the old 126,000 ms bound that work
  * was safe only because the *client* had already given up on it at 6,000 ms.
  *
- * **CPU/q8 explicitly, not a maximum over the table**, because the table has one entry. When
- * B1's GPU arm adds `webgpu/fp16` this must become the maximum over every measured binding —
- * a supervisor does not know which profile its worker will run until READY, so the bound has
- * to cover the slowest. Recorded here rather than pre-built, because a `max` over a one-entry
- * map is a mechanism with no second case to justify it (§15.0).
+ * **A maximum over every measured binding as of B1** — the table now has two entries, which is
+ * the second case §15.0 required before the mechanism was warranted. A supervisor does not know
+ * which profile its worker will run until READY, so the bound has to cover the slowest.
+ * {@link LARGEST_CLIENT_WIRE_BUDGET_MS} iterates {@link PROFILE_BATCH_COST} to get that.
+ *
+ * **B1 did not move this number, and the check is worth stating rather than assuming.**
+ * WebGPU/fp16 is ~8× cheaper per item than CPU/q8 (38 against 300), so its largest wire budget
+ * is 11,120 ms against CPU/q8's 74,000; the maximum is unchanged and this bound stays 194,000.
+ * §4.10 requires the value be *re-derived* rather than copied whenever a profile-cost row
+ * changes, and that is what happened here — the derivation was re-evaluated over the enlarged
+ * table and returned the same number, which is a different thing from leaving it alone.
  *
  * `EMBEDDING_INIT_UNAVAILABLE_MS` is deliberately **absent** from the maximum: §4.10 and
  * CP-062 §6.15 make it a *notification* deadline that never cancels the operation it
