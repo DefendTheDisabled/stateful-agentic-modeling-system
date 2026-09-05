@@ -835,6 +835,41 @@ export const TREE_DEATH_VERIFICATION_MS = 60_000;
  */
 export const TREE_DEATH_VERIFICATION_POLL_MS = 25;
 
+/**
+ * PROVISIONAL (§4.10, DD-10). How long a client must observe an UNBROKEN `draining` on one
+ * generation before that generation counts as **stuck** rather than inside its window.
+ *
+ * ## Derived from the longest LEGITIMATE `draining`, not chosen for convenience
+ *
+ * §4.10 is explicit that *"the custody-deadline `draining` state is a window, not a permanent
+ * condition. It begins when that deadline fires and ends when worker-tree termination returns
+ * with verified death."* So the bound must exceed every window a healthy supervisor can
+ * legitimately sit in, or the DD-10 actor repairs supervisors that are working correctly:
+ *
+ *   - **Custody-deadline termination.** The supervisor terminates the worker tree and waits
+ *     for verified death, bounded by {@link TREE_DEATH_VERIFICATION_MS}. That is the longest
+ *     legitimate window, and it is the term this value is built from.
+ *   - **Idle shutdown (§4.9).** Also announces `draining`, but ends with the process exiting —
+ *     after which the endpoint vanishes and the peer stops answering health at all. It
+ *     therefore leaves this path by a different door and cannot accumulate here.
+ *
+ * `SUPERVISOR_CUSTODY_DEADLINE_MS` is deliberately **not** a term. That deadline governs when
+ * `draining` *begins*; a client cannot observe it, because it only ever sees `draining`
+ * already in progress. Adding it would have made the bound ~4 minutes for no stated reason —
+ * a number large enough to look safe while meaning nothing.
+ *
+ * The grace is margin for observation, not mechanism: a client polls at its own cadence and
+ * its first sighting is necessarily later than the supervisor's transition, so the measured
+ * elapsed time understates the true one. Erring long is the safe direction — a late repair
+ * costs one more failed call, an early one kills a live tree mid-termination.
+ *
+ * **What would change it.** A measured distribution of real termination-to-verified-death
+ * times (B2/B5). If those are tight, `TREE_DEATH_VERIFICATION_MS` comes down and this follows
+ * it; the value moves on measurement, never because an arm wants to run faster. An arm that
+ * needs a shorter bound injects one — see `TriageContext.stuckDrainingAfterMs`.
+ */
+export const STUCK_DRAINING_AFTER_MS = TREE_DEATH_VERIFICATION_MS + 15_000;
+
 /** PROVISIONAL (§4.11.5). Windowed cross-generation failure bound: how many unclean
  *  generations within {@link CROSS_GENERATION_FAILURE_WINDOW_MS} stop clients electing. */
 export const CROSS_GENERATION_FAILURE_THRESHOLD = 5;

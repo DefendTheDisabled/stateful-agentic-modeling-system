@@ -82,7 +82,7 @@ import {
   parseHandshakeServerProof,
   parseHealthObject,
 } from '../../src/embedding/broker/protocol.js';
-import { enteredRepair, monitor, triage, type MonitorTreeOps } from '../../src/embedding/broker/monitor.js';
+import { enteredRepair, monitor, triage, type MonitorTreeOps, type TriageContext } from '../../src/embedding/broker/monitor.js';
 import type { ProbeOutcome } from '../../src/embedding/broker/discovery.js';
 import type { ElectionLock, LockHandle } from '../../src/embedding/broker/election.js';
 import { refusingLiveness } from '../fixtures/broker-liveness-fixtures.js';
@@ -1731,6 +1731,19 @@ const DRAINING_HEALTH = {
   singletonScope: null,
 };
 
+const STARTING_HEALTH = { ...DRAINING_HEALTH, state: 'starting' as const };
+
+/** §4.10's stuck-`draining` bound, small enough to cross deliberately in an arm. */
+const STUCK_AFTER_MS = 1_000;
+
+/**
+ * The triage context for arms whose trigger is `unproven_peer`, where the duration
+ * discriminator does not apply. `drainingForMs: null` fails closed — the correct default for
+ * a caller that tracks no window — so an arm cannot reach repair through this constant by
+ * accident.
+ */
+const NO_DRAINING: TriageContext = { drainingForMs: null, stuckDrainingAfterMs: STUCK_AFTER_MS };
+
 describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () => {
   test('a healthy POST-rotation supervisor is proven under the lock and NOT repaired', async () => {
     // The PRE-rotation pair - what the client held. Nothing is ever bound to it.
@@ -1768,6 +1781,7 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
         trigger: { status: 'unproven_peer', detail: 'client held the pre-rotation pair' },
         lockWaitMs: 500,
         executionProvider: 'cpu',
+        triageContext: NO_DRAINING,
       },
       { lock, probe: healthProbe, tree: tree.ops, election: electionDeps(lock, spawns) },
     );
@@ -1838,6 +1852,7 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
         trigger: { status: 'unproven_peer', detail: 'squatter' },
         lockWaitMs: 500,
         executionProvider: 'cpu',
+        triageContext: NO_DRAINING,
       },
       { lock, probe: healthProbe, tree: tree.ops, election: electionDeps(lock, spawns) },
     );
@@ -1880,6 +1895,7 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
         trigger: { status: 'unproven_peer', detail: 'silent peer' },
         lockWaitMs: 500,
         executionProvider: 'cpu',
+        triageContext: NO_DRAINING,
       },
       { lock, probe: healthProbe, tree: tree.ops, election: electionDeps(lock, spawns) },
     );
@@ -1902,7 +1918,7 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
     const spawns: string[] = [];
 
     const outcome = await monitor(
-      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu' },
+      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu', triageContext: NO_DRAINING },
       { lock, probe: healthProbe, tree: tree.ops, election: electionDeps(lock, spawns) },
     );
 
@@ -1925,7 +1941,7 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
     const spawns: string[] = [];
 
     const outcome = await monitor(
-      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu' },
+      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu', triageContext: NO_DRAINING },
       { lock, probe: healthProbe, tree: tree.ops, election: electionDeps(lock, spawns) },
     );
 
@@ -1944,7 +1960,7 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
     const spawns: string[] = [];
 
     const outcome = await monitor(
-      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu' },
+      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu', triageContext: NO_DRAINING },
       { lock, probe: healthProbe, tree: tree.ops, election: electionDeps(lock, spawns) },
     );
 
@@ -1969,6 +1985,7 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
         trigger: { status: 'not_ready', health: DRAINING_HEALTH },
         lockWaitMs: 500,
         executionProvider: 'cpu',
+        triageContext: NO_DRAINING,
       },
       {
         lock,
@@ -1978,18 +1995,150 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
       },
     );
 
-    expect(outcome).toEqual({ status: 'not_applicable', reason: 'peer_proven_responsive' });
+    // Stage B refuses this with a MORE SPECIFIC reason than `peer_proven_responsive`: the peer
+    // is `draining`, and with no duration signal the window has not been shown to be stuck.
+    // The property this arm exists for — §4.11.4's *"a mutually proven, responsive endpoint is
+    // not repaired by a monitor"*, decided before any lock — is unchanged and still asserted
+    // by the three counters below.
+    expect(outcome).toEqual({ status: 'not_applicable', reason: 'draining_within_window' });
     expect(lock.acquired, 'triage must refuse before the lock').toBe(0);
     expect(probed).toBe(0);
     expect(tree.livenessCalls.length).toBe(0);
   });
 
-  test('triage is exhaustive, and ONLY `unproven_peer` is repair-eligible', () => {
-    expect(triage({ status: 'unproven_peer', detail: 'x' })).toBeNull();
-    expect(triage({ status: 'not_ready', health: DRAINING_HEALTH })).toBe('peer_proven_responsive');
-    expect(triage({ status: 'endpoint_unreachable', detail: 'x' })).toBe('endpoint_unreachable');
-    expect(triage({ status: 'no_supervisor' })).toBe('no_supervisor');
-    expect(triage({ status: 'records_unusable', detail: 'x' })).toBe('records_unusable');
+  test('triage: the Stage-B repair-eligible set, and what stays refused', () => {
+    const stuck: TriageContext = { drainingForMs: STUCK_AFTER_MS, stuckDrainingAfterMs: STUCK_AFTER_MS };
+    const inWindow: TriageContext = { drainingForMs: STUCK_AFTER_MS - 1, stuckDrainingAfterMs: STUCK_AFTER_MS };
+
+    // ---- eligible ----------------------------------------------------------------------
+    expect(triage({ status: 'unproven_peer', detail: 'x' }, NO_DRAINING)).toBeNull();
+    // NEW (DD-10). §4.3 excludes this from auto-start precisely so it lands here; Stage A
+    // refused it in BOTH places, so records naming a dead endpoint reached no path at all.
+    expect(triage({ status: 'endpoint_unreachable', detail: 'x' }, NO_DRAINING)).toBeNull();
+    // NEW (DD-10). `draining` past the custody deadline + grace is the wedged/unverified case.
+    expect(triage({ status: 'not_ready', health: DRAINING_HEALTH }, stuck)).toBeNull();
+
+    // ---- refused, and each for its own reason -------------------------------------------
+    // The SAME trigger one millisecond inside the window. This pair is the discriminator: an
+    // implementation that admitted `draining` on the status alone would pass the line above
+    // and fail here, and one that never admitted it would fail the line above.
+    expect(triage({ status: 'not_ready', health: DRAINING_HEALTH }, inWindow)).toBe('draining_within_window');
+    // FAIL CLOSED: no duration signal is not a fresh window, it is no evidence.
+    expect(triage({ status: 'not_ready', health: DRAINING_HEALTH }, NO_DRAINING)).toBe('draining_within_window');
+    // A supervisor loading a 137 MB model is not a repair candidate at any elapsed time —
+    // `stuck` is passed deliberately to show the clock does NOT open this door.
+    expect(triage({ status: 'not_ready', health: STARTING_HEALTH }, stuck)).toBe('supervisor_starting');
+    expect(triage({ status: 'no_supervisor' }, stuck)).toBe('no_supervisor');
+    expect(triage({ status: 'records_unusable', detail: 'x' }, stuck)).toBe('records_unusable');
+  });
+
+  /* --------------------------------------------------------------------- */
+  /* 4.11.3 M-3 - two consecutive under-lock failures, unchanged pair       */
+  /* --------------------------------------------------------------------- */
+
+  /**
+   * Freeze row 10 keeps this discriminator REQUIRED because its literal foreign-principal arm
+   * is unmeasured: no foreign account was available, so the probe established only that the
+   * live pipe DACL gates same-name instance creation on this host.
+   *
+   * The hazard is that a squatter winning the NPFS name race answers, fails proof, and looks
+   * exactly like a dead supervisor - so repairing on ONE observation terminates the healthy
+   * tree the squatter is shadowing.
+   *
+   * `sleep` is injected as a no-op so the arms drive the SEQUENCE without spending the real
+   * 250 ms gap; the gap's own value is a constant, not a behaviour under test here.
+   */
+  const scriptedProbe = (outcomes: readonly ProbeOutcome[]): {
+    probe: (e: string, t: Uint8Array) => Promise<ProbeOutcome>;
+    calls: () => number;
+  } => {
+    let i = 0;
+    return {
+      calls: () => i,
+      probe: async () => {
+        const out = outcomes[Math.min(i, outcomes.length - 1)]!;
+        i += 1;
+        return out;
+      },
+    };
+  };
+
+  const FAILED: ProbeOutcome = { status: 'proof_failed', detail: 'no proof' };
+  const noSleep = async (): Promise<void> => { /* the gap is not under test here */ };
+
+  test('M-3: termination requires TWO consecutive failures - the probe runs exactly twice', async () => {
+    const { dir } = provision('m3-two-probes');
+    const lock = new RecordingLock();
+    const tree = recordingTree();
+    const spawns: string[] = [];
+    const scripted = scriptedProbe([FAILED, FAILED]);
+
+    const outcome = await monitor(
+      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu', triageContext: NO_DRAINING },
+      { lock, probe: scripted.probe, tree: tree.ops, election: electionDeps(lock, spawns), sleep: noSleep },
+    );
+
+    expect(outcome.status).toBe('repaired');
+    // THE DISCRIMINATING OBSERVATION. Every pre-existing repair arm passes whether the monitor
+    // probes once or twice, because a probe that fails, fails both times - so none of them is
+    // evidence that M-3 took effect. This count is.
+    expect(scripted.calls()).toBe(2);
+    expect(tree.terminateCalls.length).toBe(1);
+    expect(lock.acquired).toBe(1);
+    expect(lock.released).toBe(1);
+  });
+
+  test('M-3 CONFUSABLE NEGATIVE: one failure then a PROOF is stale records, and kills nothing', async () => {
+    const { dir } = provision('m3-one-then-proof');
+    const lock = new RecordingLock();
+    const tree = recordingTree();
+    const spawns: string[] = [];
+    const scripted = scriptedProbe([FAILED, { status: 'not_ready', health: DRAINING_HEALTH }]);
+
+    const outcome = await monitor(
+      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu', triageContext: NO_DRAINING },
+      { lock, probe: scripted.probe, tree: tree.ops, election: electionDeps(lock, spawns), sleep: noSleep },
+    );
+
+    // The peer proved itself on the second look: the first failure was transient, and a
+    // monitor that terminated on it would have killed a live supervisor.
+    expect(outcome.status).toBe('stale_records');
+    expect(scripted.calls()).toBe(2);
+    expect(tree.terminateCalls).toEqual([]);
+    expect(tree.livenessCalls).toEqual([]);
+    expect(spawns).toEqual([]);
+    expect(lock.released).toBe(1);
+  });
+
+  test('M-3: a pair that ROTATES between the two probes is not repaired', async () => {
+    const { dir } = provision('m3-rotated');
+    const lock = new RecordingLock();
+    const tree = recordingTree();
+    const spawns: string[] = [];
+
+    // Rotate the generation from inside the FIRST probe, which is the one window that lands
+    // between the two paired reads. 13.5.2: confounding benign rotation with squatting is a
+    // stop condition, not a tuning matter.
+    let probes = 0;
+    const probe = async (): Promise<ProbeOutcome> => {
+      probes += 1;
+      if (probes === 1) {
+        writeToken(dir, generateToken());
+        writeEndpoint(dir, freshEndpointName(dir));
+      }
+      return FAILED;
+    };
+
+    const outcome = await monitor(
+      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu', triageContext: NO_DRAINING },
+      { lock, probe, tree: tree.ops, election: electionDeps(lock, spawns), sleep: noSleep },
+    );
+
+    expect(outcome.status).toBe('pair_rotated');
+    expect(probes).toBe(2);
+    expect(tree.terminateCalls).toEqual([]);
+    expect(spawns).toEqual([]);
+    expect(lock.released).toBe(1);
   });
 
   test('a client that cannot obtain the lock declines rather than acting', async () => {
@@ -2006,6 +2155,7 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
         trigger: { status: 'unproven_peer', detail: 'x' },
         lockWaitMs: 10,
         executionProvider: 'cpu',
+        triageContext: NO_DRAINING,
       },
       {
         lock,

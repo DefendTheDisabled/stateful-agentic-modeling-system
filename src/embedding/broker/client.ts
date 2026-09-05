@@ -72,6 +72,7 @@ import type { AvailabilityReason, AvailabilitySeam } from './availability.js';
 import {
   BACKGROUND_CLIENT_WAIT_MS,
   PROFILE_BATCH_COST,
+  STUCK_DRAINING_AFTER_MS,
   backgroundBudgetMs,
   foregroundBudgetMs,
 } from './constants.js';
@@ -156,6 +157,44 @@ export type AutoStartOutcome =
   }
   /** The spawn was attempted and failed, or the platform composition could not be loaded. */
   | { readonly status: 'failed'; readonly detail: string };
+
+/**
+ * `MonitorStep`'s vocabulary, restated structurally rather than imported.
+ *
+ * **The same constraint that forced {@link ElectionOutcomeLike}, for the same measured
+ * reason.** An `import type` from `./monitor.js` is erased at runtime but is *still an edge
+ * the purity walker traverses* (evidence §23.4) — and `monitor.ts` imports `election.ts`,
+ * which reaches `supervisor.ts`, `launch.ts` and `worker-host.ts`. One type-only import would
+ * therefore put most of the broker into the client's **static** closure, which
+ * `embedding-broker-supervisor-purity.test.ts` asserts against by name.
+ *
+ * The duplication is guarded, not merely noted: {@link BrokerClient.runRepair} passes the
+ * genuine `MonitorStep` — in scope there through the dynamic import — into a sink typed by
+ * this union, so `tsc` checks assignability at that call site. A step added to `monitor.ts`
+ * fails to compile here rather than silently widening a trace nothing validates.
+ */
+type MonitorStep =
+  | 'repair_triage_passed'
+  | 'repair_lock_held'
+  | 'repair_probe_failed_first'
+  | 'repair_probe_failed_second'
+  | 'repair_pair_rotated'
+  | 'repair_liveness_unanswerable'
+  | 'repair_tree_terminated'
+  | 'repair_death_unverified'
+  | 'repair_successor_elected';
+
+/**
+ * What one DD-10 repair episode produced, in the vocabulary the **client** acts on.
+ *
+ * Coarser than `MonitorOutcome` for the reason {@link AutoStartOutcome} is coarser than
+ * `ElectionOutcome`: the client's only decision is whether a supervisor is now coming up.
+ */
+export type RepairOutcome =
+  /** A successor was elected under the repair lease. Re-discover and wait for it. */
+  | { readonly status: 'repaired' }
+  /** Refused, released, or incomplete. Nothing was started; this call degrades. */
+  | { readonly status: 'not_repaired'; readonly reason: string };
 
 /** The request {@link BrokerClient} hands the election. See {@link BrokerClientDependencies.electOverride}. */
 export interface AutoStartRequest {
@@ -267,7 +306,35 @@ export interface AutoStartConfig {
   readonly startPollMs?: number;
   /** §4.11.5's windowed bound, threaded to `elect` unchanged. */
   readonly failureBound: FailureBoundConfig;
+  /**
+   * §4.10/DD-10 — how long an unbroken `draining` on one generation must persist before this
+   * client treats it as stuck. Defaults to {@link STUCK_DRAINING_AFTER_MS}.
+   *
+   * Exposed so an arm can cross the boundary deliberately rather than by sleeping past a
+   * production constant derived from a 60-second death-verification bound.
+   */
+  readonly stuckDrainingAfterMs?: number;
+  /**
+   * §4.10/DD-10 — bound on verified tree death during a client-initiated repair. Defaults to
+   * {@link CLIENT_REPAIR_DEATH_VERIFICATION_MS}.
+   *
+   * Deliberately shorter than the custody default: this runs on a caller's request path. An
+   * unverified death still starts no successor (§4.11.3), so the shorter bound trades a repair
+   * that may retry next request against one that never returns.
+   */
+  readonly repairDeathVerificationMs?: number;
 }
+
+/**
+ * §4.10/DD-10 — the death-verification bound a CLIENT repair uses.
+ *
+ * The custody default is 60 s because it governs a supervisor burying its own worker, where
+ * nothing is waiting on a request. A client repair sits under `embed()`, so it is bounded to
+ * the same 5,000 ms §6 freeze row 14 already pins for `lockWaitMs` — *"a waiting-cost bound,
+ * not a singleton correctness mechanism."* Failing to verify within it is not a correctness
+ * hazard: `repair_incomplete` starts no successor, and the next request tries again.
+ */
+export const CLIENT_REPAIR_DEATH_VERIFICATION_MS = 5_000;
 
 /** Poll interval for §4.7's bounded start wait. Short relative to a supervisor's cold start. */
 export const DEFAULT_START_POLL_MS = 50;
@@ -300,7 +367,28 @@ export interface BrokerClientDependencies {
    * composite-from-parts overclaim §4.2a records Revs 26/27 making.
    */
   readonly electOverride?: ElectFn;
+  /**
+   * **TEST SEAM ONLY** — replaces the dynamic-import DD-10 repair composition.
+   *
+   * ## Its absence is load-bearing, and a regression is what established that
+   *
+   * `runRepair` composes the platform through its **own** dynamic imports, separate from
+   * `electOverride`'s. When repair was first wired, an arm that had stubbed the election and
+   * published a warm `R` with a dead endpoint went from 2 connection attempts to **40**: the
+   * client walked past the election seam and reached the real FFI backend, real lock and real
+   * liveness probes through the repair door instead.
+   *
+   * So the rule is explicit rather than emergent: **a client given `electOverride` is
+   * declaring that it has no platform**, and repair honours that declaration. Supplying
+   * `electOverride` without this disables repair rather than silently composing the real
+   * backend — a harness that stubbed one composition never meant to spawn real supervisors
+   * through the other. An arm that wants to drive repair supplies this seam and says so.
+   */
+  readonly repairOverride?: RepairFn;
 }
+
+/** What {@link BrokerClientDependencies.repairOverride} replaces. */
+export type RepairFn = (trigger: DiscoveryResult) => Promise<RepairOutcome>;
 
 export interface EmbedRequest {
   readonly kind: RequestKind;
@@ -467,6 +555,35 @@ export class BrokerClient {
    * demotion **positively**: an unrecognised `buildIdentity` does not block and *is* recorded.
    */
   private observedBuildIdentity: string | null = null;
+
+  /**
+   * §4.10/DD-10 — when this client first saw the CURRENT generation reporting `draining`.
+   *
+   * **Per generation, and reset the moment the observation breaks.** `draining` is legitimate
+   * in two situations (a custody-deadline termination, and idle retirement), and what
+   * separates those from a stuck supervisor is only that they *end*. So a run of observations
+   * is what accumulates, never a total: any `ready`, any successful connect, any different
+   * generation, and the clock starts over. Without the reset a client that saw one `draining`
+   * an hour ago, then hours of healthy service, would arrive at its next `draining` already
+   * past the bound and repair a supervisor that had done nothing wrong.
+   *
+   * `generation` is the peer's `workerGeneration`, so a successor cannot inherit its
+   * predecessor's elapsed time — the case §4.11.5 guards in its own vocabulary as a late
+   * generation acting on a live one's records.
+   */
+  private drainingSince: { generation: string | null; firstSeenMs: number } | null = null;
+
+  /**
+   * The content-free step trace of the most recent repair episode (§13.1a(J)).
+   *
+   * Held in memory and exposed for arms rather than written to `R/diagnostics`, and that is a
+   * correctness constraint rather than a convenience: §4.11.5 gives that record **one active
+   * writer** — the elector under the lease, then the matching supervisor — and a client
+   * mid-repair is neither. A client appending to it would be exactly the multi-writer race the
+   * single-writer rule exists to prevent. The successor's record is written the ordinary way,
+   * by `elect()` at step 3½.
+   */
+  private repairTrace: MonitorStep[] = [];
 
   constructor(config: BrokerClientConfig, deps: BrokerClientDependencies) {
     this.config = config;
@@ -740,6 +857,32 @@ export class BrokerClient {
       // lock holder is starting. §4.3 is explicit that *"losing clients wait bounded before
       // spending their retry"*, so both take the same bounded wait.
       result = await this.awaitStartedSupervisor(autoStart, attempt);
+    } else if (autoStart !== undefined && result.status !== 'connected') {
+      // §4.10's DD-10 repair actor, and an `else if` rather than a second `if` — **one heavy
+      // recovery action per establishment, never two.**
+      //
+      // The branches are genuine alternatives. `shouldAutoStart` fires only on
+      // `no_supervisor`, i.e. an ABSENT generation pair; repair is for a pair that is present
+      // and whose supervisor is dead, hung, or stuck `draining`. A call cannot need both, and
+      // sequencing them would spend an election *and* a repair — lock wait, two probes, the
+      // M-3 gap, a termination and a successor spawn — inside one `embed()`. §4.7 bounds a
+      // call to one recovery attempt in total; the next request retries if this one did not
+      // fix it, which is §4.11.5's already-accepted one-request recovery delay.
+      //
+      // **Exactly-once is straight-line code, not a counter** — the same reasoning the
+      // election branch records above. There is no loop back to here, so a guard variable
+      // could never be false: an assertion whose passing is not evidence of the property it
+      // names. The counting seam in the arms is what makes the property observable.
+      //
+      // Eligibility is NOT pre-filtered here. `triage` is the single authority on what is
+      // repair-eligible (§4.11.3/§4.11.4), and a second copy of that rule at the call site is
+      // precisely how the two drift apart.
+      const repaired = await this.runRepair(autoStart, result);
+      if (repaired.status === 'repaired') {
+        // A successor was elected under the repair lease; wait for it exactly as a losing
+        // elector waits for the winner's.
+        result = await this.awaitStartedSupervisor(autoStart, attempt);
+      }
     }
 
     if (result.status === 'connected') {
@@ -765,12 +908,50 @@ export class BrokerClient {
    * `attempt` is threaded rather than read from a field so the record a probe writes belongs
    * to the establishment that started it — see {@link Attempt}.
    */
-  private discoverOnce(attempt: Attempt): Promise<DiscoveryResult> {
-    return discover(
+  private async discoverOnce(attempt: Attempt): Promise<DiscoveryResult> {
+    const result = await discover(
       this.config.runtimeDirectory,
       (endpoint, token) => this.probe(endpoint, token, attempt),
       this.deps.verifyAcl,
     );
+    this.trackDraining(result);
+    return result;
+  }
+
+  /**
+   * §4.10/DD-10's duration discriminator: maintain the run of consecutive `draining`
+   * observations for one generation.
+   *
+   * Called on **every** discovery, including the ones inside
+   * {@link BrokerClient.awaitStartedSupervisor}'s poll loop, because the property being
+   * measured is *continuity* — a single non-`draining` observation anywhere in the run is what
+   * proves the window closed.
+   */
+  private trackDraining(result: DiscoveryResult): void {
+    const draining = result.status === 'not_ready' && result.health.state === 'draining';
+    if (!draining) {
+      // Any other outcome breaks the run — including `connected`, `starting`, and the record
+      // failures. A supervisor that answered `ready` once is not stuck, whatever it does next.
+      this.drainingSince = null;
+      return;
+    }
+
+    const generation = result.health.workerGeneration;
+    if (this.drainingSince === null || this.drainingSince.generation !== generation) {
+      this.drainingSince = { generation, firstSeenMs: this.deps.nowMs() };
+    }
+  }
+
+  /** How long the current generation has been continuously `draining`, or null. */
+  private drainingForMs(): number | null {
+    return this.drainingSince === null
+      ? null
+      : this.deps.nowMs() - this.drainingSince.firstSeenMs;
+  }
+
+  /** The content-free step trace of the last repair episode, for arms and support. */
+  lastRepairTrace(): readonly MonitorStep[] {
+    return this.repairTrace;
   }
 
   /**
@@ -951,6 +1132,120 @@ export class BrokerClient {
       return mapElectionOutcome(outcome);
     } catch (error) {
       return { status: 'failed', detail: (error as Error).message };
+    }
+  }
+
+  /**
+   * §4.10's DD-10 repair actor — **the production caller of `monitor.ts`**.
+   *
+   * ## Why this method is the deliverable, and a green `monitor.ts` test is not
+   *
+   * §13.5.1 says it outright: *"A green `monitor.ts` mechanism test without the §7.2b
+   * production client actor does not discharge this row."* Stage A composed only the
+   * monitor's **read**-side instrument — `client.ts` consulted `treeLiveness` inside the
+   * election gate and nothing else — so the destructive half existed, was tested, and could
+   * never run in production. §4.11.3 records the same gap from the other side: *"the DD-10
+   * production actor that will consume the record remains Stage-B work."*
+   *
+   * The user's ruling is what authorizes it: *"a worker restart/repair seems logical to
+   * attempt for those occurrences in which it can/should be effective recovery."*
+   *
+   * ## The composition is `runElection`'s, deliberately
+   *
+   * Same string-literal dynamic imports, same single `custody` instance shared by lock, tree
+   * and spawn — so the lease, the tree being terminated, and the successor being started all
+   * address **one** backend. Two instances would name one mutex (the adapter derives from `R`)
+   * but split the handle set, and after Stage B would also run the namespace probe twice.
+   *
+   * `elect` is reached only through `monitor()`, which hands it the lease it already holds;
+   * this method never elects directly. That is §4.11.3's *"one acquisition per episode"*, and
+   * it is why the repair path cannot race the auto-start path for the same lock.
+   */
+  private async runRepair(
+    config: AutoStartConfig,
+    trigger: DiscoveryResult & { status: Exclude<DiscoveryResult['status'], 'connected'> },
+  ): Promise<RepairOutcome> {
+    this.repairTrace = [];
+
+    const override = this.deps.repairOverride;
+    if (override !== undefined) return override(trigger);
+    // **A stubbed election means a client with no platform.** Composing the real backend here
+    // would reach FFI, the real lock and real liveness probes through a door the harness never
+    // opened — measured, when one arm went from 2 connection attempts to 40. See
+    // `BrokerClientDependencies.repairOverride`.
+    if (this.deps.electOverride !== undefined) {
+      return { status: 'not_repaired', reason: 'no_platform_composition' };
+    }
+
+    try {
+      const [election, win32, monitorModule] = await Promise.all([
+        import('./election.js'),
+        import('./adapter-win32.js'),
+        import('./monitor.js'),
+      ]);
+
+      const custody = win32.createWindowsCustodyBackend();
+      const lock = election.createCustodyElectionLock(custody);
+
+      const outcome = await monitorModule.monitor(
+        {
+          runtimeDirectory: this.config.runtimeDirectory,
+          trigger,
+          lockWaitMs: config.lockWaitMs,
+          executionProvider: config.executionProvider,
+          ...(config.userAuthorizedGpu === undefined
+            ? {}
+            : { userAuthorizedGpu: config.userAuthorizedGpu }),
+          triageContext: {
+            drainingForMs: this.drainingForMs(),
+            stuckDrainingAfterMs: config.stuckDrainingAfterMs ?? STUCK_DRAINING_AFTER_MS,
+          },
+        },
+        {
+          lock,
+          probe: (endpoint, token) => this.probeForLiveness(endpoint, token),
+          // Bounded for the request path — see `CLIENT_REPAIR_DEATH_VERIFICATION_MS`.
+          tree: monitorModule.createCustodyTreeOps(
+            custody,
+            config.repairDeathVerificationMs ?? CLIENT_REPAIR_DEATH_VERIFICATION_MS,
+          ),
+          election: {
+            lock,
+            liveness: election.createElectionLiveness({
+              treeLiveness: (dir) => monitorModule.createCustodyTreeOps(custody).treeLiveness(dir),
+              probe: (endpoint, token) => this.probeForLiveness(endpoint, token),
+              verifyAcl: this.deps.verifyAcl,
+            }),
+            spawn: election.createSupervisorSpawn(
+              {
+                supervisorEntry: config.supervisorEntry,
+                workerEntry: config.workerEntry,
+                cacheRoot: config.cacheRoot,
+                buildIdentity: config.buildIdentity,
+                interpreterPath: config.interpreterPath,
+              },
+              custody,
+            ),
+            failureBound: config.failureBound,
+            nowMs: this.deps.nowMs,
+            verifyAcl: this.deps.verifyAcl,
+          },
+          // The genuine `MonitorStep` crosses into this file's structural restatement here,
+          // and this is the one place `tsc` checks the two agree.
+          note: (step: MonitorStep) => { this.repairTrace.push(step); },
+          ...(this.deps.verifyAcl === undefined ? {} : { verifyAcl: this.deps.verifyAcl }),
+        },
+      );
+
+      // **Only `repaired` means a supervisor is coming up.** `repair_incomplete` explicitly
+      // started none (§4.11.3: *"If death cannot be verified, no successor is started"*), and
+      // every refusal released the lease untouched. Treating any of them as "started" would
+      // put this client into a bounded wait for a supervisor nobody elected.
+      return outcome.status === 'repaired'
+        ? { status: 'repaired' }
+        : { status: 'not_repaired', reason: outcome.status };
+    } catch (error) {
+      return { status: 'not_repaired', reason: (error as Error).message };
     }
   }
 

@@ -50,7 +50,14 @@ import {
   type LockHandle,
 } from '../../src/embedding/broker/election.js';
 import type { AclVerifier, FailureBoundConfig } from '../../src/embedding/broker/failure-record.js';
-import { createCustodyTreeOps, enteredRepair, monitor } from '../../src/embedding/broker/monitor.js';
+import { createCustodyTreeOps, enteredRepair, monitor, type TriageContext } from '../../src/embedding/broker/monitor.js';
+
+/**
+ * §4.10/DD-10 triage context for arms whose trigger is `unproven_peer`, where the duration
+ * discriminator is irrelevant. `null` fails closed, which is the correct default for a
+ * caller that tracks no `draining` window.
+ */
+const NO_DRAINING: TriageContext = { drainingForMs: null, stuckDrainingAfterMs: 1_000 };
 import type { HealthObject } from '../../src/embedding/broker/protocol.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 import { deadLiveness, refusingLiveness } from '../fixtures/broker-liveness-fixtures.js';
@@ -368,6 +375,7 @@ describe('CP-063 §9.1 item 12 — monitor terminates a hung supervisor tree for
         trigger: { status: 'unproven_peer', detail: 'fixture: no health server' },
         lockWaitMs: 5_000,
         executionProvider: 'cpu',
+        triageContext: NO_DRAINING,
       },
       {
         lock: tree.lock,
@@ -434,6 +442,7 @@ describe('CP-063 §9.1 item 12 — monitor terminates a hung supervisor tree for
         trigger: { status: 'unproven_peer', detail: 'stale records at discovery time' },
         lockWaitMs: 5_000,
         executionProvider: 'cpu',
+        triageContext: NO_DRAINING,
       },
       {
         lock: tree.lock,
