@@ -43,6 +43,7 @@ import {
 } from '../../src/embedding/broker/failure-record.js';
 import {
   Supervisor,
+  resolveStartBinding,
   type SupervisorDiagnostic,
   type WorkerHost,
 } from '../../src/embedding/broker/supervisor.js';
@@ -482,5 +483,76 @@ describe('CP-063 §4.11.3 — `unanswerable` liveness is retried, not taken as s
     // arm above while adding latency to every failed start.
     const { readings } = await runKillPath({ unanswerableReadings: 0, thenValue: 'dead' });
     expect(readings).toBe(1);
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* 4.10 / 4.11.6 - CPU fallback after device loss, by mechanism               */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The user's ruling is "one GPU retry, then CPU". Through Rev 44 the retry happened and the
+ * CPU half did not: a blocked posture plus a GPU request was REFUSED at the start gate, and
+ * the supervisor stayed `draining` with no worker - embedding unavailable until an explicit
+ * reset unless a caller separately selected CPU.
+ *
+ * These arms drive the decision directly. That is the point of extracting it: while it lived
+ * as locals inside `runSupervisor`, the branch that matters most - authorized GPU under a
+ * blocked posture - could only be reached by spawning a real supervisor, and was asserted
+ * nowhere.
+ */
+describe('CP-063 4.10 - a blocked posture falls back to CPU rather than refusing', () => {
+  test('blocked + GPU requested starts the CPU binding, and reports the fallback', () => {
+    const r = resolveStartBinding('webgpu', 'blocked', undefined);
+    expect(r.provider).toBe('cpu');
+    // The flag is what `runSupervisor` turns into the content-free `gpu_fallback_cpu`
+    // diagnostic. Without it the fallback would be silent, and an operator reading the record
+    // could not tell a CPU start that was ASKED for from one that was fallen back to.
+    expect(r.fellBackToCpu).toBe(true);
+  });
+
+  test('blocked + userAuthorizedGpu keeps GPU - 4.11.6 explicit user action still overrides', () => {
+    const r = resolveStartBinding('webgpu', 'blocked', true);
+    expect(r.provider).toBe('webgpu');
+    expect(r.fellBackToCpu).toBe(false);
+    // **This pair is the discriminator, and it is the one the elector arm could not supply.**
+    // Since the GPU refusal was retired, an authorized and an unauthorized request under a
+    // blocked posture BOTH elect and BOTH spawn - so no election-level outcome separates them.
+    // Authorization no longer decides whether a supervisor starts; it decides which binding it
+    // runs, and that is only visible here.
+    expect(resolveStartBinding('webgpu', 'blocked', undefined).provider).not.toBe(r.provider);
+  });
+
+  test('CONTROL: blocked + CPU requested is unchanged, and is not reported as a fallback', () => {
+    const r = resolveStartBinding('cpu', 'blocked', undefined);
+    expect(r.provider).toBe('cpu');
+    // Same provider as the fallback arm, DIFFERENT flag. A CPU start that was asked for is not
+    // a fallback, and collapsing the two would make the diagnostic fire on every ordinary
+    // start under a blocked posture.
+    expect(r.fellBackToCpu).toBe(false);
+  });
+
+  test('CONTROL: an ALLOWED posture leaves a GPU request alone', () => {
+    const r = resolveStartBinding('webgpu', 'allowed', undefined);
+    expect(r.provider).toBe('webgpu');
+    expect(r.fellBackToCpu).toBe(false);
+  });
+
+  test('MUTATION GUARD: restoring the refusal is not expressible as a passing binding', () => {
+    // The mutation this file must catch is "refuse instead of falling back". A refusal has no
+    // binding at all, so the observable it would change is the FIRST arm above: `provider`
+    // would not be `cpu`, because no worker would start. Recorded here rather than left
+    // implicit so the mutation target is named where the arms are.
+    //
+    // The four combinations are exhaustive over (requested x posture x authorized) that can
+    // reach this decision, and exactly one of them falls back.
+    const combos = [
+      resolveStartBinding('webgpu', 'blocked', undefined),
+      resolveStartBinding('webgpu', 'blocked', true),
+      resolveStartBinding('cpu', 'blocked', undefined),
+      resolveStartBinding('webgpu', 'allowed', undefined),
+    ];
+    expect(combos.filter((c) => c.fellBackToCpu).length).toBe(1);
+    expect(combos.every((c) => c.provider === 'cpu' || c.provider === 'webgpu')).toBe(true);
   });
 });

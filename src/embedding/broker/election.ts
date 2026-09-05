@@ -589,8 +589,16 @@ export interface ElectionRequest {
   readonly executionProvider: ExecutionProvider;
   /**
    * §4.11.6's escape: *"does not spawn a GPU-profile worker **without explicit user or
-   * operator action**."* Defaults to `false`, so the gate is closed unless a caller
-   * deliberately opens it — absent means blocked, exactly as an unreadable posture does.
+   * operator action**."* Defaults to `false`, so a GPU binding is not chosen unless a caller
+   * deliberately opens the gate.
+   *
+   * **Corrected at Rev 45 — the previous sentence, *"absent means blocked, exactly as an
+   * unreadable posture does"*, was false in both halves.** An absent `generations` record
+   * resolves through `initialGenerations()`, whose posture is **`allowed`**, not blocked; and
+   * an unreadable one does not resolve to a posture at all — it returns `records_unusable`
+   * before this gate is ever reached. The only thing this flag's absence decides is that a
+   * GPU binding is not *selected*; since Stage B it no longer decides whether a supervisor
+   * starts, because a blocked posture now falls back to CPU rather than refusing.
    */
   readonly userAuthorizedGpu?: boolean;
   /** §4.3 / §4.7: how long a losing client waits before spending its retry. */
@@ -718,15 +726,36 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
       return { status: 'blocked', reason: blocked };
     }
 
-    // §4.11.6. `gpuPosture` is carried across supervisor death by the record, so the
-    // knowledge of a lost GPU context reaches this client even though the supervisor that
-    // observed it is gone. Absent or unreadable already resolved to `blocked` upstream.
-    const gpuRequested = request.executionProvider === 'webgpu';
-    if (gpuRequested && reconciliation.record.gpuPosture === 'blocked' && request.userAuthorizedGpu !== true) {
-      writeGenerations(dir, reconciliation.record);
-      clearSupervisorExit(dir);
-      return { status: 'gpu_blocked' };
-    }
+    // §4.11.6 / §4.10 — **the GPU-posture REFUSAL is retired here; the fallback is CPU.**
+    //
+    // `gpuPosture` is still carried across supervisor death by the record, so the knowledge of
+    // a lost GPU context still reaches this client. What changed is what that knowledge does.
+    //
+    // **The refusal was the defect.** A blocked posture plus a GPU request returned
+    // `gpu_blocked`, which reaches the caller as all-null and starts **no supervisor at all** —
+    // so after a device loss embedding stayed unavailable until someone explicitly selected
+    // CPU or authorized GPU. The user's ruling is one GPU retry *then CPU*, and §4.10 already
+    // said the same in its own words: *"A second device loss in that window records blocked
+    // GPU posture and **starts CPU/q8 instead**."* Instead is a mechanism; refusing is not.
+    //
+    // **What actually happens on the production path, stated precisely.** A spawned supervisor
+    // does not receive a provider at all — `supervisor.ts` records that *"no argv flag carries
+    // a provider"*, and `runSupervisor` derives `options.executionProvider ?? 'cpu'`. So the
+    // successor this elector issues runs CPU **by construction**, whatever the caller asked
+    // for. This gate was therefore never preventing a GPU worker on the spawned path; it was
+    // only withholding a CPU one. `runSupervisor` owns the real fallback for the configured-GPU
+    // compositions, where a provider IS supplied, and records `gpu_fallback_cpu` there.
+    //
+    // `userAuthorizedGpu` keeps its meaning: it selects a GPU binding where one can be run. An
+    // untabled binding still refuses further down — a different rule, unchanged.
+    //
+    // **`ElectionOutcome.gpu_blocked` is now unreachable from this function.** It and its
+    // `client.ts` mapping are retained deliberately rather than removed in this pass: deleting
+    // the member ripples through `ElectionOutcomeLike`, `mapElectionOutcome`,
+    // `AutoStartOutcome`'s `gpu_posture` reason and six arms, which is a wider change than a
+    // behavioural fix should carry. Whether to retire it is queued for the CP revision that
+    // also owes §4.11.6's text — that section still says a successor *"does not spawn a worker
+    // without explicit user or operator action."*
 
     // ---- issuance, in §4.11.5's NORMATIVE order --------------------------------------
     // Consume the prior marker first, so a stale one cannot later be credited to this

@@ -369,13 +369,37 @@ describe('CP-063 §4.11.6 — GPU posture survives across generations', () => {
     expect(events).toContain('spawn');
   });
 
-  test('a GPU-profile election is REFUSED while the posture is blocked', async () => {
+  test('a GPU request under a BLOCKED posture elects anyway - the successor runs CPU', async () => {
+    // **This arm asserted the opposite through Rev 44, and the refusal it pinned was the
+    // defect.** A blocked posture plus a GPU request returned `gpu_blocked`, which starts no
+    // supervisor at all - so after a device loss embedding was unavailable until someone
+    // explicitly selected CPU or authorized GPU. 4.10 already required the other behaviour:
+    // *"A second device loss in that window records blocked GPU posture and starts CPU/q8
+    // instead."* The user's ruling is one GPU retry THEN CPU, and the CPU half must happen
+    // without anyone selecting it.
+    //
+    // The successor runs CPU by construction: `supervisor.ts` records that *"no argv flag
+    // carries a provider"*, so a spawned supervisor derives `options.executionProvider ?? 'cpu'`
+    // regardless of what this caller asked for. This gate was never preventing a GPU worker on
+    // the spawned path - it was only withholding a CPU one.
     writeGenerations(dir, { ...initialGenerations(), gpuPosture: 'blocked' });
     const { deps, events } = harness();
     const r = await elect(req({ executionProvider: 'webgpu' }), deps);
-    expect(r.status).toBe('gpu_blocked');
+    expect(r.status).toBe('elected');
+    expect(events).toContain('spawn');
+    expect(existsSync(join(dir, TOKEN_FILE))).toBe(true);
+  });
+
+  test('CONFUSABLE NEGATIVE: a MALFORMED generations record still refuses - fail closed', async () => {
+    // The fallback must not become a general "proceed anyway". A blocked posture is a KNOWN
+    // state and CPU is the right answer to it; an unreadable record is not a state at all, and
+    // 4.11.5 fails closed on it. Without this pair, retiring the GPU refusal could not be
+    // distinguished from retiring the record discipline with it.
+    writeFileSync(join(dir, GENERATIONS_FILE), '{ not json');
+    const { deps, events } = harness();
+    const r = await elect(req({ executionProvider: 'webgpu' }), deps);
+    expect(r.status).toBe('records_unusable');
     expect(events).not.toContain('spawn');
-    expect(existsSync(join(dir, TOKEN_FILE))).toBe(false);
   });
 
   test('CONTROL: a CPU-profile successor starts normally under the same posture', async () => {
@@ -389,8 +413,21 @@ describe('CP-063 §4.11.6 — GPU posture survives across generations', () => {
     expect(events).toContain('spawn');
   });
 
-  test('explicit user authorization is the ONLY thing that opens the gate once blocked', async () => {
-    // Must be run against a BLOCKED posture, or it asserts nothing: the gate is open anyway.
+  test('an AUTHORIZED GPU request under a blocked posture also elects', async () => {
+    // **Renamed, because the old title stated a property this arm can no longer establish.**
+    // It read *"explicit user authorization is the ONLY thing that opens the gate once
+    // blocked"* and asserted `elected` + `spawn`. Since the GPU refusal was retired, the
+    // UNAUTHORIZED request two arms above asserts exactly the same outcome - so both branches
+    // now produce one result and nothing here separates them. It could no longer fail for the
+    // reason it named.
+    //
+    // Authorization no longer decides WHETHER a supervisor starts. It decides WHICH BINDING
+    // the supervisor runs, and the elector cannot observe that at all: it passes no provider
+    // to the spawn. That discrimination lives in `resolveStartBinding`, exercised in
+    // `embedding-broker-gpu-posture.test.ts`.
+    //
+    // What remains true and worth asserting here: authorization is carried through unmodified
+    // and issuance proceeds under a blocked posture.
     writeGenerations(dir, { ...initialGenerations(), gpuPosture: 'blocked' });
     const { deps, events } = harness();
     const r = await elect(req({ executionProvider: 'webgpu', userAuthorizedGpu: true }), deps);
@@ -407,9 +444,17 @@ describe('CP-063 §4.11.6 — GPU posture survives across generations', () => {
 
     const { deps } = harness();
     const r = await elect(req({ executionProvider: 'webgpu' }), deps);
-    expect(r.status).toBe('gpu_blocked');
+
+    // **The LATCH is the property here, and it is unchanged.** What Stage B changed is the
+    // latch's consequence, not whether the knowledge survives: the supervisor that observed
+    // the loss is dead, so the record is the only carrier, and this still asserts it arrived.
     const g = readGenerations(dir);
     if (g.status === 'ok') expect(g.record.gpuPosture).toBe('blocked');
+
+    // The election now PROCEEDS under that blocked posture rather than refusing - the
+    // successor runs CPU. Through Rev 44 this expected `gpu_blocked`, which meant a device
+    // loss took embedding down until an explicit reset.
+    expect(r.status).toBe('elected');
   });
 
   test('CONTROL: with posture `allowed` and no loss recorded, GPU election proceeds', async () => {

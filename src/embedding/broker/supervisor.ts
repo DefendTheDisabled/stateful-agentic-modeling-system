@@ -309,6 +309,21 @@ export type SupervisorDiagnostic =
    */
   | 'gpu_replacement_retried'
   /**
+   * 4.10 / 4.11.6: this supervisor was asked for a GPU binding while the posture was
+   * `blocked`, and started the CPU binding INSTEAD of refusing.
+   *
+   * 4.10 already specified this - *"A second device loss in that window records blocked GPU
+   * posture and starts CPU/q8 instead"* - but the start gate refused and left the supervisor
+   * `draining` with no worker, so embedding stayed unavailable until an explicit reset. The
+   * user's ruling is one GPU retry THEN CPU, and the CPU half has to happen without anyone
+   * selecting it. Fallback is a mechanism, not an outage.
+   *
+   * Distinct from {@link gpu_posture_latched}, which is the moment the posture BECAME blocked;
+   * this is a later start honouring it. An operator needs to tell "we stopped using the GPU"
+   * from "we started on CPU because we already had".
+   */
+  | 'gpu_fallback_cpu'
+  /**
    * §4.10: a **second** GPU worker death inside the failure window. The posture is latched
    * shut, this host starts CPU from here on, and the teardown records `gpu_context_lost` so
    * the latch survives into the next generation.
@@ -1651,6 +1666,37 @@ export function parseSupervisorArguments(argv: readonly string[]): SupervisorArg
 }
 
 /** Render the same contract back into argv, so `election.ts` cannot drift from the parser. */
+/**
+ * §4.10 / §4.11.6 — which binding a start actually runs, and whether that was a fallback.
+ *
+ * **Extracted for the reason `mapElectionOutcome` and `decideSingletonNames` were extracted:**
+ * *"what is decidable without a platform becomes a pure function, so each branch is drivable
+ * directly instead of only through a path that needs FFI to reach."* This decision used to be
+ * three local `const`s inside `runSupervisor`, so the only way to reach any branch was to spawn
+ * a real supervisor — and the branch that matters most, *authorized GPU under a blocked
+ * posture*, was therefore asserted nowhere.
+ *
+ * It also repairs a live gap in the arm that claimed to cover it. `embedding-broker-election`'s
+ * *"explicit user authorization is the ONLY thing that opens the gate once blocked"* asserted
+ * `elected` + `spawn` with `userAuthorizedGpu: true` — but since the GPU refusal was retired,
+ * an **unauthorized** request under the same blocked posture also elects and also spawns. Both
+ * branches produce one outcome, so that arm could no longer fail for the reason it named. The
+ * authorization does not change *whether* a supervisor starts; it changes *which binding* the
+ * supervisor runs, and that is decided here.
+ */
+export function resolveStartBinding(
+  requested: ExecutionProvider,
+  posture: GpuPosture,
+  userAuthorizedGpu: boolean | undefined,
+): { readonly provider: ExecutionProvider; readonly fellBackToCpu: boolean } {
+  // §4.10: *"A second device loss in that window records blocked GPU posture and starts CPU/q8
+  // instead."* Instead is a mechanism; the retired refusal was not.
+  const fellBackToCpu = requested === 'webgpu'
+    && posture === 'blocked'
+    && userAuthorizedGpu !== true;
+  return { provider: fellBackToCpu ? 'cpu' : requested, fellBackToCpu };
+}
+
 export function buildSupervisorArgv(args: SupervisorArguments): string[] {
   return SUPERVISOR_FLAGS.flatMap(([flag, key]) => [flag, args[key]]);
 }
@@ -1852,16 +1898,25 @@ export async function runSupervisor(
   //   - `malformed`— `blocked`, fail-closed. A corrupt record is what a latched `blocked` looks
   //                  like after corruption, so reading permission out of it would let the latch
   //                  clear itself. (`election.ts` refuses a malformed record outright, earlier.)
-  const provider: ExecutionProvider = options.executionProvider ?? 'cpu';
+  const requestedProvider: ExecutionProvider = options.executionProvider ?? 'cpu';
   const generationsRead = readGenerations(args.runtimeDirectory, options.verifyAcl);
   const posture: GpuPosture = generationsRead.status === 'ok'
     ? generationsRead.record.gpuPosture
     : generationsRead.status === 'absent'
       ? initialGenerations().gpuPosture
       : 'blocked';
-  const gpuRefused = provider === 'webgpu'
-    && posture === 'blocked'
-    && options.userAuthorizedGpu !== true;
+  // 4.10 / 4.11.6 - CPU FALLBACK BY MECHANISM, not refuse-and-drain. The decision itself lives
+  // in `resolveStartBinding` so every branch is drivable without spawning a supervisor; see
+  // that function for why it was extracted and which arm it repairs.
+  //
+  // **One variable, for the reason the host-construction comment below states.** `provider` is
+  // what was gated AND what is launched; deriving the host's provider separately would let the
+  // two disagree in the one direction that matters.
+  const { provider, fellBackToCpu: gpuFallbackToCpu } = resolveStartBinding(
+    requestedProvider,
+    posture,
+    options.userAuthorizedGpu,
+  );
 
   /* ---- freeze row 5's diagnostics record: claim, or write nothing ------------------- */
   //
@@ -2018,29 +2073,25 @@ export async function runSupervisor(
   // The first flush a supervisor makes: it establishes writership in the record (`writer`
   // becomes `supervisor`) at the moment the endpoint is live, so a supervisor that dies
   // during model load has already claimed the record rather than leaving the elector's.
+  // 4.10 / 4.11.6 - the fallback is RECORDED, then the worker starts on CPU. There is no
+  // refuse-and-drain branch here any more; see `gpuFallbackToCpu` above for why. The note is
+  // emitted before the flush below so it reaches `R/diagnostics` immediately rather than
+  // waiting for the next lifecycle event.
+  if (gpuFallbackToCpu) noteSupervisor('gpu_fallback_cpu', null);
   flushDiagnostics();
 
-  if (gpuRefused) {
-    // §4.11.6: *"an elected or auto-started successor publishes `starting` and then the
-    // unavailable condition, and does not spawn a GPU-profile worker without explicit user
-    // or operator action."* It stays up rather than exiting: exiting would leave
-    // `no_supervisor`, and the next request would elect again — the loop §4.11.6 exists to
-    // stop.
-    supervisor.refuseWorkerStart();
-  } else {
-    try {
-      await host.ensureStarted();
-    } catch {
-      // A first generation that cannot reach READY exits **without a marker**, on the same
-      // reasoning as the refusal path above: §4.11.5's write-ahead has already counted this
-      // generation as opened, and a clean marker here would classify a supervisor that never
-      // served as a normal idle shutdown — leaving `failureCount` untouched and letting the
-      // next client elect straight into the same failure. That is precisely §4.11.5's
-      // *"indefinite crash → exit → restart loop invisible to each individual supervisor."*
-      await supervisor.stop();
-      await host.stop();
-      return EXIT_SUPERVISOR_START_REFUSED;
-    }
+  try {
+    await host.ensureStarted();
+  } catch {
+    // A first generation that cannot reach READY exits **without a marker**: 4.11.5's
+    // write-ahead has already counted this generation as opened, and a clean marker here
+    // would classify a supervisor that never served as a normal idle shutdown - leaving
+    // `failureCount` untouched and letting the next client elect straight into the same
+    // failure. That is precisely 4.11.5's *"indefinite crash -> exit -> restart loop
+    // invisible to each individual supervisor."*
+    await supervisor.stop();
+    await host.stop();
+    return EXIT_SUPERVISOR_START_REFUSED;
   }
 
   // §4.10's *"and exits"* reaches this wait through the existing stop seam rather than a
