@@ -1098,6 +1098,7 @@ describe('CP-063 §4.6 — recoverRequestId returns the original id, or nothing'
               buildIdentity: 'sams-test',
               workerGeneration: GENERATION,
               state: 'ready',
+              singletonScope: null,
               executionProfile: PROFILE,
               runtimeFacts: { nativeInferenceBuild: { resolution: 'manifest_resolved' } },
             })));
