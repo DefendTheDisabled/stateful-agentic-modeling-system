@@ -1710,8 +1710,8 @@ export class BrokerClient {
    * against the client's expectation becomes membership in `PROFILE_BINDINGS` plus equality of
    * everything a binding does not determine, with the served profile then carried on the
    * connection. The clause's *purpose* — no silent mixing of two embedding configurations — is
-   * what the replacement preserves; see {@link profileFollowVerdict} for the four refusals and
-   * for the one field the follow leaves to the worker to establish. Queued for Rev 46 as a
+   * what the replacement preserves; see {@link profileFollowVerdict} for the five refusals and
+   * for the one field a binding *change* leaves to the worker to establish. Queued for Rev 46 as a
    * text-versus-text divergence: §4.4's sentence still says "exact-equal".
    *
    * **This method RECORDS its refusal; it does not emit it.** It runs from the channel's
