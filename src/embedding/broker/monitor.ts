@@ -47,8 +47,12 @@
  *
  * And the refusals: `no_supervisor` (cold start), `records_unusable` (§4.11.5 fails closed),
  * `supervisor_starting` (a 137 MB model load is not a failure), `draining_within_window` (a
- * termination in progress), and `endpoint_busy` — a peer that answered §4.4's typed capacity
- * refusal, which is a statement that it is **alive and working**.
+ * termination in progress), `endpoint_busy` — a peer that answered §4.4's typed capacity
+ * refusal, which is a statement that it is **alive and working** — and
+ * `endpoint_connect_timeout`, a connect the client abandoned at its own bound, which is a
+ * statement about **nothing at all**. The last two are refused for opposite reasons and the
+ * pair is worth holding together: one because the peer spoke, the other because it never had
+ * the chance to.
  *
  * ## Answering this file's own asymmetric-cost argument, because Stage B took the other side
  *
@@ -338,7 +342,25 @@ export type NotApplicableReason =
    * Refused here for the same reason {@link 'supervisor_starting'} is: the peer has told us it
    * is working. Terminating a supervisor for being busy inverts what this module is for.
    */
-  | 'peer_busy';
+  | 'peer_busy'
+  /**
+   * The client's connect was abandoned at its bound before any handshake began
+   * (`discovery.ts`'s `endpoint_connect_timeout`).
+   *
+   * **Refused for the opposite reason to `peer_busy`, and the pairing is the point.**
+   * `peer_busy` is refused because the peer said something; this is refused because nothing
+   * was learned at all. Repair is a destructive act that §4.11.3 gates on evidence — two
+   * consecutive proof failures against an unchanged pair — and *"my connect did not finish in
+   * five seconds"* is evidence about this client's patience, not about the peer's health.
+   *
+   * The confusable case it must not be folded into is `endpoint_unreachable`, which IS
+   * admitted: the platform's own connect refusal arrives on Windows only after **30 s** with
+   * no free instance, which is a listener that is not accepting (evidence §b6 §1(2)). Admitting
+   * a five-second abandonment on the same footing would make an overloaded but perfectly
+   * healthy supervisor repair-eligible — §13.5.1's *"licence to kill a healthy supervisor"*,
+   * reached through the very mechanism added to bound a stall.
+   */
+  | 'connect_timeout';
 
 export type MonitorOutcome =
   /** Triage refused before the lock was taken. No side effect whatsoever. */
@@ -372,6 +394,18 @@ export type MonitorOutcome =
    * here means the cap was hit between discovery and the lock.
    */
   | { readonly status: 'peer_busy'; readonly detail: string }
+  /**
+   * An under-lock probe's **connect was abandoned at its bound** (§4.4's handshake deadline,
+   * applied to the connect that precedes it — see `BrokerClient.connectWithin`).
+   *
+   * Non-destructive, and it is the *second* probe that makes this member necessary. Triage
+   * refuses the `endpoint_connect_timeout` entrance, so an episode can only meet this after a
+   * first probe already failed — and M-3's rule is *two consecutive failures to serve*. A
+   * connect this client abandoned is not an observation of the peer failing to serve, so
+   * counting it as M-3's second failure would let a saturated endpoint be terminated on one
+   * real failure plus one non-observation. Released instead, exactly as `peer_busy` is.
+   */
+  | { readonly status: 'connect_timeout'; readonly detail: string }
   /**
    * The generation pair CHANGED between the two under-lock probes (§4.11.3's M-3
    * discriminator requires them *"against an unchanged pair"*).
@@ -516,6 +550,10 @@ export const M3_REPROBE_GAP_UNREACHABLE_MS = HANDSHAKE_DEADLINE_MS + M3_REPROBE_
  * A function rather than a ternary at the call site because the *reason* the gap differs is a
  * property of the entrance, and a bare conditional in the middle of the sequence would read as
  * a timing tweak rather than as the discrimination rule it is.
+ *
+ * `endpoint_connect_timeout` takes the ordinary gap and never reaches here: {@link triage}
+ * refuses that entrance, so no episode can be keyed to it. Recorded rather than special-cased —
+ * a branch for an unreachable entrance is an assertion whose passing means nothing.
  */
 export function m3ReprobeGapMs(trigger: DiscoveryFailure['status']): number {
   return trigger === 'endpoint_unreachable' ? M3_REPROBE_GAP_UNREACHABLE_MS : M3_REPROBE_GAP_MS;
@@ -614,6 +652,12 @@ export function triage(
       // reached the case above. Refused here, and §4.7's budget plus a post-election bounded
       // wait are what the client does about it instead.
       return 'peer_busy';
+    case 'endpoint_connect_timeout':
+      // The client abandoned its own connect at the §4.4 bound. Nothing was learned about the
+      // peer, so there is nothing here to repair ON — see {@link 'connect_timeout'}. §4.7's
+      // budget and `stillStarting`'s bounded wait are what the client does about it instead,
+      // which is the same answer this triage gives `endpoint_busy`.
+      return 'connect_timeout';
     case 'not_ready': {
       if (trigger.health.state === 'starting') return 'supervisor_starting';
       if (trigger.health.state !== 'draining') return 'peer_proven_responsive';
@@ -741,6 +785,12 @@ export async function monitor(
         }
       /** §4.4's typed capacity refusal: alive, working, no health to report. Non-destructive. */
       | { readonly kind: 'busy'; readonly detail: string }
+      /**
+       * The probe's **connect** was abandoned at its bound — a NON-observation, not a
+       * non-serving observation. Kept out of `failed` deliberately: M-3 counts failures to
+       * serve, and this client never got far enough to see the peer serve or refuse.
+       */
+      | { readonly kind: 'connect_timeout'; readonly detail: string }
       | { readonly kind: 'records'; readonly absent: boolean; readonly detail: string };
 
     const probeUnderLock = async (): Promise<UnderLock> => {
@@ -794,17 +844,32 @@ export async function monitor(
         return { kind: 'busy', detail: outcome.detail };
       }
 
+      if (outcome.status === 'connect_timeout') {
+        // Abandoned before the handshake began. **Not** an M-3 failure: the rule is two
+        // consecutive failures to SERVE against an unchanged pair, and this observed neither
+        // serving nor refusing. Reaching it as the *second* probe is the case that matters —
+        // one real failure plus one non-observation must not terminate a tree.
+        return { kind: 'connect_timeout', detail: outcome.detail };
+      }
+
+      // `reason` is narrower than `ProbeOutcome['status']`, so a probe outcome added without a
+      // branch above fails to compile HERE. That is the compiler-covered half of this change;
+      // the client's two `===` sites are the half it cannot cover.
       return { kind: 'failed', ...pair, reason: outcome.status, detail: outcome.detail };
     };
 
     const settleNonDestructive = (
-      probe: UnderLock & { kind: 'records' | 'proven' | 'busy' },
+      probe: UnderLock & { kind: 'records' | 'proven' | 'busy' | 'connect_timeout' },
     ): MonitorOutcome => {
       // PROVEN and serving under the stable snapshot. §4.11.3: release without termination.
       // This is the branch that keeps a healthy post-rotation supervisor alive.
       if (probe.kind === 'proven') return { status: 'stale_records', health: probe.health };
       // Alive and at its cap. Nothing to repair.
       if (probe.kind === 'busy') return { status: 'peer_busy', detail: probe.detail };
+      // The connect was abandoned at its bound. Nothing was OBSERVED, so there is nothing to
+      // repair on — and this is reached only as M-3's second probe, where the alternative is
+      // terminating a tree on one failure plus one non-observation.
+      if (probe.kind === 'connect_timeout') return { status: 'connect_timeout', detail: probe.detail };
       // Both records absent means the generation retired cleanly between discovery and now.
       // Nothing to terminate; not a proof failure. **Gated on this observation, for every
       // entrance** — the Stage-A reading keyed it on `unproven_peer`, which left the DD-10

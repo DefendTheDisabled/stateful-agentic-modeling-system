@@ -71,6 +71,7 @@
 import type { AvailabilityReason, AvailabilitySeam } from './availability.js';
 import {
   BACKGROUND_CLIENT_WAIT_MS,
+  HANDSHAKE_DEADLINE_MS,
   PROFILE_BATCH_COST,
   STUCK_DRAINING_AFTER_MS,
   backgroundBudgetMs,
@@ -116,6 +117,17 @@ import {
 import { FramedChannel, type ReadableByteSource } from './worker-transport.js';
 
 type Socketish = ReadableByteSource & ByteSink & { destroy(): void };
+
+/**
+ * The connect bound's expiry marker.
+ *
+ * A `Symbol` rather than `null`, a sentinel object, or a discriminated wrapper: it is compared
+ * by identity against whatever {@link BrokerClientDependencies.connect} resolves to, and a
+ * symbol is the one value a `Socketish` can never be. `null` would be indistinguishable from a
+ * dependency that resolved `null`, which is exactly the confusable case — the arm that plants a
+ * connect resolving a junk value must not be able to look like an expiry.
+ */
+const CONNECT_EXPIRED: unique symbol = Symbol('cp063.connect-bound-expired');
 
 /* ------------------------------------------------------------------------- */
 /* Configuration                                                              */
@@ -1129,6 +1141,17 @@ export class BrokerClient {
     // something answered and is not serving this call. A busy peer is the second — the channel
     // is sound and the endpoint is live. Reporting `unreachable` for it would tell a caller the
     // opposite of what the peer just said about itself.
+    //
+    // **`endpoint_connect_timeout` is deliberately NOT `proven`, and this is one of the two
+    // sites the compiler will not flag** — a `===` chain admits a new member silently, so both
+    // are named in the CP and armed rather than left to review. The entailment `proven` rests
+    // on is *a live peer affirmatively said something*: `not_ready` carries a proven
+    // {@link HealthObject}, and `endpoint_busy` carries §4.4's typed frame. A connect that
+    // never resolved carries neither, so it takes the `unreachable` side — which is also the
+    // honest reading of `AvailabilityReason.unreachable`'s own contract, *"discovery or connect
+    // found nothing serving"*. Adding a tenth reason for it was rejected: `brokerRealmReason`
+    // maps all nine onto one realm condition, so a tenth would cost a compile error at that
+    // exhaustive switch and buy a distinction no consumer can act on.
     const proven = result.status === 'not_ready' || result.status === 'endpoint_busy';
     return refused(proven ? 'unavailable' : 'unreachable');
   }
@@ -1352,6 +1375,16 @@ export class BrokerClient {
     // against a fixed sleep — and here the peer has explicitly said so rather than merely
     // being slow.
     if (result.status === 'endpoint_busy') return true;
+    // **The second non-exhaustive `===` site, and the one whose omission would be silent.**
+    // A connect abandoned at its bound is the same *kind* of condition as a typed capacity
+    // refusal — transient, cleared by the peer's own accept loop — and a supervisor this
+    // client just elected is precisely where it occurs: §4.8 has it bind its endpoint before
+    // the model load, so a burst of clients can saturate its pre-created instances while it is
+    // still coming up. Returning here would convert that into a hard failure on the one path
+    // §4.7 wrote its bounded wait for. The wait is bounded by `startWaitMs` either way, so a
+    // peer that never frees an instance still ends the poll — it just ends it on the caller's
+    // budget rather than on the first blocked connect.
+    if (result.status === 'endpoint_connect_timeout') return true;
     return result.status === 'not_ready' && result.health.state === 'starting';
   }
 
@@ -1540,6 +1573,83 @@ export class BrokerClient {
   }
 
   /**
+   * Connect, bounded — and dispose of a connection that arrives after the bound.
+   *
+   * ## The gap this closes, measured
+   *
+   * §4.4's handshake deadline is armed in {@link BrokerClient.probe} *after* `connect`
+   * resolves, so until this method existed the connect itself was unbounded from the client's
+   * side. On Windows that is not theoretical: a connect against a named pipe with no free
+   * instance does **not** fail — it blocks inside `WaitNamedPipeW` and was measured returning
+   * `ECONNREFUSED` at **30,005.57 ms** (evidence §b6 §2). §4.7's largest foreground budget is
+   * 14,600 ms, so one saturated listener could hold a caller past its whole budget inside a
+   * single syscall, with no availability event and nothing in the trace.
+   *
+   * ## The bound is the handshake deadline, and shares its knob deliberately
+   *
+   * `handshakeTimeoutMs ?? HANDSHAKE_DEADLINE_MS` — the same expression
+   * {@link BrokerClient.probe} arms its deadline with. Two separate values would let a
+   * configuration make the connect bound longer than the handshake it precedes, which is the
+   * ordering §4.11.3's {@link M3_REPROBE_GAP_UNREACHABLE_MS} derivation depends on. One knob
+   * also means an arm that shortens the handshake shortens this, rather than having to know
+   * about a second constant that did not exist when it was written.
+   *
+   * ## Abandonment must DISPOSE, not merely stop waiting
+   *
+   * The promise is abandoned; the connect is not cancelled — no such operation exists at this
+   * seam, and {@link BrokerClientDependencies.connect} is injected, so this method cannot
+   * reach the socket before it resolves. What it can do is arrange for the socket to be
+   * destroyed the moment it appears. Skipping that would leak a descriptor **and** a pipe
+   * instance on the peer — and the peer is by hypothesis a listener already short of
+   * instances, so the leak would deepen exactly the condition that produced it.
+   *
+   * The disposal is attached to the connect's own promise rather than to the race's result,
+   * because after the bound fires nothing is reading the race any more. `pending.catch` is
+   * live for the same reason and not defensive habit: a connect that *rejects* after
+   * abandonment has no reader left, and an unhandled rejection in a client's failure path is a
+   * second fault reported instead of the first.
+   */
+  private async connectWithin(endpoint: string): Promise<
+    { readonly ok: true; readonly socket: Socketish }
+    | { readonly ok: false; readonly outcome: ProbeOutcome }
+  > {
+    const boundMs = this.config.handshakeTimeoutMs ?? HANDSHAKE_DEADLINE_MS;
+    let abandoned = false;
+
+    const pending = this.deps.connect(endpoint).then((socket) => {
+      if (abandoned) { try { socket.destroy(); } catch { /* already gone */ } }
+      return socket;
+    });
+    pending.catch(() => { /* see the header: a late failure has no reader */ });
+
+    // Assigned synchronously by the executor, mirroring `probe`'s `settle!` — the timer must
+    // be a `const` the `finally` can clear on every path, including the one that throws.
+    let expire!: () => void;
+    const expiry = new Promise<typeof CONNECT_EXPIRED>((resolve) => {
+      expire = () => { resolve(CONNECT_EXPIRED); };
+    });
+    const timer = setTimeout(expire, boundMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
+
+    try {
+      const settled = await Promise.race([pending, expiry]);
+      if (settled === CONNECT_EXPIRED) {
+        abandoned = true;
+        // Content-free, and deliberately not the bound's value: §13.1a (J) keeps details a
+        // closed vocabulary, and every sibling detail in this file is a phrase.
+        return { ok: false, outcome: { status: 'connect_timeout', detail: 'connect deadline' } };
+      }
+      return { ok: true, socket: settled };
+    } catch (error) {
+      // The platform gave up on its own — on Windows, thirty seconds with no free instance.
+      // That is a listener that is not accepting, and it stays `unreachable` (repair-eligible).
+      return { ok: false, outcome: { status: 'unreachable', detail: (error as Error).message } };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
    * One connect-and-handshake attempt — the {@link discover} probe.
    *
    * `token` is the raw `T` for **this attempt only**: `discovery.withGenerationPair` zeroes
@@ -1551,12 +1661,9 @@ export class BrokerClient {
    * release what it opened releases exactly that (see {@link BrokerClient.probeForLiveness}).
    */
   private async probe(endpoint: string, token: Uint8Array, attempt: Attempt): Promise<ProbeOutcome> {
-    let socket: Socketish;
-    try {
-      socket = await this.deps.connect(endpoint);
-    } catch (error) {
-      return { status: 'unreachable', detail: (error as Error).message };
-    }
+    const connected = await this.connectWithin(endpoint);
+    if (!connected.ok) return connected.outcome;
+    const socket = connected.socket;
 
     // ONE promise, one settle function. An earlier draft of this method carried two
     // competing promises and discarded one with `void` — it typechecked cleanly, because
@@ -1598,7 +1705,10 @@ export class BrokerClient {
 
     const deadline = setTimeout(
       () => { this.failHandshake(connection, 'unreachable', 'handshake deadline'); },
-      this.config.handshakeTimeoutMs ?? 5_000,
+      // The literal `5_000` stood here through Rev 45. It is the constant's value, and now that
+      // {@link BrokerClient.connectWithin} bounds the connect with the same expression, the two
+      // being one value is load-bearing rather than incidental — so it is named, not repeated.
+      this.config.handshakeTimeoutMs ?? HANDSHAKE_DEADLINE_MS,
     );
     (deadline as unknown as { unref?: () => void }).unref?.();
 

@@ -265,6 +265,23 @@ export type ProbeOutcome =
    * out of a squatter's reach.
    */
   | { readonly status: 'busy'; readonly detail: string }
+  /**
+   * The **connect did not resolve** within its bound, and was abandoned before a handshake
+   * could begin. Nothing was learned about the peer at all.
+   *
+   * **Distinct from `unreachable`, and the distinction is what keeps this out of repair.**
+   * §4.4's handshake deadline arms only *after* connect resolves, so before this member a
+   * caller could sit inside one connect for as long as the platform's own connect bound —
+   * measured at **30,005 ms** on Windows (evidence §b6 §2), past every foreground budget. The
+   * bound that produces this member is {@link BrokerClient.probe}'s.
+   *
+   * What the platform reports when it *does* give up is `unreachable`, and that must stay
+   * `unreachable`: on Windows the 30,005 ms `ECONNREFUSED` means thirty seconds with no free
+   * pipe instance, which is a listener that is not accepting — the DD-10 case §13.5.1 exists
+   * to repair (evidence §b6 §1(2)). Abandoning *our own* wait proves nothing of the kind: no
+   * instance freed within five seconds is overload or a slow start, not a wedge.
+   */
+  | { readonly status: 'connect_timeout'; readonly detail: string }
   /** Answered, but failed the §4.4 possession proof, or violated the handshake schema. */
   | { readonly status: 'proof_failed'; readonly detail: string };
 
@@ -292,6 +309,28 @@ export type DiscoveryFailure =
    * inside a post-election bounded wait.
    */
   | { readonly status: 'endpoint_busy'; readonly detail: string }
+  /**
+   * Records read, and the **connect never resolved** within its bound (see
+   * {@link ProbeOutcome}'s `connect_timeout`). Nothing answered, and nothing refused.
+   *
+   * **Never repair-eligible** (`monitor.ts`'s triage refuses it as `connect_timeout`), and the
+   * reason is the inverse of `endpoint_busy`'s. `endpoint_busy` is refused because the peer
+   * affirmatively said it is alive; this is refused because *nothing was learned* — a connect
+   * we abandoned after five seconds is evidence about our own patience, not about the peer.
+   * Terminating a supervisor on it would repair on an absence of evidence, which is precisely
+   * what §4.11.3's under-lock sequence exists to prevent.
+   *
+   * **It must not be folded into `endpoint_unreachable` either**, because that member IS
+   * repair-eligible: on Windows the platform's own connect refusal arrives only after thirty
+   * seconds with no free instance, which is a listener that is not accepting. Folding the two
+   * would make an overloaded-but-healthy supervisor a repair candidate at five seconds
+   * (evidence §b6 §1(2), §b7 §8).
+   *
+   * Retried like a `starting` peer inside §4.7's bounded wait — see
+   * `BrokerClient.stillStarting` — because the condition it names is transient by
+   * construction: a saturated listener frees instances as its accept loop runs.
+   */
+  | { readonly status: 'endpoint_connect_timeout'; readonly detail: string }
   /** Answered but unproven, after the retry budget was spent. §4.11.3 may now classify it
    *  unresponsive — subject to that section's own final under-lock re-probe. */
   | { readonly status: 'unproven_peer'; readonly detail: string }
@@ -360,7 +399,11 @@ export async function discover(
       return { status: 'not_ready', health: outcome.health, reconnectsUsed };
     }
 
-    // `unreachable`, `busy` and `proof_failed` all consume the SAME budget (§4.7).
+    // `unreachable`, `busy`, `connect_timeout` and `proof_failed` all consume the SAME budget
+    // (§4.7). `connect_timeout` joins them rather than getting its own allowance for the same
+    // reason `busy` does — and the case is stronger here, because its bound is already a wait:
+    // a second free allowance would let one call spend two full connect deadlines before
+    // reporting anything, which is the stall this member exists to bound.
     //
     // `busy` shares it deliberately rather than getting its own: §4.7 freezes *"one call
     // performs at most one reconnect in total"*, and a second allowance would let a peer that
@@ -370,13 +413,29 @@ export async function discover(
     // that needs longer is inside `awaitStartedSupervisor`'s bounded poll, which treats a busy
     // peer as still coming up.
     if (reconnectsUsed >= MAX_RECONNECTS_PER_CALL) {
+      // **Every member is written out, and the `never` binding is why.** Through Rev 45 this
+      // switch ended in a `default` that mapped everything left to `endpoint_unreachable` —
+      // which is the most consequential classification in the file, since it is the one DD-10
+      // repairs on. A `default` makes *adding* a probe outcome silently repair-eligible: the
+      // compiler flags nothing, and the new member inherits a licence to terminate a
+      // supervisor. `connect_timeout` is exactly such a member, so the shape is changed with
+      // it rather than left for the next one to discover.
       switch (outcome.status) {
         case 'proof_failed':
           return { status: 'unproven_peer', detail: outcome.detail, reconnectsUsed };
         case 'busy':
           return { status: 'endpoint_busy', detail: outcome.detail, reconnectsUsed };
-        default:
+        case 'connect_timeout':
+          return { status: 'endpoint_connect_timeout', detail: outcome.detail, reconnectsUsed };
+        case 'unreachable':
           return { status: 'endpoint_unreachable', detail: outcome.detail, reconnectsUsed };
+        default: {
+          const exhaustive: never = outcome;
+          void exhaustive;
+          // Unreachable while the union is exhausted above. Fails CLOSED — a member nobody
+          // classified is not handed the repair-eligible status by default.
+          return { status: 'records_unusable', detail: 'unclassified probe outcome', reconnectsUsed };
+        }
       }
     }
     reconnectsUsed += 1;
