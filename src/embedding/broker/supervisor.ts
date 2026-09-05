@@ -939,10 +939,12 @@ export class Supervisor {
    *
    * ## Nothing destroys this socket on the delivery path, and that is the whole repair
    *
-   * The refusal is `write` then `end` — a half-close — and the **only** `destroy()` reachable
-   * once the frame is written is {@link BUSY_REFUSAL_DRAIN_MS}'s deadline. This is the third
-   * shape this method has had, and the second one failed for a reason worth stating so it is
-   * not reintroduced:
+   * The refusal is `write` and then **nothing at all** — no `end`, no `destroy`, no half-close
+   * — and the **only** `destroy()` reachable once the frame is written is
+   * {@link BUSY_REFUSAL_DRAIN_MS}'s deadline. {@link Socketish} does not even expose `end`,
+   * which is what stops this shape being undone by hand. Four constructions were measured, one
+   * variable at a time, and **every one that closed the socket after the write lost the frame
+   * on roughly half of all real refusals**:
    *
    * 1. `write()` then `destroy()` — the audit's B-1. Discards the frame outright.
    * 2. `write()` then `end(destroy)` — discards it **intermittently**, because `end`'s
@@ -951,7 +953,10 @@ export class Supervisor {
    *    refusals delivered zero bytes (evidence §b7). An intermittent version of a
    *    misclassification is worse than a constant one: the arm that catches it becomes a
    *    flake, and that is exactly what happened to the census arm.
-   * 3. `write()` then `end()`, deadline-only destroy — this.
+   * 3. `write()` then `end()`, deadline-only destroy — **836 of 1,823 delivered zero bytes
+   *    (46%)**. `end` is not the safer half-close: *any* close after the write does this, which
+   *    is the finding that made the removal the repair.
+   * 4. `write()` and nothing, deadline-only destroy — **this**. 1,825 of 1,825 delivered.
    *
    * The socket is therefore released by whichever comes first: the peer's own close (the
    * ordinary case — `client.ts` settles `busy` and drops in the same tick it parses the

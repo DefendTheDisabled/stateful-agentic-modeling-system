@@ -3890,31 +3890,58 @@ async function awaitEndpointClosed(endpoint: string, ms: number): Promise<boolea
  * The lease-first ordering closes the doubling hazard *by construction*, and M-1 already proves
  * the ordering load-bearing. What neither establishes is the property itself: that across a
  * live idle exit, with a repair-capable client racing it, **two supervisors never coexist**.
- * That is what this samples for.
+ * That is what this samples for — though sampling a property is not the same as attributing it
+ * to a mechanism, and the scope section below states exactly which of the two this arm delivers.
  *
- * ## Coexistence is NOT producible at shipped constants, and the measurement says why
+ * ## What this arm establishes, and what it does NOT — corrected 2026-09-05 (re-verification F-1)
  *
- * A pre-D1 confusable negative was built, run, and then **removed, along with the production
- * seam written to drive it**, because the seam bought no discrimination. The record, so it is
- * not attempted a third time:
+ * **This rig runs the retiring supervisor and this client in ONE process on ONE thread**
+ * (`makeRunRig` → `runSupervisor` on `productionElectionLock`; `new BrokerClient` below), and a
+ * Win32 named mutex is **re-entrant per thread** — an owning thread's further waits return at
+ * once with an incremented recursion count. Measured with a cross-process positive control
+ * (`WAIT_TIMEOUT` while the parent holds) and a post-release negative control. So between these
+ * two participants the election lease **excludes nothing**.
  *
- * Reconstructing the pre-D1 order (endpoint closed unleased, lease taken afterwards) produced
- * observations **indistinguishable** from the shipped order — same trace
+ * **Established here:** the repair actor's *non-destructive behaviour* across a real idle exit —
+ * it passes triage, takes the lock, fails one probe and then does nothing (asserted below: no
+ * second failure, no termination, no repair-elected successor, and no sample showing two) — and
+ * the *auto-start* successor path, `generationsOpened === 1`, the successor arriving through
+ * `shouldAutoStart` rather than through repair.
+ *
+ * **NOT established: that the LEASE is what prevents a doubling.** It cannot be, in this
+ * topology. The arm is *unattributive*, not blind — a doubling would still have been counted had
+ * one occurred, which is what the anti-vacuity assertion protects. D1's exclusion rests instead
+ * on the source ordering (the lease is acquired before `supervisor.stop()` and released after the
+ * compare-and-remove, so the whole endpoint-down/pair-present interval is under it) and on
+ * mutation **M-1**, whose arms inject a `ControlledLock` and are therefore untouched by
+ * re-entrancy. A cross-process observation is a Phase-D field-test observable — the same item
+ * §9.1 item 13's two-process holder-crash arm names.
+ *
+ * The name below still says DECISIVE. It is decisive for the assertions it makes; it is **not**
+ * decisive for lease exclusion. The name is left alone deliberately, because the evidence's
+ * failing/passing-name accounting is keyed to it; renaming it is queued for Rev 47.
+ *
+ * ### The retracted record, kept because the error is the instructive part
+ *
+ * ~~*"Coexistence is NOT producible at shipped constants, and the measurement says why."*~~ A
+ * pre-D1 confusable negative was built, run, and then removed along with the production seam
+ * written to drive it (`RunSupervisorOptions.unleasedEndpointCloseForTest`), on the ground that
+ * it produced observations **indistinguishable** from the shipped order — same trace
  * `["repair_triage_passed", "repair_lock_held", "repair_probe_failed_first"]`, retirement
- * completing at **+3,245 ms** against the pre-D1 arm's **+3,246 ms**. Four independent
- * interventions moved neither number: holding the worker's exit (`stopHoldMs`), raising the
- * teardown lease wait to 20,000 ms, cutting the client handshake timeout to 500 ms, and
- * cutting §4.7's start wait to 200 ms. The retirement completes ≈ 2,000 ms after the endpoint
- * closes — exactly `host.stop()`'s race at `worker-host.ts:1631` — with the lease acquired
- * **uncontended on the first attempt every time**.
+ * completing at **+3,245 ms** against the pre-D1 arm's **+3,246 ms**, and unmoved by four
+ * interventions: holding the worker's exit (`stopHoldMs`), raising the teardown lease wait to
+ * 20,000 ms, cutting the client handshake timeout to 500 ms, and cutting §4.7's start wait to
+ * 200 ms, with the lease acquired *uncontended on the first attempt every time*.
  *
- * The mechanism is in the trace, which reaches `repair_probe_failed_first` and never
- * `..._second`: **M-3 does not hold the election lease across its 5,250 ms re-probe gap.** It
- * releases and retries on a later request — correctly, since holding a machine-wide singleton
- * lock for five seconds on a caller's request path would be a worse defect than the one it is
- * checking for. B-1's *"successor elected beside it"* needs exactly that blocking, so the
- * window closes at `host.stop()`'s bound no matter what the client does. A seam that changes
- * no observable is not worth a branch on the retirement safety path, so it was reverted.
+ * That was explained here as **"M-3 does not hold the election lease across its 5,250 ms
+ * re-probe gap"**, and that sentence is **false about the shipped code**: `runRepair` acquires
+ * the lease, opens its `try`, sleeps the gap *inside* it, and releases in the `finally`
+ * (`monitor.ts:754`, `:761`, `:901-903`, `:996-999`, whose own comment states it owns the lease
+ * for the whole sequence). The real account of those numbers is the per-thread re-entrancy
+ * above: the seam could not have discriminated **in this rig**, cross-process it would have, and
+ * its revert therefore rests on an instrument artefact and is re-opened as a cost call. Do not
+ * re-derive the retracted conclusion from the numbers — they are consistent with both orderings
+ * precisely because the instrument could not tell them apart.
  *
  * **What keeps this arm from being vacuous instead:** the calibration block proves the census
  * discriminates in general, and the arm itself asserts that the census **saw** the successor
@@ -4109,7 +4136,13 @@ describe('CP-063 §4.9 — CENSUS: a retiring supervisor is never doubled', () =
     // "repair_probe_failed_first"]`: the client's repair passed triage against the retiring
     // supervisor's present-pair/silent-endpoint state and took the election lock. It stops
     // there — M-3's second probe never confirms — so nothing is destroyed and no competing
-    // successor is elected, which is what the population assertions above establish.
+    // successor is elected, which is what the population assertions above establish. **Why it
+    // never confirms is NOT established by this arm** (see the scope section in the docstring):
+    // the retirement removes the pair at +3,245 ms, inside M-3's 5,250 ms gap, so the second
+    // probe most likely reads an absent pair and settles `endpoint_vanished` — which emits no
+    // note, hence a trace ending at `..._first`. That reading accounts for every recorded
+    // number but was not re-run with the settle status captured; it is inference, not a
+    // measurement, and is marked as such.
     //
     // This is pinned so a future change that let the chain run to completion here would fail
     // this arm rather than pass it quietly.

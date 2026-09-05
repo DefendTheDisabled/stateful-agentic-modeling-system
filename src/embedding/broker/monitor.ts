@@ -72,14 +72,21 @@
  * discriminate hung from serving, and it was the only gate between two failed probes and
  * `terminateTree`.
  *
- * **What bounds it now** is that every route by which a *healthy* supervisor could present as
- * non-serving has been closed at its source, so the two-observation rule sees load and
- * retirement as the benign events they are:
+ * **What bounds it now** is that the two routes by which a *healthy* supervisor could present as
+ * non-serving have been addressed at their source — **one closed, one narrowed**, and which is
+ * which is stated below — so the two-observation rule sees load and retirement as the benign
+ * events they are:
  *
  *   - **At its connection cap**, a supervisor now answers §4.4's typed `busy` refusal instead
  *     of destroying the socket, so a live-but-loaded peer classifies `endpoint_busy` and is
  *     refused at triage. Previously it reached the client as `endpoint_unreachable` —
- *     indistinguishable from a dead endpoint — which was the audit's B-1.
+ *     indistinguishable from a dead endpoint — which was the audit's B-1. **Narrowed, not
+ *     closed:** `refuseAtCap`'s own failure path still degrades to a bare close when the frame
+ *     cannot be written within {@link BUSY_REFUSAL_DRAIN_MS} — deliberately, since a refusal
+ *     that cannot be delivered must not become a stuck socket — and that reaches the client as
+ *     `'peer closed'` → `unreachable` from a live supervisor. Measured at **0 of 1,825** real
+ *     refusals once the post-write close was removed (evidence §b7), but a rate is not a
+ *     closure: on this route **M-3 below is the remaining gate**, not the typed refusal.
  *   - **While retiring**, a supervisor now holds the election lease *before* it closes its
  *     endpoint, so the endpoint-down/pair-present state is no longer observable under the
  *     lock at all. Previously every §4.9 idle exit passed through it, and a client arriving
@@ -932,11 +939,22 @@ export async function monitor(
     //
     // **So this is a net widening of destructive repair, and its safety is compositional
     // rather than local.** It is warranted only because the two routes by which a *healthy*
-    // supervisor could present as a present-pair/silent-endpoint have been closed at source:
-    // §4.4's typed `busy` refusal (a loaded supervisor now says so) and the lease-first
-    // retirement (a retiring one is no longer observable under the lock). Remove either and
-    // this widening becomes the defect the audit found. It is recorded that way deliberately —
-    // a reader who deletes one of those two must know that this line stops being safe.
+    // supervisor could present as a present-pair/silent-endpoint have been addressed at
+    // source — and they are NOT symmetric:
+    //
+    //   - the **lease-first retirement CLOSES** its route by mechanism: the retiring supervisor
+    //     holds the election lease across the whole endpoint-down/pair-present interval, so
+    //     that state is not observable under the lock at all;
+    //   - §4.4's typed `busy` refusal **NARROWS** its own rather than closing it:
+    //     `refuseAtCap`'s failure path still degrades to a bare close when the frame cannot be
+    //     delivered, so a loaded supervisor can still reach a client as `'peer closed'` →
+    //     `unreachable`. On that route **M-3's two consecutive failures at 5,250 ms is the
+    //     remaining gate, not the refusal** (measured residual: 0 of 1,825 real refusals,
+    //     evidence §b7 — small, but a rate rather than a closure).
+    //
+    // Remove either and this widening becomes the defect the audit found. It is recorded that
+    // way deliberately — a reader who deletes one of those two must know that this line stops
+    // being safe.
     //
     // What reaches here is therefore the hung-supervisor case: a present pair whose endpoint
     // refused twice, at a gap the entrance's benign window cannot span. The three-valued tree
