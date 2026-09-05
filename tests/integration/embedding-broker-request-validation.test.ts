@@ -66,6 +66,7 @@ import {
   PROOF_DOMAIN_SERVER,
   PROTOCOL_VERSION,
   computeProof,
+  encodeFailureHeader,
   encodeHandshakeServerProof,
   encodeHealthObject,
   encodeSuccessHeader,
@@ -74,6 +75,7 @@ import {
   generateToken,
   itemCountViolation,
   parseEmbeddingRequestBytes,
+  recoverRequestId,
   parseHandshakeClientHello,
   parseHandshakeClientProof,
   vectorContractViolation,
@@ -911,9 +913,247 @@ describe('CP-063 §4.6 — accepted-vector contract: finiteness and L2 norm', ()
     server.corruptNext = 'zero';
     const out = await background.embedDocumentBatch(['a']);
 
-    expect(allNull(out)).toBe(true);
-    expect(server.requests).toHaveLength(1);
-    expect(events).toHaveLength(1);
+      expect(allNull(out)).toBe(true);
+      expect(server.requests).toHaveLength(1);
+      expect(events).toHaveLength(1);
+      await client.close();
+    }, 30_000);
+  });
+
+/* ========================================================================= */
+/* §4.6 — the correlatable rejection carries the ORIGINAL id (B1)            */
+/* ========================================================================= */
+
+/**
+ * §4.6: *"The failure header carries the rejected request's original, re-validated
+ * `requestId` whenever recoverable. If it is not recoverable, no failure header can
+ * truthfully correlate the frame and the connection closes; **never synthesize an ID**."*
+ *
+ * **Before B1 nothing exercised `recoverRequestId` at all** — the only mention of it anywhere
+ * under `tests/` was a sentence in `embedding-broker-supervisor-purity.test.ts`'s header
+ * explaining which module it lives in. The single frame any test happened to build put
+ * `requestId` last, which is the one shape under which the Stage-A pattern is correct, so the
+ * defect was unreachable from the suite while being reachable from every real request.
+ *
+ * The shapes below are the four positions a `requestId` can occupy relative to the other
+ * string data in a frame. They are not decoration: the Stage-A class `[\x20-\x7e]` admits `"`
+ * and `\`, and `{1,64}` is greedy, so the defect's visibility depends entirely on what
+ * follows the id — which is exactly what these vary.
+ */
+describe('CP-063 §4.6 — recoverRequestId returns the original id, or nothing', () => {
+  /** The Stage-A pattern, quoted verbatim, so the calibration below is a real comparison. */
+  const STAGE_A_PATTERN = /"requestId"\s*:\s*"([\x20-\x7e]{1,64})"/;
+  const stageARecover = (text: string): string | null => {
+    const m = STAGE_A_PATTERN.exec(text);
+    return m === null ? null : m[1]!;
+  };
+
+  const ID = 'req-0001';
+  const bytes = (s: string): Uint8Array => Buffer.from(s, 'utf8');
+
+  /**
+   * The four shapes. `corruptedByStageA` records what the OLD pattern did with each, and it
+   * is asserted rather than described — a calibration claim nobody checked is how the
+   * original defect survived.
+   */
+  const SHAPES: ReadonlyArray<{
+    readonly name: string;
+    readonly frame: string;
+    readonly corruptedByStageA: boolean;
+  }> = [
+    {
+      name: 'id FIRST — other string fields follow it',
+      frame: `{"requestId":"${ID}","protocolVersion":1,"kind":"document"}`,
+      corruptedByStageA: true,
+    },
+    {
+      name: 'id LAST — the closing quote is the only quote left in range',
+      frame: `{"protocolVersion":1,"kind":"document","requestId":"${ID}"}`,
+      corruptedByStageA: false,
+    },
+    {
+      name: 'id in the MIDDLE — the production shape',
+      frame: `{"protocolVersion":1,"requestId":"${ID}","kind":"document","serviceClass":"foreground"}`,
+      corruptedByStageA: true,
+    },
+    {
+      name: 'id followed by a string field CONTAINING a quote',
+      frame: `{"requestId":"${ID}","texts":["he said \\"hi\\" loudly"]}`,
+      corruptedByStageA: true,
+    },
+  ];
+
+  for (const shape of SHAPES) {
+    test(`recovers the EXACT id — ${shape.name}`, () => {
+      expect(recoverRequestId(bytes(shape.frame))).toBe(ID);
+    });
+  }
+
+  test('CALIBRATION — the Stage-A pattern FAILS the same arms, on 3 of the 4 shapes', () => {
+    // Without this the four arms above could be passing for any reason at all. It also
+    // records the measured "correct on 2/4" as the specific shapes rather than as a count:
+    // the id-last shape is genuinely correct under both patterns, which is precisely why the
+    // suite stayed green.
+    const stageA = SHAPES.map((s) => ({ name: s.name, got: stageARecover(s.frame) }));
+    for (const [i, s] of SHAPES.entries()) {
+      const got = stageA[i]!.got;
+      if (s.corruptedByStageA) {
+        expect(got).not.toBe(ID);
+        // Not merely "different" — LONGER, because the greedy class ran through the closing
+        // quote into the following JSON. That is the mechanism, not just the symptom.
+        expect((got ?? '').length).toBeGreaterThan(ID.length);
+      } else {
+        expect(got).toBe(ID);
+      }
+    }
+    // The defect is a majority of shapes, not an exotic corner.
+    expect(stageA.filter((s) => s.got !== ID)).toHaveLength(3);
+  });
+
+  test('an id containing a BACKSLASH fails safe — null, never a truncated prefix', () => {
+    // JSON-escaped as `\\`. §4.6 forbids synthesizing an id; a silently shortened one is a
+    // WRONG correlation, which is worse than an uncorrelatable rejection. The contract has
+    // exactly two outcomes, and this is the one that must be `null`.
+    const frame = `{"requestId":"ab\\\\cd","kind":"document"}`;
+    const got = recoverRequestId(bytes(frame));
+    expect(got).toBeNull();
+    // CONFUSABLE NEGATIVE: it must not have recovered the prefix `ab`.
+    expect(got).not.toBe('ab');
+  });
+
+  test('the §4.5 bound is re-validated — 64 recovers, 65 does not', () => {
+    const at = 'x'.repeat(64);
+    const over = 'x'.repeat(65);
+    expect(recoverRequestId(bytes(`{"requestId":"${at}","k":1}`))).toBe(at);
+    // The bound is enforced at BOTH ends of the pattern; an over-length id must not recover
+    // as a 64-character truncation of itself.
+    const got = recoverRequestId(bytes(`{"requestId":"${over}","k":1}`));
+    expect(got).toBeNull();
+    expect(got).not.toBe(at);
+  });
+
+  test('an absent or unquoted requestId recovers nothing', () => {
+    expect(recoverRequestId(bytes('{"kind":"document"}'))).toBeNull();
+    expect(recoverRequestId(bytes('{"requestId":12345}'))).toBeNull();
+    expect(recoverRequestId(bytes('not json at all'))).toBeNull();
+  });
+
+  /**
+   * The property the recovery exists for: a rejection the caller can correlate, so its
+   * waiter SETTLES instead of hanging to its deadline.
+   *
+   * The server here does exactly what §4.6 specifies for a frame that failed strict parsing:
+   * recover the id, and answer `invalid_request` against it. The arm is run twice over the
+   * same path with only the recovery function swapped, so the two outcomes are attributable
+   * to the recovery and to nothing else.
+   */
+  async function runCorrelationArm(
+    name: string,
+    recover: (text: string) => string | null,
+  ): Promise<{ settled: boolean; answeredWith: string | null; trueId: string | null }> {
+    const dir = join(root, name);
+    mkdirSync(dir, { recursive: true });
+    const token = generateToken();
+    writeToken(dir, token);
+    const endpoint = freshEndpointName(dir);
+    writeEndpoint(dir, endpoint);
+
+    let answeredWith: string | null = null;
+    // The id the client ACTUALLY sent, read with the fixed recovery — which the unit arms
+    // above establish independently on all four shapes, so using it here is not circular.
+    // Capturing it is what lets the negative arm assert "not the id that was sent" rather
+    // than guessing at a length.
+    let trueId: string | null = null;
+    const server = createServer((socket) => {
+      const reader = new FrameReader('request');
+      let nonceC: string | null = null;
+      let nonceS: string | null = null;
+      let admitted = false;
+      socket.on('data', (chunk) => {
+        reader.push(Buffer.from(chunk));
+        for (;;) {
+          const frame = reader.next();
+          if (frame === null) break;
+          if (!admitted && nonceC === null) {
+            const hello = parseHandshakeClientHello(frame.json);
+            if (!hello.ok) { socket.destroy(); return; }
+            nonceC = hello.value.nonce_c;
+            nonceS = generateNonce();
+            socket.write(encodeResponseFrame(encodeHandshakeServerProof(
+              nonceS, computeProof(token, PROOF_DOMAIN_SERVER, nonceC, nonceS))));
+            continue;
+          }
+          if (!admitted) {
+            const proof = parseHandshakeClientProof(frame.json);
+            if (!proof.ok
+              || !verifyProof(token, PROOF_DOMAIN_CLIENT, nonceC!, nonceS!, proof.value.proof_c)) {
+              socket.destroy();
+              return;
+            }
+            admitted = true;
+            socket.write(encodeResponseFrame(encodeHealthObject({
+              protocolVersion: PROTOCOL_VERSION,
+              buildIdentity: 'sams-test',
+              workerGeneration: GENERATION,
+              state: 'ready',
+              executionProfile: PROFILE,
+              runtimeFacts: { nativeInferenceBuild: { resolution: 'manifest_resolved' } },
+            })));
+            continue;
+          }
+          // Treat every admitted request as one that failed strict parsing, and answer it
+          // the way §4.6 requires. The real id IS present in the frame — the only question
+          // is whether the recovery returns it.
+          trueId = recoverRequestId(Buffer.from(frame.json, 'utf8'));
+          const recovered = recover(frame.json);
+          answeredWith = recovered;
+          if (recovered === null) continue; // not correlatable: §4.6 closes; here, stay silent
+          socket.write(encodeResponseFrame(
+            encodeFailureHeader(recovered, GENERATION, 'invalid_request')));
+        }
+      });
+      socket.on('error', () => { /* the client may drop first */ });
+    });
+    openServers.push(server);
+    await new Promise<void>((resolve) => { server.listen(endpoint, () => { resolve(); }); });
+
+    const seam = new AvailabilitySeam();
+    const { client } = makeClient(dir, seam);
+    // A SHORT budget: the confusable negative is a waiter that does not settle, and the arm
+    // must distinguish "settled" from "eventually timed out" without waiting a real deadline.
+    const settled = await Promise.race([
+      client.embed({ kind: 'document', texts: ['x'], serviceClass: 'foreground' })
+        .then(() => true).catch(() => true),
+      new Promise<boolean>((r) => { setTimeout(() => { r(false); }, 3_000); }),
+    ]);
     await client.close();
-  }, 30_000);
+    return { settled, answeredWith, trueId };
+  }
+
+  test('the caller\'s waiter SETTLES on a correlatable rejection', async () => {
+    const { settled, answeredWith, trueId } = await runCorrelationArm(
+      'correl-fixed', (t) => recoverRequestId(Buffer.from(t, 'utf8')));
+    expect(settled).toBe(true);
+    // The server echoed EXACTLY the id the client sent, which is what made the match
+    // possible. `BrokerClient` generates the id, so this compares against what was observed
+    // on the wire rather than against a literal.
+    expect(trueId).not.toBeNull();
+    expect(answeredWith).toBe(trueId);
+  }, 20_000);
+
+  test('CONFUSABLE NEGATIVE — the Stage-A recovery corrupts the id and the waiter HANGS', async () => {
+    const { settled, answeredWith, trueId } = await runCorrelationArm('correl-stagea', stageARecover);
+    // The measured production failure, reproduced through the real client: a corrupted id,
+    // a rejection the client cannot match to any outstanding request, and a call that never
+    // settles. Same server, same path, same frame — only the recovery differs.
+    expect(trueId).not.toBeNull();
+    expect(answeredWith).not.toBeNull();
+    expect(answeredWith).not.toBe(trueId);
+    // LONGER than what was sent: the greedy class ran through the closing quote. It cannot
+    // exceed 64 — the pattern's own `{1,64}` bounds it — which is why the corruption is
+    // invisible to a bound check and had to be caught by comparing against the true id.
+    expect(answeredWith!.length).toBeGreaterThan(trueId!.length);
+    expect(answeredWith!.length).toBeLessThanOrEqual(64);
+    expect(settled).toBe(false);
+  }, 20_000);
 });
