@@ -3798,13 +3798,29 @@ describe('CP-063 §4.4 — CENSUS: a live supervisor at its cap survives 20 repa
     //
     // The first run of this arm found one client of twenty reaching
     // `["repair_triage_passed", "repair_lock_held"]` against a live, healthy, serving
-    // supervisor. That is a real finding and it is kept: D2's typed `busy` frame protects
-    // connections the supervisor **accepted**, but when the named-pipe instance limit refuses
-    // at *connect* there is no supervisor code path to write a frame at all. That client
-    // classifies `endpoint_unreachable` — not `endpoint_busy` — and D3's widening makes an
-    // `unreachable` observation against a **present** pair repair-eligible. It took the lock
-    // and stopped there: M-3's two-consecutive-probe rule is what held the line, and the
-    // census above is what proves nothing was destroyed.
+    // supervisor. **The observation is real and is kept. The mechanism first offered for it
+    // was inferred from the trace shape and has since been MEASURED FALSE** — see the B6
+    // probes (`stage-b/harness/b6`, evidence §b6). The retracted explanation was that the
+    // named-pipe instance limit refuses at *connect*, where no supervisor code path can write
+    // D2's typed frame, so the client classifies `endpoint_unreachable`. Measured on this
+    // runtime (Bun 1.3.14 / Windows 10.0.19045), that cannot happen in this arm's window:
+    //
+    //   - a connect against a pipe with no free instance does **not** error. It BLOCKS, and
+    //     succeeds as soon as the listener frees one — 200/200 connected against a listener
+    //     whose accept loop was starved for 10 s, every client waiting the block out;
+    //   - it errors only after ~30,005 ms (Win32 `WaitNamedPipeW`), and then `ECONNREFUSED`,
+    //     never `ENOENT` (which is the *absent*-pipe code, returned in ~3 ms).
+    //
+    // This arm's whole episode is ~7-10 s, so no connect here can have produced an error at
+    // all. The `unreachable` therefore arose AFTER the connect succeeded — `'peer closed'`,
+    // a flight-1 write failure, or the handshake deadline — i.e. somewhere on D2's own
+    // refusal path, where the supervisor writes the busy frame and then closes. Which of
+    // those it was is **not established**, and is deliberately not guessed at a second time.
+    //
+    // D3's widening then makes an `unreachable` observation against a **present** pair
+    // repair-eligible, which is why the lock was taken. It stopped there: M-3's
+    // two-consecutive-probe rule is what held the line, and the census above is what proves
+    // nothing was destroyed.
     //
     // So `trace.length === 0` would assert a falsehood. Asserting the triage entry's PRESENCE
     // would be worse — it is a load-dependent race, and an arm that required it would be flaky
