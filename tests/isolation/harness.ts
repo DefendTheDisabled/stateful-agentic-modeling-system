@@ -44,6 +44,14 @@ const SAFE_INHERITED_ENV_KEYS = [
   'PATH', 'Path', 'SYSTEMROOT', 'SystemRoot', 'WINDIR', 'ComSpec', 'PATHEXT',
   'CI', 'TERM', 'NO_COLOR', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE',
   'SAMS_TEST_SIGNAL_FIXTURE',
+  // CP-063 Stage B. The opt-in marker for the VRAM-gated real-chain GPU arm
+  // (`embedding-broker-end-to-end`). It must be INHERITED rather than set per run: the child
+  // that evaluates `test.skipIf` is the isolated test process, and a marker that stops at the
+  // supervisor makes the arm skip while the runner still exits 0 — a silent non-run that reads
+  // as a pass. Precedent is `SAMS_TEST_SIGNAL_FIXTURE` directly above; the key carries no
+  // path, no secret, and no isolation-relevant state, so inheriting it costs the layout
+  // nothing.
+  'CP063_GPU',
 ] as const;
 
 export function isProtectedEnvironmentKey(

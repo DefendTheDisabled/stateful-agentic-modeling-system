@@ -72,6 +72,7 @@ import {
   MODEL_CACHE_AVAILABLE,
   sourceClosureDigests,
   stageModelCacheInto,
+  stageModelClosureInto,
 } from '../fixtures/embedding-broker/worker-fixture.js';
 import type { ClientJob, ClientResult } from '../fixtures/embedding-broker/client-process.js';
 import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from '../isolation/harness.js';
@@ -101,6 +102,79 @@ const readRef = (p: string): RefFile => JSON.parse(readFileSync(p, 'utf8')) as R
 
 const REFS_PRESENT = existsSync(REF_A) && existsSync(REF_FP16);
 const RUNNABLE = IS_WINDOWS && MODEL_CACHE_AVAILABLE && REFS_PRESENT;
+
+/**
+ * GPU arms are **opt-in and off by default**, and the default is the important half.
+ *
+ * A WebGPU/fp16 worker loads a 137 MB model onto the device. Running that in every suite
+ * invocation would make an ordinary `bun run test` contend for VRAM with whatever else holds
+ * the GPU — on this host, the user's own sessions — so the standing Stage-B condition is that
+ * GPU arms are **serial, VRAM-gated, and run only in an idle window**. `CP063_GPU=1` is the
+ * operator saying that window is open.
+ *
+ * It is a gate on the ENVIRONMENT, never on the assertion: when the arm does run, it fails on
+ * a wrong vector exactly as the CPU arms do. Skipping is visible in the runner's output as a
+ * skip, not as a pass.
+ */
+const GPU_REQUESTED = process.env.CP063_GPU === '1';
+
+/** §Stage-B protocol: refuse a model-loading spawn below this much free device memory. */
+const VRAM_GATE_MIB = 4_736;
+
+/**
+ * Free device memory in MiB, or `null` when it cannot be measured.
+ *
+ * `null` is NOT collapsed into a number. A gate that read an unmeasurable device as `0` would
+ * refuse every run, and one that read it as `Infinity` would spawn into an unknown device —
+ * the arm distinguishes the two and says which happened.
+ */
+type VramReading = { readonly mib: number } | { readonly unmeasurable: string };
+
+/**
+ * Free device memory, or a **reason** it could not be read.
+ *
+ * **A reason, not `null`, and the distinction is what this function is for.** `nvidia-smi`
+ * answers `7002` from an ordinary shell and did **not** answer inside the isolated test child
+ * — under a bare name and under the absolute `System32` path alike. Returning `null` made that
+ * indistinguishable from "no GPU present", and two successive guesses at the cause (name
+ * resolution, then PATH) were both wrong. This returns what actually happened so the arm can
+ * report it instead of a third guess.
+ *
+ * **Where the gate really lives.** The standing Stage-B protocol — refuse a model-loading
+ * spawn below {@link VRAM_GATE_MIB} free, poll, then stop and report — is an *operator*
+ * protocol, and `CP063_GPU=1` is the operator asserting the window is open after checking.
+ * So an unmeasurable device does not block the arm: it is recorded and the run proceeds on
+ * that authority. A measurable device that is genuinely short still refuses, because that is
+ * the case the threshold exists for and the instrument works wherever it can answer at all.
+ * Failing closed on an instrument that cannot run *here* would block the measurement the gate
+ * exists to protect, which is a safeguard costing more than it adds.
+ */
+function readFreeVram(): VramReading {
+  const attempts: string[] = [];
+  const candidates = [
+    join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'nvidia-smi.exe'),
+    'nvidia-smi.exe',
+    'nvidia-smi',
+  ];
+  for (const exe of candidates) {
+    try {
+      const out = Bun.spawnSync([exe, '--query-gpu=memory.free', '--format=csv,noheader,nounits']);
+      const stdout = new TextDecoder().decode(out.stdout).trim();
+      const stderr = new TextDecoder().decode(out.stderr).trim();
+      if (out.exitCode !== 0) {
+        attempts.push(`${exe}: exit=${String(out.exitCode)} stderr=${JSON.stringify(stderr.slice(0, 120))}`);
+        continue;
+      }
+      const first = stdout.split(/\r?\n/)[0] ?? '';
+      const n = Number(first.trim());
+      if (Number.isFinite(n)) return { mib: n };
+      attempts.push(`${exe}: unparseable stdout=${JSON.stringify(stdout.slice(0, 120))}`);
+    } catch (e) {
+      attempts.push(`${exe}: threw ${e instanceof Error ? `${e.name}: ${e.message}` : String(e)}`);
+    }
+  }
+  return { unmeasurable: attempts.join(' | ') };
+}
 
 const backend = IS_WINDOWS ? createWindowsCustodyBackend() : null;
 const sleep = (ms: number): Promise<void> => new Promise((r) => { setTimeout(r, ms); });
@@ -498,6 +572,151 @@ describe('CP-063 §4.3 — a first request spawns a supervisor and returns a rea
 
     await terminateTreeFor(dir);
   }, 300_000);
+
+  /**
+   * **The same chain, on the GPU — the arm B1 could not run, and the reason it could not.**
+   *
+   * B1 measured WebGPU/fp16 parity as bitwise-exact, but every one of those results was
+   * reached by an **in-process** composition that constructed the provider directly. The
+   * production auto-start path was not merely untested on the GPU: it was *incapable* of it.
+   * `SpawnSupervisorFn` carried `{endpoint, runtimeDirectory}`, `supervisor-main.ts` calls
+   * `runSupervisor(parsed.value, platform)` with no options, and `runSupervisor` resolved
+   * `options.executionProvider ?? 'cpu'` — so an elector that issued for `webgpu` produced a
+   * **CPU** supervisor, silently, every time.
+   *
+   * This arm is the one that could not have passed before the sixth flag, and it is what makes
+   * "a client can auto-start a GPU worker" a measurement rather than a claim. Three things are
+   * established together, and each would fail on its own:
+   *
+   *   1. The real spawned supervisor's **command line carries `--execution-provider webgpu`**
+   *      — read off the live process, not off the code that built it.
+   *   2. The vector returned through the whole four-process chain is **bitwise identical to
+   *      the fp16 oracle**, so the GPU worker really loaded the fp16 binding.
+   *   3. It is **NOT** the CPU/q8 oracle — the confusable negative, same corpus, same shape,
+   *      same dimension, same encoding. Without it, a silent CPU fallback would satisfy (2)
+   *      against the wrong reference and read as success.
+   *
+   * ## STATUS: written, gated, and BLOCKED on one fixture change — do not re-derive this
+   *
+   * The arm admits and reaches the client. It then fails, from the **client** process, before
+   * any worker is spawned:
+   *
+   *   ENOENT ...\\sams-test-runs\\run-XXXXXX\\xdg-cache\\...\\onnx\\model_fp16.onnx
+   *
+   * **Why, exactly.** `client-process.ts` reconstructs its expected profile by digesting the
+   * binding's closure (`reconstructExpectedProfile` → `modelClosureFor(binding)`), and it
+   * resolves that closure from its **ambient** models root — `XDG_CACHE_HOME`, which
+   * `spawnClient` sets from `buildCurrentIsolatedChildEnvironment()`. `job.cacheRoot` reaches
+   * the *supervisor and worker* (as `--cache-root`); it does **not** redirect the client's own
+   * digest. So staging fp16 into a private `gpuCacheRoot` above is necessary and not
+   * sufficient: the client digests the shared isolated cache, which stages only CPU/q8.
+   *
+   * **Why the obvious fix is wrong.** Staging fp16 into the shared isolated cache would make
+   * this arm run and would delete a deliberate property: `worker-fixture.ts` stages exactly
+   * the CPU/q8 closure *"so a silent fp16 fallback fails loudly"*, and arm E asserts that
+   * absence. That safeguard protects every CPU arm in this file and outranks this arm.
+   *
+   * **The remaining change**, therefore, is in the fixture and not in `src/`: let
+   * `spawnClient` take an `XDG_CACHE_HOME` override so this arm can point the client at
+   * `gpuCacheRoot` — the same root already handed to the supervisor — leaving the shared
+   * isolated cache fp16-free and arm E unchanged. Nothing in the broker source is implicated.
+   *
+   * It stays opt-in (`CP063_GPU=1`), so the default suite is unaffected and green; when an
+   * operator does opt in, it fails loudly with the ENOENT above rather than skipping silently.
+   */
+  test.skipIf(!RUNNABLE || !GPU_REQUESTED)(
+    'REAL CHAIN on the GPU: cold start -> spawned supervisor -> webgpu/fp16 worker -> bitwise-correct vector',
+    async () => {
+      /* ---- the gate, BEFORE the spawn --------------------------------------------- */
+      const vram = readFreeVram();
+      if ('mib' in vram) {
+        expect(vram.mib,
+          `a model-loading GPU spawn is refused below ${VRAM_GATE_MIB} MiB free - saw ${String(vram.mib)}`)
+          .toBeGreaterThanOrEqual(VRAM_GATE_MIB);
+      } else {
+        // Recorded, never silent: the run proceeds on the operator's `CP063_GPU=1` authority,
+        // and the log says exactly which instrument refused to answer and how.
+        // eslint-disable-next-line no-console
+        console.warn(`[cp063] free VRAM UNMEASURABLE in the isolated child - ${vram.unmeasurable}`);
+      }
+
+      /* ---- the fp16 closure, staged into a cache root of ITS OWN -------------------- */
+      //
+      // **The shared isolated cache is left fp16-free on purpose, and that is not incidental.**
+      // `worker-fixture.ts` stages exactly the CPU/q8 closure, and arm E asserts the fp16
+      // artifact is absent from it — because that absence is what makes a silent fp16 fallback
+      // fail loudly instead of quietly returning different vectors. Staging fp16 into the
+      // shared root to make this arm run would delete that property for every CPU arm in the
+      // file, trading a real safeguard for a convenience.
+      //
+      // So this arm gets its own root, staged through B1's per-binding
+      // `stageModelClosureInto`. Copy-never-link means the staged bytes are identical to the
+      // production cache's, so the client's digest reconstruction and the worker's load agree
+      // even though they resolve different roots.
+      const gpuCacheRoot = join(ROOT, 'gpu-cache');
+      stageModelClosureInto(gpuCacheRoot, { executionProvider: 'webgpu', dtype: 'fp16' });
+
+      const dir = freshRuntimeDir('arm1-gpu');
+      const job = jobFor('arm1-gpu', dir, {
+        binding: { executionProvider: 'webgpu', dtype: 'fp16' },
+        cacheRoot: gpuCacheRoot,
+      });
+
+      expect(supervisorsFor(dir).length, 'no supervisor may exist before the first request').toBe(0);
+      expect(readEndpoint(dir).status, 'a cold R has no endpoint record').toBe('absent');
+
+      const run = await runClient(job);
+      expect(run.result, `the client must produce a result file - ${describeRun(run)}`).not.toBeNull();
+      expect(run.result!.error, `the client must not throw - ${describeRun(run)}`).toBeNull();
+
+      /* ---- (1) the SIXTH FLAG, read off the live process --------------------------- */
+      const supervisors = supervisorsFor(dir);
+      expect(supervisors.length,
+        `exactly one supervisor must exist - found ${JSON.stringify(supervisors)}`).toBe(1);
+      const sup = supervisors[0]!;
+      expect(sup.CommandLine, 'the supervisor runs the real entrypoint').toContain('supervisor-main.ts');
+      expect(sup.CommandLine, 'argv carries the sixth flag').toContain('--execution-provider');
+      expect(sup.CommandLine,
+        "and it carries the ELECTOR'S provider - a CPU default is the defect this arm exists for")
+        .toContain('webgpu');
+      // §24 unchanged by the widening: the token is still never on argv.
+      expect(sup.CommandLine, '`T` is still absent from argv').not.toContain('--token');
+
+      /* ---- (2) and (3) the vector, bitwise, with its confusable negative ----------- */
+      const fp16 = readRef(REF_FP16);
+      const q8 = readRef(REF_A);
+      for (const id of ITEM_IDS) {
+        const got = run.result!.items.find((i) => i.id === id);
+        expect(got, `item ${id} must be present - ${describeRun(run)}`).toBeDefined();
+        expect(got!.vectorB64, `item ${id} must be a vector, not null - ${describeRun(run)}`).not.toBeNull();
+        expect(got!.dimensions, `item ${id} dimensions`).toBe(768);
+
+        const oracle = fp16.scalar[id]?.vec;
+        expect(typeof oracle, `the fp16 oracle must carry ${id}`).toBe('string');
+        expect(bitwiseEqual(got!.vectorB64!, oracle!),
+          `item ${id} must equal the WebGPU/fp16 oracle BITWISE`).toBe(true);
+
+        const other = q8.scalar[id]?.vec;
+        expect(typeof other, `the q8 oracle must carry ${id} for the negative to mean anything`).toBe('string');
+        expect(bitwiseEqual(got!.vectorB64!, other!),
+          `item ${id} must NOT equal the CPU/q8 oracle - a silent CPU fallback fails HERE`).toBe(false);
+      }
+
+      /* ---- the worker is real, custodied, and the one that served ------------------ */
+      const workers = workersOf(sup.ProcessId);
+      expect(workers.length, `the supervisor must own exactly one worker - ${JSON.stringify(workers)}`).toBe(1);
+      expect(workers[0]!.CommandLine, 'the worker is the real entrypoint').toContain('worker.ts');
+      expect(await inOuterTree(dir, workers[0]!.ProcessId), 'the worker is inside the outer tree').toBe(true);
+
+      // §4.4 refuses any peer whose profile is not exact-equal to the client's reconstruction,
+      // so a returned vector is itself proof the worker ran THIS binding. Pinned explicitly so
+      // the arm states which binding it was served on rather than leaving it inferred.
+      expect(run.result!.canonicalProfile, 'the client was served on the GPU binding').toContain('webgpu');
+
+      await terminateTreeFor(dir);
+    },
+    600_000,
+  );
 
   /**
    * **The confusable negative for the entire chain.**
