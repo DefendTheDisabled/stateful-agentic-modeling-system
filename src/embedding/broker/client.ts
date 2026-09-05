@@ -1581,9 +1581,19 @@ export class BrokerClient {
    * resolves, so until this method existed the connect itself was unbounded from the client's
    * side. On Windows that is not theoretical: a connect against a named pipe with no free
    * instance does **not** fail — it blocks inside `WaitNamedPipeW` and was measured returning
-   * `ECONNREFUSED` at **30,005.57 ms** (evidence §b6 §2). §4.7's largest foreground budget is
-   * 14,600 ms, so one saturated listener could hold a caller past its whole budget inside a
-   * single syscall, with no availability event and nothing in the trace.
+   * `ECONNREFUSED` at **30,005.57 ms** (evidence §b6 §2).
+   *
+   * A stall that long exceeds **every** foreground budget on `webgpu/fp16` (its largest is
+   * 11,120 ms) and every *scalar* budget on CPU/q8 — query 14,600, document 16,400,
+   * `document_batch(1)` 16,850 ({@link foregroundBudgetMs}'s own table). So one saturated
+   * listener could hold such a caller past its whole budget inside a single syscall, with no
+   * availability event and nothing in the trace. Only CPU/q8's large batches carry a budget
+   * longer than the stall (`document_batch(128)` is 74,000 ms) — and there the stall still buys
+   * nothing, because no handshake was begun.
+   *
+   * The figure is stated this way because the shorter form was wrong: the brief that
+   * commissioned this method called 14,600 ms *"§4.7's largest foreground budget"*, and it is
+   * the **smallest** (evidence §b8 §7).
    *
    * ## The bound is the handshake deadline, and shares its knob deliberately
    *

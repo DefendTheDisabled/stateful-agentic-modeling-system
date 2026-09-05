@@ -10,9 +10,14 @@
  *
  * §4.4's handshake deadline is armed *after* `connect` resolves. Evidence §b6 §2 measured what
  * that costs on Windows: a connect against a named pipe with no free instance does not fail —
- * it blocks inside `WaitNamedPipeW` and returns `ECONNREFUSED` at **30,005.57 ms**. §4.7's
- * largest foreground budget is 14,600 ms, so one saturated listener could hold a caller past
- * its entire budget inside a single syscall.
+ * it blocks inside `WaitNamedPipeW` and returns `ECONNREFUSED` at **30,005.57 ms**. That
+ * exceeds every foreground budget on `webgpu/fp16` (largest 11,120 ms) and every scalar budget
+ * on CPU/q8 (query 14,600, document 16,400, `document_batch(1)` 16,850), so one saturated
+ * listener could hold such a caller past its entire budget inside a single syscall.
+ *
+ * The brief that commissioned this work called 14,600 ms *"§4.7's largest foreground budget"*;
+ * it is the **smallest** — `constants.ts:479` puts `document_batch(128)` at 74,000 ms. The
+ * corrected figure is what this file states (evidence §b8 §7).
  *
  * The remedy is a bound in `BrokerClient.connectWithin`, and the *classification* is the whole
  * difficulty. Evidence §b7 §8 established that neither existing member can carry it:
@@ -861,7 +866,7 @@ describe('CP-063 §4.4 — against a REAL saturated listener (§b6\'s instrument
 
     // Two bounded connects — ~2 x 5,000 ms. The alternative this replaces is the platform's
     // own bound, measured at 30,005.57 ms for ONE connect (evidence §b6 §2), against a
-    // largest-foreground budget of 14,600 ms.
+    // smallest-foreground budget of 14,600 ms (CPU/q8 `query`).
     expect(wholeCallMs).toBeGreaterThanOrEqual(HANDSHAKE_DEADLINE_MS * 2 * 0.8);
     expect(wholeCallMs).toBeLessThan(HANDSHAKE_DEADLINE_MS * 2 + 4_000);
 

@@ -272,8 +272,9 @@ export type ProbeOutcome =
    * **Distinct from `unreachable`, and the distinction is what keeps this out of repair.**
    * §4.4's handshake deadline arms only *after* connect resolves, so before this member a
    * caller could sit inside one connect for as long as the platform's own connect bound —
-   * measured at **30,005 ms** on Windows (evidence §b6 §2), past every foreground budget. The
-   * bound that produces this member is {@link BrokerClient.probe}'s.
+   * measured at **30,005 ms** on Windows (evidence §b6 §2) — past every foreground budget on
+   * `webgpu/fp16` and every scalar budget on CPU/q8 (evidence §b8 §4). The bound that produces
+   * this member is `BrokerClient.connectWithin`'s.
    *
    * What the platform reports when it *does* give up is `unreachable`, and that must stay
    * `unreachable`: on Windows the 30,005 ms `ECONNREFUSED` means thirty seconds with no free
