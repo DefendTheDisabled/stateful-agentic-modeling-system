@@ -522,9 +522,15 @@ export function writeEndpoint(dir: string, endpoint: string): void {
 /**
  * §4.11.5's compare-and-remove teardown, and the reason it is not a plain delete.
  *
- * *"On ordinary teardown the retiring supervisor closes its endpoint, acquires the same
- * election lock, and removes the two files **only if both still match its own pair**; if it
- * cannot acquire the lock or the pair has changed, it leaves them untouched."*
+ * *"…removes the two files **only if both still match its own pair**; if it cannot acquire
+ * the lock or the pair has changed, it leaves them untouched."*
+ *
+ * **D1 inverted the ordering that sentence assumed.** §4.11.5 was written as *"closes its
+ * endpoint, acquires the same election lock"*; the retiring supervisor now acquires the lease
+ * **first** and closes the endpoint under it, so no decision-maker can observe the
+ * endpoint-down/pair-present state. The lock-acquisition branch moved with it: a retirement
+ * that cannot acquire the lease records `retirement_deferred` and keeps serving rather than
+ * reaching this function at all. What survives here is the *compare*, not the locking.
  *
  * The hazard is precise: a slow retiring supervisor whose generation has already been
  * replaced would otherwise delete its **successor's** live records, and the successor would

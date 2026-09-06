@@ -1045,19 +1045,22 @@ export const GPU_REPLACEMENT_RETRY_ALLOWANCE = 1;
 
 /**
  * PROVISIONAL (§4.9, §4.11.5). How long a **retiring** supervisor waits for the election lease
- * before it gives up and leaves its generation pair in place.
+ * on each attempt before it defers the retirement and goes back to serving.
  *
  * **Derived from {@link HANDSHAKE_DEADLINE_MS} rather than chosen**, and the derivation is the
  * argument for the value. §4.11.5 pins the longest an elector may hold the lease: *"The full
  * proof handshake can hold the lease for at most the pinned 5,000-ms handshake deadline;
  * changing that deadline changes the maximum lease hold."* So a wait of exactly that bound is
  * the smallest one under which an ordinary elector's hold cannot alone cause the retiring
- * supervisor to abandon its removal — and a longer one would only delay a process that has
- * already stopped serving.
+ * supervisor to defer — and a longer one would only hold an idle supervisor's model
+ * allocation open while it waits, which is the cost retirement exists to end.
  *
- * Failing to acquire is **not** an error: §4.11.5 defines the outcome — *"if it cannot acquire
- * the lock … it leaves them untouched"* — and the next lock holder's unconditional
- * pre-rotation clear collects the stale pair.
+ * Failing to acquire is **not** an error, but since D1 it is no longer answered by leaving the
+ * pair and exiting: exiting would close the endpoint unleased, which is the window the
+ * lease-first ordering exists to remove. The supervisor records `retirement_deferred`, keeps
+ * serving, and tries again — see {@link SUPERVISOR_TEARDOWN_LEASE_ATTEMPTS} for the round it
+ * belongs to. The next lock holder's unconditional pre-rotation clear still collects a stale
+ * pair when one is left behind.
  */
 export const SUPERVISOR_TEARDOWN_LOCK_WAIT_MS = HANDSHAKE_DEADLINE_MS;
 

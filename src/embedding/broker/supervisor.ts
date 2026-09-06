@@ -353,14 +353,19 @@ export type SupervisorDiagnostic =
    */
   | 'gpu_replacement_refused'
   /**
-   * §4.9 / §4.11.5: the retiring supervisor could not acquire the election lease within its
-   * bound, so it left its generation pair in place rather than removing it unserialized.
+   * §4.9 / §4.11.5: the supervisor **did** retire — it acquired the election lease, stopped
+   * serving, released the model and wrote its exit marker — but had no readable `R/token` at
+   * start, so compare-and-remove had no comparand and the generation pair was left in place.
    *
-   * §4.11.5 names this outcome — *"if it cannot acquire the lock … it leaves them
-   * untouched"* — and the next lock holder's unconditional pre-rotation clear collects the
-   * stale pair. Recorded rather than silent so the branch is observable: a removal that
-   * simply did not happen is otherwise indistinguishable from one that did and found no
-   * match.
+   * **Not a lease failure, and that is the whole distinction.** A retirement that cannot
+   * acquire the lease never reaches this branch: it records `retirement_deferred` and goes
+   * back to serving with its endpoint still bound. This event is emitted *inside* the held
+   * lease, on the `ownTokenHex === null` branch alone — a supervisor that cannot prove which
+   * pair is its own must not delete one that may already belong to a successor.
+   *
+   * Recorded rather than silent so the branch is observable: a removal that simply did not
+   * happen is otherwise indistinguishable from one that did and found no match. The next lock
+   * holder's unconditional pre-rotation clear collects the stale pair.
    */
   | 'generation_pair_retained'
   /**
