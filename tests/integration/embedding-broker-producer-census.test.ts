@@ -177,10 +177,26 @@ describe('CP-063 §9.1 item 19(a) — the §2.4 census anchors still resolve', (
       { file: 'src/injection/pipeline.ts', symbol: 'embedQuery' },
       { file: 'src/files/indexer.ts', symbol: 'processFile' },
       { file: 'src/files/indexer.ts', symbol: 'backfillFileEmbeddings' },
-      { file: 'src/write/embedding.ts', symbol: 'embedQuery' },
-      { file: 'src/write/embedding.ts', symbol: 'embedDocument' },
+      // CP-063 PHASE D SPLIT THIS ROW GROUP IN TWO, and the split is the point rather than
+      // bookkeeping. §2.4's anchors describe the MODEL PROVIDER's behaviour — truncation to
+      // 2,048 characters and the `item_count × longest_truncated_chars` batch planning — and
+      // that behaviour moved wholesale into `write/embedding-core.ts` when the ORT-resident
+      // class was extracted so the plugin host would stop loading ORT (§7.3, §12.2).
+      //
+      // Measured rather than assumed at the move: `EMBEDDING_MAX_BATCH_SIZE` is now 0
+      // occurrences in `embedding.ts` and 6 in `embedding-core.ts`, which is what failed this
+      // test and correctly so. The other three symbols still appear in `embedding.ts` — the
+      // mock and the lazy in-process wrapper implement the same method names — so re-pointing
+      // all four blindly would have kept the test green while quietly dropping the assertion
+      // that the HOST still exposes the batch helper its producers import.
+      { file: 'src/write/embedding-core.ts', symbol: 'embedQuery' },
+      { file: 'src/write/embedding-core.ts', symbol: 'embedDocument' },
+      { file: 'src/write/embedding-core.ts', symbol: 'embedDocumentBatch' },
+      { file: 'src/write/embedding-core.ts', symbol: 'EMBEDDING_MAX_BATCH_SIZE' },
+      // The host-facing half: §2.4's producers call the free `embedDocumentBatch` helper,
+      // which deliberately stayed behind and is what `files/indexer.ts`,
+      // `lifecycle/state-entry-backfill.ts` and `session/session-embeddings.ts` import.
       { file: 'src/write/embedding.ts', symbol: 'embedDocumentBatch' },
-      { file: 'src/write/embedding.ts', symbol: 'EMBEDDING_MAX_BATCH_SIZE' },
     ];
     for (const { file, symbol } of anchors) {
       const present = symbolAppearsIn(join(PACKAGE_ROOT, file), symbol);

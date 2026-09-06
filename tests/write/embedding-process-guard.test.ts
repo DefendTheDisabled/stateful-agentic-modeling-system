@@ -1237,7 +1237,7 @@ describe('CP-062 §12.5 — module ownership and logging guard', () => {
       new URL('../../src/write/embedding-process-guard.ts', import.meta.url),
     ).text();
     const providerSource = await Bun.file(
-      new URL('../../src/write/embedding.ts', import.meta.url),
+      new URL('../../src/write/embedding-core.ts', import.meta.url),
     ).text();
 
     // Calibrate before trusting. BOTH files deliberately document the deletion
@@ -1262,13 +1262,29 @@ describe('CP-062 §12.5 — module ownership and logging guard', () => {
 
   /**
    * §7.2 mandates a re-census after ANY change to either source file, and
-   * fixes the count at 22 emission sites in `write/embedding.ts` plus 2 in
+   * fixes the count at 22 emission sites in the model provider plus 2 in
    * `write/embedding-process-guard.ts` (MF-07). This asserts the count so a
    * later change cannot silently add an undispositioned diagnostic.
+   *
+   * CP-063 PHASE D — THE PROVIDER SOURCE IS NOW `write/embedding-core.ts`. The
+   * ORT-resident class was extracted out of `write/embedding.ts` so the plugin
+   * host would stop loading ONNX Runtime (§7.3, §12.2), and every emission site
+   * moved with it: measured at the move, `embedding.ts` went to 0 emitters and
+   * `embedding-core.ts` holds 22, with the guard unchanged at 2. The census
+   * COUNT is therefore unchanged — which is the corroboration a byte-for-byte
+   * move should produce — and only the file it reads had to follow.
+   *
+   * The sibling MF-06 test above was re-pointed in the SAME change for a reason
+   * worth stating: it scans the provider source for the ABSENCE of
+   * `expectedIntegrity`/`integrity_mismatch`, so after the extraction it was
+   * still passing against a file that no longer contained the code its claim is
+   * about — green, and evidence of nothing. An absence assertion silently
+   * survives losing its subject, where this count assertion fails loudly; both
+   * had to move, and only one of them told us so.
    */
   test('§7.2 — the diagnostic census is exactly 22 + 2 emission sites (MF-07)', async () => {
     const providerSource = await Bun.file(
-      new URL('../../src/write/embedding.ts', import.meta.url),
+      new URL('../../src/write/embedding-core.ts', import.meta.url),
     ).text();
     const guardSource = await Bun.file(
       new URL('../../src/write/embedding-process-guard.ts', import.meta.url),
