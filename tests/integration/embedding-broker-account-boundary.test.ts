@@ -1528,6 +1528,9 @@ describe('CP-063 Phase D §7.2c — live connection counts, over a real channel'
     expect(h.supervisor.connectionCounters()).toEqual({
       connectionsAdmitted: 0, connectionsLive: 0, preHandshakeLive: 0,
       peakLive: 0, capRefusals: 0, busyFramesDelivered: 0, handshakeTimeouts: 0,
+      // Mid-window patch 2's eighth counter. Zero here for the same reason as the rest: no peer
+      // has connected, so no frame has arrived.
+      framesObserved: 0,
     });
 
     const a = await admitPeer(h, 90_001);

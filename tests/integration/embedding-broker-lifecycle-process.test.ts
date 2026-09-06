@@ -113,6 +113,7 @@ import {
 } from '../../src/embedding/broker/failure-record.js';
 import {
   DIAGNOSTICS_COUNTER_KEYS,
+  DIAGNOSTICS_EVENT_CAPACITY,
   initialDiagnostics,
   readDiagnostics,
   writeDiagnostics,
@@ -682,6 +683,15 @@ interface RunRigOptions extends RigOptions {
   readonly provisionDiagnostics?: boolean;
   /** §7.2c's debounce window, shortened so the trailing write is observable inside an arm. */
   readonly diagnosticsDebounceMs?: number;
+  /**
+   * §4.10's custody deadline, forwarded to the composition root by mid-window patch 2.
+   *
+   * The existing wedge arm (block B) drives this through {@link makeRig}, which assembles a
+   * `Supervisor` and host by hand and therefore has **no diagnostics writer at all** — so it
+   * is structurally incapable of observing that the custody deadline is recorded as a
+   * transition, in the way pass 11's hand-assembled rig was blind to the eager start.
+   */
+  readonly custodyDeadlineMs?: number;
 }
 
 interface RunRig {
@@ -789,6 +799,7 @@ function makeRunRig(name: string, options: RunRigOptions): RunRig {
       maxPreHandshakeConnections: options.maxPreHandshakeConnections,
       handshakeDeadlineMs: options.handshakeDeadlineMs,
       diagnosticsDebounceMs: options.diagnosticsDebounceMs,
+      custodyDeadlineMs: options.custodyDeadlineMs,
       diagnostic: (event) => { supEvents.push(event); },
       workerDiagnostic: (event, detail) => { hostEvents.push({ event, detail }); },
     },
@@ -1153,6 +1164,181 @@ describe('CP-063 Phase D §7.2c — runSupervisor writes connection counts to R/
     const client = makeClient(rig.dir, new AvailabilitySeam());
     const vectors = await client.embed({ kind: 'query', texts: ['hello'], serviceClass: 'foreground' });
     expect(vectors[0], 'diagnostics must never be a precondition for serving').not.toBeNull();
+
+    await client.close();
+    rig.stop();
+    expect(await rig.exit).toBe(EXIT_SUPERVISOR_CLEAN);
+  }, 180_000);
+});
+
+/* ========================================================================= */
+/* A3. Phase D patch 2 — the composition root records generation transitions  */
+/* ========================================================================= */
+
+/**
+ * **The wiring `tsc` cannot check, for the second time in two patches.**
+ *
+ * `DiagnosticsIssuance`'s carry-forward fields and `RunSupervisorOptions.custodyDeadlineMs` are
+ * both OPTIONAL — they have to be, since nine rigs and every production caller omit some of
+ * them — so a composition root that never records a transition compiles perfectly. That is
+ * exactly the shape of reading 1's defect: the counters were correct, the schema was correct,
+ * and nothing passed them anywhere.
+ *
+ * The pure rules (bound, de-duplication, carry-forward, the vocabulary, the content-free scan)
+ * are established in `embedding-broker-diagnostics.test.ts` without a filesystem. What only
+ * these arms can establish is that `runSupervisor` reaches `noteTransition` on the real paths
+ * and that the result survives to the file.
+ *
+ * Falsification: if a supervisor retires or kills a wedged worker and `generationTransitions`
+ * is empty in the record afterwards, the patch has not landed where reading 1b needed it,
+ * whatever the pure arms report.
+ */
+describe('CP-063 Phase D patch 2 — runSupervisor writes transitions to R/diagnostics', () => {
+  test.if(IS_WINDOWS)('a supervisor that retires on IDLENESS records `idle_retirement` with its pid', async () => {
+    // The idle window is short so the retirement is caused by genuine idleness rather than by
+    // the stop seam. That distinction matters: `rig.stop()` also reaches teardown, so an arm
+    // that used it would establish that teardown records something — not that an idle
+    // retirement does.
+    const rig = makeRunRig('diag-retire', {
+      mode: 'echo',
+      provisionDiagnostics: true,
+      idleShutdownMs: 1_200,
+      diagnosticsDebounceMs: 100,
+    });
+    expect(await awaitServing(rig), 'the supervisor must reach a ready worker').toBe(true);
+
+    // No client ever connects, so the idle window elapses on its own.
+    expect(await rig.exit).toBe(EXIT_SUPERVISOR_CLEAN);
+
+    const read = readDiagnostics(rig.dir);
+    expect(read.status, 'the record must OUTLIVE the supervisor — that is what it is for').toBe('ok');
+    if (read.status !== 'ok') return;
+
+    const reasons = read.record.generationTransitions.map((t) => t.reason);
+    expect(reasons, 'reading 1b\u2019s question, now answerable').toContain('idle_retirement');
+
+    const end = read.record.generationTransitions.find((t) => t.reason === 'idle_retirement')!;
+    expect(end.generation).toBe(read.record.supervisorGeneration);
+    // The pid is this process — the supervisor's own, which is the broker's tree by
+    // construction. It is the handle for the orphan question reading 1b had to answer by hand
+    // against a process listing.
+    expect(end.byPid).toBe(process.pid);
+    // The elector's `elected` entry is still there ahead of it: the log spans the generation
+    // rather than recording only its last moment.
+    expect(reasons[0]).toBe('elected');
+    // And the marker and the record agree about how this generation ended. Two artefacts
+    // disagreeing about one event would be worse than either alone — which is why the
+    // transition is keyed on `durableExitClass`, the same value the marker carries.
+    const marker = readSupervisorExit(rig.dir);
+    expect(marker.status).toBe('ok');
+    if (marker.status === 'ok') expect(marker.record.exitClass).toBe('idle');
+  }, 180_000);
+
+  test.if(IS_WINDOWS)('a CUSTODY-DEADLINE kill is recorded as `custody_deadline`', async () => {
+    // Block B establishes the custody deadline's *behaviour* (draining, descendant death
+    // verified, outstanding work failed) on a hand-assembled rig. This arm establishes only
+    // that the composition root turns that event into a durable transition — the half block B
+    // is structurally blind to, having no writer.
+    //
+    // The client shape is block B's, and for its reason: a `query` carries a 200 ms budget and
+    // would give up long before a custody deadline fires, so the arm would fail on the client's
+    // clock and read as "the deadline never fired". A 128-item background `document_batch` buys
+    // the largest budget reachable.
+    const CUSTODY_DEADLINE_MS = 2_000;
+    const rig = makeRunRig('diag-custody', {
+      mode: 'wedge',
+      provisionDiagnostics: true,
+      custodyDeadlineMs: CUSTODY_DEADLINE_MS,
+      diagnosticsDebounceMs: 100,
+    });
+    expect(await awaitServing(rig), 'the wedge fixture must still reach READY before it wedges').toBe(true);
+
+    const client = makeClient(rig.dir, new AvailabilitySeam());
+    const texts = Array.from({ length: 128 }, (_, i) => `diag-wedge-${i}`);
+    const started = Date.now();
+    const vectors = await client.embed({ kind: 'document_batch', texts, serviceClass: 'background' });
+    const elapsed = Date.now() - started;
+
+    // §4.10: outstanding work resolves `worker_failed`, surfaced as null.
+    expect(vectors.every((v) => v === null)).toBe(true);
+    // **The SUPERVISOR's deadline ended this, not the client's** — the discrimination block B
+    // records. Without it the arm is satisfied by a client that merely timed out, and the
+    // transition below could have come from something else entirely.
+    expect(elapsed).toBeGreaterThanOrEqual(CUSTODY_DEADLINE_MS);
+    expect(CUSTODY_DEADLINE_MS * 3).toBeLessThan(BACKGROUND_CLIENT_WAIT_MS);
+    expect(rig.supEvents).toContain('worker_custody_deadline');
+
+    expect(
+      await waitFor(() => {
+        const r = readDiagnostics(rig.dir);
+        return r.status === 'ok' && r.record.generationTransitions.some((t) => t.reason === 'custody_deadline');
+      }, 10_000),
+      'the composition root must route the custody deadline to a transition',
+    ).toBe(true);
+
+    const read = readDiagnostics(rig.dir);
+    if (read.status !== 'ok') throw new Error('expected ok');
+    const entry = read.record.generationTransitions.find((t) => t.reason === 'custody_deadline')!;
+    expect(entry.generation).toBe(read.record.supervisorGeneration);
+    expect(entry.byPid).toBe(process.pid);
+
+    await client.close();
+    rig.stop();
+    await rig.exit;
+  }, 180_000);
+
+  test.if(IS_WINDOWS)('served frames are COUNTED, and the ring keeps its lifecycle history', async () => {
+    // Reading 1b measured `eventsDropped: 265` across five connections in 3 m 37 s: the ring
+    // was holding one entry per inbound frame, so the lifecycle history the sixteen slots exist
+    // for was gone within seconds of any traffic.
+    //
+    // The pure confusable negative in `embedding-broker-diagnostics.test.ts` establishes that
+    // this volume WOULD evict the lifecycle events. This arm establishes that the production
+    // composition root does not put them there — which is the claim about wiring, and the one
+    // a reconstruction cannot make.
+    const rig = makeRunRig('diag-frames', {
+      mode: 'echo',
+      provisionDiagnostics: true,
+      diagnosticsDebounceMs: 100,
+    });
+    expect(await awaitServing(rig)).toBe(true);
+
+    const client = makeClient(rig.dir, new AvailabilitySeam());
+    // Comfortably more than the ring holds, so the OLD behaviour could not have kept a single
+    // lifecycle event. Derived from the capacity rather than a bare literal, so a change to
+    // the ring size cannot silently make this arm undiscriminating.
+    const FRAMES = DIAGNOSTICS_EVENT_CAPACITY * 2;
+    for (let i = 0; i < FRAMES; i += 1) {
+      const v = await client.embed({ kind: 'query', texts: [`frame-${i}`], serviceClass: 'foreground' });
+      expect(v[0], 'the arm needs genuinely served frames, not attempted ones').not.toBeNull();
+    }
+
+    expect(
+      await waitFor(() => {
+        const r = readDiagnostics(rig.dir);
+        return r.status === 'ok' && (r.record.framesObserved ?? 0) >= FRAMES;
+      }, 10_000),
+      'the frames must be counted somewhere — they are not in the ring any more',
+    ).toBe(true);
+
+    const read = readDiagnostics(rig.dir);
+    if (read.status !== 'ok') throw new Error('expected ok');
+
+    // 1. The quantity is not lost, only relocated.
+    expect(read.record.framesObserved).toBeGreaterThanOrEqual(FRAMES);
+    // 2. And it is NOT in the ring.
+    expect(read.record.events.map((e) => e.event)).not.toContain('frame_observed');
+    // 3. The lifecycle history the ring is for survived the traffic — the property that was
+    //    actually lost in the field.
+    expect(read.record.events.map((e) => e.event)).toContain('worker_ready');
+    // 4. `eventsDropped` now measures REAL lifecycle overflow rather than ordinary traffic,
+    //    which is what makes it usable as a signal at all.
+    expect(read.record.eventsDropped, 'ordinary traffic must not rotate the ring').toBe(0);
+
+    // CALIBRATION: the events the ring DOES hold are still being recorded, so assertion 2 is
+    // about `frame_observed` specifically and not about an empty or unwritten ring.
+    expect(read.record.events.length).toBeGreaterThan(0);
+    expect(read.record.connectionsAdmitted).toBeGreaterThanOrEqual(1);
 
     await client.close();
     rig.stop();

@@ -48,6 +48,7 @@ import { generateNonce, generateToken } from './protocol.js';
 import {
   branchFor,
   initialDiagnostics,
+  readDiagnostics,
   writeDiagnostics,
   type DiagnosticsBranch,
 } from './diagnostics.js';
@@ -839,6 +840,21 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
     //     explain. The refusal class is returned to nobody, by design; the absent record is
     //     itself the observable, and `claimDiagnostics` reports `absent` when the supervisor
     //     looks for it.
+    //     **Mid-window patch 2: read the OUTGOING record before replacing it.** Every field of
+    //     this file describes the generation that wrote it and is reset here — except
+    //     `generationTransitions`, which is carried forward, because a transition log that
+    //     reset at issuance would answer *"why did this generation start"* and never *"why did
+    //     the last one end."* The second is the question reading 1b could not answer, having
+    //     found the broker on generation 3 with two unexplained transitions behind it.
+    //
+    //     The read is `ok`-or-nothing on purpose. An `absent` record is a first election and a
+    //     `malformed` one is a file no field of which may be believed — carrying a list out of
+    //     either would be the optimistic parse the fail-closed rule exists to prevent. The cost
+    //     of losing the history in those two cases is one generation of context; the cost of
+    //     trusting a corrupt list is a fabricated generation history, which is worse than none.
+    const outgoing = readDiagnostics(dir, deps.verifyAcl);
+    const prior = outgoing.status === 'ok' ? outgoing.record : null;
+
     const derived = resolveRuntimeDirectoryWithBranch();
     writeDiagnostics(dir, initialDiagnostics({
       runtimeDirectory: dir,
@@ -857,6 +873,18 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
       // namespace) records as `null`, meaning not established.
       singletonScope: handle.singletonScope ?? null,
       nowMs: deps.nowMs(),
+      // Mid-window patch 2 — the predecessor's account, and this caller's one piece of
+      // first-hand knowledge about how it ended.
+      priorTransitions: prior?.generationTransitions ?? [],
+      priorGeneration: prior?.supervisorGeneration ?? null,
+      priorWorkerExitClass: prior?.lastWorkerExitClass ?? null,
+      // **`heldLock !== undefined` IS §4.11.3, established structurally rather than inferred.**
+      // `ElectionRequest.heldLock` records that a caller handing in a lease is *"by
+      // construction, inside §4.11.3 — whose steps 1-2 are 'obtain a three-valued tree-liveness
+      // result' and 'terminate … and verify every descendant dead'."* So on this path the
+      // predecessor did not merely vanish: this client killed it, and no other election path
+      // can say so. Every other unrecorded end is recorded `unknown`, which is the truth.
+      priorRepairedByCaller: request.heldLock !== undefined,
     }));
 
     // 4. spawn — after the write-ahead, so a supervisor that dies during startup is visible

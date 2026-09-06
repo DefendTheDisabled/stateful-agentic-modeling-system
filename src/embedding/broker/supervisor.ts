@@ -104,6 +104,8 @@ import {
   claimDiagnostics,
   workerExitClassOf,
   type DiagnosticsWriter,
+  type GenerationTransitionReason,
+  type WorkerExitClass,
   type WorkerExitCodes,
 } from './diagnostics.js';
 // A VALUE import since Stage B (`parseExecutionProvider`), where it was type-only. This adds
@@ -418,6 +420,20 @@ export interface ConnectionCounters {
   readonly capRefusals: number;
   readonly busyFramesDelivered: number;
   readonly handshakeTimeouts: number;
+  /**
+   * Inbound frames observed — mid-window patch 2's replacement for the `frame_observed` ring
+   * entry, which reading 1b measured evicting the record's whole lifecycle history
+   * (`eventsDropped: 265` in 3 m 37 s).
+   *
+   * **Maintained here rather than at the diagnostic sink**, for the reason
+   * `handshakeTimeouts` records: the sink is optional, and a counter that only moved when
+   * someone was listening would report zero on exactly the deployment with none attached.
+   *
+   * **It deliberately does not call `countsChanged()`.** Notifying per frame would flush the
+   * record on the frame path — moving the flood from the ring to the filesystem, which is the
+   * same defect in a more expensive place. It is published by whichever flush comes next.
+   */
+  readonly framesObserved: number;
 }
 
 /**
@@ -894,6 +910,7 @@ export class Supervisor {
   private busyFramesDeliveredTotal = 0;
   private handshakeTimeoutsTotal = 0;
   private peakLiveHighWater = 0;
+  private framesObservedTotal = 0;
 
   /**
    * The content-free connection facts the diagnostics record carries (§7.2c).
@@ -916,6 +933,7 @@ export class Supervisor {
       capRefusals: this.capRefusalsTotal,
       busyFramesDelivered: this.busyFramesDeliveredTotal,
       handshakeTimeouts: this.handshakeTimeoutsTotal,
+      framesObserved: this.framesObservedTotal,
     };
   }
 
@@ -1141,6 +1159,15 @@ export class Supervisor {
     const connection = this.connections.get(connectionId);
     if (connection === undefined || connection.phase === 'closed') return;
 
+    // Mid-window patch 2 — counted here, on the same path that emits, so the count and the
+    // emit describe the same population. Counted BEFORE the emit for the reason
+    // `connection_admitted` records the opposite ordering: a sink that flushed synchronously
+    // should see a record whose count already includes the frame it was told about. No
+    // `countsChanged()` — see {@link ConnectionCounters.framesObserved}.
+    this.framesObservedTotal += 1;
+    // Still emitted: §9.1 item 9 requires every behavioural arm to be observable, and a dozen
+    // arms assert this event through the `diagnostic` seam. What changed is that the
+    // composition root no longer puts it in the record's ring — see `RING_EXCLUDED_SUPERVISOR`.
     this.emit('frame_observed', connectionId);
 
     switch (connection.phase) {
@@ -2392,6 +2419,20 @@ export interface RunSupervisorOptions {
    */
   readonly retirementRetryMs?: number;
   /**
+   * §4.10's custody deadline, lifted from {@link SupervisorConfig} so an arm can reach it.
+   *
+   * Same argument as `teardownLockWaitMs` and `retirementRetryMs` two fields up: at the
+   * production value a wedged-worker arm costs `SUPERVISOR_CUSTODY_DEADLINE_MS` of waiting,
+   * and a branch that expensive to drive is a branch nothing asserts. Mid-window patch 2 needs
+   * it because `custody_deadline` is one of the transitions the composition root records, and
+   * the existing wedge arm uses a hand-assembled rig that has no diagnostics writer at all —
+   * so it is structurally incapable of observing the mapping, in the way pass 11's arm was
+   * blind to the eager start.
+   *
+   * Production passes nothing and keeps the constant.
+   */
+  readonly custodyDeadlineMs?: number;
+  /**
    * The host's own diagnostic sink.
    *
    * Separate from {@link diagnostic} because the two vocabularies are separate and must stay
@@ -2548,12 +2589,104 @@ export async function runSupervisor(
     'worker_death_unverified', 'replacement_bound_reached',
   ]);
 
+  /**
+   * Mid-window patch 2 — events that are emitted but **not** put in the record's 16-slot ring.
+   *
+   * ## The rule, and why it has exactly one member
+   *
+   * An event leaves the ring **only if a counter states the same quantity exactly.** Reading 1b
+   * measured `eventsDropped: 265` across five connections in 3 m 37 s: the ring was holding one
+   * entry per inbound frame, so *"what happened just before it stopped"* — the question §4.8
+   * item 10 keeps this file small in order to answer — was evicted within seconds of any
+   * traffic. `frame_observed` is per-frame and is now exactly counted by
+   * {@link ConnectionCounters.framesObserved}, so it goes.
+   *
+   * **`pre_handshake_cap_refused` is NOT excluded, though it satisfies the same rule.** It is
+   * per-refusal and `capRefusals` states it exactly — and §b7 measured 1,825 of them in one
+   * burst, which would saturate the ring as thoroughly as frames do. It stays because the
+   * Principal's specification enumerates cap refusals among the lifecycle events the sixteen
+   * slots are *for*, and a second exclusion is a scope decision rather than an implementation
+   * one. Recorded here so the next revision decides it deliberately rather than rediscovering
+   * it from a saturated field record.
+   *
+   * **`stale_frame_rejected` is not excluded either, and for the opposite reason**: it is
+   * per-frame in the worst case but no counter carries it, so removing it would lose the fact
+   * rather than relocate it.
+   *
+   * The event is still emitted to `options.diagnostic` above — this governs the *record*, not
+   * the seam that arms observe.
+   */
+  const RING_EXCLUDED_SUPERVISOR: ReadonlySet<SupervisorDiagnostic> = new Set([
+    'frame_observed',
+  ]);
+
+  /**
+   * Mid-window patch 2 — the supervisor events that ARE generation transitions, and what each
+   * one is called in the record's own vocabulary.
+   *
+   * **Mapped here rather than pushed from the `Supervisor`**, because the supervisor already
+   * emits at exactly the decision points — `worker_custody_deadline` at §4.10's hang remedy,
+   * `worker_crashed` from `onUnexpectedDeath`, `gpu_replacement_retried` and
+   * `gpu_posture_latched` inside `decideReplacementPosture`. Adding a second dependency for
+   * facts an existing seam already carries would be a new coupling in a custody-critical class
+   * for no fact it does not already report.
+   *
+   * `worker_crashed` is deliberately absent from this table: it is the one transition whose
+   * reason depends on *how* the worker exited, so it is resolved through
+   * {@link crashTransitionReason} below rather than by a constant.
+   */
+  const TRANSITION_FOR_SUPERVISOR_EVENT: ReadonlyMap<SupervisorDiagnostic, GenerationTransitionReason> = new Map([
+    ['worker_custody_deadline', 'custody_deadline'],
+    ['gpu_replacement_retried', 'replaced_gpu_retry'],
+    ['gpu_posture_latched', 'replaced_cpu_latch'],
+  ]);
+
+  /**
+   * The worker's exit class at the moment a transition is recorded, or `'unknown'`.
+   *
+   * Behind a `let` for the reason `flushDiagnostics` is: `noteSupervisor` is constructed before
+   * `host` exists and is handed to objects whose constructors can emit, so a direct reference
+   * to `host` here would be a use-before-assignment on some path rather than on none.
+   */
+  let currentWorkerExitClass: () => WorkerExitClass = () => 'unknown';
+
+  /**
+   * §4.8a's realm guard and an ordinary crash are two different diagnoses and the record must
+   * not merge them — `constants.ts` spends a paragraph on why `terminal_guard` may not share a
+   * code with a framing violation, and folding them here would undo that at the last step.
+   */
+  const crashTransitionReason = (): GenerationTransitionReason =>
+    (currentWorkerExitClass() === 'terminal_guard' ? 'terminal_guard' : 'crash');
+
+  /**
+   * Record a transition against THIS generation, with this process's pid.
+   *
+   * `process.pid` is admissible because this process is the broker's own supervisor — see
+   * {@link GenerationTransition.byPid}, which excludes client pids structurally by never
+   * offering the elector a way to write one.
+   */
+  const noteTransition = (reason: GenerationTransitionReason, exitClass?: WorkerExitClass): void => {
+    writer?.noteTransition({
+      generation: writer.snapshot().supervisorGeneration,
+      atMs: nowMs(),
+      reason,
+      ...(exitClass !== undefined ? { exitClass } : {}),
+      byPid: process.pid,
+    });
+  };
+
   // The existing sinks are preserved and still fire first: every landed arm that asserts
   // "the supervisor emitted X" must keep passing, and a wrapper that swallowed or reordered
   // them would change what those arms establish.
   const noteSupervisor: DiagnosticSink = (event, connectionId) => {
     options.diagnostic?.(event, connectionId);
-    writer?.note('supervisor', event);
+    if (!RING_EXCLUDED_SUPERVISOR.has(event)) writer?.note('supervisor', event);
+    // Before the flush below, so an event that is both a transition and a flush trigger —
+    // `worker_custody_deadline` is both — writes a record that already carries it. After it,
+    // the transition would wait for the next flush, which on that path may never come.
+    const mapped = TRANSITION_FOR_SUPERVISOR_EVENT.get(event);
+    if (mapped !== undefined) noteTransition(mapped);
+    else if (event === 'worker_crashed') noteTransition(crashTransitionReason(), currentWorkerExitClass());
     if (FLUSH_ON_SUPERVISOR.has(event)) flushDiagnostics();
   };
   const noteWorker: WorkerHostDiagnosticSink = (event, detail) => {
@@ -2612,6 +2745,8 @@ export async function runSupervisor(
       // replacement under a posture the start was refused under.
       gpuPostureAtStart: posture,
       gpuRetryWindowMs: options.gpuRetryWindowMs,
+      // Mid-window patch 2, by the same argument as the two admission bounds above.
+      custodyDeadlineMs: options.custodyDeadlineMs,
     },
     {
       channel: platform.channel,
@@ -2631,6 +2766,11 @@ export async function runSupervisor(
   // the host and supervisor actually report. Every accessor read here is one of the host's
   // `last*` family, which outlive the generation that produced them — the ready-gated
   // accessors return null in exactly the situation this record exists to describe.
+  // Mid-window patch 2 — `host` now exists, so the crash transition can read the real class.
+  // Assigning here rather than declaring it here is what keeps `noteSupervisor` (built above,
+  // and handed to constructors that emit) free of a forward reference.
+  currentWorkerExitClass = (): WorkerExitClass => workerExitClassOf(host.lastExitCode(), WORKER_EXIT_CODES);
+
   const writeDiagnosticsRecord = (): void => {
     if (writer === null) return;
     const stderr = host.lastStderrCounters();
@@ -2826,11 +2966,29 @@ export async function runSupervisor(
   //    posture shut and went on serving on CPU has a class to record and no exit to report;
   //    reading the terminal accessor here would write `idle` and silently drop the latch. See
   //    {@link Supervisor.durableExitClass} for the precedence and its two residuals.
-  writeSupervisorExit(args.runtimeDirectory, supervisor.durableExitClass() ?? 'idle');
+  const durableClass = supervisor.durableExitClass() ?? 'idle';
+  writeSupervisorExit(args.runtimeDirectory, durableClass);
+  // Mid-window patch 2 — **this generation's own end, recorded by the only participant that
+  // knows it.** Reading 1b's whole finding was that two transitions had happened and their
+  // reasons were unrecoverable; this is the half of the repair the supervisor owns. The other
+  // half is the elector's, for the generations that never reach this line because they were
+  // killed.
+  //
+  // Keyed on `durableExitClass` — the same value the marker just carried — rather than on
+  // `terminalCondition`, so the record and the marker cannot disagree about how this
+  // generation ended. `gpu_context_lost` is deliberately NOT mapped: the latch already wrote
+  // `replaced_cpu_latch` when it happened, and that supervisor went on serving, so its END is
+  // an ordinary idle retirement and reporting it as the latch would lose that it retired
+  // cleanly afterwards.
+  noteTransition(durableClass === 'failure_bound_reached' ? 'failure_bound' : 'idle_retirement');
   // The last flush. `host.stop()` above has already fired `worker_exited`/`worker_stderr`, so
-  // this adds the settled counters and the final availability reason rather than repeating
-  // them — and it is the only flush that runs on the ORDINARY idle path, where nothing
-  // failed and no FLUSH_ON_* event ever fired.
+  // this adds the settled counters, the final availability reason and the transition just
+  // recorded rather than repeating them — and it is the only flush that runs on the ORDINARY
+  // idle path, where nothing failed and no FLUSH_ON_* event ever fired.
+  //
+  // **The transition is recorded BEFORE this flush and the ordering is load-bearing**, not
+  // incidental: there is no flush after it. A transition noted afterwards would live in memory
+  // until a process that is about to exit wrote it, which is to say never.
   flushDiagnostics();
   // 4. Compare-and-remove **under the election lease**, which is what §4.11.5 says twice and
   //    §4.9 says again: *"acquires the same election lock, and removes the two files only if
