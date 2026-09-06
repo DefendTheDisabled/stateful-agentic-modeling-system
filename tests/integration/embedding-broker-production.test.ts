@@ -29,7 +29,12 @@ import { fileURLToPath } from 'node:url';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { composeProductionBroker } from '../../src/embedding/broker/production.js';
 import type { ExecutionProvider } from '../../src/embedding/broker/execution-profile.js';
-import { createBrokerEmbeddingProviders } from '../../src/write/embedding.js';
+import {
+  createEmbeddingProvider,
+  InProcessEmbeddingProvider,
+  UnavailableEmbeddingProvider,
+} from '../../src/write/embedding.js';
+import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
 import { resolveConfig } from '../../src/plugin/config.js';
 
 const PACKAGE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
@@ -163,60 +168,106 @@ describe('CP-063 Phase D — composeProductionBroker is total', () => {
 /* ------------------------------------------------------------------------- */
 
 describe('CP-063 §14.2 — the flag selects the broker or the rollback provider', () => {
-  test('disabled returns null, which is what selects the in-process provider', () => {
-    const pair = createBrokerEmbeddingProviders({
-      embedding_broker_enabled: false,
-      embedding_broker_execution_provider: 'webgpu',
-    });
+  const SELECTION = {
+    embedding_device: 'cpu',
+    embedding_broker_execution_provider: 'cpu',
+  } as const;
 
-    expect(pair).toBeNull();
+  test('DISABLED is the only route to the local model — §14.2 rollback is a config act', () => {
+    const pair = createEmbeddingProvider({ ...SELECTION, embedding_broker_enabled: false });
+
+    expect(pair.foreground).toBeInstanceOf(InProcessEmbeddingProvider);
+    expect(pair.foreground).toBe(pair.background);
   });
 
-  test('enabled but UNCOMPOSABLE also returns null — the first-run fallback', () => {
-    // **This arm was written as `if (pair !== null) { …assert the pair… }` and was VACUOUS.**
-    // Under this harness the composition always refuses (`model_artifacts_absent`, measured —
-    // see the confusable-positive arm), so the body never ran: green, and evidence of
-    // nothing. Recorded rather than quietly rewritten, because the reason it happened is
-    // instructive — the conditional was added for "environment tolerance", and tolerating
-    // both branches is how an assertion stops discriminating.
+  test('ENABLED but uncomposable DEGRADES — DD-09, no automatic fallback', () => {
+    // Under this harness composition always refuses `model_artifacts_absent` (measured — see
+    // the confusable-positive arm above), so this is the reachable enabled branch.
     //
-    // What is asserted instead is the branch that is actually reachable, and it is the one
-    // that matters most in production: a host that WANTS the broker but cannot compose one
-    // yet — every fresh installation, before anything has downloaded the model — must fall
-    // back rather than fail. `null` is what selects `InProcessEmbeddingProvider`, which then
-    // downloads the closure so the NEXT session composes successfully.
-    const pair = createBrokerEmbeddingProviders({
-      embedding_broker_enabled: true,
-      embedding_broker_execution_provider: 'cpu',
-    });
+    // **An earlier draft of this arm was `if (pair !== null) { …assert… }` and was VACUOUS** —
+    // the body never ran because the refusal made `pair` null on every run. It is recorded
+    // rather than quietly rewritten, because the cause is instructive: the conditional was
+    // added for "environment tolerance", and tolerating both branches is precisely how an
+    // assertion stops discriminating.
+    const pair = createEmbeddingProvider({ ...SELECTION, embedding_broker_enabled: true });
 
-    expect(pair).toBeNull();
+    expect(pair.foreground).toBeInstanceOf(UnavailableEmbeddingProvider);
+    // The load-bearing negative: an automatic fallback would put ORT in a host that asked not
+    // to have it, reversing the operator's decision by circumstance rather than by choice.
+    expect(pair.foreground).not.toBeInstanceOf(InProcessEmbeddingProvider);
+    expect(pair.foreground).toBe(pair.background);
   });
 
-  test('the enabled and disabled paths reach null by DIFFERENT routes', () => {
-    // Both arms above return null, so on their own they cannot show that the flag is read at
-    // all — a factory that ignored its input and always returned null would pass both. The
-    // discrimination is that only the disabled path short-circuits BEFORE composing, which is
-    // observable in the source: the flag is checked first and returns without calling the
-    // composer.
-    //
-    // A structural check rather than a behavioural one, and labelled as such. The behavioural
-    // proof that an ENABLED, composable host yields two distinct façades needs a broker that
-    // actually serves, and it belongs with the runtime census that constructs a provider
-    // through the real factory against a fixture supervisor — not here, where the model
-    // closure is absent by construction.
-    const source = readFileSync(
-      join(PACKAGE_ROOT, 'src', 'write', 'embedding.ts'), 'utf8');
-    const flagAt = source.indexOf('if (!config.embedding_broker_enabled)');
-    const composeAt = source.indexOf('composeProductionBroker({');
+  test('the two configs reach DIFFERENT providers — the flag is genuinely read', () => {
+    // Without this pair, both arms above are satisfied by a factory that ignored its input.
+    const disabled = createEmbeddingProvider({ ...SELECTION, embedding_broker_enabled: false });
+    const enabled = createEmbeddingProvider({ ...SELECTION, embedding_broker_enabled: true });
 
-    // Each must be found, or the ordering comparison passes vacuously.
-    expect(flagAt).toBeGreaterThan(0);
-    expect(composeAt).toBeGreaterThan(flagAt);
-    // …and the mapping really does hand back the composition's own two members, rather than
-    // one provider twice.
-    expect(source.includes('foreground: result.composition.providers.foreground')).toBe(true);
-    expect(source.includes('background: result.composition.providers.background')).toBe(true);
+    expect(disabled.foreground).toBeInstanceOf(InProcessEmbeddingProvider);
+    expect(enabled.foreground).toBeInstanceOf(UnavailableEmbeddingProvider);
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* 3b — the degraded provider's event contract                                */
+/* ------------------------------------------------------------------------- */
+
+describe('CP-063 DD-09 — the degraded provider makes the condition VISIBLE', () => {
+  /**
+   * Driven on an INJECTED seam rather than through the factory, deliberately.
+   *
+   * CP-062's realm condition is process-global and `enterUnavailable` carries a repeat guard,
+   * so an assertion against the live realm would depend on what every other test in the run
+   * had already entered — order-dependent, and vacuous whenever some earlier condition was
+   * still live. Owning the seam makes the per-call event count exact.
+   */
+  function collect(): { seam: AvailabilitySeam; seen: AvailabilityUpdate[] } {
+    const seam = new AvailabilitySeam();
+    const seen: AvailabilityUpdate[] = [];
+    seam.subscribe((u) => { seen.push(u); });
+    return { seam, seen };
+  }
+
+  test('exactly ONE typed event per caller-visible failed call (§9.1 item 20)', async () => {
+    const { seam, seen } = collect();
+    const provider = new UnavailableEmbeddingProvider(seam);
+
+    expect(await provider.embedQuery('a')).toBeNull();
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.reason).toBe('unreachable');
+
+    expect(await provider.embedDocument('b')).toBeNull();
+    expect(seen).toHaveLength(2);
+
+    // A batch is ONE caller-visible call, so it emits ONE event — not one per item. This is
+    // the same rule the real façade follows for its >128 partition path.
+    expect(await provider.embedDocumentBatch(['c', 'd', 'e'])).toEqual([null, null, null]);
+    expect(seen).toHaveLength(3);
+  });
+
+  test('the EMPTY batch emits nothing — it wrote no request and failed nothing', async () => {
+    const { seam, seen } = collect();
+    const provider = new UnavailableEmbeddingProvider(seam);
+
+    expect(await provider.embedDocumentBatch([])).toEqual([]);
+    // The confusable negative for the arm above: if this emitted, "one event per call" would
+    // be reporting the broker unavailable on a call that succeeded vacuously.
+    expect(seen).toHaveLength(0);
+
+    // …and the same provider still emits for a NON-empty batch, so the silence above is about
+    // emptiness rather than a provider that never emits at all.
+    await provider.embedDocumentBatch(['x']);
+    expect(seen).toHaveLength(1);
+  });
+
+  test('it answers dimensions/modelId without a model, as the façade does', () => {
+    const { seam } = collect();
+    const provider = new UnavailableEmbeddingProvider(seam);
+
+    // Callers read these synchronously before any embedding; a degraded provider that answered
+    // 0 or threw would break call sites that size buffers from it.
+    expect(provider.dimensions).toBeGreaterThan(0);
+    expect(provider.modelId.length).toBeGreaterThan(0);
   });
 });
 

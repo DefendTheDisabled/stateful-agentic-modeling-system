@@ -492,7 +492,19 @@ describe('CP-062 §10.9 / V-19 — hook_enabled: false is a stated scope boundar
     // The transform hook is what `hook_enabled: false` gates, not init.
     expect(source.includes('validateEmbeddingHealthSingleton()')).toBe(true);
     const validateAt = source.indexOf('validateEmbeddingHealthSingleton()');
-    const providerAt = source.indexOf('createEmbeddingProvider(resolvedConfig.embedding_device)');
+    // CP-063 Phase D pass 2 changed this anchor, and the PROPERTY is unchanged.
+    //
+    // Rev 48 §7.2c requires `plugin/index.ts` to "replace single-provider construction with the
+    // production factory pair", so the factory now takes the resolved config — it must read
+    // `embedding_broker_enabled` and the broker's own two-valued provider — and returns
+    // `{ foreground, background }`. The old literal
+    // `createEmbeddingProvider(resolvedConfig.embedding_device)` therefore no longer appears.
+    //
+    // This is the same kind of update R-05 made below, for the same reason: the literal is an
+    // ANCHOR for an ordering property, not the property itself. What is asserted is still
+    // CP-062's frozen order — health validation precedes provider construction — and the
+    // non-vacuity guard below still fails closed if the anchor stops matching.
+    const providerAt = source.indexOf('createEmbeddingProvider(resolvedConfig)');
     // Frozen order: health validation precedes provider construction.
     expect(validateAt).toBeGreaterThan(0);
     expect(providerAt).toBeGreaterThan(validateAt);

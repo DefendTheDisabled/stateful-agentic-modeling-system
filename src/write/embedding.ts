@@ -32,6 +32,10 @@ import { samsDebug } from '../core/debug.js';
 // package, no FFI at load time, no realm guard), never the model itself.
 import { composeProductionBroker } from '../embedding/broker/production.js';
 import type { ExecutionProvider } from '../embedding/broker/execution-profile.js';
+// DD-09's degradation machinery. Reused rather than reimplemented: the episode semantics
+// (first failure enters CP-062's condition, later ones absorbed) are subtle enough that a
+// parallel implementation would be a second thing to keep correct.
+import { AvailabilitySeam, BrokerRealmMirror, CORE_REALM_HOOKS } from '../embedding/broker/availability.js';
 import { getEmbeddingRealmGuard } from './embedding-process-guard.js';
 
 // Re-export the interface from types
@@ -261,16 +265,160 @@ export class InProcessEmbeddingProvider implements EmbeddingProvider {
 }
 
 /**
- * Factory function to create the default embedding provider.
- * Accepts optional device config from sams.json (default: 'auto').
+ * The DEGRADED provider — CP-063 DD-09 and §4.10's no-automatic-fallback rule.
  *
- * Returns the **in-process** provider — CP-063 §14.2's rollback mode, and the path taken
- * whenever the broker is disabled or cannot be composed. The broker pair is selected by
- * {@link createBrokerEmbeddingProviders}, which the caller consults first; see the note there
- * for why the selection is a sibling function rather than a flag on this one.
+ * ## Why a broker that cannot be composed does NOT become the in-process model
+ *
+ * This is the correction Rev 48 makes explicit, and it is a safety property rather than a
+ * preference. `embedding_broker_enabled: true` is a statement that this host does **not** load
+ * ONNX Runtime. If a composition refusal silently constructed {@link InProcessEmbeddingProvider}
+ * instead, the single decision the whole CP exists to enforce would be reversed by a
+ * *circumstance* — a missing model closure, a non-Windows host — with no operator act and no
+ * signal. §4.10 already applies the same rule inside the broker: GPU loss selects the tabled
+ * CPU worker, never the local model.
+ *
+ * So the rollback is a **config act and only a config act**: `embedding_broker_enabled: false`.
+ * Runtime failure degrades instead, and degradation here means exactly what it means everywhere
+ * else in SAMS — null / all-null, which every call site already reads as FTS-only or pending.
+ *
+ * ## The condition is made VISIBLE, not merely returned
+ *
+ * Returning nulls silently would leave CP-062's readers reporting a healthy semantic path while
+ * nothing could embed. Each caller-visible failure therefore emits exactly one typed event on
+ * the seam (§9.1 item 20), and a {@link BrokerRealmMirror} over that seam enters CP-062's live
+ * condition once — `broker_unavailable`, via `brokerRealmReason` — and absorbs the rest.
+ *
+ * This reuses the broker's own proven machinery rather than a parallel path, which matters
+ * because the episode semantics are subtle: first failure enters, later failures are absorbed,
+ * and a success would clear. No success ever arrives here, so the condition correctly persists
+ * for this provider's lifetime; a later session that can compose starts clean.
+ *
+ * ## The empty batch emits nothing, and that is deliberate
+ *
+ * `embedDocumentBatch([])` wrote no request and failed nothing —
+ * {@link BrokerEmbeddingProvider.embedDocumentBatchAttributed} makes the same exception for the
+ * same reason. Emitting there would report the broker unavailable on a call that succeeded
+ * vacuously.
  */
-export function createEmbeddingProvider(device?: EmbeddingDevice): EmbeddingProvider {
-  return new InProcessEmbeddingProvider(device ?? DEFAULT_EMBEDDING_DEVICE);
+export class UnavailableEmbeddingProvider implements EmbeddingProvider {
+  /** Fixed facts about the model, answerable without one — as the broker façade answers them. */
+  readonly dimensions = EMBEDDING_DIMENSIONS;
+  readonly modelId = EMBEDDING_MODEL_ID;
+
+  private readonly seam: AvailabilitySeam;
+
+  constructor(seam: AvailabilitySeam) {
+    this.seam = seam;
+  }
+
+  /**
+   * One typed event per caller-visible failed call. `unreachable` is §4.3's own reason for
+   * "nothing serving could be reached", which is precisely a composition that produced no
+   * client — and `brokerRealmReason` maps every broker reason onto the single
+   * `broker_unavailable` the user is shown.
+   */
+  private fail(): null {
+    this.seam.emit('unreachable');
+    return null;
+  }
+
+  async embedDocument(_text: string): Promise<Float32Array | null> {
+    return this.fail();
+  }
+
+  async embedQuery(_text: string): Promise<Float32Array | null> {
+    return this.fail();
+  }
+
+  async embedDocumentBatch(texts: string[]): Promise<(Float32Array | null)[]> {
+    if (texts.length === 0) return [];
+    this.fail();
+    return texts.map(() => null);
+  }
+}
+
+/**
+ * The broker's slice of `SamsConfig`, restated structurally.
+ *
+ * Deliberately **not** `import type { SamsConfig } from '../plugin/config.js'`. A type-only
+ * import is erased at emit but is still an edge the purity walkers traverse (evidence §23.4),
+ * and `write/` depending on `plugin/` inverts the layering — `plugin/index.ts` already imports
+ * this module. Naming the fields it actually reads also makes the dependency honest: the
+ * factory does not need a whole config, and a test can drive it without building one.
+ *
+ * `embedding_device` is here because Rev 48 scopes it precisely: it *"controls only the
+ * explicit disabled-broker fallback"*. It reaches the in-process provider and nothing else —
+ * the broker's binding comes from `embedding_broker_execution_provider`, whose vocabulary is
+ * two-valued rather than five.
+ */
+export interface EmbeddingProviderSelection {
+  readonly embedding_device: EmbeddingDevice;
+  readonly embedding_broker_enabled: boolean;
+  readonly embedding_broker_execution_provider: ExecutionProvider;
+}
+
+/**
+ * Factory function to create the host's embedding providers — **one pair, always**.
+ *
+ * ## Three outcomes, and only one of them loads a model into this process
+ *
+ * | Config | Result | Loads ORT here? |
+ * |---|---|---|
+ * | `enabled: true`, composable | the broker façades over one shared client | no |
+ * | `enabled: true`, refused | {@link UnavailableEmbeddingProvider} — all-null, one typed event | **no** |
+ * | `enabled: false` | the in-process pair (§14.2 rollback) | yes, lazily |
+ *
+ * The middle row is the one Rev 48 corrects and the one the runtime census discriminates: an
+ * automatic fallback would put the core — and ONNX Runtime — into a host that had asked not to
+ * have it. See {@link UnavailableEmbeddingProvider}.
+ *
+ * ## Why a PAIR rather than one provider
+ *
+ * §4.5 carries the foreground/background service class **on the instance**, so that a call site
+ * cannot forget it: obtaining a façade requires naming a class, and there is no setter. The
+ * factory therefore hands back both, and each producer is wired to the one its latency context
+ * requires (§7.2c). One shared client underneath, never two — two would take two of §4.4's
+ * sixteen pre-handshake slots and let the classes observe different generations.
+ *
+ * Never throws: {@link composeProductionBroker} is total and this function adds no failure.
+ */
+export function createEmbeddingProvider(config: EmbeddingProviderSelection): EmbeddingProviderPair {
+  if (!config.embedding_broker_enabled) {
+    // §14.2's rollback, reached ONLY here — by an explicit operator choice in sams.json.
+    //
+    // ONE instance exposed as both members, deliberately. The in-process model has no service
+    // class to distinguish, and a second instance would mean a second resident model, a second
+    // circuit breaker and a second pipeline — a different object graph than SAMS had before
+    // CP-063, which is exactly what a rollback must not be.
+    samsDebug.info('embedding', 'broker disabled by config — in-process rollback (§14.2)');
+    const inProcess = new InProcessEmbeddingProvider(config.embedding_device ?? DEFAULT_EMBEDDING_DEVICE);
+    return { foreground: inProcess, background: inProcess };
+  }
+
+  const result = composeProductionBroker({
+    executionProvider: config.embedding_broker_execution_provider,
+  });
+
+  if (!result.ok) {
+    // DD-09: degrade, never substitute the local model. The reason is recorded so the two
+    // no-vector states — refused composition and a broker that is simply down — stay
+    // distinguishable in diagnosis rather than only in outcome.
+    samsDebug.info('embedding', 'broker unavailable — degrading, NOT falling back to in-process', {
+      reason: result.reason,
+    });
+    // One seam and one mirror shared by both members, for the reason `createBrokerProviders`
+    // shares them: availability is a property of the broker, not of the class that observed it.
+    // Two mirrors would each open an episode for one outage.
+    const seam = new AvailabilitySeam();
+    new BrokerRealmMirror(seam, CORE_REALM_HOOKS);
+    const degraded = new UnavailableEmbeddingProvider(seam);
+    return { foreground: degraded, background: degraded };
+  }
+
+  return {
+    foreground: result.composition.providers.foreground,
+    background: result.composition.providers.background,
+  };
 }
 
 /**
@@ -285,73 +433,3 @@ export interface EmbeddingProviderPair {
   readonly background: EmbeddingProvider;
 }
 
-/**
- * The broker's slice of `SamsConfig`, restated structurally.
- *
- * Deliberately **not** `import type { SamsConfig } from '../plugin/config.js'`. A type-only
- * import is erased at emit but is still an edge the purity walkers traverse (evidence §23.4),
- * and `write/` depending on `plugin/` inverts the layering — `plugin/index.ts` already imports
- * this module. Naming the two fields it actually reads also makes the dependency honest: this
- * function does not need a whole config, and a test can drive it without building one.
- */
-export interface BrokerSelection {
-  readonly embedding_broker_enabled: boolean;
-  readonly embedding_broker_execution_provider: ExecutionProvider;
-}
-
-/**
- * Select the broker façades, or `null` to fall back to the in-process provider.
- *
- * ## Why this is a sibling of `createEmbeddingProvider` rather than a flag on it
- *
- * Three constraints meet here, and only this shape satisfies all three:
- *
- *   1. **`createEmbeddingProvider(device?)` is synchronous and returns ONE provider.** §4.5
- *      needs *two* façades over *one* client — two handshakes would take two of §4.4's sixteen
- *      pre-handshake slots and let the classes observe different generations. A function
- *      returning a single provider cannot express a shared pair without module-level mutable
- *      state, which is ambient coupling a test cannot reset.
- *   2. **The construction site's call form is load-bearing.**
- *      `tests/plugin/embedding-visibility.test.ts` locates
- *      `createEmbeddingProvider(resolvedConfig.embedding_device)` by exact literal to assert
- *      CP-062's frozen order — health validation precedes provider construction. Adding a
- *      second argument there would break the anchor for a reason unrelated to the property.
- *   3. **The signature is public API.** `src/index.ts` re-exports this module; widening
- *      `createEmbeddingProvider` would change the package surface for every consumer.
- *
- * So the flag is read here, the rollback constructor keeps its exact meaning and signature,
- * and the caller writes `pair?.foreground ?? createEmbeddingProvider(...)`.
- *
- * ## `null` has two causes and they are not the same
- *
- * Disabled (`embedding_broker_enabled: false`) is a **choice** — §14.2's rollback. A refusal
- * from {@link composeProductionBroker} is a **circumstance**: not Windows, an untabled
- * provider, unreadable dependency manifests, or — the one that will fire most — the model
- * closure not yet on disk, since a client cannot digest artifacts that do not exist. Both
- * yield the in-process provider, which is correct for both, and the refusal reason is logged
- * so the two are distinguishable in diagnosis rather than only in outcome.
- *
- * Never throws: composition is total, and this function adds no failure of its own.
- */
-export function createBrokerEmbeddingProviders(config: BrokerSelection): EmbeddingProviderPair | null {
-  if (!config.embedding_broker_enabled) {
-    samsDebug.debug('embedding', 'broker disabled by config — using the in-process provider');
-    return null;
-  }
-
-  const result = composeProductionBroker({
-    executionProvider: config.embedding_broker_execution_provider,
-  });
-
-  if (!result.ok) {
-    samsDebug.info('embedding', 'broker unavailable — using the in-process provider', {
-      reason: result.reason,
-    });
-    return null;
-  }
-
-  return {
-    foreground: result.composition.providers.foreground,
-    background: result.composition.providers.background,
-  };
-}
