@@ -306,13 +306,26 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
     // modules." Measured here rather than trusted, and the measurement exposed something a
     // careless assertion would have hidden: the thirteen are written in TWO syntactic forms.
     //
-    //   nine   `embeddingProvider.embedQuery(...)`      - a property access on the provider
-    //   four   `embedDocumentBatch(embeddingProvider,…)` - the FREE helper that deliberately
-    //                                                      stayed in write/embedding.ts
+    //   five   `embeddingProvider.embedQuery(...)`       - a property access on the provider
+    //   eight  a FREE helper in write/embedding.ts, called by name
     //
-    // A counter matching only the property-access form reports 9, misses every batch drain,
+    // A counter matching only the property-access form reports 5, misses every durable write,
     // and still passes its own assertion. That is the vacuity this case is built to prevent.
+    //
+    // CP-063 pass 3 moved eight of the thirteen from the property-access form to the free-helper
+    // form WITHOUT changing how many there are: the four scalar durable writes became
+    // `embedDocumentAttributed(provider, …)` and the four batch drains became
+    // `embedDocumentBatchAttributed(provider, …)`, so the binding travels with the vector from
+    // the call that produced it (§13.1a (I)). The five query sites write no vector and are
+    // untouched. The census therefore still measures THIRTEEN across TEN modules — the totals
+    // below are unchanged, and this counter is widened to follow the rename rather than
+    // relaxed to tolerate it.
     const METHODS = new Set(['embedQuery', 'embedDocument', 'embedDocumentBatch']);
+    const FREE_HELPERS = new Set([
+      'embedDocumentBatch',
+      'embedDocumentAttributed',
+      'embedDocumentBatchAttributed',
+    ]);
     const countCalls = (absolute: string): number => {
       const source = parseFile(absolute);
       let n = 0;
@@ -321,9 +334,9 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
           const callee = node.expression;
           // Form 1: a method on the provider.
           if (ts.isPropertyAccessExpression(callee) && METHODS.has(callee.name.text)) n += 1;
-          // Form 2: the free helper, called by name. An IMPORT of the same name is not a
+          // Form 2: a free helper, called by name. An IMPORT of the same name is not a
           // CallExpression and so cannot inflate this count.
-          else if (ts.isIdentifier(callee) && callee.text === 'embedDocumentBatch') n += 1;
+          else if (ts.isIdentifier(callee) && FREE_HELPERS.has(callee.text)) n += 1;
         }
         ts.forEachChild(node, visit);
       };
@@ -359,12 +372,17 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
     const count = (code: string): number => {
       const source = ts.createSourceFile('calib.ts', code, ts.ScriptTarget.Latest, true);
       const METHODS = new Set(['embedQuery', 'embedDocument', 'embedDocumentBatch']);
+      const FREE_HELPERS = new Set([
+        'embedDocumentBatch',
+        'embedDocumentAttributed',
+        'embedDocumentBatchAttributed',
+      ]);
       let n = 0;
       const visit = (node: ts.Node): void => {
         if (ts.isCallExpression(node)) {
           const callee = node.expression;
           if (ts.isPropertyAccessExpression(callee) && METHODS.has(callee.name.text)) n += 1;
-          else if (ts.isIdentifier(callee) && callee.text === 'embedDocumentBatch') n += 1;
+          else if (ts.isIdentifier(callee) && FREE_HELPERS.has(callee.text)) n += 1;
         }
         ts.forEachChild(node, visit);
       };
@@ -373,12 +391,21 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
     };
     expect(count('await provider.embedQuery(t);')).toBe(1);
     expect(count('await embedDocumentBatch(provider, texts);')).toBe(1);
+    // CP-063 pass 3's two attributed helpers are seen in the same free-helper form. Without
+    // these, the counter silently reports 0 for every durable write site the pass created and
+    // the census total would have to be WEAKENED to stay green — the exact laundering this
+    // calibration exists to prevent.
+    expect(count('const a = await embedDocumentAttributed(provider, text);')).toBe(1);
+    expect(count('const b = await embedDocumentBatchAttributed(provider, texts);')).toBe(1);
     // An import and a comment are not calls - the real drains import the helper they call, so
     // a text-based counter would report 2 for this line pair and inflate the census by four.
     expect(count("import { embedDocumentBatch } from '../write/embedding.js';")).toBe(0);
+    expect(count("import { embedDocumentAttributed } from '../write/embedding.js';")).toBe(0);
     expect(count('// batch embed via embedDocumentBatch for throughput')).toBe(0);
     // And the two forms are counted once each, never twice.
     expect(count('await provider.embedDocumentBatch(t); await embedDocumentBatch(p, t);')).toBe(2);
+    // A NEAR MISS must not count: a similarly-named helper that is not one of the three.
+    expect(count('await embedDocumentAttributedSomethingElse(p, t);')).toBe(0);
   });
 
   test('ONLY the composition root may name a service class', () => {
