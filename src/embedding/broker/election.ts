@@ -487,6 +487,21 @@ export interface SupervisorSpawnConfig {
   readonly cacheRoot: string;
   /** §3.5.2 — recorded in health, never a send gate (DD-16). */
   readonly buildIdentity: string;
+  /**
+   * §4.9 — the idle window the spawned supervisor runs, in milliseconds.
+   *
+   * **Fixed at wiring time, so it belongs here rather than on {@link SpawnSupervisorFn}'s
+   * per-attempt parameters**, which is the same distinction `executionProvider` is placed by
+   * above and the opposite answer: the provider a generation is issued for is a property of
+   * the *request* that elected it (a client asking for CPU after a device loss must not spawn
+   * a GPU supervisor), while the idle window is a property of *this installation's
+   * configuration* and is identical for every attempt this host makes.
+   *
+   * **Required, not optional.** An optional field here would put the `??` default in two
+   * places — `createSupervisorSpawn` has two call sites — and a default applied twice is a
+   * default that can differ. `client.ts` resolves it once, from `AutoStartConfig`.
+   */
+  readonly idleShutdownMs: number;
   /** §7.2a: `process.execPath` is not assumed correct, because OpenCode launches through
    *  `bun x bun@1.3.14`. Supplied explicitly where the caller knows better. */
   readonly interpreterPath?: string;
@@ -539,6 +554,7 @@ export function createSupervisorSpawn(
         cacheRoot: config.cacheRoot,
         buildIdentity: config.buildIdentity,
         executionProvider,
+        idleShutdownMs: config.idleShutdownMs,
       }),
       workingDirectory: workingDirectory.path,
       cacheRoot: config.cacheRoot,

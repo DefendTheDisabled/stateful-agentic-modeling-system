@@ -718,6 +718,16 @@ function makeRunRig(name: string, options: RunRigOptions): RunRig {
       // this rig drives the same field the production path does. `?? 'cpu'` preserves every
       // existing arm's meaning: `runSupervisor` used to apply that default itself.
       executionProvider: options.executionProvider ?? 'cpu',
+      // Phase D: and so does the idle window, for the same reason and by the same route. It
+      // was `RunSupervisorOptions.idleShutdownMs` until the seventh flag landed; that option
+      // is gone, so this rig now drives the field a spawned supervisor actually parses.
+      //
+      // **This move is itself the wiring assertion.** If `runSupervisor` read the window from
+      // anywhere but `args`, every arm below that ends on idleness — the 1,200 ms window
+      // sampled ~24 times — would instead wait the 300,000 ms production default and fail on
+      // time rather than on a wrong value. Long by default because most arms end on `stop()`,
+      // where an idle exit firing mid-arm would be an unexplained teardown rather than a result.
+      idleShutdownMs: options.idleShutdownMs ?? 600_000,
     },
     { custody, channel, electionLock: options.electionLock ?? productionElectionLock },
     {
@@ -731,9 +741,6 @@ function makeRunRig(name: string, options: RunRigOptions): RunRig {
       // hand an ORT child an empty cache.
       workerEnvironment: buildCurrentIsolatedChildEnvironment() as Record<string, string>,
       readyDeadlineMs: options.readyDeadlineMs ?? 30_000,
-      // Long by default: these arms end on `stop()`, not on idleness, so an idle exit firing
-      // mid-arm would be an unexplained teardown rather than a result.
-      idleShutdownMs: options.idleShutdownMs ?? 600_000,
       idlePollMs: 50,
       stopSignal,
       userAuthorizedGpu: options.userAuthorizedGpu,

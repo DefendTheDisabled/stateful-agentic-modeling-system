@@ -74,6 +74,7 @@ import {
   HANDSHAKE_DEADLINE_MS,
   PROFILE_BATCH_COST,
   STUCK_DRAINING_AFTER_MS,
+  SUPERVISOR_IDLE_SHUTDOWN_MS,
   backgroundBudgetMs,
   foregroundBudgetMs,
 } from './constants.js';
@@ -323,6 +324,48 @@ type ElectionOutcomeLike =
  * simply get an answer. Collapsing them told an operator to clear records that were not
  * corrupt, on a false diagnosis, for a condition that would have healed on retry.
  */
+/**
+ * `SupervisorSpawnConfig`'s shape, restated structurally for the reason
+ * {@link ElectionOutcomeLike} is: importing the genuine type from `election.ts` would put that
+ * module — and with it `supervisor.ts`, `launch.ts` and `worker-host.ts` — into this client's
+ * static closure, which `embedding-broker-supervisor-purity.test.ts` asserts against by name.
+ * An `import type` does not help; it is erased at emit but is still an edge the purity walker
+ * traverses (evidence §23.4).
+ *
+ * The duplication is **guarded rather than merely noted**: {@link supervisorSpawnConfig}'s
+ * result is passed to the real `createSupervisorSpawn` through the dynamic import, so `tsc`
+ * checks this restatement against the genuine interface at that call site. A field added to
+ * `SupervisorSpawnConfig` fails to compile here rather than being silently omitted from the
+ * command line an elector renders.
+ */
+type SupervisorSpawnConfigLike = {
+  readonly supervisorEntry: string;
+  readonly workerEntry: string;
+  readonly cacheRoot: string;
+  readonly buildIdentity: string;
+  readonly idleShutdownMs: number;
+  readonly interpreterPath?: string;
+};
+
+/**
+ * The one place {@link AutoStartConfig}'s optional idle window acquires its default.
+ *
+ * **Extracted because there are two callers and a default applied twice can differ.**
+ * `runElection` and `runRepair` each compose a spawn, and before this helper they held
+ * identical five-field literals — the shape in which a field added to one and not the other is
+ * invisible until a supervisor starts configured differently than the elector believed.
+ */
+function supervisorSpawnConfig(config: AutoStartConfig): SupervisorSpawnConfigLike {
+  return {
+    supervisorEntry: config.supervisorEntry,
+    workerEntry: config.workerEntry,
+    cacheRoot: config.cacheRoot,
+    buildIdentity: config.buildIdentity,
+    idleShutdownMs: config.idleShutdownMs ?? SUPERVISOR_IDLE_SHUTDOWN_MS,
+    interpreterPath: config.interpreterPath,
+  };
+}
+
 export function mapElectionOutcome(outcome: ElectionOutcomeLike): AutoStartOutcome {
   switch (outcome.status) {
     case 'elected': return { status: 'started', endpoint: outcome.endpoint };
@@ -366,6 +409,18 @@ export interface AutoStartConfig {
    * observed the loss. Absent means blocked, exactly as an unreadable posture does.
    */
   readonly userAuthorizedGpu?: boolean;
+  /**
+   * §4.9 — the idle window a supervisor this client elects will run, in milliseconds.
+   *
+   * **Optional here and required on the spawn config**, which is deliberate rather than
+   * inconsistent. This interface has thirty-six literal construction sites across the suite,
+   * every one of them indifferent to the idle window; requiring it would edit thirty-six arms
+   * to state a value none of them reads. `createSupervisorSpawn`'s config has **two**, both in
+   * this file, so the default can be resolved exactly once — see {@link supervisorSpawnConfig}.
+   *
+   * Production always sets it explicitly from `embedding_broker_idle_shutdown_ms`.
+   */
+  readonly idleShutdownMs?: number;
   /** §4.3: how long a losing client waits for the lock before giving up this attempt. */
   readonly lockWaitMs: number;
   /** §4.7: the bound on *"waiting bounded for a starting supervisor to accept."* */
@@ -1435,16 +1490,7 @@ export class BrokerClient {
           probe: (endpoint, token) => this.probeForLiveness(endpoint, token),
           verifyAcl: this.deps.verifyAcl,
         }),
-        spawn: election.createSupervisorSpawn(
-          {
-            supervisorEntry: config.supervisorEntry,
-            workerEntry: config.workerEntry,
-            cacheRoot: config.cacheRoot,
-            buildIdentity: config.buildIdentity,
-            interpreterPath: config.interpreterPath,
-          },
-          custody,
-        ),
+        spawn: election.createSupervisorSpawn(supervisorSpawnConfig(config), custody),
         failureBound: config.failureBound,
         nowMs: this.deps.nowMs,
         verifyAcl: this.deps.verifyAcl,
@@ -1539,16 +1585,7 @@ export class BrokerClient {
               probe: (endpoint, token) => this.probeForLiveness(endpoint, token),
               verifyAcl: this.deps.verifyAcl,
             }),
-            spawn: election.createSupervisorSpawn(
-              {
-                supervisorEntry: config.supervisorEntry,
-                workerEntry: config.workerEntry,
-                cacheRoot: config.cacheRoot,
-                buildIdentity: config.buildIdentity,
-                interpreterPath: config.interpreterPath,
-              },
-              custody,
-            ),
+            spawn: election.createSupervisorSpawn(supervisorSpawnConfig(config), custody),
             failureBound: config.failureBound,
             nowMs: this.deps.nowMs,
             verifyAcl: this.deps.verifyAcl,

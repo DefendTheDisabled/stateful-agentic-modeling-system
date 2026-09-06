@@ -65,7 +65,11 @@ import {
   buildSupervisorArgv,
   parseSupervisorArguments,
 } from '../../src/embedding/broker/supervisor.js';
-import { SUPERVISOR_IDLE_SHUTDOWN_MS } from '../../src/embedding/broker/constants.js';
+import {
+  SUPERVISOR_IDLE_SHUTDOWN_MAX_MS,
+  SUPERVISOR_IDLE_SHUTDOWN_MIN_MS,
+  SUPERVISOR_IDLE_SHUTDOWN_MS,
+} from '../../src/embedding/broker/constants.js';
 import { createCustodyTreeOps } from '../../src/embedding/broker/monitor.js';
 import { buildCases, type CorpusCase } from '../fixtures/embedding-broker/corpus.js';
 import {
@@ -1065,57 +1069,122 @@ describe('CP-063 §4.3 — the concurrent-start race', () => {
 /* D. Arm 3 — idle exit through a SPAWNED supervisor: the argv gap, measured  */
 /* ========================================================================= */
 
-describe('CP-063 §4.9 — idle exit is not reachable through the spawned supervisor', () => {
+describe('CP-063 §4.9 — the idle window travels on argv as the seventh flag', () => {
   /**
-   * **A gap reported by measurement rather than by prose, and NOT closed by widening argv.**
+   * **This arm formerly asserted the OPPOSITE, and the reversal is recorded rather than
+   * quietly overwritten** — because the clause it argued from is still correct, and following
+   * it is what now produces the other answer.
    *
-   * The brief for this pass asked for idle-exit driven through a spawned supervisor with
-   * `idleShutdownMs` config-set to seconds. It is not reachable within the argv contract:
-   * `RunSupervisorOptions.idleShutdownMs` is an in-process option, `supervisor-main.ts` calls
-   * `runSupervisor(parsed.value, platform)` with **no options**, and the five-flag contract
-   * carries nothing that could stand in for it. A spawned supervisor therefore always uses
-   * `SUPERVISOR_IDLE_SHUTDOWN_MS` — **300,000 ms** — so the arm would add five minutes of
-   * wall clock to every suite run.
-   *
-   * **Widening argv to make a test pass was rejected**, and the reason is not squeamishness:
-   * `parseSupervisorArguments` refuses an unknown flag precisely so that a future
-   * `election.ts` cannot start a supervisor configured differently than its elector believed.
-   * Adding a flag for the convenience of one arm would put a timing knob on a command line
-   * that is readable by any same-user process, to test a decision rule **already covered** —
-   * §4.9's rule is driven directly through `waitForIdle`/`IdleObservable` and both its
-   * conjuncts are mutation-checked (§25.3, §26.2).
-   *
-   * **The contract grew to SIX flags at Stage B, and that does not weaken the argument
-   * above.** `--execution-provider` was added because withholding it was *causing* the harm
-   * the closed set exists to prevent: a spawned supervisor received no provider and resolved
-   * `'cpu'`, so an elector that issued for `webgpu` got a CPU supervisor silently (B1). The
+   * Until Rev 48 this file asserted *"the argv contract carries no idle window, and refuses
+   * one"*, on the ground that the closed flag set exists so a future `election.ts` cannot
+   * *"start a supervisor configured differently than its elector believed"*, and that *"the
    * test of a new flag is whether it carries something the elector must be able to make the
-   * spawned process act on — a provider is; an idle window is not.
+   * spawned process act on — a provider is; an idle window is not."*
    *
-   * So the gap is asserted mechanically here, where it cannot rot into a prose claim.
+   * That last judgement was true **while the window was a fixed constant on both sides**. An
+   * elector and its supervisor both resolved `SUPERVISOR_IDLE_SHUTDOWN_MS`, so there was no
+   * belief for a flag to carry and nothing the two could disagree about.
+   *
+   * **Rev 48 changes the antecedent, not the rule.** `embedding_broker_idle_shutdown_ms` makes
+   * the window configuration, and configuration is exactly what an elector holds a belief
+   * about. A host configured for 60,000 ms that spawned a supervisor resolving the 300,000 ms
+   * constant would be a supervisor configured differently than its elector believed — B1's
+   * harm, reached by B1's route. Withholding the flag would now *cause* the failure the closed
+   * set exists to prevent, so the seventh flag is what keeps the old rule true.
+   *
+   * The old arm's second objection — that a flag puts a timing knob on a command line
+   * readable by any same-user process — is answered the way the sixth flag answered it: a
+   * duration is not a secret, it is already recoverable from the process's own command line
+   * and published in health, and `T` remains behind `R/token`'s DACL. That is asserted below
+   * rather than argued.
    */
-  test.skipIf(!IS_WINDOWS)('the argv contract carries no idle window, and refuses one', () => {
+  test.skipIf(!IS_WINDOWS)('the contract renders SEVEN flags, round-trips, and still excludes `T`', () => {
+    // A deliberately NON-DEFAULT window, so every assertion below discriminates "carried" from
+    // "resolved at the far end". With 300,000 here, a supervisor that ignored the flag and fell
+    // back to the constant would satisfy the round-trip and read as success.
+    const configured = 47_000;
     const argv = buildSupervisorArgv({
       runtimeDirectory: 'R', endpoint: 'E', workerEntry: 'W', cacheRoot: 'C', buildIdentity: 'B',
-      executionProvider: 'cpu',
+      executionProvider: 'cpu', idleShutdownMs: configured,
     });
-    expect(argv, 'the contract is exactly six flags, and `T` is not among them').toEqual([
+    expect(argv, 'the contract is exactly seven flags, and `T` is not among them').toEqual([
       '--runtime-dir', 'R', '--endpoint', 'E', '--worker-entry', 'W',
       '--cache-root', 'C', '--build-identity', 'B', '--execution-provider', 'cpu',
+      '--idle-shutdown-ms', '47000',
     ]);
-    expect(argv.join(' ')).not.toContain('idle');
+    // §24 is unchanged by the widening: the token never crosses onto a command line.
+    expect(argv).not.toContain('--token');
+    expect(argv.join(' ')).not.toContain('token');
 
-    // POSITIVE CONTROL: the parser accepts the contract it renders …
-    expect(parseSupervisorArguments(argv).ok).toBe(true);
-    // … and REFUSES a SEVENTH flag, rather than ignoring it. The set is still closed; it is
-    // closed one member wider.
-    const widened = parseSupervisorArguments([...argv, '--idle-shutdown-ms', '3000']);
+    // POSITIVE CONTROL: the parser accepts the contract its own renderer produces …
+    const parsed = parseSupervisorArguments(argv);
+    expect(parsed.ok, 'the renderer and the parser agree').toBe(true);
+    // … and returns the CONFIGURED value as a number, not the default. This is the assertion
+    // the whole flag exists for.
+    if (parsed.ok) {
+      expect(parsed.value.idleShutdownMs).toBe(configured);
+      expect(parsed.value.idleShutdownMs).not.toBe(SUPERVISOR_IDLE_SHUTDOWN_MS);
+    }
+
+    // … and still REFUSES an EIGHTH flag, rather than ignoring it. The set remains closed; it
+    // is closed one member wider than before.
+    const widened = parseSupervisorArguments([...argv, '--verbose', '1']);
     expect(widened.ok, 'an unknown flag is refused, not dropped').toBe(false);
     if (!widened.ok) expect(widened.reason).toContain('unknown argument');
 
-    // The consequence, pinned so a successor does not re-derive it: this is the window a
-    // spawned supervisor uses, and why `terminateTreeFor` is mandatory rather than tidy.
+    // The default is still pinned, because it is what an unconfigured host runs and why
+    // `terminateTreeFor` is mandatory rather than tidy in the arms above.
     expect(SUPERVISOR_IDLE_SHUTDOWN_MS).toBe(300_000);
+  });
+
+  /**
+   * **The values the parser must refuse, each a near-miss of an accepted one.**
+   *
+   * A parser that merely rejected obvious junk would pass a `'abc'` check and still admit
+   * every case here — which is what makes these confusable rather than decorative. The
+   * consequence of admitting one is not a loud failure: `Number('abc')` is `NaN`, and
+   * `NaN >= windowMs` is false forever, so the supervisor would simply never retire.
+   */
+  test.skipIf(!IS_WINDOWS)('the seventh flag refuses non-integers and out-of-range windows', () => {
+    const withWindow = (value: string): ReturnType<typeof parseSupervisorArguments> =>
+      parseSupervisorArguments([
+        '--runtime-dir', 'R', '--endpoint', 'E', '--worker-entry', 'W',
+        '--cache-root', 'C', '--build-identity', 'B', '--execution-provider', 'cpu',
+        '--idle-shutdown-ms', value,
+      ]);
+
+    // POSITIVE CONTROLS at both boundaries — inclusive, so a parser that refused everything
+    // fails here rather than passing the negatives by accident.
+    expect(withWindow(String(SUPERVISOR_IDLE_SHUTDOWN_MIN_MS)).ok, 'the floor is accepted').toBe(true);
+    expect(withWindow(String(SUPERVISOR_IDLE_SHUTDOWN_MAX_MS)).ok, 'the ceiling is accepted').toBe(true);
+
+    for (const [value, why] of [
+      ['abc', 'a non-numeric string — `Number` gives NaN, which never satisfies `>=`'],
+      ['', 'empty — `Number("")` is 0, which a bare isFinite check would admit'],
+      ['  ', 'whitespace — `Number("  ")` is also 0'],
+      ['300000.5', 'fractional — renders back onto a command line the parser would refuse'],
+      ['0x493e0', 'hex — a valid `Number` literal that no operator meant to write'],
+      ['300000abc', 'trailing junk — the case `parseInt` would silently truncate to 300000'],
+      ['-300000', 'negative — below the floor and meaningless as a duration'],
+      [String(SUPERVISOR_IDLE_SHUTDOWN_MIN_MS - 1), 'one below the floor'],
+      [String(SUPERVISOR_IDLE_SHUTDOWN_MAX_MS + 1), 'one above the ceiling — setTimeout overflows'],
+      ['Infinity', 'not a safe integer'],
+    ] as const) {
+      const result = withWindow(value);
+      expect(result.ok, `refused: ${why}`).toBe(false);
+      if (!result.ok) {
+        expect(result.reason).toContain('--idle-shutdown-ms');
+        // C4's leak class: the refusal names the FLAG, which is a constant in this module's own
+        // table, and never echoes the caller-chosen value onto stderr.
+        //
+        // `value.length > 0` is a real guard, not a convenience: every string contains the
+        // empty string, so `not.toContain('')` is unsatisfiable and would fail this arm for a
+        // property it does not violate.
+        if (value.length > 0) {
+          expect(result.reason, 'the refusal echoes no caller bytes').not.toContain(value);
+        }
+      }
+    }
   });
 });
 

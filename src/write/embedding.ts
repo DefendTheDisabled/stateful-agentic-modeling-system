@@ -355,6 +355,12 @@ export interface EmbeddingProviderSelection {
   readonly embedding_device: EmbeddingDevice;
   readonly embedding_broker_enabled: boolean;
   readonly embedding_broker_execution_provider: ExecutionProvider;
+  /**
+   * §4.9's idle window, forwarded to the broker composition and from there onto the supervisor
+   * command line. It reaches the in-process rollback path not at all — that provider has no
+   * supervisor to retire.
+   */
+  readonly embedding_broker_idle_shutdown_ms: number;
 }
 
 /**
@@ -397,6 +403,7 @@ export function createEmbeddingProvider(config: EmbeddingProviderSelection): Emb
 
   const result = composeProductionBroker({
     executionProvider: config.embedding_broker_execution_provider,
+    idleShutdownMs: config.embedding_broker_idle_shutdown_ms,
   });
 
   if (!result.ok) {

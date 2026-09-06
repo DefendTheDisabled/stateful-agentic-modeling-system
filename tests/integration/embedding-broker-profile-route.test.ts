@@ -272,22 +272,27 @@ describe('CP-063 B1 — launch contract', () => {
   });
 
   test('the supervisor carries a PROVIDER; the worker\'s BINDING flag never migrates to it', () => {
-    // **What this arm was written to protect, restated for the six-flag contract.** It used
+    // **What this arm was written to protect, restated for the seven-flag contract.** It used
     // to read "five flags, no sixth", on the reasoning that the binding is the *worker's*
     // argument and a sixth supervisor flag "would have put it on the process that loads no
-    // model". Stage B added `--execution-provider`, so the count moved — but the property the
-    // arm actually guards did not, and it is the one still asserted here:
+    // model". Stage B added `--execution-provider` and Phase D added `--idle-shutdown-ms`, so
+    // the count has moved twice — but the property the arm actually guards did not, and it is
+    // the one still asserted here:
     //
     //   the supervisor is told a PROVIDER (`cpu`), which it must gate on under §4.11.6;
     //   the worker is told a BINDING PAIR (`cpu/q8`), which only a process that loads a model
     //   needs. `WORKER_PROFILE_FLAG` on a supervisor command line is still the shortcut this
     //   arm fails on.
+    //
+    // The count assertions are kept exact rather than relaxed to `toBeGreaterThan`: their job
+    // is to fail when the contract changes, so that a successor states the new count
+    // deliberately instead of discovering it.
     const argv = buildSupervisorArgv({
       runtimeDirectory: 'R', endpoint: 'E', workerEntry: 'W', cacheRoot: 'C', buildIdentity: 'B',
-      executionProvider: 'cpu',
+      executionProvider: 'cpu', idleShutdownMs: 300_000,
     });
-    expect(argv).toHaveLength(12);
-    expect(argv.filter((a) => a.startsWith('--'))).toHaveLength(6);
+    expect(argv).toHaveLength(14);
+    expect(argv.filter((a) => a.startsWith('--'))).toHaveLength(7);
     expect(argv).toContain('--execution-provider');
 
     // The distinction, both directions. The supervisor gets a bare provider …
@@ -307,7 +312,7 @@ describe('CP-063 B1 — launch contract', () => {
     // been accepted.
     const good = buildSupervisorArgv({
       runtimeDirectory: 'R', endpoint: 'E', workerEntry: 'W', cacheRoot: 'C', buildIdentity: 'B',
-      executionProvider: 'cpu',
+      executionProvider: 'cpu', idleShutdownMs: 300_000,
     });
     // POSITIVE CONTROL, both tabled providers — so a parser that refused everything would fail
     // here rather than pass the negatives below by accident.

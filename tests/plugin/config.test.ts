@@ -16,7 +16,23 @@ import {
 } from '../../src/plugin/config.js';
 import type { SamsConfig } from '../../src/plugin/config.js';
 import { SystemInstructionHandler } from '../../src/plugin/system-instructions.js';
-import { UTILITY_DECAY_RATE, STABILITY_DECAY_RATE, DEFAULT_FILE_EXCLUDE_PATTERNS, DEFAULT_FILE_INCLUDE_PATTERNS } from '../../src/constants.js';
+import {
+  UTILITY_DECAY_RATE,
+  STABILITY_DECAY_RATE,
+  DEFAULT_FILE_EXCLUDE_PATTERNS,
+  DEFAULT_FILE_INCLUDE_PATTERNS,
+  DEFAULT_EMBEDDING_BROKER_IDLE_SHUTDOWN_MS,
+  EMBEDDING_BROKER_IDLE_SHUTDOWN_MAX_MS,
+  EMBEDDING_BROKER_IDLE_SHUTDOWN_MIN_MS,
+} from '../../src/constants.js';
+// CP-063: the broker-side values these host-safe literals are pinned against, plus the parser
+// the clamped result must satisfy. Importing them is what makes the drift guard real.
+import {
+  SUPERVISOR_IDLE_SHUTDOWN_MAX_MS,
+  SUPERVISOR_IDLE_SHUTDOWN_MIN_MS,
+  SUPERVISOR_IDLE_SHUTDOWN_MS,
+} from '../../src/embedding/broker/constants.js';
+import { parseSupervisorArguments } from '../../src/embedding/broker/supervisor.js';
 import { samsDebug } from '../../src/core/debug.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { Database } from 'bun:sqlite';
@@ -262,6 +278,139 @@ describe('CP-047 Rev 3 — critical_monitor_enabled config', () => {
 
   test('NOT added to CONFIG_PROJECT_META_KEYS (brand-new field was never seeded — count stays 20)', () => {
     expect(CONFIG_PROJECT_META_KEYS).not.toContain('critical_monitor_enabled');
+    expect(CONFIG_PROJECT_META_KEYS.length).toBe(20);
+  });
+});
+
+// ─── CP-063 Phase D: the three flat embedding_broker_* keys ──────────────────
+
+describe('CP-063 §7.2c — flat embedding_broker_* config', () => {
+  let tempDir: string;
+  afterEach(() => {
+    if (tempDir) removeTempDir(tempDir);
+  });
+
+  function resolveWith(json: Record<string, unknown> | null): SamsConfig {
+    tempDir = createTempDir('broker-config');
+    if (json) writeFileSync(join(tempDir, 'sams.json'), JSON.stringify(json));
+    return resolveTestConfig(tempDir);
+  }
+
+  test('defaults: broker ON, webgpu binding, 300,000 ms idle window', () => {
+    const config = resolveWith(null);
+    expect(config.embedding_broker_enabled).toBe(true);
+    expect(config.embedding_broker_execution_provider).toBe('webgpu');
+    expect(config.embedding_broker_idle_shutdown_ms).toBe(300_000);
+    // Orthogonal, and asserted so the scoping in §7.2c stays visible: `embedding_device`
+    // controls ONLY the explicit disabled-broker fallback and keeps its own five-valued
+    // default. A change that fused the two vocabularies would show up here.
+    expect(config.embedding_device).toBe('auto');
+  });
+
+  test('the defaults are the SOURCE constants, not a second copy in this file', () => {
+    // Pins the host-safe literals in `src/constants.ts` against the broker's own values, which
+    // is the drift guard for declaring them twice. `src/constants.ts` deliberately imports
+    // nothing from the broker area, so equality has to be asserted rather than typed.
+    expect(CONFIG_DEFAULTS.embedding_broker_idle_shutdown_ms)
+      .toBe(DEFAULT_EMBEDDING_BROKER_IDLE_SHUTDOWN_MS);
+    expect(DEFAULT_EMBEDDING_BROKER_IDLE_SHUTDOWN_MS).toBe(SUPERVISOR_IDLE_SHUTDOWN_MS);
+    expect(EMBEDDING_BROKER_IDLE_SHUTDOWN_MIN_MS).toBe(SUPERVISOR_IDLE_SHUTDOWN_MIN_MS);
+    expect(EMBEDDING_BROKER_IDLE_SHUTDOWN_MAX_MS).toBe(SUPERVISOR_IDLE_SHUTDOWN_MAX_MS);
+  });
+
+  test('explicit values from sams.json are honored', () => {
+    const config = resolveWith({
+      embedding_broker_enabled: false,
+      embedding_broker_execution_provider: 'cpu',
+      embedding_broker_idle_shutdown_ms: 60_000,
+    });
+    expect(config.embedding_broker_enabled).toBe(false);
+    expect(config.embedding_broker_execution_provider).toBe('cpu');
+    expect(config.embedding_broker_idle_shutdown_ms).toBe(60_000);
+  });
+
+  test('the provider is validated against the TWO tabled values, not the five devices', () => {
+    // The concrete defect this guards: `dml` passes an `EmbeddingDevice` check, would become a
+    // typed `ExecutionProvider` no branch matches, and would produce a client whose declared
+    // compared core no peer can satisfy — a broker that connects and serves nothing.
+    expect(resolveWith({ embedding_broker_execution_provider: 'dml' })
+      .embedding_broker_execution_provider).toBe('webgpu');
+    expect(resolveWith({ embedding_broker_execution_provider: 'cuda' })
+      .embedding_broker_execution_provider).toBe('webgpu');
+    expect(resolveWith({ embedding_broker_execution_provider: 'auto' })
+      .embedding_broker_execution_provider).toBe('webgpu');
+    // POSITIVE CONTROL — both tabled values are genuinely accepted, so a merger that refused
+    // everything would fail here rather than pass the negatives above by accident.
+    expect(resolveWith({ embedding_broker_execution_provider: 'cpu' })
+      .embedding_broker_execution_provider).toBe('cpu');
+    expect(resolveWith({ embedding_broker_execution_provider: 'webgpu' })
+      .embedding_broker_execution_provider).toBe('webgpu');
+  });
+
+  test('the idle window is CLAMPED and ROUNDED, because it is rendered onto a command line', () => {
+    // Each case is a value the supervisor's own parser would REFUSE. Refusal there is a
+    // supervisor that does not start, so this layer degrades instead — which is only correct
+    // if what it produces is inside the parser's accepted language. That is the property here.
+    expect(resolveWith({ embedding_broker_idle_shutdown_ms: 1 })
+      .embedding_broker_idle_shutdown_ms).toBe(EMBEDDING_BROKER_IDLE_SHUTDOWN_MIN_MS);
+    expect(resolveWith({ embedding_broker_idle_shutdown_ms: -5_000 })
+      .embedding_broker_idle_shutdown_ms).toBe(EMBEDDING_BROKER_IDLE_SHUTDOWN_MIN_MS);
+    expect(resolveWith({ embedding_broker_idle_shutdown_ms: 99_999_999_999 })
+      .embedding_broker_idle_shutdown_ms).toBe(EMBEDDING_BROKER_IDLE_SHUTDOWN_MAX_MS);
+    // Fractional — `mergeNumber` would have passed this through unchanged, and `String(...)`
+    // would then have rendered "300000.5" onto the command line for the parser to refuse.
+    expect(resolveWith({ embedding_broker_idle_shutdown_ms: 300_000.5 })
+      .embedding_broker_idle_shutdown_ms).toBe(300_001);
+    // Wrong type and non-finite fall back to the default rather than to 0 or NaN.
+    expect(resolveWith({ embedding_broker_idle_shutdown_ms: 'soon' })
+      .embedding_broker_idle_shutdown_ms).toBe(300_000);
+    expect(resolveWith({ embedding_broker_idle_shutdown_ms: null })
+      .embedding_broker_idle_shutdown_ms).toBe(300_000);
+  });
+
+  test('every clamped result is a value the SUPERVISOR PARSER accepts', () => {
+    // The two layers are wired together here rather than trusted to agree. Without this, the
+    // clamp arm above could pass against bounds the parser refuses, and the failure would
+    // appear only as a broker that never starts on a host with an odd sams.json.
+    for (const input of [1, -5_000, 99_999_999_999, 300_000.5, 0, 14_999]) {
+      const resolved = resolveWith({ embedding_broker_idle_shutdown_ms: input })
+        .embedding_broker_idle_shutdown_ms;
+      const parsed = parseSupervisorArguments([
+        '--runtime-dir', 'R', '--endpoint', 'E', '--worker-entry', 'W',
+        '--cache-root', 'C', '--build-identity', 'B', '--execution-provider', 'cpu',
+        '--idle-shutdown-ms', String(resolved),
+      ]);
+      expect(parsed.ok, `resolved ${resolved} from ${input} must be parseable`).toBe(true);
+      if (parsed.ok) expect(parsed.value.idleShutdownMs).toBe(resolved);
+    }
+  });
+
+  test('all three appear in the effective_config_snapshot', () => {
+    const { db } = createTestDb();
+    try {
+      writeEffectiveConfigSnapshot(db, {
+        ...CONFIG_DEFAULTS,
+        embedding_broker_enabled: false,
+        embedding_broker_execution_provider: 'cpu',
+        embedding_broker_idle_shutdown_ms: 45_000,
+      });
+      const read = (key: string): string | undefined => db.query<{ value: string }, [string]>(
+        'SELECT value FROM effective_config_snapshot WHERE key = ?',
+      ).get(key)?.value;
+      expect(read('embedding_broker_enabled')).toBe('false');
+      expect(read('embedding_broker_execution_provider')).toBe('cpu');
+      expect(read('embedding_broker_idle_shutdown_ms')).toBe('45000');
+    } finally {
+      cleanupDb(db);
+    }
+  });
+
+  test('NONE of the three joins CONFIG_PROJECT_META_KEYS — the frozen count stays 20', () => {
+    // CP-050 froze that list at twenty historical keys. These are brand-new and were never
+    // seeded, so they must not extend it.
+    expect(CONFIG_PROJECT_META_KEYS).not.toContain('embedding_broker_enabled');
+    expect(CONFIG_PROJECT_META_KEYS).not.toContain('embedding_broker_execution_provider');
+    expect(CONFIG_PROJECT_META_KEYS).not.toContain('embedding_broker_idle_shutdown_ms');
     expect(CONFIG_PROJECT_META_KEYS.length).toBe(20);
   });
 });

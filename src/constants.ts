@@ -160,6 +160,43 @@ export const DEFAULT_EMBEDDING_BROKER_ENABLED = true;
  */
 export const DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER = 'webgpu' as const;
 
+/**
+ * CP-063 Phase D — how long a broker supervisor stays resident with no accepted dispatch
+ * before it exits and releases the model (§4.9).
+ *
+ * **Why this became configuration at Rev 48, having deliberately not been one before.** The
+ * argv contract was closed at six flags on a stated rule: a supervisor must never start
+ * *"configured differently than the elector believed"*. While the idle window was a fixed
+ * constant compiled into both sides, an idle flag carried nothing an elector could disagree
+ * with, and `embedding-broker-end-to-end.test.ts` asserted its absence for exactly that
+ * reason. Making the window user-configurable **inverts that argument**: a host configured for
+ * one window that spawned a supervisor using another would be the precise harm the closed set
+ * exists to prevent — the same shape as B1's silent CPU supervisor. The seventh flag is
+ * therefore what keeps the rule true, not an exception to it.
+ *
+ * Declared as a bare literal, exactly as the two defaults above are, so this file acquires no
+ * import from the broker area. `tests/plugin/config.test.ts` pins it equal to the broker's own
+ * `SUPERVISOR_IDLE_SHUTDOWN_MS`, so the two cannot drift.
+ */
+export const DEFAULT_EMBEDDING_BROKER_IDLE_SHUTDOWN_MS = 300_000;
+
+/**
+ * CP-063 Phase D — the accepted range for {@link DEFAULT_EMBEDDING_BROKER_IDLE_SHUTDOWN_MS}.
+ *
+ * Both are bare literals here and **pinned by test** against the broker's derived
+ * `SUPERVISOR_IDLE_SHUTDOWN_MIN_MS` / `SUPERVISOR_IDLE_SHUTDOWN_MAX_MS`, which carry the
+ * derivations: the minimum is §4.9's three 5,000-ms lease attempts, below which a retirement
+ * can outlive the window that justified it; the maximum is `setTimeout`'s signed-32-bit delay,
+ * past which a longer window fires *immediately* instead of waiting.
+ *
+ * A value outside the range is clamped rather than refused — a malformed `sams.json` degrades
+ * to a working configuration, it does not stop SAMS from starting — and the clamped result is
+ * rounded to an integer, because it is rendered onto a command line whose parser refuses a
+ * non-integer.
+ */
+export const EMBEDDING_BROKER_IDLE_SHUTDOWN_MIN_MS = 15_000;
+export const EMBEDDING_BROKER_IDLE_SHUTDOWN_MAX_MS = 2_147_483_647;
+
 /** Session considered inactive after this duration (§3.16, Appendix B) */
 export const SESSION_INACTIVITY_THRESHOLD_HOURS = 4;
 

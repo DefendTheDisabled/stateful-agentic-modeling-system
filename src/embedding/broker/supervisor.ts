@@ -88,6 +88,8 @@ import {
   QUEUE_GLOBAL_DEPTH_CAP,
   QUEUE_PER_CONNECTION_CAP,
   SUPERVISOR_CUSTODY_DEADLINE_MS,
+  SUPERVISOR_IDLE_SHUTDOWN_MAX_MS,
+  SUPERVISOR_IDLE_SHUTDOWN_MIN_MS,
   SUPERVISOR_IDLE_SHUTDOWN_MS,
   SUPERVISOR_TEARDOWN_LEASE_ATTEMPTS,
   SUPERVISOR_TEARDOWN_LOCK_WAIT_MS,
@@ -1783,14 +1785,27 @@ export class Supervisor {
  * than preventing it.
  *
  * So the rule is **served** by the sixth flag, not weakened by it. The parser stays closed —
- * exactly six, a seventh still refused — and what travels is the elector's own belief,
- * `AutoStartRequest.executionProvider`, carried verbatim to the process that must act on it.
+ * and what travels is the elector's own belief, `AutoStartRequest.executionProvider`, carried
+ * verbatim to the process that must act on it.
  *
- * **`T` is unaffected.** A provider name is not a secret: it is `cpu` or `webgpu`, it is
- * already recoverable from the worker's own command line, and it is published in health. The
- * argument above against putting `T` in argv turns on the DACL that protects `R/token`, and
- * nothing here moves a secret out from behind it. §4.8 step 4's *"no request content in argv
- * or environment"* is likewise untouched — a provider is configuration, not request content.
+ * **The seventh flag, at Rev 48, is the same argument applied to the idle window.** Through
+ * Stage B the contract was closed at six and `--idle-shutdown-ms` was the *named example* of a
+ * flag that must not be added: `embedding-broker-end-to-end.test.ts` asserted its refusal, on
+ * the ground that *"the test of a new flag is whether it carries something the elector must be
+ * able to make the spawned process act on — a provider is; an idle window is not."*
+ *
+ * That was true **while the window was a fixed constant on both sides**. Rev 48 makes it
+ * `embedding_broker_idle_shutdown_ms`, and configuration is precisely what an elector can hold
+ * a belief about. A host configured for a 60,000-ms window that spawned a supervisor resolving
+ * `SUPERVISOR_IDLE_SHUTDOWN_MS` would be a supervisor configured differently than its elector
+ * believed — B1's harm, by B1's route. The clause the old arm applied has not been weakened;
+ * its antecedent changed, and it now selects the opposite answer.
+ *
+ * **`T` is unaffected.** Neither a provider name nor a duration is a secret: both are already
+ * recoverable from the process's own command line and published in health. The argument
+ * against putting `T` in argv turns on the DACL that protects `R/token`, and nothing here
+ * moves a secret out from behind it. §4.8 step 4's *"no request content in argv or
+ * environment"* is likewise untouched — both are configuration, not request content.
  */
 export interface SupervisorArguments {
   readonly runtimeDirectory: string;
@@ -1810,6 +1825,16 @@ export interface SupervisorArguments {
    * (`gpu_fallback_cpu`) instead of being indistinguishable from a CPU request.
    */
   readonly executionProvider: ExecutionProvider;
+  /**
+   * §4.9 — the idle window this generation was issued with, in milliseconds.
+   *
+   * **The production source of truth, and the only one `runSupervisor` reads.**
+   * `RunSupervisorOptions.idleShutdownMs` was removed in the same change that added this
+   * field, for the reason `executionProvider` was removed from that interface at B1: two
+   * sources for one fact let the spawned path and the in-process path disagree, and it is the
+   * spawned path — the one that carries no options at all — that would lose.
+   */
+  readonly idleShutdownMs: number;
 }
 
 export type SupervisorArgumentsResult =
@@ -1823,6 +1848,7 @@ const SUPERVISOR_FLAGS = [
   ['--cache-root', 'cacheRoot'],
   ['--build-identity', 'buildIdentity'],
   ['--execution-provider', 'executionProvider'],
+  ['--idle-shutdown-ms', 'idleShutdownMs'],
 ] as const satisfies ReadonlyArray<readonly [string, keyof SupervisorArguments]>;
 
 /**
@@ -1863,7 +1889,7 @@ export function parseSupervisorArguments(argv: readonly string[]): SupervisorArg
     out[key] = value;
   }
 
-  // **The one field with a vocabulary, checked rather than cast.** Every other flag is an
+  // **The two fields with a vocabulary, checked rather than cast.** Every other flag is an
   // opaque string this process only carries; `executionProvider` is a closed union that
   // `resolveStartBinding` and the worker launch both branch on. The blanket
   // `as unknown as SupervisorArguments` below cannot see that, so an unchecked
@@ -1871,13 +1897,44 @@ export function parseSupervisorArguments(argv: readonly string[]): SupervisorArg
   // no branch matches — and would surface as a worker that fails to launch rather than as a
   // command line refused at the boundary that owns it.
   //
-  // The value is NOT interpolated into the reason. `parseSupervisorArguments`' other refusals
+  // Neither value is interpolated into its reason. `parseSupervisorArguments`' other refusals
   // name a *flag* from this module's own table, which is a constant; echoing the value would
   // put caller-chosen bytes on stderr, which is the leak class C4 closed at the fatal sites.
   const provider = parseExecutionProvider(out.executionProvider!);
   if (provider === null) return { ok: false, reason: '--execution-provider is not a tabled provider' };
 
-  return { ok: true, value: { ...out, executionProvider: provider } as unknown as SupervisorArguments };
+  // `--idle-shutdown-ms` is the second, and it is checked HERE rather than trusted from the
+  // elector, for the reason the provider is: this parser is the boundary that owns the command
+  // line, and a value that reached `waitForIdle` unchecked would surface as a supervisor that
+  // never retires (a non-numeric string coerced to `NaN`, whose `>=` comparison is always
+  // false) or one that retires immediately — neither of which reads as a bad launch.
+  //
+  // **The digit predicate comes first, and a confusable negative is why it exists.** The
+  // obvious form of this check is `Number(...)` guarded by `Number.isSafeInteger`, and it is
+  // wrong in a way that reads as correct: `Number('0x493e0')` is **300000** — a safe integer,
+  // inside the accepted range — so a hexadecimal command line was ACCEPTED. `Number` also
+  // admits `0o`/`0b` forms and `''`/whitespace (→ 0). None is *harmful* on its own, but each
+  // widens the language this parser accepts past the one `buildSupervisorArgv` renders, and
+  // that asymmetry is the shape of "a supervisor configured differently than its elector
+  // believed": a command line this build would never emit is one no elector wrote.
+  //
+  // `^\d+$` is exactly the language of `String(n)` for a non-negative integer, so the renderer
+  // and the parser now describe the same set. `parseInt` was rejected for the opposite reason —
+  // `parseInt('300000abc')` is 300000, accepting malformed input by silent truncation.
+  const rawIdle = out.idleShutdownMs!;
+  const idle = /^\d+$/.test(rawIdle) ? Number(rawIdle) : Number.NaN;
+  if (
+    !Number.isSafeInteger(idle)
+    || idle < SUPERVISOR_IDLE_SHUTDOWN_MIN_MS
+    || idle > SUPERVISOR_IDLE_SHUTDOWN_MAX_MS
+  ) {
+    return { ok: false, reason: '--idle-shutdown-ms is not an integer in the accepted range' };
+  }
+
+  return {
+    ok: true,
+    value: { ...out, executionProvider: provider, idleShutdownMs: idle } as unknown as SupervisorArguments,
+  };
 }
 
 /** Render the same contract back into argv, so `election.ts` cannot drift from the parser. */
@@ -1913,7 +1970,11 @@ export function resolveStartBinding(
 }
 
 export function buildSupervisorArgv(args: SupervisorArguments): string[] {
-  return SUPERVISOR_FLAGS.flatMap(([flag, key]) => [flag, args[key]]);
+  // `String(...)` because the table is no longer all-string: `idleShutdownMs` is a number, and
+  // an argv array must be strings. The conversion is here rather than at the call sites so the
+  // renderer stays the single place that knows how each field crosses onto a command line —
+  // `parseSupervisorArguments` is the single place that knows how it crosses back.
+  return SUPERVISOR_FLAGS.flatMap(([flag, key]) => [flag, String(args[key])]);
 }
 
 /**
@@ -1967,8 +2028,19 @@ export interface SupervisorElectionLock {
 }
 
 export interface RunSupervisorOptions {
-  readonly idleShutdownMs?: number;
-  /** How often idleness is sampled. Defaulted to a fraction of the window below. */
+  /**
+   * **`idleShutdownMs` was HERE and is deliberately gone (Phase D, the seventh flag).**
+   *
+   * Removed for the reason `executionProvider` below was: the window now arrives on argv as
+   * {@link SupervisorArguments.idleShutdownMs}, which every caller supplies, so keeping an
+   * option would create two sources for one fact — and the spawned path, which passes no
+   * options at all, is the one that would silently lose.
+   *
+   * {@link waitForIdle} still takes it through {@link IdleWaitOptions}, because that function
+   * is a pure decision rule drivable without a supervisor and the window is its input. What
+   * changed is that `runSupervisor` no longer accepts one: it reads `args`.
+   */
+  /** How often idleness is sampled. Defaulted to a fraction of the window. */
   readonly idlePollMs?: number;
   readonly diagnostic?: DiagnosticSink;
   readonly verifyAcl?: AclVerifier;
@@ -2420,7 +2492,12 @@ export async function runSupervisor(
     const teardownWaitMs = options.teardownLockWaitMs ?? SUPERVISOR_TEARDOWN_LOCK_WAIT_MS;
     const attemptsPerRound = options.teardownLeaseAttempts ?? SUPERVISOR_TEARDOWN_LEASE_ATTEMPTS;
     for (;;) {
-      await waitForIdle(supervisor, { ...options, stopSignal });
+      // **From argv, and only from argv.** Written after the spread rather than relying on
+      // `options` not to carry one: `idleShutdownMs` is absent from `RunSupervisorOptions`, so
+      // this is the single reading of the window a supervisor runs, on both the spawned path
+      // (where `options` is empty) and every in-process composition (which sets `args`
+      // exactly as a spawn does). See `SupervisorArguments.idleShutdownMs`.
+      await waitForIdle(supervisor, { ...options, idleShutdownMs: args.idleShutdownMs, stopSignal });
 
       for (let attempt = 0; attempt < attemptsPerRound && lease === null; attempt += 1) {
         lease = await platform.electionLock.tryAcquire(args.runtimeDirectory, teardownWaitMs);
@@ -2570,9 +2647,21 @@ export interface IdleObservable {
   lastAcceptedAtMs(): number;
 }
 
+/**
+ * {@link RunSupervisorOptions} plus the window itself.
+ *
+ * The window is an **input to this decision rule** but no longer an option `runSupervisor`
+ * accepts — see {@link RunSupervisorOptions}. Separating the two types is what lets both be
+ * true at once: an arm can drive the rule directly at any window, while the supervisor has
+ * exactly one source for the window it actually runs.
+ */
+export interface IdleWaitOptions extends RunSupervisorOptions {
+  readonly idleShutdownMs?: number;
+}
+
 export async function waitForIdle(
   supervisor: IdleObservable,
-  options: RunSupervisorOptions,
+  options: IdleWaitOptions,
 ): Promise<void> {
   const windowMs = options.idleShutdownMs ?? SUPERVISOR_IDLE_SHUTDOWN_MS;
   const pollMs = options.idlePollMs ?? Math.max(1, Math.floor(windowMs / 10));

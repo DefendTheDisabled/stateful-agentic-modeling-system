@@ -175,6 +175,14 @@ export interface ProductionBrokerOptions {
   /** The provider the client expects, and the one an elected supervisor is started for. */
   readonly executionProvider: ExecutionProvider;
   /**
+   * §4.9's idle window, carried to the supervisor this client elects as the **seventh** flag.
+   *
+   * Required here, unlike on `AutoStartConfig`: production is the caller that has a configured
+   * value, and taking it as required is what makes "the window the host was configured with is
+   * the window the supervisor runs" a type-level fact rather than an ordering hope.
+   */
+  readonly idleShutdownMs: number;
+  /**
    * §4.11.6's escape, passed through unmodified. Absent means a GPU profile is blocked once
    * the durable posture records a loss — the gate itself belongs to `elect`, never here.
    */
@@ -345,6 +353,11 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
     // B1 no flag carried a provider, so a spawned supervisor silently resolved CPU and the
     // production auto-start path could not start a GPU worker at all.
     executionProvider: options.executionProvider,
+    // The seventh flag, and the same rule as the sixth: a supervisor must not start configured
+    // differently from what its elector believed. While the window was a fixed constant on
+    // both sides there was nothing to disagree about; `embedding_broker_idle_shutdown_ms` is
+    // what makes it a belief this process holds and the spawned one must be told.
+    idleShutdownMs: options.idleShutdownMs,
     ...(options.userAuthorizedGpu === undefined ? {} : { userAuthorizedGpu: options.userAuthorizedGpu }),
     // §6 freeze row 14 pins this as a waiting-cost bound, not a correctness mechanism.
     lockWaitMs: SUPERVISOR_TEARDOWN_LOCK_WAIT_MS,

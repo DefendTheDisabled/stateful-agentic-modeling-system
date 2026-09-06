@@ -1081,6 +1081,41 @@ export const SUPERVISOR_TEARDOWN_LOCK_WAIT_MS = HANDSHAKE_DEADLINE_MS;
  */
 export const SUPERVISOR_TEARDOWN_LEASE_ATTEMPTS = 3;
 
+/**
+ * CP-063 Phase D — the smallest idle window `--idle-shutdown-ms` will accept.
+ *
+ * **Derived, not chosen.** §4.9 states the accepted race in terms of this exact product:
+ * *"because `waitForIdle()` precedes the three 5,000-ms acquisition attempts and idleness is
+ * not rechecked after acquisition, a newly accepted request can still be retired up to 15,000
+ * ms after idleness first became true."* A configured window **below** that product is
+ * therefore degenerate by construction — the retirement it starts can outlive the window that
+ * justified it, so a request accepted at t=0 could be retired before the window it renewed had
+ * even elapsed once.
+ *
+ * Written as the product rather than as `15_000` because that is what §4.9's rule actually
+ * says. Changing either input re-derives this floor instead of leaving an orphaned literal
+ * asserting a relationship that no longer holds.
+ */
+export const SUPERVISOR_IDLE_SHUTDOWN_MIN_MS =
+  SUPERVISOR_TEARDOWN_LEASE_ATTEMPTS * SUPERVISOR_TEARDOWN_LOCK_WAIT_MS;
+
+/**
+ * CP-063 Phase D — the largest idle window `--idle-shutdown-ms` will accept: 2^31−1 ms
+ * (≈24.8 days).
+ *
+ * **This bound retires a specific inversion, and that is why it exists rather than "no upper
+ * bound".** {@link SUPERVISOR_IDLE_SHUTDOWN_MIN_MS}'s neighbour in `waitForIdle` is a
+ * `setTimeout` whose delay is a fraction of the window. `setTimeout` stores its delay in a
+ * signed 32-bit integer, so a delay past 2^31−1 does not wait longer — it **overflows and
+ * fires immediately**. A user who configured a very long window would get the opposite of what
+ * they asked for: a supervisor that polls in a tight loop rather than one that stays resident.
+ *
+ * An operator who genuinely wants "never retire" is served by a value inside this bound (24.8
+ * days is longer than any plausible uninterrupted host uptime), so nothing legitimate is
+ * refused by it.
+ */
+export const SUPERVISOR_IDLE_SHUTDOWN_MAX_MS = 2_147_483_647;
+
 /* ------------------------------------------------------------------------- */
 /* The pure startup validator (§9.1 item 15)                                  */
 /* ------------------------------------------------------------------------- */

@@ -130,6 +130,7 @@ describe('CP-063 Phase D — composeProductionBroker is total', () => {
     // its input would throw here, inside plugin initialization.
     const result = composeProductionBroker({
       executionProvider: 'definitely-not-a-provider' as ExecutionProvider,
+      idleShutdownMs: 300_000,
     });
 
     expect(result.ok).toBe(false);
@@ -150,7 +151,7 @@ describe('CP-063 Phase D — composeProductionBroker is total', () => {
     //
     // It also pins something that matters in production: this is the FIRST-RUN state on every
     // fresh installation, and the path that must fall back rather than fail.
-    const result = composeProductionBroker({ executionProvider: 'cpu' });
+    const result = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 300_000 });
 
     expect(result.ok).toBe(false);
     if (!result.ok) {
@@ -171,6 +172,11 @@ describe('CP-063 §14.2 — the flag selects the broker or the rollback provider
   const SELECTION = {
     embedding_device: 'cpu',
     embedding_broker_execution_provider: 'cpu',
+    // Required by the selection type since the seventh flag landed. These arms assert which
+    // PROVIDER the flag selects, and neither branch reaches a supervisor: the disabled branch
+    // composes no broker, and the enabled branch refuses at `model_artifacts_absent` before
+    // any `AutoStartConfig` is used. The window's own arms are in the argv and config suites.
+    embedding_broker_idle_shutdown_ms: 300_000,
   } as const;
 
   test('DISABLED is the only route to the local model — §14.2 rollback is a config act', () => {

@@ -332,6 +332,10 @@ describe('createEmbeddingProvider (CP-063 Rev 48 — one pair, and only config s
       embedding_device: 'cpu',
       embedding_broker_enabled: false,
       embedding_broker_execution_provider: 'cpu',
+      // Present because the selection type requires it, not because these arms read it: the
+      // idle window reaches the supervisor a broker composition elects, and the disabled path
+      // composes none. Its own arms live in the argv and config suites.
+      embedding_broker_idle_shutdown_ms: 300_000,
     });
 
     expect(pair.foreground).toBeInstanceOf(InProcessEmbeddingProvider);
@@ -362,6 +366,7 @@ describe('createEmbeddingProvider (CP-063 Rev 48 — one pair, and only config s
       embedding_device: 'cpu',
       embedding_broker_enabled: true,
       embedding_broker_execution_provider: 'cpu',
+      embedding_broker_idle_shutdown_ms: 300_000,
     });
 
     // Behaviour alone could not make this assertion: `InProcessEmbeddingProvider` also answers
@@ -379,11 +384,16 @@ describe('createEmbeddingProvider (CP-063 Rev 48 — one pair, and only config s
       embedding_device: 'cpu',
       embedding_broker_enabled: false,
       embedding_broker_execution_provider: 'cpu',
+      // Present because the selection type requires it, not because these arms read it: the
+      // idle window reaches the supervisor a broker composition elects, and the disabled path
+      // composes none. Its own arms live in the argv and config suites.
+      embedding_broker_idle_shutdown_ms: 300_000,
     });
     const enabled = createEmbeddingProvider({
       embedding_device: 'cpu',
       embedding_broker_enabled: true,
       embedding_broker_execution_provider: 'cpu',
+      embedding_broker_idle_shutdown_ms: 300_000,
     });
 
     expect(disabled.foreground).toBeInstanceOf(InProcessEmbeddingProvider);
