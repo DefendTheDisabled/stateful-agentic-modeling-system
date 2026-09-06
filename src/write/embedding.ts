@@ -37,7 +37,7 @@ import { samsDebug } from '../core/debug.js';
 // `createBrokerEmbeddingProviders` synchronous — the whole reason the rollback path needed a
 // lazy wrapper. It costs the host the broker CLIENT closure (pure by §9.1 item 21: no model
 // package, no FFI at load time, no realm guard), never the model itself.
-import { composeProductionBroker } from '../embedding/broker/production.js';
+import { composeProductionBroker, type ProductionBrokerOptions } from '../embedding/broker/production.js';
 import type { ExecutionProvider } from '../embedding/broker/execution-profile.js';
 // DD-09's degradation machinery. Reused rather than reimplemented: the episode semantics
 // (first failure enters CP-062's condition, later ones absorbed) are subtle enough that a
@@ -516,8 +516,29 @@ export interface EmbeddingProviderSelection {
  * sixteen pre-handshake slots and let the classes observe different generations.
  *
  * Never throws: {@link composeProductionBroker} is total and this function adds no failure.
+ *
+ * ## The second parameter, and why it is not a config key
+ *
+ * `overrides` carries composition inputs a **caller** owns rather than the operator: today the
+ * one field is the model-cache root, which `composeProductionBroker` otherwise resolves from
+ * `XDG_CACHE_HOME`. Production passes nothing (`plugin/index.ts:485`), so the production path
+ * is byte-identical to the revision before this parameter existed, and an arm pins that call
+ * site's exact text.
+ *
+ * It is deliberately **not** a `sams.json` key. The root is not an operator decision — it is
+ * where the model already is — and a config key would invite two answers to one question. The
+ * caller that needs it is the one that must force `model_artifacts_absent` deterministically:
+ * `resolveModelsRoot` reads a `PROTECTED_ENV_KEYS` member, so the alternative to this
+ * parameter is a test writing `process.env.XDG_CACHE_HOME`, which CP-061's
+ * `state-management-transition` DI arm exists to forbid.
+ *
+ * Typed as a `Pick` of {@link ProductionBrokerOptions} rather than a fresh interface, so the
+ * field cannot drift from the option it is spread into.
  */
-export function createEmbeddingProvider(config: EmbeddingProviderSelection): EmbeddingProviderPair {
+export function createEmbeddingProvider(
+  config: EmbeddingProviderSelection,
+  overrides?: Pick<ProductionBrokerOptions, 'modelsRoot'>,
+): EmbeddingProviderPair {
   if (!config.embedding_broker_enabled) {
     // §14.2's rollback, reached ONLY here — by an explicit operator choice in sams.json.
     //
@@ -533,6 +554,10 @@ export function createEmbeddingProvider(config: EmbeddingProviderSelection): Emb
   const result = composeProductionBroker({
     executionProvider: config.embedding_broker_execution_provider,
     idleShutdownMs: config.embedding_broker_idle_shutdown_ms,
+    // Spread rather than named field-by-field: `overrides` is a `Pick` of the very type being
+    // built, so every member it can hold is one this call may legally carry, and `undefined`
+    // spreads to nothing — leaving the object identical to the two-field literal it was.
+    ...overrides,
   });
 
   if (!result.ok) {

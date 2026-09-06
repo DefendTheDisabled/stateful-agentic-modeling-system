@@ -22,15 +22,19 @@
  */
 
 import { describe, expect, test } from 'bun:test';
-import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { composeProductionBroker } from '../../src/embedding/broker/production.js';
-import { resolveModelsRoot } from '../../src/embedding/broker/constants.js';
-import type { ExecutionProvider } from '../../src/embedding/broker/execution-profile.js';
+import {
+  bindingForProvider,
+  modelClosureFor,
+  type ExecutionProvider,
+} from '../../src/embedding/broker/execution-profile.js';
 import {
   createEmbeddingProvider,
   InProcessEmbeddingProvider,
@@ -126,40 +130,81 @@ describe('CP-063 Phase D — the client restates the worker profile facts exactl
 /* ------------------------------------------------------------------------- */
 
 /**
- * Force `resolveModelsRoot()` to resolve under a fixture-owned, guaranteed-empty directory for
- * the duration of `run`.
+ * Run `run` against a fixture-owned, guaranteed-**empty** model-cache root, passed in.
  *
- * `resolveModelsRoot()` (`constants.ts`) reads `XDG_CACHE_HOME` fresh on every call, and this
- * suite's isolation harness gives the whole test PROCESS one `XDG_CACHE_HOME` for its entire
- * run. That is fine while this file runs alone, but `embedding-broker-parity.test.ts` runs a
- * real worker that downloads the model closure into that SAME shared cache — after which every
- * arm below expecting `model_artifacts_absent` would find artifacts and get `ok: true`
- * instead, for a reason entirely outside the code under test rather than a property of it.
- * Pointing `XDG_CACHE_HOME` at a directory this fixture owns and empties makes the refusal a
- * consequence of construction rather than of run order.
+ * ## Why the root is injected rather than imposed through the environment
  *
- * Restores `XDG_CACHE_HOME` to its exact prior value afterward — including the "was unset"
- * case, via `delete` rather than assigning `undefined` or `""` — and removes the fixture
- * directory. The directory is created directly under the OS temp root via `mkdtempSync`; it is
- * never the shared isolation root, the repository, or `.state\`.
+ * The composition resolves its model-cache root from `XDG_CACHE_HOME` when no caller supplies
+ * one, and this suite's isolation harness gives the whole test PROCESS one value of that key
+ * for its entire run. That is fine while this file runs alone, but
+ * `embedding-broker-parity.test.ts` runs a real worker that downloads the model closure into
+ * that SAME shared cache — after which every arm below expecting `model_artifacts_absent`
+ * would find artifacts and get `ok: true` instead, for a reason entirely outside the code
+ * under test rather than a property of it.
+ *
+ * An earlier revision of this fixture solved that by **assigning `process.env.XDG_CACHE_HOME`**
+ * and restoring it afterward. It worked, and it was still wrong: `XDG_CACHE_HOME` is a
+ * `PROTECTED_ENV_KEYS` member, and CP-061's `state-management-transition` arm — *"tests use DI
+ * rather than mutating protected process.env values"* — scans every file under `tests/` and
+ * failed on this one. That arm is not a formality about tidiness. A test process that rewrites
+ * a protected key is one ordering accident away from a *sibling* test resolving a real user
+ * path, and the guard exists because restoring a value in `finally` does not help anything
+ * that read it in between.
+ *
+ * The repair is the injection point the guard exists to require: `ProductionBrokerOptions`
+ * takes an optional `modelsRoot`, `createEmbeddingProvider` forwards one, and this fixture
+ * hands each arm a root **it** owns. Production supplies neither and resolves as before.
+ *
+ * The directory is created directly under the OS temp root via `mkdtempSync`; it is never the
+ * shared isolation root, the repository, or `.state\`. Removed by exact path.
  */
-function withEmptyModelCache<T>(run: () => T): T {
-  const previousXdgCacheHome = process.env.XDG_CACHE_HOME;
+function withEmptyModelCache<T>(run: (modelsRoot: string) => T): T {
   const emptyCacheRoot = mkdtempSync(join(tmpdir(), 'sams-empty-model-cache-'));
-  process.env.XDG_CACHE_HOME = emptyCacheRoot;
   try {
-    // Prove the redirection actually took effect before trusting anything downstream of it —
-    // an arm that silently kept reading the shared cache would pass for the wrong reason,
-    // precisely the defect class this file's own calibration arms exist to prevent.
-    expect(resolveModelsRoot().startsWith(emptyCacheRoot)).toBe(true);
-    return run();
+    // The fixture's own precondition, asserted rather than assumed. An arm expecting
+    // `model_artifacts_absent` is about the code only if the root really holds no closure.
+    expect(readdirSync(emptyCacheRoot)).toEqual([]);
+    return run(emptyCacheRoot);
   } finally {
-    if (previousXdgCacheHome === undefined) {
-      delete process.env.XDG_CACHE_HOME;
-    } else {
-      process.env.XDG_CACHE_HOME = previousXdgCacheHome;
-    }
     rmSync(emptyCacheRoot, { recursive: true, force: true });
+  }
+}
+
+/**
+ * The same shape, with the `cpu/q8` closure **present** — fabricated bytes under the exact
+ * relative paths `reconstructExpectedProfile` digests.
+ *
+ * This exists for one arm, and it is the arm that makes every use of {@link withEmptyModelCache}
+ * mean something: it is the only check here that can fail if `modelsRoot` were accepted and
+ * then ignored. An injection that is threaded but unread leaves each empty-cache arm passing
+ * or failing on the ambient cache's state — which is exactly the run-order dependence this
+ * fixture pair replaced, and it would return silently.
+ *
+ * The bytes are fabricated on purpose. `closureDigest` hashes whatever it reads and never
+ * parses an ONNX graph, so the property under test — *the composition reads the root it was
+ * given* — is established without a 137 MB download. Nothing loads these files.
+ */
+function withFabricatedModelCache<T>(run: (modelsRoot: string) => T): T {
+  const root = mkdtempSync(join(tmpdir(), 'sams-fabricated-model-cache-'));
+  try {
+    const binding = bindingForProvider('cpu');
+    // Non-vacuity: a null binding would make the closure list empty and the fabrication a
+    // no-op that still "succeeded", leaving the arm below asserting nothing.
+    expect(binding).not.toBeNull();
+    const tokenizerClosure = arrayLiteral(PRODUCTION_SOURCE, 'TOKENIZER_CLOSURE');
+    expect(tokenizerClosure).not.toBeNull();
+
+    const artifactBase = join(root, ...EMBEDDING_MODEL_ID.split('/'));
+    const closure = [...modelClosureFor(binding!), ...tokenizerClosure!];
+    expect(closure.length).toBeGreaterThan(1);
+    for (const relative of closure) {
+      const absolute = join(artifactBase, ...relative.split('/'));
+      mkdirSync(dirname(absolute), { recursive: true });
+      writeFileSync(absolute, `fabricated ${relative}`, 'utf8');
+    }
+    return run(root);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 }
 
@@ -191,8 +236,8 @@ describe('CP-063 Phase D — composeProductionBroker is total', () => {
     // alone: `embedding-broker-parity.test.ts` runs a real worker that downloads the closure
     // into that SAME shared cache, and once it has, `closureDigest`'s `readFileSync` starts
     // succeeding here too — a pass/fail outcome that depended on run order rather than on the
-    // code under test. `withEmptyModelCache` below removes that dependency by giving this arm
-    // a cache root nothing has ever written to.
+    // code under test. `withEmptyModelCache` above removes that dependency by giving this arm
+    // a cache root nothing has ever written to, injected as `modelsRoot`.
     //
     // A still-earlier draft of this arm branched on `result.ok` to be "environment-tolerant";
     // that made the interesting half unreachable and the arm green without executing it — the
@@ -201,8 +246,10 @@ describe('CP-063 Phase D — composeProductionBroker is total', () => {
     //
     // It also pins something that matters in production: this is the FIRST-RUN state on every
     // fresh installation, and the path that must fall back rather than fail.
-    withEmptyModelCache(() => {
-      const result = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 300_000 });
+    withEmptyModelCache((modelsRoot) => {
+      const result = composeProductionBroker({
+        executionProvider: 'cpu', idleShutdownMs: 300_000, modelsRoot,
+      });
 
       expect(result.ok).toBe(false);
       if (!result.ok) {
@@ -213,6 +260,36 @@ describe('CP-063 Phase D — composeProductionBroker is total', () => {
         expect(result.reason).toBe('model_artifacts_absent');
       }
     });
+  });
+
+  test('CALIBRATION — the injected root is READ, not merely accepted', () => {
+    // **Without this pair, every `withEmptyModelCache` arm in this file is satisfied by a
+    // composition that ignores `modelsRoot` and resolves `XDG_CACHE_HOME` as before** — they
+    // would pass whenever the ambient cache happened to be empty and fail whenever the parity
+    // suite had populated it, which is precisely the run-order dependence the injection
+    // replaced. That regression would be invisible: no arm here would name it, and a green run
+    // would look identical.
+    //
+    // One variable separates the halves: the CONTENT of the injected root. Nothing about the
+    // process environment changes between them, so an implementation reading the environment
+    // must answer the same for both.
+    const absent = withEmptyModelCache((modelsRoot) => composeProductionBroker({
+      executionProvider: 'cpu', idleShutdownMs: 300_000, modelsRoot,
+    }));
+    const present = withFabricatedModelCache((modelsRoot) => composeProductionBroker({
+      executionProvider: 'cpu', idleShutdownMs: 300_000, modelsRoot,
+    }));
+
+    expect(absent.ok).toBe(false);
+    if (!absent.ok) expect(absent.reason).toBe('model_artifacts_absent');
+
+    // The composition got past the digest — so it read the fabricated closure, at the path it
+    // was handed. It composes a client but opens nothing: `connect` is called on request, and
+    // the client's constructor starts no timer and touches no filesystem.
+    //
+    // Written as a value comparison rather than `expect(present.ok).toBe(true)` so a failure
+    // names the refusal that actually occurred instead of reporting `false`.
+    expect(present.ok ? 'composed' : present.reason).toBe('composed');
   });
 });
 
@@ -248,8 +325,8 @@ describe('CP-063 §14.2 — the flag selects the broker or the rollback provider
     // rather than quietly rewritten, because the cause is instructive: the conditional was
     // added for "environment tolerance", and tolerating both branches is precisely how an
     // assertion stops discriminating.
-    const pair = withEmptyModelCache(() =>
-      createEmbeddingProvider({ ...SELECTION, embedding_broker_enabled: true }));
+    const pair = withEmptyModelCache((modelsRoot) =>
+      createEmbeddingProvider({ ...SELECTION, embedding_broker_enabled: true }, { modelsRoot }));
 
     expect(pair.foreground).toBeInstanceOf(UnavailableEmbeddingProvider);
     // The load-bearing negative: an automatic fallback would put ORT in a host that asked not
@@ -263,8 +340,8 @@ describe('CP-063 §14.2 — the flag selects the broker or the rollback provider
     // `enabled` needs the same forced-empty cache as the arms above; `disabled` never reaches
     // `composeProductionBroker` and needs no isolation.
     const disabled = createEmbeddingProvider({ ...SELECTION, embedding_broker_enabled: false });
-    const enabled = withEmptyModelCache(() =>
-      createEmbeddingProvider({ ...SELECTION, embedding_broker_enabled: true }));
+    const enabled = withEmptyModelCache((modelsRoot) =>
+      createEmbeddingProvider({ ...SELECTION, embedding_broker_enabled: true }, { modelsRoot }));
 
     expect(disabled.foreground).toBeInstanceOf(InProcessEmbeddingProvider);
     expect(enabled.foreground).toBeInstanceOf(UnavailableEmbeddingProvider);

@@ -187,6 +187,28 @@ export interface ProductionBrokerOptions {
    * the durable posture records a loss — the gate itself belongs to `elect`, never here.
    */
   readonly userAuthorizedGpu?: boolean;
+  /**
+   * The model-cache root, when the caller has one. **Absent means resolve it** — see
+   * {@link resolveModelsRoot} — and absence is the production case, so omitting it leaves this
+   * function's behaviour byte-identical to the revision before the field existed.
+   *
+   * ## Why the seam exists, and why it is a parameter rather than an environment write
+   *
+   * `resolveModelsRoot` reads `XDG_CACHE_HOME`, and the isolation harness gives a whole test
+   * process **one** value of that key for its entire run. A caller needing a different root —
+   * the `model_artifacts_absent` arms, which must find an empty cache no matter what else in
+   * the run has already populated the shared one — therefore had only one lever: assign
+   * `process.env.XDG_CACHE_HOME`. That is a `PROTECTED_ENV_KEYS` member, and CP-061's
+   * `state-management-transition` arm *"tests use DI rather than mutating protected
+   * process.env values"* exists to require exactly the injection point this field is. The
+   * repair is to give the value a way in, not to exempt the writer.
+   *
+   * **The shape is `worker.ts`'s, deliberately.** `worker.ts:651` already reads
+   * `options.modelsRoot ?? resolveModelsRoot()`; a second idiom for the same quantity on the
+   * other side of the wire would be one more thing to keep aligned, and the two roots must
+   * agree or the client digests a closure the worker never loads.
+   */
+  readonly modelsRoot?: string;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -211,6 +233,7 @@ export interface ProductionBrokerOptions {
  */
 function reconstructExpectedProfile(
   binding: ProfileBinding,
+  modelsRoot: string,
 ): { readonly ok: true; readonly profile: ComparedCore } | { readonly ok: false; readonly reason: BrokerCompositionRefusal } {
   const os = osNameFor();
   if (os === null) return { ok: false, reason: 'unsupported_platform' };
@@ -225,7 +248,11 @@ function reconstructExpectedProfile(
     return { ok: false, reason: 'dependency_manifest_unreadable' };
   }
 
-  const artifactBase = join(resolveModelsRoot(), ...EMBEDDING_MODEL_ID.split('/'));
+  // The caller's root, already resolved once in `composeProductionBroker`. Taken as an
+  // argument rather than re-resolved here so this digest base and the `cacheRoot` the elected
+  // supervisor is started with cannot be two different directories — a divergence that would
+  // present as §4.4 refusing every peer, with no wrong vector and no obvious cause.
+  const artifactBase = join(modelsRoot, ...EMBEDDING_MODEL_ID.split('/'));
 
   // The digests are the only step that touches model bytes, and the only one that throws on a
   // machine where the closure has not been downloaded. Caught rather than guarded with
@@ -336,7 +363,13 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
   const binding = bindingForProvider(options.executionProvider);
   if (binding === null) return { ok: false, reason: 'untabled_provider' };
 
-  const built = reconstructExpectedProfile(binding);
+  // Resolved ONCE, here, and threaded to both readers below. Two calls to `resolveModelsRoot`
+  // could not disagree today, but the digest base and the child's `cacheRoot` are required to
+  // be the same directory (§3.5.1), and one derivation is what makes that true by
+  // construction rather than by two call sites happening to match.
+  const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
+
+  const built = reconstructExpectedProfile(binding, modelsRoot);
   if (!built.ok) return { ok: false, reason: built.reason };
 
   // The broker owns this derivation (§4.3). Two instances deriving different values fork the
@@ -347,7 +380,7 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
   const autoStart: AutoStartConfig = {
     supervisorEntry: join(import.meta.dir, 'supervisor-main.ts'),
     workerEntry: join(import.meta.dir, 'worker.ts'),
-    cacheRoot: resolveModelsRoot(),
+    cacheRoot: modelsRoot,
     buildIdentity: `sams-${EMBEDDING_MODEL_ID}`,
     // Carried verbatim to the process that must act on it — the sixth supervisor flag. Before
     // B1 no flag carried a provider, so a spawned supervisor silently resolved CPU and the
