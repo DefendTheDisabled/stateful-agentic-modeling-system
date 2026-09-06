@@ -132,6 +132,34 @@ export const EMBEDDING_MODEL_ID = 'nomic-ai/nomic-embed-text-v1.5';
  */
 export const DEFAULT_EMBEDDING_DEVICE = 'auto' as const;
 
+/**
+ * CP-063 Phase D — whether embedding compute runs in the out-of-process broker.
+ *
+ * Default ON. The broker is what keeps ONNX Runtime out of the OpenCode process; leaving it
+ * off by default would mean the extraction pass 1 performed bought nothing for an ordinary
+ * user. `false` selects `InProcessEmbeddingProvider` — §14.2's explicit rollback mode, whose
+ * vectors are bitwise identical to the pre-CP-063 provider because that class was moved
+ * byte-for-byte.
+ */
+export const DEFAULT_EMBEDDING_BROKER_ENABLED = true;
+
+/**
+ * CP-063 Phase D — the execution provider the broker expects, and starts a supervisor for.
+ *
+ * **Not the same vocabulary as {@link DEFAULT_EMBEDDING_DEVICE}.** `EmbeddingDevice` has five
+ * members (`auto|webgpu|cuda|dml|cpu`); the broker's `ExecutionProvider` has **two**, because
+ * only `cpu/q8` and `webgpu/fp16` are tabled in `PROFILE_BINDINGS`. There is no `auto`: a
+ * client must state one exact compared core up front, since §4.4 compares it against the
+ * peer's. Validation therefore goes through `parseExecutionProvider`, never through a copy of
+ * `mergeEmbeddingDevice` — which would silently accept values the broker cannot run.
+ *
+ * `webgpu` rather than `cpu` because B1/B2 established fp16 parity and automatic GPU worker
+ * replacement on real hardware, and §4.10's latch falls back to CPU by mechanism when the GPU
+ * path fails. Declared as a bare literal, exactly as the device default above is, so this file
+ * acquires no import from the broker area.
+ */
+export const DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER = 'webgpu' as const;
+
 /** Session considered inactive after this duration (§3.16, Appendix B) */
 export const SESSION_INACTIVITY_THRESHOLD_HOURS = 4;
 

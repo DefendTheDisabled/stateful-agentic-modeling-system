@@ -102,12 +102,28 @@ const HOST_ROOTS = [join(BROKER, 'worker-host.ts')] as const;
  */
 const ENTRY_ROOTS = [join(BROKER, 'supervisor-main.ts')] as const;
 
-/** §9.1 item 21 — the client path, exactly as the CP enumerates it. */
+/**
+ * §9.1 item 21 — the client path, exactly as the CP enumerates it, **plus the Phase-D
+ * production composition**.
+ *
+ * `production.ts` is not in the CP's Stage-A enumeration because it did not exist: every
+ * `BrokerClient` before Phase D pass 2 was constructed by a test. It belongs in this
+ * population for the same reason `supervisor-main.ts` was added to the supervisor's — the
+ * claim is about the client *path*, and the composition root is now part of it. It is also
+ * the one file on that path with a live temptation to reach for model code, because it
+ * resolves the model cache root and digests the model closure.
+ *
+ * It does both **without** importing the model owner: `resolveModelsRoot` moved to
+ * `constants.ts` in this pass precisely because `worker.ts` is a `FORBIDDEN_SOURCES` member,
+ * and `closureDigest` reads bytes with `node:fs` rather than loading anything. Rooting the
+ * walk here is what keeps that true under later edits rather than only today.
+ */
 const CLIENT_ROOTS = [
   join(BROKER, 'client.ts'),
   join(BROKER, 'provider.ts'),
   join(BROKER, 'execution-profile.ts'),
   join(BROKER, 'availability.ts'),
+  join(BROKER, 'production.ts'),
 ] as const;
 
 /**

@@ -77,7 +77,6 @@
  * classification.
  */
 
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import {
@@ -88,6 +87,7 @@ import {
   EXIT_WORKER_PROTOCOL,
   fatalLine,
   markFatal,
+  resolveModelsRoot,
 } from './constants.js';
 import {
   FrameReader,
@@ -148,21 +148,19 @@ const MODEL_ID = 'nomic-ai/nomic-embed-text-v1.5';
 const TOKENIZER_CLOSURE = ['tokenizer.json', 'tokenizer_config.json'];
 
 /**
- * Resolve the model cache exactly as `write/embedding.ts` does.
+ * Re-exported, not defined here — CP-063 Phase D pass 2 moved the derivation to
+ * `constants.ts`, which carries the full reasoning.
  *
- * This is a deliberate mirror, including the `||` (not `??`), so an empty `XDG_CACHE_HOME`
- * falls through on both sides. A divergence here would make the worker digest a different
- * closure than the provider loads — which A1 would surface as a *parity* failure when it is
- * really an attribution error, and the A3-before-A1 ordering exists precisely to keep those
- * distinguishable.
+ * The one-line version: the production client composition (`production.ts`) needs this value
+ * for `AutoStartConfig.cacheRoot`, and this module is a `FORBIDDEN_SOURCES` member for the
+ * §9.1 item-21 client population in both closure modes. The alternative was a third copy of a
+ * formula whose own comment says divergence produces a misattributed parity failure.
+ *
+ * The re-export keeps every existing importer resolving it here — notably
+ * `tests/fixtures/embedding-broker/client-process.ts`, which mirrors the worker's own profile
+ * reconstruction and must read the same models root this module does.
  */
-export function resolveModelsRoot(): string {
-  const cacheBase = process.env.XDG_CACHE_HOME
-    || (process.platform === 'win32'
-      ? (process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'))
-      : join(homedir(), '.cache'));
-  return join(cacheBase, 'sams', 'models');
-}
+export { resolveModelsRoot };
 
 /* ------------------------------------------------------------------------- */
 /* READY — PROVISIONAL frame shape                                            */

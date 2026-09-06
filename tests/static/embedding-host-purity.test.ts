@@ -64,10 +64,26 @@ const PLUGIN_ROOTS = [sourcePath('src', 'plugin-entry.ts')] as const;
 /** The package barrel — §7.3's `src/index.ts` row: the other host-facing public path. */
 const BARREL_ROOTS = [sourcePath('src', 'index.ts')] as const;
 
+/**
+ * CP-063 Phase D pass 2 — the production broker composition, rooted on its own.
+ *
+ * It arrives in the host closure anyway, because `write/embedding.ts` imports it statically so
+ * that `createBrokerEmbeddingProviders` can stay synchronous. Rooting it *separately* is what
+ * makes the property hold independently of that: if a later pass makes the factory's edge
+ * dynamic, or moves the selection elsewhere, the composition would silently drop out of the
+ * host walk and this file would keep passing while asserting less. A root that only matters
+ * while some other file happens to import it is a purity claim with a gap exactly where a
+ * refactor puts it — the reasoning `supervisor-main.ts` was added to the supervisor
+ * population for.
+ */
+const BROKER_COMPOSITION_ROOTS = [sourcePath('src', 'embedding', 'broker', 'production.ts')] as const;
+
 /** The model owner after the Phase-D extraction. */
 const CORE = 'src/write/embedding-core.ts';
 /** The host-facing module that remains, and that the host legitimately imports. */
 const HOST_MODULE = 'src/write/embedding.ts';
+/** The production broker composition — package-relative, as the closure reports files. */
+const COMPOSITION = 'src/embedding/broker/production.ts';
 
 /** Load-time closure: static edges only — what importing the roots costs. */
 function loadTime(roots: readonly string[], read: SourceReader = readFromDisk): Closure {
@@ -107,6 +123,16 @@ describe('CP-063 Phase D — the plugin host carries no model', () => {
     // host-facing embedding module. So "the core is absent" is a real discrimination between
     // two sibling files, not a walker that reached neither.
     expect(closure.files).toContain(HOST_MODULE);
+
+    // CP-063 Phase D pass 2 — the SECOND presence control, and it guards a new absence.
+    //
+    // The host now statically reaches the broker composition, because `write/embedding.ts`
+    // imports it so the factory can stay synchronous. That edge is what puts ~15 broker
+    // client modules into every host's graph, and the arm below asserts none of them drags
+    // in a governed package. Without this line that arm would be satisfied just as well by a
+    // host that had stopped reaching the broker at all — the exact shape where a green
+    // exclusion means the walker never looked.
+    expect(closure.files).toContain(COMPOSITION);
   });
 
   test('§7.3 — the host load-time closure reaches no governed package and not the core', () => {
@@ -187,6 +213,50 @@ describe('CP-063 Phase D — the plugin host carries no model', () => {
     expect(closure.files).toContain(HOST_MODULE);
     expect(closure.files).not.toContain(CORE);
     expect(governedPackages(closure)).toEqual([]);
+  });
+
+  test('Phase D — the production composition reaches no model owner of any kind', () => {
+    // Rooted on its own; see BROKER_COMPOSITION_ROOTS for why that is not redundant with the
+    // host walk above.
+    const closure = loadTime(BROKER_COMPOSITION_ROOTS);
+
+    expect(closure.unresolvable).toEqual([]);
+
+    // NON-VACUITY FIRST. This module's whole job is to assemble a client, so if it did not
+    // reach the client and the façades the exclusions below would be trivially satisfied by a
+    // module that composes nothing.
+    expect(closure.files).toContain('src/embedding/broker/client.ts');
+    expect(closure.files).toContain('src/embedding/broker/provider.ts');
+
+    // The three exclusions, each naming a DIFFERENT route to model residency:
+    //   - the core is the model owner itself;
+    //   - `write/embedding.ts` is host write-path code the client must not reach;
+    //   - `worker.ts` is the broker's own model-owning process, and reaching it would drag
+    //     CP-062's realm guard and health carrier along — which is exactly why
+    //     `resolveModelsRoot` was moved out of it in this pass rather than imported from it.
+    expect(closure.files).not.toContain(CORE);
+    expect(closure.files).not.toContain(HOST_MODULE);
+    expect(closure.files).not.toContain('src/embedding/broker/worker.ts');
+    expect(governedPackages(closure)).toEqual([]);
+  });
+
+  test('SEEDED CONTROL — the composition reaching worker.ts fails the arm above', () => {
+    // The confusable negative, and it is confusable in the way that matters: `worker.ts` is a
+    // sibling in the same directory that legitimately owns `resolveModelsRoot`'s formula, so
+    // importing it is the natural mistake a later edit would make. One injected line must move
+    // it from absent to present, asserted as a clean/seeded PAIR so the discrimination is
+    // visible rather than inferred.
+    const clean = loadTime(BROKER_COMPOSITION_ROOTS);
+    const seeded = loadTime(
+      BROKER_COMPOSITION_ROOTS,
+      seed('src/embedding/broker/production.ts', "import './worker.js';"),
+    );
+
+    expect(clean.files).not.toContain('src/embedding/broker/worker.ts');
+    expect(seeded.files).toContain('src/embedding/broker/worker.ts');
+    // …and it drags CP-062's realm guard in with it, which is the concrete harm rather than an
+    // abstract layering preference.
+    expect(seeded.files).toContain('src/write/embedding-process-guard.ts');
   });
 });
 

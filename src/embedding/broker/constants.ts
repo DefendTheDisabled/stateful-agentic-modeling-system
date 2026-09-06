@@ -35,6 +35,9 @@
  * boundary or narrow the claim.
  */
 
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
 import {
   EMBEDDING_QUERY_TIMEOUT_MS,
   EMBEDDING_DOCUMENT_TIMEOUT_MS,
@@ -47,6 +50,47 @@ import {
 // `MAX_BUDGET_MS` and `formatProfileBinding`. A type erases at emit, so the runtime closure
 // `embedding-broker-worker-quiescence` scans is unchanged.
 import type { RequestKind, ServiceClass } from './protocol.js';
+
+/* ------------------------------------------------------------------------- */
+/* The model-cache root — one derivation, two sides of the wire               */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Resolve the model cache exactly as `write/embedding-core.ts` does.
+ *
+ * This is a deliberate mirror, including the `||` (not `??`), so an empty `XDG_CACHE_HOME`
+ * falls through on both sides. A divergence here would make the worker digest a different
+ * closure than the provider loads — which A1 would surface as a *parity* failure when it is
+ * really an attribution error, and the A3-before-A1 ordering exists precisely to keep those
+ * distinguishable.
+ *
+ * ## Why it lives HERE rather than in `worker.ts`, where it was written
+ *
+ * CP-063 Phase D pass 2 needs this value on the **client** side: `AutoStartConfig.cacheRoot`
+ * is what an electing client hands the supervisor it spawns (`launch.ts:337` sets the child's
+ * `XDG_CACHE_HOME` from it), so the production composition in `production.ts` must derive it.
+ * `worker.ts` is a `FORBIDDEN_SOURCES` member for the item-21 client population — in **both**
+ * closure modes, load-time and full — because it reaches CP-062's realm guard and health
+ * carrier. Importing it from the client path would fail
+ * `embedding-broker-supervisor-purity.test.ts`, and a *dynamic* import would fail the same
+ * arm's full-closure half. So the choice was to move the derivation or to write a third copy
+ * of a formula whose own comment says divergence produces a misattributed parity failure.
+ *
+ * `constants.ts` is the home that costs nothing: `worker.ts` already imports this module, and
+ * this module is already in the client's closure through `client.ts`. The move therefore adds
+ * **no** edge to either population. `worker.ts` re-exports it so its existing importers —
+ * notably `tests/fixtures/embedding-broker/client-process.ts` — keep resolving it there.
+ *
+ * `node:os`/`node:path` are the only new specifiers, and both are builtins that every purity
+ * predicate in this codebase skips explicitly.
+ */
+export function resolveModelsRoot(): string {
+  const cacheBase = process.env.XDG_CACHE_HOME
+    || (process.platform === 'win32'
+      ? (process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'))
+      : join(homedir(), '.cache'));
+  return join(cacheBase, 'sams', 'models');
+}
 
 /**
  * The process exit code carrying the broker-private **`terminal_guard`** exit class.
