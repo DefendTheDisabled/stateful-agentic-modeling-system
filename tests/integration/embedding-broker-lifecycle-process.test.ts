@@ -112,6 +112,12 @@ import {
   type GpuPosture,
 } from '../../src/embedding/broker/failure-record.js';
 import {
+  DIAGNOSTICS_COUNTER_KEYS,
+  initialDiagnostics,
+  readDiagnostics,
+  writeDiagnostics,
+} from '../../src/embedding/broker/diagnostics.js';
+import {
   encodeResponseFrame,
   FrameReader,
   type DecodedFrame,
@@ -662,6 +668,20 @@ interface RunRigOptions extends RigOptions {
   /** §4.4's admission bounds, so the cap-refusal branch is deterministic rather than raced. */
   readonly maxPreHandshakeConnections?: number;
   readonly handshakeDeadlineMs?: number;
+  /**
+   * Write `R/diagnostics` before `runSupervisor` starts, as the elector does at §4.11.5
+   * step 3½ — freeze row 5 lets only an elector under the lease CREATE the record, and
+   * `runSupervisor` only ever *claims* one.
+   *
+   * **Off by default, deliberately.** Turning it on for every rig would put an
+   * `atomicReplace` on the flush path of thirty-odd arms that say nothing about diagnostics,
+   * changing their I/O for no assertion. Where it is off, `claimDiagnostics` reports `absent`,
+   * `writer` stays null and every flush no-ops — which is the pre-existing behaviour those
+   * arms were written against.
+   */
+  readonly provisionDiagnostics?: boolean;
+  /** §7.2c's debounce window, shortened so the trailing write is observable inside an arm. */
+  readonly diagnosticsDebounceMs?: number;
 }
 
 interface RunRig {
@@ -699,6 +719,24 @@ function makeRunRig(name: string, options: RunRigOptions): RunRig {
   // `allowed` control expressible at all.
   if (options.gpuPosture !== undefined) {
     writeGenerations(dir, { ...initialGenerations(), gpuPosture: options.gpuPosture });
+  }
+
+  // §4.11.5 step 3½, by the same standing-in logic as the posture write above: freeze row 5
+  // lets only an elector under the lease CREATE `R/diagnostics`, and `runSupervisor` only ever
+  // claims one. Without this the claim is `absent`, the writer stays null, and every flush
+  // no-ops — which is exactly what the counter arm must not silently be measuring.
+  if (options.provisionDiagnostics === true) {
+    writeDiagnostics(dir, initialDiagnostics({
+      runtimeDirectory: dir,
+      // `supplied`: this `R` is a Temp-rooted scenario directory, not one this process's
+      // environment would derive. Claiming a real branch would be a false attribution in the
+      // §4.3 forked-singleton detector.
+      runtimeDirectoryBranch: 'supplied',
+      endpoint,
+      supervisorGeneration: 1,
+      singletonScope: null,
+      nowMs: Date.now(),
+    }));
   }
 
   const supEvents: SupervisorDiagnostic[] = [];
@@ -750,6 +788,7 @@ function makeRunRig(name: string, options: RunRigOptions): RunRig {
       retirementRetryMs: options.retirementRetryMs,
       maxPreHandshakeConnections: options.maxPreHandshakeConnections,
       handshakeDeadlineMs: options.handshakeDeadlineMs,
+      diagnosticsDebounceMs: options.diagnosticsDebounceMs,
       diagnostic: (event) => { supEvents.push(event); },
       workerDiagnostic: (event, detail) => { hostEvents.push({ event, detail }); },
     },
@@ -1004,6 +1043,120 @@ describe('CP-063 §4.8 step 5 — the eager worker start', () => {
     await gpuClient.close();
     gpu.stop();
     await gpu.exit;
+  }, 180_000);
+});
+
+/* ========================================================================= */
+/* A2. Phase D §7.2c — the composition root writes the connection counters    */
+/* ========================================================================= */
+
+/**
+ * **The arm for the seam whose absence WAS field reading 1's defect.**
+ *
+ * The counters themselves are established over a real channel in
+ * `embedding-broker-account-boundary.test.ts`, and the debounce rule on a fake clock in
+ * `embedding-broker-diagnostics.test.ts`. Neither can observe the thing that actually failed
+ * in the field: whether `runSupervisor` **passes** `connectionsChanged` into the supervisor
+ * and routes it to a write. That dependency is optional — it has to be, since nine rigs
+ * construct a `Supervisor` without it — so `tsc` cannot catch its omission, and a
+ * hand-assembled rig is structurally blind to it in exactly the way pass 11's eager-start
+ * arm was: it never calls the function that would be missing the wiring.
+ *
+ * Reading 1's symptom, stated as a falsification condition: if this arm's record shows the
+ * counters unchanged across a served connection, the patch has not landed where it matters,
+ * whatever the other two files report.
+ */
+describe('CP-063 Phase D §7.2c — runSupervisor writes connection counts to R/diagnostics', () => {
+  test.if(IS_WINDOWS)('a served client moves the counters in the FILE, and closing moves them back', async () => {
+    const rig = makeRunRig('diag-counters', {
+      mode: 'echo',
+      provisionDiagnostics: true,
+      // Short, so the trailing write lands inside the arm rather than a quarter second after
+      // each assertion. The rule itself is pinned at its production value elsewhere.
+      diagnosticsDebounceMs: 100,
+    });
+    expect(await awaitServing(rig), 'the supervisor must reach a ready worker').toBe(true);
+
+    const read = (): ReturnType<typeof readDiagnostics> => readDiagnostics(rig.dir);
+
+    // ---- BEFORE: the record is claimed and the counters are ESTABLISHED at zero ----------
+    //
+    // `0`, not `null`. The elector wrote `null` (not established); a supervisor that has
+    // claimed the record and flushed has counted, and counted nothing. Distinguishing the two
+    // here is what makes the "after" comparison a change rather than a first appearance.
+    const before = read();
+    expect(before.status, 'runSupervisor must have CLAIMED the elector\u2019s record').toBe('ok');
+    if (before.status !== 'ok') return;
+    expect(before.record.writer).toBe('supervisor');
+    for (const k of DIAGNOSTICS_COUNTER_KEYS) {
+      expect(before.record[k], `${k} must be established, not null, once a supervisor has flushed`).toBe(0);
+    }
+
+    // ---- DURING: a real client, and the file learns about it ------------------------------
+    const seam = new AvailabilitySeam();
+    const client = makeClient(rig.dir, seam);
+    const vectors = await client.embed({ kind: 'query', texts: ['hello'], serviceClass: 'foreground' });
+    expect(vectors[0], 'the arm needs a genuinely served connection, not merely an attempted one').not.toBeNull();
+
+    expect(
+      await waitFor(() => {
+        const r = read();
+        return r.status === 'ok' && (r.record.connectionsAdmitted ?? 0) >= 1;
+      }, 10_000),
+      'the composition root must route a connection change to a write — reading 1\u2019s defect',
+    ).toBe(true);
+
+    const during = read();
+    if (during.status !== 'ok') throw new Error('expected ok');
+    expect(during.record.connectionsAdmitted).toBeGreaterThanOrEqual(1);
+    expect(during.record.connectionsLive).toBeGreaterThanOrEqual(1);
+    expect(during.record.peakLive).toBeGreaterThanOrEqual(1);
+    // `updatedAtMs` advancing is the *other* half of what reading 1 could not see: a record
+    // frozen at `worker_ready` is indistinguishable from a supervisor that stopped serving.
+    expect(during.record.updatedAtMs).toBeGreaterThan(before.record.updatedAtMs);
+
+    // ---- AFTER: the close reaches the file too --------------------------------------------
+    //
+    // The direction that matters most for an operator: without a close notification the record
+    // would report a busy supervisor forever after its last client left, which is reading 1's
+    // defect wearing the opposite sign.
+    await client.close();
+    expect(
+      await waitFor(() => {
+        const r = read();
+        return r.status === 'ok' && r.record.connectionsLive === 0;
+      }, 10_000),
+      'a close must reach the record',
+    ).toBe(true);
+
+    const after = read();
+    if (after.status !== 'ok') throw new Error('expected ok');
+    expect(after.record.connectionsLive).toBe(0);
+    // The three counters diverge here, which is what shows they are three facts and not one
+    // number rendered three times.
+    expect(after.record.peakLive).toBe(during.record.peakLive);
+    expect(after.record.connectionsAdmitted).toBe(during.record.connectionsAdmitted);
+
+    rig.stop();
+    expect(await rig.exit).toBe(EXIT_SUPERVISOR_CLEAN);
+  }, 180_000);
+
+  test.if(IS_WINDOWS)('CONTROL: runSupervisor CLAIMS the record and never creates one', async () => {
+    // Freeze row 5: only an elector under the lease may initialize it. Without this control the
+    // arm above could be satisfied by a supervisor that writes a record into any `R` it finds
+    // itself in — and the "before" state it asserts would then prove nothing about claiming.
+    const rig = makeRunRig('diag-unclaimed', { mode: 'echo' });
+    expect(await awaitServing(rig)).toBe(true);
+    expect(readDiagnostics(rig.dir).status, 'no elector wrote one, so none may exist').toBe('absent');
+
+    // And the supervisor serves normally regardless — a refused claim must never be fatal.
+    const client = makeClient(rig.dir, new AvailabilitySeam());
+    const vectors = await client.embed({ kind: 'query', texts: ['hello'], serviceClass: 'foreground' });
+    expect(vectors[0], 'diagnostics must never be a precondition for serving').not.toBeNull();
+
+    await client.close();
+    rig.stop();
+    expect(await rig.exit).toBe(EXIT_SUPERVISOR_CLEAN);
   }, 180_000);
 });
 

@@ -1006,6 +1006,42 @@ export const MAX_PRE_HANDSHAKE_CONNECTIONS = 16;
 export const BUSY_REFUSAL_DRAIN_MS = 1_000;
 
 /**
+ * PROVISIONAL (Phase D, §7.2c). The debounce window for connection-driven writes of
+ * `R/diagnostics`.
+ *
+ * ## The fact this exists to make observable
+ *
+ * Through Rev 50 the record was written only on **generation and availability** events
+ * (`FLUSH_ON_SUPERVISOR` / `FLUSH_ON_WORKER` in `supervisor.ts`, plus start and teardown), so
+ * a supervisor that admitted twenty clients over a quarter of an hour left a file byte-identical
+ * to the one it wrote at `worker_ready`. Phase-D field reading 1 measured exactly that: the
+ * record was unchanged across 13:06–13:20 **including across a served probe connection**, which
+ * makes live concurrency — Phase D's observable 7, and the data source for the
+ * {@link BACKGROUND_CLIENT_WAIT_MS} re-adjudication — unobservable from the one artefact that
+ * survives the supervisor.
+ *
+ * ## Why a debounce rather than a write per event
+ *
+ * `DiagnosticsWriter` states the constraint the flush points were chosen under: *"a supervisor
+ * answering a burst of `queue_full` must not fsync a file per refusal."* A connection is
+ * cheaper than a request but not free — a plugin start-up can admit a client and drop it within
+ * a few milliseconds, and sixteen peers can arrive inside one accept loop. Writing per event
+ * would put an `atomicReplace` (write + fsync + rename) on the accept path.
+ *
+ * 250 ms is chosen against **what a reader of the file needs**, not against a measured write
+ * cost: it is far below any interval at which a human or an evidence pass samples the record,
+ * and far above the millisecond scale on which a burst of accepts arrives. Under the
+ * leading-plus-trailing rule `supervisor.ts` composes, a burst of any size inside one window
+ * costs exactly two writes.
+ *
+ * It is deliberately **not** derived from {@link BUSY_REFUSAL_DRAIN_MS} or
+ * {@link HANDSHAKE_DEADLINE_MS}: this bound is about how stale a diagnostics reader may find
+ * the record, and tying it to a protocol deadline would move an observability cadence whenever
+ * a protocol budget moved.
+ */
+export const DIAGNOSTICS_COUNT_DEBOUNCE_MS = 250;
+
+/**
  * PROVISIONAL (§4.10, "Repeated worker failure" — exact thresholds are a Stage-B output, B5).
  * §4.10's replacement bound: how many replacement attempts one supervisor makes before it
  * *"stops replacing, publishes the unavailable condition, and exits."*

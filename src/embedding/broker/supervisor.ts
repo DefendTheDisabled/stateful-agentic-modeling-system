@@ -73,6 +73,7 @@ import type { ChannelAdapter, RestrictedEndpoint } from './adapter.js';
 import {
   BUSY_REFUSAL_DRAIN_MS,
   CROSS_GENERATION_FAILURE_WINDOW_MS,
+  DIAGNOSTICS_COUNT_DEBOUNCE_MS,
   EXIT_SUPERVISOR_CLEAN,
   EXIT_SUPERVISOR_START_REFUSED,
   EXIT_TERMINAL_GUARD,
@@ -395,6 +396,31 @@ export type SupervisorDiagnostic =
 export type DiagnosticSink = (event: SupervisorDiagnostic, connectionId: string | null) => void;
 
 /**
+ * Phase D §7.2c — the content-free connection facts `R/diagnostics` carries.
+ *
+ * **Every member is a non-negative integer and nothing else**, which is what makes the whole
+ * set admissible under §13.1a(J) by construction rather than by filtering: there is no field
+ * here whose value is composed from a peer's bytes, a caught exception, a filename or a text.
+ * A connection id — the one per-connection value this file holds — is deliberately absent; the
+ * record answers *"how many"*, never *"which"*.
+ *
+ * Structurally identical to the counter half of `DiagnosticsSnapshot`, and that restatement is
+ * the same bounded duplication `diagnostics.ts` records for its vocabularies: importing the
+ * snapshot type here would make this file depend on the record's schema for a shape that is
+ * really the supervisor's own. The composition root spreads one into the other, so a member
+ * that drifts is a `tsc --noEmit` failure at that site.
+ */
+export interface ConnectionCounters {
+  readonly connectionsAdmitted: number;
+  readonly connectionsLive: number;
+  readonly preHandshakeLive: number;
+  readonly peakLive: number;
+  readonly capRefusals: number;
+  readonly busyFramesDelivered: number;
+  readonly handshakeTimeouts: number;
+}
+
+/**
  * The exit codes `diagnostics.ts` classifies a dead worker against, bound to the real
  * constants at the one composition site that already imports both.
  *
@@ -486,6 +512,27 @@ export interface SupervisorDependencies {
   readonly nowMs: () => number;
   readonly diagnostic?: DiagnosticSink;
   readonly verifyAcl?: AclVerifier;
+  /**
+   * Phase D §7.2c — called whenever {@link Supervisor.connectionCounters} would answer
+   * differently: an accept, an admission, a close, a cap refusal, a delivered `busy` frame, a
+   * handshake deadline.
+   *
+   * **A separate seam from {@link diagnostic}, and the separation is the point.** Routing this
+   * through the diagnostic sink would mean inventing a `connection_closed` member of
+   * {@link SupervisorDiagnostic}, which `DIAGNOSTICS_EVENTS`' coverage assertion would then
+   * require in the record's 16-slot ring. The live generation-1 record already reports
+   * `eventsDropped: 265` — the ring is saturated by `frame_observed` — so a per-close event
+   * would evict the lifecycle history the ring exists for in order to record a quantity a
+   * counter states exactly. This carries no event and no vocabulary; it says only *"the counts
+   * moved."*
+   *
+   * Optional because every existing composition — nine test rigs and `runSupervisor` — must
+   * keep constructing a `Supervisor` unchanged, and because a supervisor with no diagnostics
+   * writer has nothing to tell. The **counters themselves are unconditional**: they are
+   * maintained whether or not anyone is listening, so a rig that omits this still observes them
+   * through {@link Supervisor.connectionCounters}.
+   */
+  readonly connectionsChanged?: () => void;
 }
 
 export type StartOutcome =
@@ -838,6 +885,54 @@ export class Supervisor {
     return n;
   }
 
+  /* ----------------------------------------------------------------------- */
+  /* Phase D §7.2c — the connection counters                                  */
+  /* ----------------------------------------------------------------------- */
+
+  private connectionsAdmittedTotal = 0;
+  private capRefusalsTotal = 0;
+  private busyFramesDeliveredTotal = 0;
+  private handshakeTimeoutsTotal = 0;
+  private peakLiveHighWater = 0;
+
+  /**
+   * The content-free connection facts the diagnostics record carries (§7.2c).
+   *
+   * **Pulled, never pushed** — the same rule `DiagnosticsSnapshot` records. The two `*Live`
+   * members are computed from the live map at the moment of the call rather than maintained as
+   * a running total, so they cannot drift from the population `pendingConnectionCount` and
+   * `admittedConnectionCount` already report to §4.4's cap and to the arms that assert it. Two
+   * counters for one fact can disagree; a derivation cannot.
+   *
+   * `peakLive` is the exception and must be a stored high-water mark, because it is a fact
+   * about the interval between two reads and no snapshot can recover it.
+   */
+  connectionCounters(): ConnectionCounters {
+    return {
+      connectionsAdmitted: this.connectionsAdmittedTotal,
+      connectionsLive: this.admittedConnectionCount(),
+      preHandshakeLive: this.pendingConnectionCount(),
+      peakLive: this.peakLiveHighWater,
+      capRefusals: this.capRefusalsTotal,
+      busyFramesDelivered: this.busyFramesDeliveredTotal,
+      handshakeTimeouts: this.handshakeTimeoutsTotal,
+    };
+  }
+
+  /**
+   * One funnel for *"the counts moved"*, called from every site that changes them.
+   *
+   * It refreshes the high-water mark before notifying, so a listener that writes the record
+   * synchronously sees a `peakLive` that already includes the change it was told about — a
+   * notification carrying a stale peak would be the copy-that-drifts this class avoids
+   * everywhere else.
+   */
+  private countsChanged(): void {
+    const live = this.admittedConnectionCount();
+    if (live > this.peakLiveHighWater) this.peakLiveHighWater = live;
+    this.deps.connectionsChanged?.();
+  }
+
   /**
    * §4.9 idle observation (Rev 38): when a dispatch was last accepted, and whether any
    * accepted parent is still unresolved.
@@ -900,13 +995,24 @@ export class Supervisor {
     // and cleared at the single admitted-state transition and nowhere else.
     connection.deadline = setTimeout(() => {
       if (connection.phase === 'admitted' || connection.phase === 'closed') return;
+      // §7.2c. Counted here rather than derived from the diagnostic, because the emit is
+      // optional and a counter that only moved when someone was listening would report zero on
+      // exactly the deployment with no sink attached.
+      this.handshakeTimeoutsTotal += 1;
       this.emit('handshake_deadline_closed', id);
+      // No `countsChanged()` here: `closeGeneric` reaches `forget`, which fires it once. Firing
+      // twice for one close would double-notify without changing any count.
       this.closeGeneric(connection, null);
     }, this.config.handshakeDeadlineMs ?? HANDSHAKE_DEADLINE_MS);
     // Never hold the process open for a peer that has not proven itself.
     (connection.deadline as { unref?: () => void }).unref?.();
 
     this.connections.set(id, connection);
+    // §7.2c — the pre-handshake population changed. Notified at accept rather than only at
+    // admission so a peer that connects and never proves is still visible in the record; that
+    // population is the one §4.4's cap bounds, and a squatter holding sockets is precisely a
+    // thing an operator reading the record needs to see.
+    this.countsChanged();
   }
 
   /**
@@ -972,7 +1078,9 @@ export class Supervisor {
    * {@link BUSY_REFUSAL_DRAIN_MS}, which is the bound that constant was written to state.
    */
   private refuseAtCap(socket: Socketish): void {
+    this.capRefusalsTotal += 1;
     this.emit('pre_handshake_cap_refused', null);
+    this.countsChanged();
 
     let closed = false;
     const close = (): void => {
@@ -1010,6 +1118,14 @@ export class Supervisor {
       // a bare `end()` — discarded the frame on roughly half of all real refusals. The frame
       // IS the refusal; the peer's own close releases the socket, and the deadline above is
       // the backstop for a peer whose close never comes.
+      //
+      // §7.2c — counted only on the path where the write RESOLVED. `capRefusals` minus this is
+      // the population that reached no peer, which is the population that can misclassify a
+      // live supervisor as `endpoint_unreachable` and trigger a DD-10 repair against it. A
+      // counter incremented above, beside `capRefusalsTotal`, would be a second name for the
+      // same event and could never disagree with it.
+      this.busyFramesDeliveredTotal += 1;
+      this.countsChanged();
     })();
   }
 
@@ -1122,7 +1238,12 @@ export class Supervisor {
     this.registry.set(key, connection.id);
     connection.phase = 'admitted';
     if (connection.deadline !== null) { clearTimeout(connection.deadline); connection.deadline = null; }
+    this.connectionsAdmittedTotal += 1;
     this.emit('connection_admitted', connection.id);
+    // AFTER the emit, so a listener that flushes the record synchronously writes a snapshot in
+    // which the ring's `connection_admitted` and the counter agree. Before it, the record would
+    // carry a count of one and no event explaining it.
+    this.countsChanged();
 
     void this.send(connection, encodeHealthObject(this.health()));
   }
@@ -1729,13 +1850,27 @@ export class Supervisor {
     try { connection.socket.destroy(); } catch { /* already gone; nothing to report */ }
   }
 
+  /**
+   * The one funnel through which a connection leaves the live population.
+   *
+   * §7.2c hooks the count notification **here** rather than in {@link closeGeneric} and
+   * {@link onPeerClose} separately, for the reason this method exists at all: those are two of
+   * the routes out and there is no guarantee a third is not added. The notification is the map
+   * deletion's consequence, so binding it to the deletion is what keeps *"the record is written
+   * on close"* true of every close rather than of the two that were remembered.
+   *
+   * It is guarded on the connection having actually been present: `closeGeneric` and
+   * `onPeerClose` can both reach a connection for the same socket, and a notification for a
+   * delete that removed nothing would report a count change that did not happen.
+   */
   private forget(connection: Connection): void {
     connection.phase = 'closed';
     if (connection.deadline !== null) { clearTimeout(connection.deadline); connection.deadline = null; }
     if (connection.registryKey !== null && this.registry.get(connection.registryKey) === connection.id) {
       this.registry.delete(connection.registryKey);
     }
-    this.connections.delete(connection.id);
+    const removed = this.connections.delete(connection.id);
+    if (removed) this.countsChanged();
   }
 
   private zeroToken(): void {
@@ -2032,6 +2167,118 @@ export interface SupervisorElectionLock {
   tryAcquire(runtimeDirectory: string, timeoutMs: number): Promise<{ release(): Promise<void> } | null>;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Phase D §7.2c — the debounce that makes connections observable              */
+/* ------------------------------------------------------------------------- */
+
+/** A scheduled callback that can be cancelled. Injected so the rule is drivable on a fake
+ *  clock: a debounce asserted through real timers is a race dressed as an arm. */
+export interface ScheduledFlush {
+  cancel(): void;
+}
+
+export interface FlushDebouncerDependencies {
+  /** The same clock the supervisor reads. Two clocks for one window can disagree. */
+  readonly nowMs: () => number;
+  /** The write itself. Called synchronously; this rule owns *when*, never *what*. */
+  readonly flush: () => void;
+  readonly windowMs?: number;
+  readonly schedule?: (fn: () => void, ms: number) => ScheduledFlush;
+}
+
+/**
+ * Leading-edge-plus-trailing debounce over the diagnostics write (§7.2c).
+ *
+ * ## What each half is for, and why neither alone is enough
+ *
+ * **Leading edge**: the first count change after a quiet period writes *immediately*. Without
+ * it every connection's arrival is invisible for a full window, and a supervisor that admits
+ * one client and is then killed would leave a record that never mentioned it — the failure
+ * this whole patch exists to remove, reintroduced at a smaller scale.
+ *
+ * **Trailing write**: the last change inside a busy window is written *after* it. Without it a
+ * burst leaves the record holding the counts as of the burst's **first** connection, which is
+ * strictly worse than not writing at all: a stale number reads as a measurement.
+ *
+ * Together they bound a burst of any size at exactly two writes per window and guarantee the
+ * final state always reaches the file.
+ *
+ * ## `immediate` is not `request`, and the difference is the lifecycle
+ *
+ * Lifecycle flushes — `worker_ready`, `worker_crashed`, teardown — must not be delayed by a
+ * connection debounce: they are the moments most likely to be followed by the process being
+ * killed rather than exiting. {@link FlushDebouncer.immediate} writes at once and **cancels any
+ * pending trailing write**, which is correct rather than merely tidy: that write's whole
+ * purpose was to publish the current counts, and they have just been published. A subsequent
+ * change re-arms it.
+ *
+ * ## Failure of the write is not this rule's business
+ *
+ * `flush` reports nothing back, deliberately. `DiagnosticsWriter` already records its own write
+ * failures in memory *because the file cannot*, and a debouncer that retried on failure would
+ * turn a full disk into a busy loop on the accept path.
+ */
+export interface FlushDebouncer {
+  /** A connection count moved. */
+  request(): void;
+  /** A lifecycle point. Writes now, resets the window, cancels a pending trailing write. */
+  immediate(): void;
+}
+
+export function createFlushDebouncer(deps: FlushDebouncerDependencies): FlushDebouncer {
+  const windowMs = deps.windowMs ?? DIAGNOSTICS_COUNT_DEBOUNCE_MS;
+  const schedule = deps.schedule ?? ((fn, ms): ScheduledFlush => {
+    const timer = setTimeout(fn, ms);
+    // The endpoint holds the process open, not this timer — the rule `waitForIdle` states for
+    // its own poll. An unref'd trailing write is skipped if the process is already leaving,
+    // and the teardown flush has written the final counts by then in any case.
+    (timer as unknown as { unref?: () => void }).unref?.();
+    return { cancel: () => { clearTimeout(timer); } };
+  });
+
+  /** `null` = nothing has been written yet, which is not the same as "written at time zero".
+   *  A numeric sentinel would make the leading edge depend on where the clock's origin sits. */
+  let lastFlushMs: number | null = null;
+  let pending: ScheduledFlush | null = null;
+
+  const write = (): void => {
+    lastFlushMs = deps.nowMs();
+    deps.flush();
+  };
+
+  return {
+    request(): void {
+      // Already armed: this change will be published by the write that is coming.
+      //
+      // **An efficiency guard, not a correctness one.** A mutation pass established this
+      // rather than reasoning establishing it, and two earlier versions of this comment were
+      // wrong in different ways, so the measured division of labour is recorded here:
+      //
+      //   - the **leading-edge check below** is what stops a busy broker's record going stale.
+      //     Under continuous traffic `elapsed` reaches `windowMs` on some request, which writes
+      //     SYNCHRONOUSLY — no timer is involved at all. Starvation is therefore impossible
+      //     with or without this guard and with either anchoring, which is why the steady-stream
+      //     arm passes under all four variants.
+      //   - the **trailing timer** carries the other half, and it is the half that is load
+      //     bearing: it is what gets the LAST change of a burst onto disk after traffic stops.
+      //     Remove it and a burst ending mid-window leaves the final counts unwritten until
+      //     some later change that may never come — the burst arm catches exactly that.
+      //   - this **guard** only avoids cancel-and-re-arm churn, one timer per connection.
+      //   - the **`windowMs - elapsed` anchoring** bounds how late that trailing write lands
+      //     (one window after the last WRITE, not after the last request). It matters for
+      //     intermittent traffic, and is invisible under a continuous stream.
+      if (pending !== null) return;
+      const elapsed = lastFlushMs === null ? Number.POSITIVE_INFINITY : deps.nowMs() - lastFlushMs;
+      if (elapsed >= windowMs) { write(); return; }
+      pending = schedule(() => { pending = null; write(); }, windowMs - elapsed);
+    },
+    immediate(): void {
+      if (pending !== null) { pending.cancel(); pending = null; }
+      write();
+    },
+  };
+}
+
 export interface RunSupervisorOptions {
   /**
    * **`idleShutdownMs` was HERE and is deliberately gone (Phase D, the seventh flag).**
@@ -2050,6 +2297,16 @@ export interface RunSupervisorOptions {
   readonly diagnostic?: DiagnosticSink;
   readonly verifyAcl?: AclVerifier;
   readonly nowMs?: () => number;
+  /**
+   * §7.2c's debounce window for connection-driven `R/diagnostics` writes. Defaults to
+   * {@link DIAGNOSTICS_COUNT_DEBOUNCE_MS}.
+   *
+   * Exposed for the reason `gpuRetryWindowMs` is: at the shipped 250 ms an arm that wants to
+   * observe the *trailing* write waits a quarter second per assertion, and a branch that
+   * expensive to drive tends to be a branch nothing asserts. It is an override, not a second
+   * source — production passes nothing and gets the constant.
+   */
+  readonly diagnosticsDebounceMs?: number;
   /** Test seam: resolves when the caller wants the idle loop abandoned. */
   readonly stopSignal?: Promise<void>;
   /**
@@ -2270,6 +2527,9 @@ export async function runSupervisor(
   // Assigned once `host` and `supervisor` exist. The sinks below can fire during their
   // construction, so this cannot be a forward reference to either.
   let flushDiagnostics: () => void = () => { /* not composed yet */ };
+  // §7.2c's debounced counterpart, assigned at the same point and for the same reason: the
+  // supervisor's `connectionsChanged` dependency is read during its own construction.
+  let flushDiagnosticsOnCounts: () => void = () => { /* not composed yet */ };
 
   /**
    * The events worth an fsync at the moment they happen, rather than at the next lifecycle
@@ -2359,6 +2619,10 @@ export async function runSupervisor(
       nowMs,
       diagnostic: noteSupervisor,
       verifyAcl: options.verifyAcl,
+      // §7.2c. Through the `let` rather than the debouncer directly: this dependency is read
+      // during the constructor call that produces the `supervisor` the debouncer's write reads
+      // back from, so a direct reference would be a use-before-assignment.
+      connectionsChanged: () => { flushDiagnosticsOnCounts(); },
     },
   );
 
@@ -2367,7 +2631,7 @@ export async function runSupervisor(
   // the host and supervisor actually report. Every accessor read here is one of the host's
   // `last*` family, which outlive the generation that produced them — the ready-gated
   // accessors return null in exactly the situation this record exists to describe.
-  flushDiagnostics = (): void => {
+  const writeDiagnosticsRecord = (): void => {
     if (writer === null) return;
     const stderr = host.lastStderrCounters();
     writer.observe({
@@ -2377,9 +2641,23 @@ export async function runSupervisor(
       stderrOverflow: stderr?.overflow ?? null,
       lastWorkerExitClass: workerExitClassOf(host.lastExitCode(), WORKER_EXIT_CODES),
       lastAvailabilityReason: supervisor.lastFailureReason(),
+      // §7.2c — spread from the supervisor's own accessor, so the record's counters and the
+      // population §4.4's cap bounds are one derivation. `DiagnosticsSnapshot` requires every
+      // member, so a counter added to `ConnectionCounters` and not carried here fails `tsc`.
+      ...supervisor.connectionCounters(),
     });
     writer.flush();
   };
+
+  // §7.2c — one debouncer over that write, with two entrances. `immediate` is what every
+  // lifecycle point already called; `request` is the connection path.
+  const diagnosticsFlush = createFlushDebouncer({
+    nowMs,
+    flush: writeDiagnosticsRecord,
+    windowMs: options.diagnosticsDebounceMs,
+  });
+  flushDiagnostics = (): void => { diagnosticsFlush.immediate(); };
+  flushDiagnosticsOnCounts = (): void => { diagnosticsFlush.request(); };
 
   const started = await supervisor.start();
   if (!started.ok) {

@@ -3,6 +3,8 @@
  * item 10, freeze row 5, §13.1a(J)).
  *
  * Authored: Partner-Opus 2026-09-04 (CP-063 Rev 43, Stage-B).
+ * Edited by: Partner-Opus 2026-09-06 (Phase-D mid-window patch, §7.2c — the connection
+ * counters and their debounced write).
  * Frozen by: §6 freeze row 5 (elector-initializes-under-lease → matching-supervisor-only
  * writer; schema, rotation/size bound, write-failure behaviour, cleanup), §13.1a(J)
  * (directory paths permitted; text, tokens, tensors, vectors and raw errors are not),
@@ -16,6 +18,20 @@
  * usually **gone**: the worker died, the generation was replaced, or §4.9 idle-exited the
  * whole tree. Every other observable — health, the typed availability event, the live
  * `stderrCounters()` — dies with the process that held it. This record is what survives.
+ *
+ * ## What Phase D added, and the reading that made it due
+ *
+ * Stage B answered that question for the **worker**: which binding, how it exited, what the
+ * last wire refusal was. It said nothing about the **clients**, and field reading 1 measured
+ * the consequence: the record was byte-identical across a fourteen-minute window *including
+ * across a served probe connection*, because it was written only on generation and
+ * availability events. Live concurrency — Phase D's observable 7, and the input the
+ * `BACKGROUND_CLIENT_WAIT_MS` re-adjudication needs — was unobservable from the only artefact
+ * that survives the supervisor.
+ *
+ * §7.2c's seven counters answer it, and `supervisor.ts` writes them on **admit and close**
+ * under a debounce (`DIAGNOSTICS_COUNT_DEBOUNCE_MS`). The debounce lives there, not here:
+ * see {@link DiagnosticsWriter} for why this module still owns no timer.
  *
  * ## Content-free by construction, not by filtering
  *
@@ -373,6 +389,71 @@ export interface DiagnosticsRecord {
   /** The last §4.6 reason this supervisor answered a request with. */
   readonly lastAvailabilityReason: FailureReason | null;
 
+  /* ---- Phase D §7.2c: the connection counters ---- */
+  //
+  // **Counters rather than ring events, and the live record is why.** Every one of these could
+  // have been an entry in `events` instead. The generation-1 field record measured on
+  // 2026-09-06 shows what that would cost: a 16-slot ring holding five `frame_observed` /
+  // `connection_admitted` pairs and one `worker_ready`, with **`eventsDropped: 265`**. The ring
+  // is already saturated by per-frame events, so adding a per-close event would evict the
+  // lifecycle history the ring exists to hold — *"what happened just before it stopped"* — to
+  // record a quantity a counter states exactly, in one field, for any volume.
+  //
+  // **Every one is `number | null` and `null` means not established**, on the same reasoning as
+  // {@link DiagnosticsRecord.singletonScope}: the elector writes the record before any
+  // supervisor has claimed it, and *"no supervisor has flushed yet"* is a different fact from
+  // *"zero connections so far."* A reader that saw `0` for the first would report an idle
+  // broker where it should report an unclaimed record — and a **previous-generation** record,
+  // written before these keys existed, reads `null` for the same honest reason (see
+  // {@link validateDiagnosticsObject}'s optional-key rule).
+
+  /** Cumulative §4.4 admitted-state transitions this generation has made. */
+  readonly connectionsAdmitted: number | null;
+  /** Admitted connections open at the moment of the write. */
+  readonly connectionsLive: number | null;
+  /** Accepted-but-not-yet-admitted connections at the moment of the write — the population
+   *  §4.4's cap bounds. */
+  readonly preHandshakeLive: number | null;
+  /**
+   * High-water mark of {@link connectionsLive} over the generation.
+   *
+   * **The load-bearing one for observable 7.** The two instantaneous counts are sampled at
+   * write time, so a burst that opens and closes inside one debounce window is invisible to
+   * them; a high-water mark survives the gap. Concurrency is what the
+   * `BACKGROUND_CLIENT_WAIT_MS` re-adjudication needs, and a sampled instantaneous count is
+   * exactly the instrument that would report *"one client"* for a machine that ran four.
+   */
+  readonly peakLive: number | null;
+  /** Cumulative §4.4 pre-handshake cap refusals. */
+  readonly capRefusals: number | null;
+  /**
+   * Of {@link capRefusals}, how many had the typed `busy` frame **successfully written**.
+   *
+   * **Not a second name for the refusal, and the difference is the one §b7 measured.** A cap
+   * refusal whose frame never leaves the socket is indistinguishable, to the peer, from a dead
+   * endpoint: `client.ts` maps a bare close to `unreachable`, `discovery.ts` maps that to
+   * `endpoint_unreachable`, and that is a DD-10 repair trigger against a **live, healthy**
+   * supervisor. `capRefusals - busyFramesDelivered` is therefore the count of refusals that
+   * carry that exposure, and it is the field's whole warrant: a counter that could only ever
+   * equal `capRefusals` would be an assertion that cannot fail.
+   *
+   * The current construction delivered 1,825 of 1,825 on the real path, so the expected value
+   * in the field is equality — which is a **result**, not a tautology, and this pair is what
+   * makes it one.
+   */
+  readonly busyFramesDelivered: number | null;
+  /**
+   * Cumulative connections closed by §4.4's 5,000 ms handshake deadline.
+   *
+   * **This is the supervisor's analogue of a connect timeout, and it is deliberately not
+   * named one.** A client that times out *connecting* never reaches this process, so the
+   * supervisor cannot count it; `client.ts` holds that fact in memory and is explicitly not a
+   * writer of this record. A `connectTimeouts` field here could only ever be zero. What the
+   * supervisor genuinely observes is a peer that connected and did not finish the handshake,
+   * which is a different population and is this.
+   */
+  readonly handshakeTimeouts: number | null;
+
   /* ---- the bounded ring ---- */
 
   readonly events: readonly DiagnosticsEvent[];
@@ -382,18 +463,62 @@ export interface DiagnosticsRecord {
 }
 
 /**
- * The exact key set. **Eighteen since Stage B**, where `singletonScope` was added.
+ * The keys every record must carry, in every direction. **Eighteen since Stage B**, where
+ * `singletonScope` was added.
  *
  * The count is normative in the CP (§7.2b, §13.5.1, §6 freeze row 5 all say *"17 keys"*), so
  * this is a CP-text divergence owed at the next revision, not a silent widening — it is
  * disclosed in the Stage-B evidence report rather than absorbed here.
  */
-const DIAGNOSTICS_KEYS = [
+export const DIAGNOSTICS_REQUIRED_KEYS = [
   'endpoint', 'events', 'eventsDropped', 'eventsOverflow', 'hostLogicalProcessors',
   'issuedAtMs', 'lastAvailabilityReason', 'lastWorkerExitClass', 'runtimeDirectory',
   'runtimeDirectoryBranch', 'schema', 'singletonScope', 'stderrBytes', 'stderrOverflow',
   'supervisorGeneration', 'updatedAtMs', 'workerBinding', 'writer',
 ] as const;
+
+/**
+ * Phase D §7.2c's seven connection counters — **required of every write, optional on read.**
+ *
+ * ## Why the asymmetry, and why it is not a weakening of the fail-closed rule
+ *
+ * The schema is unchanged (`sams.broker.diagnostics/1`), so a record written by the *previous*
+ * generation is a valid record that predates these keys. It is also, in the field, the record
+ * an operator or an evidence pass is holding right now: a running supervisor keeps the code it
+ * loaded, so generation N goes on writing eighteen keys while generation N+1's reader expects
+ * twenty-five. Under a single exact key-set rule that record reads `malformed` — and
+ * `malformed` is the strongest thing this module can say, reserved for *"do not believe any
+ * field here."* Reporting a perfectly good generation-1 record that way would destroy the one
+ * artefact §13.1a(J) is paid for, in the exact situation it was bought for.
+ *
+ * So the read is tolerant in **one direction only**: a listed counter may be absent, and it
+ * reads `null` — the same value the elector writes and every consumer already handles. Nothing
+ * else is relaxed. An unknown key is still `malformed`; a counter that is *present* is still
+ * type-checked to a non-negative integer; every pre-existing key is still required. There is no
+ * `??` and no coercion, so a missing counter can never surface as `0` or `NaN`.
+ *
+ * The **write** requires all twenty-five, because this build knows every one of them and a
+ * record it emits without one is a bug in this file rather than an older generation's honest
+ * output. That is the pass-3 lesson applied in the direction it was learned: validate the bytes
+ * that are about to be written.
+ */
+export const DIAGNOSTICS_COUNTER_KEYS = [
+  'busyFramesDelivered', 'capRefusals', 'connectionsAdmitted', 'connectionsLive',
+  'handshakeTimeouts', 'peakLive', 'preHandshakeLive',
+] as const;
+
+/**
+ * The full key set this build writes. **Twenty-five since Phase D §7.2c.**
+ *
+ * The CP-text divergence noted on {@link DIAGNOSTICS_REQUIRED_KEYS} widens with it: the CP says
+ * *"17 keys"*, Stage B made it 18, and this makes it 25. Owed at Rev 51, disclosed rather than
+ * absorbed.
+ */
+export const DIAGNOSTICS_KEYS = [
+  ...DIAGNOSTICS_REQUIRED_KEYS, ...DIAGNOSTICS_COUNTER_KEYS,
+] as const;
+
+const KNOWN_KEY_SET: ReadonlySet<string> = new Set(DIAGNOSTICS_KEYS);
 
 /* ------------------------------------------------------------------------- */
 /* Initialization — the elector's one write, under the lease                  */
@@ -427,6 +552,16 @@ export function initialDiagnostics(issuance: DiagnosticsIssuance): DiagnosticsRe
     stderrOverflow: null,
     lastWorkerExitClass: null,
     lastAvailabilityReason: null,
+    // `null`, not `0`. The elector has admitted nothing and counted nothing; a zero here would
+    // be this record asserting an idle broker on behalf of a supervisor that has not yet
+    // claimed it. See the counters' own note on the record.
+    connectionsAdmitted: null,
+    connectionsLive: null,
+    preHandshakeLive: null,
+    peakLive: null,
+    capRefusals: null,
+    busyFramesDelivered: null,
+    handshakeTimeouts: null,
     events: [],
     eventsDropped: 0,
     eventsOverflow: false,
@@ -503,7 +638,7 @@ export function readDiagnostics(dir: string, verifyAcl?: AclVerifier): RecordRea
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     return { status: 'malformed', detail: 'not a JSON object' };
   }
-  return validateDiagnosticsObject(parsed as Record<string, unknown>);
+  return validateDiagnosticsObject(parsed as Record<string, unknown>, 'read');
 }
 
 /**
@@ -520,12 +655,32 @@ export function readDiagnostics(dir: string, verifyAcl?: AclVerifier): RecordRea
  *
  * Validating here means the same closed vocabularies gate both directions, from one
  * expression, so the two cannot drift.
+ *
+ * `mode` is the **only** difference between the two directions, and it governs one rule: on
+ * `'write'` the Phase-D counters are required, on `'read'` they may be absent and read `null`.
+ * See {@link DIAGNOSTICS_COUNTER_KEYS} for why the tolerance exists and why it is confined to
+ * absence. Everything else — the unknown-key rejection, every type check, every closed
+ * vocabulary — is one expression evaluated identically in both directions, which is what stops
+ * a read-side and a write-side schema from drifting apart.
  */
-function validateDiagnosticsObject(o: Record<string, unknown>): RecordRead<DiagnosticsRecord> {
-  const actual = Object.keys(o).sort();
-  const want = [...DIAGNOSTICS_KEYS].sort();
-  if (actual.length !== want.length || actual.some((k, i) => k !== want[i])) {
-    return { status: 'malformed', detail: 'key set' };
+function validateDiagnosticsObject(
+  o: Record<string, unknown>,
+  mode: 'read' | 'write',
+): RecordRead<DiagnosticsRecord> {
+  // Membership rather than a sorted-array comparison, because the rule is no longer "equal
+  // sets": unknown keys are refused, required keys must be present, and the counters are
+  // required only on write. Stating it as three predicates keeps each one legible and keeps
+  // the failure `detail` a key of this module's own schema — content-free by construction.
+  const actual = Object.keys(o);
+  if (actual.some((k) => !KNOWN_KEY_SET.has(k))) return { status: 'malformed', detail: 'key set' };
+  const present: ReadonlySet<string> = new Set(actual);
+  for (const k of DIAGNOSTICS_REQUIRED_KEYS) {
+    if (!present.has(k)) return { status: 'malformed', detail: 'key set' };
+  }
+  if (mode === 'write') {
+    for (const k of DIAGNOSTICS_COUNTER_KEYS) {
+      if (!present.has(k)) return { status: 'malformed', detail: 'key set' };
+    }
   }
   if (o.schema !== DIAGNOSTICS_SCHEMA) return { status: 'malformed', detail: 'stale or unknown schema' };
 
@@ -572,6 +727,17 @@ function validateDiagnosticsObject(o: Record<string, unknown>): RecordRead<Diagn
     && (typeof o.lastAvailabilityReason !== 'string' || !AVAILABILITY_REASONS.has(o.lastAvailabilityReason))) {
     return { status: 'malformed', detail: 'lastAvailabilityReason' };
   }
+  // The Phase-D counters. **An absent key and a present-but-wrong one are different failures**:
+  // absence is an older generation's honest record and yields `null`; a present value that is
+  // not a non-negative integer is corruption and fails closed like every other field. Read
+  // through `counterAt`, which is the one place that distinction is expressed — there is no
+  // `??` at a use site, so a missing counter cannot become `0` or `NaN` by arithmetic.
+  for (const k of DIAGNOSTICS_COUNTER_KEYS) {
+    if (present.has(k) && !isNullableCount(o[k])) return { status: 'malformed', detail: k };
+  }
+  const counterAt = (k: (typeof DIAGNOSTICS_COUNTER_KEYS)[number]): number | null =>
+    (present.has(k) ? (o[k] as number | null) : null);
+
   const events = parseEvents(o.events);
   if (events === null) return { status: 'malformed', detail: 'events' };
   if (!isCount(o.eventsDropped)) return { status: 'malformed', detail: 'eventsDropped' };
@@ -595,6 +761,13 @@ function validateDiagnosticsObject(o: Record<string, unknown>): RecordRead<Diagn
       stderrOverflow: o.stderrOverflow as boolean | null,
       lastWorkerExitClass: o.lastWorkerExitClass as WorkerExitClass | null,
       lastAvailabilityReason: o.lastAvailabilityReason as FailureReason | null,
+      connectionsAdmitted: counterAt('connectionsAdmitted'),
+      connectionsLive: counterAt('connectionsLive'),
+      preHandshakeLive: counterAt('preHandshakeLive'),
+      peakLive: counterAt('peakLive'),
+      capRefusals: counterAt('capRefusals'),
+      busyFramesDelivered: counterAt('busyFramesDelivered'),
+      handshakeTimeouts: counterAt('handshakeTimeouts'),
       events,
       eventsDropped: o.eventsDropped,
       eventsOverflow: o.eventsOverflow,
@@ -674,8 +847,12 @@ export function writeDiagnostics(dir: string, record: DiagnosticsRecord): Diagno
   // what will land on disk, after `fitDiagnostics` has rotated the ring, and it catches a
   // value that only a cast could have introduced. The record is bounded at 4 KiB, so the cost
   // is a few microseconds against a clause about what this file may contain.
+  //
+  // `'write'` requires the Phase-D counters, unlike the tolerant read: this build knows all
+  // twenty-five keys, so a record it emits without one is a defect here rather than an older
+  // generation's honest output.
   const serialized = JSON.stringify(fitted.record);
-  const check = validateDiagnosticsObject(JSON.parse(serialized) as Record<string, unknown>);
+  const check = validateDiagnosticsObject(JSON.parse(serialized) as Record<string, unknown>, 'write');
   if (check.status !== 'ok') {
     return {
       status: 'refused',
@@ -719,6 +896,21 @@ export interface DiagnosticsSnapshot {
   readonly stderrOverflow: boolean | null;
   readonly lastWorkerExitClass: WorkerExitClass | null;
   readonly lastAvailabilityReason: FailureReason | null;
+
+  /* ---- Phase D §7.2c ---- */
+  //
+  // **Required, not optional, and that is the wiring assertion.** `observe` spreads this over
+  // the record, so an optional member a composition root forgot would leave the counters at
+  // their elector-written `null` for the life of the generation — the exact symptom field
+  // reading 1 diagnosed, silently reintroduced. Required members make forgetting one a
+  // `tsc --noEmit` failure at the composition site instead of an absence nobody can see.
+  readonly connectionsAdmitted: number | null;
+  readonly connectionsLive: number | null;
+  readonly preHandshakeLive: number | null;
+  readonly peakLive: number | null;
+  readonly capRefusals: number | null;
+  readonly busyFramesDelivered: number | null;
+  readonly handshakeTimeouts: number | null;
 }
 
 /** Why a supervisor may not write. Content-free; never reaches a peer. */
@@ -765,6 +957,11 @@ export function claimDiagnostics(
  * fsync a file per refusal — and it has a stated consequence: **the record can lag the live
  * process by up to one lifecycle event.** The alternative, a debounce timer, would put a
  * clock inside a module whose every other operation is a pure function of its inputs.
+ *
+ * **Phase D §7.2c adds a debounced connection-driven flush and that judgement is unchanged**:
+ * the debounce lives in `supervisor.ts`'s composition root, which already owns `nowMs` and the
+ * process's timers, and it reaches this class through the same {@link flush} call every
+ * lifecycle point uses. This module gained seven fields and no clock.
  */
 export class DiagnosticsWriter {
   private record: DiagnosticsRecord;

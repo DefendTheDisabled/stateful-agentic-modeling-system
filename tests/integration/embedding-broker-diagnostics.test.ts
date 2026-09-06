@@ -29,11 +29,14 @@ import { join } from 'node:path';
 import {
   DIAGNOSTICS_AVAILABILITY_REASONS,
   DIAGNOSTICS_BRANCHES,
+  DIAGNOSTICS_COUNTER_KEYS,
   DIAGNOSTICS_DROP_COUNT_CAP,
   DIAGNOSTICS_EVENTS,
   DIAGNOSTICS_EVENT_CAPACITY,
   DIAGNOSTICS_FILE,
+  DIAGNOSTICS_KEYS,
   DIAGNOSTICS_MAX_BYTES,
+  DIAGNOSTICS_REQUIRED_KEYS,
   DIAGNOSTICS_SCHEMA,
   WORKER_EXIT_CLASSES,
   branchFor,
@@ -49,6 +52,7 @@ import {
   type WorkerExitCodes,
 } from '../../src/embedding/broker/diagnostics.js';
 import {
+  DIAGNOSTICS_COUNT_DEBOUNCE_MS,
   EXIT_TERMINAL_GUARD,
   EXIT_WORKER_BAD_PROFILE,
   EXIT_WORKER_CLEAN,
@@ -58,7 +62,7 @@ import {
 } from '../../src/embedding/broker/constants.js';
 import type { RuntimeDirectoryBranch } from '../../src/embedding/broker/discovery.js';
 import type { FailureReason } from '../../src/embedding/broker/protocol.js';
-import type { SupervisorDiagnostic } from '../../src/embedding/broker/supervisor.js';
+import { createFlushDebouncer, type SupervisorDiagnostic } from '../../src/embedding/broker/supervisor.js';
 import type { WorkerHostDiagnostic } from '../../src/embedding/broker/worker-host.js';
 
 const REAL_EXIT_CODES: WorkerExitCodes = {
@@ -96,6 +100,23 @@ const ISSUANCE = {
   singletonScope: null,
   nowMs: 1_000,
 };
+
+/**
+ * §7.2c's counters, as a snapshot half.
+ *
+ * **Seven distinct values, deliberately.** A shared constant would let a `observe` that mapped
+ * every counter onto one field — or a validator that checked one and ignored six — pass every
+ * arm below. The numbers are otherwise arbitrary; only their pairwise inequality is load-bearing.
+ */
+const COUNTERS = {
+  connectionsAdmitted: 9,
+  connectionsLive: 3,
+  preHandshakeLive: 2,
+  peakLive: 5,
+  capRefusals: 7,
+  busyFramesDelivered: 6,
+  handshakeTimeouts: 4,
+} as const;
 
 /* ------------------------------------------------------------------------- */
 /* 1. Vocabulary coverage — compile-time, because runtime cannot enumerate     */
@@ -443,6 +464,7 @@ describe('CP-063 freeze row 5 — the bounded writer', () => {
       stderrOverflow: false,
       lastWorkerExitClass: 'fatal',
       lastAvailabilityReason: 'timeout',
+      ...COUNTERS,
     });
     writer.flush();
     const read = readDiagnostics(dir);
@@ -453,6 +475,15 @@ describe('CP-063 freeze row 5 — the bounded writer', () => {
     expect(read.record.stderrBytes).toBe(63);
     expect(read.record.lastWorkerExitClass).toBe('fatal');
     expect(read.record.lastAvailabilityReason).toBe('timeout');
+    // §7.2c — the counters travel the same route, and each carries a DISTINCT value. A shared
+    // number would let a snapshot that mapped every counter onto one field pass this arm.
+    expect(read.record.connectionsAdmitted).toBe(9);
+    expect(read.record.connectionsLive).toBe(3);
+    expect(read.record.preHandshakeLive).toBe(2);
+    expect(read.record.peakLive).toBe(5);
+    expect(read.record.capRefusals).toBe(7);
+    expect(read.record.busyFramesDelivered).toBe(6);
+    expect(read.record.handshakeTimeouts).toBe(4);
   });
 
   test('the ring saturates at capacity, evicting oldest and counting the drops', () => {
@@ -586,6 +617,7 @@ describe('CP-063 §13.5.1 / §13.1a(J) — the record carries no content', () =>
       workerBinding: 'cpu/q8', hostLogicalProcessors: 24, stderrBytes: 1_048_576,
       stderrOverflow: true, lastWorkerExitClass: 'terminal_guard',
       lastAvailabilityReason: 'model_unavailable',
+      ...COUNTERS,
     });
     writer.flush();
 
@@ -640,4 +672,411 @@ describe('CP-063 §13.5.1 / §13.1a(J) — the record carries no content', () =>
     expect(write.status).toBe('written');
     if (write.status === 'written') expect(write.bytes).toBeLessThanOrEqual(DIAGNOSTICS_MAX_BYTES);
   });
+});
+
+/* ------------------------------------------------------------------------- */
+/* 7. Phase D §7.2c — the connection counters                                 */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The mid-window patch of 2026-09-06, and what each arm here is answering.
+ *
+ * Field reading 1 found `R/diagnostics` byte-identical across 13:06–13:20 **including across a
+ * served probe connection**, because the record was written only on generation and availability
+ * events. Live concurrency — observable 7, and the `BACKGROUND_CLIENT_WAIT_MS` re-adjudication's
+ * data source — was unobservable from the one artefact that survives the supervisor.
+ *
+ * Three properties had to hold and each is separable:
+ *
+ * 1. **The schema carries the counts**, and carries them as seven distinct facts rather than
+ *    one number wearing seven names.
+ * 2. **A previous generation's record is still readable.** A running supervisor keeps the code
+ *    it loaded, so a generation-1 eighteen-key record is exactly what an operator holds while
+ *    this build's reader is what reads it. Under a single exact key-set rule that record reads
+ *    `malformed`, which is this module's strongest statement — reserved for *"believe no field
+ *    here"* — and it would destroy the artefact §13.1a(J) is paid for in the situation it was
+ *    bought for.
+ * 3. **The tolerance is confined to absence.** An unknown key, a missing REQUIRED key, and a
+ *    present-but-corrupt counter must all still fail closed, or (2) has quietly become
+ *    "accept anything."
+ */
+describe('CP-063 Phase D §7.2c — the record carries live connection counts', () => {
+  test('the key set is 18 required + 7 counters = 25, and the two lists are disjoint', () => {
+    // The count is normative in the CP (§7.2b, §13.5.1, freeze row 5 all say "17 keys"), so
+    // this arm is where the divergence is stated in executable form: 17 in the CP, 18 at
+    // Stage B, 25 at Phase D. Owed at Rev 51.
+    expect(DIAGNOSTICS_REQUIRED_KEYS).toHaveLength(18);
+    expect(DIAGNOSTICS_COUNTER_KEYS).toHaveLength(7);
+    expect(DIAGNOSTICS_KEYS).toHaveLength(25);
+
+    // Disjoint, and every key accounted for exactly once. A counter that duplicated a required
+    // key would make the write-mode requirement vacuous for it.
+    const required = new Set<string>(DIAGNOSTICS_REQUIRED_KEYS);
+    for (const k of DIAGNOSTICS_COUNTER_KEYS) expect(required.has(k)).toBe(false);
+    expect(new Set(DIAGNOSTICS_KEYS).size).toBe(25);
+
+    // The record a fresh elector writes is exactly this set — the schema and the constant
+    // cannot drift, which is what a bare length assertion would leave open.
+    expect(Object.keys(initialDiagnostics(ISSUANCE)).sort()).toEqual([...DIAGNOSTICS_KEYS].sort());
+  });
+
+  test('an elector\u2019s record reports the counters as NOT ESTABLISHED, never as zero', () => {
+    // `null` and `0` are different claims: the first says no supervisor has flushed, the second
+    // says a supervisor flushed and had no connections. An elector has admitted nothing and
+    // counted nothing, so a `0` here would be the record asserting an idle broker on behalf of
+    // a supervisor that has not yet claimed it.
+    const record = initialDiagnostics(ISSUANCE);
+    for (const k of DIAGNOSTICS_COUNTER_KEYS) expect(record[k]).toBeNull();
+  });
+
+  /** A record as a PREVIOUS generation wrote it: the eighteen Stage-B keys and no counters. */
+  const previousGenerationRecord = (): Record<string, unknown> => {
+    const full = initialDiagnostics(ISSUANCE) as unknown as Record<string, unknown>;
+    const old: Record<string, unknown> = {};
+    for (const k of DIAGNOSTICS_REQUIRED_KEYS) old[k] = full[k];
+    return old;
+  };
+
+  test('a PREVIOUS-GENERATION record reads ok, with every counter absent rather than NaN', () => {
+    const dir = freshDir();
+    const old = previousGenerationRecord();
+
+    // The premise, checked rather than assumed: this really is an eighteen-key record. Without
+    // it the arm below could be reading a full record and establishing nothing.
+    const bytes = JSON.stringify(old);
+    expect(Object.keys(old)).toHaveLength(18);
+    for (const k of DIAGNOSTICS_COUNTER_KEYS) expect(bytes).not.toContain(k);
+
+    writeFileSync(join(dir, DIAGNOSTICS_FILE), bytes);
+    const read = readDiagnostics(dir);
+    expect(read.status, 'a generation-1 record must remain readable by a generation-2 reader').toBe('ok');
+    if (read.status !== 'ok') return;
+
+    for (const k of DIAGNOSTICS_COUNTER_KEYS) {
+      expect(read.record[k]).toBeNull();
+      // The specific hazard a `??`-shaped read or an arithmetic default would produce. `null`
+      // is falsy and `NaN` is falsy, so a `toBeFalsy()` would have accepted both.
+      expect(Number.isNaN(read.record[k] as unknown as number)).toBe(false);
+    }
+    // The rest of the record is intact — the tolerance did not cost the fields it carried.
+    expect(read.record.endpoint).toBe(ISSUANCE.endpoint);
+    expect(read.record.supervisorGeneration).toBe(7);
+    expect(read.record.runtimeDirectoryBranch).toBe('xdg_state_home');
+  });
+
+  test('CONTROL: the tolerance is ABSENCE only — unknown, missing-required and corrupt still fail closed', () => {
+    // Without these three the arm above is satisfied by a validator that accepts everything,
+    // which is the same class of defect as an assertion that cannot fail.
+    const cases: ReadonlyArray<readonly [string, Record<string, unknown>, string]> = [
+      [
+        'an UNKNOWN key is still refused',
+        { ...previousGenerationRecord(), connectionsWibble: 1 },
+        'key set',
+      ],
+      [
+        'a missing REQUIRED key is still refused',
+        (() => { const o = previousGenerationRecord(); delete o.workerBinding; return o; })(),
+        'key set',
+      ],
+      [
+        'a counter that is PRESENT but not a count is refused, by its own name',
+        { ...previousGenerationRecord(), capRefusals: -1 },
+        'capRefusals',
+      ],
+      [
+        'a counter that is PRESENT but carries text is refused, by its own name',
+        { ...previousGenerationRecord(), peakLive: 'search_document: leaked' },
+        'peakLive',
+      ],
+      [
+        'a counter that is PRESENT but fractional is refused',
+        { ...previousGenerationRecord(), connectionsLive: 1.5 },
+        'connectionsLive',
+      ],
+    ];
+
+    for (const [why, body, detail] of cases) {
+      const dir = freshDir();
+      writeFileSync(join(dir, DIAGNOSTICS_FILE), JSON.stringify(body));
+      const read = readDiagnostics(dir);
+      expect(read.status, why).toBe('malformed');
+      if (read.status === 'malformed') expect(read.detail, why).toBe(detail);
+    }
+  });
+
+  test('a PRESENT counter is honoured — the tolerance is not "ignore the counters"', () => {
+    // The confusable negative for the arm two above: a validator that simply dropped the seven
+    // keys would also report `null` for a record that carried real values.
+    const dir = freshDir();
+    writeFileSync(join(dir, DIAGNOSTICS_FILE),
+      JSON.stringify({ ...previousGenerationRecord(), ...COUNTERS }));
+    const read = readDiagnostics(dir);
+    expect(read.status).toBe('ok');
+    if (read.status !== 'ok') return;
+    expect(read.record.connectionsAdmitted).toBe(9);
+    expect(read.record.peakLive).toBe(5);
+    expect(read.record.busyFramesDelivered).toBe(6);
+  });
+
+  test('the WRITE requires all 25 — a counter-less record only a cast could produce is refused', () => {
+    // The write is strict where the read is tolerant, and the asymmetry is the point: this
+    // build knows every key, so a record it emits without one is a defect here rather than an
+    // older generation's honest output. Pass 3's lesson, applied in the direction it was
+    // learned — validate the bytes about to be written.
+    const dir = freshDir();
+    const good = initialDiagnostics(ISSUANCE);
+    expect(writeDiagnostics(dir, good).status).toBe('written');
+
+    const stripped = previousGenerationRecord() as unknown as DiagnosticsRecord;
+    const refusal = writeDiagnostics(dir, stripped);
+    expect(refusal.status).toBe('refused');
+    if (refusal.status === 'refused') expect(refusal.reason).toBe('invalid_record');
+
+    // The previous record survives intact, and the refusal was about the missing keys rather
+    // than about this directory refusing a second write.
+    const read = readDiagnostics(dir);
+    expect(read.status).toBe('ok');
+    if (read.status === 'ok') expect(read.record).toEqual(good);
+    expect(writeDiagnostics(dir, { ...good, updatedAtMs: 9_999 }).status).toBe('written');
+  });
+
+  test('§13.5.1 — a counter cannot carry text, and the refusal precedes the disk', () => {
+    // The B4 scan over the NEW fields. Every counter is `number | null` at the type level, so
+    // this is reachable only by a cast — which is exactly how the adversarial scan reached
+    // `workerBinding` before the write-side validator existed.
+    const dir = freshDir();
+    const good = initialDiagnostics(ISSUANCE);
+    expect(writeDiagnostics(dir, good).status).toBe('written');
+
+    const NEEDLE = 'search_document: real user text';
+    for (const k of DIAGNOSTICS_COUNTER_KEYS) {
+      const smuggled = { ...good, [k]: NEEDLE } as unknown as DiagnosticsRecord;
+      const refusal = writeDiagnostics(dir, smuggled);
+      expect(refusal.status, k).toBe('refused');
+      if (refusal.status === 'refused') expect(refusal.reason, k).toBe('invalid_record');
+      expect(readFileSync(join(dir, DIAGNOSTICS_FILE), 'utf8')).not.toContain(NEEDLE);
+    }
+
+    // CALIBRATION: the same write with legitimate counters succeeds, so the refusals above are
+    // about the smuggled values and not about these keys being rejected wholesale.
+    expect(writeDiagnostics(dir, { ...good, ...COUNTERS }).status).toBe('written');
+    const bytes = readFileSync(join(dir, DIAGNOSTICS_FILE), 'utf8');
+    expect(bytes).toContain('peakLive');
+    expect(bytes).not.toContain(NEEDLE);
+  });
+
+  test('a full record WITH counters and a saturated ring still fits §4.8 item 10', () => {
+    // Seven more keys against a 4 KiB cap. The bound is a real bound (rotation is reachable),
+    // so the question is whether the ordinary case now rotates — which would make an operator's
+    // lifecycle history a casualty of the counters.
+    const dir = freshDir();
+    writeDiagnostics(dir, initialDiagnostics(ISSUANCE));
+    const claim = claimDiagnostics(dir, ISSUANCE.endpoint, () => 2_000);
+    if (claim.status !== 'claimed') throw new Error('claim refused');
+    for (let i = 0; i < DIAGNOSTICS_EVENT_CAPACITY; i += 1) claim.writer.note('supervisor', 'worker_failed');
+    claim.writer.observe({
+      workerBinding: 'webgpu/fp16', hostLogicalProcessors: 32, stderrBytes: 1_048_576,
+      stderrOverflow: true, lastWorkerExitClass: 'terminal_guard',
+      lastAvailabilityReason: 'model_unavailable', ...COUNTERS,
+    });
+    const write = claim.writer.flush();
+    expect(write.status).toBe('written');
+    if (write.status !== 'written') return;
+    expect(write.bytes).toBeLessThanOrEqual(DIAGNOSTICS_MAX_BYTES);
+    // Nothing was rotated: the counters did not push an ordinary record into the abnormal path.
+    expect(write.eventsDropped).toBe(0);
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* 8. Phase D §7.2c — the debounce that decides WHEN the record is written    */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * A controllable clock and scheduler.
+ *
+ * The debounce is a **timing rule**, and a timing rule driven through real timers is a race
+ * dressed as an arm: a burst asserted with `setTimeout` passes or fails on the runner's load.
+ * `createFlushDebouncer` takes both seams for exactly this reason, and production passes
+ * neither.
+ */
+function fakeClock(): {
+  nowMs: () => number;
+  schedule: (fn: () => void, ms: number) => { cancel: () => void };
+  advance: (ms: number) => void;
+  armed: () => number;
+} {
+  interface Entry { at: number; fn: () => void; cancelled: boolean }
+  const pending: Entry[] = [];
+  let now = 1_000_000;
+  return {
+    nowMs: () => now,
+    schedule: (fn, ms) => {
+      const entry: Entry = { at: now + ms, fn, cancelled: false };
+      pending.push(entry);
+      return { cancel: () => { entry.cancelled = true; } };
+    },
+    advance: (ms) => {
+      now += ms;
+      for (const e of [...pending]) {
+        if (e.cancelled) { pending.splice(pending.indexOf(e), 1); continue; }
+        if (e.at <= now) { pending.splice(pending.indexOf(e), 1); e.fn(); }
+      }
+    },
+    armed: () => pending.filter((e) => !e.cancelled).length,
+  };
+}
+
+describe('CP-063 Phase D §7.2c — leading edge plus trailing write', () => {
+  const WINDOW = 250;
+
+  test('the pinned window is the one the composition root runs', () => {
+    // The literal pin, so a constant edited to a different number fails here rather than
+    // silently moving every arm below that derives its input from it.
+    expect(DIAGNOSTICS_COUNT_DEBOUNCE_MS).toBe(250);
+  });
+
+  test('the FIRST change after a quiet period writes immediately', () => {
+    // The leading edge. Without it a supervisor that admits one client and is then killed
+    // leaves a record that never mentions it — reading 1's defect at a smaller scale.
+    const clock = fakeClock();
+    let writes = 0;
+    const d = createFlushDebouncer({
+      nowMs: clock.nowMs, flush: () => { writes += 1; }, windowMs: WINDOW, schedule: clock.schedule,
+    });
+    d.request();
+    expect(writes, 'the first change must not wait for a window').toBe(1);
+    expect(clock.armed()).toBe(0);
+  });
+
+  test('a BURST of 20 inside one window costs exactly two writes, and the last state reaches the file', () => {
+    // The arm the patch was written for. A real supervisor's counters are simulated by a
+    // closure the flush reads, so "the final counters are exact" is established by what the
+    // last write CARRIED rather than by the write count alone.
+    const clock = fakeClock();
+    let connections = 0;
+    const written: number[] = [];
+    const d = createFlushDebouncer({
+      nowMs: clock.nowMs,
+      flush: () => { written.push(connections); },
+      windowMs: WINDOW,
+      schedule: clock.schedule,
+    });
+
+    for (let i = 0; i < 20; i += 1) {
+      connections += 1;
+      d.request();
+      clock.advance(5); // 20 connects spread over 100 ms — inside one 250 ms window
+    }
+
+    // Only the leading write has happened; nineteen changes are covered by one armed trailing
+    // write. Re-arming per event is what would turn this into 20 writes, or into a delay a
+    // steady stream never ends.
+    expect(written).toEqual([1]);
+    expect(clock.armed(), 'one trailing write, not nineteen').toBe(1);
+
+    clock.advance(WINDOW);
+    expect(written.length, 'a burst of any size costs two writes per window').toBe(2);
+    expect(written[1], 'the trailing write must carry the FINAL state, not the first').toBe(20);
+    expect(clock.armed()).toBe(0);
+  });
+
+  test('a STEADY stream is written once per window — the record is never starved', () => {
+    // **What this arm establishes, stated precisely, because two guesses about it were wrong.**
+    //
+    // It establishes the *cadence* a busy broker's record is written at: once per window under
+    // unbroken traffic, never once per event, and always with a current count. That is a real
+    // operator-facing property — a record that went stale while the broker was at its busiest
+    // would be useless exactly when it is needed.
+    //
+    // It does **not** discriminate the trailing timer's anchoring, and the mutation pass is
+    // what settled that. Four variants were driven — guard present/absent × anchored to the
+    // last write / to now — and all four pass here, because the leading-edge check
+    // (`elapsed >= windowMs` → write synchronously) fires on some request in every window
+    // regardless of what the timer does. Starvation is impossible in all four.
+    //
+    // The load-bearing half of the debounce is the trailing timer, and the arm that catches
+    // its removal is the BURST arm above: a burst that ends mid-window leaves its final counts
+    // unwritten without it. This arm and that one are therefore not variants of one check.
+    const clock = fakeClock();
+    let connections = 0;
+    const written: number[] = [];
+    const d = createFlushDebouncer({
+      nowMs: clock.nowMs,
+      flush: () => { written.push(connections); },
+      windowMs: WINDOW,
+      schedule: clock.schedule,
+    });
+
+    // 400 changes at 5 ms — 2,000 ms of unbroken traffic, eight windows' worth.
+    for (let i = 0; i < 400; i += 1) {
+      connections += 1;
+      d.request();
+      clock.advance(5);
+    }
+
+    // One leading write plus one per window: bounded staleness under load, in both directions.
+    expect(written.length, 'a steady stream must keep reaching the file').toBeGreaterThanOrEqual(8);
+    expect(written.length, 'and must not write per event').toBeLessThanOrEqual(10);
+
+    // Monotone and current: each write carries a strictly later count than the last, and the
+    // final one is within a window of the true value. A debouncer that wrote stale snapshots
+    // would satisfy the count assertions above and fail here.
+    for (let i = 1; i < written.length; i += 1) expect(written[i]!).toBeGreaterThan(written[i - 1]!);
+    expect(connections - written.at(-1)!, 'the record must lag by at most one window').toBeLessThanOrEqual(WINDOW / 5);
+  });
+
+  test('CONTROL: changes spread ACROSS windows are written individually, not coalesced', () => {
+    // The confusable negative. Without it, "two writes for twenty changes" is equally satisfied
+    // by a debouncer that writes twice and then never again.
+    const clock = fakeClock();
+    let writes = 0;
+    const d = createFlushDebouncer({
+      nowMs: clock.nowMs, flush: () => { writes += 1; }, windowMs: WINDOW, schedule: clock.schedule,
+    });
+    for (let i = 0; i < 4; i += 1) { d.request(); clock.advance(WINDOW); }
+    expect(writes).toBe(4);
+  });
+
+  test('an IMMEDIATE flush writes at once and cancels the pending trailing write', () => {
+    // A lifecycle flush — `worker_ready`, `worker_crashed`, teardown — must not be delayed by a
+    // connection debounce, and having written the current counts it must not leave a second
+    // write armed to publish them again.
+    const clock = fakeClock();
+    const written: string[] = [];
+    let state = 'a';
+    const d = createFlushDebouncer({
+      nowMs: clock.nowMs, flush: () => { written.push(state); }, windowMs: WINDOW, schedule: clock.schedule,
+    });
+
+    d.request();                       // leading write: 'a'
+    clock.advance(10);
+    state = 'b'; d.request();          // arms the trailing write
+    expect(clock.armed()).toBe(1);
+
+    state = 'c'; d.immediate();        // the lifecycle point
+    expect(written).toEqual(['a', 'c']);
+    expect(clock.armed(), 'the trailing write it superseded must be cancelled').toBe(0);
+
+    // And the window is reset by it, so the next change is not a leading edge.
+    clock.advance(10);
+    state = 'd'; d.request();
+    expect(written).toEqual(['a', 'c']);
+    expect(clock.armed()).toBe(1);
+    clock.advance(WINDOW);
+    expect(written).toEqual(['a', 'c', 'd']);
+  });
+
+  test('the DEFAULT window is the constant, and the default scheduler is a real timer', async () => {
+    // The two seams are test-only overrides; production supplies neither. An arm that only ever
+    // drove the injected pair would establish nothing about what the supervisor runs.
+    let writes = 0;
+    const d = createFlushDebouncer({ nowMs: () => Date.now(), flush: () => { writes += 1; } });
+    d.request();
+    expect(writes).toBe(1);
+    d.request();
+    expect(writes, 'the second change is inside the default window').toBe(1);
+    await new Promise((r) => { setTimeout(r, DIAGNOSTICS_COUNT_DEBOUNCE_MS + 150); });
+    expect(writes, 'the real trailing timer must fire').toBe(2);
+  }, 5_000);
 });

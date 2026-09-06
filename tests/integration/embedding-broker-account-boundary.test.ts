@@ -60,7 +60,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { compareDescriptorFacts, type SecurityDescriptorFacts } from '../../src/embedding/broker/adapter.js';
-import { Supervisor, type SupervisorDiagnostic, type WorkerHost } from '../../src/embedding/broker/supervisor.js';
+import {
+  Supervisor,
+  type ConnectionCounters,
+  type SupervisorDiagnostic,
+  type WorkerHost,
+} from '../../src/embedding/broker/supervisor.js';
 import { BrokerClient } from '../../src/embedding/broker/client.js';
 import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
 import { buildComparedCore, type ComparedCore } from '../../src/embedding/broker/execution-profile.js';
@@ -963,6 +968,9 @@ interface Harness {
   token: Uint8Array;
   supervisor: Supervisor;
   events: SupervisorDiagnostic[];
+  /** Phase D §7.2c — one entry per `connectionsChanged` notification, holding the counters as
+   *  they stood when it fired. The seam the composition root hangs the debounced write on. */
+  countNotices: ConnectionCounters[];
 }
 
 const openHarnesses: Harness[] = [];
@@ -987,6 +995,7 @@ async function startSupervisor(
 ): Promise<Harness> {
   const { dir, endpoint, token } = provision(name);
   const events: SupervisorDiagnostic[] = [];
+  const countNotices: ConnectionCounters[] = [];
   const supervisor = new Supervisor(
     {
       runtimeDirectory: dir,
@@ -1001,11 +1010,16 @@ async function startSupervisor(
       worker: opts.worker ?? stubWorker(),
       nowMs: () => Date.now(),
       diagnostic: (event) => { events.push(event); },
+      // Phase D §7.2c. Recording the counters AT the notification rather than reading them
+      // afterwards is what makes "the record is written on close" checkable: the composition
+      // root writes synchronously from this callback, so what a listener can see here is
+      // exactly what would reach `R/diagnostics`.
+      connectionsChanged: () => { countNotices.push(supervisor.connectionCounters()); },
     },
   );
   const started = await supervisor.start();
   expect(started.ok, `supervisor must start: ${started.ok ? '' : started.detail}`).toBe(true);
-  const harness: Harness = { dir, endpoint, token, supervisor, events };
+  const harness: Harness = { dir, endpoint, token, supervisor, events, countNotices };
   openHarnesses.push(harness);
   return harness;
 }
@@ -1477,6 +1491,155 @@ describe('§9.1 item 9(4)(f) - the 5,000 ms deadline and the 16-connection cap, 
   }, 30_000);
 });
 
+/* ------------------------------------------------------------------------- */
+/* Phase D §7.2c — the connection counters, over a real channel               */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Drive one peer all the way through §4.4's four flights and leave it admitted.
+ *
+ * **`pid` is a parameter, and it has to be.** §5 registers one connection per plugin process
+ * on the self-reported `{pid,startTime}`, so two peers claiming this process's pid would meet
+ * the honest-duplicate refusal and the second would never be admitted — an arm asserting
+ * "two live connections" would then be asserting the opposite of what it measured.
+ */
+async function admitPeer(h: Harness, pid: number): Promise<RawPeer> {
+  const peer = await RawPeer.connect(h.endpoint);
+  const nonceC = generateNonce();
+  peer.send(encodeHandshakeClientHello(nonceC));
+  const f2 = JSON.parse((await peer.next())!.json) as { nonce_s: string };
+  peer.send(encodeHandshakeClientProof(
+    computeProof(h.token, PROOF_DOMAIN_CLIENT, nonceC, f2.nonce_s), pid, '1',
+  ));
+  expect(await peer.next(), 'flight 4 must arrive — the peer is admitted').not.toBeNull();
+  return peer;
+}
+
+const settleIo = (ms = 150): Promise<void> => new Promise((r) => { setTimeout(r, ms); });
+
+describe('CP-063 Phase D §7.2c — live connection counts, over a real channel', () => {
+  test('two peers admitted: live 2, peak 2, cumulative 2 — then one closes and only LIVE falls', async () => {
+    // The arm the mid-window patch exists for. Field reading 1 found `R/diagnostics` unchanged
+    // across a served probe connection, so observable 7 — live concurrency, the
+    // `BACKGROUND_CLIENT_WAIT_MS` re-adjudication's data source — had no instrument at all.
+    const h = await startSupervisor('phase-d-counts', { handshakeDeadlineMs: 20_000 });
+
+    // The zero point, so every number below is a CHANGE rather than a coincidence.
+    expect(h.supervisor.connectionCounters()).toEqual({
+      connectionsAdmitted: 0, connectionsLive: 0, preHandshakeLive: 0,
+      peakLive: 0, capRefusals: 0, busyFramesDelivered: 0, handshakeTimeouts: 0,
+    });
+
+    const a = await admitPeer(h, 90_001);
+    const b = await admitPeer(h, 90_002);
+
+    const both = h.supervisor.connectionCounters();
+    expect(both.connectionsLive, 'two peers are admitted at once').toBe(2);
+    expect(both.peakLive).toBe(2);
+    expect(both.connectionsAdmitted).toBe(2);
+    expect(both.preHandshakeLive, 'both completed the handshake').toBe(0);
+
+    a.socket.destroy();
+    expect(await a.waitClosed(3_000)).toBe(true);
+    await settleIo();
+
+    const afterClose = h.supervisor.connectionCounters();
+    // **The three counters answer three different questions, and this is where that is
+    // established.** A single "connections" number could satisfy any one of these assertions;
+    // only their divergence at this moment shows they are distinct facts.
+    expect(afterClose.connectionsLive, 'live falls with the close').toBe(1);
+    expect(afterClose.peakLive, 'the high-water mark is what survives the gap between writes').toBe(2);
+    expect(afterClose.connectionsAdmitted, 'cumulative admissions never fall').toBe(2);
+
+    b.socket.destroy();
+    await settleIo();
+    expect(h.supervisor.connectionCounters().connectionsLive).toBe(0);
+    expect(h.supervisor.connectionCounters().peakLive, 'peak still reports the busiest moment').toBe(2);
+  }, 30_000);
+
+  test('the CHANGE notification fires on accept, on admission and on close', async () => {
+    // The seam the composition root hangs the debounced write on. If it did not fire on close,
+    // the record would report a busy supervisor forever after its last client left — which is
+    // reading 1's defect wearing the opposite sign.
+    const h = await startSupervisor('phase-d-notify', { handshakeDeadlineMs: 20_000 });
+    const atStart = h.countNotices.length;
+
+    const peer = await admitPeer(h, 90_010);
+    const afterAdmit = h.countNotices.length;
+    // At least two: the accept (pre-handshake population changed) and the admission.
+    expect(afterAdmit - atStart).toBeGreaterThanOrEqual(2);
+    expect(h.countNotices.at(-1)?.connectionsLive).toBe(1);
+    // The notification carries a peak that ALREADY includes the change it announces — a
+    // listener writing synchronously from here must not publish a stale high-water mark.
+    expect(h.countNotices.at(-1)?.peakLive).toBe(1);
+
+    peer.socket.destroy();
+    expect(await peer.waitClosed(3_000)).toBe(true);
+    await settleIo();
+
+    expect(h.countNotices.length, 'a close must notify').toBeGreaterThan(afterAdmit);
+    expect(h.countNotices.at(-1)?.connectionsLive).toBe(0);
+  }, 30_000);
+
+  test('a cap refusal increments capRefusals, and a DELIVERED busy frame increments its own counter', async () => {
+    // `capRefusals` and `busyFramesDelivered` are deliberately two counters rather than two
+    // names for one event: their difference is the population that reached no peer, which is
+    // the population that can misclassify this live supervisor as `endpoint_unreachable` and
+    // draw a DD-10 repair onto it. Equality here is a RESULT — the current construction
+    // delivered 1,825 of 1,825 on the real path (§b7) — not a tautology.
+    const cap = 2;
+    const h = await startSupervisor('phase-d-cap', { handshakeDeadlineMs: 20_000, cap });
+
+    const held: RawPeer[] = [];
+    for (let i = 0; i < cap; i += 1) held.push(await RawPeer.connect(h.endpoint));
+    await settleIo();
+    expect(h.supervisor.connectionCounters().preHandshakeLive).toBe(cap);
+    expect(h.supervisor.connectionCounters().capRefusals, 'at the cap, nothing is refused yet').toBe(0);
+
+    const overflow = await RawPeer.connect(h.endpoint);
+    expect(await overflow.waitClosed(3_000)).toBe(true);
+    await settleIo();
+
+    const counters = h.supervisor.connectionCounters();
+    expect(counters.capRefusals).toBe(1);
+    expect(counters.busyFramesDelivered, 'the typed busy frame reached this peer').toBe(1);
+    // The refusal allocated no slot — §4.4's "without allocating a request slot", now also
+    // visible in the counters rather than only in `pendingConnectionCount`.
+    expect(counters.preHandshakeLive).toBe(cap);
+    expect(counters.connectionsAdmitted).toBe(0);
+  }, 30_000);
+
+  test('a peer that never completes the handshake is counted as a handshake timeout, not a connect timeout', async () => {
+    // The supervisor's honest analogue of a connect timeout. A client that times out
+    // *connecting* never reaches this process, so a `connectTimeouts` field here could only
+    // ever be zero — an assertion that cannot fail. What it genuinely observes is a peer that
+    // connected and did not finish, which is this.
+    const h = await startSupervisor('phase-d-deadline-count', { handshakeDeadlineMs: 200 });
+    expect(h.supervisor.connectionCounters().handshakeTimeouts).toBe(0);
+
+    const peer = await RawPeer.connect(h.endpoint);
+    peer.send(encodeHandshakeClientHello(generateNonce()));
+    expect(await peer.next(), 'the server proves first, then waits').not.toBeNull();
+    expect(await peer.waitClosed(3_000)).toBe(true);
+    await settleIo();
+
+    const counters = h.supervisor.connectionCounters();
+    expect(counters.handshakeTimeouts).toBe(1);
+    expect(counters.connectionsAdmitted, 'a timed-out peer was never admitted').toBe(0);
+    expect(counters.connectionsLive).toBe(0);
+    expect(counters.preHandshakeLive, 'and it left the pending population').toBe(0);
+
+    // CONTROL: the counter tracks the DEADLINE, not any close. A peer that completes and then
+    // disconnects must not be counted as a timeout.
+    const good = await startSupervisor('phase-d-deadline-control', { handshakeDeadlineMs: 20_000 });
+    const ok = await admitPeer(good, 90_020);
+    ok.socket.destroy();
+    await settleIo();
+    expect(good.supervisor.connectionCounters().handshakeTimeouts).toBe(0);
+    expect(good.supervisor.connectionCounters().connectionsAdmitted).toBe(1);
+  }, 30_000);
+});
+
 describe('§9.1 item 9(4)(g) - an embedding-like frame before proof is closed without request parsing', () => {
   test('the request frame ARRIVES, is observed, and is refused as a handshake flight', async () => {
     const dispatched: string[][] = [];
@@ -1769,7 +1932,10 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
     );
     const started = await supervisor.start();
     expect(started.ok, 'the post-rotation supervisor must start').toBe(true);
-    openHarnesses.push({ dir, endpoint: endpoint2, token: token2, supervisor, events });
+    // Registered for teardown only. This supervisor is constructed without a
+    // `connectionsChanged` sink — the arm is about repair triage, not §7.2c — so the notice
+    // list is empty by construction rather than merely unpopulated.
+    openHarnesses.push({ dir, endpoint: endpoint2, token: token2, supervisor, events, countNotices: [] });
 
     const lock = new RecordingLock();
     const tree = recordingTree();
