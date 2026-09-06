@@ -814,7 +814,7 @@ describe('CP-063 §9.1 item 20 — the worker fails loudly on an incompatible he
   test('an incompatible occupant makes the WORKER throw BEFORE the model stack loads', async () => {
     // This is the ordering claim, executed rather than argued. `runWorker()` reserves stdout,
     // validates the health carrier, and only THEN performs the dynamic
-    // `import('../../write/embedding.js')`. Planting an incompatible occupant must therefore
+    // `import('../../write/embedding-core.js')`. Planting an incompatible occupant must therefore
     // throw at step 2 — and the discriminating observation is that `write/embedding.ts` is
     // ABSENT from the module registry afterwards. A validator that ran too late would still
     // throw; only the registry distinguishes the two.
@@ -857,7 +857,7 @@ describe('CP-063 §9.1 item 20 — the worker fails loudly on an incompatible he
     const source = readFileSync(
       join(PACKAGE_ROOT, 'src', 'embedding', 'broker', 'worker.ts'), 'utf8');
     const validate = source.indexOf('validateEmbeddingHealthSingleton()');
-    const dynamicImport = source.indexOf("await import('../../write/embedding.js')");
+    const dynamicImport = source.indexOf("await import('../../write/embedding-core.js')");
     expect(validate).toBeGreaterThan(-1);
     expect(dynamicImport).toBeGreaterThan(-1);
     expect(validate).toBeLessThan(dynamicImport);

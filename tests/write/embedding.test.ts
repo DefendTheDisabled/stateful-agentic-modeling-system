@@ -3,7 +3,8 @@
  */
 
 import { describe, test, expect, beforeEach } from 'bun:test';
-import { MockEmbeddingProvider, NomicEmbeddingProvider, createEmbeddingProvider, embedDocumentBatch } from '../../src/write/embedding.js';
+import { MockEmbeddingProvider, createEmbeddingProvider, embedDocumentBatch } from '../../src/write/embedding.js';
+import { NomicEmbeddingProvider } from '../../src/write/embedding-core.js';
 import { EMBEDDING_DIMENSIONS } from '../../src/constants.js';
 import type { EmbeddingProvider, EmbeddingUnavailableReason } from '../../src/types.js';
 import { getEmbeddingRealmGuard } from '../../src/write/embedding-process-guard.js';

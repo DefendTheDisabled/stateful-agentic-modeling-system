@@ -271,7 +271,7 @@ export interface QuiescenceScan {
  *
  * A **dynamic** `import()` with a string-literal argument is traversed, not merely recorded.
  * That is deliberate and conservative: `worker.ts` reaches `write/embedding.ts` only through
- * the literal `'../../write/embedding.js'`, and that module loads strictly *after* the gate
+ * the literal `'../../write/embedding-core.js'`, and that module loads strictly *after* the gate
  * opens — so it is outside the window this test defends. Including it anyway means the claim
  * proven here is stronger than the gate requires: the worker creates no process at any point
  * in its life, not merely before `go`.
@@ -513,7 +513,14 @@ describe('CP-063 §4.11.1a — the worker creates no process', () => {
 
     // The walk must have followed the governed dynamic import, or the conservative scope
     // claimed in this file's header is not the scope actually measured.
-    expect(scan.files).toContain('src/write/embedding.ts');
+    //
+    // CP-063 Phase D moved the target: the worker's single governed literal is now
+    // `../../write/embedding-core.js`, because the ORT-resident class was extracted out of
+    // `write/embedding.ts` so the plugin host would stop carrying it (§7.3, §12.2). This
+    // anchor moved with it. Leaving it on the old path would have been the worse outcome of
+    // the two available: the assertion would fail for a reason that has nothing to do with
+    // process creation, and "fix" it by pointing at a module the worker no longer reaches.
+    expect(scan.files).toContain('src/write/embedding-core.ts');
 
     // THE CLAIM.
     expect(scan.findings).toEqual([]);
@@ -572,7 +579,7 @@ describe('CP-063 §4.11.1a — the governed import sits after the gate', () => {
         && node.expression.kind === ts.SyntaxKind.ImportKeyword
         && node.arguments.length > 0) {
         const arg = node.arguments[0]!;
-        if (ts.isStringLiteralLike(arg) && arg.text === '../../write/embedding.js') {
+        if (ts.isStringLiteralLike(arg) && arg.text === '../../write/embedding-core.js') {
           // **FIRST occurrence, not last.** Recording the last was a real defect in this
           // instrument: adding a second, EARLY governed import above the gate would leave the
           // later one still trailing it, and the comparison would pass while the property it
@@ -608,7 +615,7 @@ describe('CP-063 §4.11.1a — the governed import sits after the gate', () => {
     // CONFUSABLE NEGATIVE: the identical predicate on a source whose two statements are
     // swapped must FAIL. Without this the comparison could be satisfied by any two positions.
     const swapped = [
-      "const embeddingModule = await import('../../write/embedding.js');",
+      "const embeddingModule = await import('../../write/embedding-core.js');",
       'const release = await released;',
     ].join('\n');
     const bad = positions(swapped);
@@ -620,9 +627,9 @@ describe('CP-063 §4.11.1a — the governed import sits after the gate', () => {
     // one still trailing the gate. Recording the last occurrence made this pass; recording
     // the first makes it fail, which is what the property requires.
     const earlyLeak = [
-      "const warm = await import('../../write/embedding.js');",
+      "const warm = await import('../../write/embedding-core.js');",
       'const release = await released;',
-      "const embeddingModule = await import('../../write/embedding.js');",
+      "const embeddingModule = await import('../../write/embedding-core.js');",
     ].join('\n');
     const leaked = positions(earlyLeak);
     expect({ gateFound: leaked.gate >= 0, importFound: leaked.governedImport >= 0 })
@@ -631,7 +638,7 @@ describe('CP-063 §4.11.1a — the governed import sits after the gate', () => {
 
     // And a second gate later in the file must not rescue an early import either.
     const twoGates = [
-      "const warm = await import('../../write/embedding.js');",
+      "const warm = await import('../../write/embedding-core.js');",
       'const release = await released;',
     ].join('\n');
     expect(positions(twoGates).gate).toBeGreaterThan(positions(twoGates).governedImport);

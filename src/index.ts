@@ -27,7 +27,20 @@ export { openFederation, registerProject, getRegisteredProjects } from './core/f
 export { writeEntry, updateEntry, supersedeEntry, mergeEntries } from './write/tools.js';
 export { checkAUDN } from './write/audn.js';
 export { processWritePipeline } from './write/pipeline.js';
-export { NomicEmbeddingProvider, MockEmbeddingProvider, createEmbeddingProvider } from './write/embedding.js';
+// CP-063 Phase D — `NomicEmbeddingProvider` is deliberately NOT re-exported here.
+//
+// This barrel is a host-facing public path, and a value re-export is a static edge: it would
+// pull `write/embedding-core.ts`, and with it ONNX Runtime, into the graph of anything that
+// imports the package root (§7.3's `src/index.ts` row). A type-only re-export would not help
+// — it is erased at runtime but is still a specifier node the purity walker traverses
+// (evidence §23.4), which is why the broker's client path declares its provider shape
+// structurally rather than importing it.
+//
+// The in-process rollback surface (§14.2) is preserved and explicit: `createEmbeddingProvider`
+// returns `InProcessEmbeddingProvider`, which loads the core on first use by dynamic import.
+// A consumer that genuinely wants the model class imports `write/embedding-core.js` directly
+// and thereby states that it is taking on model residency.
+export { MockEmbeddingProvider, InProcessEmbeddingProvider, createEmbeddingProvider } from './write/embedding.js';
 
 // Scoring (Module 3)
 export {

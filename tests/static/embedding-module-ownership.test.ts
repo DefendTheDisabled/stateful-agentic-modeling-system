@@ -37,8 +37,25 @@ const GOVERNED_SPECIFIERS = ['@huggingface/transformers', 'onnxruntime-node', 'o
  * The ONLY SAMS source file permitted to resolve a governed specifier. Any other
  * importer creates a second resolution path and invalidates the exclusivity
  * proof, so it fails closed here rather than at runtime.
+ *
+ * CP-063 PHASE D MOVED THIS, and the CP owed the move explicitly (§7.3, §12.2: *"changes
+ * `ALLOWED_IMPORTER` or the meaning of its census and requires the owed CP-062/SPEC
+ * amendment"*). Through Stage B the value was `src/write/embedding.ts`, because the
+ * ORT-resident `NomicEmbeddingProvider` lived there. Phase D extracted that class into
+ * `src/write/embedding-core.ts` so the plugin host would stop carrying the model owner in its
+ * static graph; the census's SUBJECT moved with the class, and its CLAIM is unchanged —
+ * exactly one SAMS source file resolves a governed specifier.
+ *
+ * Note what this census does and does not establish, because the extraction makes the
+ * distinction load-bearing rather than academic. It proves single OWNERSHIP: no second
+ * resolution path exists anywhere in `src`. It does NOT prove that any particular process
+ * avoids loading the model — a module can be the sole owner and still be imported by
+ * everything. That second property is host purity, and it is asserted separately in
+ * `tests/static/embedding-host-purity.test.ts` against the plugin entrypoint's load-time
+ * closure. Reading a green census here as evidence of host purity would be the
+ * composite-from-parts overclaim; they are two properties and they need two instruments.
  */
-const ALLOWED_IMPORTER = join('src', 'write', 'embedding.ts');
+const ALLOWED_IMPORTER = join('src', 'write', 'embedding-core.ts');
 
 /**
  * Strip comments so the census measures USE, not MENTION. `embedding.ts` names

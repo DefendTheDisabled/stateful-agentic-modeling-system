@@ -7,10 +7,16 @@
  * ## The worker hosts model residency by REUSING the sole governed resolver
  *
  * Rev 32 §7.2a chose Option A: this file does **not** resolve `@huggingface/transformers`,
- * `onnxruntime-node` or `onnxruntime-common` itself. It imports `write/embedding.ts` — the
- * single `ALLOWED_IMPORTER` of CP-062's landed module-ownership census — by the literal
- * relative specifier `../../write/embedding.js`, and constructs `NomicEmbeddingProvider`.
+ * `onnxruntime-node` or `onnxruntime-common` itself. It imports `write/embedding-core.ts` —
+ * the single `ALLOWED_IMPORTER` of CP-062's module-ownership census — by the literal relative
+ * specifier `../../write/embedding-core.js`, and constructs `NomicEmbeddingProvider`.
  * Each model-owning realm instantiates the same resolver and CP-062 containment locally.
+ *
+ * **CP-063 Phase D moved the target, not the mechanism.** Through Stage B this specifier was
+ * `../../write/embedding.js`. Phase D extracted the ORT-resident class out of that module so
+ * the plugin host could stop carrying it (§7.3, §12.2), and `ALLOWED_IMPORTER` moved with the
+ * class. Nothing about the gate, the ordering below, or the resolver's identity changed —
+ * this worker still reaches the model through exactly one governed string literal.
  *
  * ## Startup ORDER is a correctness property, not a style preference
  *
@@ -20,7 +26,7 @@
  * 3. **Validate the health carrier** with the standalone `validateEmbeddingHealthSingleton()`
  *    so an incompatible occupant fails loudly here rather than making CP-062 availability
  *    writes silently inert.
- * 4. **Only then** `await import('../../write/embedding.js')`.
+ * 4. **Only then** `await import('../../write/embedding-core.js')`.
  *
  * ## The release gate, and the invariant it is standing in for (§4.11.1a)
  *
@@ -257,9 +263,9 @@ export function parseWorkerArguments(argv: readonly string[]): WorkerArgumentsRe
  * Structural type for the dynamically imported provider.
  *
  * Declared rather than imported as a type, because a `import type` from
- * `write/embedding.ts` would be erased at runtime but is still a resolution the static census
- * sees — and keeping this file's governed surface to the single dynamic literal is the whole
- * point of Option A.
+ * `write/embedding-core.ts` would be erased at runtime but is still a resolution the static
+ * census sees — and keeping this file's governed surface to the single dynamic literal is the
+ * whole point of Option A.
  */
 export interface ModelProvider {
   readonly modelId: string;
@@ -628,7 +634,7 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     // that reports it now names a class rather than serialising the exception (§13.5.1). The
     // exception object itself is untouched — `markFatal` marks, it does not wrap — so every
     // in-process caller still sees the original message and stack.
-    const embeddingModule = await import('../../write/embedding.js')
+    const embeddingModule = await import('../../write/embedding-core.js')
       .catch((e: unknown) => { throw markFatal(e, 'import_failed'); });
 
     let activeProvider: ModelProvider;

@@ -106,6 +106,22 @@ export const JOURNAL_SIZE_LIMIT = 67108864;
 export const EMBEDDING_DIMENSIONS = 768;
 
 /**
+ * The embedding model identity, as `NomicEmbeddingProvider.modelId` reports it.
+ *
+ * Declared here rather than only on the class because CP-063 Phase D's host-facing provider
+ * must answer `modelId` SYNCHRONOUSLY, before — and possibly without ever — loading the
+ * ORT-resident core (`write/embedding-core.ts`). Importing the class to read its field would
+ * put the model owner back in the host's static graph, which is the whole thing the
+ * extraction removes.
+ *
+ * The class deliberately keeps its own literal rather than referencing this constant: its
+ * body is the code A1/B1 measured bitwise parity against, and was moved byte-for-byte.
+ * `tests/static/embedding-host-purity.test.ts` asserts the two agree, so a divergence fails a
+ * test instead of silently making the host advertise a model it would not load.
+ */
+export const EMBEDDING_MODEL_ID = 'nomic-ai/nomic-embed-text-v1.5';
+
+/**
  * Default embedding device — auto-detect best available:
  * WebGPU → DML/CUDA by platform → CPU.
  *
