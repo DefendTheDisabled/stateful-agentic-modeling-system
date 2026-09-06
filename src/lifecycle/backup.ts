@@ -237,6 +237,26 @@ export async function performBackup(
         }
       }
 
+      // CP-063 §13.1a (I): clear per-vector attribution from the BACKUP copy.
+      //
+      // This backup deliberately discards regenerable vectors — the three vec0 tables above,
+      // and `project_files` / `session_message_embeddings` below — and resets current state
+      // entries to `pending`. Everything it drops is therefore RE-EMBEDDED after a restore,
+      // by whatever binding is serving then, and the file and session rowids are reallocated
+      // from scratch. Attribution rows carried into the backup would survive that and be read
+      // as describing the NEW vectors: a false provenance claim, which is worse than the
+      // honest `unknown` that row-absence means.
+      //
+      // The rows are DELETEd rather than the table DROPped so a restored database still
+      // satisfies `verifySchema`'s expected-table set without waiting for migration 12.
+      //
+      // Unconditional, and outside the `vecAvailable` branch above, deliberately: the file and
+      // session tables are dropped on every path, so their attribution is invalid on every
+      // path. In the rare case where sqlite-vec fails to load here, state-entry vectors do
+      // survive in the backup — and their attribution is discarded with the rest. That loses a
+      // true fact rather than preserving a false one, which is the right direction to err.
+      backupDb.exec('DELETE FROM vector_attribution');
+
       // Drop session and file index tables (regenerated from external sources on startup)
       backupDb.exec('DROP TABLE IF EXISTS session_message_embeddings');
       backupDb.exec('DROP TABLE IF EXISTS session_content_fts');

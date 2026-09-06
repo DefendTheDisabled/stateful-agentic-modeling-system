@@ -27,7 +27,8 @@ import {
   EMBEDDING_BATCH_SIZE,
   EMBEDDING_MAX_BATCH_SIZE,
 } from '../constants.js';
-import { embedDocumentBatch } from '../write/embedding.js';
+import { embedDocumentBatchAttributed } from '../write/embedding.js';
+import { recordVectorAttribution, deleteVectorAttribution } from '../core/schema.js';
 import { samsDebug } from '../core/debug.js';
 
 // ─── Row interfaces for OpenCode queries ───────────────────────
@@ -501,6 +502,12 @@ function insertFtsRow(
 }
 
 function deleteVecRow(samsDb: Database, rowid: number, vecAvailable: boolean): void {
+  // CP-063 §13.1a (I): the attribution goes with the vector it describes, and it goes even
+  // when vec0 is unavailable. The caller's intent is "this rowid's vector is gone"; a row left
+  // behind would be inherited by whatever vector a later re-index writes at the same rowid.
+  // Attribution lives in an ORDINARY table, so this is reachable with the extension absent —
+  // which is exactly the case where the early return below would otherwise strand it.
+  deleteVectorAttribution(samsDb, 'vec_session_messages', rowid);
   if (!vecAvailable) return;
   samsDb.query<void, [number]>(`DELETE FROM vec_session_messages WHERE rowid = ?`).run(rowid);
 }
@@ -853,7 +860,11 @@ export async function processSessionBatch(options: {
 
         // Batch embed
         const texts = rowsWithContent.map(r => r.content);
-        const batchEmbeddings = await embedDocumentBatch(embeddingProvider, texts);
+        // CP-063 §13.1a (I): per-ITEM bindings, not one for the call. A batch is partitioned
+        // by MAX_BATCH_ITEMS and a GPU→CPU latch can land between partitions, so a single
+        // binding for the whole drain would have to misattribute one side of it.
+        const { vectors: batchEmbeddings, bindings: batchBindings } =
+          await embedDocumentBatchAttributed(embeddingProvider, texts);
 
         const allFailed = batchEmbeddings.every(e => e === null);
 
@@ -879,6 +890,9 @@ export async function processSessionBatch(options: {
               samsDb.query<void, [number, Float32Array]>(
                 `INSERT INTO vec_session_messages (rowid, content_embedding) VALUES (?, ?)`
               ).run(row.id, new Float32Array(embedding));
+              // CP-063 §13.1a (I): batch path, with THIS item's binding — `batchBindings` is
+              // index-aligned with `batchEmbeddings` by contract in embedDocumentBatchAttributed.
+              recordVectorAttribution(samsDb, 'vec_session_messages', row.id, batchBindings[i], 'batch');
               samsDb.query<void, [number]>(
                 `UPDATE session_message_embeddings SET embedding_status = 'complete' WHERE id = ?`
               ).run(row.id);
@@ -1344,7 +1358,10 @@ async function _embedPendingChunksInner(
 
   // Batch embed all texts
   const texts = rowsWithContent.map(r => r.content);
-  const embeddings = await embedDocumentBatch(embeddingProvider, texts);
+  // CP-063 §13.1a (I): per-ITEM bindings, not one for the call. A batch is partitioned by
+  // MAX_BATCH_ITEMS and a GPU→CPU latch can land between partitions, so a single binding for
+  // the whole drain would have to misattribute one side of it.
+  const { vectors: embeddings, bindings } = await embedDocumentBatchAttributed(embeddingProvider, texts);
 
   const allFailed = embeddings.every(e => e === null);
 
@@ -1373,6 +1390,9 @@ async function _embedPendingChunksInner(
         samsDb.query<void, [number, Float32Array]>(
           `INSERT INTO vec_session_messages (rowid, content_embedding) VALUES (?, ?)`
         ).run(row.id, new Float32Array(embedding));  // Copy from shared buffer
+        // CP-063 §13.1a (I): batch path, with THIS item's binding — `bindings` is index-aligned
+        // with `embeddings` by contract in embedDocumentBatchAttributed.
+        recordVectorAttribution(samsDb, 'vec_session_messages', row.id, bindings[i], 'batch');
         samsDb.query<void, [number]>(
           `UPDATE session_message_embeddings SET embedding_status = 'complete' WHERE id = ?`
         ).run(row.id);
@@ -1499,6 +1519,15 @@ export function cleanupOrphanedEmbeddings(
               // vec0 row may not exist (pending status)
             }
           }
+        }
+
+        // CP-063 §13.1a (I): attribution follows the vector, and unconditionally — it lives in
+        // an ordinary table, so it is reachable with the extension absent. These rowids are
+        // about to be released by the session_message_embeddings delete below and WILL be
+        // re-used by later indexing; a surviving row would attribute a future vector to a
+        // binding that never produced it.
+        for (const row of rowids) {
+          deleteVectorAttribution(samsDb, 'vec_session_messages', row.id);
         }
 
         // Delete from FTS5

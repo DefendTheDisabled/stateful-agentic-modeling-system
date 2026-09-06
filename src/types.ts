@@ -355,6 +355,102 @@ export interface EmbeddingProvider {
    * This method handles prefixing internally — callers pass raw text.
    */
   embedDocumentBatch?(texts: string[]): Promise<(Float32Array | null)[]>;
+
+  /**
+   * {@link EmbeddingProvider.embedDocument} with the binding that produced the vector
+   * (CP-063 §13.1a (I), §7.2c pass 3).
+   *
+   * OPTIONAL. A provider that does not implement it produces vectors whose binding is
+   * genuinely unknown to the caller, and the durable writer then records nothing rather than
+   * guessing — see {@link embedDocumentAttributed} in `write/embedding.ts`.
+   */
+  embedDocumentAttributed?(text: string): Promise<ReportedEmbedding>;
+
+  /**
+   * {@link EmbeddingProvider.embedDocumentBatch} with **each** vector's own binding.
+   *
+   * Per-item rather than per-call, because a batch may be split across partitions and a
+   * GPU→CPU latch can land between them: one binding for the whole call would have to lie
+   * about one of the halves.
+   */
+  embedDocumentBatchAttributed?(texts: string[]): Promise<ReportedEmbeddings>;
+}
+
+// ─── Vector attribution (CP-063 §13.1a (I), §7.2c pass 3) ─────────────────────
+
+/**
+ * The (execution provider, dtype) binding a durable vector was produced under.
+ *
+ * **Deliberately the TABLED subset**, not the four-way `${ExecutionProvider}/${Dtype}` product
+ * that `embedding/broker/execution-profile.ts` can express. `PROFILE_BINDINGS` enumerates the
+ * two bindings SAMS accepts and characterizes; a value outside it is a binding whose corpus
+ * semantics were never measured, so recording it would assert provenance the project cannot
+ * support. `tests/contracts/schema.test.ts` pins this union, `PROFILE_BINDINGS`, and the
+ * `vector_attribution` CHECK to one another, so a third binding cannot be tabled in code
+ * without failing the build.
+ *
+ * This module is host-pure by contract (`tests/static/embedding-host-purity.test.ts`), which
+ * is why the vocabulary is repeated here rather than imported from the broker package.
+ */
+export type ExecutionBinding = 'cpu/q8' | 'webgpu/fp16';
+
+/** Runtime form of {@link ExecutionBinding}, for validation and for the schema pin. */
+export const EXECUTION_BINDINGS: readonly ExecutionBinding[] = Object.freeze(['cpu/q8', 'webgpu/fp16']);
+
+/**
+ * Which inference path produced a durable vector.
+ *
+ * Closed by construction: SAMS embeds either one text at a time or a composed batch, and the
+ * two measurably differ (CP-063 §13.1a (I): CPU/q8 scalar versus batch differs 18/18).
+ */
+export type EmbeddingPath = 'scalar' | 'batch';
+
+/** Runtime form of {@link EmbeddingPath}. */
+export const EMBEDDING_PATHS: readonly EmbeddingPath[] = Object.freeze(['scalar', 'batch']);
+
+/** Narrow an arbitrary binding label to the tabled vocabulary. Never throws. */
+export function isExecutionBinding(value: unknown): value is ExecutionBinding {
+  return typeof value === 'string' && (EXECUTION_BINDINGS as readonly string[]).includes(value);
+}
+
+/**
+ * What a PROVIDER reports: a vector and the binding label as that provider knows it.
+ *
+ * `binding` is a bare `string` here on purpose. The broker's own `BindingId` spans the whole
+ * `${ExecutionProvider}/${Dtype}` product, of which only {@link EXECUTION_BINDINGS} are
+ * tabled — so a provider is structurally able to report a label this project never
+ * characterized. Typing the provider surface narrowly would either reject the broker façade
+ * outright or, worse, launder an untabled label into the durable vocabulary by assertion.
+ * The narrowing happens once, at `embedDocumentAttributed` in `write/embedding.ts`.
+ */
+export interface ReportedEmbedding {
+  readonly vector: Float32Array | null;
+  readonly binding: string | null;
+}
+
+/** A batch as the provider reports it — `bindings` is expected to match `vectors` in length. */
+export interface ReportedEmbeddings {
+  readonly vectors: readonly (Float32Array | null)[];
+  readonly bindings: readonly (string | null)[];
+}
+
+/**
+ * A vector and the tabled binding that produced it — what a DURABLE WRITER consumes.
+ *
+ * `binding` is `null` when the binding is not known to the writer: the vector itself is null,
+ * or the provider does not report bindings, or it reported one outside
+ * {@link EXECUTION_BINDINGS}. All three mean the same thing downstream — **record nothing**, so
+ * the vector reads as `unknown` rather than as a claim the project cannot support.
+ */
+export interface AttributedEmbedding {
+  readonly vector: Float32Array | null;
+  readonly binding: ExecutionBinding | null;
+}
+
+/** A batch's vectors with each one's tabled binding — always the same length as `vectors`. */
+export interface AttributedEmbeddings {
+  readonly vectors: readonly (Float32Array | null)[];
+  readonly bindings: readonly (ExecutionBinding | null)[];
 }
 
 // ─── Scoring Interfaces (§6.2, §7.4) ─────────────────────────

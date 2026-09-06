@@ -6,7 +6,12 @@
  */
 
 import { Database } from 'bun:sqlite';
-import { ENTRY_TYPES, type SchemaStatus } from '../types.js';
+import {
+  ENTRY_TYPES,
+  type SchemaStatus,
+  type EmbeddingPath,
+  type ExecutionBinding,
+} from '../types.js';
 import { samsDebug } from './debug.js';
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
@@ -103,6 +108,77 @@ export function toStoredDdl(ddl: string): string {
  * 
  * Copied VERBATIM from Appendix A (L4271-4822).
  */
+
+/**
+ * The three vec0 tables that have a producer, and are therefore attributable (CP-063 §7.2c).
+ *
+ * `vec_state_nodes` is deliberately absent: no code path writes it, and the production
+ * database confirms it — 0 rows against 75,687 in the three below (pass-3 preflight §1).
+ */
+export const ATTRIBUTABLE_VEC_TABLES = Object.freeze([
+  'vec_state_entries',
+  'vec_project_files',
+  'vec_session_messages',
+] as const);
+
+/** A vec0 table whose vectors carry attribution. */
+export type AttributableVecTable = (typeof ATTRIBUTABLE_VEC_TABLES)[number];
+
+/**
+ * Per-vector execution attribution — CP-063 §13.1a (I), migration 12.
+ *
+ * ## Why a sidecar rather than columns on the vec0 tables
+ *
+ * Measured on pinned sqlite-vec `v0.1.9` (evidence
+ * `phase-d/migration/CP-063-pass3-migration-design.md` §2):
+ *
+ * - `ALTER TABLE <vec0> ADD COLUMN` is refused — *"virtual tables may not be altered"*. The
+ *   same statement form on an ordinary table succeeds, so the refusal is vec0's, not SQLite's
+ *   generally.
+ * - vec0 **metadata** columns (`col TEXT`) **cannot hold NULL at all** — omission and an
+ *   explicit `NULL` both raise *"Expected text for TEXT metadata column … received NULL"*.
+ *   §13.1a (I) requires `NULL = unknown` for history, so that form is eliminated by
+ *   capability, not by cost.
+ * - vec0 **auxiliary** columns (`+col TEXT`) do hold NULL correctly, but reaching them on an
+ *   existing database requires a rebuild: `ALTER TABLE <vec0> RENAME TO` is accepted by the
+ *   DDL and leaves the table **unreadable** (the five shadow tables keep their old names), so
+ *   the only route is shadow-copy → drop → recreate → copy-back — **two full copies of all
+ *   75,687 production vectors** inside one transaction, to add metadata describing only
+ *   *future* writes.
+ *
+ * A sidecar keyed by `(vec_table, vec_rowid)` costs one `CREATE TABLE` and touches no vector
+ * byte. The price is that a row can outlive its vector; that is answered by readers joining
+ * *from* the vec table (an orphan is unreadable), by every write being `INSERT OR REPLACE` on
+ * the composite key (a re-used rowid is re-stamped, never inherited), and by
+ * {@link deleteVectorAttribution} at every site that deletes a vector.
+ *
+ * ## Unknown is row-absence, and only row-absence
+ *
+ * Both value columns are `NOT NULL`. If "unknown" could ALSO be a NULL column, a half-written
+ * row would be indistinguishable from genuine history — and §13.1a (I)'s whole point is that
+ * historical provenance stays honestly unknown rather than being synthesized.
+ *
+ * ## The CHECKs, and what they cost
+ *
+ * The failure they retire is the one this design most forbids: a write path assembling
+ * `${provider}/${dtype}` from the wrong source yields an *untabled* binding — a FALSE
+ * attribution, strictly worse than NULL. SQLite cannot alter a CHECK in place, so tabling a
+ * third binding later needs a rebuild migration (the pain CP-068 documented). That is accepted
+ * because a new binding is already a corpus-semantics event under §3.5.1's parity guard, and
+ * `tests/contracts/schema.test.ts` pins this value set to `PROFILE_BINDINGS` so the two cannot
+ * diverge silently.
+ */
+export const VECTOR_ATTRIBUTION_DDL = `CREATE TABLE IF NOT EXISTS vector_attribution (
+    vec_table         TEXT    NOT NULL,
+    vec_rowid         INTEGER NOT NULL,
+    execution_binding TEXT    NOT NULL,
+    embedding_path    TEXT    NOT NULL,
+    PRIMARY KEY (vec_table, vec_rowid),
+    CHECK (vec_table IN ('vec_state_entries','vec_project_files','vec_session_messages')),
+    CHECK (execution_binding IN ('cpu/q8','webgpu/fp16')),
+    CHECK (embedding_path IN ('scalar','batch'))
+) STRICT, WITHOUT ROWID;`;
+
 const CORE_DDL = `
 -- Project metadata (runtime STATE only — CP-050: holds NO authoritative config)
 CREATE TABLE IF NOT EXISTS project_meta (
@@ -435,6 +511,11 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
     checksum   TEXT
 ) STRICT;
 
+-- Per-vector execution attribution (CP-063 §13.1a (I)) — canonical DDL is
+-- VECTOR_ATTRIBUTION_DDL above, shared verbatim with migration 12 so a fresh database and a
+-- migrated one cannot diverge. Interpolated, not duplicated, for exactly that reason.
+${VECTOR_ATTRIBUTION_DDL}
+
 -- FTS5 virtual tables
 CREATE VIRTUAL TABLE IF NOT EXISTS state_entries_fts USING fts5(
     title, content, section, tags, triggers,
@@ -748,6 +829,20 @@ export function resetVec0Tables(db: Database): void {
   // Recreate with fresh internal state
   applyVecSchema(db);
 
+  // CP-063 §13.1a (I): every vector this utility destroyed is about to be re-embedded, and
+  // the binding that produces the replacement is not the binding recorded for the original.
+  // Keeping the old rows would turn a full reindex into a corpus of FALSE attributions —
+  // strictly worse than the honest `unknown` that row-absence means. Deliberately outside the
+  // try/catch below, whose `catch {}` exists for a first-run database where the STATUS tables
+  // may not exist yet; a failure to clear attribution must not be swallowed with it.
+  try {
+    db.exec('DELETE FROM vector_attribution');
+  } catch (err) {
+    samsDebug.warn('schema', 'Failed to clear vector_attribution during vec0 reset', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
   // Reset embedding statuses so backfill re-processes
   try {
     const fileReset = db.prepare("UPDATE project_files SET embedding_status = 'pending' WHERE embedding_status != 'pending'").run();
@@ -768,6 +863,80 @@ export function resetVec0Tables(db: Database): void {
   }
 }
 
+/**
+ * Record the binding and path that produced one durable vector (CP-063 §13.1a (I)).
+ *
+ * Call it in the SAME transaction as the vector insert, with the binding taken from the SAME
+ * attributed result as the vector — never from a later `servedBinding()` sample, which can
+ * report a binding the broker moved to after the write.
+ *
+ * ## It never throws, and that is deliberate
+ *
+ * Every call site sits inside a transaction whose primary product is the vector. An exception
+ * here would roll back a perfectly good vector to record a piece of metadata about it —
+ * trading the thing for the label. A failed attribution therefore degrades to `unknown`, which
+ * is always a truthful reading, and warns.
+ *
+ * ## `binding === null` writes nothing
+ *
+ * The caller passes null when the provider did not report a binding, reported one outside
+ * {@link EXECUTION_BINDINGS}, or produced no vector. Absence is the only honest record of an
+ * unknown binding; a placeholder would be a claim.
+ *
+ * **Limitation, stated because the database cannot express it:** a row absent because the
+ * provider could not report, and a row absent because a vector predates CP-063, read
+ * identically. The field test distinguishes them from the outside — §7.2c observable 1
+ * requires every NEWLY written vector to carry valid attribution, so a silent skip shows up
+ * there rather than in the schema.
+ */
+export function recordVectorAttribution(
+  db: Database,
+  table: AttributableVecTable,
+  rowid: number,
+  binding: ExecutionBinding | null,
+  path: EmbeddingPath,
+): void {
+  if (binding === null) return;
+  try {
+    db.prepare(
+      `INSERT OR REPLACE INTO vector_attribution (vec_table, vec_rowid, execution_binding, embedding_path)
+       VALUES (?, ?, ?, ?)`,
+    ).run(table, rowid, binding, path);
+  } catch (err) {
+    samsDebug.warn('schema', 'vector attribution write failed — vector remains unattributed', {
+      table,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+/**
+ * Drop the attribution for a vector that is being deleted (CP-063 §13.1a (I)).
+ *
+ * The sidecar's one structural weakness is that a row can outlive its vector. A rowid that is
+ * later re-used by a different vector would then inherit an attribution it never earned — a
+ * false claim, which is worse than the `unknown` that absence means. Every site that deletes
+ * from a vec0 table calls this; `INSERT OR REPLACE` covers the delete-then-reinsert sites, and
+ * this covers the ones that delete and stop.
+ *
+ * Non-throwing for the same reason as {@link recordVectorAttribution}: the deletion of the
+ * vector is the operation that matters.
+ */
+export function deleteVectorAttribution(
+  db: Database,
+  table: AttributableVecTable,
+  rowid: number,
+): void {
+  try {
+    db.prepare('DELETE FROM vector_attribution WHERE vec_table = ? AND vec_rowid = ?').run(table, rowid);
+  } catch (err) {
+    samsDebug.warn('schema', 'vector attribution delete failed — a stale row may survive its vector', {
+      table,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
 /** Expected tables in a complete schema */
 const EXPECTED_TABLES = [
   'project_meta', 'effective_config_snapshot', 'state_entries', 'state_history', 'write_audit_log',
@@ -775,6 +944,7 @@ const EXPECTED_TABLES = [
   'coactivation_pairs', 'transition_counts', 'session_agents', 'delegation_events',
   'retrieval_feedback', 'validation_findings', 'project_file_manifest', 'project_files',
   'schema_migrations', 'tool_write_log', 'session_message_embeddings',
+  'vector_attribution',
 ];
 
 const EXPECTED_FTS_TABLES = [

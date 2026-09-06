@@ -22,7 +22,8 @@ import { join } from 'node:path';
 import type { EmbeddingProvider, ParserType } from '../types.js';
 import { computeFileHash, upsertManifest, deleteFromManifest } from './manifest.js';
 import { getChunker } from './chunkers.js';
-import { embedDocumentBatch } from '../write/embedding.js';
+import { embedDocumentBatchAttributed } from '../write/embedding.js';
+import { recordVectorAttribution, deleteVectorAttribution } from '../core/schema.js';
 import { EMBEDDING_BATCH_SIZE, EMBEDDING_MAX_BATCH_SIZE } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
 
@@ -222,7 +223,10 @@ export async function backfillFileEmbeddings(
 
   // Batch embed all texts in single GPU dispatch
   const texts = claimed.map(row => row.chunk_content);
-  const embeddings = await embedDocumentBatch(embeddingProvider, texts);
+  // CP-063 §13.1a (I): per-ITEM bindings, not one for the call. A batch is partitioned by
+  // MAX_BATCH_ITEMS and a GPU→CPU latch can land between partitions, so a single binding for
+  // the whole drain would have to misattribute one side of it.
+  const { vectors: embeddings, bindings } = await embedDocumentBatchAttributed(embeddingProvider, texts);
 
   // Detect batch-level failure vs per-item failure.
   // Pipeline either succeeds for all or fails for all — allFailed means transient error.
@@ -256,6 +260,9 @@ export async function backfillFileEmbeddings(
         db.prepare(
           'INSERT OR REPLACE INTO vec_project_files(rowid, chunk_embedding) VALUES (?, ?)'
         ).run(row.id, new Float32Array(embedding));  // Copy: batch output shares ArrayBuffer
+        // CP-063 §13.1a (I): batch path, with THIS item's binding — `bindings` is index-aligned
+        // with `embeddings` by contract in embedDocumentBatchAttributed.
+        recordVectorAttribution(db, 'vec_project_files', row.id, bindings[i], 'batch');
         db.prepare(
           "UPDATE project_files SET embedding_status = 'complete' WHERE id = ?"
         ).run(row.id);
@@ -306,6 +313,10 @@ export function cleanupFileEmbeddingOrphans(db: Database): number {
 
     for (const o of orphans) {
       db.prepare('DELETE FROM vec_project_files WHERE rowid = ?').run(o.rid);
+      // CP-063 §13.1a (I): the attribution goes with the vector it describes. A row left here
+      // would be inherited by whatever vector a later re-index writes at this same rowid —
+      // a false claim, which is worse than the honest `unknown` that absence means.
+      deleteVectorAttribution(db, 'vec_project_files', o.rid);
     }
     return orphans.length;
   } catch {

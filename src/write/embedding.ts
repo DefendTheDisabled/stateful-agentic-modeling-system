@@ -23,7 +23,14 @@
  * ⚠ Task prefixes are applied by the model provider, never by a caller or a façade (HM-01-006)
  */
 
-import type { EmbeddingProvider, EmbeddingDevice } from '../types.js';
+import type {
+  EmbeddingProvider,
+  EmbeddingDevice,
+  AttributedEmbedding,
+  AttributedEmbeddings,
+  ExecutionBinding,
+} from '../types.js';
+import { isExecutionBinding, EXECUTION_BINDINGS } from '../types.js';
 import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID, DEFAULT_EMBEDDING_DEVICE } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
 // CP-063 Phase D: the broker composition. A STATIC import, and that is what keeps
@@ -176,6 +183,89 @@ export async function embedDocumentBatch(
 }
 
 /**
+ * {@link EmbeddingProvider.embedDocument} with the binding that produced the vector —
+ * CP-063 §13.1a (I), for the four scalar durable-write sites.
+ *
+ * ## The fallback records nothing rather than guessing
+ *
+ * A provider without `embedDocumentAttributed` still produces a perfectly good vector; what it
+ * cannot supply is which binding produced it. Returning `binding: null` makes the writer store
+ * no attribution row, so the vector reads as `unknown` — the same status as pre-CP-063
+ * history, and the only reading the evidence supports. The tempting alternative — asking the
+ * provider afterwards — is exactly what §13.1a (I) forbids: `servedBinding()` reports the
+ * CURRENT connection, which a GPU→CPU latch can have moved after the vector was produced.
+ *
+ * ## Untabled bindings are discarded here, once
+ *
+ * The broker's `BindingId` spans the full `${ExecutionProvider}/${Dtype}` product; only two of
+ * those are tabled in `PROFILE_BINDINGS` and admitted by the `vector_attribution` CHECK. An
+ * untabled label is narrowed away at this one boundary, so no call site has to remember to do
+ * it and no false binding can reach the database.
+ */
+export async function embedDocumentAttributed(
+  provider: EmbeddingProvider,
+  text: string,
+): Promise<AttributedEmbedding> {
+  if (provider.embedDocumentAttributed) {
+    const attributed = await provider.embedDocumentAttributed(text);
+    return narrowOne(attributed.vector, attributed.binding);
+  }
+  return { vector: await provider.embedDocument(text), binding: null };
+}
+
+/**
+ * {@link embedDocumentBatch} with EACH vector's own binding — CP-063 §13.1a (I), for the four
+ * batch drain sites.
+ *
+ * Per-item, not per-call: a batch is partitioned by `MAX_BATCH_ITEMS`, and a GPU→CPU latch can
+ * land between partitions, so one binding for the whole call would have to lie about one half.
+ *
+ * The returned arrays are always the same length as `texts`; a provider that violated that is
+ * treated as reporting nothing, because a misaligned bindings array would attribute vectors to
+ * each other's bindings — silently, and in the wrong direction.
+ */
+export async function embedDocumentBatchAttributed(
+  provider: EmbeddingProvider,
+  texts: string[],
+): Promise<AttributedEmbeddings> {
+  if (texts.length === 0) return { vectors: [], bindings: [] };
+
+  if (provider.embedDocumentBatchAttributed) {
+    const attributed = await provider.embedDocumentBatchAttributed(texts);
+    const vectors = attributed.vectors;
+    if (vectors.length === texts.length && attributed.bindings.length === vectors.length) {
+      return {
+        vectors,
+        bindings: vectors.map((v, i) => narrowOne(v, attributed.bindings[i]).binding),
+      };
+    }
+    samsDebug.warn('embedding', 'attributed batch length mismatch — attribution discarded', {
+      requested: texts.length,
+      vectors: vectors.length,
+      bindings: attributed.bindings.length,
+    });
+    return { vectors, bindings: vectors.map(() => null) };
+  }
+
+  const vectors = await embedDocumentBatch(provider, texts);
+  return { vectors, bindings: vectors.map(() => null) };
+}
+
+/** One vector's attribution, with the tabled-vocabulary narrowing applied. */
+function narrowOne(vector: Float32Array | null, binding: unknown): AttributedEmbedding {
+  if (vector === null) return { vector: null, binding: null };
+  if (binding === null || binding === undefined) return { vector, binding: null };
+  if (isExecutionBinding(binding)) return { vector, binding };
+  // A binding outside PROFILE_BINDINGS is a provenance claim SAMS never characterized. It is
+  // dropped rather than stored, and warned about with the label withheld — the vocabulary is
+  // closed, so an unexpected value is a defect to investigate, not content to log.
+  samsDebug.warn('embedding', 'untabled execution binding reported — vector left unattributed', {
+    tabled: EXECUTION_BINDINGS.length,
+  });
+  return { vector, binding: null };
+}
+
+/**
  * The in-process model provider, loaded on demand — CP-063 §14.2's explicit rollback mode.
  *
  * ## Why a wrapper rather than a direct construction
@@ -261,6 +351,45 @@ export class InProcessEmbeddingProvider implements EmbeddingProvider {
     const inner = await this.load();
     if (inner === null) return texts.map(() => null);
     return embedDocumentBatch(inner, texts);
+  }
+
+  /**
+   * The binding this provider is currently serving, or null when it is not one SAMS tabled.
+   *
+   * The core fixes the dtype from the device by one rule — `device === 'cpu' ? 'q8' : 'fp16'`
+   * (`write/embedding-core.ts`) — so the device determines the binding. Of the resulting
+   * labels only `cpu/q8` and `webgpu/fp16` are in `PROFILE_BINDINGS`; `dml/fp16` and
+   * `cuda/fp16` are reachable through the core's fallback chain and are **not** tabled.
+   *
+   * **A DML or CUDA vector is therefore recorded as unknown, and that is deliberate.** The
+   * value is known to this process but its corpus semantics were never measured, so storing it
+   * would assert provenance under a vocabulary that does not cover it. Losing a true fact is
+   * the lesser error against recording an uncharacterized one.
+   *
+   * **Limitation, stated rather than glossed:** this reads the provider's active device at the
+   * moment the call returns. It is not the per-call wire fact the broker's attributed calls
+   * carry — the core selects its device once at init, so within a process the reading is
+   * stable, but it is an inference from provider state rather than a property of the request.
+   * This path is §14.2's explicit rollback mode; the production field build does not use it.
+   */
+  private currentBinding(): ExecutionBinding | null {
+    const device = this.activeDevice;
+    if (device === 'cpu') return 'cpu/q8';
+    if (device === 'webgpu') return 'webgpu/fp16';
+    return null;
+  }
+
+  async embedDocumentAttributed(text: string): Promise<AttributedEmbedding> {
+    const vector = await this.embedDocument(text);
+    // Read AFTER the awaited call: `activeDevice` is null until the core's first successful
+    // acquisition, so sampling before the call would report unknown for the very first vector.
+    return { vector, binding: vector === null ? null : this.currentBinding() };
+  }
+
+  async embedDocumentBatchAttributed(texts: string[]): Promise<AttributedEmbeddings> {
+    const vectors = await this.embedDocumentBatch(texts);
+    const binding = this.currentBinding();
+    return { vectors, bindings: vectors.map((v) => (v === null ? null : binding)) };
   }
 }
 

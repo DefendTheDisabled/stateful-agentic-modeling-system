@@ -17,8 +17,11 @@ import type {
   EmbeddingProvider,
   SessionContext,
   InjectionPriority,
+  ExecutionBinding,
 } from '../types.js';
 import { assertActiveEntryType } from '../types.js';
+import { recordVectorAttribution, deleteVectorAttribution } from '../core/schema.js';
+import { embedDocumentAttributed } from './embedding.js';
 import {
   MERGE_COHERENCE_THRESHOLD,
   MERGE_PROTECTION_WINDOW_HOURS,
@@ -314,6 +317,8 @@ export async function updateEntry(
   // If content changed: re-hash, re-embed, handle compact_summary (CP-026)
   let newContentHash: string | null = null;
   let newEmbedding: Float32Array | null = null;
+  // CP-063 §13.1a (I): carried beside the vector from the one call that produced it.
+  let newEmbeddingBinding: ExecutionBinding | null = null;
 
   const contentChanged = input.content !== undefined && input.content !== entry.content;
   if (contentChanged) {
@@ -328,7 +333,9 @@ export async function updateEntry(
 
     // Re-embed BEFORE transaction (HM-02-001)
     if (embeddingProvider) {
-      newEmbedding = await embeddingProvider.embedDocument(input.content!);
+      const attributed = await embedDocumentAttributed(embeddingProvider, input.content!);
+      newEmbedding = attributed.vector;
+      newEmbeddingBinding = attributed.binding;
     }
   }
 
@@ -497,8 +504,17 @@ export async function updateEntry(
           // Delete old, insert new
           db.run(`DELETE FROM vec_state_entries WHERE rowid = ?`, [entry.id]);
           db.run(`INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`, [entry.id, newEmbedding]);
+          // CP-063 §13.1a (I): scalar path. INSERT OR REPLACE on the composite key, so this
+          // rowid's previous attribution is overwritten rather than inherited.
+          recordVectorAttribution(db, 'vec_state_entries', entry.id, newEmbeddingBinding, 'scalar');
         } catch {
           // vec0 may not be available
+        }
+        // The unknown-binding case needs its own removal: the vector was REPLACED but nothing
+        // was written above, so a row surviving from the previous vector would now describe a
+        // vector that no longer exists — and be read as if it described this one.
+        if (newEmbeddingBinding === null) {
+          deleteVectorAttribution(db, 'vec_state_entries', entry.id);
         }
         db.run("UPDATE state_entries SET embedding_status = 'complete' WHERE id = ?", [entry.id]);
       } else {
@@ -508,6 +524,9 @@ export async function updateEntry(
         } catch {
           // vec0 may not be available
         }
+        // CP-063 §13.1a (I): the vector is gone, so its attribution goes with it. Left behind,
+        // it would be inherited by whatever vector the backfill later writes at this rowid.
+        deleteVectorAttribution(db, 'vec_state_entries', entry.id);
         db.run("UPDATE state_entries SET embedding_status = 'pending' WHERE id = ?", [entry.id]);
         samsDebug.warn('write', 'Re-embedding failed — entry queued for backfill', { entryId: input.entry_id });
       }
@@ -655,8 +674,12 @@ export async function supersedeEntry(
   const summarySource = isPassthrough ? 'content_passthrough' : 'extractive';
 
   let newEmbedding: Float32Array | null = null;
+  // CP-063 §13.1a (I): carried beside the vector from the one call that produced it.
+  let newEmbeddingBinding: ExecutionBinding | null = null;
   if (embeddingProvider) {
-    newEmbedding = await embeddingProvider.embedDocument(input.new_content);
+    const attributed = await embedDocumentAttributed(embeddingProvider, input.new_content);
+    newEmbedding = attributed.vector;
+    newEmbeddingBinding = attributed.binding;
   }
 
   const now = new Date().toISOString().replace(/\.\d{3}Z$/, '');
@@ -780,6 +803,9 @@ export async function supersedeEntry(
     if (newEmbedding) {
       try {
         db.run(`INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`, [newId, newEmbedding]);
+        // CP-063 §13.1a (I): scalar path. `newId` is a freshly allocated entry id, so there is
+        // no prior attribution at this rowid to displace.
+        recordVectorAttribution(db, 'vec_state_entries', newId, newEmbeddingBinding, 'scalar');
       } catch { /* vec0 not available */ }
     }
 
@@ -1026,8 +1052,12 @@ export async function mergeEntries(
   const summarySource = isPassthrough ? 'content_passthrough' : 'extractive';
 
   let newEmbedding: Float32Array | null = null;
+  // CP-063 §13.1a (I): carried beside the vector from the one call that produced it.
+  let newEmbeddingBinding: ExecutionBinding | null = null;
   if (embeddingProvider) {
-    newEmbedding = await embeddingProvider.embedDocument(input.content);
+    const attributed = await embedDocumentAttributed(embeddingProvider, input.content);
+    newEmbedding = attributed.vector;
+    newEmbeddingBinding = attributed.binding;
   }
 
   // Build metadata
@@ -1155,6 +1185,9 @@ export async function mergeEntries(
     if (newEmbedding) {
       try {
         db.run(`INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`, [newId, newEmbedding]);
+        // CP-063 §13.1a (I): scalar path. `newId` is a freshly allocated entry id, so there is
+        // no prior attribution at this rowid to displace.
+        recordVectorAttribution(db, 'vec_state_entries', newId, newEmbeddingBinding, 'scalar');
       } catch { /* vec0 not available */ }
     }
 
