@@ -22,12 +22,14 @@
  */
 
 import { describe, expect, test } from 'bun:test';
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { composeProductionBroker } from '../../src/embedding/broker/production.js';
+import { resolveModelsRoot } from '../../src/embedding/broker/constants.js';
 import type { ExecutionProvider } from '../../src/embedding/broker/execution-profile.js';
 import {
   createEmbeddingProvider,
@@ -120,6 +122,48 @@ describe('CP-063 Phase D — the client restates the worker profile facts exactl
 });
 
 /* ------------------------------------------------------------------------- */
+/* Fixture — a guaranteed-empty model cache, for the "first run" refusal      */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Force `resolveModelsRoot()` to resolve under a fixture-owned, guaranteed-empty directory for
+ * the duration of `run`.
+ *
+ * `resolveModelsRoot()` (`constants.ts`) reads `XDG_CACHE_HOME` fresh on every call, and this
+ * suite's isolation harness gives the whole test PROCESS one `XDG_CACHE_HOME` for its entire
+ * run. That is fine while this file runs alone, but `embedding-broker-parity.test.ts` runs a
+ * real worker that downloads the model closure into that SAME shared cache — after which every
+ * arm below expecting `model_artifacts_absent` would find artifacts and get `ok: true`
+ * instead, for a reason entirely outside the code under test rather than a property of it.
+ * Pointing `XDG_CACHE_HOME` at a directory this fixture owns and empties makes the refusal a
+ * consequence of construction rather than of run order.
+ *
+ * Restores `XDG_CACHE_HOME` to its exact prior value afterward — including the "was unset"
+ * case, via `delete` rather than assigning `undefined` or `""` — and removes the fixture
+ * directory. The directory is created directly under the OS temp root via `mkdtempSync`; it is
+ * never the shared isolation root, the repository, or `.state\`.
+ */
+function withEmptyModelCache<T>(run: () => T): T {
+  const previousXdgCacheHome = process.env.XDG_CACHE_HOME;
+  const emptyCacheRoot = mkdtempSync(join(tmpdir(), 'sams-empty-model-cache-'));
+  process.env.XDG_CACHE_HOME = emptyCacheRoot;
+  try {
+    // Prove the redirection actually took effect before trusting anything downstream of it —
+    // an arm that silently kept reading the shared cache would pass for the wrong reason,
+    // precisely the defect class this file's own calibration arms exist to prevent.
+    expect(resolveModelsRoot().startsWith(emptyCacheRoot)).toBe(true);
+    return run();
+  } finally {
+    if (previousXdgCacheHome === undefined) {
+      delete process.env.XDG_CACHE_HOME;
+    } else {
+      process.env.XDG_CACHE_HOME = previousXdgCacheHome;
+    }
+    rmSync(emptyCacheRoot, { recursive: true, force: true });
+  }
+}
+
+/* ------------------------------------------------------------------------- */
 /* 2 — composition is total                                                   */
 /* ------------------------------------------------------------------------- */
 
@@ -140,27 +184,35 @@ describe('CP-063 Phase D — composeProductionBroker is total', () => {
   test('CONFUSABLE POSITIVE — a tabled provider refuses for a DIFFERENT, later reason', () => {
     // Without this, the arm above is satisfied by a function that refuses everything.
     //
-    // **The expected reason is pinned, and it is deterministic under this harness rather than
-    // merely likely.** `tests/isolation/harness.ts` gives every run a fresh `XDG_CACHE_HOME`
-    // (measured: `…/sams-test-runs/run-XXXXXX/xdg-cache`), so the 137 MB model closure is
-    // never present and `closureDigest`'s `readFileSync` always fails. An earlier draft of
-    // this arm branched on `result.ok` to be "environment-tolerant"; that made the interesting
-    // half unreachable and the arm green without executing it — the exact defect class this
-    // file's calibration arms exist to prevent. Pinning the reachable branch is stronger than
-    // tolerating both.
+    // **The expected reason is pinned, and it is forced by construction rather than merely
+    // likely.** An earlier revision of this arm relied on `tests/isolation/harness.ts` giving
+    // the whole test PROCESS one fresh `XDG_CACHE_HOME` for its run, reasoning that the 137 MB
+    // model closure would therefore never be present. That held only while this file ran
+    // alone: `embedding-broker-parity.test.ts` runs a real worker that downloads the closure
+    // into that SAME shared cache, and once it has, `closureDigest`'s `readFileSync` starts
+    // succeeding here too — a pass/fail outcome that depended on run order rather than on the
+    // code under test. `withEmptyModelCache` below removes that dependency by giving this arm
+    // a cache root nothing has ever written to.
+    //
+    // A still-earlier draft of this arm branched on `result.ok` to be "environment-tolerant";
+    // that made the interesting half unreachable and the arm green without executing it — the
+    // exact defect class this file's calibration arms exist to prevent. Pinning the reachable
+    // branch is stronger than tolerating both.
     //
     // It also pins something that matters in production: this is the FIRST-RUN state on every
     // fresh installation, and the path that must fall back rather than fail.
-    const result = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 300_000 });
+    withEmptyModelCache(() => {
+      const result = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 300_000 });
 
-    expect(result.ok).toBe(false);
-    if (!result.ok) {
-      // The discrimination: `cpu` got PAST the provider gate and failed later. Same function,
-      // same call shape, different reason — which is what makes the arm above about the
-      // provider rather than about refusal in general.
-      expect(result.reason).not.toBe('untabled_provider');
-      expect(result.reason).toBe('model_artifacts_absent');
-    }
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        // The discrimination: `cpu` got PAST the provider gate and failed later. Same function,
+        // same call shape, different reason — which is what makes the arm above about the
+        // provider rather than about refusal in general.
+        expect(result.reason).not.toBe('untabled_provider');
+        expect(result.reason).toBe('model_artifacts_absent');
+      }
+    });
   });
 });
 
@@ -187,15 +239,17 @@ describe('CP-063 §14.2 — the flag selects the broker or the rollback provider
   });
 
   test('ENABLED but uncomposable DEGRADES — DD-09, no automatic fallback', () => {
-    // Under this harness composition always refuses `model_artifacts_absent` (measured — see
-    // the confusable-positive arm above), so this is the reachable enabled branch.
+    // Forced, not merely likely — see `withEmptyModelCache` and the confusable-positive arm
+    // above for why relying on this process's ambient `XDG_CACHE_HOME` is not enough once
+    // `embedding-broker-parity.test.ts` has populated the shared cache.
     //
     // **An earlier draft of this arm was `if (pair !== null) { …assert… }` and was VACUOUS** —
     // the body never ran because the refusal made `pair` null on every run. It is recorded
     // rather than quietly rewritten, because the cause is instructive: the conditional was
     // added for "environment tolerance", and tolerating both branches is precisely how an
     // assertion stops discriminating.
-    const pair = createEmbeddingProvider({ ...SELECTION, embedding_broker_enabled: true });
+    const pair = withEmptyModelCache(() =>
+      createEmbeddingProvider({ ...SELECTION, embedding_broker_enabled: true }));
 
     expect(pair.foreground).toBeInstanceOf(UnavailableEmbeddingProvider);
     // The load-bearing negative: an automatic fallback would put ORT in a host that asked not
@@ -206,8 +260,11 @@ describe('CP-063 §14.2 — the flag selects the broker or the rollback provider
 
   test('the two configs reach DIFFERENT providers — the flag is genuinely read', () => {
     // Without this pair, both arms above are satisfied by a factory that ignored its input.
+    // `enabled` needs the same forced-empty cache as the arms above; `disabled` never reaches
+    // `composeProductionBroker` and needs no isolation.
     const disabled = createEmbeddingProvider({ ...SELECTION, embedding_broker_enabled: false });
-    const enabled = createEmbeddingProvider({ ...SELECTION, embedding_broker_enabled: true });
+    const enabled = withEmptyModelCache(() =>
+      createEmbeddingProvider({ ...SELECTION, embedding_broker_enabled: true }));
 
     expect(disabled.foreground).toBeInstanceOf(InProcessEmbeddingProvider);
     expect(enabled.foreground).toBeInstanceOf(UnavailableEmbeddingProvider);
