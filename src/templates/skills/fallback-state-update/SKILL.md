@@ -137,11 +137,11 @@ Without commits:
 
 ## Timestamps
 
-All timestamps use **CST (UTC-06:00)**. Use verifiable sources.
+Timestamps follow `/sub-datetime-protocol` — taken verbatim from verifiable sources, carrying the machine's own UTC offset.
 
 | Data Available | Format | Example |
 |---------------|--------|---------|
-| Full datetime | `YYYY-MM-DDTHH:MM` | `2026-01-05T14:30` |
+| Full datetime | `YYYY-MM-DDTHH:MM±hh:mm` | `2026-08-22T14:30-05:00` |
 | Date only | `YYYY-MM-DD` | `2026-01-05` |
 
 Use system clock for current time. Git commit timestamps for past events.
