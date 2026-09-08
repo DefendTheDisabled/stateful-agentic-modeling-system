@@ -1,7 +1,7 @@
 ---
 description: SAMS state management agent. Receives state data from other agents, reasons about state evolution, and executes writes.
 mode: subagent
-model: openai/gpt-5.5
+model: openai/gpt-5.6-terra
 variant: high
 temperature: 0.3
 permission:

@@ -23,8 +23,8 @@ function read(path: string): string {
 }
 
 /** Parity compares bodies BELOW the frontmatter block (CP-068 C-18): `installTemplates`
- *  preserves agent frontmatter, and the deployed `state-manager.md` `model:` line differs
- *  by design, so whole-file equality would report an intentional difference as drift. */
+ *  preserves agent frontmatter, so the deployed `state-manager.md` `model:` line MAY differ
+ *  by design, and whole-file equality would report that intentional difference as drift. */
 function body(content: string): string {
   const match = /^---\n[\s\S]*?\n---\n/u.exec(content);
   return match ? content.slice(match[0].length) : content;
@@ -113,8 +113,12 @@ describe('CP-068 T-11 propagation manifest parity', () => {
       }
     }
 
-    // The one intentional frontmatter difference, preserved rather than flattened.
-    expect(read(ASSETS[2]!.source!)).toContain('model: openai/gpt-5.5');
+    // The frontmatter field installTemplates preserves rather than flattens. Source and deployed
+    // agree here -- the shipped recommended default is what is currently deployed -- but they MAY
+    // diverge whenever a user sets a local model, which is the point of preserving it. The
+    // preservation mechanism is covered in tests/plugin/installer.test.ts against a synthetic
+    // value, so it does not depend on these two staying equal or staying different.
+    expect(read(ASSETS[2]!.source!)).toContain('model: openai/gpt-5.6-terra');
     expect(read(ASSETS[2]!.deployed!)).toContain('model: openai/gpt-5.6-terra');
   });
 });
