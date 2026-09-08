@@ -100,12 +100,17 @@ describe('CP-060 post-success active-skill cleanup', () => {
     }
   });
 
-  test('state-manager managed bodies match except the intentional deployed model and route new work correctly', () => {
+  test('state-manager managed bodies match, all three carry the recommended default, and new work routes correctly', () => {
     const copies = STATE_MANAGER_PATHS.map(path => readFileSync(path, 'utf8'));
+    // Bodies are compared independently of the model line: a deployed copy MAY diverge,
+    // because PRESERVED_FRONTMATTER_FIELDS keeps a user's local model choice across installs.
+    // That preservation mechanism is covered by tests/plugin/installer.test.ts (synthetic
+    // 'user/custom-state-manager'), not by these values -- so the three agreeing here is the
+    // ordinary case (canonical default == what is deployed), not a loss of coverage.
     expect(withoutModelLine(copies[1]!)).toBe(withoutModelLine(copies[0]!));
     expect(withoutModelLine(copies[2]!)).toBe(withoutModelLine(copies[0]!));
-    expect(copies[0]).toContain('model: openai/gpt-5.5');
-    expect(copies[1]).toContain('model: openai/gpt-5.5');
+    expect(copies[0]).toContain('model: openai/gpt-5.6-terra');
+    expect(copies[1]).toContain('model: openai/gpt-5.6-terra');
     expect(copies[2]).toContain('model: openai/gpt-5.6-terra');
     for (const content of copies) {
       // CP-068 C-13 / change 6: the CP-060 cutover subsection is gone; only the two
