@@ -60,7 +60,7 @@
  * caller *cannot* smuggle a detail through it without a type error.
  */
 
-import { clearUnavailable, enterUnavailable, type UnavailableDetail } from '../../core/embedding-health.js';
+import { clearUnavailable, enterUnavailable, type EnterUnavailableResult, type UnavailableDetail } from '../../core/embedding-health.js';
 import type { EmbeddingBrokerReason, EmbeddingUnavailableReason } from '../../types.js';
 
 import type { FailureReason } from './protocol.js';
@@ -178,14 +178,14 @@ export interface RealmAvailabilityHooks {
     token: number,
     generation: number,
     detail?: UnavailableDetail,
-  ): void;
+  ): EnterUnavailableResult;
   clearUnavailable(token: number, generation: number): boolean;
 }
 
 /** The real CP-062 realm condition. */
 export const CORE_REALM_HOOKS: RealmAvailabilityHooks = {
   enterUnavailable: (reason, token, generation, detail) => {
-    enterUnavailable(reason, token, generation, detail);
+    return enterUnavailable(reason, token, generation, detail);
   },
   clearUnavailable: (token, generation) => clearUnavailable(token, generation),
 };
@@ -203,7 +203,8 @@ let nextMirrorGeneration = 1;
  * condition, subsequent failures are absorbed, and the first success clears it. Two mechanisms
  * enforce that rather than one, deliberately — `enterUnavailable`'s own repeat guard refuses a
  * second entry while a non-terminal condition is live, and the `episode` field below stops
- * this mirror from re-entering or from clearing an episode it does not own.
+ * this mirror from re-entering. A mirror records an episode only when the realm
+ * accepts its entry, and retains it until its matching clear succeeds.
  *
  * ## Why the clear is keyed
  *
@@ -216,7 +217,7 @@ let nextMirrorGeneration = 1;
  * It never clears `terminal_device_loss` — `clearUnavailable` refuses terminal, and that
  * refusal is CP-062's, not restated here. And a broker success is **not** evidence that a
  * CP-062 in-realm stall has settled, so a success whose clear is refused leaves the condition
- * exactly as it was and simply retires this mirror's episode.
+ * exactly as it was and keeps this mirror's episode for a later successful clear attempt.
  */
 export class BrokerRealmMirror {
   private readonly hooks: RealmAvailabilityHooks;
@@ -235,10 +236,12 @@ export class BrokerRealmMirror {
   private onFailure(reason: AvailabilityReason): void {
     if (this.episode !== null) return;
     const token = this.nextEpisode++;
-    this.episode = token;
-    this.hooks.enterUnavailable(brokerRealmReason(reason), token, this.generation, {
+    const entered = this.hooks.enterUnavailable(brokerRealmReason(reason), token, this.generation, {
       brokerReason: asEmbeddingBrokerReason(reason),
     });
+    if (entered.transition === 'entered' || entered.transition === 'escalated') {
+      this.episode = token;
+    }
   }
 
   /**
@@ -249,8 +252,7 @@ export class BrokerRealmMirror {
   recordSuccess(): void {
     const token = this.episode;
     if (token === null) return;
-    this.episode = null;
-    this.hooks.clearUnavailable(token, this.generation);
+    if (this.hooks.clearUnavailable(token, this.generation)) this.episode = null;
   }
 
   /** Test/teardown seam: stop mirroring without disturbing the realm condition. */

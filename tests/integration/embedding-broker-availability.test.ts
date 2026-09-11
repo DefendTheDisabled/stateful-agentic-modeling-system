@@ -679,7 +679,7 @@ describe('CP-063 §9.1 item 20 — the seam writes nothing', () => {
       join(PACKAGE_ROOT, 'src', 'embedding', 'broker', 'availability.ts'), 'utf8');
     const imports = [...source.matchAll(/^\s*import\s.*$/gmu)].map((m) => m[0].trim());
     expect(imports).toEqual([
-      "import { clearUnavailable, enterUnavailable, type UnavailableDetail } from '../../core/embedding-health.js';",
+      "import { clearUnavailable, enterUnavailable, type EnterUnavailableResult, type UnavailableDetail } from '../../core/embedding-health.js';",
       "import type { EmbeddingBrokerReason, EmbeddingUnavailableReason } from '../../types.js';",
       "import type { FailureReason } from './protocol.js';",
     ]);
@@ -1050,7 +1050,10 @@ describe('CP-063 B3 — broker availability reaches CP-062 realm readers', () =>
       entered,
       get cleared() { return state.cleared; },
       hooks: {
-        enterUnavailable: (reason) => { entered.push(reason); },
+        enterUnavailable: (reason) => {
+          entered.push(reason);
+          return { transition: 'entered', episodeEpoch: entered.length, toastClaimed: true };
+        },
         clearUnavailable: () => { state.cleared += 1; return true; },
       },
     } as { hooks: RealmAvailabilityHooks; entered: string[]; cleared: number };
@@ -1145,5 +1148,69 @@ describe('CP-063 B3 — broker availability reaches CP-062 realm readers', () =>
     // after the façade it belonged to was gone.
     seam.emit('worker_failed');
     expect(observed.entered).toEqual(['broker_unavailable']);
+  });
+
+  test('D-6 an unchanged mirror owns no episode and can enter after the owner clears', () => {
+    let epoch = 0;
+    let current: { token: number; generation: number } | null = null;
+    const transitions: string[] = [];
+    let clearCalls = 0;
+    const hooks: RealmAvailabilityHooks = {
+      enterUnavailable: (_reason, token, generation) => {
+        if (current !== null) {
+          transitions.push('unchanged');
+          return { transition: 'unchanged', episodeEpoch: epoch, toastClaimed: false };
+        }
+        current = { token, generation };
+        epoch += 1;
+        transitions.push('entered');
+        return { transition: 'entered', episodeEpoch: epoch, toastClaimed: true };
+      },
+      clearUnavailable: (token, generation) => {
+        clearCalls += 1;
+        if (current?.token !== token || current.generation !== generation) return false;
+        current = null;
+        return true;
+      },
+    };
+
+    const seamA = new AvailabilitySeam();
+    const seamB = new AvailabilitySeam();
+    const mirrorA = new BrokerRealmMirror(seamA, hooks);
+    const mirrorB = new BrokerRealmMirror(seamB, hooks);
+
+    seamA.emit('unreachable');       // accepted; A owns the realm condition
+    seamB.emit('worker_failed');     // unchanged; B must not invent ownership
+    mirrorB.recordSuccess();         // no owned episode, so no attempted clear
+    expect(clearCalls).toBe(0);
+
+    mirrorA.recordSuccess();         // the real owner clears
+    seamB.emit('worker_failed');     // B must now be able to enter
+    expect(transitions).toEqual(['entered', 'unchanged', 'entered']);
+    expect(current).not.toBeNull();
+
+    mirrorA.detach();
+    mirrorB.detach();
+  });
+
+  test('D-6 a failed clear retains the accepted episode for the next success', () => {
+    const seam = new AvailabilitySeam();
+    let clearCalls = 0;
+    const hooks: RealmAvailabilityHooks = {
+      enterUnavailable: () => ({ transition: 'entered', episodeEpoch: 1, toastClaimed: true }),
+      clearUnavailable: () => {
+        clearCalls += 1;
+        return clearCalls === 2;
+      },
+    };
+    const mirror = new BrokerRealmMirror(seam, hooks);
+
+    seam.emit('unreachable');
+    mirror.recordSuccess();
+    mirror.recordSuccess();
+    expect(clearCalls).toBe(2);
+    mirror.recordSuccess();
+    expect(clearCalls).toBe(2);
+    mirror.detach();
   });
 });
