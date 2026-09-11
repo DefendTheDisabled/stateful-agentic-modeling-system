@@ -321,15 +321,39 @@ describe('CP-063 §4.3 — discovery is read-record then PROBE', () => {
     const { fn, calls } = probeReturning(HEALTHY);
     const r = await discover(dir, fn);
     expect(r.status).toBe('no_supervisor');
+    expect(r.reconnectsUsed).toBe(0);
     // Nothing was probed: there was no endpoint to probe.
     expect(calls.length).toBe(0);
   });
 
   test('unusable records are `records_unusable`, distinct from a cold start', async () => {
     writeFileSync(join(dir, TOKEN_FILE), 'not json', 'utf8');
-    const { fn } = probeReturning(HEALTHY);
-    const r = await discover(dir, fn);
+    let recordReads = 0;
+    const { fn, calls } = probeReturning(HEALTHY);
+    const r = await discover(dir, fn, () => { recordReads += 1; return true; });
     expect(r.status).toBe('records_unusable');
+    expect(r.reconnectsUsed).toBe(1);
+    expect(calls).toHaveLength(0);
+    // Token + endpoint on each of two paired reads. This proves the retry ran;
+    // the returned status alone is identical to the pre-fix behavior.
+    expect(recordReads).toBe(4);
+  });
+
+  test('DISCRIMINATING: a torn pair heals on the one fresh reread and connects', async () => {
+    rmSync(join(dir, ENDPOINT_FILE), { force: true });
+    const { fn, calls } = probeReturning(HEALTHY);
+
+    // `discover` performs the first synchronous paired read before its first
+    // await. Publish the missing half while that malformed result is queued for
+    // continuation; only a real fresh reread can observe it.
+    const pending = discover(dir, fn);
+    writeEndpoint(dir, 'healed-endpoint');
+    const r = await pending;
+
+    expect(r.status).toBe('connected');
+    expect(r.reconnectsUsed).toBe(1);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.endpoint).toBe('healed-endpoint');
   });
 
   test('one transient unreachable is retried, and then connects', async () => {
@@ -408,6 +432,24 @@ describe('CP-063 §4.3 — discovery is read-record then PROBE', () => {
     };
     const r = await discover(dir, fn);
     expect(r.status).toBe('records_unusable');
+  });
+
+  test('a torn-first then absent reread spends the budget and cannot authorize election', async () => {
+    let probes = 0;
+    const fn = async (): Promise<ProbeOutcome> => {
+      probes += 1;
+      return HEALTHY;
+    };
+
+    // First synchronous read is torn. Remove the surviving half before the
+    // fresh reread: only D-2 reaches no_supervisor with budget already spent.
+    rmSync(join(dir, ENDPOINT_FILE), { force: true });
+    const pending = discover(dir, fn);
+    rmSync(join(dir, TOKEN_FILE), { force: true });
+    const r = await pending;
+    expect(r.status).toBe('no_supervisor');
+    expect(r.reconnectsUsed).toBe(1);
+    expect(probes).toBe(0);
   });
 
   test('a proven but NOT-READY peer is ordinary unavailability, never repair-eligible', async () => {

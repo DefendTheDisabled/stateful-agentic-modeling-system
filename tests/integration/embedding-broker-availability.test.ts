@@ -3,7 +3,7 @@
  *
  * Authored: Partner-Opus 2026-09-02 (CP-063 Rev 34 + Rev 35/36 dispositions, Stage-A pass 4).
  *
- * §9.1 item 20: *"every non-`ok` outcome — including the new `model_unavailable`, every other
+ * §9.1 item 20: every completed non-`ok` broker outcome — including `model_unavailable`, every other
  * §4.6 reason, connection failure, and a refused profile — emits exactly one typed
  * broker-private availability event. A successful embedding emits none. Assert
  * `availability.ts` and the client/provider façade import no CP-062 health singleton and
@@ -42,9 +42,9 @@
  *   bun run test -- tests/integration/embedding-broker-availability.test.ts
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { createServer, connect, type Server, type Socket } from 'node:net';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -59,10 +59,17 @@ import {
 } from '../../src/embedding/broker/availability.js';
 import {
   FROZEN_INSTRUCTION_TEXTS,
+  getEmbeddingAvailability,
+  resetEmbeddingHealthForTests,
   selectInstructionText,
 } from '../../src/core/embedding-health.js';
 import { embeddingRecoveryClass } from '../../src/types.js';
-import { BrokerClient } from '../../src/embedding/broker/client.js';
+import {
+  BrokerClient,
+  FOREGROUND_ESTABLISHMENT_PATIENCE_MS,
+  type AutoStartConfig,
+  type AutoStartOutcome,
+} from '../../src/embedding/broker/client.js';
 import { buildComparedCore, type ComparedCore } from '../../src/embedding/broker/execution-profile.js';
 import { writeEndpoint, writeToken } from '../../src/embedding/broker/failure-record.js';
 import { freshEndpointName } from '../../src/embedding/broker/election.js';
@@ -77,6 +84,7 @@ import {
   encodeFailureHeader,
   encodeHandshakeServerProof,
   encodeHealthObject,
+  encodeSupervisorBusy,
   encodeSuccessHeader,
   encodeVectorPayload,
   encodeWorkerRelease,
@@ -134,6 +142,7 @@ const openSockets: Socket[] = [];
 const openServers: Server[] = [];
 
 beforeAll(() => { root = mkdtempSync(join(tmpdir(), 'cp063-avail-')); });
+afterEach(() => { resetEmbeddingHealthForTests(); });
 afterAll(async () => {
   for (const s of openSockets) { try { s.destroy(); } catch { /* gone */ } }
   for (const s of openServers) await new Promise<void>((r) => { s.close(() => { r(); }); });
@@ -143,16 +152,23 @@ afterAll(async () => {
 /* A server that completes the real handshake, then answers as instructed      */
 /* ------------------------------------------------------------------------- */
 
+interface ProvingHealth {
+  state: 'starting' | 'ready' | 'draining';
+  executionProfile: ComparedCore | null;
+  protocolVersion?: string;
+  buildIdentity?: string;
+}
+
 interface ProvingServerOptions {
   /** What to answer a request with. `null` answers with a success frame. */
   readonly answer: FailureReason | null;
   /** Health published at flight 4. Defaults to a ready, matching-profile object. */
-  readonly health?: {
-    state: 'starting' | 'ready' | 'draining';
-    executionProfile: ComparedCore | null;
-    protocolVersion?: string;
-    buildIdentity?: string;
-  };
+  readonly health?: ProvingHealth | (() => ProvingHealth);
+  /** Delay flight 4 without delaying the proof flights. */
+  readonly healthDelayMs?: number;
+  /** Refuse at the real pre-handshake capacity seam. */
+  readonly busy?: boolean;
+  readonly onHealthSent?: () => void;
 }
 
 interface ProvingServer {
@@ -165,6 +181,8 @@ interface ProvingServer {
   readonly connectionsSeen: () => number;
   /** Handshakes that completed all four §4.4 flights. */
   readonly handshakesSeen: () => number;
+  readonly healthFramesSent: () => number;
+  readonly republish: () => void;
 }
 
 async function startProvingServer(name: string, options: ProvingServerOptions): Promise<ProvingServer> {
@@ -179,9 +197,14 @@ async function startProvingServer(name: string, options: ProvingServerOptions): 
   let requests = 0;
   let connections = 0;
   let handshakes = 0;
+  let healthFrames = 0;
 
   const server = createServer((socket) => {
     connections += 1;
+    if (options.busy === true) {
+      socket.end(encodeResponseFrame(encodeSupervisorBusy()));
+      return;
+    }
     const reader = new FrameReader('request');
     let nonceC: string | null = null;
     let nonceS: string | null = null;
@@ -216,25 +239,33 @@ async function startProvingServer(name: string, options: ProvingServerOptions): 
           }
           admitted = true;
           handshakes += 1;
-          const h = options.health ?? { state: 'ready' as const, executionProfile: PROFILE };
-          socket.write(encodeResponseFrame(encodeHealthObject({
-            protocolVersion: h.protocolVersion ?? PROTOCOL_VERSION,
-            buildIdentity: h.buildIdentity ?? 'sams-test',
-            singletonScope: null,
-            workerGeneration: GENERATION,
-            state: h.state,
-            executionProfile: h.executionProfile,
-            // DERIVED from `state`, never supplied by an arm. §4.4 requires `runtimeFacts`
-            // non-null exactly when `state` is `ready`, and null otherwise — `protocol.ts:680`
-            // and `:683` enforce it in BOTH directions. An earlier version of this server
-            // published `null` unconditionally, so every `ready` arm was rejected as malformed
-            // health and surfaced as `unreachable`; the one arm that passed was the `draining`
-            // one, where null is correct. Deriving it here makes the invariant unbreakable by
-            // an arm rather than a rule each arm has to remember.
-            runtimeFacts: h.state === 'ready'
-              ? { nativeInferenceBuild: { resolution: 'manifest_resolved' } }
-              : null,
-          })));
+          const configured = typeof options.health === 'function'
+            ? options.health()
+            : options.health;
+          const h = configured ?? { state: 'ready' as const, executionProfile: PROFILE };
+          const sendHealth = (): void => {
+            if (socket.destroyed) return;
+            socket.write(encodeResponseFrame(encodeHealthObject({
+              protocolVersion: h.protocolVersion ?? PROTOCOL_VERSION,
+              buildIdentity: h.buildIdentity ?? 'sams-test',
+              singletonScope: null,
+              workerGeneration: GENERATION,
+              state: h.state,
+              executionProfile: h.executionProfile,
+              // DERIVED from `state`, never supplied by an arm. §4.4 requires `runtimeFacts`
+              // non-null exactly when `state` is `ready`, and null otherwise.
+              runtimeFacts: h.state === 'ready'
+                ? { nativeInferenceBuild: { resolution: 'manifest_resolved' } }
+                : null,
+            })));
+            healthFrames += 1;
+            options.onHealthSent?.();
+          };
+          if ((options.healthDelayMs ?? 0) > 0) {
+            setTimeout(sendHealth, options.healthDelayMs);
+          } else {
+            sendHealth();
+          }
           continue;
         }
 
@@ -263,12 +294,34 @@ async function startProvingServer(name: string, options: ProvingServerOptions): 
     requestsSeen: () => requests,
     connectionsSeen: () => connections,
     handshakesSeen: () => handshakes,
+    healthFramesSent: () => healthFrames,
+    republish: () => {
+      writeToken(dir, token);
+      writeEndpoint(dir, endpoint);
+    },
   };
 }
 
-function makeClient(dir: string, seam: AvailabilitySeam, expected: ComparedCore = PROFILE): BrokerClient {
+interface MakeClientOptions {
+  readonly handshakeTimeoutMs?: number;
+  readonly autoStart?: AutoStartConfig;
+  readonly onElection?: () => void;
+  readonly electionOutcome?: () => AutoStartOutcome;
+  readonly onRepair?: () => void;
+}
+
+function makeClient(
+  dir: string,
+  seam: AvailabilitySeam,
+  expected: ComparedCore = PROFILE,
+  options: MakeClientOptions = {},
+): BrokerClient {
   return new BrokerClient(
-    { runtimeDirectory: dir, expectedProfile: expected, handshakeTimeoutMs: 2_000 },
+    {
+      runtimeDirectory: dir,
+      expectedProfile: expected,
+      handshakeTimeoutMs: options.handshakeTimeoutMs ?? 2_000,
+    },
     {
       connect: (endpoint) => new Promise((resolve, reject) => {
         const socket = connect(endpoint);
@@ -280,8 +333,35 @@ function makeClient(dir: string, seam: AvailabilitySeam, expected: ComparedCore 
       availability: seam,
       pid: process.pid,
       startTime: '1',
+      ...(options.autoStart === undefined ? {} : {
+        autoStart: options.autoStart,
+        electOverride: async () => {
+          options.onElection?.();
+          return options.electionOutcome?.()
+            ?? { status: 'failed' as const, detail: 'test must not elect' };
+        },
+        repairOverride: async () => {
+          options.onRepair?.();
+          return { status: 'not_repaired' as const, reason: 'test must not repair' };
+        },
+      }),
     },
   );
+}
+
+function waitingConfig(overrides: Partial<AutoStartConfig> = {}): AutoStartConfig {
+  return {
+    supervisorEntry: join(root, 'UNUSED-supervisor-main.ts'),
+    workerEntry: join(root, 'UNUSED-worker.ts'),
+    cacheRoot: join(root, 'UNUSED-cache'),
+    buildIdentity: 'cp063-rev51-test',
+    executionProvider: 'cpu',
+    lockWaitMs: 100,
+    startWaitMs: 600,
+    startPollMs: 20,
+    failureBound: { threshold: 5, windowMs: 600_000, cooldownMs: 300_000 },
+    ...overrides,
+  };
 }
 
 function collect(seam: AvailabilitySeam): AvailabilityUpdate[] {
@@ -294,7 +374,7 @@ function collect(seam: AvailabilitySeam): AvailabilityUpdate[] {
 /* Every §4.6 reason, exactly once                                            */
 /* ------------------------------------------------------------------------- */
 
-describe('CP-063 §9.1 item 20 — every non-ok outcome emits exactly one typed event', () => {
+describe('CP-063 §9.1 item 20 — completed non-ok broker outcomes emit exactly one typed event', () => {
   test('the reason vocabulary under test is §4.6\'s COMPLETE set, not a sample', () => {
     // Enumerated from the source of truth rather than hand-listed, so a reason added to §4.6
     // without an arm here fails this test instead of being silently untested.
@@ -466,7 +546,7 @@ describe('CP-063 §9.1 item 20 — the two conditions that never reach the wire'
     await client.close();
   });
 
-  test('a proven but NOT-READY peer → `unavailable`, and it is not repair-eligible', async () => {
+  test('a proven DRAINING peer → `unavailable` immediately and is not repair-eligible', async () => {
     // §4.11.4: a mutually proven responsive endpoint is not repaired. The client therefore
     // reports `unavailable` rather than a proof failure.
     const server = await startProvingServer('not-ready', {
@@ -475,13 +555,270 @@ describe('CP-063 §9.1 item 20 — the two conditions that never reach the wire'
     });
     const seam = new AvailabilitySeam();
     const events = collect(seam);
-    const client = makeClient(server.dir, seam);
+    let repairs = 0;
+    let elections = 0;
+    const client = makeClient(server.dir, seam, PROFILE, {
+      autoStart: waitingConfig({ startWaitMs: 1_500 }),
+      onRepair: () => { repairs += 1; },
+      onElection: () => { elections += 1; },
+    });
 
+    const started = Date.now();
     expect(await client.embed({ kind: 'query', texts: ['q'], serviceClass: 'foreground' })).toEqual([null]);
+    const elapsed = Date.now() - started;
+    // Draining reaches repair triage and is refused there; it must never enter
+    // the start wait that only `starting` health owns.
+    expect(elapsed).toBeLessThan(1_000);
+    expect({ repairs, elections }).toEqual({ repairs: 1, elections: 0 });
     expect(events.map((e) => e.reason)).toEqual(['unavailable']);
     expect(server.requestsSeen()).toBe(0);
     await client.close();
   });
+
+  test('a non-electing client waits through STARTING and connects when it becomes ready', async () => {
+    let healthRead = 0;
+    const server = await startProvingServer('starting-then-ready', {
+      answer: null,
+      health: () => (++healthRead === 1
+        ? { state: 'starting', executionProfile: null }
+        : { state: 'ready', executionProfile: PROFILE }),
+    });
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    let repairs = 0;
+    let elections = 0;
+    const client = makeClient(server.dir, seam, PROFILE, {
+      autoStart: waitingConfig(),
+      onRepair: () => { repairs += 1; },
+      onElection: () => { elections += 1; },
+    });
+
+    const vectors = await client.embed({ kind: 'query', texts: ['q'], serviceClass: 'foreground' });
+    expect(vectors[0]).not.toBeNull();
+    expect({
+      connections: server.connectionsSeen(),
+      handshakes: server.handshakesSeen(),
+      healthFrames: server.healthFramesSent(),
+      requests: server.requestsSeen(),
+      repairs,
+      elections,
+    }).toEqual({ connections: 2, handshakes: 2, healthFrames: 2, requests: 1, repairs: 0, elections: 0 });
+    expect(events).toEqual([]);
+    await client.close();
+  });
+
+  test('initial endpoint_busy enters the bounded wait without repair or election', async () => {
+    const server = await startProvingServer('initial-busy', { answer: null, busy: true });
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    let repairs = 0;
+    let elections = 0;
+    const client = makeClient(server.dir, seam, PROFILE, {
+      autoStart: waitingConfig({ startWaitMs: 150, startPollMs: 10 }),
+      onRepair: () => { repairs += 1; },
+      onElection: () => { elections += 1; },
+    });
+
+    const started = Date.now();
+    const vectors = await client.embed({ kind: 'query', texts: ['q'], serviceClass: 'foreground' });
+    const elapsed = Date.now() - started;
+    expect(vectors).toEqual([null]);
+    expect(elapsed).toBeGreaterThanOrEqual(150);
+    expect(server.connectionsSeen()).toBeGreaterThan(2);
+    expect(server.handshakesSeen()).toBe(0);
+    expect({ repairs, elections }).toEqual({ repairs: 0, elections: 0 });
+    expect(events).toEqual([{ reason: 'unavailable' }]);
+    await client.close();
+  });
+
+  test('a live STARTING peer that disappears ends the wait immediately for a non-elector', async () => {
+    let removed = false;
+    const server = await startProvingServer('starting-regresses-absent', {
+      answer: null,
+      health: { state: 'starting', executionProfile: null },
+      onHealthSent: () => {
+        if (removed) return;
+        removed = true;
+        rmSync(join(server.dir, 'token'), { force: true });
+        rmSync(join(server.dir, 'endpoint'), { force: true });
+      },
+    });
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    let repairs = 0;
+    let elections = 0;
+    const client = makeClient(server.dir, seam, PROFILE, {
+      autoStart: waitingConfig({ startWaitMs: 1_500 }),
+      onRepair: () => { repairs += 1; },
+      onElection: () => { elections += 1; },
+    });
+
+    const started = Date.now();
+    const vectors = await client.embed({ kind: 'query', texts: ['q'], serviceClass: 'foreground' });
+    const elapsed = Date.now() - started;
+    expect(vectors).toEqual([null]);
+    expect(elapsed).toBeLessThan(1_000);
+    expect({ connections: server.connectionsSeen(), handshakes: server.handshakesSeen() })
+      .toEqual({ connections: 1, handshakes: 1 });
+    expect({ repairs, elections }).toEqual({ repairs: 0, elections: 0 });
+    expect(events).toEqual([{ reason: 'unreachable' }]);
+    await client.close();
+  });
+
+  test('an elector also stops immediately when its proven STARTING peer disappears', async () => {
+    let removed = false;
+    const server = await startProvingServer('elector-starting-regresses-absent', {
+      answer: null,
+      health: { state: 'starting', executionProfile: null },
+      onHealthSent: () => {
+        if (removed) return;
+        removed = true;
+        rmSync(join(server.dir, 'token'), { force: true });
+        rmSync(join(server.dir, 'endpoint'), { force: true });
+      },
+    });
+    rmSync(join(server.dir, 'token'), { force: true });
+    rmSync(join(server.dir, 'endpoint'), { force: true });
+
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    let repairs = 0;
+    let elections = 0;
+    const client = makeClient(server.dir, seam, PROFILE, {
+      autoStart: waitingConfig({ startWaitMs: 1_500 }),
+      onRepair: () => { repairs += 1; },
+      onElection: () => { elections += 1; },
+      electionOutcome: () => {
+        server.republish();
+        return { status: 'started', endpoint: 'test endpoint' };
+      },
+    });
+
+    const started = Date.now();
+    const vectors = await client.embed({ kind: 'query', texts: ['q'], serviceClass: 'foreground' });
+    const elapsed = Date.now() - started;
+    expect(vectors).toEqual([null]);
+    expect(elapsed).toBeLessThan(1_000);
+    expect({ connections: server.connectionsSeen(), handshakes: server.handshakesSeen() })
+      .toEqual({ connections: 1, handshakes: 1 });
+    expect({ repairs, elections }).toEqual({ repairs: 0, elections: 1 });
+    expect(events).toEqual([{ reason: 'unreachable' }]);
+    await client.close();
+  });
+
+  test('foreground abandons while background completes the one shared delayed handshake', async () => {
+    expect(FOREGROUND_ESTABLISHMENT_PATIENCE_MS).toBe(3_000);
+    const healthDelayMs = FOREGROUND_ESTABLISHMENT_PATIENCE_MS + 1_000;
+    const server = await startProvingServer('foreground-background-delayed-ready', {
+      answer: null,
+      healthDelayMs,
+    });
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const client = makeClient(server.dir, seam, PROFILE, {
+      handshakeTimeoutMs: healthDelayMs + 2_000,
+    });
+
+    const started = Date.now();
+    const foreground = client.embed({ kind: 'query', texts: ['fg'], serviceClass: 'foreground' })
+      .then((vectors) => ({ vectors, elapsed: Date.now() - started }));
+    const background = client.embed({ kind: 'document', texts: ['bg'], serviceClass: 'background' })
+      .then((vectors) => ({ vectors, elapsed: Date.now() - started }));
+    const [fg, bg] = await Promise.all([foreground, background]);
+
+    expect(fg.vectors).toEqual([null]);
+    expect(fg.elapsed).toBeGreaterThanOrEqual(FOREGROUND_ESTABLISHMENT_PATIENCE_MS - 100);
+    expect(fg.elapsed).toBeLessThan(bg.elapsed);
+    expect(bg.vectors[0]).not.toBeNull();
+    expect(bg.elapsed).toBeGreaterThanOrEqual(healthDelayMs - 100);
+    expect({ connections: server.connectionsSeen(), handshakes: server.handshakesSeen() })
+      .toEqual({ connections: 1, handshakes: 1 });
+    expect(server.requestsSeen()).toBe(1);
+    expect(events).toEqual([]);
+
+    const warmed = await client.embed({ kind: 'query', texts: ['warm'], serviceClass: 'foreground' });
+    expect(warmed[0]).not.toBeNull();
+    expect({ connections: server.connectionsSeen(), handshakes: server.handshakesSeen() })
+      .toEqual({ connections: 1, handshakes: 1 });
+    expect(server.requestsSeen()).toBe(2);
+    await client.close();
+  }, 20_000);
+
+  test('H-01 pair: all callers abandon, then success emits zero and refusal emits one', async () => {
+    const healthDelayMs = FOREGROUND_ESTABLISHMENT_PATIENCE_MS + 750;
+    resetEmbeddingHealthForTests();
+
+    const successServer = await startProvingServer('abandoned-late-success', {
+      answer: null,
+      healthDelayMs,
+    });
+    const successSeam = new AvailabilitySeam();
+    const successMirror = new BrokerRealmMirror(successSeam);
+    const successEvents = collect(successSeam);
+    const successClient = makeClient(successServer.dir, successSeam, PROFILE, {
+      handshakeTimeoutMs: healthDelayMs + 2_000,
+    });
+    const successStarted = Date.now();
+    expect(await successClient.embed({ kind: 'query', texts: ['fg'], serviceClass: 'foreground' }))
+      .toEqual([null]);
+    expect(successEvents).toEqual([]);
+    await new Promise((resolve) => {
+      setTimeout(resolve, Math.max(0, healthDelayMs + 250 - (Date.now() - successStarted)));
+    });
+    expect(successServer.healthFramesSent()).toBe(1);
+    expect(successEvents).toEqual([]);
+    expect(getEmbeddingAvailability()).toEqual({ available: true });
+    const warm = await successClient.embed({ kind: 'query', texts: ['warm'], serviceClass: 'foreground' });
+    expect(warm[0]).not.toBeNull();
+    expect(successServer.handshakesSeen()).toBe(1);
+    await successClient.close();
+    successMirror.detach();
+    resetEmbeddingHealthForTests();
+
+    const failureServer = await startProvingServer('abandoned-late-refusal', {
+      answer: null,
+      health: { state: 'draining', executionProfile: null },
+      healthDelayMs,
+    });
+    const failureSeam = new AvailabilitySeam();
+    const failureMirror = new BrokerRealmMirror(failureSeam);
+    const failureEvents = collect(failureSeam);
+    const failureClient = makeClient(failureServer.dir, failureSeam, PROFILE, {
+      handshakeTimeoutMs: healthDelayMs + 2_000,
+    });
+    let reentrant: Promise<(Float32Array | null)[]> | null = null;
+    const reentrantObservation = { handshakesInsideFirstEmit: null as number | null };
+    failureSeam.subscribe(() => {
+      if (reentrant !== null) return;
+      reentrant = failureClient.embed({
+        kind: 'document', texts: ['reentrant'], serviceClass: 'background',
+      });
+      reentrantObservation.handshakesInsideFirstEmit = failureServer.handshakesSeen();
+    });
+    const failureStarted = Date.now();
+    expect(await failureClient.embed({ kind: 'query', texts: ['fg'], serviceClass: 'foreground' }))
+      .toEqual([null]);
+    expect(failureEvents).toEqual([]);
+    await new Promise((resolve) => {
+      setTimeout(resolve, Math.max(0, healthDelayMs + 250 - (Date.now() - failureStarted)));
+    });
+    expect(failureServer.healthFramesSent()).toBe(1);
+    expect(failureEvents).toEqual([{ reason: 'unavailable' }]);
+    expect(reentrantObservation.handshakesInsideFirstEmit).toBe(1);
+    const failedHealth = getEmbeddingAvailability();
+    expect(failedHealth.available).toBe(false);
+    expect(failedHealth.available === false && failedHealth.reason).toBe('broker_unavailable');
+
+    // A caller launched synchronously by the establishment-owned emit must not
+    // join and re-emit the settled verdict. It waits for `.finally()`, then a
+    // fresh paired read/handshake produces its own second outcome.
+    expect(reentrant).not.toBeNull();
+    expect(await reentrant!).toEqual([null]);
+    expect(failureServer.handshakesSeen()).toBe(2);
+    expect(failureEvents).toEqual([{ reason: 'unavailable' }, { reason: 'unavailable' }]);
+    await failureClient.close();
+    failureMirror.detach();
+  }, 20_000);
 });
 
 /* ------------------------------------------------------------------------- */

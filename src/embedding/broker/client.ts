@@ -130,6 +130,18 @@ type Socketish = ReadableByteSource & ByteSink & { destroy(): void };
  */
 const CONNECT_EXPIRED: unique symbol = Symbol('cp063.connect-bound-expired');
 
+/**
+ * Per-call foreground patience for a shared connection establishment.
+ *
+ * This is deliberately independent of `foregroundBudgetMs`: that is a wire
+ * work budget, while this bound decides only how long an interactive caller
+ * waits before silently falling back. The establishment continues either way.
+ */
+export const FOREGROUND_ESTABLISHMENT_PATIENCE_MS = 3_000;
+
+/** A caller verdict, never an establishment verdict. */
+const ESTABLISHMENT_ABANDONED: unique symbol = Symbol('cp063.establishment-abandoned');
+
 /* ------------------------------------------------------------------------- */
 /* Configuration                                                              */
 /* ------------------------------------------------------------------------- */
@@ -637,7 +649,15 @@ type Establishment =
  * identity — *"clear the slot only if it is still mine"* — without referring to a `const` from
  * inside its own initializer.
  */
-interface EstablishmentSlot { promise: Promise<Establishment>; }
+interface EstablishmentSlot {
+  promise: Promise<Establishment>;
+  /** Exact-once budget used only when no caller remains to own a late refusal. */
+  readonly events: CallEvents;
+  /** Callers still awaiting this slot and therefore able to emit its verdict. */
+  liveAwaiters: number;
+  /** Set before the verdict/emit path begins; cleared from the client only after it ends. */
+  settled: boolean;
+}
 
 interface LiveConnection {
   readonly socket: Socketish;
@@ -902,8 +922,10 @@ export class BrokerClient {
    * One embedding call, all-or-none.
    *
    * Returns a same-length array: every element a vector, or every element `null` (DD-18).
-   * Exactly one typed availability event is emitted on any non-`ok` outcome, and none on
-   * success (§9.1 item 20).
+   * Exactly one typed availability event is emitted on any completed non-`ok`
+   * broker outcome, and none on success. A foreground caller that abandons a
+   * still-running establishment has no broker outcome yet and emits nothing
+   * (§9.1 item 20, Rev 51).
    *
    * `call` defaults to a fresh budget, so an ordinary caller gets exactly one event per call
    * and needs to know nothing about this parameter. A caller that decomposes **one** of its
@@ -946,7 +968,7 @@ export class BrokerClient {
       return allNull();
     }
 
-    const connection = await this.ensureConnected(call);
+    const connection = await this.ensureConnected(call, request.serviceClass);
     if (connection === null) return allNull();
 
     // **The profile this connection is SERVED on — the operative profile for everything
@@ -1068,23 +1090,104 @@ export class BrokerClient {
   /* ----------------------------------------------------------------------- */
 
   /**
-   * The connection this call will use, or null — with **this call's** event emitted on the
-   * null path.
+   * The connection this call will use, or null. A completed refusal emits through
+   * this call's budget; a foreground caller that merely stops waiting emits
+   * nothing because the establishment has not yet produced broker evidence.
    *
    * Two responsibilities that used to be one, and separating them is the whole of D-3. The
    * *establishment* is shared: at most one runs at a time, concurrent callers await the same
    * promise, and the reason a connection-level callback recorded belongs to all of them. The
    * *emission* is per call: each caller emits it once, from its own {@link CallEvents}.
    */
-  private async ensureConnected(call: CallEvents): Promise<LiveConnection | null> {
-    const live = this.connection;
-    if (live !== null && live.phase === 'ready') return live;
+  private async ensureConnected(
+    call: CallEvents,
+    serviceClass: ServiceClass,
+  ): Promise<LiveConnection | null> {
+    // The foreground deadline begins at method entry, before even the ready
+    // connection check. We install no timer when that check succeeds, but any
+    // synchronous setup cost before the wait is still charged to this caller.
+    const foregroundDeadline = serviceClass === 'foreground'
+      ? this.deps.nowMs() + FOREGROUND_ESTABLISHMENT_PATIENCE_MS
+      : null;
 
-    const established = await this.establishConnection();
-    if (established.status === 'connected') return established.connection;
+    for (;;) {
+      const live = this.connection;
+      if (live !== null && live.phase === 'ready') return live;
 
-    this.emitOnce(call, established.reason);
-    return null;
+      const slot = this.establishConnection();
+
+      // A call can arrive synchronously from an availability listener while a
+      // late-refusal emit is in progress. It must neither join that settled
+      // verdict and emit it twice nor start a successor before the old emit
+      // completes. Awaiting the slot's `.finally()` then looping provides both.
+      if (slot.settled) {
+        await slot.promise;
+        continue;
+      }
+
+      const releaseAwaiter = this.registerEstablishmentAwaiter(slot);
+      let established: Establishment | typeof ESTABLISHMENT_ABANDONED;
+
+      if (foregroundDeadline === null) {
+        // Background work simply awaits the establishment. Its own start-wait
+        // bound already terminates, so a second patience timer could only abandon
+        // before the establishment had received its promised interval.
+        try {
+          established = await slot.promise;
+        } finally {
+          releaseAwaiter();
+        }
+      } else {
+        const remainingMs = Math.max(0, foregroundDeadline - this.deps.nowMs());
+        if (remainingMs === 0) {
+          releaseAwaiter();
+          return null;
+        }
+
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const abandoned = new Promise<typeof ESTABLISHMENT_ABANDONED>((resolve) => {
+          timer = setTimeout(() => {
+            // Release synchronously BEFORE publishing abandonment. If the
+            // establishment settles in the same turn, it sees the truthful zero
+            // and owns a refused verdict rather than letting it disappear.
+            releaseAwaiter();
+            resolve(ESTABLISHMENT_ABANDONED);
+          }, remainingMs);
+        });
+
+        try {
+          established = await Promise.race([slot.promise, abandoned]);
+        } finally {
+          if (timer !== null) clearTimeout(timer);
+          // Idempotent: the timer may already have released this caller.
+          releaseAwaiter();
+        }
+
+        if (established === ESTABLISHMENT_ABANDONED) return null;
+      }
+
+      if (established.status === 'connected') return established.connection;
+
+      this.emitOnce(call, established.reason);
+      return null;
+    }
+  }
+
+  /**
+   * Register one caller able to own the slot's eventual verdict.
+   *
+   * The returned release is idempotent so timeout and `finally` may both invoke
+   * it without a double decrement. Once timeout releases it, the abandoned
+   * caller's later continuation cannot affect the count again.
+   */
+  private registerEstablishmentAwaiter(slot: EstablishmentSlot): () => void {
+    slot.liveAwaiters += 1;
+    let live = true;
+    return () => {
+      if (!live) return;
+      live = false;
+      slot.liveAwaiters -= 1;
+    };
   }
 
   /**
@@ -1095,19 +1198,35 @@ export class BrokerClient {
    * answer — §4.3's *"reads `R/endpoint` and `R/token` together immediately before each
    * connection attempt"* forbids reusing a completed one.
    */
-  private establishConnection(): Promise<Establishment> {
+  private establishConnection(): EstablishmentSlot {
     const existing = this.establishment;
-    if (existing !== null) return existing.promise;
+    if (existing !== null) return existing;
 
     // The holder is assigned before the promise so the `finally` can compare identity; the
     // sentinel is overwritten on the very next statement, and nothing can observe it because
     // `establishOnce` is not awaited until after the assignment.
-    const slot: EstablishmentSlot = { promise: undefined as unknown as Promise<Establishment> };
-    slot.promise = this.establishOnce().finally(() => {
-      if (this.establishment === slot) this.establishment = null;
-    });
+    const slot: EstablishmentSlot = {
+      promise: undefined as unknown as Promise<Establishment>,
+      events: newCallEvents(),
+      liveAwaiters: 0,
+      settled: false,
+    };
     this.establishment = slot;
-    return slot.promise;
+    slot.promise = this.establishOnce()
+      .then((established) => {
+        slot.settled = true;
+        if (established.status === 'refused' && slot.liveAwaiters === 0) {
+          this.emitOnce(slot.events, established.reason);
+        }
+        return established;
+      })
+      .finally(() => {
+        // The establishment-owned late verdict above completes before this
+        // clear. A re-entrant/new caller therefore cannot start a successor
+        // establishment while the old slot's own emit path is unfinished.
+        if (this.establishment === slot) this.establishment = null;
+      });
+    return slot;
   }
 
   /** One establishment: discover, optionally elect and wait, and report what happened. */
@@ -1148,7 +1267,17 @@ export class BrokerClient {
       // `started` and `lost_race` both mean *a supervisor is coming up* — ours, or the one the
       // lock holder is starting. §4.3 is explicit that *"losing clients wait bounded before
       // spending their retry"*, so both take the same bounded wait.
-      result = await this.awaitStartedSupervisor(autoStart, attempt);
+      result = await this.awaitStartedSupervisor(autoStart, attempt, false);
+    } else if (autoStart !== undefined && this.isInitialStartTransient(result)) {
+      // A valid pair plus one of these three statuses means a supervisor may be
+      // in its establishment window. Wait before repair triage: starting and
+      // busy peers are affirmatively live, while a connect timeout is only
+      // evidence that this caller stopped waiting for its own connect.
+      result = await this.awaitStartedSupervisor(
+        autoStart,
+        attempt,
+        this.provesLivePeer(result),
+      );
     } else if (autoStart !== undefined && result.status !== 'connected') {
       // §4.10's DD-10 repair actor, and an `else if` rather than a second `if` — **one heavy
       // recovery action per establishment, never two.**
@@ -1173,7 +1302,7 @@ export class BrokerClient {
       if (repaired.status === 'repaired') {
         // A successor was elected under the repair lease; wait for it exactly as a losing
         // elector waits for the winner's.
-        result = await this.awaitStartedSupervisor(autoStart, attempt);
+        result = await this.awaitStartedSupervisor(autoStart, attempt, false);
       }
     }
 
@@ -1331,9 +1460,9 @@ export class BrokerClient {
    *
    * The `reconnectsUsed` check is §4.7's shared budget made structural: *"That reread is
    * distinct from but **not additive to** the connect-and-start retry."* A `no_supervisor`
-   * read costs no reconnect, so this is 0 on every path that reaches an election — but
-   * asserting it here is what keeps the two budgets one budget if a future change makes
-   * discovery reach `no_supervisor` after spending its reread.
+   * first read costs no reconnect and may elect. D-2 can now reach `no_supervisor` with one
+   * reconnect spent when a torn first pair disappears before its fresh reread; this guard is
+   * what keeps that path from converting the already-spent allowance into election authority.
    */
   private shouldAutoStart(result: DiscoveryResult): boolean {
     return result.status === 'no_supervisor' && result.reconnectsUsed === 0;
@@ -1365,13 +1494,16 @@ export class BrokerClient {
   private async awaitStartedSupervisor(
     config: AutoStartConfig,
     attempt: Attempt,
+    livePeerAlreadyObserved: boolean,
   ): Promise<DiscoveryResult> {
     const deadline = this.deps.nowMs() + config.startWaitMs;
     const pollMs = config.startPollMs ?? DEFAULT_START_POLL_MS;
+    let observedLivePeer = livePeerAlreadyObserved;
 
     for (;;) {
       const result = await this.discoverOnce(attempt);
-      if (!this.stillStarting(result)) return result;
+      if (this.provesLivePeer(result)) observedLivePeer = true;
+      if (!this.stillStarting(result, observedLivePeer)) return result;
       if (this.deps.nowMs() >= deadline) return result;
       // Deliberately NOT unref'd, unlike this module's other timers. Those coexist with a live
       // socket that holds the loop open; here there is no socket, and an unref'd timer would
@@ -1421,8 +1553,24 @@ export class BrokerClient {
    * client had ever *met* a starting supervisor. It took a client in its own process,
    * electing a supervisor it then had to wait for, to reach the state at all.
    */
-  private stillStarting(result: DiscoveryResult): boolean {
-    if (result.status === 'no_supervisor' || result.status === 'endpoint_unreachable') return true;
+  private isInitialStartTransient(result: DiscoveryResult): boolean {
+    return result.status === 'endpoint_busy'
+      || result.status === 'endpoint_connect_timeout'
+      || (result.status === 'not_ready' && result.health.state === 'starting');
+  }
+
+  /** A status that proves a peer was alive, independently of whether it was ready. */
+  private provesLivePeer(result: DiscoveryResult): boolean {
+    return result.status === 'endpoint_busy' || result.status === 'not_ready';
+  }
+
+  private stillStarting(result: DiscoveryResult, observedLivePeer: boolean): boolean {
+    // Before a live peer is observed, these may be the publication window of a
+    // supervisor just spawned by this or another client. Afterwards they mean
+    // that proven peer went away, so waiting the rest of the bound is inverted.
+    if (result.status === 'no_supervisor' || result.status === 'endpoint_unreachable') {
+      return !observedLivePeer;
+    }
     // §4.4's typed capacity refusal is a *wait* condition, for the same reason `starting` is:
     // the peer is alive and the condition clears on its own as pre-handshake connections are
     // admitted or time out. Returning at once would convert a transient cap into a failed

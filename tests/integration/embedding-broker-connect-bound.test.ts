@@ -429,6 +429,7 @@ function clientRig(
     startWaitMs?: number;
     startPollMs?: number;
     elected?: boolean;
+    autoStart?: boolean;
     /** Run when the election is asked for — where a fixture publishes the pair a real
      *  supervisor publishes at §4.8 step 4, before its model is loaded. */
     onElect?: () => void;
@@ -461,19 +462,21 @@ function clientRig(
       },
       nowMs: () => Date.now(),
       availability: seam,
-      autoStart: autoStart({
-        ...(options.startWaitMs === undefined ? {} : { startWaitMs: options.startWaitMs }),
-        ...(options.startPollMs === undefined ? {} : { startPollMs: options.startPollMs }),
+      ...(options.autoStart === false ? {} : {
+        autoStart: autoStart({
+          ...(options.startWaitMs === undefined ? {} : { startWaitMs: options.startWaitMs }),
+          ...(options.startPollMs === undefined ? {} : { startPollMs: options.startPollMs }),
+        }),
+        electOverride: async () => (options.onElect?.(), options.elected === true
+          ? { status: 'started' as const, endpoint: 'unused' }
+          // Only reached by an arm that opts into election; every other arm's discovery status
+          // is not `no_supervisor`, so `shouldAutoStart` is false and this is never called.
+          : { status: 'failed' as const, detail: 'b8: this arm does not elect' }),
+        repairOverride: async (trigger: DiscoveryResult): Promise<RepairOutcome> => {
+          repairs.push(trigger);
+          return { status: 'not_repaired', reason: 'b8_observation_only' };
+        },
       }),
-      electOverride: async () => (options.onElect?.(), options.elected === true
-        ? { status: 'started', endpoint: 'unused' }
-        // Only reached by an arm that opts into election; every other arm's discovery status
-        // is not `no_supervisor`, so `shouldAutoStart` is false and this is never called.
-        : { status: 'failed', detail: 'b8: this arm does not elect' }),
-      repairOverride: async (trigger: DiscoveryResult): Promise<RepairOutcome> => {
-        repairs.push(trigger);
-        return { status: 'not_repaired', reason: 'b8_observation_only' };
-      },
     },
   );
 
@@ -491,6 +494,7 @@ describe('CP-063 §4.4 — the connect bound classifies, and disposes of what it
     const { dir } = freshPair('bound-never');
     const rig = clientRig(dir, async () => new Promise(() => { /* never settles */ }), {
       handshakeTimeoutMs: BOUND,
+      autoStart: false,
     });
 
     const started = Date.now();
@@ -498,9 +502,6 @@ describe('CP-063 §4.4 — the connect bound classifies, and disposes of what it
     const elapsed = Date.now() - started;
 
     expect(vectors).toEqual([null]);
-    expect(rig.repairs).toHaveLength(1);
-    expect(rig.repairs[0]!.status).toBe('endpoint_connect_timeout');
-
     // Two connects — discovery's attempt and §4.7's one shared reconnect — each bounded.
     expect(rig.connects).toHaveLength(2);
     for (const c of rig.connects) expect(c.outcome).toBe('pending');
@@ -514,11 +515,10 @@ describe('CP-063 §4.4 — the connect bound classifies, and disposes of what it
    * The CONFUSABLE NEGATIVE for the bound itself: the same fake connect, resolving on the
    * other side of it.
    *
-   * One variable differs — when the connect resolves — and the classification must flip. This
-   * is what separates "the bound fired" from "this fixture always produces a connect timeout",
-   * and the socket assertions separate "abandoned" from "used".
+   * One variable differs — when the connect resolves — and socket use must flip. This is what
+   * separates "the bound fired" from "this fixture always abandons its socket".
    */
-  test('DISCRIMINATING — resolving BEFORE the bound is used, not abandoned, and is `endpoint_unreachable`', async () => {
+  test('DISCRIMINATING — resolving BEFORE the bound is handed to the handshake, not abandoned', async () => {
     const { dir } = freshPair('bound-before');
     const sockets: Array<{ destroyed: () => boolean }> = [];
     const rig = clientRig(dir, async () => {
@@ -526,15 +526,12 @@ describe('CP-063 §4.4 — the connect bound classifies, and disposes of what it
       const f = fakeSocket();
       sockets.push(f);
       return f.socket;
-    }, { handshakeTimeoutMs: BOUND });
+    }, { handshakeTimeoutMs: BOUND, autoStart: false });
 
     const vectors = await rig.client.embed(QUERY);
 
     expect(vectors).toEqual([null]);
-    expect(rig.repairs).toHaveLength(1);
-    // The socket WAS handed to the handshake, which then reached its own deadline. Same
-    // deadline value, different phase — and a different member.
-    expect(rig.repairs[0]!.status).toBe('endpoint_unreachable');
+    // The socket WAS handed to the handshake rather than disposed as a late connect.
     expect(sockets.length).toBeGreaterThanOrEqual(1);
     for (const c of rig.connects) expect(c.outcome).toBe('resolved');
   }, 30_000);
@@ -548,11 +545,10 @@ describe('CP-063 §4.4 — the connect bound classifies, and disposes of what it
       const f = fakeSocket();
       sockets.push(f);
       return f.socket;
-    }, { handshakeTimeoutMs: BOUND });
+    }, { handshakeTimeoutMs: BOUND, autoStart: false });
 
     const vectors = await rig.client.embed(QUERY);
     expect(vectors).toEqual([null]);
-    expect(rig.repairs[0]!.status).toBe('endpoint_connect_timeout');
 
     // Wait past the late resolution of BOTH abandoned connects, then require every socket
     // that ever appeared to have been destroyed. A leaked socket here is a leaked descriptor
@@ -567,11 +563,10 @@ describe('CP-063 §4.4 — the connect bound classifies, and disposes of what it
     const rig = clientRig(dir, async () => {
       await new Promise((r) => { setTimeout(r, BOUND * 2); });
       throw new Error('late connect failure, after the bound');
-    }, { handshakeTimeoutMs: BOUND });
+    }, { handshakeTimeoutMs: BOUND, autoStart: false });
 
     const vectors = await rig.client.embed(QUERY);
     expect(vectors).toEqual([null]);
-    expect(rig.repairs[0]!.status).toBe('endpoint_connect_timeout');
 
     // The late rejections land here. If they were unhandled the runtime would report them
     // against this test rather than against the client's own failure path.
@@ -597,12 +592,12 @@ describe('CP-063 §9.1 item 20 — a connect timeout reports `unreachable`, exac
     const { dir } = freshPair('reason-connect-timeout');
     const rig = clientRig(dir, async () => new Promise(() => { /* never settles */ }), {
       handshakeTimeoutMs: 200,
+      autoStart: false,
     });
 
     const vectors = await rig.client.embed(QUERY);
 
     expect(vectors).toEqual([null]);
-    expect(rig.repairs[0]!.status).toBe('endpoint_connect_timeout');
     expect(rig.events).toEqual([{ reason: 'unreachable' }]);
   }, 30_000);
 });
@@ -612,6 +607,27 @@ describe('CP-063 §9.1 item 20 — a connect timeout reports `unreachable`, exac
 /* ------------------------------------------------------------------------- */
 
 describe('CP-063 §4.7 — a starting supervisor whose connects time out is WAITED for', () => {
+  test('an INITIAL endpoint_connect_timeout waits before triage and never enters repair', async () => {
+    const { dir } = freshPair('initial-connect-timeout-waits');
+    const rig = clientRig(dir, async () => new Promise(() => { /* never settles */ }), {
+      handshakeTimeoutMs: 100,
+      startWaitMs: 250,
+      startPollMs: 10,
+    });
+
+    const started = Date.now();
+    const vectors = await rig.client.embed({ ...QUERY, serviceClass: 'background' });
+    const elapsed = Date.now() - started;
+
+    expect(vectors).toEqual([null]);
+    // One discovery alone consumes exactly two bounded connects. More than two
+    // is the discriminator that the initial status entered the start wait.
+    expect(rig.connects.length).toBeGreaterThan(2);
+    expect(elapsed).toBeGreaterThanOrEqual(400);
+    expect(rig.repairs).toEqual([]);
+    expect(rig.events).toEqual([{ reason: 'unreachable' }]);
+  }, 30_000);
+
   /**
    * The arm for `stillStarting`.
    *
@@ -651,7 +667,7 @@ describe('CP-063 §4.7 — a starting supervisor whose connects time out is WAIT
     });
 
     const started = Date.now();
-    const vectors = await rig.client.embed(QUERY);
+    const vectors = await rig.client.embed({ ...QUERY, serviceClass: 'background' });
     const elapsed = Date.now() - started;
 
     expect(vectors).toEqual([null]);
@@ -840,21 +856,21 @@ describe('CP-063 §4.4 — against a REAL saturated listener (§b6\'s instrument
     const sat = await saturate(listener.endpoint);
     expect(sat.saturated, `the fixture must reach saturation; fillers used=${sat.used}`).toBe(true);
 
-    // No `handshakeTimeoutMs`: this measures the PRODUCTION bound.
+    // No `handshakeTimeoutMs`: this measures the PRODUCTION bound. Use a
+    // background caller because Rev 51 correctly lets foreground abandon the
+    // shared establishment at 3,000 ms, before this 5,000 ms connect bound.
     const rig = clientRig(listener.dir, (endpoint) => new Promise((resolve, reject) => {
       const socket = connect(endpoint);
       openSockets.push(socket);
       socket.once('connect', () => { resolve(socket); });
       socket.once('error', reject);
-    }));
+    }), { autoStart: false });
 
     const started = Date.now();
-    const vectors = await rig.client.embed(QUERY);
+    const vectors = await rig.client.embed({ ...QUERY, serviceClass: 'background' });
     const wholeCallMs = Date.now() - started;
 
     expect(vectors).toEqual([null]);
-    expect(rig.repairs).toHaveLength(1);
-    expect(rig.repairs[0]!.status).toBe('endpoint_connect_timeout');
     expect(rig.events).toEqual([{ reason: 'unreachable' }]);
 
     // **The abandonment, observed directly.** At the moment the call returned, both connects
@@ -963,9 +979,9 @@ describe('CP-063 §b8 — the platform bound the client bound replaces', () => {
         openSockets.push(s);
         s.once('connect', () => { resolve(s); });
         s.once('error', reject);
-      }));
+      }), { autoStart: false });
       const clientStarted = Date.now();
-      await rig.client.embed(QUERY);
+      await rig.client.embed({ ...QUERY, serviceClass: 'background' });
       const clientMs = Date.now() - clientStarted;
 
       mkdirSync(RAW_ROOT, { recursive: true });
@@ -978,19 +994,20 @@ describe('CP-063 §b8 — the platform bound the client bound replaces', () => {
         fillersUsedToSaturate: sat.used,
         unboundedRawConnect: { outcome: raw, elapsedMs: rawMs },
         boundedClient: {
-          trigger: rig.repairs[0]?.status ?? null,
+          availabilityReason: rig.events[0]?.reason ?? null,
           wholeCallMs: clientMs,
           connects: rig.connects.length,
         },
         handshakeDeadlineMs: HANDSHAKE_DEADLINE_MS,
       }, null, 2)}\n`);
-      process.stderr.write(`[cp063-b8] raw connect ${raw} at ${rawMs}ms; client ${rig.repairs[0]?.status} in ${clientMs}ms\n`);
+      process.stderr.write(`[cp063-b8] raw connect ${raw} at ${rawMs}ms; client ${rig.events[0]?.reason} in ${clientMs}ms\n`);
 
       // The platform gives up, and it takes about thirty seconds to do it.
       expect(raw).toBe('error:ECONNREFUSED');
       expect(rawMs).toBeGreaterThan(25_000);
       // The client, against the same fixture, stops at its own bound — two of them.
-      expect(rig.repairs[0]!.status).toBe('endpoint_connect_timeout');
+      expect(rig.events).toEqual([{ reason: 'unreachable' }]);
+      expect(rig.connects).toHaveLength(2);
       expect(clientMs).toBeLessThan(HANDSHAKE_DEADLINE_MS * 2 + 5_000);
 
       for (const f of sat.fillers) { try { f.destroy(); } catch { /* gone */ } }

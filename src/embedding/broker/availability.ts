@@ -68,7 +68,7 @@ import type { FailureReason } from './protocol.js';
 /**
  * Why the broker did not return vectors.
  *
- * §9.1 item 20 fixes the population: *"every non-`ok` outcome — including the new
+ * §9.1 item 20 fixes the population of completed broker outcomes: *"every non-`ok` outcome — including the new
  * `model_unavailable`, every other §4.6 reason, connection failure, and a refused profile."*
  * That is §4.6's seven wire reasons plus two conditions that never reach the wire because
  * they are decided client-side before or instead of a response.

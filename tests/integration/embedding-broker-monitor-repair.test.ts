@@ -720,7 +720,11 @@ describe('CP-063 §13.5.1 / DD-10 — the production client actor repairs a real
     // The fixture supervisor binds NO endpoint, while `elect` wrote a real `R/endpoint`. So
     // discovery reads a present pair and fails to connect → `endpoint_unreachable`, which is
     // a DD-10 trigger. §4.3 excludes it from auto-start *precisely* so it lands here.
-    const out = await client.embed(QUERY);
+    // This arm measures the complete production repair/election actor. Rev 51
+    // lets a foreground caller abandon that still-running establishment at
+    // 3,000 ms without an event, so background is the correct observer for the
+    // eventual successor refusal and its establishment-owned verdict.
+    const out = await client.embed({ ...QUERY, serviceClass: 'background' });
 
     // ---- the platform result: the whole tree is dead, descendants included ----
     expect(await waitDead(tree.supervisorPid)).toBe(true);

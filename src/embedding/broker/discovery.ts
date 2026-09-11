@@ -384,9 +384,17 @@ export async function discover(
 
     if (!attempt.ok) {
       const read = attempt.read;
-      return read.status === 'absent'
-        ? { status: 'no_supervisor', reconnectsUsed }
-        : { status: 'records_unusable', detail: read.detail, reconnectsUsed };
+      if (read.status === 'absent') return { status: 'no_supervisor', reconnectsUsed };
+
+      // A malformed/torn pair may be the observable slice between the token
+      // and endpoint atomic replaces. Spend the same one shared §4.7 allowance
+      // used by probe retries, then re-read both records fresh. A second bad
+      // pair is durable evidence and fails closed as records_unusable.
+      if (reconnectsUsed >= MAX_RECONNECTS_PER_CALL) {
+        return { status: 'records_unusable', detail: read.detail, reconnectsUsed };
+      }
+      reconnectsUsed += 1;
+      continue;
     }
 
     const { outcome, endpoint } = attempt.value;
