@@ -60,8 +60,8 @@
  * caller *cannot* smuggle a detail through it without a type error.
  */
 
-import { clearUnavailable, enterUnavailable } from '../../core/embedding-health.js';
-import type { EmbeddingUnavailableReason } from '../../types.js';
+import { clearUnavailable, enterUnavailable, type UnavailableDetail } from '../../core/embedding-health.js';
+import type { EmbeddingBrokerReason, EmbeddingUnavailableReason } from '../../types.js';
 
 import type { FailureReason } from './protocol.js';
 
@@ -84,6 +84,11 @@ export type AvailabilityReason =
    * a request already sent.
    */
   | 'refused_profile';
+
+// Passing an AvailabilityReason as `UnavailableDetail.brokerReason` below makes
+// this relationship a compile-time boundary: a new protocol/private reason
+// cannot reach the operational record until the shared closed union admits it.
+const asEmbeddingBrokerReason = (reason: AvailabilityReason): EmbeddingBrokerReason => reason;
 
 export interface AvailabilityUpdate {
   readonly reason: AvailabilityReason;
@@ -133,9 +138,9 @@ export class AvailabilitySeam {
  * so a finer split would produce reasons that differ in cause but are **indistinguishable in
  * the only sentence the user is shown**.
  *
- * The distinctions the broker vocabulary does carry are not discarded; they go where they are
- * actionable. The precise reason continues to reach diagnosis through the typed seam event
- * above, and §4.6 already forbids surfacing it *"as text to an agent"*.
+ * The distinctions the broker vocabulary does carry are not discarded; the mirror retains the
+ * precise reason in the content-free operational record as `broker_reason`, while §4.6 still
+ * forbids surfacing it *"as text to an agent"*.
  *
  * **The exhaustive `switch` is the point, not decoration.** §7.2b requires that a new reason
  * *"cannot silently fall through"*; here the `never` binding makes a ninth broker reason a
@@ -168,14 +173,19 @@ export function brokerRealmReason(reason: AvailabilityReason): EmbeddingUnavaila
  * identity deterministically. {@link CORE_REALM_HOOKS} is the real binding.
  */
 export interface RealmAvailabilityHooks {
-  enterUnavailable(reason: EmbeddingUnavailableReason, token: number, generation: number): void;
+  enterUnavailable(
+    reason: EmbeddingUnavailableReason,
+    token: number,
+    generation: number,
+    detail?: UnavailableDetail,
+  ): void;
   clearUnavailable(token: number, generation: number): boolean;
 }
 
 /** The real CP-062 realm condition. */
 export const CORE_REALM_HOOKS: RealmAvailabilityHooks = {
-  enterUnavailable: (reason, token, generation) => {
-    enterUnavailable(reason, token, generation);
+  enterUnavailable: (reason, token, generation, detail) => {
+    enterUnavailable(reason, token, generation, detail);
   },
   clearUnavailable: (token, generation) => clearUnavailable(token, generation),
 };
@@ -226,7 +236,9 @@ export class BrokerRealmMirror {
     if (this.episode !== null) return;
     const token = this.nextEpisode++;
     this.episode = token;
-    this.hooks.enterUnavailable(brokerRealmReason(reason), token, this.generation);
+    this.hooks.enterUnavailable(brokerRealmReason(reason), token, this.generation, {
+      brokerReason: asEmbeddingBrokerReason(reason),
+    });
   }
 
   /**

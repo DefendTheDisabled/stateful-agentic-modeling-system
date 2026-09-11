@@ -740,6 +740,26 @@ export type EmbeddingClassifierSignalId =
   | 'hresult_887a0007';
 
 /**
+ * Content-free reason emitted by the broker-private availability seam.
+ *
+ * Declared in this shared layer so the broker can retain its precise reason in
+ * the core operational record without making `core/` import from
+ * `embedding/broker/`. This is deliberately finer than
+ * {@link EmbeddingUnavailableReason}: the realm condition tells consumers what
+ * ends the outage, while this value records what the broker actually observed.
+ */
+export type EmbeddingBrokerReason =
+  | 'unavailable'
+  | 'profile_mismatch'
+  | 'invalid_request'
+  | 'queue_full'
+  | 'timeout'
+  | 'worker_failed'
+  | 'model_unavailable'
+  | 'unreachable'
+  | 'refused_profile';
+
+/**
  * Closed unavailability reason set (§6.12). There is no
  * `health_subsystem_unavailable` reason, because an incompatible health
  * singleton is an initialization outcome, not a runtime condition.

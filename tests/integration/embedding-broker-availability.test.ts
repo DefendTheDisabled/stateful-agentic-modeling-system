@@ -679,8 +679,8 @@ describe('CP-063 §9.1 item 20 — the seam writes nothing', () => {
       join(PACKAGE_ROOT, 'src', 'embedding', 'broker', 'availability.ts'), 'utf8');
     const imports = [...source.matchAll(/^\s*import\s.*$/gmu)].map((m) => m[0].trim());
     expect(imports).toEqual([
-      "import { clearUnavailable, enterUnavailable } from '../../core/embedding-health.js';",
-      "import type { EmbeddingUnavailableReason } from '../../types.js';",
+      "import { clearUnavailable, enterUnavailable, type UnavailableDetail } from '../../core/embedding-health.js';",
+      "import type { EmbeddingBrokerReason, EmbeddingUnavailableReason } from '../../types.js';",
       "import type { FailureReason } from './protocol.js';",
     ]);
 

@@ -56,6 +56,7 @@ import {
 } from '../constants.js';
 import { SAMS_LOG_ROOT } from './debug.js';
 import type {
+  EmbeddingBrokerReason,
   EmbeddingClassifierSignalId,
   EmbeddingOperationPhase,
   EmbeddingUnavailableReason,
@@ -97,6 +98,8 @@ export interface EmbeddingOperationalRecord {
   readonly gen: number | null;
   /** Present only where the reason is `terminal_device_loss`. */
   readonly classification?: EmbeddingClassifierSignalId;
+  /** Present only for a broker-owned host condition on its entered transition. */
+  readonly broker_reason?: EmbeddingBrokerReason;
 }
 
 export interface EmbeddingTransitionInput {
@@ -108,6 +111,7 @@ export interface EmbeddingTransitionInput {
   readonly token?: number | null;
   readonly generation?: number | null;
   readonly classification?: EmbeddingClassifierSignalId | null;
+  readonly brokerReason?: EmbeddingBrokerReason | null;
 }
 
 /**
@@ -217,9 +221,13 @@ function buildRecord(
     ? { ...base, from_reason: input.fromReason }
     : base;
 
-  return input.reason === 'terminal_device_loss' && input.classification
-    ? { ...withFrom, classification: input.classification }
+  const withBrokerReason = input.reason === 'broker_unavailable' && input.brokerReason
+    ? { ...withFrom, broker_reason: input.brokerReason }
     : withFrom;
+
+  return input.reason === 'terminal_device_loss' && input.classification
+    ? { ...withBrokerReason, classification: input.classification }
+    : withBrokerReason;
 }
 
 /**

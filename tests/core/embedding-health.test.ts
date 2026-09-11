@@ -49,6 +49,11 @@ import {
 } from '../../src/constants.js';
 import { SAMS_LOG_ROOT, samsDebug } from '../../src/core/debug.js';
 import { embeddingRecoveryClass } from '../../src/types.js';
+import {
+  AvailabilitySeam,
+  BrokerRealmMirror,
+  type AvailabilityReason,
+} from '../../src/embedding/broker/availability.js';
 
 const HEALTH_SYMBOL = Symbol.for(EMBEDDING_HEALTH_SYMBOL_KEY);
 const realm = globalThis as unknown as Record<symbol, unknown>;
@@ -533,6 +538,64 @@ describe('CP-062 §7.4 — operational log mapping, multiplicity and retention (
     expect(records[0]!.event).toBe('embedding_unavailable_cleared');
   });
 
+  test('all nine broker-private reasons survive the real mirror as broker_reason', () => {
+    const reasons = [
+      'unavailable',
+      'profile_mismatch',
+      'invalid_request',
+      'queue_full',
+      'timeout',
+      'worker_failed',
+      'model_unavailable',
+      'unreachable',
+      'refused_profile',
+    ] as const satisfies readonly AvailabilityReason[];
+    expect(reasons).toHaveLength(9);
+
+    for (const reason of reasons) {
+      resetEmbeddingHealthForTests();
+      clearLog();
+      const seam = new AvailabilitySeam();
+      const mirror = new BrokerRealmMirror(seam);
+      seam.emit(reason);
+
+      const records = logRecords();
+      expect(records).toHaveLength(1);
+      expect(records[0]!.event).toBe('embedding_unavailable_entered');
+      expect(records[0]!.reason).toBe('broker_unavailable');
+      expect(records[0]!.broker_reason).toBe(reason);
+      mirror.detach();
+    }
+  });
+
+  test('broker_reason is host-reason gated and intentionally absent from clear records', () => {
+    for (const reason of ['terminal_device_loss', 'ownership_stall'] as const) {
+      clearLog();
+      recordAvailabilityTransition({
+        transition: 'entered',
+        reason,
+        episodeEpoch: 1,
+        brokerReason: 'unreachable',
+      });
+      const [record] = logRecords();
+      expect(Object.hasOwn(record!, 'broker_reason')).toBe(false);
+    }
+
+    resetEmbeddingHealthForTests();
+    clearLog();
+    const seam = new AvailabilitySeam();
+    const mirror = new BrokerRealmMirror(seam);
+    seam.emit('timeout');
+    mirror.recordSuccess();
+
+    const records = logRecords();
+    expect(records).toHaveLength(2);
+    expect(records[0]!.broker_reason).toBe('timeout');
+    expect(records[1]!.event).toBe('embedding_unavailable_cleared');
+    expect(Object.hasOwn(records[1]!, 'broker_reason')).toBe(false);
+    mirror.detach();
+  });
+
   test('the three ZERO cases emit nothing', () => {
     // (a) a repeat watchdog fire on an unchanged condition
     enterUnavailable('ownership_stall', 7, 3);
@@ -555,7 +618,7 @@ describe('CP-062 §7.4 — operational log mapping, multiplicity and retention (
 
   test('records carry only the closed field set — no free-text route exists', () => {
     enterUnavailable('terminal_device_loss', 7, 3, { classification: 'hresult_887a0005', phase: 'inference' });
-    const allowed = new Set(['ts', 'event', 'reason', 'from_reason', 'phase', 'episode', 'op', 'gen', 'classification']);
+    const allowed = new Set(['ts', 'event', 'reason', 'from_reason', 'phase', 'episode', 'op', 'gen', 'classification', 'broker_reason']);
     for (const record of logRecords()) {
       for (const key of Object.keys(record)) {
         expect(allowed.has(key)).toBe(true);

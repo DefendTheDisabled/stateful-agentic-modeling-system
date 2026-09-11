@@ -69,6 +69,7 @@
 import {
   embeddingRecoveryClass,
   type EmbeddingAvailabilityCondition,
+  type EmbeddingBrokerReason,
   type EmbeddingClassifierSignalId,
   type EmbeddingOperationPhase,
   type EmbeddingRecoveryClass,
@@ -513,6 +514,7 @@ export interface EnterUnavailableResult {
 }
 
 export interface UnavailableDetail {
+  readonly brokerReason?: EmbeddingBrokerReason | null;
   readonly classification?: EmbeddingClassifierSignalId | null;
   readonly phase?: EmbeddingOperationPhase | null;
 }
@@ -688,6 +690,7 @@ export function enterUnavailable(
     token,
     generation,
     classification: detail.classification ?? null,
+    brokerReason: detail.brokerReason ?? null,
   });
 
   // The claim was taken above; dispatch happens here, before returning.
