@@ -137,11 +137,13 @@ export type ToastSelector =
   | 'entered:replace_realm'
   | 'entered:may_self_clear'
   | 'entered:broker_may_recover'
-  | 'escalated:replace_realm';
+  | 'escalated:replace_realm'
+  | 'cleared:broker_may_recover';
 
 /**
- * The three frozen toast payloads (§6.14). Present state only: no identifier,
- * and no promise of any later notice. Asserted byte-identical by V-23.
+ * The five frozen toast payloads (§6.14). No identifier is retained. The four
+ * outage/escalation payloads last 16 seconds; the recovery payload lasts 8.
+ * Asserted byte-identical by V-23.
  *
  * The escalation payload exists because the earlier statement BECOMES FALSE. A
  * user told "this may clear on its own" who is never told it now requires
@@ -153,13 +155,13 @@ export const FROZEN_TOAST_PAYLOADS = Object.freeze({
     title: 'SAMS: semantic embeddings unavailable',
     message: 'Semantic embeddings are currently unavailable in an affected OpenCode process for this project. Keyword/FTS retrieval remains available. This will not clear on its own; recovery is replacement of that process.',
     variant: 'warning',
-    duration: 8000,
+    duration: 16000,
   } as const),
   'entered:may_self_clear': Object.freeze({
     title: 'SAMS: semantic embeddings unavailable',
     message: 'An embedding operation has not settled in an affected OpenCode process for this project, so semantic embeddings are currently unavailable there. Keyword/FTS retrieval remains available. This may clear on its own if the operation settles.',
     variant: 'warning',
-    duration: 8000,
+    duration: 16000,
   } as const),
   /**
    * CP-063 B3. Distinct from `entered:may_self_clear` because that payload's
@@ -171,18 +173,24 @@ export const FROZEN_TOAST_PAYLOADS = Object.freeze({
     title: 'SAMS: semantic embeddings unavailable',
     message: 'The separate embedding service for this project is not currently returning results, so semantic embeddings are unavailable in an affected OpenCode process. Keyword/FTS retrieval remains available. This may clear on its own when that service returns.',
     variant: 'warning',
-    duration: 8000,
+    duration: 16000,
   } as const),
   'escalated:replace_realm': Object.freeze({
     title: 'SAMS: embedding fault is now terminal',
     message: 'The stalled embedding operation previously reported in an affected OpenCode process for this project has been classified as a terminal fault. It will no longer clear on its own; recovery is replacement of that process. Keyword/FTS retrieval remains available.',
     variant: 'warning',
+    duration: 16000,
+  } as const),
+  'cleared:broker_may_recover': Object.freeze({
+    title: 'SAMS: semantic embeddings restored',
+    message: 'The separate embedding service for this project is returning results again. Semantic embeddings are available in this OpenCode process.',
+    variant: 'info',
     duration: 8000,
   } as const),
 });
 
 /**
- * AUDIT FINDING MF-12 — the payload type is the UNION OF THE THREE CONSTANTS,
+ * AUDIT FINDING MF-12 — the payload type is the UNION OF THE FIVE CONSTANTS,
  * not a structural shape.
  *
  * This was previously an interface declaring `title: string; message: string`,
@@ -191,7 +199,7 @@ export const FROZEN_TOAST_PAYLOADS = Object.freeze({
  * carrying arbitrary strings, so the closed-adapter property §6.14 freezes was
  * declared but not implemented (§16.1 criterion 41).
  *
- * Derived from the constants so the three literal payloads are the only
+ * Derived from the constants so the five literal payloads are the only
  * inhabitants: arbitrary text no longer typechecks. The runtime membership
  * check below closes the same hole for untyped callers.
  */
@@ -200,7 +208,7 @@ export type FrozenToastPayload = (typeof FROZEN_TOAST_PAYLOADS)[ToastSelector];
 export type ToastAdapter = (payload: FrozenToastPayload) => void;
 
 /**
- * Runtime membership: the value must BE one of the three frozen constants, by
+ * Runtime membership: the value must BE one of the five frozen constants, by
  * identity. Types alone cannot protect a boundary that untyped callers reach,
  * and §6.14 makes the adapter closed rather than merely well-typed.
  */
@@ -732,6 +740,7 @@ export function clearUnavailable(token: number, generation: number): boolean {
   const cleared = {
     reason: current.reason,
     episodeEpoch: current.episodeEpoch,
+    toastClaimed: current.toastClaimed,
     token: current.token,
     generation: current.generation,
   };
@@ -744,6 +753,15 @@ export function clearUnavailable(token: number, generation: number): boolean {
     token: cleared.token,
     generation: cleared.generation,
   });
+
+  // `toastClaimed` is the entry transition's dispatch entitlement, not a
+  // delivery acknowledgment. A recoverable broker episode that claimed entry
+  // therefore closes its user-visible statement even if no adapter received
+  // the opening toast. Permanent classes intentionally dispatch no recovery.
+  if (cleared.toastClaimed
+    && embeddingRecoveryClass(cleared.reason) === 'broker_may_recover') {
+    dispatchToast(env, 'cleared:broker_may_recover');
+  }
 
   return true;
 }

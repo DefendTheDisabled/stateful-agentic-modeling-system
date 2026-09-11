@@ -1366,14 +1366,15 @@ function registerHooks(
  *
  * Call shape VERIFIED from the SDK: `@opencode-ai/sdk`'s `TuiShowToastData` is
  * `{ body?: { title?, message, variant, duration? } }`, so `{ body: payload }`
- * is correct and §6.14's frozen `variant: 'warning'` / `duration: 8000` match
- * the host schema. (An earlier note here said the shape could not be verified
- * because the SDK was not vendored; it is vendored, and the shape was checked.)
+ * is correct. §6.14's frozen warning/info variants and 16,000 ms outage / 8,000
+ * ms recovery durations match the host schema. (An earlier note here said the
+ * shape could not be verified because the SDK was not vendored; it is vendored,
+ * and the shape was checked.)
  *
  * AUDIT FINDING MF-12 — the adapter is CLOSED at runtime, not merely typed.
- * `FrozenToastPayload` is now the union of the three constants, but a type
+ * `FrozenToastPayload` is now the union of the five constants, but a type
  * cannot protect a boundary untyped callers reach, and §6.14 makes the adapter
- * closed rather than well-typed. A payload that is not one of the three frozen
+ * closed rather than well-typed. A payload that is not one of the five frozen
  * constants BY IDENTITY is dropped. Dropping rather than throwing preserves
  * totality: this must never throw into the health module or containment.
  *

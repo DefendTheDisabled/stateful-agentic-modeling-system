@@ -466,6 +466,8 @@ describe('CP-062 §6.12/§6.14 — frozen text selectors are total', () => {
   test('recoveryClass is total over the closed reason set with no default branch', () => {
     expect(embeddingRecoveryClass('terminal_device_loss')).toBe('replace_realm');
     expect(embeddingRecoveryClass('ownership_stall')).toBe('may_self_clear');
+    expect(embeddingRecoveryClass('broker_unavailable')).toBe('broker_may_recover');
+    expect(embeddingRecoveryClass('broker_composition_refused')).toBe('replace_realm');
   });
 
   test('all four instruction texts carry the explicit negative clause', () => {
@@ -495,12 +497,13 @@ describe('CP-062 §6.12/§6.14 — frozen text selectors are total', () => {
     }
   });
 
-  test('exactly four toast payloads exist, all warning/8000', () => {
+  test('exactly five toast payloads exist with distinct outage/recovery host fields', () => {
     // CP-063 B3 adds `entered:broker_may_recover`. There is deliberately no
     // `escalated:broker_may_recover`: escalation only ever runs TOWARD terminal, so a
     // broker outage can escalate to `escalated:replace_realm` but never the reverse.
     const keys = Object.keys(FROZEN_TOAST_PAYLOADS);
     expect(keys.sort()).toEqual([
+      'cleared:broker_may_recover',
       'entered:broker_may_recover',
       'entered:may_self_clear',
       'entered:replace_realm',
@@ -508,8 +511,9 @@ describe('CP-062 §6.12/§6.14 — frozen text selectors are total', () => {
     ]);
     for (const key of keys) {
       const payload = FROZEN_TOAST_PAYLOADS[key as keyof typeof FROZEN_TOAST_PAYLOADS];
-      expect(payload.variant).toBe('warning');
-      expect(payload.duration).toBe(8000);
+      const recovery = key === 'cleared:broker_may_recover';
+      expect(payload.variant).toBe(recovery ? 'info' : 'warning');
+      expect(payload.duration).toBe(recovery ? 8000 : 16000);
       // No identifier, and no promise of any later notice.
       expect(payload.message).not.toMatch(/\bid\b|incident|will notify|we will/i);
     }
@@ -1436,15 +1440,51 @@ describe('CP-063 B3 - broker_unavailable in the real realm condition', () => {
   });
 
   test('recovery clears on the matching key, and a stale key clears nothing', () => {
+    const toasts = captureToasts();
     enterUnavailable('broker_unavailable', 11, 2);
+    expect(toasts).toEqual([FROZEN_TOAST_PAYLOADS['entered:broker_may_recover']]);
     // Stale first — a superseded producer must not clear a live episode. Asserting the
     // refusal BEFORE the success is what stops the success arm passing for any input.
     expect(clearUnavailable(10, 2)).toBe(false);
     expect(getSemanticUnavailableInfo()).not.toBeUndefined();
+    expect(toasts).toHaveLength(1);
 
     expect(clearUnavailable(11, 2)).toBe(true);
     expect(getEmbeddingAvailability()).toEqual({ available: true });
     expect(getSemanticUnavailableInfo()).toBeUndefined();
+    expect(toasts).toEqual([
+      FROZEN_TOAST_PAYLOADS['entered:broker_may_recover'],
+      FROZEN_TOAST_PAYLOADS['cleared:broker_may_recover'],
+    ]);
+  });
+
+  test('recovery follows entry entitlement, not delivery acknowledgment', () => {
+    const entered = enterUnavailable('broker_unavailable', 11, 2);
+    expect(entered.toastClaimed).toBe(true);
+
+    // No adapter existed for entry. Registering one late replays no opening
+    // toast, but a successful clear still closes the claimed statement.
+    const toasts = captureToasts();
+    expect(toasts).toEqual([]);
+    expect(clearUnavailable(11, 2)).toBe(true);
+    expect(toasts).toEqual([FROZEN_TOAST_PAYLOADS['cleared:broker_may_recover']]);
+  });
+
+  test('recovery requires both the recoverable class and an entry entitlement', () => {
+    const permanentToasts = captureToasts();
+    enterUnavailable('broker_composition_refused', 21, 4);
+    expect(clearUnavailable(21, 4)).toBe(true);
+    expect(permanentToasts).toEqual([FROZEN_TOAST_PAYLOADS['entered:replace_realm']]);
+
+    resetEmbeddingHealthForTests();
+    enterUnavailable('broker_unavailable', 31, 6);
+    const envelope = realm[HEALTH_SYMBOL] as {
+      state: { available: false; toastClaimed: boolean };
+    };
+    envelope.state.toastClaimed = false;
+    const unclaimedToasts = captureToasts();
+    expect(clearUnavailable(31, 6)).toBe(true);
+    expect(unclaimedToasts).toEqual([]);
   });
 
   test('terminal still supersedes a live broker condition, and stays absorbing', () => {

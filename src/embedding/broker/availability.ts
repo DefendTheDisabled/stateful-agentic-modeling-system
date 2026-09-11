@@ -253,8 +253,8 @@ export class BrokerRealmMirror {
 
   /**
    * Recovery. Called by the façade on a settled successful embedding (§13.5.1: *"recovery
-   * clears present impact without a historical-success notice"* — clearing is the whole of
-   * the effect; no notice is produced).
+   * clears present impact"*). The realm clearer owns the recovery notice for a
+   * `broker_may_recover` condition; this mirror only presents the keyed evidence.
    */
   recordSuccess(): void {
     const token = this.episode;

@@ -258,9 +258,8 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
    * **The discrimination is "a vector came back", not "the call returned".** An all-null
    * result is the broker's failure shape (§4.6, all-or-none per request), and the empty batch
    * writes no wire request at all — neither is evidence the service recovered, and treating
-   * either as recovery would clear a live condition while embeddings were still unavailable.
-   * That is the same false-recovery hazard §13.5.1 names when it forbids a historical-success
-   * notice, reached from the other direction.
+   * either as recovery would clear a live condition while embeddings were still unavailable,
+   * and would now also dispatch a false recovery notice.
    */
   private settled(vectors: readonly (Float32Array | null)[]): void {
     if (this.realm === null) return;
