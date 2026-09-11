@@ -1096,6 +1096,8 @@ describe('CP-063 B3 — broker availability reaches CP-062 realm readers', () =>
     // The two pre-existing mappings must be untouched, or the fix moved something else.
     expect(embeddingRecoveryClass('terminal_device_loss')).toBe('replace_realm');
     expect(embeddingRecoveryClass('ownership_stall')).toBe('may_self_clear');
+    expect(embeddingRecoveryClass('broker_composition_refused')).toBe('replace_realm');
+    expect(embeddingRecoveryClass('broker_composition_refused')).not.toBe('broker_may_recover');
   });
 
   test('the instruction text an agent receives is broker-specific in both roles', () => {

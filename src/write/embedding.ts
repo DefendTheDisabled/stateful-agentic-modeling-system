@@ -415,7 +415,7 @@ export class InProcessEmbeddingProvider implements EmbeddingProvider {
  * Returning nulls silently would leave CP-062's readers reporting a healthy semantic path while
  * nothing could embed. Each caller-visible failure therefore emits exactly one typed event on
  * the seam (§9.1 item 20), and a {@link BrokerRealmMirror} over that seam enters CP-062's live
- * condition once — `broker_unavailable`, via `brokerRealmReason` — and absorbs the rest.
+ * condition once as `broker_composition_refused` and absorbs the rest.
  *
  * This reuses the broker's own proven machinery rather than a parallel path, which matters
  * because the episode semantics are subtle: first failure enters, later failures are absorbed,
@@ -443,8 +443,8 @@ export class UnavailableEmbeddingProvider implements EmbeddingProvider {
   /**
    * One typed event per caller-visible failed call. `unreachable` is §4.3's own reason for
    * "nothing serving could be reached", which is precisely a composition that produced no
-   * client — and `brokerRealmReason` maps every broker reason onto the single
-   * `broker_unavailable` the user is shown.
+   * client. The mirror retains that private reason in diagnosis while its configured host
+   * reason tells readers truthfully that this refused provider cannot recover in-process.
    */
   private fail(): null {
     this.seam.emit('unreachable');
@@ -571,7 +571,7 @@ export function createEmbeddingProvider(
     // shares them: availability is a property of the broker, not of the class that observed it.
     // Two mirrors would each open an episode for one outage.
     const seam = new AvailabilitySeam();
-    new BrokerRealmMirror(seam, CORE_REALM_HOOKS);
+    new BrokerRealmMirror(seam, CORE_REALM_HOOKS, 'broker_composition_refused');
     const degraded = new UnavailableEmbeddingProvider(seam);
     return { foreground: degraded, background: degraded };
   }
@@ -593,4 +593,3 @@ export interface EmbeddingProviderPair {
   readonly foreground: EmbeddingProvider;
   readonly background: EmbeddingProvider;
 }
-

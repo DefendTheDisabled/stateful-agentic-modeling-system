@@ -44,7 +44,7 @@ import type { EmbeddingUnavailableReason } from '../../src/types.js';
  *
  * `reason` is {@link EmbeddingUnavailableReason} **imported**, not the two
  * members inlined. The inlined form was a second, silent declaration of a
- * closed set that `types.ts` owns: CP-063 B3 added `broker_unavailable` to that
+ * closed set that `types.ts` owns: CP-063 B3 and Rev 51 D-7 widened that
  * union and this projection became uncompilable, having asserted a completeness
  * it was never the authority for. Every reason assertion below still pins an
  * exact member at its own site, so the discrimination lives where it belongs

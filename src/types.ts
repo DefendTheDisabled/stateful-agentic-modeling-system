@@ -764,10 +764,12 @@ export type EmbeddingBrokerReason =
  * `health_subsystem_unavailable` reason, because an incompatible health
  * singleton is an initialization outcome, not a runtime condition.
  *
- * **CP-063 B3 adds exactly one member.** §7.2b authorizes a *"deliberately and
- * minimally extend[ed]"* set *"needed to represent broker unavailability
- * without coercing it to `terminal_device_loss` or `ownership_stall`"*, and
- * §12.2's transferred property makes B3 the owner of that mapping.
+ * CP-063 B3 adds `broker_unavailable`; Rev 51 D-7 adds
+ * `broker_composition_refused`. The latter is distinct because the factory's
+ * refused provider has no success path in this process: telling an agent that
+ * it may recover when the separate service returns would be false. It therefore
+ * uses the existing `replace_realm` recovery class without adding instruction
+ * text or a toast payload.
  *
  * `broker_unavailable` means: the model owner is a **separate process** (the
  * CP-063 broker) that is not currently returning vectors to this realm. It is
@@ -791,7 +793,8 @@ export type EmbeddingBrokerReason =
 export type EmbeddingUnavailableReason =
   | 'terminal_device_loss'
   | 'ownership_stall'
-  | 'broker_unavailable';
+  | 'broker_unavailable'
+  | 'broker_composition_refused';
 
 /**
  * Closed recovery class (§6.12). Reasons collapse to classes because the only
@@ -802,7 +805,9 @@ export type EmbeddingUnavailableReason =
  * *ending statement* is genuinely a third one: neither "replace this process"
  * nor "if the operation settles", but "when the separate embedding service
  * serves again". Reusing `may_self_clear` would have carried its frozen text's
- * false cause clause into a broker outage.
+ * false cause clause into a broker outage. D-7's composition-refusal reason
+ * reuses `replace_realm` because replacing this host process is its truthful
+ * ending condition.
  */
 export type EmbeddingRecoveryClass =
   | 'replace_realm'
@@ -835,6 +840,7 @@ export function embeddingRecoveryClass(
     case 'terminal_device_loss': return 'replace_realm';
     case 'ownership_stall': return 'may_self_clear';
     case 'broker_unavailable': return 'broker_may_recover';
+    case 'broker_composition_refused': return 'replace_realm';
     default: {
       const exhaustive: never = reason;
       void exhaustive;
@@ -853,9 +859,9 @@ export type EmbeddingAvailabilityCondition =
       readonly episodeEpoch: number;
       /**
        * The episode key `clearUnavailable` matches on. Present for every
-       * non-terminal reason — `ownership_stall` and CP-063 B3's
-       * `broker_unavailable` — and `null` for `terminal_device_loss`, which is
-       * absorbing and is never cleared.
+       * non-terminal reason — `ownership_stall`, CP-063 B3's
+       * `broker_unavailable`, and `broker_composition_refused` — and `null` for
+       * `terminal_device_loss`, which is absorbing and is never cleared.
        */
       readonly token: number | null;
       /** The second coordinate of the episode key above. Same presence rule. */

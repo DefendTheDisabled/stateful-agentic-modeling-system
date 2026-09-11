@@ -125,6 +125,24 @@ describe('CP-062 §6.12 — the availability condition transition table', () => 
     expect(condition.available === false && condition.generation).toBe(3);
   });
 
+  test('broker_composition_refused survives a fresh public getter', () => {
+    const result = enterUnavailable('broker_composition_refused', 11, 5);
+    expect(result.transition).toBe('entered');
+
+    // The getter re-reads and validates the realm envelope. If the runtime
+    // reason tuple omits this member, entry above still succeeds but this fresh
+    // read silently returns `{ available: true }`.
+    const condition = getEmbeddingAvailability();
+    expect(condition).toEqual({
+      available: false,
+      reason: 'broker_composition_refused',
+      enteredAtMs: expect.any(Number),
+      episodeEpoch: expect.any(Number),
+      token: 11,
+      generation: 5,
+    });
+  });
+
   test('ownership_stall → repeat watchdog fire: unchanged, claims nothing', () => {
     const toasts = captureToasts();
     enterUnavailable('ownership_stall', 7, 3);
@@ -569,6 +587,14 @@ describe('CP-062 §7.4 — operational log mapping, multiplicity and retention (
   });
 
   test('broker_reason is host-reason gated and intentionally absent from clear records', () => {
+    recordAvailabilityTransition({
+      transition: 'entered',
+      reason: 'broker_composition_refused',
+      episodeEpoch: 1,
+      brokerReason: 'refused_profile',
+    });
+    expect(logRecords()[0]!.broker_reason).toBe('refused_profile');
+
     for (const reason of ['terminal_device_loss', 'ownership_stall'] as const) {
       clearLog();
       recordAvailabilityTransition({

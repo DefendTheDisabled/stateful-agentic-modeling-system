@@ -77,8 +77,8 @@ function enableDebugForTest(): { restore: () => void } {
  *
  * `reason` is {@link EmbeddingUnavailableReason} **imported**, not the two
  * members inlined — see the same note in
- * `tests/write/embedding-process-guard.test.ts`. CP-063 B3 widened the union
- * with `broker_unavailable`; the inlined copy claimed an authority over the set
+ * `tests/write/embedding-process-guard.test.ts`. CP-063 B3 and Rev 51 D-7
+ * widened the union; the inlined copy claimed an authority over the set
  * that belongs to `types.ts`, and both reason assertions below still pin their
  * exact member at the assertion site.
  */

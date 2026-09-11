@@ -42,6 +42,13 @@ import {
 } from '../../src/write/embedding.js';
 import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
 import { resolveConfig } from '../../src/plugin/config.js';
+import {
+  getEmbeddingAvailability,
+  getSemanticUnavailableInfo,
+  resetEmbeddingHealthForTests,
+  selectInstructionText,
+} from '../../src/core/embedding-health.js';
+import { embeddingRecoveryClass } from '../../src/types.js';
 
 const PACKAGE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const WORKER_SOURCE = readFileSync(
@@ -333,6 +340,35 @@ describe('CP-063 §14.2 — the flag selects the broker or the rollback provider
     // to have it, reversing the operator's decision by circumstance rather than by choice.
     expect(pair.foreground).not.toBeInstanceOf(InProcessEmbeddingProvider);
     expect(pair.foreground).toBe(pair.background);
+  });
+
+  test('a real composition refusal enters the permanent, agent-visible host reason', async () => {
+    resetEmbeddingHealthForTests();
+    try {
+      const pair = withEmptyModelCache((modelsRoot) =>
+        createEmbeddingProvider({ ...SELECTION, embedding_broker_enabled: true }, { modelsRoot }));
+      expect(pair.foreground).toBeInstanceOf(UnavailableEmbeddingProvider);
+      expect(getEmbeddingAvailability()).toEqual({ available: true });
+
+      expect(await pair.foreground.embedQuery('force the refused provider path')).toBeNull();
+
+      const condition = getEmbeddingAvailability();
+      expect(condition.available).toBe(false);
+      if (condition.available) throw new Error('composition refusal was not made visible');
+      expect(condition.reason).toBe('broker_composition_refused');
+      expect(getSemanticUnavailableInfo()).toEqual({
+        reason: 'broker_composition_refused',
+        scope: 'local_project',
+      });
+
+      const recovery = embeddingRecoveryClass(condition.reason);
+      expect(recovery).toBe('replace_realm');
+      const instruction = selectInstructionText('primary', recovery);
+      expect(instruction).toContain('will not clear on its own');
+      expect(instruction).not.toContain('may clear on its own');
+    } finally {
+      resetEmbeddingHealthForTests();
+    }
   });
 
   test('the two configs reach DIFFERENT providers — the flag is genuinely read', () => {

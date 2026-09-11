@@ -100,16 +100,26 @@ export const EMBEDDING_HEALTH_SYMBOL_KEY = 'dtd.sams.embedding-health.v1';
  * The runtime mirror of {@link EmbeddingUnavailableReason}, used by the envelope
  * compatibility gate below.
  *
- * It is annotated with the union type so the two cannot silently diverge: adding a member to
- * the type without adding it here is caught by `tsc` at this declaration, and the alternative
- * — a bare string array — is exactly the drift that made CP-063 B3's first run write a
- * condition no reader could ever see.
+ * `satisfies` proves every listed member belongs to the union; the two
+ * `AssertNever` guards below prove the reverse direction too. A type annotation
+ * alone would not catch a union member omitted from the runtime tuple — exactly
+ * the drift that makes entry succeed while the next reader sees no condition.
  */
-const VALID_UNAVAILABLE_REASONS: readonly EmbeddingUnavailableReason[] = [
+const VALID_UNAVAILABLE_REASONS = [
   'terminal_device_loss',
   'ownership_stall',
   'broker_unavailable',
-];
+  'broker_composition_refused',
+] as const satisfies readonly EmbeddingUnavailableReason[];
+
+type RuntimeUnavailableReason = (typeof VALID_UNAVAILABLE_REASONS)[number];
+type AssertNever<T extends never> = T;
+type _MissingRuntimeUnavailableReason = AssertNever<
+  Exclude<EmbeddingUnavailableReason, RuntimeUnavailableReason>
+>;
+type _UnexpectedRuntimeUnavailableReason = AssertNever<
+  Exclude<RuntimeUnavailableReason, EmbeddingUnavailableReason>
+>;
 
 // ─── Toast contract (§6.14) ─────────────────────────────────────────────────
 

@@ -221,7 +221,9 @@ function buildRecord(
     ? { ...base, from_reason: input.fromReason }
     : base;
 
-  const withBrokerReason = input.reason === 'broker_unavailable' && input.brokerReason
+  const brokerOwned = input.reason === 'broker_unavailable'
+    || input.reason === 'broker_composition_refused';
+  const withBrokerReason = brokerOwned && input.brokerReason
     ? { ...withFrom, broker_reason: input.brokerReason }
     : withFrom;
 
