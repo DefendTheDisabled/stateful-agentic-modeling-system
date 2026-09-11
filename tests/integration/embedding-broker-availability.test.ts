@@ -787,13 +787,11 @@ describe('CP-063 §9.1 item 20 — the two conditions that never reach the wire'
       handshakeTimeoutMs: healthDelayMs + 2_000,
     });
     let reentrant: Promise<(Float32Array | null)[]> | null = null;
-    const reentrantObservation = { handshakesInsideFirstEmit: null as number | null };
     failureSeam.subscribe(() => {
       if (reentrant !== null) return;
       reentrant = failureClient.embed({
         kind: 'document', texts: ['reentrant'], serviceClass: 'background',
       });
-      reentrantObservation.handshakesInsideFirstEmit = failureServer.handshakesSeen();
     });
     const failureStarted = Date.now();
     expect(await failureClient.embed({ kind: 'query', texts: ['fg'], serviceClass: 'foreground' }))
@@ -804,16 +802,15 @@ describe('CP-063 §9.1 item 20 — the two conditions that never reach the wire'
     });
     expect(failureServer.healthFramesSent()).toBe(1);
     expect(failureEvents).toEqual([{ reason: 'unavailable' }]);
-    expect(reentrantObservation.handshakesInsideFirstEmit).toBe(1);
     const failedHealth = getEmbeddingAvailability();
     expect(failedHealth.available).toBe(false);
     expect(failedHealth.available === false && failedHealth.reason).toBe('broker_unavailable');
 
-    // A caller launched synchronously by the establishment-owned emit must not
-    // join and re-emit the settled verdict. It waits for `.finally()`, then a
-    // fresh paired read/handshake produces its own second outcome.
     expect(reentrant).not.toBeNull();
     expect(await reentrant!).toEqual([null]);
+    // This is the discriminator: a caller launched synchronously by the first emit must wait
+    // for `.finally()`, then start a fresh establishment. Without the `settled` gate it joins
+    // the old verdict and this count remains one.
     expect(failureServer.handshakesSeen()).toBe(2);
     expect(failureEvents).toEqual([{ reason: 'unavailable' }, { reason: 'unavailable' }]);
     await failureClient.close();

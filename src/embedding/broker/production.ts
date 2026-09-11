@@ -336,12 +336,29 @@ function productionConnect(endpoint: string): Promise<BrokerSocket> {
  * Content-free by construction — see the module note on why this is not `R/diagnostics`.
  */
 function onDiagnostic(diagnostic: ClientDiagnostic): void {
-  samsDebug.debug('embedding-broker', 'client diagnostic', {
-    kind: diagnostic.kind,
-    from: diagnostic.from,
-    to: diagnostic.to,
-    generation: diagnostic.generation,
-  });
+  switch (diagnostic.kind) {
+    case 'profile_changed':
+      samsDebug.debug('embedding-broker', 'client diagnostic', {
+        kind: diagnostic.kind,
+        from: diagnostic.from,
+        to: diagnostic.to,
+        generation: diagnostic.generation,
+      });
+      return;
+    case 'establishment_rejected':
+      // ERROR rather than DEBUG: when SAMS debug logging is enabled, this invariant break is
+      // visible without verbose mode. The closed classification preserves diagnosis without
+      // putting an arbitrary thrown message or stack into the content-free broker channel.
+      samsDebug.error('embedding-broker', 'unexpected establishment rejection', {
+        kind: diagnostic.kind,
+        thrown: diagnostic.thrown,
+      });
+      return;
+    default: {
+      const exhaustive: never = diagnostic;
+      return exhaustive;
+    }
+  }
 }
 
 /**

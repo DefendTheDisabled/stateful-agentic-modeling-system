@@ -31,14 +31,16 @@
  *     i.e. a listener that is not accepting, which is exactly §13.5.1's DD-10 case.
  *
  * So a five-second abandonment and a thirty-second platform refusal must classify
- * *differently*, and this file is where that is established rather than asserted.
+ * *differently*. The injected client arms plus the direct mapping/triage pairs establish that
+ * composition. The real-listener arms establish occurrence, bound timing and disposal; since
+ * Rev 51 they do not directly expose the internal discovery member.
  *
  * ## The two sites the compiler cannot cover, and why they are here
  *
  * `tsc` covers the monitor path: `probeUnderLock`'s catch-all narrows `reason` to a three-way
  * union, so an unhandled `ProbeOutcome` member fails to compile there. It covers **nothing**
- * on the client path — `client.ts`'s `proven` (`:1132`) and `stillStarting` (`:1347`) are
- * `===` chains, and a chain admits a new member silently.
+ * on the client path — `client.ts`'s `proven` and `stillStarting` are `===` chains, and a chain
+ * admits a new member silently.
  *
  * That is not a supposition. It was measured before these arms were written: a planted
  * `ProbeOutcome` member produced `TS2322` in `discovery.ts` and `monitor.ts` and **nothing** in
@@ -48,10 +50,13 @@
  *
  * ## The real-pipe arms, and what makes them more than a slow unit test
  *
- * The injected-connect arms below decide the classification, the timing and the disposal
- * deterministically. They cannot establish that the condition they model **occurs** — that a
- * real listener produces a connect which blocks past the bound. The starved-listener arms do
- * that, using §b6's own instrument: the production listener shape (`createServer()` +
+ * The direct `discover`/`triage` pairs decide what those modules do with a scripted
+ * `connect_timeout`; they cannot show that the client produces one. The bound-only client arms
+ * below decide timing, socket use and disposal. Client classification remains armed separately:
+ * the resolved-before-bound arm reaches `endpoint_unreachable` repair, while the §4.7 arm's
+ * extra connects plus empty repair ledger fail if expiry leaves `isInitialStartTransient`.
+ * These injected arms cannot establish that the physical condition **occurs**. The
+ * starved-listener arms do that, using §b6's own instrument: the production listener shape (`createServer()` +
  * `listen(path)`, no backlog argument) with its accept loop starved by a synchronous spin in a
  * child process, so the runtime cannot replenish the pipe instances it pre-created.
  *
@@ -76,7 +81,12 @@ import {
   AvailabilitySeam,
   type AvailabilityUpdate,
 } from '../../src/embedding/broker/availability.js';
-import { BrokerClient, type RepairOutcome } from '../../src/embedding/broker/client.js';
+import {
+  BrokerClient,
+  FOREGROUND_ESTABLISHMENT_PATIENCE_MS,
+  type ClientDiagnostic,
+  type RepairOutcome,
+} from '../../src/embedding/broker/client.js';
 import { HANDSHAKE_DEADLINE_MS } from '../../src/embedding/broker/constants.js';
 import {
   discover,
@@ -392,6 +402,7 @@ function fakeSocket(): { socket: unknown; destroyed: () => boolean } {
 
 interface ClientRig {
   readonly client: BrokerClient;
+  readonly availability: AvailabilitySeam;
   readonly events: AvailabilityUpdate[];
   readonly repairs: DiscoveryResult[];
   readonly connects: ConnectRecord[];
@@ -415,11 +426,13 @@ function autoStart(over: Partial<AutoStartConfig> = {}): AutoStartConfig {
 /**
  * A client whose `connect` is supplied by the arm.
  *
- * `electOverride` and `repairOverride` are both supplied deliberately. `runRepair` is the only
- * place a client's own discovery trigger becomes observable from outside — it receives the
- * full {@link DiscoveryResult} before any repair machinery runs — and with `electOverride` set
- * and `repairOverride` unset the client declares itself platform-less and refuses repair, so
- * the trigger would never be recorded. Neither seam changes what discovery classified.
+ * When auto-start is composed, `electOverride` and `repairOverride` are both supplied
+ * deliberately. `runRepair` is the only place a client's own discovery trigger becomes
+ * observable from outside. With `electOverride` set and no repair override the client declares
+ * itself platform-less, so the trigger would never be recorded; neither seam changes what
+ * discovery classified. Bound-only arms set `autoStart: false` and therefore prove socket
+ * use/timing only; the resolved-before and §4.7 arms retain the client-side classification
+ * consequences that the direct scripted pairs cannot establish.
  */
 function clientRig(
   dir: string,
@@ -430,6 +443,8 @@ function clientRig(
     startPollMs?: number;
     elected?: boolean;
     autoStart?: boolean;
+    onDiagnostic?: (diagnostic: ClientDiagnostic) => void;
+    repairOverride?: (trigger: DiscoveryResult) => Promise<RepairOutcome>;
     /** Run when the election is asked for — where a fixture publishes the pair a real
      *  supervisor publishes at §4.8 step 4, before its model is loaded. */
     onElect?: () => void;
@@ -448,6 +463,7 @@ function clientRig(
       runtimeDirectory: dir,
       expectedProfile: PROFILE,
       ...(options.handshakeTimeoutMs === undefined ? {} : { handshakeTimeoutMs: options.handshakeTimeoutMs }),
+      ...(options.onDiagnostic === undefined ? {} : { onDiagnostic: options.onDiagnostic }),
     },
     {
       connect: (endpoint) => {
@@ -472,22 +488,22 @@ function clientRig(
           // Only reached by an arm that opts into election; every other arm's discovery status
           // is not `no_supervisor`, so `shouldAutoStart` is false and this is never called.
           : { status: 'failed' as const, detail: 'b8: this arm does not elect' }),
-        repairOverride: async (trigger: DiscoveryResult): Promise<RepairOutcome> => {
+        repairOverride: options.repairOverride ?? (async (trigger: DiscoveryResult): Promise<RepairOutcome> => {
           repairs.push(trigger);
           return { status: 'not_repaired', reason: 'b8_observation_only' };
-        },
+        }),
       }),
     },
   );
 
-  return { client, events, repairs, connects };
+  return { client, availability: seam, events, repairs, connects };
 }
 
 /* ------------------------------------------------------------------------- */
-/* The bound: classification, timing, disposal                                */
+/* The bound: timing, socket use, disposal                                     */
 /* ------------------------------------------------------------------------- */
 
-describe('CP-063 §4.4 — the connect bound classifies, and disposes of what it abandoned', () => {
+describe('CP-063 §4.4 — the connect bound fires and disposes of what it abandoned', () => {
   const BOUND = 300;
 
   test('DECISIVE — a connect that never resolves is abandoned at the bound, not awaited', async () => {
@@ -515,10 +531,13 @@ describe('CP-063 §4.4 — the connect bound classifies, and disposes of what it
    * The CONFUSABLE NEGATIVE for the bound itself: the same fake connect, resolving on the
    * other side of it.
    *
-   * One variable differs — when the connect resolves — and socket use must flip. This is what
-   * separates "the bound fired" from "this fixture always abandons its socket".
+   * One variable differs — when the connect resolves — and both socket use and downstream
+   * classification must flip. Under Rev 51 the timeout side is observed through the adjacent
+   * initial-wait arm (`>2` connects and no repair), because that status is intentionally routed
+   * before triage; this resolved side remains observable at the repair seam. The direct
+   * `discover`/`triage` pairs above independently bind both internal members.
    */
-  test('DISCRIMINATING — resolving BEFORE the bound is handed to the handshake, not abandoned', async () => {
+  test('DISCRIMINATING — resolving BEFORE the bound is used and is `endpoint_unreachable`', async () => {
     const { dir } = freshPair('bound-before');
     const sockets: Array<{ destroyed: () => boolean }> = [];
     const rig = clientRig(dir, async () => {
@@ -526,11 +545,13 @@ describe('CP-063 §4.4 — the connect bound classifies, and disposes of what it
       const f = fakeSocket();
       sockets.push(f);
       return f.socket;
-    }, { handshakeTimeoutMs: BOUND, autoStart: false });
+    }, { handshakeTimeoutMs: BOUND });
 
     const vectors = await rig.client.embed(QUERY);
 
     expect(vectors).toEqual([null]);
+    expect(rig.repairs).toHaveLength(1);
+    expect(rig.repairs[0]!.status).toBe('endpoint_unreachable');
     // The socket WAS handed to the handshake rather than disposed as a late connect.
     expect(sockets.length).toBeGreaterThanOrEqual(1);
     for (const c of rig.connects) expect(c.outcome).toBe('resolved');
@@ -576,7 +597,7 @@ describe('CP-063 §4.4 — the connect bound classifies, and disposes of what it
 });
 
 /* ------------------------------------------------------------------------- */
-/* client.ts:1132 — the availability reason, at a site the compiler ignores    */
+/* client.ts `proven` — the availability reason, at a compiler-blind site      */
 /* ------------------------------------------------------------------------- */
 
 describe('CP-063 §9.1 item 20 — a connect timeout reports `unreachable`, exactly once', () => {
@@ -602,8 +623,71 @@ describe('CP-063 §9.1 item 20 — a connect timeout reports `unreachable`, exac
   }, 30_000);
 });
 
+describe('CP-063 §9.1 item 20 — an unexpected establishment rejection still reports', () => {
+  test('all callers abandoned → one diagnosed late refusal; a re-entrant call starts fresh', async () => {
+    const { dir } = freshPair('establishment-rejection');
+    const diagnostics: ClientDiagnostic[] = [];
+    let repairCalls = 0;
+    const rig = clientRig(dir, async () => fakeSocket().socket, {
+      handshakeTimeoutMs: 20,
+      onDiagnostic: (diagnostic) => {
+        diagnostics.push(diagnostic);
+        throw new Error('a diagnostic sink cannot replace the original failure');
+      },
+      repairOverride: async () => {
+        repairCalls += 1;
+        if (repairCalls === 1) {
+          await new Promise((resolve) => {
+            setTimeout(resolve, FOREGROUND_ESTABLISHMENT_PATIENCE_MS + 750);
+          });
+          throw new Error('deliberate unexpected establishment rejection');
+        }
+        return { status: 'not_repaired', reason: 're-entrant control' };
+      },
+    });
+
+    let reentrant: Promise<(Float32Array | null)[]> | null = null;
+    let firstEvent!: () => void;
+    const firstEventSeen = new Promise<void>((resolve) => { firstEvent = resolve; });
+    rig.availability.subscribe(() => {
+      if (reentrant !== null) return;
+      reentrant = rig.client.embed({ ...QUERY, serviceClass: 'background' });
+      firstEvent();
+    });
+
+    // The only foreground caller abandons before the injected programming error arrives.
+    expect(await rig.client.embed(QUERY)).toEqual([null]);
+    expect(rig.events).toEqual([]);
+    expect(diagnostics).toEqual([]);
+
+    let missingEventTimer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        firstEventSeen,
+        new Promise<never>((_, reject) => {
+          missingEventTimer = setTimeout(() => {
+            reject(new Error('late establishment verdict never emitted'));
+          }, 2_500);
+        }),
+      ]);
+    } finally {
+      if (missingEventTimer !== null) clearTimeout(missingEventTimer);
+    }
+    expect(reentrant).not.toBeNull();
+    expect(await reentrant!).toEqual([null]);
+
+    expect(diagnostics).toEqual([{ kind: 'establishment_rejected', thrown: 'error' }]);
+    expect(rig.events).toEqual([{ reason: 'unreachable' }, { reason: 'unreachable' }]);
+    // Two discovery attempts per establishment. If rejection never sets `settled`, the
+    // listener joins the rejected slot and these remain 2/1 rather than 4/2.
+    expect(rig.connects).toHaveLength(4);
+    expect(repairCalls).toBe(2);
+    await rig.client.close();
+  }, 10_000);
+});
+
 /* ------------------------------------------------------------------------- */
-/* client.ts:1347 — the bounded start wait, at the other ignored site          */
+/* client.ts `stillStarting` — the bounded wait, at the other blind site       */
 /* ------------------------------------------------------------------------- */
 
 describe('CP-063 §4.7 — a starting supervisor whose connects time out is WAITED for', () => {
@@ -814,7 +898,7 @@ describe('CP-063 §4.4 — against a REAL saturated listener (§b6\'s instrument
    *
    * It uses no client at all: a raw connect against the saturated fixture, measured. If this
    * did not block past `HANDSHAKE_DEADLINE_MS`, the arm below would be measuring a bound
-   * against a condition that does not occur, and its `endpoint_connect_timeout` would be an
+   * against a condition that does not occur, and its abandonment at the bound would be an
    * artefact of the harness rather than of a real stall.
    */
   test.if(IS_WINDOWS)('CONTROL — an UNBOUNDED connect blocks past the deadline, then resolves at unblock', async () => {
@@ -845,11 +929,11 @@ describe('CP-063 §4.4 — against a REAL saturated listener (§b6\'s instrument
   /**
    * DECISIVE — the same fixture, through the production client, at the production bound.
    *
-   * Three things are established at once and each has its own failure: the classification, the
-   * timing (~`HANDSHAKE_DEADLINE_MS`, not the platform's 30,005 ms), and the disposal, read
-   * from the listener's own ledger rather than from the client.
+   * Three things are established at once and each has its own failure: the bound fires, the
+   * timing is ~two `HANDSHAKE_DEADLINE_MS` intervals rather than the platform's 30,005 ms, and
+   * disposal is read from the listener's own ledger rather than from the client.
    */
-  test.if(IS_WINDOWS)('DECISIVE — abandoned at ~5,000 ms, classified, and the late socket is disposed', async () => {
+  test.if(IS_WINDOWS)('DECISIVE — each connect is abandoned at ~5,000 ms and its late socket disposed', async () => {
     // The spin must outlast BOTH bounded connects, so the abandonment is attributable to the
     // bound rather than to the listener recovering underneath it.
     const listener = await startStarvedListener('starved-client', 12_000, 40_000);

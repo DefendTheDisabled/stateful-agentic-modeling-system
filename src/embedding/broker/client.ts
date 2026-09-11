@@ -150,7 +150,7 @@ const ESTABLISHMENT_ABANDONED: unique symbol = Symbol('cp063.establishment-aband
  * A **content-free** client-side notice. Not an availability event, and deliberately not on
  * {@link AvailabilitySeam}.
  *
- * ## Why this is a new channel rather than a tenth `AvailabilityReason`
+ * ## Why this is a separate channel rather than another `AvailabilityReason`
  *
  * The seam is failure-only by construction. `AvailabilitySeam.emit`'s own contract is *"Emit
  * exactly one update. Callers must not call this on a successful embedding"*, and §9.1 item 20
@@ -159,6 +159,9 @@ const ESTABLISHMENT_ABANDONED: unique symbol = Symbol('cp063.establishment-aband
  * `brokerRealmReason` maps every reason onto `broker_unavailable`, so a tenth member would
  * report a healthy broker as unavailable to CP-062's realm — and its exhaustive `switch` binds
  * `const exhaustive: never = reason`, so adding one is a compile error at that line by design.
+ * `establishment_rejected` is the opposite separation: its caller outcome remains the existing
+ * `unreachable`, while the diagnostic records that an internal typed-return invariant broke.
+ * Making the implementation fault a tenth outcome would expose mechanism as user-facing state.
  *
  * ## Content-free is a type-level property here, not a review promise
  *
@@ -167,15 +170,22 @@ const ESTABLISHMENT_ABANDONED: unique symbol = Symbol('cp063.establishment-aband
  * §4.6 already echoes in **every** response header, so naming it here discloses nothing the
  * client did not receive on the wire. No path, no text, no vector, no `T`, no nonce, no PID.
  */
-export type ClientDiagnostic = {
-  readonly kind: 'profile_changed';
-  /** The binding this client was operating on. Its expectation, before the first serve. */
-  readonly from: BindingId;
-  /** The binding the broker is now serving, and which this client has followed onto. */
-  readonly to: BindingId;
-  /** The served generation at the change — §4.6's echoed `workerGeneration`, or null. */
-  readonly generation: string | null;
-};
+export type ClientDiagnostic =
+  | {
+      readonly kind: 'profile_changed';
+      /** The binding this client was operating on. Its expectation, before the first serve. */
+      readonly from: BindingId;
+      /** The binding the broker is now serving, and which this client has followed onto. */
+      readonly to: BindingId;
+      /** The served generation at the change — §4.6's echoed `workerGeneration`, or null. */
+      readonly generation: string | null;
+    }
+  | {
+      /** `establishOnce` rejected instead of returning its typed refusal. */
+      readonly kind: 'establishment_rejected';
+      /** Closed classification only: the thrown message/stack may contain paths or content. */
+      readonly thrown: 'error' | 'non_error';
+    };
 
 export interface BrokerClientConfig {
   readonly runtimeDirectory: string;
@@ -1090,14 +1100,18 @@ export class BrokerClient {
   /* ----------------------------------------------------------------------- */
 
   /**
-   * The connection this call will use, or null. A completed refusal emits through
-   * this call's budget; a foreground caller that merely stops waiting emits
-   * nothing because the establishment has not yet produced broker evidence.
+   * The connection this call will use, or null.
    *
-   * Two responsibilities that used to be one, and separating them is the whole of D-3. The
-   * *establishment* is shared: at most one runs at a time, concurrent callers await the same
-   * promise, and the reason a connection-level callback recorded belongs to all of them. The
-   * *emission* is per call: each caller emits it once, from its own {@link CallEvents}.
+   * The *establishment* is shared: at most one runs at a time, concurrent callers await the
+   * same promise, and the reason a connection-level callback recorded belongs to all of them.
+   * Each caller owns a {@link CallEvents} budget and emits a completed refusal once. When every
+   * foreground caller has abandoned before a refusal completes, the establishment owns one
+   * separate event budget so that late evidence is not lost; mere abandonment emits nothing.
+   *
+   * Foreground patience is {@link FOREGROUND_ESTABLISHMENT_PATIENCE_MS} from method entry. A
+   * background caller deliberately awaits the whole establishment. Production stages have
+   * local bounds, but no caller-level timer places one aggregate wall-clock bound over
+   * discovery, election/repair, and start polling.
    */
   private async ensureConnected(
     call: CallEvents,
@@ -1129,9 +1143,10 @@ export class BrokerClient {
       let established: Establishment | typeof ESTABLISHMENT_ABANDONED;
 
       if (foregroundDeadline === null) {
-        // Background work simply awaits the establishment. Its own start-wait
-        // bound already terminates, so a second patience timer could only abandon
-        // before the establishment had received its promised interval.
+        // Background work deliberately awaits the complete establishment so it receives and
+        // emits the completed verdict. Its production stages have local bounds, but this
+        // composite has no caller-level aggregate deadline: `startWaitMs` bounds only polling,
+        // not discovery plus election/repair. Do not describe it as the whole-call bound.
         try {
           established = await slot.promise;
         } finally {
@@ -1202,31 +1217,68 @@ export class BrokerClient {
     const existing = this.establishment;
     if (existing !== null) return existing;
 
-    // The holder is assigned before the promise so the `finally` can compare identity; the
-    // sentinel is overwritten on the very next statement, and nothing can observe it because
-    // `establishOnce` is not awaited until after the assignment.
     const slot: EstablishmentSlot = {
       promise: undefined as unknown as Promise<Establishment>,
       events: newCallEvents(),
       liveAwaiters: 0,
       settled: false,
     };
-    this.establishment = slot;
-    slot.promise = this.establishOnce()
-      .then((established) => {
-        slot.settled = true;
-        if (established.status === 'refused' && slot.liveAwaiters === 0) {
-          this.emitOnce(slot.events, established.reason);
-        }
-        return established;
-      })
+
+    const settle = (
+      established: Establishment,
+      beforeEmit?: () => void,
+    ): Establishment => {
+      // Set first: the caller-supplied diagnostic sink or an availability listener may
+      // synchronously launch another embed. That caller must wait through this slot's
+      // `finally`, not join a verdict already being published.
+      slot.settled = true;
+      beforeEmit?.();
+      if (established.status === 'refused' && slot.liveAwaiters === 0) {
+        this.emitOnce(slot.events, established.reason);
+      }
+      return established;
+    };
+
+    // Build the complete promise before publishing the slot, and defer `establishOnce` itself
+    // one microtask. Publication therefore precedes both the promise's settlement and the
+    // establishment's synchronous prefix: a re-entrant observer can see neither an undefined
+    // promise nor a false `null` establishment while that prefix runs.
+    slot.promise = Promise.resolve()
+      .then(() => this.establishOnce())
+      .then(
+        (established) => settle(established),
+        (error: unknown) => settle(
+          { status: 'refused', reason: 'unreachable' },
+          () => { this.reportUnexpectedEstablishmentRejection(error); },
+        ),
+      )
       .finally(() => {
         // The establishment-owned late verdict above completes before this
         // clear. A re-entrant/new caller therefore cannot start a successor
         // establishment while the old slot's own emit path is unfinished.
         if (this.establishment === slot) this.establishment = null;
       });
+    this.establishment = slot;
     return slot;
+  }
+
+  /**
+   * Preserve diagnosis when an internal throw is converted to DD-18's all-null refusal.
+   *
+   * The distinct kind says that typed establishment control flow failed without copying an
+   * arbitrary message or stack into the content-free channel. A broken diagnostic sink is
+   * swallowed here as it is at profile: allowing it to reject the replacement promise would
+   * recreate the silent no-verdict failure this report exists to prevent.
+   */
+  private reportUnexpectedEstablishmentRejection(error: unknown): void {
+    try {
+      this.config.onDiagnostic?.({
+        kind: 'establishment_rejected',
+        thrown: error instanceof Error ? 'error' : 'non_error',
+      });
+    } catch {
+      // Availability still has to report the original establishment failure.
+    }
   }
 
   /** One establishment: discover, optionally elect and wait, and report what happened. */
@@ -1377,17 +1429,20 @@ export class BrokerClient {
     const to = formatProfileBinding(connection.servedProfile);
     if (from === to) return;
 
-    // Optional-call, so a client with no sink is silent rather than branching. A throwing sink
-    // is the caller's fault and is deliberately NOT swallowed here: `AvailabilitySeam` catches
-    // because it fans out to many listeners and one bad listener must not deny the others
-    // their event; this is a single caller-supplied callback with nobody else to protect, and
-    // swallowing would hide a wiring bug behind a silent success.
-    this.config.onDiagnostic?.({
-      kind: 'profile_changed',
-      from,
-      to,
-      generation: connection.validatedGeneration,
-    });
+    // A diagnostic sink must not recategorize a proven ready connection as unavailable. This
+    // is especially load-bearing now that `establishConnection` converts an unexpected throw
+    // into DD-18's all-null refusal: letting the sink escape would report a healthy broker as
+    // failed. Production's sink is itself non-throwing; injected sinks are still contained.
+    try {
+      this.config.onDiagnostic?.({
+        kind: 'profile_changed',
+        from,
+        to,
+        generation: connection.validatedGeneration,
+      });
+    } catch {
+      // The profile adoption and successful connection remain authoritative.
+    }
   }
 
   /**

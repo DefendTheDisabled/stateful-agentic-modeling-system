@@ -517,7 +517,13 @@ interface Tee {
  * signal — a capture yielding no frames at all would prove the tee broken rather than the field
  * absent.
  */
-function makeTeedClient(dir: string, seam: AvailabilitySeam, expected: ComparedCore, diagnostics: ClientDiagnostic[]): {
+function makeTeedClient(
+  dir: string,
+  seam: AvailabilitySeam,
+  expected: ComparedCore,
+  diagnostics: ClientDiagnostic[],
+  diagnosticSink?: (diagnostic: ClientDiagnostic) => void,
+): {
   client: BrokerClient;
   tee: Tee;
 } {
@@ -530,7 +536,10 @@ function makeTeedClient(dir: string, seam: AvailabilitySeam, expected: ComparedC
       runtimeDirectory: dir,
       expectedProfile: expected,
       handshakeTimeoutMs: 5_000,
-      onDiagnostic: (d) => { diagnostics.push(d); },
+      onDiagnostic: (d) => {
+        diagnostics.push(d);
+        diagnosticSink?.(d);
+      },
     },
     {
       connect: (endpoint) => new Promise((resolve, reject) => {
@@ -654,6 +663,37 @@ describe('CP-063 B5 (c) — the latch, end to end', () => {
     expect(foreground.dimensions).toBe(768);
     expect(foreground.modelId).toBe('nomic-ai/nomic-embed-text-v1.5');
 
+    await client.close();
+  });
+
+  test('a throwing profile diagnostic sink cannot recategorize a ready broker as unavailable', async () => {
+    const rig = await makeFollowRig('throwing-diagnostic-sink', {
+      provider: 'cpu', initialProfile: Q8,
+    });
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const diagnostics: ClientDiagnostic[] = [];
+    const { client } = makeTeedClient(
+      rig.dir,
+      seam,
+      FP16,
+      diagnostics,
+      () => { throw new Error('deliberately broken diagnostic sink'); },
+    );
+    const { foreground } = createBrokerProviders(client, seam);
+
+    const served = await foreground.embedDocumentAttributed('successful follow');
+
+    expect(served.vector).not.toBeNull();
+    expect(served.binding).toBe('cpu/q8');
+    expect(foreground.servedBinding()).toBe('cpu/q8');
+    expect(diagnostics).toEqual([{
+      kind: 'profile_changed',
+      from: 'webgpu/fp16',
+      to: 'cpu/q8',
+      generation: rig.generation(),
+    }]);
+    expect(events).toEqual([]);
     await client.close();
   });
 

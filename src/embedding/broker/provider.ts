@@ -350,6 +350,14 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
     // sees one event. Unreachable from today's producers (all ≤128, measured — see below),
     // which is precisely why it needed fixing now: the branch exists so Phase-D wiring can
     // exceed 128, and it diverged from item 20 exactly when Phase D would use it.
+    //
+    // Residual: `liveAwaiters > 0` is only a proxy for "a caller will emit." Across this shared
+    // budget's hypothetical >128 partition loop, a live partition whose latch was spent by an
+    // earlier partition suppresses the establishment emit and adds no event — intended at the
+    // caller-visible level, but proof that the proxy and latch are not identical. The harmful
+    // converse is deterministic: after one partition emits, a later foreground partition can
+    // abandon an establishment whose own independent budget then emits a second event. Every
+    // current producer remains ≤128, so this is recorded rather than widened into this repair.
     const call = newCallEvents();
 
     // Parity-critical: see the module note. A one-item batch is the scalar path.
