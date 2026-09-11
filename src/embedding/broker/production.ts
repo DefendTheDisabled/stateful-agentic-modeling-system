@@ -28,7 +28,8 @@
  *
  * The refusals are typed ({@link BrokerCompositionRefusal}) rather than a boolean, because the
  * caller's correct response differs: an unsupported platform is permanent for this host, while
- * absent model artifacts clear themselves the first time anything embeds in-process.
+ * absent model artifacts can clear once something populates the model cache in-process — which
+ * this path never does. See the cold-machine note below for what that does and does not mean.
  *
  * ## The refusal that is NOT an error, and is the one that will fire most
  *
@@ -38,11 +39,24 @@
  * installation it does not: the 137 MB closure is downloaded lazily by the model provider on
  * first use.
  *
- * The composition therefore refuses on a cold machine, the factory falls back to
- * {@link InProcessEmbeddingProvider} (§14.2's rollback mode), that provider downloads the
- * closure, and the **next** session composes the broker successfully. This is not a workaround
- * bolted on; it is the only ordering the artifact-digest identity permits, and stating it here
- * is what stops a future reader reading the first-run fallback as a defect.
+ * The composition therefore refuses on a cold machine. **It does NOT fall back to the
+ * in-process provider**, and an earlier revision of this comment said it did — a claim Rev 48
+ * made false and Rev 51 corrects here. `createEmbeddingProvider` returns
+ * {@link UnavailableEmbeddingProvider} on any composition refusal: all-null plus one typed
+ * availability event, with no model loaded into this process. §14.2's in-process rollback is
+ * reached **only** by an explicit `embedding_broker_enabled: false`, never automatically, which
+ * is DD-09's no-automatic-fallback rule — putting ONNX Runtime into a host that asked not to
+ * have it is precisely the outcome that rule exists to prevent.
+ *
+ * The consequence for a cold machine is therefore stated plainly rather than softened: nothing
+ * here downloads the closure, so the refusal persists for this provider's lifetime and clears
+ * only when some *other* in-process embedding path populates the cache, or at the next session
+ * once it has. That ordering is still the only one the artifact-digest identity permits — a
+ * client cannot state its expected profile before the model exists on disk — and stating it
+ * here is what stops a future reader reading the first-run refusal as a defect. Rev 51 also
+ * makes the refusal's *host-visible* ending truthful: it enters the realm condition as
+ * `broker_composition_refused`, whose recovery class is `replace_realm`, because a refused
+ * composition genuinely does not recover within this process.
  *
  * ## Purity (§9.1 item 21)
  *
