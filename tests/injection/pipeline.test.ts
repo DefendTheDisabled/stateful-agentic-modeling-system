@@ -8,6 +8,7 @@ import { Database } from 'bun:sqlite';
 import { createTestDb, seedEntries, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
 import { getContext, resolveSessionBoundary } from '../../src/injection/pipeline.js';
+import { formatInjection } from '../../src/injection/formatting.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import type { GetContextInput } from '../../src/types.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
@@ -472,5 +473,170 @@ describe('CP-070 inactive-type quarantine', () => {
       { access_count: 0, storage_strength: 0.5 },
       { access_count: 0, storage_strength: 0.5 },
     ]);
+  });
+});
+
+// ─── CP-stm-074 C7d / C7g / C8: what Tier-1 budgeting and formatting ACTUALLY do ──────
+//
+// The SPEC described Tier 1 as "compiled into every injection", with a headers-and-counts
+// ultra-compact fallback, and §6.5.1 rule 4 described a second 500-token/500-character
+// truncation at format time. None of that is what the code does. `applyTier1Budget` gives
+// each already-ordered row full content, else a fitting stored `compact_summary`, else
+// nothing; and every formatter calls `truncateContent(entry.content)` with no estimate, so
+// its truncation branch is unreachable.
+//
+// These tests pin that RUNTIME BEHAVIOUR — which is what the corrected SPEC text and the two
+// corrected source comments describe. They do not read the SPEC or those comments, and so
+// cannot detect documentary drift on their own; reverting the prose while leaving behaviour
+// intact would still pass here.
+describe('CP-stm-074: implemented Tier-1 representation, ordering and formatting', () => {
+  const TAIL = 'CP074_TAIL_BEYOND_CHAR_500';
+  const SUMMARY_MARK = 'CP074_STORED_SUMMARY_MARK';
+  const LEGACY_TRUNCATION_MARKER = '... [use sams_get_state for full content]';
+
+  // 927 chars: the tail sentinel begins past character 900, so ANY 500-character truncation
+  // removes it. estimated_tokens is set to 600 (> the 500-token truncation threshold), which
+  // is the condition under which the retired rule claimed truncation would apply.
+  const BODY = `${'x'.repeat(900)} ${TAIL}`;
+  const SUMMARY = `Stored summary ${SUMMARY_MARK}.`; // 41 chars → ceil(41/4) = 11 tokens
+  const FULL_BODY_TOKENS = 600;
+
+  interface Tier1Seed {
+    id: string;
+    type?: string;
+    tokens?: number;
+    summary?: string | null;
+    modifiedAt?: string;
+  }
+
+  /** Sentinels live ONLY in content and compact_summary — never in ids, titles, tags or
+   *  sections — so no assertion below can be satisfied by metadata echoing the sentinel.
+   *
+   *  `injection_log.state_entry_id` references `state_entries(id)` WITHOUT `ON DELETE
+   *  CASCADE` (unlike state_history / state_lineage / retrieval_feedback), so a re-seed
+   *  after a logged getContext call fails the foreign key. The confusable control below
+   *  deliberately re-seeds mid-test, so the log is cleared first. */
+  const seedTier1 = (rows: Tier1Seed[]): void => {
+    db.exec('DELETE FROM injection_log');
+    db.exec('DELETE FROM state_entries');
+    for (const row of rows) {
+      db.prepare(`
+        INSERT INTO state_entries
+          (entry_id, type, title, content, compact_summary, injection_priority, actor_type,
+           actor_id, confidence, epistemic_status, foundational, estimated_tokens,
+           created_at, modified_at)
+        VALUES (?, ?, ?, ?, ?, 'ALWAYS_LOADED', 'agent', 'test', 0.9, 'asserted', 0, ?,
+                datetime('now'), ?)
+      `).run(
+        row.id,
+        row.type ?? 'project_state',
+        `Title for ${row.id}`,
+        BODY,
+        row.summary === undefined ? SUMMARY : row.summary,
+        row.tokens ?? FULL_BODY_TOKENS,
+        row.modifiedAt ?? '2026-01-01 00:00:00',
+      );
+    }
+  };
+
+  /** tier1Budget = min(maxTokens × ratio, cap); ratio 1.0 makes `cap` the budget exactly. */
+  const contextAtTier1Budget = (cap: number) => getContext(
+    db,
+    { project_id: 'test-project', session_id: 'ses_test' },
+    undefined, undefined, undefined,
+    { ...CONFIG_DEFAULTS, injection_max_tokens: 25000, tier1_budget_ratio: 1.0, tier1_budget_cap: cap },
+  );
+
+  test('one entry yields full content, stored summary, then nothing as the budget shrinks', async () => {
+    seedTier1([{ id: 'budget-subject' }]);
+
+    // 600 ≤ 6000 → full content.
+    const large = await contextAtTier1Budget(6000);
+    expect(large.tier_1_content.map(e => e.entry_id)).toEqual(['budget-subject']);
+    expect(large.tier_1_content[0]!.content).toContain(TAIL);
+    expect(large.tier_1_content[0]!.content).not.toContain(SUMMARY_MARK);
+
+    // 600 > 100, but the 11-token stored summary fits → summary, and the body is NOT present.
+    const intermediate = await contextAtTier1Budget(100);
+    expect(intermediate.tier_1_content.map(e => e.entry_id)).toEqual(['budget-subject']);
+    expect(intermediate.tier_1_content[0]!.content).toContain(SUMMARY_MARK);
+    expect(intermediate.tier_1_content[0]!.content).not.toContain(TAIL);
+
+    // Neither representation fits → the entry is skipped outright. There is no
+    // headers-and-counts substitute, and the available-state index does not rescue it:
+    // that index is built from scored TIER-2 candidates minus selected ids.
+    const tiny = await contextAtTier1Budget(5);
+    expect(tiny.tier_1_content).toEqual([]);
+    expect(tiny.available_state_index.map(e => e.entry_id)).not.toContain('budget-subject');
+  });
+
+  test('the confusable control: at the SAME budget, only the summary-bearing twin survives', async () => {
+    // Tested in isolation so neither row can consume budget the other needed. The two runs
+    // differ in exactly one field — compact_summary — and must give opposite results. A
+    // token-arithmetic assertion alone would not discriminate these.
+    seedTier1([{ id: 'twin', summary: SUMMARY }]);
+    const withSummary = await contextAtTier1Budget(100);
+
+    seedTier1([{ id: 'twin', summary: null }]);
+    const withoutSummary = await contextAtTier1Budget(100);
+
+    expect(withSummary.tier_1_content.map(e => e.entry_id)).toEqual(['twin']);
+    expect(withoutSummary.tier_1_content).toEqual([]);
+  });
+
+  // `formatInjection` dispatches by entry type to FIVE distinct entry formatters, and the
+  // C8a claim ("the formatter's five entry-formatting functions pass only entry.content")
+  // is about all of them. Exercising one type would leave four call sites free to acquire a
+  // truncating estimate without any test noticing, so each path gets its own case.
+  const FORMATTER_PATHS: Array<{ type: string; formatter: string }> = [
+    { type: 'project_state', formatter: 'formatProjectStateEntry' },
+    { type: 'constraint', formatter: 'formatBulletEntry (shared by constraint/decision/todo/guide)' },
+    { type: 'working_model', formatter: 'formatWorkingModelEntry' },
+    { type: 'observation', formatter: 'formatObservationEntry' },
+    { type: 'agent_state', formatter: 'formatAgentStateEntry' },
+  ];
+
+  for (const { type, formatter } of FORMATTER_PATHS) {
+    test(`formatInjection applies no second truncation via ${formatter}`, async () => {
+      seedTier1([{ id: `format-${type}`, type }]);
+
+      // estimated_tokens is 600 — over the retired rule's 500-token threshold — and the tail
+      // sits past character 900. Both survive, because the formatter never receives an
+      // estimate and its truncation branch is therefore unreachable.
+      const full = formatInjection(await contextAtTier1Budget(6000));
+      expect(full).toContain(TAIL);
+      expect(full).not.toContain(LEGACY_TRUNCATION_MARKER);
+
+      // When the pipeline selected the summary, the formatter renders that and nothing
+      // more; it does not reach back for the body.
+      const summarised = formatInjection(await contextAtTier1Budget(100));
+      expect(summarised).toContain(SUMMARY_MARK);
+      expect(summarised).not.toContain(TAIL);
+      expect(summarised).not.toContain(LEGACY_TRUNCATION_MARKER);
+    });
+  }
+
+  test('Tier 1 is ordered by entry type, then modified_at DESC, then entry_id ASC', async () => {
+    // Type order first. Insertion order is deliberately scrambled relative to the expected
+    // result, so a stable-insertion-order bug cannot masquerade as correct ordering.
+    seedTier1([
+      { id: 'd-observation', type: 'observation', tokens: 10 },
+      { id: 'b-constraint', type: 'constraint', tokens: 10 },
+      { id: 'a-project-state', type: 'project_state', tokens: 10 },
+      { id: 'c-working-model', type: 'working_model', tokens: 10 },
+    ]);
+    const byType = await contextAtTier1Budget(6000);
+    expect(byType.tier_1_content.map(e => e.entry_id)).toEqual([
+      'a-project-state', 'b-constraint', 'c-working-model', 'd-observation',
+    ]);
+
+    // Within one type: newer modified_at first, and entry_id ASC breaks an exact tie.
+    seedTier1([
+      { id: 'zz-tied', tokens: 10, modifiedAt: '2026-01-01 00:00:00' },
+      { id: 'older', tokens: 10, modifiedAt: '2025-06-01 00:00:00' },
+      { id: 'aa-tied', tokens: 10, modifiedAt: '2026-01-01 00:00:00' },
+    ]);
+    const byRecency = await contextAtTier1Budget(6000);
+    expect(byRecency.tier_1_content.map(e => e.entry_id)).toEqual(['aa-tied', 'zz-tied', 'older']);
   });
 });

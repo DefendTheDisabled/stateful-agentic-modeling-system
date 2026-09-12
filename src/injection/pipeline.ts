@@ -401,7 +401,7 @@ function loadTier1(db: Database): Tier1Row[] {
 
 /**
  * Apply Tier 1 budget cap (Step 5, §6.4).
- * Uses section priority ordering. Falls back to compact_summary if over budget.
+ * Processes already ordered rows: full content, a fitting compact_summary, or skip.
  */
 function applyTier1Budget(
   rows: Tier1Row[],

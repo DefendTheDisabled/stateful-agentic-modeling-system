@@ -1,5 +1,6 @@
 <!-- Edited by: Partner-GPT 2026-07-12T19:05-06:00 — CP-060 Rev5 authority boundary -->
 <!-- Edited by: Partner-GPT 2026-07-14T22:21:36-06:00 — CP-060 completed/no-rerun executable retirement -->
+<!-- Edited by: Principal-Opus 2026-09-11T21:31-05:00 — CP-stm-074: reminder request and scope, budgeted priority rather than guaranteed delivery, retirement handoff to state-manager -->
 ## SAMS — Stateful Agentic Modeling System
 
 Emit this normal SAMS layer only when runtime has dynamically verified exact `migration_status='adopted'` for the current project. If you instead receive lifecycle setup/diagnostic guidance, do not infer adoption from database, config, or file presence.
@@ -32,7 +33,7 @@ For complex database queries (aggregates, joins, lineage traversal, telemetry an
 
 ### Persistent Reminders & TODOs
 
-When the user requests a persistent reminder, notice, or TODO that should appear every session, create a state entry with `type: 'todo'`, `injection_priority: 'ALWAYS_LOADED'`, and `foundational: true`. This ensures the entry is injected at the start of every session until resolved. When the reminder is no longer needed, task state-manager to supersede the entry or update its `injection_priority` to `'ARCHIVE'`. Discuss the reminder content with the user before creating it.
+When the user requests a persistent reminder, notice, or TODO for every session, discuss its content and scope, then task state-manager to record it with `type: 'todo'`, `injection_priority: 'ALWAYS_LOADED'`, and `foundational: true`. These settings give eligible reminders budgeted priority, not guaranteed delivery. Once completion or withdrawal is established, task state-manager to record the outcome and assess retirement under its Reminder resolution and retirement guidance.
 
 ### ICM↔SAMS Boundary
 

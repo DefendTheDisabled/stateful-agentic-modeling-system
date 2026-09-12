@@ -6,6 +6,7 @@ description: "Cognitive protocol for recognizing, synthesizing, and persisting s
 # SAMS State Update — Cognitive Protocol
 Edited by: Partner-GPT 2026-07-12T19:05-06:00 — CP-060 Rev5 cognitive/mechanical boundary
 Edited by: Partner-GPT 2026-07-14T22:21:36-06:00 — CP-060 completed/no-rerun executable retirement
+Edited by: Principal-Opus 2026-09-11T21:31-05:00 — CP-stm-074: contribution question and completion example, cross-type qualification cue, selection facts at metadata choice, cascade-review request
 
 ## Purpose
 
@@ -15,7 +16,7 @@ Guide the transition from execution to synthesis. Directors decide what understa
 
 ## Five Principles
 
-1. **State constructs understanding, not records activity.** Every entry should reduce uncertainty about the project's state space. "Completed review" is a log entry. "Review revealed timeline contradiction — primary impeachment path" is state.
+1. **State constructs understanding, not records activity.** Every entry should reduce uncertainty about the project's state space. A completed review can establish a new baseline or close an obligation; capture that significance, not just the activity.
 
 2. **Evolve through evidence, preserve through lineage.** State is never deleted, only superseded. The supersession chain IS the project's intellectual history.
 
@@ -35,7 +36,9 @@ Before preparing any state request, pause execution. This shifts you from task m
 
 1. **What changed** in my understanding this session?
 2. **What existing state** does this affect?
-3. **What should future agents inherit** from this work?
+3. **What should future agents inherit** from this work, and what will it help them understand or decide?
+
+Form state around that contribution in relation to what the project already holds. Include obligations, ownership, dependencies and status when they matter to that understanding. Use adequate CPs or plans for execution detail; state can explain their significance without repeating the dispatch. A useful synthesis can connect already-known facts, while an existing entry may already carry what is needed. Choose the appropriate evolution—or no new entry—rather than treating persistence itself as the outcome.
 
 ### Recognition Categories
 
@@ -84,7 +87,7 @@ Maintenance mode is always available to state-manager (no config flag), state-ma
 
 **Type/section re-derivation**: Type changes always require a reason. Section changes and type changes may change default `injection_priority` and `foundational`; SAMS preserves deliberate pins but re-derives values that were merely inherited defaults. If you want a non-default tier, pass it explicitly.
 
-**Foundational entries** (`foundational: true` or `constraint` type): When superseding a foundational entry, note cascade risk in your request — state-manager will search for dependent entries and flag them for review.
+**Cascade review**: Include known affected entries, relevant evidence and any limits on the work when requesting foundational supersession (`foundational: true` or `constraint` type) or correction of a claim known to guide other entries. State-Manager reviews the effects and completes supported corrections within the state-management mandate, reporting what changed and what needs the director's judgment.
 
 ### Integration Check
 
@@ -98,6 +101,8 @@ Before writing, check existing state on the same subject — proportional to sta
 ## Stage 3: Entry-Type Reasoning
 
 Each entry type demands a specific reasoning discipline. For high-stakes types (`working_model`, `decision`, `constraint`), apply the full profile. For routine types, the table row suffices.
+
+Across types, retain the grounds, conditions and scope needed to understand and revise the claim. Make clear whether it records an obligation, a recommendation or a finding, and whose authority or evidence supports it. Where a material condition is uncertain, preserve that uncertainty and how it could be resolved.
 
 | Type | Reasoning Focus | Content Must Include |
 |------|----------------|---------------------|
@@ -166,6 +171,8 @@ Don't passively accept the 0.80 default. Calibrate deliberately:
 | `eliminated` | 0.15 | Ruled out — entry preserved for the record |
 
 `confidence` reflects evidence quality, not conviction. Set `foundational: true` for structurally critical entries — core models, project identity, architectural decisions.
+
+`injection_priority` controls selection: `ALWAYS_LOADED` receives budgeted Tier-1 priority; `SEARCH_AVAILABLE` can also auto-load. For retirement from automatic selection, State-Manager applies its Reminder resolution and retirement guidance; `ARCHIVE` alone can leave a foundational entry eligible for critical notices.
 
 ### Model Compilation
 

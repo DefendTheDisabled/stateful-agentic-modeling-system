@@ -7,7 +7,7 @@
  *
  * ⚠ Group by type, order by relevance_score DESC within groups
  * ⚠ Show confidence only when it differs from default 0.8 or non-asserted/verified
- * ⚠ Entries over 500 tokens use compact_summary or truncation
+ * ⚠ Render the pipeline-selected content; formatting applies no second truncation
  * ⚠ Empty sections are omitted
  */
 
