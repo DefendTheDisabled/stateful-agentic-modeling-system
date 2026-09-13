@@ -69,6 +69,7 @@
 import {
   embeddingRecoveryClass,
   type EmbeddingAvailabilityCondition,
+  type EmbeddingBrokerReason,
   type EmbeddingClassifierSignalId,
   type EmbeddingOperationPhase,
   type EmbeddingRecoveryClass,
@@ -95,14 +96,54 @@ const HEALTH_CONTRACT_VERSION = 1;
 
 export const EMBEDDING_HEALTH_SYMBOL_KEY = 'dtd.sams.embedding-health.v1';
 
+/**
+ * The runtime mirror of {@link EmbeddingUnavailableReason}, used by the envelope
+ * compatibility gate below.
+ *
+ * `satisfies` proves every listed member belongs to the union; the two
+ * `AssertNever` guards below prove the reverse direction too. A type annotation
+ * alone would not catch a union member omitted from the runtime tuple — exactly
+ * the drift that makes entry succeed while the next reader sees no condition.
+ */
+const VALID_UNAVAILABLE_REASONS = [
+  'terminal_device_loss',
+  'ownership_stall',
+  'broker_unavailable',
+  'broker_composition_refused',
+] as const satisfies readonly EmbeddingUnavailableReason[];
+
+type RuntimeUnavailableReason = (typeof VALID_UNAVAILABLE_REASONS)[number];
+type AssertNever<T extends never> = T;
+type _MissingRuntimeUnavailableReason = AssertNever<
+  Exclude<EmbeddingUnavailableReason, RuntimeUnavailableReason>
+>;
+type _UnexpectedRuntimeUnavailableReason = AssertNever<
+  Exclude<RuntimeUnavailableReason, EmbeddingUnavailableReason>
+>;
+
 // ─── Toast contract (§6.14) ─────────────────────────────────────────────────
 
-/** Selector key for the three frozen payloads. */
-export type ToastSelector = 'entered:replace_realm' | 'entered:may_self_clear' | 'escalated:replace_realm';
+/**
+ * Selector key for the frozen payloads.
+ *
+ * There is no `escalated:*` member for the self-clearing classes, and that is a
+ * rule rather than an omission: {@link enterUnavailable} only ever escalates
+ * TOWARD `terminal_device_loss`, so `escalated:replace_realm` is the one repeat
+ * dispatch the contract permits. CP-063 B3's `entered:broker_may_recover`
+ * inherits that shape — a broker outage can escalate to terminal, never the
+ * reverse, and a repeat observation of the same outage claims nothing.
+ */
+export type ToastSelector =
+  | 'entered:replace_realm'
+  | 'entered:may_self_clear'
+  | 'entered:broker_may_recover'
+  | 'escalated:replace_realm'
+  | 'cleared:broker_may_recover';
 
 /**
- * The three frozen toast payloads (§6.14). Present state only: no identifier,
- * and no promise of any later notice. Asserted byte-identical by V-23.
+ * The five frozen toast payloads (§6.14). No identifier is retained. The four
+ * outage/escalation payloads last 16 seconds; the recovery payload lasts 8.
+ * Asserted byte-identical by V-23.
  *
  * The escalation payload exists because the earlier statement BECOMES FALSE. A
  * user told "this may clear on its own" who is never told it now requires
@@ -114,24 +155,42 @@ export const FROZEN_TOAST_PAYLOADS = Object.freeze({
     title: 'SAMS: semantic embeddings unavailable',
     message: 'Semantic embeddings are currently unavailable in an affected OpenCode process for this project. Keyword/FTS retrieval remains available. This will not clear on its own; recovery is replacement of that process.',
     variant: 'warning',
-    duration: 8000,
+    duration: 16000,
   } as const),
   'entered:may_self_clear': Object.freeze({
     title: 'SAMS: semantic embeddings unavailable',
     message: 'An embedding operation has not settled in an affected OpenCode process for this project, so semantic embeddings are currently unavailable there. Keyword/FTS retrieval remains available. This may clear on its own if the operation settles.',
     variant: 'warning',
-    duration: 8000,
+    duration: 16000,
+  } as const),
+  /**
+   * CP-063 B3. Distinct from `entered:may_self_clear` because that payload's
+   * cause clause — *"an embedding operation has not settled"* — is false during
+   * a broker outage: there is no unsettled operation in this realm, the model
+   * owner is another process that is not answering.
+   */
+  'entered:broker_may_recover': Object.freeze({
+    title: 'SAMS: semantic embeddings unavailable',
+    message: 'The separate embedding service for this project is not currently returning results, so semantic embeddings are unavailable in an affected OpenCode process. Keyword/FTS retrieval remains available. This may clear on its own when that service returns.',
+    variant: 'warning',
+    duration: 16000,
   } as const),
   'escalated:replace_realm': Object.freeze({
     title: 'SAMS: embedding fault is now terminal',
     message: 'The stalled embedding operation previously reported in an affected OpenCode process for this project has been classified as a terminal fault. It will no longer clear on its own; recovery is replacement of that process. Keyword/FTS retrieval remains available.',
     variant: 'warning',
+    duration: 16000,
+  } as const),
+  'cleared:broker_may_recover': Object.freeze({
+    title: 'SAMS: semantic embeddings restored',
+    message: 'The separate embedding service for this project is returning results again. Semantic embeddings are available in this OpenCode process.',
+    variant: 'info',
     duration: 8000,
   } as const),
 });
 
 /**
- * AUDIT FINDING MF-12 — the payload type is the UNION OF THE THREE CONSTANTS,
+ * AUDIT FINDING MF-12 — the payload type is the UNION OF THE FIVE CONSTANTS,
  * not a structural shape.
  *
  * This was previously an interface declaring `title: string; message: string`,
@@ -140,7 +199,7 @@ export const FROZEN_TOAST_PAYLOADS = Object.freeze({
  * carrying arbitrary strings, so the closed-adapter property §6.14 freezes was
  * declared but not implemented (§16.1 criterion 41).
  *
- * Derived from the constants so the three literal payloads are the only
+ * Derived from the constants so the five literal payloads are the only
  * inhabitants: arbitrary text no longer typechecks. The runtime membership
  * check below closes the same hole for untyped callers.
  */
@@ -149,7 +208,7 @@ export type FrozenToastPayload = (typeof FROZEN_TOAST_PAYLOADS)[ToastSelector];
 export type ToastAdapter = (payload: FrozenToastPayload) => void;
 
 /**
- * Runtime membership: the value must BE one of the three frozen constants, by
+ * Runtime membership: the value must BE one of the five frozen constants, by
  * identity. Types alone cannot protect a boundary that untyped callers reach,
  * and §6.14 makes the adapter closed rather than merely well-typed.
  */
@@ -162,12 +221,14 @@ export function isFrozenToastPayload(value: unknown): value is FrozenToastPayloa
 
 // ─── Frozen instruction text (§6.12) ────────────────────────────────────────
 
-/** Selector key for the four frozen instruction texts (2 roles × 2 classes). */
+/** Selector key for the frozen instruction texts (2 roles × 3 recovery classes). */
 export type InstructionSelector =
   | 'primary:replace_realm'
   | 'primary:may_self_clear'
+  | 'primary:broker_may_recover'
   | 'delegated:replace_realm'
-  | 'delegated:may_self_clear';
+  | 'delegated:may_self_clear'
+  | 'delegated:broker_may_recover';
 
 /**
  * The four frozen system-instruction texts (§6.12). These are model-visible
@@ -186,6 +247,11 @@ export const FROZEN_INSTRUCTION_TEXTS: Readonly<Record<InstructionSelector, stri
   'primary:may_self_clear': '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: an embedding operation has not settled. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own if the operation settles. Tell the user once, briefly, then continue the work in progress. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
   'delegated:replace_realm': '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project. Keyword/FTS retrieval is unaffected and remains available. This condition will not clear on its own; it ends when this OpenCode/Bun process is replaced. Note it in your ordinary return to the agent that called you, and otherwise continue your assigned work. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
   'delegated:may_self_clear': '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: an embedding operation has not settled. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own if the operation settles. Note it in your ordinary return to the agent that called you, and otherwise continue your assigned work. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
+  // CP-063 B3. Same shape and same negative clause as the four above; only the
+  // cause and ending clauses differ, because for a broker outage both of the
+  // existing ones are false statements to an agent (see `types.ts`).
+  'primary:broker_may_recover': '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: the separate embedding service is not returning results. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own when that service returns. Tell the user once, briefly, then continue the work in progress. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
+  'delegated:broker_may_recover': '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: the separate embedding service is not returning results. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own when that service returns. Note it in your ordinary return to the agent that called you, and otherwise continue your assigned work. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
 });
 
 /** Total instruction selector over the closed domain. No default branch. */
@@ -324,11 +390,24 @@ function isCompatible(value: unknown): value is HealthEnvelope {
     // and episode epoch. `available:true` is a closed one-field variant, but the
     // `false` branch carries required fields and each must be present and typed.
     if (state.available === false) {
-      if (state.reason !== 'terminal_device_loss' && state.reason !== 'ownership_stall') return false;
+      // CP-063 B3 — §7.2b's *"Extend runtime reason validation"* clause, and the reason it
+      // exists. This check is the envelope's own compatibility gate, so a reason missing from
+      // it does not merely fail validation: `enterUnavailable` writes the state and verifies
+      // it by reading `env.state` DIRECTLY, so the write reports `entered` and succeeds —
+      // and then the very next read through `envelope()` finds the envelope incompatible,
+      // returns null, and `getEmbeddingAvailability()` answers `{ available: true }`. The
+      // condition would be set and instantly invisible to every reader, with no error
+      // anywhere. Extending the reason union without extending THIS list is therefore a
+      // silent-outage defect, not a type-level omission.
+      //
+      // Derived from one list so the type and the runtime gate cannot drift apart again.
+      if (!VALID_UNAVAILABLE_REASONS.includes(state.reason as EmbeddingUnavailableReason)) {
+        return false;
+      }
       if (typeof state.enteredAtMs !== 'number') return false;
       if (typeof state.episodeEpoch !== 'number') return false;
-      // Present only for `ownership_stall`, but the field itself is required and
-      // must be a number or an explicit null — never absent or another type.
+      // Present for every non-terminal reason, but the field itself is required
+      // and must be a number or an explicit null — never absent or another type.
       if (state.token !== null && typeof state.token !== 'number') return false;
       if (state.generation !== null && typeof state.generation !== 'number') return false;
       // AUDIT N-01 (a). `HealthUnavailableState` requires `toastClaimed` and
@@ -453,6 +532,7 @@ export interface EnterUnavailableResult {
 }
 
 export interface UnavailableDetail {
+  readonly brokerReason?: EmbeddingBrokerReason | null;
   readonly classification?: EmbeddingClassifierSignalId | null;
   readonly phase?: EmbeddingOperationPhase | null;
 }
@@ -498,8 +578,21 @@ export function enterUnavailable(
     return { transition: 'unchanged', episodeEpoch: current.episodeEpoch, toastClaimed: false };
   }
 
-  // ── Repeat observation of an existing stall claims nothing. ──
-  if (!current.available && reason === 'ownership_stall') {
+  // ── Repeat observation of an existing NON-TERMINAL condition claims nothing. ──
+  //
+  // CP-063 B3 generalizes the former `reason === 'ownership_stall'` test to "any
+  // reason that is not terminal". **This changes no existing behaviour**: before
+  // B3, `ownership_stall` was the only non-terminal reason, so the two forms
+  // were extensionally identical on the old domain. What it adds is that a new
+  // reason cannot accidentally re-enter an already-unavailable realm, minting a
+  // fresh episode and a fresh toast for every repeat observation of one outage.
+  // That matters most for the broker, whose failures arrive per embedding call:
+  // a blocked backfill would otherwise toast once per document.
+  //
+  // The asymmetry is deliberate and is the escalation rule below: only
+  // `terminal_device_loss` may supersede a live condition, because it is the
+  // one transition where the required user action materially changes.
+  if (!current.available && reason !== 'terminal_device_loss') {
     return { transition: 'unchanged', episodeEpoch: current.episodeEpoch, toastClaimed: false };
   }
 
@@ -568,8 +661,18 @@ export function enterUnavailable(
       enteredAtMs: now,
       episodeEpoch,
       toastClaimed: true,
-      token: reason === 'ownership_stall' ? token : null,
-      generation: reason === 'ownership_stall' ? generation : null,
+      // CP-063 B3: the episode key is stored for every NON-TERMINAL reason, not
+      // only `ownership_stall`. `clearUnavailable` matches on this pair, so a
+      // reason that stored `null` here could never be cleared by its own
+      // producer — the broker condition would be permanent in practice while
+      // its instruction text promised recovery. Terminal keeps `null` because
+      // terminal is absorbing and has nothing to match.
+      //
+      // Behaviour on the pre-B3 domain is unchanged: `ownership_stall` stored
+      // the pair before and stores it now; `terminal_device_loss` stored `null`
+      // before and stores `null` now.
+      token: reason === 'terminal_device_loss' ? null : token,
+      generation: reason === 'terminal_device_loss' ? null : generation,
     };
     // Read back by VALUE, which also catches a receiver that stores something
     // other than what was written.
@@ -605,6 +708,7 @@ export function enterUnavailable(
     token,
     generation,
     classification: detail.classification ?? null,
+    brokerReason: detail.brokerReason ?? null,
   });
 
   // The claim was taken above; dispatch happens here, before returning.
@@ -636,6 +740,7 @@ export function clearUnavailable(token: number, generation: number): boolean {
   const cleared = {
     reason: current.reason,
     episodeEpoch: current.episodeEpoch,
+    toastClaimed: current.toastClaimed,
     token: current.token,
     generation: current.generation,
   };
@@ -648,6 +753,15 @@ export function clearUnavailable(token: number, generation: number): boolean {
     token: cleared.token,
     generation: cleared.generation,
   });
+
+  // `toastClaimed` is the entry transition's dispatch entitlement, not a
+  // delivery acknowledgment. A recoverable broker episode that claimed entry
+  // therefore closes its user-visible statement even if no adapter received
+  // the opening toast. Permanent classes intentionally dispatch no recovery.
+  if (cleared.toastClaimed
+    && embeddingRecoveryClass(cleared.reason) === 'broker_may_recover') {
+    dispatchToast(env, 'cleared:broker_may_recover');
+  }
 
   return true;
 }

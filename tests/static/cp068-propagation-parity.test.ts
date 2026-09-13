@@ -30,6 +30,16 @@ function body(content: string): string {
   return match ? content.slice(match[0].length) : content;
 }
 
+/** The `description:` value from a file's frontmatter. `body()` discards this region, so
+ *  nothing else in this file can observe the caller-facing description (CP-stm-074 C5d). */
+function frontmatterDescription(path: string): string {
+  const frontmatter = /^---\n([\s\S]*?)\n---\n/u.exec(read(path));
+  if (!frontmatter) throw new Error(`no frontmatter block in ${path}`);
+  const line = frontmatter[1]!.split('\n').find(candidate => candidate.startsWith('description:'));
+  if (line === undefined) throw new Error(`no description field in ${path}`);
+  return line.slice('description:'.length).trim();
+}
+
 const SKILLS = ['sams-state-update', 'sams-schema', 'state-migration', 'sams-calibrated-sqlite-migration'] as const;
 
 interface Asset {
@@ -42,7 +52,13 @@ interface Asset {
 /** The C-18 manifest is PER-ASSET, not uniform. `base.md` and `state-update.md` have no
  *  deployed and no ACF copy; the four skills have no ACF mirror; the Partner prompts are
  *  deployed-only and are not installer-managed. ACF mirrors are inert and regenerate after
- *  release (SS12.1 step 7), so they are deliberately not asserted here. */
+ *  release (SS12.1 step 7), so they are deliberately not asserted here.
+ *
+ *  CP-stm-074 appends the working-model curation reference LAST, deliberately: the existing
+ *  tests below index `ASSETS[1..5]` by position, so a new row may only be added after them.
+ *  The reference is installer-managed (`installer.ts` TEMPLATE_MANIFEST carries
+ *  `skills/sams-state-update/references/working-model-curation.md`), so it has all three
+ *  locations. It has no frontmatter, so `body()` returns it whole. */
 const ASSETS: Asset[] = [
   {
     name: 'base.md',
@@ -68,6 +84,18 @@ const ASSETS: Asset[] = [
     staging: join(STATE_MODEL_ROOT, 'sams-opencode-config', 'skills', skill, 'SKILL.md'),
     deployed: join(DEPLOYED_ROOT, 'skills', skill, 'SKILL.md'),
   })),
+  {
+    name: 'sams-state-update/references/working-model-curation.md',
+    source: join(
+      STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills',
+      'sams-state-update', 'references', 'working-model-curation.md',
+    ),
+    staging: join(
+      STATE_MODEL_ROOT, 'sams-opencode-config', 'skills',
+      'sams-state-update', 'references', 'working-model-curation.md',
+    ),
+    deployed: join(DEPLOYED_ROOT, 'skills', 'sams-state-update', 'references', 'working-model-curation.md'),
+  },
 ];
 
 const PARTNER_PROMPTS = [
@@ -120,11 +148,62 @@ describe('CP-068 T-11 propagation manifest parity', () => {
     // value, so it does not depend on these two staying equal or staying different.
     expect(read(ASSETS[2]!.source!)).toContain('model: openai/gpt-5.6-terra');
     expect(read(ASSETS[2]!.deployed!)).toContain('model: openai/gpt-5.6-terra');
+
+    // CP-stm-074 C5d: `body()` strips frontmatter, so the loop above is blind to the
+    // caller-facing `description`. A deployed file with the correct body and a stale
+    // description would otherwise satisfy every assertion in this file. `installTemplates`
+    // preserves `model:` and nothing else in frontmatter, so description must be equal.
+    expect(frontmatterDescription(ASSETS[2]!.deployed!)).toBe(frontmatterDescription(ASSETS[2]!.source!));
+  });
+
+  /** CP-stm-074 C5d changes the manager's caller-facing `description`. `body()` strips
+   *  frontmatter, so the body parity test above cannot see it: a description that propagated
+   *  to only one tier would pass every assertion there. `installTemplates` preserves the
+   *  deployed `model:` field and NOTHING else in frontmatter, so `description` is expected to
+   *  be equal at all three tiers. That is a different contract from model preservation, which
+   *  stays covered separately in tests/plugin/installer.test.ts against a synthetic value.
+   *
+   *  This test asserts the approved VALUE, at the two tiers this repository owns. Equality
+   *  with the DEPLOYED copy is asserted in the deployed-parity test above, alongside the
+   *  other deployed assertions, because deployment is a separate and separately-authorized
+   *  step (CP-stm-074 SS7.3 distinguishes source-side checks from deployed parity still
+   *  awaiting approved propagation). Splitting them this way keeps the approved-value check
+   *  runnable before propagation without ever reporting deployed parity it has not checked. */
+  test('C5d: the manager description carries the approved value at source and staging', () => {
+    const manager = ASSETS[2]!;
+    expect(manager.name).toBe('state-manager.md');
+
+    const sourceDescription = frontmatterDescription(manager.source!);
+    expect(sourceDescription).toBe(
+      'SAMS state management agent. Executes governed writes and curates affected state '
+      + "within the request's scope unless the caller narrows that work. Reports reasoning, "
+      + 'uncertainty, and results.',
+    );
+    expect({ path: manager.staging!, description: frontmatterDescription(manager.staging!) }).toEqual({
+      path: manager.staging!,
+      description: sourceDescription,
+    });
+  });
+
+  /** The tests below address assets by position (`ASSETS[1..5]`). Pinning the order makes an
+   *  accidental insertion fail here, where the cause is named, rather than silently
+   *  re-pointing an unrelated assertion at the wrong file. */
+  test('the manifest carries eight assets in the order the positional assertions assume', () => {
+    expect(ASSETS.map(asset => asset.name)).toEqual([
+      'base.md',
+      'state-update.md',
+      'state-manager.md',
+      '/sams-state-update',
+      '/sams-schema',
+      '/state-migration',
+      '/sams-calibrated-sqlite-migration',
+      'sams-state-update/references/working-model-curation.md',
+    ]);
   });
 });
 
 describe('CP-068 T-11 three-rule acceptance', () => {
-  test('rule 1: the retired role value is absent from all seven generic bodies, examples included', () => {
+  test('rule 1: the retired role value is absent from all eight generic bodies, examples included', () => {
     for (const { name, content } of GENERIC_BODIES) {
       expect({ asset: name, occurrences: content.split('principal-partner').length - 1 }).toEqual({
         asset: name,

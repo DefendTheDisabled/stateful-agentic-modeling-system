@@ -68,14 +68,27 @@
  * all-null array for its existing callers. There is no partial status and no null bitmap."*
  */
 
-import {
-  EMBEDDING_DOCUMENT_TIMEOUT_MS,
-  EMBEDDING_QUERY_TIMEOUT_MS,
-} from '../../constants.js';
 import type { AvailabilityReason, AvailabilitySeam } from './availability.js';
-import { batchTimeoutMs } from './constants.js';
+import {
+  BACKGROUND_CLIENT_WAIT_MS,
+  HANDSHAKE_DEADLINE_MS,
+  PROFILE_BATCH_COST,
+  STUCK_DRAINING_AFTER_MS,
+  SUPERVISOR_IDLE_SHUTDOWN_MS,
+  backgroundBudgetMs,
+  foregroundBudgetMs,
+} from './constants.js';
 import { discover, type DiscoveryResult, type ProbeOutcome } from './discovery.js';
-import { comparedCoresEqual, type ComparedCore, type ExecutionProvider } from './execution-profile.js';
+import {
+  PROFILE_BINDINGS,
+  formatProfileBinding,
+  profileFollowVerdict,
+  type BindingId,
+  type ComparedCore,
+  type ExecutionProvider,
+  type ProfileBinding,
+  type ProfileFollowRefusal,
+} from './execution-profile.js';
 import type { AclVerifier, FailureBoundConfig } from './failure-record.js';
 import { requestFrameFits, type ByteSink } from './framing.js';
 import {
@@ -93,6 +106,7 @@ import {
   encodeHandshakeClientHello,
   encodeHandshakeClientProof,
   generateNonce,
+  isSupervisorBusy,
   itemCountViolation,
   parseHandshakeServerProof,
   parseHealthObject,
@@ -105,15 +119,98 @@ import { FramedChannel, type ReadableByteSource } from './worker-transport.js';
 
 type Socketish = ReadableByteSource & ByteSink & { destroy(): void };
 
+/**
+ * The connect bound's expiry marker.
+ *
+ * A `Symbol` rather than `null`, a sentinel object, or a discriminated wrapper: it is compared
+ * by identity against whatever {@link BrokerClientDependencies.connect} resolves to, and a
+ * symbol is the one value a `Socketish` can never be. `null` would be indistinguishable from a
+ * dependency that resolved `null`, which is exactly the confusable case — the arm that plants a
+ * connect resolving a junk value must not be able to look like an expiry.
+ */
+const CONNECT_EXPIRED: unique symbol = Symbol('cp063.connect-bound-expired');
+
+/**
+ * Per-call foreground patience for a shared connection establishment.
+ *
+ * This is deliberately independent of `foregroundBudgetMs`: that is a wire
+ * work budget, while this bound decides only how long an interactive caller
+ * waits before silently falling back. The establishment continues either way.
+ */
+export const FOREGROUND_ESTABLISHMENT_PATIENCE_MS = 3_000;
+
+/** A caller verdict, never an establishment verdict. */
+const ESTABLISHMENT_ABANDONED: unique symbol = Symbol('cp063.establishment-abandoned');
+
 /* ------------------------------------------------------------------------- */
 /* Configuration                                                              */
 /* ------------------------------------------------------------------------- */
 
+/**
+ * A **content-free** client-side notice. Not an availability event, and deliberately not on
+ * {@link AvailabilitySeam}.
+ *
+ * ## Why this is a separate channel rather than another `AvailabilityReason`
+ *
+ * The seam is failure-only by construction. `AvailabilitySeam.emit`'s own contract is *"Emit
+ * exactly one update. Callers must not call this on a successful embedding"*, and §9.1 item 20
+ * fixes its population as *"every non-`ok` outcome"*. `profile_changed` accompanies a
+ * **successful** serve, so it has no expression there. Worse, it would be actively wrong:
+ * `brokerRealmReason` maps every reason onto `broker_unavailable`, so a tenth member would
+ * report a healthy broker as unavailable to CP-062's realm — and its exhaustive `switch` binds
+ * `const exhaustive: never = reason`, so adding one is a compile error at that line by design.
+ * `establishment_rejected` is the opposite separation: its caller outcome remains the existing
+ * `unreachable`, while the diagnostic records that an internal typed-return invariant broke.
+ * Making the implementation fault a tenth outcome would expose mechanism as user-facing state.
+ *
+ * ## Content-free is a type-level property here, not a review promise
+ *
+ * Every field is a closed union or a value already published in cleartext to any proven peer.
+ * {@link BindingId} has four inhabitants; `generation` is the peer's `workerGeneration`, which
+ * §4.6 already echoes in **every** response header, so naming it here discloses nothing the
+ * client did not receive on the wire. No path, no text, no vector, no `T`, no nonce, no PID.
+ */
+export type ClientDiagnostic =
+  | {
+      readonly kind: 'profile_changed';
+      /** The binding this client was operating on. Its expectation, before the first serve. */
+      readonly from: BindingId;
+      /** The binding the broker is now serving, and which this client has followed onto. */
+      readonly to: BindingId;
+      /** The served generation at the change — §4.6's echoed `workerGeneration`, or null. */
+      readonly generation: string | null;
+    }
+  | {
+      /** `establishOnce` rejected instead of returning its typed refusal. */
+      readonly kind: 'establishment_rejected';
+      /** Closed classification only: the thrown message/stack may contain paths or content. */
+      readonly thrown: 'error' | 'non_error';
+    };
+
 export interface BrokerClientConfig {
   readonly runtimeDirectory: string;
-  /** The canonical compared core this client requires (§3.5.1). Exact-equal or refuse. */
+  /**
+   * The compared core this client is **constructed** against (§3.5.1).
+   *
+   * Through Rev 45 this was also the value every downstream consumer read, because §4.4
+   * refused any peer that was not exact-equal to it, so *expected* and *served* could not
+   * differ. B5 (c) separates them: this remains the construction-time expectation and the
+   * baseline the follow guard compares against, while the profile the client actually
+   * operates on is {@link BrokerClient.servedProfile}. See {@link profileFollowVerdict}.
+   */
   readonly expectedProfile: ComparedCore;
   readonly handshakeTimeoutMs?: number;
+  /**
+   * Where content-free client notices go. Absent = the client is diagnostic-silent, which is
+   * every pre-B5(c) construction site's behaviour exactly.
+   *
+   * Optional rather than required deliberately: a client that does not care must not be made
+   * to carry a field, and §7.2b's Phase-D wiring is where a real sink is selected. A typo'd
+   * key is caught by `tsc` at the construction site (excess-property checking on an object
+   * literal, `TS2353`), which is the property that matters — a silently-never-called sink
+   * would be indistinguishable from a broker that never changed binding.
+   */
+  readonly onDiagnostic?: (diagnostic: ClientDiagnostic) => void;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -150,6 +247,45 @@ export type AutoStartOutcome =
   }
   /** The spawn was attempted and failed, or the platform composition could not be loaded. */
   | { readonly status: 'failed'; readonly detail: string };
+
+/**
+ * `MonitorStep`'s vocabulary, restated structurally rather than imported.
+ *
+ * **The same constraint that forced {@link ElectionOutcomeLike}, for the same measured
+ * reason.** An `import type` from `./monitor.js` is erased at runtime but is *still an edge
+ * the purity walker traverses* (evidence §23.4) — and `monitor.ts` imports `election.ts`,
+ * which reaches `supervisor.ts`, `launch.ts` and `worker-host.ts`. One type-only import would
+ * therefore put most of the broker into the client's **static** closure, which
+ * `embedding-broker-supervisor-purity.test.ts` asserts against by name.
+ *
+ * The duplication is guarded, not merely noted: {@link BrokerClient.runRepair} passes the
+ * genuine `MonitorStep` — in scope there through the dynamic import — into a sink typed by
+ * this union, so `tsc` checks assignability at that call site. A step added to `monitor.ts`
+ * fails to compile here rather than silently widening a trace nothing validates.
+ */
+type MonitorStep =
+  | 'repair_triage_passed'
+  | 'repair_lock_held'
+  | 'repair_probe_failed_first'
+  | 'repair_probe_failed_second'
+  | 'repair_pair_rotated'
+  | 'repair_stuck_draining_confirmed'
+  | 'repair_liveness_unanswerable'
+  | 'repair_tree_terminated'
+  | 'repair_death_unverified'
+  | 'repair_successor_elected';
+
+/**
+ * What one DD-10 repair episode produced, in the vocabulary the **client** acts on.
+ *
+ * Coarser than `MonitorOutcome` for the reason {@link AutoStartOutcome} is coarser than
+ * `ElectionOutcome`: the client's only decision is whether a supervisor is now coming up.
+ */
+export type RepairOutcome =
+  /** A successor was elected under the repair lease. Re-discover and wait for it. */
+  | { readonly status: 'repaired' }
+  /** Refused, released, or incomplete. Nothing was started; this call degrades. */
+  | { readonly status: 'not_repaired'; readonly reason: string };
 
 /** The request {@link BrokerClient} hands the election. See {@link BrokerClientDependencies.electOverride}. */
 export interface AutoStartRequest {
@@ -210,6 +346,48 @@ type ElectionOutcomeLike =
  * simply get an answer. Collapsing them told an operator to clear records that were not
  * corrupt, on a false diagnosis, for a condition that would have healed on retry.
  */
+/**
+ * `SupervisorSpawnConfig`'s shape, restated structurally for the reason
+ * {@link ElectionOutcomeLike} is: importing the genuine type from `election.ts` would put that
+ * module — and with it `supervisor.ts`, `launch.ts` and `worker-host.ts` — into this client's
+ * static closure, which `embedding-broker-supervisor-purity.test.ts` asserts against by name.
+ * An `import type` does not help; it is erased at emit but is still an edge the purity walker
+ * traverses (evidence §23.4).
+ *
+ * The duplication is **guarded rather than merely noted**: {@link supervisorSpawnConfig}'s
+ * result is passed to the real `createSupervisorSpawn` through the dynamic import, so `tsc`
+ * checks this restatement against the genuine interface at that call site. A field added to
+ * `SupervisorSpawnConfig` fails to compile here rather than being silently omitted from the
+ * command line an elector renders.
+ */
+type SupervisorSpawnConfigLike = {
+  readonly supervisorEntry: string;
+  readonly workerEntry: string;
+  readonly cacheRoot: string;
+  readonly buildIdentity: string;
+  readonly idleShutdownMs: number;
+  readonly interpreterPath?: string;
+};
+
+/**
+ * The one place {@link AutoStartConfig}'s optional idle window acquires its default.
+ *
+ * **Extracted because there are two callers and a default applied twice can differ.**
+ * `runElection` and `runRepair` each compose a spawn, and before this helper they held
+ * identical five-field literals — the shape in which a field added to one and not the other is
+ * invisible until a supervisor starts configured differently than the elector believed.
+ */
+function supervisorSpawnConfig(config: AutoStartConfig): SupervisorSpawnConfigLike {
+  return {
+    supervisorEntry: config.supervisorEntry,
+    workerEntry: config.workerEntry,
+    cacheRoot: config.cacheRoot,
+    buildIdentity: config.buildIdentity,
+    idleShutdownMs: config.idleShutdownMs ?? SUPERVISOR_IDLE_SHUTDOWN_MS,
+    interpreterPath: config.interpreterPath,
+  };
+}
+
 export function mapElectionOutcome(outcome: ElectionOutcomeLike): AutoStartOutcome {
   switch (outcome.status) {
     case 'elected': return { status: 'started', endpoint: outcome.endpoint };
@@ -253,6 +431,18 @@ export interface AutoStartConfig {
    * observed the loss. Absent means blocked, exactly as an unreadable posture does.
    */
   readonly userAuthorizedGpu?: boolean;
+  /**
+   * §4.9 — the idle window a supervisor this client elects will run, in milliseconds.
+   *
+   * **Optional here and required on the spawn config**, which is deliberate rather than
+   * inconsistent. This interface has thirty-six literal construction sites across the suite,
+   * every one of them indifferent to the idle window; requiring it would edit thirty-six arms
+   * to state a value none of them reads. `createSupervisorSpawn`'s config has **two**, both in
+   * this file, so the default can be resolved exactly once — see {@link supervisorSpawnConfig}.
+   *
+   * Production always sets it explicitly from `embedding_broker_idle_shutdown_ms`.
+   */
+  readonly idleShutdownMs?: number;
   /** §4.3: how long a losing client waits for the lock before giving up this attempt. */
   readonly lockWaitMs: number;
   /** §4.7: the bound on *"waiting bounded for a starting supervisor to accept."* */
@@ -261,7 +451,35 @@ export interface AutoStartConfig {
   readonly startPollMs?: number;
   /** §4.11.5's windowed bound, threaded to `elect` unchanged. */
   readonly failureBound: FailureBoundConfig;
+  /**
+   * §4.10/DD-10 — how long an unbroken `draining` on one generation must persist before this
+   * client treats it as stuck. Defaults to {@link STUCK_DRAINING_AFTER_MS}.
+   *
+   * Exposed so an arm can cross the boundary deliberately rather than by sleeping past a
+   * production constant derived from a 60-second death-verification bound.
+   */
+  readonly stuckDrainingAfterMs?: number;
+  /**
+   * §4.10/DD-10 — bound on verified tree death during a client-initiated repair. Defaults to
+   * {@link CLIENT_REPAIR_DEATH_VERIFICATION_MS}.
+   *
+   * Deliberately shorter than the custody default: this runs on a caller's request path. An
+   * unverified death still starts no successor (§4.11.3), so the shorter bound trades a repair
+   * that may retry next request against one that never returns.
+   */
+  readonly repairDeathVerificationMs?: number;
 }
+
+/**
+ * §4.10/DD-10 — the death-verification bound a CLIENT repair uses.
+ *
+ * The custody default is 60 s because it governs a supervisor burying its own worker, where
+ * nothing is waiting on a request. A client repair sits under `embed()`, so it is bounded to
+ * the same 5,000 ms §6 freeze row 14 already pins for `lockWaitMs` — *"a waiting-cost bound,
+ * not a singleton correctness mechanism."* Failing to verify within it is not a correctness
+ * hazard: `repair_incomplete` starts no successor, and the next request tries again.
+ */
+export const CLIENT_REPAIR_DEATH_VERIFICATION_MS = 5_000;
 
 /** Poll interval for §4.7's bounded start wait. Short relative to a supervisor's cold start. */
 export const DEFAULT_START_POLL_MS = 50;
@@ -294,7 +512,28 @@ export interface BrokerClientDependencies {
    * composite-from-parts overclaim §4.2a records Revs 26/27 making.
    */
   readonly electOverride?: ElectFn;
+  /**
+   * **TEST SEAM ONLY** — replaces the dynamic-import DD-10 repair composition.
+   *
+   * ## Its absence is load-bearing, and a regression is what established that
+   *
+   * `runRepair` composes the platform through its **own** dynamic imports, separate from
+   * `electOverride`'s. When repair was first wired, an arm that had stubbed the election and
+   * published a warm `R` with a dead endpoint went from 2 connection attempts to **40**: the
+   * client walked past the election seam and reached the real FFI backend, real lock and real
+   * liveness probes through the repair door instead.
+   *
+   * So the rule is explicit rather than emergent: **a client given `electOverride` is
+   * declaring that it has no platform**, and repair honours that declaration. Supplying
+   * `electOverride` without this disables repair rather than silently composing the real
+   * backend — a harness that stubbed one composition never meant to spawn real supervisors
+   * through the other. An arm that wants to drive repair supplies this seam and says so.
+   */
+  readonly repairOverride?: RepairFn;
 }
+
+/** What {@link BrokerClientDependencies.repairOverride} replaces. */
+export type RepairFn = (trigger: DiscoveryResult) => Promise<RepairOutcome>;
 
 export interface EmbedRequest {
   readonly kind: RequestKind;
@@ -341,6 +580,33 @@ export interface CallEvents { emitted: boolean; }
  * partition invisible to the contract — which is the point of partitioning at all.
  */
 export function newCallEvents(): CallEvents { return { emitted: false }; }
+
+/**
+ * Where one `embed()` records the binding its wire request was issued under — §13.1a(I)'s
+ * *"new writes record profile + path"*, reaching the caller that will do the recording.
+ *
+ * ## Why an out-parameter and not a changed return type
+ *
+ * `embed()`'s return shape **is** the caller's contract: DD-18 says *"any failure carries
+ * none, and the client synthesizes a same-length all-null array for its existing callers.
+ * There is no partial status and no null bitmap."* Wrapping that in an envelope would rewrite
+ * every call site and every arm to carry a fact most of them do not want. The mutable-record
+ * parameter is this file's existing idiom for exactly this shape — see {@link CallEvents}.
+ *
+ * ## Why it is not read from the client afterwards
+ *
+ * `client.servedBinding()` after the `await` is a **race**: a reconnect between the response
+ * arriving and the caller reading would attribute those vectors to the binding the client
+ * moved to, not the one that produced them. The value is therefore captured from the
+ * connection the request is written on, before the request is sent, which is the only moment
+ * at which it is a fact about *these* vectors.
+ */
+export interface CallAttribution {
+  /** The binding the request was issued under, or null if no request was written. */
+  binding: BindingId | null;
+}
+
+export function newCallAttribution(): CallAttribution { return { binding: null }; }
 
 /**
  * What one **establishment** records on behalf of the calls awaiting it.
@@ -393,7 +659,15 @@ type Establishment =
  * identity — *"clear the slot only if it is still mine"* — without referring to a `const` from
  * inside its own initializer.
  */
-interface EstablishmentSlot { promise: Promise<Establishment>; }
+interface EstablishmentSlot {
+  promise: Promise<Establishment>;
+  /** Exact-once budget used only when no caller remains to own a late refusal. */
+  readonly events: CallEvents;
+  /** Callers still awaiting this slot and therefore able to emit its verdict. */
+  liveAwaiters: number;
+  /** Set before the verdict/emit path begins; cleared from the client only after it ends. */
+  settled: boolean;
+}
 
 interface LiveConnection {
   readonly socket: Socketish;
@@ -406,6 +680,21 @@ interface LiveConnection {
   readonly nonceC: string;
   nonceS: string | null;
   health: HealthObject | null;
+  /**
+   * **The profile this connection actually operates on** — the one every request written on
+   * it declares, every vector arriving on it is validated against, and every budget it spends
+   * is keyed to.
+   *
+   * Initialised to the client's `expectedProfile` and overwritten in
+   * {@link BrokerClient.onHealth} with the peer's published profile once the follow guard
+   * admits it. **Not nullable, and that is what removes a whole branch**: a nullable field
+   * would need a null-check on the request path that could never fire — `phase` reaches
+   * `'ready'` only after the guard has written here — and an unfirable check is an assertion
+   * whose passing is not evidence of the property it names. Seeding it with the expectation
+   * makes the pre-handshake value both meaningful (it is what the client is asking for) and
+   * unreachable by any request (nothing is sent before `'ready'`).
+   */
+  servedProfile: ComparedCore;
   /** §4.6's generation pinning — the value validated at handshake. */
   validatedGeneration: string | null;
   settleHandshake: ((outcome: ProbeOutcome) => void) | null;
@@ -424,6 +713,31 @@ interface LiveConnection {
   pendingToken: Uint8Array | null;
   /** The establishment that opened this connection, and where its callbacks record. */
   readonly attempt: Attempt;
+}
+
+/**
+ * Tabled bindings with no measured per-item cost — the constructor invariant, as a pure
+ * function so it can be driven with a table that actually violates it.
+ *
+ * **Both tables are parameters, and that is the whole reason this is not an inline loop.**
+ * Against the live tables the answer is `[]` and cannot be anything else, so an arm asserting
+ * "the constructor does not throw" would be an assertion whose passing is not evidence of the
+ * property it names — it passes identically whether the check reads both tables, one table, or
+ * nothing. Injecting a synthetic table containing `cpu/fp16` (a well-formed {@link BindingId}
+ * that is deliberately untabled and deliberately unmeasured) is what makes the check
+ * discriminate.
+ *
+ * The two tables live in different modules on purpose — `constants.ts` does not import
+ * `execution-profile.ts`, to keep `worker.ts`'s runtime closure small — so this join belongs
+ * here, in the one module that already holds both.
+ */
+export function unmeasuredTabledBindings(
+  bindings: ReadonlyArray<ProfileBinding> = PROFILE_BINDINGS,
+  measured: ReadonlyMap<string, unknown> = PROFILE_BATCH_COST,
+): BindingId[] {
+  return bindings
+    .map((binding) => formatProfileBinding(binding))
+    .filter((id) => !measured.has(id));
 }
 
 /* ------------------------------------------------------------------------- */
@@ -462,9 +776,94 @@ export class BrokerClient {
    */
   private observedBuildIdentity: string | null = null;
 
+  /**
+   * The binding this client is **operating on**, or null before any connection is adopted.
+   *
+   * Written at adoption in {@link BrokerClient.establishOnce} rather than in
+   * {@link BrokerClient.onHealth}, and the difference matters: `onHealth` also runs for
+   * {@link BrokerClient.probeForLiveness}, whose connection is dropped immediately and never
+   * serves a request. Promoting there would move this client's stated operative binding on the
+   * strength of a connection it discarded. Adoption is the moment a connection becomes the one
+   * requests are written on, so it is the moment this value is a fact.
+   *
+   * `null` is reported honestly rather than seeded with the expectation: "nothing has been
+   * served yet" is a state a caller can distinguish and act on, and a getter named `served`
+   * that answered with an expectation would be the relabelling §13.5.1 forbids elsewhere.
+   */
+  private servedProfileValue: ComparedCore | null = null;
+
+  /**
+   * Why the follow guard last refused a peer, or null if it never has.
+   *
+   * Diagnostic, in memory, never written to `R/diagnostics` — the same constraint
+   * {@link BrokerClient.repairTrace} records: §4.11.5 gives that record one active writer and
+   * a client is not it.
+   */
+  private lastProfileRefusalReason: ProfileFollowRefusal | null = null;
+
+  /**
+   * §4.10/DD-10 — when this client first saw the CURRENT generation reporting `draining`.
+   *
+   * **Per generation, and reset the moment the observation breaks.** `draining` is legitimate
+   * in two situations (a custody-deadline termination, and idle retirement), and what
+   * separates those from a stuck supervisor is only that they *end*. So a run of observations
+   * is what accumulates, never a total: any `ready`, any successful connect, any different
+   * generation, and the clock starts over. Without the reset a client that saw one `draining`
+   * an hour ago, then hours of healthy service, would arrive at its next `draining` already
+   * past the bound and repair a supervisor that had done nothing wrong.
+   *
+   * `generation` is the peer's `workerGeneration`, so a successor cannot inherit its
+   * predecessor's elapsed time — the case §4.11.5 guards in its own vocabulary as a late
+   * generation acting on a live one's records.
+   */
+  private drainingSince: { generation: string | null; firstSeenMs: number } | null = null;
+
+  /**
+   * The content-free step trace of the most recent repair episode (§13.1a(J)).
+   *
+   * Held in memory and exposed for arms rather than written to `R/diagnostics`, and that is a
+   * correctness constraint rather than a convenience: §4.11.5 gives that record **one active
+   * writer** — the elector under the lease, then the matching supervisor — and a client
+   * mid-repair is neither. A client appending to it would be exactly the multi-writer race the
+   * single-writer rule exists to prevent. The successor's record is written the ordinary way,
+   * by `elect()` at step 3½.
+   */
+  private repairTrace: MonitorStep[] = [];
+
   constructor(config: BrokerClientConfig, deps: BrokerClientDependencies) {
     this.config = config;
     this.deps = deps;
+
+    // **A client that cannot compute a batch budget refuses to exist.**
+    //
+    // B5 makes the batch timeout profile-dependent and `batchTimeoutMs` throws for a binding
+    // with no measured per-item cost — deliberately, because defaulting to the CPU number for
+    // an unmeasured GPU profile would assert a cost nobody measured, in the direction that
+    // looks safe (fp16 is faster) while being fabricated.
+    //
+    // The check belongs HERE rather than in `timeoutFor`, and the difference is the failure
+    // mode. Throwing on the request path would put an exception where this file's contract
+    // says a null belongs: §4.6 collapses client handling to *"any status other than `ok`
+    // yields all-null"*, and an exception escaping into `write/pipeline.ts` is a different and
+    // worse failure than the all-null every caller already handles. A misconfigured profile is
+    // not a request outcome — it is a wiring mistake, and it should fail at the boundary where
+    // the wiring happened, loudly, once.
+    //
+    // **B5 (c) widens it from the expected binding to EVERY tabled binding, and the widening
+    // is forced by the follow.** Checking only `expectedProfile` was exactly right while §4.4
+    // guaranteed the served binding equalled it. It no longer does: after §4.10's latch this
+    // client follows onto whichever tabled binding the broker serves, so a binding with no
+    // measured cost would now throw from `timeoutFor` on the *request* path — precisely the
+    // failure mode this check exists to move to construction time. The one-binding check would
+    // have kept passing while doing nothing; the property it names has to be the property the
+    // code now depends on.
+    const unmeasured = unmeasuredTabledBindings();
+    if (unmeasured.length > 0) {
+      throw new RangeError(
+        `BrokerClient cannot compute a batch budget for execution profile binding(s) `
+        + `${unmeasured.join(', ')}: no measured per-item cost. A client may follow its broker `
+        + 'onto any tabled binding, so measure it (B5) before adding it to PROFILE_BINDINGS.');
+    }
   }
 
   lastObservedBuildIdentity(): string | null {
@@ -472,15 +871,47 @@ export class BrokerClient {
   }
 
   /**
-   * The compared core this client requires of any peer (§3.5.1).
+   * The compared core this client was **constructed** against (§3.5.1).
    *
    * Exposed so `provider.ts` reports `dimensions`/`modelId` from the **same** value the
-   * handshake gate compares, rather than from a second copy that could drift from it. A
-   * façade that advertised one profile while the client enforced another would misdescribe
+   * handshake gate compares against, rather than from a second copy that could drift from it.
+   * A façade that advertised one profile while the client enforced another would misdescribe
    * every vector it returned.
+   *
+   * **That reasoning survives B5 (c) only because of what the follow guard admits.** The
+   * façade's `dimensions` and `modelId` are synchronous `readonly` fields, fixed before any
+   * connection exists, so they cannot track a binding change. They do not have to:
+   * {@link profileFollowVerdict} refuses any peer that differs in a field a binding does not
+   * determine, and `model` and `dimensions` are both in that residue. So a followed binding is
+   * guaranteed to agree with this value on exactly the two fields the façade publishes. What
+   * the façade must *not* keep reporting from here is the **binding** — see
+   * {@link BrokerClient.servedBinding}.
    */
   expectedProfile(): ComparedCore {
     return this.config.expectedProfile;
+  }
+
+  /**
+   * The compared core this client is operating on, or `null` if no connection has been
+   * adopted yet.
+   *
+   * This — not {@link BrokerClient.expectedProfile} — is what a Phase-D write path records
+   * alongside a vector (§13.1a(I)). For per-call attribution that cannot race a reconnect, use
+   * {@link CallAttribution} instead; this getter answers "where is the client now", which is a
+   * different question from "what produced these vectors".
+   */
+  servedProfile(): ComparedCore | null {
+    return this.servedProfileValue;
+  }
+
+  /** {@link BrokerClient.servedProfile} as a label, or `null` before the first serve. */
+  servedBinding(): BindingId | null {
+    return this.servedProfileValue === null ? null : formatProfileBinding(this.servedProfileValue);
+  }
+
+  /** Why the follow guard last refused a peer (§4.4), or null. For arms and support. */
+  lastProfileRefusal(): ProfileFollowRefusal | null {
+    return this.lastProfileRefusalReason;
   }
 
   /** The generation this client validated, for tests and for §4.6's echo check. */
@@ -501,17 +932,26 @@ export class BrokerClient {
    * One embedding call, all-or-none.
    *
    * Returns a same-length array: every element a vector, or every element `null` (DD-18).
-   * Exactly one typed availability event is emitted on any non-`ok` outcome, and none on
-   * success (§9.1 item 20).
+   * Exactly one typed availability event is emitted on any completed non-`ok`
+   * broker outcome, and none on success. A foreground caller that abandons a
+   * still-running establishment has no broker outcome yet and emits nothing
+   * (§9.1 item 20, Rev 51).
    *
    * `call` defaults to a fresh budget, so an ordinary caller gets exactly one event per call
    * and needs to know nothing about this parameter. A caller that decomposes **one** of its
    * own calls into several `embed()` calls — `provider.ts`'s >128 partition — passes one
    * budget across them, so item 20 is counted at the boundary the caller actually sees.
+   *
+   * `attribution`, when supplied, receives the binding this call's wire request was issued
+   * under (§13.1a(I)). It is written immediately before the request is sent — so a call
+   * refused locally reports no binding at all — and is read from the connection rather than
+   * from the client, because only the former is a fact about *these* vectors. See
+   * {@link CallAttribution}.
    */
   async embed(
     request: EmbedRequest,
     call: CallEvents = newCallEvents(),
+    attribution?: CallAttribution,
   ): Promise<(Float32Array | null)[]> {
     const allNull = (): (Float32Array | null)[] => request.texts.map(() => null);
 
@@ -538,8 +978,21 @@ export class BrokerClient {
       return allNull();
     }
 
-    const connection = await this.ensureConnected(call);
+    const connection = await this.ensureConnected(call, request.serviceClass);
     if (connection === null) return allNull();
+
+    // **The profile this connection is SERVED on — the operative profile for everything
+    // below.** Read once, from the connection, so the request's declaration, the budget and
+    // the vector contract cannot disagree with each other or with the peer.
+    //
+    // Reading `this.config.expectedProfile` here was correct while §4.4 guaranteed the two
+    // equal. After B5 (c) it is a stale binding after a §4.10 latch, and each consumer would
+    // be wrong in its own way: the request would declare a profile the peer is not running,
+    // the budget would be keyed to the wrong per-item cost (fp16 38 ms/item against q8's
+    // 300 — an 8× error in the direction that expires live work), and the vector contract
+    // would validate against a profile that did not produce the vectors.
+    const served = connection.servedProfile;
+    const servedBinding = formatProfileBinding(served);
 
     // §4.5: truncate to 2,048 UTF-16 code units with the incumbent's `substring` rule, THEN
     // sanitize to code-point boundaries. The order matters: truncating can split a surrogate
@@ -552,17 +1005,30 @@ export class BrokerClient {
     const requestId = this.freshRequestId(connection);
     if (requestId === null) { this.emitOnce(call, 'invalid_request'); return allNull(); }
 
-    const budgetMs = this.timeoutFor(request.kind, texts.length);
+    const { wireBudgetMs, localWaitMs } = this.timeoutFor(
+      request.kind, texts.length, request.serviceClass, servedBinding,
+    );
 
     let json: string;
     try {
       json = encodeEmbeddingRequest({
         protocolVersion: PROTOCOL_VERSION,
         requestId,
-        executionProfile: this.config.expectedProfile,
+        // The SERVED profile — what this connection's peer is actually running.
+        //
+        // **Nothing in the composed broker path validates this field today**, and that is
+        // exactly why it has to be right rather than why it does not matter: `supervisor.ts`
+        // checks `protocolVersion` and health state and never compares the request's profile,
+        // and `worker-host.ts:1532` substitutes `generation.profile` on the inner hop, so
+        // `worker.ts:449`'s comparison is against a value the host just supplied. The field is
+        // therefore a **declaration** — the client's statement of the profile it believes it
+        // is being served — read by a wire tee, a capture, or a future direct client→worker
+        // connection. A stale declaration would not fail anywhere; it would be quietly false
+        // in the one place a reader would go to find out what produced a vector.
+        executionProfile: served,
         kind: request.kind,
         serviceClass: request.serviceClass,
-        remainingBudgetMs: budgetMs,
+        remainingBudgetMs: wireBudgetMs,
         texts,
       });
     } catch {
@@ -609,7 +1075,11 @@ export class BrokerClient {
       return allNull();
     }
 
-    const arrival = await this.exchange(connection, requestId, json, budgetMs);
+    // §13.1a(I) — recorded HERE, at the last point before the write, so a call refused by any
+    // of the local gates above reports no binding rather than one it never used.
+    if (attribution !== undefined) attribution.binding = servedBinding;
+
+    const arrival = await this.exchange(connection, requestId, json, localWaitMs);
 
     if (arrival.kind === 'ok') {
       if (arrival.vectors.length !== request.texts.length) {
@@ -630,23 +1100,109 @@ export class BrokerClient {
   /* ----------------------------------------------------------------------- */
 
   /**
-   * The connection this call will use, or null — with **this call's** event emitted on the
-   * null path.
+   * The connection this call will use, or null.
    *
-   * Two responsibilities that used to be one, and separating them is the whole of D-3. The
-   * *establishment* is shared: at most one runs at a time, concurrent callers await the same
-   * promise, and the reason a connection-level callback recorded belongs to all of them. The
-   * *emission* is per call: each caller emits it once, from its own {@link CallEvents}.
+   * The *establishment* is shared: at most one runs at a time, concurrent callers await the
+   * same promise, and the reason a connection-level callback recorded belongs to all of them.
+   * Each caller owns a {@link CallEvents} budget and emits a completed refusal once. When every
+   * foreground caller has abandoned before a refusal completes, the establishment owns one
+   * separate event budget so that late evidence is not lost; mere abandonment emits nothing.
+   *
+   * Foreground patience is {@link FOREGROUND_ESTABLISHMENT_PATIENCE_MS} from method entry. A
+   * background caller deliberately awaits the whole establishment. Production stages have
+   * local bounds, but no caller-level timer places one aggregate wall-clock bound over
+   * discovery, election/repair, and start polling.
    */
-  private async ensureConnected(call: CallEvents): Promise<LiveConnection | null> {
-    const live = this.connection;
-    if (live !== null && live.phase === 'ready') return live;
+  private async ensureConnected(
+    call: CallEvents,
+    serviceClass: ServiceClass,
+  ): Promise<LiveConnection | null> {
+    // The foreground deadline begins at method entry, before even the ready
+    // connection check. We install no timer when that check succeeds, but any
+    // synchronous setup cost before the wait is still charged to this caller.
+    const foregroundDeadline = serviceClass === 'foreground'
+      ? this.deps.nowMs() + FOREGROUND_ESTABLISHMENT_PATIENCE_MS
+      : null;
 
-    const established = await this.establishConnection();
-    if (established.status === 'connected') return established.connection;
+    for (;;) {
+      const live = this.connection;
+      if (live !== null && live.phase === 'ready') return live;
 
-    this.emitOnce(call, established.reason);
-    return null;
+      const slot = this.establishConnection();
+
+      // A call can arrive synchronously from an availability listener while a
+      // late-refusal emit is in progress. It must neither join that settled
+      // verdict and emit it twice nor start a successor before the old emit
+      // completes. Awaiting the slot's `.finally()` then looping provides both.
+      if (slot.settled) {
+        await slot.promise;
+        continue;
+      }
+
+      const releaseAwaiter = this.registerEstablishmentAwaiter(slot);
+      let established: Establishment | typeof ESTABLISHMENT_ABANDONED;
+
+      if (foregroundDeadline === null) {
+        // Background work deliberately awaits the complete establishment so it receives and
+        // emits the completed verdict. Its production stages have local bounds, but this
+        // composite has no caller-level aggregate deadline: `startWaitMs` bounds only polling,
+        // not discovery plus election/repair. Do not describe it as the whole-call bound.
+        try {
+          established = await slot.promise;
+        } finally {
+          releaseAwaiter();
+        }
+      } else {
+        const remainingMs = Math.max(0, foregroundDeadline - this.deps.nowMs());
+        if (remainingMs === 0) {
+          releaseAwaiter();
+          return null;
+        }
+
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const abandoned = new Promise<typeof ESTABLISHMENT_ABANDONED>((resolve) => {
+          timer = setTimeout(() => {
+            // Release synchronously BEFORE publishing abandonment. If the
+            // establishment settles in the same turn, it sees the truthful zero
+            // and owns a refused verdict rather than letting it disappear.
+            releaseAwaiter();
+            resolve(ESTABLISHMENT_ABANDONED);
+          }, remainingMs);
+        });
+
+        try {
+          established = await Promise.race([slot.promise, abandoned]);
+        } finally {
+          if (timer !== null) clearTimeout(timer);
+          // Idempotent: the timer may already have released this caller.
+          releaseAwaiter();
+        }
+
+        if (established === ESTABLISHMENT_ABANDONED) return null;
+      }
+
+      if (established.status === 'connected') return established.connection;
+
+      this.emitOnce(call, established.reason);
+      return null;
+    }
+  }
+
+  /**
+   * Register one caller able to own the slot's eventual verdict.
+   *
+   * The returned release is idempotent so timeout and `finally` may both invoke
+   * it without a double decrement. Once timeout releases it, the abandoned
+   * caller's later continuation cannot affect the count again.
+   */
+  private registerEstablishmentAwaiter(slot: EstablishmentSlot): () => void {
+    slot.liveAwaiters += 1;
+    let live = true;
+    return () => {
+      if (!live) return;
+      live = false;
+      slot.liveAwaiters -= 1;
+    };
   }
 
   /**
@@ -657,19 +1213,72 @@ export class BrokerClient {
    * answer — §4.3's *"reads `R/endpoint` and `R/token` together immediately before each
    * connection attempt"* forbids reusing a completed one.
    */
-  private establishConnection(): Promise<Establishment> {
+  private establishConnection(): EstablishmentSlot {
     const existing = this.establishment;
-    if (existing !== null) return existing.promise;
+    if (existing !== null) return existing;
 
-    // The holder is assigned before the promise so the `finally` can compare identity; the
-    // sentinel is overwritten on the very next statement, and nothing can observe it because
-    // `establishOnce` is not awaited until after the assignment.
-    const slot: EstablishmentSlot = { promise: undefined as unknown as Promise<Establishment> };
-    slot.promise = this.establishOnce().finally(() => {
-      if (this.establishment === slot) this.establishment = null;
-    });
+    const slot: EstablishmentSlot = {
+      promise: undefined as unknown as Promise<Establishment>,
+      events: newCallEvents(),
+      liveAwaiters: 0,
+      settled: false,
+    };
+
+    const settle = (
+      established: Establishment,
+      beforeEmit?: () => void,
+    ): Establishment => {
+      // Set first: the caller-supplied diagnostic sink or an availability listener may
+      // synchronously launch another embed. That caller must wait through this slot's
+      // `finally`, not join a verdict already being published.
+      slot.settled = true;
+      beforeEmit?.();
+      if (established.status === 'refused' && slot.liveAwaiters === 0) {
+        this.emitOnce(slot.events, established.reason);
+      }
+      return established;
+    };
+
+    // Build the complete promise before publishing the slot, and defer `establishOnce` itself
+    // one microtask. Publication therefore precedes both the promise's settlement and the
+    // establishment's synchronous prefix: a re-entrant observer can see neither an undefined
+    // promise nor a false `null` establishment while that prefix runs.
+    slot.promise = Promise.resolve()
+      .then(() => this.establishOnce())
+      .then(
+        (established) => settle(established),
+        (error: unknown) => settle(
+          { status: 'refused', reason: 'unreachable' },
+          () => { this.reportUnexpectedEstablishmentRejection(error); },
+        ),
+      )
+      .finally(() => {
+        // The establishment-owned late verdict above completes before this
+        // clear. A re-entrant/new caller therefore cannot start a successor
+        // establishment while the old slot's own emit path is unfinished.
+        if (this.establishment === slot) this.establishment = null;
+      });
     this.establishment = slot;
-    return slot.promise;
+    return slot;
+  }
+
+  /**
+   * Preserve diagnosis when an internal throw is converted to DD-18's all-null refusal.
+   *
+   * The distinct kind says that typed establishment control flow failed without copying an
+   * arbitrary message or stack into the content-free channel. A broken diagnostic sink is
+   * swallowed here as it is at profile: allowing it to reject the replacement promise would
+   * recreate the silent no-verdict failure this report exists to prevent.
+   */
+  private reportUnexpectedEstablishmentRejection(error: unknown): void {
+    try {
+      this.config.onDiagnostic?.({
+        kind: 'establishment_rejected',
+        thrown: error instanceof Error ? 'error' : 'non_error',
+      });
+    } catch {
+      // Availability still has to report the original establishment failure.
+    }
   }
 
   /** One establishment: discover, optionally elect and wait, and report what happened. */
@@ -710,12 +1319,49 @@ export class BrokerClient {
       // `started` and `lost_race` both mean *a supervisor is coming up* — ours, or the one the
       // lock holder is starting. §4.3 is explicit that *"losing clients wait bounded before
       // spending their retry"*, so both take the same bounded wait.
-      result = await this.awaitStartedSupervisor(autoStart, attempt);
+      result = await this.awaitStartedSupervisor(autoStart, attempt, false);
+    } else if (autoStart !== undefined && this.isInitialStartTransient(result)) {
+      // A valid pair plus one of these three statuses means a supervisor may be
+      // in its establishment window. Wait before repair triage: starting and
+      // busy peers are affirmatively live, while a connect timeout is only
+      // evidence that this caller stopped waiting for its own connect.
+      result = await this.awaitStartedSupervisor(
+        autoStart,
+        attempt,
+        this.provesLivePeer(result),
+      );
+    } else if (autoStart !== undefined && result.status !== 'connected') {
+      // §4.10's DD-10 repair actor, and an `else if` rather than a second `if` — **one heavy
+      // recovery action per establishment, never two.**
+      //
+      // The branches are genuine alternatives. `shouldAutoStart` fires only on
+      // `no_supervisor`, i.e. an ABSENT generation pair; repair is for a pair that is present
+      // and whose supervisor is dead, hung, or stuck `draining`. A call cannot need both, and
+      // sequencing them would spend an election *and* a repair — lock wait, two probes, the
+      // M-3 gap, a termination and a successor spawn — inside one `embed()`. §4.7 bounds a
+      // call to one recovery attempt in total; the next request retries if this one did not
+      // fix it, which is §4.11.5's already-accepted one-request recovery delay.
+      //
+      // **Exactly-once is straight-line code, not a counter** — the same reasoning the
+      // election branch records above. There is no loop back to here, so a guard variable
+      // could never be false: an assertion whose passing is not evidence of the property it
+      // names. The counting seam in the arms is what makes the property observable.
+      //
+      // Eligibility is NOT pre-filtered here. `triage` is the single authority on what is
+      // repair-eligible (§4.11.3/§4.11.4), and a second copy of that rule at the call site is
+      // precisely how the two drift apart.
+      const repaired = await this.runRepair(autoStart, result);
+      if (repaired.status === 'repaired') {
+        // A successor was elected under the repair lease; wait for it exactly as a losing
+        // elector waits for the winner's.
+        result = await this.awaitStartedSupervisor(autoStart, attempt, false);
+      }
     }
 
     if (result.status === 'connected') {
       const adopted = this.connection;
       if (adopted !== null && adopted.phase === 'ready') {
+        this.adoptServedProfile(adopted);
         return { status: 'connected', connection: adopted };
       }
       // Proven and healthy, but the socket did not survive to request traffic.
@@ -725,7 +1371,78 @@ export class BrokerClient {
     // §9.1 item 9(c): the client-side live fail-closed path. Absent, truncated or malformed
     // token records reach here as `records_unusable` / `no_supervisor` and become exactly one
     // typed availability event per awaiting call.
-    return refused(result.status === 'not_ready' ? 'unavailable' : 'unreachable');
+    //
+    // `endpoint_busy` joins `not_ready` on the `unavailable` side, and the distinction is the
+    // one this file already draws: `unreachable` says nothing answered, `unavailable` says
+    // something answered and is not serving this call. A busy peer is the second — the channel
+    // is sound and the endpoint is live. Reporting `unreachable` for it would tell a caller the
+    // opposite of what the peer just said about itself.
+    //
+    // **`endpoint_connect_timeout` is deliberately NOT `proven`, and this is one of the two
+    // sites the compiler will not flag** — a `===` chain admits a new member silently, so both
+    // are named in the CP and armed rather than left to review. The entailment `proven` rests
+    // on is *a live peer affirmatively said something*: `not_ready` carries a proven
+    // {@link HealthObject}, and `endpoint_busy` carries §4.4's typed frame. A connect that
+    // never resolved carries neither, so it takes the `unreachable` side — which is also the
+    // honest reading of `AvailabilityReason.unreachable`'s own contract, *"discovery or connect
+    // found nothing serving"*. Adding a tenth reason for it was rejected: `brokerRealmReason`
+    // maps all nine onto one realm condition, so a tenth would cost a compile error at that
+    // exhaustive switch and buy a distinction no consumer can act on.
+    const proven = result.status === 'not_ready' || result.status === 'endpoint_busy';
+    return refused(proven ? 'unavailable' : 'unreachable');
+  }
+
+  /**
+   * Promote an adopted connection's served profile to this client's operative one, and emit
+   * `profile_changed` if that moved the binding.
+   *
+   * ## Called at adoption, and only there
+   *
+   * {@link BrokerClient.onHealth} is where the served profile is *learned*, and it is the
+   * wrong place to promote from: it also runs for {@link BrokerClient.probeForLiveness}, whose
+   * connection is released before the answer is returned and never carries a request. A client
+   * would then report — and announce — an operative binding taken from a connection it threw
+   * away. Adoption is the point at which a connection becomes the one requests are written on.
+   *
+   * ## `from` before the first serve is the EXPECTATION, and that is the honest answer
+   *
+   * A client constructed against `webgpu/fp16` whose very first connection is served `cpu/q8`
+   * — the broker latched before this process started — has changed binding in every sense its
+   * caller cares about, and the binding it moved *from* is the one it asked for. Seeding the
+   * comparison with `expectedProfile` is what makes that first-connection case emit. The
+   * public {@link BrokerClient.servedProfile} getter still answers `null` there, because
+   * "nothing served yet" and "served the expected binding" are different facts and a getter
+   * named `served` must not conflate them.
+   *
+   * ## Comparing bindings rather than cores is complete here, not a shortcut
+   *
+   * Two admitted cores that share a binding are necessarily identical: the follow guard
+   * refuses `same_binding_core` for anything else. So a binding-level comparison misses no
+   * admissible change, and it is the comparison whose result the event can carry as a closed
+   * {@link BindingId} rather than as text.
+   */
+  private adoptServedProfile(connection: LiveConnection): void {
+    const previous = this.servedProfileValue ?? this.config.expectedProfile;
+    this.servedProfileValue = connection.servedProfile;
+
+    const from = formatProfileBinding(previous);
+    const to = formatProfileBinding(connection.servedProfile);
+    if (from === to) return;
+
+    // A diagnostic sink must not recategorize a proven ready connection as unavailable. This
+    // is especially load-bearing now that `establishConnection` converts an unexpected throw
+    // into DD-18's all-null refusal: letting the sink escape would report a healthy broker as
+    // failed. Production's sink is itself non-throwing; injected sinks are still contained.
+    try {
+      this.config.onDiagnostic?.({
+        kind: 'profile_changed',
+        from,
+        to,
+        generation: connection.validatedGeneration,
+      });
+    } catch {
+      // The profile adoption and successful connection remain authoritative.
+    }
   }
 
   /**
@@ -736,12 +1453,50 @@ export class BrokerClient {
    * `attempt` is threaded rather than read from a field so the record a probe writes belongs
    * to the establishment that started it — see {@link Attempt}.
    */
-  private discoverOnce(attempt: Attempt): Promise<DiscoveryResult> {
-    return discover(
+  private async discoverOnce(attempt: Attempt): Promise<DiscoveryResult> {
+    const result = await discover(
       this.config.runtimeDirectory,
       (endpoint, token) => this.probe(endpoint, token, attempt),
       this.deps.verifyAcl,
     );
+    this.trackDraining(result);
+    return result;
+  }
+
+  /**
+   * §4.10/DD-10's duration discriminator: maintain the run of consecutive `draining`
+   * observations for one generation.
+   *
+   * Called on **every** discovery, including the ones inside
+   * {@link BrokerClient.awaitStartedSupervisor}'s poll loop, because the property being
+   * measured is *continuity* — a single non-`draining` observation anywhere in the run is what
+   * proves the window closed.
+   */
+  private trackDraining(result: DiscoveryResult): void {
+    const draining = result.status === 'not_ready' && result.health.state === 'draining';
+    if (!draining) {
+      // Any other outcome breaks the run — including `connected`, `starting`, and the record
+      // failures. A supervisor that answered `ready` once is not stuck, whatever it does next.
+      this.drainingSince = null;
+      return;
+    }
+
+    const generation = result.health.workerGeneration;
+    if (this.drainingSince === null || this.drainingSince.generation !== generation) {
+      this.drainingSince = { generation, firstSeenMs: this.deps.nowMs() };
+    }
+  }
+
+  /** How long the current generation has been continuously `draining`, or null. */
+  private drainingForMs(): number | null {
+    return this.drainingSince === null
+      ? null
+      : this.deps.nowMs() - this.drainingSince.firstSeenMs;
+  }
+
+  /** The content-free step trace of the last repair episode, for arms and support. */
+  lastRepairTrace(): readonly MonitorStep[] {
+    return this.repairTrace;
   }
 
   /**
@@ -760,9 +1515,9 @@ export class BrokerClient {
    *
    * The `reconnectsUsed` check is §4.7's shared budget made structural: *"That reread is
    * distinct from but **not additive to** the connect-and-start retry."* A `no_supervisor`
-   * read costs no reconnect, so this is 0 on every path that reaches an election — but
-   * asserting it here is what keeps the two budgets one budget if a future change makes
-   * discovery reach `no_supervisor` after spending its reread.
+   * first read costs no reconnect and may elect. D-2 can now reach `no_supervisor` with one
+   * reconnect spent when a torn first pair disappears before its fresh reread; this guard is
+   * what keeps that path from converting the already-spent allowance into election authority.
    */
   private shouldAutoStart(result: DiscoveryResult): boolean {
     return result.status === 'no_supervisor' && result.reconnectsUsed === 0;
@@ -794,13 +1549,16 @@ export class BrokerClient {
   private async awaitStartedSupervisor(
     config: AutoStartConfig,
     attempt: Attempt,
+    livePeerAlreadyObserved: boolean,
   ): Promise<DiscoveryResult> {
     const deadline = this.deps.nowMs() + config.startWaitMs;
     const pollMs = config.startPollMs ?? DEFAULT_START_POLL_MS;
+    let observedLivePeer = livePeerAlreadyObserved;
 
     for (;;) {
       const result = await this.discoverOnce(attempt);
-      if (!this.stillStarting(result)) return result;
+      if (this.provesLivePeer(result)) observedLivePeer = true;
+      if (!this.stillStarting(result, observedLivePeer)) return result;
       if (this.deps.nowMs() >= deadline) return result;
       // Deliberately NOT unref'd, unlike this module's other timers. Those coexist with a live
       // socket that holds the loop open; here there is no socket, and an unref'd timer would
@@ -850,8 +1608,41 @@ export class BrokerClient {
    * client had ever *met* a starting supervisor. It took a client in its own process,
    * electing a supervisor it then had to wait for, to reach the state at all.
    */
-  private stillStarting(result: DiscoveryResult): boolean {
-    if (result.status === 'no_supervisor' || result.status === 'endpoint_unreachable') return true;
+  private isInitialStartTransient(result: DiscoveryResult): boolean {
+    return result.status === 'endpoint_busy'
+      || result.status === 'endpoint_connect_timeout'
+      || (result.status === 'not_ready' && result.health.state === 'starting');
+  }
+
+  /** A status that proves a peer was alive, independently of whether it was ready. */
+  private provesLivePeer(result: DiscoveryResult): boolean {
+    return result.status === 'endpoint_busy' || result.status === 'not_ready';
+  }
+
+  private stillStarting(result: DiscoveryResult, observedLivePeer: boolean): boolean {
+    // Before a live peer is observed, these may be the publication window of a
+    // supervisor just spawned by this or another client. Afterwards they mean
+    // that proven peer went away, so waiting the rest of the bound is inverted.
+    if (result.status === 'no_supervisor' || result.status === 'endpoint_unreachable') {
+      return !observedLivePeer;
+    }
+    // §4.4's typed capacity refusal is a *wait* condition, for the same reason `starting` is:
+    // the peer is alive and the condition clears on its own as pre-handshake connections are
+    // admitted or time out. Returning at once would convert a transient cap into a failed
+    // call, which is precisely the too-short-constant failure this method's header records
+    // against a fixed sleep — and here the peer has explicitly said so rather than merely
+    // being slow.
+    if (result.status === 'endpoint_busy') return true;
+    // **The second non-exhaustive `===` site, and the one whose omission would be silent.**
+    // A connect abandoned at its bound is the same *kind* of condition as a typed capacity
+    // refusal — transient, cleared by the peer's own accept loop — and a supervisor this
+    // client just elected is precisely where it occurs: §4.8 has it bind its endpoint before
+    // the model load, so a burst of clients can saturate its pre-created instances while it is
+    // still coming up. Returning here would convert that into a hard failure on the one path
+    // §4.7 wrote its bounded wait for. The wait is bounded by `startWaitMs` either way, so a
+    // peer that never frees an instance still ends the poll — it just ends it on the caller's
+    // budget rather than on the first blocked connect.
+    if (result.status === 'endpoint_connect_timeout') return true;
     return result.status === 'not_ready' && result.health.state === 'starting';
   }
 
@@ -902,16 +1693,7 @@ export class BrokerClient {
           probe: (endpoint, token) => this.probeForLiveness(endpoint, token),
           verifyAcl: this.deps.verifyAcl,
         }),
-        spawn: election.createSupervisorSpawn(
-          {
-            supervisorEntry: config.supervisorEntry,
-            workerEntry: config.workerEntry,
-            cacheRoot: config.cacheRoot,
-            buildIdentity: config.buildIdentity,
-            interpreterPath: config.interpreterPath,
-          },
-          custody,
-        ),
+        spawn: election.createSupervisorSpawn(supervisorSpawnConfig(config), custody),
         failureBound: config.failureBound,
         nowMs: this.deps.nowMs,
         verifyAcl: this.deps.verifyAcl,
@@ -922,6 +1704,213 @@ export class BrokerClient {
       return mapElectionOutcome(outcome);
     } catch (error) {
       return { status: 'failed', detail: (error as Error).message };
+    }
+  }
+
+  /**
+   * §4.10's DD-10 repair actor — **the production caller of `monitor.ts`**.
+   *
+   * ## Why this method is the deliverable, and a green `monitor.ts` test is not
+   *
+   * §13.5.1 says it outright: *"A green `monitor.ts` mechanism test without the §7.2b
+   * production client actor does not discharge this row."* Stage A composed only the
+   * monitor's **read**-side instrument — `client.ts` consulted `treeLiveness` inside the
+   * election gate and nothing else — so the destructive half existed, was tested, and could
+   * never run in production. §4.11.3 records the same gap from the other side: *"the DD-10
+   * production actor that will consume the record remains Stage-B work."*
+   *
+   * The user's ruling is what authorizes it: *"a worker restart/repair seems logical to
+   * attempt for those occurrences in which it can/should be effective recovery."*
+   *
+   * ## The composition is `runElection`'s, deliberately
+   *
+   * Same string-literal dynamic imports, same single `custody` instance shared by lock, tree
+   * and spawn — so the lease, the tree being terminated, and the successor being started all
+   * address **one** backend. Two instances would name one mutex (the adapter derives from `R`)
+   * but split the handle set, and after Stage B would also run the namespace probe twice.
+   *
+   * `elect` is reached only through `monitor()`, which hands it the lease it already holds;
+   * this method never elects directly. That is §4.11.3's *"one acquisition per episode"*, and
+   * it is why the repair path cannot race the auto-start path for the same lock.
+   */
+  private async runRepair(
+    config: AutoStartConfig,
+    trigger: DiscoveryResult & { status: Exclude<DiscoveryResult['status'], 'connected'> },
+  ): Promise<RepairOutcome> {
+    this.repairTrace = [];
+
+    const override = this.deps.repairOverride;
+    if (override !== undefined) return override(trigger);
+    // **A stubbed election means a client with no platform.** Composing the real backend here
+    // would reach FFI, the real lock and real liveness probes through a door the harness never
+    // opened — measured, when one arm went from 2 connection attempts to 40. See
+    // `BrokerClientDependencies.repairOverride`.
+    if (this.deps.electOverride !== undefined) {
+      return { status: 'not_repaired', reason: 'no_platform_composition' };
+    }
+
+    try {
+      const [election, win32, monitorModule] = await Promise.all([
+        import('./election.js'),
+        import('./adapter-win32.js'),
+        import('./monitor.js'),
+      ]);
+
+      const custody = win32.createWindowsCustodyBackend();
+      const lock = election.createCustodyElectionLock(custody);
+
+      const outcome = await monitorModule.monitor(
+        {
+          runtimeDirectory: this.config.runtimeDirectory,
+          trigger,
+          lockWaitMs: config.lockWaitMs,
+          executionProvider: config.executionProvider,
+          ...(config.userAuthorizedGpu === undefined
+            ? {}
+            : { userAuthorizedGpu: config.userAuthorizedGpu }),
+          triageContext: {
+            drainingForMs: this.drainingForMs(),
+            stuckDrainingAfterMs: config.stuckDrainingAfterMs ?? STUCK_DRAINING_AFTER_MS,
+          },
+        },
+        {
+          lock,
+          probe: (endpoint, token) => this.probeForLiveness(endpoint, token),
+          // Bounded for the request path — see `CLIENT_REPAIR_DEATH_VERIFICATION_MS`.
+          tree: monitorModule.createCustodyTreeOps(
+            custody,
+            config.repairDeathVerificationMs ?? CLIENT_REPAIR_DEATH_VERIFICATION_MS,
+          ),
+          election: {
+            lock,
+            liveness: election.createElectionLiveness({
+              treeLiveness: (dir) => monitorModule.createCustodyTreeOps(custody).treeLiveness(dir),
+              probe: (endpoint, token) => this.probeForLiveness(endpoint, token),
+              verifyAcl: this.deps.verifyAcl,
+            }),
+            spawn: election.createSupervisorSpawn(supervisorSpawnConfig(config), custody),
+            failureBound: config.failureBound,
+            nowMs: this.deps.nowMs,
+            verifyAcl: this.deps.verifyAcl,
+          },
+          // The genuine `MonitorStep` crosses into this file's structural restatement here,
+          // and this is the one place `tsc` checks the two agree.
+          note: (step: MonitorStep) => { this.repairTrace.push(step); },
+          ...(this.deps.verifyAcl === undefined ? {} : { verifyAcl: this.deps.verifyAcl }),
+        },
+      );
+
+      // **Only `repaired` means a supervisor is coming up.** `repair_incomplete` explicitly
+      // started none (§4.11.3: *"If death cannot be verified, no successor is started"*), and
+      // every refusal released the lease untouched. Treating any of them as "started" would
+      // put this client into a bounded wait for a supervisor nobody elected.
+      return outcome.status === 'repaired'
+        ? { status: 'repaired' }
+        : { status: 'not_repaired', reason: outcome.status };
+    } catch (error) {
+      return { status: 'not_repaired', reason: (error as Error).message };
+    }
+  }
+
+  /**
+   * Connect, bounded — and dispose of a connection that arrives after the bound.
+   *
+   * ## The gap this closes, measured
+   *
+   * §4.4's handshake deadline is armed in {@link BrokerClient.probe} *after* `connect`
+   * resolves, so until this method existed the connect itself was unbounded from the client's
+   * side. On Windows that is not theoretical: a connect against a named pipe with no free
+   * instance does **not** fail — it blocks inside `WaitNamedPipeW` and was measured returning
+   * `ECONNREFUSED` at **30,005.57 ms** (evidence §b6 §2).
+   *
+   * A stall that long exceeds **every** foreground budget on `webgpu/fp16` (its largest is
+   * 11,120 ms) and every *scalar* budget on CPU/q8 — query 14,600, document 16,400,
+   * `document_batch(1)` 16,850 ({@link foregroundBudgetMs}'s own table). So one saturated
+   * listener could hold such a caller past its whole budget inside a single syscall, with no
+   * availability event and nothing in the trace. Only CPU/q8's large batches carry a budget
+   * longer than the stall (`document_batch(128)` is 74,000 ms) — and there the stall still buys
+   * nothing, because no handshake was begun.
+   *
+   * The figure is stated this way because the shorter form was wrong: the brief that
+   * commissioned this method called 14,600 ms *"§4.7's largest foreground budget"*, and it is
+   * the **smallest** (evidence §b8 §7).
+   *
+   * ## The bound is the handshake deadline, and shares its knob deliberately
+   *
+   * `handshakeTimeoutMs ?? HANDSHAKE_DEADLINE_MS` — the same expression
+   * {@link BrokerClient.probe} arms its deadline with. Two separate values would let a
+   * configuration make the connect bound longer than the handshake it precedes, which is the
+   * ordering §4.11.3's {@link M3_REPROBE_GAP_UNREACHABLE_MS} derivation depends on. One knob
+   * also means an arm that shortens the handshake shortens this, rather than having to know
+   * about a second constant that did not exist when it was written.
+   *
+   * ## Abandonment must DISPOSE, not merely stop waiting
+   *
+   * The promise is abandoned; the connect is not cancelled — no such operation exists at this
+   * seam, and {@link BrokerClientDependencies.connect} is injected, so this method cannot
+   * reach the socket before it resolves. What it can do is arrange for the socket to be
+   * destroyed the moment it appears. Skipping that would leak a descriptor **and** a pipe
+   * instance on the peer — and the peer is by hypothesis a listener already short of
+   * instances, so the leak would deepen exactly the condition that produced it.
+   *
+   * The disposal is attached to the connect's own promise rather than to the race's result,
+   * because after the bound fires nothing is reading the race any more. `pending.catch` is
+   * live for the same reason and not defensive habit: a connect that *rejects* after
+   * abandonment has no reader left, and an unhandled rejection in a client's failure path is a
+   * second fault reported instead of the first.
+   */
+  private async connectWithin(endpoint: string): Promise<
+    { readonly ok: true; readonly socket: Socketish }
+    | { readonly ok: false; readonly outcome: ProbeOutcome }
+  > {
+    const boundMs = this.config.handshakeTimeoutMs ?? HANDSHAKE_DEADLINE_MS;
+    let abandoned = false;
+
+    const pending = this.deps.connect(endpoint).then((socket) => {
+      if (abandoned) { try { socket.destroy(); } catch { /* already gone */ } }
+      return socket;
+    });
+    pending.catch(() => { /* see the header: a late failure has no reader */ });
+
+    // Assigned synchronously by the executor, mirroring `probe`'s `settle!` — the timer must
+    // be a `const` the `finally` can clear on every path, including the one that throws.
+    let expire!: () => void;
+    const expiry = new Promise<typeof CONNECT_EXPIRED>((resolve) => {
+      expire = () => { resolve(CONNECT_EXPIRED); };
+    });
+    // **NOT `unref`'d, and this module already knew why.**
+    //
+    // {@link BrokerClient.awaitStartedSupervisor}'s poll timer states the rule: *"Deliberately
+    // NOT unref'd, unlike this module's other timers. Those coexist with a live socket that
+    // holds the loop open; here there is no socket."* This timer is the other member of that
+    // class — it runs *before* the connect resolves, so by construction there is no socket and
+    // frequently nothing else ref'd at all.
+    //
+    // It was written `unref`'d, by copying the handshake deadline four lines below — which is
+    // safe there precisely because a socket exists by then. **Measured**: against a connect
+    // that never resolves, the bound never fired and `embed()` hung past 75 s with no output
+    // after `connect #1 issued` (evidence §b8 §3). A bound that cannot fire is worse than no
+    // bound: the 30 s stall it was written to cap becomes unbounded.
+    //
+    // Nothing is leaked by holding the loop: `clearTimeout` runs in the `finally` on every
+    // path, so the timer's life is at most one connect bound.
+    const timer = setTimeout(expire, boundMs);
+
+    try {
+      const settled = await Promise.race([pending, expiry]);
+      if (settled === CONNECT_EXPIRED) {
+        abandoned = true;
+        // Content-free, and deliberately not the bound's value: §13.1a (J) keeps details a
+        // closed vocabulary, and every sibling detail in this file is a phrase.
+        return { ok: false, outcome: { status: 'connect_timeout', detail: 'connect deadline' } };
+      }
+      return { ok: true, socket: settled };
+    } catch (error) {
+      // The platform gave up on its own — on Windows, thirty seconds with no free instance.
+      // That is a listener that is not accepting, and it stays `unreachable` (repair-eligible).
+      return { ok: false, outcome: { status: 'unreachable', detail: (error as Error).message } };
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -937,12 +1926,9 @@ export class BrokerClient {
    * release what it opened releases exactly that (see {@link BrokerClient.probeForLiveness}).
    */
   private async probe(endpoint: string, token: Uint8Array, attempt: Attempt): Promise<ProbeOutcome> {
-    let socket: Socketish;
-    try {
-      socket = await this.deps.connect(endpoint);
-    } catch (error) {
-      return { status: 'unreachable', detail: (error as Error).message };
-    }
+    const connected = await this.connectWithin(endpoint);
+    if (!connected.ok) return connected.outcome;
+    const socket = connected.socket;
 
     // ONE promise, one settle function. An earlier draft of this method carried two
     // competing promises and discarded one with `void` — it typechecked cleanly, because
@@ -961,6 +1947,10 @@ export class BrokerClient {
       nonceC,
       nonceS: null,
       health: null,
+      // The expectation until a peer publishes something this client may follow onto. See
+      // `LiveConnection.servedProfile`: no request can be written before `'ready'`, so this
+      // seed is never the profile a vector is produced or validated under.
+      servedProfile: this.config.expectedProfile,
       validatedGeneration: null,
       settleHandshake: null,
       seenRequestIds: new Set<string>(),
@@ -980,7 +1970,10 @@ export class BrokerClient {
 
     const deadline = setTimeout(
       () => { this.failHandshake(connection, 'unreachable', 'handshake deadline'); },
-      this.config.handshakeTimeoutMs ?? 5_000,
+      // The literal `5_000` stood here through Rev 45. It is the constant's value, and now that
+      // {@link BrokerClient.connectWithin} bounds the connect with the same expression, the two
+      // being one value is load-bearing rather than incidental — so it is named, not repeated.
+      this.config.handshakeTimeoutMs ?? HANDSHAKE_DEADLINE_MS,
     );
     (deadline as unknown as { unref?: () => void }).unref?.();
 
@@ -1065,6 +2058,25 @@ export class BrokerClient {
 
   /** Flight 2 → flight 3. `proof_c` is donated **only** after `proof_s` verifies. */
   private onServerProof(connection: LiveConnection, json: string): void {
+    // §4.4's typed capacity refusal, tested BEFORE the flight-2 parse — and the order is the
+    // security-bearing part, in both directions.
+    //
+    // Tested first, because `parseHandshakeServerProof` would reject this frame as a malformed
+    // flight 2 → `proof_failed` → `unproven_peer` at discovery, which is REPAIR-ELIGIBLE. A
+    // supervisor that correctly announced it was at its connection cap would be classified
+    // exactly as an endpoint squatter and become a candidate for termination — the audit's
+    // B-1, arriving by a second route.
+    //
+    // Tested EXACTLY, because this is the one classification that is not repair-eligible. A
+    // loose match would let any peer that can write approximate JSON claim immunity from
+    // repair. `isSupervisorBusy` requires the precise object and this build's
+    // `protocolVersion`; everything else falls through to the parse below and is still
+    // `proof_failed`. The fail direction is toward suspicion, never away from it.
+    if (isSupervisorBusy(json)) {
+      this.failHandshake(connection, 'busy', 'peer at pre-handshake capacity');
+      return;
+    }
+
     const token = connection.pendingToken;
     if (token === null) { this.failHandshake(connection, 'proof_failed', 'no token'); return; }
 
@@ -1104,6 +2116,14 @@ export class BrokerClient {
    * `protocolVersion` matches, and `executionProfile` is exact-equal."* `buildIdentity` is
    * recorded and is **not** a gate (§9.1 item 3's positive assertion).
    *
+   * **B5 (c) replaces the last of those four clauses**, and only that one: exact equality
+   * against the client's expectation becomes membership in `PROFILE_BINDINGS` plus equality of
+   * everything a binding does not determine, with the served profile then carried on the
+   * connection. The clause's *purpose* — no silent mixing of two embedding configurations — is
+   * what the replacement preserves; see {@link profileFollowVerdict} for the five refusals and
+   * for the one field a binding *change* leaves to the worker to establish. Queued for Rev 46 as a
+   * text-versus-text divergence: §4.4's sentence still says "exact-equal".
+   *
    * **This method RECORDS its refusal; it does not emit it.** It runs from the channel's
    * `onFrame` handler, which has no call context — that absence is exactly why the item-20
    * latch became a client field and, through it, cross-call. The reason goes onto the
@@ -1136,13 +2156,25 @@ export class BrokerClient {
       return;
     }
 
-    if (!comparedCoresEqual(health.executionProfile, this.config.expectedProfile)) {
+    const verdict = profileFollowVerdict(this.config.expectedProfile, health.executionProfile);
+    if (verdict.status === 'refused') {
+      // Recorded so an arm can tell WHICH refusal fired. `refused_profile` is the availability
+      // reason for this branch *and* for the `protocolVersion` branch above, so an arm that
+      // only observed the event could not distinguish a guard refusing for the right reason
+      // from one refusing for the wrong one — and both would be green.
+      this.lastProfileRefusalReason = verdict.reason;
       this.settle(connection, { status: 'not_ready', health });
       recordReason(connection.attempt, 'refused_profile');
       this.drop(connection, 'lost');
       return;
     }
 
+    // **The peer's published core, not the expectation.** On the `identical` verdict the two
+    // are equal by definition and this assignment is a no-op; on `follow` it is the whole
+    // point. Assigning unconditionally means the request path has one source and no branch —
+    // a conditional here would leave the two cases textually distinguishable downstream, which
+    // is how a consumer ends up reading the wrong one.
+    connection.servedProfile = health.executionProfile;
     connection.validatedGeneration = health.workerGeneration;
     connection.phase = 'ready';
     this.settle(connection, { status: 'healthy', health });
@@ -1187,26 +2219,39 @@ export class BrokerClient {
     // That is the silent-corruption shape this whole proposal is measured against — the
     // acceptance bar is bitwise equality, and NaN compares equal to nothing including itself.
     //
-    // Checked against the profile THIS CLIENT REQUIRES, not the peer's claim about itself: a
-    // peer that lied about `normalize` would otherwise select the weaker check for its own
-    // output. The handshake has already established the two are exact-equal (`onHealth`), so
-    // reading it from `expectedProfile` costs nothing and removes the peer from the decision.
+    // **Checked against the profile that PRODUCED these vectors — this connection's served
+    // profile.** The old premise here was that *"the handshake has already established the two
+    // are exact-equal"*, and B5 (c) retires it: after a §4.10 latch the served profile is a
+    // different binding from the expectation, and validating a q8 worker's output against an
+    // fp16 expectation would be checking the wrong contract.
+    //
+    // **The peer is still removed from the decision, by a different mechanism.** The hazard the
+    // old comment names is real — a peer that published `normalize: false` would otherwise
+    // select the weaker check for its own output — and the follow guard is what forecloses it:
+    // `normalize` is not a field a binding determines, so it sits in the residue that
+    // {@link profileFollowVerdict} requires to be exact-equal, and a peer whose binding is
+    // unchanged is admitted only on exact equality of the whole core. A peer that lies about
+    // `normalize` is refused at the handshake and never reaches this line. So this reads the
+    // served profile *and* gets the expectation's guarantees — which is the point of putting
+    // the vector-shape fields in the residue rather than exempting them.
     //
     // Request-level, not connection-fatal, and deliberately so: §4.6 reserves connection
     // death for a frame that cannot be completed mid-stream, and dropping the connection here
     // would fail every co-tenant's in-flight request over one bad payload. This mirrors the
     // count-disagreement handling in `embed()`.
-    const violation = vectorContractViolation(vectors.value, this.config.expectedProfile);
+    const violation = vectorContractViolation(vectors.value, connection.servedProfile);
     if (violation !== null) { waiter.resolve({ kind: 'error', reason: 'invalid_request' }); return; }
 
     waiter.resolve({ kind: 'ok', vectors: vectors.value });
   }
 
+  /** `localWaitMs` is the caller's own wall clock, which is **not** always the number on the
+   *  wire — see {@link timeoutFor}. */
   private async exchange(
     connection: LiveConnection,
     requestId: string,
     json: string,
-    budgetMs: number,
+    localWaitMs: number,
   ): Promise<ResponseArrival> {
     const arrival = new Promise<ResponseArrival>((resolve) => {
       const timer = setTimeout(() => {
@@ -1215,7 +2260,7 @@ export class BrokerClient {
         // cancel** — a native ONNX dispatch is not cancellable and a timer claiming to
         // cancel one is the fiction DD-20 rejects.
         resolve({ kind: 'error', reason: 'timeout' });
-      }, budgetMs);
+      }, localWaitMs);
       (timer as unknown as { unref?: () => void }).unref?.();
       connection.waiters.set(requestId, { resolve, timer });
     });
@@ -1245,12 +2290,72 @@ export class BrokerClient {
     return null;
   }
 
-  /** §4.7's caller timeout table, preserved EXACTLY. Rev 24 collapsed the scalar and batch
-   *  rules and yielded 2,500 ms at N=1 where current code uses 2,000 ms. */
-  private timeoutFor(kind: RequestKind, itemCount: number): number {
-    if (kind === 'query') return EMBEDDING_QUERY_TIMEOUT_MS;
-    if (kind === 'document') return EMBEDDING_DOCUMENT_TIMEOUT_MS;
-    return batchTimeoutMs(itemCount);
+  /**
+   * §4.7's caller timeout table. The two scalar rules are preserved EXACTLY as the *base* —
+   * Rev 24 collapsed them into the batch formula and yielded 2,500 ms at N=1 where current
+   * code uses 2,000 ms — the **batch rule is profile-dependent, measured at B5**, and the
+   * whole table is now **class-dependent**, measured at B5 (b).
+   *
+   * ## Two numbers, because they answer two different questions
+   *
+   * This returns the wire budget and the local wait separately. For `foreground` they are the
+   * same value ({@link foregroundBudgetMs}): the caller is waiting on a turn, so its wall clock
+   * and the supervisor's `expiresAt` must agree, and both include one chunk's worst-case
+   * duration so a request queued behind an in-flight chunk is served after it rather than
+   * expired. For `background` they diverge: the wire carries a **compute** budget
+   * ({@link backgroundBudgetMs}) that the supervisor charges only dispatch time against, while
+   * the local wait is a liveness bound ({@link BACKGROUND_CLIENT_WAIT_MS}) because the caller
+   * cannot see when its parent was dispatched. B5 (b) measured what happens when one number
+   * does both jobs: two background parents completing correctly at ~63 s and ~72 s, abandoned
+   * by their own client at 59.6 s.
+   *
+   * ## Why the batch budget is keyed to the SERVED binding and not to a constant
+   *
+   * This number becomes `remainingBudgetMs` on the wire (§4.5), so it is the client's own
+   * statement of how long the work should take. B5 measured that statement to be an order of
+   * magnitude wrong on CPU/q8 at the top of the input range: the affine formula allowed
+   * 6,000 ms for a 128-item batch that actually costs ~38 s, and B4 caught the consequence —
+   * a 40-item batch exhausting its budget and returning all-null `timeout`.
+   *
+   * The cost depends on which model binding is running, so the budget must too.
+   *
+   * **Through Rev 45 the source was `expectedProfile`, on the reasoning that §4.4 refuses any
+   * peer whose profile is not exact-equal so *"by the time a request is written the two
+   * agree"*. B5 (c) falsifies the premise, not the reasoning.** After a §4.10 latch the two
+   * do not agree, and the size of the error is the whole point: B1 measured `webgpu/fp16` at
+   * 38 ms/item against CPU/q8's 300, so a client that kept spending the fp16 budget on a
+   * latched CPU broker would allow **11,120 ms** for a 128-item foreground batch that needs
+   * **74,000** — abandoning, as `timeout`, work the supervisor is still willing to serve.
+   * That is B5 (b)'s failure reproduced by a stale binding.
+   *
+   * **The binding is a parameter rather than a field read.** `provider.ts` shares one client
+   * between both façades, so a concurrent establishment can move this client's operative
+   * binding between the moment a call obtains its connection and the moment it computes its
+   * budget. The binding of *the connection this request is written on* is the only value that
+   * is a fact about this request, and passing it in is what makes that structural instead of
+   * a comment.
+   *
+   * An unmeasured binding throws, and {@link BrokerClient} refuses to construct while ANY
+   * tabled binding is unmeasured, so that throw is unreachable from here — see the
+   * constructor, which B5 (c) widened for exactly this reason.
+   */
+  private timeoutFor(
+    kind: RequestKind,
+    itemCount: number,
+    serviceClass: ServiceClass,
+    binding: BindingId,
+  ): { readonly wireBudgetMs: number; readonly localWaitMs: number } {
+    if (serviceClass === 'foreground') {
+      // One number for both jobs: the caller's wait and the supervisor's `expiresAt` must
+      // agree, or a request the supervisor is willing to serve is one the caller has already
+      // abandoned — the failure this whole change removes, in the other direction.
+      const budgetMs = foregroundBudgetMs(kind, itemCount, binding);
+      return { wireBudgetMs: budgetMs, localWaitMs: budgetMs };
+    }
+    return {
+      wireBudgetMs: backgroundBudgetMs(kind, itemCount, binding),
+      localWaitMs: BACKGROUND_CLIENT_WAIT_MS,
+    };
   }
 
   private settle(connection: LiveConnection, outcome: ProbeOutcome): void {
@@ -1263,18 +2368,29 @@ export class BrokerClient {
   }
 
   /**
-   * Both branches are written out rather than cast from `{ status, detail }`.
+   * Every branch is written out rather than cast from `{ status, detail }`.
    *
    * A cast here would typecheck any future member added to {@link ProbeOutcome} whose shape
    * happens not to carry `detail` — silently producing a malformed outcome. Enumerating the
-   * two members keeps the compiler checking the thing worth checking.
+   * members keeps the compiler checking the thing worth checking.
+   *
+   * **`busy` is a handshake that ended, not a handshake that failed**, and it is routed here
+   * because the *mechanics* are identical: settle the probe, drop the connection. What differs
+   * is the outcome it settles with, and that difference is the whole point — `busy` is the one
+   * ending that tells the caller the peer is alive.
    */
-  private failHandshake(connection: LiveConnection, status: 'unreachable' | 'proof_failed', detail: string): void {
+  private failHandshake(
+    connection: LiveConnection,
+    status: 'unreachable' | 'proof_failed' | 'busy',
+    detail: string,
+  ): void {
     if (connection.phase === 'closed') return;
-    this.settle(
-      connection,
-      status === 'unreachable' ? { status: 'unreachable', detail } : { status: 'proof_failed', detail },
-    );
+    const outcome: ProbeOutcome = status === 'unreachable'
+      ? { status: 'unreachable', detail }
+      : status === 'busy'
+        ? { status: 'busy', detail }
+        : { status: 'proof_failed', detail };
+    this.settle(connection, outcome);
     this.drop(connection, 'lost');
   }
 

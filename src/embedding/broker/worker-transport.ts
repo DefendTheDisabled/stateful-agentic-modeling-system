@@ -72,7 +72,7 @@ export interface ReservedStdout {
  * Reserve stdout for protocol bytes **before importing ORT or Transformers**.
  *
  * §4.8a requires the redirect to complete before the literal
- * `await import('../../write/embedding.js')`, because ESM hoisting would otherwise load the
+ * `await import('../../write/embedding-core.js')`, because ESM hoisting would otherwise load the
  * governed stack before stdout was protected.
  *
  * `console.log` and `process.stdout.write` are both rebound. That is deliberate and it is

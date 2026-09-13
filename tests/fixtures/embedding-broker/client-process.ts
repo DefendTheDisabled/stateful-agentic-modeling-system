@@ -30,8 +30,12 @@
  * {@link BrokerClientConfig.expectedProfile} is a constructor input: §4.4 makes the client
  * refuse any peer whose `executionProfile` is not exact-equal, so a client must know the
  * profile *before* it has spoken to anybody. `worker.ts` builds its side from the loaded
- * provider (`worker.ts:505-521`); this rebuilds the same `ComparedCore` from the same inputs
- * — the staged closure's digests, the same dependency manifests, the same platform.
+ * provider and the requested {@link ProfileBinding} (`worker.ts:663-691`); this rebuilds the
+ * same `ComparedCore` from the same inputs — the staged closure's digests, the same
+ * dependency manifests, the same platform, and now **the same binding**. B1 makes the
+ * binding an input (`job.binding`, defaulting to `{ executionProvider: 'cpu', dtype: 'q8' }`)
+ * rather than the two literals `'q8'`/`'cpu'` Stage A hard-coded, so this reconstruction can
+ * follow a worker onto WebGPU/fp16 instead of only ever describing CPU/q8.
  *
  * Two inputs cannot be read without loading the model — `activeProvider.modelId` and
  * `.dimensions` — and are literals here. **That is safe because of the failure direction**:
@@ -65,9 +69,12 @@ import {
   buildComparedCore,
   canonicalComparedCore,
   closureDigest,
+  formatProfileBinding,
+  modelClosureFor,
   osNameFor,
   readDependencyVersion,
   type ComparedCore,
+  type ProfileBinding,
 } from '../../../src/embedding/broker/execution-profile.js';
 import type { RequestKind, ServiceClass } from '../../../src/embedding/broker/protocol.js';
 import { resolveModelsRoot } from '../../../src/embedding/broker/worker.js';
@@ -90,6 +97,12 @@ export interface ClientJob {
   readonly supervisorEntry: string;
   readonly workerEntry: string;
   readonly buildIdentity: string;
+  /**
+   * The (provider, dtype) binding this client expects the worker to run. Optional and
+   * defaults to `{ executionProvider: 'cpu', dtype: 'q8' }` (B1) — every job.json written
+   * before this field existed keeps producing exactly Stage A's CPU/q8 behaviour.
+   */
+  readonly binding?: ProfileBinding;
   /** `false` is the confusable negative for the whole chain: a client that never elects. */
   readonly autoStart: boolean;
   readonly serviceClass: ServiceClass;
@@ -133,19 +146,27 @@ export interface ClientResult {
 /* ------------------------------------------------------------------------- */
 
 /**
- * Mirrors `worker.ts:505-521` exactly. Divergence is a *refusal*, never a wrong vector.
+ * Mirrors `worker.ts:663-691` exactly. Divergence is a *refusal*, never a wrong vector.
  *
- * `MODEL_ID`, `MODEL_CLOSURE` and `TOKENIZER_CLOSURE` are module-private in `worker.ts`, so
- * they are restated rather than imported — the same restatement
- * `embedding-broker-execution-profile.test.ts:37` already carries.
+ * `MODEL_ID` and `TOKENIZER_CLOSURE` are module-private in `worker.ts`, so they are restated
+ * rather than imported — the same restatement `embedding-broker-execution-profile.test.ts:37`
+ * already carries. The model closure itself is NOT restated: it is **per binding** (B1), so
+ * both sides call the same {@link modelClosureFor} rather than each holding a copy that would
+ * need to change together in two files.
  */
 const MODEL_ID = 'nomic-ai/nomic-embed-text-v1.5';
-const MODEL_CLOSURE = ['config.json', 'onnx/model_quantized.onnx'];
 const TOKENIZER_CLOSURE = ['tokenizer.json', 'tokenizer_config.json'];
 /** `activeProvider.dimensions` on the worker's side; unreadable without loading the model. */
 const MODEL_DIMENSIONS = 768;
 
-export function reconstructExpectedProfile(packageRoot: string): ComparedCore {
+/**
+ * @param binding Defaults to CPU/q8 — Stage A's only binding — so every existing caller that
+ *   does not pass one keeps today's exact reconstruction (B1).
+ */
+export function reconstructExpectedProfile(
+  packageRoot: string,
+  binding: ProfileBinding = { executionProvider: 'cpu', dtype: 'q8' },
+): ComparedCore {
   const artifactBase = join(resolveModelsRoot(), ...MODEL_ID.split('/'));
 
   const os = osNameFor();
@@ -162,15 +183,16 @@ export function reconstructExpectedProfile(packageRoot: string): ComparedCore {
 
   return buildComparedCore({
     model: MODEL_ID,
-    modelArtifactManifest: closureDigest(artifactBase, MODEL_CLOSURE),
+    // Per binding, not a literal — mirrors worker.ts:669 exactly (B1).
+    modelArtifactManifest: closureDigest(artifactBase, modelClosureFor(binding)),
     tokenizerArtifactManifest: closureDigest(artifactBase, TOKENIZER_CLOSURE),
     queryPrefix: 'search_query: ',
     documentPrefix: 'search_document: ',
     pooling: 'mean',
     normalize: true,
     dimensions: MODEL_DIMENSIONS,
-    dtype: 'q8',
-    executionProvider: 'cpu',
+    dtype: binding.dtype,
+    executionProvider: binding.executionProvider,
     sessionOptions: RUNTIME_DEFAULT_SESSION_OPTIONS,
     transformersVersion,
     onnxruntimeVersion,
@@ -190,6 +212,9 @@ async function main(): Promise<number> {
   const jobPath = process.argv[2];
   if (jobPath === undefined) throw new Error('usage: client-process.ts <job.json>');
   const job = JSON.parse(readFileSync(jobPath, 'utf8')) as ClientJob;
+  // B1: absent in every job.json written before this field existed, so this default keeps
+  // those jobs producing exactly Stage A's CPU/q8 behaviour.
+  const binding: ProfileBinding = job.binding ?? { executionProvider: 'cpu', dtype: 'q8' };
 
   const t0 = Date.now();
   const ev = (o: Record<string, unknown>): void => {
@@ -198,9 +223,9 @@ async function main(): Promise<number> {
   ev({ ev: 'started', pid: process.pid, autoStart: job.autoStart });
 
   const packageRoot = join(import.meta.dir, '..', '..', '..');
-  const expectedProfile = reconstructExpectedProfile(packageRoot);
+  const expectedProfile = reconstructExpectedProfile(packageRoot, binding);
   const canonicalProfile = canonicalComparedCore(expectedProfile);
-  ev({ ev: 'profile_reconstructed', modelsRoot: resolveModelsRoot() });
+  ev({ ev: 'profile_reconstructed', modelsRoot: resolveModelsRoot(), binding: formatProfileBinding(binding) });
 
   const availability: AvailabilityUpdate[] = [];
   const seam = new AvailabilitySeam();
@@ -212,7 +237,7 @@ async function main(): Promise<number> {
     workerEntry: job.workerEntry,
     cacheRoot: job.cacheRoot,
     buildIdentity: job.buildIdentity,
-    executionProvider: 'cpu',
+    executionProvider: binding.executionProvider,
     lockWaitMs: job.lockWaitMs,
     startWaitMs: job.startWaitMs,
     // §4.11.5's windowed bound. Generous, because a *blocked* election in these arms would

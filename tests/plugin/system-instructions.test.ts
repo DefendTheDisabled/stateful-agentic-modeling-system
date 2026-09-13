@@ -11,6 +11,8 @@
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   parseStateUpdateAgents,
   parseExcludedAgents,
@@ -588,6 +590,104 @@ describe('buildInstructions', () => {
     expect(result).not.toBeNull();
     // CP-036: base prompt mentions /sams-state-update (self-sufficiency), but state-update LAYER not applied
     expect(result).not.toContain('Five Principles');  // state-update layer content
+  });
+
+  // ─── CP-stm-074 C6a: the reminder passage in the composed Base layer ───────
+  //
+  // The old passage promised that `todo` + ALWAYS_LOADED + foundational "ensures the entry
+  // is injected at the start of every session until resolved". `injection/pipeline.ts`
+  // orders eligible Tier-1 entries and then gives each full content, a fitting summary, or
+  // nothing — `todo` has no first-place priority — so the guarantee was false however
+  // correctly every component behaved. C6a states budgeted priority instead, and routes the
+  // resolution/retirement METHOD to state-manager rather than restating it for everyone.
+  const REMINDER_REQUEST = 'discuss its content and scope, then task state-manager to record it';
+  const BUDGETED_NOT_GUARANTEED =
+    'These settings give eligible reminders budgeted priority, not guaranteed delivery.';
+  const HANDOFF = 'assess retirement under its Reminder resolution and retirement guidance';
+  const RETIRED_GUARANTEE = 'This ensures the entry is injected at the start of every session until resolved.';
+
+  // The single home of C6b's retirement method. Read from the canonical template rather than
+  // restated here, so this cannot drift into asserting a copy of the text against itself.
+  const RETIREMENT_HEADING = '### Reminder resolution and retirement';
+  const TWO_FLAG_METHOD =
+    'set both `injection_priority: \'ARCHIVE\'` and `foundational: false`';
+  const ROLE_TEMPLATE = readFileSync(
+    join(import.meta.dir, '..', '..', 'src', 'templates', 'agent', 'state-manager.md'),
+    'utf8',
+  );
+
+  /** Present wherever the Base layer is composed; the detailed method never is. */
+  const expectReminderPassage = (composed: string | null) => {
+    expect(composed).not.toBeNull();
+    expect(composed).toContain(REMINDER_REQUEST);
+    expect(composed).toContain(BUDGETED_NOT_GUARANTEED);
+    expect(composed).toContain(HANDOFF);
+
+    // The retired unconditional guarantee must be gone, not merely reworded around.
+    expect(composed).not.toContain(RETIRED_GUARANTEE);
+    expect(composed).not.toContain('ensures the entry is injected');
+
+    // C6b's retirement METHOD lives in the state-manager ROLE file, which the host loads as
+    // the agent prompt — not via buildInstructions. Base names the guidance as a handoff; it
+    // must not carry the two-flag operation itself.
+    //
+    // Asserted as a PAIR against the role template, deliberately. On their own, the two
+    // `not.toContain` lines below are vacuous: neither string appears in the pre-C6a base.md
+    // either, so they could not fail against the text this CP replaced, and a green run would
+    // be no evidence that placement is correct. Reading the template establishes the positive
+    // half, so the pair means "present in the canonical role, absent from the composed system
+    // layers" rather than "absent from a file that never had it".
+    //
+    // Scope of that claim, precisely: this establishes presence in the role template and
+    // absence from the composition. It does NOT establish that the role template is the only
+    // home — a duplicate of C6b elsewhere in the canonical prompt set would still pass.
+    expect(ROLE_TEMPLATE).toContain(RETIREMENT_HEADING);
+    expect(ROLE_TEMPLATE).toContain(TWO_FLAG_METHOD);
+    expect(composed).not.toContain(RETIREMENT_HEADING);
+    expect(composed).not.toContain(TWO_FLAG_METHOD);
+
+    // This one DOES discriminate against the replaced text: the old passage ended with
+    // "update its `injection_priority` to `'ARCHIVE'`".
+    expect(composed).not.toContain("'ARCHIVE'");
+  };
+
+  test('C6a: a base-only caller receives the corrected reminder passage', () => {
+    const config: StateUpdateAgentsConfig = { kind: 'primary' };
+    // Associate-Gemini under "primary" gets Base and NOT the state-update layer, so this
+    // establishes the passage arrives via Base rather than via /sams-state-update routing.
+    const composed = buildInstructions('Associate-Gemini', config, defaultExcluded);
+    expect(composed).not.toContain('Five Principles');
+    expectReminderPassage(composed);
+  });
+
+  test('C6a: state-manager composition carries the same Base passage', () => {
+    const config: StateUpdateAgentsConfig = { kind: 'all' };
+    const composed = buildInstructions('state-manager', config, defaultExcluded);
+    expect(composed).toContain('/sams-state-update');
+    expectReminderPassage(composed);
+  });
+
+  test('C6a: an ordinary configured caller with no ACF-specific name receives it too', () => {
+    // CP-stm-074 SS2: SAMS core use must be serviceable to non-ACF callers. Nothing in the
+    // reminder path may be gated on an ACF role name.
+    const config: StateUpdateAgentsConfig = { kind: 'all' };
+    expectReminderPassage(buildInstructions('build', config, defaultExcluded));
+  });
+
+  test('C6a control: an excluded agent still receives nothing at all', () => {
+    const config: StateUpdateAgentsConfig = { kind: 'all' };
+    expect(buildInstructions('Associate-Fresh', config, defaultExcluded)).toBeNull();
+  });
+
+  test('C6a control: a non-adopted project receives neither the passage nor the guarantee', () => {
+    // Fails closed per CP-061: the normal Base layer is withheld entirely, so the reminder
+    // passage is absent. Without this control the "absent" assertions above could be
+    // satisfied by a build that emits no Base at all.
+    const config: StateUpdateAgentsConfig = { kind: 'all' };
+    const composed = buildInstructionsRaw('Principal-Opus', config, defaultExcluded, undefined, 'in_progress');
+    expect(composed).not.toContain(REMINDER_REQUEST);
+    expect(composed).not.toContain(BUDGETED_NOT_GUARANTEED);
+    expect(composed).not.toContain(RETIRED_GUARANTEE);
   });
 });
 

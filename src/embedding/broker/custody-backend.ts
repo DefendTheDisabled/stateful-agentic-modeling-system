@@ -184,6 +184,75 @@ export interface CustodyOwnership {
   readonly killOnOwnerRelease: 'verified';
 }
 
+/**
+ * Evidence that descendant death was **verified**, not merely requested.
+ *
+ * Same construction as {@link CustodyOwnership} and for the same reason: there is
+ * deliberately no `'unverified'` member. The only way to obtain this value is for the tree's
+ * live-process list to have been READ as zero within the caller's bound; a bound that expired
+ * fails the whole operation with `termination_unverified` rather than yielding a witness with
+ * a negative value, because a value that can report its own absence is one a caller can
+ * proceed past — and DD-10 forbids exactly that proceeding.
+ *
+ * `elapsedMs` is the interval from the terminate call to that zero reading. It is a bounded
+ * content-free number, and it exists because the bound is now a parameter (see
+ * {@link TerminationOptions}): a caller that cannot see how long verification actually took
+ * cannot tell a comfortable margin from a near miss, which is the state the ≈1 s hard-coded
+ * deadline left this interface in.
+ */
+export interface TerminationOutcome {
+  readonly death: 'verified';
+  /** Milliseconds from the terminate call to the zero live-process reading. */
+  readonly elapsedMs: number;
+}
+
+/**
+ * Caller-supplied bounds for one termination.
+ *
+ * **Why this is a parameter rather than a constant read inside the backend.** §4.2 names two
+ * death instruments and requires both; the B2 preregistration's B-19 fixes the tree-death
+ * deadline for the *measured* instrument at 60 s, while production's own deadline is a
+ * separate engineering choice recorded at `TREE_DEATH_VERIFICATION_MS`. Before this parameter
+ * existed the backend polled 50 × 20 ms and returned `termination_unverified` at ≈1 s, so a
+ * tree that became empty at 1.5 s was a **verified death under B-19 and an unverified one
+ * under the implementation** — an evidence instrument that could not report what the
+ * specification required of it. An evidence consumer now passes its own bound without
+ * altering what production does.
+ */
+export interface TerminationOptions {
+  /**
+   * Upper bound on waiting for the tree's live-process list to reach zero. Defaults to
+   * `TREE_DEATH_VERIFICATION_MS`. The list is read at least once regardless of the bound, so
+   * `0` means "one reading, no waiting" rather than "no reading".
+   */
+  readonly deathVerificationMs?: number;
+}
+
+/**
+ * Three-valued process liveness (§4.11.3 step 1).
+ *
+ * **`unanswerable` is not a synonym for `dead`, and that is the whole reason this type
+ * exists.** §4.11.3 requires *"a three-valued tree-liveness result: `alive`, `dead`
+ * (verified), or `unavailable` — the last is the **unanswerable** state"*, and its step 2
+ * requires the caller to **"never collapse uncertainty into death or elect beside a possibly-
+ * live tree."* `createCustodyTreeOps().treeLiveness` in `monitor.ts` already answers in
+ * exactly these three values one level up; before this type, the per-process primitive
+ * beneath it did not — so the requirement was satisfied in the composition and defeated in
+ * the instrument.
+ *
+ * Concretely: `OpenProcess` on a live process the caller may not open (PID 4, `System`) fails
+ * with `ERROR_ACCESS_DENIED`, and on a PID that no longer exists it fails with
+ * `ERROR_INVALID_PARAMETER`. A boolean predicate built on "could not open ⇒ not alive"
+ * returns the same affirmative `false` for both — a **live** process reported as verified
+ * dead, on the exact path where §4.11.3 forbids inferring death.
+ *
+ * A backend that cannot obtain a trustworthy reading returns `unanswerable`; it does NOT
+ * return a `CustodyResult` failure for that case, so consumers have one state to handle
+ * rather than two ways of saying the same thing, and a `switch` over this union is
+ * exhaustiveness-checked.
+ */
+export type ProcessLiveness = 'alive' | 'dead' | 'unanswerable';
+
 /* ------------------------------------------------------------------------- */
 /* Launch request                                                             */
 /* ------------------------------------------------------------------------- */
@@ -264,10 +333,42 @@ export interface WorkerGenerationCustody {
    * Terminates this worker generation's subtree and verifies every descendant dead,
    * leaving the supervisor alive (§4.11.1a).
    *
-   * Returns `termination_unverified` when death could not be confirmed. Per DD-10 the
-   * caller MUST NOT spawn a replacement on that outcome.
+   * Returns `termination_unverified` when death could not be confirmed within
+   * {@link TerminationOptions.deathVerificationMs}. Per DD-10 the caller MUST NOT spawn a
+   * replacement on that outcome, so the bound is load-bearing in one direction: a bound that
+   * expires early converts a slow but real death into a permanent unavailable condition and
+   * an external repair. It defaults to production's `TREE_DEATH_VERIFICATION_MS`.
    */
-  terminate(exitCode: number): Promise<CustodyResult<void>>;
+  terminate(exitCode: number, options?: TerminationOptions): Promise<CustodyResult<TerminationOutcome>>;
+  /**
+   * Read the inner tree's live process-ID list — the tree's POPULATION, not a per-process
+   * membership query.
+   *
+   * **Read-only.** Terminates nothing, closes no handle, mutates no custody state, and stays
+   * callable after {@link terminate} has spent this object — because "is the tree empty?" is
+   * exactly the question a caller asks about a death it did NOT cause.
+   *
+   * **Added for CP-063 B2 (preregistration Amendment 3 §19.8), and the reason is recorded
+   * because it is the third gap an evidence consumer has found in this PROVISIONAL
+   * interface.** §4.2 names job-membership emptiness as one of two required death
+   * instruments and named {@link CustodyBackend.containsProcess} as its realization. But
+   * `containsProcess` opens the process by PID and returns `identity_mismatch` when
+   * `OpenProcess` fails, so for a dead descendant — to which nothing holds a handle — it
+   * **cannot return an affirmative `false`**. Requiring an unobtainable result is what
+   * produced a substitute instrument that did not establish the property (third re-audit,
+   * finding B5). The population read is what job-membership emptiness *is*, and it speaks
+   * for the whole subtree including a descendant that was never captured.
+   *
+   * {@link terminate} already performs this read internally to verify death. This exposes
+   * the same read for the case where the caller did **not** terminate — a process that
+   * exited by itself — which is otherwise unreachable, the inner job being deliberately
+   * unnamed (§4.11.1a).
+   *
+   * Yields `tree_not_found` when the handle is unavailable. **An unreadable job is never
+   * reported as an empty one**: reporting zero for a job that could not be read would be an
+   * assertion whose passing is not evidence of the property it names.
+   */
+  liveProcessIds(): Promise<CustodyResult<readonly number[]>>;
   /** Releases supervisor-side resources for this generation without terminating it. */
   dispose(): Promise<void>;
 }
@@ -288,8 +389,14 @@ export interface MonitoredTree {
    * (`identity_mismatch` otherwise). A responsive endpoint is never repaired by a monitor
    * (§4.11.4) — responsiveness is not health, and the wedged-worker case is signalled by
    * the supervisor ceasing to report ready.
+   *
+   * Carries the same {@link TerminationOptions} bound as
+   * {@link WorkerGenerationCustody.terminate}, and for a sharper reason: this is the
+   * DD-10 repair actor's termination, taken **under the election lease**, and §4.11.3 makes
+   * an unverified result mean `repair_incomplete` with no successor. A bound that expires
+   * early here leaves the account with no supervisor at all.
    */
-  terminate(exitCode: number): Promise<CustodyResult<void>>;
+  terminate(exitCode: number, options?: TerminationOptions): Promise<CustodyResult<TerminationOutcome>>;
   dispose(): Promise<void>;
 }
 
@@ -317,7 +424,59 @@ export interface ElectionLease {
    * signal gets silence instead; derive the same conclusion from the tree-liveness check.
    */
   readonly priorHolderAbandoned: boolean | 'undetermined';
+  /**
+   * The namespace this lease's object was actually created in (§4.3 Stage-B).
+   *
+   * Reported rather than assumed: the selected scope is *"one broker for the user's ordinary
+   * production `R` across logon sessions"*, but the fallback is real, and §13.5.1 requires
+   * the evidence to record *"which singleton scope was actually achieved."* A caller that
+   * printed the intended scope would be recording a decision, not a result.
+   */
+  readonly scope: SingletonScope;
   release(): Promise<void>;
+}
+
+/* ------------------------------------------------------------------------- */
+/* §4.3 Stage-B — which namespace the singleton objects live in               */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The namespace the election mutex and the outer job are actually created in.
+ *
+ * **`global` is the selected scope and `local` is a diagnosed narrowing, not a variant.**
+ * §4.3 records the user's 2026-09-03 ruling — *"respect the structural isolation of user
+ * accounts"* — formalized as **one broker per user across logon sessions**, the Windows
+ * per-user-single-instance convention. Stage A only ever established one owner per
+ * `(logon session × R)`, because both objects were session-local.
+ *
+ * `local` means `Global\` creation was refused (or the current user's SID could not be
+ * obtained, so the qualified name could not be formed at all). §4.3: the implementation
+ * *"falls back to the existing `Local\` names and writes a content-free diagnostic that the
+ * scope narrowed to `(logon session × R)`; it does not fail startup, but evidence reports
+ * non-delivery of the selected cross-session scope."*
+ */
+export type SingletonScope = 'global' | 'local';
+
+/**
+ * What one process resolved about its own singleton namespace, and why.
+ *
+ * The `why` fields are what make a `local` result *diagnosable* rather than merely reported:
+ * the two causes have different remedies, and a record that carried only `'local'` would tell
+ * an operator nothing about which one occurred.
+ */
+export interface SingletonScopeFacts {
+  readonly scope: SingletonScope;
+  /**
+   * The Win32 last-error that refused `Global\` creation, or `null` when none was attempted
+   * or none failed. Content-free: a numeric OS code, never a message.
+   */
+  readonly denialError: number | null;
+  /**
+   * Whether the current user's SID was obtainable. `false` forces `local` **before** any
+   * `Global\` attempt, because the qualified name cannot be formed without it — a distinct
+   * cause from a namespace refusal, and it leaves `denialError` null.
+   */
+  readonly sidAvailable: boolean;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -486,8 +645,21 @@ export interface CustodyBackend {
    * This is the second gap the first consumer found in a PROVISIONAL interface, and it is
    * recorded rather than patched into the caller because every backend owes the same
    * distinction — a Node-API implementation would face it identically.
+   *
+   * **Widened to {@link ProcessLiveness} for Stage B, and this is the FOURTH gap an evidence
+   * consumer has found in this provisional interface.** The boolean form could not express
+   * the state §4.11.3 step 1 names: a live process the caller may not open answered `false`,
+   * identically to a PID that no longer exists, so `killChild` reported *"verified dead"*
+   * about a worker it had merely been denied a handle to. Every backend owes this
+   * distinction for the same reason it owes liveness-versus-openability — the OS can decline
+   * to answer, and declining is not a negative answer.
+   *
+   * A backend returns `unanswerable` rather than a failure for an unreadable process, so
+   * this method's `CustodyResult` failure channel is reserved for structural faults (an
+   * identity this backend cannot interpret at all). Consumers MUST treat `unanswerable`
+   * exactly as they treat a failure — never as death.
    */
-  isProcessAlive(identity: ProcessIdentity): Promise<CustodyResult<boolean>>;
+  isProcessAlive(identity: ProcessIdentity): Promise<CustodyResult<ProcessLiveness>>;
 
   /**
    * Confirm a live process still matches a previously recorded identity.

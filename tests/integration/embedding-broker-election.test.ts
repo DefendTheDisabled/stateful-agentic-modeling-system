@@ -34,10 +34,10 @@ import {
   type SupervisorLiveness,
   createElectionLiveness,
   elect,
-  electionLockName,
   freshEndpointName,
 } from '../../src/embedding/broker/election.js';
 import type { ProbeOutcome } from '../../src/embedding/broker/discovery.js';
+import type { ExecutionProvider } from '../../src/embedding/broker/execution-profile.js';
 import { deadLiveness, refusingLiveness } from '../fixtures/broker-liveness-fixtures.js';
 import {
   ENDPOINT_FILE,
@@ -63,7 +63,18 @@ const BOUND = { threshold: 3, windowMs: 60_000, cooldownMs: 30_000 };
 
 function harness(options: {
   acquires?: boolean;
-  spawn?: (p: { endpoint: string; runtimeDirectory: string }) => Promise<void>;
+  /**
+   * `executionProvider` since Stage B. A narrower parameter type would still have *compiled*
+   * — a function taking fewer properties is assignable — and every arm that wanted to assert
+   * on the provider would have found it invisible rather than absent. That is the shape of a
+   * seam that cannot fail: the harness would keep passing while the field it exists to carry
+   * went unchecked.
+   */
+  spawn?: (p: {
+    endpoint: string;
+    runtimeDirectory: string;
+    executionProvider: ExecutionProvider;
+  }) => Promise<void>;
   /** §4.11.5's under-lock re-probe. Defaults to `dead` — see the note on `deps.liveness`. */
   liveness?: ElectionLiveness;
 } = {}) {
@@ -104,12 +115,22 @@ const req = (over: Partial<Req> = {}): Req => ({ ...BASE, runtimeDirectory: dir,
 /* ========================================================================= */
 
 describe('CP-063 §4.11.3 / §4.3 — derived names', () => {
-  test('the lock name is stable per `R` and namespace-safe', () => {
-    const a = electionLockName('C:\\LocalApp\\sams\\broker');
-    expect(a).toBe(electionLockName('c:\\localapp\\SAMS\\broker'));   // Windows paths fold
-    expect(a).not.toContain('\\');
-    expect(a).not.toBe(electionLockName('C:\\LocalApp\\sams\\other'));
-  });
+  /*
+   * The lock-name arm that stood here was RETIRED at Stage B, and its coverage MOVED rather
+   * than disappeared — see `embedding-broker-custody.test.ts`, "the derived name folds case".
+   *
+   * It asserted case-folding and directory-distinctness of `electionLockName`, which built its
+   * string from `runtimeDirectoryIdentity`. The live lock has never used that function: it
+   * derives its own name from `adapter-win32.ts`'s `jobNameFor`, a different normalizer. So the
+   * arm proved those properties of a string no lock has ever used, and would have kept passing
+   * had the live derivation stopped folding case altogether — an assertion whose passing is not
+   * evidence of the property it names.
+   *
+   * The properties are real and still required, so they are now asserted where the singleton
+   * actually resolves its names, through `deriveTreeAddress`. That home is Windows-only,
+   * because the live derivation is; this file stays platform-neutral, which is why the arm
+   * moved rather than being rewritten in place.
+   */
 
   test('each endpoint name is FRESH — a fixed name would be pollable (§4.3)', () => {
     const a = freshEndpointName(dir);
@@ -346,24 +367,125 @@ describe('CP-063 §4.11.5 — the failure bound gates election before issuance',
 });
 
 describe('CP-063 §4.11.6 — GPU posture survives across generations', () => {
-  test('a GPU-profile election is REFUSED while the posture is blocked', async () => {
+  // NOTE — these arms used to rely on a FRESH directory meaning `blocked`. B2 passed on
+  // 2026-09-04 and `initialGenerations()` now yields `allowed`, so each arm that tests the
+  // BLOCKED behaviour writes the blocked posture explicitly. Two of them would otherwise have
+  // gone quiet rather than red: the CPU control would no longer have run against a blocked
+  // gate, and the user-authorization arm would have passed while proving nothing, because
+  // under `allowed` a plain GPU election is elected too.
+
+  test('a fresh runtime directory now PERMITS a GPU election — the B2 switch', async () => {
     const { deps, events } = harness();
     const r = await elect(req({ executionProvider: 'webgpu' }), deps);
-    expect(r.status).toBe('gpu_blocked');
+    expect(r.status).toBe('elected');
+    expect(events).toContain('spawn');
+  });
+
+  test('a GPU request under a BLOCKED posture elects anyway - the successor falls back to CPU', async () => {
+    // **This arm asserted the opposite through Rev 44, and the refusal it pinned was the
+    // defect.** A blocked posture plus a GPU request returned `gpu_blocked`, which starts no
+    // supervisor at all - so after a device loss embedding was unavailable until someone
+    // explicitly selected CPU or authorized GPU. 4.10 already required the other behaviour:
+    // *"A second device loss in that window records blocked GPU posture and starts CPU/q8
+    // instead."* The user's ruling is one GPU retry THEN CPU, and the CPU half must happen
+    // without anyone selecting it.
+    //
+    // **WHERE the CPU half happens moved at Stage B, and the old comment here was left
+    // asserting the defect as though it were the design.** It read: the successor runs CPU
+    // "by construction", because no argv flag carried a provider and a spawned supervisor
+    // derived `options.executionProvider ?? 'cpu'` whatever the caller asked. That was true,
+    // and it was the bug B1 found: the elector's request was discarded at the process
+    // boundary, so this gate was never preventing a GPU worker on the spawned path — it was
+    // only withholding a CPU one, and no GPU worker was reachable through auto-start at all.
+    //
+    // The elector still elects, and `--execution-provider` now carries `webgpu` to the
+    // successor, which applies the SAME posture gate through `resolveStartBinding` and falls
+    // back to CPU recording `gpu_fallback_cpu`. The outcome for this arm is unchanged; the
+    // reason is no longer an accident of what argv omitted.
+    writeGenerations(dir, { ...initialGenerations(), gpuPosture: 'blocked' });
+    // An array rather than a `let`: TypeScript narrows a `let` initialized to `null` back to
+    // `null` at the assertion, because it cannot prove the async callback ran. Collecting also
+    // makes the spawn COUNT observable, so a second unexpected spawn fails here too.
+    const spawnedWith: ExecutionProvider[] = [];
+    const { deps, events } = harness({
+      spawn: async (p) => { spawnedWith.push(p.executionProvider); },
+    });
+    const r = await elect(req({ executionProvider: 'webgpu' }), deps);
+    expect(r.status).toBe('elected');
+    expect(events).toContain('spawn');
+    expect(existsSync(join(dir, TOKEN_FILE))).toBe(true);
+    // The elector hands on what it was ASKED for, not what the gate will decide. The gate is
+    // the successor's to apply — asserted at `resolveStartBinding` and through the real
+    // composition root in `embedding-broker-lifecycle-process`.
+    expect(spawnedWith, 'the request reaches the spawn verbatim, exactly once').toEqual(['webgpu']);
+  });
+
+  test('DISCRIMINATING: the spawn carries the ELECTOR\'S provider, not a constant', async () => {
+    // **The arm for B1's defect, and the one that would have caught it.** Before the sixth
+    // flag the provider stopped at `elect()`: `deps.spawn({ endpoint, runtimeDirectory })`
+    // carried no provider, so every spawned supervisor ran CPU regardless of the request.
+    // Nothing failed, because nothing asserted the value crossed.
+    //
+    // A single-value arm could not have caught it either — a stub that always reported `cpu`
+    // is indistinguishable from a correct one when `cpu` is the only value tried. The PAIR is
+    // the test: the same code path, two requests, two different values out.
+    const seen: Array<ExecutionProvider | undefined> = [];
+    const scratch: string[] = [];
+    try {
+      for (const requested of ['webgpu', 'cpu'] as const) {
+        // A fresh directory per iteration, so neither run inherits the other's generation
+        // record and the two results are attributable to the request alone.
+        const d = mkdtempSync(join(tmpdir(), 'cp063-election-provider-'));
+        scratch.push(d);
+        const { deps } = harness({ spawn: async (p) => { seen.push(p.executionProvider); } });
+        const r = await elect(req({ runtimeDirectory: d, executionProvider: requested }), deps);
+        expect(r.status).toBe('elected');
+      }
+    } finally {
+      for (const d of scratch) rmSync(d, { recursive: true, force: true });
+    }
+    expect(seen, 'two requests, two providers — a constant would repeat').toEqual(['webgpu', 'cpu']);
+  });
+
+  test('CONFUSABLE NEGATIVE: a MALFORMED generations record still refuses - fail closed', async () => {
+    // The fallback must not become a general "proceed anyway". A blocked posture is a KNOWN
+    // state and CPU is the right answer to it; an unreadable record is not a state at all, and
+    // 4.11.5 fails closed on it. Without this pair, retiring the GPU refusal could not be
+    // distinguished from retiring the record discipline with it.
+    writeFileSync(join(dir, GENERATIONS_FILE), '{ not json');
+    const { deps, events } = harness();
+    const r = await elect(req({ executionProvider: 'webgpu' }), deps);
+    expect(r.status).toBe('records_unusable');
     expect(events).not.toContain('spawn');
-    expect(existsSync(join(dir, TOKEN_FILE))).toBe(false);
   });
 
   test('CONTROL: a CPU-profile successor starts normally under the same posture', async () => {
     // §4.11.6: "CPU-profile successors are unaffected and start normally." Without this the
-    // gate could be refusing everything and the arm above would prove nothing.
+    // gate could be refusing everything and the arm above would prove nothing. It has to run
+    // under the SAME blocked posture to be that control at all.
+    writeGenerations(dir, { ...initialGenerations(), gpuPosture: 'blocked' });
     const { deps, events } = harness();
     const r = await elect(req({ executionProvider: 'cpu' }), deps);
     expect(r.status).toBe('elected');
     expect(events).toContain('spawn');
   });
 
-  test('explicit user authorization is the ONLY thing that opens the gate', async () => {
+  test('an AUTHORIZED GPU request under a blocked posture also elects', async () => {
+    // **Renamed, because the old title stated a property this arm can no longer establish.**
+    // It read *"explicit user authorization is the ONLY thing that opens the gate once
+    // blocked"* and asserted `elected` + `spawn`. Since the GPU refusal was retired, the
+    // UNAUTHORIZED request two arms above asserts exactly the same outcome - so both branches
+    // now produce one result and nothing here separates them. It could no longer fail for the
+    // reason it named.
+    //
+    // Authorization no longer decides WHETHER a supervisor starts. It decides WHICH BINDING
+    // the supervisor runs, and the elector cannot observe that at all: it passes no provider
+    // to the spawn. That discrimination lives in `resolveStartBinding`, exercised in
+    // `embedding-broker-gpu-posture.test.ts`.
+    //
+    // What remains true and worth asserting here: authorization is carried through unmodified
+    // and issuance proceeds under a blocked posture.
+    writeGenerations(dir, { ...initialGenerations(), gpuPosture: 'blocked' });
     const { deps, events } = harness();
     const r = await elect(req({ executionProvider: 'webgpu', userAuthorizedGpu: true }), deps);
     expect(r.status).toBe('elected');
@@ -379,9 +501,17 @@ describe('CP-063 §4.11.6 — GPU posture survives across generations', () => {
 
     const { deps } = harness();
     const r = await elect(req({ executionProvider: 'webgpu' }), deps);
-    expect(r.status).toBe('gpu_blocked');
+
+    // **The LATCH is the property here, and it is unchanged.** What Stage B changed is the
+    // latch's consequence, not whether the knowledge survives: the supervisor that observed
+    // the loss is dead, so the record is the only carrier, and this still asserts it arrived.
     const g = readGenerations(dir);
     if (g.status === 'ok') expect(g.record.gpuPosture).toBe('blocked');
+
+    // The election now PROCEEDS under that blocked posture rather than refusing - the
+    // successor runs CPU. Through Rev 44 this expected `gpu_blocked`, which meant a device
+    // loss took embedding down until an explicit reset.
+    expect(r.status).toBe('elected');
   });
 
   test('CONTROL: with posture `allowed` and no loss recorded, GPU election proceeds', async () => {
@@ -540,6 +670,7 @@ describe('CP-063 §4.11.5 — createElectionLiveness composes tree and probe', (
     buildIdentity: 'sams-test',
     workerGeneration: 'a'.repeat(32),
     state,
+    singletonScope: null,
     executionProfile: null,
     runtimeFacts: state === 'ready' ? {} : null,
   });

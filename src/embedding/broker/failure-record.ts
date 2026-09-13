@@ -18,6 +18,23 @@
  * rename and four fail-closed parsers, which is how the "malformed means failure" rule
  * acquires an inconsistent exception. **Queued for Rev 35: §7.2a's row should say four.**
  *
+ * ## `atomicReplace` is EXPORTED, and that widens this claim past four
+ *
+ * Stage B's `diagnostics.ts` (§7.2b's one authorized new file) writes a fifth record under
+ * `R`, and it takes {@link atomicReplace} from here rather than acquiring a sixth private
+ * copy of write-temp-then-rename. Recorded in this header because it changes what the module
+ * *is*: no longer the mechanics for its own four records, but **the single owner of atomic
+ * replacement for the runtime directory** — the ownership the paragraph above already claims
+ * in principle, now relied on from outside.
+ *
+ * Two consequences a future editor needs, neither visible from the export alone. The
+ * durability contract — temp file, `fsyncSync`, `renameSync` — is now a contract with an
+ * external caller, so weakening it silently weakens `diagnostics`. And the fail-closed
+ * *parser* is deliberately NOT shared: `diagnostics.ts` validates its own schema on both the
+ * read and the write side, because its record is bounded and rotating in ways these four are
+ * not. Sharing the writer and not the parser is the intended split. **Rev 44: §7.2b's row
+ * for this file should name the export.**
+ *
  * ## Fail closed, and never parse optimistically
  *
  * §4.11.5 is emphatic and it is the whole point of the module: *"A missing, malformed,
@@ -63,7 +80,13 @@ export const ENDPOINT_FILE = 'endpoint';
 export type ExitClass = 'idle' | 'failure_bound_reached' | 'gpu_context_lost';
 const EXIT_CLASSES: readonly ExitClass[] = ['idle', 'failure_bound_reached', 'gpu_context_lost'];
 
-/** §4.11.6: absent or unreadable means `blocked` while B2 is undischarged. */
+/**
+ * §4.11.6's GPU posture.
+ *
+ * **Unreadable means `blocked`; absent means whatever {@link initialGenerations} says.** Those
+ * were one rule while B2 was undischarged and both resolved `blocked`; B2's 2026-09-04
+ * measurement separated them. Corruption still fails closed — see `initialGenerations`.
+ */
 export type GpuPosture = 'blocked' | 'allowed';
 const GPU_POSTURES: readonly GpuPosture[] = ['blocked', 'allowed'];
 
@@ -141,8 +164,15 @@ export type AclVerifier = (path: string) => boolean;
  * maps it to `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` — and it is *measured* by this
  * module's test rather than trusted, because the failure mode (rename refusing when the
  * target exists) would make every rotation after the first fail.
+ *
+ * **Exported at Stage B for `diagnostics.ts`, which is a fifth record under `R`.** This
+ * module's header already claims the record *mechanics* for every record in that directory —
+ * *"one atomic-replace, one fail-closed parser"* — precisely so *"the 'malformed means
+ * failure' rule"* does not *"acquire an inconsistent exception."* A sixth copy of
+ * write-temp-then-rename in the new module is the failure that header names, and the fsync
+ * ordering above is the part a copy would most plausibly get wrong.
  */
-function atomicReplace(dir: string, name: string, contents: string): void {
+export function atomicReplace(dir: string, name: string, contents: string): void {
   mkdirSync(dir, { recursive: true });
   const target = join(dir, name);
   const temp = join(dir, `.${name}.${process.pid}.${Date.now()}.tmp`);
@@ -257,10 +287,39 @@ export function writeGenerations(dir: string, record: GenerationsRecord): void {
 /**
  * The starting record for a runtime directory that has none.
  *
- * `gpuPosture` starts `blocked`: §4.11.6 requires that until B2 returns a calibrated PASS,
- * and "absent means blocked" has to be the *initial* value too, not only the read-failure
- * fallback — otherwise the very first election on a fresh machine would be permitted a GPU
- * worker with no user action.
+ * ## `gpuPosture` starts `allowed`, and this is the B2 switch
+ *
+ * It started `blocked` because §4.11.6 required that *"until B2 returns a calibrated PASS"* —
+ * a fresh machine must not be permitted a GPU worker by the mere absence of a record while
+ * it was unknown whether GPU memory is released when the worker process dies.
+ *
+ * **B2 answered that question by measurement on 2026-09-04.** The user retired the frozen
+ * decision procedure as disproportionate to the single switch it governs, and B2 was run as a
+ * plain observation instead: total used GPU memory before the worker runs, during, and after
+ * the custody kill. Three trials and a confusable-negative control (evidence
+ * `CP-063-stage-b-evidence.md` §B2, raw under `stage-b/raw/b2-plain/2026-09-04a/`). Against a
+ * ~655 MB allocation, used memory returned to within 9.5 MB of the pre-spawn baseline inside
+ * one 100 ms sampling tick of `terminate()` and stayed there for 120 s, in **all three**
+ * trials — including one killed mid-inference. The control, which imports the runtime but
+ * never constructs the pipeline, rose 0.0 MB, so the measured rise is attributable to the
+ * model rather than to the process. t1 brackets the release two-sided: its +3 ms post-kill
+ * sample still read +654.8 MB and the next at +100 ms read −0.4 MB, which is also what shows
+ * the post-kill reading is not vacuous.
+ *
+ * **What that licenses, exactly, and what it does not.** It licenses *automatic GPU worker
+ * replacement* — the one switch the user's frame decision assigned to B2. It does not bear on
+ * idle-exit VRAM release, CPU fallback after device loss, custody, or the singleton, none of
+ * which depend on it. Evidence on this platform/profile licenses no other (§4.10).
+ *
+ * **`allowed` here is the FRESH-RECORD value, not a read-failure fallback**, and the two must
+ * not be conflated again. A *malformed* record still resolves `blocked` at every read site: a
+ * corrupt record is exactly what a latched `blocked` looks like after corruption, so reading
+ * permission out of it would let the latch clear itself. `election.ts` refuses a malformed
+ * record outright before the posture is consulted at all; `runSupervisor` splits `absent`
+ * (this value) from `malformed` (`blocked`) for the same reason.
+ *
+ * A `gpu_context_lost` prior generation still latches the record back to `blocked`
+ * ({@link reconcilePriorGeneration}), and that latch is untouched by this change.
  */
 export function initialGenerations(): GenerationsRecord {
   return {
@@ -269,7 +328,7 @@ export function initialGenerations(): GenerationsRecord {
     generationsClosed: 0,
     failureCount: 0,
     failureWindowStartedAtMs: null,
-    gpuPosture: 'blocked',
+    gpuPosture: 'allowed',
   };
 }
 
@@ -463,9 +522,15 @@ export function writeEndpoint(dir: string, endpoint: string): void {
 /**
  * §4.11.5's compare-and-remove teardown, and the reason it is not a plain delete.
  *
- * *"On ordinary teardown the retiring supervisor closes its endpoint, acquires the same
- * election lock, and removes the two files **only if both still match its own pair**; if it
- * cannot acquire the lock or the pair has changed, it leaves them untouched."*
+ * *"…removes the two files **only if both still match its own pair**; if it cannot acquire
+ * the lock or the pair has changed, it leaves them untouched."*
+ *
+ * **D1 inverted the ordering that sentence assumed.** §4.11.5 was written as *"closes its
+ * endpoint, acquires the same election lock"*; the retiring supervisor now acquires the lease
+ * **first** and closes the endpoint under it, so no decision-maker can observe the
+ * endpoint-down/pair-present state. The lock-acquisition branch moved with it: a retirement
+ * that cannot acquire the lease records `retirement_deferred` and keeps serving rather than
+ * reaching this function at all. What survives here is the *compare*, not the locking.
  *
  * The hazard is precise: a slow retiring supervisor whose generation has already been
  * replaced would otherwise delete its **successor's** live records, and the successor would

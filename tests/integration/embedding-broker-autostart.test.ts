@@ -50,7 +50,9 @@ import {
   type AutoStartConfig,
   type AutoStartOutcome,
   type AutoStartRequest,
+  type RepairOutcome,
 } from '../../src/embedding/broker/client.js';
+import type { DiscoveryResult } from '../../src/embedding/broker/discovery.js';
 import { freshEndpointName } from '../../src/embedding/broker/election.js';
 import { buildComparedCore, type ComparedCore } from '../../src/embedding/broker/execution-profile.js';
 import {
@@ -200,6 +202,7 @@ async function startSupervisorStandIn(endpoint: string, token: Uint8Array): Prom
           socket.write(encodeResponseFrame(encodeHealthObject({
             protocolVersion: PROTOCOL_VERSION,
             buildIdentity: 'sams-test-autostart',
+            singletonScope: null,
             workerGeneration: GENERATION,
             state: 'ready',
             executionProfile: PROFILE,
@@ -232,6 +235,14 @@ interface Rig {
   readonly elections: AutoStartRequest[];
   /** Connect attempts, which is how a poll loop becomes observable. */
   readonly connects: () => number;
+  /**
+   * Every DD-10 repair the client asked for, in order - the counting seam for 4.10.
+   *
+   * Separate from `elections` because they are separate compositions with separate dynamic
+   * imports: a client can reach one without the other, and that is exactly the defect this
+   * seam was added to make visible.
+   */
+  readonly repairs: DiscoveryResult[];
 }
 
 function autoStartConfig(over: Partial<AutoStartConfig> = {}): AutoStartConfig {
@@ -255,13 +266,18 @@ function rig(
   dir: string,
   elect: (request: AutoStartRequest, index: number) => Promise<AutoStartOutcome>,
   configOver: Partial<AutoStartConfig> = {},
-  options: { autoStart?: boolean; beforeConnect?: (attempt: number) => void } = {},
+  options: {
+    autoStart?: boolean;
+    beforeConnect?: (attempt: number) => void;
+    repair?: (trigger: DiscoveryResult) => Promise<RepairOutcome>;
+  } = {},
 ): Rig {
   const events: AvailabilityUpdate[] = [];
   const seam = new AvailabilitySeam();
   seam.subscribe((u) => { events.push(u); });
 
   const elections: AutoStartRequest[] = [];
+  const repairs: DiscoveryResult[] = [];
   let connects = 0;
 
   const client = new BrokerClient(
@@ -283,10 +299,19 @@ function rig(
         elections.push(request);
         return elect(request, index);
       },
+      // Supplied ONLY when an arm opts in. Its absence is the platform-absent declaration:
+      // with `electOverride` set and this unset, `runRepair` refuses rather than composing
+      // the real backend through its own dynamic imports.
+      ...(options.repair === undefined ? {} : {
+        repairOverride: async (trigger: DiscoveryResult) => {
+          repairs.push(trigger);
+          return options.repair!(trigger);
+        },
+      }),
     },
   );
 
-  return { client, events, elections, connects: () => connects };
+  return { client, events, elections, repairs, connects: () => connects };
 }
 
 const QUERY = { kind: 'query' as const, texts: ['hello'], serviceClass: 'foreground' as const };
@@ -585,22 +610,107 @@ describe('CP-063 §4.3 — composition element (e): the client elects', () => {
    * three-valued liveness — and a client that elected here would fork the singleton against a
    * supervisor that was merely slow to accept.
    */
-  test('a WARM R with a dead endpoint does not elect — that is the monitor\'s repair path', async () => {
+  test('a WARM R with a dead endpoint does not elect DIRECTLY - it routes to repair', async () => {
     const dir = freshDir('warm-dead-endpoint');
     // Published before the call, so discovery yields `endpoint_unreachable`, not `no_supervisor`.
     publishGeneration(dir);
 
+    // NO `repair` seam. Per `BrokerClientDependencies.repairOverride`, a client given
+    // `electOverride` and no repair seam has declared it HAS NO PLATFORM, so repair refuses
+    // rather than composing the real backend through its own dynamic imports.
     const r = rig(dir, async () => ({ status: 'started', endpoint: 'must-not-be-reached' }));
 
     const out = await r.client.embed(QUERY);
 
     expect(out).toEqual([null]);
     expect(r.elections).toEqual([]);
+    expect(r.repairs).toEqual([]);
     expect(r.events.map((e) => e.reason)).toEqual(['unreachable']);
     // Arrival-calibrated: the endpoint really was probed, so the absence of an election is
     // attributable to the trigger condition rather than to a discovery that never ran. Two
-    // attempts is §4.7's budget — the first plus the one paired reread.
+    // attempts is 4.7 budget - the first plus the one paired reread.
+    //
+    // **This count is what caught the seam defect.** When repair first composed the real
+    // backend regardless of the declared platform absence, this arm read 40 rather than 2:
+    // the client reached real FFI, a real lock and real liveness probes through the repair
+    // door. The number is load-bearing, not decoration.
     expect(r.connects()).toBe(2);
+  });
+
+  /**
+   * 4.10 DD-10, the ROUTING half - and the reason the arm above is not sufficient on its own.
+   *
+   * That arm asserts what a client does with no platform. In production there IS a platform,
+   * and `endpoint_unreachable` now reaches the repair actor: Stage A refused it in BOTH
+   * `shouldAutoStart` and `triage`, so records naming a dead endpoint reached no path at all
+   * and nothing in the system could ever clean up - 13.5.1 "a hung supervisor is never
+   * detected or cleaned up... the custody actor is absent in practice".
+   *
+   * Reading the arm above as evidence that repair does not run would be reading a harness
+   * property as a production one.
+   */
+  test('DD-10: endpoint_unreachable reaches the repair actor exactly once', async () => {
+    const dir = freshDir('warm-dead-endpoint-repairs');
+    publishGeneration(dir);
+
+    const r = rig(
+      dir,
+      async () => ({ status: 'started', endpoint: 'must-not-be-reached' }),
+      {},
+      { repair: async () => ({ status: 'not_repaired', reason: 'liveness_unavailable' }) },
+    );
+
+    const out = await r.client.embed(QUERY);
+
+    expect(out).toEqual([null]);
+    // Repair ran; election did NOT. They are separate compositions and only one may run.
+    expect(r.repairs.length).toBe(1);
+    expect(r.repairs[0]?.status).toBe('endpoint_unreachable');
+    expect(r.elections).toEqual([]);
+    // A refusal starts nothing, so no bounded wait follows: still 4.7 two attempts.
+    expect(r.connects()).toBe(2);
+  });
+
+  test('DD-10: a REPAIRED outcome is waited through like a start', async () => {
+    const dir = freshDir('warm-dead-endpoint-repaired');
+    publishGeneration(dir);
+
+    const r = rig(
+      dir,
+      async () => ({ status: 'started', endpoint: 'must-not-be-reached' }),
+      { startWaitMs: 120, startPollMs: 20 },
+      { repair: async () => ({ status: 'repaired' }) },
+    );
+
+    const out = await r.client.embed(QUERY);
+
+    expect(out).toEqual([null]);
+    expect(r.repairs.length).toBe(1);
+    // DISCRIMINATING: a successor was elected under the repair lease, so the client polls for
+    // it exactly as a losing elector polls for the winner. Without the wait this would still
+    // be 2. The confusable negative is the arm above, where a refusal produced no extra
+    // connects at all - so the count separates "repaired" from "not repaired" rather than
+    // merely showing that repair was called.
+    expect(r.connects()).toBeGreaterThan(2);
+  });
+
+  test('CONTROL: a COLD R elects and never repairs - the branches are alternatives', async () => {
+    const dir = freshDir('cold-elects-not-repairs');
+    // No generation published, so discovery yields `no_supervisor` and `shouldAutoStart` fires.
+    let repaired = 0;
+    const r = rig(
+      dir,
+      async () => ({ status: 'lost_race' }),
+      { startWaitMs: 60, startPollMs: 20 },
+      { repair: async () => { repaired += 1; return { status: 'not_repaired', reason: 'x' }; } },
+    );
+
+    await r.client.embed(QUERY);
+
+    // One heavy recovery action per establishment, never two: the `else if` is what makes the
+    // election and the repair mutually exclusive within one call.
+    expect(r.elections.length).toBe(1);
+    expect(repaired).toBe(0);
   });
 
   /**

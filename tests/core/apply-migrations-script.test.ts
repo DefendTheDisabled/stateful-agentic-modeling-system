@@ -33,6 +33,19 @@ import { CP068_MIGRATION_VERSION, getMigrationManifest } from '../../src/core/mi
 
 const SCRIPT = resolve(import.meta.dir, '../../scripts/apply-migrations.ts');
 const PRE_CP068 = CP068_MIGRATION_VERSION - 1;
+
+/**
+ * The highest version the shipped manifest declares.
+ *
+ * CP-068 was the manifest head when these arms were written, so its version doubled as "the
+ * version a fully-migrated database ends on". CP-063 pass 3 added migration 12, and the two
+ * meanings came apart: running from PRE_CP068 now applies [11, 12] and lands on 12.
+ *
+ * Terminal expectations are expressed against the head so the arms track the manifest instead
+ * of pinning whichever CP happened to be last. Assertions that are genuinely ABOUT CP-068's
+ * own stamp keep using CP068_MIGRATION_VERSION — the distinction is the point.
+ */
+const MANIFEST_HEAD = getMigrationManifest().at(-1)?.version ?? CP068_MIGRATION_VERSION;
 const PROJECT_ID = 'cp068-t22-project';
 
 let tmp: string;
@@ -261,13 +274,19 @@ describe('CP-068 C-23 — offline migration entrypoint (T-22)', () => {
 
     expectOk(r);
     expect(r.stdout).toContain('result: applied');
-    expect(r.stdout).toContain(`[${CP068_MIGRATION_VERSION}]`);
-    expect(r.stdout).toContain(`current version (from database): ${CP068_MIGRATION_VERSION}`);
+    // The ordered versions are every migration from the predecessor to the manifest head —
+    // [11] when CP-068 was last, [11, 12] now. Built from the manifest so the arm keeps
+    // asserting the FULL ordered list rather than being relaxed to a substring of it.
+    const ordered = getMigrationManifest()
+      .map(m => m.version)
+      .filter(v => v > PRE_CP068);
+    expect(r.stdout).toContain(`[${ordered.join(', ')}]`);
+    expect(r.stdout).toContain(`current version (from database): ${MANIFEST_HEAD}`);
 
     const s = stamps(db);
     expect(s.some(x => x.version === CP068_MIGRATION_VERSION)).toBe(true);
     // Reported version matches the actual stamps.
-    expect(Math.max(...s.map(x => x.version))).toBe(CP068_MIGRATION_VERSION);
+    expect(Math.max(...s.map(x => x.version))).toBe(MANIFEST_HEAD);
   });
 
   test('T-22(3): it works with a UUID present as well as absent', () => {
@@ -291,13 +310,15 @@ describe('CP-068 C-23 — offline migration entrypoint (T-22)', () => {
     ]);
     expectOk(first);
 
+    // The first run left the database at the manifest head, so THAT is the expected
+    // before-version for a second run — not CP-068's version, which is no longer terminal.
     const second = run([
       '--database', db, '--expected-project-id', PROJECT_ID,
-      '--expected-before-version', String(CP068_MIGRATION_VERSION), ...uuidAbsent,
+      '--expected-before-version', String(MANIFEST_HEAD), ...uuidAbsent,
     ]);
     expect(second.status).toBe(0);
     expect(second.stdout).toContain('result: noop');
-    expect(second.stdout).toContain(`current version (from database): ${CP068_MIGRATION_VERSION}`);
+    expect(second.stdout).toContain(`current version (from database): ${MANIFEST_HEAD}`);
 
     // Exactly one CP-068 stamp — no re-application.
     expect(stamps(db).filter(x => x.version === CP068_MIGRATION_VERSION)).toHaveLength(1);

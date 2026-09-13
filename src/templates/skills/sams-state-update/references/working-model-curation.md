@@ -1,4 +1,5 @@
 # Working-Model Curation — State-Manager Extended Protocol
+Edited by: Principal-Opus 2026-09-11T21:31-05:00 — CP-stm-074: methodology lessons may be `guide` or `working_model`, and both can evolve as their grounds change
 
 ## Purpose
 
@@ -78,7 +79,7 @@ Determine what is current understanding vs. historical record. Not all old conte
 - **Historical context that supports current assertions** → keep as supporting detail within the entry
 - **Superseded understanding** → create as `working_model` with `epistemic_status: 'eliminated'` or supersede chain
 - **Session-specific implementation details** → `observation` or `project_state`, not `working_model`
-- **Methodology lessons** → patterns learned from the work itself (e.g., "integration testing catches what spec review cannot"). These are durable `guide` entries, not working_model — they don't evolve with the project's state, they encode reusable practice.
+- **Methodology lessons** → patterns learned from the work itself (e.g., "integration testing catches what spec review cannot"). Use `guide` when the point is how to approach a class of problems; use `working_model` when the point is a current explanation, hypothesis or model of a subject. Both can evolve as their grounds change.
 - **Content that dies in lineage** → content already covered by newer focused entries, or factually stale status that has no historical value. This content is preserved in the superseded entry's lineage chain and does not need a new entry.
 
 ### Step 4: Subject Assignment

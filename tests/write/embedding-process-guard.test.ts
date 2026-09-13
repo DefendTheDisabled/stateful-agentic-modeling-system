@@ -32,6 +32,7 @@ import {
 } from '../../src/constants.js';
 import { getEmbeddingAvailability } from '../../src/core/embedding-health.js';
 import { samsDebug } from '../../src/core/debug.js';
+import type { EmbeddingUnavailableReason } from '../../src/types.js';
 
 /**
  * The availability condition as produced by the REAL health module (C-08).
@@ -40,9 +41,17 @@ import { samsDebug } from '../../src/core/debug.js';
  * did against the step-12 placeholder, while now asserting against
  * `core/embedding-health.ts` itself rather than guard-local state. The guard
  * holds no copy of the condition.
+ *
+ * `reason` is {@link EmbeddingUnavailableReason} **imported**, not the two
+ * members inlined. The inlined form was a second, silent declaration of a
+ * closed set that `types.ts` owns: CP-063 B3 and Rev 51 D-7 widened that
+ * union and this projection became uncompilable, having asserted a completeness
+ * it was never the authority for. Every reason assertion below still pins an
+ * exact member at its own site, so the discrimination lives where it belongs
+ * and this annotation stops claiming to be the union's definition.
  */
 function condition(): {
-  reason: 'terminal_device_loss' | 'ownership_stall';
+  reason: EmbeddingUnavailableReason;
   token: number | null;
   generation: number | null;
 } | null {
@@ -1228,7 +1237,7 @@ describe('CP-062 §12.5 — module ownership and logging guard', () => {
       new URL('../../src/write/embedding-process-guard.ts', import.meta.url),
     ).text();
     const providerSource = await Bun.file(
-      new URL('../../src/write/embedding.ts', import.meta.url),
+      new URL('../../src/write/embedding-core.ts', import.meta.url),
     ).text();
 
     // Calibrate before trusting. BOTH files deliberately document the deletion
@@ -1253,13 +1262,29 @@ describe('CP-062 §12.5 — module ownership and logging guard', () => {
 
   /**
    * §7.2 mandates a re-census after ANY change to either source file, and
-   * fixes the count at 22 emission sites in `write/embedding.ts` plus 2 in
+   * fixes the count at 22 emission sites in the model provider plus 2 in
    * `write/embedding-process-guard.ts` (MF-07). This asserts the count so a
    * later change cannot silently add an undispositioned diagnostic.
+   *
+   * CP-063 PHASE D — THE PROVIDER SOURCE IS NOW `write/embedding-core.ts`. The
+   * ORT-resident class was extracted out of `write/embedding.ts` so the plugin
+   * host would stop loading ONNX Runtime (§7.3, §12.2), and every emission site
+   * moved with it: measured at the move, `embedding.ts` went to 0 emitters and
+   * `embedding-core.ts` holds 22, with the guard unchanged at 2. The census
+   * COUNT is therefore unchanged — which is the corroboration a byte-for-byte
+   * move should produce — and only the file it reads had to follow.
+   *
+   * The sibling MF-06 test above was re-pointed in the SAME change for a reason
+   * worth stating: it scans the provider source for the ABSENCE of
+   * `expectedIntegrity`/`integrity_mismatch`, so after the extraction it was
+   * still passing against a file that no longer contained the code its claim is
+   * about — green, and evidence of nothing. An absence assertion silently
+   * survives losing its subject, where this count assertion fails loudly; both
+   * had to move, and only one of them told us so.
    */
   test('§7.2 — the diagnostic census is exactly 22 + 2 emission sites (MF-07)', async () => {
     const providerSource = await Bun.file(
-      new URL('../../src/write/embedding.ts', import.meta.url),
+      new URL('../../src/write/embedding-core.ts', import.meta.url),
     ).text();
     const guardSource = await Bun.file(
       new URL('../../src/write/embedding-process-guard.ts', import.meta.url),

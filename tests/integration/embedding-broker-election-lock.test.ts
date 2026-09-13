@@ -199,7 +199,7 @@ const alive = async (pid: number): Promise<boolean> => {
   const id = await backend.readProcessIdentity(pid);
   if (!id.ok) return false;
   const a = await backend.isProcessAlive(id.value);
-  return a.ok ? a.value : false;
+  return a.ok ? a.value === 'alive' : false;
 };
 
 const waitDead = async (pid: number, ms = 15_000): Promise<boolean> => {

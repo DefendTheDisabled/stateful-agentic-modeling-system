@@ -355,6 +355,102 @@ export interface EmbeddingProvider {
    * This method handles prefixing internally — callers pass raw text.
    */
   embedDocumentBatch?(texts: string[]): Promise<(Float32Array | null)[]>;
+
+  /**
+   * {@link EmbeddingProvider.embedDocument} with the binding that produced the vector
+   * (CP-063 §13.1a (I), §7.2c pass 3).
+   *
+   * OPTIONAL. A provider that does not implement it produces vectors whose binding is
+   * genuinely unknown to the caller, and the durable writer then records nothing rather than
+   * guessing — see {@link embedDocumentAttributed} in `write/embedding.ts`.
+   */
+  embedDocumentAttributed?(text: string): Promise<ReportedEmbedding>;
+
+  /**
+   * {@link EmbeddingProvider.embedDocumentBatch} with **each** vector's own binding.
+   *
+   * Per-item rather than per-call, because a batch may be split across partitions and a
+   * GPU→CPU latch can land between them: one binding for the whole call would have to lie
+   * about one of the halves.
+   */
+  embedDocumentBatchAttributed?(texts: string[]): Promise<ReportedEmbeddings>;
+}
+
+// ─── Vector attribution (CP-063 §13.1a (I), §7.2c pass 3) ─────────────────────
+
+/**
+ * The (execution provider, dtype) binding a durable vector was produced under.
+ *
+ * **Deliberately the TABLED subset**, not the four-way `${ExecutionProvider}/${Dtype}` product
+ * that `embedding/broker/execution-profile.ts` can express. `PROFILE_BINDINGS` enumerates the
+ * two bindings SAMS accepts and characterizes; a value outside it is a binding whose corpus
+ * semantics were never measured, so recording it would assert provenance the project cannot
+ * support. `tests/contracts/schema.test.ts` pins this union, `PROFILE_BINDINGS`, and the
+ * `vector_attribution` CHECK to one another, so a third binding cannot be tabled in code
+ * without failing the build.
+ *
+ * This module is host-pure by contract (`tests/static/embedding-host-purity.test.ts`), which
+ * is why the vocabulary is repeated here rather than imported from the broker package.
+ */
+export type ExecutionBinding = 'cpu/q8' | 'webgpu/fp16';
+
+/** Runtime form of {@link ExecutionBinding}, for validation and for the schema pin. */
+export const EXECUTION_BINDINGS: readonly ExecutionBinding[] = Object.freeze(['cpu/q8', 'webgpu/fp16']);
+
+/**
+ * Which inference path produced a durable vector.
+ *
+ * Closed by construction: SAMS embeds either one text at a time or a composed batch, and the
+ * two measurably differ (CP-063 §13.1a (I): CPU/q8 scalar versus batch differs 18/18).
+ */
+export type EmbeddingPath = 'scalar' | 'batch';
+
+/** Runtime form of {@link EmbeddingPath}. */
+export const EMBEDDING_PATHS: readonly EmbeddingPath[] = Object.freeze(['scalar', 'batch']);
+
+/** Narrow an arbitrary binding label to the tabled vocabulary. Never throws. */
+export function isExecutionBinding(value: unknown): value is ExecutionBinding {
+  return typeof value === 'string' && (EXECUTION_BINDINGS as readonly string[]).includes(value);
+}
+
+/**
+ * What a PROVIDER reports: a vector and the binding label as that provider knows it.
+ *
+ * `binding` is a bare `string` here on purpose. The broker's own `BindingId` spans the whole
+ * `${ExecutionProvider}/${Dtype}` product, of which only {@link EXECUTION_BINDINGS} are
+ * tabled — so a provider is structurally able to report a label this project never
+ * characterized. Typing the provider surface narrowly would either reject the broker façade
+ * outright or, worse, launder an untabled label into the durable vocabulary by assertion.
+ * The narrowing happens once, at `embedDocumentAttributed` in `write/embedding.ts`.
+ */
+export interface ReportedEmbedding {
+  readonly vector: Float32Array | null;
+  readonly binding: string | null;
+}
+
+/** A batch as the provider reports it — `bindings` is expected to match `vectors` in length. */
+export interface ReportedEmbeddings {
+  readonly vectors: readonly (Float32Array | null)[];
+  readonly bindings: readonly (string | null)[];
+}
+
+/**
+ * A vector and the tabled binding that produced it — what a DURABLE WRITER consumes.
+ *
+ * `binding` is `null` when the binding is not known to the writer: the vector itself is null,
+ * or the provider does not report bindings, or it reported one outside
+ * {@link EXECUTION_BINDINGS}. All three mean the same thing downstream — **record nothing**, so
+ * the vector reads as `unknown` rather than as a claim the project cannot support.
+ */
+export interface AttributedEmbedding {
+  readonly vector: Float32Array | null;
+  readonly binding: ExecutionBinding | null;
+}
+
+/** A batch's vectors with each one's tabled binding — always the same length as `vectors`. */
+export interface AttributedEmbeddings {
+  readonly vectors: readonly (Float32Array | null)[];
+  readonly bindings: readonly (ExecutionBinding | null)[];
 }
 
 // ─── Scoring Interfaces (§6.2, §7.4) ─────────────────────────
@@ -644,24 +740,113 @@ export type EmbeddingClassifierSignalId =
   | 'hresult_887a0007';
 
 /**
- * Closed unavailability reason set (§6.12). Exactly two members — there is no
- * `health_subsystem_unavailable` reason, because an incompatible health
- * singleton is an initialization outcome, not a runtime condition.
+ * Content-free reason emitted by the broker-private availability seam.
+ *
+ * Declared in this shared layer so the broker can retain its precise reason in
+ * the core operational record without making `core/` import from
+ * `embedding/broker/`. This is deliberately finer than
+ * {@link EmbeddingUnavailableReason}: the realm condition tells consumers what
+ * ends the outage, while this value records what the broker actually observed.
  */
-export type EmbeddingUnavailableReason = 'terminal_device_loss' | 'ownership_stall';
+export type EmbeddingBrokerReason =
+  | 'unavailable'
+  | 'profile_mismatch'
+  | 'invalid_request'
+  | 'queue_full'
+  | 'timeout'
+  | 'worker_failed'
+  | 'model_unavailable'
+  | 'unreachable'
+  | 'refused_profile';
 
 /**
- * Closed recovery class (§6.12). Two reasons collapse to two classes because
- * the only statement that varies with reason is what ENDS the condition, and
- * that is constant within each class.
+ * Closed unavailability reason set (§6.12). There is no
+ * `health_subsystem_unavailable` reason, because an incompatible health
+ * singleton is an initialization outcome, not a runtime condition.
+ *
+ * CP-063 B3 adds `broker_unavailable`; Rev 51 D-7 adds
+ * `broker_composition_refused`. The latter is distinct because the factory's
+ * refused provider has no success path in this process: telling an agent that
+ * it may recover when the separate service returns would be false. It therefore
+ * uses the existing `replace_realm` recovery class without adding instruction
+ * text or a toast payload.
+ *
+ * `broker_unavailable` means: the model owner is a **separate process** (the
+ * CP-063 broker) that is not currently returning vectors to this realm. It is
+ * one member rather than nine because CP-062's own rule for splitting reasons
+ * is *"the only statement that varies with reason is what ENDS the
+ * condition"* — and every §4.6 broker reason ends the same way, with a later
+ * successful embed, without user action and without replacing this process.
+ * Coercing it into either existing member would make a **false** statement to
+ * an agent: `terminal_device_loss` promises the condition ends only when this
+ * OpenCode/Bun process is replaced (it does not), and `ownership_stall` states
+ * that an embedding operation in this realm has not settled (there is none —
+ * the operation is in another process).
+ *
+ * **Known limit, recorded rather than implied away.** A broker that has hit
+ * §4.11.5's failure bound, or that is holding §4.11.6's GPU posture, genuinely
+ * *does* require an operator action to clear, and at this seam it is
+ * indistinguishable from an ordinary `unavailable`. Distinguishing it needs the
+ * bound/posture facts to reach the client's availability vocabulary, which is
+ * B5 work (§5.2), not B3's.
  */
-export type EmbeddingRecoveryClass = 'replace_realm' | 'may_self_clear';
+export type EmbeddingUnavailableReason =
+  | 'terminal_device_loss'
+  | 'ownership_stall'
+  | 'broker_unavailable'
+  | 'broker_composition_refused';
 
-/** Total recovery-class selector (§6.12). No default branch. */
+/**
+ * Closed recovery class (§6.12). Reasons collapse to classes because the only
+ * statement that varies with reason is what ENDS the condition, and that is
+ * constant within each class.
+ *
+ * `broker_may_recover` is CP-063 B3's third class, and it exists because the
+ * *ending statement* is genuinely a third one: neither "replace this process"
+ * nor "if the operation settles", but "when the separate embedding service
+ * serves again". Reusing `may_self_clear` would have carried its frozen text's
+ * false cause clause into a broker outage. D-7's composition-refusal reason
+ * reuses `replace_realm` because replacing this host process is its truthful
+ * ending condition.
+ */
+export type EmbeddingRecoveryClass =
+  | 'replace_realm'
+  | 'may_self_clear'
+  | 'broker_may_recover';
+
+/**
+ * Total recovery-class selector (§6.12), **exhaustive by switch** (CP-063
+ * §7.2b, §6 item 7).
+ *
+ * The prior form was `reason === 'terminal_device_loss' ? 'replace_realm' :
+ * 'may_self_clear'`, in which *every* future reason silently became
+ * `may_self_clear` — and therefore silently acquired the "may clear on its own
+ * if the operation settles" instruction text. §7.2b requires replacing that
+ * binary conditional *"so a new reason cannot silently fall through to
+ * `may_self_clear`"*.
+ *
+ * The `never` binding below is the enforcement: under `strict`, adding a member
+ * to {@link EmbeddingUnavailableReason} without adding its case here is a
+ * **compile error**, not a runtime surprise. The unreachable return is the
+ * conservative class rather than a throw — this function is on the
+ * system-instruction display path, where throwing would convert a degraded
+ * condition into a broken turn, and `replace_realm` is the only class that
+ * promises no self-recovery it cannot deliver.
+ */
 export function embeddingRecoveryClass(
   reason: EmbeddingUnavailableReason,
 ): EmbeddingRecoveryClass {
-  return reason === 'terminal_device_loss' ? 'replace_realm' : 'may_self_clear';
+  switch (reason) {
+    case 'terminal_device_loss': return 'replace_realm';
+    case 'ownership_stall': return 'may_self_clear';
+    case 'broker_unavailable': return 'broker_may_recover';
+    case 'broker_composition_refused': return 'replace_realm';
+    default: {
+      const exhaustive: never = reason;
+      void exhaustive;
+      return 'replace_realm';
+    }
+  }
 }
 
 /** The realm-local availability condition (§6.12), as read by consumers. */
@@ -672,9 +857,14 @@ export type EmbeddingAvailabilityCondition =
       readonly reason: EmbeddingUnavailableReason;
       readonly enteredAtMs: number;
       readonly episodeEpoch: number;
-      /** Present only for `ownership_stall`. */
+      /**
+       * The episode key `clearUnavailable` matches on. Present for every
+       * non-terminal reason — `ownership_stall`, CP-063 B3's
+       * `broker_unavailable`, and `broker_composition_refused` — and `null` for
+       * `terminal_device_loss`, which is absorbing and is never cleared.
+       */
       readonly token: number | null;
-      /** Present only for `ownership_stall`. */
+      /** The second coordinate of the episode key above. Same presence rule. */
       readonly generation: number | null;
     };
 

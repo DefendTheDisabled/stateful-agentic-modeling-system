@@ -37,8 +37,25 @@ const GOVERNED_SPECIFIERS = ['@huggingface/transformers', 'onnxruntime-node', 'o
  * The ONLY SAMS source file permitted to resolve a governed specifier. Any other
  * importer creates a second resolution path and invalidates the exclusivity
  * proof, so it fails closed here rather than at runtime.
+ *
+ * CP-063 PHASE D MOVED THIS, and the CP owed the move explicitly (§7.3, §12.2: *"changes
+ * `ALLOWED_IMPORTER` or the meaning of its census and requires the owed CP-062/SPEC
+ * amendment"*). Through Stage B the value was `src/write/embedding.ts`, because the
+ * ORT-resident `NomicEmbeddingProvider` lived there. Phase D extracted that class into
+ * `src/write/embedding-core.ts` so the plugin host would stop carrying the model owner in its
+ * static graph; the census's SUBJECT moved with the class, and its CLAIM is unchanged —
+ * exactly one SAMS source file resolves a governed specifier.
+ *
+ * Note what this census does and does not establish, because the extraction makes the
+ * distinction load-bearing rather than academic. It proves single OWNERSHIP: no second
+ * resolution path exists anywhere in `src`. It does NOT prove that any particular process
+ * avoids loading the model — a module can be the sole owner and still be imported by
+ * everything. That second property is host purity, and it is asserted separately in
+ * `tests/static/embedding-host-purity.test.ts` against the plugin entrypoint's load-time
+ * closure. Reading a green census here as evidence of host purity would be the
+ * composite-from-parts overclaim; they are two properties and they need two instruments.
  */
-const ALLOWED_IMPORTER = join('src', 'write', 'embedding.ts');
+const ALLOWED_IMPORTER = join('src', 'write', 'embedding-core.ts');
 
 /**
  * Strip comments so the census measures USE, not MENTION. `embedding.ts` names
@@ -451,11 +468,26 @@ const FROZEN_HOOK_KEYS = [
 describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
   test('MIGRATIONS is byte-identical and still exactly ten versions', () => {
     const source = readFileSync(join(SRC_ROOT, 'core', 'migrations.ts'), 'utf8');
-    // Pinned digest: core/migrations.ts is a hard non-edit (§10.2, §10.8) and
-    // is unchanged from baseline 0728e601. A legitimate future migration must
-    // update this pin deliberately rather than drift silently.
+    // Pinned digest. CP-062 made core/migrations.ts a hard non-edit (§10.2, §10.8); the pin
+    // exists so a later change is DELIBERATE rather than silent, which is exactly what is
+    // happening here.
+    //
+    // Re-pinned by CP-063 Phase D pass 3 (§7.2c), which added migration 12
+    // `cp063_vector_attribution` — a CREATE-only migration for the per-vector attribution
+    // sidecar. Previous pin c90ce2fd… (baseline 0728e601, pre-CP-068). CP-062 itself still
+    // introduces no migration; that claim is carried by the CP-062 module arms below, not by
+    // this digest.
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('c90ce2fdfafc3987bcc76d5301da3f7c65424ce905f5e73693052c77cbfc8910');
+      .toBe('e4fe0f6cd4ac4f88a52276e2aed39cf7732bcdfdd7ae61b19995fb8792f63846');
+    // NOTE ON WHAT THIS REGEX CAN AND CANNOT SEE — recorded because the arm's title is now
+    // narrower than it sounds. `/version:\s*(\d+)/` matches NUMERIC LITERALS only. Both
+    // CP-068 and CP-063 declare their slots as named constants (`version:
+    // CP068_MIGRATION_VERSION`, `version: CP063_MIGRATION_VERSION`), so neither appears here:
+    // the manifest actually holds TWELVE migrations while this list sees ten. The assertion
+    // therefore guards against a new *literal* version being appended, not against manifest
+    // growth. Authoritative slot coverage lives in tests/migration/cp063-vector-attribution.ts
+    // ("slot 12 is genuinely the next free slot") and CP-068 T-10, both of which read
+    // getMigrationManifest() rather than the source text. Reported for CP Rev 49.
     const versions = [...source.matchAll(/version:\s*(\d+)/gu)].map(m => Number(m[1]));
     expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     expect(versions).not.toContain(11);
@@ -463,8 +495,14 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
 
   test('schema.ts is byte-identical - no new table, index, or trigger', () => {
     const source = readFileSync(join(SRC_ROOT, 'core', 'schema.ts'), 'utf8');
+    // Re-pinned by CP-063 Phase D pass 3 (§7.2c), which DID add a table: `vector_attribution`,
+    // the per-vector execution-attribution sidecar, plus its shared DDL constant, its entry in
+    // EXPECTED_TABLES, the reset-path clear, and the two row helpers. Previous pin
+    // 24d14b55… . The arm's title describes CP-062's claim, which is unchanged — CP-062 added
+    // no table; CP-063 did, under its own authority. The "CP-062 added nothing" claim is
+    // carried by the module-scoped arms below, which read only the files CP-062 created.
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('24d14b556ec2f2ca098f0c814c2ab07d872b4c695ff15426a6211548e365f926');
+      .toBe('862b49a47294ce45abd7a7f8a601af42f9eb4757f2cb9f111a490aafacce2027');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {

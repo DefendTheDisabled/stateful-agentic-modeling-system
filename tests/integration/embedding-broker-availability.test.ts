@@ -3,7 +3,7 @@
  *
  * Authored: Partner-Opus 2026-09-02 (CP-063 Rev 34 + Rev 35/36 dispositions, Stage-A pass 4).
  *
- * §9.1 item 20: *"every non-`ok` outcome — including the new `model_unavailable`, every other
+ * §9.1 item 20: every completed non-`ok` broker outcome — including `model_unavailable`, every other
  * §4.6 reason, connection failure, and a refused profile — emits exactly one typed
  * broker-private availability event. A successful embedding emits none. Assert
  * `availability.ts` and the client/provider façade import no CP-062 health singleton and
@@ -42,15 +42,34 @@
  *   bun run test -- tests/integration/embedding-broker-availability.test.ts
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { createServer, connect, type Server, type Socket } from 'node:net';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
-import { BrokerClient } from '../../src/embedding/broker/client.js';
+import {
+  AvailabilitySeam,
+  BrokerRealmMirror,
+  brokerRealmReason,
+  type AvailabilityReason,
+  type AvailabilityUpdate,
+  type RealmAvailabilityHooks,
+} from '../../src/embedding/broker/availability.js';
+import {
+  FROZEN_INSTRUCTION_TEXTS,
+  getEmbeddingAvailability,
+  resetEmbeddingHealthForTests,
+  selectInstructionText,
+} from '../../src/core/embedding-health.js';
+import { embeddingRecoveryClass } from '../../src/types.js';
+import {
+  BrokerClient,
+  FOREGROUND_ESTABLISHMENT_PATIENCE_MS,
+  type AutoStartConfig,
+  type AutoStartOutcome,
+} from '../../src/embedding/broker/client.js';
 import { buildComparedCore, type ComparedCore } from '../../src/embedding/broker/execution-profile.js';
 import { writeEndpoint, writeToken } from '../../src/embedding/broker/failure-record.js';
 import { freshEndpointName } from '../../src/embedding/broker/election.js';
@@ -65,6 +84,7 @@ import {
   encodeFailureHeader,
   encodeHandshakeServerProof,
   encodeHealthObject,
+  encodeSupervisorBusy,
   encodeSuccessHeader,
   encodeVectorPayload,
   encodeWorkerRelease,
@@ -122,6 +142,7 @@ const openSockets: Socket[] = [];
 const openServers: Server[] = [];
 
 beforeAll(() => { root = mkdtempSync(join(tmpdir(), 'cp063-avail-')); });
+afterEach(() => { resetEmbeddingHealthForTests(); });
 afterAll(async () => {
   for (const s of openSockets) { try { s.destroy(); } catch { /* gone */ } }
   for (const s of openServers) await new Promise<void>((r) => { s.close(() => { r(); }); });
@@ -131,16 +152,23 @@ afterAll(async () => {
 /* A server that completes the real handshake, then answers as instructed      */
 /* ------------------------------------------------------------------------- */
 
+interface ProvingHealth {
+  state: 'starting' | 'ready' | 'draining';
+  executionProfile: ComparedCore | null;
+  protocolVersion?: string;
+  buildIdentity?: string;
+}
+
 interface ProvingServerOptions {
   /** What to answer a request with. `null` answers with a success frame. */
   readonly answer: FailureReason | null;
   /** Health published at flight 4. Defaults to a ready, matching-profile object. */
-  readonly health?: {
-    state: 'starting' | 'ready' | 'draining';
-    executionProfile: ComparedCore | null;
-    protocolVersion?: string;
-    buildIdentity?: string;
-  };
+  readonly health?: ProvingHealth | (() => ProvingHealth);
+  /** Delay flight 4 without delaying the proof flights. */
+  readonly healthDelayMs?: number;
+  /** Refuse at the real pre-handshake capacity seam. */
+  readonly busy?: boolean;
+  readonly onHealthSent?: () => void;
 }
 
 interface ProvingServer {
@@ -153,6 +181,8 @@ interface ProvingServer {
   readonly connectionsSeen: () => number;
   /** Handshakes that completed all four §4.4 flights. */
   readonly handshakesSeen: () => number;
+  readonly healthFramesSent: () => number;
+  readonly republish: () => void;
 }
 
 async function startProvingServer(name: string, options: ProvingServerOptions): Promise<ProvingServer> {
@@ -167,9 +197,14 @@ async function startProvingServer(name: string, options: ProvingServerOptions): 
   let requests = 0;
   let connections = 0;
   let handshakes = 0;
+  let healthFrames = 0;
 
   const server = createServer((socket) => {
     connections += 1;
+    if (options.busy === true) {
+      socket.end(encodeResponseFrame(encodeSupervisorBusy()));
+      return;
+    }
     const reader = new FrameReader('request');
     let nonceC: string | null = null;
     let nonceS: string | null = null;
@@ -204,24 +239,33 @@ async function startProvingServer(name: string, options: ProvingServerOptions): 
           }
           admitted = true;
           handshakes += 1;
-          const h = options.health ?? { state: 'ready' as const, executionProfile: PROFILE };
-          socket.write(encodeResponseFrame(encodeHealthObject({
-            protocolVersion: h.protocolVersion ?? PROTOCOL_VERSION,
-            buildIdentity: h.buildIdentity ?? 'sams-test',
-            workerGeneration: GENERATION,
-            state: h.state,
-            executionProfile: h.executionProfile,
-            // DERIVED from `state`, never supplied by an arm. §4.4 requires `runtimeFacts`
-            // non-null exactly when `state` is `ready`, and null otherwise — `protocol.ts:680`
-            // and `:683` enforce it in BOTH directions. An earlier version of this server
-            // published `null` unconditionally, so every `ready` arm was rejected as malformed
-            // health and surfaced as `unreachable`; the one arm that passed was the `draining`
-            // one, where null is correct. Deriving it here makes the invariant unbreakable by
-            // an arm rather than a rule each arm has to remember.
-            runtimeFacts: h.state === 'ready'
-              ? { nativeInferenceBuild: { resolution: 'manifest_resolved' } }
-              : null,
-          })));
+          const configured = typeof options.health === 'function'
+            ? options.health()
+            : options.health;
+          const h = configured ?? { state: 'ready' as const, executionProfile: PROFILE };
+          const sendHealth = (): void => {
+            if (socket.destroyed) return;
+            socket.write(encodeResponseFrame(encodeHealthObject({
+              protocolVersion: h.protocolVersion ?? PROTOCOL_VERSION,
+              buildIdentity: h.buildIdentity ?? 'sams-test',
+              singletonScope: null,
+              workerGeneration: GENERATION,
+              state: h.state,
+              executionProfile: h.executionProfile,
+              // DERIVED from `state`, never supplied by an arm. §4.4 requires `runtimeFacts`
+              // non-null exactly when `state` is `ready`, and null otherwise.
+              runtimeFacts: h.state === 'ready'
+                ? { nativeInferenceBuild: { resolution: 'manifest_resolved' } }
+                : null,
+            })));
+            healthFrames += 1;
+            options.onHealthSent?.();
+          };
+          if ((options.healthDelayMs ?? 0) > 0) {
+            setTimeout(sendHealth, options.healthDelayMs);
+          } else {
+            sendHealth();
+          }
           continue;
         }
 
@@ -250,12 +294,34 @@ async function startProvingServer(name: string, options: ProvingServerOptions): 
     requestsSeen: () => requests,
     connectionsSeen: () => connections,
     handshakesSeen: () => handshakes,
+    healthFramesSent: () => healthFrames,
+    republish: () => {
+      writeToken(dir, token);
+      writeEndpoint(dir, endpoint);
+    },
   };
 }
 
-function makeClient(dir: string, seam: AvailabilitySeam, expected: ComparedCore = PROFILE): BrokerClient {
+interface MakeClientOptions {
+  readonly handshakeTimeoutMs?: number;
+  readonly autoStart?: AutoStartConfig;
+  readonly onElection?: () => void;
+  readonly electionOutcome?: () => AutoStartOutcome;
+  readonly onRepair?: () => void;
+}
+
+function makeClient(
+  dir: string,
+  seam: AvailabilitySeam,
+  expected: ComparedCore = PROFILE,
+  options: MakeClientOptions = {},
+): BrokerClient {
   return new BrokerClient(
-    { runtimeDirectory: dir, expectedProfile: expected, handshakeTimeoutMs: 2_000 },
+    {
+      runtimeDirectory: dir,
+      expectedProfile: expected,
+      handshakeTimeoutMs: options.handshakeTimeoutMs ?? 2_000,
+    },
     {
       connect: (endpoint) => new Promise((resolve, reject) => {
         const socket = connect(endpoint);
@@ -267,8 +333,35 @@ function makeClient(dir: string, seam: AvailabilitySeam, expected: ComparedCore 
       availability: seam,
       pid: process.pid,
       startTime: '1',
+      ...(options.autoStart === undefined ? {} : {
+        autoStart: options.autoStart,
+        electOverride: async () => {
+          options.onElection?.();
+          return options.electionOutcome?.()
+            ?? { status: 'failed' as const, detail: 'test must not elect' };
+        },
+        repairOverride: async () => {
+          options.onRepair?.();
+          return { status: 'not_repaired' as const, reason: 'test must not repair' };
+        },
+      }),
     },
   );
+}
+
+function waitingConfig(overrides: Partial<AutoStartConfig> = {}): AutoStartConfig {
+  return {
+    supervisorEntry: join(root, 'UNUSED-supervisor-main.ts'),
+    workerEntry: join(root, 'UNUSED-worker.ts'),
+    cacheRoot: join(root, 'UNUSED-cache'),
+    buildIdentity: 'cp063-rev51-test',
+    executionProvider: 'cpu',
+    lockWaitMs: 100,
+    startWaitMs: 600,
+    startPollMs: 20,
+    failureBound: { threshold: 5, windowMs: 600_000, cooldownMs: 300_000 },
+    ...overrides,
+  };
 }
 
 function collect(seam: AvailabilitySeam): AvailabilityUpdate[] {
@@ -281,7 +374,7 @@ function collect(seam: AvailabilitySeam): AvailabilityUpdate[] {
 /* Every §4.6 reason, exactly once                                            */
 /* ------------------------------------------------------------------------- */
 
-describe('CP-063 §9.1 item 20 — every non-ok outcome emits exactly one typed event', () => {
+describe('CP-063 §9.1 item 20 — completed non-ok broker outcomes emit exactly one typed event', () => {
   test('the reason vocabulary under test is §4.6\'s COMPLETE set, not a sample', () => {
     // Enumerated from the source of truth rather than hand-listed, so a reason added to §4.6
     // without an arm here fails this test instead of being silently untested.
@@ -453,7 +546,7 @@ describe('CP-063 §9.1 item 20 — the two conditions that never reach the wire'
     await client.close();
   });
 
-  test('a proven but NOT-READY peer → `unavailable`, and it is not repair-eligible', async () => {
+  test('a proven DRAINING peer → `unavailable` immediately and is not repair-eligible', async () => {
     // §4.11.4: a mutually proven responsive endpoint is not repaired. The client therefore
     // reports `unavailable` rather than a proof failure.
     const server = await startProvingServer('not-ready', {
@@ -462,13 +555,267 @@ describe('CP-063 §9.1 item 20 — the two conditions that never reach the wire'
     });
     const seam = new AvailabilitySeam();
     const events = collect(seam);
-    const client = makeClient(server.dir, seam);
+    let repairs = 0;
+    let elections = 0;
+    const client = makeClient(server.dir, seam, PROFILE, {
+      autoStart: waitingConfig({ startWaitMs: 1_500 }),
+      onRepair: () => { repairs += 1; },
+      onElection: () => { elections += 1; },
+    });
 
+    const started = Date.now();
     expect(await client.embed({ kind: 'query', texts: ['q'], serviceClass: 'foreground' })).toEqual([null]);
+    const elapsed = Date.now() - started;
+    // Draining reaches repair triage and is refused there; it must never enter
+    // the start wait that only `starting` health owns.
+    expect(elapsed).toBeLessThan(1_000);
+    expect({ repairs, elections }).toEqual({ repairs: 1, elections: 0 });
     expect(events.map((e) => e.reason)).toEqual(['unavailable']);
     expect(server.requestsSeen()).toBe(0);
     await client.close();
   });
+
+  test('a non-electing client waits through STARTING and connects when it becomes ready', async () => {
+    let healthRead = 0;
+    const server = await startProvingServer('starting-then-ready', {
+      answer: null,
+      health: () => (++healthRead === 1
+        ? { state: 'starting', executionProfile: null }
+        : { state: 'ready', executionProfile: PROFILE }),
+    });
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    let repairs = 0;
+    let elections = 0;
+    const client = makeClient(server.dir, seam, PROFILE, {
+      autoStart: waitingConfig(),
+      onRepair: () => { repairs += 1; },
+      onElection: () => { elections += 1; },
+    });
+
+    const vectors = await client.embed({ kind: 'query', texts: ['q'], serviceClass: 'foreground' });
+    expect(vectors[0]).not.toBeNull();
+    expect({
+      connections: server.connectionsSeen(),
+      handshakes: server.handshakesSeen(),
+      healthFrames: server.healthFramesSent(),
+      requests: server.requestsSeen(),
+      repairs,
+      elections,
+    }).toEqual({ connections: 2, handshakes: 2, healthFrames: 2, requests: 1, repairs: 0, elections: 0 });
+    expect(events).toEqual([]);
+    await client.close();
+  });
+
+  test('initial endpoint_busy enters the bounded wait without repair or election', async () => {
+    const server = await startProvingServer('initial-busy', { answer: null, busy: true });
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    let repairs = 0;
+    let elections = 0;
+    const client = makeClient(server.dir, seam, PROFILE, {
+      autoStart: waitingConfig({ startWaitMs: 150, startPollMs: 10 }),
+      onRepair: () => { repairs += 1; },
+      onElection: () => { elections += 1; },
+    });
+
+    const started = Date.now();
+    const vectors = await client.embed({ kind: 'query', texts: ['q'], serviceClass: 'foreground' });
+    const elapsed = Date.now() - started;
+    expect(vectors).toEqual([null]);
+    expect(elapsed).toBeGreaterThanOrEqual(150);
+    expect(server.connectionsSeen()).toBeGreaterThan(2);
+    expect(server.handshakesSeen()).toBe(0);
+    expect({ repairs, elections }).toEqual({ repairs: 0, elections: 0 });
+    expect(events).toEqual([{ reason: 'unavailable' }]);
+    await client.close();
+  });
+
+  test('a live STARTING peer that disappears ends the wait immediately for a non-elector', async () => {
+    let removed = false;
+    const server = await startProvingServer('starting-regresses-absent', {
+      answer: null,
+      health: { state: 'starting', executionProfile: null },
+      onHealthSent: () => {
+        if (removed) return;
+        removed = true;
+        rmSync(join(server.dir, 'token'), { force: true });
+        rmSync(join(server.dir, 'endpoint'), { force: true });
+      },
+    });
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    let repairs = 0;
+    let elections = 0;
+    const client = makeClient(server.dir, seam, PROFILE, {
+      autoStart: waitingConfig({ startWaitMs: 1_500 }),
+      onRepair: () => { repairs += 1; },
+      onElection: () => { elections += 1; },
+    });
+
+    const started = Date.now();
+    const vectors = await client.embed({ kind: 'query', texts: ['q'], serviceClass: 'foreground' });
+    const elapsed = Date.now() - started;
+    expect(vectors).toEqual([null]);
+    expect(elapsed).toBeLessThan(1_000);
+    expect({ connections: server.connectionsSeen(), handshakes: server.handshakesSeen() })
+      .toEqual({ connections: 1, handshakes: 1 });
+    expect({ repairs, elections }).toEqual({ repairs: 0, elections: 0 });
+    expect(events).toEqual([{ reason: 'unreachable' }]);
+    await client.close();
+  });
+
+  test('an elector also stops immediately when its proven STARTING peer disappears', async () => {
+    let removed = false;
+    const server = await startProvingServer('elector-starting-regresses-absent', {
+      answer: null,
+      health: { state: 'starting', executionProfile: null },
+      onHealthSent: () => {
+        if (removed) return;
+        removed = true;
+        rmSync(join(server.dir, 'token'), { force: true });
+        rmSync(join(server.dir, 'endpoint'), { force: true });
+      },
+    });
+    rmSync(join(server.dir, 'token'), { force: true });
+    rmSync(join(server.dir, 'endpoint'), { force: true });
+
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    let repairs = 0;
+    let elections = 0;
+    const client = makeClient(server.dir, seam, PROFILE, {
+      autoStart: waitingConfig({ startWaitMs: 1_500 }),
+      onRepair: () => { repairs += 1; },
+      onElection: () => { elections += 1; },
+      electionOutcome: () => {
+        server.republish();
+        return { status: 'started', endpoint: 'test endpoint' };
+      },
+    });
+
+    const started = Date.now();
+    const vectors = await client.embed({ kind: 'query', texts: ['q'], serviceClass: 'foreground' });
+    const elapsed = Date.now() - started;
+    expect(vectors).toEqual([null]);
+    expect(elapsed).toBeLessThan(1_000);
+    expect({ connections: server.connectionsSeen(), handshakes: server.handshakesSeen() })
+      .toEqual({ connections: 1, handshakes: 1 });
+    expect({ repairs, elections }).toEqual({ repairs: 0, elections: 1 });
+    expect(events).toEqual([{ reason: 'unreachable' }]);
+    await client.close();
+  });
+
+  test('foreground abandons while background completes the one shared delayed handshake', async () => {
+    expect(FOREGROUND_ESTABLISHMENT_PATIENCE_MS).toBe(3_000);
+    const healthDelayMs = FOREGROUND_ESTABLISHMENT_PATIENCE_MS + 1_000;
+    const server = await startProvingServer('foreground-background-delayed-ready', {
+      answer: null,
+      healthDelayMs,
+    });
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const client = makeClient(server.dir, seam, PROFILE, {
+      handshakeTimeoutMs: healthDelayMs + 2_000,
+    });
+
+    const started = Date.now();
+    const foreground = client.embed({ kind: 'query', texts: ['fg'], serviceClass: 'foreground' })
+      .then((vectors) => ({ vectors, elapsed: Date.now() - started }));
+    const background = client.embed({ kind: 'document', texts: ['bg'], serviceClass: 'background' })
+      .then((vectors) => ({ vectors, elapsed: Date.now() - started }));
+    const [fg, bg] = await Promise.all([foreground, background]);
+
+    expect(fg.vectors).toEqual([null]);
+    expect(fg.elapsed).toBeGreaterThanOrEqual(FOREGROUND_ESTABLISHMENT_PATIENCE_MS - 100);
+    expect(fg.elapsed).toBeLessThan(bg.elapsed);
+    expect(bg.vectors[0]).not.toBeNull();
+    expect(bg.elapsed).toBeGreaterThanOrEqual(healthDelayMs - 100);
+    expect({ connections: server.connectionsSeen(), handshakes: server.handshakesSeen() })
+      .toEqual({ connections: 1, handshakes: 1 });
+    expect(server.requestsSeen()).toBe(1);
+    expect(events).toEqual([]);
+
+    const warmed = await client.embed({ kind: 'query', texts: ['warm'], serviceClass: 'foreground' });
+    expect(warmed[0]).not.toBeNull();
+    expect({ connections: server.connectionsSeen(), handshakes: server.handshakesSeen() })
+      .toEqual({ connections: 1, handshakes: 1 });
+    expect(server.requestsSeen()).toBe(2);
+    await client.close();
+  }, 20_000);
+
+  test('H-01 pair: all callers abandon, then success emits zero and refusal emits one', async () => {
+    const healthDelayMs = FOREGROUND_ESTABLISHMENT_PATIENCE_MS + 750;
+    resetEmbeddingHealthForTests();
+
+    const successServer = await startProvingServer('abandoned-late-success', {
+      answer: null,
+      healthDelayMs,
+    });
+    const successSeam = new AvailabilitySeam();
+    const successMirror = new BrokerRealmMirror(successSeam);
+    const successEvents = collect(successSeam);
+    const successClient = makeClient(successServer.dir, successSeam, PROFILE, {
+      handshakeTimeoutMs: healthDelayMs + 2_000,
+    });
+    const successStarted = Date.now();
+    expect(await successClient.embed({ kind: 'query', texts: ['fg'], serviceClass: 'foreground' }))
+      .toEqual([null]);
+    expect(successEvents).toEqual([]);
+    await new Promise((resolve) => {
+      setTimeout(resolve, Math.max(0, healthDelayMs + 250 - (Date.now() - successStarted)));
+    });
+    expect(successServer.healthFramesSent()).toBe(1);
+    expect(successEvents).toEqual([]);
+    expect(getEmbeddingAvailability()).toEqual({ available: true });
+    const warm = await successClient.embed({ kind: 'query', texts: ['warm'], serviceClass: 'foreground' });
+    expect(warm[0]).not.toBeNull();
+    expect(successServer.handshakesSeen()).toBe(1);
+    await successClient.close();
+    successMirror.detach();
+    resetEmbeddingHealthForTests();
+
+    const failureServer = await startProvingServer('abandoned-late-refusal', {
+      answer: null,
+      health: { state: 'draining', executionProfile: null },
+      healthDelayMs,
+    });
+    const failureSeam = new AvailabilitySeam();
+    const failureMirror = new BrokerRealmMirror(failureSeam);
+    const failureEvents = collect(failureSeam);
+    const failureClient = makeClient(failureServer.dir, failureSeam, PROFILE, {
+      handshakeTimeoutMs: healthDelayMs + 2_000,
+    });
+    let reentrant: Promise<(Float32Array | null)[]> | null = null;
+    failureSeam.subscribe(() => {
+      if (reentrant !== null) return;
+      reentrant = failureClient.embed({
+        kind: 'document', texts: ['reentrant'], serviceClass: 'background',
+      });
+    });
+    const failureStarted = Date.now();
+    expect(await failureClient.embed({ kind: 'query', texts: ['fg'], serviceClass: 'foreground' }))
+      .toEqual([null]);
+    expect(failureEvents).toEqual([]);
+    await new Promise((resolve) => {
+      setTimeout(resolve, Math.max(0, healthDelayMs + 250 - (Date.now() - failureStarted)));
+    });
+    expect(failureServer.healthFramesSent()).toBe(1);
+    expect(failureEvents).toEqual([{ reason: 'unavailable' }]);
+    const failedHealth = getEmbeddingAvailability();
+    expect(failedHealth.available).toBe(false);
+    expect(failedHealth.available === false && failedHealth.reason).toBe('broker_unavailable');
+
+    expect(reentrant).not.toBeNull();
+    expect(await reentrant!).toEqual([null]);
+    // This is the discriminator: a caller launched synchronously by the first emit must wait
+    // for `.finally()`, then start a fresh establishment. Without the `settled` gate it joins
+    // the old verdict and this count remains one.
+    expect(failureServer.handshakesSeen()).toBe(2);
+    expect(failureEvents).toEqual([{ reason: 'unavailable' }, { reason: 'unavailable' }]);
+    await failureClient.close();
+    failureMirror.detach();
+  }, 20_000);
 });
 
 /* ------------------------------------------------------------------------- */
@@ -654,15 +1001,22 @@ describe('CP-063 §9.1 item 20 — the seam writes nothing', () => {
     expect(readdirSync(server.dir).sort()).toEqual(before);
   });
 
-  test('availability.ts has no I/O surface in scope at all', () => {
-    // The strongest enforcement available, and the reason the module is written the way it
-    // is: it imports NOTHING but a type, so there is no logger, no singleton and no file
-    // handle an implementer could reach for. The purity test proves the closure statically;
-    // this asserts the property the closure result depends on.
+  test('availability.ts has exactly the B3 bridge import surface and no other', () => {
+    // **Stage A asserted this file imported NOTHING but a type.** CP-063 Rev 43 §7.2b gives it
+    // one job that requires imports — *"Bridge the complete broker-private reason vocabulary
+    // into B3's one live realm condition"* — so the property becomes an EXACT ALLOWLIST rather
+    // than emptiness. That is still a strong assertion and the same one in spirit: there is
+    // still no logger, no file handle and no I/O surface an implementer could reach for, and
+    // adding one fails here. The list is exhaustive and order-sensitive, so a fourth import
+    // cannot arrive quietly.
     const source = readFileSync(
       join(PACKAGE_ROOT, 'src', 'embedding', 'broker', 'availability.ts'), 'utf8');
     const imports = [...source.matchAll(/^\s*import\s.*$/gmu)].map((m) => m[0].trim());
-    expect(imports).toEqual(["import type { FailureReason } from './protocol.js';"]);
+    expect(imports).toEqual([
+      "import { clearUnavailable, enterUnavailable, type EnterUnavailableResult, type UnavailableDetail } from '../../core/embedding-health.js';",
+      "import type { EmbeddingBrokerReason, EmbeddingUnavailableReason } from '../../types.js';",
+      "import type { FailureReason } from './protocol.js';",
+    ]);
 
     // MEASURE USE, NOT MENTION. `availability.ts` quotes §7.2a and §9.1 item 20 verbatim in
     // its header, so the raw text contains `operational-log`, `toast` and
@@ -679,8 +1033,15 @@ describe('CP-063 §9.1 item 20 — the seam writes nothing', () => {
     expect(codeOnly).toContain('AvailabilitySeam');
     expect(codeOnly).not.toContain('Rev 28');
 
+    // `embedding-health` LEAVES this list at Stage B — §7.2b makes reaching the realm
+    // condition this file's job — and the import allowlist above is what now bounds that
+    // reach, to exactly `enterUnavailable`/`clearUnavailable`. Everything else stays, and
+    // together they are the sharper property: the bridge goes through the transition API and
+    // may not reach AROUND it. Writing the operational log directly, dispatching a toast,
+    // minting `semantic_unavailable`, touching the realm carrier at its `Symbol.for` key, or
+    // opening a file would each still fail here.
     for (const forbidden of [
-      'embedding-health', 'operational-log', 'toast', 'semantic_unavailable',
+      'operational-log', 'toast', 'semantic_unavailable',
       'node:fs', 'node:path', 'Symbol.for', 'globalThis',
     ]) {
       expect({ forbidden, inCode: codeOnly.includes(forbidden) })
@@ -787,7 +1148,7 @@ describe('CP-063 §9.1 item 20 — the worker fails loudly on an incompatible he
   test('an incompatible occupant makes the WORKER throw BEFORE the model stack loads', async () => {
     // This is the ordering claim, executed rather than argued. `runWorker()` reserves stdout,
     // validates the health carrier, and only THEN performs the dynamic
-    // `import('../../write/embedding.js')`. Planting an incompatible occupant must therefore
+    // `import('../../write/embedding-core.js')`. Planting an incompatible occupant must therefore
     // throw at step 2 — and the discriminating observation is that `write/embedding.ts` is
     // ABSENT from the module registry afterwards. A validator that ran too late would still
     // throw; only the registry distinguishes the two.
@@ -802,7 +1163,11 @@ describe('CP-063 §9.1 item 20 — the worker fails loudly on an incompatible he
       `globalThis[Symbol.for(${JSON.stringify(HEALTH_KEY)})] = { incompatible: true };`,
       `const w = await import("file:///${WORKER}");`,
       'let threw = false; let message = "";',
-      'try { await w.runWorker(); } catch (e) { threw = true; message = String(e && e.message ? e.message : e); }',
+      // B1's binding is supplied for the same reason as the leak arm below: a missing profile
+      // now throws at `runWorker`'s first statement, which would satisfy `threw` while the
+      // health validation this arm is about never ran.
+      'try { await w.runWorker({ binding: { executionProvider: "cpu", dtype: "q8" } }); }',
+      'catch (e) { threw = true; message = String(e && e.message ? e.message : e); }',
       'const loaded = Object.keys(require.cache).some((k) => k.replace(/\\\\/g, "/").endsWith("/src/write/embedding.ts"));',
       'emit({ threw, message, loadedEmbedding: loaded });',
     ].join('\n'), true);
@@ -811,6 +1176,11 @@ describe('CP-063 §9.1 item 20 — the worker fails loudly on an incompatible he
       threw: boolean; message: string; loadedEmbedding: boolean;
     };
     expect(result.threw).toBe(true);
+    // **The message was captured and never asserted.** `loadedEmbedding === false` is the
+    // ordering evidence, but it is equally true of a worker that threw before it started —
+    // including on B1's new profile guard. Naming the throw is what keeps this arm about the
+    // health carrier rather than about any early failure.
+    expect(result.message).toContain('health singleton is incompatible');
     expect(result.loadedEmbedding).toBe(false);
   }, 180_000);
 
@@ -821,7 +1191,7 @@ describe('CP-063 §9.1 item 20 — the worker fails loudly on an incompatible he
     const source = readFileSync(
       join(PACKAGE_ROOT, 'src', 'embedding', 'broker', 'worker.ts'), 'utf8');
     const validate = source.indexOf('validateEmbeddingHealthSingleton()');
-    const dynamicImport = source.indexOf("await import('../../write/embedding.js')");
+    const dynamicImport = source.indexOf("await import('../../write/embedding-core.js')");
     expect(validate).toBeGreaterThan(-1);
     expect(dynamicImport).toBeGreaterThan(-1);
     expect(validate).toBeLessThan(dynamicImport);
@@ -964,9 +1334,16 @@ describe('CP-063 §4.11.1a — a throwing runWorker() must not hang its caller',
     const { exited, stderr } = await spawnAndRaceExit([
       `globalThis[Symbol.for(${JSON.stringify(HEALTH_KEY)})] = { incompatible: true };`,
       `const w = await import("file:///${WORKER_PATH}");`,
-      'let threw = false;',
-      'try { await w.runWorker(); } catch { threw = true; }',
-      'emit({ threw, phase: "returned" });',
+      'let threw = false; let message = "";',
+      // **The binding is supplied, and omitting it would silently retire this arm.** B1 makes
+      // `runWorker` refuse a missing profile at its very first statement — before
+      // `reserveStdoutForProtocol` and before the stdin listeners attach. That refusal is a
+      // throw, so `threw` would still be true and this arm would still go green, while never
+      // entering the listener window whose leak it exists to detect. Passing a real binding
+      // keeps the health carrier the only thing that throws here.
+      'try { await w.runWorker({ binding: { executionProvider: "cpu", dtype: "q8" } }); }',
+      'catch (e) { threw = true; message = String(e && e.message ? e.message : e); }',
+      'emit({ threw, message, phase: "returned" });',
       '// no process.exit — whether this process ends is the assertion',
     ].join('\n'), EXIT_BOUND_MS, true);
 
@@ -974,6 +1351,202 @@ describe('CP-063 §4.11.1a — a throwing runWorker() must not hang its caller',
     // it died on the way in — a different fact wearing the same result.
     expect(stderr, 'the child must report; an empty result is an uncalibrated probe')
       .toContain('"threw":true');
+    // **Which throw**, not merely that one occurred. Without this the arm cannot distinguish
+    // the health-carrier failure it names from any other pre-listener throw, and B1 has just
+    // added one. This is the confusable negative made explicit rather than assumed away.
+    expect(stderr, 'the throw must be the health carrier, not the B1 profile guard')
+      .toContain('health singleton is incompatible');
     expect(exited).toBe(true);
   }, 120_000);
+});
+
+/* ------------------------------------------------------------------------- */
+/* CP-063 B3 — the bridge into CP-062's live realm condition                   */
+/* ------------------------------------------------------------------------- */
+
+describe('CP-063 B3 — broker availability reaches CP-062 realm readers', () => {
+  /**
+   * The complete broker vocabulary (§9.1 item 20): §4.6's seven wire reasons plus the two
+   * decided client-side. Built from `FAILURE_REASONS` rather than retyped, so a new wire
+   * reason grows this list instead of silently escaping it.
+   */
+  const REASONS: readonly AvailabilityReason[] = [
+    ...FAILURE_REASONS,
+    'unreachable',
+    'refused_profile',
+  ];
+
+  /** Records what `enterUnavailable`/`clearUnavailable` were actually asked to do. */
+  function recordingHooks(): { hooks: RealmAvailabilityHooks; entered: string[]; cleared: number } {
+    const entered: string[] = [];
+    const state = { cleared: 0 };
+    return {
+      entered,
+      get cleared() { return state.cleared; },
+      hooks: {
+        enterUnavailable: (reason) => {
+          entered.push(reason);
+          return { transition: 'entered', episodeEpoch: entered.length, toastClaimed: true };
+        },
+        clearUnavailable: () => { state.cleared += 1; return true; },
+      },
+    } as { hooks: RealmAvailabilityHooks; entered: string[]; cleared: number };
+  }
+
+  /**
+   * **Why the live-realm arms are NOT in this file, recorded because the first draft put them
+   * here and they passed for the wrong reason.**
+   *
+   * This file deliberately plants incompatible occupants at the health symbol to prove the
+   * worker fails loudly on one. `envelope()` never replaces an incompatible occupant, and
+   * `getEmbeddingAvailability()` reports `{ available: true }` whenever the envelope is null —
+   * so in this process every realm read returns "available" no matter what the bridge did, and
+   * `enterUnavailable` silently no-ops. A live-realm arm here therefore cannot fail, and the
+   * mutation control that was supposed to discriminate it passed vacuously for the same
+   * reason: it observed a null envelope, not an unwired bridge.
+   *
+   * That is exactly §7.2b's division of labour, arrived at the hard way. The real-realm and
+   * reader propagation arms live in `tests/core/embedding-health.test.ts` and
+   * `tests/plugin/embedding-visibility.test.ts`, whose harnesses own a clean carrier. What
+   * stays here is what this file can actually establish: the mapping, the class selection, the
+   * frozen text, and the mirror's episode semantics under INJECTED hooks — which observe the
+   * calls themselves and so cannot be satisfied by a dead realm.
+   */
+  test('the complete vocabulary maps to broker_unavailable, and the list is the whole of it', () => {
+    // Pin the population. A shrunken `FAILURE_REASONS` would otherwise make the loop below
+    // pass while covering less than the vocabulary §13.5.1 requires be mapped.
+    expect(FAILURE_REASONS).toHaveLength(7);
+    expect(REASONS).toHaveLength(9);
+    for (const reason of REASONS) expect(brokerRealmReason(reason)).toBe('broker_unavailable');
+  });
+
+  test('broker_unavailable takes the new class, NOT the may_self_clear a fall-through gives', () => {
+    // §7.2b's requirement is specifically that a new reason *"cannot silently fall through to
+    // `may_self_clear`"*. The prior implementation was `reason === 'terminal_device_loss' ?
+    // 'replace_realm' : 'may_self_clear'`, so `may_self_clear` is not merely a wrong answer —
+    // it is the exact value the defect produces. That makes it the confusable negative.
+    expect(embeddingRecoveryClass('broker_unavailable')).toBe('broker_may_recover');
+    expect(embeddingRecoveryClass('broker_unavailable')).not.toBe('may_self_clear');
+    // The two pre-existing mappings must be untouched, or the fix moved something else.
+    expect(embeddingRecoveryClass('terminal_device_loss')).toBe('replace_realm');
+    expect(embeddingRecoveryClass('ownership_stall')).toBe('may_self_clear');
+    expect(embeddingRecoveryClass('broker_composition_refused')).toBe('replace_realm');
+    expect(embeddingRecoveryClass('broker_composition_refused')).not.toBe('broker_may_recover');
+  });
+
+  test('the instruction text an agent receives is broker-specific in both roles', () => {
+    for (const role of ['primary', 'delegated'] as const) {
+      const text = selectInstructionText(role, embeddingRecoveryClass('broker_unavailable'));
+      expect(text).toBe(FROZEN_INSTRUCTION_TEXTS[`${role}:broker_may_recover`]);
+      // The two false statements this third class exists to avoid. Reusing either existing
+      // class would have produced exactly one of them, so their ABSENCE is what discriminates.
+      expect(text).not.toContain('an embedding operation has not settled');
+      expect(text).not.toContain('it ends when this OpenCode/Bun process is replaced');
+      // …and the negative clause every frozen text must carry (§11.3 item 34).
+      expect(text).toContain('Do not investigate, restart anything');
+    }
+  });
+
+  test('MUTATION — drop the wiring and the identical failures reach nothing', () => {
+    // B3's wiring IS the mirror, so removing it is the exact mutation. Both directions are
+    // asserted through injected hooks: without a mirror the same nine reasons on the same seam
+    // reach nothing, and with one the very next failure arrives. The second half is what stops
+    // the first being satisfied by a dead seam — or by a dead realm, which is how the earlier
+    // live-realm version of this control fooled itself.
+    const observed = recordingHooks();
+    const seam = new AvailabilitySeam();
+
+    for (const reason of REASONS) seam.emit(reason);
+    expect(observed.entered).toEqual([]);
+
+    const mirror = new BrokerRealmMirror(seam, observed.hooks);
+    seam.emit('worker_failed');
+    expect(observed.entered).toEqual(['broker_unavailable']);
+    mirror.detach();
+  });
+
+  test('the mirror enters once and clears once per episode, by injected observation', () => {
+    // The arms above read the realm; this one reads the CALLS, so an implementation that
+    // happened to leave the realm in the right state by another route is still caught.
+    const observed = recordingHooks();
+    const seam = new AvailabilitySeam();
+    const mirror = new BrokerRealmMirror(seam, observed.hooks);
+
+    for (const reason of REASONS) seam.emit(reason);
+    expect(observed.entered).toEqual(['broker_unavailable']);
+
+    mirror.recordSuccess();
+    mirror.recordSuccess();   // idempotent: no episode is open, so nothing to clear
+    expect(observed.cleared).toBe(1);
+    mirror.detach();
+
+    // Detached, the mirror is inert — a stale subscription would keep writing the realm
+    // after the façade it belonged to was gone.
+    seam.emit('worker_failed');
+    expect(observed.entered).toEqual(['broker_unavailable']);
+  });
+
+  test('D-6 an unchanged mirror owns no episode and can enter after the owner clears', () => {
+    let epoch = 0;
+    let current: { token: number; generation: number } | null = null;
+    const transitions: string[] = [];
+    let clearCalls = 0;
+    const hooks: RealmAvailabilityHooks = {
+      enterUnavailable: (_reason, token, generation) => {
+        if (current !== null) {
+          transitions.push('unchanged');
+          return { transition: 'unchanged', episodeEpoch: epoch, toastClaimed: false };
+        }
+        current = { token, generation };
+        epoch += 1;
+        transitions.push('entered');
+        return { transition: 'entered', episodeEpoch: epoch, toastClaimed: true };
+      },
+      clearUnavailable: (token, generation) => {
+        clearCalls += 1;
+        if (current?.token !== token || current.generation !== generation) return false;
+        current = null;
+        return true;
+      },
+    };
+
+    const seamA = new AvailabilitySeam();
+    const seamB = new AvailabilitySeam();
+    const mirrorA = new BrokerRealmMirror(seamA, hooks);
+    const mirrorB = new BrokerRealmMirror(seamB, hooks);
+
+    seamA.emit('unreachable');       // accepted; A owns the realm condition
+    seamB.emit('worker_failed');     // unchanged; B must not invent ownership
+    mirrorB.recordSuccess();         // no owned episode, so no attempted clear
+    expect(clearCalls).toBe(0);
+
+    mirrorA.recordSuccess();         // the real owner clears
+    seamB.emit('worker_failed');     // B must now be able to enter
+    expect(transitions).toEqual(['entered', 'unchanged', 'entered']);
+    expect(current).not.toBeNull();
+
+    mirrorA.detach();
+    mirrorB.detach();
+  });
+
+  test('D-6 a failed clear retains the accepted episode for the next success', () => {
+    const seam = new AvailabilitySeam();
+    let clearCalls = 0;
+    const hooks: RealmAvailabilityHooks = {
+      enterUnavailable: () => ({ transition: 'entered', episodeEpoch: 1, toastClaimed: true }),
+      clearUnavailable: () => {
+        clearCalls += 1;
+        return clearCalls === 2;
+      },
+    };
+    const mirror = new BrokerRealmMirror(seam, hooks);
+
+    seam.emit('unreachable');
+    mirror.recordSuccess();
+    mirror.recordSuccess();
+    expect(clearCalls).toBe(2);
+    mirror.recordSuccess();
+    expect(clearCalls).toBe(2);
+    mirror.detach();
+  });
 });

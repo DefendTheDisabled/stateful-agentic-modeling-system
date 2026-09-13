@@ -93,16 +93,47 @@ import {
   EXIT_TERMINAL_GUARD,
   EXIT_WORKER_CLEAN,
   SUPERVISOR_CUSTODY_DEADLINE_MS,
+  TREE_DEATH_VERIFICATION_MS,
+  TREE_DEATH_VERIFICATION_POLL_MS,
   TREE_TERMINATION_EXIT_CODE,
   WORKER_REPLACEMENT_BOUND,
+  WORKER_STDERR_COUNT_CAP_BYTES,
 } from './constants.js';
 import type {
   CustodyBackend,
   ProcessIdentity,
+  ProcessLiveness,
   TreeAddress,
   WorkerGenerationCustody,
 } from './custody-backend.js';
-import type { ComparedCore } from './execution-profile.js';
+/**
+ * **A VALUE import, new at Stage B, and the closure cost is stated rather than discovered.**
+ *
+ * Through Stage A this was `import type` only. B1 needs two runtime facts here — the tabled
+ * binding for a requested provider, and whether READY's report matches it — and both must come
+ * from the **one** `PROFILE_BINDINGS` table, or this file becomes a second resolution
+ * authority and the drift §3.5.1 keeps one table to prevent is reintroduced at the exact seam
+ * that formats the worker's argv.
+ *
+ * What it adds to this module's runtime closure is `execution-profile.ts` and its
+ * `node:crypto` / `node:fs` / `node:path` imports. What it does **not** add is any forbidden
+ * edge: §9.1 items 7/21 forbid `@huggingface/transformers`, `onnxruntime-*`,
+ * `src/write/embedding.ts` and `src/embedding/broker/worker.ts`, and
+ * `execution-profile.ts` is itself one of item 21's *client-path roots* — a module the purity
+ * suite already asserts pure, precisely because §4.8 step 1 requires a client to compute the
+ * compared core without loading ORT. The suite is re-run rather than reasoned about.
+ */
+import {
+  WORKER_PROFILE_FLAG,
+  bindingForProvider,
+  formatProfileBinding,
+  isPositiveInteger,
+  profileBindingsEqual,
+  type ComparedCore,
+  type ExecutionProvider,
+  type ProfileBinding,
+  type WorkerRuntimeFacts,
+} from './execution-profile.js';
 import { FramingError, encodeRequestFrame, type ByteSink, type DecodedFrame } from './framing.js';
 import { buildBrokerLaunchSpec } from './launch.js';
 import {
@@ -140,7 +171,7 @@ export interface WorkerReadyFacts {
   readonly status: 'ready';
   readonly executionProfile: ComparedCore;
   readonly canonicalProfile: string;
-  readonly runtimeFacts: unknown;
+  readonly runtimeFacts: WorkerRuntimeFacts;
 }
 
 /** The worker's READY status literal, duplicated for the same reason as the type above. */
@@ -183,11 +214,48 @@ function parseWorkerReadyFacts(header: Record<string, unknown>): WorkerReadyFact
   if (typeof header.executionProfile !== 'object' || header.executionProfile === null) return null;
   if (typeof header.runtimeFacts !== 'object' || header.runtimeFacts === null) return null;
 
+  // **The two binding fields are VALIDATED here, not read off the cast downstream.**
+  //
+  // `startGeneration` compares this report's binding against the one it requested. Reading
+  // `.executionProvider` off an unchecked cast would make that comparison
+  // `undefined !== 'webgpu'` for a READY that carries no binding at all — which *refuses*,
+  // and refuses for a reason that is not the one the check names. A mismatch and a malformed
+  // frame are different facts about the worker, and a check that cannot tell them apart
+  // reports the wrong one whenever the second occurs.
+  const core = header.executionProfile as Record<string, unknown>;
+  if (typeof core.executionProvider !== 'string' || typeof core.dtype !== 'string') return null;
+
+  // §7.2b: *"strict validation and publication of post-load `hostLogicalProcessors`"*. Strict
+  // is the operative word — freeze row 4 makes a missing or malformed fact invalidate the
+  // parity arm, so a READY that omits it is not a READY this host may accept and then
+  // advertise. `nativeInferenceBuild` is checked as present rather than by shape: its own
+  // union already carries an explicit `not_applicable` arm for the ambiguous case, so shape
+  // validation belongs to whoever consumes that union, not to this admission gate.
+  const facts = header.runtimeFacts as Record<string, unknown>;
+  if (!isPositiveInteger(facts.hostLogicalProcessors)) return null;
+  if (typeof facts.nativeInferenceBuild !== 'object' || facts.nativeInferenceBuild === null) return null;
+
   return {
     status: WORKER_READY,
     executionProfile: header.executionProfile as ComparedCore,
     canonicalProfile: header.canonicalProfile,
-    runtimeFacts: header.runtimeFacts,
+    runtimeFacts: header.runtimeFacts as WorkerRuntimeFacts,
+  };
+}
+
+/**
+ * The binding a READY frame reports, as a comparable value.
+ *
+ * Separated from {@link parseWorkerReadyFacts} because the two answer different questions:
+ * that one asks *"is this a well-formed READY?"*, this one asks *"which binding does it
+ * claim?"*. Folding them together would make one `null` mean both, and the host's two
+ * refusals — `worker emitted an invalid READY frame` and a binding mismatch — must stay
+ * distinguishable, because only the second says anything about the requested profile.
+ */
+function readyBinding(facts: WorkerReadyFacts): ProfileBinding {
+  return {
+    executionProvider: facts.executionProfile.executionProvider,
+    dtype: facts.executionProfile.dtype,
   };
 }
 
@@ -207,6 +275,25 @@ export type WorkerHostDiagnostic =
   | 'worker_terminated'
   | 'worker_death_unverified'
   | 'stale_frame_rejected'
+  /**
+   * A well-formed READY from the CURRENT generation that reports a binding this host did not
+   * request (§3.5.1, B1).
+   *
+   * **Its own name, and not `stale_frame_rejected`.** That event means *"a frame from a
+   * superseded generation"* — a frame this host is right to ignore because a newer worker
+   * owns the model. This is the opposite situation: the frame is from the live generation,
+   * it is well-formed, and it is exactly the frame the host was waiting for — it simply
+   * describes a worker that is not the one requested. Reporting it as stale would say the
+   * host received a late frame, when what happened is that the profile selection did not
+   * take effect; those two lead a diagnosis in opposite directions.
+   *
+   * It is also not §4.6's `profile_mismatch`. That is a **wire failure reason** on the
+   * request path — a *client's* compared core disagreeing with a running worker's, answered
+   * with no vector body. This is the **start** path, before any request exists, and
+   * `supervisor.ts` is explicit that merging two vocabularies makes an arm asserting one
+   * satisfiable by the other.
+   */
+  | 'worker_binding_mismatch'
   | 'replacement_bound_reached'
   /**
    * A start that failed after adoption was unwound: the child killed by handle, death
@@ -218,7 +305,20 @@ export type WorkerHostDiagnostic =
    * are deliberately separate (`supervisor.ts`: merging them would make an arm that asserts
    * *"the supervisor emitted X"* satisfiable by the host emitting something else).
    */
-  | 'worker_start_unwound';
+  | 'worker_start_unwound'
+  /**
+   * Freeze row 18's content-free stderr fact for a generation that has **ended**.
+   *
+   * Emitted at exit rather than only exposed live, because a count that dies with its
+   * generation reports nothing about the case it exists for: a worker that spewed and was
+   * replaced is precisely what is worth knowing, and by the time anyone asks,
+   * `generationState` is the *successor*. {@link BrokerWorkerHost.stderrCounters} answers
+   * about the current worker; this answers about one that is gone.
+   *
+   * The detail carries a byte count and an overflow bit and nothing else — never a chunk,
+   * never a decoded line (§13.5.1, §4.8 item 10).
+   */
+  | 'worker_stderr';
 
 /**
  * A typed operational fact plus a **bounded, content-free** detail.
@@ -237,6 +337,21 @@ export interface WorkerHostConfig {
   /** Absolute path of `worker.ts`. Named rather than derived so a fixture can point at the
    *  same entry the production supervisor uses without this module resolving paths. */
   readonly workerEntry: string;
+  /**
+   * The execution provider this host requests of its workers — **required, not defaulted**.
+   *
+   * §7.2b gives `supervisor.ts` *"GPU worker selection"*, and this is the seam that selection
+   * travels through. Through Stage A there was none: `RunSupervisorOptions.executionProvider`
+   * existed for §4.11.6's posture gate but was never forwarded here, and `worker.ts`
+   * constructed `'cpu'` unconditionally — so a supervisor whose posture gate had just
+   * *permitted* a GPU worker started a CPU one, and nothing anywhere disagreed.
+   *
+   * Required rather than `?? 'cpu'` because a defaulting host reinstates that exact silence
+   * one level up. The dtype is not carried alongside it: a provider is what a supervisor
+   * selects, and {@link bindingForProvider} resolves the pair from the one table, at one site,
+   * so the argv the worker receives and the binding this host later cross-checks cannot drift.
+   */
+  readonly executionProvider: ExecutionProvider;
   /** The fixed safe working directory (§4.8 step 4). */
   readonly workingDirectory: string;
   /** The explicit model-cache/artifact root (§4.8 step 4). */
@@ -256,6 +371,17 @@ export interface WorkerHostConfig {
   /** §4.10's bounded replacement. Exceeding it publishes unavailable and stops replacing. */
   readonly replacementBound?: number;
   readonly custodyDeadlineMs?: number;
+  /**
+   * How long {@link BrokerWorkerHost.settledLiveness} retries an `unanswerable` liveness
+   * reading before returning it as the verdict. Defaults to
+   * {@link TREE_DEATH_VERIFICATION_MS}.
+   *
+   * Exposed so **both** branches are drivable inside a test's own patience: a subject that
+   * settles within the bound reaches `dead`, and one that never settles reaches
+   * `unanswerable` without a sixty-second wait. A bound that could only ever succeed would
+   * make the standing-`unanswerable` outcome unreachable and asserted by nothing.
+   */
+  readonly livenessVerificationMs?: number;
   /**
    * How long a channel close waits for `child.exited` before classifying the death
    * **unverified** (§4.10). Defaults to {@link EXIT_CLASSIFICATION_GRACE_MS}.
@@ -417,6 +543,130 @@ class PumpedSource implements ReadableByteSource {
   }
 }
 
+/**
+ * Freeze row 18's content-free stderr fact: a saturating byte count and an overflow bit.
+ *
+ * `bytes` is the true total until it reaches the cap, after which it pins there and
+ * `overflow` becomes true — so `overflow` reads as *"the true total is at least the cap"*,
+ * never as an exact quantity.
+ */
+export interface StderrCounters {
+  readonly bytes: number;
+  readonly overflow: boolean;
+}
+
+/**
+ * Freeze row 18 — **drain, discard, and count** the worker's stderr.
+ *
+ * ## The defect this closes, and why nothing was leaking
+ *
+ * `defaultSpawn` pipes all three streams, and stdin/stdout carry the protocol. stderr was
+ * piped *and never read by anyone*. B4 measured the consequence honestly: nothing is retained
+ * (there is no reader to retain it), the count is not exposed, and **the burst deadlock row
+ * 18 warns about was untested**.
+ *
+ * That last part is the real hazard, and it is not about privacy. An OS pipe has a fixed
+ * kernel buffer. A writer whose reader never drains blocks in `write()` once it fills — and
+ * the worker's stderr writer is the *same thread* that services stdin and writes response
+ * frames to stdout. So a worker that emits enough native chatter stops answering dispatches
+ * while remaining alive, healthy by every liveness probe, and holding the model. The
+ * supervisor's custody deadline would eventually classify it, but the cause would look like
+ * an inference stall rather than a full pipe, and the replacement worker would inherit the
+ * same condition on the same input.
+ *
+ * ## "Retain zero payload bytes" is a property of this loop, not a promise elsewhere
+ *
+ * Each chunk is measured and dropped. It is never copied, decoded, concatenated, buffered,
+ * logged, or handed to a sink — so there is no configuration, verbosity level, or later
+ * caller that can turn this into a retained transcript. That is what makes §13.5.1's
+ * guarantee structural here rather than a matter of who calls what.
+ */
+class StderrDrain {
+  private counted = 0;
+  private saturated = false;
+  private started = false;
+
+  /** Resolves when the pipe has ended — see {@link settled} for why that matters. */
+  private readonly ended: Promise<void>;
+  private markEnded!: () => void;
+
+  constructor(
+    private readonly stream: ReadableStream<Uint8Array>,
+    private readonly capBytes: number = WORKER_STDERR_COUNT_CAP_BYTES,
+  ) {
+    this.ended = new Promise<void>((resolve) => { this.markEnded = resolve; });
+  }
+
+  /**
+   * Begin draining. Idempotent, and **detached on purpose**: nothing awaits this loop, because
+   * the whole point is that it keeps the pipe moving independently of whatever the host is
+   * doing on the protocol channel.
+   */
+  start(): void {
+    if (this.started) return;
+    this.started = true;
+    void (async () => {
+      try {
+        const reader = this.stream.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value === undefined) continue;
+          const next = this.counted + value.byteLength;
+          if (next >= this.capBytes) {
+            this.counted = this.capBytes;
+            this.saturated = true;
+          } else {
+            this.counted = next;
+          }
+          // `value` leaves scope here, unread. This is the entirety of "discard".
+        }
+      } catch {
+        // A read error is a closed pipe as far as counting goes. Swallowed rather than
+        // rethrown: this loop is detached, so an escaping rejection would become an
+        // unhandled one — taking down a supervisor over a diagnostic.
+      }
+      this.markEnded();
+    })();
+  }
+
+  snapshot(): StderrCounters {
+    return { bytes: this.counted, overflow: this.saturated };
+  }
+
+  /**
+   * The count once the pipe has ended, or once {@link STDERR_SETTLE_BOUND_MS} elapses.
+   *
+   * **`child.exited` resolving does not mean stderr has been fully read.** The drain loop is
+   * detached and the last chunks can still be in flight, so snapshotting at exit would emit a
+   * number that is *sometimes* short — a diagnostic whose value cannot be trusted is worse
+   * than none, because it reads exactly like a true one.
+   *
+   * Bounded rather than unconditional: if the stream somehow never ends, this reports what it
+   * has instead of withholding the fact forever. The bound is not a correctness knob — it is
+   * the choice to report a possibly-short count over reporting nothing, and it is why
+   * {@link snapshot} stays available for callers that want the live value.
+   */
+  async settled(): Promise<StderrCounters> {
+    await Promise.race([
+      this.ended,
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, STDERR_SETTLE_BOUND_MS);
+        (timer as unknown as { unref?: () => void }).unref?.();
+      }),
+    ]);
+    return this.snapshot();
+  }
+}
+
+/**
+ * How long {@link StderrDrain.settled} waits for a dead child's pipe to finish.
+ *
+ * Local to this module and deliberately small: the child is already gone by every call site,
+ * so this covers chunks in flight, not a live writer.
+ */
+const STDERR_SETTLE_BOUND_MS = 1_000;
+
 /* ------------------------------------------------------------------------- */
 /* The host                                                                   */
 /* ------------------------------------------------------------------------- */
@@ -426,6 +676,16 @@ interface Generation {
   readonly child: SpawnedChild;
   readonly custody: WorkerGenerationCustody;
   readonly channel: FramedChannel;
+  /**
+   * The binding this generation's worker was **launched with**, carried on its argv.
+   *
+   * Generation-scoped rather than host-scoped for the same reason every other callback here
+   * is: `this.config.executionProvider` is what the host would request *now*, and READY
+   * arrives asynchronously. Comparing a live frame against current config rather than against
+   * what this child was actually told would make the check answer a question about the host
+   * instead of a question about the worker.
+   */
+  readonly requestedBinding: ProfileBinding;
   profile: ComparedCore | null;
   canonicalProfile: string | null;
   runtimeFacts: unknown;
@@ -446,6 +706,15 @@ interface Generation {
    */
   reaped: boolean;
   exitCode: number | null;
+  /**
+   * Freeze row 18's drain for THIS generation's child.
+   *
+   * Generation-scoped like every other per-child fact here: a host-scoped counter would
+   * accumulate across replacements and answer *"has any worker ever spewed"*, which is not a
+   * question anyone asks and which would make a replaced worker's silence indistinguishable
+   * from its predecessor's noise.
+   */
+  readonly stderr: StderrDrain;
 }
 
 interface Waiter {
@@ -470,6 +739,7 @@ export class BrokerWorkerHost implements WorkerHost {
   constructor(config: WorkerHostConfig, deps: WorkerHostDependencies) {
     this.config = config;
     this.deps = deps;
+    this.effectiveProvider = config.executionProvider;
   }
 
   /* ----------------------------------------------------------------------- */
@@ -516,6 +786,175 @@ export class BrokerWorkerHost implements WorkerHost {
     return g === null || g.state !== 'ready' ? null : g.runtimeFacts;
   }
 
+  /**
+   * Freeze row 18's live counters for the current generation's worker.
+   *
+   * **Not gated on `state === 'ready'`, unlike its neighbours above, and the difference is the
+   * point.** Those answer *"what is this worker serving?"*, which is meaningless before READY.
+   * This answers *"how much has this child written to a pipe nobody reads?"* — and the
+   * interesting window is precisely the one before READY, when a worker is loading a model and
+   * a native layer is most likely to be noisy. Gating it would blind the accessor to the
+   * condition it exists to observe.
+   *
+   * `null` only when no generation exists at all. A dead generation still reports: its count
+   * is a fact about what happened, and the matching `worker_stderr` diagnostic carries it past
+   * replacement.
+   */
+  stderrCounters(): StderrCounters | null {
+    const g = this.generationState;
+    return g === null ? null : g.stderr.snapshot();
+  }
+
+  /* ----------------------------------------------------------------------- */
+  /* Last-known facts — what OUTLIVES the generation that produced them        */
+  /* ----------------------------------------------------------------------- */
+
+  /**
+   * The four accessors below answer *"what did the last worker do?"*, where every accessor
+   * above answers *"what is the current worker doing?"*, and the difference is the whole
+   * reason they exist.
+   *
+   * `diagnostics.ts` writes a record whose warrant (§13.1a(J)) is the case where the
+   * supervisor is **already gone** — the worker died, the generation was replaced, or §4.9
+   * idle-exited the tree. Every accessor above returns `null` in exactly that case:
+   * `executionProfile()` and `runtimeFacts()` gate on `state === 'ready'`, and
+   * {@link stderrCounters} and {@link generation} gate on a generation existing at all. A
+   * record built from those would be blank at precisely the moment it is read, which is a
+   * diagnostics file that reports nothing about the only situation it was written for.
+   *
+   * They are **never cleared**. A replacement overwrites them with its own facts; a death
+   * leaves the dead generation's, which is the fact worth keeping. Host-scoped rather than
+   * generation-scoped is therefore deliberate here and NOT a departure from
+   * {@link Generation.requestedBinding}'s reasoning — that value is compared against a live
+   * frame, where using a host-scoped value would answer a question about the host instead of
+   * about the worker. These are not compared against anything; they are reported.
+   */
+  private lastBinding: string | null = null;
+  private lastLogicalProcessors: number | null = null;
+  private lastExit: number | null = null;
+  private lastStderr: StderrCounters | null = null;
+
+  /**
+   * The provider the **next** start will request — one source of truth for what gets launched.
+   *
+   * Initialized from {@link WorkerHostConfig.executionProvider} and changed only by
+   * {@link blockGpuProfile}. It is mutable state on the host rather than a parameter threaded
+   * through `ensureStarted`, and that is the point: `startGeneration` is reached by **two**
+   * callers — the supervisor's replacement gate and `dispatch`'s own `ensureStarted` — and a
+   * parameter would leave the second one launching `config.executionProvider` after the gate
+   * had decided otherwise. That is not hypothetical: a dispatch racing `reapAndReplace` would
+   * start a GPU worker behind a posture the supervisor had just latched shut.
+   *
+   * The same discipline `runSupervisor` states at its posture gate, one level down: *"two
+   * readings can disagree only in the direction that matters — a gate that evaluated `webgpu`
+   * and a host that launched something else."*
+   */
+  private effectiveProvider: ExecutionProvider;
+
+  /** `<provider>/<dtype>` as the last accepted READY resolved it. */
+  lastReadyBinding(): string | null {
+    return this.lastBinding;
+  }
+
+  /**
+   * The provider the next start will request (§4.10, §4.11.6).
+   *
+   * Read by the supervisor's replacement gate to decide whether the worker that just died was
+   * a GPU worker. It reports the host's **live** intent, not its construction-time config, so
+   * a gate that already latched CPU sees CPU and cannot re-enter the GPU branch.
+   */
+  executionProvider(): ExecutionProvider {
+    return this.effectiveProvider;
+  }
+
+  /**
+   * §4.10 / §4.11.6: this host may not launch a GPU binding again — subsequent starts use CPU.
+   *
+   * Idempotent, and one-way by construction: nothing restores `webgpu`. §4.10 requires that
+   * *"subsequent automatic starts remain CPU until the existing explicit user/operator posture
+   * reset"*, and the reset is a **new** supervisor reading a fresh `R/generations` — not a
+   * method on a live host. Offering an unblock here would be a second, in-process route to a
+   * GPU start that no durable record gates.
+   *
+   * A host constructed for CPU is unaffected; calling this on one is a no-op rather than an
+   * error, because the caller's question is "may GPU be used" and the answer is already no.
+   */
+  blockGpuProfile(): void {
+    this.effectiveProvider = 'cpu';
+  }
+
+  /**
+   * Read process liveness until it **settles**, or until the verification bound expires.
+   *
+   * Returns `'alive'` or `'dead'` as soon as either is read; `'unanswerable'` only when the
+   * bound expires with the question still unanswered; `null` when the backend reports a hard
+   * failure, which {@link CustodyBackend.isProcessAlive} defines as *"an identity this backend
+   * cannot interpret at all"* — not a transient, so it is not retried.
+   *
+   * **Why a loop rather than a reading.** `unanswerable` has two populations with opposite
+   * remedies, and one reading cannot tell them apart:
+   *
+   * - **Transient** — the subject was just terminated and this process still holds a handle,
+   *   so `OpenProcess` succeeds on a dying process and the two liveness APIs disagree. B2
+   *   measured ~29 ms / four readings for this (evidence §B2, `2026-09-04a`). It clears itself.
+   * - **Standing** — `ERROR_ACCESS_DENIED` or an identity this account cannot open. It does
+   *   not clear, and DD-10 correctly refuses the replacement.
+   *
+   * Waiting is what discriminates them, and §4.11.3 says to wait: *"never collapse uncertainty
+   * into death."* The bound is {@link TREE_DEATH_VERIFICATION_MS}, the same figure the tree's
+   * own death verification uses, because it answers the same question about the same
+   * population — and it is consumed **only** while the answer is genuinely unavailable, since
+   * both settled values return on the first reading that produces them.
+   *
+   * **At least one reading always happens**, even at a zero bound. A deadline check placed
+   * before the first call would let a short bound return `unanswerable` having never asked —
+   * §13.5.2's *a check that never ran is not a negative result*, in its most literal form.
+   */
+  private async settledLiveness(
+    identity: ProcessIdentity,
+  ): Promise<ProcessLiveness | null> {
+    const boundMs = this.config.livenessVerificationMs ?? TREE_DEATH_VERIFICATION_MS;
+    const deadline = this.deps.nowMs() + boundMs;
+    for (;;) {
+      const reading = await this.deps.custody.isProcessAlive(identity);
+      if (!reading.ok) return null;
+      if (reading.value !== 'unanswerable') return reading.value;
+      if (this.deps.nowMs() >= deadline) return 'unanswerable';
+      // **This timer is NOT unref'd, and the neighbouring ones are — the difference is load
+      // bearing.** `killChild`'s grace timer races `child.exited`, so that promise settles
+      // whichever side wins and unref'ing it only declines to hold the process open for a
+      // deadline it does not need. This timer is the **sole** resolution path for its promise:
+      // unref'd, nothing keeps the loop alive to fire it, the await never returns, and the
+      // caller hangs rather than reaching its own deadline. Found exactly that way — the
+      // liveness arms hung while every other arm passed, and a per-test timeout could not
+      // interrupt a promise that simply never settled.
+      await new Promise<void>((resolve) => { setTimeout(resolve, TREE_DEATH_VERIFICATION_POLL_MS); });
+    }
+  }
+
+  /** Freeze row 4's post-load parity fact from the last accepted READY. */
+  lastReadyLogicalProcessors(): number | null {
+    return this.lastLogicalProcessors;
+  }
+
+  /** The last observed child exit code, or `null` if no generation has exited. */
+  lastExitCode(): number | null {
+    return this.lastExit;
+  }
+
+  /**
+   * The last **settled** stderr counters — the value the `worker_stderr` diagnostic carried.
+   *
+   * Settled rather than live, because a count snapshotted at exit *"is sometimes short — a
+   * diagnostic whose value cannot be trusted is worse than none, because it reads exactly
+   * like a true one"* ({@link StderrDrain.settled}). Falls back to the current generation's
+   * live snapshot when nothing has exited yet, so a supervisor that has never lost a worker
+   * still reports the number rather than a null.
+   */
+  lastStderrCounters(): StderrCounters | null {
+    return this.lastStderr ?? this.stderrCounters();
+  }
+
   /* ----------------------------------------------------------------------- */
   /* §4.8 step 5 — started EAGERLY by the supervisor; converges on one start   */
   /* ----------------------------------------------------------------------- */
@@ -549,11 +988,34 @@ export class BrokerWorkerHost implements WorkerHost {
   }
 
   private async startGeneration(): Promise<void> {
+    // ---- B1: resolve the requested binding ONCE, from the one table --------------------
+    //
+    // Before the spawn, and before anything is created that would need unwinding: a provider
+    // with no unique tabled binding is a configuration this build cannot serve, and refusing
+    // here costs no process. `bindingForProvider` returns `null` rather than a first match,
+    // so a future table with two dtypes for one provider stops here instead of silently
+    // picking one (see its note in `execution-profile.ts`).
+    // **`effectiveProvider`, not `config.executionProvider`** — see {@link effectiveProvider}.
+    // The config value is what this host was *constructed* for; after §4.10's replacement gate
+    // latches the GPU posture shut, the two differ, and launching the config value would be the
+    // silence §4.11.6 exists to prevent.
+    const provider = this.effectiveProvider;
+    const requested = bindingForProvider(provider);
+    if (requested === null) {
+      throw new Error(`no unique profile binding for provider ${provider}`);
+    }
+
     const spec = buildBrokerLaunchSpec({
       scriptPath: this.config.workerEntry,
       workingDirectory: this.config.workingDirectory,
       cacheRoot: this.config.cacheRoot,
       interpreterPath: this.config.interpreterPath,
+      // **The channel `launch.ts` already had, used rather than a sixth supervisor flag.**
+      // §7.2b requires the five supervisor flags preserved; `scriptArgs` is appended after
+      // the script path (`launch.ts` `buildBrokerLaunchSpec`), so it lands on the *worker's*
+      // argv and never touches the interpreter's flags or the supervisor's contract. The
+      // environment is untouched: the six-key allowlist is unchanged and carries no profile.
+      scriptArgs: [WORKER_PROFILE_FLAG, formatProfileBinding(requested)],
     });
     if (!spec.ok) throw new Error(`worker launch spec: ${spec.reason}`);
 
@@ -574,6 +1036,17 @@ export class BrokerWorkerHost implements WorkerHost {
     const spawn = this.deps.spawn ?? defaultSpawn;
     const child = spawn({ commandLine: argv, cwd: this.config.workingDirectory, env });
     this.emit('worker_spawned', `pid=${child.pid}`);
+
+    // ---- freeze row 18: start draining stderr IMMEDIATELY -------------------------------
+    //
+    // **Before adoption, before the identity read, before `go`** — because the child can
+    // write to stderr from its first instruction, and every step between here and the release
+    // gate is an `await`. A drain attached after them would leave the pipe unread across the
+    // whole custody handshake, which is exactly the window in which a native layer that fails
+    // to load prints hardest. Attaching here also means the counter covers the model load,
+    // where `stderrCounters()` is most worth reading.
+    const stderr = new StderrDrain(child.stderr);
+    stderr.start();
 
     // The identity is captured **eagerly, on the happy path**, because the paths that need it
     // are the ones where the process is already dying: a `readProcessIdentity` issued after a
@@ -627,9 +1100,29 @@ export class BrokerWorkerHost implements WorkerHost {
         this.emit('worker_death_unverified', 'no process identity to verify against');
         return;
       }
-      const alive = await this.deps.custody.isProcessAlive(workerIdentity);
-      if (!alive.ok) this.emit('worker_death_unverified', `liveness unreadable: ${alive.failure.reason}`);
-      else if (alive.value) this.emit('worker_death_unverified', 'process still alive after kill');
+      // **Three-valued, and the third value is the one this call exists to respect.**
+      // `isProcessAlive` used to answer a boolean, and `ERROR_ACCESS_DENIED` — a *live*
+      // process this account may not open — arrived here as `false` and was emitted as
+      // `worker_terminated … verified dead`. That is a claim of verified death about a
+      // process whose liveness was never read, on the path whose next act is a replacement
+      // start; §4.11.3 forbids exactly that ("never collapse uncertainty into death").
+      // `unanswerable` is therefore routed with the failure case, not with `dead`.
+      //
+      // **And it is RETRIED to a deadline rather than read once — B2's finding.** A single
+      // reading taken immediately after a kill is systematically wrong in the *safe-looking*
+      // direction: this process still holds a handle to the subject, so `OpenProcess`
+      // succeeds while the kernel is mid-teardown and `livenessByHandle`'s two APIs disagree
+      // (`adapter-win32.ts:740-748`). B2 measured that transient at **~29 ms, four readings**
+      // after `TerminateJobObject` (evidence §B2, run `2026-09-04a`, `c0-control`), and its
+      // harness had taken the first reading as terminal. Here that would emit
+      // `worker_death_unverified` about a worker that *did* die — and DD-10 makes an
+      // unverified death refuse the replacement, so a correct kill would cost the account its
+      // embedding until an outside repair. Three-valued liveness exists so uncertainty can be
+      // waited out; reading it once discards the third value's whole purpose.
+      const alive = await this.settledLiveness(workerIdentity);
+      if (alive === null) this.emit('worker_death_unverified', 'liveness unreadable');
+      else if (alive === 'alive') this.emit('worker_death_unverified', 'process still alive after kill');
+      else if (alive === 'unanswerable') this.emit('worker_death_unverified', 'liveness unanswerable after kill');
       else this.emit('worker_terminated', `nesting failure: ${child.pid} verified dead`);
     };
 
@@ -662,6 +1155,7 @@ export class BrokerWorkerHost implements WorkerHost {
 
     const generation: Generation = {
       id, child, custody,
+      requestedBinding: requested,
       channel: new FramedChannel('response', source, sink, {
         // **Generation-scoped, like every other callback here.** `onClose`, `onFatal` and the
         // exit handler all pass their source generation; `onFrame` alone did not, so
@@ -683,17 +1177,29 @@ export class BrokerWorkerHost implements WorkerHost {
       }),
       profile: null, canonicalProfile: null, runtimeFacts: null,
       state: 'starting', dead: false, reaped: false, exitCode: null,
+      stderr,
     };
     this.generationState = generation;
     source.start();
 
-    void child.exited.then((code) => {
+    void child.exited.then(async (code) => {
       generation.exitCode = code;
+      // Host-scoped, so the fact outlives the generation — see {@link lastExitCode}. Set
+      // beside the generation-scoped field rather than in `onWorkerGone`, because that method
+      // is also reached by a framing fatal and a channel close, where no exit code exists yet.
+      this.lastExit = code;
       // The diagnostic is unconditional — it is a fact about THIS child whichever generation
       // is current, and row 16's class assertion reads it. Only the waiter-resolving call
       // below is generation-scoped.
       this.emit('worker_exited', `code=${code}`);
       this.onWorkerGone(exitClassDetail(code), generation);
+
+      // Freeze row 18's fact, emitted AFTER the remedy has been notified. §4.10's replacement
+      // path must not wait behind a diagnostic; `settled()` then waits for chunks still in
+      // flight, which is what makes this number true rather than a racy undercount.
+      const counters = await generation.stderr.settled();
+      this.lastStderr = counters;
+      this.emit('worker_stderr', `bytes=${counters.bytes} overflow=${counters.overflow}`);
     });
 
     await generation.channel.send(encodeRequestFrameFor(encodeWorkerRelease(id)));
@@ -820,10 +1326,46 @@ export class BrokerWorkerHost implements WorkerHost {
         this.onWorkerGone('worker emitted an invalid READY frame');
         return;
       }
+
+      // **B1's cross-check: the worker must be the worker we asked for.**
+      //
+      // A launch argument is a *request*, and §4.11.2's rule that "a setter's return value is
+      // not evidence" is the same discipline one layer up: passing `--profile webgpu/fp16` on
+      // an argv establishes what was asked, never what loaded. Between the two sit a worker
+      // build that ignores the flag, a provider `auto`-fallback, and a stale entry path — and
+      // every one of them ends with a live worker publishing a profile the supervisor then
+      // advertises and the client then matches against its own. The failure is silent by
+      // construction: the client compares the *worker's* core to its own, so a GPU request
+      // served by a CPU worker matches perfectly and mislabels every vector it produces.
+      //
+      // The worker asserts its own `activeDevice` against the same requested device, and that
+      // is a different check from this one rather than a duplicate: that one catches a
+      // provider that fell back, this one catches a worker that never received, parsed, or
+      // honoured the request at all — including one that never reached the assertion.
+      //
+      // Fails closed through the READY path already built for it: rejecting here makes
+      // `awaitReady` reject, which makes `startGeneration` kill the child by handle, verify
+      // the death, dispose the inner job and install no generation (§4.11.1a step 10). No
+      // model work starts, and no partially-trusted worker survives.
+      const reported = readyBinding(facts);
+      if (!profileBindingsEqual(reported, generation.requestedBinding)) {
+        this.emit('worker_binding_mismatch',
+          `requested=${formatProfileBinding(generation.requestedBinding)} `
+          + `reported=${formatProfileBinding(reported)}`);
+        this.onWorkerGone('worker reported a profile binding it was not launched with');
+        return;
+      }
+
       generation.profile = facts.executionProfile;
       generation.canonicalProfile = facts.canonicalProfile;
       generation.runtimeFacts = facts.runtimeFacts;
       generation.state = 'ready';
+      // Host-scoped copies, so the two facts `diagnostics.ts` records outlive this generation
+      // — see {@link lastReadyBinding}. Set AFTER the binding cross-check above, never before:
+      // a READY that reported a binding it was not launched with is refused, and recording it
+      // here would put a refused worker's binding into the record as though it had served.
+      this.lastBinding = formatProfileBinding(reported);
+      this.lastLogicalProcessors = facts.runtimeFacts.hostLogicalProcessors;
       this.emit('worker_ready', `generation=${generation.id}`);
       this.readyResolve?.();
       this.readyResolve = null; this.readyReject = null;
@@ -992,6 +1534,17 @@ export class BrokerWorkerHost implements WorkerHost {
       // The worker does not act on `serviceClass`; class-aware scheduling is the
       // supervisor's queue (§5), which has already selected this dispatch.
       serviceClass: 'foreground',
+      // **The inner hop's own budget, deliberately a fixed value and NOT §4.5's ceiling.**
+      // Until Stage B this literal happened to equal `MAX_BUDGET_MS`, so it read as "the most
+      // the wire allows"; raising that ceiling to 120,000 separated the two and the reading
+      // has to be stated rather than inferred. This is the supervisor→worker deadline for
+      // **one chunk**, and §5's queue dispatches at most `QUEUE_CHUNK_ITEMS` (32) items per
+      // chunk — B5 measured 32 × 2,048 characters at ~9,062 ms median on CPU/q8, so 60,000
+      // carries ~6.6× headroom over the worst input a chunk can hold. The caller's real
+      // deadline is the queue's `expiresAt`, derived from the *client's* budget; this bound
+      // exists so a wedged worker cannot hold a dispatch open forever. Reviewed at Stage B
+      // and left unchanged: no measurement warrants moving it, and moving it would change a
+      // behaviour the ceiling decision did not reach. Rev 44 owns whether it becomes derived.
       remainingBudgetMs: 60_000,
       // §4.5 relocates truncation to the CLIENT. The supervisor is the worker's client on
       // this boundary, so an over-length item is truncated here rather than rejected by the

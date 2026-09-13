@@ -71,9 +71,19 @@
  * `src/types.ts`, so this module's import closure stays inside the broker area.
  */
 
-import type { AvailabilitySeam } from './availability.js';
-import { newCallEvents, type BrokerClient, type CallEvents } from './client.js';
-import type { ComparedCore } from './execution-profile.js';
+import {
+  BrokerRealmMirror,
+  type AvailabilitySeam,
+  type RealmAvailabilityHooks,
+} from './availability.js';
+import {
+  newCallAttribution,
+  newCallEvents,
+  type BrokerClient,
+  type CallAttribution,
+  type CallEvents,
+} from './client.js';
+import type { BindingId, ComparedCore } from './execution-profile.js';
 import { MAX_BATCH_ITEMS, type ServiceClass } from './protocol.js';
 
 /* ------------------------------------------------------------------------- */
@@ -103,12 +113,87 @@ export interface BrokerProviderSurface {
 }
 
 /* ------------------------------------------------------------------------- */
+/* Attribution — §13.1a(I), additive to the surface above                     */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * A vector and the binding that produced it.
+ *
+ * ## Additive, because the surface above may not change
+ *
+ * §13.1a(I) requires new writes to record the profile a vector was produced under, and B5 (c)
+ * makes that a live question rather than a constant: after §4.10's latch the same provider
+ * instance returns vectors from `cpu/q8` where it previously returned `webgpu/fp16`. But
+ * `EmbeddingProvider` is declared in `src/types.ts`, which §7.2a puts out of scope, and
+ * {@link BrokerProviderSurface} is asserted against that declaration by
+ * `embedding-broker-producer-census`. So the attribution cannot ride on the existing return
+ * types; it is a **parallel entry point**, and the plain methods delegate to it so there is
+ * one implementation and the two cannot drift.
+ *
+ * ## `binding` is null exactly when `vector` is null
+ *
+ * An all-null result is the broker's failure shape (§4.6), and a failure produced no vector
+ * under any binding. Reporting the connection's binding there would attribute a vector that
+ * does not exist — and a caller filtering on `binding !== null` would then persist a null.
+ */
+export interface AttributedVector {
+  readonly vector: Float32Array | null;
+  readonly binding: BindingId | null;
+}
+
+/**
+ * A batch's vectors with the binding each was produced under — same length as `vectors`,
+ * positionally aligned.
+ *
+ * **Per item rather than per call, and the >128 partition is why.** One
+ * `embedDocumentBatch` above {@link MAX_BATCH_ITEMS} issues ⌈n/128⌉ wire requests, and a
+ * §4.10 latch between two of them is exactly the case this whole change exists for — so the
+ * chunks can genuinely disagree. A single per-call binding would have to either lie about one
+ * chunk or report null for a batch that produced vectors. Attributing each chunk's items to
+ * that chunk's binding costs one `map` and cannot be wrong.
+ *
+ * The partition branch is unreachable from today's producers (all clamp at 128 — measured, see
+ * {@link BrokerEmbeddingProvider.embedDocumentBatch}), which is the same reason it had to be
+ * built correctly now: it exists so Phase-D wiring can exceed 128.
+ */
+export interface AttributedVectors {
+  readonly vectors: readonly (Float32Array | null)[];
+  readonly bindings: readonly (BindingId | null)[];
+}
+
+/** Pair each vector with the binding its wire request was issued under. See {@link AttributedVector}. */
+function attribute(
+  vectors: readonly (Float32Array | null)[],
+  attribution: CallAttribution,
+): (BindingId | null)[] {
+  return vectors.map((vector) => (vector === null ? null : attribution.binding));
+}
+
+/* ------------------------------------------------------------------------- */
 /* The façade                                                                 */
 /* ------------------------------------------------------------------------- */
 
 export class BrokerEmbeddingProvider implements BrokerProviderSurface {
   private readonly client: BrokerClient;
-  private readonly availability: AvailabilitySeam;
+
+  /**
+   * The host-realm mirror this façade reports **settled success** to (CP-063 B3).
+   *
+   * This field replaces Stage A's `availability: AvailabilitySeam`, which was assigned in the
+   * constructor and never read — the *"false responsibility"* §6's non-gating hygiene item
+   * requires be made real or removed. It is now real and it is read on every successful call.
+   *
+   * The failure direction does **not** flow through here: the mirror subscribes to the seam
+   * itself, so failures reach the realm without the façade mediating them. Only recovery
+   * needs the façade, because the seam carries no success events by construction (§9.1
+   * item 20: *"successful embeddings emit no availability event"*).
+   *
+   * `null` leaves the broker realm-silent — Stage-A behaviour exactly, and the state every
+   * non-B3 test constructs, so wiring the mirror cannot perturb suites that never asked for
+   * it. Production selection of a non-`null` mirror is Phase-D caller wiring, which §7.2b
+   * excludes from Stage B.
+   */
+  private readonly realm: BrokerRealmMirror | null;
 
   /**
    * The one bit §4.5 requires, carried by the instance.
@@ -119,24 +204,68 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
   readonly serviceClass: ServiceClass;
 
   /**
-   * Reported from the profile the client will *require*, not from a peer's answer.
+   * Reported from the profile the client was **constructed** against, not from a peer's answer.
    *
    * `EmbeddingProvider` exposes `dimensions` and `modelId` synchronously, before any
-   * connection exists, so they cannot be read from a live worker. Reporting the expected
-   * compared core is honest rather than a guess: §4.4 makes the client refuse any peer whose
-   * `executionProfile` is not exact-equal, so a vector this façade returns was produced under
-   * exactly this profile or was never returned at all.
+   * connection exists, so they cannot be read from a live worker — and being `readonly`, they
+   * cannot track a broker that changes binding underneath them either.
+   *
+   * **They do not have to, and B5 (c) is what makes that a guarantee rather than a hope.**
+   * Stage A's warrant was *"§4.4 makes the client refuse any peer whose `executionProfile` is
+   * not exact-equal"*; that is no longer literally true, so the warrant is now the shape of
+   * the follow guard: `model` and `dimensions` are fields a *binding* does not determine, so
+   * `profileFollowVerdict` puts them in the residue it requires to be exact-equal, and refuses
+   * outright any peer that shares this client's binding without matching the whole core. A
+   * followed binding therefore agrees with these two fields by construction. Had the guard
+   * exempted them, these `readonly` fields would have become false the moment a broker latched
+   * — which is the concrete reason the residue is defined by exclusion rather than by listing
+   * what must match.
+   *
+   * What this pair must **not** be read as is the binding. That changes, and it is published
+   * by {@link BrokerEmbeddingProvider.servedBinding}.
    */
   readonly dimensions: number;
   readonly modelId: string;
 
-  constructor(client: BrokerClient, serviceClass: ServiceClass, availability: AvailabilitySeam) {
+  constructor(client: BrokerClient, serviceClass: ServiceClass, realm: BrokerRealmMirror | null = null) {
     this.client = client;
     this.serviceClass = serviceClass;
-    this.availability = availability;
+    this.realm = realm;
     const profile: ComparedCore = client.expectedProfile();
     this.dimensions = profile.dimensions;
     this.modelId = profile.model;
+  }
+
+  /**
+   * The binding the broker is currently serving this façade, or `null` before the first
+   * connection is adopted.
+   *
+   * A method rather than a `readonly` field, and that is the substance of it: `dimensions` and
+   * `modelId` are fixed at construction because the follow guard guarantees they cannot move,
+   * and the binding is the thing that *does* move. Publishing it through the same immutable
+   * shape would have been the quiet lie this change exists to remove.
+   *
+   * For recording which binding produced a **particular** vector, use the attributed calls
+   * rather than reading this afterwards — see {@link AttributedVector}.
+   */
+  servedBinding(): BindingId | null {
+    return this.client.servedBinding();
+  }
+
+  /**
+   * Report recovery when the broker actually produced a vector.
+   *
+   * **The discrimination is "a vector came back", not "the call returned".** An all-null
+   * result is the broker's failure shape (§4.6, all-or-none per request), and the empty batch
+   * writes no wire request at all — neither is evidence the service recovered, and treating
+   * either as recovery would clear a live condition while embeddings were still unavailable,
+   * and would now also dispatch a false recovery notice.
+   */
+  private settled(vectors: readonly (Float32Array | null)[]): void {
+    if (this.realm === null) return;
+    for (const vector of vectors) {
+      if (vector !== null) { this.realm.recordSuccess(); return; }
+    }
   }
 
   async embedQuery(text: string): Promise<Float32Array | null> {
@@ -145,10 +274,27 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
       texts: [text],
       serviceClass: this.serviceClass,
     });
+    this.settled(result);
     return result[0] ?? null;
   }
 
   async embedDocument(text: string): Promise<Float32Array | null> {
+    return (await this.embedDocumentAttributed(text)).vector;
+  }
+
+  /**
+   * {@link BrokerEmbeddingProvider.embedDocument}, with the binding that produced the vector.
+   *
+   * The plain method delegates here rather than the reverse, so the vector a caller persists
+   * and the binding it records beside it come from **one** call and cannot be a pair assembled
+   * from two.
+   *
+   * There is deliberately no `embedQueryAttributed`. §13.1a(I) is about what a *write* records,
+   * and a query vector is compared against stored vectors rather than stored; adding a
+   * symmetric method for a need nobody has would be a surface to maintain and a claim to
+   * verify for nothing. It is three lines if Phase D finds the need.
+   */
+  async embedDocumentAttributed(text: string): Promise<AttributedVector> {
     return this.embedOne(text, newCallEvents());
   }
 
@@ -159,22 +305,37 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
    * below reaches the scalar path for a trailing chunk of one, and that chunk is **not** its
    * own caller call — it is part of one `embedDocumentBatch`.
    */
-  private async embedOne(text: string, call: CallEvents): Promise<Float32Array | null> {
+  private async embedOne(text: string, call: CallEvents): Promise<AttributedVector> {
+    const attribution = newCallAttribution();
     const result = await this.client.embed({
       kind: 'document',
       texts: [text],
       serviceClass: this.serviceClass,
-    }, call);
-    return result[0] ?? null;
+    }, call, attribution);
+    this.settled(result);
+    const vector = result[0] ?? null;
+    return { vector, binding: vector === null ? null : attribution.binding };
   }
 
   async embedDocumentBatch(texts: string[]): Promise<(Float32Array | null)[]> {
+    return (await this.embedDocumentBatchAttributed(texts)).vectors as (Float32Array | null)[];
+  }
+
+  /**
+   * {@link BrokerEmbeddingProvider.embedDocumentBatch}, with each vector's binding.
+   *
+   * Holds the implementation; the plain method returns this one's `vectors`. Written that way
+   * round so the per-chunk attribution is produced by the same loop that produces the vectors
+   * — a second pass that re-derived bindings afterwards could not see which chunk an item came
+   * from, which is precisely the fact it needs.
+   */
+  async embedDocumentBatchAttributed(texts: string[]): Promise<AttributedVectors> {
     // Incumbent behaviour, preserved exactly (`write/embedding.ts:910-911`).
     //
     // The empty case is NOT a failure: there was nothing to embed, no wire request is
     // written, and **no availability event is emitted**. Emitting one here would report the
     // broker unavailable on a call that succeeded vacuously.
-    if (texts.length === 0) return [];
+    if (texts.length === 0) return { vectors: [], bindings: [] };
 
     // **ONE event budget for the whole caller call (§9.1 item 20, F-9).**
     //
@@ -189,17 +350,31 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
     // sees one event. Unreachable from today's producers (all ≤128, measured — see below),
     // which is precisely why it needed fixing now: the branch exists so Phase-D wiring can
     // exceed 128, and it diverged from item 20 exactly when Phase D would use it.
+    //
+    // Residual: `liveAwaiters > 0` is only a proxy for "a caller will emit." Across this shared
+    // budget's hypothetical >128 partition loop, a live partition whose latch was spent by an
+    // earlier partition suppresses the establishment emit and adds no event — intended at the
+    // caller-visible level, but proof that the proxy and latch are not identical. The harmful
+    // converse is deterministic: after one partition emits, a later foreground partition can
+    // abandon an establishment whose own independent budget then emits a second event. Every
+    // current producer remains ≤128, so this is recorded rather than widened into this repair.
     const call = newCallEvents();
 
     // Parity-critical: see the module note. A one-item batch is the scalar path.
-    if (texts.length === 1) return [await this.embedOne(texts[0]!, call)];
+    if (texts.length === 1) {
+      const one = await this.embedOne(texts[0]!, call);
+      return { vectors: [one.vector], bindings: [one.binding] };
+    }
 
     if (texts.length <= MAX_BATCH_ITEMS) {
-      return this.client.embed({
+      const attribution = newCallAttribution();
+      const embedded = await this.client.embed({
         kind: 'document_batch',
         texts,
         serviceClass: this.serviceClass,
-      }, call);
+      }, call, attribution);
+      this.settled(embedded);
+      return { vectors: embedded, bindings: attribute(embedded, attribution) };
     }
 
     // §4.5 bounds one `document_batch` request at 1-128 items, so an over-length caller batch
@@ -222,6 +397,11 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
     // branch is unreachable from production callers today and changes no current behaviour;
     // it exists so Phase-D wiring cannot reintroduce the dropped tail.
     const out: (Float32Array | null)[] = [];
+    // Positionally aligned with `out` by construction: both are pushed from the same chunk,
+    // in the same iteration, from the same result. Two arrays rather than one array of pairs
+    // because the caller-facing shape is `vectors`, and building pairs only to unzip them
+    // would make the aligned-length property depend on a second traversal.
+    const outBindings: (BindingId | null)[] = [];
     for (let start = 0; start < texts.length; start += MAX_BATCH_ITEMS) {
       const chunk = texts.slice(start, start + MAX_BATCH_ITEMS);
       // **A trailing chunk of exactly one takes the SCALAR path, and this is parity-critical.**
@@ -231,21 +411,41 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
       // as a one-item `document_batch` would return a different vector than SAMS produces
       // today. Each chunk is therefore embedded exactly as the incumbent embeds a batch of
       // that size.
-      const embedded = chunk.length === 1
-        ? [await this.embedOne(chunk[0]!, call)]
-        : await this.client.embed({
+      //
+      // The two branches each carry their OWN attribution, and an `if` says so rather than a
+      // ternary: `embedOne` opens its own {@link CallAttribution} internally, so a single
+      // outer record shared by both branches would be written by one and left null by the
+      // other — a trailing chunk of one silently unattributed while every other chunk was
+      // correct, which is the shape no length or alignment assertion can see.
+      let embedded: readonly (Float32Array | null)[];
+      let bindings: readonly (BindingId | null)[];
+      if (chunk.length === 1) {
+        const one = await this.embedOne(chunk[0]!, call);
+        embedded = [one.vector];
+        bindings = [one.binding];
+      } else {
+        const attribution = newCallAttribution();
+        embedded = await this.client.embed({
           kind: 'document_batch',
           texts: chunk,
           serviceClass: this.serviceClass,
-        }, call);
+        }, call, attribution);
+        bindings = attribute(embedded, attribution);
+      }
       // Results concatenate IN ORDER, and the total is same-length by construction: every
       // chunk returns exactly its own length (all-or-none per request, §4.6), and the chunks
       // partition the input. A failed chunk contributes nulls for its own items only — the
       // mixed array every SAMS call site already reads as FTS-only/pending per item — rather
       // than discarding successful work from the other chunks.
+      //
+      // Recovery is recorded per chunk rather than once over `out`: a partitioned call can
+      // span a broker recovering mid-flight, and the realm condition should end at the chunk
+      // that actually produced a vector, not at the end of a long batch.
+      this.settled(embedded);
       out.push(...embedded);
+      outBindings.push(...bindings);
     }
-    return out;
+    return { vectors: out, bindings: outBindings };
   }
 }
 
@@ -269,9 +469,21 @@ export interface BrokerProviderPair {
 export function createBrokerProviders(
   client: BrokerClient,
   availability: AvailabilitySeam,
+  realm: RealmAvailabilityHooks | null = null,
 ): BrokerProviderPair {
+  // **CP-063 B3 — ONE mirror per seam, shared by both façades.**
+  //
+  // Two mirrors over one seam would each open an episode for a single outage, so the first
+  // success would clear only its own and leave the realm unavailable with no producer left to
+  // clear it. Sharing one is the same reasoning that puts both façades on one client: the two
+  // service classes are two views of one broker, and its availability is a property of the
+  // broker, not of the class that happened to observe it.
+  //
+  // `realm === null` (the default) constructs no mirror and leaves the seam unbound —
+  // Stage-A behaviour, and what every test that is not about B3 gets.
+  const mirror = realm === null ? null : new BrokerRealmMirror(availability, realm);
   return {
-    foreground: new BrokerEmbeddingProvider(client, 'foreground', availability),
-    background: new BrokerEmbeddingProvider(client, 'background', availability),
+    foreground: new BrokerEmbeddingProvider(client, 'foreground', mirror),
+    background: new BrokerEmbeddingProvider(client, 'background', mirror),
   };
 }

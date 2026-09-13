@@ -46,6 +46,7 @@ import ts from 'typescript';
 
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+import { computeClosure, readFromDisk, type Closure, type SourceReader } from '../fixtures/import-closure.js';
 
 const PACKAGE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const BROKER = join(PACKAGE_ROOT, 'src', 'embedding', 'broker');
@@ -101,12 +102,28 @@ const HOST_ROOTS = [join(BROKER, 'worker-host.ts')] as const;
  */
 const ENTRY_ROOTS = [join(BROKER, 'supervisor-main.ts')] as const;
 
-/** §9.1 item 21 — the client path, exactly as the CP enumerates it. */
+/**
+ * §9.1 item 21 — the client path, exactly as the CP enumerates it, **plus the Phase-D
+ * production composition**.
+ *
+ * `production.ts` is not in the CP's Stage-A enumeration because it did not exist: every
+ * `BrokerClient` before Phase D pass 2 was constructed by a test. It belongs in this
+ * population for the same reason `supervisor-main.ts` was added to the supervisor's — the
+ * claim is about the client *path*, and the composition root is now part of it. It is also
+ * the one file on that path with a live temptation to reach for model code, because it
+ * resolves the model cache root and digests the model closure.
+ *
+ * It does both **without** importing the model owner: `resolveModelsRoot` moved to
+ * `constants.ts` in this pass precisely because `worker.ts` is a `FORBIDDEN_SOURCES` member,
+ * and `closureDigest` reads bytes with `node:fs` rather than loading anything. Rooting the
+ * walk here is what keeps that true under later edits rather than only today.
+ */
 const CLIENT_ROOTS = [
   join(BROKER, 'client.ts'),
   join(BROKER, 'provider.ts'),
   join(BROKER, 'execution-profile.ts'),
   join(BROKER, 'availability.ts'),
+  join(BROKER, 'production.ts'),
 ] as const;
 
 /**
@@ -122,12 +139,23 @@ const FORBIDDEN_PACKAGE_PREFIXES = ['onnxruntime-'] as const;
  * Forbidden **source files**, package-relative.
  *
  * `worker.ts` is here because it statically imports CP-062's `embedding-health.ts` and
- * `embedding-process-guard.ts` and dynamically resolves `write/embedding.ts`; a supervisor
- * or client that imported it would inherit that closure and fail both items. This is why
- * `recoverRequestId` lives in `protocol.ts` rather than in `worker.ts` (evidence §17.5).
+ * `embedding-process-guard.ts` and dynamically resolves `write/embedding-core.ts`; a
+ * supervisor or client that imported it would inherit that closure and fail both items. This
+ * is why `recoverRequestId` lives in `protocol.ts` rather than in `worker.ts` (evidence
+ * §17.5).
+ *
+ * **CP-063 Phase D adds `write/embedding-core.ts` rather than replacing `write/embedding.ts`,
+ * and the pair is deliberate.** The extraction moved the ORT-resident class into the core, so
+ * the core is now what carries model residency and is the one this list must name to keep
+ * item 7's claim true. `write/embedding.ts` stays forbidden anyway: it is host write-path
+ * code, item 21's client claim has always been that the client path does not reach it, and
+ * retaining the entry keeps that arm exactly as strong as it was. Dropping it because the
+ * model left would have quietly narrowed a passing assertion — the failure mode where a test
+ * keeps its name and loses its content.
  */
 const FORBIDDEN_SOURCES = [
   'src/write/embedding.ts',
+  'src/write/embedding-core.ts',
   'src/embedding/broker/worker.ts',
 ] as const;
 
@@ -145,116 +173,31 @@ function isForbiddenPackage(specifier: string): boolean {
 }
 
 /* ------------------------------------------------------------------------- */
-/* The static closure walker                                                  */
+/* The static closure walker — now shared                                     */
 /* ------------------------------------------------------------------------- */
 
 /**
- * Every module-specifier node this source resolves, via the TypeScript AST.
+ * The walker moved to `tests/fixtures/import-closure.ts` at CP-063 Phase D, unchanged.
  *
- * The same construction `tests/static/embedding-module-ownership.test.ts` uses, and for the
- * same reason its AUDIT R-07 note gives: a regex cannot *see* a computed or interpolated
- * specifier, so it fails silently on exactly the construct that could introduce the module
- * this census exists to exclude. An AST cannot resolve those either — nothing static can —
- * but it can detect their presence, which {@link Closure.unresolvable} turns into a hard
- * failure rather than an invisible gap.
+ * Phase D needed the identical instrument for a second population (the plugin entrypoint's
+ * load-time closure, `tests/static/embedding-host-purity.test.ts`). Importing it from this
+ * file would have re-registered every `describe` below inside that file's run — duplicate
+ * test names in a suite whose failing-name enumeration CP-063 reports against. Copying it
+ * would have left two instruments free to drift, so the calibration arms below would no
+ * longer be evidence about the walker the host arm actually uses.
+ *
+ * The calibration in this file is therefore doing MORE work than before, not less: it is now
+ * the shared instrument's calibration. `computeClosure`, `Closure` and `ClosureOptions`
+ * remain re-exported here so any existing reference to them by this module's name keeps
+ * resolving to the same function.
  */
-function specifierNodes(code: string, followDynamic = true): ts.Node[] {
-  const file = ts.createSourceFile('purity.ts', code, ts.ScriptTarget.Latest, true);
-  const nodes: ts.Node[] = [];
-  const visit = (node: ts.Node): void => {
-    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
-      nodes.push(node.moduleSpecifier);
-    } else if (ts.isCallExpression(node)) {
-      const callee = node.expression;
-      const dynamicImport = callee.kind === ts.SyntaxKind.ImportKeyword;
-      const cjsRequire = ts.isIdentifier(callee) && callee.text === 'require';
-      if (followDynamic && (dynamicImport || cjsRequire) && node.arguments.length > 0) {
-        nodes.push(node.arguments[0]!);
-      }
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(file);
-  return nodes;
-}
-
-export interface Closure {
-  /** Package-relative `.ts` paths reached, including the roots. */
-  readonly files: string[];
-  /** Bare package specifiers reached (not traversed further). */
-  readonly packages: string[];
-  /** Specifier expressions no static pass can resolve. Non-empty is a hard failure. */
-  readonly unresolvable: string[];
-}
-
-type SourceReader = (absolutePath: string) => string;
-
-const readFromDisk: SourceReader = (p) => readFileSync(p, 'utf8');
-
-/**
- * Transitive static import closure from `roots`.
- *
- * Relative specifiers are resolved with the `.js` → `.ts` mapping the source tree uses;
- * `node:` builtins are ignored; bare specifiers are **recorded and not traversed**, because
- * a package's own internals are outside SAMS's authorship and the property under test is
- * whether SAMS reaches the package at all.
- *
- * `read` is injected solely so a seeded control can alter one file's bytes and take the
- * identical path. Nothing on disk is modified.
- */
-export interface ClosureOptions {
-  /**
-   * Follow `import()` / `require()` edges as well as static ones. **Default `true`** — the
-   * behaviour every arm written before pass 10 relied on, preserved so this option cannot
-   * silently narrow an existing population.
-   *
-   * `false` gives the **load-time** closure: what a process pays merely for importing the
-   * roots. That distinction is the whole of item 21's client claim after §4.3's auto-start
-   * landed — `client.ts` names `./adapter-win32.js`, which `dlopen`s kernel32 at module
-   * scope, and the property that keeps an ordinary connect FFI-free is that the specifier is
-   * reached only from inside a dynamic import. A single-mode walker cannot express that: it
-   * either misses the edge entirely or cannot distinguish it from a static one.
-   */
-  readonly followDynamic?: boolean;
-}
-
-export function computeClosure(
-  roots: readonly string[],
-  read: SourceReader = readFromDisk,
-  options: ClosureOptions = {},
-): Closure {
-  const followDynamic = options.followDynamic ?? true;
-  const files = new Set<string>();
-  const packages = new Set<string>();
-  const unresolvable: string[] = [];
-  const queue = [...roots];
-
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    if (files.has(current)) continue;
-    files.add(current);
-
-    const source = read(current);
-    for (const node of specifierNodes(source, followDynamic)) {
-      if (!ts.isStringLiteralLike(node)) {
-        unresolvable.push(`${rel(current)}: ${node.getText()}`);
-        continue;
-      }
-      const specifier = node.text;
-      if (specifier.startsWith('node:') || specifier.startsWith('bun:')) continue;
-      if (!specifier.startsWith('.')) { packages.add(specifier); continue; }
-
-      const target = resolve(dirname(current), specifier).replace(/\.js$/u, '.ts');
-      // A relative specifier that does not resolve to a real file is itself a gap: it would
-      // silently prune a whole subtree from the closure. Recorded rather than skipped —
-      // §16.7's rule that a check which never ran is not a negative result.
-      if (!existsSync(target)) { unresolvable.push(`${rel(current)}: unresolved ${specifier}`); continue; }
-      queue.push(target);
-    }
-  }
-
-  return { files: [...files].map(rel).sort(), packages: [...packages].sort(), unresolvable };
-}
+export {
+  computeClosure,
+  readFromDisk,
+  type Closure,
+  type ClosureOptions,
+  type SourceReader,
+} from '../fixtures/import-closure.js';
 
 /** Every forbidden thing this closure reaches. Empty means the population is pure. */
 function violations(closure: Closure): string[] {
@@ -495,12 +438,51 @@ describe('CP-063 §9.1 items 7/21 — static import closure', () => {
     expect(withoutEdge.files).not.toContain('src/embedding/broker/adapter-win32.ts');
   });
 
-  test('item 20 — availability.ts reaches no CP-062 health singleton', () => {
-    // §7.2a: *"It imports no CP-062 health singleton."* Asserted on its own closure, because
-    // the strongest enforcement available is that the file imports nothing but a type.
+  /**
+   * **This assertion is REVERSED at Stage B, deliberately, and that is the finding.**
+   *
+   * Stage A asserted the opposite — §7.2a / §9.1 item 20: *"It imports no CP-062 health
+   * singleton"* — and the enforcement was that `availability.ts` imported nothing but a type.
+   * CP-063 Rev 43 §7.2b retires exactly that clause for B3, whose authorized row for this file
+   * is *"Bridge the complete broker-private reason vocabulary into B3's one live realm
+   * condition."* That condition **is** the health singleton, so reaching it is now the
+   * property, and the old assertion is updated rather than deleted so the change is visible.
+   *
+   * What did NOT change is what item 21 actually protects, and it is asserted here in both
+   * directions: the bridge must reach the health module and must still reach no model code,
+   * no `worker.ts`, and no realm guard — by module AND by symbol, since a re-export could
+   * reach `getEmbeddingRealmGuard` without naming its module in a resolvable specifier.
+   */
+  test('B3 — availability.ts reaches the health singleton, and still no model code or guard', () => {
     const closure = computeClosure([join(BROKER, 'availability.ts')]);
-    expect(closure.files).not.toContain(HEALTH_SOURCE);
+
+    // The bridge exists. Without this, every assertion below is satisfied by a file that
+    // simply does not bridge — which is precisely the Stage-A state B3 replaced.
+    expect(closure.files).toContain(HEALTH_SOURCE);
+
+    // The surviving prohibitions, unchanged.
+    expect(closure.unresolvable).toEqual([]);
     expect(violations(closure)).toEqual([]);
+    const factoryMentions = closure.files.filter(
+      (f) => readFileSync(join(PACKAGE_ROOT, f), 'utf8').includes(GUARD_FACTORY));
+    expect(factoryMentions).toEqual([]);
+  });
+
+  test('SEEDED CONTROL — the B3 bridge does not license model code into the client path', () => {
+    // The confusable negative for the arm above. Reaching `embedding-health.ts` is now
+    // permitted, so the risk is that `violations()` has quietly stopped discriminating on this
+    // closure — a walker that returned nothing would satisfy both the "no model code" and "no
+    // guard" halves while the bridge smuggled in ORT. Seed one forbidden import into the file
+    // the bridge legitimately reaches and require it to be caught THERE, not merely at a root.
+    const seed = (target: string, line: string): SourceReader => (p) =>
+      rel(p) === target ? `${line}\n${readFileSync(p, 'utf8')}` : readFileSync(p, 'utf8');
+
+    const seeded = computeClosure(
+      [join(BROKER, 'availability.ts')],
+      seed(HEALTH_SOURCE, "import '@huggingface/transformers';"),
+    );
+    expect(seeded.files).toContain(HEALTH_SOURCE);
+    expect(violations(seeded).length).toBeGreaterThan(0);
   });
 
   test('SEEDED CONTROL — one forbidden import in a real module fails both populations', () => {

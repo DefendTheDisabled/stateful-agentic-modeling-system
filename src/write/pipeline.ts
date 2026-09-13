@@ -10,8 +10,10 @@
  */
 
 import { Database } from 'bun:sqlite';
-import type { WriteInput, WriteOutput, EmbeddingProvider, SessionContext, EntryType, InjectionPriority } from '../types.js';
+import type { WriteInput, WriteOutput, EmbeddingProvider, SessionContext, EntryType, InjectionPriority, ExecutionBinding } from '../types.js';
 import { ENTRY_TYPES, assertActiveEntryType } from '../types.js';
+import { recordVectorAttribution } from '../core/schema.js';
+import { embedDocumentAttributed } from './embedding.js';
 import {
   DEFAULT_CONFIDENCE,
   STORAGE_STRENGTH_CAP,
@@ -149,8 +151,14 @@ export async function processWritePipeline(
 
   // ─── Step 9: Generate embedding (BEFORE transaction!) ─────────
   let embedding: Float32Array | null = null;
+  // CP-063 §13.1a (I): the binding travels WITH the vector from the one call that produced
+  // it. Sampling the provider afterwards would report the CURRENT connection, which a GPU→CPU
+  // latch can have moved since — that is precisely the attribution error the design forbids.
+  let embeddingBinding: ExecutionBinding | null = null;
   if (embeddingProvider) {
-    embedding = await embeddingProvider.embedDocument(input.content);
+    const attributed = await embedDocumentAttributed(embeddingProvider, input.content);
+    embedding = attributed.vector;
+    embeddingBinding = attributed.binding;
   }
 
   // ─── Step 10: AUDN similarity check (§4.3) ───────────────────
@@ -334,6 +342,10 @@ export async function processWritePipeline(
           `INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`,
           [newId, embedding]
         );
+        // CP-063 §13.1a (I): scalar path. Inside the same try as the vector insert, so a
+        // database without vec0 records no attribution either — attribution describes a
+        // vector, and there is no vector here to describe.
+        recordVectorAttribution(db, 'vec_state_entries', newId, embeddingBinding, 'scalar');
       } catch {
         // vec0 may not be available — proceed without
       }

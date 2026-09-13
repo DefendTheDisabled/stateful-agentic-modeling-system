@@ -40,7 +40,16 @@ import {
   UTILITY_PRIOR_MEAN,
   UTILITY_PRIOR_STRENGTH,
   PASSIVE_DECAY_INTERVAL,
+  DEFAULT_EMBEDDING_BROKER_ENABLED,
+  DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER,
+  DEFAULT_EMBEDDING_BROKER_IDLE_SHUTDOWN_MS,
+  EMBEDDING_BROKER_IDLE_SHUTDOWN_MAX_MS,
+  EMBEDDING_BROKER_IDLE_SHUTDOWN_MIN_MS,
 } from '../constants.js';
+// CP-063 Phase D: the broker's provider vocabulary and its ONE validator. This is a type plus
+// a pure function over two string literals — `execution-profile.ts` imports only node
+// builtins, so config resolution acquires no model code, no FFI and no broker runtime.
+import { parseExecutionProvider, type ExecutionProvider } from '../embedding/broker/execution-profile.js';
 
 // ─── SamsConfig Interface ────────────────────────────────────
 
@@ -90,6 +99,33 @@ export interface SamsConfig {
   session_search_max_results: number;
   /** Embedding inference device (default: 'auto' → WebGPU → DML/CUDA by platform → CPU) */
   embedding_device: EmbeddingDevice;
+  /**
+   * CP-063: run embedding compute in the out-of-process broker (default: true).
+   *
+   * `false` is §14.2's explicit rollback mode — the in-process provider, whose vectors are
+   * bitwise identical to the pre-CP-063 ones. `embedding_device` still governs that path;
+   * it does NOT reach the broker, which has its own two-member vocabulary below.
+   */
+  embedding_broker_enabled: boolean;
+  /**
+   * CP-063: the binding the broker expects and starts a supervisor for (default: 'webgpu').
+   *
+   * `cpu | webgpu` only — the two tabled `PROFILE_BINDINGS`. An unrecognised value falls back
+   * to the current value rather than being accepted, because a client that declares an
+   * untabled profile is refused by every peer (§4.4) and would degrade silently to all-null.
+   */
+  embedding_broker_execution_provider: ExecutionProvider;
+  /**
+   * CP-063: how long a broker supervisor stays resident with no accepted dispatch before it
+   * exits and releases the model (default: 300,000 ms).
+   *
+   * Carried onto the supervisor command line as the seventh flag, so a value outside
+   * `[EMBEDDING_BROKER_IDLE_SHUTDOWN_MIN_MS, EMBEDDING_BROKER_IDLE_SHUTDOWN_MAX_MS]` — or a
+   * fractional one — is clamped and rounded here rather than refused there. The parser owning
+   * the command line refuses both, and a refused command line is a supervisor that does not
+   * start; degrading a malformed `sams.json` to a working value is this layer's job.
+   */
+  embedding_broker_idle_shutdown_ms: number;
   /** Federation root path. String = path, null/false = disabled, undefined = use env/walk-up (CP-028) */
   federation_root: string | null | false | undefined;
   /** CP-027: Enable/disable automated backup (default: true) */
@@ -138,6 +174,9 @@ const CONFIG_DEFAULTS: SamsConfig = {
   file_search_max_results: 8,
   session_search_max_results: SESSION_SEARCH_MAX_RESULTS,
   embedding_device: DEFAULT_EMBEDDING_DEVICE,
+  embedding_broker_enabled: DEFAULT_EMBEDDING_BROKER_ENABLED,
+  embedding_broker_execution_provider: DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER,
+  embedding_broker_idle_shutdown_ms: DEFAULT_EMBEDDING_BROKER_IDLE_SHUTDOWN_MS,
   federation_root: undefined,
   backup_enabled: true,
   backup_session_interval: BACKUP_SESSION_INTERVAL,
@@ -191,6 +230,14 @@ const DEFAULT_SAMS_JSON = {
   // A non-empty array fully REPLACES the default set.
   sams_excluded_agents: [] as string[],
   injection_max_tokens: 25000,
+  // CP-063: embedding broker. Listed here — not only in CONFIG_DEFAULTS — so
+  // backfillConfigDefaults surfaces them in EXISTING sams.json files, exactly as
+  // CP-027's backup keys were: a knob nobody can see is a knob nobody can turn.
+  // These deliberately do NOT join CONFIG_PROJECT_META_KEYS, which CP-050 froze at
+  // twenty historical keys and a test pins at that count.
+  embedding_broker_enabled: true,
+  embedding_broker_execution_provider: 'webgpu',
+  embedding_broker_idle_shutdown_ms: 300_000,
   // Backup settings (CP-027)
   backup_enabled: true,
   backup_session_interval: 5,
@@ -366,6 +413,53 @@ function mergeEmbeddingDevice(base: EmbeddingDevice, override: unknown): Embeddi
   return base;
 }
 
+/**
+ * CP-063 — the broker's execution provider, validated by the broker's OWN parser.
+ *
+ * **Deliberately not modelled on {@link mergeEmbeddingDevice}.** That function checks against
+ * `VALID_EMBEDDING_DEVICES`, a five-member list; the broker accepts **two**. Copying the
+ * pattern against the wrong array is the concrete defect this avoids: `"dml"` would pass a
+ * device check, become a typed `ExecutionProvider` no branch matches, and produce a client
+ * whose declared compared core no peer can satisfy — a broker that connects and serves
+ * nothing, with no wrong vector and no obvious cause.
+ *
+ * {@link parseExecutionProvider} is the single source of that vocabulary. It does two checks,
+ * and the second earns its place: the union check rejects a typo, and a `bindingForProvider`
+ * check rejects a provider that is a valid member yet still has no unique tabled binding.
+ * Invalid input keeps the base value rather than throwing, matching every other merger here —
+ * a malformed sams.json degrades to defaults, it does not stop SAMS from starting.
+ */
+function mergeExecutionProvider(base: ExecutionProvider, override: unknown): ExecutionProvider {
+  if (typeof override !== 'string') return base;
+  return parseExecutionProvider(override) ?? base;
+}
+
+/**
+ * CP-063 — the broker's idle window, clamped **and rounded**.
+ *
+ * **Deliberately not plain {@link mergeNumber}**, which is the defect this avoids rather than a
+ * style preference. `mergeNumber` clamps but does not round, and this value is unlike every
+ * other number in this file: it is rendered onto a **command line** and parsed back by
+ * `parseSupervisorArguments`, which refuses a non-integer. A `sams.json` carrying
+ * `300000.5` would survive `mergeNumber` unchanged, render as `"300000.5"`, and be refused by
+ * the supervisor it was meant to configure — so the observable failure would be a broker that
+ * cannot start, from a config value that looked accepted.
+ *
+ * Rounding after clamping is safe because both bounds are integers, so the rounded result
+ * cannot leave the range it was just clamped into.
+ *
+ * The bounds themselves are pinned by test against the broker's own derived
+ * `SUPERVISOR_IDLE_SHUTDOWN_MIN_MS`/`MAX_MS`, so this layer cannot drift into accepting a value
+ * the parser refuses — which would reintroduce exactly the failure described above.
+ */
+function mergeIdleShutdownMs(base: number, override: unknown): number {
+  if (typeof override !== 'number' || !isFinite(override)) return base;
+  return Math.round(Math.min(
+    EMBEDDING_BROKER_IDLE_SHUTDOWN_MAX_MS,
+    Math.max(EMBEDDING_BROKER_IDLE_SHUTDOWN_MIN_MS, override),
+  ));
+}
+
 // ─── Config Resolution ──────────────────────────────────────
 
 /**
@@ -410,6 +504,12 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     file_search_max_results: mergeNumber(config.file_search_max_results, overrides.file_search_max_results, 1, 100),
     session_search_max_results: mergeNumber(config.session_search_max_results, overrides.session_search_max_results, 1, 100),
     embedding_device: mergeEmbeddingDevice(config.embedding_device, overrides.embedding_device),
+    // CP-063: broker selection and its binding
+    embedding_broker_enabled: mergeBoolean(config.embedding_broker_enabled, overrides.embedding_broker_enabled),
+    embedding_broker_execution_provider: mergeExecutionProvider(
+      config.embedding_broker_execution_provider, overrides.embedding_broker_execution_provider),
+    embedding_broker_idle_shutdown_ms: mergeIdleShutdownMs(
+      config.embedding_broker_idle_shutdown_ms, overrides.embedding_broker_idle_shutdown_ms),
     federation_root: mergeFederationRoot(config.federation_root, overrides.federation_root),
     // CP-027: Backup configuration
     backup_enabled: mergeBoolean(config.backup_enabled, overrides.backup_enabled),

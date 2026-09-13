@@ -61,7 +61,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -69,11 +69,14 @@ import { pathToFileURL } from 'node:url';
 import {
   createWindowsChannelAdapter,
   createWindowsCustodyBackend,
+  resolveSingletonNames,
 } from '../../src/embedding/broker/adapter-win32.js';
-import type { CustodyBackend, ProcessIdentity } from '../../src/embedding/broker/custody-backend.js';
+import * as w32 from '../../src/embedding/broker/ffi-win32.js';
+import type { CustodyBackend, ProcessIdentity, ProcessLiveness } from '../../src/embedding/broker/custody-backend.js';
 import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
 import { BrokerClient } from '../../src/embedding/broker/client.js';
 import {
+  BACKGROUND_CLIENT_WAIT_MS,
   CROSS_GENERATION_FAILURE_COOLDOWN_MS,
   CROSS_GENERATION_FAILURE_THRESHOLD,
   CROSS_GENERATION_FAILURE_WINDOW_MS,
@@ -108,6 +111,13 @@ import {
   writeToken,
   type GpuPosture,
 } from '../../src/embedding/broker/failure-record.js';
+import {
+  DIAGNOSTICS_COUNTER_KEYS,
+  DIAGNOSTICS_EVENT_CAPACITY,
+  initialDiagnostics,
+  readDiagnostics,
+  writeDiagnostics,
+} from '../../src/embedding/broker/diagnostics.js';
 import {
   encodeResponseFrame,
   FrameReader,
@@ -175,7 +185,16 @@ void _electionLockShapesAgree;
  * zero-vector fixture would be rejected by the real client and the failure would look like a
  * transport defect.
  */
-const PROFILE: ComparedCore = buildComparedCore({
+/**
+ * The JSON-safe half of the profile inputs, split out so a **child process** can rebuild the
+ * identical `ComparedCore` without the parent serializing a built object.
+ *
+ * `sessionOptions` is deliberately absent: it is a shared constant, and both sides import
+ * {@link RUNTIME_DEFAULT_SESSION_OPTIONS} rather than each carrying a copy that would have to
+ * change in two places. §4.4 refuses on any difference, so a drift here is a `refused_profile`
+ * with a null vector — never a wrong vector — but it would read as a broker defect.
+ */
+const PROFILE_INPUTS = {
   model: 'nomic-ai/nomic-embed-text-v1.5',
   modelArtifactManifest: 'sha256:aa',
   tokenizerArtifactManifest: 'sha256:bb',
@@ -186,11 +205,15 @@ const PROFILE: ComparedCore = buildComparedCore({
   dimensions: 768,
   dtype: 'q8',
   executionProvider: 'cpu',
-  sessionOptions: RUNTIME_DEFAULT_SESSION_OPTIONS,
   transformersVersion: '4.0.1',
   onnxruntimeVersion: '1.24.3',
   os: 'windows',
   arch: 'x64',
+} as const;
+
+const PROFILE: ComparedCore = buildComparedCore({
+  ...PROFILE_INPUTS,
+  sessionOptions: RUNTIME_DEFAULT_SESSION_OPTIONS,
 });
 
 /* ========================================================================= */
@@ -287,7 +310,14 @@ process.stdin.on('data', (chunk) => {
         status: 'ready',
         executionProfile: profile,
         canonicalProfile: ${JSON.stringify('__CANONICAL__')},
-        runtimeFacts: { nativeInferenceBuild: { resolution: 'manifest_resolved' } },
+        runtimeFacts: {
+          nativeInferenceBuild: { resolution: 'manifest_resolved' },
+          // B1: the host now validates this strictly as a positive integer. Read from the
+          // same environment key the real worker reads, rather than hardcoded, so this
+          // fixture cannot satisfy a check the production worker would fail. An absent key
+          // yields NaN and is rejected loudly, which is the correct failure here.
+          hostLogicalProcessors: Number(process.env.NUMBER_OF_PROCESSORS),
+        },
       };
       out(encodeResponseFrame(JSON.stringify(ready)));
       ev({ event: 'ready_written' });
@@ -371,7 +401,19 @@ process.stdin.on('data', (chunk) => {
   }
 });
 
-process.stdin.on('close', () => { process.exit(0); });
+// §4.9 step 2: \`host.stop()\` ends stdin and races the child's exit against a 2,000 ms timer
+// (\`worker-host.ts:1631\`). A worker that exits at once makes that race resolve in ~50 ms, which
+// collapses the retirement window to almost nothing. \`stophold.txt\` holds the exit so the
+// window is the one the bound actually permits — needed by the §4.9 census arms, whose whole
+// subject is what a client can do DURING a retirement.
+const stopHold = (() => {
+  try { return Number(fs.readFileSync(path.join(R, 'stophold.txt'), 'utf8').trim()); } catch { return 0; }
+})();
+process.stdin.on('close', () => {
+  ev({ event: 'stdin_closed', stopHold });
+  if (stopHold > 0) { setTimeout(() => { process.exit(0); }, stopHold); return; }
+  process.exit(0);
+});
 `;
 
 const GRANDCHILD_SOURCE = `
@@ -431,7 +473,11 @@ async function alive(pid: number): Promise<boolean> {
   const id = await custody.readProcessIdentity(pid);
   if (!id.ok) return false;
   const a = await custody.isProcessAlive(id.value);
-  return a.ok ? a.value : false;
+  // Three-valued since BF-1. `unanswerable` is deliberately NOT alive here: this predicate
+  // feeds `waitDead`, and treating an unreadable process as alive would hang every teardown.
+  // The strong direction — never reporting an unanswerable process DEAD — is asserted
+  // directly in the BF-1 arms rather than inferred from this convenience helper.
+  return a.ok ? a.value === 'alive' : false;
 }
 
 async function waitDead(pid: number, ms = 10_000): Promise<boolean> {
@@ -457,6 +503,8 @@ interface RigOptions {
   readonly custodyDeadlineMs?: number;
   readonly delayMs?: number;
   readonly failAt?: number;
+  /** How long the fixture worker holds its exit after stdin closes. See `stophold.txt`. */
+  readonly stopHoldMs?: number;
   /** Substituted for the real host, to observe the composition rather than the platform. */
   readonly workerOverride?: WorkerHost;
   /** §4.10's replacement bound, as the supervisor's count of start ATTEMPTS per episode. */
@@ -480,6 +528,7 @@ function scaffoldScenario(name: string, options: RigOptions): { dir: string; end
   writeFileSync(join(dir, 'profile.json'), JSON.stringify(PROFILE));
   if (options.delayMs !== undefined) writeFileSync(join(dir, 'delay.txt'), String(options.delayMs));
   if (options.failAt !== undefined) writeFileSync(join(dir, 'failat.txt'), String(options.failAt));
+  if (options.stopHoldMs !== undefined) writeFileSync(join(dir, 'stophold.txt'), String(options.stopHoldMs));
   writeFileSync(join(dir, 'grandchild.mjs'), GRANDCHILD_SOURCE);
 
   const protocolUrl = pathToFileURL(join(SRC, 'protocol.ts')).href;
@@ -509,6 +558,10 @@ async function makeRig(name: string, options: RigOptions): Promise<Rig> {
       workerEntry: join(dir, 'worker.mjs'),
       workingDirectory: join(dir, 'run'),
       cacheRoot: join(dir, 'cache'),
+      // B1: the binding this host requests of its worker. A `worker.mjs` fixture loads no
+      // model, so CPU is the honest declaration — and stating it is what keeps the host's
+      // argv and its READY cross-check about one requested binding rather than a default.
+      executionProvider: 'cpu',
       // Convention 1 — every Stage-A real-process child builds its environment here.
       environment: buildCurrentIsolatedChildEnvironment() as Record<string, string>,
       readyDeadlineMs: 30_000,
@@ -533,6 +586,7 @@ async function makeRig(name: string, options: RigOptions): Promise<Rig> {
       runtimeDirectory: dir,
       endpoint,
       buildIdentity: 'sams-test',
+      singletonScope: null,
       custodyDeadlineMs: options.custodyDeadlineMs,
       replacementBound: options.replacementBound,
     },
@@ -602,6 +656,42 @@ interface RunRigOptions extends RigOptions {
    */
   readonly electionLock?: SupervisorElectionLock;
   readonly teardownLockWaitMs?: number;
+  /**
+   * Stage-B seams for the **retirement handshake** (§4.9, lease-before-endpoint).
+   *
+   * Both exist so the *deferral* branch is reachable inside a test's patience. At production
+   * values one round costs 3 × 5,000 ms of lease waiting plus a 5,000-ms floor, and a branch
+   * that expensive to drive is a branch nothing asserts — the same argument
+   * `teardownLockWaitMs` already carries one line above.
+   */
+  readonly teardownLeaseAttempts?: number;
+  readonly retirementRetryMs?: number;
+  /** §4.4's admission bounds, so the cap-refusal branch is deterministic rather than raced. */
+  readonly maxPreHandshakeConnections?: number;
+  readonly handshakeDeadlineMs?: number;
+  /**
+   * Write `R/diagnostics` before `runSupervisor` starts, as the elector does at §4.11.5
+   * step 3½ — freeze row 5 lets only an elector under the lease CREATE the record, and
+   * `runSupervisor` only ever *claims* one.
+   *
+   * **Off by default, deliberately.** Turning it on for every rig would put an
+   * `atomicReplace` on the flush path of thirty-odd arms that say nothing about diagnostics,
+   * changing their I/O for no assertion. Where it is off, `claimDiagnostics` reports `absent`,
+   * `writer` stays null and every flush no-ops — which is the pre-existing behaviour those
+   * arms were written against.
+   */
+  readonly provisionDiagnostics?: boolean;
+  /** §7.2c's debounce window, shortened so the trailing write is observable inside an arm. */
+  readonly diagnosticsDebounceMs?: number;
+  /**
+   * §4.10's custody deadline, forwarded to the composition root by mid-window patch 2.
+   *
+   * The existing wedge arm (block B) drives this through {@link makeRig}, which assembles a
+   * `Supervisor` and host by hand and therefore has **no diagnostics writer at all** — so it
+   * is structurally incapable of observing that the custody deadline is recorded as a
+   * transition, in the way pass 11's hand-assembled rig was blind to the eager start.
+   */
+  readonly custodyDeadlineMs?: number;
 }
 
 interface RunRig {
@@ -641,6 +731,24 @@ function makeRunRig(name: string, options: RunRigOptions): RunRig {
     writeGenerations(dir, { ...initialGenerations(), gpuPosture: options.gpuPosture });
   }
 
+  // §4.11.5 step 3½, by the same standing-in logic as the posture write above: freeze row 5
+  // lets only an elector under the lease CREATE `R/diagnostics`, and `runSupervisor` only ever
+  // claims one. Without this the claim is `absent`, the writer stays null, and every flush
+  // no-ops — which is exactly what the counter arm must not silently be measuring.
+  if (options.provisionDiagnostics === true) {
+    writeDiagnostics(dir, initialDiagnostics({
+      runtimeDirectory: dir,
+      // `supplied`: this `R` is a Temp-rooted scenario directory, not one this process's
+      // environment would derive. Claiming a real branch would be a false attribution in the
+      // §4.3 forked-singleton detector.
+      runtimeDirectoryBranch: 'supplied',
+      endpoint,
+      supervisorGeneration: 1,
+      singletonScope: null,
+      nowMs: Date.now(),
+    }));
+  }
+
   const supEvents: SupervisorDiagnostic[] = [];
   const hostEvents: Array<{ event: WorkerHostDiagnostic; detail?: string }> = [];
 
@@ -654,6 +762,20 @@ function makeRunRig(name: string, options: RunRigOptions): RunRig {
       workerEntry: join(dir, 'worker.mjs'),
       cacheRoot: join(dir, 'cache'),
       buildIdentity: 'sams-test',
+      // Since Stage B the provider travels on `args`, exactly as a spawn puts it on argv, so
+      // this rig drives the same field the production path does. `?? 'cpu'` preserves every
+      // existing arm's meaning: `runSupervisor` used to apply that default itself.
+      executionProvider: options.executionProvider ?? 'cpu',
+      // Phase D: and so does the idle window, for the same reason and by the same route. It
+      // was `RunSupervisorOptions.idleShutdownMs` until the seventh flag landed; that option
+      // is gone, so this rig now drives the field a spawned supervisor actually parses.
+      //
+      // **This move is itself the wiring assertion.** If `runSupervisor` read the window from
+      // anywhere but `args`, every arm below that ends on idleness — the 1,200 ms window
+      // sampled ~24 times — would instead wait the 300,000 ms production default and fail on
+      // time rather than on a wrong value. Long by default because most arms end on `stop()`,
+      // where an idle exit firing mid-arm would be an unexplained teardown rather than a result.
+      idleShutdownMs: options.idleShutdownMs ?? 600_000,
     },
     { custody, channel, electionLock: options.electionLock ?? productionElectionLock },
     {
@@ -667,15 +789,17 @@ function makeRunRig(name: string, options: RunRigOptions): RunRig {
       // hand an ORT child an empty cache.
       workerEnvironment: buildCurrentIsolatedChildEnvironment() as Record<string, string>,
       readyDeadlineMs: options.readyDeadlineMs ?? 30_000,
-      // Long by default: these arms end on `stop()`, not on idleness, so an idle exit firing
-      // mid-arm would be an unexplained teardown rather than a result.
-      idleShutdownMs: options.idleShutdownMs ?? 600_000,
       idlePollMs: 50,
       stopSignal,
-      executionProvider: options.executionProvider,
       userAuthorizedGpu: options.userAuthorizedGpu,
       replacementBound: options.replacementBound,
       teardownLockWaitMs: options.teardownLockWaitMs,
+      teardownLeaseAttempts: options.teardownLeaseAttempts,
+      retirementRetryMs: options.retirementRetryMs,
+      maxPreHandshakeConnections: options.maxPreHandshakeConnections,
+      handshakeDeadlineMs: options.handshakeDeadlineMs,
+      diagnosticsDebounceMs: options.diagnosticsDebounceMs,
+      custodyDeadlineMs: options.custodyDeadlineMs,
       diagnostic: (event) => { supEvents.push(event); },
       workerDiagnostic: (event, detail) => { hostEvents.push({ event, detail }); },
     },
@@ -729,6 +853,27 @@ afterAll(async () => {
     rig.stop();
     try { await rig.exit; } catch { /* already returned */ }
   }
+
+  // The census fixtures: ask them to leave, release the custody handles, then sweep whatever
+  // is still alive BY PID. Never by image name — the runner, this process and every fixture
+  // are the same executable, so an image-name sweep would kill the suite running it.
+  for (const name of ['census-cal', 'cap-census', 'retire-census']) {
+    const d = join(ROOT, name);
+    if (existsSync(d)) { try { writeFileSync(join(d, 'stop-successors'), '1'); } catch { /* gone */ } }
+  }
+  for (const dispose of censusDisposers) { try { await dispose(); } catch { /* already gone */ } }
+  await sleep(200);
+  for (const pid of spawnedCensusPids) {
+    try {
+      const id = await custody.readProcessIdentity(pid);
+      // `=== 'alive'`, not truthiness: `isProcessAlive` is three-valued and `'dead'` is truthy.
+      if (id.ok) {
+        const a = await custody.isProcessAlive(id.value);
+        if (a.ok && a.value === 'alive') process.kill(pid);
+      }
+    } catch { /* already gone */ }
+  }
+
   await sleep(300);
   try { rmSync(ROOT, { recursive: true, force: true }); } catch { /* disposable */ }
 });
@@ -844,14 +989,23 @@ describe('CP-063 §4.8 step 5 — the eager worker start', () => {
    *     Stage-A default — an absent or unreadable record reads `blocked` and
    *     `initialGenerations()` starts there, so a fresh machine cannot be permitted a GPU
    *     worker by mere absence.
-   *   - a **webgpu** profile under the same posture is refused, publishes the unavailable
-   *     condition, and spawns nothing.
+   *   - a **webgpu** profile under the same posture **falls back to the CPU binding** and
+   *     serves, reporting the fallback.
    *
-   * The pair is what makes either half mean something: a supervisor that started nothing at
-   * all would satisfy the refusal alone, and one that ignored the posture entirely would
-   * satisfy the CPU half alone.
+   * **Rev 45 corrected this arm's second half rather than weakening it.** It previously
+   * required the webgpu request to be *refused* — unavailable condition published, nothing
+   * spawned. That behaviour was retired: refuse-and-drain left embedding unavailable until an
+   * explicit reset, while §4.10 already said *"a second device loss in that window records
+   * blocked GPU posture and **starts CPU/q8 instead**."* The user's ruling is "one GPU retry,
+   * then CPU", and the CPU half must happen without anyone selecting it.
+   *
+   * The pair still makes either half mean something, but the discriminator moved. Both halves
+   * now serve, so serving alone proves nothing; what separates them is that **only the webgpu
+   * request reports `gpu_fallback_cpu`**. A supervisor that ignored the posture entirely would
+   * serve webgpu without reporting a fallback, and one that still refused would not serve at
+   * all — so both failure directions remain visible.
    */
-  test.if(IS_WINDOWS)('§4.11.6 — CPU proceeds under a blocked posture; webgpu is refused', async () => {
+  test.if(IS_WINDOWS)('§4.11.6 — CPU proceeds under a blocked posture; webgpu falls back to CPU', async () => {
     /* ---- CPU under `blocked`: starts normally ----------------------------- */
     const cpu = makeRunRig('posture-cpu', { mode: 'echo', gpuPosture: 'blocked' });
     expect(await awaitServing(cpu), 'a CPU successor must start under a blocked posture').toBe(true);
@@ -860,40 +1014,335 @@ describe('CP-063 §4.8 step 5 — the eager worker start', () => {
     const cpuVectors = await cpuClient.embed({ kind: 'query', texts: ['cpu'], serviceClass: 'foreground' });
     expect(cpuVectors[0], 'a CPU profile is unaffected by a blocked posture').not.toBeNull();
     expect(cpu.hostEvents.map((e) => e.event)).toContain('worker_spawned');
+    // CONTROL half: a CPU request under the same posture is not a fallback and must not be
+    // reported as one. Without this, `gpu_fallback_cpu` fired unconditionally would satisfy
+    // the webgpu half below and nothing would notice.
+    expect(cpu.supEvents).not.toContain('gpu_fallback_cpu');
     await cpuClient.close();
     cpu.stop();
     await cpu.exit;
 
-    /* ---- webgpu under the SAME posture: refused --------------------------- */
+    /* ---- webgpu under the SAME posture: falls back to CPU and serves ------- */
     const gpu = makeRunRig('posture-gpu', {
       mode: 'echo', gpuPosture: 'blocked', executionProvider: 'webgpu',
     });
-    // No worker will ever be ready here, so the serving wait would hang by design. Waiting
-    // for the CONDITION instead is what keeps the refusal observable rather than inferred
-    // from a timeout — a timeout and a refusal are not the same finding.
-    expect(await awaitUnavailable(gpu), 'the refusal must be published, not merely absent').toBe(true);
+    // A worker DOES start now, so the serving wait is the right instrument again. Under the
+    // retired behaviour this would have hung by design, which is exactly the outage the
+    // fallback removes.
+    expect(await awaitServing(gpu), 'a blocked posture must start the CPU binding, not refuse').toBe(true);
     const gpuSeam = new AvailabilitySeam();
-    const gpuEvents = collect(gpuSeam);
     const gpuClient = makeClient(gpu.dir, gpuSeam);
     const gpuVectors = await gpuClient.embed({ kind: 'query', texts: ['gpu'], serviceClass: 'foreground' });
 
-    // It fell back, and the endpoint was REACHABLE while it did. §4.11.6 requires the
-    // successor to publish the condition, not to vanish: a vanished supervisor reads as
-    // `no_supervisor` and invites the next request to elect again, which is the loop the
-    // posture exists to stop.
-    expect(gpuVectors).toEqual([null]);
-    expect(gpuEvents.length).toBeGreaterThan(0);
+    // It served. The endpoint was published and a real vector came back — the outage the
+    // refuse-and-drain path produced is gone.
+    expect(gpuVectors[0], 'the fallback worker must actually serve').not.toBeNull();
     expect(gpu.supEvents).toContain('endpoint_published');
-    expect(gpu.supEvents).toContain('worker_unavailable');
 
-    // **Nothing was spawned.** The load-bearing half: a gate that published the condition and
-    // still started a GPU worker would satisfy every assertion above it.
-    expect(gpu.hostEvents.map((e) => e.event)).not.toContain('worker_spawned');
-    expect(workerLog(gpu.dir).length).toBe(0);
+    // **The load-bearing assertion, and the one that makes the pair discriminate.** Serving
+    // alone no longer separates the halves, because both serve. Only a request that asked for
+    // GPU and was given CPU reports this.
+    expect(gpu.supEvents).toContain('gpu_fallback_cpu');
+    // The retired refusal must be gone, not merely unobserved.
+    expect(gpu.supEvents).not.toContain('worker_unavailable');
+
+    // A worker really was spawned — the half that would catch a "fallback" that reported
+    // itself and then started nothing.
+    expect(gpu.hostEvents.map((e) => e.event)).toContain('worker_spawned');
+    expect(workerLog(gpu.dir).length).toBeGreaterThan(0);
 
     await gpuClient.close();
     gpu.stop();
     await gpu.exit;
+  }, 180_000);
+});
+
+/* ========================================================================= */
+/* A2. Phase D §7.2c — the composition root writes the connection counters    */
+/* ========================================================================= */
+
+/**
+ * **The arm for the seam whose absence WAS field reading 1's defect.**
+ *
+ * The counters themselves are established over a real channel in
+ * `embedding-broker-account-boundary.test.ts`, and the debounce rule on a fake clock in
+ * `embedding-broker-diagnostics.test.ts`. Neither can observe the thing that actually failed
+ * in the field: whether `runSupervisor` **passes** `connectionsChanged` into the supervisor
+ * and routes it to a write. That dependency is optional — it has to be, since nine rigs
+ * construct a `Supervisor` without it — so `tsc` cannot catch its omission, and a
+ * hand-assembled rig is structurally blind to it in exactly the way pass 11's eager-start
+ * arm was: it never calls the function that would be missing the wiring.
+ *
+ * Reading 1's symptom, stated as a falsification condition: if this arm's record shows the
+ * counters unchanged across a served connection, the patch has not landed where it matters,
+ * whatever the other two files report.
+ */
+describe('CP-063 Phase D §7.2c — runSupervisor writes connection counts to R/diagnostics', () => {
+  test.if(IS_WINDOWS)('a served client moves the counters in the FILE, and closing moves them back', async () => {
+    const rig = makeRunRig('diag-counters', {
+      mode: 'echo',
+      provisionDiagnostics: true,
+      // Short, so the trailing write lands inside the arm rather than a quarter second after
+      // each assertion. The rule itself is pinned at its production value elsewhere.
+      diagnosticsDebounceMs: 100,
+    });
+    expect(await awaitServing(rig), 'the supervisor must reach a ready worker').toBe(true);
+
+    const read = (): ReturnType<typeof readDiagnostics> => readDiagnostics(rig.dir);
+
+    // ---- BEFORE: the record is claimed and the counters are ESTABLISHED at zero ----------
+    //
+    // `0`, not `null`. The elector wrote `null` (not established); a supervisor that has
+    // claimed the record and flushed has counted, and counted nothing. Distinguishing the two
+    // here is what makes the "after" comparison a change rather than a first appearance.
+    const before = read();
+    expect(before.status, 'runSupervisor must have CLAIMED the elector\u2019s record').toBe('ok');
+    if (before.status !== 'ok') return;
+    expect(before.record.writer).toBe('supervisor');
+    for (const k of DIAGNOSTICS_COUNTER_KEYS) {
+      expect(before.record[k], `${k} must be established, not null, once a supervisor has flushed`).toBe(0);
+    }
+
+    // ---- DURING: a real client, and the file learns about it ------------------------------
+    const seam = new AvailabilitySeam();
+    const client = makeClient(rig.dir, seam);
+    const vectors = await client.embed({ kind: 'query', texts: ['hello'], serviceClass: 'foreground' });
+    expect(vectors[0], 'the arm needs a genuinely served connection, not merely an attempted one').not.toBeNull();
+
+    expect(
+      await waitFor(() => {
+        const r = read();
+        return r.status === 'ok' && (r.record.connectionsAdmitted ?? 0) >= 1;
+      }, 10_000),
+      'the composition root must route a connection change to a write — reading 1\u2019s defect',
+    ).toBe(true);
+
+    const during = read();
+    if (during.status !== 'ok') throw new Error('expected ok');
+    expect(during.record.connectionsAdmitted).toBeGreaterThanOrEqual(1);
+    expect(during.record.connectionsLive).toBeGreaterThanOrEqual(1);
+    expect(during.record.peakLive).toBeGreaterThanOrEqual(1);
+    // `updatedAtMs` advancing is the *other* half of what reading 1 could not see: a record
+    // frozen at `worker_ready` is indistinguishable from a supervisor that stopped serving.
+    expect(during.record.updatedAtMs).toBeGreaterThan(before.record.updatedAtMs);
+
+    // ---- AFTER: the close reaches the file too --------------------------------------------
+    //
+    // The direction that matters most for an operator: without a close notification the record
+    // would report a busy supervisor forever after its last client left, which is reading 1's
+    // defect wearing the opposite sign.
+    await client.close();
+    expect(
+      await waitFor(() => {
+        const r = read();
+        return r.status === 'ok' && r.record.connectionsLive === 0;
+      }, 10_000),
+      'a close must reach the record',
+    ).toBe(true);
+
+    const after = read();
+    if (after.status !== 'ok') throw new Error('expected ok');
+    expect(after.record.connectionsLive).toBe(0);
+    // The three counters diverge here, which is what shows they are three facts and not one
+    // number rendered three times.
+    expect(after.record.peakLive).toBe(during.record.peakLive);
+    expect(after.record.connectionsAdmitted).toBe(during.record.connectionsAdmitted);
+
+    rig.stop();
+    expect(await rig.exit).toBe(EXIT_SUPERVISOR_CLEAN);
+  }, 180_000);
+
+  test.if(IS_WINDOWS)('CONTROL: runSupervisor CLAIMS the record and never creates one', async () => {
+    // Freeze row 5: only an elector under the lease may initialize it. Without this control the
+    // arm above could be satisfied by a supervisor that writes a record into any `R` it finds
+    // itself in — and the "before" state it asserts would then prove nothing about claiming.
+    const rig = makeRunRig('diag-unclaimed', { mode: 'echo' });
+    expect(await awaitServing(rig)).toBe(true);
+    expect(readDiagnostics(rig.dir).status, 'no elector wrote one, so none may exist').toBe('absent');
+
+    // And the supervisor serves normally regardless — a refused claim must never be fatal.
+    const client = makeClient(rig.dir, new AvailabilitySeam());
+    const vectors = await client.embed({ kind: 'query', texts: ['hello'], serviceClass: 'foreground' });
+    expect(vectors[0], 'diagnostics must never be a precondition for serving').not.toBeNull();
+
+    await client.close();
+    rig.stop();
+    expect(await rig.exit).toBe(EXIT_SUPERVISOR_CLEAN);
+  }, 180_000);
+});
+
+/* ========================================================================= */
+/* A3. Phase D patch 2 — the composition root records generation transitions  */
+/* ========================================================================= */
+
+/**
+ * **The wiring `tsc` cannot check, for the second time in two patches.**
+ *
+ * `DiagnosticsIssuance`'s carry-forward fields and `RunSupervisorOptions.custodyDeadlineMs` are
+ * both OPTIONAL — they have to be, since nine rigs and every production caller omit some of
+ * them — so a composition root that never records a transition compiles perfectly. That is
+ * exactly the shape of reading 1's defect: the counters were correct, the schema was correct,
+ * and nothing passed them anywhere.
+ *
+ * The pure rules (bound, de-duplication, carry-forward, the vocabulary, the content-free scan)
+ * are established in `embedding-broker-diagnostics.test.ts` without a filesystem. What only
+ * these arms can establish is that `runSupervisor` reaches `noteTransition` on the real paths
+ * and that the result survives to the file.
+ *
+ * Falsification: if a supervisor retires or kills a wedged worker and `generationTransitions`
+ * is empty in the record afterwards, the patch has not landed where reading 1b needed it,
+ * whatever the pure arms report.
+ */
+describe('CP-063 Phase D patch 2 — runSupervisor writes transitions to R/diagnostics', () => {
+  test.if(IS_WINDOWS)('a supervisor that retires on IDLENESS records `idle_retirement` with its pid', async () => {
+    // The idle window is short so the retirement is caused by genuine idleness rather than by
+    // the stop seam. That distinction matters: `rig.stop()` also reaches teardown, so an arm
+    // that used it would establish that teardown records something — not that an idle
+    // retirement does.
+    const rig = makeRunRig('diag-retire', {
+      mode: 'echo',
+      provisionDiagnostics: true,
+      idleShutdownMs: 1_200,
+      diagnosticsDebounceMs: 100,
+    });
+    expect(await awaitServing(rig), 'the supervisor must reach a ready worker').toBe(true);
+
+    // No client ever connects, so the idle window elapses on its own.
+    expect(await rig.exit).toBe(EXIT_SUPERVISOR_CLEAN);
+
+    const read = readDiagnostics(rig.dir);
+    expect(read.status, 'the record must OUTLIVE the supervisor — that is what it is for').toBe('ok');
+    if (read.status !== 'ok') return;
+
+    const reasons = read.record.generationTransitions.map((t) => t.reason);
+    expect(reasons, 'reading 1b\u2019s question, now answerable').toContain('idle_retirement');
+
+    const end = read.record.generationTransitions.find((t) => t.reason === 'idle_retirement')!;
+    expect(end.generation).toBe(read.record.supervisorGeneration);
+    // The pid is this process — the supervisor's own, which is the broker's tree by
+    // construction. It is the handle for the orphan question reading 1b had to answer by hand
+    // against a process listing.
+    expect(end.byPid).toBe(process.pid);
+    // The elector's `elected` entry is still there ahead of it: the log spans the generation
+    // rather than recording only its last moment.
+    expect(reasons[0]).toBe('elected');
+    // And the marker and the record agree about how this generation ended. Two artefacts
+    // disagreeing about one event would be worse than either alone — which is why the
+    // transition is keyed on `durableExitClass`, the same value the marker carries.
+    const marker = readSupervisorExit(rig.dir);
+    expect(marker.status).toBe('ok');
+    if (marker.status === 'ok') expect(marker.record.exitClass).toBe('idle');
+  }, 180_000);
+
+  test.if(IS_WINDOWS)('a CUSTODY-DEADLINE kill is recorded as `custody_deadline`', async () => {
+    // Block B establishes the custody deadline's *behaviour* (draining, descendant death
+    // verified, outstanding work failed) on a hand-assembled rig. This arm establishes only
+    // that the composition root turns that event into a durable transition — the half block B
+    // is structurally blind to, having no writer.
+    //
+    // The client shape is block B's, and for its reason: a `query` carries a 200 ms budget and
+    // would give up long before a custody deadline fires, so the arm would fail on the client's
+    // clock and read as "the deadline never fired". A 128-item background `document_batch` buys
+    // the largest budget reachable.
+    const CUSTODY_DEADLINE_MS = 2_000;
+    const rig = makeRunRig('diag-custody', {
+      mode: 'wedge',
+      provisionDiagnostics: true,
+      custodyDeadlineMs: CUSTODY_DEADLINE_MS,
+      diagnosticsDebounceMs: 100,
+    });
+    expect(await awaitServing(rig), 'the wedge fixture must still reach READY before it wedges').toBe(true);
+
+    const client = makeClient(rig.dir, new AvailabilitySeam());
+    const texts = Array.from({ length: 128 }, (_, i) => `diag-wedge-${i}`);
+    const started = Date.now();
+    const vectors = await client.embed({ kind: 'document_batch', texts, serviceClass: 'background' });
+    const elapsed = Date.now() - started;
+
+    // §4.10: outstanding work resolves `worker_failed`, surfaced as null.
+    expect(vectors.every((v) => v === null)).toBe(true);
+    // **The SUPERVISOR's deadline ended this, not the client's** — the discrimination block B
+    // records. Without it the arm is satisfied by a client that merely timed out, and the
+    // transition below could have come from something else entirely.
+    expect(elapsed).toBeGreaterThanOrEqual(CUSTODY_DEADLINE_MS);
+    expect(CUSTODY_DEADLINE_MS * 3).toBeLessThan(BACKGROUND_CLIENT_WAIT_MS);
+    expect(rig.supEvents).toContain('worker_custody_deadline');
+
+    expect(
+      await waitFor(() => {
+        const r = readDiagnostics(rig.dir);
+        return r.status === 'ok' && r.record.generationTransitions.some((t) => t.reason === 'custody_deadline');
+      }, 10_000),
+      'the composition root must route the custody deadline to a transition',
+    ).toBe(true);
+
+    const read = readDiagnostics(rig.dir);
+    if (read.status !== 'ok') throw new Error('expected ok');
+    const entry = read.record.generationTransitions.find((t) => t.reason === 'custody_deadline')!;
+    expect(entry.generation).toBe(read.record.supervisorGeneration);
+    expect(entry.byPid).toBe(process.pid);
+
+    await client.close();
+    rig.stop();
+    await rig.exit;
+  }, 180_000);
+
+  test.if(IS_WINDOWS)('served frames are COUNTED, and the ring keeps its lifecycle history', async () => {
+    // Reading 1b measured `eventsDropped: 265` across five connections in 3 m 37 s: the ring
+    // was holding one entry per inbound frame, so the lifecycle history the sixteen slots exist
+    // for was gone within seconds of any traffic.
+    //
+    // The pure confusable negative in `embedding-broker-diagnostics.test.ts` establishes that
+    // this volume WOULD evict the lifecycle events. This arm establishes that the production
+    // composition root does not put them there — which is the claim about wiring, and the one
+    // a reconstruction cannot make.
+    const rig = makeRunRig('diag-frames', {
+      mode: 'echo',
+      provisionDiagnostics: true,
+      diagnosticsDebounceMs: 100,
+    });
+    expect(await awaitServing(rig)).toBe(true);
+
+    const client = makeClient(rig.dir, new AvailabilitySeam());
+    // Comfortably more than the ring holds, so the OLD behaviour could not have kept a single
+    // lifecycle event. Derived from the capacity rather than a bare literal, so a change to
+    // the ring size cannot silently make this arm undiscriminating.
+    const FRAMES = DIAGNOSTICS_EVENT_CAPACITY * 2;
+    for (let i = 0; i < FRAMES; i += 1) {
+      const v = await client.embed({ kind: 'query', texts: [`frame-${i}`], serviceClass: 'foreground' });
+      expect(v[0], 'the arm needs genuinely served frames, not attempted ones').not.toBeNull();
+    }
+
+    expect(
+      await waitFor(() => {
+        const r = readDiagnostics(rig.dir);
+        return r.status === 'ok' && (r.record.framesObserved ?? 0) >= FRAMES;
+      }, 10_000),
+      'the frames must be counted somewhere — they are not in the ring any more',
+    ).toBe(true);
+
+    const read = readDiagnostics(rig.dir);
+    if (read.status !== 'ok') throw new Error('expected ok');
+
+    // 1. The quantity is not lost, only relocated.
+    expect(read.record.framesObserved).toBeGreaterThanOrEqual(FRAMES);
+    // 2. And it is NOT in the ring.
+    expect(read.record.events.map((e) => e.event)).not.toContain('frame_observed');
+    // 3. The lifecycle history the ring is for survived the traffic — the property that was
+    //    actually lost in the field.
+    expect(read.record.events.map((e) => e.event)).toContain('worker_ready');
+    // 4. `eventsDropped` now measures REAL lifecycle overflow rather than ordinary traffic,
+    //    which is what makes it usable as a signal at all.
+    expect(read.record.eventsDropped, 'ordinary traffic must not rotate the ring').toBe(0);
+
+    // CALIBRATION: the events the ring DOES hold are still being recorded, so assertion 2 is
+    // about `frame_observed` specifically and not about an empty or unwritten ring.
+    expect(read.record.events.length).toBeGreaterThan(0);
+    expect(read.record.connectionsAdmitted).toBeGreaterThanOrEqual(1);
+
+    await client.close();
+    rig.stop();
+    expect(await rig.exit).toBe(EXIT_SUPERVISOR_CLEAN);
   }, 180_000);
 });
 
@@ -919,10 +1368,20 @@ describe('CP-063 §4.10 / §13.3 row 17 — wedged worker at the custody deadlin
     // custody deadline — had the client give up at 200 ms and the custody deadline never
     // fire. The arm failed in 370 ms and the *timing*, not the message, was the diagnosis.
     //
-    // `batchTimeoutMs(n) = min(2000 + 500*ceil(n/16), 8000)` peaks at **6,000 ms** for the
-    // 128-item maximum, so a 128-item `document_batch` buys the largest budget reachable and
-    // the deadline must sit well inside it.
-    const rig = await makeRig('wedge', { mode: 'wedge', custodyDeadlineMs: 2_000 });
+    // A 128-item `document_batch` buys the largest budget reachable and the deadline must sit
+    // well inside it. **The figure is deliberately not restated here.** B5 measured the
+    // per-item cost and replaced the formula; the 128-item budget was 6,000 ms before that.
+    // Five comments and three source sites that had restated the old number were stranded by
+    // the change without failing anything (F-2) — a retired value is safe to name as history,
+    // a live one is not.
+    //
+    // **B5 (b) moved which budget this arm depends on, and the old comment named the wrong
+    // one.** This request is submitted `background`, and `timeoutFor` is now class-dependent:
+    // a background caller sends `batchTimeoutMs(128, binding)` as a *compute* budget but waits
+    // `BACKGROUND_CLIENT_WAIT_MS` locally, because queueing is not charged to it. So the
+    // quantity that could steal this arm's outcome is the local wait, not the wire budget.
+    const CUSTODY_DEADLINE_MS = 2_000;
+    const rig = await makeRig('wedge', { mode: 'wedge', custodyDeadlineMs: CUSTODY_DEADLINE_MS });
 
     // §4.8 step 5, performed by the harness.
     await rig.host.ensureStarted();
@@ -956,9 +1415,25 @@ describe('CP-063 §4.10 / §13.3 row 17 — wedged worker at the custody deadlin
 
     // **The supervisor's deadline is what ended this, not the client's.** Without this the
     // arm is satisfied by a client that simply timed out, which is exactly the defect the
-    // first draft had. The custody deadline is 2,000 ms and the client budget is 6,000 ms.
-    expect(elapsed).toBeGreaterThanOrEqual(2_000);
-    expect(elapsed).toBeLessThan(6_000);
+    // first draft had.
+    //
+    // **Both bounds are DERIVED here — Rev 44's item, and it is an assertion change rather
+    // than a comment change, disclosed as such.** They were bare literals restating values
+    // that live elsewhere: the 2,000 was the rig's own `custodyDeadlineMs` and the 6,000 was
+    // the *retired* 128-item client budget, stranded by B5 without failing anything (F-2).
+    // The quantity that actually determines `elapsed` is the custody deadline, so both bounds
+    // derive from it. **The numbers are unchanged** — 2,000 and 2,000 x 3 = 6,000 — so this
+    // repairs the coupling without loosening the arm.
+    const TEARDOWN_ALLOWANCE = 3;
+    expect(elapsed).toBeGreaterThanOrEqual(CUSTODY_DEADLINE_MS);
+    expect(elapsed).toBeLessThan(CUSTODY_DEADLINE_MS * TEARDOWN_ALLOWANCE);
+
+    // The discrimination the old 6,000 carried by coincidence, now asserted: a client timeout
+    // CANNOT produce an elapsed inside that window, because this `background` caller waits
+    // `BACKGROUND_CLIENT_WAIT_MS`. Stated as a relation between the two live constants, so a
+    // change to either fails here rather than silently making the arm undiscriminating — the
+    // way the retired 6,000 would have if the client budget had moved *down* instead of up.
+    expect(CUSTODY_DEADLINE_MS * TEARDOWN_ALLOWANCE).toBeLessThan(BACKGROUND_CLIENT_WAIT_MS);
 
     // The custody deadline fired and the worker was declared dead. **The health read that
     // stood here is gone deliberately**: it sampled `draining` *after* the batch returned,
@@ -1052,7 +1527,8 @@ describe('CP-063 §4.10 / §13.3 row 17 — wedged worker at the custody deadlin
    * Without this, the arm above is satisfied by a supervisor that terminates every worker.
    */
   test.if(IS_WINDOWS)('CONTROL — a slow-but-progressing worker survives the same deadline', async () => {
-    // Same shape as the arm above — 128-item batch, 6,000 ms client budget — with exactly
+    // Same shape as the arm above — 128-item batch, whatever client budget
+    // `batchTimeoutMs(128, 'cpu/q8')` yields — with exactly
     // ONE variable changed: the worker answers each chunk in 300 ms instead of never. The
     // custody deadline sits at 4,000 ms, comfortably above the per-dispatch cost and below
     // the client's budget, so a termination here would be attributable to the deadline
@@ -1277,6 +1753,10 @@ describe('CP-063 §4.9 / §13.3 row 9 — the two inputs waitForIdle consumes', 
       generation: () => 'd'.repeat(32),
       executionProfile: () => PROFILE,
       runtimeFacts: () => ({ nativeInferenceBuild: { resolution: 'manifest_resolved' } }),
+      // CPU stub: §4.10's replacement gate returns at its first line, so these arms keep
+      // asserting the ordinary bounded rule unchanged by the GPU posture work.
+      executionProvider: () => 'cpu' as const,
+      blockGpuProfile: () => { /* unreachable on a CPU stub */ },
       // Reports `ready` from construction and owns no process: nothing to start. This arm is
       // about the two idle INPUTS the supervisor maintains, not about starting anything.
       ensureStarted: async () => { /* already 'ready' */ },
@@ -1365,8 +1845,8 @@ describe('CP-063 DD-18 / §13.3 row 3 residue — one failed chunk in a 4-chunk 
     // **The two assertions below exist because a mutation proved the ones above vacuous.**
     // Replacing `chunkFailed`'s settlement with `null` — so the supervisor silently drops the
     // parent instead of failing it — left every assertion above still true: the client simply
-    // waits out its 6,000 ms budget and returns the same 128 nulls, with the same single
-    // event and the same two dispatches. All-null is reached by BOTH routes, so all-null
+    // waits out its `batchTimeoutMs(128, ...)` budget and returns the same 128 nulls, with the
+    // same single event and the same two dispatches. All-null is reached by BOTH routes, so all-null
     // cannot discriminate them. §17.7 records the same shape in arm (g).
     //
     // What separates them is *how* the caller learned: an actively-settled parent fails in
@@ -1400,7 +1880,9 @@ describe('CP-063 DD-18 / §13.3 row 3 residue — one failed chunk in a 4-chunk 
  * A 128-item `document_batch` is used throughout rather than a `query`: `client.ts` uses
  * `timeoutFor(kind, n)` as both its own timer and the supervisor's `remainingBudgetMs`, and
  * `EMBEDDING_QUERY_TIMEOUT_MS` is **200 ms** — far too short for a custody deadline to fire
- * inside. The batch form peaks at 6,000 ms, so a 300 ms deadline sits comfortably within it.
+ * inside. The batch form peaks at `batchTimeoutMs(128, 'cpu/q8')`, which B5 measured and
+ * which is orders above a 300 ms deadline; naming the function rather than its value is what
+ * keeps this true across the next measurement (F-2).
  */
 describe('CP-063 §4.10 — the draining window and its branches', () => {
   /**
@@ -1435,6 +1917,10 @@ describe('CP-063 §4.10 — the draining window and its branches', () => {
       generation: () => (ready ? 'f'.repeat(32) : null),
       executionProfile: () => (ready ? PROFILE : null),
       runtimeFacts: () => (ready ? { nativeInferenceBuild: { resolution: 'manifest_resolved' } } : null),
+      // CPU stub: §4.10's replacement gate returns at its first line, so these arms keep
+      // asserting the ordinary bounded rule unchanged by the GPU posture work.
+      executionProvider: () => 'cpu' as const,
+      blockGpuProfile: () => { /* unreachable on a CPU stub */ },
       ensureStarted: async () => { ensureStartedCalls += 1; ready = true; },
       // The custody-deadline route, so nothing fires this. Block G drives the crash route.
       onUnexpectedDeath: () => { /* deadline route only */ },
@@ -1494,6 +1980,10 @@ describe('CP-063 §4.10 — the draining window and its branches', () => {
       generation: () => 'a'.repeat(32),
       executionProfile: () => PROFILE,
       runtimeFacts: () => ({ nativeInferenceBuild: { resolution: 'manifest_resolved' } }),
+      // CPU stub: §4.10's replacement gate returns at its first line, so these arms keep
+      // asserting the ordinary bounded rule unchanged by the GPU posture work.
+      executionProvider: () => 'cpu' as const,
+      blockGpuProfile: () => { /* unreachable on a CPU stub */ },
       ensureStarted: async () => { ensureStartedCalls += 1; },
       onUnexpectedDeath: () => { /* deadline route only; G4 drives the crash route */ },
       dispatch: () => new Promise<WorkerDispatchOutcome>(() => { /* wedged */ }),
@@ -1573,6 +2063,10 @@ describe('CP-063 §4.10 — the draining window and its branches', () => {
       generation: () => (ready ? 'f'.repeat(32) : null),
       executionProfile: () => (ready ? PROFILE : null),
       runtimeFacts: () => (ready ? { nativeInferenceBuild: { resolution: 'manifest_resolved' } } : null),
+      // CPU stub: §4.10's replacement gate returns at its first line, so these arms keep
+      // asserting the ordinary bounded rule unchanged by the GPU posture work.
+      executionProvider: () => 'cpu' as const,
+      blockGpuProfile: () => { /* unreachable on a CPU stub */ },
       ensureStarted: async () => {
         starts += 1;
         // ONE transient failure, then success — the population H-1 is about: a `Bun.spawn`
@@ -1657,6 +2151,10 @@ describe('CP-063 §4.10 — the draining window and its branches', () => {
       generation: () => (ready ? 'b'.repeat(32) : null),
       executionProfile: () => (ready ? PROFILE : null),
       runtimeFacts: () => (ready ? { nativeInferenceBuild: { resolution: 'manifest_resolved' } } : null),
+      // CPU stub: §4.10's replacement gate returns at its first line, so these arms keep
+      // asserting the ordinary bounded rule unchanged by the GPU posture work.
+      executionProvider: () => 'cpu' as const,
+      blockGpuProfile: () => { /* unreachable on a CPU stub */ },
       // The message is deliberately NOT the host's bound text: pass 17 decides the class by
       // counting attempts, never by classifying the throw, because `WorkerHost` is an
       // interface and a stub's error carries no class. An arm whose stub had to say
@@ -1876,15 +2374,29 @@ describe('CP-063 §4.9 / §4.11.5 — teardown compare-and-remove is serialized'
   }
 
   /**
-   * **M1-a — the removal is serialized behind the lease, and this is the arm that
-   * discriminates the repair.**
+   * **M1-a — the whole retirement is serialized behind the lease, and the ordering witness
+   * INVERTED at Stage B.**
    *
-   * The ordering is the whole assertion: while another holder has the lease, the marker is
-   * already durable (so teardown is provably past step 3) and the pair is still on disk (so
-   * step 4 has provably not run). Deleting the acquisition makes the pair vanish at that
-   * sample, which is exactly the unserialized removal M-1 found.
+   * Through Rev 46 this arm read the marker as proof that teardown was *past step 3* while
+   * the pair proved step 4 had not run. That witness described the pre-Stage-B order, in
+   * which the endpoint closed first and the lease was taken last — the order the adversarial
+   * audit established as FINDING 1: between the endpoint closing and the pair being removed,
+   * a client sees a present pair naming a dead pipe, classifies `endpoint_unreachable`,
+   * enters DD-10 repair, finds `treeLiveness` **alive** (the retiring supervisor still holds
+   * the outer-job handle), terminates a healthy tree and elects a successor beside it.
+   *
+   * The lease is now taken **first**, so the witness is the mirror image: while another holder
+   * has the lease, **no** marker exists and the pair is intact — because nothing has happened
+   * yet. That is a weaker signal on its own, so the arm no longer rests on it.
+   *
+   * **What carries this arm now is the third assertion: the supervisor is still SERVING.** A
+   * real client gets a real vector while retirement is blocked on the lease. That observation
+   * is only possible if the endpoint is still bound and the worker still resident — i.e. if
+   * the endpoint-down/pair-present window does not exist. It is also the confusable-negative
+   * discriminator: restore the pre-fix order and this embed returns null, because the endpoint
+   * closed before the lease was ever requested.
    */
-  test.if(IS_WINDOWS)('the pair is not removed while another actor holds the lease', async () => {
+  test.if(IS_WINDOWS)('the endpoint stays open and serving while another actor holds the lease', async () => {
     const lock = makeControlledLock();
     const rig = makeRunRig('teardown-serialized', { mode: 'echo', electionLock: lock });
     expect(await awaitServing(rig)).toBe(true);
@@ -1892,45 +2404,75 @@ describe('CP-063 §4.9 / §4.11.5 — teardown compare-and-remove is serialized'
     const before = readPair(rig.dir);
     expect(before).not.toBeNull();
 
-    // Begin retirement. Steps 1-3 run; step 4 blocks on the lease this test is holding.
+    // Begin retirement. It blocks on the lease this test is holding — BEFORE step 1.
     rig.stop();
     expect(await waitFor(() => lock.attempts() >= 1)).toBe(true);
 
-    // Past step 3: the marker is durable. This is what makes the next assertion mean
-    // "step 4 has not run" rather than "teardown has not started".
+    // Nothing has run yet, and that is the point: under lease-first, a contended lease stops
+    // retirement at its very beginning rather than midway through it.
+    expect(readSupervisorExit(rig.dir).status).not.toBe('ok');
+    expect(readPair(rig.dir)).toEqual(before);
+
+    // ---- THE DISCRIMINATING OBSERVATION ----
+    // Still serving, with the retirement already begun and blocked. `client.ts` sends no text
+    // unless health says `ready`, so a vector here cannot be explained by anything short of a
+    // live endpoint and a resident worker. Under the pre-fix order this is null.
+    const seam = new AvailabilitySeam();
+    const client = makeClient(rig.dir, seam);
+    const serving = await client.embed({
+      kind: 'query', texts: ['served while retiring'], serviceClass: 'foreground',
+    });
+    expect(serving.length).toBe(1);
+    expect(serving[0], 'a supervisor blocked on the retirement lease must still serve').not.toBeNull();
+
+    // Hand the lease over; only now may ANY of the teardown run.
+    lock.grant();
+    expect(await rig.exit).toBe(EXIT_SUPERVISOR_CLEAN);
+    expect(readPair(rig.dir)).toBeNull();
+
+    // The marker is durable by the time the pair is gone — the marker-before-removal order is
+    // unchanged, and is now asserted at the end rather than used as a mid-teardown probe.
     const exitRead = readSupervisorExit(rig.dir);
     expect(exitRead.status).toBe('ok');
     if (exitRead.status !== 'ok') throw new Error('unreachable');
     expect(exitRead.record.exitClass).toBe('idle');
 
-    // **Not yet removed** — the supervisor is waiting rather than acting unserialized.
-    expect(readPair(rig.dir)).toEqual(before);
-
-    // Hand the lease over; only now may the removal happen.
-    lock.grant();
-    expect(await rig.exit).toBe(EXIT_SUPERVISOR_CLEAN);
-    expect(readPair(rig.dir)).toBeNull();
-
-    // Taken once and released once. A lease held past teardown would wedge every later
-    // election, so "it removed the pair" is not by itself a passing result.
-    expect(lock.attempts()).toBe(1);
+    // Exactly one lease held and released. A lease held past teardown would wedge every later
+    // election, so "it removed the pair" is not by itself a passing result. `attempts` is now
+    // `>= 1` rather than exactly 1: the retirement loop may legitimately re-ask.
+    expect(lock.attempts()).toBeGreaterThanOrEqual(1);
     expect(lock.releases()).toBe(1);
     expect(rig.supEvents).not.toContain('generation_pair_retained');
   }, 120_000);
 
   /**
-   * **M1-b — the acquisition can fail, and §4.11.5 already says what then.**
+   * **M1-b — the acquisition can fail, and what it means CHANGED at Stage B.**
    *
-   * *"If it cannot acquire the lock … it leaves them untouched."* The supervisor still exits
-   * cleanly: a stale pair is what the next lock holder's unconditional pre-rotation clear is
-   * for, whereas an unserialized removal is what nothing can undo. `teardownLockWaitMs` is
-   * exposed precisely so this branch is reachable — a wait that could only ever succeed would
-   * leave "leaves them untouched" asserted by nothing.
+   * §4.11.5's *"if it cannot acquire the lock … it leaves them untouched"* was written about
+   * the **removal**, where leaving the pair is harmless and exiting anyway is correct. It
+   * cannot be carried across to the endpoint: with the lease taken first, exiting on a failed
+   * acquisition would close the endpoint unleased, which is the precise act that recreates the
+   * observable endpoint-down/pair-present window this ordering exists to remove. So the
+   * supervisor no longer exits here — it **keeps serving** and asks again.
+   *
+   * The old arm asserted `EXIT_SUPERVISOR_CLEAN` and `generation_pair_retained`. Both are now
+   * false of this branch, and neither was weakened to accommodate the change: the property
+   * they established (*the pair is never removed unserialized*) still holds and is asserted
+   * below, alongside the two facts that replace them — the supervisor is alive and serving,
+   * and the branch is recorded as `retirement_deferred`.
+   *
+   * **The second half is an obligation, not a bonus.** Making the retry unbounded in rounds
+   * means "it eventually retires" is a claim this file must carry, or the design has traded a
+   * race for a hang. Granting the lease at the end establishes that the loop terminates — and
+   * it is also required for hygiene, since `afterAll` awaits every rig's exit.
    */
-  test.if(IS_WINDOWS)('a lease it cannot acquire leaves the pair in place and records the class', async () => {
-    const lock = makeControlledLock();   // never granted
+  test.if(IS_WINDOWS)('a lease it cannot acquire defers retirement and keeps serving, then retires when granted', async () => {
+    const lock = makeControlledLock();   // withheld until the end
     const rig = makeRunRig('teardown-lock-denied', {
-      mode: 'echo', electionLock: lock, teardownLockWaitMs: 300,
+      // One round ≈ 2 × 200 ms of lease waiting + a 100 ms floor. At production values a round
+      // costs 20 s, which is why both seams exist.
+      mode: 'echo', electionLock: lock,
+      teardownLockWaitMs: 200, teardownLeaseAttempts: 2, retirementRetryMs: 100,
     });
     expect(await awaitServing(rig)).toBe(true);
 
@@ -1938,15 +2480,44 @@ describe('CP-063 §4.9 / §4.11.5 — teardown compare-and-remove is serialized'
     expect(before).not.toBeNull();
 
     rig.stop();
-    expect(await rig.exit).toBe(EXIT_SUPERVISOR_CLEAN);
 
-    // The pair survives, byte-identical, and the branch is recorded rather than silent — a
-    // removal that simply did not happen is otherwise indistinguishable from one that ran
-    // and found no match.
+    // The branch is RECORDED rather than silent. A deferral that emitted nothing would be
+    // indistinguishable from a supervisor that simply had not reached teardown yet.
+    expect(await waitFor(() => rig.supEvents.includes('retirement_deferred'))).toBe(true);
+
+    // **It did not exit.** This is the assertion the old arm inverted.
+    const exitedEarly = await Promise.race([
+      rig.exit.then(() => true),
+      sleep(400).then(() => false),
+    ]);
+    expect(exitedEarly, 'a supervisor that cannot take the lease must not exit').toBe(false);
+
+    // Nothing was touched: no marker, pair byte-identical.
+    expect(readSupervisorExit(rig.dir).status).not.toBe('ok');
     expect(readPair(rig.dir)).toEqual(before);
-    expect(rig.supEvents).toContain('generation_pair_retained');
-    expect(lock.attempts()).toBe(1);
-    expect(lock.releases()).toBe(0);
+
+    // And it is genuinely still SERVING, not merely un-exited. "Keeps serving" is the whole
+    // justification for not exiting, so it is asserted rather than assumed.
+    const seam = new AvailabilitySeam();
+    const client = makeClient(rig.dir, seam);
+    const serving = await client.embed({
+      kind: 'query', texts: ['served while deferred'], serviceClass: 'foreground',
+    });
+    expect(serving.length).toBe(1);
+    expect(serving[0], 'a deferred supervisor must still serve').not.toBeNull();
+
+    // Two conditions, two records: this is a supervisor that did NOT retire, not one that
+    // retired and left its pair behind.
+    expect(rig.supEvents).not.toContain('generation_pair_retained');
+
+    // ---- the loop TERMINATES ----
+    lock.grant();
+    expect(await rig.exit).toBe(EXIT_SUPERVISOR_CLEAN);
+    expect(readPair(rig.dir)).toBeNull();
+    expect(lock.releases()).toBe(1);
+    // Several rounds of refusals preceded the grant, so this is the deferral loop's own
+    // signature rather than a single lucky attempt.
+    expect(lock.attempts()).toBeGreaterThan(1);
   }, 120_000);
 
   /**
@@ -2190,6 +2761,10 @@ describe('CP-063 §4.10 — a worker death the supervisor did not cause', () => 
       generation: () => 'c'.repeat(32),
       executionProfile: () => PROFILE,
       runtimeFacts: () => ({ nativeInferenceBuild: { resolution: 'manifest_resolved' } }),
+      // CPU stub: §4.10's replacement gate returns at its first line, so these arms keep
+      // asserting the ordinary bounded rule unchanged by the GPU posture work.
+      executionProvider: () => 'cpu' as const,
+      blockGpuProfile: () => { /* unreachable on a CPU stub */ },
       ensureStarted: async () => { ensureStartedCalls += 1; },
       // The host's notification, captured so the arm can raise it at a chosen instant.
       onUnexpectedDeath: (handler) => { captured.fire = handler; },
@@ -2248,7 +2823,7 @@ describe('§4.11.1a step 10 - a nesting failure verifies the worker died (D-2)',
     // positive control that makes the post-condition attributable: without it, "the worker is
     // dead" is equally satisfied by a worker that never started, and the arm could not detect
     // a survivor — which is the one thing it exists to detect.
-    let aliveAtAdoption: boolean | null = null;
+    let aliveAtAdoption: ProcessLiveness | null = null;
     let workerIdentity: ProcessIdentity | null = null;
 
     const failingAdoption: CustodyBackend = {
@@ -2271,6 +2846,8 @@ describe('§4.11.1a step 10 - a nesting failure verifies the worker died (D-2)',
         workerEntry: join(dir, 'worker.mjs'),
         workingDirectory: join(dir, 'run'),
         cacheRoot: join(dir, 'cache'),
+        // B1: the requested binding. A `worker.mjs` fixture loads no model; CPU is honest.
+        executionProvider: 'cpu',
         environment: buildCurrentIsolatedChildEnvironment() as Record<string, string>,
         readyDeadlineMs: 30_000,
         nestingFailureKillGraceMs: 5_000,
@@ -2294,7 +2871,7 @@ describe('§4.11.1a step 10 - a nesting failure verifies the worker died (D-2)',
     // Compared as a boolean expression rather than `expect(x).toBe(true)`: both are written
     // inside a callback, so TypeScript's control-flow analysis narrows them to `null` at the
     // read and an explicit annotation does not survive `const` initializer narrowing.
-    expect(aliveAtAdoption === true, 'the worker must have been running when adoption failed').toBe(true);
+    expect(aliveAtAdoption === 'alive', 'the worker must have been running when adoption failed').toBe(true);
     expect(identitySnapshot, 'the worker identity must have been captured').not.toBeNull();
 
     // The cause is recorded...
@@ -2312,7 +2889,109 @@ describe('§4.11.1a step 10 - a nesting failure verifies the worker died (D-2)',
     // cannot make a dead worker look alive or a live one look dead (§4.11.2).
     const stillAlive = await custody.isProcessAlive(identitySnapshot!);
     expect(stillAlive.ok, `liveness must be readable: ${stillAlive.ok ? '' : stillAlive.failure.reason}`).toBe(true);
-    expect(stillAlive.ok && stillAlive.value, 'no worker may survive a nesting failure').toBe(false);
+    // **`toBe('dead')`, not `not.toBe('alive')`.** Three-valued since BF-1, and the weak form
+    // would be satisfied by `unanswerable` — which is precisely the reading that must never
+    // stand in for a verified death on this path.
+    expect(stillAlive.ok && stillAlive.value, 'no worker may survive a nesting failure').toBe('dead');
+  }, 120_000);
+
+  /**
+   * **BF-1 — the same path, against a live process this account may not open.**
+   *
+   * The arm above is this one's positive control: with an ordinary, openable worker identity
+   * `killChild` reaches `worker_terminated`, so a `worker_death_unverified` here is
+   * attributable to the identity's readability and not to the path failing generally.
+   *
+   * `isProcessAlive` used to answer a boolean built on "could not open ⇒ not alive", so
+   * `ERROR_ACCESS_DENIED` — a **running** process — arrived at line 633 as `false` and was
+   * emitted as *"nesting failure: … verified dead"*. The prose directly above `killChild`
+   * already promised the opposite (*"Three-valued on purpose … verified dead, still alive, or
+   * unverifiable. Collapsing the third into the first would let an unobserved death read as an
+   * observed one"*), which is exactly how it survived six audit rounds: the property was
+   * asserted in a comment and defeated in the instrument beneath it.
+   *
+   * **What this arm establishes, stated exactly.** It establishes that the host does not
+   * RECORD a verified death for a process whose liveness was never read. It does **not**
+   * establish that a replacement is withheld: `WorkerHostDiagnostic` is a sink, and the
+   * supervisor does not branch on it — today's replacement gate is `custody.terminate()`'s
+   * `deathVerified` (BF-9's surface), not this verdict. The false record is what matters
+   * anyway, because §4.11.3's monitor and B2's harness both consume this primitive to decide
+   * whether a tree may be destroyed and a successor elected, and both are Stage-B work now
+   * being built on it.
+   *
+   * **Reachability in production, since a same-user child is normally openable.** The
+   * identity is captured eagerly at spawn and outlives the process; the two live cases are a
+   * PID recycled into a process this token may not open, and a host whose policy (protection,
+   * an endpoint agent) denies `PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE`. Neither is
+   * common; both are silent, and both resolve to "verified dead" under the old mapping.
+   *
+   * A mutation restoring the two-valued mapping flips the two assertions below.
+   */
+  test.if(IS_WINDOWS)('a nesting failure against an UNREADABLE identity records no verified death', async () => {
+    const { dir } = scaffoldScenario('bf1-unreadable-identity', { mode: 'noready' });
+
+    const identity = await custody.readProcessIdentity(process.pid);
+    expect(identity.ok, 'this process must be identity-readable').toBe(true);
+    if (!identity.ok) throw new Error('unreachable');
+
+    // `System`: always present, never openable by an ordinary token. Synthetic because
+    // `readProcessIdentity` CANNOT mint an identity for it — it needs `GetProcessTimes`
+    // through `OpenProcess`, which is the very call that is refused. `isProcessAlive` reads
+    // only the PID, so this reaches the real `OpenProcess(4)` on the real process.
+    const unreadableIdentity = fakeIdentity(4);
+
+    const unreadableAdoption: CustodyBackend = {
+      ...custody,
+      // The host captures the worker identity here (worker-host.ts §8). Redirecting it is
+      // what puts a live-but-unopenable process in front of the real liveness primitive;
+      // everything else — the spawn, the kill, the grace — stays real.
+      readProcessIdentity: async () => ({ ok: true, value: unreadableIdentity }),
+      adoptWorkerGeneration: async () => ({ ok: false, failure: { reason: 'custody_limit_readback_failed' } }),
+    };
+
+    const events: Array<{ event: WorkerHostDiagnostic; detail?: string }> = [];
+    const host = new BrokerWorkerHost(
+      {
+        workerEntry: join(dir, 'worker.mjs'),
+        workingDirectory: join(dir, 'run'),
+        cacheRoot: join(dir, 'cache'),
+        // B1: the requested binding. A `worker.mjs` fixture loads no model; CPU is honest.
+        executionProvider: 'cpu',
+        environment: buildCurrentIsolatedChildEnvironment() as Record<string, string>,
+        readyDeadlineMs: 30_000,
+        nestingFailureKillGraceMs: 5_000,
+      },
+      {
+        custody: unreadableAdoption,
+        outerTree: null,
+        supervisorIdentity: identity.value,
+        nowMs: () => Date.now(),
+        diagnostic: (event, detail) => { events.push({ event, detail }); },
+      },
+    );
+
+    await expect(host.ensureStarted()).rejects.toThrow(/adoption failed/);
+
+    // CALIBRATION of the arm's own premise: the primitive must actually find PID 4
+    // unanswerable in THIS environment. An elevated or otherwise unusual token could open it,
+    // and then the arm below would pass or fail for a reason that has nothing to do with the
+    // mapping under test.
+    const reading = await custody.isProcessAlive(unreadableIdentity);
+    expect(reading.ok && reading.value, 'PID 4 must be unopenable for this arm to discriminate').toBe('unanswerable');
+
+    // The verdict must be reached — silence is not a pass...
+    const verdicts = events.filter((e) => e.event === 'worker_terminated' || e.event === 'worker_death_unverified');
+    expect(verdicts.length, 'the kill must reach a verdict, not return silently').toBeGreaterThanOrEqual(1);
+
+    // ...and it must be the honest one. `toBe('worker_death_unverified')`, not
+    // `not.toBe('worker_terminated')`: the weak form would be satisfied by the verdict never
+    // being reached at all, which the length assertion above only partly closes.
+    expect(
+      verdicts[0]!.event,
+      `verdict detail: ${verdicts[0]!.detail ?? ''}`,
+    ).toBe('worker_death_unverified');
+    expect(events.map((e) => e.event), 'no verified death may be recorded for an unread process')
+      .not.toContain('worker_terminated');
   }, 120_000);
 });
 
@@ -2401,21 +3080,47 @@ describe('§4.6 - a response echoing another generation is rejected (D-4)', () =
     const live = String(released?.generation ?? '');
     expect(live, 'the released generation must be the pinned 32-hex shape').toMatch(/^[0-9a-f]{32}$/u);
 
-    // ARRIVAL CALIBRATION. The fixture must genuinely have answered, or "no vector was
-    // delivered" is equally satisfied by a worker that never responded — which is a different
-    // fact wearing the same result.
-    const responded = log.filter((e) => e.event === 'responded');
-    expect(responded.length, 'the fixture must have written a response').toBe(1);
-    expect(responded[0]!.echoed, 'and it must have echoed the WRONG generation')
-      .toBe('b'.repeat(32));
+    // ARRIVAL CALIBRATION, taken from the HOST's own record rather than the fixture's log.
+    //
+    // **The instrument this replaces asserted an ordering the fixture's source inverts.** It
+    // read `worker.jsonl` for a `responded` line the instant `dispatch()` resolved. But the
+    // fixture writes the response FRAME first and appends its log line after
+    // (`FIXTURE_WORKER_SOURCE`: `out(encodeResponseFrame(...))` then
+    // `ev({ event: 'responded' })`), so the parent can parse the frame, reject the echo and
+    // settle the dispatch before that append happens. In isolation the parent's work happens
+    // to be slower and the read succeeded 5/5; under CPU contention the scheduling flips and
+    // it read `Received: 0`. Passing was luck, not correctness — F-4, discriminated by
+    // 5x isolation (0 failures) against 3x a loaded partial suite (1 failure, this arm, with
+    // the CONTROL below passing in the same run).
+    //
+    // The replacement is the host's `stale_frame_rejected` diagnostic. It is CAUSALLY
+    // UPSTREAM of the outcome already awaited above — the host emits it while rejecting the
+    // frame, on the path that produces `worker_failed` — so it cannot lag the thing it
+    // calibrates, at any load. And it is strictly more informative: a host that received no
+    // frame cannot emit it at all, and its detail carries BOTH sides of the comparison, which
+    // is what makes "no vector was delivered" attributable to the echo rather than to a
+    // worker that never answered.
+    const stale = rig.hostEvents.filter((e) => e.event === 'stale_frame_rejected');
+    expect(stale.length, 'a frame must have ARRIVED and been rejected for its echo').toBe(1);
+    expect(stale[0]!.detail).toContain(`echo=${'b'.repeat(32)}`);
+    expect(stale[0]!.detail).toContain(`current=${live}`);
     // The two sides really are different, so the comparison under test is a live one.
     expect(live).not.toBe('b'.repeat(32));
 
-    // The rejection is recorded, and names both sides of the comparison.
-    const stale = rig.hostEvents.filter((e) => e.event === 'stale_frame_rejected');
-    expect(stale.length, 'the echo mismatch must be recorded').toBe(1);
-    expect(stale[0]!.detail).toContain(`echo=${'b'.repeat(32)}`);
-    expect(stale[0]!.detail).toContain(`current=${live}`);
+    // **The fixture-side `responded` read is deliberately GONE, and it is unreachable rather
+    // than merely slow.** A bounded 10,000 ms wait for it was tried first and measured: it
+    // timed out under the same load, at 10,184 ms, with the host assertions above already
+    // green. The cause is in `worker-host.ts` — the echo mismatch emits the diagnostic and
+    // then calls `onWorkerGone(...)`, which tears the worker down — while the fixture writes
+    // the response FRAME at `out(...)` and appends its `responded` line four statements
+    // later. The host can therefore reject, terminate, and settle the dispatch inside the
+    // fixture's own gap, and no wait can recover a line a killed process will never write.
+    // In isolation the fixture happened to win that race 5/5; that was luck.
+    //
+    // **Where the far-side agreement lives instead.** The residual this read was meant to
+    // retire — a host agreeing with its own mis-parse — is retired by the CONTROL below,
+    // which runs the SAME fixture with only the echoed field changed, is NOT terminated, and
+    // therefore reads the fixture's own log safely. Two arms, one variable.
 
     // And the consequence: no vector reaches the caller. A relabelling host would have
     // returned `ok` here with 768 perfectly good floats from a worker it could not identify.
@@ -2569,7 +3274,10 @@ function stubCustodyBackend(): CustodyBackend {
       value: {
         worker: fakeIdentity(processId),
         ownership: { killOnOwnerRelease: 'verified' },
-        terminate: async () => ({ ok: true, value: undefined }),
+        // The verified-death witness, not `undefined`. This object is cast at the boundary,
+        // so nothing would have flagged a stale shape here; a stub that cannot produce the
+        // witness the real backend produces is a stub that stops testing the real contract.
+        terminate: async () => ({ ok: true, value: { death: 'verified', elapsedMs: 0 } }),
         dispose: async () => { /* the fake child's streams outlive it deliberately */ },
       },
     }),
@@ -2614,6 +3322,9 @@ function makeFakeRig(name: string): FakeRig {
       workerEntry: join(dir, 'worker.mjs'),
       workingDirectory: join(dir, 'run'),
       cacheRoot: join(dir, 'cache'),
+      // B1: the requested binding. Nothing is spawned here, so this reaches no argv — it is
+      // still stated rather than defaulted, because the READY cross-check reads it.
+      executionProvider: 'cpu',
       readyDeadlineMs: 15_000,
       // No `environment` override: the production allowlist path runs and is inert here,
       // because nothing is spawned. Convention 1 governs real children; this is not one.
@@ -2656,7 +3367,13 @@ function readyFrame(canonical: string, profile: ComparedCore): Uint8Array {
     status: 'ready',
     executionProfile: profile,
     canonicalProfile: canonical,
-    runtimeFacts: { nativeInferenceBuild: { resolution: 'manifest_resolved' } },
+    runtimeFacts: {
+      nativeInferenceBuild: { resolution: 'manifest_resolved' },
+      // B1: strictly validated by the host as a positive integer. A literal is correct here
+      // — this helper builds frames for in-process arms with no child to read an environment
+      // from, and no arm compares this value against a parent's.
+      hostLogicalProcessors: 8,
+    },
   }));
 }
 
@@ -2821,4 +3538,966 @@ describe('CP-063 §4.6 — a frame from a SUPERSEDED generation is rejected by s
 
     await teardownFake(rig);
   }, 60_000);
+});
+
+/* ========================================================================= */
+/* The SUPERVISOR CENSUS — an OS-level instrument, and what it can/cannot see */
+/* ========================================================================= */
+
+/**
+ * One reading of the outer job's live process list.
+ *
+ * **Three states, never two.** `jobPids === null` means the job could not be opened or could
+ * not be read; it does **not** mean zero. `adapter-win32.ts:307-310` states the same invariant
+ * for the inner job — *"an unreadable list is never reported as an empty one"* — and it is
+ * sharper here, because this census's whole job is to answer "how many supervisors exist" and
+ * the answer it must never invent is "none".
+ */
+interface CensusSample {
+  readonly atMs: number;
+  /** Every live pid in the outer job, or `null` when absent/unreadable. */
+  readonly jobPids: readonly number[] | null;
+  readonly detail: string;
+  /** Those job members that announced themselves as supervisors. */
+  readonly supervisorPids: readonly number[];
+}
+
+/**
+ * Every process a census arm creates, and every custody handle it holds.
+ *
+ * **Nothing outlives the file.** Swept BY PID, never by image name — the runner, this test
+ * process and these fixtures are all the same executable, so an image-name sweep would kill
+ * the suite running it.
+ */
+const spawnedCensusPids: number[] = [];
+const censusDisposers: Array<() => Promise<void>> = [];
+
+/**
+ * The pids that have announced themselves as supervisors, from their own marker files.
+ *
+ * Read fresh on every sample rather than accumulated, so a marker written mid-episode is
+ * picked up. The set only ever grows on disk; liveness is the job's business, not this
+ * function's — a pid that announced and then died simply stops appearing in `jobPids`.
+ */
+function announcedSupervisors(dir: string): Set<number> {
+  const raw = join(dir, 'raw');
+  const out = new Set<number>();
+  if (!existsSync(raw)) return out;
+  for (const name of readdirSync(raw)) {
+    const m = /^sup-(\d+)\.json$/.exec(name);
+    if (m !== null) out.add(Number(m[1]));
+  }
+  return out;
+}
+
+/**
+ * Read the outer job by the name the singleton derives, and census its members.
+ *
+ * **Opening and closing a handle here is safe, and the reason is worth stating** because
+ * `KILL_ON_JOB_CLOSE` makes the opposite plausible. `election.ts:565-577` transfers the
+ * ownership handle *into* the supervisor and closes the elector's copy inside the transaction,
+ * so a live supervisor always holds one — this census can never be the last handle while
+ * there is anything to count. When there is nothing alive the job is already gone and the open
+ * fails, which is the `null` case above.
+ */
+function censusOnce(dir: string, announced: ReadonlySet<number>): CensusSample {
+  const names = resolveSingletonNames(dir);
+  let lastError = 0;
+  for (const name of names.openNames) {
+    const opened = w32.openJobByName(name);
+    if (opened.handle === w32.NULL_HANDLE) { lastError = opened.error; continue; }
+    try {
+      const list = w32.readJobProcessIds(opened.handle);
+      if (!list.ok || list.assigned === null) {
+        return { atMs: Date.now(), jobPids: null, detail: `unreadable(${list.error})`, supervisorPids: [] };
+      }
+      const pids = list.pids.slice(0, list.assigned);
+      return {
+        atMs: Date.now(), jobPids: pids, detail: `read:${name}`,
+        supervisorPids: pids.filter((p) => announced.has(p)),
+      };
+    } finally {
+      w32.closeHandle(opened.handle);
+    }
+  }
+  return { atMs: Date.now(), jobPids: null, detail: `absent(${lastError})`, supervisorPids: [] };
+}
+
+/** Sample the census continuously. 50 ms is 20 Hz — twice the brief's ≥ 10 Hz floor. */
+function startCensus(dir: string, intervalMs = 50): { stop(): CensusSample[] } {
+  const samples: CensusSample[] = [censusOnce(dir, announcedSupervisors(dir))];
+  const timer = setInterval(() => {
+    samples.push(censusOnce(dir, announcedSupervisors(dir)));
+  }, intervalMs);
+  (timer as unknown as { unref?: () => void }).unref?.();
+  return { stop(): CensusSample[] { clearInterval(timer); return samples; } };
+}
+
+/**
+ * A supervisor stand-in that ANNOUNCES itself and then stays alive to be counted.
+ *
+ * Spawned through the production chain — a client's `autoStart` names it as `supervisorEntry`,
+ * so `election.ts`'s `createSupervisorSpawn` renders the real six-flag argv and
+ * `spawnCustodiedSupervisor` puts it in the real outer job. It never binds an endpoint or
+ * serves: its only job is to be a **countable second supervisor** if one is ever elected.
+ *
+ * **It must outlive the sampling interval, and that is not padding.** A successor that exited
+ * immediately would be invisible at 20 Hz, and "no second supervisor was ever seen" would be
+ * satisfied by a race rather than by the property.
+ */
+const CENSUS_SUCCESSOR_SOURCE = `
+import fs from 'node:fs';
+import path from 'node:path';
+const argv = process.argv.slice(2);
+const R = argv[argv.indexOf('--runtime-dir') + 1];
+const raw = path.join(R, 'raw');
+fs.mkdirSync(raw, { recursive: true });
+fs.writeFileSync(path.join(raw, 'sup-' + process.pid + '.json'),
+  JSON.stringify({ pid: process.pid, argv, at: Date.now() }));
+const deadline = Date.now() + 60000;
+const tick = setInterval(() => {
+  if (fs.existsSync(path.join(R, 'stop-successors')) || Date.now() > deadline) {
+    clearInterval(tick);
+    process.exit(0);
+  }
+}, 50);
+`;
+
+/**
+ * A real client process: real `BrokerClient`, real `autoStart`, no overrides.
+ *
+ * **Repair must be genuinely reachable, or "no client repaired" is free.** `runRepair` is
+ * gated on `autoStart` being present, so a client without it cannot repair and would satisfy
+ * the census trivially. This one composes the real backend through `client.ts`'s own dynamic
+ * imports, exactly as production does.
+ *
+ * It rebuilds the profile from `PROFILE_INPUTS` plus the shared
+ * `RUNTIME_DEFAULT_SESSION_OPTIONS` rather than receiving a serialized `ComparedCore`, so the
+ * two sides cannot drift through a JSON round-trip.
+ */
+const CENSUS_CLIENT_SOURCE = (clientUrl: string, availUrl: string, profileUrl: string): string => `
+import fs from 'node:fs';
+import net from 'node:net';
+
+const job = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const { BrokerClient } = await import(${JSON.stringify(clientUrl)});
+const { AvailabilitySeam } = await import(${JSON.stringify(availUrl)});
+const { buildComparedCore, RUNTIME_DEFAULT_SESSION_OPTIONS } = await import(${JSON.stringify(profileUrl)});
+
+const expectedProfile = buildComparedCore({
+  ...job.profileInputs, sessionOptions: RUNTIME_DEFAULT_SESSION_OPTIONS,
+});
+const seam = new AvailabilitySeam();
+const reasons = [];
+seam.subscribe((u) => { reasons.push(u.reason); });
+
+const client = new BrokerClient(
+  { runtimeDirectory: job.runtimeDirectory, expectedProfile, handshakeTimeoutMs: job.handshakeTimeoutMs },
+  {
+    connect: (endpoint) => new Promise((resolve, reject) => {
+      const s = net.connect(endpoint);
+      s.once('connect', () => { resolve(s); });
+      s.once('error', reject);
+    }),
+    nowMs: () => Date.now(),
+    availability: seam,
+    pid: process.pid,
+    startTime: String(Date.now()),
+    autoStart: job.autoStart,
+  },
+);
+
+// Armed BEFORE the gate: the parent must observe arming while this process is still running,
+// so the marker is a FILE rather than a stream drained at EOF.
+fs.writeFileSync(job.resultPath + '.armed', String(process.pid));
+const gateDeadline = Date.now() + 120000;
+while (!fs.existsSync(job.startGate) && Date.now() < gateDeadline) {
+  await new Promise((r) => { setTimeout(r, 2); });
+}
+
+let served = false;
+let attempts = 0;
+const deadline = Date.now() + job.serveDeadlineMs;
+while (Date.now() < deadline) {
+  attempts += 1;
+  try {
+    const vectors = await client.embed({ kind: 'document', texts: [job.text], serviceClass: 'foreground' });
+    if (vectors[0] !== null && vectors[0] !== undefined) { served = true; break; }
+  } catch (e) {
+    reasons.push('threw:' + String((e && e.message) || e));
+  }
+  await new Promise((r) => { setTimeout(r, job.retryMs); });
+}
+
+// Written synchronously before teardown: a socket close that throws must not cost the evidence.
+fs.writeFileSync(job.resultPath, JSON.stringify({
+  tag: job.tag, pid: process.pid, served, attempts,
+  repairTrace: [...client.lastRepairTrace()],
+  reasons,
+}));
+process.exit(served ? 0 : 7);
+`;
+
+interface CensusClientResult {
+  readonly tag: string;
+  readonly pid: number;
+  readonly served: boolean;
+  readonly attempts: number;
+  readonly repairTrace: string[];
+  readonly reasons: string[];
+}
+
+/** Lay down the two fixtures a census scenario needs, and return their paths. */
+function scaffoldCensusFixtures(dir: string): { successorEntry: string; clientEntry: string } {
+  const successorEntry = join(dir, 'census-successor.mjs');
+  writeFileSync(successorEntry, CENSUS_SUCCESSOR_SOURCE);
+  const clientEntry = join(dir, 'census-client.mjs');
+  writeFileSync(clientEntry, CENSUS_CLIENT_SOURCE(
+    pathToFileURL(join(SRC, 'client.ts')).href,
+    pathToFileURL(join(SRC, 'availability.ts')).href,
+    pathToFileURL(join(SRC, 'execution-profile.ts')).href,
+  ));
+  return { successorEntry, clientEntry };
+}
+
+/* ========================================================================= */
+/* §4.4 / DD-10 — a supervisor AT ITS CAP is refused, never repaired          */
+/* ========================================================================= */
+
+/**
+ * **The negative the Stage-B contract audit named as owed, in its own words:** *"an arm in
+ * which a live supervisor at cap survives repair is owed either way."*
+ *
+ * The audit established by source trace that `accept()`-then-`destroy()` at
+ * `MAX_PRE_HANDSHAKE_CONNECTIONS` reached a client as a bare peer close → `unreachable` →
+ * `endpoint_unreachable`, which is a DD-10 repair trigger whose destructive branch is gated on
+ * `treeLiveness` — and liveness answers **alive**, because the supervisor is alive. A busy
+ * supervisor was a repairable one, and the busier the host the likelier the repair.
+ *
+ * §4.4 now writes one content-free `busy` frame before closing, so the peer classifies
+ * `endpoint_busy` and triage refuses it as `peer_busy`.
+ *
+ * **Why this arm is not vacuous, stated because it easily could be.** "No repair happened" is
+ * satisfied trivially by a client that *cannot* repair — and `makeClient` is exactly such a
+ * client, because it composes no `autoStart` and `runRepair` is gated on it. This arm
+ * therefore builds a client **with** `autoStart` and **without** `electOverride` or
+ * `repairOverride`, which is the composition that reaches the real backend through its own
+ * dynamic imports. Repair is genuinely reachable here; it is simply not taken. The cap is
+ * separately witnessed by `pre_handshake_cap_refused`, so "the client was refused" cannot be
+ * satisfied by a cap that was never hit.
+ */
+describe('CP-063 §4.4 — the pre-handshake cap refuses with a typed frame, and is not repair-eligible', () => {
+  const CAP = 2;
+
+  test.if(IS_WINDOWS)('DECISIVE — a live supervisor at its cap survives a repair-capable client, then serves it', async () => {
+    const rig = makeRunRig('cap-refusal', {
+      mode: 'echo',
+      // Deterministic rather than raced. At production values this means holding 16 sockets
+      // inside a 5,000 ms handshake deadline, and a flake would be indistinguishable from the
+      // defect under test. The code path exercised is the production one.
+      maxPreHandshakeConnections: CAP,
+      handshakeDeadlineMs: 60_000,
+    });
+    expect(await awaitServing(rig)).toBe(true);
+
+    // A successor that exits at once, so a spawn reached under mutation leaves nothing behind.
+    const noopSuccessor = join(rig.dir, 'noop-successor.mjs');
+    writeFileSync(noopSuccessor, 'process.exit(0);\n');
+
+    // ---- saturate the cap with raw PRE-HANDSHAKE sockets ----
+    // They connect and send nothing, so each sits in `awaiting_hello` and counts against
+    // `pendingConnectionCount` — the population §4.4's cap actually bounds.
+    const held: Socket[] = [];
+    for (let i = 0; i < CAP; i += 1) {
+      const socket = await new Promise<Socket>((resolve, reject) => {
+        const s = connect(rig.endpoint);
+        s.once('connect', () => { resolve(s); });
+        s.once('error', reject);
+      });
+      held.push(socket);
+      openSockets.push(socket);
+    }
+
+    const seam = new AvailabilitySeam();
+    const events = collect(seam);
+    const client = new BrokerClient(
+      { runtimeDirectory: rig.dir, expectedProfile: PROFILE, handshakeTimeoutMs: 5_000 },
+      {
+        connect: (endpoint) => new Promise((resolve, reject) => {
+          const s = connect(endpoint);
+          openSockets.push(s);
+          s.once('connect', () => { resolve(s as never); });
+          s.once('error', reject);
+        }),
+        nowMs: () => Date.now(),
+        availability: seam,
+        pid: process.pid,
+        startTime: '1',
+        // **Repair is REACHABLE here.** No `electOverride`, no `repairOverride`: `runRepair`
+        // composes the real custody backend and the real election lock through its own
+        // string-literal dynamic imports, exactly as production does.
+        autoStart: {
+          supervisorEntry: noopSuccessor,
+          workerEntry: join(rig.dir, 'worker.mjs'),
+          cacheRoot: join(rig.dir, 'cache'),
+          buildIdentity: 'cp063-cap-refusal',
+          executionProvider: 'cpu',
+          lockWaitMs: 2_000,
+          startWaitMs: 400,
+          startPollMs: 50,
+          failureBound: { threshold: 5, windowMs: 600_000, cooldownMs: 300_000 },
+        },
+      },
+    );
+
+    const refusedOut = await client.embed({
+      kind: 'query', texts: ['at the cap'], serviceClass: 'foreground',
+    });
+
+    // ---- the cap was GENUINELY reached — without this the arm proves nothing ----
+    expect(rig.supEvents, 'the cap must actually have refused someone').toContain('pre_handshake_cap_refused');
+
+    // ---- and repair was NOT entered, though it was reachable ----
+    const trace = client.lastRepairTrace();
+    expect(trace, 'triage must refuse a busy peer before the lock').not.toContain('repair_triage_passed');
+    expect(trace).not.toContain('repair_lock_held');
+    expect(trace.length).toBe(0);
+
+    // `unavailable`, not `unreachable`: the peer answered and said it was working. Under the
+    // pre-fix close this is `unreachable`, so the reason flips with the frame.
+    expect(refusedOut).toEqual([null]);
+    expect(events.length).toBe(1);
+    expect(events[0]?.reason).toBe('unavailable');
+
+    // ---- the supervisor is untouched, and serves once the cap clears ----
+    // "All eventually served" is the other half of the claim: a refusal that permanently
+    // denied the client would satisfy every assertion above.
+    for (const s of held) { try { s.destroy(); } catch { /* gone */ } }
+    expect(await waitFor(() => rig.supEvents.includes('pre_handshake_cap_refused'))).toBe(true);
+
+    const servedOut = await client.embed({
+      kind: 'query', texts: ['after the cap cleared'], serviceClass: 'foreground',
+    });
+    expect(servedOut.length).toBe(1);
+    expect(servedOut[0], 'the same supervisor must serve once its cap clears').not.toBeNull();
+  }, 120_000);
+});
+
+/* ========================================================================= */
+/* The census instrument, CALIBRATED before anything is concluded from it     */
+/* ========================================================================= */
+
+/**
+ * **Four readings, because a census that cannot be wrong establishes nothing.**
+ *
+ * The two arms below conclude "exactly one supervisor" and "never two" from this instrument.
+ * Both conclusions are of the form *nothing was seen*, which is exactly what a broken census
+ * reports. So it is passed a positive case and two **confusable** negatives first, and the
+ * negatives are chosen to fail in the two different ways this instrument actually could:
+ *
+ *   - a live process **in the job** that is not a supervisor — tests that membership alone is
+ *     not treated as supervisor-hood;
+ *   - a live process that **announces itself a supervisor but is not in the job** — the sharp
+ *     one, because it is what distinguishes reading OS job membership from reading the marker
+ *     files. A census implemented by globbing `sup-*.json` would pass every other check here
+ *     and fail this one.
+ */
+describe('CP-063 — the supervisor census discriminates', () => {
+  test.if(IS_WINDOWS)('absence is not zero; a member is counted; a non-member and a non-supervisor are not', async () => {
+    const dir = join(ROOT, 'census-cal');
+    mkdirSync(join(dir, 'run'), { recursive: true });
+    mkdirSync(join(dir, 'raw'), { recursive: true });
+
+    // (1) ABSENCE. Nothing has ever been spawned here, so the named job does not exist.
+    const cold = censusOnce(dir, announcedSupervisors(dir));
+    expect(cold.jobPids, 'an absent job reads as null, NEVER as an empty list').toBeNull();
+    expect(cold.detail).toContain('absent');
+
+    const announcing = join(dir, 'announcing.mjs');
+    writeFileSync(announcing, CENSUS_SUCCESSOR_SOURCE);
+    const silent = join(dir, 'silent.mjs');
+    writeFileSync(silent,
+      'const t = setInterval(() => {}, 50);\nsetTimeout(() => { clearInterval(t); process.exit(0); }, 60000);\n');
+
+    const address = await custody.deriveTreeAddress(dir);
+    expect(address.ok, 'the tree address must derive').toBe(true);
+    if (!address.ok) throw new Error('unreachable');
+
+    const spawnInto = async (script: string, args: readonly string[]): Promise<number> => {
+      const c = await custody.spawnCustodiedSupervisor({
+        executablePath: process.execPath,
+        arguments: [script, ...args],
+        workingDirectory: join(dir, 'run'),
+        environment: buildCurrentIsolatedChildEnvironment() as Record<string, string>,
+      }, address.value);
+      expect(c.ok, 'the custodied spawn must succeed').toBe(true);
+      if (!c.ok) throw new Error('unreachable');
+      const pid = c.value.supervisor.processId;
+      spawnedCensusPids.push(pid);
+      censusDisposers.push(async () => { await c.value.dispose(); });
+      return pid;
+    };
+
+    // (2) POSITIVE — an announcing job member is counted.
+    const memberPid = await spawnInto(announcing, ['--runtime-dir', dir]);
+    expect(await waitFor(() => announcedSupervisors(dir).has(memberPid), 20_000),
+      'the member must announce itself').toBe(true);
+    const withMember = censusOnce(dir, announcedSupervisors(dir));
+    expect(withMember.jobPids, 'the job is readable once a member exists').not.toBeNull();
+    expect(withMember.jobPids, 'and the member is in it').toContain(memberPid);
+    expect(withMember.supervisorPids, 'and it counts as a supervisor').toContain(memberPid);
+
+    // (3) CONFUSABLE NEGATIVE — in the job, but never announced.
+    const silentPid = await spawnInto(silent, []);
+    expect(await waitFor(() => {
+      const s = censusOnce(dir, announcedSupervisors(dir));
+      return s.jobPids !== null && s.jobPids.includes(silentPid);
+    }, 20_000), 'the silent process must join the job').toBe(true);
+    const withSilent = censusOnce(dir, announcedSupervisors(dir));
+    expect(withSilent.jobPids, 'the silent process IS a job member').toContain(silentPid);
+    expect(withSilent.supervisorPids, 'but is NOT counted as a supervisor').not.toContain(silentPid);
+
+    // (4) THE SHARP NEGATIVE — announces, but is not in the job. A marker-file census passes
+    //     (2) and (3) and fails here; that is the whole point of running it.
+    const outsider = Bun.spawn([process.execPath, announcing, '--runtime-dir', dir], {
+      cwd: join(dir, 'run'),
+      env: buildCurrentIsolatedChildEnvironment() as Record<string, string>,
+      stdio: ['ignore', 'ignore', 'ignore'],
+    });
+    spawnedCensusPids.push(outsider.pid);
+    expect(await waitFor(() => announcedSupervisors(dir).has(outsider.pid), 20_000),
+      'the outsider must announce itself, or this negative tests nothing').toBe(true);
+    const withOutsider = censusOnce(dir, announcedSupervisors(dir));
+    expect(withOutsider.jobPids, 'the outsider is NOT a job member').not.toContain(outsider.pid);
+    expect(withOutsider.supervisorPids,
+      'so it is not counted — the census reads job membership, not marker files')
+      .not.toContain(outsider.pid);
+
+    // (5) DEATH returns the census to absent/empty, so "zero" is reachable for a real reason.
+    writeFileSync(join(dir, 'stop-successors'), '1');
+    try { outsider.kill(); } catch { /* already gone */ }
+    const tree = await custody.openTreeByAddress(address.value);
+    if (tree.ok) { await tree.value.terminate(1); await tree.value.dispose(); }
+    expect(await waitFor(() => {
+      const s = censusOnce(dir, announcedSupervisors(dir));
+      return s.jobPids === null || s.jobPids.length === 0;
+    }, 30_000), 'after termination the census must read empty or absent').toBe(true);
+  }, 180_000);
+});
+
+/* ========================================================================= */
+/* CENSUS (a) — 20 real client processes against a supervisor AT ITS CAP      */
+/* ========================================================================= */
+
+/**
+ * **The census the Stage-B contract audit asked for, with real client processes.**
+ *
+ * The cap arm above establishes the same safety property through the *repair/election*
+ * instrument: `lastRepairTrace().length === 0` entails no election ran. That is a sound
+ * inference and it was disclosed as standing in for a census. This arm asks the question the
+ * operating system can answer instead: **across the whole episode, was a second supervisor
+ * ever created?**
+ *
+ * Twenty real client processes contend for one supervisor whose pre-handshake cap is 3, so
+ * refusal is not incidental — most of them meet it. Each is repair-capable (real `autoStart`,
+ * no `electOverride`/`repairOverride`), and each names {@link CENSUS_SUCCESSOR_SOURCE} as its
+ * `supervisorEntry`, so a repair that fired would spawn a **countable** supervisor into the
+ * real outer job through the real `election.ts` chain.
+ *
+ * ## What the census counts here, stated exactly rather than implied
+ *
+ * `makeRunRig` runs the supervisor **in this process** with `outerTree: null` — putting the
+ * test runner in a kill-on-close job is pass 9's recorded hazard. So the OS census counts
+ * *spawned* supervisors, and the in-process one is accounted separately by the fact that it is
+ * still serving. The claim "exactly one supervisor at every sample" is therefore: **zero
+ * spawned supervisors in the outer job at every sample, and the one in-process supervisor
+ * still serving at the end.**
+ *
+ * **`process.pid` is deliberately NOT the identity witness.** For an in-process supervisor it
+ * cannot change, so asserting it would be a check that cannot fail. What can change — and what
+ * a successor election would change — is the published generation, so `R/token` and
+ * `R/endpoint` are compared byte-for-byte across the episode instead.
+ */
+describe('CP-063 §4.4 — CENSUS: a live supervisor at its cap survives 20 repair-capable clients', () => {
+  const CAP = 3;
+  const CLIENTS = 20;
+
+  test.if(IS_WINDOWS)('DECISIVE — no successor is ever spawned, no client repairs, all are served', async () => {
+    // **A worker with latency, deliberately.** Against a zero-latency fixture all twenty
+    // clients were served in ~750 ms, the cap barely bound, and the census had almost no
+    // episode to observe (measured: 5 samples). 120 ms per dispatch makes the contention real
+    // — twenty clients through a cap of three — so the refusal path is genuinely exercised and
+    // the census watches a multi-second episode rather than a blink.
+    const rig = makeRunRig('cap-census', {
+      mode: 'slow',
+      delayMs: 120,
+      maxPreHandshakeConnections: CAP,
+      handshakeDeadlineMs: 60_000,
+    });
+    expect(await awaitServing(rig), 'the rig must be serving before the clients start').toBe(true);
+
+    const { successorEntry, clientEntry } = scaffoldCensusFixtures(rig.dir);
+    const startGate = join(rig.dir, 'start-gate');
+
+    const tokenBefore = readFileSync(join(rig.dir, 'token'), 'utf8');
+    const endpointBefore = readFileSync(join(rig.dir, 'endpoint'), 'utf8');
+
+    const jobs = Array.from({ length: CLIENTS }, (_, i) => {
+      const tag = `c${i}`;
+      const resultPath = join(rig.dir, 'raw', `client-${tag}.json`);
+      const jobPath = join(rig.dir, `job-${tag}.json`);
+      writeFileSync(jobPath, JSON.stringify({
+        tag,
+        runtimeDirectory: rig.dir,
+        handshakeTimeoutMs: 30_000,
+        profileInputs: PROFILE_INPUTS,
+        text: `census client ${tag}`,
+        serveDeadlineMs: 90_000,
+        retryMs: 150,
+        resultPath,
+        startGate,
+        autoStart: {
+          supervisorEntry: successorEntry,
+          workerEntry: join(rig.dir, 'worker.mjs'),
+          cacheRoot: join(rig.dir, 'cache'),
+          buildIdentity: 'cp063-cap-census',
+          executionProvider: 'cpu',
+          lockWaitMs: 2_000,
+          startWaitMs: 3_000,
+          startPollMs: 50,
+          failureBound: { threshold: 8, windowMs: 600_000, cooldownMs: 0 },
+        },
+      }));
+      return { tag, jobPath, resultPath };
+    });
+
+    const children = jobs.map((j) => Bun.spawn([process.execPath, clientEntry, j.jobPath], {
+      cwd: join(rig.dir, 'run'),
+      env: buildCurrentIsolatedChildEnvironment() as Record<string, string>,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    }));
+    for (const c of children) spawnedCensusPids.push(c.pid);
+
+    // All twenty arm themselves first, so the contention is real rather than a staggered
+    // sequence of interpreter starts in which each client discovers the previous one's work.
+    expect(await waitFor(() => jobs.every((j) => existsSync(`${j.resultPath}.armed`)), 120_000),
+      'all clients must arm before the gate opens').toBe(true);
+
+    // **Saturate the cap with raw pre-handshake sockets and HOLD it past M-3's re-probe gap.**
+    //
+    // Measured, not anticipated: without this the arm passed under mutation M-C1 (the typed
+    // `busy` frame dropped). Twenty clients clear a cap of three in ~3 s, so no client ever
+    // sustained the `M3_REPROBE_GAP_UNREACHABLE_MS` = 5,250 ms of *consecutive* unreachable
+    // that DD-10's second probe needs — the defect was real and simply did not manifest here,
+    // while the single-client cap arm above (which holds its sockets for the whole episode)
+    // killed the mutant outright. An arm that cannot fail when the property it names breaks is
+    // not measuring that property, so the contention is made SUSTAINED rather than transient.
+    const held: Socket[] = [];
+    for (let i = 0; i < CAP; i += 1) {
+      const sock = await new Promise<Socket>((resolve, reject) => {
+        const s = connect(rig.endpoint);
+        s.once('connect', () => { resolve(s); });
+        s.once('error', reject);
+      });
+      held.push(sock);
+      openSockets.push(sock);
+    }
+
+    // 100 Hz — ten times the brief's ≥ 10 Hz floor, so a successor that lived only a few
+    // hundred milliseconds could not slip between samples.
+    const census = startCensus(rig.dir, 10);
+    writeFileSync(startGate, '1');
+
+    // Released comfortably past the 5,250 ms gap, so a client that is going to complete a
+    // repair has the room to do it — and then the cap clears and everyone is served, which is
+    // what keeps "the refusal is not permanent" a real assertion rather than a hope.
+    const releaseHeld = setTimeout(() => {
+      for (const s of held) { try { s.destroy(); } catch { /* already gone */ } }
+    }, 7_000);
+    (releaseHeld as unknown as { unref?: () => void }).unref?.();
+
+    const exits = await Promise.all(children.map((c) => c.exited));
+    clearTimeout(releaseHeld);
+    for (const s of held) { try { s.destroy(); } catch { /* already gone */ } }
+    const samples = census.stop();
+
+    /* ---- the OS census ------------------------------------------------------------- */
+    expect(samples.length, 'the census must actually have sampled').toBeGreaterThan(10);
+    const populated = samples.filter((s) => s.supervisorPids.length > 0);
+    expect(populated.map((s) => ({ at: s.atMs, pids: [...s.supervisorPids] })),
+      'NO successor supervisor may exist at ANY sample').toEqual([]);
+
+    /* ---- the published generation is the one that started -------------------------- */
+    expect(readFileSync(join(rig.dir, 'token'), 'utf8'),
+      'R/token is unchanged — no successor rotated the generation').toBe(tokenBefore);
+    expect(readFileSync(join(rig.dir, 'endpoint'), 'utf8'),
+      'R/endpoint is unchanged').toBe(endpointBefore);
+
+    /* ---- the cap was genuinely reached, and no client repaired --------------------- */
+    expect(rig.supEvents, 'the cap must actually have been hit, or "refused" is free')
+      .toContain('pre_handshake_cap_refused');
+
+    const results = jobs.map((j) => JSON.parse(readFileSync(j.resultPath, 'utf8')) as CensusClientResult);
+
+    // **What is asserted is that no repair COMPLETES, and the weaker claim is disclosed
+    // rather than asserted away.**
+    //
+    // The first run of this arm found one client of twenty reaching
+    // `["repair_triage_passed", "repair_lock_held"]` against a live, healthy, serving
+    // supervisor. **The observation is real and is kept. The mechanism first offered for it
+    // was inferred from the trace shape and has since been MEASURED FALSE** — see the B6
+    // probes (`stage-b/harness/b6`, evidence §b6). The retracted explanation was that the
+    // named-pipe instance limit refuses at *connect*, where no supervisor code path can write
+    // D2's typed frame, so the client classifies `endpoint_unreachable`. Measured on this
+    // runtime (Bun 1.3.14 / Windows 10.0.19045), that cannot happen in this arm's window:
+    //
+    //   - a connect against a pipe with no free instance does **not** error. It BLOCKS, and
+    //     succeeds as soon as the listener frees one — 200/200 connected against a listener
+    //     whose accept loop was starved for 10 s, every client waiting the block out;
+    //   - it errors only after ~30,005 ms (Win32 `WaitNamedPipeW`), and then `ECONNREFUSED`,
+    //     never `ENOENT` (which is the *absent*-pipe code, returned in ~3 ms).
+    //
+    // This arm's whole episode is ~7-10 s, so no connect here can have produced an error at
+    // all. The `unreachable` therefore arose AFTER the connect succeeded — `'peer closed'`,
+    // a flight-1 write failure, or the handshake deadline — i.e. somewhere on D2's own
+    // refusal path, where the supervisor writes the busy frame and then closes. Which of
+    // those it was is **not established**, and is deliberately not guessed at a second time.
+    //
+    // D3's widening then makes an `unreachable` observation against a **present** pair
+    // repair-eligible, which is why the lock was taken. It stopped there: M-3's
+    // two-consecutive-probe rule is what held the line, and the census above is what proves
+    // nothing was destroyed.
+    //
+    // So `trace.length === 0` would assert a falsehood. Asserting the triage entry's PRESENCE
+    // would be worse — it is a load-dependent race, and an arm that required it would be flaky
+    // by construction. The safety property holds either way, and it is the one that matters.
+    const ADVANCED: readonly string[] = [
+      'repair_probe_failed_first', 'repair_probe_failed_second',
+      'repair_successor_elected', 'repair_tree_terminated', 'repair_stuck_draining_confirmed',
+    ];
+    const advanced = results.filter((r) => r.repairTrace.some((s) => ADVANCED.includes(s)));
+    const triaged = results.filter((r) => r.repairTrace.length > 0);
+    expect(advanced.map((r) => ({ tag: r.tag, trace: r.repairTrace })),
+      'NO client may advance past the election lock against a live, serving supervisor'
+      + ` — ${String(triaged.length)}/${String(CLIENTS)} entered triage: `
+      + JSON.stringify(triaged.map((r) => r.repairTrace))).toEqual([]);
+
+    /* ---- and the refusal was not permanent ----------------------------------------- */
+    const unserved = results.filter((r) => !r.served);
+    expect(unserved.map((r) => ({ tag: r.tag, attempts: r.attempts, reasons: r.reasons })),
+      'every client is eventually served by the SAME supervisor').toEqual([]);
+    expect(exits.every((c) => c === 0), `all clients exit 0 — got ${JSON.stringify(exits)}`).toBe(true);
+
+    // At least one client had to retry, or the cap never bit and this arm proves nothing about
+    // busy refusal. `pre_handshake_cap_refused` above says the supervisor refused; this says a
+    // client experienced it.
+    expect(results.some((r) => r.attempts > 1),
+      'at least one client must have been refused and retried').toBe(true);
+
+    rig.stop();
+  }, 300_000);
+});
+
+/* ========================================================================= */
+/* CENSUS (b) — a RETIRING supervisor is never doubled                        */
+/* ========================================================================= */
+
+/** Is anything accepting connections on this endpoint right now? */
+function connectProbe(endpoint: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const s = connect(endpoint);
+    const done = (ok: boolean): void => { try { s.destroy(); } catch { /* gone */ } resolve(ok); };
+    s.once('connect', () => { done(true); });
+    s.once('error', () => { done(false); });
+  });
+}
+
+/**
+ * Wait until the endpoint stops accepting — i.e. until §4.9's teardown has closed it.
+ *
+ * **A raw socket, deliberately, and not a client request.** §4.9's idle rule is
+ * *request*-based: every accepted dispatch advances `lastAcceptedAtMs`, so a client polling
+ * `embed()` through the idle window would hold the supervisor open forever and the arm would
+ * measure a retirement that never happened. A connect-and-drop touches the admission path
+ * without accepting a dispatch, so the clock the rule reads is untouched.
+ */
+async function awaitEndpointClosed(endpoint: string, ms: number): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (!await connectProbe(endpoint)) return true;
+    await sleep(25);
+  }
+  return false;
+}
+
+/**
+ * **The emergent property, observed rather than entailed.**
+ *
+ * The lease-first ordering closes the doubling hazard *by construction*, and M-1 already proves
+ * the ordering load-bearing. What neither establishes is the property itself: that across a
+ * live idle exit, with a repair-capable client racing it, **two supervisors never coexist**.
+ * That is what this samples for — though sampling a property is not the same as attributing it
+ * to a mechanism, and the scope section below states exactly which of the two this arm delivers.
+ *
+ * ## What this arm establishes, and what it does NOT — corrected 2026-09-05 (re-verification F-1)
+ *
+ * **This rig runs the retiring supervisor and this client in ONE process on ONE thread**
+ * (`makeRunRig` → `runSupervisor` on `productionElectionLock`; `new BrokerClient` below), and a
+ * Win32 named mutex is **re-entrant per thread** — an owning thread's further waits return at
+ * once with an incremented recursion count. Measured with a cross-process positive control
+ * (`WAIT_TIMEOUT` while the parent holds) and a post-release negative control. So between these
+ * two participants the election lease **excludes nothing**.
+ *
+ * **Established here:** the repair actor's *non-destructive behaviour* across a real idle exit —
+ * it passes triage, takes the lock, fails one probe and then does nothing (asserted below: no
+ * second failure, no termination, no repair-elected successor, and no sample showing two) — and
+ * the *auto-start* successor path, `generationsOpened === 1`, the successor arriving through
+ * `shouldAutoStart` rather than through repair.
+ *
+ * **NOT established: that the LEASE is what prevents a doubling.** It cannot be, in this
+ * topology. The arm is *unattributive*, not blind — a doubling would still have been counted had
+ * one occurred, which is what the anti-vacuity assertion protects. D1's exclusion rests instead
+ * on the source ordering (the lease is acquired before `supervisor.stop()` and released after the
+ * compare-and-remove, so the whole endpoint-down/pair-present interval is under it) and on
+ * mutation **M-1**, whose arms inject a `ControlledLock` and are therefore untouched by
+ * re-entrancy. A cross-process observation is a Phase-D field-test observable — the same item
+ * §9.1 item 13's two-process holder-crash arm names.
+ *
+ * The name below still says DECISIVE. It is decisive for the assertions it makes; it is **not**
+ * decisive for lease exclusion. The name is left alone deliberately, because the evidence's
+ * failing/passing-name accounting is keyed to it; renaming it is queued for Rev 47.
+ *
+ * ### The retracted record, kept because the error is the instructive part
+ *
+ * ~~*"Coexistence is NOT producible at shipped constants, and the measurement says why."*~~ A
+ * pre-D1 confusable negative was built, run, and then removed along with the production seam
+ * written to drive it (`RunSupervisorOptions.unleasedEndpointCloseForTest`), on the ground that
+ * it produced observations **indistinguishable** from the shipped order — same trace
+ * `["repair_triage_passed", "repair_lock_held", "repair_probe_failed_first"]`, retirement
+ * completing at **+3,245 ms** against the pre-D1 arm's **+3,246 ms**, and unmoved by four
+ * interventions: holding the worker's exit (`stopHoldMs`), raising the teardown lease wait to
+ * 20,000 ms, cutting the client handshake timeout to 500 ms, and cutting §4.7's start wait to
+ * 200 ms, with the lease acquired *uncontended on the first attempt every time*.
+ *
+ * That was explained here as **"M-3 does not hold the election lease across its 5,250 ms
+ * re-probe gap"**, and that sentence is **false about the shipped code**: `runRepair` acquires
+ * the lease, opens its `try`, sleeps the gap *inside* it, and releases in the `finally`
+ * (`monitor.ts:754`, `:761`, `:901-903`, `:996-999`, whose own comment states it owns the lease
+ * for the whole sequence). The real account of those numbers is the per-thread re-entrancy
+ * above: the seam could not have discriminated **in this rig**, cross-process it would have, and
+ * its revert therefore rests on an instrument artefact and is re-opened as a cost call. Do not
+ * re-derive the retracted conclusion from the numbers — they are consistent with both orderings
+ * precisely because the instrument could not tell them apart.
+ *
+ * **What keeps this arm from being vacuous instead:** the calibration block proves the census
+ * discriminates in general, and the arm itself asserts that the census **saw** the successor
+ * in this very runtime directory. "Never two" is therefore a measurement by an instrument
+ * demonstrably counting, not the silence of a blind one.
+ *
+ * ## What "two supervisors" means for an in-process rig, stated exactly
+ *
+ * The OS census counts *spawned* supervisors in the outer job; the rig's own supervisor runs
+ * in this process (`outerTree: null`, pass 9's hazard) and is counted by whether it has
+ * finished retiring. **And that asymmetry is the very reason doubling is producible here**: a
+ * repair terminates the tree *by address*, and the in-process supervisor is not in it, so it
+ * survives the termination and goes on owning its worker while a successor is elected beside
+ * it. That is M-2's shape reached through §4.9 instead of through the cap.
+ */
+describe('CP-063 §4.9 — CENSUS: a retiring supervisor is never doubled', () => {
+  interface RetirementObservation {
+    readonly samples: CensusSample[];
+    readonly retiredAtMs: number | null;
+    readonly maxTotal: number;
+    readonly doubledAt: Array<{ atMs: number; spawned: number[]; retired: boolean }>;
+    readonly generationsOpened: number;
+    readonly repairTrace: string[];
+    /** Everything needed to explain an unexpected result WITHOUT another guess. */
+    readonly timeline: string;
+  }
+
+  async function runRetirement(name: string): Promise<RetirementObservation> {
+    // `makeRunRig` already fixes `idlePollMs` at 50, so a 1,200 ms window is sampled ~24 times.
+    //
+    // **`stopHoldMs` is what makes the retirement window real, and it is required by BOTH
+    // arms.** The `echo` worker exits the instant stdin closes, so `host.stop()`'s 2,000 ms
+    // race resolved in ~50 ms and the whole window between the endpoint closing and the pair
+    // being removed was ~100 ms. The supervisor then won every lease race and the pre-D1
+    // negative could not reproduce the defect at all (measured: `maxTotal` 1, not 2). Holding
+    // the worker's exit makes `host.stop()` burn its bound, so the window is the one the
+    // shipped constants actually permit. The positive arm gets the same window, which
+    // strengthens it: it no longer passes merely because there was nothing to exploit.
+    const rig = makeRunRig(name, {
+      mode: 'echo',
+      idleShutdownMs: 1_200,
+      stopHoldMs: 5_000,
+    });
+    expect(await awaitServing(rig), `${name}: the rig must serve before it retires`).toBe(true);
+
+    const { successorEntry } = scaffoldCensusFixtures(rig.dir);
+
+    let retiredAtMs: number | null = null;
+    void rig.exit.then(() => { retiredAtMs = Date.now(); }, () => { retiredAtMs = Date.now(); });
+
+    const seam = new AvailabilitySeam();
+    const client = new BrokerClient(
+      // **Short, because the window it has to act inside is short.** `host.stop()` caps the
+      // pre-`tryAcquire` stretch of the pre-D1 order at its own 2,000 ms race, so a client
+      // spending 5,000 ms on a handshake timeout cannot take the election lock before the
+      // retiring supervisor reaches it — measured, and the reason the first attempt at this
+      // negative saw the supervisor acquire the lease on its very first try.
+      { runtimeDirectory: rig.dir, expectedProfile: PROFILE, handshakeTimeoutMs: 500 },
+      {
+        connect: (endpoint) => new Promise((resolve, reject) => {
+          const s = connect(endpoint);
+          openSockets.push(s);
+          s.once('connect', () => { resolve(s as never); });
+          s.once('error', reject);
+        }),
+        nowMs: () => Date.now(),
+        availability: seam,
+        pid: process.pid,
+        startTime: '1',
+        // Repair-capable, and its successor is COUNTABLE — a real election through the real
+        // chain puts this fixture in the real outer job.
+        autoStart: {
+          supervisorEntry: successorEntry,
+          workerEntry: join(rig.dir, 'worker.mjs'),
+          cacheRoot: join(rig.dir, 'cache'),
+          buildIdentity: 'cp063-retire-census',
+          executionProvider: 'cpu',
+          lockWaitMs: 2_000,
+          // **200 ms, and this is the parameter that decides whether the negative is
+          // reachable at all.** §4.7's bounded wait for a *starting* supervisor runs before
+          // the repair path, so at 3,000 ms the client spent its whole opportunity waiting:
+          // measured twice, the supervisor acquired its lease uncontended at +3,236/+3,240 ms
+          // while the client was still inside that wait, and had finished retiring 3.4 s
+          // before the successor came up. Nothing here is starting — the supervisor is
+          // retiring — so the wait buys nothing and costs the entire window.
+          startWaitMs: 200,
+          startPollMs: 50,
+          failureBound: { threshold: 8, windowMs: 600_000, cooldownMs: 0 },
+        },
+      },
+    );
+
+    // One served request first: without it, an all-null later could equally mean the client
+    // never worked. It also seeds §4.9's idle clock from a real acceptance.
+    const first = await client.embed({ kind: 'document', texts: ['before retirement'], serviceClass: 'foreground' });
+    expect(first[0], `${name}: the supervisor must serve before it retires`).not.toBeNull();
+
+    const t0 = Date.now();
+    const census = startCensus(rig.dir, 10);
+
+    // Nothing is sent while the idle window elapses — see `awaitEndpointClosed`.
+    expect(await awaitEndpointClosed(rig.endpoint, 60_000),
+      `${name}: the endpoint must close, or no retirement happened`).toBe(true);
+    const closedAtMs = Date.now();
+
+    // From here the client drives the repair path, inside the window.
+    // **Stop at the FIRST successor.** The census fixture publishes no endpoint, so a client
+    // left running rediscovers `no_supervisor` and elects again — measured: **eight**
+    // generations opened in 60 s. §4.9's claim is about the ONE generation the retirement
+    // hands over to, so the arm must stop exactly where that claim does.
+    const deadline = Date.now() + 60_000;
+    let served = false;
+    while (Date.now() < deadline && announcedSupervisors(rig.dir).size === 0) {
+      try {
+        const v = await client.embed({ kind: 'document', texts: ['through retirement'], serviceClass: 'foreground' });
+        if (v[0] !== null && v[0] !== undefined) { served = true; break; }
+      } catch { /* the endpoint is down; that is the condition under test */ }
+      await sleep(50);
+    }
+    // A successor must actually have been reached, or nothing was ever countable.
+    expect(await waitFor(() => announcedSupervisors(rig.dir).size > 0, 30_000),
+      `${name}: a successor supervisor must eventually be elected (served=${String(served)})`).toBe(true);
+    const firstSuccessorAtMs = Date.now();
+    // Keep sampling past the successor's arrival: coexistence, if it happens, happens HERE —
+    // the successor is up while the retiring supervisor is still blocked on its lease.
+    await sleep(1_500);
+
+    const samples = census.stop();
+    rig.stop();
+    try { await rig.exit; } catch { /* already returned */ }
+
+    const doubledAt = samples
+      .map((s) => ({
+        atMs: s.atMs,
+        spawned: [...s.supervisorPids],
+        retired: retiredAtMs !== null && s.atMs >= retiredAtMs,
+      }))
+      .filter((s) => s.spawned.length + (s.retired ? 0 : 1) >= 2);
+    const maxTotal = Math.max(...samples.map(
+      (s) => s.supervisorPids.length + (retiredAtMs !== null && s.atMs >= retiredAtMs ? 0 : 1)));
+
+    const gens = readGenerations(rig.dir);
+    const rel = (t: number | null): string => (t === null ? 'never' : `+${String(t - t0)}ms`);
+    const spawnedSpan = samples.filter((s) => s.supervisorPids.length > 0);
+    const timeline = [
+      `t0=census start; endpointClosed=${rel(closedAtMs)}`,
+      `firstSuccessor=${rel(firstSuccessorAtMs)}; retired=${rel(retiredAtMs)}`,
+      `samples=${String(samples.length)} spanning ${rel(samples[samples.length - 1]?.atMs ?? null)}`,
+      `samplesWithSpawned=${String(spawnedSpan.length)}`
+        + (spawnedSpan.length > 0
+          ? ` first=${rel(spawnedSpan[0]!.atMs)} last=${rel(spawnedSpan[spawnedSpan.length - 1]!.atMs)}`
+          : ''),
+      `repairTrace=${JSON.stringify(client.lastRepairTrace())}`,
+      `generationsOpened=${gens.status === 'ok' ? String(gens.record.generationsOpened) : gens.status}`,
+    ].join(' | ');
+    return {
+      samples,
+      retiredAtMs,
+      maxTotal,
+      doubledAt,
+      generationsOpened: gens.status === 'ok' ? gens.record.generationsOpened : -1,
+      repairTrace: [...client.lastRepairTrace()],
+      timeline,
+    };
+  }
+
+  test.if(IS_WINDOWS)('DECISIVE — across a live idle exit, no sample shows two supervisors', async () => {
+    const o = await runRetirement('retire-census');
+
+    expect(o.samples.length, 'the census must actually have sampled').toBeGreaterThan(10);
+    expect(o.retiredAtMs, 'the supervisor must have retired').not.toBeNull();
+    expect(o.doubledAt, `NO sample may show two supervisors. ${o.timeline}`).toEqual([]);
+    expect(o.maxTotal, `the population never exceeds one. ${o.timeline}`).toBe(1);
+
+    // **The anti-vacuity check, in situ.** Everything above is of the form *nothing was seen*,
+    // which is exactly what a blind instrument reports. The calibration block proves the
+    // census discriminates in general; this proves it was not blind **in this arm**, against
+    // this runtime directory's own outer job — it did see a spawned supervisor, at samples the
+    // timeline names. Without it, "never two" would be satisfiable by a census that counted
+    // nothing at all.
+    const withSpawned = o.samples.filter((s) => s.supervisorPids.length > 0);
+    expect(withSpawned.length,
+      `the census must have SEEN the successor, or "never two" is vacuous. ${o.timeline}`)
+      .toBeGreaterThan(0);
+
+    // The successor is a NEW generation, opened exactly once, and only after the retirement.
+    expect(o.generationsOpened,
+      `exactly one generation is opened — the successor’s. ${o.timeline}`).toBe(1);
+
+    // **A repair actor DOES reach the lock here, and that is recorded rather than asserted
+    // away.** The trace is `["repair_triage_passed", "repair_lock_held",
+    // "repair_probe_failed_first"]`: the client's repair passed triage against the retiring
+    // supervisor's present-pair/silent-endpoint state and took the election lock. It stops
+    // there — M-3's second probe never confirms — so nothing is destroyed and no competing
+    // successor is elected, which is what the population assertions above establish. **Why it
+    // never confirms is NOT established by this arm** (see the scope section in the docstring):
+    // the retirement removes the pair at +3,245 ms, inside M-3's 5,250 ms gap, so the second
+    // probe most likely reads an absent pair and settles `endpoint_vanished` — which emits no
+    // note, hence a trace ending at `..._first`. That reading accounts for every recorded
+    // number but was not re-run with the settle status captured; it is inference, not a
+    // measurement, and is marked as such.
+    //
+    // This is pinned so a future change that let the chain run to completion here would fail
+    // this arm rather than pass it quietly.
+    expect(o.repairTrace, `the repair must not advance past the first probe. ${o.timeline}`)
+      .not.toContain('repair_probe_failed_second');
+    expect(o.repairTrace, `no successor may be elected by REPAIR. ${o.timeline}`)
+      .not.toContain('repair_successor_elected');
+    expect(o.repairTrace, `and nothing may be terminated. ${o.timeline}`)
+      .not.toContain('repair_tree_terminated');
+  }, 300_000);
+
 });

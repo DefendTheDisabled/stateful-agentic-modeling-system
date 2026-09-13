@@ -60,7 +60,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { compareDescriptorFacts, type SecurityDescriptorFacts } from '../../src/embedding/broker/adapter.js';
-import { Supervisor, type SupervisorDiagnostic, type WorkerHost } from '../../src/embedding/broker/supervisor.js';
+import {
+  Supervisor,
+  type ConnectionCounters,
+  type SupervisorDiagnostic,
+  type WorkerHost,
+} from '../../src/embedding/broker/supervisor.js';
 import { BrokerClient } from '../../src/embedding/broker/client.js';
 import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
 import { buildComparedCore, type ComparedCore } from '../../src/embedding/broker/execution-profile.js';
@@ -82,7 +87,7 @@ import {
   parseHandshakeServerProof,
   parseHealthObject,
 } from '../../src/embedding/broker/protocol.js';
-import { enteredRepair, monitor, triage, type MonitorTreeOps } from '../../src/embedding/broker/monitor.js';
+import { enteredRepair, monitor, triage, type MonitorTreeOps, type TriageContext } from '../../src/embedding/broker/monitor.js';
 import type { ProbeOutcome } from '../../src/embedding/broker/discovery.js';
 import type { ElectionLock, LockHandle } from '../../src/embedding/broker/election.js';
 import { refusingLiveness } from '../fixtures/broker-liveness-fixtures.js';
@@ -927,6 +932,10 @@ function stubWorker(
     generation: () => GENERATION,
     executionProfile: () => PROFILE,
     runtimeFacts: () => ({ nativeInferenceBuild: { resolution: 'manifest_resolved' } }),
+    // CPU stub: §4.10's replacement gate returns at its first line, so this arm keeps
+    // asserting the ordinary bounded rule unchanged by the GPU posture work.
+    executionProvider: () => 'cpu' as const,
+    blockGpuProfile: () => { /* unreachable on a CPU stub */ },
     // This stub reports its state directly and owns no process, so there is nothing to
     // start. Resolving immediately is the honest implementation rather than a stub of one:
     // these arms exist to drive admission and the account chain with NO model process.
@@ -959,6 +968,9 @@ interface Harness {
   token: Uint8Array;
   supervisor: Supervisor;
   events: SupervisorDiagnostic[];
+  /** Phase D §7.2c — one entry per `connectionsChanged` notification, holding the counters as
+   *  they stood when it fired. The seam the composition root hangs the debounced write on. */
+  countNotices: ConnectionCounters[];
 }
 
 const openHarnesses: Harness[] = [];
@@ -983,11 +995,13 @@ async function startSupervisor(
 ): Promise<Harness> {
   const { dir, endpoint, token } = provision(name);
   const events: SupervisorDiagnostic[] = [];
+  const countNotices: ConnectionCounters[] = [];
   const supervisor = new Supervisor(
     {
       runtimeDirectory: dir,
       endpoint,
       buildIdentity: 'sams-test',
+      singletonScope: null,
       handshakeDeadlineMs: opts.handshakeDeadlineMs,
       maxPreHandshakeConnections: opts.cap,
     },
@@ -996,11 +1010,16 @@ async function startSupervisor(
       worker: opts.worker ?? stubWorker(),
       nowMs: () => Date.now(),
       diagnostic: (event) => { events.push(event); },
+      // Phase D §7.2c. Recording the counters AT the notification rather than reading them
+      // afterwards is what makes "the record is written on close" checkable: the composition
+      // root writes synchronously from this callback, so what a listener can see here is
+      // exactly what would reach `R/diagnostics`.
+      connectionsChanged: () => { countNotices.push(supervisor.connectionCounters()); },
     },
   );
   const started = await supervisor.start();
   expect(started.ok, `supervisor must start: ${started.ok ? '' : started.detail}`).toBe(true);
-  const harness: Harness = { dir, endpoint, token, supervisor, events };
+  const harness: Harness = { dir, endpoint, token, supervisor, events, countNotices };
   openHarnesses.push(harness);
   return harness;
 }
@@ -1250,7 +1269,7 @@ describe('§9.1 item 9(4)(c) - absent/truncated/malformed token records reach BO
 
     const events: SupervisorDiagnostic[] = [];
     const supervisor = new Supervisor(
-      { runtimeDirectory: dir, endpoint, buildIdentity: 'sams-test' },
+      { runtimeDirectory: dir, endpoint, buildIdentity: 'sams-test', singletonScope: null },
       { channel, worker: stubWorker(), nowMs: () => Date.now(), diagnostic: (e) => { events.push(e); } },
     );
     const started = await supervisor.start();
@@ -1267,7 +1286,7 @@ describe('§9.1 item 9(4)(c) - absent/truncated/malformed token records reach BO
       const { dir, endpoint } = provision(name);
       writeFileSync(join(dir, TOKEN_FILE), bytes);
       const supervisor = new Supervisor(
-        { runtimeDirectory: dir, endpoint, buildIdentity: 'sams-test' },
+        { runtimeDirectory: dir, endpoint, buildIdentity: 'sams-test', singletonScope: null },
         { channel, worker: stubWorker(), nowMs: () => Date.now() },
       );
       const started = await supervisor.start();
@@ -1469,6 +1488,158 @@ describe('§9.1 item 9(4)(f) - the 5,000 ms deadline and the 16-connection cap, 
       h.events.filter((e) => e === 'pre_handshake_cap_refused').length,
       'a descriptor read at the cap must be refused like any other connection',
     ).toBeGreaterThan(before);
+  }, 30_000);
+});
+
+/* ------------------------------------------------------------------------- */
+/* Phase D §7.2c — the connection counters, over a real channel               */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Drive one peer all the way through §4.4's four flights and leave it admitted.
+ *
+ * **`pid` is a parameter, and it has to be.** §5 registers one connection per plugin process
+ * on the self-reported `{pid,startTime}`, so two peers claiming this process's pid would meet
+ * the honest-duplicate refusal and the second would never be admitted — an arm asserting
+ * "two live connections" would then be asserting the opposite of what it measured.
+ */
+async function admitPeer(h: Harness, pid: number): Promise<RawPeer> {
+  const peer = await RawPeer.connect(h.endpoint);
+  const nonceC = generateNonce();
+  peer.send(encodeHandshakeClientHello(nonceC));
+  const f2 = JSON.parse((await peer.next())!.json) as { nonce_s: string };
+  peer.send(encodeHandshakeClientProof(
+    computeProof(h.token, PROOF_DOMAIN_CLIENT, nonceC, f2.nonce_s), pid, '1',
+  ));
+  expect(await peer.next(), 'flight 4 must arrive — the peer is admitted').not.toBeNull();
+  return peer;
+}
+
+const settleIo = (ms = 150): Promise<void> => new Promise((r) => { setTimeout(r, ms); });
+
+describe('CP-063 Phase D §7.2c — live connection counts, over a real channel', () => {
+  test('two peers admitted: live 2, peak 2, cumulative 2 — then one closes and only LIVE falls', async () => {
+    // The arm the mid-window patch exists for. Field reading 1 found `R/diagnostics` unchanged
+    // across a served probe connection, so observable 7 — live concurrency, the
+    // `BACKGROUND_CLIENT_WAIT_MS` re-adjudication's data source — had no instrument at all.
+    const h = await startSupervisor('phase-d-counts', { handshakeDeadlineMs: 20_000 });
+
+    // The zero point, so every number below is a CHANGE rather than a coincidence.
+    expect(h.supervisor.connectionCounters()).toEqual({
+      connectionsAdmitted: 0, connectionsLive: 0, preHandshakeLive: 0,
+      peakLive: 0, capRefusals: 0, busyFramesDelivered: 0, handshakeTimeouts: 0,
+      // Mid-window patch 2's eighth counter. Zero here for the same reason as the rest: no peer
+      // has connected, so no frame has arrived.
+      framesObserved: 0,
+    });
+
+    const a = await admitPeer(h, 90_001);
+    const b = await admitPeer(h, 90_002);
+
+    const both = h.supervisor.connectionCounters();
+    expect(both.connectionsLive, 'two peers are admitted at once').toBe(2);
+    expect(both.peakLive).toBe(2);
+    expect(both.connectionsAdmitted).toBe(2);
+    expect(both.preHandshakeLive, 'both completed the handshake').toBe(0);
+
+    a.socket.destroy();
+    expect(await a.waitClosed(3_000)).toBe(true);
+    await settleIo();
+
+    const afterClose = h.supervisor.connectionCounters();
+    // **The three counters answer three different questions, and this is where that is
+    // established.** A single "connections" number could satisfy any one of these assertions;
+    // only their divergence at this moment shows they are distinct facts.
+    expect(afterClose.connectionsLive, 'live falls with the close').toBe(1);
+    expect(afterClose.peakLive, 'the high-water mark is what survives the gap between writes').toBe(2);
+    expect(afterClose.connectionsAdmitted, 'cumulative admissions never fall').toBe(2);
+
+    b.socket.destroy();
+    await settleIo();
+    expect(h.supervisor.connectionCounters().connectionsLive).toBe(0);
+    expect(h.supervisor.connectionCounters().peakLive, 'peak still reports the busiest moment').toBe(2);
+  }, 30_000);
+
+  test('the CHANGE notification fires on accept, on admission and on close', async () => {
+    // The seam the composition root hangs the debounced write on. If it did not fire on close,
+    // the record would report a busy supervisor forever after its last client left — which is
+    // reading 1's defect wearing the opposite sign.
+    const h = await startSupervisor('phase-d-notify', { handshakeDeadlineMs: 20_000 });
+    const atStart = h.countNotices.length;
+
+    const peer = await admitPeer(h, 90_010);
+    const afterAdmit = h.countNotices.length;
+    // At least two: the accept (pre-handshake population changed) and the admission.
+    expect(afterAdmit - atStart).toBeGreaterThanOrEqual(2);
+    expect(h.countNotices.at(-1)?.connectionsLive).toBe(1);
+    // The notification carries a peak that ALREADY includes the change it announces — a
+    // listener writing synchronously from here must not publish a stale high-water mark.
+    expect(h.countNotices.at(-1)?.peakLive).toBe(1);
+
+    peer.socket.destroy();
+    expect(await peer.waitClosed(3_000)).toBe(true);
+    await settleIo();
+
+    expect(h.countNotices.length, 'a close must notify').toBeGreaterThan(afterAdmit);
+    expect(h.countNotices.at(-1)?.connectionsLive).toBe(0);
+  }, 30_000);
+
+  test('a cap refusal increments capRefusals, and a DELIVERED busy frame increments its own counter', async () => {
+    // `capRefusals` and `busyFramesDelivered` are deliberately two counters rather than two
+    // names for one event: their difference is the population that reached no peer, which is
+    // the population that can misclassify this live supervisor as `endpoint_unreachable` and
+    // draw a DD-10 repair onto it. Equality here is a RESULT — the current construction
+    // delivered 1,825 of 1,825 on the real path (§b7) — not a tautology.
+    const cap = 2;
+    const h = await startSupervisor('phase-d-cap', { handshakeDeadlineMs: 20_000, cap });
+
+    const held: RawPeer[] = [];
+    for (let i = 0; i < cap; i += 1) held.push(await RawPeer.connect(h.endpoint));
+    await settleIo();
+    expect(h.supervisor.connectionCounters().preHandshakeLive).toBe(cap);
+    expect(h.supervisor.connectionCounters().capRefusals, 'at the cap, nothing is refused yet').toBe(0);
+
+    const overflow = await RawPeer.connect(h.endpoint);
+    expect(await overflow.waitClosed(3_000)).toBe(true);
+    await settleIo();
+
+    const counters = h.supervisor.connectionCounters();
+    expect(counters.capRefusals).toBe(1);
+    expect(counters.busyFramesDelivered, 'the typed busy frame reached this peer').toBe(1);
+    // The refusal allocated no slot — §4.4's "without allocating a request slot", now also
+    // visible in the counters rather than only in `pendingConnectionCount`.
+    expect(counters.preHandshakeLive).toBe(cap);
+    expect(counters.connectionsAdmitted).toBe(0);
+  }, 30_000);
+
+  test('a peer that never completes the handshake is counted as a handshake timeout, not a connect timeout', async () => {
+    // The supervisor's honest analogue of a connect timeout. A client that times out
+    // *connecting* never reaches this process, so a `connectTimeouts` field here could only
+    // ever be zero — an assertion that cannot fail. What it genuinely observes is a peer that
+    // connected and did not finish, which is this.
+    const h = await startSupervisor('phase-d-deadline-count', { handshakeDeadlineMs: 200 });
+    expect(h.supervisor.connectionCounters().handshakeTimeouts).toBe(0);
+
+    const peer = await RawPeer.connect(h.endpoint);
+    peer.send(encodeHandshakeClientHello(generateNonce()));
+    expect(await peer.next(), 'the server proves first, then waits').not.toBeNull();
+    expect(await peer.waitClosed(3_000)).toBe(true);
+    await settleIo();
+
+    const counters = h.supervisor.connectionCounters();
+    expect(counters.handshakeTimeouts).toBe(1);
+    expect(counters.connectionsAdmitted, 'a timed-out peer was never admitted').toBe(0);
+    expect(counters.connectionsLive).toBe(0);
+    expect(counters.preHandshakeLive, 'and it left the pending population').toBe(0);
+
+    // CONTROL: the counter tracks the DEADLINE, not any close. A peer that completes and then
+    // disconnects must not be counted as a timeout.
+    const good = await startSupervisor('phase-d-deadline-control', { handshakeDeadlineMs: 20_000 });
+    const ok = await admitPeer(good, 90_020);
+    ok.socket.destroy();
+    await settleIo();
+    expect(good.supervisor.connectionCounters().handshakeTimeouts).toBe(0);
+    expect(good.supervisor.connectionCounters().connectionsAdmitted).toBe(1);
   }, 30_000);
 });
 
@@ -1723,7 +1894,21 @@ const DRAINING_HEALTH = {
   state: 'draining' as const,
   executionProfile: null,
   runtimeFacts: null,
+  singletonScope: null,
 };
+
+const STARTING_HEALTH = { ...DRAINING_HEALTH, state: 'starting' as const };
+
+/** §4.10's stuck-`draining` bound, small enough to cross deliberately in an arm. */
+const STUCK_AFTER_MS = 1_000;
+
+/**
+ * The triage context for arms whose trigger is `unproven_peer`, where the duration
+ * discriminator does not apply. `drainingForMs: null` fails closed — the correct default for
+ * a caller that tracks no window — so an arm cannot reach repair through this constant by
+ * accident.
+ */
+const NO_DRAINING: TriageContext = { drainingForMs: null, stuckDrainingAfterMs: STUCK_AFTER_MS };
 
 describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () => {
   test('a healthy POST-rotation supervisor is proven under the lock and NOT repaired', async () => {
@@ -1740,7 +1925,7 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
     const dispatched: string[][] = [];
     const events: SupervisorDiagnostic[] = [];
     const supervisor = new Supervisor(
-      { runtimeDirectory: dir, endpoint: endpoint2, buildIdentity: 'sams-test' },
+      { runtimeDirectory: dir, endpoint: endpoint2, buildIdentity: 'sams-test', singletonScope: null },
       {
         channel,
         worker: stubWorker({}, dispatched),
@@ -1750,7 +1935,10 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
     );
     const started = await supervisor.start();
     expect(started.ok, 'the post-rotation supervisor must start').toBe(true);
-    openHarnesses.push({ dir, endpoint: endpoint2, token: token2, supervisor, events });
+    // Registered for teardown only. This supervisor is constructed without a
+    // `connectionsChanged` sink — the arm is about repair triage, not §7.2c — so the notice
+    // list is empty by construction rather than merely unpopulated.
+    openHarnesses.push({ dir, endpoint: endpoint2, token: token2, supervisor, events, countNotices: [] });
 
     const lock = new RecordingLock();
     const tree = recordingTree();
@@ -1762,6 +1950,7 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
         trigger: { status: 'unproven_peer', detail: 'client held the pre-rotation pair' },
         lockWaitMs: 500,
         executionProvider: 'cpu',
+        triageContext: NO_DRAINING,
       },
       { lock, probe: healthProbe, tree: tree.ops, election: electionDeps(lock, spawns) },
     );
@@ -1832,6 +2021,7 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
         trigger: { status: 'unproven_peer', detail: 'squatter' },
         lockWaitMs: 500,
         executionProvider: 'cpu',
+        triageContext: NO_DRAINING,
       },
       { lock, probe: healthProbe, tree: tree.ops, election: electionDeps(lock, spawns) },
     );
@@ -1874,6 +2064,7 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
         trigger: { status: 'unproven_peer', detail: 'silent peer' },
         lockWaitMs: 500,
         executionProvider: 'cpu',
+        triageContext: NO_DRAINING,
       },
       { lock, probe: healthProbe, tree: tree.ops, election: electionDeps(lock, spawns) },
     );
@@ -1896,7 +2087,7 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
     const spawns: string[] = [];
 
     const outcome = await monitor(
-      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu' },
+      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu', triageContext: NO_DRAINING },
       { lock, probe: healthProbe, tree: tree.ops, election: electionDeps(lock, spawns) },
     );
 
@@ -1919,7 +2110,7 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
     const spawns: string[] = [];
 
     const outcome = await monitor(
-      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu' },
+      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu', triageContext: NO_DRAINING },
       { lock, probe: healthProbe, tree: tree.ops, election: electionDeps(lock, spawns) },
     );
 
@@ -1929,8 +2120,73 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
     expect(spawns.length, 'but a successor is still elected').toBe(1);
   });
 
-  test('an endpoint that VANISHED under the lock is not a proof failure, so nothing is killed', async () => {
-    // Records exist and are well-formed; nothing is bound to the endpoint they name.
+  /**
+   * **`endpoint_vanished` is gated on the OBSERVATION, not the trigger — and that moved a
+   * behaviour, so it is pinned in both directions here.**
+   *
+   * Rev 46 carried a trigger-keyed release: an `unproven_peer` entrance whose under-lock probe
+   * returned `unreachable` was answered `endpoint_vanished` **even with its generation pair
+   * still present**. Stage B removes it. The two arms below are the halves of what replaced
+   * it, and they are deliberately adjacent because reading either alone misstates the rule.
+   */
+  test('an ABSENT pair under the lock is `endpoint_vanished` — and the probe is never reached', async () => {
+    // The protection that SURVIVES, unchanged and for every entrance. A generation that
+    // retired between discovery and the lock leaves no records, `probeUnderLock` performs the
+    // paired read BEFORE it probes, and the absence short-circuits to a release.
+    const dir = join(root, 'arm-e-absent-pair');
+    mkdirSync(dir, { recursive: true });
+
+    const lock = new RecordingLock();
+    const tree = recordingTree();
+    const spawns: string[] = [];
+    let probed = 0;
+
+    const outcome = await monitor(
+      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu', triageContext: NO_DRAINING },
+      {
+        lock,
+        probe: async (e, t) => { probed += 1; return healthProbe(e, t); },
+        tree: tree.ops,
+        election: electionDeps(lock, spawns),
+      },
+    );
+
+    expect(outcome.status).toBe('endpoint_vanished');
+    expect(enteredRepair(outcome)).toBe(false);
+    // The ordering witness: the pair read precedes the probe, so an absent pair costs no
+    // connection attempt and can reach no destructive branch.
+    expect(probed, 'an absent pair is decided before any probe').toBe(0);
+    expect(tree.livenessCalls.length).toBe(0);
+    expect(tree.terminateCalls.length).toBe(0);
+    expect(spawns.length).toBe(0);
+    expect(lock.released).toBe(1);
+  });
+
+  test('a PRESENT pair whose endpoint is silent now reaches the tree instrument — a stated widening', async () => {
+    // **This arm asserts the OPPOSITE of what it did through Rev 46, and the change is real
+    // rather than a harness artifact.** Records exist and are well-formed; nothing is bound to
+    // the endpoint they name. Rev 46 released this as `endpoint_vanished` for the
+    // `unproven_peer` entrance; it now proceeds to the three-valued tree instrument.
+    //
+    // **Why the release could not be kept.** It was keyed on `request.trigger.status`, and the
+    // trigger records *why the client came*, not what is true under the lock. Keeping a
+    // trigger-keyed exception is what made the same observation mean two different things
+    // depending on the entrance — the shape both Stage-B audit lenses reached a defect
+    // through.
+    //
+    // **Why it is safe to widen, and the warrant is COMPOSITIONAL rather than local.** A
+    // present pair with a silent endpoint is no longer producible by a healthy supervisor:
+    // §4.4's typed `busy` refusal means a supervisor at its connection cap says so instead of
+    // being silent, and the lease-first retirement means a retiring one is not observable
+    // under the lock at all. What remains that can produce it is a supervisor that died
+    // without cleaning up, or one that is hung — which is precisely what DD-10 exists to
+    // repair. Delete either closure and this arm's expectation becomes a defect.
+    //
+    // **CP divergence, recorded not absorbed.** §4.11.3 states *"Only a proof failure under
+    // that stable snapshot enters destructive repair."* That sentence no longer describes the
+    // code: an `unreachable` observation against a present pair now does too. Rev 47 owes the
+    // amendment; this comment is the marker so the divergence is not discovered by a later
+    // reader as an unexplained contradiction.
     const { dir } = provision('arm-e-vanished');
 
     const lock = new RecordingLock();
@@ -1938,14 +2194,34 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
     const spawns: string[] = [];
 
     const outcome = await monitor(
-      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu' },
+      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu', triageContext: NO_DRAINING },
       { lock, probe: healthProbe, tree: tree.ops, election: electionDeps(lock, spawns) },
     );
 
-    // §4.11.3: "Only a proof failure under that stable snapshot enters destructive repair."
-    expect(outcome.status).toBe('endpoint_vanished');
-    expect(enteredRepair(outcome)).toBe(false);
-    expect(tree.livenessCalls.length).toBe(0);
+    // The tree instrument is consulted, and it — not the trigger — gates the destruction.
+    expect(tree.livenessCalls.length, 'the observation must reach the tree instrument').toBe(1);
+    expect(outcome.status).toBe('repaired');
+    expect(tree.terminateCalls.length).toBe(1);
+    expect(spawns.length, 'exactly one successor').toBe(1);
+    expect(lock.released).toBe(1);
+  });
+
+  test('CONFUSABLE NEGATIVE — the same silent endpoint, but an UNANSWERABLE tree, kills nothing', async () => {
+    // The widening above is gated by the tree instrument rather than licensed outright. Same
+    // trigger, same present pair, same silent endpoint — one field differs, and nothing dies.
+    const { dir } = provision('arm-e-vanished-unknown');
+
+    const lock = new RecordingLock();
+    const tree = recordingTree({ liveness: 'unavailable' });
+    const spawns: string[] = [];
+
+    const outcome = await monitor(
+      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu', triageContext: NO_DRAINING },
+      { lock, probe: healthProbe, tree: tree.ops, election: electionDeps(lock, spawns) },
+    );
+
+    expect(outcome.status).toBe('repair_incomplete');
+    if (outcome.status === 'repair_incomplete') expect(outcome.reason).toBe('liveness_unavailable');
     expect(tree.terminateCalls.length).toBe(0);
     expect(spawns.length).toBe(0);
     expect(lock.released).toBe(1);
@@ -1963,6 +2239,7 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
         trigger: { status: 'not_ready', health: DRAINING_HEALTH },
         lockWaitMs: 500,
         executionProvider: 'cpu',
+        triageContext: NO_DRAINING,
       },
       {
         lock,
@@ -1972,18 +2249,150 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
       },
     );
 
-    expect(outcome).toEqual({ status: 'not_applicable', reason: 'peer_proven_responsive' });
+    // Stage B refuses this with a MORE SPECIFIC reason than `peer_proven_responsive`: the peer
+    // is `draining`, and with no duration signal the window has not been shown to be stuck.
+    // The property this arm exists for — §4.11.4's *"a mutually proven, responsive endpoint is
+    // not repaired by a monitor"*, decided before any lock — is unchanged and still asserted
+    // by the three counters below.
+    expect(outcome).toEqual({ status: 'not_applicable', reason: 'draining_within_window' });
     expect(lock.acquired, 'triage must refuse before the lock').toBe(0);
     expect(probed).toBe(0);
     expect(tree.livenessCalls.length).toBe(0);
   });
 
-  test('triage is exhaustive, and ONLY `unproven_peer` is repair-eligible', () => {
-    expect(triage({ status: 'unproven_peer', detail: 'x' })).toBeNull();
-    expect(triage({ status: 'not_ready', health: DRAINING_HEALTH })).toBe('peer_proven_responsive');
-    expect(triage({ status: 'endpoint_unreachable', detail: 'x' })).toBe('endpoint_unreachable');
-    expect(triage({ status: 'no_supervisor' })).toBe('no_supervisor');
-    expect(triage({ status: 'records_unusable', detail: 'x' })).toBe('records_unusable');
+  test('triage: the Stage-B repair-eligible set, and what stays refused', () => {
+    const stuck: TriageContext = { drainingForMs: STUCK_AFTER_MS, stuckDrainingAfterMs: STUCK_AFTER_MS };
+    const inWindow: TriageContext = { drainingForMs: STUCK_AFTER_MS - 1, stuckDrainingAfterMs: STUCK_AFTER_MS };
+
+    // ---- eligible ----------------------------------------------------------------------
+    expect(triage({ status: 'unproven_peer', detail: 'x' }, NO_DRAINING)).toBeNull();
+    // NEW (DD-10). §4.3 excludes this from auto-start precisely so it lands here; Stage A
+    // refused it in BOTH places, so records naming a dead endpoint reached no path at all.
+    expect(triage({ status: 'endpoint_unreachable', detail: 'x' }, NO_DRAINING)).toBeNull();
+    // NEW (DD-10). `draining` past the custody deadline + grace is the wedged/unverified case.
+    expect(triage({ status: 'not_ready', health: DRAINING_HEALTH }, stuck)).toBeNull();
+
+    // ---- refused, and each for its own reason -------------------------------------------
+    // The SAME trigger one millisecond inside the window. This pair is the discriminator: an
+    // implementation that admitted `draining` on the status alone would pass the line above
+    // and fail here, and one that never admitted it would fail the line above.
+    expect(triage({ status: 'not_ready', health: DRAINING_HEALTH }, inWindow)).toBe('draining_within_window');
+    // FAIL CLOSED: no duration signal is not a fresh window, it is no evidence.
+    expect(triage({ status: 'not_ready', health: DRAINING_HEALTH }, NO_DRAINING)).toBe('draining_within_window');
+    // A supervisor loading a 137 MB model is not a repair candidate at any elapsed time —
+    // `stuck` is passed deliberately to show the clock does NOT open this door.
+    expect(triage({ status: 'not_ready', health: STARTING_HEALTH }, stuck)).toBe('supervisor_starting');
+    expect(triage({ status: 'no_supervisor' }, stuck)).toBe('no_supervisor');
+    expect(triage({ status: 'records_unusable', detail: 'x' }, stuck)).toBe('records_unusable');
+  });
+
+  /* --------------------------------------------------------------------- */
+  /* 4.11.3 M-3 - two consecutive under-lock failures, unchanged pair       */
+  /* --------------------------------------------------------------------- */
+
+  /**
+   * Freeze row 10 keeps this discriminator REQUIRED because its literal foreign-principal arm
+   * is unmeasured: no foreign account was available, so the probe established only that the
+   * live pipe DACL gates same-name instance creation on this host.
+   *
+   * The hazard is that a squatter winning the NPFS name race answers, fails proof, and looks
+   * exactly like a dead supervisor - so repairing on ONE observation terminates the healthy
+   * tree the squatter is shadowing.
+   *
+   * `sleep` is injected as a no-op so the arms drive the SEQUENCE without spending the real
+   * 250 ms gap; the gap's own value is a constant, not a behaviour under test here.
+   */
+  const scriptedProbe = (outcomes: readonly ProbeOutcome[]): {
+    probe: (e: string, t: Uint8Array) => Promise<ProbeOutcome>;
+    calls: () => number;
+  } => {
+    let i = 0;
+    return {
+      calls: () => i,
+      probe: async () => {
+        const out = outcomes[Math.min(i, outcomes.length - 1)]!;
+        i += 1;
+        return out;
+      },
+    };
+  };
+
+  const FAILED: ProbeOutcome = { status: 'proof_failed', detail: 'no proof' };
+  const noSleep = async (): Promise<void> => { /* the gap is not under test here */ };
+
+  test('M-3: termination requires TWO consecutive failures - the probe runs exactly twice', async () => {
+    const { dir } = provision('m3-two-probes');
+    const lock = new RecordingLock();
+    const tree = recordingTree();
+    const spawns: string[] = [];
+    const scripted = scriptedProbe([FAILED, FAILED]);
+
+    const outcome = await monitor(
+      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu', triageContext: NO_DRAINING },
+      { lock, probe: scripted.probe, tree: tree.ops, election: electionDeps(lock, spawns), sleep: noSleep },
+    );
+
+    expect(outcome.status).toBe('repaired');
+    // THE DISCRIMINATING OBSERVATION. Every pre-existing repair arm passes whether the monitor
+    // probes once or twice, because a probe that fails, fails both times - so none of them is
+    // evidence that M-3 took effect. This count is.
+    expect(scripted.calls()).toBe(2);
+    expect(tree.terminateCalls.length).toBe(1);
+    expect(lock.acquired).toBe(1);
+    expect(lock.released).toBe(1);
+  });
+
+  test('M-3 CONFUSABLE NEGATIVE: one failure then a PROOF is stale records, and kills nothing', async () => {
+    const { dir } = provision('m3-one-then-proof');
+    const lock = new RecordingLock();
+    const tree = recordingTree();
+    const spawns: string[] = [];
+    const scripted = scriptedProbe([FAILED, { status: 'not_ready', health: DRAINING_HEALTH }]);
+
+    const outcome = await monitor(
+      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu', triageContext: NO_DRAINING },
+      { lock, probe: scripted.probe, tree: tree.ops, election: electionDeps(lock, spawns), sleep: noSleep },
+    );
+
+    // The peer proved itself on the second look: the first failure was transient, and a
+    // monitor that terminated on it would have killed a live supervisor.
+    expect(outcome.status).toBe('stale_records');
+    expect(scripted.calls()).toBe(2);
+    expect(tree.terminateCalls).toEqual([]);
+    expect(tree.livenessCalls).toEqual([]);
+    expect(spawns).toEqual([]);
+    expect(lock.released).toBe(1);
+  });
+
+  test('M-3: a pair that ROTATES between the two probes is not repaired', async () => {
+    const { dir } = provision('m3-rotated');
+    const lock = new RecordingLock();
+    const tree = recordingTree();
+    const spawns: string[] = [];
+
+    // Rotate the generation from inside the FIRST probe, which is the one window that lands
+    // between the two paired reads. 13.5.2: confounding benign rotation with squatting is a
+    // stop condition, not a tuning matter.
+    let probes = 0;
+    const probe = async (): Promise<ProbeOutcome> => {
+      probes += 1;
+      if (probes === 1) {
+        writeToken(dir, generateToken());
+        writeEndpoint(dir, freshEndpointName(dir));
+      }
+      return FAILED;
+    };
+
+    const outcome = await monitor(
+      { runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'x' }, lockWaitMs: 500, executionProvider: 'cpu', triageContext: NO_DRAINING },
+      { lock, probe, tree: tree.ops, election: electionDeps(lock, spawns), sleep: noSleep },
+    );
+
+    expect(outcome.status).toBe('pair_rotated');
+    expect(probes).toBe(2);
+    expect(tree.terminateCalls).toEqual([]);
+    expect(spawns).toEqual([]);
+    expect(lock.released).toBe(1);
   });
 
   test('a client that cannot obtain the lock declines rather than acting', async () => {
@@ -2000,6 +2409,7 @@ describe('§9.1 item 9(4)(e) - rotation is not repair; a squatter still is', () 
         trigger: { status: 'unproven_peer', detail: 'x' },
         lockWaitMs: 10,
         executionProvider: 'cpu',
+        triageContext: NO_DRAINING,
       },
       {
         lock,

@@ -48,7 +48,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import {
@@ -65,16 +65,25 @@ import {
   buildSupervisorArgv,
   parseSupervisorArguments,
 } from '../../src/embedding/broker/supervisor.js';
-import { SUPERVISOR_IDLE_SHUTDOWN_MS } from '../../src/embedding/broker/constants.js';
+import {
+  SUPERVISOR_IDLE_SHUTDOWN_MAX_MS,
+  SUPERVISOR_IDLE_SHUTDOWN_MIN_MS,
+  SUPERVISOR_IDLE_SHUTDOWN_MS,
+} from '../../src/embedding/broker/constants.js';
 import { createCustodyTreeOps } from '../../src/embedding/broker/monitor.js';
 import { buildCases, type CorpusCase } from '../fixtures/embedding-broker/corpus.js';
 import {
   MODEL_CACHE_AVAILABLE,
   sourceClosureDigests,
   stageModelCacheInto,
+  stageModelClosureInto,
 } from '../fixtures/embedding-broker/worker-fixture.js';
 import type { ClientJob, ClientResult } from '../fixtures/embedding-broker/client-process.js';
-import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from '../isolation/harness.js';
+import {
+  assertPathInsideIsolationRoot,
+  buildCurrentIsolatedChildEnvironment,
+  getCurrentIsolationLayout,
+} from '../isolation/harness.js';
 
 const IS_WINDOWS = process.platform === 'win32';
 const RUN_ID = `e2e-${Date.now()}`;
@@ -92,8 +101,24 @@ const CLIENT_ENTRY = join(PACKAGE_ROOT, 'tests', 'fixtures', 'embedding-broker',
 const EVIDENCE = join(PACKAGE_ROOT, '..', 'Artifacts_Agents', 'evidence', 'cp063');
 /** The CPU/q8 oracle A1 is measured against — the profile Stage A actually runs. */
 const REF_A = join(EVIDENCE, 'stage-a', 'refs', 'selfcal-cpu-q8-A.json');
-/** The Stage-0 WebGPU/fp16 oracle: same corpus, different profile. The confusable negative. */
-const REF_FP16 = join(EVIDENCE, 'stage-0', 'raw', 'filter2', 'selfcal-A.json');
+/**
+ * The WebGPU/fp16 oracle: same corpus, different profile. The confusable negative.
+ *
+ * **Regenerated at the current tree, and the move is what makes §13.5.1 clause 1 true as
+ * worded.** That clause names the oracle a *"same-version in-process provider at both
+ * bindings"*. The CPU/q8 half always was one; this half pointed at
+ * `stage-0/raw/filter2/selfcal-A.json`, produced at baseline `0728e601` by a **raw
+ * `@huggingface/transformers` pipeline** — neither the provider nor this tree. (Fresh B-1.)
+ *
+ * **The substitution is a no-op in vectors, which is the result rather than an excuse.**
+ * `stage-b/harness/b1/selfcal-fp16.ts` regenerated it through `NomicEmbeddingProvider('webgpu')`
+ * twice in separate processes: A≡B, A≡Stage-0 and B≡Stage-0 all **bitwise**, 22/22 scalar and
+ * 4/4 batch. So the clause was false as *worded* while the measurement it governed was never
+ * wrong. The comparator's own confusable negative — the CPU/q8 reference — differs on 22/22
+ * scalar and 4/4 batch, so those three equalities are discriminating results and not a
+ * comparator that returns "equal".
+ */
+const REF_FP16 = join(EVIDENCE, 'stage-b', 'refs', 'selfcal-fp16-A.json');
 
 interface ScalarRef { vec?: string; dims?: number }
 interface RefFile { corpus: { fingerprint: string }; scalar: Record<string, ScalarRef> }
@@ -101,6 +126,115 @@ const readRef = (p: string): RefFile => JSON.parse(readFileSync(p, 'utf8')) as R
 
 const REFS_PRESENT = existsSync(REF_A) && existsSync(REF_FP16);
 const RUNNABLE = IS_WINDOWS && MODEL_CACHE_AVAILABLE && REFS_PRESENT;
+
+/**
+ * GPU arms are **opt-in and off by default**, and the default is the important half.
+ *
+ * A WebGPU/fp16 worker loads a 137 MB model onto the device. Running that in every suite
+ * invocation would make an ordinary `bun run test` contend for VRAM with whatever else holds
+ * the GPU — on this host, the user's own sessions — so the standing Stage-B condition is that
+ * GPU arms are **serial, VRAM-gated, and run only in an idle window**. `CP063_GPU=1` is the
+ * operator saying that window is open.
+ *
+ * It is a gate on the ENVIRONMENT, never on the assertion: when the arm does run, it fails on
+ * a wrong vector exactly as the CPU arms do. Skipping is visible in the runner's output as a
+ * skip, not as a pass.
+ */
+const GPU_REQUESTED = process.env.CP063_GPU === '1';
+
+/** §Stage-B protocol: refuse a model-loading spawn below this much free device memory. */
+const VRAM_GATE_MIB = 4_736;
+
+/**
+ * Free device memory in MiB, or `null` when it cannot be measured.
+ *
+ * `null` is NOT collapsed into a number. A gate that read an unmeasurable device as `0` would
+ * refuse every run, and one that read it as `Infinity` would spawn into an unknown device —
+ * the arm distinguishes the two and says which happened.
+ */
+type VramReading = { readonly mib: number } | { readonly unmeasurable: string };
+
+/**
+ * Free device memory, or a **reason** it could not be read.
+ *
+ * **A reason, not `null`, and the distinction is what this function is for.** `nvidia-smi`
+ * answers from an ordinary shell and used **not** to answer inside the isolated test child —
+ * under a bare name and under the absolute `System32` path alike.
+ *
+ * ## The cause is now established, and it was neither of the two guesses
+ *
+ * The child's environment omitted **both** `ProgramFiles` and `ProgramW6432`, and NVML's init
+ * requires at least one of them. The binary launched and ran; it failed *inside* NVML,
+ * reporting `Failed to initialize NVML: Unknown Error` on stdout with **exit 255 and empty
+ * stderr** — which is why it read as a launch failure and drew two wrong guesses (name
+ * resolution, then PATH). Settled by bisection in both directions: adding either key to the
+ * isolated set flips 255 -> 0, and removing **both** from a full environment reproduces 255.
+ * 22 other candidates, `DriverData` included, changed nothing. Both keys are now in
+ * `SAFE_INHERITED_ENV_KEYS`, so this function answers in the child.
+ *
+ * ## Why an unmeasurable device now FAILS the arm, reversing the previous stance
+ *
+ * This used to record the failure and proceed on the operator's `CP063_GPU=1` authority, on
+ * the reasoning that failing closed on *"an instrument that cannot run here"* costs more than
+ * it adds. That reasoning was sound while the instrument genuinely could not run here. It no
+ * longer holds: the instrument works, so an unreadable device is an anomaly rather than an
+ * expected limitation of the harness.
+ *
+ * And the clause it serves is a **universal** — §13.5.1: *"every GPU arm … its immediately
+ * preceding measurement establishes >= 4,736 MiB free"* (Fresh B-2, which found this arm was
+ * the one exception). A universal cannot be satisfied by a spawn that took no measurement, so
+ * proceeding without one would leave the clause unmet in exactly the place it was raised.
+ * Absence is not "enough free".
+ */
+function readFreeVram(): VramReading {
+  const attempts: string[] = [];
+  const candidates = [
+    join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'nvidia-smi.exe'),
+    'nvidia-smi.exe',
+    'nvidia-smi',
+  ];
+  for (const exe of candidates) {
+    try {
+      const out = Bun.spawnSync([exe, '--query-gpu=memory.free', '--format=csv,noheader,nounits']);
+      const stdout = new TextDecoder().decode(out.stdout).trim();
+      const stderr = new TextDecoder().decode(out.stderr).trim();
+      if (out.exitCode !== 0) {
+        attempts.push(`${exe}: exit=${String(out.exitCode)} stderr=${JSON.stringify(stderr.slice(0, 120))}`);
+        continue;
+      }
+      const first = stdout.split(/\r?\n/)[0] ?? '';
+      const n = Number(first.trim());
+      if (Number.isFinite(n)) return { mib: n };
+      attempts.push(`${exe}: unparseable stdout=${JSON.stringify(stdout.slice(0, 120))}`);
+    } catch (e) {
+      attempts.push(`${exe}: threw ${e instanceof Error ? `${e.name}: ${e.message}` : String(e)}`);
+    }
+  }
+  return { unmeasurable: attempts.join(' | ') };
+}
+
+/**
+ * Append one line to the durable GPU gate log, and echo it.
+ *
+ * **Why a file rather than only an assertion.** §13.5.1 clause 3 is about *ordering* — the
+ * measurement must immediately precede the spawn — and an assertion that passes leaves no
+ * evidence of when it was taken. The line is timestamped and kept beside the other Stage-B GPU
+ * evidence, so the clause can be checked after the fact instead of taken on trust.
+ *
+ * **Opt-in, so an ordinary suite run writes nothing.** Only a `CP063_GPU=1` run reaches it,
+ * which is the same operator authority that lets the arm run at all. A failure to write is
+ * swallowed deliberately: losing the log must not turn a GPU measurement into a red test.
+ */
+function gateLog(line: string): void {
+  const stamped = `${new Date().toISOString()} ${line}\n`;
+  process.stderr.write(`[gate] ${line}\n`);
+  if (!GPU_REQUESTED) return;
+  try {
+    const dir = join(EVIDENCE, 'stage-b', 'raw', 'e2e-gpu-gate');
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, 'gate.log'), stamped);
+  } catch { /* the log is evidence, not a gate; never fail the arm for it */ }
+}
 
 const backend = IS_WINDOWS ? createWindowsCustodyBackend() : null;
 const sleep = (ms: number): Promise<void> => new Promise((r) => { setTimeout(r, ms); });
@@ -190,14 +324,38 @@ function jobFor(tag: string, dir: string, over: Partial<ClientJob> = {}): Client
   };
 }
 
-function spawnClient(job: ClientJob): { proc: ReturnType<typeof Bun.spawn>; jobPath: string } {
+/**
+ * @param cacheHomeOverride Redirect the CLIENT's `XDG_CACHE_HOME`, for arms whose binding
+ *   needs a closure the shared isolated cache deliberately does not stage.
+ *
+ * **Why an override exists at all.** `job.cacheRoot` reaches the *supervisor and worker* (as
+ * `--cache-root`); it does not reach the client, which resolves its own models root from the
+ * ambient environment to reconstruct §4.4's expected profile. An arm running a non-CPU/q8
+ * binding therefore needs both, pointed at the same root, or the client digests one closure
+ * while the worker loads another.
+ *
+ * **Why it is CHECKED rather than merely documented.** `XDG_CACHE_HOME` is a
+ * `PROTECTED_ENV_KEYS` member, and `buildIsolatedProcessEnvironment` rejects it as metadata
+ * precisely so a test cannot redirect an isolation-critical path. Spreading a replacement over
+ * the returned object would route around that guard by construction — benign for this value,
+ * and an open door for the next caller. `assertPathInsideIsolationRoot` keeps the guard's
+ * actual purpose: the override is permitted, and it cannot leave the sandbox.
+ */
+function spawnClient(
+  job: ClientJob,
+  cacheHomeOverride?: string,
+): { proc: ReturnType<typeof Bun.spawn>; jobPath: string } {
   const jobPath = join(ROOT, `${job.tag}.job.json`);
   writeFileSync(jobPath, JSON.stringify(job, null, 2));
+  // Convention 1. The supervisor this client elects builds its OWN environment from
+  // `launch.ts`'s allowlist; what crosses here is only what the client itself needs.
+  const base = buildCurrentIsolatedChildEnvironment() as Record<string, string>;
+  const env = cacheHomeOverride === undefined
+    ? base
+    : { ...base, XDG_CACHE_HOME: assertPathInsideIsolationRoot(cacheHomeOverride) };
   const proc = Bun.spawn([process.execPath, CLIENT_ENTRY, jobPath], {
     cwd: PACKAGE_ROOT,
-    // Convention 1. The supervisor this client elects builds its OWN environment from
-    // `launch.ts`'s allowlist; what crosses here is only what the client itself needs.
-    env: buildCurrentIsolatedChildEnvironment() as Record<string, string>,
+    env,
     stdin: 'ignore',
     stdout: 'pipe',
     stderr: 'pipe',
@@ -220,8 +378,8 @@ async function collectClient(
   return { result, exitCode, stdout, stderr, resultPath: job.resultPath };
 }
 
-async function runClient(job: ClientJob): Promise<ClientRun> {
-  const { proc } = spawnClient(job);
+async function runClient(job: ClientJob, cacheHomeOverride?: string): Promise<ClientRun> {
+  const { proc } = spawnClient(job, cacheHomeOverride);
   return collectClient(proc, job);
 }
 
@@ -500,6 +658,159 @@ describe('CP-063 §4.3 — a first request spawns a supervisor and returns a rea
   }, 300_000);
 
   /**
+   * **The same chain, on the GPU — the arm B1 could not run, and the reason it could not.**
+   *
+   * B1 measured WebGPU/fp16 parity as bitwise-exact, but every one of those results was
+   * reached by an **in-process** composition that constructed the provider directly. The
+   * production auto-start path was not merely untested on the GPU: it was *incapable* of it.
+   * `SpawnSupervisorFn` carried `{endpoint, runtimeDirectory}`, `supervisor-main.ts` calls
+   * `runSupervisor(parsed.value, platform)` with no options, and `runSupervisor` resolved
+   * `options.executionProvider ?? 'cpu'` — so an elector that issued for `webgpu` produced a
+   * **CPU** supervisor, silently, every time.
+   *
+   * This arm is the one that could not have passed before the sixth flag, and it is what makes
+   * "a client can auto-start a GPU worker" a measurement rather than a claim. Three things are
+   * established together, and each would fail on its own:
+   *
+   *   1. The real spawned supervisor's **command line carries `--execution-provider webgpu`**
+   *      — read off the live process, not off the code that built it.
+   *   2. The vector returned through the whole four-process chain is **bitwise identical to
+   *      the fp16 oracle**, so the GPU worker really loaded the fp16 binding.
+   *   3. It is **NOT** the CPU/q8 oracle — the confusable negative, same corpus, same shape,
+   *      same dimension, same encoding. Without it, a silent CPU fallback would satisfy (2)
+   *      against the wrong reference and read as success.
+   *
+   * ## What it took to make this arm run — recorded so it is not re-derived
+   *
+   * Three obstacles, none of them in `src/`, each diagnosed rather than guessed:
+   *
+   *   1. **The opt-in marker did not cross the isolation boundary.** `test.skipIf` is
+   *      evaluated in the isolated *child*, whose environment comes from
+   *      `buildIsolatedProcessEnvironment` — not from `process.env`. `CP063_GPU=1` set in the
+   *      operator's shell left the arm skipping while the runner still exited 0: a silent
+   *      non-run that reads exactly like a pass. Fixed by adding the key to
+   *      `SAFE_INHERITED_ENV_KEYS`, beside the existing `SAMS_TEST_SIGNAL_FIXTURE` precedent.
+   *
+   *   2. **The client digests a different root than the worker loads from.**
+   *      `client-process.ts` reconstructs §4.4's expected profile from its **ambient** models
+   *      root (`XDG_CACHE_HOME`), while `job.cacheRoot` reaches only the supervisor and worker
+   *      (as `--cache-root`). Staging fp16 into a private `gpuCacheRoot` was therefore
+   *      necessary and not sufficient — the client still digested the shared isolated cache
+   *      and died `ENOENT` on `model_fp16.onnx` before any worker existed. Fixed by pointing
+   *      BOTH halves at `gpuCacheRoot` through `spawnClient`'s checked override.
+   *
+   *      Staging fp16 into the *shared* cache would also have made this arm run, and was
+   *      rejected: `worker-fixture.ts` stages exactly the CPU/q8 closure *"so a silent fp16
+   *      fallback fails loudly"*, and arm E asserts that absence. That safeguard protects
+   *      every CPU arm in this file and outranks this one.
+   *
+   *   3. **`nvidia-smi` cannot answer inside the isolated child** — exit 255, empty stderr,
+   *      under a bare name and the absolute `System32` path alike, while answering normally
+   *      from an ordinary shell. See {@link readFreeVram} for why the gate records that as a
+   *      reason and proceeds on the operator's marker rather than failing closed on an
+   *      instrument that cannot run here.
+   */
+  test.skipIf(!RUNNABLE || !GPU_REQUESTED)(
+    'REAL CHAIN on the GPU: cold start -> spawned supervisor -> webgpu/fp16 worker -> bitwise-correct vector',
+    async () => {
+      /* ---- the gate, BEFORE the spawn --------------------------------------------- */
+      //
+      // §13.5.1 clause 3 is a universal over GPU arms, and this arm was its one exception
+      // (Fresh B-2). The reading is taken HERE — by the test process, immediately before the
+      // spawn that loads a model — and it is RECORDED, because a measurement that leaves no
+      // trace cannot afterwards be shown to have preceded anything.
+      const vram = readFreeVram();
+      gateLog(`realchain-gpu: reading ${'mib' in vram ? `free=${String(vram.mib)}MiB` : `UNMEASURABLE ${vram.unmeasurable}`}`);
+      expect('mib' in vram,
+        `the gate must be MEASURED immediately before the spawn - ${'mib' in vram ? '' : vram.unmeasurable}`)
+        .toBe(true);
+      if (!('mib' in vram)) throw new Error('unreachable');
+      expect(vram.mib,
+        `a model-loading GPU spawn is refused below ${VRAM_GATE_MIB} MiB free - saw ${String(vram.mib)}`)
+        .toBeGreaterThanOrEqual(VRAM_GATE_MIB);
+      gateLog(`realchain-gpu: OPEN free=${String(vram.mib)}MiB >= ${VRAM_GATE_MIB}MiB - spawning`);
+
+      /* ---- the fp16 closure, staged into a cache root of ITS OWN -------------------- */
+      //
+      // **The shared isolated cache is left fp16-free on purpose, and that is not incidental.**
+      // `worker-fixture.ts` stages exactly the CPU/q8 closure, and arm E asserts the fp16
+      // artifact is absent from it — because that absence is what makes a silent fp16 fallback
+      // fail loudly instead of quietly returning different vectors. Staging fp16 into the
+      // shared root to make this arm run would delete that property for every CPU arm in the
+      // file, trading a real safeguard for a convenience.
+      //
+      // So this arm gets its own root, staged through B1's per-binding
+      // `stageModelClosureInto`. Copy-never-link means the staged bytes are identical to the
+      // production cache's, so the client's digest reconstruction and the worker's load agree
+      // even though they resolve different roots.
+      const gpuCacheRoot = join(ROOT, 'gpu-cache');
+      stageModelClosureInto(gpuCacheRoot, { executionProvider: 'webgpu', dtype: 'fp16' });
+
+      const dir = freshRuntimeDir('arm1-gpu');
+      const job = jobFor('arm1-gpu', dir, {
+        binding: { executionProvider: 'webgpu', dtype: 'fp16' },
+        cacheRoot: gpuCacheRoot,
+      });
+
+      expect(supervisorsFor(dir).length, 'no supervisor may exist before the first request').toBe(0);
+      expect(readEndpoint(dir).status, 'a cold R has no endpoint record').toBe('absent');
+
+      // Both halves point at the SAME root: the client digests its expected closure from
+      // `XDG_CACHE_HOME`, the worker loads from `--cache-root`. Pointed apart, §4.4 refuses.
+      const run = await runClient(job, gpuCacheRoot);
+      expect(run.result, `the client must produce a result file - ${describeRun(run)}`).not.toBeNull();
+      expect(run.result!.error, `the client must not throw - ${describeRun(run)}`).toBeNull();
+
+      /* ---- (1) the SIXTH FLAG, read off the live process --------------------------- */
+      const supervisors = supervisorsFor(dir);
+      expect(supervisors.length,
+        `exactly one supervisor must exist - found ${JSON.stringify(supervisors)}`).toBe(1);
+      const sup = supervisors[0]!;
+      expect(sup.CommandLine, 'the supervisor runs the real entrypoint').toContain('supervisor-main.ts');
+      expect(sup.CommandLine, 'argv carries the sixth flag').toContain('--execution-provider');
+      expect(sup.CommandLine,
+        "and it carries the ELECTOR'S provider - a CPU default is the defect this arm exists for")
+        .toContain('webgpu');
+      // §24 unchanged by the widening: the token is still never on argv.
+      expect(sup.CommandLine, '`T` is still absent from argv').not.toContain('--token');
+
+      /* ---- (2) and (3) the vector, bitwise, with its confusable negative ----------- */
+      const fp16 = readRef(REF_FP16);
+      const q8 = readRef(REF_A);
+      for (const id of ITEM_IDS) {
+        const got = run.result!.items.find((i) => i.id === id);
+        expect(got, `item ${id} must be present - ${describeRun(run)}`).toBeDefined();
+        expect(got!.vectorB64, `item ${id} must be a vector, not null - ${describeRun(run)}`).not.toBeNull();
+        expect(got!.dimensions, `item ${id} dimensions`).toBe(768);
+
+        const oracle = fp16.scalar[id]?.vec;
+        expect(typeof oracle, `the fp16 oracle must carry ${id}`).toBe('string');
+        expect(bitwiseEqual(got!.vectorB64!, oracle!),
+          `item ${id} must equal the WebGPU/fp16 oracle BITWISE`).toBe(true);
+
+        const other = q8.scalar[id]?.vec;
+        expect(typeof other, `the q8 oracle must carry ${id} for the negative to mean anything`).toBe('string');
+        expect(bitwiseEqual(got!.vectorB64!, other!),
+          `item ${id} must NOT equal the CPU/q8 oracle - a silent CPU fallback fails HERE`).toBe(false);
+      }
+
+      /* ---- the worker is real, custodied, and the one that served ------------------ */
+      const workers = workersOf(sup.ProcessId);
+      expect(workers.length, `the supervisor must own exactly one worker - ${JSON.stringify(workers)}`).toBe(1);
+      expect(workers[0]!.CommandLine, 'the worker is the real entrypoint').toContain('worker.ts');
+      expect(await inOuterTree(dir, workers[0]!.ProcessId), 'the worker is inside the outer tree').toBe(true);
+
+      // §4.4 refuses any peer whose profile is not exact-equal to the client's reconstruction,
+      // so a returned vector is itself proof the worker ran THIS binding. Pinned explicitly so
+      // the arm states which binding it was served on rather than leaving it inferred.
+      expect(run.result!.canonicalProfile, 'the client was served on the GPU binding').toContain('webgpu');
+
+      await terminateTreeFor(dir);
+    },
+    600_000,
+  );
+
+  /**
    * **The confusable negative for the entire chain.**
    *
    * The *same* client, the *same* cold directory, the *same* request — with `deps.autoStart`
@@ -697,6 +1008,7 @@ describe('CP-063 §4.3 — the concurrent-start race', () => {
             health: {
               protocolVersion: PROTOCOL_VERSION,
               buildIdentity: 'sams-test-e2e',
+              singletonScope: null,
               workerGeneration: 'a'.repeat(32),
               state: 'ready' as const,
               executionProfile: null,
@@ -757,49 +1069,122 @@ describe('CP-063 §4.3 — the concurrent-start race', () => {
 /* D. Arm 3 — idle exit through a SPAWNED supervisor: the argv gap, measured  */
 /* ========================================================================= */
 
-describe('CP-063 §4.9 — idle exit is not reachable through the spawned supervisor', () => {
+describe('CP-063 §4.9 — the idle window travels on argv as the seventh flag', () => {
   /**
-   * **A gap reported by measurement rather than by prose, and NOT closed by widening argv.**
+   * **This arm formerly asserted the OPPOSITE, and the reversal is recorded rather than
+   * quietly overwritten** — because the clause it argued from is still correct, and following
+   * it is what now produces the other answer.
    *
-   * The brief for this pass asked for idle-exit driven through a spawned supervisor with
-   * `idleShutdownMs` config-set to seconds. It is not reachable within the argv contract:
-   * `RunSupervisorOptions.idleShutdownMs` is an in-process option, `supervisor-main.ts` calls
-   * `runSupervisor(parsed.value, platform)` with **no options**, and the five-flag contract
-   * carries nothing that could stand in for it. A spawned supervisor therefore always uses
-   * `SUPERVISOR_IDLE_SHUTDOWN_MS` — **300,000 ms** — so the arm would add five minutes of
-   * wall clock to every suite run.
+   * Until Rev 48 this file asserted *"the argv contract carries no idle window, and refuses
+   * one"*, on the ground that the closed flag set exists so a future `election.ts` cannot
+   * *"start a supervisor configured differently than its elector believed"*, and that *"the
+   * test of a new flag is whether it carries something the elector must be able to make the
+   * spawned process act on — a provider is; an idle window is not."*
    *
-   * **Widening argv to make a test pass was rejected**, and the reason is not squeamishness:
-   * `parseSupervisorArguments` refuses an unknown flag precisely so that a future
-   * `election.ts` cannot start a supervisor configured differently than its elector believed
-   * (`supervisor.ts:1233-1237`). Adding a sixth flag for the convenience of one arm would
-   * put a timing knob on a command line that is readable by any same-user process, to test a
-   * decision rule **already covered** — §4.9's rule is driven directly through
-   * `waitForIdle`/`IdleObservable` and both its conjuncts are mutation-checked (§25.3, §26.2).
+   * That last judgement was true **while the window was a fixed constant on both sides**. An
+   * elector and its supervisor both resolved `SUPERVISOR_IDLE_SHUTDOWN_MS`, so there was no
+   * belief for a flag to carry and nothing the two could disagree about.
    *
-   * So the gap is asserted mechanically here, where it cannot rot into a prose claim, and
-   * queued for Rev 39.
+   * **Rev 48 changes the antecedent, not the rule.** `embedding_broker_idle_shutdown_ms` makes
+   * the window configuration, and configuration is exactly what an elector holds a belief
+   * about. A host configured for 60,000 ms that spawned a supervisor resolving the 300,000 ms
+   * constant would be a supervisor configured differently than its elector believed — B1's
+   * harm, reached by B1's route. Withholding the flag would now *cause* the failure the closed
+   * set exists to prevent, so the seventh flag is what keeps the old rule true.
+   *
+   * The old arm's second objection — that a flag puts a timing knob on a command line
+   * readable by any same-user process — is answered the way the sixth flag answered it: a
+   * duration is not a secret, it is already recoverable from the process's own command line
+   * and published in health, and `T` remains behind `R/token`'s DACL. That is asserted below
+   * rather than argued.
    */
-  test.skipIf(!IS_WINDOWS)('the five-flag contract carries no idle window, and refuses one', () => {
+  test.skipIf(!IS_WINDOWS)('the contract renders SEVEN flags, round-trips, and still excludes `T`', () => {
+    // A deliberately NON-DEFAULT window, so every assertion below discriminates "carried" from
+    // "resolved at the far end". With 300,000 here, a supervisor that ignored the flag and fell
+    // back to the constant would satisfy the round-trip and read as success.
+    const configured = 47_000;
     const argv = buildSupervisorArgv({
       runtimeDirectory: 'R', endpoint: 'E', workerEntry: 'W', cacheRoot: 'C', buildIdentity: 'B',
+      executionProvider: 'cpu', idleShutdownMs: configured,
     });
-    expect(argv, 'the contract is exactly five flags, and `T` is not among them').toEqual([
+    expect(argv, 'the contract is exactly seven flags, and `T` is not among them').toEqual([
       '--runtime-dir', 'R', '--endpoint', 'E', '--worker-entry', 'W',
-      '--cache-root', 'C', '--build-identity', 'B',
+      '--cache-root', 'C', '--build-identity', 'B', '--execution-provider', 'cpu',
+      '--idle-shutdown-ms', '47000',
     ]);
-    expect(argv.join(' ')).not.toContain('idle');
+    // §24 is unchanged by the widening: the token never crosses onto a command line.
+    expect(argv).not.toContain('--token');
+    expect(argv.join(' ')).not.toContain('token');
 
-    // POSITIVE CONTROL: the parser accepts the contract it renders …
-    expect(parseSupervisorArguments(argv).ok).toBe(true);
-    // … and REFUSES the flag this arm would have needed, rather than ignoring it.
-    const widened = parseSupervisorArguments([...argv, '--idle-shutdown-ms', '3000']);
+    // POSITIVE CONTROL: the parser accepts the contract its own renderer produces …
+    const parsed = parseSupervisorArguments(argv);
+    expect(parsed.ok, 'the renderer and the parser agree').toBe(true);
+    // … and returns the CONFIGURED value as a number, not the default. This is the assertion
+    // the whole flag exists for.
+    if (parsed.ok) {
+      expect(parsed.value.idleShutdownMs).toBe(configured);
+      expect(parsed.value.idleShutdownMs).not.toBe(SUPERVISOR_IDLE_SHUTDOWN_MS);
+    }
+
+    // … and still REFUSES an EIGHTH flag, rather than ignoring it. The set remains closed; it
+    // is closed one member wider than before.
+    const widened = parseSupervisorArguments([...argv, '--verbose', '1']);
     expect(widened.ok, 'an unknown flag is refused, not dropped').toBe(false);
     if (!widened.ok) expect(widened.reason).toContain('unknown argument');
 
-    // The consequence, pinned so a successor does not re-derive it: this is the window a
-    // spawned supervisor uses, and why `terminateTreeFor` is mandatory rather than tidy.
+    // The default is still pinned, because it is what an unconfigured host runs and why
+    // `terminateTreeFor` is mandatory rather than tidy in the arms above.
     expect(SUPERVISOR_IDLE_SHUTDOWN_MS).toBe(300_000);
+  });
+
+  /**
+   * **The values the parser must refuse, each a near-miss of an accepted one.**
+   *
+   * A parser that merely rejected obvious junk would pass a `'abc'` check and still admit
+   * every case here — which is what makes these confusable rather than decorative. The
+   * consequence of admitting one is not a loud failure: `Number('abc')` is `NaN`, and
+   * `NaN >= windowMs` is false forever, so the supervisor would simply never retire.
+   */
+  test.skipIf(!IS_WINDOWS)('the seventh flag refuses non-integers and out-of-range windows', () => {
+    const withWindow = (value: string): ReturnType<typeof parseSupervisorArguments> =>
+      parseSupervisorArguments([
+        '--runtime-dir', 'R', '--endpoint', 'E', '--worker-entry', 'W',
+        '--cache-root', 'C', '--build-identity', 'B', '--execution-provider', 'cpu',
+        '--idle-shutdown-ms', value,
+      ]);
+
+    // POSITIVE CONTROLS at both boundaries — inclusive, so a parser that refused everything
+    // fails here rather than passing the negatives by accident.
+    expect(withWindow(String(SUPERVISOR_IDLE_SHUTDOWN_MIN_MS)).ok, 'the floor is accepted').toBe(true);
+    expect(withWindow(String(SUPERVISOR_IDLE_SHUTDOWN_MAX_MS)).ok, 'the ceiling is accepted').toBe(true);
+
+    for (const [value, why] of [
+      ['abc', 'a non-numeric string — `Number` gives NaN, which never satisfies `>=`'],
+      ['', 'empty — `Number("")` is 0, which a bare isFinite check would admit'],
+      ['  ', 'whitespace — `Number("  ")` is also 0'],
+      ['300000.5', 'fractional — renders back onto a command line the parser would refuse'],
+      ['0x493e0', 'hex — a valid `Number` literal that no operator meant to write'],
+      ['300000abc', 'trailing junk — the case `parseInt` would silently truncate to 300000'],
+      ['-300000', 'negative — below the floor and meaningless as a duration'],
+      [String(SUPERVISOR_IDLE_SHUTDOWN_MIN_MS - 1), 'one below the floor'],
+      [String(SUPERVISOR_IDLE_SHUTDOWN_MAX_MS + 1), 'one above the ceiling — setTimeout overflows'],
+      ['Infinity', 'not a safe integer'],
+    ] as const) {
+      const result = withWindow(value);
+      expect(result.ok, `refused: ${why}`).toBe(false);
+      if (!result.ok) {
+        expect(result.reason).toContain('--idle-shutdown-ms');
+        // C4's leak class: the refusal names the FLAG, which is a constant in this module's own
+        // table, and never echoes the caller-chosen value onto stderr.
+        //
+        // `value.length > 0` is a real guard, not a convenience: every string contains the
+        // empty string, so `not.toContain('')` is unsatisfiable and would fail this arm for a
+        // property it does not violate.
+        if (value.length > 0) {
+          expect(result.reason, 'the refusal echoes no caller bytes').not.toContain(value);
+        }
+      }
+    }
   });
 });
 

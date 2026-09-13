@@ -26,6 +26,7 @@ import { tmpdir } from 'node:os';
 import { SystemInstructionHandler } from '../../src/plugin/system-instructions.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import type { SamsConfig } from '../../src/plugin/config.js';
+import type { EmbeddingRecoveryClass } from '../../src/types.js';
 import { createTestDb, cleanupDb } from '../fixtures/test-helpers.js';
 import {
   EMBEDDING_HEALTH_SYMBOL_KEY,
@@ -170,6 +171,55 @@ describe('CP-062 §6.12 / C-09 — system-instruction surfacing', () => {
     } finally {
       cleanupDb(db);
     }
+  });
+
+  /**
+   * CP-063 B3 — the clause §7.2b makes this file responsible for: the plugin-side readers are
+   * ALREADY generic, so the broker's new reason must reach a real `system.transform` with **no
+   * source edit to `system-instructions.ts`**. That is why this arm drives the real handler
+   * rather than `selectInstructionText` directly — the latter would prove only that a pure
+   * function maps a value, which is not the propagation the acceptance row requires.
+   */
+  test('B3 a broker outage reaches a real transform, in both roles, and clears on recovery', () => {
+    const { db } = createTestDb();
+    try {
+      const handler = new SystemInstructionHandler(db, config());
+      // Healthy baseline first, or "the text appeared" could be text that was always there.
+      expect(handler.getInstructions('Principal-Opus', false, 'ses_a')!
+        .includes('[SAMS] Semantic embeddings')).toBe(false);
+
+      enterUnavailable('broker_unavailable', 11, 2);
+
+      const primary = handler.getInstructions('Principal-Opus', false, 'ses_a');
+      expect(primary!.includes(FROZEN_INSTRUCTION_TEXTS['primary:broker_may_recover'])).toBe(true);
+      const delegated = handler.getInstructions('Associate-Gemini', true, 'ses_b');
+      expect(delegated!.includes(FROZEN_INSTRUCTION_TEXTS['delegated:broker_may_recover'])).toBe(true);
+
+      // The confusable negative that matters most here. Both CP-062 texts are *plausible*
+      // outputs for an unavailable realm, and a reason coerced into either existing class
+      // would have produced one of them — with a false cause clause. Their absence is what
+      // establishes the mapping was deliberate rather than defaulted.
+      expect(primary!.includes(FROZEN_INSTRUCTION_TEXTS['primary:may_self_clear'])).toBe(false);
+      expect(primary!.includes(FROZEN_INSTRUCTION_TEXTS['primary:replace_realm'])).toBe(false);
+
+      clearUnavailable(11, 2);
+      expect(handler.getInstructions('Principal-Opus', false, 'ses_a')!
+        .includes('[SAMS] Semantic embeddings')).toBe(false);
+    } finally {
+      cleanupDb(db);
+    }
+  });
+
+  test('B3 the search reader carries broker_unavailable as its degradation reason', () => {
+    // The `sams_search`/`file_search` half of the same clause: `plugin/tools.ts` spreads
+    // whatever `getSemanticUnavailableInfo()` returns, so the reason reaches the tool output
+    // without a reader edit. Asserting the exact object also pins that no field was added.
+    expect(getSemanticUnavailableInfo()).toBeUndefined();
+    enterUnavailable('broker_unavailable', 11, 2);
+    expect(getSemanticUnavailableInfo())
+      .toEqual({ reason: 'broker_unavailable', scope: 'local_project' });
+    clearUnavailable(11, 2);
+    expect(getSemanticUnavailableInfo()).toBeUndefined();
   });
 
   test('V-13 an excluded agent receives NO injected warning', () => {
@@ -442,7 +492,19 @@ describe('CP-062 §10.9 / V-19 — hook_enabled: false is a stated scope boundar
     // The transform hook is what `hook_enabled: false` gates, not init.
     expect(source.includes('validateEmbeddingHealthSingleton()')).toBe(true);
     const validateAt = source.indexOf('validateEmbeddingHealthSingleton()');
-    const providerAt = source.indexOf('createEmbeddingProvider(resolvedConfig.embedding_device)');
+    // CP-063 Phase D pass 2 changed this anchor, and the PROPERTY is unchanged.
+    //
+    // Rev 48 §7.2c requires `plugin/index.ts` to "replace single-provider construction with the
+    // production factory pair", so the factory now takes the resolved config — it must read
+    // `embedding_broker_enabled` and the broker's own two-valued provider — and returns
+    // `{ foreground, background }`. The old literal
+    // `createEmbeddingProvider(resolvedConfig.embedding_device)` therefore no longer appears.
+    //
+    // This is the same kind of update R-05 made below, for the same reason: the literal is an
+    // ANCHOR for an ordering property, not the property itself. What is asserted is still
+    // CP-062's frozen order — health validation precedes provider construction — and the
+    // non-vacuity guard below still fails closed if the anchor stops matching.
+    const providerAt = source.indexOf('createEmbeddingProvider(resolvedConfig)');
     // Frozen order: health validation precedes provider construction.
     expect(validateAt).toBeGreaterThan(0);
     expect(providerAt).toBeGreaterThan(validateAt);
@@ -629,14 +691,14 @@ describe('CP-062 §12.10 V-23 — frozen text is byte-exact', () => {
   // never compared to CP text at all — only count, freeze state, variant and
   // duration were checked.
   //
-  // The literals below are transcribed from the controlling CP (§6.12's four
-  // frozen instruction texts, §6.14's three frozen toast payloads), NOT
-  // imported from the module under test. That is what makes this a regression
-  // gate: a one-character drift in a shipped constant now fails here.
+  // The instruction literals below remain transcribed from the controlling CP.
+  // The toast literals combine that existing oracle with the approved Rev 51
+  // design's recovery payload and durations; the Principal owns the pending CP
+  // amendment. None is imported from the module under test. That is what makes
+  // this a regression gate: a one-character drift in a shipped constant fails.
   //
-  // The auditor independently confirmed the shipped values match the CP 7/7,
-  // so these are expected to pass today — the defect was the missing oracle,
-  // not wrong text.
+  // The right-hand values remain independent oracles rather than imports from
+  // the source under test.
   const CP_INSTRUCTION_TEXTS: Record<string, string> = {
     'primary:replace_realm':
       '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project. Keyword/FTS retrieval is unaffected and remains available. This condition will not clear on its own; it ends when this OpenCode/Bun process is replaced. Tell the user once, briefly, then continue the work in progress. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
@@ -646,31 +708,63 @@ describe('CP-062 §12.10 V-23 — frozen text is byte-exact', () => {
       '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project. Keyword/FTS retrieval is unaffected and remains available. This condition will not clear on its own; it ends when this OpenCode/Bun process is replaced. Note it in your ordinary return to the agent that called you, and otherwise continue your assigned work. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
     'delegated:may_self_clear':
       '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: an embedding operation has not settled. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own if the operation settles. Note it in your ordinary return to the agent that called you, and otherwise continue your assigned work. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
+    // CP-063 B3's third recovery class. Independent literals, same as the four above: the
+    // right-hand side of a byte-exactness test may never be the module's own constant.
+    'primary:broker_may_recover':
+      '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: the separate embedding service is not returning results. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own when that service returns. Tell the user once, briefly, then continue the work in progress. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
+    'delegated:broker_may_recover':
+      '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: the separate embedding service is not returning results. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own when that service returns. Note it in your ordinary return to the agent that called you, and otherwise continue your assigned work. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
   };
 
-  const CP_TOAST_PAYLOADS: Record<string, { title: string; message: string }> = {
+  const CP_TOAST_PAYLOADS: Record<string, {
+    title: string;
+    message: string;
+    variant: 'warning' | 'info';
+    duration: 8000 | 16000;
+  }> = {
     'entered:replace_realm': {
       title: 'SAMS: semantic embeddings unavailable',
       message: 'Semantic embeddings are currently unavailable in an affected OpenCode process for this project. Keyword/FTS retrieval remains available. This will not clear on its own; recovery is replacement of that process.',
+      variant: 'warning',
+      duration: 16000,
     },
     'entered:may_self_clear': {
       title: 'SAMS: semantic embeddings unavailable',
       message: 'An embedding operation has not settled in an affected OpenCode process for this project, so semantic embeddings are currently unavailable there. Keyword/FTS retrieval remains available. This may clear on its own if the operation settles.',
+      variant: 'warning',
+      duration: 16000,
     },
     'escalated:replace_realm': {
       title: 'SAMS: embedding fault is now terminal',
       message: 'The stalled embedding operation previously reported in an affected OpenCode process for this project has been classified as a terminal fault. It will no longer clear on its own; recovery is replacement of that process. Keyword/FTS retrieval remains available.',
+      variant: 'warning',
+      duration: 16000,
+    },
+    'entered:broker_may_recover': {
+      title: 'SAMS: semantic embeddings unavailable',
+      message: 'The separate embedding service for this project is not currently returning results, so semantic embeddings are unavailable in an affected OpenCode process. Keyword/FTS retrieval remains available. This may clear on its own when that service returns.',
+      variant: 'warning',
+      duration: 16000,
+    },
+    'cleared:broker_may_recover': {
+      title: 'SAMS: semantic embeddings restored',
+      message: 'The separate embedding service for this project is returning results again. Semantic embeddings are available in this OpenCode process.',
+      variant: 'info',
+      duration: 8000,
     },
   };
 
-  test('all four instruction texts are byte-identical to the CP literals', () => {
-    const cases: Array<[('primary' | 'delegated'), ('replace_realm' | 'may_self_clear')]> = [
+  test('all six instruction texts are byte-identical to the CP literals', () => {
+    // 2 roles x 3 recovery classes after CP-063 B3 added `broker_may_recover`.
+    const cases: Array<[('primary' | 'delegated'), EmbeddingRecoveryClass]> = [
       ['primary', 'replace_realm'],
       ['primary', 'may_self_clear'],
+      ['primary', 'broker_may_recover'],
       ['delegated', 'replace_realm'],
       ['delegated', 'may_self_clear'],
+      ['delegated', 'broker_may_recover'],
     ];
-    expect(Object.keys(FROZEN_INSTRUCTION_TEXTS)).toHaveLength(4);
+    expect(Object.keys(FROZEN_INSTRUCTION_TEXTS)).toHaveLength(6);
     for (const [role, recovery] of cases) {
       const key = `${role}:${recovery}`;
       // Independent literal on the right-hand side — never the module's own
@@ -679,21 +773,25 @@ describe('CP-062 §12.10 V-23 — frozen text is byte-exact', () => {
     }
   });
 
-  test('all three toast payloads are byte-identical to the CP literals', () => {
-    const selectors = ['entered:replace_realm', 'entered:may_self_clear', 'escalated:replace_realm'] as const;
-    expect(Object.keys(FROZEN_TOAST_PAYLOADS)).toHaveLength(3);
+  test('all five toast payloads are byte-identical to the CP literals', () => {
+    const selectors = [
+      'entered:replace_realm', 'entered:may_self_clear',
+      'entered:broker_may_recover', 'escalated:replace_realm',
+      'cleared:broker_may_recover',
+    ] as const;
+    expect(Object.keys(FROZEN_TOAST_PAYLOADS)).toHaveLength(5);
     for (const selector of selectors) {
       const shipped = FROZEN_TOAST_PAYLOADS[selector];
       const cp = CP_TOAST_PAYLOADS[selector]!;
       // Widened statically only. MF-12 made `FrozenToastPayload` a union of the
-      // three literal payloads, so `shipped.title` is a literal type and will
+      // five literal payloads, so `shipped.title` is a literal type and will
       // not compare against an arbitrary `string` without this. The runtime
       // comparison is unchanged and still byte-exact — nothing is weakened.
       expect(shipped.title as string).toBe(cp.title);
       expect(shipped.message as string).toBe(cp.message);
       // The frozen host-schema fields §6.14 fixes alongside the text.
-      expect(shipped.variant).toBe('warning');
-      expect(shipped.duration).toBe(8000);
+      expect(shipped.variant).toBe(cp.variant);
+      expect(shipped.duration).toBe(cp.duration);
     }
   });
 
@@ -714,31 +812,52 @@ describe('CP-062 §12.10 V-23 — frozen text is byte-exact', () => {
   test('both selection functions are total over their closed domains', () => {
     // No default branch: every closed-domain input yields a defined value.
     for (const role of ['primary', 'delegated'] as const) {
-      for (const recovery of ['replace_realm', 'may_self_clear'] as const) {
+      for (const recovery of ['replace_realm', 'may_self_clear', 'broker_may_recover'] as const) {
         expect(typeof selectInstructionText(role, recovery)).toBe('string');
       }
     }
-    for (const selector of ['entered:replace_realm', 'entered:may_self_clear', 'escalated:replace_realm'] as const) {
+    for (const selector of [
+      'entered:replace_realm', 'entered:may_self_clear',
+      'entered:broker_may_recover', 'escalated:replace_realm',
+      'cleared:broker_may_recover',
+    ] as const) {
       expect(FROZEN_TOAST_PAYLOADS[selector]).toBeDefined();
     }
   });
 
-  test('a may_self_clear text never claims replacement, and vice versa', () => {
+  test('each recovery class states its OWN ending condition and no other', () => {
+    // Extended for CP-063 B3's third class. This is the arm that would have caught a broker
+    // reason reusing an existing class: all three texts are plausible for an unavailable
+    // realm, and what separates them is exactly which ending condition they assert. Each is
+    // checked for its own clause AND against both others.
     for (const role of ['primary', 'delegated'] as const) {
-      expect(selectInstructionText(role, 'may_self_clear')).toContain('may clear on its own if the operation settles');
-      expect(selectInstructionText(role, 'may_self_clear')).not.toContain('OpenCode/Bun process is replaced');
-      expect(selectInstructionText(role, 'replace_realm')).toContain('OpenCode/Bun process is replaced');
-      expect(selectInstructionText(role, 'replace_realm')).not.toContain('may clear on its own');
+      const selfClear = selectInstructionText(role, 'may_self_clear');
+      expect(selfClear).toContain('may clear on its own if the operation settles');
+      expect(selfClear).not.toContain('OpenCode/Bun process is replaced');
+      expect(selfClear).not.toContain('when that service returns');
+
+      const replace = selectInstructionText(role, 'replace_realm');
+      expect(replace).toContain('OpenCode/Bun process is replaced');
+      expect(replace).not.toContain('may clear on its own');
+
+      const broker = selectInstructionText(role, 'broker_may_recover');
+      expect(broker).toContain('may clear on its own when that service returns');
+      // The two false statements a coerced mapping would have produced.
+      expect(broker).not.toContain('OpenCode/Bun process is replaced');
+      expect(broker).not.toContain('an embedding operation has not settled');
     }
   });
 
-  test('all three toast payloads are byte-identical and frozen', () => {
-    expect(Object.keys(FROZEN_TOAST_PAYLOADS)).toHaveLength(3);
+  test('all five toast payloads are byte-identical and frozen', () => {
+    expect(Object.keys(FROZEN_TOAST_PAYLOADS)).toHaveLength(5);
     expect(Object.isFrozen(FROZEN_TOAST_PAYLOADS)).toBe(true);
-    for (const payload of Object.values(FROZEN_TOAST_PAYLOADS)) {
+    for (const [selector, payload] of Object.entries(FROZEN_TOAST_PAYLOADS)) {
       expect(Object.isFrozen(payload)).toBe(true);
-      expect(payload.variant).toBe('warning');
-      expect(payload.duration).toBe(8000);
+      const expected = CP_TOAST_PAYLOADS[selector]!;
+      expect(payload.title as string).toBe(expected.title);
+      expect(payload.message as string).toBe(expected.message);
+      expect(payload.variant).toBe(expected.variant);
+      expect(payload.duration).toBe(expected.duration);
     }
   });
 });
@@ -827,17 +946,19 @@ describe('CP-062 audit finding MF-12 - the real toast adapter rejects non-frozen
     expect(calls.length).toBe(0);
   });
 
-  test('all three frozen payloads dispatch, and nothing else does', () => {
+  test('all five frozen payloads dispatch, and nothing else does', () => {
     const { calls, client } = harness();
     const adapter = adapterFor(client);
 
     for (const selector of Object.keys(FROZEN_TOAST_PAYLOADS) as Array<keyof typeof FROZEN_TOAST_PAYLOADS>) {
       adapter(FROZEN_TOAST_PAYLOADS[selector]);
     }
-    expect(calls.length).toBe(3);
+    expect(calls.length).toBe(5);
 
+    // A structural COPY of a frozen payload is still rejected — identity, not shape, is what
+    // the closed adapter checks, and B3's added payload does not weaken that.
     adapter({ ...FROZEN_TOAST_PAYLOADS['escalated:replace_realm'] } as never);
-    expect(calls.length).toBe(3);
+    expect(calls.length).toBe(5);
   });
 
   test('R-05 with no client, NOTHING is registered on the health module', () => {

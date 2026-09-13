@@ -99,8 +99,22 @@ export interface SAMSPluginState {
   federationDb: Database | null;
   /** Whether sqlite-vec is available */
   vecAvailable: boolean;
-  /** Embedding provider */
+  /**
+   * Embedding provider — the **foreground** façade (CP-063 §4.5/§7.2c).
+   *
+   * Interactive query, Mode 1/Mode 2, search, immediate writes, and the every-20th-session
+   * blocking maintenance drain all run on this one.
+   */
   embeddingProvider: EmbeddingProvider | null;
+  /**
+   * The **background** façade — startup and watcher drains (CP-063 §7.2c).
+   *
+   * A distinct instance over the SAME client, carrying the other service class so the
+   * supervisor can tell fire-and-forget drain work from work a turn is waiting on. When a
+   * provider is injected for tests, or the in-process rollback pair is constructed, this is the
+   * same object as {@link SAMSPluginState.embeddingProvider} — neither has a class to vary.
+   */
+  backgroundEmbeddingProvider: EmbeddingProvider | null;
   /** Path to OpenCode session database */
   sessionDbPath: string | null;
   /** Read-only connection to OpenCode session DB (lazy, cached) */
@@ -455,9 +469,25 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // new diagnostic call site, no §7.2 census entry, no operational event.
   const healthCarrier = validateEmbeddingHealthSingleton();
 
-  const embeddingProvider = options?.embeddingProvider !== undefined
-    ? options.embeddingProvider
-    : createEmbeddingProvider(resolvedConfig.embedding_device);
+  // ─── CP-063 §7.2c — ONE factory call, ONE pair, two frozen service classes ───
+  //
+  // Rev 48: `createEmbeddingProvider` returns the BROKER façades by default. The in-process
+  // pair is reached only by an explicit `embedding_broker_enabled: false` (§14.2 rollback), and
+  // a composition refusal degrades — all-null plus one typed availability event — rather than
+  // silently loading ONNX Runtime into this process (DD-09, §4.10's no-automatic-fallback).
+  //
+  // Test injection is preserved and takes precedence. An injected provider serves BOTH classes:
+  // a mock has no foreground/background distinction to make, and giving it both keeps every
+  // existing test's behaviour byte-identical.
+  const embeddingProviders: { foreground: EmbeddingProvider | null; background: EmbeddingProvider | null } =
+    options?.embeddingProvider !== undefined
+      ? { foreground: options.embeddingProvider, background: options.embeddingProvider }
+      : createEmbeddingProvider(resolvedConfig);
+  // Named `embeddingProvider` deliberately: this is the FOREGROUND façade, and every
+  // interactive/query/write consumer below keeps the identifier it already had, so §7.2c's
+  // routing is expressed by which of the two a call site is handed — not by a call-shape change.
+  const embeddingProvider = embeddingProviders.foreground;
+  const backgroundEmbeddingProvider = embeddingProviders.background;
 
   // ─── Session DB Discovery (§2.7 step 5b) ─────────
   // ⚠ OpenCode session DB at {XDG_DATA_HOME}/opencode/opencode.db
@@ -530,7 +560,10 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       // Deferred to avoid blocking plugin init — same pattern as file indexing (CP-022.13).
       const backfillDb = db;
       const backfillSessionDb = sessionDb;
-      const backfillEmbedding = embeddingProvider;
+      // §7.2c: STARTUP session drain → background. Fire-and-forget behind a setTimeout, with
+      // no turn waiting on it, so it must not consume the foreground reservation §4.7 keeps
+      // for interactive work.
+      const backfillEmbedding = backgroundEmbeddingProvider;
       const backfillVec = vecLoaded;
       setTimeout(async () => {
         // CP-040: Fail-closed — no project ID means no session indexing
@@ -609,9 +642,11 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // ─── Startup state entry embedding backfill (Decision 72 — highest priority) ───
   // State entries get priority over sessions and files per Decision 72.
   // Deferred to avoid blocking plugin init — 200ms delay (after sessions at 100ms, before files at 500ms).
-  if (embeddingProvider && vecLoaded) {
+  if (backgroundEmbeddingProvider && vecLoaded) {
     const stateBackfillDb = db;
-    const stateBackfillEmbed = embeddingProvider;
+    // §7.2c: STARTUP state-entry drain → background. The guard reads the SAME façade the drain
+    // uses, so a null provider cannot be checked on one handle and used on the other.
+    const stateBackfillEmbed = backgroundEmbeddingProvider;
     setTimeout(async () => {
       try {
         let totalEmbedded = 0;
@@ -767,7 +802,10 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
         excludePatterns: fileExcludePatterns,
         includePatterns: fileIncludePatterns,
         codeExtensions: fileCodeExtensions,
-        embeddingProvider,
+        // §7.2c: the WATCHER drain → background. Fire-and-forget on a 5 s interval with no
+        // turn waiting on it, so it takes the background class rather than competing for the
+        // foreground reservation §4.7 holds for interactive work.
+        embeddingProvider: backgroundEmbeddingProvider,
         categorySuffixes: fileCategorySuffixes,
         authorityPatterns: fileAuthorityPatterns,
         vecAvailable: vecLoaded,           // CP-049 C-05 — gate the embed drain
@@ -812,9 +850,10 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       }
 
       // ─── Startup file embedding backfill (Decision 72 priority) ───
-      if (embeddingProvider && vecLoaded) {
+      if (backgroundEmbeddingProvider && vecLoaded) {
         const backfillDb = db;
-        const backfillEmbed = embeddingProvider;
+        // §7.2c: STARTUP file drain → background. Same guard/use pairing as the state drain.
+        const backfillEmbed = backgroundEmbeddingProvider;
         setTimeout(async () => {
           try {
             let totalEmbedded = 0;
@@ -916,6 +955,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     federationDb,
     vecAvailable: vecLoaded,
     embeddingProvider,
+    backgroundEmbeddingProvider,
     sessionDbPath,
     sessionDb,
     opencodeProjectId,  // CP-040: for session scoping
@@ -1326,14 +1366,15 @@ function registerHooks(
  *
  * Call shape VERIFIED from the SDK: `@opencode-ai/sdk`'s `TuiShowToastData` is
  * `{ body?: { title?, message, variant, duration? } }`, so `{ body: payload }`
- * is correct and §6.14's frozen `variant: 'warning'` / `duration: 8000` match
- * the host schema. (An earlier note here said the shape could not be verified
- * because the SDK was not vendored; it is vendored, and the shape was checked.)
+ * is correct. §6.14's frozen warning/info variants and 16,000 ms outage / 8,000
+ * ms recovery durations match the host schema. (An earlier note here said the
+ * shape could not be verified because the SDK was not vendored; it is vendored,
+ * and the shape was checked.)
  *
  * AUDIT FINDING MF-12 — the adapter is CLOSED at runtime, not merely typed.
- * `FrozenToastPayload` is now the union of the three constants, but a type
+ * `FrozenToastPayload` is now the union of the five constants, but a type
  * cannot protect a boundary untyped callers reach, and §6.14 makes the adapter
- * closed rather than well-typed. A payload that is not one of the three frozen
+ * closed rather than well-typed. A payload that is not one of the five frozen
  * constants BY IDENTITY is dropped. Dropping rather than throwing preserves
  * totality: this must never throw into the health module or containment.
  *

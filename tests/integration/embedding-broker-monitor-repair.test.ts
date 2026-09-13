@@ -38,10 +38,13 @@
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { connect } from 'node:net';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { createWindowsCustodyBackend } from '../../src/embedding/broker/adapter-win32.js';
+import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
+import { BrokerClient, type AutoStartConfig } from '../../src/embedding/broker/client.js';
 import { TREE_TERMINATION_EXIT_CODE } from '../../src/embedding/broker/constants.js';
 import type { CustodyLaunchRequest, ProcessIdentity } from '../../src/embedding/broker/custody-backend.js';
 import {
@@ -49,8 +52,16 @@ import {
   type ElectionLock,
   type LockHandle,
 } from '../../src/embedding/broker/election.js';
+import { buildComparedCore, type ComparedCore } from '../../src/embedding/broker/execution-profile.js';
 import type { AclVerifier, FailureBoundConfig } from '../../src/embedding/broker/failure-record.js';
-import { createCustodyTreeOps, enteredRepair, monitor } from '../../src/embedding/broker/monitor.js';
+import { createCustodyTreeOps, enteredRepair, monitor, type TriageContext } from '../../src/embedding/broker/monitor.js';
+
+/**
+ * §4.10/DD-10 triage context for arms whose trigger is `unproven_peer`, where the duration
+ * discriminator is irrelevant. `null` fails closed, which is the correct default for a
+ * caller that tracks no `draining` window.
+ */
+const NO_DRAINING: TriageContext = { drainingForMs: null, stuckDrainingAfterMs: 1_000 };
 import type { HealthObject } from '../../src/embedding/broker/protocol.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 import { deadLiveness, refusingLiveness } from '../fixtures/broker-liveness-fixtures.js';
@@ -76,6 +87,26 @@ const sleep = (ms: number): Promise<void> => new Promise((r) => { setTimeout(r, 
 const permissiveAcl: AclVerifier = () => true;
 
 const BOUND: FailureBoundConfig = { threshold: 5, windowMs: 600_000, cooldownMs: 300_000 };
+
+/** The compared core a production client requires of a peer (§3.5.1). Never negotiated. */
+const PROFILE: ComparedCore = buildComparedCore({
+  model: 'nomic-ai/nomic-embed-text-v1.5',
+  modelArtifactManifest: 'sha256:aa',
+  tokenizerArtifactManifest: 'sha256:bb',
+  queryPrefix: 'search_query: ',
+  documentPrefix: 'search_document: ',
+  pooling: 'mean',
+  normalize: true,
+  dimensions: 768,
+  dtype: 'q8',
+  executionProvider: 'cpu',
+  transformersVersion: '4.0.1',
+  onnxruntimeVersion: '1.24.3',
+  os: 'windows',
+  arch: 'x64',
+});
+
+const QUERY = { kind: 'query' as const, texts: ['hello'], serviceClass: 'foreground' as const };
 
 /** Every child pid this file creates, so `afterAll` can kill by PID — never by process name,
  *  because most `bun.exe` processes on this host are the user's own OpenCode sessions. */
@@ -135,6 +166,27 @@ fs.writeFileSync(path.join(root, 'raw', 'sup-' + tag + '.json'), JSON.stringify(
 }));
 setInterval(() => {}, 1000);
 `);
+
+  // The SUCCESSOR the production repair path spawns.
+  //
+  // **It parses no argv at all, and that is the point being demonstrated.** The real
+  // `createSupervisorSpawn` renders the five supervisor flags through `buildSupervisorArgv`,
+  // and `buildBrokerLaunchSpec` validates only that the script path is absolute and exists
+  // (`launch.ts:326`) — it makes no demand on what the child does with the flags. So a
+  // fixture that writes one marker and idles is enough to establish that the *elector*
+  // completed a real custodied spawn under the handed lease, which is the property these arms
+  // are about. Reimplementing a handshake-speaking supervisor here would add a second,
+  // divergent copy of `supervisor.ts`'s contract and let an arm pass or fail for its bugs.
+  //
+  // The marker path is derived from `process.cwd()` rather than argv because the production
+  // launch spec fixes the working directory to `R/run` (`safeWorkingDirectoryFor`), so cwd is
+  // an argv-free channel to the runtime directory under test.
+  writeFileSync(join(ROOT, 'successor.mjs'), `
+import fs from 'node:fs';
+import path from 'node:path';
+fs.writeFileSync(path.join(process.cwd(), 'successor.json'), JSON.stringify({ pid: process.pid }));
+setInterval(() => {}, 1000);
+`);
 }
 
 function launchRequest(script: string, args: readonly string[]): CustodyLaunchRequest {
@@ -170,7 +222,7 @@ const alive = async (pid: number): Promise<boolean> => {
   const id = await backend.readProcessIdentity(pid);
   if (!id.ok) return false;
   const a = await backend.isProcessAlive(id.value);
-  return a.ok ? a.value : false;
+  return a.ok ? a.value === 'alive' : false;
 };
 
 const waitDead = async (pid: number, ms = 15_000): Promise<boolean> => {
@@ -233,6 +285,22 @@ const readyHealth: HealthObject = {
   executionProfile: null,
   runtimeFacts: null,
 } as unknown as HealthObject;
+
+/** The wedged-worker signal (§4.10): proven and answering, but not serving. */
+const WEDGED_GENERATION = 'a'.repeat(32);
+const REPLACED_GENERATION = 'b'.repeat(32);
+
+const drainingHealth = (workerGeneration: string): HealthObject => ({
+  protocolVersion: '1.0',
+  buildIdentity: 'cp063-monitor-repair-fixture',
+  workerGeneration,
+  state: 'draining',
+  executionProfile: null,
+  runtimeFacts: null,
+} as unknown as HealthObject);
+
+/** §4.10/DD-10 triage context for a run that has ALREADY outlived its bound. */
+const STUCK_PAST_BOUND: TriageContext = { drainingForMs: 80_000, stuckDrainingAfterMs: 75_000 };
 
 /* ------------------------------------------------------------------------- */
 /* Arm setup: a real elected, custodied supervisor tree                       */
@@ -326,7 +394,10 @@ afterAll(async () => {
   if (!IS_WINDOWS) return;
   // Nothing outlives the test. Terminate every tree by its own address, then sweep any
   // surviving pid we recorded — BY PID, never by image name.
-  for (const tag of ['repair', 'healthy', 'orphan', 'liveness']) {
+  for (const tag of [
+    'repair', 'healthy', 'orphan', 'liveness', 'clientrepair', 'clientrace',
+    'wedge', 'wedgeready', 'wedgegen',
+  ]) {
     const address = await backend.deriveTreeAddress(join(ROOT, tag));
     if (!address.ok) continue;
     const tree = await backend.openTreeByAddress(address.value);
@@ -335,7 +406,9 @@ afterAll(async () => {
   for (const pid of spawnedPids) {
     try {
       const id = await backend.readProcessIdentity(pid);
-      if (id.ok) { const a = await backend.isProcessAlive(id.value); if (a.ok && a.value) process.kill(pid); }
+      // `=== 'alive'`, not truthiness. `isProcessAlive` returns a three-valued STRING since
+      // BF-1, and `'dead'` is truthy — a bare `a.value` here would signal every dead PID.
+      if (id.ok) { const a = await backend.isProcessAlive(id.value); if (a.ok && a.value === 'alive') process.kill(pid); }
     } catch { /* already gone */ }
   }
   await sleep(400);
@@ -366,6 +439,7 @@ describe('CP-063 §9.1 item 12 — monitor terminates a hung supervisor tree for
         trigger: { status: 'unproven_peer', detail: 'fixture: no health server' },
         lockWaitMs: 5_000,
         executionProvider: 'cpu',
+        triageContext: NO_DRAINING,
       },
       {
         lock: tree.lock,
@@ -432,6 +506,7 @@ describe('CP-063 §9.1 item 12 — monitor terminates a hung supervisor tree for
         trigger: { status: 'unproven_peer', detail: 'stale records at discovery time' },
         lockWaitMs: 5_000,
         executionProvider: 'cpu',
+        triageContext: NO_DRAINING,
       },
       {
         lock: tree.lock,
@@ -544,6 +619,339 @@ describe('CP-063 §9.1 item 8 — parent death leaves no orphan model process', 
     expect(await waitDead(tree.workerPid)).toBe(true);
     // Descendant, not merely the direct child.
     expect(await waitDead(tree.grandchildPid)).toBe(true);
+
+    await tree.dispose();
+  }, 120_000);
+});
+
+/* ========================================================================= */
+/* §13.5.1 / DD-10 — the PRODUCTION client actor, not the mechanism alone     */
+/* ========================================================================= */
+
+/**
+ * The arms above drive {@link monitor} directly. §13.5.1 says in terms that this is not
+ * enough: *"A green `monitor.ts` mechanism test without the §7.2b production client actor
+ * does not discharge this row."* Stage A composed only the monitor's **read** side into
+ * `client.ts` — `treeLiveness` inside the election gate — so the destructive half existed,
+ * was tested, and could never run in production.
+ *
+ * These arms close exactly that gap: a real {@link BrokerClient}, with **no `electOverride`
+ * and no `repairOverride`**, reaching the real platform through its own dynamic imports and
+ * terminating a real custodied tree.
+ *
+ * ## What these arms establish, and the one conjunct they do not
+ *
+ * Established here: the production client reaches repair; the real election mutex is taken;
+ * the real monitor runs its ordered sequence; the outer job is addressed **by name** and
+ * terminated; supervisor, worker and grandchild are all verifiably dead; exactly one
+ * successor is spawned under the handed lease.
+ *
+ * **Not established here: that the successor serves a vector.** That needs the real
+ * `supervisor-main.ts` and a 137 MB model load, which is `embedding-broker-end-to-end`'s
+ * `RUNNABLE`-gated territory. The conjunct is reached compositionally — that file's cold-start
+ * arm establishes that a spawned production supervisor serves bitwise-correct vectors, and
+ * these arms establish that repair spawns one the same way — and it is recorded as
+ * compositional rather than claimed as a single-arm result.
+ */
+function productionAutoStart(over: Partial<AutoStartConfig> = {}): AutoStartConfig {
+  return {
+    // Absolute and existing is the whole of `buildBrokerLaunchSpec`'s contract on this path
+    // (`launch.ts:326`); the fixture parses none of the five flags it will be handed.
+    supervisorEntry: join(ROOT, 'successor.mjs'),
+    workerEntry: join(ROOT, 'worker.mjs'),
+    cacheRoot: join(ROOT, 'cache'),
+    buildIdentity: 'cp063-monitor-repair-client',
+    executionProvider: 'cpu',
+    lockWaitMs: 5_000,
+    // Short: the fixture successor binds no endpoint, so this wait always runs to its bound.
+    // The arms assert the REPAIR, not that the successor serves.
+    startWaitMs: 400,
+    startPollMs: 50,
+    failureBound: BOUND,
+    ...over,
+  };
+}
+
+function productionClient(
+  dir: string,
+  over: Partial<AutoStartConfig> = {},
+): { client: BrokerClient; events: AvailabilityUpdate[] } {
+  const events: AvailabilityUpdate[] = [];
+  const seam = new AvailabilitySeam();
+  seam.subscribe((u) => { events.push(u); });
+
+  const client = new BrokerClient(
+    { runtimeDirectory: dir, expectedProfile: PROFILE, handshakeTimeoutMs: 2_000 },
+    {
+      connect: (endpoint) => new Promise((resolve, reject) => {
+        const socket = connect(endpoint);
+        socket.once('connect', () => { resolve(socket as never); });
+        socket.once('error', reject);
+      }),
+      nowMs: () => Date.now(),
+      availability: seam,
+      autoStart: productionAutoStart(over),
+      // **Deliberately absent: `electOverride` and `repairOverride`.** Their absence is what
+      // makes `runRepair` compose the real backend through its own string-literal dynamic
+      // imports. A client given `electOverride` has declared it has no platform, and repair
+      // honours that by refusing — which is a different arm.
+    },
+  );
+  return { client, events };
+}
+
+describe('CP-063 §13.5.1 / DD-10 — the production client actor repairs a real tree', () => {
+  test('DECISIVE — client.embed() terminates the tree by name and elects one successor', async () => {
+    if (!IS_WINDOWS) return;
+    mkdirSync(join(ROOT, 'cache'), { recursive: true });
+    const tree = await startTree('clientrepair');
+
+    // Sanity: without this the arm could "pass" against a tree that never started.
+    expect(await alive(tree.supervisorPid)).toBe(true);
+    expect(await alive(tree.workerPid)).toBe(true);
+    expect(await alive(tree.grandchildPid)).toBe(true);
+
+    // The successor marker must not pre-exist, or "one successor" is unfalsifiable.
+    const marker = join(tree.dir, 'run', 'successor.json');
+    expect(existsSync(marker)).toBe(false);
+
+    const { client, events } = productionClient(tree.dir);
+
+    // The fixture supervisor binds NO endpoint, while `elect` wrote a real `R/endpoint`. So
+    // discovery reads a present pair and fails to connect → `endpoint_unreachable`, which is
+    // a DD-10 trigger. §4.3 excludes it from auto-start *precisely* so it lands here.
+    // This arm measures the complete production repair/election actor. Rev 51
+    // lets a foreground caller abandon that still-running establishment at
+    // 3,000 ms without an event, so background is the correct observer for the
+    // eventual successor refusal and its establishment-owned verdict.
+    const out = await client.embed({ ...QUERY, serviceClass: 'background' });
+
+    // ---- the platform result: the whole tree is dead, descendants included ----
+    expect(await waitDead(tree.supervisorPid)).toBe(true);
+    expect(await waitDead(tree.workerPid)).toBe(true);
+    expect(await waitDead(tree.grandchildPid)).toBe(true);
+
+    // ---- the discriminating observation: the REAL monitor ran the REAL sequence ----
+    //
+    // Asserting only "the tree died" would pass if some other actor had killed it. The step
+    // trace is content-free and comes from the monitor itself, so it distinguishes "repair
+    // ran" from "the tree happened to be gone".
+    const trace = client.lastRepairTrace();
+    expect(trace).toContain('repair_probe_failed_first');
+    // M-3: termination requires the SECOND consecutive failure, against an unchanged pair.
+    expect(trace).toContain('repair_probe_failed_second');
+    expect(trace).toContain('repair_tree_terminated');
+
+    // Exactly one successor, spawned by the production path under the handed lease.
+    expect(await waitFor(() => existsSync(marker))).toBe(true);
+    const successorPid = Number((JSON.parse(readFileSync(marker, 'utf8')) as { pid: number }).pid);
+    expect(Number.isInteger(successorPid)).toBe(true);
+    spawnedPids.add(successorPid);
+    expect(await alive(successorPid)).toBe(true);
+
+    // The call itself still degrades correctly: the successor serves nothing, so DD-18's
+    // all-null with exactly one typed availability event (§9.1 item 20).
+    expect(out).toEqual([null]);
+    expect(events.length).toBe(1);
+
+    await tree.dispose();
+  }, 180_000);
+
+  /* ----------------------------------------------------------------------- */
+  /* Two clients racing — why NO arm lives here, recorded rather than omitted  */
+  /* ----------------------------------------------------------------------- */
+  //
+  // §4.11.3's *"two clients cannot repair concurrently, and a client that cannot obtain the
+  // lock waits or returns null rather than acting"* is deliberately NOT re-tested in this
+  // file. A drafted arm was written, run, and removed, and both reasons are worth keeping
+  // because each would silently produce a green arm that established nothing.
+  //
+  // **1. `Promise.all` does not create contention.** Two clients started together are
+  // serialized by their own discovery latency, so the second reaches `tryAcquire` *after* the
+  // first has released. It then meets a successor that — being a fixture — also binds no
+  // endpoint, fails two under-lock probes against an unchanged pair, and repairs it. That is
+  // CORRECT: the measured result was two *sequential* repairs, never an interleaving, which
+  // is the lock working. An arm asserting "exactly one repair" fails against correct
+  // behaviour; one asserting "two" would pass on a timing accident.
+  //
+  // **2. Holding the real lease in-process cannot block an in-process client.** A named mutex
+  // is re-entrant for the owning thread, which is the exact hazard §4.11.3 names: *"a named
+  // mutex may silently succeed for the owning thread and leave the release count one short."*
+  // A same-process holder would therefore admit the client and prove the opposite of the
+  // intended property.
+  //
+  // The property is established where the machinery actually discriminates:
+  //   - the client-declines composition, against an injected lock, in
+  //     `embedding-broker-account-boundary.test.ts` ("a client that cannot obtain the lock
+  //     declines rather than acting");
+  //   - real-mutex exclusivity AND crash recovery, across genuinely separate processes, in
+  //     `embedding-broker-election-lock.test.ts` (§9.1 item 13), whose `O_EXCL` control shows
+  //     that harness can fail.
+  //
+  // Reproducing it here with one fewer process would be a weaker claim wearing the same name.
+});
+
+/* ========================================================================= */
+/* §13.5.1 / DD-10 — the stuck-`draining` backstop, which was INERT           */
+/* ========================================================================= */
+
+/**
+ * **The wedge case §13.5.1's DD-10 row exists for, and which nothing could reach.**
+ *
+ * §4.11.4 makes `draining` the intended wedged-worker signal precisely because the supervisor
+ * stays up and answers health — *"that is the signal that makes the wedged case visible
+ * without giving monitors licence to kill live supervisors."* The Stage-B adversarial audit
+ * established the consequence: a wedged supervisor **passes** the under-lock probe. It
+ * completes the possession proof, reports `draining`, `probeUnderLock` mapped `not_ready` to
+ * `proven`, and `settleNonDestructive` released with `stale_records` — every time. The
+ * entrance triage admits could therefore never terminate anything.
+ *
+ * The evidence did not catch it because the DECISIVE repair arm above drives a fixture
+ * supervisor that **binds no endpoint**: alive-but-not-serving by construction, so it can
+ * never produce a `proven` under-lock result at all. The triage arms drive the clock boundary,
+ * which is upstream of the hazard. Nothing presented a live, answering, wedged peer.
+ *
+ * These arms do. The probe is injected precisely so the peer can *answer* while the tree is
+ * real — the combination the fixture cannot express — and the two negatives differ from the
+ * decisive arm by exactly one field each.
+ */
+describe('CP-063 §13.5.1 / DD-10 — a stuck `draining` supervisor is repaired', () => {
+  test('DECISIVE — draining past its bound on the unchanged generation is terminated', async () => {
+    if (!IS_WINDOWS) return;
+    const tree = await startTree('wedge');
+    const before = tree.spawns.length;
+
+    expect(await alive(tree.supervisorPid)).toBe(true);
+
+    const trace: string[] = [];
+    const outcome = await monitor(
+      {
+        runtimeDirectory: tree.dir,
+        // §4.11.4's wedged signal: proven, answering, not serving.
+        trigger: { status: 'not_ready', health: drainingHealth(WEDGED_GENERATION) },
+        lockWaitMs: 5_000,
+        executionProvider: 'cpu',
+        triageContext: STUCK_PAST_BOUND,
+      },
+      {
+        lock: tree.lock,
+        // **The peer ANSWERS.** This is what the fixture supervisor cannot do, and what makes
+        // this arm reach the branch that was inert: a completed proof reporting `draining`.
+        probe: async () => ({ status: 'not_ready', health: drainingHealth(WEDGED_GENERATION) }),
+        tree: createCustodyTreeOps(backend),
+        election: {
+          lock: tree.lock,
+          spawn: async () => { tree.spawns.push('successor'); },
+          failureBound: BOUND,
+          nowMs: () => Date.now(),
+          verifyAcl: permissiveAcl,
+          liveness: refusingLiveness(),
+        },
+        note: (step) => { trace.push(step); },
+        verifyAcl: permissiveAcl,
+      },
+    );
+
+    expect(enteredRepair(outcome)).toBe(true);
+    expect(outcome.status).toBe('repaired');
+
+    // The discriminating step. Without it, "repair ran" would be satisfiable by a peer that
+    // simply failed to answer — the confusable case, not the case under test. Two, because
+    // M-3 requires two consecutive non-serving observations.
+    expect(trace.filter((s) => s === 'repair_stuck_draining_confirmed').length).toBe(2);
+    expect(trace).toContain('repair_tree_terminated');
+
+    // The far-side platform result, not merely the reported status.
+    expect(await waitDead(tree.supervisorPid)).toBe(true);
+    expect(await waitDead(tree.workerPid)).toBe(true);
+    expect(await waitDead(tree.grandchildPid)).toBe(true);
+    expect(tree.spawns.length - before).toBe(1);
+
+    await tree.dispose();
+  }, 120_000);
+
+  test('CONFUSABLE NEGATIVE — the same entrance, but SERVING under the lock, is released', async () => {
+    if (!IS_WINDOWS) return;
+    // One field differs from the decisive arm: the under-lock health. A supervisor that has
+    // gone `ready` ended its draining run, whatever it reported when the client last looked.
+    const tree = await startTree('wedgeready');
+    const before = tree.spawns.length;
+
+    const outcome = await monitor(
+      {
+        runtimeDirectory: tree.dir,
+        trigger: { status: 'not_ready', health: drainingHealth(WEDGED_GENERATION) },
+        lockWaitMs: 5_000,
+        executionProvider: 'cpu',
+        triageContext: STUCK_PAST_BOUND,
+      },
+      {
+        lock: tree.lock,
+        probe: async () => ({ status: 'healthy', health: readyHealth }),
+        tree: createCustodyTreeOps(backend),
+        election: {
+          lock: tree.lock,
+          spawn: async () => { tree.spawns.push('successor'); },
+          failureBound: BOUND,
+          nowMs: () => Date.now(),
+          verifyAcl: permissiveAcl,
+          liveness: refusingLiveness(),
+        },
+        verifyAcl: permissiveAcl,
+      },
+    );
+
+    expect(outcome.status).toBe('stale_records');
+    expect(enteredRepair(outcome)).toBe(false);
+
+    await sleep(500);
+    expect(await alive(tree.supervisorPid)).toBe(true);
+    expect(await alive(tree.workerPid)).toBe(true);
+    expect(tree.spawns.length - before).toBe(0);
+
+    await tree.dispose();
+  }, 120_000);
+
+  test('CONFUSABLE NEGATIVE — a REPLACED generation resets the run and is released', async () => {
+    if (!IS_WINDOWS) return;
+    // **The sharpest of the three.** Everything matches the decisive arm — same trigger, same
+    // past-bound clock, still `draining` under the lock — except the worker generation. That
+    // is `reapAndReplace` having recovered on its own: the new worker's drain is its own
+    // window, and inheriting its predecessor's elapsed time would repair a supervisor that
+    // just fixed itself. One field, opposite outcome.
+    const tree = await startTree('wedgegen');
+    const before = tree.spawns.length;
+
+    const outcome = await monitor(
+      {
+        runtimeDirectory: tree.dir,
+        trigger: { status: 'not_ready', health: drainingHealth(WEDGED_GENERATION) },
+        lockWaitMs: 5_000,
+        executionProvider: 'cpu',
+        triageContext: STUCK_PAST_BOUND,
+      },
+      {
+        lock: tree.lock,
+        probe: async () => ({ status: 'not_ready', health: drainingHealth(REPLACED_GENERATION) }),
+        tree: createCustodyTreeOps(backend),
+        election: {
+          lock: tree.lock,
+          spawn: async () => { tree.spawns.push('successor'); },
+          failureBound: BOUND,
+          nowMs: () => Date.now(),
+          verifyAcl: permissiveAcl,
+          liveness: refusingLiveness(),
+        },
+        verifyAcl: permissiveAcl,
+      },
+    );
+
+    expect(outcome.status).toBe('stale_records');
+    expect(enteredRepair(outcome)).toBe(false);
+
+    await sleep(500);
+    expect(await alive(tree.supervisorPid)).toBe(true);
+    expect(tree.spawns.length - before).toBe(0);
 
     await tree.dispose();
   }, 120_000);

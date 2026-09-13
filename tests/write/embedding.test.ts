@@ -3,9 +3,16 @@
  */
 
 import { describe, test, expect, beforeEach } from 'bun:test';
-import { MockEmbeddingProvider, NomicEmbeddingProvider, createEmbeddingProvider, embedDocumentBatch } from '../../src/write/embedding.js';
+import {
+  MockEmbeddingProvider,
+  createEmbeddingProvider,
+  embedDocumentBatch,
+  InProcessEmbeddingProvider,
+  UnavailableEmbeddingProvider,
+} from '../../src/write/embedding.js';
+import { NomicEmbeddingProvider } from '../../src/write/embedding-core.js';
 import { EMBEDDING_DIMENSIONS } from '../../src/constants.js';
-import type { EmbeddingProvider } from '../../src/types.js';
+import type { EmbeddingProvider, EmbeddingUnavailableReason } from '../../src/types.js';
 import { getEmbeddingRealmGuard } from '../../src/write/embedding-process-guard.js';
 import { getEmbeddingAvailability } from '../../src/core/embedding-health.js';
 import { samsDebug } from '../../src/core/debug.js';
@@ -67,8 +74,15 @@ function enableDebugForTest(): { restore: () => void } {
 /**
  * The availability condition as produced by the REAL health module (C-08),
  * projected to null-when-available. The guard holds no copy of the condition.
+ *
+ * `reason` is {@link EmbeddingUnavailableReason} **imported**, not the two
+ * members inlined — see the same note in
+ * `tests/write/embedding-process-guard.test.ts`. CP-063 B3 and Rev 51 D-7
+ * widened the union; the inlined copy claimed an authority over the set
+ * that belongs to `types.ts`, and both reason assertions below still pin their
+ * exact member at the assertion site.
  */
-function condition(): { reason: 'terminal_device_loss' | 'ownership_stall' } | null {
+function condition(): { reason: EmbeddingUnavailableReason } | null {
   const current = getEmbeddingAvailability();
   return current.available ? null : { reason: current.reason };
 }
@@ -312,13 +326,80 @@ describe('NomicEmbeddingProvider', () => {
   });
 });
 
-describe('createEmbeddingProvider', () => {
-  test('returns an EmbeddingProvider', () => {
-    const provider = createEmbeddingProvider();
-    expect(provider).toBeDefined();
-    expect(provider.dimensions).toBe(EMBEDDING_DIMENSIONS);
-    expect(typeof provider.embedDocument).toBe('function');
-    expect(typeof provider.embedQuery).toBe('function');
+describe('createEmbeddingProvider (CP-063 Rev 48 — one pair, and only config selects the model)', () => {
+  test('disabled returns the IN-PROCESS pair — §14.2 rollback', () => {
+    const pair = createEmbeddingProvider({
+      embedding_device: 'cpu',
+      embedding_broker_enabled: false,
+      embedding_broker_execution_provider: 'cpu',
+      // Present because the selection type requires it, not because these arms read it: the
+      // idle window reaches the supervisor a broker composition elects, and the disabled path
+      // composes none. Its own arms live in the argv and config suites.
+      embedding_broker_idle_shutdown_ms: 300_000,
+    });
+
+    expect(pair.foreground).toBeInstanceOf(InProcessEmbeddingProvider);
+    // ONE instance serving both classes. The in-process model has no service class to
+    // distinguish, and two instances would mean two resident models, two circuit breakers and
+    // two pipelines — a different object graph than SAMS had before CP-063, which is exactly
+    // what a rollback must not be.
+    expect(pair.foreground).toBe(pair.background);
+
+    expect(pair.foreground.dimensions).toBe(EMBEDDING_DIMENSIONS);
+    expect(typeof pair.foreground.embedDocument).toBe('function');
+    expect(typeof pair.foreground.embedQuery).toBe('function');
+  });
+
+  test('ENABLED never yields the local model, whether it composes or degrades (DD-09)', () => {
+    // **The invariant is stated in the form that holds in BOTH environments, and an earlier
+    // draft of this arm did not.** It asserted `toBeInstanceOf(UnavailableEmbeddingProvider)`,
+    // which is true only when composition refuses. That is what happens in a fresh isolated
+    // cache (measured), but earlier tests in THIS file stage a real model closure, so here
+    // composition can genuinely succeed and return a broker façade — and the assertion failed
+    // for a reason that had nothing to do with the property it names.
+    //
+    // What DD-09 actually claims is a NEGATIVE: `embedding_broker_enabled: true` must never
+    // reach the in-process model. Composed or degraded, that holds. The positive identification
+    // of the degraded provider is pinned where the refusal is deterministic —
+    // `tests/integration/embedding-broker-production.test.ts`.
+    const pair = createEmbeddingProvider({
+      embedding_device: 'cpu',
+      embedding_broker_enabled: true,
+      embedding_broker_execution_provider: 'cpu',
+      embedding_broker_idle_shutdown_ms: 300_000,
+    });
+
+    // Behaviour alone could not make this assertion: `InProcessEmbeddingProvider` also answers
+    // null when its model fails to load, so "returns null" is satisfied by both and would not
+    // tell them apart. The type is what distinguishes "no model in this process" from
+    // "fell back to the model".
+    expect(pair.foreground).not.toBeInstanceOf(InProcessEmbeddingProvider);
+    expect(pair.background).not.toBeInstanceOf(InProcessEmbeddingProvider);
+  });
+
+  test('the two configs reach DIFFERENT providers — the flag is genuinely read', () => {
+    // Without this pair, the arms above could both be satisfied by a factory that returned one
+    // thing regardless of its input.
+    const disabled = createEmbeddingProvider({
+      embedding_device: 'cpu',
+      embedding_broker_enabled: false,
+      embedding_broker_execution_provider: 'cpu',
+      // Present because the selection type requires it, not because these arms read it: the
+      // idle window reaches the supervisor a broker composition elects, and the disabled path
+      // composes none. Its own arms live in the argv and config suites.
+      embedding_broker_idle_shutdown_ms: 300_000,
+    });
+    const enabled = createEmbeddingProvider({
+      embedding_device: 'cpu',
+      embedding_broker_enabled: true,
+      embedding_broker_execution_provider: 'cpu',
+      embedding_broker_idle_shutdown_ms: 300_000,
+    });
+
+    expect(disabled.foreground).toBeInstanceOf(InProcessEmbeddingProvider);
+    expect(enabled.foreground).not.toBeInstanceOf(InProcessEmbeddingProvider);
+    // The two branches are genuinely different objects, so neither is a shared default.
+    expect(disabled.foreground).not.toBe(enabled.foreground);
   });
 });
 

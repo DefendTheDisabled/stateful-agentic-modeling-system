@@ -14,6 +14,7 @@ import {
   SESSION_AGENTS_VIEW_DDL,
   SESSION_AGENTS_INDEX_DDL,
   SESSION_AGENTS_ROLE_CONSTRAINT_NAME,
+  VECTOR_ATTRIBUTION_DDL,
   toStoredDdl,
 } from './schema.js';
 import { setPageSize, loadExtensions } from './database.js';
@@ -48,6 +49,28 @@ export const CP068_MIGRATION_VERSION = 11;
 
 /** Name stamped in `schema_migrations` for the CP-068 migration. */
 export const CP068_MIGRATION_NAME = 'cp068_session_agents_partner_role';
+
+// ─── CP-063 constants ─────────────────────────────────────────────────────────
+
+/**
+ * Version of the CP-063 per-vector attribution migration (§7.2c pass 3).
+ *
+ * ALLOCATED FROM THE MANIFEST at implementation time, on the same rule CP-068 established
+ * above: the CP fixes no version, the implementer takes the next free slot. The shipped array
+ * ended at v11 (`cp068_session_agents_partner_role`), and the live production database
+ * confirms stamps 1..11 contiguous with no gap and nothing at 12 (pass-3 read-only preflight,
+ * 2026-09-05). CP-062 Rev15 *claims* v11 but is unapproved and unimplemented, so it holds no
+ * authoritative slot; whichever lands first takes it and the other is renumbered.
+ *
+ * A LITERAL, never computed from array position — once stamped in any database the version is
+ * immutable, and a derived value would silently shift if a migration were later inserted
+ * ahead of this one, diverging already-stamped databases. The manifest test asserts this value
+ * is exactly one past the last preceding migration and that no other migration claims it.
+ */
+export const CP063_MIGRATION_VERSION = 12;
+
+/** Name stamped in `schema_migrations` for the CP-063 attribution migration. */
+export const CP063_MIGRATION_NAME = 'cp063_vector_attribution';
 
 /** The role value CP-068 retires. */
 const CP068_LEGACY_ROLE = 'principal-partner';
@@ -678,6 +701,29 @@ const MIGRATIONS: Migration[] = [
       // 'partner', atomically (§1.3: SQLite cannot alter a CHECK in place, so removing
       // the value and mapping the data are ONE operation).
       applyCp068PartnerRoleMigration(db);
+    },
+  },
+  {
+    version: CP063_MIGRATION_VERSION,
+    name: CP063_MIGRATION_NAME,
+    apply: (db: Database) => {
+      // CP-063 §7.2c pass 3 / §13.1a (I): create the per-vector attribution sidecar.
+      //
+      // CREATE-ONLY, and that is the whole design. This statement names no vec0 table, no
+      // existing table, no index and no trigger, so the 75,687 production vectors are outside
+      // its blast radius by construction rather than by care. It writes no attribution row:
+      // every historical vector stays `unknown` through row-absence, which is the maximum
+      // truthful attribution available (§13.1a (I) — "a migration cannot invent missing
+      // provenance"). There is deliberately no backfill and no re-embed.
+      //
+      // The three alternatives were measured, not assumed, on pinned sqlite-vec v0.1.9 —
+      // see VECTOR_ATTRIBUTION_DDL's note in core/schema.ts and the design record at
+      // Artifacts_Agents/evidence/cp063/phase-d/migration/.
+      //
+      // On fresh databases CORE_DDL already contains this table (migration 1); IF NOT EXISTS
+      // makes this a no-op there, exactly as migration 8 does for effective_config_snapshot.
+      // Both paths consume the SAME constant, so fresh and migrated cannot diverge.
+      db.exec(VECTOR_ATTRIBUTION_DDL);
     },
   },
 ];

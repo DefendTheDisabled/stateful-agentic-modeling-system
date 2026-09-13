@@ -100,7 +100,7 @@ const FRAME_SPECS = [
 function writeChildFixture(loadOrt: boolean): string {
   const path = join(ROOT, loadOrt ? 'child-ort.mjs' : 'child-bare.mjs');
   const transportUrl = pathToFileURL(join(SRC, 'worker-transport.ts')).href;
-  const providerUrl = pathToFileURL(join(PACKAGE_ROOT, 'src', 'write', 'embedding.ts')).href;
+  const providerUrl = pathToFileURL(join(PACKAGE_ROOT, 'src', 'write', 'embedding-core.ts')).href;
   const specs = JSON.stringify(FRAME_SPECS.map((s) => ({ bits: s.bits, dims: s.dims })));
 
   writeFileSync(path, `

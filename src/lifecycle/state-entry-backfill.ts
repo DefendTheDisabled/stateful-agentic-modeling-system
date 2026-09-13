@@ -16,7 +16,8 @@
 import { Database } from 'bun:sqlite';
 import type { EmbeddingProvider } from '../types.js';
 import { ENTRY_TYPES, isActiveEntryType } from '../types.js';
-import { embedDocumentBatch } from '../write/embedding.js';
+import { embedDocumentBatchAttributed } from '../write/embedding.js';
+import { recordVectorAttribution } from '../core/schema.js';
 import { EMBEDDING_BATCH_SIZE, EMBEDDING_MAX_BATCH_SIZE } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
 
@@ -65,7 +66,10 @@ export async function backfillStateEntryEmbeddings(
 
   // Batch embed all texts in single GPU dispatch
   const texts = activeClaims.map(row => row.content);
-  const embeddings = await embedDocumentBatch(embeddingProvider, texts);
+  // CP-063 §13.1a (I): per-ITEM bindings, not one for the call. A batch is partitioned by
+  // MAX_BATCH_ITEMS and a GPU→CPU latch can land between partitions, so a single binding for
+  // the whole drain would have to misattribute one side of it.
+  const { vectors: embeddings, bindings } = await embedDocumentBatchAttributed(embeddingProvider, texts);
 
   // Detect batch-level failure vs per-item failure.
   // Pipeline either succeeds for all or fails for all — allFailed means transient error.
@@ -110,6 +114,9 @@ export async function backfillStateEntryEmbeddings(
         db.prepare(
           'INSERT OR REPLACE INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)'
         ).run(row.id, new Float32Array(embedding));  // Copy: batch output shares ArrayBuffer
+        // CP-063 §13.1a (I): batch path, with THIS item's binding — `bindings` is index-aligned
+        // with `embeddings` by contract in embedDocumentBatchAttributed.
+        recordVectorAttribution(db, 'vec_state_entries', row.id, bindings[i], 'batch');
         embedded++;
       } else {
         // Per-item failure — provider-confirmed null (deterministic); mark as failed.

@@ -34,6 +34,20 @@ import { applyPreCp068Schema, substituteHistoricalSessionAgents } from '../fixtu
 
 const PRE_CP068_VERSION = CP068_MIGRATION_VERSION - 1;
 
+/**
+ * The highest version the shipped manifest declares.
+ *
+ * CP-068 was the manifest head when these arms were written, so its version doubled as "the
+ * version a fully-migrated database ends on". CP-063 pass 3 added migration 12, and the two
+ * meanings came apart: a database migrated to completion now ends on 12, not on CP-068's 11.
+ *
+ * Terminal expectations are expressed against the head so the arms track the manifest instead
+ * of pinning whichever CP happened to be last — a literal would only strand them again at
+ * migration 13. Assertions that are genuinely ABOUT CP-068's own stamp, slot, or effect keep
+ * using CP068_MIGRATION_VERSION: that distinction is the whole point of the repair.
+ */
+const MANIFEST_HEAD = getMigrationManifest().at(-1)?.version ?? CP068_MIGRATION_VERSION;
+
 function stampThrough(db: Database, version: number): void {
   for (let v = 1; v <= version; v++) {
     db.exec(`INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (${v}, 'fixture-v${v}')`);
@@ -143,12 +157,18 @@ describe('CP-068 T-10 — migration-slot allocation is enforced, not assumed', (
     expect(cp068.length).toBe(1);
     expect(cp068[0]!.version).toBe(CP068_MIGRATION_VERSION);
 
-    const preceding = manifest.filter(m => m.name !== CP068_MIGRATION_NAME);
+    // "Preceding" and "every migration that is not CP-068" were the same set only while
+    // CP-068 was the manifest head. Migration 12 follows it, and the two senses came apart:
+    // the allocation claim is about what came BEFORE CP-068 — a version comparison — while
+    // the no-collision claim is about anything ELSE sitting in its slot — a name comparison.
+    // Both are kept, each on its own predicate, and both read from the manifest.
+    const preceding = manifest.filter(m => m.version < CP068_MIGRATION_VERSION);
     const highestPreceding = Math.max(...preceding.map(m => m.version));
     // This is the allocation guard: if another CP takes the slot first, this fails and
     // forces the §6.8 renumber + re-audit rather than shipping a silent collision.
     expect(CP068_MIGRATION_VERSION).toBe(highestPreceding + 1);
-    expect(preceding.some(m => m.version === CP068_MIGRATION_VERSION)).toBe(false);
+    const others = manifest.filter(m => m.name !== CP068_MIGRATION_NAME);
+    expect(others.some(m => m.version === CP068_MIGRATION_VERSION)).toBe(false);
   });
 
   test('the manifest is detached and immutable — MIGRATIONS cannot be mutated through it', () => {
@@ -169,7 +189,9 @@ describe('CP-068 T-02 / T-19 — fresh database', () => {
     const result = runMigrations(db);
 
     expect(result.success).toBe(true);
-    expect(result.current_version).toBe(CP068_MIGRATION_VERSION);
+    // Terminal version — a fresh schema is stamped through the whole manifest, so it ends on
+    // the head. The CP-068-specific claim is the stamp on the next line, which stays pinned.
+    expect(result.current_version).toBe(MANIFEST_HEAD);
     expect(hasStamp(db, CP068_MIGRATION_VERSION)).toBe(true);
 
     const sql = db.query<{ sql: string }, []>(
@@ -217,7 +239,9 @@ describe('CP-068 T-01 / T-06 — old-database upgrade', () => {
 
     const result = runMigrations(db);
     expect(result.success).toBe(true);
-    expect(result.current_version).toBe(CP068_MIGRATION_VERSION);
+    // Terminal version — the old database is carried all the way to the manifest head, not
+    // merely to CP-068. Every §6.5 equation below is unchanged and still CP-068's own effect.
+    expect(result.current_version).toBe(MANIFEST_HEAD);
 
     // T' = T
     const after = allRows(db);
@@ -308,7 +332,9 @@ describe('CP-068 T-03 — idempotence and re-entry', () => {
     const second = runMigrations(db);
     expect(second.success).toBe(true);
     expect(second.applied).toEqual([]);
-    expect(second.current_version).toBe(CP068_MIGRATION_VERSION);
+    // Terminal version — the first run carried the database to the manifest head; a no-op
+    // second run must report that same head. "Applied nothing" is the line above.
+    expect(second.current_version).toBe(MANIFEST_HEAD);
     expect(allRows(db)).toEqual(snapshot);
     db.close();
   });
@@ -324,7 +350,15 @@ describe('CP-068 T-03 — idempotence and re-entry', () => {
     const again = runMigrations(db);
 
     expect(again.success).toBe(true);
-    expect(again.applied).toEqual([CP068_MIGRATION_VERSION]);
+    // The DELETE above removes CP-068's stamp AND every later one, so re-entry re-applies
+    // exactly that set, in order — [11] when CP-068 was last, [11, 12] now. Built from the
+    // manifest so the arm still asserts the FULL ordered list rather than being relaxed to
+    // "contains CP-068"; the next line keeps CP-068's own re-application explicit.
+    const reapplied = getMigrationManifest()
+      .map(m => m.version)
+      .filter(v => v >= CP068_MIGRATION_VERSION);
+    expect(again.applied).toEqual(reapplied);
+    expect(again.applied[0]).toBe(CP068_MIGRATION_VERSION);
     expect(allRows(db)).toEqual(snapshot); // the fresh path rebuilt nothing
     expect(hasStamp(db, CP068_MIGRATION_VERSION)).toBe(true);
     db.close();
@@ -522,14 +556,23 @@ describe('CP-068 C-05 — runner concurrency, stamp and FK contract', () => {
   test('a stamped-but-unapplied CP-068 is caught by the C-04 detector, not silently accepted', () => {
     const db = makeOldDb();
     seed(db);
-    // MAX becomes CP-068's version, so nothing is pending — but the schema was never
-    // migrated. §6.7: the post-version invariant DETECTS this; it cannot undo it.
+    // MAX becomes CP-068's version, so CP-068 itself is no longer pending — but the schema
+    // was never migrated. §6.7: the post-version invariant DETECTS this; it cannot undo it.
     db.exec(`INSERT INTO schema_migrations (version, name) VALUES (${CP068_MIGRATION_VERSION}, '${CP068_MIGRATION_NAME}')`);
 
     const result = runMigrations(db);
     expect(result.success).toBe(false);
     expect(result.error).toContain('Post-CP-068 session_agents role invariant failed');
-    expect(result.applied).toEqual([]);
+    // CP-068 is skipped because it is stamped. Migrations ABOVE it were never stamped here,
+    // so they are genuinely pending and do run — "nothing is pending" was true only while
+    // CP-068 was the head. The arm's claim is that CP-068 was not applied; it is expressed
+    // as the exact ordered set of everything above CP-068, read from the manifest, so a
+    // thirteenth migration does not strand it and a silently-applied CP-068 still fails.
+    const above = getMigrationManifest()
+      .map(m => m.version)
+      .filter(v => v > CP068_MIGRATION_VERSION);
+    expect(result.applied).toEqual(above);
+    expect(result.applied).not.toContain(CP068_MIGRATION_VERSION);
     // Nothing was rebuilt — the OLD definition and the legacy rows are intact.
     expect(roleCount(db, 'principal-partner')).toBe(4);
     expect(db.query<{ sql: string }, []>(
@@ -772,7 +815,9 @@ db.close();
     // Neither process may fail, leak a transaction, or leave FK enforcement off.
     for (const r of [resultA, resultB]) {
       expect(r.result.success).toBe(true);
-      expect(r.result.current_version).toBe(CP068_MIGRATION_VERSION);
+      // Terminal version — both processes end on the manifest head. The CP-068-specific
+      // claim is `appliedCount` below: exactly one process applied CP-068's own version.
+      expect(r.result.current_version).toBe(MANIFEST_HEAD);
       expect(Object.values(r.fk)[0]).toBe(1);
       expect(r.leaked).toBe(false);
     }

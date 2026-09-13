@@ -43,10 +43,17 @@
  * to the cross-generation bound.
  */
 
-import type { CustodyBackend } from './custody-backend.js';
+import type { CustodyBackend, SingletonScope } from './custody-backend.js';
 import { generateNonce, generateToken } from './protocol.js';
+import {
+  branchFor,
+  initialDiagnostics,
+  readDiagnostics,
+  writeDiagnostics,
+  type DiagnosticsBranch,
+} from './diagnostics.js';
 import type { ProbeFn } from './discovery.js';
-import { runtimeDirectoryIdentity, withGenerationPair } from './discovery.js';
+import { resolveRuntimeDirectoryWithBranch, runtimeDirectoryIdentity, withGenerationPair } from './discovery.js';
 import type { ExecutionProvider } from './execution-profile.js';
 import { buildBrokerLaunchSpec, ensureSafeWorkingDirectory } from './launch.js';
 import { buildSupervisorArgv } from './supervisor.js';
@@ -74,6 +81,18 @@ import type { AclVerifier } from './failure-record.js';
 
 export interface LockHandle {
   release(): Promise<void>;
+  /**
+   * The namespace the lease's object was actually created in (§4.3 Stage-B), when the
+   * implementation knows it.
+   *
+   * **Optional, and the absence is meaningful rather than a gap.** Only the real custody
+   * lease resolves a namespace; the in-process locks that most arms inject resolve nothing,
+   * and a required field would force every one of them to state a scope they never chose.
+   * `undefined` therefore means *not established*, and {@link initialDiagnostics} records it
+   * as `null` — which is the honest reading, not a default. A record that printed `'local'`
+   * for a lock that never asked would be a measurement invented by its own schema.
+   */
+  readonly singletonScope?: SingletonScope;
 }
 
 /**
@@ -92,10 +111,11 @@ export interface ElectionLock {
    * Through pass 8 this took a pre-derived `name`, and §7.2a called that seam *"structurally
    * unused... a parameter the real adapter ignores."* Pass 9 measured how far that had
    * already gone: the real primitive is `CustodyBackend.acquireElectionLease(runtimeDirectory)`,
-   * which derives `Local\<jobNameFor(R)>-election` **internally** (`adapter-win32.ts:560`) —
-   * a different string from what {@link electionLockName} returns. Two derivation rules for
-   * one lock existed side by side, and nothing failed only because the real path never
-   * travelled this interface.
+   * which derives the name **internally** — since Stage B through
+   * `adapter-win32.ts`'s `resolveSingletonNames`, as `Global\<base>-<SID>-election` or, on a
+   * diagnosed fallback, Stage A's `Local\<base>-election` (§4.3). A second derivation rule for
+   * one lock used to sit in this file, and nothing failed only because the real path never
+   * travelled this interface; it was retired at Stage B — see the note where it stood.
    *
    * That is the hazard, stated plainly: wiring this seam to the real primitive *by the name
    * it carried* would have created a **different mutex** than `acquireElectionLease` uses, so
@@ -110,23 +130,25 @@ export interface ElectionLock {
   tryAcquire(runtimeDirectory: string, timeoutMs: number): Promise<LockHandle | null>;
 }
 
-/**
- * The **reference** per-`R` lock-name derivation. Not the name the Windows adapter uses.
+/*
+ * `electionLockName` was retired at Stage B, and the reason is a defect rather than tidiness.
  *
- * Kept because it states the naming *rule* the identity must satisfy — case-folded, so two
- * spellings of one path cannot fork the singleton, and directory-distinct, so two users
- * cannot collide — and those properties are asserted against it directly. It is deliberately
- * no longer passed through {@link ElectionLock}, for the reason recorded there.
+ * It was a THIRD derivation of the lock name, called by nothing in production and kept on the
+ * ground that it *"states the naming rule the identity must satisfy — case-folded … and
+ * directory-distinct — and those properties are asserted against it directly."* The premise
+ * was false in the part that mattered. It built its name from `runtimeDirectoryIdentity`,
+ * while the live lock builds its own from `adapter-win32.ts`'s `jobNameFor` — a **different**
+ * normalizer. So the arm that asserted case-folding asserted it of a string no lock ever used,
+ * and would have gone on passing had the live derivation stopped folding case entirely: an
+ * assertion whose passing is not evidence of the property it names.
  *
- * **Do not read this as the live object name.** `adapter-win32.ts:560` derives
- * `Local\<jobNameFor(R)>-election` independently. Whether this function should be retired
- * outright, or the adapter should consume it, is queued for Rev 38: retiring it removes the
- * only statement of the rule outside an FFI-bound module, and unifying them is a change to a
- * landed adapter path that pass 9 did not need to make.
+ * The properties are real and still asserted — against the live derivation, in
+ * `embedding-broker-custody.test.ts`, where `deriveTreeAddress` already proves determinism and
+ * directory-distinctness and now proves case-folding too. §4.11.5 is explicit that *"the seam
+ * carries `R`, never a second lock name, so the adapter remains the sole naming authority"*;
+ * Stage B's `resolveSingletonNames` is that authority, and this function was the last
+ * competing statement of it.
  */
-export function electionLockName(runtimeDirectory: string): string {
-  return `sams-broker-election-${runtimeDirectoryIdentity(runtimeDirectory)}`;
-}
 
 /** How often {@link createCustodyElectionLock} re-tries a contended lease within its bound. */
 export const ELECTION_LEASE_POLL_MS = 25;
@@ -174,7 +196,10 @@ export function createCustodyElectionLock(
         const lease = await custody.acquireElectionLease(runtimeDirectory);
         if (lease.ok) {
           const held = lease.value;
-          return { release: (): Promise<void> => held.release() };
+          // The scope travels with the handle because the elector needs it two steps later,
+          // at §4.11.5's step 3½, and `election.ts` must not import the platform module to
+          // ask again — a second resolution is a second naming authority (§4.3).
+          return { release: (): Promise<void> => held.release(), singletonScope: held.scope };
         }
         if (Date.now() >= deadline) return null;
         await new Promise<void>((resolve) => { setTimeout(resolve, pollMs); });
@@ -430,7 +455,19 @@ export type ElectionOutcome =
 /* Election                                                                   */
 /* ------------------------------------------------------------------------- */
 
-export type SpawnSupervisorFn = (params: { endpoint: string; runtimeDirectory: string }) => Promise<void>;
+/**
+ * `executionProvider` is a **per-attempt** parameter and therefore travels here, alongside the
+ * endpoint, rather than in {@link SupervisorSpawnConfig}. The config holds what is fixed at
+ * wiring time for this installation; which provider a generation is issued for is a property
+ * of the request that elected it, and putting it in the config would freeze one answer for the
+ * life of the process — so a client that later asked for CPU after a device loss would still
+ * spawn a GPU supervisor.
+ */
+export type SpawnSupervisorFn = (params: {
+  endpoint: string;
+  runtimeDirectory: string;
+  executionProvider: ExecutionProvider;
+}) => Promise<void>;
 
 /**
  * What the production {@link SpawnSupervisorFn} needs that {@link ElectionRequest} does not
@@ -451,6 +488,21 @@ export interface SupervisorSpawnConfig {
   readonly cacheRoot: string;
   /** §3.5.2 — recorded in health, never a send gate (DD-16). */
   readonly buildIdentity: string;
+  /**
+   * §4.9 — the idle window the spawned supervisor runs, in milliseconds.
+   *
+   * **Fixed at wiring time, so it belongs here rather than on {@link SpawnSupervisorFn}'s
+   * per-attempt parameters**, which is the same distinction `executionProvider` is placed by
+   * above and the opposite answer: the provider a generation is issued for is a property of
+   * the *request* that elected it (a client asking for CPU after a device loss must not spawn
+   * a GPU supervisor), while the idle window is a property of *this installation's
+   * configuration* and is identical for every attempt this host makes.
+   *
+   * **Required, not optional.** An optional field here would put the `??` default in two
+   * places — `createSupervisorSpawn` has two call sites — and a default applied twice is a
+   * default that can differ. `client.ts` resolves it once, from `AutoStartConfig`.
+   */
+  readonly idleShutdownMs: number;
   /** §7.2a: `process.execPath` is not assumed correct, because OpenCode launches through
    *  `bun x bun@1.3.14`. Supplied explicitly where the caller knows better. */
   readonly interpreterPath?: string;
@@ -485,7 +537,7 @@ export function createSupervisorSpawn(
   config: SupervisorSpawnConfig,
   custody: CustodyBackend,
 ): SpawnSupervisorFn {
-  return async ({ endpoint, runtimeDirectory }): Promise<void> => {
+  return async ({ endpoint, runtimeDirectory, executionProvider }): Promise<void> => {
     // §4.8 step 4's fixed safe working directory. Created here rather than assumed: the
     // election lock holder is the last actor before a process exists, and nothing earlier in
     // the chain owns `R/run` (see `ensureSafeWorkingDirectory`).
@@ -502,6 +554,8 @@ export function createSupervisorSpawn(
         workerEntry: config.workerEntry,
         cacheRoot: config.cacheRoot,
         buildIdentity: config.buildIdentity,
+        executionProvider,
+        idleShutdownMs: config.idleShutdownMs,
       }),
       workingDirectory: workingDirectory.path,
       cacheRoot: config.cacheRoot,
@@ -565,8 +619,16 @@ export interface ElectionRequest {
   readonly executionProvider: ExecutionProvider;
   /**
    * §4.11.6's escape: *"does not spawn a GPU-profile worker **without explicit user or
-   * operator action**."* Defaults to `false`, so the gate is closed unless a caller
-   * deliberately opens it — absent means blocked, exactly as an unreadable posture does.
+   * operator action**."* Defaults to `false`, so a GPU binding is not chosen unless a caller
+   * deliberately opens the gate.
+   *
+   * **Corrected at Rev 45 — the previous sentence, *"absent means blocked, exactly as an
+   * unreadable posture does"*, was false in both halves.** An absent `generations` record
+   * resolves through `initialGenerations()`, whose posture is **`allowed`**, not blocked; and
+   * an unreadable one does not resolve to a posture at all — it returns `records_unusable`
+   * before this gate is ever reached. The only thing this flag's absence decides is that a
+   * GPU binding is not *selected*; since Stage B it no longer decides whether a supervisor
+   * starts, because a blocked posture now falls back to CPU rather than refusing.
    */
   readonly userAuthorizedGpu?: boolean;
   /** §4.3 / §4.7: how long a losing client waits before spending its retry. */
@@ -694,15 +756,42 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
       return { status: 'blocked', reason: blocked };
     }
 
-    // §4.11.6. `gpuPosture` is carried across supervisor death by the record, so the
-    // knowledge of a lost GPU context reaches this client even though the supervisor that
-    // observed it is gone. Absent or unreadable already resolved to `blocked` upstream.
-    const gpuRequested = request.executionProvider === 'webgpu';
-    if (gpuRequested && reconciliation.record.gpuPosture === 'blocked' && request.userAuthorizedGpu !== true) {
-      writeGenerations(dir, reconciliation.record);
-      clearSupervisorExit(dir);
-      return { status: 'gpu_blocked' };
-    }
+    // §4.11.6 / §4.10 — **the GPU-posture REFUSAL is retired here; the fallback is CPU.**
+    //
+    // `gpuPosture` is still carried across supervisor death by the record, so the knowledge of
+    // a lost GPU context still reaches this client. What changed is what that knowledge does.
+    //
+    // **The refusal was the defect.** A blocked posture plus a GPU request returned
+    // `gpu_blocked`, which reaches the caller as all-null and starts **no supervisor at all** —
+    // so after a device loss embedding stayed unavailable until someone explicitly selected
+    // CPU or authorized GPU. The user's ruling is one GPU retry *then CPU*, and §4.10 already
+    // said the same in its own words: *"A second device loss in that window records blocked
+    // GPU posture and **starts CPU/q8 instead**."* Instead is a mechanism; refusing is not.
+    //
+    // **What used to happen on the production path, and what happens now.** Until the sixth
+    // supervisor flag, a spawned supervisor received no provider at all: `supervisor.ts`
+    // recorded that *"no argv flag carries a provider"* and `runSupervisor` derived
+    // `options.executionProvider ?? 'cpu'`, so the successor this elector issued ran CPU **by
+    // construction**, whatever the caller asked for. This gate was therefore never preventing
+    // a GPU worker on the spawned path; it was only withholding a CPU one — and no GPU result
+    // obtained before B1 came through this path at all.
+    //
+    // Since Stage B the spawn carries `--execution-provider` (see `SupervisorArguments`), so
+    // the request reaches `runSupervisor`, which applies the SAME posture gate through
+    // `resolveStartBinding` and records `gpu_fallback_cpu` when it falls back. The fallback
+    // now belongs to one function on both the spawned and the in-process compositions, rather
+    // than being a property of the spawned path's silence.
+    //
+    // `userAuthorizedGpu` keeps its meaning: it selects a GPU binding where one can be run. An
+    // untabled binding still refuses further down — a different rule, unchanged.
+    //
+    // **`ElectionOutcome.gpu_blocked` is now unreachable from this function.** It and its
+    // `client.ts` mapping are retained deliberately rather than removed in this pass: deleting
+    // the member ripples through `ElectionOutcomeLike`, `mapElectionOutcome`,
+    // `AutoStartOutcome`'s `gpu_posture` reason and six arms, which is a wider change than a
+    // behavioural fix should carry. Whether to retire it is queued for the CP revision that
+    // also owes §4.11.6's text — that section still says a successor *"does not spawn a worker
+    // without explicit user or operator action."*
 
     // ---- issuance, in §4.11.5's NORMATIVE order --------------------------------------
     // Consume the prior marker first, so a stale one cannot later be credited to this
@@ -726,10 +815,85 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
     const opened = reconciliation.record.generationsOpened + 1;
     writeGenerations(dir, { ...reconciliation.record, generationsOpened: opened });   // 3. write-ahead
 
+    // 3½. Initialize the diagnostics record — freeze row 5's *"one successful elector may
+    //     initialize it under the election lease"*. It sits HERE, and both neighbours matter:
+    //
+    //     - **After the endpoint write**, because the endpoint is the key by which the
+    //       spawned supervisor claims writership (`claimDiagnostics`). A record written
+    //       before the endpoint existed could not name it.
+    //     - **Before the spawn**, because the supervisor reads this record during its own
+    //       start. A record written after would race the process that must claim it, and the
+    //       loser would be a supervisor that silently never writes diagnostics.
+    //
+    //     **The branch can only be recorded HERE.** §4.8 step 4's launch allowlist carries
+    //     `LOCALAPPDATA` and `XDG_CACHE_HOME` but NOT `XDG_STATE_HOME`, so a spawned
+    //     supervisor's own environment would derive a *different* `R` than the one it was
+    //     given — under a redirected harness it would report `localappdata` for an `R` that
+    //     came from `xdg_state_home`. The elector is the only participant that both derived
+    //     `R` and knows what it derived it from, which is precisely why freeze row 5 assigns
+    //     the initialization to it.
+    //
+    //     A write failure is deliberately NOT fatal and NOT retried: §4.11.5's issuance order
+    //     is the correctness contract and this record is a diagnostic aid. Failing an election
+    //     — and therefore leaving the account with no embedding — because a 4 KiB advisory
+    //     file could not be written would be a diagnostic that caused the outage it exists to
+    //     explain. The refusal class is returned to nobody, by design; the absent record is
+    //     itself the observable, and `claimDiagnostics` reports `absent` when the supervisor
+    //     looks for it.
+    //     **Mid-window patch 2: read the OUTGOING record before replacing it.** Every field of
+    //     this file describes the generation that wrote it and is reset here — except
+    //     `generationTransitions`, which is carried forward, because a transition log that
+    //     reset at issuance would answer *"why did this generation start"* and never *"why did
+    //     the last one end."* The second is the question reading 1b could not answer, having
+    //     found the broker on generation 3 with two unexplained transitions behind it.
+    //
+    //     The read is `ok`-or-nothing on purpose. An `absent` record is a first election and a
+    //     `malformed` one is a file no field of which may be believed — carrying a list out of
+    //     either would be the optimistic parse the fail-closed rule exists to prevent. The cost
+    //     of losing the history in those two cases is one generation of context; the cost of
+    //     trusting a corrupt list is a fabricated generation history, which is worse than none.
+    const outgoing = readDiagnostics(dir, deps.verifyAcl);
+    const prior = outgoing.status === 'ok' ? outgoing.record : null;
+
+    const derived = resolveRuntimeDirectoryWithBranch();
+    writeDiagnostics(dir, initialDiagnostics({
+      runtimeDirectory: dir,
+      runtimeDirectoryBranch: branchFor(dir, {
+        path: derived.path,
+        branch: derived.branch as DiagnosticsBranch,
+      }),
+      endpoint,
+      supervisorGeneration: opened,
+      // §4.3 Stage-B: the scope of the objects that will own this generation's tree, taken
+      // from the lease actually held rather than re-resolved. The elector is the only
+      // participant that both created the outer job and knows which namespace accepted it,
+      // and — as with `runtimeDirectoryBranch` directly above — the spawned supervisor could
+      // not reconstruct it: its own resolution answers for its own token, not for the token
+      // that created the job it lives in. `undefined` (an injected lock that resolved no
+      // namespace) records as `null`, meaning not established.
+      singletonScope: handle.singletonScope ?? null,
+      nowMs: deps.nowMs(),
+      // Mid-window patch 2 — the predecessor's account, and this caller's one piece of
+      // first-hand knowledge about how it ended.
+      priorTransitions: prior?.generationTransitions ?? [],
+      priorGeneration: prior?.supervisorGeneration ?? null,
+      priorWorkerExitClass: prior?.lastWorkerExitClass ?? null,
+      // **`heldLock !== undefined` IS §4.11.3, established structurally rather than inferred.**
+      // `ElectionRequest.heldLock` records that a caller handing in a lease is *"by
+      // construction, inside §4.11.3 — whose steps 1-2 are 'obtain a three-valued tree-liveness
+      // result' and 'terminate … and verify every descendant dead'."* So on this path the
+      // predecessor did not merely vanish: this client killed it, and no other election path
+      // can say so. Every other unrecorded end is recorded `unknown`, which is the truth.
+      priorRepairedByCaller: request.heldLock !== undefined,
+    }));
+
     // 4. spawn — after the write-ahead, so a supervisor that dies during startup is visible
     //    to the next election as `opened > closed` rather than vanishing.
     try {
-      await deps.spawn({ endpoint, runtimeDirectory: dir });
+      // `request.executionProvider` verbatim — the elector's belief, handed to the process
+      // that must act on it. Before the sixth flag this value stopped here and the spawned
+      // supervisor defaulted to CPU (see the §4.11.6 note above).
+      await deps.spawn({ endpoint, runtimeDirectory: dir, executionProvider: request.executionProvider });
     } catch (error) {
       // `generationsOpened` is deliberately NOT rolled back. A supervisor that could not
       // start IS a failure, and the next election must count it. Rolling back would hide a

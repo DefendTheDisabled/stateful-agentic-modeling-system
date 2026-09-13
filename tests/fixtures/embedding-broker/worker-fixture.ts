@@ -34,7 +34,7 @@
 
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 
 import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from '../../isolation/harness.js';
 import { FrameReader, encodeRequestFrame, type DecodedFrame } from '../../../src/embedding/broker/framing.js';
@@ -51,7 +51,12 @@ import {
   type RequestKind,
   type ServiceClass,
 } from '../../../src/embedding/broker/protocol.js';
-import type { ComparedCore } from '../../../src/embedding/broker/execution-profile.js';
+import {
+  WORKER_PROFILE_FLAG,
+  modelClosureFor,
+  type ComparedCore,
+  type ProfileBinding,
+} from '../../../src/embedding/broker/execution-profile.js';
 import { WORKER_READY_STATUS, type WorkerReadyFrame } from '../../../src/embedding/broker/worker.js';
 
 const PACKAGE_ROOT = join(import.meta.dir, '..', '..', '..');
@@ -151,6 +156,42 @@ export function sourceClosureDigests(): Record<string, string> {
   return out;
 }
 
+/**
+ * Copy — never link — a binding's full closure (tokenizer + `config.json` + that binding's
+ * ONNX file) into an explicit cache root. Additive for B1: a GPU arm needs
+ * `onnx/model_fp16.onnx` staged, which {@link REQUIRED_MODEL_FILES} deliberately omits.
+ *
+ * **Does not change the CPU staging path or the deliberate-absence property.**
+ * {@link REQUIRED_MODEL_FILES}, {@link stageModelCacheInto} and {@link sourceClosureDigests}
+ * are unchanged — the comment above {@link REQUIRED_MODEL_FILES} still holds exactly as
+ * written: a silent fp16 fallback on a CPU/q8 arm fails to load rather than quietly producing
+ * other vectors, because this function is never in that arm's call path.
+ *
+ * `modelClosureFor(binding)` returns POSIX-separated relative paths — it doubles as the
+ * `<provider>/<dtype>` digest input in `execution-profile.ts`'s `closureDigest`, which
+ * performs the same posix-to-native conversion internally. Each entry here is converted the
+ * same way before use, or `join()` would receive a literal `/` inside a path segment.
+ *
+ * Same copy discipline as {@link stageModelCacheInto}: copy never link; create the
+ * destination directory; skip when the destination already exists at the same size; skip a
+ * source file that does not exist.
+ */
+export function stageModelClosureInto(cacheRoot: string, binding: ProfileBinding): void {
+  if (SOURCE_MODEL_CACHE === null) return;
+  const target = modelArtifactBaseIn(cacheRoot);
+  const source = join(SOURCE_MODEL_CACHE, ...MODEL_ID.split('/'));
+  const closure = ['tokenizer_config.json', 'tokenizer.json', ...modelClosureFor(binding)];
+  for (const rel of closure) {
+    const nativeRel = rel.split('/').join(sep);
+    const from = join(source, nativeRel);
+    const to = join(target, nativeRel);
+    if (!existsSync(from)) continue;
+    if (existsSync(to) && statSync(to).size === statSync(from).size) continue;
+    mkdirSync(dirname(to), { recursive: true });
+    copyFileSync(from, to);
+  }
+}
+
 /* ------------------------------------------------------------------------- */
 /* Handle                                                                     */
 /* ------------------------------------------------------------------------- */
@@ -192,7 +233,107 @@ interface Waiter {
  * Routing it through the pinned parser would either force a fake status onto the wire or
  * loosen a schema A1 depends on.
  */
-export async function startWorker(timeoutMs = 180_000, requestTimeoutMs = 120_000): Promise<WorkerHandle> {
+/**
+ * The argv every real-worker arm here launches with, unless it is testing the refusal.
+ *
+ * **A default, and it is safe here in a way it would not be in production.** B1 makes the
+ * worker refuse an absent `--profile` precisely so no *supervisor* can silently start a CPU
+ * worker; this fixture is not a supervisor, it is a test harness whose every existing arm is
+ * a CPU/q8 arm, and A1's bitwise parity is stated against CPU/q8. Defaulting keeps those arms
+ * saying what they already said. The refusal itself is driven by
+ * {@link spawnWorkerForRefusal}, which takes its argv explicitly and shares no default with
+ * this one — so the arm that proves absence is refused cannot be satisfied by this constant.
+ */
+export const DEFAULT_WORKER_PROFILE_ARGS: readonly string[] = [WORKER_PROFILE_FLAG, 'cpu/q8'];
+
+export interface StartWorkerOptions {
+  readonly timeoutMs?: number;
+  readonly requestTimeoutMs?: number;
+  /** Override the launched profile argv. Defaults to {@link DEFAULT_WORKER_PROFILE_ARGS}. */
+  readonly profileArgs?: readonly string[];
+}
+
+/**
+ * What a worker that refused its command line left behind.
+ *
+ * `stdoutBytes` is here because it is the discriminating observation, not a decoration: a
+ * worker that refuses its argv exits **before** `reserveStdoutForProtocol()` runs, so it must
+ * have written nothing at all to the protocol channel. A refusal that emitted frames first
+ * would be a different and worse behaviour wearing the same exit code.
+ */
+export interface WorkerRefusal {
+  readonly exitCode: number;
+  readonly stderr: string;
+  readonly stdoutBytes: number;
+}
+
+/**
+ * Spawn the real worker with an explicit argv and wait for it to exit, **never** releasing it.
+ *
+ * No `go` frame is written, deliberately: a worker that refuses its command line must do so
+ * without any protocol traffic, and withholding the release is what makes "it exited on its
+ * own" unambiguous. If a future worker were to wait for `go` before reading argv, this would
+ * hang rather than pass — which is the correct failure, and is why the timeout rejects with
+ * what it saw rather than resolving a default.
+ */
+export async function spawnWorkerForRefusal(
+  scriptArgs: readonly string[],
+  timeoutMs = 30_000,
+): Promise<WorkerRefusal> {
+  const child = Bun.spawn([process.execPath, WORKER_ENTRY, ...scriptArgs], {
+    cwd: PACKAGE_ROOT,
+    env: buildCurrentIsolatedChildEnvironment({ SAMS_DEBUG: '' }),
+    stdin: 'pipe',
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+
+  let stderrText = '';
+  let stdoutBytes = 0;
+  const drainOut = (async () => {
+    const r = child.stdout.getReader();
+    for (;;) {
+      const { done, value } = await r.read();
+      if (done) break;
+      if (value !== undefined) stdoutBytes += value.byteLength;
+    }
+  })();
+  const drainErr = (async () => {
+    const r = child.stderr.getReader();
+    const decoder = new TextDecoder();
+    for (;;) {
+      const { done, value } = await r.read();
+      if (done) break;
+      if (value !== undefined) stderrText += decoder.decode(value, { stream: true });
+    }
+  })();
+
+  const exitCode = await Promise.race([
+    child.exited,
+    new Promise<null>((resolve) => { setTimeout(() => { resolve(null); }, timeoutMs); }),
+  ]);
+  if (exitCode === null) {
+    try { child.kill(); } catch { /* already gone */ }
+    throw new Error(
+      `worker did not exit within ${timeoutMs} ms for argv ${JSON.stringify(scriptArgs)}; `
+      + `stderr=${stderrText.slice(-2000) || '(empty)'}`);
+  }
+  await Promise.all([drainOut, drainErr]);
+  return { exitCode, stderr: stderrText, stdoutBytes };
+}
+
+export async function startWorker(
+  timeoutMsOrOptions: number | StartWorkerOptions = 180_000,
+  requestTimeoutMsArg = 120_000,
+): Promise<WorkerHandle> {
+  // Positional through pass 17; an options object was added for B1's `profileArgs` without
+  // touching the twenty-odd existing positional call sites.
+  const opts: StartWorkerOptions = typeof timeoutMsOrOptions === 'number'
+    ? { timeoutMs: timeoutMsOrOptions, requestTimeoutMs: requestTimeoutMsArg }
+    : timeoutMsOrOptions;
+  const timeoutMs = opts.timeoutMs ?? 180_000;
+  const requestTimeoutMs = opts.requestTimeoutMs ?? 120_000;
+  const profileArgs = opts.profileArgs ?? DEFAULT_WORKER_PROFILE_ARGS;
   // Progress markers on stderr. A fixture that can block MUST say where it blocked: an
   // earlier run sat for 600 s and reported nothing, which is the same silent-instrument
   // failure class this suite guards against elsewhere.
@@ -204,14 +345,14 @@ export async function startWorker(timeoutMs = 180_000, requestTimeoutMs = 120_00
   mark(`staged; artifactBase=${isolatedArtifactBase()}`);
   mark(`entry exists=${existsSync(WORKER_ENTRY)}; spawning worker`);
 
-  const child = Bun.spawn([process.execPath, WORKER_ENTRY], {
+  const child = Bun.spawn([process.execPath, WORKER_ENTRY, ...profileArgs], {
     cwd: PACKAGE_ROOT,
     env: buildCurrentIsolatedChildEnvironment({ SAMS_DEBUG: '' }),
     stdin: 'pipe',
     stdout: 'pipe',
     stderr: 'pipe',
   });
-  mark(`Bun.spawn RETURNED pid=${child.pid}`);
+  mark(`Bun.spawn RETURNED pid=${child.pid} argv=${JSON.stringify(profileArgs)}`);
 
   // ---- §4.11.1a's release gate: this fixture IS the supervisor ------------------------
   //

@@ -69,7 +69,47 @@ export const MAX_BATCH_ITEMS = MAX_ITEM_COUNT;
 export const REQUEST_ID_MIN_CHARS = 1;
 export const REQUEST_ID_MAX_CHARS = 64;
 export const MIN_BUDGET_MS = 1;
-export const MAX_BUDGET_MS = 60_000;
+
+/**
+ * §4.5's hard ceiling on `remainingBudgetMs` — the **enforcer's** half of a bound the sender
+ * also holds as `constants.ts`'s `REMAINING_BUDGET_MAX_MS`.
+ *
+ * ## Raised 60,000 → 120,000 at Stage B, on the Principal's decision
+ *
+ * B5 measured the CPU/q8 cost of a full 128 × 2,048-character batch at ~38 s median, which
+ * puts the derived budget at 59,600 ms — **400 ms below the old ceiling**, and the worst
+ * observed repeat implied a need of 62,197 ms, *outside what the wire schema could express at
+ * all*. Three things carry the raise:
+ *
+ * 1. **Parity with the incumbent's batch composition is load-bearing.** A1 measured scalar
+ *    versus batch output differing 18/18 on CPU/q8, so shrinking the façade's 128-item
+ *    partition to fit a timeout would change vectors. The budget must accommodate the
+ *    partition, not the other way round.
+ * 2. **The CPU path is a fallback**, and a *background* batch waiting up to two minutes there
+ *    is acceptable; the foreground query bound was untouched by this change and is what a user
+ *    waits on. *(It was 200 ms when this was written. B5 (b) later measured a foreground query
+ *    expiring against another request's in-flight chunk and added a head-of-line allowance, so
+ *    the live value is `foregroundBudgetMs('query', …)`. Named rather than restated — the
+ *    figure here is history and the ceiling decision did not depend on it.)*
+ * 3. **The 60,000 figure was set without a cost model.** It was Stage A's stated provisional
+ *    value, and §5.2 is explicit that *"Stage B replaces the values with measured ones."*
+ *
+ * **This raises no landed derived value.** The clamp was not binding at any legal batch size
+ * — `MAX_BATCH_ITEMS` is 128 and the derived budget there is 59,600 either side of the change
+ * — so `CONSERVATIVE_CLASSIFICATION_BOUND_MS` was 179,600 either side of it too, and the
+ * custody deadline with it. *(That claim is about THIS change and stays true. The bound has
+ * since moved to 194,000 under B5 (b)'s head-of-line allowance — a different input, not a
+ * revision of this one. `constants.ts` holds the live derivation.)* What moves here is
+ * **headroom**: the clamp begins to bind at a measured per-item cost of
+ * ~615 ms/item rather than ~302, so a host about twice as slow as the measured one is still
+ * expressible. Under the old ceiling the *worst observed repeat's* implied 324 ms/item would
+ * already have clamped, silently dropping the 1.5× margin.
+ *
+ * PINNED-PROVISIONAL: §4.5's bound is not frozen until Phase D, and this is not a wire-format
+ * change — the canonical frame bytes are unaffected, and a peer that only ever sends ≤ 60,000
+ * remains legal.
+ */
+export const MAX_BUDGET_MS = 120_000;
 
 /* ------------------------------------------------------------------------- */
 /* Closed vocabularies                                                        */
@@ -221,14 +261,40 @@ export interface HealthObject {
   readonly state: WorkerState;
   readonly executionProfile: ComparedCore | null;
   readonly runtimeFacts: unknown | null;
+  /**
+   * §4.3 Stage-B — which namespace this supervisor's singleton objects were created in, as
+   * the elector recorded it. `null` means the supervisor could not establish it.
+   *
+   * **Deliberately NOT gated on `state === 'ready'`**, unlike the two fields above. The scope
+   * is a property of the generation's custody objects, not of the worker, and the states in
+   * which it is most worth reading — `starting`, and above all `draining` — are exactly the
+   * ones where a ready-gated field would be null. §13.5.1 requires evidence of *"which
+   * singleton scope was actually achieved"*; a fact that disappears whenever the supervisor is
+   * unwell is not that evidence.
+   *
+   * ## What this MUST NOT be used for, recorded because the misuse is attractive
+   *
+   * It is **not** an input to destructive repair. A monitor is tempted to compare this against
+   * its own resolution before terminating a tree by outer-job name — but the two triggers that
+   * reach repair make that comparison worthless or unsafe. An unresponsive supervisor sends no
+   * health at all, so there is nothing to compare; and a peer that answers while failing the
+   * §4.4 possession proof is, by construction, a peer whose frames are attacker-controlled
+   * under F4 — reading a namespace out of it and acting destructively on the answer would let
+   * an unproven peer steer a kill. This field is trustworthy only **after** proof succeeds,
+   * which is precisely the path (`stale_records` / `not_ready`) on which §4.11.4 forbids
+   * repair outright. Its value is post-proof observability and forked-singleton diagnosis, and
+   * the open-side name fallback in `adapter-win32.ts` — not this field — is what keeps repair
+   * addressing the right tree.
+   */
+  readonly singletonScope: 'global' | 'local' | null;
 }
 
 const CLIENT_HELLO_KEYS = ['nonce_c'] as const;
 const SERVER_PROOF_KEYS = ['nonce_s', 'proof_s'] as const;
 const CLIENT_PROOF_KEYS = ['pid', 'proof_c', 'startTime'] as const;
 const HEALTH_OBJECT_KEYS = [
-  'buildIdentity', 'executionProfile', 'protocolVersion', 'runtimeFacts', 'state',
-  'workerGeneration',
+  'buildIdentity', 'executionProfile', 'protocolVersion', 'runtimeFacts', 'singletonScope',
+  'state', 'workerGeneration',
 ] as const;
 
 /* ------------------------------------------------------------------------- */
@@ -380,7 +446,10 @@ export function parseEmbeddingRequest(json: string): ParseResult<EmbeddingReques
 
   const budget = o.remainingBudgetMs;
   if (typeof budget !== 'number' || !Number.isInteger(budget) || budget < MIN_BUDGET_MS || budget > MAX_BUDGET_MS) {
-    return reject('remainingBudgetMs must be an integer in [1, 60000]');
+    // Interpolated rather than written out: a third literal of the same bound is a third
+    // thing to forget. This message is wire-visible, so its *shape* is the contract; the
+    // numbers in it must track the bound they report.
+    return reject(`remainingBudgetMs must be an integer in [${MIN_BUDGET_MS}, ${MAX_BUDGET_MS}]`);
   }
 
   const profile = o.executionProfile;
@@ -696,6 +765,12 @@ export function parseHealthObject(json: string): ParseResult<HealthObject> {
   const state = o.state;
   if (typeof state !== 'string' || !WORKER_STATES.includes(state as WorkerState)) return reject('state');
 
+  // Validated OUTSIDE the `ready` gate below, because the field is not ready-gated: see
+  // `HealthObject.singletonScope`. A closed two-value vocabulary plus `null`; anything else is
+  // a malformed frame rather than an unknown-but-tolerable extension, exactly as `state` is.
+  const scope = o.singletonScope;
+  if (scope !== null && scope !== 'global' && scope !== 'local') return reject('singletonScope');
+
   // §4.4: `executionProfile` and `runtimeFacts` are JSON null unless `state` is `ready`.
   // Enforced in both directions — a `ready` health frame with a null profile is exactly the
   // shape that would let a client send text against an unverified worker.
@@ -719,6 +794,7 @@ export function parseHealthObject(json: string): ParseResult<HealthObject> {
       state: state as WorkerState,
       executionProfile: (profile ?? null) as ComparedCore | null,
       runtimeFacts: o.runtimeFacts ?? null,
+      singletonScope: scope,
     },
   };
 }
@@ -737,6 +813,84 @@ export function encodeHandshakeClientProof(proofC: string, pid: number, startTim
 
 export function encodeHealthObject(health: HealthObject): string {
   return JSON.stringify(health);
+}
+
+/* ------------------------------------------------------------------------- */
+/* §4.4 — the pre-handshake capacity refusal (`busy`)                          */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The supervisor's **typed** refusal at {@link MAX_PRE_HANDSHAKE_CONNECTIONS}: one
+ * content-free frame written before the socket is destroyed.
+ *
+ * ## Why a refusal exists at all, when §4.4 otherwise forbids reason codes
+ *
+ * §4.4's *"one generic close, no distinguishing reason code"* governs the **handshake**: a
+ * peer must not learn *why* its proof failed, because the differences are the oracle a
+ * squatter would grind against. The cap refusal is a different fact and precedes the
+ * handshake entirely — it is a statement about **this supervisor's own capacity**, made
+ * before any peer-supplied byte has been read, and it discriminates nothing about the peer.
+ *
+ * It exists because the alternative was measured to be dangerous rather than merely lossy.
+ * An accept-then-destroy at the cap reaches a client as `onClose` → `unreachable` →
+ * `endpoint_unreachable`, which is a DD-10 repair trigger: a **live, healthy, serving**
+ * supervisor at its cap presented to a new client exactly as a dead one, and the client's
+ * repair actor could terminate it (the Stage-B audit's B-1, established by source trace).
+ * One byte on the wire is what separates *"nothing is listening"* from *"something is
+ * listening and cannot take you right now."*
+ *
+ * ## What it deliberately does not carry
+ *
+ * No count, no cap, no identity, no generation, no timing. `protocolVersion` and a closed
+ * `kind` and nothing else — so the frame reveals only that a CP-063 supervisor answered,
+ * which the endpoint's existence in `R/endpoint` already tells any reader of `R`.
+ *
+ * ## The parse is EXACT-shape, and that is the security-bearing part
+ *
+ * {@link isSupervisorBusy} answers `true` only for this exact object. A malformed or
+ * partially-matching frame falls through to {@link parseHandshakeServerProof} and becomes
+ * `proof_failed` — the repair-eligible classification. The direction matters: sloppy matching
+ * would hand any peer that can write approximate JSON the one discovery outcome that is
+ * **not** repair-eligible, which is how an endpoint squatter would make itself immortal.
+ * Requiring the exact shape means a peer must be running this code to be believed.
+ *
+ * **Residual, stated rather than hidden.** A peer that *does* write this exact frame is not
+ * repair-eligible, and it is the only unproven signal with that property (`starting` and
+ * `draining` both require a completed possession proof). Reaching that state requires knowing
+ * the current per-generation endpoint name, which is readable only from `R/endpoint` under
+ * `R`'s current-user-only DACL — i.e. same-user capability, which the ratified stance
+ * excludes. The exposure is bounded further by the client side: `endpoint_busy` is spent
+ * against §4.7's shared one-reconnect budget and, in a post-election wait, against
+ * `startWaitMs`; it stalls no call indefinitely.
+ */
+export const SUPERVISOR_BUSY_KIND = 'busy';
+
+export interface SupervisorBusyFrame {
+  readonly protocolVersion: string;
+  readonly kind: typeof SUPERVISOR_BUSY_KIND;
+}
+
+const SUPERVISOR_BUSY_KEYS = ['kind', 'protocolVersion'] as const;
+
+export function encodeSupervisorBusy(): string {
+  return JSON.stringify({
+    protocolVersion: PROTOCOL_VERSION,
+    kind: SUPERVISOR_BUSY_KIND,
+  } satisfies SupervisorBusyFrame);
+}
+
+/**
+ * Is this frame the exact §4.4 capacity refusal? Never throws for peer-supplied input.
+ *
+ * A version mismatch answers `false` rather than `true`: a frame this build cannot vouch for
+ * must take the conservative (repair-eligible) path, not the protected one.
+ */
+export function isSupervisorBusy(json: string): boolean {
+  const obj = parseStrictObject(json);
+  if (!obj.ok) return false;
+  if (exactKeys(obj.value, SUPERVISOR_BUSY_KEYS) !== null) return false;
+  return obj.value.kind === SUPERVISOR_BUSY_KIND
+    && obj.value.protocolVersion === PROTOCOL_VERSION;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1000,12 +1154,51 @@ export function vectorContractViolation(
  * census. One implementation, in the module the CP names, is what keeps the two boundaries
  * from drifting apart.
  */
+/**
+ * The recovery pattern. **The character class is the whole correctness argument.**
+ *
+ * Stage A wrote `[\x20-\x7e]{1,64}`, and printable ASCII *includes* the quote (0x22) and the
+ * backslash (0x5c). `{1,64}` is greedy, so on a frame whose `requestId` is followed by any
+ * further string field the capture ran straight through the closing quote and backtracked to
+ * a later one — recovering an id that was never sent. Measured live before this fix: a
+ * 53-character corrupted id, a rejection the client could not correlate, and a waiter that
+ * hung to its deadline. That is the precise failure §4.6 line 909 exists to prevent
+ * (*"carries the rejected request's original, re-validated `requestId` whenever
+ * recoverable ... never synthesize an ID"*), reached by a function written to satisfy it.
+ *
+ * It was green only because the one frame any test built put `requestId` last, where the
+ * closing quote is the only quote left in range — a shape under which the defect is
+ * unreachable. Nothing exercised `recoverRequestId` directly at all.
+ *
+ * `[\x20\x21\x23-\x5b\x5d-\x7e]` is printable ASCII minus exactly those two characters:
+ * 0x20–0x21, then 0x23–0x5b (skipping `"`), then 0x5d–0x7e (skipping `\`).
+ *
+ * **Excluding the backslash is not incidental, and it fails SAFE.** An id legitimately
+ * containing one arrives JSON-escaped as `\\`; the capture stops at that backslash, the next
+ * character is not the required `"`, and the whole match fails — so this returns `null` and
+ * §4.6 closes the connection rather than correlating against a truncated prefix. A silently
+ * shortened id would be worse than none: it is a *wrong* correlation, which is the one
+ * outcome the clause forbids. With both characters excluded the function has exactly two
+ * outcomes — the exact original id, or `null`.
+ */
+const RECOVERABLE_REQUEST_ID = /"requestId"\s*:\s*"([\x20\x21\x23-\x5b\x5d-\x7e]{1,64})"/;
+
 export function recoverRequestId(bytes: Uint8Array): string | null {
   // Lossy decoding is acceptable here and nowhere else: the frame is already rejected, and
   // the only question is which outstanding request to answer.
   const text = Buffer.from(bytes).toString('utf8').slice(0, 4096);
-  const m = /"requestId"\s*:\s*"([\x20-\x7e]{1,64})"/.exec(text);
-  return m === null ? null : m[1]!;
+  const m = RECOVERABLE_REQUEST_ID.exec(text);
+  if (m === null) return null;
+  const recovered = m[1]!;
+  // The re-validation this function's contract promises, as an ACTUAL step rather than a
+  // property inferred from the pattern. Before B1 the comment above claimed the recovered
+  // value was "re-validated against §4.5's own bound" and nothing re-validated it: the
+  // regex's own class and `{1,64}` were the only bound, so a defect in the class was also a
+  // defect in the validation, and the two could not fail independently. They now can.
+  if (recovered.length < REQUEST_ID_MIN_CHARS) return null;
+  if (recovered.length > REQUEST_ID_MAX_CHARS) return null;
+  if (!isAsciiPrintable(recovered)) return null;
+  return recovered;
 }
 
 export class ConnectionRequestIds {

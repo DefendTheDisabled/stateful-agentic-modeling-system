@@ -254,11 +254,30 @@ describe('CP-063 §4.11.5 — reconciliation: recorded exit class, never inferre
     expect(electionBlock(fromNull.record, 14_001, BOUND)).toBeNull();
   });
 
-  test('a fresh runtime directory starts GPU-blocked, not merely blocked on read failure', () => {
-    // §4.11.6 requires the posture until B2 passes. If "absent means blocked" were only the
-    // read-failure fallback, the very FIRST election on a clean machine would be permitted a
-    // GPU worker with no user action.
-    expect(initialGenerations().gpuPosture).toBe('blocked');
+  test('a fresh runtime directory now starts GPU-ALLOWED — B2 passed', () => {
+    // This arm previously asserted `blocked`, on its own stated condition: "§4.11.6 requires
+    // the posture UNTIL B2 PASSES." B2 passed on 2026-09-04 — GPU memory release after the
+    // custody kill was observed in all three trials against a confusable-negative control
+    // (evidence §B2, run `2026-09-04a`) — and the user ruled: one GPU retry, then CPU until
+    // reset. So the arm is DISCHARGED, not falsified, and it is re-pointed rather than
+    // deleted: the initial posture is what the switch changed.
+    expect(initialGenerations().gpuPosture).toBe('allowed');
+  });
+
+  test('CONTROL — the switch moved the ABSENT case only; a recorded device loss still blocks', () => {
+    // The confusable negative for the arm above. If the switch had blanket-permitted GPU
+    // rather than changing the initial value, this would read `allowed` too — and §4.10's
+    // "subsequent automatic starts remain CPU until the existing explicit user/operator
+    // posture reset" would be silently gone.
+    const lost = reconcilePriorGeneration(
+      opened(1),
+      { status: 'ok', record: { schema: 'sams.broker.supervisor-exit/1', exitClass: 'gpu_context_lost' } },
+      1_000,
+      BOUND,
+    );
+    expect(lost.record.gpuPosture).toBe('blocked');
+    // …and it stays a posture latch, not a failure: §4.11.5 does not count device loss.
+    expect(lost.record.failureCount).toBe(0);
   });
 });
 

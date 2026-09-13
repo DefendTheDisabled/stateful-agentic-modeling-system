@@ -39,7 +39,7 @@
  * behaviour becomes the one module no test can reach.
  */
 
-import { EXIT_SUPERVISOR_FATAL } from './constants.js';
+import { EXIT_SUPERVISOR_FATAL, fatalClassLine, fatalLine } from './constants.js';
 // Platform-neutral: `election.ts` reaches no FFI statically — `adapter-win32.ts` is the only
 // module that imports `ffi-win32.ts`. Importing it here therefore adds nothing to this file's
 // static closure that would `dlopen` on import; the deferred binding below is unaffected.
@@ -50,7 +50,18 @@ if (import.meta.main) {
   void (async (): Promise<void> => {
     const parsed = parseSupervisorArguments(process.argv.slice(2));
     if (!parsed.ok) {
-      process.stderr.write(`supervisor: ${parsed.reason}\n`);
+      // **`parsed.reason` is dropped, and it is not an exception.** `parseSupervisorArguments`
+      // composes `unknown argument ${flag}` and `${flag} requires a value` from `process.argv`
+      // — so this line echoed the launcher's own argv, which on this process carries `R` and
+      // the endpoint name. §13.1a(J) permits a content-free *directory path* in diagnostics;
+      // it does not license echoing whatever was passed. `bad_argument` is the whole fact,
+      // and the operator who typed the command line already holds the rest.
+      //
+      // The worker's symmetric site (`worker.ts`, `parseWorkerArguments`) is deliberately NOT
+      // changed here: a landed B1 arm asserts its stderr contains `missing required argument`
+      // (`embedding-broker-profile-route.test.ts`), so closing it is a test change as well as
+      // a source change. Recorded for Rev 44 rather than done silently.
+      process.stderr.write(fatalClassLine('supervisor', 'bad_argument'));
       process.exit(EXIT_SUPERVISOR_FATAL);
     }
 
@@ -69,7 +80,9 @@ if (import.meta.main) {
       // never to escape the audit.
       const win32 = await import('./adapter-win32.js');
       // **One backend instance, named so both consumers get the same one.** The election lease
-      // is derived from `R` by the backend (`Local\<jobNameFor(R)>-election`), so two backends
+      // is derived from `R` by the backend (since Stage B, `resolveSingletonNames`: a
+      // `Global\<base>-<SID>-election` mutex, or Stage A's `Local\<base>-election` on a
+      // diagnosed fallback), so two backends
       // would still name one mutex — but the custody handle set would be split across two
       // objects for no reason, and a future backend holding per-instance state would fork
       // silently. This is composition, not the logic this file forbids.
@@ -92,7 +105,19 @@ if (import.meta.main) {
       // it is where an in-process or manually launched supervisor is observable — but the
       // production observable surface is the client's availability events, the `R` records,
       // custody membership and the vector, not this line.
-      process.stderr.write(`supervisor: fatal: ${String(error)}\n`);
+      //
+      // **A class, never `String(error)` (§13.5.1).** Nothing on this path marks its
+      // exceptions today — `runSupervisor`, the `adapter-win32` import and the backend
+      // constructor all throw unmarked — so in practice this emits `unknown`. That is
+      // deliberate and is stated rather than papered over: the deliverable here is the
+      // bounded output, and the diagnosis belongs in `diagnostics.ts`'s file under `R`
+      // (§4.8 item 10, §7.2b). **That file now exists** (nested `e88bdbc`) and carries
+      // `lastWorkerExitClass`, `lastAvailabilityReason` and a 16-entry event ring, so the
+      // diagnosis has a home; what remains is that nothing on *this* path marks its
+      // exceptions, which is why `unknown` is still what an operator sees here. Marking
+      // sites in `supervisor.ts` would put classification logic in a composition root this
+      // file forbids, so the marking belongs at the throw sites. Rev 44.
+      process.stderr.write(fatalLine('supervisor', error));
       process.exit(EXIT_SUPERVISOR_FATAL);
     }
   })();

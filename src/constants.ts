@@ -106,6 +106,22 @@ export const JOURNAL_SIZE_LIMIT = 67108864;
 export const EMBEDDING_DIMENSIONS = 768;
 
 /**
+ * The embedding model identity, as `NomicEmbeddingProvider.modelId` reports it.
+ *
+ * Declared here rather than only on the class because CP-063 Phase D's host-facing provider
+ * must answer `modelId` SYNCHRONOUSLY, before — and possibly without ever — loading the
+ * ORT-resident core (`write/embedding-core.ts`). Importing the class to read its field would
+ * put the model owner back in the host's static graph, which is the whole thing the
+ * extraction removes.
+ *
+ * The class deliberately keeps its own literal rather than referencing this constant: its
+ * body is the code A1/B1 measured bitwise parity against, and was moved byte-for-byte.
+ * `tests/static/embedding-host-purity.test.ts` asserts the two agree, so a divergence fails a
+ * test instead of silently making the host advertise a model it would not load.
+ */
+export const EMBEDDING_MODEL_ID = 'nomic-ai/nomic-embed-text-v1.5';
+
+/**
  * Default embedding device — auto-detect best available:
  * WebGPU → DML/CUDA by platform → CPU.
  *
@@ -115,6 +131,71 @@ export const EMBEDDING_DIMENSIONS = 768;
  * Windows through `onnxruntime-node` at all (AUDIT FINDING SF-02).
  */
 export const DEFAULT_EMBEDDING_DEVICE = 'auto' as const;
+
+/**
+ * CP-063 Phase D — whether embedding compute runs in the out-of-process broker.
+ *
+ * Default ON. The broker is what keeps ONNX Runtime out of the OpenCode process; leaving it
+ * off by default would mean the extraction pass 1 performed bought nothing for an ordinary
+ * user. `false` selects `InProcessEmbeddingProvider` — §14.2's explicit rollback mode, whose
+ * vectors are bitwise identical to the pre-CP-063 provider because that class was moved
+ * byte-for-byte.
+ */
+export const DEFAULT_EMBEDDING_BROKER_ENABLED = true;
+
+/**
+ * CP-063 Phase D — the execution provider the broker expects, and starts a supervisor for.
+ *
+ * **Not the same vocabulary as {@link DEFAULT_EMBEDDING_DEVICE}.** `EmbeddingDevice` has five
+ * members (`auto|webgpu|cuda|dml|cpu`); the broker's `ExecutionProvider` has **two**, because
+ * only `cpu/q8` and `webgpu/fp16` are tabled in `PROFILE_BINDINGS`. There is no `auto`: a
+ * client must state one exact compared core up front, since §4.4 compares it against the
+ * peer's. Validation therefore goes through `parseExecutionProvider`, never through a copy of
+ * `mergeEmbeddingDevice` — which would silently accept values the broker cannot run.
+ *
+ * `webgpu` rather than `cpu` because B1/B2 established fp16 parity and automatic GPU worker
+ * replacement on real hardware, and §4.10's latch falls back to CPU by mechanism when the GPU
+ * path fails. Declared as a bare literal, exactly as the device default above is, so this file
+ * acquires no import from the broker area.
+ */
+export const DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER = 'webgpu' as const;
+
+/**
+ * CP-063 Phase D — how long a broker supervisor stays resident with no accepted dispatch
+ * before it exits and releases the model (§4.9).
+ *
+ * **Why this became configuration at Rev 48, having deliberately not been one before.** The
+ * argv contract was closed at six flags on a stated rule: a supervisor must never start
+ * *"configured differently than the elector believed"*. While the idle window was a fixed
+ * constant compiled into both sides, an idle flag carried nothing an elector could disagree
+ * with, and `embedding-broker-end-to-end.test.ts` asserted its absence for exactly that
+ * reason. Making the window user-configurable **inverts that argument**: a host configured for
+ * one window that spawned a supervisor using another would be the precise harm the closed set
+ * exists to prevent — the same shape as B1's silent CPU supervisor. The seventh flag is
+ * therefore what keeps the rule true, not an exception to it.
+ *
+ * Declared as a bare literal, exactly as the two defaults above are, so this file acquires no
+ * import from the broker area. `tests/plugin/config.test.ts` pins it equal to the broker's own
+ * `SUPERVISOR_IDLE_SHUTDOWN_MS`, so the two cannot drift.
+ */
+export const DEFAULT_EMBEDDING_BROKER_IDLE_SHUTDOWN_MS = 300_000;
+
+/**
+ * CP-063 Phase D — the accepted range for {@link DEFAULT_EMBEDDING_BROKER_IDLE_SHUTDOWN_MS}.
+ *
+ * Both are bare literals here and **pinned by test** against the broker's derived
+ * `SUPERVISOR_IDLE_SHUTDOWN_MIN_MS` / `SUPERVISOR_IDLE_SHUTDOWN_MAX_MS`, which carry the
+ * derivations: the minimum is §4.9's three 5,000-ms lease attempts, below which a retirement
+ * can outlive the window that justified it; the maximum is `setTimeout`'s signed-32-bit delay,
+ * past which a longer window fires *immediately* instead of waiting.
+ *
+ * A value outside the range is clamped rather than refused — a malformed `sams.json` degrades
+ * to a working configuration, it does not stop SAMS from starting — and the clamped result is
+ * rounded to an integer, because it is rendered onto a command line whose parser refuses a
+ * non-integer.
+ */
+export const EMBEDDING_BROKER_IDLE_SHUTDOWN_MIN_MS = 15_000;
+export const EMBEDDING_BROKER_IDLE_SHUTDOWN_MAX_MS = 2_147_483_647;
 
 /** Session considered inactive after this duration (§3.16, Appendix B) */
 export const SESSION_INACTIVITY_THRESHOLD_HOURS = 4;

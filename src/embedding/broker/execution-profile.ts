@@ -98,7 +98,22 @@ export const COMPARED_CORE_KEYS = [
   'tokenizerArtifactManifest', 'transformersVersion', 'truncation',
 ] as const;
 
-/** Published with READY, bound to vectors, **not** compared pre-flight (§3.5.1). */
+/**
+ * Published with READY, bound to vectors, **not** compared pre-flight (§3.5.1).
+ *
+ * Three resolutions, and the ordering between them is the contract:
+ *
+ *   - `load_resolved` — the artifact the process **actually mapped**, read from the OS loader's
+ *     own view after the model is loaded. This is the strongest claim and B1's obligation.
+ *   - `manifest_resolved` — the single manifest selection visible on disk. Honest, and weaker:
+ *     it identifies what *would* be chosen, not what was loaded.
+ *   - `not_applicable` — the observation was ambiguous or unavailable, with the reason recorded.
+ *
+ * **A manifest-selected artifact is NEVER relabelled as loaded identity** (§13.5.1). The two
+ * are separate members with separate names precisely so that a load-resolution failure degrades
+ * to a visibly weaker claim rather than to a stronger-looking one, and so a reader can tell
+ * which of the two they are holding without consulting prose.
+ */
 export type NativeInferenceBuild =
   | {
       readonly resolution: 'manifest_resolved';
@@ -109,7 +124,33 @@ export type NativeInferenceBuild =
       readonly arch: ArchName;
       readonly abi: number;
     }
-  | { readonly resolution: 'not_applicable'; readonly reason: 'ambiguous_manifest_resolution' };
+  | {
+      readonly resolution: 'load_resolved';
+      readonly package: 'onnxruntime-node';
+      readonly packageVersion: string;
+      /** The mapped NAPI binding, relative to the package root. Never an absolute path. */
+      readonly artifactRelativePath: string;
+      /** Size in bytes of the mapped binding — a weak byte-level identity, free to read. */
+      readonly artifactBytes: number;
+      /** The mapped native runtime library (`onnxruntime.dll` / `.so`), package-relative. */
+      readonly runtimeLibraryRelativePath: string;
+      readonly runtimeLibraryBytes: number;
+      /**
+       * Whether the loaded artifact is the one {@link resolveNativeInferenceBuild} selected.
+       *
+       * The cross-check is the point of publishing both: a `false` here is precisely the case
+       * the manifest observation cannot see — the runtime loaded something other than the
+       * unique on-disk selection — and it is recorded rather than reconciled away.
+       */
+      readonly manifestAgrees: boolean;
+      readonly os: OsName;
+      readonly arch: ArchName;
+      readonly abi: number;
+    }
+  | {
+      readonly resolution: 'not_applicable';
+      readonly reason: 'ambiguous_manifest_resolution' | 'loader_view_unavailable';
+    };
 
 /* ------------------------------------------------------------------------- */
 /* Provider / dtype binding                                                   */
@@ -145,12 +186,180 @@ export const PROFILE_BINDINGS: ReadonlyArray<{
   { executionProvider: 'webgpu', dtype: 'fp16', batchCompositionDependent: true },
 ];
 
+/**
+ * The model artifact closure each binding actually loads — **binding-dependent, and it has to
+ * be** (B1).
+ *
+ * `write/embedding.ts:357` selects the dtype from the device (`device === 'cpu' ? 'q8' :
+ * 'fp16'`), and Transformers resolves that to a different ONNX file: `onnx/model_quantized.onnx`
+ * for q8, `onnx/model_fp16.onnx` for fp16. Stage A hard-coded the quantized name in `worker.ts`
+ * because CPU/q8 was the only binding that ran.
+ *
+ * **On the GPU binding that constant was measurably wrong**, and wrong in the direction the
+ * compared core exists to prevent: a WebGPU/fp16 worker digested `model_quantized.onnx` — an
+ * artifact it never loads — and published no digest at all over `model_fp16.onnx`, the file
+ * that actually produces its vectors. Two peers with *different* fp16 models but the same
+ * quantized file would have compared equal and been admitted, which is precisely the
+ * single-file blindness §3.5.1's closure rule is written against: *"A single ONNX hash does not
+ * bind the tokenizer vocabulary, `config.json`, special-token maps, or external model data —
+ * each of which changes output while leaving a single-file digest unmoved."*
+ *
+ * Homed here beside {@link PROFILE_BINDINGS} for the same reason that table is single-sourced:
+ * the worker computes the digest and a client reconstructs it, and a closure held in two places
+ * drifts. It is a list of filenames, so it costs this client-safe module no new import.
+ *
+ * The tokenizer closure is deliberately **not** here: it is binding-independent, and putting it
+ * in a per-binding table would invite a future edit to make it vary when nothing about the
+ * tokenizer does.
+ */
+export const MODEL_CLOSURE_FOR_BINDING: ReadonlyMap<string, readonly string[]> = new Map([
+  ['cpu/q8', ['config.json', 'onnx/model_quantized.onnx']],
+  ['webgpu/fp16', ['config.json', 'onnx/model_fp16.onnx']],
+]);
+
+/**
+ * The model closure for a binding.
+ *
+ * @throws Error for an untabled binding — the same discipline as
+ *   {@link batchCompositionDependentFor}. Returning a default closure would digest one
+ *   binding's artifacts under another's name, which is worse than refusing.
+ */
+export function modelClosureFor(binding: ProfileBinding): readonly string[] {
+  const closure = MODEL_CLOSURE_FOR_BINDING.get(formatProfileBinding(binding));
+  if (closure === undefined) {
+    throw new Error(`no model closure for binding ${formatProfileBinding(binding)}`);
+  }
+  return closure;
+}
+
 function findBinding(provider: ExecutionProvider, dtype: Dtype) {
   return PROFILE_BINDINGS.find((b) => b.executionProvider === provider && b.dtype === dtype);
 }
 
 export function isValidProviderDtype(provider: ExecutionProvider, dtype: Dtype): boolean {
   return findBinding(provider, dtype) !== undefined;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Requesting a binding — B1's selection, from the same one table             */
+/* ------------------------------------------------------------------------- */
+
+/** One tabled pair, as a value a caller can carry, format, and compare. */
+export interface ProfileBinding {
+  readonly executionProvider: ExecutionProvider;
+  readonly dtype: Dtype;
+}
+
+/**
+ * The wire/label form of a binding, as a **closed** type rather than `string`.
+ *
+ * Four inhabitants, of which `PROFILE_BINDINGS` tables two — so this type says "a
+ * provider/dtype label", not "any text". That distinction is the one `diagnostics.ts` already
+ * had to make by hand for its `workerBinding` field, bounding it with
+ * `/^[a-z0-9_]+\/[a-z0-9_]+$/u` because *"a type that permits arbitrary text is the route
+ * §13.1a(J) forbids"*. B5 (c) puts a binding label inside a client-side diagnostic
+ * ({@link ClientDiagnostic}), and a `string` there would reopen exactly that route; a template
+ * literal type closes it at compile time instead of validating it at the boundary.
+ *
+ * It is deliberately **wider than the table**: `cpu/fp16` and `webgpu/q8` are well-formed
+ * labels for pairs this broker does not accept, and they have to be expressible so the
+ * refusals that reject them are drivable.
+ */
+export type BindingId = `${ExecutionProvider}/${Dtype}`;
+
+/**
+ * The unique tabled binding for a provider, or `null` when there is not exactly one.
+ *
+ * **`null` on ambiguity is the whole contract.** A supervisor selects a *provider* (§4.11.6's
+ * posture gate reasons about `webgpu` versus `cpu`, never about a dtype), but the worker must
+ * be told a **pair** — the compared core carries both, and the client compares both. Today
+ * each provider appears once, so the lookup is total; a third binding such as `cpu`/`fp16`
+ * would make provider alone stop determining the pair, and this must then refuse rather than
+ * take the first row. Returning a first match would silently pick a binding nobody selected,
+ * which is the class of defect {@link PROFILE_BINDINGS}' single-table rule exists to prevent.
+ */
+export function bindingForProvider(provider: ExecutionProvider): ProfileBinding | null {
+  const matches = PROFILE_BINDINGS.filter((b) => b.executionProvider === provider);
+  if (matches.length !== 1) return null;
+  return { executionProvider: matches[0]!.executionProvider, dtype: matches[0]!.dtype };
+}
+
+/**
+ * Parse a bare `<provider>` — the value of the **supervisor's** `--execution-provider` — into a
+ * provider this broker can actually start, or `null`.
+ *
+ * **Two checks, and the second is the one that earns its place.** The union check rejects a
+ * typo. The {@link bindingForProvider} check rejects a provider that is a valid member and
+ * still cannot be run, because no single tabled binding determines its pair — the exact case
+ * `bindingForProvider`'s doc describes (a future `cpu`/`fp16` row). Without it a supervisor
+ * would accept `--execution-provider webgpu` on a build where that provider is untabled or
+ * ambiguous and fail later, inside the worker launch, where the failure reads as a launch
+ * problem rather than as a command line it should never have accepted.
+ *
+ * Total and exact, with no normalization, for {@link parseProfileBinding}'s reason: the
+ * table's spellings are the ones that reach the compared core, so `CPU` must not become `cpu`
+ * here and then be compared byte-for-byte somewhere else.
+ */
+export function parseExecutionProvider(value: string): ExecutionProvider | null {
+  if (value !== 'cpu' && value !== 'webgpu') return null;
+  return bindingForProvider(value) === null ? null : value;
+}
+
+/**
+ * The single flag that carries a binding on the **worker's** command line.
+ *
+ * **Homed here rather than in `worker.ts`, and that placement is forced.** `worker.ts` is a
+ * FORBIDDEN SOURCE for the supervisor and WorkerHost closures (§9.1 item 7): it statically
+ * reaches CP-062's health carrier and the realm guard, so a host that imported this name from
+ * there would fail `embedding-broker-supervisor-purity.test.ts` — and `import type` would not
+ * help, because the purity walker traverses erased type edges too.
+ *
+ * The two alternatives were both worse. Duplicating the literal in `worker-host.ts` is what
+ * this file's neighbours had to do for `WorkerReadyFacts` and `WORKER_READY`, and it is
+ * tolerable for a *shape* the wire re-validates; it is not tolerable for the flag itself,
+ * because a host writing `--profile` and a worker parsing `--profile-binding` would produce
+ * a worker that refuses every launch, with the two spellings sitting in files that never
+ * import each other. This module is already imported by both sides and is already asserted
+ * pure, so it costs no new edge in either closure.
+ */
+export const WORKER_PROFILE_FLAG = '--profile';
+
+/**
+ * The wire form of a binding on the worker's command line: `<provider>/<dtype>`.
+ *
+ * Returns {@link BindingId} rather than `string`. The value is unchanged; what changes is that
+ * a caller putting this label into a closed union — B5 (c)'s `profile_changed` diagnostic —
+ * cannot have it widened to arbitrary text by an intermediate `string` annotation.
+ */
+export function formatProfileBinding(binding: ProfileBinding): BindingId {
+  return `${binding.executionProvider}/${binding.dtype}`;
+}
+
+/**
+ * Parse `<provider>/<dtype>` into a **tabled** binding, or `null`.
+ *
+ * Total and exact, with no normalization. Case is significant because the table's spellings
+ * are the ones that reach the compared core's `executionProvider`/`dtype` fields: accepting
+ * `CPU/Q8` would let two spellings name one binding and put the wrong one into a canonical
+ * string the client compares byte-for-byte.
+ *
+ * The tabled check is not redundant with the two union checks. `webgpu`/`q8` is two valid
+ * members and not a binding this broker accepts, and it is exactly the value a caller that
+ * resolved the dtype independently would produce — so this is the check that catches a
+ * resolution mistake rather than a typo.
+ */
+export function parseProfileBinding(value: string): ProfileBinding | null {
+  const parts = value.split('/');
+  if (parts.length !== 2) return null;
+  const [provider, dtype] = parts as [string, string];
+  if (provider !== 'cpu' && provider !== 'webgpu') return null;
+  if (dtype !== 'fp16' && dtype !== 'q8') return null;
+  if (!isValidProviderDtype(provider, dtype)) return null;
+  return { executionProvider: provider, dtype };
+}
+
+export function profileBindingsEqual(a: ProfileBinding, b: ProfileBinding): boolean {
+  return a.executionProvider === b.executionProvider && a.dtype === b.dtype;
 }
 
 /**
@@ -213,6 +422,195 @@ export function comparedCoresEqual(a: ComparedCore, b: ComparedCore): boolean {
 /** Diagnostic only — never the comparison. */
 export function comparedCoreDigest(core: ComparedCore): string {
   return `sha256:${createHash('sha256').update(canonicalComparedCore(core), 'utf8').digest('hex')}`;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Profile follow — §4.4's guard, re-expressed as membership + attribution     */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The compared-core keys a **binding** legitimately determines. Everything else must be equal
+ * for a client to follow its broker onto a different binding.
+ *
+ * **This list is an exemption from the residue comparison, and it applies only on the path
+ * where the binding changed.** {@link profileFollowVerdict} reaches the residue comparison
+ * only after establishing that the served binding differs from the expected one; on an
+ * unchanged binding every key here is still covered, by exact equality. Read as an
+ * unconditional "these four are never compared", this list would be a hole.
+ *
+ * Read off `worker.ts`'s own construction of the core (`:663-691`) rather than chosen: of the
+ * eighteen keys, exactly these four move when `requested` changes and every other input to
+ * `buildComparedCore` is binding-independent.
+ *
+ *   - `executionProvider`, `dtype` — the binding itself.
+ *   - `batchCompositionDependent` — derived from {@link PROFILE_BINDINGS}, never a caller input.
+ *   - `modelArtifactManifest` — `closureDigest(artifactBase, modelClosureFor(requested))`, and
+ *     B1 established it *must* vary: q8 loads `onnx/model_quantized.onnx`, fp16 loads
+ *     `onnx/model_fp16.onnx`.
+ *
+ * `tokenizerArtifactManifest` is deliberately **not** here — it is binding-independent
+ * (`MODEL_CLOSURE_FOR_BINDING`'s own note: *"putting it in a per-binding table would invite a
+ * future edit to make it vary when nothing about the tokenizer does"*), so a peer serving a
+ * different tokenizer is still refused across a follow.
+ *
+ * **A key added to the compared core lands in the residue by default**, because
+ * {@link bindingIndependentCore} iterates {@link COMPARED_CORE_KEYS} and skips only this list.
+ * The safe direction: a new field must be *equal* until someone deliberately classifies it as
+ * binding-determined, so growing the core cannot silently widen what a follow admits.
+ */
+export const BINDING_DETERMINED_CORE_KEYS = [
+  'batchCompositionDependent', 'dtype', 'executionProvider', 'modelArtifactManifest',
+] as const;
+
+/**
+ * The canonical form of everything a binding does **not** determine.
+ *
+ * Iterates {@link COMPARED_CORE_KEYS} rather than `Object.keys(core)` on purpose: the key set
+ * is already proven exact upstream (`parseHealthObject` rejects on
+ * {@link hasExactComparedCoreKeys} before a client sees the object), and reading from the
+ * fixed list means an unexpected property on a wire object can neither enter the comparison
+ * nor displace a real one.
+ */
+function bindingIndependentCore(core: ComparedCore): string {
+  const skip = BINDING_DETERMINED_CORE_KEYS as readonly string[];
+  const residue: Record<string, unknown> = {};
+  for (const key of COMPARED_CORE_KEYS) {
+    if (skip.includes(key)) continue;
+    residue[key] = (core as unknown as Record<string, unknown>)[key];
+  }
+  return canonicalize(residue);
+}
+
+/** Why a served profile is not one this client may follow onto. */
+export type ProfileFollowRefusal =
+  /** The two sides do not agree on what the fields *mean*. Checked first, for that reason. */
+  | 'profile_version'
+  /**
+   * The binding did not change, and the cores are still unequal.
+   *
+   * **The refusal that keeps this guard from being a widening.** Nothing licenses a difference
+   * here: on one binding the closure, the model, the prefixes and every other field are fixed,
+   * so Stage A's exact-equality rule stands unaltered. Without this clause a peer serving
+   * *different model bytes on the same binding* — an unequal `modelArtifactManifest`, which is
+   * exempt from the residue comparison — would be admitted, which is exactly the silent mixing
+   * §4.4 exists to prevent.
+   */
+  | 'same_binding_core'
+  /** The served `(executionProvider, dtype)` pair is absent from {@link PROFILE_BINDINGS}. */
+  | 'untabled_binding'
+  /** The peer declared a `batchCompositionDependent` its binding's table row does not carry. */
+  | 'batch_composition'
+  /** Some field a binding does not determine differs — a different model, prefix, tokenizer… */
+  | 'binding_independent_core';
+
+export type ProfileFollowVerdict =
+  /** Exact-equal — Stage A's only accepting case. No change, and no event. */
+  | { readonly status: 'identical' }
+  /** A different but admissible binding of the same profile. The client follows onto it. */
+  | { readonly status: 'follow'; readonly binding: ProfileBinding }
+  | { readonly status: 'refused'; readonly reason: ProfileFollowRefusal };
+
+/**
+ * §4.4's send gate, decided against a peer's published `executionProfile`.
+ *
+ * ## What changed, and what did not
+ *
+ * Stage A's gate was `comparedCoresEqual(served, expected)` — *"exact-equal or refuse"*. Its
+ * **purpose** is unchanged and is the reason this function is careful: §4.4 exists so vectors
+ * from two different embedding configurations can never land in one index. What changes is the
+ * mechanism, from *equality with the client's expectation* to *membership in the binding table
+ * plus equality of everything the binding does not determine* — **and only when the binding
+ * actually changes** — with the served binding then carried forward and attributed, rather
+ * than assumed to equal the expectation.
+ *
+ * That last qualifier is what makes this a re-expression rather than a loosening. Where the
+ * binding is unchanged — which is every peer this broker has served to date — the admitted set
+ * is byte-for-byte the Stage-A set, because step 2 below admits nothing but exact equality.
+ *
+ * ## Why the change was forced
+ *
+ * §4.10's replacement gate latches a GPU broker onto CPU after a second GPU worker death, and
+ * B1 proved that path on real hardware (gen 1 `webgpu/fp16` → gen 2 `webgpu/fp16` → gen 3
+ * `cpu/q8`). Under exact equality every already-connected client built against `webgpu/fp16`
+ * is then `refused_profile` on **every** re-handshake until its process restarts — so the CPU
+ * fallback would rescue only clients constructed after the latch, and Phase D would inherit
+ * that. Measured at B1; it is why this is a mechanism change and not a tolerance.
+ *
+ * ## The five refusals, in the order they are asked, because the order carries meaning
+ *
+ * 1. **`profile_version`** first. The version is what makes the *other* seventeen fields
+ *    comparable at all (§3.5.1: a newly discovered output-affecting fact takes a new
+ *    `profileVersion` rather than being smuggled into a descriptive string). Comparing fields
+ *    across versions would be comparing two vocabularies.
+ * 2. **`same_binding_core`** next, and its position is what bounds the whole relaxation.
+ *    Every exemption below is justified *by* a binding change; asked after them, an unchanged
+ *    binding would inherit exemptions nothing licenses. So: binding unchanged and cores
+ *    unequal ⇒ refuse, exactly as Stage A did.
+ * 3. **`untabled_binding`**, before anything reads the table: this is what stops a peer naming
+ *    `webgpu/q8` — two individually valid members, not a pair this broker runs — and it is
+ *    also what makes step 4 total, since `batchCompositionDependentFor` throws on an untabled
+ *    pair rather than returning a default.
+ * 4. **`batch_composition`**. The field is a *constant characterization of the binding*, so a
+ *    peer that declares it freely is declaring something it does not get to decide. Checking
+ *    it against this side's table is what keeps `PROFILE_BINDINGS` the single authority across
+ *    the follow, rather than letting the peer's claim ride in on the binding's coat-tails.
+ * 5. **`binding_independent_core`** last, over everything else at once.
+ *
+ * ## The residual, stated rather than hidden
+ *
+ * `modelArtifactManifest` is unverified **across a binding change, and only there.** On an
+ * unchanged binding it is fully checked, because step 2 admits nothing but exact equality.
+ *
+ * Across a change there is nothing here to check it against: the client has no models root and
+ * never computed a closure digest for the binding it is following onto, so refusing on that
+ * basis would refuse every follow. What establishes it is worker-side and unchanged:
+ * `worker.ts:669` digests `closureDigest(artifactBase, modelClosureFor(requested))` — per
+ * binding, throwing on an untabled one — and `worker-host.ts:1353` refuses a worker whose
+ * reported binding is not the one it requested. So the property still holds; it is established
+ * one hop away, and a reader should know which hop. A client that later wants to verify it
+ * itself needs a models root in its config, which is Phase-D wiring rather than a gate that
+ * can be added here.
+ *
+ * @param expected the client's construction-time expectation (§3.5.1)
+ * @param served the peer's published `executionProfile`, already key-exact by
+ *   `parseHealthObject`
+ */
+export function profileFollowVerdict(expected: ComparedCore, served: ComparedCore): ProfileFollowVerdict {
+  if (comparedCoresEqual(expected, served)) return { status: 'identical' };
+
+  // 1. Versions first: they are what makes the other seventeen fields comparable at all.
+  if (served.profileVersion !== expected.profileVersion) {
+    return { status: 'refused', reason: 'profile_version' };
+  }
+
+  // 2. **Did the binding even change?** If not, Stage A's rule is untouched — the cores are
+  //    already known unequal, and on one binding nothing licenses that. Asked here, before any
+  //    field is exempted, because the exemptions below are justified *by* a binding change and
+  //    are unjustified without one. See `same_binding_core`.
+  if (served.executionProvider === expected.executionProvider && served.dtype === expected.dtype) {
+    return { status: 'refused', reason: 'same_binding_core' };
+  }
+
+  // 3. Tabled, before anything reads the table — this is what makes step 4 total.
+  if (!isValidProviderDtype(served.executionProvider, served.dtype)) {
+    return { status: 'refused', reason: 'untabled_binding' };
+  }
+
+  // 4. The characterization is this side's table's to state, not the peer's to declare.
+  if (served.batchCompositionDependent
+    !== batchCompositionDependentFor(served.executionProvider, served.dtype)) {
+    return { status: 'refused', reason: 'batch_composition' };
+  }
+
+  // 5. Everything a binding does not determine, at once.
+  if (bindingIndependentCore(expected) !== bindingIndependentCore(served)) {
+    return { status: 'refused', reason: 'binding_independent_core' };
+  }
+
+  return {
+    status: 'follow',
+    binding: { executionProvider: served.executionProvider, dtype: served.dtype },
+  };
 }
 
 /** Strict shape check: exactly the expected keys, no others (§3.5.1). */
@@ -377,6 +775,237 @@ export function resolveNativeInferenceBuild(startDirectory: string): NativeInfer
     arch,
     abi: applicable[0]!.abi,
   };
+}
+
+/* ------------------------------------------------------------------------- */
+/* LOAD-resolved native identity — B1 (§3.5.1 Stage-B obligation, §13.5.1)     */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * The loader's own list of mapped shared objects, or `null` if this runtime will not give it.
+ *
+ * **`process.report.getReport()` — a runtime API, so this needs no new source surface and no
+ * governed import.** §3.5.1 requires `load_resolved` be established "through §7.2b's
+ * `worker.ts` / `execution-profile.ts` introspection pair, or stop and revise if that pair
+ * cannot observe it". It can: measured on Bun 1.3.14 (probe
+ * `stage-b/harness/b1/probe-load-resolved.ts`, run `b1gpu-20260905-013744`), `sharedObjects`
+ * goes from 38 entries before the governed import to **57** after a CPU/q8 load and **83**
+ * after a WebGPU/fp16 load, with `onnxruntime_binding.node` and `onnxruntime.dll` present only
+ * in the after-set.
+ *
+ * That before/after pairing is the **calibration**, and it is why this is a load observation
+ * rather than a restatement of the filesystem: an instrument returning the same set both times
+ * would be reading something static, and its agreement with the manifest would be vacuous. The
+ * probe also carries a negative needle that must never match, so the matcher is not
+ * always-true. `process.moduleLoadList` and `require.cache` were measured **unavailable** under
+ * this runtime (0 entries, absent) and are deliberately not used as substitutes — a neighbouring
+ * measurement published under this name would be exactly the relabelling §13.5.1 forbids.
+ */
+function loadedSharedObjects(): string[] | null {
+  try {
+    const report = (process as unknown as { report?: { getReport?: () => unknown } }).report;
+    if (report === undefined || typeof report.getReport !== 'function') return null;
+    const raw = report.getReport();
+    const parsed = (typeof raw === 'string' ? JSON.parse(raw) : raw) as { sharedObjects?: unknown };
+    const objects = parsed.sharedObjects;
+    if (!Array.isArray(objects)) return null;
+    const strings = objects.filter((o): o is string => typeof o === 'string');
+    return strings.length === 0 ? null : strings;
+  } catch {
+    return null;
+  }
+}
+
+/** The one mapped path whose basename matches, or `null` unless there is exactly one. */
+function uniqueMappedPath(objects: readonly string[], basename: string): string | null {
+  const lowered = basename.toLowerCase();
+  // The loader can list one module more than once; distinct PATHS are what constitute
+  // ambiguity, so de-duplicate before counting. (Measured: the binding appears twice.)
+  const hits = [...new Set(
+    objects.filter((o) => o.toLowerCase().endsWith(`${sep}${lowered}`) || o.toLowerCase().endsWith(`/${lowered}`)),
+  )];
+  return hits.length === 1 ? hits[0]! : null;
+}
+
+/**
+ * Relative to the **onnxruntime-node package root**, POSIX-separated — never an absolute
+ * private path (§3.5.1).
+ *
+ * **The root is the ORT package, not the SAMS package, and getting that wrong made the
+ * cross-check meaningless.** `resolveNativeInferenceBuild` composes its
+ * `artifactRelativePath` as `bin/napi-v<abi>/<platform>/<arch>/onnxruntime_binding.node` —
+ * relative to the ORT package. A first version of this function relativised against the SAMS
+ * package root instead, yielding
+ * `node_modules/onnxruntime-node/bin/napi-v6/win32/x64/onnxruntime_binding.node`, so
+ * `manifestAgrees` compared two strings that describe the same file from different roots and
+ * could never be equal. Measured `false` on BOTH bindings — an instrument that discriminates
+ * (it is not vacuously true) but is aimed at the wrong proposition, which is the failure mode
+ * a calibration control does not catch because control and measurement share the defect.
+ *
+ * Anchoring on the `node_modules/onnxruntime-node/` segment rather than on a caller-supplied
+ * root is what makes the two observations commensurable by construction: both now name the
+ * artifact the same way, so equality means agreement rather than coincidence of formatting.
+ */
+function ortPackageRelative(absolute: string): string | null {
+  const normalized = absolute.split(sep).join(posix.sep);
+  const marker = 'node_modules/onnxruntime-node/';
+  const at = normalized.toLowerCase().lastIndexOf(marker);
+  if (at < 0) return null;
+  const rel = normalized.slice(at + marker.length);
+  return rel.length === 0 ? null : rel;
+}
+
+function fileBytes(path: string): number | null {
+  try {
+    const s = statSync(path);
+    return s.isFile() ? s.size : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Establish which native bytes the runtime **actually loaded**, or say honestly that it could
+ * not be established.
+ *
+ * This is the Stage-B obligation `resolveNativeInferenceBuild`'s note defers: *"This identifies
+ * the single manifest selection visible on disk. It does not establish which native bytes the
+ * runtime actually loaded — `load_resolved` is deferred to Stage B."*
+ *
+ * **It must be called AFTER the model has loaded.** Before the governed import the loader has
+ * mapped no ORT at all, so an early call yields `not_applicable`, not a wrong answer — the
+ * failure direction is the safe one, and `worker.ts` calls it after warmup.
+ *
+ * **Ambiguity is not a guess**, exactly as on the manifest path: more than one distinct mapped
+ * binding, a path outside the package root, or an unreadable size all yield `not_applicable`
+ * rather than a chosen candidate.
+ *
+ * **Takes no package root.** Paths are anchored on the `node_modules/onnxruntime-node/` segment
+ * inside the mapped path itself (see {@link ortPackageRelative}), which is what makes the
+ * result directly comparable to the manifest observation rather than merely similar to it.
+ *
+ * @param manifest the manifest observation to cross-check against
+ */
+export function resolveLoadedNativeInferenceBuild(
+  manifest: NativeInferenceBuild,
+): NativeInferenceBuild {
+  const unavailable: NativeInferenceBuild = {
+    resolution: 'not_applicable', reason: 'loader_view_unavailable',
+  };
+
+  const objects = loadedSharedObjects();
+  if (objects === null) return unavailable;
+
+  const bindingAbs = uniqueMappedPath(objects, 'onnxruntime_binding.node');
+  if (bindingAbs === null) return unavailable;
+
+  // The platform's native runtime library, alongside the binding.
+  const libraryName = process.platform === 'win32' ? 'onnxruntime.dll'
+    : process.platform === 'darwin' ? 'libonnxruntime.dylib' : 'libonnxruntime.so';
+  const libraryAbs = uniqueMappedPath(objects, libraryName);
+  if (libraryAbs === null) return unavailable;
+
+  const artifactRelativePath = ortPackageRelative(bindingAbs);
+  const runtimeLibraryRelativePath = ortPackageRelative(libraryAbs);
+  if (artifactRelativePath === null || runtimeLibraryRelativePath === null) return unavailable;
+
+  const artifactBytes = fileBytes(bindingAbs);
+  const runtimeLibraryBytes = fileBytes(libraryAbs);
+  if (artifactBytes === null || runtimeLibraryBytes === null) return unavailable;
+
+  const os = osNameFor();
+  const arch = archNameFor();
+  if (os === null || arch === null) return unavailable;
+
+  // The ABI and version come from the manifest observation, which is the only place they are
+  // stated. If the manifest could not resolve, the loaded identity is still reported — with
+  // `manifestAgrees: false`, because no agreement was established, not because one was refuted.
+  const manifestResolved = manifest.resolution === 'manifest_resolved' ? manifest : null;
+  const abiMatch = /napi-v(\d+)/.exec(artifactRelativePath);
+  const abi = manifestResolved?.abi ?? (abiMatch === null ? null : Number(abiMatch[1]));
+  if (abi === null || !Number.isInteger(abi)) return unavailable;
+
+  return {
+    resolution: 'load_resolved',
+    package: 'onnxruntime-node',
+    packageVersion: manifestResolved?.packageVersion ?? 'unknown',
+    artifactRelativePath,
+    artifactBytes,
+    runtimeLibraryRelativePath,
+    runtimeLibraryBytes,
+    // Exact string equality against the manifest's own relative path. A mismatch is the case
+    // the manifest observation structurally cannot see, and it is published rather than healed.
+    manifestAgrees: manifestResolved !== null
+      && manifestResolved.artifactRelativePath === artifactRelativePath,
+    os,
+    arch,
+    abi,
+  };
+}
+
+/* ------------------------------------------------------------------------- */
+/* Post-load runtime facts (§3.5.1 Rev-42 amendment; freeze row 4)            */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * What the worker publishes with READY: facts **bound to vectors, not compared pre-flight**.
+ *
+ * `hostLogicalProcessors` joins `nativeInferenceBuild` here rather than in the compared core,
+ * and §3.5.1 is explicit about why: it *"describes the realized host environment, not a
+ * requested session-option policy."* The core carries the **declared policy**
+ * (`intraOpNumThreads: { mode: 'runtime_default' }` on both bindings), and a client cannot
+ * know a host's processor count before it reaches that host — so putting it in the pre-flight
+ * string would make the guard unimplementable in exactly the way Rev 24's
+ * `webgpuRuntimeVersion` was.
+ *
+ * What it is *for*: `NUMBER_OF_PROCESSORS` is one of `launch.ts`'s six allowlisted keys and
+ * ORT's default intra-op thread count derives from it, so the spawned worker and the
+ * in-process baseline can differ on a fact neither declares. Freeze row 4 withdrew the
+ * explicit `intraOpNumThreads = 1` pin as over-formalization and replaced it with this:
+ * *"its influence is not silent … the parity arm compares the values exactly and records
+ * both. Missing, malformed, or unequal facts invalidate the parity arm."* Publishing the
+ * value makes a host-environment difference **visible** without pretending to control a
+ * hidden runtime default.
+ */
+export interface WorkerRuntimeFacts {
+  readonly nativeInferenceBuild: NativeInferenceBuild;
+  /** The process-visible `NUMBER_OF_PROCESSORS`, as a positive integer. */
+  readonly hostLogicalProcessors: number;
+}
+
+/**
+ * The strict predicate both sides use for {@link WorkerRuntimeFacts.hostLogicalProcessors}.
+ *
+ * `Number.isInteger` alone would accept `0` and negatives; `> 0` alone would accept `2.5` and
+ * `Infinity`. A processor count is a positive integer or it is not the fact, and the two
+ * halves reject different things — which is why both are here rather than one standing in for
+ * the other.
+ */
+export function isPositiveInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0;
+}
+
+/**
+ * Read the process-visible logical-processor count, or `null`.
+ *
+ * **`null` rather than a fallback, and the distinction is the point.** `os.cpus().length` and
+ * `os.availableParallelism()` are *different facts* about the same machine: they read the OS,
+ * while ORT's default derives from the **environment variable**, which `launch.ts` allowlists
+ * precisely so the child sees the parent's value. Substituting one for the other would
+ * publish a number under the name of a fact it is not, and the parity arm comparing two such
+ * numbers could agree while the value ORT actually used differed. Absence is not zero and is
+ * not a neighbouring measurement.
+ *
+ * `Number.parseInt` is deliberately **not** used: it accepts `"8cores"` and `"8.9"` and
+ * yields `8` for both. The exact-digits guard is what makes a malformed value malformed.
+ */
+export function readHostLogicalProcessors(
+  source: Readonly<Record<string, string | undefined>> = process.env,
+): number | null {
+  const raw = source.NUMBER_OF_PROCESSORS;
+  if (typeof raw !== 'string' || !/^[0-9]+$/.test(raw)) return null;
+  const parsed = Number(raw);
+  return isPositiveInteger(parsed) ? parsed : null;
 }
 
 /** Read a dependency version from a package manifest without resolving the package. */

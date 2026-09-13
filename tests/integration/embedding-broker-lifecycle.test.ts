@@ -276,31 +276,43 @@ describe('CP-063 §9.1 item 14 — the bound survives supervisor exit', () => {
     expect(generations(clean.dir).failureCount).toBe(0);
   });
 
-  test('`failure_bound_reached` bounds election; `gpu_context_lost` blocks a GPU successor', async () => {
-    // Two distinct exit classes with two distinct consequences (§4.11.5, §4.11.6).
+  test('`failure_bound_reached` bounds election; `gpu_context_lost` falls back to CPU', async () => {
+    // Two distinct exit classes with two distinct consequences (4.11.5, 4.11.6).
     const h = harness('bound-exitclass');
     expect((await electOnce(h)).status).toBe('elected');
     writeSupervisorExit(h.dir, 'failure_bound_reached');
     h.now += 10_000;
 
+    // UNCHANGED. The cross-generation bound still stops election outright; only the GPU half
+    // of this arm changed at Stage B.
     const blocked = await electOnce(h);
     expect(blocked.status).toBe('blocked');
 
-    // §4.11.6 — the posture must survive the supervisor that observed the loss. A fresh
-    // client, with no memory of that supervisor, must still refuse a GPU successor.
+    // 4.11.6 - the posture must survive the supervisor that observed the loss. A fresh client,
+    // with no memory of that supervisor, still inherits it through the record.
     const g = harness('bound-gpu');
     expect((await electOnce(g)).status).toBe('elected');
     writeSupervisorExit(g.dir, 'gpu_context_lost');
     g.now += 10_000;
 
-    // A CPU successor is unaffected and starts normally…
+    // A CPU successor is unaffected and starts normally.
     expect((await electOnce(g)).status).toBe('elected');
-    // …while a GPU one is refused without explicit user action.
+
+    // **CORRECTED at Rev 45: a GPU request now ELECTS rather than being refused.**
+    //
+    // This expected `gpu_blocked` through Rev 44, and that refusal was the defect: after a
+    // device loss it started no supervisor at all, so embedding stayed unavailable until an
+    // explicit reset. The user's ruling is one GPU retry THEN CPU, and 4.10 already said so -
+    // *"records blocked GPU posture and starts CPU/q8 instead."* The successor runs CPU by
+    // construction, since no argv flag carries a provider to a spawned supervisor.
     g.now += 10_000;
     const gpu = await electOnce(g, { executionProvider: 'webgpu' });
-    expect(gpu.status).toBe('gpu_blocked');
-    // POSITIVE CONTROL: explicit user authorization is the documented escape, so the refusal
-    // above is attributable to the posture rather than to GPU being unreachable at all.
+    expect(gpu.status).toBe('elected');
+
+    // Authorization still elects - but note it no longer DISCRIMINATES here, because the
+    // unauthorized request directly above now elects too. What authorization changes is which
+    // binding the supervisor runs, which the elector never observes; that is asserted against
+    // `resolveStartBinding` in `embedding-broker-gpu-posture.test.ts`.
     g.now += 10_000;
     const authorized = await electOnce(g, { executionProvider: 'webgpu', userAuthorizedGpu: true });
     expect(authorized.status).toBe('elected');
@@ -418,6 +430,7 @@ describe('CP-063 §9.1 item 18 — the suspend clock', () => {
       serviceClass: 'foreground',
       itemCount: 4,
       expiresAt: t0 + 2_000, // §4.7's scalar-document budget
+      computeBudgetMs: 2_000,
     });
     expect(admitted.admitted).toBe(true);
     expect(queue.outstandingTotal()).toBe(1);
@@ -454,6 +467,7 @@ describe('CP-063 §9.1 item 18 — the suspend clock', () => {
       serviceClass: 'foreground',
       itemCount: 4,
       expiresAt: t0 + 2_000,
+      computeBudgetMs: 2_000,
     });
 
     const selection = queue.selectNext(t0 + 1_000);
@@ -477,13 +491,13 @@ describe('CP-063 §9.1 item 18 — the suspend clock', () => {
 
     const beforeDeadline = new BrokerQueue(config);
     beforeDeadline.admit({
-      parentId: 'p', connectionId: 'c', serviceClass: 'background', itemCount: 1, expiresAt: t0 + 100,
+      parentId: 'p', connectionId: 'c', serviceClass: 'background', itemCount: 1, expiresAt: t0 + 100, computeBudgetMs: 100,
     });
     expect(beforeDeadline.selectNext(t0 + 99).dispatch).not.toBeNull();
 
     const atDeadline = new BrokerQueue(config);
     atDeadline.admit({
-      parentId: 'p', connectionId: 'c', serviceClass: 'background', itemCount: 1, expiresAt: t0 + 100,
+      parentId: 'p', connectionId: 'c', serviceClass: 'background', itemCount: 1, expiresAt: t0 + 100, computeBudgetMs: 100,
     });
     const at = atDeadline.selectNext(t0 + 100);
     expect(at.dispatch).toBeNull();
@@ -491,7 +505,7 @@ describe('CP-063 §9.1 item 18 — the suspend clock', () => {
 
     const pastDeadline = new BrokerQueue(config);
     pastDeadline.admit({
-      parentId: 'p', connectionId: 'c', serviceClass: 'background', itemCount: 1, expiresAt: t0 + 100,
+      parentId: 'p', connectionId: 'c', serviceClass: 'background', itemCount: 1, expiresAt: t0 + 100, computeBudgetMs: 100,
     });
     const past = pastDeadline.selectNext(t0 + 101);
     expect(past.dispatch).toBeNull();
@@ -511,6 +525,7 @@ describe('CP-063 §9.1 item 18 — the suspend clock', () => {
         serviceClass: i % 2 === 0 ? 'foreground' : 'background',
         itemCount: 2,
         expiresAt: t0 + 2_000,
+        computeBudgetMs: 2_000,
       });
     }
     expect(queue.outstandingTotal()).toBe(5);
@@ -652,8 +667,11 @@ describe('§4.9 idle is request-based (item 8, Rev 38)', () => {
   });
 
   test('does NOT exit while a parent is outstanding, however long past the window', async () => {
-    // The mid-dispatch guard. A custody window is 126,000 ms — far longer than any plausible
-    // idle window — so a time-only rule would abandon a long batch the client still awaits.
+    // The mid-dispatch guard. A custody window is `SUPERVISOR_CUSTODY_DEADLINE_MS` — far
+    // longer than any plausible idle window — so a time-only rule would abandon a long batch
+    // the client still awaits. **Named, not numbered**: that constant is derived from
+    // `batchTimeoutMs`, so B5's measurement moved it and a restated figure would have been
+    // stranded here without failing anything (F-2).
     let clock = 1_000_000;
     const accepted = clock;
     let outstanding = 1;

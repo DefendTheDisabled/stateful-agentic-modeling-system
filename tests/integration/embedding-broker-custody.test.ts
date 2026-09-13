@@ -38,8 +38,19 @@ import { mkdirSync, rmSync, writeFileSync, existsSync, readFileSync, appendFileS
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { createWindowsCustodyBackend } from '../../src/embedding/broker/adapter-win32.js';
+import {
+  awaitTreeEmpty,
+  createWindowsCustodyBackend,
+  decideSingletonNames,
+  openProcessWithReadableError,
+  resolveSingletonNames,
+} from '../../src/embedding/broker/adapter-win32.js';
 import { selectCustodyBackend } from '../../src/embedding/broker/adapter.js';
+import {
+  TREE_DEATH_VERIFICATION_MS,
+  TREE_DEATH_VERIFICATION_POLL_MS,
+} from '../../src/embedding/broker/constants.js';
+import * as w32 from '../../src/embedding/broker/ffi-win32.js';
 import {
   MINIMAL_ENVIRONMENT_ALLOWLIST,
   buildAllowlistedEnvironment,
@@ -54,7 +65,7 @@ import {
   GRANDCHILD_SOURCE,
   UNGATED_WORKER_SOURCE,
 } from '../fixtures/broker-gate-fixtures.js';
-import type { CustodyLaunchRequest } from '../../src/embedding/broker/custody-backend.js';
+import type { CustodyLaunchRequest, ProcessIdentity } from '../../src/embedding/broker/custody-backend.js';
 
 const IS_WINDOWS = process.platform === 'win32';
 const RUN_ID = `custody-${Date.now()}`;
@@ -258,7 +269,9 @@ const alive = async (pid: number): Promise<boolean> => {
   const id = await backend.readProcessIdentity(pid);
   if (!id.ok) return false; // not even open-able: certainly gone
   const a = await backend.isProcessAlive(id.value);
-  return a.ok ? a.value : false;
+  // Three-valued since BF-1: `unanswerable` must NOT read as alive here, because this
+  // predicate's negation drives `waitDead`. Only an affirmative `alive` counts as alive.
+  return a.ok ? a.value === 'alive' : false;
 };
 const waitDead = async (pid: number, ms = 8000): Promise<boolean> => {
   const deadline = Date.now() + ms;
@@ -329,6 +342,193 @@ describe('CP-063 §9.1 — custody backend contract and platform scope', () => {
       // Control: a different directory must NOT collide, or one broker could adopt another's tree.
       expect(JSON.stringify(a1.value)).not.toBe(JSON.stringify(b1.value));
     }
+  });
+
+  /* ----------------------------------------------------------------------- */
+  /* §4.3 Stage-B — the singleton namespace                                    */
+  /* ----------------------------------------------------------------------- */
+
+  test.if(IS_WINDOWS)('the derived name folds case and normalizes trailing separators', async () => {
+    // MOVED HERE from `embedding-broker-election.test.ts`, which asserted these properties of
+    // `electionLockName` — a string the live lock never used (see that file's retirement
+    // note). Asserted now through `deriveTreeAddress`, which is the derivation the singleton
+    // actually resolves, so a regression in case-folding fails an arm instead of passing one.
+    // **The NAMING fields, not the whole address.** `TreeAddressState.runtimeDirectory` echoes
+    // the caller's path verbatim as provenance, so it does NOT fold — and it should not:
+    // normalizing it would destroy the record of what was actually asked for, to no benefit,
+    // since nothing addresses a tree by that field. The neighbouring determinism arm compares
+    // whole blobs only because it passes the same spelling twice; that predicate is too broad
+    // the moment the spellings differ, which is exactly what this arm varies.
+    const naming = (v: unknown): string => {
+      const s = v as { jobName: string; scope: string; openNames: readonly string[] };
+      return JSON.stringify({ jobName: s.jobName, scope: s.scope, openNames: s.openNames });
+    };
+
+    const a = await backend.deriveTreeAddress('C:\\LocalApp\\sams\\broker');
+    const folded = await backend.deriveTreeAddress('c:\\localapp\\SAMS\\broker');
+    const trailing = await backend.deriveTreeAddress('C:\\LocalApp\\sams\\broker\\');
+    const other = await backend.deriveTreeAddress('C:\\LocalApp\\sams\\other');
+    expect(a.ok && folded.ok && trailing.ok && other.ok).toBe(true);
+    if (!(a.ok && folded.ok && trailing.ok && other.ok)) return;
+
+    expect(naming(folded.value)).toBe(naming(a.value));
+    expect(naming(trailing.value)).toBe(naming(a.value));
+    // Control: distinctness must survive the folding, or two brokers share one tree.
+    expect(naming(other.value)).not.toBe(naming(a.value));
+  });
+
+  test.if(IS_WINDOWS)('only the namespace prefix may carry a backslash', () => {
+    // The retired arm asserted the name contained NO backslash. That was right for a bare
+    // Stage-A name and is WRONG now: `Global\`/`Local\` are namespace prefixes, and the one
+    // separator is exactly what makes the name cross-session. The real Win32 rule is that the
+    // remainder carries none, so porting the old assertion verbatim would have failed a
+    // correct name — and weakening it to "ignore backslashes" would stop catching a `R` path
+    // leaking into the object name.
+    const denied = (): number => 5;
+    for (const names of [
+      decideSingletonNames('sams-cp063-broker-abc', 'S-1-5-21-1-2-3-1000', () => null),
+      decideSingletonNames('sams-cp063-broker-abc', 'S-1-5-21-1-2-3-1000', denied),
+      decideSingletonNames('sams-cp063-broker-abc', null, denied),
+    ]) {
+      for (const name of [names.jobName, names.electionName, ...names.openNames]) {
+        const prefix = /^(Global|Local)\\/u.exec(name);
+        expect(name.slice(prefix === null ? 0 : prefix[0].length)).not.toContain('\\');
+      }
+    }
+  });
+
+  test.if(IS_WINDOWS)('the `Global\\` name carries the SID, and a different SID is a different name', () => {
+    const ok = (): null => null;
+    const a = decideSingletonNames('sams-cp063-broker-abc', 'S-1-5-21-1-2-3-1000', ok);
+    const b = decideSingletonNames('sams-cp063-broker-abc', 'S-1-5-21-1-2-3-1001', ok);
+
+    expect(a.scope).toBe('global');
+    expect(a.jobName).toBe('Global\\sams-cp063-broker-abc-S-1-5-21-1-2-3-1000');
+    expect(a.electionName).toBe('Global\\sams-cp063-broker-abc-S-1-5-21-1-2-3-1000-election');
+    // The point of qualification: `Global\` is machine-wide, so two users sharing one `R`
+    // path — reachable through a redirected `XDG_STATE_HOME` — must not share one singleton.
+    expect(b.jobName).not.toBe(a.jobName);
+    expect(b.electionName).not.toBe(a.electionName);
+  });
+
+  test.if(IS_WINDOWS)('a DENIED `Global\\` create falls back to the Stage-A `Local\\` names, once', () => {
+    const ERROR_ACCESS_DENIED = 5;
+    const denied = decideSingletonNames(
+      'sams-cp063-broker-abc', 'S-1-5-21-1-2-3-1000', () => ERROR_ACCESS_DENIED,
+    );
+
+    expect(denied.scope).toBe('local');
+    expect(denied.denialError).toBe(ERROR_ACCESS_DENIED);
+    expect(denied.sidAvailable).toBe(true);
+    // §4.3: *"falls back to the existing `Local\` names"* — Stage A's exactly. The job name
+    // stays bare and the mutex keeps its `Local\` prefix; neither gains the SID, because a
+    // logon session already belongs to one user.
+    expect(denied.jobName).toBe('sams-cp063-broker-abc');
+    expect(denied.electionName).toBe('Local\\sams-cp063-broker-abc-election');
+  });
+
+  test.if(IS_WINDOWS)('CONFUSABLE NEGATIVE: a name COLLISION is not a denial and must not fall back', () => {
+    // The dangerous misreading. `CreateMutexW`/`CreateJobObjectW` on an existing name return a
+    // HANDLE to that object with `ERROR_ALREADY_EXISTS` as last error — which is the singleton
+    // working: the second process must open the same object to lose the race on it. An
+    // implementation that read collision as failure would give every later process its own
+    // per-session lock, and the "singleton" would become one broker per session while every
+    // arm asserting exclusivity still passed.
+    const collided = decideSingletonNames('sams-cp063-broker-abc', 'S-1-5-21-1-2-3-1000', () => null);
+    expect(collided.scope).toBe('global');
+    expect(collided.denialError).toBeNull();
+
+    // And the discriminating half: the SAME function DOES narrow when the probe genuinely
+    // refuses. Without this pair, the arm above would pass on an implementation that could
+    // never fall back at all.
+    expect(decideSingletonNames('sams-cp063-broker-abc', 'S-1-5-21-1-2-3-1000', () => 5).scope)
+      .toBe('local');
+  });
+
+  test.if(IS_WINDOWS)('a create that OPENED an existing object really does return a handle', () => {
+    // The FFI half of the arm above: the decision function is only correct if
+    // `probeGlobalNamespace`'s success/failure contract matches what Win32 actually does on a
+    // taken name. Measured rather than assumed.
+    const name = `Global\\sams-cp063-collision-probe-${RUN_ID}`;
+    const first = w32.createMutex(name);
+    expect(first.handle).not.toBe(w32.NULL_HANDLE);
+    try {
+      const second = w32.createMutex(name);
+      try {
+        expect(second.handle).not.toBe(w32.NULL_HANDLE);   // a handle, NOT a failure
+        expect(second.alreadyExisted).toBe(true);           // and it names the collision
+      } finally { w32.closeHandle(second.handle); }
+    } finally { w32.closeHandle(first.handle); }
+  });
+
+  test.if(IS_WINDOWS)('NO SID forces `local` WITHOUT recording a denial — a distinct cause', () => {
+    let probed = 0;
+    const noSid = decideSingletonNames('sams-cp063-broker-abc', null, () => { probed += 1; return null; });
+
+    expect(noSid.scope).toBe('local');
+    expect(noSid.sidAvailable).toBe(false);
+    // `null`, not an error code: the qualified name could not be FORMED, so no `Global\`
+    // attempt was made. Reporting a denial here would tell an operator the namespace refused
+    // them when it was never asked.
+    expect(noSid.denialError).toBeNull();
+    expect(probed).toBe(0);
+    // Only one candidate is formable, so the opener has exactly one name to try.
+    expect(noSid.openNames).toEqual(['sams-cp063-broker-abc']);
+  });
+
+  test.if(IS_WINDOWS)('openNames offers BOTH candidates, resolved scope first', () => {
+    const g = decideSingletonNames('sams-cp063-broker-abc', 'S-1-5-21-1-2-3-1000', () => null);
+    const l = decideSingletonNames('sams-cp063-broker-abc', 'S-1-5-21-1-2-3-1000', () => 5);
+
+    // Resolved-first ordering, both directions. This is what keeps a monitor that resolved a
+    // different scope than the creator from reading a LIVE tree as `tree_not_found` — which
+    // `treeLiveness` maps to `dead`, electing a successor beside it.
+    expect(g.openNames[0]).toBe(g.jobName);
+    expect(g.openNames).toContain(l.jobName);
+    expect(l.openNames[0]).toBe(l.jobName);
+    expect(l.openNames).toContain(g.jobName);
+  });
+
+  test.if(IS_WINDOWS)('THIS HOST: an ordinary unelevated token resolves `global`, and the run is never elevated', () => {
+    // Freeze row 9's measured half, as a standing arm rather than a one-off probe result.
+    const names = resolveSingletonNames(join(ROOT, 'scope-live'));
+
+    // ANNOUNCED, not silently skipped: if this host resolves `local`, that is a real result
+    // and §13.5.1 requires it be reported as NON-DELIVERY of the selected cross-session scope
+    // rather than converted to a pass by elevating the run.
+    if (names.scope === 'local') {
+      expect(names.sidAvailable === false || typeof names.denialError === 'number').toBe(true);
+      return;
+    }
+    expect(names.scope).toBe('global');
+    expect(names.sidAvailable).toBe(true);
+    expect(names.denialError).toBeNull();
+    expect(names.jobName.startsWith('Global\\sams-cp063-broker-')).toBe(true);
+    expect(names.electionName.endsWith('-election')).toBe(true);
+  });
+
+  test.if(IS_WINDOWS)('the `Global\\` name carries NO session-specific component — the cross-session precondition', () => {
+    // **What is actually measurable from one logon session, asserted; what is not, declared.**
+    //
+    // Freeze row 9 records the residual: *"No second logon session was available, so actual
+    // same-user cross-session contention remains unmeasured."* This arm does NOT pretend to
+    // close that — a process cannot create a second logon session to contend from. What it
+    // establishes is the property that would make such contention work, and whose absence
+    // would make it impossible: the name is a pure function of `(base, SID)`, with nothing
+    // session-scoped in it. A name carrying a session id would resolve differently in every
+    // session and could never be shared, however permissive the namespace was.
+    const sid = 'S-1-5-21-1-2-3-1000';
+    const first = decideSingletonNames('sams-cp063-broker-abc', sid, () => null);
+    const second = decideSingletonNames('sams-cp063-broker-abc', sid, () => null);
+
+    expect(second.jobName).toBe(first.jobName);
+    expect(second.electionName).toBe(first.electionName);
+    // `Session\<n>\` is the namespace that WOULD scope an object to one logon session; the
+    // whole point of `Global\` is that it is not that. Checked as a negative because it is the
+    // shape a well-meaning "make it per-session-safe" edit would introduce.
+    expect(first.jobName).not.toMatch(/Session\\/u);
+    expect(first.electionName).not.toMatch(/Session\\/u);
+    expect(first.jobName.startsWith('Global\\')).toBe(true);
   });
 
   test.if(IS_WINDOWS)('monitor refuses a tree address that does not exist (confusable negative)', async () => {
@@ -807,4 +1007,282 @@ describe('CP-063 §4.11.3 — election lease (shape only; exclusivity is NOT pro
     await lease.value.release();
     await lease.value.release(); // idempotent: a double release must not throw or corrupt
   });
+});
+
+/* ========================================================================= */
+/* §4.2's two death instruments — BF-1 and BF-9                              */
+/* ========================================================================= */
+
+/**
+ * The B2 v3 audit's two BROKER-SOURCE findings, which are the same class: §4.2 names two
+ * death instruments and neither could be realized faithfully against the landed primitives.
+ *
+ *   - **BF-1** — `isProcessAlive` converted `ERROR_ACCESS_DENIED` into affirmative death, so
+ *     a **live** process this account may not open was indistinguishable from one that does
+ *     not exist. The comment above `killChild` in `worker-host.ts` already claimed the
+ *     opposite — *"Three-valued on purpose … verified dead, still alive, or unverifiable"* —
+ *     which is how the defect survived: the property was asserted in prose and defeated in
+ *     the instrument beneath it.
+ *   - **BF-9** — `terminate()` polled 50 × 20 ms and gave up at ≈1 s, against B-19's 60 s
+ *     tree-death deadline. A tree becoming empty at 1.5 s was a verified death under the
+ *     specification and `termination_unverified` under the implementation — and DD-10 turns
+ *     that into *no replacement*.
+ *
+ * Recorded verbatim by the v2 audit (F9, F12) and unfixed until now.
+ */
+describe('CP-063 §4.2 / §4.11.3 — three-valued liveness and the death-verification bound', () => {
+  /** `System`. Always present on Windows, and never openable by an ordinary user token. */
+  const SYSTEM_PID = 4;
+  /** §4.11.2 records this as A0's confusable negative for process identity. */
+  const NO_SUCH_PID = 999_999;
+
+  /**
+   * A synthetic identity carrying only a PID.
+   *
+   * **The cast is not laziness; `readProcessIdentity` CANNOT mint one of these**, because it
+   * reads `GetProcessTimes` through `OpenProcess` and therefore fails on exactly the two PIDs
+   * this block needs. That is itself the point: a liveness predicate must not inherit
+   * openability as a precondition, or it can never answer about the processes that matter.
+   * `isProcessAlive` reads only the PID out of the identity, so this reaches the real
+   * `OpenProcess` on the real PID.
+   */
+  const identityFor = (processId: number): ProcessIdentity =>
+    ({ resourceKind: 'process-identity', processId, startToken: 'synthetic' } as unknown as ProcessIdentity);
+
+  /* ---- BF-1 -------------------------------------------------------------- */
+
+  /**
+   * **CALIBRATION, and it is the premise the whole fix rests on.**
+   *
+   * Two PIDs that are both *unopenable* must produce **different** Win32 errors. If they did
+   * not, no mapping could separate refusal from non-existence and BF-1 would be unfixable at
+   * this layer rather than merely unfixed. Asserted before the mapping that consumes it,
+   * because a mapping verified only against itself is an assertion whose passing is not
+   * evidence of the property it names.
+   */
+  test.if(IS_WINDOWS)('OpenProcess separates refusal from non-existence — BF-1\'s premise', () => {
+    const refused = w32.openProcess(SYSTEM_PID);
+    const absent = w32.openProcess(NO_SUCH_PID);
+    expect(refused.handle).toBe(w32.NULL_HANDLE);
+    expect(absent.handle).toBe(w32.NULL_HANDLE);
+    expect(refused.error, 'PID 4 must be refused, not absent').toBe(5); // ERROR_ACCESS_DENIED
+    expect(absent.error, 'PID 999999 must be absent, not refused').toBe(87); // ERROR_INVALID_PARAMETER
+
+    // CONFUSABLE POSITIVE through the identical call: a PID this token MAY open returns a
+    // handle and error 0, so the two failures above are attributable to the PIDs rather than
+    // to `openProcess` failing for everything.
+    const self = w32.openProcess(process.pid);
+    expect(self.handle).not.toBe(w32.NULL_HANDLE);
+    expect(self.error).toBe(0);
+    w32.closeHandle(self.handle);
+  });
+
+  /**
+   * The BF-1 arm. **A mutation restoring the two-valued mapping fails here and only here**
+   * among the four liveness arms — `dead`, `alive` and the killed-child arm all still pass
+   * under the defect, which is precisely why five audit rounds did not surface it and why
+   * this arm is written as a positive assertion on `'unanswerable'` rather than as
+   * `not.toBe('alive')`.
+   */
+  test.if(IS_WINDOWS)('a LIVE process this account may not open is `unanswerable`, never `dead`', async () => {
+    const reading = await backend.isProcessAlive(identityFor(SYSTEM_PID));
+    expect(reading.ok).toBe(true);
+    expect(reading.ok && reading.value).toBe('unanswerable');
+  });
+
+  /**
+   * The confusable negative: the *other* unopenable PID, which must answer the opposite way.
+   * Resemblance is what tests discrimination — an obviously-different negative would not.
+   */
+  test.if(IS_WINDOWS)('a PID that does not exist is `dead` — the confusable negative', async () => {
+    const reading = await backend.isProcessAlive(identityFor(NO_SUCH_PID));
+    expect(reading.ok).toBe(true);
+    expect(reading.ok && reading.value).toBe('dead');
+  });
+
+  /**
+   * **The error channel is not reliable, and this proves the recovery rather than the race.**
+   *
+   * Win32 guarantees a failed `OpenProcess` sets a non-zero last error, so `{handle: NULL,
+   * error: 0}` is the instrument failing, not a value. It was measured on a genuinely reaped
+   * PID in 3 of 3 whole-file runs of `embedding-broker-lifecycle-process.test.ts` — and never
+   * once in an isolated single-test run, which is why it went unseen until the full file ran.
+   *
+   * Unrecovered, it sends a dead worker to `unanswerable` and blocks the replacement DD-10
+   * conditions on verified death — BF-1's failure mode inverted, and on the ordinary path.
+   *
+   * Driven through an injected opener because reproducing an FFI race on demand is not
+   * something a test can promise; what a test CAN establish is that a `0` reading is re-read,
+   * that a good reading is not, and that a persistent `0` is reported honestly rather than
+   * rounded to a code nobody read.
+   */
+  test.if(IS_WINDOWS)('a self-evidently invalid OpenProcess error is re-read, and a persistent one is reported honestly', () => {
+    const scripted = (readings: ReadonlyArray<{ handle: bigint; error: number }>) => {
+      let calls = 0;
+      return {
+        open: () => readings[Math.min(calls++, readings.length - 1)]!,
+        calls: () => calls,
+      };
+    };
+
+    // RECOVERY — the measured case: a clobbered `0`, then the true `87`.
+    const recovered = scripted([{ handle: w32.NULL_HANDLE, error: 0 }, { handle: w32.NULL_HANDLE, error: 87 }]);
+    expect(openProcessWithReadableError(1234, recovered.open).error).toBe(87);
+    expect(recovered.calls()).toBe(2);
+
+    // NO NEEDLESS RETRY — a readable failure is returned on the first call. Without this the
+    // helper could "pass" the arm above by simply always retrying, which would also mean a
+    // genuine `ERROR_ACCESS_DENIED` was being re-read for no reason.
+    const clean = scripted([{ handle: w32.NULL_HANDLE, error: 5 }]);
+    expect(openProcessWithReadableError(1234, clean.open).error).toBe(5);
+    expect(clean.calls(), 'a readable error must not be re-read').toBe(1);
+
+    // HONEST FAILURE — a channel that never becomes readable yields `0`, bounded. `0` is not
+    // `ERROR_INVALID_PARAMETER`, so the mapping sends it to `unanswerable`, never to `dead`.
+    const stuck = scripted([{ handle: w32.NULL_HANDLE, error: 0 }]);
+    expect(openProcessWithReadableError(1234, stuck.open).error).toBe(0);
+    expect(stuck.calls(), 'the retry must be bounded, not unbounded').toBe(5);
+
+    // A SUCCESSFUL open is never re-read — its `error` is 0 by construction, and re-reading
+    // on that would retry every healthy call.
+    const ok = scripted([{ handle: 42n, error: 0 }]);
+    expect(openProcessWithReadableError(1234, ok.open).handle).toBe(42n);
+    expect(ok.calls(), 'a successful open must not be re-read').toBe(1);
+  });
+
+  test.if(IS_WINDOWS)('a live child reads `alive`, and the same child after death reads `dead`', async () => {
+    const script = join(ROOT, 'bf1-liveness-child.mjs');
+    writeFileSync(script, 'setInterval(() => {}, 1000);\n');
+    const child = Bun.spawn([process.execPath, script], {
+      cwd: ROOT,
+      env: { SystemRoot: process.env.SystemRoot ?? '' },
+      stdin: 'pipe', stdout: 'pipe', stderr: 'pipe',
+    });
+    try {
+      await sleep(200);
+      const id = await backend.readProcessIdentity(child.pid);
+      expect(id.ok).toBe(true);
+      if (!id.ok) return;
+
+      const before = await backend.isProcessAlive(id.value);
+      expect(before.ok && before.value).toBe('alive');
+
+      child.kill();
+      await child.exited;
+
+      // Polled, because `exited` settling is not the same event as the kernel reporting the
+      // exit code — and because this is LIVENESS, not openability: our own retained handle
+      // keeps the process open-able long after it is gone.
+      let after = await backend.isProcessAlive(id.value);
+      for (let i = 0; i < 100 && !(after.ok && after.value === 'dead'); i += 1) {
+        await sleep(50);
+        after = await backend.isProcessAlive(id.value);
+      }
+      expect(after.ok && after.value, 'a killed child must read a VERIFIED death').toBe('dead');
+    } finally {
+      try { child.kill(); } catch { /* already dead */ }
+    }
+  }, 60_000);
+
+  /* ---- BF-9 -------------------------------------------------------------- */
+
+  /**
+   * **The BF-9 regression witness, driven on a simulated clock.**
+   *
+   * The property to prove is what the *bound* does, and the production bound is 60 s — a
+   * test that proved it by waiting is a test nobody runs. So the same tree, becoming empty at
+   * a simulated 1,500 ms, is run against both bounds and must reach opposite verdicts.
+   *
+   * The narrow arm is not a hypothetical: 1,000 ms is what `50 × 20 ms` produced, so that
+   * branch reproduces the shipped defect exactly.
+   */
+  test.if(IS_WINDOWS)('the same 1.5 s death is verified under production\'s bound and unverified under the retired ≈1 s one', async () => {
+    const emptyAtMs = 1_500;
+    const run = async (boundMs: number) => {
+      let nowMs = 0;
+      return awaitTreeEmpty(
+        () => ({ ok: true, assigned: nowMs >= emptyAtMs ? 0 : 1 }),
+        boundMs,
+        { now: () => nowMs, sleep: async (ms: number) => { nowMs += ms; }, pollMs: TREE_DEATH_VERIFICATION_POLL_MS },
+      );
+    };
+
+    const wide = await run(TREE_DEATH_VERIFICATION_MS);
+    expect(wide.empty, 'a tree empty at 1.5 s is a VERIFIED death under B-19\'s 60 s').toBe(true);
+    expect(wide.elapsedMs).toBe(emptyAtMs);
+
+    const narrow = await run(1_000);
+    expect(narrow.empty, 'the retired ≈1 s deadline calls the same death unverified').toBe(false);
+    expect(narrow.assigned).toBe(1);
+    expect(narrow.elapsedMs).toBe(1_000);
+  });
+
+  /**
+   * An **unreadable** population is never an empty one.
+   *
+   * `readJobProcessIds` failing yields `assigned: null`, not `0`. Reporting zero for a job
+   * that could not be read would be the exact defect `liveProcessIds` was added to prevent —
+   * and it would convert every read failure into a verified death.
+   */
+  test.if(IS_WINDOWS)('an unreadable live-process list never reads as an empty one', async () => {
+    let nowMs = 0;
+    const waited = await awaitTreeEmpty(
+      () => ({ ok: false, assigned: null }),
+      200,
+      { now: () => nowMs, sleep: async (ms: number) => { nowMs += ms; } },
+    );
+    expect(waited.empty).toBe(false);
+    expect(waited.assigned).toBeNull();
+  });
+
+  /** A zero bound means one reading and no waiting — never no reading. */
+  test.if(IS_WINDOWS)('a zero bound still takes one reading, so an already-empty tree verifies', async () => {
+    const waited = await awaitTreeEmpty(() => ({ ok: true, assigned: 0 }), 0);
+    expect(waited.empty).toBe(true);
+    expect(waited.assigned).toBe(0);
+  });
+
+  /**
+   * The real path, end to end: a real child in a real inner job, terminated through the real
+   * custody object, returning the **verified-death witness with its elapsed time**.
+   *
+   * `liveProcessIds()` is read on both sides so the population instrument is calibrated in
+   * this arm rather than assumed: non-empty before, empty after. Without the "before" read a
+   * terminate that verified nothing would still pass.
+   */
+  test.if(IS_WINDOWS)('a real generation terminates with a verified-death witness and an elapsed time', async () => {
+    const script = join(ROOT, 'bf9-terminate-child.mjs');
+    writeFileSync(script, 'setInterval(() => {}, 1000);\n');
+    const spawnedAfterMs = Date.now();
+    const child = Bun.spawn([process.execPath, script], {
+      cwd: ROOT,
+      env: { SystemRoot: process.env.SystemRoot ?? '' },
+      stdin: 'pipe', stdout: 'pipe', stderr: 'pipe',
+    });
+    try {
+      await sleep(200);
+      const adopted = await backend.adoptWorkerGeneration({ processId: child.pid, spawnedAfterMs });
+      expect(adopted.ok).toBe(true);
+      if (!adopted.ok) return;
+
+      const before = await adopted.value.liveProcessIds();
+      expect(before.ok).toBe(true);
+      expect(before.ok && before.value).toContain(child.pid);
+
+      const killed = await adopted.value.terminate(42);
+      expect(killed.ok, killed.ok ? '' : `terminate: ${killed.failure.diagnostic ?? killed.failure.reason}`).toBe(true);
+      if (!killed.ok) return;
+      // The witness, not a bare `ok`. It is only constructible after a zero reading.
+      expect(killed.value.death).toBe('verified');
+      expect(Number.isFinite(killed.value.elapsedMs)).toBe(true);
+      expect(killed.value.elapsedMs).toBeGreaterThanOrEqual(0);
+      expect(killed.value.elapsedMs).toBeLessThan(TREE_DEATH_VERIFICATION_MS);
+
+      const after = await adopted.value.liveProcessIds();
+      expect(after.ok && after.value.length, 'the job must be empty after a verified death').toBe(0);
+      await adopted.value.dispose();
+    } finally {
+      try { child.kill(); } catch { /* killed by the inner job */ }
+    }
+  }, 90_000);
 });

@@ -55,11 +55,17 @@ import type {
   ElectionLease,
   MonitoredTree,
   ProcessIdentity,
+  ProcessLiveness,
   SerializedProcessIdentity,
+  SingletonScope,
+  SingletonScopeFacts,
   SupervisorCustody,
+  TerminationOptions,
+  TerminationOutcome,
   TreeAddress,
   WorkerGenerationCustody,
 } from './custody-backend.js';
+import { TREE_DEATH_VERIFICATION_MS, TREE_DEATH_VERIFICATION_POLL_MS } from './constants.js';
 import * as w32 from './ffi-win32.js';
 import { buildCommandLine, encodeEnvironmentBlock } from './launch.js';
 
@@ -86,7 +92,28 @@ function renderWin32Launch(request: CustodyLaunchRequest): { commandLine: string
 
 interface TreeAddressState {
   resourceKind: 'tree-address';
+  /** The name creation uses — the resolved scope's name, and only that one. */
   jobName: string;
+  /** The namespace {@link jobName} sits in (§4.3 Stage-B). */
+  scope: SingletonScope;
+  /**
+   * The ordered names an **opener** tries, resolved name first.
+   *
+   * Creation picks exactly one name; opening must not, and the asymmetry is deliberate. A
+   * monitor resolving a different scope than the creator would otherwise call
+   * `OpenJobObjectW` on a name nothing ever created, get `tree_not_found`, and
+   * `createCustodyTreeOps.treeLiveness` would map that to **`dead`** — electing a successor
+   * beside a live tree, which is the two-live-model-owners case §4.11.3 exists to prevent.
+   * That is not hypothetical bookkeeping: the DD-10 repair actor's trigger *is* a supervisor
+   * that will not answer health, so the health instrument that would otherwise establish life
+   * (§4.11.5's "either instrument may establish life") is exactly the one that has failed.
+   *
+   * Two processes of one user can resolve differently — an elevated and a filtered token
+   * differ in `SeCreateGlobalPrivilege`, and freeze row 9 measured only same-session,
+   * same-token behaviour. The residual is unmeasured, so the opener pays one extra
+   * `OpenJobObjectW` on the miss path rather than assuming uniform resolution.
+   */
+  openNames: readonly string[];
   runtimeDirectory: string;
 }
 
@@ -164,12 +191,330 @@ function armKillOnClose(job: w32.Win32Handle): { ok: boolean; diagnostic?: strin
   return { ok: true };
 }
 
+/* ------------------------------------------------------------------------- */
+/* Death verification (§4.2, §4.11.1a, DD-10)                                 */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * `OpenProcess` on a PID that no longer exists (§4.11.2: A0's confusable negative, PID
+ * `999999`, was rejected with `lastError 87`).
+ *
+ * **This is the ONLY `OpenProcess` failure that establishes non-existence**, which is why it
+ * is the only one named. Every other error — `ERROR_ACCESS_DENIED` (5) above all — says the
+ * caller was refused, a statement about the caller's rights and not about the process's
+ * liveness; treating "refused" as an enumerated case would just be a second branch producing
+ * the same `unanswerable` the default already produces.
+ *
+ * Declared here rather than imported because `ffi-win32.ts` is outside §7.2b's authorized
+ * Stage-B set and exports no error vocabulary. A Win32 status number is not binding
+ * representation, and it stays module-private, so nothing crosses the public surface the
+ * module header protects.
+ */
+const ERROR_INVALID_PARAMETER = 87;
+
+/** One `OpenProcess` outcome as `ffi-win32.ts` reports it: a handle, or NULL plus an error. */
+interface ProcessOpenAttempt {
+  readonly handle: w32.Win32Handle;
+  readonly error: number;
+}
+
+/**
+ * Attempts allowed while `OpenProcess`'s error channel returns a self-evidently invalid
+ * reading. Five is far above the one re-read that was ever needed in measurement, and the
+ * loop costs a syscall per attempt only on a path that has already failed to open.
+ */
+const OPEN_ERROR_READ_ATTEMPTS = 5;
+
+/**
+ * Open a process, **re-reading when a FAILED open reports error `0`.**
+ *
+ * ## This exists because the error channel is not reliable, which was measured, not assumed
+ *
+ * Win32 guarantees a failed `OpenProcess` sets a non-zero last error, so `{handle: NULL,
+ * error: 0}` is not a value — it is the instrument failing. `ffi-win32.ts` reads
+ * `GetLastError()` as a **separate FFI call** after `OpenProcess`, and under load that
+ * thread-local reading is intermittently clobbered before it is taken.
+ *
+ * **Measured**, running `embedding-broker-lifecycle-process.test.ts` whole: `error: 0` on a
+ * genuinely reaped PID in **3 of 3** runs, and in **3 of 3** a single immediate re-read
+ * returned the true `87`. Isolated single-test runs never reproduced it, which is why it
+ * survived until the full-file run.
+ *
+ * **Why this is worth a helper rather than a shrug.** `isProcessAlive` is the only caller in
+ * this backend that *classifies* on the error value — every other open failure here
+ * (`containsProcess`, `readProcessIdentity`, `verifyRecordedIdentity`, tree assignment) either
+ * ignores the code or puts it in a diagnostic string. So the blast radius is exactly this
+ * mapping, and an unrecovered `0` would send a genuinely dead worker to `unanswerable`,
+ * blocking the replacement DD-10 makes conditional on verified death. That is BF-1's own
+ * failure mode inverted, and it is worse: it fires on the ordinary path rather than a rare one.
+ *
+ * **The honest limit.** If the channel never becomes readable, this returns `error: 0` and the
+ * caller must treat it as *unreadable* — never as absence. The durable fix is to capture
+ * `GetLastError` atomically inside the binding, which is a `ffi-win32.ts` change and therefore
+ * outside §7.2b: it needs a CP revision, not an implementation-time edit.
+ *
+ * `open` is injectable so the recovery is provable without having to reproduce a race.
+ */
+export function openProcessWithReadableError(
+  processId: number,
+  open: (pid: number) => ProcessOpenAttempt = w32.openProcess,
+): ProcessOpenAttempt {
+  let opened = open(processId);
+  for (
+    let attempt = 1;
+    attempt < OPEN_ERROR_READ_ATTEMPTS && opened.handle === w32.NULL_HANDLE && opened.error === 0;
+    attempt += 1
+  ) {
+    opened = open(processId);
+  }
+  return opened;
+}
+
+/** One reading of a job's live-process list, reduced to what death verification needs. */
+interface JobPopulationReading {
+  readonly ok: boolean;
+  readonly assigned: number | null;
+}
+
+/** Injectable clock and sleep, so the 60 s production bound is testable in milliseconds. */
+export interface DeathVerificationClock {
+  readonly now: () => number;
+  readonly sleep: (ms: number) => Promise<void>;
+  /** Defaults to {@link TREE_DEATH_VERIFICATION_POLL_MS}. */
+  readonly pollMs?: number;
+}
+
+/**
+ * Poll a job's live-process list until it reads zero, or until `boundMs` elapses.
+ *
+ * ## Why this is exported, and why exporting it leaks nothing
+ *
+ * The production bound is 60 s (`TREE_DEATH_VERIFICATION_MS`), and the property that must be
+ * proven is *what the bound does* — that a tree becoming empty at 1.5 s is verified under a
+ * 60 s bound and unverified under a 1 s one. A test that proves that by waiting is a test
+ * nobody runs. So the loop takes its clock, and the test drives simulated time.
+ *
+ * `read` hands back `{ok, assigned}` — plain data. **No `Win32Handle`, flag constant or
+ * `bun:ffi` type crosses this signature**, so the module header's representation prohibition
+ * and the §1.3a Node-API substitution seam both hold.
+ *
+ * ## Two properties the shape encodes
+ *
+ * **The list is read before the bound is consulted**, so `boundMs = 0` means one reading and
+ * no waiting rather than no reading — a zero bound must still be able to observe an
+ * already-empty tree.
+ *
+ * **An unreadable list is never reported as an empty one.** `readJobProcessIds` failing
+ * yields `assigned: null`, which is not `0`, so the caller fails `termination_unverified`.
+ * Reporting zero for a job that could not be read would be an assertion whose passing is not
+ * evidence of the property it names — the same defect `liveProcessIds` was added to prevent.
+ */
+export async function awaitTreeEmpty(
+  read: () => JobPopulationReading,
+  boundMs: number,
+  clock: DeathVerificationClock = { now: Date.now, sleep },
+): Promise<{ readonly empty: boolean; readonly assigned: number | null; readonly elapsedMs: number }> {
+  const pollMs = clock.pollMs ?? TREE_DEATH_VERIFICATION_POLL_MS;
+  const startedAt = clock.now();
+  let assigned: number | null = null;
+  for (;;) {
+    const list = read();
+    assigned = list.ok ? list.assigned : null;
+    if (assigned === 0) return { empty: true, assigned: 0, elapsedMs: clock.now() - startedAt };
+    if (clock.now() - startedAt >= boundMs) break;
+    await clock.sleep(pollMs);
+  }
+  return { empty: false, assigned, elapsedMs: clock.now() - startedAt };
+}
+
 /** Job-object names may not contain a backslash, so the runtime directory is hashed
- *  rather than embedded. Deterministic, so any client derives the same name. */
-async function jobNameFor(runtimeDirectory: string): Promise<string> {
+ *  rather than embedded. Deterministic, so any client derives the same name.
+ *
+ *  This is the **base** identity only. Since Stage B the namespace prefix and SID
+ *  qualification are added by {@link resolveSingletonNames}, which is the sole naming
+ *  authority for both the election mutex and the outer job (§4.11.5: *"the seam carries `R`,
+ *  never a second lock name, so the adapter remains the sole naming authority"*). */
+function jobNameFor(runtimeDirectory: string): string {
   const normalized = runtimeDirectory.replace(/[\\/]+$/, '').toLowerCase();
   const digest = new Bun.CryptoHasher('sha256').update(normalized).digest('hex');
   return `sams-cp063-broker-${digest.slice(0, 32)}`;
+}
+
+/* ------------------------------------------------------------------------- */
+/* §4.3 Stage-B — the singleton namespace, resolved once                      */
+/* ------------------------------------------------------------------------- */
+
+/** Everything derived from one `R`. One derivation, one home. */
+export interface SingletonNames extends SingletonScopeFacts {
+  /** What creation uses. */
+  readonly jobName: string;
+  /** What `acquireElectionLease` creates. */
+  readonly electionName: string;
+  /** What an opener tries, in order. See {@link TreeAddressState.openNames}. */
+  readonly openNames: readonly string[];
+}
+
+/**
+ * The `Local\` names are Stage A's, **unchanged and unqualified**.
+ *
+ * §4.3 says the fallback uses *"the existing `Local\` names"*, and that is taken literally:
+ * the job name stays bare (an unprefixed kernel-object name already resolves in the caller's
+ * session namespace, which is what made Stage A session-local), and the mutex keeps its
+ * explicit `Local\` prefix. Adding the SID here would buy nothing — a logon session belongs
+ * to exactly one user — while changing the fallback path's observable behaviour, which is the
+ * one path that must remain exactly what Stage A proved.
+ */
+function localNames(base: string): { jobName: string; electionName: string } {
+  return { jobName: base, electionName: `Local\\${base}-election` };
+}
+
+/** The `Global\` names carry the SID, because that namespace is machine-wide. */
+function globalNames(base: string, sid: string): { jobName: string; electionName: string } {
+  return { jobName: `Global\\${base}-${sid}`, electionName: `Global\\${base}-${sid}-election` };
+}
+
+/**
+ * Can this process create named objects in `Global\`, and does the mutex agree with the job?
+ *
+ * **Both object types are probed, and that is not belt-and-braces.** The election mutex and
+ * the outer job MUST end up in the same namespace: they are two halves of one singleton, and
+ * a design that took the lock in `Global\` while addressing the tree in the session namespace
+ * would serialize electors correctly and then repair the wrong tree. Probing one object type
+ * and concluding for the other would be an assertion whose passing is not evidence of the
+ * property it names — so both are asked, and either refusal narrows both.
+ *
+ * The probe **creates and immediately closes**; it never waits on the mutex, so it cannot
+ * acquire the lease or disturb a holder. Creating a name that already exists returns a handle
+ * to the existing object (`ERROR_ALREADY_EXISTS` as last error) — which is the singleton
+ * working, not a failure, and is deliberately **not** a fallback trigger. Only a NULL handle
+ * is.
+ */
+function probeGlobalNamespace(names: { jobName: string; electionName: string }): number | null {
+  const mutex = w32.createMutex(names.electionName);
+  if (mutex.handle === w32.NULL_HANDLE) return w32.lastError() || -1;
+  w32.closeHandle(mutex.handle);
+
+  const job = w32.createNamedJob(names.jobName);
+  if (job.handle === w32.NULL_HANDLE) return job.error || -1;
+  w32.closeHandle(job.handle);
+
+  return null;
+}
+
+/**
+ * Open the outer job under the first of `names` that exists.
+ *
+ * One home for the open-side fallback rule, for the same reason {@link resolveSingletonNames}
+ * is one home for the naming rule: two copies of a fallback are two chances for one of them
+ * to stop matching the other. Reports the LAST failure's error, so a total miss is still
+ * attributable rather than reported as a bare absence.
+ */
+function openJobByAnyName(names: readonly string[]): { handle: w32.Win32Handle; error: number } {
+  let error = 0;
+  for (const name of names) {
+    const attempt = w32.openJobByName(name);
+    if (attempt.handle !== w32.NULL_HANDLE) return attempt;
+    error = attempt.error;
+  }
+  return { handle: w32.NULL_HANDLE, error };
+}
+
+/** One resolution per `R` per process. The probe is a syscall pair, not a policy. */
+const scopeCache = new Map<string, SingletonNames>();
+
+/**
+ * §4.3 Stage-B: resolve which namespace this process's singleton objects live in, and name
+ * them.
+ *
+ * **Every consumer goes through here** — `deriveTreeAddress`, `spawnCustodiedSupervisor`,
+ * `openTreeByAddress`, `containsProcess` and `acquireElectionLease`. Before Stage B the
+ * election mutex derived its own `Local\` name at the acquire site while the job derived a
+ * bare one at the address site, and `election.ts` carried a *third*, divergent rule that
+ * nothing called. Two live derivations of one singleton is the fork §4.3 forbids arriving
+ * through the path that looks like correct wiring, so there is now one.
+ *
+ * Never throws and never fails: `local` is always available, so a denial narrows the scope
+ * rather than stopping the broker. That is §4.3's requirement — *"it does not fail startup,
+ * but evidence reports non-delivery of the selected cross-session scope."*
+ */
+/**
+ * The scope DECISION, separated from the syscalls that inform it.
+ *
+ * Split for the reason `client.ts` split `mapElectionOutcome` out of `runElection`: *"what is
+ * decidable without a platform becomes a pure function, so each branch is drivable directly
+ * instead of only through a path that needs FFI to reach."* Three of this function's four
+ * outcomes — no SID, denial, and the confusable no-fallback case — cannot be produced on a
+ * host where `Global\` simply works, so testing them through {@link resolveSingletonNames}
+ * would mean asserting only the branch this machine happens to take.
+ *
+ * `probe` returns the refusing last-error, or `null` for success. **A non-null return is the
+ * only fallback trigger.** `probeGlobalNamespace` deliberately reports success for a create
+ * that opened an existing object (`ERROR_ALREADY_EXISTS`), because that is the singleton
+ * working: the second process must open the same object to lose the race on it. A design that
+ * read collision as failure would hand every subsequent process its own `Local\` lock, and
+ * the "singleton" would be one broker per session — the exact fork §4.3 forbids, produced by
+ * the safety check meant to prevent it.
+ */
+export function decideSingletonNames(
+  base: string,
+  sid: string | null,
+  probe: (names: { jobName: string; electionName: string }) => number | null,
+): SingletonNames {
+  const local = localNames(base);
+
+  if (sid === null) {
+    // No SID, no qualified name — the `Global\` name cannot even be formed, so no attempt is
+    // made. A distinct cause from a namespace refusal, and it must not be reported as one:
+    // `denialError` stays null so a reader cannot mistake it for an attempt that was denied.
+    return {
+      ...local, scope: 'local', denialError: null, sidAvailable: false,
+      openNames: [local.jobName],
+    };
+  }
+
+  const global = globalNames(base, sid);
+  const denial = probe(global);
+  return denial === null
+    ? {
+      ...global, scope: 'global', denialError: null, sidAvailable: true,
+      openNames: [global.jobName, local.jobName],
+    }
+    : {
+      ...local, scope: 'local', denialError: denial, sidAvailable: true,
+      openNames: [local.jobName, global.jobName],
+    };
+}
+
+export function resolveSingletonNames(runtimeDirectory: string): SingletonNames {
+  const base = jobNameFor(runtimeDirectory);
+  const cached = scopeCache.get(base);
+  if (cached !== undefined) return cached;
+
+  const looked = w32.currentUserSid();
+  const resolved = decideSingletonNames(
+    base,
+    looked.ok ? looked.sid : null,
+    probeGlobalNamespace,
+  );
+
+  scopeCache.set(base, resolved);
+  return resolved;
+}
+
+/** The scope facts alone, for the elector's diagnostics record and for evidence. */
+export function resolveSingletonScope(runtimeDirectory: string): SingletonScopeFacts {
+  const { scope, denialError, sidAvailable } = resolveSingletonNames(runtimeDirectory);
+  return { scope, denialError, sidAvailable };
+}
+
+/**
+ * **TEST SEAM.** Discard the per-process resolution so an arm can drive a different one.
+ *
+ * The cache exists so the probe costs two syscalls per process rather than per call; it is
+ * also what would make a fallback arm invisible to a later arm in the same process.
+ */
+export function resetSingletonScopeCache(): void {
+  scopeCache.clear();
 }
 
 /* ------------------------------------------------------------------------- */
@@ -192,8 +537,14 @@ export function createWindowsCustodyBackend(): CustodyBackend {
     },
 
     async deriveTreeAddress(runtimeDirectory: string): Promise<CustodyResult<TreeAddress>> {
-      const jobName = await jobNameFor(runtimeDirectory);
-      return succeed(opaque<TreeAddress>({ resourceKind: 'tree-address', jobName, runtimeDirectory } satisfies TreeAddressState));
+      const names = resolveSingletonNames(runtimeDirectory);
+      return succeed(opaque<TreeAddress>({
+        resourceKind: 'tree-address',
+        jobName: names.jobName,
+        scope: names.scope,
+        openNames: names.openNames,
+        runtimeDirectory,
+      } satisfies TreeAddressState));
     },
 
     /**
@@ -413,7 +764,7 @@ export function createWindowsCustodyBackend(): CustodyBackend {
       const custody = {
         worker: opaque<ProcessIdentity>({ resourceKind: 'process-identity', processId: workerPid, startToken: token.token } satisfies ProcessIdentityState),
         ownership: VERIFIED_OWNERSHIP,
-        async terminate(exitCode: number): Promise<CustodyResult<void>> {
+        async terminate(exitCode: number, options?: TerminationOptions): Promise<CustodyResult<TerminationOutcome>> {
           if (st.spent) return fail('termination_unverified', 'custody object already spent');
           const killed = w32.terminateJob(st.innerJob, exitCode);
           if (!killed.ok) return fail('termination_unverified', `TerminateJobObject (${killed.error})`);
@@ -421,18 +772,36 @@ export function createWindowsCustodyBackend(): CustodyBackend {
           // Verify EVERY descendant dead, not just the direct child. The job's live
           // process-ID list is a statement about the whole subtree; the child's own handle
           // would only speak for the child (DD-10).
-          let assigned: number | null = null;
-          for (let i = 0; i < 50; i += 1) {
-            const list = w32.readJobProcessIds(st.innerJob);
-            assigned = list.assigned;
-            if (list.ok && list.assigned === 0) break;
-            await sleep(20);
-          }
-          if (assigned !== 0) {
-            return fail('termination_unverified', `job still reports ${assigned ?? 'unknown'} live process(es)`);
+          //
+          // **The bound is a parameter with a cited production default** (§4.11.1a; see
+          // `TREE_DEATH_VERIFICATION_MS`). It used to be `50 × 20 ms` — an uncited ≈1 s
+          // deadline against a specification that requires a verdict, under which a tree
+          // becoming empty at 1.5 s was reported `termination_unverified` and DD-10 then
+          // forbade the replacement that death had earned.
+          const waited = await awaitTreeEmpty(
+            () => w32.readJobProcessIds(st.innerJob),
+            options?.deathVerificationMs ?? TREE_DEATH_VERIFICATION_MS,
+          );
+          if (!waited.empty) {
+            return fail(
+              'termination_unverified',
+              `job still reports ${waited.assigned ?? 'unknown'} live process(es) after ${waited.elapsedMs} ms`,
+            );
           }
           st.spent = true;
-          return succeed(undefined as void);
+          return succeed<TerminationOutcome>({ death: 'verified', elapsedMs: waited.elapsedMs });
+        },
+        async liveProcessIds(): Promise<CustodyResult<readonly number[]>> {
+          // Deliberately NOT gated on `st.spent`: the question this answers is asked AFTER a
+          // death, including one this custody object caused. It IS gated on the handle still
+          // being open, because a closed handle cannot distinguish "empty" from "unreadable",
+          // and zero-for-unreadable is the exact failure this accessor exists to prevent.
+          if (st.innerJob === w32.NULL_HANDLE) return fail('tree_not_found', 'inner job handle is closed');
+          const list = w32.readJobProcessIds(st.innerJob);
+          if (!list.ok || list.assigned === null) {
+            return fail('tree_not_found', `QueryInformationJobObject (${list.error})`);
+          }
+          return succeed<readonly number[]>(list.pids.slice(0, list.assigned));
         },
         async dispose(): Promise<void> {
           // No thread handle to close: an adopted process was never suspended, so none was
@@ -440,6 +809,11 @@ export function createWindowsCustodyBackend(): CustodyBackend {
           // kill-on-close, so it is closed LAST, after the process handle it governs.
           w32.closeHandle(st.processHandle);
           w32.closeHandle(st.innerJob);
+          // NULL the handles after closing so a later read cannot use a closed handle. Without
+          // this, `liveProcessIds` and `containsProcess` would query a stale handle value and
+          // could report a result about whatever the OS had since put at that slot.
+          st.processHandle = w32.NULL_HANDLE;
+          st.innerJob = w32.NULL_HANDLE;
           st.spent = true;
         },
       };
@@ -448,25 +822,33 @@ export function createWindowsCustodyBackend(): CustodyBackend {
     },
 
     async openTreeByAddress(address: TreeAddress): Promise<CustodyResult<MonitoredTree>> {
-      const { jobName } = stateOf<TreeAddressState>(address);
-      const opened = w32.openJobByName(jobName);
+      const { openNames } = stateOf<TreeAddressState>(address);
+      // Every formable name, resolved scope first (see `TreeAddressState.openNames`). A miss
+      // costs one extra `OpenJobObjectW`; assuming uniform resolution across processes costs
+      // a live tree read as dead.
+      const opened = openJobByAnyName(openNames);
       if (opened.handle === w32.NULL_HANDLE) {
         return fail('tree_not_found', `OpenJobObjectW (${opened.error})`);
       }
       const job = opened.handle;
       return succeed<MonitoredTree>({
-        async terminate(exitCode: number): Promise<CustodyResult<void>> {
+        async terminate(exitCode: number, options?: TerminationOptions): Promise<CustodyResult<TerminationOutcome>> {
           const killed = w32.terminateJob(job, exitCode);
           if (!killed.ok) return fail('termination_unverified', `TerminateJobObject (${killed.error})`);
-          let assigned: number | null = null;
-          for (let i = 0; i < 50; i += 1) {
-            const list = w32.readJobProcessIds(job);
-            assigned = list.assigned;
-            if (list.ok && list.assigned === 0) break;
-            await sleep(20);
+          // Same bound as the inner-job path, and the stakes are higher: this is the DD-10
+          // repair actor's termination, taken under the election lease, and an unverified
+          // result is §4.11.3's `repair_incomplete` with NO successor started.
+          const waited = await awaitTreeEmpty(
+            () => w32.readJobProcessIds(job),
+            options?.deathVerificationMs ?? TREE_DEATH_VERIFICATION_MS,
+          );
+          if (!waited.empty) {
+            return fail(
+              'termination_unverified',
+              `tree still reports ${waited.assigned ?? 'unknown'} live process(es) after ${waited.elapsedMs} ms`,
+            );
           }
-          if (assigned !== 0) return fail('termination_unverified', `tree still reports ${assigned ?? 'unknown'} live process(es)`);
-          return succeed(undefined as void);
+          return succeed<TerminationOutcome>({ death: 'verified', elapsedMs: waited.elapsedMs });
         },
         async dispose(): Promise<void> {
           w32.closeHandle(job);
@@ -489,8 +871,11 @@ export function createWindowsCustodyBackend(): CustodyBackend {
 
       if (asWorker) {
         job = asWorker.innerJob;
-      } else if (asAddress.resourceKind === 'tree-address' && asAddress.jobName) {
-        const opened = w32.openJobByName(asAddress.jobName);
+      } else if (asAddress.resourceKind === 'tree-address' && asAddress.openNames) {
+        // Same open-side fallback as `openTreeByAddress`, through the same helper: a
+        // membership question answered against a name nobody created is `tree_not_found`,
+        // which a caller cannot distinguish from "this process is not in the tree."
+        const opened = openJobByAnyName(asAddress.openNames);
         if (opened.handle === w32.NULL_HANDLE) {
           w32.closeHandle(proc.handle);
           return fail('tree_not_found', `OpenJobObjectW (${opened.error})`);
@@ -521,20 +906,64 @@ export function createWindowsCustodyBackend(): CustodyBackend {
     },
 
     /**
-     * Liveness, NOT openability.
+     * Liveness, NOT openability — and **three-valued**, because "the OS refused to answer"
+     * is not an answer of "no" (§4.11.3 step 1).
      *
      * `OpenProcess` keeps succeeding on a terminated process while any handle to it
      * survives, and `GetProcessTimes` keeps answering — so identity-readability reports a
      * killed worker as alive. `WaitForSingleObject` + `GetExitCodeProcess`, cross-checked
      * against each other as A0 did on every reading, is what actually discriminates.
+     *
+     * ## Why this does not call `livenessByPid`, which is the obvious helper
+     *
+     * `livenessByPid` opens the PID and, on failure, returns `pid-does-not-exist` while
+     * **discarding the `OpenProcess` error**. Measured on three arms: a readable live process
+     * → `openError 0`; **PID 4 (`System`) → `openError 5` (`ERROR_ACCESS_DENIED`)**; PID
+     * 999999 → `openError 87` (`ERROR_INVALID_PARAMETER`). The last two are indistinguishable
+     * once the error is dropped, so the boolean form reported a **live, unopenable process as
+     * verified dead** — and `worker-host.ts`'s `killChild` then emitted `worker_terminated`
+     * about a worker it had merely been denied a handle to.
+     *
+     * `ffi-win32.ts` is outside §7.2b, so the fix is composed **here** from primitives it
+     * already exports — `openProcess` (which does return the error) and `livenessByHandle`.
+     * No FFI edit and no new bound symbol; the premise §7.2b relies on is undisturbed.
+     *
+     * ## The mapping, and what each arm is evidence of
+     *
+     * - open fails with `ERROR_INVALID_PARAMETER` → **`dead`**. Established non-existence:
+     *   §4.11.2 records this as A0's confusable negative for exactly this question.
+     * - open fails any other way (`ERROR_ACCESS_DENIED` above all) → **`unanswerable`**.
+     * - open succeeds, the two APIs **disagree** → **`unanswerable`**. A0's cross-check exists
+     *   because a disagreeing reading is untrustworthy; this is also the arm that catches a
+     *   process whose real exit code happens to be `STILL_ACTIVE`.
+     * - open succeeds and the reading is consistent → **`alive`** or **`dead`** (exited, with
+     *   its exit code set — a verified death, not an inference from unopenability).
+     *
+     * There is therefore no `CustodyResult` failure path left on Windows: every question gets
+     * an answer, and one of the answers is "I cannot answer". The wrapper stays because the
+     * contract must also fit a backend that can fail structurally.
      */
-    async isProcessAlive(identity: ProcessIdentity): Promise<CustodyResult<boolean>> {
+    async isProcessAlive(identity: ProcessIdentity): Promise<CustodyResult<ProcessLiveness>> {
       const { processId } = stateOf<ProcessIdentityState>(identity);
-      const liveness = w32.livenessByPid(processId);
-      if (!liveness.consistent) {
-        return fail('termination_unverified', 'WaitForSingleObject and GetExitCodeProcess disagree');
+      const opened = openProcessWithReadableError(processId);
+      if (opened.handle === w32.NULL_HANDLE) {
+        // `ERROR_INVALID_PARAMETER` is the ONLY code that establishes non-existence. Error `0`
+        // means the channel never became readable and lands here as `unanswerable` by the same
+        // rule that sends `ERROR_ACCESS_DENIED` there: we could not open, and we do not know why.
+        return succeed<ProcessLiveness>(
+          opened.error === ERROR_INVALID_PARAMETER ? 'dead' : 'unanswerable',
+        );
       }
-      return succeed(liveness.state === 'alive');
+      const liveness = w32.livenessByHandle(opened.handle);
+      w32.closeHandle(opened.handle);
+      // Measured transient: a process mid-teardown can report `WaitForSingleObject` unsignalled
+      // while `GetExitCodeProcess` already carries its code (observed `state=exited code=71
+      // consistent=false`). A0's cross-check exists precisely so that reading is not trusted.
+      // Pre-existing behaviour: the boolean form returned a `termination_unverified` FAILURE
+      // here, which every consumer already had to treat as "not a death" — so routing it to
+      // `unanswerable` changes the vocabulary, not the outcome.
+      if (!liveness.consistent) return succeed<ProcessLiveness>('unanswerable');
+      return succeed<ProcessLiveness>(liveness.state === 'alive' ? 'alive' : 'dead');
     },
 
     /**
@@ -558,19 +987,30 @@ export function createWindowsCustodyBackend(): CustodyBackend {
      * permanently while a named mutex survives.
      */
     async acquireElectionLease(runtimeDirectory: string): Promise<CustodyResult<ElectionLease>> {
-      const name = `Local\\${await jobNameFor(runtimeDirectory)}-election`;
-      const created = w32.createMutex(name);
+      // §4.3 Stage-B: the mutex name comes from the ONE resolver, so the lease and the outer
+      // job can never end up in different namespaces (see `probeGlobalNamespace`).
+      const names = resolveSingletonNames(runtimeDirectory);
+      const created = w32.createMutex(names.electionName);
       if (created.handle === w32.NULL_HANDLE) {
+        // **Not a fallback trigger, and this is the confusable case.** A NULL handle here is
+        // a create that failed *after* the namespace was already resolved — narrowing scope
+        // now would hand this caller a second, per-session lock while another process holds
+        // the first, which is two owners rather than one. The resolver is the only place a
+        // namespace decision is made, and it is made once.
         return fail('lease_contended', `CreateMutexW (${created.error})`);
       }
       const waited = w32.waitForSingleObject(created.handle, 0);
       if (waited !== w32.WAIT_OBJECT_0 && waited !== w32.WAIT_ABANDONED) {
+        // Contention is the singleton WORKING. `ERROR_ALREADY_EXISTS` on the create above is
+        // likewise not a failure: it means this process opened the existing object, which is
+        // exactly what must happen for a second contender to lose here.
         w32.closeHandle(created.handle);
         return fail('lease_contended');
       }
       const handle = created.handle;
       let released = false;
       return succeed<ElectionLease>({
+        scope: names.scope,
         // WAIT_ABANDONED is only observable while some process keeps a handle open. A sole
         // holder gets WAIT_OBJECT_0 after a crash and cannot distinguish "I am first" from
         // "the previous holder died mid-transaction" — so this reports 'undetermined'
