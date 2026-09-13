@@ -52,6 +52,33 @@ function combinedOutput(result: ReturnType<typeof Bun.spawnSync>): string {
   return `${decoder.decode(result.stdout)}\n${decoder.decode(result.stderr)}`;
 }
 
+function probePowerShell(executable: string): boolean {
+  const result = Bun.spawnSync({
+    cmd: [executable, '-NoProfile', '-NonInteractive', '-Command', 'exit 0'],
+    stdin: 'ignore',
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  return result.exitCode === 0;
+}
+
+function selectRunnablePowerShell(
+  candidates: readonly (string | null | undefined)[],
+  probe: (executable: string) => boolean = probePowerShell,
+): string | null {
+  const uniqueCandidates = new Set(candidates.filter(
+    (candidate): candidate is string => typeof candidate === 'string' && candidate.length > 0,
+  ));
+  for (const candidate of uniqueCandidates) {
+    try {
+      if (probe(candidate)) return candidate;
+    } catch {
+      // A resolvable but unspawnable alias is not a runnable executable.
+    }
+  }
+  return null;
+}
+
 describe('CP-060 process entrypoints are permanently retired', () => {
   test('Rev11 prepare/apply/verify/rollback fail before plan, run, or result access', () => {
     const root = fixtureRoot('rev11-cli');
@@ -99,7 +126,10 @@ describe('CP-060 process entrypoints are permanently retired', () => {
 });
 
 describe('CP-060 PowerShell launchers are permanently retired', () => {
-  const powerShell = Bun.which('pwsh') ?? Bun.which('powershell');
+  // `??` falls back on ABSENCE, not on unusability: a Microsoft Store PowerShell
+  // resolves fine and then fails uv_spawn with EPERM, so the fallback never fires.
+  // Probe each candidate instead and take the first that actually runs.
+  const powerShell = selectRunnablePowerShell([Bun.which('pwsh'), Bun.which('powershell')]);
 
   test('retirement throw precedes every launcher authority/path operation', () => {
     for (const [path, firstDangerousMarker] of [
