@@ -2427,7 +2427,7 @@ describe('CP-061 canonical-to-staging synchronization contract', () => {
     expect(manager).toBeDefined();
     for (const ref of [manager!.canonical, manager!.staging]) {
       expect(read(localQualifiedPath(ref)).split('\n').filter(line => line.startsWith('model:'))).toEqual([
-        'model: openai/gpt-5.6-terra',
+        'model: openai/gpt-6-sol',
       ]);
     }
 
@@ -2460,9 +2460,9 @@ describe('CP-061 canonical-to-staging synchronization contract', () => {
         // diverge: PRESERVED_FRONTMATTER_FIELDS keeps a user's local model choice across
         // installs. Preservation itself is covered in tests/plugin/installer.test.ts with a
         // synthetic value; these assertions record the shipped recommended default.
-        expect(canonical.split('\n').filter(line => line.startsWith('model:'))).toEqual(['model: openai/gpt-5.6-terra']);
-        expect(staging.split('\n').filter(line => line.startsWith('model:'))).toEqual(['model: openai/gpt-5.6-terra']);
-        expect(deployed.split('\n').filter(line => line.startsWith('model:'))).toEqual(['model: openai/gpt-5.6-terra']);
+        expect(canonical.split('\n').filter(line => line.startsWith('model:'))).toEqual(['model: openai/gpt-6-sol']);
+        expect(staging.split('\n').filter(line => line.startsWith('model:'))).toEqual(['model: openai/gpt-6-sol']);
+        expect(deployed.split('\n').filter(line => line.startsWith('model:'))).toEqual(['model: openai/gpt-6-sol']);
         expect(withoutModel(deployed)).toBe(withoutModel(canonical));
         expect(canonical).toContain('before any markdown preflight, access, or persistence, you MUST load `/fallback-state-update`');
       } else {

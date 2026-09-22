@@ -1,7 +1,7 @@
 ---
 description: SAMS state management agent. Executes governed writes and curates affected state within the request's scope unless the caller narrows that work. Reports reasoning, uncertainty, and results.
 mode: subagent
-model: openai/gpt-5.6-terra
+model: openai/gpt-6-sol
 variant: high
 temperature: 0.3
 permission:

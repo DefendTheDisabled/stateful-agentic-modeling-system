@@ -146,8 +146,8 @@ describe('CP-068 T-11 propagation manifest parity', () => {
     // diverge whenever a user sets a local model, which is the point of preserving it. The
     // preservation mechanism is covered in tests/plugin/installer.test.ts against a synthetic
     // value, so it does not depend on these two staying equal or staying different.
-    expect(read(ASSETS[2]!.source!)).toContain('model: openai/gpt-5.6-terra');
-    expect(read(ASSETS[2]!.deployed!)).toContain('model: openai/gpt-5.6-terra');
+    expect(read(ASSETS[2]!.source!)).toContain('model: openai/gpt-6-sol');
+    expect(read(ASSETS[2]!.deployed!)).toContain('model: openai/gpt-6-sol');
 
     // CP-stm-074 C5d: `body()` strips frontmatter, so the loop above is blind to the
     // caller-facing `description`. A deployed file with the correct body and a stale

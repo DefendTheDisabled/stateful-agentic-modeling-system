@@ -109,9 +109,9 @@ describe('CP-060 post-success active-skill cleanup', () => {
     // ordinary case (canonical default == what is deployed), not a loss of coverage.
     expect(withoutModelLine(copies[1]!)).toBe(withoutModelLine(copies[0]!));
     expect(withoutModelLine(copies[2]!)).toBe(withoutModelLine(copies[0]!));
-    expect(copies[0]).toContain('model: openai/gpt-5.6-terra');
-    expect(copies[1]).toContain('model: openai/gpt-5.6-terra');
-    expect(copies[2]).toContain('model: openai/gpt-5.6-terra');
+    expect(copies[0]).toContain('model: openai/gpt-6-sol');
+    expect(copies[1]).toContain('model: openai/gpt-6-sol');
+    expect(copies[2]).toContain('model: openai/gpt-6-sol');
     for (const content of copies) {
       // CP-068 C-13 / change 6: the CP-060 cutover subsection is gone; only the two
       // action-level routing clauses survive, and they are a SS5 single-home guard.
