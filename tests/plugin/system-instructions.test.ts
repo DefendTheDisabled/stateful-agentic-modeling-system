@@ -449,9 +449,9 @@ describe('buildInstructions', () => {
     expect(result).not.toContain('SAMS Setup Required');
   });
 
-  // CP-070 A-01/A-11: the Base layer must state the real marker/ICM boundary.
-  // SAMS owns what it pushes (message text, outside <manageable-outputs>); the agent
-  // owns what it pulls (ordinary tool outputs judged by value to the work ahead).
+  // CP-070 A-01/A-11, as corrected by CP-stm-075 C05: the Base layer states the real
+  // marker/ICM boundary. SAMS owns what it pushes (message text, not tool outputs); the
+  // agent owns what it pulls (ordinary tool outputs judged by value to the work ahead).
   test('CP-070 A-01: Base layer states the true marker/ICM boundary', () => {
     const config: StateUpdateAgentsConfig = { kind: 'primary' };
     const base = buildInstructions('Associate-Gemini', config, defaultExcluded);
@@ -463,22 +463,22 @@ describe('buildInstructions', () => {
     expect(base).toContain('sams_search');
     expect(base).toContain('sams_get_state');
 
-    // Both injected surfaces are named as message text rather than tool outputs, and
-    // are absent from the recipient-visible handle for exactly that reason.
-    expect(base).toContain('<manageable-outputs>');
-    expect(base).toContain('as message text, not tool outputs');
-    expect(base).toContain("Neither appears in ICM's `<manageable-outputs>` list");
+    // Both injected surfaces are named as message text rather than tool outputs. The ICM
+    // list handle the old sentence named is stale, so C05 no longer cites it.
+    expect(base).toContain('SAMS supplies `<sams:state>` and `<sams:activation>` as message text, not tool outputs.');
+    expect(base).not.toContain('manageable-outputs');
     expect(base).toContain('neither needs management or preservation from you');
 
-    // Session-start replay/recomputation is distinguished from event-triggered
-    // activation delivery — the old single "re-supplies" claim collapsed the two.
-    expect(base).toContain('Session-start state is replayed or recomputed by SAMS across turns');
-    expect(base).toContain('activation notices are delivered when SAMS emits them');
+    // Session-start replay/recomputation stays distinct from event-triggered activation
+    // delivery — the old single "re-supplies" claim collapsed the two.
+    expect(base).toContain(
+      'SAMS replays or recomputes session-start state under its lifecycle and delivers activation notices when emitted',
+    );
 
     // Pulled results are ordinary tool outputs judged by value, with only the
-    // identified-state re-fetch promise — not search-result reproducibility.
-    expect(base).toContain('are ordinary tool outputs');
-    expect(base).toContain('manage each by its value to the work ahead, not its SAMS origin');
+    // identified-state re-fetch licensing fact — not search-result reproducibility.
+    expect(base).toContain('`sams_search` and `sams_get_state` results are ordinary tool outputs');
+    expect(base).toContain('manage each by its value to the work ahead, not by its SAMS origin');
     expect(base).toContain('identified state can be retrieved again when needed');
 
     // The unrelated State-Manager write-authority sentence carries over byte-exactly.
@@ -688,6 +688,102 @@ describe('buildInstructions', () => {
     expect(composed).not.toContain(REMINDER_REQUEST);
     expect(composed).not.toContain(BUDGETED_NOT_GUARANTEED);
     expect(composed).not.toContain(RETIRED_GUARANTEE);
+  });
+
+  // ─── CP-stm-075 composed-layer contracts (C01/C02/C03/C04/C11/C13) ───
+  // These assert the emitted instruction text and branch selection only; recipient
+  // execution is observed separately after deployment (CP-stm-075 §7.3(b)).
+  const ROLE_GUARD =
+    'Every instruction below to task state-manager applies only to non-state-manager agents. State-manager executes the corresponding governed operation directly and never self-tasks.';
+  const COMPLEX_QUERY_ESCALATION =
+    'For complex database queries (aggregates, joins, lineage traversal, telemetry analysis), task **state-manager** — it reasons about state evolution and has schema expertise via `sams_sql`.';
+  const RETRIEVAL_TRIGGERS =
+    'Search when the task gives a reason to expect relevant state beyond the injection:';
+  const NARROWEST_PULL =
+    'Prefer the narrowest pull (`sams_get_state` for a listed entry, `sams_search` for an area).';
+  const PRE_TASK_LOAD =
+    '**Make sure `/sams-state-update` is loaded** before tasking state-manager; it defines the request contract.';
+  const REQUEST_OUTLINE =
+    'Your request includes state entries to create/update, retrieval ratings for entries SAMS injected or you retrieved, agent assessments for new Session Performance entries, and your director attribution (your session ID, framework role, and agent identity) — concurrent parts of the same workflow.';
+  const RECOVERY_BOUNDARY =
+    "Ordinary state evolution goes through state-manager's governed write tools. Surface state errors you detect and request correction when warranted; state-manager's `sams_sql` maintenance mode is for genuine recovery/correction only, with the user present. `/sams-state-update` supplies the boundary.";
+  const QUALIFIED_MARKDOWN_LINE =
+    '- Do not create markdown state without established `markdown_legacy`, `markdown_emergency`, or caller-explicit `explicit_dual_write` authority; infer neither legacy authority from file presence nor freshness from file absence.';
+
+  const occurrences = (text: string, needle: string): number => text.split(needle).length - 1;
+  /** The nearest Markdown heading (levels 1–3) that precedes `index`. */
+  const headingBefore = (text: string, index: number): string | undefined =>
+    [...text.slice(0, index).matchAll(/^#{1,3} .+$/gmu)].at(-1)?.[0];
+
+  test('CP-stm-075 C01/C11: retrieval escalation appears once, at the end of State Retrieval', () => {
+    const base = buildInstructions('Associate-Gemini', { kind: 'primary' }, defaultExcluded)!;
+
+    expect(base).not.toContain('### Available Tools');
+    expect(occurrences(base, COMPLEX_QUERY_ESCALATION)).toBe(1);
+
+    const escalation = base.indexOf(COMPLEX_QUERY_ESCALATION);
+    expect(headingBefore(base, escalation)).toBe('### State Retrieval');
+
+    // Final order inside State Retrieval: triggers, the C11 paragraph, then the escalation.
+    const triggers = base.indexOf(RETRIEVAL_TRIGGERS);
+    const pull = base.indexOf(NARROWEST_PULL);
+    expect(triggers).toBeGreaterThan(base.indexOf('### State Retrieval'));
+    expect(pull).toBeGreaterThan(triggers);
+    expect(escalation).toBeGreaterThan(pull);
+    expect(base).not.toContain("You don't need exact terms");
+  });
+
+  test('CP-stm-075 C02: composed caller and manager layers carry the role guard once, from Base, before State-update', () => {
+    for (const agent of ['Principal-Opus', 'state-manager']) {
+      const composed = buildInstructions(agent, { kind: 'all' }, defaultExcluded)!;
+      // Both layers are present, so a single guard is not an artefact of a missing layer.
+      expect(composed).toContain('## SAMS — Stateful Agentic Modeling System');
+      expect(composed).toContain('# SAMS State-Update Layer');
+      expect(occurrences(composed, ROLE_GUARD)).toBe(1);
+      expect(composed.indexOf(ROLE_GUARD)).toBeLessThan(composed.indexOf('# SAMS State-Update Layer'));
+      // The distinct Tasking State-Manager instruction is not part of the removed duplicate.
+      expect(composed).toContain('If you are state-manager, execute the governed operations directly; never task yourself.');
+    }
+  });
+
+  test('CP-stm-075 C03/C04: one preparation section points to the skill contract; recovery boundary is default-first', () => {
+    const composed = buildInstructions('Principal-Opus', { kind: 'all' }, defaultExcluded)!;
+
+    expect(occurrences(composed, '## How to Prepare')).toBe(1);
+    expect(composed).not.toContain('## What to Provide to State-Manager');
+    expect(composed).toContain(PRE_TASK_LOAD);
+    expect(composed).toContain(REQUEST_OUTLINE);
+    // The detailed request contract is single-homed in /sams-state-update, not restated here.
+    expect(composed).not.toContain('on_behalf_of_session_id');
+
+    expect(occurrences(composed, '## Maintenance Edit Boundary')).toBe(1);
+    expect(composed).toContain(RECOVERY_BOUNDARY);
+    expect(composed.indexOf(PRE_TASK_LOAD)).toBeLessThan(composed.indexOf(RECOVERY_BOUNDARY));
+    expect(composed.indexOf(RECOVERY_BOUNDARY)).toBeLessThan(composed.indexOf('## Tasking State-Manager'));
+
+    // A Base-only recipient receives neither the preparation section nor the boundary.
+    const baseOnly = buildInstructions('Associate-Gemini', { kind: 'primary' }, defaultExcluded)!;
+    expect(baseOnly).not.toContain('## How to Prepare');
+    expect(baseOnly).not.toContain(RECOVERY_BOUNDARY);
+  });
+
+  test('CP-stm-075 C13: every non-adopted status carries the qualified markdown line between its unchanged neighbours', () => {
+    const statuses: Array<string | null> = ['not_started', 'in_progress', 'opted_out', 'verified', 'malformed', '', null];
+    for (const status of statuses) {
+      for (const agent of ['Principal-Opus', 'state-manager']) {
+        const composed = buildInstructionsRaw(agent, { kind: 'all' }, defaultExcluded, undefined, status)!;
+        expect(composed).toContain('## SAMS Lifecycle Setup / Onboarding');
+        const lines = composed.split('\n');
+        const at = lines.indexOf(QUALIFIED_MARKDOWN_LINE);
+        expect(at).toBeGreaterThan(0);
+        expect(lines[at - 1]).toBe('- Treat explicit SAMS reads as migration/diagnostic evidence only, not authoritative project state.');
+        expect(lines[at + 1]).toBe('- Do not set adopted until the approved migration checks and exclusive neutral-hold closeout are complete.');
+        expect(lines[at + 2]).toBe('- Route any approved lifecycle or state operation through state-manager.');
+      }
+    }
+    // The adopted branch never carries the lifecycle block, and excluded agents receive nothing.
+    expect(buildInstructions('Principal-Opus', { kind: 'all' }, defaultExcluded)).not.toContain(QUALIFIED_MARKDOWN_LINE);
+    expect(buildInstructionsRaw('Associate-Fresh', { kind: 'all' }, defaultExcluded, undefined, 'not_started')).toBeNull();
   });
 });
 

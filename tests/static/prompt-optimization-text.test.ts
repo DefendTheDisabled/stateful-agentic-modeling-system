@@ -1,0 +1,230 @@
+/**
+ * CP-stm-075 T2 — current prompt contracts, discovery, provenance form and propagation.
+ *
+ * Durable coverage for what CP-stm-075 changed and what its trims now rely on:
+ *   - the six skill descriptions, parsed through the OpenCode discovery mirror;
+ *   - the three shared-skill completions (C03a), with the metadata vocabulary checked
+ *     against the enum constants the write tools are built from;
+ *   - the calls and homes the trimmed layers point to;
+ *   - the latest-line-only header form (C14);
+ *   - full-file parity, frontmatter included: eight source/staging assets and the six
+ *     installer-derived deployed skills.
+ * Whole skill bodies are deliberately not frozen here; the exact scoped edits were
+ * verified once, at implementation, by a separate acceptance record.
+ */
+import { existsSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { describe, expect, test } from 'bun:test';
+import matter from 'gray-matter';
+import { parseCp060SkillForOpenCodeDiscovery } from '../../src/migration/agent-identity.js';
+import { EPISTEMIC_STATUSES, SUBJECT_TYPES } from '../../src/types.js';
+
+const STATE_MODEL_ROOT = resolve(import.meta.dir, '../../..');
+const SAMS_ROOT = join(STATE_MODEL_ROOT, 'sams');
+const STAGING_ROOT = join(STATE_MODEL_ROOT, 'sams-opencode-config');
+// Path-derived like the other deployed-tier tests: from the canonical checkout this is the
+// live deployed tier; from a linked worktree it is that worktree's own isolated tier.
+const DEPLOYED_ROOT = resolve(STATE_MODEL_ROOT, '..', 'test-home', 'config', 'opencode');
+
+const text = (path: string): string => readFileSync(path, 'utf8').replace(/\r\n/gu, '\n');
+
+/** Approved current descriptions (CP-stm-075 C07.1–C07.5 and C08), as decoded values. */
+const SKILL_DESCRIPTIONS = {
+  'sams-state-update':
+    'Recognize and synthesize state-worthy understanding for persistence. Load before tasking state-manager, or when state-manager gathers session data for entry.',
+  'sams-schema':
+    'SAMS DDL and SQL patterns. State-manager: load for `sams_sql` investigation, analysis, audit, or registry management.',
+  'state-migration':
+    'Ingest existing state files, bootstrap from session history, or reconcile after fallback. Load for those operations.',
+  'sams-calibrated-sqlite-migration':
+    'MUST load before designing, implementing, reviewing, rehearsing, or executing SAMS/SQLite data migrations, rekeys, backfills, identity corrections, repairs, or coordinated multi-database changes. Minimizes the data objective; distinguishes unique from regenerable state; calibrates backup, verification, and evidence-bound resumable execution.',
+  'sams-backup-restore':
+    'SAMS backup status, recovery procedures, and restores. Load when asked about these; covers metadata queries, filenames, restore prerequisites, and recovery scenarios.',
+  'fallback-state-update':
+    'State-manager: markdown-state protocols for confirmed `markdown_legacy`, `markdown_emergency`, or caller-explicit `explicit_dual_write`. Load after that authority is established, before markdown-state work.',
+} as const;
+type SkillName = keyof typeof SKILL_DESCRIPTIONS;
+const SKILLS = Object.keys(SKILL_DESCRIPTIONS) as SkillName[];
+const SYSTEM_LAYERS = ['base.md', 'state-update.md'] as const;
+
+function skillPath(tier: 'source' | 'staging' | 'deployed', skill: SkillName): string {
+  if (tier === 'source') return join(SAMS_ROOT, 'src', 'templates', 'skills', skill, 'SKILL.md');
+  if (tier === 'staging') return join(STAGING_ROOT, 'skills', skill, 'SKILL.md');
+  return join(DEPLOYED_ROOT, 'skills', skill, 'SKILL.md');
+}
+
+function layerPath(tier: 'source' | 'staging', layer: (typeof SYSTEM_LAYERS)[number]): string {
+  return tier === 'source'
+    ? join(SAMS_ROOT, 'src', 'prompts', 'system-instructions', layer)
+    : join(STAGING_ROOT, 'system-instructions', layer);
+}
+
+describe('CP-stm-075 skill descriptions', () => {
+  test('six descriptions parse to their approved values through the OpenCode discovery mirror', () => {
+    for (const skill of SKILLS) {
+      for (const tier of ['source', 'staging'] as const) {
+        const path = skillPath(tier, skill);
+        const content = readFileSync(path, 'utf8');
+        // The first YAML pass must succeed on its own; the discovery path's sanitize retry
+        // must not be what makes a description parse. An options object bypasses
+        // gray-matter's content-keyed cache, which otherwise returns an earlier failed
+        // parse of the same content without throwing.
+        expect(() => matter(content, {}), path).not.toThrow();
+        const discovered = parseCp060SkillForOpenCodeDiscovery(content, path);
+        expect(discovered.name, path).toBe(skill);
+        expect(discovered.description, path).toBe(SKILL_DESCRIPTIONS[skill]);
+      }
+    }
+  });
+});
+
+describe('CP-stm-075 C03a shared-skill completions', () => {
+  const lines = text(skillPath('source', 'sams-state-update')).split('\n');
+  /** The nearest Markdown heading (levels 1–3) above line `index`. */
+  const headingAbove = (index: number): string | undefined =>
+    lines.slice(0, index).reverse().find(line => /^#{1,3} /u.test(line));
+
+  test('C03a.1: the per-rating line states the useful_score domain', () => {
+    const perRating = lines.filter(line => line.startsWith('Per rating: '));
+    expect(perRating).toHaveLength(1);
+    expect(perRating[0]).toContain('`useful_score` (0.0–1.0)');
+  });
+
+  test('C03a.2: the activation-notice rule sits with the other rated events, before the score table', () => {
+    const item = lines.findIndex(line => line.startsWith('3. **Critical `<sams:activation>` notices**'));
+    const modeOne = lines.findIndex(line => line.startsWith('2. **Mode 1 injected entries**'));
+    const scoreTable = lines.findIndex(line => line.startsWith('| Score | When to use |'));
+    expect(item).toBeGreaterThan(-1);
+    expect(headingAbove(item)).toBe('## Retrieval Ratings');
+    expect(lines.slice(item, item + 3).join('\n')).toBe(
+      '3. **Critical `<sams:activation>` notices** — rate an entry the notice led you to\n' +
+        '   retrieve or materially use, by its actual contribution; a notice you only\n' +
+        '   observed, or a retrieval that did not help, receives no rating.',
+    );
+    expect(modeOne).toBeGreaterThan(-1);
+    expect(item).toBeGreaterThan(modeOne);
+    expect(scoreTable).toBeGreaterThan(item);
+    expect(lines[item - 1]).toBe('');
+    expect(lines[item + 3]).toBe('');
+  });
+
+  test('C03a.3: the metadata vocabulary names exactly the write-tool enum members, after the entry-type table', () => {
+    const vocabulary = lines.filter(line => line.startsWith('Metadata vocabulary:'));
+    expect(vocabulary).toHaveLength(1);
+    const line = vocabulary[0]!;
+    const at = lines.indexOf(line);
+    expect(headingAbove(at)).toBe('## Stage 3: Entry-Type Reasoning');
+    expect(lines[at - 2]).toMatch(/^\| `todo` \|/u);
+    expect(lines[at - 1]).toBe('');
+    expect(lines[at + 1]).toBe('');
+    expect(lines[at + 2]).toBe('### Continuity Layer — Project Status Entries');
+
+    const [epistemicPart, subjectPart] = line.split('`subject_type`');
+    expect(epistemicPart).toContain('`epistemic_status`');
+    expect(subjectPart).toBeDefined();
+    const tokens = (part: string): string[] => [...part.matchAll(/`([a-z_]+)`/gu)].map(match => match[1]!);
+    const epistemic = tokens(epistemicPart!).filter(token => token !== 'epistemic_status');
+    const subject = tokens(subjectPart!);
+    expect(new Set(epistemic).size).toBe(epistemic.length);
+    expect(new Set(subject).size).toBe(subject.length);
+    expect([...epistemic].sort()).toEqual([...EPISTEMIC_STATUSES].sort());
+    expect([...subject].sort()).toEqual([...SUBJECT_TYPES].sort());
+
+    // The value the line marks as default is the schema's column default.
+    const ddl = readFileSync(join(SAMS_ROOT, 'src', 'core', 'schema.ts'), 'utf8');
+    const schemaDefault = /epistemic_status\s+TEXT\s+NOT NULL DEFAULT '([a-z_]+)'/u.exec(ddl)?.[1];
+    expect(schemaDefault).toBeDefined();
+    expect(epistemicPart).toContain(`\`${schemaDefault}\` (default)`);
+  });
+});
+
+describe('CP-stm-075 retained calls and homes', () => {
+  test('trimmed layers keep the calls, and the homes their removed text now relies on still carry it', () => {
+    const stateUpdate = text(layerPath('source', 'state-update.md'));
+    const skill = text(skillPath('source', 'sams-state-update'));
+    const fallback = text(skillPath('source', 'fallback-state-update'));
+    const manager = text(join(SAMS_ROOT, 'src', 'templates', 'agent', 'state-manager.md'));
+
+    // C03: the caller layer requires the contract's single home before tasking.
+    expect(stateUpdate).toContain(
+      '**Make sure `/sams-state-update` is loaded** before tasking state-manager; it defines the request contract.',
+    );
+    expect(stateUpdate).toContain('provide the complete structured request from `/sams-state-update`');
+    // C04: the boundary the layer now delegates is still stated where it points.
+    expect(stateUpdate).toContain('`/sams-state-update` supplies the boundary.');
+    expect(skill).toContain('### Maintenance Mode Is Not State Evolution');
+    // C03: the relocated contract keeps its attribution keys, director rule and assessments.
+    for (const field of ['on_behalf_of_session_id', 'on_behalf_of_actor_type', 'on_behalf_of_actor_id']) {
+      expect(skill).toContain(field);
+    }
+    expect(skill).toContain('is the **director** id');
+    expect(skill).toContain('**never** a shell variable');
+    expect(skill).toContain('agent_assessments:');
+    // C08/C09: the description and Purpose defer to authority the body still defines;
+    // recovery still routes through /state-migration; the manager still loads fallback first.
+    expect(fallback).toContain('## Assessing Your Situation');
+    expect(fallback).toContain('Follow `/state-migration`');
+    expect(manager).toContain('you MUST load `/fallback-state-update`');
+    // C10: the approval rule removed from the tool description keeps its manager home.
+    expect(manager).toContain('human-approved per session via `ctx.ask`');
+  });
+});
+
+describe('CP-stm-075 C14 provenance form', () => {
+  const EDIT_LINE =
+    /^Edited by: [A-Z][A-Za-z]*-[A-Za-z]+ \d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?[+-]\d{2}:\d{2} — \S.*$/u;
+  const CREATION_LINES: Partial<Record<SkillName, string>> = {
+    'sams-calibrated-sqlite-migration': 'Author: Partner-GPT 2026-07-14T21:21:20-06:00',
+  };
+
+  test('each edited prompt keeps one latest edit line in the current form, with no placeholder', () => {
+    const prompts = [
+      ...SYSTEM_LAYERS.map(layer => ({ path: layerPath('source', layer), skill: undefined })),
+      ...SKILLS.map(skill => ({ path: skillPath('source', skill), skill })),
+    ];
+    expect(prompts).toHaveLength(8);
+
+    for (const { path, skill } of prompts) {
+      const lines = text(path).split('\n');
+      expect(lines.join('\n'), path).not.toMatch(/\{(?:IMPLEMENTER|IMPLEMENTED_AT|CP_ID)\}/u);
+      expect(lines.filter(line => line.includes('Edited by:')), path).toHaveLength(1);
+
+      if (skill === undefined) {
+        // System layers: one HTML comment on the first line.
+        expect(/^<!-- (Edited by: .+) -->$/u.exec(lines[0]!)?.[1], path).toMatch(EDIT_LINE);
+        continue;
+      }
+      // Skills: beneath the title, after any preserved creation line, outside YAML.
+      let next = lines.findIndex(line => line.startsWith('# ')) + 1;
+      expect(next, path).toBeGreaterThan(0);
+      const creation = CREATION_LINES[skill];
+      if (creation !== undefined) {
+        expect(lines[next], path).toBe(creation);
+        next += 1;
+      }
+      expect(lines[next], path).toMatch(EDIT_LINE);
+      expect(lines[next + 1], path).toBe('');
+    }
+  });
+});
+
+describe('CP-stm-075 propagation parity (real bytes, frontmatter included)', () => {
+  test('eight edited assets are byte-identical between source and staging', () => {
+    const pairs = [
+      ...SYSTEM_LAYERS.map(layer => [layerPath('source', layer), layerPath('staging', layer)] as const),
+      ...SKILLS.map(skill => [skillPath('source', skill), skillPath('staging', skill)] as const),
+    ];
+    expect(pairs).toHaveLength(8);
+    for (const [source, staging] of pairs) {
+      expect(readFileSync(staging).equals(readFileSync(source)), staging).toBe(true);
+    }
+  });
+
+  test('six installer-derived skills are byte-identical between source and the deployed tier', () => {
+    for (const skill of SKILLS) {
+      const deployed = skillPath('deployed', skill);
+      expect(existsSync(deployed), deployed).toBe(true);
+      expect(readFileSync(deployed).equals(readFileSync(skillPath('source', skill))), deployed).toBe(true);
+    }
+  });
+});

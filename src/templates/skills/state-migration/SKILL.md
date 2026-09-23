@@ -1,18 +1,10 @@
 ---
 name: state-migration
-description: "Migration protocol for ingesting existing state files or bootstrapping from session history into SAMS. Load when performing initial migration, session bootstrap, or reconciliation after fallback episodes."
+description: "Ingest existing state files, bootstrap from session history, or reconcile after fallback. Load for those operations."
 ---
 
 # SAMS State Migration — Operational Protocol
-Edited by: Partner-GPT 2026-07-12T19:05-06:00 — CP-060 Rev5 legacy Agent-State annex
-Edited by: Partner-GPT 2026-07-12T22:16-06:00 — CP-060 Rev6 protected structured-assessment baseline distinction
-Edited by: Partner-GPT 2026-07-13T00:05-06:00 — CP-060 Rev7 bounded legacy-null-subject preimage correction
-Edited by: Partner-GPT 2026-07-13T11:58-06:00 — CP-060 Rev8 bounded legacy stored-hash preimage preservation
-Edited by: Partner-GPT 2026-07-13T15:48-06:00 — CP-060 Rev9 Principal-GPT director attribution and rejected-plan authority correction
-Edited by: Partner-GPT 2026-07-14T21:21:20-06:00 — CP-060 Rev12 completed/no-rerun fence; initial migration behavior unchanged
-Edited by: Partner-GPT 2026-07-14T22:21:36-06:00 — rewrite retained CP-060 clauses as non-operational historical evidence
-Edited by: Partner-GPT 2026-07-18T13:51:42-06:00 — CP-065 executable Markdown migration provenance and verification evidence
-Edited by: Partner-GPT 2026-07-19T19:47:38-06:00 — CP-066 immutable canonical run manifest and exact migration reconciliation
+Edited by: Partner-Opus 2026-09-23T09:39-05:00 — CP-stm-075: prompt optimization and correctness repairs.
 
 ## Purpose
 

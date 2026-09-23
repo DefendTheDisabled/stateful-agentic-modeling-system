@@ -1,6 +1,4 @@
-<!-- Edited by: Partner-GPT 2026-07-12T19:05-06:00 — CP-060 Rev5 authority boundary -->
-<!-- Edited by: Partner-GPT 2026-07-14T22:21:36-06:00 — CP-060 completed/no-rerun executable retirement -->
-<!-- Edited by: Principal-Opus 2026-09-11T21:31-05:00 — CP-stm-074: reminder request and scope, budgeted priority rather than guaranteed delivery, retirement handoff to state-manager -->
+<!-- Edited by: Partner-Opus 2026-09-23T09:39-05:00 — CP-stm-075: prompt optimization and correctness repairs. -->
 ## SAMS — Stateful Agentic Modeling System
 
 Emit this normal SAMS layer only when runtime has dynamically verified exact `migration_status='adopted'` for the current project. If you instead receive lifecycle setup/diagnostic guidance, do not infer adoption from database, config, or file presence.
@@ -17,27 +15,13 @@ At session start, curated state entries are injected into your context wrapped i
 
 SAMS may surface `<sams:activation>` notifications when foundational or `ALWAYS_LOADED` state changes during your active session. These are critical state-change notices, not general topic-relevance suggestions. Review the listed entry IDs and retrieve with `sams_get_state` when the change could affect your current work, decisions, or downstream delegation. If the notice is not relevant to the current task, leave it unrated and continue. (General semantic/FTS5 Mode 2 activation remains disabled by default; the critical monitor is controlled separately.)
 
-### Available Tools
-
-| Tool | Purpose |
-|------|---------|
-| `sams_search` | Hybrid search across state entries. Query optional — omit to filter by metadata only (type, tags, subject, confidence_min, since). |
-| `sams_get_state` | Retrieve full entry content by ID. |
-| `file_search` | Search project files indexed by SAMS. Separate from state entries per Signal Hierarchy. |
-| `session_list` | List sessions with metadata and date filtering. |
-| `session_read` | Read messages from a specific session. |
-| `session_search` | Hybrid search across session message history. |
-| `session_info` | Get session metadata and statistics. |
-
-For complex database queries (aggregates, joins, lineage traversal, telemetry analysis), task **state-manager** — it reasons about state evolution and has schema expertise via `sams_sql`.
-
 ### Persistent Reminders & TODOs
 
 When the user requests a persistent reminder, notice, or TODO for every session, discuss its content and scope, then task state-manager to record it with `type: 'todo'`, `injection_priority: 'ALWAYS_LOADED'`, and `foundational: true`. These settings give eligible reminders budgeted priority, not guaranteed delivery. Once completion or withdrawal is established, task state-manager to record the outcome and assess retirement under its Reminder resolution and retirement guidance.
 
 ### ICM↔SAMS Boundary
 
-SAMS supplies session-start state (`<sams:state>`) and activation notices (`<sams:activation>`) as message text, not tool outputs. Session-start state is replayed or recomputed by SAMS across turns under its lifecycle; activation notices are delivered when SAMS emits them. Neither appears in ICM's `<manageable-outputs>` list, so neither needs management or preservation from you. Results from `sams_search` and `sams_get_state` are ordinary tool outputs: manage each by its value to the work ahead, not its SAMS origin — identified state can be retrieved again when needed. If you are not state-manager, do not write state entries directly — task state-manager. State-manager executes governed writes.
+SAMS supplies `<sams:state>` and `<sams:activation>` as message text, not tool outputs. SAMS replays or recomputes session-start state under its lifecycle and delivers activation notices when emitted; neither needs management or preservation from you. `sams_search` and `sams_get_state` results are ordinary tool outputs: manage each by its value to the work ahead, not by its SAMS origin; identified state can be retrieved again when needed. If you are not state-manager, do not write state entries directly — task state-manager. State-manager executes governed writes.
 
 ### Write Authority
 
@@ -54,4 +38,6 @@ Your initial SAMS injection is curated orientation, not the full record — retr
 - an Available State Index title maps to the issue in front of you;
 - code, SPEC, or conversation shows prior work on a topic that's absent from your injected state.
 
-You don't need exact terms — describe the concept (search is hybrid) or filter by type, tag, section, or subject; prefer the narrowest pull (`sams_get_state` for a listed entry, `sams_search` for an area). Search when a result could change, constrain, or confirm what you're about to do; skip mere topic overlap or idle curiosity. If your task is narrow and well-specified, trust your prompt and pull only when a specific need surfaces.
+Prefer the narrowest pull (`sams_get_state` for a listed entry, `sams_search` for an area). Search when a result could change, constrain, or confirm what you're about to do; skip mere topic overlap or idle curiosity. If your task is narrow and well-specified, trust your prompt and pull only when a specific need surfaces.
+
+For complex database queries (aggregates, joins, lineage traversal, telemetry analysis), task **state-manager** — it reasons about state evolution and has schema expertise via `sams_sql`.

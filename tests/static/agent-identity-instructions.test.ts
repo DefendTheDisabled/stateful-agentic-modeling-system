@@ -57,7 +57,8 @@ describe('CP-060 post-success active-skill cleanup', () => {
       const content = bytes.toString('utf8');
       const discovered = parseCp060SkillForOpenCodeDiscovery(content, CALIBRATED_SKILL_PATHS[index]!);
       expect(discovered.name).toBe('sams-calibrated-sqlite-migration');
-      expect(discovered.description).toContain('MUST load BEFORE');
+      // CP-stm-075 C07.4: the mandatory trigger survives in sentence case.
+      expect(discovered.description).toContain('MUST load before');
       expect(discovered.description).toContain('SQLite data migration');
       expect(content).not.toContain('/sams-agent-identity-migration');
     }
@@ -261,14 +262,23 @@ describe('CP-060 post-success active-skill cleanup', () => {
       expect(body).not.toContain('No-Rerun Boundary');
     }
 
-    // Rule 2 — marked agent-ID examples are permitted and survive.
+    // Rule 2 — marked agent-ID examples are permitted and survive. CP-stm-075 C03 moved the
+    // caller attribution example from the State-update layer into the shared skill.
     expect(bodies[3]).toContain("'associate-opus'");
     expect(bodies[4]).toContain("'partner-opus'");
-    expect(bodies[1]).toContain('Principal-Opus');
+    expect(bodies[3]).toContain('on_behalf_of_actor_id: "Principal-Opus"');
 
-    // Rule 3 — situated provenance is permitted. Every body still carries `Edited by:`
-    // attribution naming CP-060; a naive CP-060 blocklist would wrongly fail these, which
-    // is exactly why rule 1 is scoped to the retired role value.
-    expect(bodies.some(body => /Edited by:.*CP-060/u.test(body))).toBe(true);
+    // Rule 3 — situated provenance is permitted. Every body carries a creation or edit
+    // attribution line in the current `<agent> <timestamp>` form. CP-stm-075 C14 keeps only
+    // the latest edit line in each prompt it edits, so historical CP-060 lines are no longer
+    // this rule's premise. Rule 1 stays scoped to the retired role value, which is why
+    // provenance naming any CP never fails it.
+    const attributionForm =
+      /(?:Edited by|Author): [A-Z][A-Za-z]*-[A-Za-z]+ \d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?[+-]\d{2}:\d{2}/u;
+    for (const body of bodies) {
+      const attribution = body.split('\n').filter(line => /Edited by:|^Author:/u.test(line));
+      expect(attribution.length).toBeGreaterThan(0);
+      for (const line of attribution) expect(line).toMatch(attributionForm);
+    }
   });
 });

@@ -1,9 +1,10 @@
 ---
 name: sams-backup-restore
-description: "Backup inspection and recovery guidance for SAMS databases. Load when a user asks about backup status, recovery procedures, or restoring from a backup. Covers backup metadata queries, filename interpretation, restore prerequisites, and common recovery scenarios."
+description: "SAMS backup status, recovery procedures, and restores. Load when asked about these; covers metadata queries, filenames, restore prerequisites, and recovery scenarios."
 ---
 
 # SAMS Backup & Recovery
+Edited by: Partner-Opus 2026-09-23T09:39-05:00 — CP-stm-075: prompt optimization and correctness repairs.
 
 ## Purpose
 

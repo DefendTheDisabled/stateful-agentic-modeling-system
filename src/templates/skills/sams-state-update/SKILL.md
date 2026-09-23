@@ -1,12 +1,10 @@
 ---
 name: sams-state-update
-description: "Cognitive protocol for recognizing, synthesizing, and persisting state-worthy understanding. Load before tasking state-manager, or when state-manager gathers session data for entry."
+description: "Recognize and synthesize state-worthy understanding for persistence. Load before tasking state-manager, or when state-manager gathers session data for entry."
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Partner-GPT 2026-07-12T19:05-06:00 — CP-060 Rev5 cognitive/mechanical boundary
-Edited by: Partner-GPT 2026-07-14T22:21:36-06:00 — CP-060 completed/no-rerun executable retirement
-Edited by: Principal-Opus 2026-09-11T21:31-05:00 — CP-stm-074: contribution question and completion example, cross-type qualification cue, selection facts at metadata choice, cascade-review request
+Edited by: Partner-Opus 2026-09-23T09:39-05:00 — CP-stm-075: prompt optimization and correctness repairs.
 
 ## Purpose
 
@@ -114,6 +112,8 @@ Across types, retain the grounds, conditions and scope needed to understand and 
 | `guide` | Pattern recognition — reusable schema | When this applies → approach → failure modes → variations |
 | `project_state` | Narrative synthesis | Phase outcomes → what changed → what it means |
 | `todo` | Minimal | Action item with context and dependencies. Cross-project items → DTD Registry |
+
+Metadata vocabulary: `epistemic_status` — `asserted` (default), `hypothesis`, `verified`, `disputed`, `eliminated`; `superseded` is applied by supersession. `subject_type` — `agent`, `tool`, `subsystem`, `concept`, `external_system`.
 
 ### Continuity Layer — Project Status Entries
 
@@ -276,6 +276,10 @@ approach. Entries not rated naturally deprioritize through decay.
 2. **Mode 1 injected entries** — entries that informed decisions, grounded analysis,
    shaped your approach, or served as operating context for your reasoning.
 
+3. **Critical `<sams:activation>` notices** — rate an entry the notice led you to
+   retrieve or materially use, by its actual contribution; a notice you only
+   observed, or a retrieval that did not help, receives no rating.
+
 | Score | When to use | Ranking Effect |
 |-------|-------------|----------------|
 | 0.7–1.0 | Directly informed decisions or analysis | Strongly boosts entry ranking |
@@ -292,7 +296,7 @@ over time — use ratings for genuine contribution, not mere visibility. Reserve
 `useful_score < 0.1` (dampening) for entries that were actively wrong or misleading;
 ordinary failed pulls simply stay unrated.
 
-Per rating: `entry_id`, `useful_score`, `retrieval_mode` (one of: `context`, `activation`, `search`, `direct_get`). Optional: `reason` (recommended for scores below 0.3).
+Per rating: `entry_id`, `useful_score` (0.0–1.0), `retrieval_mode` (one of: `context`, `activation`, `search`, `direct_get`). Optional: `reason` (recommended for scores below 0.3).
 
 ---
 

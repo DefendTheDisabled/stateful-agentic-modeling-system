@@ -60,7 +60,8 @@ describe('SAMS template installer active migration-skill acceptance', () => {
       expect(calibrated.name).toBe('sams-calibrated-sqlite-migration');
       expect(typeof calibrated.description).toBe('string');
       expect(calibrated.description!.length).toBeGreaterThan(160);
-      expect(calibrated.description).toContain('MUST load BEFORE');
+      // CP-stm-075 C07.4: the mandatory trigger survives in sentence case.
+      expect(calibrated.description).toContain('MUST load before');
       expect(calibrated.description).toContain('SQLite data migration');
       const templatesDir = getTemplatesDir();
       const installedManager = readFileSync(managerPath, 'utf8');

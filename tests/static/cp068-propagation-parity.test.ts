@@ -253,7 +253,6 @@ describe('CP-068 T-11 three-rule acceptance', () => {
   });
 
   test('rule 2: marked agent-ID examples are permitted and must survive', () => {
-    const stateUpdate = read(ASSETS[1]!.source!);
     const samsStateUpdate = read(ASSETS[3]!.source!);
     const samsSchema = read(ASSETS[4]!.source!);
 
@@ -262,22 +261,27 @@ describe('CP-068 T-11 three-rule acceptance', () => {
     expect(samsStateUpdate).toContain("'associate-opus'");
     expect(samsSchema).toContain("'partner-opus'");
     expect(samsSchema).toContain("'partner-gpt'");
-    expect(stateUpdate).toContain('Principal-Opus');
+    // CP-stm-075 C03 single-homes the caller request contract, with its attribution
+    // example, in the shared skill; the State-update layer now points there.
+    expect(samsStateUpdate).toContain('on_behalf_of_actor_id: "Principal-Opus"');
   });
 
   test('rule 3: situated provenance is permitted -- attribution lines survive and do not fail rule 1', () => {
-    // Every generic body still carries `Edited by:` provenance naming CP-060. That is
-    // permitted situated provenance, and CP-068 SS5 requires it be preserved. A naive
-    // `CP-060` blocklist would fail here, which is precisely why rule 1 is scoped to the
-    // retired ROLE VALUE and the stale assertions target fence headings and paragraphs.
-    let attributionCarryingCp060 = 0;
-    for (const { content } of GENERIC_BODIES) {
-      const attributionLines = content
-        .split('\n')
-        .filter(line => /Edited by:|^Author:/u.test(line) && line.includes('CP-060'));
-      attributionCarryingCp060 += attributionLines.length;
+    // Every generic body carries situated provenance: a creation `Author:` line or its
+    // `Edited by:` line, in the current `<agent> <timestamp>` form. CP-stm-075 C14 keeps
+    // only the latest edit line in each prompt it edits, so the historical CP-060 lines this
+    // rule once counted are gone from those prompts by design. Provenance naming any CP is
+    // still permitted, never a rule-1 failure: rule 1 is scoped to the retired ROLE VALUE.
+    const ATTRIBUTION_FORM =
+      /(?:Edited by|Author): [A-Z][A-Za-z]*-[A-Za-z]+ \d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?[+-]\d{2}:\d{2}/u;
+    for (const { name, content } of GENERIC_BODIES) {
+      const attributionLines = content.split('\n').filter(line => /Edited by:|^Author:/u.test(line));
+      expect(attributionLines.length, `${name} carries situated provenance`).toBeGreaterThan(0);
+      for (const line of attributionLines) {
+        expect(line, `${name}: ${line}`).toMatch(ATTRIBUTION_FORM);
+        expect(line).not.toContain('principal-partner');
+      }
     }
-    expect(attributionCarryingCp060).toBeGreaterThan(0);
 
     // Partner prompts name their own agent in prose by design (rule 3), and after C-19
     // carry no `on_behalf_of_actor_type` line at all.
@@ -302,11 +306,16 @@ describe('CP-068 T-11 single-home presence guards', () => {
     expect(manager).toContain('/sams-calibrated-sqlite-migration');
     expect(manager).toContain('Use `/state-migration` for initial ingestion, bootstrap, and fallback reconciliation.');
 
-    // All three attribution fields survive in the ONLY generic home, now that C-19 has
-    // deleted the Partner-local examples.
+    // All three attribution fields survive in their ONLY generic home. C-19 deleted the
+    // Partner-local examples; CP-stm-075 C03 then single-homed the caller request contract
+    // in the shared skill, and the State-update layer requires that skill before tasking.
     for (const field of ['on_behalf_of_session_id', 'on_behalf_of_actor_type', 'on_behalf_of_actor_id']) {
-      expect(stateUpdate).toContain(field);
+      expect(samsStateUpdate).toContain(field);
     }
+    expect(stateUpdate).toContain(
+      '**Make sure `/sams-state-update` is loaded** before tasking state-manager; it defines the request contract.',
+    );
+    expect(stateUpdate).toContain('your director attribution (your session ID, framework role, and agent identity)');
 
     // Single home of the storage-normalisation fact -- what licenses change 23 omitting it
     // from ten parameter schemas.

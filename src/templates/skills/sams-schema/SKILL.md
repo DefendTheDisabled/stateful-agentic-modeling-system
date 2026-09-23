@@ -1,13 +1,10 @@
 ---
 name: sams-schema
-description: "DDL reference and sams_sql query patterns for the SAMS database. State-manager only. Load when querying SAMS via sams_sql for investigation, analysis, auditing, or registry management."
+description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` investigation, analysis, audit, or registry management."
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-GPT 2026-07-12T19:05-06:00 — CP-060 Rev5 narrow deterministic-executor boundary
-Edited by: Partner-GPT 2026-07-14T22:21:36-06:00 — CP-060 completed/no-rerun executable retirement
-Edited by: Partner-GPT 2026-07-19T19:47:38-06:00 — CP-066 governed migration-manifest insert and closed project_meta updates
-Edited by: Partner-GPT 2026-07-19T23:29:30-06:00 — CP-067 ordinary-write scalar parameter correctness
+Edited by: Partner-Opus 2026-09-23T09:39-05:00 — CP-stm-075: prompt optimization and correctness repairs.
 
 ## Purpose
 

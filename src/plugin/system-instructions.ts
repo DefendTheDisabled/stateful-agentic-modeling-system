@@ -313,7 +313,7 @@ try {
   samsDebug.warn('system-instructions', 'Failed to load system instruction prompts — using minimal fallbacks', {
     error: err instanceof Error ? err.message : String(err),
   });
-  BASE_INSTRUCTIONS = "[SAMS] Session-start state (<sams:state>) and activation notices (<sams:activation>) are message text, not tool outputs, so neither appears in ICM's <manageable-outputs> list. SAMS replays or recomputes session-start state across turns and delivers activation notices when emitted. Results from sams_search and sams_get_state are ordinary tool outputs; manage each by its value to the work ahead, and retrieve identified state again when needed.";
+  BASE_INSTRUCTIONS = "[SAMS] Session-start state (<sams:state>) and activation notices (<sams:activation>) are message text, not tool outputs. SAMS replays or recomputes session-start state across turns and delivers activation notices when emitted. Results from sams_search and sams_get_state are ordinary tool outputs; manage each by its value to the work ahead, not by its SAMS origin; identified state can be retrieved again when needed.";
   STATE_UPDATE_INSTRUCTIONS = '[SAMS State Updates] Load /sams-state-update before tasking state-manager. Task state-manager after major decisions, working-model changes, before delegation, approaching compaction.';
   SETUP_INSTRUCTIONS = '[SAMS Setup] SAMS plugin is installed but state_update_agents is not configured. Discuss with user which agents should help with state updates.';
 }
@@ -339,7 +339,7 @@ function buildLifecycleSafeGuidance(migrationStatus: string | null | undefined):
     `Normal SAMS state instructions and payloads are withheld because migration_status is ${observed}, not exact adopted.\n\n` +
     `${statusSpecific}\n\n` +
     `- Treat explicit SAMS reads as migration/diagnostic evidence only, not authoritative project state.\n` +
-    `- Do not create markdown state, infer legacy authority from file presence, or infer freshness from file absence.\n` +
+    `- Do not create markdown state without established \`markdown_legacy\`, \`markdown_emergency\`, or caller-explicit \`explicit_dual_write\` authority; infer neither legacy authority from file presence nor freshness from file absence.\n` +
     `- Do not set adopted until the approved migration checks and exclusive neutral-hold closeout are complete.\n` +
     `- Route any approved lifecycle or state operation through state-manager.`;
 }

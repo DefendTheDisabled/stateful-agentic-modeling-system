@@ -1,11 +1,11 @@
 ---
 name: sams-calibrated-sqlite-migration
-description: "MUST load BEFORE designing, implementing, reviewing, rehearsing, or executing any SAMS or SQLite data migration, rekey, backfill, identity correction, repair, or coordinated multi-database data change. Use it to minimize the data objective, classify unique versus regenerable state, calibrate backup and verification to actual risk, and build exact resumable evidence-bound execution."
+description: "MUST load before designing, implementing, reviewing, rehearsing, or executing SAMS/SQLite data migrations, rekeys, backfills, identity corrections, repairs, or coordinated multi-database changes. Minimizes the data objective; distinguishes unique from regenerable state; calibrates backup, verification, and evidence-bound resumable execution."
 ---
 
 # SAMS Calibrated SQLite Migration
 Author: Partner-GPT 2026-07-14T21:21:20-06:00
-Edited by: Partner-GPT 2026-07-14T22:21:36-06:00 — clarify identity, post-commit inverse recovery, and assurance scaling
+Edited by: Partner-Opus 2026-09-23T09:39-05:00 — CP-stm-075: prompt optimization and correctness repairs.
 
 ## 1. Purpose and Authority Boundary
 
