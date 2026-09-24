@@ -112,6 +112,46 @@ describe('createOpenCodeTools', () => {
     expect((tools.sams_sql.args.params as any).description).toContain('signed 64-bit bigint');
   });
 
+  // CP-stm-075 C10 (T3): the tool-level description no longer restates the row cap or the
+  // approval rule; those facts stay model-visible as literal text in the fields that govern them.
+  test('CP-stm-075 C10: sams_sql description is exact and its fields keep the SQL limits', () => {
+    const tools = createOpenCodeTools(getDeps());
+    // Neutral register is checked first, so a second-person edit fails as a register defect
+    // and the check stays live if the exact value below is later changed.
+    expect(tools.sams_sql.description).not.toMatch(/\byou(?:r|rs)?\b/iu);
+    expect(tools.sams_sql.description).toBe(
+      "Execute governed SQL against the SAMS database. mode:'read' (default) uses a read-only connection; mode:'write' uses the primary connection with a table allowlist and rejects malformed non-scalar bind values before SQL. Ordinary project_meta writes use a closed single-key value UPDATE grammar, plus one exact insert-once migration_manifest exception; generic project_meta INSERT remains forbidden. mode:'maintenance' is the state-manager-only privileged recovery/correction path: Class A content/derived/metadata edits are refused and redirected to sams_update/sams_supersede; Class B safe columns + recoverable tables are permitted (audited, before-images captured); Class C audit/identity/schema/FTS floors are refused.",
+    );
+
+    const args = tools.sams_sql.args as Record<string, { description?: string }>;
+    expect(args.mode!.description).toBe(
+      "Query mode: 'read' (default), 'write', or 'maintenance' (privileged recovery/correction — requires reason + write_tables; human-approved per session)",
+    );
+    expect(args.write_tables!.description).toBe('Tables to allow writes (required for write AND maintenance modes)');
+    expect(args.reason!.description).toBe('Audit reason (recommended for write mode; REQUIRED for maintenance mode)');
+    expect(args.max_rows!.description).toBe('Maintenance mode only: maximum logical rows allowed; defaults to 1, hard-capped at 50');
+    expect(args.target!.description).toBe("Query target: 'project' (default) or 'federation' (maintenance mode is project-only)");
+  });
+
+  // CP-stm-075 C12 (T3): only the sams_search selector changes; its field set does not.
+  test('CP-stm-075 C12: sams_search project_ids states the remote restriction and local inclusion', () => {
+    const tools = createOpenCodeTools(getDeps());
+    const search = tools.sams_search.args as Record<string, { description?: string }>;
+    expect(search.project_ids!.description).not.toMatch(/\byou(?:r|rs)?\b/iu);
+    expect(search.project_ids!.description).toBe(
+      'Limit remote search to these project names or UUIDs; local results remain included.',
+    );
+    expect(Object.keys(tools.sams_search.args)).toEqual([
+      'query', 'type', 'section', 'subject_type', 'subject_id', 'epistemic_status', 'include_archived',
+      'since', 'max_results', 'cross_project', 'project_group', 'project_ids', 'include_scoring',
+      'actor_type', 'actor_id', 'confidence_min', 'tags',
+    ]);
+
+    // The similarly worded file_search selector is a different contract and is unchanged.
+    const files = tools.file_search.args as Record<string, { description?: string }>;
+    expect(files.project_ids!.description).toBe('Limit cross-project search to specific projects');
+  });
+
   test('does NOT include sams_get_context (its only representation is the MCP definition scaffold)', () => {
     // CP-070 C-05: sams_get_context is absent from OpenCode's callable tools. It exists solely in
     // the retained in-process definition scaffold; no MCP transport is implemented or deployed.

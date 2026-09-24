@@ -47,7 +47,10 @@ describe('CP-061 canonical state-management transition contract', () => {
     expect(renderedManagerLayers).toContain('If you are not state-manager');
     expect(renderedManagerLayers).toContain('State-manager executes governed writes');
     expect(renderedManagerLayers).toContain('If you are state-manager, execute the governed operations directly; never task yourself');
-    expect(renderedManagerLayers.match(/Every instruction below to task state-manager applies only to non-state-manager agents/gu)).toHaveLength(2);
+    // CP-stm-075 C02: the role guard is single-homed in Base, which the composer places
+    // before the State-update layer, so every State-update instruction still follows it.
+    expect(renderedManagerLayers.match(/Every instruction below to task state-manager applies only to non-state-manager agents/gu)).toHaveLength(1);
+    expect(read(paths.base)).toContain('Every instruction below to task state-manager applies only to non-state-manager agents');
     expect(renderedManagerLayers).not.toContain('Do not write state entries directly — task state-manager');
   });
 
@@ -307,22 +310,25 @@ describe('CP-070 marker/ICM boundary instruction contract', () => {
   // load-failure catch. Asserting it through source text avoids adding an export or a
   // brittle import-time loader mock purely for testing, and preserves the load-failure
   // boundary exactly as production has it.
-  const FALLBACK_ASSIGNMENT = `  BASE_INSTRUCTIONS = "[SAMS] Session-start state (<sams:state>) and activation notices (<sams:activation>) are message text, not tool outputs, so neither appears in ICM's <manageable-outputs> list. SAMS replays or recomputes session-start state across turns and delivers activation notices when emitted. Results from sams_search and sams_get_state are ordinary tool outputs; manage each by its value to the work ahead, and retrieve identified state again when needed.";`;
+  // CP-stm-075 C06: the ICM list clause is gone (the ICM handle it named is stale), and the
+  // value clause now carries the same origin and re-fetch licensing facts as canonical Base.
+  const FALLBACK_ASSIGNMENT = `  BASE_INSTRUCTIONS = "[SAMS] Session-start state (<sams:state>) and activation notices (<sams:activation>) are message text, not tool outputs. SAMS replays or recomputes session-start state across turns and delivers activation notices when emitted. Results from sams_search and sams_get_state are ordinary tool outputs; manage each by its value to the work ahead, not by its SAMS origin; identified state can be retrieved again when needed.";`;
 
   test('the independent fallback carries the exact corrected boundary assignment', () => {
     const source = read(paths.pluginSystemInstructions);
 
-    // Exact A-02 assignment bytes, including the double-quoted form required by "ICM's".
+    // Exact C06 assignment bytes, in the existing double-quoted form.
     expect(source).toContain(FALLBACK_ASSIGNMENT);
 
     // The fallback still names both read tools in its result/value clause.
     expect(source).toContain('Results from sams_search and sams_get_state are ordinary tool outputs');
 
     // Same behavioural distinction as canonical Base, in compact form.
-    expect(source).toContain('are message text, not tool outputs');
-    expect(source).toContain("so neither appears in ICM's <manageable-outputs> list");
+    expect(source).toContain('are message text, not tool outputs.');
     expect(source).toContain('SAMS replays or recomputes session-start state across turns and delivers activation notices when emitted');
-    expect(source).toContain('retrieve identified state again when needed');
+    expect(source).toContain('manage each by its value to the work ahead, not by its SAMS origin');
+    expect(source).toContain('identified state can be retrieved again when needed');
+    expect(source).not.toContain('manageable-outputs');
 
     // The fallback must not resurrect the false claims it previously carried.
     expect(source).not.toContain('do not target with ICM tools');
@@ -337,14 +343,16 @@ describe('CP-070 marker/ICM boundary instruction contract', () => {
     expect(base).toContain('ICM');
     expect(base).toContain('sams_search');
     expect(base).toContain('sams_get_state');
-    expect(base).toContain('as message text, not tool outputs');
-    expect(base).toContain("Neither appears in ICM's `<manageable-outputs>` list");
+    // CP-stm-075 C05: origin, delivery and licensing distinctions survive; the stale ICM
+    // list clause does not.
+    expect(base).toContain('SAMS supplies `<sams:state>` and `<sams:activation>` as message text, not tool outputs.');
     expect(base).toContain('neither needs management or preservation from you');
-    expect(base).toContain('Session-start state is replayed or recomputed by SAMS across turns');
-    expect(base).toContain('activation notices are delivered when SAMS emits them');
+    expect(base).toContain('SAMS replays or recomputes session-start state under its lifecycle');
+    expect(base).toContain('delivers activation notices when emitted');
     expect(base).toContain('are ordinary tool outputs');
-    expect(base).toContain('manage each by its value to the work ahead, not its SAMS origin');
+    expect(base).toContain('manage each by its value to the work ahead, not by its SAMS origin');
     expect(base).toContain('identified state can be retrieved again when needed');
+    expect(base).not.toContain('manageable-outputs');
     expect(base).toContain(
       'If you are not state-manager, do not write state entries directly — task state-manager. State-manager executes governed writes.',
     );

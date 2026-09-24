@@ -21,14 +21,18 @@ describe('calibrated SQLite migration skill', () => {
     expect(content.split(/\r?\n/u).length).toBeLessThan(500);
     const discovered = parseCp060SkillForOpenCodeDiscovery(content, SKILL_PATHS[0]!);
     expect(discovered.name).toBe('sams-calibrated-sqlite-migration');
-    expect(discovered.description).toContain('MUST load BEFORE');
+    // CP-stm-075 C07.4: sentence-case mandate and plural operation nouns; every trigger
+    // family (phases and operations) is still named in the discovered description.
+    expect(discovered.description).toContain('MUST load before');
     expect(content).not.toContain('/sams-agent-identity-migration');
     for (const trigger of [
-      'SAMS or SQLite data migration',
-      'rekey',
-      'backfill',
-      'identity correction',
-      'multi-database data change',
+      'designing, implementing, reviewing, rehearsing, or executing',
+      'SAMS/SQLite data migrations',
+      'rekeys',
+      'backfills',
+      'identity corrections',
+      'repairs',
+      'coordinated multi-database changes',
     ]) expect(discovered.description).toContain(trigger);
     expect(SKILL_PATHS.slice(1)).toHaveLength(1);
   });

@@ -1,10 +1,7 @@
-<!-- Edited by: Partner-GPT 2026-07-12T19:05-06:00 — CP-060 Rev5 authority boundary -->
-<!-- Edited by: Partner-GPT 2026-07-14T22:21:36-06:00 — CP-060 completed/no-rerun executable retirement -->
+<!-- Edited by: Partner-Opus 2026-09-23T09:39-05:00 — CP-stm-075: prompt optimization and correctness repairs. -->
 # SAMS State-Update Layer
 
 Emit this normal state-update layer only when runtime has dynamically verified exact `migration_status='adopted'` for the current project.
-
-Every instruction below to task state-manager applies only to non-state-manager agents. State-manager executes the corresponding governed operation directly and never self-tasks.
 
 ## Your Role in State Management
 
@@ -34,41 +31,13 @@ Do NOT persist intermediate work products, speculative dead-ends still under exp
 
 ## How to Prepare
 
-**Make sure `/sams-state-update` is loaded** before tasking state-manager.
+**Make sure `/sams-state-update` is loaded** before tasking state-manager; it defines the request contract.
 
-Your request to state-manager includes state entries to create/update, retrieval ratings for entries SAMS injected or you retrieved, and agent assessments when writing Session Performance entries — these are concurrent parts of the same workflow.
-
-## What to Provide to State-Manager
-
-Your structured request to state-manager MUST include:
-
-**Attribution (mandatory for delegated writes):**
-```
-on_behalf_of_session_id: <your session ID>
-on_behalf_of_actor_type: <your defined role in the agentic framework — e.g., principal, partner, associate, assistant, build, plan>
-on_behalf_of_actor_id: <your agent designation — e.g., "Principal-Opus">
-```
-
-`on_behalf_of_session_id` is the **director** id — the session on whose behalf the write is made. Source it from your SAMS-injected **`Your session ID`** (§2.6) — **never** a shell variable such as `$ICM_SESSION_ID` (which may not expand under some shells, silently producing a placeholder). The **executor** session (which agent physically ran the write) is recorded automatically.
-
-**State entries** — for each entry, provide content, type, title, and metadata as guided by `/sams-state-update`. The skill's entry-type reasoning profiles detail content structure and metadata requirements per type — including the working-model structural protocol (subject assignment, tier split, content evolution, entry boundaries). For cross-project entries, include `target_project` with the target project's ID.
-
-**Retrieval ratings** — rate entries you found useful during your session. Every positive rating teaches the relevance engine what state matters. Entries you don't rate naturally deprioritize over time through the decay system.
-
-Rate these events:
-- **Mode 3 deliberate retrievals** — rate entries that **actually informed your work**; if a search or direct-get returned entries you didn't use, leave them unrated
-- **Mode 1 entries you actively used** — injected entries that directly informed decisions (0.7-1.0) or provided useful background (0.4-0.69)
-- **Critical `<sams:activation>` notices** — when a critical state-change notice causes you to retrieve or materially use an entry, rate the entry according to its actual contribution; if you only observed or ignored the notice, leave it unrated.
-
-Per rating: `entry_id`, `useful_score` (0.0–1.0), `retrieval_mode` (`context`, `activation`, `search`, `direct_get`). Optional: `reason`.
-
-No volume floor — rate where you have genuine signal. Skip entries you didn't notice or engage with.
-
-**Agent assessments** — when your request includes Session Performance entries (`type: 'agent_state'`, `section: 'Session Performance'`), also include structured `agent_assessments` for the `session_agents` table (SPEC §9.4.6 Dual Output Protocol). See `/sams-state-update` for the format and field mapping.
+Your request includes state entries to create/update, retrieval ratings for entries SAMS injected or you retrieved, agent assessments for new Session Performance entries, and your director attribution (your session ID, framework role, and agent identity) — concurrent parts of the same workflow.
 
 ## Maintenance Edit Boundary
 
-Ordinary state changes go through state-manager's governed tools: `sams_update` for assimilation/content edits preserving an entry, `sams_supersede` for conceptual replacement or working-model content evolution, and `sams_merge` for synthesis. State-manager's `sams_sql` `mode:'maintenance'` is not a routine state-evolution path: it is the state-manager-only, per-op human-approved (`ctx.ask`) recovery/correction path for safe non-content field repair or recoverable app-table rows. It is always available to state-manager but auto-rejected in unattended/headless runs. It refuses raw state-entry content/FTS/derived/metadata edits and redirects them to `sams_update`/`sams_supersede`; raw `type` edits are also redirected because reclassification must re-derive `injection_priority`/`foundational` through governed tools (`type_reclassify_redirect`). It refuses audit/history/schema/identity/FTS/vec hard floors. Surface state errors you detect and request correction when warranted, but do not ask state-manager to use maintenance mode unless the user is present and the task is genuinely recovery/correction.
+Ordinary state evolution goes through state-manager's governed write tools. Surface state errors you detect and request correction when warranted; state-manager's `sams_sql` maintenance mode is for genuine recovery/correction only, with the user present. `/sams-state-update` supplies the boundary.
 
 ## Tasking State-Manager
 

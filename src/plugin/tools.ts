@@ -715,7 +715,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.sams_sql = {
-    description: "Execute governed SQL against the SAMS database. mode:'read' (default) uses a read-only connection; mode:'write' uses the primary connection with a table allowlist and rejects malformed non-scalar bind values before SQL. Ordinary project_meta writes use a closed single-key value UPDATE grammar, plus one exact insert-once migration_manifest exception; generic project_meta INSERT remains forbidden. mode:'maintenance' is the state-manager-only privileged recovery/correction path: Class A content/derived/metadata edits are refused and redirected to sams_update/sams_supersede; Class B safe columns + recoverable tables are permitted (audited, before-image captured, single-row by default and hard-capped at 50 logical rows); Class C audit/identity/schema/FTS floors are refused. Maintenance edits REQUIRE reason + write_tables and are human-approved once per state-manager session via ctx.ask.",
+    description: "Execute governed SQL against the SAMS database. mode:'read' (default) uses a read-only connection; mode:'write' uses the primary connection with a table allowlist and rejects malformed non-scalar bind values before SQL. Ordinary project_meta writes use a closed single-key value UPDATE grammar, plus one exact insert-once migration_manifest exception; generic project_meta INSERT remains forbidden. mode:'maintenance' is the state-manager-only privileged recovery/correction path: Class A content/derived/metadata edits are refused and redirected to sams_update/sams_supersede; Class B safe columns + recoverable tables are permitted (audited, before-images captured); Class C audit/identity/schema/FTS floors are refused.",
     args: {
       query: z.string().describe('SQL query to execute'),
       mode: z.enum(['read', 'write', 'maintenance']).optional().describe("Query mode: 'read' (default), 'write', or 'maintenance' (privileged recovery/correction — requires reason + write_tables; human-approved per session)"),
@@ -863,7 +863,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       max_results: z.number().optional().describe('Maximum results (default from sams.json sams_search_max_results; 10 if unset)'),
       cross_project: z.boolean().optional().describe('Search across federated projects'),
       project_group: z.string().optional().describe('Search within project group'),
-      project_ids: z.array(z.string()).optional().describe('Limit cross-project search to specific projects'),
+      project_ids: z.array(z.string()).optional().describe('Limit remote search to these project names or UUIDs; local results remain included.'),
       include_scoring: z.boolean().optional().describe('Include scoring breakdown'),
       actor_type: z.enum(['agent', 'user', 'icm', 'system']).optional().describe('Filter by author type'),
       actor_id: z.string().optional().describe('Filter by author identity'),

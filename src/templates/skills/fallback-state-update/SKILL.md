@@ -1,13 +1,14 @@
 ---
 name: fallback-state-update
-description: "Pre-SAMS markdown state management protocols. Load when SAMS is unavailable — plugin disabled, database corruption, emergency rollback, or user instruction. Covers project-state.md editing, evolution rules, git commit protocol, and recovery back to SAMS."
+description: "State-manager: markdown-state protocols for confirmed `markdown_legacy`, `markdown_emergency`, or caller-explicit `explicit_dual_write`. Load after that authority is established, before markdown-state work."
 ---
 
 # Fallback State Update — Markdown State Protocols
+Edited by: Partner-Opus 2026-09-23T09:39-05:00 — CP-stm-075: prompt optimization and correctness repairs.
 
 ## Purpose
 
-When SAMS is unavailable, agents revert to markdown-based state management using `project-state.md`, `agent-state.md`, and `project-state-archive.md`. This skill packages the pre-SAMS ACF state protocols as a self-contained operational guide.
+Markdown-state mechanics for state-manager after the authority in Assessing Your Situation is established.
 
 ---
 
