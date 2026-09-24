@@ -284,11 +284,12 @@ describe('CP-068 T-11 three-rule acceptance', () => {
     }
 
     // Partner prompts name their own agent in prose by design (rule 3), and after C-19
-    // carry no `on_behalf_of_actor_type` line at all.
+    // carry no `on_behalf_of_actor_type` line at all. CP-stm-075 D03 retired the check for
+    // the sentence "attribution in the state-manager payload.": CP-agd-023 ROLE-R removed it
+    // from these harness-owned prompts, and the caller contract now lives in /sams-state-update.
     for (const path of PARTNER_PROMPTS) {
       const content = read(path);
       expect(content).not.toContain('on_behalf_of_actor_type');
-      expect(content).toContain('attribution in the state-manager payload.');
       expect(content).toMatch(/Partner-(?:Opus|GPT)/u);
     }
   });
