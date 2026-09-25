@@ -223,6 +223,35 @@ describe('session_list', () => {
     expect(ids).toContain(SESSION_IDS.S3);
     expect(ids).toContain(SESSION_IDS.S4);
   });
+
+  // Bounds are converted to the stored SQLite UTC form before comparison (state-model:890);
+  // a value without an offset is UTC.
+  test('ISO T, Z and offset forms of from_date select the same sessions as the date alone', () => {
+    const expected = sessionList(sessionDb, { from_date: '2026-01-16' }).map(r => r.session_id).sort();
+    expect(expected).toEqual([SESSION_IDS.S2, SESSION_IDS.S3, SESSION_IDS.S4].sort());
+    for (const from_date of ['2026-01-16T00:00:00', '2026-01-16T00:00:00Z', '2026-01-15T19:00:00-05:00']) {
+      expect(sessionList(sessionDb, { from_date }).map(r => r.session_id).sort()).toEqual(expected);
+    }
+  });
+
+  test('an offset in from_date is converted to UTC', () => {
+    // S2's first message is 14:00 UTC, which is 09:00 at UTC-5
+    const atStart = sessionList(sessionDb, { from_date: '2026-01-16T09:00:00-05:00' }).map(r => r.session_id);
+    expect(atStart).toContain(SESSION_IDS.S2);
+    const afterStart = sessionList(sessionDb, { from_date: '2026-01-16T09:01:00-05:00' }).map(r => r.session_id);
+    expect(afterStart).not.toContain(SESSION_IDS.S2);
+    expect(afterStart).toContain(SESSION_IDS.S3);
+  });
+
+  test('a date-only to_date includes that whole day', () => {
+    const ids = sessionList(sessionDb, { to_date: '2026-01-16' }).map(r => r.session_id).sort();
+    expect(ids).toEqual([SESSION_IDS.S1, SESSION_IDS.S2].sort());
+  });
+
+  test('an unparseable bound throws an error naming the parameter', () => {
+    expect(() => sessionList(sessionDb, { from_date: 'yesterday' })).toThrow(/from_date/);
+    expect(() => sessionList(sessionDb, { to_date: '2026-02-30' })).toThrow(/to_date/);
+  });
 });
 
 // ─── resolveOpenCodeProjectId ──────────────────────────────────

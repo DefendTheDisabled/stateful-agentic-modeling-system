@@ -35,6 +35,7 @@ import {
 import { getDecayConfig } from '../plugin/config.js';
 import type { SamsConfig } from '../plugin/config.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
+import { toSqliteUtcBound } from '../utils/date-bounds.js';
 import { cosineSimilarity } from '../utils/math.js';
 import { effectiveConfidence, statusMultiplier } from '../utils/scoring-helpers.js';
 import { buildSearchCTE, ACTIVE_ENTRY_TYPE_SQL_LIST } from '../scoring/cte.js';
@@ -153,6 +154,13 @@ export async function hybridSearch(
   // CP-029.02: Auto-infer cross_project from project_ids or project_group
   if (input.cross_project !== false && (input.project_ids?.length || input.project_group)) {
     input = { ...input, cross_project: true };
+  }
+
+  // `since` is converted once to the stored SQLite UTC form (state-model:890); the local and
+  // federated paths below all read this input. An unparseable value throws, and the tool wrapper
+  // returns it as an error.
+  if (input.since) {
+    input = { ...input, since: toSqliteUtcBound(input.since, 'lower', 'since') };
   }
 
   // CP-070 B-04: a filter request naming a retired/inactive type yields NO semantic result rather

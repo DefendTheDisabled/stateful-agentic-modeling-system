@@ -830,6 +830,11 @@ describe('Tool Execute Integration Tests', () => {
       const sessions = JSON.parse(result);
       expect(sessions.length).toBe(1);
     });
+
+    test('an unparseable to_date returns an error naming the parameter', async () => {
+      const result = await tools.session_list.execute({ to_date: 'last week' }, mockCtx);
+      expect(JSON.parse(result).error).toContain('to_date');
+    });
   });
 
   describe('session_read execute', () => {
@@ -1008,6 +1013,11 @@ describe('Tool Execute Integration Tests', () => {
       );
       const parsed = JSON.parse(result);
       expect(parsed.results.length).toBeLessThanOrEqual(2);
+    });
+
+    test('an unparseable since returns an error naming the parameter', async () => {
+      const result = await tools.sams_search.execute({ since: 'last week' }, mockCtx);
+      expect(JSON.parse(result).error).toContain('since');
     });
 
     test('CP-050: sams_search_max_results from config caps output when per-call limit omitted (F-01)', async () => {

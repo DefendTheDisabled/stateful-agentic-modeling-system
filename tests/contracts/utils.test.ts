@@ -7,6 +7,7 @@ import { cosineSimilarity, normalizeVector } from '../../src/utils/math.js';
 import { sanitizeFTS5Query, buildFTS5MatchExpr } from '../../src/utils/fts5.js';
 import { effectiveConfidence, statusMultiplier } from '../../src/utils/scoring-helpers.js';
 import { normalizeForHashing } from '../../src/injection/anti-feedback.js';
+import { toSqliteUtcBound } from '../../src/utils/date-bounds.js';
 
 describe('cosineSimilarity', () => {
   test('identical vectors return 1.0', () => {
@@ -128,6 +129,36 @@ describe('statusMultiplier', () => {
 
   test('superseded returns 0.10', () => {
     expect(statusMultiplier('superseded')).toBe(0.10);
+  });
+});
+
+describe('toSqliteUtcBound', () => {
+  test('converts ISO dates and date-times to SQLite UTC text', () => {
+    expect(toSqliteUtcBound('2026-09-24', 'lower', 'since')).toBe('2026-09-24 00:00:00');
+    expect(toSqliteUtcBound('2026-09-24', 'upper', 'to_date')).toBe('2026-09-24 23:59:59');
+    expect(toSqliteUtcBound('2026-09-24 16:02', 'lower', 'since')).toBe('2026-09-24 16:02:00');
+    for (const value of [
+      '2026-09-24T16:02:00',
+      '2026-09-24T16:02:00Z',
+      '2026-09-24T16:02:00.750Z',
+      '2026-09-24T11:02:00-05:00',
+      '2026-09-24T21:02:00+0500',
+      '2026-09-24T21:02:00+05',
+      '2026-09-24t16:02:00z',
+    ]) {
+      expect(toSqliteUtcBound(value, 'lower', 'since')).toBe('2026-09-24 16:02:00');
+    }
+    // An offset can move the bound across midnight
+    expect(toSqliteUtcBound('2026-09-24T22:30:00-05:00', 'upper', 'to_date')).toBe('2026-09-25 03:30:00');
+  });
+
+  test('rejects values that are not valid dates, naming the parameter', () => {
+    for (const value of [
+      'yesterday', '2026-9-24', '2026-02-30', '2026-09-24T24:00:00',
+      '2026-09-24T16:60', '2026-09-24Z', '09/24/2026', '0050-01-01',
+    ]) {
+      expect(() => toSqliteUtcBound(value, 'lower', 'from_date')).toThrow(/from_date/);
+    }
   });
 });
 

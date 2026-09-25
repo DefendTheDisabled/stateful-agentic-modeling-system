@@ -1087,3 +1087,52 @@ describe('CP-070: search excludes inactive rows from results, counts, and rankin
       .toBeCloseTo(1 / (K_VECTOR + 1), 10); // active ranks are rebuilt after quarantine
   });
 });
+
+// ─── since bound against production-form timestamps ─────────
+// GOLDEN_ENTRIES store ISO 'T' timestamps, but production stores SQLite UTC text
+// ('YYYY-MM-DD HH:MM:SS'). Raw ISO bounds compared correctly only against the 'T'
+// fixture, which is how the text-comparison defect went unseen (state-model:890).
+
+describe('since bound against SQLite UTC timestamps', () => {
+  let sDb: Database;
+  const ON_OR_AFTER_MARCH_5 = ['test-entry-001', 'test-entry-004', 'test-entry-006', 'test-entry-008', 'test-entry-011'];
+  const ids = (output: { results: { entry_id: string }[] }) => output.results.map(r => r.entry_id).sort();
+
+  beforeAll(() => {
+    sDb = createTestDb().db;
+    seedProjectMeta(sDb);
+    seedEntries(sDb, GOLDEN_ENTRIES.map(e => ({
+      ...e,
+      created_at: e.created_at.replace('T', ' '),
+      modified_at: e.modified_at.replace('T', ' '),
+    })));
+  });
+
+  afterAll(() => {
+    cleanupDb(sDb);
+  });
+
+  test('date, date-time, Z and offset forms select the same UTC window', async () => {
+    for (const since of ['2026-03-05', '2026-03-05T00:00:00', '2026-03-05T00:00:00Z', '2026-03-04T19:00:00-05:00']) {
+      const result = await hybridSearch(sDb, { since, max_results: 20 });
+      expect(ids(result)).toEqual(ON_OR_AFTER_MARCH_5);
+    }
+  });
+
+  test('an offset is converted to UTC before comparison', async () => {
+    // 06:00 at UTC-5 is 11:00 UTC: 004 (11:00) stays; 001 and 011 (10:30) drop out
+    const result = await hybridSearch(sDb, { since: '2026-03-05T06:00:00-05:00', max_results: 20 });
+    expect(ids(result)).toEqual(['test-entry-004', 'test-entry-006', 'test-entry-008']);
+  });
+
+  test('query mode applies the converted bound', async () => {
+    const result = await hybridSearch(sDb, { query: 'depositions', since: '2026-03-05T00:00:00Z', max_results: 20 });
+    const found = result.results.map(r => r.entry_id);
+    expect(found).toContain('test-entry-011');
+    expect(found).not.toContain('test-entry-003');
+  });
+
+  test('an unparseable since rejects with an error naming the parameter', async () => {
+    await expect(hybridSearch(sDb, { since: 'last week' })).rejects.toThrow(/since/);
+  });
+});

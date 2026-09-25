@@ -28,6 +28,7 @@ import type {
 import { SESSION_SEARCH_RRF_K, SESSION_CONTENT_PREVIEW_LENGTH, SESSION_SEARCH_MAX_RESULTS } from '../constants.js';
 import type { SamsConfig } from '../plugin/config.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
+import { toSqliteUtcBound } from '../utils/date-bounds.js';
 import { samsDebug } from '../core/debug.js';
 
 // ─── Module-level cached connection ────────────────────────────
@@ -398,6 +399,11 @@ export function sessionList(
   },
 ): SessionListResult[] {
   const limit = params.limit ?? 50;
+  // Date bounds are converted to the stored SQLite UTC form the query compares (state-model:890).
+  // They are computed before the try below, whose catch returns [], so an unparseable value
+  // reaches the caller as an error instead of an empty list.
+  const fromBound = params.from_date ? toSqliteUtcBound(params.from_date, 'lower', 'from_date') : undefined;
+  const toBound = params.to_date ? toSqliteUtcBound(params.to_date, 'upper', 'to_date') : undefined;
 
   try {
     // Build WHERE clauses for date filtering + project scoping + origin filtering
@@ -410,13 +416,13 @@ export function sessionList(
       queryParams.push(projectId);
     }
 
-    if (params.from_date) {
+    if (fromBound) {
       conditions.push("datetime(m_stats.first_ts / 1000, 'unixepoch') >= ?");
-      queryParams.push(params.from_date);
+      queryParams.push(fromBound);
     }
-    if (params.to_date) {
+    if (toBound) {
       conditions.push("datetime(m_stats.last_ts / 1000, 'unixepoch') <= ?");
-      queryParams.push(params.to_date);
+      queryParams.push(toBound);
     }
 
     // CP-037: Origin filter — derived from parent_id
