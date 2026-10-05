@@ -520,6 +520,49 @@ describe('MessageHandler', () => {
       expect((msg.parts[0] as any).text).toBe('Test content');
     });
 
+    test('CP-stm-076: two injection messages minted in the same millisecond get distinct IDs', () => {
+      // Pin the clock so both mints are guaranteed to share one millisecond; a test that
+      // merely checks non-empty IDs would pass on the old `sams-injection-${Date.now()}` mint.
+      const realNow = Date.now;
+      Date.now = () => 1_790_000_000_000;
+      try {
+        const a = handler.createInjectionMessage('block', 'ses_same_ms');
+        const b = handler.createInjectionMessage('notice', 'ses_same_ms');
+        expect(a.info.id).not.toBe(b.info.id);
+        // Shape kept: prefix and the millisecond stamp stay readable in logs.
+        expect(a.info.id).toMatch(/^sams-injection-1790000000000-\d+$/);
+        expect(b.info.id).toMatch(/^sams-injection-1790000000000-\d+$/);
+      } finally {
+        Date.now = realNow;
+      }
+    });
+
+    test('CP-stm-076: a replayed block and an activation notice in one pass carry distinct IDs', async () => {
+      // The live trigger: handleNormalTurn unshifts the cached block, then handleActivation
+      // pushes a notification in the same hook pass. Drive that pass with the clock pinned.
+      seedEntries(db, GOLDEN_ENTRIES.slice(0, 3));
+      await handler.handleTransform({}, makeOutput([makeUserMessage('Initial question', 'ses_pass')]));
+      const ctx = sessionManager.getSession('ses_pass')!;
+      expect(ctx.cachedInjectionMarkdown).toBeTruthy();
+      const realNow = Date.now;
+      Date.now = () => 1_790_000_000_000;
+      try {
+        const output = makeOutput([makeUserMessage('Follow up question about the case theory', 'ses_pass')]);
+        // Stand in for a critical-monitor notification so the pass mints a second message.
+        (handler as any).handleActivation = async (o: TransformOutput) => {
+          o.messages.push(handler.createInjectionMessage('<sams:activation>n</sams:activation>', 'ses_pass'));
+          return { output: o, succeeded: true };
+        };
+        const result = await handler.handleTransform({}, output);
+        const ids = result.messages.map(m => m.info.id);
+        const samsIds = ids.filter(id => id.startsWith('sams-injection-'));
+        expect(samsIds).toHaveLength(2);
+        expect(new Set(ids).size).toBe(ids.length);
+      } finally {
+        Date.now = realNow;
+      }
+    });
+
     test('handles messages with tool parts in turn building', () => {
       const messages: OpenCodeMessage[] = [
         makeUserMessage('Read the file', 'ses_tool'),

@@ -58,6 +58,9 @@ import {
   readMigrationStatus,
 } from './lifecycle-authority.js';
 
+/** CP-stm-076: per-process sequence that makes injection message IDs unique. */
+let injectionMessageSequence = 0;
+
 // ─── Types ───────────────────────────────────────────────
 
 /**
@@ -1072,7 +1075,11 @@ export class MessageHandler {
       info: {
         role: 'user',
         sessionID: sessionId,
-        id: `sams-injection-${Date.now()}`,
+        // CP-stm-076: the millisecond stamp alone collided when one hook pass minted two
+        // messages (replayed block + notification); OpenCode's appendedTailCount then
+        // declined on the duplicate and marked no request-only tail. The per-process
+        // sequence makes every mint unique while keeping the readable shape.
+        id: `sams-injection-${Date.now()}-${++injectionMessageSequence}`,
         agent: 'sams',
       },
       parts: [
