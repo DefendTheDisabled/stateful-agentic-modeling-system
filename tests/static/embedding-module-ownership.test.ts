@@ -550,12 +550,13 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // notices), which edit message.ts under their own authority. None appends a part to
     // a host message: CP-stm-078 hands notices to OpenCode's writer (H2/H10) or, under
     // "allow", adds a whole SAMS message to the request, as before. Previous pins ef740d72…
-    // (SAMS cbf3b6a), 97741aae… (CP-stm-077, SAMS 8e56e32) and 23234750… (CP-stm-078
-    // readers, SAMS 3f7883a).
+    // (SAMS cbf3b6a), 97741aae… (CP-stm-077, SAMS 8e56e32), 23234750… (CP-stm-078
+    // readers, SAMS 3f7883a) and ef1358d5… (CP-stm-078 notice host, SAMS 99fe621; re-pinned
+    // for the review fixes: one pending start per session, semantic revisions read once).
     // CP-062's claim is unchanged: CP-062 itself did not edit this file.
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('ef1358d55b8b56409789f2d5af55a9780746f2c53bde7ed882175a0d450893a0');
+      .toBe('ffc60c8644700af13e88e23e4bc9a072ea84b18c117e9cbd8b62b2f7ada33b66');
   });
 
   test('the registered hook set is frozen - none added', () => {

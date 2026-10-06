@@ -170,29 +170,29 @@ export function computeChangeList(
   }
 
   // ── 2. New or changed critical entries ──
+  // One statement: each candidate carries the revision the session was last told — the latest
+  // row (by id) that is held, still saved, or a request-only change notice. No such row, or one
+  // without a revision (written before CP-stm-078), means "unknown": the entry is reported.
   if (boundMs !== null) {
-    const criticalRows = db.query<EntryRow, [string]>(`
-      SELECT ${ENTRY_COLUMNS}
+    const criticalRows = db.query<EntryRow & { told_revision: string | null }, [string, string]>(`
+      SELECT ${ENTRY_COLUMNS},
+        (SELECT il.observed_revision FROM injection_log il
+          WHERE il.session_id = ? AND il.state_entry_id = se.id
+            AND (il.still_in_context = 1
+                 OR il.carrier_saved = 1
+                 OR (il.injection_type IN ('critical_monitor', 'refresh') AND il.notice_key IS NULL))
+          ORDER BY il.id DESC LIMIT 1) AS told_revision
       FROM state_entries se
       WHERE (se.foundational = 1 OR se.injection_priority = 'ALWAYS_LOADED')
         AND se.modified_at >= ?
         AND se.invalid_at IS NULL
         AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
         AND se.epistemic_status NOT IN ('eliminated', 'superseded')
-    `).all(toStoredUtcSecond(boundMs));
-    const toldRow = db.prepare<{ observed_revision: string | null }, [string, number]>(`
-      SELECT observed_revision FROM injection_log
-      WHERE session_id = ? AND state_entry_id = ?
-        AND (still_in_context = 1
-             OR carrier_saved = 1
-             OR (injection_type IN ('critical_monitor', 'refresh') AND notice_key IS NULL))
-      ORDER BY id DESC LIMIT 1
-    `);
+    `).all(sessionId, toStoredUtcSecond(boundMs));
     for (const row of criticalRows) {
       if (!isActiveEntryType(row.type) || lines.has(row.id)) continue;
       const entry = snapshot(row);
-      const told = toldRow.get(sessionId, row.id);
-      if (told && told.observed_revision != null && told.observed_revision === entry.revision) continue;
+      if (row.told_revision != null && row.told_revision === entry.revision) continue;
       lines.set(entry.stateEntryId, { kind: 'critical', entry, successor: null, ackType: 'critical_monitor' });
     }
   }
@@ -249,10 +249,43 @@ function renderLine(line: ChangeLine, projectName: string): string[] {
 
 const NOTICE_HEADER = 'SAMS: these entries changed. Retrieve the current entry, or the successor named, with sams_get_state.';
 
+/** An opt-in semantic candidate with the entry as read once, before the notice is stored. */
+export type SnapshotCandidate = ActivationCandidate & { snapshot: EntrySnapshot };
+
+/**
+ * Read each semantic candidate's entry once, when the notice is formed: the preview, the notice
+ * key and the acknowledgement all use this read, so an edit made while the notice is being stored
+ * is reported later rather than recorded as told (§4.4, "the revisions written are those computed
+ * when the list was formed"). Missing, inactive or no-longer-current entries are dropped.
+ */
+export function snapshotSemanticCandidates(
+  db: Database,
+  candidates: readonly ActivationCandidate[],
+): SnapshotCandidate[] {
+  const read = db.prepare<EntryRow, [string]>(`SELECT ${ENTRY_COLUMNS} FROM state_entries se WHERE se.entry_id = ?`);
+  const out: SnapshotCandidate[] = [];
+  for (const candidate of candidates) {
+    const row = read.get(candidate.entry_id);
+    if (!row || !isActiveEntryType(row.type)) continue;
+    const entry = snapshot(row);
+    if (isNoLongerCurrent(entry)) continue;
+    out.push({
+      ...candidate,
+      title: entry.title,
+      type: entry.type,
+      content: entry.content,
+      compact_summary: entry.compactSummary,
+      confidence: entry.confidence,
+      snapshot: entry,
+    });
+  }
+  return out;
+}
+
 export interface ChangeNotice {
   text: string;
   included: ChangeLine[];
-  semantic: ActivationCandidate[];
+  semantic: SnapshotCandidate[];
   tokens: number;
 }
 
@@ -263,7 +296,7 @@ export interface ChangeNotice {
  */
 export function formatChangeNotice(
   allLines: readonly ChangeLine[],
-  semanticCandidates: readonly ActivationCandidate[],
+  semanticCandidates: readonly SnapshotCandidate[],
   projectName: string,
   tokenBudget: number,
   turn?: number,
@@ -294,7 +327,7 @@ export function formatChangeNotice(
     blocks.push(body.join('\n'));
   }
 
-  const semantic: ActivationCandidate[] = [];
+  const semantic: SnapshotCandidate[] = [];
   if (semanticCandidates.length > 0) {
     let semanticTokens = 30; // the semantic block's own wrapper
     for (const candidate of semanticCandidates) {
@@ -328,17 +361,13 @@ export function formatChangeNotice(
  * successors and semantic candidates). The epoch (the latest completed compaction, or 'none')
  * keeps a notice hidden by native compaction from answering for a later identical list.
  */
-export function changeNoticeKey(db: Database, epochId: string, notice: ChangeNotice): string {
+export function changeNoticeKey(epochId: string, notice: ChangeNotice): string {
   const parts: unknown[] = notice.included.map(line => [
     line.entry.entryId, line.entry.revision, line.entry.version, line.kind,
     line.successor ? [line.successor.entryId, line.successor.revision, line.successor.version] : null,
   ]);
-  const revisionOf = db.prepare<{ content: string; epistemic_status: string; invalid_at: string | null; version: number }, [string]>(
-    'SELECT content, epistemic_status, invalid_at, version FROM state_entries WHERE entry_id = ?',
-  );
   for (const candidate of notice.semantic) {
-    const row = revisionOf.get(candidate.entry_id);
-    parts.push(['semantic', candidate.entry_id, row ? computeObservedRevision(row.content, row.epistemic_status, row.invalid_at) : null, row?.version ?? null]);
+    parts.push(['semantic', candidate.snapshot.entryId, candidate.snapshot.revision, candidate.snapshot.version]);
   }
   const hasher = new Bun.CryptoHasher('sha256');
   hasher.update(JSON.stringify(parts));
@@ -367,9 +396,6 @@ export function acknowledgeChanges(
     FROM state_entries se
     WHERE se.id = ? AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
   `);
-  const semanticRow = db.prepare<EntryRow, [string]>(
-    `SELECT ${ENTRY_COLUMNS} FROM state_entries se WHERE se.entry_id = ?`,
-  );
   db.transaction(() => {
     for (const line of notice.included) {
       insert.run(sessionId, line.entry.contentHash, line.ackType, noticeKey, line.entry.revision, saved, line.entry.stateEntryId);
@@ -378,9 +404,7 @@ export function acknowledgeChanges(
       }
     }
     for (const candidate of notice.semantic) {
-      const row = semanticRow.get(candidate.entry_id);
-      if (!row || !isActiveEntryType(row.type)) continue;
-      const entry = snapshot(row);
+      const entry = candidate.snapshot;
       insert.run(sessionId, entry.contentHash, 'activation', noticeKey, entry.revision, saved, entry.stateEntryId);
     }
   })();

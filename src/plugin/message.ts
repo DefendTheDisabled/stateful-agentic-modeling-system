@@ -56,6 +56,7 @@ import {
   changeNoticeKey,
   computeChangeList,
   formatChangeNotice,
+  snapshotSemanticCandidates,
 } from '../activation/change-monitor.js';
 import {
   applyReconciliation,
@@ -602,9 +603,6 @@ export class MessageHandler {
       return;
     }
     context.samsLifecycleAdopted = true;
-    // A new admission: a start supplied at an earlier admission that was refused before saving
-    // was never stored, so it no longer blocks a writer start.
-    context.suppliedStartKey = null;
 
     const ownsStartup = this.beginStartup(context);
     try {
@@ -613,14 +611,18 @@ export class MessageHandler {
       const history = this.readNoticeHistory(context);
       if (!history || history.present) return;
 
-      const start = await this.selectStartBlock(context, promptText, history.anyStart);
+      // A pending start (selected, not yet seen in stored history) is supplied again rather than
+      // selected anew: OpenCode stores a key once, so whichever write lands first is the only copy.
+      const reused = context.pendingStart != null;
+      const start = context.pendingStart
+        ?? await this.selectStartBlock(context, promptText, history.anyStart);
       if (!start) return;
       notices.push({ producer: SAMS_NOTICE_PRODUCER, key: start.key, text: start.text, kind: 'context' });
-      context.suppliedStartKey = start.key;
       context.noticeHistory = null;
       samsDebug.info('message', 'Admission: start block supplied for storage (H10)', {
         sessionId,
         key: start.key,
+        reused,
         bytes: start.text.length,
       });
       this.signalRuntimeReady();
@@ -704,6 +706,10 @@ export class MessageHandler {
         });
       }
     }
+    // Undo discards a pending start: never saved, or saved and now removed, the next opportunity
+    // selects afresh (§4.5: a removed later start falls due again). Undo cleanup runs before the
+    // next admission, so it cannot remove an admission still being saved.
+    if (pending.historyRemoval) context.pendingStart = null;
     context.recentTurns = [];
     context.ignoreTracking?.clear();
     context.noticeHistory = null;
@@ -729,12 +735,14 @@ export class MessageHandler {
     try {
       const view = readSessionView(this.deps.db, sessionDb, context.session_id);
       applyReconciliation(this.deps.db, context.session_id, view);
-      if (context.suppliedStartKey && view.noticeKeys.has(context.suppliedStartKey)) {
-        context.suppliedStartKey = null;
+      // A pending start whose key is now anywhere in stored history has been saved; it is no
+      // longer pending (after a native compaction it may no longer be current, and a fresh one is due).
+      if (context.pendingStart && view.noticeKeys.has(context.pendingStart.key)) {
+        context.pendingStart = null;
       }
       const presence = view.presence;
       if (presence.present) {
-        context.suppliedStartKey = null;
+        context.pendingStart = null;
         context.session_injected = true;
         context.noticeHistory = presence;
       } else {
@@ -780,7 +788,10 @@ export class MessageHandler {
         { noticeKey: key },
       );
       context.entries_loaded = result.metadata.tier_1_entries + result.metadata.tier_2_entries;
-      return { key, text: this.formatStartBlock(result), selectionMs };
+      const start = { key, text: this.formatStartBlock(result), selectionMs };
+      // Pending until stored history shows its key; reused by every later supply or store.
+      context.pendingStart = start;
+      return start;
     } finally {
       context.startSelectionInFlight = false;
     }
@@ -793,16 +804,12 @@ export class MessageHandler {
     host: NoticeHostTransform,
     history: NonNullable<SessionContext['noticeHistory']>,
   ): Promise<void> {
-    if (context.suppliedStartKey) {
-      samsDebug.debug('message', 'Notice host: start supplied at admission not yet stored — no second start', {
-        sessionId: context.session_id,
-        key: context.suppliedStartKey,
-      });
-      return;
-    }
-    let start: { key: string; text: string; selectionMs: number } | null;
+    // A pending start (supplied at an admission or refused by an earlier store, not yet seen in
+    // stored history) is stored under its own key; no second start is selected. If its admission
+    // is still being saved, OpenCode keeps one copy of the key.
+    let start: { key: string; text: string; selectionMs: number } | null = context.pendingStart ?? null;
     try {
-      start = await this.selectStartBlock(context, this.extractLatestUserPrompt(messages), history.anyStart);
+      start ??= await this.selectStartBlock(context, this.extractLatestUserPrompt(messages), history.anyStart);
     } catch (err) {
       samsDebug.error('message', 'Notice host: start selection failed', {
         sessionId: context.session_id,
@@ -823,12 +830,13 @@ export class MessageHandler {
       return;
     }
     if (result === 'refused') {
-      samsDebug.warn('message', 'Notice host: start store refused — due again at the next preparation', {
+      samsDebug.warn('message', 'Notice host: start store refused — the same start is due again at the next preparation', {
         sessionId: context.session_id,
       });
       return;
     }
     confirmNoticeRows(this.deps.db, context.session_id, start.key);
+    context.pendingStart = null;
     context.session_injected = true;
     context.noticeHistory = {
       present: true,
@@ -866,10 +874,10 @@ export class MessageHandler {
     context.recentTurns = turns;
     const listed = new Set(lines.flatMap(line => [line.entry.entryId, line.successor?.entryId ?? '']));
     const semantic = latestText
-      ? (await collectSemanticCandidates(
+      ? snapshotSemanticCandidates(this.deps.db, (await collectSemanticCandidates(
         this.deps.db, latestText, context, this.getRecentUserMessages(messages), turns,
         this.deps.embeddingProvider, this.deps.activationMode ?? DEFAULT_ACTIVATION_MODE, this.deps.vecAvailable ?? false,
-      )).filter(candidate => !listed.has(candidate.entry_id))
+      )).filter(candidate => !listed.has(candidate.entry_id)))
       : [];
 
     const notice = formatChangeNotice(
@@ -883,7 +891,7 @@ export class MessageHandler {
 
     if (host.requestOnly === 'refuse') {
       if (!host.store) return;
-      const key = changeNoticeKey(this.deps.db, history.epochId, notice);
+      const key = changeNoticeKey(history.epochId, notice);
       let result: NoticeStoreResult;
       try {
         result = await host.store({ producer: SAMS_NOTICE_PRODUCER, key, text: notice.text, kind: 'event' });

@@ -940,6 +940,37 @@ describe('CP-stm-078 §4.4 — opt-in semantic activation shares the one notice'
     expect(oc.storeCalls.filter(c => c.kind === 'event')).toHaveLength(1);
   });
 
+  test('a semantic candidate edited while its notice is being stored is acknowledged at the read revision and reported later', async () => {
+    const { handler } = await startedSession('ses_sem_race', makeHandler(sessionManager, TRIGGER));
+    addTriggerEntries();
+    await admit(handler, 'ses_sem_race', 'We need deposition preparation for the upcoming hearing');
+
+    const store = oc.storeFor('ses_sem_race');
+    const racingStore = async (input: NoticeStoreInput): Promise<NoticeStoreResult> => {
+      const result = await store(input);
+      if (input.kind === 'event') editEntry(30, 'Revised deposition preparation steps.');
+      return result;
+    };
+    const output: TransformOutput = { messages: [...oc.view('ses_sem_race')] };
+    await handler.handleTransform({
+      sessionID: 'ses_sem_race', responseID: 'resp', purpose: 'prompt',
+      notices: { requestOnly: 'refuse', store: racingStore },
+    }, output);
+
+    const first = oc.storeCalls.filter(c => c.kind === 'event');
+    expect(first).toHaveLength(1);
+    expect(first[0].text).toContain('Comprehensive deposition preparation');
+    const ack = logRows('ses_sem_race').find(r => r.notice_key === first[0].key && r.injection_type === 'activation')!;
+    expect(ack.observed_revision).toBe(
+      computeObservedRevision('Comprehensive deposition preparation steps for the hearing.', 'asserted', null),
+    );
+
+    await prepare(handler, 'ses_sem_race');
+    const events = oc.storeCalls.filter(c => c.kind === 'event');
+    expect(events).toHaveLength(2);
+    expect(events[1].text).toContain('Deposition preparation guide — updated.');
+  });
+
   test('control: with semantic activation off (the default), the same text adds nothing', async () => {
     const { handler } = await startedSession('ses_sem_off');
     addTriggerEntries();
@@ -1055,18 +1086,66 @@ describe('CP-stm-078 §8.8 — fork', () => {
 // ─── §8.9 admission refusal ─────────────────────────────────────
 
 describe('CP-stm-078 §8.9 — admission refusal', () => {
-  test('refused before saving: no held rows; the next admission selects again; same caller ID keeps only the saved attempt', async () => {
+  test('refused before saving: no held rows; the next admission supplies the same pending start, stored once', async () => {
     oc.createSession('ses_rf');
     const handler = makeHandler();
     const first = await admit(handler, 'ses_rf', 'Review the authentication design', { save: false, id: 'msg_fixed_0001' });
     expect(first.notices).toHaveLength(1);
+    const key = first.notices[0].key;
+    expect(logRows('ses_rf').filter(r => r.notice_key === key).every(r => r.still_in_context === 0 && r.carrier_saved === 0)).toBe(true);
+    const rowsBefore = logRows('ses_rf').length;
+
     const second = await admit(handler, 'ses_rf', 'Review the authentication design', { id: 'msg_fixed_0001' });
+    expect(second.notices.map(n => n.key)).toEqual([key]); // re-supplied, not selected again
+    expect(logRows('ses_rf')).toHaveLength(rowsBefore); // no second selection, no new rows
+    await prepare(handler, 'ses_rf');
+    expect(oc.notices('ses_rf', 'context')).toHaveLength(1);
+    expect(logRows('ses_rf').filter(r => r.notice_key === key).every(r => r.still_in_context === 1 && r.carrier_saved === 1)).toBe(true);
+  });
+
+  test('refused before saving, then a restart: the new process selects again; only the saved attempt is held', async () => {
+    oc.createSession('ses_rf2');
+    const first = await admit(makeHandler(), 'ses_rf2', 'Review the authentication design', { save: false, id: 'msg_fixed_0002' });
+    const restarted = makeHandler(new SessionManager());
+    const second = await admit(restarted, 'ses_rf2', 'Review the authentication design', { id: 'msg_fixed_0002' });
     expect(second.notices).toHaveLength(1);
     expect(second.notices[0].key).not.toBe(first.notices[0].key);
-    await prepare(handler, 'ses_rf');
-    const rows = logRows('ses_rf');
+    await prepare(restarted, 'ses_rf2');
+    const rows = logRows('ses_rf2');
     expect(rows.filter(r => r.notice_key === first.notices[0].key).every(r => r.still_in_context === 0 && r.carrier_saved === 0)).toBe(true);
     expect(rows.filter(r => r.notice_key === second.notices[0].key).every(r => r.still_in_context === 1 && r.carrier_saved === 1)).toBe(true);
+  });
+
+  test('refused before saving while a loop runs: the next preparation stores the pending start (once)', async () => {
+    oc.createSession('ses_rf3');
+    oc.user('ses_rf3', 'Earlier work before SAMS stored starts');
+    oc.assistant('ses_rf3', 'Earlier answer.');
+    const handler = makeHandler();
+    const refused = await admit(handler, 'ses_rf3', 'Continue with the authentication review', { save: false });
+    const key = refused.notices[0].key;
+    await prepare(handler, 'ses_rf3');
+    await prepare(handler, 'ses_rf3');
+    const starts = oc.storeCalls.filter(c => c.kind === 'context');
+    expect(starts.map(c => c.key)).toEqual([key]);
+    expect(starts[0].result).toBe('stored');
+    expect(oc.notices('ses_rf3', 'context')).toHaveLength(1);
+    // The next admission finds the start present and supplies nothing.
+    const next = await admit(handler, 'ses_rf3', 'Next real message');
+    expect(next.notices).toHaveLength(0);
+  });
+
+  test('two admissions before either is stored supply one key; OpenCode keeps one block', async () => {
+    oc.createSession('ses_two');
+    const handler = makeHandler();
+    const a = await admit(handler, 'ses_two', 'Review the authentication design', { save: false });
+    const b = await admit(handler, 'ses_two', 'And check the deadline', { save: false });
+    expect(b.notices.map(n => n.key)).toEqual(a.notices.map(n => n.key));
+    // OpenCode then saves both admissions; the second write of the key is skipped as held.
+    expect(oc.storeNotice('ses_two', a.notices[0])).toBe('stored');
+    oc.insert('ses_two', { id: a.id, role: 'user', agent: 'build' }, [{ type: 'text', text: 'Review the authentication design' }]);
+    expect(oc.storeNotice('ses_two', b.notices[0])).toBe('existing');
+    oc.insert('ses_two', { id: b.id, role: 'user', agent: 'build' }, [{ type: 'text', text: 'And check the deadline' }]);
+    expect(oc.notices('ses_two', 'context')).toHaveLength(1);
   });
 
   test('refused after saving: the start is present; no reselection', async () => {

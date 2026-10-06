@@ -558,11 +558,14 @@ export interface SessionContext {
   /** CP-stm-078: a start selection is running for this session (admission and preparation overlap). */
   startSelectionInFlight?: boolean;
   /**
-   * CP-stm-078: key of a start supplied at an admission (H10) and not yet seen in stored history.
-   * While set, a preparation does not store a second start through the writer; it clears when the
-   * key is found, and at the next admission (an admission refused before saving stored nothing).
+   * CP-stm-078: the session's pending start — selected (supplied at an admission through H10, or
+   * offered to the writer through H2) and not yet seen in stored history. While set, SAMS selects
+   * no other start: a later admission supplies it again and a preparation stores it under its own
+   * key, so OpenCode keeps at most one copy. Cleared when its key is found in stored history, when
+   * the writer answers "stored"/"existing", and on an undo (removal) signal. Process memory only:
+   * after a restart an unsaved attempt's rows simply stay unheld.
    */
-  suppliedStartKey?: string | null;
+  pendingStart?: { key: string; text: string; selectionMs: number } | null;
   /** CP-stm-078: session-once maintenance/backup is running (admission and preparation overlap). */
   samsStartupInFlight?: boolean;
 }
