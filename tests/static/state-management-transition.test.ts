@@ -312,7 +312,8 @@ describe('CP-070 marker/ICM boundary instruction contract', () => {
   // boundary exactly as production has it.
   // CP-stm-075 C06: the ICM list clause is gone (the ICM handle it named is stale), and the
   // value clause now carries the same origin and re-fetch licensing facts as canonical Base.
-  const FALLBACK_ASSIGNMENT = `  BASE_INSTRUCTIONS = "[SAMS] Session-start state (<sams:state>) and activation notices (<sams:activation>) are message text, not tool outputs. SAMS replays or recomputes session-start state across turns and delivers activation notices when emitted. Results from sams_search and sams_get_state are ordinary tool outputs; manage each by its value to the work ahead, not by its SAMS origin; identified state can be retrieved again when needed.";`;
+  // CP-stm-078 §5.2 C: the replay clause is replaced by the compression/no-re-send sentence.
+  const FALLBACK_ASSIGNMENT = `  BASE_INSTRUCTIONS = "[SAMS] Session-start state (<sams:state>) and activation notices (<sams:activation>) are message text, not tool outputs. Compressing a stored <sams:state> block or notice does not cause SAMS to send it again; current state remains available through sams_search and sams_get_state. Results from sams_search and sams_get_state are ordinary tool outputs; manage each by its value to the work ahead, not by its SAMS origin; identified state can be retrieved again when needed.";`;
 
   test('the independent fallback carries the exact corrected boundary assignment', () => {
     const source = read(paths.pluginSystemInstructions);
@@ -325,7 +326,8 @@ describe('CP-070 marker/ICM boundary instruction contract', () => {
 
     // Same behavioural distinction as canonical Base, in compact form.
     expect(source).toContain('are message text, not tool outputs.');
-    expect(source).toContain('SAMS replays or recomputes session-start state across turns and delivers activation notices when emitted');
+    expect(source).toContain('Compressing a stored <sams:state> block or notice does not cause SAMS to send it again');
+    expect(source).not.toContain('SAMS replays or recomputes session-start state');
     expect(source).toContain('manage each by its value to the work ahead, not by its SAMS origin');
     expect(source).toContain('identified state can be retrieved again when needed');
     expect(source).not.toContain('manageable-outputs');
@@ -346,9 +348,10 @@ describe('CP-070 marker/ICM boundary instruction contract', () => {
     // CP-stm-075 C05: origin, delivery and licensing distinctions survive; the stale ICM
     // list clause does not.
     expect(base).toContain('SAMS supplies `<sams:state>` and `<sams:activation>` as message text, not tool outputs.');
-    expect(base).toContain('neither needs management or preservation from you');
-    expect(base).toContain('SAMS replays or recomputes session-start state under its lifecycle');
-    expect(base).toContain('delivers activation notices when emitted');
+    // CP-stm-078 §5.2 C replaces the replay/no-management clause.
+    expect(base).toContain('Compressing a stored `<sams:state>` block or notice does not cause SAMS to send it again');
+    expect(base).not.toContain('neither needs management or preservation from you');
+    expect(base).not.toContain('SAMS replays or recomputes session-start state');
     expect(base).toContain('are ordinary tool outputs');
     expect(base).toContain('manage each by its value to the work ahead, not by its SAMS origin');
     expect(base).toContain('identified state can be retrieved again when needed');

@@ -91,13 +91,14 @@ describe('CP-stm-075 C03a shared-skill completions', () => {
   });
 
   test('C03a.2: the activation-notice rule sits with the other rated events, before the score table', () => {
-    const item = lines.findIndex(line => line.startsWith('3. **Critical `<sams:activation>` notices**'));
+    // CP-stm-078 renamed the item from "Critical" to "State-change" notices, matching Base.
+    const item = lines.findIndex(line => line.startsWith('3. **State-change `<sams:activation>` notices**'));
     const modeOne = lines.findIndex(line => line.startsWith('2. **Mode 1 injected entries**'));
     const scoreTable = lines.findIndex(line => line.startsWith('| Score | When to use |'));
     expect(item).toBeGreaterThan(-1);
     expect(headingAbove(item)).toBe('## Retrieval Ratings');
     expect(lines.slice(item, item + 3).join('\n')).toBe(
-      '3. **Critical `<sams:activation>` notices** — rate an entry the notice led you to\n' +
+      '3. **State-change `<sams:activation>` notices** — rate an entry the notice led you to\n' +
         '   retrieve or materially use, by its actual contribution; a notice you only\n' +
         '   observed, or a retrieval that did not help, receives no rating.',
     );

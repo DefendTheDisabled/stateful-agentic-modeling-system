@@ -313,7 +313,7 @@ try {
   samsDebug.warn('system-instructions', 'Failed to load system instruction prompts — using minimal fallbacks', {
     error: err instanceof Error ? err.message : String(err),
   });
-  BASE_INSTRUCTIONS = "[SAMS] Session-start state (<sams:state>) and activation notices (<sams:activation>) are message text, not tool outputs. SAMS replays or recomputes session-start state across turns and delivers activation notices when emitted. Results from sams_search and sams_get_state are ordinary tool outputs; manage each by its value to the work ahead, not by its SAMS origin; identified state can be retrieved again when needed.";
+  BASE_INSTRUCTIONS = "[SAMS] Session-start state (<sams:state>) and activation notices (<sams:activation>) are message text, not tool outputs. Compressing a stored <sams:state> block or notice does not cause SAMS to send it again; current state remains available through sams_search and sams_get_state. Results from sams_search and sams_get_state are ordinary tool outputs; manage each by its value to the work ahead, not by its SAMS origin; identified state can be retrieved again when needed.";
   STATE_UPDATE_INSTRUCTIONS = '[SAMS State Updates] Load /sams-state-update before tasking state-manager. Task state-manager after major decisions, working-model changes, before delegation, approaching compaction.';
   SETUP_INSTRUCTIONS = '[SAMS Setup] SAMS plugin is installed but state_update_agents is not configured. Discuss with user which agents should help with state updates.';
 }

@@ -18,6 +18,7 @@ import { rateRetrieval } from '../../src/read/feedback.js';
 import { writeEffectiveConfigSnapshot, CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { logMode3Retrievals } from '../../src/plugin/tools.js';
 import { computeContentHash } from '../../src/injection/anti-feedback.js';
+import { computeObservedRevision } from '../../src/injection/revision.js';
 import { SqlSecurityError } from '../../src/errors.js';
 import type { SessionContext, SearchInput } from '../../src/types.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
@@ -680,6 +681,126 @@ describe('CP-029.07: logMode3Retrievals cross-project routing', () => {
     logMode3Retrievals(localDb, [
       { entry_id: 'ghost-uuid:1', content: 'Ghost content' },
     ], 'test-session-003', fedDb);
+  });
+});
+
+// CP-stm-078 §4.3 and U1 (answered A): only local retrievals record a carrier and revision.
+
+describe('CP-stm-078: retrieval carriers are local; remote homes keep their columns', () => {
+  const CARRIER_COLUMNS = ['notice_key', 'carrier_message_id', 'observed_revision', 'carrier_saved'];
+
+  type CarrierRow = {
+    injection_type: string; content_hash: string; still_in_context: number;
+    notice_key: string | null; carrier_message_id: string | null;
+    observed_revision: string | null; carrier_saved: number | null;
+  };
+  const CARRIER_SELECT = `SELECT injection_type, content_hash, still_in_context,
+    notice_key, carrier_message_id, observed_revision, carrier_saved
+    FROM injection_log WHERE session_id = ? ORDER BY id`;
+
+  function columnsOf(db: Database): string[] {
+    return db.query<{ name: string }, []>('PRAGMA table_info(injection_log)').all().map((r) => r.name);
+  }
+
+  /** Return a home's injection_log to its pre-CP-078 shape, as on a home this plugin never opened. */
+  function unmigrate(db: Database): void {
+    db.exec('DROP INDEX IF EXISTS idx_injection_session_notice');
+    db.exec('DROP INDEX IF EXISTS idx_injection_session_carrier');
+    for (const column of CARRIER_COLUMNS) db.exec(`ALTER TABLE injection_log DROP COLUMN ${column}`);
+  }
+
+  function accessCount(db: Database, entryId: string): number {
+    return db.query<{ access_count: number }, [string]>(
+      'SELECT access_count FROM state_entries WHERE entry_id = ?',
+    ).get(entryId)!.access_count;
+  }
+
+  test('a local retrieval with a carrier records the message, the delivery revision and saved', () => {
+    seedEntry(localDb, `${LOCAL_PROJECT_ID}:40`, { content: 'Local carried entry' });
+
+    logMode3Retrievals(localDb, [
+      { entry_id: `${LOCAL_PROJECT_ID}:40`, content: 'Local carried entry' },
+    ], 'carrier-session', fedDb, undefined, 'msg_assistant_1');
+
+    expect(localDb.query<CarrierRow, [string]>(CARRIER_SELECT).all('carrier-session')).toEqual([{
+      injection_type: 'mode3_retrieval',
+      content_hash: computeContentHash('Local carried entry'),
+      still_in_context: 1,
+      notice_key: null,
+      carrier_message_id: 'msg_assistant_1',
+      observed_revision: computeObservedRevision('Local carried entry', 'asserted', null),
+      carrier_saved: 1,
+    }]);
+  });
+
+  test('without a carrier (the MCP bridge) a local retrieval keeps today\'s row', () => {
+    seedEntry(localDb, `${LOCAL_PROJECT_ID}:43`, { content: 'Bridge entry' });
+
+    logMode3Retrievals(localDb, [
+      { entry_id: `${LOCAL_PROJECT_ID}:43`, content: 'Bridge entry' },
+    ], 'bridge-session', fedDb);
+
+    expect(localDb.query<CarrierRow, [string]>(CARRIER_SELECT).all('bridge-session')).toEqual([{
+      injection_type: 'mode3_retrieval',
+      content_hash: computeContentHash('Bridge entry'),
+      still_in_context: 1,
+      notice_key: null,
+      carrier_message_id: null,
+      observed_revision: null,
+      carrier_saved: null,
+    }]);
+  });
+
+  test('a remote home without the CP-078 columns still accepts a retrieval that carries a message ID', () => {
+    unmigrate(remoteDb);
+    expect(columnsOf(remoteDb)).not.toContain('carrier_message_id');
+    // Control: the fixture really lacks the columns, so a carrier insert cannot run there.
+    expect(() => remoteDb.prepare(
+      `INSERT INTO injection_log (session_id, state_entry_id, injection_type, content_hash, carrier_message_id)
+       VALUES ('x', 1, 'mode3_retrieval', 'h', 'm')`,
+    )).toThrow(/carrier_message_id/);
+
+    seedEntry(localDb, `${LOCAL_PROJECT_ID}:41`, { content: 'Local half' });
+    seedEntry(remoteDb, `${REMOTE_PROJECT_ID}:41`, { content: 'Remote half' });
+
+    logMode3Retrievals(localDb, [
+      { entry_id: `${LOCAL_PROJECT_ID}:41`, content: 'Local half' },
+      { entry_id: `${REMOTE_PROJECT_ID}:41`, content: 'Remote half' },
+    ], 'mixed-carrier-session', fedDb, undefined, 'msg_assistant_2');
+
+    // The remote batch committed with today's columns: one row, access counted.
+    expect(remoteDb.query<{ injection_type: string; content_hash: string; still_in_context: number }, [string]>(
+      'SELECT injection_type, content_hash, still_in_context FROM injection_log WHERE session_id = ?',
+    ).all('mixed-carrier-session')).toEqual([
+      { injection_type: 'mode3_retrieval', content_hash: computeContentHash('Remote half'), still_in_context: 1 },
+    ]);
+    expect(accessCount(remoteDb, `${REMOTE_PROJECT_ID}:41`)).toBe(1);
+    // A retrieval does not migrate another project's database.
+    expect(columnsOf(remoteDb)).not.toContain('carrier_message_id');
+
+    // The local half recorded its carrier.
+    const local = localDb.query<CarrierRow, [string]>(CARRIER_SELECT).all('mixed-carrier-session');
+    expect(local.map((r) => [r.carrier_message_id, r.carrier_saved])).toEqual([['msg_assistant_2', 1]]);
+    expect(accessCount(localDb, `${LOCAL_PROJECT_ID}:41`)).toBe(1);
+  });
+
+  test('a migrated remote home gets no carrier either: other projects are not monitored', () => {
+    expect(columnsOf(remoteDb)).toContain('carrier_message_id');
+    seedEntry(remoteDb, `${REMOTE_PROJECT_ID}:42`, { content: 'Remote migrated' });
+
+    logMode3Retrievals(localDb, [
+      { entry_id: `${REMOTE_PROJECT_ID}:42`, content: 'Remote migrated' },
+    ], 'remote-only-session', fedDb, undefined, 'msg_assistant_3');
+
+    expect(remoteDb.query<CarrierRow, [string]>(CARRIER_SELECT).all('remote-only-session')).toEqual([{
+      injection_type: 'mode3_retrieval',
+      content_hash: computeContentHash('Remote migrated'),
+      still_in_context: 1,
+      notice_key: null,
+      carrier_message_id: null,
+      observed_revision: null,
+      carrier_saved: null,
+    }]);
   });
 });
 

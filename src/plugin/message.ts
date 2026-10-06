@@ -34,6 +34,7 @@ import type {
 } from '../types.js';
 import {
   ACTIVATION_KEYWORD_WINDOW,
+  ACTIVATION_NOTIFICATION_TOKEN_BUDGET,
   DEFAULT_ACTIVATION_MODE,
   DEFAULT_ACTIVATION_READ_TOOLS,
 } from '../constants.js';
@@ -49,7 +50,21 @@ import {
 import { stripSAMSMarkers } from '../activation/stimulus.js';
 import { getContext } from '../injection/pipeline.js';
 import { formatInjection } from '../injection/formatting.js';
-import { checkActivation, resetInjectionLogForCompaction } from '../activation/engine.js';
+import { checkActivation, collectSemanticCandidates, resetInjectionLogForCompaction } from '../activation/engine.js';
+import {
+  acknowledgeChanges,
+  changeNoticeKey,
+  computeChangeList,
+  formatChangeNotice,
+} from '../activation/change-monitor.js';
+import {
+  applyReconciliation,
+  clearUnkeyedDeliveries,
+  confirmNoticeRows,
+  copyForkRows,
+  readSessionView,
+} from '../injection/held-state.js';
+import { SAMS_NOTICE_PRODUCER, readHistoryView } from '../session/stored-history.js';
 import { shouldRunMaintenance, runProgrammaticMaintenance } from '../lifecycle/maintenance.js';
 import { SessionManager } from './session.js';
 import { parseExcludedAgents } from './system-instructions.js';
@@ -59,7 +74,7 @@ import {
   hasAdoptedLifecycleAuthority,
   readMigrationStatus,
 } from './lifecycle-authority.js';
-import { isAuthoredUserMessage, isUserWrittenTextPart } from '../session/notice-marker.js';
+import { isAuthoredUserMessage, isStoredNotice, isUserWrittenTextPart } from '../session/notice-marker.js';
 
 /** CP-stm-076: per-process sequence that makes injection message IDs unique. */
 let injectionMessageSequence = 0;
@@ -97,6 +112,69 @@ export interface TransformOutput {
 
 // Keep legacy type alias for any external references
 export type TransformMessage = OpenCodeMessage;
+
+// ─── CP-stm-078: stored-notice host interface (CP-ctx-065 H2/H4/H10; CP-ocp-048 §3) ───
+
+export interface NoticeStoreInput {
+  producer: string;
+  key: string;
+  text: string;
+  kind?: 'event' | 'context';
+}
+
+export type NoticeStoreResult = 'stored' | 'existing' | 'refused';
+
+/** What SAMS reads from a notice host's transform input. Every field may be absent. */
+export interface NoticeHostTransform {
+  purpose: 'prompt' | 'compaction';
+  requestOnly: 'allow' | 'refuse';
+  store: ((input: NoticeStoreInput) => Promise<NoticeStoreResult>) | null;
+}
+
+/**
+ * CP-stm-078 §4.1: a notice host gives the transform `purpose` (H4); an older host passes `{}`.
+ * Read defensively; a missing `notices.requestOnly` means `"allow"`. `store` is absent on
+ * compaction requests, so its absence does not make the host an older one.
+ */
+export function readNoticeHostTransform(input: unknown): NoticeHostTransform | null {
+  if (!input || typeof input !== 'object') return null;
+  const record = input as Record<string, unknown>;
+  const purpose = record.purpose;
+  if (purpose !== 'prompt' && purpose !== 'compaction') return null;
+  const notices = record.notices && typeof record.notices === 'object'
+    ? record.notices as Record<string, unknown>
+    : null;
+  const requestOnly = notices?.requestOnly === 'refuse' ? 'refuse' : 'allow';
+  const rawStore = notices?.store;
+  const store = typeof rawStore === 'function'
+    ? (arg: NoticeStoreInput) => (rawStore as (a: NoticeStoreInput) => Promise<NoticeStoreResult>).call(notices, arg)
+    : null;
+  return { purpose, requestOnly, store };
+}
+
+/** `chat.message` hook input (subset SAMS reads). */
+export interface ChatMessageInput {
+  sessionID?: string;
+  agent?: string;
+  messageID?: string;
+  [key: string]: unknown;
+}
+
+/** `chat.message` hook output; `notices` is present (as `[]`) only on a notice host (H10). */
+export interface ChatMessageOutput {
+  message?: { role?: unknown; agent?: unknown; notice?: unknown; [key: string]: unknown };
+  parts?: OpenCodePart[];
+  notices?: unknown;
+  [key: string]: unknown;
+}
+
+/** `experimental.session.forked` hook input (OpenCode `SessionForkInfo`). */
+export interface SessionForkInput {
+  sourceSessionID?: unknown;
+  targetSessionID?: unknown;
+  messageIDMap?: unknown;
+  [key: string]: unknown;
+}
 
 /** Core dependencies injected into the MessageHandler */
 export interface MessageHandlerDeps {
@@ -280,6 +358,15 @@ export class MessageHandler {
     const migrationStatus = readMigrationStatus(this.deps.db);
     const adopted = hasAdoptedLifecycleAuthority(migrationStatus);
 
+    // ─── CP-stm-078 §4.1: notice host (H4 `purpose` present) ─────────────
+    // The start block is stored history and change notices are stored or request-only by the
+    // model's policy; nothing is unshifted or replayed, and no resume or lifecycle awareness
+    // reset runs. An older host (input `{}`) continues below unchanged apart from the guard.
+    const noticeHost = readNoticeHostTransform(_input);
+    if (noticeHost) {
+      return await this.handleNoticeHostTransform(output, context, messages, noticeHost, summarizing, adopted);
+    }
+
     // ─── CP-stm-077: native summarizing request ─────────────
     // Precedes the lifecycle/resume awareness-reset side effect as well as selection: the
     // summary replays an already-cached block byte-identically (or adds none) and runs no
@@ -336,6 +423,22 @@ export class MessageHandler {
     // admission must not send one request without the block and prepend it later); the
     // first-call/resume path's own awareness reset covers both, so they are consumed here.
     if (!context.session_injected || (context.session_injected && context.cachedInjectionMarkdown == null)) {
+      // CP-stm-078 §4.1 older-host guard: an OpenCode without stored notices serving a session
+      // whose history already holds a current SAMS start (rolled back after conversion) gets no
+      // request-only start, now or by replay; the session is marked started so this path is not
+      // re-entered, and session-once work still runs once.
+      if (this.storedStartPresentOnOlderHost(context)) {
+        this.deps.sessionManager.consumePendingSignals(sessionId, { compactionRefresh: true, historyRemoval: true });
+        context.session_injected = true;
+        context.cachedInjectionMarkdown = '';
+        if (!context.samsSessionStartupCompleted) {
+          await this.runStartupMaintenance(context);
+          await this.runStartupBackup(context);
+          context.samsSessionStartupCompleted = true;
+        }
+        samsDebug.info('message', 'Older host: stored SAMS start present — no request-only start', { sessionId });
+        return output;
+      }
       samsDebug.debug('message', 'Routing to handleFirstCall (Mode 1)', { sessionId });
       this.deps.sessionManager.consumePendingSignals(sessionId, { compactionRefresh: true, historyRemoval: true });
       return await this.handleFirstCall(output, context);
@@ -360,6 +463,485 @@ export class MessageHandler {
     // CP-035: Normal turn — replay cached Mode 1 injection + run Mode 2 activation.
     // Includes every ICM compression, large or small: neither is a compaction nor an undo.
     return await this.handleNormalTurn(output, context, messages);
+  }
+
+  // ─── CP-stm-078: notice host ─────────────────────────────────────
+
+  /**
+   * CP-stm-078 §4.1–§4.8: a messages-transform on a host with stored notices. Runs after the
+   * hook, identity/exclusion and session gates. Under `"refuse"` nothing in `output.messages` is
+   * added, changed or removed; under `"allow"` the only change is a request-only change notice.
+   */
+  private async handleNoticeHostTransform(
+    output: TransformOutput,
+    context: SessionContext,
+    messages: OpenCodeMessage[],
+    host: NoticeHostTransform,
+    summarizing: boolean,
+    adopted: boolean,
+  ): Promise<TransformOutput> {
+    // §4.7: nothing runs in a compaction-purpose transform (H4, or CP-stm-077's request marker).
+    if (host.purpose === 'compaction' || summarizing) {
+      samsDebug.debug('message', 'Notice host: compaction request — no SAMS work', { sessionId: context.session_id });
+      return output;
+    }
+    // §4.8: lifecycle gates govern new selection and new notices, not stored history; no
+    // awareness reset. On re-adoption the next read reconciles and the monitor catches up.
+    if (!adopted) {
+      context.samsLifecycleAdopted = false;
+      context.noticeHistory = null;
+      return output;
+    }
+    context.samsLifecycleAdopted = true;
+
+    // A throw here would fail the request (host contract), so every failure is logged instead.
+    const ownsStartup = this.beginStartup(context);
+    try {
+      if (ownsStartup) await this.runStartupMaintenance(context);
+      this.absorbHostSignals(context);
+      const history = this.readNoticeHistory(context);
+      if (!history) return output;
+
+      if (!history.present) {
+        // §4.2: a start that falls due with no admission in progress is stored through H2.
+        if (host.store) await this.storeStartThroughWriter(context, messages, host, history);
+        return output;
+      }
+
+      await this.deliverChangeNotice(output, context, messages, host, history);
+      this.signalRuntimeReady();
+      return output;
+    } catch (err) {
+      samsDebug.error('message', 'Notice host: transform work failed (request continues unchanged)', {
+        sessionId: context.session_id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return output;
+    } finally {
+      if (ownsStartup) {
+        try {
+          await this.finishStartup(context);
+        } catch (err) {
+          samsDebug.warn('message', 'Notice host: session-once backup failed (non-fatal)', {
+            sessionId: context.session_id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+  }
+
+  /**
+   * CP-stm-078 §4.2 (H10): at an eligible admission on a notice host, supply a due start block,
+   * selected from the admitted message's user-written text. OpenCode stores it after any date
+   * marker and before the user message; SAMS confirms it from stored history later.
+   */
+  async handleChatMessage(input: ChatMessageInput, output: ChatMessageOutput): Promise<void> {
+    // A throw from chat.message would fail the admission; SAMS never does that.
+    try {
+      await this.supplyAdmissionStart(input, output);
+    } catch (err) {
+      samsDebug.error('message', 'Admission: SAMS work failed (admission continues without a start)', {
+        sessionId: input?.sessionID,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async supplyAdmissionStart(input: ChatMessageInput, output: ChatMessageOutput): Promise<void> {
+    if (!this.hookEnabled) return;
+    const notices = output?.notices;
+    if (!Array.isArray(notices)) return; // older host: no H10 capability
+    const info = output.message;
+    const sessionId = typeof input?.sessionID === 'string' && input.sessionID
+      ? input.sessionID
+      : (typeof info?.sessionID === 'string' ? info.sessionID : null);
+    if (!sessionId || !info) return;
+    // Eligibility: a real user message with user-written text, not a notice (ICM's no-reply echo
+    // messages carry none and so never carry a start).
+    if (isStoredNotice(info) || info.agent === 'sams') return;
+    const parts = Array.isArray(output.parts) ? output.parts : [];
+    const promptText = parts
+      .filter(part => isUserWrittenTextPart(part))
+      .map(part => (part as { text: string }).text)
+      .join('\n');
+    if (!promptText) return;
+
+    let context: SessionContext;
+    try {
+      ({ context } = this.deps.sessionManager.getOrCreateSession(this.deps.db, sessionId, this.deps.projectPath));
+    } catch (err) {
+      samsDebug.warn('message', 'Admission: session/lifecycle lookup failed — no start supplied', {
+        sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+    this.deps.sessionManager.updateLastActivity(sessionId, this.deps.db);
+
+    const agentName = typeof info.agent === 'string' && info.agent
+      ? info.agent
+      : (typeof input.agent === 'string' && input.agent ? input.agent : null);
+    if (agentName) {
+      this.deps.sessionManager.setResolvedAgentName(sessionId, agentName, this.deps.db);
+      if (this.excludedAgents.has(agentName.toLowerCase())) return;
+    } else if (this.deps.sessionManager.isSubagentSession(sessionId, this.deps.db)) {
+      samsDebug.warn('message', 'Admission: UNRESOLVED subagent identity — failing closed (no start)', { sessionId });
+      return;
+    }
+
+    let adopted = false;
+    try {
+      adopted = hasAdoptedLifecycleAuthority(readMigrationStatus(this.deps.db));
+    } catch {
+      adopted = false;
+    }
+    if (!adopted) {
+      context.samsLifecycleAdopted = false;
+      context.noticeHistory = null;
+      return;
+    }
+    context.samsLifecycleAdopted = true;
+    // A new admission: a start supplied at an earlier admission that was refused before saving
+    // was never stored, so it no longer blocks a writer start.
+    context.suppliedStartKey = null;
+
+    const ownsStartup = this.beginStartup(context);
+    try {
+      if (ownsStartup) await this.runStartupMaintenance(context);
+      this.absorbHostSignals(context);
+      const history = this.readNoticeHistory(context);
+      if (!history || history.present) return;
+
+      const start = await this.selectStartBlock(context, promptText, history.anyStart);
+      if (!start) return;
+      notices.push({ producer: SAMS_NOTICE_PRODUCER, key: start.key, text: start.text, kind: 'context' });
+      context.suppliedStartKey = start.key;
+      context.noticeHistory = null;
+      samsDebug.info('message', 'Admission: start block supplied for storage (H10)', {
+        sessionId,
+        key: start.key,
+        bytes: start.text.length,
+      });
+      this.signalRuntimeReady();
+    } catch (err) {
+      samsDebug.error('message', 'Admission: start selection failed', {
+        sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      if (ownsStartup) await this.finishStartup(context);
+    }
+  }
+
+  /**
+   * CP-stm-078 §4.6: after OpenCode forks a session, copy to the target the source's rows that
+   * the copied history carries — notice-keyed rows whose key the target holds, and retrieval rows
+   * whose carrier was copied (rewritten to the new ID) — then reconcile the target. Needs only
+   * the hook switch and adopted lifecycle; sends nothing; no accessibility effect.
+   */
+  async handleSessionForked(info: SessionForkInput): Promise<void> {
+    if (!this.hookEnabled) return;
+    const source = info?.sourceSessionID;
+    const target = info?.targetSessionID;
+    if (typeof source !== 'string' || !source || typeof target !== 'string' || !target) return;
+    const rawMap = info.messageIDMap;
+    const messageIDMap: Record<string, string> = {};
+    if (rawMap && typeof rawMap === 'object') {
+      for (const [from, to] of Object.entries(rawMap as Record<string, unknown>)) {
+        if (typeof to === 'string' && to) messageIDMap[from] = to;
+      }
+    }
+    try {
+      if (!hasAdoptedLifecycleAuthority(readMigrationStatus(this.deps.db))) return;
+    } catch {
+      return;
+    }
+    const sessionDb = this.readableSessionDb();
+    if (!sessionDb) {
+      samsDebug.warn('message', 'Fork: OpenCode session store unavailable — no rows copied', { source, target });
+      return;
+    }
+    try {
+      const targetView = readHistoryView(sessionDb, target);
+      const copied = copyForkRows(this.deps.db, source, target, new Set(targetView.noticeKeys.keys()), messageIDMap);
+      const view = readSessionView(this.deps.db, sessionDb, target);
+      const changed = applyReconciliation(this.deps.db, target, view);
+      const targetContext = this.deps.sessionManager.getSession(target);
+      if (targetContext) targetContext.noticeHistory = null;
+      samsDebug.info('message', 'Fork: delivery records copied and reconciled', { source, target, copied, changed });
+    } catch (err) {
+      samsDebug.warn('message', 'Fork: copying delivery records failed (non-fatal)', {
+        source,
+        target,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  /** The OpenCode session store, or null when unavailable or the V1/V2 latch has tripped. */
+  private readableSessionDb(): Database | null {
+    if (!this.deps.sessionDb) return null;
+    if (this.deps.sessionPipeline?.status === 'v2-suspected') return null;
+    return this.deps.sessionDb;
+  }
+
+  /**
+   * CP-stm-077 signals on a notice host (§4.5, §4.7): a completed native compaction clears every
+   * row with neither key nor carrier; either signal clears stimulus and ignore tracking and the
+   * presence cache, so the next read reconciles.
+   */
+  private absorbHostSignals(context: SessionContext): void {
+    const pending = this.deps.sessionManager.peekPendingSignals(context.session_id);
+    if (!pending.compactionRefresh && !pending.historyRemoval) return;
+    if (pending.compactionRefresh) {
+      try {
+        clearUnkeyedDeliveries(this.deps.db, context.session_id, true);
+      } catch (err) {
+        samsDebug.warn('message', 'Notice host: post-compaction reset failed', {
+          sessionId: context.session_id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    context.recentTurns = [];
+    context.ignoreTracking?.clear();
+    context.noticeHistory = null;
+    this.deps.sessionManager.consumePendingSignals(context.session_id, { compactionRefresh: true, historyRemoval: true });
+  }
+
+  /**
+   * CP-stm-078 §4.2/§4.5: whether stored history holds the session's current start, the monitor's
+   * bound and the epoch. A present start is cached for the process; otherwise the store is read
+   * (and the session reconciled) on every call. Returns null — selecting and sending nothing —
+   * when the store cannot be read; an unreadable store is never treated as an empty one.
+   */
+  private readNoticeHistory(context: SessionContext): NonNullable<SessionContext['noticeHistory']> | null {
+    const sessionDb = this.readableSessionDb();
+    if (!sessionDb) {
+      samsDebug.warn('message', 'Notice host: OpenCode session store unavailable — no start and no notice this call', {
+        sessionId: context.session_id,
+        latch: this.deps.sessionPipeline?.status ?? null,
+      });
+      return null;
+    }
+    if (context.noticeHistory?.present) return context.noticeHistory;
+    try {
+      const view = readSessionView(this.deps.db, sessionDb, context.session_id);
+      applyReconciliation(this.deps.db, context.session_id, view);
+      if (context.suppliedStartKey && view.noticeKeys.has(context.suppliedStartKey)) {
+        context.suppliedStartKey = null;
+      }
+      const presence = view.presence;
+      if (presence.present) {
+        context.suppliedStartKey = null;
+        context.session_injected = true;
+        context.noticeHistory = presence;
+      } else {
+        context.noticeHistory = null;
+      }
+      return presence;
+    } catch (err) {
+      samsDebug.warn('message', 'Notice host: reading stored history failed — no start and no notice this call', {
+        sessionId: context.session_id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return null;
+    }
+  }
+
+  /**
+   * Select a start block (§4.2): clear SAMS's request-only deliveries (every unkeyed row after a
+   * native compaction), then select from `prompt` with full rendering, logging each entry with the
+   * start's key and revision. Returns null when another selection for the session is running.
+   */
+  private async selectStartBlock(
+    context: SessionContext,
+    prompt: string | undefined,
+    afterCompaction: boolean,
+  ): Promise<{ key: string; text: string; selectionMs: number } | null> {
+    if (context.startSelectionInFlight) return null;
+    context.startSelectionInFlight = true;
+    try {
+      clearUnkeyedDeliveries(this.deps.db, context.session_id, afterCompaction);
+      const selectionMs = Date.now();
+      const key = `start:${selectionMs}:${crypto.randomUUID()}`;
+      const result = await getContext(
+        this.deps.db,
+        {
+          project_id: this.resolveProjectId(),
+          session_id: context.session_id,
+          user_prompt: prompt,
+        },
+        this.deps.embeddingProvider ?? undefined,
+        context,
+        this.deps.federationDb,
+        this.deps.resolvedConfig,
+        { noticeKey: key },
+      );
+      context.entries_loaded = result.metadata.tier_1_entries + result.metadata.tier_2_entries;
+      return { key, text: this.formatStartBlock(result), selectionMs };
+    } finally {
+      context.startSelectionInFlight = false;
+    }
+  }
+
+  /** §4.2: a due start with no admission in progress is stored through the writer (H2). */
+  private async storeStartThroughWriter(
+    context: SessionContext,
+    messages: OpenCodeMessage[],
+    host: NoticeHostTransform,
+    history: NonNullable<SessionContext['noticeHistory']>,
+  ): Promise<void> {
+    if (context.suppliedStartKey) {
+      samsDebug.debug('message', 'Notice host: start supplied at admission not yet stored — no second start', {
+        sessionId: context.session_id,
+        key: context.suppliedStartKey,
+      });
+      return;
+    }
+    let start: { key: string; text: string; selectionMs: number } | null;
+    try {
+      start = await this.selectStartBlock(context, this.extractLatestUserPrompt(messages), history.anyStart);
+    } catch (err) {
+      samsDebug.error('message', 'Notice host: start selection failed', {
+        sessionId: context.session_id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+    if (!start || !host.store) return;
+    context.noticeHistory = null;
+    let result: NoticeStoreResult;
+    try {
+      result = await host.store({ producer: SAMS_NOTICE_PRODUCER, key: start.key, text: start.text, kind: 'context' });
+    } catch (err) {
+      samsDebug.error('message', 'Notice host: storing the start failed', {
+        sessionId: context.session_id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+    if (result === 'refused') {
+      samsDebug.warn('message', 'Notice host: start store refused — due again at the next preparation', {
+        sessionId: context.session_id,
+      });
+      return;
+    }
+    confirmNoticeRows(this.deps.db, context.session_id, start.key);
+    context.session_injected = true;
+    context.noticeHistory = {
+      present: true,
+      boundMs: history.boundMs ?? start.selectionMs,
+      epochId: history.epochId,
+      anyStart: true,
+    };
+    samsDebug.info('message', 'Notice host: start block stored (H2)', {
+      sessionId: context.session_id,
+      key: start.key,
+      result,
+      bytes: start.text.length,
+    });
+    this.signalRuntimeReady();
+  }
+
+  /**
+   * §4.4/§5: at most one notice — changes of held and critical entries, then any opt-in semantic
+   * candidates. Stored under `"refuse"` (acknowledged once `"stored"` or `"existing"`); added to
+   * this request under `"allow"`, as today.
+   */
+  private async deliverChangeNotice(
+    output: TransformOutput,
+    context: SessionContext,
+    messages: OpenCodeMessage[],
+    host: NoticeHostTransform,
+    history: NonNullable<SessionContext['noticeHistory']>,
+  ): Promise<void> {
+    const monitorEnabled = this.deps.resolvedConfig?.critical_monitor_enabled ?? true;
+    const lines = monitorEnabled ? computeChangeList(this.deps.db, context.session_id, history.boundMs) : [];
+
+    const latest = this.findLatestUserMessage(messages);
+    const latestText = latest ? this.getMessageText(latest) : null;
+    const turns = this.getRecentTurns(messages);
+    context.recentTurns = turns;
+    const listed = new Set(lines.flatMap(line => [line.entry.entryId, line.successor?.entryId ?? '']));
+    const semantic = latestText
+      ? (await collectSemanticCandidates(
+        this.deps.db, latestText, context, this.getRecentUserMessages(messages), turns,
+        this.deps.embeddingProvider, this.deps.activationMode ?? DEFAULT_ACTIVATION_MODE, this.deps.vecAvailable ?? false,
+      )).filter(candidate => !listed.has(candidate.entry_id))
+      : [];
+
+    const notice = formatChangeNotice(
+      lines,
+      semantic,
+      this.resolveProjectId(),
+      this.deps.resolvedConfig?.activation_notification_budget ?? ACTIVATION_NOTIFICATION_TOKEN_BUDGET,
+      context.message_count,
+    );
+    if (!notice) return;
+
+    if (host.requestOnly === 'refuse') {
+      if (!host.store) return;
+      const key = changeNoticeKey(this.deps.db, history.epochId, notice);
+      let result: NoticeStoreResult;
+      try {
+        result = await host.store({ producer: SAMS_NOTICE_PRODUCER, key, text: notice.text, kind: 'event' });
+      } catch (err) {
+        samsDebug.warn('message', 'Notice host: storing a change notice failed — changes stay pending', {
+          sessionId: context.session_id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return;
+      }
+      if (result === 'refused') return;
+      acknowledgeChanges(this.deps.db, context.session_id, notice, key);
+      samsDebug.info('message', 'Notice host: change notice stored', {
+        sessionId: context.session_id, key, result, lines: notice.included.length, semantic: notice.semantic.length,
+      });
+    } else {
+      output.messages.push(this.createInjectionMessage(notice.text, context.session_id));
+      acknowledgeChanges(this.deps.db, context.session_id, notice, null);
+      samsDebug.info('message', 'Notice host: change notice added to this request (allow)', {
+        sessionId: context.session_id, lines: notice.included.length, semantic: notice.semantic.length,
+      });
+    }
+    context.entries_accessed += notice.included.length + notice.semantic.length;
+  }
+
+  /** Session-once startup work: claim it (admission and preparation can overlap). */
+  private beginStartup(context: SessionContext): boolean {
+    if (context.samsSessionStartupCompleted || context.samsStartupInFlight) return false;
+    context.samsStartupInFlight = true;
+    return true;
+  }
+
+  /** Finish claimed startup work: the backup checks, then mark the session started. */
+  private async finishStartup(context: SessionContext): Promise<void> {
+    try {
+      await this.runStartupBackup(context);
+    } finally {
+      context.samsSessionStartupCompleted = true;
+      context.samsStartupInFlight = false;
+    }
+  }
+
+  /**
+   * CP-stm-078 §4.1 older-host guard: stored history already holds a current SAMS start (an
+   * OpenCode rolled back after conversion). False when the store cannot be read.
+   */
+  private storedStartPresentOnOlderHost(context: SessionContext): boolean {
+    const sessionDb = this.readableSessionDb();
+    if (!sessionDb) return false;
+    try {
+      return readHistoryView(sessionDb, context.session_id).presence.present;
+    } catch (err) {
+      samsDebug.warn('message', 'Older-host guard: reading stored history failed — proceeding as today', {
+        sessionId: context.session_id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
   }
 
   /** Clear all state that could replay or suppress an authoritative payload later. */
@@ -483,25 +1065,8 @@ export class MessageHandler {
       // 1. Check/run maintenance BEFORE injection (§3.16 step 1c), but only
       // once per session. Lifecycle re-adoption rehydrates context; it is not a
       // second session start and must not duplicate maintenance/backup counters.
-      if (!context.samsSessionStartupCompleted && shouldRunMaintenance(context.session_index)) {
-        try {
-           await runProgrammaticMaintenance(
-            this.deps.db,
-            context.session_index,
-            {
-              embeddingProvider: this.deps.embeddingProvider,
-              sessionDb: this.deps.sessionDb,
-              vecAvailable: this.deps.vecAvailable,
-              federationDb: this.deps.federationDb,
-              opencodeProjectId: this.deps.opencodeProjectId,  // CP-040
-              sessionOrphanCloser: this.deps.sessionManager,  // CP-044
-              config: this.deps.resolvedConfig,  // CP-050: passive decay authority
-              sessionPipelineStatus: this.deps.sessionPipeline?.status,  // S3: skip session indexing if v2-suspected
-            },
-          );
-        } catch (err) {
-          samsDebug.warn('message', 'Maintenance error (non-fatal)', { error: err instanceof Error ? err.message : String(err) });
-        }
+      if (!context.samsSessionStartupCompleted) {
+        await this.runStartupMaintenance(context);
       }
 
       // 2. Run injection pipeline (Mode 1)
@@ -564,13 +1129,54 @@ export class MessageHandler {
       }
     }
 
+    if (!context.samsSessionStartupCompleted) {
+      await this.runStartupBackup(context);
+    }
+
+    context.samsSessionStartupCompleted = true;
+    if (runtimeSucceeded) {
+      this.signalRuntimeReady();
+    }
+    return output;
+  }
+
+  /**
+   * Session-once maintenance before the first selection (§3.16 step 1c). Callers own the
+   * once-per-session gate; errors are logged and never block the hook.
+   */
+  private async runStartupMaintenance(context: SessionContext): Promise<void> {
+    if (!shouldRunMaintenance(context.session_index)) return;
+    try {
+      await runProgrammaticMaintenance(
+        this.deps.db,
+        context.session_index,
+        {
+          embeddingProvider: this.deps.embeddingProvider,
+          sessionDb: this.deps.sessionDb,
+          vecAvailable: this.deps.vecAvailable,
+          federationDb: this.deps.federationDb,
+          opencodeProjectId: this.deps.opencodeProjectId,  // CP-040
+          sessionOrphanCloser: this.deps.sessionManager,  // CP-044
+          config: this.deps.resolvedConfig,  // CP-050: passive decay authority
+          sessionPipelineStatus: this.deps.sessionPipeline?.status,  // S3: skip session indexing if v2-suspected
+        },
+      );
+    } catch (err) {
+      samsDebug.warn('message', 'Maintenance error (non-fatal)', { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  /**
+   * Session-once backup checks after the first selection. Callers own the once-per-session gate.
+   */
+  private async runStartupBackup(context: SessionContext): Promise<void> {
     // ─── CP-027: Primary session detection + backup check (fire-and-forget) ─
     // Runs AFTER injection so it doesn't delay session start.
     // Non-blocking — errors caught and logged.
     // CP-027 Rev 5.3: Resumed sessions skip counter increment and modulo trigger,
     // but still run calendar ceiling and bootstrap (time-based, not count-based).
     const backupConfig = this.deps.backupConfig;
-    if (backupConfig && !context.samsSessionStartupCompleted) {
+    if (backupConfig) {
       try {
         const sessionTree = this.deps.sessionManager.getSessionTree();
         const treeNode = sessionTree.get(context.session_id);
@@ -667,12 +1273,21 @@ export class MessageHandler {
         });
       }
     }
+  }
 
-    context.samsSessionStartupCompleted = true;
-    if (runtimeSucceeded) {
-      this.signalRuntimeReady();
-    }
-    return output;
+  /**
+   * CP-stm-078 §4.2: format a stored start block. Unlike the request-only payload, a block is
+   * produced even when no entry was selected (P5): it then carries the Available State Index or
+   * cold-start text, and its key gives the monitor its bound.
+   */
+  private formatStartBlock(result: GetContextOutput): string {
+    const entries = [
+      ...(result.tier_1_content || []),
+      ...(result.tier_2_content || []),
+    ];
+    const markdownBody = formatInjection(result);
+    const openTag = `<sams:state project="${result.metadata.project_name}" session="${result.metadata.session_boundary ?? 'new'}" entries="${entries.length}">`;
+    return `${openTag}\n${markdownBody}\n</sams:state>`;
   }
 
   /**

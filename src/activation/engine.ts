@@ -148,69 +148,11 @@ export async function checkActivation(
   let surviving: ScoredCandidate[] = [];
 
   if (mode !== 'disabled') {
-    let stimulusCandidates;
-
-    if (turns && turns.length > 0) {
-      // CP-016: Turn-based detection with dual paths
-      stimulusCandidates = await detectStimulusFromTurns(
-        db, turns, sessionState, embeddingProvider ?? null, mode,
-      );
-    } else {
-      // Legacy: message-based detection
-      const allMessages = recentMessages ? [...recentMessages, message] : [message];
-      stimulusCandidates = detectStimulus(db, allMessages, sessionState);
-    }
-
-    // Defense in depth: candidate type is untrusted until narrowed, even when source SQL filters it.
-    stimulusCandidates = stimulusCandidates.filter(candidate => isActiveEntryType(candidate.type));
-
-    // Performance check
-    if (performance.now() - startTime > ACTIVATION_BUDGET_MS) {
-      samsDebug.warn('activation', `Activation check exceeded ${ACTIVATION_BUDGET_MS}ms budget, skipped`);
-      return null;
-    }
-
-    // Score candidates (mode-aware)
-    const scored: ScoredCandidate[] = stimulusCandidates.map(c =>
-      scoreActivation(c, sessionState, mode),
+    const detected = await detectSemanticSurvivors(
+      db, message, sessionState, recentMessages, turns, embeddingProvider, mode, vecAvailable, startTime,
     );
-
-    // CP-035: Score diagnostic logging — top candidates before and after gating
-    if (scored.length > 0) {
-      const sortedByScore = [...scored].sort((a, b) => b.effective_activation - a.effective_activation);
-      const top5 = sortedByScore.slice(0, 5);
-      samsDebug.debug('activation', 'Score distribution (top 5 pre-gate)', {
-        scores: top5.map(c => ({
-          id: c.entry_id,
-          title: c.title?.slice(0, 50),
-          effective: +c.effective_activation.toFixed(4),
-          raw: +c.activation_score.toFixed(4),
-          kw: +c.keyword_score.toFixed(4),
-          subj: +c.subject_bonus.toFixed(2),
-          trigger: +c.trigger_match.toFixed(1),
-          sources: c.match_sources.join('+'),
-        })),
-        threshold: ACTIVATION_THRESHOLD,
-        aboveThreshold: scored.filter(c => c.effective_activation >= ACTIVATION_THRESHOLD).length,
-        totalScored: scored.length,
-      });
-    }
-
-    // Apply gates (awareness already in SQL, novelty + threshold gates here)
-    surviving = applyGates(db, scored, sessionState, embeddingProvider, vecAvailable)
-      .filter(candidate => isActiveEntryType(candidate.type));
-
-    // CP-035: Log surviving candidates after all gates
-    if (surviving.length > 0) {
-      samsDebug.debug('activation', 'Candidates surviving all gates', {
-        count: surviving.length,
-        entries: surviving.map(c => ({
-          id: c.entry_id,
-          title: c.title?.slice(0, 50),
-          effective: +c.effective_activation.toFixed(4),
-        })),
-      });
-    }
+    if (detected === null) return null;
+    surviving = detected;
   }
 
   // ─── Step 3b: Assembly (ALWAYS runs) ──────────────
@@ -287,6 +229,120 @@ export async function checkActivation(
     notification_text: notificationText,
     tokens_used: estimateTokens(notificationText),
   };
+}
+
+// ─── Semantic detection (Step 3a) ───────────────────────────
+
+/**
+ * Step 3a — detect → score → gate, for a resolved non-disabled mode. Shared by checkActivation
+ * and the CP-stm-078 notice-host monitor. Returns the surviving candidates, or null when the
+ * performance budget (measured from `startTime`) was exceeded.
+ */
+async function detectSemanticSurvivors(
+  db: Database,
+  message: string,
+  sessionState: SessionContext,
+  recentMessages: string[] | undefined,
+  turns: Turn[] | undefined,
+  embeddingProvider: EmbeddingProvider | null | undefined,
+  mode: Exclude<ActivationMode, 'disabled'>,
+  vecAvailable: boolean | undefined,
+  startTime: number,
+): Promise<ScoredCandidate[] | null> {
+  let stimulusCandidates;
+
+  if (turns && turns.length > 0) {
+    // CP-016: Turn-based detection with dual paths
+    stimulusCandidates = await detectStimulusFromTurns(
+      db, turns, sessionState, embeddingProvider ?? null, mode,
+    );
+  } else {
+    // Legacy: message-based detection
+    const allMessages = recentMessages ? [...recentMessages, message] : [message];
+    stimulusCandidates = detectStimulus(db, allMessages, sessionState);
+  }
+
+  // Defense in depth: candidate type is untrusted until narrowed, even when source SQL filters it.
+  stimulusCandidates = stimulusCandidates.filter(candidate => isActiveEntryType(candidate.type));
+
+  // Performance check
+  if (performance.now() - startTime > ACTIVATION_BUDGET_MS) {
+    samsDebug.warn('activation', `Activation check exceeded ${ACTIVATION_BUDGET_MS}ms budget, skipped`);
+    return null;
+  }
+
+  // Score candidates (mode-aware)
+  const scored: ScoredCandidate[] = stimulusCandidates.map(c =>
+    scoreActivation(c, sessionState, mode),
+  );
+
+  // CP-035: Score diagnostic logging — top candidates before and after gating
+  if (scored.length > 0) {
+    const sortedByScore = [...scored].sort((a, b) => b.effective_activation - a.effective_activation);
+    const top5 = sortedByScore.slice(0, 5);
+    samsDebug.debug('activation', 'Score distribution (top 5 pre-gate)', {
+      scores: top5.map(c => ({
+        id: c.entry_id,
+        title: c.title?.slice(0, 50),
+        effective: +c.effective_activation.toFixed(4),
+        raw: +c.activation_score.toFixed(4),
+        kw: +c.keyword_score.toFixed(4),
+        subj: +c.subject_bonus.toFixed(2),
+        trigger: +c.trigger_match.toFixed(1),
+        sources: c.match_sources.join('+'),
+      })),
+      threshold: ACTIVATION_THRESHOLD,
+      aboveThreshold: scored.filter(c => c.effective_activation >= ACTIVATION_THRESHOLD).length,
+      totalScored: scored.length,
+    });
+  }
+
+  // Apply gates (awareness already in SQL, novelty + threshold gates here)
+  const surviving = applyGates(db, scored, sessionState, embeddingProvider, vecAvailable)
+    .filter(candidate => isActiveEntryType(candidate.type));
+
+  // CP-035: Log surviving candidates after all gates
+  if (surviving.length > 0) {
+    samsDebug.debug('activation', 'Candidates surviving all gates', {
+      count: surviving.length,
+      entries: surviving.map(c => ({
+        id: c.entry_id,
+        title: c.title?.slice(0, 50),
+        effective: +c.effective_activation.toFixed(4),
+      })),
+    });
+  }
+  return surviving;
+}
+
+/**
+ * CP-stm-078 §4.4: opt-in semantic candidates for a notice host's single notice, under today's
+ * scoring and gates; nothing is logged here (the caller acknowledges what it delivers). Empty when
+ * semantic activation is disabled or the latest user text is under ten characters, as today.
+ */
+export async function collectSemanticCandidates(
+  db: Database,
+  message: string,
+  sessionState: SessionContext,
+  recentMessages: string[] | undefined,
+  turns: Turn[] | undefined,
+  embeddingProvider: EmbeddingProvider | null | undefined,
+  configuredMode: ActivationMode | undefined,
+  vecAvailable: boolean | undefined,
+): Promise<ActivationCandidate[]> {
+  if (message.length < 10) return [];
+  const mode = resolveActivationMode(
+    configuredMode ?? DEFAULT_ACTIVATION_MODE,
+    embeddingProvider != null,
+    vecAvailable ?? true,
+  );
+  if (mode === 'disabled') return [];
+  const survivors = await detectSemanticSurvivors(
+    db, message, sessionState, recentMessages, turns, embeddingProvider, mode, vecAvailable, performance.now(),
+  );
+  return (survivors ?? [])
+    .sort((a, b) => b.effective_activation - a.effective_activation)
+    .map(toActivationCandidate);
 }
 
 // ─── Compaction Reset ───────────────────────────────────────

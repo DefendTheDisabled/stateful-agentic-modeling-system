@@ -80,6 +80,7 @@ import { parseMigrationSource } from '../write/migration-source.js';
 import { hybridSearch } from '../read/search.js';
 import { getState, executeSamsSQL, executeMaintenanceSQL, resolveActiveStateEndpoint, serializeSqlParamsForAudit } from '../read/tools.js';
 import { computeContentHash } from '../injection/anti-feedback.js';
+import { computeObservedRevision } from '../injection/revision.js';
 import { STORAGE_STRENGTH_CAP, SAMS_SQL_MAINTENANCE_PERMISSION } from '../constants.js';
 import { rateRetrieval } from '../read/feedback.js';
 import {
@@ -207,6 +208,7 @@ export function logMode3Retrievals(
   sessionId: string,
   federationDb?: Database | null,
   executionHooks?: Mode3ExecutionHooks,
+  carrierMessageId?: string,
 ): void {
   if (!entries.length || !sessionId) return;
 
@@ -237,7 +239,10 @@ export function logMode3Retrievals(
   // clean preflight fails that batch closed without rolling back independently committed batches.
   if (plan.local.length > 0) {
     try {
-      writeMode3Batch(db, plan.local, sessionId, 'local', executionHooks);
+      // CP-stm-078 §4.3: local retrievals record their carrier message and delivery revision.
+      // Remote batches keep today's columns: under U1 (answered A) another project's entries are
+      // not monitored, and a remote home this plugin never opened may not have the columns.
+      writeMode3Batch(db, plan.local, sessionId, 'local', executionHooks, carrierMessageId);
     } catch (err) {
       samsDebug.warn('tools', 'logMode3Retrievals local batch failed', {
         error: err instanceof Error ? err.message : String(err),
@@ -389,14 +394,24 @@ function writeMode3Batch(
   sessionId: string,
   label: string,
   executionHooks?: Mode3ExecutionHooks,
+  carrierMessageId?: string,
 ): void {
-  const lookup = target.prepare<{ id: number; type: string }, [string]>(
-    'SELECT id, type FROM state_entries WHERE entry_id = ?',
+  const carrier = typeof carrierMessageId === 'string' && carrierMessageId.length > 0 ? carrierMessageId : null;
+  const lookup = target.prepare<{ id: number; type: string; epistemic_status: string; invalid_at: string | null }, [string]>(
+    'SELECT id, type, epistemic_status, invalid_at FROM state_entries WHERE entry_id = ?',
   );
-  const insertLog = target.prepare(`
+  const plainInsert = target.prepare(`
     INSERT INTO injection_log
       (session_id, state_entry_id, injection_type, content_hash, still_in_context, injected_at)
     VALUES (?, ?, 'mode3_retrieval', ?, 1, datetime('now'))
+  `);
+  // CP-stm-078 §4.3: the carrying assistant message exists while its tool runs, so the row
+  // starts held and saved; reconciliation corrects both after undo, fork or compaction.
+  const carrierInsert = carrier === null ? null : target.prepare(`
+    INSERT INTO injection_log
+      (session_id, state_entry_id, injection_type, content_hash, still_in_context, injected_at,
+       carrier_message_id, observed_revision, carrier_saved)
+    VALUES (?, ?, 'mode3_retrieval', ?, 1, datetime('now'), ?, ?, 1)
   `);
   const updateAccess = target.prepare(`
     UPDATE state_entries
@@ -415,7 +430,7 @@ function writeMode3Batch(
     executionHooks?.afterBatchBegin?.(label, target);
 
     // Revalidate the whole batch inside the transaction, before the first side effect.
-    const resolved: Array<{ id: number; content: string }> = [];
+    const resolved: Array<{ id: number; content: string; epistemicStatus: string; invalidAt: string | null }> = [];
     for (const t of targets) {
       const row = lookup.get(t.entry_id);
       if (!row) {
@@ -424,11 +439,20 @@ function writeMode3Batch(
       if (!isActiveEntryType(row.type)) {
         throw new Error(`${label} batch: ${t.entry_id} became inactive before its Mode-3 write`);
       }
-      resolved.push({ id: row.id, content: t.content });
+      resolved.push({ id: row.id, content: t.content, epistemicStatus: row.epistemic_status, invalidAt: row.invalid_at });
     }
 
     for (const r of resolved) {
-      insertLog.run(sessionId, r.id, computeContentHash(r.content));
+      if (carrierInsert) {
+        // The revision describes what the agent was given: the returned body with the entry's
+        // status and validity, read inside this transaction.
+        carrierInsert.run(
+          sessionId, r.id, computeContentHash(r.content), carrier,
+          computeObservedRevision(r.content, r.epistemicStatus, r.invalidAt),
+        );
+      } else {
+        plainInsert.run(sessionId, r.id, computeContentHash(r.content));
+      }
       updateAccess.run(STORAGE_STRENGTH_CAP, r.id);
     }
 
@@ -889,7 +913,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           deps.federationDb,  // CP-029.01: federation for cross-project fan-out
           deps.resolvedConfig,  // CP-050 (1d): sams_search_max_results + decay authority
         );
-        logMode3Retrievals(deps.db, result.results, ctx.sessionID, deps.federationDb);  // CP-029.07
+        logMode3Retrievals(deps.db, result.results, ctx.sessionID, deps.federationDb, undefined, ctx.messageID);  // CP-029.07; CP-stm-078 carrier
         return JSON.stringify(withSemanticUnavailable(result));
       } catch (e: unknown) {
         samsDebug.warn('tools', 'sams_search failed', { error: e instanceof Error ? e.message : String(e) });
@@ -909,7 +933,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     execute: async (args, ctx) => {
       try {
         const result = getState(deps.db, args as unknown as GetStateInput, deps.federationDb);  // CP-029.04
-        logMode3Retrievals(deps.db, result.entries, ctx.sessionID, deps.federationDb);  // CP-029.07
+        logMode3Retrievals(deps.db, result.entries, ctx.sessionID, deps.federationDb, undefined, ctx.messageID);  // CP-029.07; CP-stm-078 carrier
         // CP-044: Record transitions in request order (agent-directed access only)
         // CP-070 B-04f: federationDb is threaded so both the cached predecessor and the current
         // endpoint can be resolved exactly across local and active federation projects.

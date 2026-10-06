@@ -548,6 +548,23 @@ export interface SessionContext {
   samsSessionStartupCompleted?: boolean;
   /** CP-061: stale persistent injection awareness was cleared for the current lifecycle boundary */
   samsAwarenessResetCompleted?: boolean;
+  /**
+   * CP-stm-078 §4.2: on a notice host, whether stored history holds the session's current start,
+   * the monitor's bound and the compaction epoch, cached for the life of the process. Null or
+   * absent means read stored history (and reconcile) again; cleared when SAMS supplies or stores
+   * a start and on CP-stm-077's removal and completion signals.
+   */
+  noticeHistory?: { present: boolean; boundMs: number | null; epochId: string; anyStart: boolean } | null;
+  /** CP-stm-078: a start selection is running for this session (admission and preparation overlap). */
+  startSelectionInFlight?: boolean;
+  /**
+   * CP-stm-078: key of a start supplied at an admission (H10) and not yet seen in stored history.
+   * While set, a preparation does not store a second start through the writer; it clears when the
+   * key is found, and at the next admission (an admission refused before saving stored nothing).
+   */
+  suppliedStartKey?: string | null;
+  /** CP-stm-078: session-once maintenance/backup is running (admission and preparation overlap). */
+  samsStartupInFlight?: boolean;
 }
 
 /** Session node in the session tree (§2.7) */
@@ -576,6 +593,8 @@ export interface InjectionEntry {
   canonical_hash?: string;
   /** FIX-V3: 'initial' for first injection, 'reintroduction' for REFERENCE/DELTA re-injections */
   injection_type?: 'initial' | 'reintroduction';
+  /** CP-stm-078 §4.3: revision of the stored entry (body text, status, validity) at selection */
+  observed_revision?: string;
 }
 
 /** Result of the injection pipeline (§6.5) */

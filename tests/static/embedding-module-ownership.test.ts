@@ -457,12 +457,23 @@ const FROZEN_TOOL_NAMES = [
   'session_list', 'session_read', 'session_search', 'session_info',
 ] as const;
 
-/** Every registered hook at baseline 0728e601. CP-062 registers none (§10.8). */
+/**
+ * Every registered hook. CP-062 registers none (§10.8).
+ *
+ * CP-stm-078 (§6 Hooks) adds `chat.message` (the start block at admission, H10) and
+ * `experimental.session.forked` (copying delivery records to a fork), under its own authority.
+ * It also widened the extractor below from `'experimental.*'` to any quoted dotted key: the old
+ * pattern could not see `'tool.execute.after'`, registered since before baseline 0728e601, and
+ * would not have seen `'chat.message'` either.
+ */
 const FROZEN_HOOK_KEYS = [
   'tool', 'config', 'event',
   'experimental.chat.system.transform',
   'experimental.chat.messages.transform',
+  'chat.message',
+  'experimental.session.forked',
   'experimental.session.compacting',
+  'tool.execute.after',
 ] as const;
 
 describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
@@ -537,16 +548,19 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // Re-pinned by CP-stm-076 (collision-proof injection message IDs), CP-stm-077
     // (compaction and undo from host events) and CP-stm-078 (stored start state and
     // notices), which edit message.ts under their own authority. None appends a part to
-    // a host message. Previous pin ef740d72…
-    // (SAMS cbf3b6a). CP-062's claim is unchanged: CP-062 itself did not edit this file.
+    // a host message: CP-stm-078 hands notices to OpenCode's writer (H2/H10) or, under
+    // "allow", adds a whole SAMS message to the request, as before. Previous pins ef740d72…
+    // (SAMS cbf3b6a), 97741aae… (CP-stm-077, SAMS 8e56e32) and 23234750… (CP-stm-078
+    // readers, SAMS 3f7883a).
+    // CP-062's claim is unchanged: CP-062 itself did not edit this file.
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('23234750df813128217270d350f5437479976946beb615e4e871231cc3ed88d9');
+      .toBe('ef1358d55b8b56409789f2d5af55a9780746f2c53bde7ed882175a0d450893a0');
   });
 
   test('the registered hook set is frozen - none added', () => {
     const code = codeOnly(readFileSync(join(SRC_ROOT, 'plugin', 'index.ts'), 'utf8'));
-    const keys = [...code.matchAll(/^\s{4}('experimental\.[\w.]+'|tool|config|event|auth)\s*:/gmu)]
+    const keys = [...code.matchAll(/^\s{4}('[\w.]+'|tool|config|event|auth)\s*:/gmu)]
       .map(m => m[1].replace(/'/gu, '')).sort();
     // Equality against a non-empty frozen set is self-calibrating: a broken
     // extractor yields [] and fails rather than passing vacuously.

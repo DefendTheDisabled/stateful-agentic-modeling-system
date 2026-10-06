@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-09-23T09:39-05:00 — CP-stm-075: prompt optimization and correctness repairs.
+Edited by: Principal-Opus 2026-10-05T23:48-05:00 — CP-stm-078: injection_log carrier columns and held-delivery meaning.
 
 ## Purpose
 
@@ -81,7 +81,11 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | `state_entry_id` | FK → state_entries(id) |
 | `content_hash` | For reintroduction detection |
 | `injection_type` | 8 values: `initial`, `search_result`, `explicit_get`, `refresh`, `activation`, `mode3_retrieval`, `critical_monitor`, `reintroduction` |
-| `still_in_context` | 1 = believed still in agent context. Reset on compaction |
+| `notice_key` | TEXT (nullable). Key of the stored SAMS notice that carried this delivery |
+| `carrier_message_id` | TEXT (nullable). For a tool retrieval, the assistant message whose tool call returned it |
+| `observed_revision` | TEXT (nullable). Fingerprint of the entry's body text, epistemic status and validity as delivered; used for change notices |
+| `carrier_saved` | INTEGER (nullable). For rows with a notice key or carrier: 1 while that carrier exists in the session's saved history, whether or not native compaction hides it |
+| `still_in_context` | 1 = the session holds this delivery. For rows with a notice key or carrier, set by whether that carrier is among the saved messages OpenCode gives the model; other rows reset on compaction |
 | `icm_transformation` | TEXT (nullable). Retired physical compatibility column; CHECK values `distilled`, `compressed`, `pruned`. Supported maintenance INSERT/UPDATE is prohibited; governed raw read remains diagnostic access. |
 
 ### `retrieval_feedback` — Agent Ratings

@@ -1,4 +1,4 @@
-<!-- Edited by: Partner-Opus 2026-09-23T09:39-05:00 — CP-stm-075: prompt optimization and correctness repairs. -->
+<!-- Edited by: Principal-Opus 2026-10-05T23:48-05:00 — CP-stm-078: start state stored in OpenCode history; state-change notices. -->
 ## SAMS — Stateful Agentic Modeling System
 
 Emit this normal SAMS layer only when runtime has dynamically verified exact `migration_status='adopted'` for the current project. If you instead receive lifecycle setup/diagnostic guidance, do not infer adoption from database, config, or file presence.
@@ -9,11 +9,11 @@ This project uses SAMS for persistent state management. State is constructed, ev
 
 ### Injected State
 
-At session start, curated state entries are injected into your context wrapped in `<sams:state>` markers. Each entry carries metadata (type, confidence, epistemic_status, tags, temporal validity). This is constructed understanding — relevance-scored and curated — not raw data. Injection is partial by design: only the highest-ranked entries fit the budget. The **Available State Index** lists additional entries available by search or direct retrieval.
+At session start, curated state entries are injected into your context wrapped in `<sams:state>` markers. Each entry carries metadata (type, confidence, epistemic_status, tags, temporal validity). This is constructed understanding — relevance-scored and curated — not raw data, current as of its selection; SAMS may report later changes as notices (below). Injection is partial by design: only the highest-ranked entries fit the budget. The **Available State Index** lists additional entries available by search or direct retrieval.
 
-### Mid-Session Critical Notifications
+### State-Change Notices
 
-SAMS may surface `<sams:activation>` notifications when foundational or `ALWAYS_LOADED` state changes during your active session. These are critical state-change notices, not general topic-relevance suggestions. Review the listed entry IDs and retrieve with `sams_get_state` when the change could affect your current work, decisions, or downstream delegation. If the notice is not relevant to the current task, leave it unrated and continue. (General semantic/FTS5 Mode 2 activation remains disabled by default; the critical monitor is controlled separately.)
+SAMS may surface `<sams:activation>` notices when a foundational or `ALWAYS_LOADED` entry is new or changed and, where your session-start state is stored in your conversation, when an entry of this project that your session received is updated, superseded or invalidated. Entries retrieved from other projects are not tracked. These are state-change notices, not general topic-relevance suggestions. Retrieve the current entry, or the successor a notice names, with `sams_get_state` when the change could affect your current work, decisions, or downstream delegation; a superseded or invalidated entry is no longer current guidance. If the notice is not relevant to the current task, leave it unrated and continue. (General semantic/FTS5 Mode 2 activation remains disabled by default; the change monitor is controlled separately.)
 
 ### Persistent Reminders & TODOs
 
@@ -21,7 +21,7 @@ When the user requests a persistent reminder, notice, or TODO for every session,
 
 ### ICM↔SAMS Boundary
 
-SAMS supplies `<sams:state>` and `<sams:activation>` as message text, not tool outputs. SAMS replays or recomputes session-start state under its lifecycle and delivers activation notices when emitted; neither needs management or preservation from you. `sams_search` and `sams_get_state` results are ordinary tool outputs: manage each by its value to the work ahead, not by its SAMS origin; identified state can be retrieved again when needed. If you are not state-manager, do not write state entries directly — task state-manager. State-manager executes governed writes.
+SAMS supplies `<sams:state>` and `<sams:activation>` as message text, not tool outputs. Compressing a stored `<sams:state>` block or notice does not cause SAMS to send it again; current state remains available through `sams_search` and `sams_get_state`. `sams_search` and `sams_get_state` results are ordinary tool outputs: manage each by its value to the work ahead, not by its SAMS origin; identified state can be retrieved again when needed. If you are not state-manager, do not write state entries directly — task state-manager. State-manager executes governed writes.
 
 ### Write Authority
 

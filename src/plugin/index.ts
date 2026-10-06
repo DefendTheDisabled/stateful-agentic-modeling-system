@@ -1569,6 +1569,21 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
       }
     },
 
+    // CP-stm-078 §4.2: on a host with stored notices (output.notices present, H10), supply the
+    // session's start block at the admission of its first real user message. No-op elsewhere.
+    'chat.message': async (input: any, output: any) => {
+      if (state.messageHandler) {
+        await state.messageHandler.handleChatMessage(input, output);
+      }
+    },
+
+    // CP-stm-078 §4.6: copy the delivery records the forked history carries; awaited by OpenCode.
+    'experimental.session.forked': async (input: any) => {
+      if (state.messageHandler) {
+        await state.messageHandler.handleSessionForked(input);
+      }
+    },
+
     event: async (input: { event: any }) => {
       if (!state.resolvedConfig.hook_enabled) return;
       const event = input?.event;
