@@ -31,6 +31,17 @@ describe('MessageHandler', () => {
     });
   }
 
+  /** A handler bound to another SessionManager — models a new plugin process (CP-stm-077). */
+  function createHandlerWith(manager: SessionManager): MessageHandler {
+    return new MessageHandler({
+      db,
+      embeddingProvider: new MockEmbeddingProvider(),
+      sessionManager: manager,
+      projectPath: '/test/project',
+      resolvedConfig: CONFIG_DEFAULTS,
+    });
+  }
+
   function makeOutput(messages: OpenCodeMessage[]): TransformOutput {
     return { messages };
   }
@@ -326,67 +337,292 @@ describe('MessageHandler', () => {
 
   // ─── Compaction Handling (CP-035) ──────────────────────
 
-  describe('compaction handling (CP-035)', () => {
-    test('compaction_pending flag triggers full re-injection', async () => {
+  describe('compaction and undo from host events (CP-stm-077)', () => {
+    // Helpers ------------------------------------------------------------
+    /** A conversation of n stored messages ending with a user message (what OpenCode loads). */
+    function history(n: number, sid: string, lastUserText = 'Please continue the analysis of the record'): OpenCodeMessage[] {
+      const msgs: OpenCodeMessage[] = [];
+      for (let i = 0; i < n - 1; i++) {
+        msgs.push(i % 2 === 0
+          ? makeUserMessage(`user turn ${i} about the deposition schedule`, sid)
+          : makeAssistantMessage(`assistant reply ${i} about the deposition schedule`, sid));
+      }
+      msgs.push(makeUserMessage(lastUserText, sid));
+      return msgs;
+    }
+    function rowCount(sid: string): number {
+      return (db.prepare(`SELECT COUNT(*) AS c FROM injection_log WHERE session_id = ?`).get(sid) as { c: number }).c;
+    }
+    function heldCount(sid: string): number {
+      return (db.prepare(`SELECT COUNT(*) AS c FROM injection_log WHERE session_id = ? AND still_in_context = 1`).get(sid) as { c: number }).c;
+    }
+    /** A held critical-monitor awareness row: the coarse undo sync and a reset both clear it. */
+    function addSentinel(sid: string): number {
+      const entry = db.prepare(`SELECT id FROM state_entries ORDER BY id LIMIT 1`).get() as { id: number };
+      const res = db.prepare(
+        `INSERT INTO injection_log (session_id, state_entry_id, content_hash, injection_type, still_in_context)
+         VALUES (?, ?, 'h', 'critical_monitor', 1)`,
+      ).run(sid, entry.id);
+      return Number(res.lastInsertRowid);
+    }
+    function sentinelHeld(rowId: number): boolean {
+      return (db.prepare(`SELECT still_in_context AS s FROM injection_log WHERE id = ?`).get(rowId) as { s: number }).s === 1;
+    }
+    function samsText(messages: OpenCodeMessage[]): string[] {
+      return messages.filter(m => m.info.agent === 'sams').map(m => handler.getMessageText(m) ?? '');
+    }
+    function hasActivation(messages: OpenCodeMessage[]): boolean {
+      return messages.some(m => handler.getMessageText(m)?.includes('<sams:activation') ?? false);
+    }
+    /** A new, unheld ALWAYS_LOADED entry: the critical monitor reports it on an ordinary request. */
+    function addPendingCritical(sid: string, entryId: string): void {
+      db.prepare(`
+        INSERT INTO state_entries (
+          entry_id, type, title, content, injection_priority, foundational,
+          confidence, epistemic_status, actor_type, actor_id, modified_at, created_at
+        ) VALUES (?, 'decision', 'Critical change', 'A foundational change to the filing plan.',
+          'ALWAYS_LOADED', 1, 0.9, 'asserted', 'agent', 'test', '2026-03-12 12:00:00', '2026-03-12 12:00:00')
+      `).run(entryId);
+      sessionManager.getSession(sid)!.last_critical_check_at = '2020-01-01 00:00:00';
+    }
+    async function startSession(sid: string): Promise<string> {
       seedEntries(db, GOLDEN_ENTRIES.slice(0, 3));
+      await handler.handleTransform({}, makeOutput([makeUserMessage('What is the case theory for the hearing?', sid)]));
+      const ctx = sessionManager.getSession(sid)!;
+      expect(ctx.cachedInjectionMarkdown).toBeTruthy();
+      // Keep the critical monitor quiet so the sentinel is the only critical row.
+      ctx.last_critical_check_at = '2100-01-01 00:00:00';
+      return ctx.cachedInjectionMarkdown!;
+    }
 
-      // First call — injection + cache
-      const result1 = await handler.handleTransform({}, makeOutput([
-        makeUserMessage('What is the case theory?', 'ses_compact'),
-      ]));
+    // ICM compression is not compaction or undo ---------------------------
+    test('ICM view shrinks 100→80 and 100→20: no reselection, no reset, no undo sync; completion then reselects once', async () => {
+      const sid = 'ses_077_shrink';
+      const block = await startSession(sid);
+      await handler.handleTransform({}, makeOutput(history(100, sid)));
+      const sentinel = addSentinel(sid);
+      const rowsBefore = rowCount(sid);
+      const heldBefore = heldCount(sid);
 
-      const ctx = sessionManager.getSession('ses_compact');
-      expect(ctx!.session_injected).toBe(true);
-      expect(ctx!.cachedInjectionMarkdown).toBeTruthy();
+      // 100 → 80: the old fingerprint detector called this an undo and cleared the sentinel.
+      const r80 = await handler.handleTransform({}, makeOutput(history(80, sid)));
+      // 100 → 20: the old count heuristic called this a compaction and reselected.
+      const r20 = await handler.handleTransform({}, makeOutput(history(20, sid)));
 
-      // Verify first injection had sams:state
-      const firstInjection = result1.messages.find(m => {
-        const text = handler.getMessageText(m);
-        return text?.includes('<sams:state') ?? false;
-      });
-      expect(firstInjection).toBeTruthy();
+      expect(samsText(r80.messages)).toEqual([block]);
+      expect(samsText(r20.messages)).toEqual([block]);
+      expect(sentinelHeld(sentinel)).toBe(true);
+      expect(rowCount(sid)).toBe(rowsBefore);
+      expect(heldCount(sid)).toBe(heldBefore);
+      expect(sessionManager.getSession(sid)!.cachedInjectionMarkdown).toBe(block);
 
-      // Simulate compaction event (set by experimental.session.compacting hook)
-      ctx!.compaction_pending = true;
-
-      const output2 = makeOutput([
-        makeUserMessage('Continue the analysis after compaction', 'ses_compact'),
-      ]);
-
-      const result2 = await handler.handleTransform({}, output2);
-
-      // Should have re-injected via handleCompaction (fresh getContext call)
-      expect(result2).toBeTruthy();
-      expect(result2.messages.length).toBeGreaterThan(1);
-
-      // Compaction flag should be cleared
-      expect(ctx!.compaction_pending).toBe(false);
-
-      // Cache should have been updated with fresh injection
-      expect(ctx!.cachedInjectionMarkdown).toBeTruthy();
+      // The corresponding native completion: one reset and one reselection.
+      sessionManager.markCompactionCompleted(sid);
+      await handler.handleTransform({}, makeOutput(history(5, sid)));
+      expect(sentinelHeld(sentinel)).toBe(false);
+      const rowsAfterRefresh = rowCount(sid);
+      expect(rowsAfterRefresh).toBeGreaterThan(rowsBefore);
+      // ...and only once.
+      await handler.handleTransform({}, makeOutput(history(6, sid)));
+      expect(rowCount(sid)).toBe(rowsAfterRefresh);
     });
 
-    test('count heuristic detects compaction when messages drop significantly', async () => {
-      // First call — injection
-      await handler.handleTransform({}, makeOutput([
-        makeUserMessage('Initial message', 'ses_count'),
-      ]));
+    // Native summary lifecycle ----------------------------------------------
+    test('pre-hook → summarizing transform → completion → ordinary: summary replays the block unchanged; refresh only afterwards', async () => {
+      const sid = 'ses_077_summary';
+      const block = await startSession(sid);
+      const sentinel = addSentinel(sid);
+      // A critical change pending: the summary must not run the monitor.
+      addPendingCritical(sid, 'cp077-critical-summary');
+      const rowsBefore = rowCount(sid);
 
-      const ctx = sessionManager.getSession('ses_count');
-      expect(ctx!.session_injected).toBe(true);
+      sessionManager.markCompactionRequest(sid);
+      const summary = await handler.handleTransform({}, makeOutput(history(40, sid, 'Summarize the conversation so far')));
+      expect(samsText(summary.messages)).toEqual([block]);
+      expect(hasActivation(summary.messages)).toBe(false);
+      expect(rowCount(sid)).toBe(rowsBefore);
+      expect(sentinelHeld(sentinel)).toBe(true);
 
-      // Simulate long conversation by setting high previous count
-      // (heuristic triggers when previousCount > 10 and currentCount < previousCount * 0.7)
-      ctx!.previousMessageCount = 20;
+      // Positive control for the monitor: the same pending change IS reported on an
+      // ordinary request (no completion yet, so no refresh either).
+      const ordinary = await handler.handleTransform({}, makeOutput(history(41, sid)));
+      expect(hasActivation(ordinary.messages)).toBe(true);
+      expect(samsText(ordinary.messages)[0]).toBe(block);
+      expect(sentinelHeld(sentinel)).toBe(true);
+      const rowsAfterNotice = rowCount(sid);
 
-      const output2 = makeOutput([
-        makeUserMessage('Continue after compaction', 'ses_count'),
-      ]);
-      // output2 has 1 message; 20 > 10 and 1 < 14 → triggers compaction path
+      sessionManager.markCompactionCompleted(sid);
+      await handler.handleTransform({}, makeOutput(history(3, sid)));
+      expect(sentinelHeld(sentinel)).toBe(false);
+      expect(rowCount(sid)).toBeGreaterThan(rowsAfterNotice);
+    });
 
-      const result2 = await handler.handleTransform({}, output2);
-      expect(result2).toBeTruthy();
-      expect(result2.messages.length).toBeGreaterThanOrEqual(1);
+    test('a summary that stops or errors publishes no completion: the next ordinary request replays unchanged', async () => {
+      const sid = 'ses_077_stopped';
+      const block = await startSession(sid);
+      const sentinel = addSentinel(sid);
+      const rowsBefore = rowCount(sid);
+
+      sessionManager.markCompactionRequest(sid);
+      await handler.handleTransform({}, makeOutput(history(40, sid, 'Summarize the conversation so far')));
+      // No session.compacted. The ordinary request is NOT treated as a summary or a refresh.
+      const next = await handler.handleTransform({}, makeOutput(history(41, sid)));
+      expect(samsText(next.messages)).toEqual([block]);
+      expect(rowCount(sid)).toBe(rowsBefore);
+      expect(sentinelHeld(sentinel)).toBe(true);
+    });
+
+    test('first transform is a summary with no cache: no block there; the first ordinary call after completion runs Mode 1', async () => {
+      const sid = 'ses_077_first_summary';
+      seedEntries(db, GOLDEN_ENTRIES.slice(0, 3));
+      sessionManager.markCompactionRequest(sid);
+      const summary = await handler.handleTransform({}, makeOutput(history(10, sid, 'Summarize the conversation so far')));
+      expect(samsText(summary.messages)).toEqual([]);
+      expect(rowCount(sid)).toBe(0);
+      expect(sessionManager.getSession(sid)!.session_injected).toBe(false);
+      expect(sessionManager.getSession(sid)!.samsSessionStartupCompleted).toBe(false);
+
+      sessionManager.markCompactionCompleted(sid);
+      const ordinary = await handler.handleTransform({}, makeOutput(history(3, sid)));
+      expect(samsText(ordinary.messages)).toHaveLength(1);
+      expect(rowCount(sid)).toBeGreaterThan(0);
+      expect(sessionManager.getSession(sid)!.samsSessionStartupCompleted).toBe(true);
+      expect(sessionManager.peekPendingSignals(sid)).toEqual({ compactionRefresh: false, historyRemoval: false });
+    });
+
+    // Saved-history removal ----------------------------------------------------
+    test('message.removed or part-only removal: one coarse sync with the block replayed and no activation; no removal: no sync', async () => {
+      const sid = 'ses_077_removal';
+      const block = await startSession(sid);
+
+      // Undo/redo that never reached cleanup publishes nothing → no sync.
+      const s0 = addSentinel(sid);
+      await handler.handleTransform({}, makeOutput(history(12, sid)));
+      expect(sentinelHeld(s0)).toBe(true);
+
+      // Cleanup published removals (two parts and a message coalesce into one sync).
+      sessionManager.markHistoryRemoval(sid);
+      sessionManager.markHistoryRemoval(sid);
+      addPendingCritical(sid, 'cp077-critical-removal');
+      const synced = await handler.handleTransform({}, makeOutput(history(8, sid)));
+      expect(sentinelHeld(s0)).toBe(false);
+      expect(samsText(synced.messages)).toEqual([block]);
+      expect(hasActivation(synced.messages)).toBe(false); // activation skipped for the sync invocation
+
+      // Consumed: the next turn does not sync again, and activation resumes (positive control).
+      const s1 = addSentinel(sid);
+      const after = await handler.handleTransform({}, makeOutput(history(9, sid)));
+      expect(sentinelHeld(s1)).toBe(true);
+      expect(hasActivation(after.messages)).toBe(true);
+    });
+
+    test('completion and removal in one batch: one full reset, removal consumed with it', async () => {
+      const sid = 'ses_077_batch';
+      await startSession(sid);
+      const sentinel = addSentinel(sid);
+      const rowsBefore = rowCount(sid);
+      sessionManager.markHistoryRemoval(sid);
+      sessionManager.markCompactionCompleted(sid);
+      await handler.handleTransform({}, makeOutput(history(4, sid)));
+      expect(sentinelHeld(sentinel)).toBe(false);
+      expect(rowCount(sid)).toBeGreaterThan(rowsBefore);
+      expect(sessionManager.peekPendingSignals(sid)).toEqual({ compactionRefresh: false, historyRemoval: false });
+      const s1 = addSentinel(sid);
+      await handler.handleTransform({}, makeOutput(history(5, sid)));
+      expect(sentinelHeld(s1)).toBe(true);
+    });
+
+    test('events for session A do not alter session B', async () => {
+      const blockA = await startSession('ses_077_A');
+      await handler.handleTransform({}, makeOutput([makeUserMessage('Second session question about filings', 'ses_077_B')]));
+      sessionManager.getSession('ses_077_B')!.last_critical_check_at = '2100-01-01 00:00:00';
+      const sentinelB = addSentinel('ses_077_B');
+      const rowsB = rowCount('ses_077_B');
+      sessionManager.markCompactionRequest('ses_077_A');
+      sessionManager.markHistoryRemoval('ses_077_A');
+      sessionManager.markCompactionCompleted('ses_077_A');
+      const b = await handler.handleTransform({}, makeOutput(history(6, 'ses_077_B')));
+      expect(samsText(b.messages)).toHaveLength(1);
+      expect(sentinelHeld(sentinelB)).toBe(true);
+      expect(rowCount('ses_077_B')).toBe(rowsB);
+      expect(sessionManager.peekPendingSignals('ses_077_A')).toEqual({ compactionRefresh: true, historyRemoval: true });
+      expect(blockA).toBeTruthy();
+    });
+
+    // Cold (new process) paths --------------------------------------------------
+    test('cold: a pre-compaction marker set before any context exists survives until its summary transform', async () => {
+      const sid = 'ses_077_cold_marker';
+      seedEntries(db, GOLDEN_ENTRIES.slice(0, 3));
+      await handler.handleTransform({}, makeOutput([makeUserMessage('Initial process turn about the motion', sid)]));
+      const rows = rowCount(sid);
+      // New process: no SessionContext yet when the hook fires.
+      const coldManager = new SessionManager();
+      const cold = createHandlerWith(coldManager);
+      coldManager.markCompactionRequest(sid);
+      expect(coldManager.getSession(sid)).toBeUndefined();
+      const summary = await cold.handleTransform({}, makeOutput(history(10, sid, 'Summarize the conversation so far')));
+      // Cold summary: no block (no cache), no selection, and no lifecycle awareness reset.
+      expect(samsText(summary.messages)).toEqual([]);
+      expect(rowCount(sid)).toBe(rows);
+      expect(heldCount(sid)).toBeGreaterThan(0);
+      expect(coldManager.getSession(sid)!.samsAwarenessResetCompleted).toBe(false);
+    });
+
+    test('cold: a completion or removal seen before first contact is consumed by the resume path without a second reset', async () => {
+      const sid = 'ses_077_cold_signals';
+      seedEntries(db, GOLDEN_ENTRIES.slice(0, 3));
+      await handler.handleTransform({}, makeOutput([makeUserMessage('Initial process turn about the motion', sid)]));
+      const coldManager = new SessionManager();
+      const cold = createHandlerWith(coldManager);
+      coldManager.markHistoryRemoval(sid);
+      coldManager.markCompactionCompleted(sid);
+      const resumed = await cold.handleTransform({}, makeOutput(history(4, sid)));
+      // Undo → restart → admission: the block is in THIS request, not deferred.
+      expect(samsText(resumed.messages)).toHaveLength(1);
+      expect(coldManager.peekPendingSignals(sid)).toEqual({ compactionRefresh: false, historyRemoval: false });
+      coldManager.getSession(sid)!.last_critical_check_at = '2100-01-01 00:00:00';
+      const s = addSentinel(sid);
+      const rows = rowCount(sid);
+      const next = await cold.handleTransform({}, makeOutput(history(5, sid)));
+      expect(sentinelHeld(s)).toBe(true);
+      expect(rowCount(sid)).toBe(rows);
+      expect(samsText(next.messages)).toEqual(samsText(resumed.messages));
+    });
+
+    // Gates ---------------------------------------------------------------------------
+    test('a summary withheld by the exclusion gate, then a stopped summary: the next eligible ordinary transform is not treated as the summary', async () => {
+      const sid = 'ses_077_gate_excluded';
+      const block = await startSession(sid);
+      sessionManager.markCompactionRequest(sid);
+      const excludedMsg = makeUserMessage('Summarize the conversation so far', sid);
+      excludedMsg.info.agent = 'associate-fresh';
+      const withheld = await handler.handleTransform({}, makeOutput([excludedMsg]));
+      expect(samsText(withheld.messages)).toEqual([]);
+      // Marker was taken by the withheld summary; nothing left armed. A request still
+      // classified as the summary would replay the block too, but would run no monitor:
+      // a pending critical change discriminates the two.
+      addPendingCritical(sid, 'cp077-critical-excluded');
+      const next = await handler.handleTransform({}, makeOutput(history(7, sid)));
+      expect(samsText(next.messages)[0]).toBe(block);
+      expect(hasActivation(next.messages)).toBe(true);
+    });
+
+    test('a summary withheld by the lifecycle gate leaves no armed marker and no awareness write', async () => {
+      const sid = 'ses_077_gate_lifecycle';
+      const block = await startSession(sid);
+      const sentinel = addSentinel(sid);
+      db.prepare(`INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('migration_status', 'in_progress', datetime('now'))`).run();
+      sessionManager.markCompactionRequest(sid);
+      const withheld = await handler.handleTransform({}, makeOutput(history(9, sid, 'Summarize the conversation so far')));
+      expect(samsText(withheld.messages)).toEqual([]);
+      expect(sentinelHeld(sentinel)).toBe(true); // summary made no awareness write
+      db.prepare(`INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('migration_status', 'adopted', datetime('now'))`).run();
+      // The cache was never cleared by the summary; the ordinary request is ordinary (the
+      // pending critical change is reported, which a summary-classified request would not do).
+      addPendingCritical(sid, 'cp077-critical-lifecycle');
+      const next = await handler.handleTransform({}, makeOutput(history(10, sid)));
+      expect(samsText(next.messages)[0]).toBe(block);
+      expect(hasActivation(next.messages)).toBe(true);
     });
 
     test('normal turn replays cached injection without re-running pipeline', async () => {
@@ -592,9 +828,9 @@ describe('MessageHandler', () => {
       expect(turns[0].toolCallArgs[0]).toContain('/test/file.ts');
     });
 
-    // CP-035: needsReInjection was removed — compaction detection now uses
-    // event-based (compaction_pending flag) + count heuristic, not marker scanning.
-    // Marker scanning was structurally broken because injections are ephemeral.
+    // CP-035: needsReInjection was removed — marker scanning was structurally broken
+    // because injections are ephemeral. CP-stm-077: compaction and undo now come only from
+    // OpenCode's events (session.compacted, message.removed, message.part.removed).
   });
 
   // ─── Error Resilience ─────────────────────────────────
@@ -1144,13 +1380,15 @@ describe('MessageHandler — CP-061 dynamic lifecycle authority', () => {
     ).get() as { value: string }).value);
     expect(awareBefore).toBeGreaterThan(1);
 
-    ctx.compaction_pending = true;
+    // CP-stm-077: a pending completion cannot authorize anything while the gate withholds;
+    // it stays pending until a transform passes the gates.
+    sessionManager.markCompactionCompleted('ses_cp061_revoke');
     setStatus('opted_out');
     const blocked = await handler.handleTransform({}, output([userMsg('blocked replay', 'ses_cp061_revoke')]));
     expect(blocked.messages).toHaveLength(1);
     expect(ctx.session_injected).toBe(false);
     expect(ctx.cachedInjectionMarkdown).toBeNull();
-    expect(ctx.compaction_pending).toBe(false);
+    expect(sessionManager.peekPendingSignals('ses_cp061_revoke').compactionRefresh).toBe(true);
     expect((db.prepare(
       `SELECT COUNT(*) AS c FROM injection_log WHERE session_id = ? AND still_in_context = 1`,
     ).get('ses_cp061_revoke') as { c: number }).c).toBe(0);
@@ -1158,6 +1396,7 @@ describe('MessageHandler — CP-061 dynamic lifecycle authority', () => {
     setStatus('adopted');
     const readopted = await handler.handleTransform({}, output([userMsg('readopted first call', 'ses_cp061_revoke')]));
     expect(readopted.messages[0].info.agent).toBe('sams');
+    expect(sessionManager.peekPendingSignals('ses_cp061_revoke').compactionRefresh).toBe(false);
     expect((db.prepare(
       `SELECT COUNT(DISTINCT state_entry_id) AS c FROM injection_log
        WHERE session_id = ? AND still_in_context = 1`,

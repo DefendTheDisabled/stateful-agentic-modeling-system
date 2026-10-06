@@ -87,7 +87,6 @@ function makeSessionContext(overrides?: Partial<SessionContext>): SessionContext
     last_activity_at: '2026-03-12T09:00:00',
     recent_term_windows: new Map(),
     recentTurns: [],
-    lastMessageFingerprint: null,
     last_critical_check_at: '2026-03-12T09:00:00',
     message_count: 5,
     ...overrides,

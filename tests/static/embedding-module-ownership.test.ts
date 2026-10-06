@@ -525,9 +525,14 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
   test('the message surface is untouched - no part appended to any message', () => {
     // plugin/message.ts is a §10.2 non-edit and the only surface that could
     // append a part to a host message.
+    //
+    // Re-pinned by CP-stm-076 (collision-proof injection message IDs) and CP-stm-077
+    // (compaction and undo from host events), which edit message.ts under their own
+    // authority. Neither appends a part to a host message. Previous pin ef740d72…
+    // (SAMS cbf3b6a). CP-062's claim is unchanged: CP-062 itself did not edit this file.
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('ef740d72294b1356f8cd6bdad14afc714fc593cff18d47db0d1a9aba6b09b073');
+      .toBe('97741aae69f028732883ab5e957ca7d9f1ad61b0a379fb4dc070c96f1dcd2cbe');
   });
 
   test('the registered hook set is frozen - none added', () => {

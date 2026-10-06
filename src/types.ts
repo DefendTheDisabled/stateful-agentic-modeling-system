@@ -527,8 +527,6 @@ export interface SessionContext {
   recent_term_windows: Map<number, string[]>;
   /** Recent turns for turn-scoped stimulus detection (§6.11.1, CP-016) */
   recentTurns: Turn[];
-  /** Message array fingerprint for undo detection (§6.11.7) */
-  lastMessageFingerprint: { count: number; lastId: string } | null;
   /** Last critical entry check timestamp */
   last_critical_check_at: string | null;
   /** Running count of messages.transform calls for this session (turn number) */
@@ -541,10 +539,9 @@ export interface SessionContext {
   isResumed?: boolean;
   /** CP-035: Cached Mode 1 injection markdown for ephemeral replay on normal turns */
   cachedInjectionMarkdown?: string | null;
-  /** CP-035: Flag set by experimental.session.compacting hook — triggers full re-injection */
-  compaction_pending?: boolean;
-  /** CP-035: Previous message count for count-based compaction detection fallback */
-  previousMessageCount?: number;
+  // CP-stm-077: compaction/undo signals live in SessionManager's pending-signal map
+  // (set from OpenCode's events), not on the context; the count/fingerprint detector
+  // fields (compaction_pending, previousMessageCount, lastMessageFingerprint) are removed.
   /** CP-061: last dynamically observed lifecycle-authority state */
   samsLifecycleAdopted?: boolean;
   /** CP-061: session-once maintenance/backup orchestration already ran */

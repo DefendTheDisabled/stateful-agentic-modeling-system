@@ -15,6 +15,8 @@ import {
   getPluginState,
   handleSystemTransform,
   resolveSystemInstructions,
+  recordHostSignal,
+  recordCompactionRequest,
 } from '../../src/plugin/index.js';
 import type { SAMSPluginState } from '../../src/plugin/index.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
@@ -797,5 +799,58 @@ describe('CP-051 — production-order injection gating', () => {
     cleanupDb(b.samsDb);
 
     sessionDb.close();
+  });
+});
+
+/**
+ * CP-stm-077: the plugin's event/compacting hooks record OpenCode's signals synchronously into
+ * the session-keyed pending-signal map; only the next transform acts on them, behind its gates.
+ */
+describe('CP-stm-077 — host signal recording', () => {
+  function rigState(hookEnabled = true) {
+    const sessionManager = new SessionManager();
+    const state = {
+      resolvedConfig: { ...CONFIG_DEFAULTS, hook_enabled: hookEnabled },
+      sessionManager,
+    } as unknown as SAMSPluginState;
+    return { state, sessionManager };
+  }
+
+  test('session.compacted marks a refresh and clears a request marker; no context is created', () => {
+    const { state, sessionManager } = rigState();
+    recordCompactionRequest(state, { sessionID: 'ses_a' });
+    expect(recordHostSignal(state, { type: 'session.compacted', properties: { sessionID: 'ses_a' } })).toBe(true);
+    expect(sessionManager.peekPendingSignals('ses_a')).toEqual({ compactionRefresh: true, historyRemoval: false });
+    expect(sessionManager.takeCompactionRequest('ses_a')).toBe(false);
+    expect(sessionManager.getSession('ses_a')).toBeUndefined();
+  });
+
+  test('message.removed and part-only message.part.removed each mark a removal; message.part.updated does not', () => {
+    const { state, sessionManager } = rigState();
+    expect(recordHostSignal(state, { type: 'message.removed', properties: { sessionID: 'ses_m' } })).toBe(true);
+    expect(sessionManager.peekPendingSignals('ses_m').historyRemoval).toBe(true);
+    expect(recordHostSignal(state, { type: 'message.part.removed', properties: { sessionID: 'ses_p' } })).toBe(true);
+    expect(sessionManager.peekPendingSignals('ses_p').historyRemoval).toBe(true);
+    // Confusable negative: an ordinary part update is not a removal and falls through to indexing.
+    expect(recordHostSignal(state, { type: 'message.part.updated', properties: { sessionID: 'ses_u' } })).toBe(false);
+    expect(recordHostSignal(state, { type: 'session.created', properties: { sessionID: 'ses_u' } })).toBe(false);
+    expect(sessionManager.peekPendingSignals('ses_u')).toEqual({ compactionRefresh: false, historyRemoval: false });
+  });
+
+  test('pre-compaction hook marks only the summarizing request, whether or not a context exists', () => {
+    const { state, sessionManager } = rigState();
+    recordCompactionRequest(state, { sessionID: 'ses_r' });
+    expect(sessionManager.peekPendingSignals('ses_r')).toEqual({ compactionRefresh: false, historyRemoval: false });
+    expect(sessionManager.takeCompactionRequest('ses_r')).toBe(true);
+    expect(sessionManager.takeCompactionRequest('ses_r')).toBe(false);
+  });
+
+  test('hook disabled: no signal of any kind is recorded', () => {
+    const { state, sessionManager } = rigState(false);
+    recordCompactionRequest(state, { sessionID: 'ses_off' });
+    expect(recordHostSignal(state, { type: 'session.compacted', properties: { sessionID: 'ses_off' } })).toBe(false);
+    expect(recordHostSignal(state, { type: 'message.removed', properties: { sessionID: 'ses_off' } })).toBe(false);
+    expect(sessionManager.takeCompactionRequest('ses_off')).toBe(false);
+    expect(sessionManager.peekPendingSignals('ses_off')).toEqual({ compactionRefresh: false, historyRemoval: false });
   });
 });

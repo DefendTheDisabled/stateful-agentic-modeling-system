@@ -1088,6 +1088,50 @@ export function resolveSystemInstructions(
 }
 
 /**
+ * CP-stm-077: record OpenCode's native-compaction completion and saved-history removal
+ * events into the session-keyed pending-signal map. Synchronous by design: the plugin's
+ * event hook calls it before any await, so the signal is recorded before the host's
+ * publication returns. Returns true when the event was one of these signals (the caller
+ * then stops); every other event family (session.created, message.part.updated, …) falls
+ * through to its existing handler. No selection, context creation or DB write happens here.
+ */
+export function recordHostSignal(
+  state: Pick<SAMSPluginState, 'resolvedConfig' | 'sessionManager'>,
+  event: { type?: string; properties?: { sessionID?: string } } | undefined,
+): boolean {
+  if (!state.resolvedConfig.hook_enabled) return false;
+  const type = event?.type;
+  if (type !== 'session.compacted' && type !== 'message.removed' && type !== 'message.part.removed') {
+    return false;
+  }
+  const sessionId = event?.properties?.sessionID;
+  if (!sessionId) return true;
+  if (type === 'session.compacted') {
+    state.sessionManager.markCompactionCompleted(sessionId);
+    samsDebug.info('plugin', 'Native compaction completed — fresh selection due at next ordinary transform', { sessionId });
+  } else {
+    state.sessionManager.markHistoryRemoval(sessionId);
+    samsDebug.debug('plugin', 'Saved-history removal — undo sync due at next ordinary transform', { sessionId, type });
+  }
+  return true;
+}
+
+/**
+ * CP-stm-077: `experimental.session.compacting` marks only the native summarizing request.
+ * Fresh selection waits for `session.compacted`; a stopped or failed summary publishes none.
+ */
+export function recordCompactionRequest(
+  state: Pick<SAMSPluginState, 'resolvedConfig' | 'sessionManager'>,
+  input: { sessionID?: string } | undefined,
+): void {
+  if (!state.resolvedConfig.hook_enabled) return;
+  const sessionId = input?.sessionID;
+  if (!sessionId) return;
+  state.sessionManager.markCompactionRequest(sessionId);
+  samsDebug.info('plugin', 'Native compaction starting — next transform is the summarizing request', { sessionId });
+}
+
+/**
  * Run the production system.transform behavior shared by modern and legacy
  * registrations. Returns true only when an instruction block was pushed.
  *
@@ -1528,6 +1572,13 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
     event: async (input: { event: any }) => {
       if (!state.resolvedConfig.hook_enabled) return;
       const event = input?.event;
+
+      // ─── CP-stm-077: native compaction completed / saved history removed ────
+      // Recorded synchronously (before any await) into the session-keyed pending-signal map,
+      // whether or not a SessionContext exists; the next transform for that session acts on
+      // them behind its gates. No selection or DB write happens here.
+      if (recordHostSignal(state, event)) return;
+
       if (event?.type === 'session.created') {
         // CP-022.07: session ID is at event.properties.info.id, not event.session_id
         const sessionId = event?.properties?.info?.id;
@@ -1608,17 +1659,10 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
       }
     },
 
-    // CP-035: Compaction detection hook — sets flag for next messages.transform call
+    // CP-stm-077: pre-compaction hook marks ONLY the summarizing request. Fresh selection
+    // waits for session.compacted (completion); a stopped or failed summary publishes none.
     'experimental.session.compacting': async (input: { sessionID: string }) => {
-      if (!state.resolvedConfig.hook_enabled) return;
-      const sessionId = input?.sessionID;
-      if (sessionId) {
-        const context = state.sessionManager.getSession(sessionId);
-        if (context) {
-          context.compaction_pending = true;
-          samsDebug.info('plugin', 'Compaction detected via hook — flagged for re-injection', { sessionId });
-        }
-      }
+      recordCompactionRequest(state, input);
     },
 
     'tool.execute.after': async (input: any, output: any) => {

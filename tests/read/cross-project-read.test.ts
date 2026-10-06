@@ -414,7 +414,7 @@ describe('CP-029.06: sams_rate_retrieval cross-project', () => {
     entries_created: 0, entries_modified: 0, entries_accessed: 0,
     queries_executed: 0, entries_loaded: 0, context_peak_pct: null,
     last_activity_at: '2026-04-21T12:00:00', recent_term_windows: new Map(),
-    recentTurns: [], lastMessageFingerprint: null,
+    recentTurns: [],
     last_critical_check_at: null, message_count: 0,
   };
 
@@ -547,7 +547,7 @@ describe('CP-050: remote rating decays with remote DB config (not local)', () =>
     entries_created: 0, entries_modified: 0, entries_accessed: 0,
     queries_executed: 0, entries_loaded: 0, context_peak_pct: null,
     last_activity_at: '2026-06-02T12:00:00', recent_term_windows: new Map(),
-    recentTurns: [], lastMessageFingerprint: null,
+    recentTurns: [],
     last_critical_check_at: null, message_count: 0,
   };
 
@@ -779,7 +779,7 @@ describe('CP-070: federated rating and Mode-3 leave rejected remotes untouched',
     entries_created: 0, entries_modified: 0, entries_accessed: 0,
     queries_executed: 0, entries_loaded: 0, context_peak_pct: null,
     last_activity_at: '2026-08-11T12:00:00', recent_term_windows: new Map(),
-    recentTurns: [], lastMessageFingerprint: null,
+    recentTurns: [],
     last_critical_check_at: null, message_count: 0,
   };
 

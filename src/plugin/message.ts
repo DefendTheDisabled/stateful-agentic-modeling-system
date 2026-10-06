@@ -15,7 +15,9 @@
  * ⚠ messages.transform is self-sufficient for session detection (HM-07-002)
  * ⚠ Idempotency — check for existing injection before adding (HM-08-002)
  * ⚠ First call → Mode 1 injection. Subsequent → Mode 2 activation.
- * ⚠ Post-compaction: detect missing <sams:state markers → reset → re-inject
+ * ⚠ Compaction and undo come from OpenCode's events (CP-stm-077): session.compacted →
+ *   reset → re-select → re-inject; message.removed/message.part.removed → undo sync.
+ *   Neither is inferred from markers or from the request array's length (ICM shortens it).
  * ⚠ Mode 2 is notification, NOT injection (HM-05-008)
  */
 
@@ -207,6 +209,12 @@ export class MessageHandler {
       return output;
     }
 
+    // ─── CP-stm-077: take the native-summary request marker ─────────
+    // Taken as soon as the session is known and BEFORE the exclusion/lifecycle gates, and
+    // kept for this invocation only: a summarizing transform that a gate withholds must not
+    // leave the marker armed for the next ordinary request after a stopped summary.
+    const summarizing = this.deps.sessionManager.takeCompactionRequest(sessionId);
+
     // ─── Get or create session context ─────────────
     let context: SessionContext;
     try {
@@ -269,7 +277,26 @@ export class MessageHandler {
     // Read on every transform after identity/session telemetry but before every
     // Mode 1/replay/compaction/Mode 2/critical path.
     const migrationStatus = readMigrationStatus(this.deps.db);
-    if (!hasAdoptedLifecycleAuthority(migrationStatus)) {
+    const adopted = hasAdoptedLifecycleAuthority(migrationStatus);
+
+    // ─── CP-stm-077: native summarizing request ─────────────
+    // Precedes the lifecycle/resume awareness-reset side effect as well as selection: the
+    // summary replays an already-cached block byte-identically (or adds none) and runs no
+    // selection, awareness reset, activation or startup work. A non-adopted summary adds
+    // nothing; the next ordinary transform handles the lifecycle boundary.
+    if (summarizing) {
+      if (adopted && context.cachedInjectionMarkdown) {
+        output.messages.unshift(this.createInjectionMessage(context.cachedInjectionMarkdown, context.session_id));
+      }
+      samsDebug.info('message', 'Native summarizing request — cached block replayed unchanged, no selection or activation', {
+        sessionId,
+        adopted,
+        replayed: Boolean(adopted && context.cachedInjectionMarkdown),
+      });
+      return output;
+    }
+
+    if (!adopted) {
       this.clearAuthoritativePayloadState(context);
       samsDebug.debug('message', 'Non-adopted lifecycle — authoritative SAMS payloads withheld', {
         sessionId,
@@ -290,6 +317,12 @@ export class MessageHandler {
     }
     context.samsLifecycleAdopted = true;
 
+    // ─── CP-stm-077: host signals, read only past the gates ─────────
+    // Native compaction and saved-history removal come from OpenCode's own events
+    // (session.compacted, message.removed, message.part.removed). Message-count changes are
+    // not evidence of either: ICM shortens the request view without touching saved history.
+    const pending = this.deps.sessionManager.peekPendingSignals(sessionId);
+
     // ─── First call: Mode 1 injection ──────────────
     // CP-035: Also treat as first call if session was resumed but cache is missing.
     // CP-051 C5.1: STRICT null check (not falsy). handleFirstCall now always assigns
@@ -298,31 +331,33 @@ export class MessageHandler {
     // re-route here every turn: doing so would re-run the pipeline + maintenance + the
     // CP-027 backup block, inflating primary_session_counter and corrupting backup
     // telemetry. Only a genuinely-absent cache (null) re-routes.
+    // CP-stm-077: first-call precedes a pending completion or removal (undo → restart →
+    // admission must not send one request without the block and prepend it later); the
+    // first-call/resume path's own awareness reset covers both, so they are consumed here.
     if (!context.session_injected || (context.session_injected && context.cachedInjectionMarkdown == null)) {
       samsDebug.debug('message', 'Routing to handleFirstCall (Mode 1)', { sessionId });
+      this.deps.sessionManager.consumePendingSignals(sessionId, { compactionRefresh: true, historyRemoval: true });
       return await this.handleFirstCall(output, context);
     }
 
-    // ─── Subsequent calls (CP-035: new routing) ────
-    // CP-035: Compaction detected via hook → full re-injection + activation
-    if (context.compaction_pending) {
-      samsDebug.info('message', 'Compaction detected — re-injecting and activating', { sessionId });
-      return await this.handleCompaction(output, context, messages);
+    // ─── Subsequent calls ────
+    // CP-stm-077: native compaction COMPLETED (session.compacted) → one awareness reset,
+    // fresh Mode 1, activation. A removal pending in the same batch is covered by that reset.
+    if (pending.compactionRefresh) {
+      samsDebug.info('message', 'Native compaction completed — resetting awareness and selecting fresh state', { sessionId });
+      this.deps.sessionManager.consumePendingSignals(sessionId, { compactionRefresh: true, historyRemoval: true });
+      return await this.handleCompaction(output, context);
     }
 
-    // CP-035: Count-based compaction detection fallback
-    // If message count dropped significantly, compaction likely occurred
-    const currentCount = messages.length;
-    const previousCount = context.previousMessageCount ?? 0;
-    if (previousCount > 10 && currentCount < previousCount * 0.7) {
-      samsDebug.info('message', 'Compaction detected via count heuristic — re-injecting and activating', {
-        sessionId, previousCount, currentCount,
-      });
-      return await this.handleCompaction(output, context, messages);
+    // CP-stm-077: saved messages/parts removed (undo cleanup) → existing coarse undo
+    // synchronization once, then normal replay; activation skipped for this invocation.
+    if (pending.historyRemoval) {
+      this.deps.sessionManager.consumePendingSignals(sessionId, { historyRemoval: true });
+      return this.handleHistoryRemoval(output, context);
     }
-    context.previousMessageCount = currentCount;
 
-    // CP-035: Normal turn — replay cached Mode 1 injection + run Mode 2 activation
+    // CP-035: Normal turn — replay cached Mode 1 injection + run Mode 2 activation.
+    // Includes every ICM compression, large or small: neither is a compaction nor an undo.
     return await this.handleNormalTurn(output, context, messages);
   }
 
@@ -369,12 +404,9 @@ export class MessageHandler {
   private clearAuthoritativePayloadMemory(context: SessionContext): void {
     context.session_injected = false;
     context.cachedInjectionMarkdown = null;
-    context.compaction_pending = false;
-    context.previousMessageCount = 0;
     context.entries_loaded = 0;
     context.recentTurns = [];
     context.recent_term_windows.clear();
-    context.lastMessageFingerprint = null;
     context.last_critical_check_at = null;
     context.ignoreTracking?.clear();
   }
@@ -505,7 +537,6 @@ export class MessageHandler {
       if (injectionMarkdown) {
         // CP-035: Cache the formatted injection for ephemeral replay on normal turns
         context.cachedInjectionMarkdown = injectionMarkdown;
-        context.previousMessageCount = output.messages.length;
 
         const samsMsg = this.createInjectionMessage(injectionMarkdown, context.session_id);
         output.messages.unshift(samsMsg);
@@ -515,7 +546,6 @@ export class MessageHandler {
         // routing condition (strict null check) does NOT re-route every subsequent turn back
         // to handleFirstCall (re-running the pipeline + maintenance + the CP-027 backup block).
         context.cachedInjectionMarkdown = '';
-        context.previousMessageCount = output.messages.length;
         samsDebug.info('message', 'No injection content produced (empty or cold start) — caching empty sentinel');
       }
       runtimeSucceeded = true;
@@ -644,14 +674,15 @@ export class MessageHandler {
   }
 
   /**
-   * CP-035: Handle real compaction event — reset awareness gate, re-inject, activate.
-   * Only called when compaction_pending is set (by experimental.session.compacting hook)
-   * or when count-based heuristic detects compaction.
+   * Handle the first ordinary transform after a COMPLETED native compaction — reset the
+   * awareness gate, re-select Mode 1, replay it, activate.
+   * CP-stm-077: called only on OpenCode's `session.compacted` event (via the pending-signal
+   * map), never from the pre-compaction hook (that marks the summarizing request) and never
+   * from a message-count drop (ICM compression is not compaction).
    */
   private async handleCompaction(
     output: TransformOutput,
     context: SessionContext,
-    messages: OpenCodeMessage[],
   ): Promise<TransformOutput> {
     let runtimeSucceeded = false;
     try {
@@ -684,17 +715,14 @@ export class MessageHandler {
         });
       }
 
-      // Step 4: Clear compaction flag and update count
-      context.compaction_pending = false;
-      context.previousMessageCount = messages.length;
       runtimeSucceeded = true;
     } catch (err) {
       samsDebug.error('message', 'Post-compaction re-injection failed', { error: err instanceof Error ? err.message : String(err) });
-      context.compaction_pending = false;
     }
 
-    // Step 5: Run Mode 2 activation (on pre-unshift snapshot)
-    const activation = await this.handleActivation(output, context, messages);
+    // Step 4: Run Mode 2 activation. output.messages is the same array SAMS just unshifted
+    // into (not a pre-unshift snapshot); latest-user scans read from the end.
+    const activation = await this.handleActivation(output, context, output.messages);
     if (runtimeSucceeded) {
       this.signalRuntimeReady();
     }
@@ -721,10 +749,8 @@ export class MessageHandler {
       output.messages.unshift(samsMsg);
     }
 
-    // Step 2: Update message count for compaction detection
-    context.previousMessageCount = messages.length;
-
-    // Step 3: Run Mode 2 activation (on pre-unshift messages — pass original messages array)
+    // Step 2: Run Mode 2 activation. `messages` aliases output.messages, which now holds the
+    // replayed block at index 0 (not a pre-unshift snapshot); latest-user scans read from the end.
     const activation = await this.handleActivation(output, context, messages);
     if (replayedAuthoritativePayload || activation.succeeded) {
       this.signalRuntimeReady();
@@ -733,9 +759,30 @@ export class MessageHandler {
   }
 
   /**
+   * CP-stm-077: saved history lost messages or parts (OpenCode `message.removed` /
+   * `message.part.removed`, i.e. undo cleanup in ordinary use). Replay the cached block
+   * unchanged, run the existing coarse undo synchronization once, and skip activation for
+   * this invocation (today's policy). No Mode 1 re-selection.
+   */
+  private handleHistoryRemoval(
+    output: TransformOutput,
+    context: SessionContext,
+  ): TransformOutput {
+    const replayed = Boolean(context.cachedInjectionMarkdown);
+    if (context.cachedInjectionMarkdown) {
+      output.messages.unshift(this.createInjectionMessage(context.cachedInjectionMarkdown, context.session_id));
+    }
+    this.handleUndo(context);
+    if (replayed) {
+      this.signalRuntimeReady();
+    }
+    return output;
+  }
+
+  /**
    * Handle Mode 2 activation check on subsequent messages.transform calls.
-   * CP-016: Now builds Turn objects and detects undo/redo.
-   * Per §6.11: Runs activation check, appends notification if triggered.
+   * CP-016: Builds Turn objects. Per §6.11: Runs activation check, appends notification if
+   * triggered. CP-stm-077: undo is no longer inferred here from a shrinking array.
    */
   private async handleActivation(
     output: TransformOutput,
@@ -746,12 +793,6 @@ export class MessageHandler {
       sessionId: context.session_id,
       turnCount: context.message_count,
     });
-
-    // ─── Undo detection (§6.11.7) ──────────────────
-    if (this.detectUndo(messages, context)) {
-      this.handleUndo(context);
-      return { output, succeeded: false };
-    }
 
     // Find the latest user message
     const latestUserMessage = this.findLatestUserMessage(messages);
@@ -931,41 +972,13 @@ export class MessageHandler {
   }
 
   /**
-   * Detect undo by comparing message array fingerprint (§6.11.7).
-   * If the array shrunk (count decreased) but SAMS markers are still present,
-   * it's an undo (not compaction).
-   */
-  private detectUndo(messages: OpenCodeMessage[], context: SessionContext): boolean {
-    const currentFingerprint = {
-      count: messages.length,
-      lastId: messages[messages.length - 1]?.info?.id ?? '',
-    };
-
-    const previous = context.lastMessageFingerprint;
-    context.lastMessageFingerprint = currentFingerprint;
-
-    if (previous && currentFingerprint.count < previous.count) {
-      // Array shrunk — check if SAMS markers are still present (distinguishes undo from compaction)
-      const hasStateMarkers = messages.some(m => {
-        const text = this.getMessageText(m);
-        return text?.includes('<sams:state') ?? false;
-      });
-
-      if (hasStateMarkers) {
-        // SAMS state still present but array shorter → undo detected
-        return true;
-      }
-      // No SAMS markers → compaction (handled by existing compaction detection)
-    }
-
-    return false;
-  }
-
-  /**
-   * Handle undo: roll back injection_log and clear stimulus state (§6.11.7).
+   * Undo synchronization: roll back activation awareness and clear stimulus state (§6.11.7).
+   * CP-stm-077: triggered by OpenCode's removal events, not by a shrinking request array.
+   * Coarse by design: the predicate does not know which removed messages carried which
+   * notices, so it clears every activation/critical-monitor row of the session.
    */
   private handleUndo(context: SessionContext): void {
-    // Roll back injection_log for entries injected during undone turns
+    // Coarse rollback of activation/critical-monitor awareness for the session
     this.deps.db.prepare(`
       UPDATE injection_log
       SET still_in_context = 0
@@ -981,7 +994,9 @@ export class MessageHandler {
       context.ignoreTracking.clear();
     }
 
-    samsDebug.info('message', 'Undo detected: injection_log rolled back, stimulus window cleared');
+    samsDebug.info('message', 'Saved-history removal: activation awareness rolled back, stimulus window cleared', {
+      sessionId: context.session_id,
+    });
   }
 
   /**
