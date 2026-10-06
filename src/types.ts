@@ -576,6 +576,15 @@ export interface SessionContext {
    */
   pendingStart?: { key: string; text: string; selectionMs: number } | null;
   /**
+   * CP-stm-078 (review R4): the start whose write SAMS has requested from OpenCode's writer (H2)
+   * and whose answer it has not yet handled. A requested write cannot be withdrawn, and a removal
+   * recorded meanwhile does not say whether that start will be saved, so while it is set it is the
+   * only start SAMS supplies (an admission supplies the same key again: OpenCode keeps one copy)
+   * and no second write is requested. After it settles, the next opportunity reads stored history
+   * before deciding a start is due.
+   */
+  startWrite?: { key: string; text: string; selectionMs: number } | null;
+  /**
    * CP-stm-078: session-once maintenance, started by whichever hook first contacts the session.
    * Every other hook awaits it before selecting, so maintenance always precedes the first selection.
    */

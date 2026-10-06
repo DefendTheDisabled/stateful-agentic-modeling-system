@@ -555,12 +555,14 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // (CP-stm-078 DeepSeek review fixes, SAMS fe33ca4), b3f57c64… (GPT-6.1 review fixes, SAMS
     // e5277c6) and d440ced8… (GPT-6.1 closure fixes, SAMS be72482: a removal or completed compaction
     // recorded while SAMS awaits a selection or a store makes that result obsolete — not delivered,
-    // confirmed or acknowledged). Re-pinned for a comment-only correction from the CP-stm-077 audit
-    // (a tombstone no longer names the removed count heuristic). CP-062's claim is unchanged:
-    // CP-062 itself did not edit this file.
+    // confirmed or acknowledged), b907289f… (comment-only correction from the CP-stm-077 audit,
+    // SAMS 2dfc99e: a tombstone no longer names the removed count heuristic). Re-pinned for the
+    // GPT-6.1 closure finding R4: while a requested start write is in flight it is the session's
+    // only start (an admission supplies its key again; no second write is requested). CP-062's
+    // claim is unchanged: CP-062 itself did not edit this file.
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('b907289fc0b7d686aa2c075e84bd2838754e21fadb73ccd9d4a4513b7b62bf59');
+      .toBe('6ea572deaea07040b08ebfde14a9e5c98578101d54caf5496d9f7cbf8a10eee3');
   });
 
   test('the registered hook set is frozen - none added', () => {

@@ -614,16 +614,21 @@ export class MessageHandler {
       const history = this.readNoticeHistory(context);
       if (!history || history.present) return;
 
-      // A pending start (selected, not yet seen in stored history) is supplied again rather than
-      // selected anew: OpenCode stores a key once, so whichever write lands first is the only copy.
-      const reused = context.pendingStart != null;
-      const start = context.pendingStart
+      // A start whose write is in flight, or a pending start (selected, not yet seen in stored
+      // history), is supplied again rather than selected anew: OpenCode stores a key once, so
+      // whichever write lands first is the only copy. A requested write cannot be withdrawn, so
+      // while one is in flight its key is the only one supplied, even after a removal (review R4).
+      const reused = context.startWrite != null || context.pendingStart != null;
+      const selected = context.startWrite
+        ?? context.pendingStart
         ?? await this.selectStartBlock(context, promptText, history.epochId !== 'none');
-      if (!start) return;
+      if (!selected) return;
       // A removal or completed compaction while selecting may have made a start no longer due
       // (undo back to an earlier start) or this one stale: supply nothing; the next opportunity
       // reads stored history again.
       if (this.historyChangedSince(context, generation, 'Admission: stored history changed during selection — no start supplied')) return;
+      const start = context.startWrite ?? selected;
+      context.pendingStart = start;
       notices.push({ producer: SAMS_NOTICE_PRODUCER, key: start.key, text: start.text, kind: 'context' });
       context.noticeHistory = null;
       samsDebug.info('message', 'Admission: start block supplied for storage (H10)', {
@@ -747,6 +752,12 @@ export class MessageHandler {
       if (context.pendingStart && view.noticeKeys.has(context.pendingStart.key)) {
         context.pendingStart = null;
       }
+      // A requested start write whose key is in stored history has landed: it can make no further
+      // copy, so it no longer holds back a different start (after a native compaction its start
+      // may no longer be current).
+      if (context.startWrite && view.noticeKeys.has(context.startWrite.key)) {
+        context.startWrite = null;
+      }
       const presence = view.presence;
       if (presence.present) {
         context.pendingStart = null;
@@ -853,6 +864,9 @@ export class MessageHandler {
     history: NonNullable<SessionContext['noticeHistory']>,
     generation: number,
   ): Promise<void> {
+    // One start write at a time (review R4): another preparation's requested write is not yet
+    // seen in stored history, so no second one is requested.
+    if (context.startWrite) return;
     // A pending start (supplied at an admission or refused by an earlier store, not yet seen in
     // stored history) is stored under its own key; no second start is selected. If its admission
     // is still being saved, OpenCode keeps one copy of the key.
@@ -866,9 +880,16 @@ export class MessageHandler {
       });
       return;
     }
-    if (!start || !host.store) return;
+    if (!start || !host.store || context.startWrite) return;
     if (this.historyChangedSince(context, generation, 'Notice host: stored history changed during selection — no start stored')) return;
     context.noticeHistory = null;
+    // From the request until its answer is handled, this start is the session's only start: an
+    // admission meanwhile supplies its key again, even after a removal, because the write cannot
+    // be withdrawn (review R4). Cleared once the answer is handled, or earlier when a read of
+    // stored history finds the key (the write has landed).
+    const write = start;
+    context.startWrite = write;
+    context.pendingStart = write;
     let result: NoticeStoreResult;
     try {
       result = await host.store({ producer: SAMS_NOTICE_PRODUCER, key: start.key, text: start.text, kind: 'context' });
@@ -878,6 +899,8 @@ export class MessageHandler {
         error: err instanceof Error ? err.message : String(err),
       });
       return;
+    } finally {
+      if (context.startWrite === write) context.startWrite = null;
     }
     if (result === 'refused') {
       samsDebug.warn('message', 'Notice host: start store refused — the same start is due again at the next preparation', {

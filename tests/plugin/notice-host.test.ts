@@ -1919,6 +1919,65 @@ describe('CP-stm-078 review R1 — a removal while SAMS awaits a selection or a 
   });
 });
 
+describe('CP-stm-078 review R4 — a start write in flight when a removal is recorded', () => {
+  // H2 has selected start A and requested its write; before the write lands, cleanup removes an
+  // unrelated answer (no SAMS start removed) and an admission arrives. The admission must supply
+  // A's key again, not select a second start: a requested write cannot be withdrawn.
+  for (const removal of [true, false]) {
+    for (const order of ['writer lands first', 'admission saved first'] as const) {
+      test(`${order} (${removal ? 'removal' : 'control'}): one start, one selection`, async () => {
+        const sid = `ses_r4_${removal ? 'rm' : 'ctl'}_${order === 'writer lands first' ? 'w' : 'a'}`;
+        oc.createSession(sid);
+        oc.user(sid, 'Earlier work before SAMS stored starts');
+        const answer = oc.assistant(sid, 'Earlier answer.');
+        const handler = makeHandler();
+        const release = holdStores();
+        const preparation = prepare(handler, sid); // H2: start A due, its write held before it lands
+        await untilStoreWaiting();
+        const [writeKey] = startKeysOf(sid);
+        if (removal) {
+          oc.undoFrom(sid, answer);
+          sessionManager.markHistoryRemoval(sid);
+        }
+        const admitted = await admit(handler, sid, 'Continue the review', { save: order === 'admission saved first' });
+        expect(admitted.notices.map(n => n.key)).toEqual([writeKey]);
+        release();
+        await preparation;
+        if (order === 'writer lands first') {
+          // OpenCode now saves the admission; its copy of the key is skipped.
+          expect(oc.storeNotice(sid, admitted.notices[0])).toBe('existing');
+          oc.insert(sid, { id: admitted.id, role: 'user', agent: 'build' }, [{ type: 'text', text: 'Continue the review' }]);
+        }
+        expect(oc.storeCalls.filter(c => c.kind === 'context').map(c => c.result))
+          .toEqual([order === 'writer lands first' ? 'stored' : 'existing']);
+        expect(oc.notices(sid, 'context').map(n => n.key)).toEqual([writeKey]);
+        // No second selection: every keyed row belongs to A.
+        const keys = new Set(logRows(sid).map(r => r.notice_key).filter((k): k is string => k !== null));
+        expect([...keys]).toEqual([writeKey]);
+        // The next preparation finds A, holds its rows and stores nothing more.
+        await prepare(handler, sid);
+        expect(oc.storeCalls.filter(c => c.kind === 'context')).toHaveLength(1);
+        expect(logRows(sid).filter(r => r.notice_key === writeKey).every(r => r.still_in_context === 1 && r.carrier_saved === 1)).toBe(true);
+      });
+    }
+  }
+
+  test('a refused write leaves its start pending: the next admission supplies the same key', async () => {
+    const sid = 'ses_r4_refused';
+    oc.createSession(sid);
+    oc.user(sid, 'Earlier work before SAMS stored starts');
+    oc.assistant(sid, 'Earlier answer.');
+    const handler = makeHandler();
+    oc.storeMode = 'refuse';
+    await prepare(handler, sid);
+    oc.storeMode = 'store';
+    const [writeKey] = startKeysOf(sid);
+    const admitted = await admit(handler, sid, 'Continue the review');
+    expect(admitted.notices.map(n => n.key)).toEqual([writeKey]);
+    expect(oc.notices(sid, 'context').map(n => n.key)).toEqual([writeKey]);
+  });
+});
+
 describe('CP-stm-078 review R3 — retry policy with a changed membership (same caller message ID)', () => {
   test('a hot retry re-supplies the pending start (first membership); a restarted process selects anew', async () => {
     oc.createSession('ses_hot');
