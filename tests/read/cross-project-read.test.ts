@@ -12,7 +12,8 @@ import { mkdirSync, rmSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { applySchema } from '../../src/core/schema.js';
 import { openFederation, registerProject } from '../../src/core/federation.js';
-import { hybridSearch } from '../../src/read/search.js';
+import { hybridSearch, type DeliveredEntryState } from '../../src/read/search.js';
+import { computeChangeList } from '../../src/activation/change-monitor.js';
 import { getState, executeSamsSQL, executeMaintenanceSQL } from '../../src/read/tools.js';
 import { rateRetrieval } from '../../src/read/feedback.js';
 import { writeEffectiveConfigSnapshot, CONFIG_DEFAULTS } from '../../src/plugin/config.js';
@@ -719,7 +720,7 @@ describe('CP-stm-078: retrieval carriers are local; remote homes keep their colu
     seedEntry(localDb, `${LOCAL_PROJECT_ID}:40`, { content: 'Local carried entry' });
 
     logMode3Retrievals(localDb, [
-      { entry_id: `${LOCAL_PROJECT_ID}:40`, content: 'Local carried entry' },
+      { entry_id: `${LOCAL_PROJECT_ID}:40`, content: 'Local carried entry', epistemic_status: 'asserted', invalid_at: null },
     ], 'carrier-session', fedDb, undefined, 'msg_assistant_1');
 
     expect(localDb.query<CarrierRow, [string]>(CARRIER_SELECT).all('carrier-session')).toEqual([{
@@ -801,6 +802,126 @@ describe('CP-stm-078: retrieval carriers are local; remote homes keep their colu
       observed_revision: null,
       carrier_saved: null,
     }]);
+  });
+
+  // M2 (GPT-6.1 review): the revision must describe what the agent was given. A status or
+  // validity change made between the read that produced the result and the log write must not
+  // be folded into the logged revision, or the monitor would never report it.
+
+  function revisionOf(db: Database, sessionId: string): string | null {
+    return db.query<{ observed_revision: string | null }, [string]>(
+      'SELECT observed_revision FROM injection_log WHERE session_id = ?',
+    ).get(sessionId)!.observed_revision;
+  }
+
+  test('a status change inside the logging window: the delivered status is logged and the change is reported', () => {
+    const id = `${LOCAL_PROJECT_ID}:50`;
+    seedEntry(localDb, id, { content: 'Status window entry' });
+
+    logMode3Retrievals(localDb, [
+      { entry_id: id, content: 'Status window entry', epistemic_status: 'asserted', invalid_at: null },
+    ], 'status-window', fedDb, {
+      afterPreflight: () => {
+        localDb.prepare(`UPDATE state_entries SET epistemic_status = 'disputed' WHERE entry_id = ?`).run(id);
+      },
+    }, 'msg_assistant_50');
+
+    expect(revisionOf(localDb, 'status-window'))
+      .toBe(computeObservedRevision('Status window entry', 'asserted', null));
+    expect(computeChangeList(localDb, 'status-window', null).map(l => [l.entry.entryId, l.kind]))
+      .toEqual([[id, 'updated']]);
+  });
+
+  test('a validity change inside the logging window: the delivered validity is logged and the change is reported', () => {
+    const id = `${LOCAL_PROJECT_ID}:51`;
+    seedEntry(localDb, id, { content: 'Validity window entry' });
+
+    logMode3Retrievals(localDb, [
+      { entry_id: id, content: 'Validity window entry', epistemic_status: 'asserted', invalid_at: null },
+    ], 'validity-window', fedDb, {
+      afterPreflight: () => {
+        localDb.prepare(`UPDATE state_entries SET invalid_at = datetime('now') WHERE entry_id = ?`).run(id);
+      },
+    }, 'msg_assistant_51');
+
+    expect(revisionOf(localDb, 'validity-window'))
+      .toBe(computeObservedRevision('Validity window entry', 'asserted', null));
+    expect(computeChangeList(localDb, 'validity-window', null).map(l => [l.entry.entryId, l.kind]))
+      .toEqual([[id, 'invalidated']]);
+  });
+
+  test('control: an unchanged entry logged with its delivered state is not reported', () => {
+    const id = `${LOCAL_PROJECT_ID}:52`;
+    seedEntry(localDb, id, { content: 'Steady entry' });
+
+    logMode3Retrievals(localDb, [
+      { entry_id: id, content: 'Steady entry', epistemic_status: 'asserted', invalid_at: null },
+    ], 'steady', fedDb, undefined, 'msg_assistant_52');
+
+    expect(revisionOf(localDb, 'steady')).toBe(computeObservedRevision('Steady entry', 'asserted', null));
+    expect(computeChangeList(localDb, 'steady', null)).toEqual([]);
+  });
+
+  test('without delivered state the revision is unknown (NULL), never read later', () => {
+    const id = `${LOCAL_PROJECT_ID}:53`;
+    seedEntry(localDb, id, { content: 'Unknown revision entry' });
+
+    logMode3Retrievals(localDb, [
+      { entry_id: id, content: 'Unknown revision entry' },
+    ], 'unknown-revision', fedDb, undefined, 'msg_assistant_53');
+
+    const row = localDb.query<CarrierRow, [string]>(CARRIER_SELECT).get('unknown-revision')!;
+    expect([row.carrier_message_id, row.observed_revision, row.carrier_saved]).toEqual(['msg_assistant_53', null, 1]);
+  });
+
+  test('sams_search delivery map: filled for local results only, on the hybrid and metadata paths', async () => {
+    seedEntry(localDb, `${LOCAL_PROJECT_ID}:54`, { content: 'Ledger reconciliation procedure' });
+    seedEntry(remoteDb, `${REMOTE_PROJECT_ID}:54`, { content: 'Ledger reconciliation procedure' });
+    localDb.prepare(`UPDATE state_entries SET epistemic_status = 'verified' WHERE entry_id = ?`).run(`${LOCAL_PROJECT_ID}:54`);
+    const context = { session_index: 25, current_phase: null, project_id: 'local-project' };
+
+    const hybrid = new Map<string, DeliveredEntryState>();
+    const found = await hybridSearch(
+      localDb, { query: 'ledger reconciliation', cross_project: true, max_results: 10 },
+      null, context, false, fedDb, undefined, hybrid,
+    );
+    // Both projects returned; only the local one was described.
+    expect(new Set(found.results.map(r => r.project_id))).toEqual(new Set(['local-project', REMOTE_PROJECT_ID]));
+    expect([...hybrid.entries()]).toEqual([
+      [`${LOCAL_PROJECT_ID}:54`, { epistemic_status: 'verified', invalid_at: null }],
+    ]);
+    // The tool output is unchanged: no delivery fields on the results.
+    for (const r of found.results) {
+      expect(Object.keys(r)).not.toContain('epistemic_status');
+      expect(Object.keys(r)).not.toContain('invalid_at');
+    }
+
+    const metadata = new Map<string, DeliveredEntryState>();
+    await hybridSearch(
+      localDb, { cross_project: true, max_results: 10 },
+      null, context, false, fedDb, undefined, metadata,
+    );
+    expect([...metadata.entries()]).toEqual([
+      [`${LOCAL_PROJECT_ID}:54`, { epistemic_status: 'verified', invalid_at: null }],
+    ]);
+  });
+
+  test('sams_get_state entries carry their delivered state into the carrier revision', () => {
+    const id = `${LOCAL_PROJECT_ID}:55`;
+    seedEntry(localDb, id, { content: 'Fetched entry' });
+    localDb.prepare(`UPDATE state_entries SET epistemic_status = 'hypothesis' WHERE entry_id = ?`).run(id);
+
+    const fetched = getState(localDb, { entry_ids: [id] }, fedDb);
+    logMode3Retrievals(localDb, fetched.entries, 'get-state-carrier', fedDb, {
+      afterPreflight: () => {
+        localDb.prepare(`UPDATE state_entries SET epistemic_status = 'verified' WHERE entry_id = ?`).run(id);
+      },
+    }, 'msg_assistant_55');
+
+    expect(revisionOf(localDb, 'get-state-carrier'))
+      .toBe(computeObservedRevision('Fetched entry', 'hypothesis', null));
+    expect(computeChangeList(localDb, 'get-state-carrier', null).map(l => [l.entry.entryId, l.kind]))
+      .toEqual([[id, 'updated']]);
   });
 });
 

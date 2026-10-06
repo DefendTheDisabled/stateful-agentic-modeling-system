@@ -551,12 +551,13 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // a host message: CP-stm-078 hands notices to OpenCode's writer (H2/H10) or, under
     // "allow", adds a whole SAMS message to the request, as before. Previous pins ef740d72…
     // (SAMS cbf3b6a), 97741aae… (CP-stm-077, SAMS 8e56e32), 23234750… (CP-stm-078
-    // readers, SAMS 3f7883a) and ef1358d5… (CP-stm-078 notice host, SAMS 99fe621; re-pinned
-    // for the review fixes: one pending start per session, semantic revisions read once).
+    // readers, SAMS 3f7883a), ef1358d5… (CP-stm-078 notice host, SAMS 99fe621) and ffc60c86…
+    // (CP-stm-078 DeepSeek review fixes, SAMS fe33ca4; re-pinned for the GPT-6.1 review fixes:
+    // one shared start selection, session-once maintenance awaited, cold clearing by epoch).
     // CP-062's claim is unchanged: CP-062 itself did not edit this file.
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('ffc60c8644700af13e88e23e4bc9a072ea84b18c117e9cbd8b62b2f7ada33b66');
+      .toBe('b3f57c6458f7fbff64bdcec063b65edcee57e9da308938f346addd3146cc6cb8');
   });
 
   test('the registered hook set is frozen - none added', () => {

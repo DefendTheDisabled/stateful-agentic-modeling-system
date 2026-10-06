@@ -31,8 +31,6 @@ const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', 
 /** At most this many change lines per notice (§4.4). */
 export const CHANGE_NOTICE_MAX_LINES = 5;
 
-const SUCCESSOR_CHAIN_LIMIT = 64;
-
 export type ChangeKind = 'updated' | 'superseded' | 'invalidated' | 'critical';
 
 interface EntrySnapshot {
@@ -105,7 +103,12 @@ export function toStoredUtcSecond(ms: number): string {
   return new Date(Math.floor(ms / 1000) * 1000).toISOString().slice(0, 19).replace('T', ' ');
 }
 
-/** The current successor: follow `supersedes_id` forward to the latest. */
+/**
+ * The current successor: follow `supersedes_id` forward to the terminal entry (one indexed lookup
+ * per step, `idx_entries_supersedes`). There is no length cap, so a long lineage never names an
+ * intermediate entry as the latest. A cycle — malformed data — means the latest cannot be
+ * determined: null, so the entry is reported as invalidated rather than as superseded by a guess.
+ */
 function findLatestSuccessor(db: Database, stateEntryId: number): EntrySnapshot | null {
   const next = db.prepare<EntryRow, [number]>(
     `SELECT ${ENTRY_COLUMNS} FROM state_entries se WHERE se.supersedes_id = ? ORDER BY se.id DESC LIMIT 1`,
@@ -113,9 +116,10 @@ function findLatestSuccessor(db: Database, stateEntryId: number): EntrySnapshot 
   const seen = new Set<number>([stateEntryId]);
   let current: EntryRow | null = null;
   let cursor = stateEntryId;
-  for (let i = 0; i < SUCCESSOR_CHAIN_LIMIT; i++) {
+  for (;;) {
     const row = next.get(cursor);
-    if (!row || seen.has(row.id)) break;
+    if (!row) break;
+    if (seen.has(row.id)) return null;
     seen.add(row.id);
     current = row;
     cursor = row.id;
@@ -396,16 +400,18 @@ export function acknowledgeChanges(
     FROM state_entries se
     WHERE se.id = ? AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
   `);
+  // One row per entry per notice: two listed predecessors can name the same latest successor.
+  const written = new Set<number>();
+  const write = (entry: EntrySnapshot, type: string): void => {
+    if (written.has(entry.stateEntryId)) return;
+    written.add(entry.stateEntryId);
+    insert.run(sessionId, entry.contentHash, type, noticeKey, entry.revision, saved, entry.stateEntryId);
+  };
   db.transaction(() => {
+    for (const line of notice.included) write(line.entry, line.ackType);
     for (const line of notice.included) {
-      insert.run(sessionId, line.entry.contentHash, line.ackType, noticeKey, line.entry.revision, saved, line.entry.stateEntryId);
-      if (line.successor) {
-        insert.run(sessionId, line.successor.contentHash, 'refresh', noticeKey, line.successor.revision, saved, line.successor.stateEntryId);
-      }
+      if (line.successor) write(line.successor, 'refresh');
     }
-    for (const candidate of notice.semantic) {
-      const entry = candidate.snapshot;
-      insert.run(sessionId, entry.contentHash, 'activation', noticeKey, entry.revision, saved, entry.stateEntryId);
-    }
+    for (const candidate of notice.semantic) write(candidate.snapshot, 'activation');
   })();
 }

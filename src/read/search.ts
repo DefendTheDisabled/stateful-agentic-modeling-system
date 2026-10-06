@@ -101,6 +101,17 @@ interface FusionCandidate {
   negative_feedback_count: number;
   current_retrieval_strength: number;
   estimated_tokens: number | null;
+  invalid_at: string | null;
+}
+
+/**
+ * CP-stm-078 §4.3: the status and validity of a LOCAL result as read with its returned content.
+ * Filled through hybridSearch's optional `delivery` map, keyed by entry_id, so that a retrieval's
+ * logged revision describes what the agent was given. The tool output itself is unchanged.
+ */
+export interface DeliveredEntryState {
+  epistemic_status: string;
+  invalid_at: string | null;
 }
 
 /** Row shape for entry lookup */
@@ -150,6 +161,7 @@ export async function hybridSearch(
   vecAvailable?: boolean,
   federationDb?: Database | null,
   config?: SamsConfig, // CP-050: trailing optional config authority (sams_search_max_results + decay)
+  delivery?: Map<string, DeliveredEntryState>, // CP-stm-078: filled for local results only
 ): Promise<SearchOutput> {
   // CP-029.02: Auto-infer cross_project from project_ids or project_group
   if (input.cross_project !== false && (input.project_ids?.length || input.project_group)) {
@@ -182,7 +194,7 @@ export async function hybridSearch(
   // When query is omitted, skip FTS5+vector+HyDE+RRF pipeline.
   // Apply metadata filters only, order by modified_at DESC.
   if (!input.query || input.query.trim() === '') {
-    const localMeta = metadataOnlySearch(db, input, maxResults, projectId);
+    const localMeta = metadataOnlySearch(db, input, maxResults, projectId, delivery);
     // CP-029.01: Cross-project fan-out for metadata-only mode
     if (input.cross_project && federationDb) {
       return mergeWithRemoteStateResults(localMeta, db, input, maxResults, projectUuid, federationDb);
@@ -337,6 +349,7 @@ export async function hybridSearch(
       negative_feedback_count: entry.negative_feedback_count,
       current_retrieval_strength: impData?.score ?? 0,
       estimated_tokens: entry.estimated_tokens,
+      invalid_at: entry.invalid_at,
     });
   }
 
@@ -394,6 +407,9 @@ export async function hybridSearch(
 
   // Return top N
   const topN = scored.slice(0, maxResults);
+  if (delivery) {
+    for (const c of topN) delivery.set(c.entry_id, { epistemic_status: c.epistemic_status, invalid_at: c.invalid_at });
+  }
 
   // Build results
   const results: SearchResult[] = topN.map(c => {
@@ -481,6 +497,7 @@ interface MetadataRow {
   subject_type: string | null;
   subject_id: string | null;
   estimated_tokens: number | null;
+  invalid_at: string | null;
 }
 
 /**
@@ -495,6 +512,7 @@ function metadataOnlySearch(
   input: SearchInput,
   maxResults: number,
   projectId: string,
+  delivery?: Map<string, DeliveredEntryState>, // CP-stm-078: passed by the local call only
 ): SearchOutput {
   const conditions: string[] = [];
   const params: (string | number)[] = [];
@@ -577,7 +595,7 @@ function metadataOnlySearch(
     `SELECT se.entry_id, se.type, se.section, se.title, se.content,
             se.confidence, se.epistemic_status, se.foundational,
             se.tags, se.modified_at, se.subject_type, se.subject_id,
-            se.estimated_tokens
+            se.estimated_tokens, se.invalid_at
      FROM state_entries se ${whereClause}
      ORDER BY se.modified_at DESC, se.entry_id ASC
      LIMIT ?`
@@ -585,7 +603,11 @@ function metadataOnlySearch(
 
   // Build results — score, highlight, scoring_breakdown ABSENT (not null)
   // CP-070 B-04: runtime narrowing of the DB-derived type, in addition to the SQL predicate.
-  const results: SearchResult[] = entries.filter(entry => isActiveEntryType(entry.type)).map(entry => ({
+  const active = entries.filter(entry => isActiveEntryType(entry.type));
+  if (delivery) {
+    for (const entry of active) delivery.set(entry.entry_id, { epistemic_status: entry.epistemic_status, invalid_at: entry.invalid_at });
+  }
+  const results: SearchResult[] = active.map(entry => ({
     entry_id: entry.entry_id,
     type: entry.type as EntryType,
     section: entry.section,

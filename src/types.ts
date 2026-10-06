@@ -554,9 +554,12 @@ export interface SessionContext {
    * absent means read stored history (and reconcile) again; cleared when SAMS supplies or stores
    * a start and on CP-stm-077's removal and completion signals.
    */
-  noticeHistory?: { present: boolean; boundMs: number | null; epochId: string; anyStart: boolean } | null;
-  /** CP-stm-078: a start selection is running for this session (admission and preparation overlap). */
-  startSelectionInFlight?: boolean;
+  noticeHistory?: { present: boolean; boundMs: number | null; epochId: string } | null;
+  /**
+   * CP-stm-078: the start selection running for this session, if any. An admission and a
+   * preparation can overlap; the second caller awaits this one rather than selecting again.
+   */
+  startSelection?: Promise<{ key: string; text: string; selectionMs: number } | null> | null;
   /**
    * CP-stm-078: the session's pending start — selected (supplied at an admission through H10, or
    * offered to the writer through H2) and not yet seen in stored history. While set, SAMS selects
@@ -566,8 +569,11 @@ export interface SessionContext {
    * after a restart an unsaved attempt's rows simply stay unheld.
    */
   pendingStart?: { key: string; text: string; selectionMs: number } | null;
-  /** CP-stm-078: session-once maintenance/backup is running (admission and preparation overlap). */
-  samsStartupInFlight?: boolean;
+  /**
+   * CP-stm-078: session-once maintenance, started by whichever hook first contacts the session.
+   * Every other hook awaits it before selecting, so maintenance always precedes the first selection.
+   */
+  samsStartupMaintenance?: Promise<void> | null;
 }
 
 /** Session node in the session tree (§2.7) */

@@ -25,7 +25,8 @@ import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { computeContentHash } from '../../src/injection/anti-feedback.js';
 import { computeObservedRevision } from '../../src/injection/revision.js';
 import { logMode3Retrievals } from '../../src/plugin/tools.js';
-import { readHistoryView } from '../../src/session/stored-history.js';
+import { readHistoryView, parseStartSelectionMs } from '../../src/session/stored-history.js';
+import { toStoredUtcSecond } from '../../src/activation/change-monitor.js';
 import { createOpenCodeTestDb } from '../session/session-test-helpers.js';
 
 // ─── Fake OpenCode session store ────────────────────────────────
@@ -42,8 +43,15 @@ class FakeOpenCode {
   readonly db: Database;
   private seq = 0;
   private partSeq = 0;
-  private clock = 1_760_000_000_000;
+  /** Placement clock (ms); each insert advances it by 1 s. Tests may move it. */
+  clock = 1_760_000_000_000;
   storeMode: 'store' | 'refuse' | 'throw-after-store' = 'store';
+  /** When set, every H2 store waits for it first (a writer still running). */
+  storeGate: Promise<void> | null = null;
+  /** Stores currently waiting at the gate. */
+  storesWaiting = 0;
+  /** Every valid store request, recorded when it arrives (before any gate). */
+  readonly storeRequests: Array<NoticeStoreInput & { sessionID: string }> = [];
   readonly storeCalls: StoreCall[] = [];
 
   constructor() {
@@ -116,6 +124,15 @@ class FakeOpenCode {
           || typeof input.text !== 'string' || (input.kind !== undefined && input.kind !== 'event' && input.kind !== 'context')) {
         throw new TypeError('invalid notice');
       }
+      this.storeRequests.push({ ...input, sessionID: sid });
+      if (this.storeGate) {
+        this.storesWaiting += 1;
+        try {
+          await this.storeGate;
+        } finally {
+          this.storesWaiting -= 1;
+        }
+      }
       if (this.storeMode === 'refuse') {
         this.storeCalls.push({ ...input, sessionID: sid, result: 'refused' });
         return 'refused';
@@ -140,6 +157,51 @@ class FakeOpenCode {
         .all(row.id)
         .map(p => JSON.parse(p.data)),
     }));
+  }
+
+  /**
+   * What OpenCode gives the model: a port of `filterCompacted` (OC `session/message-v2.ts`) over
+   * the newest-first stream, including its reordering of a retained tail.
+   */
+  modelView(sid: string): OpenCodeMessage[] {
+    const result: OpenCodeMessage[] = [];
+    const completed = new Set<string>();
+    let retain: string | undefined;
+    for (const msg of [...this.view(sid)].reverse()) {
+      result.push(msg);
+      const info = msg.info as Info;
+      if (retain) {
+        if (info.id === retain) break;
+        continue;
+      }
+      if (info.role === 'user' && completed.has(String(info.id))) {
+        const part = msg.parts.find(p => (p as Part).type === 'compaction') as Part | undefined;
+        if (!part) continue;
+        if (!part.tail_start_id) break;
+        retain = String(part.tail_start_id);
+        if (info.id === retain) break;
+        continue;
+      }
+      if (info.role === 'assistant' && info.summary && info.finish && !info.error) completed.add(String(info.parentID));
+    }
+    result.reverse();
+    const compactionIndex = result.findLastIndex(m => (m.info as Info).role === 'user'
+      && m.parts.some(p => (p as Part).type === 'compaction' && (p as Part).tail_start_id !== undefined));
+    const compaction = result[compactionIndex];
+    const tailStart = compaction?.parts.find(p => (p as Part).type === 'compaction' && (p as Part).tail_start_id !== undefined) as Part | undefined;
+    const summaryIndex = compaction
+      ? result.findIndex((m, i) => i > compactionIndex && (m.info as Info).role === 'assistant'
+        && (m.info as Info).summary && (m.info as Info).parentID === compaction.info.id)
+      : -1;
+    const tailIndex = tailStart?.tail_start_id ? result.findIndex(m => m.info.id === tailStart.tail_start_id) : -1;
+    if (tailIndex >= 0 && tailIndex < compactionIndex && summaryIndex > compactionIndex) {
+      return [
+        ...result.slice(compactionIndex, summaryIndex + 1),
+        ...result.slice(tailIndex, compactionIndex),
+        ...result.slice(summaryIndex + 1),
+      ];
+    }
+    return result;
   }
 
   notices(sid: string, kind?: 'event' | 'context'): Array<{ id: string; key: string; kind: string; text: string }> {
@@ -175,7 +237,11 @@ class FakeOpenCode {
     ).run(sid, at.time_created, at.time_created, messageId);
   }
 
-  /** Fork: copy the prefix before `beforeMessageId` (or all), new IDs, markers and times kept. */
+  /**
+   * Fork, as OC `session/session.ts` does: copy the prefix before `beforeMessageId` (or all) with
+   * new IDs, keeping markers and creation times, and remap an assistant's `parentID` and a
+   * compaction part's `tail_start_id` through the message map.
+   */
   fork(source: string, target: string, beforeMessageId?: string): Record<string, string> {
     this.createSession(target);
     const map: Record<string, string> = {};
@@ -187,9 +253,14 @@ class FakeOpenCode {
       const id = this.nextId();
       map[row.id] = id;
       const info = JSON.parse(row.data) as Info;
+      const parentID = info.role === 'assistant' && typeof info.parentID === 'string' ? map[info.parentID] : undefined;
       const parts = this.db.query<{ data: string }, [string]>('SELECT data FROM part WHERE message_id = ? ORDER BY id')
-        .all(row.id).map(p => JSON.parse(p.data) as Part);
-      this.writeMessage(target, id, row.time_created, { ...info, id, sessionID: target }, parts);
+        .all(row.id).map(p => {
+          const part = JSON.parse(p.data) as Part;
+          if (part.type === 'compaction' && typeof part.tail_start_id === 'string') part.tail_start_id = map[part.tail_start_id];
+          return part;
+        });
+      this.writeMessage(target, id, row.time_created, { ...info, id, sessionID: target, ...(parentID ? { parentID } : {}) }, parts);
     }
     return map;
   }
@@ -198,6 +269,8 @@ class FakeOpenCode {
 // ─── Fixtures ───────────────────────────────────────────────────
 
 const OLD = '2026-01-01 00:00:00';
+/** The status and validity a real `sams_search`/`sams_get_state` result carries with its content (M2). */
+const DELIVERED = { epistemic_status: 'asserted', invalid_at: null } as const;
 
 let db: Database;
 let oc: FakeOpenCode;
@@ -271,13 +344,18 @@ async function admit(
   return { id, notices: output.notices };
 }
 
+/** Deep pre-image of each request, taken before SAMS sees it (S1: identity alone misses in-place edits). */
+const preImages = new WeakMap<TransformOutput, string>();
+
 async function prepare(
   handler: MessageHandler,
   sid: string,
   opts: { requestOnly?: 'allow' | 'refuse'; purpose?: 'prompt' | 'compaction' } = {},
 ): Promise<{ before: OpenCodeMessage[]; output: TransformOutput }> {
-  const before = oc.view(sid);
+  // The transform receives what OpenCode gives the model (filterCompacted), not all history.
+  const before = oc.modelView(sid);
   const output: TransformOutput = { messages: [...before] };
+  preImages.set(output, JSON.stringify(before));
   const purpose = opts.purpose ?? 'prompt';
   await handler.handleTransform({
     sessionID: sid,
@@ -293,14 +371,20 @@ async function prepare(
 
 /** Older host: transform input `{}`. */
 async function prepareOlderHost(handler: MessageHandler, sid: string): Promise<{ before: OpenCodeMessage[]; output: TransformOutput }> {
-  const before = oc.view(sid);
+  const before = oc.modelView(sid);
   const output: TransformOutput = { messages: [...before] };
+  preImages.set(output, JSON.stringify(before));
   await handler.handleTransform({}, output);
   return { before, output };
 }
 
+/** Same messages, same order, and no message or part edited in place. */
 function unchanged(before: OpenCodeMessage[], output: TransformOutput): boolean {
-  return output.messages.length === before.length && output.messages.every((m, i) => m === before[i]);
+  const preImage = preImages.get(output);
+  if (preImage === undefined) throw new Error('unchanged(): no pre-image recorded for this request');
+  return output.messages.length === before.length
+    && output.messages.every((m, i) => m === before[i])
+    && JSON.stringify(output.messages) === preImage;
 }
 
 interface LogRow {
@@ -325,6 +409,24 @@ function logRows(sid: string): LogRow[] {
 
 function eventNotices(sid: string): string[] {
   return oc.notices(sid, 'event').map(n => n.text);
+}
+
+/** Hold every H2 store at a gate until the returned function is called. */
+function holdStores(): () => void {
+  let release!: () => void;
+  oc.storeGate = new Promise<void>(resolve => {
+    release = () => {
+      oc.storeGate = null;
+      resolve();
+    };
+  });
+  return release;
+}
+
+/** Wait until a store is waiting at the gate. */
+async function untilStoreWaiting(): Promise<void> {
+  for (let i = 0; i < 500 && oc.storesWaiting === 0; i++) await Bun.sleep(1);
+  if (oc.storesWaiting === 0) throw new Error('no store reached the gate');
 }
 
 async function startedSession(sid: string, handler: MessageHandler = makeHandler()): Promise<{ handler: MessageHandler; startKey: string; admittedId: string }> {
@@ -375,7 +477,7 @@ describe('CP-stm-078 §4.2/§4.5/§4.7 — reading stored history', () => {
     oc.insert('ses_h', { role: 'user', agent: 'build', notice: { producer: 'sams', key: 'start:1000:a', kind: 'context' } }, []);
     let view = readHistoryView(oc.db, 'ses_h');
     expect(view.presence.present).toBe(false);
-    expect(view.presence.anyStart).toBe(false);
+    expect(view.notices).toHaveLength(0);
     expect(view.noticeKeys.has('start:1000:a')).toBe(false);
 
     oc.storeNotice('ses_h', { producer: 'sams', key: 'start:2000:b', text: 'block', kind: 'context' });
@@ -401,7 +503,7 @@ describe('CP-stm-078 §4.2/§4.5/§4.7 — reading stored history', () => {
     const { compactionId } = oc.compact('ses_h');
     const view = readHistoryView(oc.db, 'ses_h');
     expect(view.presence.present).toBe(false);
-    expect(view.presence.anyStart).toBe(true);
+    expect(view.notices.filter(n => n.kind === 'context')).toHaveLength(1);
     expect(view.presence.epochId).toBe(compactionId);
     // The earlier start is saved but out of view.
     expect(view.noticeKeys.get('start:1000:a')).toEqual({ inView: false });
@@ -611,7 +713,7 @@ describe('CP-stm-078 §8.2 — resume, ICM compression and native compaction', (
       const seq = withTail ? 8 : 9;
       const u1 = oc.user(sid, 'Look up the archived note');
       const a1 = oc.assistant(sid, 'Retrieving');
-      logMode3Retrievals(db, [{ entry_id: `test-project:${seq}`, content: 'Archived detail v1' }], sid, null, undefined, a1);
+      logMode3Retrievals(db, [{ entry_id: `test-project:${seq}`, content: 'Archived detail v1', ...DELIVERED }], sid, null, undefined, a1);
       oc.user(sid, 'Continue');
       oc.assistant(sid, 'Continuing');
       oc.compact(sid, withTail ? { tailStartId: u1 } : {});
@@ -756,17 +858,48 @@ describe('CP-stm-078 §8.3/§8.4 — what is and is not a change', () => {
     expect(events[0]).toContain('Preview: "Always run the focused suite first."');
   });
 
-  test('a critical entry changed after selection but before placement is reported', async () => {
+  test('a critical entry changed after selection but before placement is reported (selection < change < placement)', async () => {
     oc.createSession('ses_place');
     const handler = makeHandler();
     const admitted = await admit(handler, 'ses_place', 'Review the authentication design', { save: false });
-    // The entry changes between SAMS's selection and OpenCode's placement of the start.
-    addEntry(14, { title: 'Late rule', content: 'Late rule text', priority: 'ARCHIVE', foundational: 1, modifiedAt: null });
+    const selectionMs = parseStartSelectionMs(admitted.notices[0].key)!;
+    // The change is 3 s after SAMS's selection; OpenCode places the start 10 s after it. A bound
+    // taken from the placed creation time would miss the change (S1a).
+    addEntry(14, { title: 'Late rule', content: 'Late rule text', priority: 'ARCHIVE', foundational: 1, modifiedAt: toStoredUtcSecond(selectionMs + 3000) });
+    // Control: a change 3 s before the selection is not reported.
+    addEntry(19, { title: 'Early rule', content: 'Early rule text', priority: 'ARCHIVE', foundational: 1, modifiedAt: toStoredUtcSecond(selectionMs - 3000) });
+    oc.clock = selectionMs + 9000;
     for (const notice of admitted.notices) oc.storeNotice('ses_place', notice);
     oc.insert('ses_place', { id: admitted.id, role: 'user', agent: 'build' }, [{ type: 'text', text: 'Review the authentication design' }]);
+    const placed = oc.db.query<{ t: number }, [string]>(
+      `SELECT time_created AS t FROM message WHERE session_id = ? AND json_extract(data, '$.notice.kind') = 'context'`,
+    ).get('ses_place')!.t;
+    expect(placed).toBe(selectionMs + 10000);
     await prepare(handler, 'ses_place');
     expect(eventNotices('ses_place')).toHaveLength(1);
     expect(eventNotices('ses_place')[0]).toContain('test-project:14: Late rule');
+    expect(eventNotices('ses_place')[0]).not.toContain('test-project:19');
+  });
+
+  test('a tags-only change is not reported', async () => {
+    const { handler } = await startedSession('ses_tags');
+    db.prepare(`UPDATE state_entries SET tags = '["auth","renamed"]' WHERE entry_id = 'test-project:1'`).run();
+    await prepare(handler, 'ses_tags');
+    expect(eventNotices('ses_tags')).toHaveLength(0);
+  });
+
+  test('an unheld critical entry changed A → B → A is reported each time', async () => {
+    const { handler } = await startedSession('ses_aba');
+    addEntry(33, { title: 'Flip rule', content: 'Rule A', priority: 'ARCHIVE', foundational: 1, modifiedAt: null });
+    await prepare(handler, 'ses_aba');
+    editEntry(33, 'Rule B');
+    await prepare(handler, 'ses_aba');
+    editEntry(33, 'Rule A');
+    await prepare(handler, 'ses_aba');
+    const events = eventNotices('ses_aba');
+    expect(events).toHaveLength(3);
+    expect(events.every(e => e.includes('test-project:33: Flip rule'))).toBe(true);
+    expect(new Set(oc.notices('ses_aba', 'event').map(n => n.key)).size).toBe(3);
   });
 });
 
@@ -1001,7 +1134,7 @@ describe('CP-stm-078 §8.7 — undo', () => {
     const u = oc.user('ses_un1', 'Check the deadline');
     const a = oc.assistant('ses_un1', 'Retrieving the deadline');
     editEntry(2, 'Review deadline moved to Friday.');
-    logMode3Retrievals(db, [{ entry_id: 'test-project:2', content: 'Review deadline moved to Friday.' }], 'ses_un1', null, undefined, a);
+    logMode3Retrievals(db, [{ entry_id: 'test-project:2', content: 'Review deadline moved to Friday.', ...DELIVERED }], 'ses_un1', null, undefined, a);
     await prepare(handler, 'ses_un1');
     expect(eventNotices('ses_un1')).toHaveLength(0); // the model holds the new revision
 
@@ -1039,7 +1172,7 @@ describe('CP-stm-078 §8.8 — fork', () => {
     addEntry(15, { title: 'Archived fact', content: 'Archived fact v1', priority: 'ARCHIVE', type: 'observation' });
     oc.user('ses_src', 'Fetch the archived fact');
     const a1 = oc.assistant('ses_src', 'Retrieving');
-    logMode3Retrievals(db, [{ entry_id: 'test-project:15', content: 'Archived fact v1' }], 'ses_src', null, undefined, a1);
+    logMode3Retrievals(db, [{ entry_id: 'test-project:15', content: 'Archived fact v1', ...DELIVERED }], 'ses_src', null, undefined, a1);
     const accessBefore = db.query<{ access_count: number }, []>(`SELECT access_count FROM state_entries WHERE entry_id = 'test-project:15'`).get()!.access_count;
 
     const map = oc.fork('ses_src', 'ses_fork');
@@ -1250,5 +1383,337 @@ describe('CP-stm-078 §8.13/§8.14 — older-host guard and latch', () => {
     editEntry(1, 'Tokens expire after 8 minutes.');
     await prepare(latched, 'ses_latch2');
     expect(eventNotices('ses_latch2')).toHaveLength(0);
+  });
+});
+
+// ─── Implementation review (GPT-6.1 M1/M4/M6/M7/S3/C1/S1; §8 contrasts) ─────
+
+type Internals = Record<string, (...args: unknown[]) => Promise<unknown>>;
+
+function startKeysOf(sid: string): string[] {
+  return oc.storeRequests.filter(r => r.sessionID === sid && r.kind === 'context').map(r => r.key);
+}
+
+describe('CP-stm-078 review M1 — one start when a writer and an admission overlap', () => {
+  function preExisting(sid: string): void {
+    oc.createSession(sid);
+    oc.user(sid, 'Earlier work before SAMS stored starts');
+    oc.assistant(sid, 'Earlier answer.');
+  }
+
+  test('writer start still being stored, admission saved first: one key, one block, the writer gets "existing"', async () => {
+    preExisting('ses_m1a');
+    const handler = makeHandler();
+    const release = holdStores();
+    const preparation = prepare(handler, 'ses_m1a');
+    await untilStoreWaiting();
+    const admitted = await admit(handler, 'ses_m1a', 'Continue the review');
+    release();
+    await preparation;
+    expect(admitted.notices.map(n => n.key)).toEqual(startKeysOf('ses_m1a'));
+    expect(oc.storeCalls.filter(c => c.kind === 'context').map(c => c.result)).toEqual(['existing']);
+    expect(oc.notices('ses_m1a', 'context')).toHaveLength(1);
+    const keyed = new Set(logRows('ses_m1a').filter(r => r.notice_key?.startsWith('start:')).map(r => r.notice_key));
+    expect([...keyed]).toEqual(startKeysOf('ses_m1a'));
+  });
+
+  test('writer finishes first, admission saved after: its copy of the key is skipped; one block', async () => {
+    preExisting('ses_m1b');
+    const handler = makeHandler();
+    const release = holdStores();
+    const preparation = prepare(handler, 'ses_m1b');
+    await untilStoreWaiting();
+    const admitted = await admit(handler, 'ses_m1b', 'Continue the review', { save: false });
+    release();
+    await preparation;
+    expect(oc.storeCalls.filter(c => c.kind === 'context').map(c => c.result)).toEqual(['stored']);
+    expect(admitted.notices.map(n => n.key)).toEqual(startKeysOf('ses_m1b'));
+    // OpenCode now saves the admission; the key is held, so its notice is skipped.
+    expect(oc.storeNotice('ses_m1b', admitted.notices[0])).toBe('existing');
+    oc.insert('ses_m1b', { id: admitted.id, role: 'user', agent: 'build' }, [{ type: 'text', text: 'Continue the review' }]);
+    expect(oc.notices('ses_m1b', 'context')).toHaveLength(1);
+  });
+
+  test('an admission arriving while a writer selection runs shares that selection', async () => {
+    preExisting('ses_m1c');
+    const handler = makeHandler();
+    const internals = handler as unknown as Internals;
+    const original = internals.runStartSelection.bind(handler);
+    let selections = 0;
+    let releaseSelection!: () => void;
+    const gate = new Promise<void>(resolve => { releaseSelection = resolve; });
+    internals.runStartSelection = async (...args: unknown[]) => {
+      selections += 1;
+      await gate;
+      return original(...args);
+    };
+    const preparation = prepare(handler, 'ses_m1c');
+    for (let i = 0; i < 500 && selections === 0; i++) await Bun.sleep(1);
+    const admission = admit(handler, 'ses_m1c', 'Continue the review', { save: false });
+    await Bun.sleep(5);
+    releaseSelection();
+    const [admitted] = await Promise.all([admission, preparation]);
+    expect(selections).toBe(1);
+    expect(admitted.notices.map(n => n.key)).toEqual(startKeysOf('ses_m1c'));
+  });
+});
+
+describe('CP-stm-078 review M4 — a cold first start after an unseen native compaction', () => {
+  for (const route of ['H10 admission', 'H2 writer'] as const) {
+    for (const compacted of [true, false]) {
+      test(`${route}, ${compacted ? 'completed compaction, no stored start: a legacy retrieval row is cleared' : 'no compaction (control): it stays held'}`, async () => {
+        const sid = 'ses_m4';
+        oc.createSession(sid);
+        oc.user(sid, 'Earlier work');
+        oc.assistant(sid, 'Earlier answer');
+        addEntry(41, { title: 'Legacy fetched', content: 'Legacy fetched text', priority: 'ARCHIVE', type: 'observation' });
+        // Written before this change: no carrier, no revision.
+        logMode3Retrievals(db, [{ entry_id: 'test-project:41', content: 'Legacy fetched text' }], sid, null);
+        if (compacted) oc.compact(sid);
+        const handler = makeHandler(new SessionManager()); // the compaction signal was never seen
+        if (route === 'H10 admission') await admit(handler, sid, 'Continue the review');
+        else await prepare(handler, sid);
+        expect(oc.notices(sid, 'context')).toHaveLength(1);
+        const legacy = logRows(sid).find(r => r.injection_type === 'mode3_retrieval')!;
+        expect(legacy.still_in_context).toBe(compacted ? 0 : 1);
+      });
+    }
+  }
+});
+
+describe('CP-stm-078 review M6/S3 — successors', () => {
+  test('a lineage longer than 64 steps names its terminal entry', async () => {
+    const { handler } = await startedSession('ses_m6');
+    let previous = 1;
+    for (let seq = 100; seq < 170; seq++) {
+      addEntry(seq, { title: `Auth constraint r${seq}`, content: `Revision ${seq}`, priority: 'ARCHIVE', supersedesSeq: previous });
+      previous = seq;
+    }
+    db.prepare(`UPDATE state_entries SET invalid_at = datetime('now'), epistemic_status = 'superseded' WHERE entry_id = 'test-project:1'`).run();
+    await prepare(handler, 'ses_m6');
+    expect(eventNotices('ses_m6')[0]).toContain('test-project:1: Auth constraint — superseded by test-project:169.');
+  });
+
+  test('a supersession cycle names no successor: the entry is reported invalidated', async () => {
+    const { handler } = await startedSession('ses_m6c');
+    addEntry(110, { title: 'Cycle a', content: 'Cycle a', priority: 'ARCHIVE', supersedesSeq: 1 });
+    addEntry(111, { title: 'Cycle b', content: 'Cycle b', priority: 'ARCHIVE', supersedesSeq: 110 });
+    db.prepare(`UPDATE state_entries SET supersedes_id = ?, invalid_at = datetime('now'), epistemic_status = 'superseded' WHERE entry_id = 'test-project:1'`)
+      .run(entryRowId(111));
+    await prepare(handler, 'ses_m6c');
+    const text = eventNotices('ses_m6c')[0];
+    expect(text).toContain('test-project:1: Auth constraint — invalidated; no longer current.');
+    expect(text).not.toContain('superseded by');
+  });
+
+  test('two held predecessors naming the same successor: one acknowledgement row for it', async () => {
+    const { handler } = await startedSession('ses_s3');
+    addEntry(42, { title: 'Auth constraint v2', content: 'Tokens expire after 10 minutes.', priority: 'ARCHIVE', supersedesSeq: 1 });
+    oc.user('ses_s3', 'Fetch v2');
+    const a = oc.assistant('ses_s3', 'Retrieving');
+    logMode3Retrievals(db, [{ entry_id: 'test-project:42', content: 'Tokens expire after 10 minutes.', ...DELIVERED }], 'ses_s3', null, undefined, a);
+    db.prepare(`UPDATE state_entries SET invalid_at = datetime('now'), epistemic_status = 'superseded' WHERE entry_id = 'test-project:1'`).run();
+    addEntry(43, { title: 'Auth constraint v3', content: 'Tokens expire after 5 minutes.', priority: 'ARCHIVE', supersedesSeq: 42 });
+    db.prepare(`UPDATE state_entries SET invalid_at = datetime('now'), epistemic_status = 'superseded' WHERE entry_id = 'test-project:42'`).run();
+    await prepare(handler, 'ses_s3');
+    const notice = oc.notices('ses_s3', 'event')[0];
+    expect(notice.text).toContain('test-project:1: Auth constraint — superseded by test-project:43.');
+    expect(notice.text).toContain('test-project:42: Auth constraint v2 — superseded by test-project:43.');
+    const forKey = logRows('ses_s3').filter(r => r.notice_key === notice.key);
+    expect(forKey.filter(r => r.state_entry_id === entryRowId(43))).toHaveLength(1);
+    expect(forKey.map(r => r.state_entry_id).sort((x, y) => x - y))
+      .toEqual([entryRowId(1), entryRowId(42), entryRowId(43)].sort((x, y) => x - y));
+  });
+});
+
+describe('CP-stm-078 review M7 — session-once work and the first selection', () => {
+  test('a second hook waits for maintenance; one selection; the backup follows it, once', async () => {
+    oc.createSession('ses_m7');
+    oc.user('ses_m7', 'Earlier work');
+    const handler = makeHandler();
+    const internals = handler as unknown as Internals;
+    const events: string[] = [];
+    const keyedRows = () => logRows('ses_m7').filter(r => r.notice_key !== null).length;
+    let releaseMaintenance!: () => void;
+    const maintenanceGate = new Promise<void>(resolve => { releaseMaintenance = resolve; });
+    internals.runStartupMaintenance = async () => {
+      events.push(`maintenance-start:${keyedRows()}`);
+      await maintenanceGate;
+      events.push(`maintenance-end:${keyedRows()}`);
+    };
+    let backups = 0;
+    internals.runStartupBackup = async () => {
+      backups += 1;
+      events.push(`backup:${keyedRows() > 0 ? 'after-selection' : 'before-selection'}`);
+    };
+
+    const admission = admit(handler, 'ses_m7', 'Review the authentication design', { save: false });
+    for (let i = 0; i < 500 && events.length === 0; i++) await Bun.sleep(1);
+    const preparation = prepare(handler, 'ses_m7');
+    await Bun.sleep(5);
+    expect(keyedRows()).toBe(0); // nothing selected while maintenance runs
+    releaseMaintenance();
+    const [admitted] = await Promise.all([admission, preparation]);
+
+    expect(events).toEqual(['maintenance-start:0', 'maintenance-end:0', 'backup:after-selection']);
+    expect(admitted.notices.map(n => n.key)).toEqual(startKeysOf('ses_m7'));
+    await prepare(handler, 'ses_m7');
+    expect(backups).toBe(1);
+  });
+});
+
+describe('CP-stm-078 review C1/S1c — compaction order and real fork remapping', () => {
+  test('a summary placed before its parent is not a completed compaction, as in OpenCode\'s filter', () => {
+    oc.createSession('ses_c1');
+    oc.storeNotice('ses_c1', { producer: 'sams', key: 'start:1000:a', text: 'block', kind: 'context' });
+    oc.user('ses_c1', 'work');
+    const compactionId = 'msg_c1_compaction';
+    oc.insert('ses_c1', { role: 'assistant', agent: 'compaction', parentID: compactionId, summary: true, finish: 'stop' }, [{ type: 'text', text: 'Summary' }]);
+    oc.insert('ses_c1', { id: compactionId, role: 'user', agent: 'build' }, [{ type: 'compaction', auto: false }]);
+    const view = readHistoryView(oc.db, 'ses_c1');
+    expect(view.presence.epochId).toBe('none');
+    expect(view.presence.present).toBe(true);
+    expect(oc.modelView('ses_c1')).toHaveLength(oc.view('ses_c1').length);
+  });
+
+  test('a fork taken before a source compaction holds the copied start; the source gets a fresh one', async () => {
+    const { handler, startKey } = await startedSession('ses_fs');
+    oc.user('ses_fs', 'More work');
+    oc.assistant('ses_fs', 'Done');
+    const { compactionId } = oc.compact('ses_fs');
+    sessionManager.markCompactionCompleted('ses_fs');
+    const map = oc.fork('ses_fs', 'ses_fs_fork', compactionId);
+    await handler.handleSessionForked({ sourceSessionID: 'ses_fs', targetSessionID: 'ses_fs_fork', messageIDMap: map });
+    const forkStart = logRows('ses_fs_fork').filter(r => r.notice_key === startKey);
+    expect(forkStart.length).toBeGreaterThan(0);
+    expect(forkStart.every(r => r.still_in_context === 1)).toBe(true);
+    await prepare(handler, 'ses_fs_fork');
+    expect(oc.storeCalls.filter(c => c.sessionID === 'ses_fs_fork' && c.kind === 'context')).toHaveLength(0);
+
+    await prepare(handler, 'ses_fs');
+    expect(logRows('ses_fs').filter(r => r.notice_key === startKey).every(r => r.still_in_context === 0 && r.carrier_saved === 1)).toBe(true);
+    expect(oc.storeCalls.filter(c => c.sessionID === 'ses_fs' && c.kind === 'context')).toHaveLength(1);
+  });
+
+  test('a whole fork of a compacted session keeps its retained tail in view (remapped tail and parent)', async () => {
+    const { handler } = await startedSession('ses_ft');
+    addEntry(44, { title: 'Before tail', content: 'Before tail v1', priority: 'ARCHIVE', type: 'observation' });
+    addEntry(45, { title: 'In tail', content: 'In tail v1', priority: 'ARCHIVE', type: 'observation' });
+    oc.user('ses_ft', 'Fetch the first');
+    const a1 = oc.assistant('ses_ft', 'Retrieving');
+    logMode3Retrievals(db, [{ entry_id: 'test-project:44', content: 'Before tail v1', ...DELIVERED }], 'ses_ft', null, undefined, a1);
+    const u2 = oc.user('ses_ft', 'Fetch the second');
+    const a2 = oc.assistant('ses_ft', 'Retrieving');
+    logMode3Retrievals(db, [{ entry_id: 'test-project:45', content: 'In tail v1', ...DELIVERED }], 'ses_ft', null, undefined, a2);
+    oc.compact('ses_ft', { tailStartId: u2 });
+    const map = oc.fork('ses_ft', 'ses_ft_fork');
+    await handler.handleSessionForked({ sourceSessionID: 'ses_ft', targetSessionID: 'ses_ft_fork', messageIDMap: map });
+    const forkRows = logRows('ses_ft_fork');
+    expect(forkRows.find(r => r.carrier_message_id === map[a1])!.still_in_context).toBe(0);
+    expect(forkRows.find(r => r.carrier_message_id === map[a2])!.still_in_context).toBe(1);
+    expect(oc.modelView('ses_ft_fork').map(m => m.info.id)).toContain(map[a2]);
+    expect(oc.modelView('ses_ft_fork').map(m => m.info.id)).not.toContain(map[a1]);
+  });
+
+  test('two revisions of one entry keep their order in the fork; nothing is re-reported', async () => {
+    const { handler, startKey } = await startedSession('ses_rev');
+    oc.user('ses_rev', 'Next');
+    editEntry(1, 'Tokens expire after 18 minutes.');
+    await prepare(handler, 'ses_rev');
+    expect(eventNotices('ses_rev')).toHaveLength(1);
+    const map = oc.fork('ses_rev', 'ses_rev_fork');
+    await handler.handleSessionForked({ sourceSessionID: 'ses_rev', targetSessionID: 'ses_rev_fork', messageIDMap: map });
+    const entry1 = logRows('ses_rev_fork').filter(r => r.state_entry_id === entryRowId(1));
+    expect(entry1.map(r => (r.notice_key === startKey ? 'start' : 'notice'))).toEqual(['start', 'notice']);
+    await prepare(handler, 'ses_rev_fork');
+    expect(eventNotices('ses_rev_fork')).toHaveLength(1); // the copied notice only
+  });
+});
+
+describe('CP-stm-078 §8.5/§8.11 — further contrasts', () => {
+  for (const heldOlder of [true, false]) {
+    test(`one list, oldest change first across held and critical entries (${heldOlder ? 'held change older' : 'critical change older'})`, async () => {
+      const { handler } = await startedSession('ses_ord');
+      const now = Date.now();
+      const [heldAt, criticalAt] = heldOlder ? [now + 2000, now + 6000] : [now + 6000, now + 2000];
+      db.prepare('UPDATE state_entries SET content = ?, content_hash = ?, version = version + 1, modified_at = ? WHERE entry_id = ?')
+        .run('Tokens expire after 45 minutes.', computeContentHash('Tokens expire after 45 minutes.'), toStoredUtcSecond(heldAt), 'test-project:1');
+      addEntry(47, { title: 'Ordering rule', content: 'Ordering rule text', priority: 'ARCHIVE', foundational: 1, modifiedAt: toStoredUtcSecond(criticalAt) });
+      await prepare(handler, 'ses_ord');
+      const text = eventNotices('ses_ord')[0];
+      const held = text.indexOf('test-project:1: Auth constraint');
+      const critical = text.indexOf('test-project:47: Ordering rule');
+      expect(held).toBeGreaterThan(-1);
+      expect(critical).toBeGreaterThan(-1);
+      expect(held < critical).toBe(heldOlder);
+    });
+  }
+
+  test('an over-long first line is still sent; the rest wait for the next preparation', async () => {
+    const handler = makeHandler(sessionManager, { resolvedConfig: { ...CONFIG_DEFAULTS, activation_notification_budget: 100 } });
+    await startedSession('ses_long', handler);
+    addEntry(48, { title: 'L'.repeat(800), content: 'Long rule', priority: 'ARCHIVE', foundational: 1, modifiedAt: null });
+    addEntry(49, { title: 'Short rule', content: 'Short', priority: 'ARCHIVE', foundational: 1, modifiedAt: null });
+    await prepare(handler, 'ses_long');
+    const first = eventNotices('ses_long')[0];
+    expect(first).toContain('entries="1"');
+    expect(first).toContain('test-project:48:');
+    expect(first).toContain('(1 more changes follow in a later notice.)');
+    await prepare(handler, 'ses_long');
+    expect(eventNotices('ses_long')[1]).toContain('test-project:49: Short rule');
+  });
+
+  for (const editedDuringStore of [true, false]) {
+    test(`a held entry edited while its change notice is being stored is reported next time (${editedDuringStore ? 'edited' : 'control'})`, async () => {
+      const { handler } = await startedSession('ses_win');
+      editEntry(1, 'Tokens expire after 16 minutes.');
+      const release = holdStores();
+      const preparation = prepare(handler, 'ses_win');
+      await untilStoreWaiting();
+      if (editedDuringStore) editEntry(1, 'Tokens expire after 17 minutes.');
+      release();
+      await preparation;
+      expect(eventNotices('ses_win')).toHaveLength(1);
+      await prepare(handler, 'ses_win');
+      expect(eventNotices('ses_win')).toHaveLength(editedDuringStore ? 2 : 1);
+    });
+  }
+
+  test('hook switch off: no start, no notice, no fork copy', async () => {
+    const { handler, startKey } = await startedSession('ses_off_src');
+    const off = makeHandler(sessionManager, { hookEnabled: false });
+    oc.createSession('ses_off');
+    const admitted = await admit(off, 'ses_off', 'Review the authentication design');
+    expect(admitted.notices).toHaveLength(0);
+    editEntry(1, 'Tokens expire after 19 minutes.');
+    await prepare(off, 'ses_off_src');
+    expect(eventNotices('ses_off_src')).toHaveLength(0);
+    const map = oc.fork('ses_off_src', 'ses_off_fork');
+    await off.handleSessionForked({ sourceSessionID: 'ses_off_src', targetSessionID: 'ses_off_fork', messageIDMap: map });
+    expect(logRows('ses_off_fork')).toHaveLength(0);
+    // Control: the enabled handler copies the start's rows.
+    await handler.handleSessionForked({ sourceSessionID: 'ses_off_src', targetSessionID: 'ses_off_fork', messageIDMap: map });
+    expect(logRows('ses_off_fork').some(r => r.notice_key === startKey)).toBe(true);
+  });
+
+  test('a fork while the project is not adopted copies nothing', async () => {
+    const { handler } = await startedSession('ses_na_src');
+    db.prepare(`UPDATE project_meta SET value = 'not_started' WHERE key = 'migration_status'`).run();
+    const map = oc.fork('ses_na_src', 'ses_na_fork');
+    await handler.handleSessionForked({ sourceSessionID: 'ses_na_src', targetSessionID: 'ses_na_fork', messageIDMap: map });
+    expect(logRows('ses_na_fork')).toHaveLength(0);
+  });
+
+  test('an unidentified subagent admission fails closed: no start', async () => {
+    oc.createSession('ses_sub');
+    db.prepare(`INSERT INTO sessions (id, started_at, last_activity_at, session_index, parent_session_id)
+                VALUES ('ses_sub', datetime('now'), datetime('now'), 26, 'ses_parent')`).run();
+    const handler = makeHandler();
+    const unidentified = await admit(handler, 'ses_sub', 'Delegated task text', { agent: '' });
+    expect(unidentified.notices).toHaveLength(0);
+    expect(logRows('ses_sub')).toHaveLength(0);
+    // Control: the same subagent with its identity gets a start.
+    const identified = await admit(handler, 'ses_sub', 'Delegated task text', { agent: 'associate-opus' });
+    expect(identified.notices).toHaveLength(1);
   });
 });

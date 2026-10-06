@@ -496,9 +496,9 @@ export class MessageHandler {
     context.samsLifecycleAdopted = true;
 
     // A throw here would fail the request (host contract), so every failure is logged instead.
-    const ownsStartup = this.beginStartup(context);
+    let ownsStartup = false;
     try {
-      if (ownsStartup) await this.runStartupMaintenance(context);
+      ownsStartup = await this.awaitStartupMaintenance(context);
       this.absorbHostSignals(context);
       const history = this.readNoticeHistory(context);
       if (!history) return output;
@@ -604,9 +604,9 @@ export class MessageHandler {
     }
     context.samsLifecycleAdopted = true;
 
-    const ownsStartup = this.beginStartup(context);
+    let ownsStartup = false;
     try {
-      if (ownsStartup) await this.runStartupMaintenance(context);
+      ownsStartup = await this.awaitStartupMaintenance(context);
       this.absorbHostSignals(context);
       const history = this.readNoticeHistory(context);
       if (!history || history.present) return;
@@ -615,7 +615,7 @@ export class MessageHandler {
       // selected anew: OpenCode stores a key once, so whichever write lands first is the only copy.
       const reused = context.pendingStart != null;
       const start = context.pendingStart
-        ?? await this.selectStartBlock(context, promptText, history.anyStart);
+        ?? await this.selectStartBlock(context, promptText, history.epochId !== 'none');
       if (!start) return;
       notices.push({ producer: SAMS_NOTICE_PRODUCER, key: start.key, text: start.text, kind: 'context' });
       context.noticeHistory = null;
@@ -759,42 +759,53 @@ export class MessageHandler {
   }
 
   /**
-   * Select a start block (§4.2): clear SAMS's request-only deliveries (every unkeyed row after a
-   * native compaction), then select from `prompt` with full rendering, logging each entry with the
-   * start's key and revision. Returns null when another selection for the session is running.
+   * Select a start block (§4.2), once at a time per session: a caller that arrives while a
+   * selection is running awaits that same selection and gets the same start (one key, so
+   * OpenCode keeps one copy). `afterCompaction` is true when the session has a completed native
+   * compaction and no start after it (§4.7: clear every unkeyed row); otherwise only SAMS's
+   * request-only rows are cleared (§4.2).
    */
-  private async selectStartBlock(
+  private selectStartBlock(
     context: SessionContext,
     prompt: string | undefined,
     afterCompaction: boolean,
   ): Promise<{ key: string; text: string; selectionMs: number } | null> {
-    if (context.startSelectionInFlight) return null;
-    context.startSelectionInFlight = true;
-    try {
-      clearUnkeyedDeliveries(this.deps.db, context.session_id, afterCompaction);
-      const selectionMs = Date.now();
-      const key = `start:${selectionMs}:${crypto.randomUUID()}`;
-      const result = await getContext(
-        this.deps.db,
-        {
-          project_id: this.resolveProjectId(),
-          session_id: context.session_id,
-          user_prompt: prompt,
-        },
-        this.deps.embeddingProvider ?? undefined,
-        context,
-        this.deps.federationDb,
-        this.deps.resolvedConfig,
-        { noticeKey: key },
-      );
-      context.entries_loaded = result.metadata.tier_1_entries + result.metadata.tier_2_entries;
-      const start = { key, text: this.formatStartBlock(result), selectionMs };
-      // Pending until stored history shows its key; reused by every later supply or store.
-      context.pendingStart = start;
-      return start;
-    } finally {
-      context.startSelectionInFlight = false;
-    }
+    if (context.startSelection) return context.startSelection;
+    const run: Promise<{ key: string; text: string; selectionMs: number } | null> = this
+      .runStartSelection(context, prompt, afterCompaction)
+      .finally(() => {
+        if (context.startSelection === run) context.startSelection = null;
+      });
+    context.startSelection = run;
+    return run;
+  }
+
+  private async runStartSelection(
+    context: SessionContext,
+    prompt: string | undefined,
+    afterCompaction: boolean,
+  ): Promise<{ key: string; text: string; selectionMs: number } | null> {
+    clearUnkeyedDeliveries(this.deps.db, context.session_id, afterCompaction);
+    const selectionMs = Date.now();
+    const key = `start:${selectionMs}:${crypto.randomUUID()}`;
+    const result = await getContext(
+      this.deps.db,
+      {
+        project_id: this.resolveProjectId(),
+        session_id: context.session_id,
+        user_prompt: prompt,
+      },
+      this.deps.embeddingProvider ?? undefined,
+      context,
+      this.deps.federationDb,
+      this.deps.resolvedConfig,
+      { noticeKey: key },
+    );
+    context.entries_loaded = result.metadata.tier_1_entries + result.metadata.tier_2_entries;
+    const start = { key, text: this.formatStartBlock(result), selectionMs };
+    // Pending until stored history shows its key; reused by every later supply or store.
+    context.pendingStart = start;
+    return start;
   }
 
   /** §4.2: a due start with no admission in progress is stored through the writer (H2). */
@@ -809,7 +820,7 @@ export class MessageHandler {
     // is still being saved, OpenCode keeps one copy of the key.
     let start: { key: string; text: string; selectionMs: number } | null = context.pendingStart ?? null;
     try {
-      start ??= await this.selectStartBlock(context, this.extractLatestUserPrompt(messages), history.anyStart);
+      start ??= await this.selectStartBlock(context, this.extractLatestUserPrompt(messages), history.epochId !== 'none');
     } catch (err) {
       samsDebug.error('message', 'Notice host: start selection failed', {
         sessionId: context.session_id,
@@ -842,7 +853,6 @@ export class MessageHandler {
       present: true,
       boundMs: history.boundMs ?? start.selectionMs,
       epochId: history.epochId,
-      anyStart: true,
     };
     samsDebug.info('message', 'Notice host: start block stored (H2)', {
       sessionId: context.session_id,
@@ -917,20 +927,31 @@ export class MessageHandler {
     context.entries_accessed += notice.included.length + notice.semantic.length;
   }
 
-  /** Session-once startup work: claim it (admission and preparation can overlap). */
-  private beginStartup(context: SessionContext): boolean {
-    if (context.samsSessionStartupCompleted || context.samsStartupInFlight) return false;
-    context.samsStartupInFlight = true;
+  /**
+   * Session-once maintenance before the first selection (§4.2), whichever hook contacts the
+   * session first. The first caller runs it and owns the session-once backup that follows its
+   * selection; every other caller awaits the same run before selecting, so maintenance always
+   * precedes selection. A selection already running is shared (`selectStartBlock`), so the
+   * owner's backup checks always follow the first selection.
+   */
+  private async awaitStartupMaintenance(context: SessionContext): Promise<boolean> {
+    if (context.samsSessionStartupCompleted) return false;
+    if (context.samsStartupMaintenance) {
+      await context.samsStartupMaintenance;
+      return false;
+    }
+    const run = this.runStartupMaintenance(context);
+    context.samsStartupMaintenance = run;
+    await run;
     return true;
   }
 
-  /** Finish claimed startup work: the backup checks, then mark the session started. */
+  /** The owner's session-once backup checks, then mark the session started. */
   private async finishStartup(context: SessionContext): Promise<void> {
     try {
       await this.runStartupBackup(context);
     } finally {
       context.samsSessionStartupCompleted = true;
-      context.samsStartupInFlight = false;
     }
   }
 

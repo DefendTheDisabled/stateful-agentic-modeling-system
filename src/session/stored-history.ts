@@ -40,14 +40,13 @@ export interface StartPresence {
   present: boolean;
   /** Selection time (UTC ms) from the key of the session's earliest complete start; null if none. */
   boundMs: number | null;
-  /** The latest completed compaction's user message ID, or 'none'. Separates change-notice keys by epoch. */
-  epochId: string;
   /**
-   * A complete SAMS start exists anywhere in saved history. A due start with one is a start after
-   * native compaction (§4.7: clear every unkeyed row); without one, the session is pre-existing
-   * or new (§4.2/§4.8: clear only SAMS's request-only rows).
+   * The latest completed compaction's user message ID, or 'none'. Separates change-notice keys by
+   * epoch. A due start in a session with a completed compaction is a start after native compaction
+   * (§4.7: clear every unkeyed row), whether or not any start was ever stored; otherwise the session
+   * is new, pre-existing or past an undone start (§4.2: clear only SAMS's request-only rows).
    */
-  anyStart: boolean;
+  epochId: string;
 }
 
 export interface HistoryView {
@@ -173,11 +172,15 @@ export function readHistoryView(
     noticeKeys,
     carriers,
     compaction,
-    presence: { present, boundMs, epochId: compaction?.id ?? 'none', anyStart: starts.length > 0 },
+    presence: { present, boundMs, epochId: compaction?.id ?? 'none' },
   };
 }
 
-/** The latest completed native compaction's user message, newest by position. */
+/**
+ * The latest completed native compaction's user message, newest by position. As in OpenCode's
+ * `filterCompacted`, which walks newest-first and recognises a compaction only after it has seen
+ * its finished summary, the summary must sort after its parent by `(time_created, id)`.
+ */
 function readLatestCompletedCompaction(sessionDb: Database, sessionId: string): CompactionRow | null {
   const row = sessionDb.query<CompactionRow, [string]>(`
     SELECT u.id AS id,
@@ -197,7 +200,9 @@ function readLatestCompletedCompaction(sessionDb: Database, sessionId: string): 
                      AND json_extract(a.data, '$.parentID') = u.id
                      AND COALESCE(json_extract(a.data, '$.summary'), 0) NOT IN (0, '')
                      AND COALESCE(json_extract(a.data, '$.finish'), '') <> ''
-                     AND json_extract(a.data, '$.error') IS NULL)
+                     AND json_extract(a.data, '$.error') IS NULL
+                     AND (a.time_created > u.time_created
+                          OR (a.time_created = u.time_created AND a.id > u.id)))
     ORDER BY u.time_created DESC, u.id DESC
     LIMIT 1
   `).get(sessionId);
