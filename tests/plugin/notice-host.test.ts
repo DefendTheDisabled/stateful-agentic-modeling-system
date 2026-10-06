@@ -9,8 +9,9 @@
  * fork hook against it; the older-host path is the control throughout.
  */
 
-import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
+import { describe, test, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import type { Database } from 'bun:sqlite';
+import { samsDebug } from '../../src/core/debug.js';
 import { MessageHandler, readNoticeHostTransform } from '../../src/plugin/message.js';
 import type {
   MessageHandlerDeps,
@@ -50,6 +51,10 @@ class FakeOpenCode {
   storeGate: Promise<void> | null = null;
   /** Stores currently waiting at the gate. */
   storesWaiting = 0;
+  /** When set, a store that has written its notice waits for it before answering (R1). */
+  settleGate: Promise<void> | null = null;
+  /** Stores that have written and are waiting to answer. */
+  storesSettling = 0;
   /** Every valid store request, recorded when it arrives (before any gate). */
   readonly storeRequests: Array<NoticeStoreInput & { sessionID: string }> = [];
   readonly storeCalls: StoreCall[] = [];
@@ -138,6 +143,14 @@ class FakeOpenCode {
         return 'refused';
       }
       const result = this.storeNotice(sid, input);
+      if (this.settleGate) {
+        this.storesSettling += 1;
+        try {
+          await this.settleGate;
+        } finally {
+          this.storesSettling -= 1;
+        }
+      }
       if (this.storeMode === 'throw-after-store') {
         this.storeCalls.push({ ...input, sessionID: sid, result: 'thrown' });
         throw new Error('interrupted after storing');
@@ -427,6 +440,62 @@ function holdStores(): () => void {
 async function untilStoreWaiting(): Promise<void> {
   for (let i = 0; i < 500 && oc.storesWaiting === 0; i++) await Bun.sleep(1);
   if (oc.storesWaiting === 0) throw new Error('no store reached the gate');
+}
+
+/** Hold every store's answer, after its notice is written, until the returned function is called. */
+function holdSettlement(): () => void {
+  let release!: () => void;
+  oc.settleGate = new Promise<void>(resolve => {
+    release = () => {
+      oc.settleGate = null;
+      resolve();
+    };
+  });
+  return release;
+}
+
+async function untilStoreSettling(): Promise<void> {
+  for (let i = 0; i < 500 && oc.storesSettling === 0; i++) await Bun.sleep(1);
+  if (oc.storesSettling === 0) throw new Error('no store wrote and waited to answer');
+}
+
+/**
+ * An embedding provider whose query embedding can be held, so a start selection (which embeds the
+ * prompt, `pipeline.ts`) is still running while the test changes stored history. Returns no vector.
+ */
+function gatedEmbedding(): {
+  provider: NonNullable<MessageHandlerDeps['embeddingProvider']>;
+  hold: () => () => void;
+  waiting: () => number;
+} {
+  let gate: Promise<void> | null = null;
+  let waiting = 0;
+  const provider = {
+    dimensions: 768,
+    modelId: 'gated-test',
+    embedDocument: async () => null,
+    embedQuery: async () => {
+      if (gate) {
+        waiting += 1;
+        try { await gate; } finally { waiting -= 1; }
+      }
+      return null;
+    },
+  } as unknown as NonNullable<MessageHandlerDeps['embeddingProvider']>;
+  return {
+    provider,
+    hold: () => {
+      let release!: () => void;
+      gate = new Promise<void>(resolve => { release = () => { gate = null; resolve(); }; });
+      return release;
+    },
+    waiting: () => waiting,
+  };
+}
+
+async function until(predicate: () => boolean, what: string): Promise<void> {
+  for (let i = 0; i < 500 && !predicate(); i++) await Bun.sleep(1);
+  if (!predicate()) throw new Error(`timed out waiting: ${what}`);
 }
 
 async function startedSession(sid: string, handler: MessageHandler = makeHandler()): Promise<{ handler: MessageHandler; startKey: string; admittedId: string }> {
@@ -881,14 +950,15 @@ describe('CP-stm-078 §8.3/§8.4 — what is and is not a change', () => {
     expect(eventNotices('ses_place')[0]).not.toContain('test-project:19');
   });
 
-  test('a tags-only change is not reported', async () => {
+  test('a tags-only change is not reported, although the edit moves the version', async () => {
     const { handler } = await startedSession('ses_tags');
-    db.prepare(`UPDATE state_entries SET tags = '["auth","renamed"]' WHERE entry_id = 'test-project:1'`).run();
+    // An ordinary update bumps the version; the revision must not be the version.
+    db.prepare(`UPDATE state_entries SET tags = '["auth","renamed"]', version = version + 1 WHERE entry_id = 'test-project:1'`).run();
     await prepare(handler, 'ses_tags');
     expect(eventNotices('ses_tags')).toHaveLength(0);
   });
 
-  test('an unheld critical entry changed A → B → A is reported each time', async () => {
+  test('a critical entry changed A → B → A, held after its first notice, is reported each time', async () => {
     const { handler } = await startedSession('ses_aba');
     addEntry(33, { title: 'Flip rule', content: 'Rule A', priority: 'ARCHIVE', foundational: 1, modifiedAt: null });
     await prepare(handler, 'ses_aba');
@@ -1372,17 +1442,24 @@ describe('CP-stm-078 §8.13/§8.14 — older-host guard and latch', () => {
     expect(output.messages[0].info.agent).toBe('sams');
   });
 
-  test('V1/V2 latch tripped: no start and no notice', async () => {
+  test('V1/V2 latch tripped: no start and no notice; an availability error is logged', async () => {
     const latched = makeHandler(sessionManager, { sessionPipeline: { status: 'v2-suspected' } as MessageHandlerDeps['sessionPipeline'] });
-    oc.createSession('ses_latch');
-    const admitted = await admit(latched, 'ses_latch', 'Review the authentication design');
-    expect(admitted.notices).toHaveLength(0);
-    expect(logRows('ses_latch')).toHaveLength(0);
+    const warn = spyOn(samsDebug, 'warn');
+    try {
+      oc.createSession('ses_latch');
+      const admitted = await admit(latched, 'ses_latch', 'Review the authentication design');
+      expect(admitted.notices).toHaveLength(0);
+      expect(logRows('ses_latch')).toHaveLength(0);
 
-    await startedSession('ses_latch2');
-    editEntry(1, 'Tokens expire after 8 minutes.');
-    await prepare(latched, 'ses_latch2');
-    expect(eventNotices('ses_latch2')).toHaveLength(0);
+      await startedSession('ses_latch2');
+      editEntry(1, 'Tokens expire after 8 minutes.');
+      await prepare(latched, 'ses_latch2');
+      expect(eventNotices('ses_latch2')).toHaveLength(0);
+      expect(warn.mock.calls.filter(call => String(call[1]).includes('OpenCode session store unavailable')).length)
+        .toBeGreaterThanOrEqual(2);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 
@@ -1715,5 +1792,251 @@ describe('CP-stm-078 §8.5/§8.11 — further contrasts', () => {
     // Control: the same subagent with its identity gets a start.
     const identified = await admit(handler, 'ses_sub', 'Delegated task text', { agent: 'associate-opus' });
     expect(identified.notices).toHaveLength(1);
+  });
+});
+
+// ─── GPT-6.1 closure check: R1 (history changes while SAMS awaits), R3, necessary contrasts ───
+
+describe('CP-stm-078 review R1 — a removal while SAMS awaits a selection or a store', () => {
+  /** A started session, then a completed native compaction and a user message after it. */
+  async function compactedSession(sid: string, handler: MessageHandler): Promise<string> {
+    await startedSession(sid, handler);
+    oc.user(sid, 'More work');
+    oc.assistant(sid, 'Done');
+    const { compactionId } = oc.compact(sid);
+    sessionManager.markCompactionCompleted(sid);
+    oc.user(sid, 'Continue after compaction');
+    return compactionId;
+  }
+
+  for (const removal of [true, false]) {
+    test(`selection overtaken by undo of the compaction: nothing stored and no stale epoch (${removal ? 'removal' : 'control'})`, async () => {
+      const sid = removal ? 'ses_r1a' : 'ses_r1a_ctl';
+      const gated = gatedEmbedding();
+      const handler = makeHandler(sessionManager, { embeddingProvider: gated.provider });
+      const compactionId = await compactedSession(sid, handler);
+      const release = gated.hold();
+      const preparation = prepare(handler, sid); // a start is due: H2 selection waits on the embedding
+      await until(() => gated.waiting() === 1, 'H2 selection embedding');
+      if (removal) {
+        oc.undoFrom(sid, compactionId); // the earlier start is current again
+        sessionManager.markHistoryRemoval(sid);
+        const admitted = await admit(handler, sid, 'A new message after the undo');
+        expect(admitted.notices).toHaveLength(0);
+      }
+      release();
+      await preparation;
+      expect(startKeysOf(sid)).toHaveLength(removal ? 0 : 1);
+      expect(oc.notices(sid, 'context')).toHaveLength(removal ? 1 : 2);
+      if (removal) {
+        // The obsolete selection's rows never count, and no epoch of the removed compaction is cached.
+        const obsolete = logRows(sid).filter(r => r.notice_key?.startsWith('start:') && !oc.notices(sid, 'context').some(n => n.key === r.notice_key));
+        expect(obsolete.length).toBeGreaterThan(0);
+        expect(obsolete.every(r => r.still_in_context === 0 && r.carrier_saved === 0)).toBe(true);
+        editEntry(1, 'Tokens expire after 21 minutes.');
+        await prepare(handler, sid);
+        expect(oc.notices(sid, 'event').map(n => n.key.split(':').slice(0, 2).join(':'))).toEqual(['changes:none']);
+      }
+    });
+  }
+
+  for (const removal of [true, false]) {
+    test(`writer answers after undo removed its start: flags left to reconciliation (${removal ? 'removal' : 'control'})`, async () => {
+      const sid = removal ? 'ses_r1b' : 'ses_r1b_ctl';
+      const handler = makeHandler();
+      const compactionId = await compactedSession(sid, handler);
+      const release = holdSettlement();
+      const preparation = prepare(handler, sid);
+      await untilStoreSettling(); // the start is written; its "stored" answer is held
+      const key = startKeysOf(sid)[0];
+      if (removal) {
+        oc.undoFrom(sid, compactionId); // removes the compaction and the start just written
+        sessionManager.markHistoryRemoval(sid);
+        expect((await admit(handler, sid, 'A new message after the undo')).notices).toHaveLength(0);
+      }
+      release();
+      await preparation;
+      const flags = () => logRows(sid).filter(r => r.notice_key === key).map(r => [r.still_in_context, r.carrier_saved]);
+      expect(flags().length).toBeGreaterThan(0);
+      const expected = removal ? [0, 0] : [1, 1];
+      expect(flags().every(([s, c]) => s === expected[0] && c === expected[1])).toBe(true);
+      await prepare(handler, sid);
+      expect(flags().every(([s, c]) => s === expected[0] && c === expected[1])).toBe(true);
+      expect(startKeysOf(sid)).toEqual([key]);
+    });
+  }
+
+  for (const removal of [true, false]) {
+    test(`a change notice removed before its answer is not acknowledged; it is reported again (${removal ? 'removal' : 'control'})`, async () => {
+      const sid = removal ? 'ses_r1c' : 'ses_r1c_ctl';
+      const { handler } = await startedSession(sid);
+      const next = oc.user(sid, 'Next');
+      editEntry(1, 'Tokens expire after 22 minutes.');
+      const release = holdSettlement();
+      const preparation = prepare(handler, sid);
+      await untilStoreSettling();
+      const key = oc.storeRequests.filter(r => r.sessionID === sid && r.kind === 'event')[0].key;
+      if (removal) {
+        oc.undoFrom(sid, next); // removes the turn and the notice stored after it
+        sessionManager.markHistoryRemoval(sid);
+      }
+      release();
+      await preparation;
+      expect(logRows(sid).filter(r => r.notice_key === key)).toHaveLength(removal ? 0 : 1);
+      await prepare(handler, sid);
+      expect(eventNotices(sid)).toHaveLength(1);
+      expect(eventNotices(sid)[0]).toContain('test-project:1: Auth constraint — updated.');
+      expect(logRows(sid).filter(r => r.notice_key === key && r.still_in_context === 1 && r.carrier_saved === 1)).toHaveLength(1);
+    });
+  }
+
+  test('a selection overtaken by undo is not shared: a start still due is selected afresh', async () => {
+    const sid = 'ses_r1d';
+    oc.createSession(sid);
+    oc.user(sid, 'Earlier work before SAMS stored starts');
+    const answer = oc.assistant(sid, 'Earlier answer.');
+    const gated = gatedEmbedding();
+    const handler = makeHandler(sessionManager, { embeddingProvider: gated.provider });
+    const release = gated.hold();
+    const preparation = prepare(handler, sid);
+    await until(() => gated.waiting() === 1, 'H2 selection embedding');
+    oc.undoFrom(sid, answer);
+    sessionManager.markHistoryRemoval(sid);
+    const admission = admit(handler, sid, 'Continue the review');
+    await until(() => gated.waiting() === 2, 'admission selection embedding');
+    release();
+    const [admitted] = await Promise.all([admission, preparation]);
+    expect(startKeysOf(sid)).toEqual([]); // the overtaken selection is never stored
+    expect(admitted.notices).toHaveLength(1);
+    const keys = [...new Set(logRows(sid).map(r => r.notice_key).filter((k): k is string => k !== null))];
+    expect(keys).toHaveLength(2);
+    await prepare(handler, sid);
+    for (const key of keys) {
+      const fresh = key === admitted.notices[0].key;
+      expect(logRows(sid).filter(r => r.notice_key === key).every(r => r.still_in_context === (fresh ? 1 : 0))).toBe(true);
+    }
+    expect(oc.notices(sid, 'context')).toHaveLength(1);
+  });
+});
+
+describe('CP-stm-078 review R3 — retry policy with a changed membership (same caller message ID)', () => {
+  test('a hot retry re-supplies the pending start (first membership); a restarted process selects anew', async () => {
+    oc.createSession('ses_hot');
+    oc.createSession('ses_cold');
+    const hotHandler = makeHandler();
+    const hotFirst = await admit(hotHandler, 'ses_hot', 'Review the authentication design', { save: false, id: 'msg_fixed_hot' });
+    const coldFirst = await admit(makeHandler(new SessionManager()), 'ses_cold', 'Review the authentication design', { save: false, id: 'msg_fixed_cold' });
+    // Membership changes before the retries: entry 2 leaves the selection, entry 66 joins it.
+    db.prepare(`UPDATE state_entries SET injection_priority = 'ARCHIVE' WHERE entry_id = 'test-project:2'`).run();
+    addEntry(66, { title: 'Membership B rule', content: 'Membership B content.' });
+
+    const hot = await admit(hotHandler, 'ses_hot', 'A different prompt about deadlines', { id: 'msg_fixed_hot' });
+    const coldHandler = makeHandler(new SessionManager());
+    const cold = await admit(coldHandler, 'ses_cold', 'A different prompt about deadlines', { id: 'msg_fixed_cold' });
+
+    expect(hot.notices.map(n => n.key)).toEqual([hotFirst.notices[0].key]);
+    expect(hot.notices[0].text).toContain('Review deadline 2026-10-01');
+    expect(hot.notices[0].text).not.toContain('Membership B content');
+    expect(cold.notices[0].key).not.toBe(coldFirst.notices[0].key);
+    expect(cold.notices[0].text).toContain('Membership B content');
+    expect(cold.notices[0].text).not.toContain('Review deadline 2026-10-01');
+
+    await prepare(hotHandler, 'ses_hot');
+    await prepare(coldHandler, 'ses_cold');
+    const flags = (sid: string, key: string) => logRows(sid).filter(r => r.notice_key === key).map(r => `${r.still_in_context}/${r.carrier_saved}`);
+    expect(new Set(flags('ses_hot', hotFirst.notices[0].key))).toEqual(new Set(['1/1']));
+    expect(new Set(flags('ses_cold', coldFirst.notices[0].key))).toEqual(new Set(['0/0']));
+    expect(new Set(flags('ses_cold', cold.notices[0].key))).toEqual(new Set(['1/1']));
+  });
+});
+
+describe('CP-stm-078 — contrasts named necessary by the closure check', () => {
+  for (const carried of [true, false]) {
+    test(`§8.2 a critical change while closed after a compaction: the fresh block ${carried ? 'carries it → no notice' : 'omits it → reported once'}`, async () => {
+      const sid = carried ? 'ses_cc_carry' : 'ses_cc_omit';
+      if (!carried) addEntry(62, { title: 'Closed rule', content: 'Closed rule v1', priority: 'ARCHIVE', foundational: 1 });
+      await startedSession(sid);
+      oc.user(sid, 'More work');
+      oc.compact(sid); // completed while no process watched
+      if (carried) editEntry(1, 'Tokens expire after 23 minutes.');
+      else editEntry(62, 'Closed rule v2');
+      const resumed = makeHandler(new SessionManager());
+      await prepare(resumed, sid); // stores the fresh start
+      expect(startKeysOf(sid)).toHaveLength(1);
+      await prepare(resumed, sid);
+      await prepare(resumed, sid);
+      const events = eventNotices(sid);
+      expect(events).toHaveLength(carried ? 0 : 1);
+      if (!carried) expect(events[0]).toContain('test-project:62: Closed rule — new or changed critical entry');
+    });
+  }
+
+  for (const inTail of [true, false]) {
+    test(`§8.2 a retrieval of A ${inTail ? 'in' : 'outside'} the retained tail while a hidden, still-saved notice told B`, async () => {
+      const sid = inTail ? 'ses_ab_tail' : 'ses_ab_out';
+      const { handler } = await startedSession(sid);
+      addEntry(63, { title: 'Tail note', content: 'Tail note A', priority: 'ARCHIVE', type: 'observation' });
+      oc.user(sid, 'Earlier turn');
+      const told = 'changes:none:constructed-b';
+      oc.storeNotice(sid, { producer: 'sams', key: told, text: 'test-project:63 updated', kind: 'event' });
+      const u1 = oc.user(sid, 'Fetch the tail note');
+      const a1 = oc.assistant(sid, 'Retrieving');
+      // Constructed ledger: the retrieval row (A) precedes, by row ID, the row of the notice that told B.
+      logMode3Retrievals(db, [{ entry_id: 'test-project:63', content: 'Tail note A', ...DELIVERED }], sid, null, undefined, a1);
+      editEntry(63, 'Tail note B');
+      db.prepare(`INSERT INTO injection_log (session_id, state_entry_id, injection_type, content_hash, still_in_context,
+                    notice_key, observed_revision, carrier_saved) VALUES (?, ?, 'refresh', ?, 1, ?, ?, 1)`)
+        .run(sid, entryRowId(63), computeContentHash('Tail note B'), told, computeObservedRevision('Tail note B', 'asserted', null));
+      oc.compact(sid, inTail ? { tailStartId: u1 } : {});
+      sessionManager.markCompactionCompleted(sid);
+      await prepare(handler, sid); // fresh start; the telling notice is hidden but saved
+      const toldRow = logRows(sid).find(r => r.notice_key === told)!;
+      expect([toldRow.still_in_context, toldRow.carrier_saved]).toEqual([0, 1]);
+      await prepare(handler, sid);
+      const events = eventNotices(sid).filter(t => t.includes('Tail note —'));
+      expect(events).toHaveLength(inTail ? 1 : 0); // told does not silence what the model still holds
+      if (inTail) expect(events[0]).toContain('test-project:63: Tail note — updated.');
+    });
+  }
+
+  test('§8.4 a critical entry changed A → B → A while unheld after each notice: each change is reported', async () => {
+    const { handler } = await startedSession('ses_aba_unheld');
+    addEntry(65, { title: 'Hidden flip', content: 'Rule A', priority: 'ARCHIVE', foundational: 1, modifiedAt: null });
+    const flips = () => eventNotices('ses_aba_unheld').filter(t => t.includes('test-project:65: Hidden flip'));
+    const compactAway = async () => {
+      oc.user('ses_aba_unheld', 'Keep going');
+      oc.compact('ses_aba_unheld');
+      sessionManager.markCompactionCompleted('ses_aba_unheld');
+      await prepare(handler, 'ses_aba_unheld'); // fresh start; the notice is hidden but still saved
+      await prepare(handler, 'ses_aba_unheld');
+    };
+    await prepare(handler, 'ses_aba_unheld');
+    expect(flips()).toHaveLength(1);
+    await compactAway();
+    expect(flips()).toHaveLength(1);
+    editEntry(65, 'Rule B');
+    await prepare(handler, 'ses_aba_unheld');
+    expect(flips()).toHaveLength(2);
+    await compactAway();
+    expect(flips()).toHaveLength(2);
+    // Every row of the entry is now unheld; the latest told revision is B, an earlier one A.
+    expect(logRows('ses_aba_unheld').filter(r => r.state_entry_id === entryRowId(65)).every(r => r.still_in_context === 0)).toBe(true);
+    editEntry(65, 'Rule A');
+    await prepare(handler, 'ses_aba_unheld');
+    expect(flips()).toHaveLength(3);
+  });
+
+  test('§8.12 candidates exist but none fit the budget: a complete block with no entries is still stored', async () => {
+    db.exec('DELETE FROM state_entries');
+    addEntry(64, { title: 'Large note', content: 'Large note body. '.repeat(40), priority: 'SEARCH_AVAILABLE', type: 'observation' });
+    const handler = makeHandler(sessionManager, { resolvedConfig: { ...CONFIG_DEFAULTS, injection_max_tokens: 1 } });
+    oc.createSession('ses_nofit');
+    const admitted = await admit(handler, 'ses_nofit', 'Review the large note');
+    expect(admitted.notices).toHaveLength(1);
+    expect(admitted.notices[0].text).toMatch(/^<sams:state project="Test Project" session="[^"]*" entries="0">/);
+    expect(admitted.notices[0].text).toContain('</sams:state>');
+    await prepare(handler, 'ses_nofit');
+    expect((await admit(handler, 'ses_nofit', 'Another message')).notices).toHaveLength(0);
+    expect(oc.notices('ses_nofit', 'context')).toHaveLength(1);
   });
 });

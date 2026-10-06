@@ -276,6 +276,13 @@ export interface Mode3ReturnedEntry {
   content: string;
   epistemic_status?: string;
   invalid_at?: string | null;
+  /**
+   * The home the caller read this result from, when it knows (sams_search: the result's
+   * project_id). A result whose ID routes to a different home than it was read from is
+   * mismatched provenance: the whole call is rejected without effect, as for any unresolved
+   * target, rather than recording one home's body against the other's entry.
+   */
+  home?: 'local' | 'remote';
 }
 
 /** A Mode-3 target routed to exactly one database and validated active during preflight. */
@@ -342,6 +349,12 @@ function preflightMode3Retrievals(
     if (!endpoint) {
       throw new Mode3PreflightError(
         `target ${entry.entry_id} is malformed, unavailable, inactive, unresolved, or multiply routed`,
+      );
+    }
+    const routedHome = endpoint.project_id === null ? 'local' : 'remote';
+    if (entry.home !== undefined && entry.home !== routedHome) {
+      throw new Mode3PreflightError(
+        `target ${entry.entry_id} was read from the ${entry.home} home but routes to the ${routedHome} home`,
       );
     }
     if (endpoint.project_id === null) {
@@ -938,11 +951,18 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           deps.resolvedConfig,  // CP-050 (1d): sams_search_max_results + decay authority
           delivery,
         );
-        const returned: Mode3ReturnedEntry[] = result.results.map(r => ({
-          entry_id: r.entry_id,
-          content: r.content,
-          ...(delivery.get(r.entry_id) ?? {}),
-        }));
+        // The map holds local reads only, keyed by entry ID: apply it only to results read from
+        // this project (local results carry the search context's project_id; remote ones their
+        // federation ID), so a remote result sharing an ID string never takes local status.
+        const returned: Mode3ReturnedEntry[] = result.results.map(r => {
+          const local = r.project_id === searchContext.project_id;
+          return {
+            entry_id: r.entry_id,
+            content: r.content,
+            home: local ? 'local' as const : 'remote' as const,
+            ...(local ? delivery.get(r.entry_id) ?? {} : {}),
+          };
+        });
         logMode3Retrievals(deps.db, returned, ctx.sessionID, deps.federationDb, undefined, ctx.messageID);  // CP-029.07; CP-stm-078 carrier
         return JSON.stringify(withSemanticUnavailable(result));
       } catch (e: unknown) {

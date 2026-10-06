@@ -561,6 +561,12 @@ export interface SessionContext {
    */
   startSelection?: Promise<{ key: string; text: string; selectionMs: number } | null> | null;
   /**
+   * CP-stm-078: the history generation `startSelection` began under. A caller shares a running
+   * selection only at the same generation; one overtaken by a removal or completed compaction
+   * finishes as obsolete (delivering nothing), and a caller that still finds a start due selects anew.
+   */
+  startSelectionGeneration?: number | null;
+  /**
    * CP-stm-078: the session's pending start — selected (supplied at an admission through H10, or
    * offered to the writer through H2) and not yet seen in stored history. While set, SAMS selects
    * no other start: a later admission supplies it again and a preparation stores it under its own

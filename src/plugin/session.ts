@@ -58,6 +58,12 @@ export class SessionManager {
    */
   private pendingSignals = new Map<string, PendingHostSignals>();
 
+  /**
+   * CP-stm-078: per-session history generation (see `historyGeneration`). Never reset or deleted
+   * in a process, so a value captured before an await can never compare equal after a signal.
+   */
+  private historyGenerations = new Map<string, number>();
+
   private signalsFor(sessionId: string): PendingHostSignals {
     let signals = this.pendingSignals.get(sessionId);
     if (!signals) {
@@ -88,11 +94,28 @@ export class SessionManager {
     const signals = this.signalsFor(sessionId);
     signals.compactionRefresh = true;
     signals.compactionRequest = false;
+    this.advanceHistoryGeneration(sessionId);
   }
 
   /** `message.removed` / `message.part.removed`: removals coalesce into one pending sync. */
   markHistoryRemoval(sessionId: string): void {
     this.signalsFor(sessionId).historyRemoval = true;
+    this.advanceHistoryGeneration(sessionId);
+  }
+
+  /**
+   * CP-stm-078 §4.2/§4.5: a per-session count of host signals that change what stored history
+   * holds (a removal or a completed native compaction), advanced when the signal is recorded — not
+   * when a hook absorbs it. Work that awaits across a host call (a start selection, a writer store)
+   * captures it first; a different value afterwards means its premise about stored history may be
+   * stale, so the result is not installed or confirmed and the next read reconciles instead.
+   */
+  historyGeneration(sessionId: string): number {
+    return this.historyGenerations.get(sessionId) ?? 0;
+  }
+
+  private advanceHistoryGeneration(sessionId: string): void {
+    this.historyGenerations.set(sessionId, this.historyGeneration(sessionId) + 1);
   }
 
   /**

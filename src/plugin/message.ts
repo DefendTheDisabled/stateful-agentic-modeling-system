@@ -500,16 +500,18 @@ export class MessageHandler {
     try {
       ownsStartup = await this.awaitStartupMaintenance(context);
       this.absorbHostSignals(context);
+      // Captured with the history read below: work that awaits a host call checks it afterwards.
+      const generation = this.historyGeneration(context);
       const history = this.readNoticeHistory(context);
       if (!history) return output;
 
       if (!history.present) {
         // §4.2: a start that falls due with no admission in progress is stored through H2.
-        if (host.store) await this.storeStartThroughWriter(context, messages, host, history);
+        if (host.store) await this.storeStartThroughWriter(context, messages, host, history, generation);
         return output;
       }
 
-      await this.deliverChangeNotice(output, context, messages, host, history);
+      await this.deliverChangeNotice(output, context, messages, host, history, generation);
       this.signalRuntimeReady();
       return output;
     } catch (err) {
@@ -608,6 +610,7 @@ export class MessageHandler {
     try {
       ownsStartup = await this.awaitStartupMaintenance(context);
       this.absorbHostSignals(context);
+      const generation = this.historyGeneration(context);
       const history = this.readNoticeHistory(context);
       if (!history || history.present) return;
 
@@ -617,6 +620,10 @@ export class MessageHandler {
       const start = context.pendingStart
         ?? await this.selectStartBlock(context, promptText, history.epochId !== 'none');
       if (!start) return;
+      // A removal or completed compaction while selecting may have made a start no longer due
+      // (undo back to an earlier start) or this one stale: supply nothing; the next opportunity
+      // reads stored history again.
+      if (this.historyChangedSince(context, generation, 'Admission: stored history changed during selection — no start supplied')) return;
       notices.push({ producer: SAMS_NOTICE_PRODUCER, key: start.key, text: start.text, kind: 'context' });
       context.noticeHistory = null;
       samsDebug.info('message', 'Admission: start block supplied for storage (H10)', {
@@ -770,13 +777,20 @@ export class MessageHandler {
     prompt: string | undefined,
     afterCompaction: boolean,
   ): Promise<{ key: string; text: string; selectionMs: number } | null> {
-    if (context.startSelection) return context.startSelection;
+    const generation = this.historyGeneration(context);
+    // Shared only while stored history is as it was when the running selection began; one
+    // overtaken by a removal or completion finishes as obsolete, so a caller selects afresh.
+    if (context.startSelection && context.startSelectionGeneration === generation) return context.startSelection;
     const run: Promise<{ key: string; text: string; selectionMs: number } | null> = this
-      .runStartSelection(context, prompt, afterCompaction)
+      .runStartSelection(context, prompt, afterCompaction, generation)
       .finally(() => {
-        if (context.startSelection === run) context.startSelection = null;
+        if (context.startSelection === run) {
+          context.startSelection = null;
+          context.startSelectionGeneration = null;
+        }
       });
     context.startSelection = run;
+    context.startSelectionGeneration = generation;
     return run;
   }
 
@@ -784,6 +798,7 @@ export class MessageHandler {
     context: SessionContext,
     prompt: string | undefined,
     afterCompaction: boolean,
+    generation: number,
   ): Promise<{ key: string; text: string; selectionMs: number } | null> {
     clearUnkeyedDeliveries(this.deps.db, context.session_id, afterCompaction);
     const selectionMs = Date.now();
@@ -802,10 +817,32 @@ export class MessageHandler {
       { noticeKey: key },
     );
     context.entries_loaded = result.metadata.tier_1_entries + result.metadata.tier_2_entries;
+    // A selection overtaken by a removal or completed compaction is obsolete: it is neither
+    // pending nor delivered. Its rows carry a key no stored notice has, so they never count as
+    // held (the accepted residual of §4.2's bookkeeping); the next opportunity selects again.
+    if (this.historyChangedSince(context, generation, 'Start selection overtaken by a history change — discarded')) return null;
     const start = { key, text: this.formatStartBlock(result), selectionMs };
     // Pending until stored history shows its key; reused by every later supply or store.
     context.pendingStart = start;
     return start;
+  }
+
+  /** CP-stm-078: the session's history generation (advanced when a removal or completion is recorded). */
+  private historyGeneration(context: SessionContext): number {
+    return this.deps.sessionManager.historyGeneration?.(context.session_id) ?? 0;
+  }
+
+  /**
+   * True — after clearing the presence cache so the next call reads and reconciles — when a
+   * removal or completed native compaction was recorded since `generation` was captured. A result
+   * produced on the earlier premise (a selection, a writer's answer) is then not installed or
+   * confirmed: a successful store describes its write, not whether its notice survived the change.
+   */
+  private historyChangedSince(context: SessionContext, generation: number, message: string): boolean {
+    if (this.historyGeneration(context) === generation) return false;
+    context.noticeHistory = null;
+    samsDebug.info('message', message, { sessionId: context.session_id });
+    return true;
   }
 
   /** §4.2: a due start with no admission in progress is stored through the writer (H2). */
@@ -814,6 +851,7 @@ export class MessageHandler {
     messages: OpenCodeMessage[],
     host: NoticeHostTransform,
     history: NonNullable<SessionContext['noticeHistory']>,
+    generation: number,
   ): Promise<void> {
     // A pending start (supplied at an admission or refused by an earlier store, not yet seen in
     // stored history) is stored under its own key; no second start is selected. If its admission
@@ -829,6 +867,7 @@ export class MessageHandler {
       return;
     }
     if (!start || !host.store) return;
+    if (this.historyChangedSince(context, generation, 'Notice host: stored history changed during selection — no start stored')) return;
     context.noticeHistory = null;
     let result: NoticeStoreResult;
     try {
@@ -846,6 +885,9 @@ export class MessageHandler {
       });
       return;
     }
+    // The store answered for its write; a removal recorded meanwhile may have removed it. Leave
+    // the flags to the next read's reconciliation against what stored history actually holds.
+    if (this.historyChangedSince(context, generation, 'Notice host: stored history changed while the start was stored — reconciling at the next call')) return;
     confirmNoticeRows(this.deps.db, context.session_id, start.key);
     context.pendingStart = null;
     context.session_injected = true;
@@ -874,6 +916,7 @@ export class MessageHandler {
     messages: OpenCodeMessage[],
     host: NoticeHostTransform,
     history: NonNullable<SessionContext['noticeHistory']>,
+    generation: number,
   ): Promise<void> {
     const monitorEnabled = this.deps.resolvedConfig?.critical_monitor_enabled ?? true;
     const lines = monitorEnabled ? computeChangeList(this.deps.db, context.session_id, history.boundMs) : [];
@@ -889,6 +932,9 @@ export class MessageHandler {
         this.deps.embeddingProvider, this.deps.activationMode ?? DEFAULT_ACTIVATION_MODE, this.deps.vecAvailable ?? false,
       )).filter(candidate => !listed.has(candidate.entry_id)))
       : [];
+    // The list was computed from held rows that a removal recorded during the await above may
+    // have changed: deliver nothing this call; the next call reconciles and recomputes.
+    if (this.historyChangedSince(context, generation, 'Notice host: stored history changed while forming a notice — deferred')) return;
 
     const notice = formatChangeNotice(
       lines,
@@ -913,6 +959,9 @@ export class MessageHandler {
         return;
       }
       if (result === 'refused') return;
+      // Not acknowledged if a removal was recorded meanwhile (it may have removed this notice):
+      // the changes stay pending, and recomputing the same list answers "existing" if it survived.
+      if (this.historyChangedSince(context, generation, 'Notice host: stored history changed while the notice was stored — not acknowledged')) return;
       acknowledgeChanges(this.deps.db, context.session_id, notice, key);
       samsDebug.info('message', 'Notice host: change notice stored', {
         sessionId: context.session_id, key, result, lines: notice.included.length, semantic: notice.semantic.length,

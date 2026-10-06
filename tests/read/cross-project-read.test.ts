@@ -17,7 +17,8 @@ import { computeChangeList } from '../../src/activation/change-monitor.js';
 import { getState, executeSamsSQL, executeMaintenanceSQL } from '../../src/read/tools.js';
 import { rateRetrieval } from '../../src/read/feedback.js';
 import { writeEffectiveConfigSnapshot, CONFIG_DEFAULTS } from '../../src/plugin/config.js';
-import { logMode3Retrievals } from '../../src/plugin/tools.js';
+import { logMode3Retrievals, createOpenCodeTools } from '../../src/plugin/tools.js';
+import { SessionManager } from '../../src/plugin/session.js';
 import { computeContentHash } from '../../src/injection/anti-feedback.js';
 import { computeObservedRevision } from '../../src/injection/revision.js';
 import { SqlSecurityError } from '../../src/errors.js';
@@ -922,6 +923,87 @@ describe('CP-stm-078: retrieval carriers are local; remote homes keep their colu
       .toBe(computeObservedRevision('Fetched entry', 'hypothesis', null));
     expect(computeChangeList(localDb, 'get-state-carrier', null).map(l => [l.entry.entryId, l.kind]))
       .toEqual([[id, 'updated']]);
+  });
+
+  // R2 (GPT-6.1 closure check): the local delivery map is keyed by entry ID; a remote result with
+  // the same ID string must never take local status, through the real sams_search wrapper.
+
+  function searchTool() {
+    return createOpenCodeTools({
+      db: localDb,
+      readDb: localDb,
+      embeddingProvider: null,
+      sessionManager: new SessionManager(),
+      federationDb: fedDb,
+      projectPath: localDir,
+      sessionDb: null,
+      resolvedConfig: CONFIG_DEFAULTS,
+    }).sams_search;
+  }
+
+  function toolCtx(sessionID: string, messageID: string) {
+    return {
+      sessionID, messageID, agent: 'build', directory: localDir, worktree: localDir,
+      abort: new AbortController().signal, metadata: () => {}, ask: async () => {},
+    } as any;
+  }
+
+  function rowsOf(db: Database, sessionId: string): CarrierRow[] {
+    return db.query<CarrierRow, [string]>(CARRIER_SELECT).all(sessionId);
+  }
+
+  test('sams_search control: a mixed local and remote call logs the local carrier with local status; the remote row is plain', async () => {
+    seedEntry(localDb, `${LOCAL_PROJECT_ID}:56`, { content: 'Escrow reconciliation local body' });
+    seedEntry(remoteDb, `${REMOTE_PROJECT_ID}:56`, { content: 'Escrow reconciliation remote body' });
+    localDb.prepare(`UPDATE state_entries SET epistemic_status = 'verified' WHERE entry_id = ?`).run(`${LOCAL_PROJECT_ID}:56`);
+
+    const out = JSON.parse(await searchTool().execute(
+      { query: 'escrow reconciliation', cross_project: true, max_results: 10 }, toolCtx('wrapper-mixed', 'msg_wrap_1'),
+    ));
+    expect(out.results).toHaveLength(2);
+    expect(rowsOf(localDb, 'wrapper-mixed').map(r => [r.carrier_message_id, r.observed_revision])).toEqual([
+      ['msg_wrap_1', computeObservedRevision('Escrow reconciliation local body', 'verified', null)],
+    ]);
+    expect(remoteDb.query<{ n: number }, [string]>('SELECT COUNT(*) AS n FROM injection_log WHERE session_id = ?')
+      .get('wrapper-mixed')!.n).toBe(1);
+  });
+
+  test('sams_search: the same entry ID in both homes is mismatched provenance — no row records one home\'s body with the other\'s status', async () => {
+    seedEntry(localDb, 'shared:7', { content: 'Collision ledger local body' });
+    seedEntry(remoteDb, 'shared:7', { content: 'Collision ledger remote body' });
+    localDb.prepare(`UPDATE state_entries SET epistemic_status = 'verified' WHERE entry_id = 'shared:7'`).run();
+    remoteDb.prepare(`UPDATE state_entries SET epistemic_status = 'disputed' WHERE entry_id = 'shared:7'`).run();
+
+    const out = JSON.parse(await searchTool().execute(
+      { query: 'collision ledger', cross_project: true, max_results: 10 }, toolCtx('wrapper-collision', 'msg_wrap_2'),
+    ));
+    // The agent still receives both results; only the ledger effect is withheld.
+    expect(out.results.map((r: { project_id: string }) => r.project_id).sort()).toEqual(['local-project', REMOTE_PROJECT_ID].sort());
+    expect(rowsOf(localDb, 'wrapper-collision')).toEqual([]);
+    expect(remoteDb.query<{ n: number }, [string]>('SELECT COUNT(*) AS n FROM injection_log WHERE session_id = ?')
+      .get('wrapper-collision')!.n).toBe(0);
+    const remoteBodyWithLocalStatus = computeObservedRevision('Collision ledger remote body', 'verified', null);
+    expect(localDb.query<{ n: number }, [string]>('SELECT COUNT(*) AS n FROM injection_log WHERE observed_revision = ?')
+      .get(remoteBodyWithLocalStatus)!.n).toBe(0);
+  });
+
+  test('sams_search: a colliding local candidate dropped by the result limit lends nothing to the remote result', async () => {
+    seedEntry(localDb, 'shared:8', { content: 'Dropped local body' });
+    seedEntry(remoteDb, 'shared:8', { content: 'Kept remote body' });
+    localDb.prepare(`UPDATE state_entries SET epistemic_status = 'verified' WHERE entry_id = 'shared:8'`).run();
+    remoteDb.prepare(`UPDATE state_entries SET epistemic_status = 'disputed' WHERE entry_id = 'shared:8'`).run();
+    // Metadata results tie at score 0 and sort by project ID: rename the local identity so the
+    // remote result comes first and the local candidate is cut by max_results 1.
+    localDb.prepare(`UPDATE project_meta SET value = 'zz-local' WHERE key = 'project_id'`).run();
+
+    const out = JSON.parse(await searchTool().execute(
+      { cross_project: true, max_results: 1 }, toolCtx('wrapper-dropped', 'msg_wrap_3'),
+    ));
+    expect(out.results.map((r: { entry_id: string; project_id: string }) => [r.entry_id, r.project_id]))
+      .toEqual([['shared:8', REMOTE_PROJECT_ID]]);
+    expect(rowsOf(localDb, 'wrapper-dropped')).toEqual([]);
+    expect(remoteDb.query<{ n: number }, [string]>('SELECT COUNT(*) AS n FROM injection_log WHERE session_id = ?')
+      .get('wrapper-dropped')!.n).toBe(0);
   });
 });
 
