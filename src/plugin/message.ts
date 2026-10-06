@@ -752,12 +752,10 @@ export class MessageHandler {
       if (context.pendingStart && view.noticeKeys.has(context.pendingStart.key)) {
         context.pendingStart = null;
       }
-      // A requested start write whose key is in stored history has landed: it can make no further
-      // copy, so it no longer holds back a different start (after a native compaction its start
-      // may no longer be current).
-      if (context.startWrite && view.noticeKeys.has(context.startWrite.key)) {
-        context.startWrite = null;
-      }
+      // A requested start write (`startWrite`) is NOT released here when its key is seen: an
+      // admission saves the same key, so seeing it does not show that this request has run, and if
+      // that copy is undone the queued request can still store it (review R4). Only the request's
+      // own answer releases it (storeStartThroughWriter's `finally`).
       const presence = view.presence;
       if (presence.present) {
         context.pendingStart = null;
@@ -885,8 +883,8 @@ export class MessageHandler {
     context.noticeHistory = null;
     // From the request until its answer is handled, this start is the session's only start: an
     // admission meanwhile supplies its key again, even after a removal, because the write cannot
-    // be withdrawn (review R4). Cleared once the answer is handled, or earlier when a read of
-    // stored history finds the key (the write has landed).
+    // be withdrawn (review R4). Cleared only when this request's answer is handled: a copy of the
+    // key saved by an admission does not show that this request has run.
     const write = start;
     context.startWrite = write;
     context.pendingStart = write;

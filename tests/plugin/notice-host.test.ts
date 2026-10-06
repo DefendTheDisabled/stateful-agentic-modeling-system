@@ -1962,6 +1962,42 @@ describe('CP-stm-078 review R4 — a start write in flight when a removal is rec
     }
   }
 
+  // Closure check of b0aeafb: an admission saves the in-flight key first; another admission sees
+  // that copy; undo then removes it before the queued H2 request has run. Seeing the key did not
+  // mean the request had run, so it must still hold back a different start.
+  for (const removal of [true, false]) {
+    test(`admission copy seen, then undone before the queued write runs (${removal ? 'removal' : 'control'}): one start`, async () => {
+      const sid = `ses_r4b_${removal ? 'rm' : 'ctl'}`;
+      oc.createSession(sid);
+      const earlier = oc.user(sid, 'Earlier work before SAMS stored starts');
+      oc.assistant(sid, 'Earlier answer.');
+      const handler = makeHandler();
+      const release = holdStores();
+      const preparation = prepare(handler, sid); // H2 requests start A; its write waits
+      await untilStoreWaiting();
+      const [writeKey] = startKeysOf(sid);
+      const first = await admit(handler, sid, 'Continue the review'); // saves A's key and text
+      expect(first.notices.map(n => n.key)).toEqual([writeKey]);
+      const second = await admit(handler, sid, 'And the deadline'); // reads stored history: A present
+      expect(second.notices).toHaveLength(0);
+      if (removal) {
+        oc.undoFrom(sid, earlier); // cleanup from an earlier user message removes A
+        sessionManager.markHistoryRemoval(sid);
+      }
+      const third = await admit(handler, sid, 'Start again');
+      expect(third.notices.map(n => n.key)).toEqual(removal ? [writeKey] : []);
+      release();
+      await preparation;
+      expect(oc.storeCalls.filter(c => c.kind === 'context').map(c => c.result)).toEqual(['existing']);
+      expect(oc.notices(sid, 'context').map(n => n.key)).toEqual([writeKey]);
+      const keys = new Set(logRows(sid).map(r => r.notice_key).filter((k): k is string => k !== null));
+      expect([...keys]).toEqual([writeKey]);
+      await prepare(handler, sid);
+      expect(oc.notices(sid, 'context').map(n => n.key)).toEqual([writeKey]);
+      expect(logRows(sid).filter(r => r.notice_key === writeKey).every(r => r.still_in_context === 1 && r.carrier_saved === 1)).toBe(true);
+    });
+  }
+
   test('a refused write leaves its start pending: the next admission supplies the same key', async () => {
     const sid = 'ses_r4_refused';
     oc.createSession(sid);
