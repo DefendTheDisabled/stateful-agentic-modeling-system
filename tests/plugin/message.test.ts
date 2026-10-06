@@ -833,6 +833,110 @@ describe('MessageHandler', () => {
     // OpenCode's events (session.compacted, message.removed, message.part.removed).
   });
 
+  // ─── CP-stm-078 §4.9: stored notices are not user messages ─────────
+
+  describe('stored notices are not user messages (CP-stm-078 §4.9)', () => {
+    let noticeSeq = 0;
+
+    /** A stored notice as OpenCode loads it: user role, `notice` marker, one synthetic text part. */
+    function makeNotice(
+      text: string,
+      sessionId: string,
+      opts: { producer?: string; kind?: 'event' | 'context'; agent?: string; marked?: boolean } = {},
+    ): OpenCodeMessage {
+      const producer = opts.producer ?? 'icm';
+      const info: OpenCodeMessage['info'] = {
+        sessionID: sessionId,
+        role: 'user',
+        id: `msg-notice-${++noticeSeq}`,
+        agent: opts.agent ?? 'build',
+      };
+      if (opts.marked !== false) {
+        info.notice = { producer, key: `key-${noticeSeq}`, kind: opts.kind ?? 'event' };
+      }
+      return {
+        info,
+        parts: [{ type: 'text', synthetic: true, text: `<notice producer="${producer}">\n${text}\n</notice>` }],
+      };
+    }
+
+    test('selection prompt and activation input skip a notice after the user message; an unmarked message is not skipped', () => {
+      const sid = 'ses_n_helpers';
+      const withNotice = [
+        makeUserMessage('Explain the deposition schedule', sid),
+        makeAssistantMessage('Here is the schedule', sid),
+        makeNotice('ICM: context at 41%', sid),
+      ];
+      expect(handler.extractLatestUserPrompt(withNotice)).toBe('Explain the deposition schedule');
+      expect(handler.getMessageText(handler.findLatestUserMessage(withNotice)!)).toBe('Explain the deposition schedule');
+      expect(handler.getRecentUserMessages(withNotice)).toEqual(['Explain the deposition schedule']);
+
+      // Confusable control: the same record without the marker is a user message.
+      const unmarked = [withNotice[0], withNotice[1], makeNotice('ICM: context at 41%', sid, { marked: false })];
+      expect(handler.findLatestUserMessage(unmarked)).toBe(unmarked[2]);
+      expect(handler.getRecentUserMessages(unmarked)).toHaveLength(2);
+    });
+
+    test('the selection prompt uses only user-written text; activation input still sees an unmarked synthetic message', () => {
+      const sid = 'ses_n_written';
+      const taskReturn: OpenCodeMessage = {
+        info: { sessionID: sid, role: 'user', id: 'msg-task-return', agent: 'build' },
+        parts: [{ type: 'text', synthetic: true, text: 'Task result: the brief is drafted.' }],
+      };
+      const messages = [
+        makeUserMessage('Draft the motion outline', sid),
+        makeAssistantMessage('Delegating the draft', sid),
+        taskReturn,
+      ];
+      expect(handler.extractLatestUserPrompt(messages)).toBe('Draft the motion outline');
+      // Only marked notices and SAMS's own messages are skipped for activation (§4.9).
+      expect(handler.findLatestUserMessage(messages)).toBe(taskReturn);
+
+      const mixed: OpenCodeMessage = {
+        info: { sessionID: sid, role: 'user', id: 'msg-mixed', agent: 'build' },
+        parts: [
+          { type: 'text', ignored: true, text: 'ignored attachment text' },
+          { type: 'text', text: 'What did the court order?' },
+        ],
+      };
+      expect(handler.extractLatestUserPrompt([...messages, mixed])).toBe('What did the court order?');
+    });
+
+    test('a notice or a SAMS message neither starts a turn nor splits one', () => {
+      const sid = 'ses_n_turns';
+      const turns = handler.getRecentTurns([
+        handler.createInjectionMessage('<sams:state>block</sams:state>', sid),
+        makeUserMessage('Review the exhibit list', sid),
+        makeAssistantMessage('Reading the first exhibits now', sid),
+        makeNotice('SAMS: these entries changed.', sid, { producer: 'sams' }),
+        makeAssistantMessage('Continuing with the remaining exhibits', sid),
+      ]);
+      expect(turns).toHaveLength(1);
+      expect(turns[0].userMessage).toBe('Review the exhibit list');
+      expect(turns[0].assistantProse).toEqual([
+        'Reading the first exhibits now',
+        'Continuing with the remaining exhibits',
+      ]);
+    });
+
+    test('agent identity comes from the user message, not a later notice', async () => {
+      seedEntries(db, GOLDEN_ENTRIES.slice(0, 3));
+      // A notice carrying an excluded agent: the marker, not the agent field, decides.
+      const marked = await handler.handleTransform({}, makeOutput([
+        makeUserMessage('Prepare the exhibit list for trial', 'ses_n_agent'),
+        makeNotice('ICM: context at 41%', 'ses_n_agent', { agent: 'associate-fresh' }),
+      ]));
+      expect(marked.messages[0].info.agent).toBe('sams');
+
+      // Control: the same record unmarked is the latest user message, so the session is excluded.
+      const unmarked = await handler.handleTransform({}, makeOutput([
+        makeUserMessage('Prepare the exhibit list for trial', 'ses_n_agent_ctl'),
+        makeNotice('ICM: context at 41%', 'ses_n_agent_ctl', { agent: 'associate-fresh', marked: false }),
+      ]));
+      expect(unmarked.messages.some(m => m.info.agent === 'sams')).toBe(false);
+    });
+  });
+
   // ─── Error Resilience ─────────────────────────────────
 
   describe('error resilience', () => {

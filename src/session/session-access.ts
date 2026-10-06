@@ -139,7 +139,9 @@ export function resolveOpenCodeProjectId(
  * BEFORE the prompt loop runs (prompt.ts createUserMessage), so by the time any transform
  * fires the agent name is queryable here even when the in-memory session tree still holds
  * the 'unknown'/'primary' placeholder (Defect B). Mirrors the json_extract pattern used by
- * sessionList/sessionInfo. Skips SAMS's own injected blocks (agent = 'sams').
+ * sessionList/sessionInfo. Skips SAMS's own injected blocks (agent = 'sams') and, CP-stm-078
+ * §4.9, stored notices of any producer (`$.notice` set): a notice copies the latest user
+ * message's agent, but it is not a user message.
  *
  * @param sessionDb - Read-only OpenCode session database connection
  * @param sessionId - OpenCode session id
@@ -158,6 +160,7 @@ export function getLatestUserAgent(
         AND json_extract(data, '$.agent') IS NOT NULL
         AND json_extract(data, '$.agent') != ''
         AND json_extract(data, '$.agent') != 'sams'
+        AND json_extract(data, '$.notice') IS NULL
       ORDER BY time_created DESC, id DESC
       LIMIT 1
     `).get(sessionId);

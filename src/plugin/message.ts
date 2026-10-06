@@ -59,6 +59,7 @@ import {
   hasAdoptedLifecycleAuthority,
   readMigrationStatus,
 } from './lifecycle-authority.js';
+import { isAuthoredUserMessage, isUserWrittenTextPart } from '../session/notice-marker.js';
 
 /** CP-stm-076: per-process sequence that makes injection message IDs unique. */
 let injectionMessageSequence = 0;
@@ -445,15 +446,16 @@ export class MessageHandler {
    * message carrying `agent = <agent name>` before the prompt loop, so the real subagent
    * name is present on output.messages at the FIRST transform (fixing Defect B at the
    * inject/activate path). Iterates from the end; skips SAMS's own injected blocks
-   * (agent = 'sams', createInjectionMessage). Returns null when no qualifying user message
-   * exists — a should-never-happen tripwire in production (DD-1) that drives the
-   * fail-closed-for-subagents gate (DD-2).
+   * (agent = 'sams', createInjectionMessage) and, CP-stm-078 §4.9, stored notices of any
+   * producer. Returns null when no qualifying user message exists — a should-never-happen
+   * tripwire in production (DD-1) that drives the fail-closed-for-subagents gate (DD-2).
    */
   private resolveAgentName(messages: OpenCodeMessage[]): string | null {
     for (let i = messages.length - 1; i >= 0; i--) {
       const info = messages[i]?.info;
-      if (info?.role === 'user' && info.agent && info.agent !== 'sams') {
-        return info.agent;
+      const agent = info?.agent;
+      if (isAuthoredUserMessage(info) && agent) {
+        return agent;
       }
     }
     return null;
@@ -862,33 +864,42 @@ export class MessageHandler {
   // needsReInjection — REMOVED (CP-035)
 
   /**
-   * Extract the latest user prompt from the message array.
-   * Checks msg.info.role === 'user' and extracts text from parts.
+   * The selection prompt: the latest user-written text (CP-stm-078 §4.9). Scans back over
+   * authored user messages — not stored notices, not SAMS's own messages — and returns the
+   * text of the first one that has user-written parts (non-synthetic, non-ignored), so a
+   * notice, a synthetic Task return or a compaction continuation never ranks state.
    */
   extractLatestUserPrompt(messages: OpenCodeMessage[]): string | undefined {
     for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i]?.info?.role === 'user') {
-        return this.getMessageText(messages[i]) ?? undefined;
-      }
+      const msg = messages[i];
+      if (!isAuthoredUserMessage(msg?.info)) continue;
+      const text = this.getUserWrittenText(msg);
+      if (text) return text;
     }
     return undefined;
   }
 
-  /** Find the latest user message (checks msg.info.role) */
+  /**
+   * Find the latest user message for activation. Skips stored notices and SAMS's own
+   * messages (CP-stm-078 §4.9).
+   */
   findLatestUserMessage(messages: OpenCodeMessage[]): OpenCodeMessage | null {
     for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i]?.info?.role === 'user') {
+      if (isAuthoredUserMessage(messages[i]?.info)) {
         return messages[i];
       }
     }
     return null;
   }
 
-  /** Get recent user message texts for activation sliding window (legacy) */
+  /**
+   * Get recent user message texts for activation sliding window (legacy). Stored notices and
+   * SAMS's own messages are not user messages here (CP-stm-078 §4.9).
+   */
   getRecentUserMessages(messages: OpenCodeMessage[]): string[] {
     const userMessages: string[] = [];
     for (const msg of messages) {
-      if (msg?.info?.role === 'user') {
+      if (isAuthoredUserMessage(msg?.info)) {
         const text = this.getMessageText(msg);
         if (text) {
           userMessages.push(text);
@@ -904,6 +915,8 @@ export class MessageHandler {
    * until the next user message. Returns the last ACTIVATION_KEYWORD_WINDOW turns.
    *
    * CP-022.03: Uses msg.info.role, iterates msg.parts for text/tool extraction.
+   * CP-stm-078 §4.9: a stored notice or a SAMS message neither starts a turn nor joins one;
+   * replies after a notice stay in the turn of the user message they answer.
    */
   getRecentTurns(messages: OpenCodeMessage[]): Turn[] {
     const turns: Turn[] = [];
@@ -913,6 +926,7 @@ export class MessageHandler {
       const role = msg?.info?.role;
 
       if (role === 'user') {
+        if (!isAuthoredUserMessage(msg.info)) continue;
         if (currentTurn) turns.push(currentTurn);
         const text = this.getMessageText(msg) ?? '';
         currentTurn = {
@@ -1012,6 +1026,20 @@ export class MessageHandler {
       .filter(part => part.type === 'text' && 'text' in part && (part as any).text)
       .map(part => (part as any).text as string);
 
+    if (textParts.length === 0) return null;
+    return textParts.join('\n');
+  }
+
+  /**
+   * CP-stm-078 §4.9: text a person or agent wrote — non-synthetic, non-ignored text parts,
+   * joined. Null when the message has none.
+   */
+  getUserWrittenText(msg: OpenCodeMessage): string | null {
+    const parts = msg?.parts;
+    if (!parts || !Array.isArray(parts)) return null;
+    const textParts = parts
+      .filter(part => isUserWrittenTextPart(part))
+      .map(part => (part as { text: string }).text);
     if (textParts.length === 0) return null;
     return textParts.join('\n');
   }
