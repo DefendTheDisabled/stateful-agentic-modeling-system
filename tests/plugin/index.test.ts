@@ -34,7 +34,7 @@ import {
   clearAllSamsRuntimeReadiness,
   isSamsRuntimeReady,
 } from '../../src/plugin/runtime-readiness.js';
-import { initializeTestPlugin } from '../fixtures/plugin-test-helpers.js';
+import { initializeTestPlugin, invokeTestSamsPlugin } from '../fixtures/plugin-test-helpers.js';
 
 // ─── Test Helpers ────────────────────────────────────────────
 
@@ -852,5 +852,60 @@ describe('CP-stm-077 — host signal recording', () => {
     expect(recordHostSignal(state, { type: 'message.removed', properties: { sessionID: 'ses_off' } })).toBe(false);
     expect(sessionManager.takeCompactionRequest('ses_off')).toBe(false);
     expect(sessionManager.peekPendingSignals('ses_off')).toEqual({ compactionRefresh: false, historyRemoval: false });
+  });
+});
+
+/**
+ * CP-stm-077 audit (SHOULD-1): the tests above call the recording functions directly. These drive
+ * the hooks samsPlugin actually registers, with OpenCode's payload shapes — the bus forwarder's
+ * `{ event: { type, properties } }` and the compacting trigger's `{ sessionID }` — so a wiring
+ * defect (dropped call, wrong argument, reordered early return) fails here.
+ */
+describe('CP-stm-077 — registered hooks record host signals', () => {
+  let tempDir = '';
+
+  afterEach(() => {
+    shutdownPlugin();
+    if (tempDir) removeTempDir(tempDir);
+    tempDir = '';
+  });
+
+  async function pluginHooks() {
+    tempDir = createTempDir('cp077-hooks');
+    const hooks = await invokeTestSamsPlugin({
+      client: null as unknown,
+      project: null as unknown,
+      directory: tempDir,
+      worktree: tempDir,
+      serverUrl: new URL('http://localhost:3000'),
+      $: null as unknown,
+    } as Parameters<typeof invokeTestSamsPlugin>[0]);
+    const state = getPluginState();
+    expect(state).not.toBeNull();
+    return { hooks: hooks as Record<string, (...args: any[]) => Promise<void>>, sessionManager: state!.sessionManager };
+  }
+
+  test('event hook: session.compacted, message.removed and message.part.removed reach the pending-signal map', async () => {
+    const { hooks, sessionManager } = await pluginHooks();
+    await hooks.event({ event: { type: 'session.compacted', properties: { sessionID: 'ses_c' } } });
+    await hooks.event({ event: { type: 'message.removed', properties: { sessionID: 'ses_m', messageID: 'msg_1' } } });
+    await hooks.event({ event: { type: 'message.part.removed', properties: { sessionID: 'ses_p', messageID: 'msg_2', partID: 'prt_1' } } });
+    expect(sessionManager.peekPendingSignals('ses_c')).toEqual({ compactionRefresh: true, historyRemoval: false });
+    expect(sessionManager.peekPendingSignals('ses_m')).toEqual({ compactionRefresh: false, historyRemoval: true });
+    expect(sessionManager.peekPendingSignals('ses_p')).toEqual({ compactionRefresh: false, historyRemoval: true });
+    expect(sessionManager.historyGeneration('ses_c')).toBe(1);
+    // Confusable control: an ordinary part update for the same session records nothing.
+    await hooks.event({ event: { type: 'message.part.updated', properties: { part: { sessionID: 'ses_u', type: 'text', text: 'x' } } } });
+    expect(sessionManager.peekPendingSignals('ses_u')).toEqual({ compactionRefresh: false, historyRemoval: false });
+  });
+
+  test('compacting hook marks the next transform as the summarizing request, once', async () => {
+    const { hooks, sessionManager } = await pluginHooks();
+    await hooks['experimental.session.compacting']({ sessionID: 'ses_r' }, { context: [], prompt: undefined });
+    expect(sessionManager.peekPendingSignals('ses_r')).toEqual({ compactionRefresh: false, historyRemoval: false });
+    expect(sessionManager.takeCompactionRequest('ses_r')).toBe(true);
+    expect(sessionManager.takeCompactionRequest('ses_r')).toBe(false);
+    // Control: a session the hook was not called for is not marked.
+    expect(sessionManager.takeCompactionRequest('ses_other')).toBe(false);
   });
 });

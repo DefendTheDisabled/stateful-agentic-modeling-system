@@ -552,13 +552,15 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // "allow", adds a whole SAMS message to the request, as before. Previous pins ef740d72…
     // (SAMS cbf3b6a), 97741aae… (CP-stm-077, SAMS 8e56e32), 23234750… (CP-stm-078
     // readers, SAMS 3f7883a), ef1358d5… (CP-stm-078 notice host, SAMS 99fe621), ffc60c86…
-    // (CP-stm-078 DeepSeek review fixes, SAMS fe33ca4) and b3f57c64… (GPT-6.1 review fixes, SAMS
-    // e5277c6; re-pinned for the GPT-6.1 closure fixes: a removal or completed compaction recorded
-    // while SAMS awaits a selection or a store makes that result obsolete — not delivered, confirmed
-    // or acknowledged). CP-062's claim is unchanged: CP-062 itself did not edit this file.
+    // (CP-stm-078 DeepSeek review fixes, SAMS fe33ca4), b3f57c64… (GPT-6.1 review fixes, SAMS
+    // e5277c6) and d440ced8… (GPT-6.1 closure fixes, SAMS be72482: a removal or completed compaction
+    // recorded while SAMS awaits a selection or a store makes that result obsolete — not delivered,
+    // confirmed or acknowledged). Re-pinned for a comment-only correction from the CP-stm-077 audit
+    // (a tombstone no longer names the removed count heuristic). CP-062's claim is unchanged:
+    // CP-062 itself did not edit this file.
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('d440ced89f68cea252b412721b25845a17abf03ca1c573da64dd7ee5133c66b0');
+      .toBe('b907289fc0b7d686aa2c075e84bd2838754e21fadb73ccd9d4a4513b7b62bf59');
   });
 
   test('the registered hook set is frozen - none added', () => {

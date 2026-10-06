@@ -1549,7 +1549,7 @@ export class MessageHandler {
   }
 
   /**
-   * @deprecated CP-035: Replaced by event-based compaction detection + count heuristic.
+   * @deprecated CP-035: Replaced by event-based compaction detection (CP-stm-077 removed the count heuristic).
    * Marker scanning was structurally broken — injections are ephemeral (never persisted
    * in OpenCode's session store), so markers are always absent, causing every turn to
    * route to handlePostCompaction and shredding the awareness gate.
