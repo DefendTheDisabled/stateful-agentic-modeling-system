@@ -477,8 +477,12 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // sidecar. Previous pin c90ce2fd… (baseline 0728e601, pre-CP-068). CP-062 itself still
     // introduces no migration; that claim is carried by the CP-062 module arms below, not by
     // this digest.
+    //
+    // Re-pinned by CP-stm-078 (§4.3), which added migration 13 `cp078_injection_log_carriers` —
+    // four nullable injection_log columns and two partial indexes, additive only, declared by
+    // named constant like 11 and 12. Previous pin e4fe0f6c….
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('e4fe0f6cd4ac4f88a52276e2aed39cf7732bcdfdd7ae61b19995fb8792f63846');
+      .toBe('4b144d3d341ffe1425622c2f09c856697f23c7ac73cbbdca74ca9e534394cc61');
     // NOTE ON WHAT THIS REGEX CAN AND CANNOT SEE — recorded because the arm's title is now
     // narrower than it sounds. `/version:\s*(\d+)/` matches NUMERIC LITERALS only. Both
     // CP-068 and CP-063 declare their slots as named constants (`version:
@@ -501,8 +505,12 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // 24d14b55… . The arm's title describes CP-062's claim, which is unchanged — CP-062 added
     // no table; CP-063 did, under its own authority. The "CP-062 added nothing" claim is
     // carried by the module-scoped arms below, which read only the files CP-062 created.
+    //
+    // Re-pinned by CP-stm-078 (§4.3): `applyInjectionLogCarrierSchema` and its two constants add
+    // four injection_log columns and two indexes, called by applySchema and by migration 13 so
+    // fresh and migrated DDL match. No table or trigger. Previous pin 862b49a4….
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('862b49a47294ce45abd7a7f8a601af42f9eb4757f2cb9f111a490aafacce2027');
+      .toBe('e00cbebe06afdd02638e4e4a8ac50ac942872c39708c8f7d9a31e699db725674');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {

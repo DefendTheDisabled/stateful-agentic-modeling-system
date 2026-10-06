@@ -15,6 +15,7 @@ import {
   SESSION_AGENTS_INDEX_DDL,
   SESSION_AGENTS_ROLE_CONSTRAINT_NAME,
   VECTOR_ATTRIBUTION_DDL,
+  applyInjectionLogCarrierSchema,
   toStoredDdl,
 } from './schema.js';
 import { setPageSize, loadExtensions } from './database.js';
@@ -71,6 +72,22 @@ export const CP063_MIGRATION_VERSION = 12;
 
 /** Name stamped in `schema_migrations` for the CP-063 attribution migration. */
 export const CP063_MIGRATION_NAME = 'cp063_vector_attribution';
+
+// ─── CP-stm-078 constants ─────────────────────────────────────────────────────
+
+/**
+ * Version of the CP-stm-078 `injection_log` carrier-columns migration (§4.3).
+ *
+ * Allocated from the manifest on the CP-068/CP-063 rule: the CP fixes no version, the
+ * implementer takes the next free slot. The shipped array ends at v12
+ * (`cp063_vector_attribution`), so this is 13. A LITERAL, never computed from array position:
+ * once stamped the version is immutable. The manifest test asserts it is exactly one past the
+ * previous migration and claimed once.
+ */
+export const CP078_MIGRATION_VERSION = 13;
+
+/** Name stamped in `schema_migrations` for the CP-stm-078 migration. */
+export const CP078_MIGRATION_NAME = 'cp078_injection_log_carriers';
 
 /** The role value CP-068 retires. */
 const CP068_LEGACY_ROLE = 'principal-partner';
@@ -724,6 +741,24 @@ const MIGRATIONS: Migration[] = [
       // makes this a no-op there, exactly as migration 8 does for effective_config_snapshot.
       // Both paths consume the SAME constant, so fresh and migrated cannot diverge.
       db.exec(VECTOR_ATTRIBUTION_DDL);
+    },
+  },
+  {
+    version: CP078_MIGRATION_VERSION,
+    name: CP078_MIGRATION_NAME,
+    apply: (db: Database) => {
+      // CP-stm-078 §4.3: four nullable injection_log columns and two partial indexes.
+      //
+      // ADDITIVE ONLY. `ALTER TABLE … ADD COLUMN` with no default writes no row and rewrites
+      // no row; every existing delivery keeps NULL in all four, which is exactly "a row written
+      // before this change — keeps today's meaning". No backfill: a migration cannot know what
+      // carried an earlier delivery.
+      //
+      // Fresh databases get the same columns from applySchema, which calls this same function
+      // after CORE_DDL, so this is a no-op there and fresh and migrated stored DDL are identical
+      // (SQLite appends added columns to the stored CREATE text; writing them into CORE_DDL's
+      // CREATE would have made the two differ).
+      applyInjectionLogCarrierSchema(db);
     },
   },
 ];

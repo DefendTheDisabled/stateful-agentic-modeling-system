@@ -179,6 +179,62 @@ export const VECTOR_ATTRIBUTION_DDL = `CREATE TABLE IF NOT EXISTS vector_attribu
     CHECK (embedding_path IN ('scalar','batch'))
 ) STRICT, WITHOUT ROWID;`;
 
+/**
+ * CP-stm-078 §4.3 — what carried each delivery, and what it delivered.
+ *
+ * Four nullable `injection_log` columns, in this order:
+ *
+ * - `notice_key` — key of the stored SAMS notice that carried the delivery (`start:…`/`changes:…`);
+ * - `carrier_message_id` — for a `sams_search`/`sams_get_state` retrieval, the assistant message
+ *   whose tool call returned it;
+ * - `observed_revision` — fingerprint of the entry's body text, epistemic status and validity as
+ *   delivered (see `computeObservedRevision`);
+ * - `carrier_saved` — for a row with a key or carrier: 1 while that carrier exists anywhere in the
+ *   session's saved history, 0 once it does not. Null for rows with neither.
+ *
+ * A row with neither key nor carrier — a request-only delivery, or any row written before this
+ * change — keeps its earlier meaning. No backfill.
+ *
+ * ## Why a function and not CORE_DDL text
+ *
+ * SQLite persists `ALTER TABLE … ADD COLUMN` by appending `, name TYPE` to the stored CREATE text.
+ * Writing the columns into CORE_DDL's CREATE statement would therefore give a fresh database
+ * different stored DDL from a migrated one. Instead BOTH paths call
+ * {@link applyInjectionLogCarrierSchema}: `applySchema` after CORE_DDL (fresh databases and test
+ * fixtures) and migration 13 (existing databases). Fresh and migrated cannot diverge.
+ *
+ * The indexes are partial: every row written before this change, and every request-only row,
+ * has both columns NULL, so a full index would hold one entry per row for nothing. Lookups by
+ * `notice_key = ?` or `carrier_message_id = ?` imply the index predicate, so SQLite uses them.
+ */
+export const INJECTION_LOG_CARRIER_COLUMNS: readonly (readonly [name: string, type: 'TEXT' | 'INTEGER'])[] = [
+  ['notice_key', 'TEXT'],
+  ['carrier_message_id', 'TEXT'],
+  ['observed_revision', 'TEXT'],
+  ['carrier_saved', 'INTEGER'],
+];
+
+/** The two CP-stm-078 indexes, created after the columns exist. */
+export const INJECTION_LOG_CARRIER_INDEX_DDL: readonly string[] = [
+  `CREATE INDEX IF NOT EXISTS idx_injection_session_notice ON injection_log(session_id, notice_key) WHERE notice_key IS NOT NULL;`,
+  `CREATE INDEX IF NOT EXISTS idx_injection_session_carrier ON injection_log(session_id, carrier_message_id) WHERE carrier_message_id IS NOT NULL;`,
+];
+
+/**
+ * Add the CP-stm-078 carrier columns and indexes to `injection_log` if absent. Idempotent:
+ * existing columns are left as they are, and the indexes use IF NOT EXISTS. Adds nullable
+ * columns with no default, so no existing row is read or rewritten.
+ */
+export function applyInjectionLogCarrierSchema(db: Database): void {
+  const present = new Set(
+    db.query<{ name: string }, []>('PRAGMA table_info(injection_log)').all().map(c => c.name),
+  );
+  for (const [name, type] of INJECTION_LOG_CARRIER_COLUMNS) {
+    if (!present.has(name)) db.exec(`ALTER TABLE injection_log ADD COLUMN ${name} ${type}`);
+  }
+  for (const ddl of INJECTION_LOG_CARRIER_INDEX_DDL) db.exec(ddl);
+}
+
 const CORE_DDL = `
 -- Project metadata (runtime STATE only — CP-050: holds NO authoritative config)
 CREATE TABLE IF NOT EXISTS project_meta (
@@ -763,6 +819,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS session_content_fts USING fts5(
  */
 export function applySchema(db: Database): void {
   db.exec(CORE_DDL);
+  // CP-stm-078: the same function migration 13 calls, so fresh and migrated DDL are identical.
+  applyInjectionLogCarrierSchema(db);
 }
 
 /**
