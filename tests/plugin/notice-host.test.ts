@@ -2135,3 +2135,43 @@ describe('CP-stm-078 — contrasts named necessary by the closure check', () => 
     expect(oc.notices('ses_nofit', 'context')).toHaveLength(1);
   });
 });
+
+describe('CP-ocp-048 F1 — a native compaction whose kept tail starts at a stored notice', () => {
+  // F1 (host agent/cp048-chronology): a turn begins at the stored notices immediately before its
+  // user message, so `tail_start_id` can name SAMS's own admission start. The control is the
+  // pre-F1 shape, a tail starting at that turn's user message.
+  for (const atNotice of [true, false]) {
+    test(`tail starting at ${atNotice ? "the turn's admission start (F1)" : 'its user message (control)'}: the old start's rows are ${atNotice ? 'held' : 'not held'}; one fresh start; helpers unaffected`, async () => {
+      const sid = atNotice ? 'ses_f1_notice' : 'ses_f1_user';
+      const { handler, startKey, admittedId } = await startedSession(sid);
+      const firstStart = oc.notices(sid, 'context')[0];
+      expect(firstStart.key).toBe(startKey);
+      expect((await admit(handler, sid, 'Second question about the deadline')).notices).toHaveLength(0);
+      await prepare(handler, sid);
+      oc.assistant(sid, 'Answered.');
+
+      oc.compact(sid, { tailStartId: atNotice ? firstStart.id : admittedId });
+      sessionManager.markCompactionCompleted(sid);
+      const { before, output } = await prepare(handler, sid);
+      // What OpenCode sends: compaction, summary, then the kept tail from its first record.
+      expect(before[2].info.id).toBe(atNotice ? firstStart.id : admittedId);
+      expect(unchanged(before, output)).toBe(true);
+
+      const starts = oc.notices(sid, 'context');
+      expect(starts).toHaveLength(2); // one fresh start: a start in the kept tail does not cancel it
+      expect(oc.storeCalls.filter(c => c.kind === 'context' && c.sessionID === sid)).toHaveLength(1);
+      const oldRows = logRows(sid).filter(r => r.notice_key === startKey);
+      expect(oldRows.length).toBeGreaterThan(0);
+      expect(oldRows.every(r => r.still_in_context === (atNotice ? 1 : 0) && r.carrier_saved === 1)).toBe(true);
+      const freshRows = logRows(sid).filter(r => r.notice_key === starts[1].key);
+      expect(freshRows.length).toBeGreaterThan(0);
+      expect(freshRows.every(r => r.still_in_context === 1 && r.carrier_saved === 1)).toBe(true);
+
+      // Nothing further: no reselection, no notice, and the leading notice is not a user turn.
+      await prepare(handler, sid);
+      expect((await admit(handler, sid, 'Third question about tokens')).notices).toHaveLength(0);
+      await prepare(handler, sid);
+      expect(oc.notices(sid)).toHaveLength(2);
+    });
+  }
+});
