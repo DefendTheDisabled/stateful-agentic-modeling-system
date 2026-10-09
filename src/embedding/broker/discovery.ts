@@ -283,6 +283,9 @@ export type ProbeOutcome =
    * instance freed within five seconds is overload or a slow start, not a wedge.
    */
   | { readonly status: 'connect_timeout'; readonly detail: string }
+  /** Server possession proof succeeded, then the peer closed or our outbound write failed.
+   * A live-peer refusal, never evidence licensing destructive repair. */
+  | { readonly status: 'proven_peer_closed'; readonly detail: string }
   /** Answered, but failed the §4.4 possession proof, or violated the handshake schema. */
   | { readonly status: 'proof_failed'; readonly detail: string };
 
@@ -332,6 +335,8 @@ export type DiscoveryFailure =
    * construction: a saturated listener frees instances as its accept loop runs.
    */
   | { readonly status: 'endpoint_connect_timeout'; readonly detail: string }
+  /** Closed after server proof; retry on the next call, never repair within this one. */
+  | { readonly status: 'proven_peer_closed'; readonly detail: string }
   /** Answered but unproven, after the retry budget was spent. §4.11.3 may now classify it
    *  unresponsive — subject to that section's own final under-lock re-probe. */
   | { readonly status: 'unproven_peer'; readonly detail: string }
@@ -421,7 +426,9 @@ export async function discover(
     // or time out), so one re-read plus one reconnect is the proportionate answer; a client
     // that needs longer is inside `awaitStartedSupervisor`'s bounded poll, which treats a busy
     // peer as still coming up.
-    if (reconnectsUsed >= MAX_RECONNECTS_PER_CALL) {
+    // A post-proof refusal can last for the lifetime of another admitted connection.
+    // It shares the call's budget, but spends no reconnect merely to meet it again.
+    if (outcome.status === 'proven_peer_closed' || reconnectsUsed >= MAX_RECONNECTS_PER_CALL) {
       // **Every member is written out, and the `never` binding is why.** Through Rev 45 this
       // switch ended in a `default` that mapped everything left to `endpoint_unreachable` —
       // which is the most consequential classification in the file, since it is the one DD-10
@@ -430,6 +437,8 @@ export async function discover(
       // supervisor. `connect_timeout` is exactly such a member, so the shape is changed with
       // it rather than left for the next one to discover.
       switch (outcome.status) {
+        case 'proven_peer_closed':
+          return { status: 'proven_peer_closed', detail: outcome.detail, reconnectsUsed };
         case 'proof_failed':
           return { status: 'unproven_peer', detail: outcome.detail, reconnectsUsed };
         case 'busy':

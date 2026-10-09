@@ -189,8 +189,11 @@ export class FramedChannel {
     try {
       await writeFrame(this.sink, frame);
     } catch (e) {
-      this.fail(e);
-      throw e;
+      // Preserve outbound origin before onFatal settles a handshake. Incoming
+      // FrameReader failures never produce partial_write (CP-stm-079 C-A2).
+      const error = e instanceof FramingError ? e : new FramingError('partial_write', String(e));
+      this.fail(error);
+      throw error;
     }
   }
 
