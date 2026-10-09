@@ -65,7 +65,7 @@ import type { SamsConfig } from './config.js';
 import { createOpenCodeTools } from './tools.js';
 import { createWriteToolConfigHook } from './config-hook.js';
 import { installTemplates, logInstallResults, resolveOpenCodeConfigDir } from './installer.js';
-import { indexSessionPart, processSessionBatch, reconcileMissingSessionMessages, resolveOpenCodeProjectId, resolveOpenCodeDbPath, getLatestUserAgent } from '../session/index.js';
+import { indexSessionPart, processSessionBatch, reconcileMissingSessionMessages, resolveOpenCodeProjectId, resolveOpenCodeDbPath, getLatestUserAgent, getSessionParentStatus } from '../session/index.js';
 import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/indexer.js';
 import { backfillStateEntryEmbeddings } from '../lifecycle/state-entry-backfill.js';
 import { createLivenessState, probeSessionPipeline } from './liveness.js';
@@ -1182,11 +1182,18 @@ function computeSystemInstructions(
     if (latest) { agentName = latest; identified = true; }
   }
 
-  // Tree-node subagent signal for layer classification (unchanged from prior behavior).
+  // CP-stm-079 C-B3: tree first; cold classification uses OpenCode's authoritative parent.
   let sessionIsSubagent: boolean | undefined;
   if (sessionID) {
     const node = state.sessionManager.getSessionTree().get(sessionID);
     if (node) { sessionIsSubagent = node.parentSessionId != null; }
+    else {
+      const parentStatus = getSessionParentStatus(state.sessionDb, sessionID);
+      if (parentStatus === 'child') sessionIsSubagent = true;
+      else if (parentStatus === 'root') sessionIsSubagent = false;
+      else if (state.sessionManager.isSubagentSession(sessionID, state.db ?? undefined)) sessionIsSubagent = true;
+      // Unknown with no positive mirror stays undefined: the existing name heuristic.
+    }
   }
 
   // CP-051 DD-2: fail-closed for an UNIDENTIFIED subagent (tree + sessions.parent_session_id

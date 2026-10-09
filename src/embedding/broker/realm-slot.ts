@@ -1,0 +1,83 @@
+/** CP-stm-079 C-A1: one composition per JavaScript realm, across module reloads. */
+import { comparedCoresEqual, hasExactComparedCoreKeys, type ComparedCore } from './execution-profile.js';
+import type { BrokerComposition } from './production.js';
+
+const SLOT = Symbol.for('dtd.sams.embedding-broker');
+const realm = globalThis as unknown as Record<symbol, unknown>;
+
+export interface EmbeddingBrokerSlot {
+  readonly schema: 1;
+  readonly protocolVersion: string;
+  readonly runtimeDirectory: string;
+  readonly expectedProfile: ComparedCore;
+  readonly options: { readonly idleShutdownMs: number; readonly userAuthorizedGpu: boolean | undefined };
+  readonly composition: BrokerComposition;
+}
+
+export type BrokerSlotLookup =
+  | { readonly kind: 'empty' }
+  | { readonly kind: 'compatible'; readonly slot: EmbeddingBrokerSlot }
+  | { readonly kind: 'conflict'; readonly diagnostic: 'invalid_slot' | 'protocol_mismatch' | 'runtime_directory_mismatch' | 'expected_profile_mismatch' };
+
+function object(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Inspect own data fields, not getters or nominal classes from one module copy. */
+function dataFields(value: Record<string, unknown>, fields: readonly string[]): boolean {
+  return fields.every(field => {
+    const descriptor = Object.getOwnPropertyDescriptor(value, field);
+    return descriptor !== undefined && 'value' in descriptor;
+  });
+}
+
+function validSlot(value: unknown): value is EmbeddingBrokerSlot {
+  if (!object(value) || !dataFields(value, ['schema', 'protocolVersion', 'runtimeDirectory', 'expectedProfile', 'options', 'composition'])) return false;
+  if (value.schema !== 1 || typeof value.protocolVersion !== 'string' || typeof value.runtimeDirectory !== 'string') return false;
+  const profile = value.expectedProfile;
+  if (!object(profile) || !hasExactComparedCoreKeys(profile) || !dataFields(profile, Object.keys(profile))) return false;
+  const options = value.options;
+  if (!object(options) || !dataFields(options, ['idleShutdownMs', 'userAuthorizedGpu'])) return false;
+  if (typeof options.idleShutdownMs !== 'number' || !Number.isFinite(options.idleShutdownMs)) return false;
+  if (options.userAuthorizedGpu !== undefined && typeof options.userAuthorizedGpu !== 'boolean') return false;
+  const composition = value.composition;
+  if (!object(composition) || !dataFields(composition, ['providers', 'client', 'runtimeDirectory', 'binding'])) return false;
+  if (composition.runtimeDirectory !== value.runtimeDirectory || typeof composition.binding !== 'string') return false;
+  const client = composition.client;
+  if (!object(client) || typeof client.embed !== 'function' || typeof client.close !== 'function') return false;
+  const providers = composition.providers;
+  if (!object(providers) || !dataFields(providers, ['foreground', 'background'])) return false;
+  for (const provider of [providers.foreground, providers.background]) {
+    if (!object(provider) || typeof provider.embedQuery !== 'function' || typeof provider.embedDocument !== 'function'
+      || typeof provider.embedDocumentBatch !== 'function' || typeof provider.dimensions !== 'number' || typeof provider.modelId !== 'string') return false;
+  }
+  return true;
+}
+
+export function lookupEmbeddingBrokerSlot(protocolVersion: string, runtimeDirectory: string, expectedProfile: ComparedCore): BrokerSlotLookup {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(realm, SLOT);
+    if (descriptor === undefined) return { kind: 'empty' };
+    if (!('value' in descriptor)) return { kind: 'conflict', diagnostic: 'invalid_slot' };
+    const value: unknown = descriptor.value;
+    if (!validSlot(value)) return { kind: 'conflict', diagnostic: 'invalid_slot' };
+    if (value.protocolVersion !== protocolVersion) return { kind: 'conflict', diagnostic: 'protocol_mismatch' };
+    if (value.runtimeDirectory !== runtimeDirectory) return { kind: 'conflict', diagnostic: 'runtime_directory_mismatch' };
+    if (!comparedCoresEqual(value.expectedProfile, expectedProfile)) return { kind: 'conflict', diagnostic: 'expected_profile_mismatch' };
+    return { kind: 'compatible', slot: value };
+  } catch {
+    // Malformed getters/proxies/cyclic profiles are conflicts, never replacements or exceptions.
+    return { kind: 'conflict', diagnostic: 'invalid_slot' };
+  }
+}
+
+/** Synchronous first-composer installation. Nothing is installed on composition refusal. */
+export function installEmbeddingBrokerSlot(slot: EmbeddingBrokerSlot): void {
+  Object.defineProperty(realm, SLOT, { value: slot, writable: true, configurable: true });
+}
+
+/** Health reset does not retire this client. Tests must reset the separate ownership slot. */
+export function __resetEmbeddingBrokerSlotForTests(): void {
+  if (process.env.SAMS_TEST_PROCESS !== '1') return;
+  delete realm[SLOT];
+}

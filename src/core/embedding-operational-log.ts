@@ -84,6 +84,8 @@ export type EmbeddingAvailabilityTransition =
 
 /** Closed field set. Every member is an enum, an opaque identifier, or an integer. */
 export interface EmbeddingOperationalRecord {
+  /** Process that produced the transition; historical rows may predate this field. */
+  readonly pid: number;
   /** Transition timestamp, epoch ms. */
   readonly ts: number;
   readonly event: EmbeddingOperationalEvent;
@@ -208,6 +210,7 @@ function buildRecord(
   // spread of the input object: a spread would silently carry any extra key a
   // future caller attached, which is precisely the route that must not exist.
   const base = {
+    pid: process.pid,
     ts: seams.now(),
     event,
     reason: input.reason,

@@ -106,6 +106,14 @@ const PARTNER_PROMPTS = [
 const GENERIC_BODIES = ASSETS.map(asset => ({ name: asset.name, content: read(asset.source!) }));
 
 describe('CP-068 T-11 propagation manifest parity', () => {
+  test('CP-stm-079 T-B6: both source/staging runtime layers omit the runtime-addressed sentences', () => {
+    for (const asset of ASSETS.slice(0, 2)) {
+      expect(read(asset.source!)).not.toContain('Emit this normal');
+      expect(read(asset.staging!)).not.toContain('Emit this normal');
+      expect(readFileSync(asset.source!).equals(readFileSync(asset.staging!))).toBe(true);
+    }
+  });
+
   test('each asset exists at exactly the locations its C-18 row lists, and nowhere else', () => {
     for (const asset of ASSETS) {
       expect(existsSync(asset.source!)).toBe(true);

@@ -1,7 +1,5 @@
-<!-- Edited by: Principal-Opus 2026-10-05T23:48-05:00 — CP-stm-078: start state stored in OpenCode history; state-change notices. -->
+<!-- Edited by: Partner-GPT 2026-10-08T23:36-05:00 — CP-stm-079 C-B6: delete the runtime-addressed adoption sentence. -->
 ## SAMS — Stateful Agentic Modeling System
-
-Emit this normal SAMS layer only when runtime has dynamically verified exact `migration_status='adopted'` for the current project. If you instead receive lifecycle setup/diagnostic guidance, do not infer adoption from database, config, or file presence.
 
 Every instruction below to task state-manager applies only to non-state-manager agents. State-manager executes the corresponding governed operation directly and never self-tasks.
 

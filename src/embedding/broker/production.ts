@@ -117,6 +117,8 @@ import {
   type ProfileBinding,
 } from './execution-profile.js';
 import { createBrokerProviders, type BrokerProviderPair } from './provider.js';
+import { PROTOCOL_VERSION } from './protocol.js';
+import { installEmbeddingBrokerSlot, lookupEmbeddingBrokerSlot } from './realm-slot.js';
 
 /* ------------------------------------------------------------------------- */
 /* The worker's profile facts, restated                                       */
@@ -173,7 +175,7 @@ export type BrokerCompositionRefusal =
 
 export interface BrokerComposition {
   readonly providers: BrokerProviderPair;
-  /** Held so the caller can close the connection on plugin teardown. */
+  /** Realm-lifetime when shared: no plugin instance may close this connection on teardown. */
   readonly client: BrokerClient;
   /** `R`, for diagnosis: two instances deriving different values fork the singleton (§4.3). */
   readonly runtimeDirectory: string;
@@ -183,9 +185,12 @@ export interface BrokerComposition {
 
 export type BrokerCompositionResult =
   | { readonly ok: true; readonly composition: BrokerComposition }
-  | { readonly ok: false; readonly reason: BrokerCompositionRefusal };
+  | { readonly ok: false; readonly reason: BrokerCompositionRefusal }
+  | { readonly ok: false; readonly conflict: 'realm_composition_conflict'; readonly diagnostic: string };
 
 export interface ProductionBrokerOptions {
+  /** Share only on the default host path. Omitted/false preserves standalone test composition. */
+  readonly realmShared?: boolean;
   /** The provider the client expects, and the one an elected supervisor is started for. */
   readonly executionProvider: ExecutionProvider;
   /**
@@ -408,6 +413,25 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
   // "two models are resident and I cannot tell why" into a fact an operator can read.
   const runtime = resolveRuntimeDirectoryWithBranch();
 
+  // All semantic facts are reconstructed BEFORE the sharing gate, exactly as before.
+  // Do not follow across bindings here: reusing a client's semantics requires full equality.
+  if (options.realmShared) {
+    const slot = lookupEmbeddingBrokerSlot(PROTOCOL_VERSION, runtime.path, built.profile);
+    if (slot.kind === 'conflict') {
+      return { ok: false, conflict: 'realm_composition_conflict', diagnostic: slot.diagnostic };
+    }
+    if (slot.kind === 'compatible') {
+      if (slot.slot.options.idleShutdownMs !== options.idleShutdownMs
+        || slot.slot.options.userAuthorizedGpu !== options.userAuthorizedGpu) {
+        samsDebug.info('embedding-broker', 'realm policy differs — first composer retained', {
+          idleShutdownMs: slot.slot.options.idleShutdownMs,
+          userAuthorizedGpu: slot.slot.options.userAuthorizedGpu ?? false,
+        });
+      }
+      return { ok: true, composition: slot.slot.composition };
+    }
+  }
+
   const autoStart: AutoStartConfig = {
     supervisorEntry: join(import.meta.dir, 'supervisor-main.ts'),
     workerEntry: join(import.meta.dir, 'worker.ts'),
@@ -459,13 +483,19 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
     binding: formatProfileBinding(binding),
   });
 
-  return {
-    ok: true,
-    composition: {
-      providers: createBrokerProviders(client, availability, CORE_REALM_HOOKS),
-      client,
-      runtimeDirectory: runtime.path,
-      binding: formatProfileBinding(binding),
-    },
+  const composition: BrokerComposition = {
+    providers: createBrokerProviders(client, availability, CORE_REALM_HOOKS),
+    client,
+    runtimeDirectory: runtime.path,
+    binding: formatProfileBinding(binding),
   };
+  if (options.realmShared) {
+    installEmbeddingBrokerSlot({
+      schema: 1, protocolVersion: PROTOCOL_VERSION, runtimeDirectory: runtime.path,
+      expectedProfile: built.profile,
+      options: { idleShutdownMs: options.idleShutdownMs, userAuthorizedGpu: options.userAuthorizedGpu },
+      composition,
+    });
+  }
+  return { ok: true, composition };
 }

@@ -338,6 +338,8 @@ export type EmbeddingDevice = 'auto' | 'webgpu' | 'cuda' | 'dml' | 'cpu';
  * All methods are async — model inference returns Promise (HM-01-007).
  */
 export interface EmbeddingProvider {
+  /** CP-stm-079: local composition refusal; no realm mirror or health ownership. */
+  readonly localUnavailable?: { readonly reason: 'broker_composition_refused'; readonly detail: 'realm_composition_conflict' };
   /** Embed document text for indexing (prefix: search_document:) */
   embedDocument(text: string): Promise<Float32Array | null>;
   /** Embed query text for retrieval (prefix: search_query:) */
@@ -844,7 +846,7 @@ export type EmbeddingUnavailableReason =
  * `broker_may_recover` is CP-063 B3's third class, and it exists because the
  * *ending statement* is genuinely a third one: neither "replace this process"
  * nor "if the operation settles", but "when the separate embedding service
- * serves again". Reusing `may_self_clear` would have carried its frozen text's
+ * serves again". Reusing `may_self_clear` would have carried the toast's
  * false cause clause into a broker outage. D-7's composition-refusal reason
  * reuses `replace_realm` because replacing this host process is its truthful
  * ending condition.
@@ -861,7 +863,7 @@ export type EmbeddingRecoveryClass =
  * The prior form was `reason === 'terminal_device_loss' ? 'replace_realm' :
  * 'may_self_clear'`, in which *every* future reason silently became
  * `may_self_clear` — and therefore silently acquired the "may clear on its own
- * if the operation settles" instruction text. §7.2b requires replacing that
+ * if the operation settles" toast. §7.2b requires replacing that
  * binary conditional *"so a new reason cannot silently fall through to
  * `may_self_clear`"*.
  *
@@ -869,7 +871,7 @@ export type EmbeddingRecoveryClass =
  * to {@link EmbeddingUnavailableReason} without adding its case here is a
  * **compile error**, not a runtime surprise. The unreachable return is the
  * conservative class rather than a throw — this function is on the
- * system-instruction display path, where throwing would convert a degraded
+ * toast display path, where throwing would convert a degraded
  * condition into a broken turn, and `replace_realm` is the only class that
  * promises no self-recovery it cannot deliver.
  */

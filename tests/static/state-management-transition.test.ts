@@ -54,9 +54,9 @@ describe('CP-061 canonical state-management transition contract', () => {
     expect(renderedManagerLayers).not.toContain('Do not write state entries directly — task state-manager');
   });
 
-  test('system layers and onboarding state exact lifecycle and fresh-state boundaries truthfully', () => {
-    expect(read(paths.base)).toContain("only when runtime has dynamically verified exact `migration_status='adopted'`");
-    expect(read(paths.stateUpdateLayer)).toContain("only when runtime has dynamically verified exact `migration_status='adopted'`");
+  test('system layers do not address the runtime; onboarding keeps lifecycle and fresh-state boundaries', () => {
+    expect(read(paths.base)).not.toContain('Emit this normal');
+    expect(read(paths.stateUpdateLayer)).not.toContain('Emit this normal');
 
     const setup = read(paths.setup);
     expect(setup).not.toContain('SAMS is installed and active');

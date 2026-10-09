@@ -2410,6 +2410,7 @@ describe('CP-061 canonical-to-staging synchronization contract', () => {
       expect(existsSync(canonical)).toBe(true);
       expect(existsSync(staging)).toBe(true);
       expect(Buffer.compare(readFileSync(canonical), readFileSync(staging))).toBe(0);
+      if (layer === 'base' || layer === 'state-update') expect(read(canonical)).not.toContain('Emit this normal');
     }
 
     expect(fixture.managedAssetThreeLocationMap).toHaveLength(9);

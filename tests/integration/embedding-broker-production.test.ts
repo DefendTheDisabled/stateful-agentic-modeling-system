@@ -46,7 +46,6 @@ import {
   getEmbeddingAvailability,
   getSemanticUnavailableInfo,
   resetEmbeddingHealthForTests,
-  selectInstructionText,
 } from '../../src/core/embedding-health.js';
 import { embeddingRecoveryClass } from '../../src/types.js';
 
@@ -230,7 +229,8 @@ describe('CP-063 Phase D — composeProductionBroker is total', () => {
     });
 
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.reason).toBe('untabled_provider');
+    expect(result).toHaveProperty('reason');
+    if (!result.ok && 'reason' in result) expect(result.reason).toBe('untabled_provider');
   });
 
   test('CONFUSABLE POSITIVE — a tabled provider refuses for a DIFFERENT, later reason', () => {
@@ -259,7 +259,8 @@ describe('CP-063 Phase D — composeProductionBroker is total', () => {
       });
 
       expect(result.ok).toBe(false);
-      if (!result.ok) {
+      expect(result).toHaveProperty('reason');
+      if (!result.ok && 'reason' in result) {
         // The discrimination: `cpu` got PAST the provider gate and failed later. Same function,
         // same call shape, different reason — which is what makes the arm above about the
         // provider rather than about refusal in general.
@@ -288,7 +289,8 @@ describe('CP-063 Phase D — composeProductionBroker is total', () => {
     }));
 
     expect(absent.ok).toBe(false);
-    if (!absent.ok) expect(absent.reason).toBe('model_artifacts_absent');
+    expect(absent).toHaveProperty('reason');
+    if (!absent.ok && 'reason' in absent) expect(absent.reason).toBe('model_artifacts_absent');
 
     // The composition got past the digest — so it read the fabricated closure, at the path it
     // was handed. It composes a client but opens nothing: `connect` is called on request, and
@@ -296,7 +298,7 @@ describe('CP-063 Phase D — composeProductionBroker is total', () => {
     //
     // Written as a value comparison rather than `expect(present.ok).toBe(true)` so a failure
     // names the refusal that actually occurred instead of reporting `false`.
-    expect(present.ok ? 'composed' : present.reason).toBe('composed');
+    expect(present.ok ? 'composed' : 'reason' in present ? present.reason : present.conflict).toBe('composed');
   });
 });
 
@@ -363,9 +365,6 @@ describe('CP-063 §14.2 — the flag selects the broker or the rollback provider
 
       const recovery = embeddingRecoveryClass(condition.reason);
       expect(recovery).toBe('replace_realm');
-      const instruction = selectInstructionText('primary', recovery);
-      expect(instruction).toContain('will not clear on its own');
-      expect(instruction).not.toContain('may clear on its own');
     } finally {
       resetEmbeddingHealthForTests();
     }

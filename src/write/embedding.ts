@@ -466,6 +466,16 @@ export class UnavailableEmbeddingProvider implements EmbeddingProvider {
   }
 }
 
+/** A conflicting initialization owns no realm seam/mirror and cannot change another project's health. */
+export class LocalUnavailableEmbeddingProvider implements EmbeddingProvider {
+  readonly dimensions = EMBEDDING_DIMENSIONS;
+  readonly modelId = EMBEDDING_MODEL_ID;
+  readonly localUnavailable = { reason: 'broker_composition_refused', detail: 'realm_composition_conflict' } as const;
+  async embedDocument(_text: string): Promise<null> { return null; }
+  async embedQuery(_text: string): Promise<null> { return null; }
+  async embedDocumentBatch(texts: string[]): Promise<null[]> { return texts.map(() => null); }
+}
+
 /**
  * The broker's slice of `SamsConfig`, restated structurally.
  *
@@ -552,6 +562,7 @@ export function createEmbeddingProvider(
   }
 
   const result = composeProductionBroker({
+    realmShared: overrides === undefined,
     executionProvider: config.embedding_broker_execution_provider,
     idleShutdownMs: config.embedding_broker_idle_shutdown_ms,
     // Spread rather than named field-by-field: `overrides` is a `Pick` of the very type being
@@ -561,6 +572,13 @@ export function createEmbeddingProvider(
   });
 
   if (!result.ok) {
+    if ('conflict' in result) {
+      samsDebug.info('embedding', 'local broker composition conflict — realm client retained', {
+        reason: result.conflict, diagnostic: result.diagnostic,
+      });
+      const local = new LocalUnavailableEmbeddingProvider();
+      return { foreground: local, background: local };
+    }
     // DD-09: degrade, never substitute the local model. The reason is recorded so the two
     // no-vector states — refused composition and a broker that is simply down — stay
     // distinguishable in diagnosis rather than only in outcome.

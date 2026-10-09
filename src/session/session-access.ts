@@ -104,6 +104,20 @@ export function openSessionDb(): Database | null {
   }
 }
 
+/** CP-stm-079 C-B3: OpenCode is the authority; absence/error never means root. */
+export function getSessionParentStatus(sessionDb: Database | null, sessionId: string): 'child' | 'root' | 'unknown' {
+  if (sessionDb === null) return 'unknown';
+  try {
+    const row = sessionDb.query<{ parent_id: string | null }, [string]>(
+      'SELECT parent_id FROM session WHERE id = ?',
+    ).get(sessionId);
+    if (!row) return 'unknown';
+    return row.parent_id === null ? 'root' : 'child';
+  } catch {
+    return 'unknown';
+  }
+}
+
 // ─── Project Scoping ───────────────────────────────────────────
 
 /**

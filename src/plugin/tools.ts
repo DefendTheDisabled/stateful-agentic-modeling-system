@@ -40,7 +40,7 @@ import { getSemanticUnavailableInfo } from '../core/embedding-health.js';
  * CP-062 C-10 / §6.13 — attach the additive `semantic_unavailable` key.
  *
  * A LOCAL-HEALTH annotation, not per-call forensics. It is sourced from the
- * §6.12 condition ALONE and is never inferred from a result count, an empty
+ * §6.12 realm condition, or a provider's local composition refusal, never inferred from a result count, an empty
  * result, or an execution path (§11.3 item 37).
  *
  * Applied at the tool boundary deliberately: every early return inside
@@ -53,12 +53,16 @@ import { getSemanticUnavailableInfo } from '../core/embedding-health.js';
  * portion of merged local+remote output; the field makes no claim about remote
  * FTS-only rows. Absent whenever the condition does not hold.
  */
-function withSemanticUnavailable<T extends object>(result: T): T {
-  const info = getSemanticUnavailableInfo();
-  return info === undefined ? result : { ...result, semantic_unavailable: info };
+function withSemanticUnavailable<T extends object>(result: T, provider: EmbeddingProvider | null): T | { results: T; semantic_unavailable: SemanticUnavailableInfo } {
+  const info = getSemanticUnavailableInfo() ?? (provider?.localUnavailable
+    ? { reason: 'broker_composition_refused' as const, scope: 'local_project' as const }
+    : undefined);
+  if (info === undefined) return result;
+  return Array.isArray(result) ? { results: result, semantic_unavailable: info } : { ...result, semantic_unavailable: info };
 }
 import type {
   EmbeddingProvider,
+  SemanticUnavailableInfo,
   SessionContext,
   WriteInput,
   UpdateInput,
@@ -964,7 +968,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           };
         });
         logMode3Retrievals(deps.db, returned, ctx.sessionID, deps.federationDb, undefined, ctx.messageID);  // CP-029.07; CP-stm-078 carrier
-        return JSON.stringify(withSemanticUnavailable(result));
+        return JSON.stringify(withSemanticUnavailable(result, deps.embeddingProvider));
       } catch (e: unknown) {
         samsDebug.warn('tools', 'sams_search failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
@@ -1025,7 +1029,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           deps.federationDb,
           deps.resolvedConfig,  // CP-050 (1e): file_search_max_results authority
         );
-        return JSON.stringify(withSemanticUnavailable(result));
+        return JSON.stringify(withSemanticUnavailable(result, deps.embeddingProvider));
       } catch (e: unknown) {
         samsDebug.warn('tools', 'file_search failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
@@ -1159,13 +1163,13 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
 
         // CP-037: Notice when session_id given but no indexed content found
         if (params.session_id && results.length === 0) {
-          return JSON.stringify(annotateStale(deps.sessionPipeline, {
+          return JSON.stringify(annotateStale(deps.sessionPipeline, withSemanticUnavailable({
             results: [],
             notice: `No indexed content found for session ${params.session_id}. The session may exist but its content has not been indexed yet.`,
-          }));
+          }, deps.embeddingProvider)));
         }
 
-        return JSON.stringify(annotateStale(deps.sessionPipeline, results));
+        return JSON.stringify(annotateStale(deps.sessionPipeline, withSemanticUnavailable(results, deps.embeddingProvider)));
       } catch (e: unknown) {
         samsDebug.warn('tools', 'session_search failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
