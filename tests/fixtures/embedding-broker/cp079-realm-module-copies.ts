@@ -7,7 +7,9 @@ import { EMBEDDING_MODEL_ID } from '../../../src/constants.js';
 import { resolveModelsRoot } from '../../../src/embedding/broker/constants.js';
 import { bindingForProvider, modelClosureFor } from '../../../src/embedding/broker/execution-profile.js';
 
-if (process.env.SAMS_TEST_PROCESS !== '1' || !process.env.SAMS_TEST_ISOLATION_ROOT) throw new Error('isolated fixture only');
+// Read/check only; never mutate the supervisor's protected isolation envelope.
+const isolationRoot = process.env.SAMS_TEST_ISOLATION_ROOT;
+if (process.env.SAMS_TEST_PROCESS !== '1' || isolationRoot === undefined || isolationRoot === '') throw new Error('isolated fixture only');
 const cache = resolveModelsRoot();
 for (const relative of [...modelClosureFor(bindingForProvider('cpu')!), 'tokenizer.json', 'tokenizer_config.json']) {
   const absolute = join(cache, ...EMBEDDING_MODEL_ID.split('/'), ...relative.split('/'));
@@ -18,7 +20,7 @@ for (const relative of [...modelClosureFor(bindingForProvider('cpu')!), 'tokeniz
 // the independent-module premise real, including realm-slot itself and every
 // local dependency. Both source trees are byte copies; no candidate file is written.
 const original = resolve(import.meta.dir, '../../..');
-const roots = ['module-a', 'module-b'].map(name => join(process.env.SAMS_TEST_ISOLATION_ROOT!, name));
+const roots = ['module-a', 'module-b'].map(name => join(isolationRoot, name));
 for (const root of roots) {
   cpSync(join(original, 'src'), join(root, 'src'), { recursive: true, filter: source => !basename(source).startsWith('.env') });
   // Host profile reconstruction reads ONLY these version manifests. No native

@@ -8,7 +8,8 @@ import { resolveModelsRoot } from '../../../src/embedding/broker/constants.js';
 import { bindingForProvider, modelClosureFor } from '../../../src/embedding/broker/execution-profile.js';
 import { createEmbeddingProvider, LocalUnavailableEmbeddingProvider } from '../../../src/write/embedding.js';
 
-if (process.env.SAMS_TEST_PROCESS !== '1' || !process.env.SAMS_TEST_ISOLATION_ROOT) throw new Error('isolated fixture only');
+const isolationRoot = process.env.SAMS_TEST_ISOLATION_ROOT;
+if (process.env.SAMS_TEST_PROCESS !== '1' || isolationRoot === undefined || isolationRoot === '') throw new Error('isolated fixture only');
 const cache = resolveModelsRoot();
 const artifactBase = join(cache, ...EMBEDDING_MODEL_ID.split('/'));
 for (const relative of [...modelClosureFor(bindingForProvider('cpu')!), 'tokenizer.json', 'tokenizer_config.json']) {
