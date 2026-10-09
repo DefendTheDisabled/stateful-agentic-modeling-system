@@ -8,6 +8,7 @@ import { handleSystemTransform, resolveSystemInstructions, type SAMSPluginState 
 import { SessionManager } from '../../src/plugin/session.js';
 import { clearAllSamsRuntimeReadiness, isSamsRuntimeReady } from '../../src/plugin/runtime-readiness.js';
 import { getSessionParentStatus } from '../../src/session/session-access.js';
+import { getState } from '../../src/read/tools.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { createOpenCodeTestDb } from '../session/session-test-helpers.js';
 
@@ -49,8 +50,8 @@ function status(value: string | null): void {
   else db.query("INSERT OR REPLACE INTO project_meta (key, value) VALUES ('migration_status', ?)").run(value);
 }
 function pending(id = 'cp079-project:1'): void {
-  db.query(`INSERT INTO state_entries (entry_id, type, title, content, actor_type, estimated_tokens, metadata)
-    VALUES (?, 'working_model', 'Pending title', 'Source', 'agent', 9000, '{"compact_summary_source":"extractive"}')`).run(id);
+  db.query(`INSERT INTO state_entries (entry_id, type, title, content, actor_type, estimated_tokens, compact_summary, metadata)
+    VALUES (?, 'working_model', 'Pending title', 'Source', 'agent', 9000, 'Extractive placeholder summary', '{"compact_summary_source":"extractive"}')`).run(id);
 }
 function summarized(id = 'cp079-project:1'): void {
   db.query(`UPDATE state_entries SET compact_summary = 'Agent summary', metadata = '{"compact_summary_source":"agent_generated"}' WHERE entry_id = ?`).run(id);
@@ -197,11 +198,13 @@ describe('CP-stm-079 T-B5 — captured bytes, live lifecycle sample', () => {
 });
 
 describe('CP-stm-079 T-B2 — pending summaries are part of the snapshot', () => {
+  // Independent literal: the production text must match the Principal's B2 ruling,
+  // not an exported constant that a regression could change along with the test.
+  const pendingInstruction = 'At the start of this session, the following entries needed concise summaries. Read each via `sams_get_state`; skip any that has been invalidated or superseded, or whose `metadata.compact_summary_source` is no longer `extractive` (another session has already summarized it). Otherwise generate a summary capturing the key point, and write via `sams_update` with the `compact_summary` parameter.';
   test('table remains byte-identical after summary write; new session and no-ID builds see current rows', () => {
     pending(); const h = handler();
     const first = h.getInstructions('state-manager', true, 'sm1');
-    expect(first).toContain('At the start of this session, the following entries needed concise summaries.');
-    expect(first).toContain('skip any that already has a `compact_summary` or is no longer current.');
+    expect(first).toContain(pendingInstruction);
     expect(first).toContain('cp079-project:1'); expect(backlogReads).toBe(1);
     summarized();
     expect(h.getInstructions('state-manager', true, 'sm1')).toBe(first); expect(backlogReads).toBe(1);
@@ -211,6 +214,33 @@ describe('CP-stm-079 T-B2 — pending summaries are part of the snapshot', () =>
     expect(noId).toContain('cp079-project:2');
     summarized('cp079-project:2');
     expect(h.getInstructions('state-manager', true)).not.toBe(noId);
+  });
+  test('T-B2 populated extractive summaries stay actionable; get-state exposes the parsed source', () => {
+    pending();
+    // The same read function used by sams_get_state, followed by the tool's JSON
+    // serialization: metadata must reach the agent as a field, not raw JSON text.
+    const result = JSON.parse(JSON.stringify(getState(db, { entry_ids: ['cp079-project:1'] })));
+    expect(result.entries).toHaveLength(1);
+    const entry = result.entries[0];
+    expect(entry.compact_summary).toBe('Extractive placeholder summary');
+    expect(typeof entry.metadata).toBe('object');
+    expect(entry.metadata.compact_summary_source).toBe('extractive');
+    expect(entry.invalid_at).toBeNull();
+
+    const text = handler().getInstructions('state-manager', true, 'populated') ?? '';
+    const acceptsActionableRow = (candidate: string): boolean =>
+      candidate.includes(pendingInstruction) && candidate.includes('| cp079-project:1 | 9000 | Pending title |');
+    expect(acceptsActionableRow(text)).toBe(true);
+
+    // Confusable negative: SAME populated row/table/session, only the old skip
+    // sentence restored. Presence-based skipping would abandon this pending row.
+    const oldInstruction = 'At the start of this session, the following entries needed concise summaries. Read each via `sams_get_state`; skip any that already has a `compact_summary` or is no longer current. Otherwise generate a summary capturing the key point, and write via `sams_update` with the `compact_summary` parameter.';
+    const oldText = text.replace(pendingInstruction, oldInstruction);
+    expect(oldText).not.toBe(text);
+    expect(oldText).toContain('## Pending compact_summary Generation');
+    expect(oldText).toContain('| cp079-project:1 | 9000 | Pending title |');
+    expect(oldText).toContain("If you don't complete all entries, the remaining will be presented to the next state-manager session.");
+    expect(acceptsActionableRow(oldText)).toBe(false);
   });
   test('query failure and no rows capture absence; non-state-manager never queries the table', () => {
     pending(); const h = handler(); backlogFailure = true;

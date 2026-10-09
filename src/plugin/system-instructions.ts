@@ -488,8 +488,8 @@ export class SystemInstructionHandler {
           instructions += '\n\n' +
             `## Pending compact_summary Generation\n\n` +
             `At the start of this session, the following entries needed concise summaries. Read each via \`sams_get_state\`; ` +
-            `skip any that already has a \`compact_summary\` or is no longer current. Otherwise generate a summary capturing the key point, ` +
-            `and write via \`sams_update\` with the \`compact_summary\` parameter.\n\n` +
+            `skip any that has been invalidated or superseded, or whose \`metadata.compact_summary_source\` is no longer \`extractive\` (another session has already summarized it). ` +
+            `Otherwise generate a summary capturing the key point, and write via \`sams_update\` with the \`compact_summary\` parameter.\n\n` +
             `| entry_id | tokens | title |\n|----------|--------|-------|\n${rows}\n\n` +
             `If you don't complete all entries, the remaining will be presented to the next state-manager session.`;
         }
