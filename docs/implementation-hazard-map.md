@@ -1,5 +1,6 @@
 # SAMS v0.21.1 — Implementation Hazard Map
 Author: Principal-Partner 2026-03-13
+Edited by: Associate-Opus 2026-10-10T00:48-05:00 — CP-stm-080 C8: HM-03-004 inverted to "no foundational bypass" on the true-cosine scale; HM-04-004 retired (no query template); HM-04-005 keyword-rule status (threshold and rule values pending Phase 2)
 
 ---
 
@@ -206,13 +207,13 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Right**: `sigmoid_gate(x) = 1.0 / (1.0 + EXP(-CONTENT_GATE_STEEPNESS * (x - CONTENT_GATE_CENTER)))` then `content_gate = MAX(sigmoid_gate(cosine_sim), floor)` with CENTER=0.35, STEEPNESS=12.0
 - **Why**: Linear content_gate produced a 22% score difference between 0.45 and 0.55 cosine similarity — disproportionate for a signal that noisy. Sigmoid treats it as a relevance gate with smooth transitions.
 
-### HM-03-004: Foundational entries bypass search-path gatekeeper
+### HM-03-004: No foundational bypass of the search-path gatekeeper
 - **Spec**: §5.2 Step 5, §6.2
-- **Discovered**: CP-002.04 / Assessment 2
-- **Trap**: Applying the relevance gatekeeper to foundational entries on the search path
-- **Wrong**: `IF semantic_sim < 0.25 AND keyword_match = 0 AND trigger_match = 0: EXCLUDE` — excludes foundational entries
-- **Right**: `IF semantic_sim < 0.25 AND keyword_match = 0 AND trigger_match = 0 AND foundational = 0: EXCLUDE` — foundational entries always pass
-- **Why**: Without this bypass, foundational entries are excluded by the gatekeeper BEFORE reaching the content_gate where their floor (0.40) would apply. The whole point of the foundational flag is defeated.
+- **Discovered**: CP-002.04 / Assessment 2 (bypass added); CP-030.04 (bypass removed from code); CP-stm-080 (this entry corrected)
+- **Trap**: Exempting foundational entries from the relevance gatekeeper on the search path
+- **Wrong**: `... AND foundational = 0: EXCLUDE` — lets foundational entries appear with unattenuated scores regardless of query relevance
+- **Right**: `IF (semantic_sim IS NULL OR semantic_sim < T) AND keyword_match = 0 AND trigger_match = 0: EXCLUDE` for every entry, foundational included; `semantic_sim` is the true cosine `1 − d²/2` from vec0's L2 distance, T = ⟦T⟧
+- **Why**: Search applies no content_gate, so nothing would attenuate a bypassed entry. The injection path has no gatekeeper at all: there the content_gate floor (0.40) attenuates foundational entries instead of excluding them.
 
 ### HM-03-005: Content gate foundational floor is 0.40, default floor is 0.10
 - **Spec**: §6.2 (Content Gating), Appendix B
@@ -314,13 +315,12 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Right**: (1) Strip FTS5 control characters: `*`, `"`, `'`, `^`, `(`, `)`, `[`, `]`. (2) Remove standalone operator keywords: AND, OR, NOT, NEAR (case-insensitive, word-boundary). (3) Split on whitespace, remove stop words, join with OR.
 - **Why**: FTS5 parser crashes on mismatched quotes or reserved keywords in user text. Severity elevated from SHOULD to MUST in CP-006.08.
 
-### HM-04-004: HyDE template is simple string concatenation, zero-LLM
-- **Spec**: §5.2/§5.7
-- **Discovered**: CP-005.13 / Assessment 4
-- **Trap**: Implementing HyDE with LLM-generated hypothetical documents
-- **Wrong**: Calling an LLM to generate hypothetical matching content
-- **Right**: `hyde_text = "Relevant project state for query: " + query + ". Include decisions, constraints, working-model entries, observations, and todos that directly answer the request."` — template concatenation, no LLM
-- **Why**: Phase 1 HyDE is template-based. Single template for all query types. Phase 2 adds typed templates after calibration data is available.
+### HM-04-004: RETIRED by CP-stm-080 — no query template ("HyDE")
+- **Spec**: §5.2 step 2, §5.7
+- **Discovered**: CP-005.13 / Assessment 4 (template added); retired by CP-stm-080
+- **Status**: Retired. `sams_search` embeds the query as written with `embedQuery(query)`; the provider prepends the model's `search_query: ` prefix, which supplies the query/document asymmetry. The `query_expanded` output field is removed.
+- **Trap**: Reintroducing a fixed template or LLM expansion around the query before embedding
+- **Why**: The former fixed template (`"Relevant project state for query: " + query + ". Include decisions, ..."`) carried no query-specific content, pulled every query toward general overview entries and lifted unrelated queries into the similarity range of related ones (CP-stm-080 §2.4). Any reintroduction needs new evidence and a CP.
 
 ### HM-04-005: keyword_match is presence/absence, not a threshold
 - **Spec**: §5.2 Step 5, §6.2
@@ -329,6 +329,7 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Wrong**: `keyword_match = bm25_score > some_threshold`
 - **Right**: `keyword_match = 1` if the entry appeared in FTS5 MATCH results, `0` otherwise. Presence flag regardless of BM25 magnitude.
 - **Why**: The relevance gatekeeper condition `keyword_match = 0` means "not returned by FTS5 MATCH" — a binary test, not a score threshold.
+- **Status (CP-stm-080)**: Unchanged — the keyword rule stays K0, presence in the keyword list. ⟦C4-IF-SELECTED⟧
 
 ### HM-04-006: sams_rate_retrieval is state-manager ONLY
 - **Spec**: §2.5 (Tool Access Model), §5.1

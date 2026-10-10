@@ -1,5 +1,6 @@
 # SAMS v0.21.1 — Formula Concordance & Parameter Registry
 Author: Principal-Partner 2026-03-13
+Edited by: Associate-Opus 2026-10-10T00:48-05:00 — CP-stm-080 C8: relevance gatekeeper is search-only, on the true-cosine scale, with no foundational bypass (threshold value pending Phase 2)
 
 ## Purpose
 Single reference for every formula in SAMS, their canonical definitions, where they appear with different applications, and exact parameters. Resolves which definition is authoritative when the spec uses the same concept in multiple contexts.
@@ -227,7 +228,7 @@ Before implementing any formula, look it up here. The concordance shows the CANO
 | 2 | stored RS vs dynamic RS | `retrieval_strength` column on `state_entries` | Dynamically recomputed in `stability_calc` CTE | Scoring ALWAYS recomputes. Stored column is diagnostic cache only. Subject Halo uses dynamic RS. |
 | 3 | per-partition MMR vs global MMR | MMR within each budget partition | MMR across all candidates before partitioning | Per-partition is correct. Global MMR could remove phase entries as "redundant" vs general entries. |
 | 4 | access_count vs access_utility_sum | Simple increment counter on every access | Weighted sum: only incremented by `useful_score` via `sams_rate_retrieval` | `access_utility_sum` is used in scoring (norm_access_frequency). `access_count` is diagnostic only. |
-| 5 | content_gate vs relevance gatekeeper | Sigmoid gate on cosine sim → attenuation [0.10-1.0] (injection path) | Boolean exclude rule: `sim < 0.25 AND keyword_match = 0 AND trigger_match = 0` (both paths) | Content gate attenuates. Gatekeeper excludes. Foundational entries bypass gatekeeper but still get content_gate floor. |
+| 5 | content_gate vs relevance gatekeeper | Sigmoid gate on cosine sim → attenuation [0.10-1.0] (injection path only) | Boolean exclude rule (search path only): `(sim IS NULL OR sim < T) AND keyword_match = 0 AND trigger_match = 0`, where `sim` is the true cosine `1 − d²/2` from vec0's L2 distance and T = ⟦T⟧ | Content gate attenuates (injection). Gatekeeper excludes (search). No foundational bypass of the gatekeeper; the injection path has no gatekeeper, and foundational entries get the content_gate floor there. |
 | 7 | confidence vs epistemic_status | How certain: 0.0-1.0 continuous | What kind of claim: verified/asserted/hypothesis/disputed/eliminated/superseded | Orthogonal dimensions. High-confidence hypothesis ≠ medium-confidence verified fact. Both compound as multipliers. |
 | 8 | BM25 norm (search) vs fts5_rank_normalized (activation) | `tanh(-raw_bm25)` → [0, 1) | `1.0 / (1.0 + abs(fts_rank))` → (0, 1] | Different normalization functions for different contexts. Search: tanh. Activation: reciprocal. |
 | 9 | effective_confidence vs stored confidence | `0.95 × confidence + 0.025` (scoring time) | Raw `confidence` column (0.0-1.0) | Laplace smoothing applied at scoring time only, never stored. Bounds: [0.025, 0.975]. |
@@ -285,7 +286,7 @@ All parameters from Appendix B, grouped by the module that primarily uses them.
 | FTS5 weight: tags | 3.0 | §5.2 | MEDIUM | Curated classification |
 | FTS5 weight: triggers | 4.0 | §5.2 | MEDIUM | Explicit activation phrases |
 | Overfetch multiplier | 3× | §5.2 | LOW | Query 3× max_results per source |
-| Relevance gatekeeper threshold | 0.25 cosine | §5.2, §6.2 | HIGH | Below → exclude (non-foundational) |
+| Relevance gatekeeper threshold T | ⟦T⟧ true cosine | §5.2, §6.2 | HIGH | Search path only. True cosine `1 − d²/2` from vec0's L2 distance; below T (or not measured) → exclude unless keyword or trigger match; no foundational bypass (CP-stm-080) |
 | INDEX_TOKEN_BUDGET | 3000 | §5.5 | LOW | Available-state index cap |
 | Query timeout | 5000ms | §5.1 | LOW | sams_sql Layer 5 |
 | Max rows returned | 1000 | §5.1 | LOW | sams_sql Layer 5 |
