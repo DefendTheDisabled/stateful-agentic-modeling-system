@@ -24,6 +24,9 @@ import { computeObservedRevision } from '../../src/injection/revision.js';
 import { SqlSecurityError } from '../../src/errors.js';
 import type { SessionContext, SearchInput } from '../../src/types.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+import { createTestDb } from '../fixtures/test-helpers.js';
+import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { K_FTS, RELEVANCE_GATEKEEPER_THRESHOLD, STATE_CROSS_PROJECT_MULTIPLIER } from '../../src/constants.js';
 
 // ─── Test infrastructure ─────────────────────────────────────
 
@@ -1370,5 +1373,152 @@ describe('CP-070: transition maintenance resolves remote endpoints exactly', () 
         try { if (existsSync(dir)) rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
       }
     }
+  });
+});
+
+// Edited by: Assistant-Sonnet 2026-10-09T23:36-05:00 - CP-stm-080 integration-preservation arms, authored for Partner-GPT.
+const CP080_VEC_PROBE = createTestDb();
+const CP080_VEC_AVAILABLE = CP080_VEC_PROBE.vecAvailable;
+CP080_VEC_PROBE.db.close();
+const cp080VectorTest = test.skipIf(!CP080_VEC_AVAILABLE);
+if (!CP080_VEC_AVAILABLE) console.warn('[CP-stm-080] REPORTED SKIP: cross-project-read vector arms - sqlite-vec did not load');
+
+describe('CP-stm-080 Phase 1: local meaning results beside remote keyword results', () => {
+  const QUERY = 'screen gets darker automatically in the evening';
+  const HIGH_CONTENT = 'Night light dimming schedule for the monitor panel.';
+  const COSINE = { high: 0.96, mid: 0.8, low: 0.6 };
+  const LOCAL = { high: `${LOCAL_PROJECT_ID}:61`, mid: `${LOCAL_PROJECT_ID}:62`, low: `${LOCAL_PROJECT_ID}:63` };
+  const REMOTE = {
+    first: `${REMOTE_PROJECT_ID}:61`, second: `${REMOTE_PROJECT_ID}:62`,
+    fillers: [`${REMOTE_PROJECT_ID}:63`, `${REMOTE_PROJECT_ID}:64`, `${REMOTE_PROJECT_ID}:65`],
+  };
+  const CONTEXT = { session_index: 25, current_phase: null, project_id: 'local-project', project_uuid: LOCAL_PROJECT_ID };
+  const TOOL_CONTEXT = {
+    sessionID: 'cp080-credit', messageID: 'msg_cp080_credit', agent: 'build',
+    abort: new AbortController().signal, metadata: () => {}, ask: async () => {},
+  };
+  function unitVector(cosine: number): Float32Array {
+    const vector = new Float32Array(768);
+    vector[0] = cosine;
+    vector[1] = Math.sqrt(1 - cosine * cosine);
+    expect(Math.abs(Array.from(vector).reduce((sum, x) => sum + x * x, 0) - 1)).toBeLessThan(1e-6);
+    return vector;
+  }
+  function fixture() {
+    const db = createTestDb().db;
+    expect(db.query('SELECT vec_version() AS version').get()).toMatchObject({ version: expect.any(String) });
+    expect(db.query('SELECT name FROM sqlite_master WHERE name = ?').get('vec_state_entries')).toEqual({ name: 'vec_state_entries' });
+    seedProjectMeta(db, LOCAL_PROJECT_ID, 'local-project');
+    const queryVector = unitVector(1);
+    const provider = new MockEmbeddingProvider();
+    provider.registerQueryEmbedding(QUERY, queryVector);
+    const seedLocal = (entryId: string, title: string, content: string, confidence: number, cosine: number) => {
+      seedEntry(db, entryId, { title, content, confidence });
+      const rowid = db.query<{ id: number }, [string]>('SELECT id FROM state_entries WHERE entry_id = ?').get(entryId)!.id;
+      db.prepare('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(rowid, unitVector(cosine));
+    };
+    expect(COSINE.mid).toBeGreaterThanOrEqual(RELEVANCE_GATEKEEPER_THRESHOLD);
+    expect(COSINE.low).toBeLessThan(RELEVANCE_GATEKEEPER_THRESHOLD);
+    seedLocal(LOCAL.high, 'Night light dimming', HIGH_CONTENT, 0.8, COSINE.high);
+    seedLocal(LOCAL.mid, 'Blue light filter', 'Warm colour temperature profile for late hours.', 0.2, COSINE.mid);
+    seedLocal(LOCAL.low, 'Quarterly invoice export', 'Invoice export job for the accounting team.', 0.8, COSINE.low);
+    db.prepare("UPDATE state_entries SET epistemic_status = 'verified' WHERE entry_id = ?").run(LOCAL.high);
+    seedEntry(remoteDb, REMOTE.first, { title: 'Evening screen checklist', content: 'Evening screen cleaning checklist.' });
+    seedEntry(remoteDb, REMOTE.second, { title: 'Darker theme palette', content: 'Darker theme palette tokens.' });
+    REMOTE.fillers.forEach((id, index) => seedEntry(remoteDb, id, {
+      title: `Maintenance window ${index}`, content: `Scheduled maintenance window ${index}.`,
+    }));
+    for (const id of Object.values(LOCAL)) {
+      expect(db.query(`SELECT se.entry_id FROM vec_state_entries vse
+        JOIN state_entries se ON se.id = vse.rowid WHERE se.entry_id = ?`).get(id)).toEqual({ entry_id: id });
+    }
+    return { db, provider, queryVector };
+  }
+  cp080VectorTest('restrictive limit: the local meaning row leads, a remote keyword row follows, and only the local row carries a breakdown [requires sqlite-vec]', async () => {
+    const fx = fixture();
+    try {
+      const search = (input: SearchInput) => hybridSearch(fx.db, input, fx.provider, CONTEXT, true, fedDb);
+      const dot = (vector: Float32Array) => Array.from(vector).reduce((sum, x, i) => sum + x * fx.queryVector[i], 0);
+      const wide = await search({ query: QUERY, cross_project: true, max_results: 10, include_scoring: true });
+      expect(Object.keys(wide).sort()).toEqual(['results', 'total_matches']);
+      const wideIds = wide.results.map(row => row.entry_id);
+      expect(wideIds).toHaveLength(4);
+      expect(wideIds[0]).toBe(LOCAL.high);
+      expect(wideIds[3]).toBe(LOCAL.mid);
+      expect(new Set(wideIds.slice(1, 3))).toEqual(new Set([REMOTE.first, REMOTE.second]));
+      expect(wideIds).not.toContain(LOCAL.low);
+      for (const [id, cosine] of [[LOCAL.high, COSINE.high], [LOCAL.mid, COSINE.mid]] as const) {
+        const breakdown = wide.results.find(row => row.entry_id === id)!.scoring_breakdown!;
+        expect(Math.abs(breakdown.semantic_similarity! - dot(unitVector(cosine)))).toBeLessThan(1e-6);
+        expect(breakdown.keyword_match).toBe(false);
+        expect(breakdown.trigger_match).toBe(false);
+      }
+      const remoteRows = wide.results.filter(row => row.project_id === REMOTE_PROJECT_ID);
+      expect(remoteRows).toHaveLength(2);
+      for (const row of remoteRows) {
+        for (const key of ['scoring_breakdown', 'semantic_similarity', 'keyword_match', 'trigger_match']) expect(Object.keys(row)).not.toContain(key);
+      }
+      const remoteScores = remoteRows.map(row => row.score!).sort((a, b) => b - a);
+      expect(remoteScores[0]).toBeCloseTo(STATE_CROSS_PROJECT_MULTIPLIER / (K_FTS + 1), 12);
+      expect(remoteScores[1]).toBeCloseTo(STATE_CROSS_PROJECT_MULTIPLIER / (K_FTS + 2), 12);
+      const narrow = await search({ query: QUERY, cross_project: true, max_results: 2, include_scoring: true });
+      expect(Object.keys(narrow).sort()).toEqual(['results', 'total_matches']);
+      expect(narrow.results.map(row => row.project_id)).toEqual(['local-project', REMOTE_PROJECT_ID]);
+      expect(narrow.results[0].entry_id).toBe(LOCAL.high);
+      expect(narrow.total_matches).toBeGreaterThan(narrow.results.length);
+      expect(narrow.results[0].scoring_breakdown!.semantic_similarity).not.toBeNull();
+      expect(Object.keys(narrow.results[1])).not.toContain('scoring_breakdown');
+      const embedded = fx.provider.embedQueryCalls.length;
+      const metadata = await search({ cross_project: true, type: 'observation', max_results: 20, include_scoring: true });
+      expect(Object.keys(metadata).sort()).toEqual(['results', 'total_matches']);
+      expect(new Set(metadata.results.map(row => row.project_id))).toEqual(new Set(['local-project', REMOTE_PROJECT_ID]));
+      for (const row of metadata.results) expect(Object.keys(row)).not.toContain('scoring_breakdown');
+      expect(fx.provider.embedQueryCalls.length).toBe(embedded);
+    } finally { fx.db.close(); }
+  });
+  cp080VectorTest('through the real tool wrapper only the finally returned entries receive Mode-3 credit; the carrier row keeps its delivered revision [requires sqlite-vec]', async () => {
+    const fx = fixture();
+    try {
+      const wide = await hybridSearch(fx.db, { query: QUERY, cross_project: true, max_results: 10 }, fx.provider, CONTEXT, true, fedDb);
+      expect(wide.results.map(row => row.entry_id)).toContain(LOCAL.mid);
+      expect(wide.results.map(row => row.entry_id)).toEqual(expect.arrayContaining([REMOTE.first, REMOTE.second]));
+      expect(fx.db.query('SELECT COUNT(*) AS n FROM injection_log').get()).toEqual({ n: 0 });
+      const tool = createOpenCodeTools({
+        db: fx.db, readDb: fx.db, embeddingProvider: fx.provider, vecAvailable: true,
+        sessionManager: new SessionManager(), federationDb: fedDb, projectPath: localDir,
+        sessionDb: null, resolvedConfig: CONFIG_DEFAULTS,
+      }).sams_search;
+      const out = JSON.parse(await tool.execute(
+        { query: QUERY, cross_project: true, max_results: 2 },
+        { ...TOOL_CONTEXT, directory: localDir, worktree: localDir } as any,
+      ));
+      expect(Object.keys(out).filter(key => key !== 'semantic_unavailable').sort()).toEqual(['results', 'total_matches']);
+      for (const row of out.results) expect(Object.keys(row)).not.toContain('scoring_breakdown');
+      const returnedRemote = out.results.find((row: { project_id: string }) => row.project_id === REMOTE_PROJECT_ID).entry_id as string;
+      expect(out.results.map((row: { entry_id: string }) => row.entry_id)).toEqual([LOCAL.high, returnedRemote]);
+      const cutRemote = [REMOTE.first, REMOTE.second].find(id => id !== returnedRemote)!;
+      const ledger = (db: Database) => db.query<{
+        entry_id: string; injection_type: string; carrier_message_id: string | null;
+        observed_revision: string | null; carrier_saved: number | null;
+      }, [string]>(`SELECT se.entry_id, il.injection_type, il.carrier_message_id, il.observed_revision, il.carrier_saved
+        FROM injection_log il JOIN state_entries se ON se.id = il.state_entry_id
+        WHERE il.session_id = ? ORDER BY il.id`).all(TOOL_CONTEXT.sessionID);
+      const effect = (db: Database, id: string) => db.query<{ access_count: number; storage_strength: number }, [string]>(
+        'SELECT access_count, storage_strength FROM state_entries WHERE entry_id = ?').get(id)!;
+      expect(ledger(fx.db)).toEqual([{
+        entry_id: LOCAL.high, injection_type: 'mode3_retrieval', carrier_message_id: TOOL_CONTEXT.messageID,
+        observed_revision: computeObservedRevision(HIGH_CONTENT, 'verified', null), carrier_saved: 1,
+      }]);
+      expect(effect(fx.db, LOCAL.high).access_count).toBe(1);
+      expect(effect(fx.db, LOCAL.high).storage_strength).toBeCloseTo(1.1, 10);
+      for (const id of [LOCAL.mid, LOCAL.low]) expect(effect(fx.db, id)).toEqual({ access_count: 0, storage_strength: 1 });
+      expect(ledger(remoteDb)).toEqual([{
+        entry_id: returnedRemote, injection_type: 'mode3_retrieval', carrier_message_id: null,
+        observed_revision: null, carrier_saved: null,
+      }]);
+      expect(effect(remoteDb, returnedRemote).access_count).toBe(1);
+      expect(effect(remoteDb, returnedRemote).storage_strength).toBeCloseTo(1.1, 10);
+      for (const id of [cutRemote, ...REMOTE.fillers]) expect(effect(remoteDb, id)).toEqual({ access_count: 0, storage_strength: 1 });
+    } finally { fx.db.close(); }
   });
 });

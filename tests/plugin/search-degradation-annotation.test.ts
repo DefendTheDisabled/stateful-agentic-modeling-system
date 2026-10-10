@@ -58,7 +58,12 @@ import {
   PROJECT_PATHS,
   SESSION_IDS,
 } from '../session/session-test-helpers.js';
-import type { Database } from 'bun:sqlite';
+import { Database } from 'bun:sqlite';
+import { mkdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { applySchema } from '../../src/core/schema.js';
+import { openFederation, registerProject } from '../../src/core/federation.js';
+import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 // ─── Harness ─────────────────────────────────────────────────
 
@@ -475,4 +480,90 @@ describe('a null embedding provider (a valid ToolRegistrationDeps value)', () =>
       expect({ tool, annotation: annotationOf(seen[tool]) }).toEqual({ tool, annotation: info('broker_unavailable') });
     }
   });
+});
+
+// Edited by: Assistant-Sonnet 2026-10-09T23:36-05:00 - CP-stm-080 integration-preservation arms, authored for Partner-GPT.
+describe('CP-stm-080 Phase 1: annotation on query-path empties and federated results', () => {
+  const REMOTE_ID = 'remote-uuid-002';
+  const STOP_WORDS_ONLY = 'the and or but in on at to for of';
+  const NO_MATCH = 'zzqxjnomatch';
+  function federatedRig(provider: EmbeddingProvider | null): Rig {
+    const { db } = createTestDb();
+    seedProjectMeta(db, 'test-project');
+    db.exec("INSERT OR REPLACE INTO project_meta (key, value) VALUES ('project_uuid', 'test-uuid-001')");
+    seedEntries(db, GOLDEN_ENTRIES);
+    const remoteDir = createIsolatedTestDir('degradation-remote-');
+    const fedDir = createIsolatedTestDir('degradation-fed-');
+    mkdirSync(join(remoteDir, '.state'), { recursive: true });
+    const remote = new Database(join(remoteDir, '.state', 'sams.db'), { create: true });
+    remote.exec('PRAGMA journal_mode = WAL');
+    remote.exec('PRAGMA foreign_keys = ON');
+    applySchema(remote);
+    remote.prepare(`
+      INSERT INTO state_entries (
+        entry_id, type, title, content, confidence, epistemic_status, foundational, actor_type,
+        storage_strength, injection_priority, access_count, created_at, modified_at
+      ) VALUES (?, 'observation', ?, ?, 0.8, 'asserted', 0, 'agent', 1.0, 'SEARCH_AVAILABLE', 0, datetime('now'), datetime('now'))
+    `).run(`${REMOTE_ID}:1`, 'Deposition notes', 'Remote deposition preparation notes.');
+    const federation = openFederation(fedDir);
+    registerProject(federation, REMOTE_ID, remoteDir, 'remote-project');
+    const built: Rig = {
+      tools: createOpenCodeTools({
+        db, readDb: db, embeddingProvider: provider, sessionManager: new SessionManager(),
+        federationDb: federation, projectPath: PROJECT_PATHS.MAIN, sessionDb: null, resolvedConfig: CONFIG_DEFAULTS,
+      }),
+      close: () => {
+        cleanupDb(db);
+        try { remote.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* ignore */ }
+        remote.close();
+        federation.close();
+        for (const dir of [remoteDir, fedDir]) {
+          try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+      },
+    };
+    rigs.push(built);
+    return built;
+  }
+  const CALLS_UNDER_TEST: ReadonlyArray<{ label: string; args: Record<string, unknown>; empty: boolean; merged: boolean }> = [
+    { label: 'stop words only', args: { query: STOP_WORDS_ONLY }, empty: true, merged: false },
+    { label: 'no match', args: { query: NO_MATCH }, empty: true, merged: false },
+    { label: 'federated, no match anywhere', args: { query: NO_MATCH, cross_project: true }, empty: true, merged: false },
+    { label: 'federated, local and remote hits', args: { query: 'deposition', cross_project: true, max_results: 20 }, empty: false, merged: true },
+  ];
+  const SOURCES = [
+    {
+      label: 'realm condition (CP-062)', provider: (): EmbeddingProvider => new MockEmbeddingProvider(),
+      raise: (): void => { enterUnavailable('broker_unavailable', 7, 3); }, expected: info('broker_unavailable'),
+    },
+    {
+      label: 'local composition refusal (CP-stm-079)', provider: (): EmbeddingProvider => new LocalUnavailableEmbeddingProvider(),
+      raise: (): void => {}, expected: LOCAL_REFUSAL,
+    },
+  ];
+  const idsOf = (payload: any): string[] => payload.results.map((row: { entry_id: string }) => row.entry_id).sort();
+  const homesOf = (payload: any): string[] => [...new Set<string>(payload.results.map((row: { project_id: string }) => row.project_id))].sort();
+  for (const source of SOURCES) {
+    test(`${source.label}: empties and merged results keep the annotation and carry no other new key`, async () => {
+      const healthyTools = federatedRig(new MockEmbeddingProvider()).tools;
+      const degradedTools = federatedRig(source.provider()).tools;
+      const healthy: any[] = [];
+      for (const call of CALLS_UNDER_TEST) healthy.push(await run(healthyTools, 'sams_search', call.args));
+      source.raise();
+      const degraded: any[] = [];
+      for (const call of CALLS_UNDER_TEST) degraded.push(await run(degradedTools, 'sams_search', call.args));
+      CALLS_UNDER_TEST.forEach((call, index) => {
+        const label = call.label;
+        for (const payload of [healthy[index], degraded[index]]) {
+          expect({ label, empty: payload.results.length === 0 }).toEqual({ label, empty: call.empty });
+          if (call.merged) expect({ label, homes: homesOf(payload) }).toEqual({ label, homes: [REMOTE_ID, 'test-project'] });
+        }
+        expect({ label, keys: Object.keys(healthy[index]).sort() }).toEqual({ label, keys: ['results', 'total_matches'] });
+        expect({ label, keys: Object.keys(degraded[index]).sort() })
+          .toEqual({ label, keys: ['results', 'semantic_unavailable', 'total_matches'] });
+        expect({ label, annotation: degraded[index].semantic_unavailable }).toEqual({ label, annotation: source.expected });
+        expect({ label, ids: idsOf(degraded[index]) }).toEqual({ label, ids: idsOf(healthy[index]) });
+      });
+    });
+  }
 });

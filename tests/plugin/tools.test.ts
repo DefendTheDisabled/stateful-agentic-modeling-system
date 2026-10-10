@@ -32,6 +32,7 @@ import { Database } from 'bun:sqlite';
 import { z } from 'zod';
 import { initializeTestPlugin, invokeTestSamsPlugin } from '../fixtures/plugin-test-helpers.js';
 import type { SessionSearchParams } from '../../src/index.js';
+import { hybridSearch } from '../../src/read/search.js';
 
 // ─── Helpers ────────────────────────────────────────────────
 
@@ -1666,5 +1667,62 @@ describe('CP-070: logMode3Retrievals whole-call preflight', () => {
     expect(mDb.query<{ type: string }, [string]>(
       'SELECT type FROM state_entries WHERE entry_id = ?',
     ).get('m3:active-1')!.type).toBe('decision');
+  });
+});
+
+// Edited by: Assistant-Sonnet 2026-10-09T23:36-05:00 - CP-stm-080 integration-preservation arms, authored for Partner-GPT.
+// The parameter key set is already pinned exactly by the CP-stm-075 C12 arm above.
+describe('CP-stm-080 Phase 1: sams_search tool wrapper', () => {
+  let db: Database;
+  let provider: MockEmbeddingProvider;
+  let wrapped: ReturnType<typeof createOpenCodeTools>;
+  const ctx = {
+    sessionID: 'ses_cp080_phase1_tool', messageID: 'msg_cp080_phase1_tool', agent: 'test-agent',
+    directory: PROJECT_PATHS.MAIN, worktree: PROJECT_PATHS.MAIN, abort: new AbortController().signal,
+    metadata: () => {}, ask: async () => {},
+  } as any;
+  beforeAll(() => {
+    db = createTestDb().db;
+    seedProjectMeta(db, 'test-project');
+    db.exec("INSERT OR REPLACE INTO project_meta (key, value) VALUES ('project_uuid', 'test-uuid-001')");
+    seedEntries(db, GOLDEN_ENTRIES);
+    provider = new MockEmbeddingProvider();
+    wrapped = createOpenCodeTools({
+      db, readDb: db, embeddingProvider: provider, vecAvailable: true, sessionManager: new SessionManager(),
+      federationDb: null, projectPath: PROJECT_PATHS.MAIN, sessionDb: null, resolvedConfig: CONFIG_DEFAULTS,
+    });
+  });
+  afterAll(() => { cleanupDb(db); });
+  async function search(args: Record<string, unknown>): Promise<any> {
+    return JSON.parse(await wrapped.sams_search.execute(args as never, ctx));
+  }
+  const shapeOf = (payload: object): string[] => Object.keys(payload).filter(key => key !== 'semantic_unavailable').sort();
+  test('the tool embeds the query as written and returns exactly results and total_matches', async () => {
+    const query = 'depositions schedule';
+    const before = provider.embedQueryCalls.length;
+    const found = await search({ query, max_results: 5 });
+    expect(provider.embedQueryCalls.slice(before)).toEqual([query]);
+    expect(found.results.length).toBeGreaterThan(0);
+    expect(shapeOf(found)).toEqual(['results', 'total_matches']);
+    const metadata = await search({ type: 'constraint', max_results: 5 });
+    expect(provider.embedQueryCalls.length).toBe(before + 1);
+    expect(metadata.results.length).toBeGreaterThan(0);
+    expect(shapeOf(metadata)).toEqual(['results', 'total_matches']);
+  });
+  test('with include_scoring the filter inputs reach the JSON as null / boolean / boolean; without it there is no breakdown', async () => {
+    const scored = await search({ query: 'depositions', include_scoring: true, max_results: 5 });
+    expect(scored.results.length).toBeGreaterThan(0);
+    for (const row of scored.results) {
+      expect(row.scoring_breakdown.semantic_similarity).toBeNull();
+      expect(row.scoring_breakdown.keyword_match).toBe(true);
+      expect(row.scoring_breakdown.trigger_match).toBe(false);
+    }
+    const plain = await search({ query: 'depositions', max_results: 5 });
+    expect(plain.results.length).toBeGreaterThan(0);
+    for (const row of plain.results) expect(Object.keys(row)).not.toContain('scoring_breakdown');
+  });
+  test('the package root still exports the same hybridSearch', async () => {
+    const root = await import('../../src/index.js');
+    expect(root.hybridSearch).toBe(hybridSearch);
   });
 });
