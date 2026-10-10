@@ -344,8 +344,9 @@ export async function executeFileSearchAsync(
       }
       if (candidateFileIds) {
         // CP-stm-080 C10: take the nearest chunks among the filtered files' chunks, then join
-        // chunk data. Always the rowid IN (SELECT …) form: sqlite-vec applies a literal rowid
-        // list after the cut, so even one eligible chunk must go through the subquery (DD17).
+        // chunk data. Always the rowid IN (SELECT …) form: sqlite-vec v0.1.9 applies a one-element
+        // literal rowid IN (?) after the cut (zero rows in the measured case), so every eligible
+        // set, including a single chunk, goes through the subquery (DD17).
         const placeholders = candidateFileIds.map(() => '?').join(',');
         vecResults = db.prepare(`
           WITH nearest AS MATERIALIZED (

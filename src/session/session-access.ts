@@ -795,8 +795,9 @@ export async function sessionSearch(
           }
 
           // CP-stm-080 C11: a session-scoped search takes its nearest chunks within that session.
-          // Always the rowid IN (SELECT …) form: sqlite-vec applies a literal rowid list after
-          // the cut (DD17). Unscoped, the query is unchanged.
+          // Always the rowid IN (SELECT …) form: sqlite-vec v0.1.9 applies a one-element literal
+          // rowid IN (?) after the cut, so a session with one eligible chunk would return none
+          // (DD17). Unscoped, the query is unchanged.
           const vecRows = params.session_id
             ? samsDb.query<VecHitRow, [Float32Array, string, number]>(`
                 SELECT rowid, distance

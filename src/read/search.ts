@@ -818,8 +818,9 @@ function vec0Search(
   if (filter.hasRequestFilter) {
     try {
       // CP-stm-080 C13: eligibility is applied inside the KNN, so the filter cannot truncate
-      // the semantic candidates. Always the rowid IN (SELECT …) form: sqlite-vec applies a
-      // literal rowid list after the cut, so even one eligible entry goes through it (DD17).
+      // the semantic candidates. Always the rowid IN (SELECT …) form: sqlite-vec v0.1.9 applies
+      // a one-element literal rowid IN (?) after the cut (zero rows in the measured case), so
+      // every eligible set, including a single entry, goes through the subquery (DD17).
       const knnK = Math.min(limit, VEC0_MAX_K);
       if (knnK < limit) {
         samsDebug.warn('search', 'vec0 KNN budget clamped to sqlite-vec limit', {
