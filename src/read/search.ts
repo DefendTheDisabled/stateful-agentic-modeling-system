@@ -258,8 +258,11 @@ export async function hybridSearch(
 
   const gateThreshold = tuning?.gateThreshold ?? RELEVANCE_GATEKEEPER_THRESHOLD;
 
+  // One SQL eligibility clause for the keyword arm and the filtered vector arm (C13).
+  const entryFilter = entryFilterSql(input);
+
   // Step 2: keyword-list membership supplies admission and rank credit (K0).
-  const ftsResults = fts5Search(db, sanitizedQuery, overfetch, input);
+  const ftsResults = fts5Search(db, sanitizedQuery, overfetch, entryFilter);
 
   // Step 3: embed the query as written, then search eligible vectors.
   // The provider, not search, supplies the model's search_query: prefix.
@@ -269,7 +272,7 @@ export async function hybridSearch(
   if (embeddingProvider && vecAvailable !== false) {
     queryEmbedding = await embeddingProvider.embedQuery(query);
     if (queryEmbedding) {
-      const vectorSearch = vec0Search(db, queryEmbedding, overfetch, input.include_archived ?? false);
+      const vectorSearch = vec0Search(db, queryEmbedding, overfetch, input.include_archived ?? false, entryFilter);
       vecResults = vectorSearch.results;
       excludedInvalidVectorCount = vectorSearch.excludedInvalidVectorCount;
     }
@@ -687,72 +690,92 @@ function metadataOnlySearch(
 }
 
 /**
+ * SQL eligibility over `state_entries se`, shared by the keyword arm and the filtered vector
+ * arm so the two cannot drift (CP-stm-080 C13). `predicates` joins, in this order: the active-type
+ * rule (CP-070 B-04), validity unless include_archived, then each request metadata filter;
+ * `params` binds them in the same order. `hasRequestFilter` is true when the request adds any
+ * metadata filter — include_archived alone is baseline eligibility, not a request filter.
+ * passesFilters remains the runtime boundary after fusion.
+ */
+interface EntryFilterSql {
+  predicates: string;
+  params: (string | number)[];
+  hasRequestFilter: boolean;
+}
+
+function entryFilterSql(input: SearchInput): EntryFilterSql {
+  const conditions: string[] = [`se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`];
+  if (!input.include_archived) {
+    conditions.push('se.invalid_at IS NULL');
+  }
+  const baselineCount = conditions.length;
+  const params: (string | number)[] = [];
+
+  if (input.type) {
+    conditions.push('se.type = ?');
+    params.push(input.type);
+  }
+  if (input.section) {
+    conditions.push('(se.section = ? OR se.section LIKE ? || \'/%\')');
+    params.push(input.section, input.section);
+  }
+  if (input.since) {
+    conditions.push('se.modified_at >= ?');
+    params.push(input.since);
+  }
+  if (input.epistemic_status && input.epistemic_status.length > 0) {
+    const placeholders = input.epistemic_status.map(() => '?').join(',');
+    conditions.push(`se.epistemic_status IN (${placeholders})`);
+    params.push(...input.epistemic_status);
+  }
+  if (input.subject_type) {
+    conditions.push('se.subject_type = ?');
+    params.push(input.subject_type);
+  }
+  if (input.subject_id) {
+    conditions.push('se.subject_id = ?');
+    params.push(input.subject_id);
+  }
+  // CP-012: New filter parameters in FTS5 pre-filter
+  if (input.actor_type) {
+    conditions.push('se.actor_type = ?');
+    params.push(input.actor_type);
+  }
+  if (input.actor_id) {
+    conditions.push('se.actor_id = ?');
+    params.push(input.actor_id);
+  }
+  if (input.confidence_min !== undefined && input.confidence_min !== null) {
+    conditions.push('se.confidence >= ?');
+    params.push(input.confidence_min);
+  }
+  if (input.tags && input.tags.length > 0) {
+    const tagPlaceholders = input.tags.map(() => '?').join(',');
+    conditions.push(`(SELECT COUNT(*) FROM json_each(se.tags) WHERE json_each.value IN (${tagPlaceholders})) = ?`);
+    params.push(...input.tags, input.tags.length);
+  }
+
+  return {
+    predicates: conditions.join(' AND '),
+    params,
+    hasRequestFilter: conditions.length > baselineCount,
+  };
+}
+
+/**
  * FTS5 keyword search with field-weighted BM25 (§5.2 step 1).
  */
 function fts5Search(
   db: Database,
   sanitizedQuery: string,
   limit: number,
-  input: SearchInput,
+  filter: EntryFilterSql,
 ): FTSRow[] {
   if (!sanitizedQuery) return [];
 
   try {
-    // Build filter subquery for valid entries
-    let filterClause = '';
-    const filterParams: (string | number)[] = [];
-
     // CP-070 B-04: keep retired rows out of the keyword candidate set. Each search arm
     // excludes them before ranking; passesFilters repeats the runtime boundary on fusion.
-    filterClause += ` AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`;
-
-    if (!input.include_archived) {
-      filterClause += ' AND se.invalid_at IS NULL';
-    }
-    if (input.type) {
-      filterClause += ' AND se.type = ?';
-      filterParams.push(input.type);
-    }
-    if (input.section) {
-      filterClause += ' AND (se.section = ? OR se.section LIKE ? || \'/%\')';
-      filterParams.push(input.section, input.section);
-    }
-    if (input.since) {
-      filterClause += ' AND se.modified_at >= ?';
-      filterParams.push(input.since);
-    }
-    if (input.epistemic_status && input.epistemic_status.length > 0) {
-      const placeholders = input.epistemic_status.map(() => '?').join(',');
-      filterClause += ` AND se.epistemic_status IN (${placeholders})`;
-      filterParams.push(...input.epistemic_status);
-    }
-    if (input.subject_type) {
-      filterClause += ' AND se.subject_type = ?';
-      filterParams.push(input.subject_type);
-    }
-    if (input.subject_id) {
-      filterClause += ' AND se.subject_id = ?';
-      filterParams.push(input.subject_id);
-    }
-    // CP-012: New filter parameters in FTS5 pre-filter
-    if (input.actor_type) {
-      filterClause += ' AND se.actor_type = ?';
-      filterParams.push(input.actor_type);
-    }
-    if (input.actor_id) {
-      filterClause += ' AND se.actor_id = ?';
-      filterParams.push(input.actor_id);
-    }
-    if (input.confidence_min !== undefined && input.confidence_min !== null) {
-      filterClause += ' AND se.confidence >= ?';
-      filterParams.push(input.confidence_min);
-    }
-    if (input.tags && input.tags.length > 0) {
-      const tagPlaceholders = input.tags.map(() => '?').join(',');
-      filterClause += ` AND (SELECT COUNT(*) FROM json_each(se.tags) WHERE json_each.value IN (${tagPlaceholders})) = ?`;
-      filterParams.push(...input.tags, input.tags.length);
-    }
-
     // FTS5 query with BM25 weights: title:5.0, content:1.0, section:2.0, tags:3.0, triggers:4.0
     const sql = `
       SELECT fts.rowid AS rowid,
@@ -760,12 +783,12 @@ function fts5Search(
       FROM state_entries_fts fts
       JOIN state_entries se ON se.id = fts.rowid
       WHERE state_entries_fts MATCH ?
-        ${filterClause}
+        AND ${filter.predicates}
       ORDER BY raw_bm25
       LIMIT ?
     `;
 
-    const params: (string | number)[] = [sanitizedQuery, ...filterParams, limit];
+    const params: (string | number)[] = [sanitizedQuery, ...filter.params, limit];
     return db.query<FTSRow, (string | number)[]>(sql).all(...params);
   } catch (err) {
     // FTS5 can throw on malformed queries despite sanitization — graceful degradation
@@ -777,7 +800,9 @@ function fts5Search(
 /**
  * vec0 semantic search (§5.2 step 2).
  * Returns Map<rowid, {rank, distance}> for RRF fusion.
- * The nearest-M-eligible guarantee holds only while M + excluded ≤ 4096;
+ * With a request metadata filter (C13) the KNN takes its nearest rows among the entries that
+ * pass the shared eligibility clause, k = min(M, 4096), with no inflation count.
+ * Without one (C1b/C1c), the nearest-M-eligible guarantee holds only while M + excluded ≤ 4096;
  * when the KNN prefix is clamped, excluded rows can leave fewer than M eligible.
  */
 function vec0Search(
@@ -785,9 +810,47 @@ function vec0Search(
   queryEmbedding: Float32Array,
   limit: number,
   includeArchived: boolean,
+  filter: EntryFilterSql,
 ): { results: Map<number, { rank: number; distance: number }>; excludedInvalidVectorCount: number | null } {
   const results = new Map<number, { rank: number; distance: number }>();
   let excludedInvalidVectorCount: number | null = includeArchived ? 0 : null;
+
+  if (filter.hasRequestFilter) {
+    try {
+      // CP-stm-080 C13: eligibility is applied inside the KNN, so the filter cannot truncate
+      // the semantic candidates. Always the rowid IN (SELECT …) form: sqlite-vec applies a
+      // literal rowid list after the cut, so even one eligible entry goes through it (DD17).
+      const knnK = Math.min(limit, VEC0_MAX_K);
+      if (knnK < limit) {
+        samsDebug.warn('search', 'vec0 KNN budget clamped to sqlite-vec limit', {
+          M: limit, k: knnK, filtered: true,
+        });
+      }
+      const rows = db.query<VecRow & { type: string }, (Float32Array | string | number)[]>(
+        `WITH nearest AS MATERIALIZED (
+           SELECT rowid, distance
+           FROM vec_state_entries
+           WHERE content_embedding MATCH ?
+             AND rowid IN (SELECT se.id FROM state_entries se WHERE ${filter.predicates})
+             AND k = ?
+         )
+         SELECT nearest.rowid, nearest.distance, se.type
+         FROM nearest
+         JOIN state_entries se ON se.id = nearest.rowid
+         ORDER BY nearest.distance
+         LIMIT ?`
+      ).all(queryEmbedding, ...filter.params, knnK, limit)
+        .filter(row => isActiveEntryType(row.type));
+
+      rows.forEach((r, idx) => {
+        results.set(r.rowid, { rank: idx + 1, distance: r.distance });
+      });
+    } catch (err) {
+      // vec0 not available — proceed without semantic search
+      samsDebug.warn('search', 'vec0 search error', { error: err instanceof Error ? err.message : String(err) });
+    }
+    return { results, excludedInvalidVectorCount };
+  }
 
   try {
     // vec0 applies k before relational eligibility. Count the union of orphan,
@@ -986,8 +1049,9 @@ function importanceScoreSearch(
  */
 function passesFilters(entry: EntryRow, input: SearchInput): boolean {
   // CP-070 B-04: authoritative runtime narrowing of the DB-derived type, applied before any
-  // FusionCandidate is constructed. vec0 candidates reach this point without passing through a
-  // state_entries SQL join, so this — not the SQL prefilter — is what closes the semantic boundary.
+  // FusionCandidate is constructed. The keyword and vector arms both join state_entries and
+  // narrow eligibility in SQL (CP-070; CP-stm-080 C1b/C13), but every candidate, whichever arm
+  // or lookup supplied it, is decided here: this — not the SQL prefilters — is the boundary.
   if (!isActiveEntryType(entry.type)) return false;
 
   // Temporal filter (§5.2 step 4)
