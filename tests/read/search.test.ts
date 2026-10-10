@@ -18,8 +18,7 @@ import type { SamsConfig } from '../../src/plugin/config.js';
 import {
   K_FTS, K_VECTOR, K_IMPORTANCE,
   TYPE_BOOSTS,
-  RELEVANCE_GATEKEEPER_THRESHOLD,
-  SEARCH_KEYWORD_RULE, SEARCH_DISTINCTIVE_CEILING,
+  RELEVANCE_GATEKEEPER_THRESHOLD, VEC0_MAX_K,
 } from '../../src/constants.js';
 
 // A reported skip, never a return from an already-running vector test. Each running
@@ -1141,7 +1140,7 @@ describe('since bound against SQLite UTC timestamps', () => {
 
 // ─── CP-stm-080: production-path discriminating fixtures ───────────────────
 
-describe('CP-stm-080: cosine, eligibility, keyword rules and trace', () => {
+describe('CP-stm-080: cosine, eligibility, keyword membership and trace', () => {
   let vdb: Database;
   let provider: MockEmbeddingProvider;
   let trace: SearchTrace;
@@ -1349,6 +1348,48 @@ describe('CP-stm-080: cosine, eligibility, keyword rules and trace', () => {
     expect(ids(result)).toEqual(['raw-target']);
   });
 
+  vectorTest('C1c: KNN clamps only above 4096, warns with its budgets and materializes the nearest CTE', async () => {
+    expect(VEC0_MAX_K).toBe(4096);
+    seed('cap-invalid', 'aubergine specimen', unitVector(0.99), { invalid: true });
+    seed('cap-valid', 'botanical specimen', unitVector(0.9));
+    const original = vdb.query.bind(vdb);
+    const budgets: number[][] = [];
+    const vectorSql: string[] = [];
+    const sqlSpy = spyOn(vdb, 'query').mockImplementation((sql: string) => {
+      const statement = original(sql);
+      if (sql.includes('SELECT nearest.rowid')) return { all: (...args: any[]) => {
+        vectorSql.push(sql);
+        budgets.push([args[1], args[2]]);
+        return statement.all(...args);
+      } } as any;
+      return statement;
+    });
+    const warn = spyOn(samsDebug, 'warn');
+    const searchWarnings = () => warn.mock.calls.filter(([scope]) => scope === 'search');
+    try {
+      const below = await search('unshared vocabulary', {}, { max_results: 2 });
+      expect(ids(below)).toEqual(['cap-valid']);
+      expect(budgets).toEqual([[7, 6]]); // M=6 plus one excluded vector
+      expect(searchWarnings()).toEqual([]);
+      await search('unshared vocabulary', {}, { max_results: 1365 });
+      expect(budgets).toEqual([[7, 6], [4096, 4095]]); // equality is not a clamp
+      expect(searchWarnings()).toEqual([]);
+      const clamped = await search('unshared vocabulary', {}, { max_results: 1366 });
+      expect(budgets).toEqual([[7, 6], [4096, 4095], [4096, 4098]]);
+      expect(vectorSql).toHaveLength(3);
+      expect(vectorSql.every(sql => sql.includes('WITH nearest AS MATERIALIZED ('))).toBe(true);
+      expect(searchWarnings()).toEqual([['search', 'vec0 KNN budget clamped to sqlite-vec limit', {
+        M: 4098, excluded: 1, k: 4096,
+      }]]);
+      // Without the clamp, k=4099 errors, leaving this vector-only target rejected.
+      expect(ids(clamped)).toEqual(['cap-valid']);
+      expect(trace.semantic_arm_operational).toBe(true);
+      expect(candidate('cap-valid').vec_rank).toBe(1);
+      expect(trace.excluded_invalid_vector_count).toBe(1);
+      assertVector('cap-valid');
+    } finally { sqlSpy.mockRestore(); warn.mockRestore(); }
+  });
+
   function keywordCorpus(): void {
     seed('distinctive-target', 'quasar system', unitVector(0.1));
     seed('ordinary-vector', 'system record', unitVector(0));
@@ -1359,387 +1400,106 @@ describe('CP-stm-080: cosine, eligibility, keyword rules and trace', () => {
     seed('neutral-filler', 'botanical specimen');
   }
 
-  for (const rule of ['K1', 'K2'] as const) {
-    vectorTest(`C4 ${rule}: distinctive admission and no-vector recall, but ordinary-only vector rejection`, async () => {
-      keywordCorpus();
-      const baseline = await search('quasar system', { gateThreshold: 0.8, keywordRule: 'K0' });
-      const baselineOrdinary = candidate('ordinary-vector');
-      const result = await search('quasar system', { gateThreshold: 0.8, keywordRule: rule });
-      expect(ids(baseline)).toContain('ordinary-vector');
-      expect(ids(result)).toContain('distinctive-target');
-      expect(ids(result)).toContain('no-vector-strong');
-      expect(ids(result)).not.toContain('ordinary-vector');
-      expect(trace.applied_rule).toBe(rule);
-      expect(trace.N).toBe(10);
-      expect(trace.terms).toEqual([
-        { term: 'quasar', df: 1, distinctive: true },
-        { term: 'system', df: 8, distinctive: false },
-      ]);
-      const ordinary = candidate('ordinary-vector');
-      expect(ordinary.keyword_match).toBe(false);
-      expect(ordinary.trigger_match).toBe(false);
-      expect(ordinary.admitted).toBe(false);
-      expect(ordinary.has_vector).toBe(true);
-      expect(candidate('no-vector-strong').keyword_match).toBe(true);
-      expect(candidate('no-vector-strong').has_vector).toBe(false);
-      if (rule === 'K1') {
-        expect(ordinary.fts_rank).toBe(baselineOrdinary.fts_rank);
-        expect(ordinary.in_keyword_list).toBe(true);
-      } else {
-        expect(ordinary.fts_rank).toBeNull();
-        expect(ordinary.in_keyword_list).toBe(false);
-        expect(candidate('distinctive-target').fts_rank).toBe(1);
-        expect(candidate('no-vector-strong').fts_rank).toBe(2);
-        expect(candidate('no-vector-weak').fts_rank).toBe(3);
-      }
-    });
+  vectorTest('C7: keyword archive eligibility excludes an invalidated target until explicitly requested', async () => {
+    keywordCorpus();
+    seed('rare-archive', 'quasar archive', unitVector(0.1), { invalid: true });
+    const ordinary = await search('quasar');
+    expect(ids(ordinary)).not.toContain('rare-archive');
+    expect(trace.candidates.map(row => row.entry_id)).not.toContain('rare-archive');
+    const archived = await search('quasar', {}, { include_archived: true });
+    expect(ids(archived)).toContain('rare-archive');
+    expect(candidate('rare-archive')).toMatchObject({ keyword_match: true, admitted: true });
+    expect(candidate('rare-archive').semantic_similarity!).toBeLessThan(RELEVANCE_GATEKEEPER_THRESHOLD);
+    assertVector('rare-archive');
+  });
 
-    vectorTest(`C4 ${rule}: a zero-df rare word prevents common-word K0 fallback`, async () => {
+  for (const mode of ['no-provider', 'null-provider', 'vec-disabled', 'empty-vector-search', 'failed-vector-search'] as const) {
+    vectorTest(`C6: ${mode} preserves keyword recall without a semantic admission`, async () => {
       keywordCorpus();
-      const result = await search('system extraterrestrialword', { gateThreshold: 0.8, keywordRule: rule });
-      expect(trace.applied_rule).toBe(rule);
-      expect(trace.fallback_reason).toBeNull();
-      expect(trace.terms.find(term => term.term === 'extraterrestrialword'))
-        .toEqual({ term: 'extraterrestrialword', df: 0, distinctive: true });
-      expect(ids(result)).not.toContain('ordinary-vector');
-      expect(ids(result)).toContain('no-vector-strong');
-    });
-
-    vectorTest(`C4 ${rule}: all-common queries fall back to K0`, async () => {
-      keywordCorpus();
-      const result = await search('system', { gateThreshold: 0.8, keywordRule: rule });
-      expect(ids(result)).toContain('ordinary-vector');
-      expect(trace.applied_rule).toBe('K0');
-      expect(trace.fallback_reason).toBe('no_distinctive_terms');
-      expect(candidate('ordinary-vector').keyword_match).toBe(true);
-    });
-
-    for (const mode of ['no-provider', 'null-provider', 'vec-disabled', 'empty-vector-search', 'failed-vector-search', 'failed-df', 'failed-presence'] as const) {
-      vectorTest(`C4 ${rule}: ${mode} keeps named ordinary-vector keyword recall under K0`, async () => {
-        keywordCorpus();
-        const query = 'quasar system';
-        provider.registerQueryEmbedding(query, queryVector);
-        const original = vdb.query.bind(vdb);
-        const sqlSpy = (mode === 'empty-vector-search' || mode === 'failed-vector-search' || mode === 'failed-df' || mode === 'failed-presence')
-          ? spyOn(vdb, 'query').mockImplementation((sql: string) => {
-            if (sql.includes('SELECT nearest.rowid') && mode === 'empty-vector-search') return { all: () => [] } as any;
-            if (sql.includes('SELECT nearest.rowid') && mode === 'failed-vector-search') throw new Error('forced vector-search failure');
-            if (sql.includes('FROM state_entries_fts f JOIN state_entries') && mode === 'failed-df') throw new Error('forced df failure');
-            if (sql.includes('SELECT rowid FROM vec_state_entries WHERE rowid IN') && mode === 'failed-presence') throw new Error('forced presence failure');
-            return original(sql);
-          }) : null;
-        const warn = spyOn(samsDebug, 'warn');
-        if (mode === 'null-provider') provider.shouldReturnNull = true;
-        try {
-          const baseline = await hybridSearch(vdb, { query, max_results: 20, include_scoring: true },
-            mode === 'no-provider' ? null : provider, ctx, mode !== 'vec-disabled', null,
-            undefined, undefined, { gateThreshold: 0.8, keywordRule: 'K0' });
-          const result = await hybridSearch(vdb, { query, max_results: 20, include_scoring: true },
-            mode === 'no-provider' ? null : provider, ctx, mode !== 'vec-disabled', null,
-            undefined, undefined, { gateThreshold: 0.8, keywordRule: rule, trace: value => { trace = value; } });
-          expect(ids(result)).toContain('ordinary-vector');
-          expect(result).toEqual(baseline); // complete K0 list/ranks/scoring, not just keyword admission
-          expect(trace.requested_rule).toBe(rule);
-          expect(trace.applied_rule).toBe('K0');
-          expect(candidate('ordinary-vector').keyword_match).toBe(true);
-          expect(candidate('ordinary-vector').has_vector).toBe(mode === 'failed-df' || mode === 'failed-presence' ? true : null);
-          assertVector('ordinary-vector');
-          if (mode === 'failed-df') {
-            expect(trace.semantic_arm_operational).toBe(true);
-            expect(trace.fallback_reason).toBe('df_error');
-            expect(warn.mock.calls.some(call => String(call[1]).includes('document-frequency'))).toBe(true);
-          } else if (mode === 'failed-presence') {
-            expect(trace.semantic_arm_operational).toBe(true);
-            expect(trace.fallback_reason).toBe('vector_presence_error');
-            expect(warn.mock.calls.some(call => String(call[1]).includes('vector-presence'))).toBe(true);
-          } else {
-            expect(trace.semantic_arm_operational).toBe(false);
-            expect(trace.fallback_reason).toBe('semantic_unavailable');
-            expect(result.results.find(row => row.entry_id === 'ordinary-vector')!.scoring_breakdown!.vector_contribution).toBe(0);
-          }
-          if (mode === 'vec-disabled') expect(provider.embedQueryCalls).toEqual([]);
-        } finally { sqlSpy?.mockRestore(); warn.mockRestore(); }
-      });
-    }
-
-    vectorTest(`C4 ${rule}: archive eligibility changes results but not the active-population df`, async () => {
-      keywordCorpus();
-      seed('rare-archive', 'quasar archive', unitVector(0.1), { invalid: true });
-      const ordinary = await search('quasar system', { keywordRule: rule, gateThreshold: 0.8 });
-      expect(ids(ordinary)).not.toContain('rare-archive');
-      expect(trace.terms.find(term => term.term === 'quasar')!.df).toBe(1);
-      const archived = await search('quasar system', { keywordRule: rule, gateThreshold: 0.8 }, { include_archived: true });
-      expect(ids(archived)).toContain('rare-archive');
-      expect(trace.N).toBe(10);
-      expect(trace.terms.find(term => term.term === 'quasar')!.df).toBe(1);
+      const query = 'quasar system';
+      provider.registerQueryEmbedding(query, queryVector);
+      if (mode === 'null-provider') provider.shouldReturnNull = true;
+      const original = vdb.query.bind(vdb);
+      const sqlSpy = mode === 'empty-vector-search' || mode === 'failed-vector-search'
+        ? spyOn(vdb, 'query').mockImplementation((sql: string) => {
+          if (sql.includes('SELECT nearest.rowid') && mode === 'empty-vector-search') return { all: () => [] } as any;
+          if (sql.includes('SELECT nearest.rowid') && mode === 'failed-vector-search') throw new Error('forced vector-search failure');
+          return original(sql);
+        }) : null;
+      try {
+        const result = await hybridSearch(vdb, { query, max_results: 20, include_scoring: true },
+          mode === 'no-provider' ? null : provider, ctx, mode !== 'vec-disabled', null,
+          undefined, undefined, { trace: value => { trace = value; } });
+        expect(ids(result)).toContain('ordinary-vector');
+        expect(candidate('ordinary-vector')).toMatchObject({
+          keyword_match: true, admitted: true, has_vector: null, semantic_similarity: null, vec_rank: null,
+        });
+        expect(trace.semantic_arm_operational).toBe(false);
+        expect(result.results.find(row => row.entry_id === 'ordinary-vector')!.scoring_breakdown!.vector_contribution).toBe(0);
+        assertVector('ordinary-vector');
+        if (mode === 'vec-disabled' || mode === 'no-provider') expect(provider.embedQueryCalls).toEqual([]);
+      } finally { sqlSpy?.mockRestore(); }
     });
   }
 
-  vectorTest('C4 K1: qualification failure independently falls back to the full K0 result', async () => {
-    keywordCorpus();
-    const baseline = await search('quasar system', { keywordRule: 'K0', gateThreshold: 0.8 });
-    const original = vdb.query.bind(vdb);
-    const sqlSpy = spyOn(vdb, 'query').mockImplementation((sql: string) => {
-      if (sql.includes('SELECT rowid FROM state_entries_fts WHERE')) throw new Error('forced qualification failure');
-      if (sql.includes('SELECT rowid FROM vec_state_entries WHERE rowid IN')) throw new Error('unnecessary post-fallback presence query');
-      return original(sql);
-    });
-    const warn = spyOn(samsDebug, 'warn');
-    try {
-      const result = await search('quasar system', { keywordRule: 'K1', gateThreshold: 0.8 });
-      expect(result).toEqual(baseline);
-      expect(trace.applied_rule).toBe('K0');
-      expect(trace.fallback_reason).toBe('qualification_error');
-      expect(candidate('ordinary-vector').keyword_match).toBe(true);
-      expect(warn.mock.calls.some(call => String(call[1]).includes('qualification'))).toBe(true);
-      expect(sqlSpy.mock.calls.some(([sql]) => sql.includes('SELECT rowid FROM vec_state_entries WHERE rowid IN'))).toBe(false);
-    } finally { sqlSpy.mockRestore(); warn.mockRestore(); }
-  });
-
-  vectorTest('C4: vec-disabled database without the vec schema uses K0 and truthful uncomputed trace values', async () => {
+  vectorTest('C6: a vec-disabled database without the vec schema has truthful uncomputed trace values', async () => {
     seed('schema-free-keyword', 'system record');
     vdb.query('DROP TABLE vec_state_entries').run();
     const original = vdb.query.bind(vdb);
     const sqlSpy = spyOn(vdb, 'query').mockImplementation((sql: string) => {
-      if (sql.includes('vec_state_entries') || sql.includes('FROM state_entries_fts f JOIN state_entries')
-        || sql.includes('SELECT rowid FROM state_entries_fts WHERE')) throw new Error('non-operational arm did C4 work');
+      if (sql.includes('vec_state_entries')) throw new Error('disabled vector arm accessed its absent schema');
       return original(sql);
     });
     try {
-      for (const keywordRule of ['K1', 'K2'] as const) {
-        const result = await hybridSearch(vdb, { query: 'system absentterm', include_scoring: true }, provider, ctx, false,
-          null, undefined, undefined, { keywordRule, trace: value => { trace = value; } });
-        expect(ids(result)).toEqual(['schema-free-keyword']);
-        expect(trace.applied_rule).toBe('K0');
-        expect(trace.fallback_reason).toBe('semantic_unavailable');
-        expect(trace.N).toBeNull();
-        expect(trace.terms).toEqual([
-          { term: 'system', df: null, distinctive: null }, { term: 'absentterm', df: null, distinctive: null },
-        ]);
-        expect(trace.excluded_invalid_vector_count).toBeNull();
-        expect(candidate('schema-free-keyword').has_vector).toBeNull();
-        expect(candidate('schema-free-keyword').semantic_similarity).toBeNull();
-        expect(candidate('schema-free-keyword').keyword_match).toBe(true);
-      }
+      const result = await hybridSearch(vdb, { query: 'system absentterm', include_scoring: true }, provider, ctx, false,
+        null, undefined, undefined, { trace: value => { trace = value; } });
+      expect(ids(result)).toEqual(['schema-free-keyword']);
+      expect(trace.semantic_arm_operational).toBe(false);
+      expect(trace.excluded_invalid_vector_count).toBeNull();
+      expect(candidate('schema-free-keyword')).toMatchObject({
+        has_vector: null, semantic_similarity: null, vec_rank: null, keyword_match: true, admitted: true,
+      });
       expect(provider.embedQueryCalls).toEqual([]);
     } finally { sqlSpy.mockRestore(); }
   });
 
-  vectorTest('C4 K1: retained FTS credit can coexist with keyword_match false on an admitted semantic result', async () => {
-    keywordCorpus();
-    vdb.query('UPDATE vec_state_entries SET content_embedding = ? WHERE rowid = (SELECT id FROM state_entries WHERE entry_id = ?)')
-      .run(unitVector(0.9), 'ordinary-vector');
-    const baseline = await search('quasar system', { gateThreshold: 0.8, keywordRule: 'K0' });
-    const before = baseline.results.find(row => row.entry_id === 'ordinary-vector')!.scoring_breakdown!;
-    const result = await search('quasar system', { gateThreshold: 0.8, keywordRule: 'K1' });
-    const after = result.results.find(row => row.entry_id === 'ordinary-vector')!.scoring_breakdown!;
-    expect(after.keyword_match).toBe(false);
-    expect(after.semantic_similarity!).toBeGreaterThan(0.8);
-    expect(after.fts_contribution).toBe(before.fts_contribution);
-    expect(after.fts_contribution).toBeGreaterThan(0);
-  });
-
-  function keywordIds(): string[] {
-    return trace.candidates.filter(row => row.in_keyword_list)
-      .sort((a, b) => a.fts_rank! - b.fts_rank!).map(row => row.entry_id);
-  }
-
-  vectorTest('C4 K2: saturated distinctive hits reserve the no-vector K0 member and cap the combined list', async () => {
-    for (let i = 0; i < 3; i++) seed(`rare-vector-${i}`, 'quasar atlas', unitVector(0.3 - i / 10),
-      { title: i === 0 ? 'quasar quasar quasar' : i === 1 ? 'quasar' : `rare-vector-${i}` });
-    seed('reserved-no-vector', 'system system record', undefined, { title: 'system system' });
-    for (let i = 0; i < 5; i++) seed(`ordinary-${i}`, 'system record', unitVector(0));
-    for (let i = 0; i < 31; i++) seed(`neutral-${i}`, 'botanical specimen');
-    await search('quasar system', { keywordRule: 'K0', gateThreshold: 0.8 }, { max_results: 1 });
-    expect(keywordIds()).toContain('reserved-no-vector');
-    expect(candidate('reserved-no-vector').keyword_match).toBe(true);
-    await search('quasar system', { keywordRule: 'K2', gateThreshold: 0.8 }, { max_results: 1 });
-    expect(keywordIds()).toEqual(['rare-vector-0', 'rare-vector-1', 'reserved-no-vector']);
-    expect(candidate('reserved-no-vector').admitted).toBe(true);
-    expect(candidate('reserved-no-vector').has_vector).toBe(false);
-    expect(candidate('rare-vector-2').vec_rank).toBe(3);
-    expect(candidate('rare-vector-2').in_keyword_list).toBe(false);
-    expect(candidate('rare-vector-2').admitted).toBe(false);
-  });
-
-  vectorTest('C4 K2: no-vector ordinary matches outside the K0 list cannot be appended from a wider query', async () => {
-    for (let i = 0; i < 3; i++) seed(`ordinary-vector-${i}`, 'system record', unitVector(0.1), { title: 'system system system' });
-    seed('outside-no-vector', 'system record');
-    seed('outside-filler-a', 'system record');
-    seed('outside-filler-b', 'system record');
-    for (let i = 0; i < 34; i++) seed(`neutral-${i}`, 'botanical specimen');
-    await search('quasar system', { keywordRule: 'K0', gateThreshold: 0.8 }, { max_results: 1 });
-    expect(keywordIds().sort()).toEqual(['ordinary-vector-0', 'ordinary-vector-1', 'ordinary-vector-2']);
-    const result = await search('quasar system', { keywordRule: 'K2', gateThreshold: 0.8 }, { max_results: 1 });
-    expect(trace.applied_rule).toBe('K2'); // df = 0 is distinctive, so this is not a K0 fallback
-    expect(keywordIds()).toEqual([]);
-    expect(ids(result)).not.toContain('outside-no-vector');
-  });
-
-  vectorTest('C4 K2: overlap consumes a reservation only once, leaving room for distinctive hits', async () => {
-    seed('distinctive-no-vector', 'quasar atlas', undefined, { title: 'quasar quasar quasar' });
-    for (let i = 0; i < 3; i++) seed(`rare-vector-${i}`, 'quasar atlas', unitVector(0.1));
-    seed('reserved-ordinary', 'system record', undefined, { title: 'system system system' });
-    for (let i = 0; i < 5; i++) seed(`ordinary-${i}`, 'system record', unitVector(0.1));
-    for (let i = 0; i < 30; i++) seed(`neutral-${i}`, 'botanical specimen');
-    await search('quasar system', { keywordRule: 'K0', gateThreshold: 0.8 }, { max_results: 1 });
-    expect(keywordIds()).toContain('distinctive-no-vector');
-    expect(keywordIds()).toContain('reserved-ordinary');
-    await search('quasar system', { keywordRule: 'K2', gateThreshold: 0.8 }, { max_results: 1 });
-    expect(keywordIds()).toHaveLength(3);
-    expect(keywordIds()[0]).toBe('distinctive-no-vector');
-    expect(keywordIds()[1]).toMatch(/^rare-vector-/);
-    expect(keywordIds()[2]).toBe('reserved-ordinary');
-    expect(new Set(keywordIds()).size).toBe(3);
-    expect(candidate('reserved-ordinary').admitted).toBe(true);
-  });
-
-  vectorTest('C4 K2: M=3, R={a}, D=[a,b,c] retains all three positions', async () => {
-    seed('overlap-a', 'quasar atlas', undefined, { title: 'quasar quasar quasar' });
-    seed('overlap-b', 'quasar atlas', unitVector(0.3), { title: 'quasar' });
-    seed('overlap-c', 'quasar atlas', unitVector(0.2));
-    for (let i = 0; i < 5; i++) seed(`ordinary-${i}`, 'system record', unitVector(0.1));
-    for (let i = 0; i < 32; i++) seed(`neutral-${i}`, 'botanical specimen');
-    await search('quasar system', { keywordRule: 'K0', gateThreshold: 0.8 }, { max_results: 1 });
-    expect(keywordIds()).toEqual(['overlap-a', 'overlap-b', 'overlap-c']);
-    await search('quasar system', { keywordRule: 'K2', gateThreshold: 0.8 }, { max_results: 1 });
-    expect(keywordIds()).toEqual(['overlap-a', 'overlap-b', 'overlap-c']);
-    expect(candidate('overlap-a').has_vector).toBe(false);
-    expect(candidate('overlap-c').fts_rank).toBe(3);
-  });
-
-  vectorTest('C4 K2: a vector-bearing Q0-only auxiliary row outside every final arm is not fused', async () => {
-    for (let i = 0; i < 3; i++) {
-      seed(`selected-rare-${i}`, 'quasar atlas', unitVector(0.99 - i / 100));
-      vdb.query('UPDATE state_entries SET storage_strength = 5, retrieval_strength = 5, times_derived = 10 WHERE entry_id = ?')
-        .run(`selected-rare-${i}`);
-    }
-    const auxiliary = seed('q0-only-vector', 'system record', unitVector(-0.8), { title: 'system system system system system' });
-    vdb.query('UPDATE state_entries SET storage_strength = 0, retrieval_strength = 0 WHERE id = ?').run(auxiliary);
-    for (let i = 0; i < 5; i++) seed(`ordinary-${i}`, 'system record', unitVector(0));
-    for (let i = 0; i < 31; i++) seed(`neutral-${i}`, 'botanical specimen');
-    await search('quasar system', { keywordRule: 'K0', gateThreshold: 0.8 }, { max_results: 1 });
-    expect(candidate('q0-only-vector').fts_rank).not.toBeNull();
-    expect(candidate('q0-only-vector').vec_rank).toBeNull();
-    expect(candidate('q0-only-vector').importance_rank).toBeNull();
-    const original = vdb.query.bind(vdb);
-    const inspected: number[] = [];
-    const sqlSpy = spyOn(vdb, 'query').mockImplementation((sql: string) => {
-      const statement = original(sql);
-      if (sql.includes('SELECT rowid FROM vec_state_entries WHERE rowid IN')) return { all: (...args: any[]) => {
-        inspected.push(...args);
-        return statement.all(...args);
-      } } as any;
-      return statement;
-    });
-    try {
-      await search('quasar system', { keywordRule: 'K2', gateThreshold: 0.8 }, { max_results: 1 });
-      expect(trace.applied_rule).toBe('K2');
-      expect(inspected).toContain(auxiliary); // really inspected by the auxiliary lookup
-      expect(trace.candidates.some(row => row.entry_id === 'q0-only-vector')).toBe(false);
-      expect(keywordIds().sort()).toEqual(['selected-rare-0', 'selected-rare-1', 'selected-rare-2']);
-      assertVector('q0-only-vector');
-    } finally { sqlSpy.mockRestore(); }
-  });
-
-  vectorTest('C4: tokenizer frequency counts documents once, excludes invalid/retired rows and includes no-vector rows', async () => {
-    for (let i = 0; i < 40; i++) {
-      seed(`frequency-${i}`, `${i < 4 ? 'boundary ' : ''}${i < 5 ? 'crowded ' : ''}${i === 0 ? 'runs CP-stm-079 alpha' : 'botanical specimen'}`,
-        i === 0 ? unitVector(0.9) : undefined,
-        { title: i === 0 ? 'alpha' : `record-${i}`, section: i === 0 ? 'alpha' : 'fixtures' });
-    }
-    vdb.query('UPDATE state_entries SET tags = ?, triggers = ? WHERE entry_id = ?')
-      .run('["alpha"]', '["alpha"]', 'frequency-0');
-    seed('invalid-frequency', 'boundary crowded alpha', undefined, { invalid: true });
-    seed('retired-frequency', 'boundary crowded alpha', undefined, { type: 'context_consolidated' });
-    await search('BOUNDARY boundary crowded qwertyz Alpha CP-stm-079 running', { keywordRule: 'K1', distinctiveCeiling: 0.10 });
-    expect(trace.N).toBe(40);
-    const term = (value: string) => trace.terms.find(term => term.term === value)!;
-    expect(trace.terms.map(term => term.term)).toEqual(['boundary', 'crowded', 'qwertyz', 'alpha', 'cp', 'stm', '079', 'running']);
-    expect(term('boundary')).toEqual({ term: 'boundary', df: 4, distinctive: true });
-    expect(term('crowded')).toEqual({ term: 'crowded', df: 5, distinctive: false });
-    expect(term('qwertyz')).toEqual({ term: 'qwertyz', df: 0, distinctive: true });
-    expect(term('alpha')).toEqual({ term: 'alpha', df: 1, distinctive: true });
-    expect(term('running').df).toBe(1); // porter stemming: runs ↔ running
-    for (const token of ['cp', 'stm', '079']) expect(term(token).df).toBe(1);
-    expect(vdb.query(`SELECT 1 FROM vec_state_entries WHERE rowid = (SELECT id FROM state_entries WHERE entry_id = 'frequency-3')`).get()).toBeNull();
-    await search('boundary crowded', { keywordRule: 'K1', distinctiveCeiling: 0 });
-    expect(trace.terms.every(term => term.distinctive === false)).toBe(true); // floor 3, not floor 4
-    expect(trace.applied_rule).toBe('K0');
-    await search('alpha boundary', { keywordRule: 'K1' }, { type: 'decision' });
-    expect(trace.N).toBe(40); // request filter has zero matches, but df is still project-wide
-    expect(trace.terms.find(term => term.term === 'boundary')!.df).toBe(4);
-  });
-
-  vectorTest('C4: the minimum distinctive ceiling is 3 even when c × N is smaller', async () => {
-    seed('floor-a', 'liminal crowded', unitVector(0.1));
-    seed('floor-b', 'liminal crowded');
-    seed('floor-c', 'liminal crowded');
-    seed('floor-d', 'crowded');
-    const result = await search('liminal crowded', { keywordRule: 'K1', distinctiveCeiling: 0 });
-    expect(trace.terms).toEqual([
-      { term: 'liminal', df: 3, distinctive: true },
-      { term: 'crowded', df: 4, distinctive: false },
-    ]);
-    expect(trace.applied_rule).toBe('K1');
-    expect(ids(result)).toContain('floor-a');
-  });
-
-  for (const keywordRule of ['K1', 'K2'] as const) {
-    vectorTest(`C4 ${keywordRule}: ASCII aliases deduplicate but Ã/ã remain separate and preserve non-ASCII exact admission`, async () => {
-      seed('unicode-upper-target', 'Ã', unitVector(0), { title: 'Ã' });
-      for (let i = 0; i < 4; i++) seed(`unicode-lower-${i}`, 'ã', unitVector(0), { title: 'ã' });
-      const result = await search('ALIAS alias Alias Ã ã', { keywordRule, gateThreshold: 0.8 });
-      expect(trace.applied_rule).toBe(keywordRule);
-      expect(trace.terms).toEqual([
-        { term: 'alias', df: 0, distinctive: true },
-        { term: 'Ã', df: 1, distinctive: true },
-        { term: 'ã', df: 4, distinctive: false },
-      ]);
-      expect(ids(result)).toEqual(['unicode-upper-target']);
-      expect(candidate('unicode-upper-target').keyword_match).toBe(true);
-      expect(candidate('unicode-lower-0').keyword_match).toBe(false);
-      expect(candidate('unicode-lower-0').in_keyword_list).toBe(keywordRule === 'K1');
-      expect(candidate('unicode-lower-0').semantic_similarity!).toBeLessThan(0.8);
-    });
-  }
-
-  vectorTest('C5: a vector-bearing candidate outside top-k has null measured similarity, not no-vector fallback', async () => {
+  vectorTest('C5: a vector-bearing candidate outside top-k has null measured similarity, not fabricated absence', async () => {
     keywordCorpus();
     for (let i = 0; i < 4; i++) seed(`nearer-${i}`, 'aubergine specimen', unitVector(0.99 - i / 100));
-    await search('quasar system', { keywordRule: 'K1', gateThreshold: 0.8 }, { max_results: 1 });
+    await search('quasar system', { gateThreshold: 0.8 }, { max_results: 1 });
     const row = candidate('ordinary-vector');
-    expect(row.has_vector).toBe(true);
+    expect(row.has_vector).toBeNull();
     expect(row.vec_rank).toBeNull();
     expect(row.semantic_similarity).toBeNull();
-    expect(row.keyword_match).toBe(false);
-    expect(row.admitted).toBe(false);
+    expect(row.keyword_match).toBe(true);
+    expect(row.admitted).toBe(true);
+    assertVector('ordinary-vector'); // physical presence is not a search-arm observation
   });
 
-  vectorTest('C5/C9: operational K1 isolates phrase-only admission from ordinary words and an unmeasured vector', async () => {
-    const triggerId = seed('trigger-only', 'aubergine specimen', unitVector(-0.5), { foundational: true });
-    vdb.query('UPDATE state_entries SET triggers = ? WHERE id = ?').run('["  THEORY of change  ", " ", 7]', triggerId);
+  vectorTest('C5/C9 K0: phrase-only admission survives keyword overflow and an unmeasured vector', async () => {
+    const triggerId = seed('trigger-only', 'aubergine specimen '.repeat(80), unitVector(-0.5), { foundational: true });
+    vdb.query('UPDATE state_entries SET triggers = ? WHERE id = ?').run('[7, " ", "  THEORY of change  "]', triggerId);
     vdb.query('UPDATE state_entries SET storage_strength = 5, retrieval_strength = 5, times_derived = 10 WHERE id = ?').run(triggerId);
-    // These common words cannot qualify, while the unmatched rare word (df=0)
-    // keeps K1 operational. The physical target lies outside M=3 vector neighbors.
-    for (let i = 0; i < 4; i++) seed(`trigger-filler-${i}`, 'theory change history empire', unitVector(0.95 - i / 100));
+    // Four stronger title/body matches fill the M=3 keyword budget. The target's
+    // long body weakens its indexed trigger match; nearer vectors fill vec0's M.
+    for (let i = 0; i < 4; i++) seed(`trigger-filler-${i}`, 'theory change history empire', unitVector(0.95 - i / 100),
+      { title: 'theory theory change change history history empire empire' });
     vdb.query("UPDATE state_entries SET confidence = 0.05 WHERE entry_id LIKE 'trigger-filler-%'").run();
-    const tuning = { keywordRule: 'K1' as const, gateThreshold: 0.8 };
-    const positive = await search('what is our theory of change here absentterm', tuning, { max_results: 1 });
+    const positive = await search('what is our theory of change here', {}, { max_results: 1 });
+    expect(candidate('trigger-only')).toMatchObject({
+      in_keyword_list: false, fts_rank: null, vec_rank: null, importance_rank: 1,
+      semantic_similarity: null, has_vector: null, keyword_match: false, trigger_match: true, admitted: true,
+    });
+    expect(trace.candidates.filter(row => row.in_keyword_list)).toHaveLength(3);
+    expect(trace.candidates.filter(row => row.vec_rank !== null)).toHaveLength(3);
     const row = positive.results.find(row => row.entry_id === 'trigger-only')!;
     expect(row).toBeDefined();
     expect(row.scoring_breakdown).toMatchObject({ semantic_similarity: null, keyword_match: false, trigger_match: true });
-    expect(trace.applied_rule).toBe('K1');
     expect(trace.semantic_arm_operational).toBe(true);
-    expect(trace.terms.find(term => term.term === 'absentterm')).toEqual({ term: 'absentterm', df: 0, distinctive: true });
-    for (const term of ['theory', 'change']) expect(trace.terms.find(row => row.term === term)!.distinctive).toBe(false);
-    expect(candidate('trigger-only').has_vector).toBe(true);
-    expect(candidate('trigger-only').vec_rank).toBeNull();
     assertVector('trigger-only');
-    for (const query of ['history of the empire absentterm', '  history of the empire absentterm  ', 'a change in theory absentterm']) {
-      const negative = await search(query, tuning, { max_results: 1 });
+    for (const query of ['history of the empire', '  history of the empire  ', 'a change in theory']) {
+      const negative = await search(query, {}, { max_results: 1 });
       expect(ids(negative)).not.toContain('trigger-only');
-      expect(trace.applied_rule).toBe('K1');
       expect(trace.semantic_arm_operational).toBe(true);
       expect(candidate('trigger-only').trigger_match).toBe(false);
       expect(candidate('trigger-only').keyword_match).toBe(false);
@@ -1747,38 +1507,25 @@ describe('CP-stm-080: cosine, eligibility, keyword rules and trace', () => {
     }
     for (const triggers of ['not-json', '42', '{}', '["", "   ", 7, null]']) {
       vdb.query('UPDATE state_entries SET triggers = ? WHERE id = ?').run(triggers, triggerId);
-      const result = await search('theory of change absentterm', tuning, { max_results: 1 });
+      const result = await search('theory of change', {}, { max_results: 1 });
       expect(ids(result)).not.toContain('trigger-only');
       expect(candidate('trigger-only').trigger_match).toBe(false);
     }
   });
 
   vectorTest('C6: per-field overrides honor zero, omitted defaults and successive-call isolation', async () => {
-    expect(RELEVANCE_GATEKEEPER_THRESHOLD).toBe(0.71875);
-    expect(SEARCH_KEYWORD_RULE).toBe('K0');
-    expect(SEARCH_DISTINCTIVE_CEILING).toBe(0.10);
-    seed('default-above', 'aubergine specimen', unitVector(0.72));
-    seed('default-below', 'botanical specimen', unitVector(0.71));
+    expect(RELEVANCE_GATEKEEPER_THRESHOLD).toBe(0.57);
+    seed('default-above', 'aubergine specimen', unitVector(0.58));
+    seed('default-below', 'botanical specimen', unitVector(0.56));
     seed('zero-target', 'celadon specimen', unitVector(0));
     const defaults = await search('unshared vocabulary');
     expect(ids(defaults)).toEqual(['default-above']);
-    expect(trace.applied_rule).toBe('K0');
     const zero = await search('unshared vocabulary', { gateThreshold: 0 });
     expect(ids(zero)).toContain('zero-target');
     const notZero = await search('unshared vocabulary', { gateThreshold: 0.001 });
     expect(ids(notZero)).not.toContain('zero-target');
     const reset = await search('unshared vocabulary');
     expect(ids(reset)).toEqual(['default-above']);
-    keywordCorpus();
-    const narrow = await search('quasar system', { keywordRule: 'K1', distinctiveCeiling: 0 });
-    expect(ids(narrow)).not.toContain('ordinary-vector');
-    const wide = await search('quasar system', { keywordRule: 'K1', distinctiveCeiling: 0.9 });
-    expect(ids(wide)).toContain('ordinary-vector');
-    const defaultRule = await search('quasar system');
-    expect(ids(defaultRule)).toContain('ordinary-vector');
-    expect(trace.applied_rule).toBe('K0');
-    expect(trace.N).toBeNull();
-    expect(trace.terms.find(term => term.term === 'system')!.distinctive).toBeNull();
   });
 
   vectorTest('C6: config remains seventh, delivery eighth; trace observes the union before the cutoff', async () => {
@@ -1805,48 +1552,43 @@ describe('CP-stm-080: cosine, eligibility, keyword rules and trace', () => {
     expect(candidate('delivery-strong').status_multiplier).toBe(result.results[0].scoring_breakdown!.status_multiplier);
   });
 
-  for (const keywordRule of ['K0', 'K1', 'K2'] as const) {
-    vectorTest(`C6 ${keywordRule}: trace on/off results and delivery are identical, with a single copied-data sink before top N`, async () => {
-      keywordCorpus();
-      const query = 'quasar system';
-      provider.registerQueryEmbedding(query, queryVector);
-      const input = { query, max_results: 2, include_scoring: true };
-      const before = new Map<string, DeliveredEntryState>();
-      const after = new Map<string, DeliveredEntryState>();
-      const baseline = await hybridSearch(vdb, input, provider, ctx, true, null, undefined, before, { keywordRule, gateThreshold: 0.8 });
-      let calls = 0;
-      const traced = await hybridSearch(vdb, input, provider, ctx, true, null, undefined, after, {
-        keywordRule, gateThreshold: 0.8, trace: value => {
-          calls++;
-          expect(after.size).toBe(0); // synchronous and before delivery/top-N processing
-          trace = structuredClone(value);
-          value.candidates[0].entry_id = 'sink-only-mutation';
-          value.candidates[0].final_score = -999;
-          value.candidates.length = 0;
-          value.terms[0].df = 999;
-        },
-      });
-      expect(calls).toBe(1);
-      expect(traced).toEqual(baseline);
-      expect([...after.entries()]).toEqual([...before.entries()]);
-      expect(trace.candidates.length).toBeGreaterThan(traced.results.length);
+  vectorTest('C6: trace on/off results and delivery are identical, with a single copied-data sink before top N', async () => {
+    keywordCorpus();
+    const query = 'quasar system';
+    provider.registerQueryEmbedding(query, queryVector);
+    const input = { query, max_results: 2, include_scoring: true };
+    const before = new Map<string, DeliveredEntryState>();
+    const after = new Map<string, DeliveredEntryState>();
+    const baseline = await hybridSearch(vdb, input, provider, ctx, true, null, undefined, before, { gateThreshold: 0.8 });
+    let calls = 0;
+    const traced = await hybridSearch(vdb, input, provider, ctx, true, null, undefined, after, {
+      gateThreshold: 0.8, trace: value => {
+        calls++;
+        expect(after.size).toBe(0); // synchronous and before delivery/top-N processing
+        trace = structuredClone(value);
+        value.candidates[0].entry_id = 'sink-only-mutation';
+        value.candidates[0].final_score = -999;
+        value.candidates.length = 0;
+      },
     });
-  }
+    expect(calls).toBe(1);
+    expect(traced).toEqual(baseline);
+    expect([...after.entries()]).toEqual([...before.entries()]);
+    expect(trace.candidates.length).toBeGreaterThan(traced.results.length);
+  });
 
-  vectorTest('C6: K0 tracing performs no C4 lookup and unknown vector presence stays null', async () => {
+  vectorTest('C6: tracing performs no auxiliary lookup and unknown vector presence stays null', async () => {
     keywordCorpus();
     const original = vdb.query.bind(vdb);
     const sqlSpy = spyOn(vdb, 'query').mockImplementation((sql: string) => {
       if (sql.includes('FROM state_entries_fts f JOIN state_entries')
         || sql.includes('SELECT rowid FROM state_entries_fts WHERE')
-        || sql.includes('SELECT rowid FROM vec_state_entries WHERE rowid IN')) throw new Error('K0 trace performed C4 work');
+         || sql.includes('SELECT rowid FROM vec_state_entries WHERE rowid IN')) throw new Error('trace performed auxiliary work');
       return original(sql);
     });
     try {
-      await search('quasar system', { keywordRule: 'K0' });
-      expect(trace.applied_rule).toBe('K0');
-      expect(trace.N).toBeNull();
-      expect(trace.terms.every(term => term.df === null && term.distinctive === null)).toBe(true);
+      await search('quasar system');
+      expect(Object.keys(trace).sort()).toEqual(['candidates', 'excluded_invalid_vector_count', 'semantic_arm_operational']);
       expect(candidate('semantic-anchor').has_vector).toBe(true); // observed by vec0
       expect(candidate('no-vector-strong').has_vector).toBeNull(); // not inspected; not fabricated absence
       expect(trace.excluded_invalid_vector_count).toBe(0); // the ordinary C1b count was obtained
@@ -1862,23 +1604,18 @@ describe('CP-stm-080: cosine, eligibility, keyword rules and trace', () => {
     expect(delivery.size).toBe(0);
   });
 
-  vectorTest('C6: requested K0 has no rule fallback when semantics are unavailable, and uncomputed values stay null', async () => {
+  vectorTest('C6: unavailable semantics keep keyword recall and uncomputed values stay null', async () => {
     keywordCorpus();
     provider.shouldReturnNull = true;
-    const result = await search('quasar system', { keywordRule: 'K0' });
+    const result = await search('quasar system');
     expect(ids(result)).toContain('ordinary-vector');
-    expect(trace.requested_rule).toBe('K0');
-    expect(trace.applied_rule).toBe('K0');
-    expect(trace.fallback_reason).toBeNull();
     expect(trace.semantic_arm_operational).toBe(false);
-    expect(trace.N).toBeNull();
     expect(trace.excluded_invalid_vector_count).toBeNull();
-    expect(trace.terms.every(term => term.df === null && term.distinctive === null)).toBe(true);
     expect(candidate('ordinary-vector').has_vector).toBeNull();
     expect(candidate('ordinary-vector').semantic_similarity).toBeNull();
   });
 
-  vectorTest('C3/C4/C5: metadata and sanitized-empty guards do no embedding or frequency work', async () => {
+  vectorTest('C3/C5: metadata and sanitized-empty guards do no embedding or query-search work', async () => {
     seed('guard-target', 'aubergine specimen', unitVector(0.9));
     const original = vdb.query.bind(vdb);
     const sqlSpy = spyOn(vdb, 'query').mockImplementation((sql: string) => {
@@ -1889,7 +1626,7 @@ describe('CP-stm-080: cosine, eligibility, keyword rules and trace', () => {
     try {
       for (const query of [undefined, '', '   ', 'the and of', '!?-;']) {
         const result = await hybridSearch(vdb, { query, include_scoring: true }, provider, ctx, true, null, undefined, undefined,
-          { keywordRule: 'K2', trace: value => { traces.push(value); } });
+          { trace: value => { traces.push(value); } });
         expect(result).not.toHaveProperty('query_expanded');
         for (const row of result.results) expect(row).not.toHaveProperty('scoring_breakdown');
         if (query?.trim()) expect(result.results).toEqual([]);
@@ -1908,7 +1645,7 @@ describe('CP-stm-080: cosine, eligibility, keyword rules and trace', () => {
   });
 
   vectorTest('C7: punctuated CP identifier outranks a higher-importance ordinary-word competitor', async () => {
-    seed('identifier-target', 'CP-stm-079 system fix', unitVector(0.6));
+    seed('identifier-target', 'CP-stm-079 system fix', unitVector(0.5));
     seed('ordinary-overview', 'system overview', undefined, { type: 'decision', foundational: true });
     vdb.query('UPDATE state_entries SET storage_strength = 5, confidence = 0.98, times_derived = 10 WHERE entry_id = ?')
       .run('ordinary-overview');

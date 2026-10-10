@@ -746,7 +746,7 @@ export interface SearchResult {
 export interface ScoringBreakdown {
   /** True cosine for vector-arm candidates only; null means not measured. */
   semantic_similarity: number | null;
-  /** Keyword admission after the selected rule and its fallbacks (not rank credit). */
+  /** Keyword admission: the entry is in the FTS5 keyword candidate list (not rank credit). */
   keyword_match: boolean;
   /** A non-empty declared trigger phrase occurred in the raw query. */
   trigger_match: boolean;

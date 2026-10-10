@@ -7,7 +7,7 @@
  * ⚠ 3× overfetch from each source before fusion
  * ⚠ BM25 weights: title:5.0, content:1.0, section:2.0, tags:3.0, triggers:4.0
  * ⚠ Semantic admission uses true cosine: 1 − L2²/2 for unit vectors
- * ⚠ keyword_match is qualification/presence, NOT a BM25 threshold (CP-stm-080)
+ * ⚠ keyword_match is keyword-list presence, NOT a BM25 threshold
  * ⚠ Embed the raw query; the provider owns its search_query: prefix
  * ⚠ FTS5 query sanitization is MUST (HM-04-003)
  * ⚠ Cross-project merge: score × project_multiplier, NOT second RRF (HM-03-013)
@@ -24,8 +24,7 @@ import type {
 import {
   K_FTS, K_VECTOR, K_IMPORTANCE,
   FTS5_WEIGHTS, OVERFETCH_MULTIPLIER,
-  RELEVANCE_GATEKEEPER_THRESHOLD,
-  SEARCH_KEYWORD_RULE, SEARCH_DISTINCTIVE_CEILING, SEARCH_DISTINCTIVE_FLOOR,
+  RELEVANCE_GATEKEEPER_THRESHOLD, VEC0_MAX_K,
   TYPE_BOOSTS,
   W_SESSION, W_CALENDAR,
   STABILITY_BASE, STABILITY_MIN, STABILITY_MAX,
@@ -122,16 +121,7 @@ export interface DeliveredEntryState {
 /** CP-stm-080: internal measurement/test seam, never a tool or config parameter. */
 export interface SearchTuning {
   gateThreshold: number;
-  keywordRule: 'K0' | 'K1' | 'K2';
-  distinctiveCeiling: number;
   trace?: (trace: SearchTrace) => void;
-}
-
-export interface SearchTraceTerm {
-  term: string;
-  /** Null when frequency was not measured or the measurement was unavailable. */
-  df: number | null;
-  distinctive: boolean | null;
 }
 
 export interface SearchTraceCandidate {
@@ -156,12 +146,6 @@ export interface SearchTraceCandidate {
 }
 
 export interface SearchTrace {
-  requested_rule: SearchTuning['keywordRule'];
-  applied_rule: SearchTuning['keywordRule'];
-  fallback_reason: 'semantic_unavailable' | 'no_distinctive_terms' | 'df_error' | 'vector_presence_error' | 'qualification_error' | null;
-  /** Project-wide valid active population; null if not measured. */
-  N: number | null;
-  terms: SearchTraceTerm[];
   semantic_arm_operational: boolean;
   /** Active-type invalidated-vector eligibility population excluded by C1b; not nearest-prefix losses. */
   excluded_invalid_vector_count: number | null;
@@ -198,13 +182,13 @@ interface EntryRow {
  *
  * Pipeline:
  * 1. Sanitize query for FTS5
- * 2. Embed the raw query; vec0 semantic search among eligible rows (3× overfetch)
- * 3. FTS5 keyword search with BM25 weights and the resolved keyword rule (3× overfetch)
+ * 2. FTS5 keyword search with BM25 weights (3× overfetch)
+ * 3. Embed the raw query; vec0 semantic search among eligible rows (3× overfetch)
  * 4. importance_score ranking from scoring CTE (3× overfetch)
  * 5. RRF fusion: score = Σ 1/(K + rank)
  * 6. Post-RRF: type boost, negative feedback dampening
- * 7. Gatekeeper: true cosine ≥ T OR qualifying keyword OR phrase-in-query trigger
- *    (CP-030.04: no foundational bypass; CP-stm-080: actual-outcome K0 fallbacks)
+ * 7. Gatekeeper: true cosine ≥ T OR keyword-list presence OR phrase-in-query trigger
+ *    (CP-030.04: no foundational bypass)
  * 8. final_score = boosted_score × effective_confidence × status_multiplier
  * 9. Return top N with scoring breakdown
  */
@@ -247,7 +231,7 @@ export async function hybridSearch(
   const searchStartMs = Date.now();
 
   // ─── CP-012: Query-optional mode ─────────────────────────────
-  // When query is omitted, skip FTS5+vector+RRF pipeline and keyword qualification.
+  // When query is omitted, skip the FTS5+vector+RRF pipeline.
   // Apply metadata filters only, order by modified_at DESC.
   if (!input.query || input.query.trim() === '') {
     const localMeta = metadataOnlySearch(db, input, maxResults, projectId, delivery);
@@ -273,10 +257,11 @@ export async function hybridSearch(
   }
 
   const gateThreshold = tuning?.gateThreshold ?? RELEVANCE_GATEKEEPER_THRESHOLD;
-  const requestedKeywordRule = tuning?.keywordRule ?? SEARCH_KEYWORD_RULE;
-  const distinctiveCeiling = tuning?.distinctiveCeiling ?? SEARCH_DISTINCTIVE_CEILING;
 
-  // Step 2: the actual vector outcome must be known before choosing K2's keyword query.
+  // Step 2: keyword-list membership supplies admission and rank credit (K0).
+  const ftsResults = fts5Search(db, sanitizedQuery, overfetch, input);
+
+  // Step 3: embed the query as written, then search eligible vectors.
   // The provider, not search, supplies the model's search_query: prefix.
   let vecResults: Map<number, { rank: number; distance: number }> = new Map();
   let queryEmbedding: Float32Array | null = null;
@@ -291,77 +276,6 @@ export async function hybridSearch(
   }
 
   const semanticArmOperational = queryEmbedding !== null && vecResults.size > 0;
-  let keywordRule: SearchTuning['keywordRule'] = requestedKeywordRule;
-  let fallbackReason: SearchTrace['fallback_reason'] = null;
-  let population: number | null = null;
-  let terms: SearchTraceTerm[] = queryTerms(query).map(term => ({ term, df: null, distinctive: null }));
-  let distinctiveTerms: string[] = [];
-  if (!semanticArmOperational) {
-    keywordRule = 'K0';
-    if (requestedKeywordRule !== 'K0') fallbackReason = 'semantic_unavailable';
-  }
-  // C4 lookups serve qualification only. A trace never causes additional lookups.
-  if (keywordRule !== 'K0') {
-    try {
-      const frequencies = queryTermFrequencies(db, terms, distinctiveCeiling);
-      population = frequencies.N;
-      terms = frequencies.terms;
-      distinctiveTerms = terms.filter(term => term.distinctive).map(term => term.term);
-      if (distinctiveTerms.length === 0) {
-        keywordRule = 'K0';
-        fallbackReason = 'no_distinctive_terms';
-      }
-    } catch (err) {
-      samsDebug.warn('search', 'Keyword document-frequency query failed; using K0', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-      keywordRule = 'K0';
-      fallbackReason = 'df_error';
-    }
-  }
-
-  // Step 3: Q0 stays available for a complete K0 fallback (list, ranks and admission).
-  // Auxiliary Q0/D rows do not become candidates merely because C4 inspected them.
-  const distinctiveQuery = quotedTerms(distinctiveTerms);
-  const k0Results = fts5Search(db, sanitizedQuery, overfetch, input);
-  let ftsResults = k0Results;
-  const distinctiveResults = keywordRule === 'K2'
-    ? fts5Search(db, distinctiveQuery, overfetch, input)
-    : [];
-  let distinctiveMatches = new Set<number>();
-  let vectorPresence: Map<number, boolean> | null = null;
-  if (keywordRule === 'K1') {
-    try {
-      distinctiveMatches = matchingKeywordRowids(db, distinctiveQuery, k0Results.map(row => row.rowid));
-    } catch (err) {
-      samsDebug.warn('search', 'Keyword qualification lookup failed; using K0', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-      keywordRule = 'K0';
-      fallbackReason = 'qualification_error';
-    }
-  }
-  if (keywordRule !== 'K0') {
-    // Only keyword rows need the no-vector exemption. K2 additionally inspects D
-    // before choosing its final list; vec0 membership itself already proves presence.
-    const rowids = [...new Set([...k0Results, ...distinctiveResults].map(row => row.rowid))];
-    try {
-      const stored = storedVectorRowids(db, rowids);
-      vectorPresence = new Map(rowids.map(rowid => [rowid, stored.has(rowid)]));
-      if (keywordRule === 'K2') {
-        const reserved = k0Results.filter(row => vectorPresence!.get(row.rowid) === false);
-        ftsResults = combineKeywordLists(distinctiveResults, reserved, overfetch);
-      }
-    } catch (err) {
-      samsDebug.warn('search', 'Keyword vector-presence lookup failed; using K0', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-      keywordRule = 'K0';
-      fallbackReason = 'vector_presence_error';
-      vectorPresence = null;
-      ftsResults = k0Results;
-    }
-  }
 
   // Step 4: importance_score ranking via scoring CTE
   const importanceResults = importanceScoreSearch(db, overfetch, currentSessionIndex, currentPhase, input, config);
@@ -506,9 +420,7 @@ export async function hybridSearch(
 
   // Step 7: Relevance gatekeeper (§5.2 step 5)
   const gated = candidates.filter(c => {
-    c.keyword_match = c.fts_rank !== null && (
-      keywordRule !== 'K1' || distinctiveMatches.has(c.rowid) || vectorPresence?.get(c.rowid) === false
-    );
+    c.keyword_match = c.fts_rank !== null;
     // C9 matches a declared phrase in the raw query, not individual query words.
     c.trigger_match = hasTriggerMatch(c.triggers, query);
     // CP-030.04: foundational entries pass the same gate. Carry the exact inputs
@@ -538,16 +450,11 @@ export async function hybridSearch(
   if (tuning?.trace) {
     const admittedOrder = new Map(scored.map((c, idx) => [c.rowid, { score: c.finalScore, rank: idx + 1 }]));
     tuning.trace({
-      requested_rule: requestedKeywordRule,
-      applied_rule: keywordRule,
-      fallback_reason: fallbackReason,
-      N: population,
-      terms: terms.map(term => ({ ...term })),
       semantic_arm_operational: semanticArmOperational,
       excluded_invalid_vector_count: excludedInvalidVectorCount,
       candidates: candidates.map(c => ({
         entry_id: c.entry_id,
-        has_vector: c.vec_rank !== null ? true : (vectorPresence?.get(c.rowid) ?? null),
+        has_vector: c.vec_rank !== null ? true : null,
         fts_rank: c.fts_rank,
         vec_rank: c.vec_rank,
         importance_rank: c.importance_rank,
@@ -656,7 +563,7 @@ interface MetadataRow {
 
 /**
  * Metadata-only search path (CP-012.01).
- * When query is omitted: skip FTS5, vector, RRF and keyword qualification.
+ * When query is omitted: skip FTS5, vector and RRF.
  * Apply metadata filters, return entries ordered by modified_at DESC.
  * Response uses same top-level structure but search-specific fields
  * (score, highlight, scoring_breakdown) are ABSENT.
@@ -870,6 +777,8 @@ function fts5Search(
 /**
  * vec0 semantic search (§5.2 step 2).
  * Returns Map<rowid, {rank, distance}> for RRF fusion.
+ * The nearest-M-eligible guarantee holds only while M + excluded ≤ 4096;
+ * when the KNN prefix is clamped, excluded rows can leave fewer than M eligible.
  */
 function vec0Search(
   db: Database,
@@ -896,8 +805,14 @@ function vec0Search(
     if (!counts) throw new Error('Vector eligibility count unavailable');
     excludedInvalidVectorCount = includeArchived ? 0 : counts.invalidated;
     const expandedK = limit + counts.count;
+    const knnK = Math.min(expandedK, VEC0_MAX_K);
+    if (knnK < expandedK) {
+      samsDebug.warn('search', 'vec0 KNN budget clamped to sqlite-vec limit', {
+        M: limit, excluded: counts.count, k: knnK,
+      });
+    }
     const rows = db.query<VecRow & { type: string }, [Float32Array, number, number]>(
-      `WITH nearest AS (
+      `WITH nearest AS MATERIALIZED (
          SELECT rowid, distance
          FROM vec_state_entries
          WHERE content_embedding MATCH ? AND k = ?
@@ -909,7 +824,7 @@ function vec0Search(
           ${includeArchived ? '' : 'AND se.invalid_at IS NULL'}
        ORDER BY nearest.distance
        LIMIT ?`
-    ).all(queryEmbedding, expandedK, limit)
+    ).all(queryEmbedding, knnK, limit)
       .filter(row => isActiveEntryType(row.type));
 
     rows.forEach((r, idx) => {
@@ -920,73 +835,6 @@ function vec0Search(
     samsDebug.warn('search', 'vec0 search error', { error: err instanceof Error ? err.message : String(err) });
   }
   return { results, excludedInvalidVectorCount };
-}
-
-/** Terms follow the shared sanitizer exactly, without changing any other search caller. */
-function queryTerms(query: string): string[] {
-  const sanitized = sanitizeFTS5Query(query);
-  return sanitized ? [...new Set(sanitized.split(' OR ').map(term => term.replace(/[A-Z]/g, c => c.toLowerCase())))] : [];
-}
-
-function quotedTerms(terms: string[]): string {
-  return terms.map(term => `"${term}"`).join(' OR ');
-}
-
-function queryTermFrequencies(
-  db: Database, terms: SearchTraceTerm[], ceiling: number,
-): { N: number; terms: SearchTraceTerm[] } {
-  const N = db.query<{ count: number }, []>(
-    `SELECT COUNT(*) AS count FROM state_entries
-     WHERE invalid_at IS NULL AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`,
-  ).get()!.count;
-  const maxDf = Math.max(SEARCH_DISTINCTIVE_FLOOR, Math.floor(ceiling * N));
-  const frequency = db.query<{ count: number }, [string]>(
-    `SELECT COUNT(*) AS count FROM state_entries_fts f JOIN state_entries se ON se.id = f.rowid
-     WHERE state_entries_fts MATCH ? AND se.invalid_at IS NULL
-       AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`,
-  );
-  return {
-    N,
-    terms: terms.map(({ term }) => {
-      const df = frequency.get(quotedTerms([term]))!.count;
-      return { term, df, distinctive: df <= maxDf }; // df = 0 is distinctive (DD13)
-    }),
-  };
-}
-
-function matchingKeywordRowids(db: Database, query: string, rowids: number[]): Set<number> {
-  if (rowids.length === 0) return new Set();
-  const rows = db.query<{ rowid: number }, (string | number)[]>(
-    `SELECT rowid FROM state_entries_fts WHERE state_entries_fts MATCH ?
-     AND rowid IN (${rowids.map(() => '?').join(',')})`,
-  ).all(query, ...rowids);
-  return new Set(rows.map(row => row.rowid));
-}
-
-function storedVectorRowids(db: Database, rowids: number[]): Set<number> {
-  if (rowids.length === 0) return new Set();
-  const rows = db.query<{ rowid: number }, number[]>(
-    `SELECT rowid FROM vec_state_entries WHERE rowid IN (${rowids.map(() => '?').join(',')})`,
-  ).all(...rowids);
-  return new Set(rows.map(row => row.rowid));
-}
-
-function combineKeywordLists(distinctive: FTSRow[], reserved: FTSRow[], limit: number): FTSRow[] {
-  // CP v0.2.1: reserve only R members not yet in the prefix, including overlap.
-  const remaining = new Set(reserved.map(row => row.rowid));
-  const seen = new Set<number>();
-  const combined: FTSRow[] = [];
-  for (const row of distinctive) {
-    if (!seen.has(row.rowid) && (remaining.has(row.rowid) || combined.length + remaining.size < limit)) {
-      combined.push(row);
-      seen.add(row.rowid);
-      remaining.delete(row.rowid);
-    }
-  }
-  for (const row of reserved) {
-    if (!seen.has(row.rowid)) combined.push(row);
-  }
-  return combined;
 }
 
 function searchPhaseBoost(tagsJson: string | null, section: string | null, phase: string | null): number {

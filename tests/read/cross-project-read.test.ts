@@ -1386,7 +1386,7 @@ if (!CP080_VEC_AVAILABLE) console.warn('[CP-stm-080] REPORTED SKIP: cross-projec
 describe('CP-stm-080 Phase 1: local meaning results beside remote keyword results', () => {
   const QUERY = 'screen gets darker automatically in the evening';
   const HIGH_CONTENT = 'Night light dimming schedule for the monitor panel.';
-  const COSINE = { high: 0.96, mid: 0.8, low: 0.6 };
+  const COSINE = { high: 0.96, mid: 0.8, low: 0.5 };
   const LOCAL = { high: `${LOCAL_PROJECT_ID}:61`, mid: `${LOCAL_PROJECT_ID}:62`, low: `${LOCAL_PROJECT_ID}:63` };
   const REMOTE = {
     first: `${REMOTE_PROJECT_ID}:61`, second: `${REMOTE_PROJECT_ID}:62`,
