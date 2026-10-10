@@ -336,12 +336,14 @@ export const VEC0_MAX_K = 4096;
 
 /**
  * Search-only gate, on the true-cosine scale (unit vectors; vec0's default L2).
- * nomic-embed-text-v1.5, query embedded as written. CP-stm-080 C2 pooled rule:
- * maximum true cosine over 12 off-domain controls (6 calibration + 6 former
- * held-out), plus 0.02, rounded up to 0.01. Evidence:
+ * nomic-embed-text-v1.5, query embedded as written. 0.57 is CP-stm-080 C2's
+ * separating value on the original calibration controls. The pooled rule gave
+ * 0.63, which fails criterion 2 by rejecting system-management:36 (0.6063).
+ * Kept recall-first per DD19 (CP v0.6 §5.3); threshold redesign is CP-stm-081.
+ * Evidence: Artifacts_Agents/evidence/cp080/CP-stm-080-calibration-evidence.md §4;
  * Artifacts_Agents/evidence/cp080/recalibration/CP-stm-080-recalibration-evidence.md
  */
-export const RELEVANCE_GATEKEEPER_THRESHOLD = 0.63;
+export const RELEVANCE_GATEKEEPER_THRESHOLD = 0.57;
 
 /** Token budget for available-state index (§5.5) */
 export const INDEX_TOKEN_BUDGET = 5000;
