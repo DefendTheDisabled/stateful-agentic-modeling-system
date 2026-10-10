@@ -1,6 +1,6 @@
 # SAMS v0.21.1 — Implementation Hazard Map
 Author: Principal-Partner 2026-03-13
-Edited by: Associate-Opus 2026-10-10T00:48-05:00 — CP-stm-080 C8: HM-03-004 inverted to "no foundational bypass" on the true-cosine scale; HM-04-004 retired (no query template); HM-04-005 keyword-rule status (threshold and rule values pending Phase 2)
+Edited by: Associate-Opus 2026-10-10T02:07-05:00 — CP-stm-080 v0.3 C8: HM-03-004 inverted to "no foundational bypass", gate at T = 0.57 on the true-cosine scale; HM-04-004 retired (no query template); HM-04-005 keyword rule stays K0
 
 ---
 
@@ -212,7 +212,7 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Discovered**: CP-002.04 / Assessment 2 (bypass added); CP-030.04 (bypass removed from code); CP-stm-080 (this entry corrected)
 - **Trap**: Exempting foundational entries from the relevance gatekeeper on the search path
 - **Wrong**: `... AND foundational = 0: EXCLUDE` — lets foundational entries appear with unattenuated scores regardless of query relevance
-- **Right**: `IF (semantic_sim IS NULL OR semantic_sim < T) AND keyword_match = 0 AND trigger_match = 0: EXCLUDE` for every entry, foundational included; `semantic_sim` is the true cosine `1 − d²/2` from vec0's L2 distance, T = ⟦T⟧
+- **Right**: `IF (semantic_sim IS NULL OR semantic_sim < T) AND keyword_match = 0 AND trigger_match = 0: EXCLUDE` for every entry, foundational included; `semantic_sim` is the true cosine `1 − d²/2` from vec0's L2 distance, T = 0.57 (nomic-embed-text-v1.5, query as written; evidence `Artifacts_Agents/evidence/cp080/CP-stm-080-calibration-evidence.md`)
 - **Why**: Search applies no content_gate, so nothing would attenuate a bypassed entry. The injection path has no gatekeeper at all: there the content_gate floor (0.40) attenuates foundational entries instead of excluding them.
 
 ### HM-03-005: Content gate foundational floor is 0.40, default floor is 0.10
@@ -329,7 +329,7 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Wrong**: `keyword_match = bm25_score > some_threshold`
 - **Right**: `keyword_match = 1` if the entry appeared in FTS5 MATCH results, `0` otherwise. Presence flag regardless of BM25 magnitude.
 - **Why**: The relevance gatekeeper condition `keyword_match = 0` means "not returned by FTS5 MATCH" — a binary test, not a score threshold.
-- **Status (CP-stm-080)**: Unchanged — the keyword rule stays K0, presence in the keyword list. ⟦C4-IF-SELECTED⟧
+- **Status (CP-stm-080)**: Unchanged — the keyword rule stays K0, presence in the keyword list.
 
 ### HM-04-006: sams_rate_retrieval is state-manager ONLY
 - **Spec**: §2.5 (Tool Access Model), §5.1
