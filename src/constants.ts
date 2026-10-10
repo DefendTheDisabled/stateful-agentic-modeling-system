@@ -331,8 +331,21 @@ export const FTS5_WEIGHTS = {
 /** Overfetch multiplier for search queries (§5.2) */
 export const OVERFETCH_MULTIPLIER = 3;
 
-/** Relevance gatekeeper cosine threshold (§5.2, §6.2) */
-export const RELEVANCE_GATEKEEPER_THRESHOLD = 0.25;
+/**
+ * Search-only gate, on the true-cosine scale (unit vectors; vec0's default L2).
+ * CP-stm-080 Phase 1 preserves the old gate's admission point. Phase 2 sets the
+ * final value using nomic-embed-text-v1.5 queries embedded as written.
+ */
+export const RELEVANCE_GATEKEEPER_THRESHOLD = 0.71875;
+
+/** CP-stm-080: provisional production keyword rule; Phase 2 selects K1/K2 or keeps K0. */
+export const SEARCH_KEYWORD_RULE = 'K0' as const;
+
+/** Maximum distinctive-term document frequency as a fraction of the active population. */
+export const SEARCH_DISTINCTIVE_CEILING = 0.10;
+
+/** Minimum document-frequency ceiling, including on small corpora. */
+export const SEARCH_DISTINCTIVE_FLOOR = 3;
 
 /** Token budget for available-state index (§5.5) */
 export const INDEX_TOKEN_BUDGET = 5000;

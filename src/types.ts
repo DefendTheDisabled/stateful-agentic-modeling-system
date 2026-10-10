@@ -744,6 +744,12 @@ export interface SearchResult {
 }
 
 export interface ScoringBreakdown {
+  /** True cosine for vector-arm candidates only; null means not measured. */
+  semantic_similarity: number | null;
+  /** Keyword admission after the selected rule and its fallbacks (not rank credit). */
+  keyword_match: boolean;
+  /** A non-empty declared trigger phrase occurred in the raw query. */
+  trigger_match: boolean;
   fts_contribution: number;
   vector_contribution: number;
   importance_score_contribution: number;
@@ -757,7 +763,6 @@ export interface ScoringBreakdown {
   final_score: number;
 }
 
-/** sams_search output (CP-012: query_expanded absent in query-omitted mode) */
 // ─── CP-062 embedding availability and degradation (§6.12, §6.13, §7.4) ─────
 
 /**
@@ -927,11 +932,10 @@ export interface SemanticUnavailableInfo {
   scope: 'local_project';
 }
 
+/** sams_search output; scoring breakdowns occur only on local query-mode rows. */
 export interface SearchOutput {
   results: SearchResult[];
   total_matches: number;
-  /** Present only when query is provided (search mode) */
-  query_expanded?: string;
   /**
    * CP-062 §6.13 — present only while the local realm's semantic capability is
    * unavailable. Optional, so every existing construction site stays valid.
