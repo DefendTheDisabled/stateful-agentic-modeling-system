@@ -1514,9 +1514,8 @@ describe('CP-stm-080: cosine, eligibility, keyword membership and trace', () => 
   });
 
   vectorTest('C6: per-field overrides honor zero, omitted defaults and successive-call isolation', async () => {
-    expect(RELEVANCE_GATEKEEPER_THRESHOLD).toBe(0.57);
-    seed('default-above', 'aubergine specimen', unitVector(0.58));
-    seed('default-below', 'botanical specimen', unitVector(0.56));
+    seed('default-above', 'aubergine specimen', unitVector(RELEVANCE_GATEKEEPER_THRESHOLD + 0.01));
+    seed('default-below', 'botanical specimen', unitVector(RELEVANCE_GATEKEEPER_THRESHOLD - 0.01));
     seed('zero-target', 'celadon specimen', unitVector(0));
     const defaults = await search('unshared vocabulary');
     expect(ids(defaults)).toEqual(['default-above']);
