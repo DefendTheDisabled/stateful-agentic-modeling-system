@@ -1656,4 +1656,175 @@ describe('CP-stm-080: cosine, eligibility, keyword membership and trace', () => 
     expect(candidate('identifier-target').keyword_match).toBe(true);
     expect(candidate('identifier-target').semantic_similarity!).toBeLessThan(RELEVANCE_GATEKEEPER_THRESHOLD);
   });
+
+  // ─── CP-stm-080 Part B, C13: request filters restrict vector eligibility before the cut ───
+  // Named targets share no word with 'unshared vocabulary' and declare no trigger, so only the
+  // vector arm can admit them. max_results 1 gives M = 3; four nearer rows fail the filter.
+
+  function setColumns(id: string, columns: Record<string, string | number | null>): void {
+    for (const [column, value] of Object.entries(columns)) {
+      vdb.query(`UPDATE state_entries SET ${column} = ? WHERE entry_id = ?`).run(value, id);
+    }
+  }
+
+  function seedNearOutside(columns: Record<string, string | number | null> = {}): void {
+    for (let i = 0; i < 4; i++) {
+      seed(`outside-${i}`, 'aubergine specimen', unitVector(0.99 - i / 100));
+      setColumns(`outside-${i}`, columns);
+    }
+  }
+
+  /** Records each nearest-vector query's SQL and non-embedding bindings, and counts the C1b inflation query. */
+  function spyVectorQueries() {
+    const original = vdb.query.bind(vdb);
+    const calls: { sql: string; args: unknown[] }[] = [];
+    let inflationCounts = 0;
+    const spy = spyOn(vdb, 'query').mockImplementation((sql: string) => {
+      const statement = original(sql);
+      if (sql.includes('FROM vec_state_entries vse')) inflationCounts++;
+      if (sql.includes('SELECT nearest.rowid')) return { all: (...args: any[]) => {
+        calls.push({ sql, args: args.slice(1) });
+        return statement.all(...args);
+      } } as any;
+      return statement;
+    });
+    return { calls, inflationCounts: () => inflationCounts, restore: () => spy.mockRestore() };
+  }
+
+  const C13_FILTERS: {
+    name: string;
+    input: Partial<SearchInput>;
+    inside: Record<string, string | number | null>;
+    outside?: Record<string, string | number | null>;
+  }[] = [
+    { name: 'type', input: { type: 'decision' }, inside: { type: 'decision' } },
+    { name: 'section (with its prefix rule)', input: { section: 'target' }, inside: { section: 'target/sub' } },
+    { name: 'since', input: { since: '2026-08-01' },
+      inside: { modified_at: '2026-09-01 00:00:00' }, outside: { modified_at: '2026-01-01 00:00:00' } },
+    { name: 'epistemic_status', input: { epistemic_status: ['hypothesis'] }, inside: { epistemic_status: 'hypothesis' } },
+    { name: 'subject_type', input: { subject_type: 'concept' }, inside: { subject_type: 'concept' } },
+    { name: 'subject_id', input: { subject_id: 'cp-stm-080' }, inside: { subject_id: 'cp-stm-080' } },
+    { name: 'actor_type', input: { actor_type: 'user' }, inside: { actor_type: 'user' } },
+    { name: 'actor_id', input: { actor_id: 'associate-x' }, inside: { actor_id: 'associate-x' } },
+    { name: 'confidence_min (inclusive bound)', input: { confidence_min: 0.9 },
+      inside: { confidence: 0.9 }, outside: { confidence: 0.89 } },
+    { name: 'tags (every tag must match)', input: { tags: ['alpha', 'beta'] },
+      inside: { tags: '["alpha","beta"]' }, outside: { tags: '["alpha"]' } },
+  ];
+
+  for (const filter of C13_FILTERS) {
+    vectorTest(`C13: the ${filter.name} filter restricts vector eligibility before the nearest-k cut`, async () => {
+      seedNearOutside(filter.outside);
+      seed('inside-target', 'botanical specimen', unitVector(0.9));
+      setColumns('inside-target', filter.inside);
+      seed('inside-second', 'celadon specimen', unitVector(0.8));
+      setColumns('inside-second', filter.inside);
+      const result = await search('unshared vocabulary', {}, { max_results: 1, ...filter.input });
+      expect(candidate('inside-target')).toMatchObject({
+        vec_rank: 1, has_vector: true, keyword_match: false, trigger_match: false, admitted: true,
+      });
+      expect(Math.abs(candidate('inside-target').semantic_similarity! - 0.9)).toBeLessThan(1e-6);
+      expect(candidate('inside-second').vec_rank).toBe(2);
+      expect(trace.candidates.some(row => row.entry_id.startsWith('outside-'))).toBe(false);
+      expect(ids(result)).toEqual(['inside-target']);
+    });
+  }
+
+  vectorTest('C13: filtered eligibility keeps the active-type and validity rules; include_archived admits invalidated rows only', async () => {
+    seedNearOutside();
+    seed('section-retired', 'botanical specimen', unitVector(0.999), { type: 'context_consolidated', section: 'target' });
+    seed('section-invalid', 'celadon specimen', unitVector(0.95), { invalid: true, section: 'target' });
+    seed('section-target', 'damask specimen', unitVector(0.9), { section: 'target' });
+    const current = await search('unshared vocabulary', {}, { max_results: 1, section: 'target' });
+    expect(candidate('section-target')).toMatchObject({ vec_rank: 1, admitted: true, keyword_match: false });
+    expect(trace.candidates.map(row => row.entry_id)).not.toContain('section-invalid');
+    expect(trace.candidates.map(row => row.entry_id)).not.toContain('section-retired');
+    expect(ids(current)).toEqual(['section-target']);
+
+    await search('unshared vocabulary', {}, { max_results: 1, section: 'target', include_archived: true });
+    expect(candidate('section-invalid')).toMatchObject({ vec_rank: 1, admitted: true, keyword_match: false });
+    expect(candidate('section-target').vec_rank).toBe(2);
+    expect(trace.candidates.map(row => row.entry_id)).not.toContain('section-retired');
+    assertVector('section-retired');
+  });
+
+  vectorTest('C13/DD17: a singleton eligible set returns its entry through the subquery form', async () => {
+    seedNearOutside();
+    seed('singleton-target', 'botanical specimen', unitVector(0.9));
+    setColumns('singleton-target', { subject_id: 'only-one' });
+    const vectors = spyVectorQueries();
+    try {
+      const result = await search('unshared vocabulary', {}, { max_results: 1, subject_id: 'only-one' });
+      expect(ids(result)).toEqual(['singleton-target']);
+      expect(candidate('singleton-target')).toMatchObject({ vec_rank: 1, keyword_match: false, admitted: true });
+      expect(vectors.calls).toHaveLength(1);
+      expect(vectors.calls[0].sql).toContain('rowid IN (SELECT se.id FROM state_entries se WHERE');
+    } finally { vectors.restore(); }
+  });
+
+  vectorTest('C13: an empty eligible set runs the vector query and returns nothing, without error', async () => {
+    seedNearOutside();
+    const vectors = spyVectorQueries();
+    const warn = spyOn(samsDebug, 'warn');
+    try {
+      const result = await search('unshared vocabulary', {}, { max_results: 1, subject_id: 'nobody' });
+      expect(result.results).toEqual([]);
+      expect(result.total_matches).toBe(0);
+      expect(trace.candidates).toEqual([]);
+      expect(vectors.calls).toHaveLength(1); // not an early return
+      expect(warn.mock.calls.filter(([scope]) => scope === 'search')).toEqual([]);
+    } finally { vectors.restore(); warn.mockRestore(); }
+  });
+
+  vectorTest('C13 preservation: without a request filter the C1b inflation path and its nearer-row preference are unchanged', async () => {
+    seedNearOutside();
+    seed('stale-near', 'botanical specimen', unitVector(0.995), { invalid: true });
+    seed('section-target', 'celadon specimen', unitVector(0.9), { section: 'target' });
+    const vectors = spyVectorQueries();
+    try {
+      await search('unshared vocabulary', {}, { max_results: 1 });
+      expect(vectors.inflationCounts()).toBe(1);
+      expect(vectors.calls.map(call => call.args)).toEqual([[4, 3]]); // M = 3 plus one excluded vector
+      expect(vectors.calls[0].sql).not.toContain('rowid IN');
+      expect([1, 2, 3].map(rank => trace.candidates.find(row => row.vec_rank === rank)?.entry_id))
+        .toEqual(['outside-0', 'outside-1', 'outside-2']);
+      expect(trace.candidates.find(row => row.entry_id === 'section-target')?.vec_rank ?? null).toBeNull();
+    } finally { vectors.restore(); }
+  });
+
+  vectorTest('C13: a filtered search binds k = min(M, 4096) with no inflation count; presence follows the keyword arm', async () => {
+    seed('budget-invalid', 'aubergine specimen', unitVector(0.99), { invalid: true, section: 'target' });
+    seed('budget-target', 'botanical specimen', unitVector(0.9), { section: 'target' });
+    const vectors = spyVectorQueries();
+    const warn = spyOn(samsDebug, 'warn');
+    const searchWarnings = () => warn.mock.calls.filter(([scope]) => scope === 'search');
+    try {
+      await search('unshared vocabulary', {}, { max_results: 2, section: 'target' });
+      expect(vectors.inflationCounts()).toBe(0);
+      expect(vectors.calls.at(-1)!.args).toEqual(['target', 'target', 6, 6]); // filter bindings, k = M, LIMIT M
+      expect(vectors.calls.at(-1)!.sql).toContain('WITH nearest AS MATERIALIZED (');
+      expect(candidate('budget-target').vec_rank).toBe(1);
+
+      await search('unshared vocabulary', {}, { max_results: 1365, section: 'target' });
+      expect(vectors.calls.at(-1)!.args).toEqual(['target', 'target', 4095, 4095]);
+      expect(searchWarnings()).toEqual([]);
+
+      await search('unshared vocabulary', {}, { max_results: 1366, section: 'target' });
+      expect(vectors.calls.at(-1)!.args).toEqual(['target', 'target', 4096, 4098]);
+      expect(searchWarnings()).toEqual([['search', 'vec0 KNN budget clamped to sqlite-vec limit', {
+        M: 4098, k: 4096, filtered: true,
+      }]]);
+      expect(candidate('budget-target').vec_rank).toBe(1);
+      expect(vectors.inflationCounts()).toBe(0);
+
+      // An explicit zero bound is a filter the keyword arm expresses; empty arrays and
+      // include_archived alone are not, so they keep the C1b path.
+      await search('unshared vocabulary', {}, { max_results: 2, confidence_min: 0 });
+      expect(vectors.inflationCounts()).toBe(0);
+      expect(vectors.calls.at(-1)!.args).toEqual([0, 6, 6]);
+      await search('unshared vocabulary', {}, { max_results: 2, epistemic_status: [], tags: [], include_archived: true });
+      expect(vectors.inflationCounts()).toBe(1);
+      expect(vectors.calls.at(-1)!.args).toEqual([6, 6]);
+    } finally { vectors.restore(); warn.mockRestore(); }
+  });
 });

@@ -1726,3 +1726,174 @@ describe('CP-stm-080 Phase 1: sams_search tool wrapper', () => {
     expect(root.hybridSearch).toBe(hybridSearch);
   });
 });
+
+// ─── CP-stm-080 Part B: scoped vector routes through the real tool wrappers ───
+// Default budgets (file 8, session 20, state 10) give old physical vector budgets of 48, 60
+// and 30. Each fixture puts more nearer rows outside the scope than that, plus one farther,
+// vector-only named target inside it whose text shares no word with the query.
+
+const toolVecProbe = createTestDb();
+const toolVectorTest = test.skipIf(!toolVecProbe.vecAvailable);
+if (!toolVecProbe.vecAvailable) console.warn('CP-stm-080 Part B tool vector tests skipped: sqlite-vec could not load');
+cleanupDb(toolVecProbe.db);
+
+describe('CP-stm-080 Part B: scoped file, session and state searches through the tools', () => {
+  let db: Database;
+  let openCodeDb: Database;
+  const QUERY = 'unshared vocabulary';
+  const ctx = {
+    sessionID: 'ses_cp080_partb_tool', messageID: 'msg_cp080_partb_tool', agent: 'test-agent',
+    directory: PROJECT_PATHS.MAIN, worktree: PROJECT_PATHS.MAIN, abort: new AbortController().signal,
+    metadata: () => {}, ask: async () => {},
+  } as any;
+
+  function unitVector(cosine: number): Float32Array {
+    const vector = new Float32Array(768);
+    vector[0] = cosine;
+    vector[1] = Math.sqrt(1 - cosine * cosine);
+    expect(Array.from(vector).reduce((sum, x) => sum + x * x, 0)).toBeCloseTo(1, 6);
+    return vector;
+  }
+
+  function assertVector(table: string, rowid: number): void {
+    expect(db.query(`SELECT rowid FROM ${table} WHERE rowid = ?`).get(rowid)).toEqual({ rowid });
+  }
+
+  function addFile(path: string): number {
+    return db.query<{ id: number }, [string, string]>(`
+      INSERT INTO project_file_manifest (file_path, file_hash, file_mtime, file_size, parser_type,
+        file_category, write_authority, index_status)
+      VALUES (?, ?, 0, 0, 'markdown', 'project_file', 'project', 'indexed') RETURNING id
+    `).get(path, `hash:${path}`)!.id;
+  }
+
+  function addFileChunk(fileId: number, name: string, cosine: number): void {
+    const id = db.query<{ id: number }, [number, string, string, string, string]>(`
+      INSERT INTO project_files (file_id, section_key, section_hash, chunk_index, chunk_content,
+        line_start, line_end, section_heading, embedding_status)
+      VALUES (?, ?, ?, 0, ?, 1, 2, ?, 'complete') RETURNING id
+    `).get(fileId, name, `h:${name}`, `${name} aubergine specimen`, name)!.id;
+    db.query('INSERT INTO vec_project_files(rowid, chunk_embedding) VALUES (?, ?)').run(id, unitVector(cosine));
+    assertVector('vec_project_files', id);
+  }
+
+  let sessionRowId = 1;
+  function addSessionMessage(sessionId: string, messageIndex: number, cosine: number): void {
+    const id = sessionRowId++;
+    db.query(`
+      INSERT INTO session_message_embeddings (id, session_id, message_index, chunk_index, role,
+        content_hash, content_preview, embedding_status)
+      VALUES (?, ?, ?, 0, 'user', ?, ?, 'complete')
+    `).run(id, sessionId, messageIndex, `hash:${id}`, `${sessionId}:${messageIndex}`);
+    db.query(`INSERT INTO session_content_fts (rowid, session_id, message_id, chunk_index, content)
+      VALUES (?, ?, ?, 0, 'aubergine specimen')`).run(id, sessionId, messageIndex);
+    db.query('INSERT INTO vec_session_messages(rowid, content_embedding) VALUES (?, ?)').run(id, unitVector(cosine));
+    assertVector('vec_session_messages', id);
+  }
+
+  function addEntry(entryId: string, section: string, cosine: number): void {
+    const id = db.query<{ id: number }, [string, string, string]>(`
+      INSERT INTO state_entries (
+        entry_id, type, title, content, section, actor_type, confidence,
+        epistemic_status, injection_priority, storage_strength, retrieval_strength,
+        foundational, created_at, modified_at
+      ) VALUES (?, 'observation', ?, 'aubergine specimen', ?, 'agent', 0.8, 'verified', 'SEARCH_AVAILABLE',
+                1, 1, 0, datetime('now'), datetime('now')) RETURNING id
+    `).get(entryId, entryId, section)!.id;
+    db.query('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(id, unitVector(cosine));
+    assertVector('vec_state_entries', id);
+  }
+
+  function toolsWith(provider: MockEmbeddingProvider) {
+    return createOpenCodeTools({
+      db, readDb: db, embeddingProvider: provider, vecAvailable: true, sessionManager: new SessionManager(),
+      federationDb: null, projectPath: PROJECT_PATHS.MAIN, sessionDb: openCodeDb, resolvedConfig: CONFIG_DEFAULTS,
+    });
+  }
+
+  function healthyTools() {
+    const provider = new MockEmbeddingProvider();
+    provider.registerQueryEmbedding(QUERY, unitVector(1));
+    return toolsWith(provider);
+  }
+
+  const shapeOf = (payload: object): string[] => Object.keys(payload).filter(key => key !== 'semantic_unavailable').sort();
+
+  beforeAll(() => {
+    if (!toolVecProbe.vecAvailable) return;
+    const created = createTestDb();
+    db = created.db;
+    expect(created.vecAvailable).toBe(true);
+    seedProjectMeta(db, 'test-project');
+    db.exec("INSERT OR REPLACE INTO project_meta (key, value) VALUES ('project_uuid', 'test-uuid-001')");
+    openCodeDb = createOpenCodeTestDb();
+    seedOpenCodeData(openCodeDb);
+
+    const outside = addFile('outside/near.md');
+    for (let i = 0; i < 50; i++) addFileChunk(outside, `outside-${i}`, 0.99 - i / 1000);
+    addFileChunk(addFile('inside/target.md'), 'file-target', 0.5);
+
+    for (let i = 0; i < 62; i++) addSessionMessage('ses_cp080_other', i, 0.99 - i / 1000);
+    addSessionMessage('ses_cp080_target', 0, 0.5);
+
+    for (let i = 0; i < 32; i++) addEntry(`cp080-outside-${i}`, 'fixtures', 0.99 - i / 1000);
+    addEntry('cp080-section-target', 'cp080-target', 0.9);
+  });
+
+  afterAll(() => {
+    if (!toolVecProbe.vecAvailable) return;
+    cleanupDb(db);
+    openCodeDb.close();
+  });
+
+  toolVectorTest('file_search: a path-filtered call returns its in-scope semantic target in the unchanged output shape', async () => {
+    expect(db.query('SELECT vec_version() AS version').get()).toMatchObject({ version: expect.any(String) });
+    const parsed = JSON.parse(await healthyTools().file_search.execute({ query: QUERY, file_path_pattern: 'inside/*' } as never, ctx));
+    expect(shapeOf(parsed)).toEqual(['results', 'total_matches', 'truncated']);
+    expect(parsed.results.map((row: any) => row.section_heading)).toEqual(['file-target']);
+    expect(parsed.results[0]).toMatchObject({
+      project_id: 'test-project', file_path: 'inside/target.md', match_type: 'semantic',
+      file_category: 'project_file', write_authority: 'project',
+    });
+    const unscoped = JSON.parse(await healthyTools().file_search.execute({ query: QUERY } as never, ctx));
+    expect(unscoped.results.map((row: any) => row.section_heading)).not.toContain('file-target');
+  });
+
+  toolVectorTest('session_search: a session-scoped call returns its in-session semantic target in the unchanged output shape', async () => {
+    const parsed = JSON.parse(await healthyTools().session_search.execute({ query: QUERY, session_id: 'ses_cp080_target' } as never, ctx));
+    const rows = Array.isArray(parsed) ? parsed : parsed.results;
+    expect(rows).toHaveLength(1);
+    expect(Object.keys(rows[0]).sort()).toEqual(['content_excerpt', 'match_type', 'message_index', 'role', 'score', 'session_id']);
+    expect(rows[0]).toMatchObject({ session_id: 'ses_cp080_target', message_index: 0, match_type: 'semantic' });
+    const unscoped = JSON.parse(await healthyTools().session_search.execute({ query: QUERY } as never, ctx));
+    const unscopedRows = Array.isArray(unscoped) ? unscoped : unscoped.results;
+    expect(unscopedRows.map((row: any) => row.session_id)).not.toContain('ses_cp080_target');
+  });
+
+  toolVectorTest('sams_search: a section-filtered call returns its in-section semantic target in the unchanged output shape', async () => {
+    const parsed = JSON.parse(await healthyTools().sams_search.execute({ query: QUERY, section: 'cp080-target' } as never, ctx));
+    expect(shapeOf(parsed)).toEqual(['results', 'total_matches']);
+    expect(parsed.results.map((row: any) => row.entry_id)).toEqual(['cp080-section-target']);
+    expect(parsed.results[0]).toMatchObject({ project_id: 'test-project', section: 'cp080-target' });
+    const unscoped = JSON.parse(await healthyTools().sams_search.execute({ query: QUERY } as never, ctx));
+    expect(unscoped.results.map((row: any) => row.entry_id)).not.toContain('cp080-section-target');
+  });
+
+  toolVectorTest('annotations: scoped calls under a local composition refusal still carry semantic_unavailable and the empty-session notice', async () => {
+    const refusing = Object.assign(new MockEmbeddingProvider(), {
+      localUnavailable: { reason: 'broker_composition_refused', detail: 'realm_composition_conflict' } as const,
+    });
+    refusing.shouldReturnNull = true;
+    const tools = toolsWith(refusing);
+    const file = JSON.parse(await tools.file_search.execute({ query: QUERY, file_path_pattern: 'inside/*' } as never, ctx));
+    expect(file.semantic_unavailable).toMatchObject({ scope: 'local_project' });
+    expect(file.results).toEqual([]);
+    const session = JSON.parse(await tools.session_search.execute({ query: QUERY, session_id: 'ses_cp080_target' } as never, ctx));
+    expect(session.semantic_unavailable).toMatchObject({ scope: 'local_project' });
+    expect(session.results).toEqual([]);
+    expect(session.notice).toContain('ses_cp080_target');
+    const state = JSON.parse(await tools.sams_search.execute({ query: QUERY, section: 'cp080-target' } as never, ctx));
+    expect(state.semantic_unavailable).toMatchObject({ scope: 'local_project' });
+    expect(state.results).toEqual([]);
+  });
+});
