@@ -10,7 +10,7 @@
  * 6. Limit to max_results
  *
  * ⚠ Pre-fusion filtering: file_category and file_path_pattern applied BEFORE retrieval
- * ⚠ vec0 can't do pre-filtering natively — post-ANN filter against candidate set
+ * ⚠ vec0 pre-filters by rowid IN (SELECT …) over the candidate set's chunks (CP-stm-080 C10)
  * ⚠ FTS5 weights: chunk_content=1.0, section_heading=3.0 (§5.9)
  * ⚠ Results include write_authority for behavioral guidance (§5.9)
  * ⚠ cross_project uses federation fan-out pattern (§5.4) with 0.75 multiplier
@@ -30,6 +30,7 @@ import {
   FILE_FTS5_WEIGHTS,
   FILE_CROSS_PROJECT_MULTIPLIER,
   OVERFETCH_MULTIPLIER,
+  VEC0_MAX_K,
 } from '../constants.js';
 import type { SamsConfig } from '../plugin/config.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
@@ -334,21 +335,46 @@ export async function executeFileSearchAsync(
   let vecResults: VecRow[] = [];
   if (queryEmbedding) {
     try {
-      // ANN MATCH pattern (O(log n) via vec0 index) instead of brute-force ORDER BY vec_distance_cosine (O(n))
-      const rawVec = db.prepare(`
-        SELECT vpf.rowid AS id, vpf.distance,
-               pf.file_id, pf.chunk_content, pf.section_heading,
-               pf.line_start, pf.line_end
-        FROM vec_project_files vpf
-        JOIN project_files pf ON pf.id = vpf.rowid
-        WHERE vpf.chunk_embedding MATCH ? AND k = ?
-        ORDER BY vpf.distance
-      `).all(queryEmbedding, overfetch * 2) as VecRow[];
-
-      // Post-filter against candidate file_ids if pre-filter is active
-      vecResults = candidateFileIds
-        ? rawVec.filter(r => candidateFileIds!.includes(r.file_id)).slice(0, overfetch)
-        : rawVec.slice(0, overfetch);
+      // CP-stm-080 C12: sqlite-vec rejects k > 4096, and the arm would silently go dark.
+      // Below the limit both budgets are unchanged; above it the arm returns up to 4096 rows.
+      const budget = candidateFileIds ? overfetch : overfetch * 2;
+      const k = Math.min(budget, VEC0_MAX_K);
+      if (k < budget) {
+        samsDebug.warn('files', 'vec0 KNN budget clamped to sqlite-vec limit', { budget, k });
+      }
+      if (candidateFileIds) {
+        // CP-stm-080 C10: take the nearest chunks among the filtered files' chunks, then join
+        // chunk data. Always the rowid IN (SELECT …) form: sqlite-vec applies a literal rowid
+        // list after the cut, so even one eligible chunk must go through the subquery (DD17).
+        const placeholders = candidateFileIds.map(() => '?').join(',');
+        vecResults = db.prepare(`
+          WITH nearest AS MATERIALIZED (
+            SELECT rowid AS id, distance
+            FROM vec_project_files
+            WHERE chunk_embedding MATCH ?
+              AND rowid IN (SELECT id FROM project_files WHERE file_id IN (${placeholders}))
+              AND k = ?
+          )
+          SELECT n.id, n.distance,
+                 pf.file_id, pf.chunk_content, pf.section_heading,
+                 pf.line_start, pf.line_end
+          FROM nearest n
+          JOIN project_files pf ON pf.id = n.id
+          ORDER BY n.distance
+        `).all(queryEmbedding, ...candidateFileIds, k) as VecRow[];
+      } else {
+        // ANN MATCH pattern (O(log n) via vec0 index) instead of brute-force ORDER BY vec_distance_cosine (O(n))
+        const rawVec = db.prepare(`
+          SELECT vpf.rowid AS id, vpf.distance,
+                 pf.file_id, pf.chunk_content, pf.section_heading,
+                 pf.line_start, pf.line_end
+          FROM vec_project_files vpf
+          JOIN project_files pf ON pf.id = vpf.rowid
+          WHERE vpf.chunk_embedding MATCH ? AND k = ?
+          ORDER BY vpf.distance
+        `).all(queryEmbedding, k) as VecRow[];
+        vecResults = rawVec.slice(0, overfetch);
+      }
     } catch (err) {
       // vec0 query may fail if table doesn't exist or extension not loaded
       samsDebug.warn('files', 'vec0 semantic search failed — FTS5 only', {
