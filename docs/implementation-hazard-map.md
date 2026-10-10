@@ -675,6 +675,14 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Right**: When `created_session_index == current_session_index`: RS = 1.0 (maximally fresh). When `last_useful_accessed_session_index == current_session_index`: session_distance = 0.
 - **Why**: New entries should be maximally fresh. Without this, they'd use the fallback path and potentially get a non-zero distance.
 
+### HM-XM-009: Restrict a vec0 KNN with a rowid subquery, never a literal list, and before the cut
+- **Spec**: §5.2 step 2 (filtered path), §5.8, §5.9; CP-stm-080 C1b/C10–C13, DD17
+- **Discovered**: CP-stm-080 (2026-10-10), measured on sqlite-vec v0.1.9 / SQLite 3.53
+- **Trap**: Taking the nearest k project-wide and filtering afterwards (by join, `WHERE`, or in JavaScript), or restricting with a literal `rowid IN (?)`
+- **Wrong**: `... WHERE embedding MATCH ? AND k = ?` then dropping rows outside the filter — excluded rows consume the budget (`session_search` kept 10% of its in-session candidates, `file_search` 40%). A one-element literal `rowid IN (?)` is applied after the cut and silently returned zero rows where the right row existed
+- **Right**: `... WHERE embedding MATCH ? AND rowid IN (SELECT id FROM <table> WHERE <eligibility>) AND k = ?`, for every eligible set including a single row; then join metadata outside the KNN (a `MATERIALIZED` CTE keeps the planner from re-running it per outer row). Clamp `k` to `VEC0_MAX_K = 4096`: above it vec0 errors, the caller's catch empties the arm, and meaning search goes dark without an error
+- **Why**: Both failures return plausible, non-empty hybrid results (keyword hits fill the gap), so no test that only checks for non-empty output notices them. Tests must assert a named vector-only target inside the filter, with nearer rows outside it, and the singleton case
+
 ---
 
 *End of Implementation Hazard Map — SAMS v0.21.1*
