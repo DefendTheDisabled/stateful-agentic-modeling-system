@@ -1312,7 +1312,7 @@ describe('CP-stm-080: cosine, eligibility, keyword membership and trace', () => 
     expect(trace.excluded_invalid_vector_count).toBe(3); // different geometry; unchanged eligibility population
   });
 
-  vectorTest('C1b: resolved non-10 budget inflates the exclusion union once, including retired-plus-invalid overlap', async () => {
+  vectorTest('C1b/CP-stm-082: resolved non-10 budget prefilters exclusions, including retired-plus-invalid overlap', async () => {
     seed('budget-invalid-a', 'aubergine specimen', unitVector(0.999), { invalid: true });
     seed('budget-invalid-b', 'botanical specimen', unitVector(0.998), { invalid: true });
     seed('budget-retired-invalid', 'celadon specimen', unitVector(1), { type: 'context_consolidated', invalid: true });
@@ -1329,11 +1329,11 @@ describe('CP-stm-080: cosine, eligibility, keyword membership and trace', () => 
     });
     try {
       await search('unshared vocabulary', { gateThreshold: 0.5 }, { max_results: 2 });
-      expect(budgets).toEqual([[9, 6]]); // M=6 plus three excluded rows, not four
+      expect(budgets).toEqual([[6, 6]]); // k=M, independent of three excluded rows
       expect(candidate('budget-eligible-0').vec_rank).toBe(1);
       expect(trace.excluded_invalid_vector_count).toBe(2); // retired invalidation is not an active population member
       await search('unshared vocabulary', { gateThreshold: 0.5 }, { max_results: 2, include_archived: true });
-      expect(budgets).toEqual([[9, 6], [7, 6]]); // only the retired row is excluded with archives
+      expect(budgets).toEqual([[6, 6], [6, 6]]); // archive eligibility changes, budget does not
       expect(trace.excluded_invalid_vector_count).toBe(0);
       expect(candidate('budget-invalid-a').vec_rank).toBe(1);
     } finally { sqlSpy.mockRestore(); }
@@ -1369,19 +1369,19 @@ describe('CP-stm-080: cosine, eligibility, keyword membership and trace', () => 
     try {
       const below = await search('unshared vocabulary', {}, { max_results: 2 });
       expect(ids(below)).toEqual(['cap-valid']);
-      expect(budgets).toEqual([[7, 6]]); // M=6 plus one excluded vector
+      expect(budgets).toEqual([[6, 6]]); // k=M, independent of the excluded vector
       expect(searchWarnings()).toEqual([]);
       await search('unshared vocabulary', {}, { max_results: 1365 });
-      expect(budgets).toEqual([[7, 6], [4096, 4095]]); // equality is not a clamp
+      expect(budgets).toEqual([[6, 6], [4095, 4095]]);
       expect(searchWarnings()).toEqual([]);
       const clamped = await search('unshared vocabulary', {}, { max_results: 1366 });
-      expect(budgets).toEqual([[7, 6], [4096, 4095], [4096, 4098]]);
+      expect(budgets).toEqual([[6, 6], [4095, 4095], [4096, 4098]]);
       expect(vectorSql).toHaveLength(3);
       expect(vectorSql.every(sql => sql.includes('WITH nearest AS MATERIALIZED ('))).toBe(true);
       expect(searchWarnings()).toEqual([['search', 'vec0 KNN budget clamped to sqlite-vec limit', {
-        M: 4098, excluded: 1, k: 4096,
+        M: 4098, k: 4096, filtered: false,
       }]]);
-      // Without the clamp, k=4099 errors, leaving this vector-only target rejected.
+      // Without the clamp, k=4098 errors, leaving this vector-only target rejected.
       expect(ids(clamped)).toEqual(['cap-valid']);
       expect(trace.semantic_arm_operational).toBe(true);
       expect(candidate('cap-valid').vec_rank).toBe(1);
@@ -1680,7 +1680,7 @@ describe('CP-stm-080: cosine, eligibility, keyword membership and trace', () => 
     }
   }
 
-  /** Records each nearest-vector query's SQL and non-embedding bindings, and counts the C1b inflation query. */
+  /** Records nearest-vector SQL/bindings and counts the independent invalid-vector diagnostic. */
   function spyVectorQueries() {
     const original = vdb.query.bind(vdb);
     const calls: { sql: string; args: unknown[] }[] = [];
@@ -1782,7 +1782,7 @@ describe('CP-stm-080: cosine, eligibility, keyword membership and trace', () => 
     } finally { vectors.restore(); warn.mockRestore(); }
   });
 
-  vectorTest('C13 preservation: without a request filter the C1b inflation path and its nearer-row preference are unchanged', async () => {
+  vectorTest('C13/CP-stm-082 preservation: unfiltered nearer-row preference is unchanged with pre-cut eligibility', async () => {
     seedNearOutside();
     seed('stale-near', 'botanical specimen', unitVector(0.995), { invalid: true });
     seed('section-target', 'celadon specimen', unitVector(0.9), { section: 'target' });
@@ -1790,8 +1790,8 @@ describe('CP-stm-080: cosine, eligibility, keyword membership and trace', () => 
     try {
       await search('unshared vocabulary', {}, { max_results: 1 });
       expect(vectors.inflationCounts()).toBe(1);
-      expect(vectors.calls.map(call => call.args)).toEqual([[4, 3]]); // M = 3 plus one excluded vector
-      expect(vectors.calls[0].sql).not.toContain('rowid IN');
+      expect(vectors.calls.map(call => call.args)).toEqual([[3, 3]]); // k=M; exclusion count is diagnostic only
+      expect(vectors.calls[0].sql).toContain('rowid IN (SELECT se.id FROM state_entries se WHERE');
       expect([1, 2, 3].map(rank => trace.candidates.find(row => row.vec_rank === rank)?.entry_id))
         .toEqual(['outside-0', 'outside-1', 'outside-2']);
       expect(trace.candidates.find(row => row.entry_id === 'section-target')?.vec_rank ?? null).toBeNull();
@@ -1824,12 +1824,12 @@ describe('CP-stm-080: cosine, eligibility, keyword membership and trace', () => 
       expect(vectors.inflationCounts()).toBe(0);
 
       // An explicit zero bound is a filter the keyword arm expresses; empty arrays and
-      // include_archived alone are not, so they keep the C1b path.
+      // include_archived alone are not, so their diagnostics keep the baseline classification.
       await search('unshared vocabulary', {}, { max_results: 2, confidence_min: 0 });
       expect(vectors.inflationCounts()).toBe(0);
       expect(vectors.calls.at(-1)!.args).toEqual([0, 6, 6]);
       await search('unshared vocabulary', {}, { max_results: 2, epistemic_status: [], tags: [], include_archived: true });
-      expect(vectors.inflationCounts()).toBe(1);
+      expect(vectors.inflationCounts()).toBe(0); // Archive inclusion has a known zero, no population scan.
       expect(vectors.calls.at(-1)!.args).toEqual([6, 6]);
     } finally { vectors.restore(); warn.mockRestore(); }
   });
