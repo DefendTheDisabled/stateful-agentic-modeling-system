@@ -4,6 +4,7 @@
  */
 import { Database } from 'bun:sqlite';
 import path from 'path';
+import { loadExtensions } from '../src/core/database.js';
 
 const OPENCODE_DB = 'C:/ai-work/DTD/test-home/share/opencode/opencode.db';
 
@@ -127,6 +128,11 @@ if (!doClean) {
 
 // --- CLEANUP ---
 console.log('\n--- CLEANING UP ---');
+
+// sqlite-vec is per-connection: without it the probe below always fails and the contaminated
+// sessions' vec_session_messages rows are silently left behind (CP-stm-080 Part C opener
+// inventory). loadExtensions never throws; on failure the probe still reports false, as before.
+loadExtensions(samsDb);
 
 // Check if vec0 is available
 let vecAvailable = false;

@@ -559,7 +559,8 @@ describe('CP-063 7.2c(b) - real producers drive the handle they were given', () 
     insertPendingEntry('census-maintenance', 'maintenance census content');
     const pair = createSpyPair();
 
-    await runProgrammaticMaintenance(db, 20, { embeddingProvider: pair.foreground, budgetMs: 5_000 });
+    // vecAvailable as production passes it (MessageHandler deps); CP-stm-080 C-2 gates the drain on it.
+    await runProgrammaticMaintenance(db, 20, { embeddingProvider: pair.foreground, vecAvailable: true, budgetMs: 5_000 });
 
     expect(pair.foreground.calls.length).toBeGreaterThan(0);
     expect(pair.foreground.texts()).toContain('maintenance census content');

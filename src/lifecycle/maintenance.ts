@@ -281,12 +281,17 @@ export async function runProgrammaticMaintenance(
       reconcileStateEntryEmbeddingStatus(db, 'maintenance');
       const embeddingProvider = options?.embeddingProvider ?? null;
 
-      if (embeddingProvider) {
+      if (!embeddingProvider) {
+        tasksRun.push('embedding_backfill:skipped_no_provider');
+      } else if (options?.vecAvailable !== true) {
+        // CP-stm-080 Part C (audit C-2): no vec0 on this connection means no vector can be
+        // written, so a drain would only claim, embed and reset rows. Skip it (the startup
+        // drain gates on vecLoaded the same way). The reconcile above stays ungated.
+        tasksRun.push('embedding_backfill:skipped_no_vec');
+      } else {
         // Use batched backfill function (lighter batch size for maintenance)
         const embedded = await backfillStateEntryEmbeddings(db, embeddingProvider, 16);
         tasksRun.push(`embedding_backfill:${embedded}`);
-      } else {
-        tasksRun.push('embedding_backfill:skipped_no_provider');
       }
     } catch {
       tasksRun.push('embedding_backfill:error');

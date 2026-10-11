@@ -157,13 +157,78 @@ describe('CP-stm-080 Part C — maintenance Task 4 reconciles false-complete row
         budgetMs: 10_000,
       });
 
-      expect(result.tasks_run).toContain('embedding_backfill:0');
+      // C-2 (audit follow-up): with vecAvailable false the drain no longer runs at all.
+      expect(result.tasks_run).toContain('embedding_backfill:skipped_no_vec');
       expect(result.tasks_run).not.toContain('embedding_backfill:error');
       expect(statusOf(plain, claimed)).toBe('complete');
       expect(statusOf(plain, queued)).toBe('pending');
     } finally {
       cleanupDb(plain);
     }
+  });
+
+  /** Log every embedding_status transition on `target` (TEMP trigger: test-connection only). */
+  function recordStatusTransitions(target: Database): () => Array<{ entry_id: string; old_status: string; new_status: string }> {
+    target.exec(`
+      CREATE TEMP TABLE cp080_status_log (entry_id TEXT, old_status TEXT, new_status TEXT);
+      CREATE TEMP TRIGGER cp080_status_log_trigger AFTER UPDATE OF embedding_status ON main.state_entries
+      WHEN old.embedding_status IS NOT new.embedding_status BEGIN
+        INSERT INTO cp080_status_log VALUES (new.entry_id, old.embedding_status, new.embedding_status);
+      END;
+    `);
+    return () => target.prepare('SELECT entry_id, old_status, new_status FROM cp080_status_log ORDER BY rowid')
+      .all() as Array<{ entry_id: string; old_status: string; new_status: string }>;
+  }
+
+  test('C-2 negative: FTS5-only project with a provider and vecAvailable false — no embedding call and no claim churn', async () => {
+    const plain = new Database(':memory:');
+    try {
+      applySchema(plain);
+      seedProjectMeta(plain);
+      expect(plain.prepare("SELECT name FROM sqlite_master WHERE name = 'vec_state_entries'").get()).toBeNull();
+      const queued = insertEntry(plain, 'c2-fts-pending', 'observation', 'fts-only pending content', 'pending');
+      const claimed = insertEntry(plain, 'c2-fts-complete', 'observation', 'fts-only complete content', 'complete');
+      const transitions = recordStatusTransitions(plain);
+      const provider = new MockEmbeddingProvider();
+
+      const result = await runProgrammaticMaintenance(plain, 20, {
+        embeddingProvider: provider,
+        vecAvailable: false,
+        budgetMs: 10_000,
+      });
+
+      expect(provider.embedDocumentBatchCalls).toEqual([]);
+      expect(provider.embedDocumentCalls).toEqual([]);
+      expect(transitions()).toEqual([]);
+      expect(result.tasks_run).toContain('embedding_backfill:skipped_no_vec');
+      expect(statusOf(plain, queued)).toBe('pending');
+      expect(statusOf(plain, claimed)).toBe('complete');
+    } finally {
+      cleanupDb(plain);
+    }
+  });
+
+  test('C-2 negative: Task 4 reconcile still runs first when vecAvailable is false, but the drain does not', async () => {
+    // vec0 IS readable on this connection, so reconcile can act; only the caller's flag is false.
+    expect(vecAvailable).toBe(true);
+    const falseComplete = insertEntry(db, 'c2-reconcile-false-complete', 'decision', 'reconciled but not drained', 'complete');
+    const transitions = recordStatusTransitions(db);
+    const provider = new MockEmbeddingProvider();
+
+    const result = await runProgrammaticMaintenance(db, 20, {
+      embeddingProvider: provider,
+      vecAvailable: false,
+      budgetMs: 10_000,
+    });
+
+    expect(transitions()).toEqual([
+      { entry_id: 'c2-reconcile-false-complete', old_status: 'complete', new_status: 'pending' },
+    ]);
+    expect(provider.embedDocumentBatchCalls).toEqual([]);
+    expect(provider.embedDocumentCalls).toEqual([]);
+    expect(result.tasks_run).toContain('embedding_backfill:skipped_no_vec');
+    expect(statusOf(db, falseComplete)).toBe('pending');
+    expect(vectorBytes(falseComplete)).toBeNull();
   });
 
   test('session catch-up (Task 5) runs in the same pass once the false-complete backlog clears', async () => {

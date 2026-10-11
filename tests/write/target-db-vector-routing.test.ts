@@ -1,0 +1,476 @@
+/**
+ * CP-stm-080 Part C audit follow-up S-2 — `openTargetDb` must load sqlite-vec.
+ *
+ * Every `target_project` write — cross-project, AND one naming its own project — is routed by
+ * `writeEntry` / `updateEntry` / `supersedeEntry` through `resolveTargetProject` (federation)
+ * and `openTargetDb`, which opens its OWN cached connection. Before the fix that connection never
+ * loaded vec0, so every vector write through it failed: the source of the live false-complete
+ * population. These tests drive the REAL routing (input.target_project + a real federation
+ * registry + real project databases built by the plugin's own initialization path); nothing calls
+ * a writer on a hand-built module-less connection.
+ *
+ * Routing is deliberately NOT shortcut for a self-targeted write: it keeps its distinct target
+ * connection, metadata and notification (the routing-preservation control pins that).
+ *
+ * Observation without module mocks: a pass-through wrapper on `Database.prototype` records, per
+ * connection, every exec/run/query/prepare/loadExtension call (outermost call only) and any error
+ * it threw, and is restored after each test. In the failed-load cases the same wrapper makes the
+ * load GENUINELY fail by handing SQLite a path that does not exist — the real
+ * `sqlite3_load_extension` failure, caught by `loadExtensions` exactly as a missing extension is.
+ *
+ * Each native happy test hard-requires vec0 (`vecLoaded === true`); nothing skips or returns early.
+ */
+
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { supersedeEntry, updateEntry, writeEntry } from '../../src/write/tools.js';
+import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { backfillStateEntryEmbeddings } from '../../src/lifecycle/state-entry-backfill.js';
+import { applyVecSchema } from '../../src/core/schema.js';
+import { loadExtensions, openDatabase } from '../../src/core/database.js';
+import { initializeProjectDatabase } from '../../src/core/migrations.js';
+import {
+  closeCachedTargetDbs,
+  openFederation,
+  openTargetDb,
+  registerProject,
+  resolveTargetProject,
+} from '../../src/core/federation.js';
+import type { EmbeddingProvider, SessionContext } from '../../src/types.js';
+import { cleanupDb, seedProjectMeta } from '../fixtures/test-helpers.js';
+import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+
+// ─── Instrumentation: pass-through Database.prototype wrapper ──────────
+
+type DbOp = 'loadExtension' | 'exec' | 'run' | 'query' | 'prepare';
+
+interface DbEvent {
+  conn: Database;
+  op: DbOp;
+  sql: string | null;
+  error: string | null;
+}
+
+interface Instrumentation {
+  events: DbEvent[];
+  restore: () => void;
+}
+
+const WRAPPED_OPS: DbOp[] = ['loadExtension', 'exec', 'run', 'query', 'prepare'];
+
+/**
+ * Record every outermost Database call. With `failLoadPath`, loadExtension is forwarded to the
+ * REAL loader with that (nonexistent) path instead, so SQLite itself fails the load.
+ */
+function instrumentDatabase(options: { failLoadPath?: string } = {}): Instrumentation {
+  const proto = Database.prototype as unknown as Record<DbOp, (...args: unknown[]) => unknown>;
+  const originals = Object.fromEntries(WRAPPED_OPS.map(op => [op, proto[op]])) as Record<DbOp, (...args: unknown[]) => unknown>;
+  const events: DbEvent[] = [];
+  let depth = 0;
+  for (const op of WRAPPED_OPS) {
+    proto[op] = function (this: Database, ...args: unknown[]) {
+      const outermost = depth === 0;
+      const event: DbEvent = { conn: this, op, sql: typeof args[0] === 'string' ? args[0] : null, error: null };
+      if (outermost) events.push(event);
+      depth++;
+      try {
+        if (op === 'loadExtension' && options.failLoadPath !== undefined) {
+          return originals.loadExtension.call(this, options.failLoadPath);
+        }
+        return originals[op].apply(this, args);
+      } catch (err) {
+        event.error = err instanceof Error ? err.message : String(err);
+        throw err;
+      } finally {
+        depth--;
+      }
+    };
+  }
+  return {
+    events,
+    restore: () => {
+      for (const op of WRAPPED_OPS) proto[op] = originals[op];
+    },
+  };
+}
+
+// ─── Fixtures ───────────────────────────────────────────────
+
+interface ProjectFixture {
+  uuid: string;
+  name: string;
+  projectPath: string;
+  dbPath: string;
+}
+
+/** A project DB built by the plugin's own path: pragmas, vec0, migrations, vec schema, meta. */
+function createProject(root: string, uuid: string, name: string): ProjectFixture {
+  const projectPath = join(root, name);
+  mkdirSync(join(projectPath, '.state'), { recursive: true });
+  const dbPath = join(projectPath, '.state', 'sams.db');
+  const conn = openDatabase(dbPath);
+  try {
+    expect(loadExtensions(conn).vecLoaded).toBe(true);
+    expect(initializeProjectDatabase(conn).migrationResult.success).toBe(true);
+    applyVecSchema(conn);
+    seedProjectMeta(conn, name);
+    conn.prepare("INSERT INTO project_meta (key, value) VALUES ('project_uuid', ?)").run(uuid);
+    expect(conn.prepare("SELECT name FROM sqlite_master WHERE name = 'vec_state_entries'").get()).not.toBeNull();
+  } finally {
+    cleanupDb(conn);
+  }
+  return { uuid, name, projectPath, dbPath };
+}
+
+/** The plugin's own write connection to a project (`db` in plugin/index.ts): vec0 loaded. */
+function openLocal(project: ProjectFixture): Database {
+  const conn = openDatabase(project.dbPath);
+  expect(loadExtensions(conn).vecLoaded).toBe(true);
+  return conn;
+}
+
+/** Independent reader with vec0, opened after the write: physical truth, not the writer's view. */
+function withVerifier<T>(project: ProjectFixture, read: (conn: Database) => T): T {
+  const conn = new Database(project.dbPath);
+  try {
+    expect(loadExtensions(conn).vecLoaded).toBe(true);
+    return read(conn);
+  } finally {
+    cleanupDb(conn);
+  }
+}
+
+interface PhysicalState {
+  id: number;
+  embedding_status: string;
+  invalid_at: string | null;
+  metadata: Record<string, unknown>;
+  vector: number[] | null;
+  attribution: { execution_binding: string; embedding_path: string } | null;
+}
+
+function physicalState(project: ProjectFixture, entryId: string): PhysicalState {
+  return withVerifier(project, conn => {
+    const row = conn.prepare('SELECT id, embedding_status, invalid_at, metadata FROM state_entries WHERE entry_id = ?')
+      .get(entryId) as { id: number; embedding_status: string; invalid_at: string | null; metadata: string | null } | null;
+    expect(row).not.toBeNull();
+    const vector = conn.prepare('SELECT content_embedding FROM vec_state_entries WHERE rowid = ?')
+      .get(row!.id) as { content_embedding: Uint8Array } | null;
+    const attribution = conn.prepare(
+      "SELECT execution_binding, embedding_path FROM vector_attribution WHERE vec_table = 'vec_state_entries' AND vec_rowid = ?",
+    ).get(row!.id) as { execution_binding: string; embedding_path: string } | null;
+    return {
+      id: row!.id,
+      embedding_status: row!.embedding_status,
+      invalid_at: row!.invalid_at,
+      metadata: row!.metadata ? JSON.parse(row!.metadata) as Record<string, unknown> : {},
+      vector: vector ? Array.from(vector.content_embedding) : null,
+      attribution: attribution ? { ...attribution } : null,
+    };
+  });
+}
+
+function bytesOf(vector: Float32Array): number[] {
+  return Array.from(new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength));
+}
+
+async function mockBytes(content: string): Promise<number[]> {
+  return bytesOf((await new MockEmbeddingProvider().embedDocument(content))!);
+}
+
+/** Scalar foreground provider: mock vectors, attributed `cpu/q8`. */
+function attributedProvider(): EmbeddingProvider {
+  const mock = new MockEmbeddingProvider();
+  return {
+    dimensions: 768,
+    modelId: 'cp080-s2-attributed',
+    embedDocument: text => mock.embedDocument(text),
+    embedQuery: text => mock.embedQuery(text),
+    embedDocumentAttributed: async text => ({ vector: await mock.embedDocument(text), binding: 'cpu/q8' }),
+  };
+}
+
+function sessionContext(): SessionContext {
+  return {
+    session_id: 'cp080-s2-session',
+    project_path: '/cp080/s2',
+    session_index: 7,
+    session_injected: true,
+    agent_name: 'cp080-s2-agent',
+    entries_created: 0,
+    entries_modified: 0,
+    entries_accessed: 0,
+    queries_executed: 0,
+    entries_loaded: 0,
+    context_peak_pct: null,
+    last_activity_at: '2026-10-11T05:00:00',
+    recent_term_windows: new Map(),
+    recentTurns: [],
+    last_critical_check_at: null,
+    message_count: 3,
+  };
+}
+
+function notifications(): Array<{ from_project_id: string; to_project_id: string; source_entry_id: string }> {
+  return federationDb.prepare(
+    'SELECT from_project_id, to_project_id, source_entry_id FROM cross_project_notifications ORDER BY id',
+  ).all() as Array<{ from_project_id: string; to_project_id: string; source_entry_id: string }>;
+}
+
+const isVecInsert = (event: DbEvent) => event.sql !== null && /INSERT INTO vec_state_entries/.test(event.sql);
+const isVecWrite = (event: DbEvent) => event.sql !== null && /(INSERT INTO|DELETE FROM) vec_state_entries/.test(event.sql);
+
+// ─── Per-test world: two registered projects, a federation, instrumentation ────
+
+let root: string;
+let federationDb: Database;
+let source: ProjectFixture;
+let target: ProjectFixture;
+let local: Database;
+let instrumentation: Instrumentation | null;
+/** Events recorded during the most recent routed write (instrumentation already restored). */
+let lastEvents: DbEvent[];
+
+beforeEach(() => {
+  lastEvents = [];
+  root = createIsolatedTestDir('cp080-s2-');
+  source = createProject(root, '11111111-1111-4111-8111-111111111111', 'cp080-source');
+  target = createProject(root, '22222222-2222-4222-8222-222222222222', 'cp080-target');
+  federationDb = openFederation(root);
+  registerProject(federationDb, source.uuid, source.projectPath, source.name);
+  registerProject(federationDb, target.uuid, target.projectPath, target.name);
+  local = null as unknown as Database;
+  instrumentation = null;
+});
+
+afterEach(() => {
+  instrumentation?.restore();
+  instrumentation = null;
+  closeCachedTargetDbs();
+  if (local) cleanupDb(local);
+  cleanupDb(federationDb);
+});
+
+// ─── Scenarios: write / update / supersede through target routing ──────
+
+type Scenario = 'cross-project' | 'self-target';
+type Operation = 'write' | 'update' | 'supersede';
+
+interface RoutedWrite {
+  /** Entry that must now hold a vector. */
+  entryId: string;
+  content: string;
+  /** Superseded entry (supersede only). */
+  oldEntryId?: string;
+  writeProject: ProjectFixture;
+  localProject: ProjectFixture;
+  targetConn: Database;
+}
+
+/**
+ * Prepare (outside instrumentation), then perform ONE routed write. The "local" connection is
+ * the writing plugin's own module-loaded `db`; for self-target it is open on the SAME file the
+ * write targets.
+ */
+async function routedWrite(
+  scenario: Scenario,
+  operation: Operation,
+  options: { failLoadPath?: string; targetBy?: 'name' | 'uuid' } = {},
+): Promise<RoutedWrite> {
+  const localProject = scenario === 'cross-project' ? source : target;
+  const writeProject = target;
+  // resolveTargetProject accepts either; the writers pass target_project on to the notification
+  // unchanged, so only a UUID-addressed write can satisfy the federation's to_project_id FK.
+  const targetProject = options.targetBy === 'uuid' ? writeProject.uuid : writeProject.name;
+  local = openLocal(localProject);
+
+  // Setup: an existing entry with a real vector in the target, written where vec0 IS loaded.
+  let existingId: string | undefined;
+  if (operation !== 'write') {
+    const setup = openLocal(writeProject);
+    try {
+      const created = await writeEntry(setup, {
+        type: 'decision',
+        title: 'Existing decision',
+        content: `Existing decision for ${scenario} ${operation}.`,
+      }, attributedProvider());
+      existingId = created.entry_id;
+      expect(physicalState(writeProject, existingId).embedding_status).toBe('complete');
+    } finally {
+      cleanupDb(setup);
+    }
+  }
+
+  const content = `Routed ${operation} content for the ${scenario} scenario.`;
+  const ctx = sessionContext();
+  instrumentation = instrumentDatabase({ failLoadPath: options.failLoadPath });
+  let entryId: string;
+  try {
+    if (operation === 'write') {
+      const result = await writeEntry(local, {
+        type: 'observation',
+        title: `Routed ${scenario} write`,
+        content,
+        target_project: targetProject,
+      }, attributedProvider(), ctx, federationDb, localProject.uuid);
+      expect(result.action).toBe('CREATE');
+      entryId = result.entry_id;
+    } else if (operation === 'update') {
+      const result = await updateEntry(local, {
+        entry_id: existingId!,
+        version: 1,
+        content,
+        target_project: targetProject,
+      }, attributedProvider(), ctx, federationDb);
+      expect(result.version).toBe(2);
+      entryId = existingId!;
+    } else {
+      const result = await supersedeEntry(local, {
+        entry_id: existingId!,
+        new_content: content,
+        reason: 'CP-stm-080 S-2 routed supersede',
+        target_project: targetProject,
+      }, attributedProvider(), ctx, federationDb, localProject.uuid);
+      entryId = result.new_entry_id;
+    }
+  } finally {
+    instrumentation.restore();
+    lastEvents = instrumentation.events;
+  }
+  // A cache hit: the very connection the routing used (no new open, nothing recorded).
+  const targetConn = openTargetDb(resolveTargetProject(federationDb, targetProject)!.dbPath);
+  return { entryId, content, oldEntryId: operation === 'supersede' ? existingId : undefined, writeProject, localProject, targetConn };
+}
+
+const SCENARIOS: Scenario[] = ['cross-project', 'self-target'];
+const OPERATIONS: Operation[] = ['write', 'update', 'supersede'];
+
+describe('S-2: a target_project write ends complete with a real, attributed vector', () => {
+  for (const scenario of SCENARIOS) {
+    for (const operation of OPERATIONS) {
+      test(`${scenario} ${operation}: complete, physical vector of the new content, cpu/q8 scalar attribution, written on the target connection`, async () => {
+        const routed = await routedWrite(scenario, operation);
+        const after = physicalState(routed.writeProject, routed.entryId);
+
+        expect(after.embedding_status).toBe('complete');
+        expect(after.vector).toEqual(await mockBytes(routed.content));
+        expect(after.attribution).toEqual({ execution_binding: 'cpu/q8', embedding_path: 'scalar' });
+
+        // The vector statement ran, and succeeded, on the routed target connection — never on
+        // the writer's local connection.
+        const onTarget = lastEvents.filter(event => event.conn === routed.targetConn && isVecInsert(event));
+        expect(onTarget.map(event => event.error)).toEqual([null]);
+        expect(lastEvents.filter(event => event.conn === local && isVecWrite(event))).toEqual([]);
+
+        if (operation === 'supersede') {
+          expect(physicalState(routed.writeProject, routed.oldEntryId!).invalid_at).not.toBeNull();
+        }
+      });
+    }
+  }
+});
+
+describe('S-2: openTargetDb attempts the load after connection pragmas and before migrations', () => {
+  for (const scenario of SCENARIOS) {
+    test(`${scenario}: exactly one successful vec0 load on the target connection, ordered pragmas < load < migrations`, async () => {
+      const routed = await routedWrite(scenario, 'write');
+      const onTarget = lastEvents.filter(event => event.conn === routed.targetConn);
+      const loads = onTarget.filter(event => event.op === 'loadExtension');
+      expect(loads.map(event => event.error)).toEqual([null]);
+
+      const loadAt = onTarget.indexOf(loads[0]!);
+      const firstPragma = onTarget.findIndex(event => event.sql === 'PRAGMA journal_mode = WAL');
+      const lastPragma = onTarget.findIndex(event => event.sql === 'PRAGMA optimize = 0x10002');
+      const firstMigration = onTarget.findIndex(event => event.sql !== null && event.sql.includes('schema_migrations'));
+      expect(firstPragma).toBeGreaterThanOrEqual(0);
+      expect(lastPragma).toBeGreaterThan(firstPragma);
+      expect(firstMigration).toBeGreaterThan(0);
+      expect(loadAt).toBeGreaterThan(lastPragma);
+      expect(loadAt).toBeLessThan(firstMigration);
+
+      // The local connection is not where the load happened.
+      expect(lastEvents.filter(event => event.conn === local && event.op === 'loadExtension')).toEqual([]);
+    });
+  }
+});
+
+describe('S-2 routing-preservation control: a self-targeted write keeps its separate routing', () => {
+  // Addressed by UUID: the writers hand target_project to the notification unchanged, and the
+  // federation's to_project_id references projects(id), so a NAME-addressed write's notification
+  // fails that FK and is swallowed (pre-existing; out of S-2's scope). Only the UUID form makes
+  // "the notification is still sent" observable here.
+  test('write, update and supersede naming the own project use the distinct openTargetDb connection, record routing metadata and notify', async () => {
+    const write = await routedWrite('self-target', 'write', { targetBy: 'uuid' });
+    expect(write.targetConn).not.toBe(local);
+    expect(lastEvents.some(event => event.conn === write.targetConn && event.sql !== null && /INSERT INTO state_entries/.test(event.sql))).toBe(true);
+    expect(lastEvents.some(event => event.conn === local && event.sql !== null && /INSERT INTO state_entries/.test(event.sql))).toBe(false);
+    const written = physicalState(target, write.entryId);
+    expect(written.metadata).toMatchObject({ source_project_id: target.uuid, cross_project: true, source_executor_session_id: 'cp080-s2-session' });
+    expect(notifications()).toEqual([{ from_project_id: target.uuid, to_project_id: target.uuid, source_entry_id: write.entryId }]);
+    closeCachedTargetDbs();
+    cleanupDb(local);
+
+    const update = await routedWrite('self-target', 'update', { targetBy: 'uuid' });
+    expect(update.targetConn).not.toBe(local);
+    expect(lastEvents.some(event => event.conn === update.targetConn && event.sql !== null && /UPDATE state_entries SET/.test(event.sql))).toBe(true);
+    expect(lastEvents.some(event => event.conn === local && event.sql !== null && /UPDATE state_entries SET/.test(event.sql))).toBe(false);
+    expect(notifications().at(-1)).toEqual({ from_project_id: target.uuid, to_project_id: target.uuid, source_entry_id: update.entryId });
+    closeCachedTargetDbs();
+    cleanupDb(local);
+
+    const supersede = await routedWrite('self-target', 'supersede', { targetBy: 'uuid' });
+    expect(supersede.targetConn).not.toBe(local);
+    expect(lastEvents.some(event => event.conn === supersede.targetConn && event.sql !== null && /INSERT INTO state_lineage/.test(event.sql))).toBe(true);
+    expect(lastEvents.some(event => event.conn === local && event.sql !== null && /INSERT INTO state_lineage/.test(event.sql))).toBe(false);
+    expect(notifications().at(-1)).toEqual({ from_project_id: target.uuid, to_project_id: target.uuid, source_entry_id: supersede.entryId });
+    expect(notifications()).toHaveLength(3);
+  });
+});
+
+describe('S-2: a target whose vec0 load fails stays usable; the write ends pending, never throws', () => {
+  function missingExtensionPath(): string {
+    return join(createIsolatedTestDir('cp080-s2-noext-'), 'no-such-vec0-extension');
+  }
+
+  test('preservation control: CREATE succeeds, the vector INSERT fails for want of vec0, the row is pending, and the target project\'s own backfill repairs it', async () => {
+    const routed = await routedWrite('cross-project', 'write', { failLoadPath: missingExtensionPath() });
+    const vecInserts = lastEvents.filter(event => event.conn === routed.targetConn && isVecInsert(event));
+    expect(vecInserts.map(event => event.error)).toEqual(['no such module: vec0']);
+
+    const after = physicalState(target, routed.entryId);
+    expect(after.embedding_status).toBe('pending');
+    expect(after.vector).toBeNull();
+    expect(after.attribution).toBeNull();
+
+    // pending is a real retry: the target project's own module-loaded backfill obtains the vector.
+    const own = openLocal(target);
+    try {
+      expect(await backfillStateEntryEmbeddings(own, new MockEmbeddingProvider(), 16)).toBe(1);
+    } finally {
+      cleanupDb(own);
+    }
+    const repaired = physicalState(target, routed.entryId);
+    expect(repaired.embedding_status).toBe('complete');
+    expect(repaired.vector).toEqual(await mockBytes(routed.content));
+  });
+
+  test('the load IS attempted on the target connection, after its pragmas and before migrations, and SQLite genuinely fails it', async () => {
+    const routed = await routedWrite('cross-project', 'write', { failLoadPath: missingExtensionPath() });
+    const onTarget = lastEvents.filter(event => event.conn === routed.targetConn);
+    const loads = onTarget.filter(event => event.op === 'loadExtension');
+    expect(loads).toHaveLength(1);
+    expect(loads[0]!.error).not.toBeNull();
+    expect(loads[0]!.error).not.toMatch(/no such module/);
+
+    const loadAt = onTarget.indexOf(loads[0]!);
+    expect(loadAt).toBeGreaterThan(onTarget.findIndex(event => event.sql === 'PRAGMA optimize = 0x10002'));
+    expect(loadAt).toBeLessThan(onTarget.findIndex(event => event.sql !== null && event.sql.includes('schema_migrations')));
+
+    // The failed load did not cost the target: migrations ran, the row was written, and the
+    // connection is the cached one routing keeps using.
+    expect(onTarget.some(event => event.sql !== null && /INSERT INTO state_entries/.test(event.sql) && event.error === null)).toBe(true);
+    expect(physicalState(target, routed.entryId).embedding_status).toBe('pending');
+  });
+});

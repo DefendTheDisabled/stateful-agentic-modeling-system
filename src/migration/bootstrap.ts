@@ -80,6 +80,11 @@ export async function bootstrapProject(
 
   // 2. Initialize database
   const db = openDatabase(dbPath);
+  // CP-stm-080 Part C (opener inventory): `db` is the connection the AGENTS.md scan's writeEntry
+  // calls write vectors through; sqlite-vec is per-connection, so it needs its own load. Never
+  // throws: on failure those entries end 'pending' for the backfill. Loaded before migrations,
+  // as the plugin's own connections are. vecAvailable below still follows internalDb.
+  loadExtensions(db);
 
   // Attempt vec0 loading on internal connection
   const internalDb = openInternal(dbPath);

@@ -1527,6 +1527,13 @@ describe('CP-stm-080: cosine, eligibility, keyword membership and trace', () => 
     expect(ids(reset)).toEqual(['default-above']);
   });
 
+  // The fixtures around this file are deliberately relative to the constant, so they cannot
+  // notice a wrong value. This one pin does: T is DD19's decision (CP-stm-080 v0.6 §5.3) and
+  // stays 0.57 until its redesign in CP-stm-081.
+  test('DD19: RELEVANCE_GATEKEEPER_THRESHOLD stays exactly 0.57 until CP-stm-081', () => {
+    expect(RELEVANCE_GATEKEEPER_THRESHOLD).toBe(0.57);
+  });
+
   vectorTest('C6: config remains seventh, delivery eighth; trace observes the union before the cutoff', async () => {
     seed('delivery-strong', 'aubergine specimen', unitVector(0.99));
     seed('delivery-tail', 'botanical specimen', unitVector(0.9));

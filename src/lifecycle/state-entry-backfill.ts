@@ -129,11 +129,14 @@ export async function backfillStateEntryEmbeddings(
   if (allFailed) {
     // Transient batch failure (timeout, pipeline unavailable, circuit breaker) —
     // reset to 'pending' so next cycle auto-retries.
+    // CP-stm-080 Part C (audit C-1): only a claim still 'in_progress'. A foreground writer may
+    // have completed the row during the provider await; that row is not ours to re-queue.
     db.transaction(() => {
       for (const row of activeClaims) {
         db.prepare(
           `UPDATE state_entries SET embedding_status = 'pending'
-           WHERE id = ? AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
+           WHERE id = ? AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
+             AND embedding_status = 'in_progress'`
         ).run(row.id);
       }
     })();
@@ -203,11 +206,14 @@ export async function backfillStateEntryEmbeddings(
   } catch (txErr) {
     // Transaction failed after embeddings succeeded — reset to pending for retry.
     // The embeddings are lost (GC'd) but rows will be re-embedded next cycle.
+    // As above (audit C-1), only claims still 'in_progress': the rollback leaves the rows the
+    // freshness check skipped exactly as their foreground writer committed them.
     for (const row of activeClaims) {
       try {
         db.prepare(
           `UPDATE state_entries SET embedding_status = 'pending'
-           WHERE id = ? AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
+           WHERE id = ? AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
+             AND embedding_status = 'in_progress'`
         ).run(row.id);
       } catch { /* best effort */ }
     }
