@@ -1,6 +1,6 @@
 # SAMS v0.21.1 — Implementation Hazard Map
 Author: Principal-Partner 2026-03-13
-Edited by: Associate-Opus 2026-10-10T02:07-05:00 — CP-stm-080 v0.3 C8: HM-03-004 inverted to "no foundational bypass", gate at T = 0.57 on the true-cosine scale; HM-04-004 retired (no query template); HM-04-005 keyword rule stays K0
+Edited by: Associate-Opus 2026-10-11T04:25-05:00 — CP-stm-080 Part C: new HM-XM-010, `embedding_status = 'complete'` must mean a vector row exists (truthful writer status, vec0 replace by DELETE then INSERT, reconcile before draining)
 
 ---
 
@@ -682,6 +682,14 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Wrong**: `... WHERE embedding MATCH ? AND k = ?` then dropping rows outside the filter — excluded rows consume the budget (`session_search` kept 10% of its in-session candidates, `file_search` 40%). A one-element literal `rowid IN (?)` is applied after the cut and silently returned zero rows where the right row existed
 - **Right**: `... WHERE embedding MATCH ? AND rowid IN (SELECT id FROM <table> WHERE <eligibility>) AND k = ?`, for every eligible set including a single row; then join metadata outside the KNN (a `MATERIALIZED` CTE keeps the planner from re-running it per outer row). Clamp `k` to `VEC0_MAX_K = 4096`: above it vec0 errors, the caller's catch empties the arm, and meaning search goes dark without an error
 - **Why**: Both failures return plausible, non-empty hybrid results (keyword hits fill the gap), so no test that only checks for non-empty output notices them. Tests must assert a named vector-only target inside the filter, with nearer rows outside it, and the singleton case
+
+### HM-XM-010: `embedding_status = 'complete'` must mean a vector row exists
+- **Spec**: §4.1 (`sams_update`, `sams_supersede`, `sams_merge`), §4.2 step 10, §4.5 (*Reconcile*, *Claim pattern*), §7.6.1; CP-stm-080 C14–C17
+- **Discovered**: CP-stm-080 Part C (2026-10-10/11). On 2026-10-09, 195 current entries in five projects were `complete` with no `vec_state_entries` row; the historical cause is not established
+- **Trap**: Treating the status as proof of a vector — setting `complete` once embedding succeeds, before or regardless of the vector INSERT, or swallowing a vector-write error and leaving the status as it was
+- **Wrong**: Insert the row as `complete`, then `try { INSERT INTO vec_state_entries … } catch { /* vec0 may not be available */ }`. The entry looks done: the backfill claims only `pending`, so it is never retried; meaning search can never find it; and maintenance's session catch-up, which waits until every current entry has a vector, never runs. Likewise `INSERT OR REPLACE` into vec0 on an occupied rowid: sqlite-vec v0.1.9 rejects it, and the backfill batch rolls back on every retry
+- **Right**: Record `complete` only after the vector INSERT succeeds; on a caught failure set `pending` and log a warning. Replace a vector with DELETE, then INSERT. Before draining, re-queue current active-type `complete` rows that have no vector row, but treat an unreadable vector table (no vec0 on the connection) as unknown, never as "every vector is missing". Connections opened without vec0 — cross-project writes through `openTargetDb` / `runMigrations` — cannot write vectors at all. In the backfill's result transaction, write only if the row is still active-type, `in_progress`, unchanged in content and valid
+- **Why**: A flag that nothing checks against the vector table turns one swallowed error into a permanent gap, because every consumer (backfill, the maintenance hold, search) trusts it. Tests must use real vec0, or a connection without it, and assert the physical vector row, not the status
 
 ---
 
