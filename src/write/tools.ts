@@ -39,7 +39,7 @@ import {
 } from '../errors.js';
 import { cosineSimilarity } from '../utils/math.js';
 import { normalizeForHashing } from '../injection/anti-feedback.js';
-import { processWritePipeline, computeSHA256, deriveInjectionPriority, validateCompactSummary, compactSummaryRejectionReason, rederiveTier } from './pipeline.js';
+import { processWritePipeline, computeSHA256, deriveInjectionPriority, validateCompactSummary, compactSummaryRejectionReason, rederiveTier, markVectorWriteFailedPending } from './pipeline.js';
 import { parseMigrationSource } from './migration-source.js';
 import { resolveTargetProject, openTargetDb, createCrossProjectNotification } from '../core/federation.js';
 import { samsDebug } from '../core/debug.js';
@@ -499,17 +499,28 @@ export async function updateEntry(
 
     // Update vec_state_entries and embedding_status if content changed
     if (input.content !== undefined) {
+      // CP-stm-080 Part C: 'complete' is recorded only once the vector INSERT has actually
+      // succeeded. A caught vector-write failure (vec0 unavailable, or the INSERT rejected
+      // after the DELETE already removed the old vector) takes the same retry path as a failed
+      // re-embedding below — pending, attribution dropped, warned — never a false 'complete'.
+      // Attribution is NOT a vector-write signal: recordVectorAttribution never throws.
+      let vectorWritten = false;
+      let vectorWriteError: string | null = null;
       if (newEmbedding) {
         try {
           // Delete old, insert new
           db.run(`DELETE FROM vec_state_entries WHERE rowid = ?`, [entry.id]);
           db.run(`INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`, [entry.id, newEmbedding]);
+          vectorWritten = true;
           // CP-063 §13.1a (I): scalar path. INSERT OR REPLACE on the composite key, so this
           // rowid's previous attribution is overwritten rather than inherited.
           recordVectorAttribution(db, 'vec_state_entries', entry.id, newEmbeddingBinding, 'scalar');
-        } catch {
-          // vec0 may not be available
+        } catch (err) {
+          // vec0 may not be available, or vec0 rejected the INSERT
+          vectorWriteError = err instanceof Error ? err.message : String(err);
         }
+      }
+      if (vectorWritten) {
         // The unknown-binding case needs its own removal: the vector was REPLACED but nothing
         // was written above, so a row surviving from the previous vector would now describe a
         // vector that no longer exists — and be read as if it described this one.
@@ -518,7 +529,7 @@ export async function updateEntry(
         }
         db.run("UPDATE state_entries SET embedding_status = 'complete' WHERE id = ?", [entry.id]);
       } else {
-        // Re-embedding failed — remove stale vec entry to avoid mismatched search results
+        // Re-embedding or the vector write failed — remove stale vec entry to avoid mismatched search results
         try {
           db.run(`DELETE FROM vec_state_entries WHERE rowid = ?`, [entry.id]);
         } catch {
@@ -528,7 +539,14 @@ export async function updateEntry(
         // it would be inherited by whatever vector the backfill later writes at this rowid.
         deleteVectorAttribution(db, 'vec_state_entries', entry.id);
         db.run("UPDATE state_entries SET embedding_status = 'pending' WHERE id = ?", [entry.id]);
-        samsDebug.warn('write', 'Re-embedding failed — entry queued for backfill', { entryId: input.entry_id });
+        if (newEmbedding) {
+          samsDebug.warn('write', 'Vector write failed — entry queued for backfill', {
+            entryId: input.entry_id,
+            error: vectorWriteError,
+          });
+        } else {
+          samsDebug.warn('write', 'Re-embedding failed — entry queued for backfill', { entryId: input.entry_id });
+        }
       }
     }
 
@@ -806,7 +824,11 @@ export async function supersedeEntry(
         // CP-063 §13.1a (I): scalar path. `newId` is a freshly allocated entry id, so there is
         // no prior attribution at this rowid to displace.
         recordVectorAttribution(db, 'vec_state_entries', newId, newEmbeddingBinding, 'scalar');
-      } catch { /* vec0 not available */ }
+      } catch (err) {
+        // vec0 not available, or vec0 rejected the INSERT. CP-stm-080 Part C: the row was
+        // inserted claiming 'complete', but it has no vector — queue it for backfill instead.
+        markVectorWriteFailedPending(db, newId, newEntryId, err);
+      }
     }
 
     // CP-027: Increment backup_change_counter for change detection
@@ -1188,7 +1210,11 @@ export async function mergeEntries(
         // CP-063 §13.1a (I): scalar path. `newId` is a freshly allocated entry id, so there is
         // no prior attribution at this rowid to displace.
         recordVectorAttribution(db, 'vec_state_entries', newId, newEmbeddingBinding, 'scalar');
-      } catch { /* vec0 not available */ }
+      } catch (err) {
+        // vec0 not available, or vec0 rejected the INSERT. CP-stm-080 Part C: the row was
+        // inserted claiming 'complete', but it has no vector — queue it for backfill instead.
+        markVectorWriteFailedPending(db, newId, newEntryId, err);
+      }
     }
 
     // CP-027: Increment backup_change_counter for change detection

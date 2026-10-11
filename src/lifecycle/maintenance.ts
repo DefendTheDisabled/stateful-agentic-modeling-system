@@ -14,7 +14,11 @@ import type { MaintenanceResult, EmbeddingProvider } from '../types.js';
 import { ENTRY_TYPES, isActiveEntryType } from '../types.js';
 import { processSessionBatch, reconcileMissingSessionMessages, cleanupOrphanedEmbeddings } from '../session/index.js';
 import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/indexer.js';
-import { backfillStateEntryEmbeddings } from './state-entry-backfill.js';
+import {
+  backfillStateEntryEmbeddings,
+  reconcileStateEntryEmbeddingStatus,
+  STATE_ENTRY_MISSING_VECTOR_SQL,
+} from './state-entry-backfill.js';
 import { pruneInactiveProjects } from '../core/federation.js';
 import {
   MAINTENANCE_INTERVAL,
@@ -271,6 +275,10 @@ export async function runProgrammaticMaintenance(
   // ─── Task 4: State entry embedding backfill ────────────────
   if (!checkBudget()) {
     try {
+      // CP-stm-080 Part C: first withdraw any 'complete' claim that has no physical vector, so
+      // the drain below (which claims only 'pending') repairs it and Task 5's missing-vector
+      // backlog can actually clear. Never throws; a no-op when vec0 cannot be read.
+      reconcileStateEntryEmbeddingStatus(db, 'maintenance');
       const embeddingProvider = options?.embeddingProvider ?? null;
 
       if (embeddingProvider) {
@@ -304,9 +312,7 @@ export async function runProgrammaticMaintenance(
         try {
           const stateBacklog = db.query<CountRow, []>(
             `SELECT COUNT(*) AS cnt FROM state_entries
-             WHERE invalid_at IS NULL
-               AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
-               AND id NOT IN (SELECT rowid FROM vec_state_entries)`
+             WHERE ${STATE_ENTRY_MISSING_VECTOR_SQL}`
           ).get();
           stateQueueEmpty = (stateBacklog?.cnt ?? 0) === 0;
         } catch {

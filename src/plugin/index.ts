@@ -67,7 +67,7 @@ import { createWriteToolConfigHook } from './config-hook.js';
 import { installTemplates, logInstallResults, resolveOpenCodeConfigDir } from './installer.js';
 import { indexSessionPart, processSessionBatch, reconcileMissingSessionMessages, resolveOpenCodeProjectId, resolveOpenCodeDbPath, getLatestUserAgent, getSessionParentStatus } from '../session/index.js';
 import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/indexer.js';
-import { backfillStateEntryEmbeddings } from '../lifecycle/state-entry-backfill.js';
+import { backfillStateEntryEmbeddings, reconcileStateEntryEmbeddingStatus } from '../lifecycle/state-entry-backfill.js';
 import { createLivenessState, probeSessionPipeline } from './liveness.js';
 import type { SessionPipelineState } from './liveness.js';
 import {
@@ -649,6 +649,9 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     const stateBackfillEmbed = backgroundEmbeddingProvider;
     setTimeout(async () => {
       try {
+        // CP-stm-080 Part C: the drain claims only 'pending' rows, so a row claiming 'complete'
+        // with no physical vector is re-queued here, immediately before it. Never throws.
+        reconcileStateEntryEmbeddingStatus(stateBackfillDb, 'startup');
         let totalEmbedded = 0;
         let batchCount = 0;
         const BATCH_SIZE = EMBEDDING_BATCH_SIZE;

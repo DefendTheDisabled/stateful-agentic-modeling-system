@@ -17,11 +17,62 @@ import { Database } from 'bun:sqlite';
 import type { EmbeddingProvider } from '../types.js';
 import { ENTRY_TYPES, isActiveEntryType } from '../types.js';
 import { embedDocumentBatchAttributed } from '../write/embedding.js';
-import { recordVectorAttribution } from '../core/schema.js';
+import { recordVectorAttribution, deleteVectorAttribution } from '../core/schema.js';
 import { EMBEDDING_BATCH_SIZE, EMBEDDING_MAX_BATCH_SIZE } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
+
+/**
+ * Current, active-type state entries with no physical vector row.
+ *
+ * Shared by maintenance Task 5 (which defers session indexing while any such row exists) and
+ * {@link reconcileStateEntryEmbeddingStatus}, so the backlog that blocks session catch-up and the
+ * rows the repair path can re-queue are defined by one predicate and cannot drift apart.
+ */
+export const STATE_ENTRY_MISSING_VECTOR_SQL =
+  `invalid_at IS NULL
+     AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
+     AND id NOT IN (SELECT rowid FROM vec_state_entries)`;
+
+/**
+ * Re-queue state entries whose status claims an embedding that does not physically exist
+ * (CP-stm-080 Part C).
+ *
+ * The drain below claims only `pending` rows, while maintenance Task 5 counts every current
+ * active row lacking a vector as backlog regardless of status. A row marked `complete` with no
+ * `vec_state_entries` row is therefore never repaired and defers session catch-up
+ * indefinitely. This moves exactly those rows — `embedding_status = 'complete'` AND
+ * {@link STATE_ENTRY_MISSING_VECTOR_SQL} — back to `pending` so the ordinary drain re-embeds
+ * them. Pending, in-progress, failed, invalidated and retired-type rows, and rows that do have
+ * a vector, are never touched.
+ *
+ * One statement, so it marks all or nothing. If the vector table cannot be read — absent in an
+ * FTS5-only database, or vec0 not loaded on this connection — the statement fails before any
+ * row changes, and this returns 0: an unreadable vector set is not evidence that vectors are
+ * missing. Never throws.
+ *
+ * @param trigger Caller label for the debug log only (e.g. 'startup', 'maintenance').
+ * @returns Number of entries re-queued.
+ */
+export function reconcileStateEntryEmbeddingStatus(db: Database, trigger: string): number {
+  let marked: number;
+  try {
+    marked = db.prepare(
+      `UPDATE state_entries SET embedding_status = 'pending'
+       WHERE embedding_status = 'complete'
+         AND ${STATE_ENTRY_MISSING_VECTOR_SQL}`
+    ).run().changes;
+  } catch (err) {
+    samsDebug.info('lifecycle', 'State entry embedding reconcile skipped — vector table unavailable', {
+      trigger,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return 0;
+  }
+  samsDebug.info('lifecycle', 'State entry embedding reconcile complete', { trigger, marked });
+  return marked;
+}
 
 /**
  * Backfill embeddings for state entries with embedding_status = 'pending'.
@@ -100,10 +151,21 @@ export async function backfillStateEntryEmbeddings(
       const row = activeClaims[i];
       const embedding = embeddings[i];
 
-      const current = db.prepare<{ type: string }, [number]>(
-        'SELECT type FROM state_entries WHERE id = ?'
+      const current = db.prepare<
+        { type: string; content: string; embedding_status: string; invalid_at: string | null },
+        [number]
+      >(
+        'SELECT type, content, embedding_status, invalid_at FROM state_entries WHERE id = ?'
       ).get(row.id);
       if (!current || !isActiveEntryType(current.type)) continue;
+      // CP-stm-080 Part C (R1 freshness): write only a row THIS claim still owns. The provider
+      // await above has no exclusion barrier, so a foreground writer may have committed newer
+      // content, vector, status or lifecycle meanwhile — and the vector DELETE below would
+      // destroy it. Anything other than the claimed 'in_progress' row, with the claimed
+      // content, still current, is skipped untouched (no status change, no vector write).
+      if (current.embedding_status !== 'in_progress') continue;
+      if (current.content !== row.content) continue;
+      if (current.invalid_at !== null) continue;
 
       if (embedding) {
         const status = db.prepare(
@@ -111,12 +173,20 @@ export async function backfillStateEntryEmbeddings(
            WHERE id = ? AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
         ).run(row.id);
         if (status.changes !== 1) continue;
+        // CP-stm-080 Part C (R1): vec0 (sqlite-vec 0.1.9) rejects INSERT OR REPLACE on an
+        // existing rowid, so a pending row that still holds a stale vector used to abort this
+        // whole transaction on every retry. Delete it first; if any later write in the batch
+        // fails, the transaction rollback restores it.
+        db.prepare('DELETE FROM vec_state_entries WHERE rowid = ?').run(row.id);
         db.prepare(
-          'INSERT OR REPLACE INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)'
+          'INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)'
         ).run(row.id, new Float32Array(embedding));  // Copy: batch output shares ArrayBuffer
         // CP-063 §13.1a (I): batch path, with THIS item's binding — `bindings` is index-aligned
         // with `embeddings` by contract in embedDocumentBatchAttributed.
         recordVectorAttribution(db, 'vec_state_entries', row.id, bindings[i], 'batch');
+        // An unknown binding writes no attribution, so a row left by the replaced vector would
+        // now describe a vector that no longer exists.
+        if (bindings[i] === null) deleteVectorAttribution(db, 'vec_state_entries', row.id);
         embedded++;
       } else {
         // Per-item failure — provider-confirmed null (deterministic); mark as failed.
