@@ -302,7 +302,7 @@ export async function runProgrammaticMaintenance(
   }
 
   // ─── Task 5: Session indexing backfill (§5.8, §7.6.1) ─────
-  // ⚠ Lower priority than state entry embedding — only process when state queue is empty
+  // ⚠ Lower priority than actionable state embedding backlog; failed rows are not retried here
   // ⚠ FTS5 indexing proceeds regardless of embedding model; vec0 requires model
   // ⚠ Budget: <5ms for queue check; actual processing is async/background
   if (!checkBudget()) {
@@ -312,12 +312,14 @@ export async function runProgrammaticMaintenance(
       tasksRun.push('session_indexing_backfill:skipped_v2_suspected');
     } else if (sessionDb && db) {
       try {
-        // Check if state entry embedding queue is empty (higher priority)
+        // Pending/in-progress/false-complete missing vectors retain priority. Failed rows do
+        // not: neither this drain nor reconcile retries them during maintenance (CP-stm-082).
         let stateQueueEmpty = true;
         try {
           const stateBacklog = db.query<CountRow, []>(
             `SELECT COUNT(*) AS cnt FROM state_entries
-             WHERE ${STATE_ENTRY_MISSING_VECTOR_SQL}`
+             WHERE ${STATE_ENTRY_MISSING_VECTOR_SQL}
+               AND embedding_status != 'failed'`
           ).get();
           stateQueueEmpty = (stateBacklog?.cnt ?? 0) === 0;
         } catch {

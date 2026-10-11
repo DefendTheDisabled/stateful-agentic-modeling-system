@@ -4,7 +4,8 @@
  * Automated rotating full-snapshot backup of SAMS-unique data.
  * Backups contain only irreplaceable state (entries, metadata, scores, lineage).
  * All generated/indexed data (session indexes, file indexes, embeddings) is excluded —
- * SAMS re-indexes automatically on startup.
+ * SAMS re-indexes automatically; state backfill targets current entries of active types,
+ * not invalidated entries whose archived vectors were dropped.
  *
  * ⚠ VACUUM INTO for atomic backup creation (WAL-safe, concurrent-read-safe)
  * ⚠ Backup DB cleanup: drop generated tables, reset embedding_status
@@ -19,6 +20,7 @@ import { existsSync, mkdirSync, readdirSync, unlinkSync, statSync, renameSync, c
 import { join } from 'node:path';
 import * as zlib from 'node:zlib';
 import { samsDebug } from '../core/debug.js';
+import { ENTRY_TYPES } from '../types.js';
 import {
   BACKUP_SESSION_INTERVAL,
   BACKUP_MAX_AGE_DAYS,
@@ -27,6 +29,8 @@ import {
   BACKUP_BROTLI_QUALITY,
   BACKUP_BROTLI_MAX_SIZE,
 } from '../constants.js';
+
+const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -241,8 +245,9 @@ export async function performBackup(
       //
       // This backup deliberately discards regenerable vectors — the three vec0 tables above,
       // and `project_files` / `session_message_embeddings` below — and resets current state
-      // entries to `pending`. Everything it drops is therefore RE-EMBEDDED after a restore,
-      // by whatever binding is serving then, and the file and session rowids are reallocated
+      // entries of active types to `pending`. Those current entries and regenerated indexes
+      // can be RE-EMBEDDED after restore by the serving binding; archived entry vectors are
+      // not automatically restored. File and session rowids are reallocated
       // from scratch. Attribution rows carried into the backup would survive that and be read
       // as describing the NEW vectors: a false provenance claim, which is worse than the
       // honest `unknown` that row-absence means.
@@ -264,8 +269,10 @@ export async function performBackup(
       backupDb.exec('DROP TABLE IF EXISTS project_files');
       backupDb.exec('DROP TABLE IF EXISTS project_files_fts');
 
-      // Reset state entry embedding_status on current entries only (invalid_at IS NULL)
-      backupDb.exec("UPDATE state_entries SET embedding_status = 'pending' WHERE embedding_status != 'pending' AND invalid_at IS NULL");
+      // Reset only current active-type entries; retired/invalidated statuses remain untouched.
+      backupDb.exec(`UPDATE state_entries SET embedding_status = 'pending'
+        WHERE embedding_status != 'pending' AND invalid_at IS NULL
+          AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`);
 
       // VACUUM the backup to reclaim space from dropped tables (non-fatal if fails)
       try {

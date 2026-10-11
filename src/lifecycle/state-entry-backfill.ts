@@ -26,9 +26,9 @@ const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', 
 /**
  * Current, active-type state entries with no physical vector row.
  *
- * Shared by maintenance Task 5 (which defers session indexing while any such row exists) and
- * {@link reconcileStateEntryEmbeddingStatus}, so the backlog that blocks session catch-up and the
- * rows the repair path can re-queue are defined by one predicate and cannot drift apart.
+ * Shared by maintenance Task 5 and {@link reconcileStateEntryEmbeddingStatus}. Task 5 adds its
+ * own failed-status exclusion: failed rows cannot be drained during maintenance. Reconcile adds
+ * its complete-status condition; the shared physical/current/active eligibility stays the same.
  */
 export const STATE_ENTRY_MISSING_VECTOR_SQL =
   `invalid_at IS NULL
@@ -40,7 +40,7 @@ export const STATE_ENTRY_MISSING_VECTOR_SQL =
  * (CP-stm-080 Part C).
  *
  * The drain below claims only `pending` rows, while maintenance Task 5 counts every current
- * active row lacking a vector as backlog regardless of status. A row marked `complete` with no
+ * active row lacking a vector as backlog except failed rows. A row marked `complete` with no
  * `vec_state_entries` row is therefore never repaired and defers session catch-up
  * indefinitely. This moves exactly those rows — `embedding_status = 'complete'` AND
  * {@link STATE_ENTRY_MISSING_VECTOR_SQL} — back to `pending` so the ordinary drain re-embeds

@@ -22,7 +22,6 @@ import { applyConnectionPragmas, setPageSize } from '../../src/core/database.js'
 import { applySchema } from '../../src/core/schema.js';
 import { runMigrations } from '../../src/core/migrations.js';
 import { segmentMarkdown, classifySegment, writeMigrationEntry } from '../../src/migration/migrator.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { requireLiveDbConfirmation } from './live-db-guard.js';
 
 const projectPath = process.argv[2];
@@ -74,7 +73,7 @@ const segments = segmentMarkdown(content, projectStatePath);
 console.log(`Segments found: ${segments.length}`);
 
 // Classify and write each segment
-const embeddingProvider = new MockEmbeddingProvider();
+// Compatibility entries wait for the real backfill; this script never requests stand-in vectors.
 let written = 0;
 let errors = 0;
 const runId = randomUUID();
@@ -83,7 +82,7 @@ for (const segment of segments) {
   const classification = classifySegment(segment);
 
   try {
-    await writeMigrationEntry(db, segment, classification, runId, embeddingProvider);
+    await writeMigrationEntry(db, segment, classification, runId, null);
     written++;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

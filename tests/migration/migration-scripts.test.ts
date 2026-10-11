@@ -342,7 +342,8 @@ describe('CP-065 migration scripts', () => {
     expect(source.match(/randomUUID\(\)/g)).toHaveLength(1);
     expect(source.indexOf('const runId = randomUUID();')).toBeGreaterThan(-1);
     expect(source.indexOf('const runId = randomUUID();')).toBeLessThan(source.indexOf('for (const segment of segments)'));
-    expect(source).toContain('writeMigrationEntry(db, segment, classification, runId, embeddingProvider)');
+    expect(source).toContain('writeMigrationEntry(db, segment, classification, runId, null)');
+    expect(source).not.toContain('MockEmbeddingProvider');
     expect(source).toContain("requireLiveDbConfirmation('seed-from-projectstate.ts')");
     expect(source).not.toMatch(/content\.length\s*<\s*30|too small|skipped/i);
     expect(source).not.toMatch(/migration_manifest.*(?:required|gate)/i);

@@ -10,7 +10,8 @@
  * a writer on a hand-built module-less connection.
  *
  * Routing is deliberately NOT shortcut for a self-targeted write: it keeps its distinct target
- * connection, metadata and notification (the routing-preservation control pins that).
+ * connection and existing metadata (the routing-preservation control pins that). CP-stm-082
+ * excludes self-notifications without changing this routing or vector behavior.
  *
  * Observation without module mocks: a pass-through wrapper on `Database.prototype` records, per
  * connection, every exec/run/query/prepare/loadExtension call (outermost call only) and any error
@@ -21,7 +22,7 @@
  * Each native happy test hard-requires vec0 (`vecLoaded === true`); nothing skips or returns early.
  */
 
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -31,6 +32,7 @@ import { backfillStateEntryEmbeddings } from '../../src/lifecycle/state-entry-ba
 import { applyVecSchema } from '../../src/core/schema.js';
 import { loadExtensions, openDatabase } from '../../src/core/database.js';
 import { initializeProjectDatabase } from '../../src/core/migrations.js';
+import { samsDebug } from '../../src/core/debug.js';
 import {
   closeCachedTargetDbs,
   openFederation,
@@ -64,7 +66,7 @@ const WRAPPED_OPS: DbOp[] = ['loadExtension', 'exec', 'run', 'query', 'prepare']
  * Record every outermost Database call. With `failLoadPath`, loadExtension is forwarded to the
  * REAL loader with that (nonexistent) path instead, so SQLite itself fails the load.
  */
-function instrumentDatabase(options: { failLoadPath?: string } = {}): Instrumentation {
+function instrumentDatabase(options: { failLoadPath?: string; failSourceLookup?: Database } = {}): Instrumentation {
   const proto = Database.prototype as unknown as Record<DbOp, (...args: unknown[]) => unknown>;
   const originals = Object.fromEntries(WRAPPED_OPS.map(op => [op, proto[op]])) as Record<DbOp, (...args: unknown[]) => unknown>;
   const events: DbEvent[] = [];
@@ -76,6 +78,10 @@ function instrumentDatabase(options: { failLoadPath?: string } = {}): Instrument
       if (outermost) events.push(event);
       depth++;
       try {
+        if (op === 'query' && this === options.failSourceLookup
+          && event.sql?.includes("SELECT value FROM project_meta WHERE key = 'project_uuid'")) {
+          throw new Error('forced post-commit source identity lookup failure');
+        }
         if (op === 'loadExtension' && options.failLoadPath !== undefined) {
           return originals.loadExtension.call(this, options.failLoadPath);
         }
@@ -277,14 +283,17 @@ interface RoutedWrite {
 async function routedWrite(
   scenario: Scenario,
   operation: Operation,
-  options: { failLoadPath?: string; targetBy?: 'name' | 'uuid' } = {},
+  options: { failLoadPath?: string; targetBy?: 'name' | 'uuid'; sourceIdentity?: string; failSourceLookup?: boolean } = {},
 ): Promise<RoutedWrite> {
   const localProject = scenario === 'cross-project' ? source : target;
   const writeProject = target;
-  // resolveTargetProject accepts either; the writers pass target_project on to the notification
-  // unchanged, so only a UUID-addressed write can satisfy the federation's to_project_id FK.
+  // Both addressing forms must notify by the resolved identity, not the input spelling.
   const targetProject = options.targetBy === 'uuid' ? writeProject.uuid : writeProject.name;
   local = openLocal(localProject);
+  const sourceIdentity = options.sourceIdentity ?? localProject.uuid;
+  if (options.sourceIdentity) {
+    local.prepare("UPDATE project_meta SET value = ? WHERE key = 'project_uuid'").run(sourceIdentity);
+  }
 
   // Setup: an existing entry with a real vector in the target, written where vec0 IS loaded.
   let existingId: string | undefined;
@@ -305,7 +314,7 @@ async function routedWrite(
 
   const content = `Routed ${operation} content for the ${scenario} scenario.`;
   const ctx = sessionContext();
-  instrumentation = instrumentDatabase({ failLoadPath: options.failLoadPath });
+  instrumentation = instrumentDatabase({ failLoadPath: options.failLoadPath, failSourceLookup: options.failSourceLookup ? local : undefined });
   let entryId: string;
   try {
     if (operation === 'write') {
@@ -314,7 +323,7 @@ async function routedWrite(
         title: `Routed ${scenario} write`,
         content,
         target_project: targetProject,
-      }, attributedProvider(), ctx, federationDb, localProject.uuid);
+      }, attributedProvider(), ctx, federationDb, sourceIdentity);
       expect(result.action).toBe('CREATE');
       entryId = result.entry_id;
     } else if (operation === 'update') {
@@ -332,7 +341,7 @@ async function routedWrite(
         new_content: content,
         reason: 'CP-stm-080 S-2 routed supersede',
         target_project: targetProject,
-      }, attributedProvider(), ctx, federationDb, localProject.uuid);
+      }, attributedProvider(), ctx, federationDb, sourceIdentity);
       entryId = result.new_entry_id;
     }
   } finally {
@@ -397,18 +406,15 @@ describe('S-2: openTargetDb attempts the load after connection pragmas and befor
 });
 
 describe('S-2 routing-preservation control: a self-targeted write keeps its separate routing', () => {
-  // Addressed by UUID: the writers hand target_project to the notification unchanged, and the
-  // federation's to_project_id references projects(id), so a NAME-addressed write's notification
-  // fails that FK and is swallowed (pre-existing; out of S-2's scope). Only the UUID form makes
-  // "the notification is still sent" observable here.
-  test('write, update and supersede naming the own project use the distinct openTargetDb connection, record routing metadata and notify', async () => {
+  // UUID addressing used to produce self-noise. CP-stm-082 changes only that notification.
+  test('write, update and supersede naming the own project use the distinct openTargetDb connection and existing metadata without self-notifications', async () => {
     const write = await routedWrite('self-target', 'write', { targetBy: 'uuid' });
     expect(write.targetConn).not.toBe(local);
     expect(lastEvents.some(event => event.conn === write.targetConn && event.sql !== null && /INSERT INTO state_entries/.test(event.sql))).toBe(true);
     expect(lastEvents.some(event => event.conn === local && event.sql !== null && /INSERT INTO state_entries/.test(event.sql))).toBe(false);
     const written = physicalState(target, write.entryId);
     expect(written.metadata).toMatchObject({ source_project_id: target.uuid, cross_project: true, source_executor_session_id: 'cp080-s2-session' });
-    expect(notifications()).toEqual([{ from_project_id: target.uuid, to_project_id: target.uuid, source_entry_id: write.entryId }]);
+    expect(notifications()).toEqual([]);
     closeCachedTargetDbs();
     cleanupDb(local);
 
@@ -416,7 +422,7 @@ describe('S-2 routing-preservation control: a self-targeted write keeps its sepa
     expect(update.targetConn).not.toBe(local);
     expect(lastEvents.some(event => event.conn === update.targetConn && event.sql !== null && /UPDATE state_entries SET/.test(event.sql))).toBe(true);
     expect(lastEvents.some(event => event.conn === local && event.sql !== null && /UPDATE state_entries SET/.test(event.sql))).toBe(false);
-    expect(notifications().at(-1)).toEqual({ from_project_id: target.uuid, to_project_id: target.uuid, source_entry_id: update.entryId });
+    expect(notifications()).toEqual([]);
     closeCachedTargetDbs();
     cleanupDb(local);
 
@@ -424,8 +430,81 @@ describe('S-2 routing-preservation control: a self-targeted write keeps its sepa
     expect(supersede.targetConn).not.toBe(local);
     expect(lastEvents.some(event => event.conn === supersede.targetConn && event.sql !== null && /INSERT INTO state_lineage/.test(event.sql))).toBe(true);
     expect(lastEvents.some(event => event.conn === local && event.sql !== null && /INSERT INTO state_lineage/.test(event.sql))).toBe(false);
-    expect(notifications().at(-1)).toEqual({ from_project_id: target.uuid, to_project_id: target.uuid, source_entry_id: supersede.entryId });
-    expect(notifications()).toHaveLength(3);
+    expect(notifications()).toEqual([]);
+  });
+});
+
+describe('CP-stm-082 T1/T2: resolved cross-project notification identity and nonfatal failures', () => {
+  for (const targetBy of ['name', 'uuid'] as const) {
+    for (const operation of OPERATIONS) {
+      test(`${targetBy}-addressed ${operation} notifies the other project exactly once by its UUID`, async () => {
+        const routed = await routedWrite('cross-project', operation, { targetBy });
+        expect(notifications()).toEqual([{ from_project_id: source.uuid, to_project_id: target.uuid, source_entry_id: routed.entryId }]);
+        expect(federationDb.prepare('SELECT source_entry_id FROM cross_project_notifications WHERE to_project_id = ? AND read = 0')
+          .all(target.uuid)).toEqual([{ source_entry_id: routed.entryId }]);
+        expect(physicalState(target, routed.entryId).vector).toEqual(await mockBytes(routed.content));
+      });
+      test(`${targetBy}-addressed self ${operation} keeps real routed vectors without notifications`, async () => {
+        const routed = await routedWrite('self-target', operation, { targetBy });
+        expect(routed.targetConn).not.toBe(local);
+        expect(physicalState(target, routed.entryId).vector).toEqual(await mockBytes(routed.content));
+        expect(notifications()).toEqual([]);
+      });
+    }
+  }
+
+  const unregistered = '33333333-3333-4333-8333-333333333333';
+  for (const operation of OPERATIONS) {
+    test(`a real notification FK failure is warned without failing committed ${operation}`, async () => {
+      const warn = spyOn(samsDebug, 'warn');
+      try {
+        const routed = await routedWrite('cross-project', operation, { targetBy: 'uuid', sourceIdentity: unregistered });
+        expect(physicalState(target, routed.entryId).vector).toEqual(await mockBytes(routed.content));
+        expect(notifications()).toEqual([]);
+        expect(federationDb.prepare('PRAGMA foreign_keys').get()).toEqual({ foreign_keys: 1 });
+        expect(federationDb.prepare('SELECT id FROM projects WHERE id = ?').get(unregistered)).toBeNull();
+        expect(lastEvents.filter(e => e.conn === routed.targetConn && e.sql === 'ROLLBACK')).toEqual([]);
+        const warnings = warn.mock.calls.filter(([scope, message]) => scope === 'write' && message === 'Cross-project notification failed (non-fatal)');
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]![2]).toMatchObject({ operation: `sams_${operation}`, sourceProjectId: unregistered, targetProjectId: target.uuid, entryId: routed.entryId, error: expect.stringContaining('FOREIGN KEY constraint failed') });
+        expect(JSON.stringify(warnings)).not.toContain(routed.content);
+      } finally { warn.mockRestore(); }
+    });
+  }
+
+  test('UPDATE source-UUID lookup fails only after target COMMIT and stays inside the notification boundary', async () => {
+    const warn = spyOn(samsDebug, 'warn');
+    try {
+      const routed = await routedWrite('cross-project', 'update', { targetBy: 'uuid', failSourceLookup: true });
+      expect(physicalState(target, routed.entryId).vector).toEqual(await mockBytes(routed.content));
+      expect(notifications()).toEqual([]);
+      const commitAt = lastEvents.findIndex(e => e.conn === routed.targetConn && e.sql === 'COMMIT');
+      const failedLookupAt = lastEvents.findIndex(e => e.conn === local && e.error === 'forced post-commit source identity lookup failure');
+      expect(commitAt).toBeGreaterThanOrEqual(0);
+      expect(failedLookupAt).toBeGreaterThan(commitAt);
+      expect(lastEvents.some(e => e.sql === 'ROLLBACK')).toBe(false);
+      expect(warn.mock.calls.filter(([scope, message]) => scope === 'write' && message === 'Cross-project notification failed (non-fatal)')).toHaveLength(1);
+    } finally { warn.mockRestore(); }
+  });
+
+  test('a broken warning sink cannot turn a notification failure into a failed committed write', async () => {
+    const warn = spyOn(samsDebug, 'warn').mockImplementation(() => { throw new Error('broken debug sink'); });
+    try {
+      const routed = await routedWrite('cross-project', 'update', { targetBy: 'uuid', sourceIdentity: unregistered });
+      expect(physicalState(target, routed.entryId).vector).toEqual(await mockBytes(routed.content));
+      expect(notifications()).toEqual([]);
+      expect(lastEvents.some(e => e.sql === 'ROLLBACK')).toBe(false);
+      expect(warn).toHaveBeenCalled();
+    } finally { warn.mockRestore(); }
+  });
+
+  test('REINFORCE and a version conflict add no notification beyond the original CREATE', async () => {
+    const routed = await routedWrite('cross-project', 'write', { targetBy: 'uuid' });
+    const reinforced = await writeEntry(local, { type: 'observation', title: 'Routed cross-project write', content: routed.content, target_project: target.name }, attributedProvider(), sessionContext(), federationDb, source.uuid);
+    expect(reinforced.action).toBe('REINFORCE');
+    expect(notifications()).toHaveLength(1);
+    await expect(updateEntry(local, { entry_id: routed.entryId, version: -1, title: 'conflicted', target_project: target.uuid }, attributedProvider(), sessionContext(), federationDb)).rejects.toThrow();
+    expect(notifications()).toHaveLength(1);
   });
 });
 

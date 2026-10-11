@@ -110,6 +110,7 @@ export async function writeEntry(
     input = { ...input, migration_source: migrationSource };
   }
   let targetDb = db;
+  let targetProjectId: string | undefined;
   let crossProjectRouting: {
     sourceProjectId?: string;
     sourceExecutorSessionId?: string;
@@ -124,6 +125,7 @@ export async function writeEntry(
     if (!target) {
       throw new SAMSError('TARGET_NOT_FOUND', `Target project not found: ${input.target_project}`);
     }
+    targetProjectId = target.projectId;
     targetDb = openTargetDb(target.dbPath);
 
     // Build system-owned routing data only after genuine target resolution.
@@ -144,19 +146,25 @@ export async function writeEntry(
   samsDebug.info('write', 'sams_write executed', { entryId: result.entry_id, type: input.type, action: result.action });
 
   // Auto-notification for cross-project writes
-  if (input.target_project && federationDb && currentProjectId && result.action === 'CREATE') {
+  if (targetProjectId && federationDb && currentProjectId && result.action === 'CREATE') {
     try {
-      createCrossProjectNotification(
+      if (targetProjectId !== currentProjectId) createCrossProjectNotification(
         federationDb,
         currentProjectId,
-        input.target_project,
+        targetProjectId,
         input.title ?? result.entry_id,
         result.entry_id,
         sessionContext?.agent_name ?? 'unknown',
         result.entry_id,  // Fix-5: pass source_entry_id for structured column
       );
-    } catch {
-      // Notification failure should not fail the write
+    } catch (err) {
+      // Even warning formatting or a broken sink cannot replace a committed write result.
+      try {
+        samsDebug.warn('write', 'Cross-project notification failed (non-fatal)', {
+          operation: 'sams_write', sourceProjectId: currentProjectId, targetProjectId,
+          entryId: result.entry_id, error: err instanceof Error ? err.message : String(err),
+        });
+      } catch { /* notification diagnostics are nonfatal too */ }
     }
   }
 
@@ -181,6 +189,7 @@ export async function updateEntry(
   // Cross-project resolution (§8.5, CP-017)
   const sourceDb = db; // Preserve source project DB for notifications (CP-028.11)
   let targetDb = db;
+  let targetProjectId: string | undefined;
   if (input.target_project) {
     if (!federationDb) {
       throw new SAMSError('FEDERATION_UNAVAILABLE', 'Federation unavailable — cannot resolve target project');
@@ -189,6 +198,7 @@ export async function updateEntry(
     if (!target) {
       throw new SAMSError('TARGET_NOT_FOUND', `Target project not found: ${input.target_project}`);
     }
+    targetProjectId = target.projectId;
     targetDb = openTargetDb(target.dbPath);
     db = targetDb;
   }
@@ -558,26 +568,33 @@ export async function updateEntry(
     samsDebug.info('write', 'sams_update executed', { entryId: input.entry_id, version: newVersion, fieldsChanged });
 
     // Cross-project notification parity (CP-028.11)
-    if (input.target_project && federationDb) {
+    if (targetProjectId && federationDb) {
+      let currentProjectId: string | undefined;
       try {
         // Resolve current project ID for provenance (from SOURCE db, not target)
         const currentProjectRow = sourceDb.query<{ value: string }, []>(
           `SELECT value FROM project_meta WHERE key = 'project_uuid'`
         ).get();
-        const currentProjectId = currentProjectRow?.value;
-        if (currentProjectId) {
+        currentProjectId = currentProjectRow?.value;
+        if (currentProjectId && targetProjectId !== currentProjectId) {
           createCrossProjectNotification(
             federationDb,
             currentProjectId,
-            input.target_project,
+            targetProjectId,
             input.title ?? input.entry_id,
             input.entry_id,
             sessionContext?.agent_name ?? 'unknown',
             input.entry_id,
           );
         }
-      } catch {
-        // Notification failure should not fail the update
+      } catch (err) {
+        // Stay within this post-commit boundary: the outer catch would attempt ROLLBACK.
+        try {
+          samsDebug.warn('write', 'Cross-project notification failed (non-fatal)', {
+            operation: 'sams_update', sourceProjectId: currentProjectId ?? null, targetProjectId,
+            entryId: input.entry_id, error: err instanceof Error ? err.message : String(err),
+          });
+        } catch { /* notification diagnostics are nonfatal too */ }
       }
     }
 
@@ -611,6 +628,7 @@ export async function supersedeEntry(
   federationDb?: Database | null,
   currentProjectId?: string,
 ): Promise<SupersedeOutput> {
+  let targetProjectId: string | undefined;
   // Cross-project resolution (§8.5, CP-017)
   if (input.target_project) {
     if (!federationDb) {
@@ -620,6 +638,7 @@ export async function supersedeEntry(
     if (!target) {
       throw new SAMSError('TARGET_NOT_FOUND', `Target project not found: ${input.target_project}`);
     }
+    targetProjectId = target.projectId;
     db = openTargetDb(target.dbPath);
   }
   // Validate required fields
@@ -839,19 +858,24 @@ export async function supersedeEntry(
     samsDebug.info('write', 'sams_supersede executed', { oldEntryId: input.entry_id, newEntryId, reason: input.reason?.substring(0, 80) });
 
     // Cross-project notification parity (CP-028.11)
-    if (input.target_project && federationDb && currentProjectId) {
+    if (targetProjectId && federationDb && currentProjectId) {
       try {
-        createCrossProjectNotification(
+        if (targetProjectId !== currentProjectId) createCrossProjectNotification(
           federationDb,
           currentProjectId,
-          input.target_project,
+          targetProjectId,
           title ?? newEntryId,
           newEntryId,
           sessionContext?.agent_name ?? 'unknown',
           newEntryId,
         );
-      } catch {
-        // Notification failure should not fail the supersede
+      } catch (err) {
+        try {
+          samsDebug.warn('write', 'Cross-project notification failed (non-fatal)', {
+            operation: 'sams_supersede', sourceProjectId: currentProjectId, targetProjectId,
+            entryId: newEntryId, error: err instanceof Error ? err.message : String(err),
+          });
+        } catch { /* notification diagnostics are nonfatal too */ }
       }
     }
 

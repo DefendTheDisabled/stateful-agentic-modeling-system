@@ -332,6 +332,10 @@ export class MessageHandler {
     if (agentName) {
       this.deps.sessionManager.setResolvedAgentName(sessionId, agentName, this.deps.db);  // C2.1
       if (this.excludedAgents.has(agentName.toLowerCase())) {
+        // Exclusion withholds cognitive work, not ordinary adopted-session housekeeping.
+        if (!summarizing && readNoticeHostTransform(_input)?.purpose !== 'compaction') {
+          await this.runExcludedStartupMaintenance(context);
+        }
         // identified + excluded → withhold injection AND activation (no injection_log rows)
         samsDebug.info('message', 'Excluded agent — skipping Mode 1 + Mode 2', { sessionId, agentName });
         return output;
@@ -433,9 +437,8 @@ export class MessageHandler {
         context.session_injected = true;
         context.cachedInjectionMarkdown = '';
         if (!context.samsSessionStartupCompleted) {
-          await this.runStartupMaintenance(context);
-          await this.runStartupBackup(context);
-          context.samsSessionStartupCompleted = true;
+          await this.awaitStartupMaintenance(context);
+          await this.finishStartup(context);
         }
         samsDebug.info('message', 'Older host: stored SAMS start present — no request-only start', { sessionId });
         return output;
@@ -496,9 +499,10 @@ export class MessageHandler {
     context.samsLifecycleAdopted = true;
 
     // A throw here would fail the request (host contract), so every failure is logged instead.
-    let ownsStartup = false;
+    let maintenanceReady = false;
     try {
-      ownsStartup = await this.awaitStartupMaintenance(context);
+      await this.awaitStartupMaintenance(context);
+      maintenanceReady = true;
       this.absorbHostSignals(context);
       // Captured with the history read below: work that awaits a host call checks it afterwards.
       const generation = this.historyGeneration(context);
@@ -521,7 +525,7 @@ export class MessageHandler {
       });
       return output;
     } finally {
-      if (ownsStartup) {
+      if (maintenanceReady) {
         try {
           await this.finishStartup(context);
         } catch (err) {
@@ -587,7 +591,10 @@ export class MessageHandler {
       : (typeof input.agent === 'string' && input.agent ? input.agent : null);
     if (agentName) {
       this.deps.sessionManager.setResolvedAgentName(sessionId, agentName, this.deps.db);
-      if (this.excludedAgents.has(agentName.toLowerCase())) return;
+      if (this.excludedAgents.has(agentName.toLowerCase())) {
+        await this.runExcludedStartupMaintenance(context);
+        return;
+      }
     } else if (this.deps.sessionManager.isSubagentSession(sessionId, this.deps.db)) {
       samsDebug.warn('message', 'Admission: UNRESOLVED subagent identity — failing closed (no start)', { sessionId });
       return;
@@ -606,9 +613,10 @@ export class MessageHandler {
     }
     context.samsLifecycleAdopted = true;
 
-    let ownsStartup = false;
+    let maintenanceReady = false;
     try {
-      ownsStartup = await this.awaitStartupMaintenance(context);
+      await this.awaitStartupMaintenance(context);
+      maintenanceReady = true;
       this.absorbHostSignals(context);
       const generation = this.historyGeneration(context);
       const history = this.readNoticeHistory(context);
@@ -644,7 +652,7 @@ export class MessageHandler {
         error: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      if (ownsStartup) await this.finishStartup(context);
+      if (maintenanceReady) await this.finishStartup(context);
     }
   }
 
@@ -999,30 +1007,45 @@ export class MessageHandler {
 
   /**
    * Session-once maintenance before the first selection (§4.2), whichever hook contacts the
-   * session first. The first caller runs it and owns the session-once backup that follows its
-   * selection; every other caller awaits the same run before selecting, so maintenance always
-   * precedes selection. A selection already running is shared (`selectStartBlock`), so the
-   * owner's backup checks always follow the first selection.
+   * session first, including an excluded agent's ordinary hook. Every caller awaits the same
+   * run before selecting. Cognitive startup/backup completion remains separate: an excluded
+   * caller does not select state or claim the normal hook's backup checks.
    */
-  private async awaitStartupMaintenance(context: SessionContext): Promise<boolean> {
-    if (context.samsSessionStartupCompleted) return false;
+  private async awaitStartupMaintenance(context: SessionContext): Promise<void> {
+    if (context.samsSessionStartupCompleted) return;
     if (context.samsStartupMaintenance) {
       await context.samsStartupMaintenance;
-      return false;
+      return;
     }
     const run = this.runStartupMaintenance(context);
     context.samsStartupMaintenance = run;
     await run;
-    return true;
   }
 
-  /** The owner's session-once backup checks, then mark the session started. */
-  private async finishStartup(context: SessionContext): Promise<void> {
+  /** Maintenance only: no selection, history, activation, startup backup or completion flag. */
+  private async runExcludedStartupMaintenance(context: SessionContext): Promise<void> {
     try {
-      await this.runStartupBackup(context);
-    } finally {
-      context.samsSessionStartupCompleted = true;
+      if (!hasAdoptedLifecycleAuthority(readMigrationStatus(this.deps.db))) return;
+      await this.awaitStartupMaintenance(context);
+    } catch (err) {
+      samsDebug.warn('message', 'Excluded-session maintenance failed (non-fatal)', {
+        sessionId: context.session_id,
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
+  }
+
+  /** Normal hooks alone finish startup; an overlapping hook cannot duplicate backup checks. */
+  private async finishStartup(context: SessionContext): Promise<void> {
+    if (context.samsSessionStartupCompleted) return;
+    // A different normal hook may still be selecting the first block. Backup stays after
+    // that selection even when this hook returned early (for example, unreadable history).
+    if (context.startSelection) {
+      try { await context.startSelection; } catch { /* the selecting hook reports the error */ }
+    }
+    if (context.samsSessionStartupCompleted) return;
+    context.samsSessionStartupCompleted = true;
+    await this.runStartupBackup(context);
   }
 
   /**
@@ -1165,7 +1188,7 @@ export class MessageHandler {
       // once per session. Lifecycle re-adoption rehydrates context; it is not a
       // second session start and must not duplicate maintenance/backup counters.
       if (!context.samsSessionStartupCompleted) {
-        await this.runStartupMaintenance(context);
+        await this.awaitStartupMaintenance(context);
       }
 
       // 2. Run injection pipeline (Mode 1)
@@ -1229,10 +1252,8 @@ export class MessageHandler {
     }
 
     if (!context.samsSessionStartupCompleted) {
-      await this.runStartupBackup(context);
+      await this.finishStartup(context);
     }
-
-    context.samsSessionStartupCompleted = true;
     if (runtimeSucceeded) {
       this.signalRuntimeReady();
     }
