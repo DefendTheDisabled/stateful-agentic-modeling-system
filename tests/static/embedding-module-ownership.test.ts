@@ -562,9 +562,14 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // Re-pinned for the R4 residual: that write is released only by its own answer, not by seeing
     // its key in stored history (an admission saves the same key). CP-062's claim is unchanged:
     // CP-062 itself did not edit this file.
+    // Re-pinned by Principal-authorized CP-stm-082 A7: excluded ordinary/adopted sessions
+    // share the existing maintenance promise, while normal selection/backup completion stays
+    // separate. No hook, message part or cognitive payload is added; T12 exercises that
+    // boundary. Previous pin 8839fc4a…; the full-suite guard correctly required this deliberate
+    // companion update rather than treating the authorized housekeeping edit as silent.
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('8839fc4a3e2235798dbe962b0ac05108092348c62369c69f56a63e6d676b6074');
+      .toBe('4855776049bd366497fe05c3fd8f60fb6b833fc52c49c70a3bc24308589d0d31');
   });
 
   test('the registered hook set is frozen - none added', () => {
