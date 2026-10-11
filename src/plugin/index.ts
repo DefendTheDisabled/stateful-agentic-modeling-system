@@ -89,11 +89,11 @@ export interface SAMSPluginState {
   projectPath: string;
   /** Project database path */
   dbPath: string;
-  /** Write/internal connection */
+  /** Governed connection shared by SAMS tools, internal work and validated agent writes */
   db: Database | null;
-  /** Read-only connection for sams_sql read mode */
+  /** Project read-only connection for sams_sql read mode; also loads sqlite-vec */
   readDb: Database | null;
-  /** Internal connection for extension loading */
+  /** Internal vec0-schema connection, never used for agent SQL; not the only native loader */
   internalDb: Database | null;
   /** Federation database */
   federationDb: Database | null;

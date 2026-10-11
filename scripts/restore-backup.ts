@@ -470,7 +470,7 @@ function restoreBackup(
     console.log('  • Schema migrations will be applied if needed');
     console.log('  • Session messages will be re-indexed from OpenCode session DB');
     console.log('  • Project files will be re-scanned and re-indexed');
-    console.log('  • State entry embeddings will be regenerated');
+    console.log('  • State embedding backfill targets current entries of active types; invalidated-entry vectors are not automatically restored');
     console.log('  • State entry keyword search (FTS5) works immediately');
 
     return true;
