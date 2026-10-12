@@ -27,15 +27,17 @@ export function findReplacement(db: Database, rowId: number): Replacement {
     FROM state_lineage sl JOIN state_entries se ON se.id = sl.synthesized_state_entry_id
     WHERE sl.source_state_entry_id = ? ORDER BY se.id DESC
   `);
-  function next(row: ReplacementRow): Replacement['immediate'] {
+  // Carry the row already read by the indexed replacement query. Re-reading it
+  // would add a third lookup to merge steps without establishing a stronger snapshot.
+  function next(row: ReplacementRow): { row: ReplacementRow; via: 'supersede' | 'merge' } | null {
     const child = children.all(row.id).find(candidate => isActiveEntryType(candidate.type));
-    if (child) return { id: child.id, entry_id: child.entry_id, via: 'supersede' };
+    if (child) return { row: child, via: 'supersede' };
     for (const candidate of merges.all(row.id)) {
       if (!isActiveEntryType(candidate.type)) continue;
       try {
         const sources = JSON.parse(candidate.metadata ?? '{}').merge_sources;
         if (Array.isArray(sources) && sources.includes(row.entry_id)) {
-          return { id: candidate.id, entry_id: candidate.entry_id, via: 'merge' };
+          return { row: candidate, via: 'merge' };
         }
       } catch { /* A lineage edge without the system-owned witness is not a merge. */ }
     }
@@ -43,14 +45,14 @@ export function findReplacement(db: Database, rowId: number): Replacement {
   }
   const original = lookup.get(rowId);
   if (!original || !isActiveEntryType(original.type)) return { immediate: null, current: null };
-  const immediate = next(original);
+  const first = next(original);
+  const immediate = first ? { id: first.row.id, entry_id: first.row.entry_id, via: first.via } : null;
   const visited = new Set([rowId]);
-  let step = immediate;
+  let step = first;
   while (step) {
-    if (visited.has(step.id)) break;
-    visited.add(step.id);
-    const row = lookup.get(step.id);
-    if (!row || !isActiveEntryType(row.type)) break;
+    const row = step.row;
+    if (visited.has(row.id)) break;
+    visited.add(row.id);
     if (row.invalid_at === null) return { immediate, current: row.entry_id };
     step = next(row);
   }
