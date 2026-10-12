@@ -2,6 +2,9 @@
 // Author: Associate-Fable 2026-10-12T07:51-05:00 — Phase 3 preparation coauthor for Partner-GPT (NOT the independent audit).
 // Edited by: Associate-Fable 2026-10-12 (fix 1) — F3 preflight/acceptance requirements/roster; required empty strata; one-entry
 //   rule; gain token condition; §5.1 changed = wins + losses with list/set/in-band reporting.
+// Edited by: Associate-Fable 2026-10-12T13:53-05:00 — status-coverage disposition (CP v0.3.18): within-D tally, {lower, upper}
+//   bound with unknowns before/after the first grade-2, null bound without a grade-2, N/A; totals by ranker and subsets;
+//   coverage census (held-out unread); same-data role-labelling invariance of every gating output.
 import { describe, expect, test } from 'bun:test';
 import { MetricsError, acceptanceSummary, callRankerMetrics, computeMetrics, dcg, gainClass, idcg, isOneEntry, outcomeOf } from './metrics.js';
 import { SealError, createSeal } from './seal.js';
@@ -46,10 +49,34 @@ describe('per-call metrics (unguarded primitives over a LoadedCall)', () => {
     expect(r0.idcg).toBe(ideal);
     expect(r0.dcg).toBe(0 + 1 / Math.log2(3) + 2 / Math.log2(4));
     expect(r0.ndcg).toBe(r0.dcg / ideal);
-    expect(r0).toMatchObject({ useful_within_D: 2, first_grade2_rank: 3, grade2_is_first: false, grade2_reciprocal_rank: 1 / 3, tokens_within_D: 150, tokens_before_first_grade2: 100, historical_above_first_grade2: 2 });
+    expect(r0).toMatchObject({ useful_within_D: 2, first_grade2_rank: 3, grade2_is_first: false, grade2_reciprocal_rank: 1 / 3, tokens_within_D: 150, tokens_before_first_grade2: 100, historical_above_first_grade2: { lower: 2, upper: 2 } });
+    expect(r0.status_within_D).toEqual({ current_guidance: 1, historical_record: 2, labelled: 3, unknown: 0 });
     const i = callRankerMetrics(L(C), 'I');
     expect(i.ndcg).toBe(1);
-    expect(i).toMatchObject({ first_grade2_rank: 1, grade2_is_first: true, grade2_reciprocal_rank: 1, tokens_before_first_grade2: 0, historical_above_first_grade2: 0 });
+    expect(i).toMatchObject({ first_grade2_rank: 1, grade2_is_first: true, grade2_reciprocal_rank: 1, tokens_before_first_grade2: 0, historical_above_first_grade2: { lower: 0, upper: 0 } });
+  });
+  describe('CP v0.3.18 status diagnostics (report only)', () => {
+    // status matters; roles: 1 historical, 2 UNKNOWN (explicit null), 3 current (grade 2), 4 UNKNOWN, 5 historical, 6 current
+    const S: SynthCall = { key: 'C1', split: 'calibration', N: 6, status_matters: true, entries: [
+      { seq: 1, grade: 0, status_role: 'historical record' }, { seq: 2, grade: 1, status_role: null }, { seq: 3, grade: 2, status_role: 'current guidance' },
+      { seq: 4, grade: 0, status_role: null }, { seq: 5, grade: 1, status_role: 'historical record' }, { seq: 6, grade: 2, status_role: 'current guidance' }],
+      orders: { R0: [1, 2, 3, 4, 5, 6], U: [2, 4, 1, 3], N: [1, 2, 4, 5], F: [3, 6] } };
+    test('within-D tally counts current/historical/labelled/unknown; unknown is the explicit null, never imputed', () => {
+      expect(callRankerMetrics(L(S), 'R0').status_within_D).toEqual({ current_guidance: 2, historical_record: 2, labelled: 4, unknown: 2 });
+      expect(callRankerMetrics(L(S), 'U').status_within_D).toEqual({ current_guidance: 1, historical_record: 1, labelled: 2, unknown: 2 });
+    });
+    test('bound: unknowns BEFORE the first grade-2 widen upper only; unknowns AFTER it do not count; lower = upper when the prefix has no unknown', () => {
+      expect(callRankerMetrics(L(S), 'R0').historical_above_first_grade2).toEqual({ lower: 1, upper: 2 });   // prefix [1 hist, 2 unknown]; 4 unknown is after
+      expect(callRankerMetrics(L(S), 'U').historical_above_first_grade2).toEqual({ lower: 1, upper: 3 });    // prefix [2 unk, 4 unk, 1 hist]
+      expect(callRankerMetrics(L(S), 'F').historical_above_first_grade2).toEqual({ lower: 0, upper: 0 });    // grade-2 first: empty prefix
+    });
+    test('no grade-2 delivered within D → bound null (undefined, not the whole-list count); status N/A → both fields null', () => {
+      const n = callRankerMetrics(L(S), 'N');
+      expect(n.historical_above_first_grade2).toBeNull();
+      expect(n.status_within_D).toEqual({ current_guidance: 0, historical_record: 2, labelled: 2, unknown: 2 });   // [1 hist, 2 unk, 4 unk, 5 hist]: still tallied
+      const na = callRankerMetrics(L({ ...S, status_matters: false, entries: S.entries.map((e) => ({ seq: e.seq, grade: e.grade })) }), 'R0');
+      expect([na.status_within_D, na.historical_above_first_grade2]).toEqual([null, null]);
+    });
   });
   test('IDCG 0 → ndcg null; a delivered unknown-eligibility entry is an error (no CP rule), not a zero', () => {
     const z = L({ key: 'C2', split: 'calibration', N: 2, entries: [{ seq: 1, grade: 0 }, { seq: 2, grade: 0 }], orders: { R0: [1, 2] } });
@@ -191,5 +218,77 @@ describe('acceptanceSummary (guarded §5.1 fields, reported not decided)', () =>
     expect(s.by_stratum['caller:other']).toMatchObject({ calls: 1, wins: 1, losses: 0 });
     expect(s.by_stratum['absence-check']).toEqual({ calls: 0, mean_delta: null, wins: 0, losses: 0 });
     expect(s.by_stratum['query-implied']).toEqual({ calls: 0, mean_delta: null, wins: 0, losses: 0 });
+  });
+});
+
+describe('CP v0.3.18 status diagnostics totals and coverage census (report only); same-data invariance of everything that gates', () => {
+  // Four calibration calls: two status-matters (one with unknowns, one fully labelled), one N/A, one limited status-matters with an unknown; one IDCG-0 N/A call.
+  const S1: SynthCall = { key: 'C1', split: 'calibration', N: 3, status_matters: true, entries: [{ seq: 1, grade: 0, status_role: 'historical record' }, { seq: 2, grade: 1, status_role: null }, { seq: 3, grade: 2, status_role: 'current guidance' }, { seq: 4, grade: 0, status_role: null }], orders: { R0: [1, 2, 3], I: [3, 2, 1] } };
+  const S2: SynthCall = { key: 'C2', split: 'calibration', N: 2, status_matters: true, project: 'context-management', caller_class: 'other', caller: 'principal-opus', entries: [{ seq: 1, grade: 2, status_role: 'historical record' }, { seq: 2, grade: 0, status_role: 'historical record' }], orders: { R0: [2, 1], I: [1, 2] } };
+  const S3: SynthCall = { key: 'C3', split: 'calibration', N: 2, entries: [{ seq: 1, grade: 2 }, { seq: 2, grade: 1 }], orders: { R0: [2, 1], I: [1, 2] } };                                                   // N/A
+  const S4: SynthCall = { key: 'C4', split: 'calibration', N: 2, limited: true, status_matters: true, entries: [{ seq: 1, grade: 2, status_role: null }, { seq: 2, grade: 0, status_role: null }], orders: { R0: [2, 1], I: [1, 2] } };   // limited, all unknown
+  const S5: SynthCall = { key: 'C5', split: 'calibration', N: 1, entries: [{ seq: 1, grade: 0 }], orders: { R0: [1], I: [1] } };                                                                                       // IDCG 0, N/A
+  const batch = (...cs: SynthCall[]) => new Map(cs.map((c) => [c.key, L(c)] as const));
+  const m = () => computeMetrics(batch(S1, S2, S3, S4, S5), ['R0', 'I'], calSeal());
+  test('totals by ranker: calls once each; within-D incidences over status-matters calls; defined/undefined bounds; N/A counted, contributing nothing; subsets', () => {
+    const t = m().status_diagnostics;
+    expect(t.scope).toEqual({ all: 5, usable: 3, limited: 1, idcg0: 1 });
+    // R0: C1 delivers [1 hist, 2 unk, 3 cur] (G2 at 3 → bound {1,2}); C2 [2 hist, 1 hist] (G2 at 2 → {1,1}); C4 limited [2 unk, 1 unk] (G2 at 2 → {0,1}); C3/C5 N/A
+    expect(t.totals_by_ranker.R0.all).toEqual({ calls: 5, status_matters_calls: 3, not_applicable_calls: 2, within_D: { current_guidance: 1, historical_record: 3, labelled: 4, unknown: 3 }, bound_defined_calls: 3, bound_undefined_calls: 0, historical_above_first_grade2_sum: { lower: 2, upper: 4 } });
+    expect(t.totals_by_ranker.R0.usable).toEqual({ calls: 3, status_matters_calls: 2, not_applicable_calls: 1, within_D: { current_guidance: 1, historical_record: 3, labelled: 4, unknown: 1 }, bound_defined_calls: 2, bound_undefined_calls: 0, historical_above_first_grade2_sum: { lower: 2, upper: 3 } });
+    expect(t.totals_by_ranker.R0.limited).toEqual({ calls: 1, status_matters_calls: 1, not_applicable_calls: 0, within_D: { current_guidance: 0, historical_record: 0, labelled: 0, unknown: 2 }, bound_defined_calls: 1, bound_undefined_calls: 0, historical_above_first_grade2_sum: { lower: 0, upper: 1 } });
+    expect(t.totals_by_ranker.R0.idcg0).toEqual({ calls: 1, status_matters_calls: 0, not_applicable_calls: 1, within_D: { current_guidance: 0, historical_record: 0, labelled: 0, unknown: 0 }, bound_defined_calls: 0, bound_undefined_calls: 0, historical_above_first_grade2_sum: { lower: 0, upper: 0 } });
+    // I: C1 [3 cur, 2 unk, 1 hist] → G2 first → {0,0}; C2 [1 hist, 2 hist] → {0,0}; C4 [1 unk, 2 unk] → {0,0}
+    expect(t.totals_by_ranker.I.all.historical_above_first_grade2_sum).toEqual({ lower: 0, upper: 0 });
+    expect(t.totals_by_ranker.I.all.within_D).toEqual({ current_guidance: 1, historical_record: 3, labelled: 4, unknown: 3 });
+    // an undefined bound (no grade-2 within D) is counted, not summed as zero
+    const noG2 = computeMetrics(batch({ ...S1, orders: { R0: [1, 2, 4], I: [3, 2, 1] } }), ['R0', 'I'], calSeal()).status_diagnostics.totals_by_ranker;
+    expect(noG2.R0.all).toMatchObject({ bound_defined_calls: 0, bound_undefined_calls: 1, historical_above_first_grade2_sum: { lower: 0, upper: 0 }, within_D: { unknown: 2 } });
+    expect(noG2.I.all).toMatchObject({ bound_defined_calls: 1, bound_undefined_calls: 0 });
+  });
+  test('coverage census: each call once over ALL pool rows (limited and IDCG-0 included), null cells split into unknown (true) and N/A (false); held-out unavailable, unread', () => {
+    const c = m().status_coverage;
+    expect(c['held-out']).toEqual({ available: false, reason: 'roles co-located with sealed grades; not read' });
+    const cal = c.calibration;
+    expect(cal.available).toBe(true);
+    if (!cal.available) return;
+    expect(cal.calls).toBe(5); expect(cal.entries).toBe(4 + 2 + 2 + 2 + 1);
+    expect(cal.status_matters_true).toEqual({ calls: 3, entries: 8, calls_with_null_role: 2, entries_with_null_role: 4, meaning: 'unknown' });       // C1 (2 null of 4), C2 (0), C4 (2 of 2)
+    expect(cal.status_matters_false).toEqual({ calls: 2, entries: 3, calls_with_null_role: 2, entries_with_null_role: 3, meaning: 'not applicable' });
+    expect(cal.null_role_cells_all).toEqual({ calls_with_null_role: 4, entries_with_null_role: 7 });
+    expect(cal.unknown_cells).toEqual({ calls_with_null_role: 2, entries_with_null_role: 4 });
+    expect(cal.calls_with_unknown).toEqual(['C1', 'C4']);
+    // the census is not grade-weighted and counts entry × call: the same seq pooled in two calls counts twice
+    expect(cal.entries).toBe([S1, S2, S3, S4, S5].reduce((s, x) => s + x.entries.length, 0));
+    // acceptance batch (held-out only): calibration unavailable with its own reason; held-out census computed from the loaded calls
+    const acc = computeMetrics(batch({ key: 'H1', split: 'held-out', N: 2, status_matters: true, entries: [{ seq: 1, grade: 2, status_role: null }, { seq: 2, grade: 0, status_role: 'historical record' }], orders: { R0: [2, 1], I: [1, 2] } }), ['R0', 'I'], accSeal()).status_coverage;
+    expect(acc.calibration).toEqual({ available: false, reason: 'no calibration call in this batch' });
+    expect(acc['held-out']).toMatchObject({ available: true, calls: 1, entries: 2, unknown_cells: { calls_with_null_role: 1, entries_with_null_role: 1 } });
+  });
+  test('INVARIANCE on the same grades/orders/purposes/tokens: role label → null → other label changes ONLY the status diagnostics; table, means, pairwise, comparisons, strata, exclusions identical', () => {
+    const roles = (c: SynthCall, f: (i: number) => 'current guidance' | 'historical record' | null): SynthCall => ({ ...c, entries: c.entries.map((e, i) => ({ ...e, status_role: f(i) })) });
+    const variants = {
+      labelled: [S1, S2, S4],
+      all_null: [roles(S1, () => null), roles(S2, () => null), roles(S4, () => null)],
+      swapped: [roles(S1, (i) => (i % 2 ? 'historical record' : 'current guidance')), roles(S2, () => 'current guidance'), roles(S4, (i) => (i ? null : 'historical record'))],
+    };
+    const strip = (r: ReturnType<typeof computeMetrics>) => {
+      const perCall: Record<string, Record<string, unknown>> = {};
+      for (const [k, byR] of Object.entries(r.perCall)) { perCall[k] = {}; for (const [ranker, x] of Object.entries(byR)) { const { status_within_D: _s, historical_above_first_grade2: _h, ...rest } = x; perCall[k][ranker] = rest; } }
+      return JSON.stringify({ table: r.table, excluded: r.excluded, comparisons: r.comparisons, perCall });
+    };
+    const results = Object.fromEntries(Object.entries(variants).map(([name, cs]) => [name, computeMetrics(batch(...cs, S3, S5), ['R0', 'I'], calSeal())]));
+    const gating = Object.values(results).map(strip);
+    expect(new Set(gating).size).toBe(1);                                                      // byte-identical gating output across the three labellings
+    expect(JSON.stringify(results.labelled.table)).toBe(JSON.stringify(results.all_null.table));
+    // ... while the diagnostics do move
+    expect(results.labelled.perCall.C1.R0.historical_above_first_grade2).toEqual({ lower: 1, upper: 2 });
+    expect(results.all_null.perCall.C1.R0.historical_above_first_grade2).toEqual({ lower: 0, upper: 2 });
+    expect(results.swapped.perCall.C1.R0.historical_above_first_grade2).toEqual({ lower: 1, upper: 1 });
+    expect(results.all_null.status_coverage.calibration).toMatchObject({ unknown_cells: { calls_with_null_role: 3, entries_with_null_role: 8 } });
+    expect(results.labelled.status_coverage.calibration).toMatchObject({ unknown_cells: { calls_with_null_role: 2, entries_with_null_role: 4 } });
+    // status fields never appear in the selector-facing table, nor in comparisons
+    expect(JSON.stringify(results.all_null.table)).not.toContain('status');
+    expect(JSON.stringify(results.all_null.comparisons)).not.toContain('status');
   });
 });

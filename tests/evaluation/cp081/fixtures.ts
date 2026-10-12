@@ -3,6 +3,8 @@
 // Edited by: Associate-Fable 2026-10-12 (fix 1) — fixed virtual source roots for the canonical-path loader; `post_write_readback`
 //   and `as_of_ms` knobs; token provider shape { tokens, token_sources }; `tokens_estimated` on loaded calls.
 // Edited by: Associate-Fable 2026-10-12 (fix 2) — two sources with different pools roots and run roots (per-source SourceRoots).
+// Edited by: Associate-Fable 2026-10-12T13:53-05:00 — status-coverage disposition (CP v0.3.18): `finalOf` writes the DECLARED
+//   status_role by existence test (an explicit null stays null = UNKNOWN under status_matters; undeclared → 'current guidance').
 import { resolve } from 'node:path';
 import type { FinalGradesFile, Grade, KeysFile, LoadedCall, ManifestCall, PoolFile, PurposeMeta, StatusRole, Split } from './types.js';
 import type { SourceRoots } from './grades-loader.js';
@@ -69,6 +71,13 @@ export function keysOf(c: SynthCall): KeysFile {
   return { call_key: c.key, seed: 7, round: 1, entries: sorted.map((e, i) => ({ handle: handleOf(i), entry_id: eid(e.seq), display_id: `${c.project ?? 'state-model'}:${e.seq}` })) };
 }
 
+/**
+ * Status role written to the synthetic final: under status_matters the entry's DECLARED value — an explicit `status_role: null`
+ * stays null (UNKNOWN, as the real frozen files carry it) — and only an undeclared property defaults to 'current guidance';
+ * under status_matters false always null (N/A). Existence test, not `??`, so a declared null reaches the loader as JSON null.
+ */
+export const synthRole = (sm: boolean, e: SynthEntry): StatusRole | null => (sm ? (Object.hasOwn(e, 'status_role') ? (e.status_role as StatusRole | null) : 'current guidance') : null);
+
 export function finalOf(c: SynthCall): FinalGradesFile {
   const sm = c.status_matters ?? false;
   const k = keysOf(c);
@@ -77,7 +86,7 @@ export function finalOf(c: SynthCall): FinalGradesFile {
     reconstruction_limited: c.limited ?? false, content_changed_after_call: 0,
     entries: k.entries.map((ke) => {
       const e = c.entries.find((x) => eid(x.seq) === ke.entry_id)!;
-      return { handle: ke.handle, entry_id: ke.entry_id, display_id: ke.display_id, grade: e.grade, status_role: sm ? (e.status_role ?? 'current guidance') : null, reason: e.grade ? 'synthetic' : '', resolution: 'unsampled', sampled: false };
+      return { handle: ke.handle, entry_id: ke.entry_id, display_id: ke.display_id, grade: e.grade, status_role: synthRole(sm, e), reason: e.grade ? 'synthetic' : '', resolution: 'unsampled', sampled: false };
     }),
   };
 }

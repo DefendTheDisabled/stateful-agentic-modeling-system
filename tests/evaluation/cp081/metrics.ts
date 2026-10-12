@@ -1,6 +1,12 @@
 // CP-stm-081 Phase 3 — §4.5 metrics over loaded calls: nDCG per call and ranker, win/loss, the "also reported" fields,
 // strata, equal-weight means and every-pair pairwise records (the selector's evidence), and the §5 held-out summary.
 // Author: Associate-Fable 2026-10-12T07:51-05:00 — Phase 3 preparation coauthor for Partner-GPT (NOT the independent audit).
+// Edited by: Associate-Fable 2026-10-12T13:53-05:00 — status-coverage disposition (CP v0.3.18, Principal msg0358): per call ×
+//   ranker `status_within_D` (current/historical/labelled/unknown within D; null = N/A) and `historical_above_first_grade2`
+//   as a {lower, upper} bound (unknown-role entries in the prefix widen it; null when no grade-2 is delivered within D);
+//   `status_diagnostics` totals by ranker over all loaded calls and the usable/limited/idcg0 subsets; `status_coverage`
+//   census over all pool rows, each call once, held-out reported unavailable. REPORT ONLY: `table`, means, pairwise,
+//   comparisons and everything the selector or attribution consume are byte-identical for any role labelling.
 // Edited by: Associate-Fable 2026-10-12 (fix 1, machine clock in raw/fix1/receipt.json) — F3: `computeMetrics` preflights every
 //   call key and split through the seal before computing; `acceptanceSummary` requires an acceptance seal, held-out-only
 //   input and uses the seal's own selected label; an optional computed-profile roster distinguishes "measured empty" from
@@ -20,7 +26,10 @@
 // win = Δ > 0.01, loss = Δ < −0.01, else unchanged (strict, unrounded). Wins and losses are counted per call — never
 // inferred from means. Means are summed in ascending call-key order so a rerun reproduces the same double.
 import { SealError, type Seal } from './seal.js';
-import { PURPOSE_KINDS, type GainClass, type LoadedCall, type MetricTable, type Outcome, type PairwiseRecord, type PerCallRankerMetrics, type PoolFile, type StratumMean } from './types.js';
+import {
+  PURPOSE_KINDS, type GainClass, type HistoricalBound, type LoadedCall, type MetricTable, type Outcome, type PairwiseRecord, type PerCallRankerMetrics, type PoolFile,
+  type Split, type StatusCoverage, type StatusCoverageSplit, type StatusCoverageUnavailable, type StatusTotals, type StatusWithinD, type StratumMean,
+} from './types.js';
 
 export class MetricsError extends Error {
   constructor(message: string) { super(message); this.name = 'MetricsError'; }
@@ -67,13 +76,29 @@ export function callRankerMetrics(call: LoadedCall, ranker: string): PerCallRank
   const firstG2 = gains.findIndex((g) => g === 2);
   const hasG2InPool = poolGrades.some((g) => g === 2);
   const tok = (id: string): number => call.tokens.get(id) ?? fail(`${call.key}: no token count for ${id}`);
-  let historical: number | null = null;
+  // Status diagnostics (CP v0.3.18; REPORT ONLY). Reported for every kind whose grades carry status roles (ruling: final.status_matters
+  // governs; history/falsification included). An explicit-null role under status_matters is UNKNOWN: counted, never imputed.
+  let statusWithinD: StatusWithinD | null = null;
+  let historical: HistoricalBound | null = null;
   if (call.status_matters) {
-    // Reported for every kind whose grades carry status roles (ruling: final.status_matters governs; history/falsification included).
-    historical = 0;
-    const limit = firstG2 >= 0 ? firstG2 : delivered.length;
-    for (let k = 0; k < limit; k++) if (call.grades.get(delivered[k])!.status_role === 'historical record') historical++;
-    if (firstG2 < 0) historical = null; // no first grade-2 entry delivered: "above the first grade-2" is undefined
+    const tally = (ids: string[]): StatusWithinD => {
+      const t: StatusWithinD = { current_guidance: 0, historical_record: 0, labelled: 0, unknown: 0 };
+      for (const id of ids) {
+        const role = call.grades.get(id)!.status_role;
+        if (role === 'current guidance') t.current_guidance++;
+        else if (role === 'historical record') t.historical_record++;
+        else if (role === null) t.unknown++;
+        else fail(`${call.key}: ${id} carries an unexpected status_role ${String(role)}`);
+      }
+      t.labelled = t.current_guidance + t.historical_record;
+      return t;
+    };
+    statusWithinD = tally(delivered);
+    if (firstG2 >= 0) {
+      // Above the first delivered grade-2: a BOUND, because unknown-role entries in the prefix may or may not be historical.
+      const prefix = tally(delivered.slice(0, firstG2));
+      historical = { lower: prefix.historical_record, upper: prefix.historical_record + prefix.unknown };
+    } // else: no first grade-2 delivered within D — the bound is undefined (null), not the count over the whole list
   }
   return {
     key: call.key, ranker, delivered, dcg: d, idcg: i, ndcg,
@@ -83,8 +108,82 @@ export function callRankerMetrics(call: LoadedCall, ranker: string): PerCallRank
     grade2_reciprocal_rank: hasG2InPool ? (firstG2 >= 0 ? 1 / (firstG2 + 1) : 0) : null,
     tokens_within_D: delivered.reduce((s, id) => s + tok(id), 0),
     tokens_before_first_grade2: firstG2 >= 0 ? delivered.slice(0, firstG2).reduce((s, id) => s + tok(id), 0) : null,
+    status_within_D: statusWithinD,
     historical_above_first_grade2: historical,
   };
+}
+
+const emptyTotals = (): StatusTotals => ({ calls: 0, status_matters_calls: 0, not_applicable_calls: 0, within_D: { current_guidance: 0, historical_record: 0, labelled: 0, unknown: 0 }, bound_defined_calls: 0, bound_undefined_calls: 0, historical_above_first_grade2_sum: { lower: 0, upper: 0 } });
+function addTotals(t: StatusTotals, m: PerCallRankerMetrics): void {
+  t.calls++;
+  if (m.status_within_D === null) { t.not_applicable_calls++; return; }
+  t.status_matters_calls++;
+  t.within_D.current_guidance += m.status_within_D.current_guidance; t.within_D.historical_record += m.status_within_D.historical_record;
+  t.within_D.labelled += m.status_within_D.labelled; t.within_D.unknown += m.status_within_D.unknown;
+  if (m.historical_above_first_grade2 === null) t.bound_undefined_calls++;
+  else { t.bound_defined_calls++; t.historical_above_first_grade2_sum.lower += m.historical_above_first_grade2.lower; t.historical_above_first_grade2_sum.upper += m.historical_above_first_grade2.upper; }
+}
+
+/**
+ * Status diagnostics totals per ranker (CP v0.3.18; REPORT ONLY): over ALL loaded calls and separately over the usable,
+ * limited and IDCG-0 subsets. Nothing here feeds `table`, means, pairwise, selection or attribution.
+ */
+export function statusDiagnostics(perCall: Record<string, Record<string, PerCallRankerMetrics>>, rankers: readonly string[], subsets: { usable: readonly string[]; limited: readonly string[]; idcg0: readonly string[] }): StatusDiagnosticsReport {
+  const keys = Object.keys(perCall).sort();
+  const totals: StatusDiagnosticsReport['totals_by_ranker'] = {};
+  for (const r of rankers) {
+    const t = { all: emptyTotals(), usable: emptyTotals(), limited: emptyTotals(), idcg0: emptyTotals() };
+    for (const k of keys) {
+      const m = perCall[k][r];
+      addTotals(t.all, m);
+      if (subsets.usable.includes(k)) addTotals(t.usable, m); else if (subsets.limited.includes(k)) addTotals(t.limited, m); else if (subsets.idcg0.includes(k)) addTotals(t.idcg0, m);
+    }
+    totals[r] = t;
+  }
+  return {
+    unit: 'calls: each loaded call once per ranker; within_D: entry × call incidences delivered within D on status-matters calls (an entry delivered in two calls counts twice); bound sums: over calls whose bound is defined; status-matters-false calls are N/A (counted, contributing nothing); report only — never in means, pairwise, selection or attribution',
+    scope: { all: keys.length, usable: subsets.usable.length, limited: subsets.limited.length, idcg0: subsets.idcg0.length },
+    totals_by_ranker: totals,
+  };
+}
+export interface StatusDiagnosticsReport {
+  unit: string;
+  scope: { all: number; usable: number; limited: number; idcg0: number };
+  totals_by_ranker: Record<string, { all: StatusTotals; usable: StatusTotals; limited: StatusTotals; idcg0: StatusTotals }>;
+}
+
+/**
+ * Status-annotation coverage census (CP v0.3.18; REPORT ONLY): over the loaded calls' final structure, each call once (not
+ * per ranker), over ALL pool rows (limited and IDCG-0 calls included). Not grade-weighted. A split absent from the batch is
+ * reported unavailable with the reason — the held-out roles are co-located with the sealed grades and are never read here.
+ */
+export function statusCoverage(calls: Map<string, LoadedCall>): StatusCoverage {
+  const splits: Record<Split, LoadedCall[]> = { calibration: [], 'held-out': [] };
+  for (const key of [...calls.keys()].sort()) { const c = calls.get(key)!; splits[c.split].push(c); }
+  const census = (list: LoadedCall[], split: Split): StatusCoverageSplit | StatusCoverageUnavailable => {
+    if (list.length === 0) return { available: false, reason: split === 'held-out' ? 'roles co-located with sealed grades; not read' : 'no calibration call in this batch' };
+    const part = (meaning: 'unknown' | 'not applicable') => ({ calls: 0, entries: 0, calls_with_null_role: 0, entries_with_null_role: 0, meaning });
+    const t = part('unknown'), f = part('not applicable');
+    const withUnknown: string[] = [];
+    for (const c of list) {
+      const p = c.status_matters ? t : f;
+      p.calls++;
+      let nulls = 0;
+      for (const g of c.grades.values()) { p.entries++; if (g.status_role === null) nulls++; }
+      p.entries_with_null_role += nulls;
+      if (nulls > 0) { p.calls_with_null_role++; if (c.status_matters) withUnknown.push(c.key); }
+    }
+    return {
+      available: true,
+      unit: 'calls once each; entries = graded pool rows, entry × call (duplicate IDs across calls counted per call); not grade-weighted',
+      calls: list.length, entries: t.entries + f.entries,
+      status_matters_true: t as StatusCoverageSplit['status_matters_true'], status_matters_false: f as StatusCoverageSplit['status_matters_false'],
+      null_role_cells_all: { calls_with_null_role: t.calls_with_null_role + f.calls_with_null_role, entries_with_null_role: t.entries_with_null_role + f.entries_with_null_role },
+      unknown_cells: { calls_with_null_role: t.calls_with_null_role, entries_with_null_role: t.entries_with_null_role },
+      calls_with_unknown: withUnknown,
+    };
+  };
+  return { calibration: census(splits.calibration, 'calibration'), 'held-out': census(splits['held-out'], 'held-out') };
 }
 
 /**
@@ -143,6 +242,10 @@ export interface MetricsResult {
   excluded: { limited: string[]; idcg0: string[] };
   /** Per candidate-vs-reference, per usable call: Δ, outcome and gain class (reported). */
   comparisons: Record<string, Record<string, Record<string, { delta: number; outcome: Outcome; gain: GainClass | null }>>>;
+  /** CP v0.3.18 status diagnostics (REPORT ONLY; `table` is unaffected). */
+  status_diagnostics: StatusDiagnosticsReport;
+  /** CP v0.3.18 coverage census of the loaded calls' annotations (REPORT ONLY; each call once). */
+  status_coverage: StatusCoverage;
 }
 
 export interface ComputeOptions {
@@ -222,6 +325,8 @@ export function computeMetrics(calls: Map<string, LoadedCall>, rankers: string[]
     perCall,
     table: { rankers: [...rankers], usable, strata, means, pairwise, counts: { usable: usable.length, limited: limited.length, idcg0: idcg0.length, one_entry_by_rule: byRule, one_entry_by_readback: byReadback, readback_undeclared: undeclared, tokens_estimated: tokensEstimated } },
     excluded: { limited, idcg0 }, comparisons,
+    status_diagnostics: statusDiagnostics(perCall, rankers, { usable, limited, idcg0 }),
+    status_coverage: statusCoverage(calls),
   };
 }
 

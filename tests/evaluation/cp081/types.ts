@@ -1,5 +1,9 @@
 // CP-stm-081 Phase 3 — evaluation pipeline types: the file shapes the pipeline consumes and the records it produces.
 // Author: Associate-Fable 2026-10-12T07:51-05:00 — Phase 3 preparation coauthor for Partner-GPT (NOT the independent audit).
+// Edited by: Associate-Fable 2026-10-12T13:53-05:00 — status-coverage disposition (CP v0.3.18, Principal msg0358): an explicit
+//   JSON `status_role: null` under `status_matters: true` is UNKNOWN (loaded as null, never imputed); report-only status
+//   diagnostics per call × ranker (`status_within_D`, `historical_above_first_grade2` as a {lower, upper} bound), totals by
+//   ranker and a coverage census (`StatusTotals`, `StatusCoverage`). Nothing here enters DCG/IDCG, means, pairwise or selection.
 //
 // Shapes were discovered from SOURCE only (queries/grading/{README.md,grades-lib.ts,build-packets.ts,reconcile.ts,freeze.ts},
 // queries/pool-interface.md, and the permitted manifests' key sets); no grade file was read. Test-evidence code: no
@@ -65,7 +69,12 @@ export interface KeysFile {
   entries: Array<{ handle: string; entry_id: string; display_id: string }>;
 }
 
-/** <run>/final/<KEY>.json entries (reconcile.ts merge). */
+/**
+ * <run>/final/<KEY>.json entries (reconcile.ts merge). `status_role` is always an own property in the frozen files
+ * (reconcile.ts:126–127): a role, or JSON null. Under `status_matters: false` null is N/A (the conventional representation);
+ * under `status_matters: true` null is UNKNOWN — the grader left the cell unannotated (CP v0.3.18 disposition). The loader
+ * accepts both nulls as they are, never imputes a role, and rejects an ABSENT property.
+ */
 export interface FinalGradeEntry {
   handle: string;
   entry_id: string;
@@ -166,6 +175,11 @@ export interface AmendmentLogEntry {
 
 export interface FileProvenance { role: 'pool' | 'keys' | 'final' | 'amendments'; path: string; sha256: string; bytes: number }
 
+/**
+ * `status_role` semantics follow the call's `status_matters` (LoadedCall): true → a role, or null = UNKNOWN (explicit in the
+ * frozen file, not imputed); false → null = N/A. The internal value is the file's value; no fake 'current guidance' or
+ * 'historical record' is ever substituted.
+ */
 export interface LoadedGrade { entry_id: string; handle: string; display_id: string; grade: Grade; status_role: StatusRole | null }
 
 export interface LoadedCall {
@@ -204,6 +218,19 @@ export type Outcome = 'win' | 'loss' | 'unchanged';
  */
 export type GainClass = 'newly delivered entry' | 'newly delivered complement' | 'same set reordered' | 'irrelevant tokens removed' | 'mixed/unclassified';
 
+/**
+ * Status-role tally of one ranker's delivered list within D (CP v0.3.18 disposition; REPORT ONLY — never in DCG/IDCG, means,
+ * pairwise, selection or attribution). Unit: entry × call incidences. `labelled` = current_guidance + historical_record;
+ * `unknown` counts explicit-null roles, which exist only under `status_matters: true`.
+ */
+export interface StatusWithinD { current_guidance: number; historical_record: number; labelled: number; unknown: number }
+/**
+ * Historical-record entries ranked above the first delivered grade-2 within D, as a BOUND because unknown-role entries in
+ * that prefix may or may not be historical: `lower` counts the labelled historical ones, `upper` = lower + unknown ones.
+ * lower = upper exactly when the prefix has no unknown role.
+ */
+export interface HistoricalBound { lower: number; upper: number }
+
 export interface PerCallRankerMetrics {
   key: string;
   ranker: string;
@@ -220,9 +247,49 @@ export interface PerCallRankerMetrics {
   grade2_reciprocal_rank: number | null;
   tokens_within_D: number;
   tokens_before_first_grade2: number | null;
-  /** null unless status_matters. */
-  historical_above_first_grade2: number | null;
+  /** null = N/A (the call's status does not matter). Report only. */
+  status_within_D: StatusWithinD | null;
+  /**
+   * null when N/A (status does not matter) OR undefined (no grade-2 delivered within D: "above the first grade-2" names
+   * no prefix, so the bound is not reported for the whole list). Distinguish the two by `status_within_D === null` (N/A).
+   */
+  historical_above_first_grade2: HistoricalBound | null;
 }
+
+/**
+ * Status diagnostics totals for one ranker over a set of loaded calls (CP v0.3.18; REPORT ONLY). Units: `calls*` count calls
+ * once each; `within_D` sums entry × call incidences within D over the status-matters calls; the bound sums are over the
+ * calls whose bound is defined. Status-matters-false calls are N/A: counted in `not_applicable_calls`, contributing nothing.
+ */
+export interface StatusTotals {
+  calls: number;
+  status_matters_calls: number;
+  not_applicable_calls: number;
+  within_D: StatusWithinD;
+  bound_defined_calls: number;
+  /** status-matters calls where this ranker delivers no grade-2 within D (bound undefined, not zero). */
+  bound_undefined_calls: number;
+  historical_above_first_grade2_sum: HistoricalBound;
+}
+
+/** Status-annotation coverage over the loaded calls' final files, each call once (not per ranker), over ALL pool rows. */
+export interface StatusCoverageSplit {
+  available: true;
+  unit: string;
+  calls: number;
+  /** Every graded pool row, entry × call (an entry pooled in two calls counts twice). */
+  entries: number;
+  status_matters_true: { calls: number; entries: number; calls_with_null_role: number; entries_with_null_role: number; meaning: 'unknown' };
+  status_matters_false: { calls: number; entries: number; calls_with_null_role: number; entries_with_null_role: number; meaning: 'not applicable' };
+  /** Raw null cells regardless of the flag (= true.entries_with_null_role + false.entries_with_null_role). */
+  null_role_cells_all: { calls_with_null_role: number; entries_with_null_role: number };
+  /** Null cells that mean UNKNOWN (status_matters true only). */
+  unknown_cells: { calls_with_null_role: number; entries_with_null_role: number };
+  /** Call keys with at least one unknown cell, ascending. */
+  calls_with_unknown: string[];
+}
+export interface StatusCoverageUnavailable { available: false; reason: string }
+export interface StatusCoverage { calibration: StatusCoverageSplit | StatusCoverageUnavailable; 'held-out': StatusCoverageSplit | StatusCoverageUnavailable }
 
 /** An empty stratum is reported explicitly as { calls: 0, meanNdcg: null } — never NaN, never 0, never omitted. */
 export interface StratumMean { calls: number; meanNdcg: number | null }

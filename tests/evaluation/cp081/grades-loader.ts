@@ -7,6 +7,10 @@
 //   held-out file; F4: amendment sources are classified in one global pass and read in a second; tokens are documented as the
 //   LATEST stored estimated_tokens with the writer-estimator fallback for NULL (counted), never call-time or wire tokens;
 //   purpose flag `final.post_write_readback` (one-entry rule) is validated when present and reported undeclared when absent.
+// Edited by: Associate-Fable 2026-10-12T13:53-05:00 — status-coverage disposition (CP v0.3.18, Principal msg0358): `status_role`
+//   must be an own property on every final entry; an explicit JSON null under `status_matters: true` loads as UNKNOWN (null,
+//   never imputed), under false it stays N/A; an absent property, a non-null invalid role, a null/absent grade or a non-boolean
+//   `status_matters` are refused as before (no generic loosening). The loaded `status_role` is the file's value.
 // Edited by: Associate-Fable 2026-10-12 (fix 2, machine clock in raw/fix2/receipt.json) — SourceRoots is PER SOURCE
 //   ({ poolsRoot, runRoot } per source id): the real layout keeps round-1 and round-1-ext1 pools in two protected directories,
 //   which a single poolsRoot could not represent. canonicalResources/assertInventoryBound re-derive every key's roots from the
@@ -229,9 +233,14 @@ function validateFinal(v: unknown, key: string, m: ManifestCall, pool: PoolFile,
     if (g.entry_id !== k!.entry_id) fail(`${path}: handle ${k!.handle} maps to ${String(g.entry_id)} but keys say ${k!.entry_id}`);
     if (graded.has(k!.entry_id)) fail(`${path}: entry ${k!.entry_id} graded twice`);
     graded.add(k!.entry_id);
+    if (!Object.hasOwn(g, 'grade')) fail(`${path}: handle ${k!.handle}: grade is missing (not a zero)`);
     if (!isGrade(g.grade)) fail(`${path}: handle ${k!.handle} grade ${String(g.grade)} is not 0, 1 or 2`);
-    if (v.status_matters) { if (!isRole(g.status_role)) fail(`${path}: handle ${k!.handle}: status_matters is true but status_role is ${String(g.status_role)} (missing historical annotation)`); }
-    else if (g.status_role !== null && g.status_role !== undefined) fail(`${path}: handle ${k!.handle}: status_role set although status_matters is false`);
+    // CP v0.3.18 disposition: `status_role` must be PRESENT (own property) on every entry. Under status_matters true a JSON
+    // null is UNKNOWN (kept as null, never imputed); under false null is N/A. Any non-null value must be a known role; under
+    // false no role may be set. An absent property is refused in both cases — the new null allowance is not an absence allowance.
+    if (!Object.hasOwn(g, 'status_role')) fail(`${path}: handle ${k!.handle}: status_role is missing (absent property; an explicit null is required even when status does not matter)`);
+    if (g.status_role !== null && !isRole(g.status_role)) fail(`${path}: handle ${k!.handle}: status_role ${String(g.status_role)} is not ${STATUS_ROLES.map((r) => `'${r}'`).join(' | ')} or null`);
+    if (!v.status_matters && g.status_role !== null) fail(`${path}: handle ${k!.handle}: status_role set although status_matters is false`);
   });
   for (const e of pool.entries) if (!graded.has(e.entry_id)) fail(`${path}: pool entry ${e.entry_id} has no grade`);
   return v as unknown as FinalGradesFile;
@@ -333,7 +342,8 @@ export function loadCalls(cfg: LoaderConfig, keys: string[]): LoadResult {
     const keysFile = validateKeys(parseJson(read('keys', res.keys), res.keys), key, poolIds, res.keys);
     const final = validateFinal(parseJson(read('final', res.final), res.final), key, m, pool, keysFile, res.final);
     const grades = new Map<string, LoadedGrade>();
-    for (const g of final.entries) grades.set(g.entry_id, { entry_id: g.entry_id, handle: g.handle, display_id: g.display_id, grade: g.grade, status_role: final.status_matters ? g.status_role : null });
+    // The file's own value (validated above): a role, or null = UNKNOWN under status_matters / N/A otherwise. Never imputed.
+    for (const g of final.entries) grades.set(g.entry_id, { entry_id: g.entry_id, handle: g.handle, display_id: g.display_id, grade: g.grade, status_role: g.status_role });
     const tokRes = cfg.tokens(key, [...poolIds]);
     const tokens = new Map<string, number>();
     let estimated = 0;
@@ -352,6 +362,8 @@ export function loadCalls(cfg: LoaderConfig, keys: string[]): LoadResult {
       const current = a.field === 'grade' ? g.grade : g.status_role;
       if (current !== a.old) fail(`${key}: amendment seq ${a.seq} (${a.handle} ${a.field}) expects old value ${String(a.old)} but the base holds ${String(current)} — mismatched amendment refused`);
       if (a.field === 'status_role' && !final.status_matters && a.new !== null) fail(`${key}: amendment seq ${a.seq} sets a status_role although status_matters is false`);
+      // Policy retained under CP v0.3.18: an amendment may annotate an UNKNOWN cell (old null → role) but never erase an
+      // annotation into UNKNOWN (role → null) — unknown is a source condition of the frozen file, not an amendment target.
       if (a.field === 'status_role' && final.status_matters && a.new === null) fail(`${key}: amendment seq ${a.seq} removes a status_role although status_matters is true`);
       if (a.field === 'grade') g.grade = a.new as Grade; else g.status_role = a.new as StatusRole | null;
       const entry: AmendmentLogEntry = { seq: a.seq, call_key: key, handle: a.handle, entry_id: id, field: a.field, old: a.old, new: a.new, by: a.by, reason: a.reason, source: a.source };

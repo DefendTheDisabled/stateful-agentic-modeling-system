@@ -3,6 +3,8 @@
 // Edited by: Associate-Fable 2026-10-12 (fix 1) — F2: canonical binding (misroute refused before IO; a correct hash does not
 //   authorize a held final); F4: global two-pass amendment decisions (readable→mixed/reserve/unknown → zero reads).
 // Edited by: Associate-Fable 2026-10-12 (fix 2) — per-source roots: two sources with different pool roots in one batch; cross-source misroute refused.
+// Edited by: Associate-Fable 2026-10-12T13:53-05:00 — status-coverage disposition (CP v0.3.18): explicit-null roles under
+//   status_matters load as UNKNOWN; absent property / null grade / null flag / invalid role refused; amendment policy retained.
 import { describe, expect, test } from 'bun:test';
 import { resolve } from 'node:path';
 import { LoaderError, assertInventoryBound, canonicalResources, loadCalls, parseAmendmentsJson, sha256Hex, type LoaderConfig } from './grades-loader.js';
@@ -207,11 +209,51 @@ describe('validation is loud: malformed files are errors, not zeros', () => {
     expect(() => loadCalls(cfg, ['CS01'])).toThrow(msg);
   };
   const edit = (fs: MemFs, path: string, f: (doc: any) => void) => { const doc = JSON.parse(new TextDecoder().decode(fs.files.get(path)!)); f(doc); fs.put(path, doc); };
-  test('missing grade, duplicate handle, out-of-range grade, missing status annotation', () => {
+  test('missing grade, duplicate handle, out-of-range grade', () => {
     broken((fs) => edit(fs, paths.final('CS01'), (d) => d.entries.pop()), 'has no grade');
     broken((fs) => edit(fs, paths.final('CS01'), (d) => { d.entries[1].handle = 'E01'; d.entries[1].entry_id = d.entries[0].entry_id; }), 'graded twice');
     broken((fs) => edit(fs, paths.final('CS01'), (d) => { d.entries[0].grade = 3; }), 'is not 0, 1 or 2');
-    broken((fs) => edit(fs, paths.final('CS01'), (d) => { d.status_matters = true; }), 'missing historical annotation');
+  });
+  describe('CP v0.3.18 status disposition: explicit null under status_matters loads as UNKNOWN; absence, null grades, null flags and invalid roles are refused', () => {
+    const load = (mutate: (fs: MemFs) => void) => { const { cfg, fs } = setup('calibration', [], mutate); return { r: loadCalls(cfg, ['CS01']), fs }; };
+    test('status_matters true with every role an explicit JSON null → loads; each status_role is null (unknown), never imputed', () => {
+      const { r, fs } = load((fs) => edit(fs, paths.final('CS01'), (d) => { d.status_matters = true; }));
+      const raw = JSON.parse(new TextDecoder().decode(fs.files.get(paths.final('CS01'))!));
+      expect(raw.entries.every((e: any) => Object.hasOwn(e, 'status_role') && e.status_role === null)).toBe(true);   // real JSON null reached the loader
+      const c = r.calls.get('CS01')!;
+      expect(c.status_matters).toBe(true);
+      expect([...c.grades.values()].map((g) => g.status_role)).toEqual([null, null, null]);
+    });
+    test('status_matters true, one labelled and one null: the null stays null beside the labels (mixed file, as CM32-shaped files are)', () => {
+      const { r } = load((fs) => edit(fs, paths.final('CS01'), (d) => { d.status_matters = true; d.entries[0].status_role = 'current guidance'; d.entries[2].status_role = 'historical record'; }));
+      expect([...r.calls.get('CS01')!.grades.values()].map((g) => [g.handle, g.status_role])).toEqual([['E01', 'current guidance'], ['E02', null], ['E03', 'historical record']]);
+    });
+    test('status_matters false with null roles is N/A and still loads as null (the conventional representation is unchanged)', () => {
+      const { r } = load(() => {});
+      expect(r.calls.get('CS01')!.status_matters).toBe(false);
+      expect([...r.calls.get('CS01')!.grades.values()].map((g) => g.status_role)).toEqual([null, null, null]);
+    });
+    test('ABSENT status_role property is refused under both flags — the null allowance is not an absence allowance', () => {
+      broken((fs) => edit(fs, paths.final('CS01'), (d) => { delete d.entries[1].status_role; }), 'status_role is missing (absent property');
+      broken((fs) => edit(fs, paths.final('CS01'), (d) => { d.status_matters = true; delete d.entries[1].status_role; }), 'status_role is missing (absent property');
+    });
+    test('grade null or absent → refused (never zero); status_matters null → refused; non-null invalid role → refused under both flags', () => {
+      broken((fs) => edit(fs, paths.final('CS01'), (d) => { d.entries[0].grade = null; }), 'grade null is not 0, 1 or 2');
+      broken((fs) => edit(fs, paths.final('CS01'), (d) => { delete d.entries[0].grade; }), 'grade is missing (not a zero)');
+      broken((fs) => edit(fs, paths.final('CS01'), (d) => { d.status_matters = null; }), 'status_matters must be boolean');
+      broken((fs) => edit(fs, paths.final('CS01'), (d) => { delete d.status_matters; }), 'status_matters must be boolean');
+      broken((fs) => edit(fs, paths.final('CS01'), (d) => { d.status_matters = true; d.entries[0].status_role = 'stale'; }), "status_role stale is not 'current guidance' | 'historical record' or null");
+      broken((fs) => edit(fs, paths.final('CS01'), (d) => { d.entries[0].status_role = 'stale'; }), "status_role stale is not 'current guidance' | 'historical record' or null");
+      broken((fs) => edit(fs, paths.final('CS01'), (d) => { d.entries[0].status_role = 'current guidance'; }), 'status_role set although status_matters is false');
+    });
+    test('amendments under the null representation: annotating an UNKNOWN cell (old null → role) applies; erasing a role into null is still refused', () => {
+      const annotate = setup('calibration', [src(paths.amend('a'), ['CS01'])], (fs) => { edit(fs, paths.final('CS01'), (d) => { d.status_matters = true; d.entries[0].status_role = 'current guidance'; }); fs.put(paths.amend('a'), amendDoc([{ seq: 1, call_key: 'CS01', handle: 'E02', field: 'status_role', old: null, new: 'historical record', by: 'joint', reason: 'late annotation' }])); });
+      const r = loadCalls(annotate.cfg, ['CS01']);
+      expect(r.calls.get('CS01')!.grades.get(eid(2))!.status_role).toBe('historical record');
+      expect(r.amendmentLog.map((a) => [a.handle, a.old, a.new])).toEqual([['E02', null, 'historical record']]);
+      const erase = setup('calibration', [src(paths.amend('a'), ['CS01'])], (fs) => { edit(fs, paths.final('CS01'), (d) => { d.status_matters = true; d.entries[0].status_role = 'current guidance'; }); fs.put(paths.amend('a'), amendDoc([{ seq: 1, call_key: 'CS01', handle: 'E01', field: 'status_role', old: 'current guidance', new: null, by: 'joint', reason: 'erase' }])); });
+      expect(() => loadCalls(erase.cfg, ['CS01'])).toThrow('removes a status_role although status_matters is true');
+    });
   });
   test('pool: rank gap, expected entry missing, keys ↔ pool mismatch, split spelling normalized', () => {
     broken((fs) => edit(fs, paths.pool('CS01'), (d) => { d.entries[0].sources[0].rank = 3; }), 'ranks are not contiguous');
