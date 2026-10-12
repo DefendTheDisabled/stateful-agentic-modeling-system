@@ -40,10 +40,12 @@ function fixture() {
 function observe(db: Database, failCount = false) {
   const query = db.query.bind(db);
   let counts = 0;
+  const countSql: string[] = [];
   const nearest: { sql: string; args: unknown[]; rows: { rowid: number; distance: number }[] }[] = [];
   const spy = spyOn(db, 'query').mockImplementation((sql: string) => {
     if (sql.includes('FROM vec_state_entries vse')) {
       counts++;
+      countSql.push(sql);
       if (failCount) throw new Error('forced diagnostic count failure');
     }
     const statement = query(sql);
@@ -54,7 +56,7 @@ function observe(db: Database, failCount = false) {
       return rows;
     } } as any;
   });
-  return { nearest, counts: () => counts, restore: () => spy.mockRestore() };
+  return { nearest, countSql, counts: () => counts, restore: () => spy.mockRestore() };
 }
 
 describe('CP-stm-082 one pre-cut state-vector eligibility path', () => {
@@ -155,6 +157,27 @@ describe('CP-stm-082 one pre-cut state-vector eligibility path', () => {
             if (tracing) expect(trace!.excluded_invalid_vector_count).toBe(item.count);
           } finally { observed.restore(); }
         }
+      }
+    } finally { cleanupDb(db); }
+  });
+
+  test('diagnostic count pins vec0-first CROSS JOIN independently of tracing', async () => {
+    const { db, provider } = fixture();
+    try {
+      seed(db, 'count-plan-eligible', 0.8);
+      seed(db, 'count-plan-invalid', 0.9, true);
+      for (const tracing of [false, true]) {
+        const observed = observe(db);
+        try {
+          let trace: SearchTrace | undefined;
+          await hybridSearch(db, { query: QUERY, max_results: 1 }, provider, context, true, null,
+            undefined, undefined, tracing ? { trace: value => { trace = value; } } : undefined);
+          expect(observed.countSql).toHaveLength(1);
+          // Pin the actual executed SQL, not the source comment or a fragile timing threshold.
+          expect(observed.countSql[0].trim()).toMatch(
+            /^SELECT COUNT\(\*\) AS count FROM vec_state_entries vse\s+CROSS JOIN state_entries se ON se\.id = vse\.rowid\s+WHERE /u);
+          if (tracing) expect(trace!.excluded_invalid_vector_count).toBe(1);
+        } finally { observed.restore(); }
       }
     } finally { cleanupDb(db); }
   });
