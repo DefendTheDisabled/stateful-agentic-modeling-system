@@ -3,7 +3,7 @@ import { Database } from 'bun:sqlite';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { openFederation } from '../../src/core/federation.js';
+import { openFederation, openFederationReadonly } from '../../src/core/federation.js';
 import { applySchema } from '../../src/core/schema.js';
 import { executeSamsSQL } from '../../src/read/tools.js';
 
@@ -106,6 +106,7 @@ const expectedInventory: Array<[Target, Mode, string, string | null, boolean]> =
 
 let projectDb: Database;
 let federationDb: Database;
+let federationReadDb: Database;
 let federationRoot: string;
 
 beforeAll(() => {
@@ -113,10 +114,12 @@ beforeAll(() => {
   applySchema(projectDb);
   federationRoot = mkdtempSync(join(tmpdir(), 'sams-schema-examples-'));
   federationDb = openFederation(federationRoot);
+  federationReadDb = openFederationReadonly(federationRoot);
 });
 
 afterAll(() => {
   federationDb.close();
+  federationReadDb.close();
   projectDb.close();
   Bun.gc(true);
   try {
@@ -182,7 +185,7 @@ describe('sams-schema Useful Query Patterns executable corpus', () => {
         query: example.sql,
         mode: 'read',
         target: example.target,
-      }, null, federationDb);
+      }, null, federationDb, federationReadDb);
       expect(Array.isArray(result.rows)).toBe(true);
     }
   });

@@ -200,7 +200,7 @@ describe('CP-stm-079 T-B5 — captured bytes, live lifecycle sample', () => {
 describe('CP-stm-079 T-B2 — pending summaries are part of the snapshot', () => {
   // Independent literal: the production text must match the Principal's B2 ruling,
   // not an exported constant that a regression could change along with the test.
-  const pendingInstruction = 'At the start of this session, the following entries needed concise summaries. Read each via `sams_get_state`; skip any that has been invalidated or superseded, or whose `metadata.compact_summary_source` is no longer `extractive` (another session has already summarized it). Otherwise generate a summary capturing the key point, and write via `sams_update` with the `compact_summary` parameter.';
+  const pendingInstruction = "At the start of this session, the following entries needed concise summaries. Read each via `sams_get_state`; skip any that has been invalidated or superseded, or whose `metadata.compact_summary_source` is no longer `extractive` (another session has already summarized it). Otherwise write its summary as your Summaries instructions describe, and set it with `sams_update`'s `compact_summary` parameter.";
   test('table remains byte-identical after summary write; new session and no-ID builds see current rows', () => {
     pending(); const h = handler();
     const first = h.getInstructions('state-manager', true, 'sm1');

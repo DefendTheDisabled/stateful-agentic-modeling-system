@@ -1,0 +1,76 @@
+/** CP-stm-084 fixtures deliberately use only APIs present at 325bf41. */
+import { Database } from 'bun:sqlite';
+import { mkdtempSync, mkdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createTestDb, seedProjectMeta } from './test-helpers.js';
+import { createOpenCodeTools } from '../../src/plugin/tools.js';
+import { SessionManager } from '../../src/plugin/session.js';
+import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
+import { openFederation, registerProject, closeCachedTargetDbs } from '../../src/core/federation.js';
+import { applySchema, applyVecSchema } from '../../src/core/schema.js';
+import { loadExtensions } from '../../src/core/database.js';
+import type { EmbeddingProvider } from '../../src/types.js';
+
+export const UUID = '11111111-1111-4111-8111-111111111111';
+export const OTHER = '22222222-2222-4222-8222-222222222222';
+export const longContent = 'An independently evidenced state and its qualifications. '.repeat(60);
+export function meta(db: Database, key: string, value: string) {
+  db.run('INSERT INTO project_meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', [key, value]);
+}
+export function fixture() {
+  const { db, vecAvailable } = createTestDb();
+  seedProjectMeta(db, 'own-internal');
+  meta(db, 'project_name', 'own-name');
+  meta(db, 'project_uuid', UUID);
+  db.run("INSERT INTO sessions(id,session_index,started_at,last_activity_at) VALUES ('cp084-session',25,datetime('now'),datetime('now'))");
+  return { db, vecAvailable };
+}
+export function seed(db: Database, n: number, fields: Record<string, any> = {}): string {
+  const row = { entry_id: `${UUID}:${n}`, type: 'observation', title: 'Old title', content: longContent,
+    section: 'Observations', actor_type: 'agent', confidence: 0.87, confidence_source: 'explicit',
+    tags: '["old"]', triggers: '["old phrase"]', estimated_tokens: 750, compact_summary: 'The previous faithful summary.',
+    metadata: '{"compact_summary_source":"agent_generated"}', ...fields };
+  const keys = Object.keys(row);
+  db.run(`INSERT INTO state_entries(${keys.join(',')}) VALUES (${keys.map(() => '?').join(',')})`, Object.values(row));
+  return row.entry_id;
+}
+export function body(db: Database, entry_id: string): any {
+  return db.query<any, [string]>('SELECT * FROM state_entries WHERE entry_id=?').get(entry_id);
+}
+export function snapshot(db: Database): string {
+  const tables = db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all();
+  return JSON.stringify(tables.map(({ name }) => [name, db.query(`SELECT * FROM "${name}"`).all()
+    .map(row => JSON.stringify(row)).sort()]));
+}
+export const ctx: any = { sessionID: 'cp084-session', messageID: 'cp084-carrier', agent: 'state-manager',
+  directory: '', worktree: '', abort: new AbortController().signal, metadata() {}, async ask() {} };
+export function tools(db: Database, extras: Record<string, any> = {}) {
+  return createOpenCodeTools({ db, readDb: db, sessionManager: new SessionManager(), embeddingProvider: null,
+    federationDb: null, projectPath: 'C:/cp084-fixture', sessionDb: null, resolvedConfig: CONFIG_DEFAULTS, ...extras });
+}
+export function vector(cosine = 1): Float32Array {
+  const v = new Float32Array(768); v[0] = cosine; v[1] = Math.sqrt(1 - cosine * cosine); return v;
+}
+export function provider(v = vector()): EmbeddingProvider {
+  return { dimensions: 768, modelId: 'deterministic-fixture', async embedDocument() { return v; }, async embedQuery() { return v; } };
+}
+export function vectorFor(db: Database, id: string, v = vector()) {
+  db.run('INSERT INTO vec_state_entries(rowid,content_embedding) VALUES (?,?)', [body(db, id).id, v]);
+}
+export function federationFixture() {
+  const root = mkdtempSync(join(tmpdir(), 'cp084-'));
+  const fed = openFederation(root);
+  function project(name: string, uuid: string) {
+    const path = join(root, name); mkdirSync(join(path, '.state'), { recursive: true });
+    const dbPath = join(path, '.state', 'sams.db');
+    const db = new Database(dbPath, { create: true });
+    applySchema(db); if (loadExtensions(db).vecLoaded) applyVecSchema(db);
+    seedProjectMeta(db, name); meta(db, 'project_name', name); meta(db, 'project_uuid', uuid);
+    registerProject(fed, uuid, path, name);
+    return { db, path, dbPath };
+  }
+  // The package isolation supervisor removes its owner-marked run root after child exit.
+  // Windows SQLite statements can outlive close() until GC; per-test rm masks assertion results.
+  return { root, fed, project, close() { closeCachedTargetDbs(); fed.close(); } };
+}

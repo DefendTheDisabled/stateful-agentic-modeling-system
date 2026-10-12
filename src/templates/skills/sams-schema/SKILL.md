@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Principal-Opus 2026-10-05T23:48-05:00 — CP-stm-078: injection_log carrier columns and held-delivery meaning.
+Edited by: Associate-GPT 2026-10-12T17:00-05:00 — CP-stm-084: exact IDs, read-only SQL contracts and deliberate merges
 
 ## Purpose
 
@@ -21,7 +21,7 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | Column | Type | Notes |
 |--------|------|-------|
 | `id` | INTEGER PK | Internal rowid (vec0 join key) |
-| `entry_id` | TEXT UNIQUE | Cross-project citation (`{project_id}:{seq}`) |
+| `entry_id` | TEXT UNIQUE | Stored as `{project_uuid}:{seq}`; tools also accept `{project_name}:{seq}`; SQL does not translate the display form |
 | `type` | TEXT | Active application values: `project_state`, `working_model`, `decision`, `constraint`, `agent_state`, `todo`, `observation`, `guide`. The physical CHECK also retains retired compatibility value `context_consolidated`; supported semantic interfaces quarantine it, and governed `sams_sql mode:'read'` is the diagnostic access path. |
 | `content` | TEXT | Entry content (100-500 tokens optimal) |
 | `title` | TEXT | Short title |
@@ -233,7 +233,7 @@ Metadata for session message chunks. Joins to OpenCode session DB via `session_i
 ### Access Model
 
 - **Audience**: State-manager ONLY. Other agents task state-manager for complex queries.
-- **Default mode**: `read` — uses readonly connection + `PRAGMA query_only = ON`
+- **Default mode**: `read` — one statement on a readonly connection with `PRAGMA query_only = ON` (this project; `project:` another registered project; or federation)
 - **Write mode**: `mode: 'write'` — uses governed write connection with Layer 3 pre-execution validation
 
 ### Parameters
@@ -242,14 +242,32 @@ Metadata for session message chunks. Joins to OpenCode session DB via `session_i
 query:        SQL string (no semicolons — multi-statement prevention)
 params:       Positional bind parameters array. Ordinary writes accept string | finite number | boolean | null | signed 64-bit bigint; JSON transports cannot encode bigint. Objects, arrays, Uint8Array/BLOB values, undefined, symbols/functions, non-finite numbers, and out-of-range bigints reject as indexed invalid_sql_param before SQL or audit.
 target:       'project' (default) | 'federation'
-mode:         'read' (default) | 'write'
-write_tables: Required when mode='write' — declares target tables
-reason:       Required when mode='write' — audit explanation
+mode:         'read' (default) | 'write' | 'maintenance'
+write_tables: Required when mode='write' or 'maintenance' — declares target tables
+reason:       Recommended for mode='write'; required for mode='maintenance' and the manifest exception
+project:      Read mode only, target:'project': another registered project's name or UUID
+on_behalf_of_session_id: Maintenance mode: directing agent's session ID; ignored in read/write
+on_behalf_of_actor_type: Maintenance mode: directing agent's framework role; ignored in read/write
+on_behalf_of_actor_id:   Maintenance mode: directing agent's identity; ignored in read/write
 ```
 
 ### Read Mode
 
-Read mode allows `SELECT`, `WITH`, `PRAGMA` on ALL tables in the target database. Max 1000 rows, 5-second timeout.
+Read mode allows `SELECT`, `WITH`, `PRAGMA` on ALL tables in the target database. Max 1000 rows. There is no enforced time limit; a query over five seconds is noted afterwards only when debug logging is enabled.
+
+These checks prevent accidental damage and keep SAMS's derived indexes, versions and lineage consistent; they are not a barrier against a process that opens the database file directly.
+
+#### Confirm a state entry's physical vector, locally or in another project
+
+Retrieve the entry with `sams_get_state` and use its returned stored `entry_id`. Run `sams_sql` with `mode:'read'`, `target:'project'`, and `project:'<name-or-UUID>'` for another project:
+
+```sql
+SELECT se.entry_id, se.version, se.embedding_status,
+       EXISTS(SELECT 1 FROM vec_state_entries v WHERE v.rowid = se.id) AS vector_exists
+FROM state_entries se WHERE se.entry_id = ?
+```
+
+One row distinguishes 1 from 0; zero rows means the entry was not found by this predicate; an extension/table error leaves presence unknown. Presence alone does not establish freshness, dimension or attribution.
 
 ### Write Mode — Project Target
 
@@ -316,8 +334,10 @@ Every successful statement is logged to `tool_write_log` with `tool_name='sams_s
 | `registry_entries` | INSERT, UPDATE, DELETE |
 | `registry_project_associations` | INSERT, DELETE |
 | `registry_cross_refs` | INSERT, DELETE |
+| `project_groups` | INSERT, UPDATE, DELETE |
+| `project_group_members` | INSERT, DELETE |
 
-**Denied**: `projects`, `project_groups`, `cross_project_notifications`, `path_history`, `user_preferences`, `schema_migrations`.
+**Denied**: `projects`, `cross_project_notifications`, `path_history`, `user_preferences`, `schema_migrations`.
 
 ---
 
@@ -386,9 +406,9 @@ JOIN state_entries b ON a.subject_type = b.subject_type
   AND a.id < b.id
 WHERE a.invalid_at IS NULL AND b.invalid_at IS NULL
   AND a.type = b.type
-  AND a.preserve_until IS NULL AND b.preserve_until IS NULL
-  AND a.created_at < datetime('now', '-48 hours')
-  AND b.created_at < datetime('now', '-48 hours')
+  AND (a.preserve_until IS NULL OR julianday(a.preserve_until) <= julianday('now'))
+  AND (b.preserve_until IS NULL OR julianday(b.preserve_until) <= julianday('now'))
+  AND a.injection_priority != 'ALWAYS_LOADED' AND b.injection_priority != 'ALWAYS_LOADED'
 ```
 Use `sams_search` with `subject_type`/`subject_id` filters to check semantic similarity before merging.
 
@@ -517,11 +537,16 @@ UPDATE session_agents SET quality_rating = ?1, notes = ?2 WHERE id = ?3
 
 ### AUDN Dedup
 
+REINFORCE occurs only when content matches after the existing date/whitespace normalization. Similarity never reinforces; a match at the applicable threshold returns MERGE_SUGGESTED.
+
 | Constant | Value | Purpose |
 |----------|-------|---------|
-| `AUDN_REINFORCE_THRESHOLD` | 0.92 | Cosine similarity for REINFORCE |
-| `AUDN_MERGE_THRESHOLD` | 0.75 | Cosine similarity for MERGE_SUGGESTED |
-| `MERGE_PROTECTION_WINDOW_HOURS` | 48 | Hours before entry eligible for merge |
+| `AUDN_MERGE_THRESHOLD` | 0.75 | Minimum cosine similarity for MERGE_SUGGESTED |
+| `AUDN_FTS5_MERGE_THRESHOLD` | 0.60 | Minimum Jaccard overlap for MERGE_SUGGESTED when no embedding is available |
+
+Entries of type agent_state in section Session Performance skip similarity checks, but not normalized-content matching.
+
+sams_merge refuses sources with a future preserve_until or that are always-loaded; age does not block a merge.
 
 ### Injection
 

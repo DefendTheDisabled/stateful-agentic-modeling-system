@@ -24,7 +24,7 @@ import {
 import type { SessionManager } from './session.js';
 import type { SamsConfig } from './config.js';
 import { samsDebug } from '../core/debug.js';
-import { COMPACT_SUMMARY_PASSTHROUGH_TOKENS } from '../constants.js';
+import { PENDING_SUMMARY_WHERE } from '../core/summary.js';
 import { ENTRY_TYPES } from '../types.js';
 import {
   hasAdoptedLifecycleAuthority,
@@ -469,14 +469,10 @@ export class SystemInstructionHandler {
     // Pending-summary table is part of the first eligible session snapshot (C-B2).
     if (hasAdoptedLifecycleAuthority(this.migrationStatus) && isStateManager(agentName)) {
       try {
-        const activeTypePlaceholders = ENTRY_TYPES.map(() => '?').join(', ');
         const pending = this.db.query<{ entry_id: string; estimated_tokens: number; title: string | null }, string[]>(`
           SELECT entry_id, estimated_tokens, title
           FROM state_entries
-          WHERE json_extract(metadata, '$.compact_summary_source') = 'extractive'
-            AND estimated_tokens > ${COMPACT_SUMMARY_PASSTHROUGH_TOKENS}
-            AND invalid_at IS NULL
-            AND type IN (${activeTypePlaceholders})
+          WHERE ${PENDING_SUMMARY_WHERE}
           ORDER BY estimated_tokens DESC
           LIMIT 50
         `).all(...ENTRY_TYPES);
@@ -489,7 +485,7 @@ export class SystemInstructionHandler {
             `## Pending compact_summary Generation\n\n` +
             `At the start of this session, the following entries needed concise summaries. Read each via \`sams_get_state\`; ` +
             `skip any that has been invalidated or superseded, or whose \`metadata.compact_summary_source\` is no longer \`extractive\` (another session has already summarized it). ` +
-            `Otherwise generate a summary capturing the key point, and write via \`sams_update\` with the \`compact_summary\` parameter.\n\n` +
+            `Otherwise write its summary as your Summaries instructions describe, and set it with \`sams_update\`'s \`compact_summary\` parameter.\n\n` +
             `| entry_id | tokens | title |\n|----------|--------|-------|\n${rows}\n\n` +
             `If you don't complete all entries, the remaining will be presented to the next state-manager session.`;
         }

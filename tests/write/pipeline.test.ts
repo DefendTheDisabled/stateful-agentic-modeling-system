@@ -982,7 +982,7 @@ describe('CP-065 migration provenance preservation', () => {
     ).get()!.value)).toBe(counterBefore + 1);
   });
 
-  test('non-hash AUDN REINFORCE preserves provenance and applies the same effects', async () => {
+  test('non-hash AUDN similarity suggests without changing provenance or reinforcement counters', async () => {
     const first = await processWritePipeline(db, {
       type: 'observation',
       content: 'alpha bravo charlie delta echo foxtrot golf hotel',
@@ -1016,17 +1016,17 @@ describe('CP-065 migration provenance preservation', () => {
        FROM state_entries WHERE entry_id = ?`,
     ).get(first.entry_id)!;
 
-    expect(result.action).toBe('REINFORCE');
+    expect(result.action).toBe('MERGE_SUGGESTED');
     expect(result.similar_entry?.similarity).toBe(1);
     expect(after.metadata).toBe(before.metadata);
     expect(after.content_hash).toBe(before.content_hash);
-    expect(after.times_derived).toBe(before.times_derived + 1);
-    expect(after.storage_strength).toBeCloseTo(before.storage_strength + 0.1, 8);
-    expect(after.access_count).toBe(before.access_count + 1);
-    expect(after.confidence).toBeGreaterThan(before.confidence);
+    expect(after.times_derived).toBe(before.times_derived);
+    expect(after.storage_strength).toBe(before.storage_strength);
+    expect(after.access_count).toBe(before.access_count);
+    expect(after.confidence).toBe(before.confidence);
     expect(Number(db.query<{ value: string }, []>(
       `SELECT value FROM project_meta WHERE key = 'backup_change_counter'`,
-    ).get()!.value)).toBe(counterBefore + 1);
+    ).get()!.value)).toBe(counterBefore);
     expect(db.query<{ decision_reason: string }, []>(
       `SELECT decision_reason FROM write_audit_log ORDER BY id DESC LIMIT 1`,
     ).get()!.decision_reason).toContain('FTS5 Jaccard');

@@ -898,7 +898,7 @@ describe('mergeEntries', () => {
     expect(newEntry!.confidence_source).toBe('derived');
   });
 
-  test('48h protection window blocks recent entries', async () => {
+  test('deliberate merge accepts recent entries without an age lock', async () => {
     // Create a very recent entry
     const recent = await writeEntry(db, {
       type: 'observation',
@@ -907,16 +907,8 @@ describe('mergeEntries', () => {
     }, provider);
     // Don't age it — it's within 48h window
 
-    try {
-      await mergeEntries(db, {
-        content: 'Should fail — recent entry.',
-        source_entry_ids: [sourceIds[0], recent.entry_id],
-      }, provider);
-      expect(true).toBe(false);
-    } catch (err: any) {
-      expect(err.name).toBe('ProtectedEntryError');
-      expect(err.protected_entries.some((e: any) => e.entry_id === recent.entry_id)).toBe(true);
-    }
+    const merged = await mergeEntries(db, { content: 'Merged recent entry.', source_entry_ids: [sourceIds[0], recent.entry_id] }, provider);
+    expect(merged.source_entries_invalidated).toEqual([sourceIds[0], recent.entry_id]);
   });
 
   test('ALWAYS_LOADED entries cannot be merged', async () => {
@@ -931,6 +923,7 @@ describe('mergeEntries', () => {
       expect(true).toBe(false);
     } catch (err: any) {
       expect(err.name).toBe('ProtectedEntryError');
+      expect(err.protected_entries[0].reason).toBe('always_loaded');
     }
   });
 

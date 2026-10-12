@@ -19,7 +19,6 @@ import {
 import {
   MAINTENANCE_INTERVAL,
   COACTIVATION_TTL_DAYS,
-  STALE_ENTRY_SESSION_THRESHOLD,
   FRAGMENT_ENTRY_COUNT_THRESHOLD,
   FRAGMENT_AVG_TOKEN_THRESHOLD,
   DEMOTION_TIMEOUT_DAYS,
@@ -526,55 +525,10 @@ describe('getMaintenanceCandidates', () => {
     ]);
   }
 
-  describe('stale entries', () => {
-    test('identifies entries not accessed in STALE_ENTRY_SESSION_THRESHOLD sessions', async () => {
-      const currentSession = 50;
-
-      seedEntryForMaintenance({
-        entry_id: 'stale-entry',
-        access_utility_sum: 0.2,
-        created_session_index: 5,
-        last_useful_accessed_session_index: 10, // 40 sessions ago
-      });
-
-      const candidates = await getMaintenanceCandidates(db, currentSession);
-
-      const stale = candidates.filter(c => c.type === 'stale_entry');
-      expect(stale.length).toBeGreaterThanOrEqual(1);
-      expect(stale[0].entry_ids).toContain('stale-entry');
-    });
-
-    test('does not flag recently accessed entries', async () => {
-      const currentSession = 50;
-
-      seedEntryForMaintenance({
-        entry_id: 'recent-entry',
-        access_utility_sum: 3.0,
-        created_session_index: 5,
-        last_useful_accessed_session_index: 48, // 2 sessions ago
-      });
-
-      const candidates = await getMaintenanceCandidates(db, currentSession);
-
-      const stale = candidates.filter(c => c.type === 'stale_entry' && c.entry_ids.includes('recent-entry'));
-      expect(stale).toHaveLength(0);
-    });
-
-    test('does not flag entries with high utility sum', async () => {
-      const currentSession = 50;
-
-      seedEntryForMaintenance({
-        entry_id: 'useful-entry',
-        access_utility_sum: 5.0, // Above 0.5 threshold
-        created_session_index: 5,
-        last_useful_accessed_session_index: 10,
-      });
-
-      const candidates = await getMaintenanceCandidates(db, currentSession);
-
-      const stale = candidates.filter(c => c.type === 'stale_entry' && c.entry_ids.includes('useful-entry'));
-      expect(stale).toHaveLength(0);
-    });
+  test('usage-derived stale, promotion and demotion classes are absent', async () => {
+    seedEntryForMaintenance({ entry_id: 'old-low-utility', access_utility_sum: 0.2, created_session_index: 5 });
+    const candidates = await getMaintenanceCandidates(db);
+    expect(Object.keys(candidates).sort()).toEqual(['awaiting_summary','oversized','identical_content','fragment_cluster','high_merge_generation'].sort());
   });
 
   describe('fragment clusters', () => {
@@ -592,12 +546,12 @@ describe('getMaintenanceCandidates', () => {
         });
       }
 
-      const candidates = await getMaintenanceCandidates(db, currentSession);
-
-      const fragments = candidates.filter(c => c.type === 'fragment_cluster');
+      const candidates = await getMaintenanceCandidates(db);
+      if ('error' in candidates.fragment_cluster) throw new Error(candidates.fragment_cluster.error);
+      const fragments = candidates.fragment_cluster.items;
       expect(fragments.length).toBeGreaterThanOrEqual(1);
       expect(fragments[0].entry_ids.length).toBeGreaterThanOrEqual(FRAGMENT_ENTRY_COUNT_THRESHOLD);
-      expect(fragments[0].recommended_action).toContain('MERGE');
+      expect(fragments[0].member_count).toBe(6);
     });
 
     test('does not flag subjects with few entries', async () => {
@@ -614,12 +568,9 @@ describe('getMaintenanceCandidates', () => {
         });
       }
 
-      const candidates = await getMaintenanceCandidates(db, currentSession);
-
-      const fragments = candidates.filter(c =>
-        c.type === 'fragment_cluster' &&
-        c.details?.subject_id === 'small-topic'
-      );
+      const candidates = await getMaintenanceCandidates(db);
+      if ('error' in candidates.fragment_cluster) throw new Error(candidates.fragment_cluster.error);
+      const fragments = candidates.fragment_cluster.items.filter(c => c.subject_id === 'small-topic');
       expect(fragments).toHaveLength(0);
     });
 
@@ -636,12 +587,9 @@ describe('getMaintenanceCandidates', () => {
         });
       }
 
-      const candidates = await getMaintenanceCandidates(db, currentSession);
-
-      const fragments = candidates.filter(c =>
-        c.type === 'fragment_cluster' &&
-        c.details?.subject_id === 'large-topic'
-      );
+      const candidates = await getMaintenanceCandidates(db);
+      if ('error' in candidates.fragment_cluster) throw new Error(candidates.fragment_cluster.error);
+      const fragments = candidates.fragment_cluster.items.filter(c => c.subject_id === 'large-topic');
       expect(fragments).toHaveLength(0);
     });
   });
@@ -660,85 +608,20 @@ describe('getMaintenanceCandidates', () => {
         content_hash: 'abc123hash',
       });
 
-      const candidates = await getMaintenanceCandidates(db, currentSession);
-
-      const mergeEligible = candidates.filter(c => c.type === 'merge_eligible');
+      const candidates = await getMaintenanceCandidates(db);
+      if ('error' in candidates.identical_content) throw new Error(candidates.identical_content.error);
+      const mergeEligible = candidates.identical_content.items;
       expect(mergeEligible.length).toBeGreaterThanOrEqual(1);
       expect(mergeEligible[0].entry_ids).toContain('merge-a');
       expect(mergeEligible[0].entry_ids).toContain('merge-b');
     });
   });
 
-  describe('demotion candidates', () => {
-    test('identifies entries not accessed in DEMOTION_TIMEOUT_DAYS', async () => {
-      const currentSession = 50;
-
-      seedEntryForMaintenance({
-        entry_id: 'demotion-candidate',
-        injection_priority: 'ALWAYS_LOADED',
-        last_accessed_at: null, // Never accessed
-      });
-
-      const candidates = await getMaintenanceCandidates(db, currentSession);
-
-      const demotion = candidates.filter(c =>
-        c.type === 'demotion' && c.entry_ids.includes('demotion-candidate')
-      );
-      expect(demotion.length).toBeGreaterThanOrEqual(1);
-      expect(demotion[0].recommended_action).toContain('Demote');
-    });
-
-    test('does not flag recently accessed entries for demotion', async () => {
-      const currentSession = 50;
-
-      seedEntryForMaintenance({
-        entry_id: 'recently-accessed',
-        injection_priority: 'ALWAYS_LOADED',
-        last_accessed_at: new Date().toISOString().replace(/\.\d{3}Z$/, '').replace('T', ' '),
-      });
-
-      const candidates = await getMaintenanceCandidates(db, currentSession);
-
-      const demotion = candidates.filter(c =>
-        c.type === 'demotion' && c.entry_ids.includes('recently-accessed')
-      );
-      expect(demotion).toHaveLength(0);
-    });
-
-    test('recommends different demotion for ALWAYS_LOADED vs SEARCH_AVAILABLE', async () => {
-      const currentSession = 50;
-
-      seedEntryForMaintenance({
-        entry_id: 'always-loaded-old',
-        injection_priority: 'ALWAYS_LOADED',
-        last_accessed_at: null,
-      });
-
-      seedEntryForMaintenance({
-        entry_id: 'search-avail-old',
-        injection_priority: 'SEARCH_AVAILABLE',
-        last_accessed_at: null,
-      });
-
-      const candidates = await getMaintenanceCandidates(db, currentSession);
-
-      const alwaysLoaded = candidates.find(c =>
-        c.type === 'demotion' && c.entry_ids.includes('always-loaded-old')
-      );
-      const searchAvail = candidates.find(c =>
-        c.type === 'demotion' && c.entry_ids.includes('search-avail-old')
-      );
-
-      expect(alwaysLoaded?.recommended_action).toContain('SEARCH_AVAILABLE');
-      expect(searchAvail?.recommended_action).toContain('ARCHIVE');
-    });
-  });
 
   describe('empty database', () => {
-    test('returns empty array with no entries', async () => {
-      const candidates = await getMaintenanceCandidates(db, 50);
-
-      expect(candidates).toHaveLength(0);
+    test('returns five zero-count classes with no entries', async () => {
+      const candidates = await getMaintenanceCandidates(db);
+      for (const result of Object.values(candidates)) expect(result).toEqual({ count: 0, items: [] });
     });
   });
 
@@ -785,15 +668,14 @@ describe('getMaintenanceCandidates', () => {
         `).run(sessionId, retiredId);
       }
 
-      const candidates = await getMaintenanceCandidates(db, 150);
-      const allIds = candidates.flatMap(candidate => candidate.entry_ids);
+      db.run("UPDATE state_entries SET estimated_tokens=3000 WHERE entry_id='active-promotion-control'");
+      const candidates = await getMaintenanceCandidates(db);
+      const allIds = Object.values(candidates).flatMap(result => 'items' in result
+        ? result.items.flatMap((item: any) => item.entry_ids ?? [item.entry_id]) : []);
       expect(allIds.some(id => id.startsWith('retired-candidate-'))).toBe(false);
-      expect(candidates.some(candidate =>
-        candidate.type === 'fragment_cluster' && candidate.details?.subject_id === 'retired-fragment-subject'
-      )).toBe(false);
-      expect(candidates.some(candidate =>
-        candidate.type === 'promotion' && candidate.entry_ids.includes('active-promotion-control')
-      )).toBe(true);
+      if ('error' in candidates.fragment_cluster || 'error' in candidates.oversized) throw new Error('Candidate query failed');
+      expect(candidates.fragment_cluster.items.some(candidate => candidate.subject_id === 'retired-fragment-subject')).toBe(false);
+      expect(candidates.oversized.items.some(candidate => candidate.entry_id === 'active-promotion-control')).toBe(true);
     });
   });
 });

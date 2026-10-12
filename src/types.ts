@@ -1010,6 +1010,7 @@ export interface MigrationManifestV1 {
 export interface WriteInput {
   type: EntryType;
   content: string;
+  compact_summary?: string;
   title?: string;
   section?: string;
   tags?: string[];
@@ -1046,7 +1047,19 @@ export interface WriteOutput {
   action: 'CREATE' | 'REINFORCE' | 'MERGE_SUGGESTED';
   similar_entry: SimilarEntry | null;
   /** Present only when action='CREATE'. Indicates whether agent summary is needed (CP-026). */
-  compact_summary_status?: 'content_passthrough' | 'pending';
+  compact_summary_status?: CompactSummaryStatus;
+  warnings?: string[];
+  similar_entries?: SimilarEntrySuggestion[];
+}
+
+export type CompactSummaryStatus = 'content_passthrough' | 'agent_generated' | 'pending';
+export interface SimilarEntrySuggestion extends SimilarEntry {
+  type: EntryType;
+  section: string | null;
+  epistemic_status: string;
+  modified_at: string;
+  arm: 'cosine' | 'jaccard';
+  compact_summary: string | null;
 }
 
 export interface SimilarEntry {
@@ -1060,6 +1073,7 @@ export interface SimilarEntry {
 export interface UpdateInput {
   entry_id: string;
   version: number;
+  valid_at?: string;
   type?: EntryType;
   content?: string;
   title?: string;
@@ -1098,6 +1112,11 @@ export interface SupersedeInput {
   entry_id: string;
   new_content: string;
   reason: string;
+  tags?: string[];
+  triggers?: string[];
+  valid_at?: string;
+  foundational?: boolean;
+  compact_summary?: string;
   type?: EntryType;
   title?: string;
   section?: string;
@@ -1121,19 +1140,38 @@ export interface SupersedeOutput {
   old_entry_id: string;
   old_entry_invalidated_at: string;
   successor_metadata?: {
+    title: SuccessorField<string | null>;
+    section: SuccessorField<string | null>;
+    tags: SuccessorField<string[] | null>;
+    triggers: SuccessorField<string[] | null>;
+    subject_type: SuccessorField<string | null>;
+    subject_id: SuccessorField<string | null>;
+    confidence: SuccessorField<number>;
+    confidence_source: SuccessorField<string>;
+    epistemic_status: SuccessorField<string>;
+    valid_at: SuccessorField<string | null>;
     type: { value: EntryType; source: 'explicit' | 'inherited' | 'preserved' | 're-derived' };
     injection_priority: { value: InjectionPriority; source: 'explicit' | 'inherited' | 'preserved' | 're-derived' };
     foundational: { value: boolean; source: 'explicit' | 'inherited' | 'preserved' | 're-derived' };
     preserve_until: { value: string | null; source: 'explicit' | 'inherited' | 'preserved' | 're-derived' };
   };
   /** Whether the new entry needs an agent-generated summary (CP-026). */
-  compact_summary_status: 'content_passthrough' | 'pending';
+  compact_summary_status: CompactSummaryStatus;
+  warnings?: string[];
+}
+
+export interface SuccessorField<T> {
+  value: T;
+  source: 'explicit' | 'inherited' | 'default' | 'preserved' | 're-derived';
 }
 
 /** sams_merge input (§4.1) */
 export interface MergeInput {
   content: string;
   source_entry_ids: string[];
+  compact_summary?: string;
+  tags?: string[];
+  triggers?: string[];
   session_id?: string;
   title?: string;
   type?: EntryType;
@@ -1154,7 +1192,8 @@ export interface MergeOutput {
   lineage_ids: number[];
   warning?: { type: string; details: string; low_pairs?: { entry_a: string; entry_b: string; similarity: number }[] };
   /** Whether the merged entry needs an agent-generated summary (CP-026). */
-  compact_summary_status: 'content_passthrough' | 'pending';
+  compact_summary_status: CompactSummaryStatus;
+  warnings?: string[];
 }
 
 /** sams_get_state input (§5.1) */
@@ -1163,6 +1202,7 @@ export interface GetStateInput {
   include_history?: boolean;
   include_lineage?: boolean;
   include_related?: boolean;
+  include_scoring?: boolean;
 }
 
 /** sams_sql input (§5.1, CP-019: federation target; CP-052: maintenance mode).
@@ -1172,6 +1212,10 @@ export interface GetStateInput {
  *  max_rows/affected_entry_ids apply only to maintenance mode. */
 export interface SqlInput {
   query: string;
+  project?: string;
+  on_behalf_of_session_id?: string;
+  on_behalf_of_actor_type?: FrameworkRole;
+  on_behalf_of_actor_id?: string;
   params?: (string | number | boolean | null | bigint)[];
   target?: 'project' | 'federation';
   mode?: 'read' | 'write' | 'maintenance';
@@ -1186,6 +1230,9 @@ export interface SqlInput {
  *  (CP-052 redesign folds the capability into sams_sql). */
 export interface MaintenanceSqlInput {
   query: string;
+  on_behalf_of_session_id?: string;
+  on_behalf_of_actor_type?: FrameworkRole;
+  on_behalf_of_actor_id?: string;
   params?: (string | number | boolean | null | bigint)[];
   write_tables: string[];
   reason: string;
@@ -1252,6 +1299,37 @@ export interface MaintenanceResult {
   tasks_skipped: string[];
   duration_ms: number;
   budget_exceeded: boolean;
+}
+
+export type EntryAddressResult = { stored_id: string } | {
+  error: 'not_found' | 'foreign_project' | 'malformed'; project?: string;
+};
+export interface StateReplacementInfo {
+  superseded_by: string | null;
+  superseded_via: 'supersede' | 'merge' | null;
+  current_successor: string | null;
+}
+export interface StatusInput { projects?: string[] }
+export interface ProjectStatusReport {
+  identity: { name: string; uuid: string | null; path: string; registry_match: unknown };
+  state_entries: { by_embedding_status: Record<string, number>; complete_without_vector: number | 'unknown'; vector_error?: string };
+  maintenance: Record<string, unknown> | 'no record';
+  session_index: { session_embedding_cursor: string | null; session_reconciliation_cursor: string | null; by_embedding_status: Record<string, number> };
+  notifications: Record<string, unknown>;
+  curation: CurationReport;
+  embedding_service?: 'unknown' | { available: boolean; reason?: string; since?: string };
+  session_pipeline?: unknown;
+  anomalies: string[];
+}
+
+export type CandidateClassReport<T> = { count: number; items: T[] } | { error: string };
+export interface CurationEntry { entry_id: string; title: string | null; estimated_tokens: number | null }
+export interface CurationReport {
+  awaiting_summary: CandidateClassReport<CurationEntry>;
+  oversized: CandidateClassReport<CurationEntry>;
+  identical_content: CandidateClassReport<{ content_hash: string; member_count: number; entry_ids: string[] }>;
+  fragment_cluster: CandidateClassReport<{ subject_type: string; subject_id: string | null; member_count: number; avg_tokens: number; entry_ids: string[] }>;
+  high_merge_generation: CandidateClassReport<{ entry_id: string; title: string | null; merge_generation: number }>;
 }
 
 // ─── Federation Interfaces (§3.10, §8) ──────────────────────

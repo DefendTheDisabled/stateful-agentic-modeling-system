@@ -23,7 +23,7 @@ import {
 } from '../core/database.js';
 import { applySchema, applyVecSchema } from '../core/schema.js';
 import { initializeProjectDatabase } from '../core/migrations.js';
-import { openFederation, registerProject, deactivateStaleProjects, closeCachedTargetDbs } from '../core/federation.js';
+import { openFederation, openFederationReadonly, registerProject, deactivateStaleProjects, closeCachedTargetDbs } from '../core/federation.js';
 import { SAMSError } from '../errors.js';
 import {
   DEV_REGISTRY_PROJECT_ID,
@@ -97,6 +97,7 @@ export interface SAMSPluginState {
   internalDb: Database | null;
   /** Federation database */
   federationDb: Database | null;
+  federationReadDb: Database | null;
   /** Whether sqlite-vec is available */
   vecAvailable: boolean;
   /**
@@ -424,9 +425,12 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
 
   // ─── Federation DB ─────────────────────────────
   let federationDb: Database | null = null;
+  let federationReadDb: Database | null = null;
   if (workspaceRoot) {
     try {
       federationDb = openFederation(workspaceRoot);
+      try { federationReadDb = openFederationReadonly(workspaceRoot); }
+      catch (error) { samsDebug.warn('plugin', 'Read-only federation connection unavailable', { error: String(error) }); }
       // Register this project using UUID (CP-028.07)
       const projectUuid = resolveProjectUuid(db);
       const projectName = resolveProjectName(db) ?? resolveProjectId(projectPath);
@@ -956,6 +960,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     readDb,
     internalDb,
     federationDb,
+    federationReadDb,
     vecAvailable: vecLoaded,
     embeddingProvider,
     backgroundEmbeddingProvider,
@@ -1032,6 +1037,7 @@ export function shutdownPlugin(state?: SAMSPluginState): void {
   try { s.readDb?.close(); } catch { /* ignore */ }
   try { s.db?.close(); } catch { /* ignore */ }
   try { s.federationDb?.close(); } catch { /* ignore */ }
+  try { s.federationReadDb?.close(); } catch { /* ignore */ }
 
   s.initialized = false;
   if (s === pluginState) {
@@ -1547,6 +1553,7 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
     embeddingProvider: state.embeddingProvider,
     sessionManager: state.sessionManager,
     federationDb: state.federationDb,
+    federationReadDb: state.federationReadDb,
     projectPath: state.projectPath,
     sessionDb: state.sessionDb,
     vecAvailable: state.vecAvailable,

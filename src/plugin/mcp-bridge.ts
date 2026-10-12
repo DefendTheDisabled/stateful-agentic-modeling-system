@@ -27,7 +27,9 @@ import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/
 import { hybridSearch } from '../read/search.js';
 import { getState, executeSamsSQL } from '../read/tools.js';
 import { rateRetrieval } from '../read/feedback.js';
-import { logMode3Retrievals } from './tools.js';
+import { logMode3Retrievals, CREATION_SUMMARY_DESCRIPTION, UPDATE_SUMMARY_DESCRIPTION, ENTRY_ID_DESCRIPTION,
+  SUPERSEDE_DESCRIPTION, WRITE_DESCRIPTION, SKIP_AUDN_DESCRIPTION, SQL_PROJECT_DESCRIPTION,
+  UPDATE_VALID_AT_DESCRIPTION, SUCCESSOR_VALID_AT_DESCRIPTION, GET_STATE_CORE_DESCRIPTION } from './tools.js';
 import { recordTransitionsForGetState } from '../tracking/transitions.js';
 import { getContext } from '../injection/pipeline.js';
 import { executeFileSearchAsync } from '../files/search.js';
@@ -67,6 +69,7 @@ export interface MCPBridgeDeps {
   embeddingProvider: EmbeddingProvider | null;
   sessionContext?: SessionContext;
   federationDb?: Database | null;
+  federationReadDb?: Database | null;
   projectId?: string;
   /** Whether sqlite-vec extension is available (gates vec0 search) */
   vecAvailable?: boolean;
@@ -102,12 +105,13 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
   return [
     {
       name: 'sams_write',
-      description: 'Write a new state entry to SAMS storage',
+      description: WRITE_DESCRIPTION,
       inputSchema: {
         type: 'object',
         properties: {
           type: { type: 'string', enum: ['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'todo', 'observation', 'guide'], description: 'Entry type.' },
           content: { type: 'string', description: 'Entry content.' },
+          compact_summary: { type: 'string', description: CREATION_SUMMARY_DESCRIPTION },
           title: { type: 'string', description: 'Entry title.' },
           section: { type: 'string', description: 'Section path.' },
           tags: { type: 'array', items: { type: 'string' }, description: 'Tags array.' },
@@ -121,7 +125,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           valid_at: { type: 'string', description: 'Valid-at timestamp.' },
           preserve_until: { type: 'string', description: 'Preserve-until timestamp.' },
           foundational: { type: 'boolean', description: 'Foundational flag.' },
-          skip_audn: { type: 'boolean', description: 'Skip AUDN dedup check.' },
+          skip_audn: { type: 'boolean', description: SKIP_AUDN_DESCRIPTION },
           on_behalf_of_session_id: { type: 'string', description: 'Delegation: original session ID.' },
           on_behalf_of_actor_type: { type: 'string', description: 'Optional. Framework role of the directing actor, e.g. principal, partner, associate, assistant, build, plan.' },
           on_behalf_of_actor_id: { type: 'string', description: 'Delegation: original actor ID.' },
@@ -147,8 +151,9 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
       inputSchema: {
         type: 'object',
         properties: {
-          entry_id: { type: 'string', description: 'Entry ID to update.' },
+          entry_id: { type: 'string', description: ENTRY_ID_DESCRIPTION },
           version: { type: 'number', description: 'Current version for optimistic lock.' },
+          valid_at: { type: 'string', description: UPDATE_VALID_AT_DESCRIPTION },
           type: { type: 'string', enum: ['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'todo', 'observation', 'guide'], description: 'New entry type; re-derives injection priority/foundational unless deliberately pinned.' },
           content: { type: 'string', description: 'New content.' },
           title: { type: 'string', description: 'New title.' },
@@ -168,7 +173,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           on_behalf_of_actor_type: { type: 'string', description: 'Optional. Framework role of the directing actor, e.g. principal, partner, associate, assistant, build, plan.' },
           on_behalf_of_actor_id: { type: 'string', description: 'Delegation: original actor ID.' },
           target_project: { type: 'string', description: 'Cross-project target.' },
-          compact_summary: { type: 'string', description: 'Agent-generated concise summary (max 600 chars).' },
+          compact_summary: { type: 'string', description: UPDATE_SUMMARY_DESCRIPTION },
         },
         required: ['entry_id', 'version'],
       },
@@ -181,16 +186,21 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     },
     {
       name: 'sams_supersede',
-      description: 'Supersede an existing entry with new content',
+      description: SUPERSEDE_DESCRIPTION,
       inputSchema: {
         type: 'object',
         properties: {
-          entry_id: { type: 'string', description: 'Entry ID to supersede.' },
+          entry_id: { type: 'string', description: ENTRY_ID_DESCRIPTION },
           new_content: { type: 'string', description: 'Replacement content.' },
+          compact_summary: { type: 'string', description: CREATION_SUMMARY_DESCRIPTION },
+          tags: { type: 'array', items: { type: 'string' }, description: "Successor tags; replaces the inherited set. Omit to keep the old entry's tags." },
+          triggers: { type: 'array', items: { type: 'string' }, description: "Successor trigger phrases (words that bring the entry up in activation); replaces the inherited set. Omit to keep the old entry's." },
+          valid_at: { type: 'string', description: SUCCESSOR_VALID_AT_DESCRIPTION },
+          foundational: { type: 'boolean', description: 'Successor foundational flag; overrides re-derivation.' },
           reason: { type: 'string', description: 'Supersession reason.' },
           type: { type: 'string', enum: ['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'todo', 'observation', 'guide'], description: 'Successor entry type; re-derives injection priority/foundational unless deliberately pinned.' },
           section: { type: 'string', description: 'New section.' },
-          title: { type: 'string', description: 'New title.' },
+          title: { type: 'string', description: "Successor title. Omit to keep the old entry's title; give a new one if the old title states a status that no longer holds." },
           injection_priority: { type: 'string', enum: ['ALWAYS_LOADED', 'SEARCH_AVAILABLE', 'ARCHIVE'], description: 'Explicit successor injection priority; overrides re-derivation.' },
           preserve_until: { type: 'string', description: 'Successor preserve-until timestamp; defaults to inheriting old entry value.' },
           subject_type: { type: 'string', enum: ['agent', 'tool', 'subsystem', 'concept', 'external_system'], description: 'Subject type.' },
@@ -219,7 +229,10 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         type: 'object',
         properties: {
           content: { type: 'string', description: 'Merged content.' },
-          source_entry_ids: { type: 'array', items: { type: 'string' }, minItems: 2, description: 'Entry IDs to merge (minimum 2).' },
+          compact_summary: { type: 'string', description: CREATION_SUMMARY_DESCRIPTION },
+          tags: { type: 'array', items: { type: 'string' }, description: "Merged entry tags; replaces the default union of the sources' tags." },
+          triggers: { type: 'array', items: { type: 'string' }, description: "Merged entry trigger phrases; replaces the default union of the sources' triggers." },
+          source_entry_ids: { type: 'array', items: { type: 'string' }, minItems: 2, description: "IDs of this project's entries to merge (project-name:number or project-uuid:number)." },
           title: { type: 'string', description: 'Merged entry title.' },
           type: { type: 'string', enum: ['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'todo', 'observation', 'guide'], description: 'Entry type for merged entry.' },
           section: { type: 'string', description: 'Section path.' },
@@ -293,7 +306,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     },
     {
       name: 'sams_get_state',
-      description: 'Get full details for specific state entries by ID',
+      description: GET_STATE_CORE_DESCRIPTION,
       inputSchema: {
         type: 'object',
         properties: {
@@ -308,7 +321,8 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         const result = getState(db, params as unknown as GetStateInput, federationDb);  // CP-029.04
         // CP-030.03: Testing Effect for MCP bridge — log Mode 3 retrievals
         if (result.entries && sessionContext?.session_id) {
-          logMode3Retrievals(db, result.entries, sessionContext.session_id, federationDb);
+          const successful = result.entries.filter(entry => !Object.prototype.hasOwnProperty.call(entry, 'error'));
+          logMode3Retrievals(db, successful, sessionContext.session_id, federationDb);
           // CP-044: Record transitions in request order (agent-directed access only)
           // CP-070 B-04f: federationDb is threaded so the scaffold route validates cached
           // predecessor and current endpoints exactly, same as the deployed route.
@@ -316,7 +330,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
             db,
             sessionContext.session_id,
             (params as any).entry_ids ?? [],
-            result.entries,
+            successful,
             federationDb,
           );
         }
@@ -348,6 +362,10 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         type: 'object',
         properties: {
           query: { type: 'string', description: 'SQL query to execute.' },
+          project: { type: 'string', description: SQL_PROJECT_DESCRIPTION },
+          on_behalf_of_session_id: { type: 'string', description: 'Ignored in read and write modes; maintenance is not available through MCP.' },
+          on_behalf_of_actor_type: { type: 'string', description: 'Ignored in read and write modes; maintenance is not available through MCP.' },
+          on_behalf_of_actor_id: { type: 'string', description: 'Ignored in read and write modes; maintenance is not available through MCP.' },
           mode: { type: 'string', enum: ['read', 'write'], default: 'read', description: "Query mode: 'read' uses read-only connection, 'write' uses primary with table allowlist." },
           target: { type: 'string', enum: ['project', 'federation'], default: 'project', description: "Query target: 'project' for local DB, 'federation' for cross-project." },
           write_tables: { type: 'array', items: { type: 'string' }, description: 'Tables to allow writes to (write mode only). Must be in the governed allowlist.' },
@@ -358,7 +376,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
       },
       handler: async (params) => {
         const input = params as unknown as SqlInput;
-        return executeSamsSQL(db, readDb, input, sessionContext, federationDb);
+        return executeSamsSQL(db, readDb, input, sessionContext, federationDb, deps.federationReadDb);
       },
     },
     {
@@ -411,7 +429,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
 
     {
       name: 'session_list',
-      description: 'List OpenCode sessions with metadata (message count, date range, agents used)',
+      description: 'List OpenCode sessions with metadata (message count, date range, agents used). Times are UTC.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -460,7 +478,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     },
     {
       name: 'session_read',
-      description: 'Read messages and history from an OpenCode session',
+      description: 'Read messages and history from an OpenCode session. Times are UTC.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -483,7 +501,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     },
     {
       name: 'session_search',
-      description: 'Search for content within OpenCode session messages (hybrid FTS5 + semantic)',
+      description: 'Search for content within OpenCode session messages (hybrid FTS5 + semantic). Times are UTC.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -522,7 +540,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     },
     {
       name: 'session_info',
-      description: 'Get metadata and statistics about an OpenCode session',
+      description: 'Get metadata and statistics about an OpenCode session. Times are UTC.',
       inputSchema: {
         type: 'object',
         properties: {

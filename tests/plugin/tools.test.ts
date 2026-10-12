@@ -90,6 +90,7 @@ describe('createOpenCodeTools', () => {
       'sams_rate_retrieval',
       'sams_search',
       'sams_sql',
+      'sams_status',
       'sams_supersede',
       'sams_update',
       'sams_write',
@@ -121,7 +122,7 @@ describe('createOpenCodeTools', () => {
     // and the check stays live if the exact value below is later changed.
     expect(tools.sams_sql.description).not.toMatch(/\byou(?:r|rs)?\b/iu);
     expect(tools.sams_sql.description).toBe(
-      "Execute governed SQL against the SAMS database. mode:'read' (default) uses a read-only connection; mode:'write' uses the primary connection with a table allowlist and rejects malformed non-scalar bind values before SQL. Ordinary project_meta writes use a closed single-key value UPDATE grammar, plus one exact insert-once migration_manifest exception; generic project_meta INSERT remains forbidden. mode:'maintenance' is the state-manager-only privileged recovery/correction path: Class A content/derived/metadata edits are refused and redirected to sams_update/sams_supersede; Class B safe columns + recoverable tables are permitted (audited, before-images captured); Class C audit/identity/schema/FTS floors are refused.",
+      "Execute governed SQL against SAMS databases. mode:'read' (default) runs one statement on a read-only connection to this project's database, another registered project's (project), or the federation database (target:'federation'); at most 1,000 rows are returned. There is no enforced time limit: a query over five seconds is noted afterwards only when debug logging is enabled. mode:'write' uses the primary connection with a table allowlist and rejects malformed non-scalar bind values before SQL. Ordinary project_meta writes use a closed single-key value UPDATE grammar, plus one exact insert-once migration_manifest exception; generic project_meta INSERT remains forbidden. mode:'maintenance' is the state-manager-only privileged recovery/correction path for this project: Class A content/derived/metadata edits are refused and redirected to sams_update/sams_supersede; Class B safe columns + recoverable tables are permitted (audited, before-images captured); Class C audit/identity/schema/FTS floors are refused.",
     );
 
     const args = tools.sams_sql.args as Record<string, { description?: string }>;
@@ -680,7 +681,7 @@ describe('samsPlugin', () => {
 
     expect(hooks.tool).toBeDefined();
     const toolMap = hooks.tool as Record<string, unknown>;
-    expect(Object.keys(toolMap).length).toBe(13);
+    expect(Object.keys(toolMap).length).toBe(14);
     expect(toolMap.sams_write).toBeDefined();
     expect(toolMap.sams_search).toBeDefined();
     expect(toolMap.session_list).toBeDefined();
@@ -918,13 +919,13 @@ describe('Tool Execute Integration Tests', () => {
       expect(info.agents_used.sort()).toEqual(['build', 'oracle']);
     });
 
-    test('returns null for non-existent session', async () => {
+    test('returns an error for non-existent session', async () => {
       const result = await tools.session_info.execute(
         { session_id: 'ses_nonexistent' },
         mockCtx,
       );
       const info = JSON.parse(result);
-      expect(info).toBeNull();
+      expect(info).toEqual({ error: 'Session not found: ses_nonexistent' });
     });
   });
 
@@ -949,7 +950,7 @@ describe('Tool Execute Integration Tests', () => {
       expect(parsed.length).toBe(0);
     });
 
-    test('T-10: direct raw execute accepts and ignores stale context_window', async () => {
+    test('T-10: direct raw execute refuses undeclared stale context_window', async () => {
       const baseline = await tools.session_search.execute(
         { query: '' },
         mockCtx,
@@ -958,7 +959,8 @@ describe('Tool Execute Integration Tests', () => {
         { query: '', context_window: 7 } as any,
         mockCtx,
       );
-      expect(JSON.parse(staleExtra)).toEqual(JSON.parse(baseline));
+      expect(JSON.parse(staleExtra).code).toBe('UNKNOWN_PARAMETER');
+      expect(JSON.parse(baseline)).toEqual([]);
     });
   });
 
@@ -1072,7 +1074,7 @@ describe('Tool Execute Integration Tests', () => {
       expect(entry.type).toBe('observation');
     });
 
-    test('handles non-existent IDs gracefully (returns empty entries)', async () => {
+    test('handles non-existent IDs with per-input error rows', async () => {
       const result = await tools.sams_get_state.execute(
         { entry_ids: ['nonexistent-id-999'] },
         mockCtx,
@@ -1080,17 +1082,19 @@ describe('Tool Execute Integration Tests', () => {
       const parsed = JSON.parse(result);
 
       expect(parsed.entries).toBeDefined();
-      expect(parsed.entries.length).toBe(0);
+      expect(parsed.entries.length).toBe(1);
+      expect(parsed.entries[0].error).toBeDefined();
     });
 
-    test('mixed valid and invalid IDs returns only valid ones', async () => {
+    test('mixed valid and invalid IDs returns valid rows and a per-input error', async () => {
       const result = await tools.sams_get_state.execute(
         { entry_ids: ['test-entry-004', 'nonexistent-id', 'test-entry-005'] },
         mockCtx,
       );
       const parsed = JSON.parse(result);
 
-      expect(parsed.entries.length).toBe(2);
+      expect(parsed.entries.length).toBe(3);
+      expect(parsed.entries[1].error).toBeDefined();
       const ids = parsed.entries.map((e: any) => e.entry_id);
       expect(ids).toContain('test-entry-004');
       expect(ids).toContain('test-entry-005');
@@ -1397,7 +1401,7 @@ describe('Tool Execute Integration Tests', () => {
       expect(parsed.merge_generation).toBeGreaterThanOrEqual(1);
     });
 
-    test('merge of newly-created entries returns protection error', async () => {
+    test('merge of newly-created entries succeeds without an age lock', async () => {
       // Write two fresh entries (within 48-hour protection window)
       const w1 = await tools.sams_write.execute(
         { type: 'observation', content: 'Fresh merge source A.', title: 'Fresh A' },
@@ -1419,8 +1423,8 @@ describe('Tool Execute Integration Tests', () => {
         mockCtx,
       );
       const parsed = JSON.parse(result);
-      expect(parsed.error).toBeDefined();
-      expect(parsed.error).toContain('protected');
+      expect(parsed.error).toBeUndefined();
+      expect(parsed.source_entries_invalidated).toEqual([id1, id2]);
     });
   });
 

@@ -33,7 +33,7 @@ import {
 import { getDecayConfig } from '../plugin/config.js';
 import type { SamsConfig } from '../plugin/config.js';
 import { ValidationError } from '../errors.js';
-import { resolveActiveStateEndpoint, resolveEntryIds } from './tools.js';
+import { resolveActiveStateEndpoint, requireEntryId } from './tools.js';
 // CP-070 B-04: a rating is a semantic mutation boundary (utility, feedback, coactivation,
 // counters), so its target must be an active row before ANY side effect.
 import { isActiveEntryType } from '../types.js';
@@ -103,8 +103,7 @@ export function rateRetrieval(
   }
 
   // CP-070 B-04 remediation: federated rating uses the single exact active-endpoint resolver.
-  // General resolveEntryIds is intentionally too loose for routing: it can rewrite a remote
-  // display prefix onto a same-sequence local row. Canonicalize the target once, reject malformed
+  // Canonicalize the target once, reject malformed
   // or id/name ambiguity, then route by exact project identity before any rating side effect.
   if (federationDb) {
     const endpoint = resolveActiveStateEndpoint(db, input.entry_id, federationDb);
@@ -128,7 +127,7 @@ export function rateRetrieval(
   }
 
   // Resolve name-prefixed entry ID to UUID-prefixed if needed (CP-028.07)
-  const [resolvedEntryId] = resolveEntryIds(db, [input.entry_id]);
+  const resolvedEntryId = requireEntryId(db, input.entry_id, 'entry_id');
 
   // Look up entry
   const entry = db.query<FeedbackEntryRow, [string]>(

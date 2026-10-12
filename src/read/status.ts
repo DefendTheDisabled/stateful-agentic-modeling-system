@@ -1,0 +1,136 @@
+/** CP-stm-084: on-demand integrity/curation observations, with no repair or consumption. */
+import type { Database } from 'bun:sqlite';
+import type { EmbeddingProvider, StatusInput, ProjectStatusReport } from '../types.js';
+import { ENTRY_TYPES } from '../types.js';
+import { MAINTENANCE_INTERVAL } from '../constants.js';
+import { getEmbeddingAvailability } from '../core/embedding-health.js';
+import { resolveRegisteredReadProject, openRegisteredReadDb, type RegisteredReadProject } from '../core/federation.js';
+import { getMaintenanceCandidates } from '../lifecycle/maintenance.js';
+import { STATE_ENTRY_MISSING_VECTOR_SQL } from '../lifecycle/state-entry-backfill.js';
+import type { SessionPipelineState } from '../plugin/liveness.js';
+
+export interface StatusDeps {
+  readDb: Database;
+  federationDb: Database | null;
+  federationReadDb?: Database | null;
+  projectPath: string;
+  embeddingProvider: EmbeddingProvider | null;
+  sessionPipeline?: SessionPipelineState;
+}
+export type { StatusInput, ProjectStatusReport } from '../types.js';
+
+const active = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
+const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+const iso = (time: string | null | undefined): string | null => {
+  if (!time) return null;
+  const normalized = /(?:Z|[+-]\d\d:\d\d)$/.test(time) ? time : `${time.replace(' ', 'T')}Z`;
+  const date = new Date(normalized);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+};
+
+export async function getStatus(deps: StatusDeps, input: StatusInput): Promise<{ projects: Array<ProjectStatusReport | { project: string; error: string }> }> {
+  const localMeta = deps.readDb.query<{ key: string; value: string }, []>(
+    "SELECT key, value FROM project_meta WHERE key IN ('project_uuid', 'project_name', 'project_id')",
+  ).all();
+  const uuid = localMeta.find(row => row.key === 'project_uuid')?.value;
+  const names = localMeta.map(row => row.value);
+  const projects: Array<ProjectStatusReport | { project: string; error: string }> = [];
+  for (const selector of input.projects ?? [uuid ?? names[0] ?? 'local']) {
+    let remote: Database | undefined;
+    try {
+      const local = names.includes(selector) || (selector === 'local' && !names.length);
+      let registration: RegisteredReadProject | undefined;
+      if (local && input.projects === undefined) {
+        // Omitted selectors report the already-open project even when registry observation
+        // is unavailable. Explicit selectors still obey the exact active-registry contract.
+        try { registration = resolveRegisteredReadProject(deps.federationDb, selector); }
+        catch { /* registry_match is reported unavailable, not silently claimed true */ }
+      } else registration = resolveRegisteredReadProject(deps.federationDb, selector);
+      const home = local ? deps.readDb : (remote = openRegisteredReadDb(registration!));
+      projects.push(await reportProject(home, deps, local, registration));
+    } catch (error) { projects.push({ project: selector, error: message(error) }); }
+    finally { remote?.close(); }
+  }
+  return { projects };
+}
+
+async function reportProject(db: Database, deps: StatusDeps, local: boolean, registry?: RegisteredReadProject): Promise<ProjectStatusReport> {
+  const rows = db.query<{ key: string; value: string; modified_at: string }, []>('SELECT key, value, modified_at FROM project_meta').all();
+  const meta = new Map(rows.map(row => [row.key, row]));
+  const value = (key: string) => meta.get(key)?.value ?? null;
+  const uuid = value('project_uuid');
+  const name = value('project_name') ?? value('project_id') ?? registry?.name ?? 'local';
+  const path = local ? deps.projectPath : registry!.path;
+  const anomalies: string[] = [];
+  if (registry && registry.id !== uuid) anomalies.push(`Project identity mismatch: registry ${registry.id}, opened ${uuid ?? 'missing'}`);
+  function counts(table: string, where = ''): Record<string, number> {
+    return Object.fromEntries(db.query<{ embedding_status: string; count: number }, []>(
+      `SELECT embedding_status, COUNT(*) AS count FROM ${table} ${where} GROUP BY embedding_status`,
+    ).all().map(row => [row.embedding_status, row.count]));
+  }
+  const stateCounts = counts('state_entries', `WHERE invalid_at IS NULL AND type IN (${active})`);
+  const sessionCounts = counts('session_message_embeddings');
+  let missing: number | 'unknown';
+  let vectorError: string | undefined;
+  try {
+    missing = db.query<{ count: number }, []>(`SELECT COUNT(*) AS count FROM state_entries
+      WHERE embedding_status = 'complete' AND ${STATE_ENTRY_MISSING_VECTOR_SQL}`).get()!.count;
+    if (missing > 0) anomalies.push(`${missing} current entries marked complete lack a stored vector`);
+  } catch (error) { missing = 'unknown'; vectorError = message(error); anomalies.push(`Vector table unreadable: ${vectorError}`); }
+  if (stateCounts.failed) anomalies.push(`${stateCounts.failed} current state-entry embeddings failed`);
+  if (sessionCounts.failed) anomalies.push(`${sessionCounts.failed} session-message embeddings failed`);
+  let maintenance: ProjectStatusReport['maintenance'] = 'no record';
+  if (value('last_maintenance_session_index') === null || value('last_maintenance_result') === null) {
+    anomalies.push('No maintenance record (absence does not establish that maintenance never ran)');
+  } else {
+    try {
+      const result = JSON.parse(value('last_maintenance_result')!);
+      const current = value('session_counter') === null ? null : Number(value('session_counter'));
+      const previous = Number(value('last_maintenance_session_index'));
+      const since = current === null ? null : current - previous;
+      maintenance = { last_maintenance_session_index: previous,
+        recorded_at: iso(meta.get('last_maintenance_session_index')?.modified_at), current_session_index: current,
+        sessions_since: since, tasks_run: result.tasks_run, tasks_skipped: result.tasks_skipped,
+        budget_exceeded: result.budget_exceeded, duration_ms: result.duration_ms };
+      if (since !== null && since >= 2 * MAINTENANCE_INTERVAL) anomalies.push(`${since} sessions since last recorded maintenance`);
+      if (result.tasks_skipped?.includes('session_indexing_backfill')) anomalies.push('Last maintenance run skipped session_indexing_backfill');
+      if (result.budget_exceeded) anomalies.push('Last maintenance run exceeded its budget');
+    } catch (error) { maintenance = { error: message(error) }; }
+  }
+  let notifications: Record<string, unknown>;
+  if (!deps.federationReadDb) notifications = { error: 'Read-only federation connection unavailable' };
+  else {
+    try {
+      const unread = deps.federationReadDb.query<{ count: number; oldest: string | null }, [string | null]>(
+        'SELECT COUNT(*) AS count, MIN(created_at) AS oldest FROM cross_project_notifications WHERE to_project_id = ? AND read = 0',
+      ).get(uuid)!;
+      const sent = deps.federationReadDb.query<{ newest: string | null }, [string | null]>(
+        'SELECT MAX(created_at) AS newest FROM cross_project_notifications WHERE from_project_id = ?',
+      ).get(uuid)!;
+      notifications = { unread: unread.count, oldest_unread_at: iso(unread.oldest), newest_sent_at: iso(sent.newest) };
+    } catch (error) { notifications = { error: message(error) }; }
+  }
+  const report: ProjectStatusReport = {
+    identity: { name, uuid, path, registry_match: registry ? {
+      uuid: registry.id === uuid, name: registry.name === name, path: registry.path === path, opened_uuid: uuid,
+    } : 'unavailable' },
+    state_entries: { by_embedding_status: stateCounts, complete_without_vector: missing, ...(vectorError ? { vector_error: vectorError } : {}) },
+    maintenance, session_index: { session_embedding_cursor: value('session_embedding_cursor'),
+      session_reconciliation_cursor: value('session_reconciliation_cursor'), by_embedding_status: sessionCounts },
+    notifications, curation: await getMaintenanceCandidates(db), anomalies,
+  };
+  if (local) {
+    if (!deps.embeddingProvider) report.embedding_service = 'unknown';
+    else {
+      const health = getEmbeddingAvailability();
+      report.embedding_service = health.available
+        ? deps.embeddingProvider.localUnavailable ? { available: false, reason: 'broker_composition_refused' } : { available: true }
+        : { available: false, reason: health.reason, since: new Date(health.enteredAtMs).toISOString() };
+      if (!report.embedding_service.available) anomalies.push(`Local embedding service unavailable: ${report.embedding_service.reason}`);
+    }
+    report.session_pipeline = deps.sessionPipeline ? {
+      ...deps.sessionPipeline, observation: 'Recorded process-local liveness latch, not current indexing health',
+    } : 'unknown';
+  }
+  return report;
+}

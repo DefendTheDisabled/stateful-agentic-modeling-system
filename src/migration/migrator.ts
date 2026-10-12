@@ -416,6 +416,9 @@ export async function writeMigrationEntry(
   };
 
   const result = await writeEntry(db, input, embeddingProvider ?? null);
+  if (result.action === 'MERGE_SUGGESTED') {
+    throw new Error(`Migration write declined: ${result.action}; top candidate ${result.similar_entry?.entry_id ?? 'unknown'}. No entry was created.`);
+  }
 
   return result.entry_id;
 }

@@ -11,11 +11,9 @@
 import { Database } from 'bun:sqlite';
 import { ENTRY_TYPES, assertActiveEntryType, isActiveEntryType } from '../types.js';
 import { cosineSimilarity } from '../utils/math.js';
-import { sanitizeFTS5Query } from '../utils/fts5.js';
+import type { SimilarEntrySuggestion, EntryType } from '../types.js';
 import {
-  AUDN_REINFORCE_THRESHOLD,
   AUDN_MERGE_THRESHOLD,
-  AUDN_FTS5_REINFORCE_THRESHOLD,
   AUDN_FTS5_MERGE_THRESHOLD,
 } from '../constants.js';
 
@@ -28,6 +26,7 @@ export interface AUDNDecision {
   matchedEntryVersion: number | null;
   similarity: number | null;
   reason: string;
+  similar_entries?: SimilarEntrySuggestion[];
 }
 
 /** Options for AUDN check */
@@ -54,6 +53,10 @@ interface CandidateRow {
   version: number;
   content: string;
   type: string;
+  section: string | null;
+  compact_summary: string | null;
+  epistemic_status: string;
+  modified_at: string;
 }
 
 /**
@@ -111,6 +114,10 @@ export function checkAUDN(
     };
   }
 
+  // Per-session evidence remains distinct state; normalized hash matching still precedes this.
+  if (options?.type === 'agent_state' && options.section === 'Session Performance') {
+    return createDecision('Session Performance skips similarity checks');
+  }
   // ─── Step 1+: Similarity check ────────────────────────────────
   // Scope: same type AND section (§4.3)
   if (embedding) {
@@ -138,7 +145,7 @@ function audnEmbeddingSimilarity(
 
   // Try to get embeddings from vec_state_entries for each candidate
   let bestSimilarity = -1;
-  let bestCandidate: CandidateRow | null = null;
+  const matches: Array<{ row: CandidateRow; similarity: number }> = [];
 
   for (const candidate of candidates) {
     const embRow = getEntryEmbedding(db, candidate.id);
@@ -147,39 +154,16 @@ function audnEmbeddingSimilarity(
     const sim = cosineSimilarity(newEmbedding, embRow);
     if (sim > bestSimilarity) {
       bestSimilarity = sim;
-      bestCandidate = candidate;
     }
+    if (sim >= AUDN_MERGE_THRESHOLD) matches.push({ row: candidate, similarity: sim });
   }
 
-  if (!bestCandidate || bestSimilarity < 0) {
+  if (bestSimilarity < 0) {
     // No candidates with embeddings — fall back to FTS5
     return createDecision('No candidates with embeddings in scope');
   }
 
-  // Apply thresholds (§4.3)
-  if (bestSimilarity >= AUDN_REINFORCE_THRESHOLD) {
-    return {
-      action: 'REINFORCE',
-      matchedEntryId: bestCandidate.id,
-      matchedEntryEntryId: bestCandidate.entry_id,
-      matchedEntryTitle: bestCandidate.title,
-      matchedEntryVersion: bestCandidate.version,
-      similarity: bestSimilarity,
-      reason: `Cosine similarity ${bestSimilarity.toFixed(4)} ≥ ${AUDN_REINFORCE_THRESHOLD} (REINFORCE threshold)`,
-    };
-  }
-
-  if (bestSimilarity >= AUDN_MERGE_THRESHOLD) {
-    return {
-      action: 'MERGE_SUGGESTED',
-      matchedEntryId: bestCandidate.id,
-      matchedEntryEntryId: bestCandidate.entry_id,
-      matchedEntryTitle: bestCandidate.title,
-      matchedEntryVersion: bestCandidate.version,
-      similarity: bestSimilarity,
-      reason: `Cosine similarity ${bestSimilarity.toFixed(4)} ≥ ${AUDN_MERGE_THRESHOLD} (MERGE threshold)`,
-    };
-  }
+  if (matches.length) return suggestion(matches, 'cosine', AUDN_MERGE_THRESHOLD);
 
   return createDecision(`Best cosine similarity ${bestSimilarity.toFixed(4)} < ${AUDN_MERGE_THRESHOLD}`);
 }
@@ -205,7 +189,7 @@ function audnFTS5Fallback(
   }
 
   let bestJaccard = -1;
-  let bestCandidate: CandidateRow | null = null;
+  const matches: Array<{ row: CandidateRow; similarity: number }> = [];
 
   for (const candidate of candidates) {
     const candidateTerms = tokenize(candidate.content);
@@ -214,40 +198,33 @@ function audnFTS5Fallback(
     const jaccard = jaccardSimilarity(newTerms, candidateTerms);
     if (jaccard > bestJaccard) {
       bestJaccard = jaccard;
-      bestCandidate = candidate;
     }
+    if (jaccard >= AUDN_FTS5_MERGE_THRESHOLD) matches.push({ row: candidate, similarity: jaccard });
   }
 
-  if (!bestCandidate || bestJaccard < 0) {
+  if (bestJaccard < 0) {
     return createDecision('No candidates with content (FTS5 fallback)');
   }
 
-  // Apply FTS5 fallback thresholds (§4.3)
-  if (bestJaccard >= AUDN_FTS5_REINFORCE_THRESHOLD) {
-    return {
-      action: 'REINFORCE',
-      matchedEntryId: bestCandidate.id,
-      matchedEntryEntryId: bestCandidate.entry_id,
-      matchedEntryTitle: bestCandidate.title,
-      matchedEntryVersion: bestCandidate.version,
-      similarity: bestJaccard,
-      reason: `FTS5 Jaccard ${bestJaccard.toFixed(4)} ≥ ${AUDN_FTS5_REINFORCE_THRESHOLD} (FTS5 REINFORCE threshold)`,
-    };
-  }
-
-  if (bestJaccard >= AUDN_FTS5_MERGE_THRESHOLD) {
-    return {
-      action: 'MERGE_SUGGESTED',
-      matchedEntryId: bestCandidate.id,
-      matchedEntryEntryId: bestCandidate.entry_id,
-      matchedEntryTitle: bestCandidate.title,
-      matchedEntryVersion: bestCandidate.version,
-      similarity: bestJaccard,
-      reason: `FTS5 Jaccard ${bestJaccard.toFixed(4)} ≥ ${AUDN_FTS5_MERGE_THRESHOLD} (FTS5 MERGE threshold)`,
-    };
-  }
+  if (matches.length) return suggestion(matches, 'jaccard', AUDN_FTS5_MERGE_THRESHOLD);
 
   return createDecision(`Best FTS5 Jaccard ${bestJaccard.toFixed(4)} < ${AUDN_FTS5_MERGE_THRESHOLD}`);
+}
+
+function suggestion(matches: Array<{ row: CandidateRow; similarity: number }>, arm: 'cosine' | 'jaccard', threshold: number): AUDNDecision {
+  matches.sort((a, b) => b.similarity - a.similarity
+    || b.row.modified_at.localeCompare(a.row.modified_at) || a.row.entry_id.localeCompare(b.row.entry_id));
+  const top = matches[0];
+  return {
+    action: 'MERGE_SUGGESTED', matchedEntryId: top.row.id, matchedEntryEntryId: top.row.entry_id,
+    matchedEntryTitle: top.row.title, matchedEntryVersion: top.row.version, similarity: top.similarity,
+    reason: `${arm === 'cosine' ? 'Cosine similarity' : 'FTS5 Jaccard'} ${top.similarity.toFixed(4)} ≥ ${threshold} (MERGE threshold)`,
+    similar_entries: matches.slice(0, 3).map(({ row, similarity }) => ({
+      entry_id: row.entry_id, title: row.title, type: row.type as EntryType, section: row.section,
+      epistemic_status: row.epistemic_status, modified_at: row.modified_at, version: row.version,
+      similarity, arm, compact_summary: row.compact_summary,
+    })),
+  };
 }
 
 /**
@@ -259,14 +236,14 @@ function getCandidateEntries(db: Database, options?: AUDNOptions): CandidateRow[
   if (options?.type && options?.section !== undefined) {
     if (options.section === null) {
       return db.query<CandidateRow, any[]>(
-        `SELECT id, entry_id, title, version, content, type
+        `SELECT id, entry_id, title, version, content, type, section, compact_summary, epistemic_status, modified_at
          FROM state_entries
          WHERE invalid_at IS NULL AND type = ? AND section IS NULL
            AND type IN (${activeTypePlaceholders})`
       ).all(options.type, ...ENTRY_TYPES).filter(row => isActiveEntryType(row.type));
     }
     return db.query<CandidateRow, any[]>(
-      `SELECT id, entry_id, title, version, content, type
+      `SELECT id, entry_id, title, version, content, type, section, compact_summary, epistemic_status, modified_at
        FROM state_entries
        WHERE invalid_at IS NULL AND type = ? AND section = ?
          AND type IN (${activeTypePlaceholders})`
@@ -275,7 +252,7 @@ function getCandidateEntries(db: Database, options?: AUDNOptions): CandidateRow[
 
   if (options?.type) {
     return db.query<CandidateRow, any[]>(
-      `SELECT id, entry_id, title, version, content, type
+      `SELECT id, entry_id, title, version, content, type, section, compact_summary, epistemic_status, modified_at
        FROM state_entries
        WHERE invalid_at IS NULL AND type = ?
          AND type IN (${activeTypePlaceholders})`
@@ -284,7 +261,7 @@ function getCandidateEntries(db: Database, options?: AUDNOptions): CandidateRow[
 
   // No type/section scope — all current entries
   return db.query<CandidateRow, any[]>(
-    `SELECT id, entry_id, title, version, content, type
+    `SELECT id, entry_id, title, version, content, type, section, compact_summary, epistemic_status, modified_at
      FROM state_entries
      WHERE invalid_at IS NULL
        AND type IN (${activeTypePlaceholders})`

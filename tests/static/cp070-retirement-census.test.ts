@@ -487,6 +487,10 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
     classification: 'exact-physical-exclusion', purpose: 'exact migration history and v11 physical compatibility body',
     anchors: ['const MIGRATIONS: Migration[]', 'context_consolidated'],
   },
+  'src/core/replacement.ts': {
+    classification: 'guarded', purpose: 'active-type supersession and witnessed-merge replacement traversal',
+    anchors: ['isActiveEntryType', 'merge_sources', 'source_state_entry_id'],
+  },
   'src/injection/pipeline.ts': {
     classification: 'guarded', purpose: 'active injection, reintroduction, delta, log, and reinforcement paths',
     anchors: ['assertActiveEntryType', 'ACTIVE_ENTRY_TYPE_SQL_LIST'],
@@ -505,7 +509,7 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
   },
   'src/lifecycle/maintenance.ts': {
     classification: 'guarded', purpose: 'active backlog, spacing, decay, and maintenance recommendations',
-    anchors: ['isActiveEntryType', 'ACTIVE_ENTRY_TYPE_SQL_LIST'],
+    anchors: ['ENTRY_TYPES', 'ACTIVE_ENTRY_TYPE_SQL_LIST', 'PENDING_SUMMARY_WHERE'],
   },
   'src/lifecycle/state-entry-backfill.ts': {
     classification: 'guarded', purpose: 'active-only embedding claim, reset, status, and vector writes',
@@ -537,7 +541,7 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
   },
   'src/plugin/system-instructions.ts': {
     classification: 'guarded', purpose: 'active-only State-Manager pending-summary projection',
-    anchors: ['ENTRY_TYPES', 'activeTypePlaceholders'],
+    anchors: ['ENTRY_TYPES', 'PENDING_SUMMARY_WHERE'],
   },
   'src/plugin/tools.ts': {
     classification: 'guarded', purpose: 'whole-call Mode-3 preflight and active target revalidation',
@@ -545,7 +549,7 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
   },
   'src/read/feedback.ts': {
     classification: 'guarded', purpose: 'local/federated retrieval rating validation before side effects',
-    anchors: ['isActiveEntryType', 'resolveEntryIds'],
+    anchors: ['isActiveEntryType', 'requireEntryId'],
   },
   'src/read/search.ts': {
     classification: 'guarded', purpose: 'active local/federated semantic, keyword, metadata, count, and reinforcement paths',
@@ -554,6 +558,10 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
   'src/read/tools.ts': {
     classification: 'guarded', purpose: 'active get-state resolution plus typed ordinary/maintenance write planning',
     anchors: ['isActiveEntryType', 'MAINTENANCE_STATE_REFERENCES', 'resolveActiveStateEndpoint'],
+  },
+  'src/read/status.ts': {
+    classification: 'guarded', purpose: 'read-only current active-type integrity counts and shared structural curation',
+    anchors: ['ENTRY_TYPES', 'STATE_ENTRY_MISSING_VECTOR_SQL', 'getMaintenanceCandidates'],
   },
   'src/scoring/cte.ts': {
     classification: 'guarded', purpose: 'active-set predicates in injection and search candidate CTEs',
@@ -565,7 +573,7 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
   },
   'src/write/pipeline.ts': {
     classification: 'guarded', purpose: 'create, lineage, exact-hash, and auto-tag active boundaries',
-    anchors: ['assertActiveEntryType', 'resolveEntryIds'],
+    anchors: ['assertActiveEntryType', 'requireEntryId'],
   },
   'src/write/tools.ts': {
     classification: 'guarded', purpose: 'update, supersede, merge, and output fail-closed boundaries',
@@ -1179,23 +1187,20 @@ describe('CP-070 B-11 executable retirement census', () => {
 
   test('pins every resolveEntryIds consumer and semantic purpose', () => {
     expect(productionFilesContaining(/\bresolveEntryIds\s*\(/u)).toEqual([
-      'src/read/feedback.ts',
       'src/read/tools.ts',
-      'src/write/pipeline.ts',
     ]);
     const counts = Object.fromEntries([
       'src/read/tools.ts',
-      'src/read/feedback.ts',
-      'src/write/pipeline.ts',
     ].map(path => [
       path,
       [...readText(join(SAMS_ROOT, path)).matchAll(/\bresolveEntryIds\s*\(/gu)].length,
     ]));
     expect(counts).toEqual({
-      'src/read/tools.ts': 3,
-      'src/read/feedback.ts': 1,
-      'src/write/pipeline.ts': 1,
+      'src/read/tools.ts': 4,
     });
+    expect(productionFilesContaining(/\brequireEntryId\s*\(/u)).toEqual([
+      'src/read/feedback.ts', 'src/read/tools.ts', 'src/write/pipeline.ts', 'src/write/tools.ts',
+    ]);
     expect(readText(join(SAMS_ROOT, 'src/read/tools.ts'))).toContain('export function getState');
     const feedback = readText(join(SAMS_ROOT, 'src/read/feedback.ts'));
     expect(feedback).toContain('export function rateRetrieval');
@@ -1262,7 +1267,7 @@ describe('CP-070 B-11 executable retirement census', () => {
     const boostsBlock = extractAssignmentBlock(
       constants,
       'export const TYPE_BOOSTS',
-      'export const PROMOTION_FREQUENCY_THRESHOLD',
+      'export const DEMOTION_TIMEOUT_DAYS',
     );
     const boostKeys = [...boostsBlock.matchAll(/^\s{2}([a-z_]+):\s*[0-9.]+,?\s*$/gmu)]
       .map(match => match[1]!);

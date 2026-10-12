@@ -559,7 +559,9 @@ describe('session_search_max_results fan-out honors config across remote project
       fedDb,
       { ...CONFIG_DEFAULTS, session_search_max_results: 25 },
     );
-    expect(results.length).toBeGreaterThan(20);
+    if (Array.isArray(results)) throw new Error('Expected all-project payload');
+    expect(results.results.length).toBeGreaterThan(20);
+    expect(results.partial_failures).toEqual([]);
   });
 
   test('per-call limit overrides the config cap in fan-out', async () => {
@@ -570,7 +572,8 @@ describe('session_search_max_results fan-out honors config across remote project
       fedDb,
       { ...CONFIG_DEFAULTS, session_search_max_results: 25 },
     );
-    expect(results.length).toBeLessThanOrEqual(5);
+    if (Array.isArray(results)) throw new Error('Expected all-project payload');
+    expect(results.results.length).toBeLessThanOrEqual(5);
   });
 });
 

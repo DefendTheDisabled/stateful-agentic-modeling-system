@@ -14,7 +14,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { applyFederationPragmas, applyConnectionPragmas, loadExtensions } from './database.js';
 import { runMigrations } from './migrations.js';
-import { SAMSError } from '../errors.js';
+import { SAMSError, ValidationError } from '../errors.js';
 import type { ProjectRegistration, RegistryEntryType } from '../types.js';
 
 /** Federation DDL — Based on Appendix A (CP-028) */
@@ -135,6 +135,47 @@ export function openFederation(workspaceRoot: string): Database {
   db.exec(FEDERATION_DDL);
 
   return db;
+}
+
+/** Agent reads never reach the initializer or fall back to the writable handle. */
+export function openFederationReadonly(workspaceRoot: string): Database {
+  return openPlainReadonly(join(workspaceRoot, '.sams', 'federation.db'));
+}
+
+function openPlainReadonly(path: string): Database {
+  const db = new Database(path, { readonly: true });
+  try {
+    db.exec('PRAGMA query_only = ON');
+    db.exec('PRAGMA busy_timeout = 2000');
+    return db;
+  } catch (error) { db.close(); throw error; }
+}
+
+export interface RegisteredReadProject { id: string; name: string; path: string; dbPath: string }
+interface ReadProjectRow { id: string; name: string; path: string; db_relative: string; active: number }
+
+export function resolveRegisteredReadProject(fed: Database | null | undefined, selector: string): RegisteredReadProject {
+  if (!fed) throw new ValidationError('Federation unavailable; cannot resolve a registered project', 'project');
+  const exact = fed.query<ReadProjectRow, [string]>(
+    'SELECT id, name, path, db_relative, active FROM projects WHERE id = ?',
+  ).get(selector);
+  const matches = exact ? [exact] : fed.query<ReadProjectRow, [string]>(
+    'SELECT id, name, path, db_relative, active FROM projects WHERE name = ? AND active = 1',
+  ).all(selector);
+  if (matches.length !== 1) throw new ValidationError(matches.length
+    ? `Ambiguous registered project: ${selector}` : `Registered project not found: ${selector}`, 'project');
+  const row = matches[0];
+  if (!row.active) throw new ValidationError(`Registered project is inactive: ${selector}`, 'project');
+  const dbPath = join(row.path, row.db_relative);
+  if (!existsSync(dbPath)) throw new ValidationError(`Project database not found: ${row.name}`, 'project');
+  return { id: row.id, name: row.name, path: row.path, dbPath };
+}
+
+/** No schema, migration, journal-mode change or target-db cache on this path. */
+export function openRegisteredReadDb(project: RegisteredReadProject): Database {
+  const db = openPlainReadonly(project.dbPath);
+  try { loadExtensions(db); return db; }
+  catch (error) { db.close(); throw error; }
 }
 
 /**

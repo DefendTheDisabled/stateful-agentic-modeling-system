@@ -7,7 +7,7 @@
  * via sams_sql with change-tracking SQL patterns.
  *
  * ⚠ sams_sql 5-layer security (HM-01-004):
- *   Layer 1: project reads use readDb; project writes/maintenance use db; federation shares a writable handle
+ *   Layer 1: agent reads use native read-only handles; writes/maintenance use governed writable handles
  *   Layer 2: project readDb initially sets PRAGMA query_only
  *   Layer 3: Pre-execution SQL validation (statement + table + function filtering)
  *   Layer 4: fixed-path native extension loading; SQL load_extension is disabled by the tested binding and rejected by Layer 3
@@ -20,7 +20,7 @@ import { Database } from 'bun:sqlite';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
-  GetStateInput, StateEntry,
+  GetStateInput, StateEntry, EntryAddressResult,
   SqlInput,
   MaintenanceSqlInput,
   SessionContext,
@@ -38,7 +38,9 @@ import {
   MAINTENANCE_HARD_FLOOR_TABLES,
   MAX_MAINTENANCE_ROWS,
 } from '../constants.js';
-import { SqlSecurityError } from '../errors.js';
+import { SqlSecurityError, SqlExecutionError, ValidationError } from '../errors.js';
+import { resolveRegisteredReadProject, openRegisteredReadDb } from '../core/federation.js';
+import { findReplacement } from '../core/replacement.js';
 import { samsDebug } from '../core/debug.js';
 import {
   MIGRATION_MANIFEST_MAX_UTF8_BYTES,
@@ -122,47 +124,49 @@ interface CoactivationRow {
   coactivation_count: number;
 }
 
-/**
- * Resolve a name-prefixed entry ID to UUID-prefixed if needed (CP-028.07).
- * Agents use human-readable names (e.g., "state-model:42") but after UUID migration
- * the actual entry_id is "{uuid}:42". This function resolves transparently.
- * Returns the resolved IDs (may be unchanged if already UUID or pre-migration).
- */
-export function resolveEntryIds(db: Database, entryIds: string[]): string[] {
+export type { EntryAddressResult } from '../types.js';
+
+/** CP-stm-084: exact stored IDs first; aliases may name only the addressed database. */
+export function resolveEntryIds(db: Database, entryIds: string[]): EntryAddressResult[] {
+  const meta = db.query<{ key: string; value: string }, []>(
+    "SELECT key, value FROM project_meta WHERE key IN ('project_uuid', 'project_id', 'project_name')",
+  ).all();
+  const prefixes = ['project_uuid', 'project_id', 'project_name']
+    .map(key => meta.find(row => row.key === key)?.value).filter((value): value is string => !!value);
+  const project = meta.find(row => row.key === 'project_name')?.value ?? prefixes[0] ?? 'local';
+  const lookup = db.prepare<{ entry_id: string; type: string }, [string]>(
+    'SELECT entry_id, type FROM state_entries WHERE entry_id = ?',
+  );
   return entryIds.map(eid => {
-    // Quick check: does the entry exist as-is?
-    const direct = db.query<{ entry_id: string }, [string]>(
-      'SELECT entry_id FROM state_entries WHERE entry_id = ? LIMIT 1'
-    ).get(eid);
-    if (direct) return eid;
-
-    // Not found — try name-to-UUID resolution
+    const direct = lookup.get(eid);
+    if (direct) return isActiveEntryType(direct.type) ? { stored_id: direct.entry_id } : { error: 'not_found', project };
     const parts = eid.split(':');
-    if (parts.length !== 2) return eid; // Can't parse, return as-is
-
-    const prefix = parts[0];
-    const seq = parts[1];
-
-    // Check if prefix looks like a UUID (skip resolution for UUIDs)
-    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(prefix)) {
-      return eid; // Already UUID-prefixed, just not found
+    if (parts.length !== 2 || !parts[0] || !/^[0-9]+$/.test(parts[1])
+        || !Number.isSafeInteger(Number(parts[1])) || Number(parts[1]) < 1) {
+      return { error: 'malformed', project };
     }
-
-    // Prefix might be a project name — resolve UUID via project_meta.project_uuid
-    // where project_meta.project_name or project_meta.project_id matches the prefix
-    const uuidRow = db.query<{ value: string }, []>(
-      `SELECT value FROM project_meta WHERE key = 'project_uuid'`
-    ).get();
-    if (uuidRow) {
-      const resolvedId = `${uuidRow.value}:${seq}`;
-      const check = db.query<{ entry_id: string }, [string]>(
-        'SELECT entry_id FROM state_entries WHERE entry_id = ? LIMIT 1'
-      ).get(resolvedId);
-      if (check) return resolvedId;
+    if (!prefixes.includes(parts[0])) return { error: 'foreign_project', project: parts[0] };
+    for (const prefix of prefixes) {
+      const row = lookup.get(`${prefix}:${Number(parts[1])}`);
+      if (row) return isActiveEntryType(row.type) ? { stored_id: row.entry_id } : { error: 'not_found', project };
     }
-
-    return eid; // Could not resolve — return original
+    return { error: 'not_found', project };
   });
+}
+
+/** Write/rating/lineage callers cannot quietly consume a failed resolution. */
+export function requireEntryId(db: Database, id: string, field: string, targetProject?: string): string {
+  const [result] = resolveEntryIds(db, [id]);
+  if ('stored_id' in result) return result.stored_id;
+  if (result.error === 'foreign_project') {
+    throw new ValidationError(targetProject
+      ? `Entry ${id} belongs to project ${result.project}, not target_project '${targetProject}'.`
+      : field === 'source_entry_ids'
+        ? `Entry ${id} belongs to project ${result.project}; merge combines entries of one project.`
+        : `Entry ${id} belongs to project ${result.project}. Pass target_project:'${result.project}' to change it there.`, field);
+  }
+  throw new ValidationError(result.error === 'malformed'
+    ? `Malformed entry ID: ${id}` : `Entry not found in project ${result.project}: ${id} (missing or retired inactive type)`, field);
 }
 
 /** One canonical, currently-active state endpoint (CP-070 B-04f). */
@@ -290,87 +294,44 @@ export function getState(
     return { entries: [] };
   }
 
-  // CP-029.04: Partition entries into local and remote groups
-  const localIds: string[] = [];
-  const remoteGroups = new Map<string, string[]>(); // projectPrefix → entry_ids
-
-  // Determine local project UUID for comparison
-  const localUuidRow = db.query<{ value: string }, []>(
-    `SELECT value FROM project_meta WHERE key = 'project_uuid'`
-  ).get();
-  const localNameRow = db.query<{ value: string }, []>(
-    `SELECT value FROM project_meta WHERE key = 'project_id'`
-  ).get();
-  const localUuid = localUuidRow?.value;
-  const localName = localNameRow?.value;
-
-  for (const eid of input.entry_ids) {
-    const parts = eid.split(':');
-    if (parts.length !== 2) {
-      localIds.push(eid); // Can't parse, try local
-      continue;
+  const allEntries: any[] = new Array(input.entry_ids.length);
+  const remoteGroups = new Map<string, number[]>();
+  const meta = db.query<{ key: string; value: string }, []>(
+    "SELECT key, value FROM project_meta WHERE key IN ('project_uuid', 'project_id', 'project_name')",
+  ).all();
+  const localName = meta.find(row => row.key === 'project_name')?.value
+    ?? meta.find(row => row.key === 'project_id')?.value
+    ?? meta.find(row => row.key === 'project_uuid')?.value ?? 'local';
+  const resolutions = resolveEntryIds(db, input.entry_ids);
+  function deliver(home: Database, index: number, result: EntryAddressResult, name: string): void {
+    const eid = input.entry_ids[index];
+    if (!('stored_id' in result)) {
+      allEntries[index] = { entry_id: eid, error: result.error === 'malformed'
+        ? `Malformed entry ID: ${eid}` : `Entry not found in project ${name}: ${eid}` };
+      return;
     }
-    const prefix = parts[0];
-    // Check if prefix matches local project (by UUID or name)
-    if (prefix === localUuid || prefix === localName) {
-      localIds.push(eid);
-    } else if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(prefix)) {
-      // UUID prefix that doesn't match local — check if entry exists locally first
-      const check = db.query<{ entry_id: string }, [string]>(
-        'SELECT entry_id FROM state_entries WHERE entry_id = ? LIMIT 1'
-      ).get(eid);
-      if (check) {
-        localIds.push(eid);
-      } else if (federationDb) {
-        const group = remoteGroups.get(prefix) ?? [];
-        group.push(eid);
-        remoteGroups.set(prefix, group);
-      } else {
-        localIds.push(eid); // No federation, try local anyway
-      }
-    } else {
-      // Name prefix — try local first (might be resolved by resolveEntryIds)
-      const check = db.query<{ entry_id: string }, [string]>(
-        'SELECT entry_id FROM state_entries WHERE entry_id = ? LIMIT 1'
-      ).get(eid);
-      if (check) {
-        localIds.push(eid);
-      } else if (federationDb) {
-        // Try name-based resolution
-        const group = remoteGroups.get(prefix) ?? [];
-        group.push(eid);
-        remoteGroups.set(prefix, group);
-      } else {
-        localIds.push(eid);
-      }
-    }
+    const row = home.query<EntryDBRow, [string]>('SELECT * FROM state_entries WHERE entry_id = ?').get(result.stored_id);
+    allEntries[index] = row && isActiveEntryType(row.type)
+      ? { ...processEntryRow(home, row, input), project_id: name }
+      : { entry_id: eid, error: `Entry not found in project ${name}: ${eid}` };
   }
+  resolutions.forEach((result, index) => {
+    if ('error' in result && result.error === 'foreign_project') {
+      if (!federationDb) {
+        allEntries[index] = { entry_id: input.entry_ids[index], error: `Federation unavailable; cannot read project ${result.project}` };
+      } else {
+        const group = remoteGroups.get(result.project!) ?? [];
+        group.push(index);
+        remoteGroups.set(result.project!, group);
+      }
+    } else deliver(db, index, result, localName);
+  });
 
-  const allEntries: any[] = [];
-
-  // ── Local entries ──
-  if (localIds.length > 0) {
-    const resolvedIds = resolveEntryIds(db, localIds);
-    const placeholders = resolvedIds.map(() => '?').join(',');
-    const entries = db.query<EntryDBRow, string[]>(
-      `SELECT * FROM state_entries WHERE entry_id IN (${placeholders})`
-    ).all(...resolvedIds);
-
-    // CP-070 B-04: quarantine physically-retained inactive rows BEFORE any typed shaping.
-    // A retired row is semantically absent from sams_get_state; governed `sams_sql mode:'read'`
-    // remains the only diagnostic path to it.
-    for (const entry of entries) {
-      if (!isActiveEntryType(entry.type)) continue;
-      const obj = processEntryRow(db, entry, input);
-      // Determine project_id for local entries
-      obj.project_id = localName ?? localUuid ?? 'local';
-      allEntries.push(obj);
-    }
-  }
-
-  // ── Remote entries (CP-029.04) ──
-  if (federationDb && remoteGroups.size > 0) {
-    for (const [prefix, entryIds] of remoteGroups) {
+  if (federationDb) {
+    for (const [prefix, indices] of remoteGroups) {
+      const fail = (error: string) => {
+        for (const index of indices) allEntries[index] = { entry_id: input.entry_ids[index], error };
+      };
       try {
         // Resolve project by prefix (UUID or name) from federation.db
         const projectRow = federationDb.query<{ id: string; path: string; name: string; db_relative: string }, [string, string]>(
@@ -378,53 +339,26 @@ export function getState(
         ).get(prefix, prefix);
 
         if (!projectRow) {
-          for (const eid of entryIds) {
-            allEntries.push({ entry_id: eid, error: `Project not found in federation: ${prefix}` });
-          }
+          fail(`Project not found in federation: ${prefix}`);
           continue;
         }
 
         const dbPath = join(projectRow.path, projectRow.db_relative);
         if (!existsSync(dbPath)) {
-          for (const eid of entryIds) {
-            allEntries.push({ entry_id: eid, error: `Project database not found: ${projectRow.name}` });
-          }
+          fail(`Project database not found: ${projectRow.name}`);
           continue;
         }
 
         const remoteDb = new Database(dbPath, { readonly: true });
         try {
           remoteDb.exec('PRAGMA busy_timeout = 2000');
-          const resolvedIds = resolveEntryIds(remoteDb, entryIds);
-          const placeholders = resolvedIds.map(() => '?').join(',');
-          const entries = remoteDb.query<EntryDBRow, string[]>(
-            `SELECT * FROM state_entries WHERE entry_id IN (${placeholders})`
-          ).all(...resolvedIds);
-
-          // CP-070 B-04: quarantine inactive remote rows before typed shaping. A retired row
-          // is reported through the existing not-found path rather than surfaced as state.
-          const activeEntries = entries.filter(e => isActiveEntryType(e.type));
-          const foundIds = new Set(activeEntries.map(e => e.entry_id));
-
-          for (const entry of activeEntries) {
-            const obj = processEntryRow(remoteDb, entry, input);
-            obj.project_id = projectRow.name;
-            allEntries.push(obj);
-          }
-
-          // Report missing entries
-          for (const eid of resolvedIds) {
-            if (!foundIds.has(eid)) {
-              allEntries.push({ entry_id: eid, error: `Entry not found in project: ${projectRow.name}` });
-            }
-          }
+          const results = resolveEntryIds(remoteDb, indices.map(index => input.entry_ids[index]));
+          indices.forEach((index, n) => deliver(remoteDb, index, results[n], projectRow.name));
         } finally {
           remoteDb.close();
         }
       } catch (err) {
-        for (const eid of entryIds) {
-          allEntries.push({ entry_id: eid, error: `Federation resolution failed: ${err instanceof Error ? err.message : String(err)}` });
-        }
+        fail(`Federation resolution failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
   }
@@ -438,6 +372,12 @@ export function getState(
  */
 function processEntryRow(db: Database, entry: EntryDBRow, input: GetStateInput): any {
   const obj: any = { ...entry };
+  if (entry.invalid_at !== null) {
+    const replacement = findReplacement(db, entry.id);
+    obj.superseded_by = replacement.immediate?.entry_id ?? null;
+    obj.superseded_via = replacement.immediate?.via ?? null;
+    obj.current_successor = replacement.current;
+  }
 
   // Parse JSON fields
   if (obj.tags) { try { obj.tags = JSON.parse(obj.tags); } catch { /* keep raw */ } }
@@ -715,6 +655,10 @@ function snapshotSqlInput(
   mode: 'read' | 'write',
   target: 'project' | 'federation',
 ): SqlInput {
+  const project = input.project;
+  if (project !== undefined && (mode !== 'read' || target !== 'project')) {
+    throw new ValidationError("project is valid only with mode:'read' and target:'project'; writes and maintenance stay local", 'project');
+  }
   // Tool inputs are untrusted runtime objects despite their TypeScript shape. Read every
   // request field once and detach mutable arrays before validation so getters/proxies cannot
   // present one statement to the validator and another to execution or audit.
@@ -726,6 +670,7 @@ function snapshotSqlInput(
   const rawAffectedEntryIds = input.affected_entry_ids;
   return {
     query,
+    project,
     mode,
     target,
     params: rawParams == null
@@ -2277,6 +2222,8 @@ function buildMaintenanceSideEffects(
 ): Record<string, unknown> {
   return {
     gate: 'sams_sql:maintenance',
+    director: { session_id: input.on_behalf_of_session_id ?? null,
+      actor_type: input.on_behalf_of_actor_type ?? null, actor_id: input.on_behalf_of_actor_id ?? null },
     status,
     reason: input.reason,
     target_table: policy.targetTable,
@@ -2293,6 +2240,12 @@ function buildMaintenanceSideEffects(
   };
 }
 
+/** SQLite execution faults are business errors; programming/operational faults still propagate. */
+function sqliteExecutionMessage(error: unknown): string {
+  if (!(error instanceof Error) || error.name !== 'SQLiteError') throw error;
+  return error.message;
+}
+
 /**
  * Execute a human-approved CP-052 maintenance SQL statement (sams_sql mode:'maintenance').
  * Shares sams_sql validation primitives, then applies the maintenance-mode A/B/C policy.
@@ -2307,8 +2260,11 @@ export function executeMaintenanceSQL(
   // preserve signed-int64 bigint bindings and reject out-of-range values before policy or DML.
   const input: MaintenanceSqlInput = {
     ...rawInput,
-    params: validateOrdinaryWriteParams(rawInput.params ?? []),
   };
+  if ('project' in input && input.project !== undefined) {
+    throw new ValidationError("project cannot be used with sams_sql mode:'maintenance'; corrections stay local", 'project');
+  }
+  input.params = validateOrdinaryWriteParams(input.params ?? []);
   const params = input.params ?? [];
   const policy = validateMaintenancePolicy(input);
   let beforeRows: Record<string, any>[] = [];
@@ -2400,10 +2356,7 @@ export function executeMaintenanceSQL(
       try { db.exec('ROLLBACK'); } catch { /* ignore rollback failure */ }
     }
     if (err instanceof SqlSecurityError) throw err;
-    throw new SqlSecurityError(
-      `Maintenance query execution failed: ${err instanceof Error ? err.message : String(err)}`,
-      'execution_error',
-    );
+    throw new SqlExecutionError(`Maintenance query execution failed: ${sqliteExecutionMessage(err)}`);
   }
 }
 
@@ -2528,10 +2481,7 @@ function executeMigrationManifestInsert(
       try { db.exec('ROLLBACK'); } catch { /* preserve the original error */ }
     }
     if (error instanceof SqlSecurityError) throw error;
-    throw new SqlSecurityError(
-      `Migration manifest INSERT failed: ${error instanceof Error ? error.message : String(error)}`,
-      'execution_error',
-    );
+    throw new SqlExecutionError(`Migration manifest INSERT failed: ${sqliteExecutionMessage(error)}`);
   }
 }
 
@@ -2574,10 +2524,7 @@ function executeProjectMetaUpdate(
       try { db.exec('ROLLBACK'); } catch { /* preserve the original error */ }
     }
     if (error instanceof SqlSecurityError) throw error;
-    throw new SqlSecurityError(
-      `project_meta UPDATE failed: ${error instanceof Error ? error.message : String(error)}`,
-      'execution_error',
-    );
+    throw new SqlExecutionError(`project_meta UPDATE failed: ${sqliteExecutionMessage(error)}`);
   }
 }
 
@@ -2622,10 +2569,7 @@ function executeValidationFindingInsert(
       try { db.exec('ROLLBACK'); } catch { /* preserve the original error */ }
     }
     if (error instanceof SqlSecurityError) throw error;
-    throw new SqlSecurityError(
-      `validation_findings_api INSERT failed: ${error instanceof Error ? error.message : String(error)}`,
-      'execution_error',
-    );
+    throw new SqlExecutionError(`validation_findings_api INSERT failed: ${sqliteExecutionMessage(error)}`);
   }
 }
 
@@ -2634,7 +2578,7 @@ function executeValidationFindingInsert(
  *
  * Read mode: uses readonly connection (Layer 1+2)
  * Write mode: validates, then executes on governed write connection (Layer 3)
- * Both: timeout + row limits (Layer 5)
+ * Both: elapsed-time monitoring (not interruption) + row limits (Layer 5)
  *
  * CP-019: target='federation' routes to federation.db with registry write governance.
  */
@@ -2644,6 +2588,7 @@ export function executeSamsSQL(
   input: SqlInput,
   sessionContext?: SessionContext | null,
   federationDb?: Database | null,  // Federation connection (CP-019)
+  federationReadDb?: Database | null,
 ): { rows: any[]; columns: string[]; row_count: number; truncated?: boolean; write_audit_id?: string } {
   // Runtime tool input is untrusted even when TypeScript/schema declarations are narrower.
   // Nullish values retain the documented defaults; every other discriminant must be exact.
@@ -2692,8 +2637,9 @@ export function executeSamsSQL(
     }
 
     if (mode === 'read') {
+      if (!federationReadDb) throw new SqlSecurityError('Read-only federation connection is unavailable; federation writes are unaffected.', 'federation_read_unavailable');
       try {
-        const stmt = federationDb.prepare(request.query);
+        const stmt = federationReadDb.prepare(request.query);
         // CP-031.03: Use iterate() with early termination instead of all() + slice
         const startTime = performance.now();
         const iter = stmt.iterate(...params) as IterableIterator<Record<string, any>>;
@@ -2717,10 +2663,7 @@ export function executeSamsSQL(
         const columns = results.length > 0 ? Object.keys(results[0]) : [];
         return { rows: results, columns, row_count: results.length, truncated: truncated || undefined };
       } catch (err) {
-        throw new SqlSecurityError(
-          `Federation query execution failed: ${err instanceof Error ? err.message : String(err)}`,
-          'execution_error'
-        );
+        throw new SqlExecutionError(`Federation query execution failed: ${sqliteExecutionMessage(err)}`);
       }
     } else {
       // Write to federation DB (governed)
@@ -2769,19 +2712,25 @@ export function executeSamsSQL(
         };
       } catch (err) {
         if (err instanceof SqlSecurityError) throw err;
-        throw new SqlSecurityError(
-          `Federation write query execution failed: ${err instanceof Error ? err.message : String(err)}`,
-          'execution_error'
-        );
+        throw new SqlExecutionError(`Federation write query execution failed: ${sqliteExecutionMessage(err)}`);
       }
     }
   }
 
   // ── Project target (existing behavior) ──────────────────
   if (mode === 'read') {
+    let remoteDb: Database | undefined;
+    if (request.project !== undefined) {
+      const project = resolveRegisteredReadProject(federationDb, request.project);
+      remoteDb = openRegisteredReadDb(project);
+      try {
+        const uuid = remoteDb.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key = 'project_uuid'").get()?.value;
+        if (uuid !== project.id) throw new ValidationError(`Project identity mismatch: registry ${project.id}, opened ${uuid ?? 'missing'}`, 'project');
+      } catch (error) { remoteDb.close(); throw error; }
+    }
     // Layer 1+2: Execute on readonly connection
     try {
-      const stmt = readonlyDb.prepare(request.query);
+      const stmt = (remoteDb ?? readonlyDb).prepare(request.query);
 
       // CP-031.03: Use iterate() with early termination instead of all() + slice
       const startTime = performance.now();
@@ -2816,10 +2765,9 @@ export function executeSamsSQL(
         truncated: truncated || undefined,
       };
     } catch (err) {
-      throw new SqlSecurityError(
-        `Query execution failed: ${err instanceof Error ? err.message : String(err)}`,
-        'execution_error'
-      );
+      throw new SqlExecutionError(`Query execution failed: ${sqliteExecutionMessage(err)}`);
+    } finally {
+      remoteDb?.close();
     }
   } else {
     // Write mode — execute on governed write connection
@@ -2858,17 +2806,11 @@ export function executeSamsSQL(
     } catch (err) {
       if (err instanceof SqlSecurityError) throw err;
       const targetTable = extractTargetTable(request.query);
-      const message = err instanceof Error ? err.message : String(err);
+      const message = sqliteExecutionMessage(err);
       if (targetTable === 'session_agents' && /FOREIGN KEY constraint failed/i.test(message)) {
-        throw new SqlSecurityError(
-          'session_agents write failed because session_id does not exist in sessions. Insert or verify the sessions row first, then retry the session_agents write.',
-          'session_agents_fk_constraint',
-        );
+        throw new SqlExecutionError("session_agents write failed: session_id is absent from this project's sessions table. Verify the intended session_id and project, then retry only with a confirmed existing session. If the row is genuinely missing, report the gap; creating or repairing sessions requires separately authorized maintenance.");
       }
-      throw new SqlSecurityError(
-        `Write query execution failed: ${message}`,
-        'execution_error'
-      );
+      throw new SqlExecutionError(`Write query execution failed: ${message}`);
     }
   }
 }

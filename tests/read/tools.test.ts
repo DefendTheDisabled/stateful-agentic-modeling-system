@@ -63,12 +63,13 @@ describe('getState', () => {
     expect(entry.section).toBe('decisions');
   });
 
-  test('returns empty for non-existent entry_ids', () => {
+  test('returns an error row for non-existent entry_ids', () => {
     const result = getState(db, {
       entry_ids: ['nonexistent-entry-999'],
     });
 
-    expect(result.entries.length).toBe(0);
+    expect(result.entries.length).toBe(1);
+    expect(result.entries[0].error).toBeDefined();
   });
 
   test('returns empty for empty entry_ids array', () => {
@@ -437,7 +438,7 @@ describe('executeSamsSQL', () => {
         mode: 'write',
         write_tables: ['session_agents'],
         reason: 'Testing FK diagnostic',
-      })).toThrow(/session_id does not exist in sessions/);
+      })).toThrow(/session_id is absent from this project's sessions table/);
     });
 
     test('INSERT into validation_findings_api succeeds', () => {
@@ -581,11 +582,12 @@ describe('CP-070: getState quarantine and the validation_findings_api plan', () 
 
   test('getState omits a physically-retained inactive row and still returns active ones', () => {
     const result = getState(qDb, { entry_ids: ['active-1', 'retired-1', 'active-2'] });
-    const ids = result.entries.map((e: any) => e.entry_id);
+    const ids = result.entries.filter((e: any) => !e.error).map((e: any) => e.entry_id);
     expect(ids).toContain('active-1');
     expect(ids).toContain('active-2');
     expect(ids).not.toContain('retired-1');
-    expect(result.entries.length).toBe(2);
+    expect(result.entries.length).toBe(3);
+    expect(result.entries.find((e: any) => e.entry_id === 'retired-1').error).toBeDefined();
   });
 
   test('governed raw read remains the diagnostic path for the retired row', () => {
