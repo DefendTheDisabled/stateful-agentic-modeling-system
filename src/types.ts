@@ -738,6 +738,12 @@ export interface SearchResult {
   highlight?: string;
   project_id: string;
   confidence: number;
+  /** Stored status of the delivered entry (including an archived entry addressed by ID). */
+  epistemic_status: EpistemicStatus;
+  /** Present only on an invalidated result. */
+  invalid_at?: string;
+  /** Current replacement in stored ID form; absent when no unique valid tip is known. */
+  superseded_by?: string;
   staleness_days: number;
   /** Present only when query is provided AND include_scoring=true */
   scoring_breakdown?: ScoringBreakdown;

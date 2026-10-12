@@ -1594,7 +1594,9 @@ describe('CP-stm-080: cosine, eligibility, keyword membership and trace', () => 
     });
     try {
       await search('quasar system');
-      expect(Object.keys(trace).sort()).toEqual(['candidates', 'excluded_invalid_vector_count', 'semantic_arm_operational']);
+      // CP-stm-081 extends the copied-data trace, without adding production SQL work.
+      expect(Object.keys(trace).sort()).toEqual(['as_of', 'candidates', 'excluded_invalid_vector_count',
+        'list_depth', 'max_results', 'reconstruction', 'semantic_arm_operational']);
       expect(candidate('semantic-anchor').has_vector).toBe(true); // observed by vec0
       expect(candidate('no-vector-strong').has_vector).toBeNull(); // not inspected; not fabricated absence
       expect(trace.excluded_invalid_vector_count).toBe(0); // the ordinary C1b count was obtained
@@ -1639,7 +1641,10 @@ describe('CP-stm-080: cosine, eligibility, keyword membership and trace', () => 
         else expect(ids(result)).toEqual(['guard-target']);
       }
       expect(provider.embedQueryCalls).toEqual([]);
-      expect(traces).toEqual([]);
+      // Metadata emits only its mode/context receipt; sanitized-empty query guards remain empty.
+      expect(traces).toEqual(Array.from({ length: 3 }, () => ({ as_of: null, candidates: [],
+        excluded_invalid_vector_count: null, list_depth: 10, max_results: 10,
+        reconstruction: null, semantic_arm_operational: false })));
     } finally { sqlSpy.mockRestore(); }
   });
 

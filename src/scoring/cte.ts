@@ -157,7 +157,11 @@ ORDER BY base_score DESC, sc.modified_at DESC, sc.entry_id ASC`;
  * Computes importance_score = raw_base_score × phase_boost.
  * NO confidence, status, or content_gate — those are applied post-RRF (§5.2 step 6).
  */
-export function buildSearchCTE(params: CTEParams): string {
+export function buildSearchCTE(params: CTEParams, validityPredicate?: string, stateSource?: string): string {
+  // CP-stm-081: internal replay only; callers supply a fixed fragment with named bindings.
+  // With no predicate the emitted production SQL is byte-for-byte unchanged.
+  const validity = validityPredicate ?? 'se.invalid_at IS NULL';
+  const source = stateSource ?? 'state_entries';
   return `\
 WITH utility_decay AS (
   -- CP-042: Compute decayed TWU/TWEM at query time (search path)
@@ -165,8 +169,8 @@ WITH utility_decay AS (
     se.id,
     se.twu * EXP(-$utility_decay_rate * MAX(0, $current_session_index - COALESCE(se.last_twu_session_index, $current_session_index))) AS decayed_twu,
     se.twem * EXP(-$stability_decay_rate * MAX(0, $current_session_index - COALESCE(se.last_twu_session_index, $current_session_index))) AS decayed_twem
-  FROM state_entries se
-  WHERE se.invalid_at IS NULL
+  FROM ${source} se
+  WHERE ${validity}
     AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
 ),
 stability_base AS (
@@ -187,9 +191,9 @@ stability_base AS (
         END
       )
     )) AS stability
-  FROM state_entries se
+  FROM ${source} se
   JOIN utility_decay ud ON ud.id = se.id
-  WHERE se.invalid_at IS NULL
+  WHERE ${validity}
     AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
 ),
 stability_calc AS (

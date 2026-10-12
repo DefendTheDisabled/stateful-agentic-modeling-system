@@ -894,9 +894,9 @@ describe('CP-stm-078: retrieval carriers are local; remote homes keep their colu
     expect([...hybrid.entries()]).toEqual([
       [`${LOCAL_PROJECT_ID}:54`, { epistemic_status: 'verified', invalid_at: null }],
     ]);
-    // The tool output is unchanged: no delivery fields on the results.
+    // C5 adds the row's status; CP-078's separate delivery map and carrier mechanism are unchanged.
     for (const r of found.results) {
-      expect(Object.keys(r)).not.toContain('epistemic_status');
+      expect(r.epistemic_status).toBe(r.project_id === 'local-project' ? 'verified' : 'asserted');
       expect(Object.keys(r)).not.toContain('invalid_at');
     }
 
