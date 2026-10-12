@@ -20,7 +20,6 @@ import { existsSync, mkdirSync, readdirSync, unlinkSync, statSync, renameSync, c
 import { join } from 'node:path';
 import * as zlib from 'node:zlib';
 import { samsDebug } from '../core/debug.js';
-import { ENTRY_TYPES } from '../types.js';
 import {
   BACKUP_SESSION_INTERVAL,
   BACKUP_MAX_AGE_DAYS,
@@ -29,8 +28,6 @@ import {
   BACKUP_BROTLI_QUALITY,
   BACKUP_BROTLI_MAX_SIZE,
 } from '../constants.js';
-
-const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -237,15 +234,16 @@ export async function performBackup(
           samsDebug.warn('backup', 'Failed to load sqlite-vec on backup connection (non-fatal)', {
             error: err instanceof Error ? err.message : String(err),
           });
-          // If vec unavailable, vec0 tables don't exist (per §3.9)
+          // A load/drop failure can retain vec0 tables. The copy-only status reset below
+          // still marks every row pending; retained vectors never justify false completion.
         }
       }
 
       // CP-063 §13.1a (I): clear per-vector attribution from the BACKUP copy.
       //
       // This backup deliberately discards regenerable vectors — the three vec0 tables above,
-      // and `project_files` / `session_message_embeddings` below — and resets current state
-      // entries of active types to `pending`. Those current entries and regenerated indexes
+      // and `project_files` / `session_message_embeddings` below — and resets every state
+      // entry to `pending`. Only current active-type entries and regenerated indexes
       // can be RE-EMBEDDED after restore by the serving binding; archived entry vectors are
       // not automatically restored. File and session rowids are reallocated
       // from scratch. Attribution rows carried into the backup would survive that and be read
@@ -269,10 +267,12 @@ export async function performBackup(
       backupDb.exec('DROP TABLE IF EXISTS project_files');
       backupDb.exec('DROP TABLE IF EXISTS project_files_fts');
 
-      // Reset only current active-type entries; retired/invalidated statuses remain untouched.
+      // Vector tables are dropped wholesale on the normal path: no retained entry may claim
+      // completion without its vector. Reset every non-pending row in the copy, regardless of
+      // type or validity. Drain, reconcile and Task 5 still select only current active types.
+      // If vec0 cleanup failed, pending rows with surviving vectors err in the benign direction.
       backupDb.exec(`UPDATE state_entries SET embedding_status = 'pending'
-        WHERE embedding_status != 'pending' AND invalid_at IS NULL
-          AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`);
+        WHERE embedding_status != 'pending'`);
 
       // VACUUM the backup to reclaim space from dropped tables (non-fatal if fails)
       try {

@@ -487,16 +487,20 @@ describe('CP-stm-082 T1/T2: resolved cross-project notification identity and non
     } finally { warn.mockRestore(); }
   });
 
-  test('a broken warning sink cannot turn a notification failure into a failed committed write', async () => {
-    const warn = spyOn(samsDebug, 'warn').mockImplementation(() => { throw new Error('broken debug sink'); });
-    try {
-      const routed = await routedWrite('cross-project', 'update', { targetBy: 'uuid', sourceIdentity: unregistered });
-      expect(physicalState(target, routed.entryId).vector).toEqual(await mockBytes(routed.content));
-      expect(notifications()).toEqual([]);
-      expect(lastEvents.some(e => e.sql === 'ROLLBACK')).toBe(false);
-      expect(warn).toHaveBeenCalled();
-    } finally { warn.mockRestore(); }
-  });
+  for (const operation of OPERATIONS) {
+    // Preserve the existing UPDATE identity while adding the other post-commit boundaries.
+    const name = 'a broken warning sink cannot turn a notification failure into a failed committed write';
+    test(operation === 'update' ? name : `${operation}: ${name}`, async () => {
+      const warn = spyOn(samsDebug, 'warn').mockImplementation(() => { throw new Error('broken debug sink'); });
+      try {
+        const routed = await routedWrite('cross-project', operation, { targetBy: 'uuid', sourceIdentity: unregistered });
+        expect(physicalState(target, routed.entryId).vector).toEqual(await mockBytes(routed.content));
+        expect(notifications()).toEqual([]);
+        expect(lastEvents.some(e => e.sql === 'ROLLBACK')).toBe(false);
+        expect(warn).toHaveBeenCalledTimes(1);
+      } finally { warn.mockRestore(); }
+    });
+  }
 
   test('REINFORCE and a version conflict add no notification beyond the original CREATE', async () => {
     const routed = await routedWrite('cross-project', 'write', { targetBy: 'uuid' });

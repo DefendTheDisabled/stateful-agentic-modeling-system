@@ -567,9 +567,12 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // separate. No hook, message part or cognitive payload is added; T12 exercises that
     // boundary. Previous pin 8839fc4a…; the full-suite guard correctly required this deliberate
     // companion update rather than treating the authorized housekeeping edit as silent.
+    // CP-stm-082 audit C1/C2 restores the file's baseline CRLF bytes and skips repeated
+    // authority reads after that promise exists. The message-part boundary is unchanged.
+    // Previous pin 48557760…; the new raw-byte pin includes both authorized corrections.
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('4855776049bd366497fe05c3fd8f60fb6b833fc52c49c70a3bc24308589d0d31');
+      .toBe('f4e52693b7aea410a131004c9010514b56d835d670ae8dbc9120fc07cbcd1b84');
   });
 
   test('the registered hook set is frozen - none added', () => {

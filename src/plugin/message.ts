@@ -1025,7 +1025,8 @@ export class MessageHandler {
   /** Maintenance only: no selection, history, activation, startup backup or completion flag. */
   private async runExcludedStartupMaintenance(context: SessionContext): Promise<void> {
     try {
-      if (!hasAdoptedLifecycleAuthority(readMigrationStatus(this.deps.db))) return;
+      // Once a run exists, later excluded turns await it without re-reading authority.
+      if (!context.samsStartupMaintenance && !hasAdoptedLifecycleAuthority(readMigrationStatus(this.deps.db))) return;
       await this.awaitStartupMaintenance(context);
     } catch (err) {
       samsDebug.warn('message', 'Excluded-session maintenance failed (non-fatal)', {

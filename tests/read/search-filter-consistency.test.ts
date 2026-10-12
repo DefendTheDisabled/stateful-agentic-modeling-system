@@ -128,10 +128,12 @@ describe('CP-stm-082 metadata filter contract', () => {
       seedProjectMeta(db);
       const values = [
         '["alpha","beta"]', '["alpha","alpha","beta"]', '["alpha"]', '["Alpha","beta"]',
-        null, '{broken', '"alpha"', '{"alpha":"beta"}', "['alpha','beta']", '[7]', '["7","7"]',
+        null, '{broken', '"alpha"', '{"k":"alpha"}', "['alpha','beta']", '[7]', '["7","7"]',
       ];
       values.forEach((tags, i) => add(db, `tags-${i}`, { tags }));
       await assertSqlRuntimeAgreement(db, { tags: ['alpha', 'beta', 'alpha'] }, ['tags-0', 'tags-1']);
+      // A one-tag request makes the scalar/object decoys decisive for json_type='array'.
+      await assertSqlRuntimeAgreement(db, { tags: ['alpha'] }, ['tags-0', 'tags-1', 'tags-2']);
       await assertSqlRuntimeAgreement(db, { tags: ['7', '7'] }, ['tags-10']);
       await assertSqlRuntimeAgreement(db, { tags: [] }, values.map((_, i) => `tags-${i}`));
     } finally { cleanupDb(db); }

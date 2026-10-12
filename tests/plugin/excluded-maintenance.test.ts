@@ -57,10 +57,18 @@ for (const hook of ['transform', 'admission'] as const) {
     const output = { messages: [message()] };
     const admitted = admission();
     const before = structuredClone(hook === 'transform' ? output : admitted);
-    for (let i = 0; i < 2; i++) {
+    const reads = spyOn(db, 'query');
+    const statusReads = () => reads.mock.calls.filter(([sql]: unknown[]) =>
+      typeof sql === 'string' && sql.includes("key = 'migration_status'")).length;
+    try {
       if (hook === 'transform') await handler.handleTransform({}, output);
       else await handler.handleChatMessage({ sessionID: sid }, admitted);
-    }
+      const firstReads = statusReads();
+      expect(firstReads).toBeGreaterThan(0); // Positive control: the first call earns authority.
+      if (hook === 'transform') await handler.handleTransform({}, output);
+      else await handler.handleChatMessage({ sessionID: sid }, admitted);
+      expect(statusReads()).toBe(firstReads); // Existing promise skips later authority reads.
+    } finally { reads.mockRestore(); }
     expect(manager.getSession(sid)!.session_index).toBe(20);
     expect(meta('last_maintenance_session_index')).toBe('20');
     expect(stamps()).toBe(1);

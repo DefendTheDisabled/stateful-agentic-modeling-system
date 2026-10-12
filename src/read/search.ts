@@ -779,9 +779,10 @@ function vec0Search(
     try {
       // Preserve the trace population, independent of geometry and trace enablement.
       // A count failure must not disable a working semantic arm.
+      // CROSS JOIN keeps vec0 as the outer scan, not one vec0 lookup per invalidated row.
       const count = db.query<{ count: number }, []>(
         `SELECT COUNT(*) AS count FROM vec_state_entries vse
-         JOIN state_entries se ON se.id = vse.rowid
+         CROSS JOIN state_entries se ON se.id = vse.rowid
          WHERE se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST}) AND se.invalid_at IS NOT NULL`
       ).get();
       if (!count) throw new Error('Vector exclusion diagnostic unavailable');
