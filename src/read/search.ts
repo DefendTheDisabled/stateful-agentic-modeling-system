@@ -108,6 +108,7 @@ interface FusionCandidate {
   modified_at: string;
   subject_type: string | null;
   subject_id: string | null;
+  actor_id: string | null;
   negative_feedback_count: number;
   current_retrieval_strength: number;
   estimated_tokens: number | null;
@@ -157,6 +158,7 @@ export interface SearchTraceCandidate {
   triggers: string | null;
   subject_type: string | null;
   subject_id: string | null;
+  actor_id: string | null;
   modified_at: string;
   source: Array<'keyword' | 'vector' | 'importance' | 'trigger'>;
   has_vector: boolean | null;
@@ -489,6 +491,7 @@ export async function hybridSearch(
       modified_at: entry.modified_at,
       subject_type: applied.subject_type,
       subject_id: applied.subject_id,
+      actor_id: applied.actor_id,
       negative_feedback_count: entry.negative_feedback_count,
       current_retrieval_strength: impData?.score ?? 0,
       estimated_tokens: entry.estimated_tokens,
@@ -567,7 +570,7 @@ export async function hybridSearch(
         epistemic_status: c.epistemic_status,
         confidence: c.confidence,
         section: c.section, tags: c.tags, triggers: c.triggers,
-        subject_type: c.subject_type, subject_id: c.subject_id,
+        subject_type: c.subject_type, subject_id: c.subject_id, actor_id: c.actor_id,
         modified_at: c.modified_at,
         source: [
           ...(c.fts_rank !== null ? ['keyword' as const] : []),

@@ -28,9 +28,11 @@ interface HistoryRow {
   new_value: string;
   created_at: string;
 }
-// Intersection of the ordinary update writer's journals and search's causal reads. The writer
-// also journals title/content (the latest-index residual), plus fields not used by search.
-export const SEARCH_PROJECTED_FIELDS = ['confidence', 'epistemic_status', 'type', 'section', 'tags', 'triggers', 'subject_type', 'subject_id'] as const;
+// Intersection of governed writers' journals and search's causal reads. Ordinary updates
+// journal title/content too (the latest-index residual); maintenance journals actor_id.
+export const SEARCH_PROJECTED_FIELDS = ['confidence', 'epistemic_status', 'type', 'section', 'tags', 'triggers', 'subject_type', 'subject_id', 'actor_id'] as const;
+// actor_id is not in the ordinary update writer's JSON-null codec: maintenance records its
+// old SQL NULL as SQL NULL, and a literal actor string 'null' must remain text.
 const NULLABLE_PROJECTED_FIELDS = new Set(['section', 'tags', 'triggers', 'subject_type', 'subject_id']);
 export interface SearchProjection extends Omit<ReplayRow, 'confidence' | 'epistemic_status' | 'type'> {
   confidence: number | null;
