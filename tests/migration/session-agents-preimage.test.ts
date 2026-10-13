@@ -29,7 +29,7 @@ function run(
   args: string[],
   env?: NodeJS.ProcessEnv,
 ): { status: number; stdout: string; stderr: string } {
-  const r = spawnSync(process.execPath, ['run', SCRIPT, ...args], {
+  const r = spawnSync(process.execPath, ['--no-env-file', 'run', SCRIPT, ...args], {
     encoding: 'utf8',
     ...(env ? { env } : {}),
   });
