@@ -739,9 +739,17 @@ describe('CP-050 threading static-check', () => {
   });
 
   test('feedback.ts remote recursion stays config-free (FROZEN federation boundary)', () => {
-    expect(read('read/feedback.ts')).toMatch(
-      /rateRetrieval\(remoteDb,\s*\{\s*\.\.\.input,\s*entry_id:\s*canonicalEntryId\s*\},\s*sessionContext,\s*null\)/,
-    );
+    // CP-stm-084 H1 keeps the public five-argument API, but the remote call uses
+    // a private explicit clock. Its fifth argument must still omit local config.
+    const remoteCall = /rateRetrievalCore\(remoteDb,\s*\{\s*\.\.\.input,\s*entry_id:\s*canonicalEntryId\s*\},\s*sessionContext,\s*null,\s*undefined,\s*readSessionCounter\(remoteDb\)\)/;
+    const source = read('read/feedback.ts');
+    const call = source.match(remoteCall)?.[0];
+    expect(call).toBeTruthy();
+    expect(source).toMatch(remoteCall);
+    // Same-path confusables: origin config or a caller clock must not satisfy
+    // the target-default/target-clock boundary merely by calling the core.
+    expect(call!.replace(/\bundefined\b/, 'config')).not.toMatch(remoteCall);
+    expect(call!.replace('readSessionCounter(remoteDb)', 'sessionContext?.session_index')).not.toMatch(remoteCall);
   });
 
   test('CP-056: update/supersede Zod and MCP schemas expose the same reclassification params', () => {

@@ -12,15 +12,34 @@ function readParent(...parts: string[]): string {
   return readFileSync(join(STATE_MODEL_ROOT, ...parts), 'utf8');
 }
 
+// Accept the canonical form and only the director-approved paired provisional
+// annotation; an arbitrary suffix must not bypass version/cleanup acceptance.
+const SPEC_TITLE_VERSION = /^# SPEC-SAMS v(\d+\.\d+\.\d+) — Stateful Agentic Modeling System( \(provisional: number assigned at canonical merge\))?\r?$/m;
+const SPEC_FIELD_VERSION = /^\*\*Version\*\*: (\d+\.\d+\.\d+)( — provisional; number assigned at canonical merge)?\r?$/m;
+function consistentSpecVersion(text: string): string | undefined {
+  const title = text.match(SPEC_TITLE_VERSION), field = text.match(SPEC_FIELD_VERSION);
+  if (!title || !field || title[1] !== field[1] || Boolean(title[2]) !== Boolean(field[2])) return undefined;
+  return title[1];
+}
+
 describe('CP-060 post-success documentary and SPEC acceptance', () => {
   test('current SPEC preserves exact structured success and records active-skill cleanup', () => {
     const spec = readParent('Artifacts_Agents', 'SPEC-SAMS.md');
     const changelog = readParent('Artifacts_Agents', 'SPEC-SAMS-changelog.md');
 
-    const titleVersion = spec.match(/^# SPEC-SAMS v(\d+\.\d+\.\d+) — Stateful Agentic Modeling System\r?$/m)?.[1];
-    const fieldVersion = spec.match(/^\*\*Version\*\*: (\d+\.\d+\.\d+)\r?$/m)?.[1];
+    const titleVersion = spec.match(SPEC_TITLE_VERSION)?.[1];
+    const fieldVersion = spec.match(SPEC_FIELD_VERSION)?.[1];
     expect(titleVersion).toBeTruthy();
     expect(fieldVersion).toBe(titleVersion);
+    expect(consistentSpecVersion(spec)).toBe(titleVersion);
+
+    const canonicalHeader = '# SPEC-SAMS v0.21.83 — Stateful Agentic Modeling System\n**Version**: 0.21.83\n';
+    const provisionalHeader = '# SPEC-SAMS v0.21.83 — Stateful Agentic Modeling System (provisional: number assigned at canonical merge)\n**Version**: 0.21.83 — provisional; number assigned at canonical merge\n';
+    expect(consistentSpecVersion(canonicalHeader)).toBe('0.21.83');
+    expect(consistentSpecVersion(provisionalHeader)).toBe('0.21.83');
+    expect(consistentSpecVersion(provisionalHeader.replace('number assigned at canonical merge', 'unassigned'))).toBeUndefined();
+    expect(consistentSpecVersion(provisionalHeader.replace('**Version**: 0.21.83', '**Version**: 0.21.82'))).toBeUndefined();
+    expect(consistentSpecVersion(provisionalHeader.replace(' — provisional; number assigned at canonical merge', ''))).toBeUndefined();
 
     const [major, minor, patch] = titleVersion!.split('.').map(Number);
     const atLeastCleanupThreshold = major > 0
