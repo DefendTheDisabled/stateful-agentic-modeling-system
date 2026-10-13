@@ -28,12 +28,15 @@ import { requireEntryId } from '../read/tools.js';
 import { checkAUDN, type AUDNDecision } from './audn.js';
 import { porterStem } from '../utils/porter.js';
 import { samsDebug } from '../core/debug.js';
+import { readSessionCounter } from '../core/session-clock.js';
 
 interface WritePipelineOptions {
   /** System-generated only after writeEntry has resolved a genuine target route. */
   crossProjectRouting?: {
     sourceProjectId?: string;
     sourceExecutorSessionId?: string;
+    sourceSessionIndex: number | null;
+    isForeignProject: boolean;
   };
 }
 
@@ -236,6 +239,9 @@ export async function processWritePipeline(
     if (crossProjectRouting.sourceExecutorSessionId) {
       metadata.source_executor_session_id = crossProjectRouting.sourceExecutorSessionId;
     }
+    if (crossProjectRouting.sourceSessionIndex !== null) {
+      metadata.source_session_index = crossProjectRouting.sourceSessionIndex;
+    }
     metadata.cross_project = true;
   }
 
@@ -263,8 +269,11 @@ export async function processWritePipeline(
       ?? 'unknown';
     const entryId = `${projectIdentity}:${newSeq}`;
 
-    // Get session_index from session context or project_meta
-    const sessionIndex = sessionContext?.session_index ?? null;
+    // Foreign writes observe the target clock inside this transaction. Local and
+    // self-targeted writes retain the caller's number, including resumed sessions.
+    const sessionIndex = crossProjectRouting?.isForeignProject
+      ? readSessionCounter(db)
+      : crossProjectRouting ? crossProjectRouting.sourceSessionIndex : sessionContext?.session_index ?? null;
 
     // INSERT into state_entries
     const insertStmt = db.prepare(

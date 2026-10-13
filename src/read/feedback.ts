@@ -37,6 +37,7 @@ import { resolveActiveStateEndpoint, requireEntryId } from './tools.js';
 // CP-070 B-04: a rating is a semantic mutation boundary (utility, feedback, coactivation,
 // counters), so its target must be an active row before ANY side effect.
 import { isActiveEntryType } from '../types.js';
+import { readSessionCounter } from '../core/session-clock.js';
 
 /** Reject a physically-retained inactive rating target before any side effect. */
 function assertActiveRatingTarget(rawType: string, entryId: string): void {
@@ -93,9 +94,19 @@ export function rateRetrieval(
   input: RateRetrievalInput,
   sessionContext?: SessionContext | null,
   federationDb?: Database | null,
-  config?: SamsConfig, // CP-050: trailing optional decay authority. MUST stay LAST — the
-  // remote recursion rateRemoteRetrieval → rateRetrieval(remoteDb, input, sessionContext,
-  // null) passes 4 args (no config), the federation carve-out boundary (FROZEN).
+  config?: SamsConfig, // CP-050: trailing optional local decay authority stays LAST.
+): RateRetrievalOutput {
+  return rateRetrievalCore(db, input, sessionContext, federationDb, config);
+}
+
+/** Undefined uses the caller clock; explicit null is an unknown target clock. */
+function rateRetrievalCore(
+  db: Database,
+  input: RateRetrievalInput,
+  sessionContext?: SessionContext | null,
+  federationDb?: Database | null,
+  config?: SamsConfig,
+  ratingClock?: number | null,
 ): RateRetrievalOutput {
   // Validate input
   if (input.useful_score < 0 || input.useful_score > 1) {
@@ -148,14 +159,15 @@ export function rateRetrieval(
   assertActiveRatingTarget(entry.type, input.entry_id);
 
   // CP-050: local rating uses the threaded in-memory config (DD-L3). The remote recursion
-  // (rateRemoteRetrieval → rateRetrieval(remoteDb, …, null)) passes no config, so a remote
+  // (rateRemoteRetrieval → rateRetrievalCore) passes no config, so a remote
   // rating reads the remote DB's snapshot → legacy project_meta → constants.
   const decayConfig = getDecayConfig(db, config);
 
   const storageStrengthBefore = entry.storage_strength;
   const accessUtilitySumBefore = entry.access_utility_sum;
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-  const currentSessionIndex = sessionContext?.session_index ?? null;
+  const currentSessionIndex = ratingClock === undefined
+    ? sessionContext?.session_index ?? null : ratingClock;
 
   let storageStrengthAfter = storageStrengthBefore;
   let accessUtilitySumAfter = accessUtilitySumBefore;
@@ -420,8 +432,10 @@ function rateRemoteRetrieval(
   try {
     remoteDb.exec('PRAGMA busy_timeout = 2000');
     remoteDb.exec('PRAGMA journal_mode = WAL');
-    // Execute rating on remote DB — no federation routing (prevents recursion)
-    return rateRetrieval(remoteDb, { ...input, entry_id: canonicalEntryId }, sessionContext, null);
+    // Target clock is independent of attribution/context; omit local decay config
+    // and federation routing, preserving the CP-050 remote-authority boundary.
+    return rateRetrievalCore(remoteDb, { ...input, entry_id: canonicalEntryId }, sessionContext,
+      null, undefined, readSessionCounter(remoteDb));
   } finally {
     remoteDb.close();
   }

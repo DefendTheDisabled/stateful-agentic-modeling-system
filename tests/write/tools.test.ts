@@ -264,6 +264,8 @@ describe('writeEntry', () => {
       skip_audn: true,
       _crossProjectMetadata: {
         source_project_id: 'spoofed-project',
+        source_executor_session_id: 'spoofed-session',
+        source_session_index: 999,
         cross_project: true,
         injected: 'spoofed',
         migration_source: { file_path: 'malformed-hidden-provenance.md' },
@@ -329,6 +331,7 @@ describe('writeEntry', () => {
         _crossProjectMetadata: {
           source_project_id: 'spoofed-project',
           source_executor_session_id: 'spoofed-session',
+          source_session_index: 999,
           cross_project: false,
           injected: 'spoofed',
         },
@@ -352,6 +355,7 @@ describe('writeEntry', () => {
         expect(metadata.migration_source).toEqual(VALID_MIGRATION_SOURCE);
         expect(metadata.source_project_id).toBe('source-project');
         expect(metadata.source_executor_session_id).toBe('ses_cp065_executor');
+        expect(metadata.source_session_index).toBe(testSessionContext().session_index);
         expect(metadata.cross_project).toBe(true);
         expect(metadata.injected).toBeUndefined();
       } finally {

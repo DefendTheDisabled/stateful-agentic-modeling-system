@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Associate-GPT 2026-10-12T17:00-05:00 — CP-stm-084: exact IDs, read-only SQL contracts and deliberate merges
+Edited by: Associate-GPT 2026-10-13T06:52-05:00 — CP-stm-084 H1: target-project creation clock
 
 ## Purpose
 
@@ -48,7 +48,7 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | `valid_at` / `invalid_at` / `expired_at` | TEXT | Bi-temporal model. Current state: `invalid_at IS NULL` |
 | `actor_type` | TEXT | `agent`, `user`, `icm`, `system` |
 | `actor_id` | TEXT | Author identity |
-| `created_session_index` | INTEGER | Session index when created |
+| `created_session_index` | INTEGER | This project's session index at creation; a write from another project records this project's current count |
 | `last_useful_accessed_session_index` | INTEGER | Session index of last useful access |
 | `compact_summary` | TEXT | Pre-computed short summary for Tier 1 fallback |
 

@@ -876,6 +876,7 @@ describe('CP-065 migration provenance preservation', () => {
       _crossProjectMetadata: {
         source_project_id: 'spoofed-project',
         source_executor_session_id: 'spoofed-session',
+        source_session_index: 999,
         cross_project: true,
         migration_source: { file_path: 'malformed-hidden.md' },
         arbitrary: 'spoofed',

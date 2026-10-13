@@ -528,7 +528,8 @@ describe('getMaintenanceCandidates', () => {
   test('usage-derived stale, promotion and demotion classes are absent', async () => {
     seedEntryForMaintenance({ entry_id: 'old-low-utility', access_utility_sum: 0.2, created_session_index: 5 });
     const candidates = await getMaintenanceCandidates(db);
-    expect(Object.keys(candidates).sort()).toEqual(['awaiting_summary','oversized','identical_content','fragment_cluster','high_merge_generation'].sort());
+    expect(Object.keys(candidates).sort()).toEqual(['awaiting_summary','oversized','long_by_design','identical_content','fragment_cluster','high_merge_generation'].sort());
+    expect(candidates.long_by_design).toBe(0);
   });
 
   describe('fragment clusters', () => {
@@ -621,7 +622,10 @@ describe('getMaintenanceCandidates', () => {
   describe('empty database', () => {
     test('returns five zero-count classes with no entries', async () => {
       const candidates = await getMaintenanceCandidates(db);
-      for (const result of Object.values(candidates)) expect(result).toEqual({ count: 0, items: [] });
+      const recommendationClasses = [candidates.awaiting_summary, candidates.oversized,
+        candidates.identical_content, candidates.fragment_cluster, candidates.high_merge_generation];
+      for (const result of recommendationClasses) expect(result).toEqual({ count: 0, items: [] });
+      expect(candidates.long_by_design).toBe(0);
     });
   });
 
@@ -670,8 +674,11 @@ describe('getMaintenanceCandidates', () => {
 
       db.run("UPDATE state_entries SET estimated_tokens=3000 WHERE entry_id='active-promotion-control'");
       const candidates = await getMaintenanceCandidates(db);
-      const allIds = Object.values(candidates).flatMap(result => 'items' in result
+      const recommendationClasses = [candidates.awaiting_summary, candidates.oversized,
+        candidates.identical_content, candidates.fragment_cluster, candidates.high_merge_generation];
+      const allIds = recommendationClasses.flatMap(result => 'items' in result
         ? result.items.flatMap((item: any) => item.entry_ids ?? [item.entry_id]) : []);
+      expect(candidates.long_by_design).toBe(0);
       expect(allIds.some(id => id.startsWith('retired-candidate-'))).toBe(false);
       if ('error' in candidates.fragment_cluster || 'error' in candidates.oversized) throw new Error('Candidate query failed');
       expect(candidates.fragment_cluster.items.some(candidate => candidate.subject_id === 'retired-fragment-subject')).toBe(false);

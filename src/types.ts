@@ -1312,7 +1312,8 @@ export interface StateReplacementInfo {
 export interface StatusInput { projects?: string[] }
 export interface ProjectStatusReport {
   identity: { name: string; uuid: string | null; path: string; registry_match: unknown };
-  state_entries: { by_embedding_status: Record<string, number>; complete_without_vector: number | 'unknown'; vector_error?: string };
+  state_entries: { by_embedding_status: Record<string, number>; complete_without_vector: number | 'unknown'; vector_error?: string;
+    session_numbers_ahead: number | 'unknown'; session_numbers_error?: string };
   maintenance: Record<string, unknown> | 'no record';
   session_index: { session_embedding_cursor: string | null; session_reconciliation_cursor: string | null; by_embedding_status: Record<string, number> };
   notifications: Record<string, unknown>;
@@ -1327,6 +1328,7 @@ export interface CurationEntry { entry_id: string; title: string | null; estimat
 export interface CurationReport {
   awaiting_summary: CandidateClassReport<CurationEntry>;
   oversized: CandidateClassReport<CurationEntry>;
+  long_by_design: number | { error: string };
   identical_content: CandidateClassReport<{ content_hash: string; member_count: number; entry_ids: string[] }>;
   fragment_cluster: CandidateClassReport<{ subject_type: string; subject_id: string | null; member_count: number; avg_tokens: number; entry_ids: string[] }>;
   high_merge_generation: CandidateClassReport<{ entry_id: string; title: string | null; merge_generation: number }>;

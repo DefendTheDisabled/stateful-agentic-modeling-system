@@ -1,5 +1,5 @@
 # Working-Model Curation — State-Manager Extended Protocol
-Edited by: Associate-GPT 2026-10-12T17:00-05:00 — CP-stm-084: successor fields and creation-time summary contract
+Edited by: Associate-GPT 2026-10-13T06:52-05:00 — CP-stm-084 F4: designed-length triage boundary
 
 ## Purpose
 
@@ -10,6 +10,8 @@ This reference is loaded by state-manager for all working_model operations. It p
 ## Pre-Decomposition Triage
 
 Before applying the 6-Step Decomposition Protocol to an existing entry, triage its content against the current state ecosystem. This prevents creating entries that duplicate existing focused coverage.
+
+Exact sections `project-identity`, `project-status`, `rules-in-force` and `project-map` are long by design: `sams_status` counts their entries above 2000 tokens separately, without listing them as oversized. Length alone is not a decomposition cue for those sections; other curation classes still apply. Backbone working models have no section-based exemption.
 
 ### Step A: Coverage Inventory
 
@@ -54,7 +56,7 @@ Apply the 6-Step Decomposition Protocol (below) only to content classified as "c
 
 ## 6-Step Decomposition Protocol
 
-When encountering oversized working_model entries (>2000 tokens) or accumulator anti-patterns, apply this workflow:
+When encountering ordinary oversized working_model entries (>2000 tokens) or accumulator anti-patterns, apply this workflow:
 
 ### Step 1: Topic Identification
 
@@ -131,7 +133,7 @@ During routine maintenance or when processing state-update requests, watch for t
 **Action**: Review subject assignments. Sub-topics should have their own `subject_id` with the parent topic as a shared tag. Example: instead of 10 entries with `subject_id: "scoring"`, use `subject_id: "content-gate"`, `subject_id: "retrieval-strength"`, etc., all tagged `["scoring-pipeline"]`.
 
 ### Monolith Entries
-**Signal**: Entries exceeding 2000 tokens, especially `working_model` type.
+**Signal**: Ordinary entries exceeding 2000 tokens, especially `working_model` type; the exact long-by-design sections above are not flagged for length alone.
 
 **Action**: Apply the 6-step decomposition. If the entry truly captures one coherent concept at 2000+ tokens, it may be acceptable — but verify by checking whether the concept has internal boundaries.
 

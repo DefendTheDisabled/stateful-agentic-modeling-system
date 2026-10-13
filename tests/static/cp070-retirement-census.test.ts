@@ -583,7 +583,7 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
   },
   'src/read/status.ts': {
     classification: 'guarded', purpose: 'read-only current active-type integrity counts and shared structural curation',
-    anchors: ['ENTRY_TYPES', 'STATE_ENTRY_MISSING_VECTOR_SQL', 'getMaintenanceCandidates'],
+    anchors: ['ENTRY_TYPES', 'STATE_ENTRY_MISSING_VECTOR_SQL', 'getMaintenanceCandidates', 'readSessionCounter'],
   },
   'src/scoring/cte.ts': {
     classification: 'guarded', purpose: 'active-set predicates in injection and search candidate CTEs',
@@ -672,6 +672,10 @@ const CP084_ACTIVE_CURRENT_PREDICATES: Readonly<Record<string, readonly SourcePr
       name: 'curation is the shared helper report',
       pattern: /curation: await getMaintenanceCandidates\(db\)/u,
     },
+    {
+      name: 'session-number count is current active-type and counts rows across all three coordinates',
+      pattern: /SELECT COUNT\(\*\) AS count FROM state_entries\s+WHERE invalid_at IS NULL AND type IN \(\$\{active\}\)\s+AND \(created_session_index > \? OR last_useful_accessed_session_index > \? OR last_twu_session_index > \?\)/u,
+    },
   ],
   'src/lifecycle/state-entry-backfill.ts': [
     {
@@ -693,6 +697,14 @@ const CP084_ACTIVE_CURRENT_PREDICATES: Readonly<Record<string, readonly SourcePr
     {
       name: 'awaiting_summary uses the shared pending predicate with active-type binds',
       pattern: /awaiting_summary: report\(`SELECT entry_id, title, estimated_tokens FROM state_entries WHERE \$\{PENDING_SUMMARY_WHERE\}`,\s*'estimated_tokens DESC, entry_id ASC', \[\.\.\.ENTRY_TYPES\]\)/u,
+    },
+    {
+      name: 'long-by-design count uses the current active-type structural predicate',
+      pattern: /longByDesign = db\.query<\{ count: number \}, \[\]>\(`SELECT COUNT\(\*\) AS count FROM state_entries\s+WHERE \$\{current\} AND estimated_tokens > \$\{OVERSIZED_ENTRY_TOKENS\} AND section IN \(\$\{longByDesignSections\}\)/u,
+    },
+    {
+      name: 'ordinary oversized rows use the current active-type structural predicate including NULL sections',
+      pattern: /oversized: report\(`SELECT entry_id, title, estimated_tokens FROM state_entries WHERE \$\{current\} AND estimated_tokens > \$\{OVERSIZED_ENTRY_TOKENS\} AND \(section IS NULL OR section NOT IN \(\$\{longByDesignSections\}\)\)/u,
     },
   ],
   'src/plugin/system-instructions.ts': [
@@ -777,6 +789,13 @@ const CP084_PREDICATE_MUTANTS: readonly PredicateMutant[] = [
     to: 'curation: {}',
   },
   {
+    path: 'src/read/status.ts',
+    target: 'session-number count is current active-type and counts rows across all three coordinates',
+    from: 'AND (created_session_index > ? OR last_useful_accessed_session_index > ? OR last_twu_session_index > ?)',
+    to: 'AND (created_session_index > ? OR last_useful_accessed_session_index > ?)',
+    decoy: '\n// OR last_twu_session_index > ?\n',
+  },
+  {
     path: 'src/lifecycle/state-entry-backfill.ts',
     target: 'vector-hole predicate is current, active-type and physical',
     from: /`invalid_at IS NULL\s+AND type IN/u,
@@ -805,6 +824,18 @@ const CP084_PREDICATE_MUTANTS: readonly PredicateMutant[] = [
     target: 'awaiting_summary uses the shared pending predicate with active-type binds',
     from: '\'estimated_tokens DESC, entry_id ASC\', [...ENTRY_TYPES])',
     to: '\'estimated_tokens DESC, entry_id ASC\', [])',
+  },
+  {
+    path: 'src/lifecycle/maintenance.ts',
+    target: 'long-by-design count uses the current active-type structural predicate',
+    from: 'WHERE ${current} AND estimated_tokens > ${OVERSIZED_ENTRY_TOKENS} AND section IN',
+    to: 'WHERE estimated_tokens > ${OVERSIZED_ENTRY_TOKENS} AND section IN',
+  },
+  {
+    path: 'src/lifecycle/maintenance.ts',
+    target: 'ordinary oversized rows use the current active-type structural predicate including NULL sections',
+    from: 'AND (section IS NULL OR section NOT IN (${longByDesignSections}))',
+    to: 'AND section NOT IN (${longByDesignSections})',
   },
   {
     path: 'src/plugin/system-instructions.ts',

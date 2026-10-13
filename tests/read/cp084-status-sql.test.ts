@@ -269,6 +269,177 @@ test('[PRESERVE G5 S-5] curation includes generation three but excludes exactly 
   expect(snapshot(db)).toBe(before);
 });
 
+test('[CHANGE T-H3] ahead counts each current active entry once across three coordinates and reports future maintenance', async () => {
+  meta(db, 'session_counter', '100'); meta(db, 'last_maintenance_session_index', '101');
+  meta(db, 'last_maintenance_result', JSON.stringify({ tasks_run: [], tasks_skipped: [], budget_exceeded: false }));
+  seed(db, 1, { created_session_index: 101 });
+  seed(db, 2, { last_useful_accessed_session_index: 101 });
+  seed(db, 3, { last_twu_session_index: 101 });
+  seed(db, 4, { created_session_index: 102, last_useful_accessed_session_index: 103, last_twu_session_index: 104 });
+  seed(db, 5, { created_session_index: 200, invalid_at: '2026-01-01' });
+  seed(db, 6, { last_twu_session_index: 200, type: 'context_consolidated' });
+  seed(db, 7, { created_session_index: 100, last_useful_accessed_session_index: 100, last_twu_session_index: 100 });
+  const before = snapshot(db), report = (await status()).projects[0];
+  expect(report.state_entries.session_numbers_ahead).toBe(4);
+  expect(report.anomalies).toContain("4 current entries carry a session number above this project's session count (100)");
+  expect(report.anomalies).toContain("The last maintenance record (session 101) is ahead of this project's session count (100)");
+  expect(report.maintenance.current_session_index).toBe(100); expect(report.maintenance.sessions_since).toBe(-1);
+  expect(snapshot(db)).toBe(before);
+});
+for (const counter of [undefined, '100.5', 'not-a-number', '-1', '']) {
+  test(`[CHANGE T-H3] unknown counter ${counter === undefined ? 'missing' : JSON.stringify(counter)} is not zero NaN or fractional`, async () => {
+    if (counter === undefined) db.run("DELETE FROM project_meta WHERE key='session_counter'");
+    else meta(db, 'session_counter', counter);
+    meta(db, 'last_maintenance_session_index', '110');
+    meta(db, 'last_maintenance_result', JSON.stringify({ tasks_run: [], tasks_skipped: [], budget_exceeded: false }));
+    seed(db, 1, { created_session_index: 200 });
+    const before = snapshot(db), report = (await status()).projects[0];
+    expect(report.state_entries.session_numbers_ahead).toBe('unknown');
+    expect(report.maintenance.current_session_index).toBeNull(); expect(report.maintenance.sessions_since).toBeNull();
+    expect(report.anomalies.filter((text: string) => text.includes("project's session count"))).toEqual([]);
+    expect(snapshot(db)).toBe(before);
+  });
+}
+test('[CHANGE T-H3] zero counter counts one but excludes equal zero and quarantined entries', async () => {
+  meta(db, 'session_counter', '0'); meta(db, 'last_maintenance_session_index', '0');
+  meta(db, 'last_maintenance_result', JSON.stringify({ tasks_run: [], tasks_skipped: [], budget_exceeded: false }));
+  seed(db, 1, { created_session_index: 1 }); seed(db, 2, { created_session_index: 0 });
+  seed(db, 3, { last_twu_session_index: 1, invalid_at: '2026-01-01' });
+  seed(db, 4, { last_useful_accessed_session_index: 1, type: 'context_consolidated' });
+  const before = snapshot(db), report = (await status()).projects[0];
+  expect(report.state_entries.session_numbers_ahead).toBe(1); expect(report.maintenance.current_session_index).toBe(0);
+  expect(report.maintenance.sessions_since).toBe(0);
+  expect(report.anomalies).toContain("1 current entries carry a session number above this project's session count (0)");
+  expect(snapshot(db)).toBe(before);
+});
+test('[CHANGE T-H3] unreadable session-coordinate count stays unknown with the actual error', async () => {
+  meta(db, 'session_counter', '100'); seed(db, 1, { created_session_index: 101 });
+  const before = snapshot(db), original = db.query.bind(db);
+  const query = spyOn(db, 'query').mockImplementation(((sql: string, ...args: any[]) => {
+    if (sql.includes('created_session_index > ?')) throw new Error('fixture session-coordinate query failed');
+    return (original as any)(sql, ...args);
+  }) as any);
+  try {
+    const report = (await status()).projects[0];
+    expect(report.state_entries.session_numbers_ahead).toBe('unknown');
+    expect(report.state_entries.session_numbers_error).toBe('fixture session-coordinate query failed');
+    expect(report.anomalies).toContain('Session-number count unreadable: fixture session-coordinate query failed');
+    expect(snapshot(db)).toBe(before);
+  } finally { query.mockRestore(); }
+});
+test('[CHANGE T-H3] each report reads the validated counter once for counts and maintenance', async () => {
+  meta(db, 'session_counter', '100'); meta(db, 'last_maintenance_session_index', '90');
+  meta(db, 'last_maintenance_result', JSON.stringify({ tasks_run: [], tasks_skipped: [], budget_exceeded: false }));
+  seed(db, 1, { created_session_index: 101 });
+  const original = db.query.bind(db); let reads = 0;
+  const query = spyOn(db, 'query').mockImplementation(((sql: string, ...args: any[]) => {
+    if (sql === "SELECT value FROM project_meta WHERE key = 'session_counter'") reads++;
+    return (original as any)(sql, ...args);
+  }) as any);
+  try {
+    const report = (await status()).projects[0];
+    expect(reads).toBe(1); expect(report.state_entries.session_numbers_ahead).toBe(1);
+    expect(report.maintenance.current_session_index).toBe(100); expect(report.maintenance.sessions_since).toBe(10);
+  } finally { query.mockRestore(); }
+});
+test('[PRESERVE T-H3] equal below unknown row coordinates and quarantined residue raise no ahead anomaly', async () => {
+  meta(db, 'session_counter', '100'); meta(db, 'last_maintenance_session_index', '100');
+  meta(db, 'last_maintenance_result', JSON.stringify({ tasks_run: [], tasks_skipped: [], budget_exceeded: false }));
+  seed(db, 1, { created_session_index: 100, last_useful_accessed_session_index: 90, last_twu_session_index: 100 });
+  seed(db, 2, { created_session_index: null, last_useful_accessed_session_index: null, last_twu_session_index: null });
+  seed(db, 3, { created_session_index: 101, invalid_at: '2026-01-01' });
+  seed(db, 4, { created_session_index: 101, type: 'context_consolidated' });
+  const before = snapshot(db), report = (await status()).projects[0];
+  expect(report.anomalies.filter((text: string) => text.includes("project's session count"))).toEqual([]);
+  expect(report.maintenance.sessions_since).toBe(0); expect(snapshot(db)).toBe(before);
+});
+
+// These literals intentionally do not import the new constant: baseline gates are behavioral.
+const designedSections = ['project-identity', 'project-status', 'rules-in-force', 'project-map'];
+test('[CHANGE T-F4-long] exact four long-by-design sections are count-only while ordinary NULL and near names stay oversized', async () => {
+  for (const [n, section] of designedSections.entries()) seed(db, n + 1, { section, estimated_tokens: 2001 });
+  const ordinarySections = [null, 'working-model/backbone', 'Project-status', 'project-status/extra', 'project-status ',
+    'project-identity-extra', 'rules-in-forces', 'project-mapping'];
+  const ordinary = ordinarySections.map((section, n) => seed(db, n + 10, { section, estimated_tokens: 2001 }));
+  for (const [n, section] of designedSections.entries()) {
+    seed(db, n + 30, { section, estimated_tokens: 2000 });
+    seed(db, n + 40, { section, estimated_tokens: 9000, invalid_at: '2026-01-01' });
+    seed(db, n + 50, { section, estimated_tokens: 9000, type: 'context_consolidated' });
+  }
+  const before = snapshot(db), report: any = await getMaintenanceCandidates(db);
+  expect(report.oversized.count).toBe(8); expect(report.oversized.items.map((row: any) => row.entry_id).sort()).toEqual(ordinary.sort());
+  expect(report.long_by_design).toBe(4); expect(JSON.stringify(report.long_by_design)).toBe('4');
+  expect((await status()).projects[0].curation.long_by_design).toBe(4); expect(snapshot(db)).toBe(before);
+});
+test('[CHANGE T-F4-long] long-by-design query failure reports error without listing any entry or hiding ordinary candidates', async () => {
+  seed(db, 1, { section: 'project-status', estimated_tokens: 3000 });
+  const ordinary = seed(db, 2, { section: null, estimated_tokens: 3000 }), before = snapshot(db), original = db.query.bind(db);
+  const query = spyOn(db, 'query').mockImplementation(((sql: string, ...args: any[]) => {
+    if (sql.includes('AND section IN (')) throw new Error('fixture long-by-design query failed');
+    return (original as any)(sql, ...args);
+  }) as any);
+  try {
+    const report: any = await getMaintenanceCandidates(db);
+    expect(report.long_by_design).toEqual({ error: 'fixture long-by-design query failed' });
+    expect(report.oversized.count).toBe(1); expect(report.oversized.items[0].entry_id).toBe(ordinary);
+    expect(report.identical_content).toEqual({ count: 0, items: [] }); expect(snapshot(db)).toBe(before);
+  } finally { query.mockRestore(); }
+});
+test('[PRESERVE T-F4-long] designed sections remain eligible for all non-length curation classes', async () => {
+  for (const [n, section] of designedSections.entries()) seed(db, n + 1, { section, estimated_tokens: 2100,
+    merge_generation: 3, metadata: '{"compact_summary_source":"extractive"}', content_hash: n < 2 ? 'same-curated-content' : null });
+  for (let n = 10; n < 15; n++) seed(db, n, { section: 'project-map', estimated_tokens: 100, subject_type: 'concept', subject_id: 'curated-fragments' });
+  const before = snapshot(db), report: any = await getMaintenanceCandidates(db);
+  expect(report.awaiting_summary.count).toBe(4); expect(report.high_merge_generation.count).toBe(4);
+  expect(report.identical_content.count).toBe(1); expect(report.identical_content.items[0].member_count).toBe(2);
+  expect(report.fragment_cluster.count).toBe(1); expect(report.fragment_cluster.items[0].member_count).toBe(5);
+  expect(snapshot(db)).toBe(before);
+});
+
+test('[CHANGE T-C2-registry] omitted selector preserves local report and exposes the unavailable registry reason', async () => {
+  seed(db, 1); const before = snapshot(db);
+  let reason = '';
+  try { resolveRegisteredReadProject(null, UUID); } catch (error) { reason = (error as Error).message; }
+  expect(reason.length).toBeGreaterThan(0);
+  const report = (await status()).projects[0];
+  expect(report.identity.registry_match).toBe('unavailable'); expect(report.state_entries.by_embedding_status).toEqual({ pending: 1 });
+  expect(report.anomalies).toContain(`Project registry observation unavailable: ${reason}`); expect(snapshot(db)).toBe(before);
+});
+test('[CHANGE T-C2-registry] omitted-selector registry query fault is nonfatal and retains its reason', async () => {
+  const fed = federationFixture(), own = fed.project('own-name', UUID), original = fed.fed.query.bind(fed.fed);
+  const before = snapshot(db), federationBefore = snapshot(fed.fed);
+  const query = spyOn(fed.fed, 'query').mockImplementation(((sql: string, ...args: any[]) => {
+    if (sql.includes('FROM projects')) throw new Error('fixture registry query failed');
+    return (original as any)(sql, ...args);
+  }) as any);
+  try {
+    const report = (await status({ federationDb: fed.fed })).projects[0];
+    expect(report.identity.registry_match).toBe('unavailable');
+    expect(report.anomalies).toContain('Project registry observation unavailable: fixture registry query failed');
+    expect(snapshot(db)).toBe(before); expect(snapshot(fed.fed)).toBe(federationBefore);
+  } finally { query.mockRestore(); own.db.close(); fed.close(); }
+});
+test('[PRESERVE T-C2-registry] explicit unavailable and inactive selectors do not fall back to the local report', async () => {
+  const without = (await status({}, [UUID])).projects[0];
+  expect(without.error).toBeDefined(); expect(without).not.toHaveProperty('identity');
+  const fed = federationFixture(), own = fed.project('own-name', UUID);
+  try {
+    fed.fed.run('UPDATE projects SET active=0 WHERE id=?', [UUID]);
+    const before = snapshot(db), federationBefore = snapshot(fed.fed);
+    const refused = (await status({ federationDb: fed.fed }, [UUID])).projects[0];
+    expect(refused.error).toBe(`Validation error on field 'project': Registered project is inactive: ${UUID}`); expect(refused).not.toHaveProperty('identity');
+    expect(snapshot(db)).toBe(before); expect(snapshot(fed.fed)).toBe(federationBefore);
+  } finally { own.db.close(); fed.close(); }
+});
+test('[PRESERVE T-C2-registry] active explicit registration reports a match without unavailable-registry anomaly', async () => {
+  const fed = federationFixture(), own = fed.project('own-name', UUID);
+  try {
+    const report = (await status({ federationDb: fed.fed }, [UUID])).projects[0];
+    expect(report.identity.registry_match.uuid).toBe(true);
+    expect(report.anomalies.filter((text: string) => text.includes('registry observation unavailable'))).toEqual([]);
+  } finally { own.db.close(); fed.close(); }
+});
+
 test('[CHANGE T-C2] cross-project SQL reads physical vectors and closes transient handles on success and execution failure', () => {
   const fed=federationFixture();const remote=fed.project('other',OTHER);const id=seed(remote.db,1,{entry_id:`${OTHER}:1`});vectorFor(remote.db,id);
   const closes=spyOn(Database.prototype,'close');

@@ -8,6 +8,7 @@ import { resolveRegisteredReadProject, openRegisteredReadDb, type RegisteredRead
 import { getMaintenanceCandidates } from '../lifecycle/maintenance.js';
 import { STATE_ENTRY_MISSING_VECTOR_SQL } from '../lifecycle/state-entry-backfill.js';
 import type { SessionPipelineState } from '../plugin/liveness.js';
+import { readSessionCounter } from '../core/session-clock.js';
 
 export interface StatusDeps {
   readDb: Database;
@@ -47,21 +48,22 @@ export async function getStatus(deps: StatusDeps, input: StatusInput): Promise<{
     try {
       const local = names.includes(selector) || (selector === 'local' && !names.length);
       let registration: RegisteredReadProject | undefined;
+      let registryError: string | undefined;
       if (local && input.projects === undefined) {
         // Omitted selectors report the already-open project even when registry observation
         // is unavailable. Explicit selectors still obey the exact active-registry contract.
         try { registration = resolveRegisteredReadProject(deps.federationDb, selector); }
-        catch { /* registry_match is reported unavailable, not silently claimed true */ }
+        catch (error) { registryError = message(error); }
       } else registration = resolveRegisteredReadProject(deps.federationDb, selector);
       const home = local ? deps.readDb : (remote = openRegisteredReadDb(registration!));
-      projects.push(await reportProject(home, deps, local, registration));
+      projects.push(await reportProject(home, deps, local, registration, registryError));
     } catch (error) { projects.push({ project: selector, error: message(error) }); }
     finally { remote?.close(); }
   }
   return { projects };
 }
 
-async function reportProject(db: Database, deps: StatusDeps, local: boolean, registry?: RegisteredReadProject): Promise<ProjectStatusReport> {
+async function reportProject(db: Database, deps: StatusDeps, local: boolean, registry?: RegisteredReadProject, registryError?: string): Promise<ProjectStatusReport> {
   const rows = db.query<{ key: string; value: string; modified_at: string }, []>('SELECT key, value, modified_at FROM project_meta').all();
   const meta = new Map(rows.map(row => [row.key, row]));
   const value = (key: string) => meta.get(key)?.value ?? null;
@@ -69,6 +71,7 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
   const name = value('project_name') ?? value('project_id') ?? registry?.name ?? 'local';
   const path = local ? deps.projectPath : registry!.path;
   const anomalies: string[] = [];
+  if (registryError) anomalies.push(`Project registry observation unavailable: ${registryError}`);
   if (registry && registry.id !== uuid) anomalies.push(`Project identity mismatch: registry ${registry.id}, opened ${uuid ?? 'missing'}`);
   function counts(table: string, where = ''): Record<string, number> {
     return Object.fromEntries(db.query<{ embedding_status: string; count: number }, []>(
@@ -86,13 +89,27 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
   } catch (error) { missing = 'unknown'; vectorError = message(error); anomalies.push(`Vector table unreadable: ${vectorError}`); }
   if (stateCounts.failed) anomalies.push(`${stateCounts.failed} current state-entry embeddings failed`);
   if (sessionCounts.failed) anomalies.push(`${sessionCounts.failed} session-message embeddings failed`);
+  const current = readSessionCounter(db);
+  let sessionNumbersAhead: number | 'unknown' = 'unknown';
+  let sessionNumbersError: string | undefined;
+  if (current !== null) {
+    try {
+      sessionNumbersAhead = db.query<{ count: number }, [number, number, number]>(`SELECT COUNT(*) AS count FROM state_entries
+        WHERE invalid_at IS NULL AND type IN (${active})
+          AND (created_session_index > ? OR last_useful_accessed_session_index > ? OR last_twu_session_index > ?)`)
+        .get(current, current, current)!.count;
+      if (sessionNumbersAhead > 0) anomalies.push(`${sessionNumbersAhead} current entries carry a session number above this project's session count (${current})`);
+    } catch (error) {
+      sessionNumbersError = message(error);
+      anomalies.push(`Session-number count unreadable: ${sessionNumbersError}`);
+    }
+  }
   let maintenance: ProjectStatusReport['maintenance'] = 'no record';
   if (value('last_maintenance_session_index') === null || value('last_maintenance_result') === null) {
     anomalies.push('No maintenance record (absence does not establish that maintenance never ran)');
   } else {
     try {
       const result = JSON.parse(value('last_maintenance_result')!);
-      const current = value('session_counter') === null ? null : Number(value('session_counter'));
       const previous = Number(value('last_maintenance_session_index'));
       const since = current === null ? null : current - previous;
       maintenance = { last_maintenance_session_index: previous,
@@ -100,6 +117,7 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
         sessions_since: since, tasks_run: result.tasks_run, tasks_skipped: result.tasks_skipped,
         budget_exceeded: result.budget_exceeded, duration_ms: result.duration_ms };
       if (since !== null && since >= 2 * MAINTENANCE_INTERVAL) anomalies.push(`${since} sessions since last recorded maintenance`);
+      if (since !== null && since < 0) anomalies.push(`The last maintenance record (session ${previous}) is ahead of this project's session count (${current})`);
       if (result.tasks_skipped?.includes('session_indexing_backfill')) anomalies.push('Last maintenance run skipped session_indexing_backfill');
       const skipMarkers = [
         ...(Array.isArray(result.tasks_run) ? result.tasks_run : []),
@@ -126,7 +144,8 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
     identity: { name, uuid, path, registry_match: registry ? {
       uuid: registry.id === uuid, name: registry.name === name, path: registry.path === path, opened_uuid: uuid,
     } : 'unavailable' },
-    state_entries: { by_embedding_status: stateCounts, complete_without_vector: missing, ...(vectorError ? { vector_error: vectorError } : {}) },
+    state_entries: { by_embedding_status: stateCounts, complete_without_vector: missing, ...(vectorError ? { vector_error: vectorError } : {}),
+      session_numbers_ahead: sessionNumbersAhead, ...(sessionNumbersError ? { session_numbers_error: sessionNumbersError } : {}) },
     maintenance, session_index: { session_embedding_cursor: value('session_embedding_cursor'),
       session_reconciliation_cursor: value('session_reconciliation_cursor'), by_embedding_status: sessionCounts },
     notifications, curation: await getMaintenanceCandidates(db), anomalies,

@@ -28,6 +28,7 @@ import {
   FRAGMENT_ENTRY_COUNT_THRESHOLD,
   FRAGMENT_AVG_TOKEN_THRESHOLD,
   OVERSIZED_ENTRY_TOKENS,
+  LONG_BY_DESIGN_SECTIONS,
   MARGINAL_THRESHOLD,
 } from '../constants.js';
 import { getDecayConfig } from '../plugin/config.js';
@@ -573,11 +574,18 @@ export async function getMaintenanceCandidates(db: Database): Promise<CurationRe
     } catch (error) { return { error: error instanceof Error ? error.message : String(error) }; }
   }
   const identicalWhere = `${current} AND injection_priority != 'ARCHIVE' AND content_hash IS NOT NULL`;
+  const longByDesignSections = LONG_BY_DESIGN_SECTIONS.map(section => `'${section}'`).join(', ');
+  let longByDesign: CurationReport['long_by_design'];
+  try {
+    longByDesign = db.query<{ count: number }, []>(`SELECT COUNT(*) AS count FROM state_entries
+      WHERE ${current} AND estimated_tokens > ${OVERSIZED_ENTRY_TOKENS} AND section IN (${longByDesignSections})`).get()!.count;
+  } catch (error) { longByDesign = { error: error instanceof Error ? error.message : String(error) }; }
   return {
     awaiting_summary: report(`SELECT entry_id, title, estimated_tokens FROM state_entries WHERE ${PENDING_SUMMARY_WHERE}`,
       'estimated_tokens DESC, entry_id ASC', [...ENTRY_TYPES]),
-    oversized: report(`SELECT entry_id, title, estimated_tokens FROM state_entries WHERE ${current} AND estimated_tokens > ${OVERSIZED_ENTRY_TOKENS}`,
+    oversized: report(`SELECT entry_id, title, estimated_tokens FROM state_entries WHERE ${current} AND estimated_tokens > ${OVERSIZED_ENTRY_TOKENS} AND (section IS NULL OR section NOT IN (${longByDesignSections}))`,
       'estimated_tokens DESC, entry_id ASC'),
+    long_by_design: longByDesign,
     high_merge_generation: report(`SELECT entry_id, title, merge_generation FROM state_entries WHERE ${current} AND merge_generation >= 3`,
       'merge_generation DESC, entry_id ASC'),
     identical_content: report(`SELECT content_hash, COUNT(*) AS member_count, MAX(created_at) AS newest FROM state_entries

@@ -44,6 +44,7 @@ import { resolveTargetProject, openTargetDb, createCrossProjectNotification } fr
 import { samsDebug } from '../core/debug.js';
 import { requireEntryId } from '../read/tools.js';
 import { findReplacement } from '../core/replacement.js';
+import { readSessionCounter } from '../core/session-clock.js';
 
 // ─── Row types ────────────────────────────────────────────────
 
@@ -116,6 +117,8 @@ export async function writeEntry(
   let crossProjectRouting: {
     sourceProjectId?: string;
     sourceExecutorSessionId?: string;
+    sourceSessionIndex: number | null;
+    isForeignProject: boolean;
   } | undefined;
 
   // Cross-project write (§8.5, CP-017)
@@ -135,6 +138,8 @@ export async function writeEntry(
     crossProjectRouting = {
       sourceProjectId: currentProjectId,
       sourceExecutorSessionId: sessionContext?.session_id,
+      sourceSessionIndex: sessionContext?.session_index ?? null,
+      isForeignProject: targetProjectId !== currentProjectId,
     };
   }
 
@@ -150,7 +155,7 @@ export async function writeEntry(
   // Auto-notification for cross-project writes
   if (targetProjectId && federationDb && currentProjectId && result.action === 'CREATE') {
     try {
-      if (targetProjectId !== currentProjectId) createCrossProjectNotification(
+      if (crossProjectRouting!.isForeignProject) createCrossProjectNotification(
         federationDb,
         currentProjectId,
         targetProjectId,
@@ -662,6 +667,7 @@ export async function supersedeEntry(
     targetProjectId = target.projectId;
     db = openTargetDb(target.dbPath);
   }
+  const isForeignProject = targetProjectId !== undefined && targetProjectId !== currentProjectId;
   // Validate required fields
   if (!input.entry_id) throw new ValidationError('entry_id is required', 'entry_id');
   if (!input.new_content || input.new_content.trim().length === 0) {
@@ -725,7 +731,7 @@ export async function supersedeEntry(
   const actorId = input.on_behalf_of_actor_id ?? sessionContext?.agent_name ?? 'unknown';
   const sessionId = input.on_behalf_of_session_id ?? sessionContext?.session_id ?? null;
   const executorSessionId = sessionContext?.session_id ?? null;
-  const sessionIndex = sessionContext?.session_index ?? null;
+  const sourceSessionIndex = sessionContext?.session_index ?? null;
 
   // Compute new content hash and embedding BEFORE transaction (HM-02-001)
   const normalized = normalizeForHashing(input.new_content);
@@ -750,6 +756,7 @@ export async function supersedeEntry(
 
   db.exec('BEGIN IMMEDIATE');
   try {
+    const sessionIndex = isForeignProject ? readSessionCounter(db) : sourceSessionIndex;
     // (1) Update old entry: invalidate, archive, supersede, halve confidence
     db.run(
       `UPDATE state_entries
@@ -785,6 +792,13 @@ export async function supersedeEntry(
       compact_summary_source: summarySource,
       supersession_source: input.entry_id,
     };
+    // Resolved routing alone supplies provenance, including an explicit self-target.
+    if (targetProjectId !== undefined) {
+      if (currentProjectId) metadata.source_project_id = currentProjectId;
+      if (executorSessionId) metadata.source_executor_session_id = executorSessionId;
+      if (sourceSessionIndex !== null) metadata.source_session_index = sourceSessionIndex;
+      metadata.cross_project = true;
+    }
 
     // Determine embedding_status for the new entry
     const newEmbeddingStatus = newEmbedding ? 'complete' : 'pending';
@@ -887,7 +901,7 @@ export async function supersedeEntry(
     // Cross-project notification parity (CP-028.11)
     if (targetProjectId && federationDb && currentProjectId) {
       try {
-        if (targetProjectId !== currentProjectId) createCrossProjectNotification(
+        if (isForeignProject) createCrossProjectNotification(
           federationDb,
           currentProjectId,
           targetProjectId,
