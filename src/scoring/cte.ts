@@ -199,7 +199,7 @@ stability_base AS (
 stability_calc AS (
   SELECT sb.*,
     MAX(0.05, EXP(
-      -(CASE
+      -(MAX(0.0, CASE
           WHEN sb.last_useful_accessed_session_index IS NOT NULL THEN
             1.0 * ($current_session_index - sb.last_useful_accessed_session_index)
             + 0.3 * LN(1.0 + COALESCE(
@@ -214,7 +214,7 @@ stability_calc AS (
               (julianday('now') - julianday(COALESCE(sb.last_accessed_at, sb.created_at))) / 1.0
             )
             + 0.3 * LN(1.0 + (julianday('now') - julianday(COALESCE(sb.last_accessed_at, sb.created_at))))
-        END)
+        END))
       / sb.stability
     )) AS current_retrieval_strength
   FROM stability_base sb

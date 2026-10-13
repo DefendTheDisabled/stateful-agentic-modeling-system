@@ -16,11 +16,12 @@ function block(p: string, pattern: RegExp): string {
   const m = text(p).match(pattern); if (!m) throw new Error(`Missing exact static surface ${p}`); return m[0];
 }
 
-test('CP-stm-081 static: unset asOf search CTE retains the approved phase guard; replay changes both validity clauses', () => {
+test('CP-stm-081 static: unset asOf search CTE retains the approved phase guard and session-distance clamp; replay changes both validity clauses', () => {
   const baseline = buildSearchCTE({} as CTEParams);
-  // A change detector for this build's own search SQL, not a proof of B0 equivalence. The single phase-guard
-  // difference from B0's SQL is established separately (evidence/cp081/phase4/harness/phase-sql.ts).
-  expect(hash(baseline)).toBe('f156672a8c6a9e7dec13c388dbf3fcd443c5e61c519e0b895cd43a1089ac5063');
+  // This candidate's own SQL change detector, not a proof of B0 equivalence. The prior phase-guard comparison is
+  // evidence/cp081/phase4/harness/phase-sql.ts; F adds the full-distance clamp, with separate behavioral fixtures
+  // and preservation evidence under evidence/cp081/phase3-stage2/selection/f-preservation/.
+  expect(hash(baseline)).toBe('707e39829f837428d5020ee2553ca85ff60c9c3edb925a4992bec2c2d4042dee');
   expect(buildSearchCTE({} as CTEParams, undefined, undefined)).toBe(baseline);
   const predicate = 'se.created_at <= $search_as_of AND (se.invalid_at IS NULL OR se.invalid_at > $search_as_of)';
   const replay = buildSearchCTE({} as CTEParams, predicate);
