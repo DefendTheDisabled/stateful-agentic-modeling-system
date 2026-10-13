@@ -1,4 +1,6 @@
-/** CP-stm-081 preservation controls generated from B0 325bf41 by phase1/harness/static-pins.ts. */
+/** CP-stm-081 preservation controls initially generated from B0 325bf41 by phase1/harness/static-pins.ts.
+ * The search-CTE pin tracks the approved candidate; the other preservation pins retain B0 (see each test).
+ */
 import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -16,7 +18,8 @@ function block(p: string, pattern: RegExp): string {
 
 test('CP-stm-081 static: unset asOf search CTE retains the approved phase guard; replay changes both validity clauses', () => {
   const baseline = buildSearchCTE({} as CTEParams);
-  // B0's only intentional SQL delta is the Phase 4 strict-JSON/literal-prefix phase guard.
+  // A change detector for this build's own search SQL, not a proof of B0 equivalence. The single phase-guard
+  // difference from B0's SQL is established separately (evidence/cp081/phase4/harness/phase-sql.ts).
   expect(hash(baseline)).toBe('f156672a8c6a9e7dec13c388dbf3fcd443c5e61c519e0b895cd43a1089ac5063');
   expect(buildSearchCTE({} as CTEParams, undefined, undefined)).toBe(baseline);
   const predicate = 'se.created_at <= $search_as_of AND (se.invalid_at IS NULL OR se.invalid_at > $search_as_of)';

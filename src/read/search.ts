@@ -678,9 +678,15 @@ function resultLifecycle(
   };
   if (invalidAt === null) return fields;
   fields.invalid_at = invalidAt;
-  const id = rowid ?? db.query<{ id: number }, [string]>('SELECT id FROM state_entries WHERE entry_id = ?').get(entryId)?.id;
-  const successor = id === undefined ? null : findLatestSearchSuccessor(db, id);
-  if (successor !== null) fields.superseded_by = successor;
+  // The replacement pointer is best-effort: a failure resolving it (a federated database of an older schema, a
+  // locked database) costs this one field, never the row, its status or its invalid_at.
+  try {
+    const id = rowid ?? db.query<{ id: number }, [string]>('SELECT id FROM state_entries WHERE entry_id = ?').get(entryId)?.id;
+    const successor = id === undefined ? null : findLatestSearchSuccessor(db, id);
+    if (successor !== null) fields.superseded_by = successor;
+  } catch {
+    // superseded_by stays absent for this row.
+  }
   return fields;
 }
 
@@ -825,6 +831,7 @@ function mergeReplayDiagnostics(aggregate: SearchReconstructionTrace, remote: Se
 
 /** Row shape for metadata-only search */
 interface MetadataRow {
+  id: number;
   entry_id: string;
   type: string;
   section: string | null;
@@ -869,7 +876,7 @@ function metadataOnlySearch(
 
   // Get entries with deterministic tie-breaking (HM-03-012)
   const entries = db.query<MetadataRow, (string | number)[]>(
-    `SELECT se.entry_id, se.type, se.section, se.title, se.content,
+    `SELECT se.id, se.entry_id, se.type, se.section, se.title, se.content,
             se.confidence, se.epistemic_status, se.foundational,
             se.tags, se.modified_at, se.subject_type, se.subject_id,
             se.estimated_tokens, se.invalid_at
@@ -892,7 +899,7 @@ function metadataOnlySearch(
     content: entry.content,
     project_id: projectId,
     confidence: entry.confidence,
-    ...resultLifecycle(db, entry.entry_id, entry.epistemic_status, entry.invalid_at),
+    ...resultLifecycle(db, entry.entry_id, entry.epistemic_status, entry.invalid_at, entry.id),
     staleness_days: computeStaleness(entry.modified_at),
     // score, highlight, scoring_breakdown intentionally absent per CP-012
   }));

@@ -1,6 +1,7 @@
 /** CP-stm-081 Phase 4 — the search-only phase boost matches literal request-filter semantics.
  * Author: Partner-GPT 2026-10-12T17:38-05:00
  * Edited by: Partner-GPT 2026-10-12T19:12-05:00 — approved SQL/helper disclosure parity and null/blank phase fixtures.
+ * Edited by: Assistant-Sonnet 2026-10-13T04:29-05:00 — two behavioral negatives (section infix, case-sensitive section equality), each checked in the CTE factor and the search breakdown.
  * Raw tag values deliberately model corrupt/legacy rows; no history is invented.
  */
 import { describe, expect, test } from 'bun:test';
@@ -41,6 +42,26 @@ function check(phase: string | null, fixtures: Fixture[]): void {
   } finally { cleanupDb(db); }
 }
 
+/**
+ * The production search's own `phase_boost` (the TypeScript mirror of the SQL factor) for one entry per fixture.
+ * Every fixture has `tags: []`, so no tag can earn a boost: the section alone decides. Reports the boost the
+ * search itself computes for each, not a restatement of the rule.
+ */
+async function checkTs(phase: string, fixtures: Array<{ id: string; section: string; boost: number }>): Promise<void> {
+  const { db } = createTestDb(); seedProjectMeta(db);
+  try {
+    for (const f of fixtures) db.query(`INSERT INTO state_entries(entry_id,type,content,section,tags,actor_type)
+      VALUES (?,'observation','nebula guard',?,'[]','agent')`).run(f.id, f.section);
+    const out = await hybridSearch(db, { query: 'nebula', include_scoring: true }, null,
+      { session_index: 25, current_phase: phase, project_id: 'test-project', project_uuid: 'test-project' }, false);
+    expect(out.results.length).toBe(fixtures.length);
+    for (const f of fixtures) {
+      const row = out.results.find(r => r.entry_id === f.id);
+      expect({ id: f.id, boost: row?.scoring_breakdown?.phase_boost }).toEqual({ id: f.id, boost: f.boost });
+    }
+  } finally { cleanupDb(db); }
+}
+
 describe('CP081 search phase guard', () => {
   test('malformed tags never throw, including when the section itself earns the boost', () => {
     check('phase', [
@@ -76,6 +97,27 @@ describe('CP081 search phase guard', () => {
       { id: 'case:4', section: 'other', tags: '["phase"]', boost: 1 },
       { id: 'case:5', section: 'other', tags: '["Phase/child"]', boost: 1 },
     ]);
+  });
+
+  test('a phase name inside a section path, not at its start, earns no boost: "x/phase/y" for phase "phase", in the CTE factor and in the search breakdown', async () => {
+    const fixtures = [
+      { id: 'infix:1', section: 'x/phase/y', boost: 1 },   // the negative under test: the phase and a slash occur, but not at the start
+      { id: 'infix:2', section: 'xphase/y', boost: 1 },     // the same, without a separating slash before it
+      { id: 'infix:3', section: 'phase', boost: 1.3 },      // controls: exact section equality earns it ...
+      { id: 'infix:4', section: 'phase/y', boost: 1.3 },    // ... and so does a slash descendant
+    ];
+    check('phase', fixtures.map(f => ({ id: f.id, section: f.section, tags: '[]', boost: f.boost })));
+    await checkTs('phase', fixtures);
+  });
+
+  test('section equality is case-sensitive: sections "Phase" and "PHASE" earn no boost for phase "phase", in the CTE factor and in the search breakdown', async () => {
+    const fixtures = [
+      { id: 'caseeq:1', section: 'Phase', boost: 1 },      // the negative under test
+      { id: 'caseeq:2', section: 'PHASE', boost: 1 },
+      { id: 'caseeq:3', section: 'phase', boost: 1.3 },     // control: the same letters in the same case earn it
+    ];
+    check('phase', fixtures.map(f => ({ id: f.id, section: f.section, tags: '[]', boost: f.boost })));
+    await checkTs('phase', fixtures);
   });
 
   test('only strict JSON arrays of text tags participate, matching the request tag filter', () => {

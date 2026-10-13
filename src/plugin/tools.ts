@@ -109,6 +109,7 @@ import type { SessionManager } from './session.js';
 import type { SamsConfig } from './config.js';
 import { annotateStale } from './liveness.js';
 import type { SessionPipelineState } from './liveness.js';
+import { formatSearchOutputText } from './search-output.js';
 import { samsDebug } from '../core/debug.js';
 import { recordTransitionsForGetState } from '../tracking/transitions.js';
 
@@ -968,7 +969,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           };
         });
         logMode3Retrievals(deps.db, returned, ctx.sessionID, deps.federationDb, undefined, ctx.messageID);  // CP-029.07; CP-stm-078 carrier
-        return JSON.stringify(withSemanticUnavailable(result, deps.embeddingProvider));
+        return formatSearchOutputText(withSemanticUnavailable(result, deps.embeddingProvider));
       } catch (e: unknown) {
         samsDebug.warn('tools', 'sams_search failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
