@@ -724,7 +724,9 @@ function exactIdSearch(
     if (endpoint.project_id === null) delivery?.set(row.entry_id, { epistemic_status: row.epistemic_status, invalid_at: row.invalid_at });
     return { results: [result], total_matches: 1 };
   } catch (err) {
-    if (!remoteDb) throw err;
+    // The constructor can fail before remoteDb is assigned. Endpoint identity, not
+    // successful handle creation, distinguishes a remote fallthrough from a local error.
+    if (endpoint.project_id === null) throw err;
     samsDebug.warn('search', 'ID endpoint unavailable', { error: err instanceof Error ? err.message : String(err) });
     return null;
   } finally {
@@ -1109,13 +1111,14 @@ function vec0Search(
 }
 
 function searchPhaseBoost(tagsJson: string | null, section: string | null, phase: string | null): number {
-  if (phase) {
-    try {
-      const tags = tagsJson ? JSON.parse(tagsJson) : [];
-      if ((Array.isArray(tags) && tags.includes(phase))
-        || section === phase || (section && section.startsWith(phase + '/'))) return 1.3;
-    } catch { /* preserve the existing invalid-tags behavior */ }
-  }
+  // Blank phases are absent; a nonblank phase is compared literally, never trimmed.
+  if (phase === null || phase.trim() === '') return 1.0;
+  // A corrupt tag value cannot hide an independently matching section.
+  if (section === phase || section?.startsWith(phase + '/')) return 1.3;
+  try {
+    const tags = tagsJson ? JSON.parse(tagsJson) : [];
+    if (Array.isArray(tags) && tags.includes(phase)) return 1.3;
+  } catch { /* Invalid JSON has no tag match, just like buildSearchCTE's guarded branch. */ }
   return 1.0;
 }
 

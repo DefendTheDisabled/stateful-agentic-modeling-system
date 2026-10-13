@@ -159,7 +159,7 @@ ORDER BY base_score DESC, sc.modified_at DESC, sc.entry_id ASC`;
  */
 export function buildSearchCTE(params: CTEParams, validityPredicate?: string, stateSource?: string): string {
   // CP-stm-081: internal replay only; callers supply a fixed fragment with named bindings.
-  // With no predicate the emitted production SQL is byte-for-byte unchanged.
+  // Unset hook arguments preserve the production SQL, including the Phase 4 phase guard.
   const validity = validityPredicate ?? 'se.invalid_at IS NULL';
   const source = stateSource ?? 'state_entries';
   return `\
@@ -232,10 +232,16 @@ SELECT sc.entry_id, sc.type, sc.section, sc.title, sc.estimated_tokens,
                 / ($utility_prior_strength + sc.decayed_twem))
    + 0.15 * MIN(sc.times_derived / 5.0, 1.0)
     ) * CASE
-          WHEN $current_phase IS NOT NULL AND (
-              EXISTS (SELECT 1 FROM json_each(sc.tags) jt WHERE jt.value = $current_phase)
-              OR sc.section = $current_phase
-              OR sc.section LIKE $current_phase || '/%'
+          -- Match String.trim's whitespace set; nonblank phase values remain literal.
+          WHEN $current_phase IS NOT NULL
+            AND trim($current_phase, char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)) <> '' AND (
+              CASE WHEN json_valid(sc.tags) THEN
+                CASE WHEN json_type(sc.tags) = 'array' THEN
+                  EXISTS (SELECT 1 FROM json_each(sc.tags) jt
+                          WHERE jt.type = 'text' AND jt.value = $current_phase COLLATE BINARY)
+                ELSE 0 END ELSE 0 END
+              OR sc.section = $current_phase COLLATE BINARY
+              OR instr(sc.section, $current_phase || '/') = 1
           ) THEN 1.3
           ELSE 1.0
         END AS importance_score

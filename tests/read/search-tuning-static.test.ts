@@ -14,9 +14,10 @@ function block(p: string, pattern: RegExp): string {
   const m = text(p).match(pattern); if (!m) throw new Error(`Missing exact static surface ${p}`); return m[0];
 }
 
-test('CP-stm-081 static: unset asOf search CTE is byte-identical to B0; replay changes both validity clauses', () => {
+test('CP-stm-081 static: unset asOf search CTE retains the approved phase guard; replay changes both validity clauses', () => {
   const baseline = buildSearchCTE({} as CTEParams);
-  expect(hash(baseline)).toBe('3ad7899848518de0adb4902ed5bab1b0d2582cb672db357ab1ce7bb36fc2cea6');
+  // B0's only intentional SQL delta is the Phase 4 strict-JSON/literal-prefix phase guard.
+  expect(hash(baseline)).toBe('f156672a8c6a9e7dec13c388dbf3fcd443c5e61c519e0b895cd43a1089ac5063');
   expect(buildSearchCTE({} as CTEParams, undefined, undefined)).toBe(baseline);
   const predicate = 'se.created_at <= $search_as_of AND (se.invalid_at IS NULL OR se.invalid_at > $search_as_of)';
   const replay = buildSearchCTE({} as CTEParams, predicate);
