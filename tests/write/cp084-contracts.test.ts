@@ -31,6 +31,7 @@ for (const short of [false, true]) test(`[CHANGE T-B2] rejected summary with ${s
   const row = body(db, id);
   expect(row.content).toBe(content); expect(row.compact_summary).not.toContain('s'.repeat(601));
   expect(JSON.parse(row.metadata).compact_summary_source).toBe(short ? 'content_passthrough' : 'extractive');
+  expect(result.warnings).toBeDefined();
   expect(result.warnings![0]).toContain(short ? 'short content is its own summary' : 'generated an extractive summary pending an agent summary');
 });
 test('[CHANGE T-B3] supersede inherits title/tags/triggers and reports all fourteen fields, default validity and asserted status', async () => {
@@ -133,7 +134,7 @@ for (const kind of ['write','supersede','merge']) {
   });
   for (const [label,summary] of [['overlong','s'.repeat(601)],['too-short','short'],['not-shorter',longContent]]) test(`[CHANGE T-F1] ${kind} ${label} summary creates pending extract with refusal warning`, async () => {
     const { id,result } = await createVia(kind, summary);
-    expect(JSON.parse(body(db,id).metadata).compact_summary_source).toBe('extractive'); expect(result.compact_summary_status).toBe('pending'); expect(result.warnings[0]).toContain('compact_summary not stored:'); expect(result.warnings[0]).toContain('SAMS stored an extract awaiting an agent summary.');
+    expect(JSON.parse(body(db,id).metadata).compact_summary_source).toBe('extractive'); expect(result.compact_summary_status).toBe('pending'); expect(result.warnings).toBeDefined(); expect(result.warnings[0]).toContain('compact_summary not stored:'); expect(result.warnings[0]).toContain('SAMS stored an extract awaiting an agent summary.');
   });
   test(`[CHANGE T-F1] ${kind} short content wins over supplied summary and warns`, async () => {
     const { id,result } = await createVia(kind, 'A supplied summary.', 'Short content.');

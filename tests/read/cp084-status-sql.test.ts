@@ -206,7 +206,12 @@ for (const site of ['maintenance','manifest','project-meta','validation-finding'
   });
 }
 test('[CHANGE T-D2] unexpected SQL operational failure is not mislabeled as a SQL refusal',async()=>{
-  const registered=tools(db);const query=spyOn(db,'prepare').mockImplementation(()=>{throw new Error('unexpected application fault');});
-  try{await expect(registered.sams_sql.execute({query:'SELECT 1'},ctx)).rejects.toThrow('unexpected application fault');}
+  const fixedSessionManager={getOrCreateSession(){return {context:{session_id:ctx.sessionID,agent_name:ctx.agent,session_index:25}};}};
+  const registered=tools(db,{sessionManager:fixedSessionManager});const prepare=db.prepare.bind(db);let executionFaults=0;
+  const query=spyOn(db,'prepare').mockImplementation(((sql:string,...args:any[])=>{
+    if(sql==='SELECT 1'){executionFaults++;throw new Error('unexpected application fault');}
+    return (prepare as any)(sql,...args);
+  }) as any);
+  try{await expect(registered.sams_sql.execute({query:'SELECT 1'},ctx)).rejects.toThrow('unexpected application fault');expect(executionFaults).toBe(1);}
   finally{query.mockRestore();}
 });

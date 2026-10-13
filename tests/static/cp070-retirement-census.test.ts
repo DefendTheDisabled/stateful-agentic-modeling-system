@@ -241,6 +241,28 @@ const RETIRED_MODEL_ALLOWANCES = [
     /seed\(db, 'retired-nearer',/u,
     'nested:tests/read/search-vector-eligibility.test.ts',
   ),
+  // CP-stm-084 retired-type negative fixtures, one allowance per purpose: neighbouring test titles share the
+  // sixteen-line window, so a per-test split would mislabel purposes. The CP-stm-084 guard pins exact counts.
+  ...allowance(
+    'CP-stm-084 T-A1 retired-row negative controls: a retired physical row answers not-found without its body and stays inspectable only through governed SQL',
+    /retired retrieval returns not-found without exposing the quarantined body|retired rows remain inspectable only through governed SQL diagnostics/u,
+    'nested:tests/read/entry-address.test.ts',
+  ),
+  ...allowance(
+    'CP-stm-084 T-A2 replacement-traversal negative controls: a retired physical row is never the replacement or the end of a replacement chain',
+    /newest active child is shared by retrieval and both structured refusals|three-step chain, retired end, cycle and absent replacement retain truthful nulls/u,
+    'nested:tests/read/entry-address.test.ts',
+  ),
+  ...allowance(
+    'CP-stm-084 T-F4 curation negative controls: retired physical rows are neither counted as awaiting a summary nor grouped into any structural candidate class',
+    /full pending counts exceed 50 while status lists ten and the held block lists fifty from one eligibility|structural classes have uncapped counts, five-member previews and current active member quarantine at any age/u,
+    'nested:tests/read/cp084-status-sql.test.ts',
+  ),
+  ...allowance(
+    'CP-stm-084 T-B6 duplicate-suggestion negative control: a retired physical candidate, even a near-identical one, is never suggested',
+    /below-threshold, wrong type\/section, invalidated and retired candidates cannot suggest/u,
+    'nested:tests/write/cp084-contracts.test.ts',
+  ),
   ...allowance(
     'current retirement source probe and synthetic detector control',
     /ALLOWANCES|CENSUS_RULES|positiveByRule|safeLookalikes|pattern:|literalPattern|source probe|synthetic|classification|purpose|anchor|allowance\s*\(|expect\s*\(|not\.toContain/iu,
@@ -594,6 +616,203 @@ const CORE_SCHEMA_SPLIT_MAP = {
     anchors: ['export function resetVec0Tables', 'AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})'],
   },
 } as const;
+
+/**
+ * CP-stm-084 map members, re-evaluated apart from the whole-map equality so their contract does
+ * not depend on an unrelated consumer's classification: replacement.ts and status.ts are new
+ * members; maintenance.ts and system-instructions.ts consume the shared pending predicate.
+ */
+const CP084_MAP_MEMBERS = [
+  'src/core/replacement.ts',
+  'src/read/status.ts',
+  'src/lifecycle/maintenance.ts',
+  'src/plugin/system-instructions.ts',
+] as const;
+
+interface SourcePredicate {
+  name: string;
+  /** Names one complete statement, so an identifier that survives elsewhere in the file cannot satisfy it. */
+  pattern: RegExp;
+}
+
+/** The active-type and current-row predicates CP-stm-084 relies on, pinned where they are applied. */
+const CP084_ACTIVE_CURRENT_PREDICATES: Readonly<Record<string, readonly SourcePredicate[]>> = {
+  'src/core/replacement.ts': [
+    {
+      name: 'absent or retired starting row has no replacement',
+      pattern: /if \(!original \|\| !isActiveEntryType\(original\.type\)\) return \{ immediate: null, current: null \};/u,
+    },
+    {
+      name: 'supersede child must be an active type',
+      pattern: /children\.all\(row\.id\)\.find\(candidate => isActiveEntryType\(candidate\.type\)\)/u,
+    },
+    {
+      name: 'merge edge needs an active-type product that witnesses this row',
+      pattern: /for \(const candidate of merges\.all\(row\.id\)\) \{\s*if \(!isActiveEntryType\(candidate\.type\)\) continue;[\s\S]*?\.merge_sources;[\s\S]*?sources\.includes\(row\.entry_id\)/u,
+    },
+    {
+      name: 'chain ends only at a non-invalidated row',
+      pattern: /if \(row\.invalid_at === null\) return \{ immediate, current: row\.entry_id \};/u,
+    },
+  ],
+  'src/read/status.ts': [
+    {
+      name: 'active set derives from ENTRY_TYPES',
+      pattern: /const active = ENTRY_TYPES\.map\(type => `'\$\{type\}'`\)\.join\(', '\);/u,
+    },
+    {
+      name: 'entry counts cover current active-type rows only',
+      pattern: /counts\('state_entries', `WHERE invalid_at IS NULL AND type IN \(\$\{active\}\)`\)/u,
+    },
+    {
+      name: 'complete-without-vector uses the shared current/active predicate',
+      pattern: /WHERE embedding_status = 'complete' AND \$\{STATE_ENTRY_MISSING_VECTOR_SQL\}/u,
+    },
+    {
+      name: 'curation is the shared helper report',
+      pattern: /curation: await getMaintenanceCandidates\(db\)/u,
+    },
+  ],
+  'src/lifecycle/state-entry-backfill.ts': [
+    {
+      name: 'vector-hole predicate is current, active-type and physical',
+      pattern: /export const STATE_ENTRY_MISSING_VECTOR_SQL =\s*`invalid_at IS NULL\s+AND type IN \(\$\{ACTIVE_ENTRY_TYPE_SQL_LIST\}\)\s+AND id NOT IN \(SELECT rowid FROM vec_state_entries\)`;/u,
+    },
+  ],
+  'src/core/summary.ts': [
+    {
+      name: 'pending predicate is extractive, above passthrough, current and active-type',
+      pattern: /export const PENDING_SUMMARY_WHERE = `json_extract\(metadata, '\$\.compact_summary_source'\) = 'extractive'\s+AND estimated_tokens > \$\{COMPACT_SUMMARY_PASSTHROUGH_TOKENS\}\s+AND invalid_at IS NULL\s+AND type IN \(\$\{ENTRY_TYPES\.map\(\(\) => '\?'\)\.join\(', '\)\}\)`;/u,
+    },
+  ],
+  'src/lifecycle/maintenance.ts': [
+    {
+      name: 'structural-curation base predicate is current and active-type',
+      pattern: /const current = `invalid_at IS NULL AND type IN \(\$\{ACTIVE_ENTRY_TYPE_SQL_LIST\}\)`;/u,
+    },
+    {
+      name: 'awaiting_summary uses the shared pending predicate with active-type binds',
+      pattern: /awaiting_summary: report\(`SELECT entry_id, title, estimated_tokens FROM state_entries WHERE \$\{PENDING_SUMMARY_WHERE\}`,\s*'estimated_tokens DESC, entry_id ASC', \[\.\.\.ENTRY_TYPES\]\)/u,
+    },
+  ],
+  'src/plugin/system-instructions.ts': [
+    {
+      name: 'pending block uses the shared pending predicate with active-type binds',
+      pattern: /WHERE \$\{PENDING_SUMMARY_WHERE\}\s+ORDER BY estimated_tokens DESC\s+LIMIT 50\s+`\)\.all\(\.\.\.ENTRY_TYPES\)/u,
+    },
+  ],
+};
+
+function failedPredicates(path: string, source: string): string[] {
+  return CP084_ACTIVE_CURRENT_PREDICATES[path]!
+    .filter(item => !item.pattern.test(source))
+    .map(item => item.name);
+}
+
+interface PredicateMutant {
+  path: string;
+  /** The one predicate this mutation must fail, and no other. */
+  target: string;
+  from: string | RegExp;
+  to: string;
+  /** Appended text that resembles the removed predicate without being it. */
+  decoy?: string;
+}
+
+/** Each mutation removes one predicate while the identifier it uses survives elsewhere in the file. */
+const CP084_PREDICATE_MUTANTS: readonly PredicateMutant[] = [
+  {
+    path: 'src/core/replacement.ts',
+    target: 'absent or retired starting row has no replacement',
+    from: ' || !isActiveEntryType(original.type)',
+    to: '',
+  },
+  {
+    path: 'src/core/replacement.ts',
+    target: 'supersede child must be an active type',
+    from: '.find(candidate => isActiveEntryType(candidate.type))',
+    to: '.find(candidate => candidate)',
+  },
+  {
+    path: 'src/core/replacement.ts',
+    target: 'merge edge needs an active-type product that witnesses this row',
+    from: '      if (!isActiveEntryType(candidate.type)) continue;\n',
+    to: '',
+  },
+  {
+    path: 'src/core/replacement.ts',
+    target: 'merge edge needs an active-type product that witnesses this row',
+    from: 'sources.includes(row.entry_id)',
+    to: 'sources.length > 0',
+  },
+  {
+    path: 'src/core/replacement.ts',
+    target: 'chain ends only at a non-invalidated row',
+    from: 'if (row.invalid_at === null) return',
+    to: 'if (true) return',
+  },
+  {
+    path: 'src/read/status.ts',
+    target: 'active set derives from ENTRY_TYPES',
+    from: 'ENTRY_TYPES.map(type => `\'${type}\'`)',
+    to: '[\'x\'].map(type => `\'${type}\'`)',
+  },
+  {
+    path: 'src/read/status.ts',
+    target: 'entry counts cover current active-type rows only',
+    from: '`WHERE invalid_at IS NULL AND type IN (${active})`',
+    to: '`WHERE type IN (${active})`',
+    decoy: '\n// WHERE invalid_at IS NULL AND type IN (${active})\n',
+  },
+  {
+    path: 'src/read/status.ts',
+    target: 'complete-without-vector uses the shared current/active predicate',
+    from: 'AND ${STATE_ENTRY_MISSING_VECTOR_SQL}',
+    to: 'AND id NOT IN (SELECT rowid FROM vec_state_entries)',
+  },
+  {
+    path: 'src/read/status.ts',
+    target: 'curation is the shared helper report',
+    from: 'curation: await getMaintenanceCandidates(db)',
+    to: 'curation: {}',
+  },
+  {
+    path: 'src/lifecycle/state-entry-backfill.ts',
+    target: 'vector-hole predicate is current, active-type and physical',
+    from: /`invalid_at IS NULL\s+AND type IN/u,
+    to: '`type IN',
+  },
+  {
+    path: 'src/core/summary.ts',
+    target: 'pending predicate is extractive, above passthrough, current and active-type',
+    from: /\n\s+AND invalid_at IS NULL/u,
+    to: '',
+  },
+  {
+    path: 'src/core/summary.ts',
+    target: 'pending predicate is extractive, above passthrough, current and active-type',
+    from: /\n\s+AND type IN \(\$\{ENTRY_TYPES[^\n]*\)\}\)/u,
+    to: '',
+  },
+  {
+    path: 'src/lifecycle/maintenance.ts',
+    target: 'structural-curation base predicate is current and active-type',
+    from: 'const current = `invalid_at IS NULL AND ',
+    to: 'const current = `',
+  },
+  {
+    path: 'src/lifecycle/maintenance.ts',
+    target: 'awaiting_summary uses the shared pending predicate with active-type binds',
+    from: '\'estimated_tokens DESC, entry_id ASC\', [...ENTRY_TYPES])',
+    to: '\'estimated_tokens DESC, entry_id ASC\', [])',
+  },
+  {
+    path: 'src/plugin/system-instructions.ts',
+    target: 'pending block uses the shared pending predicate with active-type binds',
+    from: '`).all(...ENTRY_TYPES)',
+    to: '`).all()',
+  },
+];
 
 function productionTsFiles(): ScannedFile[] {
   return scanTree('nested', SAMS_ROOT, 'src').filter(file => file.path.endsWith('.ts'));
@@ -982,6 +1201,62 @@ describe('CP-070 B-11 executable retirement census', () => {
     }
   });
 
+  test('CP-stm-084 fixture allowances classify only its eight occurrence-local negative controls', () => {
+    const rule = CENSUS_RULES.find(item => item.id === 'context_consolidated')!;
+    const own = RETIRED_MODEL_ALLOWANCES.filter(item => item.purpose.startsWith('CP-stm-084 '));
+    expect(own).toHaveLength(4);
+    // An anchor is evidence of purpose, never the token itself: neither the bare token nor an active
+    // producer use may satisfy it.
+    for (const item of own) {
+      expect(item.anchor.test('context_consolidated'), `${item.ref} anchor matches the bare token`).toBe(false);
+      expect(
+        item.anchor.test("const activeProducerType = 'context_consolidated';"),
+        `${item.ref} anchor matches an active use`,
+      ).toBe(false);
+    }
+
+    const fixtures = [
+      { ref: 'nested:tests/read/entry-address.test.ts', purposes: { 'CP-stm-084 T-A1 ': 3, 'CP-stm-084 T-A2 ': 2 } },
+      { ref: 'nested:tests/read/cp084-status-sql.test.ts', purposes: { 'CP-stm-084 T-F4 ': 2 } },
+      { ref: 'nested:tests/write/cp084-contracts.test.ts', purposes: { 'CP-stm-084 T-B6 ': 1 } },
+    ] as const;
+    let classified = 0;
+    for (const { ref, purposes } of fixtures) {
+      const file = CURRENT_SHIPPING_FILES.find(item => item.ref === ref)!;
+      expect(file, `${ref} is missing from the declared census`).toBeDefined();
+      const hits = findOccurrences(file, rule);
+      const tally = Object.fromEntries(Object.keys(purposes).map(prefix => [
+        prefix,
+        hits.filter(hit => hit.purpose?.startsWith(prefix)).length,
+      ]));
+      expect(tally, `${ref} occurrences are not classified by their own CP-stm-084 purpose`).toEqual(purposes);
+      expect(hits).toHaveLength(Object.values(purposes).reduce((sum, count) => sum + count, 0));
+      classified += hits.length;
+      // No retired-token rule leaves an occurrence in this file unclassified.
+      expect(
+        CENSUS_RULES.flatMap(candidate => findOccurrences(file, candidate)).filter(item => item.purpose === undefined),
+      ).toEqual([]);
+
+      // Confusable claim: this file's own first fixture statement, byte for byte, placed far outside
+      // every anchor window. Locality, not statement shape, must be what separates it.
+      const statement = file.text.split('\n')[hits[0]!.line - 1]!;
+      const relocated = findOccurrences({ ref, text: `${file.text}${'\n'.repeat(40)}${statement}\n` }, rule);
+      expect(relocated).toHaveLength(hits.length + 1);
+      expect(relocated.slice(0, -1).map(item => item.purpose)).toEqual(hits.map(item => item.purpose));
+      expect(relocated.at(-1)!.purpose).toBeUndefined();
+
+      // Without its anchors the identical file text classifies nothing: file membership never does.
+      let unanchored = file.text;
+      for (const item of own.filter(candidate => candidate.ref === ref)) {
+        unanchored = unanchored.replace(new RegExp(item.anchor.source, `${item.anchor.flags}g`), 'anchor removed');
+      }
+      const stripped = findOccurrences({ ref, text: unanchored }, rule);
+      expect(stripped).toHaveLength(hits.length);
+      expect(stripped.every(item => item.purpose === undefined)).toBe(true);
+    }
+    expect(classified).toBe(8);
+  });
+
   test('synthetic positive and negative controls prove detector and allowlist discrimination', () => {
     const positiveByRule: Record<string, string> = {
       context_consolidated: 'context_consolidated',
@@ -1093,6 +1368,55 @@ describe('CP-070 B-11 executable retirement census', () => {
         .filter(([, value]) => value.classification === 'upstream-guarded')
         .map(([path]) => path),
     ).toEqual(['src/migration/bootstrap.ts']);
+  });
+
+  test('CP-stm-084 map members and the shared pending predicate keep their actual active/current predicates', () => {
+    // Evaluated apart from the whole-map equality above, which stops at its first mismatch, so these
+    // CP-stm-084 map edits are checked against real source even while that equality is red.
+    for (const path of CP084_MAP_MEMBERS) {
+      const disposition = DIRECT_SOURCE_MAP[path];
+      expect(disposition, `${path} is not in the direct source map`).toBeDefined();
+      const source = readText(join(SAMS_ROOT, path));
+      expect(source, `${path} no longer reads state_entries`).toContain('state_entries');
+      for (const anchor of disposition!.anchors) {
+        expect(source, `${path} lost ${disposition!.classification} anchor ${JSON.stringify(anchor)}`).toContain(anchor);
+      }
+    }
+
+    // An anchor proves an identifier is present; these prove the predicate it names is still applied.
+    for (const path of Object.keys(CP084_ACTIVE_CURRENT_PREDICATES)) {
+      expect(
+        failedPredicates(path, readText(join(SAMS_ROOT, path))),
+        `${path} lost an active/current predicate`,
+      ).toEqual([]);
+    }
+
+    // Calibration: every mutation must fail its own predicate and nothing else, so a predicate that
+    // an unrelated surviving identifier could satisfy would be caught here.
+    for (const mutant of CP084_PREDICATE_MUTANTS) {
+      const source = readText(join(SAMS_ROOT, mutant.path));
+      const sites = typeof mutant.from === 'string' ? source.split(mutant.from).length - 1 : Number(mutant.from.test(source));
+      expect(sites, `${mutant.path}: the mutation site for "${mutant.target}" must occur exactly once`).toBe(1);
+      const mutated = source.replace(mutant.from, () => mutant.to) + (mutant.decoy ?? '');
+      expect(
+        failedPredicates(mutant.path, mutated),
+        `${mutant.path}: removing the predicate must fail "${mutant.target}" alone`,
+      ).toEqual([mutant.target]);
+    }
+
+    // No predicate goes uncalibrated: each one is the named target of at least one mutation above.
+    const calibrated = new Set(CP084_PREDICATE_MUTANTS.map(mutant => `${mutant.path}\n${mutant.target}`));
+    for (const [path, predicates] of Object.entries(CP084_ACTIVE_CURRENT_PREDICATES)) {
+      for (const predicate of predicates) {
+        expect(calibrated.has(`${path}\n${predicate.name}`), `${path}: "${predicate.name}" has no calibrating mutation`).toBe(true);
+      }
+    }
+
+    // One home: the pending predicate is shared, so a consumer that re-inlines its own copy fails here.
+    const pendingSql = /json_extract\(\s*metadata\s*,\s*'\$\.compact_summary_source'\s*\)/u;
+    expect(pendingSql.test("json_extract(metadata, '$.compact_summary_source') = 'extractive'")).toBe(true);
+    expect(pendingSql.test("existingMeta.compact_summary_source = 'extractive';")).toBe(false);
+    expect(productionFilesContaining(pendingSql)).toEqual(['src/core/summary.ts']);
   });
 
   test('pins public write views, trigger edges, ordinary allowlist, and unreachable feedback view', () => {

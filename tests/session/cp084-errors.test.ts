@@ -86,6 +86,8 @@ test('[CHANGE T-E3] successful fan-out retains local-first order, remote 0.75 mu
 test('[CHANGE T-E3] FH1 notice names foreign session directory only when scope was current project',async()=>{
   const fed=federationFixture();const local=fed.project('own-name',UUID),remote=fed.project('other',OTHER);
   try {
+    // The real OpenCode schema has directory; keep this new fixture portable to the baseline helper.
+    if(!sessionDb.query<{name:string},[]>('PRAGMA table_info(session)').all().some(column=>column.name==='directory')) sessionDb.exec('ALTER TABLE session ADD COLUMN directory TEXT');
     sessionDb.run('UPDATE session SET directory=? WHERE id=?',[remote.path,SESSION_IDS.S1]);
     const registered=tools(db,{sessionDb,federationDb:fed.fed,projectPath:local.path});
     const current=JSON.parse(await registered.session_search.execute({query:'unique_widget',session_id:SESSION_IDS.S1},ctx));

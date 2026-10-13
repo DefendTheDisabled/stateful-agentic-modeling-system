@@ -90,11 +90,18 @@ for (const reverse of [false, true]) test(`[CHANGE T-A1a] ${reverse ? 'reversed'
   expect(transition.from_entry_id).toBe(reverse ? b : a); expect(transition.to_entry_id).toBe(reverse ? a : b);
 });
 test('[CHANGE T-A1a] remote error does not suppress local bookkeeping in OpenCode and MCP', async () => {
-  const id = seed(db, 1);
-  await tools(db).sams_get_state.execute({ entry_ids: ['foreign:1', id] }, ctx);
-  const mcp = createMCPTools({ db, readDb: db, embeddingProvider: null, sessionContext: { session_id: ctx.sessionID } as any });
-  await mcp.find(tool => tool.name === 'sams_get_state')!.handler({ entry_ids: [id, 'foreign:1'] });
-  expect(body(db, id).access_count).toBe(2);
+  const id = seed(db, 1);const fed=federationFixture();const remote=fed.project('other',OTHER);
+  try {
+    const openCode=JSON.parse(await tools(db,{federationDb:fed.fed}).sams_get_state.execute({ entry_ids: ['other:999', id] }, ctx));
+    expect(openCode.entries.filter((row:any)=>row.error)).toHaveLength(1);
+    expect(openCode.entries.find((row:any)=>row.error)).toMatchObject({entry_id:'other:999',error:expect.stringContaining('Entry not found')});
+    expect(body(db,id).access_count).toBe(1);
+    const mcp = createMCPTools({ db, readDb: db, federationDb:fed.fed, embeddingProvider: null, sessionContext: { session_id: ctx.sessionID } as any });
+    const scaffold:any=await mcp.find(tool => tool.name === 'sams_get_state')!.handler({ entry_ids: [id, 'other:999'] });
+    expect(scaffold.entries.filter((row:any)=>row.error)).toHaveLength(1);
+    expect(scaffold.entries.find((row:any)=>row.error)).toMatchObject({entry_id:'other:999',error:expect.stringContaining('Entry not found')});
+    expect(body(db, id).access_count).toBe(2);
+  } finally {remote.db.close();fed.close();}
 });
 test('[PRESERVE T-A1a] malformed successful-looking row still aborts the full Mode3 preflight', () => {
   const id = seed(db, 1); const before = snapshot(db);
