@@ -355,11 +355,11 @@ test('[PRESERVE T-H3] equal below unknown row coordinates and quarantined residu
 });
 
 // These literals intentionally do not import the new constant: baseline gates are behavioral.
-const designedSections = ['project-identity', 'project-status', 'rules-in-force', 'project-map'];
-test('[CHANGE T-F4-long] exact four long-by-design sections are count-only while ordinary NULL and near names stay oversized', async () => {
+const designedSections = ['project-identity', 'project-status', 'standing-decisions'];
+test('[CHANGE T-F4-long] exact three long-by-design sections are count-only while ordinary NULL and near names stay oversized', async () => {
   for (const [n, section] of designedSections.entries()) seed(db, n + 1, { section, estimated_tokens: 2001 });
   const ordinarySections = [null, 'working-model/backbone', 'Project-status', 'project-status/extra', 'project-status ',
-    'project-identity-extra', 'rules-in-forces', 'project-mapping'];
+    'project-identity-extra', 'rules-in-force', 'project-map'];
   const ordinary = ordinarySections.map((section, n) => seed(db, n + 10, { section, estimated_tokens: 2001 }));
   for (const [n, section] of designedSections.entries()) {
     seed(db, n + 30, { section, estimated_tokens: 2000 });
@@ -368,8 +368,18 @@ test('[CHANGE T-F4-long] exact four long-by-design sections are count-only while
   }
   const before = snapshot(db), report: any = await getMaintenanceCandidates(db);
   expect(report.oversized.count).toBe(8); expect(report.oversized.items.map((row: any) => row.entry_id).sort()).toEqual(ordinary.sort());
-  expect(report.long_by_design).toBe(4); expect(JSON.stringify(report.long_by_design)).toBe('4');
-  expect((await status()).projects[0].curation.long_by_design).toBe(4); expect(snapshot(db)).toBe(before);
+  expect(report.long_by_design).toBe(3); expect(JSON.stringify(report.long_by_design)).toBe('3');
+  expect((await status()).projects[0].curation.long_by_design).toBe(3); expect(snapshot(db)).toBe(before);
+});
+test('[CHANGE R-1] standing-decisions near-miss names remain ordinary oversized candidates', async () => {
+  seed(db, 1, { section: 'standing-decisions', estimated_tokens: 2001 });
+  const nearMisses = ['Standing-decisions', 'standing-decisions/extra', 'standing-decisions ',
+    'standing-decision', 'standing-decisions-extra'];
+  const ordinary = nearMisses.map((section, n) => seed(db, n + 10, { section, estimated_tokens: 2001 }));
+  const before = snapshot(db), report: any = await getMaintenanceCandidates(db);
+  expect(report.oversized.count).toBe(nearMisses.length);
+  expect(report.oversized.items.map((row: any) => row.entry_id).sort()).toEqual(ordinary.sort());
+  expect(report.long_by_design).toBe(1); expect(snapshot(db)).toBe(before);
 });
 test('[CHANGE T-F4-long] long-by-design query failure reports error without listing any entry or hiding ordinary candidates', async () => {
   seed(db, 1, { section: 'project-status', estimated_tokens: 3000 });
@@ -388,9 +398,9 @@ test('[CHANGE T-F4-long] long-by-design query failure reports error without list
 test('[PRESERVE T-F4-long] designed sections remain eligible for all non-length curation classes', async () => {
   for (const [n, section] of designedSections.entries()) seed(db, n + 1, { section, estimated_tokens: 2100,
     merge_generation: 3, metadata: '{"compact_summary_source":"extractive"}', content_hash: n < 2 ? 'same-curated-content' : null });
-  for (let n = 10; n < 15; n++) seed(db, n, { section: 'project-map', estimated_tokens: 100, subject_type: 'concept', subject_id: 'curated-fragments' });
+  for (let n = 10; n < 15; n++) seed(db, n, { section: 'standing-decisions', estimated_tokens: 100, subject_type: 'concept', subject_id: 'curated-fragments' });
   const before = snapshot(db), report: any = await getMaintenanceCandidates(db);
-  expect(report.awaiting_summary.count).toBe(4); expect(report.high_merge_generation.count).toBe(4);
+  expect(report.awaiting_summary.count).toBe(3); expect(report.high_merge_generation.count).toBe(3);
   expect(report.identical_content.count).toBe(1); expect(report.identical_content.items[0].member_count).toBe(2);
   expect(report.fragment_cluster.count).toBe(1); expect(report.fragment_cluster.items[0].member_count).toBe(5);
   expect(snapshot(db)).toBe(before);

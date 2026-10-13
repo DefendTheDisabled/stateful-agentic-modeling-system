@@ -602,7 +602,7 @@ export const OVERSIZED_ENTRY_TOKENS = 2000;
 
 /** Exact curated sections whose designed length is counted, not oversized debt. */
 export const LONG_BY_DESIGN_SECTIONS = [
-  'project-identity', 'project-status', 'rules-in-force', 'project-map',
+  'project-identity', 'project-status', 'standing-decisions',
 ] as const;
 
 /** Fragment entry count threshold (§7.6.2) */

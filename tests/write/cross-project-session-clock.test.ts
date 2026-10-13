@@ -60,6 +60,25 @@ function rate(id: string, score: number, caller?: SessionContext | null, extras:
 const provenance = (index: number) => ({ source_project_id: UUID, source_executor_session_id: 'clock-executor',
   source_session_index: index, cross_project: true });
 
+test('[PRESERVE K-1] foreign CREATE leaves the complete caller SessionContext unchanged', async () => {
+  const caller = context(150), before = structuredClone(caller);
+  const result = await writeEntry(local.db, {
+    type: 'observation', content: 'Foreign creation must not borrow its caller as a mutable clock.',
+    tags: ['clock'], skip_audn: true, target_project: 'other',
+  }, null, caller, fed.fed, UUID);
+  expect(caller).toEqual(before);
+  expect(body(target.db, result.entry_id).created_session_index).toBe(100);
+});
+test('[PRESERVE K-1] foreign supersede leaves the complete caller SessionContext unchanged', async () => {
+  const caller = context(150), before = structuredClone(caller), id = remoteSeed();
+  const result = await supersedeEntry(local.db, {
+    entry_id: id, new_content: 'Foreign replacement must not borrow its caller as a mutable clock.',
+    reason: 'Independent target clock', target_project: 'other',
+  }, null, caller, fed.fed, UUID);
+  expect(caller).toEqual(before);
+  expect(body(target.db, result.new_entry_id).created_session_index).toBe(100);
+});
+
 for (const index of [150, 50, 100]) {
   const label = index === 100 ? 'PRESERVE' : 'CHANGE';
   test(`[${label} T-H1] remote CREATE clock caller ${index} target 100`, async () => {

@@ -754,6 +754,7 @@ export async function supersedeEntry(
 
   const now = new Date().toISOString().replace(/\.\d{3}Z$/, '');
 
+  let newEntryId: string;
   db.exec('BEGIN IMMEDIATE');
   try {
     const sessionIndex = isForeignProject ? readSessionCounter(db) : sourceSessionIndex;
@@ -785,7 +786,7 @@ export async function supersedeEntry(
     const projectIdentity = uuidRow?.value
       ?? db.query<{ value: string }, []>(`SELECT value FROM project_meta WHERE key = 'project_id'`).get()?.value
       ?? 'unknown';
-    const newEntryId = `${projectIdentity}:${newSeq}`;
+    newEntryId = `${projectIdentity}:${newSeq}`;
 
     // Build metadata
     const metadata: Record<string, any> = {
@@ -895,63 +896,64 @@ export async function supersedeEntry(
     db.exec("UPDATE project_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), modified_at = datetime('now') WHERE key = 'backup_change_counter'");
 
     db.exec('COMMIT');
-
-    samsDebug.info('write', 'sams_supersede executed', { oldEntryId: input.entry_id, newEntryId, reason: input.reason?.substring(0, 80) });
-
-    // Cross-project notification parity (CP-028.11)
-    if (targetProjectId && federationDb && currentProjectId) {
-      try {
-        if (isForeignProject) createCrossProjectNotification(
-          federationDb,
-          currentProjectId,
-          targetProjectId,
-          title ?? newEntryId,
-          newEntryId,
-          sessionContext?.agent_name ?? 'unknown',
-          newEntryId,
-        );
-      } catch (err) {
-        try {
-          samsDebug.warn('write', 'Cross-project notification failed (non-fatal)', {
-            operation: 'sams_supersede', sourceProjectId: currentProjectId, targetProjectId,
-            entryId: newEntryId, error: err instanceof Error ? err.message : String(err),
-          });
-        } catch { /* notification diagnostics are nonfatal too */ }
-      }
-    }
-
-    // Get invalidated_at timestamp
-    const invalidatedRow = db.query<{ invalid_at: string }, [number]>(
-      `SELECT invalid_at FROM state_entries WHERE id = ?`
-    ).get(oldEntry.id);
-
-    return {
-      new_entry_id: newEntryId,
-      old_entry_id: input.entry_id,
-      old_entry_invalidated_at: invalidatedRow?.invalid_at ?? now,
-      successor_metadata: {
-        title: { value: title, source: input.title !== undefined ? 'explicit' : oldEntry.title !== null ? 'inherited' : 'default' },
-        section: { value: section, source: input.section !== undefined ? 'explicit' : 'inherited' },
-        tags: { value: reportedTags, source: input.tags !== undefined ? 'explicit' : 'inherited' },
-        triggers: { value: reportedTriggers, source: input.triggers !== undefined ? 'explicit' : 'inherited' },
-        subject_type: { value: subjectType, source: input.subject_type !== undefined ? 'explicit' : 'inherited' },
-        subject_id: { value: subjectId, source: input.subject_id !== undefined ? 'explicit' : 'inherited' },
-        confidence: { value: confidence, source: input.confidence !== undefined ? 'explicit' : 'inherited' },
-        confidence_source: { value: confidenceSource, source: input.confidence_source !== undefined ? 'explicit' : 'inherited' },
-        epistemic_status: { value: epistemicStatus, source: input.epistemic_status !== undefined ? 'explicit' : 'default' },
-        valid_at: { value: validAt, source: input.valid_at !== undefined ? 'explicit' : 'default' },
-        type: { value: newType, source: input.type !== undefined ? 'explicit' : 'inherited' },
-        injection_priority: { value: tier.injection_priority, source: tier.injection_priority_source },
-        foundational: { value: tier.foundational === 1, source: tier.foundational_source },
-        preserve_until: { value: preserveUntil, source: input.preserve_until !== undefined ? 'explicit' : 'inherited' },
-      },
-      compact_summary_status: summary.status,
-      warnings: summary.warnings,
-    };
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
   }
+
+  // A post-commit fault must not attempt to roll back a durable replacement or mask its own error.
+  samsDebug.info('write', 'sams_supersede executed', { oldEntryId: input.entry_id, newEntryId, reason: input.reason?.substring(0, 80) });
+
+  // Cross-project notification parity (CP-028.11)
+  if (targetProjectId && federationDb && currentProjectId) {
+    try {
+      if (isForeignProject) createCrossProjectNotification(
+        federationDb,
+        currentProjectId,
+        targetProjectId,
+        title ?? newEntryId,
+        newEntryId,
+        sessionContext?.agent_name ?? 'unknown',
+        newEntryId,
+      );
+    } catch (err) {
+      try {
+        samsDebug.warn('write', 'Cross-project notification failed (non-fatal)', {
+          operation: 'sams_supersede', sourceProjectId: currentProjectId, targetProjectId,
+          entryId: newEntryId, error: err instanceof Error ? err.message : String(err),
+        });
+      } catch { /* notification diagnostics are nonfatal too */ }
+    }
+  }
+
+  // Get invalidated_at timestamp
+  const invalidatedRow = db.query<{ invalid_at: string }, [number]>(
+    `SELECT invalid_at FROM state_entries WHERE id = ?`
+  ).get(oldEntry.id);
+
+  return {
+    new_entry_id: newEntryId,
+    old_entry_id: input.entry_id,
+    old_entry_invalidated_at: invalidatedRow?.invalid_at ?? now,
+    successor_metadata: {
+      title: { value: title, source: input.title !== undefined ? 'explicit' : oldEntry.title !== null ? 'inherited' : 'default' },
+      section: { value: section, source: input.section !== undefined ? 'explicit' : 'inherited' },
+      tags: { value: reportedTags, source: input.tags !== undefined ? 'explicit' : 'inherited' },
+      triggers: { value: reportedTriggers, source: input.triggers !== undefined ? 'explicit' : 'inherited' },
+      subject_type: { value: subjectType, source: input.subject_type !== undefined ? 'explicit' : 'inherited' },
+      subject_id: { value: subjectId, source: input.subject_id !== undefined ? 'explicit' : 'inherited' },
+      confidence: { value: confidence, source: input.confidence !== undefined ? 'explicit' : 'inherited' },
+      confidence_source: { value: confidenceSource, source: input.confidence_source !== undefined ? 'explicit' : 'inherited' },
+      epistemic_status: { value: epistemicStatus, source: input.epistemic_status !== undefined ? 'explicit' : 'default' },
+      valid_at: { value: validAt, source: input.valid_at !== undefined ? 'explicit' : 'default' },
+      type: { value: newType, source: input.type !== undefined ? 'explicit' : 'inherited' },
+      injection_priority: { value: tier.injection_priority, source: tier.injection_priority_source },
+      foundational: { value: tier.foundational === 1, source: tier.foundational_source },
+      preserve_until: { value: preserveUntil, source: input.preserve_until !== undefined ? 'explicit' : 'inherited' },
+    },
+    compact_summary_status: summary.status,
+    warnings: summary.warnings,
+  };
 }
 
 // ─── sams_merge ─────────────────────────────────────────────

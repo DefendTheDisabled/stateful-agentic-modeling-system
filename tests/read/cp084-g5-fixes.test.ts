@@ -1,5 +1,5 @@
 /** CP-stm-084 G-5 follow-up: observe effects/resources, not just method calls. */
-import { test, expect, beforeEach, afterEach } from 'bun:test';
+import { test, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { renameSync } from 'node:fs';
 import { executeSamsSQL } from '../../src/read/tools.js';
@@ -101,6 +101,61 @@ for (const target of ['project', 'federation'] as const) {
     }
   });
 }
+
+test('[PRESERVE K-2] truncated cross-project read releases its WAL snapshot before return', () => {
+  const fed = federationFixture(), remote = fed.project('other', OTHER), writer = remote.db;
+  try {
+    writer.exec('PRAGMA journal_mode = WAL');
+    seedReadRows(writer, 1005);
+    writer.exec('PRAGMA busy_timeout = 0');
+    const checkpoint = () => writer.query<{ busy: number }, []>('PRAGMA wal_checkpoint(TRUNCATE)').get()!.busy;
+    expect(checkpoint()).toBe(0); // Positive control: setup itself does not pin a read snapshot.
+    const result = executeSamsSQL(db, db, {
+      project: OTHER, query: 'SELECT entry_id FROM state_entries ORDER BY id',
+    }, undefined, fed.fed);
+    expect(result.row_count).toBe(1000); expect(result.truncated).toBe(true);
+    writer.run("UPDATE project_meta SET value=value||'-changed' WHERE key='project_name'");
+    // No rename and no post-read GC: a zombie remote reader makes this busy on any platform.
+    expect(checkpoint()).toBe(0);
+  } finally { remote.db.close(); fed.close(); Bun.gc(true); }
+});
+
+test('[CHANGE K-4] a post-COMMIT supersede readback fault is not replaced by an impossible rollback', async () => {
+  const id = seed(db, 1), fault = new Error('fixture post-COMMIT readback fault');
+  const originalQuery = db.query.bind(db), originalExec = db.exec.bind(db), statements: string[] = [];
+  const query = spyOn(db, 'query').mockImplementation(((sql: string, ...args: any[]) => {
+    if (!db.inTransaction && sql.trim() === 'SELECT invalid_at FROM state_entries WHERE id = ?') throw fault;
+    return (originalQuery as any)(sql, ...args);
+  }) as any);
+  const exec = spyOn(db, 'exec').mockImplementation(((sql: string) => {
+    statements.push(sql); return originalExec(sql);
+  }) as any);
+  let thrown: unknown;
+  try {
+    await supersedeEntry(db, { entry_id: id, new_content: `${longContent} committed`, reason: 'Readback fault boundary' }, null);
+  } catch (error) { thrown = error; }
+  finally { query.mockRestore(); exec.mockRestore(); }
+  expect(body(db, id).invalid_at).not.toBeNull();
+  expect(db.query('SELECT entry_id FROM state_entries WHERE supersedes_id = ?').all(body(db, id).id)).toHaveLength(1);
+  expect(thrown).toBe(fault);
+  expect(statements.filter(sql => sql === 'ROLLBACK')).toEqual([]);
+});
+test('[PRESERVE K-4] a pre-COMMIT supersede fault still rolls back and preserves its original error', async () => {
+  const id = seed(db, 1), before = snapshot(db), fault = new Error('fixture pre-COMMIT counter fault');
+  const originalExec = db.exec.bind(db), statements: string[] = [];
+  const exec = spyOn(db, 'exec').mockImplementation(((sql: string) => {
+    statements.push(sql);
+    if (sql.includes("WHERE key = 'backup_change_counter'")) throw fault;
+    return originalExec(sql);
+  }) as any);
+  let thrown: unknown;
+  try {
+    await supersedeEntry(db, { entry_id: id, new_content: `${longContent} rollback`, reason: 'Write fault boundary' }, null);
+  } catch (error) { thrown = error; }
+  finally { exec.mockRestore(); }
+  expect(snapshot(db)).toBe(before); expect(thrown).toBe(fault);
+  expect(statements.filter(sql => sql === 'ROLLBACK')).toEqual(['ROLLBACK']);
+});
 
 for (const field of ['tags', 'triggers'] as const) {
   for (const malformed of ['legacy,not-json', '{"not":"an array"}', '[1]']) {

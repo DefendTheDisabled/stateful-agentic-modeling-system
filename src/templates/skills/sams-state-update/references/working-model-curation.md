@@ -1,5 +1,5 @@
 # Working-Model Curation — State-Manager Extended Protocol
-Edited by: Associate-GPT 2026-10-13T06:52-05:00 — CP-stm-084 F4: designed-length triage boundary
+Edited by: Partner-GPT 2026-10-13T14:39-05:00 — CP-stm-084 R-1: align designed-length sections with CP-085's standing-decisions model
 
 ## Purpose
 
@@ -11,7 +11,7 @@ This reference is loaded by state-manager for all working_model operations. It p
 
 Before applying the 6-Step Decomposition Protocol to an existing entry, triage its content against the current state ecosystem. This prevents creating entries that duplicate existing focused coverage.
 
-Exact sections `project-identity`, `project-status`, `rules-in-force` and `project-map` are long by design: `sams_status` counts their entries above 2000 tokens separately, without listing them as oversized. Length alone is not a decomposition cue for those sections; other curation classes still apply. Backbone working models have no section-based exemption.
+Exact sections `project-identity`, `project-status` and `standing-decisions` are long by design: `sams_status` counts their entries above 2000 tokens separately, without listing them as oversized. Length alone is not a decomposition cue for those sections; other curation classes still apply. Backbone working models have no section-based exemption.
 
 ### Step A: Coverage Inventory
 

@@ -280,7 +280,7 @@ const RETIRED_MODEL_ALLOWANCES = [
   ),
   ...allowance(
     'CP-stm-084 T-F4-long length negative control: retired physical rows in designed sections inflate neither ordinary candidates nor the count-only line',
-    /exact four long-by-design sections are count-only while ordinary NULL and near names stay oversized/u,
+    /exact three long-by-design sections are count-only while ordinary NULL and near names stay oversized/u,
     'nested:tests/read/cp084-status-sql.test.ts',
   ),
   ...allowance(
