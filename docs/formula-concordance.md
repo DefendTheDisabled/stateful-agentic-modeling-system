@@ -1,6 +1,6 @@
 # SAMS v0.21.1 — Formula Concordance & Parameter Registry
 Author: Principal-Partner 2026-03-13
-Edited by: Associate-Opus 2026-10-10T02:07-05:00 — CP-stm-080 v0.3 C8: relevance gatekeeper is search-only, T = 0.57 on the true-cosine scale, no foundational bypass
+Edited by: Partner-Opus 2026-10-12T20:25-05:00 — CP-stm-081 C7: cross-project row score (merge contract 0.75 / (60 + r)), project multiplier on local rows only, superseded_by vs supersedes_id; K values retained after measurement
 
 ## Purpose
 Single reference for every formula in SAMS, their canonical definitions, where they appear with different applications, and exact parameters. Resolves which definition is authoritative when the spec uses the same concept in multiple contexts.
@@ -39,15 +39,22 @@ Before implementing any formula, look it up here. The concordance shows the CANO
 - **Canonical definition**: `final_score = boosted_score × effective_confidence × status_multiplier` where `boosted_score = rrf_score × type_boost × project_multiplier`
 - **Defined at**: §5.2 step 6 (L2292)
 - **Used in**: §5.2 step 8 (result ordering)
-- **Parameters**: `type_boost` values per entry type (L2262-2272). `project_multiplier` = 1.0 in-project, 0.75 cross-project.
+- **Parameters**: `type_boost` values per entry type (§5.2 step 3b). `project_multiplier` = 1.0 for the current project's rows, which are the only rows with a `final_score`; remote rows are scored by the cross-project merge contract below.
 - **Implementation note**: Confidence × status applied exactly ONCE, post-RRF. Never inside `importance_score`.
 
 #### RRF Score
 - **Canonical definition**: `rrf_score = Σ_sources (source_weight / (K_s + rank_in_source))`
 - **Defined at**: §5.2 step 3a (L2254)
 - **Used in**: §5.2 (search pipeline only — NOT injection)
-- **Parameters**: K_FTS=60, K_VECTOR=40, K_IMPORTANCE=120. All source_weights=1.0.
+- **Parameters**: K_FTS=60, K_VECTOR=40, K_IMPORTANCE=120 (retained after CP-stm-081 measured seven alternatives; SPEC Appendix B). All source_weights=1.0.
 - **Implementation note**: Search path ONLY. Injection uses `base_score × content_gate`. RRF compresses scores into ~0.002 range — post-fusion multipliers dominate.
+
+#### Cross-project row score (Search Path merge)
+- **Canonical definition**: a remote row at remote keyword rank r scores what a local candidate with the same keyword rank, no other list's points and neutral preferences (type boost, confidence and status multipliers 1.0) would score, × 0.75. Under the production ranker: `cross_project_score = 0.75 / (K_FTS + r)` = `0.75 / (60 + r)`; current-project rows: `cross_project_score = final_score × 1.0`.
+- **Defined at**: §5.4 step 3 (merge contract, CP-stm-081 C4)
+- **Used in**: §5.4 (federated merge, ordered by `cross_project_score DESC`, then `project_id ASC`)
+- **Parameters**: `K_FTS` = 60 (Appendix B), the same value the local keyword list uses. 0.75 = `STATE_CROSS_PROJECT_MULTIPLIER`.
+- **Implementation note**: Remote rows have no vector, importance, gatekeeper or breakdown. `hybridSearch` passes its resolved `kFts` to `remoteKeywordSearch`, so a K change moves local and remote scores together. A whole-query entry-ID address returns before fan-out and is never merged.
 
 #### BM25 Normalization
 - **Canonical definition**: `normalized_bm25 = tanh(-raw_bm25)`
@@ -238,6 +245,7 @@ Before implementing any formula, look it up here. The concordance shows the CANO
 | 13 | trigger mode vs semantic/hybrid mode | FTS5 keyword match only (`activation_mode='trigger'`) | Embedding similarity included (`activation_mode='semantic'|'hybrid'`) | Subject-match alone CANNOT trigger in trigger mode (by design — Decision 46). Can trigger in semantic/hybrid. |
 | 14 | Subject Halo vs Subject Dampening | Scoring boost: lifts all entries about active subjects into contention | Budget fill penalty: progressive dampening for 3rd+ entry per subject | Complementary: Halo expands candidate pool, Dampening diversifies selection. Different pipeline stages. |
 | 15 | content_hash (AUDN) vs content_hash (injection_log) | SHA-256 of normalized content for write dedup | SHA-256 of normalized content for anti-feedback loop | Same normalization procedure (§4.3/§6.8): collapse whitespace, strip leading/trailing, remove timestamps. Different tables, different purposes. |
+| 16 | superseded_by (search result) vs supersedes_id (stored column) | Result field on an invalidated `sams_search` result: the **current** replacement, found by walking replacements forward to a valid active-type tip; absent when not determined | Column on the **successor** naming the one entry it directly replaced | Opposite directions and different reach: `supersedes_id` is one backward link; `superseded_by` follows every link forward (and merge replacements) to the current entry. |
 
 ---
 
@@ -277,7 +285,7 @@ All parameters from Appendix B, grouped by the module that primarily uses them.
 
 | Parameter | Default | Spec Ref | Sensitivity | Notes |
 |-----------|---------|----------|-------------|-------|
-| K_FTS (RRF K: FTS5) | 60 | §5.2 | MEDIUM | Standard discrimination |
+| K_FTS (RRF K: FTS5) | 60 | §5.2, §5.4 | MEDIUM | Standard discrimination. Also sets remote rows' score 0.75/(K_FTS + r) (§5.4) |
 | K_VECTOR (RRF K: vec0) | 40 | §5.2 | MEDIUM | Tighter — high cosine is strong signal |
 | K_IMPORTANCE (RRF K: importance) | 120 | §5.2 | MEDIUM | Loosest — weak query-relevance predictor |
 | FTS5 weight: title | 5.0 | §5.2 | MEDIUM | Strongest relevance signal |

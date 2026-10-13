@@ -1,6 +1,6 @@
 # SAMS v0.21.1 — Cross-Reference Map
 Author: Principal-Partner 2026-03-13
-Edited by: Associate-Opus 2026-10-10T00:48-05:00 — CP-stm-080 C8: §5.7 no longer describes a HyDE template
+Edited by: Partner-Opus 2026-10-12T20:25-05:00 — CP-stm-081 C7: §5.1 and §5.2 gain the entry-ID address and superseded_by dependencies
 
 ## Purpose
 Directed dependency graph of spec section references. Shows which sections reference which, identifying keystones and dependency chains. Use before implementing a module to understand what influences it and what depends on its output.
@@ -126,15 +126,15 @@ The 5 most-referenced sections, ranked by how many other sections depend on them
 - **Also relevant to**: Module 5 (search), Module 6 (injection), Module 7 (activation)
 
 ### §5.1 Read and Injection Tools (L1725-2028)
-- **References**: §5.2 (search pipeline), §6.5 (injection pipeline), §3.19 (retrieval_feedback), §7.4 (utility feedback effects)
+- **References**: §5.2 (search pipeline; entry-ID address), §6.5 (injection pipeline), §3.19 (retrieval_feedback), §7.4 (utility feedback effects), §3.3-3.6 (`supersedes_id` and lineage for `superseded_by`)
 - **Referenced by**: §2.5 (tool inventory), §6.1 (Mode 3 tools), §7.4 (Testing Effect on access)
 - **Primary module**: Module 5 (search/retrieval)
 
 ### §5.2 Hybrid Search Pipeline (L2196-2316) 
-- **References**: §3.8 (FTS5), §3.9 (vec0), §6.2 (importance_score as RRF input, confidence/status post-multipliers)
+- **References**: §3.8 (FTS5), §3.9 (vec0), §6.2 (importance_score as RRF input, confidence/status post-multipliers), §5.1 (filters; entry-ID result shape), §5.4 (remote scope of an entry-ID address), §3.10 (federation registry for entry-ID routing)
 - **Referenced by**: §5.1 sams_search (implementation), §5.4 (cross-project merge), §6.2 design note (clarifying search vs injection path)
 - **Primary module**: Module 5 (search/retrieval)
-- **Also relevant to**: Module 3 (scoring)
+- **Also relevant to**: Module 3 (scoring), Module 9 (federation: entry-ID routing)
 
 ### §6.1 Three-Mode Injection Architecture (L2442-2457)
 - **References**: §6.5 (Mode 1 pipeline), §6.11 (Mode 2 activation), §5.1 (Mode 3 tools), §2.7 (messages.transform hook)

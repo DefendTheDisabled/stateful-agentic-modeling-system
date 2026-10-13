@@ -39,8 +39,11 @@ test('CP-stm-081 static: native/bridge sams_search input surfaces and SearchInpu
   const native = text('plugin/tools.ts').split('  tools.sams_search = {')[1].split('    execute:')[0];
   const bridge = text('plugin/mcp-bridge.ts').split("      name: 'sams_search',")[1].split('      handler:')[0];
   expect(hash(input)).toBe('78bf4545c8b78b7b71c16691c35c2f9f3dd8988f4b9281591428e436a13bfcc4');
-  expect(hash(native)).toBe('648b8d955947b46e4069cfddb82e31ec09211e98db22cc8314cef74de2946d83');
-  expect(hash(bridge)).toBe('0bf08ec4dc50d2bf2cc5d36f1e3bf54204e9dab191ffe9f3e9ba1c7bbaa681bb');
+  // CP-stm-081 C7 rewrites the tool-level description line (tests/plugin/cp081-descriptions.test.ts); the pins are
+  // B0 325bf41's blocks without that one line, so every parameter and its description stay exactly B0's.
+  const withoutDescription = (s: string, indent: string) => s.split('\n').filter(l => !l.startsWith(`${indent}description: '`)).join('\n');
+  expect(hash(withoutDescription(native, '    '))).toBe('012b878862373de88acfee326d0aeb1f4fc0ce7af6983f454bd4510021965118');
+  expect(hash(withoutDescription(bridge, '      '))).toBe('875a7c1febdee300f15d083842c9b12c2973e2d48ec736bb3ffbfecf87686906');
   for (const setting of ['idLookup', 'kFts', 'kVector', 'kImportance', 'importanceCredit', 'candidateSource', 'typeBoost', 'minListDepth', 'asOf', 'expectedEntryIds', 'SearchTuning']) {
     for (const surface of [input, native, bridge, text('plugin/config.ts')]) expect(surface.includes(setting)).toBe(false);
   }

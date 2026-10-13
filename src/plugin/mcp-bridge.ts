@@ -241,7 +241,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     },
     {
       name: 'sams_search',
-      description: 'Search and filter state entries. When query is provided: hybrid FTS5+vector search with RRF fusion ranking. When query is omitted: structured metadata filter returning entries by modified_at DESC. Supports all metadata filters in both modes.',
+      description: 'Search and filter state entries. When query is provided: hybrid FTS5+vector search with RRF fusion ranking. A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search. A successful ID lookup returns no entries that cite the ID; to search for them, query the ID with subject or claim terms from the named entry, but those ranked results may be incomplete. When query is omitted: structured metadata filter returning entries by modified_at DESC. Supports all metadata filters in both modes. Each result carries epistemic_status; an invalidated result also carries invalid_at and, unless no single current replacement is found, superseded_by: the ID of that replacement.',
       inputSchema: {
         type: 'object',
         properties: {

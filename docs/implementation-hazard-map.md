@@ -1,6 +1,6 @@
 # SAMS v0.21.1 — Implementation Hazard Map
 Author: Principal-Partner 2026-03-13
-Edited by: Partner-GPT 2026-10-11T18:49-05:00 — CP-stm-082 audit C3/revised D4: all backup-copy statuses become pending after wholesale vector cleanup; current active-type regeneration stays bounded and source/unique data stay preserved. Remove the false-complete archived-copy exception.
+Edited by: Partner-Opus 2026-10-12T20:25-05:00 — CP-stm-081 C7: HM-03-013 remote row score 0.75 / (K_FTS + r); new HM-04-008 (entry-ID address routing) and HM-04-009 (superseded_by walk)
 
 ---
 
@@ -280,12 +280,12 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Why**: CP-006.06 added the rule as prose but CP-007.06 had to propagate it to all SQL and pseudocode surfaces. Must appear in: injection ranking, search ranking, available-state index, activation top-N, cross-project merge.
 
 ### HM-03-013: Cross-project merge — score-based, NOT second RRF
-- **Spec**: §5.4 (L2369–2374)
-- **Discovered**: CP-006.07 / Assessment 5
-- **Trap**: Applying a second RRF fusion pass across project result lists
-- **Wrong**: RRF-merging per-project results (re-ranking by position)
-- **Right**: `cross_project_score = local_final_score × project_multiplier` (1.0 for current, 0.75 for others). Order by cross_project_score DESC.
-- **Why**: Second RRF destroys each project's internal ranking fidelity. Score-based merge preserves local ranking quality.
+- **Spec**: §5.4 step 3 (merge contract)
+- **Discovered**: CP-006.07 / Assessment 5; merge contract stated by CP-stm-081 C4
+- **Trap**: Applying a second RRF fusion pass across project result lists; or scoring remote rows on a different K than local ones
+- **Wrong**: RRF-merging per-project results (re-ranking by position); a remote K constant that does not follow the local keyword list's K
+- **Right**: Current-project rows keep `final_score` (× 1.0). A remote row at remote keyword rank r scores `0.75 / (K_FTS + r)` (`0.75 / (60 + r)` with the current constants) — what a local candidate with the same keyword rank, no other list's points and neutral preferences would score, × 0.75 — with the same `K_FTS` as the local list (`hybridSearch` passes its resolved `kFts` to `remoteKeywordSearch`). Order by cross_project_score DESC, then project_id ASC.
+- **Why**: Second RRF destroys each project's internal ranking fidelity. Score-based merge preserves local ranking quality, and one K keeps a remote row's score comparable with the local score it would have earned.
 
 ---
 
@@ -346,6 +346,22 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Wrong**: `retrieval_mode: "injection"` or `"explicit"` — CHECK constraint violation
 - **Right**: `retrieval_mode: "context" | "search" | "activation" | "direct_get"` — matches the retrieval_feedback table CHECK
 - **Why**: The original tool enum had `injection`/`explicit`, but the table CHECK had `context`/`direct_get`. Any rating with the old values would fail.
+
+### HM-04-008: A whole-query entry ID routes through resolveActiveStateEndpoint, never resolveEntryIds
+- **Spec**: §5.2 (whole-query entry-ID address), §5.1 (result shape)
+- **Discovered**: CP-stm-081 C2 (measured: `resolveEntryIds` rewrote foreign prefixes to the local project)
+- **Trap**: Resolving a whole-query ID with `resolveEntryIds`, or treating any ID-looking text as an address
+- **Wrong**: `resolveEntryIds(db, [query])` — it rewrites any non-UUID prefix to the local project's UUID, so `other-project:12` silently becomes local entry 12; matching IDs inside mixed text
+- **Right**: Only a query matching `^\s*(["']?)([^\s:"']+):(\d+)\1\s*$` is an address. Route it through `resolveActiveStateEndpoint` (fails closed on missing, ambiguous, inactive-type or unavailable endpoints). Accept a remote endpoint only for a cross-project request whose remote scope includes that project. Check the request's filters with invalidated rows permitted. Return the one entry (`score: 1`, `total_matches: 1`, no breakdown, no fan-out); in every other case continue with the ordinary search, unchanged.
+- **Why**: An ID names one entry; returning a different project's entry, or a text-search page, under the same query is a silent wrong answer.
+
+### HM-04-009: superseded_by is the current replacement, determined or omitted
+- **Spec**: §5.1 (status fields)
+- **Discovered**: CP-stm-081 C5
+- **Trap**: Reporting the immediate successor, counting a supersede's two links as two successors, following derivation lineage, or guessing a tip
+- **Wrong**: `superseded_by = (SELECT entry_id FROM state_entries WHERE supersedes_id = :id)`; using every `state_lineage` row as a replacement; returning a tip that is invalidated or of an inactive type
+- **Right**: Walk forward: the replacement is the entry whose `supersedes_id` names the current one; only when there is none, the synthesized entry of the merge that invalidated it (lineage source row plus the merge's audit record). Stop at an entry with no replacement and report it only if it is valid, of an active type and not the start. Omit the field on more than one distinct replacement, a revisit, or a dead end. Walk in the result's home database. The fields describe the stored row, also under the replay hook's `asOf`.
+- **Why**: Agents use `superseded_by` to decide which entry to read next; a wrong or stale tip sends them to superseded understanding, and absence must keep meaning "not determined".
 
 ---
 
