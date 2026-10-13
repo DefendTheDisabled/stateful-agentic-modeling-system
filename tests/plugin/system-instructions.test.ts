@@ -467,13 +467,15 @@ describe('buildInstructions', () => {
     // list handle the old sentence named is stale, so C05 no longer cites it.
     expect(base).toContain('SAMS supplies `<sams:state>` and `<sams:activation>` as message text, not tool outputs.');
     expect(base).not.toContain('manageable-outputs');
-    expect(base).toContain('neither needs management or preservation from you');
 
-    // Session-start replay/recomputation stays distinct from event-triggered activation
-    // delivery — the old single "re-supplies" claim collapsed the two.
+    // CP-stm-078 §5.2 C: on a notice host the start block and notices are stored history the
+    // agent may manage, so the replay claim and "neither needs management" are gone; what
+    // compression does (no re-send) and where current state lives replace them.
     expect(base).toContain(
-      'SAMS replays or recomputes session-start state under its lifecycle and delivers activation notices when emitted',
+      'Compressing a stored `<sams:state>` block or notice does not cause SAMS to send it again; current state remains available through `sams_search` and `sams_get_state`.',
     );
+    expect(base).not.toContain('neither needs management or preservation from you');
+    expect(base).not.toContain('SAMS replays or recomputes session-start state');
 
     // Pulled results are ordinary tool outputs judged by value, with only the
     // identified-state re-fetch licensing fact — not search-result reproducibility.

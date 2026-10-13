@@ -1388,7 +1388,8 @@ export class BrokerClient {
     // found nothing serving"*. Adding a tenth reason for it was rejected: `brokerRealmReason`
     // maps all nine onto one realm condition, so a tenth would cost a compile error at that
     // exhaustive switch and buy a distinction no consumer can act on.
-    const proven = result.status === 'not_ready' || result.status === 'endpoint_busy';
+    const proven = result.status === 'not_ready' || result.status === 'endpoint_busy'
+      || result.status === 'proven_peer_closed';
     return refused(proven ? 'unavailable' : 'unreachable');
   }
 
@@ -1616,7 +1617,8 @@ export class BrokerClient {
 
   /** A status that proves a peer was alive, independently of whether it was ready. */
   private provesLivePeer(result: DiscoveryResult): boolean {
-    return result.status === 'endpoint_busy' || result.status === 'not_ready';
+    return result.status === 'endpoint_busy' || result.status === 'not_ready'
+      || result.status === 'proven_peer_closed';
   }
 
   private stillStarting(result: DiscoveryResult, observedLivePeer: boolean): boolean {
@@ -1964,8 +1966,16 @@ export class BrokerClient {
     // headers. One framing regime serves the handshake and the request path (§4.4).
     connection.channel = new FramedChannel('response', socket, socket, {
       onFrame: (frame) => { this.onFrame(connection, frame.json, frame.payload); },
-      onFatal: () => { this.failHandshake(connection, 'proof_failed', 'framing error'); },
-      onClose: () => { this.failHandshake(connection, 'unreachable', 'peer closed'); },
+      onFatal: (error) => {
+        const postProofWrite = connection.phase === 'awaiting_health' && error.reason === 'partial_write';
+        this.failHandshake(connection, postProofWrite ? 'proven_peer_closed' : 'proof_failed',
+          postProofWrite ? 'outbound write failed after server proof' : 'framing error');
+      },
+      onClose: () => {
+        const postProof = connection.phase === 'awaiting_health';
+        this.failHandshake(connection, postProof ? 'proven_peer_closed' : 'unreachable',
+          postProof ? 'closed after server proof' : 'peer closed');
+      },
     });
 
     const deadline = setTimeout(
@@ -2106,7 +2116,11 @@ export class BrokerClient {
         this.deps.pid ?? process.pid,
         this.deps.startTime ?? '0',
       ))
-      .catch(() => { this.failHandshake(connection, 'unreachable', 'flight 3 write failed'); });
+      .catch(() => {
+        this.failHandshake(connection,
+          connection.phase === 'awaiting_health' ? 'proven_peer_closed' : 'unreachable',
+          'flight 3 write failed');
+      });
   }
 
   /**
@@ -2381,7 +2395,7 @@ export class BrokerClient {
    */
   private failHandshake(
     connection: LiveConnection,
-    status: 'unreachable' | 'proof_failed' | 'busy',
+    status: 'unreachable' | 'proof_failed' | 'busy' | 'proven_peer_closed',
     detail: string,
   ): void {
     if (connection.phase === 'closed') return;
@@ -2389,7 +2403,9 @@ export class BrokerClient {
       ? { status: 'unreachable', detail }
       : status === 'busy'
         ? { status: 'busy', detail }
-        : { status: 'proof_failed', detail };
+        : status === 'proven_peer_closed'
+          ? { status: 'proven_peer_closed', detail }
+          : { status: 'proof_failed', detail };
     this.settle(connection, outcome);
     this.drop(connection, 'lost');
   }

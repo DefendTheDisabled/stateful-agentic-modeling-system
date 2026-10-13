@@ -27,7 +27,6 @@ function makeSessionContext(): SessionContext {
     last_activity_at: '2026-06-18T12:00:00',
     recent_term_windows: new Map(),
     recentTurns: [],
-    lastMessageFingerprint: null,
     last_critical_check_at: null,
     message_count: 0,
   };

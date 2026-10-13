@@ -25,14 +25,12 @@ import type { SessionManager } from './session.js';
 import type { SamsConfig } from './config.js';
 import { samsDebug } from '../core/debug.js';
 import { COMPACT_SUMMARY_PASSTHROUGH_TOKENS } from '../constants.js';
-import { ENTRY_TYPES, embeddingRecoveryClass } from '../types.js';
-import {
-  getEmbeddingAvailability,
-  selectInstructionText,
-} from '../core/embedding-health.js';
+import { ENTRY_TYPES } from '../types.js';
 import {
   hasAdoptedLifecycleAuthority,
   readMigrationStatus,
+  readMigrationStatusResult,
+  type MigrationStatusResult,
 } from './lifecycle-authority.js';
 
 // ─── Types ───────────────────────────────────────────────────
@@ -313,7 +311,7 @@ try {
   samsDebug.warn('system-instructions', 'Failed to load system instruction prompts — using minimal fallbacks', {
     error: err instanceof Error ? err.message : String(err),
   });
-  BASE_INSTRUCTIONS = "[SAMS] Session-start state (<sams:state>) and activation notices (<sams:activation>) are message text, not tool outputs. SAMS replays or recomputes session-start state across turns and delivers activation notices when emitted. Results from sams_search and sams_get_state are ordinary tool outputs; manage each by its value to the work ahead, not by its SAMS origin; identified state can be retrieved again when needed.";
+  BASE_INSTRUCTIONS = "[SAMS] Session-start state (<sams:state>) and activation notices (<sams:activation>) are message text, not tool outputs. Compressing a stored <sams:state> block or notice does not cause SAMS to send it again; current state remains available through sams_search and sams_get_state. Results from sams_search and sams_get_state are ordinary tool outputs; manage each by its value to the work ahead, not by its SAMS origin; identified state can be retrieved again when needed.";
   STATE_UPDATE_INSTRUCTIONS = '[SAMS State Updates] Load /sams-state-update before tasking state-manager. Task state-manager after major decisions, working-model changes, before delegation, approaching compaction.';
   SETUP_INSTRUCTIONS = '[SAMS Setup] SAMS plugin is installed but state_update_agents is not configured. Discuss with user which agents should help with state updates.';
 }
@@ -429,6 +427,8 @@ export class SystemInstructionHandler {
   private excludedAgents: Set<string>;
   private migrationStatus: string | null;
   private readonly db: Database;
+  /** Text only, never lifecycle authority. Inactivity bookkeeping cannot retire a resumption. */
+  private readonly sessionSnapshots = new Map<string, { agentName: string; text: string }>();
 
   constructor(db: Database, config: SamsConfig) {
     this.db = db;
@@ -448,30 +448,17 @@ export class SystemInstructionHandler {
    * sessionIsSubagent: derived from session.parentID !== undefined when available.
    */
   getInstructions(agentName: string, sessionIsSubagent?: boolean, sessionId?: string): string | null {
-    // CP-061: status is dynamic state. Re-read on every system transform;
-    // constructor/process-lifetime state must never authorize a payload.
-    this.refreshConfig();
+    // CP-stm-079 amends CP-061 for TEXT only. Keep the authority sample live,
+    // including on snapshot hits and read failures: readiness and payload gates
+    // never take authority from cached prompt bytes.
+    const statusRead = this.refreshConfig();
+    if (this.isExcluded(agentName)) return null; // gates precede lookup; null is never captured
+    if (sessionId) {
+      const snapshot = this.sessionSnapshots.get(sessionId);
+      if (snapshot?.agentName === agentName) return snapshot.text;
+    }
     let instructions = buildInstructions(agentName, this.config, this.excludedAgents, sessionIsSubagent, this.migrationStatus);
     if (instructions === null) return null; // excluded
-
-    // CP-062 C-09 — surface the realm-local availability condition (§6.12).
-    //
-    // Read LIVE through the pure getter on every invocation. It MUST NOT be
-    // captured in this handler's constructor or cached on the instance:
-    // `SystemInstructionHandler` is constructed once and stored in plugin state,
-    // so a captured condition would persist for the process lifetime and leave
-    // stale warning text in every later turn after a late settlement cleared it
-    // — the precise failure the clear-on-settlement rule exists to prevent
-    // (§11.3 item 35).
-    //
-    // Excluded agents never reach here (buildInstructions returned null above),
-    // and unidentified subagents fail closed earlier, in plugin/index.ts.
-    const availability = getEmbeddingAvailability();
-    if (!availability.available) {
-      const role = sessionIsSubagent === true ? 'delegated' : 'primary';
-      const text = selectInstructionText(role, embeddingRecoveryClass(availability.reason));
-      instructions += `\n\n${text}`;
-    }
 
     // Session ID injection — all non-excluded agents, BEFORE state-manager blocks
     // This is the OpenCode session ID — the same one stored in SAMS sessions table
@@ -479,7 +466,7 @@ export class SystemInstructionHandler {
       instructions += `\n\nYour session ID: ${sessionId}`;
     }
 
-    // Pending summary notification — state-manager only
+    // Pending-summary table is part of the first eligible session snapshot (C-B2).
     if (hasAdoptedLifecycleAuthority(this.migrationStatus) && isStateManager(agentName)) {
       try {
         const activeTypePlaceholders = ENTRY_TYPES.map(() => '?').join(', ');
@@ -498,10 +485,11 @@ export class SystemInstructionHandler {
           const rows = pending
             .map(r => `| ${r.entry_id} | ${r.estimated_tokens} | ${r.title ?? '(untitled)'} |`)
             .join('\n');
-          return instructions + '\n\n' +
+          instructions += '\n\n' +
             `## Pending compact_summary Generation\n\n` +
-            `The following entries need concise summaries. Read each via \`sams_get_state\`, ` +
-            `generate a summary capturing the key point, and write via \`sams_update\` with the \`compact_summary\` parameter.\n\n` +
+            `At the start of this session, the following entries needed concise summaries. Read each via \`sams_get_state\`; ` +
+            `skip any that has been invalidated or superseded, or whose \`metadata.compact_summary_source\` is no longer \`extractive\` (another session has already summarized it). ` +
+            `Otherwise generate a summary capturing the key point, and write via \`sams_update\` with the \`compact_summary\` parameter.\n\n` +
             `| entry_id | tokens | title |\n|----------|--------|-------|\n${rows}\n\n` +
             `If you don't complete all entries, the remaining will be presented to the next state-manager session.`;
         }
@@ -512,6 +500,16 @@ export class SystemInstructionHandler {
       }
     }
 
+    // The role and lifecycle sample must be known. Identity placeholders are
+    // not real agent identities (T-B5c), so their per-call guesses are not held.
+    if (sessionId && statusRead.ok && sessionIsSubagent !== undefined
+      && agentName !== 'unknown' && agentName !== 'primary') {
+      this.sessionSnapshots.set(sessionId, { agentName, text: instructions });
+      if (this.sessionSnapshots.size > 512) {
+        const oldest = this.sessionSnapshots.keys().next().value;
+        if (oldest !== undefined) this.sessionSnapshots.delete(oldest);
+      }
+    }
     return instructions;
   }
 
@@ -524,7 +522,7 @@ export class SystemInstructionHandler {
   getConfig(): StateUpdateAgentsConfig { return this.config; }
   getExcludedAgents(): Set<string> { return this.excludedAgents; }
 
-  /** Get current migration status */
+  /** Latest LIVE authority sample, not the status under which a text snapshot was built. */
   getMigrationStatus(): string | null { return this.migrationStatus; }
 
   /**
@@ -535,7 +533,9 @@ export class SystemInstructionHandler {
    * 'unconfigured' (Kimi FM-3.3). Only migration_status (STATE) is refreshed. This method
    * Called by every getInstructions() evaluation under CP-061.
    */
-  refreshConfig(): void {
-    this.migrationStatus = readMigrationStatus(this.db);
+  refreshConfig(): MigrationStatusResult {
+    const result = readMigrationStatusResult(this.db);
+    this.migrationStatus = result.ok ? result.value : null;
+    return result;
   }
 }

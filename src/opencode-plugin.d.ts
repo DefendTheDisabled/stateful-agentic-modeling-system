@@ -82,6 +82,16 @@ declare module '@opencode-ai/plugin' {
 
   export type PluginOptions = Record<string, unknown>;
 
+  /** Host `SessionForkInfo` (packages/plugin/src/index.ts), passed to `experimental.session.forked`. */
+  export interface SessionForkInfo {
+    readonly sourceSessionID: string;
+    readonly targetSessionID: string;
+    readonly forkPoint?: string;
+    readonly messageIDMap: Readonly<Record<string, string>>;
+    readonly partIDMap: Readonly<Record<string, string>>;
+    readonly copiedCallIDs: readonly string[];
+  }
+
   export type PluginInput = {
     client: any;
     project: any;
@@ -116,7 +126,12 @@ declare module '@opencode-ai/plugin' {
         messageID?: string;
         variant?: string;
       },
-      output: { message: any; parts: any[] },
+      output: {
+        message: any;
+        parts: any[];
+        /** CP-ocp-048 H10: present (as `[]`) only on a host with stored notices. */
+        notices?: Array<{ producer: string; key: string; text: string; kind?: 'event' | 'context' }>;
+      },
     ) => Promise<void>;
     'chat.params'?: (input: any, output: any) => Promise<void>;
     'chat.headers'?: (input: any, output: any) => Promise<void>;
@@ -142,7 +157,23 @@ declare module '@opencode-ai/plugin' {
       },
     ) => Promise<void>;
     'experimental.chat.messages.transform'?: (
-      input: {},
+      // CP-ocp-048 H4: every field optional; an older host passes `{}`.
+      input: {
+        sessionID?: string;
+        responseID?: string;
+        model?: { providerID: string; modelID: string };
+        notices?: {
+          requestOnly?: 'allow' | 'refuse';
+          store?: (input: {
+            producer: string;
+            key: string;
+            text: string;
+            kind?: 'event' | 'context';
+          }) => Promise<'stored' | 'existing' | 'refused'>;
+        };
+        presentation?: { declare?: (ids: string[]) => void };
+        purpose?: 'prompt' | 'compaction';
+      },
       output: {
         messages: {
           info: any;
@@ -156,6 +187,7 @@ declare module '@opencode-ai/plugin' {
         system: string[];
       },
     ) => Promise<void>;
+    'experimental.session.forked'?: (input: SessionForkInfo) => Promise<void>;
     'experimental.session.compacting'?: (
       input: { sessionID: string },
       output: { context: string[]; prompt?: string },

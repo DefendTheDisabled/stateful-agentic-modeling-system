@@ -58,10 +58,9 @@ import {
   type RealmAvailabilityHooks,
 } from '../../src/embedding/broker/availability.js';
 import {
-  FROZEN_INSTRUCTION_TEXTS,
+  FROZEN_TOAST_PAYLOADS,
   getEmbeddingAvailability,
   resetEmbeddingHealthForTests,
-  selectInstructionText,
 } from '../../src/core/embedding-health.js';
 import { embeddingRecoveryClass } from '../../src/types.js';
 import {
@@ -1434,17 +1433,18 @@ describe('CP-063 B3 — broker availability reaches CP-062 realm readers', () =>
     expect(embeddingRecoveryClass('broker_composition_refused')).not.toBe('broker_may_recover');
   });
 
-  test('the instruction text an agent receives is broker-specific in both roles', () => {
-    for (const role of ['primary', 'delegated'] as const) {
-      const text = selectInstructionText(role, embeddingRecoveryClass('broker_unavailable'));
-      expect(text).toBe(FROZEN_INSTRUCTION_TEXTS[`${role}:broker_may_recover`]);
-      // The two false statements this third class exists to avoid. Reusing either existing
-      // class would have produced exactly one of them, so their ABSENCE is what discriminates.
-      expect(text).not.toContain('an embedding operation has not settled');
-      expect(text).not.toContain('it ends when this OpenCode/Bun process is replaced');
-      // …and the negative clause every frozen text must carry (§11.3 item 34).
-      expect(text).toContain('Do not investigate, restart anything');
-    }
+  test('the toast a user receives for a broker outage is broker-specific', () => {
+    // CP-stm-079 C-B1 deleted the system-prompt text this arm used to pin (an agent now learns of
+    // the outage from the `semantic_unavailable` field on its search results), so the surviving
+    // frozen statement about a broker outage is the toast, selected by the same recovery class.
+    const payload = FROZEN_TOAST_PAYLOADS[`entered:${embeddingRecoveryClass('broker_unavailable')}` as 'entered:broker_may_recover'];
+    expect(payload).toBe(FROZEN_TOAST_PAYLOADS['entered:broker_may_recover']);
+    // The two false statements this third class exists to avoid. Reusing either existing
+    // class would have produced exactly one of them, so their ABSENCE is what discriminates.
+    expect(payload.message).not.toContain('An embedding operation has not settled');
+    expect(payload.message).not.toContain('recovery is replacement of that process');
+    expect(payload).not.toBe(FROZEN_TOAST_PAYLOADS['entered:may_self_clear']);
+    expect(payload).not.toBe(FROZEN_TOAST_PAYLOADS['entered:replace_realm']);
   });
 
   test('MUTATION — drop the wiring and the identical failures reach nothing', () => {

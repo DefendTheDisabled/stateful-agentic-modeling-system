@@ -102,8 +102,8 @@ export function openReadonly(dbPath: string): Database {
 
 /**
  * Open the internal plugin connection.
- * This connection loads sqlite-vec during startup and is never used for agent SQL.
- * Extension loading is isolated to this connection only (Layer 4).
+ * This handle creates vec0 tables during startup and is never used for agent SQL.
+ * Native sqlite-vec loading also occurs on the governed write/read and routed target handles.
  */
 export function openInternal(dbPath: string): Database {
   const db = new Database(dbPath, { create: true });
@@ -116,7 +116,9 @@ export function openInternal(dbPath: string): Database {
  * Returns status indicating whether vec0 is available.
  * 
  * Per HM-01-003: extension loading in try/catch, separate from core migration.
- * Only call this on the internal plugin connection (Layer 4).
+ * Load natively on each connection that uses vec0, using the code-selected package path.
+ * Layer 4 separates native loading from SQL load_extension(), which the tested Bun binding
+ * disables; Layer 3 independently rejects that function token in agent SQL.
  */
 export function loadExtensions(db: Database): { vecLoaded: boolean } {
   try {

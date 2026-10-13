@@ -227,6 +227,21 @@ const RETIRED_MODEL_ALLOWANCES = [
     ...TEST_FIXTURE_REFS,
   ),
   ...allowance(
+    'CP-stm-082 backup copy/status fidelity fixture includes a retired physical type, never active work',
+    /CP-stm-082 T5: all copy statuses reset|sourceRows\.map\(row =>/u,
+    'nested:tests/lifecycle/backup.test.ts',
+  ),
+  ...allowance(
+    'CP-stm-082 search-filter negative fixture excludes the retired physical type',
+    /const decoys: Record|add\(db, 'retired',/u,
+    'nested:tests/read/search-filter-consistency.test.ts',
+  ),
+  ...allowance(
+    'CP-stm-082 vector-eligibility negative fixture excludes the retired physical type',
+    /seed\(db, 'retired-nearer',/u,
+    'nested:tests/read/search-vector-eligibility.test.ts',
+  ),
+  ...allowance(
     'current retirement source probe and synthetic detector control',
     /ALLOWANCES|CENSUS_RULES|positiveByRule|safeLookalikes|pattern:|literalPattern|source probe|synthetic|classification|purpose|anchor|allowance\s*\(|expect\s*\(|not\.toContain/iu,
     SELF_REF,
@@ -938,6 +953,24 @@ describe('CP-070 B-11 executable retirement census', () => {
     ]) {
       const file = CURRENT_SHIPPING_FILES.find(candidate => candidate.ref === ref)!;
       expect(findOccurrences(file, physicalRule).length, `${ref} physical-token control did not fire`).toBeGreaterThan(0);
+    }
+  });
+
+  test('CP-stm-082 fixture allowances classify only its six occurrence-local negative controls', () => {
+    const rule = CENSUS_RULES.find(item => item.id === 'context_consolidated')!;
+    for (const ref of [
+      'nested:tests/lifecycle/backup.test.ts',
+      'nested:tests/read/search-filter-consistency.test.ts',
+      'nested:tests/read/search-vector-eligibility.test.ts',
+    ]) {
+      const file = CURRENT_SHIPPING_FILES.find(item => item.ref === ref)!;
+      expect(file).toBeDefined();
+      const hits = findOccurrences(file, rule);
+      expect(hits).toHaveLength(2);
+      expect(hits.every(item => item.purpose?.startsWith('CP-stm-082 '))).toBe(true);
+      const activeUse = findOccurrences({ ref, text: "const activeProducerType = 'context_consolidated';" }, rule);
+      expect(activeUse).toHaveLength(1);
+      expect(activeUse[0]!.purpose).toBeUndefined();
     }
   });
 

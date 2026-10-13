@@ -10,6 +10,7 @@ export {
   resolveOpenCodeDbPath,
   resolveOpenCodeProjectId,
   getLatestUserAgent,
+  getSessionParentStatus,
   sessionList,
   sessionRead,
   sessionSearch,

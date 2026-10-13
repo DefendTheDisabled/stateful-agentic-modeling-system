@@ -72,8 +72,8 @@
  * discriminate hung from serving, and it was the only gate between two failed probes and
  * `terminateTree`.
  *
- * **What bounds it now** is that the two routes by which a *healthy* supervisor could present as
- * non-serving have been addressed at their source — **one closed, one narrowed**, and which is
+ * **What bounds it now** is that three routes by which a *healthy* supervisor could present as
+ * non-serving have been addressed at their source — **two closed, one narrowed**, and which is
  * which is stated below — so the two-observation rule sees load and retirement as the benign
  * events they are:
  *
@@ -92,12 +92,16 @@
  *     lock at all. Previously every §4.9 idle exit passed through it, and a client arriving
  *     inside that window would terminate an orderly-retiring supervisor and elect a successor
  *     beside it — two live model owners, the adversarial lens's FINDING 1.
+ *   - **Duplicate identity refusal after proof** is closed by CP-stm-079: C-A1 shares one
+ *     compatible client per realm; C-A2 classifies post-proof closes and outbound faults as
+ *     `proven_peer_closed`, refused at triage and at either under-lock probe. This protection
+ *     works even when an older broker owns the endpoint; it needs no new wire frame.
  *   - **Under the lock**, an absent pair is `endpoint_vanished` for every entrance — as it
  *     always has been, because the paired read precedes the probe. Stated here as a standing
  *     protection rather than as a Stage-B gain, because it is one.
  *   - **The re-probe gap for the `endpoint_unreachable` entrance exceeds
  *     {@link HANDSHAKE_DEADLINE_MS}**, so no single handshake-deadline saturation can span
- *     both probes. Defence in depth: the cap route above already cannot produce this entrance.
+ *     both probes. Defence in depth for the cap route's narrowed residual above.
  *
  * The residual is stated rather than dissolved: a supervisor genuinely wedged for longer than
  * these windows is terminated, which is what DD-10 is *for*. The claim is not that termination
@@ -370,7 +374,9 @@ export type NotApplicableReason =
    * healthy supervisor repair-eligible — §13.5.1's *"licence to kill a healthy supervisor"*,
    * reached through the very mechanism added to bound a stall.
    */
-  | 'connect_timeout';
+  | 'connect_timeout'
+  /** CP-stm-079: proof succeeded before close/write failure. Never repair-eligible. */
+  | 'proven_peer_closed';
 
 export type MonitorOutcome =
   /** Triage refused before the lock was taken. No side effect whatsoever. */
@@ -416,6 +422,8 @@ export type MonitorOutcome =
    * real failure plus one non-observation. Released instead, exactly as `peer_busy` is.
    */
   | { readonly status: 'connect_timeout'; readonly detail: string }
+  /** Proof succeeded at either under-lock probe, then the connection closed. */
+  | { readonly status: 'proven_peer_closed'; readonly detail: string }
   /**
    * The generation pair CHANGED between the two under-lock probes (§4.11.3's M-3
    * discriminator requires them *"against an unchanged pair"*).
@@ -667,6 +675,8 @@ export function triage(
       // reached the case above. Refused here, and §4.7's budget plus a post-election bounded
       // wait are what the client does about it instead.
       return 'peer_busy';
+    case 'proven_peer_closed':
+      return 'proven_peer_closed';
     case 'endpoint_connect_timeout':
       // The client abandoned its own connect at the §4.4 bound. Nothing was learned about the
       // peer, so there is nothing here to repair ON — see {@link 'connect_timeout'}. §4.7's
@@ -806,6 +816,7 @@ export async function monitor(
        * serve, and this client never got far enough to see the peer serve or refuse.
        */
       | { readonly kind: 'connect_timeout'; readonly detail: string }
+      | { readonly kind: 'proven_peer_closed'; readonly detail: string }
       | { readonly kind: 'records'; readonly absent: boolean; readonly detail: string };
 
     const probeUnderLock = async (): Promise<UnderLock> => {
@@ -866,6 +877,9 @@ export async function monitor(
         // one real failure plus one non-observation must not terminate a tree.
         return { kind: 'connect_timeout', detail: outcome.detail };
       }
+      if (outcome.status === 'proven_peer_closed') {
+        return { kind: 'proven_peer_closed', detail: outcome.detail };
+      }
 
       // `reason` is narrower than `ProbeOutcome['status']`, so a probe outcome added without a
       // branch above fails to compile HERE. That is the compiler-covered half of this change;
@@ -874,7 +888,7 @@ export async function monitor(
     };
 
     const settleNonDestructive = (
-      probe: UnderLock & { kind: 'records' | 'proven' | 'busy' | 'connect_timeout' },
+      probe: UnderLock & { kind: 'records' | 'proven' | 'busy' | 'connect_timeout' | 'proven_peer_closed' },
     ): MonitorOutcome => {
       // PROVEN and serving under the stable snapshot. §4.11.3: release without termination.
       // This is the branch that keeps a healthy post-rotation supervisor alive.
@@ -885,6 +899,7 @@ export async function monitor(
       // repair on — and this is reached only as M-3's second probe, where the alternative is
       // terminating a tree on one failure plus one non-observation.
       if (probe.kind === 'connect_timeout') return { status: 'connect_timeout', detail: probe.detail };
+      if (probe.kind === 'proven_peer_closed') return { status: 'proven_peer_closed', detail: probe.detail };
       // Both records absent means the generation retired cleanly between discovery and now.
       // Nothing to terminate; not a proof failure. **Gated on this observation, for every
       // entrance** — the Stage-A reading keyed it on `unproven_peer`, which left the DD-10
@@ -946,7 +961,7 @@ export async function monitor(
     // was `unproven_peer`. That combination now proceeds to the tree instrument instead.
     //
     // **So this is a net widening of destructive repair, and its safety is compositional
-    // rather than local.** It is warranted only because the two routes by which a *healthy*
+    // rather than local.** It is warranted only because the three routes by which a *healthy*
     // supervisor could present as a present-pair/silent-endpoint have been addressed at
     // source — and they are NOT symmetric:
     //
@@ -959,9 +974,11 @@ export async function monitor(
     //     `unreachable`. On that route **M-3's two consecutive failures at 5,250 ms is the
     //     remaining gate, not the refusal** (measured residual: 0 of 1,825 real refusals,
     //     evidence §b7 — small, but a rate rather than a closure).
+    //   - CP-stm-079 closes duplicate-identity refusal: one compatible client per realm,
+    //     and post-proof close/write failure excluded at triage AND both under-lock probes.
     //
-    // Remove either and this widening becomes the defect the audit found. It is recorded that
-    // way deliberately — a reader who deletes one of those two must know that this line stops
+    // Remove any and this widening becomes the defect the audit found. It is recorded that
+    // way deliberately — a reader who deletes one of these protections must know that this line stops
     // being safe.
     //
     // What reaches here is therefore the hung-supervisor case: a present pair whose endpoint

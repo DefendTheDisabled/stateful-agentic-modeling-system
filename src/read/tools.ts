@@ -7,11 +7,11 @@
  * via sams_sql with change-tracking SQL patterns.
  *
  * ⚠ sams_sql 5-layer security (HM-01-004):
- *   Layer 1: readonly connection for reads
- *   Layer 2: PRAGMA query_only
+ *   Layer 1: project reads use readDb; project writes/maintenance use db; federation shares a writable handle
+ *   Layer 2: project readDb initially sets PRAGMA query_only
  *   Layer 3: Pre-execution SQL validation (statement + table + function filtering)
- *   Layer 4: Extension loading isolation (only internal connection)
- *   Layer 5: Query timeout + row limits
+ *   Layer 4: fixed-path native extension loading; SQL load_extension is disabled by the tested binding and rejected by Layer 3
+ *   Layer 5: elapsed-time monitoring + row limits (no query interruption)
  * ⚠ Tool returns are JSON at API boundary — NO XML wrapping (HM-04-002)
  * ⚠ Deterministic tie-breaking: modified_at DESC, entry_id ASC (HM-03-012)
  */

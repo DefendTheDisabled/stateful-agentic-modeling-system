@@ -1,5 +1,6 @@
 # SAMS - Embedding Incident Containment (Developer Contract)
 Author: Partner-Opus 2026-08-27T05:47-05:00
+Edited by: Partner-GPT 2026-10-08T23:36-05:00 — CP-stm-079: remove system-prompt visibility claims; search metadata and toast stay live.
 
 ---
 
@@ -119,7 +120,7 @@ The callback captures exactly one value at arming: an immutable `epoch`. Every o
 
 ### 2.6 The availability condition (`core/embedding-health.ts`)
 
-Realm-singleton at `Symbol.for('dtd.sams.embedding-health.v1')`. It lives in `core/` so `plugin/system-instructions.ts` can read it without importing from `write/`; the guard writes to it and there is no import cycle. **§2.0's boundary governs this singleton exactly as it governs the guard.**
+Realm-singleton at `Symbol.for('dtd.sams.embedding-health.v1')`. It lives in `core/` so search-result reporting can read it without importing from `write/`; the guard writes to it and there is no import cycle. **§2.0's boundary governs this singleton exactly as it governs the guard.** Availability no longer changes system-prompt text (CP-stm-079). Agents see live degradation metadata on `sams_search`, `file_search` and `session_search`; the user keeps the toast. A directory-local broker composition conflict supplies metadata without a realm mirror, health transition or toast.
 
 The transition API owns claim atomicity:
 
@@ -217,6 +218,6 @@ The durable fix is to **calibrate the instrument before trusting its result**: p
 - **Construction rejection before a pipeline is returned** leaves SAMS with no object to register, retain, or control.
 - **A weak target already collected** at terminal transition can only be recorded as no longer controllable.
 - **Another Worker/process/realm bypasses terminal state**, because the guard does not coordinate them. Operator recovery must ensure the poisoned OS process is gone before replacement.
-- **A behaviour-substituting carrier *inside* the realm defeats both singletons.** It is excluded by the §2.0 precondition rather than defended against, and it can falsify guard state, health state, all three visibility surfaces, the claim decision, and the carrier disclosure itself. No test and no statement in this document claims otherwise; the accompanying Proxy fixtures characterize the boundary, they do not defend it.
-- **`hook_enabled: false`** disables system-instruction surfacing. The search metadata, toast, and operational log remain; instruction coverage is **not** promised there.
+- **A behaviour-substituting carrier *inside* the realm defeats both singletons.** It is excluded by the §2.0 precondition rather than defended against, and it can falsify guard state, health state, both visibility surfaces, the claim decision, and the carrier disclosure itself. No test and no statement in this document claims otherwise; the accompanying Proxy fixtures characterize the boundary, they do not defend it.
+- **`hook_enabled: false`** does not disable search metadata, toast or operational logging. Availability is not a system-instruction contribution under any hook setting.
 - **`EMBEDDING_INIT_UNAVAILABLE_MS` is provisional** pending a cold-start measurement, and is labelled so wherever it appears.

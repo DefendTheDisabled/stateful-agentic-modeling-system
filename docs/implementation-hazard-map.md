@@ -1,5 +1,6 @@
 # SAMS v0.21.1 — Implementation Hazard Map
 Author: Principal-Partner 2026-03-13
+Edited by: Partner-GPT 2026-10-11T18:49-05:00 — CP-stm-082 audit C3/revised D4: all backup-copy statuses become pending after wholesale vector cleanup; current active-type regeneration stays bounded and source/unique data stay preserved. Remove the false-complete archived-copy exception.
 
 ---
 
@@ -46,13 +47,13 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Right**: Core migration first (always succeeds), then `loadExtension('vec0')` on internal connection in try/catch, then vec0 DDL in a separate try/catch. If either fails: `vec_available = false`, proceed in FTS5-only mode.
 - **Why**: vec0 uses extension-specific DDL syntax. If the extension isn't loaded (missing binary, architecture mismatch), the DDL fails — and if it's in the core migration, SAMS won't start at all.
 
-### HM-01-004: Three database connections, not one
+### HM-01-004: Three project connections and the native/SQL extension boundary
 - **Spec**: §5.1 (sams_sql security model)
 - **Discovered**: CP-005.01 / Assessment 4
 - **Trap**: Using a single database connection for everything
-- **Wrong**: One `Database` instance shared between agent SQL, internal operations, and extension loading
-- **Right**: Three connections: (1) **Read connection** opened with `{readonly: true}` + `PRAGMA query_only = ON` for sams_sql read mode; (2) **Governed write connection** for sams_sql write mode (Layer 3 validated); (3) **Internal plugin connection** that loads sqlite-vec during startup, never used for agent SQL.
-- **Why**: The original spec required `sqlite3_set_authorizer` — a C API function not exposed by any JS binding. The redesigned 5-layer security model uses connection separation as the primary enforcement mechanism.
+- **Wrong**: Treating the internal handle as the tool-write connection or the only native loader, or claiming an agent-SQL connection has no loaded extension.
+- **Right**: Project handles: (1) **Read connection** opened with `{readonly: true}`, initially setting `PRAGMA query_only = ON`, for project `sams_sql` reads; (2) **Governed write connection** for validated agent writes/approved maintenance and ordinary SAMS tools; (3) **Internal connection** for vec0 DDL, never agent SQL. All three load sqlite-vec natively when available, as do routed target handles. Federation read/write SQL shares a writable handle with no query-only/read-only engine barrier and no extension loaded. Layer 4's boundary is the code-selected native load versus SQL `load_extension()`: the SQL function is disabled on tested Bun 1.3.14 / Windows x64, independently of Layer 3's token ban; registered extension functions/modules remain callable. Reverify the engine boundary for another binding/platform or a binding change.
+- **Why**: Native loading does not enable the SQL loader. Connection separation, validation and the tested engine property are distinct controls, not a claim of complete SQL security; the outstanding PRAGMA/native-pointer/elapsed-time findings are outside CP-stm-082 (§10).
 
 ### HM-01-005: Embedding model is @huggingface/transformers v3, not @xenova
 - **Spec**: §2.7 (Integration Specifications)
@@ -206,13 +207,13 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Right**: `sigmoid_gate(x) = 1.0 / (1.0 + EXP(-CONTENT_GATE_STEEPNESS * (x - CONTENT_GATE_CENTER)))` then `content_gate = MAX(sigmoid_gate(cosine_sim), floor)` with CENTER=0.35, STEEPNESS=12.0
 - **Why**: Linear content_gate produced a 22% score difference between 0.45 and 0.55 cosine similarity — disproportionate for a signal that noisy. Sigmoid treats it as a relevance gate with smooth transitions.
 
-### HM-03-004: Foundational entries bypass search-path gatekeeper
+### HM-03-004: No foundational bypass of the search-path gatekeeper
 - **Spec**: §5.2 Step 5, §6.2
-- **Discovered**: CP-002.04 / Assessment 2
-- **Trap**: Applying the relevance gatekeeper to foundational entries on the search path
-- **Wrong**: `IF semantic_sim < 0.25 AND keyword_match = 0 AND trigger_match = 0: EXCLUDE` — excludes foundational entries
-- **Right**: `IF semantic_sim < 0.25 AND keyword_match = 0 AND trigger_match = 0 AND foundational = 0: EXCLUDE` — foundational entries always pass
-- **Why**: Without this bypass, foundational entries are excluded by the gatekeeper BEFORE reaching the content_gate where their floor (0.40) would apply. The whole point of the foundational flag is defeated.
+- **Discovered**: CP-002.04 / Assessment 2 (bypass added); CP-030.04 (bypass removed from code); CP-stm-080 (this entry corrected)
+- **Trap**: Exempting foundational entries from the relevance gatekeeper on the search path
+- **Wrong**: `... AND foundational = 0: EXCLUDE` — lets foundational entries appear with unattenuated scores regardless of query relevance
+- **Right**: `IF (semantic_sim IS NULL OR semantic_sim < T) AND keyword_match = 0 AND trigger_match = 0: EXCLUDE` for every entry, foundational included; `semantic_sim` is the true cosine `1 − d²/2` from vec0's L2 distance, T = 0.57 (nomic-embed-text-v1.5, query as written; evidence `Artifacts_Agents/evidence/cp080/CP-stm-080-calibration-evidence.md`)
+- **Why**: Search applies no content_gate, so nothing would attenuate a bypassed entry. The injection path has no gatekeeper at all: there the content_gate floor (0.40) attenuates foundational entries instead of excluding them.
 
 ### HM-03-005: Content gate foundational floor is 0.40, default floor is 0.10
 - **Spec**: §6.2 (Content Gating), Appendix B
@@ -314,13 +315,12 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Right**: (1) Strip FTS5 control characters: `*`, `"`, `'`, `^`, `(`, `)`, `[`, `]`. (2) Remove standalone operator keywords: AND, OR, NOT, NEAR (case-insensitive, word-boundary). (3) Split on whitespace, remove stop words, join with OR.
 - **Why**: FTS5 parser crashes on mismatched quotes or reserved keywords in user text. Severity elevated from SHOULD to MUST in CP-006.08.
 
-### HM-04-004: HyDE template is simple string concatenation, zero-LLM
-- **Spec**: §5.2/§5.7
-- **Discovered**: CP-005.13 / Assessment 4
-- **Trap**: Implementing HyDE with LLM-generated hypothetical documents
-- **Wrong**: Calling an LLM to generate hypothetical matching content
-- **Right**: `hyde_text = "Relevant project state for query: " + query + ". Include decisions, constraints, working-model entries, observations, and todos that directly answer the request."` — template concatenation, no LLM
-- **Why**: Phase 1 HyDE is template-based. Single template for all query types. Phase 2 adds typed templates after calibration data is available.
+### HM-04-004: RETIRED by CP-stm-080 — no query template ("HyDE")
+- **Spec**: §5.2 step 2, §5.7
+- **Discovered**: CP-005.13 / Assessment 4 (template added); retired by CP-stm-080
+- **Status**: Retired. `sams_search` embeds the query as written with `embedQuery(query)`; the provider prepends the model's `search_query: ` prefix, which supplies the query/document asymmetry. The `query_expanded` output field is removed.
+- **Trap**: Reintroducing a fixed template or LLM expansion around the query before embedding
+- **Why**: The former fixed template (`"Relevant project state for query: " + query + ". Include decisions, ..."`) carried no query-specific content, pulled every query toward general overview entries and lifted unrelated queries into the similarity range of related ones (CP-stm-080 §2.4). Any reintroduction needs new evidence and a CP.
 
 ### HM-04-005: keyword_match is presence/absence, not a threshold
 - **Spec**: §5.2 Step 5, §6.2
@@ -329,6 +329,7 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Wrong**: `keyword_match = bm25_score > some_threshold`
 - **Right**: `keyword_match = 1` if the entry appeared in FTS5 MATCH results, `0` otherwise. Presence flag regardless of BM25 magnitude.
 - **Why**: The relevance gatekeeper condition `keyword_match = 0` means "not returned by FTS5 MATCH" — a binary test, not a score threshold.
+- **Status (CP-stm-080)**: Unchanged — the keyword rule stays K0, presence in the keyword list.
 
 ### HM-04-006: sams_rate_retrieval is state-manager ONLY
 - **Spec**: §2.5 (Tool Access Model), §5.1
@@ -673,6 +674,22 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Wrong**: Always computing session distance as `current_index - last_useful_index` — undefined for entries created this session with no prior access
 - **Right**: When `created_session_index == current_session_index`: RS = 1.0 (maximally fresh). When `last_useful_accessed_session_index == current_session_index`: session_distance = 0.
 - **Why**: New entries should be maximally fresh. Without this, they'd use the fallback path and potentially get a non-zero distance.
+
+### HM-XM-009: Restrict a vec0 KNN with a rowid subquery, never a literal list, and before the cut
+- **Spec**: §5.2 step 2 (all state requests), §5.8, §5.9; CP-stm-080 C1b/C10–C13, DD17; CP-stm-082 B4/B5
+- **Discovered**: CP-stm-080 (2026-10-10), measured on sqlite-vec v0.1.9 / SQLite 3.53
+- **Trap**: Taking the nearest k project-wide and filtering afterwards (by join, `WHERE`, or in JavaScript), or restricting with a literal `rowid IN (?)`
+- **Wrong**: `... WHERE embedding MATCH ? AND k = ?` then dropping rows outside the filter — excluded rows consume the budget (`session_search` kept 10% of its in-session candidates, `file_search` 40%). A one-element literal `rowid IN (?)` is applied after the cut and silently returned zero rows where the right row existed
+- **Right**: `... WHERE embedding MATCH ? AND rowid IN (SELECT id FROM <table> WHERE <eligibility>) AND k = ?`, for every eligible set including a single row; then join metadata outside the KNN (a `MATERIALIZED` CTE keeps the planner from re-running it per outer row). All state requests prefilter active types/current-or-archive eligibility and metadata before the cut with `k = min(M, 4096)`; excluded-vector growth never inflates k. Filtered file search uses `rowid IN (SELECT pf.id FROM project_files pf WHERE pf.file_id IN (SELECT m.id FROM project_file_manifest m WHERE <bound filters>))`, so bindings depend on filters, not manifest cardinality; do not materialize/bind file IDs. Clamp every vector arm to `VEC0_MAX_K = 4096`: above it vec0 errors, the caller's catch empties the arm, and meaning search goes dark without an error
+- **Why**: Both failures return plausible, non-empty hybrid results (keyword hits fill the gap), so no test that only checks for non-empty output notices them. Tests must assert a named vector-only target inside the filter, with nearer rows outside it, and the singleton case
+
+### HM-XM-010: `embedding_status = 'complete'` must mean a vector row exists
+- **Spec**: §4.1 (`sams_update`, `sams_supersede`, `sams_merge`), §4.2 step 10, §4.5 (*Reconcile*, *Claim pattern*), §7.6.1, §8.5 step 3, §9.9; CP-stm-080 C14–C17 and the Part C audit follow-ups (SAMS `8329391`); CP-stm-082 A4/revised D4
+- **Discovered**: CP-stm-080 Part C (2026-10-10/11). On 2026-10-09, 195 current entries in five projects were `complete` with no `vec_state_entries` row. The Part C audit established the cause: every `target_project` write, including one naming the writer's own project, went through `openTargetDb`, whose connection never loaded vec0, so the vector INSERT failed and the catch kept `complete` (all 162 of its 194 entries not created by supersede carry the routed-write `source_project_id`; 0 of 2,818 direct writes are affected)
+- **Trap**: Treating the status as proof of a vector — setting `complete` once embedding succeeds, before or regardless of the vector INSERT, or swallowing a vector-write error and leaving the status as it was
+- **Wrong**: Insert the row as `complete`, then `try { INSERT INTO vec_state_entries … } catch { /* vec0 may not be available */ }`. The entry looks done: backfill claims only `pending`, so it is never retried and meaning search cannot find it. A current active-type missing-vector backlog also defers maintenance's session catch-up, except provider-confirmed `failed` rows (CP-stm-082 A3). Likewise `INSERT OR REPLACE` into vec0 on an occupied rowid: sqlite-vec v0.1.9 rejects it, and the backfill batch rolls back on every retry.
+- **Right**: Record `complete` only after the vector INSERT succeeds; on a caught failure set `pending` and log a warning. Replace a vector with DELETE, then INSERT. Before draining, re-queue current active-type `complete` rows that have no vector row, but treat an unreadable vector table (no vec0 on the connection) as unknown, never as "every vector is missing". sqlite-vec is loaded per connection, so every connection that writes vectors loads it itself, before migrations: `openTargetDb`, bootstrap's writer connection and the contamination script's cleanup connection now do (`loadExtensions` never throws; on failure the write ends `pending`). The guarded legacy `seed-from-projectstate.ts` instead passes explicit null to `writeMigrationEntry`: it requests no embedding, writes no vector and leaves entries `pending` for real backfill, without a mock provider or a new loader. Drain only when the connection has vec0. In the result transaction, write only if the row is still active-type, `in_progress`, unchanged in content and valid; resets outside it touch only claims still `in_progress`. A normal backup drops vector tables wholesale and resets every non-pending state-entry status in the copy, regardless of type/validity, preserving unique data and source entries/vectors. This prevents false completion for archived/retired rows without enlarging work: drain/reconcile/Task 5 still select only current active types, so ordinary backfill does not automatically restore archived meaning search. Rare loader/drop failure may retain vectors with pending status—the benign direction, not completion without a vector.
+- **Why**: A flag that nothing checks against the vector table turns one swallowed error into a permanent gap, because every consumer (backfill, the maintenance hold, search) trusts it. Tests must use real vec0, or a connection without it, and assert the physical vector row, not the status
 
 ---
 

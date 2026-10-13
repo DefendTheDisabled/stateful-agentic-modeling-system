@@ -1,18 +1,23 @@
 /**
- * Tests — CP-062 visibility path (§6.12 instructions, §6.13 search metadata,
- * §6.14 toast).
+ * Tests — CP-062 visibility path (§6.13 search metadata, §6.14 toast) and the
+ * CP-stm-079 C-B1 property that the system prompt does not follow embedding
+ * health.
  *
- * Covers §12.10 rows V-12, V-13, V-14, V-17, V-18, V-19, V-23 and the
- * real-initialization half of V-25, plus the boundary contract behind
- * V-15/V-16.
+ * Covers §12.10 rows V-17, V-18, V-19, V-23 (toast half) and the
+ * real-initialization half of V-25; T-B1 (the system bytes are independent of
+ * health, with a planted mutation the same oracle must reject); and the realm
+ * half of the V-15/V-16 contract.
  *
- * SCOPE NOTE — where V-15's five boundary classes live. §10.4 assigns the
- * end-to-end search-path assertions ("`semantic_unavailable` present when the
- * condition holds and absent otherwise") to the PRESERVATION surfaces
- * `tests/read/search.test.ts` and `tests/files/search.test.ts`, which are
- * §15.2 step 20 — Phase 3. What belongs here, and is asserted here, is the
- * step-16 contract: the annotation is sourced from the §6.12 condition alone,
- * both tool result paths carry it, and `session_search` does not.
+ * SCOPE NOTE — where the search-result contract lives. Since CP-stm-079 C-B1 the
+ * `semantic_unavailable` annotation has two sources (the §6.12 realm condition
+ * and a provider's own local composition refusal) and is carried by three tools
+ * (`sams_search`, `file_search`, `session_search`). The function that applies it
+ * is module-private, so a contract over both sources and all three tools can only
+ * be checked by executing the tools: those arms are in
+ * `tests/plugin/search-degradation-annotation.test.ts`. What is asserted here is
+ * the realm source's own contract. (§10.4 assigns the broader end-to-end
+ * search-path assertions to `tests/read/search.test.ts` and
+ * `tests/files/search.test.ts`, §15.2 step 20 — Phase 3.)
  *
  * Run only through CP-064's supervised entrypoint:
  *   bun run test -- tests/plugin/embedding-visibility.test.ts
@@ -26,11 +31,11 @@ import { tmpdir } from 'node:os';
 import { SystemInstructionHandler } from '../../src/plugin/system-instructions.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import type { SamsConfig } from '../../src/plugin/config.js';
-import type { EmbeddingRecoveryClass } from '../../src/types.js';
-import { createTestDb, cleanupDb } from '../fixtures/test-helpers.js';
+import { embeddingRecoveryClass } from '../../src/types.js';
+import type { EmbeddingUnavailableReason } from '../../src/types.js';
+import { createTestDb, cleanupDb, seedProjectMeta } from '../fixtures/test-helpers.js';
 import {
   EMBEDDING_HEALTH_SYMBOL_KEY,
-  FROZEN_INSTRUCTION_TEXTS,
   FROZEN_TOAST_PAYLOADS,
   clearUnavailable,
   enterUnavailable,
@@ -39,7 +44,6 @@ import {
   registerToastAdapter,
   hasRegisteredToastAdapter,
   resetEmbeddingHealthForTests,
-  selectInstructionText,
   type FrozenToastPayload,
 } from '../../src/core/embedding-health.js';
 import { getEmbeddingRealmGuard } from '../../src/write/embedding-process-guard.js';
@@ -65,30 +69,6 @@ function codeOnly(path: string): string {
     .replace(/(^|[^:])\/\/.*$/gmu, '$1');
 }
 
-/**
- * Extracts a method or constructor body by BRACE MATCHING from its declaration,
- * so a scope claim is bounded by the real closing brace rather than a character
- * count. Calibrated by its own test before any assertion relies on it.
- */
-function methodBody(source: string, declaration: string): string {
-  const start = source.indexOf(declaration);
-  if (start < 0) return '';
-  const open = source.indexOf('{', start);
-  if (open < 0) return '';
-  let depth = 0;
-  for (let i = open; i < source.length; i += 1) {
-    const character = source[i];
-    if (character === '{') depth += 1;
-    else if (character === '}') {
-      depth -= 1;
-      if (depth === 0) return source.slice(open + 1, i);
-    }
-  }
-  return '';
-}
-
-const SYSTEM_INSTRUCTIONS_SOURCE = codeOnly('src/plugin/system-instructions.ts');
-
 function config(overrides: Partial<SamsConfig> = {}): SamsConfig {
   return { ...CONFIG_DEFAULTS, ...overrides } as SamsConfig;
 }
@@ -97,154 +77,205 @@ beforeEach(() => {
   resetEmbeddingHealthForTests();
 });
 
-// ─── V-12 / V-13 / V-14 — the system-instruction path ───────────────────────
+// ─── T-B1 — the system prompt does not follow embedding health ──────────────
+//
+// CP-062's C-09 appended a warning paragraph to every agent's system prompt while the realm's
+// "embeddings unavailable" flag was up, and removed it when the flag cleared. A system prompt that
+// changes with that flag invalidates the provider's cached prefix at every flap, so CP-stm-079
+// C-B1 deleted the append. An agent now learns of degraded semantic search from the
+// `semantic_unavailable` field on the search results it acts on
+// (tests/plugin/search-degradation-annotation.test.ts); the user keeps the toast further down.
+//
+// THE ORACLE. What `getInstructions` returns at each step of an availability episode, compared
+// byte for byte with the healthy baseline, plus a witness that the realm condition really was up
+// at the steps that claim it. Equality across steps the condition never touched would prove
+// nothing, so the witness is asserted before the equality is believed.
+//
+// WHY EVERY ARM RUNS WITH AND WITHOUT A SESSION ID. A per-session snapshot of the prompt text,
+// once one exists, hides a live append for any call that carries an ID: those calls would stay
+// equal even with the append back. Only the ID-less calls, which build the text afresh every time,
+// establish that the append itself is gone.
+//
+// ITS CALIBRATION. The same episode runner and the same divergence function are run over a handler
+// that re-adds the old append at the observation point. They must reject it at exactly the steps
+// where the condition is up, and the independent absence check must flag the same steps.
 
-describe('CP-062 §6.12 / C-09 — system-instruction surfacing', () => {
-  test('CALIBRATION: the scope extractor discriminates before anything trusts it', () => {
-    // Pass a positive case and a confusable negative through the SAME path and
-    // require OPPOSITE results. Six instrument-calibration failures in this
-    // implementation effort were all one class — a text-proximity heuristic
-    // standing in for a structural claim — so the extractor is calibrated here
-    // rather than assumed.
-    const fixture = 'class X { constructor(a) { this.a = a; } run() { if (a) { return probe(); } } }';
-    expect(methodBody(fixture, 'constructor(').includes('probe()')).toBe(false);
-    expect(methodBody(fixture, 'run(').includes('probe()')).toBe(true);
-    // Nested braces must not terminate the body early.
-    expect(methodBody(fixture, 'run(').includes('if (a)')).toBe(true);
-    // An absent declaration yields '', which every assertion below rejects.
-    expect(methodBody(fixture, 'missingMethod(')).toBe('');
-  });
+describe('CP-stm-079 C-B1 — the system prompt does not follow embedding health (T-B1)', () => {
+  /**
+   * The six texts C-09 used to append, kept as INDEPENDENT literals: the module that held them is
+   * gone, and a gate's oracle may never be the constant it checks. The absence check below must
+   * flag every one of them, and the planted mutation appends exactly these, so a regression that
+   * restored any of them is seen by both.
+   */
+  const REMOVED_C09_TEXTS: Record<string, string> = {
+    'primary:replace_realm':
+      '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project. Keyword/FTS retrieval is unaffected and remains available. This condition will not clear on its own; it ends when this OpenCode/Bun process is replaced. Tell the user once, briefly, then continue the work in progress. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
+    'primary:may_self_clear':
+      '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: an embedding operation has not settled. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own if the operation settles. Tell the user once, briefly, then continue the work in progress. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
+    'delegated:replace_realm':
+      '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project. Keyword/FTS retrieval is unaffected and remains available. This condition will not clear on its own; it ends when this OpenCode/Bun process is replaced. Note it in your ordinary return to the agent that called you, and otherwise continue your assigned work. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
+    'delegated:may_self_clear':
+      '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: an embedding operation has not settled. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own if the operation settles. Note it in your ordinary return to the agent that called you, and otherwise continue your assigned work. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
+    // CP-063 B3's third recovery class. Independent literals, same as the four above: the
+    // right-hand side of a byte-exactness test may never be the module's own constant.
+    'primary:broker_may_recover':
+      '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: the separate embedding service is not returning results. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own when that service returns. Tell the user once, briefly, then continue the work in progress. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
+    'delegated:broker_may_recover':
+      '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: the separate embedding service is not returning results. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own when that service returns. Note it in your ordinary return to the agent that called you, and otherwise continue your assigned work. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
+  };
 
-  test('V-12 the condition is read LIVE on every getInstructions invocation', () => {
-    const { db } = createTestDb();
-    try {
-      // Handler constructed while HEALTHY. A constructor-captured or
-      // instance-cached implementation fails from here on.
-      const handler = new SystemInstructionHandler(db, config());
-      const before = handler.getInstructions('Principal-Opus', false, 'ses_test');
-      expect(before).not.toBeNull();
-      expect(before!.includes('[SAMS] Semantic embeddings are currently unavailable')).toBe(false);
+  /** Stems every removed text carries, for the general absence check. */
+  const REMOVED_C09_STEMS = [
+    '[SAMS] Semantic embeddings',
+    'Do not investigate, restart anything, change configuration, call tools, or write state',
+  ] as const;
 
-      // Condition set AFTER construction must appear on the next call.
-      enterUnavailable('terminal_device_loss', null, null, { classification: 'webgpu_device_lost' });
-      const during = handler.getInstructions('Principal-Opus', false, 'ses_test');
-      expect(during!.includes(FROZEN_INSTRUCTION_TEXTS['primary:replace_realm'])).toBe(true);
+  function carriesRemovedWarning(text: string | null): boolean {
+    return text !== null && REMOVED_C09_STEMS.some(stem => text.includes(stem));
+  }
 
-      // Cleared condition must DISAPPEAR on the next transform.
-      resetEmbeddingHealthForTests();
-      const after = handler.getInstructions('Principal-Opus', false, 'ses_test');
-      expect(after!.includes('[SAMS] Semantic embeddings are currently unavailable')).toBe(false);
-    } finally {
-      cleanupDb(db);
-    }
-  });
+  interface Viewer { label: string; agent: string; subagent: boolean }
 
-  test('V-12 a settled stall removes the text on the next transform', () => {
-    const { db } = createTestDb();
-    try {
-      const handler = new SystemInstructionHandler(db, config());
-      enterUnavailable('ownership_stall', 7, 3);
-      expect(handler.getInstructions('Principal-Opus', false)!
-        .includes(FROZEN_INSTRUCTION_TEXTS['primary:may_self_clear'])).toBe(true);
+  /** The two roles C-09 distinguished, plus the one agent whose prompt also reads the database. */
+  const VIEWERS: readonly Viewer[] = [
+    { label: 'primary', agent: 'Principal-Opus', subagent: false },
+    { label: 'delegated', agent: 'Associate-Gemini', subagent: true },
+    { label: 'state-manager', agent: 'state-manager', subagent: false },
+  ];
 
-      clearUnavailable(7, 3);
-      expect(handler.getInstructions('Principal-Opus', false)!
-        .includes('[SAMS] Semantic embeddings')).toBe(false);
-    } finally {
-      cleanupDb(db);
-    }
-  });
+  const ALL_REASONS: readonly EmbeddingUnavailableReason[] = [
+    'terminal_device_loss',
+    'ownership_stall',
+    'broker_unavailable',
+    'broker_composition_refused',
+  ];
 
-  test('V-13 primary and delegated roles receive their own frozen text', () => {
-    const { db } = createTestDb();
-    try {
-      const handler = new SystemInstructionHandler(db, config());
-      enterUnavailable('terminal_device_loss', null, null, { classification: 'webgpu_device_lost' });
+  type Move = readonly [step: string, apply: () => void];
 
-      const primary = handler.getInstructions('Principal-Opus', false, 'ses_a');
-      expect(primary!.includes(FROZEN_INSTRUCTION_TEXTS['primary:replace_realm'])).toBe(true);
-      expect(primary!.includes('Tell the user once, briefly')).toBe(true);
+  interface Observed { step: string; realmUp: boolean; text: string | null }
 
-      const delegated = handler.getInstructions('Associate-Gemini', true, 'ses_b');
-      expect(delegated!.includes(FROZEN_INSTRUCTION_TEXTS['delegated:replace_realm'])).toBe(true);
-      expect(delegated!.includes('Note it in your ordinary return to the agent that called you')).toBe(true);
-    } finally {
-      cleanupDb(db);
-    }
-  });
+  /** Applies each move to a freshly reset realm and records what `observe` returns after it. */
+  function observeSteps(moves: readonly Move[], observe: () => string | null): Observed[] {
+    resetEmbeddingHealthForTests();
+    return moves.map(([step, apply]) => {
+      apply();
+      return { step, realmUp: !getEmbeddingAvailability().available, text: observe() };
+    });
+  }
 
   /**
-   * CP-063 B3 — the clause §7.2b makes this file responsible for: the plugin-side readers are
-   * ALREADY generic, so the broker's new reason must reach a real `system.transform` with **no
-   * source edit to `system-instructions.ts`**. That is why this arm drives the real handler
-   * rather than `selectInstructionText` directly — the latter would prove only that a pure
-   * function maps a value, which is not the propagation the acceptance row requires.
+   * Healthy → unavailable → repeated failure → clear → a second episode → clear. Terminal loss is
+   * absorbing, so only the test reset ends it.
    */
-  test('B3 a broker outage reaches a real transform, in both roles, and clears on recovery', () => {
+  function episodeMoves(reason: EmbeddingUnavailableReason): Move[] {
+    const end = (token: number, generation: number): void => {
+      if (reason === 'terminal_device_loss') resetEmbeddingHealthForTests();
+      else clearUnavailable(token, generation);
+    };
+    return [
+      ['healthy', () => {}],
+      ['unavailable', () => { enterUnavailable(reason, 7, 3); }],
+      ['repeated failure', () => { enterUnavailable(reason, 7, 3); }],
+      ['cleared', () => end(7, 3)],
+      ['second episode', () => { enterUnavailable(reason, 11, 5); }],
+      ['cleared again', () => end(11, 5)],
+    ];
+  }
+
+  /** The realm condition the episode above drives at each of its six steps. */
+  const EPISODE_REALM_UP = [false, true, true, false, true, false];
+
+  /** The steps whose bytes differ from the healthy baseline (the first step). */
+  function divergentSteps(seen: readonly Observed[]): string[] {
+    const baseline = seen[0]!.text;
+    return seen.filter(o => o.text !== baseline).map(o => o.step);
+  }
+
+  function stepsWhereRealmIsUp(seen: readonly Observed[]): string[] {
+    return seen.filter(o => o.realmUp).map(o => o.step);
+  }
+
+  /** A project database the handler reads, with one summary-pending row for the state-manager. */
+  function projectDb(status: 'adopted' | 'in_progress') {
     const { db } = createTestDb();
-    try {
-      const handler = new SystemInstructionHandler(db, config());
-      // Healthy baseline first, or "the text appeared" could be text that was always there.
-      expect(handler.getInstructions('Principal-Opus', false, 'ses_a')!
-        .includes('[SAMS] Semantic embeddings')).toBe(false);
-
-      enterUnavailable('broker_unavailable', 11, 2);
-
-      const primary = handler.getInstructions('Principal-Opus', false, 'ses_a');
-      expect(primary!.includes(FROZEN_INSTRUCTION_TEXTS['primary:broker_may_recover'])).toBe(true);
-      const delegated = handler.getInstructions('Associate-Gemini', true, 'ses_b');
-      expect(delegated!.includes(FROZEN_INSTRUCTION_TEXTS['delegated:broker_may_recover'])).toBe(true);
-
-      // The confusable negative that matters most here. Both CP-062 texts are *plausible*
-      // outputs for an unavailable realm, and a reason coerced into either existing class
-      // would have produced one of them — with a false cause clause. Their absence is what
-      // establishes the mapping was deliberate rather than defaulted.
-      expect(primary!.includes(FROZEN_INSTRUCTION_TEXTS['primary:may_self_clear'])).toBe(false);
-      expect(primary!.includes(FROZEN_INSTRUCTION_TEXTS['primary:replace_realm'])).toBe(false);
-
-      clearUnavailable(11, 2);
-      expect(handler.getInstructions('Principal-Opus', false, 'ses_a')!
-        .includes('[SAMS] Semantic embeddings')).toBe(false);
-    } finally {
-      cleanupDb(db);
+    seedProjectMeta(db);
+    if (status !== 'adopted') {
+      db.query(`UPDATE project_meta SET value = ? WHERE key = 'migration_status'`).run(status);
     }
-  });
+    db.query(`
+      INSERT INTO state_entries (entry_id, type, title, content, actor_type, estimated_tokens, metadata)
+      VALUES ('pending-summary-entry', 'working_model', 'Pending summary', 'summary source content',
+        'agent', 9000, '{"compact_summary_source":"extractive"}')
+    `).run();
+    return db;
+  }
 
-  test('B3 the search reader carries broker_unavailable as its degradation reason', () => {
-    // The `sams_search`/`file_search` half of the same clause: `plugin/tools.ts` spreads
-    // whatever `getSemanticUnavailableInfo()` returns, so the reason reaches the tool output
-    // without a reader edit. Asserting the exact object also pins that no field was added.
-    expect(getSemanticUnavailableInfo()).toBeUndefined();
-    enterUnavailable('broker_unavailable', 11, 2);
-    expect(getSemanticUnavailableInfo())
-      .toEqual({ reason: 'broker_unavailable', scope: 'local_project' });
-    clearUnavailable(11, 2);
-    expect(getSemanticUnavailableInfo()).toBeUndefined();
-  });
-
-  test('V-13 an excluded agent receives NO injected warning', () => {
-    const { db } = createTestDb();
-    try {
-      const handler = new SystemInstructionHandler(db, config({ sams_excluded_agents: ['Associate-Fresh'] }));
-      enterUnavailable('terminal_device_loss');
-      // buildInstructions returns null for excluded agents; this CP does not
-      // change that policy, so the warning cannot reach them.
-      expect(handler.getInstructions('Associate-Fresh', true, 'ses_c')).toBeNull();
-    } finally {
-      cleanupDb(db);
+  /** What C-09 did, re-added at the observation point: append the removed text while the realm is down. */
+  class LiveWarningHandler extends SystemInstructionHandler {
+    override getInstructions(agentName: string, sessionIsSubagent?: boolean, sessionId?: string): string | null {
+      const built = super.getInstructions(agentName, sessionIsSubagent, sessionId);
+      const availability = getEmbeddingAvailability();
+      if (built === null || availability.available) return built;
+      const role = sessionIsSubagent === true ? 'delegated' : 'primary';
+      return `${built}\n\n${REMOVED_C09_TEXTS[`${role}:${embeddingRecoveryClass(availability.reason)}`]}`;
     }
-  });
+  }
 
-  test('V-13 every emitted text carries the explicit negative clause', () => {
-    const { db } = createTestDb();
+  for (const reason of ALL_REASONS) {
+    test(`T-B1 ${reason}: the bytes are identical across an availability episode, in every role`, () => {
+      for (const status of ['adopted', 'in_progress'] as const) {
+        const db = projectDb(status);
+        try {
+          const handler = new SystemInstructionHandler(db, config());
+          for (const viewer of VIEWERS) {
+            for (const sessionId of [undefined, 'ses_b1'] as const) {
+              const key = `${reason}/${status}/${viewer.label}/${sessionId ?? 'no session id'}`;
+              const seen = observeSteps(
+                episodeMoves(reason),
+                () => handler.getInstructions(viewer.agent, viewer.subagent, sessionId),
+              );
+              // The witness first: the condition really moved, step by step.
+              expect({ key, realmUp: seen.map(o => o.realmUp) }).toEqual({ key, realmUp: EPISODE_REALM_UP });
+              expect({ key, baseline: typeof seen[0]!.text }).toEqual({ key, baseline: 'string' });
+              expect({ key, divergent: divergentSteps(seen) }).toEqual({ key, divergent: [] });
+              expect({ key, warned: seen.filter(o => carriesRemovedWarning(o.text)).map(o => o.step) })
+                .toEqual({ key, warned: [] });
+            }
+          }
+        } finally {
+          cleanupDb(db);
+        }
+      }
+    });
+  }
+
+  test('T-B1 an escalation from a stall to terminal loss leaves the bytes unchanged', () => {
+    // C-09 changed its text here, because the ending condition it had stated became false. The
+    // toast still does (V-17); the system prompt must not.
+    const moves: Move[] = [
+      ['healthy', () => {}],
+      ['stalled', () => { enterUnavailable('ownership_stall', 7, 3); }],
+      ['escalated', () => { enterUnavailable('terminal_device_loss'); }],
+      ['process replaced', () => resetEmbeddingHealthForTests()],
+    ];
+    const db = projectDb('adopted');
     try {
-      const handler = new SystemInstructionHandler(db, config());
-      for (const reason of ['terminal_device_loss', 'ownership_stall'] as const) {
-        for (const subagent of [false, true]) {
-          resetEmbeddingHealthForTests();
-          enterUnavailable(reason, 1, 1);
-          const text = handler.getInstructions('Principal-Opus', subagent, 'ses_d')!;
-          expect(text.includes('Do not investigate, restart anything, change configuration, call tools, or write state')).toBe(true);
+      const real = new SystemInstructionHandler(db, config());
+      const planted = new LiveWarningHandler(db, config());
+      for (const viewer of VIEWERS) {
+        for (const sessionId of [undefined, 'ses_b1'] as const) {
+          const key = `${viewer.label}/${sessionId ?? 'no session id'}`;
+          const observe = (handler: SystemInstructionHandler) =>
+            () => handler.getInstructions(viewer.agent, viewer.subagent, sessionId);
+          const seen = observeSteps(moves, observe(real));
+          expect({ key, realmUp: seen.map(o => o.realmUp) }).toEqual({ key, realmUp: [false, true, true, false] });
+          expect({ key, divergent: divergentSteps(seen) }).toEqual({ key, divergent: [] });
+
+          // Calibration: the planted append is rejected, and the two realm-up steps differ from
+          // each other too, so the escalation really was a visible text change under C-09.
+          const dirty = observeSteps(moves, observe(planted));
+          expect({ key, divergent: divergentSteps(dirty) }).toEqual({ key, divergent: ['stalled', 'escalated'] });
+          expect(dirty[1]!.text).not.toBe(dirty[2]!.text);
         }
       }
     } finally {
@@ -252,52 +283,123 @@ describe('CP-062 §6.12 / C-09 — system-instruction surfacing', () => {
     }
   });
 
-  test('V-14 healthy-path output is byte-identical across a full episode', () => {
-    const { db } = createTestDb();
+  test('T-B1 MUTATION: the old append, re-added at the observation point, is rejected at exactly the steps where the condition is up', () => {
+    const db = projectDb('adopted');
     try {
-      const handler = new SystemInstructionHandler(db, config());
-      for (const subagent of [false, true]) {
-        const baseline = handler.getInstructions('Principal-Opus', subagent, 'ses_e');
+      const real = new SystemInstructionHandler(db, config());
+      const planted = new LiveWarningHandler(db, config());
+      for (const reason of ALL_REASONS) {
+        for (const viewer of VIEWERS) {
+          for (const sessionId of [undefined, 'ses_b1'] as const) {
+            const key = `${reason}/${viewer.label}/${sessionId ?? 'no session id'}`;
+            const observe = (handler: SystemInstructionHandler) =>
+              () => handler.getInstructions(viewer.agent, viewer.subagent, sessionId);
+            const clean = observeSteps(episodeMoves(reason), observe(real));
+            const dirty = observeSteps(episodeMoves(reason), observe(planted));
 
-        enterUnavailable('ownership_stall', 9, 4);
-        expect(handler.getInstructions('Principal-Opus', subagent, 'ses_e')).not.toBe(baseline);
-        clearUnavailable(9, 4);
-
-        // Recovery leaves NO residue: byte-identical to the pre-condition text.
-        expect(handler.getInstructions('Principal-Opus', subagent, 'ses_e')).toBe(baseline);
+            // Not vacuous: the episode has realm-up steps for the mutation to show itself at.
+            const up = stepsWhereRealmIsUp(dirty);
+            expect({ key, up }).toEqual({ key, up: ['unavailable', 'repeated failure', 'second episode'] });
+            // The equality oracle rejects the mutation at those steps and no others...
+            expect({ key, divergent: divergentSteps(dirty) }).toEqual({ key, divergent: up });
+            // ...the independent absence check flags the same steps...
+            expect({ key, warned: dirty.filter(o => carriesRemovedWarning(o.text)).map(o => o.step) })
+              .toEqual({ key, warned: up });
+            // ...and the same oracle accepts the real handler over the same episode.
+            expect({ key, divergent: divergentSteps(clean) }).toEqual({ key, divergent: [] });
+          }
+        }
       }
     } finally {
       cleanupDb(db);
     }
   });
 
-  test('V-12 the handler holds no cached copy of the condition', () => {
-    // Structural complement to the behavioural tests above: the read must occur
-    // inside getInstructions, NOT in the constructor.
-    //
-    // An earlier version of this test sliced a fixed 900-character window after
-    // `constructor(` and asserted the call was absent from it. That window
-    // overshot the constructor's closing brace and swallowed getInstructions,
-    // so it reported a defect in correct code — and, worse, it would have
-    // PASSED a constructor longer than 900 characters that genuinely captured
-    // the condition. It never tested the property it named. Bound the body at
-    // its real closing brace instead.
-    const ctor = methodBody(SYSTEM_INSTRUCTIONS_SOURCE, 'constructor(');
-    const getInstructions = methodBody(SYSTEM_INSTRUCTIONS_SOURCE, 'getInstructions(');
-    expect(ctor).not.toBe('');
-    expect(getInstructions).not.toBe('');
+  test('T-B1 the absence check is calibrated: it flags every removed text and none of the real output', () => {
+    expect(Object.keys(REMOVED_C09_TEXTS)).toHaveLength(6);
+    for (const [key, text] of Object.entries(REMOVED_C09_TEXTS)) {
+      expect({ key, flagged: carriesRemovedWarning(text) }).toEqual({ key, flagged: true });
+    }
+    expect(carriesRemovedWarning(null)).toBe(false);
 
-    // Absent where it would be captured...
-    expect(ctor.includes('getEmbeddingAvailability')).toBe(false);
-    // ...and present where it must be re-read per invocation.
-    expect(getInstructions.includes('getEmbeddingAvailability()')).toBe(true);
+    // The confusable negative: real handler output that also opens with a "[SAMS]" marker.
+    const db = projectDb('adopted');
+    try {
+      const handler = new SystemInstructionHandler(db, config());
+      for (const viewer of VIEWERS) {
+        const text = handler.getInstructions(viewer.agent, viewer.subagent, 'ses_b1');
+        expect(typeof text).toBe('string');
+        expect({ viewer: viewer.label, flagged: carriesRemovedWarning(text) }).toEqual({ viewer: viewer.label, flagged: false });
+      }
+    } finally {
+      cleanupDb(db);
+    }
+  });
+
+  test('T-B1 the compared bytes are real handler output, so equality is not equality of constants', () => {
+    const adoptedDb = projectDb('adopted');
+    const migratingDb = projectDb('in_progress');
+    try {
+      const adopted = new SystemInstructionHandler(adoptedDb, config());
+      const migrating = new SystemInstructionHandler(migratingDb, config());
+      // The text follows the lifecycle status and the call's own arguments...
+      const adoptedText = adopted.getInstructions('Principal-Opus', false, 'ses_b1')!;
+      expect(adoptedText).not.toBe(migrating.getInstructions('Principal-Opus', false, 'ses_b1')!);
+      expect(adoptedText).toContain('Your session ID: ses_b1');
+      expect(adopted.getInstructions('Principal-Opus', false)!).not.toContain('Your session ID:');
+      // ...and the state-manager's prompt reads the database, which a primary agent's does not.
+      const stateManager = adopted.getInstructions('state-manager', false)!;
+      expect(stateManager).toContain('Pending compact_summary Generation');
+      expect(stateManager).toContain('pending-summary-entry');
+      expect(adopted.getInstructions('Principal-Opus', false)!).not.toContain('Pending compact_summary Generation');
+    } finally {
+      cleanupDb(adoptedDb);
+      cleanupDb(migratingDb);
+    }
+  });
+
+  test('V-13 an excluded agent receives nothing at any step of an episode', () => {
+    const db = projectDb('adopted');
+    try {
+      // buildInstructions returns null for an excluded agent, whatever the realm condition is.
+      const handler = new SystemInstructionHandler(db, config({ sams_excluded_agents: ['Associate-Fresh'] }));
+      for (const reason of ALL_REASONS) {
+        const seen = observeSteps(episodeMoves(reason), () => handler.getInstructions('Associate-Fresh', true, 'ses_c'));
+        expect({ reason, realmUp: seen.map(o => o.realmUp) }).toEqual({ reason, realmUp: EPISODE_REALM_UP });
+        expect({ reason, texts: seen.map(o => o.text) }).toEqual({ reason, texts: seen.map(() => null) });
+      }
+    } finally {
+      cleanupDb(db);
+    }
+  });
+
+  /**
+   * CP-063 B3 — the search half of what the removed system-prompt text used to share: the
+   * `sams_search`/`file_search` annotation spreads whatever `getSemanticUnavailableInfo()` returns,
+   * so the broker's reason reaches the tool output without a reader edit. Asserting the exact
+   * object also pins that no field was added.
+   */
+  test('B3 the search reader carries broker_unavailable as its degradation reason', () => {
+    expect(getSemanticUnavailableInfo()).toBeUndefined();
+    enterUnavailable('broker_unavailable', 11, 2);
+    expect(getSemanticUnavailableInfo())
+      .toEqual({ reason: 'broker_unavailable', scope: 'local_project' });
+    clearUnavailable(11, 2);
+    expect(getSemanticUnavailableInfo()).toBeUndefined();
   });
 });
 
-// ─── V-15 / V-16 — search-result degradation metadata ───────────────────────
+// ─── V-15 / V-16 — search-result degradation metadata, realm source ─────────
+//
+// `semantic_unavailable` has two sources since CP-stm-079 C-B1: the realm condition asserted below,
+// and a provider's own local composition refusal. The function that applies it is module-private
+// and the result shapes belong to three tools, so a contract over both sources is executed through
+// the tools themselves in tests/plugin/search-degradation-annotation.test.ts (V-15 sams_search and
+// file_search, V-16 session_search, count independence, realm precedence, the local refusal's
+// isolation). What is asserted here is the realm source's own contract.
 
-describe('CP-062 §6.13 / C-10 — search degradation metadata', () => {
-  test('the annotation is sourced from the condition ALONE', () => {
+describe('CP-062 §6.13 / C-10 — search degradation metadata (realm source)', () => {
+  test('the realm source is the condition ALONE', () => {
     expect(getSemanticUnavailableInfo()).toBeUndefined();
 
     enterUnavailable('terminal_device_loss', null, null, { classification: 'webgpu_device_lost' });
@@ -325,25 +427,6 @@ describe('CP-062 §6.13 / C-10 — search degradation metadata', () => {
     for (const value of Object.values(info)) {
       expect(typeof value).not.toBe('number');
     }
-  });
-
-  test('V-15 both tool result paths carry it and it is never count-inferred', () => {
-    const source = codeOnly('src/plugin/tools.ts');
-    // Both sams_search and file_search return through the wrapper.
-    const wrapped = source.split('withSemanticUnavailable(result)').length - 1;
-    expect(wrapped).toBe(2);
-    // Never inferred from a result count or an execution path.
-    expect(/withSemanticUnavailable[\s\S]{0,400}?results\.length/u.test(source)).toBe(false);
-    expect(/withSemanticUnavailable[\s\S]{0,400}?total_matches/u.test(source)).toBe(false);
-  });
-
-  test('V-16 session_search is untouched', () => {
-    const source = codeOnly('src/plugin/tools.ts');
-    const sessionSearch = source.slice(source.indexOf('tools.session_search'));
-    const nextTool = sessionSearch.indexOf('tools.session_info');
-    const body = nextTool > 0 ? sessionSearch.slice(0, nextTool) : sessionSearch;
-    expect(body.includes('withSemanticUnavailable')).toBe(false);
-    expect(body.includes('semantic_unavailable')).toBe(false);
   });
 });
 
@@ -677,45 +760,26 @@ describe('CP-062 §10.9 / V-19 — hook_enabled: false is a stated scope boundar
   // NO-CLAIM-CHECK-SELF-EXCLUDE-END
 });
 
-// ─── V-23 — frozen text byte-equality ───────────────────────────────────────
+// ─── V-23 — frozen toast text byte-equality ─────────────────────────────────
 
-describe('CP-062 §12.10 V-23 — frozen text is byte-exact', () => {
+describe('CP-062 §12.10 V-23 — frozen toast text is byte-exact', () => {
   // AUDIT FINDING MF-13 — an INDEPENDENT byte-equality gate.
   //
-  // This test previously read:
-  //     expect(selectInstructionText(role, recovery))
-  //       .toBe(FROZEN_INSTRUCTION_TEXTS[`${role}:${recovery}`]);
-  // The selector RETURNS that constant, so it compared a value to itself: a
-  // same-source tautology. Any drift in a constant would move expected and
-  // actual together and the test would still pass. The toast payloads were
-  // never compared to CP text at all — only count, freeze state, variant and
-  // duration were checked.
+  // This gate once compared the instruction-text selector's output with the table
+  // it reads from. The selector RETURNS that constant, so the
+  // comparison was a same-source tautology: any drift in a constant would move
+  // expected and actual together and the test would still pass. The toast
+  // payloads were never compared to CP text at all — only count, freeze state,
+  // variant and duration were checked.
   //
-  // The instruction literals below remain transcribed from the controlling CP.
-  // The toast literals combine that existing oracle with the approved Rev 51
-  // design's recovery payload and durations; the Principal owns the pending CP
-  // amendment. None is imported from the module under test. That is what makes
-  // this a regression gate: a one-character drift in a shipped constant fails.
-  //
-  // The right-hand values remain independent oracles rather than imports from
-  // the source under test.
-  const CP_INSTRUCTION_TEXTS: Record<string, string> = {
-    'primary:replace_realm':
-      '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project. Keyword/FTS retrieval is unaffected and remains available. This condition will not clear on its own; it ends when this OpenCode/Bun process is replaced. Tell the user once, briefly, then continue the work in progress. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
-    'primary:may_self_clear':
-      '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: an embedding operation has not settled. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own if the operation settles. Tell the user once, briefly, then continue the work in progress. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
-    'delegated:replace_realm':
-      '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project. Keyword/FTS retrieval is unaffected and remains available. This condition will not clear on its own; it ends when this OpenCode/Bun process is replaced. Note it in your ordinary return to the agent that called you, and otherwise continue your assigned work. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
-    'delegated:may_self_clear':
-      '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: an embedding operation has not settled. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own if the operation settles. Note it in your ordinary return to the agent that called you, and otherwise continue your assigned work. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
-    // CP-063 B3's third recovery class. Independent literals, same as the four above: the
-    // right-hand side of a byte-exactness test may never be the module's own constant.
-    'primary:broker_may_recover':
-      '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: the separate embedding service is not returning results. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own when that service returns. Tell the user once, briefly, then continue the work in progress. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
-    'delegated:broker_may_recover':
-      '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: the separate embedding service is not returning results. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own when that service returns. Note it in your ordinary return to the agent that called you, and otherwise continue your assigned work. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
-  };
-
+  // CP-stm-079 C-B1 deleted the instruction texts together with the selector and
+  // the system-prompt append that used them, so the instruction half of this gate
+  // left with them; the T-B1 suite above is what asserts they stay gone. The toast
+  // half remains. Its literals combine the controlling CP's text with the
+  // approved Rev 51 design's recovery payload and durations; the Principal owns
+  // the pending CP amendment. None is imported from the module under test. That is
+  // what makes this a regression gate: a one-character drift in a shipped constant
+  // fails.
   const CP_TOAST_PAYLOADS: Record<string, {
     title: string;
     message: string;
@@ -754,25 +818,6 @@ describe('CP-062 §12.10 V-23 — frozen text is byte-exact', () => {
     },
   };
 
-  test('all six instruction texts are byte-identical to the CP literals', () => {
-    // 2 roles x 3 recovery classes after CP-063 B3 added `broker_may_recover`.
-    const cases: Array<[('primary' | 'delegated'), EmbeddingRecoveryClass]> = [
-      ['primary', 'replace_realm'],
-      ['primary', 'may_self_clear'],
-      ['primary', 'broker_may_recover'],
-      ['delegated', 'replace_realm'],
-      ['delegated', 'may_self_clear'],
-      ['delegated', 'broker_may_recover'],
-    ];
-    expect(Object.keys(FROZEN_INSTRUCTION_TEXTS)).toHaveLength(6);
-    for (const [role, recovery] of cases) {
-      const key = `${role}:${recovery}`;
-      // Independent literal on the right-hand side — never the module's own
-      // constant, which is what made the previous version vacuous.
-      expect(selectInstructionText(role, recovery)).toBe(CP_INSTRUCTION_TEXTS[key]);
-    }
-  });
-
   test('all five toast payloads are byte-identical to the CP literals', () => {
     const selectors = [
       'entered:replace_realm', 'entered:may_self_clear',
@@ -795,27 +840,8 @@ describe('CP-062 §12.10 V-23 — frozen text is byte-exact', () => {
     }
   });
 
-  test('every instruction text carries the explicit negative clause', () => {
-    // §6.12: the prohibition is part of the frozen text, not a convention.
-    // §11.3 item 34 makes an instruction to act a hard failure.
-    for (const text of Object.values(CP_INSTRUCTION_TEXTS)) {
-      expect(text).toContain('Do not investigate, restart anything, change configuration, call tools, or write state');
-    }
-    for (const role of ['primary', 'delegated'] as const) {
-      for (const recovery of ['replace_realm', 'may_self_clear'] as const) {
-        expect(selectInstructionText(role, recovery))
-          .toContain('Do not investigate, restart anything, change configuration, call tools, or write state');
-      }
-    }
-  });
-
-  test('both selection functions are total over their closed domains', () => {
-    // No default branch: every closed-domain input yields a defined value.
-    for (const role of ['primary', 'delegated'] as const) {
-      for (const recovery of ['replace_realm', 'may_self_clear', 'broker_may_recover'] as const) {
-        expect(typeof selectInstructionText(role, recovery)).toBe('string');
-      }
-    }
+  test('the toast table is total over its closed selectors', () => {
+    // No default branch: every closed-domain selector yields a defined payload.
     for (const selector of [
       'entered:replace_realm', 'entered:may_self_clear',
       'entered:broker_may_recover', 'escalated:replace_realm',
@@ -826,26 +852,30 @@ describe('CP-062 §12.10 V-23 — frozen text is byte-exact', () => {
   });
 
   test('each recovery class states its OWN ending condition and no other', () => {
-    // Extended for CP-063 B3's third class. This is the arm that would have caught a broker
-    // reason reusing an existing class: all three texts are plausible for an unavailable
-    // realm, and what separates them is exactly which ending condition they assert. Each is
-    // checked for its own clause AND against both others.
-    for (const role of ['primary', 'delegated'] as const) {
-      const selfClear = selectInstructionText(role, 'may_self_clear');
-      expect(selfClear).toContain('may clear on its own if the operation settles');
-      expect(selfClear).not.toContain('OpenCode/Bun process is replaced');
-      expect(selfClear).not.toContain('when that service returns');
+    // The toast counterpart of the instruction-text arm that went with C-09. This is the arm that
+    // would catch a broker reason reusing an existing class: all three outage payloads are
+    // plausible for an unavailable realm, and what separates them is exactly which ending
+    // condition and cause they assert. Each is checked for its own clause AND against the others,
+    // by substring and independently of the byte-exact comparison above, so a wording fix applied
+    // to a payload and to its oracle together still cannot make one class state another's ending.
+    const selfClear = FROZEN_TOAST_PAYLOADS['entered:may_self_clear'].message;
+    expect(selfClear).toContain('This may clear on its own if the operation settles');
+    expect(selfClear).not.toContain('replacement of that process');
+    expect(selfClear).not.toContain('when that service returns');
 
-      const replace = selectInstructionText(role, 'replace_realm');
-      expect(replace).toContain('OpenCode/Bun process is replaced');
-      expect(replace).not.toContain('may clear on its own');
+    const replace = FROZEN_TOAST_PAYLOADS['entered:replace_realm'].message;
+    expect(replace).toContain('This will not clear on its own; recovery is replacement of that process');
+    expect(replace).not.toContain('may clear on its own');
 
-      const broker = selectInstructionText(role, 'broker_may_recover');
-      expect(broker).toContain('may clear on its own when that service returns');
-      // The two false statements a coerced mapping would have produced.
-      expect(broker).not.toContain('OpenCode/Bun process is replaced');
-      expect(broker).not.toContain('an embedding operation has not settled');
-    }
+    const broker = FROZEN_TOAST_PAYLOADS['entered:broker_may_recover'].message;
+    expect(broker).toContain('This may clear on its own when that service returns');
+    // The two false statements a coerced mapping would have produced.
+    expect(broker).not.toContain('replacement of that process');
+    expect(broker).not.toContain('has not settled');
+
+    const escalated = FROZEN_TOAST_PAYLOADS['escalated:replace_realm'].message;
+    expect(escalated).toContain('It will no longer clear on its own; recovery is replacement of that process');
+    expect(escalated).not.toContain('may clear on its own');
   });
 
   test('all five toast payloads are byte-identical and frozen', () => {

@@ -25,7 +25,7 @@ import type {
   EmbeddingProvider,
   ResolvedProject,
 } from '../types.js';
-import { SESSION_SEARCH_RRF_K, SESSION_CONTENT_PREVIEW_LENGTH, SESSION_SEARCH_MAX_RESULTS } from '../constants.js';
+import { SESSION_SEARCH_RRF_K, SESSION_CONTENT_PREVIEW_LENGTH, SESSION_SEARCH_MAX_RESULTS, VEC0_MAX_K } from '../constants.js';
 import type { SamsConfig } from '../plugin/config.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
 import { toSqliteUtcBound } from '../utils/date-bounds.js';
@@ -104,6 +104,20 @@ export function openSessionDb(): Database | null {
   }
 }
 
+/** CP-stm-079 C-B3: OpenCode is the authority; absence/error never means root. */
+export function getSessionParentStatus(sessionDb: Database | null, sessionId: string): 'child' | 'root' | 'unknown' {
+  if (sessionDb === null) return 'unknown';
+  try {
+    const row = sessionDb.query<{ parent_id: string | null }, [string]>(
+      'SELECT parent_id FROM session WHERE id = ?',
+    ).get(sessionId);
+    if (!row) return 'unknown';
+    return row.parent_id === null ? 'root' : 'child';
+  } catch {
+    return 'unknown';
+  }
+}
+
 // ─── Project Scoping ───────────────────────────────────────────
 
 /**
@@ -139,7 +153,9 @@ export function resolveOpenCodeProjectId(
  * BEFORE the prompt loop runs (prompt.ts createUserMessage), so by the time any transform
  * fires the agent name is queryable here even when the in-memory session tree still holds
  * the 'unknown'/'primary' placeholder (Defect B). Mirrors the json_extract pattern used by
- * sessionList/sessionInfo. Skips SAMS's own injected blocks (agent = 'sams').
+ * sessionList/sessionInfo. Skips SAMS's own injected blocks (agent = 'sams') and, CP-stm-078
+ * §4.9, stored notices of any producer (`$.notice` set): a notice copies the latest user
+ * message's agent, but it is not a user message.
  *
  * @param sessionDb - Read-only OpenCode session database connection
  * @param sessionId - OpenCode session id
@@ -158,6 +174,7 @@ export function getLatestUserAgent(
         AND json_extract(data, '$.agent') IS NOT NULL
         AND json_extract(data, '$.agent') != ''
         AND json_extract(data, '$.agent') != 'sams'
+        AND json_extract(data, '$.notice') IS NULL
       ORDER BY time_created DESC, id DESC
       LIMIT 1
     `).get(sessionId);
@@ -769,8 +786,29 @@ export async function sessionSearch(
             LIMIT ?
           `;
 
-          const vecRows = samsDb.query<VecHitRow, [Float32Array, number]>(vecSql)
-            .all(queryEmbedding, limit * 3);
+          // CP-stm-080 C12: sqlite-vec rejects k > 4096, and the arm would silently go dark.
+          // Below the limit the 3× chunk budget is unchanged.
+          const budget = limit * 3;
+          const k = Math.min(budget, VEC0_MAX_K);
+          if (k < budget) {
+            samsDebug.warn('session-access', 'vec0 KNN budget clamped to sqlite-vec limit', { budget, k });
+          }
+
+          // CP-stm-080 C11: a session-scoped search takes its nearest chunks within that session.
+          // Always the rowid IN (SELECT …) form: sqlite-vec v0.1.9 applies a one-element literal
+          // rowid IN (?) after the cut, so a session with one eligible chunk would return none
+          // (DD17). Unscoped, the query is unchanged.
+          const vecRows = params.session_id
+            ? samsDb.query<VecHitRow, [Float32Array, string, number]>(`
+                SELECT rowid, distance
+                FROM vec_session_messages
+                WHERE content_embedding MATCH ?
+                  AND rowid IN (SELECT id FROM session_message_embeddings WHERE session_id = ?)
+                  AND k = ?
+                ORDER BY distance
+              `).all(queryEmbedding, params.session_id, k)
+            : samsDb.query<VecHitRow, [Float32Array, number]>(vecSql)
+              .all(queryEmbedding, k);
 
           // Look up metadata for each vec hit to get session_id + message_index
           if (vecRows.length > 0) {
@@ -784,16 +822,8 @@ export async function sessionSearch(
             const metaMap = new Map<number, EmbeddingMetaRow>();
             for (const m of metaRows) metaMap.set(m.id, m);
 
-            // Apply session_id filter if specified, then assign ranks
-            let filteredVecRows = vecRows;
-            if (params.session_id) {
-              filteredVecRows = vecRows.filter(vr => {
-                const meta = metaMap.get(vr.rowid);
-                return meta && meta.session_id === params.session_id;
-              });
-            }
-
-            filteredVecRows.forEach((row, idx) => {
+            // Assign ranks. A session-scoped KNN already holds only that session's chunks (C11).
+            vecRows.forEach((row, idx) => {
               const meta = metaMap.get(row.rowid);
               if (!meta) return;
 

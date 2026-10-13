@@ -12,7 +12,7 @@ import {
   startMCPBridge,
   type MCPBridgeDeps,
 } from '../../src/plugin/mcp-bridge.js';
-import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
+import { createTestDb, seedProjectMeta, seedEntries, cleanupDb } from '../fixtures/test-helpers.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import {
   createOpenCodeTestDb,
@@ -21,6 +21,9 @@ import {
   SESSION_IDS,
   PROJECT_PATHS,
 } from '../session/session-test-helpers.js';
+import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
+import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
+import type { SearchOutput } from '../../src/types.js';
 
 describe('MCP definition scaffold — CP-069', () => {
   let samsDb: Database;
@@ -217,5 +220,58 @@ describe('CP-070: definition-handler type validation and scaffold preservation',
     const direct = createMCPTools(wDeps);
     expect(viaAlias.map(d => d.name)).toEqual(direct.map(d => d.name));
     expect(viaAlias.length).toBe(direct.length);
+  });
+});
+
+// Edited by: Assistant-Sonnet 2026-10-09T23:36-05:00 - CP-stm-080 integration-preservation arms, authored for Partner-GPT.
+describe('CP-stm-080 Phase 1: sams_search definition and handler', () => {
+  const PUBLISHED_PROPERTIES: Record<string, string> = {
+    query: 'string', type: 'string', section: 'string', subject_type: 'string', subject_id: 'string',
+    epistemic_status: 'array', include_archived: 'boolean', since: 'string', max_results: 'integer',
+    cross_project: 'boolean', project_group: 'string', project_ids: 'array', include_scoring: 'boolean',
+    actor_type: 'string', actor_id: 'string', confidence_min: 'number', tags: 'array',
+  };
+  let db: Database;
+  beforeAll(() => {
+    db = createTestDb().db;
+    seedProjectMeta(db);
+    seedEntries(db, GOLDEN_ENTRIES);
+  });
+  afterAll(() => { cleanupDb(db); });
+  function searchDefinition(overrides: Partial<MCPBridgeDeps> = {}) {
+    const provider = new MockEmbeddingProvider();
+    const definition = createMCPTools({
+      db, readDb: db, embeddingProvider: provider, vecAvailable: true, ...overrides,
+    }).find(tool => tool.name === 'sams_search')!;
+    return { provider, definition };
+  }
+  test('the published schema keeps the same 17 properties and types, none required', () => {
+    const schema = searchDefinition().definition.inputSchema as unknown as {
+      type: string; properties: Record<string, { type: string }>; required: string[];
+    };
+    expect(Object.keys(schema.properties)).toEqual(Object.keys(PUBLISHED_PROPERTIES));
+    expect(Object.fromEntries(Object.entries(schema.properties).map(([name, property]) => [name, property.type])))
+      .toEqual(PUBLISHED_PROPERTIES);
+    expect(schema.type).toBe('object');
+    expect(schema.required).toEqual([]);
+    expect('additionalProperties' in schema).toBe(false);
+  });
+  test('the handler embeds the query as written and returns exactly results and total_matches', async () => {
+    const { provider, definition } = searchDefinition();
+    const query = 'depositions schedule';
+    const found = await definition.handler({ query, max_results: 5 }) as SearchOutput;
+    expect(provider.embedQueryCalls).toEqual([query]);
+    expect(found.results.length).toBeGreaterThan(0);
+    expect(Object.keys(found).sort()).toEqual(['results', 'total_matches']);
+    const metadata = await definition.handler({ type: 'constraint', max_results: 5 }) as SearchOutput;
+    expect(provider.embedQueryCalls).toEqual([query]);
+    expect(metadata.results.length).toBeGreaterThan(0);
+    expect(Object.keys(metadata).sort()).toEqual(['results', 'total_matches']);
+  });
+  test('the handler still threads resolvedConfig, the seventh hybridSearch argument', async () => {
+    const { definition } = searchDefinition({ resolvedConfig: { ...CONFIG_DEFAULTS, sams_search_max_results: 1 } });
+    const found = await definition.handler({ query: 'depositions' }) as SearchOutput;
+    expect(found.results).toHaveLength(1);
+    expect(found.total_matches).toBeGreaterThan(1);
   });
 });

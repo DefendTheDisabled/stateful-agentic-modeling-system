@@ -4,7 +4,7 @@ description: "SAMS backup status, recovery procedures, and restores. Load when a
 ---
 
 # SAMS Backup & Recovery
-Edited by: Partner-Opus 2026-09-23T09:39-05:00 — CP-stm-075: prompt optimization and correctness repairs.
+Edited by: Partner-GPT 2026-10-11T16:23-05:00 — CP-stm-082 A4: generated-data scope, provider-dependent recovery time and active-current state backfill; invalidated-entry vectors are not automatically restored.
 
 ## Purpose
 
@@ -89,7 +89,7 @@ Pattern: `sams-backup-{SESSION_INDEX}-{YYYYMMDD}.db.br`
 
 ## What's in a Backup vs. What Gets Re-Indexed
 
-| In Backup (irreplaceable) | Excluded (auto-regenerated on startup) |
+| In Backup (irreplaceable) | Excluded (generated data) |
 |---------------------------|---------------------------------------|
 | `state_entries` + `state_entries_fts` | `vec_state_entries` (embedding vectors) |
 | `project_meta` | `session_message_embeddings` |
@@ -100,7 +100,7 @@ Pattern: `sams-backup-{SESSION_INDEX}-{YYYYMMDD}.db.br`
 | `state_edges` | `vec_session_messages` |
 | `state_history` | |
 
-**After restore**: State entry keyword search (FTS5) works immediately. Session search, file search, and semantic search become available as re-indexing completes (typically minutes).
+**After restore**: State entry keyword search (FTS5) works immediately. Session and file search recover as re-indexing progresses; state semantic recovery follows the backfill scope below. Completion time depends on corpus size and provider availability.
 
 ---
 
@@ -154,7 +154,7 @@ Install compatible or fixed code before opening the restored older database. On 
 - Built-in versioned schema migrations may then run normally at startup if the backup is from an older version
 - Session indexing pipeline re-indexes all session messages
 - File indexing pipeline re-scans project files
-- Embedding backfill regenerates vec0 vectors for state entries
+- Embedding backfill regenerates vec0 vectors for current entries of active types. After normal vector-table cleanup, invalidated entries retain state/keyword data but do not regain vectors automatically.
 - SAMS's graceful degradation (§3.9) ensures all tools work during re-indexing
 
 A physical restore proves restored prestate and integrity only. It never proves a failed custom/manual/calibrated migration passed and never grants automatic retry authority. Any new forward attempt requires fresh objective-specific preflight and authority under `/sams-calibrated-sqlite-migration`.

@@ -16,6 +16,7 @@ import type { EmbeddingProvider, EmbeddingUnavailableReason } from '../../src/ty
 import { getEmbeddingRealmGuard } from '../../src/write/embedding-process-guard.js';
 import { getEmbeddingAvailability } from '../../src/core/embedding-health.js';
 import { samsDebug } from '../../src/core/debug.js';
+import { MODEL_CACHE_AVAILABLE, stageModelCache } from '../fixtures/embedding-broker/worker-fixture.js';
 
 interface CapturedDiagnostic {
   event: string;
@@ -1288,4 +1289,44 @@ describe('CP-062 audit finding MF-10 - no generation metadata survives a preflig
     expect(guard.pruneDeadGenerations()).toBe(0);
     expect(guard.getLiveGenerationCount()).toBe(0);
   });
+});
+
+// Edited by: Assistant-Sonnet 2026-10-09T23:36-05:00 - CP-stm-080 integration-preservation arms, authored for Partner-GPT.
+if (!MODEL_CACHE_AVAILABLE) {
+  console.warn('[CP-stm-080] REPORTED SKIP: real-provider unit-norm test - no populated model cache (test-home/cache/sams/models) was found above the package root');
+}
+describe('CP-stm-080 C1 premise: real-provider vectors are unit length', () => {
+  function expectUnit(path: string, vector: Float32Array | null): void {
+    if (vector === null) throw new Error(`${path}: the provider returned null - load or timeout failure, not a passing norm check`);
+    expect(vector).toBeInstanceOf(Float32Array);
+    expect(vector.length).toBe(EMBEDDING_DIMENSIONS);
+    expect(vector.every(Number.isFinite)).toBe(true);
+    const deviation = Math.abs(Math.sqrt(vector.reduce((sum, x) => sum + x * x, 0)) - 1);
+    expect({ path, deviation: deviation < 1e-5 ? 0 : deviation }).toEqual({ path, deviation: 0 });
+  }
+  test.skipIf(!MODEL_CACHE_AVAILABLE)(
+    'scalar query, scalar document and batch vectors have L2 norm 1 within 1e-5 [requires the CPU/q8 model closure; reported skip when absent]',
+    async () => {
+      stageModelCache();
+      const provider = new NomicEmbeddingProvider('cpu');
+      try {
+        expectUnit('scalar document', await provider.embedDocument('Night light dimming schedule for the monitor panel.'));
+        const queryText = 'screen gets darker in the evening';
+        let query: Float32Array | null = null;
+        for (let attempt = 0; attempt < 3 && query === null; attempt++) {
+          if (attempt > 0) await Bun.sleep(1_000);
+          query = await provider.embedQuery(queryText);
+        }
+        expectUnit('scalar query', query);
+        const batch = await provider.embedDocumentBatch([
+          'Night light dimming schedule for the monitor panel.',
+          'Warm colour temperature profile for late hours.',
+          'Invoice export job for the accounting team.',
+        ]);
+        expect(batch).toHaveLength(3);
+        batch.forEach((vector, index) => expectUnit(`batch[${index}]`, vector));
+      } finally { getEmbeddingRealmGuard().resetForTests(); }
+    },
+    180_000,
+  );
 });

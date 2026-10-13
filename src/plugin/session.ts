@@ -28,6 +28,19 @@ interface MaxInjectedRow {
   max_injected: string | null;
 }
 
+/**
+ * CP-stm-077: signals OpenCode reported for one session that the next messages.transform
+ * must act on. Process-local; held whether or not a SessionContext exists yet.
+ */
+export interface PendingHostSignals {
+  /** `experimental.session.compacting` fired: the next transform is the native summarizing request. */
+  compactionRequest: boolean;
+  /** `session.compacted` fired: fresh Mode 1 is due at the next ordinary transform. */
+  compactionRefresh: boolean;
+  /** `message.removed` / `message.part.removed` fired: saved history lost records; undo sync is due. */
+  historyRemoval: boolean;
+}
+
 // ─── SessionManager ─────────────────────────────────────────
 
 /** Manages in-memory session state for all active sessions (§3.16, HM-07-003) */
@@ -37,6 +50,104 @@ export class SessionManager {
 
   /** Session tree for delegation chain tracking (§2.7) */
   private sessionTree = new Map<string, SessionNode>();
+
+  /**
+   * CP-stm-077: one process-local map from session ID to pending host signals. Written
+   * synchronously by the plugin's event/compacting hooks (before any await), read by the
+   * next transform for that session. Replaces the count/fingerprint detectors.
+   */
+  private pendingSignals = new Map<string, PendingHostSignals>();
+
+  /**
+   * CP-stm-078: per-session history generation (see `historyGeneration`). Never reset or deleted
+   * in a process, so a value captured before an await can never compare equal after a signal.
+   */
+  private historyGenerations = new Map<string, number>();
+
+  private signalsFor(sessionId: string): PendingHostSignals {
+    let signals = this.pendingSignals.get(sessionId);
+    if (!signals) {
+      signals = { compactionRequest: false, compactionRefresh: false, historyRemoval: false };
+      this.pendingSignals.set(sessionId, signals);
+    }
+    return signals;
+  }
+
+  private pruneSignals(sessionId: string): void {
+    const signals = this.pendingSignals.get(sessionId);
+    if (signals && !signals.compactionRequest && !signals.compactionRefresh && !signals.historyRemoval) {
+      this.pendingSignals.delete(sessionId);
+    }
+  }
+
+  /** `experimental.session.compacting`: the next transform for this session is the summary request. */
+  markCompactionRequest(sessionId: string): void {
+    this.signalsFor(sessionId).compactionRequest = true;
+  }
+
+  /**
+   * `session.compacted`: native compaction completed. Fresh selection is due at the next
+   * ordinary transform; a request marker left by a host that did not transform during the
+   * summary is cleared so it cannot misclassify an ordinary request.
+   */
+  markCompactionCompleted(sessionId: string): void {
+    const signals = this.signalsFor(sessionId);
+    signals.compactionRefresh = true;
+    signals.compactionRequest = false;
+    this.advanceHistoryGeneration(sessionId);
+  }
+
+  /** `message.removed` / `message.part.removed`: removals coalesce into one pending sync. */
+  markHistoryRemoval(sessionId: string): void {
+    this.signalsFor(sessionId).historyRemoval = true;
+    this.advanceHistoryGeneration(sessionId);
+  }
+
+  /**
+   * CP-stm-078 §4.2/§4.5: a per-session count of host signals that change what stored history
+   * holds (a removal or a completed native compaction), advanced when the signal is recorded — not
+   * when a hook absorbs it. Work that awaits across a host call (a start selection, a writer store)
+   * captures it first; a different value afterwards means its premise about stored history may be
+   * stale, so the result is not installed or confirmed and the next read reconciles instead.
+   */
+  historyGeneration(sessionId: string): number {
+    return this.historyGenerations.get(sessionId) ?? 0;
+  }
+
+  private advanceHistoryGeneration(sessionId: string): void {
+    this.historyGenerations.set(sessionId, this.historyGeneration(sessionId) + 1);
+  }
+
+  /**
+   * Take (read and clear) the summary-request marker. Called as soon as a transform knows
+   * its session ID, before the exclusion and lifecycle gates, so a gated summary cannot
+   * leave the marker armed for a later ordinary request.
+   */
+  takeCompactionRequest(sessionId: string): boolean {
+    const signals = this.pendingSignals.get(sessionId);
+    if (!signals?.compactionRequest) return false;
+    signals.compactionRequest = false;
+    this.pruneSignals(sessionId);
+    return true;
+  }
+
+  /** Read the refresh/removal signals without consuming them. */
+  peekPendingSignals(sessionId: string): { compactionRefresh: boolean; historyRemoval: boolean } {
+    const signals = this.pendingSignals.get(sessionId);
+    return {
+      compactionRefresh: signals?.compactionRefresh ?? false,
+      historyRemoval: signals?.historyRemoval ?? false,
+    };
+  }
+
+  /** Consume the refresh and/or removal signals once a transform past the gates has acted on them. */
+  consumePendingSignals(sessionId: string, which: { compactionRefresh?: boolean; historyRemoval?: boolean }): void {
+    const signals = this.pendingSignals.get(sessionId);
+    if (!signals) return;
+    if (which.compactionRefresh) signals.compactionRefresh = false;
+    if (which.historyRemoval) signals.historyRemoval = false;
+    this.pruneSignals(sessionId);
+  }
 
   // activityFlushCounter removed — now per-session (FIX-V9)
 
@@ -105,14 +216,11 @@ export class SessionManager {
       last_activity_at: new Date().toISOString().slice(0, 19),
       recent_term_windows: new Map(),
       recentTurns: [],
-      lastMessageFingerprint: null,
       last_critical_check_at: null,
       message_count: 0,
       activityFlushCount: 0,
       isResumed,
       cachedInjectionMarkdown: null,
-      compaction_pending: false,
-      previousMessageCount: 0,
       samsLifecycleAdopted: undefined,
       samsSessionStartupCompleted: false,
       // A resumed process has no ephemeral payload cache, so its durable
@@ -332,6 +440,7 @@ export class SessionManager {
       // Remove from in-memory maps
       clearTransitionSession(orphan.id); // CP-044: clear transition tracking state
       this.sessions.delete(orphan.id);
+      this.pendingSignals.delete(orphan.id); // CP-stm-077
     }
 
     return orphans.length;
@@ -497,5 +606,6 @@ export class SessionManager {
     }
 
     this.sessions.clear();
+    this.pendingSignals.clear(); // CP-stm-077
   }
 }

@@ -710,9 +710,10 @@ describe('CP-050 threading static-check', () => {
 
   test('message.ts threads resolvedConfig to each specific call site (precise, not count)', () => {
     const m = read('plugin/message.ts');
-    // getContext ×2: config is the trailing arg right after federationDb (handleFirstCall + handleCompaction).
+    // getContext ×3: config right after federationDb (handleFirstCall + handleCompaction, and
+    // CP-stm-078's selectStartBlock, where the start's notice key follows as the last argument).
     const getContextThreads = m.match(/this\.deps\.federationDb,\s*\n\s*this\.deps\.resolvedConfig,/g) ?? [];
-    expect(getContextThreads.length).toBe(2);
+    expect(getContextThreads.length).toBe(3);
     // checkActivation: activation_notification_budget threaded.
     expect(m).toMatch(/this\.deps\.resolvedConfig\?\.activation_notification_budget/);
     // CP-047 Rev 3: checkActivation also threads critical_monitor_enabled (the 11th arg).

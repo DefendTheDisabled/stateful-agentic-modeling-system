@@ -357,6 +357,62 @@ describe('runProgrammaticMaintenance', () => {
     }
   });
 
+  // CP-stm-082 T4: observe real indexed-message growth, not only a task's label.
+  for (const fixture of [
+    { name: 'failed-only', statuses: ['failed'], deferred: false },
+    { name: 'pending', statuses: ['pending'], deferred: true },
+    { name: 'in-progress', statuses: ['in_progress'], deferred: true },
+    { name: 'false-complete', statuses: ['complete'], deferred: true },
+    { name: 'mixed failed and pending', statuses: ['failed', 'pending'], deferred: true },
+  ]) {
+    test(`CP-stm-082 T4: ${fixture.name} backlog ${fixture.deferred ? 'defers' : 'allows'} real session catch-up`, async () => {
+      expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'vec_state_entries'").get()).not.toBeNull();
+      fixture.statuses.forEach((status, i) => db.prepare(`INSERT INTO state_entries (entry_id, type, content, actor_type, embedding_status)
+        VALUES (?, 'observation', 'pending state content', 'agent', ?)`).run(`cp082-backlog-${i}`, status));
+      const sessionDb = createOpenCodeTestDb();
+      seedOpenCodeData(sessionDb);
+      try {
+        expect(db.prepare('SELECT COUNT(*) AS n FROM session_message_embeddings').get()).toEqual({ n: 0 });
+        const result = await runProgrammaticMaintenance(db, 20, { sessionDb, opencodeProjectId: PROJECT_IDS.MAIN, vecAvailable: false, budgetMs: 10_000 });
+        expect(result.tasks_run.includes('session_indexing_backfill:deferred_state_queue')).toBe(fixture.deferred);
+        const indexed = db.prepare('SELECT COUNT(*) AS n FROM session_message_embeddings').get() as { n: number };
+        if (fixture.deferred) expect(indexed.n).toBe(0);
+        else expect(indexed.n).toBeGreaterThan(0);
+        if (fixture.statuses.includes('failed')) {
+          expect(db.prepare("SELECT embedding_status FROM state_entries WHERE entry_id = 'cp082-backlog-0'").get()).toEqual({ embedding_status: 'failed' });
+          expect(db.prepare('SELECT COUNT(*) AS n FROM vec_state_entries').get()).toEqual({ n: 0 });
+        }
+      } finally { sessionDb.close(); }
+    });
+  }
+
+  test('CP-stm-082 T4: invalidated, retired and physically embedded rows cannot hold session catch-up', async () => {
+    const vector = new Float32Array(768); vector[0] = 1;
+    db.exec(`INSERT INTO state_entries (entry_id, type, content, actor_type, embedding_status, invalid_at) VALUES
+      ('cp082-invalid', 'observation', 'invalid content', 'agent', 'pending', datetime('now')),
+      ('cp082-retired', 'context_consolidated', 'retired content', 'agent', 'pending', NULL),
+      ('cp082-embedded', 'observation', 'embedded content', 'agent', 'pending', NULL)`);
+    const id = (db.prepare("SELECT id FROM state_entries WHERE entry_id = 'cp082-embedded'").get() as { id: number }).id;
+    db.prepare('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(id, vector);
+    const sessionDb = createOpenCodeTestDb(); seedOpenCodeData(sessionDb);
+    try {
+      const result = await runProgrammaticMaintenance(db, 20, { sessionDb, opencodeProjectId: PROJECT_IDS.MAIN, vecAvailable: false, budgetMs: 10_000 });
+      expect(result.tasks_run).not.toContain('session_indexing_backfill:deferred_state_queue');
+      expect((db.prepare('SELECT COUNT(*) AS n FROM session_message_embeddings').get() as { n: number }).n).toBeGreaterThan(0);
+    } finally { sessionDb.close(); }
+  });
+
+  test('CP-stm-082 T4: unreadable vector table retains the empty-backlog fallback', async () => {
+    db.exec("INSERT INTO state_entries (entry_id, type, content, actor_type, embedding_status) VALUES ('cp082-unreadable', 'observation', 'state content', 'agent', 'pending')");
+    db.exec('DROP TABLE vec_state_entries');
+    const sessionDb = createOpenCodeTestDb(); seedOpenCodeData(sessionDb);
+    try {
+      const result = await runProgrammaticMaintenance(db, 20, { sessionDb, opencodeProjectId: PROJECT_IDS.MAIN, vecAvailable: false, budgetMs: 10_000 });
+      expect(result.tasks_run).not.toContain('session_indexing_backfill:deferred_state_queue');
+      expect((db.prepare('SELECT COUNT(*) AS n FROM session_message_embeddings').get() as { n: number }).n).toBeGreaterThan(0);
+    } finally { sessionDb.close(); }
+  });
+
   test('spacing and passive decay mutate active controls only', async () => {
     db.exec(`
       INSERT INTO state_entries (

@@ -6,7 +6,7 @@
  * and verifies fusion behavior: score computation, match types, ordering, grouping.
  */
 
-import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from 'bun:test';
+import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach, spyOn } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { mkdirSync, rmSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -17,9 +17,11 @@ import { openFederation, registerProject } from '../../src/core/federation.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { samsDebug } from '../../src/core/debug.js';
 import {
   SESSION_SEARCH_RRF_K,
   EMBEDDING_DIMENSIONS,
+  VEC0_MAX_K,
 } from '../../src/constants.js';
 import {
   createOpenCodeTestDb,
@@ -569,5 +571,202 @@ describe('session_search_max_results fan-out honors config across remote project
       { ...CONFIG_DEFAULTS, session_search_max_results: 25 },
     );
     expect(results.length).toBeLessThanOrEqual(5);
+  });
+});
+
+// ─── CP-stm-080 Part B: session-scoped vector eligibility (C11) and the vec0 k limit (C12) ───
+// Every fixture chunk is indexed for keywords as "aubergine specimen"; the query shares no
+// word with it, so each named target can only arrive through the vector arm. A reported skip,
+// never a silent pass, when sqlite-vec cannot load; running tests assert the extension, the
+// table and each named vector.
+
+const sessionVecProbe = createTestDb();
+const sessionVectorTest = test.skipIf(!sessionVecProbe.vecAvailable);
+if (!sessionVecProbe.vecAvailable) console.warn('CP-stm-080 Part B session vector tests skipped: sqlite-vec could not load');
+cleanupDb(sessionVecProbe.db);
+
+describe('CP-stm-080 Part B: session_search vector eligibility (C11) and k limit (C12)', () => {
+  let vdb: Database;
+  let openCodeDb: Database;
+  let provider: MockEmbeddingProvider;
+  let nextId: number;
+  const QUERY = 'unshared vocabulary';
+  const K = SESSION_SEARCH_RRF_K;
+
+  function unitVector(cosine: number): Float32Array {
+    const vector = new Float32Array(768);
+    vector[0] = cosine;
+    vector[1] = Math.sqrt(1 - cosine * cosine);
+    expect(Array.from(vector).reduce((sum, x) => sum + x * x, 0)).toBeCloseTo(1, 6);
+    return vector;
+  }
+
+  /** One indexed chunk; its vector, when given, is stored and asserted. */
+  function addChunk(sessionId: string, messageIndex: number, chunkIndex: number, vector?: Float32Array): number {
+    const id = nextId++;
+    vdb.query(`
+      INSERT INTO session_message_embeddings (id, session_id, message_index, chunk_index, role,
+        content_hash, content_preview, embedding_status)
+      VALUES (?, ?, ?, ?, 'user', ?, ?, 'complete')
+    `).run(id, sessionId, messageIndex, chunkIndex, `hash:${id}`, `${sessionId}:${messageIndex}:${chunkIndex}`);
+    vdb.query(`
+      INSERT INTO session_content_fts (rowid, session_id, message_id, chunk_index, content)
+      VALUES (?, ?, ?, ?, 'aubergine specimen')
+    `).run(id, sessionId, messageIndex, chunkIndex);
+    if (vector) {
+      vdb.query('INSERT INTO vec_session_messages(rowid, content_embedding) VALUES (?, ?)').run(id, vector);
+      expect(vdb.query('SELECT rowid FROM vec_session_messages WHERE rowid = ?').get(id)).toEqual({ rowid: id });
+    }
+    return id;
+  }
+
+  /** `count` single-chunk messages in another session, nearer than any in-scope target. */
+  function addNearMessages(sessionId: string, count: number): void {
+    for (let i = 0; i < count; i++) addChunk(sessionId, i, 0, unitVector(0.99 - i / 1000));
+  }
+
+  async function search(params: { session_id?: string; limit?: number }) {
+    provider.registerQueryEmbedding(QUERY, unitVector(1));
+    return sessionSearch(openCodeDb, vdb, provider, { query: QUERY, ...params });
+  }
+
+  const keys = (results: { session_id: string; message_index: number }[]) =>
+    results.map(row => `${row.session_id}:${row.message_index}`);
+
+  /** Records each vector query's SQL and its non-embedding bindings (the last one is the budget). */
+  function spyVectorQueries() {
+    const original = vdb.query.bind(vdb);
+    const calls: { sql: string; args: unknown[] }[] = [];
+    const spy = spyOn(vdb, 'query').mockImplementation(((sql: string) => {
+      const statement = original(sql);
+      if (!sql.includes('vec_session_messages')) return statement;
+      return { all: (...args: any[]) => {
+        calls.push({ sql, args: args.slice(1) });
+        return statement.all(...args);
+      } } as any;
+    }) as any);
+    return { calls, restore: () => spy.mockRestore() };
+  }
+
+  const sessionWarnings = (warn: { mock: { calls: unknown[][] } }) =>
+    warn.mock.calls.filter(([scope]) => scope === 'session-access');
+
+  beforeEach(() => {
+    const created = createTestDb();
+    vdb = created.db;
+    openCodeDb = createOpenCodeTestDb();
+    provider = new MockEmbeddingProvider();
+    nextId = 1;
+    expect(created.vecAvailable).toBe(true);
+    expect(vdb.query('SELECT vec_version() AS version').get()).toMatchObject({ version: expect.any(String) });
+    expect(vdb.query('SELECT name FROM sqlite_master WHERE name = ?').get('vec_session_messages'))
+      .toEqual({ name: 'vec_session_messages' });
+  });
+
+  afterEach(() => {
+    cleanupDb(vdb);
+    openCodeDb.close();
+  });
+
+  sessionVectorTest('C11: a session-scoped search takes its nearest messages within that session, with k = 3 × limit', async () => {
+    addNearMessages('ses_other', 8); // > old physical budget = 3 × 2
+    addChunk('ses_target', 0, 0, unitVector(0.5));
+    addChunk('ses_target', 1, 0, unitVector(0.4));
+    const vectors = spyVectorQueries();
+    try {
+      const scoped = await search({ session_id: 'ses_target', limit: 2 });
+      expect(keys(scoped)).toEqual(['ses_target:0', 'ses_target:1']);
+      expect(scoped.map(row => row.match_type)).toEqual(['semantic', 'semantic']);
+      expect(scoped[0].score).toBeCloseTo(1 / (K + 1), 12);
+      expect(scoped[1].score).toBeCloseTo(1 / (K + 2), 12);
+      expect(vectors.calls).toHaveLength(1);
+      expect(vectors.calls[0].sql).toContain('rowid IN (SELECT id FROM session_message_embeddings WHERE session_id = ?)');
+      expect(vectors.calls[0].args).toEqual(['ses_target', 6]);
+    } finally { vectors.restore(); }
+  });
+
+  sessionVectorTest('C11 preservation: unscoped search still prefers nearer messages, and scoping to that session keeps them', async () => {
+    addNearMessages('ses_other', 8);
+    addChunk('ses_target', 0, 0, unitVector(0.5));
+    const vectors = spyVectorQueries();
+    try {
+      const unscoped = await search({ limit: 2 });
+      expect(keys(unscoped)).toEqual(['ses_other:0', 'ses_other:1']);
+      expect(unscoped.map(row => row.match_type)).toEqual(['semantic', 'semantic']);
+      expect(vectors.calls[0].sql).not.toContain('rowid IN');
+      expect(vectors.calls[0].args).toEqual([6]); // 3 × limit, as before
+
+      const sameSession = await search({ session_id: 'ses_other', limit: 2 });
+      expect(keys(sameSession)).toEqual(['ses_other:0', 'ses_other:1']);
+      expect(sameSession.map(row => row.match_type)).toEqual(['semantic', 'semantic']);
+    } finally { vectors.restore(); }
+  });
+
+  sessionVectorTest('C11/DD17: a singleton eligible set returns its message through the subquery form', async () => {
+    addNearMessages('ses_other', 8);
+    addChunk('ses_single', 0, 0, unitVector(0.5));
+    const vectors = spyVectorQueries();
+    try {
+      const scoped = await search({ session_id: 'ses_single', limit: 2 });
+      expect(keys(scoped)).toEqual(['ses_single:0']);
+      expect(scoped[0].match_type).toBe('semantic');
+      expect(vectors.calls).toHaveLength(1);
+      expect(vectors.calls[0].sql).toContain('rowid IN (SELECT id FROM session_message_embeddings WHERE session_id = ?)');
+    } finally { vectors.restore(); }
+  });
+
+  sessionVectorTest('C11: an empty eligible set runs the vector query and returns nothing, without error', async () => {
+    addNearMessages('ses_other', 8);
+    const vectors = spyVectorQueries();
+    const warn = spyOn(samsDebug, 'warn');
+    try {
+      const scoped = await search({ session_id: 'ses_without_rows', limit: 2 });
+      expect(scoped).toEqual([]);
+      expect(vectors.calls).toHaveLength(1); // not an early return
+      expect(sessionWarnings(warn)).toEqual([]);
+    } finally { vectors.restore(); warn.mockRestore(); }
+  });
+
+  sessionVectorTest('C11: chunks of one in-session message still collapse to its best chunk', async () => {
+    addNearMessages('ses_other', 8);
+    addChunk('ses_target', 0, 0, unitVector(0.4));
+    addChunk('ses_target', 0, 1, unitVector(0.6)); // best chunk of message 0
+    addChunk('ses_target', 0, 2, unitVector(0.2));
+    addChunk('ses_target', 1, 0, unitVector(0.5));
+    const scoped = await search({ session_id: 'ses_target', limit: 2 });
+    expect(keys(scoped)).toEqual(['ses_target:0', 'ses_target:1']);
+    expect(scoped.map(row => row.match_type)).toEqual(['semantic', 'semantic']);
+    // Vector ranks are chunk positions: message 0's best chunk is first, message 1's second.
+    expect(scoped[0].score).toBeCloseTo(1 / (K + 1), 12);
+    expect(scoped[1].score).toBeCloseTo(1 / (K + 2), 12);
+    expect(scoped[0].content_excerpt).toBe('ses_target:0:1');
+  });
+
+  sessionVectorTest('C12: a corpus smaller than k keeps its semantic target above the 4096 limit; k is clamped and warned only when it binds', async () => {
+    expect(VEC0_MAX_K).toBe(4096);
+    addChunk('ses_small', 0, 0, unitVector(0.5));
+    addChunk('ses_small', 1, 0, unitVector(0.2));
+    expect(vdb.query('SELECT COUNT(*) AS n FROM vec_session_messages').get()).toEqual({ n: 2 });
+    const vectors = spyVectorQueries();
+    const warn = spyOn(samsDebug, 'warn');
+    try {
+      const below = await search({ limit: 1365 });
+      expect(vectors.calls.at(-1)!.args).toEqual([4095]);
+      expect(keys(below)).toEqual(['ses_small:0', 'ses_small:1']);
+      expect(sessionWarnings(warn)).toEqual([]);
+
+      const above = await search({ limit: 1366 });
+      expect(vectors.calls.at(-1)!.args).toEqual([4096]); // 3 × 1366 = 4098, clamped
+      expect(keys(above)).toEqual(['ses_small:0', 'ses_small:1']);
+      expect(above.map(row => row.match_type)).toEqual(['semantic', 'semantic']);
+      expect(sessionWarnings(warn)).toEqual([
+        ['session-access', 'vec0 KNN budget clamped to sqlite-vec limit', { budget: 4098, k: 4096 }],
+      ]);
+
+      const scopedAbove = await search({ session_id: 'ses_small', limit: 1366 });
+      expect(vectors.calls.at(-1)!.args).toEqual(['ses_small', 4096]);
+      expect(keys(scopedAbove)).toEqual(['ses_small:0', 'ses_small:1']);
+      expect(sessionWarnings(warn)).toHaveLength(2);
+    } finally { vectors.restore(); warn.mockRestore(); }
   });
 });

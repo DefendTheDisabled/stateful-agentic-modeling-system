@@ -1025,6 +1025,27 @@ describe('getLatestUserAgent (CP-051 C3.2)', () => {
     db.close();
   });
 
+  test('CP-stm-078 §4.9: skips a newer stored notice; an unmarked record is not skipped', () => {
+    const db = makeDb('ses_glua_7', [
+      { role: 'user', agent: 'associate-opus' },
+      { role: 'user', agent: 'associate-fresh' }, // marked as a notice below
+    ]);
+    db.prepare('UPDATE message SET data = ? WHERE id = ?').run(
+      JSON.stringify({ role: 'user', agent: 'associate-fresh', notice: { producer: 'icm', key: 'k1', kind: 'event' } }),
+      'm1',
+    );
+    expect(getLatestUserAgent(db, 'ses_glua_7')).toBe('associate-opus');
+    db.close();
+
+    // Confusable control: the same newest record without the marker wins.
+    const ctl = makeDb('ses_glua_8', [
+      { role: 'user', agent: 'associate-opus' },
+      { role: 'user', agent: 'associate-fresh' },
+    ]);
+    expect(getLatestUserAgent(ctl, 'ses_glua_8')).toBe('associate-fresh');
+    ctl.close();
+  });
+
   test('resolves the real subagent name even when an assistant turn is newest', () => {
     // Mirrors the production shape: child user message (real agent) precedes assistant turns.
     const db = makeDb('ses_glua_6', [

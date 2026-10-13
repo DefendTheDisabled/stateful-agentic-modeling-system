@@ -23,7 +23,8 @@ import { mkdtempSync, rmSync, existsSync, readdirSync, mkdirSync, writeFileSync,
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as zlib from 'node:zlib';
-import { applySchema } from '../../src/core/schema.js';
+import { applySchema, applyVecSchema } from '../../src/core/schema.js';
+import { ENTRY_TYPES } from '../../src/types.js';
 import { loadExtensions } from '../../src/core/database.js';
 import {
   shouldBootstrapBackup,
@@ -214,6 +215,65 @@ describe('performBackup', () => {
     } finally {
       backupDb.close();
     }
+  });
+
+  test('CP-stm-082 T5: all copy statuses reset regardless of type or validity; unique state and source vectors survive', async () => {
+    expect(vecAvailable).toBe(true);
+    applyVecSchema(db);
+    const states = ['pending', 'in_progress', 'complete', 'failed'] as const;
+    for (const type of [...ENTRY_TYPES, 'context_consolidated']) {
+      for (const validity of ['current', 'invalidated'] as const) {
+        for (const status of states) {
+          const entryId = `cp082-${type}-${validity}-${status}`;
+          seedStateEntry(db, entryId);
+          db.prepare('UPDATE state_entries SET type = ?, embedding_status = ?, invalid_at = ? WHERE entry_id = ?')
+            .run(type, status, validity === 'current' ? null : '2026-09-01 00:00:00', entryId);
+        }
+      }
+    }
+    const vector = new Float32Array(768); vector[0] = 1;
+    const invalidId = (db.prepare("SELECT id FROM state_entries WHERE entry_id = 'cp082-observation-invalidated-complete'").get() as { id: number }).id;
+    db.prepare('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(invalidId, vector);
+    db.prepare("INSERT INTO vector_attribution(vec_table, vec_rowid, execution_binding, embedding_path) VALUES ('vec_state_entries', ?, 'cpu/q8', 'scalar')").run(invalidId);
+    db.prepare("INSERT INTO state_history(state_entry_id, sequence_number, field_changed, old_value, new_value, change_reason, actor_type, actor_id) VALUES (?, 1, 'content', 'prior text', 'Test content for backup testing', 'cp082 preserved history', 'agent', 'cp082-test')").run(invalidId);
+    db.prepare("INSERT INTO write_audit_log(action, target_state_entry_id, proposed_content, decision_reason, actor_type, actor_id) VALUES ('CREATE', ?, 'Test content for backup testing', 'cp082 preserved audit', 'agent', 'cp082-test')").run(invalidId);
+    db.prepare("INSERT INTO state_lineage(synthesized_state_entry_id, source_state_entry_id, contribution_type) VALUES (?, ?, 'supporting')").run(invalidId, invalidId);
+    const uniqueTables = ['state_history', 'write_audit_log', 'state_lineage'] as const;
+    const uniqueRows = new Map(uniqueTables.map(table => [table, db.prepare(`SELECT * FROM ${table} ORDER BY id`).all()]));
+    const sourceRows = db.query<Record<string, unknown>, []>('SELECT * FROM state_entries ORDER BY id').all();
+    const sourceVectors = db.prepare('SELECT rowid, content_embedding FROM vec_state_entries ORDER BY rowid').all();
+    simulateChange(db);
+    const result = await performBackup(db, 25, config, tempDir, true);
+    expect(result).not.toBeNull();
+    expect(db.prepare('SELECT * FROM state_entries ORDER BY id').all()).toEqual(sourceRows);
+    expect(db.prepare('SELECT rowid, content_embedding FROM vec_state_entries ORDER BY rowid').all()).toEqual(sourceVectors);
+    for (const table of uniqueTables) expect(db.prepare(`SELECT * FROM ${table} ORDER BY id`).all()).toEqual(uniqueRows.get(table)!);
+    const copyPath = join(tempDir, 'cp082-backup-boundary.db');
+    writeFileSync(copyPath, zlib.brotliDecompressSync(readFileSync(result!.path)));
+    const copy = new Database(copyPath, { readonly: true });
+    try {
+      expect(sourceRows).toHaveLength((ENTRY_TYPES.length + 1) * 2 * states.length);
+      expect(copy.prepare('SELECT * FROM state_entries ORDER BY id').all())
+        .toEqual(sourceRows.map(row => ({ ...row, embedding_status: 'pending' })));
+      for (const type of [...ENTRY_TYPES, 'context_consolidated']) {
+        for (const validity of ['current', 'invalidated'] as const) {
+          for (const status of states) {
+            expect(copy.prepare('SELECT type, content, embedding_status FROM state_entries WHERE entry_id = ?').get(`cp082-${type}-${validity}-${status}`))
+              .toEqual({ type, content: 'Test content for backup testing', embedding_status: 'pending' });
+          }
+        }
+      }
+      expect(copy.prepare(`SELECT COUNT(*) AS n FROM state_entries
+        WHERE embedding_status = 'pending' AND invalid_at IS NULL
+          AND type IN (${ENTRY_TYPES.map(type => `'${type}'`).join(', ')})`).get())
+        .toEqual({ n: ENTRY_TYPES.length * states.length });
+      const tables = (copy.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map(row => row.name);
+      for (const absent of ['vec_state_entries', 'vec_project_files', 'vec_session_messages', 'project_files', 'project_file_manifest', 'session_message_embeddings']) expect(tables).not.toContain(absent);
+      for (const unique of ['state_entries', 'state_entries_fts', 'state_history', 'write_audit_log', 'state_lineage']) expect(tables).toContain(unique);
+      for (const table of uniqueTables) expect(copy.prepare(`SELECT * FROM ${table} ORDER BY id`).all()).toEqual(uniqueRows.get(table)!);
+      expect(copy.prepare('SELECT COUNT(*) AS n FROM vector_attribution').get()).toEqual({ n: 0 });
+      expect((copy.prepare("SELECT COUNT(*) AS n FROM state_entries_fts WHERE state_entries_fts MATCH 'backup'").get() as { n: number }).n).toBe(sourceRows.length);
+    } finally { copy.close(); }
   });
 
   test('backup DB does NOT contain session/file index tables', async () => {

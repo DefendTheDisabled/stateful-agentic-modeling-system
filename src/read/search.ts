@@ -6,7 +6,9 @@
  * ⚠ RRF formula: score = Σ 1/(K + rank) with K_FTS=60, K_VECTOR=40, K_IMPORTANCE=120
  * ⚠ 3× overfetch from each source before fusion
  * ⚠ BM25 weights: title:5.0, content:1.0, section:2.0, tags:3.0, triggers:4.0
- * ⚠ keyword_match is presence/absence (1/0), NOT a BM25 threshold (HM-04-005)
+ * ⚠ Semantic admission uses true cosine: 1 − L2²/2 for unit vectors
+ * ⚠ keyword_match is keyword-list presence, NOT a BM25 threshold
+ * ⚠ Embed the raw query; the provider owns its search_query: prefix
  * ⚠ FTS5 query sanitization is MUST (HM-04-003)
  * ⚠ Cross-project merge: score × project_multiplier, NOT second RRF (HM-03-013)
  * ⚠ Deterministic tie-breaking: modified_at DESC, entry_id ASC (HM-03-012)
@@ -16,13 +18,13 @@ import { Database } from 'bun:sqlite';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
-  SearchInput, SearchOutput, SearchResult, ScoringBreakdown,
+  SearchInput, SearchOutput, SearchResult,
   EmbeddingProvider, EntryType, EpistemicStatus, CTEParams, ActorType,
 } from '../types.js';
 import {
   K_FTS, K_VECTOR, K_IMPORTANCE,
   FTS5_WEIGHTS, OVERFETCH_MULTIPLIER,
-  RELEVANCE_GATEKEEPER_THRESHOLD,
+  RELEVANCE_GATEKEEPER_THRESHOLD, VEC0_MAX_K,
   TYPE_BOOSTS,
   W_SESSION, W_CALENDAR,
   STABILITY_BASE, STABILITY_MIN, STABILITY_MAX,
@@ -36,7 +38,6 @@ import { getDecayConfig } from '../plugin/config.js';
 import type { SamsConfig } from '../plugin/config.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
 import { toSqliteUtcBound } from '../utils/date-bounds.js';
-import { cosineSimilarity } from '../utils/math.js';
 import { effectiveConfidence, statusMultiplier } from '../utils/scoring-helpers.js';
 import { buildSearchCTE, ACTIVE_ENTRY_TYPE_SQL_LIST } from '../scoring/cte.js';
 // CP-070 B-04: DB-derived `type` stays a raw string until this helper narrows it. The SQL
@@ -101,6 +102,54 @@ interface FusionCandidate {
   negative_feedback_count: number;
   current_retrieval_strength: number;
   estimated_tokens: number | null;
+  invalid_at: string | null;
+  keyword_match: boolean;
+  trigger_match: boolean;
+  admitted: boolean;
+}
+
+/**
+ * CP-stm-078 §4.3: the status and validity of a LOCAL result as read with its returned content.
+ * Filled through hybridSearch's optional `delivery` map, keyed by entry_id, so that a retrieval's
+ * logged revision describes what the agent was given. The tool output itself is unchanged.
+ */
+export interface DeliveredEntryState {
+  epistemic_status: string;
+  invalid_at: string | null;
+}
+
+/** CP-stm-080: internal measurement/test seam, never a tool or config parameter. */
+export interface SearchTuning {
+  gateThreshold: number;
+  trace?: (trace: SearchTrace) => void;
+}
+
+export interface SearchTraceCandidate {
+  entry_id: string;
+  has_vector: boolean | null;
+  fts_rank: number | null;
+  vec_rank: number | null;
+  importance_rank: number | null;
+  semantic_similarity: number | null;
+  in_keyword_list: boolean;
+  keyword_match: boolean;
+  trigger_match: boolean;
+  admitted: boolean;
+  confidence_multiplier: number;
+  status_multiplier: number;
+  type_boost: number;
+  phase_boost: number;
+  project_multiplier: number;
+  /** Actual admitted score/order, never a hypothetical score for a rejected row. */
+  final_score: number | null;
+  final_rank: number | null;
+}
+
+export interface SearchTrace {
+  semantic_arm_operational: boolean;
+  /** Active-type invalidated-vector eligibility population excluded by C1b; not nearest-prefix losses. */
+  excluded_invalid_vector_count: number | null;
+  candidates: SearchTraceCandidate[];
 }
 
 /** Row shape for entry lookup */
@@ -134,11 +183,12 @@ interface EntryRow {
  * Pipeline:
  * 1. Sanitize query for FTS5
  * 2. FTS5 keyword search with BM25 weights (3× overfetch)
- * 3. vec0 semantic search if embedding available (3× overfetch)
+ * 3. Embed the raw query; vec0 semantic search among eligible rows (3× overfetch)
  * 4. importance_score ranking from scoring CTE (3× overfetch)
  * 5. RRF fusion: score = Σ 1/(K + rank)
  * 6. Post-RRF: type boost, negative feedback dampening
- * 7. Gatekeeper: exclude when semantic_sim < 0.25 AND keyword_match = 0 AND trigger_match = 0 (CP-030.04: foundational bypass removed)
+ * 7. Gatekeeper: true cosine ≥ T OR keyword-list presence OR phrase-in-query trigger
+ *    (CP-030.04: no foundational bypass)
  * 8. final_score = boosted_score × effective_confidence × status_multiplier
  * 9. Return top N with scoring breakdown
  */
@@ -150,10 +200,18 @@ export async function hybridSearch(
   vecAvailable?: boolean,
   federationDb?: Database | null,
   config?: SamsConfig, // CP-050: trailing optional config authority (sams_search_max_results + decay)
+  delivery?: Map<string, DeliveredEntryState>, // CP-stm-078: filled for local results only
+  tuning?: Partial<SearchTuning>, // CP-stm-080: call-local, internal only
 ): Promise<SearchOutput> {
   // CP-029.02: Auto-infer cross_project from project_ids or project_group
   if (input.cross_project !== false && (input.project_ids?.length || input.project_group)) {
     input = { ...input, cross_project: true };
+  }
+
+  // CP-stm-082 B2: tags are a distinct AND-set. Normalize once for every local/remote
+  // SQL arm and the in-memory guard, without changing case/whitespace or caller-owned input.
+  if (input.tags?.length) {
+    input = { ...input, tags: [...new Set(input.tags)] };
   }
 
   // `since` is converted once to the stored SQLite UTC form (state-model:890); the local and
@@ -179,10 +237,10 @@ export async function hybridSearch(
   const searchStartMs = Date.now();
 
   // ─── CP-012: Query-optional mode ─────────────────────────────
-  // When query is omitted, skip FTS5+vector+HyDE+RRF pipeline.
+  // When query is omitted, skip the FTS5+vector+RRF pipeline.
   // Apply metadata filters only, order by modified_at DESC.
   if (!input.query || input.query.trim() === '') {
-    const localMeta = metadataOnlySearch(db, input, maxResults, projectId);
+    const localMeta = metadataOnlySearch(db, input, maxResults, projectId, delivery);
     // CP-029.01: Cross-project fan-out for metadata-only mode
     if (input.cross_project && federationDb) {
       return mergeWithRemoteStateResults(localMeta, db, input, maxResults, projectUuid, federationDb);
@@ -201,27 +259,32 @@ export async function hybridSearch(
   // Step 1: Sanitize query for FTS5 (HM-04-003 — MUST)
   const sanitizedQuery = sanitizeFTS5Query(query);
   if (!sanitizedQuery) {
-    return { results: [], total_matches: 0, query_expanded: '' };
+    return { results: [], total_matches: 0 };
   }
 
-  // Build HyDE expanded query (HM-04-004 — simple string concat, zero-LLM)
-  const hydeQuery = `Relevant project state for query: ${query}. Include decisions, constraints, working-model entries, observations, and todos that directly answer the request.`;
+  const gateThreshold = tuning?.gateThreshold ?? RELEVANCE_GATEKEEPER_THRESHOLD;
 
-  // Step 2: FTS5 keyword search
-  const ftsResults = fts5Search(db, sanitizedQuery, overfetch, input);
+  // Shared metadata eligibility for the bounded search arms (CP-stm-080 C13; CP-stm-082 B2).
+  const entryFilter = entryFilterSql(input);
 
-  // Step 3: vec0 semantic search (if embedding available AND vec0 loaded)
-  // FIX-M-HYDE: Use HyDE-expanded query for vector search when available
+  // Step 2: keyword-list membership supplies admission and rank credit (K0).
+  const ftsResults = fts5Search(db, sanitizedQuery, overfetch, entryFilter);
+
+  // Step 3: embed the query as written, then search eligible vectors.
+  // The provider, not search, supplies the model's search_query: prefix.
   let vecResults: Map<number, { rank: number; distance: number }> = new Map();
   let queryEmbedding: Float32Array | null = null;
+  let excludedInvalidVectorCount: number | null = input.include_archived ? 0 : null;
   if (embeddingProvider && vecAvailable !== false) {
-    // Use HyDE text for embedding if it differs from raw query (better retrieval)
-    const embeddingText = (hydeQuery && hydeQuery !== query) ? hydeQuery : query;
-    queryEmbedding = await embeddingProvider.embedQuery(embeddingText);
+    queryEmbedding = await embeddingProvider.embedQuery(query);
     if (queryEmbedding) {
-      vecResults = vec0Search(db, queryEmbedding, overfetch);
+      const vectorSearch = vec0Search(db, queryEmbedding, overfetch, input.include_archived ?? false, entryFilter);
+      vecResults = vectorSearch.results;
+      excludedInvalidVectorCount = vectorSearch.excludedInvalidVectorCount;
     }
   }
+
+  const semanticArmOperational = queryEmbedding !== null && vecResults.size > 0;
 
   // Step 4: importance_score ranking via scoring CTE
   const importanceResults = importanceScoreSearch(db, overfetch, currentSessionIndex, currentPhase, input, config);
@@ -309,7 +372,9 @@ export async function hybridSearch(
     // Cosine similarity for gatekeeper and scoring breakdown
     let cosineSim: number | null = null;
     if (queryEmbedding && vecData) {
-      cosineSim = 1.0 - vecData.distance; // vec0 distance is 1-cosine for normalized vectors
+      // vec0 is declared with the default L2 metric. SAMS vectors are unit length,
+      // so squared L2 = 2(1 − cosine), not 1 − cosine (CP-stm-080 C1).
+      cosineSim = 1 - (vecData.distance * vecData.distance) / 2;
     }
 
     candidates.push({
@@ -337,6 +402,10 @@ export async function hybridSearch(
       negative_feedback_count: entry.negative_feedback_count,
       current_retrieval_strength: impData?.score ?? 0,
       estimated_tokens: entry.estimated_tokens,
+      invalid_at: entry.invalid_at,
+      keyword_match: false,
+      trigger_match: false,
+      admitted: false,
     });
   }
 
@@ -360,19 +429,14 @@ export async function hybridSearch(
 
   // Step 7: Relevance gatekeeper (§5.2 step 5)
   const gated = candidates.filter(c => {
-    // keyword_match = 1 if appeared in FTS5 results (HM-04-005: presence/absence)
-    const keywordMatch = c.fts_rank !== null ? 1 : 0;
-
-    // trigger_match: check if query terms appear in triggers (FIX-H3)
-    const triggerMatch = hasTriggerMatch(c.triggers, query) ? 1 : 0;
-
-    // Gatekeeper: exclude if semantic_sim < 0.25 AND keyword_match = 0 AND trigger_match = 0
-    // CP-030.04: Foundational entries must pass the same relevance gatekeeper in search path
-    if ((c.cosine_sim === null || c.cosine_sim < RELEVANCE_GATEKEEPER_THRESHOLD) &&
-        keywordMatch === 0 && triggerMatch === 0) {
-      return false;
-    }
-    return true;
+    c.keyword_match = c.fts_rank !== null;
+    // C9 matches a declared phrase in the raw query, not individual query words.
+    c.trigger_match = hasTriggerMatch(c.triggers, query);
+    // CP-030.04: foundational entries pass the same gate. Carry the exact inputs
+    // to both output and trace instead of recomputing admission in either consumer.
+    c.admitted = (c.cosine_sim !== null && c.cosine_sim >= gateThreshold)
+      || c.keyword_match || c.trigger_match;
+    return c.admitted;
   });
 
   // Step 8: Apply post-RRF confidence and status multipliers (§5.2 step 6)
@@ -392,8 +456,38 @@ export async function hybridSearch(
 
   const totalMatches = scored.length;
 
+  if (tuning?.trace) {
+    const admittedOrder = new Map(scored.map((c, idx) => [c.rowid, { score: c.finalScore, rank: idx + 1 }]));
+    tuning.trace({
+      semantic_arm_operational: semanticArmOperational,
+      excluded_invalid_vector_count: excludedInvalidVectorCount,
+      candidates: candidates.map(c => ({
+        entry_id: c.entry_id,
+        has_vector: c.vec_rank !== null ? true : null,
+        fts_rank: c.fts_rank,
+        vec_rank: c.vec_rank,
+        importance_rank: c.importance_rank,
+        semantic_similarity: c.cosine_sim,
+        in_keyword_list: c.fts_rank !== null,
+        keyword_match: c.keyword_match,
+        trigger_match: c.trigger_match,
+        admitted: c.admitted,
+        confidence_multiplier: effectiveConfidence(c.confidence),
+        status_multiplier: statusMultiplier(c.epistemic_status),
+        type_boost: TYPE_BOOSTS[c.type as keyof typeof TYPE_BOOSTS] ?? 1.0,
+        phase_boost: searchPhaseBoost(c.tags, c.section, currentPhase),
+        project_multiplier: 1.0,
+        final_score: admittedOrder.get(c.rowid)?.score ?? null,
+        final_rank: admittedOrder.get(c.rowid)?.rank ?? null,
+      })),
+    });
+  }
+
   // Return top N
   const topN = scored.slice(0, maxResults);
+  if (delivery) {
+    for (const c of topN) delivery.set(c.entry_id, { epistemic_status: c.epistemic_status, invalid_at: c.invalid_at });
+  }
 
   // Build results
   const results: SearchResult[] = topN.map(c => {
@@ -418,19 +512,12 @@ export async function hybridSearch(
       const impContribution = c.importance_rank !== null ? 1.0 / (K_IMPORTANCE + c.importance_rank) : 0;
 
       // Compute phase boost for breakdown
-      let phaseBoost = 1.0;
-      if (currentPhase) {
-        try {
-          const tags = c.tags ? JSON.parse(c.tags) : [];
-          if (Array.isArray(tags) && tags.includes(currentPhase)) {
-            phaseBoost = 1.3;
-          } else if (c.section === currentPhase || (c.section && c.section.startsWith(currentPhase + '/'))) {
-            phaseBoost = 1.3;
-          }
-        } catch { /* ignore parse errors */ }
-      }
+      const phaseBoost = searchPhaseBoost(c.tags, c.section, currentPhase);
 
       result.scoring_breakdown = {
+        semantic_similarity: c.cosine_sim,
+        keyword_match: c.keyword_match,
+        trigger_match: c.trigger_match,
         fts_contribution: ftsContribution,
         vector_contribution: vecContribution,
         importance_score_contribution: impContribution,
@@ -453,7 +540,6 @@ export async function hybridSearch(
   const localOutput: SearchOutput = {
     results,
     total_matches: totalMatches,
-    query_expanded: hydeQuery,
   };
 
   // CP-029.01: Cross-project fan-out
@@ -481,90 +567,27 @@ interface MetadataRow {
   subject_type: string | null;
   subject_id: string | null;
   estimated_tokens: number | null;
+  invalid_at: string | null;
 }
 
 /**
  * Metadata-only search path (CP-012.01).
- * When query is omitted: skip FTS5, vector, HyDE, RRF.
+ * When query is omitted: skip FTS5, vector and RRF.
  * Apply metadata filters, return entries ordered by modified_at DESC.
  * Response uses same top-level structure but search-specific fields
- * (score, highlight, scoring_breakdown, query_expanded) are ABSENT.
+ * (score, highlight, scoring_breakdown) are ABSENT.
  */
 function metadataOnlySearch(
   db: Database,
   input: SearchInput,
   maxResults: number,
   projectId: string,
+  delivery?: Map<string, DeliveredEntryState>, // CP-stm-078: passed by the local call only
 ): SearchOutput {
-  const conditions: string[] = [];
-  const params: (string | number)[] = [];
-
-  // CP-070 B-04: active-set predicate applies to BOTH the count and the row query, so a
-  // physically-retained retired row cannot influence total_matches, ordering, or results.
-  conditions.push(`se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`);
-
-  // Default: exclude invalidated entries
-  if (!input.include_archived) {
-    conditions.push('se.invalid_at IS NULL');
-  }
-
-  if (input.type) {
-    conditions.push('se.type = ?');
-    params.push(input.type);
-  }
-
-  if (input.section) {
-    conditions.push('(se.section = ? OR se.section LIKE ? || \'/%\')');
-    params.push(input.section, input.section);
-  }
-
-  if (input.since) {
-    conditions.push('se.modified_at >= ?');
-    params.push(input.since);
-  }
-
-  if (input.subject_type) {
-    conditions.push('se.subject_type = ?');
-    params.push(input.subject_type);
-  }
-
-  if (input.subject_id) {
-    conditions.push('se.subject_id = ?');
-    params.push(input.subject_id);
-  }
-
-  if (input.epistemic_status && input.epistemic_status.length > 0) {
-    const placeholders = input.epistemic_status.map(() => '?').join(',');
-    conditions.push(`se.epistemic_status IN (${placeholders})`);
-    params.push(...input.epistemic_status);
-  }
-
-  // CP-012.01: New filter parameters
-  if (input.actor_type) {
-    conditions.push('se.actor_type = ?');
-    params.push(input.actor_type);
-  }
-
-  if (input.actor_id) {
-    conditions.push('se.actor_id = ?');
-    params.push(input.actor_id);
-  }
-
-  if (input.confidence_min !== undefined && input.confidence_min !== null) {
-    conditions.push('se.confidence >= ?');
-    params.push(input.confidence_min);
-  }
-
-  // CP-012.05: Tags filter using json_each — AND semantics
-  if (input.tags && input.tags.length > 0) {
-    const tagPlaceholders = input.tags.map(() => '?').join(',');
-    conditions.push(
-      `(SELECT COUNT(*) FROM json_each(se.tags) WHERE json_each.value IN (${tagPlaceholders})) = ?`
-    );
-    params.push(...input.tags, input.tags.length);
-  }
-
-  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  // The same active/validity/request predicates govern the count and returned rows.
+  const filter = entryFilterSql(input);
+  const whereClause = `WHERE ${filter.predicates}`;
+  const params = filter.params;
 
   // Count total matches
   const countRow = db.query<{ cnt: number }, (string | number)[]>(
@@ -577,7 +600,7 @@ function metadataOnlySearch(
     `SELECT se.entry_id, se.type, se.section, se.title, se.content,
             se.confidence, se.epistemic_status, se.foundational,
             se.tags, se.modified_at, se.subject_type, se.subject_id,
-            se.estimated_tokens
+            se.estimated_tokens, se.invalid_at
      FROM state_entries se ${whereClause}
      ORDER BY se.modified_at DESC, se.entry_id ASC
      LIMIT ?`
@@ -585,7 +608,11 @@ function metadataOnlySearch(
 
   // Build results — score, highlight, scoring_breakdown ABSENT (not null)
   // CP-070 B-04: runtime narrowing of the DB-derived type, in addition to the SQL predicate.
-  const results: SearchResult[] = entries.filter(entry => isActiveEntryType(entry.type)).map(entry => ({
+  const active = entries.filter(entry => isActiveEntryType(entry.type));
+  if (delivery) {
+    for (const entry of active) delivery.set(entry.entry_id, { epistemic_status: entry.epistemic_status, invalid_at: entry.invalid_at });
+  }
+  const results: SearchResult[] = active.map(entry => ({
     entry_id: entry.entry_id,
     type: entry.type as EntryType,
     section: entry.section,
@@ -597,11 +624,103 @@ function metadataOnlySearch(
     // score, highlight, scoring_breakdown intentionally absent per CP-012
   }));
 
-  // query_expanded intentionally absent per CP-012
   return {
     results,
     total_matches: totalMatches,
   };
+}
+
+/**
+ * SQL eligibility over `state_entries se`, shared by all local/remote entry-search SQL arms
+ * (CP-stm-080 C13; CP-stm-082 B1/B2). `predicates` joins, in this order: the active-type
+ * rule (CP-070 B-04), validity unless include_archived, then each request metadata filter;
+ * `params` binds them in the same order. `hasRequestFilter` is true when the request adds any
+ * metadata filter — include_archived alone is baseline eligibility, not a request filter.
+ * passesFilters remains the runtime boundary after fusion.
+ */
+interface EntryFilterSql {
+  predicates: string;
+  params: (string | number)[];
+  hasRequestFilter: boolean;
+}
+
+function entryFilterSql(input: SearchInput): EntryFilterSql {
+  const conditions: string[] = [`se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`];
+  if (!input.include_archived) {
+    conditions.push('se.invalid_at IS NULL');
+  }
+  const baselineCount = conditions.length;
+  const params: (string | number)[] = [];
+
+  if (input.type) {
+    conditions.push('se.type = ?');
+    params.push(input.type);
+  }
+  if (input.section) {
+    // Exact or literal slash-descendant, case-sensitive just like String.startsWith.
+    // instr avoids LIKE's case folding and treats percent/underscore as ordinary characters.
+    conditions.push("(se.section = ? COLLATE BINARY OR instr(se.section, ? || '/') = 1)");
+    params.push(input.section, input.section);
+  }
+  if (input.since) {
+    conditions.push('se.modified_at >= ?');
+    params.push(input.since);
+  }
+  if (input.epistemic_status && input.epistemic_status.length > 0) {
+    const placeholders = input.epistemic_status.map(() => '?').join(',');
+    conditions.push(`se.epistemic_status IN (${placeholders})`);
+    params.push(...input.epistemic_status);
+  }
+  if (input.subject_type) {
+    conditions.push('se.subject_type = ?');
+    params.push(input.subject_type);
+  }
+  if (input.subject_id) {
+    conditions.push('se.subject_id = ?');
+    params.push(input.subject_id);
+  }
+  // CP-012: New filter parameters in FTS5 pre-filter
+  if (input.actor_type) {
+    conditions.push('se.actor_type = ?');
+    params.push(input.actor_type);
+  }
+  if (input.actor_id) {
+    conditions.push('se.actor_id = ?');
+    params.push(input.actor_id);
+  }
+  if (input.confidence_min !== undefined && input.confidence_min !== null) {
+    conditions.push('se.confidence >= ?');
+    params.push(input.confidence_min);
+  }
+  if (input.tags && input.tags.length > 0) {
+    const tagPlaceholders = input.tags.map(() => '?').join(',');
+    // Nested CASE guards throwing JSON functions (AND order is not an evaluation guarantee).
+    // json_valid without flags accepts strict JSON, matching JSON.parse rather than JSON5.
+    conditions.push(`CASE WHEN json_valid(se.tags) THEN
+      CASE WHEN json_type(se.tags) = 'array' THEN
+        (SELECT COUNT(DISTINCT j.value) FROM json_each(se.tags) j
+         WHERE j.type = 'text' AND j.value IN (${tagPlaceholders}))
+      ELSE 0 END ELSE 0 END = ?`);
+    params.push(...input.tags, input.tags.length);
+  }
+
+  return {
+    predicates: conditions.join(' AND '),
+    params,
+    hasRequestFilter: conditions.length > baselineCount,
+  };
+}
+
+/** Adapt only our fixed helper fragment, never the CTE or user text, to its named bindings. */
+function namedEntryFilterSql(filter: EntryFilterSql): { predicates: string; params: Record<string, string | number> } {
+  let index = 0;
+  const params: Record<string, string | number> = {};
+  const predicates = filter.predicates.replace(/\?/g, () => {
+    const name = `$imp_filter_${index}`;
+    params[name] = filter.params[index++];
+    return name;
+  });
+  return { predicates, params };
 }
 
 /**
@@ -611,66 +730,13 @@ function fts5Search(
   db: Database,
   sanitizedQuery: string,
   limit: number,
-  input: SearchInput,
+  filter: EntryFilterSql,
 ): FTSRow[] {
   if (!sanitizedQuery) return [];
 
   try {
-    // Build filter subquery for valid entries
-    let filterClause = '';
-    const filterParams: (string | number)[] = [];
-
-    // CP-070 B-04: keep retired rows out of the keyword candidate set. Runtime narrowing in
-    // passesFilters remains the authoritative boundary (vec0 candidates never touch this join).
-    filterClause += ` AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`;
-
-    if (!input.include_archived) {
-      filterClause += ' AND se.invalid_at IS NULL';
-    }
-    if (input.type) {
-      filterClause += ' AND se.type = ?';
-      filterParams.push(input.type);
-    }
-    if (input.section) {
-      filterClause += ' AND (se.section = ? OR se.section LIKE ? || \'/%\')';
-      filterParams.push(input.section, input.section);
-    }
-    if (input.since) {
-      filterClause += ' AND se.modified_at >= ?';
-      filterParams.push(input.since);
-    }
-    if (input.epistemic_status && input.epistemic_status.length > 0) {
-      const placeholders = input.epistemic_status.map(() => '?').join(',');
-      filterClause += ` AND se.epistemic_status IN (${placeholders})`;
-      filterParams.push(...input.epistemic_status);
-    }
-    if (input.subject_type) {
-      filterClause += ' AND se.subject_type = ?';
-      filterParams.push(input.subject_type);
-    }
-    if (input.subject_id) {
-      filterClause += ' AND se.subject_id = ?';
-      filterParams.push(input.subject_id);
-    }
-    // CP-012: New filter parameters in FTS5 pre-filter
-    if (input.actor_type) {
-      filterClause += ' AND se.actor_type = ?';
-      filterParams.push(input.actor_type);
-    }
-    if (input.actor_id) {
-      filterClause += ' AND se.actor_id = ?';
-      filterParams.push(input.actor_id);
-    }
-    if (input.confidence_min !== undefined && input.confidence_min !== null) {
-      filterClause += ' AND se.confidence >= ?';
-      filterParams.push(input.confidence_min);
-    }
-    if (input.tags && input.tags.length > 0) {
-      const tagPlaceholders = input.tags.map(() => '?').join(',');
-      filterClause += ` AND (SELECT COUNT(*) FROM json_each(se.tags) WHERE json_each.value IN (${tagPlaceholders})) = ?`;
-      filterParams.push(...input.tags, input.tags.length);
-    }
-
+    // CP-070 B-04: keep retired rows out of the keyword candidate set. Each search arm
+    // excludes them before ranking; passesFilters repeats the runtime boundary on fusion.
     // FTS5 query with BM25 weights: title:5.0, content:1.0, section:2.0, tags:3.0, triggers:4.0
     const sql = `
       SELECT fts.rowid AS rowid,
@@ -678,12 +744,12 @@ function fts5Search(
       FROM state_entries_fts fts
       JOIN state_entries se ON se.id = fts.rowid
       WHERE state_entries_fts MATCH ?
-        ${filterClause}
+        AND ${filter.predicates}
       ORDER BY raw_bm25
       LIMIT ?
     `;
 
-    const params: (string | number)[] = [sanitizedQuery, ...filterParams, limit];
+    const params: (string | number)[] = [sanitizedQuery, ...filter.params, limit];
     return db.query<FTSRow, (string | number)[]>(sql).all(...params);
   } catch (err) {
     // FTS5 can throw on malformed queries despite sanitization — graceful degradation
@@ -695,39 +761,60 @@ function fts5Search(
 /**
  * vec0 semantic search (§5.2 step 2).
  * Returns Map<rowid, {rank, distance}> for RRF fusion.
+ * Every request takes its nearest rows among entries passing the shared eligibility clause,
+ * k = min(M, 4096). Excluded-vector growth never consumes the KNN allowance (CP-stm-082 B5).
+ * The invalidated-vector population is a separate diagnostic, not a budget or eligibility input.
  */
 function vec0Search(
   db: Database,
   queryEmbedding: Float32Array,
   limit: number,
-): Map<number, { rank: number; distance: number }> {
+  includeArchived: boolean,
+  filter: EntryFilterSql,
+): { results: Map<number, { rank: number; distance: number }>; excludedInvalidVectorCount: number | null } {
   const results = new Map<number, { rank: number; distance: number }>();
+  let excludedInvalidVectorCount: number | null = includeArchived ? 0 : null;
+
+  if (!includeArchived && !filter.hasRequestFilter) {
+    try {
+      // Preserve the trace population, independent of geometry and trace enablement.
+      // A count failure must not disable a working semantic arm.
+      // CROSS JOIN keeps vec0 as the outer scan, not one vec0 lookup per invalidated row.
+      const count = db.query<{ count: number }, []>(
+        `SELECT COUNT(*) AS count FROM vec_state_entries vse
+         CROSS JOIN state_entries se ON se.id = vse.rowid
+         WHERE se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST}) AND se.invalid_at IS NOT NULL`
+      ).get();
+      if (!count) throw new Error('Vector exclusion diagnostic unavailable');
+      excludedInvalidVectorCount = count.count;
+    } catch (err) {
+      samsDebug.warn('search', 'Vector exclusion diagnostic unavailable', { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
 
   try {
-    // vec0 applies `k` before an outer relational filter. Inflate k by the complete inactive/orphan
-    // vector population so even a worst-case nearest-neighbour prefix made entirely of retired
-    // rows cannot starve the requested active count. The outer join then filters active rows before
-    // ranks are assigned and limits the returned active candidate set to the original request.
-    const inactiveVectorCount = db.query<{ count: number }, []>(
-      `SELECT COUNT(*) AS count
-       FROM vec_state_entries vse
-       LEFT JOIN state_entries se ON se.id = vse.rowid
-       WHERE se.id IS NULL OR se.type NOT IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
-    ).get()?.count ?? 0;
-    const expandedK = limit + inactiveVectorCount;
-    const rows = db.query<VecRow & { type: string }, [Float32Array, number, number]>(
-      `WITH nearest AS (
+    // Eligibility is inside the KNN for filtered and unfiltered requests alike. Always
+    // rowid IN (SELECT …): sqlite-vec 0.1.9 applies a literal singleton after the cut (DD17).
+    const knnK = Math.min(limit, VEC0_MAX_K);
+    if (knnK < limit) {
+      samsDebug.warn('search', 'vec0 KNN budget clamped to sqlite-vec limit', {
+        M: limit, k: knnK, filtered: filter.hasRequestFilter,
+      });
+    }
+    const rows = db.query<VecRow & { type: string }, (Float32Array | string | number)[]>(
+      `WITH nearest AS MATERIALIZED (
          SELECT rowid, distance
          FROM vec_state_entries
-         WHERE content_embedding MATCH ? AND k = ?
+         WHERE content_embedding MATCH ?
+           AND rowid IN (SELECT se.id FROM state_entries se WHERE ${filter.predicates})
+           AND k = ?
        )
        SELECT nearest.rowid, nearest.distance, se.type
        FROM nearest
        JOIN state_entries se ON se.id = nearest.rowid
-       WHERE se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
        ORDER BY nearest.distance
        LIMIT ?`
-    ).all(queryEmbedding, expandedK, limit)
+    ).all(queryEmbedding, ...filter.params, knnK, limit)
       .filter(row => isActiveEntryType(row.type));
 
     rows.forEach((r, idx) => {
@@ -737,8 +824,18 @@ function vec0Search(
     // vec0 not available — proceed without semantic search
     samsDebug.warn('search', 'vec0 search error', { error: err instanceof Error ? err.message : String(err) });
   }
+  return { results, excludedInvalidVectorCount };
+}
 
-  return results;
+function searchPhaseBoost(tagsJson: string | null, section: string | null, phase: string | null): number {
+  if (phase) {
+    try {
+      const tags = tagsJson ? JSON.parse(tagsJson) : [];
+      if ((Array.isArray(tags) && tags.includes(phase))
+        || section === phase || (section && section.startsWith(phase + '/'))) return 1.3;
+    } catch { /* preserve the existing invalid-tags behavior */ }
+  }
+  return 1.0;
 }
 
 /**
@@ -749,8 +846,8 @@ function vec0Search(
  * (e.g. type='todo') get proper RRF contribution from the importance path.
  * The CTE itself is not modified — filters are applied in the wrapper SELECT.
  *
- * Note: actor_type/actor_id are not projected by the CTE; those filters are
- * handled downstream by passesFilters() in the main RRF fusion loop.
+ * The wrapper joins the canonical row to share eligibility, including actor fields not
+ * projected by the CTE. Its inherent current-only population and scoring remain unchanged.
  */
 function importanceScoreSearch(
   db: Database,
@@ -785,10 +882,8 @@ function importanceScoreSearch(
 
     const cteSql = buildSearchCTE(cteParams);
 
-    // ── Build metadata filter conditions over the CTE output columns ──────────
-    // Uses the same filter fields as fts5Search(), named with $imp_ prefix to
-    // avoid colliding with the CTE's $current_session_index / $current_phase.
-    const filterConditions: string[] = [];
+    // Keep every scoring parameter and the CTE intact; adapt only helper-owned eligibility.
+    const filter = namedEntryFilterSql(entryFilterSql(input));
     const allParams: Record<string, any> = {
       $current_session_index: currentSessionIndex,
       $current_phase: currentPhase,
@@ -799,68 +894,16 @@ function importanceScoreSearch(
       $stability_decay_rate: decayConfig.stability_decay_rate,
       $utility_prior_strength: decayConfig.utility_prior_strength,
       $utility_prior_mean: decayConfig.utility_prior_mean,
+      ...filter.params,
     };
-
-    // invalid_at is already excluded inside stability_base; skip include_archived here.
-
-    if (input.type) {
-      filterConditions.push('imp.type = $imp_type');
-      allParams['$imp_type'] = input.type;
-    }
-
-    if (input.section) {
-      filterConditions.push("(imp.section = $imp_section OR imp.section LIKE $imp_section || '/%')");
-      allParams['$imp_section'] = input.section;
-    }
-
-    if (input.since) {
-      filterConditions.push('imp.modified_at >= $imp_since');
-      allParams['$imp_since'] = input.since;
-    }
-
-    if (input.epistemic_status && input.epistemic_status.length > 0) {
-      // Named params can't be used in IN() with an array — expand as OR clauses
-      const esClauses = input.epistemic_status
-        .map((_, i) => `imp.epistemic_status = $imp_es_${i}`)
-        .join(' OR ');
-      filterConditions.push(`(${esClauses})`);
-      input.epistemic_status.forEach((s, i) => { allParams[`$imp_es_${i}`] = s; });
-    }
-
-    if (input.subject_type) {
-      filterConditions.push('imp.subject_type = $imp_subject_type');
-      allParams['$imp_subject_type'] = input.subject_type;
-    }
-
-    if (input.subject_id) {
-      filterConditions.push('imp.subject_id = $imp_subject_id');
-      allParams['$imp_subject_id'] = input.subject_id;
-    }
-
-    if (input.confidence_min !== undefined && input.confidence_min !== null) {
-      filterConditions.push('imp.confidence >= $imp_conf_min');
-      allParams['$imp_conf_min'] = input.confidence_min;
-    }
-
-    if (input.tags && input.tags.length > 0) {
-      const tagClauses = input.tags.map((_, i) => `$imp_tag_${i}`).join(', ');
-      filterConditions.push(
-        `(SELECT COUNT(*) FROM json_each(imp.tags) WHERE json_each.value IN (${tagClauses})) = $imp_tag_count`
-      );
-      input.tags.forEach((t, i) => { allParams[`$imp_tag_${i}`] = t; });
-      allParams['$imp_tag_count'] = input.tags.length;
-    }
-
-    const whereClause = filterConditions.length > 0
-      ? `WHERE ${filterConditions.join(' AND ')}`
-      : '';
 
     // Wrap the CTE in a subquery and apply filters.
     // SQLite 3.35+ (Bun ships 3.46+) supports CTEs inside subqueries.
     // Named parameters are statement-wide, so $current_session_index etc. bind correctly.
     const sql = `
-      SELECT * FROM (${cteSql}) AS imp
-      ${whereClause}
+      SELECT imp.* FROM (${cteSql}) AS imp
+      JOIN state_entries se ON se.entry_id = imp.entry_id
+      WHERE ${filter.predicates}
       ORDER BY imp.importance_score DESC, imp.modified_at DESC, imp.entry_id ASC
       LIMIT $imp_limit
     `;
@@ -879,8 +922,9 @@ function importanceScoreSearch(
  */
 function passesFilters(entry: EntryRow, input: SearchInput): boolean {
   // CP-070 B-04: authoritative runtime narrowing of the DB-derived type, applied before any
-  // FusionCandidate is constructed. vec0 candidates reach this point without passing through a
-  // state_entries SQL join, so this — not the SQL prefilter — is what closes the semantic boundary.
+  // FusionCandidate is constructed. The keyword and vector arms both join state_entries and
+  // narrow eligibility in SQL (CP-070; CP-stm-080 C1b/C13), but every candidate, whichever arm
+  // or lookup supplied it, is decided here: this — not the SQL prefilters — is the boundary.
   if (!isActiveEntryType(entry.type)) return false;
 
   // Temporal filter (§5.2 step 4)
@@ -931,7 +975,7 @@ function passesFilters(entry: EntryRow, input: SearchInput): boolean {
 }
 
 /**
- * Check if any query terms match the entry's triggers (FIX-H3).
+ * Check whether a declared, non-empty trigger phrase occurs in the raw query (C9).
  * trigger_match is a binary presence flag.
  * The triggers column is a JSON array of strings in state_entries.
  */
@@ -940,10 +984,12 @@ function hasTriggerMatch(triggersJson: string | null, query: string): boolean {
   try {
     const triggers: string[] = JSON.parse(triggersJson);
     if (!Array.isArray(triggers) || triggers.length === 0) return false;
-    const queryTerms = query.toLowerCase().split(/\s+/);
-    return queryTerms.some(term =>
-      triggers.some(trigger => trigger.toLowerCase().includes(term))
-    );
+    const lowerQuery = query.toLowerCase();
+    return triggers.some(trigger => {
+      if (typeof trigger !== 'string') return false;
+      const phrase = trigger.trim().toLowerCase();
+      return phrase.length > 0 && lowerQuery.includes(phrase);
+    });
   } catch {
     return false;
   }
@@ -1105,7 +1151,6 @@ function mergeWithRemoteStateResults(
   return {
     results,
     total_matches: totalMatches,
-    query_expanded: localResults.query_expanded,
   };
 }
 
@@ -1127,51 +1172,7 @@ function remoteKeywordSearch(
   }
 
   try {
-    // Build filter clause
-    let filterClause = '';
-    const filterParams: (string | number)[] = [];
-
-    // CP-070 B-04: remote keyword fan-out quarantines retired rows in SQL; the mapping below
-    // narrows the DB-derived type at runtime as well.
-    filterClause += ` AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`;
-
-    if (!input.include_archived) {
-      filterClause += ' AND se.invalid_at IS NULL';
-    }
-    if (input.type) {
-      filterClause += ' AND se.type = ?';
-      filterParams.push(input.type);
-    }
-    if (input.section) {
-      filterClause += ' AND (se.section = ? OR se.section LIKE ? || \'/%\')';
-      filterParams.push(input.section, input.section);
-    }
-    if (input.since) {
-      filterClause += ' AND se.modified_at >= ?';
-      filterParams.push(input.since);
-    }
-    if (input.epistemic_status && input.epistemic_status.length > 0) {
-      const placeholders = input.epistemic_status.map(() => '?').join(',');
-      filterClause += ` AND se.epistemic_status IN (${placeholders})`;
-      filterParams.push(...input.epistemic_status);
-    }
-    if (input.subject_type) {
-      filterClause += ' AND se.subject_type = ?';
-      filterParams.push(input.subject_type);
-    }
-    if (input.subject_id) {
-      filterClause += ' AND se.subject_id = ?';
-      filterParams.push(input.subject_id);
-    }
-    if (input.confidence_min !== undefined && input.confidence_min !== null) {
-      filterClause += ' AND se.confidence >= ?';
-      filterParams.push(input.confidence_min);
-    }
-    if (input.tags && input.tags.length > 0) {
-      const tagPlaceholders = input.tags.map(() => '?').join(',');
-      filterClause += ` AND (SELECT COUNT(*) FROM json_each(se.tags) WHERE json_each.value IN (${tagPlaceholders})) = ?`;
-      filterParams.push(...input.tags, input.tags.length);
-    }
+    const filter = entryFilterSql(input);
 
     const sql = `
       SELECT se.entry_id, se.type, se.section, se.title, se.content,
@@ -1180,12 +1181,12 @@ function remoteKeywordSearch(
       FROM state_entries_fts fts
       JOIN state_entries se ON se.id = fts.rowid
       WHERE state_entries_fts MATCH ?
-        ${filterClause}
+        AND ${filter.predicates}
       ORDER BY raw_bm25
       LIMIT ?
     `;
 
-    const params: (string | number)[] = [sanitizedQuery, ...filterParams, maxResults];
+    const params: (string | number)[] = [sanitizedQuery, ...filter.params, maxResults];
     const rows = db.prepare(sql).all(...params) as Array<{
       entry_id: string; type: string; section: string | null; title: string | null;
       content: string; confidence: number; epistemic_status: string; modified_at: string;

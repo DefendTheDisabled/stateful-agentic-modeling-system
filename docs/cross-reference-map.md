@@ -1,5 +1,6 @@
 # SAMS v0.21.1 — Cross-Reference Map
 Author: Principal-Partner 2026-03-13
+Edited by: Associate-Opus 2026-10-10T00:48-05:00 — CP-stm-080 C8: §5.7 no longer describes a HyDE template
 
 ## Purpose
 Directed dependency graph of spec section references. Shows which sections reference which, identifying keystones and dependency chains. Use before implementing a module to understand what influences it and what depends on its output.
@@ -231,7 +232,7 @@ For each implementation module: which spec sections are primary, which are secon
 
 ### Module 5: Search/Retrieval
 - **Primary**: §5.1 (tool definitions), §5.2 (hybrid search pipeline), §5.3-5.6 (temporal, cross-project, progressive disclosure)
-- **Secondary**: §6.2 (importance_score formula), §3.8-3.9 (FTS5/vec0), §5.7 (HyDE template)
+- **Secondary**: §6.2 (importance_score formula), §3.8-3.9 (FTS5/vec0), §5.7 (read-path degradation; query embedded as written, no template)
 
 ### Module 6: Injection Engine
 - **Primary**: §6.1 (architecture), §6.2 (scoring — content gate), §6.3 (tiers), §6.4 (budget/MMR/dampening), §6.5 (14-step pipeline), §6.5.1 (formatting)

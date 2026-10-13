@@ -4,20 +4,30 @@
  * Tests: FTS5 search, RRF fusion, gatekeeper, type boost, filters, scoring breakdown
  */
 
-import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach, spyOn } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { createTestDb, seedEntries, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { hybridSearch, normalizeBM25 } from '../../src/read/search.js';
+import type { SearchTuning, SearchTrace, DeliveredEntryState } from '../../src/read/search.js';
+import { samsDebug } from '../../src/core/debug.js';
 import type { EmbeddingProvider, SearchInput } from '../../src/types.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import type { SamsConfig } from '../../src/plugin/config.js';
 import {
   K_FTS, K_VECTOR, K_IMPORTANCE,
   TYPE_BOOSTS,
-  RELEVANCE_GATEKEEPER_THRESHOLD,
+  RELEVANCE_GATEKEEPER_THRESHOLD, VEC0_MAX_K,
 } from '../../src/constants.js';
+
+// A reported skip, never a return from an already-running vector test. Each running
+// vector test also asserts its own extension/table/rows, so this probe cannot mask
+// failure to load vec0 in the database actually searched.
+const vecProbe = createTestDb();
+const vectorTest = test.skipIf(!vecProbe.vecAvailable);
+if (!vecProbe.vecAvailable) console.warn('CP-stm-080 required vector tests skipped: sqlite-vec could not load');
+cleanupDb(vecProbe.db);
 
 let db: Database;
 let vecAvailable: boolean;
@@ -70,6 +80,7 @@ describe('FTS5 keyword search', () => {
 
     expect(result.results.length).toBe(0);
     expect(result.total_matches).toBe(0);
+    expect(result).not.toHaveProperty('query_expanded');
   });
 
   test('FTS5 field weights affect ranking — title match > content match', async () => {
@@ -192,17 +203,8 @@ describe('Relevance gatekeeper', () => {
     expect(result.results.length).toBeGreaterThan(0);
   });
 
-  test('foundational entries bypass gatekeeper', async () => {
-    // Foundational entries (test-entry-002, 004, 010) should pass even without keyword match
-    // Search for something that might not match keywords but foundational entries should survive
-    const result = await hybridSearch(db, {
-      query: 'summary judgment strategy', // Not in foundational entries directly
-      max_results: 13,
-    });
-
-    // Result should include entries; the foundational flag protects from exclusion
-    expect(result).toBeDefined();
-  });
+  // The former toBeDefined-only foundational-bypass test is replaced by the
+  // named positive/negative CP-stm-080 vector test below (there is no bypass).
 });
 
 describe('Search filters', () => {
@@ -499,14 +501,13 @@ describe('Search result fields', () => {
     }
   });
 
-  test('query_expanded contains HyDE template', async () => {
+  test('query_expanded is structurally absent in query mode', async () => {
     const result = await hybridSearch(db, {
       query: 'test query',
       max_results: 1,
     });
 
-    expect(result.query_expanded).toContain('Relevant project state for query:');
-    expect(result.query_expanded).toContain('test query');
+    expect(result).not.toHaveProperty('query_expanded');
   });
 });
 
@@ -615,7 +616,7 @@ describe('Query-optional mode (CP-012)', () => {
       max_results: 3,
     });
 
-    expect(result.query_expanded).toBeUndefined();
+    expect(result).not.toHaveProperty('query_expanded');
   });
 
   test('total_matches reflects filtered count in query-omitted mode', async () => {
@@ -1047,8 +1048,10 @@ describe('CP-070: search excludes inactive rows from results, counts, and rankin
     expect(result.total_matches).toBe(1);
   });
 
-  test('inactive vectors cannot saturate top-k or consume the active vector rank', async () => {
-    if (!sVecAvailable) return;
+  vectorTest('inactive vectors cannot saturate top-k or consume the active vector rank', async () => {
+    expect(sVecAvailable).toBe(true);
+    expect(sDb.query('SELECT vec_version() AS version').get()).toMatchObject({ version: expect.any(String) });
+    expect(sDb.query('SELECT name FROM sqlite_master WHERE name = ?').get('vec_state_entries')).toEqual({ name: 'vec_state_entries' });
 
     const queryVector = new Float32Array(768);
     queryVector[0] = 1;
@@ -1061,17 +1064,15 @@ describe('CP-070: search excludes inactive rows from results, counts, and rankin
     }
     const activeVector = new Float32Array(768);
     activeVector[0] = 0.9;
-    activeVector[1] = 0.1;
+    activeVector[1] = Math.sqrt(1 - 0.9 ** 2);
     const activeId = seedRaw(sDb, 'vec-active-after-saturation', 'observation', 'active vector-only body');
     sDb.prepare('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)')
       .run(activeId, activeVector);
 
-    const provider: EmbeddingProvider = {
-      dimensions: 768,
-      modelId: 'cp070-vector-saturation',
-      embedDocument: async () => queryVector,
-      embedQuery: async () => queryVector,
-    };
+    expect(sDb.query('SELECT rowid FROM vec_state_entries WHERE rowid = ?').get(activeId)).toEqual({ rowid: activeId });
+    expect(Array.from(activeVector).reduce((sum, x) => sum + x * x, 0)).toBeCloseTo(1, 6);
+    const provider = new MockEmbeddingProvider();
+    provider.registerQueryEmbedding('semantically unrelated lexical query', queryVector);
     const result = await hybridSearch(
       sDb,
       { query: 'semantically unrelated lexical query', max_results: 1, include_scoring: true },
@@ -1134,5 +1135,702 @@ describe('since bound against SQLite UTC timestamps', () => {
 
   test('an unparseable since rejects with an error naming the parameter', async () => {
     await expect(hybridSearch(sDb, { since: 'last week' })).rejects.toThrow(/since/);
+  });
+});
+
+// ─── CP-stm-080: production-path discriminating fixtures ───────────────────
+
+describe('CP-stm-080: cosine, eligibility, keyword membership and trace', () => {
+  let vdb: Database;
+  let provider: MockEmbeddingProvider;
+  let trace: SearchTrace;
+  const ctx = { session_index: 25, current_phase: null, project_id: 'cp080-fixture' };
+  const queryVector = unitVector(1);
+
+  function unitVector(cosine: number): Float32Array {
+    const vector = new Float32Array(768);
+    vector[0] = cosine;
+    vector[1] = Math.sqrt(1 - cosine * cosine);
+    expect(Array.from(vector).reduce((sum, x) => sum + x * x, 0)).toBeCloseTo(1, 6);
+    return vector;
+  }
+
+  function seed(
+    id: string, content: string, vector?: Float32Array,
+    options: { type?: string; invalid?: boolean; foundational?: boolean; title?: string; section?: string } = {},
+  ): number {
+    const rowid = Number(vdb.query<{ id: number }, (string | number | null)[]>(`
+      INSERT INTO state_entries (
+        entry_id, type, title, content, section, actor_type, confidence,
+        epistemic_status, injection_priority, storage_strength, retrieval_strength,
+        foundational, invalid_at, created_at, modified_at
+      ) VALUES (?, ?, ?, ?, ?, 'agent', 0.8, 'verified', 'SEARCH_AVAILABLE', 1, 1,
+                ?, ?, datetime('now'), datetime('now')) RETURNING id
+    `).get(id, options.type ?? 'observation', options.title ?? id, content,
+      options.section ?? 'fixtures', options.foundational ? 1 : 0,
+      options.invalid ? '2026-03-01 00:00:00' : null)!.id);
+    if (vector) {
+      vdb.query('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(rowid, vector);
+      assertVector(id);
+    }
+    return rowid;
+  }
+
+  function assertVector(id: string): void {
+    expect(vdb.query(`SELECT se.entry_id FROM vec_state_entries vse
+      JOIN state_entries se ON se.id = vse.rowid WHERE se.entry_id = ?`).get(id)).toEqual({ entry_id: id });
+  }
+
+  function ids(output: { results: { entry_id: string }[] }): string[] {
+    return output.results.map(row => row.entry_id);
+  }
+
+  function candidate(id: string) {
+    const row = trace.candidates.find(row => row.entry_id === id);
+    expect(row).toBeDefined();
+    return row!;
+  }
+
+  async function search(query: string, tuning: Partial<SearchTuning> = {}, input: Partial<SearchInput> = {}) {
+    provider.registerQueryEmbedding(query, queryVector);
+    return hybridSearch(vdb, { query, max_results: 20, include_scoring: true, ...input },
+      provider, ctx, true, null, undefined, undefined, { ...tuning, trace: value => { trace = value; } });
+  }
+
+  // All tests in this group require vec0 even when they deliberately disable its
+  // search arm: known physical vectors discriminate missing from merely unmeasured.
+  beforeEach(() => {
+    const created = createTestDb();
+    vdb = created.db;
+    provider = new MockEmbeddingProvider();
+    expect(created.vecAvailable).toBe(true);
+    expect(vdb.query('SELECT vec_version() AS version').get()).toMatchObject({ version: expect.any(String) });
+    expect(vdb.query('SELECT name FROM sqlite_master WHERE name = ?').get('vec_state_entries')).toEqual({ name: 'vec_state_entries' });
+    seedProjectMeta(vdb, ctx.project_id);
+  });
+
+  afterEach(() => { cleanupDb(vdb); });
+
+  vectorTest('C7: the physical-vector assertion distinguishes a stored named vector from a missing one', () => {
+    seed('assertion-present', 'aubergine specimen', unitVector(0.9));
+    seed('assertion-missing', 'botanical specimen');
+    expect(() => assertVector('assertion-present')).not.toThrow();
+    expect(() => assertVector('assertion-missing')).toThrow();
+  });
+
+  vectorTest('C1: vector-only above/equal/below targets have opposite gate membership', async () => {
+    seed('cosine-above', 'aubergine specimen', unitVector(0.501));
+    seed('cosine-equal', 'botanical specimen', unitVector(0.5));
+    seed('cosine-below', 'celadon specimen', unitVector(0.499));
+    const result = await search('unshared vocabulary', { gateThreshold: 0.5 });
+    expect(ids(result)).toContain('cosine-above');
+    expect(ids(result)).toContain('cosine-equal');
+    expect(ids(result)).not.toContain('cosine-below');
+    assertVector('cosine-below');
+    expect(candidate('cosine-equal').semantic_similarity).toBe(0.5);
+    for (const id of ['cosine-above', 'cosine-equal', 'cosine-below']) {
+      expect(candidate(id).keyword_match).toBe(false);
+      expect(candidate(id).trigger_match).toBe(false);
+      expect(candidate(id).has_vector).toBe(true);
+    }
+    expect(candidate('cosine-below').admitted).toBe(false);
+  });
+
+  vectorTest('C1/C5: measured positive and negative cosine equal the independent dot product', async () => {
+    const positive = unitVector(0.6);
+    const negative = unitVector(-0.6);
+    seed('conversion-positive', 'aubergine specimen', positive);
+    seed('conversion-negative', 'botanical specimen', negative);
+    const result = await search('unshared vocabulary', { gateThreshold: -0.9 });
+    for (const [id, document] of [['conversion-positive', positive], ['conversion-negative', negative]] as const) {
+      const row = result.results.find(row => row.entry_id === id)!;
+      expect(row).toBeDefined();
+      const dot = Array.from(document).reduce((sum, x, i) => sum + x * queryVector[i], 0);
+      expect(Math.abs(row.scoring_breakdown!.semantic_similarity! - dot)).toBeLessThan(1e-6);
+      expect(row.scoring_breakdown!.keyword_match).toBe(false);
+      expect(row.scoring_breakdown!.trigger_match).toBe(false);
+    }
+  });
+
+  vectorTest('C5: named no-vector keyword target has null similarity, not a fabricated cosine', async () => {
+    seed('null-keyword', 'meteorology atlas');
+    seed('semantic-anchor', 'aubergine specimen', unitVector(0.9));
+    const result = await search('meteorology');
+    const row = result.results.find(row => row.entry_id === 'null-keyword')!;
+    expect(row).toBeDefined();
+    expect(row.scoring_breakdown!.semantic_similarity).toBeNull();
+    expect(row.scoring_breakdown!.keyword_match).toBe(true);
+    expect(row.scoring_breakdown!.trigger_match).toBe(false);
+    expect(candidate('null-keyword').has_vector).toBeNull(); // K0 does not inspect vector presence
+  });
+
+  vectorTest('C7: foundational positive is admitted but an importance-eligible negative has no bypass', async () => {
+    seed('foundation-positive', 'aubergine specimen', unitVector(0.8), { foundational: true });
+    seed('foundation-negative', 'botanical specimen', unitVector(0.2), { foundational: true });
+    const result = await search('unshared vocabulary', { gateThreshold: 0.5 });
+    expect(ids(result)).toContain('foundation-positive');
+    expect(ids(result)).not.toContain('foundation-negative');
+    expect(candidate('foundation-negative').importance_rank).not.toBeNull();
+    expect(candidate('foundation-negative').keyword_match).toBe(false);
+    expect(candidate('foundation-negative').trigger_match).toBe(false);
+    assertVector('foundation-negative');
+  });
+
+  vectorTest('C1b: superseded nearer vectors cannot consume valid ranks; archives explicitly can', async () => {
+    for (let i = 0; i < 5; i++) {
+      seed(`predecessor-${i}`, 'aubergine specimen', unitVector(0.99 - i / 1000), { invalid: true });
+    }
+    seed('current-successor', 'botanical specimen', unitVector(0.9));
+    const ordinary = await search('unshared vocabulary', { gateThreshold: 0.5 }, { max_results: 1 });
+    expect(ids(ordinary)).toEqual(['current-successor']);
+    expect(candidate('current-successor').vec_rank).toBe(1);
+    expect(trace.excluded_invalid_vector_count).toBe(5);
+    expect(trace.candidates.some(row => row.entry_id.startsWith('predecessor-'))).toBe(false);
+    const archived = await search('unshared vocabulary', { gateThreshold: 0.5 }, { max_results: 1, include_archived: true });
+    expect(ids(archived)).toEqual(['predecessor-0']);
+    expect(candidate('predecessor-0').vec_rank).toBe(1);
+    expect(candidate('current-successor').vec_rank).toBeNull();
+    expect(trace.excluded_invalid_vector_count).toBe(0);
+    assertVector('current-successor');
+  });
+
+  vectorTest('C6: excluded invalid-vector count is the active eligibility population, independent of geometry', async () => {
+    seed('near-invalid', 'aubergine specimen', unitVector(0.999), { invalid: true });
+    seed('retired-invalid', 'botanical specimen', unitVector(0.9995), { type: 'context_consolidated', invalid: true });
+    seed('eligible-a', 'celadon specimen', unitVector(0.9));
+    seed('eligible-b', 'damask specimen', unitVector(0.8));
+    seed('eligible-c', 'ecru specimen', unitVector(0.7));
+    seed('far-invalid-a', 'flax specimen', unitVector(0.1), { invalid: true });
+    seed('far-invalid-b', 'garnet specimen', unitVector(-0.2), { invalid: true });
+    await search('unshared vocabulary', { gateThreshold: 0.5 }, { max_results: 1 });
+    expect(candidate('eligible-a').vec_rank).toBe(1);
+    expect(trace.excluded_invalid_vector_count).toBe(3); // not nearest-prefix 1, or 4 including the retired row
+    provider.registerQueryEmbedding('alternate vocabulary', unitVector(0));
+    await hybridSearch(vdb, { query: 'alternate vocabulary', max_results: 1 }, provider, ctx, true, null,
+      undefined, undefined, { gateThreshold: 0.5, trace: value => { trace = value; } });
+    expect(candidate('eligible-c').vec_rank).toBe(1);
+    expect(trace.excluded_invalid_vector_count).toBe(3); // different geometry; unchanged eligibility population
+  });
+
+  vectorTest('C1b/CP-stm-082: resolved non-10 budget prefilters exclusions, including retired-plus-invalid overlap', async () => {
+    seed('budget-invalid-a', 'aubergine specimen', unitVector(0.999), { invalid: true });
+    seed('budget-invalid-b', 'botanical specimen', unitVector(0.998), { invalid: true });
+    seed('budget-retired-invalid', 'celadon specimen', unitVector(1), { type: 'context_consolidated', invalid: true });
+    for (let i = 0; i < 6; i++) seed(`budget-eligible-${i}`, 'damask specimen', unitVector(0.95 - i / 100));
+    const original = vdb.query.bind(vdb);
+    const budgets: number[][] = [];
+    const sqlSpy = spyOn(vdb, 'query').mockImplementation((sql: string) => {
+      const statement = original(sql);
+      if (sql.includes('SELECT nearest.rowid')) return { all: (...args: any[]) => {
+        budgets.push([args[1], args[2]]);
+        return statement.all(...args);
+      } } as any;
+      return statement;
+    });
+    try {
+      await search('unshared vocabulary', { gateThreshold: 0.5 }, { max_results: 2 });
+      expect(budgets).toEqual([[6, 6]]); // k=M, independent of three excluded rows
+      expect(candidate('budget-eligible-0').vec_rank).toBe(1);
+      expect(trace.excluded_invalid_vector_count).toBe(2); // retired invalidation is not an active population member
+      await search('unshared vocabulary', { gateThreshold: 0.5 }, { max_results: 2, include_archived: true });
+      expect(budgets).toEqual([[6, 6], [6, 6]]); // archive eligibility changes, budget does not
+      expect(trace.excluded_invalid_vector_count).toBe(0);
+      expect(candidate('budget-invalid-a').vec_rank).toBe(1);
+    } finally { sqlSpy.mockRestore(); }
+  });
+
+  vectorTest('C3: embedQuery receives the exact raw query, without a template or search prefix', async () => {
+    seed('raw-target', 'aubergine specimen', unitVector(0.9));
+    const query = '  Evening display, dims automatically?!  ';
+    const result = await search(query);
+    expect(provider.embedQueryCalls).toEqual([query]);
+    expect(result).not.toHaveProperty('query_expanded');
+    expect(ids(result)).toEqual(['raw-target']);
+  });
+
+  vectorTest('C1c: KNN clamps only above 4096, warns with its budgets and materializes the nearest CTE', async () => {
+    expect(VEC0_MAX_K).toBe(4096);
+    seed('cap-invalid', 'aubergine specimen', unitVector(0.99), { invalid: true });
+    seed('cap-valid', 'botanical specimen', unitVector(0.9));
+    const original = vdb.query.bind(vdb);
+    const budgets: number[][] = [];
+    const vectorSql: string[] = [];
+    const sqlSpy = spyOn(vdb, 'query').mockImplementation((sql: string) => {
+      const statement = original(sql);
+      if (sql.includes('SELECT nearest.rowid')) return { all: (...args: any[]) => {
+        vectorSql.push(sql);
+        budgets.push([args[1], args[2]]);
+        return statement.all(...args);
+      } } as any;
+      return statement;
+    });
+    const warn = spyOn(samsDebug, 'warn');
+    const searchWarnings = () => warn.mock.calls.filter(([scope]) => scope === 'search');
+    try {
+      const below = await search('unshared vocabulary', {}, { max_results: 2 });
+      expect(ids(below)).toEqual(['cap-valid']);
+      expect(budgets).toEqual([[6, 6]]); // k=M, independent of the excluded vector
+      expect(searchWarnings()).toEqual([]);
+      await search('unshared vocabulary', {}, { max_results: 1365 });
+      expect(budgets).toEqual([[6, 6], [4095, 4095]]);
+      expect(searchWarnings()).toEqual([]);
+      const clamped = await search('unshared vocabulary', {}, { max_results: 1366 });
+      expect(budgets).toEqual([[6, 6], [4095, 4095], [4096, 4098]]);
+      expect(vectorSql).toHaveLength(3);
+      expect(vectorSql.every(sql => sql.includes('WITH nearest AS MATERIALIZED ('))).toBe(true);
+      expect(searchWarnings()).toEqual([['search', 'vec0 KNN budget clamped to sqlite-vec limit', {
+        M: 4098, k: 4096, filtered: false,
+      }]]);
+      // Without the clamp, k=4098 errors, leaving this vector-only target rejected.
+      expect(ids(clamped)).toEqual(['cap-valid']);
+      expect(trace.semantic_arm_operational).toBe(true);
+      expect(candidate('cap-valid').vec_rank).toBe(1);
+      expect(trace.excluded_invalid_vector_count).toBe(1);
+      assertVector('cap-valid');
+    } finally { sqlSpy.mockRestore(); warn.mockRestore(); }
+  });
+
+  function keywordCorpus(): void {
+    seed('distinctive-target', 'quasar system', unitVector(0.1));
+    seed('ordinary-vector', 'system record', unitVector(0));
+    seed('no-vector-strong', 'system system record', undefined, { title: 'system system' });
+    seed('no-vector-weak', 'system record');
+    for (let i = 0; i < 4; i++) seed(`ordinary-filler-${i}`, 'system record');
+    seed('semantic-anchor', 'aubergine specimen', unitVector(0.95));
+    seed('neutral-filler', 'botanical specimen');
+  }
+
+  vectorTest('C7: keyword archive eligibility excludes an invalidated target until explicitly requested', async () => {
+    keywordCorpus();
+    seed('rare-archive', 'quasar archive', unitVector(0.1), { invalid: true });
+    const ordinary = await search('quasar');
+    expect(ids(ordinary)).not.toContain('rare-archive');
+    expect(trace.candidates.map(row => row.entry_id)).not.toContain('rare-archive');
+    const archived = await search('quasar', {}, { include_archived: true });
+    expect(ids(archived)).toContain('rare-archive');
+    expect(candidate('rare-archive')).toMatchObject({ keyword_match: true, admitted: true });
+    expect(candidate('rare-archive').semantic_similarity!).toBeLessThan(RELEVANCE_GATEKEEPER_THRESHOLD);
+    assertVector('rare-archive');
+  });
+
+  for (const mode of ['no-provider', 'null-provider', 'vec-disabled', 'empty-vector-search', 'failed-vector-search'] as const) {
+    vectorTest(`C6: ${mode} preserves keyword recall without a semantic admission`, async () => {
+      keywordCorpus();
+      const query = 'quasar system';
+      provider.registerQueryEmbedding(query, queryVector);
+      if (mode === 'null-provider') provider.shouldReturnNull = true;
+      const original = vdb.query.bind(vdb);
+      const sqlSpy = mode === 'empty-vector-search' || mode === 'failed-vector-search'
+        ? spyOn(vdb, 'query').mockImplementation((sql: string) => {
+          if (sql.includes('SELECT nearest.rowid') && mode === 'empty-vector-search') return { all: () => [] } as any;
+          if (sql.includes('SELECT nearest.rowid') && mode === 'failed-vector-search') throw new Error('forced vector-search failure');
+          return original(sql);
+        }) : null;
+      try {
+        const result = await hybridSearch(vdb, { query, max_results: 20, include_scoring: true },
+          mode === 'no-provider' ? null : provider, ctx, mode !== 'vec-disabled', null,
+          undefined, undefined, { trace: value => { trace = value; } });
+        expect(ids(result)).toContain('ordinary-vector');
+        expect(candidate('ordinary-vector')).toMatchObject({
+          keyword_match: true, admitted: true, has_vector: null, semantic_similarity: null, vec_rank: null,
+        });
+        expect(trace.semantic_arm_operational).toBe(false);
+        expect(result.results.find(row => row.entry_id === 'ordinary-vector')!.scoring_breakdown!.vector_contribution).toBe(0);
+        assertVector('ordinary-vector');
+        if (mode === 'vec-disabled' || mode === 'no-provider') expect(provider.embedQueryCalls).toEqual([]);
+      } finally { sqlSpy?.mockRestore(); }
+    });
+  }
+
+  vectorTest('C6: a vec-disabled database without the vec schema has truthful uncomputed trace values', async () => {
+    seed('schema-free-keyword', 'system record');
+    vdb.query('DROP TABLE vec_state_entries').run();
+    const original = vdb.query.bind(vdb);
+    const sqlSpy = spyOn(vdb, 'query').mockImplementation((sql: string) => {
+      if (sql.includes('vec_state_entries')) throw new Error('disabled vector arm accessed its absent schema');
+      return original(sql);
+    });
+    try {
+      const result = await hybridSearch(vdb, { query: 'system absentterm', include_scoring: true }, provider, ctx, false,
+        null, undefined, undefined, { trace: value => { trace = value; } });
+      expect(ids(result)).toEqual(['schema-free-keyword']);
+      expect(trace.semantic_arm_operational).toBe(false);
+      expect(trace.excluded_invalid_vector_count).toBeNull();
+      expect(candidate('schema-free-keyword')).toMatchObject({
+        has_vector: null, semantic_similarity: null, vec_rank: null, keyword_match: true, admitted: true,
+      });
+      expect(provider.embedQueryCalls).toEqual([]);
+    } finally { sqlSpy.mockRestore(); }
+  });
+
+  vectorTest('C5: a vector-bearing candidate outside top-k has null measured similarity, not fabricated absence', async () => {
+    keywordCorpus();
+    for (let i = 0; i < 4; i++) seed(`nearer-${i}`, 'aubergine specimen', unitVector(0.99 - i / 100));
+    await search('quasar system', { gateThreshold: 0.8 }, { max_results: 1 });
+    const row = candidate('ordinary-vector');
+    expect(row.has_vector).toBeNull();
+    expect(row.vec_rank).toBeNull();
+    expect(row.semantic_similarity).toBeNull();
+    expect(row.keyword_match).toBe(true);
+    expect(row.admitted).toBe(true);
+    assertVector('ordinary-vector'); // physical presence is not a search-arm observation
+  });
+
+  vectorTest('C5/C9 K0: phrase-only admission survives keyword overflow and an unmeasured vector', async () => {
+    const triggerId = seed('trigger-only', 'aubergine specimen '.repeat(80), unitVector(-0.5), { foundational: true });
+    vdb.query('UPDATE state_entries SET triggers = ? WHERE id = ?').run('[7, " ", "  THEORY of change  "]', triggerId);
+    vdb.query('UPDATE state_entries SET storage_strength = 5, retrieval_strength = 5, times_derived = 10 WHERE id = ?').run(triggerId);
+    // Four stronger title/body matches fill the M=3 keyword budget. The target's
+    // long body weakens its indexed trigger match; nearer vectors fill vec0's M.
+    for (let i = 0; i < 4; i++) seed(`trigger-filler-${i}`, 'theory change history empire', unitVector(0.95 - i / 100),
+      { title: 'theory theory change change history history empire empire' });
+    vdb.query("UPDATE state_entries SET confidence = 0.05 WHERE entry_id LIKE 'trigger-filler-%'").run();
+    const positive = await search('what is our theory of change here', {}, { max_results: 1 });
+    expect(candidate('trigger-only')).toMatchObject({
+      in_keyword_list: false, fts_rank: null, vec_rank: null, importance_rank: 1,
+      semantic_similarity: null, has_vector: null, keyword_match: false, trigger_match: true, admitted: true,
+    });
+    expect(trace.candidates.filter(row => row.in_keyword_list)).toHaveLength(3);
+    expect(trace.candidates.filter(row => row.vec_rank !== null)).toHaveLength(3);
+    const row = positive.results.find(row => row.entry_id === 'trigger-only')!;
+    expect(row).toBeDefined();
+    expect(row.scoring_breakdown).toMatchObject({ semantic_similarity: null, keyword_match: false, trigger_match: true });
+    expect(trace.semantic_arm_operational).toBe(true);
+    assertVector('trigger-only');
+    for (const query of ['history of the empire', '  history of the empire  ', 'a change in theory']) {
+      const negative = await search(query, {}, { max_results: 1 });
+      expect(ids(negative)).not.toContain('trigger-only');
+      expect(trace.semantic_arm_operational).toBe(true);
+      expect(candidate('trigger-only').trigger_match).toBe(false);
+      expect(candidate('trigger-only').keyword_match).toBe(false);
+      expect(candidate('trigger-only').admitted).toBe(false);
+    }
+    for (const triggers of ['not-json', '42', '{}', '["", "   ", 7, null]']) {
+      vdb.query('UPDATE state_entries SET triggers = ? WHERE id = ?').run(triggers, triggerId);
+      const result = await search('theory of change', {}, { max_results: 1 });
+      expect(ids(result)).not.toContain('trigger-only');
+      expect(candidate('trigger-only').trigger_match).toBe(false);
+    }
+  });
+
+  vectorTest('C6: per-field overrides honor zero, omitted defaults and successive-call isolation', async () => {
+    seed('default-above', 'aubergine specimen', unitVector(RELEVANCE_GATEKEEPER_THRESHOLD + 0.01));
+    seed('default-below', 'botanical specimen', unitVector(RELEVANCE_GATEKEEPER_THRESHOLD - 0.01));
+    seed('zero-target', 'celadon specimen', unitVector(0));
+    const defaults = await search('unshared vocabulary');
+    expect(ids(defaults)).toEqual(['default-above']);
+    const zero = await search('unshared vocabulary', { gateThreshold: 0 });
+    expect(ids(zero)).toContain('zero-target');
+    const notZero = await search('unshared vocabulary', { gateThreshold: 0.001 });
+    expect(ids(notZero)).not.toContain('zero-target');
+    const reset = await search('unshared vocabulary');
+    expect(ids(reset)).toEqual(['default-above']);
+  });
+
+  // The fixtures around this file are deliberately relative to the constant, so they cannot
+  // notice a wrong value. This one pin does: T is DD19's decision (CP-stm-080 v0.6 §5.3) and
+  // stays 0.57 until its redesign in CP-stm-081.
+  test('DD19: RELEVANCE_GATEKEEPER_THRESHOLD stays exactly 0.57 until CP-stm-081', () => {
+    expect(RELEVANCE_GATEKEEPER_THRESHOLD).toBe(0.57);
+  });
+
+  vectorTest('C6: config remains seventh, delivery eighth; trace observes the union before the cutoff', async () => {
+    seed('delivery-strong', 'aubergine specimen', unitVector(0.99));
+    seed('delivery-tail', 'botanical specimen', unitVector(0.9));
+    seed('delivery-rejected', 'celadon specimen', unitVector(0.1));
+    const delivery = new Map<string, DeliveredEntryState>();
+    provider.registerQueryEmbedding('unshared vocabulary', queryVector);
+    const result = await hybridSearch(vdb, { query: 'unshared vocabulary', include_scoring: true }, provider, ctx, true, null,
+      { ...CONFIG_DEFAULTS, sams_search_max_results: 1 }, delivery,
+      { gateThreshold: 0.5, trace: value => { trace = value; } });
+    expect(ids(result)).toEqual(['delivery-strong']);
+    expect([...delivery.entries()]).toEqual([['delivery-strong', { epistemic_status: 'verified', invalid_at: null }]]);
+    expect(trace.candidates).toHaveLength(3);
+    expect(candidate('delivery-tail').admitted).toBe(true);
+    expect(candidate('delivery-rejected').admitted).toBe(false);
+    expect(candidate('delivery-strong').final_rank).toBe(1);
+    expect(candidate('delivery-tail').final_rank).toBe(2);
+    expect(candidate('delivery-tail').final_score).toBeGreaterThan(0);
+    expect(candidate('delivery-rejected').final_score).toBeNull();
+    expect(candidate('delivery-rejected').final_rank).toBeNull();
+    expect(candidate('delivery-strong').final_score).toBe(result.results[0].score!);
+    expect(candidate('delivery-strong').confidence_multiplier).toBe(result.results[0].scoring_breakdown!.confidence_multiplier);
+    expect(candidate('delivery-strong').status_multiplier).toBe(result.results[0].scoring_breakdown!.status_multiplier);
+  });
+
+  vectorTest('C6: trace on/off results and delivery are identical, with a single copied-data sink before top N', async () => {
+    keywordCorpus();
+    const query = 'quasar system';
+    provider.registerQueryEmbedding(query, queryVector);
+    const input = { query, max_results: 2, include_scoring: true };
+    const before = new Map<string, DeliveredEntryState>();
+    const after = new Map<string, DeliveredEntryState>();
+    const baseline = await hybridSearch(vdb, input, provider, ctx, true, null, undefined, before, { gateThreshold: 0.8 });
+    let calls = 0;
+    const traced = await hybridSearch(vdb, input, provider, ctx, true, null, undefined, after, {
+      gateThreshold: 0.8, trace: value => {
+        calls++;
+        expect(after.size).toBe(0); // synchronous and before delivery/top-N processing
+        trace = structuredClone(value);
+        value.candidates[0].entry_id = 'sink-only-mutation';
+        value.candidates[0].final_score = -999;
+        value.candidates.length = 0;
+      },
+    });
+    expect(calls).toBe(1);
+    expect(traced).toEqual(baseline);
+    expect([...after.entries()]).toEqual([...before.entries()]);
+    expect(trace.candidates.length).toBeGreaterThan(traced.results.length);
+  });
+
+  vectorTest('C6: tracing performs no auxiliary lookup and unknown vector presence stays null', async () => {
+    keywordCorpus();
+    const original = vdb.query.bind(vdb);
+    const sqlSpy = spyOn(vdb, 'query').mockImplementation((sql: string) => {
+      if (sql.includes('FROM state_entries_fts f JOIN state_entries')
+        || sql.includes('SELECT rowid FROM state_entries_fts WHERE')
+         || sql.includes('SELECT rowid FROM vec_state_entries WHERE rowid IN')) throw new Error('trace performed auxiliary work');
+      return original(sql);
+    });
+    try {
+      await search('quasar system');
+      expect(Object.keys(trace).sort()).toEqual(['candidates', 'excluded_invalid_vector_count', 'semantic_arm_operational']);
+      expect(candidate('semantic-anchor').has_vector).toBe(true); // observed by vec0
+      expect(candidate('no-vector-strong').has_vector).toBeNull(); // not inspected; not fabricated absence
+      expect(trace.excluded_invalid_vector_count).toBe(0); // the ordinary C1b count was obtained
+    } finally { sqlSpy.mockRestore(); }
+  });
+
+  vectorTest('C6: a throwing sink fails the call before delivery, rather than being swallowed', async () => {
+    seed('sink-error-target', 'aubergine specimen', unitVector(0.9));
+    provider.registerQueryEmbedding('unshared vocabulary', queryVector);
+    const delivery = new Map<string, DeliveredEntryState>();
+    await expect(hybridSearch(vdb, { query: 'unshared vocabulary' }, provider, ctx, true, null, undefined, delivery,
+      { trace: () => { throw new Error('forced trace sink error'); } })).rejects.toThrow('forced trace sink error');
+    expect(delivery.size).toBe(0);
+  });
+
+  vectorTest('C6: unavailable semantics keep keyword recall and uncomputed values stay null', async () => {
+    keywordCorpus();
+    provider.shouldReturnNull = true;
+    const result = await search('quasar system');
+    expect(ids(result)).toContain('ordinary-vector');
+    expect(trace.semantic_arm_operational).toBe(false);
+    expect(trace.excluded_invalid_vector_count).toBeNull();
+    expect(candidate('ordinary-vector').has_vector).toBeNull();
+    expect(candidate('ordinary-vector').semantic_similarity).toBeNull();
+  });
+
+  vectorTest('C3/C5: metadata and sanitized-empty guards do no embedding or query-search work', async () => {
+    seed('guard-target', 'aubergine specimen', unitVector(0.9));
+    const original = vdb.query.bind(vdb);
+    const sqlSpy = spyOn(vdb, 'query').mockImplementation((sql: string) => {
+      if (sql.includes('state_entries_fts') || sql.includes('vec_state_entries')) throw new Error('guard entered query search');
+      return original(sql);
+    });
+    const traces: SearchTrace[] = [];
+    try {
+      for (const query of [undefined, '', '   ', 'the and of', '!?-;']) {
+        const result = await hybridSearch(vdb, { query, include_scoring: true }, provider, ctx, true, null, undefined, undefined,
+          { trace: value => { traces.push(value); } });
+        expect(result).not.toHaveProperty('query_expanded');
+        for (const row of result.results) expect(row).not.toHaveProperty('scoring_breakdown');
+        if (query?.trim()) expect(result.results).toEqual([]);
+        else expect(ids(result)).toEqual(['guard-target']);
+      }
+      expect(provider.embedQueryCalls).toEqual([]);
+      expect(traces).toEqual([]);
+    } finally { sqlSpy.mockRestore(); }
+  });
+
+  vectorTest('C5: scoring fields are absent without include_scoring despite an admitted named vector', async () => {
+    seed('no-breakdown-target', 'aubergine specimen', unitVector(0.9));
+    const result = await search('unshared vocabulary', {}, { include_scoring: false });
+    expect(ids(result)).toEqual(['no-breakdown-target']);
+    expect(result.results[0]).not.toHaveProperty('scoring_breakdown');
+  });
+
+  vectorTest('C7: punctuated CP identifier outranks a higher-importance ordinary-word competitor', async () => {
+    seed('identifier-target', 'CP-stm-079 system fix', unitVector(0.5));
+    seed('ordinary-overview', 'system overview', undefined, { type: 'decision', foundational: true });
+    vdb.query('UPDATE state_entries SET storage_strength = 5, confidence = 0.98, times_derived = 10 WHERE entry_id = ?')
+      .run('ordinary-overview');
+    const result = await search('system CP-stm-079', {}, { max_results: 1 });
+    expect(candidate('ordinary-overview').importance_rank).toBe(1);
+    expect(candidate('ordinary-overview').keyword_match).toBe(true);
+    expect(ids(result)).toEqual(['identifier-target']);
+    expect(candidate('identifier-target').keyword_match).toBe(true);
+    expect(candidate('identifier-target').semantic_similarity!).toBeLessThan(RELEVANCE_GATEKEEPER_THRESHOLD);
+  });
+
+  // ─── CP-stm-080 Part B, C13: request filters restrict vector eligibility before the cut ───
+  // Named targets share no word with 'unshared vocabulary' and declare no trigger, so only the
+  // vector arm can admit them. max_results 1 gives M = 3; four nearer rows fail the filter.
+
+  function setColumns(id: string, columns: Record<string, string | number | null>): void {
+    for (const [column, value] of Object.entries(columns)) {
+      vdb.query(`UPDATE state_entries SET ${column} = ? WHERE entry_id = ?`).run(value, id);
+    }
+  }
+
+  function seedNearOutside(columns: Record<string, string | number | null> = {}): void {
+    for (let i = 0; i < 4; i++) {
+      seed(`outside-${i}`, 'aubergine specimen', unitVector(0.99 - i / 100));
+      setColumns(`outside-${i}`, columns);
+    }
+  }
+
+  /** Records nearest-vector SQL/bindings and counts the independent invalid-vector diagnostic. */
+  function spyVectorQueries() {
+    const original = vdb.query.bind(vdb);
+    const calls: { sql: string; args: unknown[] }[] = [];
+    let inflationCounts = 0;
+    const spy = spyOn(vdb, 'query').mockImplementation((sql: string) => {
+      const statement = original(sql);
+      if (sql.includes('FROM vec_state_entries vse')) inflationCounts++;
+      if (sql.includes('SELECT nearest.rowid')) return { all: (...args: any[]) => {
+        calls.push({ sql, args: args.slice(1) });
+        return statement.all(...args);
+      } } as any;
+      return statement;
+    });
+    return { calls, inflationCounts: () => inflationCounts, restore: () => spy.mockRestore() };
+  }
+
+  const C13_FILTERS: {
+    name: string;
+    input: Partial<SearchInput>;
+    inside: Record<string, string | number | null>;
+    outside?: Record<string, string | number | null>;
+  }[] = [
+    { name: 'type', input: { type: 'decision' }, inside: { type: 'decision' } },
+    { name: 'section (with its prefix rule)', input: { section: 'target' }, inside: { section: 'target/sub' } },
+    { name: 'since', input: { since: '2026-08-01' },
+      inside: { modified_at: '2026-09-01 00:00:00' }, outside: { modified_at: '2026-01-01 00:00:00' } },
+    { name: 'epistemic_status', input: { epistemic_status: ['hypothesis'] }, inside: { epistemic_status: 'hypothesis' } },
+    { name: 'subject_type', input: { subject_type: 'concept' }, inside: { subject_type: 'concept' } },
+    { name: 'subject_id', input: { subject_id: 'cp-stm-080' }, inside: { subject_id: 'cp-stm-080' } },
+    { name: 'actor_type', input: { actor_type: 'user' }, inside: { actor_type: 'user' } },
+    { name: 'actor_id', input: { actor_id: 'associate-x' }, inside: { actor_id: 'associate-x' } },
+    { name: 'confidence_min (inclusive bound)', input: { confidence_min: 0.9 },
+      inside: { confidence: 0.9 }, outside: { confidence: 0.89 } },
+    { name: 'tags (every tag must match)', input: { tags: ['alpha', 'beta'] },
+      inside: { tags: '["alpha","beta"]' }, outside: { tags: '["alpha"]' } },
+  ];
+
+  for (const filter of C13_FILTERS) {
+    vectorTest(`C13: the ${filter.name} filter restricts vector eligibility before the nearest-k cut`, async () => {
+      seedNearOutside(filter.outside);
+      seed('inside-target', 'botanical specimen', unitVector(0.9));
+      setColumns('inside-target', filter.inside);
+      seed('inside-second', 'celadon specimen', unitVector(0.8));
+      setColumns('inside-second', filter.inside);
+      const result = await search('unshared vocabulary', {}, { max_results: 1, ...filter.input });
+      expect(candidate('inside-target')).toMatchObject({
+        vec_rank: 1, has_vector: true, keyword_match: false, trigger_match: false, admitted: true,
+      });
+      expect(Math.abs(candidate('inside-target').semantic_similarity! - 0.9)).toBeLessThan(1e-6);
+      expect(candidate('inside-second').vec_rank).toBe(2);
+      expect(trace.candidates.some(row => row.entry_id.startsWith('outside-'))).toBe(false);
+      expect(ids(result)).toEqual(['inside-target']);
+    });
+  }
+
+  vectorTest('C13: filtered eligibility keeps the active-type and validity rules; include_archived admits invalidated rows only', async () => {
+    seedNearOutside();
+    seed('section-retired', 'botanical specimen', unitVector(0.999), { type: 'context_consolidated', section: 'target' });
+    seed('section-invalid', 'celadon specimen', unitVector(0.95), { invalid: true, section: 'target' });
+    seed('section-target', 'damask specimen', unitVector(0.9), { section: 'target' });
+    const current = await search('unshared vocabulary', {}, { max_results: 1, section: 'target' });
+    expect(candidate('section-target')).toMatchObject({ vec_rank: 1, admitted: true, keyword_match: false });
+    expect(trace.candidates.map(row => row.entry_id)).not.toContain('section-invalid');
+    expect(trace.candidates.map(row => row.entry_id)).not.toContain('section-retired');
+    expect(ids(current)).toEqual(['section-target']);
+
+    await search('unshared vocabulary', {}, { max_results: 1, section: 'target', include_archived: true });
+    expect(candidate('section-invalid')).toMatchObject({ vec_rank: 1, admitted: true, keyword_match: false });
+    expect(candidate('section-target').vec_rank).toBe(2);
+    expect(trace.candidates.map(row => row.entry_id)).not.toContain('section-retired');
+    assertVector('section-retired');
+  });
+
+  vectorTest('C13/DD17: a singleton eligible set returns its entry through the subquery form', async () => {
+    seedNearOutside();
+    seed('singleton-target', 'botanical specimen', unitVector(0.9));
+    setColumns('singleton-target', { subject_id: 'only-one' });
+    const vectors = spyVectorQueries();
+    try {
+      const result = await search('unshared vocabulary', {}, { max_results: 1, subject_id: 'only-one' });
+      expect(ids(result)).toEqual(['singleton-target']);
+      expect(candidate('singleton-target')).toMatchObject({ vec_rank: 1, keyword_match: false, admitted: true });
+      expect(vectors.calls).toHaveLength(1);
+      expect(vectors.calls[0].sql).toContain('rowid IN (SELECT se.id FROM state_entries se WHERE');
+    } finally { vectors.restore(); }
+  });
+
+  vectorTest('C13: an empty eligible set runs the vector query and returns nothing, without error', async () => {
+    seedNearOutside();
+    const vectors = spyVectorQueries();
+    const warn = spyOn(samsDebug, 'warn');
+    try {
+      const result = await search('unshared vocabulary', {}, { max_results: 1, subject_id: 'nobody' });
+      expect(result.results).toEqual([]);
+      expect(result.total_matches).toBe(0);
+      expect(trace.candidates).toEqual([]);
+      expect(vectors.calls).toHaveLength(1); // not an early return
+      expect(warn.mock.calls.filter(([scope]) => scope === 'search')).toEqual([]);
+    } finally { vectors.restore(); warn.mockRestore(); }
+  });
+
+  vectorTest('C13/CP-stm-082 preservation: unfiltered nearer-row preference is unchanged with pre-cut eligibility', async () => {
+    seedNearOutside();
+    seed('stale-near', 'botanical specimen', unitVector(0.995), { invalid: true });
+    seed('section-target', 'celadon specimen', unitVector(0.9), { section: 'target' });
+    const vectors = spyVectorQueries();
+    try {
+      await search('unshared vocabulary', {}, { max_results: 1 });
+      expect(vectors.inflationCounts()).toBe(1);
+      expect(vectors.calls.map(call => call.args)).toEqual([[3, 3]]); // k=M; exclusion count is diagnostic only
+      expect(vectors.calls[0].sql).toContain('rowid IN (SELECT se.id FROM state_entries se WHERE');
+      expect([1, 2, 3].map(rank => trace.candidates.find(row => row.vec_rank === rank)?.entry_id))
+        .toEqual(['outside-0', 'outside-1', 'outside-2']);
+      expect(trace.candidates.find(row => row.entry_id === 'section-target')?.vec_rank ?? null).toBeNull();
+    } finally { vectors.restore(); }
+  });
+
+  vectorTest('C13: a filtered search binds k = min(M, 4096) with no inflation count; presence follows the keyword arm', async () => {
+    seed('budget-invalid', 'aubergine specimen', unitVector(0.99), { invalid: true, section: 'target' });
+    seed('budget-target', 'botanical specimen', unitVector(0.9), { section: 'target' });
+    const vectors = spyVectorQueries();
+    const warn = spyOn(samsDebug, 'warn');
+    const searchWarnings = () => warn.mock.calls.filter(([scope]) => scope === 'search');
+    try {
+      await search('unshared vocabulary', {}, { max_results: 2, section: 'target' });
+      expect(vectors.inflationCounts()).toBe(0);
+      expect(vectors.calls.at(-1)!.args).toEqual(['target', 'target', 6, 6]); // filter bindings, k = M, LIMIT M
+      expect(vectors.calls.at(-1)!.sql).toContain('WITH nearest AS MATERIALIZED (');
+      expect(candidate('budget-target').vec_rank).toBe(1);
+
+      await search('unshared vocabulary', {}, { max_results: 1365, section: 'target' });
+      expect(vectors.calls.at(-1)!.args).toEqual(['target', 'target', 4095, 4095]);
+      expect(searchWarnings()).toEqual([]);
+
+      await search('unshared vocabulary', {}, { max_results: 1366, section: 'target' });
+      expect(vectors.calls.at(-1)!.args).toEqual(['target', 'target', 4096, 4098]);
+      expect(searchWarnings()).toEqual([['search', 'vec0 KNN budget clamped to sqlite-vec limit', {
+        M: 4098, k: 4096, filtered: true,
+      }]]);
+      expect(candidate('budget-target').vec_rank).toBe(1);
+      expect(vectors.inflationCounts()).toBe(0);
+
+      // An explicit zero bound is a filter the keyword arm expresses; empty arrays and
+      // include_archived alone are not, so their diagnostics keep the baseline classification.
+      await search('unshared vocabulary', {}, { max_results: 2, confidence_min: 0 });
+      expect(vectors.inflationCounts()).toBe(0);
+      expect(vectors.calls.at(-1)!.args).toEqual([0, 6, 6]);
+      await search('unshared vocabulary', {}, { max_results: 2, epistemic_status: [], tags: [], include_archived: true });
+      expect(vectors.inflationCounts()).toBe(0); // Archive inclusion has a known zero, no population scan.
+      expect(vectors.calls.at(-1)!.args).toEqual([6, 6]);
+    } finally { vectors.restore(); warn.mockRestore(); }
   });
 });

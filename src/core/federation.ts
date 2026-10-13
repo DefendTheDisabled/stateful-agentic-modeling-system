@@ -12,7 +12,7 @@
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { applyFederationPragmas, applyConnectionPragmas } from './database.js';
+import { applyFederationPragmas, applyConnectionPragmas, loadExtensions } from './database.js';
 import { runMigrations } from './migrations.js';
 import { SAMSError } from '../errors.js';
 import type { ProjectRegistration, RegistryEntryType } from '../types.js';
@@ -492,6 +492,12 @@ export function openTargetDb(dbPath: string): Database {
   const db = new Database(dbPath);
   // Apply full project DB pragmas (trusted_schema, recursive_triggers, etc.)
   applyConnectionPragmas(db);
+  // CP-stm-080 Part C (audit S-2): sqlite-vec is per-connection, and every target_project write —
+  // including one naming the writer's own project — writes vectors through THIS connection.
+  // Without vec0 each vector write failed (the false-'complete' population). Loaded before the
+  // migrations, as the plugin's own connections are. loadExtensions never throws: on failure
+  // the target stays usable and a vector write ends 'pending' for the target's backfill.
+  loadExtensions(db);
   // CP-053 C-07: bring the target DB to the current schema BEFORE any cross-project
   // write, so a migrated local project can never write against a not-yet-migrated
   // remote schema (closes the staged-rollout window). Migrations are idempotent/guarded.

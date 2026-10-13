@@ -4,7 +4,8 @@
  * Automated rotating full-snapshot backup of SAMS-unique data.
  * Backups contain only irreplaceable state (entries, metadata, scores, lineage).
  * All generated/indexed data (session indexes, file indexes, embeddings) is excluded —
- * SAMS re-indexes automatically on startup.
+ * SAMS re-indexes automatically; state backfill targets current entries of active types,
+ * not invalidated entries whose archived vectors were dropped.
  *
  * ⚠ VACUUM INTO for atomic backup creation (WAL-safe, concurrent-read-safe)
  * ⚠ Backup DB cleanup: drop generated tables, reset embedding_status
@@ -233,16 +234,18 @@ export async function performBackup(
           samsDebug.warn('backup', 'Failed to load sqlite-vec on backup connection (non-fatal)', {
             error: err instanceof Error ? err.message : String(err),
           });
-          // If vec unavailable, vec0 tables don't exist (per §3.9)
+          // A load/drop failure can retain vec0 tables. The copy-only status reset below
+          // still marks every row pending; retained vectors never justify false completion.
         }
       }
 
       // CP-063 §13.1a (I): clear per-vector attribution from the BACKUP copy.
       //
       // This backup deliberately discards regenerable vectors — the three vec0 tables above,
-      // and `project_files` / `session_message_embeddings` below — and resets current state
-      // entries to `pending`. Everything it drops is therefore RE-EMBEDDED after a restore,
-      // by whatever binding is serving then, and the file and session rowids are reallocated
+      // and `project_files` / `session_message_embeddings` below — and resets every state
+      // entry to `pending`. Only current active-type entries and regenerated indexes
+      // can be RE-EMBEDDED after restore by the serving binding; archived entry vectors are
+      // not automatically restored. File and session rowids are reallocated
       // from scratch. Attribution rows carried into the backup would survive that and be read
       // as describing the NEW vectors: a false provenance claim, which is worse than the
       // honest `unknown` that row-absence means.
@@ -264,8 +267,12 @@ export async function performBackup(
       backupDb.exec('DROP TABLE IF EXISTS project_files');
       backupDb.exec('DROP TABLE IF EXISTS project_files_fts');
 
-      // Reset state entry embedding_status on current entries only (invalid_at IS NULL)
-      backupDb.exec("UPDATE state_entries SET embedding_status = 'pending' WHERE embedding_status != 'pending' AND invalid_at IS NULL");
+      // Vector tables are dropped wholesale on the normal path: no retained entry may claim
+      // completion without its vector. Reset every non-pending row in the copy, regardless of
+      // type or validity. Drain, reconcile and Task 5 still select only current active types.
+      // If vec0 cleanup failed, pending rows with surviving vectors err in the benign direction.
+      backupDb.exec(`UPDATE state_entries SET embedding_status = 'pending'
+        WHERE embedding_status != 'pending'`);
 
       // VACUUM the backup to reclaim space from dropped tables (non-fatal if fails)
       try {

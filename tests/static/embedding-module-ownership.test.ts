@@ -457,12 +457,23 @@ const FROZEN_TOOL_NAMES = [
   'session_list', 'session_read', 'session_search', 'session_info',
 ] as const;
 
-/** Every registered hook at baseline 0728e601. CP-062 registers none (§10.8). */
+/**
+ * Every registered hook. CP-062 registers none (§10.8).
+ *
+ * CP-stm-078 (§6 Hooks) adds `chat.message` (the start block at admission, H10) and
+ * `experimental.session.forked` (copying delivery records to a fork), under its own authority.
+ * It also widened the extractor below from `'experimental.*'` to any quoted dotted key: the old
+ * pattern could not see `'tool.execute.after'`, registered since before baseline 0728e601, and
+ * would not have seen `'chat.message'` either.
+ */
 const FROZEN_HOOK_KEYS = [
   'tool', 'config', 'event',
   'experimental.chat.system.transform',
   'experimental.chat.messages.transform',
+  'chat.message',
+  'experimental.session.forked',
   'experimental.session.compacting',
+  'tool.execute.after',
 ] as const;
 
 describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
@@ -477,8 +488,12 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // sidecar. Previous pin c90ce2fd… (baseline 0728e601, pre-CP-068). CP-062 itself still
     // introduces no migration; that claim is carried by the CP-062 module arms below, not by
     // this digest.
+    //
+    // Re-pinned by CP-stm-078 (§4.3), which added migration 13 `cp078_injection_log_carriers` —
+    // four nullable injection_log columns and two partial indexes, additive only, declared by
+    // named constant like 11 and 12. Previous pin e4fe0f6c….
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('e4fe0f6cd4ac4f88a52276e2aed39cf7732bcdfdd7ae61b19995fb8792f63846');
+      .toBe('4b144d3d341ffe1425622c2f09c856697f23c7ac73cbbdca74ca9e534394cc61');
     // NOTE ON WHAT THIS REGEX CAN AND CANNOT SEE — recorded because the arm's title is now
     // narrower than it sounds. `/version:\s*(\d+)/` matches NUMERIC LITERALS only. Both
     // CP-068 and CP-063 declare their slots as named constants (`version:
@@ -501,8 +516,12 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // 24d14b55… . The arm's title describes CP-062's claim, which is unchanged — CP-062 added
     // no table; CP-063 did, under its own authority. The "CP-062 added nothing" claim is
     // carried by the module-scoped arms below, which read only the files CP-062 created.
+    //
+    // Re-pinned by CP-stm-078 (§4.3): `applyInjectionLogCarrierSchema` and its two constants add
+    // four injection_log columns and two indexes, called by applySchema and by migration 13 so
+    // fresh and migrated DDL match. No table or trigger. Previous pin 862b49a4….
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('862b49a47294ce45abd7a7f8a601af42f9eb4757f2cb9f111a490aafacce2027');
+      .toBe('e00cbebe06afdd02638e4e4a8ac50ac942872c39708c8f7d9a31e699db725674');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {
@@ -525,14 +544,40 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
   test('the message surface is untouched - no part appended to any message', () => {
     // plugin/message.ts is a §10.2 non-edit and the only surface that could
     // append a part to a host message.
+    //
+    // Re-pinned by CP-stm-076 (collision-proof injection message IDs), CP-stm-077
+    // (compaction and undo from host events) and CP-stm-078 (stored start state and
+    // notices), which edit message.ts under their own authority. None appends a part to
+    // a host message: CP-stm-078 hands notices to OpenCode's writer (H2/H10) or, under
+    // "allow", adds a whole SAMS message to the request, as before. Previous pins ef740d72…
+    // (SAMS cbf3b6a), 97741aae… (CP-stm-077, SAMS 8e56e32), 23234750… (CP-stm-078
+    // readers, SAMS 3f7883a), ef1358d5… (CP-stm-078 notice host, SAMS 99fe621), ffc60c86…
+    // (CP-stm-078 DeepSeek review fixes, SAMS fe33ca4), b3f57c64… (GPT-6.1 review fixes, SAMS
+    // e5277c6) and d440ced8… (GPT-6.1 closure fixes, SAMS be72482: a removal or completed compaction
+    // recorded while SAMS awaits a selection or a store makes that result obsolete — not delivered,
+    // confirmed or acknowledged), b907289f… (comment-only correction from the CP-stm-077 audit,
+    // SAMS 2dfc99e: a tombstone no longer names the removed count heuristic), 6ea572de… (GPT-6.1
+    // closure finding R4, SAMS b0aeafb: while a requested start write is in flight it is the
+    // session's only start; an admission supplies its key again; no second write is requested).
+    // Re-pinned for the R4 residual: that write is released only by its own answer, not by seeing
+    // its key in stored history (an admission saves the same key). CP-062's claim is unchanged:
+    // CP-062 itself did not edit this file.
+    // Re-pinned by Principal-authorized CP-stm-082 A7: excluded ordinary/adopted sessions
+    // share the existing maintenance promise, while normal selection/backup completion stays
+    // separate. No hook, message part or cognitive payload is added; T12 exercises that
+    // boundary. Previous pin 8839fc4a…; the full-suite guard correctly required this deliberate
+    // companion update rather than treating the authorized housekeeping edit as silent.
+    // CP-stm-082 audit C1/C2 restores the file's baseline CRLF bytes and skips repeated
+    // authority reads after that promise exists. The message-part boundary is unchanged.
+    // Previous pin 48557760…; the new raw-byte pin includes both authorized corrections.
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('ef740d72294b1356f8cd6bdad14afc714fc593cff18d47db0d1a9aba6b09b073');
+      .toBe('f4e52693b7aea410a131004c9010514b56d835d670ae8dbc9120fc07cbcd1b84');
   });
 
   test('the registered hook set is frozen - none added', () => {
     const code = codeOnly(readFileSync(join(SRC_ROOT, 'plugin', 'index.ts'), 'utf8'));
-    const keys = [...code.matchAll(/^\s{4}('experimental\.[\w.]+'|tool|config|event|auth)\s*:/gmu)]
+    const keys = [...code.matchAll(/^\s{4}('[\w.]+'|tool|config|event|auth)\s*:/gmu)]
       .map(m => m[1].replace(/'/gu, '')).sort();
     // Equality against a non-empty frozen set is self-calibrating: a broken
     // extractor yields [] and fails rather than passing vacuously.

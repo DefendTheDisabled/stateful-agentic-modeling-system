@@ -2,7 +2,7 @@
  * file_search Tool Implementation (§5.9)
  *
  * Search pipeline:
- * 1. Pre-filter candidate set (file_category + file_path_pattern → candidate file_ids)
+ * 1. Pre-filter candidate set (file_category + file_path_pattern → manifest subquery)
  * 2. FTS5 keyword search on project_files_fts (BM25 weighted)
  * 3. vec0 semantic search on vec_project_files (when embedding available)
  * 4. RRF fusion (K=60 keyword, K=40 vector)
@@ -10,7 +10,7 @@
  * 6. Limit to max_results
  *
  * ⚠ Pre-fusion filtering: file_category and file_path_pattern applied BEFORE retrieval
- * ⚠ vec0 can't do pre-filtering natively — post-ANN filter against candidate set
+ * ⚠ vec0 pre-filters by rowid IN (SELECT …) over the candidate set's chunks (CP-stm-080 C10)
  * ⚠ FTS5 weights: chunk_content=1.0, section_heading=3.0 (§5.9)
  * ⚠ Results include write_authority for behavioral guidance (§5.9)
  * ⚠ cross_project uses federation fan-out pattern (§5.4) with 0.75 multiplier
@@ -30,6 +30,7 @@ import {
   FILE_FTS5_WEIGHTS,
   FILE_CROSS_PROJECT_MULTIPLIER,
   OVERFETCH_MULTIPLIER,
+  VEC0_MAX_K,
 } from '../constants.js';
 import type { SamsConfig } from '../plugin/config.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
@@ -94,6 +95,34 @@ function computeRRF(
 
 // ─── Search Implementation ────────────────────────────────────
 
+interface ManifestFilterSql {
+  sql: string;
+  params: string[];
+}
+
+/** CP-stm-082 B4: binding count depends on filters, never on manifest cardinality. */
+function manifestFilterSql(input: FileSearchParams): ManifestFilterSql | null {
+  const conditions: string[] = [];
+  const params: string[] = [];
+  if (input.file_category) {
+    conditions.push('m.file_category = ?');
+    params.push(input.file_category);
+  }
+  if (input.file_path_pattern) {
+    conditions.push('m.file_path GLOB ?');
+    params.push(input.file_path_pattern);
+  }
+  return conditions.length ? {
+    sql: `SELECT m.id FROM project_file_manifest m WHERE ${conditions.join(' AND ')}`,
+    params,
+  } : null;
+}
+
+function hasMatchingManifest(db: Database, filter: ManifestFilterSql): boolean {
+  const row = db.prepare(`SELECT EXISTS(${filter.sql}) AS found`).get(...filter.params) as { found: number };
+  return row.found === 1;
+}
+
 /**
  * Synchronous FTS5-only file search. Used when no embedding provider.
  * When cross_project=true and federationDb is available, fans out to all
@@ -120,36 +149,17 @@ export function executeFileSearch(
   const maxResults = params.max_results ?? config?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS;
   const overfetch = maxResults * OVERFETCH_MULTIPLIER;
 
-  // ── Step 1: Pre-filter candidate file_ids ──
-  let candidateFileIds: number[] | null = null;
-
-  if (params.file_category || params.file_path_pattern) {
-    let filterSQL = 'SELECT id FROM project_file_manifest WHERE 1=1';
-    const filterParams: any[] = [];
-
-    if (params.file_category) {
-      filterSQL += ' AND file_category = ?';
-      filterParams.push(params.file_category);
-    }
-    if (params.file_path_pattern) {
-      filterSQL += ' AND file_path GLOB ?';
-      filterParams.push(params.file_path_pattern);
-    }
-
-    const rows = db.prepare(filterSQL).all(...filterParams) as Array<{ id: number }>;
-    candidateFileIds = rows.map(r => r.id);
-
-    if (candidateFileIds.length === 0) {
-      return { results: [], total_matches: 0, truncated: false };
-    }
+  // ── Step 1: Pre-filter by manifest eligibility, without materializing/binding its IDs ──
+  const manifestFilter = manifestFilterSql(params);
+  if (manifestFilter && !hasMatchingManifest(db, manifestFilter)) {
+    return { results: [], total_matches: 0, truncated: false };
   }
 
   // ── Step 2: FTS5 keyword search ──
   let fts5SQL: string;
   const fts5Params: any[] = [];
 
-  if (candidateFileIds) {
-    const placeholders = candidateFileIds.map(() => '?').join(',');
+  if (manifestFilter) {
     fts5SQL = `
       SELECT pf.id, pf.file_id, pf.chunk_content, pf.section_heading,
              pf.line_start, pf.line_end,
@@ -157,11 +167,11 @@ export function executeFileSearch(
       FROM project_files_fts
       JOIN project_files pf ON pf.id = project_files_fts.rowid
       WHERE project_files_fts MATCH ?
-        AND pf.file_id IN (${placeholders})
+        AND pf.file_id IN (${manifestFilter.sql})
       ORDER BY rank
       LIMIT ?
     `;
-    fts5Params.push(sanitizedQuery, ...candidateFileIds, overfetch);
+    fts5Params.push(sanitizedQuery, ...manifestFilter.params, overfetch);
   } else {
     fts5SQL = `
       SELECT pf.id, pf.file_id, pf.chunk_content, pf.section_heading,
@@ -276,24 +286,11 @@ export async function executeFileSearchAsync(
   const maxResults = params.max_results ?? config?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS;
   const overfetch = maxResults * OVERFETCH_MULTIPLIER;
 
-  // Pre-filter (same as sync variant)
-  let candidateFileIds: number[] | null = null;
-  if (params.file_category || params.file_path_pattern) {
-    let filterSQL = 'SELECT id FROM project_file_manifest WHERE 1=1';
-    const filterParams: any[] = [];
-    if (params.file_category) {
-      filterSQL += ' AND file_category = ?';
-      filterParams.push(params.file_category);
-    }
-    if (params.file_path_pattern) {
-      filterSQL += ' AND file_path GLOB ?';
-      filterParams.push(params.file_path_pattern);
-    }
-    const rows = db.prepare(filterSQL).all(...filterParams) as Array<{ id: number }>;
-    candidateFileIds = rows.map(r => r.id);
-    if (candidateFileIds.length === 0) {
-      return { results: [], total_matches: 0, truncated: false };
-    }
+  // Same eligibility/existence flow as sync. No matching manifest still avoids embedding;
+  // a matching manifest with no chunks must continue through the empty retrieval arms.
+  const manifestFilter = manifestFilterSql(params);
+  if (manifestFilter && !hasMatchingManifest(db, manifestFilter)) {
+    return { results: [], total_matches: 0, truncated: false };
   }
 
   // Embed query with search_query: prefix
@@ -303,8 +300,7 @@ export async function executeFileSearchAsync(
   let fts5SQL: string;
   const fts5Params: any[] = [];
 
-  if (candidateFileIds) {
-    const placeholders = candidateFileIds.map(() => '?').join(',');
+  if (manifestFilter) {
     fts5SQL = `
       SELECT pf.id, pf.file_id, pf.chunk_content, pf.section_heading,
              pf.line_start, pf.line_end,
@@ -312,10 +308,10 @@ export async function executeFileSearchAsync(
       FROM project_files_fts
       JOIN project_files pf ON pf.id = project_files_fts.rowid
       WHERE project_files_fts MATCH ?
-        AND pf.file_id IN (${placeholders})
+        AND pf.file_id IN (${manifestFilter.sql})
       ORDER BY rank LIMIT ?
     `;
-    fts5Params.push(sanitizedQuery, ...candidateFileIds, overfetch);
+    fts5Params.push(sanitizedQuery, ...manifestFilter.params, overfetch);
   } else {
     fts5SQL = `
       SELECT pf.id, pf.file_id, pf.chunk_content, pf.section_heading,
@@ -334,21 +330,46 @@ export async function executeFileSearchAsync(
   let vecResults: VecRow[] = [];
   if (queryEmbedding) {
     try {
-      // ANN MATCH pattern (O(log n) via vec0 index) instead of brute-force ORDER BY vec_distance_cosine (O(n))
-      const rawVec = db.prepare(`
-        SELECT vpf.rowid AS id, vpf.distance,
-               pf.file_id, pf.chunk_content, pf.section_heading,
-               pf.line_start, pf.line_end
-        FROM vec_project_files vpf
-        JOIN project_files pf ON pf.id = vpf.rowid
-        WHERE vpf.chunk_embedding MATCH ? AND k = ?
-        ORDER BY vpf.distance
-      `).all(queryEmbedding, overfetch * 2) as VecRow[];
-
-      // Post-filter against candidate file_ids if pre-filter is active
-      vecResults = candidateFileIds
-        ? rawVec.filter(r => candidateFileIds!.includes(r.file_id)).slice(0, overfetch)
-        : rawVec.slice(0, overfetch);
+      // CP-stm-080 C12: sqlite-vec rejects k > 4096, and the arm would silently go dark.
+      // Below the limit both budgets are unchanged; above it the arm returns up to 4096 rows.
+      const budget = manifestFilter ? overfetch : overfetch * 2;
+      const k = Math.min(budget, VEC0_MAX_K);
+      if (k < budget) {
+        samsDebug.warn('files', 'vec0 KNN budget clamped to sqlite-vec limit', { budget, k });
+      }
+      if (manifestFilter) {
+        // CP-stm-080 C10: take the nearest chunks among the filtered files' chunks, then join
+        // chunk data. Always the rowid IN (SELECT …) form: sqlite-vec v0.1.9 applies a one-element
+        // literal rowid IN (?) after the cut (zero rows in the measured case), so every eligible
+        // set, including a single chunk, goes through the subquery (DD17).
+        vecResults = db.prepare(`
+          WITH nearest AS MATERIALIZED (
+            SELECT rowid AS id, distance
+            FROM vec_project_files
+            WHERE chunk_embedding MATCH ?
+              AND rowid IN (SELECT pf.id FROM project_files pf WHERE pf.file_id IN (${manifestFilter.sql}))
+              AND k = ?
+          )
+          SELECT n.id, n.distance,
+                 pf.file_id, pf.chunk_content, pf.section_heading,
+                 pf.line_start, pf.line_end
+          FROM nearest n
+          JOIN project_files pf ON pf.id = n.id
+          ORDER BY n.distance
+        `).all(queryEmbedding, ...manifestFilter.params, k) as VecRow[];
+      } else {
+        // ANN MATCH pattern (O(log n) via vec0 index) instead of brute-force ORDER BY vec_distance_cosine (O(n))
+        const rawVec = db.prepare(`
+          SELECT vpf.rowid AS id, vpf.distance,
+                 pf.file_id, pf.chunk_content, pf.section_heading,
+                 pf.line_start, pf.line_end
+          FROM vec_project_files vpf
+          JOIN project_files pf ON pf.id = vpf.rowid
+          WHERE vpf.chunk_embedding MATCH ? AND k = ?
+          ORDER BY vpf.distance
+        `).all(queryEmbedding, k) as VecRow[];
+        vecResults = rawVec.slice(0, overfetch);
+      }
     } catch (err) {
       // vec0 query may fail if table doesn't exist or extension not loaded
       samsDebug.warn('files', 'vec0 semantic search failed — FTS5 only', {

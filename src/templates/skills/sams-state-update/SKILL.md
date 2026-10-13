@@ -4,7 +4,7 @@ description: "Recognize and synthesize state-worthy understanding for persistenc
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Partner-Opus 2026-09-23T09:39-05:00 — CP-stm-075: prompt optimization and correctness repairs.
+Edited by: Principal-Opus 2026-10-05T23:48-05:00 — CP-stm-078: notices named as state-change notices, matching Base.
 
 ## Purpose
 
@@ -50,7 +50,7 @@ Scan your session work for these epistemic events — not all apply every time. 
 | **Connection** | Previously unrelated concepts now linked | `sams_write` — synthesis entry with cross-references |
 | **Elimination** | A possibility is ruled out | `sams_update` — set `epistemic_status: 'eliminated'` |
 
-Retrieval and critical notices create a recognition feedback loop: when you engage an entry from Mode 1 injection, a Mode 3 `sams_search`/`sams_get_state` pull, or a critical `<sams:activation>` notice, assess whether your current work confirms, contradicts, extends, connects to, or eliminates it.
+Retrieval and state-change notices create a recognition feedback loop: when you engage an entry from Mode 1 injection, a Mode 3 `sams_search`/`sams_get_state` pull, or a state-change `<sams:activation>` notice, assess whether your current work confirms, contradicts, extends, connects to, or eliminates it.
 
 ---
 
@@ -276,7 +276,7 @@ approach. Entries not rated naturally deprioritize through decay.
 2. **Mode 1 injected entries** — entries that informed decisions, grounded analysis,
    shaped your approach, or served as operating context for your reasoning.
 
-3. **Critical `<sams:activation>` notices** — rate an entry the notice led you to
+3. **State-change `<sams:activation>` notices** — rate an entry the notice led you to
    retrieve or materially use, by its actual contribution; a notice you only
    observed, or a retrieval that did not help, receives no rating.
 

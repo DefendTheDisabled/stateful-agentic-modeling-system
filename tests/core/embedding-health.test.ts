@@ -24,7 +24,6 @@ import { join } from 'node:path';
 import {
   EMBEDDING_HEALTH_SYMBOL_KEY,
   EmbeddingHealthIncompatibleError,
-  FROZEN_INSTRUCTION_TEXTS,
   FROZEN_TOAST_PAYLOADS,
   clearUnavailable,
   enterUnavailable,
@@ -33,7 +32,6 @@ import {
   registerToastAdapter,
   hasRegisteredToastAdapter,
   resetEmbeddingHealthForTests,
-  selectInstructionText,
   validateEmbeddingHealthSingleton,
   type FrozenToastPayload,
 } from '../../src/core/embedding-health.js';
@@ -460,41 +458,16 @@ describe('CP-062 §6.12 — realm singleton and fail-closed validation', () => {
   });
 });
 
-// ─── Frozen text (V-23 half) ────────────────────────────────────────────────
+// ─── Recovery classes and frozen toast oracle (V-23 half) ────────────────────
+// CP-stm-079 C-B1 removes the instruction selector and its deleted-text tests.
+// The recovery-class mapping and the independently frozen toast oracle remain.
 
-describe('CP-062 §6.12/§6.14 — frozen text selectors are total', () => {
+describe('CP-062 §6.12/§6.14 — the recovery class and the frozen toast table are total', () => {
   test('recoveryClass is total over the closed reason set with no default branch', () => {
     expect(embeddingRecoveryClass('terminal_device_loss')).toBe('replace_realm');
     expect(embeddingRecoveryClass('ownership_stall')).toBe('may_self_clear');
     expect(embeddingRecoveryClass('broker_unavailable')).toBe('broker_may_recover');
     expect(embeddingRecoveryClass('broker_composition_refused')).toBe('replace_realm');
-  });
-
-  test('all four instruction texts carry the explicit negative clause', () => {
-    const selectors = ['primary', 'delegated'] as const;
-    const classes = ['replace_realm', 'may_self_clear'] as const;
-    let count = 0;
-    for (const role of selectors) {
-      for (const recovery of classes) {
-        const text = selectInstructionText(role, recovery);
-        expect(text).toBe(FROZEN_INSTRUCTION_TEXTS[`${role}:${recovery}`]);
-        expect(text).toContain('Do not investigate, restart anything, change configuration, call tools, or write state');
-        count += 1;
-      }
-    }
-    expect(count).toBe(4);
-  });
-
-  test('a may_self_clear text never claims replacement, and vice versa', () => {
-    for (const role of ['primary', 'delegated'] as const) {
-      const selfClear = selectInstructionText(role, 'may_self_clear');
-      expect(selfClear).toContain('may clear on its own');
-      expect(selfClear).not.toContain('process is replaced');
-
-      const replace = selectInstructionText(role, 'replace_realm');
-      expect(replace).toContain('will not clear on its own');
-      expect(replace).not.toContain('may clear on its own');
-    }
   });
 
   test('exactly five toast payloads exist with distinct outage/recovery host fields', () => {
@@ -648,12 +621,13 @@ describe('CP-062 §7.4 — operational log mapping, multiplicity and retention (
 
   test('records carry only the closed field set — no free-text route exists', () => {
     enterUnavailable('terminal_device_loss', 7, 3, { classification: 'hresult_887a0005', phase: 'inference' });
-    const allowed = new Set(['ts', 'event', 'reason', 'from_reason', 'phase', 'episode', 'op', 'gen', 'classification', 'broker_reason']);
+    const allowed = new Set(['pid', 'ts', 'event', 'reason', 'from_reason', 'phase', 'episode', 'op', 'gen', 'classification', 'broker_reason']);
     for (const record of logRecords()) {
       for (const key of Object.keys(record)) {
         expect(allowed.has(key)).toBe(true);
       }
       expect(typeof record.ts).toBe('number');
+      expect(record.pid).toBe(process.pid);
       expect(typeof record.episode).toBe('number');
     }
   });
@@ -671,6 +645,17 @@ describe('CP-062 §7.4 — operational log mapping, multiplicity and retention (
     const raw = readFileSync(logPath(), 'utf8');
     expect(raw.includes('SENTINEL-SHOULD-NOT-APPEAR')).toBe(false);
     expect(raw.includes('secret')).toBe(false);
+  });
+
+  test('T-A3 historical JSONL rows without pid remain readable', () => {
+    // The established reader is JSON.parse/line iteration, not a new strict schema decoder.
+    const historical = '{"ts":1,"event":"embedding_unavailable_entered","reason":"ownership_stall","phase":null,"episode":1,"op":7,"gen":3}';
+    const current = recordAvailabilityTransition({ transition: 'entered', reason: 'ownership_stall', episodeEpoch: 1 });
+    expect(current).toBe('embedding_unavailable_entered');
+    const rows = [historical, ...logLines()].map(line => JSON.parse(line));
+    expect(rows[0].pid).toBeUndefined();
+    expect(rows[0].event).toBe('embedding_unavailable_entered');
+    expect(rows[1].pid).toBe(process.pid);
   });
 
   test('an oversized record is REJECTED, never truncated', () => {
@@ -872,7 +857,7 @@ describe('CP-062 §12.10 V-11 — transient self-recovery leaves no actionable r
 
     clearUnavailable(7, 3);
 
-    // No condition, and therefore no instruction text and no search metadata.
+    // No condition, and therefore no search metadata.
     expect(getEmbeddingAvailability()).toEqual({ available: true });
     expect(getSemanticUnavailableInfo()).toBeUndefined();
 
@@ -1417,7 +1402,7 @@ describe('CP-063 B3 - broker_unavailable in the real realm condition', () => {
       .toEqual({ reason: 'broker_unavailable', scope: 'local_project' });
 
     // The key must be STORED, or the producer could never clear its own episode and the
-    // condition would be permanent while its instruction text promised recovery. Before B3
+    // condition would be permanent while its toast promised recovery. Before B3
     // this branch stored `null` for every reason that was not `ownership_stall`.
     const condition = getEmbeddingAvailability();
     expect(condition.available === false && condition.token).toBe(11);

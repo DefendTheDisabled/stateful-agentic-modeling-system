@@ -36,7 +36,7 @@ Other settings (optional, have sensible defaults):
 | `sams_excluded_agents` | `["Associate-Fresh"]` | Agents excluded from SAMS injection and state tools (session tools still available) |
 | `injection_max_tokens` | `25000` | Total Mode 1 injection budget in tokens |
 | `activation_mode` | `"disabled"` | Semantic Mode 2 push-activation: `disabled` (default — hibernated, CP-047), `trigger`, `semantic`, or `hybrid` |
-| `critical_monitor_enabled` | `true` | Mid-session critical-entry monitor (surfaces changed foundational/`ALWAYS_LOADED` state). Orthogonal to `activation_mode`; set `false` to silence |
+| `critical_monitor_enabled` | `true` | State-change monitor (reports new or changed foundational/`ALWAYS_LOADED` entries and, where session-start state is stored in the conversation, changes to entries the session received). Orthogonal to `activation_mode`; set `false` to silence |
 
 ### State-Manager Model Selection
 

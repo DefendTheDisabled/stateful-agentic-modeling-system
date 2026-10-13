@@ -360,6 +360,9 @@ export function createElectionLiveness(deps: {
       if (outcome.status === 'healthy' || outcome.status === 'not_ready') {
         return { liveness: 'alive', detail: `peer proven, state ${outcome.health.state}` };
       }
+      if (outcome.status === 'proven_peer_closed') {
+        return { liveness: 'alive', detail: 'peer closed after server proof' };
+      }
       return fromTree(runtimeDirectory, `probe ${outcome.status}: ${outcome.detail}`);
     },
   };

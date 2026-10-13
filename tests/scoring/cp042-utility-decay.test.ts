@@ -65,7 +65,6 @@ function makeSession(index: number): SessionContext {
     last_activity_at: new Date().toISOString(),
     recent_term_windows: new Map(),
     recentTurns: [],
-    lastMessageFingerprint: null,
     last_critical_check_at: null,
     message_count: 0,
   };

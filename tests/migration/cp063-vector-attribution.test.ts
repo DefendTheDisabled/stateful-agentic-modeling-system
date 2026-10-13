@@ -54,6 +54,19 @@ const DIM = 768;
 const SEEDED_ROWS = 6;
 const PRE_CP063_VERSION = CP063_MIGRATION_VERSION - 1;
 
+/**
+ * Head-relative terminal expectations (the CP-068 repair, applied here when CP-stm-078 added
+ * migration 13). CP-063 was the manifest head when these arms were written, so "applies exactly
+ * [12]" and "lands on 12" doubled as "applies everything from 12" and "lands on the head". Those
+ * meanings came apart at 13. Assertions about CP-063's OWN slot, stamp and effect keep using
+ * CP063_MIGRATION_VERSION; terminal ones use the manifest.
+ */
+const MANIFEST_HEAD = getMigrationManifest().at(-1)?.version ?? CP063_MIGRATION_VERSION;
+const versionsFrom = (v: number): number[] =>
+  getMigrationManifest().map((m) => m.version).filter((x) => x >= v);
+const versionsAbove = (v: number): number[] =>
+  getMigrationManifest().map((m) => m.version).filter((x) => x > v);
+
 let root: string;
 
 /**
@@ -249,8 +262,9 @@ describe('CP-063 pass 3 — B: migration mechanics', () => {
 
     const result = runMigrations(db);
     expect(result.success).toBe(true);
-    expect(result.applied).toEqual([CP063_MIGRATION_VERSION]);
-    expect(result.current_version).toBe(CP063_MIGRATION_VERSION);
+    expect(result.applied).toEqual(versionsFrom(CP063_MIGRATION_VERSION));
+    expect(result.applied[0]).toBe(CP063_MIGRATION_VERSION);
+    expect(result.current_version).toBe(MANIFEST_HEAD);
 
     const stored = tableSql(db, 'vector_attribution');
     expect(stored).not.toBeNull();
@@ -348,9 +362,11 @@ describe('CP-063 pass 3 — B: migration mechanics', () => {
 
     const result = runMigrations(db);
 
-    // The load-bearing claim: NO mutation under slot drift.
+    // The load-bearing claim: NO mutation under slot drift. Later migrations (above the foreign
+    // stamp's watermark) still apply; slot 12 itself does not.
     expect(tableSql(db, 'vector_attribution')).toBeNull();
-    expect(result.applied).toEqual([]);
+    expect(result.applied).not.toContain(CP063_MIGRATION_VERSION);
+    expect(result.applied).toEqual(versionsAbove(CP063_MIGRATION_VERSION));
     // …and the foreign stamp is left exactly as found, not overwritten with our name.
     expect(
       db
@@ -368,7 +384,7 @@ describe('CP-063 pass 3 — B: migration mechanics', () => {
     const { db: free } = makeLegacyDb(join(root, 'slot-free.db'));
     const freeResult = runMigrations(free);
     expect(freeResult.success).toBe(true);
-    expect(freeResult.applied).toEqual([CP063_MIGRATION_VERSION]);
+    expect(freeResult.applied).toEqual(versionsFrom(CP063_MIGRATION_VERSION));
     expect(tableSql(free, 'vector_attribution')).not.toBeNull();
 
     // The typed error the concurrency path raises is exported and constructible — the guard
@@ -394,7 +410,10 @@ describe('CP-063 pass 3 — B: migration mechanics', () => {
     // exactly one past the previous migration — the "next free slot" claim, not a guess
     const previous = versions.filter((v) => v < CP063_MIGRATION_VERSION).at(-1);
     expect(previous).toBe(CP063_MIGRATION_VERSION - 1);
-    expect(manifest.at(-1)?.version ?? -1).toBe(CP063_MIGRATION_VERSION);
+    // Formerly "and it is the head". Since CP-stm-078 the next slot is 13; what remains true is
+    // that whatever follows 12 starts exactly one past it.
+    const next = versions.filter((v) => v > CP063_MIGRATION_VERSION).at(0);
+    if (next !== undefined) expect(next).toBe(CP063_MIGRATION_VERSION + 1);
   });
 });
 

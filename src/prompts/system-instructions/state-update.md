@@ -1,7 +1,5 @@
-<!-- Edited by: Partner-Opus 2026-09-23T09:39-05:00 — CP-stm-075: prompt optimization and correctness repairs. -->
+<!-- Edited by: Partner-GPT 2026-10-08T23:36-05:00 — CP-stm-079 C-B6: delete the runtime-addressed adoption sentence. -->
 # SAMS State-Update Layer
-
-Emit this normal state-update layer only when runtime has dynamically verified exact `migration_status='adopted'` for the current project.
 
 ## Your Role in State Management
 

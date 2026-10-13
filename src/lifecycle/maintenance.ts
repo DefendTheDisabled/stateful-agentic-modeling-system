@@ -14,7 +14,11 @@ import type { MaintenanceResult, EmbeddingProvider } from '../types.js';
 import { ENTRY_TYPES, isActiveEntryType } from '../types.js';
 import { processSessionBatch, reconcileMissingSessionMessages, cleanupOrphanedEmbeddings } from '../session/index.js';
 import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/indexer.js';
-import { backfillStateEntryEmbeddings } from './state-entry-backfill.js';
+import {
+  backfillStateEntryEmbeddings,
+  reconcileStateEntryEmbeddingStatus,
+  STATE_ENTRY_MISSING_VECTOR_SQL,
+} from './state-entry-backfill.js';
 import { pruneInactiveProjects } from '../core/federation.js';
 import {
   MAINTENANCE_INTERVAL,
@@ -271,14 +275,23 @@ export async function runProgrammaticMaintenance(
   // ─── Task 4: State entry embedding backfill ────────────────
   if (!checkBudget()) {
     try {
+      // CP-stm-080 Part C: first withdraw any 'complete' claim that has no physical vector, so
+      // the drain below (which claims only 'pending') repairs it and Task 5's missing-vector
+      // backlog can actually clear. Never throws; a no-op when vec0 cannot be read.
+      reconcileStateEntryEmbeddingStatus(db, 'maintenance');
       const embeddingProvider = options?.embeddingProvider ?? null;
 
-      if (embeddingProvider) {
+      if (!embeddingProvider) {
+        tasksRun.push('embedding_backfill:skipped_no_provider');
+      } else if (options?.vecAvailable !== true) {
+        // CP-stm-080 Part C (audit C-2): no vec0 on this connection means no vector can be
+        // written, so a drain would only claim, embed and reset rows. Skip it (the startup
+        // drain gates on vecLoaded the same way). The reconcile above stays ungated.
+        tasksRun.push('embedding_backfill:skipped_no_vec');
+      } else {
         // Use batched backfill function (lighter batch size for maintenance)
         const embedded = await backfillStateEntryEmbeddings(db, embeddingProvider, 16);
         tasksRun.push(`embedding_backfill:${embedded}`);
-      } else {
-        tasksRun.push('embedding_backfill:skipped_no_provider');
       }
     } catch {
       tasksRun.push('embedding_backfill:error');
@@ -289,7 +302,7 @@ export async function runProgrammaticMaintenance(
   }
 
   // ─── Task 5: Session indexing backfill (§5.8, §7.6.1) ─────
-  // ⚠ Lower priority than state entry embedding — only process when state queue is empty
+  // ⚠ Lower priority than actionable state embedding backlog; failed rows are not retried here
   // ⚠ FTS5 indexing proceeds regardless of embedding model; vec0 requires model
   // ⚠ Budget: <5ms for queue check; actual processing is async/background
   if (!checkBudget()) {
@@ -299,14 +312,14 @@ export async function runProgrammaticMaintenance(
       tasksRun.push('session_indexing_backfill:skipped_v2_suspected');
     } else if (sessionDb && db) {
       try {
-        // Check if state entry embedding queue is empty (higher priority)
+        // Pending/in-progress/false-complete missing vectors retain priority. Failed rows do
+        // not: neither this drain nor reconcile retries them during maintenance (CP-stm-082).
         let stateQueueEmpty = true;
         try {
           const stateBacklog = db.query<CountRow, []>(
             `SELECT COUNT(*) AS cnt FROM state_entries
-             WHERE invalid_at IS NULL
-               AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
-               AND id NOT IN (SELECT rowid FROM vec_state_entries)`
+             WHERE ${STATE_ENTRY_MISSING_VECTOR_SQL}
+               AND embedding_status != 'failed'`
           ).get();
           stateQueueEmpty = (stateBacklog?.cnt ?? 0) === 0;
         } catch {

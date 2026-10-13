@@ -17,7 +17,7 @@
  * intent, and is out of scope: code able to install one already controls this
  * realm. Carrier kind is DISCLOSED, never rejected (V-25).
  *
- * Placed in `core/` rather than on the realm guard so `plugin/system-instructions.ts`
+ * Placed in `core/` rather than on the realm guard so search-result reporting
  * can read it WITHOUT importing from `write/`; the guard writes to it, and
  * there is no import cycle. It MUST NOT import plugin state — the client
  * dependency is injected downward via `registerToastAdapter` (§6.14).
@@ -217,49 +217,6 @@ export function isFrozenToastPayload(value: unknown): value is FrozenToastPayloa
     if (FROZEN_TOAST_PAYLOADS[selector] === value) return true;
   }
   return false;
-}
-
-// ─── Frozen instruction text (§6.12) ────────────────────────────────────────
-
-/** Selector key for the frozen instruction texts (2 roles × 3 recovery classes). */
-export type InstructionSelector =
-  | 'primary:replace_realm'
-  | 'primary:may_self_clear'
-  | 'primary:broker_may_recover'
-  | 'delegated:replace_realm'
-  | 'delegated:may_self_clear'
-  | 'delegated:broker_may_recover';
-
-/**
- * The four frozen system-instruction texts (§6.12). These are model-visible
- * durable prompt surface, frozen verbatim and asserted byte-equal by V-23.
- * A false statement to an agent is a correctness defect, not a wording
- * preference.
- *
- * Every one carries the explicit negative clause. No text may instruct any
- * agent to investigate, restart a process, change configuration, call tools, or
- * write state — violating that is a hard failure (§11.3 item 34), because an
- * agent autonomously restarting processes or rewriting config in response to
- * injected text is severe and irreversible.
- */
-export const FROZEN_INSTRUCTION_TEXTS: Readonly<Record<InstructionSelector, string>> = Object.freeze({
-  'primary:replace_realm': '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project. Keyword/FTS retrieval is unaffected and remains available. This condition will not clear on its own; it ends when this OpenCode/Bun process is replaced. Tell the user once, briefly, then continue the work in progress. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
-  'primary:may_self_clear': '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: an embedding operation has not settled. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own if the operation settles. Tell the user once, briefly, then continue the work in progress. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
-  'delegated:replace_realm': '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project. Keyword/FTS retrieval is unaffected and remains available. This condition will not clear on its own; it ends when this OpenCode/Bun process is replaced. Note it in your ordinary return to the agent that called you, and otherwise continue your assigned work. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
-  'delegated:may_self_clear': '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: an embedding operation has not settled. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own if the operation settles. Note it in your ordinary return to the agent that called you, and otherwise continue your assigned work. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
-  // CP-063 B3. Same shape and same negative clause as the four above; only the
-  // cause and ending clauses differ, because for a broker outage both of the
-  // existing ones are false statements to an agent (see `types.ts`).
-  'primary:broker_may_recover': '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: the separate embedding service is not returning results. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own when that service returns. Tell the user once, briefly, then continue the work in progress. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
-  'delegated:broker_may_recover': '[SAMS] Semantic embeddings are currently unavailable in this OpenCode process for this project: the separate embedding service is not returning results. Keyword/FTS retrieval is unaffected and remains available. This condition may clear on its own when that service returns. Note it in your ordinary return to the agent that called you, and otherwise continue your assigned work. Do not investigate, restart anything, change configuration, call tools, or write state because of this notice.',
-});
-
-/** Total instruction selector over the closed domain. No default branch. */
-export function selectInstructionText(
-  role: 'primary' | 'delegated',
-  recoveryClass: EmbeddingRecoveryClass,
-): string {
-  return FROZEN_INSTRUCTION_TEXTS[`${role}:${recoveryClass}` as InstructionSelector];
 }
 
 // ─── Realm envelope ─────────────────────────────────────────────────────────
@@ -665,7 +622,7 @@ export function enterUnavailable(
       // only `ownership_stall`. `clearUnavailable` matches on this pair, so a
       // reason that stored `null` here could never be cleared by its own
       // producer — the broker condition would be permanent in practice while
-      // its instruction text promised recovery. Terminal keeps `null` because
+      // its toast promised recovery. Terminal keeps `null` because
       // terminal is absorbing and has nothing to match.
       //
       // Behaviour on the pre-B3 domain is unchanged: `ownership_stall` stored
@@ -769,11 +726,11 @@ export function clearUnavailable(token: number, generation: number): boolean {
 // ─── Pure read path (§6.12, §6.13) ──────────────────────────────────────────
 
 /**
- * The pure getter read by the instruction and search paths.
+ * The pure getter read by search-result reporting and availability observers.
  *
  * MUST be called on every read — never captured in a constructor or cached on a
- * handler instance, or stale warning text survives a cleared condition into a
- * later turn (§11.3 item 35).
+ * handler instance, or stale degradation metadata survives a cleared condition.
+ * CP-stm-079 removes availability from the system-prompt path altogether.
  */
 export function getEmbeddingAvailability(): EmbeddingAvailabilityCondition {
   const env = envelope();

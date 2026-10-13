@@ -37,6 +37,21 @@ interface WritePipelineOptions {
   };
 }
 
+/**
+ * CP-stm-080 Part C: withdraw the 'complete' status a NEW entry was inserted with when its
+ * vector INSERT then failed (vec0 unavailable on this connection, or vec0 rejected the row).
+ * The entry has no vector, so it is queued for the ordinary backfill — the same retry path a
+ * failed embedding takes. Call from the INSERT's catch, inside the writer's open transaction;
+ * `embedding_status` is in no trigger's column list, so this changes nothing else.
+ */
+export function markVectorWriteFailedPending(db: Database, id: number, entryId: string, err: unknown): void {
+  db.run(`UPDATE state_entries SET embedding_status = 'pending' WHERE id = ?`, [id]);
+  samsDebug.warn('write', 'Vector write failed — entry queued for backfill', {
+    entryId,
+    error: err instanceof Error ? err.message : String(err),
+  });
+}
+
 
 /**
  * Execute the full write processing pipeline (§4.2).
@@ -346,8 +361,10 @@ export async function processWritePipeline(
         // database without vec0 records no attribution either — attribution describes a
         // vector, and there is no vector here to describe.
         recordVectorAttribution(db, 'vec_state_entries', newId, embeddingBinding, 'scalar');
-      } catch {
-        // vec0 may not be available — proceed without
+      } catch (err) {
+        // vec0 may not be available, or vec0 rejected the INSERT — proceed without a vector,
+        // but not claiming one (CP-stm-080 Part C).
+        markVectorWriteFailedPending(db, newId, entryId, err);
       }
     }
 

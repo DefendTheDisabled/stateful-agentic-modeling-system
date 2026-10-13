@@ -30,6 +30,7 @@ import {
 import { embedDocumentBatchAttributed } from '../write/embedding.js';
 import { recordVectorAttribution, deleteVectorAttribution } from '../core/schema.js';
 import { samsDebug } from '../core/debug.js';
+import { isStoredNotice } from './notice-marker.js';
 
 // ─── Row interfaces for OpenCode queries ───────────────────────
 
@@ -38,6 +39,8 @@ interface RawMessageRow {
   message_id: string;
   session_id: string;
   role: string;
+  /** CP-stm-078 §4.9: 1 when the record carries OpenCode's stored-notice marker. */
+  is_notice: number;
   time_created: number;
 }
 
@@ -295,6 +298,12 @@ function resolveSessionMessageIndex(
   return indexMap.get(messageId) ?? 0;
 }
 
+/**
+ * Role of a message whose text is indexed, or null. CP-stm-078 §4.9: a stored notice
+ * (`notice` marker, any producer, either kind) is never indexed as conversation, so it
+ * has no indexable role. It still counts in `resolveSessionMessageIndex`, so the positions
+ * of other messages are unchanged and stay aligned with `session_read`, which shows notices.
+ */
 function getMessageRole(sessionDb: Database, messageId: string): IndexableRole | null {
   const msgRow = sessionDb.query<{ data: string }, [string]>(
     `SELECT data FROM message WHERE id = ?`
@@ -303,6 +312,7 @@ function getMessageRole(sessionDb: Database, messageId: string): IndexableRole |
 
   try {
     const msgData = JSON.parse(msgRow.data);
+    if (isStoredNotice(msgData)) return null;
     return toIndexableRole(msgData.role);
   } catch {
     return null;
@@ -732,6 +742,7 @@ export async function processSessionBatch(options: {
         m.id AS message_id,
         m.session_id,
         json_extract(m.data, '$.role') AS role,
+        json_extract(m.data, '$.notice') IS NOT NULL AS is_notice,
         m.time_created
       FROM message m
       WHERE m.time_created > ?
@@ -769,6 +780,10 @@ export async function processSessionBatch(options: {
 
         const role = toIndexableRole(msg.role);
         if (!role) continue;
+
+        // CP-stm-078 §4.9: a stored notice is not conversation. The cursor has already
+        // advanced past it above; it keeps its place in message positions.
+        if (msg.is_notice) continue;
 
         // Batch extraction intentionally preserves historical behavior: all
         // non-empty text parts are indexable, including older assistant rows
@@ -1145,15 +1160,19 @@ export async function reconcileMissingSessionMessages(options: {
             m.id AS message_id,
             m.session_id,
             json_extract(m.data, '$.role') AS role,
+            json_extract(m.data, '$.notice') IS NOT NULL AS is_notice,
             m.time_created,
             ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY m.time_created ASC, m.id ASC) - 1 AS message_index
           FROM message m
           WHERE json_extract(m.data, '$.role') IN ('user', 'assistant')
             AND ${scopedWhere}
         ), candidates AS (
-          SELECT o.*
+          -- CP-stm-078 §4.9: stored notices keep their place in message_index (ordered)
+          -- but are never candidates, so the scan cursor moves past them.
+          SELECT o.message_id, o.session_id, o.role, o.time_created, o.message_index
           FROM ordered o
-          WHERE EXISTS (
+          WHERE o.is_notice = 0
+            AND EXISTS (
             SELECT 1
             FROM part p
             WHERE p.message_id = o.message_id

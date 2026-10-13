@@ -45,6 +45,7 @@ import { cosineSimilarity } from '../utils/math.js';
 import { fillTier2Budget, type BudgetCandidate } from './budget.js';
 import { checkReintroduction } from './reintroduction.js';
 import { computeContentHash } from './anti-feedback.js';
+import { computeObservedRevision } from './revision.js';
 import { displayEntryId } from './formatting.js';
 import { samsDebug } from '../core/debug.js';
 
@@ -118,6 +119,16 @@ interface NotificationRow {
 // ─── Main Pipeline ─────────────────────────────────────────────
 
 /**
+ * CP-stm-078 §4.2: a start block selected for storage in OpenCode history. Every chosen entry
+ * is rendered in full (never a reference or a skip); delivery categories and their strength
+ * effects stay as today's rules assign them; each logged row carries the start's notice key and
+ * the entry's revision, and is not held until the stored notice is confirmed.
+ */
+export interface StartSelection {
+  noticeKey: string;
+}
+
+/**
  * Execute the 14-step session-start injection pipeline (§6.5).
  *
  * This is Contract A (public tool) — returns structured JSON.
@@ -127,6 +138,7 @@ interface NotificationRow {
  * @param params Internal Mode-1 context-assembly input parameters
  * @param embeddingProvider Optional embedding provider for content_gate and MMR
  * @param sessionContext Optional in-memory session context
+ * @param start CP-stm-078: present when the selection is a stored start block
  */
 export async function getContext(
   db: Database,
@@ -135,6 +147,7 @@ export async function getContext(
   sessionContext?: SessionContext,
   federationDb?: Database | null,
   config?: SamsConfig, // CP-050: trailing optional config authority (Class C wiring + decay)
+  start?: StartSelection,
 ): Promise<GetContextOutput> {
   // CP-050: per-call params.max_tokens overrides; otherwise config; otherwise constant.
   const maxTokens = params.max_tokens ?? config?.injection_max_tokens ?? DEFAULT_MAX_INJECTION_TOKENS;
@@ -268,7 +281,7 @@ export async function getContext(
 
   // Apply reintroduction checks to selected entries
   const tier2Entries = applyReintroduction(
-    db, budgetResult.selected, params.session_id ?? null, projectName,
+    db, budgetResult.selected, params.session_id ?? null, projectName, start !== undefined,
   );
 
   const tier2Tokens = budgetResult.tokens_used;
@@ -292,7 +305,7 @@ export async function getContext(
 
   // ─── Step 12: LOG INJECTION ───────────────────────────────
   if (params.session_id) {
-    logInjections(db, tier1Entries, tier2Entries, params.session_id);
+    logInjections(db, tier1Entries, tier2Entries, params.session_id, start);
   }
 
   // ─── Steps 13-14: BUILD AND RETURN ────────────────────────
@@ -450,6 +463,8 @@ function rowToInjectionEntry(row: Tier1Row, content: string, tokens: number): In
     canonical_hash: computeContentHash(content),
     // FIX-V3: Tier 1 entries are always initial injections
     injection_type: 'initial' as const,
+    // CP-stm-078 §4.3: revision of the stored entry (Tier 1 rows are never invalidated)
+    observed_revision: computeObservedRevision(row.content, row.epistemic_status, null),
   };
 }
 
@@ -617,12 +632,18 @@ async function scoreTier2(
 
 /**
  * Apply reintroduction checks to selected Tier 2 entries (Step 10, §6.7).
+ *
+ * CP-stm-078 §4.2: with `renderInFull` (a stored start block), every selected entry is rendered
+ * with its full content — never skipped, referenced or delta-marked — while the delivery
+ * category is still decided by the same check: an entry the session was given before counts as
+ * a reintroduction (no metered strength increment), exactly as today.
  */
 function applyReintroduction(
   db: Database,
   selected: BudgetCandidate[],
   sessionId: string | null,
   projectName: string,
+  renderInFull = false,
 ): InjectionEntry[] {
   const entries: InjectionEntry[] = [];
 
@@ -644,11 +665,30 @@ function applyReintroduction(
       if (rowIdResult) {
         assertActiveEntryType(rowIdResult.type, 'entry_id');
         const reintro = checkReintroduction(db, rowIdResult.id, sessionId, contentHash);
-        if (reintro.decision === 'SKIP') {
+        if (reintro.decision === 'SKIP' && !renderInFull) {
           continue; // Skip this entry — already in context
         }
         reintroDecision = reintro.decision;
       }
+    }
+
+    // CP-stm-078 §4.2: a stored start renders every entry in full; the category stays.
+    if (renderInFull && reintroDecision !== 'INJECT_FULL') {
+      entries.push({
+        entry_id: candidate.entry_id,
+        type: candidate.type as EntryType,
+        section: candidate.section,
+        title: candidate.title,
+        content: candidate.content,
+        confidence: candidate.confidence,
+        staleness_days: stalenessDays,
+        relevance_score: candidate.relevance_score,
+        injection_reason: 'start_full_render',
+        canonical_hash: computeContentHash(candidate.content),
+        injection_type: 'reintroduction',
+        observed_revision: computeObservedRevision(candidate.content, candidate.epistemic_status, null),
+      });
+      continue;
     }
 
     // FIX-V2: Compute canonical hash from raw content BEFORE reintroduction transforms
@@ -695,6 +735,8 @@ function applyReintroduction(
       canonical_hash: canonicalHash,
       // FIX-V3: track whether this is initial or reintroduction
       injection_type: injectionType,
+      // CP-stm-078 §4.3: revision of the stored entry (the CTE selects only valid entries)
+      observed_revision: computeObservedRevision(candidate.content, candidate.epistemic_status, null),
     });
   }
 
@@ -846,6 +888,7 @@ function logInjections(
   tier1: InjectionEntry[],
   tier2: InjectionEntry[],
   sessionId: string,
+  start?: StartSelection,
 ): void {
   const allEntries = [...tier1, ...tier2];
   const getRow = db.prepare<{ id: number; type: string }, [string]>(
@@ -861,12 +904,36 @@ function logInjections(
     resolvedRows.set(entry.entry_id, row!);
   }
 
-  const stmt = db.prepare(`
-    INSERT INTO injection_log (
-      session_id, state_entry_id, injection_type,
-      injected_at, content_hash, still_in_context
-    ) VALUES (?, ?, ?, datetime('now'), ?, 1)
-  `);
+  // CP-stm-078 §4.2/§4.5: a start's rows carry its notice key and revision and are NOT held
+  // (still_in_context = 0, carrier_saved = 0) until the stored notice is confirmed — by the
+  // writer's result or by reconciliation finding the key in saved history. An admission refused
+  // before saving therefore never leaves held rows.
+  const stmt = start
+    ? (() => {
+      const keyed = db.prepare(`
+        INSERT INTO injection_log (
+          session_id, state_entry_id, injection_type,
+          injected_at, content_hash, still_in_context,
+          notice_key, observed_revision, carrier_saved
+        ) VALUES (?, ?, ?, datetime('now'), ?, 0, ?, ?, 0)
+      `);
+      return {
+        run: (sid: string, id: number, type: string, hash: string, revision: string | undefined) =>
+          keyed.run(sid, id, type, hash, start.noticeKey, revision ?? null),
+      };
+    })()
+    : (() => {
+      const plain = db.prepare(`
+        INSERT INTO injection_log (
+          session_id, state_entry_id, injection_type,
+          injected_at, content_hash, still_in_context
+        ) VALUES (?, ?, ?, datetime('now'), ?, 1)
+      `);
+      return {
+        run: (sid: string, id: number, type: string, hash: string, _revision: string | undefined) =>
+          plain.run(sid, id, type, hash),
+      };
+    })();
 
   // CP-041: Collect row IDs by category for differentiated SS updates
   const tier1RowIds: number[] = [];
@@ -878,7 +945,7 @@ function logInjections(
       const rowIdResult = resolvedRows.get(entry.entry_id)!;
       const contentHash = entry.canonical_hash ?? computeContentHash(entry.content);
       const injectionType = entry.injection_type ?? 'initial';
-      stmt.run(sessionId, rowIdResult.id, injectionType, contentHash);
+      stmt.run(sessionId, rowIdResult.id, injectionType, contentHash, entry.observed_revision);
       tier1RowIds.push(rowIdResult.id);
     }
 
@@ -886,7 +953,7 @@ function logInjections(
       const rowIdResult = resolvedRows.get(entry.entry_id)!;
       const contentHash = entry.canonical_hash ?? computeContentHash(entry.content);
       const injectionType = entry.injection_type ?? 'initial';
-      stmt.run(sessionId, rowIdResult.id, injectionType, contentHash);
+      stmt.run(sessionId, rowIdResult.id, injectionType, contentHash, entry.observed_revision);
       const isInitial = (entry.injection_type ?? 'initial') === 'initial';
       if (isInitial) {
         tier2InitialRowIds.push(rowIdResult.id);

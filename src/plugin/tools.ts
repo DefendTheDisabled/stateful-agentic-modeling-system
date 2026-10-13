@@ -40,7 +40,7 @@ import { getSemanticUnavailableInfo } from '../core/embedding-health.js';
  * CP-062 C-10 / §6.13 — attach the additive `semantic_unavailable` key.
  *
  * A LOCAL-HEALTH annotation, not per-call forensics. It is sourced from the
- * §6.12 condition ALONE and is never inferred from a result count, an empty
+ * §6.12 realm condition, or a provider's local composition refusal, never inferred from a result count, an empty
  * result, or an execution path (§11.3 item 37).
  *
  * Applied at the tool boundary deliberately: every early return inside
@@ -53,12 +53,16 @@ import { getSemanticUnavailableInfo } from '../core/embedding-health.js';
  * portion of merged local+remote output; the field makes no claim about remote
  * FTS-only rows. Absent whenever the condition does not hold.
  */
-function withSemanticUnavailable<T extends object>(result: T): T {
-  const info = getSemanticUnavailableInfo();
-  return info === undefined ? result : { ...result, semantic_unavailable: info };
+function withSemanticUnavailable<T extends object>(result: T, provider: EmbeddingProvider | null): T | { results: T; semantic_unavailable: SemanticUnavailableInfo } {
+  const info = getSemanticUnavailableInfo() ?? (provider?.localUnavailable
+    ? { reason: 'broker_composition_refused' as const, scope: 'local_project' as const }
+    : undefined);
+  if (info === undefined) return result;
+  return Array.isArray(result) ? { results: result, semantic_unavailable: info } : { ...result, semantic_unavailable: info };
 }
 import type {
   EmbeddingProvider,
+  SemanticUnavailableInfo,
   SessionContext,
   WriteInput,
   UpdateInput,
@@ -77,9 +81,10 @@ import type {
 } from '../types.js';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
 import { parseMigrationSource } from '../write/migration-source.js';
-import { hybridSearch } from '../read/search.js';
+import { hybridSearch, type DeliveredEntryState } from '../read/search.js';
 import { getState, executeSamsSQL, executeMaintenanceSQL, resolveActiveStateEndpoint, serializeSqlParamsForAudit } from '../read/tools.js';
 import { computeContentHash } from '../injection/anti-feedback.js';
+import { computeObservedRevision } from '../injection/revision.js';
 import { STORAGE_STRENGTH_CAP, SAMS_SQL_MAINTENANCE_PERMISSION } from '../constants.js';
 import { rateRetrieval } from '../read/feedback.js';
 import {
@@ -203,10 +208,11 @@ function readProjectMeta(db: Database): { projectId: string; projectUuid: string
  */
 export function logMode3Retrievals(
   db: Database,
-  entries: Array<{ entry_id: string; content: string }>,
+  entries: Array<Mode3ReturnedEntry>,
   sessionId: string,
   federationDb?: Database | null,
   executionHooks?: Mode3ExecutionHooks,
+  carrierMessageId?: string,
 ): void {
   if (!entries.length || !sessionId) return;
 
@@ -237,7 +243,10 @@ export function logMode3Retrievals(
   // clean preflight fails that batch closed without rolling back independently committed batches.
   if (plan.local.length > 0) {
     try {
-      writeMode3Batch(db, plan.local, sessionId, 'local', executionHooks);
+      // CP-stm-078 §4.3: local retrievals record their carrier message and delivery revision.
+      // Remote batches keep today's columns: under U1 (answered A) another project's entries are
+      // not monitored, and a remote home this plugin never opened may not have the columns.
+      writeMode3Batch(db, plan.local, sessionId, 'local', executionHooks, carrierMessageId);
     } catch (err) {
       samsDebug.warn('tools', 'logMode3Retrievals local batch failed', {
         error: err instanceof Error ? err.message : String(err),
@@ -261,10 +270,36 @@ export function logMode3Retrievals(
   }
 }
 
+/**
+ * An entry as returned to the agent. CP-stm-078 §4.3: `epistemic_status` and `invalid_at`, when
+ * present, are the values read together with `content`, so a carrier row's revision describes what
+ * the agent was given. When they are absent the revision is unknown and is stored as NULL.
+ */
+export interface Mode3ReturnedEntry {
+  entry_id: string;
+  content: string;
+  epistemic_status?: string;
+  invalid_at?: string | null;
+  /**
+   * The home the caller read this result from, when it knows (sams_search: the result's
+   * project_id). A result whose ID routes to a different home than it was read from is
+   * mismatched provenance: the whole call is rejected without effect, as for any unresolved
+   * target, rather than recording one home's body against the other's entry.
+   */
+  home?: 'local' | 'remote';
+}
+
 /** A Mode-3 target routed to exactly one database and validated active during preflight. */
 interface Mode3Target {
   entry_id: string;
   content: string;
+  /** Delivered status and validity (local targets only; see Mode3ReturnedEntry). */
+  delivered?: { epistemic_status: string; invalid_at: string | null };
+}
+
+function deliveredState(entry: Mode3ReturnedEntry): Mode3Target['delivered'] {
+  if (typeof entry.epistemic_status !== 'string' || entry.invalid_at === undefined) return undefined;
+  return { epistemic_status: entry.epistemic_status, invalid_at: entry.invalid_at };
 }
 
 /** One remote project's validated Mode-3 batch. */
@@ -307,7 +342,7 @@ class Mode3PreflightError extends Error {
  */
 function preflightMode3Retrievals(
   db: Database,
-  entries: Array<{ entry_id: string; content: string }>,
+  entries: Array<Mode3ReturnedEntry>,
   federationDb?: Database | null,
 ): Mode3Plan {
   const local: Mode3Target[] = [];
@@ -320,8 +355,14 @@ function preflightMode3Retrievals(
         `target ${entry.entry_id} is malformed, unavailable, inactive, unresolved, or multiply routed`,
       );
     }
+    const routedHome = endpoint.project_id === null ? 'local' : 'remote';
+    if (entry.home !== undefined && entry.home !== routedHome) {
+      throw new Mode3PreflightError(
+        `target ${entry.entry_id} was read from the ${entry.home} home but routes to the ${routedHome} home`,
+      );
+    }
     if (endpoint.project_id === null) {
-      local.push({ entry_id: endpoint.entry_id, content: entry.content });
+      local.push({ entry_id: endpoint.entry_id, content: entry.content, delivered: deliveredState(entry) });
       continue;
     }
 
@@ -389,14 +430,24 @@ function writeMode3Batch(
   sessionId: string,
   label: string,
   executionHooks?: Mode3ExecutionHooks,
+  carrierMessageId?: string,
 ): void {
+  const carrier = typeof carrierMessageId === 'string' && carrierMessageId.length > 0 ? carrierMessageId : null;
   const lookup = target.prepare<{ id: number; type: string }, [string]>(
     'SELECT id, type FROM state_entries WHERE entry_id = ?',
   );
-  const insertLog = target.prepare(`
+  const plainInsert = target.prepare(`
     INSERT INTO injection_log
       (session_id, state_entry_id, injection_type, content_hash, still_in_context, injected_at)
     VALUES (?, ?, 'mode3_retrieval', ?, 1, datetime('now'))
+  `);
+  // CP-stm-078 §4.3: the carrying assistant message exists while its tool runs, so the row
+  // starts held and saved; reconciliation corrects both after undo, fork or compaction.
+  const carrierInsert = carrier === null ? null : target.prepare(`
+    INSERT INTO injection_log
+      (session_id, state_entry_id, injection_type, content_hash, still_in_context, injected_at,
+       carrier_message_id, observed_revision, carrier_saved)
+    VALUES (?, ?, 'mode3_retrieval', ?, 1, datetime('now'), ?, ?, 1)
   `);
   const updateAccess = target.prepare(`
     UPDATE state_entries
@@ -415,7 +466,7 @@ function writeMode3Batch(
     executionHooks?.afterBatchBegin?.(label, target);
 
     // Revalidate the whole batch inside the transaction, before the first side effect.
-    const resolved: Array<{ id: number; content: string }> = [];
+    const resolved: Array<{ id: number; content: string; delivered: Mode3Target['delivered'] }> = [];
     for (const t of targets) {
       const row = lookup.get(t.entry_id);
       if (!row) {
@@ -424,11 +475,22 @@ function writeMode3Batch(
       if (!isActiveEntryType(row.type)) {
         throw new Error(`${label} batch: ${t.entry_id} became inactive before its Mode-3 write`);
       }
-      resolved.push({ id: row.id, content: t.content });
+      resolved.push({ id: row.id, content: t.content, delivered: t.delivered });
     }
 
     for (const r of resolved) {
-      insertLog.run(sessionId, r.id, computeContentHash(r.content));
+      if (carrierInsert) {
+        // The revision describes what the agent was given: the returned body with the status and
+        // validity read alongside it. A later read here could mix in a change made after the
+        // agent's copy was produced, so without the delivered values the revision is unknown
+        // (NULL) and the monitor compares this row by content hash.
+        const revision = r.delivered
+          ? computeObservedRevision(r.content, r.delivered.epistemic_status, r.delivered.invalid_at)
+          : null;
+        carrierInsert.run(sessionId, r.id, computeContentHash(r.content), carrier, revision);
+      } else {
+        plainInsert.run(sessionId, r.id, computeContentHash(r.content));
+      }
       updateAccess.run(STORAGE_STRENGTH_CAP, r.id);
     }
 
@@ -880,6 +942,9 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           project_id: projectId,
           project_uuid: projectUuid,
         };
+        // CP-stm-078 §4.3: the search fills each local result's status and validity, read with
+        // its content, so the carrier row's revision describes what this call returned.
+        const delivery = new Map<string, DeliveredEntryState>();
         const result = await hybridSearch(
           deps.db,
           args as unknown as SearchInput,
@@ -888,9 +953,22 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           deps.vecAvailable,
           deps.federationDb,  // CP-029.01: federation for cross-project fan-out
           deps.resolvedConfig,  // CP-050 (1d): sams_search_max_results + decay authority
+          delivery,
         );
-        logMode3Retrievals(deps.db, result.results, ctx.sessionID, deps.federationDb);  // CP-029.07
-        return JSON.stringify(withSemanticUnavailable(result));
+        // The map holds local reads only, keyed by entry ID: apply it only to results read from
+        // this project (local results carry the search context's project_id; remote ones their
+        // federation ID), so a remote result sharing an ID string never takes local status.
+        const returned: Mode3ReturnedEntry[] = result.results.map(r => {
+          const local = r.project_id === searchContext.project_id;
+          return {
+            entry_id: r.entry_id,
+            content: r.content,
+            home: local ? 'local' as const : 'remote' as const,
+            ...(local ? delivery.get(r.entry_id) ?? {} : {}),
+          };
+        });
+        logMode3Retrievals(deps.db, returned, ctx.sessionID, deps.federationDb, undefined, ctx.messageID);  // CP-029.07; CP-stm-078 carrier
+        return JSON.stringify(withSemanticUnavailable(result, deps.embeddingProvider));
       } catch (e: unknown) {
         samsDebug.warn('tools', 'sams_search failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
@@ -909,7 +987,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     execute: async (args, ctx) => {
       try {
         const result = getState(deps.db, args as unknown as GetStateInput, deps.federationDb);  // CP-029.04
-        logMode3Retrievals(deps.db, result.entries, ctx.sessionID, deps.federationDb);  // CP-029.07
+        logMode3Retrievals(deps.db, result.entries, ctx.sessionID, deps.federationDb, undefined, ctx.messageID);  // CP-029.07; CP-stm-078 carrier
         // CP-044: Record transitions in request order (agent-directed access only)
         // CP-070 B-04f: federationDb is threaded so both the cached predecessor and the current
         // endpoint can be resolved exactly across local and active federation projects.
@@ -951,7 +1029,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           deps.federationDb,
           deps.resolvedConfig,  // CP-050 (1e): file_search_max_results authority
         );
-        return JSON.stringify(withSemanticUnavailable(result));
+        return JSON.stringify(withSemanticUnavailable(result, deps.embeddingProvider));
       } catch (e: unknown) {
         samsDebug.warn('tools', 'file_search failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
@@ -1085,13 +1163,13 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
 
         // CP-037: Notice when session_id given but no indexed content found
         if (params.session_id && results.length === 0) {
-          return JSON.stringify(annotateStale(deps.sessionPipeline, {
+          return JSON.stringify(annotateStale(deps.sessionPipeline, withSemanticUnavailable({
             results: [],
             notice: `No indexed content found for session ${params.session_id}. The session may exist but its content has not been indexed yet.`,
-          }));
+          }, deps.embeddingProvider)));
         }
 
-        return JSON.stringify(annotateStale(deps.sessionPipeline, results));
+        return JSON.stringify(annotateStale(deps.sessionPipeline, withSemanticUnavailable(results, deps.embeddingProvider)));
       } catch (e: unknown) {
         samsDebug.warn('tools', 'session_search failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });

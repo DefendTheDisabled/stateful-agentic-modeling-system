@@ -65,9 +65,9 @@ import type { SamsConfig } from './config.js';
 import { createOpenCodeTools } from './tools.js';
 import { createWriteToolConfigHook } from './config-hook.js';
 import { installTemplates, logInstallResults, resolveOpenCodeConfigDir } from './installer.js';
-import { indexSessionPart, processSessionBatch, reconcileMissingSessionMessages, resolveOpenCodeProjectId, resolveOpenCodeDbPath, getLatestUserAgent } from '../session/index.js';
+import { indexSessionPart, processSessionBatch, reconcileMissingSessionMessages, resolveOpenCodeProjectId, resolveOpenCodeDbPath, getLatestUserAgent, getSessionParentStatus } from '../session/index.js';
 import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/indexer.js';
-import { backfillStateEntryEmbeddings } from '../lifecycle/state-entry-backfill.js';
+import { backfillStateEntryEmbeddings, reconcileStateEntryEmbeddingStatus } from '../lifecycle/state-entry-backfill.js';
 import { createLivenessState, probeSessionPipeline } from './liveness.js';
 import type { SessionPipelineState } from './liveness.js';
 import {
@@ -89,11 +89,11 @@ export interface SAMSPluginState {
   projectPath: string;
   /** Project database path */
   dbPath: string;
-  /** Write/internal connection */
+  /** Governed connection shared by SAMS tools, internal work and validated agent writes */
   db: Database | null;
-  /** Read-only connection for sams_sql read mode */
+  /** Project read-only connection for sams_sql read mode; also loads sqlite-vec */
   readDb: Database | null;
-  /** Internal connection for extension loading */
+  /** Internal vec0-schema connection, never used for agent SQL; not the only native loader */
   internalDb: Database | null;
   /** Federation database */
   federationDb: Database | null;
@@ -649,6 +649,9 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     const stateBackfillEmbed = backgroundEmbeddingProvider;
     setTimeout(async () => {
       try {
+        // CP-stm-080 Part C: the drain claims only 'pending' rows, so a row claiming 'complete'
+        // with no physical vector is re-queued here, immediately before it. Never throws.
+        reconcileStateEntryEmbeddingStatus(stateBackfillDb, 'startup');
         let totalEmbedded = 0;
         let batchCount = 0;
         const BATCH_SIZE = EMBEDDING_BATCH_SIZE;
@@ -1088,6 +1091,50 @@ export function resolveSystemInstructions(
 }
 
 /**
+ * CP-stm-077: record OpenCode's native-compaction completion and saved-history removal
+ * events into the session-keyed pending-signal map. Synchronous by design: the plugin's
+ * event hook calls it before any await, so the signal is recorded before the host's
+ * publication returns. Returns true when the event was one of these signals (the caller
+ * then stops); every other event family (session.created, message.part.updated, …) falls
+ * through to its existing handler. No selection, context creation or DB write happens here.
+ */
+export function recordHostSignal(
+  state: Pick<SAMSPluginState, 'resolvedConfig' | 'sessionManager'>,
+  event: { type?: string; properties?: { sessionID?: string } } | undefined,
+): boolean {
+  if (!state.resolvedConfig.hook_enabled) return false;
+  const type = event?.type;
+  if (type !== 'session.compacted' && type !== 'message.removed' && type !== 'message.part.removed') {
+    return false;
+  }
+  const sessionId = event?.properties?.sessionID;
+  if (!sessionId) return true;
+  if (type === 'session.compacted') {
+    state.sessionManager.markCompactionCompleted(sessionId);
+    samsDebug.info('plugin', 'Native compaction completed — fresh selection due at next ordinary transform', { sessionId });
+  } else {
+    state.sessionManager.markHistoryRemoval(sessionId);
+    samsDebug.debug('plugin', 'Saved-history removal — undo sync due at next ordinary transform', { sessionId, type });
+  }
+  return true;
+}
+
+/**
+ * CP-stm-077: `experimental.session.compacting` marks only the native summarizing request.
+ * Fresh selection waits for `session.compacted`; a stopped or failed summary publishes none.
+ */
+export function recordCompactionRequest(
+  state: Pick<SAMSPluginState, 'resolvedConfig' | 'sessionManager'>,
+  input: { sessionID?: string } | undefined,
+): void {
+  if (!state.resolvedConfig.hook_enabled) return;
+  const sessionId = input?.sessionID;
+  if (!sessionId) return;
+  state.sessionManager.markCompactionRequest(sessionId);
+  samsDebug.info('plugin', 'Native compaction starting — next transform is the summarizing request', { sessionId });
+}
+
+/**
  * Run the production system.transform behavior shared by modern and legacy
  * registrations. Returns true only when an instruction block was pushed.
  *
@@ -1138,11 +1185,18 @@ function computeSystemInstructions(
     if (latest) { agentName = latest; identified = true; }
   }
 
-  // Tree-node subagent signal for layer classification (unchanged from prior behavior).
+  // CP-stm-079 C-B3: tree first; cold classification uses OpenCode's authoritative parent.
   let sessionIsSubagent: boolean | undefined;
   if (sessionID) {
     const node = state.sessionManager.getSessionTree().get(sessionID);
     if (node) { sessionIsSubagent = node.parentSessionId != null; }
+    else {
+      const parentStatus = getSessionParentStatus(state.sessionDb, sessionID);
+      if (parentStatus === 'child') sessionIsSubagent = true;
+      else if (parentStatus === 'root') sessionIsSubagent = false;
+      else if (state.sessionManager.isSubagentSession(sessionID, state.db ?? undefined)) sessionIsSubagent = true;
+      // Unknown with no positive mirror stays undefined: the existing name heuristic.
+    }
   }
 
   // CP-051 DD-2: fail-closed for an UNIDENTIFIED subagent (tree + sessions.parent_session_id
@@ -1525,9 +1579,31 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
       }
     },
 
+    // CP-stm-078 §4.2: on a host with stored notices (output.notices present, H10), supply the
+    // session's start block at the admission of its first real user message. No-op elsewhere.
+    'chat.message': async (input: any, output: any) => {
+      if (state.messageHandler) {
+        await state.messageHandler.handleChatMessage(input, output);
+      }
+    },
+
+    // CP-stm-078 §4.6: copy the delivery records the forked history carries; awaited by OpenCode.
+    'experimental.session.forked': async (input: any) => {
+      if (state.messageHandler) {
+        await state.messageHandler.handleSessionForked(input);
+      }
+    },
+
     event: async (input: { event: any }) => {
       if (!state.resolvedConfig.hook_enabled) return;
       const event = input?.event;
+
+      // ─── CP-stm-077: native compaction completed / saved history removed ────
+      // Recorded synchronously (before any await) into the session-keyed pending-signal map,
+      // whether or not a SessionContext exists; the next transform for that session acts on
+      // them behind its gates. No selection or DB write happens here.
+      if (recordHostSignal(state, event)) return;
+
       if (event?.type === 'session.created') {
         // CP-022.07: session ID is at event.properties.info.id, not event.session_id
         const sessionId = event?.properties?.info?.id;
@@ -1608,17 +1684,10 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
       }
     },
 
-    // CP-035: Compaction detection hook — sets flag for next messages.transform call
+    // CP-stm-077: pre-compaction hook marks ONLY the summarizing request. Fresh selection
+    // waits for session.compacted (completion); a stopped or failed summary publishes none.
     'experimental.session.compacting': async (input: { sessionID: string }) => {
-      if (!state.resolvedConfig.hook_enabled) return;
-      const sessionId = input?.sessionID;
-      if (sessionId) {
-        const context = state.sessionManager.getSession(sessionId);
-        if (context) {
-          context.compaction_pending = true;
-          samsDebug.info('plugin', 'Compaction detected via hook — flagged for re-injection', { sessionId });
-        }
-      }
+      recordCompactionRequest(state, input);
     },
 
     'tool.execute.after': async (input: any, output: any) => {

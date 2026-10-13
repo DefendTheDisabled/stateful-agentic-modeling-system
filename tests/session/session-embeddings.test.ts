@@ -31,6 +31,7 @@ import {
   JAN_15_10AM,
   JAN_16_14PM,
   JAN_17_09AM,
+  JAN_18_11AM,
   MIN,
 } from './session-test-helpers.js';
 
@@ -1087,6 +1088,128 @@ describe('CP-059: realtime user indexing and reconciliation', () => {
 });
 
 // ─── cleanupOrphanedEmbeddings ─────────────────────────────────
+
+// ─── CP-stm-078 §4.9: stored notices are not indexed as conversation ─────
+
+describe('stored notices are not indexed (CP-stm-078 §4.9)', () => {
+  let sessionDb: Database;
+  let samsDb: Database;
+
+  // S2 seed: msg_005 user (+0), msg_006 assistant (+5), msg_007 user (+10).
+  // A notice placed at +7 sits between them: positions 005=0, 006=1, notice=2, 007=3.
+  const NOTICE_TIME = JAN_16_14PM + 7 * MIN;
+  const NOTICE_TEXT = 'ICM notice body zebracrossing';
+  const SYNTH_TEXT = 'Task return body quillfeather';
+
+  function insertNotice(
+    db: Database,
+    id: string,
+    sessionId: string,
+    time: number,
+    notice: { producer: string; key: string; kind: 'event' | 'context' },
+    text: string,
+  ): void {
+    db.prepare(
+      'INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)'
+    ).run(id, sessionId, time, time, JSON.stringify({ role: 'user', agent: 'build', notice }));
+    insertPart(db, `part_${id}`, id, sessionId, time, {
+      type: 'text',
+      synthetic: true,
+      text: `<notice producer="${notice.producer}">\n${text}\n</notice>`,
+    });
+  }
+
+  /** Control: an ordinary synthetic user message (a Task return) — no marker. */
+  function insertSyntheticUser(db: Database, id: string, sessionId: string, time: number, text: string): void {
+    insertMessage(db, id, sessionId, 'user', time);
+    insertPart(db, `part_${id}`, id, sessionId, time, { type: 'text', synthetic: true, text });
+  }
+
+  function ftsHits(term: string): number {
+    return samsDb.query<{ cnt: number }, [string]>(
+      'SELECT COUNT(*) AS cnt FROM session_content_fts WHERE content LIKE ?'
+    ).get(`%${term}%`)!.cnt;
+  }
+
+  function previewAt(sessionId: string, messageIndex: number): string | null {
+    return samsDb.query<{ content_preview: string }, [string, number]>(
+      'SELECT content_preview FROM session_message_embeddings WHERE session_id = ? AND message_index = ? AND chunk_index = 0'
+    ).get(sessionId, messageIndex)?.content_preview ?? null;
+  }
+
+  beforeEach(() => {
+    sessionDb = createOpenCodeTestDb();
+    seedOpenCodeData(sessionDb);
+    insertNotice(sessionDb, 'msg_notice_icm', SESSION_IDS.S2, NOTICE_TIME,
+      { producer: 'icm', key: 'icm-1', kind: 'event' }, NOTICE_TEXT);
+    const sams = createTestDb();
+    samsDb = sams.db;
+    seedProjectMeta(samsDb);
+    ensureSessionFTS(samsDb);
+  });
+
+  afterEach(() => {
+    sessionDb.close();
+    cleanupDb(samsDb);
+  });
+
+  test('batch: a notice is skipped, later positions keep the notice in the count, an unmarked synthetic message is indexed', async () => {
+    insertSyntheticUser(sessionDb, 'msg_synth', SESSION_IDS.S2, JAN_16_14PM + 12 * MIN, SYNTH_TEXT);
+    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false });
+
+    expect(ftsHits('zebracrossing')).toBe(0);
+    expect(previewAt(SESSION_IDS.S2, 2)).toBeNull();
+    expect(previewAt(SESSION_IDS.S2, 3)).toContain('That fixed it');
+    expect(ftsHits('quillfeather')).toBe(1);
+    expect(previewAt(SESSION_IDS.S2, 4)).toContain('quillfeather');
+  });
+
+  test('batch: the cursor advances past a notice that is the newest record', async () => {
+    const lastTime = JAN_18_11AM + 30 * MIN;
+    insertNotice(sessionDb, 'msg_notice_sams', SESSION_IDS.S4, lastTime,
+      { producer: 'sams', key: 'start:1:a', kind: 'context' }, '<sams:state>block</sams:state>');
+    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false });
+
+    const cursor = samsDb.query<{ value: string }, [string]>(
+      'SELECT value FROM project_meta WHERE key = ?'
+    ).get('session_embedding_cursor');
+    expect(Number(cursor?.value)).toBe(lastTime);
+    expect(ftsHits('sams:state')).toBe(0);
+  });
+
+  test('real-time: a notice part event indexes nothing; the same event for an unmarked synthetic message indexes it', async () => {
+    const skipped = await indexSessionPart({
+      sessionDb, samsDb, embeddingProvider: null, vecAvailable: false,
+      part: { id: 'part_msg_notice_icm', sessionID: SESSION_IDS.S2, messageID: 'msg_notice_icm', type: 'text', text: NOTICE_TEXT },
+    });
+    expect(skipped).toBe(0);
+    expect(countEmbeddings(samsDb, SESSION_IDS.S2)).toBe(0);
+
+    insertSyntheticUser(sessionDb, 'msg_synth_rt', SESSION_IDS.S2, JAN_16_14PM + 12 * MIN, SYNTH_TEXT);
+    const indexed = await indexSessionPart({
+      sessionDb, samsDb, embeddingProvider: null, vecAvailable: false,
+      part: { id: 'part_msg_synth_rt', sessionID: SESSION_IDS.S2, messageID: 'msg_synth_rt', type: 'text', text: SYNTH_TEXT },
+    });
+    expect(indexed).toBeGreaterThan(0);
+    expect(previewAt(SESSION_IDS.S2, 4)).toContain('quillfeather');
+  });
+
+  test('reconciliation: a notice is never a candidate; the messages around it keep their positions', async () => {
+    insertSyntheticUser(sessionDb, 'msg_synth_rc', SESSION_IDS.S2, JAN_16_14PM + 12 * MIN, SYNTH_TEXT);
+    const result = await reconcileMissingSessionMessages({
+      sessionDb, samsDb, embeddingProvider: null, vecAvailable: false,
+      projectId: PROJECT_IDS.MAIN, sessionId: SESSION_IDS.S2, batchSize: 50,
+    });
+
+    // Candidates: 005, 007 and the synthetic message. 006's seeded assistant part has no
+    // time.end, so it is not a candidate; the notice would make this 4 if it were one.
+    expect(result.scanned).toBe(3);
+    expect(ftsHits('zebracrossing')).toBe(0);
+    expect(previewAt(SESSION_IDS.S2, 2)).toBeNull();
+    expect(previewAt(SESSION_IDS.S2, 3)).toContain('That fixed it');
+    expect(previewAt(SESSION_IDS.S2, 4)).toContain('quillfeather');
+  });
+});
 
 describe('cleanupOrphanedEmbeddings', () => {
   let sessionDb: Database;

@@ -338,6 +338,8 @@ export type EmbeddingDevice = 'auto' | 'webgpu' | 'cuda' | 'dml' | 'cpu';
  * All methods are async — model inference returns Promise (HM-01-007).
  */
 export interface EmbeddingProvider {
+  /** CP-stm-079: local composition refusal; no realm mirror or health ownership. */
+  readonly localUnavailable?: { readonly reason: 'broker_composition_refused'; readonly detail: 'realm_composition_conflict' };
   /** Embed document text for indexing (prefix: search_document:) */
   embedDocument(text: string): Promise<Float32Array | null>;
   /** Embed query text for retrieval (prefix: search_query:) */
@@ -527,8 +529,6 @@ export interface SessionContext {
   recent_term_windows: Map<number, string[]>;
   /** Recent turns for turn-scoped stimulus detection (§6.11.1, CP-016) */
   recentTurns: Turn[];
-  /** Message array fingerprint for undo detection (§6.11.7) */
-  lastMessageFingerprint: { count: number; lastId: string } | null;
   /** Last critical entry check timestamp */
   last_critical_check_at: string | null;
   /** Running count of messages.transform calls for this session (turn number) */
@@ -541,16 +541,56 @@ export interface SessionContext {
   isResumed?: boolean;
   /** CP-035: Cached Mode 1 injection markdown for ephemeral replay on normal turns */
   cachedInjectionMarkdown?: string | null;
-  /** CP-035: Flag set by experimental.session.compacting hook — triggers full re-injection */
-  compaction_pending?: boolean;
-  /** CP-035: Previous message count for count-based compaction detection fallback */
-  previousMessageCount?: number;
+  // CP-stm-077: compaction/undo signals live in SessionManager's pending-signal map
+  // (set from OpenCode's events), not on the context; the count/fingerprint detector
+  // fields (compaction_pending, previousMessageCount, lastMessageFingerprint) are removed.
   /** CP-061: last dynamically observed lifecycle-authority state */
   samsLifecycleAdopted?: boolean;
   /** CP-061: session-once maintenance/backup orchestration already ran */
   samsSessionStartupCompleted?: boolean;
   /** CP-061: stale persistent injection awareness was cleared for the current lifecycle boundary */
   samsAwarenessResetCompleted?: boolean;
+  /**
+   * CP-stm-078 §4.2: on a notice host, whether stored history holds the session's current start,
+   * the monitor's bound and the compaction epoch, cached for the life of the process. Null or
+   * absent means read stored history (and reconcile) again; cleared when SAMS supplies or stores
+   * a start and on CP-stm-077's removal and completion signals.
+   */
+  noticeHistory?: { present: boolean; boundMs: number | null; epochId: string } | null;
+  /**
+   * CP-stm-078: the start selection running for this session, if any. An admission and a
+   * preparation can overlap; the second caller awaits this one rather than selecting again.
+   */
+  startSelection?: Promise<{ key: string; text: string; selectionMs: number } | null> | null;
+  /**
+   * CP-stm-078: the history generation `startSelection` began under. A caller shares a running
+   * selection only at the same generation; one overtaken by a removal or completed compaction
+   * finishes as obsolete (delivering nothing), and a caller that still finds a start due selects anew.
+   */
+  startSelectionGeneration?: number | null;
+  /**
+   * CP-stm-078: the session's pending start — selected (supplied at an admission through H10, or
+   * offered to the writer through H2) and not yet seen in stored history. While set, SAMS selects
+   * no other start: a later admission supplies it again and a preparation stores it under its own
+   * key, so OpenCode keeps at most one copy. Cleared when its key is found in stored history, when
+   * the writer answers "stored"/"existing", and on an undo (removal) signal. Process memory only:
+   * after a restart an unsaved attempt's rows simply stay unheld.
+   */
+  pendingStart?: { key: string; text: string; selectionMs: number } | null;
+  /**
+   * CP-stm-078 (review R4): the start whose write SAMS has requested from OpenCode's writer (H2)
+   * and whose answer it has not yet handled. A requested write cannot be withdrawn, and a removal
+   * recorded meanwhile does not say whether that start will be saved, so while it is set it is the
+   * only start SAMS supplies (an admission supplies the same key again: OpenCode keeps one copy)
+   * and no second write is requested. After it settles, the next opportunity reads stored history
+   * before deciding a start is due.
+   */
+  startWrite?: { key: string; text: string; selectionMs: number } | null;
+  /**
+   * CP-stm-078: session-once maintenance, started by whichever hook first contacts the session.
+   * Every other hook awaits it before selecting, so maintenance always precedes the first selection.
+   */
+  samsStartupMaintenance?: Promise<void> | null;
 }
 
 /** Session node in the session tree (§2.7) */
@@ -579,6 +619,8 @@ export interface InjectionEntry {
   canonical_hash?: string;
   /** FIX-V3: 'initial' for first injection, 'reintroduction' for REFERENCE/DELTA re-injections */
   injection_type?: 'initial' | 'reintroduction';
+  /** CP-stm-078 §4.3: revision of the stored entry (body text, status, validity) at selection */
+  observed_revision?: string;
 }
 
 /** Result of the injection pipeline (§6.5) */
@@ -702,6 +744,12 @@ export interface SearchResult {
 }
 
 export interface ScoringBreakdown {
+  /** True cosine for vector-arm candidates only; null means not measured. */
+  semantic_similarity: number | null;
+  /** Keyword admission: the entry is in the FTS5 keyword candidate list (not rank credit). */
+  keyword_match: boolean;
+  /** A non-empty declared trigger phrase occurred in the raw query. */
+  trigger_match: boolean;
   fts_contribution: number;
   vector_contribution: number;
   importance_score_contribution: number;
@@ -715,7 +763,6 @@ export interface ScoringBreakdown {
   final_score: number;
 }
 
-/** sams_search output (CP-012: query_expanded absent in query-omitted mode) */
 // ─── CP-062 embedding availability and degradation (§6.12, §6.13, §7.4) ─────
 
 /**
@@ -804,7 +851,7 @@ export type EmbeddingUnavailableReason =
  * `broker_may_recover` is CP-063 B3's third class, and it exists because the
  * *ending statement* is genuinely a third one: neither "replace this process"
  * nor "if the operation settles", but "when the separate embedding service
- * serves again". Reusing `may_self_clear` would have carried its frozen text's
+ * serves again". Reusing `may_self_clear` would have carried the toast's
  * false cause clause into a broker outage. D-7's composition-refusal reason
  * reuses `replace_realm` because replacing this host process is its truthful
  * ending condition.
@@ -821,7 +868,7 @@ export type EmbeddingRecoveryClass =
  * The prior form was `reason === 'terminal_device_loss' ? 'replace_realm' :
  * 'may_self_clear'`, in which *every* future reason silently became
  * `may_self_clear` — and therefore silently acquired the "may clear on its own
- * if the operation settles" instruction text. §7.2b requires replacing that
+ * if the operation settles" toast. §7.2b requires replacing that
  * binary conditional *"so a new reason cannot silently fall through to
  * `may_self_clear`"*.
  *
@@ -829,7 +876,7 @@ export type EmbeddingRecoveryClass =
  * to {@link EmbeddingUnavailableReason} without adding its case here is a
  * **compile error**, not a runtime surprise. The unreachable return is the
  * conservative class rather than a throw — this function is on the
- * system-instruction display path, where throwing would convert a degraded
+ * toast display path, where throwing would convert a degraded
  * condition into a broken turn, and `replace_realm` is the only class that
  * promises no self-recovery it cannot deliver.
  */
@@ -885,11 +932,10 @@ export interface SemanticUnavailableInfo {
   scope: 'local_project';
 }
 
+/** sams_search output; scoring breakdowns occur only on local query-mode rows. */
 export interface SearchOutput {
   results: SearchResult[];
   total_matches: number;
-  /** Present only when query is provided (search mode) */
-  query_expanded?: string;
   /**
    * CP-062 §6.13 — present only while the local realm's semantic capability is
    * unavailable. Optional, so every existing construction site stays valid.
