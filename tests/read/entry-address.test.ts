@@ -32,6 +32,16 @@ test('[PRESERVE T-A1] exact stored legacy ID and UUID forms stay retrievable', (
   const id = seed(db, 1); seed(db, 2, { entry_id: 'legacy:2' });
   expect(fetch(id).entry_id).toBe(id); expect(fetch('legacy:2').entry_id).toBe('legacy:2');
 });
+test('[PRESERVE G5 C-7] zero and unsafe numeric aliases are malformed rather than rounded or routed', () => {
+  const id = seed(db, 1);
+  for (const request of ['own-name:0', 'own-name:9007199254740992', 'foreign:0']) expect(fetch(request).error).toContain('Malformed entry ID');
+  expect(fetch('own-name:9007199254740991').error).toContain('Entry not found');
+  expect(fetch('own-name:1').entry_id).toBe(id);
+});
+test('[PRESERVE G5 C-7] current rows have no replacement-pointer keys', () => {
+  const keys = Object.keys(fetch(seed(db, 1)));
+  for (const key of ['superseded_by', 'superseded_via', 'current_successor']) expect(keys).not.toContain(key);
+});
 test('[CHANGE T-A1] retired retrieval returns not-found without exposing the quarantined body', () => {
   seed(db, 1, { type: 'context_consolidated' });
   expect(fetch('own-name:1')).toBeDefined();
@@ -141,6 +151,16 @@ test('[CHANGE T-A2] lineage without merge_sources is not a merge even at high ge
   expect(fetch(source).superseded_by).toBeNull();
   const error = JSON.parse(await tools(db).sams_update.execute({ entry_id: source, version: 1, title: 'No' }, ctx));
   expect(error.superseded_by).toBeNull(); expect(error.error).toContain('No usable replacement pointer');
+});
+for (const active of [true, false]) test(`[PRESERVE G5 C-7] a newer retired merge target ${active ? 'cannot mask an active target' : 'cannot become a replacement'}`, () => {
+  const source = seed(db, 1, { invalid_at: '2026-01-01' });
+  let current: string | null = null;
+  if (active) current = seed(db, 2, { metadata: JSON.stringify({ merge_sources: [source] }) });
+  const retired = seed(db, 3, { type: 'context_consolidated', metadata: JSON.stringify({ merge_sources: [source] }) });
+  for (const target of [current, retired]) if (target !== null) {
+    db.run("INSERT INTO state_lineage(synthesized_state_entry_id,source_state_entry_id,contribution_type) VALUES (?,?,'primary')", [body(db, target).id, body(db, source).id]);
+  }
+  expect(fetch(source)).toMatchObject({ superseded_by: current, superseded_via: active ? 'merge' : null, current_successor: current });
 });
 test('[CHANGE T-A2] remote merge pointer follows a later supersession and both write refusals agree', async () => {
   const fed = federationFixture(); const remote = fed.project('other', OTHER);

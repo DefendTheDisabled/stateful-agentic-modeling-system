@@ -365,6 +365,7 @@ export async function updateEntry(
     if (input.compact_summary !== undefined) {
       const reason = compactSummaryRejectionReason(input.compact_summary, newContentLength);
       if (reason) warnings.push(`compact_summary not stored: ${reason} Content was updated; the short content is its own summary.`);
+      else warnings.push('compact_summary not stored: the entry is short enough to be its own summary.');
     }
   } else if (contentChanged && newEstTokens > COMPACT_SUMMARY_PASSTHROUGH_TOKENS) {
     const validSummary = validateCompactSummary(input.compact_summary, newContentLength);
@@ -621,6 +622,18 @@ export async function updateEntry(
 
 // ─── sams_supersede ─────────────────────────────────────────
 
+/** Refuse unusable inherited metadata before a supersede can commit; never silently discard it. */
+function decodeSupersedeArray(value: string | null, field: 'tags' | 'triggers'): string[] | null {
+  if (value === null) return null;
+  let parsed: unknown;
+  try { parsed = JSON.parse(value); }
+  catch { throw new ValidationError(`Stored ${field} is not valid JSON; supply ${field} explicitly to supersede this entry`, field); }
+  if (!Array.isArray(parsed) || parsed.some(item => typeof item !== 'string')) {
+    throw new ValidationError(`Stored ${field} is not an array of strings; supply ${field} explicitly to supersede this entry`, field);
+  }
+  return parsed;
+}
+
 /**
  * Create a new entry that explicitly supersedes an existing one (§4.1).
  * CP-017: Supports cross-project writes via target_project parameter.
@@ -685,6 +698,9 @@ export async function supersedeEntry(
   const title = input.title ?? oldEntry.title ?? deriveTitle(input.new_content);
   const tags = input.tags !== undefined ? JSON.stringify(input.tags) : oldEntry.tags;
   const triggers = input.triggers !== undefined ? JSON.stringify(input.triggers) : oldEntry.triggers;
+  // These selected values also feed the result. Validate now, not after COMMIT/notification.
+  const reportedTags = decodeSupersedeArray(tags, 'tags');
+  const reportedTriggers = decodeSupersedeArray(triggers, 'triggers');
   const validAt = input.valid_at ?? null;
   const confidence = input.confidence ?? oldEntry.confidence;
   const confidenceSource = input.confidence_source ?? oldEntry.confidence_source;
@@ -902,8 +918,8 @@ export async function supersedeEntry(
       successor_metadata: {
         title: { value: title, source: input.title !== undefined ? 'explicit' : oldEntry.title !== null ? 'inherited' : 'default' },
         section: { value: section, source: input.section !== undefined ? 'explicit' : 'inherited' },
-        tags: { value: tags === null ? null : JSON.parse(tags), source: input.tags !== undefined ? 'explicit' : 'inherited' },
-        triggers: { value: triggers === null ? null : JSON.parse(triggers), source: input.triggers !== undefined ? 'explicit' : 'inherited' },
+        tags: { value: reportedTags, source: input.tags !== undefined ? 'explicit' : 'inherited' },
+        triggers: { value: reportedTriggers, source: input.triggers !== undefined ? 'explicit' : 'inherited' },
         subject_type: { value: subjectType, source: input.subject_type !== undefined ? 'explicit' : 'inherited' },
         subject_id: { value: subjectId, source: input.subject_id !== undefined ? 'explicit' : 'inherited' },
         confidence: { value: confidence, source: input.confidence !== undefined ? 'explicit' : 'inherited' },

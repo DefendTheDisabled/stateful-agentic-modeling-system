@@ -2242,7 +2242,10 @@ function buildMaintenanceSideEffects(
 
 /** SQLite execution faults are business errors; programming/operational faults still propagate. */
 function sqliteExecutionMessage(error: unknown): string {
-  if (!(error instanceof Error) || error.name !== 'SQLiteError') throw error;
+  // Bun 1.3.14 reports a native bind-arity failure as plain Error, not SQLiteError.
+  // Match that exact driver message; unrelated application/operational errors still propagate.
+  if (!(error instanceof Error) || (error.name !== 'SQLiteError'
+    && !(error.name === 'Error' && /^SQLite query expected \d+ values, received \d+$/.test(error.message)))) throw error;
   return error.message;
 }
 
@@ -2638,8 +2641,9 @@ export function executeSamsSQL(
 
     if (mode === 'read') {
       if (!federationReadDb) throw new SqlSecurityError('Read-only federation connection is unavailable; federation writes are unaffected.', 'federation_read_unavailable');
+      let stmt: ReturnType<Database['prepare']> | undefined;
       try {
-        const stmt = federationReadDb.prepare(request.query);
+        stmt = federationReadDb.prepare(request.query);
         // CP-031.03: Use iterate() with early termination instead of all() + slice
         const startTime = performance.now();
         const iter = stmt.iterate(...params) as IterableIterator<Record<string, any>>;
@@ -2664,6 +2668,8 @@ export function executeSamsSQL(
         return { rows: results, columns, row_count: results.length, truncated: truncated || undefined };
       } catch (err) {
         throw new SqlExecutionError(`Federation query execution failed: ${sqliteExecutionMessage(err)}`);
+      } finally {
+        stmt?.finalize();
       }
     } else {
       // Write to federation DB (governed)
@@ -2729,8 +2735,9 @@ export function executeSamsSQL(
       } catch (error) { remoteDb.close(); throw error; }
     }
     // Layer 1+2: Execute on readonly connection
+    let stmt: ReturnType<Database['prepare']> | undefined;
     try {
-      const stmt = (remoteDb ?? readonlyDb).prepare(request.query);
+      stmt = (remoteDb ?? readonlyDb).prepare(request.query);
 
       // CP-031.03: Use iterate() with early termination instead of all() + slice
       const startTime = performance.now();
@@ -2767,7 +2774,8 @@ export function executeSamsSQL(
     } catch (err) {
       throw new SqlExecutionError(`Query execution failed: ${sqliteExecutionMessage(err)}`);
     } finally {
-      remoteDb?.close();
+      // Finalize even a partially consumed iterator before releasing the transient connection.
+      try { stmt?.finalize(); } finally { remoteDb?.close(); }
     }
   } else {
     // Write mode — execute on governed write connection

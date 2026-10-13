@@ -3,7 +3,7 @@ import { test, expect, beforeEach, afterEach } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../../src/write/tools.js';
 import { checkAUDN } from '../../src/write/audn.js';
-import { computeSHA256 } from '../../src/write/pipeline.js';
+import { computeSHA256, chooseCompactSummary, generateCompactSummary } from '../../src/write/pipeline.js';
 import { normalizeForHashing } from '../../src/injection/anti-feedback.js';
 import { recordVectorAttribution } from '../../src/core/schema.js';
 import { writeMigrationEntry } from '../../src/migration/migrator.js';
@@ -154,6 +154,24 @@ test('[CHANGE T-F1] creation and content-edit extract are unaltered prefixes pre
   await updateEntry(db, { entry_id: created.entry_id, version: 1, content: next }, null);
   extract = body(db,created.entry_id).compact_summary; expect(next.startsWith(extract)).toBe(true); expect(extract).toContain('v0.3.2');
 });
+test('[PRESERVE G5 S-5] exactly 200 UTF16 characters pass through while 201 await a summary', () => {
+  const content = 'x'.repeat(200), next = 'x'.repeat(201);
+  expect(chooseCompactSummary(content)).toEqual({ summary: content, source: 'content_passthrough', status: 'content_passthrough', warnings: undefined });
+  expect(chooseCompactSummary(next)).toMatchObject({ summary: next, source: 'extractive', status: 'pending' });
+});
+test('[PRESERVE G5 S-5] extracts cut only at a sentence boundary, not a filename dot', () => {
+  const first = Array.from({ length: 60 }, (_, n) => `a${n}`).join(' ') + '.';
+  const second = Array.from({ length: 60 }, (_, n) => n === 30 ? 'tools.ts' : `b${n}`).join(' ') + '.';
+  const content = `${first} ${second}`, extract = generateCompactSummary(content);
+  expect(extract).toBe(first); expect(content.charAt(extract.length)).toBe(' ');
+});
+test('[PRESERVE G5 S-5] punctuation-free and dotted-token-only content over 100 words retains the whole fallback', () => {
+  const plain = Array.from({ length: 150 }, (_, n) => `w${n}`).join(' ');
+  const dotted = Array.from({ length: 150 }, (_, n) => `file${n}.ts`).join(' ');
+  expect(plain.length).toBeGreaterThan(200); expect(dotted.length).toBeGreaterThan(200);
+  expect(generateCompactSummary(plain)).toBe(plain);
+  expect(generateCompactSummary(dotted)).toBe(dotted);
+});
 test('[CHANGE T-F1] MCP accepts creation compact_summary without acquiring wrapper-only behavior', async () => {
   const mcp = createMCPTools({ db,readDb:db,embeddingProvider:null }).find(tool => tool.name==='sams_write')!;
   expect((mcp.inputSchema as any).properties.compact_summary).toBeDefined();
@@ -167,6 +185,18 @@ for (const cosine of [0.8,0.95]) test(`[CHANGE T-B6] cosine ${cosine} suggests d
   expect(decision).toHaveProperty('similar_entries');
   expect(decision.action).toBe('MERGE_SUGGESTED'); expect(decision.similar_entries!.map(row=>row.entry_id)).toEqual([`${UUID}:4`,`${UUID}:3`,`${UUID}:2`]);
   expect(decision.similar_entries!.every(row=>row.arm==='cosine'&&row.compact_summary==='The previous faithful summary.'&&row.section==='Observations')).toBe(true);
+});
+for (const atBoundary of [true, false]) test(`[PRESERVE G5 S-5] cosine ${atBoundary ? 'exactly 0.75' : '0.74'} ${atBoundary ? 'is included' : 'is below admission'}`, () => {
+  const exactVector = (...head: number[]) => { const value = new Float32Array(768); value.set(head); return value; };
+  // Integer components give dot 3 / norm 4 = exactly .75, without vector(.75)'s rounding.
+  const id = seed(db, 1);
+  vectorFor(db, id, atBoundary ? exactVector(3, 2, 1, 1, 1) : exactVector(37, 33, 6, 2, 1, 1));
+  const decision = checkAUDN(db, longContent, 'nonmatching', exactVector(1), { type: 'observation', section: 'Observations' });
+  expect(decision.action).toBe(atBoundary ? 'MERGE_SUGGESTED' : 'CREATE');
+  if (atBoundary) {
+    expect(decision.similarity).toBe(0.75);
+    expect(decision.similar_entries!.map(row => [row.entry_id, row.similarity, row.arm])).toEqual([[id, 0.75, 'cosine']]);
+  }
 });
 for (const ratio of [0.7,0.97]) test(`[CHANGE T-B6] Jaccard ${ratio} suggests and exposes the active arm`, () => {
   const terms=Array.from({length:100},(_,n)=>`term${n}`); seed(db,1,{content:terms.slice(0,ratio*100).join(' ')});

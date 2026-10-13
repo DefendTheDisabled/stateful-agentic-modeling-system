@@ -2,6 +2,7 @@
 import { test, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { join } from 'node:path';
+import { renameSync } from 'node:fs';
 import { z } from 'zod';
 import { executeSamsSQL, executeMaintenanceSQL } from '../../src/read/tools.js';
 import { getMaintenanceCandidates } from '../../src/lifecycle/maintenance.js';
@@ -9,6 +10,7 @@ import { SystemInstructionHandler } from '../../src/plugin/system-instructions.j
 import { applyWriteToolRestrictions } from '../../src/plugin/config-hook.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { canonicalizeMigrationManifestV1 } from '../../src/write/migration-source.js';
+import { openFederationReadonly, openRegisteredReadDb, resolveRegisteredReadProject } from '../../src/core/federation.js';
 import { fixture, seed, body, snapshot, tools, ctx, meta, UUID, OTHER, federationFixture, provider, vectorFor } from '../fixtures/cp084.js';
 let db: Database;
 beforeEach(() => { db=fixture().db; });
@@ -50,11 +52,17 @@ test('[CHANGE T-C1] status counts physical vector holes, maintenance/cursors/fai
   meta(db,'session_counter','100'); meta(db,'last_maintenance_session_index','50');
   meta(db,'last_maintenance_result',JSON.stringify({tasks_run:['task'],tasks_skipped:['session_indexing_backfill'],budget_exceeded:true,duration_ms:201}));
   meta(db,'session_embedding_cursor','cursor'); meta(db,'session_reconciliation_cursor','reconcile');
+  db.run("INSERT INTO session_message_embeddings(session_id,message_index,chunk_index,role,content_hash,embedding_status) VALUES ('cp084-session',1,0,'user','failed-message','failed'),('cp084-session',2,0,'assistant','complete-message','complete')");
   const before=snapshot(db); const report=(await status({embeddingProvider:provider()})).projects[0];
   expect(report.state_entries.by_embedding_status).toEqual({complete:2,failed:1}); expect(report.state_entries.complete_without_vector).toBe(1);
   expect(report.maintenance.sessions_since).toBe(50); expect(report.maintenance.recorded_at).toMatch(/Z$/); expect(report.maintenance.duration_ms).toBe(201);
   expect(report.session_index.session_embedding_cursor).toBe('cursor'); expect(report.session_index.session_reconciliation_cursor).toBe('reconcile');
   expect(report.anomalies.join('\n')).toContain('lack a stored vector'); expect(report.anomalies.join('\n')).toContain('session_indexing_backfill'); expect(report.embedding_service.available).toBe(true);
+  expect(report.anomalies).toContain('50 sessions since last recorded maintenance');
+  expect(report.anomalies).toContain('1 current state-entry embeddings failed');
+  expect(report.anomalies).toContain('1 session-message embeddings failed');
+  expect(report.anomalies).toContain('Last maintenance run exceeded its budget');
+  expect(report.session_index.by_embedding_status).toEqual({ complete: 1, failed: 1 });
   expect(snapshot(db)).toBe(before);
 });
 test('[CHANGE T-C1] status recognizes recorded session-backfill skips and deferrals, not successful or lookalike task markers', async () => {
@@ -87,6 +95,8 @@ test('[CHANGE T-C1] status recognizes recorded session-backfill skips and deferr
 test('[CHANGE T-C1] unreadable vectors are unknown, null provider unknown, and local refusal overrides healthy realm', async () => {
   db.exec('DROP TABLE vec_state_entries');
   const missing=(await status()).projects[0]; expect(missing.state_entries.complete_without_vector).toBe('unknown'); expect(missing.embedding_service).toBe('unknown'); expect(missing.anomalies.join('\n')).toContain('Vector table unreadable');
+  expect(missing.maintenance).toBe('no record');
+  expect(missing.anomalies).toContain('No maintenance record (absence does not establish that maintenance never ran)');
   const refusal={...provider(),localUnavailable:{reason:'broker_composition_refused',detail:'realm_composition_conflict'}};
   const report=(await status({embeddingProvider:refusal})).projects[0];
   expect(report.embedding_service).toEqual({available:false,reason:'broker_composition_refused'}); expect(report.anomalies.join('\n')).toContain('Local embedding service unavailable');
@@ -96,7 +106,8 @@ test('[CHANGE T-C1] named projects isolate missing/ambiguous/inactive/identity f
   const readFed=new Database(join(fed.root,'.sams','federation.db'),{readonly:true});
   try {
     fed.fed.run("INSERT INTO projects(id,name,path,active) VALUES ('duplicate-id','duplicate','C:/missing',1),('inactive','inactive','C:/inactive',0)");
-    fed.fed.run("INSERT INTO cross_project_notifications(from_project_id,to_project_id,notification_type,content) VALUES (?,?,'info','not consumed')",[b.db.query<any, []>("SELECT value FROM project_meta WHERE key='project_uuid'").get().value,OTHER]);
+    fed.fed.run("INSERT INTO cross_project_notifications(from_project_id,to_project_id,notification_type,content,created_at) VALUES (?,?,'info','not consumed','2026-02-02 00:00:00')",[b.db.query<any, []>("SELECT value FROM project_meta WHERE key='project_uuid'").get().value,OTHER]);
+    fed.fed.run("INSERT INTO cross_project_notifications(from_project_id,to_project_id,notification_type,content,read,created_at,read_at) VALUES (?,?,'info','already read',1,'2026-01-01 00:00:00','2026-01-02 00:00:00')",[b.db.query<any, []>("SELECT value FROM project_meta WHERE key='project_uuid'").get().value,OTHER]);
     meta(a.db,'project_uuid','mismatched');
     const before=snapshot(fed.fed), remoteBefore=snapshot(a.db);
     const result=await status({federationDb:fed.fed,federationReadDb:readFed},['other','unknown','duplicate','inactive']);
@@ -104,7 +115,7 @@ test('[CHANGE T-C1] named projects isolate missing/ambiguous/inactive/identity f
     expect(result.projects[1].error).toContain('not found'); expect(result.projects[2].error).toContain('Ambiguous'); expect(result.projects[3].error).toContain('inactive');
     meta(a.db,'project_uuid',OTHER);
     const correct=(await status({federationDb:fed.fed,federationReadDb:readFed},['other'])).projects[0];
-    expect(correct.notifications.unread).toBe(1); expect(correct.notifications.oldest_unread_at).toMatch(/Z$/);
+    expect(correct.notifications.unread).toBe(1); expect(correct.notifications.oldest_unread_at).toBe('2026-02-02T00:00:00.000Z');
     expect(correct).not.toHaveProperty('embedding_service'); expect(snapshot(fed.fed)).toBe(before);
     meta(a.db,'project_uuid','mismatched'); // Restore only fixture setup to compare read-only effects.
     expect(snapshot(a.db)).toBe(remoteBefore);
@@ -116,6 +127,96 @@ test('[CHANGE T-C1] sams_status is registered and effective for a non-manager; s
   const permissions={...cfg.permission,...cfg.agent.associate.permission};
   expect(permissions.sams_status??permissions['*']).toBe('allow'); expect(permissions.sams_sql).toBe('deny');
   expect(JSON.parse(await registered.sams_status.execute({}, {...ctx,agent:'associate'})).projects).toHaveLength(1);
+});
+
+test('[PRESERVE G5 S-5] status distinguishes overdue boundaries, missing records and budget outcomes', async () => {
+  const noRecord = 'No maintenance record (absence does not establish that maintenance never ran)';
+  const cases = [
+    { last: '61', result: true, budget: false, since: 39, missing: false },
+    { last: '60', result: true, budget: false, since: 40, missing: false },
+    { last: '59', result: true, budget: false, since: 41, missing: false },
+    { last: '100', result: true, budget: true, since: 0, missing: false },
+    { last: '100', result: true, budget: false, since: 0, missing: false },
+    { last: '100', result: false, budget: false, since: null, missing: true },
+    { last: undefined, result: true, budget: false, since: null, missing: true },
+    { last: undefined, result: false, budget: false, since: null, missing: true },
+  ];
+  for (const row of cases) {
+    db.run("DELETE FROM project_meta WHERE key IN ('last_maintenance_session_index','last_maintenance_result')");
+    meta(db, 'session_counter', '100');
+    if (row.last !== undefined) meta(db, 'last_maintenance_session_index', row.last);
+    if (row.result) meta(db, 'last_maintenance_result', JSON.stringify({ tasks_run: [], tasks_skipped: [], budget_exceeded: row.budget, duration_ms: 1 }));
+    const before = snapshot(db), report = (await status()).projects[0];
+    expect(report.anomalies.filter((text: string) => text.includes('sessions since last recorded maintenance')))
+      .toEqual(row.since !== null && row.since >= 40 ? [`${row.since} sessions since last recorded maintenance`] : []);
+    expect(report.anomalies.includes(noRecord)).toBe(row.missing);
+    expect(report.anomalies.includes('Last maintenance run exceeded its budget')).toBe(row.budget);
+    if (row.missing) expect(report.maintenance).toBe('no record');
+    expect(snapshot(db)).toBe(before);
+  }
+});
+
+test('[PRESERVE G5 S-5] invalidated or retired failed states and nonfailed session rows do not invent failure anomalies', async () => {
+  seed(db, 1, { embedding_status: 'failed', invalid_at: '2026-01-01' });
+  seed(db, 2, { embedding_status: 'failed', type: 'context_consolidated' });
+  seed(db, 3, { embedding_status: 'pending' });
+  db.run("INSERT INTO session_message_embeddings(session_id,message_index,chunk_index,role,content_hash,embedding_status) VALUES ('cp084-session',1,0,'user','pending-message','pending'),('cp084-session',2,0,'assistant','complete-message','complete')");
+  const before = snapshot(db), report = (await status()).projects[0];
+  expect(report.state_entries.by_embedding_status).toEqual({ pending: 1 });
+  expect(report.session_index.by_embedding_status).toEqual({ complete: 1, pending: 1 });
+  expect(report.anomalies.filter((text: string) => text.includes('embeddings failed'))).toEqual([]);
+  expect(snapshot(db)).toBe(before);
+});
+
+test('[PRESERVE G5 S-5] named status closes the real transient handle without leaving a live statement', async () => {
+  const fed = federationFixture(), remote = fed.project('other', OTHER);
+  remote.db.close(); Bun.gc(true);
+  const rename = () => { renameSync(remote.dbPath, `${remote.dbPath}.moved`); renameSync(`${remote.dbPath}.moved`, remote.dbPath); };
+  if (process.platform === 'win32') expect(rename).not.toThrow();
+  const realClose = Database.prototype.close, closed: string[] = [], refused: string[] = [];
+  const probe = spyOn(Database.prototype, 'close').mockImplementation(function (this: Database) {
+    closed.push(this.filename);
+    try { return realClose.call(this, true); }
+    catch (error) { refused.push(`${this.filename}: ${String(error)}`); throw error; }
+  } as any);
+  try {
+    const result = await status({ federationDb: fed.fed }, ['other']);
+    expect(result.projects[0].error).toBeUndefined();
+    expect(closed.filter(path => path === remote.dbPath)).toHaveLength(1);
+    expect(refused).toEqual([]);
+    if (process.platform === 'win32') expect(rename).not.toThrow(); // No GC after status.
+  } finally { probe.mockRestore(); remote.db.close(); fed.close(); Bun.gc(true); }
+});
+
+test('[PRESERVE G5 S-5] registered read selectors exclude inactive UUIDs and names even when their databases exist', () => {
+  const fed = federationFixture();
+  const dormant = fed.project('dormant', '33333333-3333-4333-8333-333333333333');
+  const old = fed.project('twin-old', '44444444-4444-4444-8444-444444444444');
+  const current = fed.project('twin-new', '55555555-5555-4555-8555-555555555555');
+  try {
+    fed.fed.run('UPDATE projects SET active=0 WHERE id IN (?,?)', ['33333333-3333-4333-8333-333333333333', '44444444-4444-4444-8444-444444444444']);
+    fed.fed.run("UPDATE projects SET name='twin' WHERE id IN (?,?)", ['44444444-4444-4444-8444-444444444444', '55555555-5555-4555-8555-555555555555']);
+    expect(() => resolveRegisteredReadProject(fed.fed, '33333333-3333-4333-8333-333333333333')).toThrow('Registered project is inactive: 33333333-3333-4333-8333-333333333333');
+    expect(() => resolveRegisteredReadProject(fed.fed, 'dormant')).toThrow('Registered project not found: dormant');
+    expect(resolveRegisteredReadProject(fed.fed, 'twin').id).toBe('55555555-5555-4555-8555-555555555555');
+    fed.fed.run('INSERT INTO projects(id,name,path) VALUES (?,?,?)', ['66666666-6666-4666-8666-666666666666', 'ghost', join(fed.root, 'ghost-dir')]);
+    expect(() => resolveRegisteredReadProject(fed.fed, 'ghost')).toThrow('Project database not found: ghost');
+  } finally { dormant.db.close(); old.db.close(); current.db.close(); fed.close(); }
+});
+
+test('[PRESERVE G5 S-5] production federation and project read helpers remain natively read-only after query_only OFF', () => {
+  const fed = federationFixture(), remote = fed.project('other', OTHER);
+  const handles = [openFederationReadonly(fed.root), openRegisteredReadDb(resolveRegisteredReadProject(fed.fed, 'other'))];
+  try {
+    for (const [index, read] of handles.entries()) {
+      expect(read.query('PRAGMA query_only').get()).toEqual({ query_only: 1 });
+      read.exec('PRAGMA query_only=OFF');
+      expect(read.query('PRAGMA query_only').get()).toEqual({ query_only: 0 });
+      expect(() => read.exec(index === 0 ? "INSERT INTO project_groups(name) VALUES ('forbidden')" : "UPDATE project_meta SET value='forbidden' WHERE key='project_name'")).toThrow(/readonly/i);
+    }
+    expect(fed.fed.query('SELECT name FROM project_groups').all()).toEqual([]);
+    expect(remote.db.query("SELECT value FROM project_meta WHERE key='project_name'").get()).toEqual({ value: 'other' });
+  } finally { for (const read of handles) read.close(); remote.db.close(); fed.close(); }
 });
 
 test('[CHANGE T-F4] full pending counts exceed 50 while status lists ten and the held block lists fifty from one eligibility', async () => {
@@ -152,6 +253,22 @@ test('[CHANGE T-F4] failing class query reports its own error while other classe
   finally {query.mockRestore();}
 });
 
+test('[PRESERVE G5 S-5] curation includes generation three but excludes exactly two thousand tokens', async () => {
+  const gen2 = seed(db, 1, { estimated_tokens: 100, merge_generation: 2 });
+  const gen3 = seed(db, 2, { estimated_tokens: 100, merge_generation: 3 });
+  const gen4 = seed(db, 3, { estimated_tokens: 100, merge_generation: 4 });
+  const boundary = seed(db, 4, { estimated_tokens: 2000 });
+  const oversized = seed(db, 5, { estimated_tokens: 2001 });
+  const before = snapshot(db), report: any = await getMaintenanceCandidates(db);
+  expect(report.high_merge_generation.count).toBe(2);
+  expect(report.high_merge_generation.items.map((row: any) => row.entry_id)).toEqual([gen4, gen3]);
+  expect(report.oversized.count).toBe(1);
+  expect(report.oversized.items.map((row: any) => row.entry_id)).toEqual([oversized]);
+  expect(report.high_merge_generation.items.map((row: any) => row.entry_id)).not.toContain(gen2);
+  expect(report.oversized.items.map((row: any) => row.entry_id)).not.toContain(boundary);
+  expect(snapshot(db)).toBe(before);
+});
+
 test('[CHANGE T-C2] cross-project SQL reads physical vectors and closes transient handles on success and execution failure', () => {
   const fed=federationFixture();const remote=fed.project('other',OTHER);const id=seed(remote.db,1,{entry_id:`${OTHER}:1`});vectorFor(remote.db,id);
   const closes=spyOn(Database.prototype,'close');
@@ -178,7 +295,7 @@ test('[CHANGE T-C2] project selector is sampled once and a mismatched identity c
   } finally {remote.db.close();fed.close();}
 });
 test('[CHANGE T-D1] federation reads cannot mutate after query_only OFF and cannot change writable FK pragmas', () => {
-  const fed=federationFixture();const read=new Database(join(fed.root,'.sams','federation.db'),{readonly:true});read.exec('PRAGMA query_only=ON');
+  const fed=federationFixture();const read=openFederationReadonly(fed.root);
   try {
     const run=(query:string)=>executeSamsSQL(db,db,{target:'federation',query},undefined,fed.fed,read);
     expect(()=>run('PRAGMA user_version = 7')).toThrow('SQL error:');run('PRAGMA query_only = OFF');expect(()=>run('PRAGMA user_version = 7')).toThrow('SQL error:');
