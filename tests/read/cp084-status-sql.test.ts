@@ -57,6 +57,33 @@ test('[CHANGE T-C1] status counts physical vector holes, maintenance/cursors/fai
   expect(report.anomalies.join('\n')).toContain('lack a stored vector'); expect(report.anomalies.join('\n')).toContain('session_indexing_backfill'); expect(report.embedding_service.available).toBe(true);
   expect(snapshot(db)).toBe(before);
 });
+test('[CHANGE T-C1] status recognizes recorded session-backfill skips and deferrals, not successful or lookalike task markers', async () => {
+  meta(db,'session_counter','10'); meta(db,'last_maintenance_session_index','10');
+  const markers=[
+    'session_indexing_backfill:skipped_v2_suspected',
+    'session_indexing_backfill:skipped_no_project_id',
+    'session_indexing_backfill:deferred_state_queue',
+    'session_indexing_backfill:skipped_no_session_db',
+  ];
+  const cases=[
+    ...markers.flatMap(marker=>[
+      {tasks_run:[marker],tasks_skipped:[],expected:marker},
+      {tasks_run:[],tasks_skipped:[marker],expected:marker},
+    ]),
+    {tasks_run:[],tasks_skipped:['session_indexing_backfill'],expected:'Last maintenance run skipped session_indexing_backfill'},
+    {tasks_run:['session_indexing_backfill:10p/8f/4e/repair:2r/3s/2f'],tasks_skipped:[],expected:null},
+    {tasks_run:['embedding_backfill:skipped_v2_suspected','session_indexing_backfill:deferred_state_queue_done','session_indexing_backfill'],tasks_skipped:['session_orphan_cleanup'],expected:null},
+  ];
+  for (const row of cases) {
+    meta(db,'last_maintenance_result',JSON.stringify({tasks_run:row.tasks_run,tasks_skipped:row.tasks_skipped,budget_exceeded:false,duration_ms:1}));
+    const before=snapshot(db),report=(await status()).projects[0];
+    expect(report.maintenance.tasks_run).toEqual(row.tasks_run); expect(report.maintenance.tasks_skipped).toEqual(row.tasks_skipped);
+    const anomalies=report.anomalies.filter((item:string)=>item.includes('session_indexing_backfill'));
+    if (row.expected===null) expect(anomalies).toEqual([]);
+    else {expect(anomalies).toHaveLength(1);expect(anomalies[0]).toContain(row.expected);}
+    expect(snapshot(db)).toBe(before);
+  }
+});
 test('[CHANGE T-C1] unreadable vectors are unknown, null provider unknown, and local refusal overrides healthy realm', async () => {
   db.exec('DROP TABLE vec_state_entries');
   const missing=(await status()).projects[0]; expect(missing.state_entries.complete_without_vector).toBe('unknown'); expect(missing.embedding_service).toBe('unknown'); expect(missing.anomalies.join('\n')).toContain('Vector table unreadable');

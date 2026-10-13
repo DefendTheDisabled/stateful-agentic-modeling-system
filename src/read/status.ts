@@ -20,6 +20,13 @@ export interface StatusDeps {
 export type { StatusInput, ProjectStatusReport } from '../types.js';
 
 const active = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
+// Maintenance records these skip/deferral outcomes in tasks_run, not just tasks_skipped.
+const sessionBackfillSkipMarkers = new Set([
+  'session_indexing_backfill:skipped_v2_suspected',
+  'session_indexing_backfill:skipped_no_project_id',
+  'session_indexing_backfill:deferred_state_queue',
+  'session_indexing_backfill:skipped_no_session_db',
+]);
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const iso = (time: string | null | undefined): string | null => {
   if (!time) return null;
@@ -94,6 +101,11 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
         budget_exceeded: result.budget_exceeded, duration_ms: result.duration_ms };
       if (since !== null && since >= 2 * MAINTENANCE_INTERVAL) anomalies.push(`${since} sessions since last recorded maintenance`);
       if (result.tasks_skipped?.includes('session_indexing_backfill')) anomalies.push('Last maintenance run skipped session_indexing_backfill');
+      const skipMarkers = [
+        ...(Array.isArray(result.tasks_run) ? result.tasks_run : []),
+        ...(Array.isArray(result.tasks_skipped) ? result.tasks_skipped : []),
+      ].filter(task => sessionBackfillSkipMarkers.has(task));
+      if (skipMarkers.length) anomalies.push(`Last maintenance run skipped or deferred session_indexing_backfill: ${[...new Set(skipMarkers)].join(', ')}`);
       if (result.budget_exceeded) anomalies.push('Last maintenance run exceeded its budget');
     } catch (error) { maintenance = { error: message(error) }; }
   }
