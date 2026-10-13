@@ -7,6 +7,7 @@
 //   target WITHIN THE TOP D (nearest), the target may lie outside D; Stage-2 trigger compares eight kinds (pool N<10, pool
 //   N≥10, the other six classes) with strict-greater rules and one permitted tie; `candidates_complete` must be asserted
 //   before an absent trace record may mean "pool".
+// Edited by: Partner-GPT 2026-10-13T06:55-05:00 — P(a): neutral delivery repairs an outside-D target; neutral relative order repairs an inside-D target.
 //
 // Settled by the CP and the Principal's rulings (v0.3.14–16):
 //   - a call has a residual loss only if some eligible grade-2 entry lies outside the top D while an entry of lower grade is
@@ -16,8 +17,8 @@
 //     admission, preference, broad entry, score gap, erased form, unclassified; the neutral-preference order (type,
 //     confidence, status, dampening all 1.0) is an offline diagnostic over the current S1 trace with production ties, and
 //     never selects;
-//   - preference: "would be delivered" is evaluated at the judged depth D (the residual predicate's depth); the CP wording
-//     says delivered (production delivers N) — this N-vs-D reading is an inference and is REPORTED on every result;
+//   - preference: for an outside-D target, neutral preferences must deliver it within the judged depth D; for an inside-D
+//     target, they must place it above its competitor. The D reading was confirmed by the Principal (msg0236).
 //   - broad entry: the competitor is on BOTH query lists AND strictly longer than the call's P90, where P90 is the
 //     nearest-rank ceil(0.9·n) of stored estimated_tokens over active-type entries existing and valid at the call's as_of,
 //     before metadata filters (computed by the outer provider per call; `nearestRankP90` here is that arithmetic); null
@@ -77,7 +78,7 @@ export interface AttributionCall {
 export type LossClass = 'pool' | 'admission' | 'preference' | 'broad entry' | 'score gap' | 'erased form' | 'unclassified';
 export const LOSS_CLASSES: readonly LossClass[] = ['pool', 'admission', 'preference', 'broad entry', 'score gap', 'erased form', 'unclassified'];
 
-export const PREFERENCE_DEPTH_NOTE = 'preference "would be delivered" evaluated at the judged depth D (CP §4.7 says delivered; production delivers N) — N-vs-D is an inference, reported';
+export const PREFERENCE_DEPTH_NOTE = 'preference evaluated at the judged depth D (Principal-confirmed): an outside-D target must enter D; an inside-D target must outrank its competitor with neutral preferences';
 
 export interface AttributionResult {
   key: string;
@@ -191,11 +192,13 @@ export function attributeCall(call: AttributionCall): AttributionResult {
   }
   // 2. Admission — on a list but rejected by the matching rule.
   if (!tTrace.admitted) return result('admission', `${target} is on a list [${Object.keys(tTrace.sources).join(', ')}] but not admitted`);
-  // 3. Preference — neutral preferences would deliver it (rank ≤ D, see PREFERENCE_DEPTH_NOTE) or rank it above the competitor.
+  // 3. Preference repairs the specific loss: entry into D for an outside target,
+  // or relative order against the competitor for an already-delivered target.
   const order = call.neutral_order ?? neutralOrder(call.candidates);
   const nt = order.indexOf(target) + 1, nc = order.indexOf(competitor) + 1;
   if (nt === 0 || nc === 0) fail(`${call.key}: neutral order lacks ${nt === 0 ? target : competitor}`);
-  if (nt <= call.D || nt < nc) return result('preference', `neutral rank ${nt} (D = ${call.D}; competitor ${nc})`, nt, nc);
+  const preferenceRepairsLoss = tRank > call.D ? nt <= call.D : nt < nc;
+  if (preferenceRepairsLoss) return result('preference', `neutral rank ${nt} (D = ${call.D}; competitor ${nc}; target was ${tRank > call.D ? 'outside' : 'inside'} D)`, nt, nc);
   // 4. Broad entry — competitor on both query lists and strictly longer than P90.
   if (onBothQueryLists(cTrace) && cTrace.length > call.p90_tokens) return result('broad entry', `competitor on both query lists, length ${cTrace.length} > P90 ${call.p90_tokens}${cTrace.length_source === 'estimated' ? ' (estimated)' : ''}`, nt, nc);
   // 5. Score gap — target's best single-list rank better, yet the competitor is above it with neutral preferences.

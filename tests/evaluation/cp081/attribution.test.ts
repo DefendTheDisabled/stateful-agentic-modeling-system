@@ -3,6 +3,7 @@
 // Author: Associate-Fable 2026-10-12T07:51-05:00 — Phase 3 preparation coauthor for Partner-GPT (NOT the independent audit).
 // Edited by: Associate-Fable 2026-10-12 (fix 1) — F5 lexical ids with confusable numeric-vs-lexical fixtures; F6 quotes after
 //   opening punctuation; competitor within the top D (N25/D20 fixture); candidates_complete; v0.3.16 trigger tests A–E.
+// Edited by: Partner-GPT 2026-10-13T06:55-05:00 — P(a): discriminate inside-D preference repair from mere continued delivery.
 import { describe, expect, test } from 'bun:test';
 import { AttributionError, PREFERENCE_DEPTH_NOTE, attributeCall, compareEntryIds, containsForm, extractQueryForms, nearestRankP90, neutralOrder, stage2Decision, type AttributionCall, type AttributionResult, type CandidateTrace } from './attribution.js';
 import type { Grade } from './types.js';
@@ -118,6 +119,26 @@ describe('classes in CP order', () => {
     const r = attributeCall(base(cand(9, { neutral_score: 0.7 })));   // neutral: 1 (1.0), 9 (0.7), 2 (0.6) → rank 2 ≤ D
     expect(r).toMatchObject({ class: 'preference', neutral_rank_target: 2, neutral_rank_competitor: 3 });
     expect(r.notes[0]).toContain('judged depth D');
+  });
+  test('P(a): an inside-D target staying below its competitor is not a preference repair', () => {
+    const competitor = cand(1, { sources: { keyword: 2, meaning: 2 }, neutral_score: 1 / 62 + 1 / 42 });
+    const target = cand(9, { sources: { keyword: 1, meaning: 4 }, neutral_score: 1 / 61 + 1 / 44 });
+    const r = attributeCall(call({ N: 2, grades: [[1, 0], [9, 2]], order: [1, 9], candidates: [competitor, target] }));
+    expect(r).toMatchObject({ residual: true, target_rank: 2, competitor_rank: 1,
+      neutral_rank_target: 2, neutral_rank_competitor: 1, class: 'score gap' });
+  });
+  test('P(a): an inside-D target moving above its competitor is a genuine preference repair', () => {
+    const competitor = cand(1, { sources: { keyword: 2, meaning: 4 }, neutral_score: 1 / 62 + 1 / 44 });
+    const target = cand(9, { sources: { keyword: 4, meaning: 1 }, neutral_score: 1 / 64 + 1 / 41 });
+    const r = attributeCall(call({ N: 2, grades: [[1, 0], [9, 2]], order: [1, 9], candidates: [competitor, target] }));
+    expect(r).toMatchObject({ residual: true, target_rank: 2, competitor_rank: 1,
+      neutral_rank_target: 1, neutral_rank_competitor: 2, class: 'preference' });
+  });
+  test('P(a): an outside-D target outranking its competitor but still outside D is not delivered', () => {
+    const r = attributeCall(call({ N: 2, grades: [[1, 2], [2, 0], [10, 1], [9, 2]], order: [1, 2, 10, 9],
+      candidates: [cand(1), cand(2, { neutral_score: 0.05 }), cand(10, { neutral_score: 0.8 }), cand(9, { neutral_score: 0.1 })] }));
+    expect(r).toMatchObject({ residual: true, target_rank: 4, competitor_rank: 2,
+      neutral_rank_target: 3, neutral_rank_competitor: 4, class: 'unclassified' });
   });
   test('F5 confusable — equal score and date, D = 1, trigger-only candidates p:10 (grade 0) and p:2 (grade 2): lexical → unclassified; a numeric neutral order → preference', () => {
     const spec: CallSpec = { N: 1, grades: [[10, 0], [2, 2]], order: [10, 2], candidates: [cand(10, { sources: { trigger: null }, neutral_score: 0 }), cand(2, { sources: { trigger: null }, neutral_score: 0 })] };
