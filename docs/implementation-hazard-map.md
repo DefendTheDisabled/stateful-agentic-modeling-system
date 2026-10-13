@@ -1,6 +1,6 @@
 # SAMS v0.21.1 — Implementation Hazard Map
 Author: Principal-Partner 2026-03-13
-Edited by: Partner-Opus 2026-10-12T20:25-05:00 — CP-stm-081 C7: HM-03-013 remote row score 0.75 / (K_FTS + r); new HM-04-008 (entry-ID address routing) and HM-04-009 (superseded_by walk)
+Edited by: Partner-Opus 2026-10-13T06:31-05:00 — CP-stm-081 documentation audit: HM-03-011 adds the search path's guarded phase match (D3); HM-04-008 Why names the foreign-prefix wrong answer and the intended fallthrough (D1)
 
 ---
 
@@ -264,12 +264,12 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Why**: Laplace smoothing prevents zero-confidence entries from having zero activation (floor 0.025) and prevents certainty (cap 0.975). No exemptions anywhere — including activation scoring.
 
 ### HM-03-011: Phase matching uses json_each, not LIKE substring
-- **Spec**: §6.2 (phase_boost CTE)
+- **Spec**: §6.2 (phase_boost CTE; *Search-path phase match*)
 - **Discovered**: CP-005.12 / Assessment 4
 - **Trap**: Using SQL LIKE for phase matching against tags JSON array
 - **Wrong**: `sc.tags LIKE '%' || :current_phase || '%'` — 'act' matches 'active_context', 'contract', etc.
-- **Right**: `EXISTS (SELECT 1 FROM json_each(sc.tags) jt WHERE jt.value = :current_phase) OR sc.section = :current_phase OR sc.section LIKE :current_phase || '/%'`
-- **Why**: Tags is a JSON array column. Substring matching produces false positives. Must use exact JSON element match via `json_each()`.
+- **Right**: `EXISTS (SELECT 1 FROM json_each(sc.tags) jt WHERE jt.value = :current_phase) OR sc.section = :current_phase OR sc.section LIKE :current_phase || '/%'` (Mode 1, unchanged). The search path (CP-stm-081) first requires a phase that is not blank after trimming, then: `CASE WHEN json_valid(sc.tags) THEN CASE WHEN json_type(sc.tags) = 'array' THEN EXISTS (SELECT 1 FROM json_each(sc.tags) jt WHERE jt.type = 'text' AND jt.value = $current_phase COLLATE BINARY) ELSE 0 END ELSE 0 END OR sc.section = $current_phase COLLATE BINARY OR instr(sc.section, $current_phase || '/') = 1`; `searchPhaseBoost` mirrors it for the breakdown.
+- **Why**: Tags is a JSON array column. Substring matching produces false positives. Must use exact JSON element match via `json_each()`. In the search path, `json_each()` over malformed tags would raise an error rather than miss, and `LIKE` treats `%` and `_` in a phase as wildcards and ignores ASCII case; the guard lets a corrupt tag value give no tag match without hiding a matching section, and compares the phase literally.
 
 ### HM-03-012: Deterministic tie-breaking in ALL sort surfaces
 - **Spec**: §6.2
@@ -353,7 +353,7 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Trap**: Resolving a whole-query ID with `resolveEntryIds`, or treating any ID-looking text as an address
 - **Wrong**: `resolveEntryIds(db, [query])` — it rewrites any non-UUID prefix to the local project's UUID, so `other-project:12` silently becomes local entry 12; matching IDs inside mixed text
 - **Right**: Only a query matching `^\s*(["']?)([^\s:"']+):(\d+)\1\s*$` is an address. Route it through `resolveActiveStateEndpoint` (fails closed on missing, ambiguous, inactive-type or unavailable endpoints). Accept a remote endpoint only for a cross-project request whose remote scope includes that project. Check the request's filters with invalidated rows permitted. Return the one entry (`score: 1`, `total_matches: 1`, no breakdown, no fan-out); in every other case continue with the ordinary search, unchanged.
-- **Why**: An ID names one entry; returning a different project's entry, or a text-search page, under the same query is a silent wrong answer.
+- **Why**: Resolving a foreign prefix to a different project's entry (what `resolveEntryIds` does) returns the wrong entry under the ID asked for: a silent wrong answer. Falling through to the ordinary search when the ID does not resolve, is out of scope or fails the filters is intended; a caller tells the two apart by the returned `entry_id`.
 
 ### HM-04-009: superseded_by is the current replacement, determined or omitted
 - **Spec**: §5.1 (status fields)

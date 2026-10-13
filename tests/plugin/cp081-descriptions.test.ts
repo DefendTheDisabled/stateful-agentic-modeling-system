@@ -18,15 +18,15 @@ function description(block: string, indent: string): string {
   expect(lines.length).toBe(1);
   const m = lines[0].match(/^\s*description: '(.*)',$/);
   if (!m) throw new Error(`unparsed description: ${lines[0].slice(0, 80)}`);
-  return m[1];
+  return m[1].replace(/\\'/g, "'");
 }
 
 const native = description(text('plugin/tools.ts').split('  tools.sams_search = {')[1].split('    execute:')[0], '    ');
 const bridge = description(text('plugin/mcp-bridge.ts').split("      name: 'sams_search',")[1].split('      handler:')[0], '      ');
 
-const ID = 'A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search.';
+const ID = 'A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search, so confirm the result is the entry you named (its entry_id may use the project\'s UUID).';
 const CITE = 'A successful ID lookup returns no entries that cite the ID; to search for them, query the ID with subject or claim terms from the named entry, but those ranked results may be incomplete.';
-const STATUS = 'Each result carries epistemic_status; an invalidated result also carries invalid_at and, unless no single current replacement is found, superseded_by: the ID of that replacement.';
+const STATUS = 'Each result carries epistemic_status; an invalidated result also carries invalid_at and, when its current replacement can be determined, superseded_by: the ID of that replacement (absent means none was determined).';
 
 test('CP-stm-081 C7: native and bridge sams_search descriptions carry the same ID, citing-entry and status sentences', () => {
   for (const d of [native, bridge]) {

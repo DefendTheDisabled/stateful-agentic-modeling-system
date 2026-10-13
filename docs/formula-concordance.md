@@ -1,6 +1,6 @@
 # SAMS v0.21.1 — Formula Concordance & Parameter Registry
 Author: Principal-Partner 2026-03-13
-Edited by: Partner-Opus 2026-10-12T20:25-05:00 — CP-stm-081 C7: cross-project row score (merge contract 0.75 / (60 + r)), project multiplier on local rows only, superseded_by vs supersedes_id; K values retained after measurement
+Edited by: Partner-Opus 2026-10-13T06:31-05:00 — CP-stm-081 documentation audit: final_score includes negative-feedback dampening (D8); normalizeBM25 has no caller and no breakdown field (D9); phase boost gives the search path's guarded form beside Mode 1's (D3)
 
 ## Purpose
 Single reference for every formula in SAMS, their canonical definitions, where they appear with different applications, and exact parameters. Resolves which definition is authoritative when the spec uses the same concept in multiple contexts.
@@ -36,10 +36,10 @@ Before implementing any formula, look it up here. The concordance shows the CANO
 - **Implementation note**: This is the search-path formula. Injection uses `base_score` (above). **Critical distinction** — see Confusable Pairs.
 
 #### final_score (Search Path)
-- **Canonical definition**: `final_score = boosted_score × effective_confidence × status_multiplier` where `boosted_score = rrf_score × type_boost × project_multiplier`
+- **Canonical definition**: `final_score = boosted_score × effective_confidence × status_multiplier` where `boosted_score = rrf_score × type_boost × negative_dampening × project_multiplier`
 - **Defined at**: §5.2 step 6 (L2292)
 - **Used in**: §5.2 step 8 (result ordering)
-- **Parameters**: `type_boost` values per entry type (§5.2 step 3b). `project_multiplier` = 1.0 for the current project's rows, which are the only rows with a `final_score`; remote rows are scored by the cross-project merge contract below.
+- **Parameters**: `type_boost` values per entry type (§5.2 step 3b). `project_multiplier` = 1.0 for the current project's rows, which are the only rows with a `final_score`; remote rows are scored by the cross-project merge contract below. `negative_dampening` = 1.0 when `negative_feedback_count` is 0, else 0.80 (count < 3), 0.70 (3-6) or 0.60 (≥ 7) (`applyNegativeDampening`, §7.4; the factors of *Storage Strength Dampening* below).
 - **Implementation note**: Confidence × status applied exactly ONCE, post-RRF. Never inside `importance_score`.
 
 #### RRF Score
@@ -59,9 +59,9 @@ Before implementing any formula, look it up here. The concordance shows the CANO
 #### BM25 Normalization
 - **Canonical definition**: `normalized_bm25 = tanh(-raw_bm25)`
 - **Defined at**: §5.2 step 1b (L2221-2233)
-- **Used in**: §5.2 (scoring breakdown display)
+- **Used in**: nothing: `normalizeBM25` (`read/search.ts`) has no production caller and supplies no `scoring_breakdown` field
 - **Parameters**: SQLite lacks TANH: `(EXP(-2.0 * raw_bm25) - 1.0) / (EXP(-2.0 * raw_bm25) + 1.0)`. Raw BM25 is negative; negation produces [0, 1).
-- **Implementation note**: For display/breakdown only. RRF uses rank positions, not scores, so normalization doesn't affect core search ranking.
+- **Implementation note**: Not used in ranking or in the breakdown: RRF uses keyword rank positions, and the breakdown's `fts_contribution` is `1 / (K_FTS + rank)`.
 
 ### Accessibility Formulas
 
@@ -167,10 +167,10 @@ Before implementing any formula, look it up here. The concordance shows the CANO
 - **Implementation note**: Per-PARTITION, not global. General partition seeded with phase selections. Eligibility: all candidates+seeds must have embeddings.
 
 #### Phase Boost
-- **Canonical definition**: `phase_boost = 1.3 IF (current_phase ∈ entry.tags via json_each() OR section = current_phase OR section LIKE current_phase || '/%') ELSE 1.0`
-- **Defined at**: §6.2 (L2612-2616)
+- **Canonical definition**: Mode 1 (`buildScoringCTE`): `phase_boost = 1.3 IF (current_phase ∈ entry.tags via json_each() OR section = current_phase OR section LIKE current_phase || '/%') ELSE 1.0`. Search path (`buildSearchCTE`, `searchPhaseBoost`; CP-stm-081): a NULL, empty or whitespace-only phase gives 1.0; otherwise 1.3 when `tags` is a valid JSON array holding the phase as a text element, or `section` equals the phase, or `section` begins with the phase followed by `/` — compared as written and case-sensitively, with no wildcards; malformed tags give no tag match and do not prevent a section match.
+- **Defined at**: §6.2 *Phase-Aware Scoring Boost* (Mode 1) and *Search-path phase match* (search path)
 - **Used in**: §6.2 (base_score), §6.2 (importance_score), §6.4 (partition matching)
-- **Parameters**: Phase boost multiplier = 1.3. Phase matching via `json_each()` (exact element match), NOT substring LIKE.
+- **Parameters**: Phase boost multiplier = 1.3. Phase matching via `json_each()` (exact element match), NOT substring LIKE. The search path guards `json_each()` with `json_valid`/`json_type` and tests the section prefix with `instr`, not `LIKE`.
 
 #### Epistemic Status Multiplier
 - **Canonical definition**: verified=1.00, asserted=1.00, hypothesis=0.75, disputed=0.60, eliminated=0.25, superseded=0.10
