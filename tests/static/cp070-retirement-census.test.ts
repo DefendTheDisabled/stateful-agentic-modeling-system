@@ -264,6 +264,26 @@ const RETIRED_MODEL_ALLOWANCES = [
     'nested:tests/write/cp084-contracts.test.ts',
   ),
   ...allowance(
+    'CP-stm-084 G5-C7 replacement negative control: a newer retired merge product never masks an active witness or becomes a replacement',
+    /a newer retired merge target/u,
+    'nested:tests/read/entry-address.test.ts',
+  ),
+  ...allowance(
+    'CP-stm-084 G5-S5 status negative control: a failed retired physical row does not become a current embedding-failure anomaly',
+    /invalidated or retired failed states and nonfailed session rows do not invent failure anomalies/u,
+    'nested:tests/read/cp084-status-sql.test.ts',
+  ),
+  ...allowance(
+    'CP-stm-084 T-H3 session-clock negative controls: retired physical rows are excluded from the distinct current-entry ahead count',
+    /ahead counts each current active entry once across three coordinates and reports future maintenance|zero counter counts one but excludes equal zero and quarantined entries|equal below unknown row coordinates and quarantined residue raise no ahead anomaly/u,
+    'nested:tests/read/cp084-status-sql.test.ts',
+  ),
+  ...allowance(
+    'CP-stm-084 T-F4-long length negative control: retired physical rows in designed sections inflate neither ordinary candidates nor the count-only line',
+    /exact four long-by-design sections are count-only while ordinary NULL and near names stay oversized/u,
+    'nested:tests/read/cp084-status-sql.test.ts',
+  ),
+  ...allowance(
     'current retirement source probe and synthetic detector control',
     /ALLOWANCES|CENSUS_RULES|positiveByRule|safeLookalikes|pattern:|literalPattern|source probe|synthetic|classification|purpose|anchor|allowance\s*\(|expect\s*\(|not\.toContain/iu,
     SELF_REF,
@@ -1232,10 +1252,10 @@ describe('CP-070 B-11 executable retirement census', () => {
     }
   });
 
-  test('CP-stm-084 fixture allowances classify only its eight occurrence-local negative controls', () => {
+  test('CP-stm-084 fixture allowances classify only its original and increment occurrence-local negative controls', () => {
     const rule = CENSUS_RULES.find(item => item.id === 'context_consolidated')!;
     const own = RETIRED_MODEL_ALLOWANCES.filter(item => item.purpose.startsWith('CP-stm-084 '));
-    expect(own).toHaveLength(4);
+    expect(own).toHaveLength(8);
     // An anchor is evidence of purpose, never the token itself: neither the bare token nor an active
     // producer use may satisfy it.
     for (const item of own) {
@@ -1247,8 +1267,8 @@ describe('CP-070 B-11 executable retirement census', () => {
     }
 
     const fixtures = [
-      { ref: 'nested:tests/read/entry-address.test.ts', purposes: { 'CP-stm-084 T-A1 ': 3, 'CP-stm-084 T-A2 ': 2 } },
-      { ref: 'nested:tests/read/cp084-status-sql.test.ts', purposes: { 'CP-stm-084 T-F4 ': 2 } },
+      { ref: 'nested:tests/read/entry-address.test.ts', purposes: { 'CP-stm-084 T-A1 ': 3, 'CP-stm-084 T-A2 ': 2, 'CP-stm-084 G5-C7 ': 1 } },
+      { ref: 'nested:tests/read/cp084-status-sql.test.ts', purposes: { 'CP-stm-084 T-F4 ': 2, 'CP-stm-084 G5-S5 ': 1, 'CP-stm-084 T-H3 ': 3, 'CP-stm-084 T-F4-long ': 1 } },
       { ref: 'nested:tests/write/cp084-contracts.test.ts', purposes: { 'CP-stm-084 T-B6 ': 1 } },
     ] as const;
     let classified = 0;
@@ -1285,7 +1305,7 @@ describe('CP-070 B-11 executable retirement census', () => {
       expect(stripped).toHaveLength(hits.length);
       expect(stripped.every(item => item.purpose === undefined)).toBe(true);
     }
-    expect(classified).toBe(8);
+    expect(classified).toBe(14);
   });
 
   test('synthetic positive and negative controls prove detector and allowlist discrimination', () => {
