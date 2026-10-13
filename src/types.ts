@@ -749,6 +749,30 @@ export interface SearchResult {
   scoring_breakdown?: ScoringBreakdown;
 }
 
+/**
+ * CP-stm-081 Stage 2 hook only: the components a CC-scored result actually used (§4.3). Absent on every production call and on every
+ * call without the internal `cc` tuning profile. `final` equals the result's final_score.
+ */
+export interface CcScoringBreakdown {
+  /** S = clip((cos - 0.40) / (0.80 - 0.40), 0, 1) for a meaning-list member; 0 for every other candidate. */
+  similarity_s: number;
+  /** b = -raw_bm25 for a keyword-list member; 0 for every other candidate. */
+  keyword_b: number;
+  /** L = 1 - exp(-b / kappa). */
+  keyword_l: number;
+  kappa: number;
+  alpha: number;
+  lambda: number;
+  /** alpha x S + (1 - alpha) x L */
+  relevance: number;
+  /** Type setting x negative-feedback dampening x effective confidence x status: the base that lambda raises. */
+  preference_product: number;
+  /** preference_product ^ lambda */
+  preference_power: number;
+  /** relevance x preference_power */
+  final: number;
+}
+
 export interface ScoringBreakdown {
   /** True cosine for vector-arm candidates only; null means not measured. */
   semantic_similarity: number | null;
@@ -756,17 +780,20 @@ export interface ScoringBreakdown {
   keyword_match: boolean;
   /** A non-empty declared trigger phrase occurred in the raw query. */
   trigger_match: boolean;
-  fts_contribution: number;
-  vector_contribution: number;
-  importance_score_contribution: number;
+  /** The three rank-fusion contributions and phase_boost below are null under the internal CC profile (CP-stm-081 Stage 2): none is computed. */
+  fts_contribution: number | null;
+  vector_contribution: number | null;
+  importance_score_contribution: number | null;
   confidence_multiplier: number;
   status_multiplier: number;
   type_boost: number;
-  phase_boost: number;
+  phase_boost: number | null;
   negative_feedback_count: number;
   content_gate: number | null;
   project_multiplier: number;
   final_score: number;
+  /** Present only under the internal CC profile (CP-stm-081 Stage 2): the components behind final_score. */
+  cc?: CcScoringBreakdown;
 }
 
 // ─── CP-062 embedding availability and degradation (§6.12, §6.13, §7.4) ─────

@@ -394,6 +394,12 @@ interface RankedRun {
   keywordCandidates: number;
 }
 
+/** The default ranker reports every rank-fusion contribution as a number (only the internal CC profile reports null). */
+const contribution = (value: number | null, what: string): number => {
+  if (value === null) throw new Error(`fixture: ${what} is null in a default-ranker run`);
+  return value;
+};
+
 /** One cross-project search of the numeric corpus with the breakdown and the trace, under the given hook settings. */
 async function rankedRun(w: World, tuning: Partial<SearchTuning>): Promise<RankedRun> {
   const traces: SearchTrace[] = [];
@@ -412,8 +418,8 @@ async function rankedRun(w: World, tuning: Partial<SearchTuning>): Promise<Ranke
     const breakdown = row.scoring_breakdown!;
     local.push({
       title: row.title as string, rank: keywordRank.get(row.entry_id)!, score: row.score as number,
-      ftsContribution: breakdown.fts_contribution, vectorContribution: breakdown.vector_contribution,
-      importanceContribution: breakdown.importance_score_contribution, typeBoost: breakdown.type_boost,
+      ftsContribution: contribution(breakdown.fts_contribution, 'fts_contribution'), vectorContribution: contribution(breakdown.vector_contribution, 'vector_contribution'),
+      importanceContribution: contribution(breakdown.importance_score_contribution, 'importance_score_contribution'), typeBoost: breakdown.type_boost,
       confidenceMultiplier: breakdown.confidence_multiplier, statusMultiplier: breakdown.status_multiplier,
     });
   }

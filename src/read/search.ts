@@ -19,7 +19,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
   SearchInput, SearchOutput, SearchResult,
-  EmbeddingProvider, EntryType, EpistemicStatus, CTEParams, ActorType,
+  EmbeddingProvider, EntryType, EpistemicStatus, CTEParams, ActorType, CcScoringBreakdown,
 } from '../types.js';
 import {
   K_FTS, K_VECTOR, K_IMPORTANCE,
@@ -128,6 +128,16 @@ export interface DeliveredEntryState {
   invalid_at: string | null;
 }
 
+/**
+ * CP-stm-081 Stage 2: the CC score combination (§4.3). Internal hook only, never a tool, bridge or config parameter.
+ * alpha and lambda come from the pre-registered grid; kappa is the label-free calibration (a positive finite number).
+ */
+export interface CcProfile {
+  alpha: number;
+  lambda: number;
+  kappa: number;
+}
+
 /** CP-stm-080: internal measurement/test seam, never a tool or config parameter. */
 export interface SearchTuning {
   gateThreshold: number;
@@ -142,6 +152,12 @@ export interface SearchTuning {
   asOf?: string;
   /** Hook-only expected addresses, used solely to detect reconstruction-limited calls. */
   expectedEntryIds?: readonly string[];
+  /**
+   * CP-stm-081 Stage 2: score the call by CC instead of rank fusion (validated first by resolveCcProfile). CC takes no importance
+   * points and the trigger-phrase candidate source, so `importanceCredit` and `candidateSource` need not be set; an explicit
+   * `importanceCredit: true` or `candidateSource: 'importance'` beside `cc` contradicts it and is rejected.
+   */
+  cc?: CcProfile;
   trace?: (trace: SearchTrace) => void;
 }
 export interface SearchTraceCandidate {
@@ -173,11 +189,14 @@ export interface SearchTraceCandidate {
   confidence_multiplier: number;
   status_multiplier: number;
   type_boost: number;
-  phase_boost: number;
+  /** Null under the CC profile: no importance computation, so no phase boost, is applied. */
+  phase_boost: number | null;
   project_multiplier: number;
   /** Actual admitted score/order, never a hypothetical score for a rejected row. */
   final_score: number | null;
   final_rank: number | null;
+  /** CC profile only: the components behind final_score (null when CC did not score the candidate). Absent without the CC profile. */
+  cc?: CcScoringBreakdown | null;
 }
 
 export interface SearchTrace {
@@ -244,6 +263,9 @@ export async function hybridSearch(
   delivery?: Map<string, DeliveredEntryState>, // CP-stm-078: filled for local results only
   tuning?: Partial<SearchTuning>, // CP-stm-080: call-local, internal only
 ): Promise<SearchOutput> {
+  // CP-stm-081 Stage 2: a CC profile is validated before any I/O, embedding, trace or delivery; a malformed or contradictory one throws here.
+  const cc = resolveCcProfile(tuning);
+
   // CP-029.02: Auto-infer cross_project from project_ids or project_group
   if (input.cross_project !== false && (input.project_ids?.length || input.project_group)) {
     input = { ...input, cross_project: true };
@@ -281,7 +303,9 @@ export async function hybridSearch(
   const kVector = tuning?.kVector ?? K_VECTOR;
   const kImportance = tuning?.kImportance ?? K_IMPORTANCE;
   const importanceCredit = tuning?.importanceCredit ?? true;
-  const candidateSource = tuning?.candidateSource ?? 'importance';
+  // CC takes no importance points: it uses the trigger-phrase candidate source (§4.3), which builds no importance list, so no
+  // importance rank or score exists for it and `importanceCredit` has nothing to credit.
+  const candidateSource = cc ? 'trigger' : (tuning?.candidateSource ?? 'importance');
   const typeBoostEnabled = tuning?.typeBoost ?? true;
 
   // ─── CP-012: Query-optional mode ─────────────────────────────
@@ -453,9 +477,9 @@ export async function hybridSearch(
 
     // Compute RRF score: sum of 1/(K + rank) for each source where entry appears
     let rrfScore = 0;
-    if (ftsData) rrfScore += 1.0 / (kFts + ftsData.rank);
-    if (vecData) rrfScore += 1.0 / (kVector + vecData.rank);
-    if (impData && importanceCredit) rrfScore += 1.0 / (kImportance + impData.rank);
+    if (!cc && ftsData) rrfScore += 1.0 / (kFts + ftsData.rank);
+    if (!cc && vecData) rrfScore += 1.0 / (kVector + vecData.rank);
+    if (!cc && impData && importanceCredit) rrfScore += 1.0 / (kImportance + impData.rank);
 
     // Cosine similarity for gatekeeper and scoring breakdown
     let cosineSim: number | null = null;
@@ -503,7 +527,8 @@ export async function hybridSearch(
   }
 
   // Step 6: Post-RRF modifiers
-  for (const c of candidates) {
+  // CC has no fused score to modify: its preferences enter in Step 8.
+  for (const c of cc ? [] : candidates) {
     // Type boost (§5.2 step 3b)
     const typeBoost = typeBoostEnabled ? (TYPE_BOOSTS[c.type as keyof typeof TYPE_BOOSTS] ?? 1.0) : 1.0;
     let boostedScore = c.rrf_score * typeBoost;
@@ -533,9 +558,22 @@ export async function hybridSearch(
   });
 
   // Step 8: Apply post-RRF confidence and status multipliers (§5.2 step 6)
+  // CC (§4.3) replaces the fused score by its own components; ccParts keeps what each scored candidate used.
+  const ccParts = new Map<number, CcScoringBreakdown>();
   const scored = gated.map(c => {
     const effConf = effectiveConfidence(c.confidence);
     const statusMult = statusMultiplier(c.epistemic_status);
+    if (cc) {
+      const typeBoost = typeBoostEnabled ? (TYPE_BOOSTS[c.type as keyof typeof TYPE_BOOSTS] ?? 1.0) : 1.0;
+      // List membership is the candidate's own list rank (never a stored vector or a missing value): a member without a usable value stops the call.
+      const parts = ccScoreParts(
+        cc,
+        { keywordMember: c.fts_rank !== null, rawBm25: c.raw_bm25, vectorMember: c.vec_rank !== null, cosine: c.cosine_sim },
+        ccPreferenceProduct(typeBoost, c.negative_feedback_count, effConf, statusMult),
+      );
+      ccParts.set(c.rowid, parts);
+      return { ...c, finalScore: parts.final, effConf, statusMult };
+    }
     const finalScore = c.rrf_score * effConf * statusMult;
     return { ...c, finalScore, effConf, statusMult };
   });
@@ -590,10 +628,11 @@ export async function hybridSearch(
         confidence_multiplier: effectiveConfidence(c.confidence),
         status_multiplier: statusMultiplier(c.epistemic_status),
         type_boost: typeBoostEnabled ? (TYPE_BOOSTS[c.type as keyof typeof TYPE_BOOSTS] ?? 1.0) : 1.0,
-        phase_boost: candidateSource === 'importance' ? searchPhaseBoost(c.tags, c.section, currentPhase) : 1.0,
+        phase_boost: cc ? null : (candidateSource === 'importance' ? searchPhaseBoost(c.tags, c.section, currentPhase) : 1.0),
         project_multiplier: 1.0,
         final_score: admittedOrder.get(c.rowid)?.score ?? null,
         final_rank: admittedOrder.get(c.rowid)?.rank ?? null,
+        ...(cc ? { cc: ccParts.get(c.rowid) ?? null } : {}), // the key exists only under the CC profile
       })),
     };
   }
@@ -619,13 +658,13 @@ export async function hybridSearch(
 
     if (input.include_scoring) {
       const typeBoost = typeBoostEnabled ? (TYPE_BOOSTS[c.type as keyof typeof TYPE_BOOSTS] ?? 1.0) : 1.0;
-      // Compute individual RRF contributions for the breakdown
-      const ftsContribution = c.fts_rank !== null ? 1.0 / (kFts + c.fts_rank) : 0;
-      const vecContribution = c.vec_rank !== null ? 1.0 / (kVector + c.vec_rank) : 0;
-      const impContribution = c.importance_rank !== null && importanceCredit ? 1.0 / (kImportance + c.importance_rank) : 0;
+      // Compute individual RRF contributions for the breakdown. Under CC none is computed: they are null and the applied components are in `cc`.
+      const ftsContribution = cc ? null : (c.fts_rank !== null ? 1.0 / (kFts + c.fts_rank) : 0);
+      const vecContribution = cc ? null : (c.vec_rank !== null ? 1.0 / (kVector + c.vec_rank) : 0);
+      const impContribution = cc ? null : (c.importance_rank !== null && importanceCredit ? 1.0 / (kImportance + c.importance_rank) : 0);
 
       // Compute phase boost for breakdown
-      const phaseBoost = candidateSource === 'importance' ? searchPhaseBoost(c.tags, c.section, currentPhase) : 1.0;
+      const phaseBoost = cc ? null : (candidateSource === 'importance' ? searchPhaseBoost(c.tags, c.section, currentPhase) : 1.0);
 
       result.scoring_breakdown = {
         semantic_similarity: c.cosine_sim,
@@ -642,6 +681,7 @@ export async function hybridSearch(
         content_gate: null, // Search path has NO content gate (§6.2)
         project_multiplier: 1.0,
         final_score: c.finalScore,
+        ...(cc ? { cc: ccParts.get(c.rowid) } : {}),
       };
     }
 
@@ -658,7 +698,7 @@ export async function hybridSearch(
   // CP-029.01: Cross-project fan-out
   const diagnostics = replay ? { local: replay.trace, remote: {} as Record<string, SearchReconstructionTrace> } : undefined;
   const output = input.cross_project && federationDb
-    ? mergeWithRemoteStateResults(localOutput, db, input, maxResults, projectUuid, federationDb, kFts, tuning, queryEmbedding, diagnostics) : localOutput;
+    ? mergeWithRemoteStateResults(localOutput, db, input, maxResults, projectUuid, federationDb, kFts, tuning, queryEmbedding, diagnostics, cc) : localOutput;
   if (pendingTrace) {
     if (diagnostics && Object.keys(diagnostics.remote).length) pendingTrace.remote_reconstruction = diagnostics.remote;
     tuning!.trace!(pendingTrace);
@@ -1388,6 +1428,7 @@ function mergeWithRemoteStateResults(
   tuning?: Partial<SearchTuning>,
   queryEmbedding: Float32Array | null = null,
   diagnostics?: { local: SearchReconstructionTrace; remote: Record<string, SearchReconstructionTrace> },
+  cc?: CcProfile,
 ): SearchOutput {
   const remoteProjects = resolveRemoteProjects(federationDb, localProjectId, input);
 
@@ -1427,7 +1468,7 @@ function mergeWithRemoteStateResults(
         // FTS5-only for remote projects (no vec0 semantic) or metadata-only
         const remoteResults = (!input.query || input.query.trim() === '')
           ? metadataOnlySearch(remoteDb, localSearchInput, maxResults, project.id, undefined, replay)
-          : remoteKeywordSearch(remoteDb, localSearchInput, maxResults, project.id, kFts, replay);
+          : remoteKeywordSearch(remoteDb, localSearchInput, maxResults, project.id, kFts, replay, cc);
         if (replay && diagnostics) {
           countReplayContentChanges(replay, remoteResults.results.map(row => row.entry_id));
           diagnostics.remote[project.id] = replay.trace;
@@ -1483,6 +1524,7 @@ function remoteKeywordSearch(
   projectId: string,
   kFts = K_FTS,
   replay?: SearchReplay,
+  cc?: CcProfile,
 ): SearchOutput {
   const query = input.query!;
   const sanitizedQuery = sanitizeFTS5Query(query);
@@ -1516,7 +1558,9 @@ function remoteKeywordSearch(
     // CP-070 B-04: narrow before ranking so a retired row cannot occupy a rank slot.
     const results: SearchResult[] = rows.filter(row => activeReplayType(row, replay)).map((row, idx) => {
       // Simple score: 1/(K_FTS + rank) for a single-source RRF-like score
-      const score = 1.0 / (kFts + idx + 1);
+      // Under CC it is the row's own BM25 score (§4.3), before the cross-project multiplier: exactly the score of a local
+      // keyword-only candidate with neutral preferences. The resolved kFts is not used.
+      const score = cc ? ccRemoteRelevance(cc, row.raw_bm25) : 1.0 / (kFts + idx + 1);
       return {
         entry_id: row.entry_id,
         type: row.type as EntryType,
@@ -1552,4 +1596,95 @@ function remoteKeywordSearch(
  */
 export function normalizeBM25(rawBm25: number): number {
   return Math.tanh(-rawBm25);
+}
+
+// ─── CP-stm-081 Stage 2: CC score combination (internal hook) ───
+
+/** The pre-registered grid (§4.3): a CC call outside it is a configuration error, not a tuning choice. */
+const CC_ALPHA_GRID: readonly number[] = [0.3, 0.5, 0.7];
+const CC_LAMBDA_GRID: readonly number[] = [0.5, 1];
+/** Meaning points rise linearly from 0 at the low cosine to 1 at the high one: fixed constants of the CC definition. */
+const CC_COSINE_LOW = 0.40;
+const CC_COSINE_HIGH = 0.80;
+
+/**
+ * Validate the CC profile before any I/O or embedding; undefined when the call is not CC.
+ * kappa must be a positive finite number (a calibration result, never a default); alpha and lambda members of the grid.
+ * CC takes no importance points and the trigger-phrase candidate source, so a tuning object that also asks for importance
+ * points or the importance candidate source contradicts it and is rejected rather than resolved either way.
+ */
+export function resolveCcProfile(tuning: Partial<SearchTuning> | undefined): CcProfile | undefined {
+  const raw: unknown = tuning?.cc;
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new Error('CC profile must be an object {alpha, lambda, kappa}');
+  const keys = Object.keys(raw).sort().join(',');
+  if (keys !== 'alpha,kappa,lambda') throw new Error(`CC profile must have exactly alpha, lambda and kappa (got ${keys})`);
+  const { alpha, lambda, kappa } = raw as Record<'alpha' | 'lambda' | 'kappa', unknown>;
+  if (typeof kappa !== 'number' || !Number.isFinite(kappa) || !(kappa > 0)) throw new Error(`CC kappa must be a positive finite number (got ${String(kappa)})`);
+  if (typeof alpha !== 'number' || !CC_ALPHA_GRID.includes(alpha)) throw new Error(`CC alpha must be one of ${CC_ALPHA_GRID.join(', ')} (got ${String(alpha)})`);
+  if (typeof lambda !== 'number' || !CC_LAMBDA_GRID.includes(lambda)) throw new Error(`CC lambda must be one of ${CC_LAMBDA_GRID.join(', ')} (got ${String(lambda)})`);
+  if (tuning?.importanceCredit === true || tuning?.candidateSource === 'importance') {
+    throw new Error("CC contradicts importanceCredit true / candidateSource 'importance': CC has no importance points and uses the trigger-phrase source");
+  }
+  return { alpha, lambda, kappa };
+}
+
+/**
+ * What CC reads from one candidate: its list memberships (decided by the candidate's own list rank, never by whether a vector is
+ * stored or a value is missing) and the values those lists supply.
+ */
+export interface CcInput {
+  keywordMember: boolean;
+  rawBm25: number | null;
+  vectorMember: boolean;
+  cosine: number | null;
+}
+
+/** S: the true cosine of a meaning-list member mapped from [0.40, 0.80] onto [0, 1]; every other candidate earns 0. A member without a usable cosine stops the call. */
+export function ccSimilarity(vectorMember: boolean, cosine: number | null): number {
+  if (!vectorMember) return 0;
+  if (cosine === null || !Number.isFinite(cosine)) throw new Error(`CC: meaning-list member with unusable cosine ${String(cosine)}`);
+  return Math.min(1, Math.max(0, (cosine - CC_COSINE_LOW) / (CC_COSINE_HIGH - CC_COSINE_LOW)));
+}
+
+/** b = -raw_bm25 for a keyword-list member and 0 for any other candidate. A member without a usable BM25 value stops the call. */
+export function ccKeywordB(keywordMember: boolean, rawBm25: number | null): number {
+  if (!keywordMember) return 0;
+  if (rawBm25 === null || !Number.isFinite(rawBm25) || rawBm25 > 0) throw new Error(`CC: keyword-list member with unusable raw_bm25 ${String(rawBm25)}`);
+  return rawBm25 === 0 ? 0 : -rawBm25;
+}
+
+/** L = 1 - exp(-b / kappa). */
+export function ccKeywordL(b: number, kappa: number): number {
+  return 1 - Math.exp(-b / kappa);
+}
+
+/** relevance = alpha x S + (1 - alpha) x L. */
+export function ccRelevance(alpha: number, s: number, l: number): number {
+  return alpha * s + (1 - alpha) * l;
+}
+
+/** The CC components of one candidate; final = relevance x preferenceProduct ^ lambda. */
+export function ccScoreParts(cc: CcProfile, input: CcInput, preferenceProduct: number): CcScoringBreakdown {
+  const s = ccSimilarity(input.vectorMember, input.cosine);
+  const b = ccKeywordB(input.keywordMember, input.rawBm25);
+  const l = ccKeywordL(b, cc.kappa);
+  const relevance = ccRelevance(cc.alpha, s, l);
+  const power = Math.pow(preferenceProduct, cc.lambda);
+  return {
+    similarity_s: s, keyword_b: b, keyword_l: l, kappa: cc.kappa, alpha: cc.alpha, lambda: cc.lambda,
+    relevance, preference_product: preferenceProduct, preference_power: power, final: relevance * power,
+  };
+}
+
+/** The base of the lambda power: type setting, negative-feedback dampening, effective confidence, status; the order rank fusion applies them. */
+function ccPreferenceProduct(typeBoost: number, negativeFeedbackCount: number, effConf: number, statusMult: number): number {
+  let product = typeBoost;
+  if (negativeFeedbackCount > 0) product = applyNegativeDampening(product, negativeFeedbackCount);
+  return product * effConf * statusMult;
+}
+
+/** A remote row has no meaning list and neutral preferences: exactly a local keyword-only candidate's score, before the cross-project multiplier. */
+export function ccRemoteRelevance(cc: CcProfile, rawBm25: number): number {
+  return ccScoreParts(cc, { keywordMember: true, rawBm25, vectorMember: false, cosine: null }, 1).final;
 }

@@ -136,12 +136,12 @@ describe('RRF fusion', () => {
       if (r.scoring_breakdown) {
         const breakdown = r.scoring_breakdown;
         // Each contribution should be within expected bounds
-        if (breakdown.fts_contribution > 0) {
+        if ((breakdown.fts_contribution ?? 0) > 0) {
           // FTS contribution: 1/(K_FTS + rank), max is 1/(60+1) ≈ 0.0164
           expect(breakdown.fts_contribution).toBeLessThanOrEqual(1 / (K_FTS + 1) + 0.001);
           expect(breakdown.fts_contribution).toBeGreaterThan(0);
         }
-        if (breakdown.importance_score_contribution > 0) {
+        if ((breakdown.importance_score_contribution ?? 0) > 0) {
           // Importance contribution: 1/(K_IMPORTANCE + rank), max is 1/(120+1) ≈ 0.0083
           expect(breakdown.importance_score_contribution).toBeLessThanOrEqual(1 / (K_IMPORTANCE + 1) + 0.001);
         }
