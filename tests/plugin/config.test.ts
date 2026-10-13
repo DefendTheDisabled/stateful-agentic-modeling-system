@@ -760,11 +760,14 @@ describe('CP-050 threading static-check', () => {
       expect(block).toContain('type');
       expect(block).toContain('injection_priority');
       expect(block).toContain('preserve_until');
-      expect(block).not.toContain('valid_at');
-      expect(block).not.toContain('tags:');
-      expect(block).not.toContain('triggers:');
-      expect(block).not.toContain('foundational:');
+      // CP-stm-084 B3 deliberately extends CP-056's successor schema in both families.
+      // Keep the original reclassification fields above and require the new declarations.
+      expect(block).toContain('valid_at:');
+      expect(block).toContain('tags:');
+      expect(block).toContain('triggers:');
+      expect(block).toContain('foundational:');
     }
+    for (const block of [zodUpdate, mcpUpdate]) expect(block).toContain('valid_at:');
   });
 
   test('CP-058: sams_write Zod and MCP schemas expose source_entry_id', () => {

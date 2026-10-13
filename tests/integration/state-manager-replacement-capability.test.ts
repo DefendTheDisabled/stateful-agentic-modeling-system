@@ -1093,7 +1093,7 @@ describe('historical CP-061 state-manager replacement capability evidence', () =
     try {
       expect(Object.keys(sams.tools).sort()).toEqual([
         'file_search', 'sams_get_state', 'sams_merge', 'sams_rate_retrieval',
-        'sams_search', 'sams_sql', 'sams_supersede', 'sams_update', 'sams_write',
+        'sams_search', 'sams_sql', 'sams_status', 'sams_supersede', 'sams_update', 'sams_write',
         'session_info', 'session_list', 'session_read', 'session_search',
       ]);
       const config: any = { hook_enabled: false, agent: { 'state-manager': {}, 'associate-gpt': {} } };
@@ -1103,6 +1103,9 @@ describe('historical CP-061 state-manager replacement capability evidence', () =
         expect(config.agent['state-manager'].permission[tool]).toBe('allow');
         expect(config.agent['associate-gpt'].permission?.[tool]).toBeUndefined();
       }
+      // CP-stm-084 C1 adds a read-only inspection tool; CP-039's write/SQL floor is unchanged.
+      expect(SAMS_WRITE_TOOLS).not.toContain('sams_status');
+      expect(config.permission.sams_status).not.toBe('deny');
     } finally { closeSams(sams); }
   });
 

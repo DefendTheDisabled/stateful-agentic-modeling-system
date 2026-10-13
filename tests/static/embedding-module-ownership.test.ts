@@ -450,10 +450,13 @@ const CP062_CREATED_SOURCES = [
   join('src', 'write', 'embedding-process-guard.ts'),
 ] as const;
 
-/** Every agent-reachable tool at baseline 0728e601. CP-062 adds none (§10.8). */
+/** Every agent-reachable tool at baseline 0728e601. CP-062 adds none (§10.8).
+ * CP-stm-084 C1 deliberately adds only the read-only sams_status inspection tool.
+ * The CP-062 module-scoped no-Group-B assertions below remain unchanged.
+ */
 const FROZEN_TOOL_NAMES = [
   'sams_write', 'sams_update', 'sams_supersede', 'sams_merge', 'sams_sql',
-  'sams_rate_retrieval', 'sams_search', 'sams_get_state', 'file_search',
+  'sams_rate_retrieval', 'sams_search', 'sams_get_state', 'sams_status', 'file_search',
   'session_list', 'session_read', 'session_search', 'session_info',
 ] as const;
 
