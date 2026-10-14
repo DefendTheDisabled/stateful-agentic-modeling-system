@@ -192,7 +192,7 @@ describe('CP-stm-081 supported asOf projection and pre-filter uncertainty', () =
 
   test('earlier supersession stays excluded unless archived, including the hook importance population', async () => {
     const id = seed('nebula', { vector: 0.9 });
-    await supersedeEntry(db, { entry_id: id, new_content: 'other', reason: 'fixture' }, null);
+    await supersedeEntry(db, { entry_id: id, new_content: 'other', title: 'other', reason: 'fixture' }, null);
     expect((await search('nebula', { asOf: '2040-01-01' })).results).toEqual([]);
     const archived = await search('nebula', { asOf: '2040-01-01' }, { include_archived: true });
     expect(archived.results.map(r => r.entry_id)).toContain(id);
